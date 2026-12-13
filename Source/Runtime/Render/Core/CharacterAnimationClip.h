@@ -27,6 +27,8 @@ namespace metallic::render {
 inline constexpr std::array<char, 4> kCharacterAnimMagic{'M', 'C', 'A', 'N'};
 inline constexpr uint32_t kCharacterAnimVersion = 1u;
 inline constexpr std::string_view kCharacterAnimBinExtension = ".mcanim.bin";
+inline constexpr std::string_view kCharacterOzzAnimExtension = ".ozz";
+inline constexpr std::string_view kCharacterOzzSkeletonExtension = ".skeleton.ozz";
 inline constexpr const char* kDefaultLocalAnimRelativeDir =
     "Asset/LookDev/GroomShowcase/LocalCharacters/AnnieFullBody/Animations";
 
@@ -229,6 +231,7 @@ struct DiscoveredCharacterAnimationClip {
     uint32_t frameCount = 0u;
     bool loopHint = true;
     float turnYawDeg = 0.0f;
+    bool isNativeOzz = false;
     std::filesystem::path filePath;
 };
 
@@ -677,6 +680,37 @@ inline std::vector<DiscoveredCharacterAnimationClip> discoverCharacterAnimationC
                     }
                 }
             }
+            out.push_back(std::move(item));
+        }
+        // Second pass: discover standalone native .ozz animation archives (skipping .skeleton.ozz and .mcanim.bin sibling caches)
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::filesystem::path p = entry.path();
+            const std::string fn = p.filename().string();
+            if (!fn.ends_with(kCharacterOzzAnimExtension) || fn.ends_with(kCharacterOzzSkeletonExtension)) {
+                continue;
+            }
+            const std::string stem = fn.substr(0u, fn.size() - kCharacterOzzAnimExtension.size());
+            std::filesystem::path siblingMcAnim = p.parent_path() / (stem + std::string(kCharacterAnimBinExtension));
+            if (std::filesystem::is_regular_file(siblingMcAnim, ec)) {
+                continue;
+            }
+            std::string low = fn;
+            std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            if (std::find(seenLower.begin(), seenLower.end(), low) != seenLower.end()) {
+                continue;
+            }
+            seenLower.push_back(low);
+
+            DiscoveredCharacterAnimationClip item{};
+            item.filePath = p;
+            item.name = stem;
+            item.label = stem + " [ozz]";
+            item.category = "Ozz";
+            item.isNativeOzz = true;
+            item.loopHint = true;
             out.push_back(std::move(item));
         }
     }

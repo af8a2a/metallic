@@ -833,9 +833,13 @@ void CharacterRigSubsystem::clearRigData()
     lastEvalBlinkW_ = 0.0f;
     lastEvalLookDownW_ = 0.0f;
     lastEvalEmotionBlush_ = 0.0f;
-    lastEvalBlinkW_ = 0.0f;
-    lastEvalLookDownW_ = 0.0f;
-    lastEvalEmotionBlush_ = 0.0f;
+    ozzRuntime_.clear();
+    ozzBaseBones_.clear();
+    activeClipOzzId_ = UINT32_MAX;
+    lastEvalUsedOzz_ = false;
+    lastAnimEvalUs_ = 0.0f;
+    lastOzzEvalUs_ = 0.0f;
+    lastLegacyEvalUs_ = 0.0f;
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
@@ -1027,7 +1031,27 @@ void CharacterRigSubsystem::rebindActiveClipToSkeleton()
 {
     activeClipTrackToBone_.clear();
     activeClipMatchedTrackCount_ = 0u;
-    if (!activeClip_ || !activeClip_->valid() || bones_.empty()) {
+    activeClipOzzId_ = UINT32_MAX;
+    if (!activeClip_ || bones_.empty()) {
+        return;
+    }
+    const bool isNativeOzz = !activeClip_->filePath.empty() &&
+        activeClip_->filePath.filename().string().ends_with(kCharacterOzzAnimExtension);
+    if (isNativeOzz) {
+        if (ozzRuntime_.isReady()) {
+            std::string ozzErr;
+            auto ozzRes = ozzRuntime_.loadNativeOzzClip(activeClip_->filePath, &ozzErr);
+            if (ozzRes) {
+                activeClipOzzId_ = *ozzRes;
+                activeClipMatchedTrackCount_ = ozzRuntime_.jointCount();
+                activeClip_->durationSeconds = ozzRuntime_.clipDuration(activeClipOzzId_);
+            } else {
+                spdlog::warn("[CharacterOzz] Native clip rebind failed ({}): {}", activeClip_->filePath.string(), ozzErr);
+            }
+        }
+        return;
+    }
+    if (!activeClip_->valid()) {
         return;
     }
     std::unordered_map<std::string_view, int32_t> boneLookup;
@@ -1041,6 +1065,15 @@ void CharacterRigSubsystem::rebindActiveClipToSkeleton()
         if (it != boneLookup.end()) {
             activeClipTrackToBone_[i] = it->second;
             ++activeClipMatchedTrackCount_;
+        }
+    }
+    if (ozzRuntime_.isReady() && !ozzBaseBones_.empty()) {
+        std::string ozzErr;
+        auto ozzRes = ozzRuntime_.ensureClipFromMcAnim(*activeClip_, ozzBaseBones_, &ozzErr);
+        if (ozzRes) {
+            activeClipOzzId_ = *ozzRes;
+        } else {
+            spdlog::warn("[CharacterOzz] Clip '{}' bake failed (falling back to scalar): {}", activeClip_->name, ozzErr);
         }
     }
 }
@@ -1278,9 +1311,30 @@ void CharacterRigSubsystem::triggerPoseCrossFade(float durationSeconds)
     const float dur = (durationSeconds >= 0.0f)
         ? durationSeconds
         : std::clamp(controls_.clipCrossFadeDurationSec, 0.0f, 1.5f);
-    if (dur <= 1e-4f || !rigLoaded_ || lastEvaluatedLocalMats_.size() != bones_.size() || bones_.empty()) {
+    if (dur <= 1e-4f || !rigLoaded_ || bones_.empty()) {
         crossFadeActive_ = false;
         crossFadeFromTrs_.clear();
+        ozzRuntime_.clearSnapshot();
+        return;
+    }
+    if (lastEvalUsedOzz_ && ozzRuntime_.isReady()) {
+        ozzRuntime_.captureSnapshotFromWorking();
+        // Also populate lastEvaluatedLocalMats_ once in case the target pose is procedural/legacy
+        if (lastEvaluatedLocalMats_.size() != bones_.size()) {
+            lastEvaluatedLocalMats_.resize(bones_.size());
+            for (size_t i = 0u; i < bones_.size(); ++i) {
+                lastEvaluatedLocalMats_[i] = bones_[i].restLocal;
+            }
+        }
+        ozzRuntime_.exportWorkingToLocalMats(lastEvaluatedLocalMats_);
+    } else if (lastEvaluatedLocalMats_.size() == bones_.size()) {
+        if (ozzRuntime_.isReady()) {
+            ozzRuntime_.captureSnapshotFromLocalMats(lastEvaluatedLocalMats_);
+        }
+    } else {
+        crossFadeActive_ = false;
+        crossFadeFromTrs_.clear();
+        ozzRuntime_.clearSnapshot();
         return;
     }
     crossFadeFromTrs_.resize(bones_.size());
@@ -1311,19 +1365,49 @@ Result<> CharacterRigSubsystem::loadAnimationClip(
         return makeError(Error::InvalidArgument);
     }
 
-    std::string loadErr;
-    auto loaded = CharacterAnimationClip::loadFromFile(resolved, &loadErr);
-    if (!loaded) {
-        lastLog_ = loadErr.empty() ? errorToString(loaded.error()) : loadErr;
-        if (outError != nullptr) { *outError = lastLog_; }
-        return makeError(loaded.error());
+    const bool isNativeOzz = resolved.filename().string().ends_with(kCharacterOzzAnimExtension);
+    std::shared_ptr<CharacterAnimationClip> nextClip;
+    uint32_t nativeOzzId = UINT32_MAX;
+    if (isNativeOzz) {
+        if (!ozzRuntime_.isReady()) {
+            const std::string msg = "CharacterRigSubsystem: native .ozz clip requires an active ozz skeleton";
+            lastLog_ = msg;
+            if (outError != nullptr) { *outError = msg; }
+            return makeError(Error::Unsupported);
+        }
+        std::string ozzErr;
+        auto ozzRes = ozzRuntime_.loadNativeOzzClip(resolved, &ozzErr);
+        if (!ozzRes) {
+            lastLog_ = ozzErr.empty() ? errorToString(ozzRes.error()) : ozzErr;
+            if (outError != nullptr) { *outError = lastLog_; }
+            return makeError(ozzRes.error());
+        }
+        nativeOzzId = *ozzRes;
+        nextClip = std::make_shared<CharacterAnimationClip>();
+        nextClip->filePath = resolved;
+        nextClip->name = resolved.stem().string();
+        nextClip->label = nextClip->name + " [ozz]";
+        nextClip->category = "Ozz";
+        nextClip->flags = kCharacterAnimFlagLoopingHint;
+        nextClip->durationSeconds = ozzRuntime_.clipDuration(nativeOzzId);
+        nextClip->sampleRateHz = 30.0f;
+        nextClip->frameCount = std::max(1u, static_cast<uint32_t>(std::lround(nextClip->durationSeconds * 30.0f)) + 1u);
+    } else {
+        std::string loadErr;
+        auto loaded = CharacterAnimationClip::loadFromFile(resolved, &loadErr);
+        if (!loaded) {
+            lastLog_ = loadErr.empty() ? errorToString(loaded.error()) : loadErr;
+            if (outError != nullptr) { *outError = lastLog_; }
+            return makeError(loaded.error());
+        }
+        nextClip = std::make_shared<CharacterAnimationClip>(std::move(*loaded));
     }
 
     if (crossFade && poseEvaluated_) {
         triggerPoseCrossFade();
     }
 
-    activeClip_ = std::make_shared<CharacterAnimationClip>(std::move(*loaded));
+    activeClip_ = std::move(nextClip);
     ++activeClipSerial_;
     clipTimeSeconds_ = 0.0f;
     controls_.animationClipPath = resolved.generic_string();
@@ -1331,17 +1415,24 @@ Result<> CharacterRigSubsystem::loadAnimationClip(
     if (switchToClipMode) {
         controls_.posePreset = CharacterPosePreset::AnimationClip;
     }
-    rebindActiveClipToSkeleton();
+    if (isNativeOzz) {
+        activeClipTrackToBone_.clear();
+        activeClipOzzId_ = nativeOzzId;
+        activeClipMatchedTrackCount_ = ozzRuntime_.jointCount();
+    } else {
+        rebindActiveClipToSkeleton();
+    }
     poseDirty_ = true;
 
     spdlog::info(
-        "[CharacterRig] Loaded HKX clip '{}' ({:.2f}s @ {:.1f}Hz, {} frames, {}/{} tracks bound)",
+        "[CharacterRig] Loaded clip '{}' ({:.2f}s @ {:.1f}Hz, {} frames, {}/{} tracks, ozzId={})",
         activeClip_->label,
         activeClip_->durationSeconds,
         activeClip_->sampleRateHz,
         activeClip_->frameCount,
         activeClipMatchedTrackCount_,
-        activeClip_->tracks.size());
+        activeClip_->tracks.size(),
+        activeClipOzzId_ != UINT32_MAX ? static_cast<int>(activeClipOzzId_) : -1);
     return {};
 }
 
@@ -1354,6 +1445,7 @@ void CharacterRigSubsystem::unloadAnimationClip()
     activeClip_.reset();
     activeClipTrackToBone_.clear();
     activeClipMatchedTrackCount_ = 0u;
+    activeClipOzzId_ = UINT32_MAX;
     ++activeClipSerial_;
     clipTimeSeconds_ = 0.0f;
     controls_.animationClipPath.clear();
@@ -1365,7 +1457,7 @@ void CharacterRigSubsystem::setClipTimeSeconds(float timeSeconds)
     if (!std::isfinite(timeSeconds)) {
         return;
     }
-    if (activeClip_ && activeClip_->valid()) {
+    if (activeClip_ && (activeClip_->valid() || activeClipOzzId_ != UINT32_MAX)) {
         clipTimeSeconds_ = activeClip_->wrapOrClampTime(timeSeconds, controls_.clipLoop);
     } else {
         clipTimeSeconds_ = std::max(0.0f, timeSeconds);
@@ -1405,7 +1497,24 @@ void CharacterRigSubsystem::rebindClipBankToSkeleton()
         boneLookup.emplace(b.name, static_cast<int32_t>(b.index));
     }
     for (auto& [key, entry] : clipBank_) {
-        if (!entry || !entry->clip || !entry->clip->valid()) {
+        if (!entry || !entry->clip) {
+            continue;
+        }
+        entry->ozzClipId = UINT32_MAX;
+        const bool isNativeOzz = !entry->clip->filePath.empty() &&
+            entry->clip->filePath.filename().string().ends_with(kCharacterOzzAnimExtension);
+        if (isNativeOzz) {
+            if (ozzRuntime_.isReady()) {
+                std::string ozzErr;
+                auto ozzRes = ozzRuntime_.loadNativeOzzClip(entry->clip->filePath, &ozzErr);
+                if (ozzRes) {
+                    entry->ozzClipId = *ozzRes;
+                    entry->matchedTrackCount = ozzRuntime_.jointCount();
+                }
+            }
+            continue;
+        }
+        if (!entry->clip->valid()) {
             continue;
         }
         entry->trackToBone.assign(entry->clip->tracks.size(), -1);
@@ -1415,6 +1524,13 @@ void CharacterRigSubsystem::rebindClipBankToSkeleton()
             if (it != boneLookup.end()) {
                 entry->trackToBone[i] = it->second;
                 ++entry->matchedTrackCount;
+            }
+        }
+        if (ozzRuntime_.isReady() && !ozzBaseBones_.empty()) {
+            std::string ozzErr;
+            auto ozzRes = ozzRuntime_.ensureClipFromMcAnim(*entry->clip, ozzBaseBones_, &ozzErr);
+            if (ozzRes) {
+                entry->ozzClipId = *ozzRes;
             }
         }
     }
@@ -1429,7 +1545,8 @@ const CharacterRigSubsystem::BoundAnimClip* CharacterRigSubsystem::resolveAndLoa
         return nullptr;
     }
     std::string key(clipNameOrPath);
-    if (const auto it = clipBank_.find(key); it != clipBank_.end() && it->second && it->second->clip && it->second->clip->valid()) {
+    if (const auto it = clipBank_.find(key); it != clipBank_.end() && it->second && it->second->clip &&
+        (it->second->clip->valid() || it->second->ozzClipId != UINT32_MAX)) {
         return it->second.get();
     }
 
@@ -1446,44 +1563,80 @@ const CharacterRigSubsystem::BoundAnimClip* CharacterRigSubsystem::resolveAndLoa
     }
 
     const std::string canonicalKey = resolved.generic_string();
-    if (const auto it = clipBank_.find(canonicalKey); it != clipBank_.end() && it->second && it->second->clip && it->second->clip->valid()) {
+    if (const auto it = clipBank_.find(canonicalKey); it != clipBank_.end() && it->second && it->second->clip &&
+        (it->second->clip->valid() || it->second->ozzClipId != UINT32_MAX)) {
         return it->second.get();
     }
 
-    std::string loadErr;
-    auto loaded = CharacterAnimationClip::loadFromFile(resolved, &loadErr);
-    if (!loaded) {
-        if (outError != nullptr) {
-            *outError = loadErr.empty() ? std::string(errorToString(loaded.error())) : loadErr;
-        }
-        return nullptr;
-    }
-
     auto bound = std::make_unique<BoundAnimClip>();
-    bound->clip = std::make_shared<CharacterAnimationClip>(std::move(*loaded));
-    if (!bones_.empty()) {
-        std::unordered_map<std::string_view, int32_t> boneLookup;
-        boneLookup.reserve(bones_.size() * 2u);
-        for (const auto& b : bones_) {
-            boneLookup.emplace(b.name, static_cast<int32_t>(b.index));
+    const bool isNativeOzz = resolved.filename().string().ends_with(kCharacterOzzAnimExtension);
+    if (isNativeOzz) {
+        if (!ozzRuntime_.isReady()) {
+            if (outError != nullptr) { *outError = "Native .ozz clip requires active ozz skeleton."; }
+            return nullptr;
         }
-        bound->trackToBone.assign(bound->clip->tracks.size(), -1);
-        for (size_t i = 0u; i < bound->clip->tracks.size(); ++i) {
-            const auto it = boneLookup.find(bound->clip->tracks[i].boneName);
-            if (it != boneLookup.end()) {
-                bound->trackToBone[i] = it->second;
-                ++bound->matchedTrackCount;
+        std::string ozzErr;
+        auto ozzRes = ozzRuntime_.loadNativeOzzClip(resolved, &ozzErr);
+        if (!ozzRes) {
+            if (outError != nullptr) { *outError = ozzErr.empty() ? std::string(errorToString(ozzRes.error())) : ozzErr; }
+            return nullptr;
+        }
+        bound->ozzClipId = *ozzRes;
+        bound->matchedTrackCount = ozzRuntime_.jointCount();
+        bound->clip = std::make_shared<CharacterAnimationClip>();
+        bound->clip->filePath = resolved;
+        bound->clip->name = resolved.stem().string();
+        bound->clip->label = bound->clip->name + " [ozz]";
+        bound->clip->category = "Ozz";
+        bound->clip->flags = kCharacterAnimFlagLoopingHint;
+        bound->clip->durationSeconds = ozzRuntime_.clipDuration(bound->ozzClipId);
+        bound->clip->sampleRateHz = 30.0f;
+        bound->clip->frameCount = std::max(1u, static_cast<uint32_t>(std::lround(bound->clip->durationSeconds * 30.0f)) + 1u);
+    } else {
+        std::string loadErr;
+        auto loaded = CharacterAnimationClip::loadFromFile(resolved, &loadErr);
+        if (!loaded) {
+            if (outError != nullptr) {
+                *outError = loadErr.empty() ? std::string(errorToString(loaded.error())) : loadErr;
+            }
+            return nullptr;
+        }
+
+        bound->clip = std::make_shared<CharacterAnimationClip>(std::move(*loaded));
+        if (!bones_.empty()) {
+            std::unordered_map<std::string_view, int32_t> boneLookup;
+            boneLookup.reserve(bones_.size() * 2u);
+            for (const auto& b : bones_) {
+                boneLookup.emplace(b.name, static_cast<int32_t>(b.index));
+            }
+            bound->trackToBone.assign(bound->clip->tracks.size(), -1);
+            for (size_t i = 0u; i < bound->clip->tracks.size(); ++i) {
+                const auto it = boneLookup.find(bound->clip->tracks[i].boneName);
+                if (it != boneLookup.end()) {
+                    bound->trackToBone[i] = it->second;
+                    ++bound->matchedTrackCount;
+                }
+            }
+        }
+        if (ozzRuntime_.isReady() && !ozzBaseBones_.empty()) {
+            std::string ozzErr;
+            auto ozzRes = ozzRuntime_.ensureClipFromMcAnim(*bound->clip, ozzBaseBones_, &ozzErr);
+            if (ozzRes) {
+                bound->ozzClipId = *ozzRes;
+            } else {
+                spdlog::warn("[CharacterOzz] State clip '{}' bake failed (scalar fallback): {}", bound->clip->name, ozzErr);
             }
         }
     }
 
     spdlog::info(
-        "[CharacterRig][AnimSM] Cached clip '{}' ({:.2f}s @ {:.1f}Hz, {}/{} tracks, turnYaw={:+.0f}deg)",
+        "[CharacterRig][AnimSM] Cached clip '{}' ({:.2f}s @ {:.1f}Hz, {}/{} tracks, ozzId={}, turnYaw={:+.0f}deg)",
         bound->clip->label,
         bound->clip->durationSeconds,
         bound->clip->sampleRateHz,
         bound->matchedTrackCount,
         bound->clip->tracks.size(),
+        bound->ozzClipId != UINT32_MAX ? static_cast<int>(bound->ozzClipId) : -1,
         bound->clip->turnYawDeg);
 
     const BoundAnimClip* ptr = bound.get();
@@ -1582,7 +1735,8 @@ Result<> CharacterRigSubsystem::requestAnimState(
 
     initDefaultStateMachineBindings();
     const BoundAnimClip* nextBound = resolveBoundClipForState(state);
-    if (nextBound == nullptr || !nextBound->clip || !nextBound->clip->valid()) {
+    if (nextBound == nullptr || !nextBound->clip ||
+        (!nextBound->clip->valid() && nextBound->ozzClipId == UINT32_MAX)) {
         const std::string msg = std::string("CharacterRigSubsystem: no clip available for state '") +
             characterAnimStateDisplayName(state) + "'";
         lastLog_ = msg;
@@ -1618,6 +1772,18 @@ Result<> CharacterRigSubsystem::requestAnimState(
             smBlendFromSnapshotActive_ = false;
             smBlendFromSnapshot_.clear();
         } else {
+            if (lastEvalUsedOzz_ && ozzRuntime_.isReady()) {
+                ozzRuntime_.captureSnapshotFromWorking();
+                if (lastEvaluatedLocalMats_.size() != bones_.size()) {
+                    lastEvaluatedLocalMats_.resize(bones_.size());
+                    for (size_t i = 0u; i < bones_.size(); ++i) {
+                        lastEvaluatedLocalMats_[i] = bones_[i].restLocal;
+                    }
+                }
+                ozzRuntime_.exportWorkingToLocalMats(lastEvaluatedLocalMats_);
+            } else if (ozzRuntime_.isReady() && lastEvaluatedLocalMats_.size() == bones_.size()) {
+                ozzRuntime_.captureSnapshotFromLocalMats(lastEvaluatedLocalMats_);
+            }
             smBlendFromSnapshot_.resize(bones_.size());
             for (size_t i = 0u; i < bones_.size(); ++i) {
                 smBlendFromSnapshot_[i] = animDecomposeMat4(lastEvaluatedLocalMats_[i]);
@@ -2356,7 +2522,7 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.manifestHighHeelMode = manifestHighHeelMode_;
     st.manifestHighHeelLiftMeters = manifestHighHeelLiftMeters_;
     st.effectiveProceduralLiftMeters = lastProceduralLiftMeters_;
-    if (activeClip_ && activeClip_->valid()) {
+    if (activeClip_ && (activeClip_->valid() || activeClipOzzId_ != UINT32_MAX)) {
         st.hasLoadedClip = true;
         st.loadedClipName = activeClip_->name;
         st.loadedClipLabel = activeClip_->label;
@@ -2416,7 +2582,151 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.facialPerformanceTimeSeconds = facialPerfTimeSec_;
     st.facialPerformanceDurationSeconds = facialPerfTotalSec_;
     st.facialPerformanceSpeechEnvelope = facialPerfLastSpeechEnv_;
+    const CharacterOzzStatus ozzSt = ozzRuntime_.status();
+    st.ozzCompiledIn = ozzSt.compiledIn;
+    st.ozzActive = ozzSt.skeletonReady && controls_.ozzAnimationEnabled;
+    st.ozzJointCount = ozzSt.jointCount;
+    st.ozzSoaJointCount = ozzSt.soaJointCount;
+    st.ozzCachedClipCount = ozzSt.cachedClipCount;
+    st.ozzDiskCacheHitCount = ozzSt.diskCacheHitCount;
+    st.ozzBakedClipCount = ozzSt.bakedClipCount;
+    st.ozzNativeOzzClipCount = ozzSt.nativeOzzClipCount;
+    st.ozzTotalSourceBytes = ozzSt.totalSourceBytes;
+    st.ozzTotalCompressedBytes = ozzSt.totalOzzBytes;
+    st.lastAnimEvalMicroseconds = lastAnimEvalUs_;
+    st.lastOzzEvalMicroseconds = lastOzzEvalUs_;
+    st.lastLegacyEvalMicroseconds = lastLegacyEvalUs_;
     return st;
+}
+
+std::vector<CharacterRigSubsystem::OzzBenchmarkCase> CharacterRigSubsystem::runOzzVsLegacyBenchmark(
+    uint32_t iterationsPerCase)
+{
+    std::vector<OzzBenchmarkCase> results;
+    if (!rigLoaded_ || !ozzRuntime_.isReady() || xpmsseBoneCount_ == 0u) {
+        return results;
+    }
+    const uint32_t iters = std::max(iterationsPerCase, 20u);
+
+    // Save current rig controls & state so benchmark is non-destructive
+    const CharacterRigRuntimeControls savedControls = controls_;
+    const float savedTimelineT = smTimelineTimeSec_;
+
+    controls_.enabled = true;
+    controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+    controls_.animTimelinePreset = CharacterAnimTimelinePreset::RunwayShowcase;
+    controls_.animTimelineLoop = true;
+    controls_.animApplyTurnRootYaw = true;
+    controls_.clipPlaying = false;
+    controls_.clipAdditiveBreathing = true;
+    controls_.clipFloorContactIk = true;
+    controls_.smpPhysicsEnabled = false;
+    controls_.softBodyEnabled = false;
+    controls_.facialAnimationEnabled = false;
+    rebuildTimelineIfNeeded();
+
+    struct CaseSpec {
+        const char* label;
+        float baseT;
+        float spanSec;
+        bool isDualBlend;
+    };
+    const std::array<CaseSpec, 4> specs = {{
+        {"SingleClip_Walk_Stride",       3.10f, 1.40f, false},
+        {"DualBlend_WalkToTurn_C2",      5.25f, 0.24f, true},
+        {"DualBlend_TurnToHipPose_C2",   6.96f, 0.24f, true},
+        {"SingleClip_Wave_Greeting",    11.80f, 1.40f, false},
+    }};
+
+    for (const auto& sp : specs) {
+        OzzBenchmarkCase out{};
+        out.label = sp.label;
+        out.sampleTimeSec = sp.baseT;
+        out.dualClipBlending = sp.isDualBlend;
+
+        // 1. Exact 260-bone world matrix parity check at sp.baseT
+        bool geoChanged = false;
+        controls_.fixedTimeSeconds = sp.baseT;
+        controls_.ozzAnimationEnabled = false;
+        poseDirty_ = true;
+        resetHistoryNextFrame_ = true;
+        evaluatePose(1.0f / 60.0f, geoChanged);
+        const std::vector<float4x4> legacyWorlds = currentWorldMats_;
+
+        controls_.fixedTimeSeconds = sp.baseT;
+        controls_.ozzAnimationEnabled = true;
+        poseDirty_ = true;
+        resetHistoryNextFrame_ = true;
+        evaluatePose(1.0f / 60.0f, geoChanged);
+        const std::vector<float4x4> ozzWorlds = currentWorldMats_;
+
+        const size_t checkN = std::min<size_t>({xpmsseBoneCount_, legacyWorlds.size(), ozzWorlds.size(), bones_.size()});
+        float maxPosMm = 0.0f;
+        float maxRotDeg = 0.0f;
+        std::string worstName;
+        for (size_t i = 0u; i < checkN; ++i) {
+            const float3 pLeg = matrixTranslation(legacyWorlds[i]);
+            const float3 pOzz = matrixTranslation(ozzWorlds[i]);
+            const float posMm = length(pOzz - pLeg) * 1000.0f;
+            const AnimQuat qLeg = animQuatFromMat3(legacyWorlds[i]);
+            const AnimQuat qOzz = animQuatFromMat3(ozzWorlds[i]);
+            const float d = std::min(1.0f, std::abs(qLeg.x * qOzz.x + qLeg.y * qOzz.y + qLeg.z * qOzz.z + qLeg.w * qOzz.w));
+            const float rotDeg = 2.0f * std::acos(d) * kRadToDeg;
+            if (posMm > maxPosMm) {
+                maxPosMm = posMm;
+                worstName = bones_[i].name;
+            }
+            if (rotDeg > maxRotDeg) {
+                maxRotDeg = rotDeg;
+                if (worstName.empty()) { worstName = bones_[i].name; }
+            }
+        }
+        out.maxBonePosDiffMm = maxPosMm;
+        out.maxBoneRotDiffDeg = maxRotDeg;
+        out.worstBoneName = worstName;
+
+        // 2. Warmup + Timed 60Hz Sweep: Legacy Scalar
+        controls_.ozzAnimationEnabled = false;
+        for (uint32_t w = 0u; w < 10u; ++w) {
+            controls_.fixedTimeSeconds = sp.baseT + (static_cast<float>(w) / 10.0f) * sp.spanSec;
+            poseDirty_ = true;
+            evaluatePose(1.0f / 60.0f, geoChanged);
+        }
+        double legacySumUs = 0.0;
+        for (uint32_t k = 0u; k < iters; ++k) {
+            controls_.fixedTimeSeconds = sp.baseT + (static_cast<float>(k % 60u) / 60.0f) * sp.spanSec;
+            poseDirty_ = true;
+            evaluatePose(1.0f / 60.0f, geoChanged);
+            legacySumUs += static_cast<double>(lastAnimEvalUs_);
+        }
+        out.legacyMeanUs = static_cast<float>(legacySumUs / static_cast<double>(iters));
+
+        // 3. Warmup + Timed 60Hz Sweep: ozz-animation SIMD
+        controls_.ozzAnimationEnabled = true;
+        for (uint32_t w = 0u; w < 10u; ++w) {
+            controls_.fixedTimeSeconds = sp.baseT + (static_cast<float>(w) / 10.0f) * sp.spanSec;
+            poseDirty_ = true;
+            evaluatePose(1.0f / 60.0f, geoChanged);
+        }
+        double ozzSumUs = 0.0;
+        for (uint32_t k = 0u; k < iters; ++k) {
+            controls_.fixedTimeSeconds = sp.baseT + (static_cast<float>(k % 60u) / 60.0f) * sp.spanSec;
+            poseDirty_ = true;
+            evaluatePose(1.0f / 60.0f, geoChanged);
+            ozzSumUs += static_cast<double>(lastAnimEvalUs_);
+        }
+        out.ozzMeanUs = static_cast<float>(ozzSumUs / static_cast<double>(iters));
+        out.speedupRatio = (out.ozzMeanUs > 1e-3f) ? (out.legacyMeanUs / out.ozzMeanUs) : 1.0f;
+
+        results.push_back(std::move(out));
+    }
+
+    // Restore original controls
+    controls_ = savedControls;
+    smTimelineTimeSec_ = savedTimelineT;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+    return results;
 }
 
 std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scene& scene)
@@ -3144,7 +3454,29 @@ bool CharacterRigSubsystem::loadRigManifest(
         lastEvaluatedLocalMats_[i] = bones_[i].restLocal;
     }
 
-    // M4.1 Locate animation clip search folder & bind/load active .mcanim.bin clip
+    // M5.1 Build (or load validated disk cache of) ozz-animation runtime skeleton from stable XPMSSE base bones
+    ozzBaseBones_.clear();
+    ozzBaseBones_.reserve(xpmsseCount);
+    for (uint32_t i = 0u; i < xpmsseCount; ++i) {
+        CharacterOzzBoneDesc desc{};
+        desc.index = bones_[i].index;
+        desc.parent = bones_[i].parent;
+        desc.name = bones_[i].name;
+        desc.restTrs = bones_[i].restTrs;
+        ozzBaseBones_.push_back(std::move(desc));
+    }
+    if (CharacterOzzRuntime::isCompiledIn() && !ozzBaseBones_.empty()) {
+        const std::string skelStem = mcJson.value("name", rigPath.stem().string());
+        const std::filesystem::path skelOzzPath = mcDir / (skelStem + std::string(kCharacterOzzSkeletonExtension));
+        std::string ozzErr;
+        auto ozzSkelRes = ozzRuntime_.buildSkeleton(ozzBaseBones_, skelOzzPath, &ozzErr);
+        if (!ozzSkelRes) {
+            spdlog::warn("[CharacterOzz] Skeleton init skipped (legacy scalar active): {}",
+                ozzErr.empty() ? errorToString(ozzSkelRes.error()) : ozzErr);
+        }
+    }
+
+    // M4.1 Locate animation clip search folder & bind/load active .mcanim.bin / .ozz clip
     animationsSearchDir_ = mcDir / "Animations";
     // M4.5B Initialize default state-to-clip bindings & timeline if requested
     initDefaultStateMachineBindings();
@@ -3311,7 +3643,8 @@ void CharacterRigSubsystem::solveTwoBoneLegIk(
     int32_t footIdx,
     int32_t toeIdx,
     float3 targetFootWorldPos,
-    float poleForwardBias) const
+    float poleForwardBias,
+    CharacterOzzRuntime* ozzRuntime) const
 {
     if (thighIdx < 0 || calfIdx < 0 || footIdx < 0) {
         return;
@@ -3387,8 +3720,13 @@ void CharacterRigSubsystem::solveTwoBoneLegIk(
         const float4x4 dR = makeRotationFromTo(B - A, desiredKnee - A);
         const float4x4 Rcur = orthonormalize3x3(worldMats[thighIdx]);
         const float4x4 dLocal = transpose3x3(Rcur) * dR * Rcur;
-        localMats[thighIdx] = localMats[thighIdx] * dLocal;
-        refreshSubtree(thighIdx);
+        if (ozzRuntime != nullptr) {
+            ozzRuntime->postMultiplyLocalRotMat3(thighIdx, dLocal);
+            ozzRuntime->runLocalToModelSubtree(thighIdx, worldMats);
+        } else {
+            localMats[thighIdx] = localMats[thighIdx] * dLocal;
+            refreshSubtree(thighIdx);
+        }
     }
 
     // 2. Rotate Calf so (B_cur -> C_cur) aligns with (B_cur -> desiredFoot)
@@ -3398,8 +3736,13 @@ void CharacterRigSubsystem::solveTwoBoneLegIk(
         const float4x4 dR = makeRotationFromTo(Ccur - Bcur, desiredFoot - Bcur);
         const float4x4 Rcur = orthonormalize3x3(worldMats[calfIdx]);
         const float4x4 dLocal = transpose3x3(Rcur) * dR * Rcur;
-        localMats[calfIdx] = localMats[calfIdx] * dLocal;
-        refreshSubtree(calfIdx);
+        if (ozzRuntime != nullptr) {
+            ozzRuntime->postMultiplyLocalRotMat3(calfIdx, dLocal);
+            ozzRuntime->runLocalToModelSubtree(calfIdx, worldMats);
+        } else {
+            localMats[calfIdx] = localMats[calfIdx] * dLocal;
+            refreshSubtree(calfIdx);
+        }
     }
 
     (void)toeIdx;
@@ -4678,7 +5021,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     const bool softBodyActive = controls_.enabled && controls_.softBodyEnabled && hasSoftBodyBones();
     const bool clipModeActive = controls_.enabled &&
         controls_.posePreset == CharacterPosePreset::AnimationClip &&
-        activeClip_ && activeClip_->valid();
+        activeClip_ && (activeClip_->valid() || activeClipOzzId_ != UINT32_MAX);
     const bool stateMachineActive = controls_.enabled &&
         controls_.posePreset == CharacterPosePreset::AnimationStateMachine;
     const bool anyClipDrivenMode = clipModeActive || stateMachineActive;
@@ -4782,6 +5125,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t fpPreset;
         uint8_t fpSpeech;
         uint8_t fpHeadGaze;
+        uint8_t ozzActive;
         uint64_t clipSerial;
         uint64_t smSerial;
         uint64_t fpSerial;
@@ -4832,6 +5176,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     const bool headGazeActive = trackCamera && controls_.headGazeFollowEnabled &&
         controls_.headGazeFollowWeight > 1e-4f && bHead_ >= 0;
     const bool rigLogicActive = facialActive && controls_.rigLogicEnabled && rigLogicEvaluator_.loaded();
+    const bool ozzWanted = controls_.ozzAnimationEnabled && ozzRuntime_.isReady();
     const PoseParamsKey key{
         uint8_t(controls_.enabled ? 1 : 0),
         static_cast<uint8_t>(controls_.posePreset),
@@ -4860,6 +5205,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         static_cast<uint8_t>(controls_.facialPerformancePreset),
         uint8_t(controls_.facialPerformanceSpeechEnabled ? 1 : 0),
         uint8_t(controls_.facialPerformanceHeadGazeAccents ? 1 : 0),
+        uint8_t(ozzWanted ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
         facialPerfActive ? facialPerfSerial_ : 0u,
@@ -4973,9 +5319,20 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         return;
     }
 
-    std::vector<float4x4> localMats(n);
-    for (size_t i = 0; i < n; ++i) {
-        localMats[i] = bones_[i].restLocal;
+    const auto animEvalT0 = std::chrono::steady_clock::now();
+    bool ozzPathUsed = false;
+    std::vector<float4x4> localMats;
+    auto ensureLocalMatsInitialized = [&]() {
+        if (localMats.size() == n) {
+            return;
+        }
+        localMats.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            localMats[i] = bones_[i].restLocal;
+        }
+    };
+    if (!ozzWanted || !anyClipDrivenMode) {
+        ensureLocalMatsInitialized();
     }
 
     // ------------------------------------------------------------------------
@@ -5223,30 +5580,39 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             applyWorldDeltaRotation(localMats, fb, float3(0.0f, 0.0f, 1.0f),  8.0f * kDegToRad);
         }
     } else if (clipModeActive) {
-        // M4.1 Skyrim SE 64-bit .hkx (.mcanim.bin) Keyframe Sampling with Rest-Pose Delta Retargeting
-        uint32_t f0 = 0u, f1 = 0u;
-        float frameAlpha = 0.0f;
-        activeClip_->resolveFrameBracket(sampleClipTime, controls_.clipLoop, f0, f1, frameAlpha);
-        const size_t trackCount = std::min(activeClip_->tracks.size(), activeClipTrackToBone_.size());
-        for (size_t ti = 0u; ti < trackCount; ++ti) {
-            const int32_t boneIdx = activeClipTrackToBone_[ti];
-            if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n) {
-                continue;
+        if (ozzWanted && activeClipOzzId_ != UINT32_MAX &&
+            ozzRuntime_.sampleSingle(activeClipOzzId_, sampleClipTime, controls_.clipLoop)) {
+            // M5.1 ozz-animation 4-wide SIMD SamplingJob
+            ozzPathUsed = true;
+        } else if (activeClip_ && activeClip_->valid()) {
+            ensureLocalMatsInitialized();
+            // M4.1 Legacy Scalar Keyframe Sampling with Rest-Pose Delta Retargeting
+            uint32_t f0 = 0u, f1 = 0u;
+            float frameAlpha = 0.0f;
+            activeClip_->resolveFrameBracket(sampleClipTime, controls_.clipLoop, f0, f1, frameAlpha);
+            const size_t trackCount = std::min(activeClip_->tracks.size(), activeClipTrackToBone_.size());
+            for (size_t ti = 0u; ti < trackCount; ++ti) {
+                const int32_t boneIdx = activeClipTrackToBone_[ti];
+                if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n) {
+                    continue;
+                }
+                const auto sample = activeClip_->sampleTrack(static_cast<uint32_t>(ti), f0, f1, frameAlpha);
+                const AnimDecomposedTrs& rest = bones_[boneIdx].restTrs;
+                const float3 pos = sample.hasPos ? (rest.pos + sample.posDelta) : rest.pos;
+                const AnimQuat rot = sample.hasRot
+                    ? (sample.rotRestRelative ? animQuatNormalize(animQuatMul(rest.rot, sample.rot)) : sample.rot)
+                    : rest.rot;
+                const float3 scl = sample.hasScale
+                    ? float3(rest.scale.x * sample.scaleMult.x, rest.scale.y * sample.scaleMult.y, rest.scale.z * sample.scaleMult.z)
+                    : rest.scale;
+                localMats[boneIdx] = animMat4FromTrs(pos, rot, scl);
             }
-            const auto sample = activeClip_->sampleTrack(static_cast<uint32_t>(ti), f0, f1, frameAlpha);
-            const AnimDecomposedTrs& rest = bones_[boneIdx].restTrs;
-            const float3 pos = sample.hasPos ? (rest.pos + sample.posDelta) : rest.pos;
-            const AnimQuat rot = sample.hasRot
-                ? (sample.rotRestRelative ? animQuatNormalize(animQuatMul(rest.rot, sample.rot)) : sample.rot)
-                : rest.rot;
-            const float3 scl = sample.hasScale
-                ? float3(rest.scale.x * sample.scaleMult.x, rest.scale.y * sample.scaleMult.y, rest.scale.z * sample.scaleMult.z)
-                : rest.scale;
-            localMats[boneIdx] = animMat4FromTrs(pos, rot, scl);
+        } else {
+            ensureLocalMatsInitialized();
         }
     }
 
-    // M4.5B Multi-HKX Skeletal Animation State Machine & Choreography Timeline Evaluation
+    // M4.5B / M5.1 Multi-HKX Skeletal Animation State Machine & Choreography Timeline Evaluation
     float smAppliedRootYawDeg = 0.0f;
     bool smSnapshotBlendPending = false;
     float smSnapshotBlendAlpha = 1.0f;
@@ -5295,8 +5661,31 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             smAppliedRootYawDeg = smHeadingYawDeg_;
 
             const BoundAnimClip* inBound = resolveBoundClipForState(seg.state, seg.clipOverride);
+            const float blendScale = std::clamp(controls_.animStateBlendScale, 0.25f, 2.5f);
+            const float blendDur = std::min(seg.blendInSec * blendScale, segDur * 0.48f);
+            const bool canBlendPrev = (segIdx > 0u) ||
+                (controls_.animTimelineLoop && (smTimelineLoopCount_ > 0u ||
+                    (controls_.fixedTimeSeconds >= smTimelineTotalSec_ && smTimelineTotalSec_ > 1e-4f)));
+            const BoundAnimClip* outBound = nullptr;
+            float outTime = 0.0f;
+            bool outLoop = true;
+            float blendAlpha = 1.0f;
+            CharacterAnimStateId outState = CharacterAnimStateId::Idle;
+            if (canBlendPrev && blendDur > 1e-4f && localT < blendDur) {
+                const uint32_t prevIdx = (segIdx == 0u)
+                    ? static_cast<uint32_t>(smTimelineSegments_.size() - 1u)
+                    : (segIdx - 1u);
+                const auto& prevSeg = smTimelineSegments_[prevIdx];
+                outBound = resolveBoundClipForState(prevSeg.state, prevSeg.clipOverride);
+                if (outBound != nullptr) {
+                    outTime = (std::max(prevSeg.durationSec, 0.05f) + localT) * prevSeg.playbackSpeed;
+                    outLoop = prevSeg.loopClip;
+                    blendAlpha = animQuinticSmoothstep(localT / blendDur);
+                    outState = prevSeg.state;
+                }
+            }
+
             if (inBound != nullptr) {
-                sampleBoundClipToLocalMats(*inBound, localT * seg.playbackSpeed, seg.loopClip, localMats);
                 smCurrent_.state = seg.state;
                 smCurrent_.bound = inBound;
                 smCurrent_.clipKey = inBound->clip->name;
@@ -5305,28 +5694,36 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             smLastSegLabel_ = seg.label;
             smLastSegIdx_ = segIdx;
 
-            const float blendScale = std::clamp(controls_.animStateBlendScale, 0.25f, 2.5f);
-            const float blendDur = std::min(seg.blendInSec * blendScale, segDur * 0.48f);
-            const bool canBlendPrev = (segIdx > 0u) ||
-                (controls_.animTimelineLoop && (smTimelineLoopCount_ > 0u ||
-                    (controls_.fixedTimeSeconds >= smTimelineTotalSec_ && smTimelineTotalSec_ > 1e-4f)));
-            if (canBlendPrev && blendDur > 1e-4f && localT < blendDur) {
-                const uint32_t prevIdx = (segIdx == 0u)
-                    ? static_cast<uint32_t>(smTimelineSegments_.size() - 1u)
-                    : (segIdx - 1u);
-                const auto& prevSeg = smTimelineSegments_[prevIdx];
-                const BoundAnimClip* outBound = resolveBoundClipForState(prevSeg.state, prevSeg.clipOverride);
+            if (ozzWanted && inBound != nullptr && inBound->ozzClipId != UINT32_MAX &&
+                (outBound == nullptr || outBound->ozzClipId != UINT32_MAX)) {
+                // M5.1 ozz-animation SIMD SamplingJob + BlendingJob (zero mat4 <-> TRS decomposition!)
                 if (outBound != nullptr) {
-                    // Live dual-clip advance: outgoing clip continues moving smoothly past prevSeg.durationSec by +localT
-                    std::vector<float4x4> outgoingMats;
-                    const float outTime = (std::max(prevSeg.durationSec, 0.05f) + localT) * prevSeg.playbackSpeed;
-                    sampleBoundClipToLocalMats(*outBound, outTime, prevSeg.loopClip, outgoingMats);
-                    const float alpha = animQuinticSmoothstep(localT / blendDur);
-                    blendTrsMats(outgoingMats, localMats, alpha);
-                    smOutgoing_.state = prevSeg.state;
+                    ozzPathUsed = ozzRuntime_.sampleAndBlendTwo(
+                        outBound->ozzClipId, outTime, outLoop,
+                        inBound->ozzClipId, localT * seg.playbackSpeed, seg.loopClip,
+                        blendAlpha);
+                    smOutgoing_.state = outState;
                     smLastOutgoingLabel_ = outBound->clip->label;
                     smLastBlendActive_ = true;
-                    smLastBlendAlpha_ = alpha;
+                    smLastBlendAlpha_ = blendAlpha;
+                } else {
+                    ozzPathUsed = ozzRuntime_.sampleSingle(
+                        inBound->ozzClipId, localT * seg.playbackSpeed, seg.loopClip);
+                }
+            }
+            if (!ozzPathUsed) {
+                ensureLocalMatsInitialized();
+                if (inBound != nullptr) {
+                    sampleBoundClipToLocalMats(*inBound, localT * seg.playbackSpeed, seg.loopClip, localMats);
+                }
+                if (outBound != nullptr) {
+                    std::vector<float4x4> outgoingMats;
+                    sampleBoundClipToLocalMats(*outBound, outTime, outLoop, outgoingMats);
+                    blendTrsMats(outgoingMats, localMats, blendAlpha);
+                    smOutgoing_.state = outState;
+                    smLastOutgoingLabel_ = outBound->clip->label;
+                    smLastBlendActive_ = true;
+                    smLastBlendAlpha_ = blendAlpha;
                 }
             }
         } else {
@@ -5338,7 +5735,6 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 const float inTime = (controls_.fixedTimeSeconds >= 0.0f)
                     ? (controls_.fixedTimeSeconds * clipSpeed * smCurrent_.playbackSpeed)
                     : smCurrent_.clipTimeSec;
-                sampleBoundClipToLocalMats(*smCurrent_.bound, inTime, smCurrent_.loop, localMats);
                 smLastClipLabel_ = smCurrent_.bound->clip->label;
                 smLastSegLabel_ = characterAnimStateDisplayName(smCurrent_.state);
                 smLastSegIdx_ = static_cast<uint32_t>(smCurrent_.state);
@@ -5353,23 +5749,54 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
                 smAppliedRootYawDeg = smHeadingYawDeg_;
 
-                if (smBlendActive_ && smBlendDurationSec_ > 1e-5f) {
-                    const float alpha = animQuinticSmoothstep(smBlendElapsedSec_ / smBlendDurationSec_);
+                const bool liveBlend = smBlendActive_ && smBlendDurationSec_ > 1e-5f;
+                const float alpha = liveBlend ? animQuinticSmoothstep(smBlendElapsedSec_ / smBlendDurationSec_) : 1.0f;
+                if (liveBlend) {
                     smLastBlendActive_ = true;
                     smLastBlendAlpha_ = alpha;
-                    if (smBlendFromSnapshotActive_ && smBlendFromSnapshot_.size() == n) {
-                        // Snapshot already contains previous root heading yaw -> apply new heading first, then blend
+                }
+
+                const bool useSnapBlend = liveBlend && smBlendFromSnapshotActive_ &&
+                    (smBlendFromSnapshot_.size() == n || ozzRuntime_.hasSnapshot());
+                const bool useDualBlend = liveBlend && !useSnapBlend &&
+                    smHasOutgoing_ && smOutgoing_.bound != nullptr && smOutgoing_.bound->clip;
+
+                if (ozzWanted && smCurrent_.bound->ozzClipId != UINT32_MAX &&
+                    (!useDualBlend || smOutgoing_.bound->ozzClipId != UINT32_MAX)) {
+                    if (useDualBlend) {
+                        ozzPathUsed = ozzRuntime_.sampleAndBlendTwo(
+                            smOutgoing_.bound->ozzClipId, smOutgoing_.clipTimeSec, smOutgoing_.loop,
+                            smCurrent_.bound->ozzClipId, inTime, smCurrent_.loop,
+                            alpha);
+                        smLastOutgoingLabel_ = smOutgoing_.bound->clip->label;
+                    } else {
+                        ozzPathUsed = ozzRuntime_.sampleSingle(
+                            smCurrent_.bound->ozzClipId, inTime, smCurrent_.loop);
+                        if (useSnapBlend) {
+                            smSnapshotBlendPending = true;
+                            smSnapshotBlendAlpha = alpha;
+                            smLastOutgoingLabel_ = smOutgoing_.bound && smOutgoing_.bound->clip
+                                ? smOutgoing_.bound->clip->label : std::string("Previous Pose");
+                        }
+                    }
+                }
+                if (!ozzPathUsed) {
+                    ensureLocalMatsInitialized();
+                    sampleBoundClipToLocalMats(*smCurrent_.bound, inTime, smCurrent_.loop, localMats);
+                    if (useSnapBlend) {
                         smSnapshotBlendPending = true;
                         smSnapshotBlendAlpha = alpha;
                         smLastOutgoingLabel_ = smOutgoing_.bound && smOutgoing_.bound->clip
                             ? smOutgoing_.bound->clip->label : std::string("Previous Pose");
-                    } else if (smHasOutgoing_ && smOutgoing_.bound != nullptr && smOutgoing_.bound->clip) {
+                    } else if (useDualBlend) {
                         std::vector<float4x4> outgoingMats;
                         sampleBoundClipToLocalMats(*smOutgoing_.bound, smOutgoing_.clipTimeSec, smOutgoing_.loop, outgoingMats);
                         blendTrsMats(outgoingMats, localMats, alpha);
                         smLastOutgoingLabel_ = smOutgoing_.bound->clip->label;
                     }
                 }
+            } else {
+                ensureLocalMatsInitialized();
             }
         }
     }
@@ -5408,17 +5835,30 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         applyWorldDeltaRotation(localMats, bHead_, float3(0.0f, 0.0f, 1.0f),         gazeRollDeg  * kDegToRad);
     }
 
+    auto applyBoneWorldDelta = [&](int32_t boneIdx, float3 axisWorld, float angleRad) {
+        if (boneIdx < 0 || static_cast<size_t>(boneIdx) >= n || std::abs(angleRad) < 1e-7f) {
+            return;
+        }
+        if (ozzPathUsed) {
+            const float4x4 Rrest = orthonormalize3x3(bones_[boneIdx].restWorld);
+            const float4x4 dLocal = transpose3x3(Rrest) * makeRotationAxisAngle(axisWorld, angleRad) * Rrest;
+            ozzRuntime_.postMultiplyLocalRotMat3(boneIdx, dLocal);
+        } else {
+            applyWorldDeltaRotation(localMats, boneIdx, axisWorld, angleRad);
+        }
+    };
+
     // ------------------------------------------------------------------------
     // Stage 3: Subtle Live Thoracic Breathing Layer (even in BindAPose / Clip mode if enabled)
     // ------------------------------------------------------------------------
     if (breathingApplied && std::abs(breathPhase) > 1e-6f) {
         const float bp = breathPhase;
-        applyWorldDeltaRotation(localMats, bSpine1_, float3(1.0f, 0.0f, 0.0f), -0.9f * bp * kDegToRad);
-        applyWorldDeltaRotation(localMats, bSpine2_, float3(1.0f, 0.0f, 0.0f), -1.3f * bp * kDegToRad);
-        applyWorldDeltaRotation(localMats, bLClav_,  float3(0.0f, 0.0f, 1.0f),  0.8f * bp * kDegToRad);
-        applyWorldDeltaRotation(localMats, bRClav_,  float3(0.0f, 0.0f, 1.0f), -0.8f * bp * kDegToRad);
+        applyBoneWorldDelta(bSpine1_, float3(1.0f, 0.0f, 0.0f), -0.9f * bp * kDegToRad);
+        applyBoneWorldDelta(bSpine2_, float3(1.0f, 0.0f, 0.0f), -1.3f * bp * kDegToRad);
+        applyBoneWorldDelta(bLClav_,  float3(0.0f, 0.0f, 1.0f),  0.8f * bp * kDegToRad);
+        applyBoneWorldDelta(bRClav_,  float3(0.0f, 0.0f, 1.0f), -0.8f * bp * kDegToRad);
         // Subtle head counter-stabilization so gaze stays calm while chest breathes
-        applyWorldDeltaRotation(localMats, bHead_,   float3(1.0f, 0.0f, 0.0f),  1.2f * bp * kDegToRad);
+        applyBoneWorldDelta(bHead_,   float3(1.0f, 0.0f, 0.0f),  1.2f * bp * kDegToRad);
     }
 
     // Apply COM translation in world space (conjugating through parent of COM)
@@ -5426,61 +5866,101 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         const int32_t p = bones_[bCom_].parent;
         const float4x4 RparentT = (p >= 0) ? transpose3x3(orthonormalize3x3(bones_[p].restWorld)) : float4x4::Identity();
         const float4 dLocal = RparentT * float4(comShift.x, comShift.y, comShift.z, 0.0f);
-        localMats[bCom_].AddTranslation(float3(dLocal.x, dLocal.y, dLocal.z));
+        if (ozzPathUsed) {
+            ozzRuntime_.addLocalTranslation(bCom_, float3(dLocal.x, dLocal.y, dLocal.z));
+        } else {
+            localMats[bCom_].AddTranslation(float3(dLocal.x, dLocal.y, dLocal.z));
+        }
     }
 
     // M4.5B Apply smooth Turn root heading yaw around world +Y onto NPC Root [Root]
     if (stateMachineActive && bRoot_ >= 0 && std::abs(smAppliedRootYawDeg) > 1e-4f) {
-        applyWorldDeltaRotation(localMats, bRoot_, float3(0.0f, 1.0f, 0.0f), smAppliedRootYawDeg * kDegToRad);
+        applyBoneWorldDelta(bRoot_, float3(0.0f, 1.0f, 0.0f), smAppliedRootYawDeg * kDegToRad);
     }
 
     // M4.5B Inertial-safe snapshot blend (used when entering State Machine from procedural pose or mid-blend interrupt)
-    if (smSnapshotBlendPending && smBlendFromSnapshot_.size() == n && smSnapshotBlendAlpha < 0.9999f) {
-        for (size_t i = 0u; i < n; ++i) {
-            const AnimDecomposedTrs targetTrs = animDecomposeMat4(localMats[i]);
-            const AnimDecomposedTrs& fromTrs = smBlendFromSnapshot_[i];
-            const float3 blendedPos = fromTrs.pos * (1.0f - smSnapshotBlendAlpha) + targetTrs.pos * smSnapshotBlendAlpha;
-            const AnimQuat blendedRot = animQuatSlerp(fromTrs.rot, targetTrs.rot, smSnapshotBlendAlpha);
-            const float3 blendedScl = fromTrs.scale * (1.0f - smSnapshotBlendAlpha) + targetTrs.scale * smSnapshotBlendAlpha;
-            localMats[i] = animMat4FromTrs(blendedPos, blendedRot, blendedScl);
+    if (smSnapshotBlendPending && smSnapshotBlendAlpha < 0.9999f) {
+        if (ozzPathUsed && ozzRuntime_.hasSnapshot()) {
+            ozzRuntime_.blendFromSnapshotToWorking(smSnapshotBlendAlpha);
+        } else if (!ozzPathUsed && smBlendFromSnapshot_.size() == n) {
+            for (size_t i = 0u; i < n; ++i) {
+                const AnimDecomposedTrs targetTrs = animDecomposeMat4(localMats[i]);
+                const AnimDecomposedTrs& fromTrs = smBlendFromSnapshot_[i];
+                const float3 blendedPos = fromTrs.pos * (1.0f - smSnapshotBlendAlpha) + targetTrs.pos * smSnapshotBlendAlpha;
+                const AnimQuat blendedRot = animQuatSlerp(fromTrs.rot, targetTrs.rot, smSnapshotBlendAlpha);
+                const float3 blendedScl = fromTrs.scale * (1.0f - smSnapshotBlendAlpha) + targetTrs.scale * smSnapshotBlendAlpha;
+                localMats[i] = animMat4FromTrs(blendedPos, blendedRot, blendedScl);
+            }
         }
     }
 
     // ------------------------------------------------------------------------
     // Stage 3.5: M4.1 Smooth TRS Cross-Fade Blending (Pose <-> Clip / Pose <-> StateMachine)
     // ------------------------------------------------------------------------
-    if (crossFadeActive_ && crossFadeFromTrs_.size() == n && crossFadeAlpha < 0.9999f) {
-        for (size_t i = 0u; i < n; ++i) {
-            const AnimDecomposedTrs targetTrs = animDecomposeMat4(localMats[i]);
-            const AnimDecomposedTrs& fromTrs = crossFadeFromTrs_[i];
-            const float3 blendedPos = fromTrs.pos * (1.0f - crossFadeAlpha) + targetTrs.pos * crossFadeAlpha;
-            const AnimQuat blendedRot = animQuatSlerp(fromTrs.rot, targetTrs.rot, crossFadeAlpha);
-            const float3 blendedScl = fromTrs.scale * (1.0f - crossFadeAlpha) + targetTrs.scale * crossFadeAlpha;
-            localMats[i] = animMat4FromTrs(blendedPos, blendedRot, blendedScl);
+    if (crossFadeActive_ && crossFadeAlpha < 0.9999f) {
+        if (ozzPathUsed && ozzRuntime_.hasSnapshot()) {
+            ozzRuntime_.blendFromSnapshotToWorking(crossFadeAlpha);
+        } else if (!ozzPathUsed && crossFadeFromTrs_.size() == n) {
+            for (size_t i = 0u; i < n; ++i) {
+                const AnimDecomposedTrs targetTrs = animDecomposeMat4(localMats[i]);
+                const AnimDecomposedTrs& fromTrs = crossFadeFromTrs_[i];
+                const float3 blendedPos = fromTrs.pos * (1.0f - crossFadeAlpha) + targetTrs.pos * crossFadeAlpha;
+                const AnimQuat blendedRot = animQuatSlerp(fromTrs.rot, targetTrs.rot, crossFadeAlpha);
+                const float3 blendedScl = fromTrs.scale * (1.0f - crossFadeAlpha) + targetTrs.scale * crossFadeAlpha;
+                localMats[i] = animMat4FromTrs(blendedPos, blendedRot, blendedScl);
+            }
         }
     }
 
     // Measure live frame-to-frame XPMSSE bone angular continuity (deg) for transition verification telemetry
-    if (poseEvaluated_ && !resetHistoryNextFrame_ && lastEvaluatedLocalMats_.size() == n) {
-        float maxStepDeg = 0.0f;
-        const size_t checkBones = std::min<size_t>(n, xpmsseBoneCount_ > 0u ? xpmsseBoneCount_ : n);
-        for (size_t i = 0u; i < checkBones; ++i) {
-            const AnimQuat qPrev = animQuatFromMat3(lastEvaluatedLocalMats_[i]);
-            const AnimQuat qCurr = animQuatFromMat3(localMats[i]);
-            const float d = std::min(1.0f, std::abs(qPrev.x * qCurr.x + qPrev.y * qCurr.y + qPrev.z * qCurr.z + qPrev.w * qCurr.w));
-            const float angDeg = 2.0f * std::acos(d) * kRadToDeg;
-            if (angDeg > maxStepDeg) {
-                maxStepDeg = angDeg;
+    if (ozzPathUsed) {
+        lastMaxBoneStepDeg_ = ozzRuntime_.computeMaxBoneStepDegAndUpdatePrev(poseEvaluated_ && !resetHistoryNextFrame_);
+    } else {
+        if (poseEvaluated_ && !resetHistoryNextFrame_ && lastEvaluatedLocalMats_.size() == n) {
+            float maxStepDeg = 0.0f;
+            const size_t checkBones = std::min<size_t>(n, xpmsseBoneCount_ > 0u ? xpmsseBoneCount_ : n);
+            for (size_t i = 0u; i < checkBones; ++i) {
+                const AnimQuat qPrev = animQuatFromMat3(lastEvaluatedLocalMats_[i]);
+                const AnimQuat qCurr = animQuatFromMat3(localMats[i]);
+                const float d = std::min(1.0f, std::abs(qPrev.x * qCurr.x + qPrev.y * qCurr.y + qPrev.z * qCurr.z + qPrev.w * qCurr.w));
+                const float angDeg = 2.0f * std::acos(d) * kRadToDeg;
+                if (angDeg > maxStepDeg) {
+                    maxStepDeg = angDeg;
+                }
+            }
+            lastMaxBoneStepDeg_ = maxStepDeg;
+        } else {
+            lastMaxBoneStepDeg_ = 0.0f;
+        }
+        lastEvaluatedLocalMats_ = localMats;
+    }
+
+    // Custom SMP & VirtualEye suffix FK refresh (indices xpmsseBoneCount_ .. n - 1)
+    auto refreshCustomSuffixBones = [&]() {
+        const size_t startIdx = std::min<size_t>(xpmsseBoneCount_, n);
+        for (size_t i = startIdx; i < n; ++i) {
+            const int32_t p = bones_[i].parent;
+            if (p >= 0 && static_cast<size_t>(p) < n) {
+                currentWorldMats_[i] = currentWorldMats_[p] * bones_[i].restLocal;
+            } else {
+                currentWorldMats_[i] = bones_[i].restLocal;
             }
         }
-        lastMaxBoneStepDeg_ = maxStepDeg;
-    } else {
-        lastMaxBoneStepDeg_ = 0.0f;
-    }
-    lastEvaluatedLocalMats_ = localMats;
+        for (size_t i = startIdx; i < n; ++i) {
+            const int32_t p = bones_[i].parent;
+            if (p >= 0 && static_cast<size_t>(p) > i && static_cast<size_t>(p) < n) {
+                currentWorldMats_[i] = currentWorldMats_[p] * bones_[i].restLocal;
+            }
+        }
+    };
 
-    // Forward Kinematics pass 1
+    // Forward Kinematics pass 1 (ozz SIMD LocalToModelJob vs legacy scalar FK)
     auto runFk = [&]() {
+        if (ozzPathUsed) {
+            ozzRuntime_.runLocalToModel(currentWorldMats_);
+            refreshCustomSuffixBones();
+            return;
+        }
         for (size_t i = 0; i < n; ++i) {
             const int32_t p = bones_[i].parent;
             if (p >= 0 && static_cast<size_t>(p) < n) {
@@ -5498,6 +5978,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         }
     };
     runFk();
+
+    // Record exact Sampling + Blending + FK CPU latency (microseconds) for ozz vs legacy comparison
+    {
+        const float evalUs = std::chrono::duration<float, std::micro>(
+            std::chrono::steady_clock::now() - animEvalT0).count();
+        lastEvalUsedOzz_ = ozzPathUsed;
+        lastAnimEvalUs_ = evalUs;
+        if (ozzPathUsed) {
+            lastOzzEvalUs_ = evalUs;
+        } else if (anyClipDrivenMode) {
+            lastLegacyEvalUs_ = evalUs;
+        }
+    }
 
     // ------------------------------------------------------------------------
     // Stage 4: 2-Bone Analytical Leg IK + Ground Pinning + Foot Leveling
@@ -5518,24 +6011,34 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float3 curRFoot = matrixTranslation(currentWorldMats_[bRFoot_]);
             if (curLFoot.y < floorLFootY - 0.001f) {
                 const float3 clampedL(curLFoot.x, floorLFootY, curLFoot.z);
-                solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, clampedL, +0.10f);
+                solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, clampedL, +0.10f,
+                    ozzPathUsed ? &ozzRuntime_ : nullptr);
                 clipLegAdjusted = true;
             }
             if (curRFoot.y < floorRFootY - 0.001f) {
                 const float3 clampedR(curRFoot.x, floorRFootY, curRFoot.z);
-                solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, clampedR, -0.10f);
+                solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, clampedR, -0.10f,
+                    ozzPathUsed ? &ozzRuntime_ : nullptr);
                 clipLegAdjusted = true;
             }
         }
         if (anklePlantarRad > 1e-5f) {
-            applyWorldDeltaRotation(localMats, bLFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
-            applyWorldDeltaRotation(localMats, bRFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
-            applyWorldDeltaRotation(localMats, bLToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
-            applyWorldDeltaRotation(localMats, bRToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
+            applyBoneWorldDelta(bLFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
+            applyBoneWorldDelta(bRFoot_, float3(1.0f, 0.0f, 0.0f),  anklePlantarRad);
+            applyBoneWorldDelta(bLToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
+            applyBoneWorldDelta(bRToe_,  float3(1.0f, 0.0f, 0.0f), -anklePlantarRad * 0.85f);
+            if (ozzPathUsed) {
+                ozzRuntime_.runLocalToModelSubtree(bLFoot_, currentWorldMats_);
+                ozzRuntime_.runLocalToModelSubtree(bRFoot_, currentWorldMats_);
+            }
             clipLegAdjusted = true;
         }
         if (clipLegAdjusted) {
-            runFk();
+            if (ozzPathUsed) {
+                refreshCustomSuffixBones();
+            } else {
+                runFk();
+            }
         }
     } else {
         const bool applyLegIk = controls_.legIkEnabled &&
@@ -5707,7 +6210,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
                 const float4x4 Rcurr = orthonormalize3x3(currentWorldMats_[boneIdx]);
                 const float4x4 RdeltaLocal = transpose3x3(Rcurr) * RdeltaW * Rcurr;
-                localMats[boneIdx] = localMats[boneIdx] * RdeltaLocal;
+                if (ozzPathUsed) {
+                    ozzRuntime_.postMultiplyLocalRotMat3(boneIdx, RdeltaLocal);
+                } else {
+                    localMats[boneIdx] = localMats[boneIdx] * RdeltaLocal;
+                }
             };
 
             const bool hasNeck = (bNeck_ >= 0 && static_cast<size_t>(bNeck_) < n);
@@ -5719,15 +6226,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
             if (hasSpine2) {
                 applyLiveWorldDelta(bSpine2_, smoothedHeadGazeYawDeg_ * wSpine, smoothedHeadGazePitchDeg_ * (wSpine * 0.75f), 0.0f);
-                runFk();
+                if (ozzPathUsed) { ozzRuntime_.runLocalToModelSubtree(bSpine2_, currentWorldMats_); } else { runFk(); }
             }
             if (hasNeck) {
                 applyLiveWorldDelta(bNeck_, smoothedHeadGazeYawDeg_ * wNeck, smoothedHeadGazePitchDeg_ * wNeck, 0.0f);
-                runFk();
+                if (ozzPathUsed) { ozzRuntime_.runLocalToModelSubtree(bNeck_, currentWorldMats_); } else { runFk(); }
             }
             if (bHead_ >= 0 && static_cast<size_t>(bHead_) < n) {
                 applyLiveWorldDelta(bHead_, smoothedHeadGazeYawDeg_ * wHead, smoothedHeadGazePitchDeg_ * (1.0f - wSpine * 0.75f - wNeck), smoothedHeadGazeRollDeg_);
-                runFk();
+                if (ozzPathUsed) { ozzRuntime_.runLocalToModelSubtree(bHead_, currentWorldMats_); } else { runFk(); }
+            }
+            if (ozzPathUsed) {
+                // Propagate turned Spine2/Head into VirtualEye eyeballs & upper-body SMP cloth bones
+                refreshCustomSuffixBones();
             }
         }
     }

@@ -62,3 +62,6 @@
 [submodule "External/OpenRigLogic"]
 	path = External/OpenRigLogic
 	url = https://github.com/EpicGames/OpenRigLogic.git
+[submodule "External/ozz-animation"]
+	path = External/ozz-animation
+	url = https://github.com/guillaumeblanc/ozz-animation.git

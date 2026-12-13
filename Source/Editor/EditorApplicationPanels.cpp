@@ -1442,6 +1442,21 @@ void EditorApplication::drawCharacterRigPanel()
             st.facialPerformanceTimeSeconds,
             st.facialPerformanceDurationSeconds);
     }
+    if (st.ozzCompiledIn) {
+        const double compPct = (st.ozzTotalSourceBytes > 0u)
+            ? (100.0 * static_cast<double>(st.ozzTotalCompressedBytes) / static_cast<double>(st.ozzTotalSourceBytes))
+            : 0.0;
+        ImGui::TextDisabled(
+            "ozz-animation (M5.1): %s (%u jnts / %u SoA | %u clips, %.1f KiB [%.0f%%] | %.1f us%s)",
+            st.ozzActive ? "SIMD Active" : "Legacy Scalar",
+            st.ozzJointCount,
+            st.ozzSoaJointCount,
+            st.ozzCachedClipCount,
+            static_cast<double>(st.ozzTotalCompressedBytes) / 1024.0,
+            compPct,
+            st.lastAnimEvalMicroseconds,
+            (st.lastOzzEvalMicroseconds > 0.0f && st.lastLegacyEvalMicroseconds > 0.0f) ? " A/B" : "");
+    }
     if (st.hasRigLogicDna) {
         ImGui::TextDisabled("OpenRigLogic DNA: %s (%s | GUI %u, Raw %u, PSD %u, Jnt %u, BS %u, Map %u | %.2f us)",
             st.rigLogicDnaName.c_str(),
@@ -1649,6 +1664,19 @@ void EditorApplication::drawCharacterRigPanel()
         ctrlChanged |= ImGui::Checkbox("Turn Root Heading Yaw##AnimSM", &ctrl.animApplyTurnRootYaw);
         ImGui::SameLine();
         ctrlChanged |= ImGui::Checkbox("Floor Contact IK##AnimSM", &ctrl.clipFloorContactIk);
+        if (st.ozzCompiledIn) {
+            ctrlChanged |= ImGui::Checkbox("ozz-animation SIMD Backend (M5.1)##AnimSM", &ctrl.ozzAnimationEnabled);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Checked: 4-wide SIMD SamplingJob + BlendingJob + LocalToModelJob with auto-compressed .ozz cache.\n"
+                    "Unchecked: Legacy scalar .mcanim.bin evaluator for 1:1 A/B verification.");
+            }
+            if (st.lastOzzEvalMicroseconds > 0.0f || st.lastLegacyEvalMicroseconds > 0.0f) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("ozz %.1fus / legacy %.1fus",
+                    st.lastOzzEvalMicroseconds, st.lastLegacyEvalMicroseconds);
+            }
+        }
         ctrlChanged |= ImGui::SliderFloat("Playback Speed##AnimSM", &ctrl.clipPlaybackSpeed, 0.10f, 2.50f, "%.2fx");
 
         if (!discoveredAnimationClips_.empty() && ImGui::TreeNode("State Clip Bindings##AnimSM")) {

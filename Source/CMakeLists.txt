@@ -52,6 +52,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/DistanceField/MeshDistanceFieldGPU.cpp
     Runtime/Render/Debug/GPUDebugProbe.cpp
     Runtime/Render/Core/CharacterRigLogicEvaluator.cpp
+    Runtime/Render/Core/CharacterOzzRuntime.cpp
     Runtime/Render/Core/ComputeResourceEncoder.cpp
     Runtime/Render/Core/ColorGrading.cpp
     Runtime/Render/Core/ACESTables.cpp
@@ -286,6 +287,13 @@ if(TARGET RigLogic::riglogic4)
     target_compile_definitions(MetallicRuntimeRender PUBLIC METALLIC_HAS_OPENRIGLOGIC=1)
 else()
     target_compile_definitions(MetallicRuntimeRender PUBLIC METALLIC_HAS_OPENRIGLOGIC=0)
+endif()
+
+if(TARGET ozz_animation_offline AND TARGET ozz_animation AND TARGET ozz_base)
+    target_link_libraries(MetallicRuntimeRender PRIVATE ozz_animation_offline ozz_animation ozz_base)
+    target_compile_definitions(MetallicRuntimeRender PUBLIC METALLIC_HAS_OZZ_ANIMATION=1)
+else()
+    target_compile_definitions(MetallicRuntimeRender PUBLIC METALLIC_HAS_OZZ_ANIMATION=0)
 endif()
 
 # Reserved NTC resource preparation is opt-in and has no ordinary renderer callers.

@@ -22,6 +22,7 @@ include(cmake/CompilerLauncher.cmake)
 
 option(METALLIC_ENABLE_OPENUSD "Enable USD scene import" ON)
 option(METALLIC_ENABLE_OPENRIGLOGIC "Enable OpenRigLogic DNA facial and rig evaluation" ON)
+option(METALLIC_ENABLE_OZZ_ANIMATION "Enable ozz-animation SIMD skeletal animation runtime and offline builder" ON)
 option(METALLIC_ENABLE_NRD "Enable NVIDIA NRD denoising" ON)
 option(METALLIC_ENABLE_NVIDIA_SDKS "Enable optional NVIDIA SDK integrations" ON)
 option(METALLIC_ENABLE_RTXCR "Enable locally available RTXCR material, geometry and reference assets" ON)
@@ -147,6 +148,14 @@ if(METALLIC_ENABLE_OPENRIGLOGIC)
         "External/OpenRigLogic"
         "${CMAKE_SOURCE_DIR}/External/OpenRigLogic/CMakeLists.txt"
         "OpenRigLogic"
+    )
+endif()
+
+if(METALLIC_ENABLE_OZZ_ANIMATION)
+    ensure_git_submodule(
+        "External/ozz-animation"
+        "${CMAKE_SOURCE_DIR}/External/ozz-animation/CMakeLists.txt"
+        "ozz-animation"
     )
 endif()
 

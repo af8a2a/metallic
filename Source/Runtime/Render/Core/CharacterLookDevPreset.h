@@ -164,6 +164,8 @@ struct CharacterLookDevRigState {
     bool animApplyTurnRootYaw = true;
     bool animTimelineSyncExpressions = true;
     float animStateBlendScale = 1.0f;
+    // M5.1 ozz-animation SIMD Backend
+    bool ozzAnimationEnabled = true;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -943,6 +945,7 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.animApplyTurnRootYaw = controls.animApplyTurnRootYaw;
     state.animTimelineSyncExpressions = controls.animTimelineSyncExpressions;
     state.animStateBlendScale = controls.animStateBlendScale;
+    state.ozzAnimationEnabled = controls.ozzAnimationEnabled;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1043,6 +1046,7 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.animApplyTurnRootYaw = state.animApplyTurnRootYaw;
     inOutControls.animTimelineSyncExpressions = state.animTimelineSyncExpressions;
     inOutControls.animStateBlendScale = detail::finiteOrClamp(state.animStateBlendScale, 1.0f, 0.25f, 2.5f);
+    inOutControls.ozzAnimationEnabled = state.ozzAnimationEnabled;
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1267,6 +1271,7 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"animApplyTurnRootYaw", rig.animApplyTurnRootYaw},
             {"animTimelineSyncExpressions", rig.animTimelineSyncExpressions},
             {"animStateBlendScale", detail::finiteOrClamp(rig.animStateBlendScale, 1.0f, 0.25f, 2.5f)},
+            {"ozzAnimationEnabled", rig.ozzAnimationEnabled},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1510,6 +1515,7 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "animApplyTurnRootYaw", dst.animApplyTurnRootYaw, "rig", outError) ||
             !detail::readOptionalBool(r, "animTimelineSyncExpressions", dst.animTimelineSyncExpressions, "rig", outError) ||
             !detail::readOptionalFloat(r, "animStateBlendScale", 0.25f, 2.5f, dst.animStateBlendScale, "rig", outError) ||
+            !detail::readOptionalBool(r, "ozzAnimationEnabled", dst.ozzAnimationEnabled, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||

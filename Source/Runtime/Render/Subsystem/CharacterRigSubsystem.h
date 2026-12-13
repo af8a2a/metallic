@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/CharacterAnimationClip.h"
 #include "Runtime/Render/Core/CharacterAnimationStateMachine.h"
 #include "Runtime/Render/Core/CharacterFacialPerformance.h"
+#include "Runtime/Render/Core/CharacterOzzRuntime.h"
 #include "Runtime/Render/Core/CharacterRigLogicEvaluator.h"
 #include "Runtime/Render/Core/CharacterSkinningParameters.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
@@ -142,6 +143,20 @@ struct CharacterRigStatus {
     float facialPerformanceTimeSeconds = 0.0f;
     float facialPerformanceDurationSeconds = 0.0f;
     float facialPerformanceSpeechEnvelope = 0.0f;
+    // M5.1 ozz-animation SIMD Runtime Telemetry
+    bool ozzCompiledIn = false;
+    bool ozzActive = false;
+    uint32_t ozzJointCount = 0u;
+    uint32_t ozzSoaJointCount = 0u;
+    uint32_t ozzCachedClipCount = 0u;
+    uint32_t ozzDiskCacheHitCount = 0u;
+    uint32_t ozzBakedClipCount = 0u;
+    uint32_t ozzNativeOzzClipCount = 0u;
+    uint64_t ozzTotalSourceBytes = 0u;
+    uint64_t ozzTotalCompressedBytes = 0u;
+    float lastAnimEvalMicroseconds = 0.0f;
+    float lastOzzEvalMicroseconds = 0.0f;
+    float lastLegacyEvalMicroseconds = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -220,6 +235,8 @@ struct CharacterRigRuntimeControls {
     bool animApplyTurnRootYaw = true;        // Sweep root heading smoothly during Turn states
     bool animTimelineSyncExpressions = true; // Sync facial expression presets with timeline cues
     float animStateBlendScale = 1.0f;        // Multiplier for transition cross-fade durations [0.25..2.5]
+    // M5.1 ozz-animation SIMD Sampling, Blending & Local-to-Model Backend
+    bool ozzAnimationEnabled = true;         // Use ozz-animation SIMD backend when available (toggle for A/B validation)
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -294,8 +311,26 @@ public:
     bool setRigLogicGuiControlByName(std::string_view name, float value);
     void resetRigLogicGuiControls();
     std::map<std::string, float> exportActiveRigLogicGuiControls(float epsilon = 1e-4f) const;
-    bool hasLoadedAnimationClip() const { return activeClip_ && activeClip_->valid(); }
+    bool hasLoadedAnimationClip() const {
+        return (activeClip_ && activeClip_->valid()) || activeClipOzzId_ != UINT32_MAX;
+    }
     const CharacterAnimationClip* activeAnimationClip() const { return activeClip_.get(); }
+    bool isOzzAnimationActive() const { return ozzRuntime_.isReady() && controls_.ozzAnimationEnabled; }
+    const CharacterOzzRuntime& ozzRuntime() const { return ozzRuntime_; }
+    const std::vector<float4x4>& currentWorldMatrices() const { return currentWorldMats_; }
+    uint32_t baseXpmsseBoneCount() const { return xpmsseBoneCount_; }
+    struct OzzBenchmarkCase {
+        std::string label;
+        float sampleTimeSec = 0.0f;
+        bool dualClipBlending = false;
+        float ozzMeanUs = 0.0f;
+        float legacyMeanUs = 0.0f;
+        float speedupRatio = 1.0f;
+        float maxBonePosDiffMm = 0.0f;
+        float maxBoneRotDiffDeg = 0.0f;
+        std::string worstBoneName;
+    };
+    std::vector<OzzBenchmarkCase> runOzzVsLegacyBenchmark(uint32_t iterationsPerCase = 400u);
     const std::filesystem::path& animationsSearchDirectory() const { return animationsSearchDir_; }
     Result<> loadAnimationClip(
         const std::filesystem::path& clipPath,
@@ -552,6 +587,7 @@ private:
         std::shared_ptr<CharacterAnimationClip> clip;
         std::vector<int32_t> trackToBone;
         uint32_t matchedTrackCount = 0u;
+        uint32_t ozzClipId = UINT32_MAX;
     };
     struct StateMachineSlot {
         CharacterAnimStateId state = CharacterAnimStateId::Idle;
@@ -596,7 +632,8 @@ private:
         int32_t footIdx,
         int32_t toeIdx,
         float3 targetFootWorldPos,
-        float poleForwardBias) const;
+        float poleForwardBias,
+        CharacterOzzRuntime* ozzRuntime = nullptr) const;
 
     Device* device_ = nullptr;
     RenderSubsystemHost* host_ = nullptr;
@@ -658,12 +695,21 @@ private:
     std::shared_ptr<CharacterAnimationClip> activeClip_;
     std::vector<int32_t> activeClipTrackToBone_;
     uint32_t activeClipMatchedTrackCount_ = 0u;
+    uint32_t activeClipOzzId_ = UINT32_MAX;
     uint64_t activeClipSerial_ = 0u;
     float clipTimeSeconds_ = 0.0f;
     std::vector<AnimDecomposedTrs> crossFadeFromTrs_;
     float crossFadeElapsedSec_ = 0.0f;
     float crossFadeDurationSec_ = 0.0f;
     bool crossFadeActive_ = false;
+
+    // M5.1 ozz-animation SIMD Runtime & Auto-Cached Clip Engine
+    CharacterOzzRuntime ozzRuntime_;
+    std::vector<CharacterOzzBoneDesc> ozzBaseBones_;
+    bool lastEvalUsedOzz_ = false;
+    float lastAnimEvalUs_ = 0.0f;
+    float lastOzzEvalUs_ = 0.0f;
+    float lastLegacyEvalUs_ = 0.0f;
 
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;

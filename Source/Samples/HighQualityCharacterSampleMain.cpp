@@ -164,6 +164,8 @@ void printUsage()
         "  --facial-no-speech           Disable M4.5C speech visemes (keep emotional arc & brow/gaze cues)\n"
         "  --facial-no-sync-body        Run M4.5C facial performance on independent clock instead of body timeline lock\n"
         "  --capture-m45c-showcase <dir> Capture 10-shot M4.5C facial performance, viseme speech & body co-performance suite to <dir>\n"
+        "  --ozz / --no-ozz             Enable or bypass M5.1 ozz-animation SIMD runtime (A/B validation vs legacy scalar)\n"
+        "  --capture-m51-ozz-bench <dir> Run M5.1 ozz-animation vs Legacy CPU benchmark, 260-bone parity & 4x A/B GPU regression to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -4931,6 +4933,434 @@ int runM45CFacialPerfShowcaseCapture(
     return 0;
 }
 
+int runM51OzzBenchmarkAndRegressionCapture(
+    const std::string& sampleId,
+    const std::string& explicitScenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLighting,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M51OzzBench] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!explicitScenePath.empty() && !setRenderSampleScenePath(sample, explicitScenePath, log)) {
+        spdlog::error("[M51OzzBench] Failed to override scene '{}': {}", explicitScenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M51OzzBench] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.posePreset = CharacterPosePreset::AnimationStateMachine;
+    initRig.animTimelinePreset = CharacterAnimTimelinePreset::RunwayShowcase;
+    initRig.facialPerformancePreset = CharacterFacialPerformancePreset::RunwayCoPerformance;
+    initRig.facialPerformanceSyncBodyTimeline = true;
+    initRig.facialPerformanceSpeechEnabled = true;
+    initRig.facialPerformanceHeadGazeAccents = true;
+    initRig.ozzAnimationEnabled = true;
+    initRig.facialAnimationEnabled = true;
+    initRig.rigLogicEnabled = true;
+    initRig.dynamicWrinklesEnabled = true;
+    initRig.eyeOpticsEnabled = true;
+    initRig.tearLineWetnessEnabled = true;
+    initRig.cheekBlushEnabled = true;
+    initRig.autoBlinkEnabled = false;
+    initRig.eyeMicroSaccadesEnabled = false;
+    initRig.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+    initRig.headGazeFollowEnabled = true;
+    initRig.headGazeFollowWeight = 0.72f;
+    initRig.headGazeSmoothingSec = 0.0f;
+    initRig.clipPlaying = false;
+    initRig.facialPerformancePlaying = false;
+    initRig.smpPhysicsEnabled = true;
+    initRig.smpWindStrength = 0.35f;
+    initRig.softBodyEnabled = true;
+    initRig.fixedTimeSeconds = 0.0f;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M51OzzBench] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M51OzzBench] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M51OzzBench] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    StudioLightingControls effectiveLight = studioLighting;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::DualRimWarmCool;
+        effectiveLight.rigAzimuthOffsetDeg = 22.0f;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    // Bootstrap 1 frame so CharacterRigSubsystem loads skeleton, ozz skeleton/clips & OpenRigLogic DNA
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+        bootCamCtrl.focalLengthMm = 50.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        (void)bootView.setCameraProperties(bootCam);
+        (void)bootView.setRenderResolution(kWidth, kHeight);
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootG = sample.graph;
+        if (auto* vb = bootG.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootG.findNode("Strands")) { st->properties["camera"] = bootCam; }
+        if (auto* as = bootG.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        bootG.markDirty();
+        if (!preview.render(bootG, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[M51OzzBench] Bootstrap frame failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig() || !rig->isOzzAnimationActive()) {
+        spdlog::error("[M51OzzBench] CharacterRigSubsystem or ozz-animation backend unavailable.");
+        return 1;
+    }
+
+    std::error_code mkEc;
+    std::filesystem::create_directories(outDir, mkEc);
+
+    // ------------------------------------------------------------------------
+    // Part 1: 400-Iteration Pure CPU Benchmark + Exact 260-Bone World Parity
+    // ------------------------------------------------------------------------
+    const auto benchCases = rig->runOzzVsLegacyBenchmark(400u);
+    nlohmann::json cpuBenchJson = nlohmann::json::array();
+    double sumOzzUs = 0.0, sumLegacyUs = 0.0;
+    float worstPosMmAll = 0.0f, worstRotDegAll = 0.0f;
+    for (const auto& c : benchCases) {
+        sumOzzUs += static_cast<double>(c.ozzMeanUs);
+        sumLegacyUs += static_cast<double>(c.legacyMeanUs);
+        worstPosMmAll = std::max(worstPosMmAll, c.maxBonePosDiffMm);
+        worstRotDegAll = std::max(worstRotDegAll, c.maxBoneRotDiffDeg);
+        cpuBenchJson.push_back({
+            {"label", c.label},
+            {"sampleTimeSec", c.sampleTimeSec},
+            {"dualClipBlending", c.dualClipBlending},
+            {"ozzMeanUs", c.ozzMeanUs},
+            {"legacyMeanUs", c.legacyMeanUs},
+            {"speedupRatio", c.speedupRatio},
+            {"maxBonePosDiffMm", c.maxBonePosDiffMm},
+            {"maxBoneRotDiffDeg", c.maxBoneRotDiffDeg},
+            {"worstBoneName", c.worstBoneName},
+        });
+        spdlog::info(
+            "[M51OzzBench][CPU] {:28s} | ozz={:6.2f}us vs legacy={:6.2f}us ({:.2f}x) | 260-bone parity: maxPos={:.4f}mm maxRot={:.4f}deg ({})",
+            c.label, c.ozzMeanUs, c.legacyMeanUs, c.speedupRatio,
+            c.maxBonePosDiffMm, c.maxBoneRotDiffDeg, c.worstBoneName);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2: 4 Full 1920x1080 RTX 5070 Ti A/B Visual Regression Pairs (ozz vs Legacy)
+    // ------------------------------------------------------------------------
+    struct M51Shot {
+        const char* name;
+        const char* desc;
+        float targetTimeSec;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        float orbitAzimuthDeg;
+        float orbitElevationDeg;
+        float distanceScale;
+        float targetHeightOffsetM;
+    };
+    const std::vector<M51Shot> shots = {
+        {
+            "01_Walk_Stride",
+            "Single-Clip Locomotion (t=3.50s Walk Stride)",
+            3.50f, CharacterCameraPreset::FullBodyFront, 50.0f, 12.0f, 2.0f, 1.02f, 0.02f,
+        },
+        {
+            "02_WalkToTurn_DualBlend",
+            "Live Dual-Clip C2 BlendingJob (t=5.32s Walk -> TurnLeft + Root Yaw)",
+            5.32f, CharacterCameraPreset::FullBodyFront, 50.0f, 10.0f, 2.0f, 1.02f, 0.02f,
+        },
+        {
+            "03_HipPose34_Wink",
+            "3/4 Hip Pose +65d Yaw + RaceMenu Gaze + M4.5C Playful Wink (t=7.55s)",
+            7.55f, CharacterCameraPreset::UpperBodyBust, 85.0f, 8.0f, 2.0f, 0.88f, 0.05f,
+        },
+        {
+            "04_WaveHello_CoPerf",
+            "Ashe_Wave + M4.5C Open Vowel Speech + SMP + 3D Groom (t=12.31s)",
+            12.31f, CharacterCameraPreset::UpperBodyBust, 85.0f, 6.0f, 2.0f, 0.94f, 0.03f,
+        },
+    };
+
+    auto computeRgbPsnrAndMad = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, double& outMad) -> double {
+        const size_t n = std::min(a.size(), b.size());
+        if (n == 0u) { outMad = 0.0; return 99.0; }
+        double mseSum = 0.0;
+        double madSum = 0.0;
+        for (size_t i = 0u; i < n; ++i) {
+            const uint32_t pa = a[i];
+            const uint32_t pb = b[i];
+            for (int shift = 0; shift <= 16; shift += 8) {
+                const double ca = static_cast<double>((pa >> shift) & 0xFFu);
+                const double cb = static_cast<double>((pb >> shift) & 0xFFu);
+                const double diff = std::abs(ca - cb);
+                mseSum += diff * diff;
+                madSum += diff;
+            }
+        }
+        const double denom = static_cast<double>(n) * 3.0;
+        const double mse = mseSum / denom;
+        outMad = madSum / denom;
+        if (mse <= 1e-12) {
+            return 99.0;
+        }
+        return 10.0 * std::log10((255.0 * 255.0) / mse);
+    };
+
+    constexpr uint32_t kWarmFrames = 16u;
+    constexpr float kDt = 1.0f / 60.0f;
+    nlohmann::json abShotsJson = nlohmann::json::array();
+
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        std::vector<uint32_t> pixelsLegacy;
+        std::vector<uint32_t> pixelsOzz;
+        double gpuMsLegacy = 0.0, gpuMsOzz = 0.0;
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool useOzz = (pass == 1);
+            CharacterRigRuntimeControls rc = baseRigControls;
+            rc.enabled = true;
+            rc.posePreset = CharacterPosePreset::AnimationStateMachine;
+            rc.animTimelinePreset = CharacterAnimTimelinePreset::RunwayShowcase;
+            rc.animTimelineLoop = true;
+            rc.animApplyTurnRootYaw = true;
+            rc.animTimelineSyncExpressions = false;
+            rc.facialPerformancePreset = CharacterFacialPerformancePreset::RunwayCoPerformance;
+            rc.facialPerformanceSyncBodyTimeline = true;
+            rc.facialPerformanceSpeechEnabled = true;
+            rc.facialPerformanceHeadGazeAccents = true;
+            rc.facialPerformancePlaying = false;
+            rc.facialPerformanceIntensity = 1.0f;
+            rc.facialPerformanceSpeechIntensity = 0.85f;
+            rc.facialAnimationEnabled = true;
+            rc.rigLogicEnabled = true;
+            rc.dynamicWrinklesEnabled = true;
+            rc.eyeOpticsEnabled = true;
+            rc.tearLineWetnessEnabled = true;
+            rc.cheekBlushEnabled = true;
+            rc.autoBlinkEnabled = false;
+            rc.eyeMicroSaccadesEnabled = false;
+            rc.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+            rc.headGazeFollowEnabled = true;
+            rc.headGazeFollowWeight = 0.72f;
+            rc.headGazeSmoothingSec = 0.0f;
+            rc.clipPlaying = false;
+            rc.clipAdditiveBreathing = true;
+            rc.clipFloorContactIk = true;
+            rc.smpPhysicsEnabled = true;
+            rc.smpWindStrength = 0.35f;
+            rc.softBodyEnabled = true;
+            rc.ozzAnimationEnabled = useOzz;
+            rc.fixedTimeSeconds = shot.targetTimeSec;
+            rig->setControls(rc);
+            rig->resetFacialMorphWeights();
+            rig->resetRigLogicGuiControls();
+            rig->setAnimTimelinePreset(CharacterAnimTimelinePreset::RunwayShowcase, true, true);
+            rig->setFacialPerformancePreset(CharacterFacialPerformancePreset::RunwayCoPerformance, true);
+
+            CharacterCameraControls camCtrl{};
+            camCtrl.activePreset = shot.camPreset;
+            camCtrl.focalLengthMm = shot.focalMm;
+            camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+            camCtrl.orbitElevationOffsetDeg = shot.orbitElevationDeg;
+            camCtrl.distanceScale = shot.distanceScale;
+            camCtrl.targetHeightOffsetM = shot.targetHeightOffsetM;
+            const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, true);
+            if (cam.contains("eye") && cam["eye"].is_array() && cam["eye"].size() == 3u) {
+                rig->setGazeCameraWorldPos(float3(
+                    cam["eye"][0].get<float>(),
+                    cam["eye"][1].get<float>(),
+                    cam["eye"][2].get<float>()));
+            }
+
+            RenderView view;
+            if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+                spdlog::error("[M51OzzBench] Failed to configure RenderView for {}", shot.name);
+                return 1;
+            }
+            view.setAdaptiveResolution(false);
+            preview.bindRenderView(&view);
+
+            RenderGraph g = sample.graph;
+            if (auto* vb = g.findNode("VBuffer")) {
+                vb->properties["camera"] = cam;
+                vb->properties["temporalJitter"] = true;
+            }
+            if (auto* st = g.findNode("Strands")) {
+                st->properties["camera"] = cam;
+                st->properties["rasterMode"] = "meshShader";
+                st->properties["temporalJitter"] = true;
+            }
+            if (auto* as = g.findNode("SceneAS")) {
+                as->properties["camera"] = cam;
+            }
+            applyDlssSrOverrides(g, dlssOverrides);
+            g.markDirty();
+
+            const float startT = std::max(0.0f, shot.targetTimeSec - static_cast<float>(kWarmFrames - 1u) * kDt);
+            double lastGpuMs = 0.0;
+            for (uint32_t f = 0u; f < kWarmFrames; ++f) {
+                const float curT = (f + 1u == kWarmFrames)
+                    ? shot.targetTimeSec
+                    : (startT + static_cast<float>(f) * kDt);
+                CharacterRigRuntimeControls stepRc = rig->controls();
+                stepRc.fixedTimeSeconds = curT;
+                stepRc.ozzAnimationEnabled = useOzz;
+                rig->setControls(stepRc);
+                if (f == 0u) {
+                    rig->resetAnimationHistory();
+                    const int resetVal = static_cast<int>(idx * 2u + static_cast<size_t>(pass) + 1u);
+                    if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = resetVal; }
+                    if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = resetVal; }
+                    if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = resetVal; }
+                    g.markDirty();
+                }
+                const bool readback = (f == kWarmFrames - 1u);
+                if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                    spdlog::error("[M51OzzBench] {} pass={} failed: {}", shot.name, pass, preview.lastLog());
+                    return 1;
+                }
+                std::vector<RenderGraphExecutionStats> stats;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                    lastGpuMs = stats.back().gpuMilliseconds;
+                }
+            }
+
+            const std::string suffix = useOzz ? "_Ozz.ppm" : "_Legacy.ppm";
+            writeRgba8Ppm(outDir / (std::string(shot.name) + suffix), preview.pixels(), kWidth, kHeight);
+            if (useOzz) {
+                pixelsOzz = preview.pixels();
+                gpuMsOzz = lastGpuMs;
+            } else {
+                pixelsLegacy = preview.pixels();
+                gpuMsLegacy = lastGpuMs;
+            }
+        }
+
+        double mad = 0.0;
+        const double psnrDb = computeRgbPsnrAndMad(pixelsLegacy, pixelsOzz, mad);
+        abShotsJson.push_back({
+            {"shot", shot.name},
+            {"desc", shot.desc},
+            {"timeSec", shot.targetTimeSec},
+            {"psnrDb", psnrDb},
+            {"meanAbsDiffRgb", mad},
+            {"gpuMsLegacy", gpuMsLegacy},
+            {"gpuMsOzz", gpuMsOzz},
+        });
+        spdlog::info(
+            "[M51OzzBench][A/B] {:24s} | PSNR={:.2f} dB | MAD={:.3f}/255 | GPU ozz={:.2f}ms legacy={:.2f}ms",
+            shot.name, psnrDb, mad, gpuMsOzz, gpuMsLegacy);
+    }
+
+    const CharacterRigStatus finalSt = rig->status();
+    const double compRatioPct = (finalSt.ozzTotalSourceBytes > 0u)
+        ? (100.0 * static_cast<double>(finalSt.ozzTotalCompressedBytes) / static_cast<double>(finalSt.ozzTotalSourceBytes))
+        : 100.0;
+    const double avgOzzUs = benchCases.empty() ? 0.0 : (sumOzzUs / static_cast<double>(benchCases.size()));
+    const double avgLegacyUs = benchCases.empty() ? 0.0 : (sumLegacyUs / static_cast<double>(benchCases.size()));
+    const double avgSpeedup = (sumOzzUs > 1e-6) ? (sumLegacyUs / sumOzzUs) : 1.0;
+    const nlohmann::json fullReport = {
+        {"ozzStatus", {
+            {"compiledIn", finalSt.ozzCompiledIn},
+            {"active", finalSt.ozzActive},
+            {"jointCount", finalSt.ozzJointCount},
+            {"soaJointCount", finalSt.ozzSoaJointCount},
+            {"cachedClipCount", finalSt.ozzCachedClipCount},
+            {"diskCacheHitCount", finalSt.ozzDiskCacheHitCount},
+            {"bakedClipCount", finalSt.ozzBakedClipCount},
+            {"nativeOzzClipCount", finalSt.ozzNativeOzzClipCount},
+            {"totalSourceBytes", finalSt.ozzTotalSourceBytes},
+            {"totalCompressedBytes", finalSt.ozzTotalCompressedBytes},
+            {"compressedSizePct", compRatioPct},
+        }},
+        {"summary", {
+            {"avgOzzUs", avgOzzUs},
+            {"avgLegacyUs", avgLegacyUs},
+            {"avgSpeedupRatio", avgSpeedup},
+            {"worstBonePosDiffMm", worstPosMmAll},
+            {"worstBoneRotDiffDeg", worstRotDegAll},
+        }},
+        {"cpuBenchmark", cpuBenchJson},
+        {"visualAB", abShotsJson},
+    };
+    std::ofstream repOut(outDir / "report.json", std::ios::trunc);
+    repOut << fullReport.dump(2) << "\n";
+    spdlog::info(
+        "[M51OzzBench] Done -> {} | avg ozz={:.2f}us vs legacy={:.2f}us ({:.2f}x) | worst 260-bone diff={:.4f}mm / {:.4f}deg | archive={:.1f} KiB ({:.1f}% of raw)",
+        outDir.string(),
+        avgOzzUs,
+        avgLegacyUs,
+        avgSpeedup,
+        worstPosMmAll,
+        worstRotDegAll,
+        static_cast<double>(finalSt.ozzTotalCompressedBytes) / 1024.0,
+        compRatioPct);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -4965,6 +5395,7 @@ int main(int argc, char** argv)
     std::string captureM45AShowcaseOutDir;
     std::string captureM45BShowcaseOutDir;
     std::string captureM45CShowcaseOutDir;
+    std::string captureM51OzzBenchOutDir;
     std::string lookDevPresetPath;
     bool explicitRigCliOverride = false;
     std::string snapshotSmokePath;
@@ -5190,6 +5621,16 @@ int main(int argc, char** argv)
             explicitRigCliOverride = true;
             continue;
         }
+        if (argument == "--ozz") {
+            rigControls.ozzAnimationEnabled = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-ozz") {
+            rigControls.ozzAnimationEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -5205,7 +5646,7 @@ int main(int argc, char** argv)
             argument == "--capture-m45b-showcase" || argument == "--anim-state" ||
             argument == "--anim-timeline" || argument == "--anim-blend-scale" ||
             argument == "--capture-m45c-showcase" || argument == "--facial-perf" ||
-            argument == "--facial-speech-amp" ||
+            argument == "--facial-speech-amp" || argument == "--capture-m51-ozz-bench" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -5476,6 +5917,8 @@ int main(int argc, char** argv)
                 }
             } else if (argument == "--capture-m45c-showcase") {
                 captureM45CShowcaseOutDir = value;
+            } else if (argument == "--capture-m51-ozz-bench") {
+                captureM51OzzBenchOutDir = value;
             } else if (argument == "--anim-speed") {
                 try {
                     rigControls.clipPlaybackSpeed = std::clamp(std::stof(value), 0.10f, 2.50f);
@@ -5696,6 +6139,18 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (!captureM51OzzBenchOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Running M5.1 ozz-animation vs Legacy CPU benchmark, 260-bone parity & A/B GPU regression: sample='{}' out='{}'",
+            selectedSampleId, captureM51OzzBenchOutDir);
+        return runM51OzzBenchmarkAndRegressionCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM51OzzBenchOutDir,
+            dlssOverrides);
+    }
     if (!captureM45CShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M4.5C parallel facial performance, viseme speech & co-performance showcase: sample='{}' out='{}'",
             selectedSampleId, captureM45CShowcaseOutDir);
