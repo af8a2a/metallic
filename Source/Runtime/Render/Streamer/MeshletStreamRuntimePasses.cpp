@@ -867,6 +867,7 @@ void MeshletStreamRuntime::reset()
     recentDemandGroupTests_ = UINT32_MAX;
     recentDemandStats_ = {};
     lodTransitionHistoryBytes_ = 0;
+    recentPrefetchGpuLimit_ = 0;
     recentPrefetchGpuRequests_ = 0;
     recentPrefetchGpuDropped_ = 0;
     lodInstanceOffsetsOffset_ = 0;

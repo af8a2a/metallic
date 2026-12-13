@@ -129,7 +129,9 @@ struct SceneStreamingProfile {
     uint64_t prefetchLatencySamples = 0;
     double prefetchDemandLatencyP95Milliseconds = 0;
     uint64_t totalPrefetchAdmitted = 0, totalPrefetchUsed = 0, totalPrefetchDeferred = 0;
-    uint32_t prefetchGpuRequests = 0, prefetchGpuDropped = 0;
+    // Limit, attempts and drops share feedbackFrame. Admission deferrals belong to the current CPU frame.
+    uint32_t prefetchGpuLimit = 0, prefetchGpuRequests = 0, prefetchGpuDropped = 0;
+    uint32_t prefetchMemoryDeferrals = 0, prefetchQueueDeferrals = 0, demandQueueDeferrals = 0;
     bool adaptivePageRetentionEnabled = false;
     uint64_t geometryReclaimReserveBytes = 0, geometryDemandReserveBytes = 0;
     uint64_t coldResidentBytes = 0, pendingFreeBytes = 0, evictedGeometryBytes = 0;
@@ -250,6 +252,7 @@ struct SceneStreamingProfile {
     uint32_t allocationFailures = 0;
     // Per-frame breakdown of allocationFailures.
     uint32_t allocationBudgetDeferrals = 0; // Under pressure, no eviction candidate was selected.
+    uint32_t allocationPageLimit = 0, allocationByteLimit = 0, allocationFragmentation = 0;
     uint32_t allocationEvictionSchedulingFailures = 0;
     uint32_t allocationStorageFailures = 0;
     uint32_t allocationAddressRangeOverflows = 0;

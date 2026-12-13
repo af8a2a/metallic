@@ -796,6 +796,8 @@ void drawStreaming(const std::vector<EditorProfiler::StreamingHistory>& sources,
         ImGui::TextWrapped("No eviction candidate selected: %u | Eviction scheduling rejected: %u | Storage allocation failed: %u | Address range overflow: %u",
             last.allocationBudgetDeferrals, last.allocationEvictionSchedulingFailures,
             last.allocationStorageFailures, last.allocationAddressRangeOverflows);
+        ImGui::TextWrapped("No candidate by cause | Page limit %u | Byte limit %u | Fragmentation %u",
+            last.allocationPageLimit, last.allocationByteLimit, last.allocationFragmentation);
     }
     ImGui::TextDisabled("CPU-visible counters; requests refer to completed GPU feedback. Upload pipeline includes I/O.");
     if (last.lodTransitionTelemetryEnabled && ImGui::CollapsingHeader("LOD Transition Diagnostics", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -822,9 +824,13 @@ void drawStreaming(const std::vector<EditorProfiler::StreamingHistory>& sources,
         ImGui::Text("Forecast %s | Horizon %.1f ms | Move %.3f | Rotate %.2f deg",
             last.prefetchForecastActive ? "active" : "inactive", last.prefetchHorizonMilliseconds,
             last.prefetchTranslationDistance, last.prefetchRotationDegrees);
-        ImGui::Text("Recent demand latency p95 %.1f ms (%llu samples) | GPU requests/dropped %u/%u",
-            last.prefetchDemandLatencyP95Milliseconds, static_cast<unsigned long long>(last.prefetchLatencySamples),
-            last.prefetchGpuRequests, last.prefetchGpuDropped);
+        ImGui::Text("Recent demand latency p95 %.1f ms (%llu samples)",
+            last.prefetchDemandLatencyP95Milliseconds, static_cast<unsigned long long>(last.prefetchLatencySamples));
+        ImGui::TextWrapped("GPU prefetch quota %u | Attempts %u | Dropped %u | Issued %u",
+            last.prefetchGpuLimit, last.prefetchGpuRequests, last.prefetchGpuDropped,
+            last.prefetchGpuRequests - last.prefetchGpuDropped);
+        ImGui::TextWrapped("CPU deferrals | Demand queue %u | Prefetch queue %u | Prefetch memory %u",
+            last.demandQueueDeferrals, last.prefetchQueueDeferrals, last.prefetchMemoryDeferrals);
         ImGui::Text("Total admitted/used/deferred %llu/%llu/%llu",
             static_cast<unsigned long long>(last.totalPrefetchAdmitted), static_cast<unsigned long long>(last.totalPrefetchUsed),
             static_cast<unsigned long long>(last.totalPrefetchDeferred));
