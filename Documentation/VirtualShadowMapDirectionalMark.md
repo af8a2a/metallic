@@ -1,9 +1,10 @@
 # VSM Mark tile preparation
 
-**Sponza stays on the full grid. Mixed qualifies for a controlled A/B.**
+**Sponza stays on the full grid. Mixed meets the group-count threshold.**
 For [issue 20](https://github.com/af8a2a/metallic/issues/20), a shared receiver list
 could skip enough 8×8 groups to justify testing it on the mixed-light view.
-The estimate concerns workgroup counts. GPU savings remain unmeasured.
+GPU savings remain unmeasured. Before timing a candidate, establish a
+repeatable reference for the [Sponza control](#repeatability).
 This resolves the [open measurement question](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalMark.md#L92-L94).
 No list, shader variant, counter or runtime default changed.
 
@@ -81,6 +82,34 @@ and **409.95 µs** for Mixed (409.952, 410.160, 405.968 µs). These are
 whole-stage times for different loads. Subtracting them or scaling them
 by the empty fraction would not isolate preparation time.
 
+### Repeatability
+
+A second run of all eight processes reproduced both 32-frame windows'
+tile, receiver and sample counts and raw depth, visibility, shadow and HDR hashes.
+The second Mark medians were 26.42 µs and 403.90 µs respectively. Mixed
+again had 5,847,307 level tests. Sponza's adaptive budget settled at 1,649
+pages instead of 1,634. Its [resolution bias](../Source/Runtime/Render/Shadow/VirtualShadowMapResolution.h#L125-L130)
+was 1.02670 instead of 1.02912 and its level count was 312,585 instead of
+312,504. Both runs used the same renderer. Neither the tile test nor the
+decision depends on which clipmap a receiver selects.
+
+Two further Sponza A/A checks used the [profiling fixture controls](../tests/rhi/VirtualShadowMapSceneTests.cpp#L3782-L3788)
+(`demandDrivenBudget=false`, `maxPagePoolLoadFactor=0`). Each check
+ran two independent 64-frame diagnostics and compared frames 32–63.
+These checks are separate from the budget and timed runs above.
+
+| Fixed pool | Fine pages requested / allocated | Level tests | Shadow / HDR comparison |
+| --- | ---: | ---: | --- |
+| 2,048 | 4,740 / 2,047 | 400,831 | 58–64 shadow pixels differed per frame. HDR also differed. |
+| 6,144 | 4,740 / 4,740 | 400,831 | 58–71 shadow pixels differed per frame. HDR also differed. |
+
+[One page is reserved](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/PageAllocation.slang#L103-L108).
+The 2,048-page control dropped 2,693 requests. Image differences persisted
+without overflow in the larger pool. The cause remains unresolved. Neither
+fixed control qualifies as an exact image reference. Both original adaptive
+views had zero overflow in both measurement windows. Every Sponza
+diagnostic had the same 20 empty tiles.
+
 ## Mixed A/B protocol
 
 Compare the present per-face launcher (A) with one shared, current-frame
@@ -93,8 +122,15 @@ normal, material sidedness or one canonical point face.
   controls. Include partial edge groups, motion and an empty-to-occupied
   transition. The [rejected Projection receiver-tile experiment](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapReceiverTile.md#L1-L7)
   changed Dense level-test counts and regressed SkyExterior. Stop on any
-  difference in per-face Mark counters (including level tests), requested pages,
+  difference in the three per-face Mark counters above, requested page sets,
   public statistics, raw depth, shadow or HDR, or any validation errors.
+- Verify A against itself first. Match the resolved per-light budgets and
+  resolution biases frame by frame. Use the fixed controls above to isolate
+  any drift, then check production feedback separately. Block timing until
+  the reference itself passes the equality checks. Record
+  [`markPageRequests`](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/PageMarking.slang#L41-L63)
+  separately because hash collisions can repeat a publication. Compare
+  actual page identities even when publication counts match.
 - Freeze both binaries, shader hashes, graph, camera route, cache policy,
   page budgets and sampling before timing. Run three independent ABBA blocks
   per view, 96 frames per fresh process, discard exactly 32 warmups. Disable
