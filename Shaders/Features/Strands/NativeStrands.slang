@@ -2279,32 +2279,56 @@ float sampleDomOpticalDepthNearestDirect(
     return sampleDomOpticalDepthCellDirect(p, domRes, 1.0 / dzSlab, sliceOff, c, domCoord.z);
 }
 
-// Soft PCF query of a 4-layer Hair DOM view for Hair -> Opaque Head cast shadows (hairline & cheeks)
-float sampleDomOpticalDepthSoftDirect(
-    StrandParameters p, uint domRes, StrandDomView dv, uint viewIdx, float3 positionWS, bool full9Tap)
+float sampleDomVisibilityCellDirect(
+    StrandParameters p, uint domRes, float invDzSlab, uint sliceOff, int2 cell, float z, float opticalScale)
+{
+    float tau = sampleDomOpticalDepthCellDirect(p, domRes, invDzSlab, sliceOff, cell, z);
+    return (tau > 0.0) ? exp(-tau * opticalScale) : 1.0;
+}
+
+// Smooth visibility-domain PCF query of a 4-layer Hair DOM view for Hair -> Opaque Head cast shadows
+// (4x4 uniform cubic B-spline for the primary light; 2x2 bilinear for secondary views).
+float sampleDomVisibilitySoftDirect(
+    StrandParameters p, uint domRes, StrandDomView dv, uint viewIdx,
+    float3 positionWS, float opticalScale, bool soft4x4)
 {
     float3 domCoord = projectToDomView(positionWS, dv);
-    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 0.0; }
+    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 1.0; }
     float invDzSlab = 1.0 / max(dv.originSlab.w, 1e-4);
     uint sliceOff = viewIdx * (domRes * domRes);
-    int2 center = int2(floor(domCoord.xy * float(domRes)));
-    if (full9Tap) {
-        float sum = 0.0;
-        [unroll] for (int dy = -1; dy <= 1; ++dy) {
-            [unroll] for (int dx = -1; dx <= 1; ++dx) {
-                float kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
-                sum += kw * sampleDomOpticalDepthCellDirect(p, domRes, invDzSlab, sliceOff, center + int2(dx, dy) * 2, domCoord.z);
+    float2 gf = domCoord.xy * float(domRes) - 0.5;
+    int2 c0 = int2(floor(gf));
+    float2 f = frac(gf);
+    if (soft4x4) {
+        float2 omf = 1.0 - f;
+        float2 f2 = f * f;
+        float2 f3 = f2 * f;
+        float4 wx = float4(
+            omf.x * omf.x * omf.x,
+            3.0 * f3.x - 6.0 * f2.x + 4.0,
+            -3.0 * f3.x + 3.0 * f2.x + 3.0 * f.x + 1.0,
+            f3.x) * (1.0 / 6.0);
+        float4 wy = float4(
+            omf.y * omf.y * omf.y,
+            3.0 * f3.y - 6.0 * f2.y + 4.0,
+            -3.0 * f3.y + 3.0 * f2.y + 3.0 * f.y + 1.0,
+            f3.y) * (1.0 / 6.0);
+        float vis = 0.0;
+        [unroll] for (int dy = -1; dy <= 2; ++dy) {
+            float rowVis = 0.0;
+            [unroll] for (int dx = -1; dx <= 2; ++dx) {
+                rowVis += wx[dx + 1] * sampleDomVisibilityCellDirect(
+                    p, domRes, invDzSlab, sliceOff, c0 + int2(dx, dy), domCoord.z, opticalScale);
             }
+            vis += wy[dy + 1] * rowVis;
         }
-        return sum * (1.0 / 16.0);
+        return saturate(vis);
     }
-    // 5-tap cross Gaussian PCF for secondary DOM views (smooth penumbra at ~half the taps)
-    float sum5 = 4.0 * sampleDomOpticalDepthCellDirect(p, domRes, invDzSlab, sliceOff, center, domCoord.z);
-    sum5 += sampleDomOpticalDepthCellDirect(p, domRes, invDzSlab, sliceOff, center + int2(-2, 0), domCoord.z);
-    sum5 += sampleDomOpticalDepthCellDirect(p, domRes, invDzSlab, sliceOff, center + int2( 2, 0), domCoord.z);
-    sum5 += sampleDomOpticalDepthCellDirect(p, domRes, invDzSlab, sliceOff, center + int2( 0,-2), domCoord.z);
-    sum5 += sampleDomOpticalDepthCellDirect(p, domRes, invDzSlab, sliceOff, center + int2( 0, 2), domCoord.z);
-    return sum5 * (1.0 / 8.0);
+    float v00 = sampleDomVisibilityCellDirect(p, domRes, invDzSlab, sliceOff, c0 + int2(0, 0), domCoord.z, opticalScale);
+    float v10 = sampleDomVisibilityCellDirect(p, domRes, invDzSlab, sliceOff, c0 + int2(1, 0), domCoord.z, opticalScale);
+    float v01 = sampleDomVisibilityCellDirect(p, domRes, invDzSlab, sliceOff, c0 + int2(0, 1), domCoord.z, opticalScale);
+    float v11 = sampleDomVisibilityCellDirect(p, domRes, invDzSlab, sliceOff, c0 + int2(1, 1), domCoord.z, opticalScale);
+    return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
 }
 
 // Reconstruct smooth camera-facing world normal of the opaque surface from neighbor depths (zero shadow-map acne).
@@ -2355,13 +2379,14 @@ float sampleHairOnOpaqueMultiDomTransShared(
         if (lightWeight <= 1e-4) { continue; }
         StrandDomView dv = gsDomViews[v];
         float3 lDir = safeNormalize(-dv.fwdHalfZ.xyz, float3(0, 0, 1));
-        float hairCastNudge = max(0.016, dv.originSlab.w * 0.12);
+        float hairCastNudge = max(0.004, dv.originSlab.w * 0.12);
 
         float shadowWeight = strandOpaqueShadowWeight(lightWeight, dot(surfNormalWS, lDir));
         if (shadowWeight <= 1e-4) { continue; }
 
-        float hairTau = sampleDomOpticalDepthSoftDirect(p, domRes, dv, v, opaquePosWS - lDir * hairCastNudge, v == 0u);
-        shadowOcclusion += shadowWeight * (1.0 - exp(-hairTau * shadowDensity * 0.72));
+        float hairVis = sampleDomVisibilitySoftDirect(
+            p, domRes, dv, v, opaquePosWS - lDir * hairCastNudge, shadowDensity * 0.72, v == 0u);
+        shadowOcclusion += shadowWeight * (1.0 - hairVis);
     }
     return saturate(1.0 - shadowOcclusion);
 }

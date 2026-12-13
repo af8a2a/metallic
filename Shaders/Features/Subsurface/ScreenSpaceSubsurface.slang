@@ -118,23 +118,58 @@ float sssSampleDomOpticalDepthCell(
     return tau * selfFade;
 }
 
-float sssSampleDomOpticalDepthSoft(
-    ScreenSpaceSubsurfaceParams p, uint domRes, StrandDomView dv, uint viewIdx, float3 positionWS, bool full5Tap)
+float sssSampleDomVisibilityCell(
+    ScreenSpaceSubsurfaceParams p, uint domRes, float dzSlab, uint sliceOff, int2 cell, float z, float opticalScale)
+{
+    float tau = sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, cell, z);
+    return (tau > 0.0) ? exp(-tau * opticalScale) : 1.0;
+}
+
+// Smooth visibility-domain PCF query of a 4-layer Hair DOM view:
+// - Primary light (soft4x4): C2-continuous 4x4 uniform cubic B-spline PCF (eliminates nearest-neighbor
+//   blockiness, ±2 checkerboard echoes, and tau-domain penumbra bulging on close-up cheeks & eyeballs).
+// - Secondary lights / backlit: C0-continuous 2x2 bilinear visibility PCF.
+float sssSampleDomVisibilitySoft(
+    ScreenSpaceSubsurfaceParams p, uint domRes, StrandDomView dv, uint viewIdx,
+    float3 positionWS, float opticalScale, bool soft4x4)
 {
     float3 domCoord = sssProjectToDomView(positionWS, dv);
-    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 0.0; }
+    if (domCoord.x <= 0.0 || domCoord.y <= 0.0 || domCoord.x >= 1.0 || domCoord.y >= 1.0) { return 1.0; }
     float dzSlab = max(dv.originSlab.w, 1e-4);
     uint sliceOff = viewIdx * (domRes * domRes);
-    int2 center = int2(floor(domCoord.xy * float(domRes)));
-    if (full5Tap) {
-        float sum5 = 4.0 * sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center, domCoord.z);
-        sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2(-2, 0), domCoord.z);
-        sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 2, 0), domCoord.z);
-        sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 0,-2), domCoord.z);
-        sum5 += sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center + int2( 0, 2), domCoord.z);
-        return sum5 * (1.0 / 8.0);
+    float2 gf = domCoord.xy * float(domRes) - 0.5;
+    int2 c0 = int2(floor(gf));
+    float2 f = frac(gf);
+    if (soft4x4) {
+        float2 omf = 1.0 - f;
+        float2 f2 = f * f;
+        float2 f3 = f2 * f;
+        float4 wx = float4(
+            omf.x * omf.x * omf.x,
+            3.0 * f3.x - 6.0 * f2.x + 4.0,
+            -3.0 * f3.x + 3.0 * f2.x + 3.0 * f.x + 1.0,
+            f3.x) * (1.0 / 6.0);
+        float4 wy = float4(
+            omf.y * omf.y * omf.y,
+            3.0 * f3.y - 6.0 * f2.y + 4.0,
+            -3.0 * f3.y + 3.0 * f2.y + 3.0 * f.y + 1.0,
+            f3.y) * (1.0 / 6.0);
+        float vis = 0.0;
+        [unroll] for (int dy = -1; dy <= 2; ++dy) {
+            float rowVis = 0.0;
+            [unroll] for (int dx = -1; dx <= 2; ++dx) {
+                rowVis += wx[dx + 1] * sssSampleDomVisibilityCell(
+                    p, domRes, dzSlab, sliceOff, c0 + int2(dx, dy), domCoord.z, opticalScale);
+            }
+            vis += wy[dy + 1] * rowVis;
+        }
+        return saturate(vis);
     }
-    return sssSampleDomOpticalDepthCell(p, domRes, dzSlab, sliceOff, center, domCoord.z);
+    float v00 = sssSampleDomVisibilityCell(p, domRes, dzSlab, sliceOff, c0 + int2(0, 0), domCoord.z, opticalScale);
+    float v10 = sssSampleDomVisibilityCell(p, domRes, dzSlab, sliceOff, c0 + int2(1, 0), domCoord.z, opticalScale);
+    float v01 = sssSampleDomVisibilityCell(p, domRes, dzSlab, sliceOff, c0 + int2(0, 1), domCoord.z, opticalScale);
+    float v11 = sssSampleDomVisibilityCell(p, domRes, dzSlab, sliceOff, c0 + int2(1, 1), domCoord.z, opticalScale);
+    return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
 }
 
 // Hardware GatherRed bilinear PCF sample of the 2x2 opaqueDomDepth atlas for soft head self-shadowing.
@@ -427,9 +462,9 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
 
                     // 1. Hair -> Opaque Head DOM shadow (applied to skin diffuse BEFORE Burley SSSS blur!)
                     if (hasHairDom && hairShadowStrength > 0.0 && shadowWeight > 1e-4) {
-                        float hairCastNudge = max(0.016, dv.originSlab.w * 0.12);
-                        float hairTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, posWS - lDir * hairCastNudge, v == 0u);
-                        hairVisV = exp(-hairTau * shadowDensity * 0.72);
+                        float hairCastNudge = max(0.004, dv.originSlab.w * 0.12);
+                        hairVisV = sssSampleDomVisibilitySoft(
+                            p, domRes, dv, v, posWS - lDir * hairCastNudge, shadowDensity * 0.72, v == 0u);
                         hairOcclusion += shadowWeight * (1.0 - hairVisV);
                     }
 
@@ -459,8 +494,8 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                                 float hairBackTrans = 1.0;
                                 if (hasHairDom && hairShadowStrength > 0.0) {
                                     float3 entryPosWS = posWS + lDir * (thickness + 0.012);
-                                    float backTau = sssSampleDomOpticalDepthSoft(p, domRes, dv, v, entryPosWS, false);
-                                    hairBackTrans = exp(-backTau * shadowDensity * 0.55);
+                                    hairBackTrans = sssSampleDomVisibilitySoft(
+                                        p, domRes, dv, v, entryPosWS, shadowDensity * 0.55, false);
                                 }
 
                                 float phase = 0.28 + 0.72 * pow(saturate(dot(viewDir, -lDir + normalWS * 0.35)), backlitPower);

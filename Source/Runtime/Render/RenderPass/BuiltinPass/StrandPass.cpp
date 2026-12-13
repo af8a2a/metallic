@@ -1370,11 +1370,17 @@ public:
                 f.amplitude = 0.0f;
                 f.previousAmplitude = 0.0f;
             }
-            // Fit multi-light orthographic Deep Opacity Map Atlas frustums tightly around Groom AABB
+            // Fit multi-light orthographic Deep Opacity Map Atlas frustums tightly around Groom AABB.
+            // Scale default simulation/base padding proportionally to groom extent so 1:1m metric
+            // characters do not waste DOM resolution on oversized portrait-scale fixed margins.
+            const float3 rawExt = (boundsMax_ - boundsMin_) * 0.5f;
+            const float maxRawExt = std::max({rawExt.x, rawExt.y, rawExt.z, 0.05f});
+            const float defaultSimPad = std::clamp(maxRawExt * 0.35f, 0.025f, 0.35f);
             const float simPad = hasSimulatedSegments
-                ? strandNumber(context.properties(), "simBoundsPad", 0.35f, 0.0f, 2.0f)
+                ? strandNumber(context.properties(), "simBoundsPad", defaultSimPad, 0.0f, 2.0f)
                 : 0.0f;
-            const float pad = f.amplitude + simPad + maxRadius_ * 4.0f + 0.04f;
+            const float basePad = std::clamp(maxRawExt * 0.05f, 0.005f, 0.04f);
+            const float pad = f.amplitude + simPad + maxRadius_ * 4.0f + basePad;
             const float3 bMin = boundsMin_ - float3(pad);
             const float3 bMax = boundsMax_ + float3(pad);
             const float3 center = (bMin + bMax) * 0.5f;
