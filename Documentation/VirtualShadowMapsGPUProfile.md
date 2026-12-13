@@ -43,6 +43,12 @@ the capture setting. Enabled work requires a complete set of frames,
 including warmup. Disabled or historically absent counters are unavailable.
 Only an enabled readback can demonstrate a measured zero.
 
+The three Mark totals cannot distinguish receivers clustered in one tile
+from the same number spread over many tiles. The [Mark tile measurements](VirtualShadowMapDirectionalMark.md)
+use same-frame reversed-Z depth to recover 8×8 occupancy and check the
+valid pixel count against each directional face's `markReceiverDispatches`.
+The replay uses the existing v7 readback layout.
+
 ## Interpreting old captures
 
 Work v1 covers Mark, Build, raster and projection. Work v2 appends the three
