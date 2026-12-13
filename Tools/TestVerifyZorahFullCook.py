@@ -138,6 +138,30 @@ class VerifyZorahFullCookTests(unittest.TestCase):
                 self.assertEqual(result["status"], "incomplete", result)
                 self.assertNotIn("lodStopAudit", result)
 
+    def test_checkpoint_replay_must_match_and_advance(self):
+        events = self.lod_events()
+        prefix = self.manifest.with_suffix(".original.jsonl")
+        resumed = self.manifest.with_suffix(".resumed.jsonl")
+
+        def check(first, second):
+            for path, rows in ((prefix, first), (resumed, second)):
+                path.write_text("".join(json.dumps(event) + "\n" for event in rows), encoding="utf-8")
+            return self.run_verify(lod_events=[prefix, resumed])
+
+        first = events[:2]
+        second = [dict(deepcopy(events[1]), elapsedSeconds=1.5, peakPrivateBytes=1000), events[2]]
+        result = check(first, second)
+        self.assertEqual(result["status"], "verified", result)
+        audit = result["lodStopAudit"]
+        self.assertEqual([(r["replayed"], r["added"]) for r in audit["eventFiles"]], [(0, 2), (1, 1)])
+        self.assertEqual(sum(audit["terminalGroupsByReason"].values()), 3)
+        self.assertEqual(check(first, events[2:])["status"], "verified")
+        self.assertEqual(check(events[:1], events[2:])["status"], "failed")
+        self.assertEqual(check(events, events)["status"], "failed")
+        self.assertEqual(check(first, [dict(second[0], payloadBytes=123), events[2]])["status"], "failed")
+        second[0]["lodDiagnostics"]["depths"][0]["noReductionGroups"] = 0
+        self.assertEqual(check(first, second)["status"], "failed")
+
     def test_lod_stops_reject_duplicate_identity_and_inconsistent_depths(self):
         events = self.lod_events()
         self.assertEqual(self.verify_lod(events + events)["status"], "failed")

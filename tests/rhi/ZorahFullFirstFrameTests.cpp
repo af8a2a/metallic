@@ -74,6 +74,12 @@ Json fullRouteSample(const SceneStreamingProfile& stream, const DeviceMemoryBudg
         {"clasAllocatedBytes", stream.clasAllocatedBytes}, {"clasRejectedPages", stream.clasRejectedPages},
         {"uploads", stream.uploads}, {"evictions", stream.evictions},
         {"allocationFailures", stream.allocationFailures}, {"requestOverflows", stream.requestOverflows},
+        {"allocationBudgetDeferrals", stream.allocationBudgetDeferrals},
+        {"allocationEvictionSchedulingFailures", stream.allocationEvictionSchedulingFailures},
+        {"allocationStorageFailures", stream.allocationStorageFailures},
+        {"allocationAddressRangeOverflows", stream.allocationAddressRangeOverflows},
+        {"allocationAttempts", stream.cpuWork.allocationAttempts},
+        {"budgetRetrySuppressed", stream.cpuWork.budgetRetrySuppressed},
         {"gpuLoadRequests", stream.gpuLoadRequests}, {"heapUsageBytes", heap.usageBytes},
         {"heapBudgetBytes", heap.budgetBytes}, {"availableBytes", memory.availableBytes},
         {"trackedDeviceLocalBytes", memory.trackedDeviceLocalBytes},
@@ -81,6 +87,8 @@ Json fullRouteSample(const SceneStreamingProfile& stream, const DeviceMemoryBudg
             {"forecastActive", stream.prefetchForecastActive}, {"enabled", stream.prefetchEnabled},
             {"memoryWatermarkBlocked", stream.prefetchMemoryWatermarkBlocked}, {"queueBlocked", stream.prefetchQueueBlocked},
             {"gpuRequests", stream.prefetchGpuRequests}, {"gpuDropped", stream.prefetchGpuDropped},
+            {"horizonMilliseconds", stream.prefetchHorizonMilliseconds},
+            {"totalDeferred", stream.totalPrefetchDeferred},
             {"totalAdmitted", stream.totalPrefetchAdmitted}, {"totalUsed", stream.totalPrefetchUsed}}},
         {"lodTransitions", {{"enabled", stream.lodTransitionTelemetryEnabled},
             {"ownPageBlockedGroups", stream.lodOwnPageBlockedGroups},
@@ -332,6 +340,8 @@ public:
                             stream.clasResidentPages >= rootPages.size() && stream.clasResidentClusters >= rootClusters &&
                             stream.clasUsedBytes > 0, "Full geometry or CLAS coverage is incomplete at first readiness");
                         run["firstReadyGeometryBytesAboveRoots"] = stream.geometryUsedBytes - rootBytes;
+                        requireFull(stream.geometryUsedBytes < 3173527552ull,
+                            "Full first-ready geometry use did not improve over the historical reference");
                         readyFrame=frame+1; run["firstReadyFrame"]=readyFrame; run["firstReadySeconds"]=frameEnd;
                         capture("ZorahFull-first-ready");
                         graph.setNodeRuntimeProperty(graph.findNode("VBuffer")->id,"visualization","meshlet");
@@ -429,6 +439,10 @@ public:
                         requireFull(streamer->sceneReadiness().ready && stream.loadFailures == 0 &&
                             stream.geometryUsedBytes <= stream.geometryBudgetBytes && stream.clasUsedBytes <= stream.clasCapacityBytes,
                             "Full route lost readiness, failed page IO or exceeded its budget");
+                        requireFull(stream.allocationFailures == stream.allocationBudgetDeferrals &&
+                            !stream.allocationEvictionSchedulingFailures && !stream.allocationStorageFailures &&
+                            !stream.allocationAddressRangeOverflows && !stream.requestOverflows,
+                            "Full route encountered a non-budget allocation failure or request overflow");
                         requireFull(stream.lodTransitionTelemetryEnabled && stream.predictivePrefetchEnabled == predictive,
                             "Full route did not apply the requested prefetch or telemetry configuration");
                         if ((frame + 1) % 60 == 0) { report["currentRun"] = run; save(); }
