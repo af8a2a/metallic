@@ -189,6 +189,11 @@ void printUsage()
         "  --follow-cam / --no-follow-cam Toggle M5.4A damped camera tracking of world root XZ\n"
         "  --follow-heading / --no-follow-heading Toggle M5.4A third-person heading yaw camera follow\n"
         "  --capture-m54-showcase <dir> Run M5.4A 4x 60Hz Root Motion / Walk+Run Foot-Lock audit & 8-shot RTX 5070 Ti showcase to <dir>\n"
+        "  --terrain <mode>             Set M5.4B terrain adaptation source (flat|auto|stage|hill)\n"
+        "  --no-terrain                 Disable M5.4B slope/stairs terrain adaptation (baseline A/B)\n"
+        "  --terrain-normal-align <0..1> Set M5.4B 3D ankle pitch/roll surface-normal alignment strength\n"
+        "  --terrain-max-slope <deg>    Set M5.4B max walkable slope angle clamp [10..45 deg]\n"
+        "  --capture-m54b-showcase <dir> Run M5.4B 4x 60Hz Slope/Stairs/CrossSlope audit & 8-shot RTX 5070 Ti showcase to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -7067,6 +7072,576 @@ int runM54RootMotionShowcaseCapture(
     return 0;
 }
 
+// ============================================================================
+// M5.4B Slope / Stairs Terrain Adaptation, Pelvis Drop & 3D Ankle Alignment
+// Verification Suite (RTX 5070 Ti)
+// ============================================================================
+int runM54BTerrainShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& explicitScenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLightingControls,
+    const std::string& outDirStr,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M54BTerrain] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!explicitScenePath.empty() && !setRenderSampleScenePath(sample, explicitScenePath, log)) {
+        spdlog::error("[M54BTerrain] Failed to override scene '{}': {}", explicitScenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M54BTerrain] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    const std::filesystem::path outDir = resolveProjectPath(outDirStr);
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    constexpr float kDt = 1.0f / 60.0f;
+    constexpr uint32_t kWarmFrames = 24u;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.posePreset = CharacterPosePreset::AnimationStateMachine;
+    initRig.animTargetState = CharacterAnimStateId::Walk;
+    initRig.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    initRig.ozzAnimationEnabled = true;
+    initRig.ozzTwoBoneIkEnabled = true;
+    initRig.ozzAimIkEnabled = true;
+    initRig.ozzFootLockEnabled = true;
+    initRig.ozzFootAnkleAlignEnabled = true;
+    initRig.rootMotionMode = CharacterRootMotionMode::InPlace;
+    initRig.terrainAdaptationEnabled = true;
+    initRig.terrainMode = CharacterTerrainMode::AutoScene;
+    initRig.terrainNormalAlignStrength = 0.92f;
+    initRig.terrainMaxSlopeDeg = 32.0f;
+    initRig.terrainMaxPelvisDropM = 0.16f;
+    initRig.facialAnimationEnabled = true;
+    initRig.rigLogicEnabled = true;
+    initRig.dynamicWrinklesEnabled = true;
+    initRig.eyeOpticsEnabled = true;
+    initRig.tearLineWetnessEnabled = true;
+    initRig.cheekBlushEnabled = true;
+    initRig.smpPhysicsEnabled = true;
+    initRig.softBodyEnabled = true;
+    initRig.fixedTimeSeconds = 0.0f;
+    initRig.clipPlaying = false;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M54BTerrain] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M54BTerrain] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M54BTerrain] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    StudioLightingControls effectiveLight = studioLightingControls;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::DualRimWarmCool;
+        effectiveLight.rigAzimuthOffsetDeg = 24.0f;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    // Warm 1 boot frame so CharacterRigSubsystem loads manifest, walkable terrain grid & ozz caches
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+        bootCamCtrl.focalLengthMm = 50.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        if (!bootView.setCameraProperties(bootCam) || !bootView.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M54BTerrain] Failed to configure boot RenderView");
+            return 1;
+        }
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootGraph = sample.graph;
+        if (auto* vb = bootGraph.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootGraph.findNode("Strands")) { st->properties["camera"] = bootCam; st->properties["rasterMode"] = "meshShader"; }
+        if (auto* as = bootGraph.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        applyDlssSrOverrides(bootGraph, dlssOverrides);
+        bootGraph.markDirty();
+        if (!preview.render(bootGraph, kWidth, kHeight, "FinalBlit.color", /*readback=*/false)) {
+            spdlog::error("[M54BTerrain] Boot render failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig()) {
+        spdlog::error("[M54BTerrain] CharacterRigSubsystem is not active on scene '{}'", resolvedScene.string());
+        return 1;
+    }
+
+    const uint32_t walkableTris = rig->walkableTerrainTriangleCount();
+    const CharacterTerrainMode activeStageMode = (walkableTris > 0u)
+        ? CharacterTerrainMode::AutoScene
+        : CharacterTerrainMode::RunwayRampAndStairs;
+    spdlog::info("[M54BTerrain] Loaded scene '{}' | walkableTris={} | stageMode={}",
+        resolvedScene.filename().string(), walkableTris, characterTerrainModeName(activeStageMode));
+
+    // ========================================================================
+    // Phase 1: 4-Case 60Hz Quantitative Slope / Stairs / Cross-Slope Audit
+    // ========================================================================
+    const auto auditCases = rig->runM54BTerrainAdaptationAudit();
+    nlohmann::json auditJson = nlohmann::json::array();
+    for (const auto& c : auditCases) {
+        spdlog::info(
+            "[M54BTerrain][Audit] {:30s} | Y=[{:+.3f},{:+.3f}]m PitchMax={:.1f}deg RollMax={:.1f}deg | Err OFF={:.1f}mm -> ON={:.2f}mm (mean {:.1f}->{:.2f}mm) | ToePen OFF={:.1f} -> ON={:.2f}mm | PelvisDrop={:.1f}mm | Slip={:.1f}mm | {:.1f}us/f",
+            c.label,
+            c.minRootY, c.maxRootY,
+            c.maxSlopePitchDeg, c.maxSlopeRollDeg,
+            c.offMaxFootErrMm, c.onMaxFootErrMm,
+            c.offMeanFootErrMm, c.onMeanFootErrMm,
+            c.offMaxToePenMm, c.onMaxToePenMm,
+            c.onMaxPelvisDropMm,
+            c.onTotalStanceSlipMm,
+            c.onMeanEvalUs);
+        nlohmann::json framesArr = nlohmann::json::array();
+        for (const auto& fs : c.frames) {
+            framesArr.push_back({
+                {"t", fs.timeSec},
+                {"x", fs.posX},
+                {"y", fs.posY},
+                {"z", fs.posZ},
+                {"groundY", fs.groundRootY},
+                {"lGroundY", fs.leftFootGroundY},
+                {"rGroundY", fs.rightFootGroundY},
+                {"offErrMm", fs.offMaxFootErrMm},
+                {"onErrMm", fs.onMaxFootErrMm},
+                {"offToePenMm", fs.offMaxToePenMm},
+                {"onToePenMm", fs.onMaxToePenMm},
+                {"lPitchDeg", fs.leftSlopePitchDeg},
+                {"rPitchDeg", fs.rightSlopePitchDeg},
+                {"lRollDeg", fs.leftSlopeRollDeg},
+                {"rRollDeg", fs.rightSlopeRollDeg},
+                {"pelvisDropMm", fs.pelvisDropMm},
+                {"onSlipMm", fs.onStanceSlipMm},
+            });
+        }
+        auditJson.push_back({
+            {"label", c.label},
+            {"terrainMode", characterTerrainModeName(c.terrainMode)},
+            {"rootMotionMode", characterRootMotionModeName(c.rootMotionMode)},
+            {"frameCount", c.frameCount},
+            {"durationSec", c.durationSec},
+            {"walkableTriCount", c.walkableTriCount},
+            {"minRootY", c.minRootY},
+            {"maxRootY", c.maxRootY},
+            {"maxSlopePitchDeg", c.maxSlopePitchDeg},
+            {"maxSlopeRollDeg", c.maxSlopeRollDeg},
+            {"offMaxFootErrMm", c.offMaxFootErrMm},
+            {"onMaxFootErrMm", c.onMaxFootErrMm},
+            {"offMeanFootErrMm", c.offMeanFootErrMm},
+            {"onMeanFootErrMm", c.onMeanFootErrMm},
+            {"offMaxToePenMm", c.offMaxToePenMm},
+            {"onMaxToePenMm", c.onMaxToePenMm},
+            {"onMaxAnklePenMm", c.onMaxAnklePenMm},
+            {"onMaxPelvisDropMm", c.onMaxPelvisDropMm},
+            {"onTotalStanceSlipMm", c.onTotalStanceSlipMm},
+            {"onMeanEvalUs", c.onMeanEvalUs},
+            {"frames", framesArr},
+        });
+    }
+
+    // ========================================================================
+    // Phase 2: 8-Shot RTX 5070 Ti Slope & Stairs Terrain Verification Suite
+    // ========================================================================
+    struct M54BShot {
+        const char* name;
+        const char* desc;
+        bool terrainEnabled;
+        CharacterRootMotionMode rootMode;
+        CharacterAnimStateId initialState;
+        float3 startPos;
+        float startYawDeg;
+        float simDurationSec;
+        float runwayLenM;
+        float circleRadM;
+        float turnHoldSec;
+        CharacterOzzPartialMask partialMask;
+        CharacterFacialPerformancePreset facialPerf;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        float orbitAzimuthDeg;
+        float orbitElevationDeg;
+        float distanceScale;
+        float targetHeightOffsetM;
+        bool followRoot;
+        bool followHeading;
+        float followTauSec;
+        bool dofEnabled;
+        float dofFstop;
+    };
+
+    const std::array<M54BShot, 8> shots = {{
+        {"01_Ramp14_Ascent_OFF_Baseline",
+         "Terrain OFF Baseline | Mid-Ramp (+14.04 deg, Z~+1.25m) — Flat Y=0 Walk Buries Shins in Stone Ramp",
+         false, CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk,
+         float3(0.0f, 0.0f, 0.0f), 0.0f, 1.35f, 4.4f, 1.35f, 1.4f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 58.0f, 3.0f, 0.92f, 0.0f, true, false, 0.14f, false, 2.8f},
+        {"02_Ramp14_Ascent_ON_Adapted",
+         "Terrain ON Adapted | Mid-Ramp (+14.04 deg) — Root Elevation + Pelvis Adaptation + Flush Uphill Pitch",
+         true, CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk,
+         float3(0.0f, 0.0f, 0.0f), 0.0f, 1.35f, 4.4f, 1.35f, 1.4f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 58.0f, 3.0f, 0.92f, 0.0f, true, false, 0.14f, false, 2.8f},
+        {"03_Ramp14_Boots_Macro_Pitch",
+         "Terrain ON Macro | +14.04 deg Ramp Boot Contact — Exact Heel & Forefoot Pitch Alignment (0mm Clip)",
+         true, CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk,
+         float3(0.0f, 0.0f, 0.0f), 0.0f, 1.35f, 4.4f, 1.35f, 1.4f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 80.0f, -1.0f, 0.52f, -0.58f, true, false, 0.12f, false, 2.8f},
+        {"04_ElevatedDeck40cm_Pose_EyeAF_DoF",
+         "Elevated Front Pose Deck (Y=+0.40m, Z=+2.20m) | 3D Follow-Cam + World Eye-AF f/2.2 DoF + Groom DOM",
+         true, CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk,
+         float3(0.0f, 0.0f, 0.0f), 0.0f, 3.10f, 4.4f, 1.35f, 1.6f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::UpperBodyBust, 85.0f, -10.0f, 3.0f, 1.12f, 0.06f, true, false, 0.16f, true, 2.2f},
+        {"05_Ramp14_Descent_DownhillPitch",
+         "Ramp Downhill Descent (-14.04 deg, Yaw=180) | Downhill Plantarflexion + Pelvis Drop + SMP Flow",
+         true, CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk,
+         float3(0.0f, 0.0f, 0.0f), 0.0f, 7.15f, 4.4f, 1.35f, 1.2f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 64.0f, 2.5f, 0.90f, 0.0f, true, false, 0.14f, false, 2.8f},
+        {"06_Stairs5Step_Climb_SplitFoot",
+         "5-Step Grand Stairs Climb (-Z, 8cm Rise/30cm Tread) | Split-Step Foot Placement & Pelvis Drop",
+         true, CharacterRootMotionMode::FreeLocomotion, CharacterAnimStateId::Walk,
+         float3(0.0f, 0.0f, -0.10f), 180.0f, 1.15f, 4.4f, 1.35f, 1.4f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 58.0f, 5.5f, 0.92f, 0.0f, true, false, 0.14f, false, 2.8f},
+        {"07_Stairs5Step_Boots_Macro_Nosing",
+         "5-Step Stairs Macro | Horizontal Tread Alignment + Brass Nosing Swing Clearance (0mm Riser Clip)",
+         true, CharacterRootMotionMode::FreeLocomotion, CharacterAnimStateId::Walk,
+         float3(0.0f, 0.0f, -0.10f), 180.0f, 1.15f, 4.4f, 1.35f, 1.4f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 78.0f, 1.5f, 0.54f, -0.56f, true, false, 0.12f, false, 2.8f},
+        {"08_CrossSlope_Circle_AnkleRoll_Hero",
+         "Full-Stack M5.4B Hero | Lateral Cross-Slope 14 deg Roll + RightArmWave + Facial Perf + f/2.8 Eye-AF",
+         true, CharacterRootMotionMode::CircularShowcase, CharacterAnimStateId::Walk,
+         float3(1.35f, 0.0f, 0.0f), 0.0f, 2.25f, 4.4f, 1.35f, 1.4f,
+         CharacterOzzPartialMask::RightArmWave, CharacterFacialPerformancePreset::RunwayCoPerformance,
+         CharacterCameraPreset::FullBodyFront, 50.0f, -18.0f, 3.5f, 1.06f, -0.06f, true, true, 0.18f, true, 2.8f},
+    }};
+
+    nlohmann::json shotsJson = nlohmann::json::array();
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        CharacterRigRuntimeControls rc = baseRigControls;
+        rc.enabled = true;
+        rc.posePreset = CharacterPosePreset::AnimationStateMachine;
+        rc.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        rc.animTargetState = shot.initialState;
+        rc.animApplyTurnRootYaw = true;
+        rc.animTimelineSyncExpressions = true;
+        rc.ozzAnimationEnabled = true;
+        rc.ozzPartialMask = shot.partialMask;
+        rc.ozzPartialClipName = "Ashe_Wave";
+        rc.ozzPartialWeight = (shot.partialMask != CharacterOzzPartialMask::Off) ? 1.0f : 0.0f;
+        rc.ozzPartialPlaybackSpeed = 1.0f;
+        rc.ozzPartialLoop = true;
+        rc.ozzAdditiveLayerEnabled = false;
+        rc.ozzTwoBoneIkEnabled = true;
+        rc.ozzLegIkSoften = 0.97f;
+        rc.ozzAimIkEnabled = true;
+        rc.ozzFootLockEnabled = true;
+        rc.ozzFootLockWeight = 1.0f;
+        rc.ozzFootAnkleAlignEnabled = true;
+        rc.ozzFootAnkleAlignStrength = 0.88f;
+        rc.ozzFootPelvisDropMaxM = 0.035f;
+        rc.rootMotionMode = shot.rootMode;
+        rc.rootMotionSpeedScale = 1.0f;
+        rc.rootMotionRunwayLengthM = shot.runwayLenM;
+        rc.rootMotionCircleRadiusM = shot.circleRadM;
+        rc.rootMotionCircleClockwise = false;
+        rc.rootMotionTurnHoldSec = shot.turnHoldSec;
+        rc.terrainAdaptationEnabled = shot.terrainEnabled;
+        rc.terrainMode = activeStageMode;
+        rc.terrainNormalAlignStrength = 0.92f;
+        rc.terrainMaxSlopeDeg = 32.0f;
+        rc.terrainMaxPelvisDropM = 0.16f;
+        rc.legIkEnabled = true;
+        rc.clipFloorContactIk = true;
+        rc.clipAdditiveBreathing = true;
+        rc.breathingEnabled = true;
+        rc.idleMicroMotionEnabled = false;
+        rc.clipPlaying = true;
+        rc.clipLoop = true;
+        rc.clipPlaybackSpeed = 1.0f;
+        rc.facialAnimationEnabled = true;
+        rc.rigLogicEnabled = true;
+        rc.dynamicWrinklesEnabled = true;
+        rc.eyeOpticsEnabled = true;
+        rc.tearLineWetnessEnabled = true;
+        rc.cheekBlushEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+        rc.headGazeFollowEnabled = true;
+        rc.headGazeFollowWeight = 0.72f;
+        rc.headGazeSmoothingSec = 0.16f;
+        rc.facialPerformancePreset = shot.facialPerf;
+        rc.facialPerformanceSyncBodyTimeline = false;
+        rc.facialPerformanceSpeechEnabled = true;
+        rc.facialPerformanceHeadGazeAccents = true;
+        rc.facialPerformancePlaying = (shot.facialPerf != CharacterFacialPerformancePreset::Off);
+        rc.facialPerformanceIntensity = 1.0f;
+        rc.facialPerformanceSpeechIntensity = 0.85f;
+        rc.smpPhysicsEnabled = true;
+        rc.smpWindStrength = 0.20f;
+        rc.softBodyEnabled = true;
+        rc.fixedTimeSeconds = -1.0f;
+        rc.fixedStepDeltaSeconds = kDt;
+
+        rig->setControls(rc);
+        rig->resetAnimationHistory();
+        rig->resetRootMotionPose();
+        rig->resetFacialMorphWeights();
+        rig->resetRigLogicGuiControls();
+        rig->setRootMotionMode(shot.rootMode, /*resetOrigin=*/true);
+        (void)rig->requestAnimState(shot.initialState, 0.0f, true);
+        if (length(shot.startPos) > 1e-4f || std::abs(shot.startYawDeg) > 1e-4f) {
+            rig->setRootWorldPose(shot.startPos, shot.startYawDeg, /*resetVelocity=*/true);
+        }
+        rig->setFacialPerformancePreset(shot.facialPerf, /*resetTime=*/true);
+        if (shot.facialPerf == CharacterFacialPerformancePreset::Off) {
+            rig->applyFacialExpressionPreset(CharacterFacialExpressionPreset::SoftSmile);
+        }
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = shot.camPreset;
+        camCtrl.focalLengthMm = shot.focalMm;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        camCtrl.orbitElevationOffsetDeg = shot.orbitElevationDeg;
+        camCtrl.distanceScale = shot.distanceScale;
+        camCtrl.targetHeightOffsetM = shot.targetHeightOffsetM;
+        camCtrl.followCharacterRoot = shot.followRoot;
+        camCtrl.followCharacterHeading = shot.followHeading;
+        camCtrl.followDampingTauSec = shot.followTauSec;
+
+        const uint32_t totalSimFrames = std::max(kWarmFrames, static_cast<uint32_t>(std::round(shot.simDurationSec / kDt)));
+        const uint32_t preStepFrames = totalSimFrames - kWarmFrames;
+
+        float3 smoothedCamRoot(0.0f, 0.0f, 0.0f);
+        float smoothedCamYaw = 0.0f;
+        bool camInit = false;
+
+        auto updateDampedCameraJson = [&](bool snap) -> nlohmann::json {
+            const float3 liveRoot = rig->liveRootWorldOffset();
+            const float liveYaw = rig->liveRootWorldHeadingYawDeg();
+            if (snap || !camInit || camCtrl.followDampingTauSec <= 1e-4f) {
+                smoothedCamRoot = liveRoot;
+                smoothedCamYaw = liveYaw;
+                camInit = true;
+            } else {
+                const float alpha = 1.0f - std::exp(-kDt / std::clamp(camCtrl.followDampingTauSec, 0.01f, 1.0f));
+                smoothedCamRoot = smoothedCamRoot + (liveRoot - smoothedCamRoot) * alpha;
+                const float err = wrapAngleDeg180(liveYaw - smoothedCamYaw);
+                smoothedCamYaw = wrapAngleDeg180(smoothedCamYaw + err * alpha);
+            }
+            const std::array<double, 3> rootOff{
+                static_cast<double>(smoothedCamRoot.x),
+                static_cast<double>(smoothedCamRoot.y),
+                static_cast<double>(smoothedCamRoot.z),
+            };
+            return evaluateCharacterCameraPreset(camCtrl, liftY, /*isMetricFullBody=*/true, rootOff, static_cast<double>(smoothedCamYaw));
+        };
+
+        for (uint32_t pf = 0u; pf < preStepFrames; ++pf) {
+            const nlohmann::json stepCam = updateDampedCameraJson(pf == 0u);
+            if (stepCam.contains("eye") && stepCam["eye"].is_array() && stepCam["eye"].size() == 3u) {
+                rig->setGazeCameraWorldPos(float3(
+                    stepCam["eye"][0].get<float>(),
+                    stepCam["eye"][1].get<float>(),
+                    stepCam["eye"][2].get<float>()));
+            }
+            rig->advanceDeterministicPose(kDt);
+        }
+
+        RenderView view;
+        if (!view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M54BTerrain] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        applyDlssSrOverrides(g, dlssOverrides);
+        if (auto* dof = g.findNode(kDepthOfFieldGraphNodeName)) {
+            dof->properties["enabled"] = shot.dofEnabled;
+            dof->properties["fStop"] = shot.dofFstop;
+            dof->properties["focalLengthMm"] = shot.focalMm;
+            dof->properties["maxBlurRadiusPx"] = 28.0f;
+            dof->properties["bokehHighlightBoost"] = 0.35f;
+        }
+
+        double lastGpuMs = 0.0;
+        float lastEyeAfDistM = 0.0f;
+        for (uint32_t f = 0u; f < kWarmFrames; ++f) {
+            const nlohmann::json cam = updateDampedCameraJson(f == 0u && preStepFrames == 0u);
+            const float3 camEye(
+                cam["eye"][0].get<float>(),
+                cam["eye"][1].get<float>(),
+                cam["eye"][2].get<float>());
+            const float3 camCenter(
+                cam["center"][0].get<float>(),
+                cam["center"][1].get<float>(),
+                cam["center"][2].get<float>());
+            rig->setGazeCameraWorldPos(camEye);
+
+            (void)view.setCameraProperties(cam);
+            if (f == 0u) {
+                view.cameraCut();
+            }
+            if (f == 0u) {
+                if (auto* vb = g.findNode("VBuffer")) { vb->properties["camera"] = cam; vb->properties["temporalJitter"] = true; }
+                if (auto* st = g.findNode("Strands")) { st->properties["camera"] = cam; st->properties["rasterMode"] = "meshShader"; st->properties["temporalJitter"] = true; }
+                if (auto* as = g.findNode("SceneAS")) { as->properties["camera"] = cam; }
+            }
+            if (shot.dofEnabled) {
+                if (auto* dof = g.findNode(kDepthOfFieldGraphNodeName)) {
+                    const float3 delta = camCenter - camEye;
+                    const float cDist = std::max(length(delta), 0.1f);
+                    const float3 fwd = delta * (1.0f / cDist);
+                    float focusM = cDist;
+                    CharacterEyeAutoFocusResult eyeAf{};
+                    if (rig->getLiveEyeAutoFocusWorldPos(&document, camEye, fwd, eyeAf)) {
+                        const float3 toEye = eyeAf.anchorWorldPos - camEye;
+                        const float viewZ = dot(toEye, fwd);
+                        if (std::isfinite(viewZ) && viewZ > 0.1f) {
+                            focusM = viewZ;
+                        }
+                    }
+                    lastEyeAfDistM = focusM;
+                    if (f == 0u) {
+                        dof->properties["focusDistanceM"] = focusM;
+                    } else {
+                        (void)g.setNodeRuntimeProperty(dof->id, "focusDistanceM", focusM);
+                    }
+                }
+            }
+            if (f == 0u) {
+                const int resetVal = static_cast<int>(idx + 1u);
+                if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = resetVal; }
+                if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = resetVal; }
+                if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = resetVal; }
+                g.markDirty();
+            }
+            const bool readback = (f == kWarmFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M54BTerrain] {} render failed: {}", shot.name, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                lastGpuMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        writeRgba8Ppm(outDir / (std::string(shot.name) + ".ppm"), preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+        shotsJson.push_back({
+            {"shot", shot.name},
+            {"desc", shot.desc},
+            {"terrainEnabled", shot.terrainEnabled},
+            {"terrainMode", characterTerrainModeName(st.terrainMode)},
+            {"rootMotionMode", characterRootMotionModeName(shot.rootMode)},
+            {"simDurationSec", shot.simDurationSec},
+            {"rootPos", {st.rootWorldPosition.x, st.rootWorldPosition.y, st.rootWorldPosition.z}},
+            {"rootGroundY", st.terrainRootGroundY},
+            {"leftGroundY", st.terrainLeftFootGroundY},
+            {"rightGroundY", st.terrainRightFootGroundY},
+            {"leftPitchDeg", st.terrainLeftSlopePitchDeg},
+            {"rightPitchDeg", st.terrainRightSlopePitchDeg},
+            {"leftRollDeg", st.terrainLeftSlopeRollDeg},
+            {"rightRollDeg", st.terrainRightSlopeRollDeg},
+            {"footHeightErrMm", st.terrainMaxFootHeightErrMm},
+            {"pelvisDropMm", st.ozzPelvisDropMeters * 1000.0f},
+            {"rootYawDeg", st.rootWorldHeadingYawDeg},
+            {"eyeAfFocusM", lastEyeAfDistM},
+            {"animEvalUs", st.lastAnimEvalMicroseconds},
+            {"gpuMs", lastGpuMs},
+        });
+        spdlog::info(
+            "[M54BTerrain] {:38s} | Pos=({:+.2f},{:+.2f},{:+.2f})m Ground L:{:+.2f} R:{:+.2f}m | Pitch L:{:+5.1f} R:{:+5.1f} Roll L:{:+5.1f} R:{:+5.1f} | PelvisDrop={:.1f}mm Err={:.2f}mm | GPU={:.2f}ms",
+            shot.name,
+            st.rootWorldPosition.x, st.rootWorldPosition.y, st.rootWorldPosition.z,
+            st.terrainLeftFootGroundY, st.terrainRightFootGroundY,
+            st.terrainLeftSlopePitchDeg, st.terrainRightSlopePitchDeg,
+            st.terrainLeftSlopeRollDeg, st.terrainRightSlopeRollDeg,
+            st.ozzPelvisDropMeters * 1000.0f,
+            st.terrainMaxFootHeightErrMm,
+            lastGpuMs);
+    }
+
+    const nlohmann::json fullReport = {
+        {"scene", resolvedScene.filename().string()},
+        {"sampleId", sampleId},
+        {"walkableTriCount", walkableTris},
+        {"stageTerrainMode", characterTerrainModeName(activeStageMode)},
+        {"terrainAudit", auditJson},
+        {"shots", shotsJson},
+    };
+    std::ofstream repOut(outDir / "m54b_terrain_report.json", std::ios::trunc);
+    repOut << fullReport.dump(2) << "\n";
+    spdlog::info("[M54BTerrain] Completed 4x 60Hz Slope/Stairs/CrossSlope audits + 8 RTX 5070 Ti shots -> {}", outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -7105,6 +7680,7 @@ int main(int argc, char** argv)
     std::string captureM52ShowcaseOutDir;
     std::string captureM53ShowcaseOutDir;
     std::string captureM54ShowcaseOutDir;
+    std::string captureM54BShowcaseOutDir;
     bool prebakeOzzOnly = false;
     bool prebakeOzzForce = false;
     bool prebakeOzzIncludeAdditive = true;
@@ -7410,6 +7986,11 @@ int main(int argc, char** argv)
             initialCameraOverride->followCharacterHeading = false;
             continue;
         }
+        if (argument == "--no-terrain") {
+            rigControls.terrainAdaptationEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -7434,6 +8015,8 @@ int main(int argc, char** argv)
             argument == "--root-motion" || argument == "--root-speed" ||
             argument == "--runway-length" || argument == "--circle-radius" ||
             argument == "--capture-m54-showcase" ||
+            argument == "--terrain" || argument == "--terrain-normal-align" ||
+            argument == "--terrain-max-slope" || argument == "--capture-m54b-showcase" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -7767,6 +8350,33 @@ int main(int argc, char** argv)
                 prebakeOzzOnly = true;
             } else if (argument == "--capture-m54-showcase") {
                 captureM54ShowcaseOutDir = value;
+            } else if (argument == "--capture-m54b-showcase") {
+                captureM54BShowcaseOutDir = value;
+            } else if (argument == "--terrain") {
+                metallic::render::CharacterTerrainMode parsedTm = metallic::render::CharacterTerrainMode::AutoScene;
+                if (!metallic::render::parseCharacterTerrainMode(value, parsedTm)) {
+                    spdlog::error("Unknown --terrain '{}'; expected flat|auto|stage|hill", value);
+                    return 1;
+                }
+                rigControls.terrainMode = parsedTm;
+                rigControls.terrainAdaptationEnabled = (parsedTm != metallic::render::CharacterTerrainMode::FlatFloor);
+                explicitRigCliOverride = true;
+            } else if (argument == "--terrain-normal-align") {
+                try {
+                    rigControls.terrainNormalAlignStrength = std::clamp(std::stof(value), 0.0f, 1.0f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --terrain-normal-align value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--terrain-max-slope") {
+                try {
+                    rigControls.terrainMaxSlopeDeg = std::clamp(std::stof(value), 10.0f, 45.0f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --terrain-max-slope value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--root-motion") {
                 metallic::render::CharacterRootMotionMode parsedRm = metallic::render::CharacterRootMotionMode::InPlace;
                 if (!metallic::render::parseCharacterRootMotionMode(value, parsedRm)) {
@@ -8034,6 +8644,18 @@ int main(int argc, char** argv)
             prebakeOzzIncludeAdditive,
             prebakeOzzForce,
             prebakeOzzReportPath);
+    }
+    if (!captureM54BShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M5.4B Slope / Stairs Terrain Adaptation, Pelvis Drop & 3D Ankle Alignment showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM54BShowcaseOutDir);
+        return runM54BTerrainShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM54BShowcaseOutDir,
+            dlssOverrides);
     }
     if (!captureM54ShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M5.4A World Root Motion, Walk/Run 100% XZ Foot-Locking & Path Choreography showcase: sample='{}' out='{}'",

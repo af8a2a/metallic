@@ -902,6 +902,13 @@ void CharacterRigSubsystem::clearRigData()
     rootPathPhaseLabel_.clear();
     lastSmpHemTrailMeters_ = 0.0f;
     lastSoftBodyMaxDispMeters_ = 0.0f;
+    clearWalkableTerrainGrid();
+    terrainLastActive_ = false;
+    terrainLastRootGroundY_ = 0.0f;
+    terrainLastFootGroundY_ = {0.0f, 0.0f};
+    terrainLastSlopePitchDeg_ = {0.0f, 0.0f};
+    terrainLastSlopeRollDeg_ = {0.0f, 0.0f};
+    terrainLastMaxFootErrMm_ = 0.0f;
     facialPerfTimeSec_ = 0.0f;
     facialPerfLastActive_ = false;
     facialPerfLastCueLabel_.clear();
@@ -1998,6 +2005,398 @@ void CharacterRigSubsystem::resetRootMotionPose()
     poseDirty_ = true;
 }
 
+void CharacterRigSubsystem::setRootWorldPose(float3 worldPos, float headingYawDeg, bool resetVelocity)
+{
+    auto wrapDeg = [](float deg) -> float {
+        float w = std::fmod(deg + 180.0f, 360.0f);
+        if (w < 0.0f) { w += 360.0f; }
+        return w - 180.0f;
+    };
+    const float yaw = wrapDeg(headingYawDeg);
+    rootWorldPos_ = worldPos;
+    rootWorldYawDeg_ = yaw;
+    smHeadingYawDeg_ = yaw;
+    smCurrent_.turnYawStartDeg = yaw;
+    smCurrent_.turnYawDeltaDeg = 0.0f;
+    if (resetVelocity) {
+        rootWorldVel_ = float3(0.0f, 0.0f, 0.0f);
+        rootSmoothedSpeedMps_ = 0.0f;
+    }
+    rootMotionInitialized_ = true;
+    rootMotionResetPending_ = false;
+    rootPrevFootLocalValid_ = false;
+    footLockResetPending_ = true;
+    smpResetPending_ = true;
+    softBodyResetPending_ = true;
+    resetHistoryNextFrame_ = true;
+    ++smStateSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::clearWalkableTerrainGrid()
+{
+    terrainWalkableTris_.clear();
+    terrainGridCellOffsets_.clear();
+    terrainGridTriIndices_.clear();
+    terrainGridMinX_ = 0.0f;
+    terrainGridMinZ_ = 0.0f;
+    terrainGridCellSize_ = 0.16f;
+    terrainGridCellsX_ = 0u;
+    terrainGridCellsZ_ = 0u;
+}
+
+void CharacterRigSubsystem::buildWalkableTerrainGrid(const scene::Scene& scene)
+{
+    clearWalkableTerrainGrid();
+
+    std::unordered_set<int32_t> skinnedPrims;
+    skinnedPrims.reserve(meshSkins_.size() * 2u + 4u);
+    for (const auto& ms : meshSkins_) {
+        if (ms.renderPrimitiveIndex >= 0) {
+            skinnedPrims.insert(ms.renderPrimitiveIndex);
+        }
+    }
+
+    const auto& rNodes = scene.renderNodes();
+    const auto& rPrims = scene.renderPrimitives();
+    float minX =  1e9f, maxX = -1e9f;
+    float minZ =  1e9f, maxZ = -1e9f;
+
+    for (size_t ni = 0u; ni < rNodes.size(); ++ni) {
+        const auto& rn = rNodes[ni];
+        if (rn.renderPrimitiveIndex < 0 ||
+            static_cast<size_t>(rn.renderPrimitiveIndex) >= rPrims.size()) {
+            continue;
+        }
+        if (skinnedPrims.find(rn.renderPrimitiveIndex) != skinnedPrims.end()) {
+            continue;
+        }
+        const auto& prim = rPrims[static_cast<size_t>(rn.renderPrimitiveIndex)];
+        if (prim.positions.empty() || prim.indices.size() < 3u) {
+            continue;
+        }
+
+        // Compute world bounds of this static node to skip tiny elevated floating props/accessories
+        float nMinX = 1e9f, nMaxX = -1e9f, nMinY = 1e9f, nMaxY = -1e9f, nMinZ = 1e9f, nMaxZ = -1e9f;
+        for (const float3& lp : prim.positions) {
+            const float3 wp = transformPoint3x4(rn.worldMatrix, lp);
+            nMinX = std::min(nMinX, wp.x); nMaxX = std::max(nMaxX, wp.x);
+            nMinY = std::min(nMinY, wp.y); nMaxY = std::max(nMaxY, wp.y);
+            nMinZ = std::min(nMinZ, wp.z); nMaxZ = std::max(nMaxZ, wp.z);
+        }
+        const float horizSpan = std::max(nMaxX - nMinX, nMaxZ - nMinZ);
+        if (horizSpan < 0.35f && nMinY > 0.50f) {
+            continue;
+        }
+
+        const size_t triCount = prim.indices.size() / 3u;
+        terrainWalkableTris_.reserve(terrainWalkableTris_.size() + triCount / 2u + 8u);
+        for (size_t ti = 0u; ti < triCount; ++ti) {
+            const uint32_t i0 = prim.indices[ti * 3u + 0u];
+            const uint32_t i1 = prim.indices[ti * 3u + 1u];
+            const uint32_t i2 = prim.indices[ti * 3u + 2u];
+            if (i0 >= prim.positions.size() || i1 >= prim.positions.size() || i2 >= prim.positions.size()) {
+                continue;
+            }
+            const float3 v0 = transformPoint3x4(rn.worldMatrix, prim.positions[i0]);
+            const float3 v1 = transformPoint3x4(rn.worldMatrix, prim.positions[i1]);
+            const float3 v2 = transformPoint3x4(rn.worldMatrix, prim.positions[i2]);
+            const float3 e1 = v1 - v0;
+            const float3 e2 = v2 - v0;
+            const float3 cr = cross(e1, e2);
+            const float crLen = length(cr);
+            if (crLen < 1e-6f) {
+                continue;
+            }
+            const float3 n = cr * (1.0f / crLen);
+            // Keep strictly upward-facing walkable surfaces (<= 60 deg slope), rejecting walls, stair risers & undersides
+            if (n.y < 0.50f) {
+                continue;
+            }
+            WalkableTriangle wt{};
+            wt.v0 = v0;
+            wt.v1 = v1;
+            wt.v2 = v2;
+            wt.normal = n;
+            wt.minX = std::min({v0.x, v1.x, v2.x});
+            wt.maxX = std::max({v0.x, v1.x, v2.x});
+            wt.minZ = std::min({v0.z, v1.z, v2.z});
+            wt.maxZ = std::max({v0.z, v1.z, v2.z});
+            wt.minY = std::min({v0.y, v1.y, v2.y});
+            wt.maxY = std::max({v0.y, v1.y, v2.y});
+            wt.renderNodeIndex = static_cast<int32_t>(ni);
+            minX = std::min(minX, wt.minX);
+            maxX = std::max(maxX, wt.maxX);
+            minZ = std::min(minZ, wt.minZ);
+            maxZ = std::max(maxZ, wt.maxZ);
+            terrainWalkableTris_.push_back(wt);
+        }
+    }
+
+    if (terrainWalkableTris_.empty()) {
+        return;
+    }
+
+    constexpr float kPad = 0.05f;
+    minX -= kPad; maxX += kPad;
+    minZ -= kPad; maxZ += kPad;
+    const float spanX = std::max(maxX - minX, 0.25f);
+    const float spanZ = std::max(maxZ - minZ, 0.25f);
+    constexpr uint32_t kMaxGridDim = 256u;
+    const float cellSz = std::max({0.16f, spanX / float(kMaxGridDim), spanZ / float(kMaxGridDim)});
+    const uint32_t cellsX = std::clamp(static_cast<uint32_t>(std::ceil(spanX / cellSz)), 1u, kMaxGridDim);
+    const uint32_t cellsZ = std::clamp(static_cast<uint32_t>(std::ceil(spanZ / cellSz)), 1u, kMaxGridDim);
+
+    terrainGridMinX_ = minX;
+    terrainGridMinZ_ = minZ;
+    terrainGridCellSize_ = cellSz;
+    terrainGridCellsX_ = cellsX;
+    terrainGridCellsZ_ = cellsZ;
+
+    const size_t cellCount = size_t(cellsX) * size_t(cellsZ);
+    std::vector<uint32_t> counts(cellCount, 0u);
+    auto cellRange = [&](const WalkableTriangle& t, uint32_t& x0, uint32_t& x1, uint32_t& z0, uint32_t& z1) {
+        const float invCell = 1.0f / cellSz;
+        x0 = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::floor((t.minX - minX) * invCell)), 0, int(cellsX) - 1));
+        x1 = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::floor((t.maxX - minX) * invCell)), 0, int(cellsX) - 1));
+        z0 = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::floor((t.minZ - minZ) * invCell)), 0, int(cellsZ) - 1));
+        z1 = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::floor((t.maxZ - minZ) * invCell)), 0, int(cellsZ) - 1));
+    };
+
+    for (const auto& t : terrainWalkableTris_) {
+        uint32_t x0, x1, z0, z1;
+        cellRange(t, x0, x1, z0, z1);
+        for (uint32_t cz = z0; cz <= z1; ++cz) {
+            for (uint32_t cx = x0; cx <= x1; ++cx) {
+                ++counts[size_t(cz) * size_t(cellsX) + size_t(cx)];
+            }
+        }
+    }
+
+    terrainGridCellOffsets_.assign(cellCount + 1u, 0u);
+    uint32_t running = 0u;
+    for (size_t c = 0u; c < cellCount; ++c) {
+        terrainGridCellOffsets_[c] = running;
+        running += counts[c];
+    }
+    terrainGridCellOffsets_[cellCount] = running;
+    terrainGridTriIndices_.assign(running, 0u);
+    std::vector<uint32_t> cursor(terrainGridCellOffsets_.begin(), terrainGridCellOffsets_.begin() + cellCount);
+
+    for (uint32_t ti = 0u; ti < static_cast<uint32_t>(terrainWalkableTris_.size()); ++ti) {
+        uint32_t x0, x1, z0, z1;
+        cellRange(terrainWalkableTris_[ti], x0, x1, z0, z1);
+        for (uint32_t cz = z0; cz <= z1; ++cz) {
+            for (uint32_t cx = x0; cx <= x1; ++cx) {
+                const size_t c = size_t(cz) * size_t(cellsX) + size_t(cx);
+                terrainGridTriIndices_[cursor[c]++] = ti;
+            }
+        }
+    }
+
+    spdlog::info(
+        "[CharacterRig][Terrain] Built static walkable XZ grid: {} tris, {}x{} cells (cell={:.2f}m, X=[{:.2f},{:.2f}], Z=[{:.2f},{:.2f}])",
+        terrainWalkableTris_.size(), cellsX, cellsZ, cellSz, minX, maxX, minZ, maxZ);
+}
+
+bool CharacterRigSubsystem::hasActiveTerrainSurface() const
+{
+    if (!controls_.terrainAdaptationEnabled || controls_.terrainMode == CharacterTerrainMode::FlatFloor) {
+        return false;
+    }
+    if (controls_.terrainMode == CharacterTerrainMode::RunwayRampAndStairs ||
+        controls_.terrainMode == CharacterTerrainMode::GentleHillSlope) {
+        return true;
+    }
+    // AutoScene: active iff static walkable meshes are visible OR SceneDocument carries a TerrainHeightField
+    if (!terrainWalkableTris_.empty()) {
+        if (observedScene_ != nullptr) {
+            const auto& rNodes = observedScene_->renderNodes();
+            for (const auto& wt : terrainWalkableTris_) {
+                if (wt.renderNodeIndex >= 0 &&
+                    static_cast<size_t>(wt.renderNodeIndex) < rNodes.size() &&
+                    rNodes[static_cast<size_t>(wt.renderNodeIndex)].visible) {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    if (externalTerrainHeightField_ != nullptr) {
+        return true;
+    }
+    return false;
+}
+
+CharacterRigSubsystem::TerrainGroundSample CharacterRigSubsystem::sampleTerrainSurface(
+    float worldX,
+    float worldZ,
+    float refY,
+    bool ignoreEnableFlag) const
+{
+    TerrainGroundSample out{};
+    if ((!ignoreEnableFlag && !controls_.terrainAdaptationEnabled) ||
+        controls_.terrainMode == CharacterTerrainMode::FlatFloor) {
+        return out;
+    }
+
+    if (controls_.terrainMode == CharacterTerrainMode::RunwayRampAndStairs) {
+        // Exact metric profile synchronized with Tools/GenerateRunwayStageGlb.py
+        constexpr float kHalfX = 2.20f;
+        constexpr float kRampZ0 = 0.35f;
+        constexpr float kRampZ1 = 1.95f;
+        constexpr float kDeckY = 0.40f;
+        constexpr float kFrontZEnd = 3.10f;
+        constexpr float kStairZ0 = -0.35f;
+        constexpr int   kStairCount = 5;
+        constexpr float kStairTread = 0.30f;
+        constexpr float kStairRise = kDeckY / static_cast<float>(kStairCount); // 0.08 m
+        constexpr float kStairZEnd = kStairZ0 - static_cast<float>(kStairCount) * kStairTread; // -1.85 m
+        constexpr float kRearZEnd = -3.10f;
+
+        if (std::abs(worldX) > kHalfX || worldZ > kFrontZEnd || worldZ < kRearZEnd) {
+            return out;
+        }
+        out.hit = true;
+        if (worldZ >= kRampZ1) {
+            out.heightY = kDeckY;
+            out.normal = float3(0.0f, 1.0f, 0.0f);
+        } else if (worldZ > kRampZ0) {
+            const float u = (worldZ - kRampZ0) / (kRampZ1 - kRampZ0);
+            out.heightY = kDeckY * u;
+            const float slope = kDeckY / (kRampZ1 - kRampZ0);
+            const float invLen = 1.0f / std::hypot(1.0f, slope);
+            out.normal = float3(0.0f, invLen, -slope * invLen);
+        } else if (worldZ >= kStairZ0) {
+            out.heightY = 0.0f;
+            out.normal = float3(0.0f, 1.0f, 0.0f);
+        } else if (worldZ > kStairZEnd) {
+            const float d = kStairZ0 - worldZ;
+            const int stepIdx = std::clamp(static_cast<int>(std::floor(d / kStairTread)) + 1, 1, kStairCount);
+            out.heightY = static_cast<float>(stepIdx) * kStairRise;
+            out.normal = float3(0.0f, 1.0f, 0.0f);
+            const float inStep = std::fmod(d, kStairTread);
+            out.isStairEdge = (inStep < 0.035f || inStep > (kStairTread - 0.035f));
+        } else {
+            out.heightY = kDeckY;
+            out.normal = float3(0.0f, 1.0f, 0.0f);
+        }
+        return out;
+    }
+
+    if (controls_.terrainMode == CharacterTerrainMode::GentleHillSlope) {
+        // C-infinity smooth analytical rolling hill with simultaneous forward pitch & lateral camber
+        const float sx = std::sin(0.95f * worldX);
+        const float cx = std::cos(0.95f * worldX);
+        const float sz = std::sin(0.85f * worldZ);
+        const float cz = std::cos(0.85f * worldZ);
+        const float s45z = std::sin(0.45f * worldZ);
+        const float c45z = std::cos(0.45f * worldZ);
+        out.heightY = 0.22f * sz + 0.14f * sx * c45z;
+        const float dhdx = 0.14f * 0.95f * cx * c45z;
+        const float dhdz = 0.22f * 0.85f * cz - 0.14f * 0.45f * sx * s45z;
+        out.normal = normalize(float3(-dhdx, 1.0f, -dhdz));
+        out.hit = true;
+        return out;
+    }
+
+    // AutoScene: 1) Static walkable scene mesh uniform grid raycast (respecting live node visibility)
+    if (!terrainWalkableTris_.empty() && terrainGridCellsX_ > 0u && terrainGridCellsZ_ > 0u) {
+        const float fx = (worldX - terrainGridMinX_) / terrainGridCellSize_;
+        const float fz = (worldZ - terrainGridMinZ_) / terrainGridCellSize_;
+        if (fx >= 0.0f && fz >= 0.0f &&
+            fx < static_cast<float>(terrainGridCellsX_) &&
+            fz < static_cast<float>(terrainGridCellsZ_)) {
+            const uint32_t cx = static_cast<uint32_t>(fx);
+            const uint32_t cz = static_cast<uint32_t>(fz);
+            const size_t cell = size_t(cz) * size_t(terrainGridCellsX_) + size_t(cx);
+            const uint32_t beginIdx = terrainGridCellOffsets_[cell];
+            const uint32_t endIdx = terrainGridCellOffsets_[cell + 1u];
+
+            const auto* rNodes = (observedScene_ != nullptr) ? &observedScene_->renderNodes() : nullptr;
+            const float maxAllowedY = refY + 0.58f;
+            bool foundBelowMax = false;
+            float bestBelowY = -1e9f;
+            float3 bestBelowN(0.0f, 1.0f, 0.0f);
+            bool foundAboveMax = false;
+            float bestAboveY = 1e9f;
+            float3 bestAboveN(0.0f, 1.0f, 0.0f);
+
+            for (uint32_t k = beginIdx; k < endIdx; ++k) {
+                const WalkableTriangle& tri = terrainWalkableTris_[terrainGridTriIndices_[k]];
+                if (worldX < tri.minX - 5e-4f || worldX > tri.maxX + 5e-4f ||
+                    worldZ < tri.minZ - 5e-4f || worldZ > tri.maxZ + 5e-4f) {
+                    continue;
+                }
+                if (rNodes != nullptr && tri.renderNodeIndex >= 0 &&
+                    static_cast<size_t>(tri.renderNodeIndex) < rNodes->size() &&
+                    !(*rNodes)[static_cast<size_t>(tri.renderNodeIndex)].visible) {
+                    continue;
+                }
+                const float e1x = tri.v1.x - tri.v0.x;
+                const float e1z = tri.v1.z - tri.v0.z;
+                const float e2x = tri.v2.x - tri.v0.x;
+                const float e2z = tri.v2.z - tri.v0.z;
+                const float det = e1x * e2z - e1z * e2x;
+                if (std::abs(det) < 1e-10f) {
+                    continue;
+                }
+                const float invDet = 1.0f / det;
+                const float px = worldX - tri.v0.x;
+                const float pz = worldZ - tri.v0.z;
+                const float u = (px * e2z - pz * e2x) * invDet;
+                const float v = (e1x * pz - e1z * px) * invDet;
+                constexpr float kEps = -2.5e-4f;
+                if (u < kEps || v < kEps || (u + v) > (1.0f - kEps)) {
+                    continue;
+                }
+                const float uc = std::clamp(u, 0.0f, 1.0f);
+                const float vc = std::clamp(v, 0.0f, 1.0f - uc);
+                const float wc = 1.0f - uc - vc;
+                const float hitY = wc * tri.v0.y + uc * tri.v1.y + vc * tri.v2.y;
+                if (hitY <= maxAllowedY) {
+                    if (!foundBelowMax || hitY > bestBelowY) {
+                        foundBelowMax = true;
+                        bestBelowY = hitY;
+                        bestBelowN = tri.normal;
+                    }
+                } else {
+                    if (!foundAboveMax || hitY < bestAboveY) {
+                        foundAboveMax = true;
+                        bestAboveY = hitY;
+                        bestAboveN = tri.normal;
+                    }
+                }
+            }
+            if (foundBelowMax) {
+                out.heightY = bestBelowY;
+                out.normal = bestBelowN;
+                out.hit = true;
+                return out;
+            }
+            if (foundAboveMax) {
+                out.heightY = bestAboveY;
+                out.normal = bestAboveN;
+                out.hit = true;
+                return out;
+            }
+        }
+    }
+
+    // AutoScene: 2) Optional TerrainHeightField fallback
+    if (externalTerrainHeightField_ != nullptr) {
+        if (auto s = externalTerrainHeightField_->sample(worldX, worldZ)) {
+            out.heightY = s->position.y;
+            out.normal = (length(s->normal) > 1e-5f) ? normalize(s->normal) : float3(0.0f, 1.0f, 0.0f);
+            out.hit = true;
+            return out;
+        }
+    }
+
+    return out;
+}
+
 void CharacterRigSubsystem::setRootMotionMode(CharacterRootMotionMode mode, bool resetOrigin)
 {
     const bool modeChanged = (controls_.rootMotionMode != mode);
@@ -2749,6 +3148,17 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.rootPathPhaseLabel = rootPathPhaseLabel_;
     st.lastSmpHemTrailMm = lastSmpHemTrailMeters_ * 1000.0f;
     st.lastSoftBodyDispMm = lastSoftBodyMaxDispMeters_ * 1000.0f;
+    st.terrainAdaptationActive = terrainLastActive_;
+    st.terrainMode = controls_.terrainMode;
+    st.terrainWalkableTriCount = static_cast<uint32_t>(terrainWalkableTris_.size());
+    st.terrainRootGroundY = terrainLastRootGroundY_;
+    st.terrainLeftFootGroundY = terrainLastFootGroundY_[0];
+    st.terrainRightFootGroundY = terrainLastFootGroundY_[1];
+    st.terrainLeftSlopePitchDeg = terrainLastSlopePitchDeg_[0];
+    st.terrainRightSlopePitchDeg = terrainLastSlopePitchDeg_[1];
+    st.terrainLeftSlopeRollDeg = terrainLastSlopeRollDeg_[0];
+    st.terrainRightSlopeRollDeg = terrainLastSlopeRollDeg_[1];
+    st.terrainMaxFootHeightErrMm = terrainLastMaxFootErrMm_;
     return st;
 }
 
@@ -3532,6 +3942,320 @@ std::vector<CharacterRigSubsystem::RootMotionAuditCaseMetrics> CharacterRigSubsy
     return results;
 }
 
+std::vector<CharacterRigSubsystem::TerrainAdaptationAuditCaseMetrics> CharacterRigSubsystem::runM54BTerrainAdaptationAudit()
+{
+    std::vector<TerrainAdaptationAuditCaseMetrics> results;
+    if (!rigLoaded_ || !ozzRuntime_.isReady() || bLFoot_ < 0 || bRFoot_ < 0 || bRoot_ < 0) {
+        return results;
+    }
+
+    // Save full live state so the 60 Hz audit is 100% non-destructive
+    const CharacterRigRuntimeControls savedControls = controls_;
+    const float savedAnimTime = animTimeSeconds_;
+    const float savedClipTime = clipTimeSeconds_;
+    const float savedSmTimelineTime = smTimelineTimeSec_;
+    const uint32_t savedSmLoopCount = smTimelineLoopCount_;
+    const float savedSmHeading = smHeadingYawDeg_;
+    const StateMachineSlot savedSmCurrent = smCurrent_;
+    const StateMachineSlot savedSmOutgoing = smOutgoing_;
+    const bool savedSmHasOutgoing = smHasOutgoing_;
+    const bool savedSmBlendActive = smBlendActive_;
+    const float savedSmBlendElapsed = smBlendElapsedSec_;
+    const float savedSmBlendDur = smBlendDurationSec_;
+    const float3 savedRootPos = rootWorldPos_;
+    const float3 savedRootVel = rootWorldVel_;
+    const float savedRootYaw = rootWorldYawDeg_;
+    const float savedRootSpeed = rootSmoothedSpeedMps_;
+    const float savedRootDist = rootTotalDistanceMeters_;
+    const RunwayPathPhase savedRunwayPhase = runwayPhase_;
+    const float savedRunwayElapsed = runwayPhaseElapsedSec_;
+    const uint32_t savedRunwayLaps = runwayLapCount_;
+    const std::string savedPathLabel = rootPathPhaseLabel_;
+
+    const bool hasSceneWalkable = !terrainWalkableTris_.empty();
+    const CharacterTerrainMode stageMode = hasSceneWalkable
+        ? CharacterTerrainMode::AutoScene
+        : CharacterTerrainMode::RunwayRampAndStairs;
+
+    struct AuditCaseSpec {
+        const char* label;
+        CharacterTerrainMode terrainMode;
+        CharacterRootMotionMode rootMode;
+        CharacterAnimStateId startState;
+        float durationSec;
+        float runwayLenM;
+        float circleRadM;
+        float3 startPos;
+        float startYawDeg;
+    };
+    const std::array<AuditCaseSpec, 4> kCases = {{
+        {"Ramp_14deg_AscentDescent_AB",  stageMode,                            CharacterRootMotionMode::RunwayCatwalk,    CharacterAnimStateId::Walk, 8.6f,  4.4f, 1.35f, float3(0.0f, 0.0f, 0.0f),   0.0f},
+        {"Stairs_5Step_Climb_AB",        stageMode,                            CharacterRootMotionMode::FreeLocomotion,   CharacterAnimStateId::Walk, 2.25f, 4.4f, 1.35f, float3(0.0f, 0.0f, -0.10f), 180.0f},
+        {"CrossSlope_SideCamber_Roll_AB",stageMode,                            CharacterRootMotionMode::CircularShowcase, CharacterAnimStateId::Walk, 9.6f,  4.4f, 1.35f, float3(0.0f, 0.0f, 0.0f),   0.0f},
+        {"GentleHill_MultiAxis_AB",      CharacterTerrainMode::GentleHillSlope,CharacterRootMotionMode::CircularShowcase, CharacterAnimStateId::Walk, 8.0f,  4.4f, 1.35f, float3(0.0f, 0.0f, 0.0f),   0.0f},
+    }};
+
+    constexpr float kDt = 1.0f / 60.0f;
+    const float restLFY = matrixTranslation(bones_[bLFoot_].restWorld).y;
+    const float restRFY = matrixTranslation(bones_[bRFoot_].restWorld).y;
+    const float restLTY = (bLToe_ >= 0 && static_cast<size_t>(bLToe_) < bones_.size())
+        ? matrixTranslation(bones_[bLToe_].restWorld).y : 0.005f;
+    const float restRTY = (bRToe_ >= 0 && static_cast<size_t>(bRToe_) < bones_.size())
+        ? matrixTranslation(bones_[bRToe_].restWorld).y : 0.005f;
+
+    auto runPass = [&](const AuditCaseSpec& spec, bool terrainEnabled) {
+        struct PassOut {
+            std::vector<float> posX, posY, posZ, groundRootY, lGroundY, rGroundY;
+            std::vector<float> maxFootErrMm, maxToePenMm, lPitchDeg, rPitchDeg, lRollDeg, rRollDeg;
+            std::vector<float> pelvisDropMm, stanceSlipMm;
+            float minRootY = 1e9f, maxRootY = -1e9f;
+            float maxPitchDeg = 0.0f, maxRollDeg = 0.0f;
+            float maxFootErr = 0.0f, sumFootErr = 0.0f;
+            uint32_t stanceErrCount = 0u;
+            float maxToePen = 0.0f, maxAnklePen = 0.0f, maxPelvisDrop = 0.0f;
+            float totalSlipMm = 0.0f;
+            double evalUsSum = 0.0;
+        };
+        const uint32_t frameCount = static_cast<uint32_t>(std::round(spec.durationSec / kDt));
+        PassOut ps{};
+        ps.posX.resize(frameCount, 0.0f);
+        ps.posY.resize(frameCount, 0.0f);
+        ps.posZ.resize(frameCount, 0.0f);
+        ps.groundRootY.resize(frameCount, 0.0f);
+        ps.lGroundY.resize(frameCount, 0.0f);
+        ps.rGroundY.resize(frameCount, 0.0f);
+        ps.maxFootErrMm.resize(frameCount, 0.0f);
+        ps.maxToePenMm.resize(frameCount, 0.0f);
+        ps.lPitchDeg.resize(frameCount, 0.0f);
+        ps.rPitchDeg.resize(frameCount, 0.0f);
+        ps.lRollDeg.resize(frameCount, 0.0f);
+        ps.rRollDeg.resize(frameCount, 0.0f);
+        ps.pelvisDropMm.resize(frameCount, 0.0f);
+        ps.stanceSlipMm.resize(frameCount, 0.0f);
+
+        controls_ = savedControls;
+        controls_.enabled = true;
+        controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+        controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        controls_.clipPlaying = true;
+        controls_.clipLoop = true;
+        controls_.clipPlaybackSpeed = 1.0f;
+        controls_.clipFloorContactIk = true;
+        controls_.legIkEnabled = true;
+        controls_.animApplyTurnRootYaw = true;
+        controls_.ozzAnimationEnabled = true;
+        controls_.ozzTwoBoneIkEnabled = true;
+        controls_.ozzFootLockEnabled = true;
+        controls_.ozzFootAnkleAlignEnabled = true;
+        controls_.ozzFootLockWeight = 1.0f;
+        controls_.ozzFootAnkleAlignStrength = 0.88f;
+        controls_.rootMotionMode = spec.rootMode;
+        controls_.rootMotionSpeedScale = 1.0f;
+        controls_.rootMotionRunwayLengthM = spec.runwayLenM;
+        controls_.rootMotionCircleRadiusM = spec.circleRadM;
+        controls_.rootMotionCircleClockwise = false;
+        controls_.rootMotionTurnHoldSec = 1.2f;
+        controls_.terrainAdaptationEnabled = terrainEnabled;
+        controls_.terrainMode = spec.terrainMode;
+        controls_.terrainNormalAlignStrength = 0.92f;
+        controls_.terrainMaxSlopeDeg = 32.0f;
+        controls_.terrainMaxPelvisDropM = 0.16f;
+        controls_.smpPhysicsEnabled = false;
+        controls_.softBodyEnabled = false;
+        controls_.fixedTimeSeconds = -1.0f;
+        controls_.fixedStepDeltaSeconds = kDt;
+
+        resetRootMotionPose();
+        initDefaultStateMachineBindings();
+        (void)requestAnimState(spec.startState, 0.0f, true);
+        if (spec.rootMode == CharacterRootMotionMode::CircularShowcase) {
+            setRootWorldPose(float3(spec.circleRadM, 0.0f, 0.0f), 0.0f, true);
+        } else if (length(spec.startPos) > 1e-4f || std::abs(spec.startYawDeg) > 1e-4f) {
+            setRootWorldPose(spec.startPos, spec.startYawDeg, true);
+        }
+        smCurrent_.clipTimeSec = 0.0f;
+        smBlendActive_ = false;
+        smHasOutgoing_ = false;
+
+        bool prevFeetValid = false;
+        std::array<float3, 2> prevFeet{};
+        for (uint32_t f = 0u; f < frameCount; ++f) {
+            bool changed = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            evaluatePose(kDt, changed);
+            const auto t1 = std::chrono::steady_clock::now();
+            ps.evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+            const float procLift = lastProceduralLiftMeters_;
+            const float3 pFL = matrixTranslation(currentWorldMats_[bLFoot_]);
+            const float3 pFR = matrixTranslation(currentWorldMats_[bRFoot_]);
+            const float3 pTL = (bLToe_ >= 0 && static_cast<size_t>(bLToe_) < currentWorldMats_.size())
+                ? matrixTranslation(currentWorldMats_[bLToe_]) : pFL;
+            const float3 pTR = (bRToe_ >= 0 && static_cast<size_t>(bRToe_) < currentWorldMats_.size())
+                ? matrixTranslation(currentWorldMats_[bRToe_]) : pFR;
+
+            // Always evaluate true terrain surface (even in OFF pass!) so error is measured against real stage/hill
+            const TerrainGroundSample gRoot = sampleTerrainSurface(rootWorldPos_.x, rootWorldPos_.z, rootWorldPos_.y, true);
+            const TerrainGroundSample gFL = sampleTerrainSurface(pFL.x, pFL.z, rootWorldPos_.y, true);
+            const TerrainGroundSample gFR = sampleTerrainSurface(pFR.x, pFR.z, rootWorldPos_.y, true);
+            const TerrainGroundSample gTL = sampleTerrainSurface(pTL.x, pTL.z, rootWorldPos_.y, true);
+            const TerrainGroundSample gTR = sampleTerrainSurface(pTR.x, pTR.z, rootWorldPos_.y, true);
+
+            const float expAnkleL = restLFY + procLift + gFL.heightY;
+            const float expAnkleR = restRFY + procLift + gFR.heightY;
+            const float expToeL   = restLTY + procLift + gTL.heightY;
+            const float expToeR   = restRTY + procLift + gTR.heightY;
+
+            const float aPenL = std::max(0.0f, (expAnkleL - pFL.y) * 1000.0f);
+            const float aPenR = std::max(0.0f, (expAnkleR - pFR.y) * 1000.0f);
+            const float tPenL = std::max(0.0f, (expToeL - pTL.y) * 1000.0f);
+            const float tPenR = std::max(0.0f, (expToeR - pTR.y) * 1000.0f);
+            const float frameAnklePen = std::max(aPenL, aPenR);
+            const float frameToePen = std::max(tPenL, tPenR);
+
+            // Stance sole vertical contact error: penetration + min(heel gap, toe gap) so natural push-off heel lift is not miscounted as error
+            float frameFootErr = std::max(frameAnklePen, frameToePen);
+            if (terrainEnabled) {
+                if (footLock_[0].groundWeight > 0.55f && std::abs(gFL.heightY - gTL.heightY) < 0.025f) {
+                    const float soleGapL = std::min(std::abs(pFL.y - expAnkleL), std::abs(pTL.y - expToeL)) * 1000.0f;
+                    frameFootErr = std::max(frameFootErr, soleGapL);
+                }
+                if (footLock_[1].groundWeight > 0.55f && std::abs(gFR.heightY - gTR.heightY) < 0.025f) {
+                    const float soleGapR = std::min(std::abs(pFR.y - expAnkleR), std::abs(pTR.y - expToeR)) * 1000.0f;
+                    frameFootErr = std::max(frameFootErr, soleGapR);
+                }
+            } else {
+                // In OFF baseline, grounded flat feet deviate from true terrain elevation directly
+                frameFootErr = std::max({frameFootErr,
+                    std::abs(pFL.y - expAnkleL) * 1000.0f,
+                    std::abs(pFR.y - expAnkleR) * 1000.0f});
+            }
+
+            float frameSlip = 0.0f;
+            if (prevFeetValid) {
+                if (footLock_[0].lockWeight > 0.35f) {
+                    frameSlip = std::max(frameSlip, std::hypot(pFL.x - prevFeet[0].x, pFL.z - prevFeet[0].z) * 1000.0f);
+                }
+                if (footLock_[1].lockWeight > 0.35f) {
+                    frameSlip = std::max(frameSlip, std::hypot(pFR.x - prevFeet[1].x, pFR.z - prevFeet[1].z) * 1000.0f);
+                }
+            }
+            prevFeet = {pFL, pFR};
+            prevFeetValid = true;
+
+            ps.posX[f] = rootWorldPos_.x;
+            ps.posY[f] = rootWorldPos_.y;
+            ps.posZ[f] = rootWorldPos_.z;
+            ps.groundRootY[f] = gRoot.heightY;
+            ps.lGroundY[f] = gFL.heightY;
+            ps.rGroundY[f] = gFR.heightY;
+            ps.maxFootErrMm[f] = frameFootErr;
+            ps.maxToePenMm[f] = frameToePen;
+            ps.lPitchDeg[f] = terrainLastSlopePitchDeg_[0];
+            ps.rPitchDeg[f] = terrainLastSlopePitchDeg_[1];
+            ps.lRollDeg[f] = terrainLastSlopeRollDeg_[0];
+            ps.rRollDeg[f] = terrainLastSlopeRollDeg_[1];
+            ps.pelvisDropMm[f] = smoothedPelvisDropM_ * 1000.0f;
+            ps.stanceSlipMm[f] = frameSlip;
+
+            ps.minRootY = std::min(ps.minRootY, rootWorldPos_.y);
+            ps.maxRootY = std::max(ps.maxRootY, rootWorldPos_.y);
+            ps.maxPitchDeg = std::max({ps.maxPitchDeg, std::abs(terrainLastSlopePitchDeg_[0]), std::abs(terrainLastSlopePitchDeg_[1])});
+            ps.maxRollDeg  = std::max({ps.maxRollDeg,  std::abs(terrainLastSlopeRollDeg_[0]),  std::abs(terrainLastSlopeRollDeg_[1])});
+            ps.maxFootErr = std::max(ps.maxFootErr, frameFootErr);
+            ps.sumFootErr += frameFootErr;
+            ++ps.stanceErrCount;
+            ps.maxToePen = std::max(ps.maxToePen, frameToePen);
+            ps.maxAnklePen = std::max(ps.maxAnklePen, frameAnklePen);
+            ps.maxPelvisDrop = std::max(ps.maxPelvisDrop, smoothedPelvisDropM_ * 1000.0f);
+            ps.totalSlipMm += frameSlip;
+        }
+        return ps;
+    };
+
+    results.reserve(kCases.size());
+    for (const auto& spec : kCases) {
+        const auto offPass = runPass(spec, false);
+        const auto onPass  = runPass(spec, true);
+        const uint32_t nF = static_cast<uint32_t>(onPass.posX.size());
+
+        TerrainAdaptationAuditCaseMetrics m{};
+        m.label = spec.label;
+        m.terrainMode = spec.terrainMode;
+        m.rootMotionMode = spec.rootMode;
+        m.frameCount = nF;
+        m.durationSec = static_cast<float>(nF) * kDt;
+        m.walkableTriCount = static_cast<uint32_t>(terrainWalkableTris_.size());
+        m.minRootY = onPass.minRootY;
+        m.maxRootY = onPass.maxRootY;
+        m.maxSlopePitchDeg = onPass.maxPitchDeg;
+        m.maxSlopeRollDeg = onPass.maxRollDeg;
+        m.offMaxFootErrMm = offPass.maxFootErr;
+        m.onMaxFootErrMm = onPass.maxFootErr;
+        m.offMeanFootErrMm = offPass.stanceErrCount > 0u ? (offPass.sumFootErr / static_cast<float>(offPass.stanceErrCount)) : 0.0f;
+        m.onMeanFootErrMm = onPass.stanceErrCount > 0u ? (onPass.sumFootErr / static_cast<float>(onPass.stanceErrCount)) : 0.0f;
+        m.offMaxToePenMm = offPass.maxToePen;
+        m.onMaxToePenMm = onPass.maxToePen;
+        m.onMaxAnklePenMm = onPass.maxAnklePen;
+        m.onMaxPelvisDropMm = onPass.maxPelvisDrop;
+        m.onTotalStanceSlipMm = onPass.totalSlipMm;
+        m.onMeanEvalUs = nF > 0u ? static_cast<float>(onPass.evalUsSum / static_cast<double>(nF)) : 0.0f;
+        m.frames.resize(nF);
+        for (uint32_t f = 0u; f < nF; ++f) {
+            auto& fs = m.frames[f];
+            fs.timeSec = static_cast<float>(f) * kDt;
+            fs.posX = onPass.posX[f];
+            fs.posY = onPass.posY[f];
+            fs.posZ = onPass.posZ[f];
+            fs.groundRootY = onPass.groundRootY[f];
+            fs.leftFootGroundY = onPass.lGroundY[f];
+            fs.rightFootGroundY = onPass.rGroundY[f];
+            fs.offMaxFootErrMm = offPass.maxFootErrMm[f];
+            fs.onMaxFootErrMm = onPass.maxFootErrMm[f];
+            fs.offMaxToePenMm = offPass.maxToePenMm[f];
+            fs.onMaxToePenMm = onPass.maxToePenMm[f];
+            fs.leftSlopePitchDeg = onPass.lPitchDeg[f];
+            fs.rightSlopePitchDeg = onPass.rPitchDeg[f];
+            fs.leftSlopeRollDeg = onPass.lRollDeg[f];
+            fs.rightSlopeRollDeg = onPass.rRollDeg[f];
+            fs.pelvisDropMm = onPass.pelvisDropMm[f];
+            fs.onStanceSlipMm = onPass.stanceSlipMm[f];
+        }
+        results.push_back(std::move(m));
+    }
+
+    // Restore full live state cleanly
+    controls_ = savedControls;
+    animTimeSeconds_ = savedAnimTime;
+    clipTimeSeconds_ = savedClipTime;
+    smTimelineTimeSec_ = savedSmTimelineTime;
+    smTimelineLoopCount_ = savedSmLoopCount;
+    smHeadingYawDeg_ = savedSmHeading;
+    smCurrent_ = savedSmCurrent;
+    smOutgoing_ = savedSmOutgoing;
+    smHasOutgoing_ = savedSmHasOutgoing;
+    smBlendActive_ = savedSmBlendActive;
+    smBlendElapsedSec_ = savedSmBlendElapsed;
+    smBlendDurationSec_ = savedSmBlendDur;
+    rootWorldPos_ = savedRootPos;
+    rootWorldVel_ = savedRootVel;
+    rootWorldYawDeg_ = savedRootYaw;
+    rootSmoothedSpeedMps_ = savedRootSpeed;
+    rootTotalDistanceMeters_ = savedRootDist;
+    runwayPhase_ = savedRunwayPhase;
+    runwayPhaseElapsedSec_ = savedRunwayElapsed;
+    runwayLapCount_ = savedRunwayLaps;
+    rootPathPhaseLabel_ = savedPathLabel;
+    footLockResetPending_ = true;
+    smpResetPending_ = true;
+    softBodyResetPending_ = true;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+    bool dummyChanged = false;
+    evaluatePose(0.0f, dummyChanged);
+    return results;
+}
+
 std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scene& scene)
 {
     auto tryDirStem = [](const std::filesystem::path& dir, const std::string& stem) -> std::filesystem::path {
@@ -3546,6 +4270,26 @@ std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scen
         return {};
     };
 
+    auto tryDirStemWithSuffixFallback = [&](const std::filesystem::path& searchDir, const std::string& fullStem) -> std::filesystem::path {
+        if (auto p = tryDirStem(searchDir, fullStem); !p.empty()) {
+            return p;
+        }
+        // Allow stage/environment scene variants (e.g. AnnieFullBody_FawniaPBR_RunwayStage)
+        // to automatically bind the base character's .mcrig.json without duplicating manifests.
+        std::string cur = fullStem;
+        while (true) {
+            const size_t pos = cur.rfind('_');
+            if (pos == std::string::npos || pos < 4u) {
+                break;
+            }
+            cur.resize(pos);
+            if (auto p = tryDirStem(searchDir, cur); !p.empty()) {
+                return p;
+            }
+        }
+        return {};
+    };
+
     const std::filesystem::path& sceneFile = scene.filename();
     if (sceneFile.empty()) {
         return {};
@@ -3555,18 +4299,18 @@ std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scen
     static constexpr std::string_view kMetallicSceneSuffix = ".metallic_scene.json";
     if (name.size() > kMetallicSceneSuffix.size() && name.ends_with(kMetallicSceneSuffix)) {
         const std::string stem = name.substr(0, name.size() - kMetallicSceneSuffix.size());
-        if (auto p = tryDirStem(dir, stem); !p.empty()) {
+        if (auto p = tryDirStemWithSuffixFallback(dir, stem); !p.empty()) {
             return p;
         }
     }
     const std::string stem = sceneFile.stem().string();
-    if (auto p = tryDirStem(dir, stem); !p.empty()) {
+    if (auto p = tryDirStemWithSuffixFallback(dir, stem); !p.empty()) {
         return p;
     }
     // Single-source v3 scenes store character GLB in <LocalCharacters>/<Char>/<Char>.glb
     // while the .mcrig.json sits beside the .metallic_scene.json in <LocalCharacters>/.
     if (dir.has_parent_path()) {
-        if (auto p = tryDirStem(dir.parent_path(), stem); !p.empty()) {
+        if (auto p = tryDirStemWithSuffixFallback(dir.parent_path(), stem); !p.empty()) {
             return p;
         }
     }
@@ -4404,6 +5148,8 @@ bool CharacterRigSubsystem::loadRigManifest(
     buildSmpPhysicsSystem(scene);
     // M2.4 Discover active CBBE 3BA soft-body bones (L/R Breast01..03, NPC L/R Butt, NPC Belly)
     buildSoftBodyPhysicsSystem();
+    // M5.4B Build lightweight static walkable scene mesh XZ uniform grid (AutoScene terrain sampling)
+    buildWalkableTerrainGrid(scene);
     smpPrewarmRemaining_ = controls_.smpPrewarmFrames;
 
     spdlog::info(
@@ -6014,6 +6760,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t ozzFootAnkleAlign;
         uint8_t rootMotionMode;
         uint8_t rootCircleCw;
+        uint8_t terrainActiveKey;
+        uint8_t terrainModeKey;
         uint64_t clipSerial;
         uint64_t smSerial;
         uint64_t fpSerial;
@@ -6023,8 +6771,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float rootRunwayLenKey;
         float rootCircleRadKey;
         float rootPosXKey;
+        float rootPosYKey;
         float rootPosZKey;
         float rootYawKey;
+        float terrainNormalAlignKey;
+        float terrainMaxSlopeKey;
+        float terrainMaxPelvisDropKey;
         float ozzPartialWeightKey;
         float ozzPartialTimeKey;
         float ozzAdditiveWeightKey;
@@ -6095,6 +6847,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             ? (controls_.fixedTimeSeconds * std::clamp(controls_.ozzAdditivePlaybackSpeed, 0.25f, 2.5f))
             : ozzAdditiveTimeSec_)
         : 0.0f;
+    const bool terrainActive = hasActiveTerrainSurface();
     const PoseParamsKey key{
         uint8_t(controls_.enabled ? 1 : 0),
         static_cast<uint8_t>(controls_.posePreset),
@@ -6133,6 +6886,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.ozzFootAnkleAlignEnabled ? 1 : 0),
         static_cast<uint8_t>(controls_.rootMotionMode),
         uint8_t(controls_.rootMotionCircleClockwise ? 1 : 0),
+        uint8_t(terrainActive ? 1 : 0),
+        static_cast<uint8_t>(controls_.terrainMode),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
         facialPerfActive ? facialPerfSerial_ : 0u,
@@ -6142,8 +6897,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         std::round(controls_.rootMotionRunwayLengthM * 1000.0f),
         std::round(controls_.rootMotionCircleRadiusM * 1000.0f),
         std::round(rootWorldPos_.x * 1000.0f),
+        std::round(rootWorldPos_.y * 1000.0f),
         std::round(rootWorldPos_.z * 1000.0f),
         std::round(rootWorldYawDeg_ * 100.0f),
+        terrainActive ? std::round(controls_.terrainNormalAlignStrength * 1000.0f) : 0.0f,
+        terrainActive ? std::round(controls_.terrainMaxSlopeDeg * 100.0f) : 0.0f,
+        terrainActive ? std::round(controls_.terrainMaxPelvisDropM * 10000.0f) : 0.0f,
         ozzPartialRequested ? std::round(controls_.ozzPartialWeight * 1000.0f) : 0.0f,
         ozzPartialRequested ? std::round(ozzPartialSampleTime * 10000.0f) : 0.0f,
         ozzAdditiveRequested ? std::round(controls_.ozzAdditiveWeight * 1000.0f) : 0.0f,
@@ -6213,6 +6972,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     ozzLastFootLockActive_ = false;
     footLock_[0].lastSlideMm = 0.0f;
     footLock_[1].lastSlideMm = 0.0f;
+    terrainLastActive_ = terrainActive;
+    terrainLastRootGroundY_ = 0.0f;
+    terrainLastFootGroundY_ = {0.0f, 0.0f};
+    terrainLastSlopePitchDeg_ = {0.0f, 0.0f};
+    terrainLastSlopeRollDeg_ = {0.0f, 0.0f};
+    terrainLastMaxFootErrMm_ = 0.0f;
 
     // Evaluate M4.5C Parallel Procedural Facial Performance & Co-Articulated Speech Visemes once per frame
     CharacterFacialPerformanceSample perfSample{};
@@ -7375,27 +8140,76 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float postYawRad = rootWorldYawDeg_ * kDegToRad;
             const float3 postHeadingFwd(std::sin(postYawRad), 0.0f, std::cos(postYawRad));
             const float3 prevRootPos = rootWorldPos_;
+            // On sloped surfaces, project 3D stride speed onto horizontal XZ by cos(slope) = normal.y
+            // so 3D travel along the slope matches exact foot stride speed with zero leg stretch/slip!
+            float slopeHorizCos = 1.0f;
+            if (terrainActive) {
+                const TerrainGroundSample curSurf = sampleTerrainSurface(rootWorldPos_.x, rootWorldPos_.z, rootWorldPos_.y);
+                if (curSurf.hit) {
+                    slopeHorizCos = std::clamp(curSurf.normal.y, 0.72f, 1.0f);
+                }
+            }
             const float stepDist = linearSpeed * dtRm;
-            rootWorldPos_.x += postHeadingFwd.x * stepDist;
-            rootWorldPos_.z += postHeadingFwd.z * stepDist;
-            rootWorldPos_.y = 0.0f;
+            rootWorldPos_.x += postHeadingFwd.x * (stepDist * slopeHorizCos);
+            rootWorldPos_.z += postHeadingFwd.z * (stepDist * slopeHorizCos);
+
+            // M5.4B Terrain Root Elevation: track blended support ground height smoothly
+            if (terrainActive) {
+                const float dSteerRad = wrapDeg180Local(rootWorldYawDeg_ - preRootStageYawDeg) * kDegToRad;
+                const float cs = std::cos(dSteerRad);
+                const float sn = std::sin(dSteerRad);
+                const float fLx = rootWorldPos_.x + (rawFL.x * cs + rawFL.z * sn);
+                const float fLz = rootWorldPos_.z + (-rawFL.x * sn + rawFL.z * cs);
+                const float fRx = rootWorldPos_.x + (rawFR.x * cs + rawFR.z * sn);
+                const float fRz = rootWorldPos_.z + (-rawFR.x * sn + rawFR.z * cs);
+                const TerrainGroundSample sC = sampleTerrainSurface(rootWorldPos_.x, rootWorldPos_.z, rootWorldPos_.y);
+                const TerrainGroundSample sL = sampleTerrainSurface(fLx, fLz, rootWorldPos_.y);
+                const TerrainGroundSample sR = sampleTerrainSurface(fRx, fRz, rootWorldPos_.y);
+                terrainLastRootGroundY_ = sC.heightY;
+                const float hFeetMid = 0.5f * (sL.heightY + sR.heightY);
+                const float hFeetLow = std::min(sL.heightY, sR.heightY);
+                const float targetY = 0.45f * sC.heightY + 0.35f * hFeetMid + 0.20f * hFeetLow;
+                const float yAlpha = doRmReset ? 1.0f : (1.0f - std::exp(-dtRm / 0.065f));
+                rootWorldPos_.y += (targetY - rootWorldPos_.y) * yAlpha;
+            } else {
+                const float yAlpha = doRmReset ? 1.0f : (1.0f - std::exp(-dtRm / 0.065f));
+                rootWorldPos_.y += (0.0f - rootWorldPos_.y) * yAlpha;
+                if (std::abs(rootWorldPos_.y) < 1e-4f) { rootWorldPos_.y = 0.0f; }
+            }
             rootWorldVel_ = (rootWorldPos_ - prevRootPos) * (1.0f / dtRm);
             rootTotalDistanceMeters_ += stepDist;
         }
 
-        // Apply incremental steering yaw delta (if path steering updated yaw) + world XZ root translation onto bRoot_
+        // Static / paused frame terrain root Y snap/update so initial poses sit flush on stage/terrain
+        if (!controls_.clipPlaying || dtRm <= 1e-5f) {
+            if (terrainActive) {
+                const TerrainGroundSample sC = sampleTerrainSurface(rootWorldPos_.x, rootWorldPos_.z, rootWorldPos_.y);
+                const TerrainGroundSample sL = sampleTerrainSurface(rootWorldPos_.x + rawFL.x, rootWorldPos_.z + rawFL.z, rootWorldPos_.y);
+                const TerrainGroundSample sR = sampleTerrainSurface(rootWorldPos_.x + rawFR.x, rootWorldPos_.z + rawFR.z, rootWorldPos_.y);
+                terrainLastRootGroundY_ = sC.heightY;
+                const float hFeetMid = 0.5f * (sL.heightY + sR.heightY);
+                const float hFeetLow = std::min(sL.heightY, sR.heightY);
+                rootWorldPos_.y = 0.45f * sC.heightY + 0.35f * hFeetMid + 0.20f * hFeetLow;
+            } else {
+                rootWorldPos_.y = 0.0f;
+            }
+        }
+
+        // Apply incremental steering yaw delta (if path steering updated yaw) + 3D world root translation onto bRoot_
         const float deltaSteerYawDeg = wrapDeg180Local(rootWorldYawDeg_ - preRootStageYawDeg);
         bool rootMovedIn38 = false;
         if (std::abs(deltaSteerYawDeg) > 1e-4f) {
             applyBoneWorldDelta(bRoot_, float3(0.0f, 1.0f, 0.0f), deltaSteerYawDeg * kDegToRad);
             rootMovedIn38 = true;
         }
-        if (std::abs(rootWorldPos_.x) > 1e-6f || std::abs(rootWorldPos_.z) > 1e-6f) {
+        if (std::abs(rootWorldPos_.x) > 1e-6f ||
+            std::abs(rootWorldPos_.y) > 1e-6f ||
+            std::abs(rootWorldPos_.z) > 1e-6f) {
             const int32_t rootParent = bones_[bRoot_].parent;
             const float4x4 rParentT = (rootParent >= 0 && static_cast<size_t>(rootParent) < currentWorldMats_.size())
                 ? transpose3x3(orthonormalize3x3(currentWorldMats_[rootParent]))
                 : float4x4::Identity();
-            const float4 dLocal = rParentT * float4(rootWorldPos_.x, 0.0f, rootWorldPos_.z, 0.0f);
+            const float4 dLocal = rParentT * float4(rootWorldPos_.x, rootWorldPos_.y, rootWorldPos_.z, 0.0f);
             if (ozzPathUsed) {
                 ozzRuntime_.addLocalTranslation(bRoot_, float3(dLocal.x, dLocal.y, dLocal.z));
             } else {
@@ -7404,6 +8218,33 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             rootMovedIn38 = true;
         }
         if (rootMovedIn38) {
+            runFk();
+        }
+    } else if (terrainActive && bRoot_ >= 0 && bLFoot_ >= 0 && bRFoot_ >= 0) {
+        // M5.4B In-Place mode on a non-flat terrain: still elevate root cleanly onto terrain surface
+        const float3 rawFL = matrixTranslation(currentWorldMats_[bLFoot_]);
+        const float3 rawFR = matrixTranslation(currentWorldMats_[bRFoot_]);
+        const TerrainGroundSample sC = sampleTerrainSurface(rootWorldPos_.x, rootWorldPos_.z, rootWorldPos_.y);
+        const TerrainGroundSample sL = sampleTerrainSurface(rootWorldPos_.x + rawFL.x, rootWorldPos_.z + rawFL.z, rootWorldPos_.y);
+        const TerrainGroundSample sR = sampleTerrainSurface(rootWorldPos_.x + rawFR.x, rootWorldPos_.z + rawFR.z, rootWorldPos_.y);
+        terrainLastRootGroundY_ = sC.heightY;
+        const float hFeetMid = 0.5f * (sL.heightY + sR.heightY);
+        const float hFeetLow = std::min(sL.heightY, sR.heightY);
+        const float targetY = 0.45f * sC.heightY + 0.35f * hFeetMid + 0.20f * hFeetLow;
+        const float dtLoc = (dtSeconds > 1e-5f) ? std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 15.0f) : 0.0f;
+        const float yAlpha = (resetHistoryNextFrame_ || dtLoc <= 1e-5f) ? 1.0f : (1.0f - std::exp(-dtLoc / 0.065f));
+        rootWorldPos_.y += (targetY - rootWorldPos_.y) * yAlpha;
+        if (std::abs(rootWorldPos_.y) > 1e-6f) {
+            const int32_t rootParent = bones_[bRoot_].parent;
+            const float4x4 rParentT = (rootParent >= 0 && static_cast<size_t>(rootParent) < currentWorldMats_.size())
+                ? transpose3x3(orthonormalize3x3(currentWorldMats_[rootParent]))
+                : float4x4::Identity();
+            const float4 dLocal = rParentT * float4(0.0f, rootWorldPos_.y, 0.0f, 0.0f);
+            if (ozzPathUsed) {
+                ozzRuntime_.addLocalTranslation(bRoot_, float3(dLocal.x, dLocal.y, dLocal.z));
+            } else {
+                localMats[bRoot_].AddTranslation(float3(dLocal.x, dLocal.y, dLocal.z));
+            }
             runFk();
         }
     }
@@ -7445,7 +8286,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             bLThigh_ >= 0 && bLCalf_ >= 0 && bLFoot_ >= 0 &&
             bRThigh_ >= 0 && bRCalf_ >= 0 && bRFoot_ >= 0;
         const bool wantM53FootLock = legsReady && controls_.ozzTwoBoneIkEnabled &&
-            (controls_.ozzFootLockEnabled || controls_.ozzFootAnkleAlignEnabled) && ensureOzzIkReady();
+            (controls_.ozzFootLockEnabled || controls_.ozzFootAnkleAlignEnabled || terrainActive) && ensureOzzIkReady();
 
         if (wantM53FootLock) {
             const float dtEff = (dtSeconds > 1e-5f) ? std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 20.0f) : (1.0f / 60.0f);
@@ -7454,7 +8295,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float engageSpeed = std::clamp(controls_.ozzFootLockEngageSpeedMps, 0.10f, 1.50f);
             const float lockMasterW = controls_.ozzFootLockEnabled ? std::clamp(controls_.ozzFootLockWeight, 0.0f, 1.0f) : 0.0f;
             const float alignMasterW = controls_.ozzFootAnkleAlignEnabled ? std::clamp(controls_.ozzFootAnkleAlignStrength, 0.0f, 1.0f) : 0.0f;
-            const float maxPelvisDrop = std::clamp(controls_.ozzFootPelvisDropMaxM, 0.0f, 0.08f);
+            const float terrainAlignW = terrainActive ? std::clamp(controls_.terrainNormalAlignStrength, 0.0f, 1.0f) : 0.0f;
+            const float maxSlopeRad = std::clamp(controls_.terrainMaxSlopeDeg, 10.0f, 45.0f) * kDegToRad;
+            const float maxPelvisDropFlat = std::clamp(controls_.ozzFootPelvisDropMaxM, 0.0f, 0.08f);
+            const float maxPelvisDrop = terrainActive
+                ? std::max(maxPelvisDropFlat, std::clamp(controls_.terrainMaxPelvisDropM, 0.03f, 0.24f))
+                : maxPelvisDropFlat;
 
             const bool isSteadyTreadmillWalkOrRun = stateMachineActive && !smLastBlendActive_ &&
                 (smCurrent_.state == CharacterAnimStateId::Walk || smCurrent_.state == CharacterAnimStateId::Run);
@@ -7485,6 +8331,79 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             headingFwd = (hfLen > 1e-5f) ? (headingFwd * (1.0f / hfLen)) : float3(0.0f, 0.0f, 1.0f);
             const float3 headingRight(headingFwd.z, 0.0f, -headingFwd.x); // perpendicular on XZ
 
+            auto clampNormalToMaxSlope = [maxSlopeRad](float3 nIn) -> float3 {
+                const float nLen = length(nIn);
+                float3 n = (nLen > 1e-5f) ? (nIn * (1.0f / nLen)) : float3(0.0f, 1.0f, 0.0f);
+                if (n.y < 0.0f) { n = -n; }
+                const float minCos = std::cos(maxSlopeRad);
+                if (n.y < minCos) {
+                    const float horizLen = std::hypot(n.x, n.z);
+                    if (horizLen > 1e-5f) {
+                        const float sinMax = std::sin(maxSlopeRad);
+                        n = float3((n.x / horizLen) * sinMax, minCos, (n.z / horizLen) * sinMax);
+                    } else {
+                        n = float3(0.0f, 1.0f, 0.0f);
+                    }
+                }
+                return normalize(n);
+            };
+
+            auto evaluateFootTerrain = [&](
+                float ankleX, float ankleZ,
+                float toeX, float toeZ,
+                float refY,
+                float& outHAnkle,
+                float& outHToe,
+                float3& outSurfNormal,
+                bool& outIsStairEdge,
+                float& outStairSwingBoost) {
+                outHAnkle = 0.0f;
+                outHToe = 0.0f;
+                outSurfNormal = float3(0.0f, 1.0f, 0.0f);
+                outIsStairEdge = false;
+                outStairSwingBoost = 0.0f;
+                if (!terrainActive) {
+                    return;
+                }
+                const TerrainGroundSample gHeel = sampleTerrainSurface(ankleX, ankleZ, refY);
+                const TerrainGroundSample gToe  = sampleTerrainSurface(toeX, toeZ, refY);
+                if (!gHeel.hit && !gToe.hit) {
+                    return;
+                }
+                const float hH = gHeel.hit ? gHeel.heightY : gToe.heightY;
+                const float hT = gToe.hit  ? gToe.heightY  : gHeel.heightY;
+                const float3 nH = gHeel.hit ? gHeel.normal : gToe.normal;
+                const float3 nT = gToe.hit  ? gToe.normal  : gHeel.normal;
+
+                // Discriminate continuous slope vs discrete stair riser between heel & toe
+                const float dx = toeX - ankleX;
+                const float dz = toeZ - ankleZ;
+                const float hToePred = hH - (nH.x * dx + nH.z * dz) / std::max(nH.y, 0.35f);
+                const bool flatTreads = (nH.y > 0.94f && nT.y > 0.94f);
+                const bool stepDiscontinuity = flatTreads &&
+                    (std::abs(hT - hH) >= 0.025f) &&
+                    (std::abs(hT - hToePred) >= 0.025f);
+
+                if (stepDiscontinuity) {
+                    outIsStairEdge = true;
+                    outSurfNormal = float3(0.0f, 1.0f, 0.0f);
+                    if (hT > hH + 0.025f) {
+                        // Climbing stairs: forefoot crossed onto upper tread — promote support cleanly so vamp/toe never clips riser
+                        outHAnkle = hT;
+                        outHToe = hT;
+                        outStairSwingBoost = 0.028f * smoothstep01(0.015f, 0.075f, hT - hH);
+                    } else {
+                        // Descending stairs: heel still supported on upper tread — keep sole horizontal until heel clears nosing
+                        outHAnkle = hH;
+                        outHToe = hH;
+                    }
+                } else {
+                    outHAnkle = hH;
+                    outHToe = hT;
+                    outSurfNormal = clampNormalToMaxSlope(nH + nT);
+                }
+            };
+
             const std::array<int32_t, 2> thighIds = {bLThigh_, bRThigh_};
             const std::array<int32_t, 2> calfIds  = {bLCalf_,  bRCalf_};
             const std::array<int32_t, 2> footIds  = {bLFoot_,  bRFoot_};
@@ -7496,12 +8415,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             std::array<float3, 2> rawToePos{};
             std::array<float, 2> floorAnkleY{};
             std::array<float, 2> floorToeY{};
+            std::array<float, 2> footGroundH{0.0f, 0.0f};
+            std::array<float3, 2> footSurfNormal{{{0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}}};
+            std::array<bool, 2> footIsStairEdge{false, false};
             std::array<float, 2> soleClearY{};
             std::array<float3, 2> targetFootPos{};
             std::array<bool, 2> legNeedsIk = {false, false};
             std::array<float, 2> legIkWeight = {1.0f, 1.0f};
 
-            // Pass 4A: Contact detection & Hysteresis XZ Foot-Lock anchor update
+            // Pass 4A: Dual-point Terrain Sampling, Contact Detection & Hysteresis XZ Foot-Lock anchor update
             for (size_t s = 0u; s < 2u; ++s) {
                 auto& fl = footLock_[s];
                 const int32_t fIdx = footIds[s];
@@ -7511,18 +8433,39 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 const float restTY = (tIdx >= 0 && static_cast<size_t>(tIdx) < bones_.size())
                     ? matrixTranslation(bones_[tIdx].restWorld).y
                     : 0.005f;
-                floorAnkleY[s] = restFY + proceduralLift;
-                floorToeY[s] = restTY + proceduralLift;
                 rawToePos[s] = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
                     ? matrixTranslation(currentWorldMats_[tIdx])
                     : (rawFootPos[s] + float3(0.0f, restTY - restFY, ozzFootRestLen_[s]));
 
-                const float ankleClear = rawFootPos[s].y - floorAnkleY[s];
-                const float toeClear = rawToePos[s].y - floorToeY[s];
+                // Animation's own sole clearance relative to root ground elevation (invariant to slope/stair delta!)
+                const float animFloorAnkleY = restFY + proceduralLift + rootWorldPos_.y;
+                const float animFloorToeY   = restTY + proceduralLift + rootWorldPos_.y;
+                const float animAnkleClear  = rawFootPos[s].y - animFloorAnkleY;
+                const float animToeClear    = rawToePos[s].y - animFloorToeY;
+
+                // Evaluate dual-point terrain surface under raw heel & toe
+                float hAnkleW = 0.0f;
+                float hToeW = 0.0f;
+                float3 rawSurfN(0.0f, 1.0f, 0.0f);
+                bool isStairEdge = false;
+                float stairSwingBoost = 0.0f;
+                evaluateFootTerrain(
+                    rawFootPos[s].x, rawFootPos[s].z,
+                    rawToePos[s].x, rawToePos[s].z,
+                    rootWorldPos_.y,
+                    hAnkleW, hToeW, rawSurfN, isStairEdge, stairSwingBoost);
+
+                floorAnkleY[s] = restFY + proceduralLift + hAnkleW;
+                floorToeY[s]   = restTY + proceduralLift + hToeW;
+
+                // Use animation-relative sole clearance on active terrain so downhill/uphill stance feet
+                // always detect contact accurately regardless of root-to-foot elevation offset!
+                const float ankleClear = terrainActive ? animAnkleClear : (rawFootPos[s].y - floorAnkleY[s]);
+                const float toeClear   = terrainActive ? animToeClear   : (rawToePos[s].y - floorToeY[s]);
                 soleClearY[s] = std::min(ankleClear, toeClear);
 
                 const bool doReset = !fl.initialized || footLockResetPending_ || resetHistoryNextFrame_ ||
-                    length(rawFootPos[s] - fl.prevRawFootPos) > 0.25f;
+                    length(rawFootPos[s] - fl.prevRawFootPos) > 0.30f;
                 float speedXZ = 0.0f;
                 if (doReset) {
                     fl.initialized = true;
@@ -7530,10 +8473,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     fl.needsLiftBeforeRelock = false;
                     fl.lockWeight = 0.0f;
                     fl.groundWeight = 1.0f - smoothstep01(engageH * 0.45f, releaseH, soleClearY[s]);
-                    fl.anchorWorldPos = float3(rawFootPos[s].x, std::max(rawFootPos[s].y, floorAnkleY[s]), rawFootPos[s].z);
+                    fl.anchorWorldPos = float3(rawFootPos[s].x, floorAnkleY[s] + std::max(0.0f, animAnkleClear), rawFootPos[s].z);
                     fl.prevRawFootPos = rawFootPos[s];
                     fl.hasPrevSolved = false;
                     fl.stanceLateralValid = false;
+                    fl.smoothedSurfNormal = rawSurfN;
+                    fl.smoothedGroundY = hAnkleW;
+                    fl.terrainStateValid = true;
                 } else {
                     const float dx = rawFootPos[s].x - fl.prevRawFootPos.x;
                     const float dz = rawFootPos[s].z - fl.prevRawFootPos.z;
@@ -7541,7 +8487,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     fl.prevRawFootPos = rawFootPos[s];
                 }
 
-                // Continuous smooth stance ground weight (1 = on floor, 0 = mid-swing)
+                // Continuous smooth stance ground weight (1 = on floor/terrain, 0 = mid-swing)
                 const float targetGroundW = 1.0f - smoothstep01(engageH * 0.45f, releaseH, soleClearY[s]);
                 const float gTau = (targetGroundW >= fl.groundWeight) ? 0.028f : 0.045f;
                 const float gAlpha = doReset ? 1.0f : (1.0f - std::exp(-dtEff / gTau));
@@ -7565,12 +8511,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                                 const float snapBlend = 1.0f - std::clamp(fl.lockWeight, 0.0f, 1.0f);
                                 fl.anchorWorldPos = float3(
                                     fl.prevSolvedFootPos.x + (rawFootPos[s].x - fl.prevSolvedFootPos.x) * snapBlend,
-                                    std::max(rawFootPos[s].y, floorAnkleY[s]),
+                                    floorAnkleY[s],
                                     fl.prevSolvedFootPos.z + (rawFootPos[s].z - fl.prevSolvedFootPos.z) * snapBlend);
                             } else {
                                 fl.anchorWorldPos = float3(
                                     rawFootPos[s].x,
-                                    std::max(rawFootPos[s].y, floorAnkleY[s]),
+                                    floorAnkleY[s],
                                     rawFootPos[s].z);
                             }
                             if (doReset) {
@@ -7578,6 +8524,27 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                             }
                         }
                     } else {
+                        // On active terrain, re-sample exact surface elevation at the locked anchor XZ
+                        if (terrainActive) {
+                            const float toeOffX = rawToePos[s].x - rawFootPos[s].x;
+                            const float toeOffZ = rawToePos[s].z - rawFootPos[s].z;
+                            float anchorHAnkle = hAnkleW;
+                            float anchorHToe = hToeW;
+                            float3 anchorSurfN = rawSurfN;
+                            bool anchorStair = isStairEdge;
+                            float anchorSwingBoost = 0.0f;
+                            evaluateFootTerrain(
+                                fl.anchorWorldPos.x, fl.anchorWorldPos.z,
+                                fl.anchorWorldPos.x + toeOffX, fl.anchorWorldPos.z + toeOffZ,
+                                rootWorldPos_.y,
+                                anchorHAnkle, anchorHToe, anchorSurfN, anchorStair, anchorSwingBoost);
+                            hAnkleW = anchorHAnkle;
+                            hToeW = anchorHToe;
+                            rawSurfN = anchorSurfN;
+                            isStairEdge = anchorStair;
+                            floorAnkleY[s] = restFY + proceduralLift + hAnkleW;
+                            floorToeY[s]   = restTY + proceduralLift + hToeW;
+                        }
                         fl.anchorWorldPos.y = floorAnkleY[s];
                         const float dxDrift = rawFootPos[s].x - fl.anchorWorldPos.x;
                         const float dzDrift = rawFootPos[s].z - fl.anchorWorldPos.z;
@@ -7622,6 +8589,23 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     if (fl.lockWeight < 1e-3f) { fl.lockWeight = 0.0f; }
                 }
 
+                // Smooth per-foot terrain surface normal & swing support elevation (never lagging below hard floor!)
+                if (!fl.terrainStateValid || doReset) {
+                    fl.smoothedSurfNormal = rawSurfN;
+                    fl.smoothedGroundY = hAnkleW;
+                    fl.terrainStateValid = true;
+                } else {
+                    const float nAlpha = 1.0f - std::exp(-dtEff / 0.036f);
+                    fl.smoothedSurfNormal = clampNormalToMaxSlope(
+                        fl.smoothedSurfNormal * (1.0f - nAlpha) + rawSurfN * nAlpha);
+                    const float hAlpha = 1.0f - std::exp(-dtEff / 0.030f);
+                    fl.smoothedGroundY += (hAnkleW - fl.smoothedGroundY) * hAlpha;
+                }
+                footGroundH[s] = hAnkleW;
+                footSurfNormal[s] = terrainActive ? fl.smoothedSurfNormal : float3(0.0f, 1.0f, 0.0f);
+                footIsStairEdge[s] = isStairEdge;
+                terrainLastFootGroundY_[s] = hAnkleW;
+
                 // Compute final grounded + locked target ankle position
                 float3 tgt = rawFootPos[s];
                 const float effXZLockW = fl.lockWeight * lockMasterW;
@@ -7665,40 +8649,70 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     fl.stanceLateralValid = false;
                 }
 
-                // Vertical floor protection (hard anti-penetration + toe-safe stance micro-hover settle)
-                if (rawFootPos[s].y < floorAnkleY[s] - 0.0005f) {
-                    tgt.y = floorAnkleY[s];
-                    legNeedsIk[s] = true;
-                } else if (lockMasterW > 1e-4f && fl.groundWeight > 0.02f &&
-                           ankleClear < engageH && toeClear > 0.002f && toeClear < engageH) {
-                    // Gently pull micro-hover onto floor plane without ever driving the toe below floorToeY
-                    const float safeDrop = std::min(ankleClear, std::max(0.0f, toeClear - 0.001f));
-                    const float settleW = std::clamp(fl.groundWeight * lockMasterW * 0.72f, 0.0f, 0.85f);
-                    tgt.y = rawFootPos[s].y - safeDrop * settleW;
-                    if (std::abs(tgt.y - rawFootPos[s].y) > 0.0005f) {
+                // Vertical terrain/floor placement & hard anti-penetration
+                if (terrainActive) {
+                    // Re-sample exact surface at final target XZ so blended lock/swing coordinates match terrain 1:1
+                    if (effXZLockW > 1e-4f && !fl.locked) {
+                        const float toeOffX = rawToePos[s].x - rawFootPos[s].x;
+                        const float toeOffZ = rawToePos[s].z - rawFootPos[s].z;
+                        float finalHAnkle = hAnkleW, finalHToe = hToeW, finalSwingBoost = stairSwingBoost;
+                        float3 finalSurfN = rawSurfN;
+                        bool finalStair = isStairEdge;
+                        evaluateFootTerrain(
+                            tgt.x, tgt.z, tgt.x + toeOffX, tgt.z + toeOffZ, rootWorldPos_.y,
+                            finalHAnkle, finalHToe, finalSurfN, finalStair, finalSwingBoost);
+                        floorAnkleY[s] = restFY + proceduralLift + finalHAnkle;
+                        floorToeY[s]   = restTY + proceduralLift + finalHToe;
+                        footGroundH[s] = finalHAnkle;
+                        terrainLastFootGroundY_[s] = finalHAnkle;
+                        stairSwingBoost = finalSwingBoost;
+                    }
+                    const float swingArchBoost = (!fl.locked) ? (stairSwingBoost * (1.0f - fl.lockWeight)) : 0.0f;
+                    const float smoothBaseY = restFY + proceduralLift +
+                        (fl.groundWeight * footGroundH[s] + (1.0f - fl.groundWeight) * fl.smoothedGroundY);
+                    float desiredY = smoothBaseY + std::max(0.0f, animAnkleClear) + swingArchBoost;
+                    // Gently settle stance micro-hover onto exact terrain height without driving toe below slope
+                    if (fl.groundWeight > 0.02f && animAnkleClear > 0.0f && animAnkleClear < engageH) {
+                        const float settleW = std::clamp(fl.groundWeight * 0.85f, 0.0f, 0.92f);
+                        desiredY -= animAnkleClear * settleW;
+                    }
+                    // Hard anti-penetration floor guarantee
+                    tgt.y = std::max(desiredY, floorAnkleY[s]);
+                    if (std::abs(tgt.y - rawFootPos[s].y) > 0.0004f) {
                         legNeedsIk[s] = true;
                     }
-                }
-                // Lift ankle subtly if forefoot toe dips significantly while ankle is near floor
-                if (toeClear < -0.002f && ankleClear < 0.030f && alignMasterW < 0.25f) {
-                    tgt.y = std::max(tgt.y, rawFootPos[s].y + (-toeClear) * 0.65f);
-                    legNeedsIk[s] = true;
+                } else {
+                    // Classic M5.3/M5.4A flat floor vertical protection (zero regression on flat studio scenes)
+                    if (rawFootPos[s].y < floorAnkleY[s] - 0.0005f) {
+                        tgt.y = floorAnkleY[s];
+                        legNeedsIk[s] = true;
+                    } else if (lockMasterW > 1e-4f && fl.groundWeight > 0.02f &&
+                               ankleClear < engageH && toeClear > 0.002f && toeClear < engageH) {
+                        const float safeDrop = std::min(ankleClear, std::max(0.0f, toeClear - 0.001f));
+                        const float settleW = std::clamp(fl.groundWeight * lockMasterW * 0.72f, 0.0f, 0.85f);
+                        tgt.y = rawFootPos[s].y - safeDrop * settleW;
+                        if (std::abs(tgt.y - rawFootPos[s].y) > 0.0005f) {
+                            legNeedsIk[s] = true;
+                        }
+                    }
+                    if (toeClear < -0.002f && ankleClear < 0.030f && alignMasterW < 0.25f) {
+                        tgt.y = std::max(tgt.y, rawFootPos[s].y + (-toeClear) * 0.65f);
+                        legNeedsIk[s] = true;
+                    }
                 }
 
                 targetFootPos[s] = tgt;
                 legIkWeight[s] = 1.0f;
             }
 
-            // Pass 4B: Smooth Pelvis Vertical Drop Compensation
-            // Engages only when a locked/grounded foot pulls beyond natural standing reach (0.996 * (L1 + L2)),
-            // preventing artificial squat on normal walks while keeping pinned turn/transition legs softly flexed.
+            // Pass 4B: Smooth Adaptive Pelvis Vertical Drop Compensation (up to 16-24 cm on slopes & stairs)
             float neededPelvisDrop = 0.0f;
-            if (lockMasterW > 1e-4f && maxPelvisDrop > 1e-4f && bCom_ >= 0) {
+            if ((lockMasterW > 1e-4f || terrainActive) && maxPelvisDrop > 1e-4f && bCom_ >= 0) {
                 for (size_t s = 0u; s < 2u; ++s) {
                     if (!legNeedsIk[s]) { continue; }
                     const float3 hipPos = matrixTranslation(currentWorldMats_[thighIds[s]]);
                     const float dist = length(targetFootPos[s] - hipPos);
-                    const float comfortReach = (ozzLegUpperLen_[s] + ozzLegLowerLen_[s]) * 0.996f;
+                    const float comfortReach = (ozzLegUpperLen_[s] + ozzLegLowerLen_[s]) * (terrainActive ? 0.985f : 0.996f);
                     if (dist > comfortReach) {
                         neededPelvisDrop = std::max(neededPelvisDrop, (dist - comfortReach) * 1.15f);
                     }
@@ -7713,15 +8727,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
             if (smoothedPelvisDropM_ > 1e-5f && bCom_ >= 0) {
                 const int32_t comParent = bones_[bCom_].parent;
-                const float4x4 rParentT = (comParent >= 0)
-                    ? transpose3x3(orthonormalize3x3(bones_[comParent].restWorld))
+                const float4x4 rParentT = (comParent >= 0 && static_cast<size_t>(comParent) < currentWorldMats_.size())
+                    ? transpose3x3(orthonormalize3x3(currentWorldMats_[comParent]))
                     : float4x4::Identity();
                 const float4 dLocal = rParentT * float4(0.0f, -smoothedPelvisDropM_, 0.0f, 0.0f);
                 ozzRuntime_.addLocalTranslation(bCom_, float3(dLocal.x, dLocal.y, dLocal.z));
                 ozzRuntime_.runLocalToModel(currentWorldMats_);
                 refreshCustomSuffixBones();
                 clipLegAdjusted = true;
-                // Re-enable Leg IK for any grounded foot so pelvis drop doesn't push it below the floor
+                // Re-enable Leg IK for any grounded foot so pelvis drop doesn't push it below the floor/terrain
                 for (size_t s = 0u; s < 2u; ++s) {
                     if (footLock_[s].groundWeight > 0.05f ||
                         matrixTranslation(currentWorldMats_[footIds[s]]).y < floorAnkleY[s]) {
@@ -7731,7 +8745,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
             }
 
-            // Pass 4C: Solve ozz::IKTwoBoneJob + Ankle Floor Roll/Pitch Leveling & Toe Ground Protection
+            // Pass 4C: Solve ozz::IKTwoBoneJob + 3D Terrain Surface-Normal Ankle Pitch/Roll Alignment & Hard Toe Guard
+            float maxGroundedErrMm = 0.0f;
             for (size_t s = 0u; s < 2u; ++s) {
                 const int32_t fIdx = footIds[s];
                 const int32_t tIdx = toeIds[s];
@@ -7754,29 +8769,127 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     }
                 }
 
-                // Ankle floor alignment (sole lateral roll leveling + heel/toe penetration protection)
-                const float alignW = std::clamp(footLock_[s].groundWeight * alignMasterW, 0.0f, 1.0f);
-                const float3 liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
-                const float3 liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
+                // 3D Terrain & Floor Ankle Alignment (pitch + roll matching surface normal + hard forefoot anti-penetration)
+                const float effAlignMaster = std::max(alignMasterW, terrainAlignW);
+                const float alignW = std::clamp(footLock_[s].groundWeight * effAlignMaster, 0.0f, 1.0f);
+                float3 liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
+                float3 liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
                     ? matrixTranslation(currentWorldMats_[tIdx])
                     : (liveAnkle + float3(0.0f, floorToeY[s] - floorAnkleY[s], ozzFootRestLen_[s]));
+
+                // M5.4B Post-IK Live-Toe Terrain Guard:
+                // IKTwoBoneJob rotates thigh+calf, which can nudge liveToe 1-3 cm in XZ across a stair riser
+                // or higher slope point compared to the pre-IK rawToePos sampled in Pass 4A. Re-sampling at
+                // the actual post-IK liveToe XZ eliminates every single-frame stair-riser / slope toe clip!
+                if (terrainActive) {
+                    const float restFY = matrixTranslation(bones_[fIdx].restWorld).y;
+                    const float restTY = (tIdx >= 0 && static_cast<size_t>(tIdx) < bones_.size())
+                        ? matrixTranslation(bones_[tIdx].restWorld).y
+                        : 0.005f;
+                    const TerrainGroundSample gPostA = sampleTerrainSurface(liveAnkle.x, liveAnkle.z, rootWorldPos_.y);
+                    const TerrainGroundSample gPostT = sampleTerrainSurface(liveToe.x, liveToe.z, rootWorldPos_.y);
+                    const float hPA = gPostA.hit ? gPostA.heightY : footGroundH[s];
+                    const float hPT = gPostT.hit ? gPostT.heightY : hPA;
+                    const bool postFlatTreads = (!gPostA.hit || gPostA.normal.y > 0.94f) &&
+                                                (!gPostT.hit || gPostT.normal.y > 0.94f);
+                    const bool postRiserClimb = gPostT.hit && postFlatTreads && (hPT > hPA + 0.025f);
+                    const bool postRiserDescend = gPostA.hit && postFlatTreads && (hPA > hPT + 0.025f);
+                    if (postRiserClimb) {
+                        const float riserAnkleY = restFY + proceduralLift + hPT;
+                        const float riserToeY   = restTY + proceduralLift + hPT;
+                        floorAnkleY[s] = std::max(floorAnkleY[s], riserAnkleY);
+                        floorToeY[s]   = std::max(floorToeY[s], riserToeY);
+                        footGroundH[s] = std::max(footGroundH[s], hPT);
+                        terrainLastFootGroundY_[s] = footGroundH[s];
+                        footSurfNormal[s] = float3(0.0f, 1.0f, 0.0f);
+                        if (liveAnkle.y < floorAnkleY[s] - 0.0005f) {
+                            targetFootPos[s].y = std::max(targetFootPos[s].y, floorAnkleY[s]);
+                            bool reachedRetry = false;
+                            if (ozzRuntime_.solveTwoBoneIk(
+                                    thighIds[s], calfIds[s], fIdx,
+                                    targetFootPos[s],
+                                    midAxes[s],
+                                    computeLegPoleDir(poleBiases[s]),
+                                    controls_.ozzLegIkSoften,
+                                    legIkWeight[s],
+                                    0.0f,
+                                    currentWorldMats_,
+                                    &reachedRetry)) {
+                                liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
+                                liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
+                                    ? matrixTranslation(currentWorldMats_[tIdx])
+                                    : (liveAnkle + float3(0.0f, floorToeY[s] - floorAnkleY[s], ozzFootRestLen_[s]));
+                                clipLegAdjusted = true;
+                            }
+                        }
+                    } else if (gPostT.hit && !postRiserDescend) {
+                        floorToeY[s] = std::max(floorToeY[s], restTY + proceduralLift + hPT);
+                    }
+                    if (gPostA.hit) {
+                        const float exactAnkleFloor = restFY + proceduralLift + hPA;
+                        if (exactAnkleFloor > floorAnkleY[s] + 0.0005f && liveAnkle.y < exactAnkleFloor - 0.0005f) {
+                            floorAnkleY[s] = exactAnkleFloor;
+                            targetFootPos[s].y = std::max(targetFootPos[s].y, floorAnkleY[s]);
+                            bool reachedRetry = false;
+                            if (ozzRuntime_.solveTwoBoneIk(
+                                    thighIds[s], calfIds[s], fIdx,
+                                    targetFootPos[s],
+                                    midAxes[s],
+                                    computeLegPoleDir(poleBiases[s]),
+                                    controls_.ozzLegIkSoften,
+                                    legIkWeight[s],
+                                    0.0f,
+                                    currentWorldMats_,
+                                    &reachedRetry)) {
+                                liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
+                                liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
+                                    ? matrixTranslation(currentWorldMats_[tIdx])
+                                    : (liveAnkle + float3(0.0f, floorToeY[s] - floorAnkleY[s], ozzFootRestLen_[s]));
+                                clipLegAdjusted = true;
+                            }
+                        }
+                    }
+                }
                 const float toePen = floorToeY[s] - liveToe.y;
 
-                if (alignMasterW > 1e-4f && (alignW > 1e-3f || toePen > 0.0003f)) {
-                    const float4x4 rFoot = orthonormalize3x3(currentWorldMats_[fIdx]);
-                    const float3 footRightW = normalize(transformVector3x3(rFoot, ozzFootLocalRight_[s]));
-                    const float3 footFwdW   = normalize(transformVector3x3(rFoot, ozzFootLocalFwd_[s]));
+                const float4x4 rFoot = orthonormalize3x3(currentWorldMats_[fIdx]);
+                const float3 footRightW = normalize(transformVector3x3(rFoot, ozzFootLocalRight_[s]));
+                const float3 footFwdW   = normalize(transformVector3x3(rFoot, ozzFootLocalFwd_[s]));
+                float3 horizRight(footRightW.x, 0.0f, footRightW.z);
+                const float hrLen = length(horizRight);
+                horizRight = (hrLen > 1e-5f) ? (horizRight * (1.0f / hrLen)) : headingRight;
+                float3 horizFwd(footFwdW.x, 0.0f, footFwdW.z);
+                const float hfwLen = length(horizFwd);
+                horizFwd = (hfwLen > 1e-5f) ? (horizFwd * (1.0f / hfwLen)) : headingFwd;
 
-                    // 1. Level sideways sole roll around foot forward axis
-                    const float rollErr = std::asin(std::clamp(footRightW.y, -0.5f, 0.5f));
-                    const float rollCorrRad = std::clamp(-rollErr, -0.32f, 0.32f) * alignW;
+                const float3 nSurf = footSurfNormal[s];
+                const float desiredSlopePitchRad = terrainActive
+                    ? std::atan2(-dot(horizFwd, nSurf), std::max(nSurf.y, 0.25f))
+                    : 0.0f;
+                const float desiredSlopeRollRad = terrainActive
+                    ? std::atan2(-dot(horizRight, nSurf), std::max(nSurf.y, 0.25f))
+                    : 0.0f;
+                terrainLastSlopePitchDeg_[s] = desiredSlopePitchRad * kRadToDeg;
+                terrainLastSlopeRollDeg_[s]  = desiredSlopeRollRad * kRadToDeg;
 
-                    // 2. Exact forefoot/toe floor protection:
-                    // Rotating bLFoot/bRFoot (ankle) lifts the Toe0 pivot cleanly onto Y = floorToeY,
-                    // while gentle counter-flex on Toe0 keeps the toes flat on the floor during push-off!
+                if (effAlignMaster > 1e-4f && (alignW > 1e-3f || toePen > 0.0003f)) {
+                    // 1. Align sideways sole roll around foot forward axis (+angle tilts footRightW UP)
+                    const float curRollRad = std::asin(std::clamp(footRightW.y, -0.60f, 0.60f));
+                    const float rollLimit = terrainActive ? 0.60f : 0.32f;
+                    const float rollCorrRad = std::clamp(desiredSlopeRollRad - curRollRad, -rollLimit, rollLimit) * alignW;
+
+                    // 2. Align fore-aft ankle pitch to terrain slope (-angle lifts toe UP) + exact toe anti-penetration
                     float anklePitchCorrRad = 0.0f;
                     float toePitchCorrRad = 0.0f;
                     const float liveAnkleClear = liveAnkle.y - floorAnkleY[s];
+                    const float curPitchRad = std::asin(std::clamp(footFwdW.y, -0.75f, 0.75f));
+                    const float slopePitchW = terrainActive
+                        ? std::clamp(footLock_[s].groundWeight * terrainAlignW, 0.0f, 1.0f)
+                        : 0.0f;
+                    const float slopePitchDelta = (slopePitchW > 1e-3f && std::abs(desiredSlopePitchRad) > 0.008f)
+                        ? std::clamp(-(desiredSlopePitchRad - curPitchRad) * slopePitchW, -0.62f, 0.58f)
+                        : 0.0f;
+
                     if (toePen > 0.0003f) {
                         const float3 aToT = liveToe - liveAnkle;
                         const float foot3dLen = std::max(0.08f, length(aToT));
@@ -7784,28 +8897,31 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         const float curSin = std::clamp(aToT.y / foot3dLen, -0.95f, 0.95f);
                         const float desSin = std::clamp((floorToeY[s] - liveAnkle.y) / foot3dLen, -0.95f, 0.95f);
                         const float exactLiftRad = std::max(0.0f, std::asin(desSin) - std::asin(curSin));
-                        const float fallbackLiftRad = std::asin(std::clamp(toePen / horizToeDist, 0.0f, 0.75f));
-                        const float liftRad = std::clamp(std::max(exactLiftRad, fallbackLiftRad), 0.0f, 0.65f);
-                        anklePitchCorrRad = -liftRad;
+                        const float fallbackLiftRad = std::asin(std::clamp(toePen / horizToeDist, 0.0f, 0.78f));
+                        const float liftRad = std::clamp(std::max(exactLiftRad, fallbackLiftRad), 0.0f, 0.68f);
+                        // Negative = lift UP; take min so uphill slope alignment never under-lifts below the surface
+                        anklePitchCorrRad = std::min(slopePitchDelta, -liftRad);
                         if (liveAnkleClear >= 0.020f) {
-                            // Keep toe pad resting naturally on floor during push-off heel lift
                             toePitchCorrRad = +0.55f * liftRad * alignW;
+                        }
+                    } else if (terrainActive && std::abs(slopePitchDelta) > 1e-3f) {
+                        // On slopes (especially downhill), pitch sole cleanly onto slope while guarding against toe penetration
+                        if (slopePitchDelta > 0.0f) {
+                            const float3 aToT = liveToe - liveAnkle;
+                            const float horizToeDist = std::max(0.055f, std::hypot(aToT.x, aToT.z));
+                            const float safeDownRad = std::atan2(std::max(0.0f, liveToe.y - floorToeY[s]), horizToeDist);
+                            const float pushOffGate = 1.0f - smoothstep01(0.022f, 0.055f, liveAnkleClear);
+                            anklePitchCorrRad = std::min(slopePitchDelta * pushOffGate, safeDownRad);
+                        } else {
+                            anklePitchCorrRad = slopePitchDelta;
                         }
                     } else if (footLock_[s].lockWeight > 0.45f && liveAnkleClear < 0.015f &&
                                (liveToe.y - floorToeY[s]) > 0.004f && (liveToe.y - floorToeY[s]) < 0.038f) {
-                        // Settle slightly raised forefoot flat onto floor during planted locked stance
                         const float dropRad = std::asin(std::clamp((liveToe.y - floorToeY[s]) / ozzFootRestLen_[s], 0.0f, 0.35f));
                         anklePitchCorrRad = +dropRad * (0.55f * alignW * footLock_[s].lockWeight);
                     }
 
                     if (std::abs(rollCorrRad) > 1e-4f || std::abs(anklePitchCorrRad) > 1e-4f || std::abs(toePitchCorrRad) > 1e-4f) {
-                        float3 horizRight(footRightW.x, 0.0f, footRightW.z);
-                        const float hrLen = length(horizRight);
-                        horizRight = (hrLen > 1e-5f) ? (horizRight * (1.0f / hrLen)) : headingRight;
-                        float3 horizFwd(footFwdW.x, 0.0f, footFwdW.z);
-                        const float hfwLen = length(horizFwd);
-                        horizFwd = (hfwLen > 1e-5f) ? (horizFwd * (1.0f / hfwLen)) : headingFwd;
-
                         if (std::abs(rollCorrRad) > 1e-4f || std::abs(anklePitchCorrRad) > 1e-4f) {
                             float4x4 rDeltaW = float4x4::Identity();
                             if (std::abs(rollCorrRad) > 1e-4f) {
@@ -7825,11 +8941,42 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         }
                         ozzRuntime_.runLocalToModelSubtree(fIdx, currentWorldMats_);
                         clipLegAdjusted = true;
+
+                        // Post-rotation hard toe penetration guard (handles combined 3D roll + pitch edge cases)
+                        if (tIdx >= 0 && static_cast<size_t>(tIdx) < n) {
+                            const float3 postAnkle = matrixTranslation(currentWorldMats_[fIdx]);
+                            const float3 postToe = matrixTranslation(currentWorldMats_[tIdx]);
+                            const float postPen = floorToeY[s] - postToe.y;
+                            if (postPen > 0.0005f) {
+                                const float3 paToT = postToe - postAnkle;
+                                const float horizD = std::max(0.055f, std::hypot(paToT.x, paToT.z));
+                                const float fixLift = std::clamp(std::asin(std::clamp(postPen / horizD, 0.0f, 0.75f)), 0.0f, 0.50f);
+                                const float4x4 rFoot2 = orthonormalize3x3(currentWorldMats_[fIdx]);
+                                const float4x4 dFix = transpose3x3(rFoot2) *
+                                    makeRotationAxisAngle(horizRight, -fixLift) * rFoot2;
+                                ozzRuntime_.postMultiplyLocalRotMat3(fIdx, dFix);
+                                ozzRuntime_.runLocalToModelSubtree(fIdx, currentWorldMats_);
+                            }
+                        }
                     }
                 }
 
-                // Measure post-IK residual horizontal slip for telemetry
+                // Measure post-IK residual horizontal slip & stance sole-to-terrain contact error for telemetry
                 const float3 solvedPos = matrixTranslation(currentWorldMats_[fIdx]);
+                const float3 solvedToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
+                    ? matrixTranslation(currentWorldMats_[tIdx])
+                    : solvedPos;
+                if (terrainActive) {
+                    const float aPen = std::max(0.0f, (floorAnkleY[s] - solvedPos.y) * 1000.0f);
+                    const float tPen = std::max(0.0f, (floorToeY[s] - solvedToe.y) * 1000.0f);
+                    maxGroundedErrMm = std::max({maxGroundedErrMm, aPen, tPen});
+                    if (footLock_[s].groundWeight > 0.55f) {
+                        const float soleGap = std::min(
+                            std::abs(solvedPos.y - floorAnkleY[s]),
+                            std::abs(solvedToe.y - floorToeY[s])) * 1000.0f;
+                        maxGroundedErrMm = std::max(maxGroundedErrMm, soleGap);
+                    }
+                }
                 if (footLock_[s].hasPrevSolved && !footLockResetPending_ && !resetHistoryNextFrame_ &&
                     footLock_[s].lockWeight > 0.25f) {
                     footLock_[s].lastSlideMm = std::hypot(
@@ -7839,6 +8986,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 footLock_[s].prevSolvedFootPos = solvedPos;
                 footLock_[s].hasPrevSolved = true;
             }
+            terrainLastMaxFootErrMm_ = maxGroundedErrMm;
 
             ozzLastFootLockActive_ = (footLock_[0].lockWeight > 1e-3f || footLock_[1].lockWeight > 1e-3f ||
                                       footLock_[0].groundWeight > 1e-3f || footLock_[1].groundWeight > 1e-3f);
@@ -7932,14 +9080,52 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 restRFoot.x + rightFootLatOffset,
                 restRFoot.y + proceduralLift + rightFootLiftOffset,
                 restRFoot.z + rightFootFwdOffset);
-            const float3 targetLFoot = rootMotionActive
+            float3 targetLFoot = rootMotionActive
                 ? (transformVector3x3(rRootYaw, localLTarget) + rootWorldPos_)
-                : localLTarget;
-            const float3 targetRFoot = rootMotionActive
+                : (localLTarget + float3(0.0f, rootWorldPos_.y, 0.0f));
+            float3 targetRFoot = rootMotionActive
                 ? (transformVector3x3(rRootYaw, localRTarget) + rootWorldPos_)
-                : localRTarget;
+                : (localRTarget + float3(0.0f, rootWorldPos_.y, 0.0f));
+
+            float3 procNormalL(0.0f, 1.0f, 0.0f);
+            float3 procNormalR(0.0f, 1.0f, 0.0f);
+            if (terrainActive) {
+                const TerrainGroundSample sL = sampleTerrainSurface(targetLFoot.x, targetLFoot.z, rootWorldPos_.y);
+                const TerrainGroundSample sR = sampleTerrainSurface(targetRFoot.x, targetRFoot.z, rootWorldPos_.y);
+                targetLFoot.y = restLFoot.y + proceduralLift + leftFootLiftOffset + (sL.hit ? sL.heightY : 0.0f);
+                targetRFoot.y = restRFoot.y + proceduralLift + rightFootLiftOffset + (sR.hit ? sR.heightY : 0.0f);
+                if (sL.hit) { procNormalL = sL.normal; }
+                if (sR.hit) { procNormalR = sR.normal; }
+                terrainLastFootGroundY_[0] = sL.hit ? sL.heightY : 0.0f;
+                terrainLastFootGroundY_[1] = sR.hit ? sR.heightY : 0.0f;
+            }
 
             const bool useOzzLegIk = controls_.ozzTwoBoneIkEnabled && ensureOzzIkReady();
+            // M5.4B Pelvis vertical drop for procedural poses on slopes/stairs
+            if (terrainActive && bCom_ >= 0) {
+                const float maxDrop = std::clamp(controls_.terrainMaxPelvisDropM, 0.03f, 0.24f);
+                const float3 hipL = matrixTranslation(currentWorldMats_[bLThigh_]);
+                const float3 hipR = matrixTranslation(currentWorldMats_[bRThigh_]);
+                const float dL = length(targetLFoot - hipL) - (ozzLegUpperLen_[0] + ozzLegLowerLen_[0]) * 0.985f;
+                const float dR = length(targetRFoot - hipR) - (ozzLegUpperLen_[1] + ozzLegLowerLen_[1]) * 0.985f;
+                const float drop = std::clamp(std::max({0.0f, dL, dR}) * 1.15f, 0.0f, maxDrop);
+                smoothedPelvisDropM_ = drop;
+                if (drop > 1e-5f) {
+                    const int32_t comParent = bones_[bCom_].parent;
+                    const float4x4 rParentT = (comParent >= 0 && static_cast<size_t>(comParent) < currentWorldMats_.size())
+                        ? transpose3x3(orthonormalize3x3(currentWorldMats_[comParent]))
+                        : float4x4::Identity();
+                    const float4 dLocal = rParentT * float4(0.0f, -drop, 0.0f, 0.0f);
+                    if (useOzzLegIk) {
+                        ozzRuntime_.addLocalTranslation(bCom_, float3(dLocal.x, dLocal.y, dLocal.z));
+                        ozzRuntime_.runLocalToModel(currentWorldMats_);
+                        refreshCustomSuffixBones();
+                    } else {
+                        localMats[bCom_].AddTranslation(float3(dLocal.x, dLocal.y, dLocal.z));
+                        runFk();
+                    }
+                }
+            }
             if (useOzzLegIk) {
                 bool reachedL = false;
                 bool reachedR = false;
@@ -7959,13 +9145,27 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, targetRFoot, -0.10f);
             }
 
-            // Keep both feet flat on floor (+ procedural plantarflexion + walk heel/toe pitch + turnout yaw)
-            auto levelFoot = [&](int32_t footIdx, int32_t toeIdx, float yawDeg, float extraPitchDeg, float extraToeDeg) {
+            // Keep both feet aligned with floor/terrain (+ procedural plantarflexion + walk heel/toe pitch + turnout yaw)
+            auto levelFoot = [&](size_t sideIdx, int32_t footIdx, int32_t toeIdx, float yawDeg, float extraPitchDeg, float extraToeDeg, float3 surfN) {
                 if (footIdx < 0) { return; }
-                const float totalAnklePitch = anklePlantarRad + extraPitchDeg * kDegToRad;
                 const float totalYawDeg = yawDeg + (rootMotionActive ? rootWorldYawDeg_ : 0.0f);
+                const float yawRad = totalYawDeg * kDegToRad;
+                float slopePitchRad = 0.0f;
+                float slopeRollRad = 0.0f;
+                if (terrainActive) {
+                    const float tAlignW = std::clamp(controls_.terrainNormalAlignStrength, 0.0f, 1.0f);
+                    const float3 hFwd(std::sin(yawRad), 0.0f, std::cos(yawRad));
+                    const float3 hRight(std::cos(yawRad), 0.0f, -std::sin(yawRad));
+                    const float maxSlopeRad = std::clamp(controls_.terrainMaxSlopeDeg, 10.0f, 45.0f) * kDegToRad;
+                    slopePitchRad = std::clamp(std::atan2(-dot(hFwd, surfN), std::max(surfN.y, 0.25f)), -maxSlopeRad, maxSlopeRad) * tAlignW;
+                    slopeRollRad  = std::clamp(std::atan2(-dot(hRight, surfN), std::max(surfN.y, 0.25f)), -maxSlopeRad, maxSlopeRad) * tAlignW;
+                    terrainLastSlopePitchDeg_[sideIdx] = slopePitchRad * kRadToDeg;
+                    terrainLastSlopeRollDeg_[sideIdx]  = slopeRollRad * kRadToDeg;
+                }
+                const float totalAnklePitch = anklePlantarRad + extraPitchDeg * kDegToRad - slopePitchRad;
                 const float4x4 RdesiredFoot =
-                    makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), totalYawDeg * kDegToRad) *
+                    makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), yawRad) *
+                    makeRotationAxisAngle(float3(0.0f, 0.0f, 1.0f), slopeRollRad) *
                     makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), totalAnklePitch) *
                     orthonormalize3x3(bones_[footIdx].restWorld);
                 const float4x4 Rcur = orthonormalize3x3(currentWorldMats_[footIdx]);
@@ -7987,8 +9187,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     }
                 }
             };
-            levelFoot(bLFoot_, bLToe_, leftFootYawDeg, leftFootPitchDeg, leftToePitchDeg);
-            levelFoot(bRFoot_, bRToe_, rightFootYawDeg, rightFootPitchDeg, rightToePitchDeg);
+            levelFoot(0u, bLFoot_, bLToe_, leftFootYawDeg, leftFootPitchDeg, leftToePitchDeg, procNormalL);
+            levelFoot(1u, bRFoot_, bRToe_, rightFootYawDeg, rightFootPitchDeg, rightToePitchDeg, procNormalR);
 
             if (ozzIkReady) {
                 refreshCustomSuffixBones();
@@ -9553,8 +10753,8 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
     const std::span<const uint32_t> pagesToRefresh = needPoseSkin
         ? std::span<const uint32_t>(residentDynamicPages)
         : std::span<const uint32_t>(newlyResidentDynamicPages);
-    const float rootTravelDist = std::hypot(rootWorldPos_.x, rootWorldPos_.z);
-    const float dynamicBoundsMargin = (rootTravelDist > 1e-3f) ? (rootTravelDist + 0.50f) : 0.0f;
+    const float rootTravelDist = length(rootWorldPos_);
+    const float dynamicBoundsMargin = (rootTravelDist > 1e-3f) ? (rootTravelDist + 0.55f) : 0.0f;
     if (auto r = streamRuntime.cmdEndDynamicPageWrite(
             commandBuffer, pagesToRefresh, clasRefreshNeeded, dynamicBoundsMargin); !r) {
         return r;

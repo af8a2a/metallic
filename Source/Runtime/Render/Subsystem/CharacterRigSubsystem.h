@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+namespace metallic::scene { class TerrainHeightField; }
+
 namespace metallic::render {
 
 class MeshletStreamRuntime;
@@ -61,6 +63,13 @@ enum class CharacterRootMotionMode : uint8_t {
     FreeLocomotion = 1,   // Unbounded world locomotion from stance-foot velocity extraction + turns
     RunwayCatwalk = 2,    // Automated out-and-back fashion runway with end-mark pose & 180 deg pivot turns
     CircularShowcase = 3, // Continuous closed-loop circular patrol around origin (Walk or Run)
+};
+
+enum class CharacterTerrainMode : uint8_t {
+    FlatFloor = 0,           // Classic flat studio floor (Y = 0, N = (0,1,0))
+    AutoScene = 1,           // Real static walkable scene meshes + TerrainHeightField fallback
+    RunwayRampAndStairs = 2, // Exact analytical Runway Ramp (+14.04 deg) & 5-Step Stairs stage profile
+    GentleHillSlope = 3,     // Smooth analytical rolling terrain (multi-axis pitch + lateral camber)
 };
 
 struct CharacterMorphSliderDesc {
@@ -198,6 +207,18 @@ struct CharacterRigStatus {
     std::string rootPathPhaseLabel;
     float lastSmpHemTrailMm = 0.0f;
     float lastSoftBodyDispMm = 0.0f;
+    // M5.4B Slope / Stairs Terrain Adaptation Telemetry
+    bool terrainAdaptationActive = false;
+    CharacterTerrainMode terrainMode = CharacterTerrainMode::AutoScene;
+    uint32_t terrainWalkableTriCount = 0u;
+    float terrainRootGroundY = 0.0f;
+    float terrainLeftFootGroundY = 0.0f;
+    float terrainRightFootGroundY = 0.0f;
+    float terrainLeftSlopePitchDeg = 0.0f;
+    float terrainRightSlopePitchDeg = 0.0f;
+    float terrainLeftSlopeRollDeg = 0.0f;
+    float terrainRightSlopeRollDeg = 0.0f;
+    float terrainMaxFootHeightErrMm = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -308,6 +329,12 @@ struct CharacterRigRuntimeControls {
     float rootMotionCircleRadiusM = 1.35f;   // Circular showcase patrol radius around origin [0.75..3.5 m]
     bool rootMotionCircleClockwise = false;  // Circular orbit direction (false = CCW, true = CW)
     float rootMotionTurnHoldSec = 2.0f;      // Editorial pose/wave hold duration at runway front mark [0.5..5.0 s]
+    // M5.4B Slope / Stairs Terrain Adaptation, Pelvis Drop & 3D Ankle Surface-Normal Alignment
+    bool terrainAdaptationEnabled = true;    // Adapt feet, pelvis & root height to slopes/stairs
+    CharacterTerrainMode terrainMode = CharacterTerrainMode::AutoScene;
+    float terrainNormalAlignStrength = 0.92f;// 3D ankle pitch + roll terrain normal alignment strength [0..1]
+    float terrainMaxSlopeDeg = 32.0f;        // Max walkable slope angle clamp for ankle alignment [10..45 deg]
+    float terrainMaxPelvisDropM = 0.16f;     // Adaptive pelvis vertical drop budget on slopes & stairs [0.03..0.24 m]
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -372,10 +399,29 @@ public:
     // M5.4A World Root Motion & Path Choreography API
     void setRootMotionMode(CharacterRootMotionMode mode, bool resetOrigin = false);
     void resetRootMotionPose();
+    void setRootWorldPose(float3 worldPos, float headingYawDeg, bool resetVelocity = true);
     float3 liveRootWorldOffset() const { return rootWorldPos_; }
     float3 liveRootWorldVelocity() const { return rootWorldVel_; }
     float liveRootWorldHeadingYawDeg() const { return rootWorldYawDeg_; }
     void advanceDeterministicPose(float dtSeconds);
+    // M5.4B Slope / Stairs Terrain Sampling & Adaptation API
+    struct TerrainGroundSample {
+        float heightY = 0.0f;
+        float3 normal{0.0f, 1.0f, 0.0f};
+        bool hit = false;
+        bool isStairEdge = false;
+    };
+    TerrainGroundSample sampleTerrainSurface(
+        float worldX,
+        float worldZ,
+        float refY = 0.0f,
+        bool ignoreEnableFlag = false) const;
+    bool hasActiveTerrainSurface() const;
+    uint32_t walkableTerrainTriangleCount() const { return static_cast<uint32_t>(terrainWalkableTris_.size()); }
+    void setExternalTerrainHeightField(const scene::TerrainHeightField* heightField) {
+        externalTerrainHeightField_ = heightField;
+        poseDirty_ = true;
+    }
 
     bool hasActiveRig() const { return rigLoaded_ && controls_.enabled; }
     bool hasActiveRigForScene(const scene::Scene* scene) const;
@@ -525,6 +571,50 @@ public:
         std::vector<RootMotionFrameSample> frames;
     };
     std::vector<RootMotionAuditCaseMetrics> runM54RootMotionAudit();
+    // M5.4B Slope / Stairs Terrain Adaptation, Pelvis Drop & 3D Ankle Normal Alignment Audit
+    struct TerrainAdaptationFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float groundRootY = 0.0f;
+        float leftFootGroundY = 0.0f;
+        float rightFootGroundY = 0.0f;
+        float offMaxFootErrMm = 0.0f;
+        float onMaxFootErrMm = 0.0f;
+        float offMaxToePenMm = 0.0f;
+        float onMaxToePenMm = 0.0f;
+        float leftSlopePitchDeg = 0.0f;
+        float rightSlopePitchDeg = 0.0f;
+        float leftSlopeRollDeg = 0.0f;
+        float rightSlopeRollDeg = 0.0f;
+        float pelvisDropMm = 0.0f;
+        float onStanceSlipMm = 0.0f;
+    };
+    struct TerrainAdaptationAuditCaseMetrics {
+        std::string label;
+        CharacterTerrainMode terrainMode = CharacterTerrainMode::AutoScene;
+        CharacterRootMotionMode rootMotionMode = CharacterRootMotionMode::RunwayCatwalk;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        uint32_t walkableTriCount = 0u;
+        float minRootY = 0.0f;
+        float maxRootY = 0.0f;
+        float maxSlopePitchDeg = 0.0f;
+        float maxSlopeRollDeg = 0.0f;
+        float offMaxFootErrMm = 0.0f;
+        float onMaxFootErrMm = 0.0f;
+        float offMeanFootErrMm = 0.0f;
+        float onMeanFootErrMm = 0.0f;
+        float offMaxToePenMm = 0.0f;
+        float onMaxToePenMm = 0.0f;
+        float onMaxAnklePenMm = 0.0f;
+        float onMaxPelvisDropMm = 0.0f;
+        float onTotalStanceSlipMm = 0.0f;
+        float onMeanEvalUs = 0.0f;
+        std::vector<TerrainAdaptationFrameSample> frames;
+    };
+    std::vector<TerrainAdaptationAuditCaseMetrics> runM54BTerrainAdaptationAudit();
     const std::filesystem::path& animationsSearchDirectory() const { return animationsSearchDir_; }
     Result<> loadAnimationClip(
         const std::filesystem::path& clipPath,
@@ -769,6 +859,8 @@ private:
     void clearRigData();
     void buildSmpPhysicsSystem(const scene::Scene& scene);
     void buildSoftBodyPhysicsSystem();
+    void buildWalkableTerrainGrid(const scene::Scene& scene);
+    void clearWalkableTerrainGrid();
     void updateBodyColliderRadiiFromMorphs();
     void updateSmpBodyCollidersWorld();
     void stepSoftBodyPhysics(float dtSeconds, float breathPhase);
@@ -939,6 +1031,10 @@ private:
         float stanceLateralCoord = 0.0f;
         bool stanceLateralValid = false;
         float lastSlideMm = 0.0f;
+        // M5.4B Smoothed terrain normal & support state per foot
+        float3 smoothedSurfNormal{0.0f, 1.0f, 0.0f};
+        float smoothedGroundY = 0.0f;
+        bool terrainStateValid = false;
     };
     std::array<FootLockState, 2> footLock_{};
     bool footLockResetPending_ = true;
@@ -978,6 +1074,33 @@ private:
     std::string rootPathPhaseLabel_;
     float lastSmpHemTrailMeters_ = 0.0f;
     float lastSoftBodyMaxDispMeters_ = 0.0f;
+
+    // M5.4B Static Walkable Scene Mesh Uniform Grid & Live Terrain Telemetry
+    struct WalkableTriangle {
+        float3 v0{0.0f};
+        float3 v1{0.0f};
+        float3 v2{0.0f};
+        float3 normal{0.0f, 1.0f, 0.0f};
+        float minX = 0.0f, maxX = 0.0f;
+        float minZ = 0.0f, maxZ = 0.0f;
+        float minY = 0.0f, maxY = 0.0f;
+        int32_t renderNodeIndex = -1;
+    };
+    std::vector<WalkableTriangle> terrainWalkableTris_;
+    std::vector<uint32_t> terrainGridCellOffsets_;
+    std::vector<uint32_t> terrainGridTriIndices_;
+    float terrainGridMinX_ = 0.0f;
+    float terrainGridMinZ_ = 0.0f;
+    float terrainGridCellSize_ = 0.16f;
+    uint32_t terrainGridCellsX_ = 0u;
+    uint32_t terrainGridCellsZ_ = 0u;
+    const scene::TerrainHeightField* externalTerrainHeightField_ = nullptr;
+    bool terrainLastActive_ = false;
+    float terrainLastRootGroundY_ = 0.0f;
+    std::array<float, 2> terrainLastFootGroundY_{0.0f, 0.0f};
+    std::array<float, 2> terrainLastSlopePitchDeg_{0.0f, 0.0f};
+    std::array<float, 2> terrainLastSlopeRollDeg_{0.0f, 0.0f};
+    float terrainLastMaxFootErrMm_ = 0.0f;
 
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;

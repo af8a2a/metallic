@@ -1865,6 +1865,43 @@ void EditorApplication::drawCharacterRigPanel()
                     }
                 }
 
+                // 4.6 M5.4B Slope / Stairs Terrain Adaptation, Pelvis Drop & 3D Ankle Normal Alignment
+                ImGui::Separator();
+                ImGui::TextDisabled("Slope & Stairs Terrain Adaptation (M5.4B):");
+                ctrlChanged |= ImGui::Checkbox("Enable Terrain Foot Adaptation##OzzM54B", &ctrl.terrainAdaptationEnabled);
+                if (ctrl.terrainAdaptationEnabled) {
+                    static constexpr const char* kTerrainModeLabels[] = {
+                        "Flat Studio Floor (Y=0)",
+                        "Auto Scene Mesh / HeightField",
+                        "Runway Ramp (14 deg) & 5-Step Stairs",
+                        "Gentle Rolling Hill (Multi-Axis)",
+                    };
+                    int tmIdx = static_cast<int>(ctrl.terrainMode);
+                    if (ImGui::Combo("Terrain Source##OzzM54B", &tmIdx, kTerrainModeLabels, static_cast<int>(std::size(kTerrainModeLabels)))) {
+                        ctrl.terrainMode = static_cast<render::CharacterTerrainMode>(tmIdx);
+                        ctrlChanged = true;
+                    }
+                    ctrlChanged |= ImGui::SliderFloat("3D Normal Align##OzzM54B", &ctrl.terrainNormalAlignStrength, 0.0f, 1.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Max Walkable Slope##OzzM54B", &ctrl.terrainMaxSlopeDeg, 10.0f, 45.0f, "%.0f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Terrain Pelvis Drop##OzzM54B", &ctrl.terrainMaxPelvisDropM, 0.03f, 0.24f, "%.3f m");
+                    ImGui::TextDisabled("State: %s | Walkable Tris: %u | RootY: %+.3fm",
+                        st.terrainAdaptationActive ? "ACTIVE" : "Flat",
+                        st.terrainWalkableTriCount,
+                        st.terrainRootGroundY);
+                    if (st.terrainAdaptationActive) {
+                        ImGui::TextDisabled("Ground L:%+.3fm R:%+.3fm | Pitch L:%+.1f R:%+.1f | Roll L:%+.1f R:%+.1f",
+                            st.terrainLeftFootGroundY,
+                            st.terrainRightFootGroundY,
+                            st.terrainLeftSlopePitchDeg,
+                            st.terrainRightSlopePitchDeg,
+                            st.terrainLeftSlopeRollDeg,
+                            st.terrainRightSlopeRollDeg);
+                        ImGui::TextDisabled("Foot Height Err: %.2f mm | Pelvis Drop: %.1f mm",
+                            st.terrainMaxFootHeightErrMm,
+                            st.ozzPelvisDropMeters * 1000.0f);
+                    }
+                }
+
                 // 5. M5.3 Batch Offline .ozz + .additive.ozz Pre-Bake
                 ImGui::Separator();
                 if (ImGui::Button("Pre-Bake All .ozz + .additive.ozz##OzzM53")) {

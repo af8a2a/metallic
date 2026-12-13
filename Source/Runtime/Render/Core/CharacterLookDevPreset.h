@@ -195,6 +195,12 @@ struct CharacterLookDevRigState {
     float rootMotionCircleRadiusM = 1.35f;
     bool rootMotionCircleClockwise = false;
     float rootMotionTurnHoldSec = 2.0f;
+    // M5.4B Slope / Stairs Terrain Adaptation, Pelvis Drop & 3D Ankle Surface-Normal Alignment
+    bool terrainAdaptationEnabled = true;
+    CharacterTerrainMode terrainMode = CharacterTerrainMode::AutoScene;
+    float terrainNormalAlignStrength = 0.92f;
+    float terrainMaxSlopeDeg = 32.0f;
+    float terrainMaxPelvisDropM = 0.16f;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -630,6 +636,39 @@ inline bool parseCharacterRootMotionMode(std::string_view text, CharacterRootMot
     return false;
 }
 
+inline const char* characterTerrainModeName(CharacterTerrainMode mode)
+{
+    switch (mode) {
+    case CharacterTerrainMode::FlatFloor:           return "flat";
+    case CharacterTerrainMode::AutoScene:           return "auto";
+    case CharacterTerrainMode::RunwayRampAndStairs: return "stage";
+    case CharacterTerrainMode::GentleHillSlope:     return "hill";
+    }
+    return "auto";
+}
+
+inline bool parseCharacterTerrainMode(std::string_view text, CharacterTerrainMode& outMode)
+{
+    const std::string key = detail::normalizeLookDevToken(text);
+    if (key == "flat" || key == "flatfloor" || key == "off" || key == "none") {
+        outMode = CharacterTerrainMode::FlatFloor;
+        return true;
+    }
+    if (key == "auto" || key == "autoscene" || key == "scene" || key == "mesh") {
+        outMode = CharacterTerrainMode::AutoScene;
+        return true;
+    }
+    if (key == "stage" || key == "runway" || key == "runwayrampandstairs" || key == "ramp" || key == "stairs") {
+        outMode = CharacterTerrainMode::RunwayRampAndStairs;
+        return true;
+    }
+    if (key == "hill" || key == "gentlehill" || key == "gentlehillslope" || key == "slope") {
+        outMode = CharacterTerrainMode::GentleHillSlope;
+        return true;
+    }
+    return false;
+}
+
 inline bool parseCharacterEyeGazeMode(std::string_view text, CharacterEyeGazeMode& outMode)
 {
     const std::string key = detail::normalizeLookDevToken(text);
@@ -1035,6 +1074,11 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.rootMotionCircleRadiusM = controls.rootMotionCircleRadiusM;
     state.rootMotionCircleClockwise = controls.rootMotionCircleClockwise;
     state.rootMotionTurnHoldSec = controls.rootMotionTurnHoldSec;
+    state.terrainAdaptationEnabled = controls.terrainAdaptationEnabled;
+    state.terrainMode = controls.terrainMode;
+    state.terrainNormalAlignStrength = controls.terrainNormalAlignStrength;
+    state.terrainMaxSlopeDeg = controls.terrainMaxSlopeDeg;
+    state.terrainMaxPelvisDropM = controls.terrainMaxPelvisDropM;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1163,6 +1207,11 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.rootMotionCircleRadiusM = detail::finiteOrClamp(state.rootMotionCircleRadiusM, 1.35f, 0.75f, 3.5f);
     inOutControls.rootMotionCircleClockwise = state.rootMotionCircleClockwise;
     inOutControls.rootMotionTurnHoldSec = detail::finiteOrClamp(state.rootMotionTurnHoldSec, 2.0f, 0.5f, 5.0f);
+    inOutControls.terrainAdaptationEnabled = state.terrainAdaptationEnabled;
+    inOutControls.terrainMode = state.terrainMode;
+    inOutControls.terrainNormalAlignStrength = detail::finiteOrClamp(state.terrainNormalAlignStrength, 0.92f, 0.0f, 1.0f);
+    inOutControls.terrainMaxSlopeDeg = detail::finiteOrClamp(state.terrainMaxSlopeDeg, 32.0f, 10.0f, 45.0f);
+    inOutControls.terrainMaxPelvisDropM = detail::finiteOrClamp(state.terrainMaxPelvisDropM, 0.16f, 0.03f, 0.24f);
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1416,6 +1465,11 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"rootMotionCircleRadiusM", detail::finiteOrClamp(rig.rootMotionCircleRadiusM, 1.35f, 0.75f, 3.5f)},
             {"rootMotionCircleClockwise", rig.rootMotionCircleClockwise},
             {"rootMotionTurnHoldSec", detail::finiteOrClamp(rig.rootMotionTurnHoldSec, 2.0f, 0.5f, 5.0f)},
+            {"terrainAdaptationEnabled", rig.terrainAdaptationEnabled},
+            {"terrainMode", characterTerrainModeName(rig.terrainMode)},
+            {"terrainNormalAlignStrength", detail::finiteOrClamp(rig.terrainNormalAlignStrength, 0.92f, 0.0f, 1.0f)},
+            {"terrainMaxSlopeDeg", detail::finiteOrClamp(rig.terrainMaxSlopeDeg, 32.0f, 10.0f, 45.0f)},
+            {"terrainMaxPelvisDropM", detail::finiteOrClamp(rig.terrainMaxPelvisDropM, 0.16f, 0.03f, 0.24f)},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1687,6 +1741,10 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloat(r, "rootMotionCircleRadiusM", 0.75f, 3.5f, dst.rootMotionCircleRadiusM, "rig", outError) ||
             !detail::readOptionalBool(r, "rootMotionCircleClockwise", dst.rootMotionCircleClockwise, "rig", outError) ||
             !detail::readOptionalFloat(r, "rootMotionTurnHoldSec", 0.5f, 5.0f, dst.rootMotionTurnHoldSec, "rig", outError) ||
+            !detail::readOptionalBool(r, "terrainAdaptationEnabled", dst.terrainAdaptationEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "terrainNormalAlignStrength", 0.0f, 1.0f, dst.terrainNormalAlignStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "terrainMaxSlopeDeg", 10.0f, 45.0f, dst.terrainMaxSlopeDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "terrainMaxPelvisDropM", 0.03f, 0.24f, dst.terrainMaxPelvisDropM, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
@@ -1703,12 +1761,14 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         std::string ozzPartialMaskToken;
         std::string ozzAdditiveMaskToken;
         std::string rootMotionModeToken;
+        std::string terrainModeToken;
         if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
             !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError) ||
             !detail::readOptionalString(r, "facialPerformancePreset", facialPerfToken, "rig", outError) ||
             !detail::readOptionalString(r, "ozzPartialMask", ozzPartialMaskToken, "rig", outError) ||
             !detail::readOptionalString(r, "ozzAdditiveMask", ozzAdditiveMaskToken, "rig", outError) ||
-            !detail::readOptionalString(r, "rootMotionMode", rootMotionModeToken, "rig", outError)) {
+            !detail::readOptionalString(r, "rootMotionMode", rootMotionModeToken, "rig", outError) ||
+            !detail::readOptionalString(r, "terrainMode", terrainModeToken, "rig", outError)) {
             return makeError(Error::InvalidArgument);
         }
         if (!rootMotionModeToken.empty()) {
@@ -1718,6 +1778,14 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
                 return makeError(Error::InvalidArgument);
             }
             dst.rootMotionMode = parsedRm;
+        }
+        if (!terrainModeToken.empty()) {
+            CharacterTerrainMode parsedTm = CharacterTerrainMode::AutoScene;
+            if (!parseCharacterTerrainMode(terrainModeToken, parsedTm)) {
+                outError = "Invalid rig.terrainMode value '" + terrainModeToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.terrainMode = parsedTm;
         }
         if (!ozzPartialMaskToken.empty()) {
             const auto parsedMask = parseCharacterOzzPartialMask(ozzPartialMaskToken);
