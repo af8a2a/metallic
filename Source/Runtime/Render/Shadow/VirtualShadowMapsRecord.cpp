@@ -1051,6 +1051,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         cachedPrograms->adaptiveRayCount != adaptiveRayCount ||
         cachedPrograms->localSMRTStateReuse != settings.localSMRTStateReuse ||
         cachedPrograms->markCacheLevels != markCacheLevels || cachedPrograms->markPageShift != markPageShift ||
+        cachedPrograms->markList != settings.benchmarkMarkList ||
         cachedPrograms->compactBuild != compactBuild || cachedPrograms->instanceBuild != instanceBuild ||
         cachedPrograms->clusterPageRaster != clusterPageRaster || cachedPrograms->packedRasterWork != packedRasterWork ||
         bool(cachedPrograms->packedCoarseRaster) != supportsPackedCoarseRaster ||
@@ -1088,6 +1089,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         programs->localSMRTStateReuse = settings.localSMRTStateReuse;
         programs->markCacheLevels = markCacheLevels;
         programs->markPageShift = markPageShift;
+        programs->markList = settings.benchmarkMarkList;
         programs->compactBuild = compactBuild;
         programs->clusterPageRaster = clusterPageRaster;
         programs->packedRasterWork = packedRasterWork;
@@ -1185,6 +1187,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 if (usesWorkloadDiag) { entryMacros.push_back({"VSM_WORKLOAD_DIAGNOSTICS", workloadDiagVal}); }
                 if (index == 5) { entryMacros.push_back({"VSM_OPTIMIZE_PROJECTION_STATISTICS", optProjStatsVal}); }
                 if (index == 1) { entryMacros.push_back({"VSM_LOCAL_MARK", localMarkVal}); }
+                if (index == 1 && programs->markList) { entryMacros.push_back({"VSM_MARK_LIST", "1"}); }
                 if (usesReceiverMask) { entryMacros.push_back({"VSM_RECEIVER_MASK", receiverMaskVal}); }
                 if (usesClusterBitset) { entryMacros.push_back({"VSM_CLUSTER_PAGE_BITSET", "1"}); }
             }
@@ -1504,6 +1507,20 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 *job.computeTarget = std::move(*job.computeResult);
             }
         }
+        if (programs->markList) {
+            auto& shaders = ShaderRegistry::instance();
+            const std::array defines{SlangMacroDefine{"VSM_BUILD_MARK_LIST", "1"}};
+            auto shader = shaders.getShader({.moduleName = "Features/VirtualShadowMaps/VSMMark",
+                .entryPointName = "vsmBuildMarkListMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = defines}, log);
+            if (!shader) { return std::unexpected(shader.error()); }
+            auto module = shaders.getShaderModule(device, {.spirv = shader->spirv, .debugName = "vsmBuildMarkListMain"});
+            if (!module) { return std::unexpected(module.error()); }
+            auto pipeline = shaders.getComputePipeline(device, {.computeShader = {module->get()},
+                .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
+            if (!pipeline) { return std::unexpected(pipeline.error()); }
+            programs->listModule = std::move(*module);
+            programs->listPipeline = std::move(*pipeline);
+        }
         cachedPrograms = std::move(programs);
     }
     // Every submitted frame keeps its exact pipelines alive across a Coverage
@@ -1512,6 +1529,13 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     phase.next("Retain and bind VSM resources");
     total.work("leases", state->leases.size());
     state->programs = cachedPrograms;
+    ShadowPush listPush;
+    if (settings.benchmarkMarkList) {
+        listPush = push;
+        if (auto r = bindGridBuffer(*state->registry, state->leases, *poolFrame->markList, listPush.workBase); !r) {
+            return std::unexpected(r.error());
+        }
+    }
     if (auto result = commands.retainResource(state); !result) { return std::unexpected(result.error()); }
     if (auto result = state->registry->bind(commands, state->leases); !result) { return std::unexpected(result.error()); }
     auto dispatch = [&](size_t pipeline, uint32_t x, uint32_t y = 1) -> Result<> {
@@ -1622,8 +1646,32 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     if (!sharedPhysicalPool || !settings.unifiedMark) {
         CPUProfileScope markCPU(profiler, "Record VSM marking commands");
         gpu.next("VSM mark");
+        if (settings.benchmarkMarkList && !poolFace) {
+            auto profile = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM list generation") : RenderGraphExecutionContext::ProfileScope{};
+            for (uint32_t clear : {1u, 0u}) {
+                listPush.rasterCoarse = clear;
+                if (auto r = commands.bindExecution(state->programs->listPipeline->execution(), &listPush, sizeof(listPush)); !r) {
+                    return std::unexpected(r.error());
+                }
+                if (auto r = commands.dispatch(clear ? 1u : (width + 7) / 8, clear ? 1u : (height + 7) / 8); !r) {
+                    return std::unexpected(r.error());
+                }
+                BufferBarrierDesc ready{.buffer = poolFrame->markList.get(),
+                    .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                    .after = {PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect,
+                        AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::IndirectRead}};
+                if (auto r = commands.synchronize({.buffers = {&ready, 1}}); !r) { return std::unexpected(r.error()); }
+            }
+        }
         auto markGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM mark dispatch") : RenderGraphExecutionContext::ProfileScope{};
-        if (!singlePage) {
+        if (settings.benchmarkMarkList) {
+            if (auto r = commands.bindExecution(state->programs->compute[1]->execution(), &listPush, sizeof(listPush)); !r) {
+                return std::unexpected(r.error());
+            }
+            auto args = poolFrame->markList->slice({0, 12});
+            if (!args) { return std::unexpected(args.error()); }
+            if (auto r = commands.dispatchIndirect(*args); !r) { return std::unexpected(r.error()); }
+        } else if (!singlePage) {
             if (auto r = dispatch(1, (width + 7) / 8, (height + 7) / 8); !r) { return std::unexpected(r.error()); }
         }
         markGpu.next("VSM mark publish");
