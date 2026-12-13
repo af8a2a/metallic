@@ -14,7 +14,7 @@ from VirtualShadowMapLODSelfShadow import raw_images
 
 
 # Freeze the decision before any preview runs. These percentages have different denominators.
-POLICY = {
+ORIGINAL_POLICY = {
     "X": 10, "xUnit": "percent of Mark GPU time attributable to empty group preparation",
     "xEvidence": "unavailable without an isolated counterfactual, never infer from counts",
     "Y": 25, "yUnit": "percent of original Mark groups removable after one list-building group per view tile",
@@ -26,6 +26,8 @@ POLICY = {
     "order": ["Sponza", "Mixed", "Mixed", "Sponza", "Sponza", "Mixed"],
     "limits": "Group counts exclude scan, barriers, indirect setup and list traffic. No time saving or adoption claim.",
 }
+POLICY = dict(ORIGINAL_POLICY, sponzaShadowStart=16, sponzaDiagnostics=2,
+              diagnostic="Two 64-frame Sponza processes and one Mixed. Compare Sponza frames 32..63 before timing.")
 SCENES = {"Sponza": "Sponza", "Mixed": "LookDev"}
 MARK_COUNTS = ("markReceiverDispatches", "markSamplePositions", "markLevelTests")
 
@@ -38,6 +40,8 @@ def prepare_cases(output):
                                     case=list(SCENES.values()), motion=0, core_only=True))
     for name, source in SCENES.items():
         case = acceptance.read(inputs / f"{source}Cases.json")["cases"][0]
+        if name == "Sponza":
+            case["shadowStartFrame"] = POLICY["sponzaShadowStart"]
         if name == "Mixed":
             # Keep the scene's Sun, Moon, point and spot instead of forcing a single Sun.
             del case["lighting"], case["environment"]
@@ -131,9 +135,41 @@ def analyze_view(case, directory):
                 proposeAB=metrics["netPercent"] >= POLICY["Y"])
 
 
-def schedule():
-    for name in SCENES:
-        yield f"check-{name}", name, "diagnostic"
+def verify_shadow_start(case, expected):
+    if case["spec"].get("shadowStartFrame") != expected:
+        raise ValueError("Unexpected Sponza shadow start")
+    if expected is not None:
+        for row in case["frames"]:
+            if row["shadow"]["header"]["admittedCount"] != int(row["frame"] >= expected):
+                raise ValueError(f"Frame {row['frame']}: Sponza shadow admission differs from the warmup plan")
+
+
+def verify_reference(left, right):
+    """Require exact image and workload witnesses, not just identical medians."""
+    for x, y in zip(left["captures"], right["captures"], strict=True):
+        i = x["frame"]
+        if i != y["frame"]:
+            raise ValueError("Different reference capture frames")
+        for resource in x["rawImages"]:
+            if x["rawImages"][resource]["rawSha256"] != y["rawImages"][resource]["rawSha256"]:
+                raise ValueError(f"Frame {i}: different {resource} image")
+        a, b = (case["frames"][i]["shadow"] for case in (left, right))
+        for key in ("entries", "resolutionDiagnostics", "budgetDiagnostics", "statistics"):
+            if a[key] != b[key]:
+                raise ValueError(f"Frame {i}: different {key}")
+        for f, g in zip(a["gpuWork"]["faces"], b["gpuWork"]["faces"], strict=True):
+            if (f["lightIndex"], f["face"]) != (g["lightIndex"], g["face"]):
+                raise ValueError(f"Frame {i}: different shadow faces")
+            for key in MARK_COUNTS:
+                if f["counters"][key] != g["counters"][key]:
+                    raise ValueError(f"Frame {i}: different {key} on light {f['lightIndex']} face {f['face']}")
+
+
+def schedule(policy=POLICY):
+    yield "check-Sponza", "Sponza", "diagnostic"
+    if policy.get("sponzaDiagnostics") == 2:
+        yield "repeat-Sponza", "Sponza", "diagnostic"
+    yield "check-Mixed", "Mixed", "diagnostic"
     for index, name in enumerate(POLICY["order"], 1):
         yield f"{index}-{name}", name, "timing"
 
@@ -170,15 +206,20 @@ def load_case(package, name, mode):
     return case, path.parent, identity
 
 
-def report(output):
-    if acceptance.read(output / "Budget.json") != POLICY:
+def report(output, *, diagnostics_only=False):
+    policy = acceptance.read(output / "Budget.json")
+    if policy not in (POLICY, ORIGINAL_POLICY):
         raise ValueError("Mark tile thresholds or sampling plan changed")
     baseline = acceptance.read(output / "check-Sponza/Identity.json")
     workloads = {}
     views = {}
-    for directory, name, mode in schedule():
+    for directory, name, mode in schedule(policy):
+        if diagnostics_only and mode == "timing":
+            break
         package = output / directory
         case, path, identity = load_case(package, name, mode)
+        if name == "Sponza" and mode == "diagnostic":
+            verify_shadow_start(case, policy.get("sponzaShadowStart"))
         if any(identity[key] != baseline[key] for key in ("sources", "binaries")):
             raise ValueError(f"Different renderer inputs in {package}")
         # Diagnostics add work readback and validation but must use the timed view.
@@ -186,7 +227,13 @@ def report(output):
                     if k not in ("captureFrames", "synchronizationValidation", "shadowWorkDiagnostics")}
         if workloads.setdefault(name, workload) != workload:
             raise ValueError(f"Diagnostic and timing workloads differ for {name}")
-        if mode == "diagnostic":
+        if directory == "repeat-Sponza":
+            analyze_view(case, path)
+            verify_reference(reference, case)
+            views[name]["referenceFramesMatched"] = len(case["captures"])
+        elif mode == "diagnostic":
+            if name == "Sponza":
+                reference = case
             views[name] = analyze_view(case, path)
             views[name]["markProcessMs"] = []
         else:
@@ -195,14 +242,19 @@ def report(output):
             samples = [mark_frame(row, views[name]["medians"]["faces"])
                        for row in case["frames"] if not row["warmup"]]
             views[name]["markProcessMs"].append(median(samples))
-    for view in views.values():
-        view["markMs"] = median(view["markProcessMs"])
-    return dict(policy=POLICY, views=views)
+    if not diagnostics_only:
+        for view in views.values():
+            view["markMs"] = median(view["markProcessMs"])
+    return dict(policy=policy, views=views)
 
 
 def replay(exe, output):
     prepare_cases(output)
+    checked = False
     for directory, name, mode in schedule():
+        if mode == "timing" and not checked:
+            report(output, diagnostics_only=True)
+            checked = True
         cases = output / "inputs" / f"{name}-{mode}.json"
         acceptance.run(SimpleNamespace(exe=exe, cases=cases, output=output / directory, runs=1, timeout=1800))
     acceptance.save(output / "MarkTiles.json", report(output))

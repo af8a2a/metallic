@@ -1,4 +1,5 @@
 """CPU regressions for the fixed VSM Mark tile experiment."""
+from copy import deepcopy
 from pathlib import Path
 import sys
 import tempfile
@@ -30,6 +31,43 @@ def mixed_frame():
 
 
 class MarkTilesTests(unittest.TestCase):
+    def test_reject_renderer_ignoring_shadow_start(self):
+        frames = [dict(frame=i, shadow=dict(header=dict(admittedCount=int(i >= 16)))) for i in range(32)]
+        case = dict(spec=dict(shadowStartFrame=16), frames=frames)
+        tiles.verify_shadow_start(case, 16)
+        frames[0]["shadow"]["header"]["admittedCount"] = 1
+        with self.assertRaisesRegex(ValueError, "shadow admission"):
+            tiles.verify_shadow_start(case, 16)
+
+    def test_reference_compares_raw_images_and_per_face_counts(self):
+        row = mixed_frame()
+        row["shadow"].update(statistics=[], budgetDiagnostics={}, resolutionDiagnostics=[])
+        a = dict(frames=[row], captures=[dict(frame=0, rawImages={"Shadows.shadows": dict(rawSha256="first")})])
+        b = deepcopy(a)
+        faces = b["frames"][0]["shadow"]["gpuWork"]["faces"]
+        faces[0]["counters"]["markPageRequests"] += 1
+        tiles.verify_reference(a, b)
+        faces[0]["counters"]["markLevelTests"] += 1
+        with self.assertRaisesRegex(ValueError, "markLevelTests"):
+            tiles.verify_reference(a, b)
+        b["captures"][0]["rawImages"]["Shadows.shadows"]["rawSha256"] = "second"
+        with self.assertRaisesRegex(ValueError, "Shadows.shadows"):
+            tiles.verify_reference(a, b)
+
+    def test_reference_gate_precedes_timing_and_keeps_original_reports_readable(self):
+        self.assertEqual(len(list(tiles.schedule(tiles.ORIGINAL_POLICY))), 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "experiment"
+            with mock.patch.object(tiles.acceptance, "run") as run, \
+                    mock.patch.object(tiles, "report", side_effect=ValueError("different reference")):
+                with self.assertRaisesRegex(ValueError, "different reference"):
+                    tiles.replay(None, output)
+            self.assertEqual([c.args[0].output.name for c in run.call_args_list],
+                             ["check-Sponza", "repeat-Sponza", "check-Mixed"])
+            for mode in ("diagnostic", "timing"):
+                case = tiles.acceptance.read(output / "inputs" / f"Sponza-{mode}.json")["cases"][0]
+                self.assertEqual(case["shadowStartFrame"], 16)
+
     def test_same_receiver_count_different_distribution(self):
         depth = np.zeros((8, 16), dtype=np.float32)
         depth[0, 6:8] = 1

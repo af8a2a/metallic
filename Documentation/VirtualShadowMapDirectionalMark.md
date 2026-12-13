@@ -3,8 +3,8 @@
 **Sponza stays on the full grid. Mixed meets the group-count threshold.**
 For [issue 20](https://github.com/af8a2a/metallic/issues/20), a shared receiver list
 could skip enough 8×8 groups to justify testing it on the mixed-light view.
-GPU savings remain unmeasured. Before timing a candidate, establish a
-repeatable reference for the [Sponza control](#repeatability).
+The [Sponza reference](#establishing-a-repeatable-sponza-reference)
+now separates initial streaming from shadow warmup.
 This resolves the [open measurement question](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalMark.md#L92-L94).
 No list, shader variant, counter or runtime default changed.
 
@@ -105,10 +105,44 @@ These checks are separate from the budget and timed runs above.
 
 [One page is reserved](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/PageAllocation.slang#L103-L108).
 The 2,048-page control dropped 2,693 requests. Image differences persisted
-without overflow in the larger pool. The cause remains unresolved. Neither
+without overflow in the larger pool. Neither original
 fixed control qualifies as an exact image reference. Both original adaptive
 views had zero overflow in both measurement windows. Every Sponza
 diagnostic had the same 20 empty tiles.
+
+### Establishing a repeatable Sponza reference
+
+The original 6,144-page pair already diverged in warmup frame 1. One
+process counted 391,448 receivers and the other 391,447. By frame 2 the
+stream had 369 versus 420 active geometry pages. Both converged to 503.
+The earlier image differences survived into the measurement window even
+after depth and visibility converged.
+
+For this camera the acceptance runner now holds Shadows inactive on
+frames 0–15 with `shadowStartFrame=16`. It keeps the original 32-frame
+warmup and enables the normal pass, including temporal sampling, for
+frames 16–63. This isolates shadow history and resolution feedback from
+initial refinement. The first active frame in every process saw 503 active
+geometry pages and 391,471 receivers. The option is off unless requested.
+
+| Sponza pair | Level tests | Fine page overflow | Different shadow / HDR frames |
+| --- | ---: | ---: | ---: |
+| Adaptive 2,048 | 311,496 | 0 | 0 / 0 |
+| Fixed 2,048 | 400,831 | 2,693 | 0 / 0 |
+| Fixed 6,144 | 400,831 | 0 | 0 / 0 |
+
+The fixed 6,144 test needed 1,071,496 build items on the first active
+frame. The original 1,048,576 limit rejected that run. Only this stress
+case used a 2,097,152 item limit. The fixed 2,048 case remains an overflow
+control. The A/B uses the adaptive reference with the original budget.
+
+Each pair used fresh processes. We checked all four raw images (depth,
+visibility, shadow and HDR), per-face receiver, sample and level counts,
+light entries, page budgets, resolution diagnostics and public statistics
+for every frame from 32 to 63. The test checks actual light admission as
+well as the manifest so a renderer that ignores the option cannot pass.
+The replay stops before timing on a mismatch. The original single-run
+packages remain readable under their original policy.
 
 ## Mixed A/B protocol
 
@@ -155,6 +189,8 @@ python -B Tools/Perf/VirtualShadowMapMarkTiles.py $output --exe $exe
 python -B Tools/Perf/VirtualShadowMapMarkTiles.py $output
 ```
 
+The first command now repeats Sponza before timing. Use an executable
+that supports `shadowStartFrame` for new captures.
 `MarkTiles.json` contains per-frame counts, the decision and separate process
 times. The original experiment used renderer `0339dd0f`, Windows x64 Debug,
 RTX 5070 Ti driver 621.01, core-only bindless preview and fixed cameras
