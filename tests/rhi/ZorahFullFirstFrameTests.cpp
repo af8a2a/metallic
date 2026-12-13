@@ -75,6 +75,8 @@ Json fullRouteSample(const SceneStreamingProfile& stream, const DeviceMemoryBudg
         {"uploads", stream.uploads}, {"evictions", stream.evictions},
         {"allocationFailures", stream.allocationFailures}, {"requestOverflows", stream.requestOverflows},
         {"allocationBudgetDeferrals", stream.allocationBudgetDeferrals},
+        {"allocationPageLimit", stream.allocationPageLimit}, {"allocationByteLimit", stream.allocationByteLimit},
+        {"allocationFragmentation", stream.allocationFragmentation}, {"demandQueueDeferrals", stream.demandQueueDeferrals},
         {"allocationEvictionSchedulingFailures", stream.allocationEvictionSchedulingFailures},
         {"allocationStorageFailures", stream.allocationStorageFailures},
         {"allocationAddressRangeOverflows", stream.allocationAddressRangeOverflows},
@@ -87,6 +89,8 @@ Json fullRouteSample(const SceneStreamingProfile& stream, const DeviceMemoryBudg
             {"forecastActive", stream.prefetchForecastActive}, {"enabled", stream.prefetchEnabled},
             {"memoryWatermarkBlocked", stream.prefetchMemoryWatermarkBlocked}, {"queueBlocked", stream.prefetchQueueBlocked},
             {"gpuRequests", stream.prefetchGpuRequests}, {"gpuDropped", stream.prefetchGpuDropped},
+            {"gpuLimit", stream.prefetchGpuLimit}, {"memoryDeferrals", stream.prefetchMemoryDeferrals},
+            {"queueDeferrals", stream.prefetchQueueDeferrals},
             {"horizonMilliseconds", stream.prefetchHorizonMilliseconds},
             {"totalDeferred", stream.totalPrefetchDeferred},
             {"totalAdmitted", stream.totalPrefetchAdmitted}, {"totalUsed", stream.totalPrefetchUsed}}},
@@ -333,6 +337,9 @@ public:
                     requireFull(stream.loadFailures==0, "Full streaming page IO failed");
                     if (readyFrame) { requireFull(readiness.ready,"Full fallback readiness regressed"); }
                     if (!readyFrame && readiness.ready) {
+                        run["runtimeAsset"] = stream.assetPath;
+                        requireFull(std::filesystem::equivalent(cache, stream.assetPath),
+                            "Full runtime stream did not use the inspected cache");
                         requireFull(stream.clasEnabled && readiness.completedPages == readiness.requiredPages &&
                             readiness.requiredPages == rootPages.size() * 2u,
                             "Full readiness does not cover the entire geometry and CLAS terminal cut");
@@ -443,6 +450,12 @@ public:
                             !stream.allocationEvictionSchedulingFailures && !stream.allocationStorageFailures &&
                             !stream.allocationAddressRangeOverflows && !stream.requestOverflows,
                             "Full route encountered a non-budget allocation failure or request overflow");
+                        requireFull(stream.allocationBudgetDeferrals == stream.allocationPageLimit +
+                            stream.allocationByteLimit + stream.allocationFragmentation,
+                            "Full route geometry deferrals do not reconcile");
+                        requireFull(stream.prefetchGpuDropped <= stream.prefetchGpuRequests &&
+                            stream.prefetchGpuRequests - stream.prefetchGpuDropped <= stream.prefetchGpuLimit,
+                            "Full route issued more prefetch requests than the feedback quota");
                         requireFull(stream.lodTransitionTelemetryEnabled && stream.predictivePrefetchEnabled == predictive,
                             "Full route did not apply the requested prefetch or telemetry configuration");
                         if ((frame + 1) % 60 == 0) { report["currentRun"] = run; save(); }
