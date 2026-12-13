@@ -208,7 +208,7 @@
       "enabled": true,
       "path": "../../WhiteStudio02/white_studio_02_4k.exr",
       "colorSpace": "lin_rec709",
-      "intensity": 0.58,
+      "intensity": 0.46,
       "rotationDegrees": 270.0,
       "visible": true
     },
@@ -232,25 +232,25 @@
           "type": "spot",
           "name": "Warm Hair & Shoulder Rim Spot",
           "position": [
-            1.45,
-            2.35,
-            -2.05
+            1.28,
+            2.25,
+            -1.75
           ],
           "direction": [
             -0.46,
-            -0.42,
-            0.78
+            -0.44,
+            0.77
           ],
           "color": [
             1.0,
-            0.92,
-            0.82
+            0.91,
+            0.78
           ],
-          "intensity": 2.0,
+          "intensity": 4.8,
           "intensityUnit": "candela",
-          "range": 11.0,
-          "innerConeAngle": 0.48,
-          "outerConeAngle": 1.05,
+          "range": 10.5,
+          "innerConeAngle": 0.42,
+          "outerConeAngle": 0.88,
           "enabled": true
         }
       ],
@@ -258,93 +258,70 @@
         {
           "name": "Studio Full-Body Key Softbox",
           "position": [
-            1.45,
-            1.72,
-            2.35
+            1.62,
+            2.18,
+            2.15
           ],
           "direction": [
-            -0.46,
-            -0.14,
-            -0.87
+            -0.52,
+            -0.37,
+            -0.77
           ],
           "color": [
             1.0,
-            0.975,
-            0.945
+            0.965,
+            0.915
           ],
-          "width": 1.75,
-          "height": 2.2,
-          "luminance": 4.0,
+          "width": 1.5,
+          "height": 2.05,
+          "luminance": 4.7,
           "range": 12.0,
           "enabled": true
         },
         {
           "name": "Studio Soft Fill Softbox",
           "position": [
-            -1.55,
-            1.45,
-            2.05
+            -1.75,
+            1.35,
+            1.85
           ],
           "direction": [
-            0.56,
-            -0.06,
-            -0.82
+            0.64,
+            -0.02,
+            -0.77
           ],
           "color": [
-            0.95,
-            0.94,
+            0.9,
+            0.92,
             1.0
           ],
-          "width": 1.6,
-          "height": 2.0,
-          "luminance": 1.55,
+          "width": 1.65,
+          "height": 1.95,
+          "luminance": 0.55,
           "range": 12.0,
           "enabled": true
         },
         {
           "name": "Studio Cool Rim Softbox",
           "position": [
-            -1.65,
-            1.55,
-            -1.95
+            -1.58,
+            1.62,
+            -1.85
           ],
           "direction": [
-            0.6,
-            -0.2,
+            0.59,
+            -0.24,
             0.77
           ],
           "color": [
             0.84,
-            0.89,
+            0.9,
             1.0
           ],
-          "width": 1.45,
-          "height": 1.95,
-          "luminance": 1.8,
+          "width": 1.38,
+          "height": 1.85,
+          "luminance": 3.1,
           "range": 12.0,
-          "enabled": true
-        },
-        {
-          "name": "Top Hair Diffuser",
-          "position": [
-            -0.15,
-            3.8,
-            0.15
-          ],
-          "direction": [
-            0.04,
-            -0.99,
-            -0.1
-          ],
-          "color": [
-            0.96,
-            0.93,
-            1.0
-          ],
-          "width": 2.0,
-          "height": 1.6,
-          "luminance": 0.55,
-          "range": 10.0,
           "enabled": true
         }
       ]
