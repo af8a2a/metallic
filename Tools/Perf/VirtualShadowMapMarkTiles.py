@@ -26,8 +26,8 @@ ORIGINAL_POLICY = {
     "order": ["Sponza", "Mixed", "Mixed", "Sponza", "Sponza", "Mixed"],
     "limits": "Group counts exclude scan, barriers, indirect setup and list traffic. No time saving or adoption claim.",
 }
-POLICY = dict(ORIGINAL_POLICY, sponzaShadowStart=16, sponzaDiagnostics=2,
-              diagnostic="Two 64-frame Sponza processes and one Mixed. Compare Sponza frames 32..63 before timing.")
+POLICY = dict(ORIGINAL_POLICY, shadowStartFrame=16, diagnosticsPerView=2,
+              diagnostic="Two 64-frame processes per view. Compare frames 32..63 before timing.")
 SCENES = {"Sponza": "Sponza", "Mixed": "LookDev"}
 MARK_COUNTS = ("markReceiverDispatches", "markSamplePositions", "markLevelTests")
 
@@ -40,8 +40,7 @@ def prepare_cases(output):
                                     case=list(SCENES.values()), motion=0, core_only=True))
     for name, source in SCENES.items():
         case = acceptance.read(inputs / f"{source}Cases.json")["cases"][0]
-        if name == "Sponza":
-            case["shadowStartFrame"] = POLICY["sponzaShadowStart"]
+        case["shadowStartFrame"] = POLICY["shadowStartFrame"]
         if name == "Mixed":
             # Keep the scene's Sun, Moon, point and spot instead of forcing a single Sun.
             del case["lighting"], case["environment"]
@@ -137,11 +136,12 @@ def analyze_view(case, directory):
 
 def verify_shadow_start(case, expected):
     if case["spec"].get("shadowStartFrame") != expected:
-        raise ValueError("Unexpected Sponza shadow start")
+        raise ValueError("Unexpected shadow start")
     if expected is not None:
+        lights = {"Sponza": 1, "Mixed": 4}[case["id"]]
         for row in case["frames"]:
-            if row["shadow"]["header"]["admittedCount"] != int(row["frame"] >= expected):
-                raise ValueError(f"Frame {row['frame']}: Sponza shadow admission differs from the warmup plan")
+            if row["shadow"]["header"]["admittedCount"] != (lights if row["frame"] >= expected else 0):
+                raise ValueError(f"Frame {row['frame']}: {case['id']} shadow admission differs from the warmup plan")
 
 
 def verify_reference(left, right):
@@ -166,10 +166,10 @@ def verify_reference(left, right):
 
 
 def schedule(policy=POLICY):
-    yield "check-Sponza", "Sponza", "diagnostic"
-    if policy.get("sponzaDiagnostics") == 2:
-        yield "repeat-Sponza", "Sponza", "diagnostic"
-    yield "check-Mixed", "Mixed", "diagnostic"
+    for name in SCENES:
+        yield f"check-{name}", name, "diagnostic"
+        if policy.get("diagnosticsPerView") == 2:
+            yield f"repeat-{name}", name, "diagnostic"
     for index, name in enumerate(POLICY["order"], 1):
         yield f"{index}-{name}", name, "timing"
 
@@ -218,8 +218,8 @@ def report(output, *, diagnostics_only=False):
             break
         package = output / directory
         case, path, identity = load_case(package, name, mode)
-        if name == "Sponza" and mode == "diagnostic":
-            verify_shadow_start(case, policy.get("sponzaShadowStart"))
+        if mode == "diagnostic":
+            verify_shadow_start(case, policy.get("shadowStartFrame"))
         if any(identity[key] != baseline[key] for key in ("sources", "binaries")):
             raise ValueError(f"Different renderer inputs in {package}")
         # Diagnostics add work readback and validation but must use the timed view.
@@ -227,13 +227,12 @@ def report(output, *, diagnostics_only=False):
                     if k not in ("captureFrames", "synchronizationValidation", "shadowWorkDiagnostics")}
         if workloads.setdefault(name, workload) != workload:
             raise ValueError(f"Diagnostic and timing workloads differ for {name}")
-        if directory == "repeat-Sponza":
+        if directory == f"repeat-{name}":
             analyze_view(case, path)
             verify_reference(reference, case)
             views[name]["referenceFramesMatched"] = len(case["captures"])
         elif mode == "diagnostic":
-            if name == "Sponza":
-                reference = case
+            reference = case
             views[name] = analyze_view(case, path)
             views[name]["markProcessMs"] = []
         else:

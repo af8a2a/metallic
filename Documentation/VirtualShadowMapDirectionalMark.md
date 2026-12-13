@@ -1,14 +1,15 @@
 # VSM Mark tile preparation
 
-**Sponza stays on the full grid. Mixed meets the group-count threshold.**
-For [issue 20](https://github.com/af8a2a/metallic/issues/20), a shared receiver list
-could skip enough 8×8 groups to justify testing it on the mixed-light view.
+**Retain the per-face grid.** In the [A/B](#mixed-ab-result) for
+[issue 20](https://github.com/af8a2a/metallic/issues/20), a shared tile list
+cut the inclusive Mark window by 7.64% on Mixed but regressed Shadows by
+7.74–10.18% on all single-light controls.
 The [Sponza reference](#establishing-a-repeatable-sponza-reference)
 now separates initial streaming from shadow warmup.
 This resolves the [open measurement question](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalMark.md#L92-L94).
 No list, shader variant, counter or runtime default changed.
 
-## Measurements
+## Original measurements
 
 The fixed 768×512 views each have 6,144 tile coordinates. These are medians of
 the final 32 frames of separate 64-frame validation runs. The depth hash was
@@ -178,7 +179,86 @@ normal, material sidedness or one canonical point face.
   exclude regressions above 2% in Shadows or RenderGraph on every view.
   Otherwise retain A.
 
-## Reproduce
+## Mixed A/B result
+
+**Keep the per-face grid.** A shared list reduced the inclusive GPU
+interval on Mixed. All three single-light controls regressed in Shadows.
+The Mixed RenderGraph interval was too wide to exclude a 2% regression.
+
+### Establishing a matched workload
+
+An initial Mixed trial without the streaming warmup failed the image
+check at frame 32. Its two arms already disagreed in frame 1 (422,264
+versus 529,050 receiver dispatches), before refinement had settled.
+We rejected that pair and used the same 16-frame streaming warmup
+in **every** diagnostic and timing arm. The corrected Mixed window had
+539,779 receiver dispatches, 14,311,093 sample positions and 5,880,569
+level tests. The earlier occupancy decision and thresholds stayed fixed.
+
+We ran A twice and B once on each of five views. All 15 independent
+diagnostic processes passed synchronization validation with zero messages.
+All 32 post-warmup frames agreed on the three per-face counters,
+statistics, budget and resolution feedback. For each capture we compared
+raw depth, visibility, shadow and HDR plus per-face SHA-256 hashes of the
+fine page request bits in virtual page order. We checked their population
+against the allocator. All 79 captured frame triples and 375 face request
+sets matched. No post-warmup frame had fine-page overflow.
+
+| View | Empty tiles | Captured frames per arm | Coverage |
+| --- | ---: | ---: | --- |
+| Mixed | 5,130 | 32 | Four lights, nine faces |
+| Sponza | 20 | 32 | Adaptive, one Sun |
+| Dense | 0 | 5 | Sponza, eye (8, 2, 0) looking at (0, 0, 0) |
+| SkyExterior | 3,324 | 5 | Sponza, eye (17, 13, 0) looking at (0, 12, 0) |
+| Motion | 5,132 | 5 | Mixed, 767×511, sinusoidal X translation of amplitude 0.23 and period 32 |
+
+Dense and SkyExterior are replacement poses. The old archived camera
+manifests were unavailable. The five-frame checks used frames 32, 40,
+48, 56 and 63. Motion witnessed 542 empty-to-occupied transitions across
+the four sample gaps and covered partial groups on both axes.
+
+### GPU measurements
+
+A and B used the same executable. B cleared three indirect argument words,
+classified one 8×8 group per tile, appended occupied coordinates and
+published the list once. Each face used an indirect dispatch and retained
+the original halo, lane coordinates and barriers. Both resolutions needed
+24,588 bytes of scratch per view in flight (6,144 packed coordinates plus
+12 bytes of arguments). Shader and renderer sources, binaries, manifests
+and process results were checked against the experiment packages.
+
+The inclusive interval starts at the first Mark timestamp and ends at the
+last Mark publication. It includes list setup and interleaved per-face reset
+and allocation work. The list column is already included in B. Times are
+medians of six process medians per arm, in µs.
+
+| View | A window | B window | B list | Window savings [95%] |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed | 898.56 | 829.49 | 11.00 | +7.64% [+6.60, +8.67] |
+| Sponza | 26.17 | 44.14 | 12.50 | −69.27% [−70.65, −67.89] |
+| Dense | 27.26 | 45.39 | 12.74 | −66.49% [−75.64, −57.81] |
+| SkyExterior | 17.58 | 31.28 | 12.03 | −78.48% [−82.01, −75.01] |
+
+| View | Shadows A → B | Shadows savings [95%] | RenderGraph A → B | RenderGraph savings [95%] |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed | 1,505.86 → 1,444.98 | +3.99% [+3.60, +4.38] | 3,549.45 → 3,603.48 | −7.30% [−61.89, +28.88] |
+| Sponza | 208.02 → 229.02 | −10.18% [−12.68, −7.73] | 1,357.82 → 1,484.08 | −2.72% [−36.90, +22.92] |
+| Dense | 202.43 → 222.26 | −9.74% [−11.06, −8.44] | 1,365.21 → 1,363.27 | −1.35% [−15.90, +11.37] |
+| SkyExterior | 208.58 → 225.20 | −7.74% [−10.19, −5.34] | 1,169.64 → 1,191.53 | −3.58% [−26.42, +15.14] |
+
+Positive savings mean faster. Percentages use the mean of three paired
+ABBA block log ratios with two-sided 95% Student intervals (two degrees
+of freedom). They need not equal the ratio of the displayed medians.
+The 48 fresh processes contributed 3,072 measured frames. No samples
+were discarded beyond the scheduled warmup.
+
+Summing only the nine Mixed Mark scopes gave 404.84 → 263.82 µs
+(34.87% savings). That narrower measure omits interleaved work.
+The 7.64% inclusive saving and 3.99% Shadows saving do not establish
+a frame-time improvement. The implementation, switch and temporary
+instrumentation were removed. No production shader or default changed.
+
+## Reproduce the baseline
 
 Run from the repository root with NumPy, an existing `MetallicRHITests`
 executable and a new directory outside the checkout. The second command
@@ -189,7 +269,7 @@ python -B Tools/Perf/VirtualShadowMapMarkTiles.py $output --exe $exe
 python -B Tools/Perf/VirtualShadowMapMarkTiles.py $output
 ```
 
-The first command now repeats Sponza before timing. Use an executable
+The first command now repeats both views before timing. Use an executable
 that supports `shadowStartFrame` for new captures.
 `MarkTiles.json` contains per-frame counts, the decision and separate process
 times. The original experiment used renderer `0339dd0f`, Windows x64 Debug,

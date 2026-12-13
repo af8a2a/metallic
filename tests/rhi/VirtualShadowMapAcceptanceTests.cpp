@@ -1444,8 +1444,11 @@ public:
                     requireAcceptance(noRayTracingAllocations, "VSM graph allocated RHI ray tracing or CLAS memory");
                     if (diagnostic) {
                         const auto admitted = row["shadow"]["header"]["admittedCount"].get<uint32_t>();
-                        requireAcceptance(frame < shadowStart ? admitted == 0 : (!spec.value("requireShadow", true) || admitted > 0),
-                            "No source admitted for shadows");
+                        if (frame < shadowStart) {
+                            requireAcceptance(admitted == 0, "Light admitted during streaming warmup");
+                        } else {
+                            requireAcceptance(!spec.value("requireShadow", true) || admitted > 0, "No source admitted for shadows");
+                        }
                         requireAcceptance(frame < warmup || !spec.value("requireShadow", true) ||
                             row["shadow"]["totals"][6].get<uint64_t>() > 0, "No visible receiver after warmup");
                         requireAcceptance(row["shadow"]["header"]["budgetDroppedCount"] == 0, "VSM light budget overflow");
