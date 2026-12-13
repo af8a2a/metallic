@@ -472,6 +472,10 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
 
     float3 rootStart = gsPos[0];
     float3 rootTarget = gsRestPos[0];
+    // Derive scalp frame linear velocity for physically accurate internal damping:
+    // internal hair damping acts relative to the moving head (zero crown lag when walking/running),
+    // while quadratic tip air drag (-rootVel * u^2) trails free hair tips naturally behind world locomotion.
+    float3 rootVel = groomClampSpeed((rootTarget - rootStart) / max(frameDt, 1e-4), 4.5);
 
     for (uint s = 0u; s < substeps; ++s) {
         float subFrac = float(s + 1u) / float(substeps);
@@ -490,8 +494,10 @@ void groomSimulateGuidesMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThread
                 float wave = sin(subTime * 2.4 + spatialPhase + u * 3.0);
                 float gust = 1.0 + windTurb * 0.35 * wave;
                 float3 windAcc = windBase * gust * (0.15 + 0.85 * u * u);
-                float3 v = gsVel[i] * dampFactor + (gravity + windAcc) * subDt;
-                v = groomClampSpeed(v, maxSpeed);
+                float3 airDragAcc = -rootVel * (0.85 * u * u);
+                float3 vRel = gsVel[i] - rootVel;
+                float3 v = rootVel + vRel * dampFactor + (gravity + windAcc + airDragAcc) * subDt;
+                v = groomClampSpeed(v, maxSpeed + length(rootVel));
                 gsPos[i] = gsPos[i] + v * subDt;
             }
         }

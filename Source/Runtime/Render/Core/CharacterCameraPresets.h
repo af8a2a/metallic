@@ -33,6 +33,10 @@ struct CharacterCameraControls {
     float turntableSpeedDegPerSec = 18.0f; // Continuous 360 deg turntable angular speed [-60..60 deg/s]
     bool turntablePauseOnDrag = true;
     bool turntableSyncLightRig = false;
+    // M5.4A Damped World Root Motion Follow-Camera
+    bool followCharacterRoot = true;       // Track character's live world root XZ position (no-op at origin when InPlace)
+    bool followCharacterHeading = false;   // Optional third-person heading follow (orbits smoothly with root yaw)
+    float followDampingTauSec = 0.24f;     // Exponential smoothing tau in seconds [0.0..1.0] (0 = rigid lock)
 };
 
 inline const char* characterCameraPresetName(CharacterCameraPreset preset)
@@ -130,10 +134,14 @@ inline float wrapAngleDeg180(float deg)
 // Evaluate a character look-dev camera JSON with photographic dolly-zoom framing lock:
 // changing focalLengthMm (e.g. 35mm -> 85mm -> 135mm) automatically scales camera distance
 // so the subject retains consistent framing height while gaining genuine telephoto compression.
+// Optional M5.4A rootWorldOffset & rootHeadingYawDeg translate/orbit the camera anchor cleanly
+// with live World Root Motion when followCharacterRoot / followCharacterHeading are enabled.
 inline nlohmann::json evaluateCharacterCameraPreset(
     const CharacterCameraControls& controls,
     float highHeelLiftY,
-    bool isMetricFullBody)
+    bool isMetricFullBody,
+    const std::array<double, 3>& rootWorldOffset = {0.0, 0.0, 0.0},
+    double rootHeadingYawDeg = 0.0)
 {
     constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
     const double liftY = std::isfinite(highHeelLiftY) ? std::clamp<double>(highHeelLiftY, 0.0, 0.35) : 0.0;
@@ -238,12 +246,21 @@ inline nlohmann::json evaluateCharacterCameraPreset(
         baseDistance * dollyScale * std::clamp<double>(controls.distanceScale, 0.45, 2.20),
         0.18,
         24.0);
-    const double azRad = (baseAzimuthDeg + static_cast<double>(controls.orbitAzimuthOffsetDeg)) * kDegToRad;
+    const double headingYawOffset = (controls.followCharacterHeading && std::isfinite(rootHeadingYawDeg))
+        ? rootHeadingYawDeg
+        : 0.0;
+    const double azRad = (baseAzimuthDeg + static_cast<double>(controls.orbitAzimuthOffsetDeg) + headingYawOffset) * kDegToRad;
     const double elRad = std::clamp(baseElevationDeg + static_cast<double>(controls.orbitElevationOffsetDeg), -45.0, 65.0) * kDegToRad;
 
     const double heightOffset = std::clamp<double>(controls.targetHeightOffsetM, -0.45, 0.45) *
         (isMetricFullBody ? 1.0 : 2.5);
     target[1] += heightOffset;
+
+    if (controls.followCharacterRoot) {
+        if (std::isfinite(rootWorldOffset[0])) { target[0] += rootWorldOffset[0]; }
+        if (std::isfinite(rootWorldOffset[1])) { target[1] += rootWorldOffset[1]; }
+        if (std::isfinite(rootWorldOffset[2])) { target[2] += rootWorldOffset[2]; }
+    }
 
     const double cosEl = std::cos(elRad);
     const double sinEl = std::sin(elRad);

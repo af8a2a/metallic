@@ -883,16 +883,27 @@ void strandMeshFragmentMain(StrandMeshVertex input, uint primId : SV_PrimitiveID
     uint curPxCount = curHeadWord >> 25u;
     if (depth24 < curMinDepth24) {
         meshAtomicMin(p.ppllHeads, headBase + 1u, depth24);
-    } else if (curPxCount >= 8u && curMinDepth24 != 0x00FFFFFFu) {
-        float frontZ = asfloat(curMinDepth24 << 8u);
-        if (depth > frontZ + 0.009) {
-            return;
-        }
-        if (curPxCount >= 12u && depth > frontZ + 0.0035) {
-            return;
-        }
-        if (curPxCount >= 18u && depth24 >= curMinDepth24) {
-            return;
+    } else if (curMinDepth24 != 0x00FFFFFFu) {
+        // Distant/full-body strands are sub-pixel (coverage ~0.04-0.15): preserve deeper overlapping
+        // fragments so ResolvePpll can close exact Beer-Lambert optical depth without background bleed,
+        // while keeping closeup strands (coverage >= 0.35) on the exact fast 8/12/18 reject budget.
+        float thinT = saturate((0.35 - coverage) * 4.0);
+        uint cLim0 = uint(lerp(8.0, 36.0, thinT));
+        if (curPxCount >= cLim0) {
+            float frontZ = asfloat(curMinDepth24 << 8u);
+            float zLim0 = lerp(0.009, 0.140, thinT);
+            if (depth > frontZ + zLim0) {
+                return;
+            }
+            uint cLim1 = uint(lerp(12.0, 56.0, thinT));
+            float zLim1 = lerp(0.0035, 0.045, thinT);
+            if (curPxCount >= cLim1 && depth > frontZ + zLim1) {
+                return;
+            }
+            uint cLim2 = uint(lerp(18.0, 72.0, thinT));
+            if (curPxCount >= cLim2 && depth24 >= curMinDepth24) {
+                return;
+            }
         }
     }
 
@@ -1017,6 +1028,8 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
     uint overflow = 0u;
     uint candidateCount = 0u;
     uint tailDepth24 = 0x00FFFFFFu;
+    float tailTransmittance = 1.0;
+    uint lastDropStrand = 0xFFFFFFFFu;
 
     uint curr = head;
     for (uint iter = 0u; iter < maxNodes && curr != kStrandPpllNull; ++iter) {
@@ -1025,13 +1038,27 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
         ++candidateCount;
 
         uint depth24 = node.w2 & 0x00FFFFFFu;
-        // Fast integer early-out BEFORE Joint-Union or sorting when layer buffer is full.
+        uint strandId = node.w3 & 0x00FFFFFFu;
+        // Fast integer early-out BEFORE Joint-Union or sorting when layer buffer is full,
+        // accumulating exact Beer-Lambert tail transmittance for distant sub-pixel strand crowds.
         if (retained == cap && depth24 >= tailDepth24) {
             ++overflow;
+            if (strandId != lastDropStrand) {
+                bool inKept = false;
+                [unroll] for (uint k = 0u; k < 8u; ++k) {
+                    if (k < cap && layerStrand[k] == strandId) {
+                        inKept = true;
+                    }
+                }
+                if (!inKept) {
+                    float dropCov = float(node.w0 >> 21u) * (1.0 / 2047.0);
+                    tailTransmittance *= (1.0 - dropCov);
+                    lastDropStrand = strandId;
+                }
+            }
             continue;
         }
 
-        uint strandId = node.w3 & 0x00FFFFFFu;
         uint cov11 = node.w0 >> 21u;
         uint packedU7H = (node.w1 >> 25u) | ((node.w2 >> 24u) << 8u) | ((node.w3 >> 24u) << 16u);
 
@@ -1076,7 +1103,8 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
             continue;
         }
 
-        if (retained == cap) {
+        bool evictingTail = (retained == cap);
+        if (evictingTail) {
             ++overflow;
         } else {
             ++retained;
@@ -1094,12 +1122,30 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
                 uint t3 = layerStrand[k]; layerStrand[k] = insStrand; insStrand = t3;
             }
         }
+        if (evictingTail && insStrand != 0xFFFFFFFFu && insStrand != lastDropStrand) {
+            float evictCov = float(insW0 >> 21u) * (1.0 / 2047.0);
+            tailTransmittance *= (1.0 - evictCov);
+            lastDropStrand = insStrand;
+        }
         if (retained == cap) {
             tailDepth24 = meshSelectTailDepth24(layerDepth24, cap);
         }
     }
     if (curr != kStrandPpllNull) {
         ++overflow;
+    }
+
+    // Fold exact Beer-Lambert optical closure of overflowed deeper strands into the deepest kept layer.
+    // Leaves closeup/flyaway pixels (overflow == 0) bit-for-bit untouched while eliminating distant grey bleed.
+    if (retained == cap && cap > 0u && tailTransmittance < 0.999) {
+        [unroll] for (uint k = 0u; k < 8u; ++k) {
+            if (k + 1u == cap) {
+                float tailCov = float(layerW0[k] >> 21u) * (1.0 / 2047.0);
+                float closedCov = saturate(1.0 - (1.0 - tailCov) * tailTransmittance);
+                uint closedCov11 = min(uint(round(closedCov * 2047.0)), 2047u);
+                layerW0[k] = (layerW0[k] & 0x001FFFFFu) | (closedCov11 << 21u);
+            }
+        }
     }
 
     uint baseOut = pixelIdx * p.capacity;

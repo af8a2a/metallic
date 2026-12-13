@@ -182,6 +182,13 @@ void printUsage()
         "  --prebake-no-additive        Skip .additive.ozz delta archives during --prebake-ozz\n"
         "  --prebake-report <json>      Optional JSON report path for --prebake-ozz\n"
         "  --capture-m53-showcase <dir> Run M5.3 batch pre-bake, 4x 60Hz A/B gait-grounding audit & 8-shot RTX 5070 Ti showcase to <dir>\n"
+        "  --root-motion <mode>         Set M5.4A world Root Motion mode (inplace|free|runway|circle)\n"
+        "  --root-speed <scale>         Set M5.4A stride-extracted speed scale [0.25..2.0]\n"
+        "  --runway-length <meters>     Set M5.4A RunwayCatwalk total span along Z [1.5..8.0 m]\n"
+        "  --circle-radius <meters>     Set M5.4A CircularShowcase patrol radius [0.75..3.5 m]\n"
+        "  --follow-cam / --no-follow-cam Toggle M5.4A damped camera tracking of world root XZ\n"
+        "  --follow-heading / --no-follow-heading Toggle M5.4A third-person heading yaw camera follow\n"
+        "  --capture-m54-showcase <dir> Run M5.4A 4x 60Hz Root Motion / Walk+Run Foot-Lock audit & 8-shot RTX 5070 Ti showcase to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -6518,6 +6525,548 @@ int runM53FootLockAndGaitShowcaseCapture(
     return 0;
 }
 
+// ============================================================================
+// M5.4A World Root Motion, Walk/Run 100% World XZ Foot-Locking, Runway/Circle
+// Path Choreography & Damped Follow-Camera Verification Suite (RTX 5070 Ti)
+// ============================================================================
+int runM54RootMotionShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& explicitScenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLightingControls,
+    const std::string& outDirStr,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M54RootMotion] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!explicitScenePath.empty() && !setRenderSampleScenePath(sample, explicitScenePath, log)) {
+        spdlog::error("[M54RootMotion] Failed to override scene '{}': {}", explicitScenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M54RootMotion] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    const std::filesystem::path outDir = resolveProjectPath(outDirStr);
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    constexpr float kDt = 1.0f / 60.0f;
+    constexpr uint32_t kWarmFrames = 24u;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.posePreset = CharacterPosePreset::AnimationStateMachine;
+    initRig.animTargetState = CharacterAnimStateId::Walk;
+    initRig.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    initRig.ozzAnimationEnabled = true;
+    initRig.ozzTwoBoneIkEnabled = true;
+    initRig.ozzAimIkEnabled = true;
+    initRig.ozzFootLockEnabled = true;
+    initRig.ozzFootAnkleAlignEnabled = true;
+    initRig.rootMotionMode = CharacterRootMotionMode::InPlace;
+    initRig.facialAnimationEnabled = true;
+    initRig.rigLogicEnabled = true;
+    initRig.dynamicWrinklesEnabled = true;
+    initRig.eyeOpticsEnabled = true;
+    initRig.tearLineWetnessEnabled = true;
+    initRig.cheekBlushEnabled = true;
+    initRig.smpPhysicsEnabled = true;
+    initRig.softBodyEnabled = true;
+    initRig.fixedTimeSeconds = 0.0f;
+    initRig.clipPlaying = false;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M54RootMotion] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M54RootMotion] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M54RootMotion] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    StudioLightingControls effectiveLight = studioLightingControls;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::DualRimWarmCool;
+        effectiveLight.rigAzimuthOffsetDeg = 22.0f;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    // Warm 1 boot frame so CharacterRigSubsystem loads manifest, skeleton & ozz caches
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+        bootCamCtrl.focalLengthMm = 50.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        if (!bootView.setCameraProperties(bootCam) || !bootView.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M54RootMotion] Failed to configure boot RenderView");
+            return 1;
+        }
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootGraph = sample.graph;
+        if (auto* vb = bootGraph.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootGraph.findNode("Strands")) { st->properties["camera"] = bootCam; st->properties["rasterMode"] = "meshShader"; }
+        if (auto* as = bootGraph.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        applyDlssSrOverrides(bootGraph, dlssOverrides);
+        bootGraph.markDirty();
+        if (!preview.render(bootGraph, kWidth, kHeight, "FinalBlit.color", /*readback=*/false)) {
+            spdlog::error("[M54RootMotion] Boot render failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig() || !rig->isOzzAnimationActive()) {
+        spdlog::error("[M54RootMotion] CharacterRigSubsystem or ozz-animation backend unavailable.");
+        return 1;
+    }
+
+    // ========================================================================
+    // Phase 1: 4-Case 60Hz Quantitative World Root Motion & Foot-Lock Audit
+    // ========================================================================
+    const auto auditCases = rig->runM54RootMotionAudit();
+    nlohmann::json auditJson = nlohmann::json::array();
+    for (const auto& c : auditCases) {
+        const float slipReductionPct = (c.offTotalStanceSlipMm > 1e-3f)
+            ? (100.0f * (1.0f - c.onTotalStanceSlipMm / c.offTotalStanceSlipMm))
+            : 0.0f;
+        spdlog::info(
+            "[M54Audit] {:26s} | Dist={:5.2f}m vMean={:.2f}m/s vMax={:.2f}m/s | X=[{:+.2f},{:+.2f}] Z=[{:+.2f},{:+.2f}] | YawSpan={:5.0f}deg PathErr={:4.1f}mm | Slip: {:.0f}->{:.0f}mm ({:+.1f}%) MaxSlip:{:.2f}->{:.2f}m/s | ToePen={:.2f}mm Drop={:.1f}mm Lock={:.0f}% | SMP={:.1f}mm 3BA={:.1f}mm | {:.1f}us",
+            c.label, c.totalDistanceMeters, c.meanSpeedMps, c.maxSpeedMps,
+            c.minPosX, c.maxPosX, c.minPosZ, c.maxPosZ,
+            c.headingSpanDeg, c.pathRadialErrorMm,
+            c.offTotalStanceSlipMm, c.onTotalStanceSlipMm, slipReductionPct,
+            c.offMaxStanceSlipMps, c.onMaxStanceSlipMps,
+            c.onMaxToePenMm, c.onMaxPelvisDropMm, c.onMeanLockDutyPct,
+            c.maxSmpTrailMm, c.maxSoftBodyDispMm, c.onMeanEvalUs);
+        nlohmann::json framesArr = nlohmann::json::array();
+        // Subsample every 2nd frame (30Hz) for compact rich plotting JSON
+        for (size_t fi = 0u; fi < c.frames.size(); fi += 2u) {
+            const auto& fr = c.frames[fi];
+            framesArr.push_back({
+                {"t", fr.timeSec},
+                {"x", fr.posX},
+                {"z", fr.posZ},
+                {"yaw", fr.headingYawDeg},
+                {"spd", fr.speedMps},
+                {"offSlipMm", fr.offStanceSlipMm},
+                {"onSlipMm", fr.onStanceSlipMm},
+                {"offToePenMm", fr.offToePenMm},
+                {"onToePenMm", fr.onToePenMm},
+                {"lLock", fr.leftLockWeight},
+                {"rLock", fr.rightLockWeight},
+                {"dropMm", fr.pelvisDropMm},
+                {"smpMm", fr.smpTrailMm},
+                {"softMm", fr.softBodyDispMm},
+            });
+        }
+        auditJson.push_back({
+            {"label", c.label},
+            {"mode", characterRootMotionModeName(c.mode)},
+            {"frameCount", c.frameCount},
+            {"durationSec", c.durationSec},
+            {"totalDistanceMeters", c.totalDistanceMeters},
+            {"meanSpeedMps", c.meanSpeedMps},
+            {"maxSpeedMps", c.maxSpeedMps},
+            {"minPosX", c.minPosX},
+            {"maxPosX", c.maxPosX},
+            {"minPosZ", c.minPosZ},
+            {"maxPosZ", c.maxPosZ},
+            {"headingSpanDeg", c.headingSpanDeg},
+            {"pathRadialErrorMm", c.pathRadialErrorMm},
+            {"offTotalStanceSlipMm", c.offTotalStanceSlipMm},
+            {"onTotalStanceSlipMm", c.onTotalStanceSlipMm},
+            {"slipReductionPct", slipReductionPct},
+            {"offMaxStanceSlipMps", c.offMaxStanceSlipMps},
+            {"onMaxStanceSlipMps", c.onMaxStanceSlipMps},
+            {"offMaxToePenMm", c.offMaxToePenMm},
+            {"onMaxToePenMm", c.onMaxToePenMm},
+            {"onMaxAnklePenMm", c.onMaxAnklePenMm},
+            {"onMaxPelvisDropMm", c.onMaxPelvisDropMm},
+            {"onMeanLockDutyPct", c.onMeanLockDutyPct},
+            {"maxSmpTrailMm", c.maxSmpTrailMm},
+            {"maxSoftBodyDispMm", c.maxSoftBodyDispMm},
+            {"onMeanEvalUs", c.onMeanEvalUs},
+            {"frames", framesArr},
+        });
+    }
+
+    // ========================================================================
+    // Phase 2: 8-Shot RTX 5070 Ti Flagship Verification Suite
+    // ========================================================================
+    struct M54Shot {
+        const char* name;
+        const char* desc;
+        CharacterRootMotionMode mode;
+        CharacterAnimStateId initialState;
+        float simDurationSec;
+        float runwayLenM;
+        float circleRadM;
+        float turnHoldSec;
+        CharacterOzzPartialMask partialMask;
+        CharacterFacialPerformancePreset facialPerf;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        float orbitAzimuthDeg;
+        float orbitElevationDeg;
+        float distanceScale;
+        float targetHeightOffsetM;
+        bool followRoot;
+        bool followHeading;
+        float followTauSec;
+        bool dofEnabled;
+        float dofFstop;
+        float clipPlaybackSpeed;
+    };
+
+    const std::array<M54Shot, 8> shots = {{
+        {"01_Runway_Outbound_Walk_FollowCam",
+         "RunwayCatwalk Outbound (+Z) | Stride-Matched World Walk + 100% XZ Foot-Lock + Damped Follow-Cam",
+         CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk, 1.35f, 3.2f, 1.35f, 1.8f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 22.0f, 3.0f, 1.02f, 0.0f, true, false, 0.22f, false, 2.8f, 1.0f},
+        {"02_Runway_FrontMark_Pose_DoF",
+         "RunwayCatwalk Front Mark (Z=+1.6m) | Editorial Pose + Live World Eye-AF f/2.2 DoF + RaceMenu Gaze",
+         CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk, 2.75f, 3.2f, 1.35f, 1.8f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::UpperBodyBust, 85.0f, -10.0f, 3.0f, 1.12f, 0.06f, true, false, 0.20f, true, 2.2f, 1.0f},
+        {"03_Runway_PivotTurn180_Locked",
+         "RunwayCatwalk Front Pivot Turn 180 deg | Locked Stance Heel + Centrifugal SMP & Groom Swirl",
+         CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk, 4.45f, 3.2f, 1.35f, 1.8f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 16.0f, 3.5f, 1.00f, 0.0f, true, false, 0.22f, false, 2.8f, 1.0f},
+        {"04_Runway_ReturnWalk_BackDetail",
+         "RunwayCatwalk Return Walk (-Z, Yaw=180) | Zero Frustum/LOD Cull + Moving Groom DOM + SMP Trail",
+         CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk, 6.45f, 3.2f, 1.35f, 1.8f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 24.0f, 5.0f, 0.95f, 0.02f, true, false, 0.22f, false, 2.8f, 1.0f},
+        {"05_Circle_Patrol_QuarterOrbit_Side",
+         "CircularShowcase Walk (R=1.35m CCW) | Curved World Stride + 100% XZ Foot-Lock + Follow-Cam",
+         CharacterRootMotionMode::CircularShowcase, CharacterAnimStateId::Walk, 4.60f, 3.2f, 1.35f, 1.8f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 32.0f, 4.0f, 1.02f, 0.0f, true, true, 0.24f, false, 2.8f, 1.0f},
+        {"06_Circle_Patrol_Run_Inertia",
+         "CircularShowcase Run (R=1.35m CCW, 0.72x Cadence ~2.8m/s) | Airflow SMP Skirt & 3D Groom Trail",
+         CharacterRootMotionMode::CircularShowcase, CharacterAnimStateId::Run, 3.60f, 3.2f, 1.35f, 1.8f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 38.0f, 4.5f, 1.06f, 0.0f, true, true, 0.20f, false, 2.8f, 0.72f},
+        {"07_FixedStudioCam_WalkPast_FootLock",
+         "Fixed World Camera (No Follow) | Stride Past Lens at Z=+1.1m — Crisp Boot Lock & Ankle Alignment",
+         CharacterRootMotionMode::FreeLocomotion, CharacterAnimStateId::Walk, 1.05f, 3.2f, 1.35f, 1.8f,
+         CharacterOzzPartialMask::Off, CharacterFacialPerformancePreset::Off,
+         CharacterCameraPreset::FullBodyFront, 50.0f, 26.0f, -2.5f, 0.72f, -0.44f, false, false, 0.0f, false, 2.8f, 1.0f},
+        {"08_Hero_Runway_WalkWave_FollowHeading",
+         "Full-Stack M5.4A Hero | Runway Walk + RightArmWave Partial + Facial Perf + Follow-Heading + f/2.8 Eye-AF",
+         CharacterRootMotionMode::RunwayCatwalk, CharacterAnimStateId::Walk, 1.55f, 3.2f, 1.35f, 1.8f,
+         CharacterOzzPartialMask::RightArmWave, CharacterFacialPerformancePreset::RunwayCoPerformance,
+         CharacterCameraPreset::LowAngleRunway, 50.0f, -14.0f, -3.5f, 1.06f, 0.04f, true, true, 0.22f, true, 2.8f, 1.0f},
+    }};
+
+    nlohmann::json shotsJson = nlohmann::json::array();
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        CharacterRigRuntimeControls rc = baseRigControls;
+        rc.enabled = true;
+        rc.posePreset = CharacterPosePreset::AnimationStateMachine;
+        rc.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        rc.animTargetState = shot.initialState;
+        rc.animApplyTurnRootYaw = true;
+        rc.animTimelineSyncExpressions = true;
+        rc.ozzAnimationEnabled = true;
+        rc.ozzPartialMask = shot.partialMask;
+        rc.ozzPartialClipName = "Ashe_Wave";
+        rc.ozzPartialWeight = (shot.partialMask != CharacterOzzPartialMask::Off) ? 1.0f : 0.0f;
+        rc.ozzPartialPlaybackSpeed = 1.0f;
+        rc.ozzPartialLoop = true;
+        rc.ozzAdditiveLayerEnabled = false;
+        rc.ozzTwoBoneIkEnabled = true;
+        rc.ozzLegIkSoften = 0.97f;
+        rc.ozzAimIkEnabled = true;
+        rc.ozzFootLockEnabled = true;
+        rc.ozzFootLockWeight = 1.0f;
+        rc.ozzFootAnkleAlignEnabled = true;
+        rc.ozzFootAnkleAlignStrength = 0.88f;
+        rc.ozzFootPelvisDropMaxM = 0.035f;
+        rc.rootMotionMode = shot.mode;
+        rc.rootMotionSpeedScale = 1.0f;
+        rc.rootMotionRunwayLengthM = shot.runwayLenM;
+        rc.rootMotionCircleRadiusM = shot.circleRadM;
+        rc.rootMotionCircleClockwise = false;
+        rc.rootMotionTurnHoldSec = shot.turnHoldSec;
+        rc.legIkEnabled = true;
+        rc.clipFloorContactIk = true;
+        rc.clipAdditiveBreathing = true;
+        rc.breathingEnabled = true;
+        rc.idleMicroMotionEnabled = false;
+        rc.clipPlaying = true;
+        rc.clipLoop = true;
+        rc.clipPlaybackSpeed = shot.clipPlaybackSpeed;
+        rc.facialAnimationEnabled = true;
+        rc.rigLogicEnabled = true;
+        rc.dynamicWrinklesEnabled = true;
+        rc.eyeOpticsEnabled = true;
+        rc.tearLineWetnessEnabled = true;
+        rc.cheekBlushEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+        rc.headGazeFollowEnabled = true;
+        rc.headGazeFollowWeight = 0.72f;
+        rc.headGazeSmoothingSec = 0.16f;
+        rc.facialPerformancePreset = shot.facialPerf;
+        rc.facialPerformanceSyncBodyTimeline = false;
+        rc.facialPerformanceSpeechEnabled = true;
+        rc.facialPerformanceHeadGazeAccents = true;
+        rc.facialPerformancePlaying = (shot.facialPerf != CharacterFacialPerformancePreset::Off);
+        rc.facialPerformanceIntensity = 1.0f;
+        rc.facialPerformanceSpeechIntensity = 0.85f;
+        rc.smpPhysicsEnabled = true;
+        rc.smpWindStrength = 0.20f; // Gentle ambient studio air + strong locomotion relative airflow!
+        rc.softBodyEnabled = true;
+        rc.fixedTimeSeconds = -1.0f;
+        rc.fixedStepDeltaSeconds = kDt;
+
+        rig->setControls(rc);
+        rig->resetAnimationHistory();
+        rig->resetRootMotionPose();
+        rig->resetFacialMorphWeights();
+        rig->resetRigLogicGuiControls();
+        rig->setRootMotionMode(shot.mode, /*resetOrigin=*/true);
+        (void)rig->requestAnimState(shot.initialState, 0.0f, true);
+        rig->setFacialPerformancePreset(shot.facialPerf, /*resetTime=*/true);
+        if (shot.facialPerf == CharacterFacialPerformancePreset::Off) {
+            rig->applyFacialExpressionPreset(CharacterFacialExpressionPreset::SoftSmile);
+        }
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = shot.camPreset;
+        camCtrl.focalLengthMm = shot.focalMm;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        camCtrl.orbitElevationOffsetDeg = shot.orbitElevationDeg;
+        camCtrl.distanceScale = shot.distanceScale;
+        camCtrl.targetHeightOffsetM = shot.targetHeightOffsetM;
+        camCtrl.followCharacterRoot = shot.followRoot;
+        camCtrl.followCharacterHeading = shot.followHeading;
+        camCtrl.followDampingTauSec = shot.followTauSec;
+
+        const uint32_t totalSimFrames = std::max(kWarmFrames, static_cast<uint32_t>(std::round(shot.simDurationSec / kDt)));
+        const uint32_t preStepFrames = totalSimFrames - kWarmFrames;
+
+        float3 smoothedCamRoot(0.0f, 0.0f, 0.0f);
+        float smoothedCamYaw = 0.0f;
+        bool camInit = false;
+
+        auto updateDampedCameraJson = [&](bool snap) -> nlohmann::json {
+            const float3 liveRoot = rig->liveRootWorldOffset();
+            const float liveYaw = rig->liveRootWorldHeadingYawDeg();
+            if (snap || !camInit || camCtrl.followDampingTauSec <= 1e-4f) {
+                smoothedCamRoot = liveRoot;
+                smoothedCamYaw = liveYaw;
+                camInit = true;
+            } else {
+                const float alpha = 1.0f - std::exp(-kDt / std::clamp(camCtrl.followDampingTauSec, 0.01f, 1.0f));
+                smoothedCamRoot = smoothedCamRoot + (liveRoot - smoothedCamRoot) * alpha;
+                const float err = wrapAngleDeg180(liveYaw - smoothedCamYaw);
+                smoothedCamYaw = wrapAngleDeg180(smoothedCamYaw + err * alpha);
+            }
+            const std::array<double, 3> rootOff{
+                static_cast<double>(smoothedCamRoot.x),
+                static_cast<double>(smoothedCamRoot.y),
+                static_cast<double>(smoothedCamRoot.z),
+            };
+            return evaluateCharacterCameraPreset(camCtrl, liftY, /*isMetricFullBody=*/true, rootOff, static_cast<double>(smoothedCamYaw));
+        };
+
+        // Fast-forward deterministic 60Hz CPU root motion, path choreography, Foot-Lock, SMP & SoftBody
+        for (uint32_t pf = 0u; pf < preStepFrames; ++pf) {
+            const nlohmann::json stepCam = updateDampedCameraJson(pf == 0u);
+            if (stepCam.contains("eye") && stepCam["eye"].is_array() && stepCam["eye"].size() == 3u) {
+                rig->setGazeCameraWorldPos(float3(
+                    stepCam["eye"][0].get<float>(),
+                    stepCam["eye"][1].get<float>(),
+                    stepCam["eye"][2].get<float>()));
+            }
+            rig->advanceDeterministicPose(kDt);
+        }
+
+        RenderView view;
+        if (!view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M54RootMotion] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        applyDlssSrOverrides(g, dlssOverrides);
+        if (auto* dof = g.findNode(kDepthOfFieldGraphNodeName)) {
+            dof->properties["enabled"] = shot.dofEnabled;
+            dof->properties["fStop"] = shot.dofFstop;
+            dof->properties["focalLengthMm"] = shot.focalMm;
+            dof->properties["maxBlurRadiusPx"] = 28.0f;
+            dof->properties["bokehHighlightBoost"] = 0.35f;
+        }
+
+        double lastGpuMs = 0.0;
+        float lastEyeAfDistM = 0.0f;
+        for (uint32_t f = 0u; f < kWarmFrames; ++f) {
+            const nlohmann::json cam = updateDampedCameraJson(f == 0u && preStepFrames == 0u);
+            const float3 camEye(
+                cam["eye"][0].get<float>(),
+                cam["eye"][1].get<float>(),
+                cam["eye"][2].get<float>());
+            const float3 camCenter(
+                cam["center"][0].get<float>(),
+                cam["center"][1].get<float>(),
+                cam["center"][2].get<float>());
+            rig->setGazeCameraWorldPos(camEye);
+
+            (void)view.setCameraProperties(cam);
+            if (f == 0u) {
+                view.cameraCut();
+            }
+            if (f == 0u) {
+                if (auto* vb = g.findNode("VBuffer")) { vb->properties["camera"] = cam; vb->properties["temporalJitter"] = true; }
+                if (auto* st = g.findNode("Strands")) { st->properties["camera"] = cam; st->properties["rasterMode"] = "meshShader"; st->properties["temporalJitter"] = true; }
+                if (auto* as = g.findNode("SceneAS")) { as->properties["camera"] = cam; }
+            }
+            if (shot.dofEnabled) {
+                if (auto* dof = g.findNode(kDepthOfFieldGraphNodeName)) {
+                    const float3 delta = camCenter - camEye;
+                    const float cDist = std::max(length(delta), 0.1f);
+                    const float3 fwd = delta * (1.0f / cDist);
+                    float focusM = cDist;
+                    CharacterEyeAutoFocusResult eyeAf{};
+                    if (rig->getLiveEyeAutoFocusWorldPos(&document, camEye, fwd, eyeAf)) {
+                        const float3 toEye = eyeAf.anchorWorldPos - camEye;
+                        const float viewZ = dot(toEye, fwd);
+                        if (std::isfinite(viewZ) && viewZ > 0.1f) {
+                            focusM = viewZ;
+                        }
+                    }
+                    lastEyeAfDistM = focusM;
+                    if (f == 0u) {
+                        dof->properties["focusDistanceM"] = focusM;
+                    } else {
+                        (void)g.setNodeRuntimeProperty(dof->id, "focusDistanceM", focusM);
+                    }
+                }
+            }
+            if (f == 0u) {
+                const int resetVal = static_cast<int>(idx + 1u);
+                if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = resetVal; }
+                if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = resetVal; }
+                if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = resetVal; }
+                g.markDirty();
+            }
+            const bool readback = (f == kWarmFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M54RootMotion] {} render failed: {}", shot.name, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                lastGpuMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        writeRgba8Ppm(outDir / (std::string(shot.name) + ".ppm"), preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+        shotsJson.push_back({
+            {"shot", shot.name},
+            {"desc", shot.desc},
+            {"mode", characterRootMotionModeName(shot.mode)},
+            {"simDurationSec", shot.simDurationSec},
+            {"rootPos", {st.rootWorldPosition.x, st.rootWorldPosition.y, st.rootWorldPosition.z}},
+            {"rootYawDeg", st.rootWorldHeadingYawDeg},
+            {"rootSpeedMps", st.rootWorldSpeedMps},
+            {"rootTotalDistM", st.rootTotalDistanceMeters},
+            {"pathPhase", st.rootPathPhaseLabel},
+            {"leftLockW", st.ozzLeftFootLockWeight},
+            {"rightLockW", st.ozzRightFootLockWeight},
+            {"pelvisDropMm", st.ozzPelvisDropMeters * 1000.0f},
+            {"leftSlideMm", st.ozzLeftFootSlideMm},
+            {"rightSlideMm", st.ozzRightFootSlideMm},
+            {"minFootY", st.lastMinFootY},
+            {"minToeY", st.ozzMinToeY},
+            {"smpTrailMm", st.lastSmpHemTrailMm},
+            {"softBodyDispMm", st.lastSoftBodyDispMm},
+            {"eyeAfFocusM", lastEyeAfDistM},
+            {"animEvalUs", st.lastAnimEvalMicroseconds},
+            {"gpuMs", lastGpuMs},
+        });
+        spdlog::info(
+            "[M54RootMotion] {:38s} | Pos=({:+.2f},{:+.2f})m Yaw={:+5.0f}deg v={:.2f}m/s Dist={:.2f}m | Lock L:{:.0f}% R:{:.0f}% minToeY={:.4f} | SMP={:.1f}mm 3BA={:.1f}mm | {:.1f}us GPU={:.2f}ms",
+            shot.name,
+            st.rootWorldPosition.x, st.rootWorldPosition.z,
+            st.rootWorldHeadingYawDeg, st.rootWorldSpeedMps, st.rootTotalDistanceMeters,
+            st.ozzLeftFootLockWeight * 100.0f, st.ozzRightFootLockWeight * 100.0f,
+            st.ozzMinToeY, st.lastSmpHemTrailMm, st.lastSoftBodyDispMm,
+            st.lastAnimEvalMicroseconds, lastGpuMs);
+    }
+
+    const nlohmann::json fullReport = {
+        {"rootMotionAudit", auditJson},
+        {"shots", shotsJson},
+    };
+    std::ofstream repOut(outDir / "report.json", std::ios::trunc);
+    repOut << fullReport.dump(2) << "\n";
+    spdlog::info("[M54RootMotion] Completed 4x 60Hz Root Motion/Foot-Lock audits + 8 RTX 5070 Ti shots -> {}", outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -6555,6 +7104,7 @@ int main(int argc, char** argv)
     std::string captureM51OzzBenchOutDir;
     std::string captureM52ShowcaseOutDir;
     std::string captureM53ShowcaseOutDir;
+    std::string captureM54ShowcaseOutDir;
     bool prebakeOzzOnly = false;
     bool prebakeOzzForce = false;
     bool prebakeOzzIncludeAdditive = true;
@@ -6832,6 +7382,34 @@ int main(int argc, char** argv)
             prebakeOzzIncludeAdditive = false;
             continue;
         }
+        if (argument == "--follow-cam") {
+            if (!initialCameraOverride.has_value()) {
+                initialCameraOverride = metallic::render::CharacterCameraControls{};
+            }
+            initialCameraOverride->followCharacterRoot = true;
+            continue;
+        }
+        if (argument == "--no-follow-cam") {
+            if (!initialCameraOverride.has_value()) {
+                initialCameraOverride = metallic::render::CharacterCameraControls{};
+            }
+            initialCameraOverride->followCharacterRoot = false;
+            continue;
+        }
+        if (argument == "--follow-heading") {
+            if (!initialCameraOverride.has_value()) {
+                initialCameraOverride = metallic::render::CharacterCameraControls{};
+            }
+            initialCameraOverride->followCharacterHeading = true;
+            continue;
+        }
+        if (argument == "--no-follow-heading") {
+            if (!initialCameraOverride.has_value()) {
+                initialCameraOverride = metallic::render::CharacterCameraControls{};
+            }
+            initialCameraOverride->followCharacterHeading = false;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -6853,6 +7431,9 @@ int main(int argc, char** argv)
             argument == "--ozz-additive-clip" || argument == "--ozz-additive-weight" ||
             argument == "--ozz-leg-soften" || argument == "--capture-m53-showcase" ||
             argument == "--foot-lock-weight" || argument == "--prebake-report" ||
+            argument == "--root-motion" || argument == "--root-speed" ||
+            argument == "--runway-length" || argument == "--circle-radius" ||
+            argument == "--capture-m54-showcase" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -7184,6 +7765,47 @@ int main(int argc, char** argv)
             } else if (argument == "--prebake-report") {
                 prebakeOzzReportPath = value;
                 prebakeOzzOnly = true;
+            } else if (argument == "--capture-m54-showcase") {
+                captureM54ShowcaseOutDir = value;
+            } else if (argument == "--root-motion") {
+                metallic::render::CharacterRootMotionMode parsedRm = metallic::render::CharacterRootMotionMode::InPlace;
+                if (!metallic::render::parseCharacterRootMotionMode(value, parsedRm)) {
+                    spdlog::error("Unknown --root-motion '{}'; expected inplace|free|runway|circle", value);
+                    return 1;
+                }
+                rigControls.rootMotionMode = parsedRm;
+                if (parsedRm == metallic::render::CharacterRootMotionMode::RunwayCatwalk ||
+                    parsedRm == metallic::render::CharacterRootMotionMode::CircularShowcase) {
+                    rigControls.posePreset = metallic::render::CharacterPosePreset::AnimationStateMachine;
+                    rigControls.animTimelinePreset = metallic::render::CharacterAnimTimelinePreset::Off;
+                    rigControls.animTargetState = metallic::render::CharacterAnimStateId::Walk;
+                    rigControls.clipPlaying = true;
+                }
+                explicitRigCliOverride = true;
+            } else if (argument == "--root-speed") {
+                try {
+                    rigControls.rootMotionSpeedScale = std::clamp(std::stof(value), 0.25f, 2.0f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --root-speed value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--runway-length") {
+                try {
+                    rigControls.rootMotionRunwayLengthM = std::clamp(std::stof(value), 1.5f, 8.0f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --runway-length value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--circle-radius") {
+                try {
+                    rigControls.rootMotionCircleRadiusM = std::clamp(std::stof(value), 0.75f, 3.5f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --circle-radius value '{}'", value);
+                    return 1;
+                }
             } else if (argument == "--anim-speed") {
                 try {
                     rigControls.clipPlaybackSpeed = std::clamp(std::stof(value), 0.10f, 2.50f);
@@ -7412,6 +8034,18 @@ int main(int argc, char** argv)
             prebakeOzzIncludeAdditive,
             prebakeOzzForce,
             prebakeOzzReportPath);
+    }
+    if (!captureM54ShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M5.4A World Root Motion, Walk/Run 100% XZ Foot-Locking & Path Choreography showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM54ShowcaseOutDir);
+        return runM54RootMotionShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM54ShowcaseOutDir,
+            dlssOverrides);
     }
     if (!captureM53ShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M5.3 pre-bake, 4x 60Hz A/B gait-grounding audit & 8-shot showcase: sample='{}' out='{}'",

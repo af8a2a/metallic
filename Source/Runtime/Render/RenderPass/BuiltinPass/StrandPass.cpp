@@ -14,6 +14,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenTraceHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/SceneLightResources.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/StrandAsset.h"
@@ -1277,6 +1278,14 @@ public:
                     }
                     boundsMin_ = groomSnapshot->boundsMin;
                     boundsMax_ = groomSnapshot->boundsMax;
+                    const scene::Scene* activeScene =
+                        context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
+                    if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+                        rigSub != nullptr && rigSub->hasActiveRigForScene(activeScene)) {
+                        const float3 rootShift = rigSub->liveRootWorldOffset();
+                        boundsMin_ += rootShift;
+                        boundsMax_ += rootShift;
+                    }
                     maxRadius_ = groomSnapshot->maxRadius;
                     effectiveLodBias = groomSnapshot->effectiveLodBias;
                 }

@@ -886,6 +886,22 @@ void CharacterRigSubsystem::clearRigData()
     smLastSegIdx_ = 0u;
     lastMaxBoneStepDeg_ = 0.0f;
     lastMinFootY_ = 0.0f;
+    rootMotionInitialized_ = false;
+    rootMotionResetPending_ = true;
+    lastRootMotionMode_ = CharacterRootMotionMode::InPlace;
+    rootWorldPos_ = float3(0.0f, 0.0f, 0.0f);
+    rootWorldVel_ = float3(0.0f, 0.0f, 0.0f);
+    rootWorldYawDeg_ = 0.0f;
+    rootSmoothedSpeedMps_ = 0.0f;
+    rootTotalDistanceMeters_ = 0.0f;
+    rootPrevFootLocalFwd_ = {0.0f, 0.0f};
+    rootPrevFootLocalValid_ = false;
+    runwayPhase_ = RunwayPathPhase::OutboundWalk;
+    runwayPhaseElapsedSec_ = 0.0f;
+    runwayLapCount_ = 0u;
+    rootPathPhaseLabel_.clear();
+    lastSmpHemTrailMeters_ = 0.0f;
+    lastSoftBodyMaxDispMeters_ = 0.0f;
     facialPerfTimeSec_ = 0.0f;
     facialPerfLastActive_ = false;
     facialPerfLastCueLabel_.clear();
@@ -989,6 +1005,9 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
     }
     if (controls_.posePreset == CharacterPosePreset::AnimationStateMachine &&
         (controls_.clipPlaying || smBlendActive_)) {
+        return true;
+    }
+    if (controls_.rootMotionMode != CharacterRootMotionMode::InPlace && controls_.clipPlaying) {
         return true;
     }
     if (crossFadeActive_) {
@@ -1780,7 +1799,8 @@ Result<> CharacterRigSubsystem::requestAnimState(
     }
 
     // Set up seamless C2 quintic live dual-clip blend OR inertial-safe snapshot blend on interruption
-    if (resolvedBlend > 1e-4f && poseEvaluated_ && lastEvaluatedLocalMats_.size() == bones_.size() && !bones_.empty()) {
+    if (resolvedBlend > 1e-4f && poseEvaluated_ &&
+        (lastEvalUsedOzz_ || lastEvaluatedLocalMats_.size() == bones_.size()) && !bones_.empty()) {
         const bool canLiveDualBlend = wasInStateMachine && !wasInTimeline &&
             !smBlendActive_ && smCurrent_.bound != nullptr && smCurrent_.bound->clip;
         if (canLiveDualBlend) {
@@ -1947,8 +1967,93 @@ void CharacterRigSubsystem::resetAnimStateMachineHeading()
     smHeadingYawDeg_ = 0.0f;
     smCurrent_.turnYawStartDeg = 0.0f;
     smCurrent_.turnYawDeltaDeg = 0.0f;
+    rootWorldYawDeg_ = 0.0f;
     ++smStateSerial_;
     poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::resetRootMotionPose()
+{
+    rootMotionInitialized_ = false;
+    rootMotionResetPending_ = true;
+    rootWorldPos_ = float3(0.0f, 0.0f, 0.0f);
+    rootWorldVel_ = float3(0.0f, 0.0f, 0.0f);
+    rootWorldYawDeg_ = 0.0f;
+    smHeadingYawDeg_ = 0.0f;
+    smCurrent_.turnYawStartDeg = 0.0f;
+    smCurrent_.turnYawDeltaDeg = 0.0f;
+    rootSmoothedSpeedMps_ = 0.0f;
+    rootTotalDistanceMeters_ = 0.0f;
+    rootPrevFootLocalFwd_ = {0.0f, 0.0f};
+    rootPrevFootLocalValid_ = false;
+    runwayPhase_ = RunwayPathPhase::OutboundWalk;
+    runwayPhaseElapsedSec_ = 0.0f;
+    runwayLapCount_ = 0u;
+    rootPathPhaseLabel_.clear();
+    footLockResetPending_ = true;
+    smpResetPending_ = true;
+    softBodyResetPending_ = true;
+    resetHistoryNextFrame_ = true;
+    ++smStateSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::setRootMotionMode(CharacterRootMotionMode mode, bool resetOrigin)
+{
+    const bool modeChanged = (controls_.rootMotionMode != mode);
+    controls_.rootMotionMode = mode;
+    if (mode == CharacterRootMotionMode::InPlace) {
+        if (modeChanged || resetOrigin) {
+            resetRootMotionPose();
+        }
+        return;
+    }
+    if (resetOrigin) {
+        resetRootMotionPose();
+    } else {
+        rootPrevFootLocalValid_ = false;
+        footLockResetPending_ = true;
+    }
+    if (mode == CharacterRootMotionMode::RunwayCatwalk ||
+        mode == CharacterRootMotionMode::CircularShowcase) {
+        controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+        controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        controls_.clipPlaying = true;
+        controls_.animApplyTurnRootYaw = true;
+        initDefaultStateMachineBindings();
+        if (mode == CharacterRootMotionMode::RunwayCatwalk) {
+            runwayPhase_ = RunwayPathPhase::OutboundWalk;
+            runwayPhaseElapsedSec_ = 0.0f;
+            if (smCurrent_.state != CharacterAnimStateId::Walk &&
+                smCurrent_.state != CharacterAnimStateId::Run) {
+                (void)requestAnimState(CharacterAnimStateId::Walk, 0.28f, true);
+            }
+        } else {
+            if (smCurrent_.state != CharacterAnimStateId::Walk &&
+                smCurrent_.state != CharacterAnimStateId::Run) {
+                (void)requestAnimState(CharacterAnimStateId::Walk, 0.28f, true);
+            }
+        }
+    }
+    lastRootMotionMode_ = mode;
+    ++smStateSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::advanceDeterministicPose(float dtSeconds)
+{
+    if (!rigLoaded_ || bones_.empty()) {
+        return;
+    }
+    bool geomChanged = false;
+    evaluatePose(std::max(dtSeconds, 0.0f), geomChanged);
+    if (geomChanged) {
+        ++poseVersion_;
+        geometryChangedThisFrame_ = true;
+    }
+    bonePaletteUploadedThisFrame_ = false;
+    morphWeightsUploadedThisFrame_ = false;
+    dynamicWrinklesUploadedThisFrame_ = false;
 }
 
 void CharacterRigSubsystem::rebuildFacialPerformanceIfNeeded()
@@ -2634,6 +2739,16 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.ozzLeftFootSlideMm = footLock_[0].lastSlideMm;
     st.ozzRightFootSlideMm = footLock_[1].lastSlideMm;
     st.ozzMinToeY = ozzLastMinToeY_;
+    st.rootMotionActive = (controls_.rootMotionMode != CharacterRootMotionMode::InPlace);
+    st.rootMotionMode = controls_.rootMotionMode;
+    st.rootWorldPosition = rootWorldPos_;
+    st.rootWorldVelocity = rootWorldVel_;
+    st.rootWorldSpeedMps = length(float3(rootWorldVel_.x, 0.0f, rootWorldVel_.z));
+    st.rootWorldHeadingYawDeg = rootWorldYawDeg_;
+    st.rootTotalDistanceMeters = rootTotalDistanceMeters_;
+    st.rootPathPhaseLabel = rootPathPhaseLabel_;
+    st.lastSmpHemTrailMm = lastSmpHemTrailMeters_ * 1000.0f;
+    st.lastSoftBodyDispMm = lastSoftBodyMaxDispMeters_ * 1000.0f;
     return st;
 }
 
@@ -3098,6 +3213,322 @@ std::vector<CharacterRigSubsystem::GaitGroundingCaseMetrics> CharacterRigSubsyst
     smoothedPelvisDropM_ = 0.0f;
     poseDirty_ = true;
     resetHistoryNextFrame_ = true;
+    return results;
+}
+
+std::vector<CharacterRigSubsystem::RootMotionAuditCaseMetrics> CharacterRigSubsystem::runM54RootMotionAudit()
+{
+    std::vector<RootMotionAuditCaseMetrics> results;
+    if (!rigLoaded_ || !ozzRuntime_.isReady() ||
+        bLThigh_ < 0 || bLCalf_ < 0 || bLFoot_ < 0 ||
+        bRThigh_ < 0 || bRCalf_ < 0 || bRFoot_ < 0) {
+        return results;
+    }
+
+    // Save full live rig controls & state so audit leaves runtime completely intact
+    const CharacterRigRuntimeControls savedControls = controls_;
+    const float savedAnimTime = animTimeSeconds_;
+    const float savedClipTime = clipTimeSeconds_;
+    const float savedSmTimelineTime = smTimelineTimeSec_;
+    const uint32_t savedSmLoopCount = smTimelineLoopCount_;
+    const float savedSmHeading = smHeadingYawDeg_;
+    const StateMachineSlot savedSmCurrent = smCurrent_;
+    const StateMachineSlot savedSmOutgoing = smOutgoing_;
+    const bool savedSmHasOutgoing = smHasOutgoing_;
+    const bool savedSmBlendActive = smBlendActive_;
+    const float savedSmBlendElapsed = smBlendElapsedSec_;
+    const float savedSmBlendDur = smBlendDurationSec_;
+    const float3 savedRootPos = rootWorldPos_;
+    const float3 savedRootVel = rootWorldVel_;
+    const float savedRootYaw = rootWorldYawDeg_;
+    const float savedRootSpeed = rootSmoothedSpeedMps_;
+    const float savedRootDist = rootTotalDistanceMeters_;
+    const RunwayPathPhase savedRunwayPhase = runwayPhase_;
+    const float savedRunwayElapsed = runwayPhaseElapsedSec_;
+    const uint32_t savedRunwayLaps = runwayLapCount_;
+    const std::string savedPathLabel = rootPathPhaseLabel_;
+
+    const float restLFootY = matrixTranslation(bones_[bLFoot_].restWorld).y;
+    const float restRFootY = matrixTranslation(bones_[bRFoot_].restWorld).y;
+    const float restLToeY = (bLToe_ >= 0) ? matrixTranslation(bones_[bLToe_].restWorld).y : 0.005f;
+    const float restRToeY = (bRToe_ >= 0) ? matrixTranslation(bones_[bRToe_].restWorld).y : 0.005f;
+    const std::array<int32_t, 2> footIds = {bLFoot_, bRFoot_};
+    const std::array<int32_t, 2> toeIds  = {bLToe_,  bRToe_};
+    const std::array<float, 2> restFY    = {restLFootY, restRFootY};
+    const std::array<float, 2> restTY    = {restLToeY,  restRToeY};
+
+    constexpr float kDt = 1.0f / 60.0f;
+
+    struct AuditSpec {
+        const char* label;
+        CharacterRootMotionMode mode;
+        CharacterAnimStateId initialState;
+        float durationSec;
+        bool compareOffVsOn;
+        float runwayLenM;
+        float circleRadM;
+        float holdSec;
+    };
+    const std::array<AuditSpec, 4> specs = {{
+        {"Walk_World_FootLock_AB",   CharacterRootMotionMode::FreeLocomotion,   CharacterAnimStateId::Walk, 4.0f,  true,  3.2f, 1.35f, 1.6f},
+        {"Run_World_FootLock_AB",    CharacterRootMotionMode::FreeLocomotion,   CharacterAnimStateId::Run,  3.5f,  true,  3.2f, 1.35f, 1.6f},
+        {"RunwayCatwalk_OutAndBack", CharacterRootMotionMode::RunwayCatwalk,    CharacterAnimStateId::Walk, 16.0f, false, 3.2f, 1.35f, 1.6f},
+        {"CircularShowcase_Orbit",   CharacterRootMotionMode::CircularShowcase, CharacterAnimStateId::Walk, 14.0f, false, 3.2f, 1.35f, 1.6f},
+    }};
+
+    auto makeBaseControls = [&](const AuditSpec& sp, bool footLockOn) {
+        CharacterRigRuntimeControls c{};
+        c.enabled = true;
+        c.posePreset = CharacterPosePreset::AnimationStateMachine;
+        c.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        c.animTargetState = sp.initialState;
+        c.animApplyTurnRootYaw = true;
+        c.animTimelineSyncExpressions = false;
+        c.clipPlaying = true;
+        c.clipLoop = true;
+        c.clipPlaybackSpeed = 1.0f;
+        c.clipFloorContactIk = true;
+        c.clipAdditiveBreathing = true;
+        c.breathingEnabled = true;
+        c.legIkEnabled = true;
+        c.ozzAnimationEnabled = true;
+        c.ozzTwoBoneIkEnabled = true;
+        c.ozzLegIkSoften = 0.97f;
+        c.ozzAimIkEnabled = false;
+        c.ozzFootLockEnabled = footLockOn;
+        c.ozzFootLockWeight = footLockOn ? 1.0f : 0.0f;
+        c.ozzFootAnkleAlignEnabled = footLockOn;
+        c.ozzFootAnkleAlignStrength = footLockOn ? 0.88f : 0.0f;
+        c.ozzFootPelvisDropMaxM = 0.035f;
+        c.rootMotionMode = sp.mode;
+        c.rootMotionSpeedScale = 1.0f;
+        c.rootMotionRunwayLengthM = sp.runwayLenM;
+        c.rootMotionCircleRadiusM = sp.circleRadM;
+        c.rootMotionCircleClockwise = false;
+        c.rootMotionTurnHoldSec = sp.holdSec;
+        c.smpPhysicsEnabled = true;
+        c.smpWindStrength = 0.0f; // Pure locomotion airflow test!
+        c.softBodyEnabled = true;
+        c.facialAnimationEnabled = false;
+        c.fixedTimeSeconds = -1.0f;
+        c.fixedStepDeltaSeconds = kDt;
+        return c;
+    };
+
+    struct PassStats {
+        float totalDistanceM = 0.0f;
+        float speedSum = 0.0f;
+        float maxSpeedMps = 0.0f;
+        float minX = 1e6f, maxX = -1e6f;
+        float minZ = 1e6f, maxZ = -1e6f;
+        float headingAccumDeg = 0.0f;
+        float radialErrSumMm = 0.0f;
+        uint32_t radialErrCount = 0u;
+        float totalStanceSlipMm = 0.0f;
+        float maxStanceSlipMps = 0.0f;
+        float maxAnklePenMm = 0.0f;
+        float maxToePenMm = 0.0f;
+        float maxPelvisDropMm = 0.0f;
+        double lockDutySum = 0.0;
+        float maxSmpTrailMm = 0.0f;
+        float maxSoftBodyDispMm = 0.0f;
+        double evalUsSum = 0.0;
+        std::vector<float> posX, posZ, yawDeg, spdMps, slipMm, toePenMm, lLockW, rLockW, dropMm, smpMm, softMm;
+    };
+
+    auto runPass = [&](const AuditSpec& sp, bool footLockOn, uint32_t frames) -> PassStats {
+        PassStats ps{};
+        ps.posX.resize(frames, 0.0f);
+        ps.posZ.resize(frames, 0.0f);
+        ps.yawDeg.resize(frames, 0.0f);
+        ps.spdMps.resize(frames, 0.0f);
+        ps.slipMm.resize(frames, 0.0f);
+        ps.toePenMm.resize(frames, 0.0f);
+        ps.lLockW.resize(frames, 0.0f);
+        ps.rLockW.resize(frames, 0.0f);
+        ps.dropMm.resize(frames, 0.0f);
+        ps.smpMm.resize(frames, 0.0f);
+        ps.softMm.resize(frames, 0.0f);
+
+        controls_ = makeBaseControls(sp, footLockOn);
+        resetAnimationHistory();
+        resetRootMotionPose();
+        smCurrent_ = {};
+        smOutgoing_ = {};
+        smHasOutgoing_ = false;
+        smBlendActive_ = false;
+        (void)requestAnimState(sp.initialState, 0.0f, true);
+        if (sp.mode == CharacterRootMotionMode::RunwayCatwalk) {
+            runwayPhase_ = RunwayPathPhase::OutboundWalk;
+            runwayPhaseElapsedSec_ = 0.0f;
+        }
+
+        std::array<float3, 2> prevFootW{};
+        bool hasPrevFoot = false;
+        float prevYawDeg = 0.0f;
+
+        for (uint32_t f = 0u; f < frames; ++f) {
+            bool geomChanged = false;
+            evaluatePose(kDt, geomChanged);
+            resetHistoryNextFrame_ = false;
+
+            const float spd = std::hypot(rootWorldVel_.x, rootWorldVel_.z);
+            ps.posX[f] = rootWorldPos_.x;
+            ps.posZ[f] = rootWorldPos_.z;
+            ps.yawDeg[f] = rootWorldYawDeg_;
+            ps.spdMps[f] = spd;
+            ps.minX = std::min(ps.minX, rootWorldPos_.x);
+            ps.maxX = std::max(ps.maxX, rootWorldPos_.x);
+            ps.minZ = std::min(ps.minZ, rootWorldPos_.z);
+            ps.maxZ = std::max(ps.maxZ, rootWorldPos_.z);
+            ps.speedSum += spd;
+            ps.maxSpeedMps = std::max(ps.maxSpeedMps, spd);
+            if (f > 0u) {
+                float dy = std::fmod(rootWorldYawDeg_ - prevYawDeg + 540.0f, 360.0f) - 180.0f;
+                ps.headingAccumDeg += std::abs(dy);
+            }
+            prevYawDeg = rootWorldYawDeg_;
+
+            const float tSec = static_cast<float>(f) * kDt;
+            if (sp.mode == CharacterRootMotionMode::RunwayCatwalk) {
+                ps.radialErrSumMm += std::abs(rootWorldPos_.x) * 1000.0f;
+                ++ps.radialErrCount;
+            } else if (sp.mode == CharacterRootMotionMode::CircularShowcase && tSec >= 2.5f) {
+                const float r = std::hypot(rootWorldPos_.x, rootWorldPos_.z);
+                ps.radialErrSumMm += std::abs(r - sp.circleRadM) * 1000.0f;
+                ++ps.radialErrCount;
+            }
+
+            float frameSlipMm = 0.0f;
+            float frameToePenMm = 0.0f;
+            for (size_t s = 0u; s < 2u; ++s) {
+                const float3 fp = matrixTranslation(currentWorldMats_[footIds[s]]);
+                const float3 tp = (toeIds[s] >= 0) ? matrixTranslation(currentWorldMats_[toeIds[s]]) : fp;
+                const float aPen = std::max(0.0f, restFY[s] - fp.y) * 1000.0f;
+                const float tPen = std::max(0.0f, restTY[s] - tp.y) * 1000.0f;
+                ps.maxAnklePenMm = std::max(ps.maxAnklePenMm, aPen);
+                ps.maxToePenMm = std::max(ps.maxToePenMm, tPen);
+                frameToePenMm = std::max(frameToePenMm, tPen);
+
+                const float soleClear = std::min(fp.y - restFY[s], tp.y - restTY[s]);
+                if (hasPrevFoot && soleClear <= 0.025f) {
+                    const float slipM = std::hypot(fp.x - prevFootW[s].x, fp.z - prevFootW[s].z);
+                    const float slipMm = slipM * 1000.0f;
+                    const float slipMps = slipM / kDt;
+                    frameSlipMm = std::max(frameSlipMm, slipMm);
+                    ps.totalStanceSlipMm += slipMm;
+                    ps.maxStanceSlipMps = std::max(ps.maxStanceSlipMps, slipMps);
+                }
+                prevFootW[s] = fp;
+            }
+            hasPrevFoot = true;
+
+            ps.slipMm[f] = frameSlipMm;
+            ps.toePenMm[f] = frameToePenMm;
+            ps.lLockW[f] = footLock_[0].lockWeight;
+            ps.rLockW[f] = footLock_[1].lockWeight;
+            ps.dropMm[f] = smoothedPelvisDropM_ * 1000.0f;
+            ps.smpMm[f] = lastSmpHemTrailMeters_ * 1000.0f;
+            ps.softMm[f] = lastSoftBodyMaxDispMeters_ * 1000.0f;
+            ps.maxPelvisDropMm = std::max(ps.maxPelvisDropMm, ps.dropMm[f]);
+            ps.maxSmpTrailMm = std::max(ps.maxSmpTrailMm, ps.smpMm[f]);
+            ps.maxSoftBodyDispMm = std::max(ps.maxSoftBodyDispMm, ps.softMm[f]);
+            if (footLock_[0].lockWeight > 0.35f || footLock_[1].lockWeight > 0.35f) {
+                ps.lockDutySum += 1.0;
+            }
+            ps.evalUsSum += static_cast<double>(lastAnimEvalUs_);
+        }
+        ps.totalDistanceM = rootTotalDistanceMeters_;
+        return ps;
+    };
+
+    for (const auto& sp : specs) {
+        const uint32_t frames = static_cast<uint32_t>(std::round(sp.durationSec / kDt));
+        PassStats offStats{};
+        if (sp.compareOffVsOn) {
+            offStats = runPass(sp, /*footLockOn=*/false, frames);
+        }
+        const PassStats onStats = runPass(sp, /*footLockOn=*/true, frames);
+
+        RootMotionAuditCaseMetrics m{};
+        m.label = sp.label;
+        m.mode = sp.mode;
+        m.frameCount = frames;
+        m.durationSec = sp.durationSec;
+        m.totalDistanceMeters = onStats.totalDistanceM;
+        m.meanSpeedMps = (frames > 0u) ? (onStats.speedSum / static_cast<float>(frames)) : 0.0f;
+        m.maxSpeedMps = onStats.maxSpeedMps;
+        m.minPosX = onStats.minX;
+        m.maxPosX = onStats.maxX;
+        m.minPosZ = onStats.minZ;
+        m.maxPosZ = onStats.maxZ;
+        m.headingSpanDeg = onStats.headingAccumDeg;
+        m.pathRadialErrorMm = (onStats.radialErrCount > 0u)
+            ? (onStats.radialErrSumMm / static_cast<float>(onStats.radialErrCount))
+            : 0.0f;
+        m.offTotalStanceSlipMm = sp.compareOffVsOn ? offStats.totalStanceSlipMm : 0.0f;
+        m.onTotalStanceSlipMm = onStats.totalStanceSlipMm;
+        m.offMaxStanceSlipMps = sp.compareOffVsOn ? offStats.maxStanceSlipMps : 0.0f;
+        m.onMaxStanceSlipMps = onStats.maxStanceSlipMps;
+        m.offMaxToePenMm = sp.compareOffVsOn ? offStats.maxToePenMm : 0.0f;
+        m.onMaxToePenMm = onStats.maxToePenMm;
+        m.onMaxAnklePenMm = onStats.maxAnklePenMm;
+        m.onMaxPelvisDropMm = onStats.maxPelvisDropMm;
+        m.onMeanLockDutyPct = (frames > 0u) ? static_cast<float>(100.0 * onStats.lockDutySum / static_cast<double>(frames)) : 0.0f;
+        m.maxSmpTrailMm = onStats.maxSmpTrailMm;
+        m.maxSoftBodyDispMm = onStats.maxSoftBodyDispMm;
+        m.onMeanEvalUs = (frames > 0u) ? static_cast<float>(onStats.evalUsSum / static_cast<double>(frames)) : 0.0f;
+
+        m.frames.resize(frames);
+        for (uint32_t f = 0u; f < frames; ++f) {
+            auto& fr = m.frames[f];
+            fr.timeSec = static_cast<float>(f) * kDt;
+            fr.posX = onStats.posX[f];
+            fr.posZ = onStats.posZ[f];
+            fr.headingYawDeg = onStats.yawDeg[f];
+            fr.speedMps = onStats.spdMps[f];
+            fr.offStanceSlipMm = sp.compareOffVsOn ? offStats.slipMm[f] : 0.0f;
+            fr.onStanceSlipMm = onStats.slipMm[f];
+            fr.offToePenMm = sp.compareOffVsOn ? offStats.toePenMm[f] : 0.0f;
+            fr.onToePenMm = onStats.toePenMm[f];
+            fr.leftLockWeight = onStats.lLockW[f];
+            fr.rightLockWeight = onStats.rLockW[f];
+            fr.pelvisDropMm = onStats.dropMm[f];
+            fr.smpTrailMm = onStats.smpMm[f];
+            fr.softBodyDispMm = onStats.softMm[f];
+        }
+        results.push_back(std::move(m));
+    }
+
+    // Restore full live state cleanly
+    controls_ = savedControls;
+    animTimeSeconds_ = savedAnimTime;
+    clipTimeSeconds_ = savedClipTime;
+    smTimelineTimeSec_ = savedSmTimelineTime;
+    smTimelineLoopCount_ = savedSmLoopCount;
+    smHeadingYawDeg_ = savedSmHeading;
+    smCurrent_ = savedSmCurrent;
+    smOutgoing_ = savedSmOutgoing;
+    smHasOutgoing_ = savedSmHasOutgoing;
+    smBlendActive_ = savedSmBlendActive;
+    smBlendElapsedSec_ = savedSmBlendElapsed;
+    smBlendDurationSec_ = savedSmBlendDur;
+    rootWorldPos_ = savedRootPos;
+    rootWorldVel_ = savedRootVel;
+    rootWorldYawDeg_ = savedRootYaw;
+    rootSmoothedSpeedMps_ = savedRootSpeed;
+    rootTotalDistanceMeters_ = savedRootDist;
+    runwayPhase_ = savedRunwayPhase;
+    runwayPhaseElapsedSec_ = savedRunwayElapsed;
+    runwayLapCount_ = savedRunwayLaps;
+    rootPathPhaseLabel_ = savedPathLabel;
+    footLockResetPending_ = true;
+    smpResetPending_ = true;
+    softBodyResetPending_ = true;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+    bool dummyChanged = false;
+    evaluatePose(0.0f, dummyChanged);
     return results;
 }
 
@@ -4851,7 +5282,9 @@ void CharacterRigSubsystem::stepSmpPhysics(float dtSeconds, float simTimeSeconds
         : (clampedDt > 1e-5f ? 1u : 0u);
     smpPrewarmRemaining_ = 0u;
 
-    const float3 baseWind = effectiveWindVector();
+    // M5.4A Couple world Root Motion translational airflow (-v_root) into SMP cloth aerodynamics
+    // so walking/running in still studio air naturally trails skirt hems & ribbons behind the character.
+    const float3 baseWind = effectiveWindVector() - float3(rootWorldVel_.x, 0.0f, rootWorldVel_.z) * 0.85f;
     const float windMag = length(baseWind);
     const float3 windDir = (windMag > 1e-4f) ? (baseWind * (1.0f / windMag)) : float3(1.0f, 0.0f, 0.0f);
     const float3 windPerp(-windDir.z, 0.0f, windDir.x);
@@ -5132,6 +5565,15 @@ void CharacterRigSubsystem::stepSmpPhysics(float dtSeconds, float simTimeSeconds
         }
     }
 
+    float maxHemTrail = 0.0f;
+    for (const auto& ch : smpChains_) {
+        if (ch.nodes.size() >= 2u) {
+            const auto& tip = ch.nodes.back();
+            const float3 d = tip.pos - tip.targetPos;
+            maxHemTrail = std::max(maxHemTrail, std::hypot(d.x, d.z));
+        }
+    }
+    lastSmpHemTrailMeters_ = maxHemTrail;
     smpSimTimeSeconds_ = tCursor;
 }
 
@@ -5428,6 +5870,11 @@ void CharacterRigSubsystem::stepSoftBodyPhysics(float dtSeconds, float breathPha
         }
     }
 
+    float maxSoftDisp = 0.0f;
+    for (const auto& node : softBodyNodes_) {
+        maxSoftDisp = std::max(maxSoftDisp, length(node.dispLocal));
+    }
+    lastSoftBodyMaxDispMeters_ = maxSoftDisp;
     softBodyResetPending_ = false;
 }
 
@@ -5475,9 +5922,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
     const bool facialPerfActive = facialPerfRequested && !facialPerfCues_.empty() && facialPerfTotalSec_ > 1e-4f;
     const bool facialPerfPlayingActive = facialPerfActive && controls_.facialPerformancePlaying;
+    const bool rootMotionActive = controls_.enabled &&
+        controls_.rootMotionMode != CharacterRootMotionMode::InPlace;
     const bool continuousTimeActive = controls_.breathingEnabled || walkActive || idleMicroActive ||
         clipPlayingActive || smPlayingActive || facialPerfPlayingActive || crossFadeActive_ ||
-        smpActive || softBodyActive || autoBlinkActive || eyeSaccadeActive;
+        smpActive || softBodyActive || autoBlinkActive || eyeSaccadeActive ||
+        (rootMotionActive && controls_.clipPlaying);
 
     const float clipSpeed = std::clamp(controls_.clipPlaybackSpeed, 0.05f, 3.0f);
     if (stateMachineActive) {
@@ -5562,11 +6012,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t ozzAimIk;
         uint8_t ozzFootLock;
         uint8_t ozzFootAnkleAlign;
+        uint8_t rootMotionMode;
+        uint8_t rootCircleCw;
         uint64_t clipSerial;
         uint64_t smSerial;
         uint64_t fpSerial;
         uint64_t rigLogicSerial;
         float procHeel;
+        float rootSpeedScaleKey;
+        float rootRunwayLenKey;
+        float rootCircleRadKey;
+        float rootPosXKey;
+        float rootPosZKey;
+        float rootYawKey;
         float ozzPartialWeightKey;
         float ozzPartialTimeKey;
         float ozzAdditiveWeightKey;
@@ -5673,11 +6131,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.ozzAimIkEnabled ? 1 : 0),
         uint8_t(controls_.ozzFootLockEnabled ? 1 : 0),
         uint8_t(controls_.ozzFootAnkleAlignEnabled ? 1 : 0),
+        static_cast<uint8_t>(controls_.rootMotionMode),
+        uint8_t(controls_.rootMotionCircleClockwise ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
         facialPerfActive ? facialPerfSerial_ : 0u,
         rigLogicActive ? rigLogicSerial_ : 0u,
         controls_.proceduralHeelHeightMeters,
+        std::round(controls_.rootMotionSpeedScale * 1000.0f),
+        std::round(controls_.rootMotionRunwayLengthM * 1000.0f),
+        std::round(controls_.rootMotionCircleRadiusM * 1000.0f),
+        std::round(rootWorldPos_.x * 1000.0f),
+        std::round(rootWorldPos_.z * 1000.0f),
+        std::round(rootWorldYawDeg_ * 100.0f),
         ozzPartialRequested ? std::round(controls_.ozzPartialWeight * 1000.0f) : 0.0f,
         ozzPartialRequested ? std::round(ozzPartialSampleTime * 10000.0f) : 0.0f,
         ozzAdditiveRequested ? std::round(controls_.ozzAdditiveWeight * 1000.0f) : 0.0f,
@@ -5724,7 +6190,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
         !clipPlayingActive && !smPlayingActive && !facialPerfPlayingActive &&
-        !crossFadeActive_ && !headGazeConverging_ &&
+        !crossFadeActive_ && !headGazeConverging_ && !rootMotionActive &&
         !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
             animTimeSeconds_ += dtSeconds;
@@ -6230,7 +6696,10 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         smLastBlendAlpha_ = 1.0f;
         smLastOutgoingLabel_.clear();
 
-        if (controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off && !smTimelineSegments_.empty()) {
+        const bool usePathChoreography = rootMotionActive &&
+            (controls_.rootMotionMode == CharacterRootMotionMode::RunwayCatwalk ||
+             controls_.rootMotionMode == CharacterRootMotionMode::CircularShowcase);
+        if (!usePathChoreography && controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off && !smTimelineSegments_.empty()) {
             // Deterministic timeline evaluation: supports both continuous 60Hz playback AND exact time scrubbing
             float accT = 0.0f;
             float baseYawDeg = 0.0f;
@@ -6321,9 +6790,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
             }
         } else {
-            // Manual Interactive Multi-State Machine
+            // Manual Interactive Multi-State Machine (also driven by M5.4A RunwayCatwalk & CircularShowcase)
             if (smCurrent_.bound == nullptr) {
-                (void)requestAnimState(controls_.animTargetState, 0.0f, true);
+                const CharacterAnimStateId bootState = usePathChoreography
+                    ? CharacterAnimStateId::Walk
+                    : controls_.animTargetState;
+                (void)requestAnimState(bootState, 0.0f, true);
             }
             if (smCurrent_.bound != nullptr && smCurrent_.bound->clip) {
                 const float inTime = (controls_.fixedTimeSeconds >= 0.0f)
@@ -6469,9 +6941,45 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         }
     }
 
-    // M4.5B Apply smooth Turn root heading yaw around world +Y onto NPC Root [Root]
-    if (stateMachineActive && bRoot_ >= 0 && std::abs(smAppliedRootYawDeg) > 1e-4f) {
-        applyBoneWorldDelta(bRoot_, float3(0.0f, 1.0f, 0.0f), smAppliedRootYawDeg * kDegToRad);
+    // M4.5B / M5.4A Apply smooth Turn / Path root heading yaw around world +Y onto NPC Root [Root]
+    auto wrapDeg180Local = [](float deg) -> float {
+        float w = std::fmod(deg + 180.0f, 360.0f);
+        if (w < 0.0f) { w += 360.0f; }
+        return w - 180.0f;
+    };
+    if (!rootMotionActive) {
+        if (lastRootMotionMode_ != CharacterRootMotionMode::InPlace || rootMotionResetPending_) {
+            rootWorldPos_ = float3(0.0f, 0.0f, 0.0f);
+            rootWorldVel_ = float3(0.0f, 0.0f, 0.0f);
+            rootSmoothedSpeedMps_ = 0.0f;
+            rootPrevFootLocalValid_ = false;
+            rootPathPhaseLabel_.clear();
+            rootMotionResetPending_ = false;
+            lastRootMotionMode_ = CharacterRootMotionMode::InPlace;
+        }
+        rootWorldYawDeg_ = stateMachineActive ? wrapDeg180Local(smAppliedRootYawDeg) : 0.0f;
+    } else {
+        if (lastRootMotionMode_ != controls_.rootMotionMode) {
+            rootPrevFootLocalValid_ = false;
+            footLockResetPending_ = true;
+            if (controls_.rootMotionMode == CharacterRootMotionMode::RunwayCatwalk) {
+                runwayPhase_ = RunwayPathPhase::OutboundWalk;
+                runwayPhaseElapsedSec_ = 0.0f;
+            }
+            lastRootMotionMode_ = controls_.rootMotionMode;
+        }
+        if (controls_.rootMotionMode == CharacterRootMotionMode::FreeLocomotion) {
+            rootWorldYawDeg_ = stateMachineActive ? wrapDeg180Local(smAppliedRootYawDeg) : rootWorldYawDeg_;
+        } else if (controls_.rootMotionMode == CharacterRootMotionMode::RunwayCatwalk &&
+                   (runwayPhase_ == RunwayPathPhase::FrontTurn180 || runwayPhase_ == RunwayPathPhase::BackTurn180)) {
+            rootWorldYawDeg_ = wrapDeg180Local(smAppliedRootYawDeg);
+        }
+    }
+    const float preRootStageYawDeg = rootMotionActive
+        ? rootWorldYawDeg_
+        : (stateMachineActive ? smAppliedRootYawDeg : 0.0f);
+    if (bRoot_ >= 0 && std::abs(preRootStageYawDeg) > 1e-4f) {
+        applyBoneWorldDelta(bRoot_, float3(0.0f, 1.0f, 0.0f), preRootStageYawDeg * kDegToRad);
     }
 
     // M4.5B Inertial-safe snapshot blend (used when entering State Machine from procedural pose or mid-blend interrupt)
@@ -6589,6 +7097,318 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
+    // Stage 3.8: M5.4A Stride-Matched World Root Motion Extraction & Path Choreography
+    // Extracts forward linear speed directly from the pre-IK, pre-translation grounded stance foot
+    // backward displacement (-dFootFwd / dt) along headingFwd, avoiding any feedback loop with
+    // Stage 4 world-space Foot-Locking while achieving zero-skating world Walk/Run locomotion.
+    // ------------------------------------------------------------------------
+    if (rootMotionActive && bRoot_ >= 0 && bLFoot_ >= 0 && bRFoot_ >= 0) {
+        const float dtRm = (dtSeconds > 1e-5f) ? std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 15.0f) : 0.0f;
+        const bool doRmReset = !rootMotionInitialized_ || rootMotionResetPending_ || resetHistoryNextFrame_;
+        if (doRmReset) {
+            rootMotionInitialized_ = true;
+            rootMotionResetPending_ = false;
+            rootPrevFootLocalValid_ = false;
+            rootWorldVel_ = float3(0.0f, 0.0f, 0.0f);
+        }
+
+        const float preYawRad = preRootStageYawDeg * kDegToRad;
+        const float3 preHeadingFwd(std::sin(preYawRad), 0.0f, std::cos(preYawRad));
+
+        const float3 rawFL = matrixTranslation(currentWorldMats_[bLFoot_]);
+        const float3 rawFR = matrixTranslation(currentWorldMats_[bRFoot_]);
+        const float3 rawTL = (bLToe_ >= 0 && static_cast<size_t>(bLToe_) < n) ? matrixTranslation(currentWorldMats_[bLToe_]) : rawFL;
+        const float3 rawTR = (bRToe_ >= 0 && static_cast<size_t>(bRToe_) < n) ? matrixTranslation(currentWorldMats_[bRToe_]) : rawFR;
+        const float restFYL = matrixTranslation(bones_[bLFoot_].restWorld).y + proceduralLift;
+        const float restFYR = matrixTranslation(bones_[bRFoot_].restWorld).y + proceduralLift;
+        const float restTYL = (bLToe_ >= 0 && static_cast<size_t>(bLToe_) < n)
+            ? (matrixTranslation(bones_[bLToe_].restWorld).y + proceduralLift)
+            : 0.005f;
+        const float restTYR = (bRToe_ >= 0 && static_cast<size_t>(bRToe_) < n)
+            ? (matrixTranslation(bones_[bRToe_].restWorld).y + proceduralLift)
+            : 0.005f;
+        const std::array<float, 2> rawSoleClear = {
+            std::min(rawFL.y - restFYL, rawTL.y - restTYL),
+            std::min(rawFR.y - restFYR, rawTR.y - restTYR),
+        };
+        const std::array<float, 2> footLocalFwd = {
+            dot(float3(rawFL.x, 0.0f, rawFL.z), preHeadingFwd),
+            dot(float3(rawFR.x, 0.0f, rawFR.z), preHeadingFwd),
+        };
+
+        // Determine locomotion blend authority [0..1] and physically calibrated speed prior
+        float locoWeight = 0.0f;
+        float locoPriorMps = 0.0f;
+        if (walkActive) {
+            locoWeight = 1.0f;
+            const float cad = std::clamp(controls_.walkCadenceHz, 0.35f, 1.40f);
+            const float stride = std::clamp(controls_.walkStrideScale, 0.40f, 1.40f);
+            locoPriorMps = (2.0f * 0.165f * stride / 0.55f) * cad;
+        } else if (stateMachineActive) {
+            auto stateLocoW = [](CharacterAnimStateId s) -> float {
+                return (s == CharacterAnimStateId::Walk || s == CharacterAnimStateId::Run) ? 1.0f : 0.0f;
+            };
+            auto statePriorV = [](CharacterAnimStateId s) -> float {
+                if (s == CharacterAnimStateId::Run)  { return 3.60f; }
+                if (s == CharacterAnimStateId::Walk) { return 1.15f; }
+                return 0.0f;
+            };
+            if (smLastBlendActive_) {
+                const float a = std::clamp(smLastBlendAlpha_, 0.0f, 1.0f);
+                locoWeight = (1.0f - a) * stateLocoW(smOutgoing_.state) + a * stateLocoW(smCurrent_.state);
+                locoPriorMps = ((1.0f - a) * statePriorV(smOutgoing_.state) + a * statePriorV(smCurrent_.state)) * clipSpeed;
+            } else {
+                locoWeight = stateLocoW(smCurrent_.state);
+                locoPriorMps = statePriorV(smCurrent_.state) * clipSpeed;
+            }
+        } else if (clipModeActive && activeClip_) {
+            const bool isRunClip = containsCaseInsensitive(activeClip_->name, "run") ||
+                containsCaseInsensitive(activeClip_->name, "jog") ||
+                containsCaseInsensitive(activeClip_->name, "sprint");
+            const bool isWalkClip = isRunClip || activeClip_->category == "Locomotion" ||
+                containsCaseInsensitive(activeClip_->name, "walk");
+            if (isWalkClip) {
+                locoWeight = 1.0f;
+                locoPriorMps = (isRunClip ? 3.60f : 1.15f) * clipSpeed;
+            }
+        }
+
+        // Extract instantaneous stance-foot backward speed strictly during true mid-stance floor contact
+        // so Walk (~0.95 m/s) and authored Run (~3.8-4.1 m/s at 1.0x) match their true stride without skating.
+        const bool isRunLoco = (stateMachineActive && smCurrent_.state == CharacterAnimStateId::Run) ||
+            (clipModeActive && activeClip_ &&
+             (containsCaseInsensitive(activeClip_->name, "run") ||
+              containsCaseInsensitive(activeClip_->name, "jog") ||
+              containsCaseInsensitive(activeClip_->name, "sprint")));
+        const float maxBiomechSpeed = (isRunLoco ? 4.80f : 1.85f) * clipSpeed;
+        float measuredSpeedMps = -1.0f;
+        if (rootPrevFootLocalValid_ && dtRm > 1e-5f && locoWeight > 0.05f && controls_.clipPlaying) {
+            constexpr float kMidStanceMaxClear = 0.024f;
+            float wSum = 0.0f;
+            float vSum = 0.0f;
+            for (size_t s = 0u; s < 2u; ++s) {
+                const float dFwd = footLocalFwd[s] - rootPrevFootLocalFwd_[s];
+                if (std::abs(dFwd) > 0.14f) {
+                    continue; // Guard clip wrap or seek jump
+                }
+                const float gw = 1.0f - smoothstep01(0.004f, kMidStanceMaxClear, rawSoleClear[s]);
+                if (gw > 0.15f && dFwd < -1e-5f) {
+                    const float vBack = std::clamp((-dFwd) / dtRm, 0.0f, maxBiomechSpeed);
+                    wSum += gw;
+                    vSum += gw * vBack;
+                }
+            }
+            if (wSum > 0.15f) {
+                measuredSpeedMps = vSum / wSum;
+            }
+        }
+        rootPrevFootLocalFwd_ = footLocalFwd;
+        rootPrevFootLocalValid_ = true;
+
+        const float speedScale = std::clamp(controls_.rootMotionSpeedScale, 0.25f, 2.0f);
+        if (!controls_.clipPlaying || dtRm <= 1e-5f) {
+            rootWorldVel_ = float3(0.0f, 0.0f, 0.0f);
+        } else {
+            if (locoWeight <= 1e-3f) {
+                const float alpha = 1.0f - std::exp(-dtRm / 0.055f);
+                rootSmoothedSpeedMps_ += (0.0f - rootSmoothedSpeedMps_) * alpha;
+                if (rootSmoothedSpeedMps_ < 0.01f) { rootSmoothedSpeedMps_ = 0.0f; }
+            } else {
+                if (doRmReset && rootSmoothedSpeedMps_ < 1e-3f) {
+                    rootSmoothedSpeedMps_ = locoPriorMps * locoWeight;
+                }
+                const float targetSpd = (measuredSpeedMps >= 0.0f)
+                    ? (measuredSpeedMps * locoWeight)
+                    : (rootSmoothedSpeedMps_ * 0.85f + (locoPriorMps * locoWeight) * 0.15f);
+                const float alpha = 1.0f - std::exp(-dtRm / 0.075f);
+                rootSmoothedSpeedMps_ += (targetSpd - rootSmoothedSpeedMps_) * alpha;
+            }
+
+            const float linearSpeed = std::clamp(rootSmoothedSpeedMps_ * speedScale, 0.0f, 6.0f);
+
+            // Path choreography steering & automated phase transitions
+            if (controls_.rootMotionMode == CharacterRootMotionMode::RunwayCatwalk && stateMachineActive) {
+                const float halfLen = 0.5f * std::clamp(controls_.rootMotionRunwayLengthM, 1.5f, 8.0f);
+                const float holdSec = std::clamp(controls_.rootMotionTurnHoldSec, 0.5f, 5.0f);
+                runwayPhaseElapsedSec_ += dtRm;
+
+                switch (runwayPhase_) {
+                case RunwayPathPhase::OutboundWalk: {
+                    rootPathPhaseLabel_ = "Runway Outbound (+Z)";
+                    if (smCurrent_.state != CharacterAnimStateId::Walk &&
+                        smCurrent_.state != CharacterAnimStateId::Run) {
+                        (void)requestAnimState(CharacterAnimStateId::Walk, 0.28f, true);
+                    }
+                    const float targetYaw = std::clamp(-rootWorldPos_.x * 16.0f, -12.0f, 12.0f);
+                    const float err = wrapDeg180Local(targetYaw - rootWorldYawDeg_);
+                    rootWorldYawDeg_ = wrapDeg180Local(rootWorldYawDeg_ + std::clamp(err, -60.0f * dtRm, 60.0f * dtRm));
+                    smHeadingYawDeg_ = rootWorldYawDeg_;
+                    if (rootWorldPos_.z >= halfLen) {
+                        runwayPhase_ = RunwayPathPhase::FrontHoldPose;
+                        runwayPhaseElapsedSec_ = 0.0f;
+                        const CharacterAnimStateId endPose = ((runwayLapCount_ & 1u) != 0u)
+                            ? CharacterAnimStateId::Wave
+                            : CharacterAnimStateId::Pose;
+                        (void)requestAnimState(endPose, 0.36f, true);
+                        smReturnState_ = CharacterAnimStateId::Pose;
+                        if (controls_.animTimelineSyncExpressions && !perfSample.active) {
+                            applyFacialExpressionPreset(CharacterFacialExpressionPreset::WarmSmile);
+                        }
+                    }
+                    break;
+                }
+                case RunwayPathPhase::FrontHoldPose: {
+                    rootPathPhaseLabel_ = "Front Mark Editorial Pose";
+                    smHeadingYawDeg_ = rootWorldYawDeg_;
+                    if (runwayPhaseElapsedSec_ >= holdSec) {
+                        runwayPhase_ = RunwayPathPhase::FrontTurn180;
+                        runwayPhaseElapsedSec_ = 0.0f;
+                        smHeadingYawDeg_ = rootWorldYawDeg_;
+                        (void)requestAnimState(CharacterAnimStateId::Turn180, 0.28f, true);
+                        smCurrent_.turnYawStartDeg = rootWorldYawDeg_;
+                        smCurrent_.turnYawDeltaDeg = 180.0f;
+                        smReturnState_ = CharacterAnimStateId::Walk;
+                    }
+                    break;
+                }
+                case RunwayPathPhase::FrontTurn180: {
+                    rootPathPhaseLabel_ = "Front Pivot Turn 180 deg";
+                    rootWorldYawDeg_ = wrapDeg180Local(smHeadingYawDeg_);
+                    if (smCurrent_.state == CharacterAnimStateId::Walk || runwayPhaseElapsedSec_ >= 2.6f) {
+                        runwayPhase_ = RunwayPathPhase::ReturnWalk;
+                        runwayPhaseElapsedSec_ = 0.0f;
+                        if (smCurrent_.state != CharacterAnimStateId::Walk) {
+                            (void)requestAnimState(CharacterAnimStateId::Walk, 0.30f, true);
+                        }
+                        if (controls_.animTimelineSyncExpressions && !perfSample.active) {
+                            applyFacialExpressionPreset(CharacterFacialExpressionPreset::SoftSmile);
+                        }
+                    }
+                    break;
+                }
+                case RunwayPathPhase::ReturnWalk: {
+                    rootPathPhaseLabel_ = "Runway Return (-Z)";
+                    if (smCurrent_.state != CharacterAnimStateId::Walk &&
+                        smCurrent_.state != CharacterAnimStateId::Run) {
+                        (void)requestAnimState(CharacterAnimStateId::Walk, 0.28f, true);
+                    }
+                    const float targetYaw = wrapDeg180Local(180.0f + std::clamp(rootWorldPos_.x * 16.0f, -12.0f, 12.0f));
+                    const float err = wrapDeg180Local(targetYaw - rootWorldYawDeg_);
+                    rootWorldYawDeg_ = wrapDeg180Local(rootWorldYawDeg_ + std::clamp(err, -60.0f * dtRm, 60.0f * dtRm));
+                    smHeadingYawDeg_ = rootWorldYawDeg_;
+                    if (rootWorldPos_.z <= -halfLen) {
+                        runwayPhase_ = RunwayPathPhase::BackTurn180;
+                        runwayPhaseElapsedSec_ = 0.0f;
+                        smHeadingYawDeg_ = rootWorldYawDeg_;
+                        (void)requestAnimState(CharacterAnimStateId::Turn180, 0.28f, true);
+                        smCurrent_.turnYawStartDeg = rootWorldYawDeg_;
+                        smCurrent_.turnYawDeltaDeg = 180.0f;
+                        smReturnState_ = CharacterAnimStateId::Idle;
+                    }
+                    break;
+                }
+                case RunwayPathPhase::BackTurn180: {
+                    rootPathPhaseLabel_ = "Back Pivot Turn 180 deg";
+                    rootWorldYawDeg_ = wrapDeg180Local(smHeadingYawDeg_);
+                    if (smCurrent_.state != CharacterAnimStateId::Turn180 || runwayPhaseElapsedSec_ >= 2.6f) {
+                        runwayPhase_ = RunwayPathPhase::BackHoldPose;
+                        runwayPhaseElapsedSec_ = 0.0f;
+                        if (smCurrent_.state != CharacterAnimStateId::Idle) {
+                            (void)requestAnimState(CharacterAnimStateId::Idle, 0.32f, true);
+                        }
+                    }
+                    break;
+                }
+                case RunwayPathPhase::BackHoldPose: {
+                    rootPathPhaseLabel_ = "Back Mark Poise";
+                    smHeadingYawDeg_ = rootWorldYawDeg_;
+                    if (runwayPhaseElapsedSec_ >= std::min(holdSec * 0.45f, 0.90f)) {
+                        ++runwayLapCount_;
+                        runwayPhase_ = RunwayPathPhase::OutboundWalk;
+                        runwayPhaseElapsedSec_ = 0.0f;
+                        (void)requestAnimState(CharacterAnimStateId::Walk, 0.34f, true);
+                    }
+                    break;
+                }
+                }
+            } else if (controls_.rootMotionMode == CharacterRootMotionMode::CircularShowcase) {
+                const float R = std::clamp(controls_.rootMotionCircleRadiusM, 0.75f, 3.5f);
+                const float dirSign = controls_.rootMotionCircleClockwise ? -1.0f : 1.0f;
+                const bool isRunning = (stateMachineActive && smCurrent_.state == CharacterAnimStateId::Run);
+                char phaseBuf[64];
+                std::snprintf(phaseBuf, sizeof(phaseBuf), "Circle %s (R=%.2fm %s)",
+                    isRunning ? "Run" : "Patrol", R, controls_.rootMotionCircleClockwise ? "CW" : "CCW");
+                rootPathPhaseLabel_ = phaseBuf;
+
+                if (stateMachineActive &&
+                    smCurrent_.state != CharacterAnimStateId::Walk &&
+                    smCurrent_.state != CharacterAnimStateId::Run) {
+                    (void)requestAnimState(CharacterAnimStateId::Walk, 0.28f, true);
+                }
+
+                const float r = std::hypot(rootWorldPos_.x, rootWorldPos_.z);
+                if (r > 0.08f && linearSpeed > 0.05f) {
+                    const float invR = 1.0f / r;
+                    const float radX = rootWorldPos_.x * invR;
+                    const float radZ = rootWorldPos_.z * invR;
+                    const float tanX = -radZ * dirSign;
+                    const float tanZ =  radX * dirSign;
+                    const float radialPull = std::clamp((R - r) * 1.35f, -0.85f, 0.85f);
+                    float steerX = tanX + radX * radialPull;
+                    float steerZ = tanZ + radZ * radialPull;
+                    const float sLen = std::hypot(steerX, steerZ);
+                    if (sLen > 1e-5f) {
+                        steerX /= sLen;
+                        steerZ /= sLen;
+                        const float desiredYawDeg = std::atan2(steerX, steerZ) * kRadToDeg;
+                        const float maxTurnRate = std::max(35.0f, (linearSpeed / std::max(R, 0.5f)) * kRadToDeg * 2.6f);
+                        const float errDeg = wrapDeg180Local(desiredYawDeg - rootWorldYawDeg_);
+                        const float stepDeg = std::clamp(errDeg, -maxTurnRate * dtRm, maxTurnRate * dtRm);
+                        rootWorldYawDeg_ = wrapDeg180Local(rootWorldYawDeg_ + stepDeg);
+                        smHeadingYawDeg_ = rootWorldYawDeg_;
+                    }
+                }
+            } else {
+                rootPathPhaseLabel_ = (linearSpeed > 0.05f) ? "Free World Locomotion" : "Free World Stance";
+            }
+
+            const float postYawRad = rootWorldYawDeg_ * kDegToRad;
+            const float3 postHeadingFwd(std::sin(postYawRad), 0.0f, std::cos(postYawRad));
+            const float3 prevRootPos = rootWorldPos_;
+            const float stepDist = linearSpeed * dtRm;
+            rootWorldPos_.x += postHeadingFwd.x * stepDist;
+            rootWorldPos_.z += postHeadingFwd.z * stepDist;
+            rootWorldPos_.y = 0.0f;
+            rootWorldVel_ = (rootWorldPos_ - prevRootPos) * (1.0f / dtRm);
+            rootTotalDistanceMeters_ += stepDist;
+        }
+
+        // Apply incremental steering yaw delta (if path steering updated yaw) + world XZ root translation onto bRoot_
+        const float deltaSteerYawDeg = wrapDeg180Local(rootWorldYawDeg_ - preRootStageYawDeg);
+        bool rootMovedIn38 = false;
+        if (std::abs(deltaSteerYawDeg) > 1e-4f) {
+            applyBoneWorldDelta(bRoot_, float3(0.0f, 1.0f, 0.0f), deltaSteerYawDeg * kDegToRad);
+            rootMovedIn38 = true;
+        }
+        if (std::abs(rootWorldPos_.x) > 1e-6f || std::abs(rootWorldPos_.z) > 1e-6f) {
+            const int32_t rootParent = bones_[bRoot_].parent;
+            const float4x4 rParentT = (rootParent >= 0 && static_cast<size_t>(rootParent) < currentWorldMats_.size())
+                ? transpose3x3(orthonormalize3x3(currentWorldMats_[rootParent]))
+                : float4x4::Identity();
+            const float4 dLocal = rParentT * float4(rootWorldPos_.x, 0.0f, rootWorldPos_.z, 0.0f);
+            if (ozzPathUsed) {
+                ozzRuntime_.addLocalTranslation(bRoot_, float3(dLocal.x, dLocal.y, dLocal.z));
+            } else {
+                localMats[bRoot_].AddTranslation(float3(dLocal.x, dLocal.y, dLocal.z));
+            }
+            rootMovedIn38 = true;
+        }
+        if (rootMovedIn38) {
+            runFk();
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Stage 4: M5.2 Industrial ozz::IKTwoBoneJob (Soften Anti-Pop) / Analytical Leg IK + Foot Leveling
     // ------------------------------------------------------------------------
     bool ozzIkReady = ozzPathUsed;
@@ -6642,7 +7462,16 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 (activeClip_->category == "Locomotion" ||
                  containsCaseInsensitive(activeClip_->name, "walk") ||
                  containsCaseInsensitive(activeClip_->name, "run"));
-            const bool isSteadyTreadmill = (isSteadyTreadmillWalkOrRun || (clipIsLocomotion && !crossFadeActive_));
+            // M5.4A: When World Root Motion is active, Walk/Run travel through true world space,
+            // unlocking 100% world-space XZ Foot-Locking on EVERY grounded stance phase!
+            const bool isSteadyTreadmill = !rootMotionActive &&
+                (isSteadyTreadmillWalkOrRun || (clipIsLocomotion && !crossFadeActive_));
+            const bool isRunningWorld = rootMotionActive &&
+                ((stateMachineActive && smCurrent_.state == CharacterAnimStateId::Run) ||
+                 (clipModeActive && activeClip_ && containsCaseInsensitive(activeClip_->name, "run")));
+            const float effEngageSpeed = rootMotionActive
+                ? std::max(engageSpeed, isRunningWorld ? 0.95f : 0.65f)
+                : engageSpeed;
             const bool isTurnOrBlend = (stateMachineActive &&
                 (smLastBlendActive_ ||
                  smCurrent_.state == CharacterAnimStateId::TurnLeft ||
@@ -6698,6 +7527,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 if (doReset) {
                     fl.initialized = true;
                     fl.locked = false;
+                    fl.needsLiftBeforeRelock = false;
                     fl.lockWeight = 0.0f;
                     fl.groundWeight = 1.0f - smoothstep01(engageH * 0.45f, releaseH, soleClearY[s]);
                     fl.anchorWorldPos = float3(rawFootPos[s].x, std::max(rawFootPos[s].y, floorAnkleY[s]), rawFootPos[s].z);
@@ -6718,40 +7548,75 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 fl.groundWeight += (targetGroundW - fl.groundWeight) * gAlpha;
                 if (fl.groundWeight < 1e-3f) { fl.groundWeight = 0.0f; }
 
-                // Hysteresis XZ Foot-Lock state machine (active on Turns, Dual-Clip Blends, Idle & Pose)
+                // Hysteresis XZ Foot-Lock state machine (active on World Walk/Run, Turns, Dual-Clip Blends, Idle & Pose)
                 const float3 hipPos = matrixTranslation(currentWorldMats_[thighIds[s]]);
                 const float maxLegReach = (ozzLegUpperLen_[s] + ozzLegLowerLen_[s]) * 0.992f;
                 if (lockMasterW > 1e-4f && !isSteadyTreadmill) {
                     if (!fl.locked) {
-                        if (soleClearY[s] <= engageH && (speedXZ <= engageSpeed || isTurnOrBlend)) {
+                        if (fl.needsLiftBeforeRelock &&
+                            (soleClearY[s] > engageH * 1.15f || fl.lockWeight < 0.06f)) {
+                            fl.needsLiftBeforeRelock = false;
+                        }
+                        if (!fl.needsLiftBeforeRelock &&
+                            soleClearY[s] <= engageH &&
+                            (speedXZ <= effEngageSpeed || isTurnOrBlend)) {
                             fl.locked = true;
-                            fl.anchorWorldPos = float3(
-                                rawFootPos[s].x,
-                                std::max(rawFootPos[s].y, floorAnkleY[s]),
-                                rawFootPos[s].z);
+                            if (!doReset && fl.hasPrevSolved && fl.lockWeight > 0.05f) {
+                                const float snapBlend = 1.0f - std::clamp(fl.lockWeight, 0.0f, 1.0f);
+                                fl.anchorWorldPos = float3(
+                                    fl.prevSolvedFootPos.x + (rawFootPos[s].x - fl.prevSolvedFootPos.x) * snapBlend,
+                                    std::max(rawFootPos[s].y, floorAnkleY[s]),
+                                    fl.prevSolvedFootPos.z + (rawFootPos[s].z - fl.prevSolvedFootPos.z) * snapBlend);
+                            } else {
+                                fl.anchorWorldPos = float3(
+                                    rawFootPos[s].x,
+                                    std::max(rawFootPos[s].y, floorAnkleY[s]),
+                                    rawFootPos[s].z);
+                            }
                             if (doReset) {
                                 fl.lockWeight = 1.0f;
                             }
                         }
                     } else {
                         fl.anchorWorldPos.y = floorAnkleY[s];
-                        const float driftXZ = std::hypot(
-                            rawFootPos[s].x - fl.anchorWorldPos.x,
-                            rawFootPos[s].z - fl.anchorWorldPos.z);
+                        const float dxDrift = rawFootPos[s].x - fl.anchorWorldPos.x;
+                        const float dzDrift = rawFootPos[s].z - fl.anchorWorldPos.z;
+                        const float driftXZ = std::hypot(dxDrift, dzDrift);
                         const float hipToAnchor = length(fl.anchorWorldPos - hipPos);
-                        const float maxDrift = isTurnOrBlend ? 0.28f : 0.16f;
-                        if (soleClearY[s] > releaseH || driftXZ > maxDrift ||
-                            hipToAnchor > maxLegReach + maxPelvisDrop) {
+                        const float maxDrift = isTurnOrBlend ? 0.28f : (rootMotionActive ? 0.24f : 0.16f);
+                        // Gentle anchor creep when approaching maxDrift prevents abrupt multi-cm unlock snaps
+                        if (driftXZ > maxDrift * 0.72f && driftXZ > 1e-5f) {
+                            const float excess = driftXZ - maxDrift * 0.72f;
+                            const float creepFrac = std::min(excess * 0.22f / driftXZ, 0.35f);
+                            fl.anchorWorldPos.x += dxDrift * creepFrac;
+                            fl.anchorWorldPos.z += dzDrift * creepFrac;
+                        }
+                        const bool liftedAirborne = (soleClearY[s] > releaseH);
+                        const bool limitExceeded = (driftXZ > maxDrift || hipToAnchor > maxLegReach + maxPelvisDrop);
+                        if (liftedAirborne || limitExceeded) {
                             fl.locked = false;
+                            if (!liftedAirborne) {
+                                // Unlocked on ground by reach/drift bound: require genuine swing lift or
+                                // smooth release completion before re-anchoring (zero single-frame teleport).
+                                fl.needsLiftBeforeRelock = true;
+                            }
                         }
                     }
                     const float targetLockW = fl.locked ? 1.0f : 0.0f;
-                    const float lTau = fl.locked ? 0.035f : 0.070f;
+                    // Ground-clearance-aware release tau: smooth peel while sole is near floor, crisp release once airborne
+                    const float airFrac = smoothstep01(0.020f, releaseH, soleClearY[s]);
+                    const float unlockTau = rootMotionActive
+                        ? (0.095f * (1.0f - airFrac) + 0.028f * airFrac)
+                        : (0.085f * (1.0f - airFrac) + 0.045f * airFrac);
+                    const float lTau = fl.locked
+                        ? (rootMotionActive ? 0.022f : 0.035f)
+                        : unlockTau;
                     const float lAlpha = doReset ? 1.0f : (1.0f - std::exp(-dtEff / lTau));
                     fl.lockWeight += (targetLockW - fl.lockWeight) * lAlpha;
                     if (fl.lockWeight < 1e-3f) { fl.lockWeight = 0.0f; }
                 } else {
                     fl.locked = false;
+                    fl.needsLiftBeforeRelock = false;
                     const float lAlpha = doReset ? 1.0f : (1.0f - std::exp(-dtEff / 0.055f));
                     fl.lockWeight += (0.0f - fl.lockWeight) * lAlpha;
                     if (fl.lockWeight < 1e-3f) { fl.lockWeight = 0.0f; }
@@ -6763,6 +7628,22 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 if (effXZLockW > 1e-4f) {
                     tgt.x = rawFootPos[s].x * (1.0f - effXZLockW) + fl.anchorWorldPos.x * effXZLockW;
                     tgt.z = rawFootPos[s].z * (1.0f - effXZLockW) + fl.anchorWorldPos.z * effXZLockW;
+                    // Velocity-clamped release while sole is still near floor eliminates single-frame unlock snaps
+                    if (rootMotionActive && !fl.locked && fl.hasPrevSolved && !doReset &&
+                        soleClearY[s] < 0.035f && effXZLockW > 0.05f) {
+                        const float airBlend = smoothstep01(0.014f, 0.035f, soleClearY[s]);
+                        const float maxStepM = (0.72f * (1.0f - airBlend) + 3.20f * airBlend) * dtEff;
+                        const float stepDx = tgt.x - fl.prevSolvedFootPos.x;
+                        const float stepDz = tgt.z - fl.prevSolvedFootPos.z;
+                        const float stepLen = std::hypot(stepDx, stepDz);
+                        if (stepLen > maxStepM && stepLen > 1e-5f) {
+                            const float sc = maxStepM / stepLen;
+                            tgt.x = fl.prevSolvedFootPos.x + stepDx * sc;
+                            tgt.z = fl.prevSolvedFootPos.z + stepDz * sc;
+                            fl.anchorWorldPos.x = tgt.x;
+                            fl.anchorWorldPos.z = tgt.z;
+                        }
+                    }
                     legNeedsIk[s] = true;
                 } else if (lockMasterW > 1e-4f && isSteadyTreadmill && fl.groundWeight > 0.35f) {
                     // During steady in-place Walk/Run stance: damp lateral foot wobble while preserving full fore-aft stride
@@ -7040,15 +7921,23 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             bRThigh_ >= 0 && bRCalf_ >= 0 && bRFoot_ >= 0) {
             const float3 restLFoot = matrixTranslation(bones_[bLFoot_].restWorld);
             const float3 restRFoot = matrixTranslation(bones_[bRFoot_].restWorld);
-
-            const float3 targetLFoot(
+            const float4x4 rRootYaw = rootMotionActive
+                ? makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), rootWorldYawDeg_ * kDegToRad)
+                : float4x4::Identity();
+            const float3 localLTarget(
                 restLFoot.x + leftFootLatOffset,
                 restLFoot.y + proceduralLift + leftFootLiftOffset,
                 restLFoot.z + leftFootFwdOffset);
-            const float3 targetRFoot(
+            const float3 localRTarget(
                 restRFoot.x + rightFootLatOffset,
                 restRFoot.y + proceduralLift + rightFootLiftOffset,
                 restRFoot.z + rightFootFwdOffset);
+            const float3 targetLFoot = rootMotionActive
+                ? (transformVector3x3(rRootYaw, localLTarget) + rootWorldPos_)
+                : localLTarget;
+            const float3 targetRFoot = rootMotionActive
+                ? (transformVector3x3(rRootYaw, localRTarget) + rootWorldPos_)
+                : localRTarget;
 
             const bool useOzzLegIk = controls_.ozzTwoBoneIkEnabled && ensureOzzIkReady();
             if (useOzzLegIk) {
@@ -7074,8 +7963,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             auto levelFoot = [&](int32_t footIdx, int32_t toeIdx, float yawDeg, float extraPitchDeg, float extraToeDeg) {
                 if (footIdx < 0) { return; }
                 const float totalAnklePitch = anklePlantarRad + extraPitchDeg * kDegToRad;
+                const float totalYawDeg = yawDeg + (rootMotionActive ? rootWorldYawDeg_ : 0.0f);
                 const float4x4 RdesiredFoot =
-                    makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), yawDeg * kDegToRad) *
+                    makeRotationAxisAngle(float3(0.0f, 1.0f, 0.0f), totalYawDeg * kDegToRad) *
                     makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), totalAnklePitch) *
                     orthonormalize3x3(bones_[footIdx].restWorld);
                 const float4x4 Rcur = orthonormalize3x3(currentWorldMats_[footIdx]);
@@ -7925,6 +8815,8 @@ Result<> CharacterRigSubsystem::beginFrame(
     float dt = 1.0f / 60.0f;
     if (context.frameIndex == lastFrameIndex_) {
         dt = 0.0f;
+    } else if (controls_.fixedStepDeltaSeconds > 1e-5f) {
+        dt = std::clamp(controls_.fixedStepDeltaSeconds, 1.0f / 240.0f, 1.0f / 15.0f);
     } else if (controls_.fixedTimeSeconds < 0.0f && controls_.smpPrewarmFrames == 0u) {
         const uint64_t nowNs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -8661,7 +9553,10 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
     const std::span<const uint32_t> pagesToRefresh = needPoseSkin
         ? std::span<const uint32_t>(residentDynamicPages)
         : std::span<const uint32_t>(newlyResidentDynamicPages);
-    if (auto r = streamRuntime.cmdEndDynamicPageWrite(commandBuffer, pagesToRefresh, clasRefreshNeeded); !r) {
+    const float rootTravelDist = std::hypot(rootWorldPos_.x, rootWorldPos_.z);
+    const float dynamicBoundsMargin = (rootTravelDist > 1e-3f) ? (rootTravelDist + 0.50f) : 0.0f;
+    if (auto r = streamRuntime.cmdEndDynamicPageWrite(
+            commandBuffer, pagesToRefresh, clasRefreshNeeded, dynamicBoundsMargin); !r) {
         return r;
     }
 

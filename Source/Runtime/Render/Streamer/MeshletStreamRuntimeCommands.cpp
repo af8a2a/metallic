@@ -698,6 +698,9 @@ Result<> MeshletStreamRuntime::updateRasterBindings(
         return makeError(Error::InvalidArgument);
     }
     MeshletStreamGPURasterBindings resolved = bindings;
+    if (hasDynamicGeometry_ && dynamicDisplacementBound_ > 0.0f) {
+        resolved.displacementBound = std::max(resolved.displacementBound, dynamicDisplacementBound_);
+    }
     lastRasterCullingFlags_ = resolved.cullingFlags;
     lastRasterDisplacementBound_ = resolved.displacementBound;
     resolved.visibleClusterBuffer = visibleClusterHandle_.shaderIndex();
@@ -1932,13 +1935,15 @@ Result<> MeshletStreamRuntime::cmdBeginDynamicPageWrite(CommandBuffer& commandBu
 Result<> MeshletStreamRuntime::cmdEndDynamicPageWrite(
     CommandBuffer& commandBuffer,
     std::span<const uint32_t> deformedPages,
-    bool geometryChanged)
+    bool geometryChanged,
+    float dynamicBoundsMargin)
 {
     if (!ready() || pageBuffer_ == nullptr) {
         return makeError(Error::InvalidArgument);
     }
     (void)commandBuffer;
     pageBufferState_ = ResourceState::General;
+    dynamicDisplacementBound_ = std::isfinite(dynamicBoundsMargin) ? std::max(0.0f, dynamicBoundsMargin) : 0.0f;
     if (geometryChanged) {
         hasDynamicGeometry_ = true;
         pendingDynamicBlasRebuild_ = true;

@@ -914,6 +914,7 @@ void MeshletStreamRuntime::reset()
     dynamicClasPlanCache_.clear();
     pendingDynamicClasPages_.clear();
     hasDynamicGeometry_ = false;
+    dynamicDisplacementBound_ = 0.0f;
     pendingDynamicBlasRebuild_ = false;
     pendingDynamicFallbackBlasRebuild_ = false;
     pendingClasPages_.clear();

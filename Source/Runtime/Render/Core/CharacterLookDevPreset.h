@@ -188,6 +188,13 @@ struct CharacterLookDevRigState {
     bool ozzFootAnkleAlignEnabled = true;
     float ozzFootAnkleAlignStrength = 0.88f;
     float ozzFootPelvisDropMaxM = 0.035f;
+    // M5.4A World Root Motion, Stride Velocity Extraction & Path Choreography
+    CharacterRootMotionMode rootMotionMode = CharacterRootMotionMode::InPlace;
+    float rootMotionSpeedScale = 1.0f;
+    float rootMotionRunwayLengthM = 3.2f;
+    float rootMotionCircleRadiusM = 1.35f;
+    bool rootMotionCircleClockwise = false;
+    float rootMotionTurnHoldSec = 2.0f;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -590,6 +597,39 @@ inline const char* characterEyeGazeModeName(CharacterEyeGazeMode mode)
     return "camera";
 }
 
+inline const char* characterRootMotionModeName(CharacterRootMotionMode mode)
+{
+    switch (mode) {
+    case CharacterRootMotionMode::InPlace:          return "inplace";
+    case CharacterRootMotionMode::FreeLocomotion:   return "free";
+    case CharacterRootMotionMode::RunwayCatwalk:    return "runway";
+    case CharacterRootMotionMode::CircularShowcase: return "circle";
+    }
+    return "inplace";
+}
+
+inline bool parseCharacterRootMotionMode(std::string_view text, CharacterRootMotionMode& outMode)
+{
+    const std::string key = detail::normalizeLookDevToken(text);
+    if (key == "inplace" || key == "treadmill" || key == "off" || key == "none") {
+        outMode = CharacterRootMotionMode::InPlace;
+        return true;
+    }
+    if (key == "free" || key == "freelocomotion" || key == "world" || key == "locomotion") {
+        outMode = CharacterRootMotionMode::FreeLocomotion;
+        return true;
+    }
+    if (key == "runway" || key == "runwaycatwalk" || key == "catwalk") {
+        outMode = CharacterRootMotionMode::RunwayCatwalk;
+        return true;
+    }
+    if (key == "circle" || key == "circular" || key == "circularshowcase" || key == "orbit" || key == "patrol") {
+        outMode = CharacterRootMotionMode::CircularShowcase;
+        return true;
+    }
+    return false;
+}
+
 inline bool parseCharacterEyeGazeMode(std::string_view text, CharacterEyeGazeMode& outMode)
 {
     const std::string key = detail::normalizeLookDevToken(text);
@@ -989,6 +1029,12 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.ozzFootAnkleAlignEnabled = controls.ozzFootAnkleAlignEnabled;
     state.ozzFootAnkleAlignStrength = controls.ozzFootAnkleAlignStrength;
     state.ozzFootPelvisDropMaxM = controls.ozzFootPelvisDropMaxM;
+    state.rootMotionMode = controls.rootMotionMode;
+    state.rootMotionSpeedScale = controls.rootMotionSpeedScale;
+    state.rootMotionRunwayLengthM = controls.rootMotionRunwayLengthM;
+    state.rootMotionCircleRadiusM = controls.rootMotionCircleRadiusM;
+    state.rootMotionCircleClockwise = controls.rootMotionCircleClockwise;
+    state.rootMotionTurnHoldSec = controls.rootMotionTurnHoldSec;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1111,6 +1157,12 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.ozzFootAnkleAlignEnabled = state.ozzFootAnkleAlignEnabled;
     inOutControls.ozzFootAnkleAlignStrength = detail::finiteOrClamp(state.ozzFootAnkleAlignStrength, 0.88f, 0.0f, 1.0f);
     inOutControls.ozzFootPelvisDropMaxM = detail::finiteOrClamp(state.ozzFootPelvisDropMaxM, 0.035f, 0.0f, 0.08f);
+    inOutControls.rootMotionMode = state.rootMotionMode;
+    inOutControls.rootMotionSpeedScale = detail::finiteOrClamp(state.rootMotionSpeedScale, 1.0f, 0.25f, 2.0f);
+    inOutControls.rootMotionRunwayLengthM = detail::finiteOrClamp(state.rootMotionRunwayLengthM, 3.2f, 1.5f, 8.0f);
+    inOutControls.rootMotionCircleRadiusM = detail::finiteOrClamp(state.rootMotionCircleRadiusM, 1.35f, 0.75f, 3.5f);
+    inOutControls.rootMotionCircleClockwise = state.rootMotionCircleClockwise;
+    inOutControls.rootMotionTurnHoldSec = detail::finiteOrClamp(state.rootMotionTurnHoldSec, 2.0f, 0.5f, 5.0f);
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1161,6 +1213,7 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             (void)rig.requestAnimState(state.animTargetState, /*blendDurationSec=*/0.0f, /*switchToStateMachine=*/true);
         }
     }
+    rig.setRootMotionMode(state.rootMotionMode, /*resetOrigin=*/true);
     if (state.facialPerformancePreset != CharacterFacialPerformancePreset::Off) {
         rig.setFacialPerformancePreset(state.facialPerformancePreset, /*resetTime=*/true);
     }
@@ -1357,6 +1410,12 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"ozzFootAnkleAlignEnabled", rig.ozzFootAnkleAlignEnabled},
             {"ozzFootAnkleAlignStrength", detail::finiteOrClamp(rig.ozzFootAnkleAlignStrength, 0.88f, 0.0f, 1.0f)},
             {"ozzFootPelvisDropMaxM", detail::finiteOrClamp(rig.ozzFootPelvisDropMaxM, 0.035f, 0.0f, 0.08f)},
+            {"rootMotionMode", characterRootMotionModeName(rig.rootMotionMode)},
+            {"rootMotionSpeedScale", detail::finiteOrClamp(rig.rootMotionSpeedScale, 1.0f, 0.25f, 2.0f)},
+            {"rootMotionRunwayLengthM", detail::finiteOrClamp(rig.rootMotionRunwayLengthM, 3.2f, 1.5f, 8.0f)},
+            {"rootMotionCircleRadiusM", detail::finiteOrClamp(rig.rootMotionCircleRadiusM, 1.35f, 0.75f, 3.5f)},
+            {"rootMotionCircleClockwise", rig.rootMotionCircleClockwise},
+            {"rootMotionTurnHoldSec", detail::finiteOrClamp(rig.rootMotionTurnHoldSec, 2.0f, 0.5f, 5.0f)},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1387,6 +1446,9 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"turntableSpeedDegPerSec", detail::finiteOrClamp(cam.turntableSpeedDegPerSec, 18.0f, -60.0f, 60.0f)},
             {"turntablePauseOnDrag", cam.turntablePauseOnDrag},
             {"turntableSyncLightRig", cam.turntableSyncLightRig},
+            {"followCharacterRoot", cam.followCharacterRoot},
+            {"followCharacterHeading", cam.followCharacterHeading},
+            {"followDampingTauSec", detail::finiteOrClamp(cam.followDampingTauSec, 0.24f, 0.0f, 1.0f)},
         }},
         {"dof", {
             {"enabled", dof.enabled},
@@ -1620,6 +1682,11 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "ozzFootAnkleAlignEnabled", dst.ozzFootAnkleAlignEnabled, "rig", outError) ||
             !detail::readOptionalFloat(r, "ozzFootAnkleAlignStrength", 0.0f, 1.0f, dst.ozzFootAnkleAlignStrength, "rig", outError) ||
             !detail::readOptionalFloat(r, "ozzFootPelvisDropMaxM", 0.0f, 0.08f, dst.ozzFootPelvisDropMaxM, "rig", outError) ||
+            !detail::readOptionalFloat(r, "rootMotionSpeedScale", 0.25f, 2.0f, dst.rootMotionSpeedScale, "rig", outError) ||
+            !detail::readOptionalFloat(r, "rootMotionRunwayLengthM", 1.5f, 8.0f, dst.rootMotionRunwayLengthM, "rig", outError) ||
+            !detail::readOptionalFloat(r, "rootMotionCircleRadiusM", 0.75f, 3.5f, dst.rootMotionCircleRadiusM, "rig", outError) ||
+            !detail::readOptionalBool(r, "rootMotionCircleClockwise", dst.rootMotionCircleClockwise, "rig", outError) ||
+            !detail::readOptionalFloat(r, "rootMotionTurnHoldSec", 0.5f, 5.0f, dst.rootMotionTurnHoldSec, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
@@ -1635,12 +1702,22 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         std::string facialPerfToken;
         std::string ozzPartialMaskToken;
         std::string ozzAdditiveMaskToken;
+        std::string rootMotionModeToken;
         if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
             !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError) ||
             !detail::readOptionalString(r, "facialPerformancePreset", facialPerfToken, "rig", outError) ||
             !detail::readOptionalString(r, "ozzPartialMask", ozzPartialMaskToken, "rig", outError) ||
-            !detail::readOptionalString(r, "ozzAdditiveMask", ozzAdditiveMaskToken, "rig", outError)) {
+            !detail::readOptionalString(r, "ozzAdditiveMask", ozzAdditiveMaskToken, "rig", outError) ||
+            !detail::readOptionalString(r, "rootMotionMode", rootMotionModeToken, "rig", outError)) {
             return makeError(Error::InvalidArgument);
+        }
+        if (!rootMotionModeToken.empty()) {
+            CharacterRootMotionMode parsedRm = CharacterRootMotionMode::InPlace;
+            if (!parseCharacterRootMotionMode(rootMotionModeToken, parsedRm)) {
+                outError = "Invalid rig.rootMotionMode value '" + rootMotionModeToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.rootMotionMode = parsedRm;
         }
         if (!ozzPartialMaskToken.empty()) {
             const auto parsedMask = parseCharacterOzzPartialMask(ozzPartialMaskToken);
@@ -1750,7 +1827,10 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(c, "turntableEnabled", preset.camera.turntableEnabled, "camera", outError) ||
             !detail::readOptionalFloat(c, "turntableSpeedDegPerSec", -60.0f, 60.0f, preset.camera.turntableSpeedDegPerSec, "camera", outError) ||
             !detail::readOptionalBool(c, "turntablePauseOnDrag", preset.camera.turntablePauseOnDrag, "camera", outError) ||
-            !detail::readOptionalBool(c, "turntableSyncLightRig", preset.camera.turntableSyncLightRig, "camera", outError)) {
+            !detail::readOptionalBool(c, "turntableSyncLightRig", preset.camera.turntableSyncLightRig, "camera", outError) ||
+            !detail::readOptionalBool(c, "followCharacterRoot", preset.camera.followCharacterRoot, "camera", outError) ||
+            !detail::readOptionalBool(c, "followCharacterHeading", preset.camera.followCharacterHeading, "camera", outError) ||
+            !detail::readOptionalFloat(c, "followDampingTauSec", 0.0f, 1.0f, preset.camera.followDampingTauSec, "camera", outError)) {
             return makeError(Error::InvalidArgument);
         }
     }

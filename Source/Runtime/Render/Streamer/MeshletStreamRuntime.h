@@ -845,7 +845,8 @@ public:
     Buffer* pageTableBuffer() const { return pageTableBuffer_.get(); }
     Result<> cmdBeginDynamicPageWrite(CommandBuffer& commandBuffer);
     Result<> cmdEndDynamicPageWrite(CommandBuffer& commandBuffer,
-        std::span<const uint32_t> deformedPages, bool geometryChanged);
+        std::span<const uint32_t> deformedPages, bool geometryChanged,
+        float dynamicBoundsMargin = 0.0f);
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1051,6 +1052,7 @@ private:
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> dynamicClasPlanCache_;
     std::vector<uint32_t> pendingDynamicClasPages_;
     bool hasDynamicGeometry_ = false;
+    float dynamicDisplacementBound_ = 0.0f;
     bool pendingDynamicBlasRebuild_ = false;
     bool pendingDynamicFallbackBlasRebuild_ = false;
     std::deque<uint32_t> pendingClasPages_;

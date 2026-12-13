@@ -1348,6 +1348,20 @@ void EditorApplication::drawCharacterRigPanel()
         ImGui::Checkbox("Pause on Manual Drag##Turntable", &characterCameraControls_.turntablePauseOnDrag);
         ImGui::SameLine();
         ImGui::Checkbox("Sync Studio Light Rig##Turntable", &characterCameraControls_.turntableSyncLightRig);
+        // M5.4A Damped World Root Motion Follow-Camera Controls
+        ImGui::Separator();
+        ImGui::TextDisabled("World Root Motion Follow-Camera (M5.4A):");
+        bool followCamChanged = false;
+        followCamChanged |= ImGui::Checkbox("Follow Character Root##CharCamM54", &characterCameraControls_.followCharacterRoot);
+        ImGui::SameLine();
+        followCamChanged |= ImGui::Checkbox("Follow Heading Yaw##CharCamM54", &characterCameraControls_.followCharacterHeading);
+        if (characterCameraControls_.followCharacterRoot || characterCameraControls_.followCharacterHeading) {
+            followCamChanged |= ImGui::SliderFloat("Follow Damping (tau)##CharCamM54",
+                &characterCameraControls_.followDampingTauSec, 0.0f, 0.80f, "%.2f s");
+        }
+        if (followCamChanged) {
+            applyCharacterCameraControls(/*cameraCut=*/false);
+        }
 
         ImGui::Separator();
         ImGui::TextDisabled("One-Click Clean HD Snapshot (Zero UI Overlay):");
@@ -1803,6 +1817,52 @@ void EditorApplication::drawCharacterRigPanel()
                 ctrlChanged |= ImGui::Checkbox("Ankle Floor Alignment & Toe Guard##OzzM53", &ctrl.ozzFootAnkleAlignEnabled);
                 if (ctrl.ozzFootAnkleAlignEnabled) {
                     ctrlChanged |= ImGui::SliderFloat("Ankle Align Strength##OzzM53", &ctrl.ozzFootAnkleAlignStrength, 0.0f, 1.0f, "%.2f");
+                }
+
+                // 4.5 M5.4A World Root Motion, Walk/Run 100% World XZ Foot-Locking & Path Choreography
+                ImGui::Separator();
+                ImGui::TextDisabled("World Root Motion & Path Choreography (M5.4A):");
+                static constexpr const char* kRootMotionLabels[] = {
+                    "In-Place (Treadmill)",
+                    "Free World Locomotion (Stride-Matched)",
+                    "Runway Catwalk (Out & Back + 180 Pivot)",
+                    "Circular Showcase (Closed-Loop Patrol)",
+                };
+                int rmIdx = static_cast<int>(ctrl.rootMotionMode);
+                if (ImGui::Combo("Root Motion Mode##OzzM54", &rmIdx, kRootMotionLabels, static_cast<int>(std::size(kRootMotionLabels)))) {
+                    const auto newMode = static_cast<render::CharacterRootMotionMode>(rmIdx);
+                    rig->setRootMotionMode(newMode, /*resetOrigin=*/(newMode == render::CharacterRootMotionMode::InPlace));
+                    ctrl = rig->controls();
+                    applyCharacterCameraControls(/*cameraCut=*/false);
+                    viewportPreviewNeedsRender_ = true;
+                }
+                if (ctrl.rootMotionMode != render::CharacterRootMotionMode::InPlace) {
+                    ImGui::TextDisabled("Pos: (%+.2f, %+.2f) m | Yaw: %+.0f deg | v=%.2f m/s | Dist: %.1f m",
+                        st.rootWorldPosition.x,
+                        st.rootWorldPosition.z,
+                        st.rootWorldHeadingYawDeg,
+                        st.rootWorldSpeedMps,
+                        st.rootTotalDistanceMeters);
+                    if (!st.rootPathPhaseLabel.empty()) {
+                        ImGui::TextDisabled("Path: %s | SMP Trail: %.1f mm | 3BA: %.1f mm",
+                            st.rootPathPhaseLabel.c_str(),
+                            st.lastSmpHemTrailMm,
+                            st.lastSoftBodyDispMm);
+                    }
+                    if (ImGui::Button("Reset Origin (0,0)##OzzM54")) {
+                        rig->resetRootMotionPose();
+                        applyCharacterCameraControls(/*cameraCut=*/true);
+                        viewportPreviewNeedsRender_ = true;
+                    }
+                    ctrlChanged |= ImGui::SliderFloat("Stride Speed Scale##OzzM54", &ctrl.rootMotionSpeedScale, 0.25f, 2.00f, "%.2fx");
+                    if (ctrl.rootMotionMode == render::CharacterRootMotionMode::RunwayCatwalk) {
+                        ctrlChanged |= ImGui::SliderFloat("Runway Span##OzzM54", &ctrl.rootMotionRunwayLengthM, 1.5f, 8.0f, "%.2f m");
+                        ctrlChanged |= ImGui::SliderFloat("Front Pose Hold##OzzM54", &ctrl.rootMotionTurnHoldSec, 0.5f, 5.0f, "%.1f s");
+                    } else if (ctrl.rootMotionMode == render::CharacterRootMotionMode::CircularShowcase) {
+                        ctrlChanged |= ImGui::SliderFloat("Circle Radius##OzzM54", &ctrl.rootMotionCircleRadiusM, 0.75f, 3.5f, "%.2f m");
+                        ImGui::SameLine();
+                        ctrlChanged |= ImGui::Checkbox("Clockwise##OzzM54", &ctrl.rootMotionCircleClockwise);
+                    }
                 }
 
                 // 5. M5.3 Batch Offline .ozz + .additive.ozz Pre-Bake

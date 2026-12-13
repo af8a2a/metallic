@@ -649,6 +649,11 @@ private:
     render::CharacterCameraControls characterCameraControls_{};
     std::optional<render::CharacterCameraControls> initialCharacterCameraControls_;
     double turntableLastTickSeconds_ = 0.0;
+    // M5.4A Damped World Root Motion Follow-Camera State
+    float3 smoothedFollowRootPos_{0.0f, 0.0f, 0.0f};
+    float smoothedFollowHeadingDeg_ = 0.0f;
+    bool followCamInitialized_ = false;
+    double followCamLastTickSeconds_ = 0.0;
     char snapshotDirectoryBuffer_[260] = "Captures";
     std::filesystem::path pendingCleanSnapshotPath_;
     std::filesystem::path smokeCleanSnapshotPath_;

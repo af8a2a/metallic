@@ -56,6 +56,13 @@ enum class CharacterEyeGazeMode : uint8_t {
     Manual = 2,
 };
 
+enum class CharacterRootMotionMode : uint8_t {
+    InPlace = 0,          // Classic treadmill behavior at world origin (0, 0)
+    FreeLocomotion = 1,   // Unbounded world locomotion from stance-foot velocity extraction + turns
+    RunwayCatwalk = 2,    // Automated out-and-back fashion runway with end-mark pose & 180 deg pivot turns
+    CircularShowcase = 3, // Continuous closed-loop circular patrol around origin (Walk or Run)
+};
+
 struct CharacterMorphSliderDesc {
     uint32_t index = 0;
     std::string name;
@@ -180,6 +187,17 @@ struct CharacterRigStatus {
     float ozzLeftFootSlideMm = 0.0f;
     float ozzRightFootSlideMm = 0.0f;
     float ozzMinToeY = 0.0f;
+    // M5.4A World Root Motion, Stride Velocity Extraction & Path Choreography Telemetry
+    bool rootMotionActive = false;
+    CharacterRootMotionMode rootMotionMode = CharacterRootMotionMode::InPlace;
+    float3 rootWorldPosition{0.0f, 0.0f, 0.0f};
+    float3 rootWorldVelocity{0.0f, 0.0f, 0.0f};
+    float rootWorldSpeedMps = 0.0f;
+    float rootWorldHeadingYawDeg = 0.0f;
+    float rootTotalDistanceMeters = 0.0f;
+    std::string rootPathPhaseLabel;
+    float lastSmpHemTrailMm = 0.0f;
+    float lastSoftBodyDispMm = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -283,6 +301,13 @@ struct CharacterRigRuntimeControls {
     bool ozzFootAnkleAlignEnabled = true;    // Level sole roll & clamp heel/toe pitch against floor plane (Y = 0)
     float ozzFootAnkleAlignStrength = 0.88f; // Ankle floor leveling & toe hinge protection blend [0..1]
     float ozzFootPelvisDropMaxM = 0.035f;    // Max vertical COM compensation to keep grounded knees naturally bent [0..0.08]
+    // M5.4A World Root Motion, Stride Velocity Extraction & Path Choreography
+    CharacterRootMotionMode rootMotionMode = CharacterRootMotionMode::InPlace;
+    float rootMotionSpeedScale = 1.0f;       // Stride-extracted forward speed multiplier [0.25..2.0]
+    float rootMotionRunwayLengthM = 3.2f;    // Out-and-back runway span [-L/2..+L/2] along Z [1.5..8.0 m]
+    float rootMotionCircleRadiusM = 1.35f;   // Circular showcase patrol radius around origin [0.75..3.5 m]
+    bool rootMotionCircleClockwise = false;  // Circular orbit direction (false = CCW, true = CW)
+    float rootMotionTurnHoldSec = 2.0f;      // Editorial pose/wave hold duration at runway front mark [0.5..5.0 s]
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -311,6 +336,7 @@ struct CharacterRigRuntimeControls {
     float cheekBlushStrength = 1.0f;              // Cheek blush intensity scale [0..2.0]
     float cheekBlushBase = 0.25f;                 // Resting healthy cheek warmth baseline [0..1.0]
     float fixedTimeSeconds = -1.0f;          // >= 0 overrides continuous clock (deterministic captures)
+    float fixedStepDeltaSeconds = 0.0f;      // > 0 overrides wall-clock dt when fixedTimeSeconds < 0 (deterministic 60Hz sim)
     std::vector<std::pair<std::string, float>> initialMorphOverrides;
 };
 
@@ -337,7 +363,19 @@ public:
     CharacterRigRuntimeControls& controls() { return controls_; }
     const CharacterRigRuntimeControls& controls() const { return controls_; }
     void setControls(const CharacterRigRuntimeControls& c) { controls_ = c; poseDirty_ = true; }
-    void resetAnimationHistory() { resetHistoryNextFrame_ = true; animTimeSeconds_ = 0.0f; footLockResetPending_ = true; }
+    void resetAnimationHistory() {
+        resetHistoryNextFrame_ = true;
+        animTimeSeconds_ = 0.0f;
+        footLockResetPending_ = true;
+        rootMotionResetPending_ = true;
+    }
+    // M5.4A World Root Motion & Path Choreography API
+    void setRootMotionMode(CharacterRootMotionMode mode, bool resetOrigin = false);
+    void resetRootMotionPose();
+    float3 liveRootWorldOffset() const { return rootWorldPos_; }
+    float3 liveRootWorldVelocity() const { return rootWorldVel_; }
+    float liveRootWorldHeadingYawDeg() const { return rootWorldYawDeg_; }
+    void advanceDeterministicPose(float dtSeconds);
 
     bool hasActiveRig() const { return rigLoaded_ && controls_.enabled; }
     bool hasActiveRigForScene(const scene::Scene* scene) const;
@@ -441,6 +479,52 @@ public:
         std::vector<GaitGroundingFrameSample> frames;
     };
     std::vector<GaitGroundingCaseMetrics> runM53GaitGroundingAudit();
+    // M5.4A World Root Motion, Walk/Run 100% World XZ Foot-Locking & Path Choreography Audit
+    struct RootMotionFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posZ = 0.0f;
+        float headingYawDeg = 0.0f;
+        float speedMps = 0.0f;
+        float offStanceSlipMm = 0.0f;
+        float onStanceSlipMm = 0.0f;
+        float offToePenMm = 0.0f;
+        float onToePenMm = 0.0f;
+        float leftLockWeight = 0.0f;
+        float rightLockWeight = 0.0f;
+        float pelvisDropMm = 0.0f;
+        float smpTrailMm = 0.0f;
+        float softBodyDispMm = 0.0f;
+    };
+    struct RootMotionAuditCaseMetrics {
+        std::string label;
+        CharacterRootMotionMode mode = CharacterRootMotionMode::InPlace;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        float totalDistanceMeters = 0.0f;
+        float meanSpeedMps = 0.0f;
+        float maxSpeedMps = 0.0f;
+        float minPosX = 0.0f;
+        float maxPosX = 0.0f;
+        float minPosZ = 0.0f;
+        float maxPosZ = 0.0f;
+        float headingSpanDeg = 0.0f;
+        float pathRadialErrorMm = 0.0f;
+        float offTotalStanceSlipMm = 0.0f;
+        float onTotalStanceSlipMm = 0.0f;
+        float offMaxStanceSlipMps = 0.0f;
+        float onMaxStanceSlipMps = 0.0f;
+        float offMaxToePenMm = 0.0f;
+        float onMaxToePenMm = 0.0f;
+        float onMaxAnklePenMm = 0.0f;
+        float onMaxPelvisDropMm = 0.0f;
+        float onMeanLockDutyPct = 0.0f;
+        float maxSmpTrailMm = 0.0f;
+        float maxSoftBodyDispMm = 0.0f;
+        float onMeanEvalUs = 0.0f;
+        std::vector<RootMotionFrameSample> frames;
+    };
+    std::vector<RootMotionAuditCaseMetrics> runM54RootMotionAudit();
     const std::filesystem::path& animationsSearchDirectory() const { return animationsSearchDir_; }
     Result<> loadAnimationClip(
         const std::filesystem::path& clipPath,
@@ -845,6 +929,7 @@ private:
     struct FootLockState {
         bool initialized = false;
         bool locked = false;
+        bool needsLiftBeforeRelock = false;
         float lockWeight = 0.0f;
         float groundWeight = 0.0f;
         float3 anchorWorldPos{0.0f, 0.0f, 0.0f};
@@ -867,6 +952,32 @@ private:
     std::array<float, 2> ozzFootRestLen_{0.11f, 0.11f};
     std::array<float, 2> ozzLegUpperLen_{0.46f, 0.46f};
     std::array<float, 2> ozzLegLowerLen_{0.36f, 0.36f};
+
+    // M5.4A World Root Motion, Stride Velocity Extraction & Path Choreography State
+    enum class RunwayPathPhase : uint8_t {
+        OutboundWalk = 0,
+        FrontHoldPose = 1,
+        FrontTurn180 = 2,
+        ReturnWalk = 3,
+        BackTurn180 = 4,
+        BackHoldPose = 5,
+    };
+    bool rootMotionInitialized_ = false;
+    bool rootMotionResetPending_ = true;
+    CharacterRootMotionMode lastRootMotionMode_ = CharacterRootMotionMode::InPlace;
+    float3 rootWorldPos_{0.0f, 0.0f, 0.0f};
+    float3 rootWorldVel_{0.0f, 0.0f, 0.0f};
+    float rootWorldYawDeg_ = 0.0f;
+    float rootSmoothedSpeedMps_ = 0.0f;
+    float rootTotalDistanceMeters_ = 0.0f;
+    std::array<float, 2> rootPrevFootLocalFwd_{0.0f, 0.0f};
+    bool rootPrevFootLocalValid_ = false;
+    RunwayPathPhase runwayPhase_ = RunwayPathPhase::OutboundWalk;
+    float runwayPhaseElapsedSec_ = 0.0f;
+    uint32_t runwayLapCount_ = 0u;
+    std::string rootPathPhaseLabel_;
+    float lastSmpHemTrailMeters_ = 0.0f;
+    float lastSoftBodyMaxDispMeters_ = 0.0f;
 
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;

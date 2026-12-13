@@ -2866,10 +2866,30 @@ void EditorApplication::applyCharacterCameraControls(bool cameraCut)
     const float liftY = computeCharacterVerticalLiftY();
     const bool isMetricFullBody = isCurrentSceneMetricFullBody();
 
+    if (const auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+        rig != nullptr && rig->hasActiveRigForScene(&scene_)) {
+        if (cameraCut || !followCamInitialized_) {
+            smoothedFollowRootPos_ = rig->liveRootWorldOffset();
+            smoothedFollowHeadingDeg_ = rig->liveRootWorldHeadingYawDeg();
+            followCamInitialized_ = true;
+        }
+    } else if (cameraCut) {
+        smoothedFollowRootPos_ = float3(0.0f, 0.0f, 0.0f);
+        smoothedFollowHeadingDeg_ = 0.0f;
+        followCamInitialized_ = false;
+    }
+
+    const std::array<double, 3> rootOffset{
+        static_cast<double>(smoothedFollowRootPos_.x),
+        static_cast<double>(smoothedFollowRootPos_.y),
+        static_cast<double>(smoothedFollowRootPos_.z),
+    };
     const nlohmann::json cam = render::evaluateCharacterCameraPreset(
         characterCameraControls_,
         liftY,
-        isMetricFullBody);
+        isMetricFullBody,
+        rootOffset,
+        static_cast<double>(smoothedFollowHeadingDeg_));
     applyViewportCameraProperties(
         render::RenderGraphProperties{{"camera", cam}},
         cameraCut ? "Applied character camera preset" : nullptr,
@@ -3271,8 +3291,64 @@ bool EditorApplication::deleteLookDevPresetFile(const std::filesystem::path& fil
 
 void EditorApplication::tickCharacterTurntable()
 {
-    if (!characterCameraControls_.turntableEnabled || !scene_.valid()) {
+    if (!scene_.valid()) {
         turntableLastTickSeconds_ = 0.0;
+        followCamLastTickSeconds_ = 0.0;
+        followCamInitialized_ = false;
+        return;
+    }
+
+    const double now = ImGui::GetTime();
+    bool cameraUpdated = false;
+
+    // 1. M5.4A Damped World Root Motion Follow-Camera (tracks live root XZ & optional heading yaw)
+    if (const auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+        rig != nullptr && rig->hasActiveRigForScene(&scene_)) {
+        const bool wantFollow = characterCameraControls_.followCharacterRoot ||
+            characterCameraControls_.followCharacterHeading;
+        const float3 liveRoot = rig->liveRootWorldOffset();
+        const float liveYaw = rig->liveRootWorldHeadingYawDeg();
+        const bool rootMoved = std::hypot(liveRoot.x, liveRoot.z) > 1e-4f ||
+            std::hypot(smoothedFollowRootPos_.x, smoothedFollowRootPos_.z) > 1e-4f;
+        const bool headingActive = characterCameraControls_.followCharacterHeading &&
+            (std::abs(render::wrapAngleDeg180(liveYaw - smoothedFollowHeadingDeg_)) > 0.02f);
+
+        if (wantFollow && (rootMoved || headingActive) && viewportCameraDragButton_ == -1) {
+            if (followCamLastTickSeconds_ <= 0.0 || !followCamInitialized_) {
+                smoothedFollowRootPos_ = liveRoot;
+                smoothedFollowHeadingDeg_ = liveYaw;
+                followCamInitialized_ = true;
+                followCamLastTickSeconds_ = now;
+                cameraUpdated = true;
+            } else {
+                const float dtFollow = static_cast<float>(std::clamp(now - followCamLastTickSeconds_, 0.0, 0.1));
+                followCamLastTickSeconds_ = now;
+                if (dtFollow > 1e-5f) {
+                    const float tau = std::clamp(characterCameraControls_.followDampingTauSec, 0.0f, 1.0f);
+                    const float alpha = (tau <= 1e-4f) ? 1.0f : (1.0f - std::exp(-dtFollow / tau));
+                    const float3 prevPos = smoothedFollowRootPos_;
+                    const float prevYaw = smoothedFollowHeadingDeg_;
+                    smoothedFollowRootPos_ = smoothedFollowRootPos_ + (liveRoot - smoothedFollowRootPos_) * alpha;
+                    const float yawErr = render::wrapAngleDeg180(liveYaw - smoothedFollowHeadingDeg_);
+                    smoothedFollowHeadingDeg_ = render::wrapAngleDeg180(smoothedFollowHeadingDeg_ + yawErr * alpha);
+                    if (length(smoothedFollowRootPos_ - prevPos) > 1e-4f ||
+                        std::abs(render::wrapAngleDeg180(smoothedFollowHeadingDeg_ - prevYaw)) > 1e-2f) {
+                        cameraUpdated = true;
+                    }
+                }
+            }
+        } else {
+            followCamLastTickSeconds_ = now;
+        }
+    }
+
+    // 2. M3.4 360 deg Smooth Turntable
+    if (!characterCameraControls_.turntableEnabled) {
+        turntableLastTickSeconds_ = 0.0;
+        if (cameraUpdated) {
+            applyCharacterCameraControls(/*cameraCut=*/false);
+            viewportPreviewNeedsRender_ = true;
+        }
         return;
     }
     if (characterCameraControls_.turntablePauseOnDrag && viewportCameraDragButton_ != -1) {
@@ -3282,15 +3358,21 @@ void EditorApplication::tickCharacterTurntable()
         return;
     }
 
-    const double now = ImGui::GetTime();
     if (turntableLastTickSeconds_ <= 0.0) {
         turntableLastTickSeconds_ = now;
+        if (cameraUpdated) {
+            applyCharacterCameraControls(/*cameraCut=*/false);
+        }
         viewportPreviewNeedsRender_ = true;
         return;
     }
     const double dt = std::clamp(now - turntableLastTickSeconds_, 0.0, 0.1);
     turntableLastTickSeconds_ = now;
     if (dt <= 0.0 || std::abs(characterCameraControls_.turntableSpeedDegPerSec) < 1e-3f) {
+        if (cameraUpdated) {
+            applyCharacterCameraControls(/*cameraCut=*/false);
+            viewportPreviewNeedsRender_ = true;
+        }
         return;
     }
 
