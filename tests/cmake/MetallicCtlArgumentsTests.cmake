@@ -74,6 +74,24 @@ file(WRITE "${timing_spec}" "${oversized}")
 check_perf_error(BudgetExceeded analyze --spec "${timing_spec}")
 file(REMOVE "${timing_spec}")
 
+foreach(command IN ITEMS capture probe inspect watch)
+    execute_process(COMMAND "${METALLIC_CTL_EXECUTABLE}" --json "${command}" --frame 0
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 5)
+    string(JSON code ERROR_VARIABLE json_error GET "${output}" error code)
+    if(json_error OR NOT result STREQUAL "1" OR NOT code STREQUAL "Unsupported" OR NOT error STREQUAL "")
+        message(FATAL_ERROR "${command} must reject historical GPU jobs before selecting a live engine")
+    endif()
+endforeach()
+
+foreach(source IN ITEMS --job --capture)
+    execute_process(COMMAND "${METALLIC_CTL_EXECUTABLE}" --json eval x "${source}" unused --frame 0
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 5)
+    string(JSON code ERROR_VARIABLE json_error GET "${output}" error code)
+    if(json_error OR NOT result STREQUAL "1" OR NOT code STREQUAL "Unsupported" OR NOT error STREQUAL "")
+        message(FATAL_ERROR "Ambiguous frame selector with ${source}")
+    endif()
+endforeach()
+
 set(case_count 0)
 set(failures "")
 function(check_arguments expected option value)

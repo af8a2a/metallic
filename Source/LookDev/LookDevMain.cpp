@@ -7,13 +7,18 @@
 #include "Editor/EditorApplication.h"
 #include "Editor/NsightLaunchOptions.h"
 #include "Runtime/Render/RenderSample.h"
+#include "FrameRecorder.h"
+#include "DebugSession.h"
 
 #include <SDL3/SDL.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -32,6 +37,13 @@
 namespace {
 
 constexpr const char* kDefaultLookDevSampleId = METALLIC_LOOKDEV_DEFAULT_SAMPLE;
+
+bool parseCount(std::string_view text, uint32_t minimum, uint32_t maximum, uint32_t& value)
+{
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    return result.ec == std::errc{} && result.ptr == text.data() + text.size() &&
+        value >= minimum && value <= maximum;
+}
 
 std::filesystem::path resolveProjectPath(std::string_view path)
 {
@@ -82,18 +94,22 @@ bool parseCameraOverride(const std::string& text, CameraOverride& out)
     std::string tok;
     while (std::getline(ss, tok, ',')) {
         try {
-            vals.push_back(std::stod(tok));
+            size_t consumed = 0;
+            const double value = std::stod(tok, &consumed);
+            if (consumed != tok.size() || !std::isfinite(value)) { return false; }
+            vals.push_back(value);
         } catch (...) {
             return false;
         }
     }
-    if (vals.size() != 6u && vals.size() != 7u) {
+    if ((vals.size() != 6u && vals.size() != 7u) || text.ends_with(',') ||
+        (vals.size() == 7u && (vals[6] < 5.0 || vals[6] > 150.0))) {
         return false;
     }
     out.active = true;
     out.eye = {vals[0], vals[1], vals[2]};
     out.center = {vals[3], vals[4], vals[5]};
-    out.fovDeg = (vals.size() == 7u) ? std::clamp(vals[6], 5.0, 150.0) : 45.0;
+    out.fovDeg = (vals.size() == 7u) ? vals[6] : 45.0;
     return true;
 }
 
@@ -103,11 +119,14 @@ int runOffscreenCapture(
     const std::string& hdriOverride,
     metallic::render::LookDevRenderPath renderPath,
     bool explicitRenderPath,
-    const std::filesystem::path& outPpmPath,
+    const std::filesystem::path& outputPath,
     uint32_t width,
     uint32_t height,
     uint32_t frames,
-    const CameraOverride& camOverride)
+    const CameraOverride& camOverride,
+    const metallic::lookdev::RecordOptions* record,
+    metallic::lookdev::DebugCase& plan,
+    bool debugControl)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -121,6 +140,9 @@ int runOffscreenCapture(
     if (!sceneOverride.empty() && !setRenderSampleScenePath(sample, sceneOverride, log)) {
         spdlog::error("[LookDevCapture] Failed to override scene '{}': {}", sceneOverride, log);
         return 1;
+    }
+    if (plan.enabled() && explicitRenderPath && !supportsLookDevRenderPaths(sample.graph)) {
+        throw debug::DebugError{"Unsupported", "This sample does not support render path selection"};
     }
     if (explicitRenderPath && supportsLookDevRenderPaths(sample.graph)) {
         if (!makeLookDevRenderGraph(sample.graph, renderPath, sample.graph, log)) {
@@ -152,25 +174,50 @@ int runOffscreenCapture(
         document.setEnvironment(env);
     }
 
+    if (plan.enabled()) {
+        plan.input("graph", sample.graphFilePath);
+        if (!sample.desc.scenePath.empty()) { plan.input("scene", resolveProjectPath(sample.desc.scenePath)); }
+        const auto& environment = document.environment();
+        if (environment.enabled && !environment.path.empty()) { plan.input("hdri", environment.path); }
+        if (!plan.replay.empty() && plan.replayInputs != plan.inputs) {
+            throw debug::DebugError{"InputChanged", "Graph, scene or environment changed since recording"};
+        }
+    }
     const auto taskInit = task::initializeTaskSystem({});
     if (!taskInit) { return 1; }
     struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
-    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        spdlog::error("[LookDevCapture] SDL initialization failed: {}", SDL_GetError());
+        return 1;
+    }
     struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
 
-    RenderGraphPreviewRenderer preview;
+    const bool recording = record && !outputPath.empty();
+    lookdev::FrameRecorder recorder;
+    RenderView view;
+    std::optional<RenderGraphPreviewRenderer> standalone;
+    std::optional<lookdev::DebugBundle> bundle;
+    auto& preview = plan.enabled() ? bundle.emplace(plan).preview() : standalone.emplace();
+    if (recording && !recorder.start(*record, outputPath, width, height)) { return 1; }
     if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
             {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
         spdlog::error("[LookDevCapture] Configure EnvironmentLightingSubsystem failed: {}", log);
         return 1;
     }
-    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
-        spdlog::error("[LookDevCapture] Preview init failed: {}", preview.lastLog());
+    const auto initialized = preview.initialize(plan.validation, true, false, plan.validation,
+        bundle ? bundle->validationSink() : ValidationSink{}, sample.desc.requiresStreamline);
+    if (!initialized) {
+        spdlog::error("[LookDevCapture] Preview init failed ({}): {}{}", resultToString(initialized), preview.lastLog(),
+            plan.validation ? " The case requires Vulkan synchronization validation and a debug messenger." : "");
         return 1;
     }
     preview.bindRuntimeScene(&document);
     preview.setEnvironment(document.environment());
-    preview.setLighting(document.lighting());
+    if (!preview.setLighting(document.lighting())) {
+        spdlog::error("[LookDevCapture] Invalid scene lighting");
+        return 1;
+    }
+    if (record && plan.fixedStep) { preview.subsystemHost()->setFixedEnvironmentStepSeconds(1.0 / record->fps); }
 
     // Build camera from explicit override or scene's authored primary camera
     constexpr double kPi = 3.14159265358979323846;
@@ -208,46 +255,107 @@ int runOffscreenCapture(
         cam["projection"] = selected->type == scene::CameraType::Orthographic ? "orthographic" : "perspective";
     }
 
-    RenderView view;
     if (!view.setCameraProperties(cam) || !view.setRenderResolution(width, height)) {
         spdlog::error("[LookDevCapture] Failed to configure RenderView");
         return 1;
     }
+    if (bundle) {
+        plan.prepareCamera(view);
+        cam = view.cameraProperties();
+    }
     view.setAdaptiveResolution(false);
     preview.bindRenderView(&view);
+    const ViewCamera initialCamera = view.camera();
 
     RenderGraph g = sample.graph;
+    if (bundle) { plan.prepareGraph(g); }
     for (const auto& node : g.nodes()) {
-        if (node.properties.contains("camera")) {
-            if (auto* mutNode = g.findNode(node.id)) {
-                mutNode->properties["camera"] = cam;
-            }
+        if (node.properties.contains("camera")) { g.findNode(node.id)->properties["camera"] = cam; }
+        if (record && plan.fixedStep && node.type == "AutoExposurePass") {
+            g.findNode(node.id)->properties["adaptationDeltaSeconds"] = 1.0 / record->fps;
         }
     }
     g.markDirty();
+    std::optional<lookdev::DebugSession> session;
+    if (bundle) { session.emplace(plan, *bundle, g, view, preview, document, debugControl); }
 
     const std::string outputRef = sample.desc.previewOutput.empty() ? "FinalBlit.color" : sample.desc.previewOutput;
     double lastGpuMs = 0.0;
-    const uint32_t totalFrames = std::max(frames, 1u);
-    for (uint32_t f = 0u; f < totalFrames; ++f) {
-        const bool readback = (f == totalFrames - 1u);
-        if (!preview.render(g, width, height, outputRef, readback)) {
-            spdlog::error("[LookDevCapture] Render failed on frame {}: {}", f, preview.lastLog());
+    const uint32_t warmup = record ? record->warmup : frames - 1u;
+    const uint32_t outputFrames = bundle ? plan.count : record ? frames : 1u;
+    const uint64_t totalFrames = uint64_t(warmup) + outputFrames;
+    for (uint64_t f = 0; f < totalFrames; ++f) {
+        const auto index = f >= warmup ? std::optional<uint32_t>(uint32_t(f - warmup)) : std::nullopt;
+        const bool readback = index && !plan.benchmark;
+        nlohmann::json changes = nlohmann::json::array();
+        if (bundle) {
+            bundle->prepare(index);
+            if (index) {
+                const auto previousCut = view.cutSerial();
+                plan.animate(view, *index);
+                if (previousCut != view.cutSerial()) { g.markDirty(); }
+            }
+        }
+        if (record && f > warmup && record->orbitDegrees != 0.0) {
+            // Sample [0, arc) from the initial pose so 360-degree loops have no duplicate endpoint.
+            const double angle = record->orbitDegrees * (kPi / 180.0) * double(f - warmup) / frames;
+            auto camera = initialCamera;
+            const double x = initialCamera.eye[0] - initialCamera.center[0];
+            const double z = initialCamera.eye[2] - initialCamera.center[2];
+            camera.eye[0] = float(camera.center[0] + x * std::cos(angle) + z * std::sin(angle));
+            camera.eye[2] = float(camera.center[2] + z * std::cos(angle) - x * std::sin(angle));
+            if (!view.setCamera(camera)) {
+                spdlog::error("[LookDevRecord] Invalid orbit camera at frame {}", f - warmup);
+                return 1;
+            }
+        }
+        if (session && index) { session->beforeRender(*index, changes); }
+        const auto startRender = std::chrono::steady_clock::now();
+        if (auto result = preview.render(g, width, height, outputRef, readback); !result) {
+            spdlog::error("[LookDevCapture] Render failed on frame {} ({}): {}", f, resultToString(result), preview.lastLog());
             return 1;
         }
-        std::vector<RenderGraphExecutionStats> stats;
-        if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
-            lastGpuMs = stats.back().gpuMilliseconds;
+        const auto renderMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startRender).count();
+        if (record && readback) {
+            if (preview.width() != width || preview.height() != height) {
+                spdlog::error("[LookDevRecord] Output {} is {}x{}, expected {}x{}", outputRef,
+                    preview.width(), preview.height(), width, height);
+                return 1;
+            }
+            if (recording && !recorder.write(preview.pixels())) { return 1; }
         }
+        auto stats = preview.collectCompletedGpuExecutionStats();
+        if (!stats) {
+            spdlog::error("[LookDevCapture] Cannot collect GPU stats: {}", resultToString(stats));
+            return 1;
+        }
+        if (!stats->empty()) { lastGpuMs = stats->back().gpuMilliseconds; }
+        if (bundle) { bundle->complete(index, f, view, *stats, changes, renderMs); }
+        if (session && index) { session->rendered(); }
     }
 
-    if (!writeRgba8Ppm(outPpmPath, preview.pixels(), width, height)) {
-        spdlog::error("[LookDevCapture] Failed to write {}", outPpmPath.string());
+    if (record) {
+        if (recording && !recorder.finish()) { return 1; }
+        if (bundle) {
+            session.reset();
+            bundle->finish(sample, outputRef, outputPath);
+        }
+        if (!recording) { return 0; }
+        const nlohmann::json receipt{
+            {"event", "LookDevRecord"}, {"file", lookdev::utf8Path(outputPath)}, {"sample", sampleId},
+            {"graph", g.name()}, {"format", record->gif ? "gif" : "mp4"},
+            {"output", outputRef}, {"width", width}, {"height", height}, {"frames", outputFrames},
+            {"warmup", warmup}, {"fps", record->fps}, {"orbitDegrees", record->orbitDegrees},
+            {"camera", cam}};
+        std::puts(receipt.dump().c_str());
+        return 0;
+    }
+    if (!writeRgba8Ppm(outputPath, preview.pixels(), width, height)) {
+        spdlog::error("[LookDevCapture] Failed to write {}", outputPath.string());
         return 1;
     }
-    preview.bindRenderView(nullptr);
     spdlog::info("[LookDevCapture] Saved '{}' ({}x{}, {} frames, lastGpu={:.2f} ms, output={})",
-        outPpmPath.string(), width, height, totalFrames, lastGpuMs, outputRef);
+        outputPath.string(), width, height, totalFrames, lastGpuMs, outputRef);
     return 0;
 }
 
@@ -263,9 +371,19 @@ void printUsage()
         "  --hdri <path>               Override the environment HDRI (.exr or .hdr)\n"
         "  --render-path <mode>        comparison | pathtrace | deferred\n"
         "  --capture <out.ppm>         Render headless borderless frame to <out.ppm> and exit\n"
-        "  --frames <N>                Number of convergence/streaming frames for --capture (default: 32)\n"
-        "  --width <W> --height <H>    Resolution for --capture (default: 1920x1080)\n"
-        "  --camera <ex,ey,ez,cx,cy,cz[,fov]> Override camera for --capture\n"
+        "  --record <out.mp4|out.gif>  Render an offline clip to a new file via FFmpeg\n"
+        "  --debug-bundle <new-dir>    Write indexed frames, graph, timings and requested GPU captures\n"
+        "  --case <case.json>          Run a version 1 debug case with --debug-bundle or --record\n"
+        "  --start-paused              Wait before output frame 0 with --debug-bundle --debug-control\n"
+        "  --replay <bundle>           Replay its verified case into a new --debug-bundle\n"
+        "  --until-frame <N>           End after zero-based output frame N and save that frame\n"
+        "  --frames <N>                Total renders for --capture (32), output frames for --record (3 seconds)\n"
+        "  --warmup <N>                Unrecorded frames before --record (default: 32)\n"
+        "  --fps <N>                   MP4: 1-240 (30), GIF: 1-50 (20)\n"
+        "  --orbit-degrees <angle>     Orbit around the camera target on world Y while recording\n"
+        "  --ffmpeg <executable>       Encoder for --record (default: ffmpeg on PATH)\n"
+        "  --width <W> --height <H>    64-7680 x 64-4320 (1920x1080, even dimensions for MP4)\n"
+        "  --camera <ex,ey,ez,cx,cy,cz[,fov]> Override camera for --capture or --record\n"
         "  --smoke-test                Render one frame and exit\n"
         "  --debug-control             Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization",
@@ -274,7 +392,7 @@ void printUsage()
 
 } // namespace
 
-int main(int argc, char** argv)
+int runLookDev(int argc, char** argv)
 {
     metallic::render::profiling::initializeRHIProfiling();
     metallic::NsightLaunchOptions nsightOptions;
@@ -287,9 +405,16 @@ int main(int argc, char** argv)
     std::string scenePath;
     std::string hdriPath;
     std::string captureOutPath;
+    std::string recordOutPath;
+    metallic::lookdev::RecordOptions record;
+    metallic::lookdev::DebugCase plan;
+    std::filesystem::path casePath;
+    bool caseOverrides = false;
+    bool hasRecordOptions = false;
+    bool explicitEncoder = false;
     uint32_t captureWidth = 1920u;
     uint32_t captureHeight = 1080u;
-    uint32_t captureFrames = 32u;
+    uint32_t captureFrames = 0;
     CameraOverride camOverride{};
     bool explicitSample = false;
     bool explicitRenderPath = false;
@@ -316,6 +441,7 @@ int main(int argc, char** argv)
             debugControl = true;
             continue;
         }
+        if (argument == "--start-paused") { plan.startPaused = true; continue; }
         if (argument == "--list-samples") {
             listSamples = true;
             continue;
@@ -330,8 +456,27 @@ int main(int argc, char** argv)
             explicitRenderPath = true;
             continue;
         }
+        if (argument == "--case" || argument == "--debug-bundle" || argument == "--replay" || argument == "--until-frame") {
+            if (++index >= argc || !argv[index][0] || std::string_view(argv[index]).starts_with("--")) {
+                spdlog::error("{} requires a value", argument);
+                return 1;
+            }
+            if (argument == "--debug-bundle") { plan.directory = argv[index]; }
+            if (argument == "--case") { casePath = argv[index]; }
+            if (argument == "--replay") { plan.replay = argv[index]; }
+            if (argument == "--until-frame") {
+                uint32_t frame;
+                if (!parseCount(argv[index], 0, UINT32_MAX, frame)) {
+                    spdlog::error("Invalid --until-frame");
+                    return 1;
+                }
+                plan.until = frame;
+            }
+            continue;
+        }
         if (argument == "--sample" || argument == "--scene" || argument == "--hdri" ||
-            argument == "--capture" || argument == "--frames" ||
+            argument == "--capture" || argument == "--frames" || argument == "--record" ||
+            argument == "--warmup" || argument == "--fps" || argument == "--orbit-degrees" || argument == "--ffmpeg" ||
             argument == "--width" || argument == "--height" || argument == "--camera") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty() ||
                 (argument != "--camera" && std::string_view(argv[index + 1]).starts_with("--"))) {
@@ -339,6 +484,7 @@ int main(int argc, char** argv)
                 return 1;
             }
             const std::string val = argv[++index];
+            if (argument != "--record" && argument != "--ffmpeg") { caseOverrides = true; }
             if (argument == "--sample") {
                 sampleId = val;
                 explicitSample = true;
@@ -348,15 +494,33 @@ int main(int argc, char** argv)
                 hdriPath = val;
             } else if (argument == "--capture") {
                 captureOutPath = val;
-            } else if (argument == "--frames") {
-                captureFrames = static_cast<uint32_t>(std::max(1, std::stoi(val)));
-            } else if (argument == "--width") {
-                captureWidth = static_cast<uint32_t>(std::clamp(std::stoi(val), 64, 7680));
-            } else if (argument == "--height") {
-                captureHeight = static_cast<uint32_t>(std::clamp(std::stoi(val), 64, 4320));
+            } else if (argument == "--record") {
+                recordOutPath = val;
             } else if (argument == "--camera") {
                 if (!parseCameraOverride(val, camOverride)) {
-                    spdlog::error("Invalid --camera '{}'; expected ex,ey,ez,cx,cy,cz[,fov]", val);
+                    spdlog::error("Invalid --camera '{}'; expected ex,ey,ez,cx,cy,cz[,fov] with FOV 5-150", val);
+                    return 1;
+                }
+            } else if (argument == "--ffmpeg") {
+                hasRecordOptions = true;
+                explicitEncoder = true;
+                record.ffmpeg = val;
+            } else if (argument == "--orbit-degrees") {
+                hasRecordOptions = true;
+                const auto end = val.data() + val.size();
+                const auto result = std::from_chars(val.data(), end, record.orbitDegrees);
+                if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(record.orbitDegrees)) {
+                    spdlog::error("Invalid --orbit-degrees '{}'", val);
+                    return 1;
+                }
+            } else {
+                if (argument == "--warmup" || argument == "--fps") { hasRecordOptions = true; }
+                if ((argument == "--frames" && !parseCount(val, 1, UINT32_MAX, captureFrames)) ||
+                    (argument == "--width" && !parseCount(val, 64, 7680, captureWidth)) ||
+                    (argument == "--height" && !parseCount(val, 64, 4320, captureHeight)) ||
+                    (argument == "--fps" && !parseCount(val, 1, 240, record.fps)) ||
+                    (argument == "--warmup" && !parseCount(val, 0, UINT32_MAX, record.warmup))) {
+                    spdlog::error("Invalid {} '{}'", argument, val);
                     return 1;
                 }
             }
@@ -367,6 +531,68 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    const bool recording = !recordOutPath.empty();
+    if (explicitEncoder && !recording) {
+        spdlog::error("--ffmpeg requires --record");
+        return 1;
+    }
+    const bool fromCase = !casePath.empty() || !plan.replay.empty();
+    if (fromCase && !plan.enabled() && recording) { plan.directory = recordOutPath + ".debug"; }
+    if (plan.startPaused && (!debugControl || !plan.enabled())) {
+        spdlog::error("--start-paused requires --debug-bundle and --debug-control");
+        return 1;
+    }
+    if ((fromCase || plan.until) && !plan.enabled()) {
+        spdlog::error("--case, --replay and --until-frame require --debug-bundle");
+        return 1;
+    }
+    if (fromCase) {
+        if (caseOverrides || explicitRenderPath) {
+            spdlog::error("Case inputs cannot be overridden. Edit a copy of the case to create a variant.");
+            return 1;
+        }
+        plan.load(casePath);
+        explicitSample = true;
+        sampleId = plan.spec.at("sample");
+        scenePath = plan.spec.value("scene", "");
+        hdriPath = plan.spec.value("hdri", "");
+        explicitRenderPath = plan.spec.contains("renderPath");
+        if (explicitRenderPath) {
+            const auto mode = plan.spec.at("renderPath");
+            if (mode == "deferred") { renderPath = metallic::render::LookDevRenderPath::DeferredOnly; }
+            else if (mode == "pathtrace") { renderPath = metallic::render::LookDevRenderPath::PathTraceOnly; }
+            else if (mode != "comparison") { spdlog::error("Invalid case renderPath"); return 1; }
+        }
+    }
+    if (recording || plan.enabled()) {
+        if (!captureOutPath.empty() || listSamples || smokeTest || (debugControl && !plan.enabled()) || waitForGraphicsDebugger) {
+            spdlog::error("--record cannot be combined with --capture, --list-samples, --smoke-test or interactive debugging");
+            return 1;
+        }
+        const auto extension = std::filesystem::path(recordOutPath).extension().string();
+        record.gif = SDL_strcasecmp(extension.c_str(), ".gif") == 0;
+        if (recording && !record.gif && SDL_strcasecmp(extension.c_str(), ".mp4") != 0) {
+            spdlog::error("--record expects a .mp4 or .gif file");
+            return 1;
+        }
+        if (plan.enabled()) {
+            plan.configure(captureWidth, captureHeight, captureFrames, record, recording);
+            if (debugControl && plan.benchmark) { spdlog::error("Benchmark mode excludes --debug-control"); return 1; }
+        }
+        if (recording && !record.gif && (captureWidth % 2 || captureHeight % 2)) {
+            spdlog::error("MP4 requires even --width and --height for YUV 4:2:0");
+            return 1;
+        }
+        if (record.gif && record.fps > 50) {
+            spdlog::error("GIF requires --fps between 1 and 50");
+            return 1;
+        }
+        if (!record.fps) { record.fps = record.gif ? 20u : 30u; }
+        if (!captureFrames) { captureFrames = 3u * record.fps; }
+    } else if (hasRecordOptions) {
+        spdlog::error("--warmup, --fps, --orbit-degrees and --ffmpeg require --record");
+        return 1;
+    }
     if (explicitRenderPath && !explicitSample) {
         metallic::render::RenderSampleLoadResult defaultSample;
         std::string defaultMessage;
@@ -396,18 +622,29 @@ int main(int argc, char** argv)
             return 1;
         }
     }
-    if (!captureOutPath.empty()) {
+    if (plan.enabled() && !fromCase) {
+        plan.spec["sample"] = sampleId;
+        if (!scenePath.empty()) { plan.spec["scene"] = scenePath; }
+        if (!hdriPath.empty()) { plan.spec["hdri"] = hdriPath; }
+        if (explicitRenderPath) {
+            using Path = metallic::render::LookDevRenderPath;
+            plan.spec["renderPath"] = renderPath == Path::Comparison ? "comparison" :
+                renderPath == Path::DeferredOnly ? "deferred" : "pathtrace";
+        }
+    }
+    if (recording || plan.enabled() || !captureOutPath.empty()) {
         return runOffscreenCapture(
             sampleId,
             scenePath,
             hdriPath,
             renderPath,
             explicitRenderPath,
-            captureOutPath,
+            recording ? recordOutPath : captureOutPath,
             captureWidth,
             captureHeight,
-            captureFrames,
-            camOverride);
+            captureFrames ? captureFrames : 32u,
+            camOverride,
+            recording || plan.enabled() ? &record : nullptr, plan, debugControl);
     }
     metallic::EditorApplication app;
     return app.run(
@@ -420,4 +657,16 @@ int main(int argc, char** argv)
         false,
         debugControl, false, warmupOptions.skip, renderPath, nullptr, false, warmupOptions.skipSample,
         hdriPath.empty() ? nullptr : hdriPath.c_str());
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return runLookDev(argc, argv);
+    } catch (const metallic::debug::DebugError& error) {
+        spdlog::error("[LookDev] {}: {}", error.code, error.message);
+    } catch (const std::exception& error) {
+        spdlog::error("[LookDev] {}", error.what());
+    }
+    return 1;
 }

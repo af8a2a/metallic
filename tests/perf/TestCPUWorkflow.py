@@ -11,6 +11,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+CPU_PINS = ['numpy==2.2.6', 'matplotlib==3.10.3', 'psutil==7.0.0', 'scipy==1.15.3',
+            'Pillow==11.3.0', 'jsonschema==4.26.0']
 
 
 def code_lines(source):
@@ -103,7 +105,7 @@ def contract_errors(workflow, script, requirements):
         configure_body = script.split(configure, 1)[1].split(") -LogName 'configure.log'", 1)[0]
         require(configure_body, configure_python, 'configured Python argument')
     pins = [line.strip() for line in code_lines(requirements).splitlines() if line.strip()]
-    if pins != ['numpy==2.2.6', 'matplotlib==3.10.3', 'psutil==7.0.0', 'scipy==1.15.3']:
+    if pins != CPU_PINS:
         errors.append('CPU dependency pins')
     require(script, "Invoke-LoggedNative -FilePath cmake -Arguments @(\n    '--preset', 'metallic-ci',", 'configure preset')
     for option in ('NVIDIA_SDKS', 'SPIRV_TOOLS', 'ISPC'):
@@ -218,7 +220,7 @@ class CPUWorkflowSourceTests(unittest.TestCase):
         self.reject('workflow', 'run: ./scripts/RunCPULane.ps1', 'run: echo omitted', 'lane script step')
 
     def test_cpu_manifest_pins_are_bounded(self):
-        for pin in ('numpy==2.2.6', 'matplotlib==3.10.3', 'psutil==7.0.0', 'scipy==1.15.3'):
+        for pin in CPU_PINS:
             with self.subTest(pin=pin):
                 self.reject('requirements', pin, '', 'CPU dependency pins')
                 self.reject('requirements', pin, pin.replace('==', '>='), 'CPU dependency pins')

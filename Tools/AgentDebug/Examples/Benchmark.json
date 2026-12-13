@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "mode": "benchmark",
+  "sample": "hdr-calibration",
+  "resolution": [256, 144],
+  "frames": 24,
+  "warmup": 8,
+  "fps": 30
+}

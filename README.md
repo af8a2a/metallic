@@ -182,6 +182,37 @@ cmake --build --preset metallic-full
 .\build-relwithdebinfo\Source\MetallicGroomSample.exe --compare-flagship Captures\GroomFlagship
 ```
 
+#### 离线录制 MP4 或 GIF
+
+`LookDev --record` 在同一次运行中连续渲染样例的预览输出，保留帧间历史，不采集桌面、编辑器 UI 或音频。需要包含 `libx264`（MP4）或 `palettegen`、`paletteuse`（GIF）的 FFmpeg。默认从 PATH 查找，也可追加 `--ffmpeg <可执行文件路径>`。已安装 `imageio-ffmpeg` 时可用 `python -c "import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())"` 查询路径。
+
+```powershell
+$lookdev = '.\build-relwithdebinfo\Source\LookDev.exe'
+$shot = @('--sample', 'lookdev-substance-library', '--render-path', 'deferred',
+          '--camera', '-4,4.3,14.2,0,3.4,0,35', '--orbit-degrees', '31.46')
+& $lookdev @shot --record .cache\materials.mp4 --width 1280 --height 720 --warmup 32 --fps 30 --frames 90
+& $lookdev @shot --record .cache\materials.gif --width 640 --height 360 --warmup 32 --fps 20 --frames 60
+```
+
+- `--record` 与 `--capture` 互斥。录制默认先预热 32 帧，随后输出 3 秒。`--frames` 只计入成片，截图模式仍计入全部渲染帧。`--warmup 0` 可记录启动过程。
+- MP4 默认 30 fps，宽高必须为偶数。无限循环 GIF 默认 20 fps，帧延迟以 10 毫秒为单位取整。推荐用 10、20 或 25 fps。
+- 默认保持相机不动。`--orbit-degrees` 围绕 `--camera` 的目标点沿世界 Y 轴旋转，正负值控制方向，360 度时不会重复首帧。镜头、环境时间和自动曝光按帧率推进，其他模拟沿用各自的时钟。离线回读和编码耗时不适合作为实时帧率依据。
+- 指定新文件名，目录会自动创建。成功时退出码为 0，日志中有一行 `event` 为 `LookDevRecord` 的 JSON，含路径、样例、相机、尺寸、帧数与帧率。失败返回非零，已有成品不会被覆盖。
+
+运行 `python tests/editor/RunLookDevRecordSmoke.py --executable $lookdev --ffmpeg <路径>` 可回归截图并解码检查两种录制格式。
+
+#### AI Agent 调试与验收
+
+在录制命令后追加 `--debug-bundle <新目录>` 可保存逐帧证据。也可用 JSON 用例在指定帧调整参数、触发前后帧留存、抓取纹理与缓冲区，或跟踪指定像素的 OpenPBR 样本。
+
+```powershell
+python -m pip install -r Tools/AgentDebug/requirements.txt
+python Tools/MetallicAgent.py run Tools/AgentDebug/Examples/Calibration.json --executable $lookdev --output .cache/calibration
+python Tools/MetallicAgent.py report .cache/calibration --output .cache/calibration-view
+```
+
+打开 `.cache/calibration-view/index.html` 检查画面与时间线。重放、定位首个差异、时序分析、独立性能实验、编辑器单步和只读 MCP 接入见[调试指南](Documentation/AgentDebug.md)。
+
 编辑器内也可通过顶部菜单 **Built-in Sample** 随时切换全部样例，或直接将 `.gltf` / `.glb` / `.usd` 场景与 `.metallic_graph.json` 管线资产拖入视口加载。
 
 ### 4. 运行测试

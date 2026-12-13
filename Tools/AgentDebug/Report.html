@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Metallic · 帧检查器</title>
+<style>
+:root{color-scheme:dark;--bg:#101317;--card:#191e24;--ink:#f1f4f7;--sub:#a8b5c2;--dim:#8494a4;--line:#303843;--accent:#66e4be;--gold:#ffbf75;--alert:#ff8e78;--mono:ui-monospace,"Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif}
+main{max-width:1540px;margin:auto;padding:0 4vw 40px}
+header,.row,.heading,.toolbar,.line,.group,.tag,.controls,.keybar{display:flex;align-items:center}
+header,.row,.heading,.toolbar,.line,.keybar{justify-content:space-between;gap:12px}
+header{min-height:70px;border-bottom:1px solid var(--line);flex-wrap:wrap;padding:12px 0}
+.brand{font-weight:700;letter-spacing:.18em;font-size:15px;gap:12px}
+.mark{display:flex;gap:3px;transform:skewX(-17deg);padding:0 3px}
+.mark i{display:block;width:7px;height:19px;background:var(--accent)}
+.mark i:nth-child(2){opacity:.72}.mark i:nth-child(3){opacity:.42}
+.sub,.minor,footer{color:var(--sub)}
+.minor{font-size:12px}
+.mono,.kpi strong,code,.badge,.ticks,.eyebrow{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.eyebrow{color:var(--dim);font-size:11px;letter-spacing:.12em;text-transform:uppercase}
+.sep{color:#546270;margin:0 7px}
+.tag,.badge{gap:7px;font-size:12px;white-space:nowrap;color:var(--accent);border:1px solid #34594f;border-radius:6px;background:#182e29;padding:5px 10px}
+.badge{padding:3px 7px}
+.warn{color:var(--gold);background:#312820;border-color:#634a31}
+.fail{color:var(--alert);background:#36231f;border-color:#69443b}
+.tag:before{content:"";display:block;border-radius:50%;width:6px;height:6px;background:currentColor}
+.heading{padding:24px 0 20px;flex-wrap:wrap}
+h1{font-size:clamp(19px,2vw,29px);font-weight:600;letter-spacing:-.02em;line-height:1.22;margin:0 0 6px;overflow-wrap:anywhere}
+h2,h3{font-size:15px;margin:0;font-weight:600}h3{font-size:13px}
+.keybar,.group,.controls{gap:8px;flex-wrap:wrap}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.kpi,.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;min-width:0;overflow:hidden}
+.kpi{padding:13px 18px;display:grid;gap:4px}
+.kpi span{font-size:12px;color:var(--sub)}
+.kpi strong{font-size:clamp(18px,1.55vw,24px);font-weight:500;letter-spacing:-.02em}
+.layout{display:grid;grid-template-columns:minmax(0,1.95fr) minmax(320px,1fr);gap:16px;align-items:start}
+.toolbar{padding:12px 15px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+button,select{font:inherit;font-size:13px;cursor:pointer;color:var(--ink);border:1px solid #3a4451;background:#232a32;padding:6px 11px;min-height:32px;border-radius:6px;max-width:100%}
+button:hover,select:hover{background:#32404b}
+button:disabled{opacity:.4;cursor:default}
+button[aria-pressed=true],.primary{background:var(--accent);border-color:var(--accent);color:#10221e;font-weight:600}
+button.primary:hover{background:#86f1ce}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+[hidden]{display:none!important}
+#layers{font:12px var(--mono);max-width:min(100%,355px);text-overflow:ellipsis}
+.stage{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:16/9;background:#0b0e12;overflow:hidden}
+.stage img{width:100%;height:100%;object-fit:contain;position:absolute;inset:0}
+#empty{font-size:13px;color:var(--dim)}
+#caption,#frameId{position:absolute;top:13px;left:14px;background:#11161dda;color:white;border:1px solid #ffffff22;font:12px var(--mono);border-radius:5px;padding:6px 9px;max-width:62%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#frameId{left:auto;right:14px}
+#caption{top:auto;bottom:13px}
+#swipe{position:absolute;bottom:12px;width:58%;left:21%}
+#guide{position:absolute;border-right:2px solid #fff;height:100%;pointer-events:none;filter:drop-shadow(0 1px 3px #000)}
+.controls{padding:12px 16px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.controls button{min-width:36px;font:15px var(--mono);padding:4px 8px}
+input[type=range]{accent-color:var(--accent);cursor:pointer;min-width:56px;flex:1}
+.timeline{padding:15px 16px 10px}
+.ticks{display:flex;gap:min(clamp(1px,.3vw,5px),var(--tick-gap));height:66px;align-items:end;margin-top:10px}
+.ticks button{height:100%;min-height:0;min-width:0;flex:1;padding:0;border:none;display:flex;background:none;position:relative;align-items:end}
+.ticks i{background:#455667;display:block;width:100%;border-radius:3px 3px 0 0}
+.ticks button.marked i{background:#b18859}.ticks button[aria-pressed=true] i,.ticks button:hover i{background:var(--accent)}
+.ticks button[aria-pressed=true]:after{content:"";position:absolute;inset:0 0 -4px;border-bottom:2px solid var(--accent)}
+.ticks button[data-tip]:hover:before{content:attr(data-tip);font-size:11px;background:#000;border:1px solid var(--line);border-radius:4px;padding:4px 7px;position:absolute;bottom:100%;right:0;z-index:2;white-space:nowrap}
+.ticks button:nth-child(-n+5):hover:before{right:auto;left:0}
+.timeline .minor{margin-top:8px}
+.tabs{display:flex;padding:0 16px;gap:18px;border-bottom:1px solid var(--line)}
+.tabs button{border:0;background:none;color:var(--sub);padding:15px 2px 12px;border-radius:0;border-bottom:2px solid transparent}
+.tabs button[aria-pressed=true]{background:none;color:var(--accent);border-bottom-color:var(--accent)}
+.panelBody{padding:16px;overflow-wrap:anywhere}
+#inspector{max-height:610px;min-height:340px;overflow-y:auto;scrollbar-color:#475565 transparent}
+.line{margin:6px 0 8px;align-items:baseline}
+.line strong{font-size:13px;line-height:1.4;font-weight:500}
+.line code,.line span:last-child{font-size:12px;text-align:right}
+.bar{height:5px;border-radius:3px;overflow:hidden;background:#283039;margin-bottom:16px}
+.bar i{height:100%;display:block;background:linear-gradient(90deg,#45a890,var(--accent));border-radius:3px}
+.note{font-size:12px;color:var(--sub);padding:12px 14px;border-radius:6px;background:#12181e;margin-top:14px;line-height:1.7}
+hr{border:none;border-top:1px solid var(--line);margin:14px 0}
+details{border-bottom:1px solid var(--line);padding:10px 0}
+summary{cursor:pointer;font-size:13px}
+pre{font:12px/1.6 var(--mono);padding:12px;border-radius:6px;background:#10161b;white-space:pre-wrap;word-break:break-word;color:#c0d8df;max-height:350px;overflow:auto}
+#review{margin-top:16px}.wide{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start}
+#review h2{margin-bottom:8px}
+#changeList{max-height:210px;overflow:auto}
+footer{font-size:12px;margin-top:22px;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+@media(max-width:940px){.layout{grid-template-columns:1fr}.wide{grid-template-columns:1fr}#inspector{min-height:0;max-height:none}.kpis{gap:8px}.kpi{padding:10px}main{padding:0 3vw 20px}}
+@media(max-width:580px){.kpis{grid-template-columns:1fr 1fr}.brand{font-size:13px}.heading{padding:16px 0}.minor{font-size:11px}.controls{padding:8px}.controls .mono{font-size:12px}.toolbar{padding:8px}.tabs{gap:14px}.stage{aspect-ratio:4/3}#caption{max-width:85%}.ticks{gap:min(2px,var(--tick-gap))}.ticks button:before{display:none}.keybar .minor{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="group brand"><span class="mark"><i></i><i></i><i></i></span> METALLIC <span class="sep">/</span><span class="eyebrow">Frame inspector</span></div>
+<div class="keybar"><span class="minor" id="integrity"></span><span class="tag" id="state"></span></div></header>
+<section class="heading"><div><h1 id="name"></h1><div id="subtitle" class="sub"></div></div><div class="group"><span class="badge" id="mode"></span><span class="badge" id="clock"></span></div></section>
+<section class="kpis" id="kpis"></section>
+<section class="layout"><article class="panel">
+<div class="toolbar"><div class="group" id="modes"></div><select id="layers" aria-label="查看资源"></select></div>
+<div class="stage" id="stage">
+<div id="empty">性能采样未启用图像回读</div>
+<img id="image" alt="选定帧预览" hidden><img id="reference" alt="基准画面" hidden>
+<div id="guide" hidden></div><span id="frameId"></span><span id="caption"></span>
+<input aria-label="基准与候选分界" type="range" id="swipe" min="0" max="100" value="50" hidden>
+</div>
+<div class="controls"><button aria-label="前一帧" id="prev">&#x2039;</button><button class="primary" aria-label="播放采样帧" id="play">&#9654;</button><button aria-label="后一帧" id="next">&#x203a;</button>
+<input type="range" aria-label="预览帧" id="seek" min="0" step="1"><span id="time" class="mono"></span></div>
+<div class="timeline"><div class="row"><h3>采样帧时间线</h3><select aria-label="时间线指标" id="signal"><option value="gpuMs">图 GPU · ms</option><option value="meanLuma">平均亮度</option><option value="lumaDelta">亮度变化</option><option value="rmse">图像 RMSE</option></select></div>
+<div class="ticks" id="bars"></div><div class="row minor"><span id="coverage"></span><span>橙色标记变更或触发帧</span></div></div>
+</article>
+<aside class="panel"><nav class="tabs"><button data-tab="timing">Pass 耗时</button><button data-tab="capture">资源</button><button data-tab="camera">相机与参数</button></nav><div class="panelBody" id="inspector"></div></aside></section>
+<section class="panel panelBody wide" id="review"><div><h2>验收信息</h2><div id="checks"></div></div><div><h2>变更与来源</h2><div id="changeList"></div><details><summary>输入与 SHA-256</summary><pre id="hashes"></pre></details></div></section>
+<footer><span>Metallic · 离线调试报告</span><span>← / → 切换采样帧 &nbsp; · &nbsp; 空格播放 &nbsp; · &nbsp; 画面指标基于原始数据</span></footer>
+</main>
+<script id="data" type="application/json">/*METALLIC_REPORT*/</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const data=JSON.parse($("data").textContent), frames=data.frames, s=data.summary, gate=data.comparison;
+const bench=s.mode==="benchmark", isFiniteNumber=x=>typeof x==="number"&&Number.isFinite(x);
+const fmt=(value,digits=3)=>isFiniteNumber(value)?value.toFixed(digits):"—";
+const make=(tag,cls,text)=>{const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el};
+const add=(parent,tag,cls,text)=>parent.appendChild(make(tag,cls,text));
+const line=(parent,label,value)=>{const el=add(parent,"div","line");add(el,"span","sub",label);add(el,"code","",value);return el};
+const note=(parent,text)=>add(parent,"div","note",text);
+const detail=(parent,label,body)=>{const el=add(parent,"details");add(el,"summary","",label);add(el,"pre","",JSON.stringify(body,null,2))};
+const set=(id,text)=>{$(id).textContent=text};
+const title={passed:"通过",inconclusive:"证据不足",failed:"存在差异",ok:"已生成"};
+let index=frames.findIndex(x=>x.frame===data.start), view=gate?"wipe":"current", tab=gate?"capture":"timing", timer=null;
+const label=f=>"F"+String(f.frame).padStart(4,"0");
+document.title=s.sample+" · Metallic 帧检查器";
+set("integrity","已核验 "+s.frames+" 帧 / "+data.integrity.checked.artifacts+" 份原始数据");
+const rawDifference=data.status==="passed"&&data.localization?.different>0;
+const result=gate?.status==="failed"?"图像未通过":data.status==="failed"?"检查失败":
+ rawDifference?"图像通过 · 数据有差异":data.status==="passed"?"图像通过":title[data.status];
+set("state",result);
+if(data.status==="failed")$("state").classList.add("fail");
+if(data.status==="inconclusive"||rawDifference)$("state").classList.add("warn");
+set("mode",bench?"性能采样":"诊断采集");set("clock",s.clock==="fixed"?"固定步长":"实时步长");
+set("name",s.sample);set("subtitle",s.graph+" · "+s.resolution.join(" × ")+" · "+s.fps+" fps · 预热 "+s.warmup+" 帧");
+const kpi=(name,value)=>{const el=add($("kpis"),"div","kpi");add(el,"span","",name);add(el,"strong","",value)};
+kpi("输出帧数",s.frames+" / "+fmt(s.frames/s.fps,2)+" s");
+if(gate){
+ kpi("超出阈值",gate.failedFrames+" / "+gate.frameCount);kpi("首次超出阈值",gate.firstFailure===null?"—":label({frame:gate.firstFailure}));
+ kpi("最大帧 RMSE",fmt(gate.worst[0].rmse,5));
+}else{
+ kpi("图 GPU 中位数",fmt(data.benchmark.timings.graphGpuMs?.median)+" ms");
+ kpi("图 GPU P95",fmt(data.benchmark.timings.graphGpuMs?.p95)+" ms");
+ kpi(bench?"有效计时帧":"无损帧数",String(bench?s.resolvedTimings:s.retained));
+}
+const buttons=gate?[["current","候选"],["reference","基准"],["wipe","左右对照"],["difference","差异图"]]:[["current",bench?"基准测试":"最终画面"]];
+for(const [value,text] of buttons){
+ const b=add($("modes"),"button","",text);b.dataset.mode=value;
+ b.onclick=()=>{view=value;paint()};
+}
+if(bench){$("signal").options[1].disabled=true;$("signal").options[2].disabled=true}
+if(!gate)$("signal").options[3].disabled=true;else $("signal").value="rmse";
+$("seek").max=frames.length-1;
+$("bars").style.setProperty("--tick-gap",(40/frames.length)+"%");
+set("coverage",frames.length+" / "+s.frames+" 帧预览");
+function paint(){
+ const f=frames[index], ref=$("reference"), guide=$("guide"), dividing=$("swipe");
+ const layer=f.layers[$("layers").value];
+ const source=layer||f.preview;
+ if(!source.reference)view="current";
+ const wipe=view==="wipe";
+ for(const b of $("modes").children){
+  b.setAttribute("aria-pressed",String(b.dataset.mode===view));
+  b.disabled=b.dataset.mode!=="current"&&!source.reference;
+ }
+ const src=source[wipe?"current":view];
+ $("image").hidden=!src;$("empty").hidden=!!src;
+ if(src)$("image").src=src;
+ ref.hidden=guide.hidden=dividing.hidden=!wipe;
+ if(wipe){
+  ref.src=source.reference;ref.style.clipPath="inset(0 "+(100-dividing.value)+"% 0 0)";
+  guide.style.left=dividing.value+"%";
+ }
+ $("caption").hidden=bench;$("caption").style.top=wipe?"13px":"";$("caption").style.bottom=wipe?"auto":"";
+ set("caption",wipe?"左 基准 · 右 候选":view==="difference"?"|Δ| · 0 – "+data.scale:layer?layer.view+" · ROI "+layer.region.join(", "):
+     f.retained?"RGB8 · "+s.resolution.join(" × "):"缩略图");
+ set("frameId",label(f)+" · "+fmt(f.time)+" s");
+}
+function inspect(){
+ const f=frames[index], panel=$("inspector");panel.replaceChildren();
+ document.querySelectorAll("[data-tab]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.tab===tab)));
+ if(tab==="timing"){
+  line(panel,"图 GPU",fmt(f.gpuMs)+" ms");
+  line(panel,"图 CPU",fmt(f.graphCpuMs)+" ms");line(panel,"离屏渲染",fmt(f.renderWallMs)+" ms");
+  add(panel,"hr");add(panel,"h3","eyebrow","GPU / Pass");
+  const nodes=[...f.passes].sort((a,b)=>(b.gpuMs??-1)-(a.gpuMs??-1));
+  const peak=Math.max(.000001,...nodes.map(n=>n.gpuMs||0));
+  for(const n of nodes){
+   const row=add(panel,"div","line");add(row,"strong","",n.name);add(row,"code","",fmt(n.gpuMs)+" ms");
+   row.title=n.type+" · CPU "+fmt(n.cpuMs)+" ms";
+   const bar=add(panel,"div","bar");add(bar,"i").style.width=(100*(n.gpuMs||0)/peak)+"%";
+  }
+  note(panel,(bench?"仅含离屏渲染。":"诊断采集会引入回读开销，耗时仅供定位。")+"各 Pass 可能并行执行，耗时不可相加。");
+ }else if(tab==="capture"){
+  line(panel,"调试执行编号",f.execution??"—");line(panel,"图版本",f.graphGeneration??"—");
+  line(panel,"计时执行编号",f.timingExecution);line(panel,"计时版本",f.profilingGeneration);
+  const layer=f.layers[$("layers").value], comparison=layer?layer.comparison:f.comparison;
+  if(comparison){
+   add(panel,"hr");add(panel,"h3","",layer?.resource||"最终画面");
+   line(panel,"SSIM",fmt(comparison.ssim,5));line(panel,"RMSE",fmt(comparison.rmse,5));line(panel,"差异像素",comparison.badPixels);
+  }
+  add(panel,"hr");add(panel,"h3","",f.artifacts.length+" 份原始数据");
+  for(const a of f.artifacts){
+   const delta=a.visibilityDelta;
+   if(delta?.status==="ok"){
+    note(panel,a.resource+" 在采集范围内有 "+delta.changedSlots+" 个槽位不同。当前可见性输出引用了 "+delta.referencedSlots+" 个槽位，其中 "+delta.changedReferencedSlots+" 个不同。");
+   }
+   detail(panel,a.resource+" · "+a.layout+(a.differentBytes?" · 字节不同":""),a);
+  }
+  if(!f.artifacts.length)note(panel,"此帧没有额外抓取。可通过重放指定帧和资源。");
+ }else{
+  line(panel,"镜头切换序号",f.cutSerial);
+  line(panel,"平均亮度",fmt(f.meanLuma,5));line(panel,"亮度变化",fmt(f.lumaDelta,5));
+  detail(panel,"相机位置与投影",f.camera);
+  for(const change of f.changes)detail(panel,change.op,change);
+  for(const v of f.observations)detail(panel,v.pass+" · "+v.checkpoint,v.values||v.omitted);
+ }
+}
+function chart(){
+ const key=$("signal").value, values=frames.map(f=>key==="rmse"?f.comparison?.rmse:f[key]);
+ const peak=Math.max(1e-9,...values.map(v=>v||0));$("bars").replaceChildren();
+ frames.forEach((f,i)=>{
+  const b=add($("bars"),"button",f.changes.length||s.trigger?.frame===f.frame?"marked":"");
+  b.dataset.tip=label(f)+" · "+fmt(values[i]);b.setAttribute("aria-label",b.dataset.tip);
+  b.setAttribute("aria-pressed",i===index);b.onclick=()=>jump(i);
+  add(b,"i").style.height=(values[i]===null?2:Math.max(5,values[i]/peak*100))+"%";
+ });
+}
+function jump(i){
+ index=Math.max(0,Math.min(frames.length-1,i));const f=frames[index];
+ const select=$("layers"), old=select.value;select.replaceChildren(new Option("最终画面 · 切换纹理",""));
+ for(const key of Object.keys(f.layers))select.add(new Option(key,key));
+ select.hidden=!Object.keys(f.layers).length; if(Object.hasOwn(f.layers,old))select.value=old;
+ $("seek").value=index;$("prev").disabled=index===0;$("next").disabled=index===frames.length-1;
+ set("time",f.frame+" / "+(s.frames-1));
+ Array.from($("bars").children).forEach((b,j)=>b.setAttribute("aria-pressed",j===index));
+ paint();inspect();
+}
+function toggle(){
+ if(timer){clearInterval(timer);timer=null;set("play","▶");return}
+ set("play","Ⅱ");timer=setInterval(()=>jump((index+1)%frames.length),Math.max(1000/s.fps,45));
+}
+$("prev").onclick=()=>jump(index-1);$("next").onclick=()=>jump(index+1);$("play").onclick=toggle;
+$("seek").oninput=e=>jump(Number(e.target.value));$("swipe").oninput=paint;
+$("layers").onchange=()=>{tab="capture";paint();inspect()};$("signal").onchange=chart;
+document.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>{tab=b.dataset.tab;inspect()});
+document.addEventListener("keydown",event=>{
+ if(["INPUT","SELECT","BUTTON","SUMMARY"].includes(event.target.tagName))return;
+ if(event.key==="ArrowRight")jump(index+1);else if(event.key==="ArrowLeft")jump(index-1);
+ else if(event.code==="Space"){event.preventDefault();toggle()}
+});
+const checks=$("checks");
+line(checks,"文件完整性","通过");line(checks,"图像对照",gate?title[gate.status]:"未设置基准");
+line(checks,"Vulkan 验证",data.validation?(data.validation.status==="failed"?"有错误":title[data.validation.status]):"未启用");
+line(checks,"性能验收",data.benchmark.eligible?"可用于离屏对照":"仅供诊断");
+if(s.trigger){
+ const t=s.trigger;
+ line(checks,"触发条件",t.metric+" · "+t.state);
+ if(t.frame!==null)line(checks,"触发位置",label(t)+" / 保留 "+t.first+" – "+t.last);
+}
+if(gate){
+ const loc=data.localization, point=loc.firstTexture;
+ note(checks,"图像阈值只检查最终画面。严格重放还会检查中间数据的原始字节。");
+ if(point){
+  line(checks,"首个采样差异",label(loc)+" · "+point.resource);
+  const idx=frames.findIndex(f=>f.frame===loc.frame);
+  if(idx>=0){
+   const jumpTo=add(checks,"button","","查看 "+point.at);
+   jumpTo.onclick=()=>{
+    tab="capture";view="wipe";$("layers").value="";jump(idx);
+    const name=point.resource+" @ "+point.at;
+    if(Object.hasOwn(frames[idx].layers,name)){
+     $("layers").value=name;$("layers").onchange();
+    }
+    $("image").scrollIntoView({block:"center"});
+   };
+  }
+  note(checks,"在此帧采集的 "+loc.compared+" 份匹配数据中，"+loc.different+" 份字节不同。采样点之间的变化需要进一步采集确认。");
+ }else if(loc.different){
+  line(checks,"中间数据差异",label(loc)+" · "+loc.different+" / "+loc.compared);
+  note(checks,"此帧已配对的中间数据有差异，未定位到不同的图像纹理。");
+ }else if(loc.status==="inconclusive"){
+  note(checks,"现有匹配纹理不足以定位差异。可在目标帧追加采集后重放。");
+ }
+ detail(checks,"中间数据逐字节对照",loc);
+ detail(checks,"对照阈值与最差帧",gate);
+}
+if(data.validation)detail(checks,"验证消息",data.validation);
+const changes=$("changeList");
+for(const [i,f] of frames.entries()){
+ for(const e of f.changes){
+  const b=add(changes,"button","",label(f)+" · "+(e.key||e.op)+" "+(e.value===undefined?"":JSON.stringify(e.value)));
+  b.style.margin="3px";b.onclick=()=>{tab="camera";jump(i)};
+ }
+}
+if(!changes.children.length)add(changes,"p","sub","预览帧没有记录参数修改。");
+set("hashes",JSON.stringify({inputs:data.inputs,case:data.caseSha256,executable:data.executableSha256,movie:data.recordingSha256},null,2));
+chart();jump(index);
+</script>
+</body>
+</html>

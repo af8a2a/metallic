@@ -363,6 +363,9 @@ void DebugCore::complete(std::string_view id, std::shared_ptr<const DebugCapture
 
 DebugValue DebugCore::enqueueCaptureLocked(const DebugValue& params, bool probe)
 {
+    if (params.contains("frame")) {
+        reject("Unsupported", "GPU jobs target the next eligible execution. Replay a case to capture a past frame.");
+    }
     if (graph_.empty() || graph_.value("state", "Ready") != "Ready") { reject("NotReady", "No compiled graph"); }
     const auto specifications = params.contains("batches") ? params.at("batches") : DebugValue::array({params});
     if (!specifications.is_array() || specifications.empty() || specifications.size() > limits_.commandsPerFrame) {
@@ -370,6 +373,9 @@ DebugValue DebugCore::enqueueCaptureLocked(const DebugValue& params, bool probe)
     }
     std::vector<DebugJob> pending;
     for (const auto& specification : specifications) {
+        if (specification.contains("frame")) {
+            reject("Unsupported", "Historical GPU capture requires replay");
+        }
         const auto resources = specification.value("resources", DebugValue::array());
         if (probe) {
             const auto valid = validateProbeSpecification(specification);
@@ -624,6 +630,13 @@ DebugValue DebugCore::describeGraphLocked() const
 
 DebugValue DebugCore::route(std::string_view method, const DebugValue& params)
 {
+    if (params.contains("frame") && (method == "watch.create" || method == "shader.watch")) {
+        reject("Unsupported", "A watch cannot sample historical GPU state. Replay the case.");
+    }
+    if (params.contains("frame") && params.contains("job") &&
+        (method == "eval" || method == "object.get" || method == "frame.latest")) {
+        reject("InvalidArgument", "Choose a retained snapshot or an explicit capture job");
+    }
     if (method == "perf.capabilities") {
         if (!params.empty()) { reject("InvalidArgument", "perf.capabilities takes no parameters"); }
         return perfCapabilities();

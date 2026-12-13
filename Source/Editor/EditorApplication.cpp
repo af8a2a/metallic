@@ -1,4 +1,5 @@
 #include "Editor/EditorApplicationInternal.h"
+#include "Runtime/Render/Debug/RenderControls.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
@@ -741,6 +742,8 @@ int EditorApplication::run(
         return 1;
     }
 
+    // Environment-only instrumentation (including shader traces) remains read-only.
+    auto mailbox = enableDebugControl && !smokeTest ? std::make_shared<debug::DebugFrameControl>() : nullptr;
     if (enableDebugControl || environmentFlagEnabled("METALLIC_DEBUG_CONTROL") || environmentFlagEnabled("METALLIC_SHADER_TRACE")) {
         try {
             debug::DebugLimits limits;
@@ -756,7 +759,7 @@ int EditorApplication::run(
                 limits.commandsPerFrame = values.value("commandsPerFrame", limits.commandsPerFrame);
             }
             debugRuntime_ = std::make_unique<render::RenderDebugRuntime>(limits);
-            const auto started = debugRuntime_->start();
+            const auto started = debugRuntime_->start(mailbox);
             if (!started) {
                 spdlog::error("Debug control startup failed: {}", started.error().message);
                 debugRuntime_.reset();
@@ -984,6 +987,7 @@ int EditorApplication::run(
     }
 
     uint64_t nsightFrameIndex = 0;
+    render::control::RenderControls controls(renderGraph_, viewportView_);
     while (running_) {
         if (fullRoamRequested_) {
             fullRoamRequested_ = false;
@@ -1016,9 +1020,15 @@ int EditorApplication::run(
 
         if (debugRuntime_) {
             debugRuntime_->poll();
-            debugRuntime_->core().setEngineState({{"state", (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) ? "Minimized" : "Running"},
+            if (mailbox) {
+                controls.nextFrame = submittedFrameIndex_;
+                mailbox->service([&](const auto& op, const auto& args) { return controls.command(op, args); });
+            }
+            debugRuntime_->core().setEngineState({{"state", controls.waiting() ? "Paused" :
+                    (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) ? "Minimized" : "Running"},
                 {"editorSubmittedFrame", submittedFrameIndex_}, {"historyFrame", historyFrameIndex_},
                 {"resourceInspector", resourceInspector_.diagnostics()}});
+            if (controls.waiting()) { SDL_Delay(10); continue; }
         }
         if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0) {
             auto profileScope = profiler_.idleScope("Minimized Wait");
@@ -1031,6 +1041,7 @@ int EditorApplication::run(
         {
             auto profileScope = profiler_.scope("Render Frame");
             renderFrame();
+            if (mailbox && submittedFrameIndex_ != controls.nextFrame) { controls.rendered(); }
         }
     }
 
