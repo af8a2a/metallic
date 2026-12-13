@@ -487,6 +487,7 @@ public:
             constexpr std::array<float, 4> tint{.97f, .02f, .035f, .38f};
             constexpr uint32_t samples = 12 * 30 * kBlendPhases;
             enum class Source { SRGBFactor, Neutral, LinearFactor, PNG, LinearPNG, AP1PNG, BC7SRGB, BC7UNORM };
+            std::map<Source, std::vector<float>> transmittance;
             const auto capture = [&](const std::string& name, Source encoding) {
                 const bool linear = encoding == Source::LinearFactor || encoding == Source::BC7UNORM;
                 const bool ktx = encoding == Source::BC7SRGB || encoding == Source::BC7UNORM;
@@ -601,6 +602,35 @@ public:
                 output.write(reinterpret_cast<const char*>(mask.data()), mask.size());
                 output.close();
                 require(bool(output), name+": cannot write BLEND mask");
+
+                // Reuse the same single-layer fixture and camera for the analytical path.
+                const auto* raster = graph.findNode("Raster");
+                const auto* deferred = graph.findNode("Deferred");
+                auto rasterProperties = raster->properties;
+                rasterProperties["oitAlphaBlend"] = true;
+                rasterProperties["oitNodeBudget"] = 65536;
+                auto deferredProperties = deferred->properties;
+                deferredProperties["shadeOitAlphaBlend"] = true;
+                require(graph.setNodeProperties(raster->id, std::move(rasterProperties)) &&
+                    graph.setNodeProperties(deferred->id, std::move(deferredProperties)), name+": cannot enable OIT");
+                require(graph.addEdge("Raster.oitHead", "Deferred.oitHead") &&
+                    graph.addEdge("Raster.oitNodes", "Deferred.oitNodes") &&
+                    graph.markOutput("Deferred.transparentLayer"), name+": cannot connect OIT");
+                require(bool(preview.render(graph, 256, 128, "Output.color", false)), preview.lastLog());
+                std::vector<std::byte> layer;
+                Format format{};
+                require(bool(preview.readbackOutput("Deferred.transparentLayer", layer, &format)), preview.lastLog());
+                require(format == Format::RGBA16Sfloat && layer.size() == 256 * 128 * 8, name+": unexpected OIT layer");
+                auto& alpha = transmittance[encoding];
+                for (uint32_t y = 49; y < 79; ++y) {
+                    for (uint32_t x = 122; x < 134; ++x) {
+                        uint16_t half;
+                        std::memcpy(&half, layer.data() + ((y * 256 + x) * 4 + 3) * sizeof(half), sizeof(half));
+                        const float value = meshopt_dequantizeHalf(half);
+                        require(value > 0 && value < 1, name+": missing partial OIT transmittance");
+                        alpha.push_back(value);
+                    }
+                }
                 return mask;
             };
             const auto differences = [](const auto& a, const auto& b) {
@@ -623,6 +653,19 @@ public:
             const auto ap1PngError = differences(srgb, ap1Png);
             const auto srgbError = differences(srgb, bcSrgb);
             const auto linearError = differences(linear, bcLinear);
+            const auto oitError = [&](Source a, Source b) {
+                float error = 0;
+                for (size_t i = 0; i < transmittance.at(a).size(); ++i) {
+                    error = std::max(error, std::abs(transmittance.at(a)[i] - transmittance.at(b)[i]));
+                }
+                return error;
+            };
+            const float oitControl = oitError(Source::SRGBFactor, Source::LinearFactor);
+            const float oitEquivalent = std::max({oitError(Source::SRGBFactor, Source::Neutral),
+                oitError(Source::SRGBFactor, Source::PNG), oitError(Source::SRGBFactor, Source::AP1PNG),
+                oitError(Source::SRGBFactor, Source::BC7SRGB), oitError(Source::LinearFactor, Source::LinearPNG),
+                oitError(Source::LinearFactor, Source::BC7UNORM)});
+            evidence["oitMaxTransmittanceError"] = {{"transferControl", oitControl}, {"equivalent", oitEquivalent}};
             evidence["samples"] = samples;
             evidence["differences"] = {{"transferControl", control}, {"Neutral", factorError}, {"PNG", pngError},
                 {"LinearPNG", linearPngError}, {"AP1PNG", ap1PngError},
@@ -632,6 +675,9 @@ public:
             report.close();
             require(bool(report), "Cannot write BLEND coverage comparison");
             require(control > samples/100, "BLEND did not respond to different linear albedos");
+            // Opacity and final transmittance are each rounded to binary16.
+            require(oitControl > .005f && oitEquivalent <= .001f,
+                "OIT coverage does not preserve working-space luminance: " + evidence.dump());
             // Allow a small number of threshold crossings for hardware sRGB
             // conversion and floating-point rounding at the color boundary.
             require(factorError <= samples / 1000 && pngError <= samples / 1000 &&

@@ -194,13 +194,13 @@ bool writeRgba8Ppm(const std::filesystem::path& path, const std::vector<uint32_t
     return out.good();
 }
 
-struct DlssSrOverrides {
+struct DLSSSROverrides {
     std::string preset;
     float antiGhostingStrength = -1.0f;
     float movingBlendBias = -1.0f;
 };
 
-void applyDlssSrOverrides(metallic::render::RenderGraph& g, const DlssSrOverrides& overrides)
+void applyDlssSrOverrides(metallic::render::RenderGraph& g, const DLSSSROverrides& overrides)
 {
     if (auto* dlss = g.findNode("DLSSSR")) {
         if (!overrides.preset.empty()) {
@@ -221,7 +221,7 @@ int runFullBodyCapture(
     const std::string& hdriOverride,
     const metallic::render::CharacterRigRuntimeControls& rigControls,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides,
+    const DLSSSROverrides& dlssOverrides,
     bool oitAngleSweep = false)
 {
     using namespace metallic;
@@ -470,7 +470,7 @@ int runSmpMotionCapture(
     const std::string& hdriOverride,
     const metallic::render::CharacterRigRuntimeControls& rigControls,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -605,7 +605,7 @@ int runTimelineCapture(
     const metallic::render::CharacterRigRuntimeControls& rigControls,
     const std::filesystem::path& outDir,
     bool walkCycleMode,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -767,7 +767,7 @@ int runFacialExpressionsCapture(
     const std::string& hdriOverride,
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -970,7 +970,7 @@ int runStudioShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& baseStudioControls,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -1262,7 +1262,7 @@ int runHairShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& baseStudioControls,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -1502,7 +1502,7 @@ int runCameraShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& baseStudioControls,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -1809,7 +1809,7 @@ int runM35ShowcaseCapture(
     const metallic::render::CharacterRigRuntimeControls& baseRigControls,
     const metallic::render::StudioLightingControls& baseStudioControls,
     const std::filesystem::path& outDir,
-    const DlssSrOverrides& dlssOverrides)
+    const DLSSSROverrides& dlssOverrides)
 {
     using namespace metallic;
     using namespace metallic::render;
@@ -1925,7 +1925,7 @@ int runM35ShowcaseCapture(
         preview.setLighting(evalLighting);
     }
 
-    struct ShotGpuTimings {
+    struct ShotGPUTimings {
         double totalMs = 0.0;
         double dofMs = 0.0;
         double vbufferMs = 0.0;
@@ -1946,7 +1946,7 @@ int runM35ShowcaseCapture(
         uint32_t frameCount,
         float liftY,
         float& outFocusM,
-        ShotGpuTimings& outTimings) -> bool {
+        ShotGPUTimings& outTimings) -> bool {
         const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, isMetricScene);
         const CharacterRigSubsystem* rigBefore = preview.subsystemHost()->get<CharacterRigSubsystem>();
         const float autoFocusM = computeAutoFocusDistanceM(cam, liftY, isMetricScene, &document, rigBefore);
@@ -2070,7 +2070,7 @@ int runM35ShowcaseCapture(
         dof.bokehHighlightBoost = s.highlightBoost;
 
         float usedFocusM = dof.focusDistanceM;
-        ShotGpuTimings timings{};
+        ShotGPUTimings timings{};
         if (!renderConfiguredShot(s.filename, cc, dof, kWarmupFrames, baseLiftY, usedFocusM, timings)) {
             return 1;
         }
@@ -2204,7 +2204,7 @@ int runM35ShowcaseCapture(
     styledDoF.bokehHighlightBoost = 0.45f;
 
     float refFocusM = 1.8f;
-    ShotGpuTimings refTimings{};
+    ShotGPUTimings refTimings{};
     if (!renderConfiguredShot("08_Preset_Reference", styledCamera, styledDoF, kWarmupFrames, baseLiftY, refFocusM, refTimings)) {
         return 1;
     }
@@ -2286,7 +2286,7 @@ int runM35ShowcaseCapture(
     resetDoF.focusDistanceM = 4.5f;
 
     float resetFocusM = 4.5f;
-    ShotGpuTimings resetTimings{};
+    ShotGPUTimings resetTimings{};
     if (!renderConfiguredShot("Preset_ResetCheck", resetCamera, resetDoF, 8u, baseLiftY, resetFocusM, resetTimings)) {
         return 1;
     }
@@ -2321,7 +2321,7 @@ int runM35ShowcaseCapture(
     }
 
     float reloadFocusM = 1.8f;
-    ShotGpuTimings reloadTimings{};
+    ShotGPUTimings reloadTimings{};
     if (!renderConfiguredShot("09_Preset_Reloaded", loadedPreset->camera, loadedPreset->dof, kWarmupFrames, baseLiftY, reloadFocusM, reloadTimings)) {
         return 1;
     }
@@ -2418,7 +2418,7 @@ int main(int argc, char** argv)
     std::optional<metallic::render::CharacterCameraControls> initialCameraOverride;
     std::optional<float> dofFstopOverride;
     std::optional<float> dofFocusOverride;
-    DlssSrOverrides dlssOverrides{};
+    DLSSSROverrides dlssOverrides{};
     metallic::render::StudioLightingControls studioLightingControls{};
     metallic::render::CharacterRigRuntimeControls rigControls{};
     bool explicitBreathingFlag = false;
