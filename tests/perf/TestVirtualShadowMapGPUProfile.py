@@ -9,6 +9,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools/Perf"))
 import VirtualShadowMapGPUProfile as profile
+import VirtualShadowMapLightCosts as costs
 import VirtualShadowMapMarkerProfile as marker_profile
 
 
@@ -90,6 +91,53 @@ def retotal_build(row):
     diagnostic = row["shadow"]["gpuBuildDiagnostics"]
     diagnostic["totals"] = {name: sum(face["counters"][name] for face in diagnostic["faces"]) for name in profile.BUILD_COUNTERS}
     return row
+
+
+class LightCostTests(unittest.TestCase):
+    def test_fixed_scene_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = Path(tmp) / "inputs"
+            costs.prepare_inputs(inputs)
+            scenes, graphs = [], []
+            for arm in ("Sun", "Spot"):
+                case = costs.read(inputs / f"{arm}-timing.json")["cases"][0]
+                self.assertNotIn("lighting", case)
+                self.assertNotIn("environment", case)
+                self.assertFalse(case["shadowWorkDiagnostics"])
+                self.assertFalse(case["temporalJitter"])
+                scene = costs.read(case["scene"])
+                world = scene["world"]
+                self.assertEqual(world["environment"]["sun"].pop("enabled"), arm == "Sun")
+                lights = world["lighting"].pop("lights")
+                self.assertEqual([light["type"] for light in lights], ["spot"] if arm == "Spot" else [])
+                graph = costs.read(inputs / case["graph"])
+                for node in graph["nodes"]:
+                    if node["name"] in ("VBuffer", "Deferred"):
+                        self.assertEqual(node["properties"].pop("path"), case["scene"])
+                scenes.append(scene)
+                graphs.append(graph)
+            self.assertEqual(scenes[0], scenes[1])
+            self.assertEqual(graphs[0], graphs[1])
+
+    def test_reject_disabled_or_additional_lights(self):
+        row = add_work(frame(1), version=7)
+        row["shadow"]["entries"] = [{"kind": 0, "faceCount": 1, "status": 0},
+                                    {"kind": 1, "faceCount": 1, "status": 1}]
+        self.assertGreater(costs.check_light(row, "Spot")["projectionRays"], 0)
+        with self.assertRaisesRegex(ValueError, "one admitted"):
+            costs.check_light(row, "Sun")
+        row["shadow"]["entries"][0]["status"] = 1
+        with self.assertRaisesRegex(ValueError, "one admitted"):
+            costs.check_light(row, "Spot")
+
+    def test_stage_share_uses_owning_frame(self):
+        rows = [profile.profile_frame(frame(1, faces=1, scale=scale)) for scale in (1, 2, 3)]
+        for row, duration in zip(rows, (10, 100, 30)):
+            row["shadowsMs"] = duration
+        self.assertAlmostEqual(costs.summarize(rows)["markPercent"], 10.)
+        rows[0]["shadowsMs"] = 0
+        with self.assertRaisesRegex(ValueError, "positive"):
+            costs.summarize(rows)
 
 
 class GPUProfileTests(unittest.TestCase):
