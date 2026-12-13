@@ -110,6 +110,11 @@ icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/RunMetallic.ps1 -Target HighQualityCharacter"
 
 [[actions]]
+name = "HighQualityCharacter - Gemini Walk"
+icon = "run"
+command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target HighQualityCharacter -ProgramArguments @('--lumen-dlss', '--lookdev-preset', 'Asset/Characters/Gemini/GeminiWalk.lookdev_preset.json')\""
+
+[[actions]]
 name = "HighQualityCharacter - Annie FullBody Fawnia PBR"
 icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target HighQualityCharacter -ProgramArguments @('--character', 'anniefullbody-fawniapbr')\""
@@ -118,6 +123,11 @@ command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"
 name = "HighQualityCharacter - Annie FullBody Sherwood Huntress"
 icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target HighQualityCharacter -ProgramArguments @('--character', 'anniefullbody-sherwoodhuntress')\""
+
+[[actions]]
+name = "HighQualityCharacter - Annie FullBody COCO Witchiness"
+icon = "run"
+command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target HighQualityCharacter -ProgramArguments @('--character', 'anniefullbody-cocowitchiness')\""
 
 [[actions]]
 name = "Metallic Smoke Test"
