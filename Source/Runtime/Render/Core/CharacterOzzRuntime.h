@@ -178,14 +178,16 @@ public:
     Result<uint32_t> ensureClipFromMcAnim(
         const CharacterAnimationClip& clip,
         const std::vector<CharacterOzzBoneDesc>& baseBones,
-        std::string* outError = nullptr);
+        std::string* outError = nullptr,
+        bool forceRebuild = false);
 
     // M5.2 Ensure a true delta Additive Animation exists (via AdditiveAnimationBuilder + AnimationOptimizer)
     // cached as sibling <stem>.additive.ozz for zero-overhead BlendingJob::additive_layers!
     Result<uint32_t> ensureAdditiveClipFromMcAnim(
         const CharacterAnimationClip& clip,
         const std::vector<CharacterOzzBoneDesc>& baseBones,
-        std::string* outError = nullptr);
+        std::string* outError = nullptr,
+        bool forceRebuild = false);
 
     // Load a native standard .ozz animation archive (e.g., from gltf2ozz / fbx2ozz / cached .ozz).
     Result<uint32_t> loadNativeOzzClip(

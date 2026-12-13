@@ -1457,17 +1457,17 @@ void EditorApplication::drawCharacterRigPanel()
             compPct,
             st.lastAnimEvalMicroseconds,
             (st.lastOzzEvalMicroseconds > 0.0f && st.lastLegacyEvalMicroseconds > 0.0f) ? " A/B" : "");
-        if (st.ozzPartialLayerActive || st.ozzAdditiveLayerActive || st.ozzTwoBoneIkActive || st.ozzAimIkActive) {
+        if (st.ozzPartialLayerActive || st.ozzAdditiveLayerActive || st.ozzTwoBoneIkActive || st.ozzAimIkActive || st.ozzFootLockActive) {
             ImGui::TextDisabled(
-                "  M5.2 Live: Partial=%s (%u j) | Add=%s | IK2B=%s (L:%s R:%s) | IKAim=%s (%s)",
+                "  M5.2/5.3: Partial=%s(%uj) | Add=%s | IK2B=%s | Aim=%s | FootLock L:%.0f%%/R:%.0f%% Drop:%.1fmm",
                 st.ozzPartialLayerActive ? render::characterOzzPartialMaskName(st.ozzPartialMask) : "off",
                 st.ozzPartialLayerActive ? st.ozzPartialMaskedJointCount : 0u,
                 st.ozzAdditiveLayerActive ? st.ozzAdditiveClipLabel.c_str() : "off",
                 st.ozzTwoBoneIkActive ? "on" : "off",
-                st.ozzLeftLegIkReached ? "ok" : "-",
-                st.ozzRightLegIkReached ? "ok" : "-",
-                st.ozzAimIkActive ? "on" : "off",
-                st.ozzAimIkReached ? "lock" : "-");
+                st.ozzAimIkActive ? (st.ozzAimIkReached ? "ok" : "lim") : "off",
+                st.ozzLeftFootLockWeight * 100.0f,
+                st.ozzRightFootLockWeight * 100.0f,
+                st.ozzPelvisDropMeters * 1000.0f);
         }
     }
     if (st.hasRigLogicDna) {
@@ -1782,6 +1782,49 @@ void EditorApplication::drawCharacterRigPanel()
                 if (ctrl.ozzAimIkEnabled) {
                     ImGui::SameLine();
                     ImGui::TextDisabled(st.ozzAimIkActive ? (st.ozzAimIkReached ? "[Locked]" : "[Clamped]") : "[Standby]");
+                }
+
+                // 4. M5.3 Foot-Locking (Anti-Slide), Pelvis Drop Compensation & Ankle Floor Alignment
+                ImGui::Separator();
+                ctrlChanged |= ImGui::Checkbox("Foot-Locking Anti-Slide (M5.3)##OzzM53", &ctrl.ozzFootLockEnabled);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "Hysteresis XZ foot-locking during turns/transitions/idle + vertical stance floor-lock & pelvis drop compensation.");
+                }
+                if (ctrl.ozzFootLockEnabled) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("[L:%.0f%% R:%.0f%% Drop:%.1fmm]",
+                        st.ozzLeftFootLockWeight * 100.0f,
+                        st.ozzRightFootLockWeight * 100.0f,
+                        st.ozzPelvisDropMeters * 1000.0f);
+                    ctrlChanged |= ImGui::SliderFloat("Foot-Lock Weight##OzzM53", &ctrl.ozzFootLockWeight, 0.0f, 1.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Max Pelvis Drop##OzzM53", &ctrl.ozzFootPelvisDropMaxM, 0.0f, 0.07f, "%.3f m");
+                }
+                ctrlChanged |= ImGui::Checkbox("Ankle Floor Alignment & Toe Guard##OzzM53", &ctrl.ozzFootAnkleAlignEnabled);
+                if (ctrl.ozzFootAnkleAlignEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Ankle Align Strength##OzzM53", &ctrl.ozzFootAnkleAlignStrength, 0.0f, 1.0f, "%.2f");
+                }
+
+                // 5. M5.3 Batch Offline .ozz + .additive.ozz Pre-Bake
+                ImGui::Separator();
+                if (ImGui::Button("Pre-Bake All .ozz + .additive.ozz##OzzM53")) {
+                    const auto bakeSum = rig->prebakeAllDiscoveredOzzClips(/*includeAdditive=*/true, /*forceRebuild=*/false);
+                    const double pct = (bakeSum.totalSourceBytes > 0u)
+                        ? (100.0 * static_cast<double>(bakeSum.totalBaseOzzBytes) / static_cast<double>(bakeSum.totalSourceBytes))
+                        : 0.0;
+                    char msgBuf[256];
+                    std::snprintf(msgBuf, sizeof(msgBuf),
+                        "Pre-baked %u clips in %.0fms | Base: %u hit/%u new (%.1f KiB, %.1f%%) | Add: %u hit/%u new (%.1f KiB)",
+                        bakeSum.totalClips, bakeSum.elapsedMs,
+                        bakeSum.baseCacheHits, bakeSum.baseNewlyBaked,
+                        static_cast<double>(bakeSum.totalBaseOzzBytes) / 1024.0, pct,
+                        bakeSum.additiveCacheHits, bakeSum.additiveNewlyBaked,
+                        static_cast<double>(bakeSum.totalAdditiveOzzBytes) / 1024.0);
+                    animationClipStatus_ = msgBuf;
+                    viewportPreviewNeedsRender_ = true;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Batch-bakes all discovered .mcanim.bin clips into sibling .ozz and .additive.ozz caches on disk.");
                 }
                 ImGui::TreePop();
             }

@@ -179,6 +179,15 @@ struct CharacterLookDevRigState {
     bool ozzTwoBoneIkEnabled = true;
     float ozzLegIkSoften = 0.97f;
     bool ozzAimIkEnabled = true;
+    // M5.3 ozz Foot-Locking, Pelvis Drop Compensation & Ankle Floor Alignment
+    bool ozzFootLockEnabled = true;
+    float ozzFootLockWeight = 1.0f;
+    float ozzFootLockEngageHeightM = 0.028f;
+    float ozzFootLockReleaseHeightM = 0.055f;
+    float ozzFootLockEngageSpeedMps = 0.55f;
+    bool ozzFootAnkleAlignEnabled = true;
+    float ozzFootAnkleAlignStrength = 0.88f;
+    float ozzFootPelvisDropMaxM = 0.035f;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -972,6 +981,14 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.ozzTwoBoneIkEnabled = controls.ozzTwoBoneIkEnabled;
     state.ozzLegIkSoften = controls.ozzLegIkSoften;
     state.ozzAimIkEnabled = controls.ozzAimIkEnabled;
+    state.ozzFootLockEnabled = controls.ozzFootLockEnabled;
+    state.ozzFootLockWeight = controls.ozzFootLockWeight;
+    state.ozzFootLockEngageHeightM = controls.ozzFootLockEngageHeightM;
+    state.ozzFootLockReleaseHeightM = controls.ozzFootLockReleaseHeightM;
+    state.ozzFootLockEngageSpeedMps = controls.ozzFootLockEngageSpeedMps;
+    state.ozzFootAnkleAlignEnabled = controls.ozzFootAnkleAlignEnabled;
+    state.ozzFootAnkleAlignStrength = controls.ozzFootAnkleAlignStrength;
+    state.ozzFootPelvisDropMaxM = controls.ozzFootPelvisDropMaxM;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1086,6 +1103,14 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.ozzTwoBoneIkEnabled = state.ozzTwoBoneIkEnabled;
     inOutControls.ozzLegIkSoften = detail::finiteOrClamp(state.ozzLegIkSoften, 0.97f, 0.85f, 1.0f);
     inOutControls.ozzAimIkEnabled = state.ozzAimIkEnabled;
+    inOutControls.ozzFootLockEnabled = state.ozzFootLockEnabled;
+    inOutControls.ozzFootLockWeight = detail::finiteOrClamp(state.ozzFootLockWeight, 1.0f, 0.0f, 1.0f);
+    inOutControls.ozzFootLockEngageHeightM = detail::finiteOrClamp(state.ozzFootLockEngageHeightM, 0.028f, 0.005f, 0.08f);
+    inOutControls.ozzFootLockReleaseHeightM = detail::finiteOrClamp(state.ozzFootLockReleaseHeightM, 0.055f, 0.015f, 0.14f);
+    inOutControls.ozzFootLockEngageSpeedMps = detail::finiteOrClamp(state.ozzFootLockEngageSpeedMps, 0.55f, 0.10f, 1.50f);
+    inOutControls.ozzFootAnkleAlignEnabled = state.ozzFootAnkleAlignEnabled;
+    inOutControls.ozzFootAnkleAlignStrength = detail::finiteOrClamp(state.ozzFootAnkleAlignStrength, 0.88f, 0.0f, 1.0f);
+    inOutControls.ozzFootPelvisDropMaxM = detail::finiteOrClamp(state.ozzFootPelvisDropMaxM, 0.035f, 0.0f, 0.08f);
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1324,6 +1349,14 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"ozzTwoBoneIkEnabled", rig.ozzTwoBoneIkEnabled},
             {"ozzLegIkSoften", detail::finiteOrClamp(rig.ozzLegIkSoften, 0.97f, 0.85f, 1.0f)},
             {"ozzAimIkEnabled", rig.ozzAimIkEnabled},
+            {"ozzFootLockEnabled", rig.ozzFootLockEnabled},
+            {"ozzFootLockWeight", detail::finiteOrClamp(rig.ozzFootLockWeight, 1.0f, 0.0f, 1.0f)},
+            {"ozzFootLockEngageHeightM", detail::finiteOrClamp(rig.ozzFootLockEngageHeightM, 0.028f, 0.005f, 0.08f)},
+            {"ozzFootLockReleaseHeightM", detail::finiteOrClamp(rig.ozzFootLockReleaseHeightM, 0.055f, 0.015f, 0.14f)},
+            {"ozzFootLockEngageSpeedMps", detail::finiteOrClamp(rig.ozzFootLockEngageSpeedMps, 0.55f, 0.10f, 1.50f)},
+            {"ozzFootAnkleAlignEnabled", rig.ozzFootAnkleAlignEnabled},
+            {"ozzFootAnkleAlignStrength", detail::finiteOrClamp(rig.ozzFootAnkleAlignStrength, 0.88f, 0.0f, 1.0f)},
+            {"ozzFootPelvisDropMaxM", detail::finiteOrClamp(rig.ozzFootPelvisDropMaxM, 0.035f, 0.0f, 0.08f)},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1579,6 +1612,14 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "ozzTwoBoneIkEnabled", dst.ozzTwoBoneIkEnabled, "rig", outError) ||
             !detail::readOptionalFloat(r, "ozzLegIkSoften", 0.85f, 1.0f, dst.ozzLegIkSoften, "rig", outError) ||
             !detail::readOptionalBool(r, "ozzAimIkEnabled", dst.ozzAimIkEnabled, "rig", outError) ||
+            !detail::readOptionalBool(r, "ozzFootLockEnabled", dst.ozzFootLockEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzFootLockWeight", 0.0f, 1.0f, dst.ozzFootLockWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzFootLockEngageHeightM", 0.005f, 0.08f, dst.ozzFootLockEngageHeightM, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzFootLockReleaseHeightM", 0.015f, 0.14f, dst.ozzFootLockReleaseHeightM, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzFootLockEngageSpeedMps", 0.10f, 1.50f, dst.ozzFootLockEngageSpeedMps, "rig", outError) ||
+            !detail::readOptionalBool(r, "ozzFootAnkleAlignEnabled", dst.ozzFootAnkleAlignEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzFootAnkleAlignStrength", 0.0f, 1.0f, dst.ozzFootAnkleAlignStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "ozzFootPelvisDropMaxM", 0.0f, 0.08f, dst.ozzFootPelvisDropMaxM, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||

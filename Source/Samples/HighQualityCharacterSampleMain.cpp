@@ -174,6 +174,14 @@ void printUsage()
         "  --ozz-leg-soften <val>       Set M5.2 ozz::IKTwoBoneJob knee anti-pop soften [0.85..1.0]\n"
         "  --no-ozz-ik                  Disable M5.2 ozz::IKTwoBoneJob & ozz::IKAimJob (fallback to analytical IK)\n"
         "  --capture-m52-showcase <dir> Capture 8-shot M5.2 ozz partial-body blending, additive layers & IKTwoBone/IKAim showcase to <dir>\n"
+        "  --foot-lock / --no-foot-lock Toggle M5.3 hysteresis XZ foot-locking & vertical stance floor-lock\n"
+        "  --ankle-align / --no-ankle-align Toggle M5.3 sole roll leveling & forefoot/toe ground protection\n"
+        "  --foot-lock-weight <val>     Set M5.3 foot-lock authority weight [0..1]\n"
+        "  --prebake-ozz                Run M5.3 pure-CPU offline batch pre-bake of all .mcanim.bin -> .ozz & .additive.ozz and exit\n"
+        "  --prebake-force              Force rebuild of all .ozz & .additive.ozz archives during --prebake-ozz\n"
+        "  --prebake-no-additive        Skip .additive.ozz delta archives during --prebake-ozz\n"
+        "  --prebake-report <json>      Optional JSON report path for --prebake-ozz\n"
+        "  --capture-m53-showcase <dir> Run M5.3 batch pre-bake, 4x 60Hz A/B gait-grounding audit & 8-shot RTX 5070 Ti showcase to <dir>\n"
         "  --snapshot-smoke <path.png>  Run Editor smoke sequence and export a clean zero-UI HD PNG snapshot to <path.png>\n"
         "  --smoke-test                 Render one frame and exit\n"
         "  --debug-control              Enable local Agent debug control\n"
@@ -5869,6 +5877,647 @@ int runM52OzzLayersAndIkShowcaseCapture(
     return 0;
 }
 
+int runM53PrebakeOzzClipsOnly(
+    const std::filesystem::path& scenePath,
+    bool includeAdditive,
+    bool forceRebuild,
+    const std::filesystem::path& reportJsonPath)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    if (!CharacterOzzRuntime::isCompiledIn()) {
+        spdlog::error("[M53PreBake] ozz-animation support is not compiled in.");
+        return 1;
+    }
+
+    // Locate sibling .mcrig.json -> .mcchar.json purely on CPU (zero Vulkan/SDL startup!)
+    const std::filesystem::path sceneDir = scenePath.parent_path();
+    const std::string fn = scenePath.filename().string();
+    constexpr std::string_view kSceneExt = ".metallic_scene.json";
+    const std::string stem = (fn.size() > kSceneExt.size() && fn.ends_with(kSceneExt))
+        ? fn.substr(0u, fn.size() - kSceneExt.size())
+        : scenePath.stem().string();
+    std::filesystem::path rigPath = sceneDir / (stem + ".mcrig.json");
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(rigPath, ec)) {
+        spdlog::error("[M53PreBake] Rig manifest not found: {}", rigPath.string());
+        return 1;
+    }
+
+    nlohmann::json rigJson;
+    {
+        std::ifstream f(rigPath);
+        if (!f.good()) { spdlog::error("[M53PreBake] Failed to open {}", rigPath.string()); return 1; }
+        f >> rigJson;
+    }
+    const std::string mcRel = rigJson.value("mcchar", std::string{});
+    const std::filesystem::path mcPath = std::filesystem::path(mcRel).is_absolute()
+        ? std::filesystem::path(mcRel)
+        : (rigPath.parent_path() / mcRel);
+    if (!std::filesystem::is_regular_file(mcPath, ec)) {
+        spdlog::error("[M53PreBake] Character base manifest not found: {}", mcPath.string());
+        return 1;
+    }
+
+    nlohmann::json mcJson;
+    {
+        std::ifstream f(mcPath);
+        if (!f.good()) { spdlog::error("[M53PreBake] Failed to open {}", mcPath.string()); return 1; }
+        f >> mcJson;
+    }
+
+    const auto& skelJson = mcJson.at("skeleton");
+    const uint32_t xpmsseCount = skelJson.at("boneCount").get<uint32_t>();
+    std::vector<CharacterOzzBoneDesc> baseBones(xpmsseCount);
+    for (const auto& jb : skelJson.at("bones")) {
+        const uint32_t idx = jb.at("index").get<uint32_t>();
+        if (idx >= xpmsseCount) { continue; }
+        CharacterOzzBoneDesc& bd = baseBones[idx];
+        bd.index = idx;
+        bd.parent = jb.value("parent", -1);
+        bd.name = jb.value("name", std::string{});
+        float4x4 restLocal = float4x4::Identity();
+        if (jb.contains("restLocalMatrix") && jb["restLocalMatrix"].is_array() && jb["restLocalMatrix"].size() == 16u) {
+            float v[16];
+            for (int k = 0; k < 16; ++k) { v[k] = jb["restLocalMatrix"][k].get<float>(); }
+            restLocal = float4x4(
+                v[0],  v[1],  v[2],  v[3],
+                v[4],  v[5],  v[6],  v[7],
+                v[8],  v[9],  v[10], v[11],
+                v[12], v[13], v[14], v[15]);
+        }
+        bd.restTrs = animDecomposeMat4(restLocal);
+    }
+
+    const std::filesystem::path mcDir = mcPath.parent_path();
+    const std::string charName = mcJson.value("name", rigPath.stem().string());
+    const std::filesystem::path skelOzzPath = mcDir / (charName + std::string(kCharacterOzzSkeletonExtension));
+    const std::filesystem::path animDir = mcDir / "Animations";
+
+    const auto t0 = std::chrono::steady_clock::now();
+    CharacterOzzRuntime ozz;
+    std::string skelErr;
+    if (!ozz.buildSkeleton(baseBones, skelOzzPath, &skelErr)) {
+        spdlog::error("[M53PreBake] Failed to build ozz skeleton: {}", skelErr);
+        return 1;
+    }
+
+    const auto clips = discoverCharacterAnimationClips(animDir);
+    uint32_t totalClips = 0u, baseHit = 0u, baseNew = 0u, addHit = 0u, addNew = 0u, failed = 0u;
+    uint64_t totalSrcBytes = 0u, totalBaseBytes = 0u, totalAddBytes = 0u;
+    nlohmann::json clipsJson = nlohmann::json::array();
+
+    for (const auto& dc : clips) {
+        if (dc.isNativeOzz) { continue; }
+        ++totalClips;
+        std::string err;
+        auto loaded = CharacterAnimationClip::loadFromFile(dc.filePath, &err);
+        if (!loaded || !loaded->valid()) {
+            spdlog::warn("[M53PreBake] Skip invalid clip '{}': {}", dc.name, err);
+            ++failed;
+            continue;
+        }
+        auto baseRes = ozz.ensureClipFromMcAnim(*loaded, baseBones, &err, forceRebuild);
+        if (!baseRes) {
+            spdlog::warn("[M53PreBake] Base bake failed '{}': {}", dc.name, err);
+            ++failed;
+            continue;
+        }
+        uint64_t srcB = 0u, baseB = 0u, addB = 0u;
+        bool bHit = false, aHit = false;
+        if (const auto* bs = ozz.clipStats(*baseRes)) {
+            srcB = bs->sourceBytes;
+            baseB = bs->ozzBytes;
+            bHit = bs->loadedFromDiskCache;
+            totalSrcBytes += srcB;
+            totalBaseBytes += baseB;
+            if (bHit) { ++baseHit; } else { ++baseNew; }
+        }
+        if (includeAdditive) {
+            auto addRes = ozz.ensureAdditiveClipFromMcAnim(*loaded, baseBones, &err, forceRebuild);
+            if (!addRes) {
+                spdlog::warn("[M53PreBake] Additive bake failed '{}': {}", dc.name, err);
+                ++failed;
+                continue;
+            }
+            if (const auto* as = ozz.clipStats(*addRes)) {
+                addB = as->ozzBytes;
+                aHit = as->loadedFromDiskCache;
+                totalAddBytes += addB;
+                if (aHit) { ++addHit; } else { ++addNew; }
+            }
+        }
+        clipsJson.push_back({
+            {"name", dc.name},
+            {"label", dc.label},
+            {"category", dc.category},
+            {"durationSec", loaded->durationSeconds},
+            {"sourceBytes", srcB},
+            {"baseOzzBytes", baseB},
+            {"additiveOzzBytes", addB},
+            {"baseRatioPct", srcB > 0u ? (100.0 * double(baseB) / double(srcB)) : 0.0},
+            {"additiveRatioPct", srcB > 0u ? (100.0 * double(addB) / double(srcB)) : 0.0},
+            {"baseCacheHit", bHit},
+            {"additiveCacheHit", aHit},
+        });
+    }
+
+    const float elapsedMs = std::chrono::duration<float, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    const double basePct = (totalSrcBytes > 0u) ? (100.0 * double(totalBaseBytes) / double(totalSrcBytes)) : 0.0;
+    const double addPct  = (totalSrcBytes > 0u) ? (100.0 * double(totalAddBytes) / double(totalSrcBytes)) : 0.0;
+
+    spdlog::info(
+        "[M53PreBake] Done in {:.1f}ms | {} clips (failed={}) | Source={:.1f} KiB -> Base .ozz={:.1f} KiB ({:.1f}%, {} hit/{} new) | Additive .additive.ozz={:.1f} KiB ({:.1f}%, {} hit/{} new)",
+        elapsedMs, totalClips, failed,
+        double(totalSrcBytes) / 1024.0,
+        double(totalBaseBytes) / 1024.0, basePct, baseHit, baseNew,
+        double(totalAddBytes) / 1024.0, addPct, addHit, addNew);
+
+    if (!reportJsonPath.empty()) {
+        std::filesystem::create_directories(reportJsonPath.parent_path(), ec);
+        nlohmann::json rep = {
+            {"skeletonOzzPath", skelOzzPath.generic_string()},
+            {"animationsDir", animDir.generic_string()},
+            {"jointCount", ozz.jointCount()},
+            {"soaJointCount", ozz.soaJointCount()},
+            {"includeAdditive", includeAdditive},
+            {"forceRebuild", forceRebuild},
+            {"totalClips", totalClips},
+            {"failedCount", failed},
+            {"baseCacheHits", baseHit},
+            {"baseNewlyBaked", baseNew},
+            {"additiveCacheHits", addHit},
+            {"additiveNewlyBaked", addNew},
+            {"totalSourceBytes", totalSrcBytes},
+            {"totalBaseOzzBytes", totalBaseBytes},
+            {"totalAdditiveOzzBytes", totalAddBytes},
+            {"baseCompressedPct", basePct},
+            {"additiveCompressedPct", addPct},
+            {"elapsedMs", elapsedMs},
+            {"clips", clipsJson},
+        };
+        std::ofstream out(reportJsonPath, std::ios::trunc);
+        out << rep.dump(2) << "\n";
+    }
+    return (failed == 0u) ? 0 : 1;
+}
+
+int runM53FootLockAndGaitShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& explicitScenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& studioLighting,
+    const std::filesystem::path& outDir,
+    const DlssSrOverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M53GaitShowcase] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!explicitScenePath.empty() && !setRenderSampleScenePath(sample, explicitScenePath, log)) {
+        spdlog::error("[M53GaitShowcase] Failed to override scene '{}': {}", explicitScenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M53GaitShowcase] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    constexpr uint32_t kWarmFrames = 24u; // 0.40s stepping so Foot-Lock hysteresis & pelvis drop settle naturally
+    constexpr float kDt = 1.0f / 60.0f;
+
+    CharacterRigRuntimeControls initRig = baseRigControls;
+    initRig.enabled = true;
+    initRig.ozzAnimationEnabled = true;
+    initRig.ozzTwoBoneIkEnabled = true;
+    initRig.ozzAimIkEnabled = true;
+    initRig.ozzFootLockEnabled = true;
+    initRig.ozzFootAnkleAlignEnabled = true;
+    initRig.posePreset = CharacterPosePreset::AnimationStateMachine;
+    initRig.animTargetState = CharacterAnimStateId::Walk;
+    initRig.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    initRig.facialAnimationEnabled = true;
+    initRig.rigLogicEnabled = true;
+    initRig.dynamicWrinklesEnabled = true;
+    initRig.eyeOpticsEnabled = true;
+    initRig.tearLineWetnessEnabled = true;
+    initRig.cheekBlushEnabled = true;
+    initRig.smpPhysicsEnabled = true;
+    initRig.softBodyEnabled = true;
+    initRig.fixedTimeSeconds = 0.0f;
+    initRig.clipPlaying = false;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M53GaitShowcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initRig}, log)) {
+        spdlog::error("[M53GaitShowcase] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M53GaitShowcase] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    StudioLightingControls effectiveLight = studioLighting;
+    if (effectiveLight.isDefaultUnmodified()) {
+        effectiveLight.preset = StudioLightingPreset::DualRimWarmCool;
+        effectiveLight.rigAzimuthOffsetDeg = 22.0f;
+    }
+    {
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(effectiveLight, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setLighting(evalLighting);
+        preview.setEnvironment(evalEnv);
+    }
+
+    // Bootstrap 1 frame to initialize skeleton, ozz masks, animations & DNA
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+        bootCamCtrl.focalLengthMm = 50.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        (void)bootView.setCameraProperties(bootCam);
+        (void)bootView.setRenderResolution(kWidth, kHeight);
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootG = sample.graph;
+        if (auto* vb = bootG.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootG.findNode("Strands")) { st->properties["camera"] = bootCam; }
+        if (auto* as = bootG.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        bootG.markDirty();
+        if (!preview.render(bootG, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[M53GaitShowcase] Bootstrap frame failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (!rig || !rig->hasActiveRig() || !rig->isOzzAnimationActive()) {
+        spdlog::error("[M53GaitShowcase] CharacterRigSubsystem or ozz-animation backend unavailable.");
+        return 1;
+    }
+
+    std::error_code mkEc;
+    std::filesystem::create_directories(outDir, mkEc);
+
+    // Part 1: Batch Pre-Bake All Discovered .mcanim.bin -> .ozz + .additive.ozz
+    const auto prebakeSum = rig->prebakeAllDiscoveredOzzClips(/*includeAdditive=*/true, /*forceRebuild=*/false);
+    nlohmann::json prebakeJson = {
+        {"totalClips", prebakeSum.totalClips},
+        {"baseCacheHits", prebakeSum.baseCacheHits},
+        {"baseNewlyBaked", prebakeSum.baseNewlyBaked},
+        {"additiveCacheHits", prebakeSum.additiveCacheHits},
+        {"additiveNewlyBaked", prebakeSum.additiveNewlyBaked},
+        {"failedCount", prebakeSum.failedCount},
+        {"totalSourceBytes", prebakeSum.totalSourceBytes},
+        {"totalBaseOzzBytes", prebakeSum.totalBaseOzzBytes},
+        {"totalAdditiveOzzBytes", prebakeSum.totalAdditiveOzzBytes},
+        {"baseCompressedPct", prebakeSum.totalSourceBytes > 0u ? (100.0 * double(prebakeSum.totalBaseOzzBytes) / double(prebakeSum.totalSourceBytes)) : 0.0},
+        {"additiveCompressedPct", prebakeSum.totalSourceBytes > 0u ? (100.0 * double(prebakeSum.totalAdditiveOzzBytes) / double(prebakeSum.totalSourceBytes)) : 0.0},
+        {"elapsedMs", prebakeSum.elapsedMs},
+    };
+
+    // Part 2: 4-Case 60Hz Quantitative Gait-Grounding & Foot-Sliding A/B Regression Audit
+    const auto auditCases = rig->runM53GaitGroundingAudit();
+    nlohmann::json auditJson = nlohmann::json::array();
+    for (const auto& ac : auditCases) {
+        nlohmann::json trace = nlohmann::json::array();
+        for (const auto& fr : ac.frames) {
+            trace.push_back({
+                {"t", fr.timeSec},
+                {"offFootY", fr.offMinFootY},
+                {"onFootY", fr.onMinFootY},
+                {"offToeY", fr.offMinToeY},
+                {"onToeY", fr.onMinToeY},
+                {"offAnklePenMm", fr.offAnklePenMm},
+                {"onAnklePenMm", fr.onAnklePenMm},
+                {"offToePenMm", fr.offToePenMm},
+                {"onToePenMm", fr.onToePenMm},
+                {"offSlideMm", fr.offPivotSlideMm},
+                {"onSlideMm", fr.onPivotSlideMm},
+                {"lockL", fr.leftLockWeight},
+                {"lockR", fr.rightLockWeight},
+                {"pelvisDropMm", fr.pelvisDropMm},
+            });
+        }
+        auditJson.push_back({
+            {"label", ac.label},
+            {"frameCount", ac.frameCount},
+            {"durationSec", ac.durationSec},
+            {"offMaxAnklePenMm", ac.offMaxAnklePenMm},
+            {"onMaxAnklePenMm", ac.onMaxAnklePenMm},
+            {"offMaxToePenMm", ac.offMaxToePenMm},
+            {"onMaxToePenMm", ac.onMaxToePenMm},
+            {"offMeanStanceRollDeg", ac.offMeanStanceRollDeg},
+            {"onMeanStanceRollDeg", ac.onMeanStanceRollDeg},
+            {"offTotalPivotSlideMm", ac.offTotalPivotSlideMm},
+            {"onTotalPivotSlideMm", ac.onTotalPivotSlideMm},
+            {"offMaxPivotSlideMps", ac.offMaxPivotSlideMps},
+            {"onMaxPivotSlideMps", ac.onMaxPivotSlideMps},
+            {"onMaxPelvisDropMm", ac.onMaxPelvisDropMm},
+            {"onMeanLockDutyPct", ac.onMeanLockDutyPct},
+            {"offMeanEvalUs", ac.offMeanEvalUs},
+            {"onMeanEvalUs", ac.onMeanEvalUs},
+            {"frames", std::move(trace)},
+        });
+    }
+
+    // Part 3: 8 Full 1920x1080 RTX 5070 Ti Visual Verification Plates
+    struct M53Shot {
+        const char* name;
+        const char* desc;
+        CharacterAnimStateId animState;
+        CharacterAnimTimelinePreset timelinePreset;
+        float targetTimeSec;
+        bool footLockEnabled;
+        bool ankleAlignEnabled;
+        CharacterOzzPartialMask partialMask;
+        bool additiveEnabled;
+        CharacterFacialPerformancePreset facialPerf;
+        CharacterCameraPreset camPreset;
+        float focalMm;
+        float orbitAzimuthDeg;
+        float orbitElevationDeg;
+        float distanceScale;
+        float targetHeightOffsetM;
+    };
+
+    const std::vector<M53Shot> shots = {
+        {
+            "01_Walk_Stance_FloorLock_OFF",
+            "Walk Mid-Stance Baseline (Foot-Lock & Ankle-Align OFF)",
+            CharacterAnimStateId::Walk, CharacterAnimTimelinePreset::Off, 0.52f,
+            false, false, CharacterOzzPartialMask::Off, false, CharacterFacialPerformancePreset::Off,
+            CharacterCameraPreset::FullBodyFront, 50.0f, 32.0f, -4.0f, 0.92f, -0.14f,
+        },
+        {
+            "02_Walk_Stance_FloorLock_ON",
+            "Walk Mid-Stance (M5.3 Foot-Lock + Ankle Floor Alignment ON)",
+            CharacterAnimStateId::Walk, CharacterAnimTimelinePreset::Off, 0.52f,
+            true, true, CharacterOzzPartialMask::Off, false, CharacterFacialPerformancePreset::Off,
+            CharacterCameraPreset::FullBodyFront, 50.0f, 32.0f, -4.0f, 0.92f, -0.14f,
+        },
+        {
+            "03_Run_Strike_FloorLock_ON",
+            "Goetia_MageRun Heel-Strike (IKTwoBoneJob Soften + Foot-Lock + Toe Guard)",
+            CharacterAnimStateId::Run, CharacterAnimTimelinePreset::Off, 0.38f,
+            true, true, CharacterOzzPartialMask::Off, false, CharacterFacialPerformancePreset::Off,
+            CharacterCameraPreset::FullBodyFront, 50.0f, 38.0f, -2.0f, 0.98f, -0.06f,
+        },
+        {
+            "04_TurnLeft90_Pivot_OFF",
+            "Turn_Left90 Mid-Turn +45d Root Yaw (Foot-Lock OFF Baseline)",
+            CharacterAnimStateId::TurnLeft, CharacterAnimTimelinePreset::Off, 0.85f,
+            false, false, CharacterOzzPartialMask::Off, false, CharacterFacialPerformancePreset::Off,
+            CharacterCameraPreset::FullBodyFront, 50.0f, 18.0f, -3.0f, 0.96f, -0.10f,
+        },
+        {
+            "05_TurnLeft90_Pivot_ON",
+            "Turn_Left90 Mid-Turn +45d Root Yaw (M5.3 Pivot XZ Foot-Lock ON)",
+            CharacterAnimStateId::TurnLeft, CharacterAnimTimelinePreset::Off, 0.85f,
+            true, true, CharacterOzzPartialMask::Off, false, CharacterFacialPerformancePreset::Off,
+            CharacterCameraPreset::FullBodyFront, 50.0f, 18.0f, -3.0f, 0.96f, -0.10f,
+        },
+        {
+            "06_Transition_WalkToTurn_Lock_ON",
+            "RunwayShowcase Live C2 Dual-Clip Blend Walk->TurnLeft (t=5.32s Foot-Lock ON)",
+            CharacterAnimStateId::Walk, CharacterAnimTimelinePreset::RunwayShowcase, 5.32f,
+            true, true, CharacterOzzPartialMask::Off, false, CharacterFacialPerformancePreset::RunwayCoPerformance,
+            CharacterCameraPreset::FullBodyFront, 50.0f, 20.0f, -2.0f, 0.98f, -0.06f,
+        },
+        {
+            "07_BootsCloseUp_AnkleAlign_ON",
+            "Macro 85mm Boots/Ankles/Toes Grounding Close-Up (Ankle Roll + Toe Guard ON)",
+            CharacterAnimStateId::Walk, CharacterAnimTimelinePreset::Off, 0.52f,
+            true, true, CharacterOzzPartialMask::Off, false, CharacterFacialPerformancePreset::Off,
+            CharacterCameraPreset::FullBodyFront, 85.0f, 40.0f, -8.0f, 0.56f, -0.42f,
+        },
+        {
+            "08_FullM53_WalkWave_Grounded_Hero",
+            "Full-Stack M5.3 Hero: Walk + RightArmWave + Additive + FootLock + AnkleAlign + IKAim",
+            CharacterAnimStateId::Walk, CharacterAnimTimelinePreset::Off, 1.45f,
+            true, true, CharacterOzzPartialMask::RightArmWave, true, CharacterFacialPerformancePreset::SoftGreeting,
+            CharacterCameraPreset::FullBodyFront, 50.0f, -16.0f, 1.0f, 1.02f, 0.00f,
+        },
+    };
+
+    nlohmann::json shotsJson = nlohmann::json::array();
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        CharacterRigRuntimeControls rc = baseRigControls;
+        rc.enabled = true;
+        rc.posePreset = CharacterPosePreset::AnimationStateMachine;
+        rc.animTargetState = shot.animState;
+        rc.animTimelinePreset = shot.timelinePreset;
+        rc.animTimelineLoop = true;
+        rc.animApplyTurnRootYaw = true;
+        rc.animTimelineSyncExpressions = false;
+        rc.ozzAnimationEnabled = true;
+        rc.ozzPartialMask = shot.partialMask;
+        rc.ozzPartialClipName = "Ashe_Wave";
+        rc.ozzPartialWeight = (shot.partialMask != CharacterOzzPartialMask::Off) ? 1.0f : 0.0f;
+        rc.ozzPartialPlaybackSpeed = 1.0f;
+        rc.ozzPartialLoop = true;
+        rc.ozzAdditiveLayerEnabled = shot.additiveEnabled;
+        rc.ozzAdditiveClipName = "Runway_Idle";
+        rc.ozzAdditiveWeight = shot.additiveEnabled ? 0.70f : 0.0f;
+        rc.ozzAdditiveMask = CharacterOzzPartialMask::UpperBody;
+        rc.ozzAdditivePlaybackSpeed = 1.0f;
+        rc.ozzTwoBoneIkEnabled = true;
+        rc.ozzLegIkSoften = 0.97f;
+        rc.ozzAimIkEnabled = true;
+        rc.ozzFootLockEnabled = shot.footLockEnabled;
+        rc.ozzFootLockWeight = 1.0f;
+        rc.ozzFootAnkleAlignEnabled = shot.ankleAlignEnabled;
+        rc.ozzFootAnkleAlignStrength = 0.88f;
+        rc.ozzFootPelvisDropMaxM = 0.035f;
+        rc.legIkEnabled = true;
+        rc.clipFloorContactIk = true;
+        rc.clipAdditiveBreathing = true;
+        rc.breathingEnabled = true;
+        rc.idleMicroMotionEnabled = false;
+        rc.clipPlaying = false;
+        rc.facialAnimationEnabled = true;
+        rc.rigLogicEnabled = true;
+        rc.dynamicWrinklesEnabled = true;
+        rc.eyeOpticsEnabled = true;
+        rc.tearLineWetnessEnabled = true;
+        rc.cheekBlushEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+        rc.headGazeFollowEnabled = true;
+        rc.headGazeFollowWeight = 0.72f;
+        rc.headGazeSmoothingSec = 0.0f;
+        rc.facialPerformancePreset = shot.facialPerf;
+        rc.facialPerformanceSyncBodyTimeline = (shot.timelinePreset != CharacterAnimTimelinePreset::Off);
+        rc.facialPerformanceSpeechEnabled = true;
+        rc.facialPerformanceHeadGazeAccents = true;
+        rc.facialPerformancePlaying = false;
+        rc.facialPerformanceIntensity = 1.0f;
+        rc.facialPerformanceSpeechIntensity = 0.85f;
+        rc.smpPhysicsEnabled = true;
+        rc.smpWindStrength = 0.35f;
+        rc.softBodyEnabled = true;
+        rc.fixedTimeSeconds = shot.targetTimeSec;
+        rig->setControls(rc);
+        rig->resetFacialMorphWeights();
+        rig->resetRigLogicGuiControls();
+        if (shot.timelinePreset != CharacterAnimTimelinePreset::Off) {
+            rig->setAnimTimelinePreset(shot.timelinePreset, true, true);
+        } else {
+            rig->setAnimTimelinePreset(CharacterAnimTimelinePreset::Off, true, true);
+            rig->resetAnimStateMachineHeading();
+            (void)rig->requestAnimState(shot.animState, 0.0f, true);
+        }
+        rig->setFacialPerformancePreset(shot.facialPerf, true);
+        if (shot.facialPerf == CharacterFacialPerformancePreset::Off) {
+            rig->applyFacialExpressionPreset(CharacterFacialExpressionPreset::SoftSmile);
+        }
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = shot.camPreset;
+        camCtrl.focalLengthMm = shot.focalMm;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        camCtrl.orbitElevationOffsetDeg = shot.orbitElevationDeg;
+        camCtrl.distanceScale = shot.distanceScale;
+        camCtrl.targetHeightOffsetM = shot.targetHeightOffsetM;
+        const nlohmann::json cam = evaluateCharacterCameraPreset(camCtrl, liftY, true);
+        if (cam.contains("eye") && cam["eye"].is_array() && cam["eye"].size() == 3u) {
+            rig->setGazeCameraWorldPos(float3(
+                cam["eye"][0].get<float>(),
+                cam["eye"][1].get<float>(),
+                cam["eye"][2].get<float>()));
+        }
+
+        RenderView view;
+        if (!view.setCameraProperties(cam) || !view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M53GaitShowcase] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        RenderGraph g = sample.graph;
+        if (auto* vb = g.findNode("VBuffer")) { vb->properties["camera"] = cam; vb->properties["temporalJitter"] = true; }
+        if (auto* st = g.findNode("Strands")) { st->properties["camera"] = cam; st->properties["rasterMode"] = "meshShader"; st->properties["temporalJitter"] = true; }
+        if (auto* as = g.findNode("SceneAS")) { as->properties["camera"] = cam; }
+        applyDlssSrOverrides(g, dlssOverrides);
+        g.markDirty();
+
+        const float startT = std::max(0.0f, shot.targetTimeSec - static_cast<float>(kWarmFrames - 1u) * kDt);
+        double lastGpuMs = 0.0;
+        for (uint32_t f = 0u; f < kWarmFrames; ++f) {
+            const float curT = (f + 1u == kWarmFrames)
+                ? shot.targetTimeSec
+                : (startT + static_cast<float>(f) * kDt);
+            CharacterRigRuntimeControls stepRc = rig->controls();
+            stepRc.fixedTimeSeconds = curT;
+            rig->setControls(stepRc);
+            if (f == 0u) {
+                rig->resetAnimationHistory();
+                const int resetVal = static_cast<int>(idx + 1u);
+                if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = resetVal; }
+                if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = resetVal; }
+                if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = resetVal; }
+                g.markDirty();
+            }
+            const bool readback = (f == kWarmFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M53GaitShowcase] {} render failed: {}", shot.name, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                lastGpuMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        writeRgba8Ppm(outDir / (std::string(shot.name) + ".ppm"), preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+        shotsJson.push_back({
+            {"shot", shot.name},
+            {"desc", shot.desc},
+            {"timeSec", shot.targetTimeSec},
+            {"footLockEnabled", shot.footLockEnabled},
+            {"ankleAlignEnabled", shot.ankleAlignEnabled},
+            {"ozzFootLockActive", st.ozzFootLockActive},
+            {"leftLockW", st.ozzLeftFootLockWeight},
+            {"rightLockW", st.ozzRightFootLockWeight},
+            {"leftGroundW", st.ozzLeftFootGroundWeight},
+            {"rightGroundW", st.ozzRightFootGroundWeight},
+            {"pelvisDropMm", st.ozzPelvisDropMeters * 1000.0f},
+            {"leftSlideMm", st.ozzLeftFootSlideMm},
+            {"rightSlideMm", st.ozzRightFootSlideMm},
+            {"minFootY", st.lastMinFootY},
+            {"minToeY", st.ozzMinToeY},
+            {"animEvalUs", st.lastAnimEvalMicroseconds},
+            {"gpuMs", lastGpuMs},
+        });
+        spdlog::info(
+            "[M53GaitShowcase] {:32s} | Lock L:{:.0f}% R:{:.0f}% | Ground L:{:.0f}% R:{:.0f}% | Drop={:.1f}mm | minFootY={:.4f} minToeY={:.4f} | eval={:.1f}us GPU={:.2f}ms",
+            shot.name,
+            st.ozzLeftFootLockWeight * 100.0f, st.ozzRightFootLockWeight * 100.0f,
+            st.ozzLeftFootGroundWeight * 100.0f, st.ozzRightFootGroundWeight * 100.0f,
+            st.ozzPelvisDropMeters * 1000.0f,
+            st.lastMinFootY, st.ozzMinToeY,
+            st.lastAnimEvalMicroseconds, lastGpuMs);
+    }
+
+    const nlohmann::json fullReport = {
+        {"prebake", prebakeJson},
+        {"gaitAudit", auditJson},
+        {"shots", shotsJson},
+    };
+    std::ofstream repOut(outDir / "report.json", std::ios::trunc);
+    repOut << fullReport.dump(2) << "\n";
+    spdlog::info("[M53GaitShowcase] Completed 24-clip pre-bake + 4x 60Hz A/B gait audits + 8 shots -> {}", outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -5905,6 +6554,11 @@ int main(int argc, char** argv)
     std::string captureM45CShowcaseOutDir;
     std::string captureM51OzzBenchOutDir;
     std::string captureM52ShowcaseOutDir;
+    std::string captureM53ShowcaseOutDir;
+    bool prebakeOzzOnly = false;
+    bool prebakeOzzForce = false;
+    bool prebakeOzzIncludeAdditive = true;
+    std::string prebakeOzzReportPath;
     std::string lookDevPresetPath;
     bool explicitRigCliOverride = false;
     std::string snapshotSmokePath;
@@ -6146,6 +6800,38 @@ int main(int argc, char** argv)
             explicitRigCliOverride = true;
             continue;
         }
+        if (argument == "--foot-lock") {
+            rigControls.ozzFootLockEnabled = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-foot-lock") {
+            rigControls.ozzFootLockEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--ankle-align") {
+            rigControls.ozzFootAnkleAlignEnabled = true;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--no-ankle-align") {
+            rigControls.ozzFootAnkleAlignEnabled = false;
+            explicitRigCliOverride = true;
+            continue;
+        }
+        if (argument == "--prebake-ozz") {
+            prebakeOzzOnly = true;
+            continue;
+        }
+        if (argument == "--prebake-force") {
+            prebakeOzzForce = true;
+            continue;
+        }
+        if (argument == "--prebake-no-additive") {
+            prebakeOzzIncludeAdditive = false;
+            continue;
+        }
         if (argument == "--character" || argument == "--scene" || argument == "--sample" ||
             argument == "--hdri" || argument == "--capture-fullbody" || argument == "--capture-oit-angles" || argument == "--capture-smp-motion" ||
             argument == "--capture-walk-cycle" || argument == "--capture-idle-motion" ||
@@ -6165,7 +6851,8 @@ int main(int argc, char** argv)
             argument == "--capture-m52-showcase" || argument == "--ozz-partial-mask" ||
             argument == "--ozz-partial-clip" || argument == "--ozz-partial-weight" ||
             argument == "--ozz-additive-clip" || argument == "--ozz-additive-weight" ||
-            argument == "--ozz-leg-soften" ||
+            argument == "--ozz-leg-soften" || argument == "--capture-m53-showcase" ||
+            argument == "--foot-lock-weight" || argument == "--prebake-report" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -6483,6 +7170,20 @@ int main(int argc, char** argv)
                     spdlog::error("Invalid --ozz-leg-soften value '{}'", value);
                     return 1;
                 }
+            } else if (argument == "--capture-m53-showcase") {
+                captureM53ShowcaseOutDir = value;
+            } else if (argument == "--foot-lock-weight") {
+                try {
+                    rigControls.ozzFootLockWeight = std::clamp(std::stof(value), 0.0f, 1.0f);
+                    rigControls.ozzFootLockEnabled = (rigControls.ozzFootLockWeight > 1e-4f);
+                    explicitRigCliOverride = true;
+                } catch (...) {
+                    spdlog::error("Invalid --foot-lock-weight value '{}'", value);
+                    return 1;
+                }
+            } else if (argument == "--prebake-report") {
+                prebakeOzzReportPath = value;
+                prebakeOzzOnly = true;
             } else if (argument == "--anim-speed") {
                 try {
                     rigControls.clipPlaybackSpeed = std::clamp(std::stof(value), 0.10f, 2.50f);
@@ -6703,6 +7404,27 @@ int main(int argc, char** argv)
 
     const bool useExplicitSceneOverride = explicitPipeline || !sceneOverride.empty() ||
         selectedSampleId.rfind(kCharacterIdPrefix, 0) != 0;
+    if (prebakeOzzOnly) {
+        spdlog::info("[HighQualityCharacter] Running M5.3 pure-CPU offline batch .ozz/.additive.ozz pre-bake for '{}'",
+            resolvedScene.string());
+        return runM53PrebakeOzzClipsOnly(
+            resolvedScene,
+            prebakeOzzIncludeAdditive,
+            prebakeOzzForce,
+            prebakeOzzReportPath);
+    }
+    if (!captureM53ShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M5.3 pre-bake, 4x 60Hz A/B gait-grounding audit & 8-shot showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM53ShowcaseOutDir);
+        return runM53FootLockAndGaitShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM53ShowcaseOutDir,
+            dlssOverrides);
+    }
     if (!captureM52ShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M5.2 ozz partial-body blending, additive layers & IKTwoBone/IKAim showcase: sample='{}' out='{}'",
             selectedSampleId, captureM52ShowcaseOutDir);

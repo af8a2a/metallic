@@ -170,6 +170,16 @@ struct CharacterRigStatus {
     bool ozzRightLegIkReached = true;
     bool ozzAimIkActive = false;
     bool ozzAimIkReached = true;
+    // M5.3 ozz Foot-Locking (Anti-Slide), Pelvis Drop Compensation & Ankle Floor Alignment Telemetry
+    bool ozzFootLockActive = false;
+    float ozzLeftFootLockWeight = 0.0f;
+    float ozzRightFootLockWeight = 0.0f;
+    float ozzLeftFootGroundWeight = 0.0f;
+    float ozzRightFootGroundWeight = 0.0f;
+    float ozzPelvisDropMeters = 0.0f;
+    float ozzLeftFootSlideMm = 0.0f;
+    float ozzRightFootSlideMm = 0.0f;
+    float ozzMinToeY = 0.0f;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -264,6 +274,15 @@ struct CharacterRigRuntimeControls {
     bool ozzTwoBoneIkEnabled = true;         // Upgrade Stage 4 Leg IK to ozz::animation::IKTwoBoneJob with knee softening
     float ozzLegIkSoften = 0.97f;            // IKTwoBoneJob soften ratio [0.85..1.0] (prevents straight-knee snap/pop)
     bool ozzAimIkEnabled = true;             // Upgrade Stage 4.1 Spine2->Neck->Head gaze to child-to-parent ozz::animation::IKAimJob
+    // M5.3 ozz Foot-Locking (Anti-Slide), Pelvis Drop Compensation & Ankle Floor Alignment
+    bool ozzFootLockEnabled = true;          // Hysteresis XZ foot-lock (turns/blends/stance) + stance vertical floor-lock
+    float ozzFootLockWeight = 1.0f;          // Foot-lock blend authority [0..1]
+    float ozzFootLockEngageHeightM = 0.028f; // Sole clearance below which foot-lock engages [0.005..0.08]
+    float ozzFootLockReleaseHeightM = 0.055f;// Sole clearance above which foot-lock releases (hysteresis) [0.015..0.14]
+    float ozzFootLockEngageSpeedMps = 0.55f; // Max XZ speed (m/s) for stationary/pivot XZ lock engage [0.10..1.50]
+    bool ozzFootAnkleAlignEnabled = true;    // Level sole roll & clamp heel/toe pitch against floor plane (Y = 0)
+    float ozzFootAnkleAlignStrength = 0.88f; // Ankle floor leveling & toe hinge protection blend [0..1]
+    float ozzFootPelvisDropMaxM = 0.035f;    // Max vertical COM compensation to keep grounded knees naturally bent [0..0.08]
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -318,7 +337,7 @@ public:
     CharacterRigRuntimeControls& controls() { return controls_; }
     const CharacterRigRuntimeControls& controls() const { return controls_; }
     void setControls(const CharacterRigRuntimeControls& c) { controls_ = c; poseDirty_ = true; }
-    void resetAnimationHistory() { resetHistoryNextFrame_ = true; animTimeSeconds_ = 0.0f; }
+    void resetAnimationHistory() { resetHistoryNextFrame_ = true; animTimeSeconds_ = 0.0f; footLockResetPending_ = true; }
 
     bool hasActiveRig() const { return rigLoaded_ && controls_.enabled; }
     bool hasActiveRigForScene(const scene::Scene* scene) const;
@@ -358,6 +377,70 @@ public:
         std::string worstBoneName;
     };
     std::vector<OzzBenchmarkCase> runOzzVsLegacyBenchmark(uint32_t iterationsPerCase = 400u);
+    // M5.3 Batch Offline .ozz / .additive.ozz Pre-Bake & Quantitative Gait-Grounding Regression Audit
+    struct OzzBatchBakeClipEntry {
+        std::string name;
+        std::string label;
+        uint64_t sourceBytes = 0u;
+        uint64_t baseOzzBytes = 0u;
+        uint64_t additiveOzzBytes = 0u;
+        bool baseCacheHit = false;
+        bool additiveCacheHit = false;
+        bool ok = false;
+        std::string error;
+    };
+    struct OzzBatchBakeSummary {
+        uint32_t totalClips = 0u;
+        uint32_t baseCacheHits = 0u;
+        uint32_t baseNewlyBaked = 0u;
+        uint32_t additiveCacheHits = 0u;
+        uint32_t additiveNewlyBaked = 0u;
+        uint32_t failedCount = 0u;
+        uint64_t totalSourceBytes = 0u;
+        uint64_t totalBaseOzzBytes = 0u;
+        uint64_t totalAdditiveOzzBytes = 0u;
+        float elapsedMs = 0.0f;
+        std::vector<OzzBatchBakeClipEntry> clips;
+    };
+    OzzBatchBakeSummary prebakeAllDiscoveredOzzClips(bool includeAdditive = true, bool forceRebuild = false);
+
+    struct GaitGroundingFrameSample {
+        float timeSec = 0.0f;
+        float offMinFootY = 0.0f;
+        float onMinFootY = 0.0f;
+        float offMinToeY = 0.0f;
+        float onMinToeY = 0.0f;
+        float offAnklePenMm = 0.0f;
+        float onAnklePenMm = 0.0f;
+        float offToePenMm = 0.0f;
+        float onToePenMm = 0.0f;
+        float offPivotSlideMm = 0.0f;
+        float onPivotSlideMm = 0.0f;
+        float leftLockWeight = 0.0f;
+        float rightLockWeight = 0.0f;
+        float pelvisDropMm = 0.0f;
+    };
+    struct GaitGroundingCaseMetrics {
+        std::string label;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        float offMaxAnklePenMm = 0.0f;
+        float onMaxAnklePenMm = 0.0f;
+        float offMaxToePenMm = 0.0f;
+        float onMaxToePenMm = 0.0f;
+        float offMeanStanceRollDeg = 0.0f;
+        float onMeanStanceRollDeg = 0.0f;
+        float offTotalPivotSlideMm = 0.0f;
+        float onTotalPivotSlideMm = 0.0f;
+        float offMaxPivotSlideMps = 0.0f;
+        float onMaxPivotSlideMps = 0.0f;
+        float onMaxPelvisDropMm = 0.0f;
+        float onMeanLockDutyPct = 0.0f;
+        float offMeanEvalUs = 0.0f;
+        float onMeanEvalUs = 0.0f;
+        std::vector<GaitGroundingFrameSample> frames;
+    };
+    std::vector<GaitGroundingCaseMetrics> runM53GaitGroundingAudit();
     const std::filesystem::path& animationsSearchDirectory() const { return animationsSearchDir_; }
     Result<> loadAnimationClip(
         const std::filesystem::path& clipPath,
@@ -758,6 +841,32 @@ private:
     bool ozzLastRightLegReached_ = true;
     bool ozzLastAimIkActive_ = false;
     bool ozzLastAimReached_ = true;
+    // M5.3 Foot-Locking (Anti-Slide), Pelvis Drop Compensation & Ankle Floor Alignment State
+    struct FootLockState {
+        bool initialized = false;
+        bool locked = false;
+        float lockWeight = 0.0f;
+        float groundWeight = 0.0f;
+        float3 anchorWorldPos{0.0f, 0.0f, 0.0f};
+        float3 prevRawFootPos{0.0f, 0.0f, 0.0f};
+        float3 prevSolvedFootPos{0.0f, 0.0f, 0.0f};
+        bool hasPrevSolved = false;
+        float stanceLateralCoord = 0.0f;
+        bool stanceLateralValid = false;
+        float lastSlideMm = 0.0f;
+    };
+    std::array<FootLockState, 2> footLock_{};
+    bool footLockResetPending_ = true;
+    float smoothedPelvisDropM_ = 0.0f;
+    bool ozzLastFootLockActive_ = false;
+    float ozzLastMinToeY_ = 0.0f;
+    // M5.3 Precomputed rest foot axes & leg segment lengths (0=Left, 1=Right)
+    std::array<float3, 2> ozzFootLocalRight_{{{1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}}};
+    std::array<float3, 2> ozzFootLocalUp_{{{0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}}};
+    std::array<float3, 2> ozzFootLocalFwd_{{{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}}};
+    std::array<float, 2> ozzFootRestLen_{0.11f, 0.11f};
+    std::array<float, 2> ozzLegUpperLen_{0.46f, 0.46f};
+    std::array<float, 2> ozzLegLowerLen_{0.36f, 0.36f};
 
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;

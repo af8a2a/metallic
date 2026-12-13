@@ -851,6 +851,11 @@ void CharacterRigSubsystem::clearRigData()
     ozzLastRightLegReached_ = true;
     ozzLastAimIkActive_ = false;
     ozzLastAimReached_ = true;
+    footLock_ = {};
+    footLockResetPending_ = true;
+    smoothedPelvisDropM_ = 0.0f;
+    ozzLastFootLockActive_ = false;
+    ozzLastMinToeY_ = 0.0f;
     currentWorldMats_.clear();
     currentSkinMats_.clear();
     cpuBoneSkinData_.clear();
@@ -2620,6 +2625,15 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.ozzRightLegIkReached = ozzLastRightLegReached_;
     st.ozzAimIkActive = ozzLastAimIkActive_;
     st.ozzAimIkReached = ozzLastAimReached_;
+    st.ozzFootLockActive = ozzLastFootLockActive_;
+    st.ozzLeftFootLockWeight = footLock_[0].lockWeight;
+    st.ozzRightFootLockWeight = footLock_[1].lockWeight;
+    st.ozzLeftFootGroundWeight = footLock_[0].groundWeight;
+    st.ozzRightFootGroundWeight = footLock_[1].groundWeight;
+    st.ozzPelvisDropMeters = smoothedPelvisDropM_;
+    st.ozzLeftFootSlideMm = footLock_[0].lastSlideMm;
+    st.ozzRightFootSlideMm = footLock_[1].lastSlideMm;
+    st.ozzMinToeY = ozzLastMinToeY_;
     return st;
 }
 
@@ -2651,6 +2665,8 @@ std::vector<CharacterRigSubsystem::OzzBenchmarkCase> CharacterRigSubsystem::runO
     controls_.ozzAdditiveLayerEnabled = false;
     controls_.ozzTwoBoneIkEnabled = false;
     controls_.ozzAimIkEnabled = false;
+    controls_.ozzFootLockEnabled = false;
+    controls_.ozzFootAnkleAlignEnabled = false;
     rebuildTimelineIfNeeded();
 
     struct CaseSpec {
@@ -2752,6 +2768,334 @@ std::vector<CharacterRigSubsystem::OzzBenchmarkCase> CharacterRigSubsystem::runO
     // Restore original controls
     controls_ = savedControls;
     smTimelineTimeSec_ = savedTimelineT;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+    return results;
+}
+
+CharacterRigSubsystem::OzzBatchBakeSummary CharacterRigSubsystem::prebakeAllDiscoveredOzzClips(
+    bool includeAdditive,
+    bool forceRebuild)
+{
+    OzzBatchBakeSummary summary{};
+    if (!rigLoaded_ || !ozzRuntime_.isReady() || ozzBaseBones_.empty()) {
+        return summary;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto discovered = discoverCharacterAnimationClips(animationsSearchDir_);
+    for (const auto& dc : discovered) {
+        if (dc.isNativeOzz) {
+            continue;
+        }
+        ++summary.totalClips;
+        OzzBatchBakeClipEntry entry{};
+        entry.name = dc.name;
+        entry.label = dc.label;
+
+        std::string loadErr;
+        auto clipRes = CharacterAnimationClip::loadFromFile(dc.filePath, &loadErr);
+        if (!clipRes || !clipRes->valid()) {
+            entry.ok = false;
+            entry.error = loadErr.empty() ? "Failed to load .mcanim.bin" : loadErr;
+            ++summary.failedCount;
+            summary.clips.push_back(std::move(entry));
+            continue;
+        }
+
+        std::string baseErr;
+        auto baseRes = ozzRuntime_.ensureClipFromMcAnim(*clipRes, ozzBaseBones_, &baseErr, forceRebuild);
+        if (!baseRes) {
+            entry.ok = false;
+            entry.error = baseErr.empty() ? "Base .ozz bake failed" : baseErr;
+            ++summary.failedCount;
+            summary.clips.push_back(std::move(entry));
+            continue;
+        }
+        if (const auto* bStats = ozzRuntime_.clipStats(*baseRes)) {
+            entry.sourceBytes = bStats->sourceBytes;
+            entry.baseOzzBytes = bStats->ozzBytes;
+            entry.baseCacheHit = bStats->loadedFromDiskCache;
+            summary.totalSourceBytes += bStats->sourceBytes;
+            summary.totalBaseOzzBytes += bStats->ozzBytes;
+            if (bStats->loadedFromDiskCache) { ++summary.baseCacheHits; }
+            else { ++summary.baseNewlyBaked; }
+        }
+
+        if (includeAdditive) {
+            std::string addErr;
+            auto addRes = ozzRuntime_.ensureAdditiveClipFromMcAnim(*clipRes, ozzBaseBones_, &addErr, forceRebuild);
+            if (!addRes) {
+                entry.ok = false;
+                entry.error = addErr.empty() ? "Additive .additive.ozz bake failed" : addErr;
+                ++summary.failedCount;
+                summary.clips.push_back(std::move(entry));
+                continue;
+            }
+            if (const auto* aStats = ozzRuntime_.clipStats(*addRes)) {
+                entry.additiveOzzBytes = aStats->ozzBytes;
+                entry.additiveCacheHit = aStats->loadedFromDiskCache;
+                summary.totalAdditiveOzzBytes += aStats->ozzBytes;
+                if (aStats->loadedFromDiskCache) { ++summary.additiveCacheHits; }
+                else { ++summary.additiveNewlyBaked; }
+            }
+        }
+
+        // Update clipBank_ IDs if already loaded in memory
+        std::error_code ec;
+        const auto absPath = std::filesystem::weakly_canonical(dc.filePath, ec);
+        std::string key = (ec ? dc.filePath : absPath).generic_string();
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (auto it = clipBank_.find(key); it != clipBank_.end() && it->second) {
+            it->second->ozzClipId = *baseRes;
+            if (includeAdditive) {
+                std::string dummy;
+                if (auto addId = ozzRuntime_.ensureAdditiveClipFromMcAnim(*clipRes, ozzBaseBones_, &dummy, false)) {
+                    it->second->ozzAdditiveClipId = *addId;
+                }
+            }
+        }
+
+        entry.ok = true;
+        summary.clips.push_back(std::move(entry));
+    }
+
+    summary.elapsedMs = std::chrono::duration<float, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    spdlog::info(
+        "[CharacterOzz][PreBake] {} clips in {:.1f}ms | Base: {} cached + {} baked ({:.1f} KiB) | Add: {} cached + {} baked ({:.1f} KiB) | Source: {:.1f} KiB",
+        summary.totalClips,
+        summary.elapsedMs,
+        summary.baseCacheHits,
+        summary.baseNewlyBaked,
+        static_cast<double>(summary.totalBaseOzzBytes) / 1024.0,
+        summary.additiveCacheHits,
+        summary.additiveNewlyBaked,
+        static_cast<double>(summary.totalAdditiveOzzBytes) / 1024.0,
+        static_cast<double>(summary.totalSourceBytes) / 1024.0);
+    return summary;
+}
+
+std::vector<CharacterRigSubsystem::GaitGroundingCaseMetrics> CharacterRigSubsystem::runM53GaitGroundingAudit()
+{
+    std::vector<GaitGroundingCaseMetrics> results;
+    if (!rigLoaded_ || !ozzRuntime_.isReady() ||
+        bLFoot_ < 0 || bRFoot_ < 0 || bLToe_ < 0 || bRToe_ < 0) {
+        return results;
+    }
+
+    const CharacterRigRuntimeControls savedControls = controls_;
+    const float savedTimelineT = smTimelineTimeSec_;
+    const float savedYaw = smHeadingYawDeg_;
+
+    const float restLFootY = matrixTranslation(bones_[bLFoot_].restWorld).y;
+    const float restRFootY = matrixTranslation(bones_[bRFoot_].restWorld).y;
+    const float restLToeY  = matrixTranslation(bones_[bLToe_].restWorld).y;
+    const float restRToeY  = matrixTranslation(bones_[bRToe_].restWorld).y;
+    const float engageH = std::clamp(controls_.ozzFootLockEngageHeightM, 0.005f, 0.08f);
+
+    struct AuditCaseSpec {
+        const char* label;
+        bool useTimeline;
+        CharacterAnimStateId state;
+        float startT;
+        float durationSec;
+        bool measurePivotSlide; // true for Turn & Transition cases where stance feet should remain XZ-anchored
+    };
+    const std::array<AuditCaseSpec, 4> cases = {{
+        {"Walk_Cycle_RunwayWalk",          false, CharacterAnimStateId::Walk,     0.00f, 1.20f, false},
+        {"Run_Cycle_GoetiaMageRun",        false, CharacterAnimStateId::Run,      0.00f, 0.80f, false},
+        {"Turn_Left90_PivotLock",          false, CharacterAnimStateId::TurnLeft, 0.00f, 1.65f, true},
+        {"Transition_WalkToTurnToHipPose", true,  CharacterAnimStateId::Walk,     4.50f, 3.50f, true},
+    }};
+
+    constexpr float kDt = 1.0f / 60.0f;
+
+    for (const auto& cs : cases) {
+        const uint32_t frameCount = std::max(2u, static_cast<uint32_t>(std::round(cs.durationSec / kDt)));
+        GaitGroundingCaseMetrics out{};
+        out.label = cs.label;
+        out.frameCount = frameCount;
+        out.durationSec = cs.durationSec;
+        out.frames.resize(frameCount);
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool lockOn = (pass == 1);
+            controls_ = savedControls;
+            controls_.enabled = true;
+            controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+            controls_.animTimelinePreset = cs.useTimeline
+                ? CharacterAnimTimelinePreset::RunwayShowcase
+                : CharacterAnimTimelinePreset::Off;
+            controls_.animTargetState = cs.state;
+            controls_.animTimelineLoop = true;
+            controls_.animApplyTurnRootYaw = true;
+            controls_.clipPlaying = false;
+            controls_.clipAdditiveBreathing = true;
+            controls_.clipFloorContactIk = true;
+            controls_.legIkEnabled = true;
+            controls_.ozzAnimationEnabled = true;
+            controls_.ozzPartialMask = CharacterOzzPartialMask::Off;
+            controls_.ozzAdditiveLayerEnabled = false;
+            controls_.ozzTwoBoneIkEnabled = true;
+            controls_.ozzLegIkSoften = 0.97f;
+            controls_.ozzAimIkEnabled = false;
+            controls_.ozzFootLockEnabled = lockOn;
+            controls_.ozzFootAnkleAlignEnabled = lockOn;
+            controls_.ozzFootLockWeight = 1.0f;
+            controls_.ozzFootAnkleAlignStrength = 0.88f;
+            controls_.smpPhysicsEnabled = false;
+            controls_.softBodyEnabled = false;
+            controls_.facialAnimationEnabled = false;
+
+            if (cs.useTimeline) {
+                setAnimTimelinePreset(CharacterAnimTimelinePreset::RunwayShowcase, true, true);
+            } else {
+                setAnimTimelinePreset(CharacterAnimTimelinePreset::Off, true, true);
+                resetAnimStateMachineHeading();
+                (void)requestAnimState(cs.state, 0.0f, true);
+            }
+            footLock_ = {};
+            footLockResetPending_ = true;
+            smoothedPelvisDropM_ = 0.0f;
+
+            float maxAnklePenMm = 0.0f;
+            float maxToePenMm = 0.0f;
+            double rollDegSum = 0.0;
+            uint32_t stanceRollSamples = 0u;
+            double totalSlideMm = 0.0;
+            float maxSlideMps = 0.0f;
+            float maxPelvisDropMm = 0.0f;
+            double lockDutySum = 0.0;
+            double evalUsSum = 0.0;
+            float3 prevFootL(0.0f), prevFootR(0.0f);
+            bool hasPrev = false;
+
+            for (uint32_t fi = 0u; fi < frameCount; ++fi) {
+                const float curT = cs.startT + static_cast<float>(fi) * kDt;
+                controls_.fixedTimeSeconds = curT;
+                poseDirty_ = true;
+                if (fi == 0u) {
+                    resetHistoryNextFrame_ = true;
+                    footLockResetPending_ = true;
+                }
+                bool geoChanged = false;
+                evaluatePose(kDt, geoChanged);
+                evalUsSum += static_cast<double>(lastAnimEvalUs_);
+
+                const float3 fL = matrixTranslation(currentWorldMats_[bLFoot_]);
+                const float3 fR = matrixTranslation(currentWorldMats_[bRFoot_]);
+                const float3 tL = matrixTranslation(currentWorldMats_[bLToe_]);
+                const float3 tR = matrixTranslation(currentWorldMats_[bRToe_]);
+
+                const float anklePenL = std::max(0.0f, (restLFootY - fL.y) * 1000.0f);
+                const float anklePenR = std::max(0.0f, (restRFootY - fR.y) * 1000.0f);
+                const float toePenL   = std::max(0.0f, (restLToeY  - tL.y) * 1000.0f);
+                const float toePenR   = std::max(0.0f, (restRToeY  - tR.y) * 1000.0f);
+                const float anklePen = std::max(anklePenL, anklePenR);
+                const float toePen = std::max(toePenL, toePenR);
+                maxAnklePenMm = std::max(maxAnklePenMm, anklePen);
+                maxToePenMm = std::max(maxToePenMm, toePen);
+
+                // Measure sole lateral roll angle (deg) on grounded stance feet
+                auto measureRollDeg = [&](int32_t footIdx, int side) -> float {
+                    const float3 rW = normalize(transformVector3x3(
+                        orthonormalize3x3(currentWorldMats_[footIdx]), ozzFootLocalRight_[side]));
+                    return std::abs(std::asin(std::clamp(rW.y, -1.0f, 1.0f))) * kRadToDeg;
+                };
+                const float clearL = std::min(fL.y - restLFootY, tL.y - restLToeY);
+                const float clearR = std::min(fR.y - restRFootY, tR.y - restRToeY);
+                if (clearL <= engageH) {
+                    rollDegSum += static_cast<double>(measureRollDeg(bLFoot_, 0));
+                    ++stanceRollSamples;
+                }
+                if (clearR <= engageH) {
+                    rollDegSum += static_cast<double>(measureRollDeg(bRFoot_, 1));
+                    ++stanceRollSamples;
+                }
+
+                // Measure support-foot horizontal slide during pivot turns & C2 transitions
+                float framePivotSlideMm = 0.0f;
+                if (hasPrev) {
+                    const float dL = std::hypot(fL.x - prevFootL.x, fL.z - prevFootL.z);
+                    const float dR = std::hypot(fR.x - prevFootR.x, fR.z - prevFootR.z);
+                    // Lower support foot is the grounded pivot foot
+                    const bool leftLower = (clearL <= clearR);
+                    const float supportClear = leftLower ? clearL : clearR;
+                    const float supportSlideM = leftLower ? dL : dR;
+                    if (supportClear <= engageH) {
+                        framePivotSlideMm = supportSlideM * 1000.0f;
+                        totalSlideMm += static_cast<double>(framePivotSlideMm);
+                        maxSlideMps = std::max(maxSlideMps, supportSlideM / kDt);
+                    }
+                }
+                prevFootL = fL;
+                prevFootR = fR;
+                hasPrev = true;
+
+                auto& fs = out.frames[fi];
+                fs.timeSec = curT;
+                if (!lockOn) {
+                    fs.offMinFootY = std::min(fL.y, fR.y);
+                    fs.offMinToeY = std::min(tL.y, tR.y);
+                    fs.offAnklePenMm = anklePen;
+                    fs.offToePenMm = toePen;
+                    fs.offPivotSlideMm = framePivotSlideMm;
+                } else {
+                    fs.onMinFootY = std::min(fL.y, fR.y);
+                    fs.onMinToeY = std::min(tL.y, tR.y);
+                    fs.onAnklePenMm = anklePen;
+                    fs.onToePenMm = toePen;
+                    fs.onPivotSlideMm = framePivotSlideMm;
+                    fs.leftLockWeight = footLock_[0].lockWeight;
+                    fs.rightLockWeight = footLock_[1].lockWeight;
+                    fs.pelvisDropMm = smoothedPelvisDropM_ * 1000.0f;
+                    maxPelvisDropMm = std::max(maxPelvisDropMm, fs.pelvisDropMm);
+                    lockDutySum += static_cast<double>(std::max(footLock_[0].lockWeight, footLock_[1].lockWeight));
+                }
+            }
+
+            const float meanRoll = (stanceRollSamples > 0u)
+                ? static_cast<float>(rollDegSum / static_cast<double>(stanceRollSamples))
+                : 0.0f;
+            const float meanUs = static_cast<float>(evalUsSum / static_cast<double>(frameCount));
+            if (!lockOn) {
+                out.offMaxAnklePenMm = maxAnklePenMm;
+                out.offMaxToePenMm = maxToePenMm;
+                out.offMeanStanceRollDeg = meanRoll;
+                out.offTotalPivotSlideMm = static_cast<float>(totalSlideMm);
+                out.offMaxPivotSlideMps = maxSlideMps;
+                out.offMeanEvalUs = meanUs;
+            } else {
+                out.onMaxAnklePenMm = maxAnklePenMm;
+                out.onMaxToePenMm = maxToePenMm;
+                out.onMeanStanceRollDeg = meanRoll;
+                out.onTotalPivotSlideMm = static_cast<float>(totalSlideMm);
+                out.onMaxPivotSlideMps = maxSlideMps;
+                out.onMaxPelvisDropMm = maxPelvisDropMm;
+                out.onMeanLockDutyPct = static_cast<float>(100.0 * lockDutySum / static_cast<double>(frameCount));
+                out.onMeanEvalUs = meanUs;
+            }
+        }
+
+        spdlog::info(
+            "[M53GaitAudit] {:30s} | AnklePen {:.2f}->{:.2f}mm | ToePen {:.2f}->{:.2f}mm | Roll {:.2f}->{:.2f}deg | PivotSlide {:.1f}->{:.1f}mm ({:.2f}->{:.2f}m/s) | PelvisDrop={:.1f}mm",
+            out.label,
+            out.offMaxAnklePenMm, out.onMaxAnklePenMm,
+            out.offMaxToePenMm, out.onMaxToePenMm,
+            out.offMeanStanceRollDeg, out.onMeanStanceRollDeg,
+            out.offTotalPivotSlideMm, out.onTotalPivotSlideMm,
+            out.offMaxPivotSlideMps, out.onMaxPivotSlideMps,
+            out.onMaxPelvisDropMm);
+        results.push_back(std::move(out));
+    }
+
+    // Restore original controls cleanly
+    controls_ = savedControls;
+    smTimelineTimeSec_ = savedTimelineT;
+    smHeadingYawDeg_ = savedYaw;
+    footLock_ = {};
+    footLockResetPending_ = true;
+    smoothedPelvisDropM_ = 0.0f;
     poseDirty_ = true;
     resetHistoryNextFrame_ = true;
     return results;
@@ -3521,6 +3865,33 @@ bool CharacterRigSubsystem::loadRigManifest(
             ozzHeadUpLocal_           = worldAxisInRestLocal(bHead_,  float3( 0.0f, 1.0f, 0.0f), float3( 0.0f, 1.0f, 0.0f));
             ozzNeckUpLocal_           = worldAxisInRestLocal(bNeck_,  float3( 0.0f, 1.0f, 0.0f), float3( 0.0f, 1.0f, 0.0f));
             ozzSpine2UpLocal_         = worldAxisInRestLocal(bSpine2_, float3(0.0f, 1.0f, 0.0f), float3( 0.0f, 1.0f, 0.0f));
+            // M5.3 Precompute exact rest foot local axes & leg segment lengths for Foot-Locking & Ankle Floor Alignment
+            const std::array<int32_t, 2> footIds = {bLFoot_, bRFoot_};
+            const std::array<int32_t, 2> toeIds  = {bLToe_,  bRToe_};
+            const std::array<int32_t, 2> thighIds = {bLThigh_, bRThigh_};
+            const std::array<int32_t, 2> calfIds  = {bLCalf_,  bRCalf_};
+            for (size_t s = 0u; s < 2u; ++s) {
+                ozzFootLocalRight_[s] = worldAxisInRestLocal(footIds[s], float3(1.0f, 0.0f, 0.0f), float3(1.0f, 0.0f, 0.0f));
+                ozzFootLocalUp_[s]    = worldAxisInRestLocal(footIds[s], float3(0.0f, 1.0f, 0.0f), float3(0.0f, 1.0f, 0.0f));
+                ozzFootLocalFwd_[s]   = worldAxisInRestLocal(footIds[s], float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f));
+                if (footIds[s] >= 0 && toeIds[s] >= 0 &&
+                    static_cast<size_t>(footIds[s]) < bones_.size() &&
+                    static_cast<size_t>(toeIds[s]) < bones_.size()) {
+                    const float3 fP = matrixTranslation(bones_[footIds[s]].restWorld);
+                    const float3 tP = matrixTranslation(bones_[toeIds[s]].restWorld);
+                    ozzFootRestLen_[s] = std::max(0.08f, std::hypot(tP.x - fP.x, tP.z - fP.z));
+                }
+                if (thighIds[s] >= 0 && calfIds[s] >= 0 && footIds[s] >= 0 &&
+                    static_cast<size_t>(thighIds[s]) < bones_.size() &&
+                    static_cast<size_t>(calfIds[s]) < bones_.size() &&
+                    static_cast<size_t>(footIds[s]) < bones_.size()) {
+                    const float3 pT = matrixTranslation(bones_[thighIds[s]].restWorld);
+                    const float3 pC = matrixTranslation(bones_[calfIds[s]].restWorld);
+                    const float3 pF = matrixTranslation(bones_[footIds[s]].restWorld);
+                    ozzLegUpperLen_[s] = std::max(0.20f, length(pC - pT));
+                    ozzLegLowerLen_[s] = std::max(0.20f, length(pF - pC));
+                }
+            }
             if (bHead_ >= 0 && static_cast<size_t>(bHead_) < bones_.size() &&
                 bEyeL_ >= 0 && static_cast<size_t>(bEyeL_) < bones_.size() &&
                 bEyeR_ >= 0 && static_cast<size_t>(bEyeR_) < bones_.size()) {
@@ -5189,6 +5560,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t ozzAdditiveMask;
         uint8_t ozzTwoBoneIk;
         uint8_t ozzAimIk;
+        uint8_t ozzFootLock;
+        uint8_t ozzFootAnkleAlign;
         uint64_t clipSerial;
         uint64_t smSerial;
         uint64_t fpSerial;
@@ -5199,6 +5572,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float ozzAdditiveWeightKey;
         float ozzAdditiveTimeKey;
         float ozzLegSoftenKey;
+        float ozzFootLockWeightKey;
+        float ozzFootAnkleAlignKey;
+        float ozzFootPelvisDropKey;
         float breathPhase;
         float breathLipKey;
         float timeKey;
@@ -5295,6 +5671,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         static_cast<uint8_t>(controls_.ozzAdditiveMask),
         uint8_t(controls_.ozzTwoBoneIkEnabled ? 1 : 0),
         uint8_t(controls_.ozzAimIkEnabled ? 1 : 0),
+        uint8_t(controls_.ozzFootLockEnabled ? 1 : 0),
+        uint8_t(controls_.ozzFootAnkleAlignEnabled ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
         facialPerfActive ? facialPerfSerial_ : 0u,
@@ -5305,6 +5683,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         ozzAdditiveRequested ? std::round(controls_.ozzAdditiveWeight * 1000.0f) : 0.0f,
         ozzAdditiveRequested ? std::round(ozzAdditiveSampleTime * 10000.0f) : 0.0f,
         std::round(controls_.ozzLegIkSoften * 1000.0f),
+        std::round(controls_.ozzFootLockWeight * 1000.0f),
+        std::round(controls_.ozzFootAnkleAlignStrength * 1000.0f),
+        std::round(controls_.ozzFootPelvisDropMaxM * 10000.0f),
         std::round(breathPhase * 10000.0f),
         std::round(breathLipEnv * 10000.0f),
         (walkActive || idleMicroActive) ? std::round(t * 1000.0f) : 0.0f,
@@ -5363,6 +5744,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     ozzLastRightLegReached_ = false;
     ozzLastAimIkActive_ = false;
     ozzLastAimReached_ = false;
+    ozzLastFootLockActive_ = false;
+    footLock_[0].lastSlideMm = 0.0f;
+    footLock_[1].lastSlideMm = 0.0f;
 
     // Evaluate M4.5C Parallel Procedural Facial Performance & Co-Articulated Speech Visemes once per frame
     CharacterFacialPerformanceSample perfSample{};
@@ -6235,54 +6619,396 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     };
 
     if (anyClipDrivenMode) {
-        // Clip-aware high-heel plantarflexion & non-destructive floor penetration protection:
-        // preserves lifted swing foot arcs during locomotion while preventing stance soles
-        // from clipping below Y = 0 (or below proceduralLift when procedural high-heel is active).
+        // M5.3 Industrial Foot-Locking (Anti-Slide), Pelvis Drop Compensation, ozz::IKTwoBoneJob & Ankle Floor Alignment
         bool clipLegAdjusted = false;
-        if (controls_.legIkEnabled && controls_.clipFloorContactIk &&
+        const bool legsReady = controls_.legIkEnabled && controls_.clipFloorContactIk &&
             bLThigh_ >= 0 && bLCalf_ >= 0 && bLFoot_ >= 0 &&
-            bRThigh_ >= 0 && bRCalf_ >= 0 && bRFoot_ >= 0) {
-            const float restLFootY = matrixTranslation(bones_[bLFoot_].restWorld).y;
-            const float restRFootY = matrixTranslation(bones_[bRFoot_].restWorld).y;
-            const float floorLFootY = restLFootY + proceduralLift;
-            const float floorRFootY = restRFootY + proceduralLift;
-            const float3 curLFoot = matrixTranslation(currentWorldMats_[bLFoot_]);
-            const float3 curRFoot = matrixTranslation(currentWorldMats_[bRFoot_]);
-            const bool useOzzLegIk = controls_.ozzTwoBoneIkEnabled && ensureOzzIkReady();
-            if (curLFoot.y < floorLFootY - 0.001f) {
-                const float3 clampedL(curLFoot.x, floorLFootY, curLFoot.z);
-                if (useOzzLegIk) {
-                    bool reachedL = false;
-                    if (ozzRuntime_.solveTwoBoneIk(
-                            bLThigh_, bLCalf_, bLFoot_, clampedL,
-                            ozzLeftKneeMidAxisLocal_, computeLegPoleDir(+0.10f),
-                            controls_.ozzLegIkSoften, 1.0f, 0.0f, currentWorldMats_, &reachedL)) {
-                        ozzLastTwoBoneIkActive_ = true;
-                        ozzLastLeftLegReached_ = reachedL;
-                        clipLegAdjusted = true;
+            bRThigh_ >= 0 && bRCalf_ >= 0 && bRFoot_ >= 0;
+        const bool wantM53FootLock = legsReady && controls_.ozzTwoBoneIkEnabled &&
+            (controls_.ozzFootLockEnabled || controls_.ozzFootAnkleAlignEnabled) && ensureOzzIkReady();
+
+        if (wantM53FootLock) {
+            const float dtEff = (dtSeconds > 1e-5f) ? std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 20.0f) : (1.0f / 60.0f);
+            const float engageH = std::clamp(controls_.ozzFootLockEngageHeightM, 0.005f, 0.08f);
+            const float releaseH = std::max(engageH + 0.012f, std::clamp(controls_.ozzFootLockReleaseHeightM, 0.015f, 0.14f));
+            const float engageSpeed = std::clamp(controls_.ozzFootLockEngageSpeedMps, 0.10f, 1.50f);
+            const float lockMasterW = controls_.ozzFootLockEnabled ? std::clamp(controls_.ozzFootLockWeight, 0.0f, 1.0f) : 0.0f;
+            const float alignMasterW = controls_.ozzFootAnkleAlignEnabled ? std::clamp(controls_.ozzFootAnkleAlignStrength, 0.0f, 1.0f) : 0.0f;
+            const float maxPelvisDrop = std::clamp(controls_.ozzFootPelvisDropMaxM, 0.0f, 0.08f);
+
+            const bool isSteadyTreadmillWalkOrRun = stateMachineActive && !smLastBlendActive_ &&
+                (smCurrent_.state == CharacterAnimStateId::Walk || smCurrent_.state == CharacterAnimStateId::Run);
+            const bool clipIsLocomotion = clipModeActive && activeClip_ &&
+                (activeClip_->category == "Locomotion" ||
+                 containsCaseInsensitive(activeClip_->name, "walk") ||
+                 containsCaseInsensitive(activeClip_->name, "run"));
+            const bool isSteadyTreadmill = (isSteadyTreadmillWalkOrRun || (clipIsLocomotion && !crossFadeActive_));
+            const bool isTurnOrBlend = (stateMachineActive &&
+                (smLastBlendActive_ ||
+                 smCurrent_.state == CharacterAnimStateId::TurnLeft ||
+                 smCurrent_.state == CharacterAnimStateId::TurnRight ||
+                 smCurrent_.state == CharacterAnimStateId::Turn180)) || crossFadeActive_;
+
+            // Live root heading basis on XZ plane
+            float3 headingFwd = computeLegPoleDir(0.0f);
+            headingFwd.y = 0.0f;
+            const float hfLen = length(headingFwd);
+            headingFwd = (hfLen > 1e-5f) ? (headingFwd * (1.0f / hfLen)) : float3(0.0f, 0.0f, 1.0f);
+            const float3 headingRight(headingFwd.z, 0.0f, -headingFwd.x); // perpendicular on XZ
+
+            const std::array<int32_t, 2> thighIds = {bLThigh_, bRThigh_};
+            const std::array<int32_t, 2> calfIds  = {bLCalf_,  bRCalf_};
+            const std::array<int32_t, 2> footIds  = {bLFoot_,  bRFoot_};
+            const std::array<int32_t, 2> toeIds   = {bLToe_,   bRToe_};
+            const std::array<float3, 2> midAxes   = {ozzLeftKneeMidAxisLocal_, ozzRightKneeMidAxisLocal_};
+            const std::array<float, 2> poleBiases = {+0.10f, -0.10f};
+
+            std::array<float3, 2> rawFootPos{};
+            std::array<float3, 2> rawToePos{};
+            std::array<float, 2> floorAnkleY{};
+            std::array<float, 2> floorToeY{};
+            std::array<float, 2> soleClearY{};
+            std::array<float3, 2> targetFootPos{};
+            std::array<bool, 2> legNeedsIk = {false, false};
+            std::array<float, 2> legIkWeight = {1.0f, 1.0f};
+
+            // Pass 4A: Contact detection & Hysteresis XZ Foot-Lock anchor update
+            for (size_t s = 0u; s < 2u; ++s) {
+                auto& fl = footLock_[s];
+                const int32_t fIdx = footIds[s];
+                const int32_t tIdx = toeIds[s];
+                rawFootPos[s] = matrixTranslation(currentWorldMats_[fIdx]);
+                const float restFY = matrixTranslation(bones_[fIdx].restWorld).y;
+                const float restTY = (tIdx >= 0 && static_cast<size_t>(tIdx) < bones_.size())
+                    ? matrixTranslation(bones_[tIdx].restWorld).y
+                    : 0.005f;
+                floorAnkleY[s] = restFY + proceduralLift;
+                floorToeY[s] = restTY + proceduralLift;
+                rawToePos[s] = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
+                    ? matrixTranslation(currentWorldMats_[tIdx])
+                    : (rawFootPos[s] + float3(0.0f, restTY - restFY, ozzFootRestLen_[s]));
+
+                const float ankleClear = rawFootPos[s].y - floorAnkleY[s];
+                const float toeClear = rawToePos[s].y - floorToeY[s];
+                soleClearY[s] = std::min(ankleClear, toeClear);
+
+                const bool doReset = !fl.initialized || footLockResetPending_ || resetHistoryNextFrame_ ||
+                    length(rawFootPos[s] - fl.prevRawFootPos) > 0.25f;
+                float speedXZ = 0.0f;
+                if (doReset) {
+                    fl.initialized = true;
+                    fl.locked = false;
+                    fl.lockWeight = 0.0f;
+                    fl.groundWeight = 1.0f - smoothstep01(engageH * 0.45f, releaseH, soleClearY[s]);
+                    fl.anchorWorldPos = float3(rawFootPos[s].x, std::max(rawFootPos[s].y, floorAnkleY[s]), rawFootPos[s].z);
+                    fl.prevRawFootPos = rawFootPos[s];
+                    fl.hasPrevSolved = false;
+                    fl.stanceLateralValid = false;
+                } else {
+                    const float dx = rawFootPos[s].x - fl.prevRawFootPos.x;
+                    const float dz = rawFootPos[s].z - fl.prevRawFootPos.z;
+                    speedXZ = std::hypot(dx, dz) / dtEff;
+                    fl.prevRawFootPos = rawFootPos[s];
+                }
+
+                // Continuous smooth stance ground weight (1 = on floor, 0 = mid-swing)
+                const float targetGroundW = 1.0f - smoothstep01(engageH * 0.45f, releaseH, soleClearY[s]);
+                const float gTau = (targetGroundW >= fl.groundWeight) ? 0.028f : 0.045f;
+                const float gAlpha = doReset ? 1.0f : (1.0f - std::exp(-dtEff / gTau));
+                fl.groundWeight += (targetGroundW - fl.groundWeight) * gAlpha;
+                if (fl.groundWeight < 1e-3f) { fl.groundWeight = 0.0f; }
+
+                // Hysteresis XZ Foot-Lock state machine (active on Turns, Dual-Clip Blends, Idle & Pose)
+                const float3 hipPos = matrixTranslation(currentWorldMats_[thighIds[s]]);
+                const float maxLegReach = (ozzLegUpperLen_[s] + ozzLegLowerLen_[s]) * 0.992f;
+                if (lockMasterW > 1e-4f && !isSteadyTreadmill) {
+                    if (!fl.locked) {
+                        if (soleClearY[s] <= engageH && (speedXZ <= engageSpeed || isTurnOrBlend)) {
+                            fl.locked = true;
+                            fl.anchorWorldPos = float3(
+                                rawFootPos[s].x,
+                                std::max(rawFootPos[s].y, floorAnkleY[s]),
+                                rawFootPos[s].z);
+                            if (doReset) {
+                                fl.lockWeight = 1.0f;
+                            }
+                        }
+                    } else {
+                        fl.anchorWorldPos.y = floorAnkleY[s];
+                        const float driftXZ = std::hypot(
+                            rawFootPos[s].x - fl.anchorWorldPos.x,
+                            rawFootPos[s].z - fl.anchorWorldPos.z);
+                        const float hipToAnchor = length(fl.anchorWorldPos - hipPos);
+                        const float maxDrift = isTurnOrBlend ? 0.28f : 0.16f;
+                        if (soleClearY[s] > releaseH || driftXZ > maxDrift ||
+                            hipToAnchor > maxLegReach + maxPelvisDrop) {
+                            fl.locked = false;
+                        }
+                    }
+                    const float targetLockW = fl.locked ? 1.0f : 0.0f;
+                    const float lTau = fl.locked ? 0.035f : 0.070f;
+                    const float lAlpha = doReset ? 1.0f : (1.0f - std::exp(-dtEff / lTau));
+                    fl.lockWeight += (targetLockW - fl.lockWeight) * lAlpha;
+                    if (fl.lockWeight < 1e-3f) { fl.lockWeight = 0.0f; }
+                } else {
+                    fl.locked = false;
+                    const float lAlpha = doReset ? 1.0f : (1.0f - std::exp(-dtEff / 0.055f));
+                    fl.lockWeight += (0.0f - fl.lockWeight) * lAlpha;
+                    if (fl.lockWeight < 1e-3f) { fl.lockWeight = 0.0f; }
+                }
+
+                // Compute final grounded + locked target ankle position
+                float3 tgt = rawFootPos[s];
+                const float effXZLockW = fl.lockWeight * lockMasterW;
+                if (effXZLockW > 1e-4f) {
+                    tgt.x = rawFootPos[s].x * (1.0f - effXZLockW) + fl.anchorWorldPos.x * effXZLockW;
+                    tgt.z = rawFootPos[s].z * (1.0f - effXZLockW) + fl.anchorWorldPos.z * effXZLockW;
+                    legNeedsIk[s] = true;
+                } else if (lockMasterW > 1e-4f && isSteadyTreadmill && fl.groundWeight > 0.35f) {
+                    // During steady in-place Walk/Run stance: damp lateral foot wobble while preserving full fore-aft stride
+                    const float latNow = dot(float3(rawFootPos[s].x, 0.0f, rawFootPos[s].z), headingRight);
+                    if (!fl.stanceLateralValid || doReset) {
+                        fl.stanceLateralCoord = latNow;
+                        fl.stanceLateralValid = true;
+                    } else {
+                        const float latAlpha = 1.0f - std::exp(-dtEff / 0.14f);
+                        fl.stanceLateralCoord += (latNow - fl.stanceLateralCoord) * latAlpha;
+                    }
+                    const float latCorr = (fl.stanceLateralCoord - latNow) * (0.45f * fl.groundWeight * lockMasterW);
+                    tgt.x += headingRight.x * latCorr;
+                    tgt.z += headingRight.z * latCorr;
+                    if (std::abs(latCorr) > 1e-4f) {
+                        legNeedsIk[s] = true;
                     }
                 } else {
-                    solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, clampedL, +0.10f,
-                        ozzIkReady ? &ozzRuntime_ : nullptr);
-                    clipLegAdjusted = true;
+                    fl.stanceLateralValid = false;
+                }
+
+                // Vertical floor protection (hard anti-penetration + toe-safe stance micro-hover settle)
+                if (rawFootPos[s].y < floorAnkleY[s] - 0.0005f) {
+                    tgt.y = floorAnkleY[s];
+                    legNeedsIk[s] = true;
+                } else if (lockMasterW > 1e-4f && fl.groundWeight > 0.02f &&
+                           ankleClear < engageH && toeClear > 0.002f && toeClear < engageH) {
+                    // Gently pull micro-hover onto floor plane without ever driving the toe below floorToeY
+                    const float safeDrop = std::min(ankleClear, std::max(0.0f, toeClear - 0.001f));
+                    const float settleW = std::clamp(fl.groundWeight * lockMasterW * 0.72f, 0.0f, 0.85f);
+                    tgt.y = rawFootPos[s].y - safeDrop * settleW;
+                    if (std::abs(tgt.y - rawFootPos[s].y) > 0.0005f) {
+                        legNeedsIk[s] = true;
+                    }
+                }
+                // Lift ankle subtly if forefoot toe dips significantly while ankle is near floor
+                if (toeClear < -0.002f && ankleClear < 0.030f && alignMasterW < 0.25f) {
+                    tgt.y = std::max(tgt.y, rawFootPos[s].y + (-toeClear) * 0.65f);
+                    legNeedsIk[s] = true;
+                }
+
+                targetFootPos[s] = tgt;
+                legIkWeight[s] = 1.0f;
+            }
+
+            // Pass 4B: Smooth Pelvis Vertical Drop Compensation
+            // Engages only when a locked/grounded foot pulls beyond natural standing reach (0.996 * (L1 + L2)),
+            // preventing artificial squat on normal walks while keeping pinned turn/transition legs softly flexed.
+            float neededPelvisDrop = 0.0f;
+            if (lockMasterW > 1e-4f && maxPelvisDrop > 1e-4f && bCom_ >= 0) {
+                for (size_t s = 0u; s < 2u; ++s) {
+                    if (!legNeedsIk[s]) { continue; }
+                    const float3 hipPos = matrixTranslation(currentWorldMats_[thighIds[s]]);
+                    const float dist = length(targetFootPos[s] - hipPos);
+                    const float comfortReach = (ozzLegUpperLen_[s] + ozzLegLowerLen_[s]) * 0.996f;
+                    if (dist > comfortReach) {
+                        neededPelvisDrop = std::max(neededPelvisDrop, (dist - comfortReach) * 1.15f);
+                    }
+                }
+                neededPelvisDrop = std::clamp(neededPelvisDrop, 0.0f, maxPelvisDrop);
+            }
+            const float pAlpha = (footLockResetPending_ || resetHistoryNextFrame_)
+                ? 1.0f
+                : (1.0f - std::exp(-dtEff / 0.045f));
+            smoothedPelvisDropM_ += (neededPelvisDrop - smoothedPelvisDropM_) * pAlpha;
+            if (smoothedPelvisDropM_ < 1e-5f) { smoothedPelvisDropM_ = 0.0f; }
+
+            if (smoothedPelvisDropM_ > 1e-5f && bCom_ >= 0) {
+                const int32_t comParent = bones_[bCom_].parent;
+                const float4x4 rParentT = (comParent >= 0)
+                    ? transpose3x3(orthonormalize3x3(bones_[comParent].restWorld))
+                    : float4x4::Identity();
+                const float4 dLocal = rParentT * float4(0.0f, -smoothedPelvisDropM_, 0.0f, 0.0f);
+                ozzRuntime_.addLocalTranslation(bCom_, float3(dLocal.x, dLocal.y, dLocal.z));
+                ozzRuntime_.runLocalToModel(currentWorldMats_);
+                refreshCustomSuffixBones();
+                clipLegAdjusted = true;
+                // Re-enable Leg IK for any grounded foot so pelvis drop doesn't push it below the floor
+                for (size_t s = 0u; s < 2u; ++s) {
+                    if (footLock_[s].groundWeight > 0.05f ||
+                        matrixTranslation(currentWorldMats_[footIds[s]]).y < floorAnkleY[s]) {
+                        legNeedsIk[s] = true;
+                        targetFootPos[s].y = std::max(targetFootPos[s].y, floorAnkleY[s]);
+                    }
                 }
             }
-            if (curRFoot.y < floorRFootY - 0.001f) {
-                const float3 clampedR(curRFoot.x, floorRFootY, curRFoot.z);
-                if (useOzzLegIk) {
-                    bool reachedR = false;
+
+            // Pass 4C: Solve ozz::IKTwoBoneJob + Ankle Floor Roll/Pitch Leveling & Toe Ground Protection
+            for (size_t s = 0u; s < 2u; ++s) {
+                const int32_t fIdx = footIds[s];
+                const int32_t tIdx = toeIds[s];
+                if (legNeedsIk[s]) {
+                    bool reached = false;
                     if (ozzRuntime_.solveTwoBoneIk(
-                            bRThigh_, bRCalf_, bRFoot_, clampedR,
-                            ozzRightKneeMidAxisLocal_, computeLegPoleDir(-0.10f),
-                            controls_.ozzLegIkSoften, 1.0f, 0.0f, currentWorldMats_, &reachedR)) {
+                            thighIds[s], calfIds[s], fIdx,
+                            targetFootPos[s],
+                            midAxes[s],
+                            computeLegPoleDir(poleBiases[s]),
+                            controls_.ozzLegIkSoften,
+                            legIkWeight[s],
+                            0.0f,
+                            currentWorldMats_,
+                            &reached)) {
                         ozzLastTwoBoneIkActive_ = true;
-                        ozzLastRightLegReached_ = reachedR;
+                        if (s == 0u) { ozzLastLeftLegReached_ = reached; }
+                        else         { ozzLastRightLegReached_ = reached; }
                         clipLegAdjusted = true;
                     }
-                } else {
-                    solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, clampedR, -0.10f,
-                        ozzIkReady ? &ozzRuntime_ : nullptr);
-                    clipLegAdjusted = true;
+                }
+
+                // Ankle floor alignment (sole lateral roll leveling + heel/toe penetration protection)
+                const float alignW = std::clamp(footLock_[s].groundWeight * alignMasterW, 0.0f, 1.0f);
+                const float3 liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
+                const float3 liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
+                    ? matrixTranslation(currentWorldMats_[tIdx])
+                    : (liveAnkle + float3(0.0f, floorToeY[s] - floorAnkleY[s], ozzFootRestLen_[s]));
+                const float toePen = floorToeY[s] - liveToe.y;
+
+                if (alignMasterW > 1e-4f && (alignW > 1e-3f || toePen > 0.0003f)) {
+                    const float4x4 rFoot = orthonormalize3x3(currentWorldMats_[fIdx]);
+                    const float3 footRightW = normalize(transformVector3x3(rFoot, ozzFootLocalRight_[s]));
+                    const float3 footFwdW   = normalize(transformVector3x3(rFoot, ozzFootLocalFwd_[s]));
+
+                    // 1. Level sideways sole roll around foot forward axis
+                    const float rollErr = std::asin(std::clamp(footRightW.y, -0.5f, 0.5f));
+                    const float rollCorrRad = std::clamp(-rollErr, -0.32f, 0.32f) * alignW;
+
+                    // 2. Exact forefoot/toe floor protection:
+                    // Rotating bLFoot/bRFoot (ankle) lifts the Toe0 pivot cleanly onto Y = floorToeY,
+                    // while gentle counter-flex on Toe0 keeps the toes flat on the floor during push-off!
+                    float anklePitchCorrRad = 0.0f;
+                    float toePitchCorrRad = 0.0f;
+                    const float liveAnkleClear = liveAnkle.y - floorAnkleY[s];
+                    if (toePen > 0.0003f) {
+                        const float3 aToT = liveToe - liveAnkle;
+                        const float foot3dLen = std::max(0.08f, length(aToT));
+                        const float horizToeDist = std::max(0.055f, std::hypot(aToT.x, aToT.z));
+                        const float curSin = std::clamp(aToT.y / foot3dLen, -0.95f, 0.95f);
+                        const float desSin = std::clamp((floorToeY[s] - liveAnkle.y) / foot3dLen, -0.95f, 0.95f);
+                        const float exactLiftRad = std::max(0.0f, std::asin(desSin) - std::asin(curSin));
+                        const float fallbackLiftRad = std::asin(std::clamp(toePen / horizToeDist, 0.0f, 0.75f));
+                        const float liftRad = std::clamp(std::max(exactLiftRad, fallbackLiftRad), 0.0f, 0.65f);
+                        anklePitchCorrRad = -liftRad;
+                        if (liveAnkleClear >= 0.020f) {
+                            // Keep toe pad resting naturally on floor during push-off heel lift
+                            toePitchCorrRad = +0.55f * liftRad * alignW;
+                        }
+                    } else if (footLock_[s].lockWeight > 0.45f && liveAnkleClear < 0.015f &&
+                               (liveToe.y - floorToeY[s]) > 0.004f && (liveToe.y - floorToeY[s]) < 0.038f) {
+                        // Settle slightly raised forefoot flat onto floor during planted locked stance
+                        const float dropRad = std::asin(std::clamp((liveToe.y - floorToeY[s]) / ozzFootRestLen_[s], 0.0f, 0.35f));
+                        anklePitchCorrRad = +dropRad * (0.55f * alignW * footLock_[s].lockWeight);
+                    }
+
+                    if (std::abs(rollCorrRad) > 1e-4f || std::abs(anklePitchCorrRad) > 1e-4f || std::abs(toePitchCorrRad) > 1e-4f) {
+                        float3 horizRight(footRightW.x, 0.0f, footRightW.z);
+                        const float hrLen = length(horizRight);
+                        horizRight = (hrLen > 1e-5f) ? (horizRight * (1.0f / hrLen)) : headingRight;
+                        float3 horizFwd(footFwdW.x, 0.0f, footFwdW.z);
+                        const float hfwLen = length(horizFwd);
+                        horizFwd = (hfwLen > 1e-5f) ? (horizFwd * (1.0f / hfwLen)) : headingFwd;
+
+                        if (std::abs(rollCorrRad) > 1e-4f || std::abs(anklePitchCorrRad) > 1e-4f) {
+                            float4x4 rDeltaW = float4x4::Identity();
+                            if (std::abs(rollCorrRad) > 1e-4f) {
+                                rDeltaW = rDeltaW * makeRotationAxisAngle(horizFwd, rollCorrRad);
+                            }
+                            if (std::abs(anklePitchCorrRad) > 1e-4f) {
+                                rDeltaW = rDeltaW * makeRotationAxisAngle(horizRight, anklePitchCorrRad);
+                            }
+                            const float4x4 dFootLocal = transpose3x3(rFoot) * rDeltaW * rFoot;
+                            ozzRuntime_.postMultiplyLocalRotMat3(fIdx, dFootLocal);
+                        }
+                        if (tIdx >= 0 && std::abs(toePitchCorrRad) > 1e-4f) {
+                            const float4x4 rToe = orthonormalize3x3(currentWorldMats_[tIdx]);
+                            const float4x4 dToeLocal = transpose3x3(rToe) *
+                                makeRotationAxisAngle(horizRight, toePitchCorrRad) * rToe;
+                            ozzRuntime_.postMultiplyLocalRotMat3(tIdx, dToeLocal);
+                        }
+                        ozzRuntime_.runLocalToModelSubtree(fIdx, currentWorldMats_);
+                        clipLegAdjusted = true;
+                    }
+                }
+
+                // Measure post-IK residual horizontal slip for telemetry
+                const float3 solvedPos = matrixTranslation(currentWorldMats_[fIdx]);
+                if (footLock_[s].hasPrevSolved && !footLockResetPending_ && !resetHistoryNextFrame_ &&
+                    footLock_[s].lockWeight > 0.25f) {
+                    footLock_[s].lastSlideMm = std::hypot(
+                        solvedPos.x - footLock_[s].prevSolvedFootPos.x,
+                        solvedPos.z - footLock_[s].prevSolvedFootPos.z) * 1000.0f;
+                }
+                footLock_[s].prevSolvedFootPos = solvedPos;
+                footLock_[s].hasPrevSolved = true;
+            }
+
+            ozzLastFootLockActive_ = (footLock_[0].lockWeight > 1e-3f || footLock_[1].lockWeight > 1e-3f ||
+                                      footLock_[0].groundWeight > 1e-3f || footLock_[1].groundWeight > 1e-3f);
+            footLockResetPending_ = false;
+        } else {
+            // Baseline M5.2 floor-penetration clamp fallback (used when Foot-Lock & Ankle-Align are disabled or in legacy mode)
+            footLockResetPending_ = true;
+            smoothedPelvisDropM_ = 0.0f;
+            if (legsReady) {
+                const float restLFootY = matrixTranslation(bones_[bLFoot_].restWorld).y;
+                const float restRFootY = matrixTranslation(bones_[bRFoot_].restWorld).y;
+                const float floorLFootY = restLFootY + proceduralLift;
+                const float floorRFootY = restRFootY + proceduralLift;
+                const float3 curLFoot = matrixTranslation(currentWorldMats_[bLFoot_]);
+                const float3 curRFoot = matrixTranslation(currentWorldMats_[bRFoot_]);
+                const bool useOzzLegIk = controls_.ozzTwoBoneIkEnabled && ensureOzzIkReady();
+                if (curLFoot.y < floorLFootY - 0.001f) {
+                    const float3 clampedL(curLFoot.x, floorLFootY, curLFoot.z);
+                    if (useOzzLegIk) {
+                        bool reachedL = false;
+                        if (ozzRuntime_.solveTwoBoneIk(
+                                bLThigh_, bLCalf_, bLFoot_, clampedL,
+                                ozzLeftKneeMidAxisLocal_, computeLegPoleDir(+0.10f),
+                                controls_.ozzLegIkSoften, 1.0f, 0.0f, currentWorldMats_, &reachedL)) {
+                            ozzLastTwoBoneIkActive_ = true;
+                            ozzLastLeftLegReached_ = reachedL;
+                            clipLegAdjusted = true;
+                        }
+                    } else {
+                        solveTwoBoneLegIk(currentWorldMats_, localMats, bLThigh_, bLCalf_, bLFoot_, bLToe_, clampedL, +0.10f,
+                            ozzIkReady ? &ozzRuntime_ : nullptr);
+                        clipLegAdjusted = true;
+                    }
+                }
+                if (curRFoot.y < floorRFootY - 0.001f) {
+                    const float3 clampedR(curRFoot.x, floorRFootY, curRFoot.z);
+                    if (useOzzLegIk) {
+                        bool reachedR = false;
+                        if (ozzRuntime_.solveTwoBoneIk(
+                                bRThigh_, bRCalf_, bRFoot_, clampedR,
+                                ozzRightKneeMidAxisLocal_, computeLegPoleDir(-0.10f),
+                                controls_.ozzLegIkSoften, 1.0f, 0.0f, currentWorldMats_, &reachedR)) {
+                            ozzLastTwoBoneIkActive_ = true;
+                            ozzLastRightLegReached_ = reachedR;
+                            clipLegAdjusted = true;
+                        }
+                    } else {
+                        solveTwoBoneLegIk(currentWorldMats_, localMats, bRThigh_, bRCalf_, bRFoot_, bRToe_, clampedR, -0.10f,
+                            ozzIkReady ? &ozzRuntime_ : nullptr);
+                        clipLegAdjusted = true;
+                    }
                 }
             }
         }
@@ -6305,6 +7031,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             }
         }
     } else {
+        footLockResetPending_ = true;
+        smoothedPelvisDropM_ = 0.0f;
         const bool applyLegIk = controls_.legIkEnabled &&
             (controls_.posePreset != CharacterPosePreset::BindAPose || proceduralLift > 1e-4f);
 
@@ -7058,12 +7786,18 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         }
     }
 
-    // Record minimum foot height for ground-contact continuity verification
+    // Record minimum foot & toe height for ground-contact continuity verification
     if (bLFoot_ >= 0 && bRFoot_ >= 0 &&
         static_cast<size_t>(bLFoot_) < n && static_cast<size_t>(bRFoot_) < n) {
         lastMinFootY_ = std::min(
             matrixTranslation(currentWorldMats_[bLFoot_]).y,
             matrixTranslation(currentWorldMats_[bRFoot_]).y);
+    }
+    if (bLToe_ >= 0 && bRToe_ >= 0 &&
+        static_cast<size_t>(bLToe_) < n && static_cast<size_t>(bRToe_) < n) {
+        ozzLastMinToeY_ = std::min(
+            matrixTranslation(currentWorldMats_[bLToe_]).y,
+            matrixTranslation(currentWorldMats_[bRToe_]).y);
     }
 
     // ------------------------------------------------------------------------

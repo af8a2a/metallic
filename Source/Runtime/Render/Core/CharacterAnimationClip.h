@@ -28,6 +28,7 @@ inline constexpr std::array<char, 4> kCharacterAnimMagic{'M', 'C', 'A', 'N'};
 inline constexpr uint32_t kCharacterAnimVersion = 1u;
 inline constexpr std::string_view kCharacterAnimBinExtension = ".mcanim.bin";
 inline constexpr std::string_view kCharacterOzzAnimExtension = ".ozz";
+inline constexpr std::string_view kCharacterOzzAdditiveExtension = ".additive.ozz";
 inline constexpr std::string_view kCharacterOzzSkeletonExtension = ".skeleton.ozz";
 inline constexpr const char* kDefaultLocalAnimRelativeDir =
     "Asset/LookDev/GroomShowcase/LocalCharacters/AnnieFullBody/Animations";
@@ -689,7 +690,9 @@ inline std::vector<DiscoveredCharacterAnimationClip> discoverCharacterAnimationC
             }
             const std::filesystem::path p = entry.path();
             const std::string fn = p.filename().string();
-            if (!fn.ends_with(kCharacterOzzAnimExtension) || fn.ends_with(kCharacterOzzSkeletonExtension)) {
+            if (!fn.ends_with(kCharacterOzzAnimExtension) ||
+                fn.ends_with(kCharacterOzzSkeletonExtension) ||
+                fn.ends_with(kCharacterOzzAdditiveExtension)) {
                 continue;
             }
             const std::string stem = fn.substr(0u, fn.size() - kCharacterOzzAnimExtension.size());

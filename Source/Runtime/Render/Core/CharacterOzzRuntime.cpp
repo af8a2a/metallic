@@ -868,7 +868,8 @@ Result<uint32_t> CharacterOzzRuntime::loadNativeOzzClip(
 Result<uint32_t> CharacterOzzRuntime::ensureClipFromMcAnim(
     const CharacterAnimationClip& clip,
     const std::vector<CharacterOzzBoneDesc>& baseBones,
-    std::string* outError)
+    std::string* outError,
+    bool forceRebuild)
 {
     auto fail = [&](Error err, std::string msg) -> Result<uint32_t> {
         if (outError != nullptr) {
@@ -880,14 +881,16 @@ Result<uint32_t> CharacterOzzRuntime::ensureClipFromMcAnim(
 #if !defined(METALLIC_HAS_OZZ_ANIMATION) || !METALLIC_HAS_OZZ_ANIMATION
     (void)clip;
     (void)baseBones;
+    (void)forceRebuild;
     return fail(Error::Unsupported, "ozz-animation not enabled");
 #else
     if (!isReady()) {
         return fail(Error::InvalidArgument, "CharacterOzzRuntime: skeleton not initialized");
     }
     const std::string key = normalizePathKey(clip.filePath.empty() ? std::filesystem::path(clip.name) : clip.filePath);
-    if (const auto it = impl_->clipKeyToId.find(key); it != impl_->clipKeyToId.end()) {
-        return it->second;
+    const auto existingIt = impl_->clipKeyToId.find(key);
+    if (!forceRebuild && existingIt != impl_->clipKeyToId.end()) {
+        return existingIt->second;
     }
 
     std::error_code ec;
@@ -902,7 +905,7 @@ Result<uint32_t> CharacterOzzRuntime::ensureClipFromMcAnim(
     const float expectedDuration = std::max(clip.durationSeconds, 1e-3f);
 
     // 1. Check sibling .ozz cache freshness and structural match
-    if (!siblingOzz.empty() && std::filesystem::is_regular_file(siblingOzz, ec)) {
+    if (!forceRebuild && !siblingOzz.empty() && std::filesystem::is_regular_file(siblingOzz, ec)) {
         bool fresh = true;
         if (std::filesystem::is_regular_file(clip.filePath, ec)) {
             const auto srcTime = std::filesystem::last_write_time(clip.filePath, ec);
@@ -1109,9 +1112,15 @@ Result<uint32_t> CharacterOzzRuntime::ensureClipFromMcAnim(
     entry.stats.nativeOzzFile = false;
     entry.animation = std::move(runtimeAnim);
 
-    const uint32_t clipId = static_cast<uint32_t>(impl_->clips.size());
-    impl_->clips.push_back(std::move(entry));
-    impl_->clipKeyToId[key] = clipId;
+    uint32_t clipId = 0u;
+    if (existingIt != impl_->clipKeyToId.end() && existingIt->second < impl_->clips.size()) {
+        clipId = existingIt->second;
+        impl_->clips[clipId] = std::move(entry);
+    } else {
+        clipId = static_cast<uint32_t>(impl_->clips.size());
+        impl_->clips.push_back(std::move(entry));
+        impl_->clipKeyToId[key] = clipId;
+    }
 
     const double ratioPct = (srcBytes > 0u) ? (100.0 * static_cast<double>(ozzArchiveBytes) / static_cast<double>(srcBytes)) : 100.0;
     spdlog::info(
@@ -1129,7 +1138,8 @@ Result<uint32_t> CharacterOzzRuntime::ensureClipFromMcAnim(
 Result<uint32_t> CharacterOzzRuntime::ensureAdditiveClipFromMcAnim(
     const CharacterAnimationClip& clip,
     const std::vector<CharacterOzzBoneDesc>& baseBones,
-    std::string* outError)
+    std::string* outError,
+    bool forceRebuild)
 {
     auto fail = [&](Error err, std::string msg) -> Result<uint32_t> {
         if (outError != nullptr) {
@@ -1141,6 +1151,7 @@ Result<uint32_t> CharacterOzzRuntime::ensureAdditiveClipFromMcAnim(
 #if !defined(METALLIC_HAS_OZZ_ANIMATION) || !METALLIC_HAS_OZZ_ANIMATION
     (void)clip;
     (void)baseBones;
+    (void)forceRebuild;
     return fail(Error::Unsupported, "ozz-animation not enabled");
 #else
     if (!isReady()) {
@@ -1148,8 +1159,9 @@ Result<uint32_t> CharacterOzzRuntime::ensureAdditiveClipFromMcAnim(
     }
     const std::string key = std::string("add::") +
         normalizePathKey(clip.filePath.empty() ? std::filesystem::path(clip.name) : clip.filePath);
-    if (const auto it = impl_->clipKeyToId.find(key); it != impl_->clipKeyToId.end()) {
-        return it->second;
+    const auto existingIt = impl_->clipKeyToId.find(key);
+    if (!forceRebuild && existingIt != impl_->clipKeyToId.end()) {
+        return existingIt->second;
     }
 
     std::error_code ec;
@@ -1164,7 +1176,7 @@ Result<uint32_t> CharacterOzzRuntime::ensureAdditiveClipFromMcAnim(
     const float expectedDuration = std::max(clip.durationSeconds, 1e-3f);
 
     // 1. Check sibling .additive.ozz cache
-    if (!siblingAddOzz.empty() && std::filesystem::is_regular_file(siblingAddOzz, ec)) {
+    if (!forceRebuild && !siblingAddOzz.empty() && std::filesystem::is_regular_file(siblingAddOzz, ec)) {
         bool fresh = true;
         if (std::filesystem::is_regular_file(clip.filePath, ec)) {
             const auto srcTime = std::filesystem::last_write_time(clip.filePath, ec);
@@ -1265,9 +1277,15 @@ Result<uint32_t> CharacterOzzRuntime::ensureAdditiveClipFromMcAnim(
     entry.stats.isAdditive = true;
     entry.animation = std::move(runtimeAnim);
 
-    const uint32_t clipId = static_cast<uint32_t>(impl_->clips.size());
-    impl_->clips.push_back(std::move(entry));
-    impl_->clipKeyToId[key] = clipId;
+    uint32_t clipId = 0u;
+    if (existingIt != impl_->clipKeyToId.end() && existingIt->second < impl_->clips.size()) {
+        clipId = existingIt->second;
+        impl_->clips[clipId] = std::move(entry);
+    } else {
+        clipId = static_cast<uint32_t>(impl_->clips.size());
+        impl_->clips.push_back(std::move(entry));
+        impl_->clipKeyToId[key] = clipId;
+    }
 
     spdlog::info(
         "[CharacterOzz] Baked additive delta '{}' -> '{}' ({:.1f} KiB, {:.2f}s)",
