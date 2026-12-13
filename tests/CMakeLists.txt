@@ -1045,6 +1045,35 @@ else()
     find_package(Python3 QUIET COMPONENTS Interpreter)
 endif()
 if(Python3_Interpreter_FOUND)
+    add_test(NAME MetallicAgentDebugTests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/debug/TestMetallicAgent.py")
+    set_tests_properties(MetallicAgentDebugTests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "debug;tools;cpu" SKIP_RETURN_CODE 77 TIMEOUT 180)
+    if(TARGET LookDev)
+        set(lookdev_debug_test "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/editor/RunLookDevDebugSmoke.py" --executable "$<TARGET_FILE:LookDev>")
+        add_test(NAME MetallicLookDevDebugArguments COMMAND ${lookdev_debug_test} --arguments-only)
+        set_tests_properties(MetallicLookDevDebugArguments PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "debug;tools;cpu" TIMEOUT 120)
+        if(WIN32 AND TARGET MetallicCtl)
+            list(APPEND lookdev_debug_test --ctl "$<TARGET_FILE:MetallicCtl>")
+        endif()
+        add_test(NAME MetallicLookDevDebugSmoke COMMAND ${lookdev_debug_test} --path-trace)
+        set_tests_properties(MetallicLookDevDebugSmoke PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "debug;editor;gpu"
+            SKIP_RETURN_CODE 77 RESOURCE_LOCK MetallicEditor TIMEOUT 1500)
+        set(lookdev_record_test "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/editor/RunLookDevRecordSmoke.py" --executable "$<TARGET_FILE:LookDev>")
+        add_test(NAME MetallicLookDevRecordArguments COMMAND ${lookdev_record_test} --arguments-only)
+        set_tests_properties(MetallicLookDevRecordArguments PROPERTIES LABELS "editor;tools" TIMEOUT 60)
+        find_program(METALLIC_FFMPEG_EXECUTABLE NAMES ffmpeg)
+        if(METALLIC_FFMPEG_EXECUTABLE)
+            add_test(NAME MetallicLookDevRecordSmoke COMMAND ${lookdev_record_test}
+                --ffmpeg "${METALLIC_FFMPEG_EXECUTABLE}")
+            set_tests_properties(MetallicLookDevRecordSmoke PROPERTIES
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "editor;gpu" RESOURCE_LOCK MetallicEditor TIMEOUT 1500)
+        endif()
+    endif()
     add_test(NAME MetallicTerrainLayerAssetTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/TestTerrainLayerAsset.py")
     set_tests_properties(MetallicTerrainLayerAssetTests PROPERTIES

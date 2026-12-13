@@ -1,4 +1,6 @@
 #include "Runtime/Debug/DebugCore.h"
+#include "Runtime/Debug/DebugFrameControl.h"
+#include "Runtime/Debug/DebugHash.h"
 #include "Runtime/Debug/DebugTransport.h"
 #include "Runtime/Debug/DebugProbe.h"
 
@@ -60,6 +62,71 @@ static DebugValue graph(uint64_t generation = 1)
 static DebugValue request(DebugCore& core, std::string method, DebugValue params = DebugValue::object())
 {
     return core.dispatch({{"id", "test"}, {"method", method}, {"params", params}});
+}
+
+TEST(DebugHash, BlockAndPaddingBoundaries)
+{
+    EXPECT_EQ(debugSha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(debugSha256(std::string(56, 'a')), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
+    EXPECT_EQ(debugSha256(std::string(64, 'a')), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+    EXPECT_EQ(debugSha256(std::string(1000, 'a')), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+}
+
+TEST(DebugCore, HistoricalFramesNeverDispatchCurrentGpuJobs)
+{
+    DebugCore core;
+    core.setGraph(graph());
+    const DebugValue selection{{"frame", 0}, {"pass", "Cull"}, {"resources", {{{"id", "indices"}}}}};
+    for (const auto* method : {"gpu.probe", "capture.batch"}) {
+        EXPECT_EQ(request(core, method, selection)["error"]["code"], "Unsupported");
+        EXPECT_EQ(request(core, method, {{"batches", {selection}}})["error"]["code"], "Unsupported");
+    }
+    EXPECT_EQ(request(core, "watch.create", selection)["error"]["code"], "Unsupported");
+    EXPECT_EQ(request(core, "shader.watch", selection)["error"]["code"], "Unsupported");
+    EXPECT_EQ(request(core, "eval", {{"frame", 1}, {"job", "2"}})["error"]["code"], "InvalidArgument");
+    EXPECT_TRUE(core.takeRequests("graph", 1).empty());
+}
+
+TEST(DebugFrameControl, OptInSessionAndExpiredRequests)
+{
+    using namespace std::chrono_literals;
+    DebugCore core;
+    DebugFrameControl control;
+    EXPECT_FALSE(request(core, "hello")["result"].contains("control"));
+    auto dispatch = [&](const DebugValue& message) {
+        return control.dispatch(core, message, {}, DebugFrameControl::Clock::now() + 10ms);
+    };
+    EXPECT_EQ(dispatch({{"method", "hello"}})["result"]["control"]["sessionRequired"], true);
+    DebugValue change{{"method", "settings.set"}, {"id", 9}};
+    EXPECT_EQ(dispatch(change)["error"]["code"], "StaleSession");
+    change["session"] = "stale";
+    EXPECT_EQ(dispatch(change)["error"]["code"], "StaleSession");
+    change["session"] = core.session();
+    EXPECT_EQ(dispatch(change)["error"]["code"], "Timeout");
+    EXPECT_FALSE(control.service([](auto, auto) { ADD_FAILURE(); return DebugValue(); }));
+}
+
+TEST(DebugFrameControl, AppliesOnceOnRenderOwnerAndReturnsAcknowledgement)
+{
+    using namespace std::chrono_literals;
+    DebugCore core;
+    DebugFrameControl control;
+    DebugValue reply;
+    std::jthread client([&](std::stop_token stop) {
+        reply = control.dispatch(core, {{"method", "playback.step"}, {"id", 42}, {"session", core.session()},
+            {"params", {{"count", 3}}}}, stop, DebugFrameControl::Clock::now() + 5s);
+    });
+    auto service = [](const auto& method, const auto& params) {
+        EXPECT_EQ(method, "playback.step");
+        EXPECT_EQ(params.at("count"), 3);
+        return DebugValue{{"nextFrame", 8}};
+    };
+    EXPECT_TRUE(control.service(service, 3s));
+    client.join();
+    EXPECT_EQ(reply["id"], 42);
+    EXPECT_EQ(reply["status"], "ok");
+    EXPECT_EQ(reply["result"]["nextFrame"], 8);
+    EXPECT_FALSE(control.service(service));
 }
 
 TEST(DebugCore, CheckpointDiscoveryReflectsRegistrationNotResourceSupport)

@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "sample": "hdr-calibration",
+  "resolution": [256, 144],
+  "frames": 6,
+  "fps": 12,
+  "warmup": 2,
+  "saveFrames": "all",
+  "events": [
+    {
+      "frame": 2,
+      "op": "transaction.begin"
+    },
+    {
+      "frame": 2,
+      "op": "settings.set",
+      "key": "FinalBlit.calibrationPattern",
+      "value": false
+    },
+    {
+      "frame": 4,
+      "op": "transaction.rollback"
+    }
+  ],
+  "captures": [
+    {
+      "frame": 2,
+      "pass": "FinalBlit",
+      "resources": [
+        {
+          "id": "FinalBlit.color",
+          "roi": {
+            "x": 0,
+            "y": 0,
+            "width": 256,
+            "height": 144
+          }
+        }
+      ]
+    }
+  ],
+  "trigger": {
+    "metric": "lumaDelta",
+    "op": "gt",
+    "value": 0.05,
+    "before": 1,
+    "after": 1
+  }
+}

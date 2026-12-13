@@ -134,6 +134,12 @@ public:
         if (context.properties().contains("diagnosticSampleFrame")) {
             view.frame[0] = context.properties().at("diagnosticSampleFrame").get<uint32_t>();
         }
+        view.frame[0] += context.properties().value("diagnosticSampleOffset", 0u);
+        if (context.detailedDebugSnapshots()) {
+            context.debugCheckpoint("ShadowSampling", {}, {
+                {"sampleFrame", view.frame[0]}, {"previousValid", previousValid},
+                {"jitter", {view.jitter[0], view.jitter[1]}}, {"previousJitter", {view.jitter[2], view.jitter[3]}}});
+        }
         view.frame[1] = previousValid ? 1u : 0u;
         view.frame[2] = sharedView != nullptr ? sharedView->frame[2] : info.temporalJitter;
         view.frame[3] = sharedView != nullptr ? sharedView->frame[3] : 0u;

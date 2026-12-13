@@ -166,6 +166,10 @@ DebugValue run(Options& options)
         return words[index];
     };
     std::string method = word(0);
+    if (options.params.contains("frame") && (!options.capture.empty() || options.params.contains("job") ||
+        (method != "eval" && method != "object.get" && method != "frame" && method != "frame.latest"))) {
+        throw DebugError{"Unsupported", "--frame selects a retained snapshot. Replay a case for historical GPU contents."};
+    }
     if (method == "perf") {
         if (!options.capture.empty()) { throw std::runtime_error("perf cannot open a debug capture"); }
         const auto& op = word(1);
@@ -288,7 +292,21 @@ DebugValue run(Options& options)
     DebugValue params = options.params;
     if (method == "perf.case.create") { params.erase("out"); }
     if (method == "perf.collect") { params["timeoutMs"] = options.timeoutMs; }
-    if (method == "schema") { if (words.size() > 1) { params["name"] = word(1); } }
+    if (method == "settings" || method == "playback" || method == "camera" || method == "transaction" || method == "history") {
+        method += "." + word(1);
+        size_t expected = 2;
+        if (method == "settings.get" || method == "settings.set") {
+            params["key"] = word(expected++);
+            if (method == "settings.set") { params["value"] = DebugValue::parse(word(expected++)); }
+        } else if (method == "camera.set") {
+            params["camera"] = DebugValue::parse(word(expected++));
+        } else if (method == "playback.step" && words.size() > expected) {
+            params["count"] = parseUnsigned(word(expected++));
+        }
+        if (words.size() != expected || options.wait) {
+            throw std::runtime_error("Unexpected control arguments. Use playback state to check step completion.");
+        }
+    } else if (method == "schema") { if (words.size() > 1) { params["name"] = word(1); } }
     else if (method == "eval") { params["expression"] = word(1); }
     else if (method == "object.get") { params["path"] = word(1); }
     else if (method == "frame") { method = "frame.latest"; }
@@ -385,6 +403,8 @@ int main(int argc, char** argv)
             if (arg == "--help" || arg == "-h") {
                 std::cout << "metallicctl [--pid PID] [--session SESSION] [--json] <command>\n"
                     "  list | hello | schema [provider] | frame latest | rg graph\n"
+                    "  playback state|pause|resume|step [N] | transaction begin|commit|rollback | history reset\n"
+                    "  settings list [--prefix PREFIX] | settings get KEY | settings set KEY JSON | camera get|set [JSON]\n"
                     "  rg trace RESOURCE [--direction backward|forward]\n"
                     "  eval EXPR [--job ID] [--frame N] | object.get PATH [--offset N --count N]\n"
                     "  capture batch --spec FILE [--wait] | capture export JOB --out NEW_DIRECTORY\n"

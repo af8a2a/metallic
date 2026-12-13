@@ -182,6 +182,37 @@ Headless 1080p showcase capture and built-in sample discovery:
 .\build-relwithdebinfo\Source\MetallicGroomSample.exe --compare-flagship Captures\GroomFlagship
 ```
 
+#### Record MP4 or GIF offline
+
+`LookDev --record` renders the sample preview in one process, preserving frame history. The clip excludes desktop windows, editor UI and audio. Use FFmpeg with `libx264` for MP4 or `palettegen` and `paletteuse` for GIF. Put it on PATH or pass `--ffmpeg <executable>`. With `imageio-ffmpeg` installed, run `python -c "import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())"` to find its executable.
+
+```powershell
+$lookdev = '.\build-relwithdebinfo\Source\LookDev.exe'
+$shot = @('--sample', 'lookdev-substance-library', '--render-path', 'deferred',
+          '--camera', '-4,4.3,14.2,0,3.4,0,35', '--orbit-degrees', '31.46')
+& $lookdev @shot --record .cache\materials.mp4 --width 1280 --height 720 --warmup 32 --fps 30 --frames 90
+& $lookdev @shot --record .cache\materials.gif --width 640 --height 360 --warmup 32 --fps 20 --frames 60
+```
+
+- Choose either `--record` or `--capture`. Recording defaults to 32 warmup frames followed by three seconds of output. For recordings, `--frames` counts encoded frames only. For stills it counts all renders. Use `--warmup 0` to include startup.
+- MP4 defaults to 30 fps and requires even dimensions. Looping GIF defaults to 20 fps. GIF rounds timestamps to 10 ms increments, so 10, 20 or 25 fps work well.
+- The camera stays fixed by default. Signed `--orbit-degrees` rotates around the `--camera` target on the world Y axis, excluding the duplicate endpoint for a full turn. Camera movement, environment time and auto exposure use the specified frame rate. Other simulations retain their own clocks. Readback and encoding affect wall time, so use separate runs to measure performance.
+- Supply a new filename. LookDev creates parent directories and preserves existing files. Success returns exit code 0 and logs a JSON line with `event` set to `LookDevRecord`, the file, sample, camera, dimensions, frame count and fps. Errors return a nonzero exit code.
+
+Run `python tests/editor/RunLookDevRecordSmoke.py --executable $lookdev --ffmpeg <path>` to check still capture and decode both recording formats.
+
+#### Agent debugging and review
+
+Append `--debug-bundle <new-directory>` to a recording command for per-frame evidence. JSON cases can schedule setting changes, retain a trigger window, read GPU resources and trace selected OpenPBR samples.
+
+```powershell
+python -m pip install -r Tools/AgentDebug/requirements.txt
+python Tools/MetallicAgent.py run Tools/AgentDebug/Examples/Calibration.json --executable $lookdev --output .cache/calibration
+python Tools/MetallicAgent.py report .cache/calibration --output .cache/calibration-view
+```
+
+Open `.cache/calibration-view/index.html` to inspect frames and timings. See the [debugging guide](Documentation/AgentDebug.md) and [v1 case schema](Tools/AgentDebug/Case.schema.json) for replay, image and temporal analysis, independent benchmarks, live stepping and read-only MCP access.
+
 Inside the editor, switch between all samples via the top **Built-in Sample** menu, or drag-and-drop `.gltf` / `.glb` / `.usd` scenes and `.metallic_graph.json` pipelines directly into the viewport.
 
 ### 4. Run Tests

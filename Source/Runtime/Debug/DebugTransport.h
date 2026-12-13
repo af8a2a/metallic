@@ -2,9 +2,12 @@
 
 #include "Runtime/Debug/DebugCore.h"
 
+#include <memory>
 #include <thread>
 
 namespace metallic::debug {
+
+class DebugFrameControl;
 
 inline constexpr uint32_t kDebugProtocolMaxBytes = 1u << 20;
 
@@ -15,6 +18,7 @@ public:
     DebugServer(const DebugServer&) = delete;
     DebugServer& operator=(const DebugServer&) = delete;
     DebugResult<void> start();
+    DebugResult<void> start(std::shared_ptr<DebugFrameControl> control);
     void stop();
 private:
     DebugCore& core_;
