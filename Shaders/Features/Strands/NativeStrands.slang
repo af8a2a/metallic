@@ -3315,14 +3315,20 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         Metallic.RTXCR.HairMaterialData hairData = makeRTXCRHairMaterial(fiberParams);
         float cuticleAngleDeg = hairData.cuticleAngleInDegrees;
         float dyeWeight = saturate(fiberParams.diffuseTint.w);
-        float3 sigmaAMelanin = Metallic.RTXCR.absorptionCoefficientFromMelaninNormalized(
-            hairData.melanin, hairData.melaninRedness);
-        float3 sigmaA = (dyeWeight > 1e-4)
-            ? lerp(sigmaAMelanin,
-                   Metallic.RTXCR.absorptionCoefficientFromColor(
-                       max(hairData.baseColor, float3(0.002)), hairData.azimuthalRoughness),
-                   dyeWeight)
-            : sigmaAMelanin;
+        float3 sigmaA;
+        if (fiberParams.melanin.w > 1.5) {
+            sigmaA = Metallic.RTXCR.absorptionCoefficientFromMelanin(
+                hairData.melanin, hairData.melaninRedness);
+        } else {
+            float3 sigmaAMelanin = Metallic.RTXCR.absorptionCoefficientFromMelaninNormalized(
+                hairData.melanin, hairData.melaninRedness);
+            sigmaA = (dyeWeight > 1e-4)
+                ? lerp(sigmaAMelanin,
+                       Metallic.RTXCR.absorptionCoefficientFromColor(
+                           max(hairData.baseColor, float3(0.002)), hairData.azimuthalRoughness),
+                       dyeWeight)
+                : sigmaAMelanin;
+        }
         DualScatterLayerPrecomp dualPre = prepareDualScatterLayer(hairData, sigmaA, tangentWS, normalWS, wo);
         float tauScaled = max(opticalDepthHair * shadowDensity, 0.0);
         float sqrtTau = sqrt(tauScaled);
@@ -3361,7 +3367,10 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 ? max(r.depth, f.camera.eyeNear.w) * f.camera.rightTan.w
                 : -f.camera.rightTan.w;
             float pixelRadius = radius * float(f.height) * 0.5 / max(camScale, 1e-8);
-            farFieldWeight = p.bcsdfMode == 2u ? 1.0 : (p.bcsdfMode == 1u ? 0.0 : (1.0 - smoothstep(0.85, 1.15, pixelRadius)));
+            bool authoredFarField = fiberParams.baseColor.w > 1.5;
+            farFieldWeight = (p.bcsdfMode == 2u || (authoredFarField && p.bcsdfMode != 1u))
+                ? 1.0
+                : (p.bcsdfMode == 1u ? 0.0 : (1.0 - smoothstep(0.85, 1.15, pixelRadius)));
         }
 
         // Prepare compact FarField BCSDF invariants ONCE per layer (shared across all lights).
@@ -3788,6 +3797,12 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
     float3 currBase = max(baseTex.Load(int3(px, 0)).rgb, float3(0.0));
     float3 resolvedBase = currBase;
 
+    uint4 currIdentity = uint4(0xffffffffu, 0xffffffffu, 0u, 0u);
+    if ((p.hasStrandIdentity & 1u) != 0u) {
+        currIdentity = resolveUniform(p.strandIdentity).Load(int3(px, 0));
+        resolveUniform(p.outHistoryIdentity)[tid.xy] = currIdentity;
+    }
+
     if (p.temporalAA != 0u) {
         if (p.historyValid != 0u) {
             // 1. 3x3 closest-depth velocity dilation (standard [0,1] depth: smallest value is closest foreground).
@@ -3835,6 +3850,38 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
                 float pixelSpeed = length(vel * texSize);
                 float speedFactor = saturate(pixelSpeed * 0.25);
                 float gamma = lerp(max(p.params.y, 0.5), 0.75, speedFactor * saturate(p.params.z));
+                float alpha = clamp(lerp(p.params.x, min(p.params.x * 2.5, 0.45), speedFactor), 0.02, 1.0);
+
+                // Occlusion / disocclusion check using Fiber.identity (strandId + root-to-tip u).
+                if ((p.hasStrandIdentity & 2u) != 0u) {
+                    Texture2D<uint4> histIdTex = resolveUniform(p.historyIdentity);
+                    int2 prevPx = clamp(int2(floor(prevUv * texSize)), int2(0, 0), maxPx);
+                    if (currIdentity.x != 0xffffffffu) {
+                        float currU = asfloat(currIdentity.z);
+                        bool matchedStrand = false;
+                        [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                            [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                                int2 sp = clamp(prevPx + int2(dx, dy), int2(0, 0), maxPx);
+                                uint4 hid = histIdTex.Load(int3(sp, 0));
+                                if (hid.x == currIdentity.x && abs(asfloat(hid.z) - currU) <= 0.18) {
+                                    matchedStrand = true;
+                                }
+                            }
+                        }
+                        if (!matchedStrand) {
+                            gamma = min(gamma, 0.55);
+                            alpha = max(alpha, 0.75);
+                        }
+                    } else {
+                        uint4 hid = histIdTex.Load(int3(prevPx, 0));
+                        if (hid.x != 0xffffffffu) {
+                            // Moving strand vacated this background pixel: reject stale hair history.
+                            gamma = min(gamma, 0.50);
+                            alpha = max(alpha, 0.85);
+                        }
+                    }
+                }
+
                 float3 clipMin = max(nMin, mean - gamma * stddev);
                 float3 clipMax = min(nMax, mean + gamma * stddev);
 
@@ -3845,7 +3892,6 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
                 float3 histYcc = strandRgbToYCoCg(strandTonemap(histRgb));
                 float3 clippedYcc = strandClipHistoryAabb(clipMin, clipMax, histYcc, currTm);
 
-                float alpha = clamp(lerp(p.params.x, min(p.params.x * 2.5, 0.45), speedFactor), 0.02, 1.0);
                 float3 blendedYcc = lerp(clippedYcc, currTm, alpha);
                 resolvedBase = strandInverseTonemap(strandYCoCgToRgb(blendedYcc));
             }
@@ -3977,6 +4023,29 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
                                 }
                             }
                             if (maxNeighborSpeed > 0.35) {
+                                fringeBlend = 1.0;
+                            }
+                        }
+                        // Strand-ID disocclusion/crossing rejection for fringe history.
+                        if ((p.hasStrandIdentity & 2u) != 0u) {
+                            Texture2D<uint4> histIdTex = resolveUniform(p.historyIdentity);
+                            int2 prevFringePx = clamp(int2(floor(prevFringeUv * texSize)), int2(0, 0), maxPx);
+                            if (currIdentity.x != 0xffffffffu) {
+                                float currU = asfloat(currIdentity.z);
+                                bool matchedFringe = false;
+                                [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                                        int2 sp = clamp(prevFringePx + int2(dx, dy), int2(0, 0), maxPx);
+                                        uint4 hid = histIdTex.Load(int3(sp, 0));
+                                        if (hid.x == currIdentity.x && abs(asfloat(hid.z) - currU) <= 0.18) {
+                                            matchedFringe = true;
+                                        }
+                                    }
+                                }
+                                if (!matchedFringe) {
+                                    fringeBlend = max(fringeBlend, 0.85);
+                                }
+                            } else if (currFringe.a < 1e-3 && histIdTex.Load(int3(prevFringePx, 0)).x != 0xffffffffu) {
                                 fringeBlend = 1.0;
                             }
                         }

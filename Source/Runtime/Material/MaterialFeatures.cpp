@@ -113,7 +113,9 @@ MaterialFeatureResolution resolveMaterialFeatures(const scene::RenderMaterial& m
     }
     // Domain/version, structural code and compiler choices only. Dynamic values,
     // resource identities, alpha mode and culling never enter this signature.
-    auto signature = hash(material.rtxcrHair ? "Features/v2/RTXCRChiang" : "Features/v2/OpenPBRComposite");
+    auto signature = hash(material.rtxcrHair
+        ? (material.rtxcrHairFarField ? "Features/v2/RTXCRFarField" : "Features/v2/RTXCRChiang")
+        : "Features/v2/OpenPBRComposite");
     signature = hash(std::to_string(static_cast<uint32_t>(target)), signature);
     signature = hash(std::to_string(static_cast<uint32_t>(result.surfaceProgram)), signature);
     if (surfaceValues) {

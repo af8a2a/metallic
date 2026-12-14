@@ -214,9 +214,12 @@ public bool decodeGroomRayHit(uint segIdx, Ray ray, float hitT, out HitInfo hit)
     float radialLen2 = dot(radial, radial);
     float3 normalFallback = -ray.direction - tangent * dot(-ray.direction, tangent);
     float fallbackLen2 = dot(normalFallback, normalFallback);
+    float3 tangentOrtho = abs(tangent.z) < 0.99
+        ? normalize(cross(tangent, float3(0.0, 0.0, 1.0)))
+        : normalize(cross(tangent, float3(1.0, 0.0, 0.0)));
     float3 geoNormal = radialLen2 > 1e-14
         ? (radial * rsqrt(radialLen2))
-        : (fallbackLen2 > 1e-12 ? (normalFallback * rsqrt(fallbackLen2)) : float3(0.0, 0.0, 1.0));
+        : (fallbackLen2 > 1e-12 ? (normalFallback * rsqrt(fallbackLen2)) : tangentOrtho);
     float3 bitangent = cross(geoNormal, tangent);
     float bitanLen2 = dot(bitangent, bitangent);
     bitangent = bitanLen2 > 1e-12 ? (bitangent * rsqrt(bitanLen2)) : float3(1.0, 0.0, 0.0);

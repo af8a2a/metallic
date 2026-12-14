@@ -115,6 +115,7 @@ using StrandSampledArray = StrandSampled;
 using StrandSampled3D = StrandSampled;
 using StrandSampledDepth = StrandSampled;
 using StrandSampledMotion = StrandSampled;
+using StrandSampledUInt = StrandSampled;
 using StrandSampler = GPUSamplerHandle;
 #else
 import Material;
@@ -142,6 +143,7 @@ typealias StrandSampledArray = ResourceHandle<Texture2DArray<float4>>;
 typealias StrandSampled3D = ResourceHandle<Texture3D<float4>>;
 typealias StrandSampledDepth = ResourceHandle<Texture2D<float>>;
 typealias StrandSampledMotion = ResourceHandle<Texture2D<float2>>;
+typealias StrandSampledUInt = ResourceHandle<Texture2D<uint4>>;
 typealias StrandSampler = SamplerHandle;
 #endif
 #ifdef __cplusplus
@@ -171,6 +173,10 @@ struct StrandTemporalResolveParams
     StrandUInt hasOpaqueDepth;
     STRAND_FLOAT4(params); // x: blendAlpha, y: varianceGamma, z: motionWeight, w: fringeStrength
     STRAND_FLOAT4(transparentUvParams); // xy: jitter in transparent-layer pixels, zw: invTransparentSize
+    StrandSampledUInt strandIdentity;
+    StrandSampledUInt historyIdentity;
+    StrandCounts outHistoryIdentity;
+    StrandUInt hasStrandIdentity; // bit 0: current identity bound, bit 1: previous identity history valid
 };
 #ifdef __cplusplus
 struct alignas(16) StrandOpaqueDepthParams
@@ -260,7 +266,7 @@ struct StrandParameters
 #ifdef __cplusplus
 inline constexpr uint64_t kStrandABI = 0x535452414e440013ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
-inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445405ull;
+inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445406ull;
 inline constexpr uint32_t kStrandOctNormalValidBit = 0x80000000u;
 inline uint32_t packStrandOctNormal(float nx, float ny, float nz) noexcept
 {
@@ -286,7 +292,8 @@ static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRec
 static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeof(StrandFrame) == 496);
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
-static_assert(sizeof(StrandTemporalResolveParams) == 144 && offsetof(StrandTemporalResolveParams, params) == 112);
+static_assert(sizeof(StrandTemporalResolveParams) == 160 && offsetof(StrandTemporalResolveParams, params) == 112 &&
+              offsetof(StrandTemporalResolveParams, strandIdentity) == 144);
 static_assert(sizeof(StrandParameters) == 608 && offsetof(StrandParameters, light) == 400);
 #else
 // A DOM view can shadow only the part of the receiver lit from that direction.

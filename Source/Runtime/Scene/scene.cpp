@@ -5304,6 +5304,11 @@ bool materialPropertiesEqual(const RenderMaterial& lhs, const RenderMaterial& rh
         return a.x == b.x && a.y == b.y && a.z == b.z;
     };
     const bool sameFiber = lhs.rtxcrHair == rhs.rtxcrHair &&
+        lhs.rtxcrHairFarField == rhs.rtxcrHairFarField &&
+        lhs.rtxcrHairAbsorptionModel == rhs.rtxcrHairAbsorptionModel &&
+        sameColor(lhs.rtxcrHairBaseColor, rhs.rtxcrHairBaseColor) &&
+        lhs.rtxcrHairDiffuseReflectionWeight == rhs.rtxcrHairDiffuseReflectionWeight &&
+        sameColor(lhs.rtxcrHairDiffuseReflectionTint, rhs.rtxcrHairDiffuseReflectionTint) &&
         std::all_of(material::detail::kFiberScalars.begin(), material::detail::kFiberScalars.end(),
             [&](const auto& field) { return lhs.*field.member == rhs.*field.member; });
     return sameFiber && lhs.featurePolicies == rhs.featurePolicies &&
@@ -5339,7 +5344,14 @@ bool validMaterialProperties(const RenderMaterial& properties)
         !properties.valueProgram.empty())) {
         return false;
     }
+    if (!properties.rtxcrHair && (properties.rtxcrHairFarField ||
+        properties.rtxcrHairAbsorptionModel != RenderMaterial::HairAbsorptionModel::NormalizedMelanin)) {
+        return false;
+    }
     if (properties.rtxcrHair && (!properties.valueProgram.empty() ||
+        properties.rtxcrHairAbsorptionModel > RenderMaterial::HairAbsorptionModel::PhysicsMelanin ||
+        !color(properties.rtxcrHairBaseColor) || !unit(properties.rtxcrHairDiffuseReflectionWeight) ||
+        !color(properties.rtxcrHairDiffuseReflectionTint) ||
         !std::all_of(material::detail::kFiberScalars.begin(), material::detail::kFiberScalars.end(), [&](const auto& field) {
             const auto value = properties.*field.member;
             return std::isfinite(value) && value >= field.minimum && value <= field.maximum;
@@ -5395,6 +5407,11 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
         changedCustomTextureBindings |= current.customTextures[i].textureIndex != properties.customTextures[i].textureIndex;
     }
     current.rtxcrHair = properties.rtxcrHair;
+    current.rtxcrHairFarField = properties.rtxcrHairFarField;
+    current.rtxcrHairAbsorptionModel = properties.rtxcrHairAbsorptionModel;
+    current.rtxcrHairBaseColor = properties.rtxcrHairBaseColor;
+    current.rtxcrHairDiffuseReflectionWeight = properties.rtxcrHairDiffuseReflectionWeight;
+    current.rtxcrHairDiffuseReflectionTint = properties.rtxcrHairDiffuseReflectionTint;
     for (const auto& field : material::detail::kFiberScalars) { current.*field.member = properties.*field.member; }
     current.valueProgram = properties.valueProgram;
     current.materialGraphSource = properties.materialGraphSource;

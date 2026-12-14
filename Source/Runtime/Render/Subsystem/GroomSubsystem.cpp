@@ -335,11 +335,12 @@ bool lowerHairMaterialSlot(
         return false;
     }
     outPayload = SceneMaterialData{};
-    outPayload.textureParams[2] = float(MaterialProgramId::RTXCRChiang);
+    outPayload.textureParams[2] = float(outSemantic.rtxcrHairFarField
+        ? MaterialProgramId::RTXCRFarField : MaterialProgramId::RTXCRChiang);
     outPayload.rtxcrHairBaseColor[0] = outSemantic.rtxcrHairBaseColor.x;
     outPayload.rtxcrHairBaseColor[1] = outSemantic.rtxcrHairBaseColor.y;
     outPayload.rtxcrHairBaseColor[2] = outSemantic.rtxcrHairBaseColor.z;
-    outPayload.rtxcrHairBaseColor[3] = 1.0f;
+    outPayload.rtxcrHairBaseColor[3] = outSemantic.rtxcrHairFarField ? 2.0f : 1.0f;
     outPayload.rtxcrHairParams0[0] = outSemantic.rtxcrHairLongitudinalRoughness;
     outPayload.rtxcrHairParams0[1] = outSemantic.rtxcrHairAzimuthalRoughness;
     outPayload.rtxcrHairParams0[2] = outSemantic.rtxcrHairIor;
@@ -347,10 +348,13 @@ bool lowerHairMaterialSlot(
     outPayload.rtxcrHairParams1[0] = outSemantic.rtxcrHairMelanin;
     outPayload.rtxcrHairParams1[1] = outSemantic.rtxcrHairMelaninRedness;
     outPayload.rtxcrHairParams1[2] = outSemantic.rtxcrHairDiffuseReflectionWeight;
+    outPayload.rtxcrHairParams1[3] =
+        outSemantic.rtxcrHairAbsorptionModel == scene::RenderMaterial::HairAbsorptionModel::PhysicsMelanin ? 2.0f : 0.0f;
     outPayload.rtxcrHairDiffuseTint[0] = outSemantic.rtxcrHairDiffuseReflectionTint.x;
     outPayload.rtxcrHairDiffuseTint[1] = outSemantic.rtxcrHairDiffuseReflectionTint.y;
     outPayload.rtxcrHairDiffuseTint[2] = outSemantic.rtxcrHairDiffuseReflectionTint.z;
-    outPayload.rtxcrHairDiffuseTint[3] = 0.0f;
+    outPayload.rtxcrHairDiffuseTint[3] =
+        outSemantic.rtxcrHairAbsorptionModel == scene::RenderMaterial::HairAbsorptionModel::Color ? 1.0f : 0.0f;
     return true;
 }
 

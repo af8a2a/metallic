@@ -298,8 +298,14 @@ void validateStructure(const MaterialInstance& instance)
     auto schema = defaultOpenPBRDefinition().schema;
     // The definition URI is resolved later. Structural parsing accepts known
     // fields from both domains; apply() enforces the resolved definition schema.
-    const auto fiber = defaultRTXCRChiangDefinition();
+    const auto fiber = defaultRTXCRFarFieldDefinition();
     schema.parameters.insert(schema.parameters.end(), fiber.schema.parameters.begin(), fiber.schema.parameters.end());
+    for (const auto& feature : fiber.schema.features) {
+        if (std::none_of(schema.features.begin(), schema.features.end(),
+                [&](const auto& existing) { return existing.name == feature.name; })) {
+            schema.features.push_back(feature);
+        }
+    }
     Json scratch = Json::object();
     overlay(schema.parameters, instance.parameters, scratch);
     overlay(schema.resources, instance.resources, scratch);
@@ -381,6 +387,29 @@ MaterialDefinition defaultRTXCRChiangDefinition()
     return result;
 }
 
+MaterialDefinition defaultRTXCRFarFieldDefinition()
+{
+    MaterialDefinition result;
+    result.implementation = "RTXCRFarField.DOTS";
+    const scene::RenderMaterial source;
+    for (const auto& field : detail::kFiberScalars) {
+        result.schema.parameters.push_back({field.name, MaterialValueType::Scalar, source.*field.member, field.minimum, field.maximum});
+    }
+    for (const auto& field : detail::kFarFieldExtraScalars) {
+        result.schema.parameters.push_back({field.name, MaterialValueType::Scalar, source.*field.member, field.minimum, field.maximum});
+    }
+    for (const auto& field : detail::kFarFieldColors) {
+        const auto& color = source.*field.member;
+        result.schema.parameters.push_back({field.name, MaterialValueType::Color, {color.x, color.y, color.z}, 0, field.maximum});
+    }
+    result.schema.features = {
+        {"doubleSided", MaterialValueType::Boolean, false},
+        {"absorptionModel", MaterialValueType::Enumeration, "normalizedMelanin", 0, 1,
+            {"normalizedMelanin", "color", "physicsMelanin"}},
+    };
+    return result;
+}
+
 bool deserializeMaterialDefinition(std::string_view text, MaterialDefinition& output, std::string& error)
 {
     return attempt(error, [&] {
@@ -388,9 +417,13 @@ bool deserializeMaterialDefinition(std::string_view text, MaterialDefinition& ou
         keys(document, {"type", "version", "definitionVersion", "implementation", "defaults", "surfaceProgram", "materialGraph"});
         require(document.at("type") == "Metallic.MaterialDefinition" && document.at("version").is_number_integer() && document.at("version") == 1,
             "Unsupported material definition format");
-        const bool fiber = document.at("implementation") == "RTXCRChiang.DOTS";
-        MaterialDefinition candidate = fiber ? defaultRTXCRChiangDefinition() : defaultOpenPBRDefinition();
-        candidate.implementation = document.at("implementation").get<std::string>();
+        const auto impl = document.at("implementation").get<std::string>();
+        const bool chiang = impl == "RTXCRChiang.DOTS";
+        const bool farField = impl == "RTXCRFarField.DOTS";
+        const bool fiber = chiang || farField;
+        MaterialDefinition candidate = farField ? defaultRTXCRFarFieldDefinition()
+            : (chiang ? defaultRTXCRChiangDefinition() : defaultOpenPBRDefinition());
+        candidate.implementation = impl;
         // Migrate persisted definitions at the authoring boundary. Runtime
         // registration and newly saved assets use only the Surface identity.
         if (candidate.implementation == "OpenPBRComposite.Legacy") {
@@ -626,7 +659,9 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
         const bool terrain = instance.definition.implementation == kTerrainImplementation;
         require(terrain == !instance.terrainLayers.is_null(),
             "Terrain layer bindings must be supplied for an OpenPBR.TerrainLayers definition");
-        if (instance.definition.implementation == "RTXCRChiang.DOTS") {
+        const bool chiang = instance.definition.implementation == "RTXCRChiang.DOTS";
+        const bool farField = instance.definition.implementation == "RTXCRFarField.DOTS";
+        if (chiang || farField) {
             require(instance.definition.surfaceProgram.empty() && instance.valueParameters.empty() && output.valueProgram.empty(),
                 "Fiber does not support Surface Value/Closure IR");
             require(instance.resources.empty() && instance.featurePolicies == MaterialFeaturePolicies{},
@@ -634,6 +669,8 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
             auto candidate = output;
             candidate.terrainLayers.reset();
             candidate.rtxcrHair = true;
+            candidate.rtxcrHairFarField = farField;
+            candidate.rtxcrHairAbsorptionModel = scene::RenderMaterial::HairAbsorptionModel::NormalizedMelanin;
             candidate.alphaMode = "OPAQUE";
             candidate.unlit = false;
             candidate.featurePolicies = instance.featurePolicies;
@@ -642,6 +679,29 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
                 const auto& value = instance.parameters.at(field.name);
                 number(value, field.minimum, field.maximum);
                 candidate.*field.member = value.get<float>();
+            }
+            if (farField) {
+                for (const auto& field : detail::kFarFieldExtraScalars) {
+                    const auto& value = instance.parameters.at(field.name);
+                    number(value, field.minimum, field.maximum);
+                    candidate.*field.member = value.get<float>();
+                }
+                for (const auto& field : detail::kFarFieldColors) {
+                    const auto& value = instance.parameters.at(field.name);
+                    require(value.is_array() && value.size() == 3, "Color requires three components");
+                    for (const auto& c : value) { number(c, 0, field.maximum); }
+                    candidate.*field.member = float3(value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
+                }
+                const auto model = instance.features.at("absorptionModel").get<std::string>();
+                if (model == "normalizedMelanin") {
+                    candidate.rtxcrHairAbsorptionModel = scene::RenderMaterial::HairAbsorptionModel::NormalizedMelanin;
+                } else if (model == "color") {
+                    candidate.rtxcrHairAbsorptionModel = scene::RenderMaterial::HairAbsorptionModel::Color;
+                } else if (model == "physicsMelanin") {
+                    candidate.rtxcrHairAbsorptionModel = scene::RenderMaterial::HairAbsorptionModel::PhysicsMelanin;
+                } else {
+                    throw std::runtime_error("Unsupported Fiber absorptionModel: " + model);
+                }
             }
             require(scene::validMaterialProperties(candidate), "Resolved Fiber material is invalid");
             output = std::move(candidate);
@@ -763,8 +823,11 @@ bool createMaterialInstance(const scene::RenderMaterial& source, std::string def
     MaterialInstance& output, std::string& error)
 {
     return attempt(error, [&] {
-        if (definition.implementation == "RTXCRChiang.DOTS") {
+        const bool chiang = definition.implementation == "RTXCRChiang.DOTS";
+        const bool farField = definition.implementation == "RTXCRFarField.DOTS";
+        if (chiang || farField) {
             require(source.rtxcrHair && scene::validMaterialProperties(source), "Invalid Fiber source material");
+            require(!chiang || !source.rtxcrHairFarField, "Far Field Fiber source requires RTXCRFarField.DOTS definition");
             require(source.valueProgram.empty() && definition.surfaceProgram.empty() &&
                 source.featurePolicies == MaterialFeaturePolicies{} && source.alphaMode == "OPAQUE" && !source.unlit,
                 "Fiber source has unsupported Surface behavior");
@@ -776,6 +839,28 @@ bool createMaterialInstance(const scene::RenderMaterial& source, std::string def
                 const float value = source.*field.member;
                 number(value, field.minimum, field.maximum);
                 if (Json(value) != baseline.at(field.name)) { candidate.parameters[field.name] = value; }
+            }
+            if (farField) {
+                for (const auto& field : detail::kFarFieldExtraScalars) {
+                    const float value = source.*field.member;
+                    number(value, field.minimum, field.maximum);
+                    if (Json(value) != baseline.at(field.name)) { candidate.parameters[field.name] = value; }
+                }
+                for (const auto& field : detail::kFarFieldColors) {
+                    const auto& color = source.*field.member;
+                    const Json encoded{color.x, color.y, color.z};
+                    if (encoded != baseline.at(field.name)) { candidate.parameters[field.name] = encoded; }
+                }
+                const auto featureDefaults = defaults(definition.schema.features);
+                const std::string model =
+                    source.rtxcrHairAbsorptionModel == scene::RenderMaterial::HairAbsorptionModel::Color
+                        ? "color"
+                        : (source.rtxcrHairAbsorptionModel == scene::RenderMaterial::HairAbsorptionModel::PhysicsMelanin
+                            ? "physicsMelanin"
+                            : "normalizedMelanin");
+                if (Json(model) != featureDefaults.at("absorptionModel")) {
+                    candidate.features["absorptionModel"] = model;
+                }
             }
             if (Json(source.doubleSided) != defaults(definition.schema.features).at("doubleSided")) {
                 candidate.features["doubleSided"] = source.doubleSided;

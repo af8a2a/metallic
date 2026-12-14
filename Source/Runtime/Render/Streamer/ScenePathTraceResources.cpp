@@ -1065,7 +1065,8 @@ ScenePathTraceGPUMaterial makeMaterial(
     gpuMaterial.textureParams[0] = material.normalTextureScale;
     gpuMaterial.textureParams[1] = material.occlusionTextureStrength;
     gpuMaterial.textureParams[2] = float(material.rtxcrHair
-        ? MaterialProgramId::RTXCRChiang : MaterialProgramId::OpenPBRComposite);
+        ? (material.rtxcrHairFarField ? MaterialProgramId::RTXCRFarField : MaterialProgramId::RTXCRChiang)
+        : MaterialProgramId::OpenPBRComposite);
     gpuMaterial.textureParams[3] = alphaModeCode(material.alphaMode);
     if (material.alphaMode == "BLEND") {
         std::string message =
@@ -1093,7 +1094,8 @@ ScenePathTraceGPUMaterial makeMaterial(
     gpuMaterial.rtxcrHairBaseColor[0] = material.rtxcrHairBaseColor.x;
     gpuMaterial.rtxcrHairBaseColor[1] = material.rtxcrHairBaseColor.y;
     gpuMaterial.rtxcrHairBaseColor[2] = material.rtxcrHairBaseColor.z;
-    gpuMaterial.rtxcrHairBaseColor[3] = material.rtxcrHair ? 1.0f : 0.0f;
+    gpuMaterial.rtxcrHairBaseColor[3] = material.rtxcrHair
+        ? (material.rtxcrHairFarField ? 2.0f : 1.0f) : 0.0f;
     gpuMaterial.rtxcrHairParams0[0] = material.rtxcrHairLongitudinalRoughness;
     gpuMaterial.rtxcrHairParams0[1] = material.rtxcrHairAzimuthalRoughness;
     gpuMaterial.rtxcrHairParams0[2] = material.rtxcrHairIor;
@@ -1101,11 +1103,15 @@ ScenePathTraceGPUMaterial makeMaterial(
     gpuMaterial.rtxcrHairParams1[0] = material.rtxcrHairMelanin;
     gpuMaterial.rtxcrHairParams1[1] = material.rtxcrHairMelaninRedness;
     gpuMaterial.rtxcrHairParams1[2] = material.rtxcrHairDiffuseReflectionWeight;
-    gpuMaterial.rtxcrHairParams1[3] = material.thinFabricGrazing;
+    gpuMaterial.rtxcrHairParams1[3] = material.rtxcrHair
+        ? (material.rtxcrHairAbsorptionModel == scene::RenderMaterial::HairAbsorptionModel::PhysicsMelanin ? 2.0f : 0.0f)
+        : material.thinFabricGrazing;
     gpuMaterial.rtxcrHairDiffuseTint[0] = material.rtxcrHairDiffuseReflectionTint.x;
     gpuMaterial.rtxcrHairDiffuseTint[1] = material.rtxcrHairDiffuseReflectionTint.y;
     gpuMaterial.rtxcrHairDiffuseTint[2] = material.rtxcrHairDiffuseReflectionTint.z;
-    gpuMaterial.rtxcrHairDiffuseTint[3] = material.thinFabricDenier;
+    gpuMaterial.rtxcrHairDiffuseTint[3] = material.rtxcrHair
+        ? (material.rtxcrHairAbsorptionModel == scene::RenderMaterial::HairAbsorptionModel::Color ? 1.0f : 0.0f)
+        : material.thinFabricDenier;
     const auto makeTextureInfo = [&](const scene::RenderTextureInfo& info,
                                      std::string_view label) {
         return makeGpuTextureInfo(

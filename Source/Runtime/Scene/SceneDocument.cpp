@@ -323,6 +323,23 @@ nlohmann::json serializeMaterialProperties(const RenderMaterial& properties)
     value["rtxcrHair"] = properties.rtxcrHair;
     if (properties.rtxcrHair) {
         for (const auto& field : material::detail::kFiberScalars) { value[field.name] = properties.*field.member; }
+        if (properties.rtxcrHairFarField) {
+            value["rtxcrHairFarField"] = true;
+            for (const auto& field : material::detail::kFarFieldExtraScalars) { value[field.name] = properties.*field.member; }
+            for (const auto& field : material::detail::kFarFieldColors) {
+                const float3& c = properties.*field.member;
+                value[field.name] = {c.x, c.y, c.z};
+            }
+        }
+        if (properties.rtxcrHairFarField ||
+            properties.rtxcrHairAbsorptionModel != RenderMaterial::HairAbsorptionModel::NormalizedMelanin) {
+            value["absorptionModel"] =
+                properties.rtxcrHairAbsorptionModel == RenderMaterial::HairAbsorptionModel::Color
+                    ? "color"
+                    : (properties.rtxcrHairAbsorptionModel == RenderMaterial::HairAbsorptionModel::PhysicsMelanin
+                        ? "physicsMelanin"
+                        : "normalizedMelanin");
+        }
     }
     if (!properties.valueProgram.empty()) {
         value["valueProgram"] = properties.valueProgram;
@@ -358,10 +375,37 @@ bool parseMaterialProperties(const nlohmann::json& value, RenderMaterial& proper
         if (!value["rtxcrHair"].is_boolean()) { reason = "rtxcrHair must be a boolean"; return false; }
         properties.rtxcrHair = value["rtxcrHair"].get<bool>();
     }
+    if (value.contains("rtxcrHairFarField")) {
+        if (!value["rtxcrHairFarField"].is_boolean()) { reason = "rtxcrHairFarField must be a boolean"; return false; }
+        properties.rtxcrHairFarField = value["rtxcrHairFarField"].get<bool>();
+    }
+    if (value.contains("absorptionModel")) {
+        if (!value["absorptionModel"].is_string()) { reason = "absorptionModel must be a string"; return false; }
+        const auto model = value["absorptionModel"].get<std::string>();
+        if (model == "normalizedMelanin") {
+            properties.rtxcrHairAbsorptionModel = RenderMaterial::HairAbsorptionModel::NormalizedMelanin;
+        } else if (model == "color") {
+            properties.rtxcrHairAbsorptionModel = RenderMaterial::HairAbsorptionModel::Color;
+        } else if (model == "physicsMelanin") {
+            properties.rtxcrHairAbsorptionModel = RenderMaterial::HairAbsorptionModel::PhysicsMelanin;
+        } else {
+            reason = "Unsupported hair absorptionModel: " + model;
+            return false;
+        }
+    }
     for (const auto& field : material::detail::kFiberScalars) {
         double number = properties.*field.member;
         if (!readOptionalFiniteNumber(value, field.name, number, reason)) { return false; }
         properties.*field.member = static_cast<float>(number);
+    }
+    for (const auto& field : material::detail::kFarFieldExtraScalars) {
+        double number = properties.*field.member;
+        if (!readOptionalFiniteNumber(value, field.name, number, reason)) { return false; }
+        properties.*field.member = static_cast<float>(number);
+    }
+    for (const auto& field : material::detail::kFarFieldColors) {
+        if (value.contains(field.name) && !readOptionalColor(nlohmann::json{{"color", value[field.name]}},
+                properties.*field.member, reason)) { return false; }
     }
     if (value.contains("featurePolicies") &&
         !material::overlayFeaturePolicies(value["featurePolicies"], properties.featurePolicies, reason)) { return false; }

@@ -261,6 +261,8 @@ uint64_t materialFingerprint(const scene::RenderMaterial& material, const float4
     hashValue(hash, material.diffuseTransmissionFactor);
     hashValue(hash, material.diffuseTransmissionColor);
     hashValue(hash, material.rtxcrHair);
+    hashValue(hash, material.rtxcrHairFarField);
+    hashValue(hash, static_cast<uint32_t>(material.rtxcrHairAbsorptionModel));
     hashValue(hash, material.rtxcrHairBaseColor);
     hashValue(hash, material.rtxcrHairMelanin);
     hashValue(hash, material.rtxcrHairMelaninRedness);

@@ -153,3 +153,92 @@ void fiberProbeMain(uint3 id : SV_DispatchThreadID)
     gProbe.output.store(base + 15, float4(unsupported.evalProjected(wi), unsupported.sampleWeighted(float4(u[0], u[1])).pdf));
 #endif
 }
+
+#if !FIBER_REFERENCE
+struct FarFieldParameters : IRTXCRFarFieldParameterProvider
+{
+    RTXCRFarFieldMaterialData material;
+    uint loads;
+    uint offset;
+    [mutating] RTXCRFarFieldMaterialData load(MaterialInstanceRef instance)
+    {
+        ++loads;
+        offset = instance.parameterOffset;
+        return material;
+    }
+};
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void farFieldProgramProbeMain(uint3 id : SV_DispatchThreadID)
+{
+    uint lane = id.x;
+    uint state = lane + 98765u;
+    uint base = lane * 8u;
+    HairMaterialData hair;
+    hair.baseColor = float3(0.08 + random(state) * 0.85, 0.08 + random(state) * 0.85, 0.08 + random(state) * 0.85);
+    hair.melanin = random(state);
+    hair.melaninRedness = random(state);
+    hair.absorptionModel = lane % 3u;
+    hair.fresnelApproximation = 1u;
+    hair.ior = 1.05 + random(state) * 1.6;
+    hair.eta = 1.0 / hair.ior;
+    hair.longitudinalRoughness = 0.06 + random(state) * 0.85;
+    hair.azimuthalRoughness = 0.06 + random(state) * 0.85;
+    hair.cuticleAngleInDegrees = random(state) * 16.0 - 8.0;
+    float3 diffuseTint = float3(random(state), random(state), random(state));
+    float diffuseWeight = (lane % 4u == 0u) ? 0.0 : (0.15 + random(state) * 0.55);
+
+    float3 wo = normalize(float3(random(state) * 2.0 - 1.0, random(state) * 2.0 - 1.0, 0.15 + random(state)));
+    float3 wi = normalize(float3(random(state) * 2.0 - 1.0, random(state) * 2.0 - 1.0, random(state) * 2.0 - 1.0));
+    float3 normalWS = lane % 2u == 0u ? float3(0, 0, 1) : normalize(float3(0.25, 0.35, 1.0));
+    float3 tangentWS = normalize(cross(float3(0, 1, 0), normalWS));
+    float4 rnd = float4(random(state), random(state), random(state), random(state));
+
+    RTXCRFarFieldMaterialProgram<FarFieldParameters> program;
+    program.parameters.material.base = hair;
+    program.parameters.material.diffuseReflectionTint = diffuseTint;
+    program.parameters.material.diffuseReflectionWeight = diffuseWeight;
+    program.parameters.loads = 0u;
+    program.parameters.offset = 0u;
+
+    Lights lights;
+    lights.wi = wi;
+    lights.samples = 0u;
+
+    FiberMaterialContext context = (FiberMaterialContext)0;
+    context.normalWS = normalWS;
+    context.tangentWS = tangentWS;
+    context.bitangentWS = cross(normalWS, tangentWS);
+    MaterialInstanceRef instance = (MaterialInstanceRef)0;
+    instance.parameterOffset = lane * 64u;
+
+    let shaded = shadeFiber(program, context, instance, wo, TransportMode.Radiance, lights);
+    let scatter = shaded.prepared.sampleWeighted(rnd);
+
+    // Reference direct Far Field evaluation for exact oracle check.
+    HairInteractionSurface refSurface;
+    refSurface.shadingNormal = normalWS;
+    refSurface.tangent = tangentWS;
+    refSurface.incidentRayDirection = wo;
+    let refInteraction = createHairMaterialInteractionBCSDF(hair, diffuseTint, diffuseWeight, hair.longitudinalRoughness);
+    float3 refBsdf = float3(0.0), refDiff = float3(0.0);
+    float refPdf = 0.0;
+    hairFarFieldBCSDFEval(refSurface, refInteraction, wi, wo, refBsdf, refDiff, refPdf);
+    float3 refTotal = max(refBsdf + refDiff, float3(0.0));
+    if (any(isnan(refTotal)) || any(isinf(refTotal))) { refTotal = float3(0.0); }
+
+    let unsupported = lane % 2u == 0u
+        ? shaded.material.closure.prepare(wo, TransportMode.Importance)
+        : shaded.material.closure.prepare(tangentWS, TransportMode.Radiance);
+
+    gProbe.output.store(base + 0u, float4(shaded.radiance, 1.0));
+    gProbe.output.store(base + 1u, float4(refTotal * float3(2.0, 3.0, 4.0), refPdf));
+    gProbe.output.store(base + 2u, float4(scatter.wiWS, scatter.pdf));
+    gProbe.output.store(base + 3u, float4(scatter.weight, float(scatter.eventType)));
+    gProbe.output.store(base + 4u, float4(float(program.parameters.loads), float(lights.samples), float(program.parameters.offset), 0.0));
+    gProbe.output.store(base + 5u, float4(unsupported.evalProjected(wi), unsupported.sampleWeighted(rnd).pdf));
+    gProbe.output.store(base + 6u, float4(shaded.prepared.evalProjected(wi), float(hair.absorptionModel)));
+    gProbe.output.store(base + 7u, float4(refTotal, diffuseWeight));
+}
+#endif
