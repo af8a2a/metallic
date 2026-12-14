@@ -47,9 +47,12 @@ class TestSERShadowPolicyAB(unittest.TestCase):
                     full_main_pairs,
                     [("Full", "MainOnly"), ("MainOnly", "Full"), ("MainOnly", "Full"), ("Full", "MainOnly")],
                 )
-                # Sealed verification succeeds and rejects tampering.
+                # Sealed verification ignores runtime auto-cooked meshlet/stream sidecars.
+                (out / "Scenes/Opaque/Scene.gltf.meshlets.bin").write_bytes(b"cached-meshlets")
+                (out / "Scenes/Opaque/Scene.gltf.meshstream.bin").write_bytes(b"cached-stream")
                 verified = harness.verify_stage(out)
                 self.assertEqual(verified["bsdf"], bsdf)
+                # Tampering with any real prepared file must still fail closed.
                 tampered = out / "MainOnly/Mixed4.json"
                 doc = json.loads(tampered.read_text(encoding="utf-8"))
                 doc["nodes"][0]["properties"]["shaderExecutionReorderShadow"] = True

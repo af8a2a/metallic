@@ -268,6 +268,34 @@ float3 directLighting(PreparedMaterial material, HitInfo hit, float3 view, Mediu
     return sum;
 }
 
+float guideLinearDepth(float3 worldPosition, ViewConstants view)
+{
+    // Slang 2026.18.2 drops source-level precise on SPIR-V. Keep linear depth
+    // dot(worldPosition - eye, forward) contraction-invariant across TraceRay/SER codegen.
+    float3 eye = view.current.eye.xyz;
+    float3 fwd = view.currentBasis.forward.xyz;
+    float linearDepth = spirv_asm {
+        %dx : $$float = OpFSub $(worldPosition.x) $(eye.x);
+        %dy : $$float = OpFSub $(worldPosition.y) $(eye.y);
+        %dz : $$float = OpFSub $(worldPosition.z) $(eye.z);
+        %px : $$float = OpFMul %dx $(fwd.x);
+        %py : $$float = OpFMul %dy $(fwd.y);
+        %pz : $$float = OpFMul %dz $(fwd.z);
+        %xy : $$float = OpFAdd %px %py;
+        %sum : $$float = OpFAdd %xy %pz;
+        OpDecorate %dx NoContraction;
+        OpDecorate %dy NoContraction;
+        OpDecorate %dz NoContraction;
+        OpDecorate %px NoContraction;
+        OpDecorate %py NoContraction;
+        OpDecorate %pz NoContraction;
+        OpDecorate %xy NoContraction;
+        OpDecorate %sum NoContraction;
+        result : $$float = OpCopyObject %sum
+    };
+    return max(linearDepth, 0.0);
+}
+
 float guideHardwareDepth(float linearDepth, ViewCameraConstants camera)
 {
     // Slang 2026.18.2 drops source-level precise on SPIR-V. Keep the depth
@@ -325,7 +353,7 @@ void writePrimaryGuides(uint2 pixel, Ray ray, RayCone cone, bool found, HitInfo 
         specular = saturate(approxSpecularIntegralGGX(lerp(f0 * material.specular * material.specularColor, material.baseColor,
             material.metallic), material.roughness.x, saturate(dot(normal, -ray.direction))));
         motion = motionVectorToPrevious(hit.position, float2(pixel) + 0.5, view);
-        linearDepth = cameraLinearDepth(hit.position, view);
+        linearDepth = guideLinearDepth(hit.position, view);
     }
     let resources = getSceneResourceParameterField<SceneGuideResourceParameters>(kSceneGuidesOffset);
     resolveUniform(resources.guideAlbedo)[pixel] = float4(saturate(albedo), 1);

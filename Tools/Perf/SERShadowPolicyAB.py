@@ -84,9 +84,30 @@ SPV_OP_HIT_OBJECT_EXECUTE_SHADER_EXT = 5319
 
 ENV_RELATIVE_PATH = "Asset/ABeautifulGame/environment.hdr"
 ABEAUTIFUL_GAME_GRAPH = "Pipelines/Samples/pathtracing_abeautiful_game_openpbr_dlss_rr.metallic_graph.json"
+RUNTIME_STREAM_CACHE_SUFFIXES = (".meshlets.bin", ".meshstream.bin")
 
 read, save, digest, require = traversal.read, traversal.save, traversal.digest, traversal.require
 seal, verify_seal = traversal.seal, traversal.verify_seal
+
+
+def prepared_file_manifest(directory: Path) -> dict[str, str]:
+    """Hash sealed prepared inputs while ignoring auto-cooked meshlet/stream sidecars."""
+    result: dict[str, str] = {}
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file() or path == directory / "Manifest.json":
+            continue
+        if path.name.endswith(RUNTIME_STREAM_CACHE_SUFFIXES):
+            continue
+        result[str(path.relative_to(directory)).replace("\\", "/")] = digest(path)
+    return result
+
+
+def seal_prepared(directory: Path) -> None:
+    save(directory / "Manifest.json", prepared_file_manifest(directory))
+
+
+def verify_prepared_seal(directory: Path) -> None:
+    require(read(directory / "Manifest.json") == prepared_file_manifest(directory), f"Prepared evidence changed: {directory}")
 
 
 def arms_for_bsdf(bsdf: str) -> dict[str, dict[str, object]]:
@@ -412,13 +433,13 @@ def prepare(output_dir: Path, bsdf: str = "vkGltf", root: Path = ROOT) -> dict:
         "source_runner_sha256": digest(__file__),
     }
     save(output / "Prepared.json", prepared_meta)
-    seal(output)
+    seal_prepared(output)
     return verify_prepared(output)
 
 
 def verify_prepared(directory: Path) -> dict:
     directory = Path(directory).resolve(strict=True)
-    verify_seal(directory)
+    verify_prepared_seal(directory)
     metadata = read(directory / "Prepared.json")
     bsdf = metadata.get("bsdf")
     require(metadata.get("schema_version") == 1 and metadata.get("experiment") == "ser_shadow_policy_ab", "Wrong prepared schema")
@@ -641,7 +662,23 @@ def compare_runs(left: dict, right: dict, bsdf: str) -> dict:
         error = np.abs(av - bv)
         guide = capture is not None and capture["output"] != a["output"]
         filename = capture["file"] if capture else a["image"]
-        exact = (lp.parent / filename).read_bytes() == (rp.parent / filename).read_bytes()
+        lbytes = (lp.parent / filename).read_bytes()
+        rbytes = (rp.parent / filename).read_bytes()
+        exact = lbytes == rbytes
+        max_ulp = 0
+        if not exact and len(lbytes) == len(rbytes):
+            if len(lbytes) == av.size * 4:
+                ai = np.frombuffer(lbytes, dtype="<u4")
+                bi = np.frombuffer(rbytes, dtype="<u4")
+                ao = np.where((ai & 0x80000000) != 0, (~ai & 0xFFFFFFFF), ai | 0x80000000).astype(np.int64)
+                bo = np.where((bi & 0x80000000) != 0, (~bi & 0xFFFFFFFF), bi | 0x80000000).astype(np.int64)
+                max_ulp = int(np.abs(ao - bo).max(initial=0))
+            elif len(lbytes) == av.size * 2:
+                ai = np.frombuffer(lbytes, dtype="<u2")
+                bi = np.frombuffer(rbytes, dtype="<u2")
+                ao = np.where((ai & 0x8000) != 0, (~ai & 0xFFFF), ai | 0x8000).astype(np.int64)
+                bo = np.where((bi & 0x8000) != 0, (~bi & 0xFFFF), bi | 0x8000).astype(np.int64)
+                max_ulp = int(np.abs(ao - bo).max(initial=0))
         bound = 0.0 if guide else ABSOLUTE + RELATIVE * np.abs(av)
         strict = exact if guide else bool(np.all(error <= bound))
         comparisons.append(
@@ -651,6 +688,7 @@ def compare_runs(left: dict, right: dict, bsdf: str) -> dict:
                 "byte_exact": exact,
                 "strict_equivalent": strict,
                 "max_absolute_error": float(error.max(initial=0.0)),
+                "max_ulp": max_ulp,
                 "rmse": float(np.sqrt(np.mean(error * error))),
                 "differing_components": int(np.count_nonzero(error)),
                 "failed_components": int(np.count_nonzero(error > bound)),
@@ -1212,6 +1250,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ver = sub.add_parser("verify", help="Verify a sealed prepare/correctness/timing/compile/native directory")
     p_ver.add_argument("directory", type=Path)
+    p_ver.add_argument("--allow-numeric-failure", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "prepare":
@@ -1227,7 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
         result = run_compile_or_native(args, args.command)
         print(json.dumps({"status": result["status"], "stage": result["stage"], "statistics": result["statistics"]}, indent=2))
     elif args.command == "verify":
-        result = verify_stage(args.directory)
+        result = verify_stage(args.directory, allow_numeric_failure=args.allow_numeric_failure)
         print(json.dumps({"status": result.get("status", "prepared"), "stage": result.get("stage", "prepare")}, indent=2))
     return 0
 
