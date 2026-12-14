@@ -327,6 +327,9 @@ bool vsmAllowLODReceiverCorrection(uint2 pixel, float3 position, float linearDep
     // to infer that a depth-only miss is visible. Keep the original shadow.
     if (receiverGeometry == 0xffffffffu) { return false; }
     VirtualShadowMapReceiverContext context = vsmResolveReceiverContext(receiverGeometry);
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    vsmRefinedDiagAdd(context.diagCounters, 2u, 1u);
+#endif
     VirtualShadowMapReceiverTriangle receiver;
     if (!vsmPrimaryReceiverTriangle(pixel, context, receiver)) { return false; }
     if (dot(vsmPrimaryCameraNormal(receiver, view), toLight) <= 0.0) { return false; }
@@ -342,6 +345,12 @@ bool vsmAllowLODReceiverCorrection(uint2 pixel, float3 position, float linearDep
         if (!vsmPrimaryReceiverTriangle(uint2(neighbor), context, adjacent) ||
             adjacent.instanceIndex != receiver.instanceIndex) { return false; }
     }
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    vsmRefinedDiagAdd(context.diagCounters, 3u, 1u);
+#endif
+#if VSM_REFINED_ATTRIBUTION_STAGE == 1
+    return true;
+#endif
 
     bool orthographic = view.current.upProjection.w > 0.5;
     float3 forward = normalize(view.current.center.xyz - view.current.eye.xyz);
@@ -392,7 +401,12 @@ bool vsmAllowLODReceiverCorrection(uint2 pixel, float3 position, float linearDep
     uint4 recent0 = uint4(0xffffffffu), recent1 = uint4(0xffffffffu);
     for (uint i = 0u; i < 4u; ++i) {
         if (vsmPrimaryClusterBlocksRay(uint2(int2(pixel) + neighbors[i]), context,
-            origin, toLight, recent0, recent1)) { return false; }
+            origin, toLight, recent0, recent1)) {
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+            vsmRefinedDiagAdd(context.diagCounters, 6u, 1u);
+#endif
+            return false;
+        }
     }
     float2 startScreen = float2(pixel) + 0.5;
     float2 deltaScreen = endScreen - startScreen;
@@ -410,27 +424,70 @@ bool vsmAllowLODReceiverCorrection(uint2 pixel, float3 position, float linearDep
     float2 nextTime = stepTime * 0.5;
     float cellEntryTime = 0.0;
     uint previousVisibility = 0u;
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    uint farSteps = 0u;
+#endif
     // A clipped 2D grid ray crosses at most width + height cell boundaries.
     uint maximumVisits = uint(view.current.viewport.y + view.current.viewport.z) + 1u;
     for (uint visited = 0u; visited < maximumVisits; ++visited) {
         // Accumulated step times can round a boundary tie toward an exterior
         // cell before lastCell. Do not read outside the primary image.
-        if (any(cell < 0) || any(cell >= int2(view.current.viewport.yz))) { return false; }
-        if (vsmReceiverCandidateBlocks(uint2(cell), context, origin, toLight, cellEntryTime <= nearFraction,
-            recent0, recent1, previousVisibility)) { return false; }
-        if (all(cell == lastCell)) { return true; }
+        if (any(cell < 0) || any(cell >= int2(view.current.viewport.yz))) {
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+            vsmRefinedDiagAdd(context.diagCounters, 7u, farSteps);
+#endif
+            return false;
+        }
+        bool nearCell = cellEntryTime <= nearFraction;
+#if VSM_REFINED_ATTRIBUTION_STAGE == 2
+        if (!nearCell) { return true; }
+#endif
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+        if (!nearCell) { ++farSteps; }
+#endif
+        if (vsmReceiverCandidateBlocks(uint2(cell), context, origin, toLight, nearCell,
+            recent0, recent1, previousVisibility)) {
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+            vsmRefinedDiagAdd(context.diagCounters, 7u, farSteps);
+            vsmRefinedDiagAdd(context.diagCounters, nearCell ? 6u : 10u, 1u);
+#endif
+            return false;
+        }
+        if (all(cell == lastCell)) {
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+            vsmRefinedDiagAdd(context.diagCounters, 7u, farSteps);
+            vsmRefinedDiagAdd(context.diagCounters, 11u, 1u);
+#endif
+            return true;
+        }
         if (nextTime.x == nextTime.y) {
             // At a corner, the following iteration visits the Y-side cell.
             // Include the X-side cell as well before reaching the diagonal.
             int2 corner = cell + int2(direction.x, 0);
+            bool nearCorner = nextTime.x <= nearFraction;
+#if VSM_REFINED_ATTRIBUTION_STAGE == 2
+            if (!nearCorner) { return true; }
+#endif
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+            if (!nearCorner && all(corner >= 0) && all(corner < int2(view.current.viewport.yz))) { ++farSteps; }
+#endif
             if (all(corner >= 0) && all(corner < int2(view.current.viewport.yz)) &&
-                vsmReceiverCandidateBlocks(uint2(corner), context, origin, toLight, nextTime.x <= nearFraction,
-                    recent0, recent1, previousVisibility)) { return false; }
+                vsmReceiverCandidateBlocks(uint2(corner), context, origin, toLight, nearCorner,
+                    recent0, recent1, previousVisibility)) {
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+                vsmRefinedDiagAdd(context.diagCounters, 7u, farSteps);
+                vsmRefinedDiagAdd(context.diagCounters, nearCorner ? 6u : 10u, 1u);
+#endif
+                return false;
+            }
         }
         if (nextTime.x < nextTime.y) { cellEntryTime = nextTime.x; cell.x += direction.x; nextTime.x += stepTime.x; }
         else { cellEntryTime = nextTime.y; cell.y += direction.y; nextTime.y += stepTime.y; }
     }
     // Keep the original shadow if numerical traversal did not reach its exit.
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    vsmRefinedDiagAdd(context.diagCounters, 7u, farSteps);
+#endif
     return false;
 }
 #endif

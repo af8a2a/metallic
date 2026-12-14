@@ -48,3 +48,30 @@ the one-pass path, with and without debug output.
 
 See the [retirement criteria](../../Documentation/VirtualShadowMapProductionOptimizations.md)
 and [historical result](../../Documentation/VirtualShadowMapProjectionStatistics.md).
+
+## Shadow LOD refined receiver (`shadowLODSmartBias`)
+
+The refined-receiver screen-ray bias (`shadowLODSmartBias` / `shadowLODScreenRayLength`)
+failed the warm-cache `<= +30%` `Shadows` overhead gate on RTX 5060 (`+374.76%` warm
+`Shadows`, 95% CI `[+371.17%, +378.38%]`; Projection `+1,041.63%`, `+0.5835 ms`, of which
+`74.9%` is far 2D DDA cluster decoding with `0` hits) and is **retired / archived as a
+reproduction-only experimental control**. `VirtualShadowMapSettings::shadowLODSmartBias`
+remains `false` by default and is **unavailable for warm-cache production** (hard constraint
+documented and flagged by once-per-configuration `[VSMShadowLOD]` Pass diagnostics and
+Inspector labels); `shadowLOD` (per-shadow-view GPU hierarchical DAG with always-on
+`0.5 * shadowBias` depth guard) remains available as an opt-in production control
+(`default = false`).
+
+Historical scripts (`VirtualShadowMapLODImpact.py`, `VirtualShadowMapLODSelfShadow.py`,
+`VirtualShadowMapLODSmartBias.py`, `VirtualShadowMapLODSmartBiasRefine.py`) remain
+verify/report-only for retired protocols; live reproduction uses
+[VirtualShadowMapShadowLODStudy.py](VirtualShadowMapShadowLODStudy.py) and
+`MetallicRHITestsVSM` with `--rhi-bindless --rhi-validation` and `--gtest_filter`:
+
+- `RHIRendering.virtual_shadow_map_shadow_lod_diagnostics` (Pass-side warning & dedup matrix)
+- `RHIRendering.virtual_shadow_map_shadow_lod_motion_resize` (64-frame motion + 2 resizes, Hard & SMRT temporal)
+- `RHIRendering.virtual_shadow_map_shadow_lod_large_scene_residency` (`ABeautifulGame.gltf` 574,528-tri residency)
+- `RHIRendering.virtual_shadow_map_shadow_lod_projection_attribution` (6-stage Projection attribution + 13 counters)
+- `RHIRendering.virtual_shadow_map_shadow_lod_filter_light_matrix` (34-row Hard/PCF/SMRT x Directional/Spot/Point matrix)
+
+See the [Shadow LOD decision, attribution, and verification report](../../Documentation/VirtualShadowMapShadowLOD.md).

@@ -202,8 +202,8 @@ public:
             runtimeBoolSetting("cacheLayering", "Separate Static and Dynamic Depth", false),
             runtimeIntSetting("framesStaticThreshold", "Frames Before Caster Becomes Static (0 Off)", 100, 0, 65535),
             runtimeBoolSetting("shadowLOD", "Shadow-specific Geometry LOD", false),
-            runtimeBoolSetting("shadowLODSmartBias", "Shadow LOD Screen Depth Bias", false),
-            runtimeFloatSetting("shadowLODScreenRayLength", "Shadow LOD Screen Ray Length", .015f, 0, 1),
+            runtimeBoolSetting("shadowLODSmartBias", "Shadow LOD Screen Depth Bias (Retired Repro Only; No Warm Cache)", false),
+            runtimeFloatSetting("shadowLODScreenRayLength", "Shadow LOD Screen Ray Length (Retired Repro Only)", .015f, 0, 1),
             runtimeFloatSetting("shadowLODErrorTexels", "Shadow LOD Error (texels)", 1, 0, 16),
             runtimeFloatSetting("shadowLODWorldErrorTexels", "Directional Coarse LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels, 0, 16),
             runtimeFloatSetting("shadowLODFineWorldErrorTexels", "Directional Fine LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODFineWorldErrorTexels, 0, 16),
@@ -283,6 +283,7 @@ public:
             lodStatisticsPipeline_.reset();
             committedClear_ = {};
             pendingClear_ = {};
+            lastShadowLODDiagnosticMask_ = kShadowLODDiagnosticNone;
         }
         device_ = context.device;
         if (boolProperty(&properties(), "shadowLOD", false)) {
@@ -544,6 +545,22 @@ public:
             resolution_ = {};
             casterCache_ = {};
             sceneIdentity_ = info.sceneIdentity;
+            lastShadowLODDiagnosticMask_ = kShadowLODDiagnosticNone;
+        }
+        bool hasAdmittedDirectional = false, hasAdmittedLocal = false;
+        for (const auto& item : lights) {
+            if (item.entry.status != kVirtualShadowMapLightAdmitted) { continue; }
+            if (item.light.type == VirtualShadowMapLightType::Directional) { hasAdmittedDirectional = true; }
+            else { hasAdmittedLocal = true; }
+        }
+        const uint32_t lodDiagnosticMask = diagnoseVirtualShadowMapLODSettings(
+            settings, hasAdmittedDirectional, hasAdmittedLocal, receiver.stream != nullptr);
+        if (lodDiagnosticMask != lastShadowLODDiagnosticMask_) {
+            lastShadowLODDiagnosticMask_ = lodDiagnosticMask;
+            if (lodDiagnosticMask != kShadowLODDiagnosticNone) {
+                spdlog::warn("[VSMShadowLOD] {}: {}", context.passName(),
+                    formatVirtualShadowMapLODDiagnostics(lodDiagnosticMask));
+            }
         }
         std::unordered_set<uint64_t> identities;
         for (const auto& item : lights) {
@@ -1260,6 +1277,7 @@ private:
     bool receiverCoverage_ = false;
     bool receiverCoverageRecords_ = false;
     uint64_t sceneIdentity_ = 0;
+    uint32_t lastShadowLODDiagnosticMask_ = kShadowLODDiagnosticNone;
     VirtualShadowMapPhysicalPool physicalPool_;
     std::unique_ptr<ComputePipeline> lodStatisticsPipeline_;
     VirtualShadowMapResolutionController resolution_;
