@@ -4974,8 +4974,8 @@ public:
                 .maxBlasBuilds = 8,
                 .maxFallbackBlasBytes = 4ull << 20,
                 .prefetchPages = false,
-                .initialLoad = true,
                 .deviceImmutableMetadata = true,
+                .initialLoad = true,
             };
 
             // Tight per-batch ceilings guarantee multiple incremental metadata and root steps.
@@ -5403,9 +5403,6 @@ public:
                     graph.markOutput("Deferred.color"),
                     "Could not construct same-graph refresh render graph");
 
-                auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
-                require(streamer != nullptr, "StreamerSubsystem missing on preview host");
-
                 const auto renderPhase = [&](const char* phaseName, const scene::Scene& scene,
                     const std::filesystem::path& expectedAssetPath, bool expectSameGeneration,
                     uint64_t expectedGraphGen, std::vector<uint32_t>& outDeferredPixels,
@@ -5421,6 +5418,9 @@ public:
                     const double firstFrameMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
                     require(bool(deferredResult), std::string(phaseName) + " Deferred render failed: " + preview.lastLog());
                     outDeferredPixels = preview.pixels();
+
+                    auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+                    require(streamer != nullptr, "StreamerSubsystem missing on preview host");
 
                     const auto stats = preview.executionStats();
                     if (expectSameGeneration) {
