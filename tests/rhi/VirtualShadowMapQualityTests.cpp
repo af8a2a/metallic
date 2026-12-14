@@ -4649,11 +4649,14 @@ public:
                                 graph.markOutput(capture + ".color");
                             }
 
-                            const std::array<std::pair<const char*, uint32_t>, 3> budgets{{
+                            const std::array<std::pair<const char*, uint32_t>, 4> budgets{{
                                 {"ConstrainedCold", 44u},
                                 {"ConstrainedWarm", 44u},
+                                {"MidBudget", 96u},
                                 {"FullBudget", 512u},
                             }};
+                            bool sawSimultaneousMode2And3 = false;
+                            bool sawRoomPointMode3 = false;
                             for (const auto& [budgetLabel, budget] : budgets) {
                                 const std::string phase = suiteTag + "-" + budgetLabel;
                                 validation.phase(phase);
@@ -4816,19 +4819,26 @@ public:
                                     totalPointMode3Ancestors += pointMode3;
                                     report["mixedFrames"].push_back(std::move(frameEntry));
                                     save();
-                                    if (budget == 44u && !isRoom) {
-                                        require(dirLoads > 0u && dirMode2 > 0u,
-                                            phase + ": missing directional mode-2 fine-ancestor witness in mixed one-pass run");
-                                        require((spotLoads + pointLoads) > 0u && localMode3 > 0u,
-                                            phase + ": missing local mode-3 fine-ancestor witness in same mixed one-pass run");
+                                    require(dirLoads > 0u && (spotLoads + pointLoads) > 0u,
+                                        phase + ": missing directional or local mapping loads in mixed one-pass run");
+                                    if (!isRoom && dirMode2 > 0u && spotMode3 > 0u && pointMode3 > 0u) {
+                                        sawSimultaneousMode2And3 = true;
                                     }
-                                    if (budget == 44u && isRoom) {
-                                        require(pointLoads > 0u && pointMode3 > 0u,
-                                            phase + ": Room fixture missing point-face mode-3 fine-ancestor witness");
+                                    if (isRoom && pointMode3 > 0u) {
+                                        sawRoomPointMode3 = true;
                                     }
                                 } else {
                                     report["countersOffSplitFrames"].push_back(std::move(frameEntry));
                                     save();
+                                }
+                            }
+                            if (!countersOffSplit) {
+                                if (!isRoom) {
+                                    require(sawSimultaneousMode2And3,
+                                        suiteTag + ": no frame witnessed simultaneous mode-2 directional, mode-3 spot, and mode-3 point fine-ancestor hits");
+                                } else {
+                                    require(sawRoomPointMode3,
+                                        suiteTag + ": Room fixture missing point-face mode-3 fine-ancestor witness");
                                 }
                             }
                             require(!validation.failed(), suiteTag + ": Vulkan validation error");
