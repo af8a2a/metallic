@@ -58,6 +58,60 @@ enum class RenderGraphResourceType : uint8_t {
     AccelerationStructure,
 };
 
+enum class TextureAspectBits : uint8_t {
+    None = 0,
+    Color = 1u << 0,
+    Depth = 1u << 1,
+    Stencil = 1u << 2,
+    DepthStencil = Depth | Stencil,
+};
+
+constexpr TextureAspectBits operator|(TextureAspectBits lhs, TextureAspectBits rhs)
+{
+    return static_cast<TextureAspectBits>(
+        static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs));
+}
+
+constexpr TextureAspectBits operator&(TextureAspectBits lhs, TextureAspectBits rhs)
+{
+    return static_cast<TextureAspectBits>(
+        static_cast<uint8_t>(lhs) & static_cast<uint8_t>(rhs));
+}
+
+constexpr TextureAspectBits operator~(TextureAspectBits value)
+{
+    return static_cast<TextureAspectBits>(~static_cast<uint8_t>(value));
+}
+
+constexpr bool hasFlag(TextureAspectBits value, TextureAspectBits flag)
+{
+    return (static_cast<uint8_t>(value) & static_cast<uint8_t>(flag)) != 0;
+}
+
+constexpr TextureAspectBits defaultTextureAspectsForFormat(Format format)
+{
+    return format == Format::D32Sfloat ? TextureAspectBits::Depth : TextureAspectBits::Color;
+}
+
+// Subresource range relative to a texture resource. UINT32_MAX counts select
+// all remaining mips/layers; TextureAspectBits::None selects all resource aspects.
+struct RenderGraphTextureSubresourceRange {
+    uint32_t baseMip = 0;
+    uint32_t mipCount = UINT32_MAX;
+    uint32_t baseLayer = 0;
+    uint32_t layerCount = UINT32_MAX;
+    TextureAspectBits aspects = TextureAspectBits::None;
+
+    bool isWholeResource() const
+    {
+        return baseMip == 0 && mipCount == UINT32_MAX &&
+            baseLayer == 0 && layerCount == UINT32_MAX &&
+            aspects == TextureAspectBits::None;
+    }
+
+    bool operator==(const RenderGraphTextureSubresourceRange&) const = default;
+};
+
 enum class RenderGraphResourceAccess : uint8_t {
     None,
     TextureSampleRead,
@@ -190,8 +244,14 @@ struct RenderGraphField {
     // Texture2D arrays use explicit layers; zero is input-only and accepts the
     // producer's layer count. Ordinary Texture2D inputs remain single-layer.
     uint32_t layerCount = 1;
+    uint32_t mipCount = 1;
     uint64_t size = 0;
     uint32_t structureStride = 0;
+    BufferRange bufferRange;
+    RenderGraphTextureSubresourceRange textureRange;
+    // Opt into exclusive queue-family sharing so cross-queue access uses paired
+    // release/acquire ownership transfers instead of concurrent sharing.
+    bool exclusiveQueueOwnership = false;
     // Output element schema registered by renderDebugLayouts(). Empty means raw;
     // stride alone never identifies a type. Input aliases inherit the producer schema.
     std::string debugLayout;
@@ -233,6 +293,33 @@ struct RenderGraphField {
     RenderGraphField& hostReadback();
     RenderGraphField& stageAccess(RenderGraphResourceAccess access,
         RenderGraphPassKind kind = RenderGraphPassKind::Compute);
+    RenderGraphField& mips(uint32_t count)
+    {
+        mipCount = count;
+        return *this;
+    }
+    RenderGraphField& layers(uint32_t count)
+    {
+        layerCount = count;
+        return *this;
+    }
+    RenderGraphField& subresource(uint32_t baseMip, uint32_t countMips = 1,
+        uint32_t baseLayer = 0, uint32_t countLayers = 1,
+        TextureAspectBits aspectMask = TextureAspectBits::None)
+    {
+        textureRange = {baseMip, countMips, baseLayer, countLayers, aspectMask};
+        return *this;
+    }
+    RenderGraphField& byteRange(uint64_t offset, uint64_t byteSize = UINT64_MAX)
+    {
+        bufferRange = {offset, byteSize};
+        return *this;
+    }
+    RenderGraphField& exclusiveQueue(bool value = true)
+    {
+        exclusiveQueueOwnership = value;
+        return *this;
+    }
 };
 
 class RenderPassReflection {
@@ -305,6 +392,8 @@ struct RenderGraphResource {
     uint64_t logicalResourceId = 0;
     // Scheduled boundary state; GPU completion is tracked by the frame context.
     ResourceState state = ResourceState::Undefined;
+    // Last queue owning this resource when created with exclusive queue sharing.
+    Queue* ownerQueue = nullptr;
     BindlessHandle bindlessHandle;
     BindlessHandle sampledImageBindlessHandle;
     std::string debugLayout;

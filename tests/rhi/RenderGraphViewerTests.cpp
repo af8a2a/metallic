@@ -18,8 +18,11 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -876,6 +879,634 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(RenderGraphViewerRealProviderAndMemoryScopesTest);
+
+class ViewerSubresourceTexInitPass final : public render::UnsafePass {
+public:
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferInput("after", "Optional lifetime predecessor").transferRead().setOptional(true);
+        auto& out = reflection.addTextureOutput("tex", "Transient multi-mip/multi-layer texture");
+        out.texture2D(64, 64)
+            .mips(2)
+            .layers(2)
+            .transferWrite()
+            .transient(render::RenderGraphInitialization::Clear)
+            .subresource(0, 1, 0, 2);
+        out.format = render::Format::RGBA8Unorm;
+        return reflection;
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle tex = context.outputTexture("tex");
+        if (!tex.valid() || !tex.texture()) { return render::makeError(render::Error::InvalidArgument); }
+        const float r0 = static_cast<float>(context.properties().value("r0", 64u)) / 255.0f;
+        const float g0 = static_cast<float>(context.properties().value("g0", 128u)) / 255.0f;
+        const float r1 = static_cast<float>(context.properties().value("r1", 192u)) / 255.0f;
+        const float g1 = static_cast<float>(context.properties().value("g1", 64u)) / 255.0f;
+        if (auto r = context.commandBuffer().clearColorTexture(*tex.texture(), render::TextureLayout::TransferDestination,
+                render::ColorValue{r0, g0, 32.0f / 255.0f, 1.0f}, {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}); !r) {
+            return r;
+        }
+        return context.commandBuffer().clearColorTexture(*tex.texture(), render::TextureLayout::TransferDestination,
+            render::ColorValue{r1, g1, 96.0f / 255.0f, 1.0f}, {.baseMip = 0, .mipCount = 1, .baseLayer = 1, .layerCount = 1});
+    }
+};
+
+class ViewerSubresourceTexMip1Pass final : public render::UnsafePass {
+public:
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        auto& in = reflection.addTextureInput("tex", "Transient texture mip 1 initializer");
+        in.texture2D(64, 64).layers(2).transferWrite().subresource(1, 1, 0, 2);
+        in.format = render::Format::RGBA8Unorm;
+        reflection.addBufferOutput("done", "Completion ordering token").buffer(16).transferWrite();
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string&) override
+    {
+        if (!context.device) { return render::makeError(render::Error::InvalidArgument); }
+        if (staging_) { return {}; }
+        auto r = context.device->createBuffer({
+            .size = 16,
+            .usage = render::BufferUsageBits::TransferSource,
+            .memoryLocation = render::MemoryLocation::HostUpload,
+        }).transform([&](auto v) { staging_ = std::move(v); });
+        if (!r) { return r; }
+        const std::array<uint32_t, 4> token{1u, 2u, 3u, 4u};
+        void* mapped = staging_->map();
+        if (!mapped) { return render::makeError(render::Error::Failure); }
+        std::memcpy(mapped, token.data(), sizeof(token));
+        staging_->unmap();
+        staging_->flush();
+        return {};
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle tex = context.inputTexture("tex");
+        const render::BufferHandle done = context.outputBuffer("done");
+        if (!tex.valid() || !tex.texture() || !done.valid() || !done.buffer() || !staging_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        const float r2 = static_cast<float>(context.properties().value("r2", 128u)) / 255.0f;
+        const float g2 = static_cast<float>(context.properties().value("g2", 192u)) / 255.0f;
+        const float r3 = static_cast<float>(context.properties().value("r3", 255u)) / 255.0f;
+        const float g3 = static_cast<float>(context.properties().value("g3", 128u)) / 255.0f;
+        if (auto r = context.commandBuffer().clearColorTexture(*tex.texture(), render::TextureLayout::TransferDestination,
+                render::ColorValue{r2, g2, 160.0f / 255.0f, 1.0f}, {.baseMip = 1, .mipCount = 1, .baseLayer = 0, .layerCount = 1}); !r) {
+            return r;
+        }
+        if (auto r = context.commandBuffer().clearColorTexture(*tex.texture(), render::TextureLayout::TransferDestination,
+                render::ColorValue{r3, g3, 224.0f / 255.0f, 1.0f}, {.baseMip = 1, .mipCount = 1, .baseLayer = 1, .layerCount = 1}); !r) {
+            return r;
+        }
+        auto srcSlice = staging_->slice({0, 16});
+        auto dstSlice = done.buffer()->slice({0, 16});
+        if (!srcSlice) { return render::makeError(srcSlice.error()); }
+        if (!dstSlice) { return render::makeError(dstSlice.error()); }
+        return context.commandBuffer().copyBuffer(*srcSlice, *dstSlice);
+    }
+
+private:
+    std::unique_ptr<render::Buffer> staging_;
+};
+
+class ViewerSubresourceTexReadbackPass final : public render::UnsafePass {
+public:
+    static constexpr uint64_t kMip0LayerBytes = 64ull * 64ull * 4ull;
+    static constexpr uint64_t kMip1LayerBytes = 32ull * 32ull * 4ull;
+    static constexpr uint64_t kTotalBytes = kMip0LayerBytes * 2ull + kMip1LayerBytes * 2ull;
+
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        auto& in = reflection.addTextureInput("tex", "Completed multi-mip/multi-layer texture");
+        in.texture2D(64, 64).layers(2).transferRead();
+        in.format = render::Format::RGBA8Unorm;
+        reflection.addBufferInput("done", "Mip 1 completion token").transferRead();
+        reflection.addBufferOutput("readback", "All subresources readback").buffer(kTotalBytes).transferWrite().hostReadback();
+        return reflection;
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle tex = context.inputTexture("tex");
+        const render::BufferHandle out = context.outputBuffer("readback");
+        if (!tex.valid() || !tex.texture() || !out.valid() || !out.buffer()) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        struct CopyPart { uint32_t mip; uint32_t layer; uint32_t dim; uint64_t offset; uint64_t bytes; };
+        const std::array parts{
+            CopyPart{0, 0, 64, 0, kMip0LayerBytes},
+            CopyPart{0, 1, 64, kMip0LayerBytes, kMip0LayerBytes},
+            CopyPart{1, 0, 32, kMip0LayerBytes * 2ull, kMip1LayerBytes},
+            CopyPart{1, 1, 32, kMip0LayerBytes * 2ull + kMip1LayerBytes, kMip1LayerBytes},
+        };
+        for (const auto& part : parts) {
+            auto slice = out.buffer()->slice({part.offset, part.bytes});
+            if (!slice) { return render::makeError(slice.error()); }
+            if (auto r = context.commandBuffer().copyTextureToBuffer({
+                    .texture = tex.texture(),
+                    .buffer = *slice,
+                    .width = part.dim,
+                    .height = part.dim,
+                    .depth = 1,
+                    .mipLevel = part.mip,
+                    .baseLayer = part.layer,
+                    .layerCount = 1,
+                }); !r) {
+                return r;
+            }
+        }
+        return {};
+    }
+};
+
+class ViewerSubsliceBufInitPass final : public render::UnsafePass {
+public:
+    static constexpr uint64_t kBufferBytes = 65536ull;
+    static constexpr uint64_t kHalfBytes = 32768ull;
+
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferInput("after", "Optional lifetime predecessor").transferRead().setOptional(true);
+        reflection.addBufferOutput("buf", "Transient slice-aliased buffer")
+            .buffer(kBufferBytes)
+            .transferWrite()
+            .transient(render::RenderGraphInitialization::FullOverwrite)
+            .byteRange(0, kHalfBytes);
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string&) override
+    {
+        if (!context.device) { return render::makeError(render::Error::InvalidArgument); }
+        if (staging_) { return {}; }
+        auto r = context.device->createBuffer({
+            .size = kHalfBytes,
+            .usage = render::BufferUsageBits::TransferSource,
+            .memoryLocation = render::MemoryLocation::HostUpload,
+        }).transform([&](auto v) { staging_ = std::move(v); });
+        if (!r) { return r; }
+        const uint32_t word = properties().value("word", 0xAA112233u);
+        void* mapped = staging_->map();
+        if (!mapped) { return render::makeError(render::Error::Failure); }
+        auto* words = static_cast<uint32_t*>(mapped);
+        std::fill_n(words, kHalfBytes / sizeof(uint32_t), word);
+        staging_->unmap();
+        staging_->flush();
+        return {};
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::BufferHandle dst = context.outputBuffer("buf");
+        if (!dst.valid() || !dst.buffer() || !staging_) { return render::makeError(render::Error::InvalidArgument); }
+        auto srcSlice = staging_->slice({0, kHalfBytes});
+        auto dstSlice = dst.buffer()->slice({0, kHalfBytes});
+        if (!srcSlice) { return render::makeError(srcSlice.error()); }
+        if (!dstSlice) { return render::makeError(dstSlice.error()); }
+        return context.commandBuffer().copyBuffer(*srcSlice, *dstSlice);
+    }
+
+private:
+    std::unique_ptr<render::Buffer> staging_;
+};
+
+class ViewerSubsliceBufTailPass final : public render::UnsafePass {
+public:
+    static constexpr uint64_t kBufferBytes = 65536ull;
+    static constexpr uint64_t kHalfBytes = 32768ull;
+
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferInput("buf", "Transient buffer tail initializer")
+            .buffer(kBufferBytes)
+            .transferWrite()
+            .byteRange(kHalfBytes, kHalfBytes);
+        reflection.addBufferOutput("done", "Tail completion token").buffer(16).transferWrite();
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string&) override
+    {
+        if (!context.device) { return render::makeError(render::Error::InvalidArgument); }
+        if (staging_) { return {}; }
+        auto r = context.device->createBuffer({
+            .size = kHalfBytes,
+            .usage = render::BufferUsageBits::TransferSource,
+            .memoryLocation = render::MemoryLocation::HostUpload,
+        }).transform([&](auto v) { staging_ = std::move(v); });
+        if (!r) { return r; }
+        const uint32_t word = properties().value("word", 0xAA445566u);
+        void* mapped = staging_->map();
+        if (!mapped) { return render::makeError(render::Error::Failure); }
+        auto* words = static_cast<uint32_t*>(mapped);
+        std::fill_n(words, kHalfBytes / sizeof(uint32_t), word);
+        staging_->unmap();
+        staging_->flush();
+        return {};
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::BufferHandle dst = context.inputBuffer("buf");
+        const render::BufferHandle done = context.outputBuffer("done");
+        if (!dst.valid() || !dst.buffer() || !done.valid() || !done.buffer() || !staging_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        auto srcSlice = staging_->slice({0, kHalfBytes});
+        auto dstSlice = dst.buffer()->slice({kHalfBytes, kHalfBytes});
+        auto tokSrc = staging_->slice({0, 16});
+        auto tokDst = done.buffer()->slice({0, 16});
+        if (!srcSlice || !dstSlice || !tokSrc || !tokDst) { return render::makeError(render::Error::InvalidArgument); }
+        if (auto r = context.commandBuffer().copyBuffer(*srcSlice, *dstSlice); !r) { return r; }
+        return context.commandBuffer().copyBuffer(*tokSrc, *tokDst);
+    }
+
+private:
+    std::unique_ptr<render::Buffer> staging_;
+};
+
+class ViewerSubsliceBufReadbackPass final : public render::UnsafePass {
+public:
+    static constexpr uint64_t kBufferBytes = 65536ull;
+
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+    render::QueueType queueType() const override { return render::QueueType::Graphics; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferInput("buf", "Completed slice-aliased buffer").buffer(kBufferBytes).transferRead();
+        reflection.addBufferInput("done", "Tail completion token").transferRead();
+        reflection.addBufferOutput("readback", "Full buffer readback").buffer(kBufferBytes).transferWrite().hostReadback();
+        return reflection;
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::BufferHandle src = context.inputBuffer("buf");
+        const render::BufferHandle dst = context.outputBuffer("readback");
+        if (!src.valid() || !src.buffer() || !dst.valid() || !dst.buffer()) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        auto srcSlice = src.buffer()->slice({0, kBufferBytes});
+        auto dstSlice = dst.buffer()->slice({0, kBufferBytes});
+        if (!srcSlice || !dstSlice) { return render::makeError(render::Error::InvalidArgument); }
+        return context.commandBuffer().copyBuffer(*srcSlice, *dstSlice);
+    }
+};
+
+class RenderGraphViewerSubresourceAliasingTest final : public RHITest {
+public:
+    RenderGraphViewerSubresourceAliasingTest()
+    {
+        type = RHITestType::Rendering;
+        name = "render_graph_execution_viewer_subresource_aliasing";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        static const bool r1 = registerRenderGraphPassType("ViewerSubresourceTexInitPass",
+            "Viewer subresource texture mip 0 init", [] { return std::make_unique<ViewerSubresourceTexInitPass>(); });
+        static const bool r2 = registerRenderGraphPassType("ViewerSubresourceTexMip1Pass",
+            "Viewer subresource texture mip 1 init", [] { return std::make_unique<ViewerSubresourceTexMip1Pass>(); });
+        static const bool r3 = registerRenderGraphPassType("ViewerSubresourceTexReadbackPass",
+            "Viewer subresource texture readback", [] { return std::make_unique<ViewerSubresourceTexReadbackPass>(); });
+        static const bool r4 = registerRenderGraphPassType("ViewerSubsliceBufInitPass",
+            "Viewer subslice buffer first half init", [] { return std::make_unique<ViewerSubsliceBufInitPass>(); });
+        static const bool r5 = registerRenderGraphPassType("ViewerSubsliceBufTailPass",
+            "Viewer subslice buffer second half init", [] { return std::make_unique<ViewerSubsliceBufTailPass>(); });
+        static const bool r6 = registerRenderGraphPassType("ViewerSubsliceBufReadbackPass",
+            "Viewer subslice buffer readback", [] { return std::make_unique<ViewerSubsliceBufReadbackPass>(); });
+        (void)r1; (void)r2; (void)r3; (void)r4; (void)r5; (void)r6;
+
+        struct ValidationTracker {
+            std::atomic_uint localCount{0};
+            std::atomic_uint* harness = nullptr;
+        } validation{.harness = context.validationMessageCount};
+
+        DeviceDesc desc{
+            .applicationName = "Viewer subresource aliasing memory summary",
+            .enableValidation = context.enableValidation,
+            .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true,
+            .validationSink = {
+                .callback = [](void* data, const ValidationMessage& message) noexcept {
+                    auto* tracker = static_cast<ValidationTracker*>(data);
+                    if (!tracker || !message.messageIdName) { return; }
+                    if (std::strstr(message.messageIdName, "VUID-") != nullptr ||
+                        std::strstr(message.messageIdName, "SYNC-") != nullptr) {
+                        ++tracker->localCount;
+                        if (tracker->harness) { ++*tracker->harness; }
+                    }
+                },
+                .context = &validation,
+            },
+            .enableAsyncCompute = true,
+        };
+        vulkan::deviceExtensions(desc).preferUnifiedImageLayouts = false;
+        std::unique_ptr<Device> device;
+        auto created = createDevice(desc).transform([&](auto d) { device = std::move(d); });
+        if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("bindless device unavailable"); }
+        if (!created) { return RHITestResult::fail("createDevice failed"); }
+
+        RenderGraph graph;
+        graph.setName("Execution viewer / subresource aliasing");
+        graph.addNode("ViewerSubresourceTexInitPass", "WriteTexA0", {{"r0", 64u}, {"g0", 128u}, {"r1", 192u}, {"g1", 64u}});
+        graph.addNode("ViewerSubresourceTexMip1Pass", "WriteTexA1", {{"r2", 128u}, {"g2", 192u}, {"r3", 255u}, {"g3", 128u}});
+        graph.addNode("ViewerSubresourceTexReadbackPass", "ReadTexA");
+        graph.addNode("ViewerSubresourceTexInitPass", "WriteTexB0", {{"r0", 255u}, {"g0", 64u}, {"r1", 64u}, {"g1", 255u}});
+        graph.addNode("ViewerSubresourceTexMip1Pass", "WriteTexB1", {{"r2", 192u}, {"g2", 128u}, {"r3", 128u}, {"g3", 255u}});
+        graph.addNode("ViewerSubresourceTexReadbackPass", "ReadTexB");
+
+        graph.addEdge("WriteTexA0.tex", "WriteTexA1.tex");
+        graph.addEdge("WriteTexA0.tex", "ReadTexA.tex");
+        graph.addEdge("WriteTexA1.done", "ReadTexA.done");
+        graph.addEdge("ReadTexA.readback", "WriteTexB0.after");
+        graph.addEdge("WriteTexB0.tex", "WriteTexB1.tex");
+        graph.addEdge("WriteTexB0.tex", "ReadTexB.tex");
+        graph.addEdge("WriteTexB1.done", "ReadTexB.done");
+
+        graph.addNode("ViewerSubsliceBufInitPass", "WriteBufA0", {{"word", 0xAA112233u}});
+        graph.addNode("ViewerSubsliceBufTailPass", "WriteBufA1", {{"word", 0xAA445566u}});
+        graph.addNode("ViewerSubsliceBufReadbackPass", "ReadBufA");
+        graph.addNode("ViewerSubsliceBufInitPass", "WriteBufB0", {{"word", 0xBB112233u}});
+        graph.addNode("ViewerSubsliceBufTailPass", "WriteBufB1", {{"word", 0xBB445566u}});
+        graph.addNode("ViewerSubsliceBufReadbackPass", "ReadBufB");
+
+        graph.addEdge("WriteBufA0.buf", "WriteBufA1.buf");
+        graph.addEdge("WriteBufA0.buf", "ReadBufA.buf");
+        graph.addEdge("WriteBufA1.done", "ReadBufA.done");
+        graph.addEdge("ReadBufA.readback", "WriteBufB0.after");
+        graph.addEdge("WriteBufB0.buf", "WriteBufB1.buf");
+        graph.addEdge("WriteBufB0.buf", "ReadBufB.buf");
+        graph.addEdge("WriteBufB1.done", "ReadBufB.done");
+
+        graph.markOutput("ReadTexA.readback");
+        graph.markOutput("ReadTexB.readback");
+        graph.markOutput("ReadBufA.readback");
+        graph.markOutput("ReadBufB.readback");
+
+        RenderGraphExecutor executor;
+        executor.setExecutionCaptureEnabled(true);
+        RenderGraphCompileOptions compileOptions{
+            .enableTextureAliasing = true,
+            .enableBufferAliasing = true,
+        };
+        std::string log;
+        if (!executor.compile(*device, graph, 64, 64, compileOptions, log)) {
+            return RHITestResult::fail("subresource aliasing compile failed: " + log);
+        }
+
+        Queue* graphics = device->getQueue(QueueType::Graphics);
+        Queue* compute = device->getQueue(QueueType::Compute);
+        Queue* copy = device->getQueue(QueueType::Copy);
+        if (!executor.execute({.graphicsQueue = graphics, .computeQueue = compute, .copyQueue = copy}) ||
+            !executor.waitForSubmittedWork(5'000'000'000ull)) {
+            return RHITestResult::fail("subresource aliasing execution failed");
+        }
+
+        const auto packRgba8 = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) -> uint32_t {
+            return (r & 0xFFu) | ((g & 0xFFu) << 8) | ((b & 0xFFu) << 16) | ((a & 0xFFu) << 24);
+        };
+        std::string mismatchDetail;
+        const auto verifyTexReadback = [&](std::string_view name, std::array<uint32_t, 4> expected) -> bool {
+            auto* res = executor.outputResource(name);
+            if (!res || !res->buffer) {
+                mismatchDetail = std::string(name) + ": missing readback buffer";
+                return false;
+            }
+            res->buffer->invalidate();
+            const void* mapped = res->buffer->map();
+            if (!mapped) {
+                mismatchDetail = std::string(name) + ": failed to map readback buffer";
+                return false;
+            }
+            const auto* bytes = static_cast<const uint8_t*>(mapped);
+            const std::array<uint64_t, 4> offsets{
+                0ull,
+                ViewerSubresourceTexReadbackPass::kMip0LayerBytes,
+                ViewerSubresourceTexReadbackPass::kMip0LayerBytes * 2ull,
+                ViewerSubresourceTexReadbackPass::kMip0LayerBytes * 2ull + ViewerSubresourceTexReadbackPass::kMip1LayerBytes,
+            };
+            const std::array<uint64_t, 4> sizes{
+                ViewerSubresourceTexReadbackPass::kMip0LayerBytes,
+                ViewerSubresourceTexReadbackPass::kMip0LayerBytes,
+                ViewerSubresourceTexReadbackPass::kMip1LayerBytes,
+                ViewerSubresourceTexReadbackPass::kMip1LayerBytes,
+            };
+            bool ok = true;
+            for (size_t part = 0; part < 4 && ok; ++part) {
+                const auto* pixels = reinterpret_cast<const uint32_t*>(bytes + offsets[part]);
+                const size_t count = static_cast<size_t>(sizes[part] / sizeof(uint32_t));
+                for (size_t i = 0; i < count; ++i) {
+                    if (pixels[i] != expected[part]) {
+                        char buf[192]{};
+                        std::snprintf(buf, sizeof(buf), "%.*s part=%zu pixel=%zu actual=0x%08X expected=0x%08X",
+                            int(name.size()), name.data(), part, i, pixels[i], expected[part]);
+                        mismatchDetail = buf;
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            res->buffer->unmap();
+            return ok;
+        };
+        if (!verifyTexReadback("ReadTexA.readback", {
+                packRgba8(64u, 128u, 32u, 255u), packRgba8(192u, 64u, 96u, 255u),
+                packRgba8(128u, 192u, 160u, 255u), packRgba8(255u, 128u, 224u, 255u)}) ||
+            !verifyTexReadback("ReadTexB.readback", {
+                packRgba8(255u, 64u, 32u, 255u), packRgba8(64u, 255u, 96u, 255u),
+                packRgba8(192u, 128u, 160u, 255u), packRgba8(128u, 255u, 224u, 255u)})) {
+            return RHITestResult::fail("Subresource-aliased texture readback pixel mismatch: " + mismatchDetail);
+        }
+
+        const auto verifyBufReadback = [&](std::string_view name, uint32_t loWord, uint32_t hiWord) -> bool {
+            auto* res = executor.outputResource(name);
+            if (!res || !res->buffer) {
+                mismatchDetail = std::string(name) + ": missing readback buffer";
+                return false;
+            }
+            res->buffer->invalidate();
+            const void* mapped = res->buffer->map();
+            if (!mapped) {
+                mismatchDetail = std::string(name) + ": failed to map readback buffer";
+                return false;
+            }
+            const auto* words = static_cast<const uint32_t*>(mapped);
+            const size_t halfWords = static_cast<size_t>(ViewerSubsliceBufInitPass::kHalfBytes / sizeof(uint32_t));
+            bool ok = true;
+            for (size_t i = 0; i < halfWords; ++i) {
+                if (words[i] != loWord) {
+                    char buf[192]{};
+                    std::snprintf(buf, sizeof(buf), "%.*s half=0 word=%zu actual=0x%08X expected=0x%08X",
+                        int(name.size()), name.data(), i, words[i], loWord);
+                    mismatchDetail = buf;
+                    ok = false;
+                    break;
+                }
+                if (words[halfWords + i] != hiWord) {
+                    char buf[192]{};
+                    std::snprintf(buf, sizeof(buf), "%.*s half=1 word=%zu actual=0x%08X expected=0x%08X",
+                        int(name.size()), name.data(), i, words[halfWords + i], hiWord);
+                    mismatchDetail = buf;
+                    ok = false;
+                    break;
+                }
+            }
+            res->buffer->unmap();
+            return ok;
+        };
+        if (!verifyBufReadback("ReadBufA.readback", 0xAA112233u, 0xAA445566u) ||
+            !verifyBufReadback("ReadBufB.readback", 0xBB112233u, 0xBB445566u)) {
+            return RHITestResult::fail("Subslice-aliased buffer readback word mismatch: " + mismatchDetail);
+        }
+
+        const auto snap = executor.executionSnapshot();
+        if (!snap || !snap->success) {
+            return RHITestResult::fail("Missing or unsuccessful execution snapshot");
+        }
+
+        // Verify texture memory summary totals & slot breakdown against ground-truth RHI allocation size.
+        const auto& tm = snap->textureMemory;
+        auto independentTex = device->textureAllocationSize(TextureDesc{
+            .type = TextureType::Texture2D,
+            .usage = TextureUsageBits::TransferSource | TextureUsageBits::TransferDestination,
+            .format = Format::RGBA8Unorm,
+            .width = 64,
+            .height = 64,
+            .depth = 1,
+            .mipCount = 2,
+            .layerCount = 2,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
+        });
+        if (!independentTex) { return RHITestResult::fail("textureAllocationSize query failed"); }
+        if (!tm.aliasingEnabled || !tm.complete || tm.textureCount != 2 || tm.transientTextureCount != 2 ||
+            tm.eligibleTextureCount != 2 || tm.aliasedTextureCount != 2 || tm.aliasSlotCount != 1 ||
+            tm.backingAllocationCount != 1 || tm.unknownTextureCount != 0 || tm.slots.size() != 1) {
+            return RHITestResult::fail("Unexpected textureMemory summary counts with subresource aliasing");
+        }
+        const auto& texSlot = tm.slots[0];
+        if (!texSlot.complete || texSlot.backingAllocationId == 0 ||
+            texSlot.resources.size() != 2 ||
+            texSlot.resources[0] != "WriteTexA0.tex" || texSlot.resources[1] != "WriteTexB0.tex" ||
+            texSlot.logicalBytes != 2ull * *independentTex ||
+            texSlot.backingBytes != tm.backingBytes ||
+            texSlot.savedBytes == 0 ||
+            texSlot.savedBytes != texSlot.logicalBytes - texSlot.backingBytes ||
+            tm.logicalBytes != texSlot.logicalBytes ||
+            tm.savedBytes != texSlot.savedBytes ||
+            tm.overheadBytes != 0) {
+            return RHITestResult::fail("Texture alias slot breakdown failed reconciliation");
+        }
+
+        // Verify both aliased textures in snapshot->resources share the exact backingAllocationId.
+        uint64_t texABacking = 0;
+        uint64_t texBBacking = 0;
+        uint64_t bufABacking = 0;
+        uint64_t bufBBacking = 0;
+        for (const auto& res : snap->resources) {
+            if (res.name == "WriteTexA0.tex") { texABacking = res.memory.backingAllocationId; }
+            if (res.name == "WriteTexB0.tex") { texBBacking = res.memory.backingAllocationId; }
+            if (res.name == "WriteBufA0.buf") { bufABacking = res.memory.backingAllocationId; }
+            if (res.name == "WriteBufB0.buf") { bufBBacking = res.memory.backingAllocationId; }
+        }
+        if (texABacking == 0 || texABacking != texBBacking || texABacking != texSlot.backingAllocationId) {
+            return RHITestResult::fail("Aliased multi-mip/layer textures do not share backingAllocationId in snapshot");
+        }
+
+        // Verify buffer memory summary totals & slot breakdown.
+        const auto& bm = snap->bufferMemory;
+        auto independentBuf = device->bufferAllocationSize(BufferDesc{
+            .size = ViewerSubsliceBufInitPass::kBufferBytes,
+            .usage = BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
+        });
+        if (!independentBuf) { return RHITestResult::fail("bufferAllocationSize query failed"); }
+        if (!bm.aliasingEnabled || !bm.complete || bm.transientBufferCount != 2 ||
+            bm.eligibleBufferCount != 2 || bm.aliasedBufferCount != 2 || bm.aliasSlotCount != 1 ||
+            bm.unknownBufferCount != 0 || bm.slots.size() != 1) {
+            return RHITestResult::fail("Unexpected bufferMemory summary counts with subslice aliasing");
+        }
+        const auto& bufSlot = bm.slots[0];
+        if (!bufSlot.complete || bufSlot.backingAllocationId == 0 ||
+            bufSlot.resources.size() != 2 ||
+            bufSlot.resources[0] != "WriteBufA0.buf" || bufSlot.resources[1] != "WriteBufB0.buf" ||
+            bufSlot.logicalBytes != 2ull * *independentBuf ||
+            bufSlot.savedBytes == 0 ||
+            bufSlot.savedBytes != bufSlot.logicalBytes - bufSlot.backingBytes ||
+            bm.savedBytes != bufSlot.savedBytes ||
+            bm.logicalBytes < bm.backingBytes ||
+            bm.logicalBytes - bm.backingBytes != bm.savedBytes) {
+            return RHITestResult::fail("Buffer alias slot breakdown failed reconciliation");
+        }
+        if (bufABacking == 0 || bufABacking != bufBBacking || bufABacking != bufSlot.backingAllocationId) {
+            return RHITestResult::fail("Aliased subslice buffers do not share backingAllocationId in snapshot");
+        }
+        if (snap->graphManagedVramBytes != tm.backingBytes + bm.backingBytes) {
+            return RHITestResult::fail("graphManagedVramBytes does not equal texture + buffer backing totals");
+        }
+
+        // Render Memory / Resources / Queues viewer tabs offscreen to verify UI summary rendering.
+        editor::RenderGraphExecutionViewer viewer;
+        viewer.update(snap);
+        std::filesystem::create_directories(context.outputDirectory);
+        ViewerUIContext ui(true);
+        using Tab = editor::RenderGraphExecutionViewer::Tab;
+        for (const auto& [tab, tag] : std::array{
+                std::pair{Tab::Memory, "subresource_aliasing_memory"},
+                std::pair{Tab::Resources, "subresource_aliasing_resources"}}) {
+            const auto err = ui.save(viewer, tab, context.outputDirectory / (std::string("render_graph_viewer_") + tag + ".png"));
+            if (!err.empty()) { return RHITestResult::fail(std::string(tag) + ": " + err); }
+        }
+
+        if (!device->waitIdle()) { return RHITestResult::fail("device->waitIdle failed"); }
+        if (validation.localCount.load() != 0) {
+            return RHITestResult::fail("Validation emitted " + std::to_string(validation.localCount.load()) + " VUIDs/SYNC messages");
+        }
+        return RHITestResult::pass("Subresource texture and subslice buffer aliasing readbacks, memory summary totals, slot breakdowns, and viewer rendering verified");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(RenderGraphViewerSubresourceAliasingTest);
 
 } // namespace
 } // namespace metallic::tests

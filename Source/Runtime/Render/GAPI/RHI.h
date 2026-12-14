@@ -596,6 +596,7 @@ class Queue {
         friend class Device;
         friend class Swapchain;
         friend class CommandPool;
+        friend class CommandBuffer;
         friend struct detail::DeviceImpl;
         friend struct detail::VulkanNativeAccess;
     )
@@ -606,6 +607,8 @@ class Queue {
     Result<> waitIdle();
     QueueType type() const;
     bool sameQueue(const Queue& other) const;
+    bool sameQueueFamily(const Queue& other) const;
+    uint32_t queueFamilyIdentity() const;
     uint32_t timestampValidBits() const;
     // Optional and non-blocking: Unsupported leaves ordinary timestamp timing usable.
     [[nodiscard]] Result<GPUClockCalibration> calibrateTimestamps() const;
@@ -966,6 +969,35 @@ private:
 class SubmissionTransaction;
 class CommandSubmissionContext;
 
+// Exclusive queue-family ownership transfer barriers. Source and destination
+// queues must belong to distinct queue families on the same device, and the
+// resource must have exclusive queue sharing mode.
+// Release barriers record on sourceQueue with an empty after scope; acquire
+// barriers record on destinationQueue with an empty before scope.
+struct TextureQueueOwnershipBarrierDesc {
+    Texture* texture = nullptr;
+    TextureLayout oldLayout = TextureLayout::Undefined;
+    TextureLayout newLayout = TextureLayout::Undefined;
+    Queue* sourceQueue = nullptr;
+    Queue* destinationQueue = nullptr;
+    SyncScope before;
+    SyncScope after;
+    TextureSubresourceRange range;
+};
+
+struct BufferQueueOwnershipBarrierDesc {
+    BufferSlice buffer;
+    Queue* sourceQueue = nullptr;
+    Queue* destinationQueue = nullptr;
+    SyncScope before;
+    SyncScope after;
+};
+
+struct QueueOwnershipBarrierDesc {
+    std::span<const TextureQueueOwnershipBarrierDesc> textures;
+    std::span<const BufferQueueOwnershipBarrierDesc> buffers;
+};
+
 
 class CommandBuffer {
     METALLIC_RHI_HANDLE(CommandBuffer, unique_ptr,
@@ -1013,6 +1045,8 @@ class CommandBuffer {
         RayTracingAccelerationStructure& accelerationStructure);
     // One dependency boundary; compatible resource barriers are coalesced.
     [[nodiscard]] Result<> synchronize(const BarrierDesc& desc);
+    // Exclusive queue-family ownership release or acquire boundary; never coalesced.
+    [[nodiscard]] Result<> synchronizeQueueOwnership(const QueueOwnershipBarrierDesc& desc);
     SynchronizationStats synchronizationStats() const;
     void hostWriteBarrier();
     [[nodiscard]] Result<> copyBuffer(const BufferSlice& source, const BufferSlice& destination);

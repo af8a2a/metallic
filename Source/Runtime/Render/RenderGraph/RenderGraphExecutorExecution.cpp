@@ -1043,7 +1043,7 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
         if (found == nativeQueues.end()) { nativeQueues.push_back(queue); }
         providerQueues.push_back(identity);
     }
-    result = impl_->buildAccessPlan(accessQueues, &providerPlan, providerQueues);
+    result = impl_->buildAccessPlan(accessQueues, &providerPlan, providerQueues, nativeQueues);
     if (!result) { return abort(result); }
 
     // Evaluate explicit opt-in proof for per-resource cross-frame scheduling.
@@ -1132,7 +1132,19 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
                 }
                 const QueueAccessBits resAccess = Impl::resourceQueueAccessBits(res);
                 const bool exclusiveOwnership = Impl::isExclusiveQueueOwnership(res);
-                const bool crossesUnsharedQueue = exclusiveOwnership && unitQueue != nullptr &&
+                const bool hasPlannedOwnershipTransfer =
+                    std::any_of(unitPlan.barriers.begin(), unitPlan.barriers.end(),
+                        [&](const GraphAccessBarrier& barrier) {
+                            return barrier.resource == use.resource &&
+                                barrier.queueOwnership == GraphAccessQueueOwnershipOp::Acquire;
+                        }) ||
+                    std::any_of(unitPlan.postBarriers.begin(), unitPlan.postBarriers.end(),
+                        [&](const GraphAccessBarrier& barrier) {
+                            return barrier.resource == use.resource &&
+                                barrier.queueOwnership == GraphAccessQueueOwnershipOp::Release;
+                        });
+                const bool crossesUnsharedQueue = exclusiveOwnership && !hasPlannedOwnershipTransfer &&
+                    unitQueue != nullptr &&
                     (resAccess == QueueAccessBits::None ||
                         (!hasFlag(resAccess, Impl::queueAccessBitForQueue(unitQueue->type())) &&
                             (desc.graphicsQueue == nullptr || !unitQueue->sameQueue(*desc.graphicsQueue))));
@@ -1335,6 +1347,8 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
             }
             return abort(result);
         }
+        result = impl_->applyProviderProducerPostBarriers(*segments[segIndex].commandBuffer, prodIndex);
+        if (!result) { return abort(result); }
         result = segments[segIndex].commandBuffer->end();
         if (!result) { return abort(result); }
     }
