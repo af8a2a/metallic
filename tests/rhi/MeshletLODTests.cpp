@@ -342,5 +342,147 @@ TEST(RHICPU, meshlet_lod_ray_distance_and_hysteresis)
     EXPECT_TRUE(result.passed) << result.message;
 }
 
+RHITestResult runMeshletLodMetricConservatismAndBvhMonotonicity()
+{
+    const auto close = [](float actual, float expected, float rel = 1e-4f) {
+        return std::isfinite(actual) && std::abs(actual - expected) <= std::max(1e-5f, std::abs(expected) * rel);
+    };
+
+    GPUSceneGPUInstanceRecord instance;
+    instance.worldMatrix = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    instance.identity[3] = GPUSceneGPUInstanceVisible;
+    MeshletLODView view;
+    view.eye = {0, 0, 0, 0.05f};
+    view.forward = {0, 0, -1, 0};
+    view.projection = {1080.f, 0.577350269f, 10.f, 1.5f};
+    const float focal = view.projection[0] / (2.f * view.projection[1]);
+
+    // Axis 1: Off-axis flat-plane perspective stretch strictly increases raster
+    // error with screen angle while RT error stays rotation-invariant.
+    float previousRaster = 0.f;
+    float baselineRay = 0.f;
+    for (float degrees : {0.f, 20.f, 38.f, 45.f}) {
+        const float radians = degrees * 3.14159265358979323846f / 180.f;
+        const float distance = 20.f;
+        const float rho = distance * std::sin(radians);
+        const float z = distance * std::cos(radians);
+        MeshletLODGroupRecord group{.sphere = {rho, 0.f, -z, 1.f}, .error = 0.05f};
+        const float raster = meshletLodPixelError(group, instance, view);
+        const float ray = meshletLodRayPixelError(group, instance, view);
+        const float centerFlatPlane = group.error * focal * distance / (z * z);
+        if (!std::isfinite(raster) || !(raster >= centerFlatPlane) || !(raster >= ray)) {
+            return RHITestResult::fail("Raster error failed flat-plane perspective conservatism");
+        }
+        if (degrees == 0.f) {
+            baselineRay = ray;
+        } else {
+            if (!(raster > previousRaster) || !close(ray, baselineRay)) {
+                return RHITestResult::fail("Off-axis screen angle broke raster monotonicity or RT rotation invariance");
+            }
+        }
+        previousRaster = raster;
+    }
+
+    // Axis 2: Near-plane boundary forces FLT_MAX when error-expanded sphere touches near.
+    const MeshletLODGroupRecord nearTouching{.sphere = {0.f, 0.f, -1.09f, 1.f}, .error = 0.05f};
+    const MeshletLODGroupRecord nearClear{.sphere = {0.f, 0.f, -1.15f, 1.f}, .error = 0.05f};
+    if (meshletLodPixelError(nearTouching, instance, view) != FLT_MAX ||
+        meshletLodRayPixelError(nearTouching, instance, view) != FLT_MAX ||
+        !std::isfinite(meshletLodPixelError(nearClear, instance, view)) ||
+        !std::isfinite(meshletLodRayPixelError(nearClear, instance, view))) {
+        return RHITestResult::fail("Near-plane boundary did not enforce FLT_MAX exactly at minZ <= near");
+    }
+
+    // Axis 3: Rotated parent non-uniform scale diag(4, 1, 1) * Rz(45) introduces
+    // off-diagonal Gram terms; Gershgorin stays exact (4.0) while max-col drops to sqrt(8.5).
+    const float invSqrt2 = 0.7071067811865475244f;
+    GPUSceneGPUInstanceRecord axisNonUniform = instance;
+    axisNonUniform.worldMatrix = {4, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    GPUSceneGPUInstanceRecord rotatedNonUniform = instance;
+    rotatedNonUniform.worldMatrix = {
+        4.f * invSqrt2, invSqrt2, 0.f, 0.f,
+        -4.f * invSqrt2, invSqrt2, 0.f, 0.f,
+        0.f, 0.f, 1.f, 0.f,
+        0.f, 0.f, 0.f, 1.f
+    };
+    MeshletLODView scaleView = view;
+    scaleView.eye = {0.f, 0.f, 30.f, 0.05f};
+    const MeshletLODGroupRecord originGroup{.sphere = {0.f, 0.f, 0.f, 1.f}, .error = 0.05f};
+    const float axisRay = meshletLodRayPixelError(originGroup, axisNonUniform, scaleView);
+    const float rotRay = meshletLodRayPixelError(originGroup, rotatedNonUniform, scaleView);
+    const float nonConservativeMaxCol = std::sqrt(8.5f);
+    const float nonConservativeRef = originGroup.error * nonConservativeMaxCol * focal / (30.f - nonConservativeMaxCol);
+    if (!close(axisRay, rotRay) || !(rotRay > nonConservativeRef)) {
+        return RHITestResult::fail("Rotated parent non-uniform scale lost exact singular-value conservatism");
+    }
+
+    // Axis 4: 3D shear (columns (1,0,0), (1,1,0), (1,1,1)) has sigma_max ~= 2.24698,
+    // Gershgorin scale = sqrt(6) ~= 2.44949 <= 3^(1/4) * sigma_max.
+    GPUSceneGPUInstanceRecord shear3d = instance;
+    shear3d.worldMatrix = {1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1};
+    const float gershgorinShear = std::sqrt(6.f);
+    const float exactSigmaShear = 2.2469796f;
+    const float expectedShearRay = originGroup.error * gershgorinShear * focal /
+        (30.f - (originGroup.sphere[3] + originGroup.error) * gershgorinShear);
+    const float actualShearRay = meshletLodRayPixelError(originGroup, shear3d, scaleView);
+    if (!close(actualShearRay, expectedShearRay) ||
+        !(gershgorinShear >= exactSigmaShear) ||
+        !(gershgorinShear <= std::pow(3.f, 0.25f) * exactSigmaShear)) {
+        return RHITestResult::fail("3D shear scale diverged from the [1, 3^(1/4)] Gershgorin bound");
+    }
+
+    // BVH sphere-containment monotonicity across off-axis, non-uniform scale, and shear.
+    const MeshletLODGroupRecord inner{.sphere = {6.f, 2.f, -18.f, 0.7f}, .error = 0.04f};
+    const float centerDelta = std::hypot(6.f - 5.f, 2.f - 1.5f, -18.f - (-18.5f));
+    const MeshletLODGroupRecord outer{.sphere = {5.f, 1.5f, -18.5f, centerDelta + 0.7f + 0.25f}, .error = 0.05f};
+    for (const auto& candidate : {instance, rotatedNonUniform, shear3d}) {
+        const float innerRaster = meshletLodPixelError(inner, candidate, view);
+        const float outerRaster = meshletLodPixelError(outer, candidate, view);
+        const float innerRay = meshletLodRayPixelError(inner, candidate, view);
+        const float outerRay = meshletLodRayPixelError(outer, candidate, view);
+        if (!(outerRaster >= innerRaster) || !(outerRay >= innerRay)) {
+            return RHITestResult::fail("Containing outer sphere did not conservatively bound inner sphere error");
+        }
+    }
+
+    // Verify BVH pruning matches exhaustive stream selection under edge, scale, and shear transforms.
+    auto fixture = makeLodFixture();
+    std::string reason;
+    if (!buildMeshletLodMetadata(fixture.primitive, fixture.groups, reason)) {
+        return RHITestResult::fail(reason);
+    }
+    std::vector<MeshletLODGroupRange> ranges;
+    std::vector<uint32_t> refined;
+    for (const auto& group : fixture.primitive.meshletLodGroups) {
+        ranges.push_back({group.clusterOffset, group.clusterCount});
+    }
+    for (const auto& cluster : fixture.clusters) { refined.push_back(cluster.lod[2]); }
+    std::vector<MeshletLODBVHNode> bvh;
+    if (!buildMeshletLodBvh(fixture.groups, bvh, reason)) { return RHITestResult::fail(reason); }
+    const std::vector<uint8_t> drawable(fixture.groups.size(), 1);
+    MeshletLODView bvhView = view;
+    bvhView.eye = {-12.f, 4.f, 45.f, 0.05f};
+    bvhView.forward = {0.35f, -0.1f, -0.9313968f, 0.f};
+    for (const auto& candidate : {instance, rotatedNonUniform, shear3d}) {
+        const auto exhaustive = selectStreamMeshletLodReference(
+            fixture.groups, ranges, refined, drawable, candidate, bvhView);
+        const auto accelerated = selectStreamMeshletLodReference(
+            fixture.groups, ranges, refined, drawable, candidate, bvhView, UINT32_MAX, UINT32_MAX, {}, bvh);
+        if (!exhaustive.valid || !accelerated.valid ||
+            exhaustive.selectedClusters != accelerated.selectedClusters ||
+            exhaustive.activeGroups != accelerated.activeGroups) {
+            return RHITestResult::fail("BVH pruning diverged from exhaustive cut under off-axis/non-uniform/shear transform");
+        }
+    }
+
+    return RHITestResult::pass("Screen-edge stretch, rotated non-uniform scale, 3D shear [1, 3^(1/4)] bound, and BVH monotonicity verified");
+}
+
+TEST(RHICPU, meshlet_lod_metric_conservatism_and_bvh_monotonicity)
+{
+    const RHITestResult result = runMeshletLodMetricConservatismAndBvhMonotonicity();
+    EXPECT_TRUE(result.passed) << result.message;
+}
+
 } // namespace
 } // namespace metallic::tests
