@@ -33,7 +33,8 @@ namespace native_warmup_detail {
 // must declare its actual pipeline ABI; it never inherits a guessed 12-byte root.
 inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
 {
-    if (isPathTraceShaderRequest(request) || isPrimarySplitShaderRequest(request) || isDeferredShaderRequest(request)) {
+    if (isPathTraceShaderRequest(request) || isPrimarySplitShaderRequest(request) ||
+        isRayMaterialQueueShaderRequest(request) || isDeferredShaderRequest(request)) {
         const auto policy = parsePathTraceShaderPolicy(request);
         // Deferred shares the inline/trusted Scene packet transport contracts and
         // does not enable the path tracer's texture-feedback reconvergence policy.

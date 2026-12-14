@@ -101,8 +101,7 @@ int compilePriority(const metallic::tools::ShaderWarmupRequest& request)
     // Start expensive programs while every worker is available. Catalog order
     // remains stable for listing and request identification.
     if (request.module.starts_with("Features/PathTracing/") &&
-        request.module != "Features/PathTracing/SceneSharcMaintenance" &&
-        request.module != "Features/PathTracing/RayMaterialQueue") {
+        request.module != "Features/PathTracing/SceneSharcMaintenance") {
         return request.module.find("OpenPBR") != std::string::npos ? 4 : 3;
     }
     if (request.module == "Features/VisibilityBuffer/VisibilityBufferDeferred") { return 2; }

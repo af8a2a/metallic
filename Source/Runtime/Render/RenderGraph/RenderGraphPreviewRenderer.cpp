@@ -4,10 +4,13 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanStreamline.h"
+#include "Runtime/Render/Material/RayMaterialQueue.h"
 #include "Runtime/Render/Profiling/CPUPhaseTrace.h"
 #include "Runtime/Render/RenderGraph/RenderGraphInternal.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/SceneLighting.h"
+
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <bit>
@@ -481,6 +484,27 @@ Result<> RenderGraphPreviewRenderer::render(
         return makeError(Error::Unsupported);
     }
 
+    const auto validateRayMaterialStatus = [&]() -> Result<> {
+        for (const auto& node : graph.nodes()) {
+            RenderGraphResource* statusRes = impl_->executor.outputResource(node.name + ".rayMaterialQueueStatus");
+            if (statusRes == nullptr || statusRes->type != RenderGraphResourceType::Buffer ||
+                statusRes->buffer == nullptr) {
+                continue;
+            }
+            RayMaterialQueueFrameStatus status{};
+            std::string diagnostic;
+            if (const Result<> valid = readAndValidateRayMaterialQueueStatus(*statusRes->buffer, status, diagnostic, true); !valid) {
+                spdlog::error("[RenderGraphPreviewRenderer] {}: {}", node.name, diagnostic);
+                impl_->lastLog = diagnostic;
+                impl_->pixels.clear();
+                impl_->rawReadback.clear();
+                impl_->rawFormat = Format::Unknown;
+                return valid;
+            }
+        }
+        return {};
+    };
+
     if (!readback) {
         ++impl_->historyFrameIndex;
         phase.next("preview.execute");
@@ -490,6 +514,7 @@ Result<> RenderGraphPreviewRenderer::render(
         phase.next("preview.waitAndCollect");
         if (result) { result = impl_->executor.waitForSubmittedWork(); }
         if (result) { result = impl_->finishOffscreenFrame(); }
+        if (result) { result = validateRayMaterialStatus(); }
         phase.next("preview.finish");
         impl_->pixels.clear();
         impl_->rawReadback.clear();
@@ -581,6 +606,8 @@ Result<> RenderGraphPreviewRenderer::render(
         return result;
     }
     result = impl_->finishOffscreenFrame();
+    if (!result) { return result; }
+    result = validateRayMaterialStatus();
     if (!result) { return result; }
 
     phase.next("preview.readbackConvert");

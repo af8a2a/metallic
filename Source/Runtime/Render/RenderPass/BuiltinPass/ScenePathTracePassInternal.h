@@ -19,6 +19,7 @@
 #include "Runtime/Render/GAPI/TextureFormat.h"
 #include "Runtime/Render/Material/MaterialExecutable.h"
 #include "Runtime/Render/Material/OpenPBRLutData.h"
+#include "Runtime/Render/Material/RayMaterialQueue.h"
 #include "Runtime/Render/MaterialBinning.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
 #include "Runtime/Render/RealtimeDecals.h"
@@ -525,7 +526,7 @@ public:
     }
     bool supportsFrameOverlap() const override
     {
-        return cacheMode_ == kScenePathTraceCacheModeOff;
+        return cacheMode_ == kScenePathTraceCacheModeOff && !compiledRayMaterialQueue_;
     }
     bool supportsExternalFrameOverlap() const override
     {
@@ -609,6 +610,47 @@ private:
     bool validateTrustedSceneParameters(const RenderGraphProperties& properties, std::string& log) const;
     bool validatePrimaryGuideSplit(const RenderGraphProperties& properties, std::string& log) const;
     bool validateWavefrontPathTrace(const RenderGraphProperties& properties, std::string& log) const;
+    bool validateRayMaterialQueue(const RenderGraphProperties& properties, std::string& log) const;
+    struct RayMaterialBufferSet
+    {
+        std::shared_ptr<Buffer> hits;
+        std::shared_ptr<Buffer> rawHits;
+        std::shared_ptr<Buffer> rays;
+        std::shared_ptr<Buffer> pathStates;
+        std::shared_ptr<Buffer> interiorStacks;
+        std::shared_ptr<Buffer> sampleAccum;
+        std::shared_ptr<Buffer> bins;
+        std::shared_ptr<Buffer> indices;
+        std::shared_ptr<Buffer> cursors;
+        std::shared_ptr<Buffer> status;
+        std::shared_ptr<Buffer> params;
+        std::shared_ptr<Buffer> materialPrograms;
+        uint64_t programTableGeneration = 0;
+        uint32_t materialCount = 0;
+        uint32_t programCount = 0;
+        uint32_t capacity = 0;
+
+        bool freeForReuse() const
+        {
+            return hits && hits.use_count() == 1 &&
+                rawHits && rawHits.use_count() == 1 &&
+                rays && rays.use_count() == 1 &&
+                pathStates && pathStates.use_count() == 1 &&
+                interiorStacks && interiorStacks.use_count() == 1 &&
+                sampleAccum && sampleAccum.use_count() == 1 &&
+                bins && bins.use_count() == 1 &&
+                indices && indices.use_count() == 1 &&
+                cursors && cursors.use_count() == 1 &&
+                status && status.use_count() == 1 &&
+                params && params.use_count() == 1 &&
+                materialPrograms && materialPrograms.use_count() == 1;
+        }
+    };
+    struct PendingRayMaterialStatus
+    {
+        Buffer* statusBuffer = nullptr;
+        GPUCompletionPoint completion;
+    };
     struct WavefrontBufferSet
     {
         std::array<std::shared_ptr<Buffer>, 2> rayQueues;
@@ -636,6 +678,9 @@ private:
     std::vector<WavefrontBufferSet> wavefrontBufferPool_;
     std::unique_ptr<Buffer> wavefrontHeaderInit_;
     uint32_t wavefrontHeaderInitStackCapacity_ = 0;
+    RayMaterialQueue rayMaterialQueue_;
+    std::vector<RayMaterialBufferSet> rayMaterialBufferPool_;
+    PendingRayMaterialStatus pendingRayMaterialStatus_;
     ComputeKernel shadowedAerialKernel_, shadowedSkyKernel_, skyDispatchKernel_, aerialCacheKernel_;
     std::vector<std::shared_ptr<scene_path_trace_detail::CameraAtmosphereView>> cameraAtmosphereViews_;
     std::shared_ptr<uint64_t> aerialCacheInitializedAllocation_;
@@ -695,6 +740,23 @@ private:
         std::vector<std::vector<RenderGraphStageUse>>& stageUsesStorage,
         std::array<std::vector<ComputeDispatchBinding>, 2>& wfPrimaryBindings,
         std::array<std::vector<ComputeDispatchBinding>, 2>& wfShadeBindings,
+        CPUProfileRecorder* profiler);
+    Result<RayMaterialBufferSet*> acquireRayMaterialBuffers(CommandBuffer& commands, uint32_t width, uint32_t height,
+        uint32_t capacity, const MaterialBindingGeneration& binding);
+    static void appendRayMaterialBindings(std::vector<ComputeDispatchBinding>& dst,
+        const RayMaterialBufferSet& rm, Buffer* frameStatusBuffer);
+    Result<> appendRayMaterialStages(
+        RenderGraphExecutionContext& context,
+        const ScenePathTracePush& push,
+        const std::vector<ComputeDispatchBinding>& baseBindings,
+        const RayMaterialBufferSet& rm,
+        Buffer* frameStatusBuffer,
+        uint32_t hitCount,
+        uint64_t generation,
+        StageResources& resources,
+        std::vector<RenderGraphStage>& stages,
+        std::vector<std::vector<RenderGraphStageUse>>& stageUsesStorage,
+        std::vector<ComputeDispatchBinding>& rmBindings,
         CPUProfileRecorder* profiler);
     static bool validTexture(TextureHandle texture)
     {
@@ -880,6 +942,7 @@ private:
     bool compiledTextureFeedbackWaveRequested_ = false;
     bool compiledSplitPrimaryGuides_ = false;
     bool compiledWavefrontPathTrace_ = false;
+    bool compiledRayMaterialQueue_ = false;
     bool compiledRayPipeline_ = false;
     bool compiledVkGltf_ = false;
     bool compiledSimpleBSDF_ = false;
@@ -952,6 +1015,7 @@ private:
     ComputeKernel wavefrontIntersectProgram_;
     std::array<ComputeKernel, 2> wavefrontShadeOpaquePrograms_;
     std::array<ComputeKernel, 2> wavefrontShadeComplexPrograms_;
+    std::array<ComputeKernel, 4> rayMaterialPrograms_;
     RayTracingKernel rayProgram_;
     ComputeResourceEncoder rayEncoder_;
     ComputeKernel sharcClearProgram_;

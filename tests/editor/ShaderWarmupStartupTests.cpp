@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -492,6 +493,28 @@ TEST_F(ShaderWarmupStartupTest, IncompleteExplicitStridesAreRejectedBeforeCompil
     EXPECT_EQ(metallic::render::runShaderWarmup(3, arguments), 2);
     EXPECT_EQ(adapterQueries.load(), 0u);
     EXPECT_EQ(compileCalls.load(), 0u);
+}
+
+TEST_F(ShaderWarmupStartupTest, CompleteCatalogIncludesRayMaterialQueueWithoutFiltering)
+{
+    const auto requests = metallic::tools::shaderWarmupRequests();
+    for (const char* entry : {"rayMaterialResetMain", "rayMaterialCountMain",
+                              "rayMaterialPrefixMain", "rayMaterialScatterMain"}) {
+        const auto count = std::ranges::count_if(requests, [&](const auto& request) {
+            return request.module == "Features/PathTracing/RayMaterialQueue" && request.entry == entry;
+        });
+        EXPECT_EQ(count, 1) << entry;
+    }
+    char program[] = "MetallicShaderCompiler";
+    char filterFlag[] = "--filter";
+    char filterValue[] = "Features/PathTracing/RayMaterialQueue.";
+    char* arguments[] = {program, filterFlag, filterValue};
+    EXPECT_EQ(metallic::render::runShaderWarmup(3, arguments), 0);
+    EXPECT_EQ(compileCalls.load(), 4u);
+    const auto output = testing::internal::GetCapturedStdout();
+    testing::internal::CaptureStdout();
+    EXPECT_NE(output.find("Shader warmup: 4 requests"), std::string::npos);
+    EXPECT_NE(output.find("0 failures"), std::string::npos);
 }
 
 } // namespace

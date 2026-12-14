@@ -78,6 +78,26 @@ Result<> ScenePathTracePass::execute(RenderGraphExecutionContext& context)
         spdlog::error("ScenePathTracePass wavefrontPathTrace changed without recompiling the graph");
         return makeError(Error::InvalidArgument);
     }
+    if (!validateRayMaterialQueue(context.properties(), splitLog)) {
+        spdlog::error("{}", splitLog);
+        return makeError(Error::Unsupported);
+    }
+    if (boolProperty(context.properties(), "rayMaterialQueue", false) != compiledRayMaterialQueue_) {
+        spdlog::error("ScenePathTracePass rayMaterialQueue changed without recompiling the graph");
+        return makeError(Error::InvalidArgument);
+    }
+    if (compiledRayMaterialQueue_ && pendingRayMaterialStatus_.statusBuffer != nullptr &&
+        (!pendingRayMaterialStatus_.completion.valid() || pendingRayMaterialStatus_.completion.isComplete())) {
+        Buffer* prevStatusBuffer = pendingRayMaterialStatus_.statusBuffer;
+        pendingRayMaterialStatus_ = {};
+        RayMaterialQueueFrameStatus prevStatus{};
+        std::string statusLog;
+        const Result<> statusResult = readAndValidateRayMaterialQueueStatus(*prevStatusBuffer, prevStatus, statusLog, true);
+        if (!statusResult && prevStatus.validatedByHost == 0u) {
+            spdlog::error("[ScenePathTracePass] {}", statusLog);
+            return statusResult;
+        }
+    }
     if (!validateInlineComputeRoot(context.properties(), splitLog)) {
         spdlog::error("{}", splitLog);
         return makeError(Error::Unsupported);
@@ -171,7 +191,19 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         }
         diagnosticStream = *stream;
     }
-    if (!environment.valid()) { return {}; }
+    if (!environment.valid()) {
+        if (compiledRayMaterialQueue_) {
+            if (const auto statusOut = context.outputBuffer("rayMaterialQueueStatus"); statusOut.valid()) {
+                if (void* mapped = statusOut.buffer()->map()) {
+                    const RayMaterialQueueFrameStatus empty{};
+                    std::memcpy(mapped, &empty, sizeof(empty));
+                    statusOut.buffer()->flush({0, sizeof(empty)});
+                    statusOut.buffer()->unmap();
+                }
+            }
+        }
+        return {};
+    }
     if (!compiledPhysicalAtmosphere_ &&
         environment.source == environment::EnvironmentSource::PhysicalAtmosphere &&
         device_ != nullptr && graphicsQueue_ != nullptr) {
@@ -273,6 +305,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     uint32_t cacheMode = cacheMode_;
     ComputeKernel* renderProgram = &programs_[static_cast<size_t>(PathTracePermutation::Base)];
     bool wavefrontValid = false;
+    bool rayMaterialValid = false;
     if (compiledWavefrontPathTrace_) {
         const size_t wfSlot = cacheMode == kScenePathTraceCacheModeSharc ? 1u : 0u;
         if (cacheMode == kScenePathTraceCacheModeSharc &&
@@ -288,6 +321,11 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             wavefrontShadeOpaquePrograms_[activeSlot].valid() &&
             wavefrontShadeComplexPrograms_[activeSlot].valid();
         renderProgram = &wavefrontShadeOpaquePrograms_[activeSlot];
+    } else if (compiledRayMaterialQueue_) {
+        rayMaterialValid = rayMaterialQueue_.valid() &&
+            std::all_of(rayMaterialPrograms_.begin(), rayMaterialPrograms_.end(),
+                [](const ComputeKernel& program) { return program.valid(); });
+        renderProgram = &rayMaterialPrograms_[0];
     } else if (cacheMode == kScenePathTraceCacheModeSharc) {
         if (!programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)].valid() ||
             !programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)].valid() ||
@@ -304,7 +342,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     if (!color.valid() ||
         color.view() == nullptr ||
         renderProgram == nullptr ||
-        !(compiledWavefrontPathTrace_ ? wavefrontValid : (compiledRayPipeline_ ? rayProgram_.valid() : renderProgram->valid())) ||
+        !(compiledWavefrontPathTrace_ ? wavefrontValid :
+            (compiledRayMaterialQueue_ ? rayMaterialValid :
+                (compiledRayPipeline_ ? rayProgram_.valid() : renderProgram->valid()))) ||
         !sceneResources_.valid() ||
         materialTextureViews[0] == nullptr ||
         environmentTextureView == nullptr ||
@@ -997,6 +1037,52 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         if (!result) { return result; }
         result = context.executeStages(stages, resources.buffers, resources.textures);
         if (!result) { return result; }
+    } else if (compiledRayMaterialQueue_) {
+        const auto statusOut = context.outputBuffer("rayMaterialQueueStatus");
+        const auto binding = sceneResources_.materialBinding();
+        if (!statusOut.valid() || statusOut.buffer() == nullptr || !binding || !binding->generation()) {
+            return makeError(Error::InvalidArgument);
+        }
+        const uint64_t pixelCount = uint64_t(context.width()) * uint64_t(context.height());
+        if (pixelCount == 0u || pixelCount > 65535ull * 64ull) {
+            spdlog::error("[ScenePathTracePass] rayMaterialQueue extent {}x{} exceeds bounded hit count (4194240)",
+                context.width(), context.height());
+            return makeError(Error::Unsupported);
+        }
+        const uint32_t hitCount = static_cast<uint32_t>(pixelCount);
+        uint32_t capacity = hitCount;
+        if (context.properties().is_object()) {
+            if (const auto iter = context.properties().find("rayMaterialQueueCapacity"); iter != context.properties().end()) {
+                capacity = static_cast<uint32_t>(iter->get<uint64_t>());
+            }
+        }
+        if (auto retained = context.commandBuffer().retainResource(binding); !retained) {
+            return retained;
+        }
+        auto rmBuffers = acquireRayMaterialBuffers(context.commandBuffer(), context.width(), context.height(), capacity, *binding);
+        if (!rmBuffers) { return makeError(rmBuffers.error()); }
+        auto resources = stageResources(context, push);
+        std::vector<RenderGraphStage> stages;
+        std::vector<std::vector<RenderGraphStageUse>> stageUsesStorage;
+        std::vector<ComputeDispatchBinding> rmBindings;
+        result = appendRayMaterialStages(context, push, bindings, **rmBuffers, statusOut.buffer(),
+            hitCount, binding->generation()->serial(),
+            resources, stages, stageUsesStorage, rmBindings, profiler);
+        if (!result) { return result; }
+        result = context.executeStages(stages, resources.buffers, resources.textures);
+        if (!result) { return result; }
+        const BufferBarrierDesc hostReady{
+            .buffer = statusOut.buffer(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::Host, AccessBits::HostRead},
+        };
+        result = context.commandBuffer().synchronize({.buffers = {&hostReady, 1}});
+        if (!result) { return result; }
+        GPUCompletionPoint completion;
+        if (const auto* frame = RenderFrameContext::from(context.commandBuffer())) {
+            completion = frame->completion();
+        }
+        pendingRayMaterialStatus_ = {.statusBuffer = statusOut.buffer(), .completion = completion};
     } else if (compiledSplitPrimaryGuides_) {
         auto primaryHits = acquirePrimaryHitsBuffer(context.commandBuffer(), context.width(), context.height());
         if (!primaryHits) { return makeError(primaryHits.error()); }
