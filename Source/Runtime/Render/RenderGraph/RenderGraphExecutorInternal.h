@@ -458,6 +458,22 @@ struct RenderGraphExecutor::Impl {
 
     RenderView* renderView() { return externalView != nullptr ? externalView : hasOwnedView ? &ownedView : nullptr; }
 
+    void clearFrameTransientState()
+    {
+        activePassSnapshots.clear();
+        activePassHostBarrier.clear();
+        frameProviderByResource.clear();
+        frameProviderResources.clear();
+        frameTemporalByResource.clear();
+        frameTemporalFieldMap.clear();
+        frameTemporalEntries.clear();
+        accessPlan = {};
+        accessPlanPassOffset = 0;
+        accessResources.clear();
+        accessBindings.clear();
+        accessPlanQueues.clear();
+    }
+
     struct ExecutionCaptureScope {
         Impl& owner;
         ~ExecutionCaptureScope()
@@ -465,6 +481,7 @@ struct RenderGraphExecutor::Impl {
             if (owner.activeExecutionCapture) {
                 owner.finishExecutionCapture(RenderGraphExecutionSnapshotStatus::Failed, false);
             }
+            owner.clearFrameTransientState();
         }
     };
 

@@ -47,6 +47,30 @@ struct StreamSceneReadiness {
     bool ready = true;
     float fraction() const { return requiredPages ? float(completedPages) / float(requiredPages) : 0.f; }
 };
+
+// Explicit per-batch ceilings for initial geometry/metadata loading so each
+// recording+submit stays bounded on the main thread rather than relying on
+// unbounded single-batch stalls.
+struct MeshletStreamInitialLoadBatchLimits {
+    uint32_t maxPagesPerBatch = 1024;
+    uint64_t maxUploadBytesPerBatch = 64ull * 1024ull * 1024ull;
+    uint64_t maxMetadataBytesPerBatch = 64ull * 1024ull * 1024ull;
+
+    static constexpr MeshletStreamInitialLoadBatchLimits interactive() noexcept
+    {
+        return {
+            .maxPagesPerBatch = 32,
+            .maxUploadBytesPerBatch = 8ull * 1024ull * 1024ull,
+            .maxMetadataBytesPerBatch = 8ull * 1024ull * 1024ull,
+        };
+    }
+
+    constexpr bool valid() const noexcept
+    {
+        return maxPagesPerBatch != 0 && maxUploadBytesPerBatch != 0 &&
+            maxMetadataBytesPerBatch >= 4 && (maxMetadataBytesPerBatch % 4u) == 0;
+    }
+};
 struct DebugResourceBinding;
 namespace profiling { struct WorkControlReplayBinding; }
 
@@ -745,6 +769,7 @@ public:
         PipelineCache* pipelineCache = nullptr);
     bool immutableMetadataReady() const;
     uint64_t immutableMetadataUploadedBytes() const;
+    uint64_t immutableMetadataTotalBytes() const;
     Result<> syncRuntimeScene(const scene::Scene& scene, std::string& log);
     // Call before synchronizing scene instances and recording this runtime's
     // geometry consumers. The requested selection may need several frames.
@@ -799,7 +824,8 @@ public:
     // Record one bounded root-only batch in a dedicated, completion-tracked
     // submission. Drain it before another batch or any normal graph recording.
     Result<> cmdLoadInitialResources(CommandBuffer& commandBuffer, Streamer& streamer,
-        const std::function<Result<>()>& flushUploads = {});
+        const std::function<Result<>()>& flushUploads = {},
+        const MeshletStreamInitialLoadBatchLimits& limits = {});
     // CPU-only, non-blocking maintenance for the next recorded frame. A caller
     // may invoke this before pacing; cmdBeginFrame remains the fallback owner.
     void prepareMaintenance(CPUProfileRecorder* profiler = nullptr, bool allowLegacyReadback = false);
@@ -865,7 +891,8 @@ public:
 
 private:
     Result<> beginUploadBatch(CommandBuffer& commandBuffer, Streamer& streamer,
-        const MeshletStreamFrameDesc& frame, const std::function<Result<>()>& flushUploads, bool initialLoad);
+        const MeshletStreamFrameDesc& frame, const std::function<Result<>()>& flushUploads, bool initialLoad,
+        const MeshletStreamInitialLoadBatchLimits& limits = {});
     Result<> cmdBuildPendingClas(CommandBuffer& commandBuffer, const TraversalCheckpoint& checkpoint = {});
     struct SceneReadinessCache {
         StreamSceneReadiness value{.ready = false};
@@ -922,7 +949,7 @@ private:
     void updatePublishedRegionInstances();
     void updateRegionPageAdmission();
     void retireExcludedRegionPages();
-    Result<> uploadImmutableMetadata(CommandBuffer& commandBuffer);
+    Result<> uploadImmutableMetadata(CommandBuffer& commandBuffer, uint64_t maxMetadataBytes = UINT64_MAX);
     Result<> prepareImmutableMetadataRead(CommandBuffer& commandBuffer) const;
 
     void advancePageTableMutationSerial();

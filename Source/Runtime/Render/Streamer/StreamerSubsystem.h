@@ -1,12 +1,14 @@
 #pragma once
 
 #include "Runtime/Render/Streamer/UploadStreamer.h"
+#include "Runtime/Render/Streamer/MeshletStreamInitialLoader.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Streamer/SceneResourceManager.h"
 #include "Runtime/Render/Streamer/StreamingUploads.h"
 #include "Runtime/Render/RenderGraph/RenderGraphResourceLifecycle.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
 
+#include <chrono>
 #include <optional>
 #include <unordered_set>
 
@@ -61,6 +63,22 @@ public:
         PipelineCache* cache = nullptr);
     size_t streamCount() const { return streams_.size(); }
     StreamSceneReadiness sceneReadiness() const;
+    // Incremental, budget-bounded initial loader driver for interactive callers.
+    // Returns true once all pending initial loads have completed; false while
+    // work remains in flight so UI/input/cancellation can interleave on the main thread.
+    [[nodiscard]] Result<bool> pumpInitialLoads(
+        double budgetMilliseconds,
+        std::string& log,
+        const MeshletStreamInitialLoadBatchLimits& limits = MeshletStreamInitialLoadBatchLimits::interactive(),
+        bool waitForGpuWithinBudget = true);
+    // Cancels pending initial loads: refuses further submissions, drains only
+    // already-accepted GPU work, and clears pending queue entries for clean reload.
+    Result<> cancelInitialLoads(std::string& log);
+    bool hasPendingInitialLoads() const;
+    MeshletStreamInitialLoadProgress initialLoadProgress() const;
+    StreamLoadStageTimings loadStageTimings() const { return loadStageTimings_; }
+    void observeStreamConvergence(bool converged);
+    void setInitialLoadGpuWaitTimeoutNanoseconds(uint64_t timeoutNanoseconds);
     void collectReleasedStreams();
     void prepareBeforePacing(CPUProfileRecorder* profiler = nullptr);
     [[nodiscard]] Result<> flush(CommandBuffer& commands, const StreamUploadPhaseCallback& phase = {});
@@ -71,6 +89,9 @@ public:
 
 private:
     Result<> completeInitialLoads(std::string& log);
+    void pruneExpiredInitialLoads();
+    Result<> switchInitialLoaderTarget(const std::shared_ptr<MeshletStreamRuntime>& session,
+        bool metadataOnly, std::string& log);
     struct TextureFrame {
         std::shared_ptr<ScenePathTraceResources> resources;
         TextureFeedbackResources feedback;
@@ -99,6 +120,20 @@ private:
         bool metadataOnly = false;
     };
     std::vector<InitialLoad> initialLoads_;
+    MeshletStreamInitialLoader initialLoader_;
+    std::weak_ptr<MeshletStreamRuntime> activeInitialLoadRuntime_;
+    std::shared_ptr<MeshletStreamRuntime> inFlightInitialLoadPin_;
+    bool activeInitialLoadMetadataOnly_ = false;
+    uint64_t initialLoadGpuWaitTimeoutNanoseconds_ = MeshletStreamInitialLoader::kDefaultGPUWaitTimeoutNanoseconds;
+    bool loadRequestActive_ = false;
+    std::chrono::steady_clock::time_point loadRequestStartedAt_{};
+    std::chrono::steady_clock::time_point loadFirstReadyAt_{};
+    std::chrono::steady_clock::time_point loadConvergedAt_{};
+    uint64_t completedRequestBatchesSubmitted_ = 0;
+    uint64_t completedRequestBatchesCompleted_ = 0;
+    uint64_t completedRequestUploadedBytes_ = 0;
+    StreamLoadStageTimings loadStageTimings_{};
+    MeshletStreamInitialLoadProgress lastInitialLoadProgress_{};
 };
 
 } // namespace metallic::render

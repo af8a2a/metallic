@@ -649,6 +649,9 @@ Result<> RenderGraphExecutor::Impl::refreshFrameSceneBindings(HistoryResourceMan
     for (size_t index = 0; index < executionList.size(); ++index) {
         executionList[index].sceneBinding = bindings[index];
     }
+    if (auto* streamer = streamerSubsystem(); streamer != nullptr) {
+        streamer->collectReleasedStreams();
+    }
     sceneBindingsReady = true;
     return {};
 }

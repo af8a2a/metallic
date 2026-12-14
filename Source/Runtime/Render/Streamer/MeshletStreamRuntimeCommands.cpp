@@ -5,14 +5,16 @@ namespace metallic::render {
 using namespace meshlet_stream_detail;
 
 Result<> MeshletStreamRuntime::cmdLoadInitialResources(
-    CommandBuffer& commandBuffer, Streamer& streamer, const std::function<Result<>()>& flushUploads)
+    CommandBuffer& commandBuffer, Streamer& streamer, const std::function<Result<>()>& flushUploads,
+    const MeshletStreamInitialLoadBatchLimits& limits)
 {
-    if (!ready() || !metallic::render::RenderFrameContext::from(commandBuffer) || !metallic::render::RenderFrameContext::from(commandBuffer)->recording()) {
+    if (!ready() || !limits.valid() || !metallic::render::RenderFrameContext::from(commandBuffer) ||
+        !metallic::render::RenderFrameContext::from(commandBuffer)->recording()) {
         return makeError(Error::InvalidArgument);
     }
-    if (!immutableMetadataReady()) { return uploadImmutableMetadata(commandBuffer); }
+    if (!immutableMetadataReady()) { return uploadImmutableMetadata(commandBuffer, limits.maxMetadataBytesPerBatch); }
     if (immutableMetadataUpload_) { immutableMetadataUpload_->staging.reset(); }
-    auto result = beginUploadBatch(commandBuffer, streamer, {}, flushUploads, true);
+    auto result = beginUploadBatch(commandBuffer, streamer, {}, flushUploads, true, limits);
     if (!result) { return result; }
     if (residency_.stats().framePageLoadFailureCount != 0) { return makeError(Error::Failure); }
     if (!(result = initializePageTableIfNeeded(commandBuffer))) { return result; }
@@ -26,7 +28,8 @@ Result<> MeshletStreamRuntime::beginUploadBatch(
     Streamer& streamer,
     const MeshletStreamFrameDesc& frame,
     const std::function<Result<>()>& flushUploads,
-    bool initialLoad)
+    bool initialLoad,
+    const MeshletStreamInitialLoadBatchLimits& limits)
 {
     if (!registry_) { return makeError(Error::InvalidArgument); }
     if (requestCopyCompletion_.isSubmitted()) {
@@ -159,9 +162,14 @@ Result<> MeshletStreamRuntime::beginUploadBatch(
     }
     profile.next("Prepare page uploads");
     // Initialization advances by submission completion rather than Present. Keep
-    // staging bounded independently of the steady-state per-frame controls.
-    const uint32_t uploadPages = initialLoad ? std::min(1024u, maxUpdatePatches_) : maxPageUploadsPerFrame_;
-    const uint64_t uploadBytes = initialLoad ? 64ull * 1024ull * 1024ull : maxUploadBytesPerFrame_;
+    // staging bounded independently of the steady-state per-frame controls while
+    // honoring caller-supplied interactive batch limits.
+    const uint32_t uploadPages = initialLoad
+        ? std::min({limits.maxPagesPerBatch, 1024u, maxUpdatePatches_})
+        : maxPageUploadsPerFrame_;
+    const uint64_t uploadBytes = initialLoad
+        ? std::min(limits.maxUploadBytesPerBatch, 64ull * 1024ull * 1024ull)
+        : maxUploadBytesPerFrame_;
     currentFrameUploadCount_ = residency_.processUploads(streamer, *pageBuffer_, uploadPages,
         prepareClas, profiler, uploadBytes, prepareGpuClas);
     if (!planError.empty()) {
