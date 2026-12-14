@@ -368,13 +368,26 @@ def validate_budgets(budgets, protocol):
         require(budgets == FIXED_BUDGETS, "v4/v5 require the declared 3 discovery and 5 confirmation blocks")
 
 
+def require_optimized_build_type(exe):
+    cache_path = exe.parent.parent / "CMakeCache.txt"
+    require(cache_path.is_file(), f"Missing CMakeCache.txt alongside executable: {cache_path}")
+    build_type = None
+    for line in cache_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("CMAKE_BUILD_TYPE:STRING="):
+            build_type = line.split("=", 1)[1].strip()
+            break
+    require(build_type in ("Release", "RelWithDebInfo"),
+            f"Existing Release or RelWithDebInfo build required, got {build_type!r}")
+    return build_type
+
+
 def run(args):
     exe, fixtures, output = args.exe.resolve(), args.fixtures.resolve(), args.output.resolve()
     config, diagnostic_configs, graphs, diagnostic_graphs = fixture_configs(fixtures)
     require(read(fixtures / "Fixture.json")["protocol"] == PROTOCOL, "Only the rightCorner C5 candidate can start a new experiment")
     validate_budgets({"discovery": args.blocks, "confirmation": args.confirmation_blocks}, PROTOCOL)
     require(exe.is_file() and not output.exists(), "Existing executable and fresh evidence directory required")
-    require("CMAKE_BUILD_TYPE:STRING=Release" in (exe.parent.parent / "CMakeCache.txt").read_text(), "Existing Release build required")
+    require_optimized_build_type(exe)
     locks = [ROOT / "build/shader-experiment.lock", ROOT / "build/material-phase0.lock"]
     require(not any(p.exists() for p in locks), "Another cooperative GPU experiment owns the lock")
     locks[0].parent.mkdir(exist_ok=True)

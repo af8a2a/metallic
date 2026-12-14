@@ -487,6 +487,20 @@ class CLASTemplateShadowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Within-arm"):
             runner.validate_results([ordinary], diagnostics, runner.PROTOCOL)
 
+    def test_optimized_build_type_accepts_release_and_relwithdebinfo_rejects_debug(self):
+        with tempfile.TemporaryDirectory() as temp:
+            build_dir = Path(temp) / "build-ci"
+            exe = build_dir / "tests" / "MetallicRHITestsMaterial.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"MZ")
+            for allowed in ("Release", "RelWithDebInfo"):
+                (build_dir / "CMakeCache.txt").write_text(f"CMAKE_BUILD_TYPE:STRING={allowed}\n", encoding="utf-8")
+                self.assertEqual(runner.require_optimized_build_type(exe), allowed)
+            for disallowed in ("Debug", "MinSizeRel", ""):
+                (build_dir / "CMakeCache.txt").write_text(f"CMAKE_BUILD_TYPE:STRING={disallowed}\n", encoding="utf-8")
+                with self.subTest(disallowed=disallowed), self.assertRaisesRegex(ValueError, "Release or RelWithDebInfo"):
+                    runner.require_optimized_build_type(exe)
+
 
 if __name__ == "__main__":
     unittest.main()
