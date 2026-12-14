@@ -1817,9 +1817,14 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                             for (uint64_t u = 0; u < unitCount; ++u) {
                                 std::memcpy(slicePtr + u * 16u, blk.data(), 16u);
                             }
+                            const auto srgbToLinear = [](float c) {
+                                return c <= 0.04045f ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                            };
                             const std::array<float, 3> rgb{
                                 float(r7 * 2u) / 255.0f, float(g7 * 2u) / 255.0f, float(b7 * 2u) / 255.0f};
-                            const auto decodedRgb = fc.format == Format::BC7sRGB ? color::toLinearRec709(rgb) : rgb;
+                            const std::array<float, 3> decodedRgb = fc.format == Format::BC7sRGB
+                                ? std::array<float, 3>{srgbToLinear(rgb[0]), srgbToLinear(rgb[1]), srgbToLinear(rgb[2])}
+                                : rgb;
                             expectedSamples[m] = {decodedRgb[0], decodedRgb[1], decodedRgb[2], float(a7 * 2u) / 255.0f};
                         } else {
                             const uint8_t r = static_cast<uint8_t>(20u + m * 30u);
