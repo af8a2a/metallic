@@ -110,10 +110,18 @@ capture; stale staged binaries are rejected by `verify_staged_runtime_against_so
 
 ### 3. Run a Medium capture, write HTML report + `.cache/scene-streams`, and replay
 
-Graphics Capture (`Metallic.exe` rendering `virtual-shadow-map-sponza`, which
-writes `PROJECT_SOURCE_DIR/.cache/scene-streams/*.source` and a non-UI-only
-rendered frame, paired with the native Medium RHI HTML-report probe, followed
-by `ngfx-replay --present-hidden --loop-count 3`):
+Graphics Capture (`Metallic.exe` rendering `virtual-shadow-map-sponza` via
+`METALLIC_SMOKE_TEST_SAMPLE`, which writes
+`PROJECT_SOURCE_DIR/.cache/scene-streams/*.source` and a non-UI-only rendered
+frame, paired with the direct native Medium RHI HTML-report probe, followed by
+`ngfx-replay --present-hidden --loop-count 3`):
+
+Note: Nsight Graphics `ngfx.exe --activity "Graphics Capture"` saves captures to
+`Documents\NVIDIA Nsight Graphics\GraphicsCaptures\*.ngfx-capture` even when
+`--output-dir` is passed. `NsightCaptureStaging.py` parses `Capture saved to:`
+from `ngfx.exe` output, relocates the `.ngfx-capture` file into
+`<output-dir>\capture\` with SHA-256 verification, and cleans up any partial
+artifact there on Low-integrity abort.
 
 ```powershell
 E:\metallic\.venv\Scripts\python.exe -B Tools\Perf\NsightCaptureStaging.py capture `
@@ -121,10 +129,11 @@ E:\metallic\.venv\Scripts\python.exe -B Tools\Perf\NsightCaptureStaging.py captu
   --output-dir "$env:TEMP\nsight-vsm-sponza-capture" `
   --activity "Graphics Capture" `
   --workload-profile editor-smoke `
-  --target-args "--smoke-test --sample virtual-shadow-map-sponza --skip-shader-warmup" `
+  --target-args "--smoke-test --skip-shader-warmup" `
   --env METALLIC_SMOKE_TEST_HIDDEN=1 `
-  --env METALLIC_SMOKE_TEST_FRAMES=12 `
-  --frame-index 4 `
+  --env METALLIC_SMOKE_TEST_SAMPLE=virtual-shadow-map-sponza `
+  --env METALLIC_SMOKE_TEST_FRAMES=120 `
+  --frame-index 30 `
   --frame-count 1 `
   --require-scene-stream-write `
   --html-report-probe-exe E:\metallic\build-ci\tests\MetallicRHITestsVSM.exe `

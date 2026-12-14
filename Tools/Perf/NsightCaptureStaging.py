@@ -68,6 +68,11 @@ EXIT_LOW_INTEGRITY = 2
 DEFAULT_NSIGHT_INSTALL_PARENT = Path(r"C:\Program Files\NVIDIA Corporation")
 NSIGHT_HOST_SUBPATH = Path("host") / "windows-desktop-nomad-x64"
 ZERO_TEST_FILTER = "__MetallicIntegrityProbeNoMatch__"
+VERSION_LINE_RE = re.compile(r"^Version(?:\s*:|\s+)\d+\.\d+", re.IGNORECASE)
+CAPTURE_SAVED_RE = re.compile(
+    r"Capture saved to:\s*(?:\r?\n\s*)?([^\r\n]+\.ngfx-capture)",
+    re.IGNORECASE,
+)
 
 FAILURE_LOG_PATTERNS = (
     ("scene-stream-source-identity-write-failed", re.compile(r"Cannot write scene streaming source identity", re.IGNORECASE)),
@@ -666,20 +671,62 @@ def _create_inheritable_nul_handle() -> int:
     return handle
 
 
-def _cleanup_partial_capture_artifacts(capture_dir: Path | None, pre_existing: set[str]) -> list[str]:
+def default_nsight_graphics_captures_dir() -> Path:
+    return Path.home() / "Documents" / "NVIDIA Nsight Graphics" / "GraphicsCaptures"
+
+
+def parse_capture_saved_paths(log_text: str) -> list[Path]:
+    paths: list[Path] = []
+    for match in CAPTURE_SAVED_RE.finditer(log_text):
+        raw = match.group(1).strip().strip('"').strip("'")
+        if raw:
+            paths.append(Path(raw))
+    return paths
+
+
+def _cleanup_partial_capture_artifacts(
+    capture_dir: Path | None,
+    pre_existing: set[str],
+    extra_dirs: Sequence[tuple[Path, set[str]]] = (),
+    stdout_path: Path | None = None,
+) -> list[str]:
     removed: list[str] = []
-    if capture_dir is None or not capture_dir.is_dir():
-        return removed
-    for item in sorted(capture_dir.rglob("*")):
-        if not item.is_file():
-            continue
-        rel = item.relative_to(capture_dir).as_posix()
-        if rel in pre_existing:
-            continue
-        if item.suffix.lower() in (".ngfx-capture", ".ngfx-gputrace", ".ngfx-frame-debug"):
+    seen_removed: set[str] = set()
+    scan_targets: list[tuple[Path, set[str]]] = []
+    if capture_dir is not None and capture_dir.is_dir():
+        scan_targets.append((capture_dir, pre_existing))
+    for extra_dir, extra_pre in extra_dirs:
+        if extra_dir.is_dir():
+            scan_targets.append((extra_dir, extra_pre))
+
+    for directory, before in scan_targets:
+        for item in sorted(directory.rglob("*")):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(directory).as_posix()
+            if rel in before:
+                continue
+            if item.suffix.lower() in (".ngfx-capture", ".ngfx-gputrace", ".ngfx-frame-debug"):
+                norm = normalize_win_path(item)
+                if norm in seen_removed:
+                    continue
+                try:
+                    item.unlink()
+                    removed.append(str(item))
+                    seen_removed.add(norm)
+                except OSError:
+                    pass
+
+    if stdout_path is not None and stdout_path.is_file():
+        log_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+        for saved in parse_capture_saved_paths(log_text):
+            norm = normalize_win_path(saved)
+            if norm in seen_removed or not saved.is_file():
+                continue
             try:
-                item.unlink()
-                removed.append(str(item))
+                saved.unlink()
+                removed.append(str(saved))
+                seen_removed.add(norm)
             except OSError:
                 pass
     return removed
@@ -696,6 +743,7 @@ def run_monitored_process(
     timeout_seconds: float = 300.0,
     require_target_observation: bool = True,
     capture_output_dir: Path | None = None,
+    extra_cleanup_dirs: Sequence[Path] = (),
     abort_on_low_integrity: bool = True,
     process_inspector: Callable[[int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -718,6 +766,17 @@ def run_monitored_process(
             for item in capture_output_dir.rglob("*")
             if item.is_file()
         }
+    extra_pre_snapshots: list[tuple[Path, set[str]]] = []
+    for extra_dir in extra_cleanup_dirs:
+        if extra_dir.is_dir():
+            extra_pre_snapshots.append((
+                extra_dir,
+                {
+                    item.relative_to(extra_dir).as_posix()
+                    for item in extra_dir.rglob("*")
+                    if item.is_file()
+                },
+            ))
 
     job = _KERNEL32.CreateJobObjectW(None, None)
     if not job:
@@ -920,11 +979,15 @@ def run_monitored_process(
     target_processes = [row for row in observed_list if row["matchedTarget"]]
 
     if timed_out:
-        _cleanup_partial_capture_artifacts(capture_output_dir, pre_existing_artifacts)
+        _cleanup_partial_capture_artifacts(
+            capture_output_dir, pre_existing_artifacts, extra_pre_snapshots, stdout_path=stdout_path
+        )
         raise TimeoutError(f"Monitored process timed out after {timeout_seconds}s: {cmdline_str}")
 
     if low_violations:
-        removed = _cleanup_partial_capture_artifacts(capture_output_dir, pre_existing_artifacts)
+        removed = _cleanup_partial_capture_artifacts(
+            capture_output_dir, pre_existing_artifacts, extra_pre_snapshots, stdout_path=stdout_path
+        )
         first = low_violations[0]
         tok = first["tokenIntegrity"]
         launcher_tok = launcher_info["tokenIntegrity"] if launcher_info and launcher_info.get("tokenIntegrity") else None
@@ -953,7 +1016,9 @@ def run_monitored_process(
     if require_target_observation and not any(
         row.get("tokenIntegrity") is not None for row in target_processes
     ):
-        removed = _cleanup_partial_capture_artifacts(capture_output_dir, pre_existing_artifacts)
+        removed = _cleanup_partial_capture_artifacts(
+            capture_output_dir, pre_existing_artifacts, extra_pre_snapshots, stdout_path=stdout_path
+        )
         raise IntegrityError(
             f"Could not observe TokenIntegrityLevel of the actual target child process "
             f"'{expected_target_resolved}' (observed {len(observed_list)} process(es); "
@@ -1267,16 +1332,27 @@ def query_tool_version(executable: Path) -> str:
         timeout=15,
         check=False,
     )
-    output = (completed.stdout or "").strip() or (completed.stderr or "").strip()
-    if completed.returncode != 0 or not output:
-        raise RuntimeError(
-            f"Failed to query version from '{executable}' (exit {completed.returncode}): {output}"
-        )
-    for line in output.splitlines():
+    combined = "\n".join(part for part in (completed.stdout or "", completed.stderr or "") if part).strip()
+    version_line = None
+    for line in combined.splitlines():
         text = line.strip()
-        if "version" in text.lower():
-            return text
-    return output.splitlines()[-1].strip()
+        if VERSION_LINE_RE.match(text):
+            version_line = text
+            break
+    # Nsight Graphics ngfx.exe --version prints a Version line and exits with code 1,
+    # whereas ngfx-replay.exe --version exits with code 0. Accept exit code 1 only
+    # when an explicit "Version <major>.<minor>..." line is present.
+    if completed.returncode in (0, 1) and version_line is not None:
+        return version_line
+    if completed.returncode == 0 and combined:
+        for line in combined.splitlines():
+            text = line.strip()
+            if "version" in text.lower():
+                return text
+        return combined.splitlines()[-1].strip()
+    raise RuntimeError(
+        f"Failed to query version from '{executable}' (exit {completed.returncode}): {combined}"
+    )
 
 
 def query_nsight_metadata(
@@ -1723,6 +1799,43 @@ def _find_new_artifact(directory: Path, before: set[str], suffix: str) -> Path |
     return matches[0] if matches else None
 
 
+def relocate_capture_artifact(saved_path: Path, capture_dir: Path) -> tuple[Path, str, str | None]:
+    """Ensure a Graphics Capture artifact resides inside capture_dir and return (path, sha256, original_path)."""
+    src = Path(saved_path).resolve()
+    if not src.is_file() or src.stat().st_size == 0:
+        raise CaptureValidationError(f"Saved Nsight capture file is missing or empty: {src}")
+    src_sha = sha256_file(src)
+    capture_root = Path(capture_dir).resolve()
+    capture_root.mkdir(parents=True, exist_ok=True)
+    try:
+        src.relative_to(capture_root)
+        return src, src_sha, None
+    except ValueError:
+        pass
+
+    destination = capture_root / src.name
+    counter = 1
+    while destination.exists():
+        destination = capture_root / f"{src.stem}-{counter}{src.suffix}"
+        counter += 1
+
+    try:
+        src.replace(destination)
+        return destination.resolve(), src_sha, str(src)
+    except OSError:
+        copied_sha, _ = byte_copy_file(src, destination)
+        verified_sha = sha256_file(destination)
+        if copied_sha != src_sha or verified_sha != src_sha:
+            raise StagingHashMismatchError(
+                f"Capture relocation SHA-256 mismatch for '{src.name}': source={src_sha} dest={verified_sha}"
+            )
+        try:
+            src.unlink()
+        except OSError:
+            pass
+        return destination.resolve(), verified_sha, str(src)
+
+
 def parse_env_overrides(entries: Sequence[str]) -> dict[str, str]:
     overrides: dict[str, str] = {}
     for item in entries:
@@ -1821,7 +1934,13 @@ def execute_capture(
         launch_exe = Path(manifest["stagedRuntime"]["executable"]).resolve()
         capture_dir = output_dir / "capture"
         capture_dir.mkdir(parents=True, exist_ok=True)
+        default_captures_dir = default_nsight_graphics_captures_dir()
         before_captures = snapshot_directory_files(capture_dir, suffixes=(".ngfx-capture",))
+        before_default_captures = (
+            snapshot_directory_files(default_captures_dir, suffixes=(".ngfx-capture",))
+            if activity == "Graphics Capture"
+            else set()
+        )
         before_traces = snapshot_directory_files(capture_dir, suffixes=(".ngfx-gputrace",))
         before_scene_streams = snapshot_scene_stream_sources(repo_root)
         before_rhi_reports = (
@@ -1832,11 +1951,14 @@ def execute_capture(
 
         html_probe_record: dict[str, Any] | None = None
         if html_report_probe_exe is not None:
+            # A zero-test GTest binary does not present a swapchain, so running it under
+            # ngfx.exe Graphics Capture times out waiting for attachable Presents. Launch
+            # the staged native binary directly under the Win32 JobObject + IOCP monitor.
             html_probe_record = run_native_html_report_probe(
                 rhi_exe=html_report_probe_exe,
                 output_dir=output_dir / "html-report-probe",
                 stage_dir=output_dir / "staged-html-probe" if stage else None,
-                ngfx_exe=tools["ngfx"],
+                ngfx_exe=None,
                 activity="Graphics Capture",
                 timeout_seconds=min(timeout_seconds, 120.0),
                 working_dir=working_dir,
@@ -1870,6 +1992,7 @@ def execute_capture(
             extra_ngfx_args=extra_ngfx_args,
         )
 
+        extra_cleanup = (default_captures_dir,) if activity == "Graphics Capture" else ()
         execution = run_monitored_process(
             command,
             cwd=working_dir,
@@ -1880,6 +2003,7 @@ def execute_capture(
             timeout_seconds=timeout_seconds,
             require_target_observation=True,
             capture_output_dir=capture_dir,
+            extra_cleanup_dirs=extra_cleanup,
         )
         manifest["launcherProcess"] = execution["launcher"]
         manifest["targetProcesses"] = execution["targetProcesses"]
@@ -1892,7 +2016,28 @@ def execute_capture(
         stderr_text = Path(execution["stderrLog"]).read_text(encoding="utf-8", errors="replace")
         combined_log = stdout_text + "\n" + stderr_text
 
-        capture_artifact = _find_new_artifact(capture_dir, before_captures, ".ngfx-capture")
+        capture_artifact: Path | None = None
+        capture_sha: str | None = None
+        original_saved_path: str | None = None
+        if activity == "Graphics Capture":
+            # ngfx.exe Graphics Capture ignores --output-dir and prints "Capture saved to:\n    <path>".
+            saved_candidates = [
+                p for p in parse_capture_saved_paths(combined_log)
+                if p.is_file() and p.stat().st_size > 0
+            ]
+            raw_capture = saved_candidates[-1] if saved_candidates else (
+                _find_new_artifact(capture_dir, before_captures, ".ngfx-capture")
+                or _find_new_artifact(default_captures_dir, before_default_captures, ".ngfx-capture")
+            )
+            if raw_capture is not None:
+                capture_artifact, capture_sha, original_saved_path = relocate_capture_artifact(
+                    raw_capture, capture_dir
+                )
+        else:
+            capture_artifact = _find_new_artifact(capture_dir, before_captures, ".ngfx-capture")
+            if capture_artifact is not None:
+                capture_sha = sha256_file(capture_artifact)
+
         trace_artifact = _find_new_artifact(capture_dir, before_traces, ".ngfx-gputrace")
         scene_stream_files = diff_scene_stream_sources(repo_root, before_scene_streams)
 
@@ -1919,8 +2064,9 @@ def execute_capture(
 
         manifest["artifacts"] = {
             "capturePath": str(capture_artifact) if capture_artifact else None,
-            "captureSha256": sha256_file(capture_artifact) if capture_artifact else None,
+            "captureSha256": capture_sha,
             "captureSizeBytes": capture_artifact.stat().st_size if capture_artifact else None,
+            "originalNsightSavedPath": original_saved_path,
             "tracePath": str(trace_artifact) if trace_artifact else None,
             "traceSha256": sha256_file(trace_artifact) if trace_artifact else None,
             "traceSizeBytes": trace_artifact.stat().st_size if trace_artifact else None,
@@ -2204,16 +2350,14 @@ def _cmd_probe(args: argparse.Namespace) -> dict[str, Any]:
     env.update(overrides)
 
     if args.native_html_report_probe:
-        ngfx_exe = None
-        if not args.direct:
-            ngfx_exe = discover_nsight_tools(ngfx_path=args.ngfx, nsight_root=args.nsight_root)["ngfx"]
-            if ngfx_exe is None:
-                raise FileNotFoundError("ngfx.exe not found; pass --ngfx, --nsight-root, or --direct")
+        # Native zero-test GTest runs without a swapchain Present; launch directly under
+        # the Win32 JobObject + IOCP monitor so TokenIntegrityLevel and reports/*/report.html
+        # are checked without triggering ngfx Graphics Capture's 30s Present attach timeout.
         probe = run_native_html_report_probe(
             rhi_exe=launch_exe,
             output_dir=output_dir / "html-probe",
             stage_dir=None,
-            ngfx_exe=ngfx_exe,
+            ngfx_exe=None,
             activity=args.activity,
             timeout_seconds=args.timeout,
             working_dir=args.working_dir.resolve(),

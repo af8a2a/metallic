@@ -179,7 +179,7 @@ class NsightCaptureStagingTests(unittest.TestCase):
             "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))",
             str(staged_exe),
             "/c",
-            "echo staged-ok",
+            "echo staged-ok & ping -n 2 127.0.0.1 >nul",
         ]
         run = staging.run_monitored_process(
             cmd,
@@ -630,7 +630,7 @@ class NsightCaptureStagingTests(unittest.TestCase):
                 "--target-arg",
                 "/c",
                 "--target-arg",
-                "echo ok",
+                "echo ok & ping -n 2 127.0.0.1 >nul",
             ],
             capture_output=True,
             text=True,
@@ -719,13 +719,18 @@ class NsightCaptureStagingTests(unittest.TestCase):
             "repo_dir = pathlib.Path(sys.argv[3])\n"
             "rhi_dir = pathlib.Path(sys.argv[4])\n"
             "mode = sys.argv[5]\n"
+            "external_dir = pathlib.Path(sys.argv[6])\n"
             "if mode == 'low':\n"
             "    (cap_dir / 'partial.ngfx-capture').write_bytes(b'PARTIAL')\n"
             "    rc = subprocess.call([target, '/c', 'ping -n 2 127.0.0.1 >nul'])\n"
             "    sys.exit(rc)\n"
-            "rc = subprocess.call([target, '/c', 'echo [Smoke] Recorded RenderGraph preview & echo [Smoke] Presented editor frame'])\n"
+            "rc = subprocess.call([target, '/c', 'echo [Smoke] Recorded RenderGraph preview & echo [Smoke] Presented editor frame & ping -n 2 127.0.0.1 >nul'])\n"
             "if rc == 0:\n"
-            "    (cap_dir / 'Sponza.ngfx-capture').write_bytes(b'MEDIUM-CAPTURE-PAYLOAD')\n"
+            "    external_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    saved = external_dir / 'Metallic_2026_12_14_15_37_30.ngfx-capture'\n"
+            "    saved.write_bytes(b'MEDIUM-CAPTURE-PAYLOAD')\n"
+            "    print('Capture saved to:')\n"
+            "    print(f'    {saved.as_posix()}')\n"
             "    src = repo_dir / '.cache' / 'scene-streams' / '999-1-0.source'\n"
             "    src.write_text('Asset/Sponza/SponzaVSM.metallic_scene.json\\n999-1-0\\n', encoding='utf-8')\n"
             "    rep = rhi_dir / 'reports' / '1' / 'report.html'\n"
@@ -750,6 +755,7 @@ class NsightCaptureStagingTests(unittest.TestCase):
             "devices": [{"name": "Test RTX", "uuid": "GPU-TEST", "driverVersion": "621.01"}],
         }
 
+        external_nsight_dir = self.root / "Documents-GraphicsCaptures"
         rhi_out_low = self.root / "rhi-low"
         rhi_out_low.mkdir()
         low_out = self.root / "capture-low-run"
@@ -764,6 +770,7 @@ class NsightCaptureStagingTests(unittest.TestCase):
                 str(fake_repo),
                 str(rhi_out_low),
                 "low",
+                str(external_nsight_dir),
             ]
 
         with (
@@ -805,6 +812,7 @@ class NsightCaptureStagingTests(unittest.TestCase):
                 str(fake_repo),
                 str(rhi_out_med),
                 "medium",
+                str(external_nsight_dir),
             ]
 
         replay_calls: list[list[str]] = []
@@ -854,6 +862,73 @@ class NsightCaptureStagingTests(unittest.TestCase):
         self.assertTrue(verified["verified"])
         self.assertTrue(verified["replayVerified"])
         self.assertEqual(verified["stagedFileCount"], 2)
+        relocated = Path(res["manifest"]["artifacts"]["capturePath"])
+        self.assertEqual(relocated.parent, (med_out / "capture").resolve())
+        self.assertTrue(relocated.is_file())
+        self.assertIn("Documents-GraphicsCaptures", res["manifest"]["artifacts"]["originalNsightSavedPath"])
+        self.assertFalse((external_nsight_dir / "Metallic_2026_12_14_15_37_30.ngfx-capture").exists())
+
+    def test_query_tool_version_handles_ngfx_exit_code_1_and_rejects_errors(self) -> None:
+        fake_ngfx = self.root / "ngfx.exe"
+        ngfx_out = (
+            "NVIDIA (R) Nsight Graphics CLI\n"
+            "Copyright(c) 2018-2026 NVIDIA Corporation\n"
+            "Version 2026.4.0.0 (build 39228586) (public-release)\n"
+        )
+        with mock.patch.object(
+            staging.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([str(fake_ngfx), "--version"], 1, stdout=ngfx_out, stderr=""),
+        ):
+            self.assertEqual(
+                staging.query_tool_version(fake_ngfx),
+                "Version 2026.4.0.0 (build 39228586) (public-release)",
+            )
+
+        replay_out = "\nVersion: 2026.4.0.0 (build 39228586) (public-release)\n"
+        with mock.patch.object(
+            staging.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([str(fake_ngfx), "--version"], 0, stdout=replay_out, stderr=""),
+        ):
+            self.assertEqual(
+                staging.query_tool_version(fake_ngfx),
+                "Version: 2026.4.0.0 (build 39228586) (public-release)",
+            )
+
+        # Exit code 1 WITHOUT an explicit Version <major>.<minor> line must still fail.
+        with mock.patch.object(
+            staging.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([str(fake_ngfx), "--version"], 1, stdout="ERROR: unknown option", stderr=""),
+        ):
+            with self.assertRaises(RuntimeError):
+                staging.query_tool_version(fake_ngfx)
+
+        # Exit code 2 must fail even if stdout looks like a version.
+        with mock.patch.object(
+            staging.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([str(fake_ngfx), "--version"], 2, stdout=ngfx_out, stderr=""),
+        ):
+            with self.assertRaises(RuntimeError):
+                staging.query_tool_version(fake_ngfx)
+
+    def test_parse_capture_saved_paths_handles_multiline_and_single_line(self) -> None:
+        multiline = (
+            "Frame captured.\n"
+            "Capture saved to:\n"
+            "    C:/Users/example/Documents/NVIDIA Nsight Graphics/GraphicsCaptures/Metallic_2026_12_14_15_37_30.ngfx-capture\n"
+            "Running result: 0\n"
+        )
+        parsed = staging.parse_capture_saved_paths(multiline)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].name, "Metallic_2026_12_14_15_37_30.ngfx-capture")
+
+        single_line = "Capture saved to: E:\\Captures\\Frame.ngfx-capture\n"
+        parsed_single = staging.parse_capture_saved_paths(single_line)
+        self.assertEqual(len(parsed_single), 1)
+        self.assertEqual(parsed_single[0].name, "Frame.ngfx-capture")
 
 
 if __name__ == "__main__":
