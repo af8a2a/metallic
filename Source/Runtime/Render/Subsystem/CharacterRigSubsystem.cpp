@@ -459,7 +459,7 @@ float4 decodePackedTangent(uint32_t packed)
     return float4(dir.x, dir.y, dir.z, sign);
 }
 
-bool uploadHostBuffer(Buffer* buffer, const void* data, size_t size)
+bool uploadCharacterRigHostBuffer(Buffer* buffer, const void* data, size_t size)
 {
     if (!buffer || !data || size == 0) {
         return false;
@@ -503,7 +503,7 @@ Result<std::shared_ptr<Buffer>> createUploadDeviceBuffer(
             return makeError(stgRes ? Error::Failure : stgRes.error());
         }
         std::shared_ptr<Buffer> staging(std::move(*stgRes));
-        if (!uploadHostBuffer(staging.get(), data, size)) {
+        if (!uploadCharacterRigHostBuffer(staging.get(), data, size)) {
             return makeError(Error::Failure);
         }
         if (auto r = commands.retainResource(staging); !r) { return makeError(r.error()); }
@@ -523,7 +523,7 @@ Result<std::shared_ptr<Buffer>> createUploadDeviceBuffer(
             return makeError(stgRes ? Error::Failure : stgRes.error());
         }
         std::shared_ptr<Buffer> staging(std::move(*stgRes));
-        if (!uploadHostBuffer(staging.get(), zeros.data(), allocSize)) {
+        if (!uploadCharacterRigHostBuffer(staging.get(), zeros.data(), allocSize)) {
             return makeError(Error::Failure);
         }
         if (auto r = commands.retainResource(staging); !r) { return makeError(r.error()); }
@@ -11466,7 +11466,7 @@ Result<> CharacterRigSubsystem::ensureBonePaletteUploaded(CommandBuffer& command
     if (!bonePaletteUploadedThisFrame_) {
         boneRingCursor_ = (boneRingCursor_ + 1u) % 3u;
         std::shared_ptr<Buffer> boneBuf = boneDataUploadRing_[boneRingCursor_];
-        if (!uploadHostBuffer(boneBuf.get(), cpuBoneSkinData_.data(), cpuBoneSkinData_.size() * sizeof(CharacterBoneSkinData))) {
+        if (!uploadCharacterRigHostBuffer(boneBuf.get(), cpuBoneSkinData_.data(), cpuBoneSkinData_.size() * sizeof(CharacterBoneSkinData))) {
             return makeError(Error::Failure);
         }
         commandBuffer.hostWriteBarrier();
@@ -11501,7 +11501,7 @@ Result<> CharacterRigSubsystem::ensureMorphWeightsUploaded(CommandBuffer& comman
     if (!morphWeightsUploadedThisFrame_) {
         std::shared_ptr<Buffer> morphWeightBuf = morphWeightsUploadRing_[boneRingCursor_];
         const float zeroWeight = 0.0f;
-        if (!uploadHostBuffer(
+        if (!uploadCharacterRigHostBuffer(
                 morphWeightBuf.get(),
                 srcWeights.empty() ? &zeroWeight : srcWeights.data(),
                 srcWeights.empty() ? sizeof(float) : srcWeights.size() * sizeof(float))) {
@@ -11535,7 +11535,7 @@ Result<> CharacterRigSubsystem::ensureDynamicWrinklesUploaded(CommandBuffer& com
     if (!dynamicWrinklesUploadedThisFrame_) {
         const CharacterDynamicWrinkleParams params = currentDynamicWrinkleParams();
         std::shared_ptr<Buffer> wrinkleBuf = dynamicWrinklesUploadRing_[boneRingCursor_];
-        if (!uploadHostBuffer(wrinkleBuf.get(), &params, sizeof(params))) {
+        if (!uploadCharacterRigHostBuffer(wrinkleBuf.get(), &params, sizeof(params))) {
             return makeError(Error::Failure);
         }
         commandBuffer.hostWriteBarrier();

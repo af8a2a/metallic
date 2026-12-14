@@ -246,7 +246,7 @@ private:
     bool roughSpecular_ = false;
 };
 
-struct HistoryContent {
+struct LumenReflectionHistoryContent {
     uint64_t reprojectionRevision;
     uint64_t sceneIdentity;
     uint64_t sceneLifetimeRevision;
@@ -259,7 +259,7 @@ struct HistoryContent {
     uint32_t width;
     uint32_t height;
     uint32_t cameraCutSerial;
-    bool operator==(const HistoryContent&) const = default;
+    bool operator==(const LumenReflectionHistoryContent&) const = default;
 };
 
 class LumenReflectionPass final : public ComputePass {
@@ -307,7 +307,7 @@ private:
     float meshSDFTraceDistance_ = kLumenDefaultMeshSDFTraceDistance;
     // Preserve reprojectable history across ordinary camera motion, as diffuse gather does.
     HistoryResourceManager history_;
-    std::optional<HistoryContent> lastContent_;
+    std::optional<LumenReflectionHistoryContent> lastContent_;
     uint64_t lastFrame_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
 };
@@ -651,7 +651,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         ? (dynamic ? globalHistory->motionReprojectionInvalidationRevision() :
             globalHistory->sunLightingReprojectionInvalidationRevision())
         : 0;
-    const HistoryContent content{
+    const LumenReflectionHistoryContent content{
         .reprojectionRevision = reprojectionRevision,
         .sceneIdentity = scene ? scene->resourceIdentity() : 0,
         .sceneLifetimeRevision = dynamic && scene ? scene->sceneGraph().lifetimeRevision() : 0,

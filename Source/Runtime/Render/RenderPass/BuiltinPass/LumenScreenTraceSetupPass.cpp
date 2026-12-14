@@ -63,7 +63,7 @@ HZBLayout hzbLayout(Extent fullExtent)
     return {baseExtent, mipCount, texelCount};
 }
 
-using HistoryContent = std::array<uint64_t, 11>;
+using ScreenTraceHistoryContent = std::array<uint64_t, 11>;
 
 class LumenScreenTraceSetupPass final : public ComputePass {
 public:
@@ -83,7 +83,7 @@ private:
     Device* device_ = nullptr;
     HistoryResourceManager history_;
     std::array<std::string, 2> historyNames_;
-    HistoryContent previousContent_{};
+    ScreenTraceHistoryContent previousContent_{};
     uint64_t previousFrame_ = 0;
     uint64_t previousGeometryTransformRevision_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
@@ -172,7 +172,7 @@ Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context
     const bool dynamic = properties().value("dynamicReprojection", false);
     const uint64_t geometryTransformRevision = scene ? scene->geometryTransformRevision() : 0;
     const float sunIrradianceMax = world ? world->sunIrradianceMax() : 0.0f;
-    const HistoryContent content{
+    const ScreenTraceHistoryContent content{
         globalHistory ? (dynamic ? globalHistory->motionReprojectionInvalidationRevision() :
             globalHistory->sunLightingReprojectionInvalidationRevision()) : 0,
         scene ? scene->resourceIdentity() : 0,

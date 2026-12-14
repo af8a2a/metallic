@@ -476,6 +476,7 @@ set_source_files_properties(
     Runtime/Render/GAPI/Vulkan/VulkanRHI.cpp
     Runtime/Render/Core/ColorGrading.cpp
     Runtime/Render/Streamer/ScenePathTraceResources.cpp
+    Runtime/Render/Subsystem/CharacterRigSubsystem.cpp
     Runtime/Render/Subsystem/EnvironmentLightingSubsystem.cpp
     Runtime/Render/Subsystem/ShellFurSubsystem.cpp
     Runtime/Render/RenderSample.cpp

@@ -23,12 +23,12 @@ namespace metallic::render::builtin_pass {
 namespace {
 
 constexpr uint64_t kUpdateABI = 0x4c554d454e050005ull;
-constexpr uint64_t kTraceABI = 0x4c554d454e05000aull;
+constexpr uint64_t kRadianceCacheTraceABI = 0x4c554d454e05000aull;
 constexpr uint64_t kCompactMarkABI = 0x4c554d454e050007ull;
 constexpr uint64_t kPriorityABI = 0x4c554d454e050004ull;
 constexpr uint64_t kExtraMarkABI = 0x4c554d454e050009ull;
 constexpr uint32_t kGlobalLightingTraceBudgetScale = 4;
-constexpr uint32_t kMaxClipmaps = 6;
+constexpr uint32_t kRadianceCacheMaxClipmaps = 6;
 constexpr uint32_t kTraceGroupEdge = 8;
 constexpr uint32_t kUpdateThreads = 64;
 constexpr uint32_t kUpdateStateWords = 34;
@@ -131,7 +131,7 @@ std::optional<RadianceCacheLayout> readRadianceCacheLayout(const RenderGraphProp
             .maxTraceDistance = properties.value("maxTraceDistance", 200.0f),
         };
         if (layout.gridResolution < 2 || layout.gridResolution > 128 || layout.clipmapCount == 0 ||
-            layout.clipmapCount > kMaxClipmaps || !std::has_single_bit(layout.probeResolution) ||
+            layout.clipmapCount > kRadianceCacheMaxClipmaps || !std::has_single_bit(layout.probeResolution) ||
             layout.probeResolution < kTraceGroupEdge || layout.probeResolution > 64 ||
             !std::has_single_bit(layout.atlasProbesPerAxis) || layout.atlasProbesPerAxis > 128 ||
             layout.atlasTexels() * 2u * sizeof(uint32_t) > kMaxAtlasBufferBytes ||
@@ -147,10 +147,10 @@ std::optional<RadianceCacheLayout> readRadianceCacheLayout(const RenderGraphProp
     }
 }
 
-std::array<RadianceCacheClipmap, kMaxClipmaps> makeClipmaps(const RadianceCacheLayout& layout,
+std::array<RadianceCacheClipmap, kRadianceCacheMaxClipmaps> makeClipmaps(const RadianceCacheLayout& layout,
     const std::array<float, 3>& eye)
 {
-    std::array<RadianceCacheClipmap, kMaxClipmaps> clipmaps{};
+    std::array<RadianceCacheClipmap, kRadianceCacheMaxClipmaps> clipmaps{};
     // UE 5.7.4 FClipmapGeometry and UpdateRadianceCacheState.
     const double levelZeroCellSize = double(layout.worldExtent * 2.0f) / layout.gridResolution;
     for (uint32_t level = 0; level < layout.clipmapCount; ++level) {
@@ -219,7 +219,7 @@ private:
     std::shared_ptr<SubmissionTransaction> previousSubmission_;
     SunLightingSample recordedSunLighting_;
     std::optional<SunLightingSample> submittedSunLighting_;
-    std::array<RadianceCacheClipmap, kMaxClipmaps> previousClipmaps_{};
+    std::array<RadianceCacheClipmap, kRadianceCacheMaxClipmaps> previousClipmaps_{};
     uint64_t previousFrame_ = 0;
     uint32_t historyFirstFrame_ = 0;
     ComputeKernel place_, clear_, mark_, markExtra_, remap_, allocate_, priority_, select_, setupArgs_, save_;
@@ -404,7 +404,7 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
         {"lumenRadianceCacheFilterMain", &filter_}, {"lumenRadianceCacheBordersMain", &borders_},
     };
     for (const auto& [entry, kernel] : traces) {
-        if (auto result = compileKernel(trace, entry, parameterAbi<RadianceCacheTraceParams>(kTraceABI), *kernel); !result) {
+        if (auto result = compileKernel(trace, entry, parameterAbi<RadianceCacheTraceParams>(kRadianceCacheTraceABI), *kernel); !result) {
             return result;
         }
     }
@@ -572,7 +572,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         bind("rawAtlas"), bind("filteredAtlas"), writer.storageImageHandle(context.outputTexture("cacheRadiance").view()),
         *gdfClipmaps, eye, layout_.maxTraceDistance, progressiveAccumulation_ ? bind("directionHistory") : ShaderBuffer{},
         frameNumber, cardAlbedo, sparseContinuation_ ? bind("continuationHistory") : ShaderBuffer{},
-        continuationProbability_}, kTraceABI);
+        continuationProbability_}, kRadianceCacheTraceABI);
     if (!trace) { return makeError(trace.error()); }
 
     using Access = RenderGraphResourceAccess;

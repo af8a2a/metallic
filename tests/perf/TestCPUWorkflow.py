@@ -104,6 +104,9 @@ def contract_errors(workflow, script, requirements):
     if configure in script and configure_python in script:
         configure_body = script.split(configure, 1)[1].split(") -LogName 'configure.log'", 1)[0]
         require(configure_body, configure_python, 'configured Python argument')
+        require(configure_body, "'-DMETALLIC_UNITY_BUILD=ON'", 'CI unity build enabled')
+    else:
+        require(script, "'-DMETALLIC_UNITY_BUILD=ON'", 'CI unity build enabled')
     pins = [line.strip() for line in code_lines(requirements).splitlines() if line.strip()]
     if pins != CPU_PINS:
         errors.append('CPU dependency pins')
@@ -156,6 +159,11 @@ class CPUWorkflowSourceTests(unittest.TestCase):
                 self.reject('script', f"'-DMETALLIC_ENABLE_{option}=OFF'",
                             f"'-DMETALLIC_ENABLE_{option}=ON'", f'{option} disabled')
                 self.reject('script', f"'-DMETALLIC_ENABLE_{option}=OFF'", '', f'{option} disabled')
+
+    def test_ci_unity_build_cannot_drift(self):
+        self.reject('script', "'-DMETALLIC_UNITY_BUILD=ON'", "'-DMETALLIC_UNITY_BUILD=OFF'", 'CI unity build enabled')
+        self.reject('script', "'-DMETALLIC_UNITY_BUILD=ON'", '', 'CI unity build enabled')
+        self.reject('script', "    '-DMETALLIC_UNITY_BUILD=ON'", "    # '-DMETALLIC_UNITY_BUILD=ON'", 'CI unity build enabled')
 
     def test_configure_preset_cannot_drift(self):
         self.reject('script', "'--preset', 'metallic-ci',\n", "'--preset', 'metallic-dev',\n", 'configure preset')

@@ -10,7 +10,8 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_EXPORT_COMPILE_COMMANDS": true,
         "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>",
-        "METALLIC_USE_SCCACHE": "OFF"
+        "METALLIC_USE_SCCACHE": "OFF",
+        "METALLIC_UNITY_BUILD": false
       }
     },
     {
@@ -18,6 +19,13 @@
       "hidden": true,
       "cacheVariables": {
         "METALLIC_USE_SCCACHE": "AUTO"
+      }
+    },
+    {
+      "name": "metallic-unity",
+      "hidden": true,
+      "cacheVariables": {
+        "METALLIC_UNITY_BUILD": true
       }
     },
     {
