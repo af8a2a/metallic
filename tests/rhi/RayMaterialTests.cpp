@@ -472,9 +472,12 @@ public:
             gltf["materials"].push_back(gltf["materials"][0]);
             gltf["materials"].push_back(gltf["materials"][0]);
             gltf["meshes"][1]["primitives"][0]["material"] = 1;
+            // Behind-camera secondary-only emitter bounded in height so high-angle
+            // direct sun rays reach the foreground geometry while secondary bounces
+            // reflected toward +Z hit the bright DualSlab emitter.
             const std::array<float, 18> emitterVertices{
-                -20.0f, -20.0f, 5.0f, -20.0f, 20.0f, 5.0f, 20.0f, 20.0f, 5.0f,
-                -20.0f, -20.0f, 5.0f, 20.0f,  20.0f, 5.0f, 20.0f, -20.0f, 5.0f};
+                -8.0f, -2.5f, 5.0f, -8.0f, 4.5f, 5.0f, 8.0f, 4.5f, 5.0f,
+                -8.0f, -2.5f, 5.0f,  8.0f, 4.5f, 5.0f, 8.0f, -2.5f, 5.0f};
             writeFile("rmq_emitter.bin", emitterVertices, std::ios::binary);
             const auto bufIndex = gltf["buffers"].size();
             const auto viewIndex = gltf["bufferViews"].size();
@@ -485,8 +488,8 @@ public:
                                          {"componentType", 5126},
                                          {"count", 6},
                                          {"type", "VEC3"},
-                                         {"min", {-20, -20, 5}},
-                                         {"max", {20, 20, 5}}});
+                                         {"min", {-8, -2.5, 5}},
+                                         {"max", {8, 4.5, 5}}});
             gltf["meshes"].push_back({{"primitives", {{{"attributes", {{"POSITION", accIndex}}}, {"material", 2}}}}});
             gltf["nodes"].push_back({{"mesh", 2}, {"name", "Secondary-only Slab emitter"}});
             gltf["scenes"][0]["nodes"].push_back(gltf["nodes"].size() - 1);
@@ -558,7 +561,9 @@ public:
             environment::WorldEnvironment celestial;
             celestial.sun.enabled = true;
             celestial.sun.illuminance = 2.0f;
-            celestial.sun.direction = float3(-0.4f, -0.6f, -1.0f);
+            // Unit direction from high overhead/front-right so shadow rays (-direction)
+            // pass well above the behind-camera emitter quad (z=+5, y<=4.5).
+            celestial.sun.direction = float3(-0.250188f, -0.960721f, -0.120090f);
             preview.setWorldEnvironment(celestial);
             preview.setEnvironment(environment);
             preview.setLighting(lighting);
