@@ -3535,13 +3535,15 @@ Result<> ScenePathTraceResources::beginTextureStreaming(
     // Vulkan buffers keep one physical element when the logical count is zero.
     const uint64_t textureCount = impl_->materialTextureViews.size();
     const uint64_t physicalCount = std::max<uint64_t>(textureCount, 1);
+    const uint64_t expectedDemandHitsWords = physicalCount +
+        (impl_->diagnosticWaveHistogram ? TextureFeedbackWaveHistogramStats::kWordCount : 0u);
     const auto hasSize = [](const Buffer* buffer, uint64_t bytes) {
         return buffer != nullptr && buffer->desc().size == bytes;
     };
     if (feedback.textureCount != textureCount || impl_->materialTextureCount != textureCount ||
         !hasSize(feedback.samplingMetadata, physicalCount * sizeof(TextureSamplingMetadata)) ||
         !hasSize(feedback.demandMip, physicalCount * sizeof(uint32_t)) ||
-        !hasSize(feedback.demandHits, physicalCount * sizeof(uint32_t))) {
+        !hasSize(feedback.demandHits, expectedDemandHitsWords * sizeof(uint32_t))) {
         spdlog::error("[TextureStreaming] Texture sampling publication does not match {} bound texture slots", textureCount);
         feedback = {};
         if (captureDemand) { *captureDemand = false; }
