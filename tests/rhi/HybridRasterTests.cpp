@@ -149,18 +149,18 @@ public:
             HYBRID_REQUIRE(device->createFence(false).transform([&](auto rhiValue) { fence = std::move(rhiValue); }));
             bool submitted=false;
             size_t written=0;
-            for (uint32_t bits : {4u,8u}) for (uint32_t sided : {0u,1u}) for (uint32_t plane : {0u,1u,2u,3u,4u}) for (uint32_t count : {0u,1u,127u,128u,129u,uint32_t(vertices.size()/3)}) {
-                if ((plane < 2u || plane == 4u) && count != vertices.size()/3) { continue; }
+            for (uint32_t bits : {4u,8u}) for (uint32_t sided : {0u,1u}) for (uint32_t plane : {0u,1u,2u,3u,4u,5u,6u,7u}) for (uint32_t count : {0u,1u,127u,128u,129u,uint32_t(vertices.size()/3)}) {
+                if ((plane < 2u || plane >= 4u) && count != vertices.size()/3) { continue; }
                 if (submitted) { HYBRID_REQUIRE(fence->reset()); HYBRID_REQUIRE(pool->reset()); }
                 for (auto& output:pixels) {
                     auto* data=output->map(); if (!data) { return RHITestResult::fail("Prepared raster map failed"); }
                     std::memset(data,0,pixelCount*8); output->flush(); output->unmap();
                 }
                 HYBRID_REQUIRE(commands->begin());
-                if (auto commandResult = commands->bindBindlessHeap(*compareHeap); !commandResult) { return RHITestResult::fail(std::string("bindBindlessHeap failed: ") + render::resultToString(commandResult)); } if (auto commandResult = commands->bindExecution((plane==4u ? *workloadCompute : plane>=2u ? *workCompute : *compute).execution()); !commandResult) { return RHITestResult::fail(std::string("bindExecution failed: ") + render::resultToString(commandResult)); }
+                if (auto commandResult = commands->bindBindlessHeap(*compareHeap); !commandResult) { return RHITestResult::fail(std::string("bindBindlessHeap failed: ") + render::resultToString(commandResult)); } if (auto commandResult = commands->bindExecution((plane==4u ? *workloadCompute : (plane==2u || plane==3u) ? *workCompute : *compute).execution()); !commandResult) { return RHITestResult::fail(std::string("bindExecution failed: ") + render::resultToString(commandResult)); }
                 uint32_t push[]={vertexHandle.shaderIndex,handles[0].shaderIndex,handles[1].shaderIndex,width,height,0u,sided,bits,plane,count};
                 if (auto commandResult = commands->pushBindlessData(push,sizeof(push)); !commandResult) { return RHITestResult::fail(std::string("pushBindlessData failed: ") + render::resultToString(commandResult)); }
-                const uint32_t lanes=plane>=2u ? 128u : 64u;
+                const uint32_t lanes=(plane==2u || plane==3u) ? 128u : 64u;
                 if (auto commandResult = commands->dispatch(std::max(1u,(push[9]+lanes-1u)/lanes)); !commandResult) { return RHITestResult::fail(std::string("dispatch failed: ") + render::resultToString(commandResult)); }
                 HYBRID_REQUIRE(commands->end()); CommandBuffer* list[]={commands.get()};
                 HYBRID_REQUIRE(queue->submit({.commandBuffers = {list, 1}, .signalFence = fence.get()}));

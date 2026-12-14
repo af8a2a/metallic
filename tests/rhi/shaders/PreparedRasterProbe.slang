@@ -22,8 +22,13 @@ void compareMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform Pr
     float4 a=vertices[triangle*3u], b=vertices[triangle*3u+1u], c=vertices[triangle*3u+2u];
     if (!hybridTriangleFits(a,b,c,float2(p.width,p.height),32.0)) { return; }
     hybridRasterTriangle(a,b,c,triangle+1u,p.doubleSided!=0,p.width,p.height,p.bits,p.reference);
-    hybridRasterPreparedTriangle(screen[lane*3u],screen[lane*3u+1u],screen[lane*3u+2u],triangle+1u,p.doubleSided!=0,
-        p.width,p.height,p.bits,p.prepared,p.incrementalDepth!=0);
+    if (p.incrementalDepth >= 5u) {
+        hybridRasterPreparedTriangleVariant(screen[lane*3u],screen[lane*3u+1u],screen[lane*3u+2u],triangle+1u,
+            p.doubleSided!=0,p.width,p.height,p.bits,p.prepared,p.incrementalDepth - 4u);
+    } else {
+        hybridRasterPreparedTriangle(screen[lane*3u],screen[lane*3u+1u],screen[lane*3u+2u],triangle+1u,p.doubleSided!=0,
+            p.width,p.height,p.bits,p.prepared,p.incrementalDepth!=0);
+    }
 }
 
 import StreamRasterWorkBins;
@@ -92,10 +97,19 @@ void verifyWorkloadMain(uint3 group : SV_GroupID, uniform ProbePush p)
             pixels[i] = 0;
         }
         DeviceMemoryBarrier();
+        StreamRasterTriangleWorkload detailed = workloadTriangleDetailed(
+            hybridPrepareVertex(a,float2(p.width,p.height),p.bits).position,
+            hybridPrepareVertex(b,float2(p.width,p.height),p.bits).position,
+            hybridPrepareVertex(c,float2(p.width,p.height),p.bits).position,p.doubleSided!=0,p.width,p.height,p.bits);
         uint64_t4 count = workloadTriangle(hybridPrepareVertex(a,float2(p.width,p.height),p.bits).position,
             hybridPrepareVertex(b,float2(p.width,p.height),p.bits).position,
             hybridPrepareVertex(c,float2(p.width,p.height),p.bits).position,p.doubleSided!=0,p.width,p.height,p.bits);
-        errors += count.y != reference || count.x < reference ? 1u : 0u;
+        bool reasonValid = (detailed.reason == kWorkloadReasonAccepted)
+            ? (detailed.visits > 0 && detailed.visits == detailed.width * detailed.rows)
+            : (detailed.reason <= kWorkloadReasonDegeneratePlane && detailed.visits == 0 && detailed.covered == 0);
+        errors += count.y != reference || count.x < reference ||
+            detailed.visits != count.x || detailed.covered != count.y ||
+            detailed.rows != count.z || detailed.width != count.w || !reasonValid ? 1u : 0u;
         total += reference;
     }
     result[0] = errors;

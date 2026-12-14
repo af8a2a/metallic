@@ -1162,8 +1162,24 @@ private:
         return hybridRasterizer_ && (hybridRasterEnabled() || tessellationEnabled()) && boolProperty(&properties(), "clusterPrebin", true);
     }
 
+    std::optional<uint32_t> requestedSoftwareRasterFastPath() const
+    {
+        const auto found = properties().find("softwareRasterFastPath");
+        if (found == properties().end() || found->is_null()) { return 0u; }
+        if (!found->is_string()) { return std::nullopt; }
+        const std::string& value = found->get_ref<const std::string&>();
+        if (value.empty() || value == "off" || value == "reference") { return 0u; }
+        if (value == "micro") { return 1u; }
+        if (value == "scanline") { return 2u; }
+        if (value == "adaptive") { return 3u; }
+        return std::nullopt;
+    }
+
     size_t softwareRasterMode() const
     {
+        if (const auto fastPath = requestedSoftwareRasterFastPath(); fastPath && *fastPath != 0u) {
+            return 8u + *fastPath; // 9 = micro, 10 = scanline, 11 = adaptive
+        }
         const auto group = properties().find("benchmarkSoftwareGroupSize");
         if (group != properties().end() && group->is_number_unsigned()) {
             const auto size = group->get<uint32_t>();
@@ -1183,10 +1199,13 @@ private:
     {
         const size_t mode = softwareRasterMode();
         const char* entries[] = {"streamClusterRasterMain", "streamClusterRasterLegacyMain", "streamClusterRasterPlaneMain",
-            "streamClusterRasterCooperativeMain", "streamClusterRasterWorkBinsMain", "streamClusterRasterWorkControlMain", "streamClusterRasterGroup32Main", "streamClusterRasterGroup64Main", "streamClusterRasterGroup128Main"};
+            "streamClusterRasterCooperativeMain", "streamClusterRasterWorkBinsMain", "streamClusterRasterWorkControlMain",
+            "streamClusterRasterGroup32Main", "streamClusterRasterGroup64Main", "streamClusterRasterGroup128Main",
+            "streamClusterRasterGroup32MicroMain", "streamClusterRasterGroup32ScanlineMain", "streamClusterRasterGroup32AdaptiveMain"};
         const std::string module = mode >= 6 ? "Features/GPUDriven/GPUDrivenStreamGroupRaster" : mode >= 4 ? "Features/GPUDriven/GPUDrivenStreamWorkRaster" : kMeshletStreamShaderModuleName;
         const auto hash = shaderHashes_.find(module + "." + entries[mode]);
-        return {{"mode", mode}, {"groupSize", mode == 6 ? 32u : mode == 7 ? 64u : 128u}, {"subgroupSize", device_ ? device_->capabilities().subgroupSize : 0u}, {"module", module}, {"entryPoint", entries[mode]},
+        const char* fastPathName = mode == 9 ? "micro" : mode == 10 ? "scanline" : mode == 11 ? "adaptive" : "off";
+        return {{"mode", mode}, {"groupSize", (mode == 6 || mode >= 9) ? 32u : mode == 7 ? 64u : 128u}, {"fastPath", fastPathName}, {"subgroupSize", device_ ? device_->capabilities().subgroupSize : 0u}, {"module", module}, {"entryPoint", entries[mode]},
             {"spirvFnv1a64", hash == shaderHashes_.end() ? "" : hash->second},
             {"thresholdPixels", softwareRasterMaxPixels()}, {"prebin", clusterPrebinEnabled()},
             {"candidateCapacity", hybridRasterizer_ ? hybridRasterizer_->clusterCapacity() : 0u},
@@ -1549,16 +1568,22 @@ private:
         if (supportsHzbSpdWaveOps(device.capabilities())) {
             shaderJobs.push_back({kHZBSPDModule, kHZBSPDEntryPoint, false, &hzbSpdWaveShader_, &spdWaveDefine, false});
         }
-        static constexpr std::array<const char*, 9> kStreamClusterRasterEntries = {
+        static constexpr std::array<const char*, 12> kStreamClusterRasterEntries = {
             "streamClusterRasterMain", "streamClusterRasterLegacyMain", "streamClusterRasterPlaneMain",
             "streamClusterRasterCooperativeMain", "streamClusterRasterWorkBinsMain", "streamClusterRasterWorkControlMain",
             "streamClusterRasterGroup32Main", "streamClusterRasterGroup64Main", "streamClusterRasterGroup128Main",
+            "streamClusterRasterGroup32MicroMain", "streamClusterRasterGroup32ScanlineMain", "streamClusterRasterGroup32AdaptiveMain",
         };
         static constexpr std::array<const char*, 2> kStreamWorkloadEntries = {
             "streamWorkloadResetMain", "streamWorkloadMain",
         };
-        std::array<bool, 9> enabledStreamRasterEntries{};
+        std::array<bool, 12> enabledStreamRasterEntries{};
         if (useHybridRaster) {
+            const auto fastPath = requestedSoftwareRasterFastPath();
+            if (!fastPath) {
+                log = "VisibilityBufferPass: unknown softwareRasterFastPath (expected off, micro, scanline, or adaptive)";
+                return makeError(Error::InvalidArgument);
+            }
             shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterPrepareMain", false, &streamClusterPrepareShader_, nullptr, false});
             shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterCullMain", false, &streamClusterCullShader_, nullptr, false});
             shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterBinMain", false, &streamClusterBinShader_, nullptr, false});
@@ -1566,7 +1591,13 @@ private:
             shaderJobs.push_back({kMeshletStreamShaderModuleName, "streamClusterBinP0Main", false, &streamClusterBinP0Shader_, nullptr, false});
             const char* experiment = std::getenv("METALLIC_SW_GROUP_EXPERIMENT");
             const bool experiments = experiment && std::strcmp(experiment, "1") == 0;
+            const bool compileFastPaths = experiments || *fastPath != 0u ||
+                boolProperty(&properties(), "softwareRasterCompileFastPathVariants", false);
             const bool supportsWave32 = supportsStreamRasterWave32(device);
+            if (*fastPath != 0u && !supportsWave32) {
+                log = "softwareRasterFastPath requires fixed wave32";
+                return makeError(Error::Unsupported);
+            }
             for (size_t i = 0; i < streamClusterRasterShaders_.size(); ++i) {
                 if (i >= 6) {
                     if (!supportsWave32) {
@@ -1576,7 +1607,11 @@ private:
                         }
                         continue; // Production falls back to the 128-thread path.
                     }
-                    if (i != 6 && !experiments) { continue; }
+                    if (i >= 9) {
+                        if (!compileFastPaths) { continue; }
+                    } else if (i != 6 && !experiments) {
+                        continue;
+                    }
                 }
                 enabledStreamRasterEntries[i] = true;
                 shaderJobs.push_back({
@@ -2970,7 +3005,8 @@ private:
                 result = recordPrivateBufferComputeStages(commandBuffer, hybridRasterizer_->workloadBuffer(), workload);
                 if (!result) { return result; }
                 const DebugResourceBinding resource{.id = "hybrid." + context.passName() + ".workload",
-                    .buffer = &hybridRasterizer_->workloadBuffer(), .state = ResourceState::General, .size = 128};
+                    .buffer = &hybridRasterizer_->workloadBuffer(), .state = ResourceState::General,
+                    .size = VisibilityHybridRasterizer::kWorkloadBufferBytes};
                 auto identity = softwareRasterIdentity();
                 identity["counterSemantics"] = "Coverage replay; atomic attempts, not winning writes; diagnostic timings excluded";
                 identity["exactCoverageSupported"] = softwareRasterMode() >= 4;
@@ -2992,6 +3028,7 @@ private:
             commands.beginDebugLabel({.name = "Hybrid raster: stream software clusters"});
             // Fixed wave32 devices use the validated 32-thread strided kernel.
             // WorkControl 128 and the other comparison kernels remain explicit references.
+            if (!requestedSoftwareRasterFastPath()) { return makeError(Error::InvalidArgument); }
             const size_t rasterMode = softwareRasterMode();
             if (!streamClusterRasterPipelines_[rasterMode]) { return makeError(Error::Unsupported); }
 
@@ -4047,12 +4084,12 @@ private:
     std::unique_ptr<ShaderModule> streamClusterBinP0Shader_;
     std::unique_ptr<ShaderModule> streamClusterCullShader_;
     std::unique_ptr<ShaderModule> streamClusterCullP0Shader_;
-    std::array<std::unique_ptr<ShaderModule>, 9> streamClusterRasterShaders_;
+    std::array<std::unique_ptr<ShaderModule>, 12> streamClusterRasterShaders_;
     std::unique_ptr<ComputePipeline> streamClusterBinPipeline_;
     std::unique_ptr<ComputePipeline> streamClusterBinP0Pipeline_;
     std::unique_ptr<ComputePipeline> streamClusterCullPipeline_;
     std::unique_ptr<ComputePipeline> streamClusterCullP0Pipeline_;
-    std::array<std::unique_ptr<ComputePipeline>, 9> streamClusterRasterPipelines_;
+    std::array<std::unique_ptr<ComputePipeline>, 12> streamClusterRasterPipelines_;
     ResourceLease streamHybridQueueHandle_;
     std::unique_ptr<Buffer> materialTextureRemapBuffer_;
     std::unique_ptr<Buffer> tessellationBuffer_;
