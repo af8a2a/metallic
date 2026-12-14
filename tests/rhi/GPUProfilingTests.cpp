@@ -257,6 +257,56 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(GPUProfileBudgetTest);
 
+class MultiNodeSequentialProfileBudgetTest final : public RHITest {
+public:
+    MultiNodeSequentialProfileBudgetTest()
+    {
+        type = RHITestType::Command;
+        name = "gpu_profiling_multi_node_sequential_budget";
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        if (!context.device.capabilities().timestampQueries) { return RHITestResult::skip("timestamp queries unavailable"); }
+        render::registerRenderGraphPassType("ProfileBudgetPass", "Profiling scope budget test", [] { return std::make_unique<ProfileBudgetPass>(); });
+        render::RenderGraph graph;
+        constexpr uint32_t kNodeCount = 3u;
+        constexpr uint32_t kScopesPerNode = 150u; // 3 * 150 = 450 > old 256-section shared sequential pool
+        for (uint32_t i = 0; i < kNodeCount; ++i) {
+            const std::string nodeName = "Arm" + std::to_string(i);
+            graph.addNode("ProfileBudgetPass", nodeName, {{"scopes", kScopesPerNode}});
+            graph.markOutput(nodeName + ".data");
+        }
+        render::RenderGraphExecutor executor;
+        std::string log;
+        auto result = executor.compile(context.device, graph, 1, 1, log);
+        if (!result) { return RHITestResult::fail(log); }
+        result = executor.execute({.graphicsQueue = &context.graphicsQueue});
+        if (result) { result = executor.waitForSubmittedWork(5'000'000'000ull); }
+        if (!result) { return RHITestResult::fail(toString(result)); }
+        std::vector<render::RenderGraphExecutionStats> completed;
+        result = executor.collectCompletedGpuExecutionStats().transform([&](auto value) { completed = std::move(value); });
+        if (!result || completed.size() != 1 || !completed[0].gpuTimingAvailable || completed[0].profilingOverflow) {
+            return RHITestResult::fail("multi-node sequential GPU profile overflowed or lost timing");
+        }
+        const auto& frame = completed[0];
+        if (frame.nodes.size() != kNodeCount) {
+            return RHITestResult::fail("unexpected profiled node count");
+        }
+        for (const auto& node : frame.nodes) {
+            if (!node.gpuTimingAvailable || node.sections.size() < kScopesPerNode + 1u) {
+                return RHITestResult::fail("sequential node lost GPU timing or nested sections");
+            }
+            for (const auto& section : node.sections) {
+                if (!section.cpuOnly && (!section.gpuTimingAvailable || !std::isfinite(section.gpuMilliseconds) || section.gpuMilliseconds < 0.0)) {
+                    return RHITestResult::fail("sequential multi-node section lost GPU timestamp");
+                }
+            }
+        }
+        return RHITestResult::pass();
+    }
+};
+METALLIC_REGISTER_RHI_TEST(MultiNodeSequentialProfileBudgetTest);
+
 METALLIC_REGISTER_RHI_TEST(GPUClockCalibrationTest);
 METALLIC_REGISTER_RHI_TEST(RenderGraphGPUProfilingTest);
 

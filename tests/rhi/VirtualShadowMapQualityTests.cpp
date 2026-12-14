@@ -1233,8 +1233,8 @@ public:
                                 {"smrtTemporalEnabled",false},{"smrtTemporalMaxFrames",32},{"compactOutputs",compact},
                                 {"debugOutput",debug},
                                 {"benchmarkProjectionStatistics",arm==2},
-                                {"benchmarkCPUProfile",false},{"benchmarkGPUProfile",false},
-                                {"benchmarkProjectionProfile",arm==0},{"benchmarkGPUWork",true}};
+                                {"benchmarkCPUProfile",false},{"benchmarkGPUProfile",layered_},
+                                {"benchmarkProjectionProfile",layered_ || arm==0},{"benchmarkGPUWork",true}};
                             if (arm == referenceArm) {
                                 settings["pointLightFaceSelection"] = false;
                                 settings["localSMRTStateReuse"] = false;
@@ -1356,10 +1356,16 @@ public:
                                     localLayers[publicLayers[index]] |= localFaces[index] && baseline.statistics[index][11] != 0u;
                                 }
                             }
+                            Json profiledArms = Json::array();
+                            if (layered_) {
+                                for (const char* armName : names) { profiledArms.push_back(armName); }
+                            } else {
+                                profiledArms.push_back(names[0]);
+                            }
                             report["frames"].push_back({{"name",phase},{"statistics",baseline.statistics},{"memory",Json::object()},
                                 {"admittedLights",baseline.header.admittedCount},{"budgetDroppedLights",baseline.header.budgetDroppedCount},
                                 {"totalFaces",baseline.header.totalFaces},
-                                {"gpuProfilingArms",Json::array({names[0]})},{"profilingOverflow",timings.profilingOverflow},
+                                {"gpuProfilingArms",std::move(profiledArms)},{"profilingOverflow",timings.profilingOverflow},
                                 {"smrtTemporalEnabled",filter=="smrt" && frame>=3}});
                             auto& frameReport = report["frames"].back();
                             if (refinedReceiver_) {
@@ -1568,12 +1574,23 @@ public:
                                 } else if (filter == "smrt" && frame <= 4) {
                                     require(image.memory[6] > 0, phase + ": temporal progression did not allocate light histories");
                                 }
-                                if (arm == 0) {
+                                if (layered_ || arm == 0) {
                                     const auto node = std::ranges::find(timings.nodes, names[arm], &RenderGraphNodeExecutionStat::name);
                                     require(node != timings.nodes.end(), phase + ": projection GPU profiling node is missing");
                                     uint32_t onePassScopes = 0, faceScopes = 0;
+                                    uint32_t staticRasterScopes = 0, dynamicRasterScopes = 0;
                                     double projectionMs = 0;
                                     for (const auto& section : node->sections) {
+                                        if (layered_ && !section.cpuOnly) {
+                                            const bool validSection = section.gpuTimingAvailable &&
+                                                std::isfinite(section.gpuMilliseconds) && section.gpuMilliseconds >= 0;
+                                            require(validSection, phase + ": " + names[arm] + "/" + section.name +
+                                                " invalid benchmarkGPUProfile scope (profilingOverflow=" +
+                                                std::to_string(timings.profilingOverflow) + ", sections=" +
+                                                std::to_string(node->sections.size()) + ")");
+                                            staticRasterScopes += section.name == "VSM static raster";
+                                            dynamicRasterScopes += section.name == "VSM dynamic raster and restore";
+                                        }
                                         if (section.name != "VSM one-pass projection" && section.name != "VSM projection") { continue; }
                                         const bool valid = !section.cpuOnly && section.gpuTimingAvailable &&
                                             std::isfinite(section.gpuMilliseconds) && section.gpuMilliseconds >= 0;
@@ -1595,7 +1612,8 @@ public:
                                     }
                                     const bool onePass = arm != 2 && activeFaces > 1;
                                     frameReport["projectionGPU"][names[arm]] = {{"onePassScopes",onePassScopes},{"faceScopes",faceScopes},
-                                        {"activeFaces",activeFaces},{"gpuMs",projectionMs}};
+                                        {"staticRasterScopes",staticRasterScopes},{"dynamicRasterScopes",dynamicRasterScopes},
+                                        {"sectionCount",node->sections.size()},{"activeFaces",activeFaces},{"gpuMs",projectionMs}};
                                     save();
                                     require(onePassScopes == (onePass ? 1u : 0u) && faceScopes == (onePass ? 0u : activeFaces),
                                         phase + ": projection did not select the requested GPU dispatch path");
