@@ -1057,7 +1057,7 @@ class CommandBuffer {
     [[nodiscard]] Result<> copyBufferToTexture(const BufferTextureRegion& desc);
     // Copy multiple regions (e.g., all mip levels of one image) in a single
     // command. Every region must target the same Texture on this device.
-    [[nodiscard]] Result<> copyBufferToTexture(std::span<const BufferTextureRegion> regions);
+    [[nodiscard]] Result<> copyBufferToTextureRegions(std::span<const BufferTextureRegion> regions);
     [[nodiscard]] Result<> clearColorTexture(Texture& texture, TextureLayout layout, const ColorValue& color = {});
     [[nodiscard]] Result<> clearColorTexture(Texture& texture, TextureLayout layout, const ColorValue& color,
         const TextureSubresourceRange& range);

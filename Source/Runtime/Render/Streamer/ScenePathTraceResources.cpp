@@ -3063,7 +3063,7 @@ struct ScenePathTraceResources::Impl {
                     .baseLayer = 0,
                 };
             }
-            if (auto commandResult = commandBuffer.copyBufferToTexture({regions, mipCount}); !commandResult) {
+            if (auto commandResult = commandBuffer.copyBufferToTextureRegions({regions, mipCount}); !commandResult) {
                 return commandResult;
             }
             ++uploadStats.textureCopyCommands;

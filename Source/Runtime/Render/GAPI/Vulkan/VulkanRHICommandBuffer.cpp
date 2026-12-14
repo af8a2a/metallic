@@ -759,7 +759,7 @@ Result<> CommandBuffer::copyBufferToTexture(const BufferTextureRegion& region)
     return copyBufferTexture(region, BufferTextureCopyDirection::ToTexture);
 }
 
-Result<> CommandBuffer::copyBufferToTexture(std::span<const BufferTextureRegion> regions)
+Result<> CommandBuffer::copyBufferToTextureRegions(std::span<const BufferTextureRegion> regions)
 {
     if (!validCommandRecording(impl_.get(), recording_) ||
         regions.empty() ||

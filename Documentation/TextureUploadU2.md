@@ -6,7 +6,7 @@ This document specifies the U2 texture upload architecture, configurable A/B con
 
 ### 1.1 Per-Image Multi-Mip Copy Merge
 
-- Added [`CommandBuffer::copyBufferToTexture(std::span<const BufferTextureRegion>)`](../Source/Runtime/Render/GAPI/RHI.h) implemented in [`VulkanRHICommandBuffer.cpp`](../Source/Runtime/Render/GAPI/Vulkan/VulkanRHICommandBuffer.cpp).
+- Added [`CommandBuffer::copyBufferToTextureRegions(std::span<const BufferTextureRegion>)`](../Source/Runtime/Render/GAPI/RHI.h) implemented in [`VulkanRHICommandBuffer.cpp`](../Source/Runtime/Render/GAPI/Vulkan/VulkanRHICommandBuffer.cpp).
 - Validates the entire region span at the boundary (non-empty, active recording, identical target `Texture` on the same device, non-zero extents, valid transfer-source buffer slices and layouts), deduplicates staging buffer retention across consecutive mip regions, and issues a single `vkCmdCopyMemoryToImageKHR` with `regionCount = regions.size()`.
 - [`ScenePathTraceResources`](../Source/Runtime/Render/Streamer/ScenePathTraceResources.cpp) merges all mip uploads of each texture into one multi-region copy command when `materialTextureMergeMipCopies` is `true` (default), reducing copy commands from `totalMipRegions` (~44,140 on ZorahFull) to `residentImageCount` (~4,418 on ZorahFull). Both initial scene upload and dynamic texture mip migration (`pumpTextureMigration`) use this merged path.
 
@@ -28,7 +28,7 @@ This document specifies the U2 texture upload architecture, configurable A/B con
 | --- | --- | --- | --- |
 | `materialTextureUploadBatchRegions` | `128` | `[1, 4096]` | Maximum mip/buffer regions accumulated before flushing an upload batch (supports `128 / 512 / 1024` A/B matrix while preserving safe default). |
 | `materialTextureUploadBatchMiB` | `64` | `[1, 64]` | Maximum bytes per upload batch **and** `SceneUploadStagingArena` page size (`16 / 32 / 64 MiB`). Capped at `64 MiB` at the boundary so peak staging never expands beyond the original `3 * 64 MiB` ceiling. |
-| `materialTextureMergeMipCopies` | `true` | `bool` | Enables per-image multi-region `copyBufferToTexture(span)` (set `false` for unmerged A/B equivalence baselines). |
+| `materialTextureMergeMipCopies` | `true` | `bool` | Enables per-image multi-region `copyBufferToTextureRegions(span)` (set `false` for unmerged A/B equivalence baselines). |
 
 Invalid types or out-of-range values fail fast with `Error::InvalidArgument`. `pendingUploadByteSize()` tracks `max(sum(payloadBytes), stagingArena.usedBytes())` so inter-texture alignment padding cannot spill an extra staging page.
 
@@ -52,7 +52,7 @@ MetallicRHITestsStreamingRT.exe --rhi-bindless --rhi-validation `
 Covered regressions in [`tests/rhi/Ktx2TextureTests.cpp`](../tests/rhi/Ktx2TextureTests.cpp) and [`tests/rhi/SceneUploadTests.cpp`](../tests/rhi/SceneUploadTests.cpp):
 
 - `RHIRendering.ktx2_u2_batch_merge_reuse_and_ab`:
-  - Direct `CommandBuffer::copyBufferToTexture(span)` boundary validation and bit-exact per-mip FNV-1a byte hash parity vs single-mip copies across BC4 (`131x73`), BC5 (`67x35`), BC7 sRGB (`128x128`), BC7 linear (`7x5` NPOT), and RGBA8 (`65x33`) all the way to `1x1` mips.
+  - Direct `CommandBuffer::copyBufferToTextureRegions(span)` boundary validation and bit-exact per-mip FNV-1a byte hash parity vs single-mip copies across BC4 (`131x73`), BC5 (`67x35`), BC7 sRGB (`128x128`), BC7 linear (`7x5` NPOT), and RGBA8 (`65x33`) all the way to `1x1` mips.
   - `ScenePathTraceResources` config boundary validation, bit-exact GPU sampling parity (merged vs unmerged) across BC4/BC5/BC7, swizzles, NPOT, `1x1`, MASK, and BLEND/glass materials, slot reuse (`createdBatchSlots <= 3`), merged barriers (`<= 2 / batch`), and header-time + mid-flight corrupt/truncated KTX2 cleanup & recovery.
   - Local 128-texture (1,280-mip, ~38 MiB) KTX2 `3x3` A/B matrix (`{128, 512, 1024}` regions × `{16, 32, 64}` MiB + unmerged `128x64` control), verifying `selectedMaxDimension == 512`, `peakStagingBytes <= 3 * batchMiB`, P50/P95/max latencies, `firstBatchSubmitToReadyMs`, and `maxPumpStepMs` (`Ktx2U2BatchMatrix.json`).
 - `RHIRendering.ktx2_texture_resources`, `RHIRendering.ktx2_texture_streaming*`, `RHIResource.scene_upload_pipeline`, `RHICommand.bc_texture_padded_upload`.

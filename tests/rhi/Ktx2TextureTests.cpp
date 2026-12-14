@@ -1609,7 +1609,7 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
         const auto directory = std::filesystem::absolute(context.outputDirectory / "ktx2-u2");
         std::filesystem::create_directories(directory);
 
-        // Part A: Direct CommandBuffer::copyBufferToTexture(span) contract +
+        // Part A: Direct CommandBuffer::copyBufferToTextureRegions(span) contract +
         // bit-exact byte hash parity across all mip levels vs single-region copies.
         {
             std::unique_ptr<CommandPool> pool;
@@ -1637,19 +1637,19 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
             require(bool(smallSlice), "U2 smallSlice");
 
             require(commands->begin(), "U2 neg begin");
-            require(hasError(commands->copyBufferToTexture(std::span<const BufferTextureRegion>{}), Error::InvalidArgument),
+            require(hasError(commands->copyBufferToTextureRegions(std::span<const BufferTextureRegion>{}), Error::InvalidArgument),
                 "Empty multi-region copy span accepted");
             const BufferTextureRegion mismatched[] = {
                 {.texture = texA.get(), .buffer = *smallSlice, .width = 4, .height = 4, .mipLevel = 0},
                 {.texture = texB.get(), .buffer = *smallSlice, .width = 2, .height = 2, .mipLevel = 1},
             };
-            require(hasError(commands->copyBufferToTexture(mismatched), Error::InvalidArgument),
+            require(hasError(commands->copyBufferToTextureRegions(mismatched), Error::InvalidArgument),
                 "Multi-region copy targeting two different textures accepted");
             const BufferTextureRegion zeroExtent[] = {
                 {.texture = texA.get(), .buffer = *smallSlice, .width = 4, .height = 4, .mipLevel = 0},
                 {.texture = texA.get(), .buffer = *smallSlice, .width = 0, .height = 2, .mipLevel = 1},
             };
-            require(hasError(commands->copyBufferToTexture(zeroExtent), Error::InvalidArgument),
+            require(hasError(commands->copyBufferToTextureRegions(zeroExtent), Error::InvalidArgument),
                 "Multi-region copy with zero width accepted");
             require(commands->end(), "U2 neg end");
             require(pool->reset(), "U2 neg reset");
@@ -1896,7 +1896,7 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                         });
                     }
                     if (merged) {
-                        require(commands->copyBufferToTexture(regions), "U2 merged copyBufferToTexture");
+                        require(commands->copyBufferToTextureRegions(regions), "U2 merged copyBufferToTextureRegions");
                     } else {
                         for (const auto& region : regions) {
                             require(commands->copyBufferToTexture(region), "U2 single copyBufferToTexture");
