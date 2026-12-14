@@ -1,9 +1,18 @@
 #include "Runtime/Render/Environment/OpenEXRDecode.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void metallicSetError(char* buffer, size_t capacity, const char* message)
+{
+    if (buffer == NULL || capacity == 0) { return; }
+    snprintf(buffer, capacity, "%s", message != NULL ? message : "Unknown OpenEXR error");
+}
+
+#if defined(METALLIC_HAS_OPENEXR_CORE) && METALLIC_HAS_OPENEXR_CORE
 
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -23,10 +32,132 @@ typedef struct MetallicEXRMemoryReader {
     size_t errorCapacity;
 } MetallicEXRMemoryReader;
 
-static void metallicSetError(char* buffer, size_t capacity, const char* message)
+static bool metallicValidateChromaticitiesC(
+    const MetallicEXRChromaticities* c,
+    char* outError,
+    size_t outErrorCapacity)
 {
-    if (buffer == NULL || capacity == 0) { return; }
-    snprintf(buffer, capacity, "%s", message != NULL ? message : "Unknown OpenEXR error");
+    const double vals[8] = {
+        (double)c->redX, (double)c->redY,
+        (double)c->greenX, (double)c->greenY,
+        (double)c->blueX, (double)c->blueY,
+        (double)c->whiteX, (double)c->whiteY
+    };
+    for (int i = 0; i < 8; ++i) {
+        if (!isfinite(vals[i]) || fabs(vals[i]) > 2.0) {
+            metallicSetError(outError, outErrorCapacity, "OpenEXR chromaticities contain non-finite or out-of-range coordinates");
+            return false;
+        }
+    }
+    const double wx = vals[6];
+    const double wy = vals[7];
+    const double wz = 1.0 - wx - wy;
+    if (wx <= 1e-6 || wy <= 1e-6 || wz <= 1e-6) {
+        metallicSetError(outError, outErrorCapacity, "OpenEXR chromaticities white point must lie inside the positive CIE XYZ octant");
+        return false;
+    }
+
+    const double rx = vals[0], ry = vals[1], rz = 1.0 - rx - ry;
+    const double gx = vals[2], gy = vals[3], gz = 1.0 - gx - gy;
+    const double bx = vals[4], by = vals[5], bz = 1.0 - bx - by;
+
+    // SMPTE RP 177-1993: solve C * [Sr, Sg, Sb]^T = [Xw, 1, Zw]^T without dividing by primary y.
+    const double det =
+        rx * (gy * bz - gz * by) -
+        gx * (ry * bz - rz * by) +
+        bx * (ry * gz - rz * gy);
+    if (!isfinite(det) || fabs(det) <= 1e-7) {
+        metallicSetError(outError, outErrorCapacity, "OpenEXR chromaticities primaries are collinear or degenerate");
+        return false;
+    }
+
+    const double Xw = wx / wy;
+    const double Yw = 1.0;
+    const double Zw = wz / wy;
+
+    const double invDet = 1.0 / det;
+    const double sr = (Xw * (gy * bz - gz * by) - gx * (Yw * bz - Zw * by) + bx * (Yw * gz - Zw * gy)) * invDet;
+    const double sg = (rx * (Yw * bz - Zw * by) - Xw * (ry * bz - rz * by) + bx * (ry * Zw - rz * Yw)) * invDet;
+    const double sb = (rx * (gy * Zw - gz * Yw) - gx * (ry * Zw - rz * Yw) + Xw * (ry * gz - rz * gy)) * invDet;
+    if (!isfinite(sr) || !isfinite(sg) || !isfinite(sb) || sr <= 1e-6 || sg <= 1e-6 || sb <= 1e-6) {
+        metallicSetError(outError, outErrorCapacity, "OpenEXR chromaticities white point yields non-positive primary luminance weights");
+        return false;
+    }
+    return true;
+}
+
+static bool metallicReadEXRMetadata(
+    exr_const_context_t exr,
+    int partIndex,
+    MetallicEXRMetadata* metadata,
+    char* outError,
+    size_t outErrorCapacity)
+{
+    memset(metadata, 0, sizeof(*metadata));
+
+    exr_attr_chromaticities_t chroma;
+    memset(&chroma, 0, sizeof(chroma));
+    exr_result_t rv = exr_attr_get_chromaticities(exr, partIndex, "chromaticities", &chroma);
+    if (rv == EXR_ERR_SUCCESS) {
+        metadata->hasChromaticities = true;
+        metadata->chromaticities.redX = chroma.red_x;
+        metadata->chromaticities.redY = chroma.red_y;
+        metadata->chromaticities.greenX = chroma.green_x;
+        metadata->chromaticities.greenY = chroma.green_y;
+        metadata->chromaticities.blueX = chroma.blue_x;
+        metadata->chromaticities.blueY = chroma.blue_y;
+        metadata->chromaticities.whiteX = chroma.white_x;
+        metadata->chromaticities.whiteY = chroma.white_y;
+        if (!metallicValidateChromaticitiesC(&metadata->chromaticities, outError, outErrorCapacity)) {
+            return false;
+        }
+    } else if (rv != EXR_ERR_NO_ATTR_BY_NAME) {
+        metallicSetError(outError, outErrorCapacity, "Malformed OpenEXR 'chromaticities' header attribute");
+        return false;
+    }
+
+    float whiteLuminance = 0.0f;
+    rv = exr_attr_get_float(exr, partIndex, "whiteLuminance", &whiteLuminance);
+    if (rv == EXR_ERR_SUCCESS) {
+        if (!isfinite(whiteLuminance) || whiteLuminance <= 0.0f) {
+            metallicSetError(outError, outErrorCapacity, "OpenEXR 'whiteLuminance' header attribute must be finite and positive");
+            return false;
+        }
+        metadata->hasWhiteLuminance = true;
+        metadata->whiteLuminance = whiteLuminance;
+    } else if (rv != EXR_ERR_NO_ATTR_BY_NAME) {
+        metallicSetError(outError, outErrorCapacity, "Malformed OpenEXR 'whiteLuminance' header attribute");
+        return false;
+    }
+
+    int32_t acesFlag = 0;
+    rv = exr_attr_get_int(exr, partIndex, "acesImageContainerFlag", &acesFlag);
+    if (rv == EXR_ERR_SUCCESS) {
+        metadata->hasAcesImageContainerFlag = true;
+        metadata->acesImageContainerFlag = acesFlag;
+    } else if (rv != EXR_ERR_NO_ATTR_BY_NAME) {
+        metallicSetError(outError, outErrorCapacity, "Malformed OpenEXR 'acesImageContainerFlag' header attribute");
+        return false;
+    }
+
+    const char* colorSpaceAttrNames[3] = { "ocio:colorSpace", "colorSpace", "colorspace" };
+    for (int i = 0; i < 3; ++i) {
+        int32_t length = 0;
+        const char* value = NULL;
+        rv = exr_attr_get_string(exr, partIndex, colorSpaceAttrNames[i], &length, &value);
+        if (rv == EXR_ERR_SUCCESS && value != NULL && length > 0) {
+            size_t copyLen = (size_t)length;
+            if (copyLen >= sizeof(metadata->colorSpaceName)) {
+                copyLen = sizeof(metadata->colorSpaceName) - 1u;
+            }
+            memcpy(metadata->colorSpaceName, value, copyLen);
+            metadata->colorSpaceName[copyLen] = '\0';
+            metadata->hasColorSpaceName = true;
+            break;
+        }
+    }
+
+    return true;
 }
 
 static void metallicEXRErrorCallback(exr_const_context_t ctxt, exr_result_t code, const char* msg)
@@ -118,10 +249,11 @@ static exr_result_t metallicDecodeChunkToRgba(
     for (int i = 0; i < decoder.channel_count; ++i) {
         exr_coding_channel_info_t* ch = &decoder.channels[i];
         int slot = metallicMatchChannelSlot(ch->channel_name);
+        int isLuma = 0;
         if (slot == 4) {
             if (!hasRgb) {
                 slot = 0;
-                *outSawLuma = 1;
+                isLuma = 1;
             } else {
                 slot = -1;
             }
@@ -130,7 +262,8 @@ static exr_result_t metallicDecodeChunkToRgba(
             (ch->data_type == EXR_PIXEL_HALF || ch->data_type == EXR_PIXEL_FLOAT) &&
             ch->x_samples == 1 && ch->y_samples == 1) {
             assigned[slot] = 1;
-            if (slot < 3) { *outSawRgb = 1; }
+            if (isLuma) { *outSawLuma = 1; }
+            else if (slot < 3) { *outSawRgb = 1; }
             if (slot == 3) { *outSawAlpha = 1; }
             ch->user_data_type = EXR_PIXEL_FLOAT;
             ch->user_bytes_per_element = (int16_t)sizeof(float);
@@ -152,12 +285,13 @@ static exr_result_t metallicDecodeChunkToRgba(
     return rv;
 }
 
-bool metallicDecodeOpenEXRMemory(
+bool metallicDecodeOpenEXRMemoryWithMetadata(
     const uint8_t* data,
     size_t size,
     float** outRgbaPixels,
     uint32_t* outWidth,
     uint32_t* outHeight,
+    MetallicEXRMetadata* outMetadata,
     char* outError,
     size_t outErrorCapacity)
 {
@@ -165,6 +299,7 @@ bool metallicDecodeOpenEXRMemory(
     if (outRgbaPixels != NULL) { *outRgbaPixels = NULL; }
     if (outWidth != NULL) { *outWidth = 0; }
     if (outHeight != NULL) { *outHeight = 0; }
+    if (outMetadata != NULL) { memset(outMetadata, 0, sizeof(*outMetadata)); }
     if (data == NULL || size < 8 || outRgbaPixels == NULL || outWidth == NULL || outHeight == NULL) {
         metallicSetError(outError, outErrorCapacity, "Invalid OpenEXR decode arguments");
         return false;
@@ -193,6 +328,12 @@ bool metallicDecodeOpenEXRMemory(
     }
 
     const int partIndex = 0;
+    MetallicEXRMetadata metadata;
+    if (!metallicReadEXRMetadata(exr, partIndex, &metadata, outError, outErrorCapacity)) {
+        exr_finish(&exr);
+        return false;
+    }
+
     exr_storage_t storage = EXR_STORAGE_LAST_TYPE;
     exr_attr_box2i_t dataWindow;
     memset(&dataWindow, 0, sizeof(dataWindow));
@@ -206,7 +347,7 @@ bool metallicDecodeOpenEXRMemory(
         return false;
     }
     if (storage != EXR_STORAGE_SCANLINE && storage != EXR_STORAGE_TILED) {
-        metallicSetError(outError, outErrorCapacity, "Deep OpenEXR images are not supported for environments");
+        metallicSetError(outError, outErrorCapacity, "Deep OpenEXR images are not supported");
         exr_finish(&exr);
         return false;
     }
@@ -295,10 +436,61 @@ bool metallicDecodeOpenEXRMemory(
         }
     }
 
+    metadata.sawRgb = sawRgb != 0;
+    metadata.sawAlpha = sawAlpha != 0;
+    metadata.sawLuma = sawLuma != 0;
+    if (outMetadata != NULL) { *outMetadata = metadata; }
     *outRgbaPixels = pixels;
     *outWidth = width;
     *outHeight = height;
     return true;
+}
+
+#else
+
+bool metallicDecodeOpenEXRMemoryWithMetadata(
+    const uint8_t* data,
+    size_t size,
+    float** outRgbaPixels,
+    uint32_t* outWidth,
+    uint32_t* outHeight,
+    MetallicEXRMetadata* outMetadata,
+    char* outError,
+    size_t outErrorCapacity)
+{
+    (void)data;
+    (void)size;
+    if (outRgbaPixels != NULL) { *outRgbaPixels = NULL; }
+    if (outWidth != NULL) { *outWidth = 0; }
+    if (outHeight != NULL) { *outHeight = 0; }
+    if (outMetadata != NULL) { memset(outMetadata, 0, sizeof(*outMetadata)); }
+    metallicSetError(
+        outError,
+        outErrorCapacity,
+        "OpenEXRCore is unavailable in this build (External/OpenUSD OpenEXRCoreUnity.h not present)");
+    return false;
+}
+
+#endif
+
+bool metallicDecodeOpenEXRMemory(
+    const uint8_t* data,
+    size_t size,
+    float** outRgbaPixels,
+    uint32_t* outWidth,
+    uint32_t* outHeight,
+    char* outError,
+    size_t outErrorCapacity)
+{
+    return metallicDecodeOpenEXRMemoryWithMetadata(
+        data,
+        size,
+        outRgbaPixels,
+        outWidth,
+        outHeight,
+        NULL,
+        outError,
+        outErrorCapacity);
 }
 
 void metallicFreeOpenEXRPixels(float* pixels)

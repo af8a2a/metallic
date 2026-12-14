@@ -1,6 +1,8 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/Core/OpenEXRColor.h"
 #include "Runtime/Render/Core/SceneColorConversion.h"
+#include "Runtime/Render/Environment/OpenEXRDecode.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/Core/ComputeResourceEncoder.h"
@@ -20,7 +22,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <bit>
@@ -171,6 +175,7 @@ struct ScenePathTraceMaterialTexture {
     uint32_t residentFirstMip = 0;
     uint64_t byteSize = 4;
     Format format = Format::RGBA8Unorm;
+    std::optional<ColorPrimaries> exrResolvedPrimaries;
     ResourceState state = ResourceState::Undefined;
     bool uploaded = false;
 };
@@ -198,6 +203,8 @@ struct DecodedMaterialTexture {
     std::vector<uint8_t> pixels;
     uint32_t width = 0;
     uint32_t height = 0;
+    Format format = Format::RGBA8Unorm;
+    scene::RenderImage::EXRDecodeMetadata exrMetadata{};
     std::string label;
     const std::vector<scene::RenderImage::Mip>* preparedMips = nullptr;
 };
@@ -527,6 +534,378 @@ uint64_t rgba8ByteSize(uint32_t width, uint32_t height)
     return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ull;
 }
 
+uint64_t rgba32fByteSize(uint32_t width, uint32_t height)
+{
+    return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 16ull;
+}
+
+bool hasExrExtension(std::string_view uri)
+{
+    if (uri.size() < 4) { return false; }
+    const std::string_view tail = uri.substr(uri.size() - 4);
+    return tail[0] == '.' &&
+        std::tolower(static_cast<unsigned char>(tail[1])) == 'e' &&
+        std::tolower(static_cast<unsigned char>(tail[2])) == 'x' &&
+        std::tolower(static_cast<unsigned char>(tail[3])) == 'r';
+}
+
+bool isExrMaterialSource(const std::vector<uint8_t>* encodedData, const std::filesystem::path& filePath)
+{
+    if (encodedData != nullptr && !encodedData->empty()) {
+        return metallicIsOpenEXRMagic(encodedData->data(), encodedData->size());
+    }
+    if (!filePath.empty()) {
+        if (hasExrExtension(filePath.string())) { return true; }
+        std::ifstream file(filePath, std::ios::binary);
+        uint8_t magic[4]{};
+        if (file.read(reinterpret_cast<char*>(magic), sizeof(magic))) {
+            return metallicIsOpenEXRMagic(magic, sizeof(magic));
+        }
+    }
+    return false;
+}
+
+MetallicEXRMetadata toCExrMetadata(const scene::RenderImage::EXRDecodeMetadata& src)
+{
+    MetallicEXRMetadata dst{};
+    dst.hasChromaticities = src.hasChromaticities;
+    dst.chromaticities = {
+        src.chromaticities[0], src.chromaticities[1],
+        src.chromaticities[2], src.chromaticities[3],
+        src.chromaticities[4], src.chromaticities[5],
+        src.chromaticities[6], src.chromaticities[7],
+    };
+    dst.hasWhiteLuminance = src.hasWhiteLuminance;
+    dst.whiteLuminance = src.whiteLuminance;
+    dst.hasAcesImageContainerFlag = src.hasAcesImageContainerFlag;
+    dst.acesImageContainerFlag = src.acesImageContainerFlag;
+    if (!src.colorSpaceName.empty()) {
+        dst.hasColorSpaceName = true;
+        const size_t copyLen = std::min(src.colorSpaceName.size(), sizeof(dst.colorSpaceName) - 1);
+        std::memcpy(dst.colorSpaceName, src.colorSpaceName.data(), copyLen);
+        dst.colorSpaceName[copyLen] = '\0';
+    }
+    dst.sawRgb = src.sawRgb;
+    dst.sawAlpha = src.sawAlpha;
+    dst.sawLuma = src.sawLuma;
+    return dst;
+}
+
+scene::RenderImage::EXRDecodeMetadata fromCExrMetadata(const MetallicEXRMetadata& src)
+{
+    scene::RenderImage::EXRDecodeMetadata dst;
+    dst.valid = true;
+    dst.hasChromaticities = src.hasChromaticities;
+    dst.chromaticities = {
+        src.chromaticities.redX, src.chromaticities.redY,
+        src.chromaticities.greenX, src.chromaticities.greenY,
+        src.chromaticities.blueX, src.chromaticities.blueY,
+        src.chromaticities.whiteX, src.chromaticities.whiteY,
+    };
+    dst.hasWhiteLuminance = src.hasWhiteLuminance;
+    dst.whiteLuminance = src.whiteLuminance;
+    dst.hasAcesImageContainerFlag = src.hasAcesImageContainerFlag;
+    dst.acesImageContainerFlag = src.acesImageContainerFlag;
+    if (src.hasColorSpaceName) {
+        dst.colorSpaceName = src.colorSpaceName;
+    }
+    dst.sawRgb = src.sawRgb;
+    dst.sawAlpha = src.sawAlpha;
+    dst.sawLuma = src.sawLuma;
+    return dst;
+}
+
+bool decodeExrBytesForMaterial(
+    const uint8_t* encodedPtr,
+    size_t encodedSize,
+    std::string_view label,
+    uint32_t& outWidth,
+    uint32_t& outHeight,
+    std::vector<uint8_t>& outPixels,
+    scene::RenderImage::EXRDecodeMetadata& outMeta,
+    std::string& outWarning)
+{
+    if (!metallicIsOpenEXRMagic(encodedPtr, encodedSize)) {
+        outWarning = "failed to decode OpenEXR material texture '" + std::string(label) +
+            "': invalid OpenEXR magic header";
+        return false;
+    }
+    float* rgbaPixels = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    MetallicEXRMetadata meta{};
+    char errorBuf[256]{};
+    if (!metallicDecodeOpenEXRMemoryWithMetadata(
+            encodedPtr, encodedSize, &rgbaPixels, &width, &height, &meta, errorBuf, sizeof(errorBuf)) ||
+        rgbaPixels == nullptr || width == 0 || height == 0) {
+        if (rgbaPixels != nullptr) { metallicFreeOpenEXRPixels(rgbaPixels); }
+        outWarning = "failed to decode OpenEXR material texture '" + std::string(label) + "'";
+        if (errorBuf[0] != '\0') {
+            outWarning += ": ";
+            outWarning += errorBuf;
+        }
+        return false;
+    }
+    const uint64_t byteSize = rgba32fByteSize(width, height);
+    if (byteSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        metallicFreeOpenEXRPixels(rgbaPixels);
+        outWarning = "decoded OpenEXR material texture is too large";
+        return false;
+    }
+    outWidth = width;
+    outHeight = height;
+    outMeta = fromCExrMetadata(meta);
+    outPixels.resize(static_cast<size_t>(byteSize));
+    std::memcpy(outPixels.data(), rgbaPixels, static_cast<size_t>(byteSize));
+    metallicFreeOpenEXRPixels(rgbaPixels);
+    return true;
+}
+
+bool decodeExrFileForMaterial(
+    const std::filesystem::path& path,
+    std::string_view label,
+    uint32_t& outWidth,
+    uint32_t& outHeight,
+    std::vector<uint8_t>& outPixels,
+    scene::RenderImage::EXRDecodeMetadata& outMeta,
+    std::string& outWarning)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        outWarning = "failed to open OpenEXR material texture '" + path.string() + "'";
+        return false;
+    }
+    const std::streampos endPos = file.tellg();
+    if (endPos <= 0 || static_cast<uint64_t>(endPos) > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        outWarning = "OpenEXR material texture '" + path.string() + "' is empty or too large";
+        return false;
+    }
+    std::vector<uint8_t> encoded(static_cast<size_t>(endPos));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()))) {
+        outWarning = "failed to read OpenEXR material texture '" + path.string() + "'";
+        return false;
+    }
+    return decodeExrBytesForMaterial(
+        encoded.data(), encoded.size(), label, outWidth, outHeight, outPixels, outMeta, outWarning);
+}
+
+std::vector<uint8_t> buildNextRgba32fMip(
+    const uint8_t* sourcePixels,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight)
+{
+    const uint32_t targetWidth = std::max(sourceWidth / 2u, 1u);
+    const uint32_t targetHeight = std::max(sourceHeight / 2u, 1u);
+    std::vector<uint8_t> target(static_cast<size_t>(rgba32fByteSize(targetWidth, targetHeight)));
+    for (uint32_t y = 0; y < targetHeight; ++y) {
+        for (uint32_t x = 0; x < targetWidth; ++x) {
+            double sums[4]{};
+            uint32_t sampleCount = 0;
+            for (uint32_t offsetY = 0; offsetY < 2u; ++offsetY) {
+                const uint32_t sourceY = std::min(y * 2u + offsetY, sourceHeight - 1u);
+                for (uint32_t offsetX = 0; offsetX < 2u; ++offsetX) {
+                    const uint32_t sourceX = std::min(x * 2u + offsetX, sourceWidth - 1u);
+                    const size_t sourceOffset = static_cast<size_t>(sourceY * sourceWidth + sourceX) * 16u;
+                    float sample[4]{};
+                    std::memcpy(sample, sourcePixels + sourceOffset, sizeof(sample));
+                    for (uint32_t c = 0; c < 4u; ++c) { sums[c] += static_cast<double>(sample[c]); }
+                    ++sampleCount;
+                }
+            }
+            float out[4]{};
+            const double invCount = 1.0 / static_cast<double>(sampleCount);
+            for (uint32_t c = 0; c < 4u; ++c) { out[c] = static_cast<float>(sums[c] * invCount); }
+            const size_t targetOffset = static_cast<size_t>(y * targetWidth + x) * 16u;
+            std::memcpy(target.data() + targetOffset, out, sizeof(out));
+        }
+    }
+    return target;
+}
+
+std::vector<DecodedMaterialTexture> buildFloatMaterialMipChain(
+    const uint8_t* pixels,
+    uint32_t width,
+    uint32_t height,
+    std::string_view label)
+{
+    std::vector<DecodedMaterialTexture> mipChain;
+    mipChain.reserve(mipCountForDimensions(width, height));
+
+    DecodedMaterialTexture baseMip;
+    baseMip.width = width;
+    baseMip.height = height;
+    baseMip.format = Format::RGBA32Sfloat;
+    baseMip.label = std::string(label);
+    const uint64_t baseByteSize = rgba32fByteSize(width, height);
+    baseMip.pixels.assign(pixels, pixels + static_cast<size_t>(baseByteSize));
+    mipChain.push_back(std::move(baseMip));
+
+    while (mipChain.back().width > 1 || mipChain.back().height > 1) {
+        const DecodedMaterialTexture& sourceMip = mipChain.back();
+        DecodedMaterialTexture nextMip;
+        nextMip.width = std::max(sourceMip.width / 2u, 1u);
+        nextMip.height = std::max(sourceMip.height / 2u, 1u);
+        nextMip.format = Format::RGBA32Sfloat;
+        nextMip.label = std::string(label);
+        nextMip.pixels = buildNextRgba32fMip(sourceMip.pixels.data(), sourceMip.width, sourceMip.height);
+        mipChain.push_back(std::move(nextMip));
+    }
+    return mipChain;
+}
+
+std::vector<uint8_t> transformFloatPixelsRgb(
+    const uint8_t* sourcePixels,
+    uint32_t width,
+    uint32_t height,
+    const color::Matrix& matrix)
+{
+    const uint64_t byteSize = rgba32fByteSize(width, height);
+    std::vector<uint8_t> out(static_cast<size_t>(byteSize));
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    for (size_t i = 0; i < pixelCount; ++i) {
+        float px[4]{};
+        std::memcpy(px, sourcePixels + i * 16u, sizeof(px));
+        const color::RGB transformed = color::transform(matrix, {px[0], px[1], px[2]});
+        const float dst[4]{transformed[0], transformed[1], transformed[2], px[3]};
+        std::memcpy(out.data() + i * 16u, dst, sizeof(dst));
+    }
+    return out;
+}
+
+struct ImageColorUsage {
+    bool usedAsColorWithoutOverride = false;
+    bool usedAsColorWithExplicitOverride = false;
+    bool usedAsData = false;
+};
+
+ImageColorUsage collectImageColorUsage(const scene::Scene& loadedScene, size_t imageIndex)
+{
+    ImageColorUsage usage;
+    const auto recordTextureInfo = [&](const scene::RenderTextureInfo& info) {
+        if (info.textureIndex < 0 || static_cast<size_t>(info.textureIndex) >= loadedScene.textures().size()) {
+            return;
+        }
+        const int32_t texImage = loadedScene.textures()[static_cast<size_t>(info.textureIndex)].imageIndex;
+        if (texImage < 0 || static_cast<size_t>(texImage) != imageIndex) { return; }
+        if (info.colorMetadata.semantic == TextureSemantic::Data) {
+            usage.usedAsData = true;
+        } else if (info.colorMetadata.source.transfer == TransferFunction::sRGB) {
+            usage.usedAsColorWithoutOverride = true;
+        } else {
+            usage.usedAsColorWithExplicitOverride = true;
+        }
+    };
+    for (const scene::RenderMaterial& material : loadedScene.materials()) {
+        for (const auto* info : {
+                &material.baseColorTexture, &material.metallicRoughnessTexture, &material.normalTexture,
+                &material.displacementTexture, &material.occlusionTexture, &material.emissiveTexture,
+                &material.transmissionTexture, &material.thicknessTexture,
+                &material.diffuseTransmissionTexture, &material.diffuseTransmissionColorTexture,
+                &material.specularTexture, &material.specularColorTexture}) {
+            recordTextureInfo(*info);
+        }
+        for (const auto& customTex : material.customTextures) {
+            recordTextureInfo(customTex);
+        }
+        if (material.terrainLayers) {
+            for (const auto& w : material.terrainLayers->weightMaps) { recordTextureInfo(w); }
+            for (const auto& layer : material.terrainLayers->layers) {
+                recordTextureInfo(layer.baseColor);
+                recordTextureInfo(layer.normal);
+                recordTextureInfo(layer.roughness);
+            }
+        }
+    }
+    for (const scene::RenderDecal& decal : loadedScene.decals()) {
+        if (decal.baseColorTexture >= 0 &&
+            static_cast<size_t>(decal.baseColorTexture) < loadedScene.textures().size() &&
+            loadedScene.textures()[static_cast<size_t>(decal.baseColorTexture)].imageIndex == static_cast<int32_t>(imageIndex)) {
+            usage.usedAsColorWithoutOverride = true;
+        }
+        if (decal.roughnessTexture >= 0 &&
+            static_cast<size_t>(decal.roughnessTexture) < loadedScene.textures().size() &&
+            loadedScene.textures()[static_cast<size_t>(decal.roughnessTexture)].imageIndex == static_cast<int32_t>(imageIndex)) {
+            usage.usedAsData = true;
+        }
+    }
+    return usage;
+}
+
+bool resolveExrMaterialTextureColor(
+    const scene::Scene& loadedScene,
+    size_t imageIndex,
+    std::string_view label,
+    const scene::RenderImage::EXRDecodeMetadata& exrMetadata,
+    const uint8_t* basePixels,
+    uint32_t width,
+    uint32_t height,
+    const std::vector<scene::RenderImage::Mip>* preparedMips,
+    std::optional<ColorPrimaries>& outResolvedPrimaries,
+    std::vector<scene::RenderImage::Mip>& outTransformedMips,
+    std::vector<uint8_t>& outTransformedBase,
+    std::string& log)
+{
+    outResolvedPrimaries.reset();
+    outTransformedMips.clear();
+    outTransformedBase.clear();
+    if (!exrMetadata.valid) { return true; }
+
+    const ImageColorUsage usage = collectImageColorUsage(loadedScene, imageIndex);
+    if (!usage.usedAsColorWithoutOverride) { return true; }
+
+    color::EXRChromaticities srcChroma{};
+    std::string chromaError;
+    if (!color::resolveEXRChromaticities(toCExrMetadata(exrMetadata), std::nullopt, srcChroma, &chromaError)) {
+        appendScenePathTraceWarning(
+            log, "OpenEXR material texture '" + std::string(label) + "': " + chromaError);
+        return false;
+    }
+
+    if (const auto matched = color::matchKnownLinearColorSpace(srcChroma)) {
+        outResolvedPrimaries = matched->primaries;
+        return true;
+    }
+
+    // Custom chromaticities outside the 4-entry GPU primaries table (e.g. Display-P3):
+    // convert linear RGB to the active working color space on CPU unless shared with a Data or explicit-override slot.
+    if (usage.usedAsData || usage.usedAsColorWithExplicitOverride) {
+        appendScenePathTraceWarning(
+            log,
+            "OpenEXR material texture '" + std::string(label) +
+                "' with custom chromaticities is shared across incompatible color/data slots; preserving raw float channels");
+        return true;
+    }
+
+    const SceneWorkingColorSpace workingSpace = sceneWorkingColorSpace();
+    color::Matrix toWorking{};
+    if (!color::computeChromaticitiesToWorkingMatrix(srcChroma, workingSpace, toWorking, &chromaError)) {
+        appendScenePathTraceWarning(
+            log, "OpenEXR material texture '" + std::string(label) + "': " + chromaError);
+        return false;
+    }
+    if (preparedMips != nullptr && !preparedMips->empty()) {
+        outTransformedMips.reserve(preparedMips->size());
+        for (const auto& mip : *preparedMips) {
+            if (mip.pixels.size() < rgba32fByteSize(mip.width, mip.height)) {
+                appendScenePathTraceWarning(
+                    log, "OpenEXR material texture '" + std::string(label) + "' has truncated float mip data");
+                return false;
+            }
+            outTransformedMips.push_back(scene::RenderImage::Mip{
+                .width = mip.width,
+                .height = mip.height,
+                .pixels = transformFloatPixelsRgb(mip.pixels.data(), mip.width, mip.height, toWorking),
+            });
+        }
+    } else if (basePixels != nullptr) {
+        outTransformedBase = transformFloatPixelsRgb(basePixels, width, height, toWorking);
+    }
+    outResolvedPrimaries = workingSpace == SceneWorkingColorSpace::ACEScg
+        ? ColorPrimaries::ACESAP1 : ColorPrimaries::Rec709;
+    return true;
+}
+
 std::vector<uint8_t> buildNextRgba8Mip(
     const uint8_t* sourcePixels,
     uint32_t sourceWidth,
@@ -635,6 +1014,9 @@ bool decodeSceneTexture(
     if (!image.decodedMips.empty()) {
         outTexture.width = image.decodedMips.front().width;
         outTexture.height = image.decodedMips.front().height;
+        outTexture.format = image.decodedFormat == scene::RenderImage::PixelFormat::RGBA32Sfloat
+            ? Format::RGBA32Sfloat : Format::RGBA8Unorm;
+        outTexture.exrMetadata = image.exrMetadata;
         outTexture.preparedMips = &image.decodedMips;
         return outTexture.width > 0 && outTexture.height > 0;
     }
@@ -643,6 +1025,30 @@ bool decodeSceneTexture(
             log,
             image.decodeWarning.empty() ? "failed to decode material texture" : image.decodeWarning);
         return false;
+    }
+
+    std::filesystem::path resolvedPath;
+    if (image.encodedData.empty() && !image.uri.empty() && image.uri.rfind("data:", 0) != 0) {
+        resolvedPath = image.uri;
+        if (resolvedPath.is_relative()) {
+            resolvedPath = loadedScene.filename().parent_path() / resolvedPath;
+        }
+    }
+    if (isExrMaterialSource(image.encodedData.empty() ? nullptr : &image.encodedData, resolvedPath)) {
+        std::string exrWarning;
+        const bool decodedExr = !image.encodedData.empty()
+            ? decodeExrBytesForMaterial(
+                  image.encodedData.data(), image.encodedData.size(), outTexture.label,
+                  outTexture.width, outTexture.height, outTexture.pixels, outTexture.exrMetadata, exrWarning)
+            : decodeExrFileForMaterial(
+                  resolvedPath, outTexture.label,
+                  outTexture.width, outTexture.height, outTexture.pixels, outTexture.exrMetadata, exrWarning);
+        if (!decodedExr) {
+            appendScenePathTraceWarning(log, exrWarning);
+            return false;
+        }
+        outTexture.format = Format::RGBA32Sfloat;
+        return true;
     }
 
     int width = 0;
@@ -666,11 +1072,7 @@ bool decodeSceneTexture(
             appendScenePathTraceWarning(log, "data URI material textures are not supported yet");
             return false;
         }
-        std::filesystem::path imagePath = image.uri;
-        if (imagePath.is_relative()) {
-            imagePath = loadedScene.filename().parent_path() / imagePath;
-        }
-        pixels = stbi_load(imagePath.string().c_str(), &width, &height, &channelCount, 4);
+        pixels = stbi_load(resolvedPath.string().c_str(), &width, &height, &channelCount, 4);
     }
 
     if (pixels == nullptr || width <= 0 || height <= 0) {
@@ -713,6 +1115,8 @@ public:
         bool ok = false;
         uint32_t width = 0;
         uint32_t height = 0;
+        Format format = Format::RGBA8Unorm;
+        scene::RenderImage::EXRDecodeMetadata exrMetadata{};
         std::string label;
         std::vector<scene::RenderImage::Mip> mips;
         std::string warning;
@@ -790,6 +1194,40 @@ private:
             const auto& req = requests_[slot];
             ResultItem item;
             item.label = req.label;
+            if (isExrMaterialSource(req.encodedData, req.filePath)) {
+                uint32_t exrWidth = 0;
+                uint32_t exrHeight = 0;
+                std::vector<uint8_t> exrPixels;
+                const bool decodedExr = (req.encodedData && !req.encodedData->empty())
+                    ? decodeExrBytesForMaterial(
+                          req.encodedData->data(), req.encodedData->size(), req.label,
+                          exrWidth, exrHeight, exrPixels, item.exrMetadata, item.warning)
+                    : decodeExrFileForMaterial(
+                          req.filePath, req.label,
+                          exrWidth, exrHeight, exrPixels, item.exrMetadata, item.warning);
+                if (decodedExr && exrWidth > 0 && exrHeight > 0) {
+                    auto chain = buildFloatMaterialMipChain(exrPixels.data(), exrWidth, exrHeight, req.label);
+                    item.mips.reserve(chain.size());
+                    for (auto& mip : chain) {
+                        item.mips.push_back(scene::RenderImage::Mip{
+                            .width = mip.width,
+                            .height = mip.height,
+                            .pixels = std::move(mip.pixels),
+                        });
+                    }
+                    item.width = exrWidth;
+                    item.height = exrHeight;
+                    item.format = Format::RGBA32Sfloat;
+                    item.ok = true;
+                }
+                item.ready = true;
+                {
+                    std::lock_guard lock(mutex_);
+                    results_[slot] = std::move(item);
+                }
+                cv_.notify_all();
+                continue;
+            }
             int width = 0, height = 0, channelCount = 0;
             stbi_uc* pixels = nullptr;
             if (req.encodedData && !req.encodedData->empty()) {
@@ -860,20 +1298,24 @@ Result<> createMaterialTexture(
     std::string_view label,
     ScenePathTraceMaterialTexture& outTexture,
     std::string& log,
-    const std::vector<scene::RenderImage::Mip>* preparedMips = nullptr)
+    const std::vector<scene::RenderImage::Mip>* preparedMips = nullptr,
+    Format format = Format::RGBA8Unorm)
 {
     if ((pixels == nullptr && (preparedMips == nullptr || preparedMips->empty())) ||
-        width == 0 || height == 0) {
+        width == 0 || height == 0 ||
+        (format != Format::RGBA8Unorm && format != Format::RGBA32Sfloat)) {
         return makeError(Error::InvalidArgument);
     }
 
     outTexture = ScenePathTraceMaterialTexture{};
     outTexture.width = width;
     outTexture.height = height;
-    outTexture.format = Format::RGBA8Unorm;
+    outTexture.format = format;
     std::vector<DecodedMaterialTexture> generatedMipChain;
     if (preparedMips == nullptr || preparedMips->empty()) {
-        generatedMipChain = buildMaterialMipChain(pixels, width, height, label);
+        generatedMipChain = format == Format::RGBA32Sfloat
+            ? buildFloatMaterialMipChain(pixels, width, height, label)
+            : buildMaterialMipChain(pixels, width, height, label);
     }
     const size_t mipCount = preparedMips != nullptr && !preparedMips->empty()
         ? preparedMips->size()
@@ -886,7 +1328,7 @@ Result<> createMaterialTexture(
     outTexture.byteSize = 0;
     const uint64_t uploadAlignment = std::max<uint64_t>(
         device.capabilities().textureUploadBufferOffsetAlignment,
-        1ull);
+        format == Format::RGBA32Sfloat ? 16ull : 1ull);
     uint64_t allocationSize = 0;
     for (uint32_t mipIndex = 0; mipIndex < mipCount; ++mipIndex) {
         const uint32_t mipWidth = preparedMips != nullptr && !preparedMips->empty()
@@ -901,7 +1343,9 @@ Result<> createMaterialTexture(
         ScenePathTraceTextureMipUpload upload;
         upload.width = mipWidth;
         upload.height = mipHeight;
-        upload.byteSize = rgba8ByteSize(mipWidth, mipHeight);
+        upload.byteSize = format == Format::RGBA32Sfloat
+            ? rgba32fByteSize(mipWidth, mipHeight)
+            : rgba8ByteSize(mipWidth, mipHeight);
         upload.bufferOffset = (allocationSize + uploadAlignment - 1u) /
             uploadAlignment * uploadAlignment;
         if (mipPixels.size() < upload.byteSize ||
@@ -1034,11 +1478,18 @@ void stampTextureFormat(SceneMaterialData::TextureInfo& info, const ScenePathTra
     info.sourceLodTerm = makeTextureLodTerm(texture.sourceWidth, texture.sourceHeight);
     info.sourceMipCount = texture.sourceMipCount;
     // KTX2 vkFormat declares the transfer function: sRGB views decode in
-    // hardware, while UNORM KTX2 is already linear. Legacy PNG views
-    // retain their existing shader-side sRGB conversion.
-    uint32_t flags = uint32_t(info.transform0[3]);
-    if (compressedBlockBytes(texture.format) != 0) { flags |= 1u; }
+    // hardware, while UNORM KTX2 and OpenEXR RGBA32Sfloat are already linear.
+    // Legacy PNG views retain their existing shader-side sRGB conversion.
+    const uint32_t originalFlags = uint32_t(info.transform0[3]);
+    uint32_t flags = originalFlags;
+    if (compressedBlockBytes(texture.format) != 0 || texture.format == Format::RGBA32Sfloat) { flags |= 1u; }
     if (normal && texture.format == Format::BC5Unorm) { flags |= 2u; }
+    if (texture.format == Format::RGBA32Sfloat &&
+        texture.exrResolvedPrimaries.has_value() &&
+        (originalFlags & 4u) == 0u &&
+        (originalFlags & 1u) == 0u) {
+        flags = (flags & ~(3u << 3u)) | (static_cast<uint32_t>(*texture.exrResolvedPrimaries) << 3u);
+    }
     info.transform0[3] = float(flags);
 }
 
@@ -1061,7 +1512,7 @@ std::vector<uint32_t> buildTextureFormatFlags(const std::vector<ScenePathTraceMa
     std::vector<uint32_t> flags(textures.size(), 0u);
     for (size_t i = 0; i < textures.size(); ++i) {
         uint32_t value = 0u;
-        if (compressedBlockBytes(textures[i].format) != 0) { value |= 1u; }
+        if (compressedBlockBytes(textures[i].format) != 0 || textures[i].format == Format::RGBA32Sfloat) { value |= 1u; }
         if (textures[i].format == Format::BC5Unorm) { value |= 2u; }
         flags[i] = value;
     }
@@ -2972,16 +3423,48 @@ struct ScenePathTraceResources::Impl {
                         cpuTexturePrefetch->pop();
                         return {};
                     }
+                    std::optional<ColorPrimaries> resolvedPrimaries;
+                    std::vector<scene::RenderImage::Mip> transformedMips;
+                    std::vector<uint8_t> transformedBase;
+                    const std::vector<scene::RenderImage::Mip>* mipsToUpload = &prefetchedCpu->mips;
+                    if (prefetchedCpu->format == Format::RGBA32Sfloat) {
+                        if (!resolveExrMaterialTextureColor(
+                                loadedScene, imageIndex, prefetchedCpu->label, prefetchedCpu->exrMetadata,
+                                nullptr, prefetchedCpu->width, prefetchedCpu->height, &prefetchedCpu->mips,
+                                resolvedPrimaries, transformedMips, transformedBase, log)) {
+                            cpuTexturePrefetch->pop();
+                            return {};
+                        }
+                        if (!transformedMips.empty()) { mipsToUpload = &transformedMips; }
+                    }
                     result = createMaterialTexture(device, stagingArena, nullptr,
                         prefetchedCpu->width, prefetchedCpu->height, prefetchedCpu->label,
-                        materialTexture, log, &prefetchedCpu->mips);
+                        materialTexture, log, mipsToUpload, prefetchedCpu->format);
+                    if (result) { materialTexture.exrResolvedPrimaries = resolvedPrimaries; }
                     cpuTexturePrefetch->pop();
                 } else {
                     DecodedMaterialTexture decodedTexture;
                     if (!decodeSceneTexture(loadedScene,textureIndex,decodedTexture,log) ||
                         (decodedTexture.pixels.empty() && decodedTexture.preparedMips == nullptr)) { return {}; }
-                    result = createMaterialTexture(device,stagingArena,decodedTexture.pixels.data(),
-                        decodedTexture.width,decodedTexture.height,decodedTexture.label,materialTexture,log,decodedTexture.preparedMips);
+                    std::optional<ColorPrimaries> resolvedPrimaries;
+                    std::vector<scene::RenderImage::Mip> transformedMips;
+                    std::vector<uint8_t> transformedBase;
+                    const std::vector<scene::RenderImage::Mip>* mipsToUpload = decodedTexture.preparedMips;
+                    const uint8_t* pixelsToUpload = decodedTexture.pixels.empty() ? nullptr : decodedTexture.pixels.data();
+                    if (decodedTexture.format == Format::RGBA32Sfloat) {
+                        if (!resolveExrMaterialTextureColor(
+                                loadedScene, imageIndex, decodedTexture.label, decodedTexture.exrMetadata,
+                                pixelsToUpload, decodedTexture.width, decodedTexture.height, mipsToUpload,
+                                resolvedPrimaries, transformedMips, transformedBase, log)) {
+                            return {};
+                        }
+                        if (!transformedMips.empty()) { mipsToUpload = &transformedMips; }
+                        else if (!transformedBase.empty()) { pixelsToUpload = transformedBase.data(); }
+                    }
+                    result = createMaterialTexture(device,stagingArena,pixelsToUpload,
+                        decodedTexture.width,decodedTexture.height,decodedTexture.label,materialTexture,log,
+                        mipsToUpload, decodedTexture.format);
+                    if (result) { materialTexture.exrResolvedPrimaries = resolvedPrimaries; }
                 }
             }
             if (!result) { ktxPrefetch.reset(); cpuTexturePrefetch.reset(); return result; }

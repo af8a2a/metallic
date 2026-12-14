@@ -9,6 +9,7 @@
 #include "Runtime/Render/Core/LightingKernelParameters.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Environment/AtmosphereResources.h"
+#include "Runtime/Render/Core/OpenEXRColor.h"
 #include "Runtime/Render/Environment/OpenEXRDecode.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 
@@ -513,21 +514,23 @@ void EnvironmentLightingSubsystem::startDecodeJob(
             return decoded;
         }
 
-        const bool isOpenEXR = encodedBytes.size() >= 4 &&
-            encodedBytes[0] == 0x76u && encodedBytes[1] == 0x2fu &&
-            encodedBytes[2] == 0x31u && encodedBytes[3] == 0x01u;
+        const bool isOpenEXR = metallicIsOpenEXRMagic(encodedBytes.data(), encodedBytes.size());
+        bool useEXRMatrix = false;
+        color::Matrix exrToWorking = color::kIdentityMatrix;
         if (isOpenEXR) {
 #if defined(METALLIC_HAS_OPENEXR_CORE) && METALLIC_HAS_OPENEXR_CORE
             float* exrPixels = nullptr;
             uint32_t exrWidth = 0;
             uint32_t exrHeight = 0;
+            MetallicEXRMetadata exrMeta{};
             char exrError[512]{};
-            if (!metallicDecodeOpenEXRMemory(
+            if (!metallicDecodeOpenEXRMemoryWithMetadata(
                     encodedBytes.data(),
                     encodedBytes.size(),
                     &exrPixels,
                     &exrWidth,
                     &exrHeight,
+                    &exrMeta,
                     exrError,
                     sizeof(exrError)) ||
                 exrPixels == nullptr || exrWidth == 0 || exrHeight == 0) {
@@ -539,6 +542,20 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                 if (exrPixels != nullptr) { metallicFreeOpenEXRPixels(exrPixels); }
                 return decoded;
             }
+            std::string colorError;
+            const std::optional<ColorSpaceDesc> explicitOverride =
+                explicitSourceColorSpace ? std::optional<ColorSpaceDesc>(sourceColorSpace) : std::nullopt;
+            if (!color::resolveEXRToWorkingMatrix(
+                    exrMeta,
+                    explicitOverride,
+                    sceneWorkingColorSpace(),
+                    exrToWorking,
+                    &colorError)) {
+                metallicFreeOpenEXRPixels(exrPixels);
+                decoded.error = "Invalid OpenEXR color metadata for environment map '" + pathToDecode.string() + "': " + colorError;
+                return decoded;
+            }
+            useEXRMatrix = true;
             const uint64_t componentCount = static_cast<uint64_t>(exrWidth) * exrHeight * 4ull;
             if (componentCount > std::numeric_limits<size_t>::max()) {
                 metallicFreeOpenEXRPixels(exrPixels);
@@ -609,7 +626,9 @@ void EnvironmentLightingSubsystem::startDecodeJob(
             const float r = std::isfinite(decoded.pixels[index]) ? std::max(decoded.pixels[index], 0.0f) : 0.0f;
             const float g = std::isfinite(decoded.pixels[index + 1]) ? std::max(decoded.pixels[index + 1], 0.0f) : 0.0f;
             const float b = std::isfinite(decoded.pixels[index + 2]) ? std::max(decoded.pixels[index + 2], 0.0f) : 0.0f;
-            const auto rgb = color::fromSource({r, g, b}, sourceColorSpace);
+            const auto rgb = useEXRMatrix
+                ? color::transform(exrToWorking, {r, g, b})
+                : color::fromSource({r, g, b}, sourceColorSpace);
             std::copy(rgb.begin(), rgb.end(), decoded.pixels.begin() + index);
             decoded.pixels[index + 3] = 1.0f;
         }

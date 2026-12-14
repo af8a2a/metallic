@@ -6080,13 +6080,17 @@ bool Scene::setSourceEnabled(std::string_view sourceId, bool enabled)
 bool Scene::setImageDecodeResult(
     size_t imageIndex,
     std::vector<RenderImage::Mip> mips,
-    std::string warning)
+    std::string warning,
+    RenderImage::PixelFormat format,
+    RenderImage::EXRDecodeMetadata exrMetadata)
 {
     if (imageIndex >= images_.size()) {
         return false;
     }
     RenderImage& image = images_[imageIndex];
     image.decodedMips = std::move(mips);
+    image.decodedFormat = format;
+    image.exrMetadata = std::move(exrMetadata);
     image.decodeWarning = std::move(warning);
     image.decodeAttempted = true;
     return true;
