@@ -1890,10 +1890,10 @@ public:
         ACCESS_CHECK(disjointPlan->passes[1].predecessors.empty() && disjointPlan->passes[1].barriers.empty());
         ACCESS_CHECK(disjointPlan->passes[2].predecessors == std::vector<size_t>{0});
         ACCESS_CHECK(disjointPlan->passes[2].barriers.size() == 1 &&
-            disjointPlan->passes[2].barriers[0].bufferRange == BufferRange{0, 256});
+            disjointPlan->passes[2].barriers[0].bufferRange == (BufferRange{0, 256}));
         ACCESS_CHECK(disjointPlan->passes[3].predecessors == std::vector<size_t>{1});
         ACCESS_CHECK(disjointPlan->passes[3].barriers.size() == 1 &&
-            disjointPlan->passes[3].barriers[0].bufferRange == BufferRange{256, 256});
+            disjointPlan->passes[3].barriers[0].bufferRange == (BufferRange{256, 256}));
 
         // Partially overlapping slices synchronize only the exact overlap and keep
         // untouched prefix bytes on an independent visibility frontier.
@@ -1907,10 +1907,10 @@ public:
         ACCESS_CHECK(partialPlan.has_value());
         ACCESS_CHECK(partialPlan->passes[1].predecessors == std::vector<size_t>{0});
         ACCESS_CHECK(partialPlan->passes[1].barriers.size() == 1 &&
-            partialPlan->passes[1].barriers[0].bufferRange == BufferRange{128, 128});
+            partialPlan->passes[1].barriers[0].bufferRange == (BufferRange{128, 128}));
         ACCESS_CHECK(partialPlan->passes[2].predecessors == std::vector<size_t>{0});
         ACCESS_CHECK(partialPlan->passes[2].barriers.size() == 1 &&
-            partialPlan->passes[2].barriers[0].bufferRange == BufferRange{0, 128});
+            partialPlan->passes[2].barriers[0].bufferRange == (BufferRange{0, 128}));
         // Pass 3 re-reads [128, 256) on the same stage after Pass 1 made it visible.
         ACCESS_CHECK(partialPlan->passes[3].predecessors == std::vector<size_t>{0});
         ACCESS_CHECK(partialPlan->passes[3].barriers.empty());
@@ -2060,7 +2060,7 @@ public:
         ACCESS_CHECK(bufPlan->passes[1].predecessors == std::vector<size_t>{0});
         ACCESS_CHECK(bufPlan->passes[1].barriers.size() == 1 &&
             bufPlan->passes[1].barriers[0].resource == 1 &&
-            bufPlan->passes[1].barriers[0].bufferRange == BufferRange{256, 256});
+            bufPlan->passes[1].barriers[0].bufferRange == (BufferRange{256, 256}));
         ACCESS_CHECK(bufPlan->passes[2].predecessors.empty() && bufPlan->passes[2].barriers.empty());
 
         // Two overlapping texture views pointing to one backing allocation (id = 2002).
@@ -2232,7 +2232,7 @@ public:
         ACCESS_CHECK(orderedPlan.has_value());
         ACCESS_CHECK(orderedPlan->passes[0].predecessors == std::vector<size_t>{1});
         ACCESS_CHECK(orderedPlan->passes[0].barriers.size() == 1 &&
-            orderedPlan->passes[0].barriers[0].bufferRange == BufferRange{128, 128});
+            orderedPlan->passes[0].barriers[0].bufferRange == (BufferRange{128, 128}));
 
         // 3. Disjoint unordered writers + ordered reader -> accepted!
         const std::array disjointWritersWithReader{
@@ -2344,7 +2344,7 @@ public:
         const auto& bufRel = bufPlan->passes[0].postBarriers[0];
         ACCESS_CHECK(bufRel.queueOwnership == GraphAccessQueueOwnershipOp::Release &&
             bufRel.sourceQueueFamily == 1 && bufRel.destinationQueueFamily == 0 &&
-            bufRel.bufferRange == BufferRange{256, 256} &&
+            bufRel.bufferRange == (BufferRange{256, 256}) &&
             bufRel.beforeScope.stages == PipelineStageBits::ComputeShader &&
             bufRel.afterScope.stages == PipelineStageBits::None && bufRel.afterScope.access == AccessBits::None);
         ACCESS_CHECK(bufPlan->passes[1].predecessors == std::vector<size_t>{0});
@@ -2352,13 +2352,13 @@ public:
         const auto& bufAcq = bufPlan->passes[1].barriers[0];
         ACCESS_CHECK(bufAcq.queueOwnership == GraphAccessQueueOwnershipOp::Acquire &&
             bufAcq.sourceQueueFamily == 1 && bufAcq.destinationQueueFamily == 0 &&
-            bufAcq.bufferRange == BufferRange{256, 256} &&
+            bufAcq.bufferRange == (BufferRange{256, 256}) &&
             bufAcq.beforeScope.stages == PipelineStageBits::None && bufAcq.beforeScope.access == AccessBits::None &&
             bufAcq.afterScope.stages == PipelineStageBits::FragmentShader);
         // Pass 2 reads [0, 256) on Compute(F1) -> local RAW only, no QFOT.
         ACCESS_CHECK(bufPlan->passes[2].barriers.size() == 1 &&
             bufPlan->passes[2].barriers[0].queueOwnership == GraphAccessQueueOwnershipOp::None &&
-            bufPlan->passes[2].barriers[0].bufferRange == BufferRange{0, 256});
+            bufPlan->passes[2].barriers[0].bufferRange == (BufferRange{0, 256}));
 
         // 2. Exclusive texture Graphics ColorAttachment -> Compute ShaderRead:
         //    ColorAttachment is invalid on Compute, so Graphics performs pre-release
