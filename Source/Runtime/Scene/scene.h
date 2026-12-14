@@ -452,7 +452,16 @@ struct RenderMaterial {
     float3 attenuationColor{1.0f, 1.0f, 1.0f};
     float diffuseTransmissionFactor = 0.0f;
     float3 diffuseTransmissionColor{1.0f, 1.0f, 1.0f};
+    enum class HairAbsorptionModel : uint32_t
+    {
+        NormalizedMelanin = 0,
+        Color = 1,
+        PhysicsMelanin = 2,
+    };
+
     bool rtxcrHair = false;
+    bool rtxcrHairFarField = false;
+    HairAbsorptionModel rtxcrHairAbsorptionModel = HairAbsorptionModel::NormalizedMelanin;
     float3 rtxcrHairBaseColor{0.2f, 0.2f, 0.2f};
     float rtxcrHairMelanin = 1.0f;
     float rtxcrHairMelaninRedness = 0.0f;

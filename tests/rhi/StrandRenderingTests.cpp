@@ -1,5 +1,12 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
+#include "harness/Fixtures.h"
+#include "TestComputeProgram.h"
+#include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/GroomRayTracingParameters.h"
+#include "Runtime/Render/Core/NamedResourceParameters.h"
+#include "Runtime/Render/Core/ResourceMember.h"
+#include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
@@ -12,6 +19,7 @@
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Scene/USDGroomImporter.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -8181,5 +8189,1280 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomPortraitEyeRefractionParallaxTest);
+
+class GroomRtCurveHitEdgeCasesTest final : public RHITest
+{
+public:
+    GroomRtCurveHitEdgeCasesTest()
+    {
+        name = "groom_rt_curve_hit_edge_cases";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            using Float4 = std::array<float, 4>;
+
+            std::atomic_uint validationErrors{0};
+            bench::TestDevice device;
+            require(bool(bench::createTestDevice(context, {
+                .applicationName = "Groom RT curve edge cases",
+                .enableValidation = context.enableValidation,
+                .enableBindlessDescriptorHeap = true,
+                .enableRayTracingAccelerationStructure = true,
+                .enableRayQuery = true,
+                .validationSink = {[](void* target, const ValidationMessage& message) noexcept {
+                    if (message.severity == ValidationSeverity::Error &&
+                        hasFlag(message.type, ValidationCategory::Validation)) {
+                        ++*static_cast<std::atomic_uint*>(target);
+                    }
+                }, &validationErrors}}).transform([&](auto value) { device = std::move(value); })),
+                "Initialize RT device for Groom curve hit edge cases");
+
+            ResourceRegistry registry;
+            require(bool(registry.initialize(*device)), "Initialize ResourceRegistry");
+
+            const auto rtPropsRes = device->queryRayTracingAccelerationStructureProperties();
+            require(bool(rtPropsRes), "Query RT AS properties");
+            const auto rtProps = *rtPropsRes;
+
+            // Construct 8 targeted StrandSegmentHot entries exercising:
+            //   [0..3]: 4 connected unequal-length adjacent segments (root-to-tip u in [0,0.1,0.3,0.6,1.0])
+            //   [4]:    vertical segment for hemispherical root/tip cap & outside-cap miss tests
+            //   [5]:    Z-aligned segment for head-on axial cap orthonormal frame test
+            //   [6]:    sub-pixel 50um radius strand (hit, +0.5r grazing hit, +3r near-miss)
+            //   [7]:    front-side, external rear-side, and internal back-face exit tests
+            auto makeSeg = [](std::array<float, 3> a, float ra, std::array<float, 3> b, float rb,
+                              float u0, float u1, uint32_t strandId, uint32_t segLocal) {
+                StrandSegmentHot s{};
+                s.a[0] = a[0]; s.a[1] = a[1]; s.a[2] = a[2]; s.a[3] = ra;
+                s.b[0] = b[0]; s.b[1] = b[1]; s.b[2] = b[2]; s.b[3] = rb;
+                s.params[0] = u0; s.params[1] = u1; s.params[2] = 1.0f; s.params[3] = 0.0f;
+                s.identity[0] = strandId; s.identity[1] = segLocal; s.identity[2] = 0u; s.identity[3] = 0u;
+                return s;
+            };
+            const std::vector<StrandSegmentHot> segments{
+                makeSeg({-0.35f, -0.40f, 0.0f}, 0.025f, {-0.35f, -0.30f, 0.0f}, 0.025f, 0.00f, 0.10f, 1u, 0u),
+                makeSeg({-0.35f, -0.30f, 0.0f}, 0.025f, {-0.35f, -0.10f, 0.0f}, 0.020f, 0.10f, 0.30f, 1u, 1u),
+                makeSeg({-0.35f, -0.10f, 0.0f}, 0.020f, {-0.35f,  0.20f, 0.0f}, 0.015f, 0.30f, 0.60f, 1u, 2u),
+                makeSeg({-0.35f,  0.20f, 0.0f}, 0.015f, {-0.35f,  0.60f, 0.0f}, 0.010f, 0.60f, 1.00f, 1u, 3u),
+                makeSeg({ 0.00f, -0.20f, 0.0f}, 0.040f, { 0.00f,  0.20f, 0.0f}, 0.040f, 0.00f, 1.00f, 2u, 0u),
+                makeSeg({ 0.25f,  0.00f,-0.20f}, 0.040f,{ 0.25f,  0.00f, 0.20f}, 0.040f, 0.00f, 1.00f, 3u, 0u),
+                makeSeg({ 0.45f, -0.20f, 0.0f}, 5e-5f,  { 0.45f,  0.20f, 0.0f}, 5e-5f,  0.00f, 1.00f, 4u, 0u),
+                makeSeg({-0.15f, -0.20f, 0.0f}, 0.040f, {-0.15f,  0.20f, 0.0f}, 0.040f, 0.00f, 1.00f, 5u, 0u),
+            };
+            const uint32_t segCount = uint32_t(segments.size());
+
+            // Build 17 analytical probe rays (2 float4s each: origin.xyz+tMin, dir.xyz+tMax).
+            std::vector<Float4> rayData;
+            auto addRay = [&](std::array<float, 3> o, float tMin, std::array<float, 3> d, float tMax) {
+                rayData.push_back({o[0], o[1], o[2], tMin});
+                rayData.push_back({d[0], d[1], d[2], tMax});
+            };
+            // [0..2] Adjacent segment joints (y = -0.30, -0.10, +0.20)
+            addRay({-0.35f, -0.30f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({-0.35f, -0.10f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({-0.35f,  0.20f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            // [3..6] Unequal segment midpoints (root-to-tip u = 0.05, 0.20, 0.45, 0.80)
+            addRay({-0.35f, -0.35f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({-0.35f, -0.20f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({-0.35f,  0.05f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({-0.35f,  0.40f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            // [7..9] Segment root cap, tip cap, and past-cap miss on Seg 4
+            addRay({ 0.00f, -0.22f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({ 0.00f,  0.22f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({ 0.00f,  0.26f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            // [10] Head-on Z-axis cap hit on Seg 5 (exercises orthonormal normal fallback)
+            addRay({ 0.25f,  0.00f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            // [11..13] Sub-pixel 50um radius strand (center hit, +0.5r grazing hit, +3r near-miss)
+            addRay({ 0.45f,         0.00f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({ 0.45f + 2.5e-5f, 0.00f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({ 0.45f + 1.5e-4f, 0.00f, 1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            // [14..16] Front-side, external rear-side, and internal back-face exit on Seg 7
+            addRay({-0.15f,  0.00f,  1.0f}, 1e-4f, {0.0f, 0.0f, -1.0f}, 10.0f);
+            addRay({-0.15f,  0.00f, -1.0f}, 1e-4f, {0.0f, 0.0f,  1.0f}, 10.0f);
+            addRay({-0.15f,  0.00f,  0.0f}, 1e-4f, {0.0f, 0.0f,  1.0f}, 10.0f);
+            const uint32_t rayCount = uint32_t(rayData.size() / 2u);
+
+            std::unique_ptr<Buffer> segBuf, matBuf, rayBuf, outBuf;
+            require(bool(device->createBuffer({.size = segments.size() * sizeof(StrandSegmentHot),
+                .structureStride = sizeof(StrandSegmentHot), .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::HostUpload}).transform([&](auto b) { segBuf = std::move(b); })), "segBuf");
+            {
+                void* p = segBuf->map();
+                require(p != nullptr, "map segBuf");
+                std::memcpy(p, segments.data(), segments.size() * sizeof(StrandSegmentHot));
+                segBuf->flush();
+                segBuf->unmap();
+            }
+            SceneMaterialData fiberMat{};
+            fiberMat.textureParams[2] = float(MaterialProgramId::RTXCRChiang);
+            fiberMat.rtxcrHairBaseColor[3] = 1.0f;
+            require(bool(device->createBuffer({.size = sizeof(SceneMaterialData),
+                .structureStride = sizeof(SceneMaterialData), .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::HostUpload}).transform([&](auto b) { matBuf = std::move(b); })), "matBuf");
+            {
+                void* p = matBuf->map();
+                require(p != nullptr, "map matBuf");
+                std::memcpy(p, &fiberMat, sizeof(fiberMat));
+                matBuf->flush();
+                matBuf->unmap();
+            }
+            require(bool(device->createBuffer({.size = rayData.size() * sizeof(Float4),
+                .structureStride = sizeof(Float4), .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::HostUpload}).transform([&](auto b) { rayBuf = std::move(b); })), "rayBuf");
+            {
+                void* p = rayBuf->map();
+                require(p != nullptr, "map rayBuf");
+                std::memcpy(p, rayData.data(), rayData.size() * sizeof(Float4));
+                rayBuf->flush();
+                rayBuf->unmap();
+            }
+            require(bool(device->createBuffer({.size = size_t(rayCount) * 4u * sizeof(Float4),
+                .structureStride = sizeof(Float4), .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::HostReadback}).transform([&](auto b) { outBuf = std::move(b); })), "outBuf");
+
+            std::string log;
+            auto blasInputShader = compileSlangShaderToSpirv({
+                .moduleName = "Features/Strands/GroomCurveBLAS",
+                .entryPointName = "groomBuildCurveBlasInputMain",
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, {.enableDiskCache = false}, log);
+            require(bool(blasInputShader), "Compile GroomCurveBLAS: " + log);
+            ComputeKernel blasInputKernel;
+            require(bool(blasInputKernel.initialize(*device, {
+                .spirv = blasInputShader->spirv,
+                .parameters = parameterAbi<GroomCurveBLASParams>(kGroomCurveBlasABI)}, log)), log);
+
+            const SlangMacroDefine groomDefine{"METALLIC_GROOM_RAY_TRACING", "1"};
+            auto probeShader = compileSlangShaderToSpirv({
+                .moduleName = "GroomRayHitProbe",
+                .entryPointName = "groomRayHitProbeMain",
+                .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders",
+                .macroDefines = {&groomDefine, 1}}, {.enableDiskCache = false}, log);
+            require(bool(probeShader), "Compile GroomRayHitProbe: " + log);
+
+            const std::array probeLayout{
+                ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, scene),
+                    .kind = ComputeResourceBindingKind::AccelerationStructure},
+                ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, lights),
+                    .kind = ComputeResourceBindingKind::StorageBuffer},
+                ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, probeOutput),
+                    .kind = ComputeResourceBindingKind::StorageBuffer},
+                ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomSegments),
+                    .kind = ComputeResourceBindingKind::StorageBuffer},
+                ComputeResourceBindingDesc{.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomMaterials),
+                    .kind = ComputeResourceBindingKind::StorageBuffer},
+            };
+            ComputeProgram probeProgram;
+            require(bool(probeProgram.initialize(*device, {
+                .spirv = probeShader->spirv,
+                .bindings = probeLayout,
+                .requiresRayQuery = true,
+                .resourceParameterSize = sizeof(SceneGroomResourceParameters)}, log)), log);
+
+            auto runMode = [&](bool useLss, nlohmann::json& outJson) {
+                const char* modeName = useLss ? "lss" : "aabb";
+                const auto blasSizes = device->queryRayTracingAccelerationStructureBuildSizes({
+                    .type = RayTracingAccelerationStructureType::BottomLevel,
+                    .flags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
+                    .bottomLevelGeometryKind = useLss
+                        ? RayTracingBottomLevelGeometryKind::LinearSweptSpheres
+                        : RayTracingBottomLevelGeometryKind::Aabbs,
+                    .primitiveCount = segCount,
+                    .lssChainedEndCaps = false,
+                });
+                require(bool(blasSizes), std::string("BLAS sizes failed for ") + modeName);
+
+                const uint64_t rawInBytes = useLss ? (uint64_t(segCount) * 32ull) : (uint64_t(segCount) * 24ull);
+                const uint64_t inBytes = (rawInBytes + 15ull) & ~15ull;
+                std::unique_ptr<Buffer> blasInputBuf, blasScratchBuf, tlasInstBuf, tlasScratchBuf;
+                require(bool(device->createBuffer({.size = inBytes,
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::AccelerationStructureBuildInput |
+                             BufferUsageBits::ShaderDeviceAddress,
+                    .memoryLocation = MemoryLocation::Device}).transform([&](auto b) { blasInputBuf = std::move(b); })), "blasInputBuf");
+                require(bool(device->createBuffer({.size = blasSizes->buildScratchSize + rtProps.scratchAlignment,
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
+                    .memoryLocation = MemoryLocation::Device}).transform([&](auto b) { blasScratchBuf = std::move(b); })), "blasScratchBuf");
+
+                std::unique_ptr<RayTracingAccelerationStructure> blas, tlas;
+                require(bool(device->createRayTracingAccelerationStructure({
+                    .type = RayTracingAccelerationStructureType::BottomLevel,
+                    .buildFlags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
+                    .size = blasSizes->accelerationStructureSize,
+                    .topLevelBackend = RayTracingTopLevelBackend::Standard})
+                    .transform([&](auto a) { blas = std::move(a); })), "create BLAS");
+
+                const auto tlasSizes = device->queryRayTracingAccelerationStructureBuildSizes({
+                    .type = RayTracingAccelerationStructureType::TopLevel,
+                    .flags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
+                    .instanceCount = 1u,
+                });
+                require(bool(tlasSizes), "TLAS sizes failed");
+                require(bool(device->createBuffer({.size = sizeof(RayTracingGPUInstance),
+                    .structureStride = sizeof(RayTracingGPUInstance),
+                    .usage = BufferUsageBits::AccelerationStructureBuildInput | BufferUsageBits::ShaderDeviceAddress,
+                    .memoryLocation = MemoryLocation::HostUpload}).transform([&](auto b) { tlasInstBuf = std::move(b); })), "tlasInstBuf");
+                {
+                    RayTracingGPUInstance inst{};
+                    inst.transform[0][0] = 1.0f;
+                    inst.transform[1][1] = 1.0f;
+                    inst.transform[2][2] = 1.0f;
+                    inst.customIndexAndMask = (kGroomRayInstanceIdBit & 0x00ffffffu) | (0xffu << 24u);
+                    const uint32_t flags = 0x1u | (useLss ? 0x4u : 0x8u);
+                    inst.shaderBindingTableRecordOffsetAndFlags = flags << 24u;
+                    inst.accelerationStructureReference = blas->deviceAddress();
+                    void* p = tlasInstBuf->map();
+                    require(p != nullptr, "map tlasInstBuf");
+                    std::memcpy(p, &inst, sizeof(inst));
+                    tlasInstBuf->flush();
+                    tlasInstBuf->unmap();
+                }
+                require(bool(device->createBuffer({.size = tlasSizes->buildScratchSize + rtProps.scratchAlignment,
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
+                    .memoryLocation = MemoryLocation::Device}).transform([&](auto b) { tlasScratchBuf = std::move(b); })), "tlasScratchBuf");
+                require(bool(device->createRayTracingAccelerationStructure({
+                    .type = RayTracingAccelerationStructureType::TopLevel,
+                    .buildFlags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
+                    .size = tlasSizes->accelerationStructureSize,
+                    .topLevelBackend = RayTracingTopLevelBackend::Standard})
+                    .transform([&](auto a) { tlas = std::move(a); })), "create TLAS");
+
+                ParameterWriter writer(*device, registry);
+                GroomCurveBLASParams bp{};
+                bp.segmentsHot = writer.bufferSpan<StrandSegmentHot>(segBuf.get());
+                bp.outLssVertices = writer.bufferSpan<float[4]>(blasInputBuf.get());
+                bp.outAabbs = writer.bufferSpan<float>(blasInputBuf.get());
+                bp.segmentCount = segCount;
+                bp.buildLss = useLss ? 1u : 0u;
+                auto encodedBlas = writer.encode(bp, kGroomCurveBlasABI);
+                require(bool(encodedBlas), "Encode GroomCurveBLASParams");
+
+                bench::GPUCommands gpu(*device->getQueue(QueueType::Graphics));
+                require(bool(gpu.initialize(*device)), "Init GPUCommands");
+                gpu.commands->hostWriteBarrier();
+                require(bool(blasInputKernel.dispatch(*gpu.commands, *encodedBlas, 1u, 1u, 1u)), "Dispatch GroomCurveBLAS");
+                const MemoryBarrierDesc csToAs{
+                    .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                    .after = {PipelineStageBits::AccelerationStructureBuild, AccessBits::ShaderRead | AccessBits::AccelerationStructureRead},
+                };
+                require(bool(gpu.commands->synchronize({.memory = {&csToAs, 1}})), "Sync CS->AS");
+
+                auto inSlice = blasInputBuf->slice();
+                auto blasScratchSlice = blasScratchBuf->slice();
+                require(bool(inSlice) && bool(blasScratchSlice), "BLAS slices");
+                require(bool(gpu.commands->buildRayTracingAccelerationStructure({
+                    .destination = blas.get(),
+                    .mode = RayTracingAccelerationStructureBuildMode::Build,
+                    .bottomLevelGeometryKind = useLss
+                        ? RayTracingBottomLevelGeometryKind::LinearSweptSpheres
+                        : RayTracingBottomLevelGeometryKind::Aabbs,
+                    .primitiveCount = segCount,
+                    .aabbBuffer = useLss ? BufferSlice{} : *inSlice,
+                    .aabbStride = 24u,
+                    .lssVertexBuffer = useLss ? *inSlice : BufferSlice{},
+                    .lssVertexStride = 16u,
+                    .lssRadiusOffset = 12u,
+                    .lssChainedEndCaps = false,
+                    .geometryOpaque = useLss,
+                    .scratchBuffer = *blasScratchSlice,
+                })), "Build Groom BLAS");
+
+                const MemoryBarrierDesc blasToTlas{
+                    .before = {PipelineStageBits::AccelerationStructureBuild, AccessBits::AccelerationStructureWrite},
+                    .after = {PipelineStageBits::AccelerationStructureBuild, AccessBits::AccelerationStructureRead},
+                };
+                require(bool(gpu.commands->synchronize({.memory = {&blasToTlas, 1}})), "Sync BLAS->TLAS");
+
+                auto instSlice = tlasInstBuf->slice();
+                auto tlasScratchSlice = tlasScratchBuf->slice();
+                require(bool(instSlice) && bool(tlasScratchSlice), "TLAS slices");
+                require(bool(gpu.commands->buildRayTracingAccelerationStructure({
+                    .destination = tlas.get(),
+                    .mode = RayTracingAccelerationStructureBuildMode::Build,
+                    .instanceBuffer = *instSlice,
+                    .instanceCount = 1u,
+                    .scratchBuffer = *tlasScratchSlice,
+                })), "Build Groom TLAS");
+
+                const MemoryBarrierDesc asToCs{
+                    .before = {PipelineStageBits::AccelerationStructureBuild, AccessBits::AccelerationStructureWrite},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::AccelerationStructureRead | AccessBits::ShaderRead},
+                };
+                require(bool(gpu.commands->synchronize({.memory = {&asToCs, 1}})), "Sync AS->CS");
+
+                ComputeDispatchBinding sceneBind{};
+                sceneBind.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, scene);
+                sceneBind.accelerationStructure = tlas.get();
+                const std::array bindings{
+                    sceneBind,
+                    ComputeDispatchBinding{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, lights), .buffer = rayBuf.get()},
+                    ComputeDispatchBinding{.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, probeOutput), .buffer = outBuf.get()},
+                    ComputeDispatchBinding{.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomSegments), .buffer = segBuf.get()},
+                    ComputeDispatchBinding{.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomMaterials), .buffer = matBuf.get()},
+                };
+                require(bool(probeProgram.dispatch({.commandBuffer = gpu.commands.get(), .bindings = bindings})), "Dispatch GroomRayHitProbe");
+                require(bool(gpu.submitAndWait()), "Submit GroomRayHitProbe");
+
+                outBuf->invalidate();
+                const auto* mapped = static_cast<const Float4*>(outBuf->map());
+                require(mapped != nullptr, "Map outBuf");
+                std::vector<Float4> hits(mapped, mapped + size_t(rayCount) * 4u);
+                outBuf->unmap();
+
+                auto checkOrthonormal = [&](uint32_t idx, const char* label) {
+                    const Float4& h2 = hits[idx * 4u + 2u];
+                    const Float4& h3 = hits[idx * 4u + 3u];
+                    const float nLen = std::sqrt(h2[0] * h2[0] + h2[1] * h2[1] + h2[2] * h2[2]);
+                    const float tLen = std::sqrt(h3[0] * h3[0] + h3[1] * h3[1] + h3[2] * h3[2]);
+                    const float bLen = h3[3];
+                    const float nDotT = std::abs(h2[3]);
+                    require(std::isfinite(nLen) && std::abs(nLen - 1.0f) < 1e-3f &&
+                            std::isfinite(tLen) && std::abs(tLen - 1.0f) < 1e-3f &&
+                            std::isfinite(bLen) && std::abs(bLen - 1.0f) < 1e-3f &&
+                            std::isfinite(nDotT) && nDotT < 1e-3f,
+                            std::string(modeName) + " " + label + " non-orthonormal frame: |N|=" +
+                            std::to_string(nLen) + " |T|=" + std::to_string(tLen) +
+                            " |B|=" + std::to_string(bLen) + " |N.T|=" + std::to_string(nDotT));
+                };
+
+                // 1. Adjacent segment joints (no seam drop, continuous u)
+                const std::array<float, 3> jointU{0.10f, 0.30f, 0.60f};
+                for (uint32_t j = 0; j < 3u; ++j) {
+                    const Float4& h0 = hits[j * 4u + 0u];
+                    require(h0[0] > 0.5f, std::string(modeName) + " dropped adjacent segment joint " + std::to_string(j));
+                    require(std::abs(h0[2] - jointU[j]) < 0.025f,
+                            std::string(modeName) + " joint " + std::to_string(j) + " u=" + std::to_string(h0[2]) +
+                            " expected=" + std::to_string(jointU[j]));
+                    checkOrthonormal(j, "adjacentJoint");
+                }
+
+                // 2. Unequal segment midpoints: root-to-tip u monotonicity & accuracy
+                const std::array<float, 4> midU{0.05f, 0.20f, 0.45f, 0.80f};
+                float prevU = -1.0f;
+                for (uint32_t m = 0; m < 4u; ++m) {
+                    const uint32_t idx = 3u + m;
+                    const Float4& h0 = hits[idx * 4u + 0u];
+                    require(h0[0] > 0.5f, std::string(modeName) + " missed segment midpoint " + std::to_string(m));
+                    require(std::abs(h0[2] - midU[m]) < 0.015f && h0[2] > prevU,
+                            std::string(modeName) + " midpoint " + std::to_string(m) + " u=" + std::to_string(h0[2]) +
+                            " expected=" + std::to_string(midU[m]));
+                    prevU = h0[2];
+                    checkOrthonormal(idx, "rootToTipMidpoint");
+                }
+
+                // 3. Segment caps (root cap, tip cap, past-cap miss, head-on Z-axis cap)
+                const float capExpectedT = 1.0f - std::sqrt(0.04f * 0.04f - 0.02f * 0.02f);
+                require(hits[7u * 4u][0] > 0.5f && std::abs(hits[7u * 4u][1] - capExpectedT) < 2e-3f &&
+                        hits[7u * 4u][2] < 0.01f,
+                        std::string(modeName) + " root cap mismatch: found=" + std::to_string(hits[7u * 4u][0]) +
+                        " t=" + std::to_string(hits[7u * 4u][1]) + " u=" + std::to_string(hits[7u * 4u][2]));
+                checkOrthonormal(7u, "rootCap");
+                require(hits[8u * 4u][0] > 0.5f && std::abs(hits[8u * 4u][1] - capExpectedT) < 2e-3f &&
+                        hits[8u * 4u][2] > 0.99f,
+                        std::string(modeName) + " tip cap mismatch: found=" + std::to_string(hits[8u * 4u][0]) +
+                        " t=" + std::to_string(hits[8u * 4u][1]) + " u=" + std::to_string(hits[8u * 4u][2]));
+                checkOrthonormal(8u, "tipCap");
+                require(hits[9u * 4u][0] < 0.5f, std::string(modeName) + " false hit past tip cap");
+                require(hits[10u * 4u][0] > 0.5f && std::abs(hits[10u * 4u][1] - 0.76f) < 2e-3f &&
+                        hits[10u * 4u][2] > 0.99f,
+                        std::string(modeName) + " head-on Z cap mismatch: found=" + std::to_string(hits[10u * 4u][0]) +
+                        " t=" + std::to_string(hits[10u * 4u][1]) + " u=" + std::to_string(hits[10u * 4u][2]));
+                checkOrthonormal(10u, "headOnZCap");
+
+                // 4. Sub-pixel 50um radius strand (center hit, +0.5r hit, +3r miss)
+                require(hits[11u * 4u][0] > 0.5f && std::abs(hits[11u * 4u][1] - (1.0f - 5e-5f)) < 5e-4f &&
+                        std::abs(hits[11u * 4u][2] - 0.5f) < 0.01f,
+                        std::string(modeName) + " missed sub-pixel 50um center ray");
+                checkOrthonormal(11u, "subpixelCenter");
+                require(hits[12u * 4u][0] > 0.5f && hits[12u * 4u + 2u][0] > 0.3f,
+                        std::string(modeName) + " sub-pixel +0.5r grazing ray missed or had wrong +X normal: nx=" +
+                        std::to_string(hits[12u * 4u + 2u][0]));
+                checkOrthonormal(12u, "subpixelGrazing");
+                require(hits[13u * 4u][0] < 0.5f, std::string(modeName) + " sub-pixel +3r ray falsely hit");
+
+                // 5. Front-side, external rear-side, and internal back-face exit
+                require(hits[14u * 4u][0] > 0.5f && std::abs(hits[14u * 4u][1] - 0.96f) < 2e-3f &&
+                        hits[14u * 4u + 2u][2] > 0.99f && hits[14u * 4u][3] > 0.5f,
+                        std::string(modeName) + " external front-side hit failed");
+                checkOrthonormal(14u, "frontSide");
+                require(hits[15u * 4u][0] > 0.5f && std::abs(hits[15u * 4u][1] - 0.96f) < 2e-3f &&
+                        hits[15u * 4u + 2u][2] < -0.99f && hits[15u * 4u][3] > 0.5f,
+                        std::string(modeName) + " external rear-side hit failed");
+                checkOrthonormal(15u, "rearSide");
+
+                const bool internalHit = hits[16u * 4u][0] > 0.5f;
+                if (!useLss) {
+                    require(internalHit && std::abs(hits[16u * 4u][1] - 0.04f) < 2e-3f &&
+                            hits[16u * 4u + 2u][2] > 0.99f && hits[16u * 4u][3] < 0.5f,
+                            "aabb internal back-face exit hit failed: found=" + std::to_string(hits[16u * 4u][0]) +
+                            " t=" + std::to_string(hits[16u * 4u][1]) + " frontFace=" + std::to_string(hits[16u * 4u][3]));
+                    checkOrthonormal(16u, "internalBackface");
+                } else if (internalHit) {
+                    require(std::abs(hits[16u * 4u][1] - 0.04f) < 2e-3f &&
+                            hits[16u * 4u + 2u][2] > 0.99f && hits[16u * 4u][3] < 0.5f,
+                            "lss internal back-face exit hit returned invalid t/frontFace");
+                    checkOrthonormal(16u, "lssInternalBackface");
+                }
+
+                outJson = {
+                    {"jointU", {hits[0][2], hits[4][2], hits[8][2]}},
+                    {"midpointU", {hits[12][2], hits[16][2], hits[20][2], hits[24][2]}},
+                    {"rootCapT", hits[7u * 4u][1]},
+                    {"tipCapT", hits[8u * 4u][1]},
+                    {"headOnZCapT", hits[10u * 4u][1]},
+                    {"headOnZCapNdotT", hits[10u * 4u + 2u][3]},
+                    {"subpixel50umHitT", hits[11u * 4u][1]},
+                    {"subpixelGrazingNx", hits[12u * 4u + 2u][0]},
+                    {"rearSideNz", hits[15u * 4u + 2u][2]},
+                    {"internalBackfaceHit", internalHit},
+                    {"internalBackfaceFrontFace", hits[16u * 4u][3]},
+                };
+            };
+
+            nlohmann::json report;
+            runMode(false, report["aabb"]);
+            const bool hasLss = device->capabilities().rayTracingLinearSweptSpheres;
+            report["lssSupported"] = hasLss;
+            if (hasLss) {
+                runMode(true, report["lss"]);
+            }
+            require(validationErrors == 0u, "Vulkan validation errors during Groom RT edge-case probe");
+            std::filesystem::create_directories(context.outputDirectory);
+            std::ofstream(context.outputDirectory / "GroomRtCurveHitEdgeCases.json") << report.dump(2);
+
+            return RHITestResult::pass(
+                std::string("Groom RT curve hit edge cases passed (adjacent joints, root/tip/head-on caps, 50um sub-pixel, rear & back-face, root-to-tip u; modes=aabb") +
+                (hasLss ? "+lss)" : ")"));
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomRtCurveHitEdgeCasesTest);
+
+class GroomVisibilityVsRtParityAndReflectionTest final : public RHITest
+{
+public:
+    GroomVisibilityVsRtParityAndReflectionTest()
+    {
+        name = "groom_visibility_vs_rt_parity_and_reflection";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            std::string log;
+            const auto workDir = std::filesystem::absolute(context.outputDirectory / "vis_vs_rt");
+            std::filesystem::create_directories(workDir);
+
+            auto writeQuadGltf = [&](const std::filesystem::path& gltfPath, const std::string& binName,
+                                     float z, float halfExtent, float metallic, float roughness,
+                                     std::array<double, 4> baseColor) {
+                const auto binPath = gltfPath.parent_path() / binName;
+                const std::array<float, 12> pos{
+                    -halfExtent, -halfExtent, z,
+                     halfExtent, -halfExtent, z,
+                     halfExtent,  halfExtent, z,
+                    -halfExtent,  halfExtent, z,
+                };
+                const std::array<float, 12> nrm{
+                    0.0f, 0.0f, 1.0f,
+                    0.0f, 0.0f, 1.0f,
+                    0.0f, 0.0f, 1.0f,
+                    0.0f, 0.0f, 1.0f,
+                };
+                const std::array<uint16_t, 6> idx{0, 1, 2, 0, 2, 3};
+                std::ofstream bin(binPath, std::ios::binary);
+                bin.write(reinterpret_cast<const char*>(pos.data()), sizeof(pos));
+                bin.write(reinterpret_cast<const char*>(nrm.data()), sizeof(nrm));
+                bin.write(reinterpret_cast<const char*>(idx.data()), sizeof(idx));
+                nlohmann::json gltf{
+                    {"asset", {{"version", "2.0"}}},
+                    {"scene", 0},
+                    {"scenes", {{{"nodes", {0}}}}},
+                    {"nodes", {{{"mesh", 0}}}},
+                    {"materials", {{{"name", "QuadMat"}, {"pbrMetallicRoughness", {
+                        {"baseColorFactor", baseColor},
+                        {"metallicFactor", metallic},
+                        {"roughnessFactor", roughness}}}}}},
+                    {"meshes", {{{"primitives", {{
+                        {"attributes", {{"POSITION", 0}, {"NORMAL", 1}}},
+                        {"indices", 2},
+                        {"material", 0}}}}}}},
+                    {"buffers", {{{"uri", binName}, {"byteLength", 108}}}},
+                    {"bufferViews", {
+                        {{"buffer", 0}, {"byteOffset", 0}, {"byteLength", 48}, {"target", 34962}},
+                        {{"buffer", 0}, {"byteOffset", 48}, {"byteLength", 48}, {"target", 34962}},
+                        {{"buffer", 0}, {"byteOffset", 96}, {"byteLength", 12}, {"target", 34963}}}},
+                    {"accessors", {
+                        {{"bufferView", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"},
+                         {"min", {-halfExtent, -halfExtent, z}}, {"max", {halfExtent, halfExtent, z}}},
+                        {{"bufferView", 1}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+                        {{"bufferView", 2}, {"componentType", 5123}, {"count", 6}, {"type", "SCALAR"}}}},
+                };
+                std::ofstream(gltfPath) << gltf.dump(2);
+            };
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
+                "Initialize RT preview for visibility-vs-RT test");
+            preview.setRawReadbackEnabled(true);
+            const bool hasLss = preview.device() != nullptr &&
+                preview.device()->capabilities().rayTracingLinearSweptSpheres;
+
+            constexpr uint32_t kW = 160u, kH = 120u;
+            const nlohmann::json sharedCam = {
+                {"eye", {0.0f, 0.0f, 1.55f}},
+                {"center", {0.0f, 0.0f, 0.0f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 40.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 50.0f},
+            };
+
+            // ------------------------------------------------------------------
+            // Part A: Primary-view composite parity (Screen-visibility vs RT curves)
+            // ------------------------------------------------------------------
+            const auto primaryStrandsPath = workDir / "PrimaryCurtain.strands.json";
+            {
+                scene::StrandAsset curtain;
+                curtain.materialRoot = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset";
+                curtain.materials = {"asset://Materials/HairLibrary/GoldenBlondeHair.material"};
+                constexpr uint32_t kStrands = 24u;
+                for (uint32_t s = 0; s < kStrands; ++s) {
+                    const float x = -0.32f + 0.64f * float(s) / float(kStrands - 1u);
+                    scene::NativeStrand st;
+                    st.id = 100u + s;
+                    st.material = 0u;
+                    st.opacity = 1.0f;
+                    st.normal = {0.0f, 0.0f, 1.0f};
+                    for (uint32_t p = 0; p < 5u; ++p) {
+                        const float u = float(p) / 4.0f;
+                        const std::array<float, 3> pos{x, 0.30f - 0.60f * u, 0.0f};
+                        st.points.push_back({pos, pos, 0.0085f});
+                    }
+                    curtain.segmentCount += 4u;
+                    curtain.strands.push_back(std::move(st));
+                }
+                require(scene::saveStrandAsset(primaryStrandsPath, curtain, log), log);
+            }
+            // Place the dummy scene quad behind the camera with zero-reflectance black metal so
+            // SceneAccelerationStructurePass has a non-empty scene TLAS to merge the Groom BLAS
+            // against without reflecting dielectric specular onto background primary rays.
+            const auto backdropGltf = workDir / "BlackBackdrop.gltf";
+            writeQuadGltf(backdropGltf, "BlackBackdrop.bin", 8.0f, 0.25f, 1.0f, 1.0f, {0.0, 0.0, 0.0, 1.0});
+
+            scene::LightingSettings primaryLighting{};
+            scene::PunctualLight primaryLight{};
+            primaryLight.name = "PrimaryKey";
+            primaryLight.properties.type = "point";
+            primaryLight.position = {0.0f, 0.15f, 1.85f};
+            primaryLight.properties.color = {1.0f, 1.0f, 1.0f};
+            primaryLight.properties.intensity = 30.0;
+            primaryLight.properties.range = 25.0;
+            primaryLight.enabled = true;
+            primaryLighting.lights = {primaryLight};
+
+            // A1: Screen-visibility-only render
+            RenderSampleLoadResult visSample;
+            require(loadBuiltInRenderSample("native-strands", visSample, log), log);
+            auto& vp = visSample.graph.findNode("Strands")->properties;
+            auto& fp = visSample.graph.findNode("Fiber")->properties;
+            vp["path"] = primaryStrandsPath.string();
+            vp["capacity"] = 8;
+            vp["camera"] = sharedCam;
+            vp["useSceneLights"] = true;
+            fp["bcsdfMode"] = "chiang";
+            fp["useSceneLights"] = true;
+            fp["shadows"] = false;
+            fp["lightIntensity"] = 0.0;
+            fp["rimIntensity"] = 0.0;
+            fp["ambientIntensity"] = 0.0;
+            fp["multiScatter"] = 0.0;
+            fp["rootAO"] = 0.0;
+            fp["strandVariation"] = 0.0;
+            fp["background"] = {0.0, 0.0, 0.0};
+            visSample.graph.markDirty();
+
+            preview.bindRuntimeScene(nullptr);
+            preview.setEnvironment({.enabled = false});
+            preview.setLighting(primaryLighting);
+            require(bool(preview.render(visSample.graph, kW, kH, "Fiber.color")), preview.lastLog());
+            require(preview.readbackBytes().size() == size_t(kW) * kH * 16u, "Visibility HDR readback size");
+            std::vector<float> visHdr(size_t(kW) * kH * 4u);
+            std::memcpy(visHdr.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+
+            // A2: RT-curve-intersection render on the exact same groom, lighting, and camera
+            scene::SceneDocument primaryDoc;
+            require(primaryDoc.load(backdropGltf), primaryDoc.lastLoadResult().error);
+            scene::GroomInstance primaryGroom;
+            primaryGroom.id = 1u;
+            primaryGroom.name = "PrimaryCurtain";
+            primaryGroom.assetPath = primaryStrandsPath;
+            primaryGroom.visible = true;
+            require(primaryDoc.setGroomInstance(primaryGroom), "Mount primary groom");
+            preview.bindRuntimeScene(&primaryDoc);
+            preview.setEnvironment({.enabled = false});
+            preview.setLighting(primaryLighting);
+
+            auto renderPt = [&](const char* curveMode, const nlohmann::json& cam, int maxDepth) {
+                RenderGraph graph;
+                auto* asNode = graph.addNode("SceneAccelerationStructurePass", "SceneAS",
+                    {{"groomCurveMode", curveMode}, {"AsyncComputePreferred", false}, {"camera", cam}}, -200.0f, 0.0f);
+                auto* ptNode = graph.addNode("ScenePathTracePass", "PathTrace",
+                    {{"bsdf", "openpbr"}, {"samples", 16}, {"maxDepth", maxDepth},
+                     {"accumulate", false}, {"cacheMode", "off"}, {"outputLinear", true}, {"camera", cam}}, 0.0f, 0.0f);
+                require(asNode != nullptr && ptNode != nullptr, "Construct PT graph");
+                require(graph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                    "Wire SceneAS -> PathTrace");
+                require(graph.markOutput("PathTrace.color"), "Mark PathTrace.color output");
+                graph.markDirty();
+                require(bool(preview.render(graph, kW, kH, "PathTrace.color", false)), preview.lastLog());
+                require(bool(preview.render(graph, kW, kH, "PathTrace.color", true)), preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kW) * kH * 16u, "PT HDR readback size");
+                std::vector<float> out(size_t(kW) * kH * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                for (float v : out) { require(std::isfinite(v), "Non-finite PT pixel"); }
+                return out;
+            };
+
+            const auto rtPrimaryAabb = renderPt("aabb", sharedCam, 1);
+            std::vector<float> rtPrimaryLss;
+            if (hasLss) { rtPrimaryLss = renderPt("lss", sharedCam, 1); }
+            const auto& rtPrimary = hasLss ? rtPrimaryLss : rtPrimaryAabb;
+
+            // Compare primary-view silhouette overlap and tone-mapped composite color within declared tolerance.
+            auto reinhard = [](float v) { const float c = std::max(v, 0.0f); return c / (1.0f + c); };
+            uint32_t visCov = 0u, rtCov = 0u, bothCov = 0u, unionCov = 0u;
+            double visLumSum = 0.0, rtLumSum = 0.0, tmAbsSum = 0.0, fullTmAbsSum = 0.0;
+            for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                const float vr = visHdr[i * 4 + 0], vg = visHdr[i * 4 + 1], vb = visHdr[i * 4 + 2];
+                const float rr = rtPrimary[i * 4 + 0], rg = rtPrimary[i * 4 + 1], rb = rtPrimary[i * 4 + 2];
+                const double vLum = 0.2126 * vr + 0.7152 * vg + 0.0722 * vb;
+                const double rLum = 0.2126 * rr + 0.7152 * rg + 0.0722 * rb;
+                const bool vOn = vLum > 1e-4;
+                const bool rOn = rLum > 1e-4;
+                if (vOn) { ++visCov; visLumSum += vLum; }
+                if (rOn) { ++rtCov; rtLumSum += rLum; }
+                if (vOn && rOn) {
+                    ++bothCov;
+                    tmAbsSum += (std::abs(reinhard(vr) - reinhard(rr)) +
+                                 std::abs(reinhard(vg) - reinhard(rg)) +
+                                 std::abs(reinhard(vb) - reinhard(rb))) / 3.0;
+                }
+                if (vOn || rOn) { ++unionCov; }
+                fullTmAbsSum += (std::abs(reinhard(vr) - reinhard(rr)) +
+                                 std::abs(reinhard(vg) - reinhard(rg)) +
+                                 std::abs(reinhard(vb) - reinhard(rb))) / 3.0;
+            }
+            const double coverageIoU = unionCov > 0u ? double(bothCov) / double(unionCov) : 0.0;
+            const double visMeanLum = visCov > 0u ? visLumSum / double(visCov) : 0.0;
+            const double rtMeanLum = rtCov > 0u ? rtLumSum / double(rtCov) : 0.0;
+            const double lumRatio = visMeanLum > 1e-6 ? rtMeanLum / visMeanLum : 0.0;
+            const double overlapTmMae = bothCov > 0u ? tmAbsSum / double(bothCov) : 1.0;
+            const double fullTmMae = fullTmAbsSum / double(size_t(kW) * kH);
+
+            require(visCov > 500u && rtCov > 500u && coverageIoU > 0.75,
+                "Primary visibility vs RT silhouette overlap too low (IoU=" + std::to_string(coverageIoU) +
+                ", visCov=" + std::to_string(visCov) + ", rtCov=" + std::to_string(rtCov) +
+                ", bothCov=" + std::to_string(bothCov) + ", unionCov=" + std::to_string(unionCov) + ")");
+            require(overlapTmMae < 0.12 && fullTmMae < 0.05 && lumRatio > 0.65 && lumRatio < 1.55,
+                "Primary visibility vs RT composite color diverged (overlapTmMae=" + std::to_string(overlapTmMae) +
+                ", fullTmMae=" + std::to_string(fullTmMae) + ", lumRatio=" + std::to_string(lumRatio) +
+                ", visMeanLum=" + std::to_string(visMeanLum) + ", rtMeanLum=" + std::to_string(rtMeanLum) + ")");
+
+            // ------------------------------------------------------------------
+            // Part B: Reflection / secondary-hit scene (groom strictly BEHIND camera)
+            // ------------------------------------------------------------------
+            const auto mirrorGltf = workDir / "PlanarMirror.gltf";
+            writeQuadGltf(mirrorGltf, "PlanarMirror.bin", 0.0f, 1.5f, 1.0f, 0.01f, {0.96, 0.96, 0.96, 1.0});
+
+            const auto behindStrandsPath = workDir / "BehindCameraGroom.strands.json";
+            {
+                scene::StrandAsset behind;
+                behind.materialRoot = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset";
+                behind.materials = {"asset://Materials/HairLibrary/GoldenBlondeHair.material"};
+                constexpr uint32_t kStrands = 28u;
+                for (uint32_t s = 0; s < kStrands; ++s) {
+                    const float x = -0.45f + 0.90f * float(s) / float(kStrands - 1u);
+                    scene::NativeStrand st;
+                    st.id = 500u + s;
+                    st.material = 0u;
+                    st.opacity = 1.0f;
+                    st.normal = {0.0f, 0.0f, -1.0f};
+                    for (uint32_t p = 0; p < 5u; ++p) {
+                        const float u = float(p) / 4.0f;
+                        const std::array<float, 3> pos{x, 0.45f - 0.90f * u, 2.60f};
+                        st.points.push_back({pos, pos, 0.016f});
+                    }
+                    behind.segmentCount += 4u;
+                    behind.strands.push_back(std::move(st));
+                }
+                require(scene::saveStrandAsset(behindStrandsPath, behind, log), log);
+            }
+
+            scene::SceneDocument mirrorDoc;
+            require(mirrorDoc.load(mirrorGltf), mirrorDoc.lastLoadResult().error);
+            scene::GroomInstance behindGroom;
+            behindGroom.id = 2u;
+            behindGroom.name = "OffCameraGroom";
+            behindGroom.assetPath = behindStrandsPath;
+            behindGroom.visible = true;
+            require(mirrorDoc.setGroomInstance(behindGroom), "Mount off-camera groom");
+
+            scene::LightingSettings mirrorLighting{};
+            scene::PunctualLight reflLight{};
+            reflLight.name = "GroomBackLight";
+            reflLight.properties.type = "point";
+            // Place the light off-axis so its direct specular glint on the planar mirror
+            // misses the central reflected-groom ROI while strongly illuminating the off-camera groom.
+            reflLight.position = {1.80f, 1.20f, 2.20f};
+            reflLight.properties.color = {1.0f, 1.0f, 1.0f};
+            reflLight.properties.intensity = 120.0;
+            reflLight.properties.range = 25.0;
+            reflLight.enabled = true;
+            mirrorLighting.lights = {reflLight};
+
+            const nlohmann::json mirrorCam = {
+                {"eye", {0.0f, 0.0f, 1.80f}},
+                {"center", {0.0f, 0.0f, 0.0f}},
+                {"up", {0.0f, 1.0f, 0.0f}},
+                {"fovDegrees", 42.0f},
+                {"projection", "perspective"},
+                {"znear", 0.05f},
+                {"zfar", 50.0f},
+            };
+            preview.bindRuntimeScene(&mirrorDoc);
+            preview.setEnvironment({.enabled = false});
+            preview.setLighting(mirrorLighting);
+
+            const auto mirrorOff = renderPt("off", mirrorCam, 4);
+            const auto mirrorAabb = renderPt("aabb", mirrorCam, 4);
+            std::vector<float> mirrorLss;
+            if (hasLss) { mirrorLss = renderPt("lss", mirrorCam, 4); }
+
+            // Measure reflected groom contribution relative to the groomCurveMode="off" mirror baseline
+            // inside the central mirror region where the off-camera groom reflects.
+            auto measureReflectedDelta = [&](const std::vector<float>& img, const std::vector<float>& base,
+                                             double& outMaxDelta, uint32_t& outDeltaPx) {
+                double lumSum = 0.0;
+                outMaxDelta = 0.0;
+                outDeltaPx = 0u;
+                for (uint32_t y = kH / 6u; y < (kH * 5u) / 6u; ++y) {
+                    for (uint32_t x = kW / 6u; x < (kW * 5u) / 6u; ++x) {
+                        const size_t i = size_t(y) * kW + x;
+                        const double dr = std::max(0.0, double(img[i * 4 + 0]) - double(base[i * 4 + 0]));
+                        const double dg = std::max(0.0, double(img[i * 4 + 1]) - double(base[i * 4 + 1]));
+                        const double db = std::max(0.0, double(img[i * 4 + 2]) - double(base[i * 4 + 2]));
+                        const double dLum = 0.2126 * dr + 0.7152 * dg + 0.0722 * db;
+                        outMaxDelta = std::max(outMaxDelta, std::max({dr, dg, db}));
+                        lumSum += dLum;
+                        if (dLum > 2e-3) { ++outDeltaPx; }
+                    }
+                }
+                const double roiCount = double((kW * 4u / 6u) * (kH * 4u / 6u));
+                return lumSum / std::max(roiCount, 1.0);
+            };
+            double offCenterMax = 0.0, aabbMax = 0.0, lssMax = 0.0;
+            uint32_t offCenterLit = 0u, aabbLit = 0u, lssLit = 0u;
+            double offMeanLum = 0.0;
+            for (uint32_t y = kH / 4u; y < (kH * 3u) / 4u; ++y) {
+                for (uint32_t x = kW / 4u; x < (kW * 3u) / 4u; ++x) {
+                    const size_t i = size_t(y) * kW + x;
+                    const double r = mirrorOff[i * 4 + 0], g = mirrorOff[i * 4 + 1], b = mirrorOff[i * 4 + 2];
+                    const double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    offCenterMax = std::max(offCenterMax, std::max({r, g, b}));
+                    offMeanLum += lum;
+                    if (lum > 5e-3) { ++offCenterLit; }
+                }
+            }
+            offMeanLum /= double((kW / 2u) * (kH / 2u));
+            const double aabbMeanLum = measureReflectedDelta(mirrorAabb, mirrorOff, aabbMax, aabbLit);
+            double lssMeanLum = 0.0;
+            if (hasLss) { lssMeanLum = measureReflectedDelta(mirrorLss, mirrorOff, lssMax, lssLit); }
+
+            require(offCenterMax < 5e-3 && offCenterLit == 0u,
+                "Disabled RT groom mode showed unexpected central mirror reflection (offCenterMax=" +
+                std::to_string(offCenterMax) + ", offCenterLit=" + std::to_string(offCenterLit) + ")");
+            require(aabbLit > 150u && aabbMeanLum > 0.002 && aabbMax > 0.03,
+                "AABB RT mode produced insufficient indirect groom reflection (lit=" +
+                std::to_string(aabbLit) + ", meanLum=" + std::to_string(aabbMeanLum) + ", max=" + std::to_string(aabbMax) + ")");
+            if (hasLss) {
+                require(lssLit > 150u && lssMeanLum > 0.002 && lssMax > 0.03,
+                    "LSS RT mode produced insufficient indirect groom reflection (lit=" +
+                    std::to_string(lssLit) + ", meanLum=" + std::to_string(lssMeanLum) + ", max=" + std::to_string(lssMax) + ")");
+            }
+
+            nlohmann::json report{
+                {"primaryParity", {
+                    {"visibilityCoveredPx", visCov},
+                    {"rtCoveredPx", rtCov},
+                    {"coverageIoU", coverageIoU},
+                    {"visibilityMeanLum", visMeanLum},
+                    {"rtMeanLum", rtMeanLum},
+                    {"lumRatio", lumRatio},
+                    {"overlapTonemappedMae", overlapTmMae},
+                    {"fullFrameTonemappedMae", fullTmMae},
+                }},
+                {"reflectionIndirect", {
+                    {"offCenterMeanLum", offMeanLum}, {"offCenterMaxChannel", offCenterMax}, {"offCenterLitPixels", offCenterLit},
+                    {"aabbDeltaMeanLum", aabbMeanLum}, {"aabbDeltaMaxChannel", aabbMax}, {"aabbDeltaLitPixels", aabbLit},
+                    {"lssSupported", hasLss},
+                    {"lssDeltaMeanLum", lssMeanLum}, {"lssDeltaMaxChannel", lssMax}, {"lssDeltaLitPixels", lssLit},
+                }},
+            };
+            std::ofstream(context.outputDirectory / "GroomVisibilityVsRtMetrics.json") << report.dump(2);
+
+            return RHITestResult::pass(
+                "Primary Vis-vs-RT IoU=" + std::to_string(coverageIoU) +
+                " overlapTmMAE=" + std::to_string(overlapTmMae) +
+                " lumRatio=" + std::to_string(lumRatio) +
+                "; Mirror reflection offCenterMax=" + std::to_string(offCenterMax) +
+                " aabbDeltaLit=" + std::to_string(aabbLit) +
+                (hasLss ? (" lssDeltaLit=" + std::to_string(lssLit)) : ""));
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomVisibilityVsRtParityAndReflectionTest);
+
+class GroomShadowAnalyticVsDomCompareTest final : public RHITest
+{
+public:
+    GroomShadowAnalyticVsDomCompareTest()
+    {
+        name = "groom_shadow_analytic_vs_dom_compare";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            std::string log;
+            std::filesystem::create_directories(context.outputDirectory);
+
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("native-strands", sample, log), log);
+            auto& vp = sample.graph.findNode("Strands")->properties;
+            auto& fp = sample.graph.findNode("Fiber")->properties;
+            vp["path"] = PROJECT_SOURCE_DIR "/Asset/Strands/NativeGroom.strands.json";
+            vp["capacity"] = 8;
+            vp["lightDirection"] = {0.45, 0.60, 0.65};
+            fp["lightDirection"] = {0.45, 0.60, 0.65};
+            fp["lightIntensity"] = 4.0;
+            fp["rimIntensity"] = 0.0;
+            fp["ambientIntensity"] = 0.05;
+            fp["multiScatter"] = 0.0;
+            fp["shadowDensity"] = 1.75;
+            fp["bcsdfMode"] = "adaptive";
+            fp["shadows"] = true;
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
+                "Initialize strand shadow comparison renderer");
+            constexpr uint32_t kW = 384u, kH = 384u;
+
+            auto setRuntime = [&](const char* node, const char* key, nlohmann::json value) {
+                require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, key, std::move(value)),
+                    std::string("Set runtime ") + node + "." + key);
+            };
+            auto capturePair = [&](bool shadows, const char* mode,
+                                   std::vector<float>& outHdr, std::vector<uint32_t>& outSrgb) {
+                setRuntime("Fiber", "shadows", shadows);
+                setRuntime("Fiber", "shadowMode", mode);
+                preview.setRawReadbackEnabled(true);
+                require(bool(preview.render(sample.graph, kW, kH, "Fiber.color")), preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kW) * kH * 16u, "HDR readback size");
+                outHdr.resize(size_t(kW) * kH * 4u);
+                std::memcpy(outHdr.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                preview.setRawReadbackEnabled(false);
+                require(bool(preview.render(sample.graph, kW, kH, "FinalBlit.color")), preview.lastLog());
+                outSrgb = preview.pixels();
+                require(outSrgb.size() == size_t(kW) * kH, "FinalBlit pixel count");
+            };
+
+            std::vector<float> unshadowedHdr, analyticHdr, domHdr, autoHdr;
+            std::vector<uint32_t> unshadowedSrgb, analyticSrgb, domSrgb, autoSrgb;
+            capturePair(false, "analytic", unshadowedHdr, unshadowedSrgb);
+            capturePair(true, "analytic", analyticHdr, analyticSrgb);
+            capturePair(true, "deepOpacityMap", domHdr, domSrgb);
+            capturePair(true, "auto", autoHdr, autoSrgb);
+
+            // Verify auto selects deepOpacityMap on the 576-segment (>64) NativeGroom.
+            double autoVsDomMaxDiff = 0.0;
+            for (size_t i = 0; i < domHdr.size(); ++i) {
+                autoVsDomMaxDiff = std::max(autoVsDomMaxDiff, std::abs(double(autoHdr[i]) - double(domHdr[i])));
+            }
+            require(autoVsDomMaxDiff < 1e-6,
+                "Expected shadowMode='auto' to match 'deepOpacityMap' on 576-segment groom (maxDiff=" +
+                std::to_string(autoVsDomMaxDiff) + ")");
+
+            const auto* aB = reinterpret_cast<const uint8_t*>(analyticSrgb.data());
+            const auto* dB = reinterpret_cast<const uint8_t*>(domSrgb.data());
+            std::vector<uint8_t> diffRgba(size_t(kW) * kH * 4u, 255u);
+            uint32_t coveredPx = 0u;
+            double unshadLum = 0.0, analyticLum = 0.0, domLum = 0.0;
+            double hdrAbsSum = 0.0, hdrSqSum = 0.0, srgbAbsSum = 0.0, srgbSqSum = 0.0;
+            for (size_t px = 0; px < size_t(kW) * kH; ++px) {
+                const size_t o = px * 4u;
+                for (int c = 0; c < 3; ++c) {
+                    const double sd = std::abs(double(dB[o + c]) - double(aB[o + c])) / 255.0;
+                    diffRgba[o + c] = uint8_t(std::clamp(std::round(sd * 4.0 * 255.0), 0.0, 255.0));
+                }
+                if (unshadowedHdr[o + 3] > 0.1f) {
+                    ++coveredPx;
+                    unshadLum += 0.2126 * unshadowedHdr[o + 0] + 0.7152 * unshadowedHdr[o + 1] + 0.0722 * unshadowedHdr[o + 2];
+                    analyticLum += 0.2126 * analyticHdr[o + 0] + 0.7152 * analyticHdr[o + 1] + 0.0722 * analyticHdr[o + 2];
+                    domLum += 0.2126 * domHdr[o + 0] + 0.7152 * domHdr[o + 1] + 0.0722 * domHdr[o + 2];
+                    for (int c = 0; c < 3; ++c) {
+                        const double hd = double(domHdr[o + c]) - double(analyticHdr[o + c]);
+                        const double sd = (double(dB[o + c]) - double(aB[o + c])) / 255.0;
+                        hdrAbsSum += std::abs(hd);
+                        hdrSqSum += hd * hd;
+                        srgbAbsSum += std::abs(sd);
+                        srgbSqSum += sd * sd;
+                    }
+                }
+            }
+            require(coveredPx > 1000u, "Insufficient covered groom pixels");
+            const double invCov = 1.0 / double(coveredPx);
+            const double invCov3 = 1.0 / (double(coveredPx) * 3.0);
+            const double meanUnshad = unshadLum * invCov;
+            const double meanAnalytic = analyticLum * invCov;
+            const double meanDom = domLum * invCov;
+            const double attenAnalytic = meanUnshad > 1e-6 ? 1.0 - meanAnalytic / meanUnshad : 0.0;
+            const double attenDom = meanUnshad > 1e-6 ? 1.0 - meanDom / meanUnshad : 0.0;
+            const double hdrMae = hdrAbsSum * invCov3;
+            const double hdrRmse = std::sqrt(hdrSqSum * invCov3);
+            const double srgbMae = srgbAbsSum * invCov3;
+            const double srgbRmse = std::sqrt(srgbSqSum * invCov3);
+
+            require(saveRgba8Png(context.outputDirectory / "GroomShadow_Unshadowed.png",
+                reinterpret_cast<const uint8_t*>(unshadowedSrgb.data()), kW, kH, log), log);
+            require(saveRgba8Png(context.outputDirectory / "GroomShadow_Analytic.png", aB, kW, kH, log), log);
+            require(saveRgba8Png(context.outputDirectory / "GroomShadow_DOM.png", dB, kW, kH, log), log);
+            require(saveRgba8Png(context.outputDirectory / "GroomShadow_AnalyticVsDom_Diff4x.png",
+                diffRgba.data(), kW, kH, log), log);
+
+            nlohmann::json report{
+                {"groom", "Asset/Strands/NativeGroom.strands.json"},
+                {"width", kW}, {"height", kH}, {"coveredPixels", coveredPx},
+                {"meanLumUnshadowed", meanUnshad},
+                {"meanLumAnalytic", meanAnalytic},
+                {"meanLumDom", meanDom},
+                {"attenuationAnalytic", attenAnalytic},
+                {"attenuationDom", attenDom},
+                {"coveredHdrMae", hdrMae},
+                {"coveredHdrRmse", hdrRmse},
+                {"coveredSrgbMae", srgbMae},
+                {"coveredSrgbRmse", srgbRmse},
+                {"autoVsDomMaxDiff", autoVsDomMaxDiff},
+                {"adoptedDefaultPolicy", "auto (deepOpacityMap for >64 segments, analytic for <=64 segments)"},
+            };
+            std::ofstream(context.outputDirectory / "GroomShadowAnalyticVsDom.json") << report.dump(2);
+
+            require(attenAnalytic > 0.05 && attenDom > 0.05,
+                "Expected measurable self-shadow attenuation for both modes (analytic=" +
+                std::to_string(attenAnalytic) + ", dom=" + std::to_string(attenDom) + ")");
+            require(srgbMae < 0.12 && srgbRmse < 0.18,
+                "Analytic vs DOM self-shadow diverged excessively (srgbMae=" +
+                std::to_string(srgbMae) + ", srgbRmse=" + std::to_string(srgbRmse) + ")");
+
+            return RHITestResult::pass(
+                "Shadow Analytic vs DOM (576 segs): attenAnalytic=" + std::to_string(attenAnalytic) +
+                " attenDom=" + std::to_string(attenDom) + " coveredSrgbMAE=" + std::to_string(srgbMae) +
+                " coveredSrgbRMSE=" + std::to_string(srgbRmse) + " auto==DOM");
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomShadowAnalyticVsDomCompareTest);
+
+class GroomTemporalMotionIdentityReprojectionTest final : public RHITest
+{
+public:
+    GroomTemporalMotionIdentityReprojectionTest()
+    {
+        name = "groom_temporal_motion_identity_reprojection";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            const auto require = [](bool cond, const std::string& msg) {
+                if (!cond) { throw std::runtime_error(msg); }
+            };
+            std::string log;
+            std::filesystem::create_directories(context.outputDirectory);
+
+            // Build a crossing-strand motion scene:
+            //  - Material 0 (GoldenBlondeHair): horizontal static-Y background strands at z = -0.04
+            //  - Material 1 (JetBlackHair): vertical foreground strands at z = +0.04 that swing
+            //    horizontally across the golden strands and bright backdrop as phase advances,
+            //    producing continuous motion plus per-frame strand occlusion/disocclusion transitions.
+            const auto strandPath = std::filesystem::absolute(context.outputDirectory / "MotionIdentityCrossing.strands.json");
+            nlohmann::json strandAsset{
+                {"version", 1},
+                {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
+                {"materials", {
+                    "asset://Materials/HairLibrary/GoldenBlondeHair.material",
+                    "asset://Materials/HairLibrary/JetBlackHair.material"}},
+                {"strands", nlohmann::json::array()},
+            };
+            uint32_t nextId = 100u;
+            for (int row = 0; row < 10; ++row) {
+                const float y = -0.36f + (0.72f * float(row)) / 9.0f;
+                strandAsset["strands"].push_back({
+                    {"id", nextId++},
+                    {"material", 0},
+                    {"opacity", 0.95},
+                    {"points", {
+                        {{"position", {-0.55f, y, -0.04f}}, {"radius", 0.022f}},
+                        {{"position", { 0.55f, y, -0.04f}}, {"radius", 0.022f}},
+                    }},
+                });
+            }
+            for (int col = 0; col < 10; ++col) {
+                const float x = -0.36f + (0.72f * float(col)) / 9.0f;
+                strandAsset["strands"].push_back({
+                    {"id", 5000u + uint32_t(col)},
+                    {"material", 1},
+                    {"opacity", 0.95},
+                    {"points", {
+                        {{"position", {x, -0.42f, 0.04f}}, {"radius", 0.020f}},
+                        {{"position", {x,  0.42f, 0.04f}}, {"radius", 0.020f}},
+                    }},
+                });
+            }
+            std::ofstream(strandPath) << strandAsset.dump(2);
+
+            constexpr uint32_t kW = 192u, kH = 128u;
+            RenderGraphPreviewRenderer preview;
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
+                "Initialize motion+identity temporal renderer");
+            preview.setRawReadbackEnabled(true);
+
+            auto buildGraph = [&](bool wireIdentity) {
+                RenderSampleLoadResult sample;
+                require(loadBuiltInRenderSample("native-strands", sample, log), log);
+                auto* strands = sample.graph.findNode("Strands");
+                auto* fiber = sample.graph.findNode("Fiber");
+                require(strands != nullptr && fiber != nullptr, "Missing Strands/Fiber");
+                strands->properties["path"] = strandPath.string();
+                strands->properties["capacity"] = 8;
+                strands->properties["temporalJitter"] = true;
+                strands->properties["amplitude"] = 0.35;
+                strands->properties["phase"] = 0.0;
+                strands->properties["camera"] = {
+                    {"eye", {0.0, 0.0, 1.85}},
+                    {"center", {0.0, 0.0, 0.0}},
+                    {"up", {0.0, 1.0, 0.0}},
+                    {"fovDegrees", 45.0},
+                    {"znear", 0.05},
+                    {"zfar", 100.0},
+                };
+                fiber->properties["shadows"] = false;
+                fiber->properties["lightDirection"] = {0.25, 0.45, 1.0};
+                fiber->properties["lightIntensity"] = 4.5;
+                fiber->properties["ambientIntensity"] = 0.30;
+                fiber->properties["background"] = {0.75, 0.78, 0.85};
+                fiber->properties["exportTemporalLayers"] = true;
+                fiber->properties["coreOpacityThreshold"] = 0.50;
+                fiber->properties["coreTransitionBand"] = 0.08;
+
+                auto* resolve = sample.graph.addNode("StrandTemporalResolvePass", "Resolve",
+                    {{"temporalAA", true}, {"blendAlpha", 0.12}, {"varianceGamma", 1.25}, {"motionWeight", 0.35}},
+                    520.0f, 0.0f);
+                require(resolve != nullptr, "Add Resolve");
+                require(sample.graph.addEdge("Fiber.baseColor", "Resolve.baseColor") != nullptr, "baseColor");
+                require(sample.graph.addEdge("Fiber.fringeColor", "Resolve.fringeColor") != nullptr, "fringeColor");
+                require(sample.graph.addEdge("Fiber.depth", "Resolve.depth") != nullptr, "depth");
+                require(sample.graph.addEdge("Fiber.motionVectors", "Resolve.motionVectors") != nullptr, "motionVectors");
+                require(sample.graph.addEdge("Fiber.motion", "Resolve.strandMotion") != nullptr, "strandMotion");
+                if (wireIdentity) {
+                    require(sample.graph.addEdge("Fiber.identity", "Resolve.strandIdentity") != nullptr, "strandIdentity");
+                }
+                sample.graph.markDirty();
+                return sample;
+            };
+
+            auto captureRgba32f = [&](RenderGraph& g, const char* output) {
+                require(bool(preview.render(g, kW, kH, output)), preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kW) * kH * 16u, std::string("RGBA32F size ") + output);
+                std::vector<float> out(size_t(kW) * kH * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                for (float v : out) { require(std::isfinite(v), std::string("Non-finite output ") + output); }
+                return out;
+            };
+            auto captureRgba32u = [&](RenderGraph& g, const char* output) {
+                require(bool(preview.render(g, kW, kH, output)), preview.lastLog());
+                require(preview.readbackBytes().size() == size_t(kW) * kH * 16u, std::string("RGBA32U size ") + output);
+                std::vector<uint32_t> out(size_t(kW) * kH * 4u);
+                std::memcpy(out.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                return out;
+            };
+
+            constexpr int kSteps = 8;
+            constexpr double kPhaseStep = 0.12;
+            auto runSequence = [&](bool wireIdentity, int resetBase, std::vector<float>& outResolved) {
+                auto sample = buildGraph(wireIdentity);
+                auto setRt = [&](const char* node, const char* key, nlohmann::json val) {
+                    require(sample.graph.setNodeRuntimeProperty(sample.graph.findNode(node)->id, key, std::move(val)),
+                        std::string("Set runtime ") + node + "." + key);
+                };
+                setRt("Resolve", "resetSerial", resetBase);
+                for (int step = 0; step < kSteps; ++step) {
+                    setRt("Strands", "phase", double(step) * kPhaseStep);
+                    outResolved = captureRgba32f(sample.graph, "Resolve.color");
+                }
+            };
+
+            std::vector<float> resolvedNoId, resolvedWithId;
+            runSequence(false, 100, resolvedNoId);
+            runSequence(true, 200, resolvedWithId);
+
+            // Clean unjittered 2-frame capture for exact Fiber.motion + Fiber.identity reprojection
+            // measurement and instantaneous ground truth at final step (kSteps - 1).
+            // Keep the rendered output name constant across consecutive prime->probe frames so
+            // RenderGraphPreviewRenderer preserves StrandVisibilityPass history_ instead of recompiling.
+            const double prevPhase = double(kSteps - 2) * kPhaseStep;
+            const double currPhase = double(kSteps - 1) * kPhaseStep;
+            auto probeSample = buildGraph(true);
+            auto setProbeRt = [&](const char* node, const char* key, nlohmann::json val) {
+                require(probeSample.graph.setNodeRuntimeProperty(probeSample.graph.findNode(node)->id, key, std::move(val)),
+                    std::string("Set probe runtime ") + node + "." + key);
+            };
+            setProbeRt("Strands", "temporalJitter", false);
+            setProbeRt("Strands", "phase", prevPhase);
+            (void)captureRgba32f(probeSample.graph, "Fiber.motion"); // prime history_ at prevPhase
+            setProbeRt("Strands", "phase", currPhase);
+            const auto currMotion = captureRgba32f(probeSample.graph, "Fiber.motion");
+
+            setProbeRt("Strands", "phase", prevPhase);
+            const auto prevId = captureRgba32u(probeSample.graph, "Fiber.identity");
+            setProbeRt("Strands", "phase", currPhase);
+            const auto currId = captureRgba32u(probeSample.graph, "Fiber.identity");
+            const auto truth = captureRgba32f(probeSample.graph, "Fiber.color");
+
+            // Measure:
+            // 1. Strand-ID reprojection match rate using Fiber.motion pixel delta + Fiber.identity.
+            // 2. Occlusion/disocclusion error on pixels where front strandId changed between frames.
+            uint32_t movingFgPx = 0u, matchedFgPx = 0u, transitionPx = 0u;
+            double reprojUErrorSum = 0.0;
+            double noIdAllSq = 0.0, withIdAllSq = 0.0;
+            double noIdTransAbs = 0.0, withIdTransAbs = 0.0;
+            for (uint32_t y = 4; y < kH - 4; ++y) {
+                for (uint32_t x = 4; x < kW - 4; ++x) {
+                    const size_t i = size_t(y) * kW + x;
+                    const uint32_t cid = currId[i * 4u + 0u];
+                    const uint32_t pidSamePx = prevId[i * 4u + 0u];
+                    const float dx = currMotion[i * 4u + 0u];
+                    const float dy = currMotion[i * 4u + 1u];
+                    const float currU = currMotion[i * 4u + 2u];
+
+                    for (int c = 0; c < 3; ++c) {
+                        const double dNo = double(resolvedNoId[i * 4u + c]) - double(truth[i * 4u + c]);
+                        const double dId = double(resolvedWithId[i * 4u + c]) - double(truth[i * 4u + c]);
+                        noIdAllSq += dNo * dNo;
+                        withIdAllSq += dId * dId;
+                    }
+
+                    if (cid >= 5000u && cid < 5010u && (std::abs(dx) + std::abs(dy)) > 0.25f) {
+                        ++movingFgPx;
+                        const int pxPrev = std::clamp(int(std::floor(float(x) + 0.5f + dx)), 0, int(kW) - 1);
+                        const int pyPrev = std::clamp(int(std::floor(float(y) + 0.5f + dy)), 0, int(kH) - 1);
+                        bool matched = false;
+                        float bestUDiff = 1.0f;
+                        for (int oy = -1; oy <= 1; ++oy) {
+                            for (int ox = -1; ox <= 1; ++ox) {
+                                const int sx = std::clamp(pxPrev + ox, 0, int(kW) - 1);
+                                const int sy = std::clamp(pyPrev + oy, 0, int(kH) - 1);
+                                const size_t si = size_t(sy) * kW + size_t(sx);
+                                if (prevId[si * 4u + 0u] == cid) {
+                                    matched = true;
+                                    float prevU = 0.0f;
+                                    std::memcpy(&prevU, &prevId[si * 4u + 2u], sizeof(float));
+                                    bestUDiff = std::min(bestUDiff, std::abs(prevU - currU));
+                                }
+                            }
+                        }
+                        if (matched) {
+                            ++matchedFgPx;
+                            reprojUErrorSum += bestUDiff;
+                        }
+                    }
+
+                    // Occlusion/disocclusion transition pixel (front strand changed or vacated)
+                    if (cid != pidSamePx) {
+                        ++transitionPx;
+                        for (int c = 0; c < 3; ++c) {
+                            noIdTransAbs += std::abs(double(resolvedNoId[i * 4u + c]) - double(truth[i * 4u + c]));
+                            withIdTransAbs += std::abs(double(resolvedWithId[i * 4u + c]) - double(truth[i * 4u + c]));
+                        }
+                    }
+                }
+            }
+            const double innerN = double(size_t(kW - 8u) * (kH - 8u) * 3u);
+            const double noIdRmse = std::sqrt(noIdAllSq / innerN);
+            const double withIdRmse = std::sqrt(withIdAllSq / innerN);
+            const double matchRate = movingFgPx > 0u ? double(matchedFgPx) / double(movingFgPx) : 0.0;
+            const double meanReprojUErr = matchedFgPx > 0u ? reprojUErrorSum / double(matchedFgPx) : 1.0;
+            const double noIdTransMae = transitionPx > 0u ? noIdTransAbs / (double(transitionPx) * 3.0) : 0.0;
+            const double withIdTransMae = transitionPx > 0u ? withIdTransAbs / (double(transitionPx) * 3.0) : 0.0;
+
+            nlohmann::json report{
+                {"width", kW}, {"height", kH},
+                {"movingForegroundPixels", movingFgPx},
+                {"reprojectedIdentityMatchedPixels", matchedFgPx},
+                {"reprojectionIdentityMatchRate", matchRate},
+                {"meanReprojectedUError", meanReprojUErr},
+                {"occlusionTransitionPixels", transitionPx},
+                {"motionFrameRmseNoIdentity", noIdRmse},
+                {"motionFrameRmseWithIdentity", withIdRmse},
+                {"transitionMaeNoIdentity", noIdTransMae},
+                {"transitionMaeWithIdentity", withIdTransMae},
+            };
+            std::ofstream(context.outputDirectory / "GroomTemporalMotionIdentityMetrics.json") << report.dump(2);
+
+            require(movingFgPx > 150u && matchRate > 0.70 && meanReprojUErr < 0.05,
+                "Fiber.motion + Fiber.identity reprojection accuracy failed (movingPx=" +
+                std::to_string(movingFgPx) + ", matchRate=" + std::to_string(matchRate) +
+                ", meanUError=" + std::to_string(meanReprojUErr) + ")");
+            require(transitionPx > 200u, "Insufficient occlusion/disocclusion transition pixels");
+            require(withIdRmse < 0.16 && withIdTransMae <= noIdTransMae + 1e-3,
+                "Identity-aware temporal resolve degraded occlusion/motion accuracy (noIdTransMae=" +
+                std::to_string(noIdTransMae) + ", withIdTransMae=" + std::to_string(withIdTransMae) +
+                ", withIdRmse=" + std::to_string(withIdRmse) + ")");
+
+            return RHITestResult::pass(
+                "Fiber.motion+Fiber.identity temporal resolve: matchRate=" + std::to_string(matchRate) +
+                " meanUError=" + std::to_string(meanReprojUErr) +
+                " transitionMAE=" + std::to_string(noIdTransMae) + "->" + std::to_string(withIdTransMae) +
+                " frameRMSE=" + std::to_string(withIdRmse));
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(GroomTemporalMotionIdentityReprojectionTest);
 } // namespace
 } // namespace metallic::tests

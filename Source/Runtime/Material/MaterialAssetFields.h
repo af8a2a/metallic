@@ -37,7 +37,9 @@ struct ColorField
     double maximum;
 };
 // RTXCRChiang.DOTS uses the normalized melanin absorption model. Base color
-// and the Far Field diffuse extension are deliberately not editable here.
+// and the Far Field diffuse extension are deliberately not editable there;
+// RTXCRFarField.DOTS exposes the Far Field diffuse extension and selectable
+// absorption models (normalizedMelanin, color, physicsMelanin).
 inline constexpr std::array kFiberScalars{
     ScalarField{"melanin", &RenderMaterial::rtxcrHairMelanin, 0, 1},
     ScalarField{"melaninRedness", &RenderMaterial::rtxcrHairMelaninRedness, 0, 1},
@@ -45,6 +47,13 @@ inline constexpr std::array kFiberScalars{
     ScalarField{"azimuthalRoughness", &RenderMaterial::rtxcrHairAzimuthalRoughness, 0.02f, 1},
     ScalarField{"hairIor", &RenderMaterial::rtxcrHairIor, 1.01f, 3},
     ScalarField{"cuticleAngle", &RenderMaterial::rtxcrHairCuticleAngleDegrees, -10, 10},
+};
+inline constexpr std::array kFarFieldExtraScalars{
+    ScalarField{"diffuseReflectionWeight", &RenderMaterial::rtxcrHairDiffuseReflectionWeight, 0, 1},
+};
+inline constexpr std::array kFarFieldColors{
+    ColorField{"hairBaseColor", &RenderMaterial::rtxcrHairBaseColor, 1},
+    ColorField{"diffuseReflectionTint", &RenderMaterial::rtxcrHairDiffuseReflectionTint, 1},
 };
 inline constexpr std::array kColors{
     ColorField{"emission", &RenderMaterial::emissiveFactor, 3.4028234663852886e38},

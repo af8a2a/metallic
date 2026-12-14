@@ -118,7 +118,7 @@ def validate_layout(sources):
             raise ValueError("Established material buffer selection changed: " + anchor)
     for anchor in ("public static const uint kSceneMaterialRecordBytes = sizeof(SceneMaterialData);",
                    "return uint(parameters.textureParams.z);",
-                   "return materialProgramId(parameters) == kMaterialProgramRTXCRChiang ? kMaterialDomainFiber : kMaterialDomainSurface;"):
+                   "return (id == kMaterialProgramRTXCRChiang || id == kMaterialProgramRTXCRFarField) ? kMaterialDomainFiber : kMaterialDomainSurface;"):
         if sources[RUNTIME_SOURCE].count(anchor) != 1:
             raise ValueError("Established material classification changed: " + anchor)
     for anchor in ("result.baseAlpha = data.baseColor.a;", "result.cutoff = data.params.z;",
@@ -185,7 +185,8 @@ $program
 public uint sceneMaterialReadDomain(float programId)
 {
     // Stored program IDs use a numeric uint conversion.
-    return uint(programId) == kMaterialProgramRTXCRChiang ? kMaterialDomainFiber : kMaterialDomainSurface;
+    uint id = uint(programId);
+    return (id == kMaterialProgramRTXCRChiang || id == kMaterialProgramRTXCRFarField) ? kMaterialDomainFiber : kMaterialDomainSurface;
 }
 
 public RTXCRHairMaterialParameters loadSceneMaterialReadFiber(uint materialIndex)

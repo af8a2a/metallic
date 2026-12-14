@@ -23,9 +23,11 @@ public Metallic.RTXCR.HairMaterialData makeRTXCRHairMaterial(RTXCRHairMaterialPa
     hair.ior = clamp(material.roughnessIOR.z, 1.01, 3.0);
     hair.eta = 1.0 / hair.ior;
     hair.fresnelApproximation = 1u;
-    hair.absorptionModel = (material.diffuseTint.w > 0.5)
-        ? Metallic.RTXCR.kHairAbsorptionModelColor
-        : Metallic.RTXCR.kHairAbsorptionModelNormalized;
+    hair.absorptionModel = (material.melanin.w > 1.5)
+        ? Metallic.RTXCR.kHairAbsorptionModelPhysics
+        : ((material.diffuseTint.w > 0.5)
+            ? Metallic.RTXCR.kHairAbsorptionModelColor
+            : Metallic.RTXCR.kHairAbsorptionModelNormalized);
     hair.melanin = saturate(material.melanin.x);
     hair.melaninRedness = saturate(material.melanin.y);
     hair.cuticleAngleInDegrees = clamp(material.roughnessIOR.w, -10.0, 10.0);
@@ -50,6 +52,15 @@ public Metallic.RTXCR.HairInteractionSurface makeRTXCRHairSurface(
     return surface;
 }
 
+public RTXCRFarFieldMaterialData makeRTXCRFarFieldMaterial(RTXCRHairMaterialParameters material)
+{
+    RTXCRFarFieldMaterialData result;
+    result.base = makeRTXCRHairMaterial(material);
+    result.diffuseReflectionTint = saturate(material.diffuseTint.rgb);
+    result.diffuseReflectionWeight = saturate(material.melanin.z);
+    return result;
+}
+
 public struct SceneRTXCRHairParameters : IRTXCRHairParameterProvider
 {
     public RTXCRHairMaterialParameters value;
@@ -58,6 +69,15 @@ public struct SceneRTXCRHairParameters : IRTXCRHairParameterProvider
     [mutating] public Metallic.RTXCR.HairMaterialData load(MaterialInstanceRef instance)
     {
         return makeRTXCRHairMaterial(value);
+    }
+};
+
+public struct SceneRTXCRFarFieldParameters : IRTXCRFarFieldParameterProvider
+{
+    public RTXCRHairMaterialParameters value;
+    [mutating] public RTXCRFarFieldMaterialData load(MaterialInstanceRef instance)
+    {
+        return makeRTXCRFarFieldMaterial(value);
     }
 };
 

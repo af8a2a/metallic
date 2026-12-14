@@ -132,10 +132,18 @@ public bool shadeSceneFiber(RTXCRHairMaterialParameters material, HitInfo hit, f
     let frame = makeRTXCRHairSurface(stableNormal, hit.tangent.xyz, stableNormal);
     work.surface.shadingNormalWS = frame.shadingNormal;
     work.surface.tangentWS = float4(frame.tangent, 1.0);
-    Material<RTXCRChiangMaterialProgram<SceneRTXCRHairParameters>> program;
-    program.program.parameters.value = material;
     // Adapter holds the already selected instance, so offsets are relative to it.
     work.instance = (MaterialInstanceRef)0;
+    if (material.baseColor.w > 1.5) {
+        Material<RTXCRFarFieldMaterialProgram<SceneRTXCRFarFieldParameters>> program;
+        program.program.parameters.value = material;
+        let materialResult = evaluateRayFiber(program, work);
+        let prepared = prepareRayFiber(materialResult.closure, work);
+        return integrateSceneFiber(prepared, sceneFiberMISRoughness(material), hit, push, depth,
+            ray, rayCone, seed, throughput, radiance, previousBsdfPdf, previousScatterDelta);
+    }
+    Material<RTXCRChiangMaterialProgram<SceneRTXCRHairParameters>> program;
+    program.program.parameters.value = material;
     let materialResult = evaluateRayFiber(program, work);
     let prepared = prepareRayFiber(materialResult.closure, work);
     return integrateSceneFiber(prepared, sceneFiberMISRoughness(material), hit, push, depth,

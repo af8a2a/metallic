@@ -46,6 +46,9 @@ constexpr std::array kDefinitions{
         1, {true, true, true, true}, "One-sided Slab with diffuse, anisotropic GGX, fuzz and tangent-space normal, reflection only"},
     MaterialDefinition{MaterialProgramId::DualSlab, "Slab.Dual", MaterialDomain::Surface,
         1, {true, true, true, true}, "Mix/Layer with two normal bases or one dielectric coat on diffuse, no multiple inter-layer scattering"},
+    MaterialDefinition{MaterialProgramId::RTXCRFarField, "RTXCRFarField.DOTS", MaterialDomain::Fiber,
+        1, {true, false, false, false},
+        "Native Slang; projected Far Field BCSDF (d'Eon 2022) with diffuse extension and selectable absorption model; approximate environment-light MIS PDF"},
 };
 
 constexpr MaterialProgram makeProgram(const MaterialDefinition& definition)
@@ -66,6 +69,7 @@ constexpr std::array kPrograms{
     makeProgram(kDefinitions[1]),
     makeProgram(kDefinitions[2]),
     makeProgram(kDefinitions[3]),
+    makeProgram(kDefinitions[4]),
 };
 std::atomic<uint64_t> nextGeneration{1};
 
@@ -86,6 +90,9 @@ const MaterialProgram* findMaterialProgram(MaterialProgramId id)
 
 MaterialProgramId sceneMaterialProgramId(const SceneMaterialData& parameters)
 {
+    if (parameters.rtxcrHairBaseColor[3] > 1.5f) {
+        return MaterialProgramId::RTXCRFarField;
+    }
     return parameters.rtxcrHairBaseColor[3] > 0.5f
         ? MaterialProgramId::RTXCRChiang : MaterialProgramId::OpenPBRComposite;
 }
@@ -231,7 +238,10 @@ std::shared_ptr<const MaterialGeneration> MaterialGeneration::create(
             try {
                 const auto ir = MaterialValueIR::parse(authored[index].valueProgram);
                 if (ir.closure()) {
-                    if (id == MaterialProgramId::RTXCRChiang) { diagnostics = "Fiber cannot contain Surface Closure IR"; return {}; }
+                    if (id == MaterialProgramId::RTXCRChiang || id == MaterialProgramId::RTXCRFarField) {
+                        diagnostics = "Fiber cannot contain Surface Closure IR";
+                        return {};
+                    }
                     id = lowerMaterialClosure(*ir.closure()).family == MaterialClosureFamily::SingleSlabClosure
                         ? MaterialProgramId::SingleSlab : MaterialProgramId::DualSlab;
                 }
@@ -253,7 +263,8 @@ std::shared_ptr<const MaterialGeneration> MaterialGeneration::create(
         semantic.transmissionFactor = payload.glassParams[0];
         semantic.alphaMode = payload.textureParams[3] > 1.5f ? "BLEND" : payload.textureParams[3] > 0.5f ? "MASK" : "OPAQUE";
         semantic.doubleSided = payload.params[3] > 0.5f;
-        semantic.rtxcrHair = id == MaterialProgramId::RTXCRChiang;
+        semantic.rtxcrHair = id == MaterialProgramId::RTXCRChiang || id == MaterialProgramId::RTXCRFarField;
+        semantic.rtxcrHairFarField = id == MaterialProgramId::RTXCRFarField;
         semantic.metallicRoughnessTexture.textureIndex = payload.metallicRoughnessTexture.textureIndex != UINT32_MAX ? 0 : -1;
         if (!material::validFeaturePolicies(semantic.featurePolicies)) {
             diagnostics = "Invalid material feature policy.";
@@ -275,7 +286,8 @@ MaterialBindingGeneration::MaterialBindingGeneration(
 {
     hasFiberMaterials_ = std::any_of(generation_->parameters().begin(), generation_->parameters().end(),
         [](const SceneMaterialData& material) {
-            return material.textureParams[2] == static_cast<float>(MaterialProgramId::RTXCRChiang);
+            return material.textureParams[2] == static_cast<float>(MaterialProgramId::RTXCRChiang) ||
+                material.textureParams[2] == static_cast<float>(MaterialProgramId::RTXCRFarField);
         });
     hasAlphaCoverage_ = (values_ && values_->coverageProgramCount() != 0u) ||
         std::any_of(generation_->parameters().begin(), generation_->parameters().end(),

@@ -1093,5 +1093,180 @@ TEST_F(MaterialAssets, ThinFabricGrazingAndDenierRoundTripValidateAndFallbackToD
     EXPECT_FALSE(scene::validMaterialProperties(invalid));
 }
 
+TEST_F(MaterialAssets, FarFieldFiberRoundTripAbsorptionModelsAndDomainValidation)
+{
+    auto farField = defaultRTXCRFarFieldDefinition();
+    write("FarField.materialdef", serializeMaterialDefinition(farField));
+    MaterialDefinition decoded;
+    ASSERT_TRUE(deserializeMaterialDefinition(serializeMaterialDefinition(farField), decoded, error)) << error;
+    EXPECT_EQ(decoded.implementation, "RTXCRFarField.DOTS");
+    EXPECT_TRUE(decoded.schema.resources.empty());
+
+    // Validate the checked-in built-in Far Field definition asset as well.
+    {
+        std::ifstream builtinStream(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Materials/RTXCRFarField.materialdef");
+        ASSERT_TRUE(bool(builtinStream));
+        const std::string builtinText((std::istreambuf_iterator<char>(builtinStream)), {});
+        MaterialDefinition builtinDef;
+        ASSERT_TRUE(deserializeMaterialDefinition(builtinText, builtinDef, error)) << error;
+        EXPECT_EQ(builtinDef.implementation, "RTXCRFarField.DOTS");
+    }
+
+    MaterialAssetLibrary library(root);
+    scene::RenderMaterial source;
+    source.rtxcrHair = true;
+    source.rtxcrHairFarField = true;
+    source.rtxcrHairAbsorptionModel = scene::RenderMaterial::HairAbsorptionModel::Color;
+    source.rtxcrHairBaseColor = float3(0.75f, 0.22f, 0.12f);
+    source.rtxcrHairMelanin = 0.25f;
+    source.rtxcrHairMelaninRedness = 0.4f;
+    source.rtxcrHairLongitudinalRoughness = 0.22f;
+    source.rtxcrHairAzimuthalRoughness = 0.31f;
+    source.rtxcrHairIor = 1.52f;
+    source.rtxcrHairCuticleAngleDegrees = 2.5f;
+    source.rtxcrHairDiffuseReflectionWeight = 0.35f;
+    source.rtxcrHairDiffuseReflectionTint = float3(0.2f, 0.65f, 0.9f);
+    source.doubleSided = true;
+
+    MaterialInstance parent;
+    ASSERT_TRUE(createMaterialInstance(source, "asset://FarField.materialdef", farField, {}, parent, error)) << error;
+    ASSERT_TRUE(library.save("asset://FarFieldParent.material", parent, error)) << error;
+
+    // Inheritance override to alternative physics melanin absorption model.
+    MaterialInstance child;
+    child.definition = parent.definition;
+    child.parent = "asset://FarFieldParent.material";
+    child.parameters["diffuseReflectionWeight"] = 0.2;
+    child.features["absorptionModel"] = "physicsMelanin";
+    ASSERT_TRUE(library.save("asset://FarFieldChild.material", child, error)) << error;
+
+    ResolvedMaterialInstance resolvedParent, resolvedChild;
+    ASSERT_TRUE(library.resolve("asset://FarFieldParent.material", resolvedParent, error)) << error;
+    ASSERT_TRUE(library.resolve("asset://FarFieldChild.material", resolvedChild, error)) << error;
+
+    scene::RenderMaterial loweredParent, loweredChild;
+    ASSERT_TRUE(lowerMaterialInstance(resolvedParent, {}, loweredParent, error)) << error;
+    ASSERT_TRUE(lowerMaterialInstance(resolvedChild, {}, loweredChild, error)) << error;
+    EXPECT_TRUE(loweredParent.rtxcrHair);
+    EXPECT_TRUE(loweredParent.rtxcrHairFarField);
+    EXPECT_EQ(loweredParent.rtxcrHairAbsorptionModel, scene::RenderMaterial::HairAbsorptionModel::Color);
+    EXPECT_FLOAT_EQ(loweredParent.rtxcrHairBaseColor.x, 0.75f);
+    EXPECT_FLOAT_EQ(loweredParent.rtxcrHairDiffuseReflectionWeight, 0.35f);
+    EXPECT_FLOAT_EQ(loweredParent.rtxcrHairDiffuseReflectionTint.z, 0.9f);
+    EXPECT_TRUE(loweredParent.doubleSided);
+
+    EXPECT_TRUE(loweredChild.rtxcrHair && loweredChild.rtxcrHairFarField);
+    EXPECT_EQ(loweredChild.rtxcrHairAbsorptionModel, scene::RenderMaterial::HairAbsorptionModel::PhysicsMelanin);
+    EXPECT_FLOAT_EQ(loweredChild.rtxcrHairDiffuseReflectionWeight, 0.2f);
+    EXPECT_FLOAT_EQ(loweredChild.rtxcrHairDiffuseReflectionTint.y, 0.65f);
+
+    // Feature signature separates Far Field from Direct Chiang Fiber program.
+    scene::RenderMaterial chiang = loweredParent;
+    chiang.rtxcrHairFarField = false;
+    chiang.rtxcrHairAbsorptionModel = scene::RenderMaterial::HairAbsorptionModel::NormalizedMelanin;
+    EXPECT_NE(resolveMaterialFeatures(loweredParent).programSignature, resolveMaterialFeatures(chiang).programSignature);
+
+    // Strict domain separation: Far Field rejects Surface parameters/policies/value IR.
+    child.parameters["roughness"] = 0.2;
+    EXPECT_FALSE(library.resolve(child, resolvedChild, error));
+    child.parameters.erase("roughness");
+    child.parameters["baseColor"] = {0.5, 0.5, 0.5};
+    EXPECT_FALSE(library.resolve(child, resolvedChild, error));
+    child.parameters.erase("baseColor");
+    child.features["alphaMode"] = "mask";
+    EXPECT_FALSE(library.resolve(child, resolvedChild, error));
+    child.features.erase("alphaMode");
+    child.valueParameters["0"] = {1, 0, 0, 0};
+    EXPECT_FALSE(library.resolve(child, resolvedChild, error));
+    child.valueParameters.clear();
+    child.featurePolicies["metalness"] = "Dynamic";
+    EXPECT_FALSE(library.resolve(child, resolvedChild, error));
+    child.featurePolicies.clear();
+
+    // Range & enumeration validation.
+    child.parameters["diffuseReflectionWeight"] = 1.5;
+    EXPECT_FALSE(library.save("asset://FarFieldChild.material", child, error));
+    child.parameters["diffuseReflectionWeight"] = 0.2;
+    child.features["absorptionModel"] = "unknownModel";
+    EXPECT_FALSE(library.save("asset://FarFieldChild.material", child, error));
+    child.features["absorptionModel"] = "physicsMelanin";
+
+    // Surface rejects Far Field parameters/features.
+    auto surface = instance();
+    surface.parameters["diffuseReflectionWeight"] = 0.3;
+    EXPECT_FALSE(library.resolve(surface, resolvedChild, error));
+    surface.parameters.erase("diffuseReflectionWeight");
+    surface.parameters["hairBaseColor"] = {0.4, 0.2, 0.1};
+    EXPECT_FALSE(library.resolve(surface, resolvedChild, error));
+    surface.parameters.erase("hairBaseColor");
+    surface.features["absorptionModel"] = "color";
+    EXPECT_FALSE(library.resolve(surface, resolvedChild, error));
+
+    // Direct Chiang rejects Far Field parameters/features and Far Field sources.
+    auto chiangDef = defaultRTXCRChiangDefinition();
+    write("Chiang.materialdef", serializeMaterialDefinition(chiangDef));
+    MaterialInstance chiangInst;
+    chiangInst.definition = "asset://Chiang.materialdef";
+    chiangInst.parameters["diffuseReflectionWeight"] = 0.25;
+    EXPECT_FALSE(library.resolve(chiangInst, resolvedChild, error));
+    chiangInst.parameters.erase("diffuseReflectionWeight");
+    chiangInst.features["absorptionModel"] = "color";
+    EXPECT_FALSE(library.resolve(chiangInst, resolvedChild, error));
+    MaterialInstance wrongExport;
+    EXPECT_FALSE(createMaterialInstance(source, "asset://Chiang.materialdef", chiangDef, {}, wrongExport, error));
+
+    // Far Field definition cannot own a Surface program.
+    auto invalidDef = Json::parse(serializeMaterialDefinition(farField));
+    invalidDef["surfaceProgram"] = Json::object();
+    EXPECT_FALSE(deserializeMaterialDefinition(invalidDef.dump(), decoded, error));
+}
+
+TEST_F(MaterialAssets, FarFieldFiberSceneEditsPersistReloadAndValidateTransactionally)
+{
+    const auto farField = defaultRTXCRFarFieldDefinition();
+    write("FarField.materialdef", serializeMaterialDefinition(farField));
+    MaterialInstance asset;
+    asset.definition = "asset://FarField.materialdef";
+    asset.parameters["melanin"] = 0.3;
+    asset.parameters["diffuseReflectionWeight"] = 0.25;
+    asset.parameters["diffuseReflectionTint"] = {0.2, 0.7, 0.9};
+    asset.parameters["hairBaseColor"] = {0.8, 0.2, 0.1};
+    asset.features["absorptionModel"] = "color";
+    MaterialAssetLibrary library(root);
+    ASSERT_TRUE(library.save("asset://FarField.material", asset, error)) << error;
+
+    scene::SceneDocument document;
+    loadScene(document);
+    ASSERT_TRUE(document.setMaterialAsset(0, "asset://FarField.material", root, error)) << error;
+    EXPECT_TRUE(document.materials()[0].rtxcrHair);
+    EXPECT_TRUE(document.materials()[0].rtxcrHairFarField);
+    EXPECT_EQ(document.materials()[0].rtxcrHairAbsorptionModel, scene::RenderMaterial::HairAbsorptionModel::Color);
+    EXPECT_FLOAT_EQ(document.materials()[0].rtxcrHairDiffuseReflectionWeight, 0.25f);
+
+    auto edited = document.materials()[0];
+    edited.rtxcrHairDiffuseReflectionWeight = 0.45f;
+    edited.rtxcrHairAbsorptionModel = scene::RenderMaterial::HairAbsorptionModel::PhysicsMelanin;
+    const auto revision = document.materialRevision();
+    ASSERT_TRUE(document.setMaterialProperties(0, edited));
+    EXPECT_GT(document.materialRevision(), revision);
+
+    auto invalid = edited;
+    invalid.rtxcrHairDiffuseReflectionWeight = 1.5f;
+    EXPECT_FALSE(document.setMaterialProperties(0, invalid));
+    invalid = edited;
+    invalid.rtxcrHair = false;
+    EXPECT_FALSE(document.setMaterialProperties(0, invalid));
+
+    ASSERT_TRUE(document.save(error)) << error;
+    scene::SceneDocument reloaded;
+    ASSERT_TRUE(reloaded.load(document.documentPath())) << reloaded.documentWarning();
+    EXPECT_TRUE(reloaded.documentWarning().empty()) << reloaded.documentWarning();
+    EXPECT_TRUE(reloaded.materials()[0].rtxcrHair);
+    EXPECT_TRUE(reloaded.materials()[0].rtxcrHairFarField);
+    EXPECT_EQ(reloaded.materials()[0].rtxcrHairAbsorptionModel, scene::RenderMaterial::HairAbsorptionModel::PhysicsMelanin);
+    EXPECT_FLOAT_EQ(reloaded.materials()[0].rtxcrHairDiffuseReflectionWeight, 0.45f);
+    EXPECT_FLOAT_EQ(reloaded.materials()[0].rtxcrHairDiffuseReflectionTint.z, 0.9f);
+}
+
 } // namespace
 } // namespace metallic::tests

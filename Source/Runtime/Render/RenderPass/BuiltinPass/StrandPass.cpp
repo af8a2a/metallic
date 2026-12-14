@@ -962,11 +962,12 @@ public:
                     return makeError(Error::InvalidArgument);
                 }
                 SceneMaterialData p;
-                p.textureParams[2] = float(MaterialProgramId::RTXCRChiang);
+                p.textureParams[2] = float(semantic.rtxcrHairFarField
+                    ? MaterialProgramId::RTXCRFarField : MaterialProgramId::RTXCRChiang);
                 p.rtxcrHairBaseColor[0] = semantic.rtxcrHairBaseColor.x;
                 p.rtxcrHairBaseColor[1] = semantic.rtxcrHairBaseColor.y;
                 p.rtxcrHairBaseColor[2] = semantic.rtxcrHairBaseColor.z;
-                p.rtxcrHairBaseColor[3] = 1.0f;
+                p.rtxcrHairBaseColor[3] = semantic.rtxcrHairFarField ? 2.0f : 1.0f;
                 p.rtxcrHairParams0[0] = semantic.rtxcrHairLongitudinalRoughness;
                 p.rtxcrHairParams0[1] = semantic.rtxcrHairAzimuthalRoughness;
                 p.rtxcrHairParams0[2] = semantic.rtxcrHairIor;
@@ -974,9 +975,13 @@ public:
                 p.rtxcrHairParams1[0] = semantic.rtxcrHairMelanin;
                 p.rtxcrHairParams1[1] = semantic.rtxcrHairMelaninRedness;
                 p.rtxcrHairParams1[2] = semantic.rtxcrHairDiffuseReflectionWeight;
+                p.rtxcrHairParams1[3] =
+                    semantic.rtxcrHairAbsorptionModel == scene::RenderMaterial::HairAbsorptionModel::PhysicsMelanin ? 2.0f : 0.0f;
                 p.rtxcrHairDiffuseTint[0] = semantic.rtxcrHairDiffuseReflectionTint.x;
                 p.rtxcrHairDiffuseTint[1] = semantic.rtxcrHairDiffuseReflectionTint.y;
                 p.rtxcrHairDiffuseTint[2] = semantic.rtxcrHairDiffuseReflectionTint.z;
+                p.rtxcrHairDiffuseTint[3] =
+                    semantic.rtxcrHairAbsorptionModel == scene::RenderMaterial::HairAbsorptionModel::Color ? 1.0f : 0.0f;
                 payloads.push_back(p);
                 authored.push_back(semantic);
             }
@@ -2618,6 +2623,9 @@ public:
         r.addTextureInput("strandMotion", "Optional per-pixel front-strand pixel motion (Fiber.motion) for dual-velocity fringe AA")
             .sampledRead()
             .setOptional();
+        r.addTextureInput("strandIdentity", "Optional per-pixel front-strand identity (Fiber.identity) for occlusion-aware temporal reprojection")
+            .sampledRead()
+            .setOptional();
         auto& transparentLayer = r.addTextureInput("transparentLayer", "Optional analytical OIT premultiplied HDR radiance (RGB) + transmittance (A)")
                                      .sampledRead()
                                      .setOptional();
@@ -2705,6 +2713,7 @@ public:
         auto depth = context.inputTexture("depth");
         auto motionVectors = context.inputTexture("motionVectors");
         auto strandMotion = context.inputTexture("strandMotion");
+        auto strandIdentity = context.inputTexture("strandIdentity");
         auto transparentLayer = context.inputTexture("transparentLayer");
         auto transparentDepth = context.inputTexture("transparentDepth");
         auto strandDepth = context.inputTexture("strandDepth");
@@ -2783,6 +2792,14 @@ public:
         if (depth.valid()) { uses.push_back({"depth", Access::TextureSampleRead}); }
         if (motionVectors.valid()) { uses.push_back({"motionVectors", Access::TextureSampleRead}); }
         if (strandMotion.valid()) { uses.push_back({"strandMotion", Access::TextureSampleRead}); }
+        const bool trackIdentityHistory =
+            temporalAA && strandIdentity.valid() && strandIdentity.desc().width == width &&
+            strandIdentity.desc().height == height;
+        if (trackIdentityHistory) {
+            p.strandIdentity = writer.sampledImageHandle(strandIdentity.view());
+            p.hasStrandIdentity = 1u;
+            uses.push_back({"strandIdentity", Access::TextureSampleRead});
+        }
         if (transparentLayer.valid()) { uses.push_back({"transparentLayer", Access::TextureSampleRead}); }
         if (transparentDepth.valid()) { uses.push_back({"transparentDepth", Access::TextureSampleRead}); }
         if (strandDepth.valid()) { uses.push_back({"strandDepth", Access::TextureSampleRead}); }
@@ -2791,6 +2808,7 @@ public:
         std::vector<RenderGraphTextureImport> imports;
         const std::string historyName = "StrandTemporalResolve." + context.passName() + ".color";
         const std::string fringeHistoryName = "StrandTemporalResolve." + context.passName() + ".fringe";
+        const std::string identityHistoryName = "StrandTemporalResolve." + context.passName() + ".identity";
         const bool trackFringeHistory = temporalAA && fringeColor.valid() && p.fringeUpscale == 0u;
         if (temporalAA) {
             history_.beginFrame(context.frameIndex());
@@ -2851,6 +2869,31 @@ public:
                                        previousFringeHist.state, ResourceState::ShaderRead});
                 }
             }
+            if (trackIdentityHistory) {
+                TextureDesc identityDesc = desc;
+                identityDesc.format = Format::RGBA32Uint;
+                if (auto r = history_.ensureTexture(identityHistoryName, identityDesc,
+                                                    TextureViewDesc{.format = identityDesc.format});
+                    !r) {
+                    return r;
+                }
+                const auto currentIdHist = history_.texture(identityHistoryName, HistorySlot::Current);
+                const auto previousIdHist = history_.texture(identityHistoryName, HistorySlot::Previous);
+                const bool idHistValid =
+                    historyValid && previousIdHist.valid && previousIdHist.texture != nullptr &&
+                    previousIdHist.view != nullptr;
+                p.outHistoryIdentity = writer.storageImageHandle(currentIdHist.view);
+                if (idHistValid) {
+                    p.historyIdentity = writer.sampledImageHandle(previousIdHist.view);
+                    p.hasStrandIdentity |= 2u;
+                    uses.push_back({"previousIdentityHistory", Access::TextureSampleRead});
+                    imports.push_back({"previousIdentityHistory", previousIdHist.texture, previousIdHist.view,
+                                       previousIdHist.state, ResourceState::ShaderRead});
+                }
+                uses.push_back({"currentIdentityHistory", Access::TextureStorageWrite});
+                imports.push_back({"currentIdentityHistory", currentIdHist.texture, currentIdHist.view,
+                                   currentIdHist.state, ResourceState::ShaderRead});
+            }
             p.historyValid = historyValid ? 1u : 0u;
         }
 
@@ -2877,6 +2920,13 @@ public:
             }
             if (trackFringeHistory) {
                 if (auto r = history_.publishTextureState(commands, fringeHistoryName, HistorySlot::Current,
+                                                          ResourceState::ShaderRead, true);
+                    !r) {
+                    return r;
+                }
+            }
+            if (trackIdentityHistory) {
+                if (auto r = history_.publishTextureState(commands, identityHistoryName, HistorySlot::Current,
                                                           ResourceState::ShaderRead, true);
                     !r) {
                     return r;

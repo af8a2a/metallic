@@ -22,7 +22,7 @@ enum class MaterialDomain : uint32_t { Surface, Fiber };
 enum class MaterialEvaluationTarget : uint32_t { SurfaceRayHit, RayHitWithFiber, VisibilityBuffer, StrandVisibility };
 // Stable shader IDs. CPU input normalization accepts zero; GPU publications
 // always carry an explicit ID so shader models need no parameter inference.
-enum class MaterialProgramId : uint32_t { OpenPBRComposite = 1, RTXCRChiang = 2, SingleSlab = 3, DualSlab = 4 };
+enum class MaterialProgramId : uint32_t { OpenPBRComposite = 1, RTXCRChiang = 2, SingleSlab = 3, DualSlab = 4, RTXCRFarField = 5 };
 enum class MaterialParameterType : uint32_t { Float4, Texture, Float, UInt, UInt4 };
 
 struct MaterialParameterSchema

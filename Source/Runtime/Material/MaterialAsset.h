@@ -78,6 +78,7 @@ struct ResolvedMaterialInstance
 
 MaterialDefinition defaultOpenPBRDefinition();
 MaterialDefinition defaultRTXCRChiangDefinition();
+MaterialDefinition defaultRTXCRFarFieldDefinition();
 bool deserializeMaterialDefinition(std::string_view text, MaterialDefinition& output, std::string& error);
 std::string serializeMaterialDefinition(const MaterialDefinition& definition);
 bool deserializeMaterialInstance(std::string_view text, MaterialInstance& output, std::string& error);

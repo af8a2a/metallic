@@ -82,6 +82,38 @@ public:
             second->instances().back().program->definition->capabilities.visibilityBuffer) {
             return RHITestResult::fail("Generation immutability, stable programs or Fiber capabilities failed");
         }
+        // Verify registered Far Field Fiber program alongside Chiang and OpenPBR.
+        {
+            std::array<SceneMaterialData, 3> trio{};
+            trio[1].rtxcrHairBaseColor[3] = 1.0f;
+            trio[2].rtxcrHairBaseColor[3] = 2.0f;
+            auto farGen = MaterialGeneration::create(trio, 80, log);
+            if (!farGen || farGen->programCount() != 3u ||
+                farGen->instances()[2].program->definition->id != MaterialProgramId::RTXCRFarField ||
+                farGen->instances()[2].program->definition->name != "RTXCRFarField.DOTS" ||
+                farGen->instances()[2].program->definition->domain != MaterialDomain::Fiber ||
+                farGen->parameters()[2].textureParams[2] != float(MaterialProgramId::RTXCRFarField) ||
+                farGen->instances()[2].program->definition->capabilities.visibilityBuffer ||
+                !farGen->instances()[2].program->definition->capabilities.rayHit) {
+                return RHITestResult::fail("RTXCRFarField Fiber program registration/capabilities failed: " + log);
+            }
+            if (farGen->supports(MaterialEvaluationTarget::VisibilityBuffer, log) ||
+                farGen->supports(MaterialEvaluationTarget::SurfaceRayHit, log) ||
+                !farGen->supports(MaterialEvaluationTarget::RayHitWithFiber, log)) {
+                return RHITestResult::fail("RTXCRFarField target gating failed");
+            }
+            SceneMaterialData farOnly{};
+            farOnly.rtxcrHairBaseColor[3] = 2.0f;
+            auto farOnlyGen = MaterialGeneration::create({&farOnly, 1}, 81, log);
+            if (!farOnlyGen || !farOnlyGen->supports(MaterialEvaluationTarget::StrandVisibility, log)) {
+                return RHITestResult::fail("RTXCRFarField was rejected by StrandVisibility: " + log);
+            }
+            // Mismatched explicit program ID must be rejected.
+            farOnly.textureParams[2] = float(MaterialProgramId::RTXCRChiang);
+            if (MaterialGeneration::create({&farOnly, 1}, 82, log)) {
+                return RHITestResult::fail("Mismatched RTXCRFarField/RTXCRChiang program ID was accepted");
+            }
+        }
         const auto old = second;
         if (second->supports(MaterialEvaluationTarget::VisibilityBuffer, log) || log.empty() ||
             second->supports(MaterialEvaluationTarget::SurfaceRayHit, log) ||
@@ -142,19 +174,23 @@ public:
         if (!opaque || !opaque->strictlyOpaqueShadows()) {
             return RHITestResult::fail("Builtin OPAQUE materials lost the strict shadow proof: " + log);
         }
-        std::array<SceneMaterialData, 6> excluded;
+        std::array<SceneMaterialData, 7> excluded;
         excluded[0].textureParams[3] = 1.0f;
         excluded[1].textureParams[3] = 2.0f;
         excluded[2].glassParams[0] = 0.01f;
         excluded[3].diffuseTransmission[3] = 0.01f;
         excluded[4].rtxcrHairBaseColor[3] = 1.0f;
-        excluded[5].glassParams[0] = std::numeric_limits<float>::quiet_NaN();
+        excluded[5].rtxcrHairBaseColor[3] = 2.0f;
+        excluded[6].glassParams[0] = std::numeric_limits<float>::quiet_NaN();
         for (size_t index = 0; index < excluded.size(); ++index) {
             parameters[2] = excluded[index];
             const auto changed = bind(parameters);
             if (!changed || changed->strictlyOpaqueShadows() || !opaque->strictlyOpaqueShadows()) {
                 return RHITestResult::fail("Excluded material or immutable old binding failed at " +
                     std::to_string(index) + ": " + log);
+            }
+            if ((index == 4 || index == 5) && !changed->hasFiberMaterials()) {
+                return RHITestResult::fail("Fiber binding did not report hasFiberMaterials() at " + std::to_string(index));
             }
         }
         parameters[2] = SceneMaterialData{};

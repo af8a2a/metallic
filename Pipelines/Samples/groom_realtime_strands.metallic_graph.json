@@ -441,6 +441,11 @@
       "dst": "Resolve.strandMotion"
     },
     {
+      "id": 43,
+      "src": "Fiber.identity",
+      "dst": "Resolve.strandIdentity"
+    },
+    {
       "id": 14,
       "src": "Resolve.color",
       "dst": "AutoExposure.source"

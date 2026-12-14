@@ -8,8 +8,11 @@
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/RenderSample.h"
+#include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Scene/SceneDocument.h"
+#include "Runtime/Scene/StrandAsset.h"
 
 #include <array>
 #include <algorithm>
@@ -259,6 +262,336 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(FiberGuideParametersTest);
+
+class FiberFarFieldProgramTest final : public RHITest
+{
+public:
+    FiberFarFieldProgramTest() { name = "material_fiber_far_field_program"; type = RHITestType::Rendering; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            // Part 1: 3-stage RTXCRFarFieldMaterialProgram GPU oracle & stage contracts.
+            constexpr uint32_t kFarLanes = 256u, kFarSlots = 8u;
+            std::atomic_uint validationErrors{0};
+            bench::TestDevice device;
+            check(bench::createTestDevice(context, {.applicationName = "Fiber FarField program",
+                .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
+                .validationSink = {[](void* target, const ValidationMessage& message) noexcept {
+                    if (message.severity == ValidationSeverity::Error &&
+                        hasFlag(message.type, ValidationCategory::Validation)) {
+                        ++*static_cast<std::atomic_uint*>(target);
+                    }
+                }, &validationErrors}}).transform([&](auto value) { device = std::move(value); }), "FarField device");
+            ResourceRegistry registry;
+            check(registry.initialize(*device), "FarField registry");
+            std::unique_ptr<Buffer> output;
+            check(device->createBuffer({.size = kFarLanes * kFarSlots * sizeof(Float4),
+                .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback})
+                .transform([&](auto value) { output = std::move(value); }), "FarField output");
+            const SlangMacroDefine define{"FIBER_REFERENCE", "0"};
+            std::string log;
+            auto shader = compileSlangShaderToSpirv({.moduleName = "FiberProbe",
+                .entryPointName = "farFieldProgramProbeMain",
+                .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders",
+                .macroDefines = {&define, 1}}, {.enableDiskCache = false}, log);
+            check(shader, log);
+            ComputeKernel kernel;
+            check(kernel.initialize(*device, {.spirv = shader->spirv,
+                .parameters = parameterAbi<FiberParams>(kABI, ParameterTransport::InlinePush)}, log), log);
+            ParameterWriter writer(*device, registry);
+            auto encoded = writer.encode(FiberParams{writer.bufferSpan<Float4>(output.get()), 4u},
+                kABI, ParameterTransport::InlinePush);
+            check(encoded, "FarField parameters");
+            auto dispatch = kernel.prepareDispatch(*encoded, kFarLanes / 64u);
+            check(dispatch, "FarField dispatch");
+            bench::GPUCommands gpu(*device->getQueue(QueueType::Graphics));
+            check(gpu.initialize(*device), "FarField commands");
+            check(dispatch->record(*gpu.commands), "FarField record");
+            check(gpu.submitAndWait(), "FarField submit");
+            output->invalidate();
+            const auto* mapped = static_cast<const Float4*>(output->map());
+            check(mapped != nullptr, "FarField readback");
+            std::vector<Float4> probe(mapped, mapped + kFarLanes * kFarSlots);
+            output->unmap();
+            uint32_t validSamples = 0u;
+            double maxEvalDiff = 0.0;
+            for (uint32_t lane = 0; lane < kFarLanes; ++lane) {
+                const size_t base = size_t(lane) * kFarSlots;
+                for (uint32_t s = 0; s < kFarSlots; ++s) {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        check(std::isfinite(probe[base + s][c]), "Non-finite FarField probe output");
+                    }
+                }
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const double diff = std::abs(double(probe[base + 0u][c]) - double(probe[base + 1u][c]));
+                    maxEvalDiff = std::max(maxEvalDiff, diff);
+                    check(diff <= 2e-5 + 2e-4 * std::abs(double(probe[base + 1u][c])),
+                        "RTXCRFarFieldMaterialProgram radiance mismatch at lane=" + std::to_string(lane));
+                }
+                check(probe[base + 4u] == Float4{1.0f, 4.0f, float(lane * 64u), 0.0f},
+                    "FarField program loaded parameters more than once or lost instance offset");
+                check(probe[base + 5u] == Float4{0.0f, 0.0f, 0.0f, 0.0f},
+                    "FarField program did not reject Importance transport or axial view");
+                if (probe[base + 2u][3] > 0.0f) {
+                    ++validSamples;
+                    const float len = std::sqrt(
+                        probe[base + 2u][0] * probe[base + 2u][0] +
+                        probe[base + 2u][1] * probe[base + 2u][1] +
+                        probe[base + 2u][2] * probe[base + 2u][2]);
+                    check(std::abs(len - 1.0f) < 1e-3f, "FarField sampled wiWS is not unit length");
+                }
+            }
+            check(validSamples > kFarLanes / 2u, "FarField sampling produced too few valid samples");
+            check(validationErrors == 0u, "FarField probe Vulkan validation errors");
+
+            // Part 2: End-to-end Path Tracing with authored .material assets comparing
+            // RTXCRChiang.DOTS vs RTXCRFarField.DOTS (normalizedMelanin, color, physicsMelanin).
+            const auto workDir = std::filesystem::absolute(context.outputDirectory / "far_field_pt");
+            std::filesystem::create_directories(workDir / "Materials");
+            std::filesystem::copy_file(PROJECT_SOURCE_DIR "/Asset/Materials/RTXCRChiang.materialdef",
+                workDir / "Materials/RTXCRChiang.materialdef", std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(PROJECT_SOURCE_DIR "/Asset/Materials/RTXCRFarField.materialdef",
+                workDir / "Materials/RTXCRFarField.materialdef", std::filesystem::copy_options::overwrite_existing);
+
+            // Create a tiny matte dark backdrop triangle behind the hair swatch so the scene has valid mesh BLAS.
+            const auto binPath = workDir / "Backdrop.bin";
+            const auto gltfPath = workDir / "Backdrop.gltf";
+            const std::array<float, 12> quadPos{
+                -4.0f, -4.0f, -2.0f,
+                 4.0f, -4.0f, -2.0f,
+                 4.0f,  4.0f, -2.0f,
+                -4.0f,  4.0f, -2.0f,
+            };
+            const std::array<float, 12> quadNrm{
+                0.0f, 0.0f, 1.0f,
+                0.0f, 0.0f, 1.0f,
+                0.0f, 0.0f, 1.0f,
+                0.0f, 0.0f, 1.0f,
+            };
+            const std::array<uint16_t, 6> quadIdx{0, 1, 2, 0, 2, 3};
+            {
+                std::ofstream bin(binPath, std::ios::binary);
+                bin.write(reinterpret_cast<const char*>(quadPos.data()), sizeof(quadPos));
+                bin.write(reinterpret_cast<const char*>(quadNrm.data()), sizeof(quadNrm));
+                bin.write(reinterpret_cast<const char*>(quadIdx.data()), sizeof(quadIdx));
+            }
+            nlohmann::json gltf{
+                {"asset", {{"version", "2.0"}}},
+                {"scene", 0},
+                {"scenes", {{{"nodes", {0}}}}},
+                {"nodes", {{{"mesh", 0}}}},
+                {"materials", {{{"name", "DarkBackdrop"}, {"pbrMetallicRoughness",
+                    {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}}}}},
+                {"meshes", {{{"primitives", {{{"attributes", {{"POSITION", 0}, {"NORMAL", 1}}}, {"indices", 2}, {"material", 0}}}}}}},
+                {"buffers", {{{"uri", "Backdrop.bin"}, {"byteLength", 108}}}},
+                {"bufferViews", {
+                    {{"buffer", 0}, {"byteOffset", 0}, {"byteLength", 48}, {"target", 34962}},
+                    {{"buffer", 0}, {"byteOffset", 48}, {"byteLength", 48}, {"target", 34962}},
+                    {{"buffer", 0}, {"byteOffset", 96}, {"byteLength", 12}, {"target", 34963}}}},
+                {"accessors", {
+                    {{"bufferView", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"},
+                     {"min", {-4.0, -4.0, -2.0}}, {"max", {4.0, 4.0, -2.0}}},
+                    {{"bufferView", 1}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+                    {{"bufferView", 2}, {"componentType", 5123}, {"count", 6}, {"type", "SCALAR"}}}},
+            };
+            std::ofstream(gltfPath) << gltf.dump(2);
+
+            material::MaterialAssetLibrary library(workDir);
+            auto saveMaterial = [&](const char* uri, const char* defUri, nlohmann::json params, nlohmann::json feats) {
+                material::MaterialInstance inst;
+                inst.definition = defUri;
+                inst.parameters = std::move(params);
+                inst.features = std::move(feats);
+                check(library.save(uri, inst, log), log);
+            };
+            saveMaterial("asset://Materials/ChiangDirect.material", "asset://Materials/RTXCRChiang.materialdef",
+                {{"melanin", 0.20}, {"melaninRedness", 0.25}, {"longitudinalRoughness", 0.25},
+                 {"azimuthalRoughness", 0.25}, {"hairIor", 1.55}, {"cuticleAngle", 3.0}},
+                nlohmann::json::object());
+            saveMaterial("asset://Materials/FarFieldDiffuse.material", "asset://Materials/RTXCRFarField.materialdef",
+                {{"melanin", 0.20}, {"melaninRedness", 0.25}, {"longitudinalRoughness", 0.25},
+                 {"azimuthalRoughness", 0.25}, {"hairIor", 1.55}, {"cuticleAngle", 3.0},
+                 {"diffuseReflectionWeight", 0.45}, {"diffuseReflectionTint", {0.10, 0.75, 0.95}}},
+                {{"absorptionModel", "normalizedMelanin"}});
+            saveMaterial("asset://Materials/FarFieldColor.material", "asset://Materials/RTXCRFarField.materialdef",
+                {{"longitudinalRoughness", 0.25}, {"azimuthalRoughness", 0.25},
+                 {"hairIor", 1.55}, {"cuticleAngle", 3.0}, {"hairBaseColor", {0.92, 0.08, 0.06}},
+                 {"diffuseReflectionWeight", 0.0}},
+                {{"absorptionModel", "color"}});
+            saveMaterial("asset://Materials/FarFieldPhysics.material", "asset://Materials/RTXCRFarField.materialdef",
+                {{"melanin", 0.20}, {"melaninRedness", 0.25}, {"longitudinalRoughness", 0.25},
+                 {"azimuthalRoughness", 0.25}, {"hairIor", 1.55}, {"cuticleAngle", 3.0},
+                 {"diffuseReflectionWeight", 0.0}},
+                {{"absorptionModel", "physicsMelanin"}});
+
+            constexpr uint32_t kWidth = 160u, kHeight = 120u;
+            RenderGraphPreviewRenderer preview;
+            check(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
+            check(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false),
+                "FarField PT preview device");
+            preview.setRawReadbackEnabled(true);
+
+            scene::LightingSettings lighting{};
+            scene::PunctualLight keyLight{};
+            keyLight.name = "KeyLight";
+            keyLight.properties.type = "point";
+            keyLight.position = {0.55f, 0.75f, 1.65f};
+            keyLight.properties.color = {1.0f, 1.0f, 1.0f};
+            keyLight.properties.intensity = 45.0;
+            keyLight.properties.range = 25.0;
+            keyLight.enabled = true;
+            lighting.lights = {keyLight};
+
+            auto renderHairMaterial = [&](const char* matUri, const char* tag) -> std::vector<Float4> {
+                const auto strandPath = workDir / (std::string("Swatch_") + tag + ".strands.json");
+                scene::StrandAsset swatch;
+                swatch.materialRoot = workDir;
+                swatch.materials = {matUri};
+                constexpr uint32_t kStrands = 24u;
+                for (uint32_t s = 0; s < kStrands; ++s) {
+                    const float x = -0.30f + 0.60f * float(s) / float(kStrands - 1u);
+                    scene::NativeStrand st;
+                    st.id = 200u + s;
+                    st.material = 0u;
+                    st.opacity = 1.0f;
+                    st.normal = {0.0f, 0.0f, 1.0f};
+                    for (uint32_t p = 0; p < 5u; ++p) {
+                        const float u = float(p) / 4.0f;
+                        const std::array<float, 3> pos{x, 0.34f - 0.68f * u, 0.0f};
+                        st.points.push_back({pos, pos, 0.015f});
+                    }
+                    swatch.segmentCount += 4u;
+                    swatch.strands.push_back(std::move(st));
+                }
+                check(scene::saveStrandAsset(strandPath, swatch, log), log);
+
+                scene::SceneDocument doc;
+                check(doc.load(gltfPath), doc.lastLoadResult().error);
+                scene::GroomInstance inst;
+                inst.id = 1u;
+                inst.name = tag;
+                inst.assetPath = strandPath;
+                inst.visible = true;
+                check(doc.setGroomInstance(inst), "Mount swatch groom");
+
+                preview.bindRuntimeScene(&doc);
+                preview.setEnvironment({.enabled = false});
+                preview.setLighting(lighting);
+
+                RenderGraph graph;
+                const nlohmann::json cam = {
+                    {"eye", {0.0f, 0.0f, 1.55f}},
+                    {"center", {0.0f, 0.0f, 0.0f}},
+                    {"up", {0.0f, 1.0f, 0.0f}},
+                    {"fovDegrees", 40.0f},
+                    {"projection", "perspective"},
+                    {"znear", 0.05f},
+                    {"zfar", 50.0f},
+                };
+                auto* asNode = graph.addNode("SceneAccelerationStructurePass", "SceneAS",
+                    {{"groomCurveMode", "aabb"}, {"AsyncComputePreferred", false}, {"camera", cam}}, -200.0f, 0.0f);
+                auto* ptNode = graph.addNode("ScenePathTracePass", "PathTrace",
+                    {{"bsdf", "openpbr"}, {"samples", 16}, {"maxDepth", 4},
+                     {"accumulate", false}, {"cacheMode", "off"}, {"outputLinear", true}, {"camera", cam}}, 0.0f, 0.0f);
+                check(asNode != nullptr && ptNode != nullptr, "Construct FarField PT graph");
+                check(graph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
+                    "Wire SceneAS -> PathTrace");
+                check(graph.markOutput("PathTrace.color"), "Mark PathTrace.color output");
+                graph.markDirty();
+
+                check(bool(preview.render(graph, kWidth, kHeight, "PathTrace.color", false)), preview.lastLog());
+                check(bool(preview.render(graph, kWidth, kHeight, "PathTrace.color", true)), preview.lastLog());
+                check(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                check(preview.readbackBytes().size() == size_t(kWidth) * kHeight * sizeof(Float4), "PT readback size");
+                std::vector<Float4> px(size_t(kWidth) * kHeight);
+                std::memcpy(px.data(), preview.readbackBytes().data(), preview.readbackBytes().size());
+                for (const auto& p : px) {
+                    for (float v : p) { check(std::isfinite(v), std::string("Non-finite PT pixel for ") + tag); }
+                }
+                return px;
+            };
+
+            const auto imgChiang = renderHairMaterial("asset://Materials/ChiangDirect.material", "Chiang");
+            const auto imgFarDiff = renderHairMaterial("asset://Materials/FarFieldDiffuse.material", "FarFieldDiffuse");
+            const auto imgFarColor = renderHairMaterial("asset://Materials/FarFieldColor.material", "FarFieldColor");
+            const auto imgFarPhys = renderHairMaterial("asset://Materials/FarFieldPhysics.material", "FarFieldPhysics");
+
+            auto rgbStats = [&](const std::vector<Float4>& img) {
+                std::array<double, 3> sum{0.0, 0.0, 0.0};
+                uint32_t lit = 0u;
+                for (const auto& p : img) {
+                    const double lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                    if (lum > 1e-4) {
+                        ++lit;
+                        sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2];
+                    }
+                }
+                const double inv = lit > 0u ? 1.0 / double(lit) : 0.0;
+                return std::pair<uint32_t, std::array<double, 3>>{lit, {sum[0] * inv, sum[1] * inv, sum[2] * inv}};
+            };
+            auto maeBetween = [&](const std::vector<Float4>& a, const std::vector<Float4>& b) {
+                double sum = 0.0;
+                uint32_t active = 0u;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double la = a[i][0] + a[i][1] + a[i][2];
+                    const double lb = b[i][0] + b[i][1] + b[i][2];
+                    if (la > 1e-4 || lb > 1e-4) {
+                        ++active;
+                        sum += (std::abs(double(a[i][0]) - b[i][0]) +
+                                std::abs(double(a[i][1]) - b[i][1]) +
+                                std::abs(double(a[i][2]) - b[i][2])) / 3.0;
+                    }
+                }
+                return active > 0u ? sum / double(active) : 0.0;
+            };
+
+            const auto [litChiang, meanChiang] = rgbStats(imgChiang);
+            const auto [litFarDiff, meanFarDiff] = rgbStats(imgFarDiff);
+            const auto [litFarColor, meanFarColor] = rgbStats(imgFarColor);
+            const auto [litFarPhys, meanFarPhys] = rgbStats(imgFarPhys);
+            check(litChiang > 500u && litFarDiff > 500u && litFarColor > 500u && litFarPhys > 500u,
+                "Hair swatch produced insufficient lit PT pixels");
+
+            const double maeFarDiffVsChiang = maeBetween(imgChiang, imgFarDiff);
+            const double maeFarColorVsFarDiff = maeBetween(imgFarColor, imgFarDiff);
+            const double maeFarColorVsFarPhys = maeBetween(imgFarColor, imgFarPhys);
+            const double maeFarPhysVsChiang = maeBetween(imgFarPhys, imgChiang);
+            check(maeFarDiffVsChiang > 0.02,
+                "FarField PT output was not distinguishable from Direct Chiang (mae=" +
+                std::to_string(maeFarDiffVsChiang) + ")");
+            check(meanFarDiff[2] / std::max(meanFarDiff[0], 1e-5) >
+                  meanChiang[2] / std::max(meanChiang[0], 1e-5) + 0.15,
+                "FarField cyan diffuse extension did not shift B/R chromaticity vs Chiang");
+            check(maeFarColorVsFarPhys > 0.02 && meanFarColor[0] > meanFarColor[2] * 1.4,
+                "Color absorption model did not produce distinct red-shifted PT output (mae=" +
+                std::to_string(maeFarColorVsFarPhys) + ")");
+            check(maeFarPhysVsChiang > 0.01,
+                "FarField physicsMelanin PT output was not distinguishable from Chiang (mae=" +
+                std::to_string(maeFarPhysVsChiang) + ")");
+
+            std::ofstream(context.outputDirectory / "FarFieldPathTraceMetrics.json") << nlohmann::json{
+                {"probeMaxEvalDiff", maxEvalDiff},
+                {"probeValidSamples", validSamples},
+                {"litPixels", {{"chiang", litChiang}, {"farFieldDiffuse", litFarDiff},
+                               {"farFieldColor", litFarColor}, {"farFieldPhysics", litFarPhys}}},
+                {"meanRgb", {{"chiang", meanChiang}, {"farFieldDiffuse", meanFarDiff},
+                             {"farFieldColor", meanFarColor}, {"farFieldPhysics", meanFarPhys}}},
+                {"activeMae", {{"farFieldDiffuseVsChiang", maeFarDiffVsChiang},
+                               {"farFieldColorVsFarFieldDiffuse", maeFarColorVsFarDiff},
+                               {"farFieldColorVsFarFieldPhysics", maeFarColorVsFarPhys},
+                               {"farFieldPhysicsVsChiang", maeFarPhysVsChiang}}},
+            }.dump(2);
+
+            return RHITestResult::pass(
+                "RTXCRFarField.DOTS oracle maxDiff=" + std::to_string(maxEvalDiff) +
+                "; PT activeMAE FarFieldDiffuseVsChiang=" + std::to_string(maeFarDiffVsChiang) +
+                " ColorVsPhysics=" + std::to_string(maeFarColorVsFarPhys) +
+                " PhysicsVsChiang=" + std::to_string(maeFarPhysVsChiang));
+        } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(FiberFarFieldProgramTest);
 
 #if defined(METALLIC_HAS_RTXCR_ASSETS) && METALLIC_HAS_RTXCR_ASSETS && \
     defined(METALLIC_HAS_RTXCR_GEOMETRY) && METALLIC_HAS_RTXCR_GEOMETRY
