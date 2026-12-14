@@ -228,33 +228,62 @@ SourceEpochCapturePlan planSourceEpoch(std::span<const std::vector<fs::path>> se
     return plan;
 }
 
-// The root-only cwd mapping proves absence of a missing first component.
-// Establish just that directory before acquiring an epoch, so publishing a
-// new cache cannot invalidate the epoch's own negative lookup. Recursive
-// source mappings and explicitly declared search roots retain their guards.
+// Non-recursive watches on cwd (root-only) and mapping parents prove absence
+// of missing immediate children. Establish just that immediate child directory
+// before acquiring an epoch, so publishing a new shader or module-IR cache
+// cannot invalidate the epoch's own watch. Recursive source mappings and
+// explicitly declared search roots retain their guards.
 Result<> prepareWorkingDirectoryCache(const SlangShaderCacheOptions& cache,
     std::span<const std::vector<fs::path>> searchRoots, std::string& log)
 {
     if (!cache.enableDiskCache) { return {}; }
-    const auto prepareDirectory = [&](const fs::path& directory) -> Result<> {
-        const auto cwdKey = pathKey(fs::current_path());
-        const auto directoryKey = pathKey(directory);
-        if (directoryKey == cwdKey || !childOf(directoryKey, cwdKey)) { return {}; }
-        const auto first = fs::u8path(pathText(directory).substr(0, directoryKey.find('/', cwdKey.size() + 1)));
-        std::error_code error;
-        if (fs::exists(first, error)) { return {}; }
-        if (!error) {
-            for (const auto& paths : searchRoots) {
-                for (const auto& path : paths) {
-                    if (childOf(directoryKey, pathKey(path))) { return {}; }
-                }
-            }
-            if (!planSourceEpoch(searchRoots).rootOnlyCwd) { return {}; }
-            fs::create_directory(first, error);
+    const auto plan = planSourceEpoch(searchRoots);
+    std::vector<std::string> watchedParentKeys;
+    const auto addWatchedParent = [&](const fs::path& parent) {
+        if (parent.empty()) { return; }
+        const auto key = pathKey(parent);
+        if (std::ranges::find(watchedParentKeys, key) == watchedParentKeys.end()) {
+            watchedParentKeys.push_back(key);
         }
-        if (error) {
-            log += "[ShaderCacheV3] Cannot prepare " + pathText(first) + ": " + error.message() + '\n';
-            return makeError(Error::Failure);
+    };
+    if (plan.rootOnlyCwd) { addWatchedParent(plan.cwd); }
+    for (const auto& mapping : plan.manifest.at("mappings")) {
+        const auto physical = fs::u8path(mapping.at("physical").get<std::string>());
+        const auto parent = physical.parent_path();
+        if (!parent.empty() && pathKey(parent) != pathKey(physical)) {
+            addWatchedParent(parent);
+        }
+    }
+    std::sort(watchedParentKeys.begin(), watchedParentKeys.end(),
+        [](const std::string& left, const std::string& right) { return left.size() < right.size(); });
+    const auto isProtectedSourcePath = [&](const std::string& directoryKey) {
+        for (const auto& paths : searchRoots) {
+            for (const auto& path : paths) {
+                if (childOf(directoryKey, pathKey(path))) { return true; }
+            }
+        }
+        for (const auto& mapping : plan.manifest.at("mappings")) {
+            if (mapping.value("recursive", false)) {
+                const auto rootKey = pathKey(fs::u8path(mapping.at("physical").get<std::string>()));
+                if (childOf(directoryKey, rootKey)) { return true; }
+            }
+        }
+        return false;
+    };
+    const auto prepareDirectory = [&](const fs::path& directory) -> Result<> {
+        const auto directoryText = pathText(directory);
+        const auto directoryKey = pathKey(directory);
+        if (isProtectedSourcePath(directoryKey)) { return {}; }
+        for (const auto& parentKey : watchedParentKeys) {
+            if (directoryKey == parentKey || !childOf(directoryKey, parentKey)) { continue; }
+            const auto first = fs::u8path(directoryText.substr(0, directoryKey.find('/', parentKey.size() + 1)));
+            std::error_code error;
+            if (fs::exists(first, error)) { continue; }
+            if (!error) { fs::create_directory(first, error); }
+            if (error) {
+                log += "[ShaderCacheV3] Cannot prepare " + pathText(first) + ": " + error.message() + '\n';
+                return makeError(Error::Failure);
+            }
         }
         return {};
     };

@@ -1750,6 +1750,12 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
     std::vector<ShaderDependencySnapshot> dependencySnapshots;
     Slang::ComPtr<slang::IBlob> diagnostics;
 
+    struct PendingModuleIRArtifact {
+        std::string moduleName;
+        std::filesystem::path path;
+        std::vector<uint8_t> encoded;
+    };
+    std::vector<PendingModuleIRArtifact> pendingModuleIRs;
     const bool useModuleIRCache = cacheOptions.enableDiskCache && cacheOptions.enableModuleIRCache &&
         snapshotContext != nullptr;
     const auto loadOrCompileModule = [&](const char* moduleName, bool isInMemory,
@@ -1903,10 +1909,10 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
                         const std::span<const uint8_t> irSpan(
                             static_cast<const uint8_t*>(serialized->getBufferPointer()),
                             serialized->getBufferSize());
-                        const auto encoded = slang_module_ir_cache::encode(
+                        auto encoded = slang_module_ir_cache::encode(
                             moduleKeyHash, isInMemory, recordedPath, moduleProof, irSpan);
                         if (!encoded.empty()) {
-                            (void)writeEncodedShaderCache(irPath, encoded);
+                            pendingModuleIRs.push_back({std::string(moduleName), irPath, std::move(encoded)});
                         }
                     }
                 }
@@ -1926,6 +1932,7 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
         module.setNull();
         providerModules.clear();
         dependencySnapshots.clear();
+        pendingModuleIRs.clear();
         if (!(snapshotContext && snapshotContext->shareSession)) {
             session.setNull();
         }
@@ -2093,6 +2100,21 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
         ShaderNamespaceProof persistedProof;
         if (!completeSnapshotInvocation(*snapshotContext, cacheOptions, requestHash, cachePath, outResult, log, &persistedProof)) {
             return makeError(Error::Failure);
+        }
+        if (!pendingModuleIRs.empty() && !snapshotContext->deferPublication) {
+            for (const auto& artifact : pendingModuleIRs) {
+                if (!snapshotContext->guard(log, SnapshotValidation::Complete)) {
+                    outResult.spirv.clear();
+                    return makeError(Error::Failure);
+                }
+                if (!writeEncodedShaderCache(artifact.path, artifact.encoded)) {
+                    log += "[ModuleIRCache] Persistence unavailable for " + artifact.moduleName + '\n';
+                }
+            }
+            if (!snapshotContext->guard(log, SnapshotValidation::Complete)) {
+                outResult.spirv.clear();
+                return makeError(Error::Failure);
+            }
         }
         metrics.cacheWriteTimeNanoseconds = snapshotContext->deferPublication ? 0 : elapsed(cacheWriteStart);
         if (ordinaryLease.epoch && !snapshotContext->deferPublication && isWellFormedNamespaceProof(persistedProof)) {
