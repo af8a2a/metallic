@@ -11,11 +11,13 @@ namespace metallic::render {
 
 // The production unsplit compute path tracer pushes the resource root directly.
 // Legacy descriptor-buffer roots remain an explicit supported policy.
+// textureFeedbackWave and textureFeedbackWaveHistogram are diagnostic-only
+// (default false; not adopted for production - see Documentation/TextureFeedbackWave.md).
 struct PathTraceShaderPolicy {
     bool inlineComputeRoot = true;
     bool trustedSceneParameters = true;
-    bool textureFeedbackWave = false;
-    bool textureFeedbackWaveHistogram = false;
+    bool textureFeedbackWave = false;          // Diagnostic-only; not adopted for production
+    bool textureFeedbackWaveHistogram = false; // Diagnostic-only; requires textureFeedbackWave
 
     ParameterTransport rootTransport() const
     {

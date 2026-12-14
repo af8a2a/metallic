@@ -13,6 +13,9 @@ Implements the Issue #29 measurement harness on local Vulkan GPUs:
 4. Runs >= 3 serialized validation-off ABBA rounds (A, B, B, A per round) and
    reports per-round paired shading time, exact 95% Student-t confidence
    intervals, and explicitly separated within-round and round-to-round baseline drift.
+
+Status: `ScenePathTracePass.textureFeedbackWave` is diagnostic-only (default `false`;
+not adopted for production - see `Documentation/TextureFeedbackWave.md`).
 """
 from __future__ import annotations
 

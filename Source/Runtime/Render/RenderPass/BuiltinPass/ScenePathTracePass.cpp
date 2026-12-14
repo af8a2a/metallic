@@ -63,6 +63,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         return makeError(Error::InvalidArgument);
     }
     if (!validateTextureFeedbackWaveHistogram(properties(), log)) { return makeError(Error::Unsupported); }
+    // Diagnostic-only permutation (default false; not adopted for production - see Documentation/TextureFeedbackWave.md).
     const bool textureFeedbackWave = boolProperty(properties(), "textureFeedbackWave", false) &&
         !visibilityDeferred_ && supportsInlineComputeRoot(properties()) && context.device->capabilities().shaderMaximalReconvergence &&
         context.device->capabilities().computeSubgroupBallotArithmetic;
@@ -328,6 +329,13 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         compiledTextureFeedbackWaveRequested_ = boolProperty(properties(), "textureFeedbackWave", false);
         compiledTextureFeedbackWaveHistogramRequested_ = textureFeedbackWaveHistogramRequested;
         return {};
+    }
+
+    if (textureFeedbackWave) {
+        spdlog::info(
+            "[ScenePathTracePass] Diagnostic-only textureFeedbackWave permutation enabled "
+            "(histogram={}; default off, not adopted for production - see Documentation/TextureFeedbackWave.md)",
+            textureFeedbackWaveHistogram ? "on" : "off");
     }
 
     SceneShaderOptions shaderOptions{

@@ -30,7 +30,9 @@ public static const uint kTextureFeedbackWaveHistogramBuckets = 64u;
 public static const uint kTextureFeedbackWaveHistogramWords = 4u + 2u * kTextureFeedbackWaveHistogramBuckets;
 
 // The caller validates the record and all participating lanes use the same buffer.
-// The wave permutation is restricted to compute entries with maximal reconvergence.
+// METALLIC_TEXTURE_FEEDBACK_WAVE (and its [MaximallyReconverges] compute entry attribute)
+// is diagnostic-only (default off; not adopted for production - see Documentation/TextureFeedbackWave.md).
+// Production compute path tracing retains per-lane atomics in the #else path.
 public void recordTextureDemand(RWStructuredBuffer<uint> demandMip, RWStructuredBuffer<uint> demandHits,
     uint textureIndex, uint wantedMip)
 {
