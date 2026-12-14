@@ -72,13 +72,14 @@ comparison needs identified reference and production binaries, not retired keys.
   fine-ancestor witnesses in one-pass mixed runs (`28` frames, with 2 PTXAS 1-ULP
   Room SMRT boundary deltas logged in `crossFaceSmrtStepDeltas`), and separate
   counters-off celestial/local split equivalence (`8` frames).
-- [Directional Projection (issue 12)](https://github.com/af8a2a/metallic/issues/12): the [original three blocks](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalProjection.md?plain=1#L82-L91)
-  showed 13.80% Projection gain but RenderGraph's 95% interval [−2.19%, 5.56%]
-  missed the −2% floor. [Later two-block exploration and default checks](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalProjection.md?plain=1#L138-L163)
-  did not confirm it. Missing: ≥3 independent confirmation ABBA blocks (12 processes)
-  **each** on fixed Sponza and Mixed, block log ratios and 95% intervals for
-  Projection/Shadows/RenderGraph, graph lower bound ≥−2%, and an interpretable
-  Build interval or explicit exclusion. Separate combined and split results.
+- [Directional Projection (issue 12)](https://github.com/af8a2a/metallic/issues/12): **confirmed on 2026-12-15 (`confirm_keep_production_default`)** —
+  see [VirtualShadowMapDirectionalProjection.md](VirtualShadowMapDirectionalProjection.md).
+  Two-binary no-override RTX 5060 confirmation (`n = 3` ABBA blocks / `12` timing + `2` VVL diagnostic processes per workload, `0` VUIDs, zero spread warnings)
+  passed the `RenderGraph ≥ −2%` guard and converged `Build` CI width `< 1%` across all three separated paths:
+  Sponza single-face (`Projection +39.12% [+38.96%, +39.28%]`, `Shadows +25.48%`, `RenderGraph +9.51% [+7.53%, +11.46%]`, `Build +0.09% [−0.26%, +0.44%]`),
+  Mixed combined one-pass (`Projection +10.58% [+10.43%, +10.74%]`, `Shadows +4.08%`, `RenderGraph +3.15% [+2.62%, +3.68%]`, `Build −0.01% [−0.13%, +0.12%]`),
+  and Mixed split one-pass (`Projection +42.07% [+42.03%, +42.10%]`, `Shadows +19.83%`, `RenderGraph +12.96% [+12.41%, +13.50%]`, `Build +0.01% [−0.01%, +0.04%]`).
+  Directional specialization remains unconditionally active as production default across per-face, combined one-pass celestial jobs, and split one-pass.
 - [Local costs (issue 19)](https://github.com/af8a2a/metallic/issues/19): no matched Sun-to-spot substitution
   with scene, camera and settings otherwise fixed and Mark/Build/Projection shares
   of Shadows reported for both. Directional timings cannot bound local savings.
