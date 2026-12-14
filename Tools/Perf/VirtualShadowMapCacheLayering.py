@@ -754,6 +754,28 @@ def _extract_cache_diagnostics_warm(frames: list[dict], warmup: int):
     }
 
 
+def _validate_vulkan_validation_receipt(data: dict, package_name: str, mode: str) -> None:
+    receipt = data.get("validationMessages")
+    if mode == "diagnostic" and not data.get("validation"):
+        raise ValueError(f"Diagnostic process {package_name} did not run with Vulkan validation enabled")
+    if isinstance(receipt, dict):
+        if receipt.get("encoding") != "metallic-validation-v1":
+            raise ValueError(f"Unsupported validationMessages encoding in {package_name}: {receipt.get('encoding')!r}")
+        messages = receipt.get("messages")
+        if (receipt.get("captureFailed") is not False or receipt.get("count") != 0
+                or not isinstance(messages, list) or len(messages) != 0):
+            raise ValueError(
+                f"Vulkan validation receipt failed in {package_name}: "
+                f"captureFailed={receipt.get('captureFailed')!r}, count={receipt.get('count')!r}, "
+                f"messages={len(messages) if isinstance(messages, list) else type(messages).__name__}"
+            )
+        return
+    raise ValueError(
+        f"Expected metallic-validation-v1 dict for validationMessages in {package_name}, "
+        f"got {type(receipt).__name__}"
+    )
+
+
 def _verify_process_package(source: Path, entry: dict, receipt: dict, plan: dict):
     pkg = source / entry["package"]
     if receipt.get("status") != "passed":
@@ -773,8 +795,7 @@ def _verify_process_package(source: Path, entry: dict, receipt: dict, plan: dict
     spec = acceptance.read(pkg / "Cases.json")
     data_path, data = acceptance.validate_capture(pkg / "run-1", spec)
     case = data["cases"][0]
-    if data.get("validationMessages"):
-        raise ValueError(f"Nonempty Vulkan validation messages in {entry['package']}")
+    _validate_vulkan_validation_receipt(data, entry["package"], plan["mode"])
     if plan["mode"] == "timing" and (data.get("validation") or not data.get("performanceEligible")):
         raise ValueError(f"Process {entry['package']} is not performance-eligible ordinary timing")
     if case.get("gpuProfileDiagnostics") or case.get("cpuProfileDiagnostics"):

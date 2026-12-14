@@ -58,7 +58,8 @@ def _make_memory(live_mib: int, frame_mib: int, peak_extra_mib: int = 0):
 def _seal_process(pkg: Path, spec: dict, graph: dict, *, arm: str, phase: str,
                   warm_shadows_ms: float, warm_graph_ms: float,
                   cold_shadows_ms: float, cold_graph_ms: float,
-                  hdr_hash: str = "h" * 64, static_dirty_warm: int = 0):
+                  hdr_hash: str = "h" * 64, static_dirty_warm: int = 0,
+                  validation_messages: dict | list | None = None):
     pkg.mkdir(parents=True)
     run_dir = pkg / "run-1"
     run_dir.mkdir()
@@ -141,7 +142,11 @@ def _seal_process(pkg: Path, spec: dict, graph: dict, *, arm: str, phase: str,
         "mode": spec["mode"],
         "validation": spec["validation"],
         "performanceEligible": phase != "diagnostic",
-        "validationMessages": [],
+        "validationMessages": (
+            validation_messages
+            if validation_messages is not None
+            else {"encoding": "metallic-validation-v1", "captureFailed": False, "count": 0, "messages": []}
+        ),
         "cases": [
             {
                 "id": case_spec["id"],
@@ -190,7 +195,8 @@ class CacheLayeringTests(unittest.TestCase):
                        cold_a=(12.0, 18.0), cold_b=(15.0, 21.0),
                        diag_dir: Path | None = None, ref_dir: Path | None = None,
                        hdr_hash_b: str = "h" * 64, static_dirty_warm_b: int = 0,
-                       start_offset_s: int = 10):
+                       start_offset_s: int = 10,
+                       validation_messages_b: dict | list | None = None):
         subdir = "Diagnostic" if phase == "diagnostic" else "Timing"
         args = SimpleNamespace(
             phase=phase,
@@ -222,6 +228,7 @@ class CacheLayeringTests(unittest.TestCase):
                 cold_shadows_ms=c_s * jitter, cold_graph_ms=c_g * jitter,
                 hdr_hash=hdr_hash_b if arm == "B" else "h" * 64,
                 static_dirty_warm=static_dirty_warm_b if arm == "B" else 0,
+                validation_messages=validation_messages_b if arm == "B" else None,
             )
             started = base_time + datetime.timedelta(seconds=idx * 5)
             ended = started + datetime.timedelta(seconds=3)
@@ -348,6 +355,26 @@ class CacheLayeringTests(unittest.TestCase):
         acceptance.save(diag / "Processes.json", receipts)
         with self.assertRaisesRegex(ValueError, "overlapped"):
             cl.verify(diag, budget_path=budget_path)
+
+    def test_validation_messages_metallic_validation_v1_contract(self):
+        cases_dir = cl.prepare_cases(self.root / "Cases")
+        budget_path = cases_dir / "Budget.json"
+
+        bad_cases = [
+            ("CaptureFailed", {"encoding": "metallic-validation-v1", "captureFailed": True, "count": 0, "messages": []}, "validation receipt failed"),
+            ("NonzeroCount", {"encoding": "metallic-validation-v1", "captureFailed": False, "count": 1, "messages": []}, "validation receipt failed"),
+            ("NonemptyMessages", {"encoding": "metallic-validation-v1", "captureFailed": False, "count": 1, "messages": ["VUID-test"]}, "validation receipt failed"),
+            ("WrongEncoding", {"encoding": "unknown-v0", "captureFailed": False, "count": 0, "messages": []}, "Unsupported validationMessages encoding"),
+            ("LegacyList", [], "Expected metallic-validation-v1 dict"),
+        ]
+        for suffix, receipt, pattern in bad_cases:
+            with self.subTest(case=suffix):
+                pkg = self._build_package(
+                    f"DiagVal{suffix}", "diagnostic", cases_dir, budget_path,
+                    validation_messages_b=receipt,
+                )
+                with self.assertRaisesRegex(ValueError, pattern):
+                    cl.verify(pkg, budget_path=budget_path)
 
 
 if __name__ == "__main__":
