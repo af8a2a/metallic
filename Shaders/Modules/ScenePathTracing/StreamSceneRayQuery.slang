@@ -145,24 +145,27 @@ public bool intersectGroomSegmentRay(uint segIdx, Ray ray, float tMin, float tMa
         float rho1 = dr * u1;
         float A = dot(q1, q1) - rho1 * rho1;
         float B = dot(q0, q1) - rho0 * rho1;
-        float C = dot(q0, q0) - rho0 * rho0;
-        float disc = B * B - A * C;
-        if (disc >= 0.0 && abs(A) > 1e-12) {
-            float sqrtDisc = sqrt(disc);
-            float invA = 1.0 / A;
-            float t0 = (-B - sqrtDisc) * invA;
-            float t1 = (-B + sqrtDisc) * invA;
-            float tNear = min(t0, t1);
-            float tFar = max(t0, t1);
-            float uNear = u0 + tNear * u1;
-            if (tNear >= tMin && tNear < bestT && uNear >= 0.0 && uNear <= 1.0 && (r0 + dr * uNear) > 0.0) {
-                bestT = tNear;
-                hitAny = true;
-            } else {
-                float uFar = u0 + tFar * u1;
-                if (tFar >= tMin && tFar < bestT && uFar >= 0.0 && uFar <= 1.0 && (r0 + dr * uFar) > 0.0) {
-                    bestT = tFar;
+        if (abs(A) > 1e-12) {
+            // Shift ray evaluation to closest approach tCenter = -B/A to avoid
+            // FP32 catastrophic cancellation in B^2 - A*C on sub-pixel hair radii.
+            float tCenter = -B / A;
+            float3 qTc = q0 + q1 * tCenter;
+            float rhoTc = rho0 + rho1 * tCenter;
+            float delta2 = -(dot(qTc, qTc) - rhoTc * rhoTc) / A;
+            if (delta2 >= 0.0) {
+                float delta = sqrt(delta2);
+                float tNear = tCenter - delta;
+                float tFar = tCenter + delta;
+                float uNear = u0 + tNear * u1;
+                if (tNear >= tMin && tNear < bestT && uNear >= 0.0 && uNear <= 1.0 && (r0 + dr * uNear) > 0.0) {
+                    bestT = tNear;
                     hitAny = true;
+                } else {
+                    float uFar = u0 + tFar * u1;
+                    if (tFar >= tMin && tFar < bestT && uFar >= 0.0 && uFar <= 1.0 && (r0 + dr * uFar) > 0.0) {
+                        bestT = tFar;
+                        hitAny = true;
+                    }
                 }
             }
         }
@@ -172,13 +175,13 @@ public bool intersectGroomSegmentRay(uint segIdx, Ray ray, float tMin, float tMa
         float3 c = cap == 0u ? p0 : p1;
         float r = cap == 0u ? r0 : r1;
         float3 oc = ray.origin - c;
-        float bS = dot(oc, d);
-        float cS = dot(oc, oc) - r * r;
-        float discS = bS * bS - cS;
+        float tCenter = -dot(oc, d);
+        float3 perp = oc + d * tCenter;
+        float discS = r * r - dot(perp, perp);
         if (discS >= 0.0) {
             float s = sqrt(discS);
-            float tS = -bS - s;
-            if (tS < tMin) { tS = -bS + s; }
+            float tS = tCenter - s;
+            if (tS < tMin) { tS = tCenter + s; }
             if (tS >= tMin && tS < bestT) {
                 bestT = tS;
                 hitAny = true;

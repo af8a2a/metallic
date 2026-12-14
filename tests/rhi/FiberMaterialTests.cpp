@@ -406,7 +406,8 @@ public:
             };
             saveMaterial("asset://Materials/ChiangDirect.material", "asset://Materials/RTXCRChiang.materialdef",
                 {{"melanin", 0.20}, {"melaninRedness", 0.25}, {"longitudinalRoughness", 0.25},
-                 {"azimuthalRoughness", 0.25}, {"hairIor", 1.55}, {"cuticleAngle", 3.0}}, {});
+                 {"azimuthalRoughness", 0.25}, {"hairIor", 1.55}, {"cuticleAngle", 3.0}},
+                nlohmann::json::object());
             saveMaterial("asset://Materials/FarFieldDiffuse.material", "asset://Materials/RTXCRFarField.materialdef",
                 {{"melanin", 0.20}, {"melaninRedness", 0.25}, {"longitudinalRoughness", 0.25},
                  {"azimuthalRoughness", 0.25}, {"hairIor", 1.55}, {"cuticleAngle", 3.0},
@@ -496,9 +497,11 @@ public:
                 check(asNode != nullptr && ptNode != nullptr, "Construct FarField PT graph");
                 check(graph.addEdge("SceneAS.accelerationStructure", "PathTrace.accelerationStructure") != nullptr,
                     "Wire SceneAS -> PathTrace");
+                check(graph.markOutput("PathTrace.color"), "Mark PathTrace.color output");
                 graph.markDirty();
 
-                check(bool(preview.render(graph, kWidth, kHeight, "PathTrace.color")), preview.lastLog());
+                check(bool(preview.render(graph, kWidth, kHeight, "PathTrace.color", false)), preview.lastLog());
+                check(bool(preview.render(graph, kWidth, kHeight, "PathTrace.color", true)), preview.lastLog());
                 check(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
                 check(preview.readbackBytes().size() == size_t(kWidth) * kHeight * sizeof(Float4), "PT readback size");
                 std::vector<Float4> px(size_t(kWidth) * kHeight);

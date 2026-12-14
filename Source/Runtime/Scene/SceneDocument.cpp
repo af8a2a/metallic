@@ -2318,11 +2318,20 @@ bool SceneDocument::reloadMaterialAsset(int32_t materialIndex, std::string& erro
         }
         if (overrides.contains(name) && overrides[name] == value) { overrides.erase(name); }
     }
-    // Validate local values before publishing; property ranges are independent.
+    // Validate local values against the resolved asset baseline before publishing.
     material::MaterialAssetLibrary library(old.root);
     material::ResolvedMaterialInstance instance;
     if (!library.resolve(old.uri, instance, error)) { return false; }
     RenderMaterial check = materials()[materialIndex];
+    if (old.ownsValueProgram) {
+        check.valueProgram.clear();
+        check.materialGraphSource.clear();
+        check.valueParameters = {};
+        check.valueParameterMetadata.clear();
+    }
+    if (!material::lowerMaterialInstance(instance, [](std::string_view) -> int32_t { return 0; }, check, error)) {
+        return false;
+    }
     if (!parseMaterialProperties(overrides, check, error)) { return false; }
     if (!applyMaterialInstance(materialIndex, instance, library, importedMaterials_[materialIndex], error, old.ownsValueProgram)) { return false; }
     materialAssets_[materialIndex] = {old.uri, old.root, materials()[materialIndex], !instance.definition.surfaceProgram.empty()};
@@ -3159,14 +3168,8 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                     appendWarning(documentWarning_, "Skipped a duplicate material override.");
                     continue;
                 }
-                RenderMaterial properties = materials()[static_cast<size_t>(index)];
+                const auto overrideProps = overrideValue.value("properties", nlohmann::json::object());
                 std::string reason;
-                // Reject malformed local overrides before an asset publishes
-                // any replacement material or texture resources.
-                if (!parseMaterialProperties(overrideValue.value("properties", nlohmann::json::object()), properties, reason)) {
-                    appendWarning(documentWarning_, "Skipped material override: " + reason);
-                    continue;
-                }
                 if (overrideValue.contains("materialAsset")) {
                     const auto& binding = overrideValue["materialAsset"];
                     if (!binding.is_object() || !binding.contains("uri") || !binding["uri"].is_string() ||
@@ -3176,17 +3179,38 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                     }
                     auto root = std::filesystem::path(binding["root"].get<std::string>());
                     if (root.is_relative()) { root = path.parent_path() / root; }
+                    // Dry-run resolve and lower into a scratch material so malformed local overrides
+                    // are rejected against the true asset baseline before setMaterialAsset mutates state.
+                    material::MaterialAssetLibrary library(root);
+                    material::ResolvedMaterialInstance resolved;
+                    RenderMaterial check = materials()[static_cast<size_t>(index)];
+                    if (!library.resolve(binding["uri"].get<std::string>(), resolved, reason) ||
+                        !material::lowerMaterialInstance(resolved, [](std::string_view) -> int32_t { return 0; }, check, reason)) {
+                        appendWarning(documentWarning_, "Skipped material asset: " + reason);
+                        continue;
+                    }
+                    if (!parseMaterialProperties(overrideProps, check, reason)) {
+                        appendWarning(documentWarning_, "Skipped material override: " + reason);
+                        continue;
+                    }
                     if (!setMaterialAsset(index, binding["uri"].get<std::string>(), root, reason)) {
                         appendWarning(documentWarning_, "Skipped material asset: " + reason);
                         continue;
                     }
-                    properties = materials()[index];
+                    RenderMaterial properties = materials()[static_cast<size_t>(index)];
+                    if (!parseMaterialProperties(overrideProps, properties, reason)) {
+                        appendWarning(documentWarning_, "Skipped material '" + properties.name + "': " + reason + '.');
+                        continue;
+                    }
+                    (void)Scene::setMaterialProperties(index, properties);
+                } else {
+                    RenderMaterial properties = materials()[static_cast<size_t>(index)];
+                    if (!parseMaterialProperties(overrideProps, properties, reason)) {
+                        appendWarning(documentWarning_, "Skipped material override: " + reason);
+                        continue;
+                    }
+                    (void)Scene::setMaterialProperties(index, properties);
                 }
-                if (!parseMaterialProperties(overrideValue.value("properties", nlohmann::json::object()), properties, reason)) {
-                    appendWarning(documentWarning_, "Skipped material '" + properties.name + "': " + reason + '.');
-                    continue;
-                }
-                (void)Scene::setMaterialProperties(index, properties);
                 overriddenMaterials.insert(index);
             }
         }
