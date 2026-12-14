@@ -470,11 +470,17 @@ def ensure_bunny_fixture(fixture_dir: Path, exe: Path, timeout: float) -> tuple[
     return scene_path, stream_path
 
 
+def _is_sealed_member(path: Path) -> bool:
+    # Resident scene.load() writes an auto-cached *.meshlets.bin sidecar alongside
+    # scene.gltf on first read; exclude cache sidecars so prepared seals stay stable.
+    return path.is_file() and path.name != "Manifest.json" and not path.name.endswith(".meshlets.bin")
+
+
 def seal_directory(directory: Path) -> None:
     manifest = {
         str(p.relative_to(directory)): acceptance.digest(p)
         for p in sorted(directory.rglob("*"))
-        if p.is_file() and p.name != "Manifest.json"
+        if _is_sealed_member(p)
     }
     acceptance.save(directory / "Manifest.json", manifest)
 
@@ -484,7 +490,7 @@ def verify_seal(directory: Path) -> None:
     actual = {
         str(p.relative_to(directory)): acceptance.digest(p)
         for p in sorted(directory.rglob("*"))
-        if p.is_file() and p.name != "Manifest.json"
+        if _is_sealed_member(p)
     }
     if manifest != actual:
         raise ValueError(f"Sealed evidence manifest mismatch under {directory}")

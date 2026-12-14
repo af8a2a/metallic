@@ -100,6 +100,23 @@ class TestVirtualShadowMapShadowLODStudy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 study.inspect_bunny_fixture(scene, stream)
 
+    def test_seal_ignores_meshlets_cache_sidecars_but_detects_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / "BunnyFixture/Fixture"
+            fixture.mkdir(parents=True)
+            scene = fixture / "scene.gltf"
+            scene.write_text('{"asset":{"version":"2.0"}}', encoding="utf-8")
+            study.seal_directory(root)
+            study.verify_seal(root)
+            # Auto-generated resident meshlet cache sidecar must not invalidate seal.
+            (fixture / "scene.gltf.meshlets.bin").write_bytes(b"cache")
+            study.verify_seal(root)
+            # Modifying a sealed file must still fail verification.
+            scene.write_text('{"asset":{"version":"2.1"}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                study.verify_seal(root)
+
     def test_block_statistics_and_warm_cache_gate(self) -> None:
         records = []
         # Synthesize 3 ABCDDCBA blocks where Refined warm Shadows is +20% (pass) and +470% (fail).
