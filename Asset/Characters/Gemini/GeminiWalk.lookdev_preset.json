@@ -8,18 +8,18 @@
   "groom": {
     "hairAppearance": {
       "enabled": true,
-      "melanin": 0.33,
-      "melaninRedness": 0.016,
+      "melanin": 0.42,
+      "melaninRedness": 0.02,
       "dyeWeight": 1.0,
       "dyeTint": [
-        0.39,
-        0.24,
-        0.84
+        0.135,
+        0.072,
+        0.335
       ],
-      "longitudinalRoughness": 0.255,
-      "azimuthalRoughness": 0.275,
-      "cuticleAngleDegrees": 2.8,
-      "diffuseReflectionWeight": 0.024
+      "longitudinalRoughness": 0.24,
+      "azimuthalRoughness": 0.28,
+      "cuticleAngleDegrees": 3.0,
+      "diffuseReflectionWeight": 0.032
     }
   },
   "rig": {

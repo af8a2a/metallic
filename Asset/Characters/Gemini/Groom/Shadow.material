@@ -4,11 +4,11 @@
   "definitionVersion": 1,
   "definition": "asset://Materials/RTXCRChiang.materialdef",
   "parameters": {
-    "melanin": 0.46,
-    "melaninRedness": 0.015,
-    "longitudinalRoughness": 0.285,
-    "azimuthalRoughness": 0.305,
+    "melanin": 0.62,
+    "melaninRedness": 0.02,
+    "longitudinalRoughness": 0.28,
+    "azimuthalRoughness": 0.31,
     "hairIor": 1.55,
-    "cuticleAngle": 2.8
+    "cuticleAngle": 3.0
   }
 }
