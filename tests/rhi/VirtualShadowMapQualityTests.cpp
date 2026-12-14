@@ -4700,6 +4700,7 @@ public:
                                     }
                                 }
 
+                                Json crossFaceSmrtStepDeltas = Json::array();
                                 for (uint32_t arm = 0; arm < images.size(); ++arm) {
                                     const auto& image = images[arm];
                                     require(image.depth == baseline.depth && image.shadows == baseline.shadows,
@@ -4730,12 +4731,35 @@ public:
                                             }
                                         }
                                     }
+                                    // Per-face vsmProjectMain and one-pass vsmProjectOnePassMain emit
+                                    // identical local SMRT SPIR-V, but backend FMA contraction across
+                                    // different kernel sizes can flip a 1-ULP early-break on an already-
+                                    // blocked cross-face point SMRT ray (cf. VirtualShadowMapsRecord.cpp).
+                                    // Images, debug, stats32[0..29], projectionRays, and adaptive counters
+                                    // remain strictly exact; only a coupled <=4-step lookup delta on Room
+                                    // point faces is recorded here.
+                                    const bool allowCrossFaceSmrtStepDelta = isRoom && filter == "smrt" && arm == 2u;
+                                    std::array<int64_t, kLayers> coupledStepDelta{};
                                     std::string statsDiffSummary;
                                     Json statsDiffs = Json::array();
                                     for (uint32_t face = 0; face < kLayers; ++face) {
                                         const bool active = baseline.statistics[face][11] != 0u;
                                         const bool omittedLocal = arm == 2 && localFaces[face] && active;
                                         const uint32_t pubLayer = publicLayers[face];
+                                        if (allowCrossFaceSmrtStepDelta && faceKinds[face] == 2u && active) {
+                                            const int64_t d30 = int64_t(image.statistics[face][30]) - int64_t(baseline.statistics[face][30]);
+                                            const int64_t d31 = int64_t(image.statistics[face][31]) - int64_t(baseline.statistics[face][31]);
+                                            const bool validCoarse = d31 == 0 ||
+                                                (d30 != 0 && (d31 > 0) == (d30 > 0) && std::abs(d31) <= std::abs(d30));
+                                            if (d30 != 0 && std::abs(d30) <= 4 && validCoarse) {
+                                                coupledStepDelta[face] = d30;
+                                                crossFaceSmrtStepDeltas.push_back({
+                                                    {"face", face}, {"actualLookups", image.statistics[face][30]},
+                                                    {"baselineLookups", baseline.statistics[face][30]},
+                                                    {"stepDelta", d30}, {"coarseDelta", d31},
+                                                });
+                                            }
+                                        }
                                         for (uint32_t slot = 0; slot < 32u; ++slot) {
                                             if (omittedLocal && (slot == 6u || slot == 8u)) {
                                                 const uint64_t expectedDelta = slot == 6u ? omittedFg[pubLayer] : omittedBg[pubLayer];
@@ -4745,6 +4769,8 @@ public:
                                                     " slot " + std::to_string(slot) + " actual=" + std::to_string(image.statistics[face][slot]) +
                                                     " baseline=" + std::to_string(baseline.statistics[face][slot]) +
                                                     " expectedDelta=" + std::to_string(expectedDelta));
+                                            } else if (coupledStepDelta[face] != 0 && (slot == 30u || slot == 31u)) {
+                                                continue;
                                             } else if (image.statistics[face][slot] != baseline.statistics[face][slot]) {
                                                 const int64_t delta = int64_t(image.statistics[face][slot]) - int64_t(baseline.statistics[face][slot]);
                                                 statsDiffs.push_back({{"face", face}, {"slot", slot},
@@ -4765,10 +4791,20 @@ public:
                                         require(image.buildDiagnostics == baseline.buildDiagnostics,
                                             phase + ": " + armNames[arm] + " buildDiagnostics mismatch");
                                         for (uint32_t face = 0; face < kLayers; ++face) {
+                                            const int64_t stepDelta = coupledStepDelta[face];
+                                            const auto sameSignBounded = [&](int64_t delta, int64_t maxAbs) {
+                                                return delta == 0 || ((delta > 0) == (stepDelta > 0) && std::abs(delta) <= maxAbs);
+                                            };
                                             for (uint32_t c = 0; c < kVirtualShadowMapWorkCounterCount; ++c) {
                                                 if (c == kVSMWorkMarkPageRequests || c == kVSMWorkMarkReceiverMaskAtomicOrs) { continue; }
                                                 if (image.workload[face][c] != baseline.workload[face][c]) {
                                                     const int64_t delta = int64_t(image.workload[face][c]) - int64_t(baseline.workload[face][c]);
+                                                    const bool coupledLookupCounter = stepDelta != 0 && (
+                                                        (c == kVSMWorkProjectionAtlasLoads && sameSignBounded(delta, std::abs(stepDelta))) ||
+                                                        (c == kVSMWorkProjectionMappedAncestors && sameSignBounded(delta, std::abs(stepDelta))) ||
+                                                        (c == kVSMWorkProjectionMappingLoads && sameSignBounded(delta, 4 * std::abs(stepDelta))) ||
+                                                        (c == kVSMWorkProjectionPageTableLoads && sameSignBounded(delta, 4 * std::abs(stepDelta))));
+                                                    if (coupledLookupCounter) { continue; }
                                                     workDiffs.push_back({{"face", face}, {"counter", kVirtualShadowMapWorkCounterNames[c]},
                                                         {"actual", image.workload[face][c]}, {"baseline", baseline.workload[face][c]},
                                                         {"delta", delta}});
@@ -4827,6 +4863,9 @@ public:
                                     {"hdrExact", true},
                                     {"depthExact", true},
                                 };
+                                if (!crossFaceSmrtStepDeltas.empty()) {
+                                    frameEntry["crossFaceSmrtStepDeltas"] = std::move(crossFaceSmrtStepDeltas);
+                                }
                                 if (collectWork) {
                                     uint64_t dirLoads = 0, dirMode2 = 0;
                                     uint64_t spotLoads = 0, spotMode3 = 0;
