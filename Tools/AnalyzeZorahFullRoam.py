@@ -88,12 +88,64 @@ def analyze(root):
         metadata_audit = dict(deviceRequested=expected_device, frames=len(metadata), ready=True,
             fields={key: dict(min=min(s[key] for s in metadata), max=max(s[key] for s in metadata))
                     for key in ('bytes','allocatedBytes','submittedBytes','stagingBytes','uploadBatches','groupBytes','topologyBytes')})
+    latency_reset_ids = {i for i, d in definitions.items() if d['path'].endswith('/Reset / latency tracking')}
+    latency_track_ids = {i for i, d in definitions.items() if d['path'].endswith('/Track merged demand')}
+    latency_combined_cpu = []
+    if latency_reset_ids or latency_track_ids:
+        for row in rows:
+            has_reset = any(s['id'] in latency_reset_ids for s in row['scopes'])
+            has_track = any(s['id'] in latency_track_ids for s in row['scopes'])
+            if has_reset or has_track:
+                reset_ms = sum(s['cpuMs'] for s in row['scopes'] if s['id'] in latency_reset_ids)
+                track_ms = sum(s['cpuMs'] for s in row['scopes'] if s['id'] in latency_track_ids)
+                latency_combined_cpu.append(reset_ms + track_ms)
+    demand_latency_samples = [
+        s['demandLatency'] for row in rows for s in row['streaming']
+        if s.get('pass') == 'VBuffer' and isinstance(s.get('demandLatency'), dict)
+    ]
+    if not demand_latency_samples:
+        demand_latency_samples = [
+            s['demandLatency'] for row in rows for s in row['streaming']
+            if isinstance(s.get('demandLatency'), dict)
+        ]
+    demand_latency_audit = None
+    if demand_latency_samples:
+        first_dl, last_dl = demand_latency_samples[0], demand_latency_samples[-1]
+        demand_latency_audit = dict(
+            enabled=any(bool(d.get('enabled')) for d in demand_latency_samples),
+            frames=len(demand_latency_samples),
+            first=first_dl,
+            last=last_dl,
+            deltaCount=last_dl['count'] - first_dl['count'],
+            deltaAbandonedDemand=last_dl['abandonedDemand'] - first_dl['abandonedDemand'],
+            deltaAbandonedPrefetch=last_dl['abandonedPrefetch'] - first_dl['abandonedPrefetch'],
+            pendingDemand=distribution([d['pendingDemand'] for d in demand_latency_samples]),
+            pendingPrefetch=distribution([d['pendingPrefetch'] for d in demand_latency_samples]),
+        )
+    vbuffer_streams = [s for row in rows for s in row['streaming'] if s.get('pass') == 'VBuffer']
+    if not vbuffer_streams:
+        vbuffer_streams = [s for row in rows for s in row['streaming']]
+    streaming_health = None
+    if vbuffer_streams:
+        total_seconds = sum(r['frameMs'] for r in rows) / 1000.0
+        total_uploads = sum(int(s.get('uploads', 0)) for s in vbuffer_streams)
+        streaming_health = dict(
+            frames=len(vbuffer_streams),
+            totalUploads=total_uploads,
+            durationSeconds=total_seconds,
+            uploadsPerSecond=(total_uploads / total_seconds) if total_seconds > 0 else 0.0,
+            maxLoadFailures=max(int(s.get('loadFailures', 0)) for s in vbuffer_streams),
+            maxRequestOverflows=max(int(s.get('requestOverflows', 0)) for s in vbuffer_streams),
+        )
     slowest = sorted(rows, key=lambda r:r['frameMs'], reverse=True)[:20]
     result = dict(protocol=capture['protocol'], outputExtent=capture['outputExtent'], renderExtent=capture['renderExtent'],
                   validation=capture['validationRequested'], diagnosticRun=diagnostic_run(capture),
                   graphicsCaptureInjected=capture.get("graphicsCaptureInjected"),
                   shaderDebugMode=capture.get("shaderDebugMode"),
                   immutableMetadata=metadata_audit,
+                  latencyTrackingCombinedCpuMs=distribution(latency_combined_cpu),
+                  demandLatency=demand_latency_audit,
+                  streamingHealth=streaming_health,
                   diagnosticFrames=sum(r.get("diagnostic",False) for r in rows), **frame_stats(rows),
                   stages={k:frame_stats(v) for k,v in stages.items()}, scopes=scopes,
                   stageScopes={stage:[dict(**definitions[i], cpuMs=distribution(v['cpu']), gpuMs=distribution(v['gpu']))
@@ -163,6 +215,9 @@ if __name__ == '__main__':
             summary=json.loads((run/'Summary.json').read_text(encoding='utf-8'))
             results.append(dict(run=run.name,frameMs=summary['frameMs'],overBudget=summary['overBudget'],
                                 longestOverBudgetRun=summary['longestOverBudgetRun'],uploadGpuMs=summary['uploadGpuMs'],
+                                latencyTrackingCombinedCpuMs=summary.get('latencyTrackingCombinedCpuMs'),
+                                demandLatency=summary.get('demandLatency'),
+                                streamingHealth=summary.get('streamingHealth'),
                                 diagnosticRun=current['diagnosticRun'],
                                 sampledRouteMeets30Fps=summary['sampledRouteMeets30Fps']))
         aggregate=dict(conditions=conditions,runs=results,diagnosticRun=conditions['diagnosticRun'],

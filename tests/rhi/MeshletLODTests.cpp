@@ -1,4 +1,8 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Profiling/CPUProfile.h"
+#include "Runtime/Render/Streamer/MeshletStreamResidency.h"
+#include "Runtime/Scene/MeshletStreamAsset.h"
+#include "Runtime/Scene/Scene.h"
 #include "RHITest.h"
 #include <gtest/gtest.h>
 #include "Runtime/Render/Debug/RenderDebug.h"
@@ -9,7 +13,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 
@@ -481,6 +487,208 @@ RHITestResult runMeshletLodMetricConservatismAndBvhMonotonicity()
 TEST(RHICPU, meshlet_lod_metric_conservatism_and_bvh_monotonicity)
 {
     const RHITestResult result = runMeshletLodMetricConservatismAndBvhMonotonicity();
+    EXPECT_TRUE(result.passed) << result.message;
+}
+
+RHITestResult runStreamerResidencyS1FlagInvariantsAndLatencyEquivalence()
+{
+    const std::filesystem::path sourcePath =
+        std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/StandfordBunny/scene.gltf";
+    const std::filesystem::path assetPath =
+        std::filesystem::temp_directory_path() / "metallic_s1_residency_invariants.meshstream.bin";
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard()
+        {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } tempGuard{assetPath};
+
+    scene::Scene scene;
+    if (!scene.load(sourcePath)) {
+        return RHITestResult::fail("Scene::load failed: " + scene.lastLoadResult().error);
+    }
+    std::string reason;
+    if (!scene::buildMeshletStreamAsset(
+            scene::MeshletStreamAssetBuildDesc{
+                .scene = &scene,
+                .sourcePath = sourcePath,
+                .outputPath = assetPath,
+                .compressionMode = scene::MeshletStreamPayloadCompression::None,
+            },
+            reason)) {
+        return RHITestResult::fail("buildMeshletStreamAsset failed: " + reason);
+    }
+
+    scene::MeshletStreamAsset asset;
+    if (!asset.open(assetPath, reason)) {
+        return RHITestResult::fail("MeshletStreamAsset::open failed: " + reason);
+    }
+    if (asset.pageCount() < 6u) {
+        return RHITestResult::fail("Bunny stream asset needs at least 6 pages for residency invariant tests");
+    }
+
+    const auto align256 = [](uint64_t bytes) { return ((bytes + 255ull) / 256ull) * 256ull; };
+    const uint64_t capacity = align256(asset.maxPagePayloadBytes()) * 4ull;
+
+    for (const bool immediate : {false, true}) {
+        MeshletStreamResidencyManager residency;
+        const MeshletStreamResidencyDesc desc{
+            .asset = &asset,
+            .maxResidentBytes = capacity,
+            .maxResidentPages = 4u,
+            .queuedFrameCount = 1u,
+            .unloadDelayFrames = 2u,
+            .measurePageLatency = true,
+            .immediateGpuRequests = immediate,
+            .completionDrivenUploads = false,
+        };
+        if (!residency.initialize(desc, reason)) {
+            return RHITestResult::fail("MeshletStreamResidencyManager::initialize failed: " + reason);
+        }
+
+        const auto checkInvariants = [&](const char* stage) -> std::string {
+            if (!residency.verifyPageStatusBitsInvariant()) {
+                return std::string("Page status bitset invariant violated at: ") + stage;
+            }
+            const auto summary = residency.demandLatencySummary();
+            const auto snap = residency.latencySnapshot();
+            if (summary.enabled != snap.enabled ||
+                summary.pendingDemand != snap.pendingDemand ||
+                summary.pendingPrefetch != snap.pendingPrefetch ||
+                summary.abandonedDemand != snap.abandonedDemand ||
+                summary.abandonedPrefetch != snap.abandonedPrefetch ||
+                summary.demandToDrawable.count != snap.milliseconds[size_t(MeshletStreamLatencyStage::DemandToDrawable)].count) {
+                return std::string("demandLatencySummary diverged from latencySnapshot at: ") + stage;
+            }
+            return {};
+        };
+
+        if (auto err = checkInvariants("post-initialize"); !err.empty()) { return RHITestResult::fail(err); }
+
+        CPUProfileRecorder profiler;
+        residency.beginFrame(&profiler);
+        if (auto err = checkInvariants("beginFrame-1"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // 1. Lock fallback page 0 -> excluded from latency tracking, queued -> inFlight bit set.
+        const uint32_t rootPage = 0u;
+        if (!residency.lockFallbackPages(std::span(&rootPage, 1u), reason)) {
+            return RHITestResult::fail("lockFallbackPages failed: " + reason);
+        }
+        if (auto err = checkInvariants("lockFallbackPages"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // 2. Request page 1 (admitted & queued) and send mixed GPU feedback:
+        //    rootPage (excluded), page 1 (in-flight), page 2 (prefetch), page 2 (promoted to demand),
+        //    page 3 (prefetch), pages 4 & 5 (budget-blocked after maxResidentPages=4), UINT32_MAX (invalid).
+        (void)residency.requestPage(1u);
+        if (auto err = checkInvariants("requestPage-1"); !err.empty()) { return RHITestResult::fail(err); }
+
+        const uint32_t mixedLoads[] = {
+            rootPage,
+            1u,
+            2u | kStreamPrefetchPageTag,
+            2u,
+            3u | kStreamPrefetchPageTag,
+            4u,
+            5u,
+            4u,
+            UINT32_MAX,
+        };
+        const float priorities[] = {10.f, 8.f, 1.f, 5.f, 2.f, 4.f, 3.f, 6.f, 1.f};
+        const uint32_t unusedIds[] = {1u, 4u, 5u, UINT32_MAX};
+        (void)residency.consumeGpuRequests(
+            StreamGPURequestBatch{
+                .loadPageIds = mixedLoads,
+                .unloadPageIds = unusedIds,
+                .frameIndex = 1u,
+                .residentDemandFeedback = true,
+                .loadPriorities = priorities,
+                .taggedPrefetchRequests = true,
+            },
+            &profiler);
+        if (auto err = checkInvariants("consumeGpuRequests-mixed"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // Verify the expected profiler scopes exist (Reset / latency tracking, Track merged demand, and Refresh request liveness when immediate).
+        const auto hasScope = [&](std::string_view name) {
+            return std::any_of(profiler.sections.begin(), profiler.sections.end(),
+                [name](const RenderGraphProfileSection& s) { return s.name == name; });
+        };
+        if (!hasScope("Reset / latency tracking") || !hasScope("Track merged demand")) {
+            return RHITestResult::fail("Missing expected S1 profiler scopes in beginFrame/consumeGpuRequests");
+        }
+        if (immediate && !hasScope("Refresh request liveness")) {
+            return RHITestResult::fail("Missing Refresh request liveness scope in immediate admission mode");
+        }
+
+        // Root page is excluded; pages {1, 2, 4, 5} are pendingDemand, page {3} is pendingPrefetch.
+        const auto afterMixed = residency.demandLatencySummary();
+        if (!afterMixed.enabled || afterMixed.pendingDemand != 4u || afterMixed.pendingPrefetch != 1u) {
+            return RHITestResult::fail("Unexpected pending counts after mixed demand/prefetch/promotion batch");
+        }
+
+        // 3. Pin & unpin a fallback page and verify status bit transitions.
+        const bool pinnedPage2 = residency.tryPinFallbackPage(2u);
+        if (auto err = checkInvariants("tryPinFallbackPage"); !err.empty()) { return RHITestResult::fail(err); }
+        if (pinnedPage2) {
+            residency.unpinFallbackPage(2u);
+            if (auto err = checkInvariants("unpinFallbackPage"); !err.empty()) { return RHITestResult::fail(err); }
+        }
+
+        // 4. Unload queued page 1 -> PendingUnload -> complete unload -> erase -> re-request (page-ID reuse).
+        if (!residency.unloadPage(1u)) {
+            return RHITestResult::fail("unloadPage(1) failed");
+        }
+        if (auto err = checkInvariants("unloadPage-1"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // Advance frames so queued request tasks, pending unloads, and overdue queued loads all run.
+        for (uint32_t step = 0; step < 8u; ++step) {
+            profiler.reset();
+            residency.beginFrame(&profiler);
+            if (auto err = checkInvariants("advance-frame"); !err.empty()) { return RHITestResult::fail(err); }
+            // Keep page 5 demanded so it stays live while stale queued loads cancel and expire.
+            const uint32_t keepAlive[] = {5u};
+            (void)residency.consumeGpuRequests(
+                StreamGPURequestBatch{
+                    .loadPageIds = keepAlive,
+                    .frameIndex = step + 2u,
+                },
+                &profiler);
+            if (auto err = checkInvariants("keepAlive-consume"); !err.empty()) { return RHITestResult::fail(err); }
+        }
+
+        // Re-request previously unloaded/erased page 1 to verify clean page-ID reuse without stale bits.
+        const uint32_t reused[] = {1u};
+        (void)residency.consumeGpuRequests(reused);
+        if (auto err = checkInvariants("page-id-reuse"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // Reset and verify cleared bitsets, then re-initialize with measurePageLatency=false.
+        residency.reset();
+        if (auto err = checkInvariants("post-reset"); !err.empty()) { return RHITestResult::fail(err); }
+
+        auto disabledDesc = desc;
+        disabledDesc.measurePageLatency = false;
+        if (!residency.initialize(disabledDesc, reason)) {
+            return RHITestResult::fail("Disabled latency re-initialize failed: " + reason);
+        }
+        if (auto err = checkInvariants("disabled-latency-init"); !err.empty()) { return RHITestResult::fail(err); }
+        residency.beginFrame();
+        if (!residency.lockFallbackPages(std::span(&rootPage, 1u), reason)) {
+            return RHITestResult::fail("Disabled latency lockFallbackPages failed: " + reason);
+        }
+        (void)residency.consumeGpuRequests(mixedLoads);
+        if (auto err = checkInvariants("disabled-latency-consume"); !err.empty()) { return RHITestResult::fail(err); }
+        if (residency.demandLatencySummary().enabled) {
+            return RHITestResult::fail("Disabled latency mode reported demandLatencySummary().enabled == true");
+        }
+    }
+
+    return RHITestResult::pass("S1 page status bitsets, latency batch tracking, demandLatencySummary, cancel/reuse and reset invariants verified");
+}
+
+TEST(RHICPU, streamer_residency_s1_flag_invariants_and_latency_equivalence)
+{
+    const RHITestResult result = runStreamerResidencyS1FlagInvariantsAndLatencyEquivalence();
     EXPECT_TRUE(result.passed) << result.message;
 }
 

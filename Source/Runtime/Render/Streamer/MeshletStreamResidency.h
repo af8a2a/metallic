@@ -441,10 +441,15 @@ public:
     // Detailed mode scans page ages and allocator free blocks.
     MeshletStreamResidencyStats stats(bool detailed = true) const;
     MeshletStreamLatencySnapshot latencySnapshot() const { return latency_ ? latency_->snapshot() : MeshletStreamLatencySnapshot{}; }
+    MeshletStreamDemandLatencySummary demandLatencySummary() const
+    {
+        return latency_ ? latency_->demandLatencySummary() : MeshletStreamDemandLatencySummary{};
+    }
     MeshletStreamLatencySummary recentDemandLatency(uint64_t now = meshletStreamTimeMicroseconds()) const
     {
         return latency_ ? latency_->recentDemandLatency(now) : MeshletStreamLatencySummary{};
     }
+    bool verifyPageStatusBitsInvariant() const;
     MeshletStreamThroughput throughputSnapshot() const { return throughput_.snapshot(meshletStreamTimeMicroseconds(), traffic_); }
     uint64_t gpuDecompressionMinBatchBytes() const { return gpuDecompressionMinBatchBytes_; }
     // Admission uses real allocator space; scheduled frees are not available yet.
@@ -504,8 +509,20 @@ private:
     void completeUnloadTask(uint32_t taskIndex);
     void completeUploadPages(std::span<const uint32_t> pageIndices, uint32_t taskIndex);
     void releasePageStorage(uint32_t pageIndex);
+    static bool testPageBit(const std::vector<uint64_t>& bits, uint32_t pageIndex) noexcept
+    {
+        return (bits[pageIndex >> 6] & (uint64_t(1) << (pageIndex & 63u))) != 0;
+    }
+    static void setPageBit(std::vector<uint64_t>& bits, uint32_t pageIndex, bool value) noexcept
+    {
+        uint64_t& word = bits[pageIndex >> 6];
+        const uint64_t mask = uint64_t(1) << (pageIndex & 63u);
+        if (value) { word |= mask; }
+        else { word &= ~mask; }
+    }
     void setPageState(uint32_t pageIndex, MeshletStreamPageResidencyState state);
-    void updateLatencyEligibility(uint32_t pageIndex, const PageEntry& page);
+    void updatePageStatusBits(uint32_t pageIndex, const PageEntry& page) noexcept;
+    void clearPageStatusBits(uint32_t pageIndex) noexcept;
     void queueUpload(uint32_t pageIndex);
     void recordPatch(uint32_t pageIndex);
     void addToTable(std::vector<uint32_t>& table, PagePositionMember positionMember, uint32_t pageIndex);
@@ -526,10 +543,14 @@ private:
     std::deque<uint32_t> uploadQueue_;
     MeshletStreamPageLoader pageLoader_;
     std::unique_ptr<MeshletStreamLatencyTracker> latency_;
-    // residentState || lockedFallback, maintained at state/pin transitions.
+    // Dense 1-bit/page residency status tables maintained at every map/state/pin/queue transition.
+    // Separate 1-bit arrays keep each hot loop at 512 pages per 64-byte cache line with zero
+    // PageEntry pointers or batch-lifetime residency snapshots escaping into requests.
     // Missing, budget-blocked and in-flight pages remain eligible for latency tracking.
-    // No PageEntry pointers or batch-lifetime residency snapshots escape into requests.
-    std::vector<uint64_t> latencyExcludedPages_;
+    std::vector<uint64_t> latencyExcludedPages_; // residentState || lockedFallback (when latency_ enabled)
+    std::vector<uint64_t> trackedPages_;         // pages_.contains(page)
+    std::vector<uint64_t> residentStatePages_;   // pages_.contains(page) && residentState(state)
+    std::vector<uint64_t> inFlightPages_;        // pages_.contains(page) && (queued || state == PendingUpload)
     std::deque<MeshletStreamPageLoadResult> preparedPageLoads_;
     StreamingTaskQueue requestTaskQueue_;
     std::array<std::vector<PageRequest>, kStreamingMaxActiveTasks> requestTaskPages_;

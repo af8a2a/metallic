@@ -566,6 +566,20 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
     const auto demandLatency = residency_.recentDemandLatency();
     result.prefetchLatencySamples = demandLatency.count;
     result.prefetchDemandLatencyP95Milliseconds = demandLatency.p95;
+    const auto cumulativeDemandLatency = residency_.demandLatencySummary();
+    result.demandLatency = StreamDemandLatencyProfile{
+        .enabled = cumulativeDemandLatency.enabled,
+        .count = cumulativeDemandLatency.demandToDrawable.count,
+        .p50Milliseconds = cumulativeDemandLatency.demandToDrawable.p50,
+        .p95Milliseconds = cumulativeDemandLatency.demandToDrawable.p95,
+        .p99Milliseconds = cumulativeDemandLatency.demandToDrawable.p99,
+        .maxMilliseconds = cumulativeDemandLatency.demandToDrawable.maximum,
+        .meanMilliseconds = cumulativeDemandLatency.demandToDrawable.mean,
+        .pendingDemand = cumulativeDemandLatency.pendingDemand,
+        .pendingPrefetch = cumulativeDemandLatency.pendingPrefetch,
+        .abandonedDemand = cumulativeDemandLatency.abandonedDemand,
+        .abandonedPrefetch = cumulativeDemandLatency.abandonedPrefetch,
+    };
     result.totalPrefetchAdmitted = stats.totalPrefetchAdmitted;
     result.totalPrefetchUsed = stats.totalPrefetchUsed;
     result.totalPrefetchDeferred = stats.totalPrefetchDeferred;

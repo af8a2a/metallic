@@ -89,6 +89,21 @@ struct TextureUploadProfile {
     double gpuMilliseconds = 0, completionObservedMilliseconds = 0;
 };
 
+// Cumulative demand-to-drawable latency snapshot exported per frame without scanning tracked pages.
+struct StreamDemandLatencyProfile {
+    bool enabled = false;
+    uint64_t count = 0;
+    double p50Milliseconds = 0.0;
+    double p95Milliseconds = 0.0;
+    double p99Milliseconds = 0.0;
+    double maxMilliseconds = 0.0;
+    double meanMilliseconds = 0.0;
+    uint32_t pendingDemand = 0;
+    uint32_t pendingPrefetch = 0;
+    uint64_t abandonedDemand = 0;
+    uint64_t abandonedPrefetch = 0;
+};
+
 // CPU-visible streaming counters; never triggers a GPU readback or page scan.
 struct SceneStreamingProfile {
     std::string passName;
@@ -272,6 +287,7 @@ struct SceneStreamingProfile {
     uint32_t textureRefinedImages = 0, textureRequestedImages = 0, texturePendingImages = 0;
     MeshletStreamThroughput throughput;
     StreamCPUWorkCounters cpuWork;
+    StreamDemandLatencyProfile demandLatency;
 };
 
 } // namespace metallic::render
