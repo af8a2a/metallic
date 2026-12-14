@@ -134,6 +134,7 @@ private:
     bool runResourceInspectorBenchmark(const std::filesystem::path& output, const char* sample);
     void drawMaterialGraphEditor();
     bool applyMaterialGraph(int32_t materialIndex, const material::CompiledMaterialFrontend& compiled);
+    bool applyMaterialGraphBatch(std::span<const int32_t> materialIndices, const material::CompiledMaterialFrontend& compiled);
     EditorMaterialGraph materialGraphEditor_;
     void drawDockspace();
     void drawPanels();
@@ -233,6 +234,9 @@ private:
         int32_t materialIndex = scene::kInvalidSceneIndex;
         scene::RenderMaterial properties;
     };
+    struct MaterialBatchEditValue {
+        std::vector<MaterialEditValue> entries;
+    };
     struct PrimitiveTransformEditValue {
         int32_t renderNodeIndex = scene::kInvalidSceneIndex;
         float4x4 localTransform;
@@ -255,6 +259,7 @@ private:
         scene::CameraProperties,
         scene::LightProperties,
         MaterialEditValue,
+        MaterialBatchEditValue,
         PrimitiveTransformEditValue,
         DecalTransformEditValue,
         WorldItemTransformEditValue,

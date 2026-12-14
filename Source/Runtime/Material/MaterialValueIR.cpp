@@ -1,7 +1,9 @@
 #include "Runtime/Material/MaterialValueIR.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <functional>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 
@@ -11,6 +13,65 @@ using Json = nlohmann::json;
 void require(bool condition, const char* message)
 {
     if (!condition) { throw std::runtime_error(message); }
+}
+void require(bool condition, const std::string& message)
+{
+    if (!condition) { throw std::runtime_error(message); }
+}
+bool isValidClosureIdentifier(std::string_view name)
+{
+    if (name.empty() || name.size() > 64) { return false; }
+    const auto first = static_cast<unsigned char>(name[0]);
+    if (!std::isalpha(first) && first != '_') { return false; }
+    for (char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (!std::isalnum(c) && c != '_') { return false; }
+    }
+    return true;
+}
+
+struct CustomClosureRegistryState
+{
+    std::mutex mutex;
+    std::map<std::string, CustomSurfaceClosureDesc> closures;
+
+    CustomClosureRegistryState()
+    {
+        CustomSurfaceClosureDesc orenNayar;
+        orenNayar.name = "OrenNayar";
+        orenNayar.kernelId = kSlabCustomKernelOrenNayar;
+        orenNayar.inputs = {
+            {"diffuseAlbedo", {0.5f, 0.5f, 0.5f, 0.0f}, false},
+            {"roughness", {0.6f, 0.6f, 0.6f, 0.6f}, true},
+            {"normalTS", {0.0f, 0.0f, 1.0f, 0.0f}, false},
+        };
+        orenNayar.lowerToClosureIR = [](const std::map<std::string, Json>& inputs) -> Json {
+            Json slab{
+                {"op", "slab"},
+                {"customKernel", static_cast<uint32_t>(kSlabCustomKernelOrenNayar)},
+                {"diffuseAlbedo", inputs.at("diffuseAlbedo")},
+                {"f0", Json::array({0.0, 0.0, 0.0, 0.0})},
+                {"f90", Json::array({0.0, 0.0, 0.0, 0.0})},
+                {"roughness", inputs.at("roughness")},
+                {"anisotropy", 0.0},
+                {"opticalDepth", Json::array({0.0, 0.0, 0.0, 0.0})},
+                {"fuzzWeight", 0.0},
+                {"fuzzColor", Json::array({1.0, 1.0, 1.0, 0.0})},
+                {"fuzzRoughness", 0.5},
+            };
+            if (const auto it = inputs.find("normalTS"); it != inputs.end()) {
+                slab["normalTS"] = it->second;
+            }
+            return slab;
+        };
+        closures.emplace(orenNayar.name, std::move(orenNayar));
+    }
+};
+
+CustomClosureRegistryState& customClosureRegistry()
+{
+    static CustomClosureRegistryState state;
+    return state;
 }
 Json encode(const MaterialValueNode& node)
 {
@@ -63,13 +124,74 @@ struct MaterialValueIRBuilder
 
     std::vector<uint32_t> normalBasisRoots;
     std::vector<std::map<std::string, uint32_t>> closureNodeOutputs;
+    const std::map<std::string, uint32_t>* closureSourceNodeIds = nullptr;
 
-    uint32_t closureExpression(const Json& value, std::vector<MaterialClosureNode>& nodes, uint32_t depth = 0)
+    uint32_t lookupSourceNodeId(const std::string& path, uint32_t inherited) const
+    {
+        if (closureSourceNodeIds) {
+            if (const auto it = closureSourceNodeIds->find(path); it != closureSourceNodeIds->end()) {
+                return it->second;
+            }
+        }
+        return inherited;
+    }
+
+    uint32_t closureExpression(const Json& value, std::vector<MaterialClosureNode>& nodes,
+        uint32_t depth = 0, const std::string& path = {}, uint32_t inheritedSourceNodeId = 0)
     {
         require(depth <= 24 && nodes.size() < 256, "Closure expression exceeds safety budget");
         require(value.is_object() && value.contains("op") && value["op"].is_string(), "Closure requires an operator");
         const auto op = value["op"].get<std::string>();
+        const uint32_t sourceNodeId = lookupSourceNodeId(path, inheritedSourceNodeId);
+        const auto childPath = [&](const char* suffix) {
+            return path.empty() ? std::string(suffix) : (path + "." + suffix);
+        };
+        if (op == "customClosure") {
+            require(value.contains("name") && value["name"].is_string(),
+                "customClosure requires a registered closure name");
+            const auto name = value["name"].get<std::string>();
+            const auto registered = findCustomSurfaceClosure(name);
+            require(registered.has_value(),
+                "Unknown custom closure '" + name + "'" +
+                (sourceNodeId != 0 ? " (at graph node #" + std::to_string(sourceNodeId) + ")" : ""));
+            for (const auto& [k, _] : value.items()) {
+                require(k == "op" || k == "name" || k == "inputs" || k == "normalTS",
+                    "Unsupported customClosure field '" + k + "' on '" + name + "'");
+            }
+            std::map<std::string, Json> resolvedInputs;
+            std::set<std::string> declaredInputs;
+            for (const auto& inputDesc : registered->inputs) {
+                declaredInputs.insert(inputDesc.name);
+                if (inputDesc.isScalar) {
+                    resolvedInputs[inputDesc.name] = inputDesc.defaultValue[0];
+                } else {
+                    resolvedInputs[inputDesc.name] = Json::array({
+                        inputDesc.defaultValue[0], inputDesc.defaultValue[1],
+                        inputDesc.defaultValue[2], inputDesc.defaultValue[3]});
+                }
+            }
+            if (value.contains("inputs")) {
+                require(value["inputs"].is_object(), "customClosure inputs must be an object");
+                for (const auto& [k, v] : value["inputs"].items()) {
+                    require(declaredInputs.contains(k),
+                        "Unknown input '" + k + "' for custom closure '" + name + "'" +
+                        (sourceNodeId != 0 ? " (at graph node #" + std::to_string(sourceNodeId) + ")" : ""));
+                    resolvedInputs[k] = v;
+                }
+            }
+            if (value.contains("normalTS")) {
+                require(declaredInputs.contains("normalTS"),
+                    "Custom closure '" + name + "' does not declare a normalTS input");
+                resolvedInputs["normalTS"] = value["normalTS"];
+            }
+            if (std::find(ir.customClosures_.begin(), ir.customClosures_.end(), name) == ir.customClosures_.end()) {
+                ir.customClosures_.push_back(name);
+            }
+            const Json loweredJson = registered->lowerToClosureIR(resolvedInputs);
+            return closureExpression(loweredJson, nodes, depth + 1, path, sourceNodeId);
+        }
         MaterialClosureNode node;
+        node.sourceNodeId = sourceNodeId;
         if (op == "dielectricCoat") {
             require(value.contains("ior") && value.contains("roughness") && value.contains("thickness") &&
                 value.contains("absorption") && value.size() == (value.contains("normalTS") ? 6 : 5),
@@ -82,13 +204,13 @@ struct MaterialValueIRBuilder
                 "Slab requires either diffuseAlbedo or legacy reflectance");
             static const std::set<std::string> allowedKeys{
                 "op", "diffuseAlbedo", "reflectance", "f0", "f90", "roughness", "anisotropy",
-                "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS"};
+                "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS", "customKernel"};
             for (const auto& [k, _] : value.items()) {
-                require(allowedKeys.contains(k), "Unsupported Slab parameter");
+                require(allowedKeys.contains(k), "Unsupported Slab parameter '" + k + "'");
             }
         } else {
             require(op != "fiber", "Fiber uses projected scattering and cannot be composed with Surface Slabs");
-            require(op == "mix" || op == "layer", "Unsupported closure operator");
+            require(op == "mix" || op == "layer", "Unsupported closure operator '" + op + "'");
             require(value.contains("a") && value.contains("b") &&
                 value.size() == (op == "mix" ? 4 : 3) && (op != "mix" || value.contains("weight")),
                 "Mix/Layer requires ordered a/b operands and Mix weight");
@@ -97,20 +219,22 @@ struct MaterialValueIRBuilder
                 const auto& wn = ir.nodes_[weightNode];
                 if (wn.op == MaterialValueOp::Constant) {
                     const float w = std::clamp(wn.constant[0], 0.0f, 1.0f);
-                    if (w == 0.0f) { return closureExpression(value["a"], nodes, depth + 1); }
-                    if (w == 1.0f) { return closureExpression(value["b"], nodes, depth + 1); }
+                    if (w == 0.0f) { return closureExpression(value["a"], nodes, depth + 1, childPath("a"), inheritedSourceNodeId); }
+                    if (w == 1.0f) { return closureExpression(value["b"], nodes, depth + 1, childPath("b"), inheritedSourceNodeId); }
                     node.weight = w;
                 }
                 node.op = MaterialClosureOp::Mix;
-                node.operands = {closureExpression(value["a"], nodes, depth + 1), closureExpression(value["b"], nodes, depth + 1)};
+                node.operands = {
+                    closureExpression(value["a"], nodes, depth + 1, childPath("a"), inheritedSourceNodeId),
+                    closureExpression(value["b"], nodes, depth + 1, childPath("b"), inheritedSourceNodeId)};
                 const auto id = static_cast<uint32_t>(nodes.size());
                 nodes.push_back(node);
                 closureNodeOutputs.push_back({{"Weight", weightNode}});
                 return id;
             }
             node.op = MaterialClosureOp::Layer;
-            const uint32_t aId = closureExpression(value["a"], nodes, depth + 1);
-            const uint32_t bId = closureExpression(value["b"], nodes, depth + 1);
+            const uint32_t aId = closureExpression(value["a"], nodes, depth + 1, childPath("a"), inheritedSourceNodeId);
+            const uint32_t bId = closureExpression(value["b"], nodes, depth + 1, childPath("b"), inheritedSourceNodeId);
             // Statically prune a provably empty transparent top slab (all constant zero, no explicit normal).
             if (nodes[aId].op == MaterialClosureOp::Slab && !nodes[aId].dielectricCoat && nodes[aId].normalBasis == 0) {
                 const auto& aOuts = closureNodeOutputs[aId];
@@ -210,11 +334,19 @@ struct MaterialValueIRBuilder
             const auto f90 = sampleColor(f90Node, 1.0f);
             const auto depthVal = sampleDepth(depthNode);
             const auto fuzzC = sampleColor(fuzzColorNode, 1.0f);
+            uint32_t customKernel = kSlabCustomKernelNone;
+            if (value.contains("customKernel")) {
+                require(value["customKernel"].is_number_integer(), "Slab customKernel must be an integer");
+                const auto kernelValue = value["customKernel"].get<int64_t>();
+                require(kernelValue >= 0 && kernelValue <= static_cast<int64_t>(kSlabCustomKernelMax),
+                    "Slab customKernel ID is unsupported");
+                customKernel = static_cast<uint32_t>(kernelValue);
+            }
             node.slab.diffuseRoughness = {diff[0], diff[1], diff[2], sampleScalar(roughNode, 0.0f, 1.0f, 0.5f)};
             node.slab.f0Anisotropy = {f0[0], f0[1], f0[2], sampleScalar(anisoNode, -1.0f, 1.0f, 0.0f)};
             node.slab.f90FuzzWeight = {f90[0], f90[1], f90[2], sampleScalar(fuzzWeightNode, 0.0f, 1.0f, 0.5f)};
             node.slab.opticalDepthFuzzRoughness = {depthVal[0], depthVal[1], depthVal[2], sampleScalar(fuzzRoughNode, 0.0f, 1.0f, 0.5f)};
-            node.slab.fuzzColor = {fuzzC[0], fuzzC[1], fuzzC[2], 0.0f};
+            node.slab.fuzzColor = {fuzzC[0], fuzzC[1], fuzzC[2], static_cast<float>(customKernel)};
         }
         if (value.contains("normalTS")) {
             const uint32_t normalNode = expression(value["normalTS"]);
@@ -439,9 +571,88 @@ struct MaterialValueIRBuilder
     }
 };
 
-MaterialValueIR MaterialValueIR::parse(std::string_view source)
+bool registerCustomSurfaceClosure(CustomSurfaceClosureDesc desc, std::string& error)
 {
-    require(source.size() <= 16384, "Value source exceeds 16 KiB");
+    error.clear();
+    if (!isValidClosureIdentifier(desc.name)) {
+        error = "Custom closure name must be a valid identifier (1..64 alphanumeric/underscore characters)";
+        return false;
+    }
+    static const std::set<std::string_view> reserved{
+        "slab", "mix", "layer", "dielectricCoat", "fiber", "openPBR", "customClosure", "physicalSlab"};
+    if (reserved.contains(desc.name)) {
+        error = "Custom closure name '" + desc.name + "' conflicts with a built-in operator";
+        return false;
+    }
+    if (desc.kernelId > kSlabCustomKernelMax) {
+        error = "Custom closure '" + desc.name + "' references unsupported kernel ID " + std::to_string(desc.kernelId);
+        return false;
+    }
+    if (!desc.lowerToClosureIR) {
+        error = "Custom closure '" + desc.name + "' requires a lowerToClosureIR callback";
+        return false;
+    }
+    std::set<std::string> seenInputs;
+    for (const auto& input : desc.inputs) {
+        if (!isValidClosureIdentifier(input.name) || !seenInputs.insert(input.name).second) {
+            error = "Custom closure '" + desc.name + "' has invalid or duplicate input '" + input.name + "'";
+            return false;
+        }
+        for (float v : input.defaultValue) {
+            if (!std::isfinite(v) || std::abs(v) > 1e6f) {
+                error = "Custom closure '" + desc.name + "' input '" + input.name + "' default must be finite and within +/-1e6";
+                return false;
+            }
+        }
+    }
+    auto& state = customClosureRegistry();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.closures.contains(desc.name)) {
+        error = "Custom closure '" + desc.name + "' is already registered";
+        return false;
+    }
+    state.closures.emplace(desc.name, std::move(desc));
+    return true;
+}
+
+bool unregisterCustomSurfaceClosure(std::string_view name)
+{
+    if (name == "OrenNayar") { return false; }
+    auto& state = customClosureRegistry();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto it = state.closures.find(std::string(name));
+    if (it == state.closures.end()) { return false; }
+    state.closures.erase(it);
+    return true;
+}
+
+std::optional<CustomSurfaceClosureDesc> findCustomSurfaceClosure(std::string_view name)
+{
+    auto& state = customClosureRegistry();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto it = state.closures.find(std::string(name));
+    if (it == state.closures.end()) { return std::nullopt; }
+    return it->second;
+}
+
+std::vector<CustomSurfaceClosureDesc> listCustomSurfaceClosures()
+{
+    auto& state = customClosureRegistry();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    std::vector<CustomSurfaceClosureDesc> result;
+    result.reserve(state.closures.size());
+    for (const auto& [_, desc] : state.closures) { result.push_back(desc); }
+    return result;
+}
+
+MaterialValueIR MaterialValueIR::parse(std::string_view source,
+    const RealtimeBackendProfile& profile,
+    const std::map<std::string, uint32_t>* closureSourceNodeIds)
+{
+    if (source.size() > 16384) {
+        throw std::runtime_error("Value source exceeds 16 KiB limit (" +
+            std::to_string(source.size()) + " > 16384 bytes)");
+    }
     uint32_t nesting = 0; bool quoted = false, escaped = false;
     for (char c : source) {
         if (quoted) { if (escaped) { escaped = false; } else if (c == '\\') { escaped = true; } else if (c == '"') { quoted = false; } }
@@ -449,14 +660,17 @@ MaterialValueIR MaterialValueIR::parse(std::string_view source)
         else if (c == '{' || c == '[') { require(++nesting <= 64, "Value JSON nesting exceeds 64"); }
         else if (c == '}' || c == ']') { require(nesting != 0, "Unbalanced Value JSON"); --nesting; }
     }
-    return lower(Json::parse(source));
+    return lower(Json::parse(source), profile, closureSourceNodeIds);
 }
 
-MaterialValueIR MaterialValueIR::lower(const Json& root)
+MaterialValueIR MaterialValueIR::lower(const Json& root,
+    const RealtimeBackendProfile& profile,
+    const std::map<std::string, uint32_t>* closureSourceNodeIds)
 {
     require(root.is_object() && root.contains("version") && root["version"].is_number_integer() &&
         (root["version"] == 1 || root["version"] == 2 || root["version"] == 3), "Value program version must be 1, 2 or 3");
     MaterialValueIRBuilder builder;
+    builder.closureSourceNodeIds = closureSourceNodeIds;
     Json outputs = root;
     const bool closures = root["version"] == 3;
     if (root["version"] == 2 || closures) {
@@ -502,7 +716,7 @@ MaterialValueIR MaterialValueIR::lower(const Json& root)
                 canonicalNodes.push_back(cnode);
             }
             builder.ir.closure_ = MaterialClosureIR::create(canonicalNodes, static_cast<uint32_t>(canonicalNodes.size() - 1));
-            (void)lowerMaterialClosure(*builder.ir.closure_);
+            (void)lowerMaterialClosure(*builder.ir.closure_, profile);
         }
     } else { outputs.erase("version"); }
     require(closures || !outputs.empty(), "Value program has no outputs");

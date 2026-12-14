@@ -1,0 +1,55 @@
+{
+  "type": "Metallic.MaterialGraph",
+  "version": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "Parameter",
+      "position": [20, 40],
+      "inputs": {},
+      "slot": 0,
+      "name": "Diffuse albedo",
+      "paramType": "color",
+      "min": 0.0,
+      "max": 1.0,
+      "default": [0.72, 0.36, 0.24, 0.0]
+    },
+    {
+      "id": 2,
+      "kind": "Parameter",
+      "position": [20, 180],
+      "inputs": {},
+      "slot": 1,
+      "name": "Oren-Nayar roughness",
+      "paramType": "scalar",
+      "min": 0.0,
+      "max": 1.0,
+      "default": [0.85, 0.85, 0.85, 0.85]
+    },
+    {
+      "id": 3,
+      "kind": "CustomClosure",
+      "closure": "OrenNayar",
+      "position": [300, 90],
+      "inputs": {
+        "diffuseAlbedo": {"node": 1},
+        "roughness": {"node": 2},
+        "normalTS": [0.0, 0.0, 1.0, 0.0]
+      }
+    },
+    {
+      "id": 4,
+      "kind": "Output",
+      "position": [580, 90],
+      "alphaMode": "auto",
+      "thinFabricGrazing": 1.0,
+      "thinFabricDenier": 0.0,
+      "inputs": {
+        "surface": {"node": 3},
+        "emissive": 0.0,
+        "coverage": 1.0
+      }
+    }
+  ],
+  "output": 4
+}

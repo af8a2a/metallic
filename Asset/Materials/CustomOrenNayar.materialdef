@@ -1,0 +1,31 @@
+{
+    "type": "Metallic.MaterialDefinition",
+    "version": 1,
+    "definitionVersion": 1,
+    "implementation": "Slab.Surface",
+    "defaults": {
+        "valueParameters": {
+            "0": [0.72, 0.36, 0.24, 0],
+            "1": [0.85, 0.85, 0.85, 0.85]
+        },
+        "valueParameterMetadata": [
+            {"slot": 0, "name": "Diffuse albedo", "type": "color", "min": 0, "max": 1},
+            {"slot": 1, "name": "Oren-Nayar roughness", "type": "scalar", "min": 0, "max": 1}
+        ]
+    },
+    "surfaceProgram": {
+        "version": 3,
+        "nodes": {},
+        "outputs": {
+            "emissive": 0.0
+        },
+        "closure": {
+            "op": "customClosure",
+            "name": "OrenNayar",
+            "inputs": {
+                "diffuseAlbedo": {"op": "parameter", "index": 0},
+                "roughness": {"op": "parameter", "index": 1}
+            }
+        }
+    }
+}

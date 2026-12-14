@@ -20,6 +20,14 @@ void require(bool condition, const char* message)
 {
     if (!condition) { throw std::runtime_error(message); }
 }
+void require(bool condition, const std::string& message)
+{
+    if (!condition) { throw std::runtime_error(message); }
+}
+std::string materialDiagnosticPrefix(size_t index, const std::string& name)
+{
+    return "Material[" + std::to_string(index) + "] '" + (name.empty() ? std::string("<unnamed>") : name) + "': ";
+}
 
 std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueManifest& manifest)
 {
@@ -171,8 +179,10 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
                     value(nodeId, "F90") + ".rgb)), saturate(" + value(nodeId, "FuzzWeight") + ".x));\n";
                 code += "    " + slabTarget + ".opticalDepthFuzzRoughness = float4(clamp(" +
                     value(nodeId, "OpticalDepth") + ".rgb, 0.0, 1e6), saturate(" + value(nodeId, "FuzzRoughness") + ".x));\n";
+                const uint32_t customKernel = static_cast<uint32_t>(std::lround(nodes[nodeId].slab.fuzzColor[3]));
                 code += "    " + slabTarget + ".fuzzColor = float4(saturate(Metallic.WorkingColor::fromLinearRec709(" +
-                    value(nodeId, "FuzzColor") + ".rgb)), 0.0);\n";
+                    value(nodeId, "FuzzColor") + ".rgb)), " +
+                    (customKernel == kSlabCustomKernelNone ? "0.0" : std::to_string(customKernel) + ".0") + ");\n";
             }
             const std::string normalKey = "closure" + std::to_string(nodeId) + "NormalTS";
             if (const auto found = ir.outputs().find(normalKey); found != ir.outputs().end()) {
@@ -310,20 +320,32 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
         std::vector<std::string> coverageSources;
         std::map<std::string, MaterialCoverageSlice> coveragePrograms;
         std::map<std::string, MaterialValueIR> coverageIR;
-        for (const auto& material : materials) {
+        for (size_t materialIndex = 0; materialIndex < materials.size(); ++materialIndex) {
+            const auto& material = materials[materialIndex];
+            const std::string prefix = materialDiagnosticPrefix(materialIndex, material.name);
             require(std::all_of(material.valueParameters.begin(), material.valueParameters.end(),
-                [](float v) { return std::isfinite(v) && std::abs(v) <= 1e6f; }), "Value parameters must be finite and within +/-1e6");
+                [](float v) { return std::isfinite(v) && std::abs(v) <= 1e6f; }),
+                prefix + "Value parameters must be finite and within +/-1e6");
             if (material.valueProgram.empty()) { sources.emplace_back(); coverageSources.emplace_back(); continue; }
-            const auto ir = MaterialValueIR::parse(material.valueProgram);
+            MaterialValueIR ir;
+            try {
+                ir = MaterialValueIR::parse(material.valueProgram);
+            } catch (const std::exception& parseError) {
+                throw std::runtime_error(prefix + parseError.what());
+            }
             const auto coverage = ir.slice(true);
             const auto surface = ir.slice(false);
             std::string coverageSource;
             if (!coverage.outputs().empty()) {
                 require(material.alphaMode == "MASK" && !material.rtxcrHair,
-                    "Coverage programs require alphaMode MASK on a Surface material");
+                    prefix + "Coverage programs require alphaMode MASK on a Surface material");
                 coverageSource = coverage.canonical();
                 if (!coveragePrograms.contains(coverageSource)) {
-                    coveragePrograms.emplace(coverageSource, compileMaterialCoverageSlice(coverage));
+                    try {
+                        coveragePrograms.emplace(coverageSource, compileMaterialCoverageSlice(coverage));
+                    } catch (const std::exception& covError) {
+                        throw std::runtime_error(prefix + covError.what());
+                    }
                     coverageIR.emplace(coverageSource, coverage);
                 }
             }
@@ -333,13 +355,17 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
                 require((material.alphaMode == "OPAQUE" || material.alphaMode == "MASK" || material.alphaMode == "BLEND") &&
                     !material.rtxcrHair && !material.unlit &&
                     (material.transmissionFactor == 0.0f || (!surface.closure() && surface.outputs().contains("attenuationColor"))) && material.diffuseTransmissionFactor == 0.0f,
-                    "Surface Value programs require lit Surface materials; transmission requires explicit OpenPBR attenuationColor, and diffuse transmission is unsupported");
+                    prefix + "Surface Value programs require lit Surface materials; transmission requires explicit OpenPBR attenuationColor, and diffuse transmission is unsupported");
                 source = surface.canonical();
                 programs.emplace(source, 0);
                 surfaceIR.emplace(source, surface);
             }
-            require(programs.size() <= kMaxMaterialValuePrograms, "Scene exceeds 64 custom Value programs");
-            require(coveragePrograms.size() <= kMaxMaterialValuePrograms, "Scene exceeds 64 Coverage programs");
+            require(programs.size() <= kMaxMaterialValuePrograms,
+                prefix + "Scene exceeds 64 custom Value programs (" + std::to_string(programs.size()) + " > " +
+                std::to_string(kMaxMaterialValuePrograms) + ")");
+            require(coveragePrograms.size() <= kMaxMaterialValuePrograms,
+                prefix + "Scene exceeds 64 Coverage programs (" + std::to_string(coveragePrograms.size()) + " > " +
+                std::to_string(kMaxMaterialValuePrograms) + ")");
             sources.push_back(source);
         }
         const bool usesTextures = std::any_of(surfaceIR.begin(), surfaceIR.end(), [](const auto& item) { return item.second.usage().textureMask != 0; });

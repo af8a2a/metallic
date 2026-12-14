@@ -1,6 +1,6 @@
 # M4 scene closures
 
-`Slab.Surface` compiles v3 Value IR into a surface program used by path tracing (PT) and visibility buffer (VBuffer) shading. [CoatedSlab.material](../Asset/Materials/Examples/CoatedSlab.material) uses [SlabDielectricLayer.materialdef](../Asset/Materials/SlabDielectricLayer.materialdef). The example exposes substrate albedo, coat IOR, roughness, thickness and RGB absorption in slots 0 through 4.
+`Slab.Surface` compiles v3 Value IR into a surface program used by path tracing (PT) and visibility buffer (VBuffer) shading. [CoatedSlab.material](../Asset/Materials/Examples/CoatedSlab.material) uses [SlabDielectricLayer.materialdef](../Asset/Materials/SlabDielectricLayer.materialdef). The example exposes substrate albedo, coat IOR, roughness, thickness and RGB absorption in slots 0 through 4. For M5 authoring frontends, multi-material batch workflows, constrained custom closure registration (`OrenNayar`), and the explicit non-goal of arbitrary native Slang module loading, see [MaterialSystemM5MaterialGraph.md](MaterialSystemM5MaterialGraph.md).
 
 ## Execution boundaries
 

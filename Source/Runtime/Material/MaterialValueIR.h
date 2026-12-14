@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <span>
 #include <string>
@@ -62,15 +63,43 @@ struct MaterialValueUsage
     uint32_t features = 0;
 };
 
+struct CustomClosureInputDesc
+{
+    std::string name;
+    std::array<float, 4> defaultValue{0.0f, 0.0f, 0.0f, 0.0f};
+    bool isScalar = false;
+};
+
+struct CustomSurfaceClosureDesc
+{
+    std::string name;
+    uint32_t kernelId = kSlabCustomKernelNone;
+    std::vector<CustomClosureInputDesc> inputs;
+    std::function<nlohmann::json(const std::map<std::string, nlohmann::json>& inputs)> lowerToClosureIR;
+};
+
+// Constrained custom surface closure registry (process-wide, thread-safe).
+// Built-in example "OrenNayar" (kSlabCustomKernelOrenNayar) is pre-registered.
+// Arbitrary native Slang modules are not loaded; custom closures lower into audited
+// closure kernels and canonical v3 Closure IR shared by PT and VBuffer.
+bool registerCustomSurfaceClosure(CustomSurfaceClosureDesc desc, std::string& error);
+bool unregisterCustomSurfaceClosure(std::string_view name);
+std::optional<CustomSurfaceClosureDesc> findCustomSurfaceClosure(std::string_view name);
+std::vector<CustomSurfaceClosureDesc> listCustomSurfaceClosures();
+
 class MaterialValueIR final
 {
 public:
     // v1 nested expressions and v2 {nodes:{name:expression}, outputs:{...}}.
     // v2 references use {"ref":"name"}; unreachable definitions are removed.
-    // v3 adds a Slab/Mix/Layer closure with Value expressions as its inputs.
+    // v3 adds a Slab/Mix/Layer/CustomClosure closure with Value expressions as its inputs.
     // Throws diagnostic exceptions. No partially validated IR is returned.
-    static MaterialValueIR parse(std::string_view source);
-    static MaterialValueIR lower(const nlohmann::json& root);
+    static MaterialValueIR parse(std::string_view source,
+        const RealtimeBackendProfile& profile = {},
+        const std::map<std::string, uint32_t>* closureSourceNodeIds = nullptr);
+    static MaterialValueIR lower(const nlohmann::json& root,
+        const RealtimeBackendProfile& profile = {},
+        const std::map<std::string, uint32_t>* closureSourceNodeIds = nullptr);
     MaterialValueIR slice(bool coverage) const;
     std::span<const MaterialValueNode> nodes() const { return nodes_; }
     const std::map<std::string, uint32_t>& outputs() const { return outputs_; }
@@ -80,6 +109,7 @@ public:
     // v3 binds closure leaf inputs to named Value outputs. Topology is validated
     // by the same Closure IR/backend profile as the resolved Slab prototype.
     const std::optional<MaterialClosureIR>& closure() const { return closure_; }
+    const std::vector<std::string>& customClosures() const { return customClosures_; }
 private:
     friend struct MaterialValueIRBuilder;
     void finalize();
@@ -89,6 +119,7 @@ private:
     std::string canonical_;
     uint64_t hash_ = 0;
     std::optional<MaterialClosureIR> closure_;
+    std::vector<std::string> customClosures_;
 };
 
 } // namespace metallic::render

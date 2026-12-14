@@ -18,6 +18,33 @@ const material::MaterialGraphNodeDesc& descriptor(const Json& node)
     const auto& kinds = material::materialGraphNodes();
     return *std::find_if(kinds.begin(), kinds.end(), [&](const auto& d) { return d.kind == node["kind"].get<std::string>(); });
 }
+std::vector<std::string> nodeInputNames(const Json& node)
+{
+    if (node.value("kind", std::string{}) == "CustomClosure") {
+        if (const auto registered = render::findCustomSurfaceClosure(node.value("closure", std::string("OrenNayar")))) {
+            std::vector<std::string> names;
+            names.reserve(registered->inputs.size());
+            for (const auto& input : registered->inputs) { names.push_back(input.name); }
+            return names;
+        }
+    }
+    return descriptor(node).inputs;
+}
+Json defaultInputValue(const Json& node, const std::string& inputName)
+{
+    if (node.value("kind", std::string{}) == "CustomClosure") {
+        if (const auto registered = render::findCustomSurfaceClosure(node.value("closure", std::string("OrenNayar")))) {
+            for (const auto& input : registered->inputs) {
+                if (input.name == inputName) {
+                    return input.isScalar
+                        ? Json(input.defaultValue[0])
+                        : Json::array({input.defaultValue[0], input.defaultValue[1], input.defaultValue[2], input.defaultValue[3]});
+                }
+            }
+        }
+    }
+    return material::makeMaterialGraphNode(node["kind"].get<std::string>(), node["id"].get<uint32_t>())["inputs"][inputName];
+}
 bool editValue(const char* label, Json& value)
 {
     if (!value.is_number() && !value.is_array()) { ImGui::TextDisabled("%s: input expression", label); return false; }
@@ -54,66 +81,85 @@ void writeFile(const std::filesystem::path& path, const std::string& contents)
 
 bool EditorApplication::applyMaterialGraph(int32_t materialIndex, const material::CompiledMaterialFrontend& compiled)
 {
-    if (materialIndex < 0 || static_cast<size_t>(materialIndex) >= scene_.materials().size()) { return false; }
+    return applyMaterialGraphBatch(std::span<const int32_t>(&materialIndex, 1), compiled);
+}
+
+bool EditorApplication::applyMaterialGraphBatch(std::span<const int32_t> materialIndices,
+    const material::CompiledMaterialFrontend& compiled)
+{
+    if (materialIndices.empty()) { return false; }
     finishActiveInspectorPropertyTransaction();
-    const auto before = scene_.materials()[materialIndex];
-    auto after = before;
-    after.valueProgram = compiled.definition.surfaceProgram;
-    after.materialGraphSource = compiled.definition.materialGraphSource;
-    for (const auto& feature : compiled.definition.schema.features) {
-        if (feature.name == "alphaMode") {
-            after.alphaMode = feature.defaultValue == "blend" ? "BLEND"
-                : (feature.defaultValue == "mask" ? "MASK" : "OPAQUE");
+    std::vector<int32_t> uniqueIndices;
+    uniqueIndices.reserve(materialIndices.size());
+    for (int32_t idx : materialIndices) {
+        if (idx < 0 || static_cast<size_t>(idx) >= scene_.materials().size()) {
+            sceneStatus_ = "Material Graph: Material[" + std::to_string(idx) + "] is out of range.";
+            return false;
+        }
+        if (std::find(uniqueIndices.begin(), uniqueIndices.end(), idx) == uniqueIndices.end()) {
+            uniqueIndices.push_back(idx);
         }
     }
-    for (const auto& param : compiled.definition.schema.parameters) {
-        if (param.name == "thinFabricGrazing" && param.defaultValue.is_number()) {
-            after.thinFabricGrazing = param.defaultValue.get<float>();
-        } else if (param.name == "thinFabricDenier" && param.defaultValue.is_number()) {
-            after.thinFabricDenier = param.defaultValue.get<float>();
+    std::vector<scene::RenderMaterial> candidates(scene_.materials().begin(), scene_.materials().end());
+    std::vector<MaterialEditValue> beforeEntries;
+    std::vector<MaterialEditValue> afterEntries;
+    beforeEntries.reserve(uniqueIndices.size());
+    afterEntries.reserve(uniqueIndices.size());
+    for (int32_t idx : uniqueIndices) {
+        const auto& before = scene_.materials()[idx];
+        scene::RenderMaterial after;
+        std::string buildError;
+        if (!material::buildAppliedMaterialProperties(before, compiled, after, buildError)) {
+            sceneStatus_ = "Material Graph rejected Material[" + std::to_string(idx) + "] '" + before.name + "': " + buildError;
+            return false;
         }
-    }
-    after.valueParameters.fill(0);
-    for (const auto& [slot,value] : compiled.definition.valueParameters.items()) {
-        const auto offset = std::stoul(slot) * 4;
-        for (size_t i = 0; i < 4; ++i) { after.valueParameters.at(offset+i) = value[i].get<float>(); }
-    }
-    after.valueParameterMetadata.clear();
-    for (const auto& entry : compiled.definition.valueParameterMetadata) {
-        after.valueParameterMetadata.push_back(scene::RenderMaterialValueParameterDesc{
-            .slot = static_cast<uint32_t>(entry.at("slot").get<int64_t>()),
-            .name = entry.value("name", std::string{}),
-            .type = entry.value("type", std::string("vector")),
-            .minimum = entry.value("min", 0.0f),
-            .maximum = entry.value("max", 1.0f),
-        });
+        candidates[idx] = after;
+        beforeEntries.push_back(MaterialEditValue{idx, before});
+        afterEntries.push_back(MaterialEditValue{idx, std::move(after)});
     }
     std::string diagnostics;
-    std::vector<scene::RenderMaterial> candidates(scene_.materials().begin(),scene_.materials().end());
-    candidates[materialIndex]=after;
-    if (!render::MaterialValueProgramSet::create(candidates,diagnostics)) {
+    if (!render::MaterialValueProgramSet::create(candidates, diagnostics)) {
         sceneStatus_ = "Material Graph: " + diagnostics;
         return false;
     }
-    if (!applySceneEditValue(scene::kNullSceneEntity,MaterialEditValue{materialIndex,after})) {
-        sceneStatus_ = "Material Graph rejected: use a lit opaque/MASK/BLEND material without incompatible transmission. " + scene_.documentWarning();
+    if (uniqueIndices.size() == 1) {
+        if (!applySceneEditValue(scene::kNullSceneEntity, afterEntries.front())) {
+            sceneStatus_ = "Material Graph rejected: use a lit opaque/MASK/BLEND material without incompatible transmission. " + scene_.documentWarning();
+            return false;
+        }
+        pushSceneEditCommand(scene::kNullSceneEntity, scene_.sceneGraph().lifetimeRevision(),
+            beforeEntries.front(), afterEntries.front());
+        sceneStatus_ = "Applied Material Graph to " + beforeEntries.front().properties.name + ". Ctrl+Z to undo; Ctrl+S to save scene.";
+        return true;
+    }
+    if (!applySceneEditValue(scene::kNullSceneEntity, MaterialBatchEditValue{afterEntries})) {
+        sceneStatus_ = "Material Graph batch apply rejected; zero materials changed. " + scene_.documentWarning();
         return false;
     }
-    pushSceneEditCommand(scene::kNullSceneEntity,scene_.sceneGraph().lifetimeRevision(),
-        MaterialEditValue{materialIndex,before},MaterialEditValue{materialIndex,after});
-    sceneStatus_ = "Applied Material Graph to " + before.name + ". Ctrl+Z to undo; Ctrl+S to save scene.";
+    pushSceneEditCommand(scene::kNullSceneEntity, scene_.sceneGraph().lifetimeRevision(),
+        MaterialBatchEditValue{beforeEntries}, MaterialBatchEditValue{afterEntries});
+    sceneStatus_ = "Applied Material Graph to " + std::to_string(uniqueIndices.size()) +
+        " materials. Ctrl+Z to undo all atomically; Ctrl+S to save scene.";
     return true;
 }
 
 void EditorApplication::drawMaterialGraphEditor()
 {
     const auto selected = selectedMaterialIndices();
-    const char* name = selected.size() == 1 ? scene_.materials()[selected.front()].name.c_str() : nullptr;
-    const std::string_view targetGraphSource = selected.size() == 1
-        ? std::string_view(scene_.materials()[selected.front()].materialGraphSource)
-        : std::string_view{};
-    if (materialGraphEditor_.draw(name, targetGraphSource)) {
-        applyMaterialGraph(selected.front(),materialGraphEditor_.compiled());
+    std::string targetLabel;
+    const char* name = nullptr;
+    std::string_view targetGraphSource{};
+    if (selected.size() == 1) {
+        targetLabel = scene_.materials()[selected.front()].name;
+        name = targetLabel.c_str();
+        targetGraphSource = scene_.materials()[selected.front()].materialGraphSource;
+    } else if (selected.size() > 1) {
+        targetLabel = std::to_string(selected.size()) + " materials (" +
+            scene_.materials()[selected.front()].name + ", ...)";
+        name = targetLabel.c_str();
+    }
+    if (materialGraphEditor_.draw(name, targetGraphSource, selected.size())) {
+        applyMaterialGraphBatch(selected, materialGraphEditor_.compiled());
         materialGraphEditor_.setStatus(sceneStatus_);
     }
 }
@@ -148,8 +194,17 @@ bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view 
         auto graph = inputGraph;
         // Allow incomplete links during authoring, but validate the editor's structural data.
         if (!graph.is_object() || graph.at("type") != "Metallic.MaterialGraph" || graph.at("version") != 1 ||
-            !graph.at("nodes").is_array() || graph["nodes"].size() > 128 || !graph.at("output").is_number_integer()) {
+            !graph.at("nodes").is_array() || !graph.at("output").is_number_integer()) {
             throw std::runtime_error("Invalid graph document");
+        }
+        if (graph["nodes"].size() > 128) {
+            const auto& overflow = graph["nodes"][128];
+            std::string detail = "index 128";
+            if (overflow.is_object() && overflow.contains("id") && overflow["id"].is_number_integer()) {
+                detail += " (node #" + std::to_string(overflow["id"].get<int64_t>()) + ")";
+            }
+            throw std::runtime_error("MaterialGraph allows at most 128 nodes (got " +
+                std::to_string(graph["nodes"].size()) + "; first overflow at " + detail + ")");
         }
         const auto validateValue = [](const Json& value) {
             const auto number = [](const Json& v) { return v.is_number() && std::isfinite(v.get<float>()) && std::abs(v.get<float>()) <= 1e6f; };
@@ -182,28 +237,46 @@ bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view 
                     throw std::runtime_error("Invalid node property " + key);
                 }
             }
-            for (const auto& input : descriptor(prototype).inputs) {
-                if (!node["inputs"].contains(input)) {
-                    if (node["kind"] == "Slab") {
-                        if (input == "diffuseAlbedo" && node["inputs"].contains("reflectance")) {
-                            node["inputs"]["diffuseAlbedo"] = node["inputs"]["reflectance"];
-                            node["inputs"].erase("reflectance");
-                            node["inputs"]["f0"] = Json::array({0., 0., 0., 0.});
-                            node["inputs"]["f90"] = Json::array({0., 0., 0., 0.});
-                            node["inputs"]["roughness"] = 1.0;
-                        } else {
-                            node["inputs"][input] = prototype["inputs"][input];
-                        }
-                    } else if (node["kind"] == "OpenPBR") {
-                        node["inputs"][input] = prototype["inputs"][input];
-                    } else {
-                        throw std::runtime_error("Missing input " + input);
+            if (node["kind"] == "CustomClosure") {
+                const auto closureName = node.value("closure", std::string{});
+                const auto registered = render::findCustomSurfaceClosure(closureName);
+                if (!registered) { throw std::runtime_error("Unknown custom closure '" + closureName + "'"); }
+                for (const auto& inputDesc : registered->inputs) {
+                    if (!node["inputs"].contains(inputDesc.name)) {
+                        node["inputs"][inputDesc.name] = inputDesc.isScalar
+                            ? Json(inputDesc.defaultValue[0])
+                            : Json::array({inputDesc.defaultValue[0], inputDesc.defaultValue[1], inputDesc.defaultValue[2], inputDesc.defaultValue[3]});
+                    }
+                    const auto& value = node["inputs"][inputDesc.name];
+                    if (!value.is_object()) { validateValue(value); }
+                    else if (value.contains("node") && (!value["node"].is_number_integer() || value["node"] < 1 || value["node"] > 100000)) {
+                        throw std::runtime_error("Invalid link ID");
                     }
                 }
-                const auto& value=node["inputs"][input];
-                if (!value.is_object()) { validateValue(value); }
-                else if (value.contains("node") && (!value["node"].is_number_integer() || value["node"] < 1 || value["node"] > 100000)) {
-                    throw std::runtime_error("Invalid link ID");
+            } else {
+                for (const auto& input : descriptor(prototype).inputs) {
+                    if (!node["inputs"].contains(input)) {
+                        if (node["kind"] == "Slab") {
+                            if (input == "diffuseAlbedo" && node["inputs"].contains("reflectance")) {
+                                node["inputs"]["diffuseAlbedo"] = node["inputs"]["reflectance"];
+                                node["inputs"].erase("reflectance");
+                                node["inputs"]["f0"] = Json::array({0., 0., 0., 0.});
+                                node["inputs"]["f90"] = Json::array({0., 0., 0., 0.});
+                                node["inputs"]["roughness"] = 1.0;
+                            } else {
+                                node["inputs"][input] = prototype["inputs"][input];
+                            }
+                        } else if (node["kind"] == "OpenPBR") {
+                            node["inputs"][input] = prototype["inputs"][input];
+                        } else {
+                            throw std::runtime_error("Missing input " + input);
+                        }
+                    }
+                    const auto& value=node["inputs"][input];
+                    if (!value.is_object()) { validateValue(value); }
+                    else if (value.contains("node") && (!value["node"].is_number_integer() || value["node"] < 1 || value["node"] > 100000)) {
+                        throw std::runtime_error("Invalid link ID");
+                    }
                 }
             }
             if (node["kind"] == "Parameter" && (!node["slot"].is_number_integer() || node["slot"] < 0 || node["slot"] >= static_cast<int>(scene::kMaterialValueParameterSlots))) { throw std::runtime_error("Invalid parameter slot"); }
@@ -354,12 +427,31 @@ void EditorMaterialGraph::properties()
             "distance","append","lerp","clamp","smoothstep","select","vec3",
             "sin","cos","sqrt","exp","floor","oneMinus","fract","abs","saturate","normalize","length"});
     }
-    for (const auto& input : descriptor(n).inputs) {
+    if (kind == "CustomClosure") {
+        const auto registeredList = render::listCustomSurfaceClosures();
+        const std::string currentClosure = n.value("closure", std::string("OrenNayar"));
+        if (ImGui::BeginCombo("Closure", currentClosure.c_str())) {
+            for (const auto& desc : registeredList) {
+                if (ImGui::Selectable(desc.name.c_str(), currentClosure == desc.name)) {
+                    n["closure"] = desc.name;
+                    Json nextInputs = Json::object();
+                    for (const auto& inputDesc : desc.inputs) {
+                        nextInputs[inputDesc.name] = inputDesc.isScalar
+                            ? Json(inputDesc.defaultValue[0])
+                            : Json::array({inputDesc.defaultValue[0], inputDesc.defaultValue[1], inputDesc.defaultValue[2], inputDesc.defaultValue[3]});
+                    }
+                    n["inputs"] = std::move(nextInputs);
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
+    for (const auto& input : nodeInputNames(n)) {
         ImGui::PushID(input.c_str());
         auto& value = n["inputs"][input];
         if (value.is_object()) {
             ImGui::TextWrapped("%s: %s", input.c_str(), value.dump().c_str());
-            if (ImGui::SmallButton("Disconnect / reset")) { value = material::makeMaterialGraphNode(kind,selected_)["inputs"][input]; }
+            if (ImGui::SmallButton("Disconnect / reset")) { value = defaultInputValue(n, input); }
         } else { editValue(input.c_str(), value); }
         ImGui::PopID();
     }
@@ -367,7 +459,7 @@ void EditorMaterialGraph::properties()
         graph_["nodes"].erase(node);
         for (auto& other : graph_["nodes"]) {
             for (auto& [input,value] : other["inputs"].items()) {
-                if (value.is_object() && value.value("node",0) == selected_) { value = material::makeMaterialGraphNode(other["kind"].get<std::string>(),other["id"])["inputs"][input]; }
+                if (value.is_object() && value.value("node",0) == selected_) { value = defaultInputValue(other, input); }
             }
         }
         selected_ = 0;
@@ -408,16 +500,19 @@ void EditorMaterialGraph::canvas()
             ImGui::Text("Texture (%s) #%d", node.value("texture", std::string("?")).c_str(), id);
         } else if (desc.kind == "Swizzle") {
             ImGui::Text("Swizzle (.%s) #%d", node.value("components", std::string("xxxx")).c_str(), id);
+        } else if (desc.kind == "CustomClosure") {
+            ImGui::Text("CustomClosure (%s) #%d", node.value("closure", std::string("OrenNayar")).c_str(), id);
         } else {
             ImGui::Text("%s #%d%s", desc.kind.c_str(), id, graph_["output"] == id ? " [root]" : "");
         }
         ImNodes::EndNodeTitleBar();
-        for (size_t i = 0; i < desc.inputs.size(); ++i) {
-            const bool surfPin = isSurfaceInput(desc.kind, desc.inputs[i]);
+        const auto inputs = nodeInputNames(node);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const bool surfPin = isSurfaceInput(desc.kind, inputs[i]);
             ImNodes::PushColorStyle(ImNodesCol_Pin, surfPin ? surfacePinColor : valuePinColor);
             ImNodes::PushColorStyle(ImNodesCol_PinHovered, surfPin ? surfacePinHover : valuePinHover);
             ImNodes::BeginInputAttribute(id * kPinStride + static_cast<int>(i) + 1);
-            ImGui::TextUnformatted(desc.inputs[i].c_str()); ImNodes::EndInputAttribute();
+            ImGui::TextUnformatted(inputs[i].c_str()); ImNodes::EndInputAttribute();
             ImNodes::PopColorStyle();
             ImNodes::PopColorStyle();
         }
@@ -431,9 +526,9 @@ void EditorMaterialGraph::canvas()
         ImNodes::EndNode();
     }
     for (const auto& node : graph_["nodes"]) {
-        const auto& desc = descriptor(node);
-        for (size_t i = 0; i < desc.inputs.size(); ++i) {
-            const auto& value = node["inputs"][desc.inputs[i]];
+        const auto inputs = nodeInputNames(node);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const auto& value = node["inputs"][inputs[i]];
             if (value.is_object() && value.contains("node") && value["node"].is_number_integer()) {
                 const int source = value["node"];
                 const bool exists = std::any_of(graph_["nodes"].begin(),graph_["nodes"].end(),[&](const auto& n) { return n["id"] == source && n["kind"] != "Output"; });
@@ -471,7 +566,7 @@ void EditorMaterialGraph::canvas()
     if (ImNodes::IsLinkCreated(&start, &end)) {
         if (start % kPinStride != 0) { std::swap(start,end); }
         for (auto& node : graph_["nodes"]) {
-            const auto& inputs = descriptor(node).inputs;
+            const auto inputs = nodeInputNames(node);
             if (node["id"] == end / kPinStride && end % kPinStride > 0 && size_t(end % kPinStride) <= inputs.size() && start % kPinStride == 0) {
                 node["inputs"][inputs[end % kPinStride - 1]] = {{"node",start / kPinStride}};
             }
@@ -487,7 +582,7 @@ void EditorMaterialGraph::canvas()
     ImNodes::SetCurrentContext(previous);
 }
 
-bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGraphSource)
+bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGraphSource, size_t targetCount)
 {
     if (!open) { return false; }
     ImGui::SetNextWindowSize({1120,700}, ImGuiCond_FirstUseEver);
@@ -515,9 +610,12 @@ bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGr
     if (ImGui::Button("Export assets")) { auto path=std::filesystem::path(path_.data()); path.replace_extension(".materialdef"); exportAssets(path); }
     ImGui::SameLine(); if (ImGui::Button("Compile")) { compile(); }
     ImGui::SameLine(); ImGui::BeginDisabled(targetName == nullptr);
-    if (ImGui::Button("Apply to selected material") && compile()) { apply = true; }
+    const char* applyLabel = targetCount > 1
+        ? "Apply to selected materials###Apply to selected material"
+        : "Apply to selected material";
+    if (ImGui::Button(applyLabel) && compile()) { apply = true; }
     ImGui::EndDisabled();
-    ImGui::Text("Target: %s%s", targetName ? targetName : "select one material in the Scene Browser", dirty_ ? " | graph modified" : "");
+    ImGui::Text("Target: %s%s", targetName ? targetName : "select one or more materials in the Scene Browser", dirty_ ? " | graph modified" : "");
     ImGui::Checkbox("Slang SDK expression profile", &textMode_);
     if (textMode_) {
         ImGui::TextWrapped("Read-only subset: let, float4, Material and SDK functions. No arbitrary Slang modules. Parameter defaults come from graph Parameter nodes.");

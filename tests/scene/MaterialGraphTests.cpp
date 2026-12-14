@@ -1,6 +1,8 @@
 #include "Runtime/Material/MaterialGraph.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <array>
 #include <fstream>
 
 namespace metallic::tests {
@@ -809,6 +811,635 @@ TEST(MaterialGraph, ThinFabricBlendOutputCompilesWithoutChangingCodeIdentity)
     auto badDenier = blendGraph;
     badDenier["nodes"][2]["thinFabricDenier"] = 200.0;
     EXPECT_FALSE(compileMaterialGraph(badDenier, veilCompiled, error));
+}
+
+namespace {
+std::filesystem::path writeMultiMaterialTestGltf(const std::filesystem::path& dir,
+    const std::string& stem, const std::vector<std::string>& materialNames)
+{
+    std::filesystem::create_directories(dir);
+    const auto binName = stem + ".bin";
+    const auto binPath = dir / binName;
+    const auto gltfPath = dir / (stem + ".gltf");
+    const std::array<float, 9> positions{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    const std::array<float, 9> normals{0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+    const std::array<uint16_t, 3> indices{0, 1, 2};
+    {
+        std::ofstream bin(binPath, std::ios::binary | std::ios::trunc);
+        bin.write(reinterpret_cast<const char*>(positions.data()), sizeof(positions));
+        bin.write(reinterpret_cast<const char*>(normals.data()), sizeof(normals));
+        bin.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+    }
+    Json materials = Json::array();
+    Json primitives = Json::array();
+    for (size_t i = 0; i < materialNames.size(); ++i) {
+        const double shade = 0.2 + 0.6 * double(i) / double(std::max<size_t>(materialNames.size(), 1));
+        materials.push_back({
+            {"name", materialNames[i]},
+            {"pbrMetallicRoughness", {
+                {"baseColorFactor", {shade, 0.4, 1.0 - shade * 0.5, 1.0}},
+                {"metallicFactor", 0.0},
+                {"roughnessFactor", 0.3 + 0.1 * double(i % 5)},
+            }},
+        });
+        primitives.push_back({
+            {"attributes", {{"POSITION", 0}, {"NORMAL", 1}}},
+            {"indices", 2},
+            {"material", i},
+        });
+    }
+    Json gltf{
+        {"asset", {{"version", "2.0"}}},
+        {"scene", 0},
+        {"scenes", {{{"nodes", {0}}}}},
+        {"nodes", {{{"mesh", 0}, {"name", "MultiMaterialModel"}}}},
+        {"materials", std::move(materials)},
+        {"meshes", {{{"primitives", std::move(primitives)}}}},
+        {"buffers", {{{"uri", binName}, {"byteLength", 78}}}},
+        {"bufferViews", {
+            {{"buffer", 0}, {"byteOffset", 0}, {"byteLength", 36}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", 36}, {"byteLength", 36}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", 72}, {"byteLength", 6}, {"target", 34963}}}},
+        {"accessors", {
+            {{"bufferView", 0}, {"componentType", 5126}, {"count", 3}, {"type", "VEC3"},
+             {"min", {0.0, 0.0, 0.0}}, {"max", {1.0, 1.0, 0.0}}},
+            {{"bufferView", 1}, {"componentType", 5126}, {"count", 3}, {"type", "VEC3"}},
+            {{"bufferView", 2}, {"componentType", 5123}, {"count", 3}, {"type", "SCALAR"}}}},
+    };
+    std::ofstream(gltfPath, std::ios::binary | std::ios::trunc) << gltf.dump(2);
+    std::filesystem::remove(dir / (stem + ".metallic_scene.json"));
+    return gltfPath;
+}
+
+struct ScopedTempDirectory
+{
+    std::filesystem::path path;
+    explicit ScopedTempDirectory(const std::string& tag)
+        : path(std::filesystem::temp_directory_path() / ("metallic_m5_" + tag))
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path);
+    }
+    ~ScopedTempDirectory()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+} // namespace
+
+TEST(MaterialGraph, MultiMaterialApplyAndAtomicUndo)
+{
+    ScopedTempDirectory tmp("multi_apply_undo");
+    const auto gltfPath = writeMultiMaterialTestGltf(tmp.path, "MultiMat",
+        {"MatAlpha", "MatBeta", "MatGamma", "MatDelta"});
+    scene::SceneDocument doc;
+    ASSERT_TRUE(doc.load(gltfPath)) << doc.lastLoadResult().error;
+    ASSERT_EQ(doc.materials().size(), 4u);
+
+    const std::vector<scene::RenderMaterial> originals(doc.materials().begin(), doc.materials().end());
+
+    // Compile a CustomClosure (OrenNayar) graph with 2 named parameters and apply to all 4 materials at once.
+    Json graph{
+        {"type", "Metallic.MaterialGraph"},
+        {"version", 1},
+        {"nodes", Json::array({
+            makeMaterialGraphNode("Parameter", 1),
+            makeMaterialGraphNode("Parameter", 2),
+            makeMaterialGraphNode("CustomClosure", 3),
+            makeMaterialGraphNode("Output", 4),
+        })},
+        {"output", 4},
+    };
+    graph["nodes"][0]["slot"] = 0;
+    graph["nodes"][0]["name"] = "Clay Albedo";
+    graph["nodes"][0]["paramType"] = "color";
+    graph["nodes"][0]["default"] = Json::array({0.72, 0.36, 0.24, 0.0});
+    graph["nodes"][1]["slot"] = 1;
+    graph["nodes"][1]["name"] = "Clay Roughness";
+    graph["nodes"][1]["paramType"] = "scalar";
+    graph["nodes"][1]["default"] = Json::array({0.85, 0.85, 0.85, 0.85});
+    graph["nodes"][2]["closure"] = "OrenNayar";
+    graph["nodes"][2]["inputs"]["diffuseAlbedo"] = {{"node", 1}};
+    graph["nodes"][2]["inputs"]["roughness"] = {{"node", 2}};
+    graph["nodes"][3]["inputs"]["surface"] = {{"node", 3}};
+
+    CompiledMaterialFrontend compiled;
+    std::string error;
+    ASSERT_TRUE(compileMaterialGraph(graph, compiled, error)) << error;
+
+    const std::array<int32_t, 4> allTargets{0, 1, 2, 3};
+    MaterialBatchApplyTransaction tx;
+    ASSERT_TRUE(applyCompiledMaterialToScene(doc, allTargets, compiled, tx, error)) << error;
+    ASSERT_EQ(tx.before.size(), 4u);
+    ASSERT_EQ(tx.after.size(), 4u);
+    for (int32_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(doc.materials()[i].valueProgram, compiled.definition.surfaceProgram);
+        EXPECT_FALSE(doc.materials()[i].materialGraphSource.empty());
+        EXPECT_FLOAT_EQ(doc.materials()[i].valueParameters[0], 0.72f);
+        EXPECT_FLOAT_EQ(doc.materials()[i].valueParameters[4], 0.85f);
+        EXPECT_EQ(doc.materials()[i].valueParameterMetadata.size(), 2u);
+        EXPECT_FALSE(scene::materialPropertiesEqual(doc.materials()[i], originals[i]));
+    }
+
+    // Persisted scene retains all N applied materials.
+    ASSERT_TRUE(doc.save(error)) << error;
+    scene::SceneDocument reloaded;
+    ASSERT_TRUE(reloaded.load(doc.documentPath())) << reloaded.lastLoadResult().error;
+    ASSERT_EQ(reloaded.materials().size(), 4u);
+    for (int32_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(reloaded.materials()[i].valueProgram, compiled.definition.surfaceProgram);
+        EXPECT_EQ(reloaded.materials()[i].valueParameters, doc.materials()[i].valueParameters);
+    }
+
+    // Single atomic undo rolls back all 4 materials identically.
+    ASSERT_TRUE(undoMaterialBatchApply(doc, tx, error)) << error;
+    for (int32_t i = 0; i < 4; ++i) {
+        EXPECT_TRUE(scene::materialPropertiesEqual(doc.materials()[i], originals[i])) << "Material " << i;
+    }
+
+    // Single atomic redo re-applies all 4 materials identically.
+    ASSERT_TRUE(redoMaterialBatchApply(doc, tx, error)) << error;
+    for (int32_t i = 0; i < 4; ++i) {
+        EXPECT_TRUE(scene::materialPropertiesEqual(doc.materials()[i], tx.after[i].properties)) << "Material " << i;
+    }
+    ASSERT_TRUE(undoMaterialBatchApply(doc, tx, error)) << error;
+
+    // Atomicity on failure: out-of-range index leaves all materials untouched.
+    const std::array<int32_t, 3> badIndexTargets{0, 1, 99};
+    MaterialBatchApplyTransaction failedTx;
+    EXPECT_FALSE(applyCompiledMaterialToScene(doc, badIndexTargets, compiled, failedTx, error));
+    EXPECT_NE(error.find("Material[99]"), std::string::npos) << error;
+    for (int32_t i = 0; i < 4; ++i) {
+        EXPECT_TRUE(scene::materialPropertiesEqual(doc.materials()[i], originals[i]));
+    }
+
+    // Atomicity on failure: one incompatible material (unlit) rejects the entire batch and pinpoints it.
+    auto unlitMat = doc.materials()[2];
+    unlitMat.unlit = true;
+    ASSERT_TRUE(doc.setMaterialProperties(2, unlitMat));
+    EXPECT_FALSE(applyCompiledMaterialToScene(doc, allTargets, compiled, failedTx, error));
+    EXPECT_NE(error.find("Material[2]"), std::string::npos) << error;
+    EXPECT_NE(error.find("MatGamma"), std::string::npos) << error;
+    EXPECT_TRUE(scene::materialPropertiesEqual(doc.materials()[0], originals[0]));
+    EXPECT_TRUE(scene::materialPropertiesEqual(doc.materials()[1], originals[1]));
+    EXPECT_TRUE(scene::materialPropertiesEqual(doc.materials()[3], originals[3]));
+}
+
+TEST(MaterialGraph, SceneBatchCompileExportsAllMaterialsAndPinpointsFailure)
+{
+    ScopedTempDirectory tmp("scene_batch_compile");
+    const auto gltfPath = writeMultiMaterialTestGltf(tmp.path, "BatchScene",
+        {"ClayWall", "BrushedBrass", "PlainMat"});
+    scene::SceneDocument doc;
+    ASSERT_TRUE(doc.load(gltfPath)) << doc.lastLoadResult().error;
+
+    // Apply two distinct graphs to materials 0 and 1, leave material 2 as default OpenPBR.
+    CompiledMaterialFrontend clayCompiled, brassCompiled;
+    std::string error;
+    auto clayGraph = defaultMaterialGraph(true);
+    clayGraph["nodes"][1] = makeMaterialGraphNode("CustomClosure", 2);
+    clayGraph["nodes"][1]["closure"] = "OrenNayar";
+    clayGraph["nodes"][1]["inputs"]["diffuseAlbedo"] = {{"node", 1}};
+    clayGraph["nodes"][1]["inputs"]["roughness"] = 0.85;
+    ASSERT_TRUE(compileMaterialGraph(clayGraph, clayCompiled, error)) << error;
+
+    auto brassGraph = defaultMaterialGraph(false);
+    brassGraph["nodes"][0]["default"] = Json::array({0.88, 0.72, 0.35, 1.0});
+    brassGraph["nodes"][1]["inputs"]["metallic"] = 1.0;
+    brassGraph["nodes"][1]["inputs"]["roughness"] = 0.25;
+    ASSERT_TRUE(compileMaterialGraph(brassGraph, brassCompiled, error)) << error;
+
+    MaterialBatchApplyTransaction tx0, tx1;
+    const int32_t idx0 = 0, idx1 = 1;
+    ASSERT_TRUE(applyCompiledMaterialToScene(doc, {&idx0, 1}, clayCompiled, tx0, error)) << error;
+    ASSERT_TRUE(applyCompiledMaterialToScene(doc, {&idx1, 1}, brassCompiled, tx1, error)) << error;
+    ASSERT_TRUE(doc.save(error)) << error;
+
+    // Batch compile the multi-material .metallic_scene.json.
+    const auto outDir = tmp.path / "scene_export";
+    SceneMaterialBatchCompileResult batchResult;
+    ASSERT_TRUE(compileSceneMaterialsBatch(doc.documentPath(), outDir, batchResult, error)) << error;
+    ASSERT_EQ(batchResult.materials.size(), 3u);
+    EXPECT_TRUE(std::filesystem::exists(batchResult.manifestPath));
+    EXPECT_EQ(batchResult.materials[0].materialName, "ClayWall");
+    EXPECT_EQ(batchResult.materials[1].materialName, "BrushedBrass");
+    EXPECT_EQ(batchResult.materials[2].materialName, "PlainMat");
+    EXPECT_EQ(batchResult.materials[0].signature, clayCompiled.signature);
+    EXPECT_EQ(batchResult.materials[1].signature, brassCompiled.signature);
+    for (const auto& entry : batchResult.materials) {
+        EXPECT_TRUE(std::filesystem::exists(entry.definitionPath));
+        EXPECT_TRUE(std::filesystem::exists(entry.instancePath));
+        EXPECT_TRUE(std::filesystem::exists(entry.reflectionPath));
+        std::ifstream defFile(entry.definitionPath);
+        std::string defText{std::istreambuf_iterator<char>(defFile), std::istreambuf_iterator<char>()};
+        MaterialDefinition parsedDef;
+        EXPECT_TRUE(deserializeMaterialDefinition(defText, parsedDef, error)) << error;
+        std::ifstream reflFile(entry.reflectionPath);
+        const Json refl = Json::parse(reflFile);
+        EXPECT_EQ(refl.at("materialIndex").get<uint32_t>(), entry.materialIndex);
+        EXPECT_EQ(refl.at("materialName").get<std::string>(), entry.materialName);
+    }
+
+    // Batch manifest JSON with mixed Graph + SDK + ValueIR entries.
+    const auto manifestPath = tmp.path / "Mixed.batch.json";
+    {
+        const Json manifest{
+            {"type", "Metallic.MaterialSceneBatch"},
+            {"version", 1},
+            {"materials", Json::array({
+                {{"name", "GraphClay"}, {"graph", clayGraph}},
+                {{"name", "SdkClay"},
+                 {"slang", "import MaterialAuthoringSDK; Material evaluate() { return customClosure(\"OrenNayar\", parameter(0), 0.85); }"},
+                 {"parameters", {{"0", {0.18, 0.18, 0.18, 1.0}}}}},
+            })},
+        };
+        std::ofstream(manifestPath, std::ios::binary | std::ios::trunc) << manifest.dump(2);
+    }
+    const auto mixedOutDir = tmp.path / "mixed_export";
+    SceneMaterialBatchCompileResult mixedResult;
+    ASSERT_TRUE(compileSceneMaterialsBatch(manifestPath, mixedOutDir, mixedResult, error)) << error;
+    ASSERT_EQ(mixedResult.materials.size(), 2u);
+    EXPECT_EQ(mixedResult.materials[0].signature, mixedResult.materials[1].signature);
+
+    // Failing multi-material batch pinpoints exact failing material and writes ZERO partial outputs.
+    const auto badBatchPath = tmp.path / "Bad.batch.json";
+    {
+        const Json badBatch{
+            {"type", "Metallic.MaterialSceneBatch"},
+            {"version", 1},
+            {"materials", Json::array({
+                {{"name", "ValidClay"}, {"graph", clayGraph}},
+                {{"name", "BrokenAlloy"}, {"slang", "import SomeNativeModule; Material evaluate() { return openPBR(parameter(0), 0, 0.3); }"}},
+                {{"name", "ValidBrass"}, {"graph", brassGraph}},
+            })},
+        };
+        std::ofstream(badBatchPath, std::ios::binary | std::ios::trunc) << badBatch.dump(2);
+    }
+    const auto failOutDir = tmp.path / "fail_export_must_not_exist";
+    SceneMaterialBatchCompileResult failedResult;
+    EXPECT_FALSE(compileSceneMaterialsBatch(badBatchPath, failOutDir, failedResult, error));
+    EXPECT_NE(error.find("Material[1]"), std::string::npos) << error;
+    EXPECT_NE(error.find("BrokenAlloy"), std::string::npos) << error;
+    EXPECT_FALSE(std::filesystem::exists(failOutDir));
+}
+
+TEST(MaterialGraph, CustomClosureRegistrationAssetResolutionAndStableCompileKey)
+{
+    std::string error;
+    ASSERT_TRUE(render::findCustomSurfaceClosure("OrenNayar").has_value());
+
+    // 1. Shipped example graph, Slang SDK, and .material asset share identical canonical IR & compile key.
+    const auto assetRoot = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset";
+    auto readAll = [](const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    };
+    const Json shippedGraph = Json::parse(readAll(assetRoot / "Materials/Graphs/OrenNayarClay.materialgraph"));
+    const std::string shippedSlang = readAll(assetRoot / "Materials/Graphs/OrenNayarClay.material.slang");
+
+    CompiledMaterialFrontend graphCompiled, sdkCompiled;
+    ASSERT_TRUE(compileMaterialGraph(shippedGraph, graphCompiled, error)) << error;
+    ASSERT_TRUE(compileSlangMaterial(shippedSlang, graphCompiled.definition.valueParameters, sdkCompiled, error)) << error;
+    EXPECT_EQ(graphCompiled.definition.implementation, "Slab.Surface");
+    EXPECT_EQ(graphCompiled.signature, sdkCompiled.signature);
+    ASSERT_TRUE(graphCompiled.reflection.contains("customClosures"));
+    EXPECT_EQ(graphCompiled.reflection["customClosures"], Json::array({"OrenNayar"}));
+
+    // Resolve shipped .material asset referencing CustomOrenNayar.materialdef.
+    MaterialAssetLibrary library(assetRoot);
+    ResolvedMaterialInstance resolved;
+    ASSERT_TRUE(library.resolve("asset://Materials/Examples/OrenNayarClay.material", resolved, error)) << error;
+    EXPECT_EQ(resolved.definition.implementation, "Slab.Surface");
+    const auto assetIR = render::MaterialValueIR::parse(resolved.definition.surfaceProgram);
+    EXPECT_EQ(assetIR.hash(), graphCompiled.signature);
+
+    // Distinct from standard Lambertian Slab with identical parameters.
+    auto lambertGraph = defaultMaterialGraph(true);
+    lambertGraph["nodes"][1]["inputs"]["f0"] = Json::array({0.0, 0.0, 0.0, 0.0});
+    lambertGraph["nodes"][1]["inputs"]["f90"] = Json::array({0.0, 0.0, 0.0, 0.0});
+    lambertGraph["nodes"][1]["inputs"]["roughness"] = {{"node", 4}};
+    auto rParam = makeMaterialGraphNode("Parameter", 4);
+    rParam["slot"] = 1;
+    lambertGraph["nodes"].push_back(rParam);
+    CompiledMaterialFrontend lambertCompiled;
+    ASSERT_TRUE(compileMaterialGraph(lambertGraph, lambertCompiled, error)) << error;
+    EXPECT_NE(lambertCompiled.signature, graphCompiled.signature);
+
+    // 2. Compile key invariance under node renaming, layout changes, node reordering, and parameter edits.
+    Json relocated = shippedGraph;
+    // Remap IDs 1->101, 2->202, 3->303, 4->404, move canvas positions, rename labels, change defaults, reverse array.
+    relocated["output"] = 404;
+    for (auto& node : relocated["nodes"]) {
+        const int oldId = node["id"].get<int>();
+        node["id"] = oldId * 101;
+        node["position"] = {oldId * 313.5, -oldId * 217.25};
+        if (node["kind"] == "Parameter") {
+            node["name"] = "RenamedParam_" + std::to_string(oldId);
+            node["default"] = Json::array({0.11, 0.22, 0.33, 0.44});
+        }
+        for (auto& [_, inputVal] : node["inputs"].items()) {
+            if (inputVal.is_object() && inputVal.contains("node")) {
+                inputVal["node"] = inputVal["node"].get<int>() * 101;
+            }
+        }
+    }
+    std::reverse(relocated["nodes"].begin(), relocated["nodes"].end());
+    CompiledMaterialFrontend relocatedCompiled;
+    ASSERT_TRUE(compileMaterialGraph(relocated, relocatedCompiled, error)) << error;
+    EXPECT_EQ(relocatedCompiled.signature, graphCompiled.signature);
+
+    CompiledMaterialFrontend renamedSdkCompiled;
+    ASSERT_TRUE(compileSlangMaterial(
+        "/* layout/comments ignored */\nimport MaterialAuthoringSDK;\nMaterial evaluate() {\n"
+        "  let renamed_albedo = parameter(0);\n  let renamed_r = parameter(1);\n"
+        "  return orenNayar(renamed_albedo, renamed_r);\n}\n",
+        Json::object(), renamedSdkCompiled, error)) << error;
+    EXPECT_EQ(renamedSdkCompiled.signature, graphCompiled.signature);
+
+    // 3. Dynamic C++ custom closure registration extends MaterialGraph, Slang SDK, and .material assets.
+    struct UnregisterGuard {
+        std::string name;
+        ~UnregisterGuard() { (void)render::unregisterCustomSurfaceClosure(name); }
+    };
+    render::CustomSurfaceClosureDesc velvetClay;
+    velvetClay.name = "VelvetClayExample";
+    velvetClay.kernelId = render::kSlabCustomKernelOrenNayar;
+    velvetClay.inputs = {
+        {"albedo", {0.5f, 0.3f, 0.2f, 0.0f}, false},
+        {"roughness", {0.8f, 0.8f, 0.8f, 0.8f}, true},
+        {"sheen", {0.35f, 0.35f, 0.35f, 0.35f}, true},
+    };
+    velvetClay.lowerToClosureIR = [](const std::map<std::string, Json>& in) -> Json {
+        return Json{
+            {"op", "slab"},
+            {"customKernel", static_cast<uint32_t>(render::kSlabCustomKernelOrenNayar)},
+            {"diffuseAlbedo", in.at("albedo")},
+            {"f0", Json::array({0.0, 0.0, 0.0, 0.0})},
+            {"f90", Json::array({0.0, 0.0, 0.0, 0.0})},
+            {"roughness", in.at("roughness")},
+            {"fuzzWeight", in.at("sheen")},
+            {"fuzzColor", Json::array({0.9, 0.85, 0.8, 0.0})},
+            {"fuzzRoughness", 0.5},
+        };
+    };
+    ASSERT_TRUE(render::registerCustomSurfaceClosure(velvetClay, error)) << error;
+    UnregisterGuard guard{"VelvetClayExample"};
+    // Duplicate and reserved names fail closed.
+    EXPECT_FALSE(render::registerCustomSurfaceClosure(velvetClay, error));
+    auto reserved = velvetClay;
+    reserved.name = "slab";
+    EXPECT_FALSE(render::registerCustomSurfaceClosure(reserved, error));
+
+    Json dynGraph{
+        {"type", "Metallic.MaterialGraph"},
+        {"version", 1},
+        {"nodes", Json::array({
+            makeMaterialGraphNode("Parameter", 1),
+            {{"id", 2}, {"kind", "CustomClosure"}, {"closure", "VelvetClayExample"}, {"position", {240, 80}},
+             {"inputs", {{"albedo", {{"node", 1}}}, {"roughness", 0.75}, {"sheen", 0.4}}}},
+            makeMaterialGraphNode("Output", 3),
+        })},
+        {"output", 3},
+    };
+    dynGraph["nodes"][2]["inputs"]["surface"] = {{"node", 2}};
+    CompiledMaterialFrontend dynGraphCompiled, dynSdkCompiled;
+    ASSERT_TRUE(compileMaterialGraph(dynGraph, dynGraphCompiled, error)) << error;
+    ASSERT_TRUE(compileSlangMaterial(
+        "import MaterialAuthoringSDK; Material evaluate() { return customClosure(\"VelvetClayExample\", parameter(0), 0.75, 0.4); }",
+        dynGraphCompiled.definition.valueParameters, dynSdkCompiled, error)) << error;
+    EXPECT_EQ(dynGraphCompiled.signature, dynSdkCompiled.signature);
+
+    // Unknown custom closure fails closed in both frontends.
+    Json unknownGraph = dynGraph;
+    unknownGraph["nodes"][1]["closure"] = "UnregisteredClosure";
+    CompiledMaterialFrontend sentinel = dynGraphCompiled;
+    EXPECT_FALSE(compileMaterialGraph(unknownGraph, sentinel, error));
+    EXPECT_NE(error.find("UnregisteredClosure"), std::string::npos) << error;
+    EXPECT_EQ(sentinel.signature, dynGraphCompiled.signature);
+    EXPECT_FALSE(compileSlangMaterial(
+        "Material evaluate() { return customClosure(\"UnregisteredClosure\", parameter(0)); }",
+        Json::object(), sentinel, error));
+    EXPECT_NE(error.find("UnregisteredClosure"), std::string::npos) << error;
+    EXPECT_EQ(sentinel.signature, dynGraphCompiled.signature);
+}
+
+TEST(MaterialGraph, OverBudgetDiagnosticsPinpointOffenderWithoutPartialPublish)
+{
+    std::string error;
+    CompiledMaterialFrontend baseline;
+    ASSERT_TRUE(compileMaterialGraph(defaultMaterialGraph(), baseline, error)) << error;
+    const uint64_t sentinelSig = baseline.signature;
+    CompiledMaterialFrontend sentinel = baseline;
+
+    // 1. >128 graph nodes: pinpoints node count and first overflowing node ID/kind; output untouched.
+    {
+        auto bigGraph = defaultMaterialGraph();
+        for (uint32_t i = 4; i <= 128; ++i) {
+            bigGraph["nodes"].push_back(makeMaterialGraphNode("Constant", i));
+        }
+        auto overflowNode = makeMaterialGraphNode("Constant", 777);
+        bigGraph["nodes"].push_back(overflowNode);
+        ASSERT_EQ(bigGraph["nodes"].size(), 129u);
+        EXPECT_FALSE(compileMaterialGraph(bigGraph, sentinel, error));
+        EXPECT_NE(error.find("128"), std::string::npos) << error;
+        EXPECT_NE(error.find("129"), std::string::npos) << error;
+        EXPECT_NE(error.find("node #777"), std::string::npos) << error;
+        EXPECT_NE(error.find("Constant"), std::string::npos) << error;
+        EXPECT_EQ(sentinel.signature, sentinelSig);
+
+        // >128 SDK statements also pinpoint offending statement #129.
+        std::string manyStatements = "import MaterialAuthoringSDK;\nMaterial evaluate() {\n";
+        for (int i = 0; i < 129; ++i) {
+            manyStatements += "    let v" + std::to_string(i) + " = 0.5;\n";
+        }
+        manyStatements += "    return openPBR(v0, 0.0, 0.35);\n}\n";
+        EXPECT_FALSE(compileSlangMaterial(manyStatements, Json::object(), sentinel, error));
+        EXPECT_NE(error.find("#129"), std::string::npos) << error;
+        EXPECT_EQ(sentinel.signature, sentinelSig);
+    }
+
+    // 2. >2 Slab (strict 2-Slab profile) AND >4 Slab / >2 layerDepth (default profile): pinpoint graph node ID.
+    {
+        Json threeSlab{
+            {"type", "Metallic.MaterialGraph"},
+            {"version", 1},
+            {"nodes", Json::array({
+                makeMaterialGraphNode("Slab", 10),
+                makeMaterialGraphNode("Slab", 11),
+                makeMaterialGraphNode("Mix", 12),
+                makeMaterialGraphNode("Slab", 13),
+                makeMaterialGraphNode("Mix", 14),
+                makeMaterialGraphNode("Output", 15),
+            })},
+            {"output", 15},
+        };
+        threeSlab["nodes"][2]["inputs"]["a"] = {{"node", 10}};
+        threeSlab["nodes"][2]["inputs"]["b"] = {{"node", 11}};
+        threeSlab["nodes"][2]["inputs"]["weight"] = 0.5;
+        threeSlab["nodes"][4]["inputs"]["a"] = {{"node", 12}};
+        threeSlab["nodes"][4]["inputs"]["b"] = {{"node", 13}};
+        threeSlab["nodes"][4]["inputs"]["weight"] = 0.5;
+        threeSlab["nodes"][5]["inputs"]["surface"] = {{"node", 14}};
+
+        render::RealtimeBackendProfile strictTwoSlab;
+        strictTwoSlab.maxClosures = 2;
+        strictTwoSlab.maxOperators = 1;
+        EXPECT_FALSE(compileMaterialGraph(threeSlab, sentinel, error, strictTwoSlab));
+        EXPECT_NE(error.find("maxClosures"), std::string::npos) << error;
+        EXPECT_NE(error.find("3 > 2"), std::string::npos) << error;
+        EXPECT_NE(error.find("graph node #13"), std::string::npos) << error;
+        EXPECT_EQ(sentinel.signature, sentinelSig);
+
+        // 5-Slab tree exceeds default maxClosures=4 and pinpoints the 5th Slab node (#24).
+        Json fiveSlab{
+            {"type", "Metallic.MaterialGraph"},
+            {"version", 1},
+            {"nodes", Json::array({
+                makeMaterialGraphNode("Slab", 20),
+                makeMaterialGraphNode("Slab", 21),
+                makeMaterialGraphNode("Slab", 22),
+                makeMaterialGraphNode("Slab", 23),
+                makeMaterialGraphNode("Slab", 24),
+                makeMaterialGraphNode("Mix", 30),
+                makeMaterialGraphNode("Mix", 31),
+                makeMaterialGraphNode("Mix", 32),
+                makeMaterialGraphNode("Mix", 33),
+                makeMaterialGraphNode("Output", 40),
+            })},
+            {"output", 40},
+        };
+        fiveSlab["nodes"][5]["inputs"] = {{"a", {{"node", 20}}}, {"b", {{"node", 21}}}, {"weight", 0.5}};
+        fiveSlab["nodes"][6]["inputs"] = {{"a", {{"node", 22}}}, {"b", {{"node", 23}}}, {"weight", 0.5}};
+        fiveSlab["nodes"][7]["inputs"] = {{"a", {{"node", 30}}}, {"b", {{"node", 31}}}, {"weight", 0.5}};
+        fiveSlab["nodes"][8]["inputs"] = {{"a", {{"node", 32}}}, {"b", {{"node", 24}}}, {"weight", 0.5}};
+        fiveSlab["nodes"][9]["inputs"]["surface"] = {{"node", 33}};
+        EXPECT_FALSE(compileMaterialGraph(fiveSlab, sentinel, error));
+        EXPECT_NE(error.find("maxClosures"), std::string::npos) << error;
+        EXPECT_NE(error.find("5 > 4"), std::string::npos) << error;
+        EXPECT_NE(error.find("graph node #24"), std::string::npos) << error;
+        EXPECT_EQ(sentinel.signature, sentinelSig);
+
+        // 3-deep Layer exceeds default maxLayerDepth=2 and pinpoints offending Layer node (#52).
+        Json deepLayer{
+            {"type", "Metallic.MaterialGraph"},
+            {"version", 1},
+            {"nodes", Json::array({
+                makeMaterialGraphNode("Slab", 41),
+                makeMaterialGraphNode("Slab", 42),
+                makeMaterialGraphNode("Slab", 43),
+                makeMaterialGraphNode("Slab", 44),
+                makeMaterialGraphNode("Layer", 50),
+                makeMaterialGraphNode("Layer", 51),
+                makeMaterialGraphNode("Layer", 52),
+                makeMaterialGraphNode("Output", 53),
+            })},
+            {"output", 53},
+        };
+        deepLayer["nodes"][4]["inputs"] = {{"a", {{"node", 41}}}, {"b", {{"node", 42}}}};
+        deepLayer["nodes"][5]["inputs"] = {{"a", {{"node", 43}}}, {"b", {{"node", 50}}}};
+        deepLayer["nodes"][6]["inputs"] = {{"a", {{"node", 44}}}, {"b", {{"node", 51}}}};
+        deepLayer["nodes"][7]["inputs"]["surface"] = {{"node", 52}};
+        EXPECT_FALSE(compileMaterialGraph(deepLayer, sentinel, error));
+        EXPECT_NE(error.find("maxLayerDepth"), std::string::npos) << error;
+        EXPECT_NE(error.find("3 > 2"), std::string::npos) << error;
+        EXPECT_NE(error.find("graph node #52"), std::string::npos) << error;
+        EXPECT_EQ(sentinel.signature, sentinelSig);
+    }
+
+    // 3. >16 KiB Slang SDK source and >16 KiB Value IR: pinpoint size and line/node; output untouched.
+    {
+        std::string hugeSlang = "import MaterialAuthoringSDK;\nMaterial evaluate() {\n";
+        while (hugeSlang.size() <= 17000) {
+            hugeSlang += "    // padding comment line for 16 KiB boundary test\n";
+        }
+        hugeSlang += "    return openPBR(parameter(0), 0.0, 0.35);\n}\n";
+        EXPECT_FALSE(compileSlangMaterial(hugeSlang, Json::object(), sentinel, error));
+        EXPECT_NE(error.find("16 KiB"), std::string::npos) << error;
+        EXPECT_NE(error.find("line "), std::string::npos) << error;
+        EXPECT_EQ(sentinel.signature, sentinelSig);
+
+        // Graph under 128 nodes whose lowered Value IR exceeds 16 KiB pinpoints the offending node.
+        Json denseGraph{
+            {"type", "Metallic.MaterialGraph"},
+            {"version", 1},
+            {"nodes", Json::array()},
+            {"output", 120},
+        };
+        auto baseParam = makeMaterialGraphNode("Parameter", 1);
+        denseGraph["nodes"].push_back(baseParam);
+        uint32_t prevId = 1;
+        for (uint32_t id = 2; id <= 118; ++id) {
+            auto mathNode = makeMaterialGraphNode("Math", id);
+            mathNode["operation"] = "clamp";
+            mathNode["inputs"]["a"] = {{"node", prevId}};
+            mathNode["inputs"]["b"] = Json::array({0.123456789123456, 0.234567891234567, 0.345678912345678, 0.456789123456789});
+            mathNode["inputs"]["t"] = Json::array({0.876543219876543, 0.765432198765432, 0.654321987654321, 0.543219876543219});
+            denseGraph["nodes"].push_back(std::move(mathNode));
+            prevId = id;
+        }
+        auto surf = makeMaterialGraphNode("OpenPBR", 119);
+        surf["inputs"]["baseColor"] = {{"node", prevId}};
+        auto outNode = makeMaterialGraphNode("Output", 120);
+        outNode["inputs"]["surface"] = {{"node", 119}};
+        denseGraph["nodes"].push_back(std::move(surf));
+        denseGraph["nodes"].push_back(std::move(outNode));
+        ASSERT_LE(denseGraph["nodes"].size(), 128u);
+        EXPECT_FALSE(compileMaterialGraph(denseGraph, sentinel, error));
+        EXPECT_NE(error.find("16 KiB"), std::string::npos) << error;
+        EXPECT_NE(error.find("node #"), std::string::npos) << error;
+        EXPECT_EQ(sentinel.signature, sentinelSig);
+    }
+
+    // 4. >64 scene programs: pinpoints Material[64] name and publishes zero files / zero scene mutations.
+    {
+        ScopedTempDirectory tmp("over_64_programs");
+        Json entries = Json::array();
+        for (int i = 0; i < 65; ++i) {
+            const std::string matName = (i == 64) ? "OverflowMat65" : ("UniqueMat_" + std::to_string(i));
+            entries.push_back({
+                {"name", matName},
+                {"valueProgram", {{"version", 1}, {"emissive", double(i + 1) * 0.01}}},
+            });
+        }
+        const auto batchPath = tmp.path / "Over64.batch.json";
+        std::ofstream(batchPath, std::ios::binary | std::ios::trunc)
+            << Json{{"type", "Metallic.MaterialSceneBatch"}, {"version", 1}, {"materials", entries}}.dump();
+        const auto failOutDir = tmp.path / "over64_must_not_publish";
+        SceneMaterialBatchCompileResult failedBatch;
+        EXPECT_FALSE(compileSceneMaterialsBatch(batchPath, failOutDir, failedBatch, error));
+        EXPECT_NE(error.find("Material[64]"), std::string::npos) << error;
+        EXPECT_NE(error.find("OverflowMat65"), std::string::npos) << error;
+        EXPECT_NE(error.find("64"), std::string::npos) << error;
+        EXPECT_FALSE(std::filesystem::exists(failOutDir));
+
+        // Scene apply exceeding 64 unique programs also pinpoints Material[64] and mutates nothing.
+        std::vector<std::string> names;
+        names.reserve(65);
+        for (int i = 0; i < 65; ++i) {
+            names.push_back(i == 64 ? "OverflowSceneMat65" : ("SceneMat_" + std::to_string(i)));
+        }
+        const auto gltfPath = writeMultiMaterialTestGltf(tmp.path, "Scene65", names);
+        scene::SceneDocument doc;
+        ASSERT_TRUE(doc.load(gltfPath)) << doc.lastLoadResult().error;
+        for (int i = 0; i < 64; ++i) {
+            auto mat = doc.materials()[i];
+            mat.valueProgram = Json{{"version", 1}, {"emissive", double(i + 1) * 0.01}}.dump();
+            ASSERT_TRUE(doc.setMaterialProperties(i, mat));
+        }
+        const auto before64 = doc.materials()[64];
+        auto extraGraph = defaultMaterialGraph();
+        extraGraph["nodes"][2]["inputs"]["emissive"] = 0.99;
+        CompiledMaterialFrontend extraCompiled;
+        ASSERT_TRUE(compileMaterialGraph(extraGraph, extraCompiled, error)) << error;
+        const int32_t idx64 = 64;
+        MaterialBatchApplyTransaction failedTx;
+        EXPECT_FALSE(applyCompiledMaterialToScene(doc, {&idx64, 1}, extraCompiled, failedTx, error));
+        EXPECT_NE(error.find("Material[64]"), std::string::npos) << error;
+        EXPECT_NE(error.find("OverflowSceneMat65"), std::string::npos) << error;
+        EXPECT_TRUE(scene::materialPropertiesEqual(doc.materials()[64], before64));
+    }
 }
 } // namespace
 } // namespace metallic::tests
