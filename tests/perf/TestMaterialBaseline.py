@@ -341,5 +341,409 @@ class MaterialBaselineTests(unittest.TestCase):
             baseline.verify(self.root)
 
 
+class MaterialBaselineIssue48Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_detect_build_type_accepts_release_and_relwithdebinfo_rejects_debug(self):
+        for build_type in ("Release", "RelWithDebInfo"):
+            cache = self.root / f"CMakeCache-{build_type}.txt"
+            cache.write_text(f"CMAKE_BUILD_TYPE:STRING={build_type}\n", encoding="utf-8")
+            self.assertEqual(baseline.detect_build_type(cache), build_type)
+        debug_cache = self.root / "CMakeCache-Debug.txt"
+        debug_cache.write_text("CMAKE_BUILD_TYPE:STRING=Debug\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Release or RelWithDebInfo"):
+            baseline.detect_build_type(debug_cache)
+
+    def test_prepare_rerun_from_source_cases_extracts_exact_subset_and_tags_roles(self):
+        src_dir = self.root / "source-config"
+        src_dir.mkdir()
+        scene_file = self.root / "dummy.gltf"
+        scene_file.write_text("{}", encoding="utf-8")
+        cases = []
+        for cid in (*baseline.UNSTABLE_RERUN_CASE_IDS, *baseline.NAN_RETEST_CASE_IDS, "M01_NeutralDielectric-uniform-Deferred"):
+            graph_name = f"{cid}.json"
+            baseline.save(src_dir / graph_name, {"name": cid})
+            backend = "Deferred" if cid.endswith("-Deferred") else "PT"
+            node = "Deferred" if backend == "Deferred" else "Reference"
+            cases.append({
+                "id": cid, "graph": graph_name, "scene": str(scene_file),
+                "output": f"{node}.color", "width": 512, "height": 512,
+                "requiredTiming": [node, None], "group": "Surface", "backend": backend,
+            })
+        baseline.save(src_dir / "Cases.json", {
+            "version": 2, "frames": 97, "warmupFrames": 32, "timingFrames": 64,
+            "aaRelativeRangeLimit": 0.10, "cases": cases, "assetFiles": [str(scene_file)],
+        })
+        out_dir = self.root / "subset-config"
+        prepared = baseline.prepare_rerun(out_dir, source_cases=src_dir / "Cases.json", include_nan_retest=True)
+        self.assertEqual(prepared["assetProvenance"], "original-cases-json")
+        self.assertEqual(len(prepared["cases"]), 8)
+        roles = {c["id"]: c["caseRole"] for c in prepared["cases"]}
+        for cid in baseline.UNSTABLE_RERUN_CASE_IDS:
+            self.assertEqual(roles[cid], "unstable-rerun")
+        for cid in baseline.NAN_RETEST_CASE_IDS:
+            self.assertEqual(roles[cid], "nan-retest")
+        self.assertNotIn("M01_NeutralDielectric-uniform-Deferred", roles)
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy") and importlib.util.find_spec("PIL"),
+                         "Reconstruction test requires numpy and Pillow")
+    def test_prepare_rerun_reconstruct_from_repo_generates_valid_cases(self):
+        out_dir = self.root / "reconstructed"
+        fake_env = {
+            "enabled": True, "path": "Asset/LookDev/WhiteStudio02/white_studio_02_4k.exr",
+            "colorSpace": "lin_rec709", "intensity": 100.0, "rotationDegrees": 270.0, "visible": True,
+        }
+        with patch.object(baseline, "_calibrate_white_studio_hdri", return_value=fake_env):
+            prepared = baseline.prepare_rerun(
+                out_dir, reconstruct_from_repo=True, include_nan_retest=True, texture_size=256
+            )
+        self.assertEqual(prepared["assetProvenance"], "reconstructed-from-PreparePainter-and-WhiteStudio02-exr")
+        self.assertEqual(len(prepared["cases"]), 8)
+        self.assertTrue((out_dir / "Cases.json").is_file())
+        self.assertTrue((out_dir / "M08_MaskedCard/textured/Front_Coverage.png").is_file())
+        self.assertTrue((out_dir / "M06_SolidGlass/textured/T10mm_R00_Absorption.png").is_file())
+        for spec in prepared["cases"]:
+            self.assertTrue((out_dir / spec["graph"]).is_file())
+            self.assertTrue(Path(spec["scene"]).is_file())
+            self.assertTrue(Path(spec["scene"]).with_suffix(".metallic_scene.json").is_file())
+            self.assertEqual(
+                spec["expectedAsyncComputeBranches"],
+                1 if spec["backend"] == "Deferred" else 0,
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "Stability analysis requires numpy")
+    def test_analyze_stability_separates_tables_and_locates_spike_intervals(self):
+        ev = self.root / "evidence"
+        (ev / "fixtures").mkdir(parents=True)
+        specs = [
+            {"id": "M04_BrushedMetal-uniform-Deferred", "width": 1, "height": 1, "group": "Surface",
+             "backend": "Deferred", "requiredTiming": ["Deferred", None],
+             "expectedAsyncComputeBranches": 1, "caseRole": "unstable-rerun"},
+            {"id": "S03_Coat-uniform-PT", "width": 1, "height": 1, "group": "Surface",
+             "backend": "PT", "requiredTiming": ["Reference", None],
+             "expectedAsyncComputeBranches": 0, "caseRole": "unstable-rerun"},
+            {"id": "M06_SolidGlass-uniform-PT", "width": 1, "height": 1, "group": "Surface",
+             "backend": "PT", "requiredTiming": ["Reference", None],
+             "expectedAsyncComputeBranches": 0, "caseRole": "nan-retest"},
+            {"id": "S05_Transmission-uniform-PT", "width": 1, "height": 1, "group": "Surface",
+             "backend": "PT", "requiredTiming": ["Reference", None],
+             "expectedAsyncComputeBranches": 0, "caseRole": "nan-retest"},
+        ]
+        baseline.save(ev / "fixtures/Cases.json", {
+            "version": 2, "frames": 97, "warmupFrames": 32, "timingFrames": 64,
+            "aaRelativeRangeLimit": 0.10, "assetProvenance": "synthetic-test", "cases": specs,
+        })
+        baseline.save(ev / "Process.json", {"runCount": 3, "exitCodes": [0, 0, 0]})
+
+        for proc in range(3):
+            run_dir = ev / f"run-{proc}"
+            run_dir.mkdir()
+            (run_dir / "Telemetry.csv").write_text(
+                "timestamp, pstate, temperature.gpu, utilization.gpu [%], memory.used [MiB], clocks.current.sm [MHz], clocks.current.memory [MHz], power.draw [W]\n"
+                f"2026/12/14 10:00:00, P0, {60 + proc}, 95 %, 2048 MiB, {2600 - proc * 50} MHz, 12000 MHz, 120.5 W\n",
+                encoding="utf-8",
+            )
+            report_cases = []
+            for spec in specs:
+                cid = spec["id"]
+                node_name = spec["requiredTiming"][0]
+                branches = spec["expectedAsyncComputeBranches"]
+                base_ms = 2.0
+                if cid == "S03_Coat-uniform-PT":
+                    base_ms = [3.0, 3.1, 3.9][proc]
+                frames = []
+                for f in range(32, 96):
+                    ms = base_ms
+                    if cid == "S03_Coat-uniform-PT" and proc == 2 and 48 <= f <= 52:
+                        ms = 6.5
+                    frames.append({
+                        "frame": f, "executionId": f, "graphMs": ms + 0.05,
+                        "asyncComputeBranches": branches,
+                        "nodes": [{"name": node_name, "queue": 0, "gpuMs": ms, "sections": []}],
+                    })
+                invalid = (cid == "S05_Transmission-uniform-PT" and proc == 1)
+                img_name = cid + ".rgba32f"
+                (run_dir / img_name).write_bytes(
+                    struct.pack("<4f", float("nan") if invalid else 0.5, 0.25, 0.1, 1.0)
+                )
+                report_cases.append({
+                    **spec, "format": "RGBA32F", "image": img_name,
+                    "validHDR": not invalid, "nonfiniteComponents": 1 if invalid else 0,
+                    "resolvedGraph": {}, "environmentTransitions": [{"frame": 0, "mapAvailable": True}],
+                    "frames": frames,
+                })
+            baseline.save(run_dir / "MaterialBaseline.json", {"validation": False, "cases": report_cases})
+        baseline.seal(ev)
+
+        analysis = baseline.analyze_stability(ev)
+        self.assertEqual([r["id"] for r in analysis["stableBaselineTable"]], ["M04_BrushedMetal-uniform-Deferred"])
+        self.assertEqual([r["id"] for r in analysis["unstableObservationTable"]], ["S03_Coat-uniform-PT"])
+        self.assertEqual([r["id"] for r in analysis["nanRetestTable"]], ["M06_SolidGlass-uniform-PT"])
+        self.assertEqual([r["id"] for r in analysis["invalidHdrTable"]], ["S05_Transmission-uniform-PT"])
+        unstable = analysis["unstableObservationTable"][0]
+        self.assertFalse(unstable["stable"])
+        self.assertGreater(unstable["passAaRelativeRange"], 0.10)
+        proc3_spikes = unstable["perProcess"][2]["materialPass"]["spikeIntervals"]
+        self.assertEqual(len(proc3_spikes), 1)
+        self.assertEqual((proc3_spikes[0]["startFrame"], proc3_spikes[0]["endFrame"]), (48, 52))
+        self.assertEqual(proc3_spikes[0]["frameCount"], 5)
+        self.assertEqual(unstable["perProcess"][0]["telemetry"]["smClockMHz"]["median"], 2600.0)
+
+    def test_scale_sweep_pipeline_executables_and_summary_verification(self):
+        sweep = self.root / "scale-sweep"
+        (sweep / "diagnostics/executables/pso-1").mkdir(parents=True)
+        (sweep / "diagnostics/executables/pso-16").mkdir(parents=True)
+        (sweep / "diagnostics/executables/pso-64").mkdir(parents=True)
+
+        spirv_hashes = {1: 111001, 16: 111016, 64: 111064}
+        pt_hashes = {1: 222001, 16: 222016, 64: 222064}
+        for p in (1, 16, 64):
+            baseline.save(sweep / f"diagnostics/executables/pso-{p}/manifest.json", {
+                "status": "queried",
+                "shader": "ScenePathTracePass.Base",
+                "entry_point": "visibilityBufferDeferredBinnedMain",
+                "input_spirv_fnv1a64": spirv_hashes[p],
+                "device_spirv_fnv1a64": spirv_hashes[p] + 1,
+                "executables": [{
+                    "name": "compute", "subgroup_size": 32,
+                    "statistics": [
+                        {"name": "Register Count", "value": 48 + p},
+                        {"name": "Binary Size", "value": 10000 + p * 200},
+                        {"name": "Shared Memory Size", "value": 4096},
+                        {"name": "Local Memory Size", "value": 0},
+                    ],
+                }],
+            })
+        diag_log_lines = []
+        for p in (1, 16, 64):
+            ck = f"{p:016x}"
+            diag_log_lines.append(
+                f"[PipelineStatisticsBinding] cacheKey={ck} inputSpirvFnv1a64={pt_hashes[p]} "
+                f"deviceSpirvFnv1a64={pt_hashes[p] + 1} shader=ScenePathTracePass.Base entry=openPbrRayQueryPathTraceMain"
+            )
+            diag_log_lines.append(
+                f"[PipelineStatistics] entry=openPbrRayQueryPathTraceMain spirv={ck} executable=compute subgroup=32 "
+                f"Register Count={80 + p} (Temporary registers)"
+            )
+        (sweep / "diagnostics/stdout.log").write_text("\n".join(diag_log_lines) + "\n", encoding="utf-8")
+
+        def build_report(pipeline_stats, jitter=0.0):
+            cells = []
+            for p in (1, 16, 64, 256):
+                for inst in (1, 100, 1000):
+                    cid = f"P{p}_I{inst}"
+                    if p > 64:
+                        cells.append({
+                            "id": cid, "requestedPrograms": p, "requestedInstances": inst,
+                            "compiledPrograms": 0, "materialInstanceCount": max(p, inst),
+                            "renderedMeshInstanceCount": inst, "activeScreenPrograms": 0,
+                            "budgetLimit": 64, "status": "rejected_over_budget",
+                            "diagnostic": "Material Value program: Scene exceeds 64 custom Value programs",
+                            "renderRejected": True, "renderResult": "InvalidArgument",
+                            "frontendBuildMs": 1.25, "compiler": None, "deferred": None, "pathTrace": None,
+                        })
+                    else:
+                        cells.append({
+                            "id": cid, "requestedPrograms": p, "requestedInstances": inst,
+                            "compiledPrograms": p, "materialInstanceCount": max(p, inst),
+                            "materialValueBufferBytes": max(p, inst) * 336,
+                            "renderedMeshInstanceCount": inst, "activeScreenPrograms": min(p, inst),
+                            "budgetLimit": 64, "status": "measured", "diagnostic": None,
+                            "frontendBuildMs": 0.5 + 0.02 * p,
+                            "compiler": {
+                                "programSetKey": 900 + p, "generatedSlangBytes": 2000 + p * 400,
+                                "deferredClass3": {
+                                    "module": "Features/VisibilityBuffer/VisibilityBufferDeferred",
+                                    "entry": "visibilityBufferDeferredBinnedMain",
+                                    "compileWallMs": 100.0 + p * 5.0, "compilerTotalMs": 95.0 + p * 5.0,
+                                    "codeGenerationMs": 40.0 + p * 2.0, "linkMs": 10.0,
+                                    "spirvBytes": 30000 + p * 1200, "inputSpirvFnv1a64": spirv_hashes[p],
+                                    "cacheHit": False, "compilerExecuted": True,
+                                },
+                                "deferredClass4": {
+                                    "module": "Features/VisibilityBuffer/VisibilityBufferDeferred",
+                                    "entry": "visibilityBufferDeferredBinnedMain",
+                                    "compileWallMs": 110.0 + p * 5.0, "compilerTotalMs": 105.0 + p * 5.0,
+                                    "codeGenerationMs": 45.0 + p * 2.0, "linkMs": 11.0,
+                                    "spirvBytes": 32000 + p * 1200, "inputSpirvFnv1a64": spirv_hashes[p],
+                                    "cacheHit": False, "compilerExecuted": True,
+                                },
+                                "pathTrace": {
+                                    "module": "Features/PathTracing/OpenPBRRayQueryPathTrace",
+                                    "entry": "openPbrRayQueryPathTraceMain",
+                                    "compileWallMs": 200.0 + p * 8.0, "compilerTotalMs": 195.0 + p * 8.0,
+                                    "codeGenerationMs": 90.0 + p * 4.0, "linkMs": 20.0,
+                                    "spirvBytes": 60000 + p * 1800, "inputSpirvFnv1a64": pt_hashes[p],
+                                    "cacheHit": False, "compilerExecuted": True,
+                                },
+                            },
+                            "deferred": {
+                                "firstFrameWallMs": 50.0, "graphMedianMs": 0.6 + 0.005 * p + jitter,
+                                "materialPassMedianMs": 0.4 + 0.004 * p + jitter,
+                                "sectionMediansMs": {"Material classification": 0.05, "Deferred shading": 0.35 + 0.004 * p},
+                                "validHDR": True, "nonfiniteComponents": 0, "frames": [],
+                            },
+                            "pathTrace": {
+                                "firstFrameWallMs": 80.0, "graphMedianMs": 1.0 + 0.01 * p + jitter,
+                                "materialPassMedianMs": 0.95 + 0.01 * p + jitter,
+                                "sectionMediansMs": {"Path trace shading": 0.90 + 0.01 * p},
+                                "validHDR": True, "nonfiniteComponents": 0, "frames": [],
+                            },
+                        })
+            return {
+                "protocol": "metallic-material-program-scale-v1", "status": "passed",
+                "validation": False, "pipelineStatisticsRequested": pipeline_stats,
+                "budgetLimit": 64, "cells": cells,
+            }
+
+        for idx in range(3):
+            run_dir = sweep / f"run-{idx}"
+            run_dir.mkdir()
+            baseline.save(run_dir / "MaterialProgramScaleSweep.json", build_report(False, jitter=idx * 0.002))
+        baseline.save(sweep / "diagnostics/MaterialProgramScaleSweep.json", build_report(True))
+        baseline.save(sweep / "Process.json", {"runCount": 3, "exitCodes": [0, 0, 0], "diagnosticExitCode": 0})
+        baseline.seal(sweep)
+
+        summary = baseline.summarize_scale_sweep(sweep)
+        self.assertTrue(summary["verified"])
+        self.assertEqual(len(summary["measuredCells"]), 9)
+        self.assertEqual(len(summary["rejectedOverBudgetCells"]), 3)
+        p64_i1000 = next(c for c in summary["measuredCells"] if c["id"] == "P64_I1000")
+        self.assertEqual(p64_i1000["compiler"]["deferredClass3"]["registerCount"], 112)
+        self.assertEqual(p64_i1000["compiler"]["pathTrace"]["registerCount"], 144)
+        self.assertTrue(p64_i1000["deferred"]["stable"])
+        self.assertTrue(all("64" in c["diagnostic"] for c in summary["rejectedOverBudgetCells"]))
+
+        # Verify tampering with 256-program rejection is caught fail-closed.
+        broken = baseline.read(sweep / "run-0/MaterialProgramScaleSweep.json")
+        p256 = next(c for c in broken["cells"] if c["id"] == "P256_I1")
+        p256["renderRejected"] = False
+        baseline.save(sweep / "run-0/MaterialProgramScaleSweep.json", broken)
+        baseline.seal(sweep)
+        with self.assertRaisesRegex(ValueError, "not strictly rejected"):
+            baseline.summarize_scale_sweep(sweep)
+
+    def test_parse_nsight_gputrace_export_hierarchy_and_metric_categorization(self):
+        export_dir = self.root / "nsight-export"
+        export_dir.mkdir()
+        (export_dir / "REPRO_INFO.xls").write_text(
+            "GPU\tNVIDIA GeForce RTX 5060\nGPU Clocks\tUnaltered\nMetric Set\tTop-Level Triage\n",
+            encoding="utf-8",
+        )
+        (export_dir / "D3DPERF_EVENTS.xls").write_text(
+            "event_text\ttime_ms\ttime_ms\n"
+            "Frame\t4.10\t4.05\n"
+            "        RenderGraphPass: Deferred (VisibilityBufferDeferredPass)\t3.40\t3.38\n"
+            "                Material classification\t0.14\t0.14\n"
+            "                Deferred shading\t3.20\t3.19\n",
+            encoding="utf-8",
+        )
+        (export_dir / "GPUTRACE_REGIMES.xls").write_text(
+            "flattened_event_name\tGPUTrace.sm__throughput.avg.pct_of_peak_sustained_elapsed\t"
+            "GPUTrace.sm__throughput.avg.pct_of_peak_sustained_elapsed\t"
+            "sm__warps_active.avg.pct_of_peak_sustained_active\t"
+            "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct\t"
+            "GPUTrace.l1tex__throughput.avg.pct_of_peak_sustained_elapsed\n"
+            "Frame\t20.0\t21.0\t30.0\t45.0\t25.0\n"
+            "Frame/RenderGraphPass: Deferred (VisibilityBufferDeferredPass)\t32.5\t33.0\t41.2\t51.8\t38.4\n"
+            "Frame/RenderGraphPass: Deferred (VisibilityBufferDeferredPass)/Material classification\t18.0\t18.2\t22.0\t12.0\t15.5\n"
+            "Frame/RenderGraphPass: Deferred (VisibilityBufferDeferredPass)/Deferred shading\t34.1\t34.5\t42.0\t54.2\t40.1\n",
+            encoding="utf-8",
+        )
+        parsed = baseline.parse_nsight_gputrace_export(export_dir)
+        self.assertEqual(parsed["measurementKind"], "diagnostic")
+        self.assertFalse(parsed["performanceEligible"])
+        self.assertEqual(parsed["reproInfo"]["GPU Clocks"], "Unaltered")
+        self.assertEqual(parsed["matchedRangeCount"], 3)
+        shading = next(r for r in parsed["passBreakdown"] if r["leafName"] == "Deferred shading")
+        self.assertEqual(shading["durationMsColumns"], [3.20, 3.19])
+        self.assertEqual(len(shading["stallMetrics"]), 1)
+        self.assertEqual(shading["stallMetrics"][0]["value"], 54.2)
+        self.assertEqual(len(shading["occupancyMetrics"]), 1)
+        self.assertEqual(shading["occupancyMetrics"][0]["value"], 42.0)
+        # Duplicate SM throughput columns remain preserved with distinct 1-based column indices.
+        sm_cols = [m for m in shading["throughputMetrics"] if "sm__throughput" in m["name"]]
+        self.assertEqual([(m["column"], m["value"]) for m in sm_cols], [(2, 34.1), (3, 34.5)])
+
+        # Row misalignment must fail closed.
+        (export_dir / "D3DPERF_EVENTS.xls").write_text(
+            "event_text\ttime_ms\ttime_ms\nFrame\t4.10\t4.05\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "row alignment mismatch"):
+            baseline.parse_nsight_gputrace_export(export_dir)
+
+    def test_run_nsight_trace_wires_staging_and_validates_sdk_receipt(self):
+        build_dir = self.root / "build-ci"
+        exe = build_dir / "tests/MetallicRHITestsMaterial.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"fake-exe")
+        (build_dir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=RelWithDebInfo\n", encoding="utf-8")
+
+        cfg_dir = self.root / "cases"
+        cfg_dir.mkdir()
+        baseline.save(cfg_dir / "Deferred.json", {"name": "Deferred"})
+        baseline.save(cfg_dir / "Cases.json", {
+            "version": 2, "frames": 97, "warmupFrames": 32, "timingFrames": 64,
+            "cases": [{
+                "id": "M04_BrushedMetal-uniform-Deferred", "graph": "Deferred.json",
+                "scene": "dummy.gltf", "output": "Deferred.color", "width": 512, "height": 512,
+                "requiredTiming": ["Deferred", None], "group": "Surface", "backend": "Deferred",
+            }],
+        })
+
+        captured_kwargs = {}
+
+        def fake_execute_capture(**kwargs):
+            captured_kwargs.update(kwargs)
+            out_ns = Path(kwargs["output_dir"])
+            exp_dir = out_ns / "capture/export-0"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            (exp_dir / "REPRO_INFO.xls").write_text("GPU\tRTX 5060\nGPU Clocks\tUnaltered\n", encoding="utf-8")
+            (exp_dir / "D3DPERF_EVENTS.xls").write_text(
+                "event_text\ttime_ms\ttime_ms\nRenderGraphPass: Deferred\t1.50\t1.50\n", encoding="utf-8"
+            )
+            (exp_dir / "GPUTRACE_REGIMES.xls").write_text(
+                "flattened_event_name\tsm__warps_active.avg.pct_of_peak_sustained_active\tsmsp__warp_issue_stalled_long_scoreboard.pct\n"
+                "RenderGraphPass: Deferred\t39.0\t48.5\n", encoding="utf-8"
+            )
+            app_dir = out_ns.parent / "app"
+            baseline.save(app_dir / "MaterialBaseline.json", {
+                "status": "passed", "validation": False, "diagnostic": True, "performanceEligible": False,
+                "shaderDebugMode": "capture", "shaderOptimization": "O1",
+                "cases": [{"id": "M04_BrushedMetal-uniform-Deferred",
+                           "sdkTrace": {"frame": 16, "frames": 1, "complete": True, "artifactVerified": False}}],
+            })
+            return {
+                "manifestPath": str(out_ns / "CaptureManifest.json"),
+                "manifest": {"artifacts": {"tracePath": str(out_ns / "capture/a.ngfx-gputrace"), "traceSha256": "a" * 64}},
+            }
+
+        import types
+        fake_staging = types.SimpleNamespace(execute_capture=fake_execute_capture)
+        ns_out = self.root / "nsight-out"
+        args = baseline.argparse.Namespace(
+            exe=exe, output=ns_out, case_id="M04_BrushedMetal-uniform-Deferred",
+            cases=cfg_dir / "Cases.json", trace_frame=16, architecture="Blackwell GB20x",
+            metric_set_name="Top-Level Triage", clocks="unaltered", shader_profiler=True,
+            max_duration_ms=5000, trace_timeout=180, timeout=360, ngfx=None, nsight_root=None,
+            no_stage=False, ngfx_arg=[],
+        )
+        with patch.object(baseline.importlib.util, "module_from_spec", return_value=fake_staging), \
+                patch.object(baseline.importlib.util, "spec_from_file_location",
+                             return_value=types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda _m: None))):
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = baseline.run_nsight_trace(args)
+        self.assertEqual(captured_kwargs["activity"], "GPU Trace Profiler")
+        self.assertTrue(captured_kwargs["start_with_ngfx_sdk"])
+        self.assertTrue(captured_kwargs["stop_with_ngfx_sdk"])
+        self.assertTrue(captured_kwargs["auto_export"])
+        self.assertIn("--real-time-shader-profiler", captured_kwargs["extra_ngfx_args"])
+        self.assertTrue((ns_out / "NsightHardwareCounters.json").is_file())
+        self.assertEqual(result["counters"]["passBreakdown"][0]["stallMetrics"][0]["value"], 48.5)
+
+
 if __name__ == "__main__":
     unittest.main()
