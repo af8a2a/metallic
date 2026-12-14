@@ -4791,7 +4791,10 @@ public:
                                         require(image.buildDiagnostics == baseline.buildDiagnostics,
                                             phase + ": " + armNames[arm] + " buildDiagnostics mismatch");
                                         for (uint32_t face = 0; face < kLayers; ++face) {
+                                            const bool active = baseline.statistics[face][11] != 0u;
                                             const int64_t stepDelta = coupledStepDelta[face];
+                                            const bool allowRoomPointMappingCacheDelta =
+                                                allowCrossFaceSmrtStepDelta && faceKinds[face] == 2u && active;
                                             const auto sameSignBounded = [&](int64_t delta, int64_t maxAbs) {
                                                 return delta == 0 || ((delta > 0) == (stepDelta > 0) && std::abs(delta) <= maxAbs);
                                             };
@@ -4799,12 +4802,29 @@ public:
                                                 if (c == kVSMWorkMarkPageRequests || c == kVSMWorkMarkReceiverMaskAtomicOrs) { continue; }
                                                 if (image.workload[face][c] != baseline.workload[face][c]) {
                                                     const int64_t delta = int64_t(image.workload[face][c]) - int64_t(baseline.workload[face][c]);
-                                                    const bool coupledLookupCounter = stepDelta != 0 && (
-                                                        (c == kVSMWorkProjectionAtlasLoads && sameSignBounded(delta, std::abs(stepDelta))) ||
-                                                        (c == kVSMWorkProjectionMappedAncestors && sameSignBounded(delta, std::abs(stepDelta))) ||
-                                                        (c == kVSMWorkProjectionMappingLoads && sameSignBounded(delta, 4 * std::abs(stepDelta))) ||
-                                                        (c == kVSMWorkProjectionPageTableLoads && sameSignBounded(delta, 4 * std::abs(stepDelta))));
-                                                    if (coupledLookupCounter) { continue; }
+                                                    // Under VSM_LOCAL_SMRT_STATE_REUSE (PageLookup.slang:211), a 1-ULP
+                                                    // page-boundary shift on a cross-face Room SMRT sample can miss
+                                                    // state.lastPage and execute vsmLookupPropagated with isOwnMapping=true
+                                                    // (delta in projectionMappingLoads only; zero change to images, stats32,
+                                                    // atlas loads, or mapped ancestors).
+                                                    const bool coupledLookupCounter =
+                                                        (stepDelta != 0 && (
+                                                            (c == kVSMWorkProjectionAtlasLoads && sameSignBounded(delta, std::abs(stepDelta))) ||
+                                                            (c == kVSMWorkProjectionMappedAncestors && sameSignBounded(delta, std::abs(stepDelta))) ||
+                                                            (c == kVSMWorkProjectionMappingLoads && sameSignBounded(delta, 4 * std::abs(stepDelta))) ||
+                                                            (c == kVSMWorkProjectionPageTableLoads && sameSignBounded(delta, 4 * std::abs(stepDelta))))) ||
+                                                        (allowRoomPointMappingCacheDelta && c == kVSMWorkProjectionMappingLoads &&
+                                                            std::abs(delta - stepDelta) <= 4);
+                                                    if (coupledLookupCounter) {
+                                                        if (stepDelta == 0 && c == kVSMWorkProjectionMappingLoads) {
+                                                            crossFaceSmrtStepDeltas.push_back({
+                                                                {"face", face}, {"actualMappingLoads", image.workload[face][c]},
+                                                                {"baselineMappingLoads", baseline.workload[face][c]},
+                                                                {"mappingLoadsCacheDelta", delta},
+                                                            });
+                                                        }
+                                                        continue;
+                                                    }
                                                     workDiffs.push_back({{"face", face}, {"counter", kVirtualShadowMapWorkCounterNames[c]},
                                                         {"actual", image.workload[face][c]}, {"baseline", baseline.workload[face][c]},
                                                         {"delta", delta}});
