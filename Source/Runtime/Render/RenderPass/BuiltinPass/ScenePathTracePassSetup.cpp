@@ -436,6 +436,7 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     if (!validateTraversalBackend(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateInlineComputeRoot(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateTrustedSceneParameters(properties(), log)) { return makeError(Error::Unsupported); }
+    if (!validateTextureFeedbackWaveHistogram(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateRayMaterialQueue(properties(), log)) { return makeError(Error::Unsupported); }
     // Brand-new passes have not compiled yet; let RenderGraphExecutor run
@@ -444,7 +445,8 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     if (usesCameraAtmosphere() && (!shadowedSkyKernel_.valid() || !skyDispatchKernel_.valid())) { return compile(context, log); }
     if (inlineComputeRootEnabled(properties()) != compiledInlineComputeRoot_ ||
         trustedSceneParametersEnabled(properties()) != compiledTrustedSceneParameters_ ||
-        boolProperty(properties(), "textureFeedbackWave", false) != compiledTextureFeedbackWaveRequested_) {
+        boolProperty(properties(), "textureFeedbackWave", false) != compiledTextureFeedbackWaveRequested_ ||
+        boolProperty(properties(), "diagnosticTextureFeedbackWaveHistogram", false) != compiledTextureFeedbackWaveHistogramRequested_) {
         return compile(context, log);
     }
     if (rayPipelineEnabled(properties()) != compiledRayPipeline_ ||
@@ -689,6 +691,17 @@ bool ScenePathTracePass::validateTrustedSceneParameters(const RenderGraphPropert
         (properties.contains("diagnosticPixels") ||
             !supportsInlineComputeRoot(properties) || !inlineComputeRootEnabled(properties))) {
         log += "trustedSceneParameters requires inlineComputeRoot on the compute path tracer or visibility-buffer Deferred without path diagnostics\n";
+        return false;
+    }
+    return true;
+}
+
+bool ScenePathTracePass::validateTextureFeedbackWaveHistogram(const RenderGraphProperties& properties, std::string& log) const
+{
+    if (!boolProperty(properties, "diagnosticTextureFeedbackWaveHistogram", false)) { return true; }
+    if (visibilityDeferred_ || !supportsInlineComputeRoot(properties) ||
+        !boolProperty(properties, "textureFeedbackWave", false)) {
+        log += "diagnosticTextureFeedbackWaveHistogram requires textureFeedbackWave on the compute path tracer\n";
         return false;
     }
     return true;

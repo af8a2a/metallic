@@ -33,7 +33,8 @@ std::string resourceKey(const std::filesystem::path& scenePath, const RenderGrap
         std::to_string(properties.value("materialTextureBudgetMiB",2048)) + ":" +
         std::to_string(properties.value("materialTextureMaskMaxDimension",0)) + ":" +
         std::to_string(properties.value("materialTextureRefineDimension",512)) + ":" +
-        std::to_string(properties.value("materialTextureColdFrames",180));
+        std::to_string(properties.value("materialTextureColdFrames",180)) +
+        (properties.value("diagnosticTextureFeedbackWaveHistogram", false) ? ":waveHist1" : "");
 }
 
 void stampSnapshot(
@@ -335,6 +336,22 @@ void SceneResourceManager::discard(const std::shared_ptr<SceneResourceSnapshot>&
     }
     impl_->retiredSnapshots.push_back(snapshot);
     impl_->collectRetired();
+}
+
+std::vector<std::shared_ptr<ScenePathTraceResources>> SceneResourceManager::activePathTraceResources() const
+{
+    std::vector<std::shared_ptr<ScenePathTraceResources>> active;
+    if (impl_ == nullptr) {
+        return active;
+    }
+    active.reserve(impl_->snapshots.size());
+    for (const auto& [key, snapshot] : impl_->snapshots) {
+        (void)key;
+        if (snapshot != nullptr && snapshot->pathTraceResources != nullptr) {
+            active.push_back(snapshot->pathTraceResources);
+        }
+    }
+    return active;
 }
 
 void SceneResourceManager::clear()

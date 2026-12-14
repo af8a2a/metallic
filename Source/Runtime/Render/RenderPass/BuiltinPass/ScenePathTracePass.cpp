@@ -62,9 +62,17 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         log = "ScenePathTracePass requires a device and graphics queue";
         return makeError(Error::InvalidArgument);
     }
+    if (!validateTextureFeedbackWaveHistogram(properties(), log)) { return makeError(Error::Unsupported); }
     const bool textureFeedbackWave = boolProperty(properties(), "textureFeedbackWave", false) &&
         !visibilityDeferred_ && supportsInlineComputeRoot(properties()) && context.device->capabilities().shaderMaximalReconvergence &&
         context.device->capabilities().computeSubgroupBallotArithmetic;
+    const bool textureFeedbackWaveHistogramRequested =
+        boolProperty(properties(), "diagnosticTextureFeedbackWaveHistogram", false);
+    if (textureFeedbackWaveHistogramRequested && !textureFeedbackWave) {
+        log = "diagnosticTextureFeedbackWaveHistogram requires textureFeedbackWave, shaderMaximalReconvergence, and computeSubgroupBallotArithmetic";
+        return makeError(Error::Unsupported);
+    }
+    const bool textureFeedbackWaveHistogram = textureFeedbackWaveHistogramRequested;
     if (!visibilityDeferred_ && (!context.device->capabilities().rayTracingAccelerationStructure ||
         !context.device->capabilities().rayQuery)) {
         log = "ScenePathTracePass requires rayTracingAccelerationStructure and rayQuery capabilities";
@@ -240,6 +248,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         "|inlineComputeRoot=" + (inlineComputeRoot ? "1" : "0") +
         "|trustedSceneParameters=" + (trustedSceneParameters ? "1" : "0") +
         "|textureFeedbackWave=" + (textureFeedbackWave ? "1" : "0") +
+        "|textureFeedbackWaveHistogram=" + (textureFeedbackWaveHistogram ? "1" : "0") +
         "|halfPrecision=" + (boolProperty(properties(), "halfPrecision", true) ? "1" : "0") +
         "|stochasticTextureFiltering=" + (visibilityDeferred_ && boolProperty(properties(), "stochasticTextureFiltering", false) ? "1" : "0") +
         "|terrainVirtualTexture=" + (usesTerrainVirtualTexture() ? "1" : "0") +
@@ -317,6 +326,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         // Legacy fixed/sparse schedules can reuse identical shaders.
         compiledProgramBinning_ = boolProperty(properties(), "programBinning", true);
         compiledTextureFeedbackWaveRequested_ = boolProperty(properties(), "textureFeedbackWave", false);
+        compiledTextureFeedbackWaveHistogramRequested_ = textureFeedbackWaveHistogramRequested;
         return {};
     }
 
@@ -629,6 +639,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         compiledInlineComputeRoot_ = false;
         compiledTrustedSceneParameters_ = false;
         compiledTextureFeedbackWaveRequested_ = boolProperty(properties(), "textureFeedbackWave", false);
+        compiledTextureFeedbackWaveHistogramRequested_ = false;
         compiledSplitPrimaryGuides_ = false;
         compiledWavefrontPathTrace_ = false;
         compiledRayMaterialQueue_ = false;
@@ -974,7 +985,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                     : makeSceneShaderRequest(shaderProgram, jobShaderOptions, defines);
                 specializationConstants = sceneShaderSpecializationConstants(shaderProgram, jobShaderOptions, defines);
             }
-            const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
+            const PathTraceShaderPolicy sourcePolicy{
+                inlineComputeRoot, trustedSceneParameters, textureFeedbackWave, textureFeedbackWaveHistogram};
             applyPathTraceShaderPolicy(request, sourcePolicy);
             if (!job.standaloneDeferredStage) {
                 if (!visibilityDeferred_ &&
@@ -1124,7 +1136,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     if (splitPrimaryGuides && !primaryGuidesProgram_.valid()) {
         const SlangMacroDefine defines[] = {{"METALLIC_PT_SINGLE_SAMPLE", "1"}};
         auto request = makeOpenPBRPrimarySplitShaderRequest(shaderOptions, defines, true);
-        const PathTraceShaderPolicy sourcePolicy{inlineComputeRoot, trustedSceneParameters, textureFeedbackWave};
+        const PathTraceShaderPolicy sourcePolicy{
+            inlineComputeRoot, trustedSceneParameters, textureFeedbackWave, textureFeedbackWaveHistogram};
         applyPathTraceShaderPolicy(request, sourcePolicy);
         const ShaderRequestView source(request);
         std::shared_ptr<const MaterialExecutableArtifact> artifact;
@@ -1225,6 +1238,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     compiledInlineComputeRoot_ = inlineComputeRoot;
     compiledTrustedSceneParameters_ = trustedSceneParameters;
     compiledTextureFeedbackWaveRequested_ = boolProperty(properties(), "textureFeedbackWave", false);
+    compiledTextureFeedbackWaveHistogramRequested_ = textureFeedbackWaveHistogramRequested;
     compiledSplitPrimaryGuides_ = splitPrimaryGuides;
     compiledWavefrontPathTrace_ = wavefrontPathTrace;
     compiledRayMaterialQueue_ = rayMaterialQueue;
@@ -2151,7 +2165,8 @@ Result<> ScenePathTracePass::ensureDeferredDebugProgram(std::string& log)
     }
     appendMaterialCoverageShaderRequest(request, compiledShaderOptions_);
     const PathTraceShaderPolicy sourcePolicy{
-        compiledInlineComputeRoot_, compiledTrustedSceneParameters_, compiledTextureFeedbackWaveRequested_};
+        compiledInlineComputeRoot_, compiledTrustedSceneParameters_, compiledTextureFeedbackWaveRequested_,
+        compiledTextureFeedbackWaveHistogramRequested_};
     applyPathTraceShaderPolicy(request, sourcePolicy);
     const ShaderRequestView source(request);
     std::shared_ptr<const MaterialExecutableArtifact> artifact;
@@ -2199,7 +2214,8 @@ Result<> ScenePathTracePass::ensureDeferredOitProgram(std::string& log)
     }
     appendMaterialCoverageShaderRequest(request, compiledShaderOptions_);
     const PathTraceShaderPolicy sourcePolicy{
-        compiledInlineComputeRoot_, compiledTrustedSceneParameters_, compiledTextureFeedbackWaveRequested_};
+        compiledInlineComputeRoot_, compiledTrustedSceneParameters_, compiledTextureFeedbackWaveRequested_,
+        compiledTextureFeedbackWaveHistogramRequested_};
     applyPathTraceShaderPolicy(request, sourcePolicy);
     const ShaderRequestView source(request);
     std::shared_ptr<const MaterialExecutableArtifact> artifact;

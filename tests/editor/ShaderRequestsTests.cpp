@@ -1304,6 +1304,17 @@ TEST(ShaderRequests, PathTraceSharedPolicyPreservesExplicitLegacyAndUntrustedReq
     EXPECT_EQ(untrusted.rootTransport(), ParameterTransport::InlinePush);
     EXPECT_EQ(untrusted.userPushDataSize(), 24u);
     EXPECT_EQ(PathTraceShaderPolicy{}.userPushDataSize(), 24u);
+    const PathTraceShaderPolicy waveHist{.textureFeedbackWave = true, .textureFeedbackWaveHistogram = true};
+    auto waveHistRequest = makePathTraceShaderRequest(program, options, {&single, 1}, waveHist);
+    const auto parsed = parsePathTraceShaderPolicy(waveHistRequest);
+    ASSERT_TRUE(parsed);
+    EXPECT_TRUE(parsed->textureFeedbackWave);
+    EXPECT_TRUE(parsed->textureFeedbackWaveHistogram);
+    const PathTraceShaderPolicy invalidHist{.textureFeedbackWave = false, .textureFeedbackWaveHistogram = true};
+    EXPECT_THROW((void)makePathTraceShaderRequest(program, options, {&single, 1}, invalidHist), std::invalid_argument);
+    auto malformed = makePathTraceShaderRequest(program, options, {&single, 1});
+    malformed.defines.emplace_back("METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM", "1");
+    EXPECT_FALSE(parsePathTraceShaderPolicy(malformed));
 }
 
 TEST(ShaderRequests, SingleSampleGuideWarmupRetainsBothRuntimePolicies)

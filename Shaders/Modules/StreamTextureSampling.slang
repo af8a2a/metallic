@@ -22,6 +22,13 @@ public bool streamTextureDemandEnabled(TextureSamplingMetadata metadata)
     return (metadata.residentFirstMipAndFlags & 0x80000000u) != 0u;
 }
 
+#if METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM && !METALLIC_TEXTURE_FEEDBACK_WAVE
+#error METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM requires METALLIC_TEXTURE_FEEDBACK_WAVE
+#endif
+
+public static const uint kTextureFeedbackWaveHistogramBuckets = 64u;
+public static const uint kTextureFeedbackWaveHistogramWords = 4u + 2u * kTextureFeedbackWaveHistogramBuckets;
+
 // The caller validates the record and all participating lanes use the same buffer.
 // The wave permutation is restricted to compute entries with maximal reconvergence.
 public void recordTextureDemand(RWStructuredBuffer<uint> demandMip, RWStructuredBuffer<uint> demandHits,
@@ -29,9 +36,17 @@ public void recordTextureDemand(RWStructuredBuffer<uint> demandMip, RWStructured
 {
 #if METALLIC_TEXTURE_FEEDBACK_WAVE
     bool pending = true;
+#if METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM
+    uint activeLanes = WaveActiveCountBits(true);
+    uint subgroupSize = WaveGetLaneCount();
+    uint distinctKeys = 0u;
+#endif
     for (;;) {
         uint key = WaveActiveMin(pending ? textureIndex : 0xffffffffu);
         if (key == 0xffffffffu) { break; }
+#if METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM
+        distinctKeys += 1u;
+#endif
         bool selected = pending && textureIndex == key;
         uint mip = WaveActiveMin(selected ? wantedMip : 0xffffffffu);
         uint hits = WaveActiveSum(selected ? 1u : 0u);
@@ -42,6 +57,25 @@ public void recordTextureDemand(RWStructuredBuffer<uint> demandMip, RWStructured
         }
         pending = pending && !selected;
     }
+#if METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM
+    if (WaveIsFirstLane() && distinctKeys > 0u) {
+        uint totalWords = 0u;
+        uint stride = 0u;
+        demandHits.GetDimensions(totalWords, stride);
+        if (totalWords >= kTextureFeedbackWaveHistogramWords) {
+            uint base = totalWords - kTextureFeedbackWaveHistogramWords;
+            uint ignored;
+            InterlockedAdd(demandHits[base + 0u], 1u, ignored);
+            InterlockedAdd(demandHits[base + 1u], activeLanes, ignored);
+            InterlockedAdd(demandHits[base + 2u], distinctKeys, ignored);
+            InterlockedMax(demandHits[base + 3u], subgroupSize, ignored);
+            uint keyBucket = min(distinctKeys, kTextureFeedbackWaveHistogramBuckets) - 1u;
+            uint laneBucket = min(max(activeLanes, 1u), kTextureFeedbackWaveHistogramBuckets) - 1u;
+            InterlockedAdd(demandHits[base + 4u + keyBucket], 1u, ignored);
+            InterlockedAdd(demandHits[base + 4u + kTextureFeedbackWaveHistogramBuckets + laneBucket], 1u, ignored);
+        }
+    }
+#endif
 #else
     uint ignored;
     InterlockedMin(demandMip[textureIndex], wantedMip, ignored);

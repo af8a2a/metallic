@@ -118,6 +118,15 @@ Result<> ScenePathTracePass::execute(RenderGraphExecutionContext& context)
         spdlog::error("ScenePathTracePass textureFeedbackWave changed without recompiling the graph");
         return makeError(Error::InvalidArgument);
     }
+    if (!validateTextureFeedbackWaveHistogram(context.properties(), splitLog)) {
+        spdlog::error("{}", splitLog);
+        return makeError(Error::Unsupported);
+    }
+    if (boolProperty(context.properties(), "diagnosticTextureFeedbackWaveHistogram", false) !=
+        compiledTextureFeedbackWaveHistogramRequested_) {
+        spdlog::error("ScenePathTracePass diagnosticTextureFeedbackWaveHistogram changed without recompiling the graph");
+        return makeError(Error::InvalidArgument);
+    }
     if (errorProgram_.valid()) {
         for (const char* name : {"color", "albedo", "specularAlbedo", "normalRoughness",
                 "motionVectors", "deviceDepth", "alphaBlendMask", "linearDepth", "specularHitDistance", "depth"}) {

@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <vector>
 
 namespace metallic::render {
 
@@ -37,6 +38,7 @@ public:
         scene::SceneLoadProgress& progress,
         std::string& log);
     void discard(const std::shared_ptr<SceneResourceSnapshot>& snapshot);
+    std::vector<std::shared_ptr<ScenePathTraceResources>> activePathTraceResources() const;
 
     void clear();
 
