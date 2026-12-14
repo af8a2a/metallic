@@ -3,6 +3,7 @@
 #include "Runtime/Scene/ScenePicker.h"
 #include "Runtime/Render/Core/OpenEXRColor.h"
 #include "Runtime/Render/Environment/OpenEXRDecode.h"
+#include "Runtime/Task/TaskSystem.h"
 
 #include <gtest/gtest.h>
 
@@ -1121,6 +1122,12 @@ TEST(OpenEXRColor, SceneLoaderMaterialTexturesAndRepoAssets)
 {
     using namespace metallic::render::color;
 
+    const auto taskInit = metallic::task::initializeTaskSystem({.workerCount = 2});
+    ASSERT_TRUE(taskInit.has_value()) << taskInit.error().message;
+    struct TaskShutdownGuard {
+        ~TaskShutdownGuard() { metallic::task::shutdownTaskSystem(); }
+    } taskShutdownGuard;
+
     ScopedTempDirectory tmp("openexr_scene_loader");
 
     // 4x4 FLOAT Display-P3 EXR baseColorTexture with HDR (>1.0) values to confirm no uint8 quantization/clamping.
@@ -1292,6 +1299,10 @@ TEST(OpenEXRColor, SceneLoaderMaterialTexturesAndRepoAssets)
         metallicFreeOpenEXRPixels(pixels);
     }
 #else
+    (void)sumR;
+    (void)sumG;
+    (void)sumB;
+    (void)sumA;
     EXPECT_TRUE(p3Image.decodedMips.empty());
     EXPECT_NE(p3Image.decodeWarning.find("unavailable"), std::string::npos) << p3Image.decodeWarning;
 #endif

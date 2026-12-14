@@ -249,10 +249,11 @@ static exr_result_t metallicDecodeChunkToRgba(
     for (int i = 0; i < decoder.channel_count; ++i) {
         exr_coding_channel_info_t* ch = &decoder.channels[i];
         int slot = metallicMatchChannelSlot(ch->channel_name);
+        int isLuma = 0;
         if (slot == 4) {
             if (!hasRgb) {
                 slot = 0;
-                *outSawLuma = 1;
+                isLuma = 1;
             } else {
                 slot = -1;
             }
@@ -261,7 +262,8 @@ static exr_result_t metallicDecodeChunkToRgba(
             (ch->data_type == EXR_PIXEL_HALF || ch->data_type == EXR_PIXEL_FLOAT) &&
             ch->x_samples == 1 && ch->y_samples == 1) {
             assigned[slot] = 1;
-            if (slot < 3) { *outSawRgb = 1; }
+            if (isLuma) { *outSawLuma = 1; }
+            else if (slot < 3) { *outSawRgb = 1; }
             if (slot == 3) { *outSawAlpha = 1; }
             ch->user_data_type = EXR_PIXEL_FLOAT;
             ch->user_bytes_per_element = (int16_t)sizeof(float);

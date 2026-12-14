@@ -258,6 +258,15 @@ bool probeMaterialTextureGPU(
         log = "Failed to initialize TextureResourceProbe command objects";
         return false;
     }
+    const BufferBarrierDesc ready{
+        .buffer = output.get(),
+        .before = {},
+        .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+    };
+    if (!commands->synchronize({.buffers = {&ready, 1}})) {
+        log = "Failed to synchronize TextureResourceProbe output buffer";
+        return false;
+    }
     const ComputeDispatchBinding bindings[] = {
         {.binding = METALLIC_RESOURCE_MEMBER(TextureProbeResourceParameters, textures),
          .textureViews = {resources.materialTextureViews().data(), resources.materialTextureCount()}},
@@ -265,7 +274,7 @@ bool probeMaterialTextureGPU(
     };
     const uint32_t push[4] = {textureIndex, mip, flags, 0u};
     if (!program.dispatch({.commandBuffer = commands.get(), .bindings = {bindings, 2},
-            .pushConstants = push, .pushConstantSize = sizeof(push)}) ||
+            .pushData = push, .pushDataSize = sizeof(push)}) ||
         !commands->end()) {
         log = "Failed to record TextureResourceProbe dispatch";
         return false;
