@@ -38,16 +38,19 @@ struct MeshletStreamLatencyHistogram {
     {
         MeshletStreamLatencySummary result{.count = count};
         if (count == 0) { return result; }
-        const auto quantile = [&](uint64_t percent) {
-            const uint64_t rank = (count * percent + 99) / 100;
-            uint64_t sum = 0;
-            for (size_t i = 0; i < bins.size(); ++i) {
-                sum += bins[i];
-                if (sum >= rank) { return i + 1 == bins.size() ? double(maximumMicroseconds) / 1000.0 : double(i); }
-            }
-            return 0.0;
-        };
-        result.p50 = quantile(50); result.p95 = quantile(95); result.p99 = quantile(99);
+        const uint64_t rank50 = (count * 50 + 99) / 100;
+        const uint64_t rank95 = (count * 95 + 99) / 100;
+        const uint64_t rank99 = (count * 99 + 99) / 100;
+        bool have50 = false, have95 = false, have99 = false;
+        uint64_t sum = 0;
+        for (size_t i = 0; i < bins.size(); ++i) {
+            sum += bins[i];
+            if (sum < rank50) { continue; }
+            const double value = i + 1 == bins.size() ? double(maximumMicroseconds) / 1000.0 : double(i);
+            if (!have50) { result.p50 = value; have50 = true; }
+            if (!have95 && sum >= rank95) { result.p95 = value; have95 = true; }
+            if (!have99 && sum >= rank99) { result.p99 = value; have99 = true; break; }
+        }
         result.maximum = double(maximumMicroseconds) / 1000.0;
         result.mean = double(totalMicroseconds) / double(count) / 1000.0;
         return result;
@@ -57,6 +60,13 @@ struct MeshletStreamLatencyHistogram {
 enum class MeshletStreamLatencyStage : uint32_t {
     Feedback, Admission, IOQueue, Decode, ReadyToUpload, UploadToDrawable,
     DemandToDrawable, PrefetchToDrawable, Count
+};
+
+struct MeshletStreamDemandLatencySummary {
+    bool enabled = false;
+    MeshletStreamLatencySummary demandToDrawable;
+    uint32_t pendingDemand = 0, pendingPrefetch = 0;
+    uint64_t abandonedDemand = 0, abandonedPrefetch = 0;
 };
 
 struct MeshletStreamLatencySnapshot {
@@ -77,6 +87,13 @@ public:
         uint64_t demandTime = 0, demandFrame = 0;
         uint64_t admissionTime = 0, enqueueTime = 0, uploadTime = 0;
     };
+    struct RequestBatchContext {
+        uint64_t sourceTime = 0;
+        uint64_t feedbackTime = 0;
+        uint64_t cpuFrame = 0;
+        uint64_t demandFrame = 0;
+        uint64_t dueFrame = 0;
+    };
     std::array<MeshletStreamLatencyHistogram, size_t(MeshletStreamLatencyStage::Count)> stages{};
     MeshletStreamLatencyHistogram demandFrames;
     std::array<std::array<uint64_t, 2>, 256> frameTimes{};
@@ -96,49 +113,47 @@ public:
     Request* find(uint32_t page)
     {
         const uint32_t slot = findSlot(page);
-        return slot == kInvalid ? nullptr : &entries_[slot].request;
+        if (slot == kInvalid) { return nullptr; }
+        requests_[slot].lastSeenFrame = hotSlots_[slot].lastSeenFrame;
+        return &requests_[slot];
+    }
+
+    RequestBatchContext beginRequestBatch(uint64_t sourceFrame, uint64_t cpuFrame,
+        uint64_t now = meshletStreamTimeMicroseconds()) const noexcept
+    {
+        const auto& stamp = frameTimes[sourceFrame % frameTimes.size()];
+        const uint64_t sourceTime = stamp[0] == sourceFrame && stamp[1] != 0 ? stamp[1] : now;
+        return RequestBatchContext{
+            .sourceTime = sourceTime,
+            .feedbackTime = now,
+            .cpuFrame = cpuFrame,
+            .demandFrame = std::min(sourceFrame, cpuFrame),
+            .dueFrame = cpuFrame + maxAgeFrames_ + 1,
+        };
+    }
+
+    // Hot steady-state path touches only the 16-byte HotSlot (one cache line) and
+    // avoids vector mutations or cold Request/ExpiryNode loads for already-tracked pages.
+    void requestInBatch(const RequestBatchContext& batch, uint32_t page, bool prefetch)
+    {
+        const uint32_t slot = findSlot(page);
+        if (slot != kInvalid) [[likely]] {
+            HotSlot& hot = hotSlots_[slot];
+            hot.lastSeenFrame = batch.cpuFrame;
+            const uint8_t needed = HotSlot::kActive | HotSlot::kScheduled |
+                HotSlot::kHasFirstTime | (prefetch ? 0u : HotSlot::kHasDemandTime);
+            if ((hot.flags & needed) == needed) [[likely]] {
+                return;
+            }
+        }
+        requestInBatchSlow(batch, page, prefetch, slot);
     }
 
     // One timestamp per feedback batch. Callers without a batch retain the old API.
     void request(uint32_t page, uint64_t sourceFrame, uint64_t cpuFrame, bool prefetch,
         uint64_t now = meshletStreamTimeMicroseconds())
     {
-        const auto& stamp = frameTimes[sourceFrame % frameTimes.size()];
-        const uint64_t sourceTime = stamp[0] == sourceFrame && stamp[1] != 0 ? stamp[1] : now;
-        uint32_t slot = findSlot(page);
-        if (slot == kInvalid) {
-            const size_t block = page / kIndexBlockSize;
-            if (block >= indexBlocks_.size()) { indexBlocks_.resize(block + 1); }
-            if (!indexBlocks_[block]) {
-                indexBlocks_[block] = std::make_unique<IndexBlock>();
-                indexBlocks_[block]->fill(kInvalid);
-            }
-            if (freeSlots_.empty()) {
-                slot = static_cast<uint32_t>(entries_.size());
-                entries_.emplace_back();
-            } else {
-                slot = freeSlots_.back();
-                freeSlots_.pop_back();
-                entries_[slot] = {};
-            }
-            entries_[slot].active = true;
-            entries_[slot].page = page;
-            (*indexBlocks_[block])[page % kIndexBlockSize] = slot;
-        }
-        auto& entry = entries_[slot];
-        auto& request = entry.request;
-        if (request.firstTime == 0) {
-            request.firstTime = sourceTime; request.feedbackTime = now;
-            observe(MeshletStreamLatencyStage::Feedback, sourceTime, now);
-        }
-        request.lastSeenFrame = cpuFrame;
-        if (!prefetch && request.demandTime == 0) {
-            request.demandTime = sourceTime; request.demandFrame = std::min(sourceFrame, cpuFrame);
-        }
-        const uint64_t due = cpuFrame + maxAgeFrames_ + 1;
-        // Renew lazily when the existing event becomes due; repeated demand only
-        // updates lastSeenFrame instead of relinking thousands of entries per frame.
-        if (!entry.scheduled) { schedule(slot, due); }
+        requestInBatch(beginRequestBatch(sourceFrame, cpuFrame, now), page, prefetch);
     }
 
     // Visit only due buckets. A protected overdue request is checked next frame,
@@ -156,12 +171,12 @@ public:
             uint32_t count = expiryCounts_[bucket];
             while (count-- != 0) {
                 const uint32_t slot = expiryHeads_[bucket];
-                auto& entry = entries_[slot];
-                const uint64_t due = std::max(entry.dueFrame, entry.request.lastSeenFrame + maxAgeFrames_ + 1);
+                const HotSlot& hot = hotSlots_[slot];
+                const uint64_t due = std::max(expiryNodes_[slot].dueFrame, hot.lastSeenFrame + maxAgeFrames_ + 1);
                 unlink(slot);
                 if (due > frame) { schedule(slot, due); }
-                else if (isInFlight(entry.page)) { schedule(slot, frame + 1); }
-                else { abandon(entry.page); }
+                else if (isInFlight(hot.page)) { schedule(slot, frame + 1); }
+                else { abandonSlot(slot); }
             }
         }
         expiryFrame_ = frame;
@@ -171,15 +186,14 @@ public:
     {
         const uint32_t slot = findSlot(page);
         if (slot == kInvalid) { return; }
-        if (entries_[slot].request.demandTime != 0) { ++abandonedDemand; } else { ++abandonedPrefetch; }
-        retire(slot);
+        abandonSlot(slot);
     }
 
     void complete(uint32_t page, uint64_t frame, uint64_t now = meshletStreamTimeMicroseconds())
     {
         const uint32_t slot = findSlot(page);
         if (slot == kInvalid) { return; }
-        const auto& request = entries_[slot].request;
+        const auto& request = requests_[slot];
         observe(MeshletStreamLatencyStage::UploadToDrawable, request.uploadTime, now);
         if (request.demandTime != 0) {
             observe(MeshletStreamLatencyStage::DemandToDrawable, request.demandTime, now);
@@ -192,6 +206,20 @@ public:
             observe(MeshletStreamLatencyStage::PrefetchToDrawable, request.firstTime, now);
         }
         retire(slot);
+    }
+
+    // Fixed-cost cumulative demand->drawable summary for per-frame telemetry export.
+    // Never scans tracked slots.
+    MeshletStreamDemandLatencySummary demandLatencySummary() const
+    {
+        return MeshletStreamDemandLatencySummary{
+            .enabled = true,
+            .demandToDrawable = stages[size_t(MeshletStreamLatencyStage::DemandToDrawable)].summary(),
+            .pendingDemand = pendingDemandCount_,
+            .pendingPrefetch = pendingPrefetchCount_,
+            .abandonedDemand = abandonedDemand,
+            .abandonedPrefetch = abandonedPrefetch,
+        };
     }
 
     // Exact millisecond percentiles over the last 64 completed demand requests,
@@ -228,15 +256,21 @@ public:
         MeshletStreamLatencySnapshot result{.enabled = true};
         for (size_t i = 0; i < stages.size(); ++i) { result.milliseconds[i] = stages[i].summary(); }
         result.demandFrames = demandFrames.summary();
-        result.abandonedDemand = abandonedDemand; result.abandonedPrefetch = abandonedPrefetch;
-        for (const auto& entry : entries_) {
-            if (!entry.active) { continue; }
-            const auto& request = entry.request;
-            if (request.demandTime != 0) {
-                ++result.pendingDemand;
-                result.oldestPendingDemandMilliseconds = std::max(result.oldestPendingDemandMilliseconds,
-                    double(now - request.demandTime) / 1000.0);
-            } else { ++result.pendingPrefetch; }
+        result.pendingDemand = pendingDemandCount_;
+        result.pendingPrefetch = pendingPrefetchCount_;
+        result.abandonedDemand = abandonedDemand;
+        result.abandonedPrefetch = abandonedPrefetch;
+        if (pendingDemandCount_ != 0) {
+            for (size_t slot = 0; slot < hotSlots_.size(); ++slot) {
+                const uint8_t flags = hotSlots_[slot].flags;
+                if ((flags & (HotSlot::kActive | HotSlot::kHasDemandTime)) !=
+                    (HotSlot::kActive | HotSlot::kHasDemandTime)) { continue; }
+                const uint64_t demandTime = requests_[slot].demandTime;
+                if (now >= demandTime) {
+                    result.oldestPendingDemandMilliseconds = std::max(result.oldestPendingDemandMilliseconds,
+                        double(now - demandTime) / 1000.0);
+                }
+            }
         }
         return result;
     }
@@ -246,64 +280,136 @@ private:
     static constexpr uint32_t kIndexBlockSize = 1024;
     static constexpr uint32_t kExpiryBuckets = 256;
     using IndexBlock = std::array<uint32_t, kIndexBlockSize>;
-    struct Entry {
-        Request request;
-        uint64_t dueFrame = 0;
-        uint32_t page = kInvalid, previous = kInvalid, next = kInvalid;
-        bool active = false, scheduled = false;
+    struct HotSlot {
+        static constexpr uint8_t kActive = 1u << 0;
+        static constexpr uint8_t kScheduled = 1u << 1;
+        static constexpr uint8_t kHasFirstTime = 1u << 2;
+        static constexpr uint8_t kHasDemandTime = 1u << 3;
+        uint64_t lastSeenFrame = 0;
+        uint32_t page = kInvalid;
+        uint8_t flags = 0;
     };
+    static_assert(sizeof(HotSlot) == 16);
+    struct ExpiryNode {
+        uint64_t dueFrame = 0;
+        uint32_t previous = kInvalid, next = kInvalid;
+    };
+    static_assert(sizeof(ExpiryNode) == 16);
     std::vector<std::unique_ptr<IndexBlock>> indexBlocks_;
-    std::vector<Entry> entries_;
+    std::vector<HotSlot> hotSlots_;
+    std::vector<ExpiryNode> expiryNodes_;
+    std::vector<Request> requests_;
     std::vector<uint32_t> freeSlots_;
     std::array<uint32_t, kExpiryBuckets> expiryHeads_, expiryTails_, expiryCounts_{};
     uint64_t expiryFrame_ = 0, maxAgeFrames_ = 8;
+    uint32_t pendingDemandCount_ = 0, pendingPrefetchCount_ = 0;
     struct RecentDemandSample { uint64_t completedTime = 0, microseconds = 0; };
     std::array<RecentDemandSample, 64> recentDemand_{};
     size_t recentDemandCursor_ = 0;
 
-    uint32_t findSlot(uint32_t page) const
+    uint32_t findSlot(uint32_t page) const noexcept
     {
         const size_t block = page / kIndexBlockSize;
         if (block >= indexBlocks_.size() || !indexBlocks_[block]) { return kInvalid; }
         return (*indexBlocks_[block])[page % kIndexBlockSize];
     }
 
+    void requestInBatchSlow(const RequestBatchContext& batch, uint32_t page, bool prefetch, uint32_t slot)
+    {
+        if (slot == kInvalid) {
+            const size_t block = page / kIndexBlockSize;
+            if (block >= indexBlocks_.size()) { indexBlocks_.resize(block + 1); }
+            if (!indexBlocks_[block]) {
+                indexBlocks_[block] = std::make_unique<IndexBlock>();
+                indexBlocks_[block]->fill(kInvalid);
+            }
+            if (freeSlots_.empty()) {
+                slot = static_cast<uint32_t>(hotSlots_.size());
+                hotSlots_.emplace_back();
+                expiryNodes_.emplace_back();
+                requests_.emplace_back();
+            } else {
+                slot = freeSlots_.back();
+                freeSlots_.pop_back();
+                hotSlots_[slot] = {};
+                expiryNodes_[slot] = {};
+                requests_[slot] = {};
+            }
+            hotSlots_[slot].page = page;
+            hotSlots_[slot].flags = HotSlot::kActive;
+            (*indexBlocks_[block])[page % kIndexBlockSize] = slot;
+            ++pendingPrefetchCount_;
+        }
+        HotSlot& hot = hotSlots_[slot];
+        Request& request = requests_[slot];
+        if ((hot.flags & HotSlot::kHasFirstTime) == 0) {
+            request.firstTime = batch.sourceTime;
+            request.feedbackTime = batch.feedbackTime;
+            if (batch.sourceTime != 0) { hot.flags |= HotSlot::kHasFirstTime; }
+            observe(MeshletStreamLatencyStage::Feedback, batch.sourceTime, batch.feedbackTime);
+        }
+        hot.lastSeenFrame = batch.cpuFrame;
+        request.lastSeenFrame = batch.cpuFrame;
+        if (!prefetch && (hot.flags & HotSlot::kHasDemandTime) == 0) {
+            request.demandTime = batch.sourceTime;
+            request.demandFrame = batch.demandFrame;
+            if (batch.sourceTime != 0) {
+                hot.flags |= HotSlot::kHasDemandTime;
+                --pendingPrefetchCount_;
+                ++pendingDemandCount_;
+            }
+        }
+        // Renew lazily when the existing event becomes due; repeated demand only
+        // updates lastSeenFrame instead of relinking thousands of entries per frame.
+        if ((hot.flags & HotSlot::kScheduled) == 0) { schedule(slot, batch.dueFrame); }
+    }
+
     void unlink(uint32_t slot)
     {
-        auto& entry = entries_[slot];
-        if (!entry.scheduled) { return; }
-        const uint32_t bucket = static_cast<uint32_t>(entry.dueFrame % kExpiryBuckets);
-        if (entry.previous != kInvalid) { entries_[entry.previous].next = entry.next; }
-        else { expiryHeads_[bucket] = entry.next; }
-        if (entry.next != kInvalid) { entries_[entry.next].previous = entry.previous; }
-        else { expiryTails_[bucket] = entry.previous; }
+        HotSlot& hot = hotSlots_[slot];
+        if ((hot.flags & HotSlot::kScheduled) == 0) { return; }
+        ExpiryNode& node = expiryNodes_[slot];
+        const uint32_t bucket = static_cast<uint32_t>(node.dueFrame % kExpiryBuckets);
+        if (node.previous != kInvalid) { expiryNodes_[node.previous].next = node.next; }
+        else { expiryHeads_[bucket] = node.next; }
+        if (node.next != kInvalid) { expiryNodes_[node.next].previous = node.previous; }
+        else { expiryTails_[bucket] = node.previous; }
         --expiryCounts_[bucket];
-        entry.previous = entry.next = kInvalid;
-        entry.scheduled = false;
+        node.previous = node.next = kInvalid;
+        hot.flags &= ~HotSlot::kScheduled;
     }
 
     void schedule(uint32_t slot, uint64_t due)
     {
         unlink(slot);
-        auto& entry = entries_[slot];
+        ExpiryNode& node = expiryNodes_[slot];
         const uint32_t bucket = static_cast<uint32_t>(due % kExpiryBuckets);
-        entry.dueFrame = due;
-        entry.previous = expiryTails_[bucket];
-        if (entry.previous != kInvalid) { entries_[entry.previous].next = slot; }
+        node.dueFrame = due;
+        node.previous = expiryTails_[bucket];
+        if (node.previous != kInvalid) { expiryNodes_[node.previous].next = slot; }
         else { expiryHeads_[bucket] = slot; }
         expiryTails_[bucket] = slot;
         ++expiryCounts_[bucket];
-        entry.scheduled = true;
+        hotSlots_[slot].flags |= HotSlot::kScheduled;
+    }
+
+    void abandonSlot(uint32_t slot)
+    {
+        if ((hotSlots_[slot].flags & HotSlot::kHasDemandTime) != 0) { ++abandonedDemand; }
+        else { ++abandonedPrefetch; }
+        retire(slot);
     }
 
     void retire(uint32_t slot)
     {
-        auto& entry = entries_[slot];
+        HotSlot& hot = hotSlots_[slot];
         // Intrusive removal cancels the only expiry event before slot reuse.
         // No stale event can address a subsequent request at this slot/page ID.
         unlink(slot);
-        (*indexBlocks_[entry.page / kIndexBlockSize])[entry.page % kIndexBlockSize] = kInvalid;
-        entry.active = false;
+        if ((hot.flags & HotSlot::kHasDemandTime) != 0) { --pendingDemandCount_; }
+        else { --pendingPrefetchCount_; }
+        (*indexBlocks_[hot.page / kIndexBlockSize])[hot.page % kIndexBlockSize] = kInvalid;
+        hot.flags = 0;
         freeSlots_.push_back(slot);
     }
 
