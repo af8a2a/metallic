@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -905,16 +906,16 @@ public:
     {
         const render::TextureHandle tex = context.outputTexture("tex");
         if (!tex.valid() || !tex.texture()) { return render::makeError(render::Error::InvalidArgument); }
-        const float r0 = context.properties().value("r0", 0.25f);
-        const float g0 = context.properties().value("g0", 0.50f);
-        const float r1 = context.properties().value("r1", 0.75f);
-        const float g1 = context.properties().value("g1", 0.25f);
+        const float r0 = static_cast<float>(context.properties().value("r0", 64u)) / 255.0f;
+        const float g0 = static_cast<float>(context.properties().value("g0", 128u)) / 255.0f;
+        const float r1 = static_cast<float>(context.properties().value("r1", 192u)) / 255.0f;
+        const float g1 = static_cast<float>(context.properties().value("g1", 64u)) / 255.0f;
         if (auto r = context.commandBuffer().clearColorTexture(*tex.texture(), render::TextureLayout::TransferDestination,
-                render::ColorValue{r0, g0, 0.125f, 1.0f}, {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}); !r) {
+                render::ColorValue{r0, g0, 32.0f / 255.0f, 1.0f}, {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}); !r) {
             return r;
         }
         return context.commandBuffer().clearColorTexture(*tex.texture(), render::TextureLayout::TransferDestination,
-            render::ColorValue{r1, g1, 0.375f, 1.0f}, {.baseMip = 0, .mipCount = 1, .baseLayer = 1, .layerCount = 1});
+            render::ColorValue{r1, g1, 96.0f / 255.0f, 1.0f}, {.baseMip = 0, .mipCount = 1, .baseLayer = 1, .layerCount = 1});
     }
 };
 
@@ -961,16 +962,16 @@ public:
         if (!tex.valid() || !tex.texture() || !done.valid() || !done.buffer() || !staging_) {
             return render::makeError(render::Error::InvalidArgument);
         }
-        const float r2 = context.properties().value("r2", 0.50f);
-        const float g2 = context.properties().value("g2", 0.75f);
-        const float r3 = context.properties().value("r3", 1.00f);
-        const float g3 = context.properties().value("g3", 0.50f);
+        const float r2 = static_cast<float>(context.properties().value("r2", 128u)) / 255.0f;
+        const float g2 = static_cast<float>(context.properties().value("g2", 192u)) / 255.0f;
+        const float r3 = static_cast<float>(context.properties().value("r3", 255u)) / 255.0f;
+        const float g3 = static_cast<float>(context.properties().value("g3", 128u)) / 255.0f;
         if (auto r = context.commandBuffer().clearColorTexture(*tex.texture(), render::TextureLayout::TransferDestination,
-                render::ColorValue{r2, g2, 0.625f, 1.0f}, {.baseMip = 1, .mipCount = 1, .baseLayer = 0, .layerCount = 1}); !r) {
+                render::ColorValue{r2, g2, 160.0f / 255.0f, 1.0f}, {.baseMip = 1, .mipCount = 1, .baseLayer = 0, .layerCount = 1}); !r) {
             return r;
         }
         if (auto r = context.commandBuffer().clearColorTexture(*tex.texture(), render::TextureLayout::TransferDestination,
-                render::ColorValue{r3, g3, 0.875f, 1.0f}, {.baseMip = 1, .mipCount = 1, .baseLayer = 1, .layerCount = 1}); !r) {
+                render::ColorValue{r3, g3, 224.0f / 255.0f, 1.0f}, {.baseMip = 1, .mipCount = 1, .baseLayer = 1, .layerCount = 1}); !r) {
             return r;
         }
         auto srcSlice = staging_->slice({0, 16});
@@ -1247,11 +1248,11 @@ public:
 
         RenderGraph graph;
         graph.setName("Execution viewer / subresource aliasing");
-        graph.addNode("ViewerSubresourceTexInitPass", "WriteTexA0", {{"r0", 0.25f}, {"g0", 0.50f}, {"r1", 0.75f}, {"g1", 0.25f}});
-        graph.addNode("ViewerSubresourceTexMip1Pass", "WriteTexA1", {{"r2", 0.50f}, {"g2", 0.75f}, {"r3", 1.00f}, {"g3", 0.50f}});
+        graph.addNode("ViewerSubresourceTexInitPass", "WriteTexA0", {{"r0", 64u}, {"g0", 128u}, {"r1", 192u}, {"g1", 64u}});
+        graph.addNode("ViewerSubresourceTexMip1Pass", "WriteTexA1", {{"r2", 128u}, {"g2", 192u}, {"r3", 255u}, {"g3", 128u}});
         graph.addNode("ViewerSubresourceTexReadbackPass", "ReadTexA");
-        graph.addNode("ViewerSubresourceTexInitPass", "WriteTexB0", {{"r0", 1.00f}, {"g0", 0.25f}, {"r1", 0.25f}, {"g1", 1.00f}});
-        graph.addNode("ViewerSubresourceTexMip1Pass", "WriteTexB1", {{"r2", 0.75f}, {"g2", 0.50f}, {"r3", 0.50f}, {"g3", 1.00f}});
+        graph.addNode("ViewerSubresourceTexInitPass", "WriteTexB0", {{"r0", 255u}, {"g0", 64u}, {"r1", 64u}, {"g1", 255u}});
+        graph.addNode("ViewerSubresourceTexMip1Pass", "WriteTexB1", {{"r2", 192u}, {"g2", 128u}, {"r3", 128u}, {"g3", 255u}});
         graph.addNode("ViewerSubresourceTexReadbackPass", "ReadTexB");
 
         graph.addEdge("WriteTexA0.tex", "WriteTexA1.tex");
@@ -1301,16 +1302,22 @@ public:
             return RHITestResult::fail("subresource aliasing execution failed");
         }
 
-        const auto packRgba8 = [](float r, float g, float b, float a) -> uint32_t {
-            const auto toByte = [](float v) { return static_cast<uint32_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
-            return toByte(r) | (toByte(g) << 8) | (toByte(b) << 16) | (toByte(a) << 24);
+        const auto packRgba8 = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) -> uint32_t {
+            return (r & 0xFFu) | ((g & 0xFFu) << 8) | ((b & 0xFFu) << 16) | ((a & 0xFFu) << 24);
         };
+        std::string mismatchDetail;
         const auto verifyTexReadback = [&](std::string_view name, std::array<uint32_t, 4> expected) -> bool {
             auto* res = executor.outputResource(name);
-            if (!res || !res->buffer) { return false; }
+            if (!res || !res->buffer) {
+                mismatchDetail = std::string(name) + ": missing readback buffer";
+                return false;
+            }
             res->buffer->invalidate();
             const void* mapped = res->buffer->map();
-            if (!mapped) { return false; }
+            if (!mapped) {
+                mismatchDetail = std::string(name) + ": failed to map readback buffer";
+                return false;
+            }
             const auto* bytes = static_cast<const uint8_t*>(mapped);
             const std::array<uint64_t, 4> offsets{
                 0ull,
@@ -1329,39 +1336,67 @@ public:
                 const auto* pixels = reinterpret_cast<const uint32_t*>(bytes + offsets[part]);
                 const size_t count = static_cast<size_t>(sizes[part] / sizeof(uint32_t));
                 for (size_t i = 0; i < count; ++i) {
-                    if (pixels[i] != expected[part]) { ok = false; break; }
+                    if (pixels[i] != expected[part]) {
+                        char buf[192]{};
+                        std::snprintf(buf, sizeof(buf), "%.*s part=%zu pixel=%zu actual=0x%08X expected=0x%08X",
+                            int(name.size()), name.data(), part, i, pixels[i], expected[part]);
+                        mismatchDetail = buf;
+                        ok = false;
+                        break;
+                    }
                 }
             }
             res->buffer->unmap();
             return ok;
         };
         if (!verifyTexReadback("ReadTexA.readback", {
-                packRgba8(0.25f, 0.50f, 0.125f, 1.0f), packRgba8(0.75f, 0.25f, 0.375f, 1.0f),
-                packRgba8(0.50f, 0.75f, 0.625f, 1.0f), packRgba8(1.00f, 0.50f, 0.875f, 1.0f)}) ||
+                packRgba8(64u, 128u, 32u, 255u), packRgba8(192u, 64u, 96u, 255u),
+                packRgba8(128u, 192u, 160u, 255u), packRgba8(255u, 128u, 224u, 255u)}) ||
             !verifyTexReadback("ReadTexB.readback", {
-                packRgba8(1.00f, 0.25f, 0.125f, 1.0f), packRgba8(0.25f, 1.00f, 0.375f, 1.0f),
-                packRgba8(0.75f, 0.50f, 0.625f, 1.0f), packRgba8(0.50f, 1.00f, 0.875f, 1.0f)})) {
-            return RHITestResult::fail("Subresource-aliased texture readback pixel mismatch");
+                packRgba8(255u, 64u, 32u, 255u), packRgba8(64u, 255u, 96u, 255u),
+                packRgba8(192u, 128u, 160u, 255u), packRgba8(128u, 255u, 224u, 255u)})) {
+            return RHITestResult::fail("Subresource-aliased texture readback pixel mismatch: " + mismatchDetail);
         }
 
         const auto verifyBufReadback = [&](std::string_view name, uint32_t loWord, uint32_t hiWord) -> bool {
             auto* res = executor.outputResource(name);
-            if (!res || !res->buffer) { return false; }
+            if (!res || !res->buffer) {
+                mismatchDetail = std::string(name) + ": missing readback buffer";
+                return false;
+            }
             res->buffer->invalidate();
             const void* mapped = res->buffer->map();
-            if (!mapped) { return false; }
+            if (!mapped) {
+                mismatchDetail = std::string(name) + ": failed to map readback buffer";
+                return false;
+            }
             const auto* words = static_cast<const uint32_t*>(mapped);
             const size_t halfWords = static_cast<size_t>(ViewerSubsliceBufInitPass::kHalfBytes / sizeof(uint32_t));
             bool ok = true;
             for (size_t i = 0; i < halfWords; ++i) {
-                if (words[i] != loWord || words[halfWords + i] != hiWord) { ok = false; break; }
+                if (words[i] != loWord) {
+                    char buf[192]{};
+                    std::snprintf(buf, sizeof(buf), "%.*s half=0 word=%zu actual=0x%08X expected=0x%08X",
+                        int(name.size()), name.data(), i, words[i], loWord);
+                    mismatchDetail = buf;
+                    ok = false;
+                    break;
+                }
+                if (words[halfWords + i] != hiWord) {
+                    char buf[192]{};
+                    std::snprintf(buf, sizeof(buf), "%.*s half=1 word=%zu actual=0x%08X expected=0x%08X",
+                        int(name.size()), name.data(), i, words[halfWords + i], hiWord);
+                    mismatchDetail = buf;
+                    ok = false;
+                    break;
+                }
             }
             res->buffer->unmap();
             return ok;
         };
         if (!verifyBufReadback("ReadBufA.readback", 0xAA112233u, 0xAA445566u) ||
             !verifyBufReadback("ReadBufB.readback", 0xBB112233u, 0xBB445566u)) {
-            return RHITestResult::fail("Subslice-aliased buffer readback word mismatch");
+            return RHITestResult::fail("Subslice-aliased buffer readback word mismatch: " + mismatchDetail);
         }
 
         const auto snap = executor.executionSnapshot();

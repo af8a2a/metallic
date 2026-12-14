@@ -2012,7 +2012,9 @@ public:
         ACCESS_CHECK(dsPlan->passes[2].predecessors == std::vector<size_t>{0});
         ACCESS_CHECK(dsPlan->passes[2].barriers.size() == 1 &&
             dsPlan->passes[2].barriers[0].textureRange.aspects == TextureAspectBits::Depth);
-        ACCESS_CHECK(dsPlan->passes[3].predecessors == (std::vector<size_t>{0, 1}));
+        // Pass 3 reads DepthStencil in ShaderRead: it must follow Pass 0/1 writes
+        // and Pass 2's Depth layout transition (DepthStencilAttachment -> ShaderRead).
+        ACCESS_CHECK(dsPlan->passes[3].predecessors == (std::vector<size_t>{0, 1, 2}));
         // Depth is already visible in ShaderRead; only Stencil transitions.
         ACCESS_CHECK(dsPlan->passes[3].barriers.size() == 1 &&
             dsPlan->passes[3].barriers[0].textureRange.aspects == TextureAspectBits::Stencil);
