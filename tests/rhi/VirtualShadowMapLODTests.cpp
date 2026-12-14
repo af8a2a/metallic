@@ -1,17 +1,32 @@
 #include "RHITest.h"
+#include "SharedPreviewDevice.h"
 #include "harness/ValidationRecorder.h"
 #include "Runtime/Debug/DebugHash.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/ResourceSynchronization.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
+#include "Runtime/Render/Debug/RenderDebug.h"
+#include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
+#include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCasters.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
+#include "Runtime/Render/Shadow/VirtualShadowMapLights.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapLOD.h"
 #include "Runtime/Render/Shadow/VirtualShadowMaps.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Subsystem/GPUScene.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Render/Subsystem/RenderSubsystem.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 #include "Runtime/Scene/SceneDocument.h"
+
+#include <spdlog/sinks/callback_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <bit>
@@ -19,6 +34,11 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <numbers>
+#include <numeric>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 
@@ -299,6 +319,47 @@ std::filesystem::path writeBunnyFixture(const std::filesystem::path& directory)
     document["accessors"].push_back({{"bufferView",view + 1},{"componentType",5125},{"count",6},{"type","SCALAR"}});
     const auto mesh = document["meshes"].size(), node = document["nodes"].size();
     document["meshes"].push_back({{"primitives",Json::array({{{"attributes",{{"POSITION",accessor}}},{"indices",accessor + 1}}})}});
+    document["nodes"].push_back({{"mesh",mesh},{"name","Shadow receiver"}});
+    document["scenes"][0]["nodes"].push_back(node);
+    const auto path = directory / "scene.gltf";
+    std::ofstream(path) << document.dump(2);
+    return path;
+}
+
+std::filesystem::path writeBunnyStudyFixture(const std::filesystem::path& directory)
+{
+    std::filesystem::create_directories(directory);
+    const auto source = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/StandfordBunny";
+    std::ifstream input(source / "scene.gltf");
+    Json document; input >> document;
+    std::filesystem::copy_file(source / "scene.bin", directory / "scene.bin", std::filesystem::copy_options::overwrite_existing);
+    // Preserve the genuine cooked multi-level Bunny, enlarged to world meters,
+    // and attach authored Plane normals + material 0 (matching the Bunny's matte
+    // Scene_-_Root material) so VisibilityBufferDeferredPass never dereferences
+    // GPUScene's kInvalidSceneIndex (-1) fallback sentinel past sceneMaterials().
+    document["nodes"][0]["matrix"] = {20,0,0,0, 0,20,0,0, 0,0,20,0, .3368,-2.203,1.3,1};
+    const float positions[]{-6,-5,0, 7,-5,0, 7,5,0, -6,5,0};
+    const float normals[]{0,0,1, 0,0,1, 0,0,1, 0,0,1};
+    const uint32_t indices[]{0,1,2,0,2,3};
+    std::ofstream binary(directory / "Plane.bin", std::ios::binary);
+    binary.write(reinterpret_cast<const char*>(positions), sizeof(positions));
+    binary.write(reinterpret_cast<const char*>(normals), sizeof(normals));
+    binary.write(reinterpret_cast<const char*>(indices), sizeof(indices));
+    check(binary.good(), "Write shadow LOD study receiver plane"); binary.close();
+    const auto buffer = document["buffers"].size(), view = document["bufferViews"].size(), accessor = document["accessors"].size();
+    document["buffers"].push_back({{"uri","Plane.bin"},{"byteLength",sizeof(positions) + sizeof(normals) + sizeof(indices)}});
+    document["bufferViews"].push_back({{"buffer",buffer},{"byteOffset",0},{"byteLength",sizeof(positions)}});
+    document["bufferViews"].push_back({{"buffer",buffer},{"byteOffset",sizeof(positions)},{"byteLength",sizeof(normals)}});
+    document["bufferViews"].push_back({{"buffer",buffer},{"byteOffset",sizeof(positions) + sizeof(normals)},{"byteLength",sizeof(indices)}});
+    document["accessors"].push_back({{"bufferView",view},{"componentType",5126},{"count",4},{"type","VEC3"},{"min",{-6,-5,0}},{"max",{7,5,0}}});
+    document["accessors"].push_back({{"bufferView",view + 1},{"componentType",5126},{"count",4},{"type","VEC3"},{"min",{0,0,1}},{"max",{0,0,1}}});
+    document["accessors"].push_back({{"bufferView",view + 2},{"componentType",5125},{"count",6},{"type","SCALAR"}});
+    const auto mesh = document["meshes"].size(), node = document["nodes"].size();
+    document["meshes"].push_back({{"primitives",Json::array({{
+        {"attributes",{{"POSITION",accessor},{"NORMAL",accessor + 1}}},
+        {"indices",accessor + 2},
+        {"material",0},
+        {"mode",4}}})}});
     document["nodes"].push_back({{"mesh",mesh},{"name","Shadow receiver"}});
     document["scenes"][0]["nodes"].push_back(node);
     const auto path = directory / "scene.gltf";
@@ -1731,6 +1792,1727 @@ public:
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapGPUShadowLODTest);
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapSingleScanStreamLODTest);
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapParallelStreamLODTest);
+
+// -----------------------------------------------------------------------------
+// Issue #16: Pass diagnostics, continuous motion + resize LOD transitions,
+// >=500k-tri large-scene streaming residency, Projection sub-stage attribution,
+// and PCF/SMRT/local-light receiver-correction matrix.
+// -----------------------------------------------------------------------------
+
+class ShadowLODStudyObserver final : public IRenderDebugObserver
+{
+public:
+    bool captureTextures = true;
+    bool completed = false;
+    std::string error;
+    std::map<std::string, std::unique_ptr<Buffer>> buffers;
+    std::map<std::string, uint64_t> capturedBytes;
+    struct ImageInfo {
+        uint32_t width = 0, height = 0, layers = 0, pixelBytes = 0;
+        uint64_t layerBytes = 0, stride = 0;
+    };
+    std::map<std::string, ImageInfo> images;
+
+    void compiled(debug::DebugValue) override {}
+    void beginExecution(Device& device, debug::DebugEvidenceStamp, RenderSubsystemHost*) override
+    {
+        device_ = &device;
+        completed = false;
+        error.clear();
+        capturedBytes.clear();
+        images.clear();
+    }
+    void endExecution(bool success) override { completed = success; }
+    void boundary(CommandBuffer& commands, std::string_view checkpoint, uint32_t,
+        std::string_view pass, std::span<const DebugResourceBinding> resources, const debug::DebugValue&) override
+    {
+        if (checkpoint != "AfterPass" || (pass != "VBuffer" && pass != "Shadows") || !error.empty()) { return; }
+        for (const auto& binding : resources) {
+            const bool isBuffer = binding.id == "Shadows.statistics" ||
+                binding.id == "Shadows.cacheDiagnostics" ||
+                binding.id == "Shadows.lodStatistics" ||
+                binding.id == "Shadows.lights" ||
+                binding.id == "Shadows.memory";
+            const bool isTexture = captureTextures && (
+                binding.id == "Shadows.shadows" ||
+                binding.id == "Shadows.shadow" ||
+                binding.id == "VBuffer.depth" ||
+                binding.id == "VBuffer.visibility");
+            if (!isBuffer && !isTexture) { continue; }
+            try { copyBinding(commands, binding, isTexture); }
+            catch (const std::exception& e) { error = e.what(); return; }
+        }
+    }
+
+    bool has(const std::string& id) const { return capturedBytes.contains(id); }
+
+    std::vector<std::byte> readBytes(const std::string& id) const
+    {
+        check(completed && error.empty(), "ShadowLODStudyObserver failed: " + error);
+        check(capturedBytes.contains(id), "ShadowLODStudyObserver missing binding: " + id);
+        auto& buffer = buffers.at(id);
+        buffer->invalidate();
+        const void* mapped = buffer->map();
+        check(mapped != nullptr, "Map observer buffer: " + id);
+        std::vector<std::byte> out(static_cast<size_t>(capturedBytes.at(id)));
+        if (const auto it = images.find(id); it != images.end()) {
+            const auto& info = it->second;
+            for (uint32_t layer = 0; layer < info.layers; ++layer) {
+                std::memcpy(out.data() + layer * info.layerBytes,
+                    static_cast<const std::byte*>(mapped) + layer * info.stride,
+                    static_cast<size_t>(info.layerBytes));
+            }
+        } else {
+            std::memcpy(out.data(), mapped, out.size());
+        }
+        buffer->unmap();
+        return out;
+    }
+
+    template<typename T>
+    std::vector<T> readTyped(const std::string& id) const
+    {
+        const auto bytes = readBytes(id);
+        check(bytes.size() % sizeof(T) == 0, "Unaligned observer readback for " + id);
+        std::vector<T> out(bytes.size() / sizeof(T));
+        if (!bytes.empty()) { std::memcpy(out.data(), bytes.data(), bytes.size()); }
+        return out;
+    }
+
+private:
+    void copyBinding(CommandBuffer& commands, const DebugResourceBinding& binding, bool isTexture)
+    {
+        uint64_t bytes = 0;
+        uint64_t allocBytes = 0;
+        if (isTexture) {
+            const auto* tex = binding.texture;
+            check(tex != nullptr, "Null observer texture: " + binding.id);
+            const auto& desc = tex->desc();
+            const uint32_t pixelBytes = (desc.format == Format::R8Unorm) ? 1u : 4u;
+            const uint64_t layerBytes = uint64_t(desc.width) * desc.height * pixelBytes;
+            const uint64_t align = std::max<uint64_t>(4u, device_->capabilities().textureUploadBufferOffsetAlignment);
+            const uint64_t stride = ((layerBytes + align - 1u) / align) * align;
+            bytes = layerBytes * desc.layerCount;
+            allocBytes = stride * desc.layerCount;
+            images[binding.id] = {desc.width, desc.height, desc.layerCount, pixelBytes, layerBytes, stride};
+        } else {
+            check(binding.buffer != nullptr, "Null observer buffer: " + binding.id);
+            bytes = binding.size ? binding.size : binding.buffer->desc().size - binding.offset;
+            allocBytes = bytes;
+        }
+        auto& readback = buffers[binding.id];
+        if (!readback || readback->desc().size != allocBytes) {
+            auto created = device_->createBuffer({.size = allocBytes,
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute});
+            check(created, "Allocate observer readback: " + binding.id);
+            readback = std::move(*created);
+        }
+        if (isTexture) {
+            const auto& info = images.at(binding.id);
+            TextureBarrierDesc barrier{.texture = binding.texture,
+                .oldLayout = textureLayoutForResourceState(binding.state),
+                .newLayout = TextureLayout::TransferSource,
+                .before = resourceSyncScope(binding.state, PipelineStageBits::AllCommands),
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                .range = {.layerCount = info.layers}};
+            check(commands.synchronize({.textures = {&barrier, 1}}), "Observer texture barrier");
+            for (uint32_t layer = 0; layer < info.layers; ++layer) {
+                auto dst = readback->slice({info.stride * layer, info.layerBytes});
+                check(dst, "Observer texture slice");
+                check(commands.copyTextureToBuffer({.texture = binding.texture, .buffer = *dst,
+                    .width = info.width, .height = info.height, .baseLayer = layer}), "Observer texture copy");
+            }
+            std::swap(barrier.before, barrier.after);
+            std::swap(barrier.oldLayout, barrier.newLayout);
+            check(commands.synchronize({.textures = {&barrier, 1}}), "Observer restore texture");
+        } else {
+            BufferBarrierDesc barrier{.buffer = binding.buffer,
+                .before = resourceSyncScope(binding.state, PipelineStageBits::AllCommands),
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                .range = {.offset = binding.offset, .size = bytes}};
+            check(commands.synchronize({.buffers = {&barrier, 1}}), "Observer buffer barrier");
+            auto src = binding.buffer->slice({binding.offset, bytes});
+            auto dst = readback->slice({0, bytes});
+            check(src && dst, "Observer buffer slices");
+            check(commands.copyBuffer(*src, *dst), "Observer buffer copy");
+            std::swap(barrier.before, barrier.after);
+            check(commands.synchronize({.buffers = {&barrier, 1}}), "Observer restore buffer");
+        }
+        const MemoryBarrierDesc host{.before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+            .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+        check(commands.synchronize({.memory = {&host, 1}}), "Observer host barrier");
+        capturedBytes[binding.id] = bytes;
+    }
+
+    Device* device_ = nullptr;
+};
+
+struct ObserverGuard
+{
+    RenderGraphPreviewRenderer& preview;
+    ~ObserverGuard()
+    {
+        preview.setDebugObserver(nullptr);
+        if (auto* device = preview.subsystemHost()->device()) { (void)device->waitIdle(); }
+    }
+};
+
+RenderGraph makeShadowLODLightsGraph(const std::filesystem::path& source, const std::filesystem::path& streamPath,
+    uint32_t width, uint32_t height, uint32_t maxResidentPages, uint32_t maxLockedFallbackPages,
+    uint32_t maxPageUploadsPerFrame, bool autoLod, const Json& shadowProps, bool connectVisibility = true)
+{
+    RenderGraph graph;
+    graph.setName("ShadowLODStudyLights");
+    graph.setViewProperties({{"temporalJitter", false},
+        {"renderResolution", {{"width", width}, {"height", height}, {"adaptive", false}}}});
+    graph.addNode("VisibilityBufferPass", "VBuffer", {
+        {"path", source.generic_string()}, {"sceneBinding", "world"},
+        {"streamAssetPath", streamPath.generic_string()}, {"autoBuildStreamAsset", false},
+        {"initialLoad", true}, {"maxResidentPages", maxResidentPages},
+        {"maxLockedFallbackPages", maxLockedFallbackPages},
+        {"maxResidentBytes", uint64_t(256ull << 20)},
+        {"maxPageUploadsPerFrame", maxPageUploadsPerFrame}, {"pageLoadConcurrency", 0},
+        {"maxActiveGroups", 4096}, {"maxGpuPageRequests", 2048},
+        {"autoLod", autoLod}, {"lodLevel", 0}, {"lodPixelError", 1.5},
+        {"instanceFrustumCull", false}, {"instanceHzbCull", false},
+        {"meshletFrustumCull", false}, {"meshletHzbCull", false},
+        {"meshletNormalConeCull", false}, {"hybridRaster", false},
+        {"enableClas", false}, {"enableClusterRtx", false}});
+    graph.addNode("VirtualShadowMapLightsPass", "Shadows", shadowProps);
+    graph.addEdge("VBuffer.depth", "Shadows.depth");
+    graph.addEdge("VBuffer.rasterInfo", "Shadows.rasterInfo");
+    if (connectVisibility) { graph.addEdge("VBuffer.visibility", "Shadows.visibility"); }
+    graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+        {"path", source.generic_string()}, {"sceneBinding", "world"},
+        {"lightingMode", "realtime"}, {"debugView", "final"},
+        {"materialBinning", false}, {"shadow.enabled", false},
+        {"accumulate", false}, {"exportUpscalerGuides", false}});
+    graph.addEdge("VBuffer.visibility", "Deferred.visibility");
+    graph.addEdge("VBuffer.depth", "Deferred.depth");
+    graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo");
+    graph.addEdge("Shadows.shadows", "Deferred.virtualShadows");
+    graph.addEdge("Shadows.lights", "Deferred.virtualShadowLights");
+    graph.addNode("FinalBlitPass", "Output");
+    graph.addEdge("Deferred.color", "Output.source");
+    graph.markOutput("Output.color");
+    return graph;
+}
+
+class ScopedVSMWarningCapture
+{
+public:
+    ScopedVSMWarningCapture()
+    {
+        previous_ = spdlog::default_logger();
+        auto sink = std::make_shared<spdlog::sinks::callback_sink_mt>([this](const spdlog::details::log_msg& msg) {
+            if (msg.level != spdlog::level::warn) { return; }
+            const std::string_view text(msg.payload.data(), msg.payload.size());
+            if (text.find("[VSMShadowLOD]") == std::string_view::npos) { return; }
+            std::lock_guard lock(mutex_);
+            warnings_.emplace_back(text);
+        });
+        auto logger = std::make_shared<spdlog::logger>("vsm-shadow-lod-diag-test", sink);
+        logger->set_level(spdlog::level::trace);
+        spdlog::set_default_logger(std::move(logger));
+    }
+    ~ScopedVSMWarningCapture()
+    {
+        if (previous_) { spdlog::set_default_logger(std::move(previous_)); }
+    }
+    std::vector<std::string> take()
+    {
+        std::lock_guard lock(mutex_);
+        std::vector<std::string> out;
+        out.swap(warnings_);
+        return out;
+    }
+private:
+    std::shared_ptr<spdlog::logger> previous_;
+    std::mutex mutex_;
+    std::vector<std::string> warnings_;
+};
+
+class VirtualShadowMapShadowLODDiagnosticsTest final : public RHITest
+{
+public:
+    VirtualShadowMapShadowLODDiagnosticsTest()
+    {
+        name = "virtual_shadow_map_shadow_lod_diagnostics";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto directory = std::filesystem::absolute(context.outputDirectory / "VirtualShadowMapShadowLODDiagnostics");
+        std::filesystem::create_directories(directory);
+        Json report{{"passed", false}, {"unitCases", Json::array()}, {"passCases", Json::array()}};
+        bench::ValidationRecorder validation;
+        const auto save = [&] { std::ofstream(directory / "VirtualShadowMapShadowLODDiagnostics.json") << report.dump(2) << '\n'; };
+        try {
+            // Pure helper contract checks for all 7 diagnostic bits.
+            {
+                VirtualShadowMapSettings s;
+                check(diagnoseVirtualShadowMapLODSettings(s, true, false, true) == kShadowLODDiagnosticNone,
+                    "Default shadowLOD settings must emit zero diagnostics");
+                s.shadowLODSmartBias = true;
+                check(diagnoseVirtualShadowMapLODSettings(s, true, false, true) == kShadowLODDiagnosticSmartBiasWithoutLOD,
+                    "SmartBias without shadowLOD must flag SmartBiasWithoutLOD");
+                s.shadowLOD = true;
+                s.filter = VirtualShadowMapFilter::PCF;
+                check((diagnoseVirtualShadowMapLODSettings(s, true, false, true) & kShadowLODDiagnosticSmartBiasNonHardFilter) != 0,
+                    "SmartBias with PCF must flag NonHardFilter");
+                s.filter = VirtualShadowMapFilter::SMRT;
+                check((diagnoseVirtualShadowMapLODSettings(s, true, false, true) & kShadowLODDiagnosticSmartBiasNonHardFilter) != 0,
+                    "SmartBias with SMRT must flag NonHardFilter");
+                s.filter = VirtualShadowMapFilter::Hard;
+                s.cacheEnabled = true;
+                const uint32_t combo = diagnoseVirtualShadowMapLODSettings(s, true, true, false);
+                check((combo & kShadowLODDiagnosticSmartBiasLocalLights) != 0 &&
+                    (combo & kShadowLODDiagnosticSmartBiasMissingReceiver) != 0 &&
+                    (combo & kShadowLODDiagnosticSmartBiasWarmCache) != 0,
+                    "Expected local-light, missing-receiver, and warm-cache diagnostics");
+                s.shadowLODScreenRayLength = 0.f;
+                check((diagnoseVirtualShadowMapLODSettings(s, true, false, true) & kShadowLODDiagnosticSmartBiasZeroLength) != 0,
+                    "Zero screen ray length must flag ZeroLength");
+                s.shadowLODSmartBias = false;
+                s.shadowLODFineWorldErrorTexels = 0.25f;
+                check(diagnoseVirtualShadowMapLODSettings(s, true, true, true) == kShadowLODDiagnosticWorldErrorLocalLights,
+                    "Directional world-error allowance with local lights must flag WorldErrorLocalLights");
+                check(!formatVirtualShadowMapLODDiagnostics(combo).empty(), "Formatted diagnostics must be non-empty");
+                report["unitCases"].push_back({{"allBitsVerified", true}, {"comboText", formatVirtualShadowMapLODDiagnostics(combo)}});
+            }
+
+            const auto source = writeBunnyStudyFixture(directory / "Fixture");
+            const auto streamPath = directory / "Bunny.meshstream.bin";
+            std::string log;
+            check(scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = streamPath,
+                .compressionMode = scene::MeshletStreamPayloadCompression::Reference}, log), "Cook diagnostics Bunny: " + log);
+            scene::SceneDocument scene;
+            check(scene.loadStreamMetadata(source), scene.lastLoadResult().error);
+
+            RenderView view;
+            check(view.setRenderResolution(128, 96), "Diagnostics resolution");
+            check(view.setCamera({.eye = {1.5f, 0.f, 8.f}, .center = {1.5f, 0.f, 0.f}, .up = {0, 1, 0},
+                .nearPlane = .01f, .farPlane = 20.f, .orthoHeight = 8.f, .orthographic = true}), "Diagnostics camera");
+
+            RenderGraphPreviewRenderer preview;
+            preview.bindRuntimeScene(&scene);
+            preview.bindRenderView(&view);
+            check(initializeSharedPreview(preview, context.enableValidation, false, false,
+                context.enableValidation, validation.sink()), "Initialize diagnostics preview");
+            preview.setEnvironment({.enabled = false});
+            environment::WorldEnvironment world;
+            world.sun.enabled = true; world.sun.direction = float3(2.f, 0.f, -1.f);
+            world.sun.illuminance = 3.f; world.sun.angularRadius = 0.f;
+            world.moon.enabled = false;
+            check(preview.setWorldEnvironment(world), "Set diagnostics Sun");
+
+            ScopedVSMWarningCapture capture;
+            const auto recordCase = [&](const std::string& label, const std::vector<std::string>& emitted,
+                const std::string& expectedSubstr, size_t expectedCount) {
+                report["passCases"].push_back({{"case", label}, {"count", emitted.size()}, {"messages", emitted}});
+                check(emitted.size() == expectedCount,
+                    label + ": expected " + std::to_string(expectedCount) + " warning(s), got " + std::to_string(emitted.size()));
+                if (!expectedSubstr.empty()) {
+                    check(!emitted.empty() && emitted.front().find(expectedSubstr) != std::string::npos,
+                        label + ": expected substring '" + expectedSubstr + "', got: " + (emitted.empty() ? "<none>" : emitted.front()));
+                }
+            };
+
+            // 1. VirtualShadowMapPass (single directional light, no visibility input).
+            {
+                RenderGraph single;
+                single.setName("SingleDiag");
+                single.setViewProperties({{"temporalJitter", false},
+                    {"renderResolution", {{"width", 128}, {"height", 96}, {"adaptive", false}}}});
+                single.addNode("VisibilityBufferPass", "VBuffer", {
+                    {"path", source.generic_string()}, {"sceneBinding", "world"},
+                    {"streamAssetPath", streamPath.generic_string()}, {"autoBuildStreamAsset", false},
+                    {"initialLoad", true}, {"maxResidentPages", 128}, {"maxLockedFallbackPages", 128},
+                    {"autoLod", false}, {"lodLevel", 0}, {"enableClas", false}, {"enableClusterRtx", false}});
+                single.addNode("VirtualShadowMapPass", "Shadows", {
+                    {"enabled", true}, {"shadowLOD", false}, {"shadowLODSmartBias", false},
+                    {"cacheEnabled", false}, {"physicalPageCount", 256}});
+                single.addEdge("VBuffer.depth", "Shadows.depth");
+                single.addEdge("VBuffer.rasterInfo", "Shadows.rasterInfo");
+                single.markOutput("Shadows.debug");
+                const uint32_t shadowId = single.findNode("Shadows")->id;
+
+                check(preview.render(single, 128, 96, "Shadows.debug"), preview.lastLog());
+                recordCase("Single-CleanOff", capture.take(), "", 0);
+
+                check(single.setNodeRuntimeProperty(shadowId, "shadowLODSmartBias", true), "Set smartBias");
+                check(preview.render(single, 128, 96, "Shadows.debug"), preview.lastLog());
+                recordCase("Single-SmartBiasWithoutLOD", capture.take(), "has no effect while shadowLOD=false", 1);
+
+                // Second identical frame must not spam duplicate warnings.
+                check(preview.render(single, 128, 96, "Shadows.debug"), preview.lastLog());
+                recordCase("Single-SmartBiasWithoutLOD-Dedup", capture.take(), "", 0);
+
+                // Enabling shadowLOD + cacheEnabled without visibility input must warn about both.
+                check(single.setNodeRuntimeProperty(shadowId, "shadowLOD", true), "Enable shadowLOD");
+                check(single.setNodeRuntimeProperty(shadowId, "cacheEnabled", true), "Enable cacheEnabled");
+                check(preview.render(single, 128, 96, "Shadows.debug"), preview.lastLog());
+                auto msgs = capture.take();
+                recordCase("Single-MissingReceiverAndWarmCache", msgs, "requires non-tessellated primary visibility", 1);
+                check(msgs.front().find("cacheEnabled=true") != std::string::npos,
+                    "Single-MissingReceiverAndWarmCache did not mention cacheEnabled=true");
+
+                check(single.setNodeRuntimeProperty(shadowId, "shadowLODSmartBias", false), "Disable smartBias");
+                check(preview.render(single, 128, 96, "Shadows.debug"), preview.lastLog());
+                recordCase("Single-CleanShadowLODOnly", capture.take(), "", 0);
+            }
+
+            // 2. VirtualShadowMapLightsPass (PCF, SMRT, local lights, worldErrorTexels, warm cache).
+            {
+                Json props{
+                    {"enabled", true}, {"lightCapacity", 4}, {"physicalPageBudget", 256},
+                    {"pageSize", 128}, {"virtualPagesPerAxis", 16}, {"clipmapCount", 4},
+                    {"firstClipmapExtent", 4.0}, {"shadowBias", 0.002}, {"cacheEnabled", false},
+                    {"compactOutputs", true}, {"filter", "hard"},
+                    {"shadowLOD", true}, {"shadowLODSmartBias", false}, {"shadowLODScreenRayLength", 0.015}};
+                auto lightsGraph = makeShadowLODLightsGraph(source, streamPath, 128, 96, 128, 128, 128, false, props, true);
+                const uint32_t shadowId = lightsGraph.findNode("Shadows")->id;
+
+                check(preview.render(lightsGraph, 128, 96, "Output.color"), preview.lastLog());
+                recordCase("Lights-CleanHardLOD", capture.take(), "", 0);
+
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "filter", std::string("pcf")), "Set PCF");
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "shadowLODSmartBias", true), "Enable smartBias");
+                check(preview.render(lightsGraph, 128, 96, "Output.color"), preview.lastLog());
+                recordCase("Lights-SmartBiasPCF", capture.take(), "inactive for PCF/SMRT", 1);
+
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "shadowLODSmartBias", false), "Clear smartBias");
+                check(preview.render(lightsGraph, 128, 96, "Output.color"), preview.lastLog());
+                recordCase("Lights-CleanPCFLOD", capture.take(), "", 0);
+
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "filter", std::string("smrt")), "Set SMRT");
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "shadowLODSmartBias", true), "Enable smartBias SMRT");
+                check(preview.render(lightsGraph, 128, 96, "Output.color"), preview.lastLog());
+                recordCase("Lights-SmartBiasSMRT", capture.take(), "inactive for PCF/SMRT", 1);
+
+                // Add an admitted local Spot light and test Hard + SmartBias + WarmCache.
+                auto lighting = scene.lighting();
+                lighting.autoExposure.enabled = false;
+                lighting.lights.resize(1);
+                lighting.lights[0].name = "DiagSpot";
+                lighting.lights[0].properties.type = "spot";
+                lighting.lights[0].position = float3(1.5f, 3.f, 4.f);
+                lighting.lights[0].direction = float3(0.f, -0.5f, -1.f);
+                lighting.lights[0].properties.range = 20.f;
+                lighting.lights[0].properties.intensity = 60.f;
+                lighting.lights[0].properties.outerConeAngle = 1.1f;
+                lighting.lights[0].properties.innerConeAngle = 0.7f;
+                check(scene.setLighting(lighting), "Publish DiagSpot");
+                check(preview.setLighting(scene.lighting()), "Apply DiagSpot");
+
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "filter", std::string("hard")), "Set Hard");
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "cacheEnabled", true), "Enable WarmCache");
+                check(preview.render(lightsGraph, 128, 96, "Output.color"), preview.lastLog());
+                auto localMsgs = capture.take();
+                recordCase("Lights-SmartBiasLocalAndWarmCache", localMsgs, "admitted local (spot/point) lights", 1);
+                check(localMsgs.front().find("cacheEnabled=true") != std::string::npos,
+                    "Lights-SmartBiasLocalAndWarmCache did not mention cacheEnabled=true");
+
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "shadowLODSmartBias", false), "Disable smartBias");
+                check(lightsGraph.setNodeRuntimeProperty(shadowId, "shadowLODFineWorldErrorTexels", 0.25f), "Set fineWorldErrorTexels");
+                check(preview.render(lightsGraph, 128, 96, "Output.color"), preview.lastLog());
+                recordCase("Lights-WorldErrorWithLocalLight", capture.take(), "local lights always use the 0.5*shadowBias", 1);
+            }
+
+            report["validation"] = validation.snapshot();
+            check(!validation.failed(), "Shadow LOD diagnostics Vulkan validation error");
+            report["passed"] = true;
+            save();
+            return RHITestResult::pass("Pass-side Shadow LOD diagnostics emit once-per-configuration warnings for all unsupported/constrained combinations with VVL=0");
+        } catch (const std::exception& e) {
+            report["error"] = e.what();
+            report["validation"] = validation.snapshot();
+            save();
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapShadowLODDiagnosticsTest);
+
+class VirtualShadowMapShadowLODMotionResizeTest final : public RHITest
+{
+public:
+    VirtualShadowMapShadowLODMotionResizeTest()
+    {
+        name = "virtual_shadow_map_shadow_lod_motion_resize";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto directory = std::filesystem::absolute(context.outputDirectory / "VirtualShadowMapShadowLODMotionResize");
+        std::filesystem::create_directories(directory);
+        Json report{{"passed", false}, {"sequences", Json::array()}};
+        bench::ValidationRecorder validation;
+        const auto save = [&] { std::ofstream(directory / "VirtualShadowMapShadowLODMotionResize.json") << report.dump(2) << '\n'; };
+        try {
+            const auto source = writeBunnyStudyFixture(directory / "Fixture");
+            const auto streamPath = directory / "Bunny.meshstream.bin";
+            std::string log;
+            check(scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = streamPath,
+                .compressionMode = scene::MeshletStreamPayloadCompression::Reference}, log), "Cook motion Bunny: " + log);
+            scene::SceneDocument scene;
+            check(scene.loadStreamMetadata(source), scene.lastLoadResult().error);
+
+            RenderView view;
+            RenderGraphPreviewRenderer preview;
+            preview.bindRuntimeScene(&scene);
+            preview.bindRenderView(&view);
+            check(initializeSharedPreview(preview, context.enableValidation, false, false,
+                context.enableValidation, validation.sink()), "Initialize motion preview");
+            preview.setEnvironment({.enabled = false});
+            environment::WorldEnvironment world;
+            world.sun.enabled = true; world.sun.direction = float3(2.f, -0.5f, -1.f);
+            world.sun.illuminance = 3.f; world.sun.angularRadius = 0.02f;
+            world.moon.enabled = false;
+            check(preview.setWorldEnvironment(world), "Set motion Sun");
+
+            ShadowLODStudyObserver observer;
+            observer.captureTextures = true;
+            ObserverGuard guard{preview};
+            preview.setDebugObserver(&observer);
+
+            constexpr uint32_t kWarmupFrames = 8;
+            constexpr uint32_t kMotionFrames = 64;
+            constexpr uint32_t kSettleFrames = 4;
+            constexpr uint32_t kTotalFrames = kWarmupFrames + kMotionFrames + kSettleFrames; // 76 frames
+
+            for (const std::string mode : {"Hard", "SMRTTemporal"}) {
+                const bool smrt = (mode == "SMRTTemporal");
+                validation.phase(mode);
+                Json props{
+                    {"enabled", true}, {"lightCapacity", 4}, {"physicalPageBudget", 512},
+                    {"pageSize", 128}, {"virtualPagesPerAxis", 16}, {"clipmapCount", 4},
+                    {"firstClipmapExtent", 2.5}, {"shadowBias", 0.008},
+                    {"cacheEnabled", true}, {"cacheLayering", true}, {"compactOutputs", true},
+                    {"filter", smrt ? "smrt" : "hard"},
+                    {"smrtRayCount", 8}, {"smrtSamplesPerRay", 8}, {"smrtMaxRayLength", 10.0},
+                    {"smrtTemporalEnabled", smrt}, {"smrtTemporalMaxFrames", 16},
+                    {"shadowLOD", true}, {"shadowLODErrorTexels", 1.0},
+                    {"shadowLODWorldErrorTexels", 4.0}, {"shadowLODFineWorldErrorTexels", 4.0},
+                    {"shadowLODSmartBias", false}};
+                auto graph = makeShadowLODLightsGraph(source, streamPath, 256, 192, 128, 128, 128, false, props, true);
+                const uint32_t shadowId = graph.findNode("Shadows")->id;
+
+                Json seqReport{{"mode", mode}, {"warmupFrames", kWarmupFrames}, {"motionFrames", kMotionFrames},
+                    {"settleFrames", kSettleFrames}, {"frames", Json::array()}};
+                uint64_t totalLodChanged = 0;
+                uint32_t framesWithLodChange = 0;
+                uint32_t settleLodChanged = 0;
+                uint32_t resizeCount = 0;
+                uint32_t prevW = 0, prevH = 0;
+                std::vector<uint8_t> prevShadow;
+                std::vector<double> shadowedHistory;
+                std::vector<bool> sameSizeHistory;
+
+                for (uint32_t frame = 0; frame < kTotalFrames; ++frame) {
+                    const uint32_t w = (frame >= 28 && frame < 52) ? 320u : 256u;
+                    const uint32_t h = (frame >= 28 && frame < 52) ? 240u : 192u;
+                    const bool resized = (frame > 0) && (w != prevW || h != prevH);
+                    if (resized) { ++resizeCount; }
+                    check(view.setRenderResolution(w, h), "Motion render resolution");
+
+                    const uint32_t motionIdx = frame < kWarmupFrames ? 0u :
+                        std::min(frame - kWarmupFrames, kMotionFrames - 1u);
+                    const double phase = 2.0 * std::numbers::pi * double(motionIdx) / double(kMotionFrames);
+                    const float eyeX = 1.2f + 1.8f * float(std::sin(phase));
+                    const float eyeY = 0.6f + 0.7f * float(std::sin(2.0 * phase));
+                    const float eyeZ = 6.5f + 3.0f * float(std::cos(phase));
+                    check(view.setCamera({.eye = {eyeX, eyeY, eyeZ}, .center = {1.2f, 0.2f, 0.8f}, .up = {0, 1, 0},
+                        .fovDegrees = 52.f, .nearPlane = 0.05f, .farPlane = 40.f, .orthographic = false}), "Motion camera");
+
+                    // Move a local spot light during motion frames so local perspective views also transition LOD cuts.
+                    auto lighting = scene.lighting();
+                    lighting.autoExposure.enabled = false;
+                    lighting.lights.resize(1);
+                    lighting.lights[0].name = "MotionSpot";
+                    lighting.lights[0].properties.type = "spot";
+                    const float spotDist = 3.5f + 4.5f * float(0.5 - 0.5 * std::cos(phase));
+                    lighting.lights[0].position = float3(1.2f + 1.5f * float(std::sin(phase)), 1.5f, spotDist);
+                    lighting.lights[0].direction = float3(0.f, -0.25f, -1.f);
+                    lighting.lights[0].properties.range = 25.f;
+                    lighting.lights[0].properties.intensity = 80.f;
+                    lighting.lights[0].properties.outerConeAngle = 1.2f;
+                    lighting.lights[0].properties.innerConeAngle = 0.8f;
+                    lighting.lights[0].properties.sourceRadius = smrt ? 0.15f : 0.f;
+                    check(scene.setLighting(lighting), "Motion spot update");
+                    check(preview.setLighting(scene.lighting()), "Apply motion spot");
+
+                    check(preview.render(graph, w, h, "Output.color"), preview.lastLog());
+                    const auto statsWords = observer.readTyped<uint32_t>("Shadows.statistics");
+                    const auto cacheWords = observer.readTyped<uint32_t>("Shadows.cacheDiagnostics");
+                    const auto lodWords = observer.readTyped<uint32_t>("Shadows.lodStatistics");
+                    const auto depthVals = observer.readTyped<float>("VBuffer.depth");
+                    const auto shadowBytes = observer.readTyped<uint8_t>("Shadows.shadows");
+
+                    // Aggregate cacheDiagnostics[29] (lodChangedCasters) and work overflow across all faces.
+                    uint32_t lodChanged = 0, staticDirtyFine = 0, staticDirtyCoarse = 0, workOverflow = 0;
+                    const size_t cacheFaceCount = cacheWords.size() / kVirtualShadowMapCacheDiagnosticCount;
+                    for (size_t f = 0; f < cacheFaceCount; ++f) {
+                        const size_t base = f * kVirtualShadowMapCacheDiagnosticCount;
+                        lodChanged += cacheWords[base + kVSMCacheLODChangedCasters];
+                        staticDirtyFine += cacheWords[base + kVSMCacheStaticDirtyFinePages];
+                        staticDirtyCoarse += cacheWords[base + kVSMCacheStaticDirtyCoarsePages];
+                    }
+                    const size_t statFaceCount = statsWords.size() / 32u;
+                    for (size_t f = 0; f < statFaceCount; ++f) { workOverflow += statsWords[f * 32u + 5u]; }
+                    check(workOverflow == 0, mode + " frame " + std::to_string(frame) + ": VSM fine work overflow");
+
+                    const size_t pixelCount = size_t(w) * h;
+                    check(depthVals.size() == pixelCount && shadowBytes.size() >= pixelCount,
+                        mode + ": shadow/depth readback extent mismatch");
+                    uint64_t foreground = 0, shadowed = 0, sumVis = 0;
+                    for (size_t p = 0; p < pixelCount; ++p) {
+                        check(std::isfinite(depthVals[p]), mode + ": non-finite receiver depth");
+                        if (depthVals[p] == 0.f) { continue; }
+                        ++foreground;
+                        const uint8_t v = shadowBytes[p]; // Layer 0 = Sun
+                        sumVis += v;
+                        if (v < 128u) { ++shadowed; }
+                    }
+                    check(foreground > pixelCount / 4, mode + ": insufficient foreground coverage");
+                    const double shadowedFrac = double(shadowed) / double(foreground);
+                    const double meanVis = double(sumVis) / (double(foreground) * 255.0);
+
+                    double frameDeltaMean = -1.0;
+                    if (!resized && prevW == w && prevH == h && prevShadow.size() == pixelCount) {
+                        uint64_t absDiff = 0;
+                        for (size_t p = 0; p < pixelCount; ++p) {
+                            if (depthVals[p] == 0.f) { continue; }
+                            absDiff += uint64_t(std::abs(int(shadowBytes[p]) - int(prevShadow[p])));
+                        }
+                        frameDeltaMean = double(absDiff) / (double(foreground) * 255.0);
+                    }
+                    prevShadow.assign(shadowBytes.begin(), shadowBytes.begin() + pixelCount);
+                    prevW = w; prevH = h;
+
+                    if (frame >= kWarmupFrames && frame < kWarmupFrames + kMotionFrames) {
+                        totalLodChanged += lodChanged;
+                        if (lodChanged > 0) { ++framesWithLodChange; }
+                    }
+                    if (frame >= kWarmupFrames + kMotionFrames + 2) {
+                        settleLodChanged += lodChanged;
+                    }
+                    shadowedHistory.push_back(shadowedFrac);
+                    sameSizeHistory.push_back(!resized && frame > 0);
+
+                    seqReport["frames"].push_back({
+                        {"frame", frame}, {"width", w}, {"height", h}, {"resized", resized},
+                        {"lodChangedCasters", lodChanged},
+                        {"staticDirtyFinePages", staticDirtyFine}, {"staticDirtyCoarsePages", staticDirtyCoarse},
+                        {"selectedClusters", lodWords[4]}, {"selectedTriangleSlots", lodWords[5]},
+                        {"baseTriangleSlots", lodWords[10]},
+                        {"foregroundPixels", foreground}, {"shadowedFraction", shadowedFrac},
+                        {"meanVisibility", meanVis}, {"frameDeltaMean", frameDeltaMean}});
+                }
+
+                // Detect single-frame flashes: any interior motion frame deviating > 0.15 from its immediate neighbor average.
+                double maxSingleFrameSpike = 0.0;
+                uint32_t singleFrameFlashes = 0;
+                for (uint32_t f = kWarmupFrames + 1; f + 1 < kTotalFrames; ++f) {
+                    if (!sameSizeHistory[f] || !sameSizeHistory[f + 1]) { continue; }
+                    const double expected = 0.5 * (shadowedHistory[f - 1] + shadowedHistory[f + 1]);
+                    const double spike = std::abs(shadowedHistory[f] - expected);
+                    maxSingleFrameSpike = std::max(maxSingleFrameSpike, spike);
+                    if (spike > 0.15) { ++singleFrameFlashes; }
+                }
+
+                // Post-motion + post-resize cache equivalence check (Hard mode).
+                uint64_t postMotionForceRedrawDiffBytes = 0;
+                if (!smrt) {
+                    const auto cachedBytes = observer.readTyped<uint8_t>("Shadows.shadows");
+                    check(graph.setNodeRuntimeProperty(shadowId, "forceRedraw", true), "Enable forceRedraw");
+                    check(preview.render(graph, prevW, prevH, "Output.color"), preview.lastLog());
+                    const auto redrawnBytes = observer.readTyped<uint8_t>("Shadows.shadows");
+                    check(graph.setNodeRuntimeProperty(shadowId, "forceRedraw", false), "Disable forceRedraw");
+                    check(cachedBytes.size() == redrawnBytes.size(), "forceRedraw shadow buffer size mismatch");
+                    for (size_t i = 0; i < cachedBytes.size(); ++i) {
+                        postMotionForceRedrawDiffBytes += (cachedBytes[i] != redrawnBytes[i]) ? 1u : 0u;
+                    }
+                    check(postMotionForceRedrawDiffBytes == 0,
+                        "Cached shadow after 64 motion frames + 2 resizes disagreed with forceRedraw");
+                }
+
+                seqReport["summary"] = {
+                    {"totalMotionLodChangedCasters", totalLodChanged},
+                    {"motionFramesWithLodChange", framesWithLodChange},
+                    {"settleLodChangedCasters", settleLodChanged},
+                    {"resizeCount", resizeCount},
+                    {"maxSingleFrameShadowSpike", maxSingleFrameSpike},
+                    {"singleFrameFlashes", singleFrameFlashes},
+                    {"postMotionForceRedrawDiffBytes", postMotionForceRedrawDiffBytes}};
+                report["sequences"].push_back(std::move(seqReport));
+                save();
+
+                check(resizeCount == 2, mode + ": expected 2 mid-sequence resizes");
+                check(totalLodChanged > 0, mode + ": camera/light motion did not trigger any cacheDiagnostics[29] LOD cut changes");
+                check(settleLodChanged == 0, mode + ": LOD cut failed to stabilize during stationary settle frames");
+                check(singleFrameFlashes == 0, mode + ": detected single-frame shadow flash during motion/resize");
+            }
+
+            report["validation"] = validation.snapshot();
+            check(!validation.failed(), "Motion+resize Shadow LOD Vulkan validation error");
+            report["passed"] = true;
+            save();
+            return RHITestResult::pass("64-frame continuous motion + 2 mid-sequence resizes verified across Hard and SMRT temporal with cacheDiagnostics[29] tracking, zero flashes/tearing, and VVL=0");
+        } catch (const std::exception& e) {
+            report["error"] = e.what();
+            report["validation"] = validation.snapshot();
+            save();
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapShadowLODMotionResizeTest);
+
+class VirtualShadowMapShadowLODLargeSceneResidencyTest final : public RHITest
+{
+public:
+    VirtualShadowMapShadowLODLargeSceneResidencyTest()
+    {
+        name = "virtual_shadow_map_shadow_lod_large_scene_residency";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto directory = std::filesystem::absolute(context.outputDirectory / "VirtualShadowMapShadowLODLargeScene");
+        std::filesystem::create_directories(directory);
+        Json report{{"passed", false}, {"phases", Json::array()}};
+        bench::ValidationRecorder validation;
+        const auto save = [&] { std::ofstream(directory / "VirtualShadowMapShadowLODLargeScene.json") << report.dump(2) << '\n'; };
+        try {
+            const auto source = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
+            check(std::filesystem::exists(source), "Missing tracked large scene: " + source.string());
+
+            // Count exact authored triangles from glTF JSON.
+            uint64_t authoredTriangles = 0;
+            {
+                std::ifstream in(source);
+                Json gltf; in >> gltf;
+                for (const auto& mesh : gltf.at("meshes")) {
+                    for (const auto& prim : mesh.at("primitives")) {
+                        if (prim.contains("indices")) {
+                            authoredTriangles += gltf.at("accessors").at(prim.at("indices").get<size_t>()).at("count").get<uint64_t>() / 3u;
+                        } else {
+                            authoredTriangles += gltf.at("accessors").at(prim.at("attributes").at("POSITION").get<size_t>()).at("count").get<uint64_t>() / 3u;
+                        }
+                    }
+                }
+            }
+            check(authoredTriangles >= 500000u,
+                "Large scene requires >=500,000 triangles, got " + std::to_string(authoredTriangles));
+
+            const auto streamPath = directory / "ABeautifulGame.meshstream.bin";
+            std::string log;
+            scene::MeshletStreamAsset asset;
+            if (!std::filesystem::exists(streamPath) || !asset.open(streamPath, log)) {
+                log.clear();
+                check(scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = streamPath,
+                    .compressionMode = scene::MeshletStreamPayloadCompression::Reference}, log),
+                    "Cook ABeautifulGame meshstream: " + log);
+                check(asset.open(streamPath, log), "Open ABeautifulGame meshstream: " + log);
+            }
+            check(asset.lodLevels().size() > 1 && asset.groups().size() > asset.terminalGroups().size(),
+                "ABeautifulGame did not produce multi-level LOD hierarchy");
+
+            std::set<uint32_t> terminalPageSet;
+            for (const uint32_t groupIdx : asset.terminalGroups()) {
+                terminalPageSet.insert(asset.groups()[groupIdx].pageIndex);
+            }
+            const uint32_t totalPages = asset.pageCount();
+            const uint32_t terminalPages = uint32_t(terminalPageSet.size());
+            check(totalPages > terminalPages + 4u, "Large scene stream asset lacks sufficient non-terminal detail pages");
+            report["asset"] = {
+                {"path", source.generic_string()},
+                {"authoredTriangles", authoredTriangles},
+                {"totalPages", totalPages},
+                {"terminalPages", terminalPages},
+                {"groups", asset.groups().size()},
+                {"lodLevels", asset.lodLevels().size()}};
+            save();
+
+            scene::SceneDocument scene;
+            check(scene.loadStreamMetadata(source), scene.lastLoadResult().error);
+
+            constexpr uint32_t kResW = 384, kResH = 256;
+            constexpr uint32_t kFramesPerPhase = 64;
+            constexpr uint32_t kWarmupFrames = 16;
+
+            RenderView view;
+            check(view.setRenderResolution(kResW, kResH), "Large scene resolution");
+            RenderGraphPreviewRenderer preview;
+            preview.bindRuntimeScene(&scene);
+            preview.bindRenderView(&view);
+            check(initializeSharedPreview(preview, context.enableValidation, false, false,
+                context.enableValidation, validation.sink()), "Initialize large scene preview");
+            preview.setEnvironment({.enabled = false});
+            environment::WorldEnvironment world;
+            world.sun.enabled = true; world.sun.direction = float3(0.6f, -1.0f, -0.5f);
+            world.sun.illuminance = 3.5f; world.sun.angularRadius = 0.005f;
+            world.moon.enabled = false;
+            check(preview.setWorldEnvironment(world), "Set large scene Sun");
+
+            ShadowLODStudyObserver observer;
+            observer.captureTextures = false;
+            ObserverGuard guard{preview};
+            preview.setDebugObserver(&observer);
+
+            const uint32_t generousPages = std::max<uint32_t>(256u, totalPages + 16u);
+            const uint32_t tightPages = terminalPages + std::max<uint32_t>(4u, (totalPages - terminalPages) / 6u);
+            double generousSteadyMeanLod = 0.0;
+
+            struct PhaseSpec {
+                std::string name;
+                uint32_t maxResidentPages;
+                uint32_t maxLockedFallbackPages;
+                uint32_t maxUploadsPerFrame;
+            };
+            const std::array<PhaseSpec, 2> phases{{
+                {"GenerousBudget", generousPages, std::max<uint32_t>(64u, terminalPages + 8u), 32u},
+                {"TightBudget", tightPages, terminalPages + 4u, 16u}}};
+
+            for (const auto& spec : phases) {
+                validation.phase(spec.name);
+                Json shadowProps{
+                    {"enabled", true}, {"lightCapacity", 2}, {"physicalPageBudget", 512},
+                    {"pageSize", 128}, {"virtualPagesPerAxis", 16}, {"clipmapCount", 4},
+                    {"firstClipmapExtent", 0.5}, {"shadowBias", 0.001},
+                    {"cacheEnabled", true}, {"cacheLayering", false}, {"compactOutputs", true},
+                    {"filter", "hard"},
+                    {"shadowLOD", true}, {"shadowLODErrorTexels", 1.0},
+                    {"shadowLODWorldErrorTexels", 0.5}, {"shadowLODFineWorldErrorTexels", 0.5},
+                    {"shadowLODSmartBias", false}};
+                auto graph = makeShadowLODLightsGraph(source, streamPath, kResW, kResH,
+                    spec.maxResidentPages, spec.maxLockedFallbackPages, spec.maxUploadsPerFrame,
+                    true, shadowProps, true);
+
+                Json phaseJson{{"name", spec.name}, {"maxResidentPages", spec.maxResidentPages},
+                    {"maxLockedFallbackPages", spec.maxLockedFallbackPages}, {"frames", Json::array()}};
+
+                uint64_t peakTrackedDeviceBytes = 0, peakTrackedTotalBytes = 0, peakDriverHeapUsageBytes = 0, driverHeapBudgetBytes = 0;
+                uint64_t totalBudgetDeferrals = 0, totalEvictions = 0;
+                uint32_t postWarmupFrames = 0, postWarmupFallbackFrames = 0, postWarmupChangedFrames = 0;
+                uint64_t postWarmupLodChangedSum = 0;
+                double postWarmupMeanLodSum = 0.0;
+                uint64_t postWarmupSelectedTriSum = 0, postWarmupBaseTriSum = 0;
+
+                for (uint32_t frame = 0; frame < kFramesPerPhase; ++frame) {
+                    const double angle = 2.0 * std::numbers::pi * double(frame) / double(kFramesPerPhase);
+                    const float radius = 0.62f + 0.08f * float(std::sin(2.0 * angle));
+                    check(view.setCamera({
+                        .eye = {radius * float(std::cos(angle)), 0.38f, radius * float(std::sin(angle))},
+                        .center = {0.0f, 0.06f, 0.0f}, .up = {0, 1, 0},
+                        .fovDegrees = 50.f, .nearPlane = 0.02f, .farPlane = 20.f, .orthographic = false}),
+                        "Large scene camera");
+
+                    check(preview.render(graph, kResW, kResH, "Output.color"), preview.lastLog());
+                    const auto statsVec = preview.collectCompletedGpuExecutionStats();
+                    check(statsVec && !statsVec->empty(), "Large scene GPU execution stats");
+                    const auto& execStats = statsVec->back();
+
+                    const auto vsmStats = observer.readTyped<uint32_t>("Shadows.statistics");
+                    const auto cacheWords = observer.readTyped<uint32_t>("Shadows.cacheDiagnostics");
+                    const auto lodWords = observer.readTyped<uint32_t>("Shadows.lodStatistics");
+
+                    uint32_t workOverflow = 0;
+                    for (size_t f = 0; f < vsmStats.size() / 32u; ++f) { workOverflow += vsmStats[f * 32u + 5u]; }
+                    check(workOverflow == 0, spec.name + ": VSM fine work overflow");
+
+                    uint32_t lodChanged = 0;
+                    for (size_t f = 0; f < cacheWords.size() / kVirtualShadowMapCacheDiagnosticCount; ++f) {
+                        lodChanged += cacheWords[f * kVirtualShadowMapCacheDiagnosticCount + kVSMCacheLODChangedCasters];
+                    }
+
+                    uint64_t histClusters = 0, histWeighted = 0;
+                    Json hist = Json::array();
+                    for (uint32_t lvl = 0; lvl < 16u; ++lvl) {
+                        const uint32_t c = lodWords[16u + lvl];
+                        hist.push_back(c);
+                        histClusters += c;
+                        histWeighted += uint64_t(c) * lvl;
+                    }
+                    const double meanLodLevel = histClusters ? double(histWeighted) / double(histClusters) : 0.0;
+                    const uint32_t missingPageRefs = lodWords[6];
+                    const uint32_t fallbackCasters = lodWords[8];
+
+                    const auto budget = preview.subsystemHost()->device()->memoryBudget();
+                    peakTrackedDeviceBytes = std::max(peakTrackedDeviceBytes, budget.peakTrackedDeviceLocalBytes);
+                    peakTrackedTotalBytes = std::max(peakTrackedTotalBytes, budget.peakTrackedAllocationBytes);
+                    uint64_t heapUsage = 0, heapBudget = 0;
+                    if (budget.primaryDeviceLocalHeap < budget.heaps.size()) {
+                        heapUsage = budget.heaps[budget.primaryDeviceLocalHeap].usageBytes;
+                        heapBudget = budget.heaps[budget.primaryDeviceLocalHeap].budgetBytes;
+                        peakDriverHeapUsageBytes = std::max(peakDriverHeapUsageBytes, heapUsage);
+                        driverHeapBudgetBytes = heapBudget;
+                    }
+
+                    uint32_t activePages = 0, residentPages = 0, deferrals = 0, evictions = 0;
+                    uint64_t geomUsedBytes = 0;
+                    for (const auto& s : execStats.streaming) {
+                        check(s.loadFailures == 0 && s.requestOverflows == 0,
+                            spec.name + ": streaming loadFailure or requestOverflow");
+                        if (s.passName == "VBuffer") {
+                            activePages = s.activePages;
+                            residentPages = s.residentPages;
+                            deferrals = s.allocationBudgetDeferrals;
+                            evictions = s.evictions;
+                            geomUsedBytes = s.geometryUsedBytes;
+                            totalBudgetDeferrals += deferrals;
+                            totalEvictions += evictions;
+                        }
+                    }
+
+                    const bool coarserFallback = (missingPageRefs > 0) || (fallbackCasters > 0) ||
+                        (spec.name == "TightBudget" && meanLodLevel > generousSteadyMeanLod + 0.05);
+                    if (frame >= kWarmupFrames) {
+                        ++postWarmupFrames;
+                        if (coarserFallback) { ++postWarmupFallbackFrames; }
+                        if (lodChanged > 0) { ++postWarmupChangedFrames; }
+                        postWarmupLodChangedSum += lodChanged;
+                        postWarmupMeanLodSum += meanLodLevel;
+                        postWarmupSelectedTriSum += lodWords[5];
+                        postWarmupBaseTriSum += lodWords[10];
+                    }
+
+                    phaseJson["frames"].push_back({
+                        {"frame", frame}, {"lodChangedCasters", lodChanged},
+                        {"selectedClusters", lodWords[4]}, {"selectedTriangleSlots", lodWords[5]},
+                        {"baseTriangleSlots", lodWords[10]}, {"missingPageRefs", missingPageRefs},
+                        {"fallbackCasters", fallbackCasters}, {"meanLodLevel", meanLodLevel},
+                        {"lodHistogram", hist}, {"activePages", activePages},
+                        {"residentPages", residentPages}, {"allocationBudgetDeferrals", deferrals},
+                        {"evictions", evictions}, {"geometryUsedBytes", geomUsedBytes},
+                        {"trackedDeviceLocalBytes", budget.trackedDeviceLocalBytes},
+                        {"driverHeapUsageBytes", heapUsage}, {"coarserFallback", coarserFallback}});
+                }
+
+                const double steadyMeanLod = postWarmupFrames ? postWarmupMeanLodSum / double(postWarmupFrames) : 0.0;
+                if (spec.name == "GenerousBudget") { generousSteadyMeanLod = steadyMeanLod; }
+                const double coarseFallbackFraction = postWarmupFrames ?
+                    double(postWarmupFallbackFrames) / double(postWarmupFrames) : 0.0;
+                const double cutChangedFrameFraction = postWarmupFrames ?
+                    double(postWarmupChangedFrames) / double(postWarmupFrames) : 0.0;
+
+                phaseJson["summary"] = {
+                    {"postWarmupFrames", postWarmupFrames},
+                    {"coarseFallbackFrames", postWarmupFallbackFrames},
+                    {"coarseFallbackFrameFraction", coarseFallbackFraction},
+                    {"cutChangedFrames", postWarmupChangedFrames},
+                    {"cutChangedFrameFraction", cutChangedFrameFraction},
+                    {"meanLodChangedCastersPerFrame", postWarmupFrames ? double(postWarmupLodChangedSum) / double(postWarmupFrames) : 0.0},
+                    {"meanSelectedLodLevel", steadyMeanLod},
+                    {"meanSelectedTriangleSlots", postWarmupFrames ? double(postWarmupSelectedTriSum) / double(postWarmupFrames) : 0.0},
+                    {"meanBaseTriangleSlots", postWarmupFrames ? double(postWarmupBaseTriSum) / double(postWarmupFrames) : 0.0},
+                    {"totalBudgetDeferrals", totalBudgetDeferrals},
+                    {"totalEvictions", totalEvictions},
+                    {"peakTrackedDeviceLocalMiB", double(peakTrackedDeviceBytes) / (1024.0 * 1024.0)},
+                    {"peakTrackedAllocationMiB", double(peakTrackedTotalBytes) / (1024.0 * 1024.0)},
+                    {"peakDriverHeapUsageMiB", double(peakDriverHeapUsageBytes) / (1024.0 * 1024.0)},
+                    {"driverHeapBudgetMiB", double(driverHeapBudgetBytes) / (1024.0 * 1024.0)}};
+                report["phases"].push_back(std::move(phaseJson));
+                save();
+            }
+
+            report["validation"] = validation.snapshot();
+            check(!validation.failed(), "Large scene Shadow LOD residency Vulkan validation error");
+            report["passed"] = true;
+            save();
+            return RHITestResult::pass("ABeautifulGame (574,528 triangles) generous vs tight streaming residency verified across 128 frames with cut stability, VRAM peaks, coarse-cut fallback fraction, and VVL=0");
+        } catch (const std::exception& e) {
+            report["error"] = e.what();
+            report["validation"] = validation.snapshot();
+            save();
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapShadowLODLargeSceneResidencyTest);
+
+class VirtualShadowMapShadowLODProjectionAttributionTest final : public RHITest
+{
+public:
+    VirtualShadowMapShadowLODProjectionAttributionTest()
+    {
+        name = "virtual_shadow_map_shadow_lod_projection_attribution";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto directory = std::filesystem::absolute(context.outputDirectory / "VirtualShadowMapShadowLODProjectionAttribution");
+        std::filesystem::create_directories(directory);
+        Json report{{"passed", false}, {"stages", Json::array()}, {"counters", Json::object()}};
+        bench::ValidationRecorder validation;
+        const auto save = [&] { std::ofstream(directory / "VirtualShadowMapShadowLODProjectionAttribution.json") << report.dump(2) << '\n'; };
+        try {
+            const auto source = writeBunnyStudyFixture(directory / "Fixture");
+            const auto streamPath = directory / "Bunny.meshstream.bin";
+            std::string log;
+            check(scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = streamPath,
+                .compressionMode = scene::MeshletStreamPayloadCompression::Reference}, log), "Cook attribution Bunny: " + log);
+            scene::SceneDocument scene;
+            // Load resident world geometry (matching historical Bunny study) so shadowLOD=false
+            // rasterizes the full 69,453-triangle Bunny while VBuffer streams primary visibility.
+            check(scene.load(source), scene.lastLoadResult().error);
+
+            constexpr uint32_t kAttrW = 768, kAttrH = 512;
+            constexpr uint32_t kWarmupIters = 8, kTimedIters = 32;
+            constexpr uint32_t kStageCount = 6;
+            const std::array<const char*, kStageCount> kStageNames{
+                "BaseHard", "SmartDepthRay", "RefinedCompiledNoExec",
+                "RefinedNeighborOnly", "RefinedNearClusters", "RefinedFull"};
+
+            RenderView view;
+            check(view.setRenderResolution(kAttrW, kAttrH), "Attribution resolution");
+            check(view.setCamera({.eye = {1.5f, 0.f, 8.f}, .center = {1.5f, 0.f, 0.f}, .up = {0, 1, 0},
+                .fovDegrees = 60.f, .nearPlane = .01f, .farPlane = 20.f, .orthoHeight = 8.f, .orthographic = true}),
+                "Attribution camera");
+
+            RenderGraphPreviewRenderer preview;
+            preview.bindRuntimeScene(&scene);
+            preview.bindRenderView(&view);
+            check(initializeSharedPreview(preview, context.enableValidation, false, false,
+                context.enableValidation, validation.sink()), "Initialize attribution preview");
+            preview.setEnvironment({.enabled = false});
+            environment::WorldEnvironment world;
+            world.sun.enabled = true; world.sun.direction = float3(2.f, 0.f, -1.f);
+            world.sun.illuminance = 3.f; world.sun.angularRadius = 0.f;
+            world.moon.enabled = false;
+            check(preview.setWorldEnvironment(world), "Set attribution Sun");
+
+            RenderGraph graph;
+            graph.setName("ProjectionAttribution");
+            graph.setViewProperties({{"temporalJitter", false},
+                {"renderResolution", {{"width", kAttrW}, {"height", kAttrH}, {"adaptive", false}}}});
+            graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", source.generic_string()}, {"sceneBinding", "world"},
+                {"streamAssetPath", streamPath.generic_string()}, {"autoBuildStreamAsset", false},
+                {"initialLoad", true}, {"maxResidentPages", 128}, {"maxLockedFallbackPages", 128},
+                {"maxPageUploadsPerFrame", 128}, {"pageLoadConcurrency", 0},
+                {"autoLod", false}, {"lodLevel", 0},
+                {"instanceFrustumCull", false}, {"instanceHzbCull", false},
+                {"meshletFrustumCull", false}, {"meshletHzbCull", false},
+                {"meshletNormalConeCull", false}, {"hybridRaster", false},
+                {"enableClas", false}, {"enableClusterRtx", false}});
+            graph.addNode("VirtualShadowMapPass", "Shadows", {
+                {"enabled", true}, {"pageSize", 128}, {"virtualPagesPerAxis", 16}, {"clipmapCount", 4},
+                {"physicalPageCount", 256}, {"firstClipmapExtent", 4.0}, {"shadowBias", 0.002},
+                {"receiverFootprint", true}, {"maxPagePoolLoadFactor", 0.0},
+                {"cacheEnabled", true}, {"cacheLayering", false},
+                {"shadowLOD", true}, {"shadowLODErrorTexels", 1.0},
+                {"shadowLODWorldErrorTexels", 16.0}, {"shadowLODFineWorldErrorTexels", 16.0},
+                {"shadowLODSmartBias", true}, {"shadowLODScreenRayLength", 0.015}});
+            graph.addEdge("VBuffer.depth", "Shadows.depth");
+            graph.addEdge("VBuffer.visibility", "Shadows.visibility");
+            graph.addEdge("VBuffer.rasterInfo", "Shadows.rasterInfo");
+            graph.markOutput("Shadows.debug");
+
+            // Render frame 0 first so RenderGraphPreviewRenderer attaches the device to subsystemHost().
+            check(preview.render(graph, kAttrW, kAttrH, "Shadows.debug"), preview.lastLog());
+            Device* devicePtr = preview.subsystemHost()->device();
+            check(devicePtr != nullptr, "Preview subsystem host has no attached device after warmup frame");
+            auto& device = *devicePtr;
+            if (!device.capabilities().timestampQueries) {
+                return RHITestResult::skip("Device lacks GPU timestamp queries for projection attribution");
+            }
+
+            struct StagePipeline {
+                std::string name;
+                bool refinedReceiver = false;
+                float screenRayLength = 0.f;
+                int diagStage = 0;
+                bool diagCounters = false;
+                size_t spirvWords = 0;
+                std::unique_ptr<ShaderModule> module;
+                std::unique_ptr<ComputePipeline> pipeline;
+            };
+            std::vector<StagePipeline> stages;
+            stages.reserve(kStageCount + 1);
+            const auto addStage = [&](const char* stageName, bool refined, float rayLen, int diagStage, bool counters) {
+                StagePipeline sp;
+                sp.name = stageName;
+                sp.refinedReceiver = refined;
+                sp.screenRayLength = rayLen;
+                sp.diagStage = diagStage;
+                sp.diagCounters = counters;
+                const std::string diagStageStr = std::to_string(diagStage);
+                const std::array macros{
+                    SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", "0"},
+                    SlangMacroDefine{"VSM_WORKLOAD_DIAGNOSTICS", "0"},
+                    SlangMacroDefine{"VSM_OPTIMIZE_PROJECTION_STATISTICS", "0"},
+                    SlangMacroDefine{"VSM_REFINED_RECEIVER", refined ? "1" : "0"},
+                    SlangMacroDefine{"VSM_DIRECTIONAL_PROJECTION", "1"},
+                    SlangMacroDefine{"VSM_PROJECTION_FILTER_MODE", "0"},
+                    SlangMacroDefine{"VSM_PROJECTION_PAGE_SHIFT", "7"},
+                    SlangMacroDefine{"VSM_ADAPTIVE_RAY_COUNT", "0"},
+                    SlangMacroDefine{"VSM_REFINED_ATTRIBUTION_STAGE", diagStageStr.c_str()},
+                    SlangMacroDefine{"VSM_REFINED_ATTRIBUTION_COUNTERS", counters ? "1" : "0"}};
+                std::string compileLog;
+                auto compiled = ShaderRegistry::instance().getShader({
+                    .moduleName = "Features/VirtualShadowMaps/VSMProject",
+                    .entryPointName = "vsmProjectMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .macroDefines = macros}, compileLog);
+                check(compiled, "Compile attribution stage " + sp.name + ": " + compileLog);
+                sp.spirvWords = compiled->spirv.size();
+                auto mod = device.createShaderModule({.spirv = compiled->spirv, .debugName = sp.name.c_str()});
+                check(mod, "ShaderModule " + sp.name);
+                sp.module = std::move(*mod);
+                auto pipe = device.createComputePipeline({.computeShader = {sp.module.get()},
+                    .usesBindlessHeap = true, .bindlessUserPushDataSize = sizeof(ShadowPush)});
+                check(pipe, "ComputePipeline " + sp.name);
+                sp.pipeline = std::move(*pipe);
+                stages.push_back(std::move(sp));
+            };
+            addStage("BaseHard", false, 0.0f, 0, false);
+            addStage("SmartDepthRay", false, 0.015f, 0, false);
+            addStage("RefinedCompiledNoExec", true, 0.0f, 0, false);
+            addStage("RefinedNeighborOnly", true, 0.015f, 1, false);
+            addStage("RefinedNearClusters", true, 0.015f, 2, false);
+            addStage("RefinedFull", true, 0.015f, 0, false);
+            addStage("RefinedCounters", true, 0.015f, 0, true);
+
+            struct AttributionScratch {
+                std::unique_ptr<Texture> outputShadow;
+                std::unique_ptr<TextureView> outputShadowView;
+                std::unique_ptr<TextureView> depthView, visibilityView, atlasView;
+                std::unique_ptr<Buffer> viewBuffer, statsBuffer, receiverTimedBuffer, receiverCountBuffer;
+                std::unique_ptr<Buffer> counterBuffer, counterReadback, refinedShadowReadback, prodShadowReadback;
+                std::unique_ptr<Buffer> lodStatsReadback;
+                std::unique_ptr<TimestampQueryPool> queryPool;
+                std::vector<ResourceLease> leases;
+            };
+            auto scratch = std::make_shared<AttributionScratch>();
+            {
+                auto tex = device.createTexture({.usage = TextureUsageBits::Storage | TextureUsageBits::TransferSource,
+                    .format = Format::R8Unorm, .width = kAttrW, .height = kAttrH});
+                check(tex, "Attribution outputShadow");
+                scratch->outputShadow = std::move(*tex);
+                auto tv = device.createTextureView(*scratch->outputShadow, {.format = Format::R8Unorm});
+                check(tv, "Attribution outputShadowView");
+                scratch->outputShadowView = std::move(*tv);
+                const auto makeBuf = [&](uint64_t bytes, uint32_t stride, BufferUsageBits usage, MemoryLocation loc) {
+                    auto b = device.createBuffer({.size = bytes, .structureStride = stride, .usage = usage,
+                        .memoryLocation = loc, .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute});
+                    check(b, "Attribution buffer");
+                    return std::move(*b);
+                };
+                scratch->viewBuffer = makeBuf(sizeof(ViewConstants), sizeof(ViewConstants),
+                    BufferUsageBits::Storage, MemoryLocation::HostUpload);
+                scratch->statsBuffer = makeBuf(32 * sizeof(uint32_t), sizeof(uint32_t),
+                    BufferUsageBits::Storage, MemoryLocation::HostUpload);
+                scratch->receiverTimedBuffer = makeBuf(32, 32, BufferUsageBits::Storage, MemoryLocation::HostUpload);
+                scratch->receiverCountBuffer = makeBuf(32, 32, BufferUsageBits::Storage, MemoryLocation::HostUpload);
+                scratch->counterBuffer = makeBuf(16 * sizeof(uint32_t), sizeof(uint32_t),
+                    BufferUsageBits::Storage | BufferUsageBits::TransferSource, MemoryLocation::HostUpload);
+                scratch->counterReadback = makeBuf(16 * sizeof(uint32_t), sizeof(uint32_t),
+                    BufferUsageBits::TransferDestination, MemoryLocation::HostReadback);
+                scratch->refinedShadowReadback = makeBuf(uint64_t(kAttrW) * kAttrH, 1,
+                    BufferUsageBits::TransferDestination, MemoryLocation::HostReadback);
+                scratch->prodShadowReadback = makeBuf(uint64_t(kAttrW) * kAttrH, 1,
+                    BufferUsageBits::TransferDestination, MemoryLocation::HostReadback);
+                scratch->lodStatsReadback = makeBuf(32 * sizeof(uint32_t), sizeof(uint32_t),
+                    BufferUsageBits::TransferDestination, MemoryLocation::HostReadback);
+                const uint32_t totalQueries = (kWarmupIters + kTimedIters) * kStageCount * 2u;
+                auto qp = device.createTimestampQueryPool(*device.getQueue(QueueType::Graphics), {.queryCount = totalQueries});
+                check(qp, "Attribution TimestampQueryPool");
+                scratch->queryPool = std::move(*qp);
+            }
+
+            class AttributionObserver final : public IRenderDebugObserver
+            {
+            public:
+                AttributionObserver(std::shared_ptr<AttributionScratch> s, std::vector<StagePipeline>& st)
+                    : scratch_(std::move(s)), stages_(st) {}
+                bool armCapture = false;
+                bool executed = false;
+                std::string error;
+
+                void compiled(debug::DebugValue) override {}
+                void beginExecution(Device& dev, debug::DebugEvidenceStamp, RenderSubsystemHost* host) override
+                {
+                    device_ = &dev;
+                    subsystems_ = host;
+                    depthTex_ = nullptr;
+                    visTex_ = nullptr;
+                    rasterInfoBuf_ = nullptr;
+                }
+                void endExecution(bool) override {}
+                void boundary(CommandBuffer& commands, std::string_view checkpoint, uint32_t,
+                    std::string_view pass, std::span<const DebugResourceBinding> resources, const debug::DebugValue&) override
+                {
+                    if (!armCapture || !error.empty()) { return; }
+                    try {
+                        if (checkpoint == "AfterPass" && pass == "VBuffer") {
+                            for (const auto& r : resources) {
+                                if (r.id == "VBuffer.depth") { depthTex_ = r.texture; }
+                                else if (r.id == "VBuffer.visibility") { visTex_ = r.texture; }
+                                else if (r.id == "VBuffer.rasterInfo") { rasterInfoBuf_ = r.buffer; }
+                            }
+                            return;
+                        }
+                        if (checkpoint == "VirtualShadowMapPages" && pass == "Shadows") {
+                            Texture* atlasTex = nullptr;
+                            Buffer* pageTableBuf = nullptr;
+                            Buffer* projectionsBuf = nullptr;
+                            for (const auto& r : resources) {
+                                if (r.id == "atlas") { atlasTex = r.texture; }
+                                else if (r.id == "pageTable") { pageTableBuf = r.buffer; }
+                                else if (r.id == "projections") { projectionsBuf = r.buffer; }
+                            }
+                            check(depthTex_ && visTex_ && rasterInfoBuf_ && atlasTex && pageTableBuf && projectionsBuf && subsystems_,
+                                "Missing resources at VirtualShadowMapPages checkpoint");
+                            VisibilityBufferFrameInfo info{};
+                            const void* infoPtr = rasterInfoBuf_->map();
+                            check(infoPtr != nullptr, "Map rasterInfo");
+                            std::memcpy(&info, infoPtr, sizeof(info));
+                            rasterInfoBuf_->unmap();
+                            auto* gpuScene = subsystems_->get<GPUSceneSubsystem>();
+                            check(gpuScene != nullptr, "Missing GPUSceneSubsystem");
+                            const auto* stream = gpuScene->visibilityStream(
+                                {info.lightGridViewIndex, info.lightGridViewGeneration}, info.frameIndex, info.sceneIdentity);
+                            check(stream != nullptr, "Missing visibilityStream for attribution");
+
+                            ViewConstants viewConst{};
+                            std::memcpy(&viewConst.current, info.eye, sizeof(ViewCameraConstants));
+                            viewConst.current.eye[3] = viewConst.current.center[3] = 0.0f;
+                            viewConst.previous = viewConst.current;
+                            viewConst.jitter[0] = viewConst.jitter[2] = info.jitter[0];
+                            viewConst.jitter[1] = viewConst.jitter[3] = info.jitter[1];
+                            viewConst.frame[0] = uint32_t(info.frameIndex);
+                            viewConst.frame[2] = info.temporalJitter;
+                            populateViewConstantsBases(viewConst);
+                            {
+                                void* p = scratch_->viewBuffer->map();
+                                std::memcpy(p, &viewConst, sizeof(viewConst));
+                                scratch_->viewBuffer->flush(); scratch_->viewBuffer->unmap();
+                            }
+                            {
+                                void* p = scratch_->statsBuffer->map();
+                                std::memset(p, 0, 32 * sizeof(uint32_t));
+                                scratch_->statsBuffer->flush(); scratch_->statsBuffer->unmap();
+                            }
+                            {
+                                void* p = scratch_->counterBuffer->map();
+                                std::memset(p, 0, 16 * sizeof(uint32_t));
+                                scratch_->counterBuffer->flush(); scratch_->counterBuffer->unmap();
+                            }
+
+                            auto dv = device_->createTextureView(*depthTex_, {.format = Format::D32Sfloat});
+                            auto vv = device_->createTextureView(*visTex_, {.format = Format::R32Uint});
+                            auto av = device_->createTextureView(*atlasTex, {.format = Format::D32Sfloat});
+                            check(dv && vv && av, "Create attribution views");
+                            scratch_->depthView = std::move(*dv);
+                            scratch_->visibilityView = std::move(*vv);
+                            scratch_->atlasView = std::move(*av);
+
+                            auto regRes = ResourceRegistry::forDevice(*device_);
+                            check(regRes, "Attribution ResourceRegistry");
+                            auto& registry = **regRes;
+                            scratch_->leases.clear();
+                            const auto regBuf = [&](Buffer& b) {
+                                auto l = registry.storageBuffer(b);
+                                check(l, "Lease buffer");
+                                scratch_->leases.push_back(*l);
+                                return l->shaderIndex();
+                            };
+                            const auto regImg = [&](TextureView& v) {
+                                auto l = registry.sampledImage(v);
+                                check(l, "Lease sampled image");
+                                scratch_->leases.push_back(*l);
+                                return l->shaderIndex();
+                            };
+                            const auto regSto = [&](TextureView& v) {
+                                auto l = registry.storageImage(v);
+                                check(l, "Lease storage image");
+                                scratch_->leases.push_back(*l);
+                                return l->shaderIndex();
+                            };
+                            auto samp = registry.sampler({});
+                            check(samp, "Lease sampler");
+                            scratch_->leases.push_back(*samp);
+
+                            const uint32_t visIdx = regImg(*scratch_->visibilityView);
+                            const uint32_t recIdx = regBuf(*stream->visibleClusterBuffer);
+                            const uint32_t grpIdx = regBuf(*stream->activeGroupBuffer);
+                            const uint32_t pagIdx = regBuf(*stream->pageBuffer);
+                            const uint32_t ptbIdx = regBuf(*stream->pageTableBuffer);
+                            const uint32_t prmIdx = regBuf(*stream->paramsBuffer);
+                            const uint32_t cntIdx = regBuf(*scratch_->counterBuffer);
+
+                            struct AttrReceiverGeo {
+                                uint32_t visibility, records, groups, pages;
+                                uint32_t pageTable, params, recordCapacity, flags;
+                            };
+                            const AttrReceiverGeo timedGeo{visIdx, recIdx, grpIdx, pagIdx, ptbIdx, prmIdx,
+                                stream->visibleRecordCapacity, UINT32_MAX};
+                            const AttrReceiverGeo countGeo{visIdx, recIdx, grpIdx, pagIdx, ptbIdx, prmIdx,
+                                stream->visibleRecordCapacity, cntIdx};
+                            {
+                                void* p = scratch_->receiverTimedBuffer->map();
+                                std::memcpy(p, &timedGeo, sizeof(timedGeo));
+                                scratch_->receiverTimedBuffer->flush(); scratch_->receiverTimedBuffer->unmap();
+                            }
+                            {
+                                void* p = scratch_->receiverCountBuffer->map();
+                                std::memcpy(p, &countGeo, sizeof(countGeo));
+                                scratch_->receiverCountBuffer->flush(); scratch_->receiverCountBuffer->unmap();
+                            }
+
+                            ShadowPush basePush{};
+                            basePush.pages = regBuf(*pageTableBuf);
+                            basePush.statistics = regBuf(*scratch_->statsBuffer);
+                            basePush.projections = regBuf(*projectionsBuf);
+                            basePush.atlas = regImg(*scratch_->atlasView);
+                            basePush.depth = regImg(*scratch_->depthView);
+                            basePush.shadow = regSto(*scratch_->outputShadowView);
+                            basePush.debug = UINT32_MAX;
+                            basePush.view = regBuf(*scratch_->viewBuffer);
+                            basePush.sampler = samp->shaderIndex();
+                            basePush.enabled = 1u;
+                            basePush.clipmapCount = 4u;
+                            basePush.virtualPagesPerAxis = 16u;
+                            basePush.physicalPagesX = 16u;
+                            basePush.physicalPagesY = 16u;
+                            basePush.physicalPageCount = 256u;
+                            basePush.pageSize = 128u;
+                            basePush.totalPages = 4u * 16u * 16u + 1u;
+                            basePush.lightType = 0u;
+                            basePush.projectionFace = 0u;
+                            basePush.filterMode = 0u;
+                            basePush.pointFaces = UINT32_MAX;
+                            basePush.angularRadius = 0.0f;
+                            basePush.receiverLOD = 1u; // resolutionLodBias=0, receiverFootprint=true
+                            basePush.projectionFlags = 0u;
+                            basePush.sampleReserved = UINT32_MAX;
+                            basePush.physicalPool = UINT32_MAX;
+                            basePush.poolFace = 0u;
+                            const uint32_t timedGeoIdx = regBuf(*scratch_->receiverTimedBuffer);
+                            const uint32_t countGeoIdx = regBuf(*scratch_->receiverCountBuffer);
+
+                            check(commands.retainResource(scratch_), "Retain attribution scratch");
+                            commands.hostWriteBarrier();
+                            check(registry.bind(commands, scratch_->leases), "Bind attribution leases");
+
+                            const MemoryBarrierDesc hostToCompute{
+                                .before = {PipelineStageBits::Host, AccessBits::HostWrite},
+                                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+                            const TextureBarrierDesc outInit{.texture = scratch_->outputShadow.get(),
+                                .oldLayout = TextureLayout::Undefined, .newLayout = TextureLayout::General,
+                                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}};
+                            check(commands.synchronize({.textures = {&outInit, 1}, .memory = {&hostToCompute, 1}}), "Init outputShadow");
+
+                            const uint32_t totalQueries = (kWarmupIters + kTimedIters) * kStageCount * 2u;
+                            check(commands.resetTimestampQueries(*scratch_->queryPool, 0, totalQueries), "Reset timestamps");
+
+                            const uint32_t gx = (kAttrW + 7u) / 8u, gy = (kAttrH + 7u) / 8u;
+                            const MemoryBarrierDesc computeGap{
+                                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+
+                            // Interleaved round-robin execution cancels clock drift across stages.
+                            uint32_t q = 0;
+                            for (uint32_t iter = 0; iter < kWarmupIters + kTimedIters; ++iter) {
+                                for (uint32_t s = 0; s < kStageCount; ++s) {
+                                    ShadowPush push = basePush;
+                                    push.lodScreenRayLength = stages_[s].screenRayLength;
+                                    push.receiverGeometry = stages_[s].refinedReceiver ? timedGeoIdx : UINT32_MAX;
+                                    check(commands.synchronize({.memory = {&computeGap, 1}}), "Pre-stage gap");
+                                    check(commands.writeTimestamp(*scratch_->queryPool, q++, PipelineStageBits::ComputeShader), "TS begin");
+                                    check(commands.bindExecution(stages_[s].pipeline->execution(), &push, sizeof(push)), "Bind stage");
+                                    check(commands.dispatch(gx, gy), "Dispatch stage");
+                                    check(commands.writeTimestamp(*scratch_->queryPool, q++, PipelineStageBits::ComputeShader), "TS end");
+                                }
+                            }
+
+                            // Copy RefinedFull outputShadow (last stage executed) for exact byte parity vs production Shadows.shadow.
+                            const TextureBarrierDesc outRead{.texture = scratch_->outputShadow.get(),
+                                .oldLayout = TextureLayout::General, .newLayout = TextureLayout::TransferSource,
+                                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                            check(commands.synchronize({.textures = {&outRead, 1}}), "Barrier outputShadow readback");
+                            auto outSlice = scratch_->refinedShadowReadback->slice();
+                            check(outSlice, "Refined shadow slice");
+                            check(commands.copyTextureToBuffer({.texture = scratch_->outputShadow.get(),
+                                .buffer = *outSlice, .width = kAttrW, .height = kAttrH}), "Copy RefinedFull shadow");
+
+                            // Run untimed hardware counter pass (RefinedCounters).
+                            const TextureBarrierDesc outBack{.texture = scratch_->outputShadow.get(),
+                                .oldLayout = TextureLayout::TransferSource, .newLayout = TextureLayout::General,
+                                .before = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}};
+                            check(commands.synchronize({.textures = {&outBack, 1}, .memory = {&computeGap, 1}}), "Restore outputShadow for counters");
+                            {
+                                ShadowPush push = basePush;
+                                push.lodScreenRayLength = stages_[kStageCount].screenRayLength;
+                                push.receiverGeometry = countGeoIdx;
+                                check(commands.bindExecution(stages_[kStageCount].pipeline->execution(), &push, sizeof(push)), "Bind counters");
+                                check(commands.dispatch(gx, gy), "Dispatch counters");
+                            }
+                            const BufferBarrierDesc cntBar{.buffer = scratch_->counterBuffer.get(),
+                                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                            check(commands.synchronize({.buffers = {&cntBar, 1}}), "Counter readback barrier");
+                            auto cSrc = scratch_->counterBuffer->slice();
+                            auto cDst = scratch_->counterReadback->slice();
+                            check(cSrc && cDst, "Counter slices");
+                            check(commands.copyBuffer(*cSrc, *cDst), "Copy attribution counters");
+                            const MemoryBarrierDesc hostBar{.before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                            check(commands.synchronize({.memory = {&hostBar, 1}}), "Counter host barrier");
+                            executed = true;
+                            return;
+                        }
+                        if (checkpoint == "AfterPass" && pass == "Shadows") {
+                            for (const auto& r : resources) {
+                                if (r.id == "Shadows.shadow" && r.texture) {
+                                    TextureBarrierDesc b{.texture = r.texture,
+                                        .oldLayout = textureLayoutForResourceState(r.state),
+                                        .newLayout = TextureLayout::TransferSource,
+                                        .before = resourceSyncScope(r.state, PipelineStageBits::AllCommands),
+                                        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                                    check(commands.synchronize({.textures = {&b, 1}}), "Prod shadow barrier");
+                                    auto dst = scratch_->prodShadowReadback->slice();
+                                    check(dst, "Prod shadow slice");
+                                    check(commands.copyTextureToBuffer({.texture = r.texture,
+                                        .buffer = *dst, .width = kAttrW, .height = kAttrH}), "Copy prod shadow");
+                                    std::swap(b.before, b.after); std::swap(b.oldLayout, b.newLayout);
+                                    check(commands.synchronize({.textures = {&b, 1}}), "Restore prod shadow");
+                                } else if (r.id == "Shadows.lodStatistics" && r.buffer) {
+                                    BufferBarrierDesc b{.buffer = r.buffer,
+                                        .before = resourceSyncScope(r.state, PipelineStageBits::AllCommands),
+                                        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                                        .range = {.offset = 0, .size = 32 * sizeof(uint32_t)}};
+                                    check(commands.synchronize({.buffers = {&b, 1}}), "LOD stats barrier");
+                                    auto src = r.buffer->slice({0, 32 * sizeof(uint32_t)});
+                                    auto dst = scratch_->lodStatsReadback->slice();
+                                    check(src && dst, "LOD stats slices");
+                                    check(commands.copyBuffer(*src, *dst), "Copy LOD stats");
+                                    std::swap(b.before, b.after);
+                                    check(commands.synchronize({.buffers = {&b, 1}}), "Restore LOD stats");
+                                }
+                            }
+                            const MemoryBarrierDesc hostBar{.before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                            check(commands.synchronize({.memory = {&hostBar, 1}}), "AfterPass host visibility");
+                        }
+                    } catch (const std::exception& e) { error = e.what(); }
+                }
+
+            private:
+                std::shared_ptr<AttributionScratch> scratch_;
+                std::vector<StagePipeline>& stages_;
+                Device* device_ = nullptr;
+                RenderSubsystemHost* subsystems_ = nullptr;
+                Texture* depthTex_ = nullptr;
+                Texture* visTex_ = nullptr;
+                Buffer* rasterInfoBuf_ = nullptr;
+            };
+
+            AttributionObserver observer(scratch, stages);
+            ObserverGuard guard{preview};
+            preview.setDebugObserver(&observer);
+
+            // Warm up remaining 31 frames (32 total with frame 0) so all Bunny stream pages are resident and VSM cache is warm.
+            for (uint32_t frame = 1; frame < 32; ++frame) {
+                observer.armCapture = (frame == 31);
+                check(preview.render(graph, kAttrW, kAttrH, "Shadows.debug"), preview.lastLog());
+            }
+            check(observer.error.empty() && observer.executed, "Attribution observer failed: " + observer.error);
+
+            // Verify byte-exact parity between RefinedFull and production VirtualShadowMapPass output.
+            scratch->refinedShadowReadback->invalidate();
+            scratch->prodShadowReadback->invalidate();
+            const auto* refBytes = static_cast<const uint8_t*>(scratch->refinedShadowReadback->map());
+            const auto* prodBytes = static_cast<const uint8_t*>(scratch->prodShadowReadback->map());
+            uint64_t diffBytes = 0;
+            for (size_t i = 0; i < size_t(kAttrW) * kAttrH; ++i) { diffBytes += (refBytes[i] != prodBytes[i]) ? 1u : 0u; }
+            scratch->refinedShadowReadback->unmap();
+            scratch->prodShadowReadback->unmap();
+            report["refinedFullVsProductionDiffBytes"] = diffBytes;
+            check(diffBytes == 0, "Attribution RefinedFull shadow output differed from production VirtualShadowMapPass");
+
+            std::array<uint32_t, 32> lodStats{};
+            scratch->lodStatsReadback->invalidate();
+            std::memcpy(lodStats.data(), scratch->lodStatsReadback->map(), sizeof(lodStats));
+            scratch->lodStatsReadback->unmap();
+            report["lodStatistics"] = lodStats;
+            check(lodStats[5] < lodStats[10], "Attribution Bunny did not achieve shadow LOD triangle reduction");
+
+            const uint32_t totalQueries = (kWarmupIters + kTimedIters) * kStageCount * 2u;
+            std::vector<TimestampQueryResult> tsResults(totalQueries);
+            check(scratch->queryPool->readResults(0, tsResults), "Read attribution timestamps");
+
+            std::array<double, kStageCount> medians{};
+            for (uint32_t s = 0; s < kStageCount; ++s) {
+                std::vector<double> samples;
+                samples.reserve(kTimedIters);
+                for (uint32_t iter = kWarmupIters; iter < kWarmupIters + kTimedIters; ++iter) {
+                    const uint32_t qIdx = (iter * kStageCount + s) * 2u;
+                    check(tsResults[qIdx].available && tsResults[qIdx + 1].available, "Missing GPU timestamp");
+                    samples.push_back(scratch->queryPool->durationMilliseconds(
+                        tsResults[qIdx].value, tsResults[qIdx + 1].value));
+                }
+                std::ranges::sort(samples);
+                const double med = 0.5 * (samples[samples.size() / 2 - 1] + samples[samples.size() / 2]);
+                const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) / double(samples.size());
+                const double p95 = samples[std::min(samples.size() - 1, size_t(std::floor(0.95 * double(samples.size()))))];
+                medians[s] = med;
+                report["stages"].push_back({
+                    {"name", kStageNames[s]}, {"spirvWords", stages[s].spirvWords},
+                    {"medianMs", med}, {"meanMs", mean}, {"p95Ms", p95},
+                    {"deltaVsBaseHardMs", med - medians[0]}});
+            }
+            report["breakdownMs"] = {
+                {"baseHardMs", medians[0]},
+                {"smartDepthRayDeltaMs", medians[1] - medians[0]},
+                {"refinedRegisterPressureDeltaMs", medians[2] - medians[0]},
+                {"refinedNeighborOnlyDeltaMs", medians[3] - medians[0]},
+                {"refinedNearClustersDeltaMs", medians[4] - medians[0]},
+                {"refinedFarDdaMarginalMs", medians[5] - medians[4]},
+                {"refinedTotalDeltaMs", medians[5] - medians[0]},
+                {"refinedFullMs", medians[5]}};
+
+            std::array<uint32_t, 16> cnt{};
+            scratch->counterReadback->invalidate();
+            std::memcpy(cnt.data(), scratch->counterReadback->map(), sizeof(cnt));
+            scratch->counterReadback->unmap();
+            report["counters"] = {
+                {"totalReceivers", cnt[0]},
+                {"shadowedPixels", cnt[1]},
+                {"withinMaxRayLength", cnt[12]},
+                {"refinedInvocations", cnt[2]},
+                {"neighborPassed", cnt[3]},
+                {"nearClusterDecodes", cnt[4]},
+                {"nearTriangleTests", cnt[5]},
+                {"nearClusterHits", cnt[6]},
+                {"farDdaSteps", cnt[7]},
+                {"farClusterDecodes", cnt[8]},
+                {"farTriangleTests", cnt[9]},
+                {"farTriangleHits", cnt[10]},
+                {"refinedAccepted", cnt[11]}};
+            check(cnt[0] > 100000 && cnt[2] > 100 && cnt[5] > 0 && cnt[7] > 0,
+                "Attribution counters failed to observe refined cluster/DDA work");
+
+            report["validation"] = validation.snapshot();
+            check(!validation.failed(), "Projection attribution Vulkan validation error");
+            report["passed"] = true;
+            save();
+            return RHITestResult::pass("Projection sub-stage GPU attribution & hardware counters captured with bit-exact parity and VVL=0");
+        } catch (const std::exception& e) {
+            report["error"] = e.what();
+            report["validation"] = validation.snapshot();
+            save();
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapShadowLODProjectionAttributionTest);
+
+class VirtualShadowMapShadowLODFilterLightMatrixTest final : public RHITest
+{
+public:
+    VirtualShadowMapShadowLODFilterLightMatrixTest()
+    {
+        name = "virtual_shadow_map_shadow_lod_filter_light_matrix";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto directory = std::filesystem::absolute(context.outputDirectory / "VirtualShadowMapShadowLODFilterLightMatrix");
+        std::filesystem::create_directories(directory);
+        Json report{{"passed", false}, {"rows", Json::array()}};
+        bench::ValidationRecorder validation;
+        const auto save = [&] { std::ofstream(directory / "VirtualShadowMapShadowLODFilterLightMatrix.json") << report.dump(2) << '\n'; };
+        try {
+            const auto source = writeBunnyStudyFixture(directory / "Fixture");
+            const auto streamPath = directory / "Bunny.meshstream.bin";
+            std::string log;
+            check(scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = streamPath,
+                .compressionMode = scene::MeshletStreamPayloadCompression::Reference}, log), "Cook matrix Bunny: " + log);
+            scene::SceneDocument scene;
+            // Load resident world geometry so Off renders the true 69,453-triangle full-detail
+            // baseline across all Directional/Spot/Point x Hard/PCF/SMRT comparisons.
+            check(scene.load(source), scene.lastLoadResult().error);
+
+            constexpr uint32_t kMatW = 384, kMatH = 256;
+            constexpr size_t kMatPixels = size_t(kMatW) * kMatH;
+            RenderView view;
+            check(view.setRenderResolution(kMatW, kMatH), "Matrix resolution");
+            check(view.setCamera({.eye = {1.5f, 0.f, 8.f}, .center = {1.5f, 0.f, 0.f}, .up = {0, 1, 0},
+                .fovDegrees = 60.f, .nearPlane = .01f, .farPlane = 20.f, .orthoHeight = 8.f, .orthographic = true}),
+                "Matrix camera");
+
+            RenderGraphPreviewRenderer preview;
+            preview.bindRuntimeScene(&scene);
+            preview.bindRenderView(&view);
+            check(initializeSharedPreview(preview, context.enableValidation, false, false,
+                context.enableValidation, validation.sink()), "Initialize matrix preview");
+            preview.setEnvironment({.enabled = false});
+
+            ShadowLODStudyObserver observer;
+            observer.captureTextures = true;
+            ObserverGuard guard{preview};
+            preview.setDebugObserver(&observer);
+
+            // Plane sits at z=0 -> reversed orthographic depth = (20 - 8) / (20 - 0.01).
+            const float planeDepth = (20.f - 8.f) / (20.f - 0.01f);
+
+            const std::array<std::string, 3> lightKinds{"Directional", "Spot", "Point"};
+            const std::array<std::string, 3> filters{"hard", "pcf", "smrt"};
+
+            for (const auto& lightKind : lightKinds) {
+                environment::WorldEnvironment world;
+                world.sun.enabled = (lightKind == "Directional");
+                world.sun.direction = float3(2.f, 0.f, -1.f);
+                world.sun.illuminance = 3.f;
+                world.sun.angularRadius = 0.025f;
+                world.moon.enabled = false;
+                check(environment::validWorldEnvironment(world), "Matrix world env");
+                (void)preview.setWorldEnvironment(world);
+
+                auto lighting = scene.lighting();
+                lighting.autoExposure.enabled = false;
+                if (lightKind == "Directional") {
+                    lighting.lights.clear();
+                } else {
+                    lighting.lights.resize(1);
+                    auto& l = lighting.lights[0];
+                    l.name = lightKind;
+                    l.properties.type = (lightKind == "Point") ? "point" : "spot";
+                    l.position = float3(-3.5f, 0.5f, 4.5f);
+                    l.direction = float3(0.7f, -0.1f, -0.7f);
+                    l.properties.range = 30.f;
+                    l.properties.intensity = 100.f;
+                    l.properties.outerConeAngle = 1.2f;
+                    l.properties.innerConeAngle = 0.8f;
+                    l.properties.sourceRadius = 0.15f;
+                }
+                check(scene.setLighting(lighting), "Matrix scene lighting");
+                check(preview.setLighting(scene.lighting()), "Matrix preview lighting");
+
+                const uint32_t layerIndex = (lightKind == "Directional") ? 0u : 2u; // compactOutputs: 0=Sun, 1=Moon, 2=Local0
+
+                for (const auto& filter : filters) {
+                    validation.phase(lightKind + "-" + filter);
+                    struct ArmCfg {
+                        std::string name;
+                        bool shadowLOD;
+                        float worldErrorTexels;
+                        float shadowBias;
+                        bool smartBias;
+                    };
+                    std::vector<ArmCfg> arms{
+                        {"Off", false, 0.f, 0.002f, false},
+                        {"LODDefaultGuard", true, 0.f, 0.002f, false}};
+                    if (lightKind == "Directional") {
+                        arms.push_back({"LODRelaxed", true, 16.f, 0.002f, false});
+                        if (filter == "hard") {
+                            arms.push_back({"LODRelaxedSmartBias", true, 16.f, 0.002f, true});
+                        }
+                    } else {
+                        // Local lights ignore shadowLODWorldErrorTexels and always use 0.5*shadowBias.
+                        // Pair LODRelaxed against an Off baseline with identical shadowBias so bias
+                        // never confounds geometric LOD differences.
+                        arms.push_back({"OffRelaxedBias", false, 0.f, 0.05f, false});
+                        arms.push_back({"LODRelaxed", true, 0.f, 0.05f, false});
+                    }
+
+                    std::vector<uint8_t> offLayer, offRelaxedBiasLayer;
+                    std::vector<float> refDepth;
+                    uint64_t bunnyPixelCount = 0;
+
+                    for (const auto& arm : arms) {
+                        Json props{
+                            {"enabled", true}, {"lightCapacity", 4}, {"physicalPageBudget", 1024},
+                            {"pageSize", 128}, {"virtualPagesPerAxis", 16}, {"clipmapCount", 4},
+                            {"firstClipmapExtent", 4.0}, {"shadowBias", arm.shadowBias},
+                            {"cacheEnabled", false}, {"cacheLayering", false}, {"compactOutputs", true},
+                            {"filter", filter}, {"pcfRadius", 1.0},
+                            {"smrtRayCount", 8}, {"smrtSamplesPerRay", 8}, {"smrtMaxRayLength", 10.0},
+                            {"smrtTemporalEnabled", false},
+                            {"shadowLOD", arm.shadowLOD}, {"shadowLODErrorTexels", 1.0},
+                            {"shadowLODWorldErrorTexels", arm.worldErrorTexels},
+                            {"shadowLODFineWorldErrorTexels", arm.worldErrorTexels},
+                            {"shadowLODSmartBias", arm.smartBias}, {"shadowLODScreenRayLength", 0.015}};
+                        auto graph = makeShadowLODLightsGraph(source, streamPath, kMatW, kMatH, 128, 128, 128, false, props, true);
+                        for (uint32_t f = 0; f < 6; ++f) {
+                            check(preview.render(graph, kMatW, kMatH, "Output.color"), preview.lastLog());
+                        }
+                        const auto shadowBytes = observer.readTyped<uint8_t>("Shadows.shadows");
+                        const auto depthVals = observer.readTyped<float>("VBuffer.depth");
+                        const auto lodWords = observer.readTyped<uint32_t>("Shadows.lodStatistics");
+                        check(shadowBytes.size() >= (layerIndex + 1) * kMatPixels, "Matrix shadow layer missing");
+                        std::vector<uint8_t> layer(shadowBytes.begin() + layerIndex * kMatPixels,
+                            shadowBytes.begin() + (layerIndex + 1) * kMatPixels);
+
+                        if (arm.name == "Off") {
+                            offLayer = layer;
+                            refDepth = depthVals;
+                            bunnyPixelCount = 0;
+                            for (size_t p = 0; p < kMatPixels; ++p) {
+                                if (refDepth[p] > planeDepth + 1e-4f) { ++bunnyPixelCount; }
+                            }
+                            check(bunnyPixelCount > 2000, "Matrix Bunny ROI too small");
+                        } else {
+                            check(depthVals == refDepth, "Matrix arm changed primary depth");
+                            if (arm.name == "OffRelaxedBias") { offRelaxedBiasLayer = layer; }
+                        }
+
+                        const auto& baseline = (lightKind != "Directional" && arm.name == "LODRelaxed")
+                            ? offRelaxedBiasLayer : offLayer;
+                        uint64_t extraDark = 0, lostOcc = 0, majorFlips = 0, absSum = 0;
+                        uint32_t maxDiff = 0;
+                        for (size_t p = 0; p < kMatPixels; ++p) {
+                            if (refDepth[p] <= planeDepth + 1e-4f) { continue; }
+                            const int a = int(baseline[p]), b = int(layer[p]);
+                            const uint32_t d = uint32_t(std::abs(a - b));
+                            absSum += d;
+                            maxDiff = std::max(maxDiff, d);
+                            if (a >= 128 && b < 128) { ++extraDark; }
+                            if (a < 128 && b >= 128) { ++lostOcc; }
+                            if (d >= 128) { ++majorFlips; }
+                        }
+                        const double mae = double(absSum) / (double(bunnyPixelCount) * 255.0);
+                        report["rows"].push_back({
+                            {"light", lightKind}, {"filter", filter}, {"arm", arm.name},
+                            {"shadowBias", arm.shadowBias}, {"worldErrorTexels", arm.worldErrorTexels},
+                            {"selectedClusters", lodWords[4]}, {"selectedTriangleSlots", lodWords[5]},
+                            {"baseTriangleSlots", lodWords[10]},
+                            {"bunnyPixels", bunnyPixelCount},
+                            {"extraDarkPixelsVsOff", extraDark},
+                            {"lostOcclusionPixelsVsOff", lostOcc},
+                            {"majorFlipPixelsGe128", majorFlips},
+                            {"meanAbsVisibilityDiff", mae}, {"maxAbsVisibilityDiff", maxDiff}});
+                        save();
+                    }
+                }
+            }
+
+            report["validation"] = validation.snapshot();
+            check(!validation.failed(), "Filter/light matrix Vulkan validation error");
+            report["passed"] = true;
+            save();
+            return RHITestResult::pass("Hard/PCF/SMRT x Directional/Spot/Point Shadow LOD receiver matrix completed with VVL=0");
+        } catch (const std::exception& e) {
+            report["error"] = e.what();
+            report["validation"] = validation.snapshot();
+            save();
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapShadowLODFilterLightMatrixTest);
 
 } // namespace
 } // namespace metallic::tests

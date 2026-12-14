@@ -110,12 +110,12 @@ struct VirtualShadowMapSettings
     bool hierarchyHZB = false; // Defer directional instance subtrees before fine-page Build.
     bool instanceBuild = false; // Directional instance culling and indirect fine Build.
     bool dirtyPageHierarchy = false; // Experimental bounds/HMip cluster rejection; triangle tests remain exact.
-    bool shadowLOD = false; // GPU hierarchy cuts for each face's clipmap/mip and coarse view.
-    float shadowLODErrorTexels = 1.0f; // Zero requests the finest available complete cut.
-    float shadowLODWorldErrorTexels = 0.0f; // Directional coarse fallback depth-error allowance in texels, with a half-bias floor.
-    float shadowLODFineWorldErrorTexels = 0.0f; // Directional fine clipmap depth-error allowance in texels, with a half-bias floor.
-    bool shadowLODSmartBias = false; // Hard directional shadows: screen-depth constrained receiver bias.
-    float shadowLODScreenRayLength = 0.015f; // Fraction of vertical view extent at the receiver.
+    bool shadowLOD = false; // Default off (opt-in production): per-shadow-view GPU hierarchy cuts for each face's clipmap/mip and coarse view (ShadowViewLOD.slang, depth guard always active).
+    float shadowLODErrorTexels = 1.0f; // Projected shadow-texel error budget; zero requests the finest available complete cut.
+    float shadowLODWorldErrorTexels = 0.0f; // Directional coarse fallback depth-error allowance in texels (0.5*shadowBias floor; local lights ignore).
+    float shadowLODFineWorldErrorTexels = 0.0f; // Directional fine clipmap depth-error allowance in texels (0.5*shadowBias floor; local lights ignore).
+    bool shadowLODSmartBias = false; // Retired reproduction-only control (default off): failed warm-cache <=+30% Shadows overhead gate; Hard directional redraw-only; hard constraint: unavailable for warm-cache production (see Documentation/VirtualShadowMapShadowLOD.md and Tools/Perf/VirtualShadowMapRetiredExperiments.md).
+    float shadowLODScreenRayLength = 0.015f; // Retired reproduction-only parameter paired with shadowLODSmartBias (fraction of vertical view extent at receiver; Hard directional only).
     uint32_t pageSize = 128;
     uint32_t virtualPagesPerAxis = 16;
     uint32_t clipmapCount = 4;
@@ -403,5 +403,86 @@ private:
     std::shared_ptr<Cache> cache_;
     std::shared_ptr<Cache> pending_;
 };
+
+// Bitmask returned by diagnoseVirtualShadowMapLODSettings() to surface
+// unsupported or constrained shadowLOD / shadowLODSmartBias combinations
+// explicitly in Pass logs instead of silently falling back.
+enum VirtualShadowMapLODDiagnosticBits : uint32_t
+{
+    kShadowLODDiagnosticNone = 0u,
+    kShadowLODDiagnosticSmartBiasWithoutLOD = 1u << 0,
+    kShadowLODDiagnosticSmartBiasNonHardFilter = 1u << 1,
+    kShadowLODDiagnosticSmartBiasLocalLights = 1u << 2,
+    kShadowLODDiagnosticSmartBiasMissingReceiver = 1u << 3,
+    kShadowLODDiagnosticSmartBiasWarmCache = 1u << 4,
+    kShadowLODDiagnosticWorldErrorLocalLights = 1u << 5,
+    kShadowLODDiagnosticSmartBiasZeroLength = 1u << 6,
+};
+
+inline uint32_t diagnoseVirtualShadowMapLODSettings(
+    const VirtualShadowMapSettings& settings,
+    bool hasAdmittedDirectional,
+    bool hasAdmittedLocal,
+    bool hasRefinedReceiver)
+{
+    if (!settings.enabled) { return kShadowLODDiagnosticNone; }
+    uint32_t mask = kShadowLODDiagnosticNone;
+    if (settings.shadowLODSmartBias && !settings.shadowLOD) {
+        mask |= kShadowLODDiagnosticSmartBiasWithoutLOD;
+    }
+    if (settings.shadowLOD && settings.shadowLODSmartBias) {
+        if (settings.filter != VirtualShadowMapFilter::Hard) {
+            mask |= kShadowLODDiagnosticSmartBiasNonHardFilter;
+        }
+        if (hasAdmittedLocal) {
+            mask |= kShadowLODDiagnosticSmartBiasLocalLights;
+        }
+        if (settings.filter == VirtualShadowMapFilter::Hard && hasAdmittedDirectional && !hasRefinedReceiver) {
+            mask |= kShadowLODDiagnosticSmartBiasMissingReceiver;
+        }
+        if (settings.cacheEnabled) {
+            mask |= kShadowLODDiagnosticSmartBiasWarmCache;
+        }
+        if (settings.shadowLODScreenRayLength <= 0.f) {
+            mask |= kShadowLODDiagnosticSmartBiasZeroLength;
+        }
+    }
+    if (settings.shadowLOD && hasAdmittedLocal &&
+        (settings.shadowLODWorldErrorTexels > 0.f || settings.shadowLODFineWorldErrorTexels > 0.f)) {
+        mask |= kShadowLODDiagnosticWorldErrorLocalLights;
+    }
+    return mask;
+}
+
+inline std::string formatVirtualShadowMapLODDiagnostics(uint32_t mask)
+{
+    std::string out;
+    const auto append = [&](const char* item) {
+        if (!out.empty()) { out += "; "; }
+        out += item;
+    };
+    if (mask & kShadowLODDiagnosticSmartBiasWithoutLOD) {
+        append("shadowLODSmartBias=true has no effect while shadowLOD=false");
+    }
+    if (mask & kShadowLODDiagnosticSmartBiasNonHardFilter) {
+        append("shadowLODSmartBias=true applies only to Hard directional shadows and is inactive for PCF/SMRT");
+    }
+    if (mask & kShadowLODDiagnosticSmartBiasLocalLights) {
+        append("shadowLODSmartBias=true applies only to directional lights and is inactive on admitted local (spot/point) lights");
+    }
+    if (mask & kShadowLODDiagnosticSmartBiasMissingReceiver) {
+        append("shadowLODSmartBias=true requires non-tessellated primary visibility and stream receiver geometry; falling back to unadjusted shadow comparison");
+    }
+    if (mask & kShadowLODDiagnosticSmartBiasWarmCache) {
+        append("shadowLODSmartBias=true is a retired reproduction-only experiment unavailable for warm-cache production (cacheEnabled=true incurs per-frame refined projection cost)");
+    }
+    if (mask & kShadowLODDiagnosticWorldErrorLocalLights) {
+        append("shadowLODWorldErrorTexels/shadowLODFineWorldErrorTexels apply only to directional lights; local lights always use the 0.5*shadowBias world-error guard");
+    }
+    if (mask & kShadowLODDiagnosticSmartBiasZeroLength) {
+        append("shadowLODSmartBias=true with shadowLODScreenRayLength<=0 disables screen-ray correction");
+    }
+    return out;
+}
 
 } // namespace metallic::render

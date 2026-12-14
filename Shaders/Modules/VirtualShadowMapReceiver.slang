@@ -7,6 +7,10 @@ import GPUDriven;
 using Metallic;
 using Metallic.GPUDriven;
 
+#ifndef VSM_REFINED_ATTRIBUTION_COUNTERS
+#define VSM_REFINED_ATTRIBUTION_COUNTERS 0
+#endif
+
 namespace Metallic.Shadow
 {
 
@@ -36,7 +40,22 @@ public struct VirtualShadowMapReceiverContext
     public StructuredBuffer<uint> pages;
     public StructuredBuffer<uint2> pageTable;
     public uint recordCount, groupCount, pageTableCount, pageWordCount;
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    public uint diagCounters;
+#endif
 };
+
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+public void vsmRefinedDiagAdd(uint handle, uint index, uint value)
+{
+    if (handle == 0xffffffffu) { return; }
+    uint total = WaveActiveSum(value);
+    if (WaveIsFirstLane() && total != 0u) {
+        RWStructuredBuffer<uint> counters = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(handle));
+        InterlockedAdd(counters[index], total);
+    }
+}
+#endif
 
 public VirtualShadowMapReceiverContext vsmResolveReceiverContext(uint geometry)
 {
@@ -55,6 +74,9 @@ public VirtualShadowMapReceiverContext vsmResolveReceiverContext(uint geometry)
     context.groups.GetDimensions(context.groupCount, stride);
     context.pageTable.GetDimensions(context.pageTableCount, stride);
     context.pageWordCount = streamPageWordCount(parameters);
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    context.diagCounters = table.flags;
+#endif
     return context;
 }
 
@@ -180,18 +202,38 @@ public bool vsmPrimaryClusterBlocksRay(uint2 pixel, VirtualShadowMapReceiverCont
     if (any(recent0 == key) || any(recent1 == key)) { return false; }
     ReceiverCluster cluster;
     if (!vsmDecodeReceiverCluster(packed, visibleTriangle, context, cluster)) { return true; }
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    vsmRefinedDiagAdd(context.diagCounters, 4u, 1u);
+    uint testedTriangles = 0u;
+#endif
 
     // Eight recent group/cluster keys include the instance through the active
     // group index. Eviction only causes a repeated query, never a lost candidate.
     recent1 = uint4(recent0.w, recent1.xyz);
     recent0 = uint4(key, recent0.xyz);
     for (uint triangleIndex = 0u; triangleIndex < cluster.triangleCount; ++triangleIndex) {
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+        ++testedTriangles;
+#endif
         VirtualShadowMapReceiverTriangle triangle;
-        if (!vsmDecodeReceiverTriangle(context, cluster, triangleIndex, triangle)) { return true; }
+        if (!vsmDecodeReceiverTriangle(context, cluster, triangleIndex, triangle)) {
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+            vsmRefinedDiagAdd(context.diagCounters, 5u, testedTriangles);
+#endif
+            return true;
+        }
         // Test the complete positive light ray. The receiver offset limit does
         // not bound the distance of a real occluder in this candidate cluster.
-        if (vsmPrimaryTriangleBlocksRay(triangle, origin, direction)) { return true; }
+        if (vsmPrimaryTriangleBlocksRay(triangle, origin, direction)) {
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+            vsmRefinedDiagAdd(context.diagCounters, 5u, testedTriangles);
+#endif
+            return true;
+        }
     }
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    vsmRefinedDiagAdd(context.diagCounters, 5u, testedTriangles);
+#endif
     return false;
 }
 
@@ -218,8 +260,14 @@ public bool vsmPrimaryTriangleBlocksRayAtPixel(uint2 pixel, VirtualShadowMapRece
     }
     ReceiverCluster cluster;
     VirtualShadowMapReceiverTriangle triangle;
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    vsmRefinedDiagAdd(context.diagCounters, 8u, 1u);
+#endif
     if (!vsmDecodeReceiverCluster(packed, triangleIndex, context, cluster) ||
         !vsmDecodeReceiverTriangle(context, cluster, triangleIndex, triangle)) { return true; }
+#if VSM_REFINED_ATTRIBUTION_COUNTERS
+    vsmRefinedDiagAdd(context.diagCounters, 9u, 1u);
+#endif
     if (vsmPrimaryTriangleBlocksRay(triangle, origin, direction)) { return true; }
     previousVisibility = visibility;
     return false;
