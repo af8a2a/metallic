@@ -55,7 +55,14 @@ public static const uint kActiveBuildPhaseClear = 10u;
 public static const uint kActiveBuildPhaseMask = 11u;
 public static const uint kActiveBuildPhaseDemandReset = 12u;
 public static const uint kActiveBuildPhaseDemand = 13u;
+public static const uint kActiveBuildPhasePersistentFrontier = 14u;
+public static const uint kActiveBuildPhasePersistentFrontierTiles = 15u;
+public static const uint kActiveBuildPhasePersistentFrontierCompact = 16u;
 public static const uint kStreamDemandStatsWords = 32u;
+public static const uint kStreamFrontierTailHeaderWords = 64u;
+public static const uint kStreamFrontierTailInstanceWords = 8u;
+public static const uint kStreamFrontierQueueHeaderWords = 16u;
+public static const uint kStreamFrontierHeavyGroupThreshold = 256u;
 public static const uint kLODTelemetryFrameMask = 0x03ffffffu;
 // BLAS publication state constants shared with StreamBLASAllocator.
 public static const uint kBLASInstanceDirty = 8u;
@@ -387,6 +394,8 @@ public static const uint kStreamParamEnableGpuUnloadRequests = 1u << 1u;
 public static const uint kStreamParamEnableLodTransitionTelemetry = 1u << 2u;
 public static const uint kStreamParamEnableTerminalMaskDiagnostics = 1u << 3u;
 public static const uint kStreamParamSplitFrontier = 1u << 4u;
+public static const uint kStreamParamEnableFrontierTailDiagnostics = 1u << 5u;
+public static const uint kStreamParamPersistentFrontierQueue = 1u << 6u;
 
 public struct GPUDrivenStreamAssetParams
 {
@@ -443,6 +452,9 @@ public struct GPUDrivenStreamAssetParams
     public uint rtRepresentationCount;
     public uint rtRepresentationGroupCapacity;
     public uint rtRepresentationCacheBuffer;
+    public uint frontierTailBuffer;
+    public uint frontierQueueBuffer;
+    public uint frontierQueueCapacity;
 };
 
 public bool streamGpuLodSelectionEnabled(GPUDrivenStreamAssetParams params)
@@ -468,6 +480,18 @@ public bool streamTerminalMaskDiagnosticsEnabled(GPUDrivenStreamAssetParams para
 public bool streamSplitFrontierEnabled(GPUDrivenStreamAssetParams params)
 {
     return (params.flags & kStreamParamSplitFrontier) != 0u;
+}
+
+public bool streamFrontierTailDiagnosticsEnabled(GPUDrivenStreamAssetParams params)
+{
+    return (params.flags & kStreamParamEnableFrontierTailDiagnostics) != 0u &&
+        params.frontierTailBuffer != 0xffffffffu;
+}
+
+public bool streamPersistentFrontierQueueEnabled(GPUDrivenStreamAssetParams params)
+{
+    return (params.flags & kStreamParamPersistentFrontierQueue) != 0u &&
+        params.frontierQueueBuffer != 0xffffffffu;
 }
 
 public struct GPUDrivenStreamAssetVertexOutput

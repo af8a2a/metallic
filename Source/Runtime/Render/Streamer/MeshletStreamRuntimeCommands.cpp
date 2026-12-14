@@ -38,11 +38,12 @@ Result<> MeshletStreamRuntime::beginUploadBatch(
         if (auto result = addCommandDependency(commandBuffer, requestCopyCompletion_); !result) { return result; }
     }
     if (auto result = prepareImmutableMetadataRead(commandBuffer); !result) { return result; }
+    if (auto result = ensureFrontierDiagnosticBuffers(frame); !result) { return result; }
     for (const auto& lease : {
         pageHandle_, activeGroupHandle_, activeHeaderHandle_, pageTableHandle_,
         paramsHandle_, visibleClusterHandle_, rasterBindingsHandle_, requestHandle_,
         instanceHandle_, rasterInstanceCandidatesHandle_, gpuSceneInstanceHandle_, primitiveHandle_, lodLevelHandle_, groupHandle_,
-        lodTopologyHandle_, lodStateHandle_, demandHandle_, nodeHandle_,
+        lodTopologyHandle_, lodStateHandle_, demandHandle_, frontierTailHandle_, frontierQueueHandle_, nodeHandle_,
         drawIndirectHandle_, traversalHeaderHandle_, traversalWorkHandle_, clasAddressHandle_,
         clasPageTableHandle_, blasHeaderHandle_, instanceBlasHandle_, blasBuildInfoHandle_,
         rtRepresentationHandle_, rtRepresentationGroupHandle_, rtRepresentationHeaderHandle_,
@@ -216,6 +217,12 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         return makeError(Error::InvalidArgument);
     }
     if (auto result = prepareImmutableMetadataRead(commandBuffer); !result) { return result; }
+    if (auto result = ensureFrontierDiagnosticBuffers(frame); !result) { return result; }
+    for (const auto& lease : {frontierTailHandle_, frontierQueueHandle_}) {
+        if (lease.valid()) {
+            if (auto retained = registry_->retain(commandBuffer, lease); !retained) { return retained; }
+        }
+    }
 
     if (rasterSnapshotFrozen_ || sourceResidencyFrozen_) {
         currentFrameQuiescentCutReused_ = false;
@@ -290,6 +297,8 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         !clusterRtxEnabled_ &&
         !lodTransitionTelemetry_ &&
         !frame.benchmarkDemandTraversal &&
+        !frame.frontierTailDiagnostics &&
+        !frame.persistentFrontierQueue &&
         !currentFramePrefetch_ &&
         !pageTablePatched &&
         *pageTableInitialized_ &&
@@ -1168,6 +1177,59 @@ Result<> MeshletStreamRuntime::submitRequestReadback(RequestReadback& slot, cons
     return result;
 }
 
+Result<> MeshletStreamRuntime::ensureFrontierDiagnosticBuffers(const MeshletStreamFrameDesc& frame)
+{
+    if (!device_ || !registry_) { return {}; }
+    if (frame.frontierTailDiagnostics && !frontierTailBuffer_) {
+        const uint64_t words = kMeshletStreamFrontierTailHeaderWords +
+            uint64_t(asset_.instanceCount()) * kMeshletStreamFrontierTailInstanceWords;
+        std::string log;
+        auto result = createNamedBuffer(*device_, BufferDesc{
+            .size = std::max<uint64_t>(words, 1u) * sizeof(uint32_t),
+            .structureStride = sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::Device,
+        }, frontierTailBuffer_, log, "MeshletStreamRuntime frontier tail diagnostics");
+        if (!result) {
+            spdlog::error("[MeshletStreamRuntime] {}", log);
+            return result;
+        }
+        result = allocateAndWriteBuffer(*registry_, *frontierTailBuffer_, frontierTailHandle_, log,
+            "meshlet stream frontier tail diagnostics");
+        if (!result) {
+            frontierTailBuffer_.reset();
+            spdlog::error("[MeshletStreamRuntime] {}", log);
+            return result;
+        }
+        frontierTailBufferState_ = ResourceState::Undefined;
+    }
+    if (frame.persistentFrontierQueue && !frontierQueueBuffer_) {
+        const uint32_t capacity = std::max<uint32_t>(asset_.instanceCount(), 1u);
+        const uint64_t words = uint64_t(kMeshletStreamFrontierQueueHeaderWords) + uint64_t(capacity) * 2u;
+        std::string log;
+        auto result = createNamedBuffer(*device_, BufferDesc{
+            .size = words * sizeof(uint32_t),
+            .structureStride = sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::Device,
+        }, frontierQueueBuffer_, log, "MeshletStreamRuntime persistent frontier queue");
+        if (!result) {
+            spdlog::error("[MeshletStreamRuntime] {}", log);
+            return result;
+        }
+        result = allocateAndWriteBuffer(*registry_, *frontierQueueBuffer_, frontierQueueHandle_, log,
+            "meshlet stream persistent frontier queue");
+        if (!result) {
+            frontierQueueBuffer_.reset();
+            spdlog::error("[MeshletStreamRuntime] {}", log);
+            return result;
+        }
+        frontierQueueCapacity_ = capacity;
+        frontierQueueBufferState_ = ResourceState::Undefined;
+    }
+    return {};
+}
+
 Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& frame)
 {
     MeshletStreamGPUParams params;
@@ -1248,6 +1310,19 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     if (currentFrameDistributedDemand_) { params.flags |= kMeshletStreamParamSplitFrontier; }
     if (currentFrameDistributedDemand_ && frame.terminalMaskDiagnostics) {
         params.flags |= kMeshletStreamParamEnableTerminalMaskDiagnostics;
+    }
+    currentFrameFrontierTailDiagnostics_ = frame.frontierTailDiagnostics && frontierTailHandle_.valid();
+    if (currentFrameFrontierTailDiagnostics_) {
+        params.flags |= kMeshletStreamParamEnableFrontierTailDiagnostics;
+        params.frontierTailBuffer = frontierTailHandle_.shaderIndex();
+    }
+    currentFramePersistentFrontierQueue_ = frame.persistentFrontierQueue &&
+        currentFrameDistributedDemand_ && !lodTransitionTelemetry_ &&
+        frontierQueueHandle_.valid() && frontierQueueCapacity_ != 0u;
+    if (currentFramePersistentFrontierQueue_) {
+        params.flags |= kMeshletStreamParamPersistentFrontierQueue;
+        params.frontierQueueBuffer = frontierQueueHandle_.shaderIndex();
+        params.frontierQueueCapacity = frontierQueueCapacity_;
     }
     currentFrameFrontierWave32_ = activeBuildPass_->supportsFrontier32();
     params.lodInstanceOffsetsOffset = lodInstanceOffsetsOffset_;
@@ -1394,7 +1469,7 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
         (lodTransitionTelemetry_ && (frameIndex_ & 0x03ffffffu) == 0u);
     const PipelineStageBits priorShaderStages = streamShaderStages();
     const auto transitionMutableBuffers = [&](PipelineStageBits nextComputeStages) {
-        std::array<BufferTransitionRef, 9> entries{{
+        std::array<BufferTransitionRef, 11> entries{{
             {activeGroupBuffer_.get(), &activeGroupBufferState_},
             {activeHeaderBuffer_.get(), &activeHeaderBufferState_},
             {pageTableBuffer_.get(), &pageTableState_},
@@ -1404,6 +1479,8 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
             {traversalWorkBuffer_.get(), &traversalWorkBufferState_},
             {lodStateBuffer_.get(), &lodStateBufferState_, true},
             {(distributedPageDemand_ || lodTransitionTelemetry_) ? demandBuffer_.get() : nullptr, &demandBufferState_, true},
+            {currentFrameFrontierTailDiagnostics_ ? frontierTailBuffer_.get() : nullptr, &frontierTailBufferState_, true},
+            {currentFramePersistentFrontierQueue_ ? frontierQueueBuffer_.get() : nullptr, &frontierQueueBufferState_, true},
         }};
         return transitionBuffers(commandBuffer, entries, ResourceState::General, false, nextComputeStages, priorShaderStages);
     };
@@ -1442,7 +1519,15 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
             static_cast<uint32_t>(lodStateBuffer_->desc().size / sizeof(uint32_t)));
         if (!result) { return result; }
     }
-    const uint32_t resetThreads = screenSpacePagePriority_ ? std::max(asset_.pageCount(), 1u) : 1u;
+    uint32_t resetThreads = screenSpacePagePriority_ ? std::max(asset_.pageCount(), 1u) : 1u;
+    if (currentFrameFrontierTailDiagnostics_ && frontierTailBuffer_ != nullptr) {
+        const uint32_t tailWords = kMeshletStreamFrontierTailHeaderWords +
+            asset_.instanceCount() * kMeshletStreamFrontierTailInstanceWords;
+        resetThreads = std::max(resetThreads, tailWords);
+    }
+    if (currentFramePersistentFrontierQueue_ && frontierQueueBuffer_ != nullptr) {
+        resetThreads = std::max(resetThreads, kMeshletStreamFrontierQueueHeaderWords);
+    }
     auto result = dispatchPhase(kMeshletStreamActiveBuildResetPhase, resetThreads);
     if (!result) { return result; }
     if (checkpoint) { checkpoint("AfterStreamPriorityClear"); }
@@ -1461,21 +1546,46 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
     if (checkpoint) { checkpoint("AfterStreamDemand"); }
     // Prefix budgets complete per-instance cuts and publishes drawIndirect before
     // Emit writes activeGroups; no separate Finalize dispatch is needed.
-    for (uint32_t phase : {kMeshletStreamActiveBuildFrontierPhase, kMeshletStreamActiveBuildMaskPhase,
-             kMeshletStreamActiveBuildPrefixPhase, kMeshletStreamActiveBuildEmitPhase}) {
-        const bool perInstance = phase == kMeshletStreamActiveBuildFrontierPhase ||
-            phase == kMeshletStreamActiveBuildMaskPhase || phase == kMeshletStreamActiveBuildEmitPhase;
-        // Keep the original combined frontier for ordered demand and capacity
-        // fallback; splitting its clear/mask without distributed work adds cost.
-        if (phase != kMeshletStreamActiveBuildMaskPhase || currentFrameDistributedDemand_) {
-            result = dispatchPhase(phase, perInstance ? asset_.instanceCount() : 1u);
+    if (currentFramePersistentFrontierQueue_) {
+        const uint32_t persistentWorkers = std::min(kMeshletStreamPersistentFrontierWorkers,
+            std::max(asset_.instanceCount(), 1u));
+        result = dispatchPhase(kMeshletStreamActiveBuildPersistentFrontierPhase, persistentWorkers);
+        if (!result) { return result; }
+        if (maxPrimitiveGroupCount_ > kMeshletStreamFrontierHeavyGroupThreshold) {
+            const uint32_t tileWorkers = std::min(kMeshletStreamPersistentFrontierWorkers,
+                std::max(traversalWorkCapacity_, 1u));
+            result = dispatchPhase(kMeshletStreamActiveBuildPersistentFrontierTilesPhase, tileWorkers);
+            if (!result) { return result; }
+            result = dispatchPhase(kMeshletStreamActiveBuildPersistentFrontierCompactPhase, persistentWorkers);
             if (!result) { return result; }
         }
-        if (checkpoint) {
-            if (phase == kMeshletStreamActiveBuildFrontierPhase) { checkpoint("AfterStreamFrontier"); }
-            if (phase == kMeshletStreamActiveBuildMaskPhase) { checkpoint("AfterStreamMask"); }
-            if (phase == kMeshletStreamActiveBuildPrefixPhase) { checkpoint("AfterStreamPrefix"); }
-            if (phase == kMeshletStreamActiveBuildEmitPhase) { checkpoint("AfterStreamEmit"); }
+        if (checkpoint) { checkpoint("AfterStreamFrontier"); }
+        result = dispatchPhase(kMeshletStreamActiveBuildMaskPhase, persistentWorkers);
+        if (!result) { return result; }
+        if (checkpoint) { checkpoint("AfterStreamMask"); }
+        result = dispatchPhase(kMeshletStreamActiveBuildPrefixPhase, 1u);
+        if (!result) { return result; }
+        if (checkpoint) { checkpoint("AfterStreamPrefix"); }
+        result = dispatchPhase(kMeshletStreamActiveBuildEmitPhase, persistentWorkers);
+        if (!result) { return result; }
+        if (checkpoint) { checkpoint("AfterStreamEmit"); }
+    } else {
+        for (uint32_t phase : {kMeshletStreamActiveBuildFrontierPhase, kMeshletStreamActiveBuildMaskPhase,
+                 kMeshletStreamActiveBuildPrefixPhase, kMeshletStreamActiveBuildEmitPhase}) {
+            const bool perInstance = phase == kMeshletStreamActiveBuildFrontierPhase ||
+                phase == kMeshletStreamActiveBuildMaskPhase || phase == kMeshletStreamActiveBuildEmitPhase;
+            // Keep the original combined frontier for ordered demand and capacity
+            // fallback; splitting its clear/mask without distributed work adds cost.
+            if (phase != kMeshletStreamActiveBuildMaskPhase || currentFrameDistributedDemand_) {
+                result = dispatchPhase(phase, perInstance ? asset_.instanceCount() : 1u);
+                if (!result) { return result; }
+            }
+            if (checkpoint) {
+                if (phase == kMeshletStreamActiveBuildFrontierPhase) { checkpoint("AfterStreamFrontier"); }
+                if (phase == kMeshletStreamActiveBuildMaskPhase) { checkpoint("AfterStreamMask"); }
+                if (phase == kMeshletStreamActiveBuildPrefixPhase) { checkpoint("AfterStreamPrefix"); }
+                if (phase == kMeshletStreamActiveBuildEmitPhase) { checkpoint("AfterStreamEmit"); }
+            }
         }
     }
     if (currentFramePrefetch_) {

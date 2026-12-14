@@ -81,6 +81,15 @@ void gpuDrivenStreamAssetBuildActiveMain(uint3 dispatchThreadID : SV_DispatchThr
             RWStructuredBuffer<uint> stats = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(params.demandStatsBuffer));
             stats[threadIndex] = 0u;
         }
+        if (streamFrontierTailDiagnosticsEnabled(params)) {
+            RWStructuredBuffer<uint> tail = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(params.frontierTailBuffer));
+            uint tailWords = kStreamFrontierTailHeaderWords + params.sceneInstanceCount * kStreamFrontierTailInstanceWords;
+            if (threadIndex < tailWords) { tail[threadIndex] = 0u; }
+        }
+        if (streamPersistentFrontierQueueEnabled(params) && threadIndex < kStreamFrontierQueueHeaderWords) {
+            RWStructuredBuffer<uint> fqueue = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(params.frontierQueueBuffer));
+            fqueue[threadIndex] = 0u;
+        }
         if (threadIndex == 0u) {
             GPUDrivenStreamAssetActiveHeader header = { 0u, params.activeGroupCount, params.maxActiveGroupClusters, 0u, params.frameIndex, 0u, 0u, 0u };
             activeHeader[0] = header;

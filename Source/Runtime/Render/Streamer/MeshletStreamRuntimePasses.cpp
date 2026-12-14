@@ -316,12 +316,18 @@ Result<> MeshletStreamRuntime::ActiveBuildPass::dispatch(
         push.activeBuildPhase == kMeshletStreamActiveBuildEmitPhase ||
         push.activeBuildPhase == kMeshletStreamActiveBuildPrefetchPhase ||
         push.activeBuildPhase == kMeshletStreamActiveBuildClearPhase ||
-        push.activeBuildPhase == kMeshletStreamActiveBuildMaskPhase;
+        push.activeBuildPhase == kMeshletStreamActiveBuildMaskPhase ||
+        push.activeBuildPhase == kMeshletStreamActiveBuildPersistentFrontierPhase ||
+        push.activeBuildPhase == kMeshletStreamActiveBuildPersistentFrontierTilesPhase ||
+        push.activeBuildPhase == kMeshletStreamActiveBuildPersistentFrontierCompactPhase;
     const bool demand = push.activeBuildPhase == kMeshletStreamActiveBuildDemandPhase ||
         push.activeBuildPhase == kMeshletStreamActiveBuildDemandResetPhase;
     const bool useWave32 = frontierWave32 &&
         (push.activeBuildPhase == kMeshletStreamActiveBuildFrontierPhase ||
-         push.activeBuildPhase == kMeshletStreamActiveBuildEmitPhase);
+         push.activeBuildPhase == kMeshletStreamActiveBuildEmitPhase ||
+         push.activeBuildPhase == kMeshletStreamActiveBuildPersistentFrontierPhase ||
+         push.activeBuildPhase == kMeshletStreamActiveBuildPersistentFrontierTilesPhase ||
+         push.activeBuildPhase == kMeshletStreamActiveBuildPersistentFrontierCompactPhase);
     const auto& pipeline = useWave32
         ? frontier32Pipeline_ : demand ? demandPipeline_ : cooperative ? cooperativePipeline_ : activeBuildPipeline_;
     if (auto commandResult = commandBuffer.bindExecution(pipeline->execution(), &push, sizeof(push)); !commandResult) { return commandResult; }
@@ -849,6 +855,13 @@ void MeshletStreamRuntime::reset()
     demandBuffer_.reset();
     demandHandle_ = {};
     demandBufferState_ = ResourceState::Undefined;
+    frontierTailBuffer_.reset();
+    frontierTailHandle_ = {};
+    frontierTailBufferState_ = ResourceState::Undefined;
+    frontierQueueBuffer_.reset();
+    frontierQueueHandle_ = {};
+    frontierQueueBufferState_ = ResourceState::Undefined;
+    frontierQueueCapacity_ = 0;
     demandTaskOffset_ = 0;
     demandTaskCount_ = 0;
     originalTopologyHash_ = 0;
@@ -863,6 +876,8 @@ void MeshletStreamRuntime::reset()
     lastConsumedLoadOverflowCounter_ = UINT32_MAX;
     lastConsumedUnloadComplete_ = false;
     currentFrameFrontierWave32_ = false;
+    currentFrameFrontierTailDiagnostics_ = false;
+    currentFramePersistentFrontierQueue_ = false;
     distributedDemandMinGroups_ = 65536;
     recentDemandGroupTests_ = UINT32_MAX;
     recentDemandStats_ = {};
