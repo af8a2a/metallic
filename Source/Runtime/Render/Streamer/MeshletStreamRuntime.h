@@ -128,7 +128,15 @@ inline constexpr uint32_t kMeshletStreamActiveBuildClearPhase = 10;
 inline constexpr uint32_t kMeshletStreamActiveBuildMaskPhase = 11;
 inline constexpr uint32_t kMeshletStreamActiveBuildDemandResetPhase = 12;
 inline constexpr uint32_t kMeshletStreamActiveBuildDemandPhase = 13;
+inline constexpr uint32_t kMeshletStreamActiveBuildPersistentFrontierPhase = 14;
+inline constexpr uint32_t kMeshletStreamActiveBuildPersistentFrontierTilesPhase = 15;
+inline constexpr uint32_t kMeshletStreamActiveBuildPersistentFrontierCompactPhase = 16;
 inline constexpr uint32_t kMeshletStreamDemandStatsWords = 32;
+inline constexpr uint32_t kMeshletStreamFrontierTailHeaderWords = 64;
+inline constexpr uint32_t kMeshletStreamFrontierTailInstanceWords = 8;
+inline constexpr uint32_t kMeshletStreamFrontierQueueHeaderWords = 16;
+inline constexpr uint32_t kMeshletStreamFrontierHeavyGroupThreshold = 256;
+inline constexpr uint32_t kMeshletStreamPersistentFrontierWorkers = 256;
 inline constexpr uint32_t kMeshletStreamBLASInputResetPhase = 0;
 inline constexpr uint32_t kMeshletStreamBLASInputCountPhase = 1;
 inline constexpr uint32_t kMeshletStreamBLASInputSetupPhase = 2;
@@ -384,6 +392,8 @@ inline constexpr uint32_t kMeshletStreamParamEnableGpuUnloadRequests = 1u << 1u;
 inline constexpr uint32_t kMeshletStreamParamEnableLodTransitionTelemetry = 1u << 2u;
 inline constexpr uint32_t kMeshletStreamParamEnableTerminalMaskDiagnostics = 1u << 3u;
 inline constexpr uint32_t kMeshletStreamParamSplitFrontier = 1u << 4u;
+inline constexpr uint32_t kMeshletStreamParamEnableFrontierTailDiagnostics = 1u << 5u;
+inline constexpr uint32_t kMeshletStreamParamPersistentFrontierQueue = 1u << 6u;
 
 struct alignas(16) MeshletStreamGPUParams {
     ViewCameraConstants culling;
@@ -442,6 +452,9 @@ struct alignas(16) MeshletStreamGPUParams {
     uint32_t rtRepresentationCount = 0;
     uint32_t rtRepresentationGroupCapacity = 0;
     uint32_t rtRepresentationCacheBuffer = UINT32_MAX;
+    uint32_t frontierTailBuffer = UINT32_MAX;
+    uint32_t frontierQueueBuffer = UINT32_MAX;
+    uint32_t frontierQueueCapacity = 0;
 };
 
 struct MeshletStreamGPURasterBindings {
@@ -600,6 +613,9 @@ static_assert(offsetof(MeshletStreamGPUParams, render) == 192);
 static_assert(offsetof(MeshletStreamGPUParams, prefetchEye) == 288);
 static_assert(offsetof(MeshletStreamGPUParams, gpuSceneInstanceBufferIndexPlusOne) == 436);
 static_assert(offsetof(MeshletStreamGPUParams, rtRepresentationCacheBuffer) == 496);
+static_assert(offsetof(MeshletStreamGPUParams, frontierTailBuffer) == 500);
+static_assert(offsetof(MeshletStreamGPUParams, frontierQueueBuffer) == 504);
+static_assert(offsetof(MeshletStreamGPUParams, frontierQueueCapacity) == 508);
 static_assert(sizeof(MeshletStreamGPURasterBindings) == 128);
 static_assert(sizeof(MeshletStreamUserPush) == 140);
 
@@ -700,6 +716,8 @@ struct MeshletStreamFrameDesc {
     float rtLodHysteresis = 0.2f; // Refine at T; coarsen below T * (1 - hysteresis).
     bool preserveRasterLod = false; // Shared raster/RT cuts preserve visible raster projection quality.
     bool terminalMaskDiagnostics = false; // Untimed ready/eligible/query counters only.
+    bool frontierTailDiagnostics = false; // Opt-in per-instance frontier tail & histogram stats.
+    bool persistentFrontierQueue = false; // Opt-in cross-instance persistent frontier queue A/B candidate (default off).
     uint32_t debugColorMode = kMeshletStreamDebugPage;
     MeshletStreamCameraDesc camera;
     MeshletStreamCameraDesc renderCamera;
@@ -877,6 +895,8 @@ public:
     const MeshletStreamResidencyManager& residency() const { return residency_; }
     Buffer* pageBuffer() const { return pageBuffer_.get(); }
     Buffer* pageTableBuffer() const { return pageTableBuffer_.get(); }
+    Buffer* frontierTailBuffer() const { return frontierTailBuffer_.get(); }
+    Buffer* frontierQueueBuffer() const { return frontierQueueBuffer_.get(); }
     Result<> cmdBeginDynamicPageWrite(CommandBuffer& commandBuffer);
     Result<> cmdEndDynamicPageWrite(CommandBuffer& commandBuffer,
         std::span<const uint32_t> deformedPages, bool geometryChanged,
@@ -978,6 +998,7 @@ private:
     Result<> recordRequestReadbackCopies(CommandBuffer& commandBuffer, Buffer& readback);
     Result<> submitRequestReadback(RequestReadback& slot, const GPUCompletionPoint& producer);
     Result<> updateParamsBuffer(const MeshletStreamFrameDesc& frame);
+    Result<> ensureFrontierDiagnosticBuffers(const MeshletStreamFrameDesc& frame);
     Result<> transitionPageBufferForTraversal(CommandBuffer& commandBuffer);
     void consumeGpuRequestReadback(CPUProfileRecorder* profiler, bool allowLegacyReadback, bool consumeResidency = true);
     void consumeShadowPageRequests(CPUProfileRecorder* profiler);
@@ -1050,6 +1071,8 @@ private:
     bool deviceImmutableMetadata_ = false;
     std::unique_ptr<Buffer> lodStateBuffer_;
     std::unique_ptr<Buffer> demandBuffer_;
+    std::unique_ptr<Buffer> frontierTailBuffer_;
+    std::unique_ptr<Buffer> frontierQueueBuffer_;
     std::unique_ptr<Buffer> nodeBuffer_;
     std::unique_ptr<Buffer> drawIndirectBuffer_;
     std::unique_ptr<Buffer> traversalHeaderBuffer_;
@@ -1120,6 +1143,11 @@ private:
     ResourceLease lodTopologyHandle_;
     ResourceLease lodStateHandle_;
     ResourceLease demandHandle_;
+    ResourceLease frontierTailHandle_;
+    ResourceLease frontierQueueHandle_;
+    ResourceState frontierTailBufferState_ = ResourceState::Undefined;
+    ResourceState frontierQueueBufferState_ = ResourceState::Undefined;
+    uint32_t frontierQueueCapacity_ = 0;
     uint32_t demandTaskOffset_ = 0;
     uint32_t demandTaskCount_ = 0;
     uint64_t originalTopologyHash_ = 0;
@@ -1217,6 +1245,8 @@ private:
     bool currentFrameQuiescentCutReused_ = false;
     bool currentFrameDistributedDemand_ = true;
     bool currentFrameFrontierWave32_ = false;
+    bool currentFrameFrontierTailDiagnostics_ = false;
+    bool currentFramePersistentFrontierQueue_ = false;
     uint32_t distributedDemandMinGroups_ = 65536;
     uint32_t recentDemandGroupTests_ = UINT32_MAX;
     std::array<uint32_t, kMeshletStreamDemandStatsWords> recentDemandStats_{};
