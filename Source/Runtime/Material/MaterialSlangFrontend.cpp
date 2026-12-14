@@ -1,4 +1,5 @@
 #include "Runtime/Material/MaterialGraph.h"
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <map>
@@ -6,10 +7,11 @@
 #include <cstdlib>
 
 namespace metallic::material {
-bool compileMaterialFrontendIR(const nlohmann::json&, const nlohmann::json&, CompiledMaterialFrontend&, std::string&);
+bool compileMaterialFrontendIR(const nlohmann::json&, const nlohmann::json&, CompiledMaterialFrontend&, std::string&,
+    const render::RealtimeBackendProfile&);
 namespace {
 using Json = nlohmann::json;
-struct Expression { Json value; bool material = false; };
+struct Expression { Json value; bool material = false; bool isString = false; };
 
 // This grammar is deliberately closed. Source text never enters generated shader includes.
 // Slang syntax outside the read-only SDK expression profile is diagnosed, not sanitized.
@@ -23,12 +25,13 @@ public:
         take("Material"); take("evaluate"); take("("); take(")"); take("{");
         uint32_t statements = 0;
         while (token_ != "return") {
-            check(++statements <= 128, "Too many SDK statements");
+            check(++statements <= 128, "Too many SDK statements (>128; offending statement #129 near '" + token_ + "')");
             const auto type = token_;
             check(type == "let" || type == "float4" || type == "Material", "Expected let/float4/Material declaration or return");
             next(); const auto name = token_;
             check(identifier(name) && !variables_.contains(name), "Invalid or duplicate local name");
             next(); take("="); auto value = expression(); take(";");
+            check(!value.isString, "String literals cannot be bound to local variables");
             check(type == "let" || (type == "Material") == value.material, "Local type mismatch");
             if (!value.material) {
                 definitions_[name] = value.value;
@@ -81,6 +84,14 @@ private:
         const auto c = static_cast<unsigned char>(source_[begin]);
         if (std::isalpha(c) || c == '_') {
             while (offset_ < source_.size() && (std::isalnum(static_cast<unsigned char>(source_[offset_])) || source_[offset_] == '_')) { ++offset_; }
+        } else if (c == '"') {
+            while (offset_ < source_.size() && source_[offset_] != '"') {
+                check(source_[offset_] != '\n' && source_[offset_] != '\r' && source_[offset_] != '\\',
+                    "Invalid or unterminated string literal");
+                ++offset_;
+            }
+            check(offset_ < source_.size() && source_[offset_] == '"', "Unterminated string literal");
+            ++offset_;
         } else if (std::isdigit(c) || c == '.') {
             while (offset_ < source_.size()) {
                 const char next = source_[offset_];
@@ -100,11 +111,15 @@ private:
         check(++depth_ <= 32, "Expression nesting exceeds 32");
         Expression left;
         if (token_ == "-") {
-            next(); left = expression(3); check(!left.material,"Cannot negate a Material");
+            next(); left = expression(3); check(!left.material && !left.isString, "Cannot negate a Material or string");
             if (left.value.is_number()) { left.value = -left.value.get<double>(); }
             else { left.value = Json{{"op","mul"},{"args",Json::array({left.value,-1.0})}}; }
         } else if (token_ == "(") { next(); left = expression(); take(")"); }
-        else if (identifier(token_)) {
+        else if (token_.size() >= 2 && token_.front() == '"' && token_.back() == '"') {
+            left.value = token_.substr(1, token_.size() - 2);
+            left.isString = true;
+            next();
+        } else if (identifier(token_)) {
             const auto name = token_; next();
             if (token_ != "(") {
                 check(variables_.contains(name), "Unknown local " + name); left = variables_.at(name);
@@ -127,7 +142,7 @@ private:
         while ((token_ == "+" || token_ == "-" ? 1 : token_ == "*" ? 2 : 0) > precedence) {
             const auto op = token_; next();
             auto right = expression(op == "*" ? 2 : 1);
-            check(!left.material && !right.material, "Arithmetic requires Value pins");
+            check(!left.material && !right.material && !left.isString && !right.isString, "Arithmetic requires Value pins");
             if (op == "-") { right.value = Json{{"op","mul"},{"args",Json::array({right.value,-1.0})}}; }
             left.value = Json{{"op",op == "*" ? "mul" : "add"},{"args",Json::array({left.value,right.value})}};
         }
@@ -136,7 +151,7 @@ private:
     Expression call(const std::string& name, const std::vector<Expression>& args)
     {
         const auto count = [&](size_t size) { check(args.size() == size, name + " requires " + std::to_string(size) + " arguments"); };
-        const auto value = [&](size_t index) -> Json { check(!args.at(index).material,"Expected Value argument"); return args[index].value; };
+        const auto value = [&](size_t index) -> Json { check(!args.at(index).material && !args.at(index).isString,"Expected Value argument"); return args[index].value; };
         const auto material = [&](size_t index) -> Json { check(args.at(index).material,"Expected Material argument"); return args[index].value; };
         if (name == "parameter") {
             count(1); const auto index = value(0); check(index.is_number() && index == std::floor(index.get<double>()),"Parameter index must be literal");
@@ -177,6 +192,36 @@ private:
             count(4);
             return {Json{{"op", "dielectricCoat"}, {"ior", value(0)}, {"roughness", value(1)},
                 {"thickness", value(2)}, {"absorption", value(3)}}, true};
+        }
+        if (name == "customClosure" || name == "orenNayar") {
+            std::string closureName;
+            size_t firstValueArg = 0;
+            if (name == "customClosure") {
+                check(!args.empty() && args[0].isString, "customClosure requires a registered closure name string as first argument");
+                closureName = args[0].value.get<std::string>();
+                firstValueArg = 1;
+            } else {
+                closureName = "OrenNayar";
+            }
+            const auto registered = render::findCustomSurfaceClosure(closureName);
+            check(registered.has_value(), "Unknown custom closure '" + closureName + "'");
+            const size_t providedValues = args.size() - firstValueArg;
+            check(providedValues <= registered->inputs.size(),
+                closureName + " accepts at most " + std::to_string(registered->inputs.size()) + " value arguments");
+            Json resolvedInputs = Json::object();
+            for (size_t i = 0; i < registered->inputs.size(); ++i) {
+                const auto& inputDesc = registered->inputs[i];
+                if (i < providedValues) {
+                    resolvedInputs[inputDesc.name] = value(firstValueArg + i);
+                } else if (inputDesc.isScalar) {
+                    resolvedInputs[inputDesc.name] = inputDesc.defaultValue[0];
+                } else {
+                    resolvedInputs[inputDesc.name] = Json::array({
+                        inputDesc.defaultValue[0], inputDesc.defaultValue[1],
+                        inputDesc.defaultValue[2], inputDesc.defaultValue[3]});
+                }
+            }
+            return {Json{{"op", "customClosure"}, {"name", closureName}, {"inputs", std::move(resolvedInputs)}}, true};
         }
         if (name == "physicalSlab") {
             count(3);
@@ -228,6 +273,13 @@ private:
             if (name == "surface") { result["outputs"]={{"emissive",value(1)},{"coverage",value(2)}}; }
             else if (name == "withNormal" && (result.value("op", "") == "slab" || result.value("op", "") == "dielectricCoat")) {
                 result["normalTS"] = value(1);
+            } else if (name == "withNormal" && result.value("op", "") == "customClosure") {
+                const auto registered = render::findCustomSurfaceClosure(result.value("name", std::string{}));
+                check(registered.has_value(), "Unknown custom closure in withNormal");
+                const bool hasNormalInput = std::any_of(registered->inputs.begin(), registered->inputs.end(),
+                    [](const auto& desc) { return desc.name == "normalTS"; });
+                check(hasNormalInput, "Custom closure '" + registered->name + "' does not declare a normalTS input");
+                result["inputs"]["normalTS"] = value(1);
             } else {
                 check(result.contains("openPBR"),"Normal/coat modifiers require OpenPBR or Slab");
                 if (name == "withNormal") { result["openPBR"]["normalTS"]=value(1); }
@@ -256,11 +308,19 @@ private:
 };
 } // namespace
 
-bool compileSlangMaterial(std::string_view source, const Json& defaults, CompiledMaterialFrontend& output, std::string& error)
+bool compileSlangMaterial(std::string_view source, const Json& defaults, CompiledMaterialFrontend& output, std::string& error,
+    const render::RealtimeBackendProfile& profile)
 {
     try {
-        if (source.size() > 16384) { throw std::runtime_error("Slang SDK source exceeds 16 KiB"); }
-        return compileMaterialFrontendIR(Parser(source).parse(), defaults, output, error);
+        if (source.size() > 16384) {
+            size_t line = 1;
+            for (size_t i = 0; i < 16384; ++i) {
+                if (source[i] == '\n') { ++line; }
+            }
+            throw std::runtime_error("Slang SDK source exceeds 16 KiB limit (" + std::to_string(source.size()) +
+                " > 16384 bytes; limit exceeded at byte 16384, line " + std::to_string(line) + ")");
+        }
+        return compileMaterialFrontendIR(Parser(source).parse(), defaults, output, error, profile);
     } catch (const std::exception& exception) { error=exception.what(); return false; }
 }
 } // namespace metallic::material

@@ -12,6 +12,12 @@ namespace metallic::render {
 enum class MaterialClosureOp : uint32_t { Slab, Mix, Layer };
 enum class MaterialClosureFamily : uint32_t { SingleSlabClosure, DualSlabClosure, OpenPBRCompositeClosure };
 
+// Audited GPU closure kernel IDs carried in MaterialSlabRecord::fuzzColor[3].
+// 0 = standard Slab (Lambert + anisotropic GGX + Charlie fuzz); 1 = Fujii Oren-Nayar rough diffuse.
+inline constexpr uint32_t kSlabCustomKernelNone = 0u;
+inline constexpr uint32_t kSlabCustomKernelOrenNayar = 1u;
+inline constexpr uint32_t kSlabCustomKernelMax = kSlabCustomKernelOrenNayar;
+
 // Physical Substrate-like Slab record (80 bytes, 5 x float4, std430-aligned).
 // Default values form a pure Lambertian diffuse slab (f0 = f90 = 0, fuzzWeight = 0)
 // for exact backward compatibility with legacy diffuse-only Slab definitions.
@@ -25,7 +31,7 @@ struct MaterialSlabRecord
     std::array<float, 4> f90FuzzWeight{0.0f, 0.0f, 0.0f, 0.0f};
     // xyz: RGB optical depth (sigma_t * thickness) in [0, 1e6] for Layer top medium; w: fuzzRoughness in [0, 1].
     std::array<float, 4> opticalDepthFuzzRoughness{0.0f, 0.0f, 0.0f, 0.5f};
-    // xyz: fuzzColor in [0, 1]; w: reserved (0).
+    // xyz: fuzzColor in [0, 1]; w: audited custom closure kernel ID (kSlabCustomKernel*).
     std::array<float, 4> fuzzColor{1.0f, 1.0f, 1.0f, 0.0f};
 };
 static_assert(sizeof(MaterialSlabRecord) == 80);
@@ -48,6 +54,7 @@ struct MaterialClosureNode
     float weight = 0.5f; // Mix only.
     uint32_t normalBasis = 0; // Symbolic basis identity; DualSlab supports up to 2 independent bases.
     std::optional<MaterialDielectricCoat> dielectricCoat; // Derives the top Slab, never reduced.
+    uint32_t sourceNodeId = 0; // Optional authoring node ID for pinpoint diagnostics (excluded from canonical hash).
 };
 
 struct MaterialClosureComplexity

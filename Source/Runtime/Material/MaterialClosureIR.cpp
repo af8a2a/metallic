@@ -6,6 +6,7 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 #include <json.hpp>
 
 namespace metallic::render {
@@ -13,6 +14,30 @@ namespace {
 void require(bool condition, const char* message)
 {
     if (!condition) { throw std::invalid_argument(message); }
+}
+void require(bool condition, const std::string& message)
+{
+    if (!condition) { throw std::invalid_argument(message); }
+}
+const char* closureOpName(const MaterialClosureNode& node)
+{
+    if (node.op == MaterialClosureOp::Slab) {
+        if (node.dielectricCoat) { return "DielectricCoat"; }
+        if (static_cast<uint32_t>(std::lround(node.slab.fuzzColor[3])) == kSlabCustomKernelOrenNayar) {
+            return "CustomClosure:OrenNayar";
+        }
+        return "Slab";
+    }
+    return node.op == MaterialClosureOp::Mix ? "Mix" : "Layer";
+}
+std::string describeClosureNode(uint32_t closureIndex, const MaterialClosureNode& node)
+{
+    std::string label = "closureNode #" + std::to_string(closureIndex) + " (" + closureOpName(node);
+    if (node.sourceNodeId != 0) {
+        label += ", graph node #" + std::to_string(node.sourceNodeId);
+    }
+    label += ")";
+    return label;
 }
 uint32_t add(uint32_t a, uint32_t b)
 {
@@ -89,6 +114,7 @@ ReducedSlabBranch reduceMixBranch(const ReducedSlabBranch& a, const ReducedSlabB
     for (size_t c = 0; c < 3; ++c) {
         out.slab.fuzzColor[c] = std::clamp(a.slab.fuzzColor[c] * (1.0f - fShare) + b.slab.fuzzColor[c] * fShare, 0.0f, 1.0f);
     }
+    out.slab.fuzzColor[3] = a.slab.fuzzColor[3] == b.slab.fuzzColor[3] ? a.slab.fuzzColor[3] : 0.0f;
     out.slab.opticalDepthFuzzRoughness[3] = std::clamp(
         a.slab.opticalDepthFuzzRoughness[3] * (1.0f - fShare) + b.slab.opticalDepthFuzzRoughness[3] * fShare, 0.0f, 1.0f);
     out.hasExplicitNormal = a.hasExplicitNormal || b.hasExplicitNormal;
@@ -126,21 +152,61 @@ ReducedSlabBranch reduceLayerBranch(const ReducedSlabBranch& top, const ReducedS
     for (size_t c = 0; c < 3; ++c) {
         out.slab.fuzzColor[c] = std::clamp(top.slab.fuzzColor[c] * (1.0f - fShare) + bottom.slab.fuzzColor[c] * fShare, 0.0f, 1.0f);
     }
+    out.slab.fuzzColor[3] = top.slab.fuzzColor[3] == bottom.slab.fuzzColor[3] ? top.slab.fuzzColor[3] : 0.0f;
     out.slab.opticalDepthFuzzRoughness[3] = std::clamp(
         top.slab.opticalDepthFuzzRoughness[3] * (1.0f - fShare) + bottom.slab.opticalDepthFuzzRoughness[3] * fShare, 0.0f, 1.0f);
     out.hasExplicitNormal = top.hasExplicitNormal || bottom.hasExplicitNormal;
     return out;
 }
 
+uint32_t validateReducedBranchCustomKernel(std::span<const MaterialClosureNode> nodes, uint32_t nodeId)
+{
+    std::vector<std::pair<uint32_t, bool>> stack{{nodeId, false}};
+    std::vector<uint32_t> kernels(nodes.size(), 0);
+    while (!stack.empty()) {
+        const auto [id, expanded] = stack.back();
+        stack.pop_back();
+        const auto& node = nodes[id];
+        if (node.op == MaterialClosureOp::Slab) {
+            kernels[id] = static_cast<uint32_t>(std::lround(node.slab.fuzzColor[3]));
+        } else if (!expanded) {
+            stack.emplace_back(id, true);
+            stack.emplace_back(node.operands[1], false);
+            stack.emplace_back(node.operands[0], false);
+        } else {
+            const uint32_t leftKernel = kernels[node.operands[0]];
+            const uint32_t rightKernel = kernels[node.operands[1]];
+            require(leftKernel == rightKernel,
+                "DualSlabClosure: cannot reduce mixed custom closure kernels at " + describeClosureNode(id, node));
+            kernels[id] = leftKernel;
+        }
+    }
+    return kernels[nodeId];
+}
+
 ReducedSlabBranch evaluateReducedBranch(std::span<const MaterialClosureNode> nodes, uint32_t nodeId)
 {
-    const auto& node = nodes[nodeId];
-    if (node.op == MaterialClosureOp::Slab) {
-        return {node.slab, node.normalBasis != 0};
+    std::vector<std::pair<uint32_t, bool>> stack{{nodeId, false}};
+    std::vector<ReducedSlabBranch> results(nodes.size());
+    while (!stack.empty()) {
+        const auto [id, expanded] = stack.back();
+        stack.pop_back();
+        const auto& node = nodes[id];
+        if (node.op == MaterialClosureOp::Slab) {
+            results[id] = {node.slab, node.normalBasis != 0};
+        } else if (!expanded) {
+            stack.emplace_back(id, true);
+            stack.emplace_back(node.operands[1], false);
+            stack.emplace_back(node.operands[0], false);
+        } else {
+            const auto& a = results[node.operands[0]];
+            const auto& b = results[node.operands[1]];
+            results[id] = node.op == MaterialClosureOp::Mix
+                ? reduceMixBranch(a, b, node.weight)
+                : reduceLayerBranch(a, b);
+        }
     }
-    const auto a = evaluateReducedBranch(nodes, node.operands[0]);
-    const auto b = evaluateReducedBranch(nodes, node.operands[1]);
-    return node.op == MaterialClosureOp::Mix ? reduceMixBranch(a, b, node.weight) : reduceLayerBranch(a, b);
+    return results[nodeId];
 }
 } // namespace
 
@@ -201,7 +267,12 @@ MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode>
             checkRange(node.slab.f0Anisotropy[3], -1.0f, 1.0f, "Slab anisotropy must be finite and in [-1,1]");
             checkRange(node.slab.f90FuzzWeight[3], 0.0f, 1.0f, "Slab fuzzWeight must be finite and in [0,1]");
             checkRange(node.slab.opticalDepthFuzzRoughness[3], 0.0f, 1.0f, "Slab fuzzRoughness must be finite and in [0,1]");
-            node.slab.fuzzColor[3] = 0.0f;
+            const float rawKernel = node.slab.fuzzColor[3];
+            require(std::isfinite(rawKernel) && rawKernel == std::floor(rawKernel) &&
+                rawKernel >= 0.0f && rawKernel <= static_cast<float>(kSlabCustomKernelMax),
+                "Slab customKernel ID must be a supported audited kernel");
+            const uint32_t customKernel = static_cast<uint32_t>(rawKernel);
+            node.slab.fuzzColor[3] = static_cast<float>(customKernel);
             node.operands = {}; node.weight = 0.0f;
             metric.closureRecordCount = 1;
             metric.scatteringLobeCount = slabLobeCount(node.slab);
@@ -218,6 +289,9 @@ MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode>
             if (node.dielectricCoat) {
                 const auto& coat = *node.dielectricCoat;
                 encoded.back().push_back({"dielectricCoat", coat.ior, coat.thickness, coat.absorption});
+            }
+            if (customKernel != kSlabCustomKernelNone) {
+                encoded.back().push_back({"customKernel", customKernel});
             }
         } else {
             for (auto& child : node.operands) { child = remap[child]; }
@@ -248,26 +322,100 @@ MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode>
 LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const RealtimeBackendProfile& profile)
 {
     auto metric = ir.complexity();
-    require(metric.closureRecordCount <= profile.maxClosures, "RealtimeBackendProfile: maxClosures exceeded");
-    require(metric.operatorCount <= profile.maxOperators, "RealtimeBackendProfile: maxOperators exceeded");
-    require(metric.normalBasisCount <= profile.maxNormalBases, "RealtimeBackendProfile: maxNormalBases exceeded");
-    require(metric.layerDepth <= profile.maxLayerDepth, "RealtimeBackendProfile: maxLayerDepth exceeded");
     const auto nodes = ir.nodes();
-    const auto& root = nodes[ir.root()];
+    const uint32_t rootIndex = ir.root();
+    const auto& root = nodes[rootIndex];
+    if (metric.closureRecordCount > profile.maxClosures) {
+        uint32_t seenClosures = 0;
+        uint32_t offendingIndex = rootIndex;
+        std::vector<uint32_t> stack{rootIndex};
+        while (!stack.empty()) {
+            const uint32_t idx = stack.back();
+            stack.pop_back();
+            const auto& n = nodes[idx];
+            if (n.op == MaterialClosureOp::Slab) {
+                if (++seenClosures > profile.maxClosures) { offendingIndex = idx; break; }
+                continue;
+            }
+            stack.push_back(n.operands[1]);
+            stack.push_back(n.operands[0]);
+        }
+        throw std::invalid_argument("RealtimeBackendProfile: maxClosures exceeded (" +
+            std::to_string(metric.closureRecordCount) + " > " + std::to_string(profile.maxClosures) +
+            "; offending " + describeClosureNode(offendingIndex, nodes[offendingIndex]) + ")");
+    }
+    if (metric.operatorCount > profile.maxOperators) {
+        uint32_t seenOperators = 0;
+        uint32_t offendingIndex = rootIndex;
+        std::vector<std::pair<uint32_t, bool>> stack{{rootIndex, false}};
+        while (!stack.empty()) {
+            const auto [idx, expanded] = stack.back();
+            stack.pop_back();
+            const auto& n = nodes[idx];
+            if (n.op == MaterialClosureOp::Slab) { continue; }
+            if (!expanded) {
+                stack.emplace_back(idx, true);
+                stack.emplace_back(n.operands[1], false);
+                stack.emplace_back(n.operands[0], false);
+            } else if (++seenOperators > profile.maxOperators) {
+                offendingIndex = idx;
+                break;
+            }
+        }
+        throw std::invalid_argument("RealtimeBackendProfile: maxOperators exceeded (" +
+            std::to_string(metric.operatorCount) + " > " + std::to_string(profile.maxOperators) +
+            "; offending " + describeClosureNode(offendingIndex, nodes[offendingIndex]) + ")");
+    }
+    if (metric.normalBasisCount > profile.maxNormalBases) {
+        std::set<uint32_t> seenBases;
+        uint32_t offendingIndex = rootIndex;
+        for (uint32_t i = 0; i < nodes.size(); ++i) {
+            if (nodes[i].op == MaterialClosureOp::Slab) {
+                seenBases.insert(nodes[i].normalBasis);
+                if (seenBases.size() > profile.maxNormalBases) { offendingIndex = i; break; }
+            }
+        }
+        throw std::invalid_argument("RealtimeBackendProfile: maxNormalBases exceeded (" +
+            std::to_string(metric.normalBasisCount) + " > " + std::to_string(profile.maxNormalBases) +
+            "; offending " + describeClosureNode(offendingIndex, nodes[offendingIndex]) + ")");
+    }
+    if (metric.layerDepth > profile.maxLayerDepth) {
+        std::vector<uint32_t> depths(nodes.size(), 0);
+        uint32_t offendingIndex = rootIndex;
+        for (uint32_t i = 0; i < nodes.size(); ++i) {
+            const auto& n = nodes[i];
+            if (n.op != MaterialClosureOp::Slab) {
+                depths[i] = std::max(depths[n.operands[0]], depths[n.operands[1]]) +
+                    (n.op == MaterialClosureOp::Layer ? 1u : 0u);
+                if (depths[i] > profile.maxLayerDepth) { offendingIndex = i; break; }
+            }
+        }
+        throw std::invalid_argument("RealtimeBackendProfile: maxLayerDepth exceeded (" +
+            std::to_string(metric.layerDepth) + " > " + std::to_string(profile.maxLayerDepth) +
+            "; offending " + describeClosureNode(offendingIndex, nodes[offendingIndex]) + ")");
+    }
     const bool coated = std::any_of(nodes.begin(), nodes.end(), [](const auto& node) { return node.dielectricCoat.has_value(); });
     if (coated) {
         require(root.op == MaterialClosureOp::Layer && metric.closureRecordCount == 2 && metric.operatorCount == 1,
-            "DualSlabClosure: dielectric coat requires exactly one Layer with two leaves, no subtree reduction");
+            "DualSlabClosure: dielectric coat requires exactly one Layer with two leaves, no subtree reduction (at " +
+            describeClosureNode(rootIndex, root) + ")");
         const auto& top = nodes[root.operands[0]];
         const auto& base = nodes[root.operands[1]];
         require(top.dielectricCoat && !base.dielectricCoat,
-            "DualSlabClosure: dielectric coat must be the top leaf of Layer");
-        require(top.normalBasis == base.normalBasis, "DualSlabClosure: dielectric coat and substrate must share a normal basis");
+            "DualSlabClosure: dielectric coat must be the top leaf of Layer (at " +
+            describeClosureNode(rootIndex, root) + ")");
+        require(top.normalBasis == base.normalBasis,
+            "DualSlabClosure: dielectric coat and substrate must share a normal basis (at " +
+            describeClosureNode(root.operands[1], base) + ")");
         const auto& s = base.slab;
         for (size_t c = 0; c < 3; ++c) {
             require(s.f0Anisotropy[c] == 0 && s.f90FuzzWeight[c] == 0 && s.f90FuzzWeight[3] == 0,
-                "DualSlabClosure: dielectric coat requires a diffuse substrate without specular or fuzz lobes");
+                "DualSlabClosure: dielectric coat requires a diffuse substrate without specular or fuzz lobes (at " +
+                describeClosureNode(root.operands[1], base) + ")");
         }
+        require(s.fuzzColor[3] == 0.0f,
+            "DualSlabClosure: dielectric coat requires a standard Lambertian diffuse substrate without custom closure kernels (at " +
+            describeClosureNode(root.operands[1], base) + ")");
     }
     LoweredMaterialClosure result{};
     if (root.op == MaterialClosureOp::Slab) {
@@ -279,7 +427,9 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
         const auto& a = nodes[root.operands[0]];
         const auto& b = nodes[root.operands[1]];
         require(metric.normalBasisCount <= 2,
-            "DualSlabClosure supports at most two normal bases");
+            "DualSlabClosure supports at most two normal bases (at " + describeClosureNode(rootIndex, root) + ")");
+        if (a.op != MaterialClosureOp::Slab) { (void)validateReducedBranchCustomKernel(nodes, root.operands[0]); }
+        if (b.op != MaterialClosureOp::Slab) { (void)validateReducedBranchCustomKernel(nodes, root.operands[1]); }
         const auto firstBranch = evaluateReducedBranch(nodes, root.operands[0]);
         const auto secondBranch = evaluateReducedBranch(nodes, root.operands[1]);
         result.family = MaterialClosureFamily::DualSlabClosure;
@@ -290,7 +440,9 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
         metric.reduced = (a.op != MaterialClosureOp::Slab) || (b.op != MaterialClosureOp::Slab);
         metric.payloadBytes = 224; // 2x SlabRecord (160) + 2x float4 normal (32) + float4 tangent (16) + float4 control (16).
     }
-    require(metric.payloadBytes <= profile.maxPayloadBytes, "RealtimeBackendProfile: maxPayloadBytes exceeded");
+    require(metric.payloadBytes <= profile.maxPayloadBytes,
+        "RealtimeBackendProfile: maxPayloadBytes exceeded (" + std::to_string(metric.payloadBytes) + " > " +
+        std::to_string(profile.maxPayloadBytes) + "; offending " + describeClosureNode(rootIndex, root) + ")");
     result.complexity = metric;
     return result;
 }

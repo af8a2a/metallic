@@ -12,7 +12,7 @@ class EditorMaterialGraph
 {
 public:
     bool open = false;
-    bool draw(const char* targetName, std::string_view targetGraphSource = {});
+    bool draw(const char* targetName, std::string_view targetGraphSource = {}, size_t targetCount = 0);
     void shutdown();
     bool compile();
     bool load(const std::filesystem::path& path);

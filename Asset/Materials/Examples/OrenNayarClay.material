@@ -1,0 +1,7 @@
+{
+    "type": "Metallic.MaterialInstance",
+    "version": 1,
+    "definitionVersion": 1,
+    "definition": "asset://Materials/CustomOrenNayar.materialdef",
+    "valueParameters": {"1": [0.9, 0.9, 0.9, 0.9]}
+}

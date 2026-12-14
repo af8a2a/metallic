@@ -8,6 +8,8 @@ namespace Metallic.Material
 {
 internal static const float kSlabPi = 3.14159265358979323846;
 internal static const float kSlabMinAlpha = 0.002;
+public static const uint kSlabCustomKernelNone = 0u;
+public static const uint kSlabCustomKernelOrenNayar = 1u;
 
 // 9x9 GGX height-correlated split-sum (A, B), indexed by (sqrt(roughness), sqrt(sqrt(mu))).
 internal static const float2 kSlabGgxAb[81] = {
@@ -44,7 +46,7 @@ public struct SlabRecord
     public float4 f0Anisotropy;             // xyz: f0 [0,1], w: anisotropy [-1,1]
     public float4 f90FuzzWeight;            // xyz: f90 [0,1], w: fuzzWeight [0,1]
     public float4 opticalDepthFuzzRoughness; // xyz: opticalDepth [0,1e6], w: fuzzRoughness [0,1]
-    public float4 fuzzColor;                // xyz: fuzzColor [0,1], w: reserved (0)
+    public float4 fuzzColor;                // xyz: fuzzColor [0,1], w: audited custom closure kernel ID
 };
 
 // The same parameterization as MaterialClosureIR.cpp. Absorption is per mm in working RGB.
@@ -105,8 +107,9 @@ public SlabBranchState slabReduceMix(SlabBranchState a, SlabBranchState b, float
     outState.slab.opticalDepthFuzzRoughness = float4(
         clamp(lerp(a.slab.opticalDepthFuzzRoughness.rgb, b.slab.opticalDepthFuzzRoughness.rgb, w), 0.0, 1e6),
         saturate(lerp(a.slab.opticalDepthFuzzRoughness.w, b.slab.opticalDepthFuzzRoughness.w, fShare)));
+    float reducedKernel = abs(a.slab.fuzzColor.w - b.slab.fuzzColor.w) < 0.5 ? a.slab.fuzzColor.w : 0.0;
     outState.slab.fuzzColor = float4(
-        saturate(lerp(a.slab.fuzzColor.rgb, b.slab.fuzzColor.rgb, fShare)), 0.0);
+        saturate(lerp(a.slab.fuzzColor.rgb, b.slab.fuzzColor.rgb, fShare)), reducedKernel);
     if (a.normalTS.w > 0.5 || b.normalTS.w > 0.5) {
         float3 na = a.normalTS.w > 0.5 ? a.normalTS.xyz : float3(0, 0, 1);
         float3 nb = b.normalTS.w > 0.5 ? b.normalTS.xyz : float3(0, 0, 1);
@@ -146,8 +149,9 @@ public SlabBranchState slabReduceLayer(SlabBranchState top, SlabBranchState bott
     outState.slab.opticalDepthFuzzRoughness = float4(
         clamp(top.slab.opticalDepthFuzzRoughness.rgb + bottom.slab.opticalDepthFuzzRoughness.rgb, 0.0, 1e6),
         saturate(lerp(top.slab.opticalDepthFuzzRoughness.w, bottom.slab.opticalDepthFuzzRoughness.w, fShare)));
+    float reducedKernel = abs(top.slab.fuzzColor.w - bottom.slab.fuzzColor.w) < 0.5 ? top.slab.fuzzColor.w : 0.0;
     outState.slab.fuzzColor = float4(
-        saturate(lerp(top.slab.fuzzColor.rgb, bottom.slab.fuzzColor.rgb, fShare)), 0.0);
+        saturate(lerp(top.slab.fuzzColor.rgb, bottom.slab.fuzzColor.rgb, fShare)), reducedKernel);
     if (top.normalTS.w > 0.5 && bottom.normalTS.w > 0.5) {
         outState.normalTS = slabNormalizeTS(lerp(top.normalTS.xyz, bottom.normalTS.xyz, botShare));
     } else if (top.normalTS.w > 0.5) {
@@ -240,6 +244,28 @@ internal float slabLookupCharlieE(float roughness, float mu)
     float c10 = kSlabCharlieE[(iu0 + 1u) * 9u + iv0];
     float c11 = kSlabCharlieE[(iu0 + 1u) * 9u + iv0 + 1u];
     return lerp(lerp(c00, c01, tv), lerp(c10, c11, tv), tu);
+}
+
+// Fujii (2012) improved qualitative Oren-Nayar rough diffuse factor.
+// Strictly reciprocal in (wi, wo), exact 1.0 at roughness = 0 (Lambertian limit),
+// and energy-conserving with directional albedo in [A, 1] <= 1.
+internal float slabOrenNayarFactor(float3 wiLocal, float3 woLocal, float roughness)
+{
+    float sigma = saturate(roughness);
+    float a = rcp(1.0 + (0.5 - 2.0 / (3.0 * kSlabPi)) * sigma);
+    float b = sigma * a;
+    float muI = max(wiLocal.z, 1e-6);
+    float muO = max(woLocal.z, 1e-6);
+    float s = dot(wiLocal, woLocal) - muI * muO;
+    float t = s > 0.0 ? max(muI, muO) : 1.0;
+    return max(a + b * (s / max(t, 1e-6)), 0.0);
+}
+
+internal float slabOrenNayarDirectionalScale(float mu, float roughness)
+{
+    float sigma = saturate(roughness);
+    float a = rcp(1.0 + (0.5 - 2.0 / (3.0 * kSlabPi)) * sigma);
+    return saturate(lerp(1.0, a, saturate(mu)));
 }
 
 internal float slabCharlieL(float x, float r)
@@ -350,6 +376,7 @@ public struct PreparedSingleSlab
     public float fuzzLambdaO;
     public float tFuzzO;
     public float pSpec;
+    public uint customKernel;
     public bool hasSpec;
     public bool hasDiff;
     public bool hasFuzz;
@@ -376,7 +403,8 @@ public struct PreparedSingleSlab
     public float3 directionalAlbedo(float mu)
     {
         float3 eSpec = specularDirectionalAlbedo(mu);
-        float3 eSlab = eSpec + diffuse * saturate(1.0 - eSpec);
+        float diffScale = customKernel == kSlabCustomKernelOrenNayar ? slabOrenNayarDirectionalScale(mu, roughness) : 1.0;
+        float3 eSlab = eSpec + diffuse * diffScale * saturate(1.0 - eSpec);
         if (!hasFuzz) { return saturate(eSlab); }
         float eFuzz = slabLookupCharlieE(fuzzRoughness, mu);
         float tFuzz = saturate(1.0 - fuzzWeight * eFuzz);
@@ -437,12 +465,14 @@ public struct PreparedSingleSlab
             if (hasDiff) {
                 float3 eSpecI = saturate(f0 * abI.x + f90 * abI.y + fMs * (1.0 - eSsI));
                 float3 tSubI = saturate(1.0 - eSpecI);
-                fSlab += (diffuse / kSlabPi) * (tSubI * tSubO / max(tAvg, float3(1e-4)));
+                float diffMod = customKernel == kSlabCustomKernelOrenNayar ? slabOrenNayarFactor(wiLocal, woLocal, roughness) : 1.0;
+                fSlab += (diffuse / kSlabPi) * diffMod * (tSubI * tSubO / max(tAvg, float3(1e-4)));
             }
             flags |= kBSDFReflection | kBSDFGlossy;
             if (hasDiff) { flags |= kBSDFDiffuse; }
         } else if (hasDiff) {
-            fSlab = diffuse / kSlabPi;
+            float diffMod = customKernel == kSlabCustomKernelOrenNayar ? slabOrenNayarFactor(wiLocal, woLocal, roughness) : 1.0;
+            fSlab = (diffuse / kSlabPi) * diffMod;
             flags |= kBSDFReflection | kBSDFDiffuse;
         }
 
@@ -509,6 +539,7 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, 
     p.fuzzWeight = saturate(slab.f90FuzzWeight.w);
     p.fuzzRoughness = saturate(slab.opticalDepthFuzzRoughness.w);
     p.fuzzColor = saturate(slab.fuzzColor.xyz);
+    p.customKernel = uint(round(max(slab.fuzzColor.w, 0.0)));
 
     p.hasDiff = any(p.diffuse > float3(0));
     p.hasSpec = any(p.f0 > float3(0)) || any(p.f90 > float3(0));
@@ -552,7 +583,8 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, 
         p.tAvg = float3(1.0);
     }
 
-    float3 eSlabO = eSpecO + p.diffuse * p.tSubO;
+    float diffScaleO = p.customKernel == kSlabCustomKernelOrenNayar ? slabOrenNayarDirectionalScale(p.woLocal.z, p.roughness) : 1.0;
+    float3 eSlabO = eSpecO + p.diffuse * diffScaleO * p.tSubO;
     if (p.hasFuzz) {
         p.fuzzAlpha = max(p.fuzzRoughness * p.fuzzRoughness, 0.02);
         p.fuzzLambdaO = slabCharlieLambda(p.woLocal.z, p.fuzzAlpha);
@@ -570,7 +602,7 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, 
         p.pSpec = 1.0;
     } else {
         float wSpec = slabLuminance(eSpecO);
-        float wDiff = slabLuminance(p.diffuse * p.tSubO) + (p.hasFuzz ? p.fuzzWeight * slabLuminance(p.fuzzColor) * (1.0 - p.tFuzzO) : 0.0);
+        float wDiff = slabLuminance(p.diffuse * diffScaleO * p.tSubO) + (p.hasFuzz ? p.fuzzWeight * slabLuminance(p.fuzzColor) * (1.0 - p.tFuzzO) : 0.0);
         p.pSpec = clamp(wSpec / max(wSpec + wDiff, 1e-6), 0.1, 0.9);
     }
     return p;

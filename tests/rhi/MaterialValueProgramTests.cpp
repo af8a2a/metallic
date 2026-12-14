@@ -81,16 +81,34 @@ public:
         for (uint32_t count : {1u, 16u, 64u, 256u}) {
             materials.assign(count, {});
             for (uint32_t i = 0; i < count; ++i) {
+                materials[i].name = "BudgetMat_" + std::to_string(i);
                 materials[i].valueProgram = "{\"version\":1,\"emissive\":" + std::to_string(i) + "}";
             }
             auto set = MaterialValueProgramSet::create(materials, log);
             if (count <= kMaxMaterialValuePrograms ? (!set || set->programCount() != count) : bool(set)) {
                 return RHITestResult::fail("Program budget did not enforce 64-program limit");
             }
+            if (count > kMaxMaterialValuePrograms &&
+                (log.find("Material[64]") == std::string::npos || log.find("BudgetMat_64") == std::string::npos)) {
+                return RHITestResult::fail("Over-64 Value program diagnostic did not pinpoint Material[64]: " + log);
+            }
             if (set) {
                 std::reverse(materials.begin(), materials.end());
                 auto reordered = MaterialValueProgramSet::create(materials, log);
                 if (!reordered || set->key() != reordered->key()) { return RHITestResult::fail("Order changed set key"); }
+            }
+        }
+        {
+            std::vector<scene::RenderMaterial> coverageMats(65);
+            for (uint32_t i = 0; i < 65u; ++i) {
+                coverageMats[i].name = "CovMat_" + std::to_string(i);
+                coverageMats[i].alphaMode = "MASK";
+                coverageMats[i].valueProgram = "{\"version\":1,\"coverage\":{\"op\":\"add\",\"args\":[{\"op\":\"alpha\"}," +
+                    std::to_string(double(i + 1) * 0.001) + "]}}";
+            }
+            auto covSet = MaterialValueProgramSet::create(coverageMats, log);
+            if (covSet || log.find("Material[64]") == std::string::npos || log.find("CovMat_64") == std::string::npos) {
+                return RHITestResult::fail("Over-64 Coverage program diagnostic did not pinpoint Material[64]: " + log);
             }
         }
         materials.assign(1, {});

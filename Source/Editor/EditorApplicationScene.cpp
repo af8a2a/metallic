@@ -374,6 +374,13 @@ void EditorApplication::pushSceneEditCommand(
         const auto* afterMaterial = std::get_if<MaterialEditValue>(&after);
         valuesEqual = afterMaterial != nullptr && beforeMaterial->materialIndex == afterMaterial->materialIndex &&
             scene::materialPropertiesEqual(beforeMaterial->properties, afterMaterial->properties);
+    } else if (const MaterialBatchEditValue* beforeBatch = std::get_if<MaterialBatchEditValue>(&before)) {
+        const auto* afterBatch = std::get_if<MaterialBatchEditValue>(&after);
+        valuesEqual = afterBatch != nullptr && beforeBatch->entries.size() == afterBatch->entries.size();
+        for (size_t i = 0; valuesEqual && i < beforeBatch->entries.size(); ++i) {
+            valuesEqual = beforeBatch->entries[i].materialIndex == afterBatch->entries[i].materialIndex &&
+                scene::materialPropertiesEqual(beforeBatch->entries[i].properties, afterBatch->entries[i].properties);
+        }
     } else if (const auto* beforePrimitive = std::get_if<PrimitiveTransformEditValue>(&before)) {
         const auto* afterPrimitive = std::get_if<PrimitiveTransformEditValue>(&after);
         valuesEqual = afterPrimitive && beforePrimitive->renderNodeIndex == afterPrimitive->renderNodeIndex &&
@@ -393,11 +400,21 @@ void EditorApplication::pushSceneEditCommand(
     }
     const auto* beforeMaterial = std::get_if<MaterialEditValue>(&before);
     const auto* afterMaterial = std::get_if<MaterialEditValue>(&after);
+    const auto* beforeBatch = std::get_if<MaterialBatchEditValue>(&before);
+    const auto* afterBatch = std::get_if<MaterialBatchEditValue>(&after);
     bool validTarget;
     if (beforeMaterial) {
         validTarget = afterMaterial != nullptr && beforeMaterial->materialIndex == afterMaterial->materialIndex &&
             beforeMaterial->materialIndex >= 0 &&
             static_cast<size_t>(beforeMaterial->materialIndex) < scene_.materials().size();
+    } else if (beforeBatch) {
+        validTarget = afterBatch != nullptr && !beforeBatch->entries.empty() &&
+            beforeBatch->entries.size() == afterBatch->entries.size();
+        for (size_t i = 0; validTarget && i < beforeBatch->entries.size(); ++i) {
+            const int32_t idx = beforeBatch->entries[i].materialIndex;
+            validTarget = idx == afterBatch->entries[i].materialIndex &&
+                idx >= 0 && static_cast<size_t>(idx) < scene_.materials().size();
+        }
     } else if (const auto* beforeDecal = std::get_if<DecalTransformEditValue>(&before)) {
         const auto* afterDecal = std::get_if<DecalTransformEditValue>(&after);
         validTarget = afterDecal && afterDecal->id == beforeDecal->id && findDecal(beforeDecal->id);
@@ -551,6 +568,34 @@ bool EditorApplication::applySceneEditValue(
     if (const auto* transform = std::get_if<PrimitiveTransformEditValue>(&value)) {
         if (!scene_.setRenderNodeLocalTransform(transform->renderNodeIndex, transform->localTransform)) { return false; }
         notifySceneTransformChanged(true);
+        return true;
+    }
+    if (const auto* batch = std::get_if<MaterialBatchEditValue>(&value)) {
+        if (batch->entries.empty()) { return false; }
+        for (const auto& entry : batch->entries) {
+            if (entry.materialIndex < 0 ||
+                static_cast<size_t>(entry.materialIndex) >= scene_.materials().size()) {
+                return false;
+            }
+        }
+        std::vector<MaterialEditValue> rollback;
+        rollback.reserve(batch->entries.size());
+        bool anyChanged = false;
+        bool anyAlphaModeChanged = false;
+        for (const auto& entry : batch->entries) {
+            const auto previous = scene_.materials()[entry.materialIndex];
+            if (scene::materialPropertiesEqual(previous, entry.properties)) { continue; }
+            if (!scene_.setMaterialProperties(entry.materialIndex, entry.properties)) {
+                for (auto it = rollback.rbegin(); it != rollback.rend(); ++it) {
+                    (void)scene_.setMaterialProperties(it->materialIndex, it->properties);
+                }
+                return false;
+            }
+            anyAlphaModeChanged |= previous.alphaMode != entry.properties.alphaMode;
+            anyChanged = true;
+            rollback.push_back(MaterialEditValue{entry.materialIndex, previous});
+        }
+        if (anyChanged) { notifySceneMaterialsChanged(anyAlphaModeChanged); }
         return true;
     }
     if (const auto* material = std::get_if<MaterialEditValue>(&value)) {
