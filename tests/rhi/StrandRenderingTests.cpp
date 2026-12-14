@@ -8757,14 +8757,17 @@ public:
                 }
                 require(scene::saveStrandAsset(primaryStrandsPath, curtain, log), log);
             }
+            // Place the dummy scene quad behind the camera with zero-reflectance black metal so
+            // SceneAccelerationStructurePass has a non-empty scene TLAS to merge the Groom BLAS
+            // against without reflecting dielectric specular onto background primary rays.
             const auto backdropGltf = workDir / "BlackBackdrop.gltf";
-            writeQuadGltf(backdropGltf, "BlackBackdrop.bin", -8.0f, 10.0f, 0.0f, 1.0f, {0.0, 0.0, 0.0, 1.0});
+            writeQuadGltf(backdropGltf, "BlackBackdrop.bin", 8.0f, 0.25f, 1.0f, 1.0f, {0.0, 0.0, 0.0, 1.0});
 
             scene::LightingSettings primaryLighting{};
             scene::PunctualLight primaryLight{};
             primaryLight.name = "PrimaryKey";
             primaryLight.properties.type = "point";
-            primaryLight.position = {0.45f, 0.65f, 1.55f};
+            primaryLight.position = {0.0f, 0.15f, 1.85f};
             primaryLight.properties.color = {1.0f, 1.0f, 1.0f};
             primaryLight.properties.intensity = 30.0;
             primaryLight.properties.range = 25.0;
@@ -8845,11 +8848,11 @@ public:
             uint32_t visCov = 0u, rtCov = 0u, bothCov = 0u, unionCov = 0u;
             double visLumSum = 0.0, rtLumSum = 0.0, tmAbsSum = 0.0, fullTmAbsSum = 0.0;
             for (size_t i = 0; i < size_t(kW) * kH; ++i) {
-                const float vr = visHdr[i * 4 + 0], vg = visHdr[i * 4 + 1], vb = visHdr[i * 4 + 2], va = visHdr[i * 4 + 3];
+                const float vr = visHdr[i * 4 + 0], vg = visHdr[i * 4 + 1], vb = visHdr[i * 4 + 2];
                 const float rr = rtPrimary[i * 4 + 0], rg = rtPrimary[i * 4 + 1], rb = rtPrimary[i * 4 + 2];
                 const double vLum = 0.2126 * vr + 0.7152 * vg + 0.0722 * vb;
                 const double rLum = 0.2126 * rr + 0.7152 * rg + 0.0722 * rb;
-                const bool vOn = va > 0.25f || vLum > 1e-4;
+                const bool vOn = vLum > 1e-4;
                 const bool rOn = rLum > 1e-4;
                 if (vOn) { ++visCov; visLumSum += vLum; }
                 if (rOn) { ++rtCov; rtLumSum += rLum; }
@@ -8872,16 +8875,19 @@ public:
             const double fullTmMae = fullTmAbsSum / double(size_t(kW) * kH);
 
             require(visCov > 500u && rtCov > 500u && coverageIoU > 0.75,
-                "Primary visibility vs RT silhouette overlap too low (IoU=" + std::to_string(coverageIoU) + ")");
+                "Primary visibility vs RT silhouette overlap too low (IoU=" + std::to_string(coverageIoU) +
+                ", visCov=" + std::to_string(visCov) + ", rtCov=" + std::to_string(rtCov) +
+                ", bothCov=" + std::to_string(bothCov) + ", unionCov=" + std::to_string(unionCov) + ")");
             require(overlapTmMae < 0.12 && fullTmMae < 0.05 && lumRatio > 0.65 && lumRatio < 1.55,
                 "Primary visibility vs RT composite color diverged (overlapTmMae=" + std::to_string(overlapTmMae) +
-                ", fullTmMae=" + std::to_string(fullTmMae) + ", lumRatio=" + std::to_string(lumRatio) + ")");
+                ", fullTmMae=" + std::to_string(fullTmMae) + ", lumRatio=" + std::to_string(lumRatio) +
+                ", visMeanLum=" + std::to_string(visMeanLum) + ", rtMeanLum=" + std::to_string(rtMeanLum) + ")");
 
             // ------------------------------------------------------------------
             // Part B: Reflection / secondary-hit scene (groom strictly BEHIND camera)
             // ------------------------------------------------------------------
             const auto mirrorGltf = workDir / "PlanarMirror.gltf";
-            writeQuadGltf(mirrorGltf, "PlanarMirror.bin", 0.0f, 1.5f, 1.0f, 0.02f, {0.96, 0.96, 0.96, 1.0});
+            writeQuadGltf(mirrorGltf, "PlanarMirror.bin", 0.0f, 1.5f, 1.0f, 0.01f, {0.96, 0.96, 0.96, 1.0});
 
             const auto behindStrandsPath = workDir / "BehindCameraGroom.strands.json";
             {
