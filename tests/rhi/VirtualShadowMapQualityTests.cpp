@@ -4321,7 +4321,7 @@ public:
             const auto floor = writeFixture(directory / "Floor", false);
             const auto room = writeFixture(directory / "Room", true);
 
-            const auto checkPropagateScope = [&](const RenderGraphExecutionStat& timings, const std::string& nodeName,
+            const auto checkPropagateScope = [&](const RenderGraphExecutionStats& timings, const std::string& nodeName,
                                                  const std::string& phase) -> uint32_t {
                 const auto node = std::ranges::find(timings.nodes, nodeName, &RenderGraphNodeExecutionStat::name);
                 require(node != timings.nodes.end(), phase + ": missing GPU profile node " + nodeName);
