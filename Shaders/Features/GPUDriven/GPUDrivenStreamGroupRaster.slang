@@ -8,7 +8,7 @@ import GPUDrivenStreamAsset;
 import GPUDriven;
 using Metallic.GPUDriven;
 
-void rasterStreamClusterGroup(uint3 group, uint lane, GPUDrivenStreamAssetPush push, uint groupSize)
+void rasterStreamClusterGroup(uint3 group, uint lane, GPUDrivenStreamAssetPush push, uint groupSize, uint variant = kHybridRasterVariantReference)
 {
     StructuredBuffer<uint> bins =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.hybridClusterBuffer));
@@ -36,9 +36,15 @@ void rasterStreamClusterGroup(uint3 group, uint lane, GPUDrivenStreamAssetPush p
         a.position = asint(g_StreamRasterWords[tri.x].xy); a.depth = asfloat(g_StreamRasterWords[tri.x].z);
         b.position = asint(g_StreamRasterWords[tri.y].xy); b.depth = asfloat(g_StreamRasterWords[tri.y].z);
         c.position = asint(g_StreamRasterWords[tri.z].xy); c.depth = asfloat(g_StreamRasterWords[tri.z].z);
-        hybridRasterPreparedTriangle(a, b, c,
-            packVisibilityId(g_StreamSoftware.recordIndex, triangle), doubleSided,
-            width, height, subpixelBits, pixelBuffer, false);
+        if (variant == kHybridRasterVariantReference) {
+            hybridRasterPreparedTriangle(a, b, c,
+                packVisibilityId(g_StreamSoftware.recordIndex, triangle), doubleSided,
+                width, height, subpixelBits, pixelBuffer, false);
+        } else {
+            hybridRasterPreparedTriangleVariant(a, b, c,
+                packVisibilityId(g_StreamSoftware.recordIndex, triangle), doubleSided,
+                width, height, subpixelBits, pixelBuffer, variant);
+        }
     }
 }
 
@@ -47,19 +53,40 @@ void rasterStreamClusterGroup(uint3 group, uint lane, GPUDrivenStreamAssetPush p
 [numthreads(32, 1, 1)]
 void streamClusterRasterGroup32Main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
 {
-    rasterStreamClusterGroup(group, lane, push, 32u);
+    rasterStreamClusterGroup(group, lane, push, 32u, kHybridRasterVariantReference);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void streamClusterRasterGroup32MicroMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
+{
+    rasterStreamClusterGroup(group, lane, push, 32u, kHybridRasterVariantMicro1x1);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void streamClusterRasterGroup32ScanlineMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
+{
+    rasterStreamClusterGroup(group, lane, push, 32u, kHybridRasterVariantScanline);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void streamClusterRasterGroup32AdaptiveMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
+{
+    rasterStreamClusterGroup(group, lane, push, 32u, kHybridRasterVariantAdaptive);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void streamClusterRasterGroup64Main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
 {
-    rasterStreamClusterGroup(group, lane, push, 64u);
+    rasterStreamClusterGroup(group, lane, push, 64u, kHybridRasterVariantReference);
 }
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
 void streamClusterRasterGroup128Main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uniform GPUDrivenStreamAssetPush push)
 {
-    rasterStreamClusterGroup(group, lane, push, 128u);
+    rasterStreamClusterGroup(group, lane, push, 128u, kHybridRasterVariantReference);
 }

@@ -90,7 +90,7 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
     const char* entries[] = {"hybridResetMain", "hybridArgumentsMain", "hybridRasterMain",
         "hybridResolveVertexMain", "hybridResolveFragmentMain"};
     // Classification, stable bins, and active-group count/scatter dispatches.
-    result = device.createBuffer({.size = 16 * sizeof(uint64_t), .structureStride = 8,
+    result = device.createBuffer({.size = kWorkloadBufferBytes, .structureStride = 8,
         .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource}).transform([&](auto rhiValue) { workloadBuffer_ = std::move(rhiValue); });
     if (!result) { return result; }
     result = device.createBuffer({.size = 60, .structureStride = 4,
