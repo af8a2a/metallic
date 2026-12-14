@@ -7,7 +7,9 @@
 #include "Runtime/Render/Environment/AtmosphereResources.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/Core/PathTraceShaderPolicy.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
+#include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "Runtime/Render/Profiling/NsightGraphicsCapture.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Material/MaterialAsset.h"
@@ -19,11 +21,13 @@
 #include "../../Shaders/Interop/ShadowRayCapture.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 
 namespace metallic::tests {
@@ -1221,6 +1225,838 @@ public:
     MaterialAssetBaselineTest() : MaterialBaselineTest(true) {}
 };
 METALLIC_REGISTER_RHI_TEST(MaterialAssetBaselineTest);
+
+uint64_t scaleSweepSpirvFnv1a64(std::span<const uint32_t> spirv)
+{
+    uint64_t hash = 14695981039346656037ull;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(spirv.data());
+    const size_t size = spirv.size() * sizeof(uint32_t);
+    for (size_t i = 0; i < size; ++i) {
+        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    }
+    return hash;
+}
+
+double scaleSweepMedian(std::vector<double> values)
+{
+    if (values.empty()) { return 0.0; }
+    std::sort(values.begin(), values.end());
+    const size_t mid = values.size() / 2;
+    return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+}
+
+std::string makeScaleSweepValueProgram(uint32_t programIndex)
+{
+    using Json = nlohmann::json;
+    const double fx = 3.0 + 0.37 * double(programIndex);
+    const double fy = 5.0 + 0.53 * double(programIndex);
+    const double fz = 7.0 + 0.29 * double(programIndex);
+    const double phase = 0.13 * double(programIndex + 1);
+    const double uFreq = 2.0 + 0.25 * double((programIndex % 17u) + 1u);
+    const double vFreq = 3.0 + 0.31 * double((programIndex / 17u) + 1u);
+    const double roughScale = 0.05 + 0.002 * double(programIndex);
+    const double metalBias = -0.15 + 0.0012 * double(programIndex);
+    const Json posWave = {{"op", "sin"}, {"args", Json::array({
+        {{"op", "add"}, {"args", Json::array({
+            {{"op", "dot"}, {"args", Json::array({{{"op", "position"}}, Json::array({fx, fy, fz, 0.0})})}},
+            phase,
+        })}},
+    })}};
+    const Json uvDot = {{"op", "dot"}, {"args", Json::array({{{"op", "uv"}}, Json::array({uFreq, vFreq, 0.0, 0.0})})}};
+    Json pattern;
+    switch (programIndex & 3u) {
+    case 0:
+        pattern = {{"op", "saturate"}, {"args", Json::array({
+            {{"op", "mul"}, {"args", Json::array({posWave, {{"op", "cos"}, {"args", Json::array({uvDot})}}})}},
+        })}};
+        break;
+    case 1:
+        pattern = {{"op", "saturate"}, {"args", Json::array({
+            {{"op", "add"}, {"args", Json::array({
+                {{"op", "mul"}, {"args", Json::array({0.5, posWave})}},
+                {{"op", "mul"}, {"args", Json::array({0.5, {{"op", "fract"}, {"args", Json::array({uvDot})}}})}},
+            })}},
+        })}};
+        break;
+    case 2:
+        pattern = {{"op", "saturate"}, {"args", Json::array({
+            {{"op", "mul"}, {"args", Json::array({
+                {{"op", "noise2D"}, {"args", Json::array({{{"op", "uv"}}, Json::array({uFreq, vFreq, 0.0, 0.0})})}},
+                {{"op", "add"}, {"args", Json::array({0.5, {{"op", "mul"}, {"args", Json::array({0.5, posWave})}}})}},
+            })}},
+        })}};
+        break;
+    default:
+        pattern = {{"op", "smoothstep"}, {"args", Json::array({
+            0.15,
+            0.85,
+            {{"op", "abs"}, {"args", Json::array({
+                {{"op", "sub"}, {"args", Json::array({posWave, {{"op", "sin"}, {"args", Json::array({uvDot})}}})}},
+            })}},
+        })}};
+        break;
+    }
+    const Json program = {
+        {"version", 1},
+        {"baseColor", {{"op", "mix"}, {"args", Json::array({
+            {{"op", "parameter"}, {"index", 0}},
+            {{"op", "parameter"}, {"index", 1}},
+            pattern,
+        })}}},
+        {"roughness", {{"op", "clamp"}, {"args", Json::array({
+            {{"op", "add"}, {"args", Json::array({
+                {{"op", "parameter"}, {"index", 2}},
+                {{"op", "mul"}, {"args", Json::array({roughScale, {{"op", "fract"}, {"args", Json::array({uvDot})}}})}},
+            })}},
+            0.08,
+            0.92,
+        })}}},
+        {"metallic", {{"op", "saturate"}, {"args", Json::array({
+            {{"op", "add"}, {"args", Json::array({
+                {{"op", "parameter"}, {"index", 3}},
+                metalBias,
+            })}},
+        })}}},
+    };
+    return program.dump();
+}
+
+std::vector<scene::RenderMaterial> makeScaleSweepMaterials(uint32_t programCount, uint32_t instanceCount)
+{
+    const uint32_t materialCount = std::max(programCount, instanceCount);
+    std::vector<scene::RenderMaterial> materials(materialCount);
+    for (uint32_t m = 0; m < materialCount; ++m) {
+        auto& mat = materials[m];
+        mat.name = "ScaleMat_" + std::to_string(m);
+        mat.alphaMode = "OPAQUE";
+        mat.unlit = false;
+        mat.transmissionFactor = 0.0f;
+        mat.diffuseTransmissionFactor = 0.0f;
+        mat.metallicFactor = 0.25f;
+        mat.roughnessFactor = 0.40f;
+        mat.valueProgram = makeScaleSweepValueProgram(m % programCount);
+        const float r0 = 0.10f + 0.70f * float((m * 29u + 7u) % 100u) / 100.0f;
+        const float g0 = 0.10f + 0.70f * float((m * 43u + 19u) % 100u) / 100.0f;
+        const float b0 = 0.10f + 0.70f * float((m * 61u + 31u) % 100u) / 100.0f;
+        const float r1 = 0.15f + 0.75f * float((m * 71u + 11u) % 100u) / 100.0f;
+        const float g1 = 0.15f + 0.75f * float((m * 37u + 23u) % 100u) / 100.0f;
+        const float b1 = 0.15f + 0.75f * float((m * 53u + 41u) % 100u) / 100.0f;
+        const float rough = 0.14f + 0.68f * float((m * 37u) % 100u) / 100.0f;
+        const float metal = 0.10f + 0.75f * float((m * 53u) % 100u) / 100.0f;
+        mat.valueParameters = {};
+        mat.valueParameters[0] = r0; mat.valueParameters[1] = g0; mat.valueParameters[2] = b0; mat.valueParameters[3] = 1.0f;
+        mat.valueParameters[4] = r1; mat.valueParameters[5] = g1; mat.valueParameters[6] = b1; mat.valueParameters[7] = 1.0f;
+        mat.valueParameters[8] = rough; mat.valueParameters[9] = rough; mat.valueParameters[10] = rough; mat.valueParameters[11] = 0.0f;
+        mat.valueParameters[12] = metal; mat.valueParameters[13] = metal; mat.valueParameters[14] = metal; mat.valueParameters[15] = 0.0f;
+    }
+    return materials;
+}
+
+void writeScaleSweepGltf(const std::filesystem::path& gltfPath, uint32_t materialCount, uint32_t instanceCount)
+{
+    using Json = nlohmann::json;
+    std::filesystem::create_directories(gltfPath.parent_path());
+    const auto binFilename = gltfPath.stem().string() + ".bin";
+    const auto binPath = gltfPath.parent_path() / binFilename;
+    const std::array<float, 12> positions = {
+        -0.5f, -0.5f, 0.0f,
+         0.5f, -0.5f, 0.0f,
+         0.5f,  0.5f, 0.0f,
+        -0.5f,  0.5f, 0.0f,
+    };
+    const std::array<float, 12> normals = {
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+    };
+    const std::array<float, 8> uvs = {
+        0.0f, 0.0f,
+        1.0f, 0.0f,
+        1.0f, 1.0f,
+        0.0f, 1.0f,
+    };
+    const std::array<uint32_t, 6> indices = {0u, 1u, 2u, 0u, 2u, 3u};
+    {
+        std::ofstream bin(binPath, std::ios::binary | std::ios::trunc);
+        bin.write(reinterpret_cast<const char*>(positions.data()), sizeof(positions));
+        bin.write(reinterpret_cast<const char*>(normals.data()), sizeof(normals));
+        bin.write(reinterpret_cast<const char*>(uvs.data()), sizeof(uvs));
+        bin.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+        if (!bin) { throw std::runtime_error("Cannot write scale-sweep glTF binary: " + binPath.string()); }
+    }
+    Json materials = Json::array();
+    for (uint32_t m = 0; m < materialCount; ++m) {
+        const float r = 0.2f + 0.6f * float((m * 29u) % 100u) / 100.0f;
+        const float g = 0.2f + 0.6f * float((m * 43u) % 100u) / 100.0f;
+        const float b = 0.2f + 0.6f * float((m * 61u) % 100u) / 100.0f;
+        materials.push_back({
+            {"name", "ScaleMat_" + std::to_string(m)},
+            {"pbrMetallicRoughness", {
+                {"baseColorFactor", {r, g, b, 1.0f}},
+                {"metallicFactor", 0.25f},
+                {"roughnessFactor", 0.40f},
+            }},
+        });
+    }
+    const uint32_t cols = std::max(1u, static_cast<uint32_t>(std::ceil(std::sqrt(double(instanceCount)))));
+    const uint32_t rows = (instanceCount + cols - 1u) / cols;
+    constexpr double kSpan = 2.2;
+    const double cellW = kSpan / double(cols);
+    const double cellH = kSpan / double(rows);
+    const double sx = cellW * 0.92;
+    const double sy = cellH * 0.92;
+    Json meshes = Json::array();
+    Json nodes = Json::array();
+    Json sceneNodes = Json::array();
+    for (uint32_t i = 0; i < instanceCount; ++i) {
+        const uint32_t r = i / cols;
+        const uint32_t c = i % cols;
+        const double cx = -0.5 * kSpan + (double(c) + 0.5) * cellW;
+        const double cy = 0.5 * kSpan - (double(r) + 0.5) * cellH;
+        meshes.push_back({
+            {"name", "QuadMesh_" + std::to_string(i)},
+            {"primitives", Json::array({{
+                {"attributes", {{"POSITION", 0}, {"NORMAL", 1}, {"TEXCOORD_0", 2}}},
+                {"indices", 3},
+                {"material", i},
+            }})},
+        });
+        nodes.push_back({
+            {"name", "ScaleInstance_" + std::to_string(i)},
+            {"mesh", i},
+            {"translation", {cx, cy, 0.0}},
+            {"scale", {sx, sy, 1.0}},
+        });
+        sceneNodes.push_back(i);
+    }
+    const uint32_t cameraNodeIndex = instanceCount;
+    nodes.push_back({
+        {"name", "ScaleSweepCamera"},
+        {"camera", 0},
+        {"translation", {0.0, 0.0, 3.0}},
+    });
+    sceneNodes.push_back(cameraNodeIndex);
+    const Json gltf = {
+        {"asset", {{"version", "2.0"}, {"generator", "Metallic Material Program Scale Sweep"}}},
+        {"buffers", Json::array({{{"uri", binFilename}, {"byteLength", 152}}})},
+        {"bufferViews", Json::array({
+            {{"buffer", 0}, {"byteOffset", 0}, {"byteLength", 48}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", 48}, {"byteLength", 48}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", 96}, {"byteLength", 32}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", 128}, {"byteLength", 24}, {"target", 34963}},
+        })},
+        {"accessors", Json::array({
+            {{"bufferView", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"},
+                {"min", {-0.5, -0.5, 0.0}}, {"max", {0.5, 0.5, 0.0}}},
+            {{"bufferView", 1}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+            {{"bufferView", 2}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+            {{"bufferView", 3}, {"componentType", 5125}, {"count", 6}, {"type", "SCALAR"}},
+        })},
+        {"materials", std::move(materials)},
+        {"meshes", std::move(meshes)},
+        {"cameras", Json::array({{
+            {"name", "ScaleSweepCamera"},
+            {"type", "perspective"},
+            {"perspective", {{"yfov", 0.7853981633974483}, {"znear", 0.05}, {"zfar", 50.0}}},
+        }})},
+        {"nodes", std::move(nodes)},
+        {"scenes", Json::array({{{"nodes", std::move(sceneNodes)}}})},
+        {"scene", 0},
+    };
+    std::ofstream out(gltfPath, std::ios::trunc);
+    out << gltf.dump(2) << '\n';
+    if (!out) { throw std::runtime_error("Cannot write scale-sweep glTF: " + gltfPath.string()); }
+}
+
+nlohmann::json makeScaleSweepDeferredGraphJson(const std::filesystem::path& scenePath, uint32_t samples, bool materialBinning)
+{
+    const nlohmann::json camera = {
+        {"eye", {0.0, 0.0, 3.0}},
+        {"center", {0.0, 0.0, 0.0}},
+        {"up", {0.0, 1.0, 0.0}},
+        {"fovDegrees", 45.0},
+        {"projection", "perspective"},
+        {"znear", 0.05},
+        {"zfar", 50.0},
+    };
+    const std::string pathStr = scenePath.generic_string();
+    return {
+        {"version", 1},
+        {"name", "MaterialProgramScaleSweep/Deferred"},
+        {"nodes", nlohmann::json::array({
+            {
+                {"id", 2}, {"name", "VBuffer"}, {"type", "VisibilityBufferPass"},
+                {"position", {{"x", 80.0}, {"y", 440.0}}},
+                {"properties", {
+                    {"path", pathStr}, {"camera", camera},
+                    {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                }},
+            },
+            {
+                {"id", 3}, {"name", "Deferred"}, {"type", "VisibilityBufferDeferredPass"},
+                {"position", {{"x", 440.0}, {"y", 440.0}}},
+                {"properties", {
+                    {"path", pathStr}, {"bsdf", "openpbr"}, {"outputLinear", true},
+                    {"samples", samples}, {"materialBinning", materialBinning},
+                    {"halfPrecision", true}, {"exportUpscalerGuides", false},
+                    {"stochasticTextureFiltering", false},
+                    {"debugDisableShadows", false}, {"debugDisableTransmission", false},
+                    {"debugView", "final"},
+                }},
+            },
+        })},
+        {"edges", nlohmann::json::array({
+            {{"id", 1}, {"src", "VBuffer.visibility"}, {"dst", "Deferred.visibility"}},
+            {{"id", 2}, {"src", "VBuffer.depth"}, {"dst", "Deferred.depth"}},
+            {{"id", 3}, {"src", "VBuffer.rasterInfo"}, {"dst", "Deferred.rasterInfo"}},
+            {{"id", 4}, {"src", "VBuffer.domain"}, {"dst", "Deferred.domain"}},
+        })},
+        {"outputs", nlohmann::json::array({"Deferred.color"})},
+    };
+}
+
+nlohmann::json makeScaleSweepPathTraceGraphJson(const std::filesystem::path& scenePath, uint32_t samples, uint32_t maxDepth)
+{
+    const nlohmann::json camera = {
+        {"eye", {0.0, 0.0, 3.0}},
+        {"center", {0.0, 0.0, 0.0}},
+        {"up", {0.0, 1.0, 0.0}},
+        {"fovDegrees", 45.0},
+        {"projection", "perspective"},
+        {"znear", 0.05},
+        {"zfar", 50.0},
+    };
+    const std::string pathStr = scenePath.generic_string();
+    return {
+        {"version", 1},
+        {"name", "MaterialProgramScaleSweep/PT"},
+        {"nodes", nlohmann::json::array({
+            {
+                {"id", 1}, {"name", "Reference"}, {"type", "ScenePathTracePass"},
+                {"position", {{"x", 80.0}, {"y", 80.0}}},
+                {"properties", {
+                    {"path", pathStr}, {"camera", camera},
+                    {"samples", samples}, {"bsdf", "openpbr"}, {"cacheMode", "off"},
+                    {"maxDepth", maxDepth}, {"accumulate", true}, {"outputLinear", true},
+                }},
+            },
+        })},
+        {"edges", nlohmann::json::array()},
+        {"outputs", nlohmann::json::array({"Reference.color"})},
+    };
+}
+
+class MaterialProgramScaleBudgetTest final : public RHITest
+{
+public:
+    MaterialProgramScaleBudgetTest()
+    {
+        name = "material_program_scale_budget";
+        type = RHITestType::Resource;
+    }
+
+    RHITestResult run(RHITestContext&) override
+    {
+        std::string diag;
+        for (uint32_t programCount : {1u, 16u, 64u, 256u}) {
+            for (uint32_t instanceCount : {1u, 100u, 1000u}) {
+                const auto materials = makeScaleSweepMaterials(programCount, instanceCount);
+                const auto set = render::MaterialValueProgramSet::create(materials, diag);
+                if (programCount <= render::kMaxMaterialValuePrograms) {
+                    if (!set) {
+                        return RHITestResult::fail("Scale sweep program set unexpectedly failed for P=" +
+                            std::to_string(programCount) + " I=" + std::to_string(instanceCount) + ": " + diag);
+                    }
+                    if (set->programCount() != programCount || set->openPBRValueProgramCount() != programCount ||
+                        set->instances().size() != std::max(programCount, instanceCount)) {
+                        return RHITestResult::fail("Scale sweep counts mismatch for P=" + std::to_string(programCount) +
+                            " I=" + std::to_string(instanceCount) + ": got programs=" + std::to_string(set->programCount()));
+                    }
+                } else {
+                    if (set || diag.find("64") == std::string::npos) {
+                        return RHITestResult::fail("Over-budget P=" + std::to_string(programCount) +
+                            " I=" + std::to_string(instanceCount) + " was not rejected with 64-program budget diagnostic");
+                    }
+                }
+            }
+        }
+        return RHITestResult::pass("1/16/64 distinct Value programs x 1/100/1000 instances verified; 256 rejected at 64-program budget");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(MaterialProgramScaleBudgetTest);
+
+class MaterialProgramScaleBenchmarkTest final : public RHITest
+{
+public:
+    MaterialProgramScaleBenchmarkTest()
+    {
+        name = "material_program_scale_benchmark";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using Json = nlohmann::json;
+        using Clock = std::chrono::steady_clock;
+
+        const auto elapsedMs = [](Clock::time_point start) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        };
+
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+        std::vector<uint32_t> programCounts = {1u, 16u, 64u, 256u};
+        std::vector<uint32_t> instanceCounts = {1u, 100u, 1000u};
+        uint32_t width = 512u, height = 512u;
+        uint32_t warmupFrames = 16u, timingFrames = 32u;
+        uint32_t deferredSamples = 64u;
+        uint32_t ptSamples = 4u, ptMaxDepth = 12u;
+        bool materialBinning = true;
+        bool measureColdSlangCompile = true;
+        bool measurePathTrace = true;
+
+        if (const char* configPath = std::getenv("METALLIC_MATERIAL_SCALE_SWEEP_CONFIG"); configPath && *configPath) {
+            std::ifstream configFile(configPath);
+            if (!configFile) {
+                return RHITestResult::fail(std::string("Cannot open scale sweep config: ") + configPath);
+            }
+            const auto cfg = Json::parse(configFile);
+            if (cfg.contains("programCounts")) { programCounts = cfg.at("programCounts").get<std::vector<uint32_t>>(); }
+            if (cfg.contains("instanceCounts")) { instanceCounts = cfg.at("instanceCounts").get<std::vector<uint32_t>>(); }
+            width = cfg.value("width", width);
+            height = cfg.value("height", height);
+            warmupFrames = cfg.value("warmupFrames", warmupFrames);
+            timingFrames = cfg.value("timingFrames", timingFrames);
+            deferredSamples = cfg.value("deferredSamples", deferredSamples);
+            ptSamples = cfg.value("ptSamples", ptSamples);
+            ptMaxDepth = cfg.value("ptMaxDepth", ptMaxDepth);
+            materialBinning = cfg.value("materialBinning", materialBinning);
+            measureColdSlangCompile = cfg.value("measureColdSlangCompile", measureColdSlangCompile);
+            measurePathTrace = cfg.value("measurePathTrace", measurePathTrace);
+        }
+        if (programCounts.empty() || instanceCounts.empty() || !width || !height || !timingFrames) {
+            return RHITestResult::fail("Scale sweep requires non-empty program/instance counts, extent, and timingFrames");
+        }
+
+        const auto captureRoot = context.outputDirectory;
+        std::error_code dirErr;
+        std::filesystem::create_directories(captureRoot / "scenes", dirErr);
+        if (dirErr) {
+            return RHITestResult::fail("Cannot create scale sweep directory: " + dirErr.message());
+        }
+        const auto envPath = root / "Asset/LookDev/OpenPBRDefault/san_giuseppe_bridge_split.hdr";
+        if (!std::filesystem::exists(envPath)) {
+            return RHITestResult::fail("Missing lookdev environment map: " + envPath.string());
+        }
+
+        const char* statsEnv = std::getenv("METALLIC_VK_PIPELINE_STATISTICS");
+        const char* execDirEnv = std::getenv("METALLIC_VK_PIPELINE_EXECUTABLE_DIRECTORY");
+        const bool pipelineStatsRequested = (statsEnv && std::strcmp(statsEnv, "1") == 0) || (execDirEnv && *execDirEnv);
+
+        Json report = {
+            {"protocol", "metallic-material-program-scale-v1"},
+            {"status", "running"},
+            {"validation", context.enableValidation},
+            {"pipelineStatisticsRequested", pipelineStatsRequested},
+            {"budgetLimit", kMaxMaterialValuePrograms},
+            {"config", {
+                {"programCounts", programCounts},
+                {"instanceCounts", instanceCounts},
+                {"width", width},
+                {"height", height},
+                {"warmupFrames", warmupFrames},
+                {"timingFrames", timingFrames},
+                {"deferredSamples", deferredSamples},
+                {"materialBinning", materialBinning},
+                {"measureColdSlangCompile", measureColdSlangCompile},
+                {"measurePathTrace", measurePathTrace},
+                {"ptSamples", ptSamples},
+                {"ptMaxDepth", ptMaxDepth},
+            }},
+            {"executionContext", materialCaptureContext(name)},
+            {"compilerByProgramCount", Json::object()},
+            {"cells", Json::array()},
+        };
+
+        const auto persist = [&]() {
+            std::ofstream out(captureRoot / "MaterialProgramScaleSweep.json", std::ios::trunc);
+            out << report.dump(2) << '\n';
+        };
+        const auto fail = [&](const std::string& message) {
+            report["status"] = "failed";
+            report["error"] = message;
+            persist();
+            return RHITestResult::fail(message);
+        };
+
+        std::map<uint32_t, Json> compilerCacheByP;
+
+        try {
+            const auto compileProductionVariant = [&](SceneShaderProgram program, const std::filesystem::path& valueDir,
+                std::span<const SlangMacroDefine> extraDefines, bool isPathTrace) -> Json {
+                SceneShaderOptions options{};
+                options.customMaterials = true;
+                options.hasRTXCR = METALLIC_HAS_RTXCR != 0;
+                options.deferredFloat16 = true;
+                options.materialInclude = valueDir.string();
+                options.rtxcrInclude = METALLIC_RTXCR_SHADER_INCLUDE_DIR;
+                ShaderRequest request = makeSceneShaderRequest(program, options, extraDefines);
+                applyPathTraceShaderPolicy(request, PathTraceShaderPolicy{});
+                if (isPathTrace) {
+                    request.defines.emplace_back("METALLIC_SCENE_HAS_FIBER", "0");
+                    request.defines.emplace_back("METALLIC_SCENE_NO_ALPHA_COVERAGE", "1");
+                    request.defines.emplace_back("METALLIC_SCENE_STRICT_OPAQUE_SHADOWS", "1");
+                    request.defines.emplace_back("METALLIC_PT_OPAQUE_ONLY", "1");
+                }
+                request.defines.emplace_back("METALLIC_PHYSICAL_ATMOSPHERE", "0");
+                const ShaderRequestView view(request);
+                SlangShaderCacheOptions cacheOptions{};
+                cacheOptions.enableDiskCache = !measureColdSlangCompile;
+                cacheOptions.logCacheHitsAtInfo = false;
+                std::string diag;
+                const auto start = Clock::now();
+                auto compiled = compileSlangShaderToSpirv(view.desc(), cacheOptions, diag);
+                const double wallMs = elapsedMs(start);
+                if (!compiled) {
+                    throw std::runtime_error("Cold Slang compile failed for " + request.module + "." + request.entry + ": " + diag);
+                }
+                const uint64_t spirvBytes = uint64_t(compiled->spirv.size()) * sizeof(uint32_t);
+                const uint64_t fnv1a64 = scaleSweepSpirvFnv1a64(compiled->spirv);
+                return {
+                    {"module", request.module},
+                    {"entry", request.entry},
+                    {"compileWallMs", wallMs},
+                    {"compilerTotalMs", double(compiled->metrics.totalTimeNanoseconds) / 1e6},
+                    {"codeGenerationMs", double(compiled->metrics.codeGenerationTimeNanoseconds) / 1e6},
+                    {"linkMs", double(compiled->metrics.linkTimeNanoseconds) / 1e6},
+                    {"spirvBytes", spirvBytes},
+                    {"inputSpirvFnv1a64", fnv1a64},
+                    {"cacheHit", compiled->metrics.cacheHit},
+                    {"compilerExecuted", compiled->metrics.compilerExecuted},
+                };
+            };
+
+            const auto runPassTiming = [&](scene::SceneDocument& document, const nlohmann::json& graphJson,
+                const std::filesystem::path& graphPath, const std::string& outputTarget,
+                const std::string& passNodeName, const std::vector<std::string>& sectionNames) -> Json {
+                {
+                    std::ofstream gOut(graphPath, std::ios::trunc);
+                    gOut << graphJson.dump(2) << '\n';
+                    if (!gOut) { throw std::runtime_error("Cannot write scale sweep graph: " + graphPath.string()); }
+                }
+                RenderGraph graph;
+                std::string log;
+                if (!loadRenderGraphFromFile(graphPath, graph, log)) {
+                    throw std::runtime_error("Failed to load scale sweep graph: " + log);
+                }
+                RenderGraphPreviewRenderer preview;
+                if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                    {.initialDecodeTimeoutMilliseconds = kMaterialInitialDecodeTimeoutMilliseconds}, log)) {
+                    throw std::runtime_error("Environment subsystem config failed: " + log);
+                }
+                preview.bindRuntimeScene(&document);
+                preview.setEnvironment({.enabled = true, .path = envPath.string(),
+                    .intensity = 1.0f, .rotationDegrees = 0.0f, .visible = true});
+                scene::LightingSettings lighting;
+                lighting.autoExposure.enabled = false;
+                lighting.exposureEV100 = 0.0f;
+                if (!preview.setLighting(lighting)) {
+                    throw std::runtime_error("Cannot configure scale sweep lighting");
+                }
+                if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+                    throw std::runtime_error("Failed to initialize preview device for scale sweep");
+                }
+
+                const uint32_t totalFrames = warmupFrames + timingFrames + 1u;
+                std::vector<double> graphSamples;
+                std::vector<double> passSamples;
+                std::map<std::string, std::vector<double>> sectionSamples;
+                Json timedFrames = Json::array();
+                double firstFrameWallMs = 0.0;
+
+                for (uint32_t frame = 0; frame < totalFrames; ++frame) {
+                    const bool capture = (frame + 1u == totalFrames);
+                    preview.setRawReadbackEnabled(capture);
+                    const auto frameStart = Clock::now();
+                    const auto rendered = preview.render(graph, width, height, outputTarget, capture);
+                    const double frameWallMs = elapsedMs(frameStart);
+                    if (frame == 0) { firstFrameWallMs = frameWallMs; }
+                    if (!rendered) {
+                        throw std::runtime_error("Scale sweep render failed on " + outputTarget + " frame " +
+                            std::to_string(frame) + " (" + resultToString(rendered) + "): " + preview.lastLog());
+                    }
+                    if (artifactFailureLog(preview.lastLog())) {
+                        throw std::runtime_error("Scale sweep hit material fallback on " + outputTarget + ": " + preview.lastLog());
+                    }
+                    std::vector<RenderGraphExecutionStats> completed;
+                    if (!preview.collectCompletedGpuExecutionStats().transform([&](auto value) { completed = std::move(value); })) {
+                        throw std::runtime_error("Scale sweep GPU timestamp readback failed");
+                    }
+                    if (frame < warmupFrames || frame >= warmupFrames + timingFrames) { continue; }
+                    if (completed.size() != 1 || !completed[0].gpuTimingAvailable || completed[0].profilingOverflow) {
+                        throw std::runtime_error("Scale sweep missing or overflowed GPU timestamp frame");
+                    }
+                    const auto& stats = completed[0];
+                    const RenderGraphNodeExecutionStat* passNode = nullptr;
+                    for (const auto& node : stats.nodes) {
+                        if (node.name == passNodeName) { passNode = &node; break; }
+                    }
+                    if (!passNode || !passNode->gpuTimingAvailable || !(passNode->gpuMilliseconds > 0.0)) {
+                        throw std::runtime_error("Scale sweep missing material pass timing node: " + passNodeName);
+                    }
+                    graphSamples.push_back(stats.gpuMilliseconds);
+                    passSamples.push_back(passNode->gpuMilliseconds);
+                    Json row = {
+                        {"frame", frame},
+                        {"executionId", stats.executionId},
+                        {"graphMs", stats.gpuMilliseconds},
+                        {"materialPassMs", passNode->gpuMilliseconds},
+                        {"sections", Json::object()},
+                    };
+                    for (const auto& targetSection : sectionNames) {
+                        for (const auto& section : passNode->sections) {
+                            if (section.name == targetSection && section.gpuTimingAvailable) {
+                                row["sections"][targetSection] = section.gpuMilliseconds;
+                                sectionSamples[targetSection].push_back(section.gpuMilliseconds);
+                                break;
+                            }
+                        }
+                    }
+                    timedFrames.push_back(std::move(row));
+                }
+
+                // Validate final linear HDR readback is finite and non-black.
+                const auto fmt = preview.readbackFormat();
+                const bool isHalf = fmt == Format::RGBA16Sfloat;
+                if (!isHalf && fmt != Format::RGBA32Sfloat) {
+                    throw std::runtime_error("Scale sweep expected linear HDR readback");
+                }
+                const auto& bytes = preview.readbackBytes();
+                const size_t expectedBytes = size_t(width) * height * (isHalf ? 8u : 16u);
+                if (bytes.size() != expectedBytes) {
+                    throw std::runtime_error("Scale sweep HDR readback byte count mismatch");
+                }
+                uint64_t nonfinite = 0;
+                double maxRgb = 0.0;
+                const size_t stride = isHalf ? 2u : 4u;
+                for (size_t i = 0; i < bytes.size(); i += stride) {
+                    const size_t comp = (i / stride) % 4u;
+                    if (isHalf) {
+                        uint16_t bits = 0;
+                        std::memcpy(&bits, bytes.data() + i, 2);
+                        if ((bits & 0x7c00u) == 0x7c00u) {
+                            ++nonfinite;
+                        } else if (comp < 3u && (bits & 0x7fffu) != 0u) {
+                            maxRgb = std::max(maxRgb, 1.0);
+                        }
+                    } else {
+                        float val = 0.0f;
+                        std::memcpy(&val, bytes.data() + i, 4);
+                        if (!std::isfinite(val)) {
+                            ++nonfinite;
+                        } else if (comp < 3u) {
+                            maxRgb = std::max(maxRgb, double(val));
+                        }
+                    }
+                }
+                if (nonfinite != 0 || maxRgb <= 0.0) {
+                    throw std::runtime_error("Scale sweep produced invalid or black HDR image on " + outputTarget);
+                }
+
+                Json sectionMedians = Json::object();
+                for (const auto& [secName, vals] : sectionSamples) {
+                    sectionMedians[secName] = scaleSweepMedian(vals);
+                }
+                return {
+                    {"firstFrameWallMs", firstFrameWallMs},
+                    {"graphMedianMs", scaleSweepMedian(graphSamples)},
+                    {"materialPassMedianMs", scaleSweepMedian(passSamples)},
+                    {"sectionMediansMs", std::move(sectionMedians)},
+                    {"validHDR", true},
+                    {"nonfiniteComponents", nonfinite},
+                    {"frames", std::move(timedFrames)},
+                };
+            };
+
+            for (uint32_t programCount : programCounts) {
+                for (uint32_t instanceCount : instanceCounts) {
+                    const std::string cellId = "P" + std::to_string(programCount) + "_I" + std::to_string(instanceCount);
+                    const uint32_t materialCount = std::max(programCount, instanceCount);
+                    const auto materials = makeScaleSweepMaterials(programCount, instanceCount);
+
+                    std::string frontendDiag;
+                    const auto frontendStart = Clock::now();
+                    const auto programSet = MaterialValueProgramSet::create(materials, frontendDiag);
+                    const double frontendMs = elapsedMs(frontendStart);
+
+                    const auto gltfPath = captureRoot / "scenes" / (cellId + ".gltf");
+                    writeScaleSweepGltf(gltfPath, materialCount, instanceCount);
+                    scene::SceneDocument document;
+                    if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+                        return fail(cellId + ": scale sweep scene load failed: " + document.documentWarning());
+                    }
+                    if (document.materials().size() != materialCount) {
+                        return fail(cellId + ": expected " + std::to_string(materialCount) +
+                            " materials, loaded " + std::to_string(document.materials().size()));
+                    }
+                    for (uint32_t m = 0; m < materialCount; ++m) {
+                        auto mat = document.materials()[m];
+                        mat.alphaMode = materials[m].alphaMode;
+                        mat.unlit = materials[m].unlit;
+                        mat.transmissionFactor = materials[m].transmissionFactor;
+                        mat.diffuseTransmissionFactor = materials[m].diffuseTransmissionFactor;
+                        mat.valueProgram = materials[m].valueProgram;
+                        mat.valueParameters = materials[m].valueParameters;
+                        if (!document.setMaterialProperties(static_cast<int32_t>(m), mat)) {
+                            return fail(cellId + ": failed to apply material override " + std::to_string(m));
+                        }
+                    }
+
+                    if (programCount > kMaxMaterialValuePrograms) {
+                        if (programSet) {
+                            return fail(cellId + ": over-budget program count unexpectedly succeeded");
+                        }
+                        if (frontendDiag.find("64") == std::string::npos) {
+                            return fail(cellId + ": over-budget rejection diagnostic did not report 64-program budget: " + frontendDiag);
+                        }
+                        // Also verify full renderer path rejects cleanly without fallback.
+                        const auto graphPath = captureRoot / "scenes" / (cellId + "-Deferred.json");
+                        {
+                            std::ofstream gOut(graphPath, std::ios::trunc);
+                            gOut << makeScaleSweepDeferredGraphJson(gltfPath, deferredSamples, materialBinning).dump(2) << '\n';
+                        }
+                        RenderGraph graph;
+                        std::string graphLog;
+                        if (!loadRenderGraphFromFile(graphPath, graph, graphLog)) {
+                            return fail(cellId + ": failed to load rejection check graph: " + graphLog);
+                        }
+                        RenderGraphPreviewRenderer preview;
+                        if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                            {.initialDecodeTimeoutMilliseconds = kMaterialInitialDecodeTimeoutMilliseconds}, graphLog)) {
+                            return fail(cellId + ": env config failed: " + graphLog);
+                        }
+                        preview.bindRuntimeScene(&document);
+                        preview.setEnvironment({.enabled = true, .path = envPath.string(),
+                            .intensity = 1.0f, .rotationDegrees = 0.0f, .visible = true});
+                        scene::LightingSettings lighting;
+                        lighting.autoExposure.enabled = false;
+                        lighting.exposureEV100 = 0.0f;
+                        (void)preview.setLighting(lighting);
+                        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+                            return fail(cellId + ": failed to initialize device for over-budget rejection check");
+                        }
+                        const auto rendered = preview.render(graph, width, height, "Deferred.color", false);
+                        if (rendered) {
+                            return fail(cellId + ": renderer unexpectedly accepted " + std::to_string(programCount) + " programs");
+                        }
+                        report["cells"].push_back({
+                            {"id", cellId},
+                            {"requestedPrograms", programCount},
+                            {"requestedInstances", instanceCount},
+                            {"compiledPrograms", 0},
+                            {"materialInstanceCount", materialCount},
+                            {"renderedMeshInstanceCount", instanceCount},
+                            {"activeScreenPrograms", 0},
+                            {"budgetLimit", kMaxMaterialValuePrograms},
+                            {"status", "rejected_over_budget"},
+                            {"diagnostic", frontendDiag},
+                            {"renderRejected", true},
+                            {"renderResult", resultToString(rendered)},
+                            {"renderLog", preview.lastLog()},
+                            {"frontendBuildMs", frontendMs},
+                            {"compiler", nullptr},
+                            {"deferred", nullptr},
+                            {"pathTrace", nullptr},
+                        });
+                        persist();
+                        continue;
+                    }
+
+                    if (!programSet || programSet->programCount() != programCount ||
+                        programSet->instances().size() != materialCount) {
+                        return fail(cellId + ": MaterialValueProgramSet::create failed or count mismatch: " + frontendDiag);
+                    }
+
+                    std::filesystem::path valueDir;
+                    std::string writeDiag;
+                    if (!programSet->writeInclude(root / ".cache/materials", valueDir, writeDiag)) {
+                        return fail(cellId + ": writeInclude failed: " + writeDiag);
+                    }
+
+                    if (!compilerCacheByP.contains(programCount)) {
+                        const SlangMacroDefine class3[] = {{"MATERIAL_CLASS", "3"}};
+                        const SlangMacroDefine class4[] = {{"MATERIAL_CLASS", "4"}};
+                        Json compilerInfo = {
+                            {"programSetKey", programSet->key()},
+                            {"openPBRValueKey", programSet->openPBRValueKey()},
+                            {"generatedSlangBytes", programSet->source().size()},
+                            {"deferredClass3", compileProductionVariant(
+                                materialBinning ? SceneShaderProgram::DeferredBinned : SceneShaderProgram::Deferred,
+                                valueDir, materialBinning ? std::span<const SlangMacroDefine>(class3) : std::span<const SlangMacroDefine>{}, false)},
+                            {"deferredClass4", compileProductionVariant(
+                                materialBinning ? SceneShaderProgram::DeferredBinned : SceneShaderProgram::Deferred,
+                                valueDir, materialBinning ? std::span<const SlangMacroDefine>(class4) : std::span<const SlangMacroDefine>{}, false)},
+                        };
+                        if (measurePathTrace) {
+                            compilerInfo["pathTrace"] = compileProductionVariant(
+                                SceneShaderProgram::OpenPBRPathTrace, valueDir, {}, true);
+                        }
+                        compilerCacheByP[programCount] = compilerInfo;
+                        report["compilerByProgramCount"][std::to_string(programCount)] = compilerInfo;
+                    } else if (compilerCacheByP[programCount].at("programSetKey").get<uint64_t>() != programSet->key()) {
+                        return fail(cellId + ": programSetKey drifted across instance counts for P=" + std::to_string(programCount));
+                    }
+
+                    Json deferredTiming = runPassTiming(
+                        document,
+                        makeScaleSweepDeferredGraphJson(gltfPath, deferredSamples, materialBinning),
+                        captureRoot / "scenes" / (cellId + "-Deferred.json"),
+                        "Deferred.color",
+                        "Deferred",
+                        {"Material classification", "Deferred shading"});
+
+                    Json ptTiming = nullptr;
+                    if (measurePathTrace) {
+                        ptTiming = runPassTiming(
+                            document,
+                            makeScaleSweepPathTraceGraphJson(gltfPath, ptSamples, ptMaxDepth),
+                            captureRoot / "scenes" / (cellId + "-PT.json"),
+                            "Reference.color",
+                            "Reference",
+                            {"Path trace shading"});
+                    }
+
+                    report["cells"].push_back({
+                        {"id", cellId},
+                        {"requestedPrograms", programCount},
+                        {"requestedInstances", instanceCount},
+                        {"compiledPrograms", programSet->programCount()},
+                        {"materialInstanceCount", programSet->instances().size()},
+                        {"materialValueBufferBytes", programSet->inputBytes().size()},
+                        {"renderedMeshInstanceCount", instanceCount},
+                        {"activeScreenPrograms", std::min(programCount, instanceCount)},
+                        {"budgetLimit", kMaxMaterialValuePrograms},
+                        {"status", "measured"},
+                        {"diagnostic", nullptr},
+                        {"frontendBuildMs", frontendMs},
+                        {"compiler", compilerCacheByP[programCount]},
+                        {"deferred", std::move(deferredTiming)},
+                        {"pathTrace", std::move(ptTiming)},
+                    });
+                    persist();
+                }
+            }
+
+            report["status"] = "passed";
+            persist();
+            return RHITestResult::pass("Material program scale sweep complete across 1/16/64/256 programs x 1/100/1000 instances");
+        } catch (const std::exception& error) {
+            return fail(std::string("Material program scale sweep failed: ") + error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(MaterialProgramScaleBenchmarkTest);
 
 TEST(ShaderArtifactFixture, NoFiberChecksEveryMaterialIncludingUnreferencedEntries)
 {
