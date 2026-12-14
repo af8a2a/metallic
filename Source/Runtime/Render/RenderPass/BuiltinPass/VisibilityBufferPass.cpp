@@ -3484,8 +3484,9 @@ private:
             }
             materialTextureRemap[remapIndex] =
                 bundle.materialTextureHandles[consumerTextureIndex].shaderIndex();
-            // KTX2 sRGB is decoded by the view. KTX2 UNORM is already linear.
-            if (compressedBlockBytes(materialViews_[consumerTextureIndex]->desc().format)) {
+            // KTX2 sRGB is decoded by the view. KTX2 UNORM and OpenEXR RGBA32Sfloat are already linear.
+            const Format viewFormat = materialViews_[consumerTextureIndex]->desc().format;
+            if (compressedBlockBytes(viewFormat) != 0 || viewFormat == Format::RGBA32Sfloat) {
                 materialTextureRemap[materialTextureCount_ + remapIndex / 32] |= 1u << (remapIndex % 32);
             }
         }

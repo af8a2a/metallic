@@ -180,6 +180,28 @@ struct RenderImage {
         std::array<uint8_t, 4> constants{0, 0, 0, 255};
     };
 
+    enum class PixelFormat : uint8_t {
+        RGBA8Unorm = 0,
+        RGBA32Sfloat = 1,
+    };
+
+    struct EXRDecodeMetadata {
+        bool valid = false;
+        bool hasChromaticities = false;
+        std::array<float, 8> chromaticities{
+            0.64f, 0.33f, 0.30f, 0.60f, 0.15f, 0.06f, 0.3127f, 0.3290f
+        };
+        bool hasWhiteLuminance = false;
+        float whiteLuminance = 1.0f;
+        bool hasAcesImageContainerFlag = false;
+        int32_t acesImageContainerFlag = 0;
+        std::string colorSpaceName;
+        bool sawRgb = false;
+        bool sawAlpha = false;
+        bool sawLuma = false;
+        bool operator==(const EXRDecodeMetadata&) const = default;
+    };
+
     std::string name;
     std::string uri;
     std::string mimeType;
@@ -192,6 +214,8 @@ struct RenderImage {
         std::vector<uint8_t> pixels;
     };
     std::vector<Mip> decodedMips;
+    PixelFormat decodedFormat = PixelFormat::RGBA8Unorm;
+    EXRDecodeMetadata exrMetadata{};
     std::string decodeWarning;
     bool decodeAttempted = false;
 };
@@ -673,7 +697,9 @@ public:
     bool setImageDecodeResult(
         size_t imageIndex,
         std::vector<RenderImage::Mip> mips,
-        std::string warning);
+        std::string warning,
+        RenderImage::PixelFormat format = RenderImage::PixelFormat::RGBA8Unorm,
+        RenderImage::EXRDecodeMetadata exrMetadata = {});
 
     bool valid() const { return lastLoadResult_.success; }
     const LoadResult& lastLoadResult() const { return lastLoadResult_; }
