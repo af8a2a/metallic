@@ -12,6 +12,7 @@
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/ScreenSpaceShadows.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "../../Shaders/Interop/StreamCLASTessellation.h"
@@ -366,6 +367,12 @@ public:
             if (!count || frames <= uint64_t(warmup) + count) {
                 return fail("Capture must follow the complete timing window");
             }
+            const bool anyWaveHistogram = std::any_of(cases.at("cases").begin(), cases.at("cases").end(),
+                [](const Json& spec) { return spec.value("captureTextureFeedbackWaveHistogram", false); });
+            if (anyWaveHistogram) {
+                report["diagnostic"] = true;
+                report["performanceEligible"] = false;
+            }
             for (const auto& spec : cases.at("cases")) {
                 if (artifact) {
                     caseConsumedBefore = artifact->consumed();
@@ -422,6 +429,15 @@ public:
                     if (!node || node->properties.value(freezeProperty, false) ||
                         node->runtimeProperties.value(freezeProperty, false)) {
                         return fail("Streaming freeze needs an initially unfrozen node: " + freezeStreamingNode);
+                    }
+                }
+                const bool captureWaveHistogram = spec.value("captureTextureFeedbackWaveHistogram", false);
+                if (captureWaveHistogram) {
+                    const auto* pathTrace = graph.findNode("PathTrace");
+                    if (!pathTrace ||
+                        !pathTrace->properties.value("textureFeedbackWave", false) ||
+                        !pathTrace->properties.value("diagnosticTextureFeedbackWaveHistogram", false)) {
+                        return fail(id + ": captureTextureFeedbackWaveHistogram requires PathTrace textureFeedbackWave and diagnosticTextureFeedbackWaveHistogram");
                     }
                 }
                 scene::SceneDocument document;
@@ -1101,6 +1117,80 @@ public:
                     row["actual_pipeline_recipes"] = artifact->capturedRecipes(caseRecipeDirectory);
                     row["status"] = "passed";
                     syncArtifact();
+                }
+                if (auto* streamer = preview.subsystemHost() ? preview.subsystemHost()->get<StreamerSubsystem>() : nullptr) {
+                    if (auto* device = preview.device()) { (void)device->waitIdle(); }
+                    const auto resources = streamer->manager().activePathTraceResources();
+                    if (!resources.empty()) {
+                        uint32_t logicalTextureCount = 0, ktxImageCount = 0, residentImageCount = 0;
+                        uint32_t refinedImages = 0, requestedImages = 0;
+                        uint64_t feedbackFrames = 0, feedbackTotalHits = 0, upgrades = 0, downgrades = 0;
+                        uint64_t residentAllocationBytes = 0, budgetBytes = 0;
+                        bool streamingEnabled = false;
+                        TextureFeedbackWaveHistogramStats combinedHist;
+                        for (const auto& res : resources) {
+                            res->drainCompletedTextureFeedback();
+                            const auto ts = res->textureStats();
+                            logicalTextureCount += ts.logicalTextureCount;
+                            ktxImageCount += ts.ktxImageCount;
+                            residentImageCount += ts.residentImageCount;
+                            refinedImages += ts.refinedImages;
+                            requestedImages += ts.requestedImages;
+                            streamingEnabled |= ts.streamingEnabled;
+                            feedbackFrames += ts.feedbackFrames;
+                            feedbackTotalHits += ts.feedbackTotalHits;
+                            upgrades += ts.upgrades;
+                            downgrades += ts.downgrades;
+                            residentAllocationBytes += ts.residentAllocationBytes;
+                            budgetBytes = std::max(budgetBytes, ts.budgetBytes);
+                            const auto hist = res->textureFeedbackWaveHistogramStats();
+                            if (hist.enabled) {
+                                combinedHist.enabled = true;
+                                combinedHist.subgroupSize = std::max(combinedHist.subgroupSize, hist.subgroupSize);
+                                combinedHist.capturedFrames += hist.capturedFrames;
+                                combinedHist.waveCalls += hist.waveCalls;
+                                combinedHist.laneCalls += hist.laneCalls;
+                                combinedHist.waveIterations += hist.waveIterations;
+                                for (size_t b = 0; b < TextureFeedbackWaveHistogramStats::kBucketCount; ++b) {
+                                    combinedHist.distinctKeyWaves[b] += hist.distinctKeyWaves[b];
+                                    combinedHist.activeLaneWaves[b] += hist.activeLaneWaves[b];
+                                }
+                            }
+                        }
+                        result["textureStreaming"] = {
+                            {"logicalTextureCount", logicalTextureCount},
+                            {"ktxImageCount", ktxImageCount},
+                            {"residentImageCount", residentImageCount},
+                            {"streamingEnabled", streamingEnabled},
+                            {"feedbackFrames", feedbackFrames},
+                            {"feedbackTotalHits", feedbackTotalHits},
+                            {"upgrades", upgrades},
+                            {"downgrades", downgrades},
+                            {"refinedImages", refinedImages},
+                            {"requestedImages", requestedImages},
+                            {"residentAllocationBytes", residentAllocationBytes},
+                            {"budgetBytes", budgetBytes},
+                        };
+                        if (captureWaveHistogram) {
+                            if (!combinedHist.enabled || combinedHist.capturedFrames == 0) {
+                                return fail(id + ": textureFeedbackWaveHistogram requested but no diagnostic frames were captured");
+                            }
+                            result["textureFeedbackWaveHistogram"] = {
+                                {"enabled", combinedHist.enabled},
+                                {"subgroupSize", combinedHist.subgroupSize},
+                                {"capturedFrames", combinedHist.capturedFrames},
+                                {"waveCalls", combinedHist.waveCalls},
+                                {"laneCalls", combinedHist.laneCalls},
+                                {"waveIterations", combinedHist.waveIterations},
+                                {"distinctKeyWaves", combinedHist.distinctKeyWaves},
+                                {"activeLaneWaves", combinedHist.activeLaneWaves},
+                            };
+                        }
+                    } else if (captureWaveHistogram) {
+                        return fail(id + ": textureFeedbackWaveHistogram requested but no active ScenePathTraceResources were found");
+                    }
+                } else if (captureWaveHistogram) {
+                    return fail(id + ": textureFeedbackWaveHistogram requested but StreamerSubsystem is unavailable");
                 }
                 traceCaseReport.persist = {};
                 report["cases"].push_back(std::move(result));

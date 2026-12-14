@@ -608,6 +608,7 @@ private:
                 supportsInlineComputeRoot(properties) && inlineComputeRootEnabled(properties));
     }
     bool validateTrustedSceneParameters(const RenderGraphProperties& properties, std::string& log) const;
+    bool validateTextureFeedbackWaveHistogram(const RenderGraphProperties& properties, std::string& log) const;
     bool validatePrimaryGuideSplit(const RenderGraphProperties& properties, std::string& log) const;
     bool validateWavefrontPathTrace(const RenderGraphProperties& properties, std::string& log) const;
     bool validateRayMaterialQueue(const RenderGraphProperties& properties, std::string& log) const;
@@ -940,6 +941,7 @@ private:
     bool compiledInlineComputeRoot_ = false;
     bool compiledTrustedSceneParameters_ = false;
     bool compiledTextureFeedbackWaveRequested_ = false;
+    bool compiledTextureFeedbackWaveHistogramRequested_ = false;
     bool compiledSplitPrimaryGuides_ = false;
     bool compiledWavefrontPathTrace_ = false;
     bool compiledRayMaterialQueue_ = false;

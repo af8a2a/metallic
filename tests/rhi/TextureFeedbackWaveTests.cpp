@@ -232,5 +232,187 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(TextureFeedbackWaveBenchmark);
+
+class TextureFeedbackWaveHistogramTest final : public RHITest
+{
+public:
+    TextureFeedbackWaveHistogramTest() { type = RHITestType::Rendering; name = "texture_feedback_wave_histogram"; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            constexpr uint32_t kBuckets = 64u;
+            constexpr uint32_t kHistWords = 4u + 2u * kBuckets;
+            constexpr uint32_t kTotalHitWords = kTextureCount + kHistWords;
+            bench::TestDevice device;
+            requireWaveFeedback(bench::createTestDevice(context, {.applicationName = "Texture feedback wave histogram",
+                .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
+                .transform([&](auto value) { device = std::move(value); }), "Device");
+            auto* queue = device->getQueue(QueueType::Graphics);
+            if (!device->capabilities().shaderMaximalReconvergence || !device->capabilities().computeSubgroupBallotArithmetic) {
+                return RHITestResult::skip("Shader maximal reconvergence unavailable for wave feedback histogram");
+            }
+            ResourceRegistry registry;
+            requireWaveFeedback(registry.initialize(*device), "Registry");
+            constexpr uint32_t kMaximumLanes = 4096u;
+            constexpr uint64_t kInputBytes = kMaximumLanes * sizeof(UInt4);
+            constexpr uint64_t kMipBytes = kTextureCount * sizeof(uint32_t);
+            constexpr uint64_t kHitsBytes = kTotalHitWords * sizeof(uint32_t);
+            std::unique_ptr<Buffer> inputUpload, mipUpload, hitsUpload, inputs, mipBuf, hitsBuf, mipReadback, hitsReadback;
+            auto allocate = [&](uint64_t bytes, MemoryLocation memory, BufferUsageBits usage, auto& target) {
+                requireWaveFeedback(device->createBuffer({.size = bytes, .usage = usage, .memoryLocation = memory})
+                    .transform([&](auto value) { target = std::move(value); }), "Buffer");
+            };
+            allocate(kInputBytes, MemoryLocation::HostUpload, BufferUsageBits::TransferSource, inputUpload);
+            allocate(kMipBytes, MemoryLocation::HostUpload, BufferUsageBits::TransferSource, mipUpload);
+            allocate(kHitsBytes, MemoryLocation::HostUpload, BufferUsageBits::TransferSource, hitsUpload);
+            allocate(kInputBytes, MemoryLocation::Device, BufferUsageBits::Storage | BufferUsageBits::TransferDestination, inputs);
+            allocate(kMipBytes, MemoryLocation::Device, BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination, mipBuf);
+            allocate(kHitsBytes, MemoryLocation::Device, BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination, hitsBuf);
+            allocate(kMipBytes, MemoryLocation::HostReadback, BufferUsageBits::TransferDestination, mipReadback);
+            allocate(kHitsBytes, MemoryLocation::HostReadback, BufferUsageBits::TransferDestination, hitsReadback);
+            auto inputUploadSlice = inputUpload->slice(), inputSlice = inputs->slice();
+            auto mipUploadSlice = mipUpload->slice(), mipSlice = mipBuf->slice(), mipReadbackSlice = mipReadback->slice();
+            auto hitsUploadSlice = hitsUpload->slice(), hitsSlice = hitsBuf->slice(), hitsReadbackSlice = hitsReadback->slice();
+            requireWaveFeedback(inputUploadSlice && inputSlice && mipUploadSlice && mipSlice && mipReadbackSlice &&
+                hitsUploadSlice && hitsSlice && hitsReadbackSlice, "Histogram buffer slices");
+            auto write = [&](Buffer& buffer, const void* data, size_t bytes) {
+                auto* mapped = buffer.map(); requireWaveFeedback(mapped != nullptr, "Upload map");
+                std::memcpy(mapped, data, bytes); buffer.flush(); buffer.unmap();
+            };
+            std::string log;
+            const SlangMacroDefine macros[] = {
+                {"METALLIC_TEXTURE_FEEDBACK_WAVE", "1"},
+                {"METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM", "1"},
+            };
+            const char* capabilities[] = {"spvMaximalReconvergenceKHR"};
+            const auto shader = compileSlangShaderToSpirv({.moduleName = "TextureFeedbackWaveProbe",
+                .entryPointName = "textureFeedbackWaveProduction", .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders",
+                .capabilities = capabilities, .macroDefines = macros}, {.enableDiskCache = false}, log);
+            requireWaveFeedback(shader, "Compile histogram probe: " + log);
+            ComputeKernel kernel;
+            requireWaveFeedback(kernel.initialize(*device, {.spirv = shader->spirv,
+                .parameters = parameterAbi<TextureFeedbackWaveParams>(kWaveFeedbackABI, ParameterTransport::InlinePush)}, log), "Kernel: " + log);
+
+            for (uint32_t pattern = 0; pattern < kPatternNames.size(); ++pattern) {
+                const uint32_t lanes = pattern == 8 ? 37u : 4093u;
+                const uint32_t iterations = 3u;
+                std::vector<UInt4> inputData(kMaximumLanes);
+                std::array<uint32_t, kTextureCount> initialMip{};
+                std::array<uint32_t, kTotalHitWords> initialHits{};
+                for (uint32_t texture = 0; texture < kTextureCount; ++texture) {
+                    initialMip[texture] = texture % 5 == 4 ? 0u : UINT32_MAX;
+                    initialHits[texture] = texture + 7u;
+                }
+                auto expectedMip = initialMip;
+                auto expectedHits = initialHits;
+                for (uint32_t lane = 0; lane < lanes; ++lane) {
+                    uint32_t texture = 0;
+                    if (pattern == 1) { texture = lane % 2; }
+                    if (pattern == 2 || pattern == 4 || pattern == 8) { texture = lane % 3; }
+                    if (pattern == 3) { texture = lane % 64; }
+                    if (pattern == 7) { texture = ((lane * 1664525u + 1013904223u) >> 16) % 11; }
+                    const bool active = pattern == 4 ? lane % 5 == 1 : pattern == 5 ? lane % 32 == 31 : pattern != 6;
+                    const uint32_t mip = (lane * 7 + lane / 32) & 15;
+                    inputData[lane] = {texture, mip, uint32_t(active), 0};
+                    if (active) {
+                        for (uint32_t iteration = 0; iteration < iterations; ++iteration) {
+                            expectedMip[texture] = std::min(expectedMip[texture], (mip + iteration) & 15);
+                            ++expectedHits[texture];
+                        }
+                    }
+                }
+                write(*inputUpload, inputData.data(), kInputBytes);
+                write(*mipUpload, initialMip.data(), kMipBytes);
+                write(*hitsUpload, initialHits.data(), kHitsBytes);
+                ParameterWriter writer(*device, registry);
+                const TextureFeedbackWaveParams params{
+                    writer.bufferSpan<UInt4>(inputs.get()),
+                    writer.bufferSpan<uint32_t>(mipBuf.get()),
+                    writer.bufferSpan<uint32_t>(hitsBuf.get()),
+                    lanes, iterations};
+                auto encoded = writer.encode(params, kWaveFeedbackABI, ParameterTransport::InlinePush);
+                requireWaveFeedback(encoded, "Parameters");
+                auto dispatch = kernel.prepareDispatch(*encoded, (lanes + 63) / 64);
+                requireWaveFeedback(dispatch, "Prepare dispatch");
+                bench::GPUCommands gpu(*queue); requireWaveFeedback(gpu.initialize(*device), "Commands");
+                gpu.commands->hostWriteBarrier();
+                requireWaveFeedback(gpu.commands->copyBuffer(*inputUploadSlice, *inputSlice), "Upload input");
+                requireWaveFeedback(gpu.commands->copyBuffer(*mipUploadSlice, *mipSlice), "Reset mip");
+                requireWaveFeedback(gpu.commands->copyBuffer(*hitsUploadSlice, *hitsSlice), "Reset hits");
+                const MemoryBarrierDesc compute{.before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+                requireWaveFeedback(gpu.commands->synchronize({.memory = {&compute, 1}}), "Compute visibility");
+                requireWaveFeedback(dispatch->record(*gpu.commands), "Dispatch");
+                const MemoryBarrierDesc transfer{.before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                    .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                requireWaveFeedback(gpu.commands->synchronize({.memory = {&transfer, 1}}), "Readback visibility");
+                requireWaveFeedback(gpu.commands->copyBuffer(*mipSlice, *mipReadbackSlice), "Readback mip");
+                requireWaveFeedback(gpu.commands->copyBuffer(*hitsSlice, *hitsReadbackSlice), "Readback hits");
+                requireWaveFeedback(gpu.submitAndWait(), "Completion");
+
+                mipReadback->invalidate();
+                const auto* mipMapped = static_cast<const uint32_t*>(mipReadback->map());
+                requireWaveFeedback(mipMapped != nullptr, "Mip map");
+                std::array<uint32_t, kTextureCount> actualMip{};
+                std::memcpy(actualMip.data(), mipMapped, kMipBytes);
+                mipReadback->unmap();
+                hitsReadback->invalidate();
+                const auto* hitsMapped = static_cast<const uint32_t*>(hitsReadback->map());
+                requireWaveFeedback(hitsMapped != nullptr, "Hits map");
+                std::array<uint32_t, kTotalHitWords> actualHits{};
+                std::memcpy(actualHits.data(), hitsMapped, kHitsBytes);
+                hitsReadback->unmap();
+
+                for (uint32_t word = 0; word < kTextureCount; ++word) {
+                    requireWaveFeedback(actualMip[word] == expectedMip[word], std::string(kPatternNames[pattern]) + " mip mismatch");
+                    requireWaveFeedback(actualHits[word] == expectedHits[word], std::string(kPatternNames[pattern]) + " hit mismatch");
+                }
+                const uint32_t* hist = actualHits.data() + kTextureCount;
+                const uint32_t subgroup = hist[3];
+                if (pattern == 6) {
+                    requireWaveFeedback(hist[0] == 0 && hist[1] == 0 && hist[2] == 0, "Empty pattern must record zero histogram waves");
+                    continue;
+                }
+                requireWaveFeedback(subgroup > 0 && subgroup <= 64u && (64u % subgroup == 0), "Valid subgroup size");
+                uint32_t expWaves = 0, expLanes = 0, expIters = 0;
+                std::array<uint32_t, kBuckets> expKeyBuckets{}, expLaneBuckets{};
+                const uint32_t numGroups = (lanes + 63u) / 64u;
+                for (uint32_t g = 0; g < numGroups; ++g) {
+                    for (uint32_t wBase = 0; wBase < 64u; wBase += subgroup) {
+                        uint32_t activeCount = 0;
+                        uint64_t keyMask = 0;
+                        for (uint32_t l = 0; l < subgroup; ++l) {
+                            const uint32_t idx = g * 64u + wBase + l;
+                            if (idx < lanes && inputData[idx][2] != 0u) {
+                                ++activeCount;
+                                keyMask |= (uint64_t(1) << inputData[idx][0]);
+                            }
+                        }
+                        if (activeCount > 0) {
+                            uint32_t distinct = 0;
+                            for (uint64_t m = keyMask; m != 0; m &= m - 1) { ++distinct; }
+                            expWaves += iterations;
+                            expLanes += activeCount * iterations;
+                            expIters += distinct * iterations;
+                            expKeyBuckets[std::min(distinct, kBuckets) - 1u] += iterations;
+                            expLaneBuckets[std::min(activeCount, kBuckets) - 1u] += iterations;
+                        }
+                    }
+                }
+                requireWaveFeedback(hist[0] == expWaves, std::string(kPatternNames[pattern]) + " waveCalls mismatch");
+                requireWaveFeedback(hist[1] == expLanes, std::string(kPatternNames[pattern]) + " laneCalls mismatch");
+                requireWaveFeedback(hist[2] == expIters, std::string(kPatternNames[pattern]) + " waveIterations mismatch");
+                for (uint32_t b = 0; b < kBuckets; ++b) {
+                    requireWaveFeedback(hist[4u + b] == expKeyBuckets[b],
+                        std::string(kPatternNames[pattern]) + " distinctKeyWaves mismatch at bucket " + std::to_string(b));
+                    requireWaveFeedback(hist[4u + kBuckets + b] == expLaneBuckets[b],
+                        std::string(kPatternNames[pattern]) + " activeLaneWaves mismatch at bucket " + std::to_string(b));
+                }
+            }
+            return RHITestResult::pass("Nine patterns: per-wave distinct-key and active-lane histogram tail matches exact CPU subgroup oracle");
+        } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(TextureFeedbackWaveHistogramTest);
 } // namespace
 } // namespace metallic::tests

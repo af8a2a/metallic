@@ -1390,6 +1390,13 @@ struct ScenePathTraceResources::Impl {
         std::shared_ptr<Buffer> demandHits;
         std::shared_ptr<Buffer> readback;
         uint32_t textureCount = 0;
+        bool hasWaveHistogram = false;
+
+        uint64_t demandHitsWordCount() const
+        {
+            return std::max<uint64_t>(textureCount, 1u) +
+                (hasWaveHistogram ? TextureFeedbackWaveHistogramStats::kWordCount : 0u);
+        }
 
         TextureFeedbackResources resources() const
         {
@@ -1484,6 +1491,8 @@ struct ScenePathTraceResources::Impl {
         textureTransitionsFrozen = false;
         textureStats.streamingEnabled = true;
         textureStats.peakLiveAllocationBytes = textureStats.residentAllocationBytes;
+        waveHistogramStats = {};
+        waveHistogramStats.enabled = diagnosticWaveHistogram;
         refreshTextureGeneration();
     }
 
@@ -1503,6 +1512,7 @@ struct ScenePathTraceResources::Impl {
         textureTransitionLastTime = {};
         textureTransitionSeconds = 0.0;
         textureTransitionsFrozen = false;
+        waveHistogramStats = {};
         streamingFrame = lastFeedbackFrame = nextTextureRetry = 0;
     }
 
@@ -1528,6 +1538,24 @@ struct ScenePathTraceResources::Impl {
                             desiredTextureMips[image] = std::clamp(mip, std::min(finest, baseTextureMips[image]), baseTextureMips[image]);
                             textureLastSeen[image] = it->frame;
                             textureHits[image] = hits;
+                            textureStats.feedbackTotalHits += hits;
+                        }
+                    }
+                    if (it->buffers.hasWaveHistogram) {
+                        const uint64_t count = std::max<uint64_t>(it->buffers.textureCount, 1u);
+                        const uint64_t requiredBytes = (count + count + TextureFeedbackWaveHistogramStats::kWordCount) * sizeof(uint32_t);
+                        if (it->buffers.readback->desc().size >= requiredBytes) {
+                            const uint32_t* hist = words + count + count;
+                            waveHistogramStats.enabled = true;
+                            ++waveHistogramStats.capturedFrames;
+                            waveHistogramStats.waveCalls += hist[0];
+                            waveHistogramStats.laneCalls += hist[1];
+                            waveHistogramStats.waveIterations += hist[2];
+                            waveHistogramStats.subgroupSize = std::max(waveHistogramStats.subgroupSize, hist[3]);
+                            for (uint32_t b = 0; b < TextureFeedbackWaveHistogramStats::kBucketCount; ++b) {
+                                waveHistogramStats.distinctKeyWaves[b] += hist[4u + b];
+                                waveHistogramStats.activeLaneWaves[b] += hist[4u + TextureFeedbackWaveHistogramStats::kBucketCount + b];
+                            }
                         }
                     }
                     it->buffers.readback->unmap();
@@ -1762,6 +1790,8 @@ struct ScenePathTraceResources::Impl {
         TextureFeedbackBuffers buffers;
         const uint64_t count = std::max<size_t>(materialTextures.size(), 1);
         buffers.textureCount = uint32_t(materialTextures.size());
+        buffers.hasWaveHistogram = diagnosticWaveHistogram;
+        const uint64_t hitsWords = buffers.demandHitsWordCount();
         const auto create = [&](uint64_t bytes, BufferUsageBits usage, MemoryLocation memory, std::shared_ptr<Buffer>& output) {
             return device->createBuffer({.size = bytes, .usage = usage, .memoryLocation = memory})
                 .transform([&](auto value) { output = std::move(value); });
@@ -1771,11 +1801,11 @@ struct ScenePathTraceResources::Impl {
         const auto memory = empty ? MemoryLocation::HostUpload : MemoryLocation::Device;
         if (auto result = create(count * sizeof(TextureSamplingMetadata), usage, memory, buffers.samplingMetadata); !result) { return result; }
         if (auto result = create(count * sizeof(uint32_t), usage, memory, buffers.demandMip); !result) { return result; }
-        if (auto result = create(count * sizeof(uint32_t), usage, memory, buffers.demandHits); !result) { return result; }
+        if (auto result = create(hitsWords * sizeof(uint32_t), usage, memory, buffers.demandHits); !result) { return result; }
         if (!empty) {
-            if (auto result = create(count * (sizeof(TextureSamplingMetadata) + 2 * sizeof(uint32_t)),
+            if (auto result = create(count * sizeof(TextureSamplingMetadata) + (count + hitsWords) * sizeof(uint32_t),
                 BufferUsageBits::TransferSource, MemoryLocation::HostUpload, buffers.seed); !result) { return result; }
-            if (auto result = create(count * 2 * sizeof(uint32_t), BufferUsageBits::TransferDestination,
+            if (auto result = create((count + hitsWords) * sizeof(uint32_t), BufferUsageBits::TransferDestination,
                 MemoryLocation::HostReadback, buffers.readback); !result) { return result; }
             output = std::move(buffers);
             return {};
@@ -1786,11 +1816,20 @@ struct ScenePathTraceResources::Impl {
             metadata[slot] = slot < materialTextures.size() ? textureSamplingMetadata(slot) : TextureSamplingMetadata{};
         }
         buffers.samplingMetadata->flush(); buffers.samplingMetadata->unmap();
-        for (const auto& [buffer, initial] : {std::pair{buffers.demandMip, UINT32_MAX}, std::pair{buffers.demandHits, 0u}}) {
-            auto* words = static_cast<uint32_t*>(buffer->map());
+        struct InitBuffer {
+            Buffer* buffer;
+            uint64_t wordCount;
+            uint32_t initial;
+        };
+        const std::array<InitBuffer, 2> initBuffers{{
+            {buffers.demandMip.get(), count, UINT32_MAX},
+            {buffers.demandHits.get(), hitsWords, 0u},
+        }};
+        for (const auto& entry : initBuffers) {
+            auto* words = static_cast<uint32_t*>(entry.buffer->map());
             if (!words) { return makeError(Error::Failure); }
-            std::fill_n(words, count, initial);
-            buffer->flush(); buffer->unmap();
+            std::fill_n(words, entry.wordCount, entry.initial);
+            entry.buffer->flush(); entry.buffer->unmap();
         }
         output = std::move(buffers);
         return {};
@@ -1805,7 +1844,8 @@ struct ScenePathTraceResources::Impl {
         bool* demandEnabled)
     {
         if (demandEnabled) { *demandEnabled = false; }
-        if (!emptyTextureFeedback.samplingMetadata || emptyTextureFeedback.textureCount != materialTextures.size()) {
+        if (!emptyTextureFeedback.samplingMetadata || emptyTextureFeedback.textureCount != materialTextures.size() ||
+            emptyTextureFeedback.hasWaveHistogram != diagnosticWaveHistogram) {
             if (auto result = createTextureFeedbackBuffers(emptyTextureFeedback, true); !result) { return result; }
         }
         feedback = emptyTextureFeedback.resources();
@@ -1862,10 +1902,12 @@ struct ScenePathTraceResources::Impl {
         if (!freeTextureFeedback.empty()) {
             buffers = std::move(freeTextureFeedback.back()); freeTextureFeedback.pop_back();
         }
-        if (!buffers.samplingMetadata || buffers.textureCount != materialTextures.size()) {
+        if (!buffers.samplingMetadata || buffers.textureCount != materialTextures.size() ||
+            buffers.hasWaveHistogram != diagnosticWaveHistogram) {
             if (auto allocation = createTextureFeedbackBuffers(buffers, false); !allocation) { return allocation; }
         }
         const uint64_t count = std::max<size_t>(materialTextures.size(), 1);
+        const uint64_t hitsWords = buffers.demandHitsWordCount();
         const uint64_t metadataBytes = count * sizeof(TextureSamplingMetadata), demandBytes = count * sizeof(uint32_t);
         buffers.metadata.resize(count);
         auto* metadata = buffers.metadata.data();
@@ -1886,7 +1928,7 @@ struct ScenePathTraceResources::Impl {
         // and updates in ordinary memory before writing the upload range once.
         std::memcpy(seed, metadata, metadataBytes);
         std::fill_n(mip, count, UINT32_MAX);
-        std::fill_n(hits, count, 0u);
+        std::fill_n(hits, hitsWords, 0u);
         buffers.seed->flush(); buffers.seed->unmap();
         TextureFeedback entry{.buffers = std::move(buffers), .completion = frame->completion(),
             .frame = frameIndex, .captureDemand = captureDemand};
@@ -1941,6 +1983,7 @@ struct ScenePathTraceResources::Impl {
             .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite}};
         if (auto result = commands.synchronize({.buffers = {&readbackReady, 1}}); !result) { return result; }
         const std::array demands{entry->buffers.demandMip.get(), entry->buffers.demandHits.get()};
+        uint64_t readbackOffset = 0;
         for (size_t i = 0; i < demands.size(); ++i) {
             const BufferBarrierDesc copy{.buffer = demands[i],
                 .before = {PipelineStageBits::AllCommands, AccessBits::ShaderRead | AccessBits::ShaderWrite},
@@ -1948,9 +1991,10 @@ struct ScenePathTraceResources::Impl {
             if (auto result = commands.synchronize({.buffers = {&copy, 1}}); !result) { return result; }
             const auto source = demands[i]->slice({0, demands[i]->desc().size});
             if (!source) { return std::unexpected(source.error()); }
-            const auto destination = entry->buffers.readback->slice({i * demands[i]->desc().size, demands[i]->desc().size});
+            const auto destination = entry->buffers.readback->slice({readbackOffset, demands[i]->desc().size});
             if (!destination) { return std::unexpected(destination.error()); }
             if (auto result = commands.copyBuffer(*source, *destination); !result) { return result; }
+            readbackOffset += demands[i]->desc().size;
         }
         const BufferBarrierDesc hostReady{.buffer = entry->buffers.readback.get(),
             .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
@@ -2312,6 +2356,7 @@ struct ScenePathTraceResources::Impl {
     {
         auto phaseBegin = SceneResourceLogClock::now();
         textureStats = {};
+        waveHistogramStats = {};
         device.logMemoryBudget("texture planning");
         ktxImages.clear(); ktxImages.resize(scene.images().size());
         ktxFirstMips.assign(scene.images().size(),0);
@@ -2861,6 +2906,8 @@ struct ScenePathTraceResources::Impl {
         ktxReader.reset();
         decodedKtxScratch = {};
         textureStats = {};
+        waveHistogramStats = {};
+        diagnosticWaveHistogram = false;
         drawBounds = scene::Bounds{};
         scenePath.clear();
         prepared = false;
@@ -2911,7 +2958,8 @@ struct ScenePathTraceResources::Impl {
             textureColdFrames == uint32_t(std::clamp(properties.value("materialTextureColdFrames",180),2,36000)) &&
             textureMaskMaxDimension == uint32_t(std::clamp(properties.value("materialTextureMaskMaxDimension",0),0,32768)) &&
             textureMaxDimension == uint32_t(std::clamp(properties.value("materialTextureMaxDimension",512),1,32768)) &&
-            textureBudgetBytes == uint64_t(std::clamp(properties.value("materialTextureBudgetMiB",2048),1,65536)) * 1024 * 1024;
+            textureBudgetBytes == uint64_t(std::clamp(properties.value("materialTextureBudgetMiB",2048),1,65536)) * 1024 * 1024 &&
+            diagnosticWaveHistogram == properties.value("diagnosticTextureFeedbackWaveHistogram", false);
     }
 
     void stampSource(const scene::Scene& sourceScene)
@@ -2973,7 +3021,9 @@ struct ScenePathTraceResources::Impl {
     uint32_t textureMaxDimension = 512;
     uint32_t textureMaskMaxDimension = 0;
     uint32_t textureRefineDimension = 512, textureColdFrames = 180;
+    bool diagnosticWaveHistogram = false;
     SceneTextureStats textureStats;
+    TextureFeedbackWaveHistogramStats waveHistogramStats;
     uint32_t materialTextureCount = 0;
     std::deque<std::unique_ptr<UploadBatch>> uploadBatches;
     SceneUploadStats uploadStats;
@@ -3045,6 +3095,7 @@ Result<> ScenePathTraceResources::beginPrepareAsync(
     impl_->textureRefineDimension = uint32_t(std::clamp(properties.value("materialTextureRefineDimension",512),1,4096));
     impl_->textureColdFrames = uint32_t(std::clamp(properties.value("materialTextureColdFrames",180),2,36000));
     impl_->textureLoadWorkers = uint32_t(std::clamp(properties.value("materialTextureLoadWorkers",4),1,8));
+    impl_->diagnosticWaveHistogram = properties.value("diagnosticTextureFeedbackWaveHistogram", false);
     impl_->asyncScenePath = path;
     impl_->asyncSourceResourceIdentity = boundScene->resourceIdentity();
     impl_->asyncSourceStructuralRevision =
@@ -3484,13 +3535,15 @@ Result<> ScenePathTraceResources::beginTextureStreaming(
     // Vulkan buffers keep one physical element when the logical count is zero.
     const uint64_t textureCount = impl_->materialTextureViews.size();
     const uint64_t physicalCount = std::max<uint64_t>(textureCount, 1);
+    const uint64_t expectedDemandHitsWords = physicalCount +
+        (impl_->diagnosticWaveHistogram ? TextureFeedbackWaveHistogramStats::kWordCount : 0u);
     const auto hasSize = [](const Buffer* buffer, uint64_t bytes) {
         return buffer != nullptr && buffer->desc().size == bytes;
     };
     if (feedback.textureCount != textureCount || impl_->materialTextureCount != textureCount ||
         !hasSize(feedback.samplingMetadata, physicalCount * sizeof(TextureSamplingMetadata)) ||
         !hasSize(feedback.demandMip, physicalCount * sizeof(uint32_t)) ||
-        !hasSize(feedback.demandHits, physicalCount * sizeof(uint32_t))) {
+        !hasSize(feedback.demandHits, expectedDemandHitsWords * sizeof(uint32_t))) {
         spdlog::error("[TextureStreaming] Texture sampling publication does not match {} bound texture slots", textureCount);
         feedback = {};
         if (captureDemand) { *captureDemand = false; }
@@ -3636,6 +3689,8 @@ SceneUploadStats ScenePathTraceResources::uploadStats() const
 }
 
 SceneTextureStats ScenePathTraceResources::textureStats() const { return impl_->textureStats; }
+TextureFeedbackWaveHistogramStats ScenePathTraceResources::textureFeedbackWaveHistogramStats() const { return impl_->waveHistogramStats; }
+void ScenePathTraceResources::drainCompletedTextureFeedback() { impl_->consumeTextureFeedback(true); }
 std::span<const uint32_t> ScenePathTraceResources::logicalTextureIndices() const { return impl_->textureIndexMap; }
 
 SceneMaterialData::TextureInfo ScenePathTraceResources::decalTextureInfo(

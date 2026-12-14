@@ -28,8 +28,22 @@ struct SceneTextureStats {
     bool streamingEnabled = false;
     uint32_t refinedImages = 0, requestedImages = 0, pendingImages = 0;
     uint64_t upgrades = 0, downgrades = 0, budgetDeferrals = 0, feedbackFrames = 0;
+    uint64_t feedbackTotalHits = 0;
     uint64_t pendingAllocationBytes = 0, retiredAllocationBytes = 0, peakLiveAllocationBytes = 0;
     uint64_t streamingUploadBytes = 0, maxRequestLatencyFrames = 0;
+};
+
+struct TextureFeedbackWaveHistogramStats {
+    static constexpr uint32_t kBucketCount = 64u;
+    static constexpr uint32_t kWordCount = 4u + 2u * kBucketCount;
+    bool enabled = false;
+    uint32_t subgroupSize = 0;
+    uint64_t capturedFrames = 0;
+    uint64_t waveCalls = 0;
+    uint64_t laneCalls = 0;
+    uint64_t waveIterations = 0;
+    std::array<uint64_t, kBucketCount> distinctKeyWaves{};
+    std::array<uint64_t, kBucketCount> activeLaneWaves{};
 };
 
 struct SceneTextureLoadTiming {
@@ -118,6 +132,8 @@ public:
     bool gpuWorkComplete();
     SceneUploadStats uploadStats() const;
     SceneTextureStats textureStats() const;
+    TextureFeedbackWaveHistogramStats textureFeedbackWaveHistogramStats() const;
+    void drainCompletedTextureFeedback();
     std::span<const uint32_t> logicalTextureIndices() const;
     SceneMaterialData::TextureInfo decalTextureInfo(int32_t logicalTexture, TextureColorMetadata colorMetadata,
         std::span<uint32_t, 2> sourceExtent) const;

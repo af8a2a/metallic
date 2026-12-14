@@ -11,10 +11,13 @@ namespace metallic::render {
 
 // The production unsplit compute path tracer pushes the resource root directly.
 // Legacy descriptor-buffer roots remain an explicit supported policy.
+// textureFeedbackWave and textureFeedbackWaveHistogram are diagnostic-only
+// (default false; not adopted for production - see Documentation/TextureFeedbackWave.md).
 struct PathTraceShaderPolicy {
     bool inlineComputeRoot = true;
     bool trustedSceneParameters = true;
-    bool textureFeedbackWave = false;
+    bool textureFeedbackWave = false;          // Diagnostic-only; not adopted for production
+    bool textureFeedbackWaveHistogram = false; // Diagnostic-only; requires textureFeedbackWave
 
     ParameterTransport rootTransport() const
     {
@@ -65,10 +68,16 @@ inline void applyPathTraceShaderPolicy(ShaderRequest& request, const PathTraceSh
     if (policy.trustedSceneParameters && !policy.inlineComputeRoot) {
         throw std::invalid_argument("Trusted scene parameters require an inline compute root");
     }
+    if (policy.textureFeedbackWaveHistogram && !policy.textureFeedbackWave) {
+        throw std::invalid_argument("Texture feedback wave histogram requires textureFeedbackWave");
+    }
     if (policy.inlineComputeRoot) { request.defines.emplace_back("METALLIC_INLINE_COMPUTE_ROOT", "1"); }
     if (policy.textureFeedbackWave) {
         request.defines.emplace_back("METALLIC_TEXTURE_FEEDBACK_WAVE", "1");
         request.capabilities.emplace_back("spvMaximalReconvergenceKHR");
+    }
+    if (policy.textureFeedbackWaveHistogram) {
+        request.defines.emplace_back("METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM", "1");
     }
     if (policy.inlineComputeRoot) {
         request.defines.emplace_back("METALLIC_TRUSTED_SCENE_RESOURCE_BYTES",
@@ -89,8 +98,8 @@ inline ShaderRequest makePathTraceShaderRequest(SceneShaderProgram program, cons
 // native layout for duplicate, unknown, or inconsistent ABI definitions.
 inline std::optional<PathTraceShaderPolicy> parsePathTraceShaderPolicy(const ShaderRequest& request)
 {
-    PathTraceShaderPolicy policy{false, false, false};
-    bool hasInline = false, hasTrusted = false, hasWave = false;
+    PathTraceShaderPolicy policy{false, false, false, false};
+    bool hasInline = false, hasTrusted = false, hasWave = false, hasWaveHistogram = false;
     for (const auto& [name, value] : request.defines) {
         if (name == "METALLIC_INLINE_COMPUTE_ROOT") {
             if (hasInline || value != "1") { return std::nullopt; }
@@ -104,9 +113,14 @@ inline std::optional<PathTraceShaderPolicy> parsePathTraceShaderPolicy(const Sha
             if (hasWave || value != "1") { return std::nullopt; }
             hasWave = true;
             policy.textureFeedbackWave = true;
+        } else if (name == "METALLIC_TEXTURE_FEEDBACK_WAVE_HISTOGRAM") {
+            if (hasWaveHistogram || value != "1") { return std::nullopt; }
+            hasWaveHistogram = true;
+            policy.textureFeedbackWaveHistogram = true;
         }
     }
     if (hasInline != hasTrusted) { return std::nullopt; }
+    if (policy.textureFeedbackWaveHistogram && !policy.textureFeedbackWave) { return std::nullopt; }
     return policy;
 }
 
