@@ -142,9 +142,9 @@ Invoke-PositionCheck python -B Tools/ExportAdaptivePositionFixture.py --sample-r
 第二次导出适合有多层级 primitive 的资产。上表的 ZorahFull 完整样本取 16 个。
 本地还对其他三份资产使用上限 256 分别选中 2、3、72 个。与完整性筛选无关时只运行 `selected`。
 
-CPU 用例在现有 `MetallicSceneTests` 内由 GoogleTest 注册。CTest 只识别可执行目标名，
-可在新 PowerShell 会话中用 `GTEST_FILTER` 选取用例。读取外部 Zorah 探针的既有测试还需其独立清单。
-下列命令筛选这次新增的位置用例。两项 RHI 测试需要 `--rhi-bindless`，缺设备或跳过均视为未验证。
+CPU 用例在现有 `MetallicSceneTests` 内由 GoogleTest 注册（包含 `GeometryAttributes.*`、`PositionEncoding.*`、`AdaptivePositionEncoding.*` 与 `AdaptivePositionFixture.*`）。CTest 只识别可执行目标名，
+可在新 PowerShell 会话中用 `GTEST_FILTER` 选取用例。读取外部 Zorah 探针的 `GeometryAttributes.ZorahProbesMatchIndependentResidentImport` 需设置 `METALLIC_ZORAH_Z2_PROBES`（未设置时按 [`tests/KnownSkips.json`](../tests/KnownSkips.json) 跳过）。
+下列命令筛选这次新增的 18 项位置用例（加上 `*GeometryAttributes*` 可运行全部 34 项本地几何与位置用例）。两项 RHI 测试需要 `--rhi-bindless`，缺设备或跳过均视为未验证。
 
 ```powershell
 $env:GTEST_FILTER = '*PositionEncoding*:*AdaptivePositionFixture*'
@@ -193,3 +193,43 @@ foreach ($set in 'selected', 'complete') {
 - `ExactPages/Sections.bin` 以 `POS8PG01` 开头。每页先存五个 uint32（页号、簇数、顶点数、
   是否有索引、区段字数），再存实际上传的区段。`ExactPages/PositionEncoding.xyz32f`
   按原始簇顺序包含全部位置。两个探针均保存输入 SPIR-V 和读回摘要，并检查每次调度尾部的哨兵。
+
+## 议题 #69 收口状态与回退 BLAS 工作区释放
+
+原挂起分支 `modernization_/meshlet-compression` 中的三块工作已拆分合入 `modernization`，该分支在本地与远端均已删除（全部 6 个 `codex/issue-69-*` 跟踪分支已通过 PR #97、#98、#99、#109、#113、#114 合入，其中 `codex/issue-69-tests-streaming-gpu-regressions` 的三项流送回归修复已通过 PR #99 以 squash 合并 `bee83178` 落地）：
+
+| 议题 #69 拆分项 | 原提交 | 主线落地 PR | 结论与文档 |
+| --- | --- | --- | --- |
+| 回退 BLAS 构建工作区释放与预算验证 | `e88bd04c9` | PR #98 (`e06a12fc`)、PR #99 (`bee83178`)、PR #109 (`57232da8`) | 已进入主线；见下文实测峰值下降与验证命令 |
+| 自适应位置编码、v9 资产验证与 GPU 探针 | `8d8bbe4bb` | PR #97 (`d705c71b`)、PR #113 (`8a70deef`) | 已进入主线；见本文上文格式、实测表与复现步骤 |
+| 32 位关节切线帧候选 | `349ab5641` | PR #114 (`12438fb5`) | **明确决策：不合入生产**；保留现有 8 B 独立压缩格式，见 [`MeshletTangentFrames.md`](MeshletTangentFrames.md) |
+
+### 回退 BLAS 工作区释放与峰值下降（PR #98）
+
+[`MeshletStreamRuntime`](../Source/Runtime/Render/Streamer/MeshletStreamRuntime.cpp) 与
+[`MeshletStreamInitialLoader`](../Source/Runtime/Render/Streamer/MeshletStreamInitialLoader.cpp) 将回退 BLAS 的一次性构建工作区（reference、scratch、build-info、destination 以及 GPU 分配器临时元数据/选择缓冲）通过命令级租约共享给已提交的批次；最后一批次被接受后，运行时立即放弃自身引用，待 GPU 完成提交并退休后释放整块工作区，同时保留输出 BLAS 与已发布地址表。
+
+PR #98 在 Windows x64 Debug、RTX 5070 Ti、Vulkan Validation Layers 下的前后对照（基线 `ebce3387`，mapped 与 native 描述符模式结果一致）：
+
+| 夹具 | 释放前 | 释放后 | 差值 |
+| --- | ---: | ---: | ---: |
+| Direct build 稳定后存活工作区 | 1,792 B | 0 B | −1,792 B |
+| GPU allocation 稳定后存活工作区 | 256 B | 0 B | −256 B |
+| 4 个 Bunny 根页，初始加载交接时存活工作区 | 3,488 B | 0 B | −3,488 B |
+| 同上，双运行时重叠峰值（tracked device-local） | 211,196,256 B | 211,192,768 B | −3,488 B |
+| 同上，双运行时重叠峰值（tracked total） | 212,676,448 B | 212,672,960 B | −3,488 B |
+
+首次构建期间仍需完整工作区；上述重叠高水位差值不含 VMA 块余量与驱动/SDK 内部分配。在更大场景上，[`ZorahFullRootAudit.md`](ZorahFullRootAudit.md) 记录的 ZorahFull 首帧回退构建完成后释放了 **60,859,616 B** 工作区。
+
+复现回退 BLAS 释放、内存预算与流送回归验证（在 `mapped` 与 `native` 下均应通过，0 跳过、0 VUID）：
+
+```powershell
+foreach ($mode in 'mapped', 'native') {
+    $env:METALLIC_SLANG_DESCRIPTOR_MODE = $mode
+    & "$build/tests/MetallicRHITestsCore.exe" --rhi-bindless --rhi-validation '--gtest_filter=*unified_memory_budget'
+    if ($LASTEXITCODE) { throw "Memory budget test failed in $mode" }
+    & "$build/tests/MetallicRHITestsStreamingRT.exe" --rhi-bindless --rhi-validation `
+        '--gtest_filter=*stream_clas_cut_readiness:*stream_initial_loading:*stream_rt_representation_lifecycle:*stream_blas_gpu_allocator:*meshlet_stream_clas_pool_build:*stream_lod_pipeline_cache_persistence'
+    if ($LASTEXITCODE) { throw "Streaming BLAS/CLAS regression tests failed in $mode" }
+}
+```
