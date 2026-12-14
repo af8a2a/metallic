@@ -161,9 +161,44 @@ and timings are historical context. The current single-sample request uses
 a different specialization policy. Do not divide those timings by the
 current measurements to claim an improvement.
 
-There is no persistent provider IR cache in this experiment. Such a cache
-would need provider identity and content in both request representations,
-a key covering SDK, target, ordered macros and descriptor ABI, freshness
-checks for both sets of transitive dependencies and tests of invalidation.
-Keep any future optimization comparison tied to the same rendered workload,
-including linear HDR and guide outputs.
+## Link-time providers and persistent module IR cache
+
+[ShaderRequest](../Source/Runtime/Render/Core/ShaderRequests.h) (`ShaderLinkProvider`) and
+[SlangShaderDesc](../Source/Runtime/Render/Core/SlangCompilerApi.h) (`SlangLinkProviderDesc`)
+accept ordered `linkProviders` composed alongside the primary module and entry point before
+linking. File-backed providers identify a module resolved on the session's search paths;
+in-memory providers carry source text, an optional virtual path, and a 64-bit FNV-1a
+`contentHash` verified at the compiler boundary (mismatched hashes, duplicate names, or
+empty payloads fail with `Error::InvalidArgument`). Requests with empty `linkProviders`
+preserve existing SPIR-V cache identities unchanged.
+
+Opting into `SlangShaderCacheOptions::enableModuleIRCache = true` (with disk caching enabled)
+persists serialized Slang binary module IR (`MTLIR001` envelopes in
+[SlangModuleIRCache.h](../Source/Runtime/Render/Core/SlangModuleIRCache.h)) under
+`<cacheDirectory>/ir` or `moduleIRCacheDirectory`:
+
+- **Cache key**: covers SDK version (`SLANG_VERSION_NUMERIC` + build tag), target ID/revision/profile,
+  working color space, optimization/debug/downstream options, descriptor ABI (mapped vs native +
+  resource/sampler strides), ordered search paths, ordered capabilities, ordered macros, module name,
+  and in-memory provider byte size + `contentHash`.
+- **Freshness and transitive dependencies**: file-backed and in-memory provider transitive
+  dependencies are collected and merged with the primary module's dependencies into the V3
+  `ShaderNamespaceProof` and hot-reload tracker. Reloading a cached `.mtlir` entry validates the
+  envelope checksum, producer seal, V3 namespace/source proof (including negative lookups), and
+  Slang's `ISession::isBinaryModuleUpToDate` for file-backed modules before calling
+  `loadModuleFromIRBlob`. Corrupted or stale entries fall back to fresh source compilation in a
+  clean session.
+- **Preparation vs relink accounting**: `ShaderCompileMetrics` reports `moduleIRLoadTimeNanoseconds`,
+  `moduleIRSerializeTimeNanoseconds`, `moduleIRCacheHits`, and `moduleIRCacheMisses` separately from
+  `moduleLoadTimeNanoseconds`, `entryPointCompositionTimeNanoseconds`, `linkTimeNanoseconds`, and
+  `codeGenerationTimeNanoseconds`.
+- **Verification**: [`ShaderModuleIRCache.*`](../tests/editor/ShaderWarmupBatchTests.cpp) checks
+  request ownership/validation, codec rejection, consumer IR reuse across in-memory and file-backed
+  providers with bit-exact SPIR-V parity against fresh no-cache compiles, invalidation on provider
+  edits, consumer/provider transitive dependency edits, macro/ABI changes, and corrupted `.mtlir`
+  recovery.
+
+Default production shader requests keep `enableModuleIRCache = false` and
+`METALLIC_SPIRV_POSTPROCESS = none` (see [cleanup policy](ShaderDeadBranchCleanup.md)), leaving
+production SPIR-V output unchanged. Keep any future production cold-start optimization tied to
+end-to-end preparation + relink timings and same-workload rendered linear HDR and guide equivalence.

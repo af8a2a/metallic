@@ -13,6 +13,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace metallic::render {
@@ -57,6 +58,28 @@ struct SlangMacroDefine {
     const char* value = "1";
 };
 
+// Link-time provider module composed with the primary module before linking.
+// File-backed providers set moduleName with null sourceCode and resolve on the
+// session's search paths. In-memory providers supply sourceCode (and optional
+// virtual sourcePath); contentHash is 64-bit FNV-1a of sourceCode (0 computes
+// at the compiler boundary; non-zero is verified against sourceCode bytes).
+struct SlangLinkProviderDesc {
+    const char* moduleName = nullptr;
+    const char* sourcePath = nullptr;
+    const char* sourceCode = nullptr;
+    uint64_t contentHash = 0;
+};
+
+[[nodiscard]] inline uint64_t slangLinkProviderContentHash(std::string_view sourceCode) noexcept
+{
+    uint64_t hash = 14695981039346656037ull;
+    for (const unsigned char byte : sourceCode) {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
 struct SlangShaderDesc {
     // Module path relative to searchPath, without .slang, e.g.
     // "Features/Environment/EnvironmentLightingPrecompute".
@@ -76,6 +99,9 @@ struct SlangShaderDesc {
     // Explicit levels override the process environment and the debug-mode default.
     SlangShaderOptimizationLevel optimizationLevel = SlangShaderOptimizationLevel::Default;
     SlangShaderPostprocessMode postprocessMode = SlangShaderPostprocessMode::Default;
+    // Ordered link-time provider modules composed with the primary module and
+    // entry point before linking. Empty preserves existing cache identities.
+    std::span<const SlangLinkProviderDesc> linkProviders;
 };
 
 // Complete effective request identity using the compiler's ordinary policy
@@ -123,6 +149,10 @@ struct ShaderCompileMetrics {
     bool compilerExecuted = false;
     bool compilerReportedTimingAvailable = false;
     bool detailedCompilerPerfRequested = false;
+    uint64_t moduleIRLoadTimeNanoseconds = 0;
+    uint64_t moduleIRSerializeTimeNanoseconds = 0;
+    uint32_t moduleIRCacheHits = 0;
+    uint32_t moduleIRCacheMisses = 0;
 };
 
 struct ShaderCompileResult {
@@ -144,6 +174,10 @@ struct SlangShaderCacheOptions {
     // fabricate a per-pass report. Use a cache miss for detailed profiling.
     bool reportDetailedCompilerPerf = false;
     bool logCacheHitsAtInfo = true;
+    // Opt-in persistent Slang binary module IR cache (<cacheDirectory>/ir when
+    // moduleIRCacheDirectory is null). Requires enableDiskCache = true.
+    bool enableModuleIRCache = false;
+    const char* moduleIRCacheDirectory = nullptr;
 };
 
 struct SlangSourcePreparationMetrics {

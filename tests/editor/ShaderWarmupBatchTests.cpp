@@ -1,6 +1,7 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/ShaderRequests.h"
 #include "Runtime/Render/Core/SlangWarmupSchedule.h"
+#include "Runtime/Render/Core/SlangModuleIRCache.h"
 #include "Runtime/Render/Core/SlangSnapshotFileSystem.h"
 #include "Runtime/Render/Core/SlangWarmupCacheTransaction.h"
 
@@ -1072,5 +1073,384 @@ TEST(ShaderWarmupBatch, NormalIdentityRegistrationPreservesMetricsAndStickyAmbig
     EXPECT_EQ(ShaderRegistryIdentityTestAccess::recipe(code).moduleName, desc.moduleName);
     EXPECT_EQ(ShaderRegistryIdentityTestAccess::deviceGroup(code, 0x7147), "GPUDrivenStreamAssetPass");
     EXPECT_EQ(shader.metrics.totalTimeNanoseconds, 111u); EXPECT_TRUE(shader.metrics.cacheHit);
+}
+
+TEST(ShaderModuleIRCache, RequestOwnsLinkProvidersAndRejectsInvalidInputs)
+{
+    ShaderRequest original{
+        .module = "Consumer",
+        .entry = "computeMain",
+        .defines = {{"EXTRA_BIAS", "1"}},
+        .searchPath = PROJECT_SOURCE_DIR "/tests/editor/shaders",
+        .descriptorHeapMode = SlangDescriptorHeapMode::Mapped,
+        .optimizationLevel = SlangShaderOptimizationLevel::O1,
+        .linkProviders = {
+            ShaderLinkProvider::fromModule("FileProvider"),
+            ShaderLinkProvider::fromSource("MemProvider", "module MemProvider;\nexport static const uint kScale = 7u;\n",
+                "virtual/MemProvider.slang"),
+        },
+    };
+    ShaderRequest copied = original;
+    original.linkProviders.clear();
+    const ShaderRequest moved = std::move(copied);
+    const ShaderRequestView view(moved);
+    const auto desc = view.desc();
+    ASSERT_EQ(desc.linkProviders.size(), 2u);
+    EXPECT_STREQ(desc.linkProviders[0].moduleName, "FileProvider");
+    EXPECT_EQ(desc.linkProviders[0].sourceCode, nullptr);
+    EXPECT_EQ(desc.linkProviders[0].contentHash, 0u);
+    EXPECT_STREQ(desc.linkProviders[1].moduleName, "MemProvider");
+    EXPECT_STREQ(desc.linkProviders[1].sourcePath, "virtual/MemProvider.slang");
+    EXPECT_NE(desc.linkProviders[1].sourceCode, nullptr);
+    EXPECT_EQ(desc.linkProviders[1].contentHash,
+        slangLinkProviderContentHash("module MemProvider;\nexport static const uint kScale = 7u;\n"));
+
+    std::string log;
+    const auto idExplicitHash = slangShaderRequestIdentity(desc, log);
+    ASSERT_TRUE(idExplicitHash) << log;
+
+    // Zero contentHash computes the same canonical identity at the compiler boundary.
+    ShaderRequest computedHashReq = moved;
+    computedHashReq.linkProviders[1].contentHash = 0;
+    const ShaderRequestView computedView(computedHashReq);
+    const auto idComputedHash = slangShaderRequestIdentity(computedView.desc(), log);
+    ASSERT_TRUE(idComputedHash) << log;
+    EXPECT_EQ(*idExplicitHash, *idComputedHash);
+
+    // Distinct provider source, virtual path, order, macro, profile, and descriptor ABI must change identity.
+    auto diffSource = moved;
+    diffSource.linkProviders[1] = ShaderLinkProvider::fromSource(
+        "MemProvider", "module MemProvider;\nexport static const uint kScale = 9u;\n", "virtual/MemProvider.slang");
+    const ShaderRequestView diffSourceView(diffSource);
+    const auto idDiffSource = slangShaderRequestIdentity(diffSourceView.desc(), log);
+    ASSERT_TRUE(idDiffSource) << log;
+    EXPECT_NE(*idExplicitHash, *idDiffSource);
+
+    auto diffOrder = moved;
+    std::swap(diffOrder.linkProviders[0], diffOrder.linkProviders[1]);
+    const ShaderRequestView diffOrderView(diffOrder);
+    const auto idDiffOrder = slangShaderRequestIdentity(diffOrderView.desc(), log);
+    ASSERT_TRUE(idDiffOrder) << log;
+    EXPECT_NE(*idExplicitHash, *idDiffOrder);
+
+    auto diffMacro = moved;
+    diffMacro.defines = {{"EXTRA_BIAS", "2"}};
+    const ShaderRequestView diffMacroView(diffMacro);
+    const auto idDiffMacro = slangShaderRequestIdentity(diffMacroView.desc(), log);
+    ASSERT_TRUE(idDiffMacro) << log;
+    EXPECT_NE(*idExplicitHash, *idDiffMacro);
+
+    auto nativeA = moved;
+    nativeA.descriptorHeapMode = SlangDescriptorHeapMode::Native;
+    nativeA.descriptorHeapStrides = {64, 32};
+    const ShaderRequestView nativeAView(nativeA);
+    const auto idNativeA = slangShaderRequestIdentity(nativeAView.desc(), log);
+    ASSERT_TRUE(idNativeA) << log;
+    EXPECT_NE(*idExplicitHash, *idNativeA);
+
+    auto nativeB = nativeA;
+    nativeB.descriptorHeapStrides = {128, 32};
+    const ShaderRequestView nativeBView(nativeB);
+    const auto idNativeB = slangShaderRequestIdentity(nativeBView.desc(), log);
+    ASSERT_TRUE(idNativeB) << log;
+    EXPECT_NE(*idNativeA, *idNativeB);
+
+    // Boundary rejections: stale/mismatched hash, duplicate names, empty module/source, file-backed hash/path.
+    auto expectInvalid = [&](SlangShaderDesc badDesc) {
+        log.clear();
+        const auto identity = slangShaderRequestIdentity(badDesc, log);
+        EXPECT_FALSE(identity);
+        EXPECT_EQ(identity.error(), Error::InvalidArgument);
+        EXPECT_FALSE(log.empty());
+    };
+    SlangLinkProviderDesc mismatchedHash{.moduleName = "MemProvider", .sourceCode = "module MemProvider;\n", .contentHash = 12345u};
+    auto bad = desc; bad.linkProviders = std::span(&mismatchedHash, 1); expectInvalid(bad);
+    SlangLinkProviderDesc emptyName{.moduleName = ""};
+    bad.linkProviders = std::span(&emptyName, 1); expectInvalid(bad);
+    SlangLinkProviderDesc dupPrimary{.moduleName = "Consumer"};
+    bad.linkProviders = std::span(&dupPrimary, 1); expectInvalid(bad);
+    SlangLinkProviderDesc dupProviders[2]{{.moduleName = "Dup"}, {.moduleName = "Dup"}};
+    bad.linkProviders = dupProviders; expectInvalid(bad);
+    SlangLinkProviderDesc emptySource{.moduleName = "EmptySrc", .sourceCode = ""};
+    bad.linkProviders = std::span(&emptySource, 1); expectInvalid(bad);
+    SlangLinkProviderDesc fileWithHash{.moduleName = "FileWithHash", .contentHash = 99u};
+    bad.linkProviders = std::span(&fileWithHash, 1); expectInvalid(bad);
+    SlangLinkProviderDesc fileWithPath{.moduleName = "FileWithPath", .sourcePath = "virtual/x.slang"};
+    bad.linkProviders = std::span(&fileWithPath, 1); expectInvalid(bad);
+}
+
+TEST(ShaderModuleIRCache, CodecRejectsMalformedAndStaleEnvelopes)
+{
+    ShaderNamespaceProof fileProof{
+        .schemaVersion = 3,
+        .compilerProducerIdentity = 0x123456789abcdef0ull,
+        .roots = {{.absolutePath = "C:/Shaders", .exists = true, .recursive = true, .complete = false}},
+        .actualReads = {{.canonicalPath = "C:/Shaders/Consumer.slang", .byteSize = 64, .contentHash = 0x42ull}},
+    };
+    ShaderNamespaceProof memProof = fileProof;
+    memProof.actualReads.clear();
+    const std::vector<uint8_t> sampleIR{0x53, 0x4c, 0x4e, 0x47, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+
+    // File-backed module rejects empty actualReads; in-memory module allows empty actualReads.
+    EXPECT_TRUE(slang_module_ir_cache::encode(0xaa, false, "C:/Shaders/Consumer.slang", memProof, sampleIR).empty());
+    const auto fileEncoded = slang_module_ir_cache::encode(0xaa, false, "C:/Shaders/Consumer.slang", fileProof, sampleIR);
+    ASSERT_FALSE(fileEncoded.empty());
+    const auto memEncoded = slang_module_ir_cache::encode(0xbb, true, "__metallic_provider__/P.slang", memProof, sampleIR);
+    ASSERT_FALSE(memEncoded.empty());
+
+    slang_module_ir_cache::CachedModuleIRPayload decoded;
+    const auto acceptSame = [](const ShaderNamespaceProof& cached, bool, ShaderNamespaceProof& current) {
+        current = cached;
+        return true;
+    };
+    ASSERT_TRUE(slang_module_ir_cache::decode(fileEncoded, 0xaa, acceptSame, decoded));
+    EXPECT_FALSE(decoded.inMemorySource);
+    EXPECT_EQ(decoded.recordedModulePath, "C:/Shaders/Consumer.slang");
+    EXPECT_EQ(decoded.irBytes, sampleIR);
+
+    ASSERT_TRUE(slang_module_ir_cache::decode(memEncoded, 0xbb, acceptSame, decoded));
+    EXPECT_TRUE(decoded.inMemorySource);
+    EXPECT_EQ(decoded.recordedModulePath, "__metallic_provider__/P.slang");
+    EXPECT_EQ(decoded.irBytes, sampleIR);
+
+    // Reject wrong key hash, corrupted checksum, truncated envelope, and stale proof.
+    EXPECT_FALSE(slang_module_ir_cache::decode(fileEncoded, 0xac, acceptSame, decoded));
+    auto corrupted = fileEncoded;
+    corrupted.back() ^= 0xffu;
+    EXPECT_FALSE(slang_module_ir_cache::decode(corrupted, 0xaa, acceptSame, decoded));
+    EXPECT_FALSE(slang_module_ir_cache::decode(std::span(fileEncoded).subspan(0, fileEncoded.size() - 1), 0xaa, acceptSame, decoded));
+    const auto rejectStale = [](const ShaderNamespaceProof&, bool, ShaderNamespaceProof&) { return false; };
+    EXPECT_FALSE(slang_module_ir_cache::decode(fileEncoded, 0xaa, rejectStale, decoded));
+}
+
+TEST(ShaderModuleIRCache, ReusesConsumerIRAcrossProvidersWithBitExactSpirvAndInvalidatesOnAllChanges)
+{
+#ifndef _WIN32
+    GTEST_SKIP() << "Persistent V3 source proof and module IR cache qualification require Windows notifications";
+#else
+    WarmupDirectory directory;
+    const auto source = directory.path / "source";
+    const auto cache = directory.path / "cache";
+    const auto irCache = directory.path / "ir-cache";
+
+    writeText(source / "SharedMath.slang",
+        "#language slang 2026\n"
+        "module SharedMath;\n"
+        "public uint sharedBias() { return 10u; }\n");
+    writeText(source / "ProviderHelper.slang",
+        "#language slang 2026\n"
+        "module ProviderHelper;\n"
+        "public static const uint kHelperMultiplier = 3u;\n");
+    writeText(source / "FileProvider.slang",
+        "#language slang 2026\n"
+        "module FileProvider;\n"
+        "import ProviderHelper;\n"
+        "export static const uint kProviderScale = kHelperMultiplier + 2u;\n");
+    writeText(source / "Consumer.slang",
+        "#language slang 2026\n"
+        "module Consumer;\n"
+        "import ShaderCore;\n"
+        "import SharedMath;\n"
+        "using Metallic;\n"
+        "extern static const uint kProviderScale;\n"
+        "struct ConsumerPush { uint outputBuffer; };\n"
+        "#ifndef EXTRA_BIAS\n"
+        "#define EXTRA_BIAS 0u\n"
+        "#endif\n"
+        "[shader(\"compute\")]\n"
+        "[numthreads(1, 1, 1)]\n"
+        "void computeMain(uint3 id : SV_DispatchThreadID, uniform ConsumerPush push)\n"
+        "{\n"
+        "    let output = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.outputBuffer));\n"
+        "    output[id.x] = sharedBias() * kProviderScale + EXTRA_BIAS;\n"
+        "}\n");
+
+    const std::string sourcePath = source.string();
+    const std::string cachePath = cache.string();
+    const std::string irCachePath = irCache.string();
+
+    const auto compileFresh = [&](const ShaderRequest& request) -> std::vector<uint32_t> {
+        const ShaderRequestView view(request);
+        std::string log;
+        const auto result = compileSlangShaderToSpirv(view.desc(), {.enableDiskCache = false}, log);
+        EXPECT_TRUE(result) << log;
+        return result ? result->spirv : std::vector<uint32_t>{};
+    };
+
+    const SlangShaderCacheOptions irOptions{
+        .cacheDirectory = cachePath.c_str(),
+        .enableDiskCache = true,
+        .enableModuleIRCache = true,
+        .moduleIRCacheDirectory = irCachePath.c_str(),
+    };
+
+    auto makeRequest = [&](ShaderLinkProvider provider,
+                           std::vector<std::pair<std::string, std::string>> defines = {},
+                           SlangDescriptorHeapMode heapMode = SlangDescriptorHeapMode::Mapped,
+                           DescriptorHeapShaderStrides strides = {}) {
+        return ShaderRequest{
+            .module = "Consumer",
+            .entry = "computeMain",
+            .defines = std::move(defines),
+            .searchPath = sourcePath,
+            .descriptorHeapMode = heapMode,
+            .descriptorHeapStrides = strides,
+            .optimizationLevel = SlangShaderOptimizationLevel::O1,
+            .linkProviders = {std::move(provider)},
+        };
+    };
+
+    // 1. Cold compile with in-memory Provider v1 populates Consumer & Provider IR caches.
+    const auto reqMemV1 = makeRequest(ShaderLinkProvider::fromSource(
+        "MemProvider", "#language slang 2026\nmodule MemProvider;\nexport static const uint kProviderScale = 7u;\n"));
+    std::string log;
+    const auto memV1 = compileSlangShaderToSpirv(ShaderRequestView(reqMemV1).desc(), irOptions, log);
+    ASSERT_TRUE(memV1) << log;
+    EXPECT_FALSE(memV1->metrics.cacheHit);
+    EXPECT_EQ(memV1->metrics.moduleIRCacheHits, 0u);
+    EXPECT_EQ(memV1->metrics.moduleIRCacheMisses, 2u);
+    EXPECT_GT(memV1->metrics.moduleIRSerializeTimeNanoseconds, 0u);
+    EXPECT_EQ(memV1->spirv, compileFresh(reqMemV1));
+
+    // 2. Switching in-memory provider source invalidates SPIR-V & Provider IR, while REUSING Consumer IR.
+    const auto reqMemV2 = makeRequest(ShaderLinkProvider::fromSource(
+        "MemProvider", "#language slang 2026\nmodule MemProvider;\nexport static const uint kProviderScale = 13u;\n"));
+    const auto memV2 = compileSlangShaderToSpirv(ShaderRequestView(reqMemV2).desc(), irOptions, log);
+    ASSERT_TRUE(memV2) << log;
+    EXPECT_FALSE(memV2->metrics.cacheHit);
+    EXPECT_EQ(memV2->metrics.moduleIRCacheHits, 1u);
+    EXPECT_EQ(memV2->metrics.moduleIRCacheMisses, 1u);
+    EXPECT_NE(memV2->spirv, memV1->spirv);
+    EXPECT_EQ(memV2->spirv, compileFresh(reqMemV2));
+
+    // 3. File-backed provider reuses Consumer IR, caches FileProvider IR, and hits SPIR-V cache on repeat.
+    const auto reqFile = makeRequest(ShaderLinkProvider::fromModule("FileProvider"));
+    const auto fileFirst = compileSlangShaderToSpirv(ShaderRequestView(reqFile).desc(), irOptions, log);
+    ASSERT_TRUE(fileFirst) << log;
+    EXPECT_FALSE(fileFirst->metrics.cacheHit);
+    EXPECT_EQ(fileFirst->metrics.moduleIRCacheHits, 1u);
+    EXPECT_EQ(fileFirst->metrics.moduleIRCacheMisses, 1u);
+    EXPECT_EQ(fileFirst->spirv, compileFresh(reqFile));
+
+    const auto fileWarm = compileSlangShaderToSpirv(ShaderRequestView(reqFile).desc(), irOptions, log);
+    ASSERT_TRUE(fileWarm) << log;
+    EXPECT_TRUE(fileWarm->metrics.cacheHit);
+    EXPECT_FALSE(fileWarm->metrics.compilerExecuted);
+    EXPECT_EQ(fileWarm->spirv, fileFirst->spirv);
+
+    // 4. Editing FileProvider.slang invalidates SPIR-V and FileProvider IR while still reusing Consumer IR.
+    writeText(source / "FileProvider.slang",
+        "#language slang 2026\n"
+        "module FileProvider;\n"
+        "import ProviderHelper;\n"
+        "export static const uint kProviderScale = kHelperMultiplier + 19u;\n");
+    const auto fileEdited = compileSlangShaderToSpirv(ShaderRequestView(reqFile).desc(), irOptions, log);
+    ASSERT_TRUE(fileEdited) << log;
+    EXPECT_FALSE(fileEdited->metrics.cacheHit);
+    EXPECT_EQ(fileEdited->metrics.moduleIRCacheHits, 1u);
+    EXPECT_EQ(fileEdited->metrics.moduleIRCacheMisses, 1u);
+    EXPECT_NE(fileEdited->spirv, fileFirst->spirv);
+    EXPECT_EQ(fileEdited->spirv, compileFresh(reqFile));
+
+    // 5. Editing ProviderHelper.slang (transitive dependency of FileProvider) invalidates SPIR-V and FileProvider IR.
+    writeText(source / "ProviderHelper.slang",
+        "#language slang 2026\n"
+        "module ProviderHelper;\n"
+        "public static const uint kHelperMultiplier = 29u;\n");
+    const auto helperEditedForFile = compileSlangShaderToSpirv(ShaderRequestView(reqFile).desc(), irOptions, log);
+    ASSERT_TRUE(helperEditedForFile) << log;
+    EXPECT_FALSE(helperEditedForFile->metrics.cacheHit);
+    EXPECT_EQ(helperEditedForFile->metrics.moduleIRCacheHits, 1u);
+    EXPECT_EQ(helperEditedForFile->metrics.moduleIRCacheMisses, 1u);
+    EXPECT_NE(helperEditedForFile->spirv, fileEdited->spirv);
+    EXPECT_EQ(helperEditedForFile->spirv, compileFresh(reqFile));
+
+    // 6. In-memory provider importing ProviderHelper.slang also invalidates when ProviderHelper.slang changes on disk.
+    const auto reqMemImport = makeRequest(ShaderLinkProvider::fromSource(
+        "MemImportProvider",
+        "#language slang 2026\nmodule MemImportProvider;\nimport ProviderHelper;\n"
+        "export static const uint kProviderScale = kHelperMultiplier + 41u;\n"));
+    const auto memImportBefore = compileSlangShaderToSpirv(ShaderRequestView(reqMemImport).desc(), irOptions, log);
+    ASSERT_TRUE(memImportBefore) << log;
+    EXPECT_FALSE(memImportBefore->metrics.cacheHit);
+    EXPECT_EQ(memImportBefore->metrics.moduleIRCacheHits, 1u);
+    EXPECT_EQ(memImportBefore->metrics.moduleIRCacheMisses, 1u);
+    EXPECT_EQ(memImportBefore->spirv, compileFresh(reqMemImport));
+
+    writeText(source / "ProviderHelper.slang",
+        "#language slang 2026\n"
+        "module ProviderHelper;\n"
+        "public static const uint kHelperMultiplier = 53u;\n");
+    const auto memImportAfter = compileSlangShaderToSpirv(ShaderRequestView(reqMemImport).desc(), irOptions, log);
+    ASSERT_TRUE(memImportAfter) << log;
+    EXPECT_FALSE(memImportAfter->metrics.cacheHit);
+    EXPECT_EQ(memImportAfter->metrics.moduleIRCacheHits, 1u);
+    EXPECT_EQ(memImportAfter->metrics.moduleIRCacheMisses, 1u);
+    EXPECT_NE(memImportAfter->spirv, memImportBefore->spirv);
+    EXPECT_EQ(memImportAfter->spirv, compileFresh(reqMemImport));
+
+    // 7. Editing SharedMath.slang (transitive dependency of Consumer) invalidates BOTH SPIR-V and Consumer IR.
+    writeText(source / "SharedMath.slang",
+        "#language slang 2026\n"
+        "module SharedMath;\n"
+        "public uint sharedBias() { return 77u; }\n");
+    const auto consumerDepEdited = compileSlangShaderToSpirv(ShaderRequestView(reqMemV1).desc(), irOptions, log);
+    ASSERT_TRUE(consumerDepEdited) << log;
+    EXPECT_FALSE(consumerDepEdited->metrics.cacheHit);
+    // Consumer IR must miss (SharedMath changed); MemProvider v1 has no dependency on SharedMath so it may hit.
+    EXPECT_GE(consumerDepEdited->metrics.moduleIRCacheMisses, 1u);
+    EXPECT_NE(consumerDepEdited->spirv, memV1->spirv);
+    EXPECT_EQ(consumerDepEdited->spirv, compileFresh(reqMemV1));
+
+    // 8. Macro and Native Descriptor ABI changes separate Module IR cache keys cleanly.
+    const auto reqMacro = makeRequest(ShaderLinkProvider::fromModule("FileProvider"), {{"EXTRA_BIAS", "5u"}});
+    const auto macroCompiled = compileSlangShaderToSpirv(ShaderRequestView(reqMacro).desc(), irOptions, log);
+    ASSERT_TRUE(macroCompiled) << log;
+    EXPECT_FALSE(macroCompiled->metrics.cacheHit);
+    EXPECT_EQ(macroCompiled->metrics.moduleIRCacheHits, 0u);
+    EXPECT_EQ(macroCompiled->metrics.moduleIRCacheMisses, 2u);
+    EXPECT_EQ(macroCompiled->spirv, compileFresh(reqMacro));
+
+    const auto reqNative64 = makeRequest(ShaderLinkProvider::fromModule("FileProvider"), {},
+        SlangDescriptorHeapMode::Native, {.resource = 64, .sampler = 32});
+    const auto native64 = compileSlangShaderToSpirv(ShaderRequestView(reqNative64).desc(), irOptions, log);
+    ASSERT_TRUE(native64) << log;
+    EXPECT_FALSE(native64->metrics.cacheHit);
+    EXPECT_EQ(native64->metrics.moduleIRCacheHits, 0u);
+    EXPECT_EQ(native64->metrics.moduleIRCacheMisses, 2u);
+    EXPECT_EQ(native64->spirv, compileFresh(reqNative64));
+
+    const auto reqNative128 = makeRequest(ShaderLinkProvider::fromModule("FileProvider"), {},
+        SlangDescriptorHeapMode::Native, {.resource = 128, .sampler = 32});
+    const auto native128 = compileSlangShaderToSpirv(ShaderRequestView(reqNative128).desc(), irOptions, log);
+    ASSERT_TRUE(native128) << log;
+    EXPECT_FALSE(native128->metrics.cacheHit);
+    EXPECT_EQ(native128->metrics.moduleIRCacheHits, 0u);
+    EXPECT_EQ(native128->metrics.moduleIRCacheMisses, 2u);
+    EXPECT_NE(native128->spirv, native64->spirv);
+    EXPECT_EQ(native128->spirv, compileFresh(reqNative128));
+
+    // 9. Corrupted .mtlir files are rejected and recovered cleanly from source.
+    size_t corruptedCount = 0;
+    for (const auto& entry : fs::directory_iterator(irCache)) {
+        if (entry.path().extension() == ".mtlir") {
+            auto bytes = read(entry.path());
+            if (!bytes.empty()) {
+                bytes.back() ^= 0x5au;
+                writeFile(entry.path(), bytes);
+                ++corruptedCount;
+            }
+        }
+    }
+    ASSERT_GT(corruptedCount, 0u);
+    const auto reqRecovered = makeRequest(ShaderLinkProvider::fromSource(
+        "MemRecovery", "#language slang 2026\nmodule MemRecovery;\nexport static const uint kProviderScale = 97u;\n"));
+    const auto recovered = compileSlangShaderToSpirv(ShaderRequestView(reqRecovered).desc(), irOptions, log);
+    ASSERT_TRUE(recovered) << log;
+    EXPECT_FALSE(recovered->metrics.cacheHit);
+    EXPECT_EQ(recovered->metrics.moduleIRCacheHits, 0u);
+    EXPECT_EQ(recovered->metrics.moduleIRCacheMisses, 2u);
+    EXPECT_EQ(recovered->spirv, compileFresh(reqRecovered));
+#endif
 }
 } // namespace

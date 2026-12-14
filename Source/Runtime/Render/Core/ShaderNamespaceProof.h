@@ -74,10 +74,10 @@ inline bool isSafeProofPath(std::string_view text, bool relative)
     return true;
 }
 
-inline bool isWellFormedNamespaceProof(const ShaderNamespaceProof& proof)
+inline bool isWellFormedNamespaceProof(const ShaderNamespaceProof& proof, bool allowEmptyReads = false)
 {
     if (proof.schemaVersion != 3 || proof.compilerProducerIdentity == 0 || proof.roots.empty() || proof.roots.size() > 128 ||
-        proof.actualReads.empty() || proof.actualReads.size() > 4096 || proof.negativeLookupPaths.size() > 65536) { return false; }
+        (!allowEmptyReads && proof.actualReads.empty()) || proof.actualReads.size() > 4096 || proof.negativeLookupPaths.size() > 65536) { return false; }
     std::vector<std::string> rootNames;
     for (const auto& root : proof.roots) {
         if (!isSafeProofPath(root.absolutePath, false) || (!root.exists &&
@@ -107,9 +107,9 @@ inline bool isWellFormedNamespaceProof(const ShaderNamespaceProof& proof)
 // The current proof is produced from an independently complete validated
 // immutable epoch. A newly created higher-precedence file resolves a recorded
 // negative lookup before old positive dependency hashes can qualify it.
-inline bool namespaceProofMatches(const ShaderNamespaceProof& cached, const ShaderNamespaceProof& current)
+inline bool namespaceProofMatches(const ShaderNamespaceProof& cached, const ShaderNamespaceProof& current, bool allowEmptyReads = false)
 {
-    return isWellFormedNamespaceProof(cached) && isWellFormedNamespaceProof(current) && cached == current;
+    return isWellFormedNamespaceProof(cached, allowEmptyReads) && isWellFormedNamespaceProof(current, allowEmptyReads) && cached == current;
 }
 
 } // namespace metallic::render

@@ -51,9 +51,9 @@ struct Cursor {
     }
 };
 
-inline Bytes encodeProof(const ShaderNamespaceProof& proof)
+inline Bytes encodeProof(const ShaderNamespaceProof& proof, bool allowEmptyReads = false)
 {
-    if (!isWellFormedNamespaceProof(proof)) { return {}; }
+    if (!isWellFormedNamespaceProof(proof, allowEmptyReads)) { return {}; }
     Bytes bytes;
     integer(bytes, proof.schemaVersion, 4); integer(bytes, proof.compilerProducerIdentity, 8);
     integer(bytes, proof.roots.size(), 4);
@@ -70,7 +70,7 @@ inline Bytes encodeProof(const ShaderNamespaceProof& proof)
     return bytes.size() <= kMaximumProofBytes ? bytes : Bytes{};
 }
 
-inline bool decodeProof(std::span<const uint8_t> bytes, ShaderNamespaceProof& output)
+inline bool decodeProof(std::span<const uint8_t> bytes, ShaderNamespaceProof& output, bool allowEmptyReads = false)
 {
     output = {};
     if (bytes.empty() || bytes.size() > kMaximumProofBytes) { return false; }
@@ -98,7 +98,7 @@ inline bool decodeProof(std::span<const uint8_t> bytes, ShaderNamespaceProof& ou
         }
         proof.roots.push_back(std::move(root));
     }
-    if (!cursor.integer(count, 4) || !count || count > 4096) { return false; }
+    if (!cursor.integer(count, 4) || (!allowEmptyReads && !count) || count > 4096) { return false; }
     for (size_t index = 0; index < count; ++index) {
         ShaderSourceReadProof read;
         if (!cursor.text(read.canonicalPath) || !cursor.integer(read.byteSize, 8) || !cursor.integer(read.contentHash, 8)) { return false; }
@@ -110,7 +110,7 @@ inline bool decodeProof(std::span<const uint8_t> bytes, ShaderNamespaceProof& ou
         if (!cursor.text(path)) { return false; }
         proof.negativeLookupPaths.push_back(std::move(path));
     }
-    if (cursor.offset != bytes.size() || !isWellFormedNamespaceProof(proof)) { return false; }
+    if (cursor.offset != bytes.size() || !isWellFormedNamespaceProof(proof, allowEmptyReads)) { return false; }
     output = std::move(proof);
     return true;
 }

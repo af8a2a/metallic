@@ -14,11 +14,17 @@
 namespace metallic::render {
 
 struct OwnedSlangRequest {
+    struct OwnedLinkProvider {
+        std::optional<std::string> module, sourcePath, sourceCode;
+        uint64_t contentHash = 0;
+    };
     std::optional<std::string> module, entry, searchPath, profile;
     std::vector<std::optional<std::string>> additionalPaths, capabilities;
     std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>> macros;
+    std::vector<OwnedLinkProvider> linkProviders;
     std::vector<const char*> pathPointers, capabilityPointers;
     std::vector<SlangMacroDefine> macroPointers;
+    std::vector<SlangLinkProviderDesc> linkProviderPointers;
     SlangShaderDesc descriptor{};
 
     explicit OwnedSlangRequest(const SlangShaderDesc& input)
@@ -31,9 +37,24 @@ struct OwnedSlangRequest {
         for (const auto* path : input.additionalSearchPaths) { additionalPaths.push_back(copy(path)); }
         for (const auto* capability : input.capabilities) { capabilities.push_back(copy(capability)); }
         for (const auto& macro : input.macroDefines) { macros.emplace_back(copy(macro.name), copy(macro.value)); }
+        for (const auto& provider : input.linkProviders) {
+            OwnedLinkProvider owned{copy(provider.moduleName), copy(provider.sourcePath), copy(provider.sourceCode), provider.contentHash};
+            if (owned.sourceCode && !owned.contentHash) {
+                owned.contentHash = slangLinkProviderContentHash(*owned.sourceCode);
+            }
+            linkProviders.push_back(std::move(owned));
+        }
         for (const auto& path : additionalPaths) { pathPointers.push_back(path ? path->c_str() : nullptr); }
         for (const auto& capability : capabilities) { capabilityPointers.push_back(capability ? capability->c_str() : nullptr); }
         for (const auto& [name, value] : macros) { macroPointers.push_back({name ? name->c_str() : nullptr, value ? value->c_str() : nullptr}); }
+        for (const auto& provider : linkProviders) {
+            linkProviderPointers.push_back({
+                .moduleName = provider.module ? provider.module->c_str() : nullptr,
+                .sourcePath = provider.sourcePath ? provider.sourcePath->c_str() : nullptr,
+                .sourceCode = provider.sourceCode ? provider.sourceCode->c_str() : nullptr,
+                .contentHash = provider.contentHash,
+            });
+        }
         descriptor = input;
         descriptor.moduleName = module ? module->c_str() : nullptr;
         descriptor.entryPointName = entry ? entry->c_str() : nullptr;
@@ -42,6 +63,7 @@ struct OwnedSlangRequest {
         descriptor.additionalSearchPaths = pathPointers;
         descriptor.capabilities = capabilityPointers;
         descriptor.macroDefines = macroPointers;
+        descriptor.linkProviders = linkProviderPointers;
     }
     OwnedSlangRequest(const OwnedSlangRequest&) = delete;
     OwnedSlangRequest& operator=(const OwnedSlangRequest&) = delete;
