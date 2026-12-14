@@ -548,7 +548,7 @@ struct MaterialValueIRBuilder
         if (node.op == MaterialValueOp::TextureSample || node.op == MaterialValueOp::TextureSampleLinear) {
             require(value.contains("texture") && value["texture"].is_string() && value.contains("footprint") && value["footprint"].is_string(),
                 "TextureSample requires a texture slot and explicit footprint");
-            const std::array<std::string_view, kMaterialValueTextureSlotCount> slots{
+            static constexpr std::array<std::string_view, kMaterialValueTextureSlotCount> slots{
                 "baseColor", "metallicRoughness", "normal", "occlusion", "emissive", "specular",
                 "custom0", "custom1", "custom2", "custom3", "custom4", "custom5", "custom6", "custom7"};
             const auto slot = std::find(slots.begin(), slots.end(), value["texture"].get<std::string>());
@@ -741,14 +741,38 @@ void MaterialValueIR::finalize()
     // Compact live nodes in root/dependency order. Definition names, unreachable
     // nodes and source insertion order never enter executable identity.
     const auto source = std::move(nodes_);
-    nodes_.clear(); std::map<uint32_t, uint32_t> remap;
-    std::function<uint32_t(uint32_t)> visit = [&](uint32_t id) {
-        if (const auto found = remap.find(id); found != remap.end()) { return found->second; }
-        auto node = source.at(id);
-        for (uint32_t i = 0; i < node.operandCount; ++i) { node.operands[i] = visit(node.operands[i]); }
-        const auto target = uint32_t(nodes_.size()); nodes_.push_back(node); remap.emplace(id, target); return target;
-    };
-    for (auto& [name, id] : outputs_) { id = visit(id); }
+    nodes_.clear();
+    std::map<uint32_t, uint32_t> remap;
+    std::vector<std::pair<uint32_t, bool>> stack;
+    stack.reserve(source.size() * 2);
+    for (auto& [name, outputId] : outputs_) {
+        if (!remap.contains(outputId)) {
+            stack.emplace_back(outputId, false);
+            while (!stack.empty()) {
+                const auto [id, expanded] = stack.back();
+                stack.pop_back();
+                if (remap.contains(id)) { continue; }
+                const auto& node = source.at(id);
+                if (!expanded) {
+                    stack.emplace_back(id, true);
+                    for (uint32_t i = node.operandCount; i-- > 0;) {
+                        if (!remap.contains(node.operands[i])) {
+                            stack.emplace_back(node.operands[i], false);
+                        }
+                    }
+                } else {
+                    auto compacted = node;
+                    for (uint32_t i = 0; i < compacted.operandCount; ++i) {
+                        compacted.operands[i] = remap.at(compacted.operands[i]);
+                    }
+                    const auto target = static_cast<uint32_t>(nodes_.size());
+                    nodes_.push_back(compacted);
+                    remap.emplace(id, target);
+                }
+            }
+        }
+        outputId = remap.at(outputId);
+    }
     usage_ = {};
     Json encoded = Json::array();
     for (const auto& node : nodes_) {

@@ -2,11 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <limits>
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 #include <json.hpp>
 
 namespace metallic::render {
@@ -161,26 +161,52 @@ ReducedSlabBranch reduceLayerBranch(const ReducedSlabBranch& top, const ReducedS
 
 uint32_t validateReducedBranchCustomKernel(std::span<const MaterialClosureNode> nodes, uint32_t nodeId)
 {
-    const auto& node = nodes[nodeId];
-    if (node.op == MaterialClosureOp::Slab) {
-        return static_cast<uint32_t>(std::lround(node.slab.fuzzColor[3]));
+    std::vector<std::pair<uint32_t, bool>> stack{{nodeId, false}};
+    std::vector<uint32_t> kernels(nodes.size(), 0);
+    while (!stack.empty()) {
+        const auto [id, expanded] = stack.back();
+        stack.pop_back();
+        const auto& node = nodes[id];
+        if (node.op == MaterialClosureOp::Slab) {
+            kernels[id] = static_cast<uint32_t>(std::lround(node.slab.fuzzColor[3]));
+        } else if (!expanded) {
+            stack.emplace_back(id, true);
+            stack.emplace_back(node.operands[1], false);
+            stack.emplace_back(node.operands[0], false);
+        } else {
+            const uint32_t leftKernel = kernels[node.operands[0]];
+            const uint32_t rightKernel = kernels[node.operands[1]];
+            require(leftKernel == rightKernel,
+                "DualSlabClosure: cannot reduce mixed custom closure kernels at " + describeClosureNode(id, node));
+            kernels[id] = leftKernel;
+        }
     }
-    const uint32_t leftKernel = validateReducedBranchCustomKernel(nodes, node.operands[0]);
-    const uint32_t rightKernel = validateReducedBranchCustomKernel(nodes, node.operands[1]);
-    require(leftKernel == rightKernel,
-        "DualSlabClosure: cannot reduce mixed custom closure kernels at " + describeClosureNode(nodeId, node));
-    return leftKernel;
+    return kernels[nodeId];
 }
 
 ReducedSlabBranch evaluateReducedBranch(std::span<const MaterialClosureNode> nodes, uint32_t nodeId)
 {
-    const auto& node = nodes[nodeId];
-    if (node.op == MaterialClosureOp::Slab) {
-        return {node.slab, node.normalBasis != 0};
+    std::vector<std::pair<uint32_t, bool>> stack{{nodeId, false}};
+    std::vector<ReducedSlabBranch> results(nodes.size());
+    while (!stack.empty()) {
+        const auto [id, expanded] = stack.back();
+        stack.pop_back();
+        const auto& node = nodes[id];
+        if (node.op == MaterialClosureOp::Slab) {
+            results[id] = {node.slab, node.normalBasis != 0};
+        } else if (!expanded) {
+            stack.emplace_back(id, true);
+            stack.emplace_back(node.operands[1], false);
+            stack.emplace_back(node.operands[0], false);
+        } else {
+            const auto& a = results[node.operands[0]];
+            const auto& b = results[node.operands[1]];
+            results[id] = node.op == MaterialClosureOp::Mix
+                ? reduceMixBranch(a, b, node.weight)
+                : reduceLayerBranch(a, b);
+        }
     }
-    const auto a = evaluateReducedBranch(nodes, node.operands[0]);
-    const auto b = evaluateReducedBranch(nodes, node.operands[1]);
-    return node.op == MaterialClosureOp::Mix ? reduceMixBranch(a, b, node.weight) : reduceLayerBranch(a, b);
+    return results[nodeId];
 }
 } // namespace
 
@@ -302,18 +328,18 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
     if (metric.closureRecordCount > profile.maxClosures) {
         uint32_t seenClosures = 0;
         uint32_t offendingIndex = rootIndex;
-        bool found = false;
-        std::function<void(uint32_t)> findOverflowClosure = [&](uint32_t idx) {
-            if (found) { return; }
+        std::vector<uint32_t> stack{rootIndex};
+        while (!stack.empty()) {
+            const uint32_t idx = stack.back();
+            stack.pop_back();
             const auto& n = nodes[idx];
             if (n.op == MaterialClosureOp::Slab) {
-                if (++seenClosures > profile.maxClosures) { offendingIndex = idx; found = true; }
-                return;
+                if (++seenClosures > profile.maxClosures) { offendingIndex = idx; break; }
+                continue;
             }
-            findOverflowClosure(n.operands[0]);
-            findOverflowClosure(n.operands[1]);
-        };
-        findOverflowClosure(rootIndex);
+            stack.push_back(n.operands[1]);
+            stack.push_back(n.operands[0]);
+        }
         throw std::invalid_argument("RealtimeBackendProfile: maxClosures exceeded (" +
             std::to_string(metric.closureRecordCount) + " > " + std::to_string(profile.maxClosures) +
             "; offending " + describeClosureNode(offendingIndex, nodes[offendingIndex]) + ")");
@@ -321,16 +347,21 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
     if (metric.operatorCount > profile.maxOperators) {
         uint32_t seenOperators = 0;
         uint32_t offendingIndex = rootIndex;
-        bool found = false;
-        std::function<void(uint32_t)> findOverflowOperator = [&](uint32_t idx) {
-            if (found) { return; }
+        std::vector<std::pair<uint32_t, bool>> stack{{rootIndex, false}};
+        while (!stack.empty()) {
+            const auto [idx, expanded] = stack.back();
+            stack.pop_back();
             const auto& n = nodes[idx];
-            if (n.op == MaterialClosureOp::Slab) { return; }
-            findOverflowOperator(n.operands[0]);
-            findOverflowOperator(n.operands[1]);
-            if (!found && ++seenOperators > profile.maxOperators) { offendingIndex = idx; found = true; }
-        };
-        findOverflowOperator(rootIndex);
+            if (n.op == MaterialClosureOp::Slab) { continue; }
+            if (!expanded) {
+                stack.emplace_back(idx, true);
+                stack.emplace_back(n.operands[1], false);
+                stack.emplace_back(n.operands[0], false);
+            } else if (++seenOperators > profile.maxOperators) {
+                offendingIndex = idx;
+                break;
+            }
+        }
         throw std::invalid_argument("RealtimeBackendProfile: maxOperators exceeded (" +
             std::to_string(metric.operatorCount) + " > " + std::to_string(profile.maxOperators) +
             "; offending " + describeClosureNode(offendingIndex, nodes[offendingIndex]) + ")");

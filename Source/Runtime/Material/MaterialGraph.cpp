@@ -1,15 +1,16 @@
 #include "Runtime/Material/MaterialGraph.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <fstream>
-#include <functional>
 #include <iomanip>
 #include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 
 namespace metallic::material {
 namespace {
@@ -440,27 +441,165 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
         std::map<uint32_t, ClosureOrigin> closureOrigins;
         std::set<uint32_t> active, done;
         std::map<uint32_t, Json> surfaces;
-        std::function<Json(uint32_t)> visit;
-        const auto input = [&](const Json& value, bool surface) -> Json {
+        static const std::map<std::string, std::pair<const char*, int>> kMathOps{
+            {"add", {"add", 2}}, {"subtract", {"sub", 2}}, {"multiply", {"mul", 2}}, {"divide", {"div", 2}},
+            {"pow", {"pow", 2}}, {"min", {"min", 2}}, {"max", {"max", 2}}, {"step", {"step", 2}},
+            {"dot", {"dot", 2}}, {"cross", {"cross", 2}}, {"reflect", {"reflect", 2}}, {"distance", {"distance", 2}},
+            {"append", {"append", 2}},
+            {"lerp", {"mix", 3}}, {"clamp", {"clamp", 3}}, {"smoothstep", {"smoothstep", 3}},
+            {"select", {"select", 3}}, {"vec3", {"vec3", 3}},
+            {"sin", {"sin", 1}}, {"cos", {"cos", 1}}, {"sqrt", {"sqrt", 1}}, {"exp", {"exp", 1}},
+            {"floor", {"floor", 1}}, {"oneMinus", {"oneMinus", 1}}, {"fract", {"fract", 1}},
+            {"abs", {"abs", 1}}, {"saturate", {"saturate", 1}}, {"normalize", {"normalize", 1}},
+            {"length", {"length", 1}}};
+        static const std::array<const char*, 6> kOpenPbrCoreKeys{
+            "baseColor", "metallic", "roughness", "normalTS", "coatWeight", "coatRoughness"};
+        static const std::array<const char*, 10> kOpenPbrOptionalKeys{
+            "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent",
+            "subsurfaceWeight", "subsurfaceColor", "subsurfaceRadius", "baseDiffuseRoughness"};
+        const Json openPbrProtoInputs = makeMaterialGraphNode("OpenPBR", 0).at("inputs");
+
+        const auto collectInputDep = [&](const Json& value, bool surface, std::vector<uint32_t>& deps) {
             if (value.is_object() && value.contains("node")) {
                 require(value.size() == 1 && value["node"].is_number_integer(), "Invalid graph link");
-                const auto id = value["node"].get<int64_t>();
-                require(id > 0 && id <= 100000 && nodes.contains(static_cast<uint32_t>(id)), "Link references missing node");
-                const auto& source = descriptor(nodes.at(static_cast<uint32_t>(id)).at("kind").get<std::string>());
+                const auto targetId = value["node"].get<int64_t>();
+                require(targetId > 0 && targetId <= 100000 && nodes.contains(static_cast<uint32_t>(targetId)), "Link references missing node");
+                const auto& source = descriptor(nodes.at(static_cast<uint32_t>(targetId)).at("kind").get<std::string>());
                 require(source.surface == surface && source.kind != "Output", "Value / Surface pin type mismatch");
-                return visit(static_cast<uint32_t>(id));
+                deps.push_back(static_cast<uint32_t>(targetId));
+                return;
+            }
+            require(!surface, "Surface input must be linked");
+        };
+        const auto resolveInput = [&](const Json& value, bool surface) -> Json {
+            if (value.is_object() && value.contains("node")) {
+                const auto targetId = static_cast<uint32_t>(value["node"].get<int64_t>());
+                return surface ? surfaces.at(targetId) : Json{{"ref", "n" + std::to_string(targetId)}};
             }
             require(!surface, "Surface input must be linked");
             // Literals and read-only IR input expressions share the established validator.
             return value;
         };
-        visit = [&](uint32_t id) -> Json {
-            require(!active.contains(id), "Graph cycle at node " + std::to_string(id));
+
+        require(graph.at("output").is_number_integer(), "Output node ID must be an integer");
+        const auto rootValue = graph["output"].get<int64_t>();
+        require(rootValue > 0 && rootValue <= 100000, "Invalid output node ID");
+        const auto root = static_cast<uint32_t>(rootValue);
+        require(nodes.contains(root) && nodes.at(root).at("kind") == "Output", "Graph requires an Output root");
+        const auto& rootNode = nodes.at(root);
+        OutputMaterialSettings outputSettings;
+        if (rootNode.contains("alphaMode")) {
+            require(rootNode["alphaMode"].is_string(), "Output alphaMode must be a string");
+            outputSettings.alphaMode = rootNode["alphaMode"].get<std::string>();
+        }
+        if (rootNode.contains("thinFabricGrazing")) {
+            require(rootNode["thinFabricGrazing"].is_number(), "Output thinFabricGrazing must be numeric");
+            outputSettings.thinFabricGrazing = rootNode["thinFabricGrazing"].get<double>();
+        }
+        if (rootNode.contains("thinFabricDenier")) {
+            require(rootNode["thinFabricDenier"].is_number(), "Output thinFabricDenier must be numeric");
+            outputSettings.thinFabricDenier = rootNode["thinFabricDenier"].get<double>();
+        }
+
+        // Iterative post-order DFS prevents deep chains (up to 128 nodes) from overflowing
+        // default Debug thread stacks while preserving exact cycle and pin-type diagnostics.
+        struct VisitFrame
+        {
+            uint32_t id = 0;
+            bool expanded = false;
+        };
+        std::vector<VisitFrame> workStack;
+        workStack.reserve(nodes.size() * 2);
+        workStack.push_back(VisitFrame{root, false});
+        std::vector<uint32_t> deps;
+        deps.reserve(16);
+
+        while (!workStack.empty()) {
+            const VisitFrame frame = workStack.back();
+            workStack.pop_back();
+            const uint32_t id = frame.id;
             const auto& node = nodes.at(id);
             const auto kind = node.at("kind").get<std::string>();
-            if (done.contains(id)) { return descriptor(kind).surface ? surfaces.at(id) : Json{{"ref", "n" + std::to_string(id)}}; }
-            active.insert(id);
-            const auto get = [&](const char* name, bool surface = false) { return input(node.at("inputs").at(name), surface); };
+            const auto& nodeInputs = node.at("inputs");
+
+            if (!frame.expanded) {
+                if (done.contains(id)) { continue; }
+                require(!active.contains(id), "Graph cycle at node " + std::to_string(id));
+                active.insert(id);
+                workStack.push_back(VisitFrame{id, true});
+                deps.clear();
+
+                if (kind == "Constant" || kind == "Parameter" || kind == "UV" ||
+                    kind == "Position" || kind == "GeometryNormal" || kind == "BaseAlpha") {
+                    // Leaf nodes have no graph input dependencies.
+                } else if (kind == "Texture") {
+                    const auto footprint = node.value("footprint", "RayCone");
+                    require(footprint == "RayCone" || footprint == "ExplicitLOD", "Graph texture requires RayCone or ExplicitLOD");
+                    collectInputDep(nodeInputs.at("uv"), false, deps);
+                    collectInputDep(nodeInputs.at("lod"), false, deps);
+                } else if (kind == "Noise2D") {
+                    collectInputDep(nodeInputs.at("uv"), false, deps);
+                    collectInputDep(nodeInputs.at("scale"), false, deps);
+                } else if (kind == "NormalMap" || kind == "Swizzle") {
+                    collectInputDep(nodeInputs.at("value"), false, deps);
+                } else if (kind == "Math") {
+                    const auto op = node.at("operation").get<std::string>();
+                    const auto foundOp = kMathOps.find(op);
+                    require(foundOp != kMathOps.end(), "Unsupported Math operation " + op);
+                    collectInputDep(nodeInputs.at("a"), false, deps);
+                    if (foundOp->second.second > 1) { collectInputDep(nodeInputs.at("b"), false, deps); }
+                    if (foundOp->second.second > 2) { collectInputDep(nodeInputs.at("t"), false, deps); }
+                } else if (kind == "OpenPBR") {
+                    for (const char* key : kOpenPbrCoreKeys) { collectInputDep(nodeInputs.at(key), false, deps); }
+                    for (const char* key : kOpenPbrOptionalKeys) {
+                        if (nodeInputs.contains(key) && nodeInputs.at(key) != openPbrProtoInputs.at(key)) {
+                            collectInputDep(nodeInputs.at(key), false, deps);
+                        }
+                    }
+                } else if (kind == "DielectricCoat") {
+                    for (const char* key : {"ior", "roughness", "thickness", "absorption", "normalTS"}) {
+                        collectInputDep(nodeInputs.at(key), false, deps);
+                    }
+                } else if (kind == "CustomClosure") {
+                    const auto closureName = node.at("closure").get<std::string>();
+                    const auto registered = render::findCustomSurfaceClosure(closureName);
+                    require(registered.has_value(),
+                        "Node " + std::to_string(id) + ": unknown custom closure '" + closureName + "'");
+                    for (const auto& inputDesc : registered->inputs) {
+                        if (nodeInputs.contains(inputDesc.name)) {
+                            collectInputDep(nodeInputs.at(inputDesc.name), false, deps);
+                        }
+                    }
+                } else if (kind == "Slab") {
+                    if (nodeInputs.contains("reflectance") && !nodeInputs.contains("diffuseAlbedo")) {
+                        collectInputDep(nodeInputs.at("reflectance"), false, deps);
+                        if (nodeInputs.contains("opticalDepth")) { collectInputDep(nodeInputs.at("opticalDepth"), false, deps); }
+                    } else {
+                        collectInputDep(nodeInputs.at("diffuseAlbedo"), false, deps);
+                        for (const char* key : {"f0", "f90", "roughness", "anisotropy", "opticalDepth",
+                                 "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS"}) {
+                            if (nodeInputs.contains(key)) { collectInputDep(nodeInputs.at(key), false, deps); }
+                        }
+                    }
+                } else if (kind == "Mix" || kind == "Layer") {
+                    collectInputDep(nodeInputs.at("a"), true, deps);
+                    collectInputDep(nodeInputs.at("b"), true, deps);
+                    if (kind == "Mix") { collectInputDep(nodeInputs.at("weight"), false, deps); }
+                } else {
+                    collectInputDep(nodeInputs.at("surface"), true, deps);
+                    collectInputDep(nodeInputs.at("emissive"), false, deps);
+                    collectInputDep(nodeInputs.at("coverage"), false, deps);
+                }
+
+                for (auto it = deps.rbegin(); it != deps.rend(); ++it) {
+                    workStack.push_back(VisitFrame{*it, false});
+                }
+                continue;
+            }
+
+            const auto get = [&](const char* name, bool surface = false) {
+                return resolveInput(nodeInputs.at(name), surface);
+            };
             Json value;
             if (kind == "Constant") { value = node.at("value"); }
             else if (kind == "Parameter") {
@@ -496,36 +635,18 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
             else if (kind == "Swizzle") { value = {{"op","swizzle"},{"components",node.at("components")},{"args",Json::array({get("value")})}}; }
             else if (kind == "Math") {
                 const auto op = node.at("operation").get<std::string>();
-                static const std::map<std::string, std::pair<const char*, int>> mathOps{
-                    {"add", {"add", 2}}, {"subtract", {"sub", 2}}, {"multiply", {"mul", 2}}, {"divide", {"div", 2}},
-                    {"pow", {"pow", 2}}, {"min", {"min", 2}}, {"max", {"max", 2}}, {"step", {"step", 2}},
-                    {"dot", {"dot", 2}}, {"cross", {"cross", 2}}, {"reflect", {"reflect", 2}}, {"distance", {"distance", 2}},
-                    {"append", {"append", 2}},
-                    {"lerp", {"mix", 3}}, {"clamp", {"clamp", 3}}, {"smoothstep", {"smoothstep", 3}},
-                    {"select", {"select", 3}}, {"vec3", {"vec3", 3}},
-                    {"sin", {"sin", 1}}, {"cos", {"cos", 1}}, {"sqrt", {"sqrt", 1}}, {"exp", {"exp", 1}},
-                    {"floor", {"floor", 1}}, {"oneMinus", {"oneMinus", 1}}, {"fract", {"fract", 1}},
-                    {"abs", {"abs", 1}}, {"saturate", {"saturate", 1}}, {"normalize", {"normalize", 1}},
-                    {"length", {"length", 1}}};
-                const auto foundOp = mathOps.find(op);
-                require(foundOp != mathOps.end(), "Unsupported Math operation " + op);
+                const auto foundOp = kMathOps.find(op);
+                require(foundOp != kMathOps.end(), "Unsupported Math operation " + op);
                 Json args = Json::array({get("a")});
                 if (foundOp->second.second > 1) { args.push_back(get("b")); }
                 if (foundOp->second.second > 2) { args.push_back(get("t")); }
-                value = {{"op", foundOp->second.first}, {"args", args}};
+                value = {{"op", foundOp->second.first}, {"args", std::move(args)}};
             } else if (kind == "OpenPBR") {
                 value = {{"openPBR",Json::object()}};
-                static const std::array<const char*, 6> coreKeys{
-                    "baseColor", "metallic", "roughness", "normalTS", "coatWeight", "coatRoughness"};
-                for (const char* key : coreKeys) { value["openPBR"][key] = get(key); }
-                const auto& nodeInputs = node.at("inputs");
-                const auto protoInputs = makeMaterialGraphNode("OpenPBR", 0).at("inputs");
-                static const std::array<const char*, 10> optionalKeys{
-                    "coatIOR", "fuzzWeight", "fuzzColor", "fuzzRoughness", "specularAnisotropy", "anisotropyTangent",
-                    "subsurfaceWeight", "subsurfaceColor", "subsurfaceRadius", "baseDiffuseRoughness"};
-                for (const char* key : optionalKeys) {
-                    if (nodeInputs.contains(key) && nodeInputs.at(key) != protoInputs.at(key)) {
-                        value["openPBR"][key] = input(nodeInputs.at(key), false);
+                for (const char* key : kOpenPbrCoreKeys) { value["openPBR"][key] = get(key); }
+                for (const char* key : kOpenPbrOptionalKeys) {
+                    if (nodeInputs.contains(key) && nodeInputs.at(key) != openPbrProtoInputs.at(key)) {
+                        value["openPBR"][key] = resolveInput(nodeInputs.at(key), false);
                     }
                 }
             } else if (kind == "DielectricCoat") {
@@ -538,10 +659,9 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 require(registered.has_value(),
                     "Node " + std::to_string(id) + ": unknown custom closure '" + closureName + "'");
                 Json resolvedInputs = Json::object();
-                const auto& nodeInputs = node.at("inputs");
                 for (const auto& inputDesc : registered->inputs) {
                     if (nodeInputs.contains(inputDesc.name)) {
-                        resolvedInputs[inputDesc.name] = input(nodeInputs.at(inputDesc.name), false);
+                        resolvedInputs[inputDesc.name] = resolveInput(nodeInputs.at(inputDesc.name), false);
                     } else if (inputDesc.isScalar) {
                         resolvedInputs[inputDesc.name] = inputDesc.defaultValue[0];
                     } else {
@@ -553,14 +673,13 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 value = {{"op", "customClosure"}, {"name", closureName}, {"inputs", std::move(resolvedInputs)}};
                 closureOrigins[id] = ClosureOrigin{.graphNodeId = id, .isOperator = false};
             } else if (kind == "Slab") {
-                const auto& nodeInputs = node.at("inputs");
                 if (nodeInputs.contains("reflectance") && !nodeInputs.contains("diffuseAlbedo")) {
                     value = {{"op", "slab"},
-                             {"reflectance", input(nodeInputs.at("reflectance"), false)},
-                             {"opticalDepth", nodeInputs.contains("opticalDepth") ? input(nodeInputs.at("opticalDepth"), false) : Json(0.0)}};
+                             {"reflectance", resolveInput(nodeInputs.at("reflectance"), false)},
+                             {"opticalDepth", nodeInputs.contains("opticalDepth") ? resolveInput(nodeInputs.at("opticalDepth"), false) : Json(0.0)}};
                 } else {
                     const auto opt = [&](const char* name, Json fallback) -> Json {
-                        return nodeInputs.contains(name) ? input(nodeInputs.at(name), false) : std::move(fallback);
+                        return nodeInputs.contains(name) ? resolveInput(nodeInputs.at(name), false) : std::move(fallback);
                     };
                     value = {{"op", "slab"},
                              {"diffuseAlbedo", get("diffuseAlbedo")},
@@ -573,7 +692,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                              {"fuzzColor", opt("fuzzColor", Json::array({1., 1., 1., 0.}))},
                              {"fuzzRoughness", opt("fuzzRoughness", Json(.5))}};
                     if (nodeInputs.contains("normalTS")) {
-                        value["normalTS"] = input(nodeInputs.at("normalTS"), false);
+                        value["normalTS"] = resolveInput(nodeInputs.at("normalTS"), false);
                     }
                 }
                 closureOrigins[id] = ClosureOrigin{.graphNodeId = id, .isOperator = false};
@@ -584,38 +703,22 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 if (kind == "Mix") { value["weight"] = get("weight"); }
                 closureOrigins[id] = ClosureOrigin{
                     .graphNodeId = id,
-                    .leftGraphId = static_cast<uint32_t>(node.at("inputs").at("a").at("node").get<int64_t>()),
-                    .rightGraphId = static_cast<uint32_t>(node.at("inputs").at("b").at("node").get<int64_t>()),
+                    .leftGraphId = static_cast<uint32_t>(nodeInputs.at("a").at("node").get<int64_t>()),
+                    .rightGraphId = static_cast<uint32_t>(nodeInputs.at("b").at("node").get<int64_t>()),
                     .isOperator = true};
             } else {
                 value = get("surface", true);
                 value["outputs"] = {{"emissive",get("emissive")},{"coverage",get("coverage")}};
             }
-            active.erase(id); done.insert(id);
-            if (descriptor(kind).surface) { surfaces[id] = value; return value; }
-            definitions["n" + std::to_string(id)] = value;
-            return Json{{"ref", "n" + std::to_string(id)}};
-        };
-        require(graph.at("output").is_number_integer(), "Output node ID must be an integer");
-        const auto rootValue = graph["output"].get<int64_t>();
-        require(rootValue > 0 && rootValue <= 100000, "Invalid output node ID");
-        const auto root = static_cast<uint32_t>(rootValue);
-        require(nodes.contains(root) && nodes.at(root).at("kind") == "Output", "Graph requires an Output root");
-        const auto& rootNode = nodes.at(root);
-        OutputMaterialSettings outputSettings;
-        if (rootNode.contains("alphaMode")) {
-            require(rootNode["alphaMode"].is_string(), "Output alphaMode must be a string");
-            outputSettings.alphaMode = rootNode["alphaMode"].get<std::string>();
+            active.erase(id);
+            done.insert(id);
+            if (descriptor(kind).surface) {
+                surfaces[id] = std::move(value);
+            } else {
+                definitions["n" + std::to_string(id)] = std::move(value);
+            }
         }
-        if (rootNode.contains("thinFabricGrazing")) {
-            require(rootNode["thinFabricGrazing"].is_number(), "Output thinFabricGrazing must be numeric");
-            outputSettings.thinFabricGrazing = rootNode["thinFabricGrazing"].get<double>();
-        }
-        if (rootNode.contains("thinFabricDenier")) {
-            require(rootNode["thinFabricDenier"].is_number(), "Output thinFabricDenier must be numeric");
-            outputSettings.thinFabricDenier = rootNode["thinFabricDenier"].get<double>();
-        }
-        auto surface = visit(root);
+        auto surface = surfaces.at(root);
         Json ir{{"version", surface.contains("openPBR") ? 2 : 3}, {"nodes",definitions}, {"outputs",surface.at("outputs")}};
         surface.erase("outputs");
         std::map<std::string, uint32_t> closureSourceNodeIds;
@@ -630,18 +733,28 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 rootNode.at("inputs").at("surface").contains("node")) {
                 const uint32_t surfaceRootId = static_cast<uint32_t>(
                     rootNode.at("inputs").at("surface").at("node").get<int64_t>());
-                std::function<void(uint32_t, const std::string&, uint32_t)> collectOrigins =
-                    [&](uint32_t nodeId, const std::string& path, uint32_t depth) {
-                        if (depth > 24) { return; }
-                        const auto it = closureOrigins.find(nodeId);
-                        if (it == closureOrigins.end()) { return; }
-                        closureSourceNodeIds[path] = it->second.graphNodeId;
-                        if (it->second.isOperator) {
-                            collectOrigins(it->second.leftGraphId, path.empty() ? "a" : path + ".a", depth + 1);
-                            collectOrigins(it->second.rightGraphId, path.empty() ? "b" : path + ".b", depth + 1);
-                        }
-                    };
-                collectOrigins(surfaceRootId, {}, 0);
+                struct OriginFrame
+                {
+                    uint32_t nodeId = 0;
+                    std::string path;
+                    uint32_t depth = 0;
+                };
+                std::vector<OriginFrame> originStack;
+                originStack.push_back(OriginFrame{surfaceRootId, {}, 0});
+                while (!originStack.empty()) {
+                    auto current = std::move(originStack.back());
+                    originStack.pop_back();
+                    if (current.depth > 24) { continue; }
+                    const auto it = closureOrigins.find(current.nodeId);
+                    if (it == closureOrigins.end()) { continue; }
+                    closureSourceNodeIds[current.path] = it->second.graphNodeId;
+                    if (it->second.isOperator) {
+                        const std::string rightPath = current.path.empty() ? "b" : (current.path + ".b");
+                        const std::string leftPath = current.path.empty() ? "a" : (current.path + ".a");
+                        originStack.push_back(OriginFrame{it->second.rightGraphId, rightPath, current.depth + 1});
+                        originStack.push_back(OriginFrame{it->second.leftGraphId, leftPath, current.depth + 1});
+                    }
+                }
             }
         }
         Json parameterMetadata = Json::array();
@@ -949,11 +1062,12 @@ bool compileSceneMaterialsBatch(
                     if (item.contains("alphaMode") && item["alphaMode"].is_string()) {
                         budgetMat.alphaMode = item["alphaMode"].get<std::string>();
                     }
+                    scene::RenderMaterial appliedMat;
                     std::string applyError;
-                    if (!buildAppliedMaterialProperties(budgetMat, compiled, budgetMat, applyError)) {
+                    if (!buildAppliedMaterialProperties(budgetMat, compiled, appliedMat, applyError)) {
                         throw std::runtime_error(label + ": " + applyError);
                     }
-                    sceneBudgetMaterials.push_back(budgetMat);
+                    sceneBudgetMaterials.push_back(std::move(appliedMat));
 
                     const std::string stem = makeSafeMaterialStem(static_cast<uint32_t>(i), name, usedStems);
                     MaterialInstance instance;

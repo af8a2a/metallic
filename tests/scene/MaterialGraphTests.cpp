@@ -1390,6 +1390,32 @@ TEST(MaterialGraph, OverBudgetDiagnosticsPinpointOffenderWithoutPartialPublish)
         EXPECT_NE(error.find("16 KiB"), std::string::npos) << error;
         EXPECT_NE(error.find("node #"), std::string::npos) << error;
         EXPECT_EQ(sentinel.signature, sentinelSig);
+
+        // Deep 120-node chain under 16 KiB also fails closed on Value IR depth budget without stack overflow.
+        Json deepChain{
+            {"type", "Metallic.MaterialGraph"},
+            {"version", 1},
+            {"nodes", Json::array()},
+            {"output", 120},
+        };
+        deepChain["nodes"].push_back(makeMaterialGraphNode("Parameter", 1));
+        prevId = 1;
+        for (uint32_t id = 2; id <= 118; ++id) {
+            auto absNode = makeMaterialGraphNode("Math", id);
+            absNode["operation"] = "abs";
+            absNode["inputs"]["a"] = {{"node", prevId}};
+            deepChain["nodes"].push_back(std::move(absNode));
+            prevId = id;
+        }
+        auto deepSurf = makeMaterialGraphNode("OpenPBR", 119);
+        deepSurf["inputs"]["baseColor"] = {{"node", prevId}};
+        auto deepOut = makeMaterialGraphNode("Output", 120);
+        deepOut["inputs"]["surface"] = {{"node", 119}};
+        deepChain["nodes"].push_back(std::move(deepSurf));
+        deepChain["nodes"].push_back(std::move(deepOut));
+        EXPECT_FALSE(compileMaterialGraph(deepChain, sentinel, error));
+        EXPECT_NE(error.find("depth/visit budget"), std::string::npos) << error;
+        EXPECT_EQ(sentinel.signature, sentinelSig);
     }
 
     // 4. >64 scene programs: pinpoints Material[64] name and publishes zero files / zero scene mutations.
