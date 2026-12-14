@@ -101,13 +101,12 @@ void RenderGraphExecutor::Impl::initializeGpuTiming(Device& graphDevice)
     nextGpuTimingSlot = 0;
     activeGpuTimingValid = false;
     if (executionList.empty() || !graphDevice.capabilities().timestampQueries) { return; }
-    // Bounded dynamic scope space per queue, in addition to every pass and frame.
-    const auto parallelNodes = std::count_if(executionList.begin(), executionList.end(), [](const auto& node) {
-        return node.pass->cpuRecordingPolicy() == CPURecordingPolicy::ParallelJoined;
-    });
-    // Parallel nodes own a bounded range for their 256 nested scopes. Only
-    // actual intervals are resolved; unused reserved queries stay unwritten.
-    const uint64_t perSlot = (executionList.size() + 1ull) * 2ull + 512ull * (parallelNodes + 1);
+    // Every node can record up to 256 nested profile sections (512 timestamp queries).
+    // Reserve full per-node section capacity across all nodes so multi-arm graphs
+    // (such as multi-light VSM profiling matrices) do not exhaust a single shared
+    // sequential query pool while keeping the 256-section per-node limit intact.
+    // Only written intervals are resolved; unused reserved queries stay unwritten.
+    const uint64_t perSlot = (executionList.size() + 1ull) * 2ull + 512ull * executionList.size();
     if (perSlot * kGPUTimingSlotCount > UINT32_MAX) { return; }
     constexpr std::array types{QueueType::Graphics, QueueType::Compute, QueueType::Copy};
     // A pool belongs to one completion generation. Separate native pools
