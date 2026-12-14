@@ -1240,6 +1240,7 @@ private:
 
     void resetStreamIntegration()
     {
+        preparedBindings_.reset();
         streamRuntime_.reset();
         streamMeshShader_.reset();
         streamFragmentShader_.reset();

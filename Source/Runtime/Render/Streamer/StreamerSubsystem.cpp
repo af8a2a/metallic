@@ -1093,14 +1093,14 @@ Result<> StreamerSubsystem::declarePreparedSceneResources(
                 .contentRevision = revision != 0 ? revision : 1ull,
                 .allocationGeneration = backingId != 0 ? backingId : 1ull,
             },
-            .ownership = RenderGraphResourceOwnership::ProviderOwned,
             .type = RenderGraphResourceType::Buffer,
+            .ownership = RenderGraphResourceOwnership::ProviderOwned,
             .buffer = buffer,
+            .owner = std::move(owner),
+            .finalState = ResourceState::ShaderRead,
             .backingAllocationId = backingId,
             .sizeBytes = mem.backingSizeBytes != 0 ? mem.backingSizeBytes : buffer->desc().size,
-            .finalState = ResourceState::ShaderRead,
             .writtenByProducer = false,
-            .owner = std::move(owner),
         };
         return builder.trackPublishedResource(pub, false);
     };
