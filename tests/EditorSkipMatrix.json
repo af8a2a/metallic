@@ -178,6 +178,16 @@
       "substitutePlan": "Construct synthetic valid ShaderNamespaceProof directly to run this pure transaction test on all platforms."
     },
     {
+      "file": "tests/editor/ShaderWarmupBatchTests.cpp",
+      "suite": "ShaderModuleIRCache",
+      "tests": ["ReusesConsumerIRAcrossProvidersWithBitExactSpirvAndInvalidatesOnAllChanges"],
+      "reasonPrefix": "Persistent V3 source proof and module IR cache qualification require Windows notifications",
+      "category": "platform-windows",
+      "platformLimit": "Requires Windows directory notifications and producer seal for persistent V3 source proof and module IR cache qualification.",
+      "retentionReason": "Verifies real persistent .mtlir reuse across consumer compiles and exact invalidation on module/header/macro/option changes.",
+      "substitutePlan": "Keep real Windows notification integration; add synthetic snapshot proof unit tests if cross-platform persistent module IR caching is introduced."
+    },
+    {
       "file": "tests/editor/SlangSourcePreparationTests.cpp",
       "suite": "SlangSourcePreparationTest",
       "tests": [

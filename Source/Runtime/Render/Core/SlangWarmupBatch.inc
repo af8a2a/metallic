@@ -127,6 +127,21 @@ Result<SlangWarmupBatchResult> compileSlangShaderWarmupBatch(std::span<const Sla
             // Keep its conservative provenance closure within one root module.
             const std::string root = prepared->owned.descriptor.moduleName;
             key.push_back(0xff); key.insert(key.end(), root.begin(), root.end());
+            for (const auto& provider : prepared->owned.descriptor.linkProviders) {
+                key.push_back(0xfe);
+                const std::string_view providerName(provider.moduleName ? provider.moduleName : "");
+                key.insert(key.end(), providerName.begin(), providerName.end());
+                key.push_back(provider.sourceCode ? 1u : 0u);
+                if (provider.sourceCode) {
+                    const std::string_view providerPath(provider.sourcePath ? provider.sourcePath : "");
+                    key.push_back(0xfd);
+                    key.insert(key.end(), providerPath.begin(), providerPath.end());
+                    const uint64_t digest = provider.contentHash != 0
+                        ? provider.contentHash : slangLinkProviderContentHash(provider.sourceCode);
+                    const auto* digestBytes = reinterpret_cast<const uint8_t*>(&digest);
+                    key.insert(key.end(), digestBytes, digestBytes + sizeof(digest));
+                }
+            }
             if (!options.shareSessions) {
                 const auto* bytes = reinterpret_cast<const uint8_t*>(&index);
                 key.insert(key.end(), bytes, bytes + sizeof(index));

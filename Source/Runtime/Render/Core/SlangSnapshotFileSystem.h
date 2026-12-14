@@ -2,8 +2,8 @@
 
 // Immutable source bytes and resolver namespaces for one compilation epoch.
 // Live notifications and complete boundary checks invalidate edited epochs.
-// No binary Slang module/IR inputs or source-writer locks are introduced.
-#include "SlangShaderCache.h"
+// No source-writer locks are introduced; optional binary module IR reuse is proof-validated.
+#include "SlangModuleIRCache.h"
 #include <slang-com-ptr.h>
 #include <slang.h>
 #include <slang-tag-version.h>
@@ -427,7 +427,13 @@ public:
         return output;
     }
 
-    metallic::render::ShaderNamespaceProof sourceProof(uint64_t producerIdentity) const
+    std::set<std::string> servedKeysSnapshot() const
+    {
+        std::scoped_lock provenanceLock(provenanceMutex_);
+        return served_;
+    }
+
+    metallic::render::ShaderNamespaceProof sourceProof(uint64_t producerIdentity, bool allowEmptyReads = false) const
     {
         std::scoped_lock provenanceLock(provenanceMutex_);
         metallic::render::ShaderNamespaceProof proof;
@@ -477,15 +483,71 @@ public:
             }
             proof.negativeLookupPaths.push_back(path);
         }
-        if (!metallic::render::isWellFormedNamespaceProof(proof)) { throw std::runtime_error("Snapshot cannot provide a complete V3 source proof"); }
+        if (!metallic::render::isWellFormedNamespaceProof(proof, allowEmptyReads)) { throw std::runtime_error("Snapshot cannot provide a complete V3 source proof"); }
+        return proof;
+    }
+
+    metallic::render::ShaderNamespaceProof moduleSourceProof(uint64_t producerIdentity,
+        std::span<const std::string> moduleReadKeys, bool allowEmptyReads) const
+    {
+        std::scoped_lock provenanceLock(provenanceMutex_);
+        metallic::render::ShaderNamespaceProof proof;
+        proof.compilerProducerIdentity = producerIdentity;
+        std::map<std::string, std::set<std::string>> observedByRoot;
+        const auto addObserved = [&](const std::string& key) {
+            const auto found = entryIndex_.find(key);
+            if (found == entryIndex_.end()) { return; }
+            for (const auto& [root, relative] : found->second) { observedByRoot[root].insert(relative); }
+        };
+        for (const auto& key : observed_) { addObserved(key); }
+        for (const auto& key : qualifiedCacheObserved_) { addObserved(key); }
+        for (const auto& mapping : mappings_) {
+            const auto rootKey = pathKey(mapping.logical);
+            const auto& names = namespaces_.at(rootKey);
+            metallic::render::ShaderNamespaceRootProof root;
+            root.absolutePath = pathText(mapping.logical);
+            root.recursive = mapping.recursive;
+            root.complete = completeRoots_.contains(rootKey) || qualifiedCacheCompleteRoots_.contains(rootKey);
+            if (root.complete) {
+                for (const auto& [relative, kind] : names) { root.entries.push_back({relative, namespaceEntryKind(kind)}); }
+            } else if (const auto found = observedByRoot.find(rootKey); found != observedByRoot.end()) {
+                for (const auto& relative : found->second) {
+                    root.entries.push_back({relative, namespaceEntryKind(names.at(relative))});
+                }
+            }
+            proof.roots.push_back(std::move(root));
+        }
+        std::set<std::string> uniqueReadKeys(moduleReadKeys.begin(), moduleReadKeys.end());
+        for (const auto& key : uniqueReadKeys) {
+            const auto found = files_.find(key);
+            if (found == files_.end() || (!served_.contains(key) && !qualifiedCacheReads_.contains(key))) {
+                throw std::runtime_error("Module IR proof dependency was not delivered by this snapshot: " + key);
+            }
+            const auto& image = found->second;
+            proof.actualReads.push_back({image.logical, image.bytes.size(), image.contentHash});
+        }
+        std::sort(proof.actualReads.begin(), proof.actualReads.end(), [](const auto& left, const auto& right) {
+            return left.canonicalPath < right.canonicalPath;
+        });
+        const auto allMisses = [&] { auto misses = misses_; misses.insert(qualifiedCacheMisses_.begin(), qualifiedCacheMisses_.end()); return misses; }();
+        for (const auto& path : allMisses) {
+            if (!covers(fs::u8path(path))) {
+                throw std::runtime_error("Negative lookup outside monitored namespace; reject module IR persistence: " + path);
+            }
+            proof.negativeLookupPaths.push_back(path);
+        }
+        if (!metallic::render::isWellFormedNamespaceProof(proof, allowEmptyReads)) {
+            throw std::runtime_error("Snapshot cannot provide a complete V3 module IR proof");
+        }
         return proof;
     }
 
     bool qualifyCachedProof(const metallic::render::ShaderNamespaceProof& cached,
-        uint64_t producerIdentity, metallic::render::ShaderNamespaceProof& current, std::string& reason) const
+        uint64_t producerIdentity, metallic::render::ShaderNamespaceProof& current, std::string& reason,
+        bool allowEmptyReads = false) const
     {
         current = {};
-        if (!validateNotifications(reason) || !metallic::render::isWellFormedNamespaceProof(cached) ||
+        if (!validateNotifications(reason) || !metallic::render::isWellFormedNamespaceProof(cached, allowEmptyReads) ||
             cached.compilerProducerIdentity != producerIdentity) { return false; }
         std::scoped_lock provenanceLock(provenanceMutex_);
         current.schemaVersion = 3; current.compilerProducerIdentity = producerIdentity;
@@ -524,8 +586,24 @@ public:
             }
             current.negativeLookupPaths.push_back(missing);
         }
-        if (!metallic::render::namespaceProofMatches(cached, current)) { reason = "V3 namespace/source proof changed"; return false; }
+        if (!metallic::render::namespaceProofMatches(cached, current, allowEmptyReads)) { reason = "V3 namespace/source proof changed"; return false; }
         return true;
+    }
+
+    void acceptQualifiedProof(const metallic::render::ShaderNamespaceProof& current)
+    {
+        std::scoped_lock provenanceLock(provenanceMutex_);
+        for (const auto& dependency : current.actualReads) {
+            const auto key = pathKey(fs::u8path(dependency.canonicalPath));
+            qualifiedCacheReads_.insert(key);
+            issuedIdentities_.insert_or_assign(std::to_string(epoch_) + ":" + key, key);
+        }
+        qualifiedCacheMisses_.insert(current.negativeLookupPaths.begin(), current.negativeLookupPaths.end());
+        for (const auto& root : current.roots) {
+            const auto rootPath = fs::u8path(root.absolutePath);
+            if (root.complete) { qualifiedCacheCompleteRoots_.insert(pathKey(rootPath)); }
+            for (const auto& entry : root.entries) { qualifiedCacheObserved_.insert(pathKey(rootPath / fs::u8path(entry.relativePath))); }
+        }
     }
 
     // One accepted-hit operation. Keep the exact current proof supplied to
@@ -542,16 +620,7 @@ public:
         };
         if (!metallic::render::slang_shader_cache::decode(bytes, requestHash, qualify, output)) { return false; }
         if (!validateNotifications(reason)) { output = {}; return false; }
-        std::scoped_lock provenanceLock(provenanceMutex_);
-        for (const auto& dependency : current.actualReads) {
-            qualifiedCacheReads_.insert(pathKey(fs::u8path(dependency.canonicalPath)));
-        }
-        qualifiedCacheMisses_.insert(current.negativeLookupPaths.begin(), current.negativeLookupPaths.end());
-        for (const auto& root : current.roots) {
-            const auto rootPath = fs::u8path(root.absolutePath);
-            if (root.complete) { qualifiedCacheCompleteRoots_.insert(pathKey(rootPath)); }
-            for (const auto& entry : root.entries) { qualifiedCacheObserved_.insert(pathKey(rootPath / fs::u8path(entry.relativePath))); }
-        }
+        acceptQualifiedProof(current);
         return true;
     }
 

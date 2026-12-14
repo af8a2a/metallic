@@ -681,6 +681,23 @@ void visitShaderRequestIdentity(const SlangShaderDesc& desc, SlangShaderDebugMod
         text(spGetBuildTagString());
         text(slangShaderPostprocessToolVersion(postprocessMode));
     }
+    if (!desc.linkProviders.empty()) {
+        text("slang-link-providers-v1");
+        value(static_cast<uint32_t>(desc.linkProviders.size()));
+        for (const auto& provider : desc.linkProviders) {
+            text(provider.moduleName);
+            const bool inMemory = provider.sourceCode != nullptr;
+            value(inMemory);
+            if (inMemory) {
+                text(provider.sourcePath != nullptr ? provider.sourcePath : "");
+                const std::string_view source(provider.sourceCode);
+                const uint64_t digest = provider.contentHash != 0
+                    ? provider.contentHash : slangLinkProviderContentHash(source);
+                value(static_cast<uint64_t>(source.size()));
+                value(digest);
+            }
+        }
+    }
 }
 
 uint64_t shaderRequestHash(const SlangShaderDesc& desc, SlangShaderDebugMode debugMode,
@@ -714,6 +731,86 @@ std::filesystem::path shaderCachePath(
         "%016llx.spv",
         static_cast<unsigned long long>(requestHash));
     return shaderCacheDirectory(cacheOptions) / fileName.data();
+}
+
+uint64_t moduleIRCacheHash(const SlangShaderDesc& desc, SlangShaderDebugMode debugMode,
+    SlangOptimizationLevel optimizationLevel, const ShaderTargetPostprocess& target,
+    SlangShaderPostprocessMode postprocessMode, const char* moduleName, bool inMemory,
+    const char* virtualSourcePath, uint64_t sourceByteSize, uint64_t contentHash)
+{
+    uint64_t hash = kFnvOffset;
+    const auto value = [&](const auto& field) { hash = hashValue(hash, field); };
+    const auto text = [&](const char* field) { hash = hashText(hash, field); };
+    text("slang-module-ir-v1");
+    value(uint32_t(1));
+    value(kShaderCacheRequestVersion);
+    text(target.id);
+    value(target.revision);
+    value(static_cast<uint8_t>(sceneWorkingColorSpace()));
+    text(SLANG_VERSION_NUMERIC);
+    text(spGetBuildTagString());
+    value(static_cast<int32_t>(optimizationLevel));
+    text("spirv-direct");
+    text("slang-default-optimization-passes");
+    value(nativeDescriptorHeapEnabled(desc));
+    value(desc.descriptorHeapStrides.resource);
+    value(desc.descriptorHeapStrides.sampler);
+    text(desc.profileName != nullptr ? desc.profileName : kDefaultSlangProfileName);
+    value(static_cast<uint8_t>(debugMode));
+    const std::string searchPath = normalizedAbsolutePath(desc.searchPath).generic_string();
+    text(searchPath.c_str());
+    text(PROJECT_SOURCE_DIR "/Shaders/Modules");
+    text(PROJECT_SOURCE_DIR "/Shaders/Interop");
+    value(static_cast<uint32_t>(desc.additionalSearchPaths.size()));
+    for (uint32_t index = 0; index < desc.additionalSearchPaths.size(); ++index) {
+        const std::string additionalSearchPath = normalizedAbsolutePath(
+            desc.additionalSearchPaths[index]).generic_string();
+        text(additionalSearchPath.c_str());
+    }
+    value(static_cast<uint32_t>(desc.capabilities.size()));
+    for (uint32_t index = 0; index < desc.capabilities.size(); ++index) {
+        text(!desc.capabilities.empty() ? desc.capabilities[index] : nullptr);
+    }
+    value(static_cast<uint32_t>(desc.macroDefines.size()));
+    for (uint32_t index = 0; index < desc.macroDefines.size(); ++index) {
+        const SlangMacroDefine* macro = !desc.macroDefines.empty()
+            ? &desc.macroDefines[index]
+            : nullptr;
+        text(macro != nullptr ? macro->name : nullptr);
+        text(macro != nullptr && macro->value != nullptr ? macro->value : "1");
+    }
+    if (postprocessMode == SlangShaderPostprocessMode::SlangDeadBranches) {
+        text("slang-downstream-spirv-opt-dead-branches-then-simplify-vulkan1.4-scalar");
+        value(uint32_t(1));
+    }
+    text(moduleName);
+    value(inMemory);
+    if (inMemory) {
+        text(virtualSourcePath != nullptr ? virtualSourcePath : "");
+        value(sourceByteSize);
+        value(contentHash);
+    }
+    return hash;
+}
+
+std::filesystem::path moduleIRCacheDirectory(const SlangShaderCacheOptions& cacheOptions)
+{
+    return cacheOptions.moduleIRCacheDirectory != nullptr && cacheOptions.moduleIRCacheDirectory[0] != '\0'
+        ? std::filesystem::path(cacheOptions.moduleIRCacheDirectory)
+        : shaderCacheDirectory(cacheOptions) / "ir";
+}
+
+std::filesystem::path moduleIRCachePath(
+    const SlangShaderCacheOptions& cacheOptions,
+    uint64_t moduleKeyHash)
+{
+    std::array<char, 32> fileName{};
+    std::snprintf(
+        fileName.data(),
+        fileName.size(),
+        "%016llx.mtlir",
+        static_cast<unsigned long long>(moduleKeyHash));
+    return moduleIRCacheDirectory(cacheOptions) / fileName.data();
 }
 
 bool hashFileContents(const std::filesystem::path& path, uint64_t& outHash)
@@ -901,14 +998,27 @@ bool replaceShaderCacheFile(
 
 std::vector<std::filesystem::path> collectShaderDependencies(
     slang::IModule& module,
-    std::span<const std::filesystem::path> searchPaths)
+    std::span<const std::filesystem::path> searchPaths,
+    std::optional<std::string_view> ignoreVirtualPath = std::nullopt)
 {
     std::vector<std::filesystem::path> dependencies;
     const SlangInt32 dependencyCount = module.getDependencyFileCount();
     dependencies.reserve(std::max<SlangInt32>(dependencyCount, 0));
+    const std::string normalizedIgnored = ignoreVirtualPath
+        ? std::filesystem::path(*ignoreVirtualPath).lexically_normal().generic_string()
+        : std::string{};
+    const std::string ignoredAbsolute = ignoreVirtualPath
+        ? normalizedAbsolutePath(std::filesystem::path(*ignoreVirtualPath)).generic_string()
+        : std::string{};
     for (SlangInt32 index = 0; index < dependencyCount; ++index) {
         const char* dependency = module.getDependencyFilePath(index);
         if (dependency == nullptr || dependency[0] == '\0') {
+            continue;
+        }
+        if (ignoreVirtualPath &&
+            (std::string_view(dependency) == *ignoreVirtualPath ||
+                std::filesystem::path(dependency).lexically_normal().generic_string() == normalizedIgnored ||
+                normalizedAbsolutePath(std::filesystem::path(dependency)).generic_string() == ignoredAbsolute)) {
             continue;
         }
         std::filesystem::path dependencyPath(dependency);
@@ -1606,33 +1716,16 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
     const auto& normalizedSearchPaths = sessionConfig->normalizedSearchPaths();
     const auto& sessionDesc = sessionConfig->desc();
 
-    Slang::ComPtr<slang::ISession> session;
-    if (snapshotContext && snapshotContext->shareSession) {
-        if (!snapshotContext->acquireSession(globalSession, sessionConfig, session, log)) { return makeError(Error::Failure); }
-    } else if (SLANG_FAILED(globalSession->createSession(sessionDesc, session.writeRef())) || session == nullptr) {
-        return makeError(Error::Failure);
-    }
-    metrics.compilerSetupTimeNanoseconds = elapsed(compileStart);
-
-    Slang::ComPtr<slang::IBlob> diagnostics;
-    const auto moduleLoadStart = Clock::now();
-    Slang::ComPtr<slang::IModule> module;
-    if (snapshotContext && snapshotContext->shareSession) {
-        module = snapshotContext->loadModule(*session, desc.moduleName, diagnostics.writeRef());
-    } else { module = session->loadModule(desc.moduleName, diagnostics.writeRef()); }
-    metrics.moduleLoadTimeNanoseconds = elapsed(moduleLoadStart);
-    appendDiagnostics(diagnostics, log);
-    if (module == nullptr) {
-        // loadModule can fail before Slang exposes its dependency list. Watch
-        // the entry source (including a missing file) and diagnostic locations,
-        // so repairing a first-load syntax error in an include retries the graph.
+    const auto watchFailedModuleSources = [&](const char* failedModuleName) {
         std::vector<ShaderDependencySnapshot> failedSources;
         const auto watch = [&](const std::filesystem::path& path) {
             const auto normalized = normalizedAbsolutePath(path);
             failedSources.push_back({normalized, shaderDependencyStamp(normalized)});
         };
-        for (const auto& root : normalizedSearchPaths) {
-            watch(root / (std::string(desc.moduleName) + ".slang"));
+        if (failedModuleName != nullptr && failedModuleName[0] != '\0') {
+            for (const auto& root : normalizedSearchPaths) {
+                watch(root / (std::string(failedModuleName) + ".slang"));
+            }
         }
         static const std::regex location(
             R"((?:^|\n)(?:([^\r\n(]+)\([0-9]+|[ \t]*-->[ \t]+([^\r\n]+?):[0-9]+:[0-9]+))");
@@ -1649,24 +1742,251 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
             }
         }
         registerShaderDependencies(failedSources);
-        return makeError(Error::Failure);
-    }
-    const auto dependencyTrackingStart = Clock::now();
+    };
+
+    Slang::ComPtr<slang::ISession> session;
+    Slang::ComPtr<slang::IModule> module;
+    std::vector<Slang::ComPtr<slang::IModule>> providerModules;
     std::vector<ShaderDependencySnapshot> dependencySnapshots;
-    const auto capturedDependencies = [&] {
-        if (snapshotContext) { return snapshotModuleDependencies(*snapshotContext, *module, dependencySnapshots, log); }
-        const auto dependencies = collectShaderDependencies(*module, normalizedSearchPaths);
-        return snapshotShaderDependencies(dependencies, dependencySnapshots);
-    }();
-    if (!capturedDependencies) {
-        log += "Could not snapshot every Slang source dependency.\n";
-        return makeError(Error::Failure);
+    Slang::ComPtr<slang::IBlob> diagnostics;
+
+    struct PendingModuleIRArtifact {
+        std::string moduleName;
+        std::filesystem::path path;
+        std::vector<uint8_t> encoded;
+    };
+    std::vector<PendingModuleIRArtifact> pendingModuleIRs;
+    const bool useModuleIRCache = cacheOptions.enableDiskCache && cacheOptions.enableModuleIRCache &&
+        snapshotContext != nullptr;
+    const auto loadOrCompileModule = [&](const char* moduleName, bool isInMemory,
+                                         const std::string& virtualPath, const char* sourceCode,
+                                         uint64_t contentHash, bool allowIRRead,
+                                         Slang::ComPtr<slang::IModule>& outModule,
+                                         std::vector<ShaderDependencySnapshot>& outDeps,
+                                         bool& outIRLoadFailed) -> bool {
+        outModule.setNull();
+        outDeps.clear();
+        outIRLoadFailed = false;
+        const uint64_t sourceByteSize = isInMemory ? static_cast<uint64_t>(std::strlen(sourceCode)) : 0u;
+        const uint64_t effectiveContentHash = isInMemory
+            ? (contentHash != 0 ? contentHash
+                                : slangLinkProviderContentHash(std::string_view(sourceCode, static_cast<size_t>(sourceByteSize))))
+            : 0u;
+        const uint64_t moduleKeyHash = useModuleIRCache
+            ? moduleIRCacheHash(resolvedDesc, debugMode, optimizationLevel, target, *effectivePostprocess,
+                  moduleName, isInMemory, isInMemory ? virtualPath.c_str() : nullptr, sourceByteSize, effectiveContentHash)
+            : 0u;
+        const std::filesystem::path irPath = useModuleIRCache ? moduleIRCachePath(cacheOptions, moduleKeyHash) : std::filesystem::path{};
+
+        if (useModuleIRCache && allowIRRead) {
+            const auto irLoadStart = Clock::now();
+            bool loadedFromIR = false;
+            try {
+                if (snapshotContext->guard(log, SnapshotValidation::Notifications)) {
+                    std::error_code existsError;
+                    if (std::filesystem::is_regular_file(irPath, existsError) && !existsError) {
+                        const auto fileBytes = read(irPath);
+                        slang_module_ir_cache::CachedModuleIRPayload cachedIR;
+                        ShaderNamespaceProof currentProof;
+                        std::string irReason;
+                        const auto qualify = [&](const ShaderNamespaceProof& cachedProof, bool allowEmptyReads,
+                                                 ShaderNamespaceProof& qualified) {
+                            if (allowEmptyReads != isInMemory) { return false; }
+                            if (!snapshotContext->provenance->qualifyCachedProof(
+                                    cachedProof, snapshotContext->producer->identity(), qualified, irReason, allowEmptyReads)) {
+                                return false;
+                            }
+                            currentProof = qualified;
+                            return true;
+                        };
+                        if (slang_module_ir_cache::decode(fileBytes, moduleKeyHash, qualify, cachedIR) &&
+                            snapshotContext->guard(log, SnapshotValidation::Notifications)) {
+                            Slang::ComPtr<ISlangBlob> irBlob(
+                                Slang::INIT_ATTACH, new slang_snapshot::Blob(std::move(cachedIR.irBytes)));
+                            const std::string loadPath = !cachedIR.recordedModulePath.empty()
+                                ? cachedIR.recordedModulePath
+                                : (isInMemory ? virtualPath : (std::string(moduleName) + ".slang"));
+                            const bool sdkUpToDate = isInMemory ||
+                                session->isBinaryModuleUpToDate(loadPath.c_str(), irBlob);
+                            if (sdkUpToDate) {
+                                Slang::ComPtr<slang::IBlob> irDiagnostics;
+                                Slang::ComPtr<slang::IModule> loaded(
+                                    session->loadModuleFromIRBlob(moduleName, loadPath.c_str(), irBlob, irDiagnostics.writeRef()));
+                                if (loaded != nullptr) {
+                                    snapshotContext->provenance->acceptQualifiedProof(currentProof);
+                                    std::vector<fs::path> readPaths;
+                                    readPaths.reserve(currentProof.actualReads.size());
+                                    for (const auto& item : currentProof.actualReads) {
+                                        readPaths.push_back(fs::u8path(item.canonicalPath));
+                                    }
+                                    if (snapshotActualDependencies(*snapshotContext, readPaths, outDeps, isInMemory)) {
+                                        outModule = std::move(loaded);
+                                        loadedFromIR = true;
+                                    }
+                                } else {
+                                    appendDiagnostics(irDiagnostics, log);
+                                    outIRLoadFailed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (const std::exception& error) {
+                log += std::string("[ModuleIRCache] Bypass IR read for ") + moduleName + ": " + error.what() + '\n';
+            }
+            metrics.moduleIRLoadTimeNanoseconds += elapsed(irLoadStart);
+            if (loadedFromIR) {
+                ++metrics.moduleIRCacheHits;
+                return true;
+            }
+            ++metrics.moduleIRCacheMisses;
+            if (outIRLoadFailed) { return false; }
+        }
+
+        const auto beforeServed = (useModuleIRCache && !snapshotContext->deferPublication)
+            ? snapshotContext->provenance->servedKeysSnapshot()
+            : std::set<std::string>{};
+        diagnostics.setNull();
+        const auto moduleLoadStart = Clock::now();
+        if (isInMemory) {
+            outModule = session->loadModuleFromSourceString(
+                moduleName, virtualPath.c_str(), sourceCode, diagnostics.writeRef());
+        } else if (snapshotContext && snapshotContext->shareSession) {
+            outModule = snapshotContext->loadModule(*session, moduleName, diagnostics.writeRef());
+        } else {
+            outModule = session->loadModule(moduleName, diagnostics.writeRef());
+        }
+        metrics.moduleLoadTimeNanoseconds += elapsed(moduleLoadStart);
+        appendDiagnostics(diagnostics, log);
+        if (outModule == nullptr) {
+            if (!isInMemory) { watchFailedModuleSources(moduleName); }
+            return false;
+        }
+
+        const auto depStart = Clock::now();
+        const std::optional<std::string_view> ignoredVirtual = isInMemory
+            ? std::optional<std::string_view>(virtualPath)
+            : std::nullopt;
+        const bool captured = [&] {
+            if (snapshotContext) {
+                return snapshotModuleDependencies(*snapshotContext, *outModule, outDeps, log, ignoredVirtual, isInMemory);
+            }
+            const auto dependencies = collectShaderDependencies(*outModule, normalizedSearchPaths, ignoredVirtual);
+            return snapshotShaderDependencies(dependencies, outDeps);
+        }();
+        metrics.dependencyTrackingTimeNanoseconds += elapsed(depStart);
+        if (!captured) {
+            log += "Could not snapshot every Slang source dependency.\n";
+            outModule.setNull();
+            return false;
+        }
+
+        if (useModuleIRCache && !snapshotContext->deferPublication) {
+            const auto irSerializeStart = Clock::now();
+            try {
+                if (snapshotContext->guard(log, SnapshotValidation::Notifications) &&
+                    !snapshotContext->snapshot.covers(irPath) &&
+                    !snapshotContext->snapshot.covers(irPath.parent_path())) {
+                    Slang::ComPtr<ISlangBlob> serialized;
+                    if (SLANG_SUCCEEDED(outModule->serialize(serialized.writeRef())) &&
+                        serialized != nullptr && serialized->getBufferPointer() != nullptr &&
+                        serialized->getBufferSize() >= 8) {
+                        const auto afterServed = snapshotContext->provenance->servedKeysSnapshot();
+                        std::vector<std::string> moduleReadKeys;
+                        moduleReadKeys.reserve(outDeps.size() + afterServed.size());
+                        for (const auto& dep : outDeps) {
+                            moduleReadKeys.push_back(pathKey(dep.path));
+                        }
+                        for (const auto& key : afterServed) {
+                            if (!beforeServed.contains(key)) { moduleReadKeys.push_back(key); }
+                        }
+                        const auto moduleProof = snapshotContext->provenance->moduleSourceProof(
+                            snapshotContext->producer->identity(), moduleReadKeys, isInMemory);
+                        const char* moduleFilePath = outModule->getFilePath();
+                        const std::string recordedPath = (moduleFilePath != nullptr && moduleFilePath[0] != '\0')
+                            ? std::string(moduleFilePath)
+                            : (isInMemory ? virtualPath : (std::string(moduleName) + ".slang"));
+                        const std::span<const uint8_t> irSpan(
+                            static_cast<const uint8_t*>(serialized->getBufferPointer()),
+                            serialized->getBufferSize());
+                        auto encoded = slang_module_ir_cache::encode(
+                            moduleKeyHash, isInMemory, recordedPath, moduleProof, irSpan);
+                        if (!encoded.empty()) {
+                            pendingModuleIRs.push_back({std::string(moduleName), irPath, std::move(encoded)});
+                        }
+                    }
+                }
+            } catch (const std::exception& error) {
+                log += std::string("[ModuleIRCache] Bypass IR persistence for ") + moduleName + ": " + error.what() + '\n';
+            }
+            metrics.moduleIRSerializeTimeNanoseconds += elapsed(irSerializeStart);
+        }
+        return true;
+    };
+
+    for (int irAttempt = 0; irAttempt < 2; ++irAttempt) {
+        const bool allowIRRead = (irAttempt == 0);
+        if (!allowIRRead) {
+            metrics.moduleIRCacheHits = 0;
+        }
+        module.setNull();
+        providerModules.clear();
+        dependencySnapshots.clear();
+        pendingModuleIRs.clear();
+        if (!(snapshotContext && snapshotContext->shareSession)) {
+            session.setNull();
+        }
+        const auto setupStart = Clock::now();
+        if (snapshotContext && snapshotContext->shareSession) {
+            if (!snapshotContext->acquireSession(globalSession, sessionConfig, session, log)) { return makeError(Error::Failure); }
+        } else if (SLANG_FAILED(globalSession->createSession(sessionDesc, session.writeRef())) || session == nullptr) {
+            return makeError(Error::Failure);
+        }
+        metrics.compilerSetupTimeNanoseconds += elapsed(setupStart);
+
+        bool irLoadFailed = false;
+        std::vector<ShaderDependencySnapshot> primaryDeps;
+        if (!loadOrCompileModule(desc.moduleName, false, {}, nullptr, 0, allowIRRead, module, primaryDeps, irLoadFailed)) {
+            if (irLoadFailed && allowIRRead) { continue; }
+            return makeError(Error::Failure);
+        }
+        dependencySnapshots.insert(dependencySnapshots.end(), primaryDeps.begin(), primaryDeps.end());
+
+        bool providersLoaded = true;
+        providerModules.reserve(resolvedDesc.linkProviders.size());
+        for (const auto& provider : resolvedDesc.linkProviders) {
+            const bool isInMemory = provider.sourceCode != nullptr;
+            const std::string virtualPath = isInMemory
+                ? ((provider.sourcePath != nullptr && provider.sourcePath[0] != '\0')
+                    ? std::string(provider.sourcePath)
+                    : (normalizedSearchPaths.front() / "__metallic_provider__" /
+                        (std::string(provider.moduleName) + ".slang")).generic_string())
+                : std::string{};
+            Slang::ComPtr<slang::IModule> providerModule;
+            std::vector<ShaderDependencySnapshot> providerDeps;
+            if (!loadOrCompileModule(provider.moduleName, isInMemory, virtualPath, provider.sourceCode,
+                    provider.contentHash, allowIRRead, providerModule, providerDeps, irLoadFailed)) {
+                providersLoaded = false;
+                break;
+            }
+            providerModules.push_back(std::move(providerModule));
+            dependencySnapshots.insert(dependencySnapshots.end(), providerDeps.begin(), providerDeps.end());
+        }
+        if (!providersLoaded) {
+            if (irLoadFailed && allowIRRead) { continue; }
+            return makeError(Error::Failure);
+        }
+        break;
     }
+
+    std::sort(dependencySnapshots.begin(), dependencySnapshots.end(),
+        [](const auto& left, const auto& right) { return left.path < right.path; });
+    dependencySnapshots.erase(std::unique(dependencySnapshots.begin(), dependencySnapshots.end(),
+        [](const auto& left, const auto& right) { return left.path == right.path; }), dependencySnapshots.end());
     // Register the discovered files before later compilation stages. This lets
     // a fix to an included file trigger another attempt even when linking or
     // code generation fails.
     registerShaderDependencies(dependencySnapshots);
-    metrics.dependencyTrackingTimeNanoseconds = elapsed(dependencyTrackingStart);
 
     diagnostics.setNull();
     const auto entryPointCompositionStart = Clock::now();
@@ -1678,9 +1998,17 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
         return makeError(Error::Failure);
     }
 
-    slang::IComponentType* componentTypes[] = {module, entryPoint};
+    std::vector<slang::IComponentType*> componentTypes;
+    componentTypes.reserve(2u + providerModules.size());
+    componentTypes.push_back(module);
+    componentTypes.push_back(entryPoint);
+    for (const auto& providerModule : providerModules) {
+        componentTypes.push_back(providerModule);
+    }
     Slang::ComPtr<slang::IComponentType> program;
-    if (SLANG_FAILED(session->createCompositeComponentType(componentTypes, 2, program.writeRef(), diagnostics.writeRef()))
+    if (SLANG_FAILED(session->createCompositeComponentType(
+            componentTypes.data(), static_cast<SlangInt>(componentTypes.size()),
+            program.writeRef(), diagnostics.writeRef()))
         || program == nullptr) {
         appendDiagnostics(diagnostics, log);
         return makeError(Error::Failure);
@@ -1772,6 +2100,21 @@ Result<ShaderCompileResult> compileSlangShaderToSpirvSnapshotAttempt(
         ShaderNamespaceProof persistedProof;
         if (!completeSnapshotInvocation(*snapshotContext, cacheOptions, requestHash, cachePath, outResult, log, &persistedProof)) {
             return makeError(Error::Failure);
+        }
+        if (!pendingModuleIRs.empty() && !snapshotContext->deferPublication) {
+            for (const auto& artifact : pendingModuleIRs) {
+                if (!snapshotContext->guard(log, SnapshotValidation::Complete)) {
+                    outResult.spirv.clear();
+                    return makeError(Error::Failure);
+                }
+                if (!writeEncodedShaderCache(artifact.path, artifact.encoded)) {
+                    log += "[ModuleIRCache] Persistence unavailable for " + artifact.moduleName + '\n';
+                }
+            }
+            if (!snapshotContext->guard(log, SnapshotValidation::Complete)) {
+                outResult.spirv.clear();
+                return makeError(Error::Failure);
+            }
         }
         metrics.cacheWriteTimeNanoseconds = snapshotContext->deferPublication ? 0 : elapsed(cacheWriteStart);
         if (ordinaryLease.epoch && !snapshotContext->deferPublication && isWellFormedNamespaceProof(persistedProof)) {

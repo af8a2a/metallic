@@ -13,6 +13,28 @@
 
 namespace metallic::render {
 
+struct ShaderLinkProvider {
+    std::string module;
+    std::string sourcePath;
+    std::string sourceCode;
+    uint64_t contentHash = 0;
+
+    static ShaderLinkProvider fromModule(std::string moduleName)
+    {
+        return {.module = std::move(moduleName)};
+    }
+
+    static ShaderLinkProvider fromSource(
+        std::string moduleName, std::string source, std::string virtualPath = {})
+    {
+        const uint64_t digest = slangLinkProviderContentHash(source);
+        return {.module = std::move(moduleName), .sourcePath = std::move(virtualPath),
+            .sourceCode = std::move(source), .contentHash = digest};
+    }
+
+    bool operator==(const ShaderLinkProvider&) const = default;
+};
+
 // Own all request strings. A view is created only at the synchronous compiler
 // boundary, so copying/moving a request never leaves spans pointing at old data.
 struct ShaderRequest {
@@ -26,6 +48,7 @@ struct ShaderRequest {
     SlangDescriptorHeapMode descriptorHeapMode = SlangDescriptorHeapMode::Default;
     DescriptorHeapShaderStrides descriptorHeapStrides;
     SlangShaderOptimizationLevel optimizationLevel = SlangShaderOptimizationLevel::Default;
+    std::vector<ShaderLinkProvider> linkProviders;
 
     bool operator==(const ShaderRequest&) const = default;
 };
@@ -37,6 +60,14 @@ public:
         for (const auto& capability : request.capabilities) { capabilities_.push_back(capability.c_str()); }
         for (const auto& path : request.searchPaths) { paths_.push_back(path.c_str()); }
         for (const auto& [name, value] : request.defines) { defines_.push_back({name.c_str(), value.c_str()}); }
+        for (const auto& provider : request.linkProviders) {
+            linkProviders_.push_back({
+                .moduleName = provider.module.c_str(),
+                .sourcePath = provider.sourcePath.empty() ? nullptr : provider.sourcePath.c_str(),
+                .sourceCode = provider.sourceCode.empty() ? nullptr : provider.sourceCode.c_str(),
+                .contentHash = provider.contentHash,
+            });
+        }
     }
     ShaderRequestView(ShaderRequest&&) = delete;
 
@@ -47,7 +78,8 @@ public:
             .profileName = request_.profile.c_str(), .capabilities = capabilities_, .macroDefines = defines_,
             .descriptorHeapMode = request_.descriptorHeapMode,
             .descriptorHeapStrides = request_.descriptorHeapStrides,
-            .optimizationLevel = request_.optimizationLevel};
+            .optimizationLevel = request_.optimizationLevel,
+            .linkProviders = linkProviders_};
     }
 
 private:
@@ -55,6 +87,7 @@ private:
     std::vector<const char*> capabilities_;
     std::vector<const char*> paths_;
     std::vector<SlangMacroDefine> defines_;
+    std::vector<SlangLinkProviderDesc> linkProviders_;
 };
 
 enum class SceneShaderProgram {
