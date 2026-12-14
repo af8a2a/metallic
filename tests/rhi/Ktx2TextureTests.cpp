@@ -1654,14 +1654,109 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
             require(commands->end(), "U2 neg end");
             require(pool->reset(), "U2 neg reset");
 
-            struct FormatCase { Format format; uint32_t width; uint32_t height; uint32_t blockBytes; bool compressed; };
+            struct FormatCase { const char* name; Format format; uint32_t width; uint32_t height; uint32_t blockBytes; bool compressed; };
             const FormatCase cases[] = {
-                {Format::BC4Unorm, 131, 73, 8, true},
-                {Format::BC5Unorm, 67, 35, 16, true},
-                {Format::BC7sRGB, 128, 128, 16, true},
-                {Format::BC7Unorm, 7, 5, 16, true},
-                {Format::RGBA8Unorm, 65, 33, 4, false},
+                {"BC4Unorm", Format::BC4Unorm, 131, 73, 8, true},
+                {"BC5Unorm", Format::BC5Unorm, 67, 35, 16, true},
+                {"BC7sRGB", Format::BC7sRGB, 128, 128, 16, true},
+                {"BC7Unorm", Format::BC7Unorm, 7, 5, 16, true},
+                {"RGBA8Unorm", Format::RGBA8Unorm, 65, 33, 4, false},
             };
+            const auto makeSolidBc7Block = [&](uint8_t r7, uint8_t g7, uint8_t b7, uint8_t a7) {
+                std::array<uint8_t, 16> block{};
+                uint32_t bit = 0;
+                const auto write = [&](uint32_t value, uint32_t count) {
+                    for (uint32_t i = 0; i < count; ++i, ++bit) {
+                        block[bit / 8] |= static_cast<uint8_t>(((value >> i) & 1u) << (bit % 8));
+                    }
+                };
+                write(64u, 7u); // Mode 6
+                for (uint32_t channel : {uint32_t(r7), uint32_t(g7), uint32_t(b7), uint32_t(a7)}) {
+                    write(channel, 7u);
+                    write(channel, 7u);
+                }
+                write(0u, 2u); // endpoint p-bits = 0
+                write(0u, 3u); // anchor index = 0
+                for (uint32_t i = 1; i < 16; ++i) { write(0u, 4u); }
+                require(bit == 128u, "U2 BC7 solid block bit count");
+                return block;
+            };
+
+            ShaderCompileResult probeShader;
+            std::string probeLog;
+            require(compileSlangShaderToSpirv({
+                .moduleName = "Features/Debug/TextureResourceProbe",
+                .entryPointName = "main",
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+            }, probeShader.diagnostics).transform([&](auto value) { probeShader = std::move(value); }),
+                probeShader.diagnostics);
+            const ComputeResourceBindingDesc probeLayout[] = {
+                {.binding = METALLIC_RESOURCE_MEMBER(render::TextureProbeResourceParameters, textures),
+                 .kind = ComputeResourceBindingKind::SampledImage,
+                 .descriptorCount = 2},
+                {.binding = METALLIC_RESOURCE_MEMBER(render::TextureProbeResourceParameters, output),
+                 .kind = ComputeResourceBindingKind::StorageBuffer},
+            };
+            ComputeProgram probeProgram;
+            require(probeProgram.initialize(context.device, {
+                .spirv = probeShader.spirv,
+                .pushConstantSize = 16,
+                .bindings = {probeLayout, 2},
+                .requiresRayQuery = false,
+                .resourceParameterSize = sizeof(render::TextureProbeResourceParameters),
+            }, probeLog), probeLog);
+            std::unique_ptr<Buffer> probeOutput;
+            require(context.device.createBuffer({
+                .size = 48,
+                .structureStride = 16,
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::HostReadback,
+            }).transform([&](auto value) { probeOutput = std::move(value); }), "U2 probe output");
+
+            const auto sampleViewMip = [&](TextureView* singleView, TextureView* mergedView,
+                                           uint32_t texIndex, uint32_t mip) -> std::array<float, 4> {
+                TextureView* views[] = {singleView, mergedView};
+                require(pool->reset(), "U2 probe pool reset");
+                require(fence->reset(), "U2 probe fence reset");
+                require(commands->begin(), "U2 probe begin");
+                const BufferBarrierDesc toWrite{
+                    .buffer = probeOutput.get(),
+                    .before = {},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                };
+                require(commands->synchronize({.buffers = {&toWrite, 1}}), "U2 probe toWrite");
+                const ComputeDispatchBinding bindings[] = {
+                    {.binding = METALLIC_RESOURCE_MEMBER(render::TextureProbeResourceParameters, textures),
+                     .textureViews = {views, 2}},
+                    {.binding = METALLIC_RESOURCE_MEMBER(render::TextureProbeResourceParameters, output),
+                     .buffer = probeOutput.get()},
+                };
+                const uint32_t push[] = {texIndex, mip, 0u, 0u};
+                require(probeProgram.dispatch({
+                    .commandBuffer = commands.get(),
+                    .bindings = {bindings, 2},
+                    .pushData = push,
+                    .pushDataSize = sizeof(push),
+                }), "U2 probe dispatch");
+                const BufferBarrierDesc toHost{
+                    .buffer = probeOutput.get(),
+                    .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                    .after = {PipelineStageBits::Host, AccessBits::HostRead},
+                };
+                require(commands->synchronize({.buffers = {&toHost, 1}}), "U2 probe toHost");
+                require(commands->end(), "U2 probe end");
+                CommandBuffer* cmd = commands.get();
+                require(context.graphicsQueue.submit({.commandBuffers = {&cmd, 1}, .signalFence = fence.get()}), "U2 probe submit");
+                require(fence->wait(5'000'000'000ull), "U2 probe wait");
+                probeOutput->invalidate();
+                const auto* mapped = static_cast<const float*>(probeOutput->map());
+                require(mapped != nullptr, "U2 probe map");
+                std::array<float, 4> rgba{};
+                std::memcpy(rgba.data(), mapped, sizeof(rgba));
+                probeOutput->unmap();
+                return rgba;
+            };
+
             const uint64_t align = std::max<uint64_t>(context.device.capabilities().textureUploadBufferOffsetAlignment, 16ull);
             for (const auto& fc : cases) {
                 const uint32_t mipCount = std::bit_width(std::max(fc.width, fc.height));
@@ -1669,6 +1764,7 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                 std::vector<uint64_t> mipSizes(mipCount);
                 std::vector<uint32_t> mipWidths(mipCount);
                 std::vector<uint32_t> mipHeights(mipCount);
+                std::vector<std::array<float, 4>> expectedSamples(mipCount);
                 uint64_t totalBytes = 0;
                 for (uint32_t m = 0; m < mipCount; ++m) {
                     mipWidths[m] = std::max(fc.width >> m, 1u);
@@ -1689,32 +1785,89 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                     .size = totalBytes, .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback,
                 }).transform([&](auto value) { readback = std::move(value); }), "U2 readback");
                 std::vector<uint64_t> expectedHashes(mipCount);
+                std::vector<uint8_t> expectedStorage(size_t(totalBytes), 0u);
                 {
                     auto* dst = static_cast<uint8_t*>(staging->map());
                     require(dst != nullptr, "U2 staging map");
                     std::memset(dst, 0, size_t(totalBytes));
                     for (uint32_t m = 0; m < mipCount; ++m) {
                         uint8_t* slicePtr = dst + mipOffsets[m];
-                        for (size_t i = 0; i < mipSizes[m]; ++i) {
-                            slicePtr[i] = static_cast<uint8_t>((i * 31u + m * 97u + uint32_t(fc.format) * 13u + 7u) & 255u);
+                        const uint64_t unitCount = mipSizes[m] / fc.blockBytes;
+                        if (fc.format == Format::BC4Unorm) {
+                            const uint8_t r = static_cast<uint8_t>(32u + m * 24u);
+                            const std::array<uint8_t, 8> blk{r, r, 0, 0, 0, 0, 0, 0};
+                            for (uint64_t u = 0; u < unitCount; ++u) {
+                                std::memcpy(slicePtr + u * 8u, blk.data(), 8u);
+                            }
+                            expectedSamples[m] = {float(r) / 255.0f, 0.0f, 0.0f, 1.0f};
+                        } else if (fc.format == Format::BC5Unorm) {
+                            const uint8_t r = static_cast<uint8_t>(24u + m * 28u);
+                            const uint8_t g = static_cast<uint8_t>(240u - m * 24u);
+                            const std::array<uint8_t, 16> blk{r, r, 0, 0, 0, 0, 0, 0, g, g, 0, 0, 0, 0, 0, 0};
+                            for (uint64_t u = 0; u < unitCount; ++u) {
+                                std::memcpy(slicePtr + u * 16u, blk.data(), 16u);
+                            }
+                            expectedSamples[m] = {float(r) / 255.0f, float(g) / 255.0f, 0.0f, 1.0f};
+                        } else if (fc.format == Format::BC7sRGB || fc.format == Format::BC7Unorm) {
+                            const uint8_t r7 = static_cast<uint8_t>(16u + m * 14u);
+                            const uint8_t g7 = static_cast<uint8_t>(112u - m * 12u);
+                            const uint8_t b7 = static_cast<uint8_t>(24u + m * 12u);
+                            const uint8_t a7 = 127u;
+                            const auto blk = makeSolidBc7Block(r7, g7, b7, a7);
+                            for (uint64_t u = 0; u < unitCount; ++u) {
+                                std::memcpy(slicePtr + u * 16u, blk.data(), 16u);
+                            }
+                            const std::array<float, 3> rgb{
+                                float(r7 * 2u) / 255.0f, float(g7 * 2u) / 255.0f, float(b7 * 2u) / 255.0f};
+                            const auto decodedRgb = fc.format == Format::BC7sRGB ? color::toLinearRec709(rgb) : rgb;
+                            expectedSamples[m] = {decodedRgb[0], decodedRgb[1], decodedRgb[2], float(a7 * 2u) / 255.0f};
+                        } else {
+                            const uint8_t r = static_cast<uint8_t>(20u + m * 30u);
+                            const uint8_t g = static_cast<uint8_t>(230u - m * 30u);
+                            const uint8_t b = static_cast<uint8_t>(64u + m * 20u);
+                            const std::array<uint8_t, 4> px{r, g, b, 255u};
+                            for (uint64_t u = 0; u < unitCount; ++u) {
+                                std::memcpy(slicePtr + u * 4u, px.data(), 4u);
+                            }
+                            expectedSamples[m] = {float(r) / 255.0f, float(g) / 255.0f, float(b) / 255.0f, 1.0f};
                         }
+                        std::memcpy(expectedStorage.data() + mipOffsets[m], slicePtr, size_t(mipSizes[m]));
                         expectedHashes[m] = fnv1a64(slicePtr, size_t(mipSizes[m]));
                     }
                     staging->flush();
                     staging->unmap();
                 }
 
-                const auto runUploadAndHash = [&](bool merged) {
+                struct UploadProbeResult {
                     std::unique_ptr<Texture> texture;
+                    std::unique_ptr<TextureView> view;
+                    std::vector<uint64_t> hashes;
+                    std::vector<uint8_t> bytes;
+                };
+                const auto runUploadAndHash = [&](bool merged) -> UploadProbeResult {
+                    UploadProbeResult out;
+                    out.hashes.resize(mipCount);
+                    out.bytes.resize(size_t(totalBytes), 0xA5u);
+                    {
+                        auto* rb = static_cast<uint8_t*>(readback->map());
+                        require(rb != nullptr, "U2 readback sentinel map");
+                        std::memset(rb, 0xA5, size_t(totalBytes));
+                        readback->flush();
+                        readback->unmap();
+                    }
                     require(context.device.createTexture({
-                        .usage = TextureUsageBits::TransferDestination | TextureUsageBits::TransferSource,
+                        .usage = TextureUsageBits::TransferDestination | TextureUsageBits::TransferSource | TextureUsageBits::Sampled,
                         .format = fc.format, .width = fc.width, .height = fc.height, .mipCount = mipCount,
-                    }).transform([&](auto value) { texture = std::move(value); }), "U2 hash texture");
+                    }).transform([&](auto value) { out.texture = std::move(value); }), "U2 hash texture");
+                    require(context.device.createTextureView(*out.texture, {
+                        .format = fc.format,
+                        .range = {.baseMip = 0, .mipCount = mipCount, .baseLayer = 0, .layerCount = 1},
+                    }).transform([&](auto value) { out.view = std::move(value); }), "U2 hash texture view");
                     require(pool->reset(), "U2 hash pool reset");
                     require(fence->reset(), "U2 hash fence reset");
                     require(commands->begin(), "U2 hash begin");
                     TextureBarrierDesc toDst{
-                        .texture = texture.get(),
+                        .texture = out.texture.get(),
                         .oldLayout = TextureLayout::Undefined,
                         .newLayout = TextureLayout::TransferDestination,
                         .before = {},
@@ -1728,7 +1881,7 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                         auto slice = staging->slice({mipOffsets[m], mipSizes[m]});
                         require(bool(slice), "U2 mip staging slice");
                         regions.push_back(BufferTextureRegion{
-                            .texture = texture.get(),
+                            .texture = out.texture.get(),
                             .buffer = *slice,
                             .width = mipWidths[m],
                             .height = mipHeights[m],
@@ -1745,7 +1898,7 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                         }
                     }
                     TextureBarrierDesc toSrc{
-                        .texture = texture.get(),
+                        .texture = out.texture.get(),
                         .oldLayout = TextureLayout::TransferDestination,
                         .newLayout = TextureLayout::TransferSource,
                         .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
@@ -1757,7 +1910,7 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                         auto dstSlice = readback->slice({mipOffsets[m], mipSizes[m]});
                         require(bool(dstSlice), "U2 mip readback slice");
                         require(commands->copyTextureToBuffer(BufferTextureRegion{
-                            .texture = texture.get(),
+                            .texture = out.texture.get(),
                             .buffer = *dstSlice,
                             .width = mipWidths[m],
                             .height = mipHeights[m],
@@ -1766,12 +1919,20 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                             .baseLayer = 0,
                         }), "U2 copyTextureToBuffer");
                     }
+                    TextureBarrierDesc toSampled{
+                        .texture = out.texture.get(),
+                        .oldLayout = TextureLayout::TransferSource,
+                        .newLayout = TextureLayout::ShaderRead,
+                        .before = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                        .range = {.baseMip = 0, .mipCount = mipCount, .baseLayer = 0, .layerCount = 1},
+                    };
                     BufferBarrierDesc hostRead{
                         .buffer = readback.get(),
                         .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
                         .after = {PipelineStageBits::Host, AccessBits::HostRead},
                     };
-                    require(commands->synchronize({.buffers = {&hostRead, 1}}), "U2 host barrier");
+                    require(commands->synchronize({.textures = {&toSampled, 1}, .buffers = {&hostRead, 1}}), "U2 host/sampled barrier");
                     require(commands->end(), "U2 hash end");
                     CommandBuffer* cmd = commands.get();
                     require(context.graphicsQueue.submit({.commandBuffers = {&cmd, 1}, .signalFence = fence.get()}), "U2 submit");
@@ -1779,18 +1940,80 @@ class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
                     readback->invalidate();
                     const auto* ptr = static_cast<const uint8_t*>(readback->map());
                     require(ptr != nullptr, "U2 readback map");
-                    std::vector<uint64_t> hashes(mipCount);
+                    std::memcpy(out.bytes.data(), ptr, size_t(totalBytes));
                     for (uint32_t m = 0; m < mipCount; ++m) {
-                        hashes[m] = fnv1a64(ptr + mipOffsets[m], size_t(mipSizes[m]));
+                        out.hashes[m] = fnv1a64(ptr + mipOffsets[m], size_t(mipSizes[m]));
                     }
                     readback->unmap();
-                    return hashes;
+                    return out;
                 };
 
-                const auto singleHashes = runUploadAndHash(false);
-                const auto mergedHashes = runUploadAndHash(true);
-                require(singleHashes == expectedHashes && mergedHashes == expectedHashes,
-                    "Merged multi-mip copyBufferToTexture hash diverged from single-mip reference");
+                auto single = runUploadAndHash(false);
+                auto merged = runUploadAndHash(true);
+
+                // 1) Strict multi-region vs single-region copyTextureToBuffer byte-hash parity.
+                for (uint32_t m = 0; m < mipCount; ++m) {
+                    if (merged.hashes[m] != single.hashes[m]) {
+                        size_t diffOffset = 0;
+                        while (diffOffset < mipSizes[m] &&
+                               merged.bytes[size_t(mipOffsets[m]) + diffOffset] == single.bytes[size_t(mipOffsets[m]) + diffOffset]) {
+                            ++diffOffset;
+                        }
+                        char detail[256];
+                        std::snprintf(detail, sizeof(detail),
+                            "Merged multi-mip copyBufferToTexture diverged from single-mip copy for %s %ux%u mip=%u (%ux%u): "
+                            "expected=0x%016llx single=0x%016llx merged=0x%016llx firstDiff=%zu (single=0x%02x merged=0x%02x)",
+                            fc.name, fc.width, fc.height, m, mipWidths[m], mipHeights[m],
+                            static_cast<unsigned long long>(expectedHashes[m]),
+                            static_cast<unsigned long long>(single.hashes[m]),
+                            static_cast<unsigned long long>(merged.hashes[m]),
+                            diffOffset,
+                            diffOffset < mipSizes[m] ? single.bytes[size_t(mipOffsets[m]) + diffOffset] : 0u,
+                            diffOffset < mipSizes[m] ? merged.bytes[size_t(mipOffsets[m]) + diffOffset] : 0u);
+                        require(false, detail);
+                    }
+                    if (single.hashes[m] != expectedHashes[m]) {
+                        size_t diffOffset = 0;
+                        while (diffOffset < mipSizes[m] &&
+                               single.bytes[size_t(mipOffsets[m]) + diffOffset] == expectedStorage[size_t(mipOffsets[m]) + diffOffset]) {
+                            ++diffOffset;
+                        }
+                        std::printf("[Ktx2U2CopyImageToMemoryDiag] %s %ux%u mip=%u (%ux%u): merged==single (0x%016llx) != expected (0x%016llx) firstDiff=%zu (expected=0x%02x actual=0x%02x)\n",
+                            fc.name, fc.width, fc.height, m, mipWidths[m], mipHeights[m],
+                            static_cast<unsigned long long>(single.hashes[m]),
+                            static_cast<unsigned long long>(expectedHashes[m]),
+                            diffOffset,
+                            diffOffset < mipSizes[m] ? expectedStorage[size_t(mipOffsets[m]) + diffOffset] : 0u,
+                            diffOffset < mipSizes[m] ? single.bytes[size_t(mipOffsets[m]) + diffOffset] : 0u);
+                        std::fflush(stdout);
+                    }
+                }
+
+                // 2) Ground-truth GPU shader sampling verification for EVERY mip of both single & merged textures.
+                for (uint32_t m = 0; m < mipCount; ++m) {
+                    const auto s = sampleViewMip(single.view.get(), merged.view.get(), 0u, m);
+                    const auto g = sampleViewMip(single.view.get(), merged.view.get(), 1u, m);
+                    const auto& exp = expectedSamples[m];
+                    if (std::memcmp(s.data(), g.data(), sizeof(s)) != 0) {
+                        char detail[256];
+                        std::snprintf(detail, sizeof(detail),
+                            "Merged multi-mip GPU sample differed from single-mip sample for %s %ux%u mip=%u: "
+                            "single=(%.4f,%.4f,%.4f,%.4f) merged=(%.4f,%.4f,%.4f,%.4f)",
+                            fc.name, fc.width, fc.height, m, s[0], s[1], s[2], s[3], g[0], g[1], g[2], g[3]);
+                        require(false, detail);
+                    }
+                    const float tol = fc.format == Format::BC7sRGB ? 0.01f : (1.0f / 255.0f + 1e-4f);
+                    for (size_t c = 0; c < 4; ++c) {
+                        if (std::abs(s[c] - exp[c]) > tol) {
+                            char detail[256];
+                            std::snprintf(detail, sizeof(detail),
+                                "Uploaded mip sample missed CPU ground truth for %s %ux%u mip=%u ch=%zu: "
+                                "actual=%.5f expected=%.5f (single=(%.4f,%.4f,%.4f,%.4f))",
+                                fc.name, fc.width, fc.height, m, c, s[c], exp[c], s[0], s[1], s[2], s[3]);
+                            require(false, detail);
+                        }
+                    }
+                }
             }
         }
 
