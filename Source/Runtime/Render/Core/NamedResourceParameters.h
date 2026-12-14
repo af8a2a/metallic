@@ -500,6 +500,88 @@ public static const uint kSceneWavefrontGroomSegmentsOffset = 440;
 public static const uint kSceneWavefrontGroomMaterialsOffset = 444;
 #endif
 
+// Opt-in M8 ray-hit material classification consumer extends SceneResourceParameters
+// without changing the base scene ABI. Secondary hits are classified by
+// RayMaterialQueue into full-key program bins and shaded in bin-compacted order
+// with frame-level overflow/stale/invalid diagnostics.
+DR_PUBLIC struct SceneRayMaterialResourceParameters
+{
+    DR_PUBLIC SceneResourceParameters scene;
+    DR_PUBLIC DR_BUFFER rayMaterialHits;
+    DR_PUBLIC DR_BUFFER rayMaterialRawHits;
+    DR_PUBLIC DR_BUFFER rayMaterialRays;
+    DR_PUBLIC DR_BUFFER rayMaterialPathStates;
+    DR_PUBLIC DR_BUFFER rayMaterialInteriorStacks;
+    DR_PUBLIC DR_BUFFER rayMaterialSampleAccum;
+    DR_PUBLIC DR_BUFFER rayMaterialBins;
+    DR_PUBLIC DR_BUFFER rayMaterialIndices;
+    DR_PUBLIC DR_BUFFER rayMaterialStatus;
+    DR_PUBLIC DR_BUFFER rayMaterialFrameStatus;
+    DR_PUBLIC DR_BUFFER rayMaterialParams;
+#ifdef __cplusplus
+    uint32_t rayMaterialReserved = 0;
+#else
+    public uint rayMaterialReserved;
+#endif
+};
+#ifdef __cplusplus
+inline constexpr uint32_t kOpenPBRRayMaterialHitStride = 16;
+inline constexpr uint32_t kOpenPBRRayMaterialRawHitStride = 32;
+inline constexpr uint32_t kOpenPBRRayMaterialRayStride = 32;
+inline constexpr uint32_t kOpenPBRRayMaterialPathStateStride = 80;
+inline constexpr uint32_t kOpenPBRRayMaterialInteriorStackStride = 64;
+inline constexpr uint32_t kOpenPBRRayMaterialSampleAccumStride = 16;
+inline constexpr uint32_t kOpenPBRRayMaterialParamsBytes = 32;
+inline constexpr uint32_t kOpenPBRRayMaterialFrameStatusBytes = 48;
+inline constexpr uint32_t kOpenPBRRayMaterialGroupSize = 64;
+inline constexpr uint32_t kSceneRayMaterialHitsOffset = 416;
+inline constexpr uint32_t kSceneRayMaterialRawHitsOffset = 420;
+inline constexpr uint32_t kSceneRayMaterialRaysOffset = 424;
+inline constexpr uint32_t kSceneRayMaterialPathStatesOffset = 428;
+inline constexpr uint32_t kSceneRayMaterialInteriorStacksOffset = 432;
+inline constexpr uint32_t kSceneRayMaterialSampleAccumOffset = 436;
+inline constexpr uint32_t kSceneRayMaterialBinsOffset = 440;
+inline constexpr uint32_t kSceneRayMaterialIndicesOffset = 444;
+inline constexpr uint32_t kSceneRayMaterialStatusOffset = 448;
+inline constexpr uint32_t kSceneRayMaterialFrameStatusOffset = 452;
+inline constexpr uint32_t kSceneRayMaterialParamsOffset = 456;
+static_assert(offsetof(SceneRayMaterialResourceParameters, scene) == 0);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialHits) == kSceneRayMaterialHitsOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialRawHits) == kSceneRayMaterialRawHitsOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialRays) == kSceneRayMaterialRaysOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialPathStates) == kSceneRayMaterialPathStatesOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialInteriorStacks) == kSceneRayMaterialInteriorStacksOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialSampleAccum) == kSceneRayMaterialSampleAccumOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialBins) == kSceneRayMaterialBinsOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialIndices) == kSceneRayMaterialIndicesOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialStatus) == kSceneRayMaterialStatusOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialFrameStatus) == kSceneRayMaterialFrameStatusOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialParams) == kSceneRayMaterialParamsOffset);
+static_assert(offsetof(SceneRayMaterialResourceParameters, rayMaterialReserved) == 460);
+static_assert(sizeof(SceneRayMaterialResourceParameters) == 464);
+#else
+public static const uint kOpenPBRRayMaterialHitStride = 16;
+public static const uint kOpenPBRRayMaterialRawHitStride = 32;
+public static const uint kOpenPBRRayMaterialRayStride = 32;
+public static const uint kOpenPBRRayMaterialPathStateStride = 80;
+public static const uint kOpenPBRRayMaterialInteriorStackStride = 64;
+public static const uint kOpenPBRRayMaterialSampleAccumStride = 16;
+public static const uint kOpenPBRRayMaterialParamsBytes = 32;
+public static const uint kOpenPBRRayMaterialFrameStatusBytes = 48;
+public static const uint kOpenPBRRayMaterialGroupSize = 64;
+public static const uint kSceneRayMaterialHitsOffset = 416;
+public static const uint kSceneRayMaterialRawHitsOffset = 420;
+public static const uint kSceneRayMaterialRaysOffset = 424;
+public static const uint kSceneRayMaterialPathStatesOffset = 428;
+public static const uint kSceneRayMaterialInteriorStacksOffset = 432;
+public static const uint kSceneRayMaterialSampleAccumOffset = 436;
+public static const uint kSceneRayMaterialBinsOffset = 440;
+public static const uint kSceneRayMaterialIndicesOffset = 444;
+public static const uint kSceneRayMaterialStatusOffset = 448;
+public static const uint kSceneRayMaterialFrameStatusOffset = 452;
+public static const uint kSceneRayMaterialParamsOffset = 456;
+#endif
+
 // Opt-in Groom curve ray tracing extends SceneResourceParameters without altering base offsets.
 DR_PUBLIC struct SceneGroomResourceParameters
 {

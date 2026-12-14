@@ -2,6 +2,8 @@
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 
 namespace metallic::render {
 RayMaterialProgramTable buildRayMaterialProgramTable(std::span<const MaterialProgramKey> keys)
@@ -16,6 +18,62 @@ RayMaterialProgramTable buildRayMaterialProgramTable(std::span<const MaterialPro
         result.materialPrograms.push_back(index);
     }
     return result;
+}
+
+Result<> validateRayMaterialQueueStatus(const RayMaterialQueueFrameStatus& status, uint64_t generation,
+                                        std::string& diagnostic)
+{
+    if (status.overflow != 0) {
+        diagnostic = "RayMaterialQueue frame overflow: dropped=" + std::to_string(status.overflow) +
+                     " hits (capacity=" + std::to_string(status.capacity) +
+                     ", maxAttempted=" + std::to_string(status.maxAttempted) +
+                     ", accepted=" + std::to_string(status.totalAccepted) +
+                     ", bounce=" + std::to_string(status.firstErrorBounce) +
+                     ", generation=" + std::to_string(generation) + "); refusing partial frame";
+        return makeError(Error::OutOfMemory);
+    }
+    if (status.stale != 0) {
+        diagnostic = "RayMaterialQueue stale material generation: stale=" + std::to_string(status.stale) +
+                     " hits (bounce=" + std::to_string(status.firstErrorBounce) +
+                     ", generation=" + std::to_string(generation) + "); full-frame retry required";
+        return makeError(Error::Failure);
+    }
+    if (status.invalid != 0) {
+        diagnostic = "RayMaterialQueue invalid material/program mapping: invalid=" + std::to_string(status.invalid) +
+                     " hits (bounce=" + std::to_string(status.firstErrorBounce) +
+                     ", generation=" + std::to_string(generation) + "); refusing partial frame";
+        return makeError(Error::InvalidArgument);
+    }
+    return {};
+}
+
+Result<> readAndValidateRayMaterialQueueStatus(Buffer& statusBuffer, RayMaterialQueueFrameStatus& outStatus,
+                                               std::string& diagnostic, bool markValidated)
+{
+    outStatus = {};
+    if (statusBuffer.desc().size < sizeof(RayMaterialQueueFrameStatus)) {
+        diagnostic = "RayMaterialQueue status buffer too small";
+        return makeError(Error::InvalidArgument);
+    }
+    statusBuffer.invalidate();
+    void* mapped = statusBuffer.map();
+    if (mapped == nullptr) {
+        diagnostic = "RayMaterialQueue status buffer map failed";
+        return makeError(Error::Failure);
+    }
+    std::memcpy(&outStatus, mapped, sizeof(outStatus));
+    if (markValidated && outStatus.executed != 0u && outStatus.validatedByHost == 0u) {
+        const uint32_t validated = 1u;
+        std::memcpy(static_cast<std::byte*>(mapped) + offsetof(RayMaterialQueueFrameStatus, validatedByHost),
+                    &validated, sizeof(validated));
+        statusBuffer.flush();
+    }
+    statusBuffer.unmap();
+    if (outStatus.executed == 0u) {
+        return {};
+    }
+    const uint64_t generation = uint64_t(outStatus.generationLo) | (uint64_t(outStatus.generationHi) << 32u);
+    return validateRayMaterialQueueStatus(outStatus, generation, diagnostic);
 }
 
 Result<> RayMaterialQueue::initialize(Device& device, std::string& log)
@@ -35,6 +93,18 @@ Result<> RayMaterialQueue::initialize(Device& device, std::string& log)
         }
     }
     return {};
+}
+
+bool RayMaterialQueue::valid() const
+{
+    return std::ranges::all_of(kernels_, [](const ComputeKernel& kernel) { return kernel.valid(); });
+}
+
+void RayMaterialQueue::clear()
+{
+    for (ComputeKernel& kernel : kernels_) {
+        kernel.clear();
+    }
 }
 
 Result<> RayMaterialQueue::classify(CommandBuffer& commands, ParameterWriter& writer, Buffer& hits,

@@ -161,6 +161,8 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
         requests.push_back(makeSceneRayQueryRequest(program));
     }
     const SceneShaderOptions options{.hasRTXCR = hasRtxcr, .rtxcrInclude = rtxcrInclude};
+    add("Features/PathTracing/RayMaterialQueue",
+        {"rayMaterialResetMain", "rayMaterialCountMain", "rayMaterialPrefixMain", "rayMaterialScatterMain"});
     for (auto program : {SceneShaderProgram::SharcClear, SceneShaderProgram::SharcResolve,
             SceneShaderProgram::OpenPBRSharcResolve, SceneShaderProgram::RealtimeLighting,
             SceneShaderProgram::PathTrace, SceneShaderProgram::PathTraceGuides,

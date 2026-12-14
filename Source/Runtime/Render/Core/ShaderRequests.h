@@ -555,6 +555,37 @@ inline ShaderRequest makeOpenPBRWavefrontShaderRequest(const SceneShaderOptions&
     return request;
 }
 
+enum class OpenPBRRayMaterialStage { Primary, Trace, Shade, Resolve };
+
+inline ShaderRequest makeOpenPBRRayMaterialShaderRequest(const SceneShaderOptions& options,
+    OpenPBRRayMaterialStage stage)
+{
+    auto request = makeSceneShaderRequest(SceneShaderProgram::OpenPBRPathTrace, options);
+    // The M8 RayMaterialQueue consumer is cache-off and guides-off; drop any
+    // four-way cache/guide specialization wrappers inherited from OpenPBRPathTrace.
+    std::erase_if(request.defines, [](const auto& entry) {
+        return entry.first == "SHARC_QUERY" ||
+            entry.first == "METALLIC_PT_CACHE_QUERY_SPECIALIZATION" ||
+            entry.first == "METALLIC_PT_GUIDE_SPECIALIZATION";
+    });
+    request.module = "Features/PathTracing/OpenPBRRayMaterialQueue";
+    switch (stage) {
+    case OpenPBRRayMaterialStage::Primary:
+        request.entry = "openPbrRayMaterialPrimaryMain";
+        break;
+    case OpenPBRRayMaterialStage::Trace:
+        request.entry = "openPbrRayMaterialTraceMain";
+        break;
+    case OpenPBRRayMaterialStage::Shade:
+        request.entry = "openPbrRayMaterialShadeMain";
+        break;
+    case OpenPBRRayMaterialStage::Resolve:
+        request.entry = "openPbrRayMaterialResolveMain";
+        break;
+    }
+    return request;
+}
+
 enum class SceneRayQueryProgram { RTXDI, MaterialVisualization };
 
 inline ShaderRequest makeSceneRayQueryRequest(SceneRayQueryProgram program, const SceneShaderOptions& options = {})

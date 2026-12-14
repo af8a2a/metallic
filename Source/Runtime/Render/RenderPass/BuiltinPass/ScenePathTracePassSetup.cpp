@@ -165,6 +165,13 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
             .texture2D().storageWrite();
         diagnostic.format = Format::RGBA32Sfloat;
     }
+    if (!realtime_ && !visibilityDeferred_ && boolProperty(properties(), "rayMaterialQueue", false)) {
+        auto& queueStatus = reflection.addBufferOutput("rayMaterialQueueStatus",
+            "M8 RayMaterialQueue frame-level classification status")
+            .buffer(sizeof(RayMaterialQueueFrameStatus), sizeof(uint32_t))
+            .storageReadWrite();
+        queueStatus.memoryLocation = MemoryLocation::HostReadback;
+    }
     if (visibilityDeferred_ && boolProperty(properties(), "exportUpscalerGuides", false)) {
         reflection.addTextureOutput("motionVectors", "Unjittered current-to-previous UV motion")
             .storageReadWrite().format = Format::RG16Sfloat;
@@ -310,6 +317,7 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
         runtimeEnumSetting("traversalBackend", "Path Tracing Backend", "rayQuery",
             {{"Ray Query", "rayQuery"}, {"Ray Pipeline (Experimental, Cache Off)", "rayPipeline"}}, true, true),
         runtimeBoolSetting("shaderExecutionReorder", "EXT Shader Execution Reordering (glTF Experiments)", false, true),
+        runtimeBoolSetting("rayMaterialQueue", "M8 Ray Material Classification Queue", false, true),
         runtimeIntSetting(
             "maxDepth",
             "Path Depth Limit (Including Fallback)",
@@ -404,7 +412,7 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
     };
     // Sample count selects the one-ray or general OpenPBR guide program.
     for (auto& setting : settings) {
-        if (setting.key == "shaderExecutionReorder") { setting.rebuildGraph = true; }
+        if (setting.key == "shaderExecutionReorder" || setting.key == "rayMaterialQueue") { setting.rebuildGraph = true; }
     }
     if ((useOpenPBRBsdf(properties()) || useGltfExperimentBsdf(properties())) && exportDenoiserGuides(properties())) {
         for (auto& setting : settings) {
@@ -429,6 +437,7 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     if (!validateInlineComputeRoot(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateTrustedSceneParameters(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
+    if (!validateRayMaterialQueue(properties(), log)) { return makeError(Error::Unsupported); }
     // Brand-new passes have not compiled yet; let RenderGraphExecutor run
     // compile() in its parallel TaskGraph + deferPipelineCacheSaves scope.
     if (compiledShaderKey_.empty()) { return {}; }
@@ -443,7 +452,8 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
         useSimpleBSDF(properties()) != compiledSimpleBSDF_ ||
         boolProperty(properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_) { return compile(context, log); }
     if (boolProperty(properties(), "splitPrimaryGuides", false) != compiledSplitPrimaryGuides_ ||
-        boolProperty(properties(), "wavefrontPathTrace", false) != compiledWavefrontPathTrace_) {
+        boolProperty(properties(), "wavefrontPathTrace", false) != compiledWavefrontPathTrace_ ||
+        boolProperty(properties(), "rayMaterialQueue", false) != compiledRayMaterialQueue_) {
         return compile(context, log);
     }
     uint32_t requestedCache = realtime_ ? kScenePathTraceCacheModeOff : cacheModeFromProperties(properties());
@@ -698,6 +708,39 @@ bool ScenePathTracePass::validatePrimaryGuideSplit(const RenderGraphProperties& 
     return true;
 }
 
+bool ScenePathTracePass::validateRayMaterialQueue(const RenderGraphProperties& properties, std::string& log) const
+{
+    if (!boolProperty(properties, "rayMaterialQueue", false)) { return true; }
+    if (realtime_ || visibilityDeferred_ || !useOpenPBRBsdf(properties) ||
+        rayPipelineEnabled(properties) ||
+        exportDenoiserGuides(properties) ||
+        boolProperty(properties, "splitPrimaryGuides", false) ||
+        boolProperty(properties, "wavefrontPathTrace", false) ||
+        cacheModeFromProperties(properties) != kScenePathTraceCacheModeOff ||
+        debugViewFromProperties(properties) != kScenePathTraceDebugViewFinal ||
+        pathDiagnosticsEnabled()) {
+        log += "rayMaterialQueue requires standalone OpenPBR rayQuery path tracing with cacheMode=off, debugView=final, exportDenoiserGuides=false, splitPrimaryGuides=false, wavefrontPathTrace=false and no path diagnostics\n";
+        return false;
+    }
+    if (properties.is_object()) {
+        if (const auto iter = properties.find("rayMaterialQueueCapacity"); iter != properties.end()) {
+            if (!iter->is_number_integer() && !iter->is_number_unsigned()) {
+                log += "rayMaterialQueueCapacity must be a non-negative integer\n";
+                return false;
+            }
+            if (iter->is_number_integer() && iter->get<int64_t>() < 0) {
+                log += "rayMaterialQueueCapacity must be non-negative\n";
+                return false;
+            }
+            if (iter->get<uint64_t>() > 65535ull * 64ull) {
+                log += "rayMaterialQueueCapacity exceeds RayMaterialQueue dispatch bound (4194240)\n";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void ScenePathTracePass::registerMaterialExecutable(ComputeKernel* kernel, std::shared_ptr<const MaterialExecutableArtifact> artifact)
 {
     if (kernel == nullptr || artifact == nullptr) { return; }
@@ -739,8 +782,9 @@ bool ScenePathTracePass::validateTraversalBackend(const RenderGraphProperties& p
     if (backend != "rayPipeline" || realtime_ || visibilityDeferred_ || (!useOpenPBRBsdf(properties) && !gltfExperiment) ||
         cacheModeFromProperties(properties) != kScenePathTraceCacheModeOff ||
         boolProperty(properties, "splitPrimaryGuides", false) ||
-        boolProperty(properties, "wavefrontPathTrace", false)) {
-        log += "traversalBackend=rayPipeline requires OpenPBR, vkGltf or simple path tracing, cacheMode=off, splitPrimaryGuides=false and wavefrontPathTrace=false\n";
+        boolProperty(properties, "wavefrontPathTrace", false) ||
+        boolProperty(properties, "rayMaterialQueue", false)) {
+        log += "traversalBackend=rayPipeline requires OpenPBR, vkGltf or simple path tracing, cacheMode=off, splitPrimaryGuides=false, wavefrontPathTrace=false and rayMaterialQueue=false\n";
         return false;
     }
     return true;

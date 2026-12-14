@@ -421,5 +421,33 @@ TEST(NativeShaderWarmupRequests, DeferredLumenMacrosPreserveClassSpecializationS
     EXPECT_TRUE(sceneShaderSpecializationConstants(SceneShaderProgram::DeferredBinned, options, fastDefines).empty());
 }
 
+TEST(NativeShaderWarmupRequests, RayMaterialQueueIsWarmedAndConsumerStagesOwnRuntimeABIs)
+{
+    const auto catalog = builtinShaderWarmupRequests("rtxcr");
+    for (const char* entry : {"rayMaterialResetMain", "rayMaterialCountMain",
+                              "rayMaterialPrefixMain", "rayMaterialScatterMain"}) {
+        const ShaderRequest request{.module = "Features/PathTracing/RayMaterialQueue", .entry = entry};
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), request), 1) << entry;
+        const auto variants = nativeComputeWarmupVariants(request);
+        ASSERT_EQ(variants.size(), 1u);
+        EXPECT_EQ(variants[0].userPushDataSize, sizeof(GPUBufferSpan));
+        EXPECT_TRUE(variants[0].specializationConstants.empty());
+    }
+    const SceneShaderOptions options{.hasRTXCR = true, .rtxcrInclude = "rtxcr"};
+    for (const auto stage : {OpenPBRRayMaterialStage::Primary, OpenPBRRayMaterialStage::Trace,
+                             OpenPBRRayMaterialStage::Shade, OpenPBRRayMaterialStage::Resolve}) {
+        const auto descriptorRequest = makeOpenPBRRayMaterialShaderRequest(options, stage);
+        EXPECT_EQ(std::count(catalog.begin(), catalog.end(), descriptorRequest), 0);
+        for (const bool inlineRoot : {false, true}) {
+            auto request = descriptorRequest;
+            applyPathTraceShaderPolicy(request, {.inlineComputeRoot = inlineRoot, .trustedSceneParameters = inlineRoot});
+            const auto variants = nativeComputeWarmupVariants(request);
+            ASSERT_EQ(variants.size(), 1u);
+            EXPECT_EQ(variants[0].userPushDataSize, inlineRoot ? sizeof(ComputeResourceParameters) : sizeof(GPUBufferSpan));
+            EXPECT_TRUE(variants[0].specializationConstants.empty());
+        }
+    }
+}
+
 } // namespace
 } // namespace metallic::render

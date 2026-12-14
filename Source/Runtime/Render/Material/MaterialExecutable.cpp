@@ -147,6 +147,18 @@ Result<> validateTrustedSceneResourceContract(const SlangShaderDesc& source,
             (mod == "Features/PathTracing/OpenPBRRayQueryPathTrace" &&
                 entry == "openPbrRayQueryPathTraceMain");
     }
+    if (layout.resourceParameterSize == sizeof(SceneRayMaterialResourceParameters) &&
+        source.moduleName && source.entryPointName) {
+        // M8 ray-hit classification consumer stages share SceneRayMaterialResourceParameters
+        // with the trusted SceneResourceParameters prefix at offset 0.
+        const std::string_view mod(source.moduleName);
+        const std::string_view entry(source.entryPointName);
+        validPacket |= mod == "Features/PathTracing/OpenPBRRayMaterialQueue" &&
+            (entry == "openPbrRayMaterialPrimaryMain" ||
+             entry == "openPbrRayMaterialTraceMain" ||
+             entry == "openPbrRayMaterialShadeMain" ||
+             entry == "openPbrRayMaterialResolveMain");
+    }
     if (value != std::to_string(sizeof(SceneResourceParameters)) ||
         !validPacket ||
         layout.rootTransport != ParameterTransport::InlinePush ||

@@ -49,8 +49,11 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     const bool invocationReorder = boolProperty(properties(), "shaderExecutionReorder", false);
     if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateWavefrontPathTrace(properties(), log)) { return makeError(Error::Unsupported); }
+    if (!validateRayMaterialQueue(properties(), log)) { return makeError(Error::Unsupported); }
     const bool splitPrimaryGuides = boolProperty(properties(), "splitPrimaryGuides", false);
     const bool wavefrontPathTrace = boolProperty(properties(), "wavefrontPathTrace", false);
+    const bool rayMaterialQueue = boolProperty(properties(), "rayMaterialQueue", false);
+    pendingRayMaterialStatus_ = {};
     if (wavefrontPathTrace && !context.device->capabilities().computeSubgroupBallotArithmetic) {
         log = "wavefrontPathTrace requires computeSubgroupBallotArithmetic capability";
         return makeError(Error::Unsupported);
@@ -200,8 +203,12 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         log = "Standalone path diagnostics do not include groom ray tracing";
         return makeError(Error::InvalidArgument);
     }
+    if (rayMaterialQueue && GroomSubsystem::peekSceneSegmentCount(compileScene) > 0u) {
+        log = "rayMaterialQueue does not support procedural Groom curve segments";
+        return makeError(Error::Unsupported);
+    }
     const bool groomRayTracing = !visibilityDeferred_ && !realtime_ && !rayPipeline &&
-        !pathDiagnosticsEnabled() && !splitPrimaryGuides &&
+        !pathDiagnosticsEnabled() && !splitPrimaryGuides && !rayMaterialQueue &&
         GroomSubsystem::peekSceneSegmentCount(compileScene) > 0u;
     const bool sceneHasFiber = sceneResources_.materialBinding()->hasFiberMaterials() || groomRayTracing;
     const bool sceneStrictlyOpaque = sceneResources_.materialBinding()->strictlyOpaqueSurface() && !groomRayTracing;
@@ -229,6 +236,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         "|invocationReorder=" + (invocationReorder ? "1" : "0") +
         "|splitPrimaryGuides=" + (splitPrimaryGuides ? "1" : "0") +
         "|wavefrontPathTrace=" + (wavefrontPathTrace ? "1" : "0") +
+        "|rayMaterialQueue=" + (rayMaterialQueue ? "1" : "0") +
         "|inlineComputeRoot=" + (inlineComputeRoot ? "1" : "0") +
         "|trustedSceneParameters=" + (trustedSceneParameters ? "1" : "0") +
         "|textureFeedbackWave=" + (textureFeedbackWave ? "1" : "0") +
@@ -286,8 +294,12 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         (wavefrontPrimaryProgram_.valid() && wavefrontIntersectProgram_.valid() &&
             wavefrontShadeOpaquePrograms_[wavefrontCacheSlot].valid() &&
             wavefrontShadeComplexPrograms_[wavefrontCacheSlot].valid());
-    const bool baseReady = closureProgramsReady && wavefrontReady &&
-        (wavefrontPathTrace ? true : (rayPipeline ? rayProgram_.valid() : programs_[static_cast<size_t>(PathTracePermutation::Base)].valid())) &&
+    const bool rayMaterialReady = !rayMaterialQueue ||
+        (rayMaterialQueue_.valid() &&
+            std::all_of(rayMaterialPrograms_.begin(), rayMaterialPrograms_.end(),
+                [](const ComputeKernel& program) { return program.valid(); }));
+    const bool baseReady = closureProgramsReady && wavefrontReady && rayMaterialReady &&
+        ((wavefrontPathTrace || rayMaterialQueue) ? true : (rayPipeline ? rayProgram_.valid() : programs_[static_cast<size_t>(PathTracePermutation::Base)].valid())) &&
         (!splitPrimaryGuides || primaryGuidesProgram_.valid()) &&
         (!classified || std::all_of(classifiedPrograms_.begin(), classifiedPrograms_.end(),
             [](const ComputeKernel& program) { return program.valid(); })) &&
@@ -549,6 +561,29 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomMaterials),
                 .kind = ComputeResourceBindingKind::StorageBuffer});
         }
+    } else if (rayMaterialQueue) {
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialHits),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialRawHits),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialRays),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialPathStates),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialInteriorStacks),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialSampleAccum),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialBins),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialIndices),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialStatus),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialFrameStatus),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialParams),
+            .kind = ComputeResourceBindingKind::StorageBuffer});
     } else if (groomRayTracing) {
         baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomSegments),
             .kind = ComputeResourceBindingKind::StorageBuffer});
@@ -596,6 +631,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         compiledTextureFeedbackWaveRequested_ = boolProperty(properties(), "textureFeedbackWave", false);
         compiledSplitPrimaryGuides_ = false;
         compiledWavefrontPathTrace_ = false;
+        compiledRayMaterialQueue_ = false;
         compiledRayPipeline_ = true;
         compiledVkGltf_ = vkGltf;
         compiledSimpleBSDF_ = simpleBSDF;
@@ -653,12 +689,13 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         bool standaloneDeferredStage = false;
         bool isBaseJob = false;
         std::optional<OpenPBRWavefrontStage> wavefrontStage;
+        std::optional<OpenPBRRayMaterialStage> rayMaterialStage;
         Result<> result;
         std::string diagnostics;
         std::shared_ptr<const MaterialExecutableArtifact> artifact;
     };
     std::vector<PendingPermutationJob> pendingJobs;
-    if (!wavefrontPathTrace && !programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) {
+    if (!wavefrontPathTrace && !rayMaterialQueue && !programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) {
         PendingPermutationJob baseJob{
             .permutation = PathTracePermutation::Base,
             .bindings = &baseBindings,
@@ -852,6 +889,24 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             });
         }
     }
+    if (rayMaterialQueue) {
+        constexpr std::array stages{
+            OpenPBRRayMaterialStage::Primary,
+            OpenPBRRayMaterialStage::Trace,
+            OpenPBRRayMaterialStage::Shade,
+            OpenPBRRayMaterialStage::Resolve,
+        };
+        for (size_t index = 0; index < stages.size(); ++index) {
+            if (!rayMaterialPrograms_[index].valid()) {
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = PathTracePermutation::Base,
+                    .bindings = &baseBindings,
+                    .target = &rayMaterialPrograms_[index],
+                    .rayMaterialStage = stages[index],
+                });
+            }
+        }
+    }
 
     if (!pendingJobs.empty()) {
         auto* inheritedDependencyTracker = ScopedShaderDependencyCapture::current();
@@ -896,6 +951,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                     *job.wavefrontStage == OpenPBRWavefrontStage::ShadeComplex) {
                     specializationConstants = sceneShaderSpecializationConstants(shaderProgram, shaderOptions, defines);
                 }
+            } else if (job.rayMaterialStage.has_value()) {
+                request = makeOpenPBRRayMaterialShaderRequest(shaderOptions, *job.rayMaterialStage);
             } else if (job.standaloneDeferredStage) {
                 request = ShaderRequest{
                     .module = job.overrideModule,
@@ -989,6 +1046,13 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                 case OpenPBRWavefrontStage::ShadeComplex:
                     debugName = std::string("ScenePathTracePass.WavefrontShadeComplex.") + toString(job.permutation); break;
                 }
+            } else if (job.rayMaterialStage.has_value()) {
+                switch (*job.rayMaterialStage) {
+                case OpenPBRRayMaterialStage::Primary: debugName = "ScenePathTracePass.RayMaterialPrimary"; break;
+                case OpenPBRRayMaterialStage::Trace: debugName = "ScenePathTracePass.RayMaterialTrace"; break;
+                case OpenPBRRayMaterialStage::Shade: debugName = "ScenePathTracePass.RayMaterialShade"; break;
+                case OpenPBRRayMaterialStage::Resolve: debugName = "ScenePathTracePass.RayMaterialResolve"; break;
+                }
             } else if (job.standaloneDeferredStage) {
                 debugName = std::string("ScenePathTracePass.") + job.overrideEntry;
             } else {
@@ -1001,6 +1065,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                     .requiresRayQuery = !visibilityDeferred_,
                     .resourceParameterSize = pathDiagnosticsEnabled() ? sizeof(ScenePathDiagnosticResourceParameters) :
                         wavefrontPathTrace ? sizeof(SceneWavefrontResourceParameters) :
+                        rayMaterialQueue ? sizeof(SceneRayMaterialResourceParameters) :
                         splitPrimaryGuides ? sizeof(ScenePrimarySplitResourceParameters) :
                         groomRayTracing ? sizeof(SceneGroomResourceParameters) :
                         realtime_ ? sizeof(SceneRealtimeResourceParameters) : sizeof(SceneResourceParameters),
@@ -1033,7 +1098,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         for (auto& job : pendingJobs) {
             if (!job.diagnostics.empty()) { log += job.diagnostics + '\n'; }
             if (!job.result) {
-                if (splitPrimaryGuides || wavefrontPathTrace || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers || exportSubsurfaceBuffers) {
+                if (splitPrimaryGuides || wavefrontPathTrace || rayMaterialQueue || inlineComputeRoot || pathDiagnosticsEnabled() || exportLumenReceivers || exportSubsurfaceBuffers) {
                     clearPrograms();
                     compiledShaderKey_.clear();
                     return job.result;
@@ -1078,6 +1143,14 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             return result;
         }
         registerMaterialExecutable(&primaryGuidesProgram_, std::move(artifact));
+    }
+    if (rayMaterialQueue && !rayMaterialQueue_.valid()) {
+        result = rayMaterialQueue_.initialize(*context.device, log);
+        if (!result) {
+            clearPrograms();
+            compiledShaderKey_.clear();
+            return result;
+        }
     }
 
     if (cacheMode_ == kScenePathTraceCacheModeSharc) {
@@ -1154,6 +1227,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     compiledTextureFeedbackWaveRequested_ = boolProperty(properties(), "textureFeedbackWave", false);
     compiledSplitPrimaryGuides_ = splitPrimaryGuides;
     compiledWavefrontPathTrace_ = wavefrontPathTrace;
+    compiledRayMaterialQueue_ = rayMaterialQueue;
     compiledRayPipeline_ = false;
     compiledVkGltf_ = false;
     compiledSimpleBSDF_ = false;
@@ -1657,6 +1731,348 @@ Result<> ScenePathTracePass::appendWavefrontStages(
     return {};
 }
 
+Result<ScenePathTracePass::RayMaterialBufferSet*> ScenePathTracePass::acquireRayMaterialBuffers(
+    CommandBuffer& commands, uint32_t width, uint32_t height, uint32_t capacity,
+    const MaterialBindingGeneration& binding)
+{
+    const auto generation = binding.generation();
+    if (!generation) { return makeError(Error::InvalidArgument); }
+    const uint64_t pixels = uint64_t(width) * uint64_t(height);
+    if (pixels == 0u || pixels > 65535ull * 64ull || capacity > 65535u * 64u) {
+        return makeError(Error::InvalidArgument);
+    }
+
+    const auto instances = generation->instances();
+    const auto values = binding.values();
+    std::vector<MaterialProgramKey> programKeys;
+    programKeys.reserve(instances.size());
+    for (size_t i = 0; i < instances.size(); ++i) {
+        MaterialProgramKey key = instances[i].program->key;
+        if (values && i < values->instances().size()) {
+            const uint32_t valueProgramId = values->instances()[i].programId;
+            if (valueProgramId != 0u && valueProgramId <= values->manifests().size()) {
+                const auto& manifest = values->manifests()[valueProgramId - 1];
+                key.irHash = manifest.irHash;
+                key.specializationSignature = manifest.programKey;
+            }
+        }
+        key.targetCapabilities = static_cast<uint64_t>(MaterialEvaluationTarget::RayHitWithFiber);
+        programKeys.push_back(key);
+    }
+    const RayMaterialProgramTable table = buildRayMaterialProgramTable(programKeys);
+    if (table.programs.empty() || table.programs.size() > 4096u || table.materialPrograms.empty()) {
+        return makeError(Error::InvalidArgument);
+    }
+
+    const uint64_t hitsBytes = pixels * kOpenPBRRayMaterialHitStride;
+    const uint64_t rawHitsBytes = pixels * kOpenPBRRayMaterialRawHitStride;
+    const uint64_t raysBytes = pixels * kOpenPBRRayMaterialRayStride;
+    const uint64_t pathStatesBytes = pixels * kOpenPBRRayMaterialPathStateStride;
+    const uint64_t interiorStacksBytes = pixels * kOpenPBRRayMaterialInteriorStackStride;
+    const uint64_t sampleAccumBytes = pixels * kOpenPBRRayMaterialSampleAccumStride;
+    const uint64_t binsBytes = std::max<uint64_t>(uint64_t(table.programs.size()) * sizeof(RayMaterialBin), 16ull);
+    const uint64_t indicesBytes = std::max<uint64_t>(uint64_t(capacity) * sizeof(uint32_t), 16ull);
+    const uint64_t cursorsBytes = std::max<uint64_t>(uint64_t(table.programs.size()) * sizeof(uint32_t), 16ull);
+    const uint64_t statusBytes = 16ull;
+    const uint64_t paramsBytes = kOpenPBRRayMaterialParamsBytes;
+    const uint64_t materialProgramBytes = std::max<uint64_t>(
+        uint64_t(table.materialPrograms.size()) * sizeof(uint32_t), 16ull);
+
+    auto freeSlot = std::find_if(rayMaterialBufferPool_.begin(), rayMaterialBufferPool_.end(),
+        [](const RayMaterialBufferSet& set) { return set.freeForReuse(); });
+    const bool needsAlloc = freeSlot == rayMaterialBufferPool_.end() ||
+        freeSlot->hits->desc().size < hitsBytes ||
+        freeSlot->rawHits->desc().size < rawHitsBytes ||
+        freeSlot->rays->desc().size < raysBytes ||
+        freeSlot->pathStates->desc().size < pathStatesBytes ||
+        freeSlot->interiorStacks->desc().size < interiorStacksBytes ||
+        freeSlot->sampleAccum->desc().size < sampleAccumBytes ||
+        freeSlot->bins->desc().size < binsBytes ||
+        freeSlot->indices->desc().size < indicesBytes ||
+        freeSlot->cursors->desc().size < cursorsBytes ||
+        freeSlot->status->desc().size < statusBytes ||
+        freeSlot->params->desc().size < paramsBytes ||
+        freeSlot->materialPrograms->desc().size < materialProgramBytes;
+
+    if (needsAlloc) {
+        auto makeBuf = [&](uint64_t size, MemoryLocation location) -> Result<std::shared_ptr<Buffer>> {
+            std::unique_ptr<Buffer> buf;
+            auto res = device_->createBuffer(BufferDesc{
+                .size = size,
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = location,
+            }).transform([&](auto allocated) { buf = std::move(allocated); });
+            if (!res || !buf) { return makeError(res ? Error::Failure : res.error()); }
+            return std::shared_ptr<Buffer>(std::move(buf));
+        };
+        RayMaterialBufferSet set;
+        if (auto r = makeBuf(hitsBytes, MemoryLocation::Device)) { set.hits = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(rawHitsBytes, MemoryLocation::Device)) { set.rawHits = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(raysBytes, MemoryLocation::Device)) { set.rays = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(pathStatesBytes, MemoryLocation::Device)) { set.pathStates = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(interiorStacksBytes, MemoryLocation::Device)) { set.interiorStacks = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(sampleAccumBytes, MemoryLocation::Device)) { set.sampleAccum = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(binsBytes, MemoryLocation::Device)) { set.bins = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(indicesBytes, MemoryLocation::Device)) { set.indices = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(cursorsBytes, MemoryLocation::Device)) { set.cursors = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(statusBytes, MemoryLocation::Device)) { set.status = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(paramsBytes, MemoryLocation::HostUpload)) { set.params = std::move(*r); } else { return makeError(r.error()); }
+        if (auto r = makeBuf(materialProgramBytes, MemoryLocation::HostUpload)) { set.materialPrograms = std::move(*r); } else { return makeError(r.error()); }
+        if (freeSlot == rayMaterialBufferPool_.end()) {
+            rayMaterialBufferPool_.push_back(std::move(set));
+            freeSlot = std::prev(rayMaterialBufferPool_.end());
+        } else {
+            *freeSlot = std::move(set);
+        }
+    }
+
+    const uint64_t genSerial = generation->serial();
+    if (needsAlloc || freeSlot->programTableGeneration != genSerial) {
+        void* mapped = freeSlot->materialPrograms->map();
+        if (!mapped) { return makeError(Error::Failure); }
+        const size_t copyBytes = table.materialPrograms.size() * sizeof(uint32_t);
+        std::memcpy(mapped, table.materialPrograms.data(), copyBytes);
+        freeSlot->materialPrograms->flush();
+        freeSlot->materialPrograms->unmap();
+        freeSlot->programTableGeneration = genSerial;
+    }
+
+    freeSlot->materialCount = static_cast<uint32_t>(table.materialPrograms.size());
+    freeSlot->programCount = static_cast<uint32_t>(table.programs.size());
+    freeSlot->capacity = capacity;
+
+    const std::array<uint32_t, 8> dispatchParams{
+        static_cast<uint32_t>(pixels),
+        freeSlot->programCount,
+        capacity,
+        freeSlot->materialCount,
+        static_cast<uint32_t>(genSerial),
+        static_cast<uint32_t>(genSerial >> 32u),
+        0u,
+        0u,
+    };
+    {
+        void* mapped = freeSlot->params->map();
+        if (!mapped) { return makeError(Error::Failure); }
+        std::memcpy(mapped, dispatchParams.data(), sizeof(dispatchParams));
+        freeSlot->params->flush();
+        freeSlot->params->unmap();
+    }
+
+    for (auto* ptr : {&freeSlot->hits, &freeSlot->rawHits, &freeSlot->rays, &freeSlot->pathStates,
+                      &freeSlot->interiorStacks, &freeSlot->sampleAccum, &freeSlot->bins,
+                      &freeSlot->indices, &freeSlot->cursors, &freeSlot->status,
+                      &freeSlot->params, &freeSlot->materialPrograms}) {
+        if (auto r = commands.retainResource(*ptr); !r) { return makeError(r.error()); }
+    }
+    return &(*freeSlot);
+}
+
+void ScenePathTracePass::appendRayMaterialBindings(std::vector<ComputeDispatchBinding>& dst,
+    const RayMaterialBufferSet& rm, Buffer* frameStatusBuffer)
+{
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialHits),
+        .buffer = rm.hits.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialRawHits),
+        .buffer = rm.rawHits.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialRays),
+        .buffer = rm.rays.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialPathStates),
+        .buffer = rm.pathStates.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialInteriorStacks),
+        .buffer = rm.interiorStacks.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialSampleAccum),
+        .buffer = rm.sampleAccum.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialBins),
+        .buffer = rm.bins.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialIndices),
+        .buffer = rm.indices.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialStatus),
+        .buffer = rm.status.get()});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialFrameStatus),
+        .buffer = frameStatusBuffer});
+    dst.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRayMaterialResourceParameters, rayMaterialParams),
+        .buffer = rm.params.get()});
+}
+
+Result<> ScenePathTracePass::appendRayMaterialStages(
+    RenderGraphExecutionContext& context,
+    const ScenePathTracePush& push,
+    const std::vector<ComputeDispatchBinding>& baseBindings,
+    const RayMaterialBufferSet& rm,
+    Buffer* frameStatusBuffer,
+    uint32_t hitCount,
+    uint64_t generation,
+    StageResources& resources,
+    std::vector<RenderGraphStage>& stages,
+    std::vector<std::vector<RenderGraphStageUse>>& stageUsesStorage,
+    std::vector<ComputeDispatchBinding>& rmBindings,
+    CPUProfileRecorder* profiler)
+{
+    using Access = RenderGraphResourceAccess;
+    const uint32_t samples = std::clamp(push.samples, 1u, 16u);
+    const uint32_t maxDepth = std::clamp(push.maxDepth, 1u, 32u);
+    const uint32_t width = context.width();
+    const uint32_t height = context.height();
+    const uint32_t pixelGroupsX = (width + 7u) / 8u;
+    const uint32_t pixelGroupsY = (height + 7u) / 8u;
+    const uint32_t traceGroups = std::max(1u, (hitCount + kOpenPBRRayMaterialGroupSize - 1u) / kOpenPBRRayMaterialGroupSize);
+    const uint32_t shadeGroups = std::max(1u, (rm.capacity + kOpenPBRRayMaterialGroupSize - 1u) / kOpenPBRRayMaterialGroupSize);
+
+    if (auto r = importBuffer(resources, "rmHits", rm.hits.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmRawHits", rm.rawHits.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmRays", rm.rays.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmPathStates", rm.pathStates.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmInteriorStacks", rm.interiorStacks.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmSampleAccum", rm.sampleAccum.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmBins", rm.bins.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmIndices", rm.indices.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmCursors", rm.cursors.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmStatus", rm.status.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmParams", rm.params.get()); !r) { return r; }
+    if (auto r = importBuffer(resources, "rmMaterialPrograms", rm.materialPrograms.get()); !r) { return r; }
+
+    rmBindings = baseBindings;
+    appendRayMaterialBindings(rmBindings, rm, frameStatusBuffer);
+
+    stageUsesStorage.reserve(stageUsesStorage.size() + size_t(samples) * (1u + size_t(maxDepth - 1u) * 3u) + 1u);
+    const auto addUses = [&](std::vector<RenderGraphStageUse> uses) -> std::span<const RenderGraphStageUse> {
+        stageUsesStorage.push_back(std::move(uses));
+        return stageUsesStorage.back();
+    };
+
+    ComputeKernel& primaryProgram = rayMaterialPrograms_[static_cast<size_t>(OpenPBRRayMaterialStage::Primary)];
+    ComputeKernel& traceProgram = rayMaterialPrograms_[static_cast<size_t>(OpenPBRRayMaterialStage::Trace)];
+    ComputeKernel& shadeProgram = rayMaterialPrograms_[static_cast<size_t>(OpenPBRRayMaterialStage::Shade)];
+    ComputeKernel& resolveProgram = rayMaterialPrograms_[static_cast<size_t>(OpenPBRRayMaterialStage::Resolve)];
+
+    const uint32_t upperSettings = push.deferredSettings & 0xffff0000u;
+    for (uint32_t sample = 0u; sample < samples; ++sample) {
+        ScenePathTracePush primaryPush = push;
+        primaryPush.deferredSettings = upperSettings | ((sample & 0xffu) << 8u);
+        stages.push_back({"RayMaterial primary",
+            addUses({
+                {"rmParams", Access::BufferShaderRead},
+                {"rmPathStates", Access::BufferStorageReadWrite},
+                {"rmRays", Access::BufferStorageWrite},
+                {"rmInteriorStacks", Access::BufferStorageReadWrite},
+                {"rmSampleAccum", Access::BufferStorageReadWrite},
+                {"output.rayMaterialQueueStatus", sample == 0u ? Access::BufferStorageReadWrite : Access::BufferShaderRead},
+            }),
+            [this, &primaryProgram, &rmBindings, primaryPush, pixelGroupsX, pixelGroupsY, profiler](CommandBuffer& commands) {
+                return dispatchResources(primaryProgram, encoderFor(primaryProgram), {
+                    .commandBuffer = &commands,
+                    .bindings = rmBindings,
+                    .pushData = &primaryPush,
+                    .pushDataSize = sizeof(primaryPush),
+                    .groupCountX = pixelGroupsX,
+                    .groupCountY = pixelGroupsY,
+                    .groupCountZ = 1,
+                    .profiler = profiler,
+                });
+            }});
+
+        for (uint32_t bounce = 1u; bounce < maxDepth; ++bounce) {
+            ScenePathTracePush bouncePush = push;
+            bouncePush.deferredSettings = upperSettings | (bounce & 0xffu) | ((sample & 0xffu) << 8u);
+
+            stages.push_back({"RayMaterial trace",
+                addUses({
+                    {"rmParams", Access::BufferShaderRead},
+                    {"output.rayMaterialQueueStatus", Access::BufferShaderRead},
+                    {"rmRays", Access::BufferStorageReadWrite},
+                    {"rmPathStates", Access::BufferStorageReadWrite},
+                    {"rmInteriorStacks", Access::BufferShaderRead},
+                    {"rmHits", Access::BufferStorageWrite},
+                    {"rmRawHits", Access::BufferStorageWrite},
+                }),
+                [this, &traceProgram, &rmBindings, bouncePush, traceGroups, profiler](CommandBuffer& commands) {
+                    return dispatchResources(traceProgram, encoderFor(traceProgram), {
+                        .commandBuffer = &commands,
+                        .bindings = rmBindings,
+                        .pushData = &bouncePush,
+                        .pushDataSize = sizeof(bouncePush),
+                        .groupCountX = traceGroups,
+                        .groupCountY = 1,
+                        .groupCountZ = 1,
+                        .profiler = profiler,
+                    });
+                }});
+
+            stages.push_back({"RayMaterial classify",
+                addUses({
+                    {"rmHits", Access::BufferShaderRead},
+                    {"rmMaterialPrograms", Access::BufferShaderRead},
+                    {"rmBins", Access::BufferStorageReadWrite},
+                    {"rmIndices", Access::BufferStorageReadWrite},
+                    {"rmCursors", Access::BufferStorageReadWrite},
+                    {"rmStatus", Access::BufferStorageReadWrite},
+                }),
+                [this, &rm, hitCount, generation](CommandBuffer& commands) -> Result<> {
+                    auto registry = ResourceRegistry::forDevice(*device_);
+                    if (!registry) { return makeError(registry.error()); }
+                    ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+                    return rayMaterialQueue_.classify(commands, writer,
+                        *rm.hits, *rm.materialPrograms, *rm.bins, *rm.indices, *rm.cursors, *rm.status,
+                        hitCount, rm.materialCount, rm.programCount, rm.capacity, generation);
+                }});
+
+            stages.push_back({"RayMaterial shade",
+                addUses({
+                    {"rmParams", Access::BufferShaderRead},
+                    {"rmStatus", Access::BufferShaderRead},
+                    {"rmBins", Access::BufferShaderRead},
+                    {"rmIndices", Access::BufferShaderRead},
+                    {"rmRawHits", Access::BufferShaderRead},
+                    {"rmRays", Access::BufferStorageReadWrite},
+                    {"rmPathStates", Access::BufferStorageReadWrite},
+                    {"rmInteriorStacks", Access::BufferStorageReadWrite},
+                    {"output.rayMaterialQueueStatus", Access::BufferStorageReadWrite},
+                }),
+                [this, &shadeProgram, &rmBindings, bouncePush, shadeGroups, profiler](CommandBuffer& commands) {
+                    return dispatchResources(shadeProgram, encoderFor(shadeProgram), {
+                        .commandBuffer = &commands,
+                        .bindings = rmBindings,
+                        .pushData = &bouncePush,
+                        .pushDataSize = sizeof(bouncePush),
+                        .groupCountX = shadeGroups,
+                        .groupCountY = 1,
+                        .groupCountZ = 1,
+                        .profiler = profiler,
+                    });
+                }});
+        }
+    }
+
+    ScenePathTracePush resolvePush = push;
+    resolvePush.deferredSettings = upperSettings;
+    std::vector<RenderGraphStageUse> resolveUses{
+        {"rmParams", Access::BufferShaderRead},
+        {"rmPathStates", Access::BufferShaderRead},
+        {"rmSampleAccum", Access::BufferShaderRead},
+        {"output.rayMaterialQueueStatus", Access::BufferShaderRead},
+        {"output.color", Access::TextureStorageReadWrite},
+    };
+    if (push.enableAccumulation != 0u) {
+        resolveUses.push_back({"historyCurrent", Access::TextureStorageReadWrite});
+        resolveUses.push_back({"historyPrevious", Access::TextureStorageRead});
+    }
+    stages.push_back({"RayMaterial resolve", addUses(std::move(resolveUses)),
+        [this, &resolveProgram, &rmBindings, resolvePush, pixelGroupsX, pixelGroupsY, profiler](CommandBuffer& commands) {
+            return dispatchResources(resolveProgram, encoderFor(resolveProgram), {
+                .commandBuffer = &commands,
+                .bindings = rmBindings,
+                .pushData = &resolvePush,
+                .pushDataSize = sizeof(resolvePush),
+                .groupCountX = pixelGroupsX,
+                .groupCountY = pixelGroupsY,
+                .groupCountZ = 1,
+                .profiler = profiler,
+            });
+        }});
+    return {};
+}
+
 void ScenePathTracePass::clearPrograms()
 {
     materialExecutables_.clear();
@@ -1687,6 +2103,9 @@ void ScenePathTracePass::clearPrograms()
     wavefrontIntersectProgram_.clear();
     for (ComputeKernel& program : wavefrontShadeOpaquePrograms_) { program.clear(); }
     for (ComputeKernel& program : wavefrontShadeComplexPrograms_) { program.clear(); }
+    for (ComputeKernel& program : rayMaterialPrograms_) { program.clear(); }
+    rayMaterialQueue_.clear();
+    pendingRayMaterialStatus_ = {};
     rayProgram_.clear();
     rayEncoder_.clear();
     sharcClearProgram_.clear();

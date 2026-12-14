@@ -42,6 +42,15 @@ inline bool isPrimarySplitShaderRequest(const ShaderRequest& request)
         (request.module == "Features/PathTracing/OpenPBRPathContinuation" && request.entry == "openPbrPathContinuationMain");
 }
 
+inline bool isRayMaterialQueueShaderRequest(const ShaderRequest& request)
+{
+    return request.module == "Features/PathTracing/OpenPBRRayMaterialQueue" &&
+        (request.entry == "openPbrRayMaterialPrimaryMain" ||
+         request.entry == "openPbrRayMaterialTraceMain" ||
+         request.entry == "openPbrRayMaterialShadeMain" ||
+         request.entry == "openPbrRayMaterialResolveMain");
+}
+
 inline bool isDeferredShaderRequest(const ShaderRequest& request)
 {
     for (const auto program : {SceneShaderProgram::Deferred, SceneShaderProgram::DeferredBinned}) {

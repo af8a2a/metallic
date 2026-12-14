@@ -19,7 +19,7 @@ inline uint64_t estimateWarmupEntryWork(const SlangShaderDesc& desc)
     // Relative conservative units, not milliseconds or a local saved report.
     // This changes dispatch order only; exact session/entry groups are fixed.
     if (module.starts_with("Features/PathTracing/") &&
-        module != "Features/PathTracing/SceneSharcMaintenance" && module != "Features/PathTracing/RayMaterialQueue") {
+        module != "Features/PathTracing/SceneSharcMaintenance") {
         if (module.find("OpenPBR") != std::string_view::npos) {
             for (const auto& macro : desc.macroDefines) {
                 if (macro.name && macro.value && std::string_view(macro.name) == "SHARC_UPDATE" && std::string_view(macro.value) == "1") { return 768; }
