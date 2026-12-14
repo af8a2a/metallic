@@ -1008,6 +1008,7 @@ def prepare_rerun(output, *, source_cases=None, reconstruct_from_repo=False,
                 "requiredTiming": [target.split(".")[0], None],
                 "group": "Surface",
                 "backend": backend,
+                "expectedAsyncComputeBranches": 1 if backend == "Deferred" else 0,
                 "caseRole": "nan-retest" if cid in NAN_RETEST_CASE_IDS else "unstable-rerun",
             })
 

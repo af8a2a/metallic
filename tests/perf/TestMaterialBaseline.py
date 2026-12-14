@@ -409,6 +409,10 @@ class MaterialBaselineIssue48Tests(unittest.TestCase):
             self.assertTrue((out_dir / spec["graph"]).is_file())
             self.assertTrue(Path(spec["scene"]).is_file())
             self.assertTrue(Path(spec["scene"]).with_suffix(".metallic_scene.json").is_file())
+            self.assertEqual(
+                spec["expectedAsyncComputeBranches"],
+                1 if spec["backend"] == "Deferred" else 0,
+            )
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "Stability analysis requires numpy")
     def test_analyze_stability_separates_tables_and_locates_spike_intervals(self):
@@ -416,13 +420,17 @@ class MaterialBaselineIssue48Tests(unittest.TestCase):
         (ev / "fixtures").mkdir(parents=True)
         specs = [
             {"id": "M04_BrushedMetal-uniform-Deferred", "width": 1, "height": 1, "group": "Surface",
-             "backend": "Deferred", "requiredTiming": ["Deferred", None], "caseRole": "unstable-rerun"},
+             "backend": "Deferred", "requiredTiming": ["Deferred", None],
+             "expectedAsyncComputeBranches": 1, "caseRole": "unstable-rerun"},
             {"id": "S03_Coat-uniform-PT", "width": 1, "height": 1, "group": "Surface",
-             "backend": "PT", "requiredTiming": ["Reference", None], "caseRole": "unstable-rerun"},
+             "backend": "PT", "requiredTiming": ["Reference", None],
+             "expectedAsyncComputeBranches": 0, "caseRole": "unstable-rerun"},
             {"id": "M06_SolidGlass-uniform-PT", "width": 1, "height": 1, "group": "Surface",
-             "backend": "PT", "requiredTiming": ["Reference", None], "caseRole": "nan-retest"},
+             "backend": "PT", "requiredTiming": ["Reference", None],
+             "expectedAsyncComputeBranches": 0, "caseRole": "nan-retest"},
             {"id": "S05_Transmission-uniform-PT", "width": 1, "height": 1, "group": "Surface",
-             "backend": "PT", "requiredTiming": ["Reference", None], "caseRole": "nan-retest"},
+             "backend": "PT", "requiredTiming": ["Reference", None],
+             "expectedAsyncComputeBranches": 0, "caseRole": "nan-retest"},
         ]
         baseline.save(ev / "fixtures/Cases.json", {
             "version": 2, "frames": 97, "warmupFrames": 32, "timingFrames": 64,
@@ -442,7 +450,7 @@ class MaterialBaselineIssue48Tests(unittest.TestCase):
             for spec in specs:
                 cid = spec["id"]
                 node_name = spec["requiredTiming"][0]
-                branches = 2 if spec["backend"] == "Deferred" else 0
+                branches = spec["expectedAsyncComputeBranches"]
                 base_ms = 2.0
                 if cid == "S03_Coat-uniform-PT":
                     base_ms = [3.0, 3.1, 3.9][proc]
