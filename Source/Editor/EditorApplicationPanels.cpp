@@ -2004,6 +2004,46 @@ void EditorApplication::drawCharacterRigPanel()
                     st.turnInPlaceActive ? "PIVOTING" : (ctrl.turnInPlaceEnabled ? "Armed" : "Off"),
                     st.turnInPlaceYawErrDeg, st.turnInPlaceTriggerCount);
 
+                // 4.9 M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State Machine
+                ImGui::Separator();
+                ImGui::TextDisabled("World Prop Pickup, Transfer & Placement (M5.5B):");
+                static constexpr const char* kPropInteractLabels[] = {
+                    "Off (Manual M5.4C Prop)",
+                    "Deliver A -> B (Ramp + Auto Transfer + Rail)",
+                    "Deliver B -> C (Ramp Down + 5-Step Stairs)",
+                    "Round-Trip Autonomous Patrol (A -> B -> C -> A)",
+                    "Pickup & Carry (From Source Pedestal)",
+                    "Two-Hand Transfer Loop (Right <-> Left)",
+                };
+                int piIdx = static_cast<int>(ctrl.propInteractMode);
+                if (ImGui::Combo("Prop Interaction##OzzM55B", &piIdx, kPropInteractLabels, static_cast<int>(std::size(kPropInteractLabels)))) {
+                    rig->setPropInteractMode(static_cast<render::CharacterPropInteractMode>(piIdx), /*restart=*/true);
+                    ctrl = rig->controls();
+                    ctrlChanged = true;
+                }
+                if (ctrl.propInteractMode != render::CharacterPropInteractMode::Off) {
+                    ctrlChanged |= ImGui::Checkbox("Auto Hand-to-Hand Rail Transfer##OzzM55B", &ctrl.propInteractAutoHandTransfer);
+                    ctrlChanged |= ImGui::Checkbox("Prefer Right Hand Pickup##OzzM55B", &ctrl.propInteractPreferredHandRight);
+                    ctrlChanged |= ImGui::Checkbox("Gaze Focus On Pedestal/Lantern##OzzM55B", &ctrl.propInteractGazeLock);
+                    ctrlChanged |= ImGui::SliderFloat("Interaction Tempo##OzzM55B", &ctrl.propInteractSpeedScale, 0.5f, 2.0f, "%.2fx");
+                    ctrlChanged |= ImGui::SliderFloat("Reach Spine Bend##OzzM55B", &ctrl.propInteractSpineBendDeg, 0.0f, 20.0f, "%.1f deg");
+                    if (ImGui::Button("Swap Prop Hand Now##OzzM55B")) {
+                        rig->triggerPropHandTransfer();
+                        viewportPreviewNeedsRender_ = true;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Restart Task##OzzM55B")) {
+                        rig->setPropInteractMode(ctrl.propInteractMode, /*restart=*/true);
+                        viewportPreviewNeedsRender_ = true;
+                    }
+                    const char* handStr = (st.propCarryHandSide == 0) ? "LEFT" : (st.propCarryHandSide == 1 ? "RIGHT" : "On Pedestal");
+                    ImGui::TextDisabled("Phase: %s | Hand: %s | Pedestals: %s",
+                        st.propInteractPhaseLabel.c_str(), handStr, st.propPedestalsDetected ? "3 Ready" : "Analytical");
+                    ImGui::TextDisabled("Handoff Jump: %.2f mm | Place Err: %.2f mm | Done: %u | Swaps: %u",
+                        st.propLastHandoffJumpMm, st.propLastPlaceErrorMm,
+                        st.propInteractDeliveryCount, st.propInteractTransferCount);
+                }
+
                 // 5. M5.3 Batch Offline .ozz + .additive.ozz Pre-Bake
                 ImGui::Separator();
                 if (ImGui::Button("Pre-Bake All .ozz + .additive.ozz##OzzM53")) {

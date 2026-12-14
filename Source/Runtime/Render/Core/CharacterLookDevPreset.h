@@ -231,6 +231,15 @@ struct CharacterLookDevRigState {
     bool turnInPlaceEnabled = true;
     float turnInPlaceTriggerDeg = 62.0f;
     float turnInPlaceDwellSec = 0.28f;
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State Machine
+    CharacterPropInteractMode propInteractMode = CharacterPropInteractMode::Off;
+    uint8_t propInteractSourcePedestal = 0u;
+    uint8_t propInteractDestPedestal = 1u;
+    bool propInteractAutoHandTransfer = true;
+    bool propInteractPreferredHandRight = true;
+    float propInteractSpeedScale = 1.0f;
+    float propInteractSpineBendDeg = 11.0f;
+    bool propInteractGazeLock = true;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -737,6 +746,49 @@ inline bool parseCharacterHandheldPropPreset(std::string_view text, CharacterHan
     return false;
 }
 
+inline const char* characterPropInteractModeName(CharacterPropInteractMode mode)
+{
+    switch (mode) {
+    case CharacterPropInteractMode::Off:             return "off";
+    case CharacterPropInteractMode::DeliverAtoB:     return "deliver-a-b";
+    case CharacterPropInteractMode::DeliverBtoC:     return "deliver-b-c";
+    case CharacterPropInteractMode::RoundTripPatrol: return "patrol";
+    case CharacterPropInteractMode::PickupAndCarry:  return "pickup";
+    case CharacterPropInteractMode::TransferDemo:    return "transfer";
+    }
+    return "off";
+}
+
+inline bool parseCharacterPropInteractMode(std::string_view text, CharacterPropInteractMode& outMode)
+{
+    const std::string key = detail::normalizeLookDevToken(text);
+    if (key == "off" || key == "none") {
+        outMode = CharacterPropInteractMode::Off;
+        return true;
+    }
+    if (key == "deliverab" || key == "ab" || key == "atob" || key == "deliver") {
+        outMode = CharacterPropInteractMode::DeliverAtoB;
+        return true;
+    }
+    if (key == "deliverbc" || key == "bc" || key == "btoc") {
+        outMode = CharacterPropInteractMode::DeliverBtoC;
+        return true;
+    }
+    if (key == "patrol" || key == "roundtrip" || key == "roundtrippatrol" || key == "loop") {
+        outMode = CharacterPropInteractMode::RoundTripPatrol;
+        return true;
+    }
+    if (key == "pickup" || key == "pickupcarry" || key == "pickupandcarry" || key == "grab") {
+        outMode = CharacterPropInteractMode::PickupAndCarry;
+        return true;
+    }
+    if (key == "transfer" || key == "transferdemo" || key == "handoff" || key == "swap") {
+        outMode = CharacterPropInteractMode::TransferDemo;
+        return true;
+    }
+    return false;
+}
+
 inline bool parseCharacterEyeGazeMode(std::string_view text, CharacterEyeGazeMode& outMode)
 {
     const std::string key = detail::normalizeLookDevToken(text);
@@ -1175,6 +1227,14 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.turnInPlaceEnabled = controls.turnInPlaceEnabled;
     state.turnInPlaceTriggerDeg = controls.turnInPlaceTriggerDeg;
     state.turnInPlaceDwellSec = controls.turnInPlaceDwellSec;
+    state.propInteractMode = controls.propInteractMode;
+    state.propInteractSourcePedestal = controls.propInteractSourcePedestal;
+    state.propInteractDestPedestal = controls.propInteractDestPedestal;
+    state.propInteractAutoHandTransfer = controls.propInteractAutoHandTransfer;
+    state.propInteractPreferredHandRight = controls.propInteractPreferredHandRight;
+    state.propInteractSpeedScale = controls.propInteractSpeedScale;
+    state.propInteractSpineBendDeg = controls.propInteractSpineBendDeg;
+    state.propInteractGazeLock = controls.propInteractGazeLock;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1339,6 +1399,14 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.turnInPlaceEnabled = state.turnInPlaceEnabled;
     inOutControls.turnInPlaceTriggerDeg = detail::finiteOrClamp(state.turnInPlaceTriggerDeg, 62.0f, 35.0f, 110.0f);
     inOutControls.turnInPlaceDwellSec = detail::finiteOrClamp(state.turnInPlaceDwellSec, 0.28f, 0.05f, 1.5f);
+    inOutControls.propInteractMode = state.propInteractMode;
+    inOutControls.propInteractSourcePedestal = std::min<uint8_t>(state.propInteractSourcePedestal, 2u);
+    inOutControls.propInteractDestPedestal = std::min<uint8_t>(state.propInteractDestPedestal, 2u);
+    inOutControls.propInteractAutoHandTransfer = state.propInteractAutoHandTransfer;
+    inOutControls.propInteractPreferredHandRight = state.propInteractPreferredHandRight;
+    inOutControls.propInteractSpeedScale = detail::finiteOrClamp(state.propInteractSpeedScale, 1.0f, 0.5f, 2.0f);
+    inOutControls.propInteractSpineBendDeg = detail::finiteOrClamp(state.propInteractSpineBendDeg, 11.0f, 0.0f, 20.0f);
+    inOutControls.propInteractGazeLock = state.propInteractGazeLock;
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1390,6 +1458,9 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         }
     }
     rig.setRootMotionMode(state.rootMotionMode, /*resetOrigin=*/true);
+    if (state.propInteractMode != CharacterPropInteractMode::Off) {
+        rig.setPropInteractMode(state.propInteractMode, /*restart=*/true);
+    }
     if (state.facialPerformancePreset != CharacterFacialPerformancePreset::Off) {
         rig.setFacialPerformancePreset(state.facialPerformancePreset, /*resetTime=*/true);
     }
@@ -1629,6 +1700,14 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"turnInPlaceEnabled", rig.turnInPlaceEnabled},
             {"turnInPlaceTriggerDeg", detail::finiteOrClamp(rig.turnInPlaceTriggerDeg, 62.0f, 35.0f, 110.0f)},
             {"turnInPlaceDwellSec", detail::finiteOrClamp(rig.turnInPlaceDwellSec, 0.28f, 0.05f, 1.5f)},
+            {"propInteractMode", characterPropInteractModeName(rig.propInteractMode)},
+            {"propInteractSourcePedestal", static_cast<int>(std::min<uint8_t>(rig.propInteractSourcePedestal, 2u))},
+            {"propInteractDestPedestal", static_cast<int>(std::min<uint8_t>(rig.propInteractDestPedestal, 2u))},
+            {"propInteractAutoHandTransfer", rig.propInteractAutoHandTransfer},
+            {"propInteractPreferredHandRight", rig.propInteractPreferredHandRight},
+            {"propInteractSpeedScale", detail::finiteOrClamp(rig.propInteractSpeedScale, 1.0f, 0.5f, 2.0f)},
+            {"propInteractSpineBendDeg", detail::finiteOrClamp(rig.propInteractSpineBendDeg, 11.0f, 0.0f, 20.0f)},
+            {"propInteractGazeLock", rig.propInteractGazeLock},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1931,6 +2010,11 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "turnInPlaceEnabled", dst.turnInPlaceEnabled, "rig", outError) ||
             !detail::readOptionalFloat(r, "turnInPlaceTriggerDeg", 35.0f, 110.0f, dst.turnInPlaceTriggerDeg, "rig", outError) ||
             !detail::readOptionalFloat(r, "turnInPlaceDwellSec", 0.05f, 1.5f, dst.turnInPlaceDwellSec, "rig", outError) ||
+            !detail::readOptionalBool(r, "propInteractAutoHandTransfer", dst.propInteractAutoHandTransfer, "rig", outError) ||
+            !detail::readOptionalBool(r, "propInteractPreferredHandRight", dst.propInteractPreferredHandRight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propInteractSpeedScale", 0.5f, 2.0f, dst.propInteractSpeedScale, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propInteractSpineBendDeg", 0.0f, 20.0f, dst.propInteractSpineBendDeg, "rig", outError) ||
+            !detail::readOptionalBool(r, "propInteractGazeLock", dst.propInteractGazeLock, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
@@ -1949,6 +2033,9 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         std::string rootMotionModeToken;
         std::string terrainModeToken;
         std::string handheldPropToken;
+        std::string propInteractModeToken;
+        float propSrcPedF = static_cast<float>(dst.propInteractSourcePedestal);
+        float propDstPedF = static_cast<float>(dst.propInteractDestPedestal);
         if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
             !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError) ||
             !detail::readOptionalString(r, "facialPerformancePreset", facialPerfToken, "rig", outError) ||
@@ -1956,8 +2043,21 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalString(r, "ozzAdditiveMask", ozzAdditiveMaskToken, "rig", outError) ||
             !detail::readOptionalString(r, "rootMotionMode", rootMotionModeToken, "rig", outError) ||
             !detail::readOptionalString(r, "terrainMode", terrainModeToken, "rig", outError) ||
-            !detail::readOptionalString(r, "handheldPropPreset", handheldPropToken, "rig", outError)) {
+            !detail::readOptionalString(r, "handheldPropPreset", handheldPropToken, "rig", outError) ||
+            !detail::readOptionalString(r, "propInteractMode", propInteractModeToken, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propInteractSourcePedestal", 0.0f, 2.0f, propSrcPedF, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propInteractDestPedestal", 0.0f, 2.0f, propDstPedF, "rig", outError)) {
             return makeError(Error::InvalidArgument);
+        }
+        dst.propInteractSourcePedestal = static_cast<uint8_t>(std::lround(std::clamp(propSrcPedF, 0.0f, 2.0f)));
+        dst.propInteractDestPedestal = static_cast<uint8_t>(std::lround(std::clamp(propDstPedF, 0.0f, 2.0f)));
+        if (!propInteractModeToken.empty()) {
+            CharacterPropInteractMode parsedPi = CharacterPropInteractMode::Off;
+            if (!parseCharacterPropInteractMode(propInteractModeToken, parsedPi)) {
+                outError = "Invalid rig.propInteractMode value '" + propInteractModeToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.propInteractMode = parsedPi;
         }
         if (!handheldPropToken.empty()) {
             CharacterHandheldPropPreset parsedProp = CharacterHandheldPropPreset::None;

@@ -88,6 +88,52 @@ enum class CharacterHandheldPropPreset : uint8_t {
     CeremonialStaffTwoHand = 4, // Staff in Right Hand + Left Arm secondary-grip ozz::IKTwoBoneJob
 };
 
+// M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State Machine
+enum class CharacterPropInteractMode : uint8_t {
+    Off = 0,             // Classic M5.4C direct attach / detach
+    DeliverAtoB = 1,     // Pick Lantern from Plaza Pedestal A -> Auto Hand-Transfer + Ramp Handrail -> Place on Front Deck Pedestal B
+    DeliverBtoC = 2,     // Pick Lantern from Front Deck B -> Descend Ramp + Climb 5-Step Stairs -> Place on Rear Deck Pedestal C
+    RoundTripPatrol = 3, // Continuous autonomous patrol A -> B -> C -> A across ramp & stairs
+    PickupAndCarry = 4,  // Approach source pedestal, pick up lantern, and hold/carry interactively
+    TransferDemo = 5,    // Smooth two-hand chest-level Right <-> Left prop transfer loop
+};
+
+enum class CharacterPropInteractPhase : uint8_t {
+    Idle = 0,
+    ApproachSource = 1,
+    AlignToSource = 2,
+    ReachToSource = 3,
+    GraspClose = 4,
+    LiftFromSource = 5,
+    CarryTransport = 6,
+    HandTransfer = 7,
+    ApproachDest = 8,
+    AlignToDest = 9,
+    ReachToDest = 10,
+    ReleaseAtDest = 11,
+    RetractComplete = 12,
+};
+
+inline const char* characterPropInteractPhaseLabel(CharacterPropInteractPhase phase)
+{
+    switch (phase) {
+    case CharacterPropInteractPhase::Idle:            return "Idle (Prop On Pedestal)";
+    case CharacterPropInteractPhase::ApproachSource:  return "Approach Source Pedestal";
+    case CharacterPropInteractPhase::AlignToSource:   return "Align To Source";
+    case CharacterPropInteractPhase::ReachToSource:   return "Reach & Lean To Bail";
+    case CharacterPropInteractPhase::GraspClose:      return "15-Bone Grasp Close";
+    case CharacterPropInteractPhase::LiftFromSource:  return "Zero-Snap Lift";
+    case CharacterPropInteractPhase::CarryTransport:  return "Carry Across Stage";
+    case CharacterPropInteractPhase::HandTransfer:    return "Hand-to-Hand Transfer";
+    case CharacterPropInteractPhase::ApproachDest:    return "Approach Dest Pedestal";
+    case CharacterPropInteractPhase::AlignToDest:     return "Align To Destination";
+    case CharacterPropInteractPhase::ReachToDest:     return "Lower & Damp Pendulum";
+    case CharacterPropInteractPhase::ReleaseAtDest:   return "Zero-Snap Release";
+    case CharacterPropInteractPhase::RetractComplete: return "Retract & Settle";
+    }
+    return "Idle";
+}
+
 struct CharacterMorphSliderDesc {
     uint32_t index = 0;
     std::string name;
@@ -269,6 +315,21 @@ struct CharacterRigStatus {
     bool turnInPlaceActive = false;
     float turnInPlaceYawErrDeg = 0.0f;       // Camera vs character heading yaw delta (deg)
     uint32_t turnInPlaceTriggerCount = 0u;   // Cumulative auto Turn-in-Place pivot step count
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer Telemetry
+    bool propInteractActive = false;
+    CharacterPropInteractMode propInteractMode = CharacterPropInteractMode::Off;
+    CharacterPropInteractPhase propInteractPhase = CharacterPropInteractPhase::Idle;
+    std::string propInteractPhaseLabel;
+    bool propPedestalsDetected = false;
+    int32_t propRestingPedestal = 0;         // 0=A(Plaza), 1=B(FrontDeck), 2=C(RearDeck), -1=InHand
+    int32_t propSourcePedestal = 0;
+    int32_t propDestPedestal = 1;
+    int32_t propCarryHandSide = -1;          // -1=none, 0=Left, 1=Right
+    float3 propLiveWorldPos{0.0f, 0.0f, 0.0f};
+    float propLastHandoffJumpMm = 0.0f;      // Peak world-space position jump at exact World<->Hand / Hand<->Hand frame
+    float propLastPlaceErrorMm = 0.0f;       // Resting base-to-pedestal seating error (mm)
+    uint32_t propInteractDeliveryCount = 0u;
+    uint32_t propInteractTransferCount = 0u;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -415,6 +476,15 @@ struct CharacterRigRuntimeControls {
     bool turnInPlaceEnabled = true;          // Auto Turn-in-Place locked-foot pivot when camera orbits behind Idle
     float turnInPlaceTriggerDeg = 62.0f;     // Horizontal camera yaw threshold to trigger pivot step [35..110 deg]
     float turnInPlaceDwellSec = 0.28f;       // Dwell hold before stepping so fleeting camera swings stay calm [0.05..1.5 s]
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State Machine
+    CharacterPropInteractMode propInteractMode = CharacterPropInteractMode::Off;
+    uint8_t propInteractSourcePedestal = 0u; // 0=Pedestal A (Plaza), 1=Pedestal B (Front Deck), 2=Pedestal C (Rear Deck)
+    uint8_t propInteractDestPedestal = 1u;
+    bool propInteractAutoHandTransfer = true; // Auto-transfer lantern away from handrail-facing side so free hand glides on rail
+    bool propInteractPreferredHandRight = true; // Preferred pickup hand (true=Right, false=Left)
+    float propInteractSpeedScale = 1.0f;     // Reach / Grasp / Transfer / Place choreography tempo [0.5..2.0]
+    float propInteractSpineBendDeg = 11.0f;  // Natural spine forward reach lean over pedestal [0..20 deg]
+    bool propInteractGazeLock = true;        // Glance eyes & head naturally toward lantern/pedestal during reach, transfer & place
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -773,6 +843,49 @@ public:
         std::vector<InertialWarpingFrameSample> frames;
     };
     std::vector<InertialWarpingAuditCaseMetrics> runM55AInertialAndWarpingAudit();
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer API
+    void setPropInteractMode(CharacterPropInteractMode mode, bool restart = true);
+    void startPropDeliveryTask(uint8_t sourcePedestal, uint8_t destPedestal, bool autoTransfer = true);
+    void triggerPropHandTransfer();
+    void resetPropInteractionState(uint8_t restingPedestal = 0u);
+    bool hasDetectedPedestals() const { return hasScenePedestals_; }
+
+    struct PropInteractFrameSample {
+        float timeSec = 0.0f;
+        uint8_t phase = 0u;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float propX = 0.0f;
+        float propY = 0.0f;
+        float propZ = 0.0f;
+        float leftArmW = 0.0f;
+        float rightArmW = 0.0f;
+        float handErrMm = 0.0f;
+        float handoffJumpMm = 0.0f;
+        float pendulumDeg = 0.0f;
+        float spineLeanDeg = 0.0f;
+        int32_t carrySide = -1;
+        int32_t handrailSide = -1;
+    };
+    struct PropInteractAuditCaseMetrics {
+        std::string label;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        bool reachedPickup = false;
+        bool reachedTransfer = false;
+        bool reachedPlacement = false;
+        uint32_t deliveriesCompleted = 0u;
+        uint32_t transfersCompleted = 0u;
+        float maxHandoffJumpMm = 0.0f;   // Peak world jump across Pickup / Transfer / Place handoff frames
+        float maxGraspReachErrMm = 0.0f; // Peak hand-to-bail error during locked Grasp / Transfer
+        float finalPlaceErrMm = 0.0f;    // Resting base-to-pedestal seating error (mm)
+        float maxPendulumDeg = 0.0f;
+        float handrailCarryDutyPct = 0.0f;
+        float meanEvalUs = 0.0f;
+        std::vector<PropInteractFrameSample> frames;
+    };
+    std::vector<PropInteractAuditCaseMetrics> runM55BPropInteractionAudit();
     bool hasDetectedHandrail() const { return hasSceneHandrail_; }
     bool hasDetectedLanternProp() const { return !propLanternNodes_.empty(); }
     bool hasDetectedStaffProp() const { return !propStaffNodes_.empty(); }
@@ -1347,6 +1460,43 @@ private:
     float turnInPlaceCooldownSec_ = 0.0f;
     float turnInPlaceLastYawErrDeg_ = 0.0f;
     uint32_t turnInPlaceTriggerCount_ = 0u;
+
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State
+    struct InteractivePedestalAnchor {
+        std::string name;
+        float3 basePos{0.0f, 0.0f, 0.0f};      // Supporting floor center (X, groundY, Z)
+        float topSurfaceY = 0.72f;             // Flat marble seating surface height
+        float3 standPos{0.0f, 0.0f, 0.0f};     // Ergonomic character stand mark (X, groundY, Z)
+        float standYawDeg = 90.0f;             // Facing yaw toward pedestal center
+    };
+    std::vector<InteractivePedestalAnchor> propPedestals_;
+    std::vector<uint32_t> pedestalRenderNodes_;
+    bool hasScenePedestals_ = false;
+    CharacterPropInteractMode propInteractLastMode_ = CharacterPropInteractMode::Off;
+    CharacterPropInteractPhase propInteractPhase_ = CharacterPropInteractPhase::Idle;
+    float propInteractPhaseTimeSec_ = 0.0f;
+    int32_t propRestingPedestal_ = 0;          // 0=A, 1=B, 2=C, -1=held in hand
+    int32_t propSourcePedestal_ = 0;
+    int32_t propDestPedestal_ = 1;
+    int32_t propCarrySide_ = -1;               // -1=none, 0=Left, 1=Right
+    int32_t propTransferFromSide_ = -1;
+    int32_t propTransferToSide_ = -1;
+    bool propTransferPending_ = false;
+    bool propTransferSwitched_ = false;
+    float propInteractGripCurl_ = 0.0f;        // Smooth [0..1] finger curl progression during Grasp/Release/Transfer
+    float propInteractSpineBendRad_ = 0.0f;    // Smoothed reach spine pitch toward pedestal
+    float propInteractSpineYawRad_ = 0.0f;     // Smoothed reach torso yaw toward pedestal
+    bool propInteractGazeActive_ = false;
+    float3 propInteractGazeTargetW_{0.0f, 1.0f, 0.0f};
+    float3 propLastWorldPos_{0.58f, 1.008f, 0.02f};
+    bool propLastWorldPosValid_ = false;
+    float3 propHandoffRefPos_{0.0f, 0.0f, 0.0f};
+    bool propHandoffCheckPending_ = false;
+    float propLastHandoffJumpMm_ = 0.0f;
+    float propLastPlaceErrMm_ = 0.0f;
+    uint32_t propInteractDeliveryCount_ = 0u;
+    uint32_t propInteractTransferCount_ = 0u;
+    bool propInteractLastActive_ = false;
 
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;

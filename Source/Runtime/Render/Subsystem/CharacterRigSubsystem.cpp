@@ -957,6 +957,31 @@ void CharacterRigSubsystem::clearRigData()
     turnInPlaceCooldownSec_ = 0.0f;
     turnInPlaceLastYawErrDeg_ = 0.0f;
     turnInPlaceTriggerCount_ = 0u;
+    propPedestals_.clear();
+    pedestalRenderNodes_.clear();
+    hasScenePedestals_ = false;
+    propInteractLastMode_ = CharacterPropInteractMode::Off;
+    propInteractPhase_ = CharacterPropInteractPhase::Idle;
+    propInteractPhaseTimeSec_ = 0.0f;
+    propRestingPedestal_ = 0;
+    propSourcePedestal_ = 0;
+    propDestPedestal_ = 1;
+    propCarrySide_ = -1;
+    propTransferFromSide_ = -1;
+    propTransferToSide_ = -1;
+    propTransferPending_ = false;
+    propTransferSwitched_ = false;
+    propInteractGripCurl_ = 0.0f;
+    propInteractSpineBendRad_ = 0.0f;
+    propInteractSpineYawRad_ = 0.0f;
+    propInteractGazeActive_ = false;
+    propLastWorldPosValid_ = false;
+    propHandoffCheckPending_ = false;
+    propLastHandoffJumpMm_ = 0.0f;
+    propLastPlaceErrMm_ = 0.0f;
+    propInteractDeliveryCount_ = 0u;
+    propInteractTransferCount_ = 0u;
+    propInteractLastActive_ = false;
     facialPerfTimeSec_ = 0.0f;
     facialPerfLastActive_ = false;
     facialPerfLastCueLabel_.clear();
@@ -1094,6 +1119,9 @@ bool CharacterRigSubsystem::wantsContinuousAnimation(const scene::Scene* scene) 
         return true;
     }
     if (controls_.turnInPlaceEnabled && (turnInPlaceActive_ || turnInPlaceDwellSec_ > 1e-4f)) {
+        return true;
+    }
+    if (controls_.handIkEnabled && controls_.propInteractMode != CharacterPropInteractMode::Off) {
         return true;
     }
     return false;
@@ -2149,9 +2177,10 @@ void CharacterRigSubsystem::buildWalkableTerrainGrid(const scene::Scene& scene)
         if (prim.positions.empty() || prim.indices.size() < 3u) {
             continue;
         }
-        // M5.4C Exclude non-walkable handrail tubes, balustrades & handheld props from ground raycasting
+        // M5.4C / M5.5B Exclude non-walkable handrail tubes, balustrades, pedestals & handheld props from ground raycasting
         if (containsCaseInsensitive(prim.name, "handrail") ||
             containsCaseInsensitive(prim.name, "balustrade") ||
+            containsCaseInsensitive(prim.name, "pedestal") ||
             containsCaseInsensitive(prim.name, "prop_") ||
             containsCaseInsensitive(prim.name, "lantern") ||
             containsCaseInsensitive(prim.name, "staff")) {
@@ -2292,6 +2321,9 @@ void CharacterRigSubsystem::clearInteractiveStageAndProps()
     handrailSegments_.clear();
     handrailRenderNodes_.clear();
     hasSceneHandrail_ = false;
+    propPedestals_.clear();
+    pedestalRenderNodes_.clear();
+    hasScenePedestals_ = false;
     propLanternNodes_.clear();
     propStaffNodes_.clear();
 }
@@ -2313,6 +2345,9 @@ void CharacterRigSubsystem::discoverInteractiveStageAndProps(const scene::Scene&
             containsCaseInsensitive(pName, "Handrail_BrassRail")) {
             handrailRenderNodes_.push_back(static_cast<uint32_t>(ni));
             hasSceneHandrail_ = true;
+        } else if (containsCaseInsensitive(pName, "Stage_Pedestal")) {
+            pedestalRenderNodes_.push_back(static_cast<uint32_t>(ni));
+            hasScenePedestals_ = true;
         } else if (containsCaseInsensitive(pName, "Prop_Lantern")) {
             DynamicPropNodeRecord rec{};
             rec.renderNodeIndex = static_cast<uint32_t>(ni);
@@ -2352,10 +2387,36 @@ void CharacterRigSubsystem::discoverInteractiveStageAndProps(const scene::Scene&
         }
     }
 
-    if (hasSceneHandrail_ || !propLanternNodes_.empty() || !propStaffNodes_.empty()) {
+    // M5.5B Populate architectural pedestal anchors (synchronized with Tools/GenerateCharacterPropsGlb.py)
+    // Always available as analytical anchors so TransferDemo & audits work cleanly even on bare scenes.
+    propPedestals_.clear();
+    propPedestals_.push_back(InteractivePedestalAnchor{
+        .name = "Pedestal A (Center Plaza)",
+        .basePos = float3(0.58f, 0.00f, 0.02f),
+        .topSurfaceY = 0.72f,
+        .standPos = float3(0.29f, 0.00f, 0.02f),
+        .standYawDeg = 90.0f,
+    });
+    propPedestals_.push_back(InteractivePedestalAnchor{
+        .name = "Pedestal B (Front Deck)",
+        .basePos = float3(0.56f, 0.40f, 2.15f),
+        .topSurfaceY = 1.12f,
+        .standPos = float3(0.27f, 0.40f, 2.15f),
+        .standYawDeg = 90.0f,
+    });
+    propPedestals_.push_back(InteractivePedestalAnchor{
+        .name = "Pedestal C (Rear Deck)",
+        .basePos = float3(0.56f, 0.40f, -2.10f),
+        .topSurfaceY = 1.12f,
+        .standPos = float3(0.27f, 0.40f, -2.10f),
+        .standYawDeg = 90.0f,
+    });
+
+    if (hasSceneHandrail_ || hasScenePedestals_ || !propLanternNodes_.empty() || !propStaffNodes_.empty()) {
         spdlog::info(
-            "[CharacterRig][M54C] Discovered interactive scene assets: handrail={} ({} segs, {} nodes) | lanternNodes={} | staffNodes={}",
-            hasSceneHandrail_, handrailSegments_.size(), handrailRenderNodes_.size(),
+            "[CharacterRig][M54C/M55B] Discovered interactive scene assets: handrail={} ({} segs) | pedestals={} ({} nodes) | lanternNodes={} | staffNodes={}",
+            hasSceneHandrail_, handrailSegments_.size(),
+            hasScenePedestals_, pedestalRenderNodes_.size(),
             propLanternNodes_.size(), propStaffNodes_.size());
     }
 }
@@ -2630,6 +2691,169 @@ void CharacterRigSubsystem::setRootMotionMode(CharacterRootMotionMode mode, bool
     lastRootMotionMode_ = mode;
     ++smStateSerial_;
     poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::resetPropInteractionState(uint8_t restingPedestal)
+{
+    const int32_t maxPed = propPedestals_.empty() ? 2 : static_cast<int32_t>(propPedestals_.size() - 1u);
+    propRestingPedestal_ = std::clamp(static_cast<int32_t>(restingPedestal), 0, maxPed);
+    propInteractPhase_ = CharacterPropInteractPhase::Idle;
+    propInteractPhaseTimeSec_ = 0.0f;
+    propCarrySide_ = -1;
+    propTransferFromSide_ = -1;
+    propTransferToSide_ = -1;
+    propTransferPending_ = false;
+    propTransferSwitched_ = false;
+    propInteractGripCurl_ = 0.0f;
+    propInteractSpineBendRad_ = 0.0f;
+    propInteractSpineYawRad_ = 0.0f;
+    propInteractGazeActive_ = false;
+    propHandoffCheckPending_ = false;
+    propLastHandoffJumpMm_ = 0.0f;
+    propLastPlaceErrMm_ = 0.0f;
+    propLastWorldPosValid_ = false;
+    if (!propPedestals_.empty()) {
+        const auto& ped = propPedestals_[static_cast<size_t>(propRestingPedestal_)];
+        propLastWorldPos_ = float3(ped.basePos.x, ped.topSurfaceY + 0.288f, ped.basePos.z);
+    }
+    ++smStateSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::setPropInteractMode(CharacterPropInteractMode mode, bool restart)
+{
+    const bool changed = (controls_.propInteractMode != mode) || restart;
+    controls_.propInteractMode = mode;
+    propInteractLastMode_ = mode;
+    if (mode == CharacterPropInteractMode::Off) {
+        propInteractPhase_ = CharacterPropInteractPhase::Idle;
+        propInteractPhaseTimeSec_ = 0.0f;
+        propCarrySide_ = -1;
+        propTransferPending_ = false;
+        propInteractSpineBendRad_ = 0.0f;
+        propInteractSpineYawRad_ = 0.0f;
+        propInteractGazeActive_ = false;
+        ++smStateSerial_;
+        poseDirty_ = true;
+        return;
+    }
+
+    controls_.enabled = true;
+    controls_.handIkEnabled = true;
+    controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+    controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    controls_.clipPlaying = true;
+    controls_.animApplyTurnRootYaw = true;
+    initDefaultStateMachineBindings();
+
+    if (!changed) {
+        poseDirty_ = true;
+        return;
+    }
+
+    const int32_t prefSide = controls_.propInteractPreferredHandRight ? 1 : 0;
+    propTransferPending_ = false;
+    propTransferSwitched_ = false;
+    propInteractPhaseTimeSec_ = 0.0f;
+    propLastHandoffJumpMm_ = 0.0f;
+    propLastPlaceErrMm_ = 0.0f;
+    propHandoffCheckPending_ = false;
+    propLastWorldPosValid_ = false;
+    propInteractDeliveryCount_ = 0u;
+    propInteractTransferCount_ = 0u;
+
+    switch (mode) {
+    case CharacterPropInteractMode::DeliverAtoB:
+        controls_.propInteractSourcePedestal = 0u;
+        controls_.propInteractDestPedestal = 1u;
+        propSourcePedestal_ = 0;
+        propDestPedestal_ = 1;
+        propRestingPedestal_ = 0;
+        propCarrySide_ = -1;
+        propInteractPhase_ = CharacterPropInteractPhase::ApproachSource;
+        (void)requestAnimState(CharacterAnimStateId::Walk, 0.25f, true);
+        break;
+    case CharacterPropInteractMode::DeliverBtoC:
+        controls_.propInteractSourcePedestal = 1u;
+        controls_.propInteractDestPedestal = 2u;
+        propSourcePedestal_ = 1;
+        propDestPedestal_ = 2;
+        propRestingPedestal_ = 1;
+        propCarrySide_ = -1;
+        propInteractPhase_ = CharacterPropInteractPhase::ApproachSource;
+        (void)requestAnimState(CharacterAnimStateId::Walk, 0.25f, true);
+        break;
+    case CharacterPropInteractMode::RoundTripPatrol:
+        controls_.propInteractSourcePedestal = 0u;
+        controls_.propInteractDestPedestal = 1u;
+        propSourcePedestal_ = 0;
+        propDestPedestal_ = 1;
+        propRestingPedestal_ = 0;
+        propCarrySide_ = -1;
+        propInteractPhase_ = CharacterPropInteractPhase::ApproachSource;
+        (void)requestAnimState(CharacterAnimStateId::Walk, 0.25f, true);
+        break;
+    case CharacterPropInteractMode::PickupAndCarry:
+        propSourcePedestal_ = std::clamp(static_cast<int32_t>(controls_.propInteractSourcePedestal), 0, 2);
+        propDestPedestal_ = std::clamp(static_cast<int32_t>(controls_.propInteractDestPedestal), 0, 2);
+        propRestingPedestal_ = propSourcePedestal_;
+        propCarrySide_ = -1;
+        propInteractPhase_ = CharacterPropInteractPhase::ApproachSource;
+        (void)requestAnimState(CharacterAnimStateId::Walk, 0.25f, true);
+        break;
+    case CharacterPropInteractMode::TransferDemo:
+        propSourcePedestal_ = 0;
+        propDestPedestal_ = 1;
+        propRestingPedestal_ = -1;
+        propCarrySide_ = prefSide;
+        propInteractPhase_ = CharacterPropInteractPhase::CarryTransport;
+        (void)requestAnimState(CharacterAnimStateId::Idle, 0.25f, true);
+        break;
+    case CharacterPropInteractMode::Off:
+    default:
+        break;
+    }
+    ++smStateSerial_;
+    poseDirty_ = true;
+}
+
+void CharacterRigSubsystem::startPropDeliveryTask(uint8_t sourcePedestal, uint8_t destPedestal, bool autoTransfer)
+{
+    const uint8_t src = std::min<uint8_t>(sourcePedestal, 2u);
+    const uint8_t dst = std::min<uint8_t>(destPedestal, 2u);
+    controls_.propInteractSourcePedestal = src;
+    controls_.propInteractDestPedestal = dst;
+    controls_.propInteractAutoHandTransfer = autoTransfer;
+    if (src == 0u && dst == 1u) {
+        setPropInteractMode(CharacterPropInteractMode::DeliverAtoB, true);
+    } else if (src == 1u && dst == 2u) {
+        setPropInteractMode(CharacterPropInteractMode::DeliverBtoC, true);
+    } else {
+        setPropInteractMode(CharacterPropInteractMode::DeliverAtoB, true);
+        controls_.propInteractSourcePedestal = src;
+        controls_.propInteractDestPedestal = dst;
+        propSourcePedestal_ = static_cast<int32_t>(src);
+        propDestPedestal_ = static_cast<int32_t>(dst);
+        propRestingPedestal_ = static_cast<int32_t>(src);
+    }
+}
+
+void CharacterRigSubsystem::triggerPropHandTransfer()
+{
+    if (controls_.propInteractMode != CharacterPropInteractMode::Off && propCarrySide_ >= 0 &&
+        propInteractPhase_ != CharacterPropInteractPhase::HandTransfer) {
+        propTransferPending_ = true;
+        poseDirty_ = true;
+    } else if (controls_.propInteractMode == CharacterPropInteractMode::Off) {
+        // Quick toggle in classic M5.4C mode as well
+        if (controls_.handheldPropPreset == CharacterHandheldPropPreset::BrassLanternRight) {
+            controls_.handheldPropPreset = CharacterHandheldPropPreset::BrassLanternLeft;
+            poseDirty_ = true;
+        } else if (controls_.handheldPropPreset == CharacterHandheldPropPreset::BrassLanternLeft) {
+            controls_.handheldPropPreset = CharacterHandheldPropPreset::BrassLanternRight;
+            poseDirty_ = true;
+        }
+    }
 }
 
 void CharacterRigSubsystem::advanceDeterministicPose(float dtSeconds)
@@ -3384,6 +3608,20 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.turnInPlaceActive = turnInPlaceActive_;
     st.turnInPlaceYawErrDeg = turnInPlaceLastYawErrDeg_;
     st.turnInPlaceTriggerCount = turnInPlaceTriggerCount_;
+    st.propInteractActive = propInteractLastActive_;
+    st.propInteractMode = controls_.propInteractMode;
+    st.propInteractPhase = propInteractPhase_;
+    st.propInteractPhaseLabel = characterPropInteractPhaseLabel(propInteractPhase_);
+    st.propPedestalsDetected = hasScenePedestals_;
+    st.propRestingPedestal = propRestingPedestal_;
+    st.propSourcePedestal = propSourcePedestal_;
+    st.propDestPedestal = propDestPedestal_;
+    st.propCarryHandSide = propCarrySide_;
+    st.propLiveWorldPos = propLastWorldPos_;
+    st.propLastHandoffJumpMm = propLastHandoffJumpMm_;
+    st.propLastPlaceErrorMm = propLastPlaceErrMm_;
+    st.propInteractDeliveryCount = propInteractDeliveryCount_;
+    st.propInteractTransferCount = propInteractTransferCount_;
     return st;
 }
 
@@ -5151,6 +5389,276 @@ CharacterRigSubsystem::runM55AInertialAndWarpingAudit()
     turnInPlaceActive_ = false;
     turnInPlaceDwellSec_ = 0.0f;
     turnInPlaceCooldownSec_ = 0.0f;
+    footLockResetPending_ = true;
+    smpResetPending_ = true;
+    softBodyResetPending_ = true;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+    bool dummyChanged = false;
+    evaluatePose(0.0f, dummyChanged);
+    return results;
+}
+
+std::vector<CharacterRigSubsystem::PropInteractAuditCaseMetrics>
+CharacterRigSubsystem::runM55BPropInteractionAudit()
+{
+    std::vector<PropInteractAuditCaseMetrics> results;
+    if (!rigLoaded_ || bLUArm_ < 0 || bLFArm_ < 0 || bLHand_ < 0 ||
+        bRUArm_ < 0 || bRFArm_ < 0 || bRHand_ < 0 ||
+        bLFoot_ < 0 || bRFoot_ < 0 || propPedestals_.size() < 3u) {
+        return results;
+    }
+
+    // Save full live controls & state so audit is 100% non-destructive
+    const CharacterRigRuntimeControls savedControls = controls_;
+    const float savedAnimTime = animTimeSeconds_;
+    const float savedClipTime = clipTimeSeconds_;
+    const float savedSmTimelineTime = smTimelineTimeSec_;
+    const uint32_t savedSmLoopCount = smTimelineLoopCount_;
+    const float savedSmHeading = smHeadingYawDeg_;
+    const StateMachineSlot savedSmCurrent = smCurrent_;
+    const StateMachineSlot savedSmOutgoing = smOutgoing_;
+    const bool savedSmHasOutgoing = smHasOutgoing_;
+    const bool savedSmBlendActive = smBlendActive_;
+    const float savedSmBlendElapsed = smBlendElapsedSec_;
+    const float savedSmBlendDur = smBlendDurationSec_;
+    const float3 savedRootPos = rootWorldPos_;
+    const float3 savedRootVel = rootWorldVel_;
+    const float savedRootYaw = rootWorldYawDeg_;
+    const float savedRootSpeed = rootSmoothedSpeedMps_;
+    const float savedRootDist = rootTotalDistanceMeters_;
+    const auto savedRunwayPhase = runwayPhase_;
+    const float savedRunwayElapsed = runwayPhaseElapsedSec_;
+    const uint32_t savedRunwayLaps = runwayLapCount_;
+    const std::string savedPathLabel = rootPathPhaseLabel_;
+    const auto savedInteractMode = propInteractLastMode_;
+    const auto savedInteractPhase = propInteractPhase_;
+    const int32_t savedRestPed = propRestingPedestal_;
+    const int32_t savedCarrySide = propCarrySide_;
+
+    constexpr float kDt = 1.0f / 60.0f;
+
+    struct CaseSpec {
+        const char* label;
+        uint32_t frames;
+        CharacterPropInteractMode mode;
+        bool preferredRight;
+        bool autoTransfer;
+        float3 startPos;
+        float startYawDeg;
+    };
+
+    const std::array<CaseSpec, 4> kCases = {{
+        {
+            "DeliverAtoB_Ramp14_AutoTransfer_Handrail",
+            480u,
+            CharacterPropInteractMode::DeliverAtoB,
+            true,
+            true,
+            float3(0.0f, 0.0f, -0.32f),
+            0.0f,
+        },
+        {
+            "DeliverBtoC_RampDown_Stairs5_Handrail",
+            660u,
+            CharacterPropInteractMode::DeliverBtoC,
+            false,
+            true,
+            float3(0.02f, 0.40f, 1.78f),
+            0.0f,
+        },
+        {
+            "HandTransfer_RightLeft_ZeroSnap_Loop",
+            240u,
+            CharacterPropInteractMode::TransferDemo,
+            true,
+            true,
+            float3(0.24f, 0.0f, 0.0f),
+            0.0f,
+        },
+        {
+            "RoundTrip_AtoB_toC_Autonomous_Patrol",
+            960u,
+            CharacterPropInteractMode::RoundTripPatrol,
+            true,
+            true,
+            float3(0.0f, 0.0f, -0.32f),
+            0.0f,
+        },
+    }};
+
+    results.reserve(kCases.size());
+    for (const auto& sp : kCases) {
+        controls_ = savedControls;
+        controls_.enabled = true;
+        controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+        controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        controls_.clipPlaying = true;
+        controls_.clipLoop = true;
+        controls_.clipPlaybackSpeed = 1.0f;
+        controls_.clipFloorContactIk = true;
+        controls_.legIkEnabled = true;
+        controls_.animApplyTurnRootYaw = true;
+        controls_.ozzAnimationEnabled = true;
+        controls_.ozzTwoBoneIkEnabled = true;
+        controls_.ozzAimIkEnabled = true;
+        controls_.ozzFootLockEnabled = true;
+        controls_.ozzFootAnkleAlignEnabled = true;
+        controls_.ozzFootLockWeight = 1.0f;
+        controls_.ozzFootAnkleAlignStrength = 0.88f;
+        controls_.rootMotionMode = CharacterRootMotionMode::InPlace;
+        controls_.rootMotionSpeedScale = 1.0f;
+        controls_.terrainAdaptationEnabled = true;
+        controls_.terrainMode = terrainWalkableTris_.empty()
+            ? CharacterTerrainMode::RunwayRampAndStairs
+            : CharacterTerrainMode::AutoScene;
+        controls_.terrainNormalAlignStrength = 0.92f;
+        controls_.terrainMaxSlopeDeg = 32.0f;
+        controls_.terrainMaxPelvisDropM = 0.16f;
+        controls_.handIkEnabled = true;
+        controls_.armIkSoften = 0.96f;
+        controls_.armClavicleLeadWeight = 0.28f;
+        controls_.forearmTwistDistribution = 1.0f;
+        controls_.handrailContactEnabled = true;
+        controls_.handrailContactWeight = 1.0f;
+        controls_.handheldPropPreset = CharacterHandheldPropPreset::None;
+        controls_.propPendulumEnabled = true;
+        controls_.propPendulumAmplitude = 1.0f;
+        controls_.worldReachEnabled = false;
+        controls_.inertialPostureEnabled = true;
+        controls_.inertialPostureStrength = 1.0f;
+        controls_.strideWarpingEnabled = true;
+        controls_.orientationWarpingEnabled = true;
+        controls_.turnInPlaceEnabled = false;
+        controls_.propInteractAutoHandTransfer = sp.autoTransfer;
+        controls_.propInteractPreferredHandRight = sp.preferredRight;
+        controls_.propInteractSpeedScale = 1.0f;
+        controls_.propInteractSpineBendDeg = 11.0f;
+        controls_.propInteractGazeLock = true;
+        controls_.smpPhysicsEnabled = false;
+        controls_.softBodyEnabled = false;
+        controls_.fixedTimeSeconds = -1.0f;
+        controls_.fixedStepDeltaSeconds = kDt;
+
+        resetRootMotionPose();
+        armSmoothedWeight_ = {0.0f, 0.0f};
+        armTargetValid_ = {false, false};
+        handrailLockedSide_ = -1;
+        propPendulumInitialized_ = false;
+        setPropInteractMode(sp.mode, true);
+        setRootWorldPose(sp.startPos, sp.startYawDeg, true);
+        smCurrent_.clipTimeSec = 0.0f;
+        smBlendActive_ = false;
+        smHasOutgoing_ = false;
+        resetHistoryNextFrame_ = false;
+
+        PropInteractAuditCaseMetrics m{};
+        m.label = sp.label;
+        m.frameCount = sp.frames;
+        m.durationSec = static_cast<float>(sp.frames) * kDt;
+        m.frames.resize(sp.frames);
+
+        uint32_t carryFrames = 0u;
+        uint32_t railDuringCarryFrames = 0u;
+        double evalUsSum = 0.0;
+
+        for (uint32_t f = 0u; f < sp.frames; ++f) {
+            bool changed = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            evaluatePose(kDt, changed);
+            const auto t1 = std::chrono::steady_clock::now();
+            evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+            auto& fs = m.frames[f];
+            fs.timeSec = static_cast<float>(f) * kDt;
+            fs.phase = static_cast<uint8_t>(propInteractPhase_);
+            fs.posX = rootWorldPos_.x;
+            fs.posY = rootWorldPos_.y;
+            fs.posZ = rootWorldPos_.z;
+            fs.propX = propLastWorldPos_.x;
+            fs.propY = propLastWorldPos_.y;
+            fs.propZ = propLastWorldPos_.z;
+            fs.leftArmW = armSmoothedWeight_[0];
+            fs.rightArmW = armSmoothedWeight_[1];
+            const float activeErr = (propCarrySide_ == 0) ? armLastErrMm_[0]
+                : ((propCarrySide_ == 1) ? armLastErrMm_[1] : std::max(armLastErrMm_[0], armLastErrMm_[1]));
+            fs.handErrMm = activeErr;
+            fs.handoffJumpMm = propLastHandoffJumpMm_;
+            fs.pendulumDeg = propLastPendulumSwingDeg_;
+            fs.spineLeanDeg = inertialPitchRad_ * kRadToDeg;
+            fs.carrySide = propCarrySide_;
+            fs.handrailSide = handrailLastActive_ ? handrailLastSide_ : -1;
+
+            if (propInteractPhase_ == CharacterPropInteractPhase::LiftFromSource ||
+                propInteractPhase_ == CharacterPropInteractPhase::CarryTransport) {
+                m.reachedPickup = true;
+            }
+            if (propInteractPhase_ == CharacterPropInteractPhase::HandTransfer) {
+                m.reachedTransfer = true;
+            }
+            if (propInteractPhase_ == CharacterPropInteractPhase::ReleaseAtDest ||
+                propInteractPhase_ == CharacterPropInteractPhase::RetractComplete) {
+                m.reachedPlacement = true;
+            }
+            if (propInteractPhase_ == CharacterPropInteractPhase::GraspClose ||
+                propInteractPhase_ == CharacterPropInteractPhase::HandTransfer) {
+                if (armSmoothedWeight_[0] > 0.95f) {
+                    m.maxGraspReachErrMm = std::max(m.maxGraspReachErrMm, armLastErrMm_[0]);
+                }
+                if (armSmoothedWeight_[1] > 0.95f) {
+                    m.maxGraspReachErrMm = std::max(m.maxGraspReachErrMm, armLastErrMm_[1]);
+                }
+            }
+            if (propInteractPhase_ == CharacterPropInteractPhase::CarryTransport) {
+                ++carryFrames;
+                if (handrailLastActive_) {
+                    ++railDuringCarryFrames;
+                }
+            }
+            m.maxHandoffJumpMm = std::max(m.maxHandoffJumpMm, propLastHandoffJumpMm_);
+            m.maxPendulumDeg = std::max(m.maxPendulumDeg, propLastPendulumSwingDeg_);
+        }
+
+        m.deliveriesCompleted = propInteractDeliveryCount_;
+        m.transfersCompleted = propInteractTransferCount_;
+        m.finalPlaceErrMm = propLastPlaceErrMm_;
+        m.handrailCarryDutyPct = carryFrames > 0u
+            ? (100.0f * static_cast<float>(railDuringCarryFrames) / static_cast<float>(carryFrames))
+            : 0.0f;
+        m.meanEvalUs = sp.frames > 0u ? static_cast<float>(evalUsSum / static_cast<double>(sp.frames)) : 0.0f;
+        results.push_back(std::move(m));
+    }
+
+    // Restore full live state cleanly
+    controls_ = savedControls;
+    animTimeSeconds_ = savedAnimTime;
+    clipTimeSeconds_ = savedClipTime;
+    smTimelineTimeSec_ = savedSmTimelineTime;
+    smTimelineLoopCount_ = savedSmLoopCount;
+    smHeadingYawDeg_ = savedSmHeading;
+    smCurrent_ = savedSmCurrent;
+    smOutgoing_ = savedSmOutgoing;
+    smHasOutgoing_ = savedSmHasOutgoing;
+    smBlendActive_ = savedSmBlendActive;
+    smBlendElapsedSec_ = savedSmBlendElapsed;
+    smBlendDurationSec_ = savedSmBlendDur;
+    rootWorldPos_ = savedRootPos;
+    rootWorldVel_ = savedRootVel;
+    rootWorldYawDeg_ = savedRootYaw;
+    rootSmoothedSpeedMps_ = savedRootSpeed;
+    rootTotalDistanceMeters_ = savedRootDist;
+    runwayPhase_ = savedRunwayPhase;
+    runwayPhaseElapsedSec_ = savedRunwayElapsed;
+    runwayLapCount_ = savedRunwayLaps;
+    rootPathPhaseLabel_ = savedPathLabel;
+    propInteractLastMode_ = savedInteractMode;
+    propInteractPhase_ = savedInteractPhase;
+    propRestingPedestal_ = savedRestPed;
+    propCarrySide_ = savedCarrySide;
+    armSmoothedWeight_ = {0.0f, 0.0f};
+    armTargetValid_ = {false, false};
+    handrailLockedSide_ = -1;
+    propPendulumInitialized_ = false;
     footLockResetPending_ = true;
     smpResetPending_ = true;
     softBodyResetPending_ = true;
@@ -7666,12 +8174,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
     const bool facialPerfActive = facialPerfRequested && !facialPerfCues_.empty() && facialPerfTotalSec_ > 1e-4f;
     const bool facialPerfPlayingActive = facialPerfActive && controls_.facialPerformancePlaying;
+    const bool propInteractRequested = controls_.enabled && controls_.handIkEnabled &&
+        controls_.propInteractMode != CharacterPropInteractMode::Off &&
+        !propPedestals_.empty();
     const bool rootMotionActive = controls_.enabled &&
-        controls_.rootMotionMode != CharacterRootMotionMode::InPlace;
+        (controls_.rootMotionMode != CharacterRootMotionMode::InPlace || propInteractRequested);
     const bool continuousTimeActive = controls_.breathingEnabled || walkActive || idleMicroActive ||
         clipPlayingActive || smPlayingActive || facialPerfPlayingActive || crossFadeActive_ ||
         smpActive || softBodyActive || autoBlinkActive || eyeSaccadeActive ||
-        (rootMotionActive && controls_.clipPlaying);
+        (rootMotionActive && controls_.clipPlaying) || propInteractRequested;
 
     const float clipSpeed = std::clamp(controls_.clipPlaybackSpeed, 0.05f, 3.0f);
     if (stateMachineActive) {
@@ -7772,6 +8283,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t strideWarpKey;
         uint8_t orientWarpKey;
         uint8_t turnInPlaceKey;
+        uint8_t propInteractModeKey;
+        uint8_t propInteractSrcKey;
+        uint8_t propInteractDstKey;
+        uint8_t propInteractAutoXferKey;
+        uint8_t propInteractPrefRKey;
+        uint8_t propInteractGazeKey;
         uint64_t clipSerial;
         uint64_t smSerial;
         uint64_t fpSerial;
@@ -7805,6 +8322,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float orientWarpMaxDegKey;
         float turnInPlaceTriggerKey;
         float turnInPlaceDwellKey;
+        float propInteractSpeedKey;
+        float propInteractBendKey;
         float ozzPartialWeightKey;
         float ozzPartialTimeKey;
         float ozzAdditiveWeightKey;
@@ -7928,6 +8447,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.strideWarpingEnabled ? 1 : 0),
         uint8_t(controls_.orientationWarpingEnabled ? 1 : 0),
         uint8_t(controls_.turnInPlaceEnabled ? 1 : 0),
+        static_cast<uint8_t>(controls_.propInteractMode),
+        controls_.propInteractSourcePedestal,
+        controls_.propInteractDestPedestal,
+        uint8_t(controls_.propInteractAutoHandTransfer ? 1 : 0),
+        uint8_t(controls_.propInteractPreferredHandRight ? 1 : 0),
+        uint8_t(controls_.propInteractGazeLock ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
         facialPerfActive ? facialPerfSerial_ : 0u,
@@ -7961,6 +8486,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         controls_.orientationWarpingEnabled ? std::round(controls_.orientationWarpMaxDeg * 100.0f) : 0.0f,
         controls_.turnInPlaceEnabled ? std::round(controls_.turnInPlaceTriggerDeg * 100.0f) : 0.0f,
         controls_.turnInPlaceEnabled ? std::round(controls_.turnInPlaceDwellSec * 1000.0f) : 0.0f,
+        propInteractRequested ? std::round(controls_.propInteractSpeedScale * 1000.0f) : 0.0f,
+        propInteractRequested ? std::round(controls_.propInteractSpineBendDeg * 100.0f) : 0.0f,
         ozzPartialRequested ? std::round(controls_.ozzPartialWeight * 1000.0f) : 0.0f,
         ozzPartialRequested ? std::round(ozzPartialSampleTime * 10000.0f) : 0.0f,
         ozzAdditiveRequested ? std::round(controls_.ozzAdditiveWeight * 1000.0f) : 0.0f,
@@ -8018,7 +8545,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
         !clipPlayingActive && !smPlayingActive && !facialPerfPlayingActive &&
         !crossFadeActive_ && !headGazeConverging_ && !rootMotionActive && !lanternPendulumActive &&
-        !inertialSettling && !turnInPlaceWatchActive &&
+        !inertialSettling && !turnInPlaceWatchActive && !propInteractRequested &&
         !poseDirty_ && sig == poseSignatureHash_ && !resetHistoryNextFrame_) {
         if (controls_.fixedTimeSeconds < 0.0f && continuousTimeActive) {
             animTimeSeconds_ += dtSeconds;
@@ -8065,6 +8592,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     strideWarpLastScale_ = 1.0f;
     orientWarpLastActive_ = false;
     orientWarpLastYawDeg_ = 0.0f;
+    propInteractLastActive_ = false;
 
     // Evaluate M4.5C Parallel Procedural Facial Performance & Co-Articulated Speech Visemes once per frame
     CharacterFacialPerformanceSample perfSample{};
@@ -8549,7 +9077,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         smLastOutgoingLabel_.clear();
 
         const bool usePathChoreography = rootMotionActive &&
-            (controls_.rootMotionMode == CharacterRootMotionMode::RunwayCatwalk ||
+            (propInteractRequested ||
+             controls_.rootMotionMode == CharacterRootMotionMode::RunwayCatwalk ||
              controls_.rootMotionMode == CharacterRootMotionMode::CircularShowcase);
         if (!usePathChoreography && controls_.animTimelinePreset != CharacterAnimTimelinePreset::Off && !smTimelineSegments_.empty()) {
             // Deterministic timeline evaluation: supports both continuous 60Hz playback AND exact time scrubbing
@@ -9145,9 +9674,304 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             }
 
             const float linearSpeed = std::clamp(rootSmoothedSpeedMps_ * speedScale, 0.0f, 6.0f);
+            bool propInteractLockStep = false;
 
             // Path choreography steering & automated phase transitions
-            if (controls_.rootMotionMode == CharacterRootMotionMode::RunwayCatwalk && stateMachineActive) {
+            if (propInteractRequested && stateMachineActive) {
+                if (propInteractLastMode_ != controls_.propInteractMode) {
+                    setPropInteractMode(controls_.propInteractMode, true);
+                }
+                const float tempo = std::clamp(controls_.propInteractSpeedScale, 0.5f, 2.0f);
+                const float dtP = dtRm * tempo;
+                propInteractPhaseTimeSec_ += dtP;
+                propInteractLastActive_ = true;
+                propInteractGazeActive_ = false;
+                rootPathPhaseLabel_ = characterPropInteractPhaseLabel(propInteractPhase_);
+
+                const int32_t maxPed = static_cast<int32_t>(propPedestals_.size() - 1u);
+                propSourcePedestal_ = std::clamp(propSourcePedestal_, 0, maxPed);
+                propDestPedestal_ = std::clamp(propDestPedestal_, 0, maxPed);
+                const auto& srcPed = propPedestals_[static_cast<size_t>(propSourcePedestal_)];
+                const auto& dstPed = propPedestals_[static_cast<size_t>(propDestPedestal_)];
+                const float3 srcGripW(srcPed.basePos.x, srcPed.topSurfaceY + 0.288f, srcPed.basePos.z);
+                const float3 dstGripW(dstPed.basePos.x, dstPed.topSurfaceY + 0.288f, dstPed.basePos.z);
+
+                auto steerToStandMark = [&](const InteractivePedestalAnchor& targetPed) -> bool {
+                    const float dx = targetPed.standPos.x - rootWorldPos_.x;
+                    const float dz = targetPed.standPos.z - rootWorldPos_.z;
+                    const float dist = std::hypot(dx, dz);
+                    if (dist <= 0.11f) {
+                        if (smCurrent_.state != CharacterAnimStateId::Idle) {
+                            (void)requestAnimState(CharacterAnimStateId::Idle, 0.24f, true);
+                        }
+                        return true;
+                    }
+                    if (smCurrent_.state != CharacterAnimStateId::Walk &&
+                        smCurrent_.state != CharacterAnimStateId::Run) {
+                        (void)requestAnimState(CharacterAnimStateId::Walk, 0.26f, true);
+                    }
+                    // Corridor waypoint navigation: hug X = -0.02 m while traversing ramp/stairs so free hand glides along X=-0.42 brass rail!
+                    float wpX = targetPed.standPos.x;
+                    float wpZ = targetPed.standPos.z;
+                    if (std::abs(dz) > 0.42f) {
+                        wpX = -0.02f;
+                        wpZ = rootWorldPos_.z + ((dz > 0.0f) ? 0.65f : -0.65f);
+                    }
+                    const float steerYaw = std::atan2(wpX - rootWorldPos_.x, wpZ - rootWorldPos_.z) * kRadToDeg;
+                    const float err = wrapDeg180Local(steerYaw - rootWorldYawDeg_);
+                    const float maxRate = (dist < 0.55f) ? 165.0f : 115.0f;
+                    rootWorldYawDeg_ = wrapDeg180Local(rootWorldYawDeg_ + std::clamp(err, -maxRate * dtRm, maxRate * dtRm));
+                    smHeadingYawDeg_ = rootWorldYawDeg_;
+                    return false;
+                };
+
+                auto alignAtStandMark = [&](const InteractivePedestalAnchor& targetPed) -> bool {
+                    propInteractLockStep = true;
+                    if (smCurrent_.state != CharacterAnimStateId::Idle) {
+                        (void)requestAnimState(CharacterAnimStateId::Idle, 0.22f, true);
+                    }
+                    // Smoothly settle residual <= 12 cm arrival offset & rotate cleanly to standYawDeg
+                    const float dx = targetPed.standPos.x - rootWorldPos_.x;
+                    const float dz = targetPed.standPos.z - rootWorldPos_.z;
+                    const float remD = std::hypot(dx, dz);
+                    if (remD > 1e-3f) {
+                        const float moveStep = std::min(remD, 0.42f * dtRm);
+                        rootWorldPos_.x += (dx / remD) * moveStep;
+                        rootWorldPos_.z += (dz / remD) * moveStep;
+                    }
+                    const float yawErr = wrapDeg180Local(targetPed.standYawDeg - rootWorldYawDeg_);
+                    rootWorldYawDeg_ = wrapDeg180Local(rootWorldYawDeg_ + std::clamp(yawErr, -145.0f * dtRm, 145.0f * dtRm));
+                    smHeadingYawDeg_ = rootWorldYawDeg_;
+                    return (remD < 0.015f && std::abs(yawErr) < 2.2f && propInteractPhaseTimeSec_ >= 0.16f);
+                };
+
+                float desiredSpineBendDeg = 0.0f;
+                switch (propInteractPhase_) {
+                case CharacterPropInteractPhase::Idle: {
+                    propInteractLockStep = true;
+                    if (smCurrent_.state != CharacterAnimStateId::Idle) {
+                        (void)requestAnimState(CharacterAnimStateId::Idle, 0.28f, true);
+                    }
+                    if (controls_.propInteractMode == CharacterPropInteractMode::RoundTripPatrol &&
+                        propInteractPhaseTimeSec_ >= 0.45f) {
+                        propSourcePedestal_ = propRestingPedestal_;
+                        propDestPedestal_ = (propSourcePedestal_ + 1) % static_cast<int32_t>(propPedestals_.size());
+                        controls_.propInteractSourcePedestal = static_cast<uint8_t>(propSourcePedestal_);
+                        controls_.propInteractDestPedestal = static_cast<uint8_t>(propDestPedestal_);
+                        propInteractPhase_ = CharacterPropInteractPhase::ApproachSource;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::ApproachSource: {
+                    if (steerToStandMark(srcPed)) {
+                        propInteractPhase_ = CharacterPropInteractPhase::AlignToSource;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    if (std::hypot(srcPed.basePos.x - rootWorldPos_.x, srcPed.basePos.z - rootWorldPos_.z) < 1.15f) {
+                        propInteractGazeActive_ = true;
+                        propInteractGazeTargetW_ = srcGripW;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::AlignToSource: {
+                    propInteractGazeActive_ = true;
+                    propInteractGazeTargetW_ = srcGripW;
+                    if (alignAtStandMark(srcPed)) {
+                        propInteractPhase_ = CharacterPropInteractPhase::ReachToSource;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                        propCarrySide_ = controls_.propInteractPreferredHandRight ? 1 : 0;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::ReachToSource: {
+                    propInteractLockStep = true;
+                    propInteractGazeActive_ = true;
+                    propInteractGazeTargetW_ = srcGripW;
+                    const float u = std::clamp(propInteractPhaseTimeSec_ / 0.52f, 0.0f, 1.0f);
+                    desiredSpineBendDeg = controls_.propInteractSpineBendDeg * animQuinticSmoothstep(u);
+                    if (propInteractPhaseTimeSec_ >= 0.52f) {
+                        propInteractPhase_ = CharacterPropInteractPhase::GraspClose;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::GraspClose: {
+                    propInteractLockStep = true;
+                    propInteractGazeActive_ = true;
+                    propInteractGazeTargetW_ = srcGripW;
+                    desiredSpineBendDeg = controls_.propInteractSpineBendDeg;
+                    if (propInteractPhaseTimeSec_ >= 0.22f) {
+                        // ZERO-SNAP HANDOFF: World Pedestal -> Active Hand!
+                        propHandoffRefPos_ = propLastWorldPos_;
+                        propHandoffCheckPending_ = true;
+                        propRestingPedestal_ = -1;
+                        propPendulumInitialized_ = false;
+                        propInteractPhase_ = CharacterPropInteractPhase::LiftFromSource;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::LiftFromSource: {
+                    propInteractLockStep = true;
+                    const float u = std::clamp(propInteractPhaseTimeSec_ / 0.46f, 0.0f, 1.0f);
+                    desiredSpineBendDeg = controls_.propInteractSpineBendDeg * (1.0f - animQuinticSmoothstep(u));
+                    if (u < 0.55f) {
+                        propInteractGazeActive_ = true;
+                        propInteractGazeTargetW_ = propLastWorldPos_;
+                    }
+                    if (propInteractPhaseTimeSec_ >= 0.46f) {
+                        propInteractPhase_ = CharacterPropInteractPhase::CarryTransport;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::CarryTransport: {
+                    if (controls_.propInteractMode == CharacterPropInteractMode::TransferDemo) {
+                        propInteractLockStep = true;
+                        if (smCurrent_.state != CharacterAnimStateId::Idle) {
+                            (void)requestAnimState(CharacterAnimStateId::Idle, 0.25f, true);
+                        }
+                        if (propInteractPhaseTimeSec_ >= 0.48f || propTransferPending_) {
+                            propTransferPending_ = false;
+                            propTransferFromSide_ = (propCarrySide_ == 0) ? 0 : 1;
+                            propTransferToSide_ = 1 - propTransferFromSide_;
+                            propTransferSwitched_ = false;
+                            propInteractPhase_ = CharacterPropInteractPhase::HandTransfer;
+                            propInteractPhaseTimeSec_ = 0.0f;
+                        }
+                    } else if (controls_.propInteractMode == CharacterPropInteractMode::PickupAndCarry) {
+                        propInteractLockStep = true;
+                        if (smCurrent_.state != CharacterAnimStateId::Idle) {
+                            (void)requestAnimState(CharacterAnimStateId::Idle, 0.28f, true);
+                        }
+                        if (propTransferPending_) {
+                            propTransferPending_ = false;
+                            propTransferFromSide_ = (propCarrySide_ == 0) ? 0 : 1;
+                            propTransferToSide_ = 1 - propTransferFromSide_;
+                            propTransferSwitched_ = false;
+                            propInteractPhase_ = CharacterPropInteractPhase::HandTransfer;
+                            propInteractPhaseTimeSec_ = 0.0f;
+                        }
+                    } else {
+                        // Autonomous delivery across ramp / stairs toward Destination Pedestal!
+                        // Handrail-aware Auto Hand-to-Hand Transfer: free the handrail-facing hand mid-stride!
+                        bool wantAutoTransfer = propTransferPending_;
+                        if (!wantAutoTransfer && controls_.propInteractAutoHandTransfer &&
+                            controls_.handrailContactEnabled && hasSceneHandrail_ &&
+                            propCarrySide_ >= 0 && propInteractPhaseTimeSec_ >= 0.30f) {
+                            const float dzRem = dstPed.standPos.z - rootWorldPos_.z;
+                            const bool walkingNorthRamp = (dzRem > 0.55f && std::abs(wrapDeg180Local(rootWorldYawDeg_)) < 60.0f);
+                            const bool walkingSouthStairs = (dzRem < -0.55f && std::abs(wrapDeg180Local(rootWorldYawDeg_ - 180.0f)) < 60.0f);
+                            // Brass handrail is at X=-0.42: on RIGHT (1) when walking +Z, on LEFT (0) when walking -Z!
+                            if (walkingNorthRamp && propCarrySide_ == 1) {
+                                wantAutoTransfer = true;
+                            } else if (walkingSouthStairs && propCarrySide_ == 0) {
+                                wantAutoTransfer = true;
+                            }
+                        }
+                        if (wantAutoTransfer) {
+                            propTransferPending_ = false;
+                            propTransferFromSide_ = (propCarrySide_ == 0) ? 0 : 1;
+                            propTransferToSide_ = 1 - propTransferFromSide_;
+                            propTransferSwitched_ = false;
+                            propInteractPhase_ = CharacterPropInteractPhase::HandTransfer;
+                            propInteractPhaseTimeSec_ = 0.0f;
+                        }
+                        if (steerToStandMark(dstPed)) {
+                            propInteractPhase_ = CharacterPropInteractPhase::AlignToDest;
+                            propInteractPhaseTimeSec_ = 0.0f;
+                        }
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::HandTransfer: {
+                    const float durXfer = 0.86f;
+                    const float u = std::clamp(propInteractPhaseTimeSec_ / durXfer, 0.0f, 1.0f);
+                    propInteractGazeActive_ = true;
+                    propInteractGazeTargetW_ = propLastWorldPos_;
+                    if (controls_.propInteractMode == CharacterPropInteractMode::TransferDemo ||
+                        controls_.propInteractMode == CharacterPropInteractMode::PickupAndCarry) {
+                        propInteractLockStep = true;
+                    } else {
+                        // Keep smoothly walking along corridor while passing lantern across chest!
+                        (void)steerToStandMark(dstPed);
+                    }
+                    if (!propTransferSwitched_ && u >= 0.50f) {
+                        // ZERO-SNAP HAND-TO-HAND HANDOFF!
+                        propHandoffRefPos_ = propLastWorldPos_;
+                        propHandoffCheckPending_ = true;
+                        propCarrySide_ = propTransferToSide_;
+                        propTransferSwitched_ = true;
+                        ++propInteractTransferCount_;
+                    }
+                    if (propInteractPhaseTimeSec_ >= durXfer) {
+                        propInteractPhase_ = CharacterPropInteractPhase::CarryTransport;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::ApproachDest: {
+                    if (steerToStandMark(dstPed)) {
+                        propInteractPhase_ = CharacterPropInteractPhase::AlignToDest;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::AlignToDest: {
+                    propInteractGazeActive_ = true;
+                    propInteractGazeTargetW_ = dstGripW;
+                    if (alignAtStandMark(dstPed)) {
+                        propInteractPhase_ = CharacterPropInteractPhase::ReachToDest;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::ReachToDest: {
+                    propInteractLockStep = true;
+                    propInteractGazeActive_ = true;
+                    propInteractGazeTargetW_ = dstGripW;
+                    const float u = std::clamp(propInteractPhaseTimeSec_ / 0.58f, 0.0f, 1.0f);
+                    desiredSpineBendDeg = controls_.propInteractSpineBendDeg * animQuinticSmoothstep(u);
+                    if (propInteractPhaseTimeSec_ >= 0.58f) {
+                        // ZERO-SNAP HANDOFF: Active Hand -> Destination Pedestal World Rest!
+                        propHandoffRefPos_ = propLastWorldPos_;
+                        propHandoffCheckPending_ = true;
+                        propRestingPedestal_ = propDestPedestal_;
+                        propInteractPhase_ = CharacterPropInteractPhase::ReleaseAtDest;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::ReleaseAtDest: {
+                    propInteractLockStep = true;
+                    propInteractGazeActive_ = true;
+                    propInteractGazeTargetW_ = dstGripW;
+                    desiredSpineBendDeg = controls_.propInteractSpineBendDeg;
+                    if (propInteractPhaseTimeSec_ >= 0.26f) {
+                        propInteractPhase_ = CharacterPropInteractPhase::RetractComplete;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                case CharacterPropInteractPhase::RetractComplete: {
+                    propInteractLockStep = true;
+                    const float u = std::clamp(propInteractPhaseTimeSec_ / 0.44f, 0.0f, 1.0f);
+                    desiredSpineBendDeg = controls_.propInteractSpineBendDeg * (1.0f - animQuinticSmoothstep(u));
+                    if (propInteractPhaseTimeSec_ >= 0.44f) {
+                        propCarrySide_ = -1;
+                        ++propInteractDeliveryCount_;
+                        propInteractPhase_ = CharacterPropInteractPhase::Idle;
+                        propInteractPhaseTimeSec_ = 0.0f;
+                    }
+                    break;
+                }
+                }
+
+                const float bendAlpha = 1.0f - std::exp(-dtRm / 0.12f);
+                const float targetBendRad = std::clamp(desiredSpineBendDeg, 0.0f, 20.0f) * kDegToRad;
+                propInteractSpineBendRad_ += (targetBendRad - propInteractSpineBendRad_) * bendAlpha;
+            } else if (controls_.rootMotionMode == CharacterRootMotionMode::RunwayCatwalk && stateMachineActive) {
                 const float halfLen = 0.5f * std::clamp(controls_.rootMotionRunwayLengthM, 1.5f, 8.0f);
                 const float holdSec = std::clamp(controls_.rootMotionTurnHoldSec, 0.5f, 5.0f);
                 runwayPhaseElapsedSec_ += dtRm;
@@ -9304,7 +10128,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     slopeHorizCos = std::clamp(curSurf.normal.y, 0.72f, 1.0f);
                 }
             }
-            const float stepDist = linearSpeed * dtRm;
+            const float stepDist = propInteractLockStep ? 0.0f : (linearSpeed * dtRm);
             rootWorldPos_.x += postHeadingFwd.x * (stepDist * slopeHorizCos);
             rootWorldPos_.z += postHeadingFwd.z * (stepDist * slopeHorizCos);
 
@@ -9411,7 +10235,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     // hands stay glued to handrails/props while spine & COM respond physically to inertia!
     // ------------------------------------------------------------------------
     if (controls_.enabled && bPelvis_ >= 0 && bSpine_ >= 0 &&
-        (controls_.inertialPostureEnabled || controls_.orientationWarpingEnabled)) {
+        (controls_.inertialPostureEnabled || controls_.orientationWarpingEnabled || std::abs(propInteractSpineBendRad_) > 1e-4f)) {
         auto wrapDegInertial = [](float deg) -> float {
             float w = std::fmod(deg + 180.0f, 360.0f);
             if (w < 0.0f) { w += 360.0f; }
@@ -9501,11 +10325,21 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
             }
 
-            // (d) Weighted handheld prop spine counter-balance
+            // (d) Weighted handheld prop spine counter-balance (supports both M5.4C static & M5.5B live carried prop!)
             float propPitchRad = 0.0f;
             float propBankRad = 0.0f;
             if (controls_.handIkEnabled && propGain > 1e-4f) {
-                switch (controls_.handheldPropPreset) {
+                CharacterHandheldPropPreset effProp = controls_.handheldPropPreset;
+                if (propInteractRequested) {
+                    if (propRestingPedestal_ < 0 && propCarrySide_ == 0) {
+                        effProp = CharacterHandheldPropPreset::BrassLanternLeft;
+                    } else if (propRestingPedestal_ < 0 && propCarrySide_ == 1) {
+                        effProp = CharacterHandheldPropPreset::BrassLanternRight;
+                    } else {
+                        effProp = CharacterHandheldPropPreset::None;
+                    }
+                }
+                switch (effProp) {
                 case CharacterHandheldPropPreset::BrassLanternRight:
                     propPitchRad = -1.6f * kDegToRad * propGain;
                     propBankRad  = -2.8f * kDegToRad * propGain; // counter-lean slightly Left away from Right lantern
@@ -9527,9 +10361,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
             }
 
-            targetPitchRad = std::clamp((accelPitchRad + slopePitchRad + propPitchRad) * strength, -maxPitchRad, maxPitchRad);
+            targetPitchRad = std::clamp((accelPitchRad + slopePitchRad + propPitchRad) * strength + propInteractSpineBendRad_, -maxPitchRad, maxPitchRad);
             targetBankRad  = std::clamp((bankTurnRad + slopeRollRad + propBankRad) * strength, -maxBankRad, maxBankRad);
             inertialLastActive_ = true;
+        } else if (std::abs(propInteractSpineBendRad_) > 1e-4f) {
+            targetPitchRad = propInteractSpineBendRad_;
         }
 
         // 2. Integrate lightly underdamped 2nd-order spine spring (omega_n = 11.5 rad/s, zeta = 0.78)
@@ -10647,11 +11483,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         float targetHeadPitchDeg = 0.0f;
         float targetHeadRollDeg = 0.0f;
 
+        const bool propInteractGlance = propInteractRequested && controls_.propInteractGazeLock &&
+            propInteractGazeActive_ && bHead_ >= 0 && static_cast<size_t>(bHead_) < n;
         const bool worldReachGlance = controls_.enabled && controls_.handIkEnabled &&
             controls_.worldReachEnabled && controls_.worldReachGazeGlance &&
             controls_.worldReachWeight > 0.10f && bHead_ >= 0 && static_cast<size_t>(bHead_) < n;
-        if ((headGazeActive || worldReachGlance) && static_cast<size_t>(bHead_) < n) {
-            const float3 gazeTargetWorld = worldReachGlance ? controls_.worldReachTargetPos : gazeCameraWorldPos_;
+        if ((headGazeActive || worldReachGlance || propInteractGlance) && static_cast<size_t>(bHead_) < n) {
+            const float3 gazeTargetWorld = propInteractGlance
+                ? propInteractGazeTargetW_
+                : (worldReachGlance ? controls_.worldReachTargetPos : gazeCameraWorldPos_);
             const float3 targetChar = transformPoint3x4(headNodeWorldMatrixInv_, gazeTargetWorld);
             const float3 headOrigin = (hasEyeRig() && static_cast<size_t>(bEyeL_) < n && static_cast<size_t>(bEyeR_) < n)
                 ? ((matrixTranslation(currentWorldMats_[bEyeL_]) + matrixTranslation(currentWorldMats_[bEyeR_])) * 0.5f)
@@ -11045,7 +11885,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             float blendW,
             float3 extraPoleBiasRig,
             float3& outLivePalmRig,
-            float4x4& outLiveHandMatRig) -> bool
+            float4x4& outLiveHandMatRig,
+            float gripCurlScale = 1.0f) -> bool
         {
             const float w = std::clamp(blendW, 0.0f, 1.0f);
             if (!armRigReady || w <= 1e-4f) {
@@ -11214,7 +12055,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             }
 
             // 6. 15-Bone Articulated Finger Grip Pose
-            applyHandGripPose(s, gripPose, w);
+            applyHandGripPose(s, gripPose, w * std::clamp(gripCurlScale, 0.0f, 1.0f));
 
             // 7. Record live post-IK palm hollow position & residual contact error (exact scale-compensated!)
             outLiveHandMatRig = currentWorldMats_[hIdx];
@@ -11248,9 +12089,298 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
         if (handIkMasterOn) {
             // ----------------------------------------------------------------
+            // Priority 0: M5.5B World Prop Pickup / Carry / Hand-to-Hand Transfer / Placement
+            // ----------------------------------------------------------------
+            const bool runM55BPropIk = propInteractRequested && !propPedestals_.empty();
+            if (runM55BPropIk) {
+                auto pedestalLanternMat = [&](int32_t pedIdx) -> float4x4 {
+                    const int32_t clamped = std::clamp(pedIdx, 0, static_cast<int32_t>(propPedestals_.size() - 1u));
+                    const auto& ped = propPedestals_[static_cast<size_t>(clamped)];
+                    // Rotate 90 deg around world Y so horizontal bail bar (Lantern local +X) aligns with World Z,
+                    // perpendicular to Annie's +X pedestal approach -> natural zero-twist grasp!
+                    return float4x4(
+                        0.0f, 0.0f,  1.0f, ped.basePos.x,
+                        0.0f, 1.0f,  0.0f, ped.topSurfaceY + 0.288f,
+                       -1.0f, 0.0f,  0.0f, ped.basePos.z,
+                        0.0f, 0.0f,  0.0f, 1.0f);
+                };
+                auto evalLanternCarryPosRig = [&](size_t s) -> float3 {
+                    const float sideSign = (s == 0u) ? 1.0f : -1.0f;
+                    const float3 shldRig = matrixTranslation(currentWorldMats_[uArmIds[s]]);
+                    const float walkBob = std::sin(t * 4.4f) * (anyClipDrivenMode ? 0.010f : 0.004f);
+                    return shldRig +
+                        headingLeftRig * (0.068f * sideSign) +
+                        headingFwdRig  * 0.295f +
+                        float3(0.0f, -0.250f + walkBob, 0.0f);
+                };
+                auto evalLanternHandRotRig = [&](size_t s) -> float4x4 {
+                    const float sideSign = (s == 0u) ? 1.0f : -1.0f;
+                    const float3 desPalmN = normalize(float3(0.0f, -0.90f, 0.0f) - headingLeftRig * (0.34f * sideSign) - headingFwdRig * 0.24f);
+                    const float3 desFingerD = normalize(headingFwdRig * 0.92f - headingLeftRig * (0.28f * sideSign) - float3(0.0f, 0.25f, 0.0f));
+                    return buildHandRotationFromPalmAndFinger(s, desPalmN, desFingerD);
+                };
+                auto solveHeldLanternTransform = [&](size_t s, const float3& livePalmRig, const float4x4& liveHandMat, float pendulumScale) {
+                    const float3 gripWorldPos = transformPoint3x4(headNodeWorldMatrix_, livePalmRig);
+                    if (!propPendulumInitialized_ || dtSeconds <= 1e-5f) {
+                        propPrevGripWorldPos_ = gripWorldPos;
+                        propPrevGripWorldVel_ = float3(0.0f);
+                        propPendulumAnglesRad_ = float2(0.0f, 0.0f);
+                        propPendulumVelRad_ = float2(0.0f, 0.0f);
+                        propPendulumInitialized_ = true;
+                    }
+                    if (controls_.propPendulumEnabled && dtSeconds > 1e-5f) {
+                        const float dtClamped = std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 20.0f);
+                        const float3 curVel = (gripWorldPos - propPrevGripWorldPos_) * (1.0f / dtClamped);
+                        float3 accel = (curVel - propPrevGripWorldVel_) * (1.0f / dtClamped);
+                        const float accelMag = length(accel);
+                        if (accelMag > 16.0f) { accel = accel * (16.0f / accelMag); }
+                        propPrevGripWorldPos_ = gripWorldPos;
+                        propPrevGripWorldVel_ = curVel;
+
+                        constexpr float kG = 9.81f;
+                        constexpr float kLeff = 0.22f;
+                        constexpr float kOmega0Sq = kG / kLeff;
+                        const float omega0 = std::sqrt(kOmega0Sq);
+                        const float damp = 2.0f * (0.36f + (1.0f - pendulumScale) * 0.65f) * omega0;
+                        const float amp = std::clamp(controls_.propPendulumAmplitude, 0.0f, 2.0f) * pendulumScale;
+                        const float ambientSwayX = std::sin(t * 2.15f) * 0.40f * amp;
+                        const float ambientSwayZ = std::cos(t * 1.65f + 0.7f) * 0.30f * amp;
+                        const float subDt = dtClamped * 0.25f;
+                        const float maxAng = 26.0f * kDegToRad;
+                        for (int sub = 0; sub < 4; ++sub) {
+                            const float alphaPitch = -kOmega0Sq * std::sin(propPendulumAnglesRad_.x)
+                                - damp * propPendulumVelRad_.x + (accel.z * amp + ambientSwayZ) / kLeff;
+                            const float alphaRoll  = -kOmega0Sq * std::sin(propPendulumAnglesRad_.y)
+                                - damp * propPendulumVelRad_.y - (accel.x * amp + ambientSwayX) / kLeff;
+                            propPendulumVelRad_.x += alphaPitch * subDt;
+                            propPendulumVelRad_.y += alphaRoll * subDt;
+                            propPendulumAnglesRad_.x = std::clamp(propPendulumAnglesRad_.x + propPendulumVelRad_.x * subDt, -maxAng, maxAng);
+                            propPendulumAnglesRad_.y = std::clamp(propPendulumAnglesRad_.y + propPendulumVelRad_.y * subDt, -maxAng, maxAng);
+                        }
+                        if (pendulumScale < 0.99f) {
+                            propPendulumAnglesRad_ = propPendulumAnglesRad_ * pendulumScale;
+                        }
+                    } else {
+                        propPendulumAnglesRad_ = float2(0.0f, 0.0f);
+                        propPendulumVelRad_ = float2(0.0f, 0.0f);
+                    }
+
+                    const float4x4 rPend =
+                        makeRotationAxisAngle(float3(1.0f, 0.0f, 0.0f), propPendulumAnglesRad_.x) *
+                        makeRotationAxisAngle(float3(0.0f, 0.0f, 1.0f), propPendulumAnglesRad_.y);
+                    const float3 lanternUpW = normalize(transformVector3x3(rPend, float3(0.0f, 1.0f, 0.0f)));
+                    const float3 liveIndexRig = transformVector3x3(orthonormalize3x3(liveHandMat), ozzHandIndexDirLocal_[s]);
+                    const float3 liveIndexW = transformVector3x3(orthonormalize3x3(headNodeWorldMatrix_), liveIndexRig);
+                    float3 lanternXW = liveIndexW - lanternUpW * dot(liveIndexW, lanternUpW);
+                    lanternXW = (length(lanternXW) > 1e-4f) ? normalize(lanternXW) : float3(0.0f, 0.0f, -1.0f);
+                    const float3 lanternZW = normalize(cross(lanternXW, lanternUpW));
+                    lanternXW = normalize(cross(lanternUpW, lanternZW));
+                    lanternWorldMat = float4x4(
+                        lanternXW.x, lanternUpW.x, lanternZW.x, gripWorldPos.x,
+                        lanternXW.y, lanternUpW.y, lanternZW.y, gripWorldPos.y,
+                        lanternXW.z, lanternUpW.z, lanternZW.z, gripWorldPos.z,
+                        0.0f,        0.0f,         0.0f,        1.0f);
+                    propLastPendulumSwingDeg_ = std::hypot(propPendulumAnglesRad_.x, propPendulumAnglesRad_.y) * kRadToDeg;
+                };
+
+                showLanternProp = true;
+                propLastAttachedActive_ = (propRestingPedestal_ < 0);
+                const float tempo = std::clamp(controls_.propInteractSpeedScale, 0.5f, 2.0f);
+                (void)tempo;
+
+                const auto& srcPed = propPedestals_[static_cast<size_t>(std::clamp(propSourcePedestal_, 0, static_cast<int32_t>(propPedestals_.size() - 1u)))];
+                const auto& dstPed = propPedestals_[static_cast<size_t>(std::clamp(propDestPedestal_, 0, static_cast<int32_t>(propPedestals_.size() - 1u)))];
+                const float3 srcGripRig = transformPoint3x4(headNodeWorldMatrixInv_, float3(srcPed.basePos.x, srcPed.topSurfaceY + 0.288f, srcPed.basePos.z));
+                const float3 dstGripRig = transformPoint3x4(headNodeWorldMatrixInv_, float3(dstPed.basePos.x, dstPed.topSurfaceY + 0.288f, dstPed.basePos.z));
+
+                if (propRestingPedestal_ >= 0) {
+                    // World-Anchored Lantern on resting pedestal (live Lumen GI glows continuously!)
+                    lanternWorldMat = pedestalLanternMat(propRestingPedestal_);
+                    const auto& restPed = propPedestals_[static_cast<size_t>(std::clamp(propRestingPedestal_, 0, static_cast<int32_t>(propPedestals_.size() - 1u)))];
+                    propLastPlaceErrMm_ = std::abs((matrixTranslation(lanternWorldMat).y - 0.288f) - restPed.topSurfaceY) * 1000.0f;
+
+                    const size_t s = (propCarrySide_ == 0) ? 0u : 1u;
+                    const float sideSign = (s == 0u) ? 1.0f : -1.0f;
+                    if (propInteractPhase_ == CharacterPropInteractPhase::ReachToSource) {
+                        const float u = std::clamp(propInteractPhaseTimeSec_ / 0.52f, 0.0f, 1.0f);
+                        const float w = animQuinticSmoothstep(u);
+                        armClaimed[s] = true;
+                        armSmoothedWeight_[s] = w;
+                        float3 liveP(0.0f); float4x4 liveM = float4x4::Identity();
+                        if (solveArmAndHandIk(s, srcGripRig, evalLanternHandRotRig(s), CharacterHandGripPose::CylinderGrip, w,
+                                headingLeftRig * (0.28f * sideSign) - float3(0.0f, 0.35f, 0.0f), liveP, liveM, 0.14f)) {
+                            handIkLastActive_ = true;
+                        }
+                    } else if (propInteractPhase_ == CharacterPropInteractPhase::GraspClose) {
+                        const float u = std::clamp(propInteractPhaseTimeSec_ / 0.22f, 0.0f, 1.0f);
+                        const float curl = 0.14f + 0.86f * animQuinticSmoothstep(u);
+                        propInteractGripCurl_ = curl;
+                        armClaimed[s] = true;
+                        armSmoothedWeight_[s] = 1.0f;
+                        float3 liveP(0.0f); float4x4 liveM = float4x4::Identity();
+                        if (solveArmAndHandIk(s, srcGripRig, evalLanternHandRotRig(s), CharacterHandGripPose::CylinderGrip, 1.0f,
+                                headingLeftRig * (0.28f * sideSign) - float3(0.0f, 0.35f, 0.0f), liveP, liveM, curl)) {
+                            handIkLastActive_ = true;
+                        }
+                    } else if (propInteractPhase_ == CharacterPropInteractPhase::ReleaseAtDest) {
+                        const float u = std::clamp(propInteractPhaseTimeSec_ / 0.26f, 0.0f, 1.0f);
+                        const float curl = 1.0f - 0.90f * animQuinticSmoothstep(u);
+                        propInteractGripCurl_ = curl;
+                        armClaimed[s] = true;
+                        armSmoothedWeight_[s] = 1.0f;
+                        const float3 liftOff = float3(0.0f, 0.032f * animQuinticSmoothstep(std::max(0.0f, (u - 0.45f) / 0.55f)), 0.0f);
+                        float3 liveP(0.0f); float4x4 liveM = float4x4::Identity();
+                        if (solveArmAndHandIk(s, dstGripRig + liftOff, evalLanternHandRotRig(s), CharacterHandGripPose::CylinderGrip, 1.0f,
+                                headingLeftRig * (0.28f * sideSign) - float3(0.0f, 0.35f, 0.0f), liveP, liveM, curl)) {
+                            handIkLastActive_ = true;
+                        }
+                    } else if (propInteractPhase_ == CharacterPropInteractPhase::RetractComplete) {
+                        const float u = std::clamp(propInteractPhaseTimeSec_ / 0.44f, 0.0f, 1.0f);
+                        const float w = 1.0f - animQuinticSmoothstep(u);
+                        armClaimed[s] = true;
+                        armSmoothedWeight_[s] = w;
+                        if (w > 1e-3f) {
+                            float3 liveP(0.0f); float4x4 liveM = float4x4::Identity();
+                            if (solveArmAndHandIk(s, dstGripRig + float3(0.0f, 0.06f, 0.0f), evalLanternHandRotRig(s),
+                                    CharacterHandGripPose::CylinderGrip, w,
+                                    headingLeftRig * (0.28f * sideSign) - float3(0.0f, 0.35f, 0.0f), liveP, liveM, 0.08f)) {
+                                handIkLastActive_ = true;
+                            }
+                        }
+                    }
+                } else {
+                    // Hand-Held Lantern (LiftFromSource / CarryTransport / HandTransfer / ApproachDest / AlignToDest / ReachToDest)
+                    const size_t s = (propCarrySide_ == 0) ? 0u : 1u;
+                    const float sideSign = (s == 0u) ? 1.0f : -1.0f;
+                    const float3 carryRig = evalLanternCarryPosRig(s);
+
+                    if (propInteractPhase_ == CharacterPropInteractPhase::LiftFromSource) {
+                        const float u = std::clamp(propInteractPhaseTimeSec_ / 0.46f, 0.0f, 1.0f);
+                        const float k = animQuinticSmoothstep(u);
+                        const float sArch = std::sin(kPi * k);
+                        const float clearArch = 0.14f * sArch * sArch;
+                        const float3 tgtRig = srcGripRig * (1.0f - k) + carryRig * k + float3(0.0f, clearArch, 0.0f);
+                        armClaimed[s] = true;
+                        armSmoothedWeight_[s] = 1.0f;
+                        float3 liveP(0.0f); float4x4 liveM = float4x4::Identity();
+                        if (solveArmAndHandIk(s, tgtRig, evalLanternHandRotRig(s), CharacterHandGripPose::CylinderGrip, 1.0f,
+                                headingLeftRig * (0.25f * sideSign) - float3(0.0f, 0.35f, 0.0f), liveP, liveM, 1.0f)) {
+                            handIkLastActive_ = true;
+                            solveHeldLanternTransform(s, liveP, liveM, smoothstep01(0.15f, 0.85f, u));
+                        }
+                    } else if (propInteractPhase_ == CharacterPropInteractPhase::HandTransfer) {
+                        const size_t fromS = (propTransferFromSide_ == 0) ? 0u : 1u;
+                        const size_t toS   = 1u - fromS;
+                        const float fromSign = (fromS == 0u) ? 1.0f : -1.0f;
+                        const float toSign   = -fromSign;
+                        const float u = std::clamp(propInteractPhaseTimeSec_ / 0.86f, 0.0f, 1.0f);
+
+                        // Mid-chest exchange anchor right in front of sternum
+                        const float3 chestRig = spine1PosRig + headingFwdRig * 0.275f + float3(0.0f, -0.040f, 0.0f);
+                        const float3 fromCarry = evalLanternCarryPosRig(fromS);
+                        const float3 toCarry   = evalLanternCarryPosRig(toS);
+
+                        float fromW = 1.0f, toW = 1.0f;
+                        float fromCurl = 1.0f, toCurl = 1.0f;
+                        float3 fromTgt = chestRig, toTgt = chestRig;
+                        const float3 sideSep = headingLeftRig * (0.016f * toSign);
+
+                        if (u < 0.38f) {
+                            const float k = animQuinticSmoothstep(u / 0.38f);
+                            fromTgt = fromCarry * (1.0f - k) + chestRig * k;
+                            toTgt   = chestRig + sideSep + float3(0.0f, -0.03f * (1.0f - k), 0.0f);
+                            fromW = 1.0f; toW = k;
+                            fromCurl = 1.0f; toCurl = 0.14f;
+                        } else if (u < 0.62f) {
+                            fromTgt = chestRig;
+                            toTgt   = chestRig;
+                            fromW = 1.0f; toW = 1.0f;
+                            if (u < 0.50f) {
+                                const float kc = animQuinticSmoothstep((u - 0.38f) / 0.12f);
+                                fromCurl = 1.0f;
+                                toCurl   = 0.14f + 0.86f * kc;
+                            } else {
+                                const float ko = animQuinticSmoothstep((u - 0.50f) / 0.12f);
+                                fromCurl = 1.0f - 0.88f * ko;
+                                toCurl   = 1.0f;
+                            }
+                        } else {
+                            const float k = animQuinticSmoothstep((u - 0.62f) / 0.38f);
+                            toTgt   = chestRig * (1.0f - k) + toCarry * k;
+                            fromTgt = chestRig - sideSep * 2.0f;
+                            toW = 1.0f; fromW = 1.0f - k;
+                            toCurl = 1.0f; fromCurl = 0.10f;
+                        }
+
+                        armClaimed[fromS] = true;
+                        armClaimed[toS] = true;
+                        armSmoothedWeight_[fromS] = fromW;
+                        armSmoothedWeight_[toS] = toW;
+                        float3 liveFromP(0.0f), liveToP(0.0f);
+                        float4x4 liveFromM = float4x4::Identity(), liveToM = float4x4::Identity();
+                        const bool okFrom = (fromW > 1e-3f) && solveArmAndHandIk(
+                            fromS, fromTgt, evalLanternHandRotRig(fromS), CharacterHandGripPose::CylinderGrip, fromW,
+                            headingLeftRig * (0.25f * fromSign) - float3(0.0f, 0.35f, 0.0f), liveFromP, liveFromM, fromCurl);
+                        const bool okTo = (toW > 1e-3f) && solveArmAndHandIk(
+                            toS, toTgt, evalLanternHandRotRig(toS), CharacterHandGripPose::CylinderGrip, toW,
+                            headingLeftRig * (0.25f * toSign) - float3(0.0f, 0.35f, 0.0f), liveToP, liveToM, toCurl);
+                        if (okFrom || okTo) {
+                            handIkLastActive_ = true;
+                            const bool ownerIsTo = (propCarrySide_ == static_cast<int32_t>(toS)) && okTo;
+                            if (propHandoffCheckPending_ && okFrom && okTo) {
+                                // Measure exact palm-to-palm handoff continuity (invariant to mid-stride walking motion!)
+                                propLastHandoffJumpMm_ = length(liveToP - liveFromP) * 1000.0f;
+                                propHandoffCheckPending_ = false;
+                            }
+                            solveHeldLanternTransform(
+                                ownerIsTo ? toS : fromS,
+                                ownerIsTo ? liveToP : liveFromP,
+                                ownerIsTo ? liveToM : liveFromM,
+                                0.55f);
+                        }
+                    } else if (propInteractPhase_ == CharacterPropInteractPhase::ReachToDest) {
+                        const float u = std::clamp(propInteractPhaseTimeSec_ / 0.58f, 0.0f, 1.0f);
+                        const float k = animQuinticSmoothstep(u);
+                        const float sArch = std::sin(kPi * k);
+                        const float clearArch = 0.12f * sArch * sArch;
+                        const float3 tgtRig = carryRig * (1.0f - k) + dstGripRig * k + float3(0.0f, clearArch, 0.0f);
+                        armClaimed[s] = true;
+                        armSmoothedWeight_[s] = 1.0f;
+                        float3 liveP(0.0f); float4x4 liveM = float4x4::Identity();
+                        if (solveArmAndHandIk(s, tgtRig, evalLanternHandRotRig(s), CharacterHandGripPose::CylinderGrip, 1.0f,
+                                headingLeftRig * (0.25f * sideSign) - float3(0.0f, 0.35f, 0.0f), liveP, liveM, 1.0f)) {
+                            handIkLastActive_ = true;
+                            // Smoothly damp pendulum to dead-vertical 0 deg before landing on marble pedestal!
+                            const float pendScale = 1.0f - smoothstep01(0.35f, 0.92f, u);
+                            solveHeldLanternTransform(s, liveP, liveM, pendScale);
+                        }
+                    } else {
+                        // CarryTransport / ApproachDest / AlignToDest: ergonomic side carry, opposite arm free for brass handrail!
+                        armClaimed[s] = true;
+                        const float w = updateArmWeight(s, 1.0f);
+                        float3 liveP(0.0f); float4x4 liveM = float4x4::Identity();
+                        if (solveArmAndHandIk(s, carryRig, evalLanternHandRotRig(s), CharacterHandGripPose::CylinderGrip, w,
+                                headingLeftRig * (0.25f * sideSign) - float3(0.0f, 0.35f, 0.0f), liveP, liveM, 1.0f)) {
+                            handIkLastActive_ = true;
+                            solveHeldLanternTransform(s, liveP, liveM, 1.0f);
+                        }
+                    }
+                }
+
+                // Measure exact zero-snap handoff position continuity across World <-> Hand and Hand <-> Hand switches!
+                const float3 curPropW = matrixTranslation(lanternWorldMat);
+                if (propHandoffCheckPending_ && propLastWorldPosValid_) {
+                    propLastHandoffJumpMm_ = length(curPropW - propHandoffRefPos_) * 1000.0f;
+                    propHandoffCheckPending_ = false;
+                }
+                propLastWorldPos_ = curPropW;
+                propLastWorldPosValid_ = true;
+            }
+
+            // ----------------------------------------------------------------
             // Priority 1: Handheld Interactive Props (Lantern w/ 2-DOF Pendulum OR Ceremonial Staff)
             // ----------------------------------------------------------------
-            const auto propPreset = controls_.handheldPropPreset;
+            const auto propPreset = runM55BPropIk ? CharacterHandheldPropPreset::None : controls_.handheldPropPreset;
             if (propPreset == CharacterHandheldPropPreset::BrassLanternRight ||
                 propPreset == CharacterHandheldPropPreset::BrassLanternLeft) {
                 const size_t s = (propPreset == CharacterHandheldPropPreset::BrassLanternLeft) ? 0u : 1u;
@@ -11468,7 +12598,10 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             // Automatically picks Right Hand (outbound +Z ramp) or Left Hand (return -Z ramp & 5-step stairs),
             // slides smoothly ahead along rail tangent, and coexists seamlessly with opposite-hand Lantern!
             // ----------------------------------------------------------------
-            if (controls_.handrailContactEnabled && controls_.handrailContactWeight > 1e-3f &&
+            const bool suppressHandrailForTransferDemo =
+                runM55BPropIk && controls_.propInteractMode == CharacterPropInteractMode::TransferDemo;
+            if (!suppressHandrailForTransferDemo &&
+                controls_.handrailContactEnabled && controls_.handrailContactWeight > 1e-3f &&
                 hasSceneHandrail_ && !handrailSegments_.empty()) {
                 // Check live handrail visibility in scene (respects Editor slot toggle!)
                 bool handrailVisible = true;
