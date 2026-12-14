@@ -330,11 +330,19 @@ QueueAccessBits RenderGraphExecutor::Impl::resourceQueueAccessBits(const RenderG
     if (resource.type == RenderGraphResourceType::Buffer && resource.buffer != nullptr) {
         return resource.buffer->desc().queueAccess;
     }
+    if (resource.type == RenderGraphResourceType::AccelerationStructure) {
+        // Acceleration structures allocate concurrent Graphics | Compute backing
+        // storage (VulkanRHIRayTracing.cpp) and do not participate in exclusive QFOT.
+        return QueueAccessBits::Graphics | QueueAccessBits::Compute;
+    }
     return QueueAccessBits::None;
 }
 
 bool RenderGraphExecutor::Impl::isExclusiveQueueOwnership(const RenderGraphResource& resource)
 {
+    if (resource.type == RenderGraphResourceType::AccelerationStructure) {
+        return false;
+    }
     const QueueAccessBits access = resourceQueueAccessBits(resource);
     const uint32_t bits =
         (hasFlag(access, QueueAccessBits::Graphics) ? 1u : 0u) +

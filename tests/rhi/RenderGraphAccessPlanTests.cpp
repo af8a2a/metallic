@@ -2451,6 +2451,52 @@ public:
                 .queueFamily = 1, .queueType = QueueType::Compute},
         };
         ACCESS_CHECK(render::hasError(buildGraphAccessPlan(unpairedExternal, unpairedConsumer), render::Error::InvalidArgument));
+
+        // 7. Acceleration structures use concurrent Graphics|Compute backing and do not
+        //    support exclusive QFOT: reject exclusiveQueueOwnership=true, and plan cross-family
+        //    Compute -> Graphics publication with dependency ordering and zero QFOT barriers.
+        GraphAccessUse asBuildUse = render::detail::declaredGraphAccess(
+            0, render::RenderGraphResourceAccess::AccelerationStructureBuildWrite, render::RenderGraphPassKind::Compute);
+        asBuildUse.overwrites = true;
+        const GraphAccessUse asReadUse = render::detail::declaredGraphAccess(
+            0, render::RenderGraphResourceAccess::AccelerationStructureShaderRead, render::RenderGraphPassKind::Raster);
+        const std::array asPasses{
+            GraphAccessPass{
+                .queue = 1,
+                .uses = {asBuildUse},
+                .queueFamily = 1,
+                .queueType = QueueType::Compute,
+            },
+            GraphAccessPass{
+                .queue = 0,
+                .uses = {asReadUse},
+                .queueFamily = 0,
+                .queueType = QueueType::Graphics,
+            },
+        };
+        const std::array invalidExclAs{GraphAccessResource{
+            .type = render::RenderGraphResourceType::AccelerationStructure,
+            .exclusiveQueueOwnership = true,
+        }};
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(invalidExclAs, asPasses), render::Error::InvalidArgument));
+
+        const std::array sharedAs{GraphAccessResource{
+            .type = render::RenderGraphResourceType::AccelerationStructure,
+            .exclusiveQueueOwnership = false,
+        }};
+        auto asPlan = buildGraphAccessPlan(sharedAs, asPasses);
+        ACCESS_CHECK(asPlan.has_value());
+        ACCESS_CHECK(asPlan->passes.size() == 2);
+        ACCESS_CHECK(asPlan->passes[0].postBarriers.empty());
+        ACCESS_CHECK(asPlan->passes[1].predecessors == std::vector<size_t>{0});
+        for (const auto& passPlan : asPlan->passes) {
+            for (const auto& barrier : passPlan.barriers) {
+                ACCESS_CHECK(barrier.queueOwnership == GraphAccessQueueOwnershipOp::None);
+            }
+            for (const auto& barrier : passPlan.postBarriers) {
+                ACCESS_CHECK(barrier.queueOwnership == GraphAccessQueueOwnershipOp::None);
+            }
+        }
         return RHITestResult::pass();
     }
 };

@@ -1500,6 +1500,11 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     .state = ResourceState::Undefined,
                 };
             } else if (field.resourceType == RenderGraphResourceType::AccelerationStructure) {
+                if (field.exclusiveQueueOwnership) {
+                    log = validationPrefix("acceleration structure output '" + fullName +
+                        "' does not support exclusiveQueueOwnership");
+                    return makeError(Error::InvalidArgument);
+                }
                 slot.resource = RenderGraphResource{
                     .type = RenderGraphResourceType::AccelerationStructure,
                     .logicalResourceId = (uint64_t{1} << 63) | nextAccelerationStructureResourceId.fetch_add(1),

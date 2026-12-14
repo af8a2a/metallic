@@ -1036,7 +1036,9 @@ Result<GraphAccessPlan> buildGraphAccessPlan(
             if (!resolved) { return makeError(resolved.error()); }
             view.textureView = *resolved;
         } else if (resource.type == RenderGraphResourceType::AccelerationStructure) {
-            if (resource.bufferRange != BufferRange{} || !resource.textureRange.isWholeResource()) {
+            if (resource.bufferRange != BufferRange{} ||
+                !resource.textureRange.isWholeResource() ||
+                resource.exclusiveQueueOwnership) {
                 return makeError(Error::InvalidArgument);
             }
         } else {
