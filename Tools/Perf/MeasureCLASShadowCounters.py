@@ -652,6 +652,39 @@ def inspect_cmake_build_type(exe: Path) -> dict[str, Any]:
     }
 
 
+def verify_gtest_material_baseline_pass(app_dir: Path, arm: str) -> str:
+    tests_xml = app_dir / "Tests.xml"
+    if tests_xml.is_file():
+        xml_root = ET.parse(tests_xml).getroot()
+        require(
+            len(list(xml_root.iter("testcase"))) == 1
+            and not list(xml_root.iter("failure"))
+            and not list(xml_root.iter("skipped")),
+            f"Arm {arm}: failed or skipped MaterialBaseline GTest execution",
+        )
+        return "Tests.xml"
+
+    # Under Nsight GPU Trace `--auto-export`, ngfx terminates the target right
+    # after GTest teardown completes, before GoogleTest flushes Tests.xml.
+    # Fall back strictly to the test harness's own parent-result.json receipt
+    # (paired with MaterialBaseline.json status == "passed" verified next).
+    parent_results = sorted(app_dir.glob("reports/*/cases/0/parent-result.json"))
+    require(
+        len(parent_results) == 1,
+        f"Arm {arm}: missing Tests.xml and expected exactly 1 reports/*/cases/0/parent-result.json under {app_dir}, found {len(parent_results)}",
+    )
+    parent = read(parent_results[0])
+    require(
+        parent.get("id") == "RHIRendering.material_phase0_baseline"
+        and parent.get("status") == "Pass"
+        and parent.get("executed") is True
+        and parent.get("failed") is False
+        and parent.get("skipped") is not True,
+        f"Arm {arm}: failed or unexpected parent-result.json receipt: {parent}",
+    )
+    return parent_results[0].relative_to(app_dir).as_posix()
+
+
 def analyze_material_baseline(
     app_dir: Path,
     config: dict[str, Any],
@@ -661,13 +694,7 @@ def analyze_material_baseline(
     import numpy as np
 
     spec = ARM_CATALOG[arm]
-    xml_root = ET.parse(app_dir / "Tests.xml").getroot()
-    require(
-        len(list(xml_root.iter("testcase"))) == 1
-        and not list(xml_root.iter("failure"))
-        and not list(xml_root.iter("skipped")),
-        f"Arm {arm}: failed or skipped MaterialBaseline GTest execution",
-    )
+    gtest_receipt_source = verify_gtest_material_baseline_pass(app_dir, arm)
 
     report = read(app_dir / "MaterialBaseline.json")
     require(report.get("status") == "passed", f"Arm {arm}: MaterialBaseline.json status is {report.get('status')!r}")
@@ -799,6 +826,7 @@ def analyze_material_baseline(
         outputs[cap["output"]] = {"sha256": digest(cap_path), "bytes": cap["bytes"], "format": cap["format"]}
 
     return {
+        "gtestReceiptSource": gtest_receipt_source,
         "sdkTrace": sdk_trace,
         "identity": backend_identity,
         "sourceIdentity": source_identity,

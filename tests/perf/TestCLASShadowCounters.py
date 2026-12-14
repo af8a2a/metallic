@@ -641,6 +641,51 @@ class CLASShadowCountersTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Exact HDR/depth/shadow output mismatch"):
             runner.summarize_runs([row_a, row_b], ["triangles", "templates"])
 
+    def test_auto_export_parent_result_receipt_accepted_when_tests_xml_unflushed(self) -> None:
+        fixture_dir = self._prepare_fixture("triangles,templates", width=4, height=4)
+        _, configs, graphs = runner.validate_fixtures(fixture_dir)
+        staged_exe = self.root / "App.exe"
+        staged_exe.write_bytes(b"MZ-APP")
+
+        run_dir = self.root / "auto-export-run"
+        _write_synthetic_capture_manifest(run_dir / "nsight", staged_exe)
+        _write_synthetic_export(run_dir / "nsight/capture/export")
+        _write_synthetic_material_baseline(run_dir / "app", "triangles", configs["triangles"], graphs["triangles"])
+        (run_dir / "app" / "Tests.xml").unlink()
+
+        # Without either Tests.xml or parent-result.json, inspection must fail explicitly.
+        with self.assertRaisesRegex(ValueError, "missing Tests.xml"):
+            runner.inspect_arm_run(run_dir, "triangles", configs["triangles"], graphs["triangles"], expected_clocks="unaltered")
+
+        parent_path = run_dir / "app" / "reports" / "20261214-230000" / "cases" / "0" / "parent-result.json"
+        parent_path.parent.mkdir(parents=True, exist_ok=True)
+        runner.save(
+            parent_path,
+            {
+                "id": "RHIRendering.material_phase0_baseline",
+                "status": "Pass",
+                "executed": True,
+                "failed": False,
+                "skipped": False,
+            },
+        )
+        row = runner.inspect_arm_run(run_dir, "triangles", configs["triangles"], graphs["triangles"], expected_clocks="unaltered")
+        self.assertEqual(row["baseline"]["gtestReceiptSource"], "reports/20261214-230000/cases/0/parent-result.json")
+
+        # Failed or skipped parent-result.json must still be rejected.
+        for bad_patch in ({"status": "Fail"}, {"failed": True}, {"executed": False}, {"skipped": True}, {"id": "Other.test"}):
+            bad_doc = {
+                "id": "RHIRendering.material_phase0_baseline",
+                "status": "Pass",
+                "executed": True,
+                "failed": False,
+                "skipped": False,
+                **bad_patch,
+            }
+            runner.save(parent_path, bad_doc)
+            with self.subTest(bad_patch=bad_patch), self.assertRaisesRegex(ValueError, "parent-result.json"):
+                runner.inspect_arm_run(run_dir, "triangles", configs["triangles"], graphs["triangles"], expected_clocks="unaltered")
+
     @unittest.skipUnless(os.name == "nt", "Windows Mandatory Integrity Control staging test requires Windows")
     def test_real_win32_low_label_binary_is_staged_to_medium_without_inheriting_low(self) -> None:
         build_dir = self.root / "win32-low-build"
