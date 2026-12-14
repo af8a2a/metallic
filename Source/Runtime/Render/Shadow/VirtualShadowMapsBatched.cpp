@@ -1152,6 +1152,7 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             }
         }
     }
+    buildGpu.next("VSM build finalize publish");
     for (const auto& state : states) {
         for (size_t index : {3u, 1u, 9u, 4u, 7u}) {
             barriers.push_back({.buffer = state->resources->buffers[index].get(), .before = computeWrite,

@@ -325,15 +325,16 @@ bool vsmClusterNeedsLevel(float3 minimum, float3 maximum, ShadowProjection proje
 }
 
 uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
-    StructuredBuffer<ShadowProjection> projections, StructuredBuffer<uint4> pages)
+    StructuredBuffer<ShadowProjection> projections, StructuredBuffer<uint4> pages,
+    bool singleWaveGroup = false)
 {
     uint clusterLevel = vsmFineViewForLane(push, lane);
 #if !VSM_WORKLOAD_DIAGNOSTICS
-    // Single-barrier Warp-0 fast path: load bounds in lane 0, broadcast across
-    // Warp 0 via WaveReadLaneFirst, evaluate levels in parallel, and reduce with
-    // WaveActiveBitOr (1 barrier total, zero LDS bounds traffic, zero atomics).
+    // Single-barrier Warp-0 fast path (zero barriers and zero LDS when a
+    // 32-thread compact group fits inside one hardware wave).
     uint laneCount = WaveGetLaneCount();
     if (laneCount >= 8u && push.clipmapCount <= laneCount) {
+        uint waveMask = 0u;
         if (lane < laneCount) {
             float3 minimum = float3(0.0), maximum = float3(0.0);
             bool valid = false;
@@ -341,7 +342,6 @@ uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
                 valid = vsmLoadClusterBounds(push.geometry, firstTriangle, minimum, maximum);
             }
             valid = WaveReadLaneFirst(valid);
-            uint waveMask = 0u;
             if (valid) {
                 minimum = WaveReadLaneFirst(minimum);
                 maximum = WaveReadLaneFirst(maximum);
@@ -390,7 +390,12 @@ uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
                 }
                 waveMask = WaveActiveBitOr(levelHit ? (1u << clusterLevel) : 0u);
             }
-            if (lane == 0u) { g_vsmClusterLevelMask = waveMask; }
+            if (!singleWaveGroup || laneCount < 32u) {
+                if (lane == 0u) { g_vsmClusterLevelMask = waveMask; }
+            }
+        }
+        if (singleWaveGroup && laneCount >= 32u) {
+            return waveMask;
         }
         GroupMemoryBarrierWithGroupSync();
         return g_vsmClusterLevelMask;
@@ -527,8 +532,13 @@ void vsmEmitInstanceRange(uint first, uint end, uint lane, ShadowPush push)
 #endif
 }
 #endif
+#if VSM_INSTANCE_BUILD
 [shader("compute")]
 [numthreads(64, 1, 1)]
+#else
+[shader("compute")]
+[numthreads(32, 1, 1)]
+#endif
 void vsmCompactMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
 #if VSM_BATCHED_BUILD_RASTER
     uniform ShadowPush batchPush)
@@ -590,8 +600,8 @@ void vsmCompactMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     }
     vsmEmitInstanceRange(first, end, lane, push);
 #else
-    // The source ranges are aligned to 64 triangles. Rounded tail lanes still
-    // participate in the identical group-cooperative cluster predicate.
+    // 32-thread compact: each group screens one 64-triangle cluster across
+    // all clipmap levels (clipmapCount <= 12 <= 32) without an idle second warp.
     uint firstTriangle = push.workBase + group.x * 64u;
     if (firstTriangle >= push.triangleCount || push.enabled == 0u) { return; }
     StructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.statistics));
@@ -603,7 +613,7 @@ void vsmCompactMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
         if (cluster >= vsmCacheMetadata(push, kVSMCacheMergeClusterCount)) { return; }
         firstTriangle = vsmMergeCluster(push, cluster).x;
     }
-    uint levelMask = vsmCullCluster(firstTriangle, lane, push, projections, pages);
+    uint levelMask = vsmCullCluster(firstTriangle, lane, push, projections, pages, true);
     if (lane == 0u && levelMask != 0u) {
         RWStructuredBuffer<uint> candidates = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.owners));
         uint offset = vsmCompactCandidateOffset(push);

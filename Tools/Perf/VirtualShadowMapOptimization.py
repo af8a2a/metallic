@@ -328,7 +328,7 @@ def scene_workload(workload):
     for key in ("mode", "validation", "synchronizationValidation", "frames", "warmupFrames"):
         result.pop(key, None)
     case = result["cases"][0]
-    for key in ("captureFrames", "comparisonFrames", "synchronizationValidation", "frames", "warmupFrames"):
+    for key in ("captureFrames", "comparisonFrames", "captureCacheDiagnostics", "synchronizationValidation", "frames", "warmupFrames"):
         case.pop(key, None)
     graph = case["graph"]
     for node in graph["nodes"]:

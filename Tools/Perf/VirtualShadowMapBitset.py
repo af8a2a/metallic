@@ -574,16 +574,17 @@ def verify_experiment(source):
                 faces = raw["shadow"]["gpuWork"]["faces"]
                 if {face["lightIndex"] * 6 + face["face"] for face in faces} != set(range(len(raw["shadow"]["statistics"]))):
                     raise ValueError("Diagnostic workload must cover every legacy-statistics face")
+                work_counters = profile.WORK_COUNTERS_BY_VERSION[raw["shadow"]["gpuWork"]["version"]]
                 stable_work.append({"frame": raw["frame"], "faces": [
                     {"lightIndex": face["lightIndex"], "face": face["face"], "counters": {
-                        name: face["counters"][name] for name in profile.WORK_COUNTERS if name not in unstable}}
+                        name: face["counters"][name] for name in work_counters if name not in unstable}}
                     for face in sorted(faces, key=lambda value: (value["lightIndex"], value["face"]))]})
             signature["stableWorkCounters"] = stable_work
             if directional or compact or directional_mark or mark_clipmaps or one_pass or directional_projection or mark_page_size:
                 if not all(row["gpuBuildDiagnosticsAvailable"] for row in build_rows):
                     raise ValueError("Specialization requires complete build diagnostic readbacks")
-                if any(raw["shadow"]["gpuBuildDiagnostics"]["version"] != 3 for raw in case["frames"]):
-                    raise ValueError("Specialization requires version 3 with all 45 build counters")
+                if any(raw["shadow"]["gpuBuildDiagnostics"]["version"] < 3 for raw in case["frames"]):
+                    raise ValueError("Specialization requires build diagnostics version >= 3 with all build counters")
                 signature["exactBuildDiagnostics"] = [{"frame": raw["frame"],
                     "diagnostics": raw["shadow"]["gpuBuildDiagnostics"]}
                     for raw in case["frames"] if raw["frame"] >= 16]
@@ -903,11 +904,13 @@ def report(args):
             "A: direct cluster build; B: compact candidates and indirect build. All other graph settings are identical." if compact else
             "A: generic build; B: directional-only compiled build. All other graph settings are identical." if directional else
             "A: bitset disabled; B: enabled. Production mark and cluster culling remain enabled.")
-        diagnostic_note = ("All 45 build diagnostics and 15 stable workload counters match exactly. Only Mark SPIR-V changes; Build/Projection/Raster remains unchanged." if mark_page_size else
-            "All 45 build diagnostic counters and stable workload counters match exactly. Mark/Build/Raster SPIR-V remains unchanged; only directional Projection changes." if directional_projection else
-            "All 45 build diagnostic counters and per-face projection workload counters match exactly. Actual Mark/Build shader variants remain unchanged. Execution scope names verify the selected projection path." if one_pass else
-            "All 45 build diagnostic counters match exactly for every canonical frame and face. Actual build/projection SPIR-V is unchanged; Mark SPIR-V differs." if directional_mark or mark_clipmaps else
-            "All 45 build diagnostic counters match exactly for every canonical frame and face. Actual mark/projection SPIR-V is unchanged; build SPIR-V differs." if directional or compact else
+        build_counter_count = (len(result["diagnosticReceipts"]["exactBuildDiagnostics"][0]["diagnostics"]["totals"])
+            if result.get("diagnosticReceipts") and result["diagnosticReceipts"].get("exactBuildDiagnostics") else 45)
+        diagnostic_note = (f"All {build_counter_count} build diagnostics and 15 stable workload counters match exactly. Only Mark SPIR-V changes; Build/Projection/Raster remains unchanged." if mark_page_size else
+            f"All {build_counter_count} build diagnostic counters and stable workload counters match exactly. Mark/Build/Raster SPIR-V remains unchanged; only directional Projection changes." if directional_projection else
+            f"All {build_counter_count} build diagnostic counters and per-face projection workload counters match exactly. Actual Mark/Build shader variants remain unchanged. Execution scope names verify the selected projection path." if one_pass else
+            f"All {build_counter_count} build diagnostic counters match exactly for every canonical frame and face. Actual build/projection SPIR-V is unchanged; Mark SPIR-V differs." if directional_mark or mark_clipmaps else
+            f"All {build_counter_count} build diagnostic counters match exactly for every canonical frame and face. Actual mark/projection SPIR-V is unchanged; build SPIR-V differs." if directional or compact else
             "Build diagnostic counters describe different page/word scanning operations and are not an output-equivalence gate.")
         lines = [f"# VSM {title} {result['phase']}", "", description, "",
             "Canonical comparison starts at frame 16 after same-frame streaming freeze and camera cut; warmup ends at 32. Startup evidence is retained but is not used for arm equivalence.", "",
