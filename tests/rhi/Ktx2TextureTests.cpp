@@ -310,9 +310,21 @@ Json statsJson(const ScenePathTraceResources& resources)
             {"residentAllocationBytes", s.residentAllocationBytes},
             {"peakStagingBytes", s.peakStagingBytes},
             {"uploadBatches", upload.submittedBatches},
+            {"uploadRegions", upload.submittedRegions},
+            {"textureCopyCommands", upload.textureCopyCommands},
+            {"textureCopyRegions", upload.textureCopyRegions},
+            {"barrierCommands", upload.barrierCommands},
+            {"createdBatchSlots", upload.createdBatchSlots},
+            {"reusedBatches", upload.reusedBatches},
+            {"configuredBatchRegionLimit", upload.configuredBatchRegionLimit},
+            {"configuredBatchByteLimit", upload.configuredBatchByteLimit},
+            {"mergedMipCopies", upload.mergedMipCopies},
             {"peakInFlightBatches", upload.peakInFlightBatches}};
     report["uploadProfile"] = {
-        {"wallMs", upload.textureWallMs}, {"headerMs", upload.textureHeaderMs}, {"planMs", upload.texturePlanMs},
+        {"wallMs", upload.textureWallMs},
+        {"firstBatchSubmitToReadyMs", upload.firstBatchSubmitToReadyMs},
+        {"maxPumpStepMs", upload.maxPumpStepMs},
+        {"headerMs", upload.textureHeaderMs}, {"planMs", upload.texturePlanMs},
         {"buildMs", upload.textureBuildMs}, {"openMs", upload.ktx.openMs}, {"readMs", upload.ktx.readMs},
         {"decodeMs", upload.ktx.decodeMs}, {"imageCreateMs", upload.imageCreateMs}, {"stagingMs", upload.stagingMs},
         {"memcpyMs", upload.stagingCopyMs}, {"flushMs", upload.stagingFlushMs},
@@ -326,7 +338,13 @@ Json statsJson(const ScenePathTraceResources& resources)
         {"prefetchByteLimit", upload.prefetch.byteLimit}, {"prefetchPeakBytes", upload.prefetch.peakBytes},
         {"decodeWaitMs", upload.decodeWaitMs},
         {"copyCompletionObservedMs", upload.copyCompletionObservedMs},
+        {"copyCompletionP50Ms", upload.copyCompletionP50Ms},
+        {"copyCompletionP95Ms", upload.copyCompletionP95Ms},
+        {"copyCompletionMaxMs", upload.maxCopyCompletionObservedMs},
         {"acquireCompletionObservedMs", upload.acquireCompletionObservedMs},
+        {"acquireCompletionP50Ms", upload.acquireCompletionP50Ms},
+        {"acquireCompletionP95Ms", upload.acquireCompletionP95Ms},
+        {"acquireCompletionMaxMs", upload.maxAcquireCompletionObservedMs},
         {"copyCompletionSamples", upload.copyCompletionSamples}, {"acquireCompletionSamples", upload.acquireCompletionSamples},
         {"completionTimingMeaning", "Host-observed latency, includes scheduling and polling; not GPU execution time"}};
     report["slowestTextures"] = Json::array();
@@ -1379,6 +1397,15 @@ class ZorahTextureResourcesTest final : public RHITest {
         }
         textureProps["materialTextureLoadWorkers"] = std::getenv("METALLIC_KTX_LOAD_WORKERS")
             ? std::atoi(std::getenv("METALLIC_KTX_LOAD_WORKERS")) : 4;
+        if (const char* regionsEnv = std::getenv("METALLIC_KTX_UPLOAD_BATCH_REGIONS"); regionsEnv && *regionsEnv) {
+            textureProps["materialTextureUploadBatchRegions"] = std::atoi(regionsEnv);
+        }
+        if (const char* mibEnv = std::getenv("METALLIC_KTX_UPLOAD_BATCH_MIB"); mibEnv && *mibEnv) {
+            textureProps["materialTextureUploadBatchMiB"] = std::atoi(mibEnv);
+        }
+        if (const char* mergeEnv = std::getenv("METALLIC_KTX_MERGE_MIP_COPIES"); mergeEnv && *mergeEnv) {
+            textureProps["materialTextureMergeMipCopies"] = std::string_view(mergeEnv) != "0";
+        }
         std::string log;
         require(resources.prepare(context.device, context.graphicsQueue, textureProps, &scene, log), log);
         const auto stats = resources.textureStats();
@@ -1557,5 +1584,475 @@ class BCTextureUploadTest final : public RHITest {
 METALLIC_REGISTER_RHI_TEST(BCTextureUploadTest);
 METALLIC_REGISTER_RHI_TEST(KtxTextureResourcesTest);
 METALLIC_REGISTER_RHI_TEST(ZorahTextureResourcesTest);
+
+class Ktx2U2BatchMergeReuseAndABTest final : public RHITest {
+  public:
+    Ktx2U2BatchMergeReuseAndABTest()
+    {
+        type = RHITestType::Rendering;
+        name = "ktx2_u2_batch_merge_reuse_and_ab";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        if (!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("Requires --rhi-bindless, --rhi-realtime or --rhi-streamline");
+        }
+        const auto fnv1a64 = [](const uint8_t* data, size_t size) {
+            uint64_t hash = 14695981039346656037ull;
+            for (size_t i = 0; i < size; ++i) {
+                hash = (hash ^ data[i]) * 1099511628211ull;
+            }
+            return hash;
+        };
+
+        const auto directory = std::filesystem::absolute(context.outputDirectory / "ktx2-u2");
+        std::filesystem::create_directories(directory);
+
+        // Part A: Direct CommandBuffer::copyBufferToTexture(span) contract +
+        // bit-exact byte hash parity across all mip levels vs single-region copies.
+        {
+            std::unique_ptr<CommandPool> pool;
+            std::unique_ptr<CommandBuffer> commands;
+            std::unique_ptr<Fence> fence;
+            require(context.device.createCommandPool(context.graphicsQueue).transform([&](auto value) { pool = std::move(value); }), "U2 pool");
+            require(pool->createCommandBuffer().transform([&](auto value) { commands = std::move(value); }), "U2 commands");
+            require(context.device.createFence({}).transform([&](auto value) { fence = std::move(value); }), "U2 fence");
+
+            // Negative contract validation: empty span, mismatched textures, zero extents.
+            std::unique_ptr<Texture> texA, texB;
+            require(context.device.createTexture({
+                .usage = TextureUsageBits::TransferDestination | TextureUsageBits::TransferSource,
+                .format = Format::RGBA8Unorm, .width = 4, .height = 4, .mipCount = 2,
+            }).transform([&](auto value) { texA = std::move(value); }), "U2 texA");
+            require(context.device.createTexture({
+                .usage = TextureUsageBits::TransferDestination | TextureUsageBits::TransferSource,
+                .format = Format::RGBA8Unorm, .width = 4, .height = 4, .mipCount = 2,
+            }).transform([&](auto value) { texB = std::move(value); }), "U2 texB");
+            std::unique_ptr<Buffer> smallBuf;
+            require(context.device.createBuffer({
+                .size = 256, .usage = BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload,
+            }).transform([&](auto value) { smallBuf = std::move(value); }), "U2 smallBuf");
+            auto smallSlice = smallBuf->slice();
+            require(bool(smallSlice), "U2 smallSlice");
+
+            require(commands->begin(), "U2 neg begin");
+            require(hasError(commands->copyBufferToTexture(std::span<const BufferTextureRegion>{}), Error::InvalidArgument),
+                "Empty multi-region copy span accepted");
+            const BufferTextureRegion mismatched[] = {
+                {.texture = texA.get(), .buffer = *smallSlice, .width = 4, .height = 4, .mipLevel = 0},
+                {.texture = texB.get(), .buffer = *smallSlice, .width = 2, .height = 2, .mipLevel = 1},
+            };
+            require(hasError(commands->copyBufferToTexture(mismatched), Error::InvalidArgument),
+                "Multi-region copy targeting two different textures accepted");
+            const BufferTextureRegion zeroExtent[] = {
+                {.texture = texA.get(), .buffer = *smallSlice, .width = 4, .height = 4, .mipLevel = 0},
+                {.texture = texA.get(), .buffer = *smallSlice, .width = 0, .height = 2, .mipLevel = 1},
+            };
+            require(hasError(commands->copyBufferToTexture(zeroExtent), Error::InvalidArgument),
+                "Multi-region copy with zero width accepted");
+            require(commands->end(), "U2 neg end");
+            require(pool->reset(), "U2 neg reset");
+
+            struct FormatCase { Format format; uint32_t width; uint32_t height; uint32_t blockBytes; bool compressed; };
+            const FormatCase cases[] = {
+                {Format::BC4Unorm, 131, 73, 8, true},
+                {Format::BC5Unorm, 67, 35, 16, true},
+                {Format::BC7sRGB, 128, 128, 16, true},
+                {Format::BC7Unorm, 7, 5, 16, true},
+                {Format::RGBA8Unorm, 65, 33, 4, false},
+            };
+            const uint64_t align = std::max<uint64_t>(context.device.capabilities().textureUploadBufferOffsetAlignment, 16ull);
+            for (const auto& fc : cases) {
+                const uint32_t mipCount = std::bit_width(std::max(fc.width, fc.height));
+                std::vector<uint64_t> mipOffsets(mipCount);
+                std::vector<uint64_t> mipSizes(mipCount);
+                std::vector<uint32_t> mipWidths(mipCount);
+                std::vector<uint32_t> mipHeights(mipCount);
+                uint64_t totalBytes = 0;
+                for (uint32_t m = 0; m < mipCount; ++m) {
+                    mipWidths[m] = std::max(fc.width >> m, 1u);
+                    mipHeights[m] = std::max(fc.height >> m, 1u);
+                    const uint64_t units = fc.compressed
+                        ? uint64_t((mipWidths[m] + 3u) / 4u) * uint64_t((mipHeights[m] + 3u) / 4u)
+                        : uint64_t(mipWidths[m]) * uint64_t(mipHeights[m]);
+                    mipSizes[m] = units * fc.blockBytes;
+                    totalBytes = ((totalBytes + align - 1ull) / align) * align;
+                    mipOffsets[m] = totalBytes;
+                    totalBytes += mipSizes[m];
+                }
+                std::unique_ptr<Buffer> staging, readback;
+                require(context.device.createBuffer({
+                    .size = totalBytes, .usage = BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload,
+                }).transform([&](auto value) { staging = std::move(value); }), "U2 staging");
+                require(context.device.createBuffer({
+                    .size = totalBytes, .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback,
+                }).transform([&](auto value) { readback = std::move(value); }), "U2 readback");
+                std::vector<uint64_t> expectedHashes(mipCount);
+                {
+                    auto* dst = static_cast<uint8_t*>(staging->map());
+                    require(dst != nullptr, "U2 staging map");
+                    std::memset(dst, 0, size_t(totalBytes));
+                    for (uint32_t m = 0; m < mipCount; ++m) {
+                        uint8_t* slicePtr = dst + mipOffsets[m];
+                        for (size_t i = 0; i < mipSizes[m]; ++i) {
+                            slicePtr[i] = static_cast<uint8_t>((i * 31u + m * 97u + uint32_t(fc.format) * 13u + 7u) & 255u);
+                        }
+                        expectedHashes[m] = fnv1a64(slicePtr, size_t(mipSizes[m]));
+                    }
+                    staging->flush();
+                    staging->unmap();
+                }
+
+                const auto runUploadAndHash = [&](bool merged) {
+                    std::unique_ptr<Texture> texture;
+                    require(context.device.createTexture({
+                        .usage = TextureUsageBits::TransferDestination | TextureUsageBits::TransferSource,
+                        .format = fc.format, .width = fc.width, .height = fc.height, .mipCount = mipCount,
+                    }).transform([&](auto value) { texture = std::move(value); }), "U2 hash texture");
+                    require(pool->reset(), "U2 hash pool reset");
+                    require(fence->reset(), "U2 hash fence reset");
+                    require(commands->begin(), "U2 hash begin");
+                    TextureBarrierDesc toDst{
+                        .texture = texture.get(),
+                        .oldLayout = TextureLayout::Undefined,
+                        .newLayout = TextureLayout::TransferDestination,
+                        .before = {},
+                        .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                        .range = {.baseMip = 0, .mipCount = mipCount, .baseLayer = 0, .layerCount = 1},
+                    };
+                    require(commands->synchronize({.textures = {&toDst, 1}}), "U2 toDst barrier");
+                    std::vector<BufferTextureRegion> regions;
+                    regions.reserve(mipCount);
+                    for (uint32_t m = 0; m < mipCount; ++m) {
+                        auto slice = staging->slice({mipOffsets[m], mipSizes[m]});
+                        require(bool(slice), "U2 mip staging slice");
+                        regions.push_back(BufferTextureRegion{
+                            .texture = texture.get(),
+                            .buffer = *slice,
+                            .width = mipWidths[m],
+                            .height = mipHeights[m],
+                            .depth = 1,
+                            .mipLevel = m,
+                            .baseLayer = 0,
+                        });
+                    }
+                    if (merged) {
+                        require(commands->copyBufferToTexture(regions), "U2 merged copyBufferToTexture");
+                    } else {
+                        for (const auto& region : regions) {
+                            require(commands->copyBufferToTexture(region), "U2 single copyBufferToTexture");
+                        }
+                    }
+                    TextureBarrierDesc toSrc{
+                        .texture = texture.get(),
+                        .oldLayout = TextureLayout::TransferDestination,
+                        .newLayout = TextureLayout::TransferSource,
+                        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                        .range = {.baseMip = 0, .mipCount = mipCount, .baseLayer = 0, .layerCount = 1},
+                    };
+                    require(commands->synchronize({.textures = {&toSrc, 1}}), "U2 toSrc barrier");
+                    for (uint32_t m = 0; m < mipCount; ++m) {
+                        auto dstSlice = readback->slice({mipOffsets[m], mipSizes[m]});
+                        require(bool(dstSlice), "U2 mip readback slice");
+                        require(commands->copyTextureToBuffer(BufferTextureRegion{
+                            .texture = texture.get(),
+                            .buffer = *dstSlice,
+                            .width = mipWidths[m],
+                            .height = mipHeights[m],
+                            .depth = 1,
+                            .mipLevel = m,
+                            .baseLayer = 0,
+                        }), "U2 copyTextureToBuffer");
+                    }
+                    BufferBarrierDesc hostRead{
+                        .buffer = readback.get(),
+                        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                        .after = {PipelineStageBits::Host, AccessBits::HostRead},
+                    };
+                    require(commands->synchronize({.buffers = {&hostRead, 1}}), "U2 host barrier");
+                    require(commands->end(), "U2 hash end");
+                    CommandBuffer* cmd = commands.get();
+                    require(context.graphicsQueue.submit({.commandBuffers = {&cmd, 1}, .signalFence = fence.get()}), "U2 submit");
+                    require(fence->wait(5'000'000'000ull), "U2 wait");
+                    readback->invalidate();
+                    const auto* ptr = static_cast<const uint8_t*>(readback->map());
+                    require(ptr != nullptr, "U2 readback map");
+                    std::vector<uint64_t> hashes(mipCount);
+                    for (uint32_t m = 0; m < mipCount; ++m) {
+                        hashes[m] = fnv1a64(ptr + mipOffsets[m], size_t(mipSizes[m]));
+                    }
+                    readback->unmap();
+                    return hashes;
+                };
+
+                const auto singleHashes = runUploadAndHash(false);
+                const auto mergedHashes = runUploadAndHash(true);
+                require(singleHashes == expectedHashes && mergedHashes == expectedHashes,
+                    "Merged multi-mip copyBufferToTexture hash diverged from single-mip reference");
+            }
+        }
+
+        // Part B: ScenePathTraceResources boundary validation, merged vs unmerged
+        // GPU sampling equivalence, slot reuse, and failure/cancel cleanup.
+        const auto equivDir = directory / "equiv";
+        std::filesystem::create_directories(equivDir);
+        const auto equivScenePath = [&]() {
+            Json root = Json::parse(R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+                "buffers":[{"uri":"unused.bin","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],
+                "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+                "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+                "materials":[
+                    {"pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"normalTexture":{"index":1}},
+                    {"alphaMode":"MASK","pbrMetallicRoughness":{"baseColorTexture":{"index":2}}},
+                    {"alphaMode":"BLEND","pbrMetallicRoughness":{"baseColorTexture":{"index":3}}}
+                ]})");
+            struct Spec { uint32_t format; std::string swizzle; uint32_t w; uint32_t h; bool distinct; };
+            std::vector<Spec> specs = {
+                {139, "111r", 131, 73, true},   // BC4 distinct NPOT
+                {141, "rgba", 67, 35, false},   // BC5 normal NPOT
+                {146, "rgba", 64, 64, false},   // BC7 sRGB MASK
+                {145, "rgba", 32, 32, false},   // BC7 linear BLEND/glass
+                {141, "1rg1", 7, 5, false},     // BC5 MR small NPOT
+                {139, "111r", 1, 1, false},     // 1x1 tiny mip
+            };
+            for (uint32_t i = 0; i < 40; ++i) {
+                specs.push_back({i % 3 == 0 ? 139u : (i % 3 == 1 ? 141u : 146u),
+                    i % 3 == 0 ? "111r" : "rgba", 64, 64, i % 3 == 0});
+            }
+            for (uint32_t i = 0; i < specs.size(); ++i) {
+                const auto& s = specs[i];
+                const auto p = makeKtx(equivDir, "eq_" + std::to_string(i) + ".ktx2", s.format, s.swizzle, s.w, s.h, s.distinct);
+                root["images"].push_back({{"uri", p.filename().string()}, {"mimeType", "image/ktx2"}});
+                root["textures"].push_back({{"source", i}});
+                if (i >= 4) {
+                    root["materials"].push_back({{"pbrMetallicRoughness", {{"baseColorTexture", {{"index", i}}}}}});
+                }
+            }
+            const auto p = equivDir / "equiv.gltf";
+            std::ofstream out(p);
+            out << root;
+            return p;
+        }();
+        scene::Scene equivScene;
+        require(equivScene.loadStreamMetadata(equivScenePath), equivScene.lastLoadResult().error);
+        {
+            std::string log;
+            ScenePathTraceResources invalidCheck;
+            for (const RenderGraphProperties& badProps : {
+                     RenderGraphProperties{{"path", equivScenePath.string()}, {"materialTextureUploadBatchRegions", 0}},
+                     RenderGraphProperties{{"path", equivScenePath.string()}, {"materialTextureUploadBatchRegions", 4097}},
+                     RenderGraphProperties{{"path", equivScenePath.string()}, {"materialTextureUploadBatchRegions", "128"}},
+                     RenderGraphProperties{{"path", equivScenePath.string()}, {"materialTextureUploadBatchMiB", 0}},
+                     RenderGraphProperties{{"path", equivScenePath.string()}, {"materialTextureUploadBatchMiB", 65}},
+                     RenderGraphProperties{{"path", equivScenePath.string()}, {"materialTextureMergeMipCopies", "true"}},
+                 }) {
+                require(hasError(invalidCheck.beginPrepareAsync(context.device, context.graphicsQueue, badProps, equivScene, log),
+                    Error::InvalidArgument), "Invalid batch configuration accepted: " + badProps.dump());
+            }
+
+            ScenePathTraceResources unmerged, merged;
+            const RenderGraphProperties unmergedProps{
+                {"path", equivScenePath.string()},
+                {"materialTextureMaxDimension", 512},
+                {"materialTextureBudgetMiB", 128},
+                {"materialTextureUploadBatchRegions", 32},
+                {"materialTextureUploadBatchMiB", 16},
+                {"materialTextureMergeMipCopies", false},
+            };
+            RenderGraphProperties mergedProps = unmergedProps;
+            mergedProps["materialTextureMergeMipCopies"] = true;
+
+            require(unmerged.prepare(context.device, context.graphicsQueue, unmergedProps, &equivScene, log), log);
+            require(merged.prepare(context.device, context.graphicsQueue, mergedProps, &equivScene, log), log);
+
+            const auto uStats = unmerged.uploadStats();
+            const auto mStats = merged.uploadStats();
+            require(uStats.submittedBatches >= 8 && mStats.submittedBatches == uStats.submittedBatches,
+                "Expected >= 8 batches for 32-region reuse check");
+            require(mStats.submittedBatches == mStats.completedBatches && mStats.inFlightBatches == 0,
+                "Merged upload left in-flight batches");
+            require(mStats.createdBatchSlots >= 1 && mStats.createdBatchSlots <= 3 &&
+                mStats.reusedBatches == mStats.submittedBatches - mStats.createdBatchSlots &&
+                mStats.reusedBatches >= 5,
+                "Pool/command/timeline reuse did not bound createdBatchSlots <= 3");
+            require(mStats.textureCopyCommands == merged.materialTextureCount() &&
+                mStats.textureCopyCommands < uStats.textureCopyCommands &&
+                mStats.textureCopyRegions == uStats.textureCopyRegions &&
+                uStats.textureCopyCommands == uStats.textureCopyRegions,
+                "Merged multi-mip copy command count did not collapse per image");
+            require(mStats.barrierCommands <= mStats.submittedBatches * 2,
+                "Merged per-batch barriers exceeded 2 barriers per batch");
+            require(mStats.firstBatchSubmitToReadyMs > 0.0 && mStats.maxPumpStepMs > 0.0,
+                "Missing first-batch-to-ready or max pump step telemetry");
+            require(mStats.copyCompletionP50Ms <= mStats.copyCompletionP95Ms + 1e-9 &&
+                mStats.copyCompletionP95Ms <= mStats.maxCopyCompletionObservedMs + 1e-9,
+                "Copy completion latency percentiles out of order");
+
+            // Bit-exact GPU sampling parity across formats, swizzles, NPOT, MASK, BLEND/glass, and all mips.
+            const std::array<std::pair<uint32_t, uint32_t>, 6> checks{{
+                {1, 0}, {2, 2}, {3, 1}, {4, 1}, {5, 0}, {6, 0},
+            }};
+            for (const auto& [slot, flags] : checks) {
+                const uint32_t mips = slot == 1 ? 8u : (slot == 2 ? 7u : (slot == 5 ? 3u : (slot == 6 ? 1u : 6u)));
+                for (uint32_t mip = 0; mip < mips; ++mip) {
+                    const auto a = sampleTexture(context, unmerged, slot, mip, flags);
+                    const auto b = sampleTexture(context, merged, slot, mip, flags);
+                    require(std::memcmp(a.data(), b.data(), sizeof(a)) == 0,
+                        "Merged multi-mip GPU sample differed from unmerged at slot=" +
+                        std::to_string(slot) + " mip=" + std::to_string(mip));
+                }
+            }
+
+            // Truncated KTX2 failure paths (both header-time and mid-flight after batches
+            // have submitted) must fail cleanly, drain accepted GPU work, and revoke pending uploads.
+            const auto victim = equivDir / "eq_45.ktx2";
+            const auto origSize = std::filesystem::file_size(victim);
+            std::vector<uint8_t> backup(origSize);
+            {
+                std::ifstream in(victim, std::ios::binary);
+                in.read(reinterpret_cast<char*>(backup.data()), std::streamsize(origSize));
+            }
+            const auto restoreVictim = [&]() {
+                std::ofstream restore(victim, std::ios::binary | std::ios::trunc);
+                restore.write(reinterpret_cast<const char*>(backup.data()), std::streamsize(backup.size()));
+            };
+            // 1) Header-time truncation.
+            std::filesystem::resize_file(victim, origSize - 1);
+            {
+                ScenePathTraceResources headerFail;
+                const auto r = headerFail.beginPrepareAsync(context.device, context.graphicsQueue, mergedProps, equivScene, log);
+                restoreVictim();
+                require(!r && !headerFail.valid() && headerFail.gpuWorkComplete() &&
+                    headerFail.uploadStats().inFlightBatches == 0,
+                    "Header-time truncated KTX2 was accepted or left pending state");
+            }
+            // 2) Mid-flight payload corruption after earlier batches are submitted.
+            Ktx2TextureInfo victimInfo;
+            require(readKtx2TextureInfo(victim, victimInfo, log), log);
+            ScenePathTraceResources failing;
+            Result<> failResult = failing.beginPrepareAsync(context.device, context.graphicsQueue, mergedProps, equivScene, log);
+            require(bool(failResult), log);
+            {
+                std::fstream corrupt(victim, std::ios::binary | std::ios::in | std::ios::out);
+                corrupt.seekp(victimInfo.levels.back().offset);
+                corrupt.put(0);
+            }
+            scene::SceneLoadProgress failProgress;
+            bool failComplete = false;
+            while (failResult && !failComplete) {
+                failResult = failing.pumpPrepareAsync(4.0, failProgress, log).transform([&](bool value) { failComplete = value; });
+                if (failResult && !failComplete) { std::this_thread::yield(); }
+            }
+            restoreVictim();
+            require(!failResult && !failing.valid() && failing.gpuWorkComplete() &&
+                failing.uploadStats().inFlightBatches == 0,
+                "Mid-flight corrupt KTX2 failure did not fail cleanly and drain/revoke pending uploads");
+            require(failing.prepare(context.device, context.graphicsQueue, mergedProps, &equivScene, log),
+                "Failed ScenePathTraceResources did not recover cleanly after restoring corrupt file: " + log);
+            failing.clear();
+        }
+
+        // Part C: Full 3x3 A/B matrix ({128, 512, 1024} regions x {16, 32, 64} MiB)
+        // plus unmerged 128x64 control on a 128-texture (1,280-region, ~38 MiB) KTX2 corpus.
+        const auto matrixDir = directory / "matrix";
+        std::filesystem::create_directories(matrixDir);
+        const auto matrixScenePath = [&]() {
+            Json root = Json::parse(R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+                "buffers":[{"uri":"unused.bin","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],
+                "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+                "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+                "materials":[]})");
+            constexpr uint32_t kMatrixTextures = 128;
+            for (uint32_t i = 0; i < kMatrixTextures; ++i) {
+                const uint32_t format = (i % 4u == 0u) ? 139u : ((i % 4u == 1u) ? 141u : 146u);
+                const std::string swizzle = format == 139u ? "111r" : "rgba";
+                const auto p = makeKtx(matrixDir, "m_" + std::to_string(i) + ".ktx2", format, swizzle, 512, 512, format == 139u);
+                root["images"].push_back({{"uri", p.filename().string()}, {"mimeType", "image/ktx2"}});
+                root["textures"].push_back({{"source", i}});
+                root["materials"].push_back({{"pbrMetallicRoughness", {{"baseColorTexture", {{"index", i}}}}}});
+            }
+            const auto p = matrixDir / "matrix.gltf";
+            std::ofstream out(p);
+            out << root;
+            return p;
+        }();
+        scene::Scene matrixScene;
+        require(matrixScene.loadStreamMetadata(matrixScenePath), matrixScene.lastLoadResult().error);
+
+        Json matrixReport = Json::array();
+        const auto runMatrixCell = [&](uint32_t regionLimit, uint32_t batchMiB, bool mergeCopies) {
+            ScenePathTraceResources resources;
+            const RenderGraphProperties props{
+                {"path", matrixScenePath.string()},
+                {"materialTextureMaxDimension", 512},
+                {"materialTextureBudgetMiB", 512},
+                {"materialTextureLoadWorkers", 4},
+                {"materialTextureUploadBatchRegions", regionLimit},
+                {"materialTextureUploadBatchMiB", batchMiB},
+                {"materialTextureMergeMipCopies", mergeCopies},
+            };
+            std::string log;
+            require(resources.beginPrepareAsync(context.device, context.graphicsQueue, props, matrixScene, log), log);
+            scene::SceneLoadProgress progress;
+            bool complete = false;
+            while (!complete) {
+                require(resources.pumpPrepareAsync(8.0, progress, log).transform([&](bool value) { complete = value; }), log);
+                if (!complete) { std::this_thread::yield(); }
+            }
+            const auto tStats = resources.textureStats();
+            const auto uStats = resources.uploadStats();
+            require(tStats.selectedMaxDimension == 512 && tStats.ktxImageCount == 128 &&
+                tStats.residentAllocationBytes <= tStats.budgetBytes,
+                "Matrix cell altered mip cap or exceeded allocation budget");
+            // Never expand peak staging beyond 3 * configured page size (and never above 3 * 64 MiB).
+            const uint64_t maxAllowedStaging = 3ull * uint64_t(batchMiB) * 1024ull * 1024ull;
+            require(tStats.peakStagingBytes <= maxAllowedStaging &&
+                tStats.peakStagingBytes <= 3ull * 64ull * 1024ull * 1024ull,
+                "Matrix cell exceeded staging peak bound: peak=" + std::to_string(tStats.peakStagingBytes) +
+                " limit=" + std::to_string(maxAllowedStaging));
+            require(uStats.submittedBatches == uStats.completedBatches &&
+                uStats.createdBatchSlots <= 3 &&
+                uStats.reusedBatches == uStats.submittedBatches - uStats.createdBatchSlots,
+                "Matrix cell batch reuse accounting mismatch");
+            require(mergeCopies ? (uStats.textureCopyCommands == resources.materialTextureCount())
+                                : (uStats.textureCopyCommands == uStats.textureCopyRegions),
+                "Matrix cell copy command count mismatch");
+
+            Json cell = statsJson(resources);
+            cell["label"] = std::to_string(regionLimit) + "reg_" + std::to_string(batchMiB) + "MiB_" +
+                (mergeCopies ? "merged" : "unmerged");
+            std::printf("[Ktx2U2Matrix] %-24s batches=%llu regions=%llu copyCmds=%llu barriers=%llu slots=%u reused=%llu wall=%.2fms firstToReady=%.2fms maxPump=%.2fms copyP50/P95/max=%.2f/%.2f/%.2fms acqP50/P95/max=%.2f/%.2f/%.2fms peakStaging=%.1fMiB\n",
+                cell["label"].get<std::string>().c_str(),
+                static_cast<unsigned long long>(uStats.submittedBatches),
+                static_cast<unsigned long long>(uStats.submittedRegions),
+                static_cast<unsigned long long>(uStats.textureCopyCommands),
+                static_cast<unsigned long long>(uStats.barrierCommands),
+                uStats.createdBatchSlots,
+                static_cast<unsigned long long>(uStats.reusedBatches),
+                uStats.textureWallMs,
+                uStats.firstBatchSubmitToReadyMs,
+                uStats.maxPumpStepMs,
+                uStats.copyCompletionP50Ms, uStats.copyCompletionP95Ms, uStats.maxCopyCompletionObservedMs,
+                uStats.acquireCompletionP50Ms, uStats.acquireCompletionP95Ms, uStats.maxAcquireCompletionObservedMs,
+                double(tStats.peakStagingBytes) / (1024.0 * 1024.0));
+            std::fflush(stdout);
+            matrixReport.push_back(std::move(cell));
+            resources.clear();
+        };
+
+        // Unmerged baseline control + full 3x3 merged A/B matrix.
+        runMatrixCell(128, 64, false);
+        for (const uint32_t regions : {128u, 512u, 1024u}) {
+            for (const uint32_t mib : {16u, 32u, 64u}) {
+                runMatrixCell(regions, mib, true);
+            }
+        }
+        std::ofstream(directory / "Ktx2U2BatchMatrix.json") << matrixReport.dump(2) << '\n';
+        return RHITestResult::pass("U2 multi-mip copy bit-exact hash parity, pool/command/timeline reuse, failure drain, and 3x3 batch A/B matrix");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(Ktx2U2BatchMergeReuseAndABTest);
 } // namespace
 } // namespace metallic::tests

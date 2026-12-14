@@ -759,6 +759,89 @@ Result<> CommandBuffer::copyBufferToTexture(const BufferTextureRegion& region)
     return copyBufferTexture(region, BufferTextureCopyDirection::ToTexture);
 }
 
+Result<> CommandBuffer::copyBufferToTexture(std::span<const BufferTextureRegion> regions)
+{
+    if (!validCommandRecording(impl_.get(), recording_) ||
+        regions.empty() ||
+        regions.size() > std::numeric_limits<uint32_t>::max()) {
+        return makeError(Error::InvalidArgument);
+    }
+
+    Texture* const targetTexture = regions.front().texture;
+    if (targetTexture == nullptr || targetTexture->impl_ == nullptr ||
+        targetTexture->impl_->device != impl_->device) {
+        return makeError(Error::InvalidArgument);
+    }
+
+    const VkImageAspectFlags aspectMask = aspectForFormat(targetTexture->impl_->desc.format);
+    const VkImageLayout dstLayout = imageLayout(
+        TextureLayout::TransferDestination,
+        impl_->device->vulkanCapabilities.unifiedImageLayouts);
+
+    std::array<VkDeviceMemoryImageCopyKHR, 16> inlineRegions{};
+    std::vector<VkDeviceMemoryImageCopyKHR> heapRegions;
+    VkDeviceMemoryImageCopyKHR* vkRegions = inlineRegions.data();
+    if (regions.size() > inlineRegions.size()) {
+        heapRegions.resize(regions.size());
+        vkRegions = heapRegions.data();
+    }
+
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const BufferTextureRegion& desc = regions[i];
+        if (desc.texture != targetTexture ||
+            desc.width == 0 ||
+            desc.height == 0 ||
+            desc.depth == 0 ||
+            desc.layerCount == 0 ||
+            !desc.buffer.validate(deviceIdentity(), BufferUsageBits::TransferSource)) {
+            return makeError(Error::InvalidArgument);
+        }
+        uint32_t bufferRowLength = 0;
+        uint32_t bufferImageHeight = 0;
+        if (!fillBufferImageLayout(desc, bufferRowLength, bufferImageHeight)) {
+            return makeError(Error::InvalidArgument);
+        }
+        vkRegions[i] = VkDeviceMemoryImageCopyKHR{
+            .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
+            .addressRange = {desc.buffer.deviceAddress(), desc.buffer.size()},
+            .addressFlags = detail::BufferAddressCommandAccess::flags(desc.buffer),
+            .addressRowLength = bufferRowLength,
+            .addressImageHeight = bufferImageHeight,
+            .imageSubresource = {
+                .aspectMask = aspectMask,
+                .mipLevel = desc.mipLevel,
+                .baseArrayLayer = desc.baseLayer,
+                .layerCount = desc.layerCount,
+            },
+            .imageLayout = dstLayout,
+            .imageOffset = {desc.textureOffsetX, desc.textureOffsetY, desc.textureOffsetZ},
+            .imageExtent = {desc.width, desc.height, desc.depth},
+        };
+    }
+
+    const void* lastRetained = nullptr;
+    for (const BufferTextureRegion& desc : regions) {
+        auto allocation = desc.buffer.retainAllocation();
+        if (allocation.get() == lastRetained) {
+            continue;
+        }
+        lastRetained = allocation.get();
+        auto retained = retainResource(std::move(allocation));
+        if (!retained) {
+            return retained;
+        }
+    }
+
+    const VkCopyDeviceMemoryImageInfoKHR copyInfo{
+        .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
+        .image = targetTexture->impl_->image,
+        .regionCount = static_cast<uint32_t>(regions.size()),
+        .pRegions = vkRegions,
+    };
+    impl_->device->functions.vkCmdCopyMemoryToImageKHR(impl_->commandBuffer, &copyInfo);
+    return {};
+}
+
 Result<> CommandBuffer::copyBufferTexture(const BufferTextureRegion& desc, BufferTextureCopyDirection direction)
 {
     if (!validCommandRecording(impl_.get(), recording_) ||
