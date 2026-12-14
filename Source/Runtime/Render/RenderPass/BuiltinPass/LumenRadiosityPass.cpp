@@ -25,7 +25,7 @@ constexpr uint64_t kRadiosityPersistentABI = 0x4c554d454e04000bull;
 constexpr uint64_t kRadiosityScheduleABI = 0x4c554d454e040003ull;
 constexpr uint32_t kProbeSpacing = 4;
 constexpr uint32_t kScheduleStateWords = 24;
-constexpr uint32_t kIndirectDispatchCount = 3;
+constexpr uint32_t kRadiosityIndirectDispatchCount = 3;
 constexpr uint32_t kDefaultRadiosityUpdateFactor = 64;
 constexpr float kDefaultMaxRayIntensity = 40.0f;
 constexpr float kMaxHalfFloat = 65504.0f;
@@ -80,7 +80,7 @@ struct RadiosityLayout {
     }
 };
 
-std::optional<RadiosityLayout> readLayout(const RenderGraphProperties& properties)
+std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& properties)
 {
     try {
         RadiosityLayout layout{properties.value("atlasSize", 256u), properties.value("tileResolution", 32u),
@@ -177,7 +177,7 @@ private:
 RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext&) const
 {
     RenderPassReflection reflection;
-    const auto layout = readLayout(properties()).value_or(RadiosityLayout{});
+    const auto layout = readRadiosityLayout(properties()).value_or(RadiosityLayout{});
     const uint32_t edge = layout.atlasSize;
     reflectLumenGlobalTraceInputs(reflection);
     for (std::string_view name : {"cardNormal", "cardAlbedo", "cardEmissive", "cardDirectLighting"}) {
@@ -224,7 +224,7 @@ RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext
         reflection.addBufferOutput("updateState", "Radiosity update counters and priority histogram")
             .buffer(kScheduleStateWords * sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite().bufferLayout("u32");
         reflection.addBufferOutput("indirectArgs", "Refresh, trace and SH work group counts")
-            .buffer(kIndirectDispatchCount * 3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
+            .buffer(kRadiosityIndirectDispatchCount * 3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
             .stageAccess(RenderGraphResourceAccess::BufferIndirectRead);
         reflection.addBufferOutput("updateStatistics", "Updated resident, reset or retired, resident, budget")
             .buffer(4u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite().bufferLayout("u32");
@@ -234,7 +234,7 @@ RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext
 
 Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, std::string& log)
 {
-    const auto layout = readLayout(properties());
+    const auto layout = readRadiosityLayout(properties());
     if (!layout || !context.runtimeScene) {
         log = "Lumen Radiosity requires a world scene, a tile divisible by four, a matching Surface Cache atlas, "
             "maxRayIntensity in (0, 65504], and any maxCardsPerFrame setting within the atlas capacity";

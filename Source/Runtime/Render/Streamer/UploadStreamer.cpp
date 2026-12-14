@@ -22,7 +22,7 @@ std::atomic<uint64_t> nextCopyBatchId{1};
 constexpr uint64_t kDynamicBufferChunkSize = 64ull * 1024ull;
 constexpr uint64_t kInvalidStreamOffset = std::numeric_limits<uint64_t>::max();
 
-uint64_t alignUp(uint64_t value, uint64_t alignment)
+uint64_t alignUploadUp(uint64_t value, uint64_t alignment)
 {
     if (alignment <= 1) {
         return value;
@@ -148,7 +148,7 @@ struct StreamerImpl {
         if (desc.constantBufferSize > UINT64_MAX - (constantAlignment - 1)) {
             return makeError(Error::InvalidArgument);
         }
-        constantBufferStride = alignUp(desc.constantBufferSize, constantAlignment);
+        constantBufferStride = alignUploadUp(desc.constantBufferSize, constantAlignment);
         if (constantBufferStride > UINT64_MAX / desc.queuedFrameCount) {
             return makeError(Error::InvalidArgument);
         }
@@ -159,7 +159,7 @@ struct StreamerImpl {
         if (desc.dynamicBufferSizePerFrame > maxSizePerFrame) {
             return makeError(Error::InvalidArgument);
         }
-        dynamicBufferSizePerFrame = alignUp(desc.dynamicBufferSizePerFrame, kDynamicBufferChunkSize);
+        dynamicBufferSizePerFrame = alignUploadUp(desc.dynamicBufferSizePerFrame, kDynamicBufferChunkSize);
 
         if (desc.constantBufferSize > 0) {
             BufferDesc bufferDesc{
@@ -176,7 +176,7 @@ struct StreamerImpl {
             constantHostAlignment = buffer->hostWriteAlignment();
             while (constantBufferStride % constantHostAlignment) {
                 if (constantBufferStride > UINT64_MAX - (constantHostAlignment - 1)) { return makeError(Error::InvalidArgument); }
-                constantBufferStride = alignUp(constantBufferStride, constantHostAlignment);
+                constantBufferStride = alignUploadUp(constantBufferStride, constantHostAlignment);
                 if (constantBufferStride > UINT64_MAX / desc.queuedFrameCount) { return makeError(Error::InvalidArgument); }
                 bufferDesc.size = constantBufferStride * desc.queuedFrameCount;
                 result = device->createBuffer(bufferDesc).transform([&](auto value) { buffer = std::move(value); });
@@ -243,7 +243,7 @@ struct StreamerImpl {
                 ? maxSizePerFrame : dynamicBufferSizePerFrame * 2;
             capacity = std::max(capacity, doubled);
         }
-        const uint64_t newSizePerFrame = alignUp(capacity, kDynamicBufferChunkSize);
+        const uint64_t newSizePerFrame = alignUploadUp(capacity, kDynamicBufferChunkSize);
         BufferDesc bufferDesc = desc.dynamicBufferDesc;
         bufferDesc.size = newSizePerFrame * desc.queuedFrameCount;
         bufferDesc.usage = bufferDesc.usage | BufferUsageBits::TransferSource;
@@ -276,7 +276,7 @@ struct StreamerImpl {
         for (;;) {
             alignment = std::max(alignment, dynamicHostAlignment);
             if (dynamicBufferOffset > UINT64_MAX - (alignment - 1)) { return kInvalidStreamOffset; }
-            const uint64_t offset = alignUp(dynamicBufferOffset, alignment);
+            const uint64_t offset = alignUploadUp(dynamicBufferOffset, alignment);
             if (size > UINT64_MAX - offset || !ensureDynamicBuffer(offset + size)) { return kInvalidStreamOffset; }
             if (dynamicHostAlignment == 1) { return offset; }
             if (dynamicBufferSizePerFrame % dynamicHostAlignment) { return kInvalidStreamOffset; }
@@ -434,8 +434,8 @@ struct StreamerImpl {
         const uint64_t sourceSlicePitch = sourceFootprint->slicePitch;
 
         const DeviceCapabilities& capabilities = device->capabilities();
-        const uint64_t rowPitch = alignUp(rowSize, std::max<uint64_t>(capabilities.textureUploadRowPitchAlignment, bytesPerTexel));
-        const uint64_t slicePitch = alignUp(
+        const uint64_t rowPitch = alignUploadUp(rowSize, std::max<uint64_t>(capabilities.textureUploadRowPitchAlignment, bytesPerTexel));
+        const uint64_t slicePitch = alignUploadUp(
             rowPitch * rows,
             capabilities.textureUploadSlicePitchAlignment);
         const uint64_t copySliceCount =
@@ -534,7 +534,7 @@ struct StreamerImpl {
         const uint64_t alignment = std::max(constantHostAlignment,
             device->capabilities().constantBufferOffsetAlignment);
         if (constantBufferOffset > UINT64_MAX - (alignment - 1)) { return kInvalidStreamOffset; }
-        uint64_t offset = alignUp(constantBufferOffset, alignment);
+        uint64_t offset = alignUploadUp(constantBufferOffset, alignment);
         if (offset > desc.constantBufferSize || byteSize > desc.constantBufferSize - offset) {
             if (completionTracked) {
                 return kInvalidStreamOffset;
@@ -585,14 +585,14 @@ struct StreamerImpl {
         if (destinationOffset % 4 || destinationOffset > destination.desc().size ||
             decodedEnd > destination.desc().size - destinationOffset) { return false; }
         auto& slot = uploadSlots[frameIndex];
-        const uint64_t offset = alignUp(slot.compressedOffset, 16);
+        const uint64_t offset = alignUploadUp(slot.compressedOffset, 16);
         // Bound the retained compressed input per frame slot. Admission retries
         // next frame when the slot is full, retaining the safe resident cut.
         constexpr uint64_t kMaxCompressedBytes = 64ull * 1024 * 1024;
         if (stored.size() > kMaxCompressedBytes || offset > kMaxCompressedBytes - stored.size()) { return false; }
         const uint64_t required = offset + stored.size();
         if (!slot.compressed || slot.compressed->desc().size < required) {
-            const uint64_t capacity = std::min(kMaxCompressedBytes, std::max(alignUp(required, kDynamicBufferChunkSize),
+            const uint64_t capacity = std::min(kMaxCompressedBytes, std::max(alignUploadUp(required, kDynamicBufferChunkSize),
                 slot.compressed ? slot.compressed->desc().size * 2 : 4ull * 1024 * 1024));
             std::unique_ptr<Buffer> buffer;
             if (!device->createBuffer({.size = capacity,

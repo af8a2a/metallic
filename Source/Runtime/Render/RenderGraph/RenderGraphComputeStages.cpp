@@ -45,7 +45,7 @@ bool scopeContains(SyncScope allowed, SyncScope requested)
         (stages & requiredStages) == requiredStages) && (access & requiredAccess) == requiredAccess;
 }
 
-void mergeScope(SyncScope& destination, SyncScope source)
+void mergeComputeStageScope(SyncScope& destination, SyncScope source)
 {
     destination.stages = destination.stages | source.stages;
     destination.access = destination.access | source.access;
@@ -154,7 +154,7 @@ Result<> RenderGraphExecutionContext::executeStagesImpl(std::span<const RenderGr
         } else {
             if (resources[index].state != resource.state) { return makeError(Error::InvalidArgument); }
             auto& info = resourceInfo[index];
-            mergeScope(info.permissions, binding.scope);
+            mergeComputeStageScope(info.permissions, binding.scope);
             info.internalLayouts = info.internalLayouts || binding.internalLayouts;
         }
         auto& qualified = qualifiedNames.emplace_back(binding.visibility == RenderGraphFieldVisibility::Input ? "input." : "output.");

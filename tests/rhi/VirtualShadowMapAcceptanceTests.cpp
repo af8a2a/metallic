@@ -38,6 +38,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace vsm_acceptance_tests {
 using namespace render;
 using Json = nlohmann::json;
 
@@ -1575,5 +1576,6 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapAcceptanceTest);
+} // namespace vsm_acceptance_tests
 } // namespace
 } // namespace metallic::tests

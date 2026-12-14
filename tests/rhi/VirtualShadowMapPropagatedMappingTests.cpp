@@ -17,6 +17,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace vsm_propagated_mapping_tests {
 using namespace render;
 using Json = nlohmann::json;
 void check(bool condition, const std::string& message)
@@ -914,5 +915,6 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapProjectedRayStateTest);
+} // namespace vsm_propagated_mapping_tests
 } // namespace
 } // namespace metallic::tests

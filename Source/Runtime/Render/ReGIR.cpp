@@ -28,7 +28,7 @@ inline constexpr const char* kBuildReGIRShaderModuleName = "Features/Lighting/Bu
 inline constexpr const char* kBuildReGIREntryPoint = "buildReGIRMain";
 inline constexpr uint32_t kReGIRBuildGroupSize = 256;
 
-std::string resultMessage(std::string_view label, Result<> result)
+std::string regirResultMessage(std::string_view label, Result<> result)
 {
     std::string message(label);
     message += " returned ";
@@ -112,7 +112,7 @@ Result<> ReGIRLightSelector::initialize(Device& device, std::string& log)
             .searchPath = PROJECT_SOURCE_DIR "/Shaders",
         }, compileResult.diagnostics).transform([&](auto value) { compileResult = std::move(value); });
     if (!compile) {
-        log = resultMessage("compileSlangShaderToSpirv(BuildReGIR)", compile);
+        log = regirResultMessage("compileSlangShaderToSpirv(BuildReGIR)", compile);
         if (!compileResult.diagnostics.empty()) {
             log += ": ";
             log += compileResult.diagnostics;
@@ -160,7 +160,7 @@ Result<> ReGIRLightSelector::ensureGrid(
             .memoryLocation = MemoryLocation::Device,
         }).transform([&](auto rhiValue) { nextBuffer = std::move(rhiValue); });
     if (!result || nextBuffer == nullptr) {
-        log = resultMessage("createBuffer(ReGIR light selector)", result);
+        log = regirResultMessage("createBuffer(ReGIR light selector)", result);
         return result ? makeError(Error::Failure) : result;
     }
 

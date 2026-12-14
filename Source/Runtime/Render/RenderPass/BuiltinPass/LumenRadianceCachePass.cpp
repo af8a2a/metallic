@@ -32,7 +32,7 @@ constexpr uint32_t kMaxClipmaps = 6;
 constexpr uint32_t kTraceGroupEdge = 8;
 constexpr uint32_t kUpdateThreads = 64;
 constexpr uint32_t kUpdateStateWords = 34;
-constexpr uint32_t kIndirectDispatchCount = 4;
+constexpr uint32_t kRadianceCacheIndirectDispatchCount = 4;
 constexpr uint32_t kProbePositionStride = 2 * sizeof(uint32_t);
 constexpr uint64_t kMaxAtlasBufferBytes = 128ull * 1024 * 1024;
 
@@ -111,7 +111,7 @@ struct RadianceCacheLayout {
     }
 };
 
-std::optional<RadianceCacheLayout> readLayout(const RenderGraphProperties& properties)
+std::optional<RadianceCacheLayout> readRadianceCacheLayout(const RenderGraphProperties& properties)
 {
     try {
         for (const auto* name : {"gridResolution", "clipmapCount", "probeResolution", "atlasProbesPerAxis", "traceBudget"}) {
@@ -228,7 +228,7 @@ private:
 
 RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileContext& context) const
 {
-    const auto layout = readLayout(properties()).value_or(RadianceCacheLayout{});
+    const auto layout = readRadianceCacheLayout(properties()).value_or(RadianceCacheLayout{});
     RenderPassReflection reflection;
     reflectLumenGlobalTraceInputs(reflection);
     const auto sparse = properties().find("sparseContinuation");
@@ -297,7 +297,7 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
         .bufferLayout("u32");
     addBuffer("traceData", "Selected world-space probes and packed tracing state", layout.probeCapacity(), 16);
     addBuffer("traceTiles", "Compacted directional trace tiles", layout.maxTraceTiles(), 8);
-    addBuffer("indirectArgs", "Per-stage dispatch arguments", kIndirectDispatchCount * 3u, 4)
+    addBuffer("indirectArgs", "Per-stage dispatch arguments", kRadianceCacheIndirectDispatchCount * 3u, 4)
         .stageAccess(RenderGraphResourceAccess::BufferIndirectRead);
     addBuffer("rawAtlas", "Unfiltered directional radiance and latest hit distance in FP16", layout.atlasTexels(), 8);
     if (properties().value("progressiveAccumulation", RenderGraphProperties(false)) == true) {
@@ -317,7 +317,7 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
 
 Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& context, std::string& log)
 {
-    const auto layout = readLayout(properties());
+    const auto layout = readRadianceCacheLayout(properties());
     if (!layout) {
         log = "Invalid Lumen Radiance Cache clipmap layout, atlas size, distance or update budget";
         return makeError(Error::InvalidArgument);

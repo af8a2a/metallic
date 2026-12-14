@@ -405,6 +405,8 @@ if(WIN32)
     target_compile_definitions(MetallicSceneTests PRIVATE NOMINMAX)
 endif()
 metallic_enable_stable_pch(MetallicSceneTests)
+set_source_files_properties(scene/Main.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+metallic_enable_unity_build(MetallicSceneTests)
 metallic_copy_openusd_runtime(MetallicSceneTests)
 metallic_copy_spdlog_runtime(MetallicSceneTests)
 
@@ -493,8 +495,12 @@ if(WIN32)
     target_compile_definitions(MetallicRHITestHarness PUBLIC NOMINMAX)
     target_compile_options(MetallicRHITestHarness PUBLIC /EHsc)
 endif()
-set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES
+    SKIP_PRECOMPILE_HEADERS ON
+    SKIP_UNITY_BUILD_INCLUSION ON
+)
 metallic_enable_stable_pch(MetallicRHITestHarness)
+metallic_enable_unity_build(MetallicRHITestHarness)
 
 function(metallic_deploy_rhi_test_runtime target_name)
     if(WIN32)
@@ -518,9 +524,10 @@ function(add_metallic_rhi_subsystem_tests target_name)
     set(object_target "${target_name}Objects")
     add_library(${object_target} OBJECT ${ARGN})
     target_link_libraries(${object_target} PRIVATE MetallicRHITestHarness)
-    if(METALLIC_USE_PCH)
+    if(METALLIC_USE_PCH AND NOT CMAKE_DISABLE_PRECOMPILE_HEADERS)
         target_precompile_headers(${object_target} REUSE_FROM MetallicRHITestHarness)
     endif()
+    metallic_enable_unity_build(${object_target})
 
     add_executable(${target_name} $<TARGET_OBJECTS:${object_target}>)
     set_target_properties(${target_name} PROPERTIES LINKER_LANGUAGE CXX)
@@ -729,6 +736,16 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsVSM
     rhi/VirtualShadowMapPropagatedMappingTests.cpp
     rhi/VirtualShadowMapLODTests.cpp
     rhi/VirtualShadowMapAcceptanceTests.cpp
+)
+
+set_source_files_properties(
+    rhi/RenderGraphTests.cpp
+    rhi/FrameContextTests.cpp
+    rhi/SurfaceCacheTests.cpp
+    rhi/StreamerTests.cpp
+    rhi/VirtualShadowMapSceneTests.cpp
+    rhi/StrandRenderingTests.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 
 # Aggregate full-suite executable reusing all subsystem OBJECT libraries (zero
@@ -1384,6 +1401,8 @@ if(WIN32)
     endif()
 endif()
 metallic_copy_spdlog_runtime(MetallicRHICPUTests)
+set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+metallic_enable_unity_build(MetallicRHICPUTests)
 add_test(NAME MetallicRHICPUTests COMMAND MetallicRHICPUTests --gtest_color=no)
 set_tests_properties(MetallicRHICPUTests PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "rhi;rhi-fast;cpu" TIMEOUT 120)
 

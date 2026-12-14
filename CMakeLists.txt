@@ -56,6 +56,11 @@ option(METALLIC_RHI_DIAGNOSTICS "Compile optional Vulkan barrier/submit observat
 option(METALLIC_BUILD_TESTS "Build Metallic test targets" ON)
 option(METALLIC_ENABLE_TRACY "Enable Tracy CPU/GPU profiling" ON)
 option(METALLIC_USE_PCH "Precompile stable STL and third-party headers for major Metallic targets" ON)
+option(METALLIC_UNITY_BUILD "Batch C++ translation units with CMake Unity Build for faster clean and CI builds" OFF)
+set(METALLIC_UNITY_BATCH_SIZE 8 CACHE STRING "Maximum C++ source files per Unity Build batch")
+if(NOT METALLIC_UNITY_BATCH_SIZE MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "METALLIC_UNITY_BATCH_SIZE must be a positive integer (got: ${METALLIC_UNITY_BATCH_SIZE})")
+endif()
 
 set(METALLIC_STABLE_PCH_HEADER "${CMAKE_SOURCE_DIR}/cmake/MetallicStablePCH.hpp")
 
@@ -68,6 +73,24 @@ function(metallic_enable_stable_pch target_name)
     target_precompile_headers(${target_name} PRIVATE
         "$<$<COMPILE_LANGUAGE:CXX>:${METALLIC_STABLE_PCH_HEADER}>"
     )
+endfunction()
+
+function(metallic_enable_unity_build target_name)
+    if(NOT METALLIC_UNITY_BUILD OR NOT TARGET "${target_name}")
+        return()
+    endif()
+    # Never apply to MetallicShaderCodegen so ShaderCompilerBuildIdentity remains invariant.
+    set_target_properties(${target_name} PROPERTIES
+        UNITY_BUILD ON
+        UNITY_BUILD_BATCH_SIZE "${METALLIC_UNITY_BATCH_SIZE}"
+    )
+    if(MSVC)
+        # Batched translation units with /Z7 and heavy templates can exceed the
+        # legacy COFF 65,536-section limit without /bigobj.
+        target_compile_options(${target_name} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>"
+        )
+    endif()
 endfunction()
 
 foreach(METALLIC_SETUP_MODULE IN ITEMS

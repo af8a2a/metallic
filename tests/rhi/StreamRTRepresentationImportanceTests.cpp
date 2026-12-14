@@ -16,6 +16,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace stream_rt_representation_importance_tests {
 using namespace render;
 
 template<typename T>
@@ -601,5 +602,6 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(StreamRTRepresentationImportanceTest);
+} // namespace stream_rt_representation_importance_tests
 } // namespace
 } // namespace metallic::tests

@@ -13,7 +13,7 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kNamedComputeABI = 0x4e43500000000004ull;
+constexpr uint64_t kVisibilityBufferMaterialNamedComputeABI = 0x4e43500000000004ull;
 
 class VisibilityBufferMaterialPass final : public ComputePass {
 public:
@@ -65,7 +65,7 @@ public:
         device_ = context.device;
         return program_.initialize(*context.device, {
             .spirv = shader.spirv,
-            .parameters = parameterAbi<NamedComputeParameters>(kNamedComputeABI),
+            .parameters = parameterAbi<NamedComputeParameters>(kVisibilityBufferMaterialNamedComputeABI),
             .debugName = "VisibilityBufferMaterial",
         }, log);
     }
@@ -124,7 +124,7 @@ private:
         const Push push{info.width, info.height, stream->visibleRecordCapacity,
             mode == "baseColor" ? 1u : mode == "normal" ? 2u : mode == "instance" ? 3u : 0u,
             {info.eye[0], info.eye[1], info.eye[2]}};
-        auto encoded = encodeNamedParameters(writer, resources, push, kNamedComputeABI);
+        auto encoded = encodeNamedParameters(writer, resources, push, kVisibilityBufferMaterialNamedComputeABI);
         if (!encoded) { return makeError(encoded.error()); }
         auto packet = program_.prepareDispatch(*encoded, (info.width + 7) / 8, (info.height + 7) / 8);
         if (!packet) { return makeError(packet.error()); }

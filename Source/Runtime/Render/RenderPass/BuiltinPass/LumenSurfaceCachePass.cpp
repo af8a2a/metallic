@@ -28,7 +28,7 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr char kShaderModule[] = "Features/DistanceField/SurfaceCacheCapture";
+constexpr char kLumenSurfaceCacheShaderModule[] = "Features/DistanceField/SurfaceCacheCapture";
 constexpr uint64_t kCaptureABI = 0x4c554d454e010001ull;
 constexpr uint64_t kResolveABI = 0x4c554d454e010113ull;
 constexpr uint64_t kEncodeDepthABI = 0x4c554d454e010104ull;
@@ -533,7 +533,7 @@ RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileCont
 
 Result<std::unique_ptr<ShaderModule>> captureShader(Device& device, const char* entry, std::string& log)
 {
-    auto shader = ShaderRegistry::instance().getShader({.moduleName = kShaderModule,
+    auto shader = ShaderRegistry::instance().getShader({.moduleName = kLumenSurfaceCacheShaderModule,
         .entryPointName = entry, .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, log);
     if (!shader) { return makeError(shader.error()); }
     return ShaderRegistry::instance().getShaderModule(device, {.spirv = shader->spirv, .debugName = entry});
@@ -666,7 +666,7 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
     const std::span<const SlangMacroDefine> rectDefines = hardwareRect ? hardwareDefines.last(1) : hardwareDefines.first(0);
     if (separateLighting()) {
         if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
-                {.moduleName = kShaderModule, .entryPointName = "surfaceCacheComposeLightingMain",
+                {.moduleName = kLumenSurfaceCacheShaderModule, .entryPointName = "surfaceCacheComposeLightingMain",
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = rectDefines},
                 {.parameters = hardwareRect ? parameterAbi<HardwareRectComposeParams>(kHardwareRectComposeABI) :
                         parameterAbi<ComposeLightingParams>(kComposeLightingABI),
@@ -676,7 +676,7 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
     }
     if (shadowedLighting()) {
         if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
-                {.moduleName = kShaderModule, .entryPointName = "surfaceCacheEncodeDepthMain",
+                {.moduleName = kLumenSurfaceCacheShaderModule, .entryPointName = "surfaceCacheEncodeDepthMain",
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
                 {.parameters = parameterAbi<EncodeDepthParams>(kEncodeDepthABI),
                     .debugName = "LumenSurfaceCacheEncodeDepth"}, encodeDepth_, log); !r) {
@@ -693,7 +693,7 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         std::vector<SlangMacroDefine> lightingDefines(hardwareLighting.begin(), hardwareLighting.end());
         if (!physical) { lightingDefines.push_back({"METALLIC_SURFACE_CACHE_AUTHORED_SUN", "1"}); }
         if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
-                {.moduleName = kShaderModule, .entryPointName = useShadows ? "surfaceCacheShadowedLightingMain" : "surfaceCacheResolveMain",
+                {.moduleName = kLumenSurfaceCacheShaderModule, .entryPointName = useShadows ? "surfaceCacheShadowedLightingMain" : "surfaceCacheResolveMain",
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = lightingDefines},
                 {.parameters = lightingAbi, .debugName = useShadows ? "LumenSurfaceCacheShadowedLighting" : "LumenSurfaceCacheResolve"},
                 cardLighting_[physical], log); !r) { return r; }

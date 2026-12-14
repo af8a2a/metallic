@@ -18,6 +18,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace vsm_allocator_tests {
 using namespace render;
 using Page = std::array<uint32_t, 4>;
 using Mapping = std::array<uint32_t, 2>;
@@ -395,5 +396,6 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapAllocatorTest);
 
+} // namespace vsm_allocator_tests
 } // namespace
 } // namespace metallic::tests

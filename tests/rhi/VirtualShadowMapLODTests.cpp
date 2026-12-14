@@ -44,6 +44,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace vsm_lod_tests {
 using namespace render;
 using Json = nlohmann::json;
 constexpr uint32_t kWidth = 193, kHeight = 157, kPixels = kWidth * kHeight;
@@ -3514,5 +3515,6 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapShadowLODFilterLightMatrixTest);
 
+} // namespace vsm_lod_tests
 } // namespace
 } // namespace metallic::tests

@@ -12,7 +12,7 @@
 namespace metallic::scene {
 namespace {
 
-constexpr std::array<char, 8> kMagic{'M', 'T', 'L', 'M', 'D', 'F', '0', '1'};
+constexpr std::array<char, 8> kMeshDistanceFieldMagic{'M', 'T', 'L', 'M', 'D', 'F', '0', '1'};
 constexpr uint32_t kMaxIndirectionDimension = 1023;
 constexpr uint32_t kBrickBytes =
     kMeshDistanceFieldBrickSize * kMeshDistanceFieldBrickSize * kMeshDistanceFieldBrickSize;
@@ -156,9 +156,9 @@ bool loadMeshDistanceField(const std::filesystem::path& path, MeshDistanceField&
     }
     const auto size = file.tellg();
     file.seekg(0);
-    std::array<char, kMagic.size()> magic{};
+    std::array<char, kMeshDistanceFieldMagic.size()> magic{};
     MeshDistanceField field;
-    if (!read(file, magic) || magic != kMagic ||
+    if (!read(file, magic) || magic != kMeshDistanceFieldMagic ||
         !read(file, field.sourceMeshIndex) || field.sourceMeshIndex < 0 ||
         !read(file, field.sourceFingerprint) ||
         !read(file, field.localBoundsMin) || !read(file, field.localBoundsMax) || !validBounds(field)) {
@@ -207,7 +207,7 @@ bool saveMeshDistanceField(const std::filesystem::path& path, const MeshDistance
         return false;
     }
     std::ofstream file(path, std::ios::binary);
-    write(file, kMagic);
+    write(file, kMeshDistanceFieldMagic);
     write(file, field.sourceMeshIndex);
     write(file, field.sourceFingerprint);
     write(file, field.localBoundsMin);

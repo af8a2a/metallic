@@ -14,7 +14,7 @@ namespace {
 
 constexpr uint64_t kProbeVisualizeABI = 0x4c554d454e090001ull;
 constexpr uint64_t kCompactProbeVisualizeABI = 0x4c554d454e090002ull;
-constexpr uint32_t kProbePositionStride = 2 * sizeof(uint32_t);
+constexpr uint32_t kProbeVisualizePositionStride = 2 * sizeof(uint32_t);
 constexpr uint32_t kProbeGatherResolution = 8;
 constexpr uint32_t kRadianceStride = 4 * sizeof(float);
 constexpr float kDefaultDistanceRange = 4.0f;
@@ -59,7 +59,7 @@ RenderPassReflection LumenProbeVisualizePass::reflect(const RenderGraphCompileCo
         kLumenFilteredProbeRGBStride : kRadianceStride;
     const uint64_t probeCount = compactAtlas ? tileCount : tileCount * kLumenScreenProbeSlotsPerTile;
     reflection.addBufferInput("probePositions", "Final Gather probe pixel positions in atlas order")
-        .buffer(probeCount * kProbePositionStride, kProbePositionStride).storageRead();
+        .buffer(probeCount * kProbeVisualizePositionStride, kProbeVisualizePositionStride).storageRead();
     if (compactAtlas) {
         reflection.addBufferInput("probeOrigins", "Logical tile and candidate slot for each packed probe")
             .buffer(tileCount * sizeof(uint32_t), sizeof(uint32_t)).storageRead();
@@ -163,7 +163,7 @@ Result<> LumenProbeVisualizePass::execute(RenderGraphExecutionContext& context)
     const auto probeDistance = context.inputBuffer("probeDistance");
     const auto probeRadiance = context.inputBuffer("probeRadiance");
     const auto filteredProbeRadiance = context.inputBuffer("filteredProbeRadiance");
-    const uint64_t probeCount = compactAtlas_ ? probePositions.desc().size / kProbePositionStride :
+    const uint64_t probeCount = compactAtlas_ ? probePositions.desc().size / kProbeVisualizePositionStride :
         tileCount * kLumenScreenProbeSlotsPerTile;
     const uint64_t distanceBytes = probeDistance.desc().size;
     const uint64_t rayCount = distanceBytes / sizeof(float);
@@ -211,7 +211,7 @@ Result<> LumenProbeVisualizePass::execute(RenderGraphExecutionContext& context)
         };
         const uint32_t filteredRadianceStride = compactFilteredRadiance_ ? kLumenFilteredProbeRGBStride : kRadianceStride;
         if (probeCount < tileCount || probeCount > tileCount * kLumenScreenProbeSlotsPerTile ||
-            !matches(probePositions.desc(), probeCount, kProbePositionStride) ||
+            !matches(probePositions.desc(), probeCount, kProbeVisualizePositionStride) ||
             !matches(filteredProbeRadiance.desc(), probeCount * kProbeGatherResolution * kProbeGatherResolution,
                 filteredRadianceStride) ||
             !matches(origins.desc(), probeCount, sizeof(uint32_t)) ||

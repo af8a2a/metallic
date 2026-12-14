@@ -12,7 +12,7 @@
 namespace metallic::render {
 namespace {
 
-uint64_t alignUp(uint64_t value, uint64_t alignment)
+uint64_t alignResidencyUp(uint64_t value, uint64_t alignment)
 {
     if (alignment <= 1) {
         return value;
@@ -80,7 +80,7 @@ bool MeshletStreamStorage::initialize(
         reset();
         return false;
     }
-    capacityBytes_ = alignUp(capacityBytes, alignmentBytes_);
+    capacityBytes_ = alignResidencyUp(capacityBytes, alignmentBytes_);
     if (capacityBytes_ > maxCapacityBytes) {
         reason = "MeshletStreamStorage aligned byte budget exceeds the configured address limit";
         reset();
@@ -116,7 +116,7 @@ MeshletStreamStorageAllocation MeshletStreamStorage::allocate(uint64_t byteSize,
         first = freeBlocks_.size();
         for (size_t i = 0; i < freeBlocks_.size(); ++i) {
             const auto& block = freeBlocks_[i];
-            const uint64_t offset = alignUp(block.offset, alignmentBytes_);
+            const uint64_t offset = alignResidencyUp(block.offset, alignmentBytes_);
             if (offset < block.offset || offset - block.offset > block.size) { continue; }
             const uint64_t available = block.size - (offset - block.offset);
             if (available >= alignedSize && available < smallest) {
@@ -128,7 +128,7 @@ MeshletStreamStorageAllocation MeshletStreamStorage::allocate(uint64_t byteSize,
     }
     for (size_t index = first; index < freeBlocks_.size(); ++index) {
         FreeBlock& block = freeBlocks_[index];
-        const uint64_t alignedOffset = alignUp(block.offset, alignmentBytes_);
+        const uint64_t alignedOffset = alignResidencyUp(block.offset, alignmentBytes_);
         if (alignedOffset < block.offset) {
             continue;
         }
@@ -220,7 +220,7 @@ uint64_t MeshletStreamStorage::allocationSize(uint64_t byteSize) const
     if (byteSize == 0 || byteSize > UINT64_MAX - (alignmentBytes_ - 1u)) {
         return 0;
     }
-    return alignUp(byteSize, alignmentBytes_);
+    return alignResidencyUp(byteSize, alignmentBytes_);
 }
 
 bool MeshletStreamStorage::canAllocate(uint64_t byteSize) const
@@ -238,7 +238,7 @@ void MeshletStreamStorage::updateFreeBlockBounds() const
     largestAllocatableBytes_ = 0;
     for (const FreeBlock& block : freeBlocks_) {
         largestFreeBlockBytes_ = std::max(largestFreeBlockBytes_, block.size);
-        const uint64_t alignedOffset = alignUp(block.offset, alignmentBytes_);
+        const uint64_t alignedOffset = alignResidencyUp(block.offset, alignmentBytes_);
         if (alignedOffset < block.offset) {
             continue;
         }
@@ -278,7 +278,7 @@ bool MeshletStreamResidencyManager::initialize(
         return false;
     }
 
-    const uint64_t defaultStride = alignUp(desc.asset->maxPagePayloadBytes(), 256);
+    const uint64_t defaultStride = alignResidencyUp(desc.asset->maxPagePayloadBytes(), 256);
     const uint64_t legacyStride = desc.pageStride != 0 ? desc.pageStride : defaultStride;
     uint64_t maxResidentBytes = desc.maxResidentBytes;
     if (maxResidentBytes == 0) {

@@ -24,6 +24,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace fiber_material_tests {
 using namespace render;
 using Float4 = std::array<float, 4>;
 constexpr uint32_t kLanes = 4096, kSlots = 16;
@@ -780,5 +781,6 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(FiberAssetRenderingTest);
 #endif
+} // namespace fiber_material_tests
 } // namespace
 } // namespace metallic::tests

@@ -26,6 +26,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace ray_material_tests {
 using namespace render;
 struct ProbeParameters
 {
@@ -728,5 +729,6 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(RayMaterialQueueSceneRegressionTest);
+} // namespace ray_material_tests
 } // namespace
 } // namespace metallic::tests

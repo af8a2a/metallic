@@ -18,7 +18,7 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kNamedComputeABI = 0x4e43500000000005ull;
+constexpr uint64_t kStreamlineDLSSRRNamedComputeABI = 0x4e43500000000005ull;
 
 struct DLSSRRCameraSnapshot {
     float eye[3] = {};
@@ -307,7 +307,7 @@ public:
             if (!result) { log = shader.diagnostics; return result; }
             result = guideResolve_.initialize(*context.device, {
                 .spirv = shader.spirv,
-                .parameters = parameterAbi<NamedComputeParameters>(kNamedComputeABI),
+                .parameters = parameterAbi<NamedComputeParameters>(kStreamlineDLSSRRNamedComputeABI),
                 .debugName = "UpscalerGuideResolve",
             }, log);
             if (!result) { return result; }
@@ -751,7 +751,7 @@ private:
         resources.inputDepth = writer.sampledImageHandle(z);
         resources.outputMotion = writer.storageImageHandle(context.outputTexture("motionVectors").view());
         resources.outputDepth = writer.storageImageHandle(context.outputTexture("depth").view());
-        auto encoded = encodeNamedParameters(writer, resources, jitter, kNamedComputeABI);
+        auto encoded = encodeNamedParameters(writer, resources, jitter, kStreamlineDLSSRRNamedComputeABI);
         if (!encoded) { return makeError(encoded.error()); }
         return guideResolve_.dispatch(command, *encoded,
             (context.width() + 7) / 8, (context.height() + 7) / 8);

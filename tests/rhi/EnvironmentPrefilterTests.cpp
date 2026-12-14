@@ -26,6 +26,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace environment_prefilter_tests {
 constexpr uint32_t kWidth = 256, kHeight = 128, kLayers = 8;
 constexpr uint32_t kTexels = kWidth * kHeight * kLayers;
 constexpr uint32_t kSamplingCasesPerLayer = 256;
@@ -513,5 +514,6 @@ METALLIC_REGISTER_RHI_TEST(EnvironmentPrefilterImpulseTest);
 METALLIC_REGISTER_RHI_TEST(EnvironmentPrefilterTextureSamplingTest);
 METALLIC_REGISTER_RHI_TEST(EnvironmentLDRColorSpaceTest);
 METALLIC_REGISTER_RHI_TEST(EnvironmentPrefilterCaptureViewTest);
+} // namespace environment_prefilter_tests
 } // namespace
 } // namespace metallic::tests

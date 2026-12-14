@@ -1109,5 +1109,6 @@ METALLIC_REGISTER_RHI_TEST(DebugControlCaptureTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlObserverLifecycleTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlCheckpointDiscoveryTest);
 METALLIC_REGISTER_RHI_TEST(DebugControlTextureTest);
+#undef DEBUG_REQUIRE
 } // namespace
 } // namespace metallic::tests

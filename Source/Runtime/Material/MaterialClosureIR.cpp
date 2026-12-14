@@ -11,11 +11,11 @@
 
 namespace metallic::render {
 namespace {
-void require(bool condition, const char* message)
+void requireClosureIR(bool condition, const char* message)
 {
     if (!condition) { throw std::invalid_argument(message); }
 }
-void require(bool condition, const std::string& message)
+void requireClosureIR(bool condition, const std::string& message)
 {
     if (!condition) { throw std::invalid_argument(message); }
 }
@@ -41,12 +41,12 @@ std::string describeClosureNode(uint32_t closureIndex, const MaterialClosureNode
 }
 uint32_t add(uint32_t a, uint32_t b)
 {
-    require(b <= std::numeric_limits<uint32_t>::max() - a, "Closure IR complexity overflow");
+    requireClosureIR(b <= std::numeric_limits<uint32_t>::max() - a, "Closure IR complexity overflow");
     return a + b;
 }
 void checkRange(float& value, float low, float high, const char* message)
 {
-    require(std::isfinite(value) && value >= low && value <= high, message);
+    requireClosureIR(std::isfinite(value) && value >= low && value <= high, message);
     if (value == 0.0f) { value = 0.0f; }
 }
 MaterialSlabRecord dielectricSlab(MaterialDielectricCoat& coat)
@@ -176,7 +176,7 @@ uint32_t validateReducedBranchCustomKernel(std::span<const MaterialClosureNode> 
         } else {
             const uint32_t leftKernel = kernels[node.operands[0]];
             const uint32_t rightKernel = kernels[node.operands[1]];
-            require(leftKernel == rightKernel,
+            requireClosureIR(leftKernel == rightKernel,
                 "DualSlabClosure: cannot reduce mixed custom closure kernels at " + describeClosureNode(id, node));
             kernels[id] = leftKernel;
         }
@@ -212,7 +212,7 @@ ReducedSlabBranch evaluateReducedBranch(std::span<const MaterialClosureNode> nod
 
 MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode> nodes, uint32_t root)
 {
-    require(!nodes.empty() && nodes.size() <= 4096 && root < nodes.size(), "Invalid Closure IR size/root (safety limit 4096 nodes)");
+    requireClosureIR(!nodes.empty() && nodes.size() <= 4096 && root < nodes.size(), "Invalid Closure IR size/root (safety limit 4096 nodes)");
     MaterialClosureIR result;
     std::vector<uint32_t> remap(nodes.size(), ~0u);
     // Requiring children before parents rejects cycles without recursion.
@@ -221,12 +221,12 @@ MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode>
     for (size_t i = root + 1; i-- > 0;) {
         if (!live[i]) { continue; }
         const auto& node = nodes[i];
-        require(node.op == MaterialClosureOp::Slab || node.op == MaterialClosureOp::Mix || node.op == MaterialClosureOp::Layer,
+        requireClosureIR(node.op == MaterialClosureOp::Slab || node.op == MaterialClosureOp::Mix || node.op == MaterialClosureOp::Layer,
             "Unknown Closure IR operator");
         if (node.op != MaterialClosureOp::Slab) {
-            require(!node.dielectricCoat, "Dielectric coat must be a Slab leaf");
+            requireClosureIR(!node.dielectricCoat, "Dielectric coat must be a Slab leaf");
             for (uint32_t child : node.operands) {
-                require(child < i, "Closure IR operands must precede their parent");
+                requireClosureIR(child < i, "Closure IR operands must precede their parent");
                 live[child] = true;
             }
         }
@@ -268,7 +268,7 @@ MaterialClosureIR MaterialClosureIR::create(std::span<const MaterialClosureNode>
             checkRange(node.slab.f90FuzzWeight[3], 0.0f, 1.0f, "Slab fuzzWeight must be finite and in [0,1]");
             checkRange(node.slab.opticalDepthFuzzRoughness[3], 0.0f, 1.0f, "Slab fuzzRoughness must be finite and in [0,1]");
             const float rawKernel = node.slab.fuzzColor[3];
-            require(std::isfinite(rawKernel) && rawKernel == std::floor(rawKernel) &&
+            requireClosureIR(std::isfinite(rawKernel) && rawKernel == std::floor(rawKernel) &&
                 rawKernel >= 0.0f && rawKernel <= static_cast<float>(kSlabCustomKernelMax),
                 "Slab customKernel ID must be a supported audited kernel");
             const uint32_t customKernel = static_cast<uint32_t>(rawKernel);
@@ -396,24 +396,24 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
     }
     const bool coated = std::any_of(nodes.begin(), nodes.end(), [](const auto& node) { return node.dielectricCoat.has_value(); });
     if (coated) {
-        require(root.op == MaterialClosureOp::Layer && metric.closureRecordCount == 2 && metric.operatorCount == 1,
+        requireClosureIR(root.op == MaterialClosureOp::Layer && metric.closureRecordCount == 2 && metric.operatorCount == 1,
             "DualSlabClosure: dielectric coat requires exactly one Layer with two leaves, no subtree reduction (at " +
             describeClosureNode(rootIndex, root) + ")");
         const auto& top = nodes[root.operands[0]];
         const auto& base = nodes[root.operands[1]];
-        require(top.dielectricCoat && !base.dielectricCoat,
+        requireClosureIR(top.dielectricCoat && !base.dielectricCoat,
             "DualSlabClosure: dielectric coat must be the top leaf of Layer (at " +
             describeClosureNode(rootIndex, root) + ")");
-        require(top.normalBasis == base.normalBasis,
+        requireClosureIR(top.normalBasis == base.normalBasis,
             "DualSlabClosure: dielectric coat and substrate must share a normal basis (at " +
             describeClosureNode(root.operands[1], base) + ")");
         const auto& s = base.slab;
         for (size_t c = 0; c < 3; ++c) {
-            require(s.f0Anisotropy[c] == 0 && s.f90FuzzWeight[c] == 0 && s.f90FuzzWeight[3] == 0,
+            requireClosureIR(s.f0Anisotropy[c] == 0 && s.f90FuzzWeight[c] == 0 && s.f90FuzzWeight[3] == 0,
                 "DualSlabClosure: dielectric coat requires a diffuse substrate without specular or fuzz lobes (at " +
                 describeClosureNode(root.operands[1], base) + ")");
         }
-        require(s.fuzzColor[3] == 0.0f,
+        requireClosureIR(s.fuzzColor[3] == 0.0f,
             "DualSlabClosure: dielectric coat requires a standard Lambertian diffuse substrate without custom closure kernels (at " +
             describeClosureNode(root.operands[1], base) + ")");
     }
@@ -426,7 +426,7 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
     } else {
         const auto& a = nodes[root.operands[0]];
         const auto& b = nodes[root.operands[1]];
-        require(metric.normalBasisCount <= 2,
+        requireClosureIR(metric.normalBasisCount <= 2,
             "DualSlabClosure supports at most two normal bases (at " + describeClosureNode(rootIndex, root) + ")");
         if (a.op != MaterialClosureOp::Slab) { (void)validateReducedBranchCustomKernel(nodes, root.operands[0]); }
         if (b.op != MaterialClosureOp::Slab) { (void)validateReducedBranchCustomKernel(nodes, root.operands[1]); }
@@ -440,7 +440,7 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
         metric.reduced = (a.op != MaterialClosureOp::Slab) || (b.op != MaterialClosureOp::Slab);
         metric.payloadBytes = 224; // 2x SlabRecord (160) + 2x float4 normal (32) + float4 tangent (16) + float4 control (16).
     }
-    require(metric.payloadBytes <= profile.maxPayloadBytes,
+    requireClosureIR(metric.payloadBytes <= profile.maxPayloadBytes,
         "RealtimeBackendProfile: maxPayloadBytes exceeded (" + std::to_string(metric.payloadBytes) + " > " +
         std::to_string(profile.maxPayloadBytes) + "; offending " + describeClosureNode(rootIndex, root) + ")");
     result.complexity = metric;

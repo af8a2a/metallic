@@ -24,6 +24,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace clas_template_encoding_tests {
 using namespace render;
 using Json = bench::Json;
 constexpr uint32_t kPatchCount = 2048;
@@ -1073,5 +1074,6 @@ private:
 };
 METALLIC_REGISTER_RHI_TEST(CLASTemplateTraversalTest);
 
+} // namespace clas_template_encoding_tests
 } // namespace
 } // namespace metallic::tests

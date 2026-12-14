@@ -31,7 +31,7 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kNamedComputeABI = 0x4e43500000000003ull;
+constexpr uint64_t kGPUDrivenStreamNamedComputeABI = 0x4e43500000000003ull;
 
 std::filesystem::path pathFromProperties(
     const RenderGraphProperties& props,
@@ -1299,7 +1299,7 @@ private:
             device,
             ComputeKernelDesc{
                 .spirv = compileResult.spirv,
-                .parameters = parameterAbi<NamedComputeParameters>(kNamedComputeABI),
+                .parameters = parameterAbi<NamedComputeParameters>(kGPUDrivenStreamNamedComputeABI),
                 .debugName = "GPUDrivenStreamAssetPass RTAS visualization",
             },
             log);
@@ -1519,7 +1519,7 @@ private:
         resources.scene = writer.accelerationStructure(streamRuntime_->accelerationStructure()).value;
         resources.output = writer.storageImageHandle(color.view());
         resources.view = writer.buffer(*viewBuffer);
-        auto encoded = encodeNamedParameters(writer, resources, push, kNamedComputeABI);
+        auto encoded = encodeNamedParameters(writer, resources, push, kGPUDrivenStreamNamedComputeABI);
         if (!encoded) { return makeError(encoded.error()); }
         return rayQueryProgram_.dispatch(context.commandBuffer(), *encoded,
             (context.width() + 7u) / 8u, (context.height() + 7u) / 8u);

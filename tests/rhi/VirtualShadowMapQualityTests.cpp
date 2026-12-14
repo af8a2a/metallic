@@ -27,6 +27,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace vsm_quality_tests {
 using namespace render;
 using Json = nlohmann::json;
 using Point = std::array<double, 3>;
@@ -4980,6 +4981,7 @@ METALLIC_REGISTER_RHI_TEST(VirtualShadowMapPropagatedMappingMixedEquivalenceTest
 
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapQualityTest);
 
+} // namespace vsm_quality_tests
 } // namespace
 } // namespace metallic::tests
 

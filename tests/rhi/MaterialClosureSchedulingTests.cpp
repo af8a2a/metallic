@@ -16,6 +16,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace material_closure_scheduling_tests {
 using namespace render;
 using Float4 = std::array<float, 4>;
 using UInt2 = std::array<uint32_t, 2>;
@@ -340,5 +341,6 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(MaterialClosureSchedulingTest);
+} // namespace material_closure_scheduling_tests
 } // namespace
 } // namespace metallic::tests
