@@ -302,6 +302,16 @@ public:
                 }
                 std::array<uint32_t, 32> stats{}; stats[5] = fixture.overflow;
                 upload(*pages, entries.data(), entries.size() * sizeof(entries[0]));
+                std::vector<std::array<uint32_t, 4>> previousTail(totalPages);
+                {
+                    pages->invalidate();
+                    const void* preData = pages->map();
+                    check(preData != nullptr, "Pre-dispatch tail map");
+                    std::memcpy(previousTail.data(),
+                        static_cast<const std::byte*>(preData) + entries.size() * sizeof(entries[0]),
+                        previousTail.size() * sizeof(previousTail[0]));
+                    pages->unmap();
+                }
                 const bool checkWorldCoverage = std::string_view(fixture.name) == "physical-address-remap";
                 if (checkWorldCoverage) {
                     auto* data = static_cast<std::byte*>(pages->map());
@@ -418,7 +428,20 @@ public:
                 };
                 std::vector<std::array<uint32_t,4>> expectedMappings(totalPages);
                 uint32_t packedPhysicalXYVerified = 0;
+                uint32_t deadLocalSlotsPreserved = 0;
                 for (uint32_t page = 0; page < totalPages; ++page) {
+                    const uint32_t level = page / stride, local = page % stride;
+                    const uint32_t localAxis = std::max(1u, fixture.axis >> level);
+                    const bool activeSlot = fixture.lightType == 0u || page + 1u == totalPages ||
+                        local < localAxis * localAxis;
+                    if (!activeSlot) {
+                        // Dead local mip slots are skipped by vsmLocalBlockDead / vsmLocalPageSlotActive.
+                        expectedMappings[page] = previousTail[page];
+                        check(actualMappings[page] == previousTail[page], std::string(fixture.name) +
+                            ": dead local mip slot was unexpectedly modified at page " + std::to_string(page));
+                        ++deadLocalSlotsPreserved;
+                        continue;
+                    }
                     expectedMappings[page] = expectedMapping(page);
                     auto packed = expectedMappings[page];
                     if (fixture.lightType == 0u && packed[0] != UINT32_MAX) {
@@ -429,6 +452,10 @@ public:
                     }
                     check(actualMappings[page] == packed, std::string(fixture.name) +
                         ": integer mapping oracle mismatch at page " + std::to_string(page));
+                }
+                if (fixture.lightType != 0u && fixture.axis > 1u) {
+                    check(deadLocalSlotsPreserved > 0u, std::string(fixture.name) +
+                        ": expected dead local mip slots to remain untouched");
                 }
                 const auto project = [&](uint32_t level, const auto& position) {
                     const auto& transform = transforms[level];

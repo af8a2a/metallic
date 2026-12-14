@@ -4478,6 +4478,18 @@ public:
                         }
                         for (uint32_t c = 0; c < kVirtualShadowMapWorkCounterCount; ++c) {
                             if (c == kVSMWorkMarkPageRequests || c == kVSMWorkMarkReceiverMaskAtomicOrs) { continue; }
+                            if (c == kVSMWorkRasterClearedPages) {
+                                // Standalone cold frames use an attachment clear (0 clear-shader pages);
+                                // the shared physical pool clears newly dirty pages through vsmClearMeshMain.
+                                const uint64_t dirtyTotal = uint64_t(lightsSnap.statistics[0][16]) + lightsSnap.statistics[0][21];
+                                require(singleSnap.workload[c] <= dirtyTotal && lightsSnap.workload[0][c] <= dirtyTotal,
+                                    phase + ": rasterClearedPages exceeds admitted dirty pages");
+                                if (frame == 1u) {
+                                    require(singleSnap.workload[c] == 0u && lightsSnap.workload[0][c] == 0u,
+                                        phase + ": warm cached frame unexpectedly cleared pages");
+                                }
+                                continue;
+                            }
                             require(singleSnap.workload[c] == lightsSnap.workload[0][c],
                                 phase + ": single-face vs lights workload mismatch at counter " +
                                 std::string(kVirtualShadowMapWorkCounterNames[c]));
