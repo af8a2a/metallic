@@ -3167,12 +3167,10 @@ public:
                 ACCESS_REQUIRE(render::detail::recordGraphAccessPostBarriers(*otherCmd, slicePlan->passes[0], bindings, queues));
                 ACCESS_REQUIRE(otherCmd->end());
                 render::CommandBuffer* rawOther = otherCmd.get();
-                render::SubmissionReceipt producerReceipt;
-                ACCESS_REQUIRE(otherTracker.submit({.commandBuffers = {&rawOther, 1}}, frame0)
-                    .transform([&](auto r) { producerReceipt = std::move(r); }));
+                ACCESS_REQUIRE(otherTracker.submit({.commandBuffers = {&rawOther, 1}}, frame0));
 
                 std::vector<render::SemaphoreSubmitDesc> waitSemaphores;
-                ACCESS_REQUIRE(producerReceipt.completion.appendWaits(waitSemaphores));
+                ACCESS_REQUIRE(frame0.completion().appendWaits(waitSemaphores));
                 render::RenderFrameContext frame1(1);
                 ACCESS_REQUIRE(frame1.begin(1));
                 ACCESS_REQUIRE(pool->reset());
