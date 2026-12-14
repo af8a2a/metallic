@@ -2,6 +2,7 @@
 #include "Runtime/Render/Profiling/NsightReplayProtocol.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -34,6 +35,41 @@ namespace {
 
 #if defined(METALLIC_HAS_NSIGHT_GPU_TRACE)
 bool gExternalGpuTraceActive = false;
+#endif
+
+#if defined(_WIN32) && (METALLIC_HAS_NSIGHT_GRAPHICS_CAPTURE || defined(METALLIC_HAS_NSIGHT_GPU_TRACE))
+bool verifyCurrentProcessMediumIntegrity(std::string& error)
+{
+    alignas(TOKEN_MANDATORY_LABEL) std::array<BYTE, TOKEN_INTEGRITY_LEVEL_MAX_SIZE> integrityInfo{};
+    DWORD bytesWritten = 0;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenIntegrityLevel, integrityInfo.data(),
+            static_cast<DWORD>(integrityInfo.size()), &bytesWritten)) {
+        error = "GetTokenInformation(TokenIntegrityLevel) failed with Win32 error " +
+            std::to_string(GetLastError());
+        return false;
+    }
+    const auto* integrity = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(integrityInfo.data());
+    const PSID sid = integrity->Label.Sid;
+    if (sid == nullptr || !IsValidSid(sid)) {
+        error = "Process TokenIntegrityLevel returned an invalid SID";
+        return false;
+    }
+    const UCHAR subAuthorityCount = *GetSidSubAuthorityCount(sid);
+    if (subAuthorityCount == 0) {
+        error = "Process TokenIntegrityLevel SID has no sub-authority";
+        return false;
+    }
+    const DWORD rid = *GetSidSubAuthority(sid, subAuthorityCount - 1);
+    if (rid < SECURITY_MANDATORY_MEDIUM_RID) {
+        error = "Nsight capture target process TokenIntegrityLevel is below Medium (RID " +
+            std::to_string(rid) + " < " + std::to_string(SECURITY_MANDATORY_MEDIUM_RID) +
+            "); HTML reports and .cache/scene-streams writes will fail. Stage the executable "
+            "and sibling DLLs via byte-copy into a fresh Medium-integrity directory using "
+            "Tools/Perf/NsightCaptureStaging.py.";
+        return false;
+    }
+    return true;
+}
 #endif
 
 #if METALLIC_HAS_NSIGHT_GRAPHICS_CAPTURE
@@ -204,6 +240,11 @@ bool beginExternalNsightGpuTrace(std::string& error)
         error = "GPU Trace cannot share a process with Graphics Capture";
         return false;
     }
+#ifdef _WIN32
+    if (!verifyCurrentProcessMediumIntegrity(error)) {
+        return false;
+    }
+#endif
     auto result = vulkan::initializeNsightTrace();
     if (result == NGFX_Result_Success) {
         result = vulkan::startNsightTrace();
@@ -421,6 +462,13 @@ bool NsightGraphicsCapture::initializeBeforeGraphics(
         return false;
     }
     mode_ = requestedMode;
+
+#ifdef _WIN32
+    std::string integrityError;
+    if (!verifyCurrentProcessMediumIntegrity(integrityError)) {
+        return fail(std::move(integrityError), &error);
+    }
+#endif
 
     installationRoot_ = config.installationRoot.empty()
         ? defaultInstallationRoot()
