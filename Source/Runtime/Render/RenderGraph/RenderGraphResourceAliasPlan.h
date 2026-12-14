@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/GAPI/RHITypes.h"
+#include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,17 @@
 namespace metallic::render::detail {
 
 inline constexpr size_t kNoGraphResourceAliasSlot = std::numeric_limits<size_t>::max();
+
+struct GraphResourceAliasSubresourceUse {
+    size_t pass = 0;
+    bool writes = false;
+    bool reads = false;
+    // True when this pass completely initializes/overwrites its subrange
+    // without relying on prior physical memory contents.
+    bool initializes = false;
+    BufferRange bufferRange;
+    RenderGraphTextureSubresourceRange textureRange;
+};
 
 // Resource is the caller's canonical logical resource index. The uses include
 // its producer and every consumer, including inputs that alias the same output.
@@ -25,6 +37,14 @@ struct GraphResourceAliasCandidate {
     uint64_t alignment = 0;
     uint32_t memoryTypeBits = 0;
     bool eligible = false;
+    // Optional subresource domain and per-pass subresource uses. When empty,
+    // legacy whole-resource single-producer validation applies.
+    RenderGraphResourceType resourceType = RenderGraphResourceType::Texture2D;
+    uint64_t logicalBufferSize = 0;
+    uint32_t mipCount = 1;
+    uint32_t layerCount = 1;
+    TextureAspectBits aspects = TextureAspectBits::Color;
+    std::vector<GraphResourceAliasSubresourceUse> subresourceUses;
 };
 
 struct GraphResourceAliasDependency {
@@ -49,6 +69,9 @@ struct GraphResourceAliasHandoff {
     // pass to its completed join segment, including any GPU fork/branches.
     std::vector<size_t> predecessors;
     size_t activationPass = 0;
+    // All minimal (earliest) uses of afterResource that must order after
+    // predecessors and perform alias memory barriers before first touch.
+    std::vector<size_t> activationPasses;
 };
 
 struct GraphResourceAliasPlan {
@@ -64,8 +87,11 @@ struct GraphResourceAliasPlan {
 };
 
 // Pure CPU planning, independent of queue selection or native allocation.
-// Uses may be unordered or repeated; they are normalized. Each eligible
-// candidate must have one producer use that precedes all its consumer uses.
+// Uses may be unordered or repeated; they are normalized. Each whole-resource
+// eligible candidate must have one producer use that precedes all its consumer
+// uses. Subresource candidates may initialize disjoint subranges across
+// multiple passes, and are admitted only when every read/partial-write subrange
+// is proven initialized without unordered overlapping writers.
 // Only a strict happens-before relation permits reuse: CPU pass indices, queue
 // hints and DAG depth never introduce ordering between independent branches.
 Result<GraphResourceAliasPlan> buildGraphResourceAliasPlan(size_t passCount,

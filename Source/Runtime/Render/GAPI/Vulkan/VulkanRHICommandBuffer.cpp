@@ -103,6 +103,17 @@ const void* CommandBuffer::deviceIdentity() const
     return impl_ ? impl_->device : nullptr;
 }
 
+bool Queue::sameQueueFamily(const Queue& other) const
+{
+    return impl_ && other.impl_ && impl_->device == other.impl_->device &&
+        impl_->familyIndex == other.impl_->familyIndex;
+}
+
+uint32_t Queue::queueFamilyIdentity() const
+{
+    return impl_ ? impl_->familyIndex : UINT32_MAX;
+}
+
 
 METALLIC_RHI_HANDLE_CONSTRUCTORS(CommandBuffer)
 
@@ -399,6 +410,189 @@ Result<> CommandBuffer::synchronize(const BarrierDesc& desc)
     vulkan::recordBarrier(impl_->device->functions, impl_->device->device, impl_->commandBuffer, dependency, &desc);
     auto& stats = impl_->synchronizationStats;
     ++stats.calls; stats.memoryBarriers += memory.size(); stats.imageTransitions += images.size(); stats.coalescedResources += coalesced;
+    return {};
+}
+
+Result<> CommandBuffer::synchronizeQueueOwnership(const QueueOwnershipBarrierDesc& desc)
+{
+    if (!validCommandRecording(impl_.get(), recording_) ||
+        desc.textures.size() > UINT32_MAX || desc.buffers.size() > UINT32_MAX) {
+        return makeError(Error::InvalidArgument);
+    }
+    if (desc.textures.empty() && desc.buffers.empty()) {
+        return {};
+    }
+
+    const auto support = syncSupport(*impl_->device, impl_->queueFlags);
+    const auto validScope = [&](SyncScope scope) { return vulkan::validScope(scope, support); };
+    const auto emptyScope = [](SyncScope scope) {
+        return scope.stages == PipelineStageBits::None && scope.access == AccessBits::None;
+    };
+    const auto layoutValidOnQueue = [](VkImageLayout layout, VkQueueFlags flags) {
+        switch (layout) {
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+            return (flags & VK_QUEUE_GRAPHICS_BIT) != 0;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            return (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0;
+        default:
+            return true;
+        }
+    };
+    const auto validateOwnershipPair = [&](Queue* sourceQueue, Queue* destinationQueue,
+        SyncScope before, SyncScope after, uint32_t& outSourceFamily, uint32_t& outDestinationFamily,
+        VkQueueFlags& outSourceFlags, VkQueueFlags& outDestinationFlags) -> Result<> {
+        if (!sourceQueue || !sourceQueue->impl_ || !destinationQueue || !destinationQueue->impl_ ||
+            sourceQueue->impl_->device != impl_->device ||
+            destinationQueue->impl_->device != impl_->device) {
+            return makeError(Error::InvalidArgument);
+        }
+        const uint32_t sourceFamily = sourceQueue->impl_->familyIndex;
+        const uint32_t destinationFamily = destinationQueue->impl_->familyIndex;
+        if (sourceFamily == destinationFamily) {
+            return makeError(Error::InvalidArgument);
+        }
+        const bool isRelease = impl_->queueFamilyIndex == sourceFamily;
+        const bool isAcquire = impl_->queueFamilyIndex == destinationFamily;
+        if (!isRelease && !isAcquire) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (isRelease) {
+            if (!emptyScope(after) || !validScope(before)) {
+                return makeError(Error::InvalidArgument);
+            }
+        } else {
+            if (!emptyScope(before) || !validScope(after)) {
+                return makeError(Error::InvalidArgument);
+            }
+        }
+        outSourceFamily = sourceFamily;
+        outDestinationFamily = destinationFamily;
+        outSourceFlags = sourceQueue->impl_->queueFlags;
+        outDestinationFlags = destinationQueue->impl_->queueFlags;
+        return {};
+    };
+
+    std::vector<VkImageMemoryBarrier2> images;
+    images.reserve(desc.textures.size());
+    for (const auto& barrier : desc.textures) {
+        uint32_t sourceFamily = 0;
+        uint32_t destinationFamily = 0;
+        VkQueueFlags sourceFlags = 0;
+        VkQueueFlags destinationFlags = 0;
+        if (auto valid = validateOwnershipPair(barrier.sourceQueue, barrier.destinationQueue,
+                barrier.before, barrier.after, sourceFamily, destinationFamily,
+                sourceFlags, destinationFlags); !valid) {
+            return valid;
+        }
+        if (!barrier.texture || !barrier.texture->impl_ ||
+            barrier.texture->impl_->device != impl_->device) {
+            return makeError(Error::InvalidArgument);
+        }
+        const auto& texture = *barrier.texture->impl_;
+        if (!barrier.range.valid(texture.desc.mipCount, texture.desc.layerCount)) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (detail::queueFamiliesForAccess(*impl_->device, texture.desc.queueAccess).size() > 1) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (barrier.oldLayout == TextureLayout::Undefined || barrier.oldLayout > TextureLayout::General ||
+            barrier.newLayout == TextureLayout::Undefined || barrier.newLayout > TextureLayout::General) {
+            return makeError(Error::InvalidArgument);
+        }
+        const VkImageLayout oldLayout =
+            imageLayout(barrier.oldLayout, impl_->device->vulkanCapabilities.unifiedImageLayouts);
+        const VkImageLayout newLayout =
+            imageLayout(barrier.newLayout, impl_->device->vulkanCapabilities.unifiedImageLayouts);
+        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED || newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+            !layoutValidOnQueue(oldLayout, sourceFlags) || !layoutValidOnQueue(newLayout, sourceFlags) ||
+            !layoutValidOnQueue(oldLayout, destinationFlags) || !layoutValidOnQueue(newLayout, destinationFlags)) {
+            return makeError(Error::InvalidArgument);
+        }
+        const auto before = scopeInfo(barrier.before);
+        const auto after = scopeInfo(barrier.after);
+        images.push_back({
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = before.stage,
+            .srcAccessMask = before.access,
+            .dstStageMask = after.stage,
+            .dstAccessMask = after.access,
+            .oldLayout = oldLayout,
+            .newLayout = newLayout,
+            .srcQueueFamilyIndex = sourceFamily,
+            .dstQueueFamilyIndex = destinationFamily,
+            .image = texture.image,
+            .subresourceRange = {
+                aspectForFormat(texture.desc.format),
+                barrier.range.baseMip,
+                barrier.range.mipCount,
+                barrier.range.baseLayer,
+                barrier.range.layerCount,
+            },
+        });
+    }
+
+    std::vector<VkBufferMemoryBarrier2> buffers;
+    buffers.reserve(desc.buffers.size());
+    for (const auto& barrier : desc.buffers) {
+        uint32_t sourceFamily = 0;
+        uint32_t destinationFamily = 0;
+        VkQueueFlags sourceFlags = 0;
+        VkQueueFlags destinationFlags = 0;
+        if (auto valid = validateOwnershipPair(barrier.sourceQueue, barrier.destinationQueue,
+                barrier.before, barrier.after, sourceFamily, destinationFamily,
+                sourceFlags, destinationFlags); !valid) {
+            return valid;
+        }
+        auto* allocation = detail::BufferAddressCommandAccess::allocation(barrier.buffer);
+        if (!allocation || allocation->device != impl_->device ||
+            allocation->buffer == VK_NULL_HANDLE || barrier.buffer.size() == 0 ||
+            barrier.buffer.offset() > allocation->desc.size ||
+            barrier.buffer.size() > allocation->desc.size - barrier.buffer.offset()) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (detail::queueFamiliesForAccess(*impl_->device, allocation->desc.queueAccess).size() > 1) {
+            return makeError(Error::InvalidArgument);
+        }
+        const auto before = scopeInfo(barrier.before);
+        const auto after = scopeInfo(barrier.after);
+        buffers.push_back({
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = before.stage,
+            .srcAccessMask = before.access,
+            .dstStageMask = after.stage,
+            .dstAccessMask = after.access,
+            .srcQueueFamilyIndex = sourceFamily,
+            .dstQueueFamilyIndex = destinationFamily,
+            .buffer = allocation->buffer,
+            .offset = barrier.buffer.offset(),
+            .size = barrier.buffer.size(),
+        });
+    }
+
+    // Validate all barriers before retaining resources or recording Vulkan commands.
+    for (const auto& barrier : desc.textures) {
+        if (auto result = retainResource(barrier.texture->impl_); !result) {
+            return result;
+        }
+    }
+    for (const auto& barrier : desc.buffers) {
+        if (auto result = retainResource(barrier.buffer.retainAllocation()); !result) {
+            return result;
+        }
+    }
+
+    const VkDependencyInfo dependency{
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .bufferMemoryBarrierCount = uint32_t(buffers.size()),
+        .pBufferMemoryBarriers = buffers.data(),
+        .imageMemoryBarrierCount = uint32_t(images.size()),
+        .pImageMemoryBarriers = images.data(),
+    };
+    vulkan::recordBarrier(impl_->device->functions, impl_->device->device, impl_->commandBuffer, dependency);
+    auto& stats = impl_->synchronizationStats;
+    ++stats.calls;
+    stats.imageTransitions += images.size();
     return {};
 }
 

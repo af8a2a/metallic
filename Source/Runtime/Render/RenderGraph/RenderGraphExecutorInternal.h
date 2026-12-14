@@ -397,6 +397,7 @@ struct RenderGraphExecutor::Impl {
     size_t accessPlanPassOffset = 0;
     std::vector<RenderGraphResource*> accessResources;
     std::vector<detail::GraphAccessBinding> accessBindings;
+    std::vector<Queue*> accessPlanQueues;
     struct ProviderResourceCaptureMeta {
         ExternalResourcePublication publication;
         std::string producerName;
@@ -560,10 +561,15 @@ struct RenderGraphExecutor::Impl {
     Result<> buildAccessPlan(
         std::span<const uint32_t> queues,
         const FrameProviderPlan* providerPlan = nullptr,
-        std::span<const uint32_t> providerQueues = {});
+        std::span<const uint32_t> providerQueues = {},
+        std::span<Queue* const> nativeQueues = {});
     Result<> applyProviderProducerReadBarriers(CommandBuffer& commands, size_t producerIndex) const;
+    Result<> applyProviderProducerPostBarriers(CommandBuffer& commands, size_t producerIndex) const;
     static Result<> applyAccessPlan(CommandBuffer& commands, const detail::GraphAccessPassPlan& pass,
-        std::span<RenderGraphResource* const> resolved, std::span<const detail::GraphAccessBinding> bindings);
+        std::span<RenderGraphResource* const> resolved, std::span<const detail::GraphAccessBinding> bindings,
+        std::span<Queue* const> queues = {}, Queue* activeQueue = nullptr);
+    static Result<> applyAccessPlanPostBarriers(CommandBuffer& commands, const detail::GraphAccessPassPlan& pass,
+        std::span<const detail::GraphAccessBinding> bindings, std::span<Queue* const> queues = {});
     Result<> transition(CommandBuffer& commands, RenderGraphResource& resource,
         ResourceState state, RenderGraphResourceAccess access);
     Result<> prepareNode(CommandBuffer& commandBuffer, CompiledNode& node, uint64_t frameIndex,

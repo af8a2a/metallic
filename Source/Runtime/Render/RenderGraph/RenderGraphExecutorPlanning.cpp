@@ -1154,11 +1154,64 @@ Result<> RenderGraphExecutor::Impl::allocateGraphAliasedResources(Device& graphD
         }
     }
     if (std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) { return candidate.eligible; })) {
+        constexpr AccessBits kReadBits =
+            AccessBits::ShaderRead | AccessBits::UniformRead | AccessBits::IndirectRead |
+            AccessBits::TransferRead | AccessBits::ColorRead | AccessBits::DepthStencilRead |
+            AccessBits::AccelerationStructureRead | AccessBits::DecompressionRead |
+            AccessBits::DescriptorRead | AccessBits::HostRead | AccessBits::MemoryRead;
+        std::vector<bool> hasSubresourceUse(candidates.size(), false);
         for (size_t passIndex = 0; passIndex < executionList.size(); ++passIndex) {
             const auto& node = executionList[passIndex];
             for (const auto& field : node.reflection.fields()) {
                 const auto found = identities.find(fieldResource(node, field));
-                if (found != identities.end()) { candidates[found->second].uses.push_back(passIndex); }
+                if (found == identities.end()) { continue; }
+                const size_t candidateIndex = found->second;
+                candidates[candidateIndex].uses.push_back(passIndex);
+                if constexpr (texture) {
+                    if (!field.textureRange.isWholeResource()) {
+                        hasSubresourceUse[candidateIndex] = true;
+                    }
+                } else {
+                    if (field.bufferRange != BufferRange{}) {
+                        hasSubresourceUse[candidateIndex] = true;
+                    }
+                }
+            }
+        }
+        for (size_t candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex) {
+            auto& candidate = candidates[candidateIndex];
+            if (!candidate.eligible || !hasSubresourceUse[candidateIndex]) { continue; }
+            candidate.resourceType = resourceType;
+            const auto& desc = description(resources.at(names[candidateIndex]));
+            if constexpr (texture) {
+                candidate.mipCount = std::max(1u, desc.mipCount);
+                candidate.layerCount = std::max(1u, desc.layerCount);
+                candidate.aspects = defaultTextureAspectsForFormat(desc.format);
+            } else {
+                candidate.logicalBufferSize = desc.size;
+            }
+        }
+        for (size_t passIndex = 0; passIndex < executionList.size(); ++passIndex) {
+            const auto& node = executionList[passIndex];
+            for (const auto& field : node.reflection.fields()) {
+                const auto found = identities.find(fieldResource(node, field));
+                if (found == identities.end()) { continue; }
+                const size_t candidateIndex = found->second;
+                if (!candidates[candidateIndex].eligible || !hasSubresourceUse[candidateIndex]) { continue; }
+                const bool writes = fieldAccessWrites(field);
+                const SyncScope scope = fieldAccessScope(field, node.kind);
+                const bool reads = !writes ||
+                    (static_cast<uint64_t>(scope.access) & static_cast<uint64_t>(kReadBits)) != 0;
+                const bool initializes = field.initialization != RenderGraphInitialization::Unknown ||
+                    (writes && !reads);
+                candidates[candidateIndex].subresourceUses.push_back({
+                    .pass = passIndex,
+                    .writes = writes,
+                    .reads = reads,
+                    .initializes = initializes,
+                    .bufferRange = field.bufferRange,
+                    .textureRange = field.textureRange,
+                });
             }
         }
         std::vector<GraphResourceAliasDependency> dependencies;
@@ -1172,6 +1225,14 @@ Result<> RenderGraphExecutor::Impl::allocateGraphAliasedResources(Device& graphD
         auto planned = buildGraphResourceAliasPlan(executionList.size(), candidates, dependencies);
         if (!planned) { return makeError(planned.error()); }
         aliasPlan = std::move(*planned);
+        eligibleCount = 0;
+        for (size_t candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex) {
+            if (candidates[candidateIndex].eligible &&
+                candidateIndex < aliasPlan.resourceSlots.size() &&
+                aliasPlan.resourceSlots[candidateIndex] != kNoGraphResourceAliasSlot) {
+                ++eligibleCount;
+            }
+        }
     }
     for (const auto& group : aliasPlan.slots) {
         if (group.resources.size() < 2) { continue; }
@@ -1399,6 +1460,10 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     }
                 }
 
+                const QueueAccessBits exclusiveQueueAccess =
+                    node.queueType == QueueType::Compute ? QueueAccessBits::Compute
+                    : node.queueType == QueueType::Copy ? QueueAccessBits::Copy
+                    : QueueAccessBits::Graphics;
                 TextureDesc desc{
                     .type = field.textureType,
                     .usage = usage,
@@ -1406,10 +1471,12 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     .width = resolvedExtent->second.width,
                     .height = resolvedExtent->second.height,
                     .depth = field.depth,
-                    .mipCount = 1,
+                    .mipCount = std::max(1u, field.mipCount),
                     .layerCount = field.layerCount,
                     .memoryLocation = MemoryLocation::Device,
-                    .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
+                    .queueAccess = field.exclusiveQueueOwnership
+                        ? exclusiveQueueAccess
+                        : (QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy),
                 };
 
                 // Resolve every descriptor before allocating, so different
@@ -1420,6 +1487,7 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     std::find(options.extraOutputs.begin(), options.extraOutputs.end(), fullName) != options.extraOutputs.end();
                 slot.versionPoolLogicalId = makeLogicalResourceId("render.graph", fullName).value;
                 slot.versionPoolEligible = !debugReadback &&
+                    !field.exclusiveQueueOwnership &&
                     !node.preparedScene && node.sceneDependency.source == RenderGraphSceneSource::None &&
                     field.initialization != RenderGraphInitialization::Unknown && fieldAccessWrites(field) &&
                     !bindlessPlan.sampledImageResourceSet.contains(fullName);
@@ -1479,6 +1547,10 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                 if (markedBufferOutput || options.enablePreviewOutputAccess) {
                     usage = addBufferUsage(usage, BufferUsageBits::TransferSource);
                 }
+                const QueueAccessBits exclusiveQueueAccess =
+                    node.queueType == QueueType::Compute ? QueueAccessBits::Compute
+                    : node.queueType == QueueType::Copy ? QueueAccessBits::Copy
+                    : QueueAccessBits::Graphics;
                 BufferDesc desc{
                     .size = field.size,
                     .structureStride = field.structureStride,
@@ -1486,7 +1558,9 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     .memoryLocation = markedBufferOutput
                         ? MemoryLocation::HostReadback
                         : field.memoryLocation,
-                    .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
+                    .queueAccess = field.exclusiveQueueOwnership
+                        ? exclusiveQueueAccess
+                        : (QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy),
                 };
 
                 // Defer allocation until all descriptors and input aliases
@@ -1497,6 +1571,7 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     std::find(options.extraOutputs.begin(), options.extraOutputs.end(), fullName) != options.extraOutputs.end();
                 slot.versionPoolLogicalId = makeLogicalResourceId("render.graph", fullName).value;
                 slot.versionPoolEligible = !debugReadback &&
+                    !field.exclusiveQueueOwnership &&
                     desc.memoryLocation == MemoryLocation::Device &&
                     !node.preparedScene && node.sceneDependency.source == RenderGraphSceneSource::None &&
                     field.initialization != RenderGraphInitialization::Unknown && fieldAccessWrites(field) &&

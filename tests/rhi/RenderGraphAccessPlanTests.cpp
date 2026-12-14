@@ -3,10 +3,12 @@
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
+#include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "RHITest.h"
 #include "harness/Fixtures.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphAccessPlan.h"
+#include "Runtime/Render/RenderGraph/RenderGraphResourceAliasPlan.h"
 #include "Runtime/Render/RenderGraph/RenderGraphResourceLifecycle.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 
@@ -23,13 +25,21 @@ namespace metallic::tests {
 namespace {
 
 using render::AccessBits;
+using render::BufferRange;
 using render::PipelineStageBits;
+using render::QueueType;
 using render::ResourceState;
 using render::SyncScope;
+using render::TextureAspectBits;
 using render::detail::GraphAccessBarrier;
+using render::detail::GraphAccessDependency;
 using render::detail::GraphAccessPass;
 using render::detail::GraphAccessPlan;
+using render::detail::GraphAccessPlanMode;
+using render::detail::GraphAccessPlanOptions;
+using render::detail::GraphAccessQueueOwnershipOp;
 using render::detail::GraphAccessResource;
+using render::detail::GraphAccessTextureSubresourceRange;
 using render::detail::GraphAccessUse;
 using render::detail::buildGraphAccessPlan;
 
@@ -1848,6 +1858,1359 @@ public:
     }
 };
 
+class AccessPlanBufferSlicesTest final : public RHITest {
+public:
+    AccessPlanBufferSlicesTest() { name = "render_graph_access_plan_buffer_slices"; }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "contract", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = false, .validation = bench::Validation::Off, .queues = {}},
+            .coverage = {"graph.plan.contract.buffer_slices"}};
+    }
+
+    RHITestResult run(RHITestContext&) override { return check(); }
+    RHITestResult runCpu(bench::Evidence&) override { return check(); }
+
+    RHITestResult check()
+    {
+        // Disjoint byte slices stay completely independent.
+        const std::array sizedBuffer{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Buffer,
+            .bufferSize = 1024,
+        }};
+        const std::array disjointPasses{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {0, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {256, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {0, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {256, 256}}}},
+        };
+        auto disjointPlan = buildGraphAccessPlan(sizedBuffer, disjointPasses);
+        ACCESS_CHECK(disjointPlan.has_value());
+        ACCESS_CHECK(disjointPlan->passes[1].predecessors.empty() && disjointPlan->passes[1].barriers.empty());
+        ACCESS_CHECK(disjointPlan->passes[2].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(disjointPlan->passes[2].barriers.size() == 1 &&
+            disjointPlan->passes[2].barriers[0].bufferRange == BufferRange{0, 256});
+        ACCESS_CHECK(disjointPlan->passes[3].predecessors == std::vector<size_t>{1});
+        ACCESS_CHECK(disjointPlan->passes[3].barriers.size() == 1 &&
+            disjointPlan->passes[3].barriers[0].bufferRange == BufferRange{256, 256});
+
+        // Partially overlapping slices synchronize only the exact overlap and keep
+        // untouched prefix bytes on an independent visibility frontier.
+        const std::array partialPasses{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {0, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {128, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {0, 128}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {128, 128}}}},
+        };
+        auto partialPlan = buildGraphAccessPlan(sizedBuffer, partialPasses);
+        ACCESS_CHECK(partialPlan.has_value());
+        ACCESS_CHECK(partialPlan->passes[1].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(partialPlan->passes[1].barriers.size() == 1 &&
+            partialPlan->passes[1].barriers[0].bufferRange == BufferRange{128, 128});
+        ACCESS_CHECK(partialPlan->passes[2].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(partialPlan->passes[2].barriers.size() == 1 &&
+            partialPlan->passes[2].barriers[0].bufferRange == BufferRange{0, 128});
+        // Pass 3 re-reads [128, 256) on the same stage after Pass 1 made it visible.
+        ACCESS_CHECK(partialPlan->passes[3].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(partialPlan->passes[3].barriers.empty());
+
+        // Invalid slices (out of bounds, empty, or subrange on unsized buffer) are rejected.
+        const std::array oobPasses{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {900, 256}}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(sizedBuffer, oobPasses), render::Error::InvalidArgument));
+        const std::array emptyPasses{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {0, 0}}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(sizedBuffer, emptyPasses), render::Error::InvalidArgument));
+        const std::array unsizedBuffer{GraphAccessResource{.type = render::RenderGraphResourceType::Buffer}};
+        const std::array unsizedSubrange{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {0, 64}}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(unsizedBuffer, unsizedSubrange), render::Error::InvalidArgument));
+        return RHITestResult::pass();
+    }
+};
+
+class AccessPlanTextureSubresourcesTest final : public RHITest {
+public:
+    AccessPlanTextureSubresourcesTest() { name = "render_graph_access_plan_texture_subresources"; }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "contract", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = false, .validation = bench::Validation::Off, .queues = {}},
+            .coverage = {"graph.plan.contract.texture_subresources"}};
+    }
+
+    RHITestResult run(RHITestContext&) override { return check(); }
+    RHITestResult runCpu(bench::Evidence&) override { return check(); }
+
+    RHITestResult check()
+    {
+        // Multi-mip / multi-layer color texture with disjoint mips, same-pass HZB
+        // (read mip 0 + write mip 1), and disjoint layer writes coalesced on read.
+        const std::array colorTex{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Texture2D,
+            .mipCount = 4,
+            .layerCount = 3,
+            .aspects = TextureAspectBits::Color,
+        }};
+        const std::array passes{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true,
+                .textureRange = {.baseMip = 1, .mipCount = 1, .baseLayer = 0, .layerCount = 1}}}},
+            // Same-pass disjoint read mip 0 (ShaderRead) + write mip 1 (General).
+            GraphAccessPass{.uses = {
+                {.resource = 0, .state = ResourceState::ShaderRead, .scope = kComputeRead, .writes = false,
+                    .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}},
+                {.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true,
+                    .textureRange = {.baseMip = 1, .mipCount = 1, .baseLayer = 0, .layerCount = 1}},
+            }},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true,
+                .textureRange = {.baseMip = 2, .mipCount = 1, .baseLayer = 0, .layerCount = 1}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true,
+                .textureRange = {.baseMip = 2, .mipCount = 1, .baseLayer = 1, .layerCount = 1}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kFragmentRead, .writes = false,
+                .textureRange = {.baseMip = 2, .mipCount = 1, .baseLayer = 0, .layerCount = 2}}}},
+        };
+        auto plan = buildGraphAccessPlan(colorTex, passes);
+        ACCESS_CHECK(plan.has_value());
+        ACCESS_CHECK(plan->passes[1].predecessors.empty());
+        ACCESS_CHECK(plan->passes[2].predecessors == (std::vector<size_t>{0, 1}));
+        ACCESS_CHECK(plan->passes[2].barriers.size() == 2);
+        ACCESS_CHECK(plan->passes[4].predecessors.empty());
+        ACCESS_CHECK(plan->passes[5].predecessors == (std::vector<size_t>{3, 4}));
+        // Adjacent layers 0 and 1 transition identically and coalesce into one barrier.
+        ACCESS_CHECK(plan->passes[5].barriers.size() == 1);
+        ACCESS_CHECK(plan->passes[5].barriers[0].textureRange == (GraphAccessTextureSubresourceRange{
+            .baseMip = 2, .mipCount = 1, .baseLayer = 0, .layerCount = 2, .aspects = TextureAspectBits::Color}));
+
+        // Independent Depth and Stencil aspects on one DepthStencil texture.
+        const SyncScope kDepthWrite{PipelineStageBits::DepthStencil, AccessBits::DepthStencilWrite};
+        const std::array depthStencilTex{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Texture2D,
+            .mipCount = 1,
+            .layerCount = 1,
+            .aspects = TextureAspectBits::DepthStencil,
+        }};
+        const std::array dsPasses{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::DepthStencilAttachment, .scope = kDepthWrite, .writes = true,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::Depth}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::DepthStencilAttachment, .scope = kDepthWrite, .writes = true,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::Stencil}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kFragmentRead, .writes = false,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::Depth}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kFragmentRead, .writes = false,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::DepthStencil}}}},
+        };
+        auto dsPlan = buildGraphAccessPlan(depthStencilTex, dsPasses);
+        ACCESS_CHECK(dsPlan.has_value());
+        ACCESS_CHECK(dsPlan->passes[1].predecessors.empty());
+        ACCESS_CHECK(dsPlan->passes[2].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(dsPlan->passes[2].barriers.size() == 1 &&
+            dsPlan->passes[2].barriers[0].textureRange.aspects == TextureAspectBits::Depth);
+        ACCESS_CHECK(dsPlan->passes[3].predecessors == (std::vector<size_t>{0, 1}));
+        // Depth is already visible in ShaderRead; only Stencil transitions.
+        ACCESS_CHECK(dsPlan->passes[3].barriers.size() == 1 &&
+            dsPlan->passes[3].barriers[0].textureRange.aspects == TextureAspectBits::Stencil);
+
+        // Out-of-bounds mips/layers and unsupported aspect rejected.
+        const std::array badMip{GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true,
+            .textureRange = {.baseMip = 4, .mipCount = 1, .baseLayer = 0, .layerCount = 1}}}}};
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(colorTex, badMip), render::Error::InvalidArgument));
+        const std::array badAspect{GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true,
+            .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::Stencil}}}}};
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(colorTex, badAspect), render::Error::InvalidArgument));
+        return RHITestResult::pass();
+    }
+};
+
+class AccessPlanAliasedViewsTest final : public RHITest {
+public:
+    AccessPlanAliasedViewsTest() { name = "render_graph_access_plan_aliased_views"; }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "contract", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = false, .validation = bench::Validation::Off, .queues = {}},
+            .coverage = {"graph.plan.contract.aliased_views"}};
+    }
+
+    RHITestResult run(RHITestContext&) override { return check(); }
+    RHITestResult runCpu(bench::Evidence&) override { return check(); }
+
+    RHITestResult check()
+    {
+        // Three distinct buffer views pointing to one backing allocation (id = 1001).
+        const std::array bufViews{
+            GraphAccessResource{.type = render::RenderGraphResourceType::Buffer, .allocationId = 1001, .bufferSize = 1024, .bufferRange = {0, 512}},
+            GraphAccessResource{.type = render::RenderGraphResourceType::Buffer, .allocationId = 1001, .bufferSize = 1024, .bufferRange = {256, 512}},
+            GraphAccessResource{.type = render::RenderGraphResourceType::Buffer, .allocationId = 1001, .bufferSize = 1024, .bufferRange = {768, 256}},
+        };
+        const std::array bufPasses{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true}}},
+            GraphAccessPass{.uses = {{.resource = 1, .state = ResourceState::General, .scope = kFragmentRead, .writes = false}}},
+            GraphAccessPass{.uses = {{.resource = 2, .state = ResourceState::General, .scope = kFragmentRead, .writes = false}}},
+        };
+        auto bufPlan = buildGraphAccessPlan(bufViews, bufPasses);
+        ACCESS_CHECK(bufPlan.has_value());
+        ACCESS_CHECK(bufPlan->passes[1].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(bufPlan->passes[1].barriers.size() == 1 &&
+            bufPlan->passes[1].barriers[0].resource == 1 &&
+            bufPlan->passes[1].barriers[0].bufferRange == BufferRange{256, 256});
+        ACCESS_CHECK(bufPlan->passes[2].predecessors.empty() && bufPlan->passes[2].barriers.empty());
+
+        // Two overlapping texture views pointing to one backing allocation (id = 2002).
+        const std::array texViews{
+            GraphAccessResource{.type = render::RenderGraphResourceType::Texture2D, .allocationId = 2002,
+                .mipCount = 4, .layerCount = 1, .aspects = TextureAspectBits::Color,
+                .textureRange = {.baseMip = 0, .mipCount = 2, .baseLayer = 0, .layerCount = 1}},
+            GraphAccessResource{.type = render::RenderGraphResourceType::Texture2D, .allocationId = 2002,
+                .mipCount = 4, .layerCount = 1, .aspects = TextureAspectBits::Color,
+                .textureRange = {.baseMip = 1, .mipCount = 2, .baseLayer = 0, .layerCount = 1}},
+        };
+        const std::array texPasses{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true}}},
+            GraphAccessPass{.uses = {{.resource = 1, .state = ResourceState::ShaderRead, .scope = kFragmentRead, .writes = false}}},
+        };
+        auto texPlan = buildGraphAccessPlan(texViews, texPasses);
+        ACCESS_CHECK(texPlan.has_value());
+        ACCESS_CHECK(texPlan->passes[1].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(texPlan->passes[1].barriers.size() == 2);
+        bool sawOverlapMip1 = false;
+        bool sawUndefinedMip2 = false;
+        for (const auto& b : texPlan->passes[1].barriers) {
+            if (b.textureRange.baseMip == 1 && b.textureRange.mipCount == 1 &&
+                b.before == ResourceState::General && b.after == ResourceState::ShaderRead) {
+                sawOverlapMip1 = true;
+            }
+            if (b.textureRange.baseMip == 2 && b.textureRange.mipCount == 1 &&
+                b.before == ResourceState::Undefined && b.after == ResourceState::ShaderRead) {
+                sawUndefinedMip2 = true;
+            }
+        }
+        ACCESS_CHECK(sawOverlapMip1 && sawUndefinedMip2);
+
+        // Conflicting initial states on overlapping views rejected; disjoint initial states allowed.
+        const std::array conflictingViews{
+            GraphAccessResource{.type = render::RenderGraphResourceType::Texture2D, .state = ResourceState::General,
+                .allocationId = 3003, .mipCount = 2, .layerCount = 1, .aspects = TextureAspectBits::Color,
+                .textureRange = {.baseMip = 0, .mipCount = 2, .baseLayer = 0, .layerCount = 1}},
+            GraphAccessResource{.type = render::RenderGraphResourceType::Texture2D, .state = ResourceState::ShaderRead,
+                .allocationId = 3003, .mipCount = 2, .layerCount = 1, .aspects = TextureAspectBits::Color,
+                .textureRange = {.baseMip = 1, .mipCount = 1, .baseLayer = 0, .layerCount = 1}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(conflictingViews, {}), render::Error::InvalidArgument));
+
+        const std::array disjointInitViews{
+            GraphAccessResource{.type = render::RenderGraphResourceType::Texture2D, .state = ResourceState::ShaderRead,
+                .allocationId = 3004, .mipCount = 2, .layerCount = 1, .aspects = TextureAspectBits::Color,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}},
+            GraphAccessResource{.type = render::RenderGraphResourceType::Texture2D, .state = ResourceState::Undefined,
+                .allocationId = 3004, .mipCount = 2, .layerCount = 1, .aspects = TextureAspectBits::Color,
+                .textureRange = {.baseMip = 1, .mipCount = 1, .baseLayer = 0, .layerCount = 1}},
+        };
+        ACCESS_CHECK(buildGraphAccessPlan(disjointInitViews, {}).has_value());
+        return RHITestResult::pass();
+    }
+};
+
+class AccessPlanUninitializedReadTest final : public RHITest {
+public:
+    AccessPlanUninitializedReadTest() { name = "render_graph_access_plan_uninitialized_read"; }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "contract", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = false, .validation = bench::Validation::Off, .queues = {}},
+            .coverage = {"graph.plan.contract.uninitialized_read"}};
+    }
+
+    RHITestResult run(RHITestContext&) override { return check(); }
+    RHITestResult runCpu(bench::Evidence&) override { return check(); }
+
+    RHITestResult check()
+    {
+        const std::array bufRes{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Buffer,
+            .bufferSize = 512,
+            .requireInitialization = true,
+        }};
+        // Direct read of uninitialized range -> rejected.
+        const std::array directRead{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {0, 256}}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(bufRes, directRead), render::Error::InvalidArgument));
+
+        // Partial write [0, 256) followed by whole read [0, 512) -> uninitialized tail rejected.
+        const std::array partialInitRead{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {0, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {0, 512}}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(bufRes, partialInitRead), render::Error::InvalidArgument));
+
+        // Read-modify-write without overwrites on uninitialized slice -> rejected.
+        const SyncScope kComputeRW{PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite};
+        const std::array rmwUninit{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRW, .writes = true, .bufferRange = {0, 256}, .overwrites = false}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(bufRes, rmwUninit), render::Error::InvalidArgument));
+
+        // Complete initialization across two disjoint writers (plus overwrites=true RMW) -> accepted.
+        const std::array fullInitPasses{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRW, .writes = true, .bufferRange = {0, 256}, .overwrites = true}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {256, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {0, 512}}}},
+        };
+        auto fullPlan = buildGraphAccessPlan(bufRes, fullInitPasses);
+        ACCESS_CHECK(fullPlan.has_value());
+        ACCESS_CHECK(fullPlan->passes[2].predecessors == (std::vector<size_t>{0, 1}));
+
+        // Texture subresource & aspect uninitialized read via options.rejectUninitializedReads.
+        const std::array texRes{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Texture2D,
+            .mipCount = 2,
+            .layerCount = 2,
+            .aspects = TextureAspectBits::DepthStencil,
+        }};
+        const SyncScope kDepthWrite{PipelineStageBits::DepthStencil, AccessBits::DepthStencilWrite};
+        const GraphAccessPlanOptions strictInit{.rejectUninitializedReads = true};
+        const std::array missingStencil{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::DepthStencilAttachment, .scope = kDepthWrite, .writes = true,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::Depth}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kFragmentRead, .writes = false,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::Stencil}}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(texRes, missingStencil, GraphAccessPlanMode::Graph, strictInit),
+            render::Error::InvalidArgument));
+
+        const std::array validDepthOnly{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::DepthStencilAttachment, .scope = kDepthWrite, .writes = true,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::Depth}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kFragmentRead, .writes = false,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1, .aspects = TextureAspectBits::Depth}}}},
+        };
+        ACCESS_CHECK(buildGraphAccessPlan(texRes, validDepthOnly, GraphAccessPlanMode::Graph, strictInit).has_value());
+        return RHITestResult::pass();
+    }
+};
+
+class AccessPlanUnorderedMultiWriterTest final : public RHITest {
+public:
+    AccessPlanUnorderedMultiWriterTest() { name = "render_graph_access_plan_unordered_multi_writer"; }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "contract", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = false, .validation = bench::Validation::Off, .queues = {}},
+            .coverage = {"graph.plan.contract.unordered_multi_writer"}};
+    }
+
+    RHITestResult run(RHITestContext&) override { return check(); }
+    RHITestResult runCpu(bench::Evidence&) override { return check(); }
+
+    RHITestResult check()
+    {
+        const GraphAccessPlanOptions dagOpts{.validatePassOrdering = true};
+
+        // 1. Overlapping buffer writes in unordered passes -> rejected.
+        const std::array bufRes{GraphAccessResource{.type = render::RenderGraphResourceType::Buffer, .bufferSize = 512}};
+        const std::array overlappingWriters{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {0, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {128, 256}}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(bufRes, overlappingWriters, GraphAccessPlanMode::Graph, dagOpts),
+            render::Error::InvalidArgument));
+
+        // 2. Same overlapping writers become valid once explicitly ordered (even reverse pass order 1 -> 0).
+        const std::array reverseEdge{GraphAccessDependency{.fromPass = 1, .toPass = 0}};
+        auto orderedPlan = buildGraphAccessPlan(bufRes, overlappingWriters, GraphAccessPlanMode::Graph,
+            {.explicitDependencies = reverseEdge, .validatePassOrdering = true});
+        ACCESS_CHECK(orderedPlan.has_value());
+        ACCESS_CHECK(orderedPlan->passes[0].predecessors == std::vector<size_t>{1});
+        ACCESS_CHECK(orderedPlan->passes[0].barriers.size() == 1 &&
+            orderedPlan->passes[0].barriers[0].bufferRange == BufferRange{128, 128});
+
+        // 3. Disjoint unordered writers + ordered reader -> accepted!
+        const std::array disjointWritersWithReader{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {0, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {256, 256}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {0, 512}}}},
+        };
+        const std::array fanInEdges{
+            GraphAccessDependency{.fromPass = 0, .toPass = 2},
+            GraphAccessDependency{.fromPass = 1, .toPass = 2},
+        };
+        auto fanInPlan = buildGraphAccessPlan(bufRes, disjointWritersWithReader, GraphAccessPlanMode::Graph,
+            {.explicitDependencies = fanInEdges, .validatePassOrdering = true});
+        ACCESS_CHECK(fanInPlan.has_value());
+        ACCESS_CHECK(fanInPlan->passes[0].predecessors.empty() && fanInPlan->passes[1].predecessors.empty());
+        ACCESS_CHECK(fanInPlan->passes[2].predecessors == (std::vector<size_t>{0, 1}));
+
+        // 4. Unordered aliased views writing overlapping bytes -> rejected.
+        const std::array aliasedViews{
+            GraphAccessResource{.type = render::RenderGraphResourceType::Buffer, .allocationId = 77, .bufferSize = 512, .bufferRange = {0, 384}},
+            GraphAccessResource{.type = render::RenderGraphResourceType::Buffer, .allocationId = 77, .bufferSize = 512, .bufferRange = {256, 256}},
+        };
+        const std::array aliasedWriters{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true}}},
+            GraphAccessPass{.uses = {{.resource = 1, .state = ResourceState::General, .scope = kComputeWrite, .writes = true}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(aliasedViews, aliasedWriters, GraphAccessPlanMode::Graph, dagOpts),
+            render::Error::InvalidArgument));
+
+        // 5. Same-pass overlapping writers on aliased views or partial subranges -> rejected.
+        const std::array samePassAliasedWriters{
+            GraphAccessPass{.uses = {
+                {.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true},
+                {.resource = 1, .state = ResourceState::General, .scope = kComputeWrite, .writes = true},
+            }},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(aliasedViews, samePassAliasedWriters),
+            render::Error::InvalidArgument));
+
+        // 6. Unordered overlapping texture writers & conflicting texture read layouts -> rejected.
+        const std::array texRes{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Texture2D, .state = ResourceState::ShaderRead,
+            .mipCount = 2, .layerCount = 2, .aspects = TextureAspectBits::Color}};
+        const std::array conflictingTexReads{
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kFragmentRead, .writes = false,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 2}}}},
+            GraphAccessPass{.uses = {{.resource = 0, .state = ResourceState::TransferSource, .scope = kTransferRead, .writes = false,
+                .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 1, .layerCount = 1}}}},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(texRes, conflictingTexReads, GraphAccessPlanMode::Graph, dagOpts),
+            render::Error::InvalidArgument));
+
+        // 7. Unordered cross-family reads on exclusive resource -> rejected.
+        const std::array exclRes{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Buffer, .state = ResourceState::General,
+            .bufferSize = 256, .exclusiveQueueOwnership = true, .initialQueueFamily = 0}};
+        const std::array unorderedCrossFamily{
+            GraphAccessPass{.queue = 0, .uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead}}, .queueFamily = 0},
+            GraphAccessPass{.queue = 1, .uses = {{.resource = 0, .state = ResourceState::General, .scope = kFragmentRead}}, .queueFamily = 1},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(exclRes, unorderedCrossFamily, GraphAccessPlanMode::Graph, dagOpts),
+            render::Error::InvalidArgument));
+
+        // 8. Cycle in explicit dependencies -> rejected.
+        const std::array cycleEdges{
+            GraphAccessDependency{.fromPass = 0, .toPass = 1},
+            GraphAccessDependency{.fromPass = 1, .toPass = 0},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(bufRes, overlappingWriters, GraphAccessPlanMode::Graph,
+            {.explicitDependencies = cycleEdges, .validatePassOrdering = true}), render::Error::InvalidArgument));
+        return RHITestResult::pass();
+    }
+};
+
+class AccessPlanExclusiveQueueOwnershipCPUTest final : public RHITest {
+public:
+    AccessPlanExclusiveQueueOwnershipCPUTest() { name = "render_graph_access_plan_exclusive_queue_ownership"; }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "contract", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = false, .validation = bench::Validation::Off, .queues = {}},
+            .coverage = {"graph.plan.contract.exclusive_queue_ownership"}};
+    }
+
+    RHITestResult run(RHITestContext&) override { return check(); }
+    RHITestResult runCpu(bench::Evidence&) override { return check(); }
+
+    RHITestResult check()
+    {
+        // 1. Sub-slice exclusive buffer QFOT: Compute(F1) writes [0,512) -> Graphics(F0) reads [256,512),
+        //    while [0,256) remains owned by Compute(F1) with no transfer.
+        const std::array exclBuf{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Buffer,
+            .bufferSize = 1024,
+            .exclusiveQueueOwnership = true,
+        }};
+        const std::array bufPasses{
+            GraphAccessPass{.queue = 1, .uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .bufferRange = {0, 512}}},
+                .queueFamily = 1, .queueType = QueueType::Compute},
+            GraphAccessPass{.queue = 0, .uses = {{.resource = 0, .state = ResourceState::General, .scope = kFragmentRead, .writes = false, .bufferRange = {256, 256}}},
+                .queueFamily = 0, .queueType = QueueType::Graphics},
+            GraphAccessPass{.queue = 1, .uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead, .writes = false, .bufferRange = {0, 256}}},
+                .queueFamily = 1, .queueType = QueueType::Compute},
+        };
+        auto bufPlan = buildGraphAccessPlan(exclBuf, bufPasses);
+        ACCESS_CHECK(bufPlan.has_value());
+        ACCESS_CHECK(bufPlan->passes[0].postBarriers.size() == 1);
+        const auto& bufRel = bufPlan->passes[0].postBarriers[0];
+        ACCESS_CHECK(bufRel.queueOwnership == GraphAccessQueueOwnershipOp::Release &&
+            bufRel.sourceQueueFamily == 1 && bufRel.destinationQueueFamily == 0 &&
+            bufRel.bufferRange == BufferRange{256, 256} &&
+            bufRel.beforeScope.stages == PipelineStageBits::ComputeShader &&
+            bufRel.afterScope.stages == PipelineStageBits::None && bufRel.afterScope.access == AccessBits::None);
+        ACCESS_CHECK(bufPlan->passes[1].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(bufPlan->passes[1].barriers.size() == 1);
+        const auto& bufAcq = bufPlan->passes[1].barriers[0];
+        ACCESS_CHECK(bufAcq.queueOwnership == GraphAccessQueueOwnershipOp::Acquire &&
+            bufAcq.sourceQueueFamily == 1 && bufAcq.destinationQueueFamily == 0 &&
+            bufAcq.bufferRange == BufferRange{256, 256} &&
+            bufAcq.beforeScope.stages == PipelineStageBits::None && bufAcq.beforeScope.access == AccessBits::None &&
+            bufAcq.afterScope.stages == PipelineStageBits::FragmentShader);
+        // Pass 2 reads [0, 256) on Compute(F1) -> local RAW only, no QFOT.
+        ACCESS_CHECK(bufPlan->passes[2].barriers.size() == 1 &&
+            bufPlan->passes[2].barriers[0].queueOwnership == GraphAccessQueueOwnershipOp::None &&
+            bufPlan->passes[2].barriers[0].bufferRange == BufferRange{0, 256});
+
+        // 2. Exclusive texture Graphics ColorAttachment -> Compute ShaderRead:
+        //    ColorAttachment is invalid on Compute, so Graphics performs pre-release
+        //    ColorAttachment -> ShaderRead before releasing ShaderRead -> ShaderRead.
+        const std::array exclTex{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Texture2D,
+            .mipCount = 1, .layerCount = 1, .aspects = TextureAspectBits::Color,
+            .exclusiveQueueOwnership = true,
+        }};
+        const SyncScope kColorWrite{PipelineStageBits::ColorAttachment, AccessBits::ColorRead | AccessBits::ColorWrite};
+        const std::array colorToCompute{
+            GraphAccessPass{.queue = 0, .uses = {{.resource = 0, .state = ResourceState::ColorAttachment, .scope = kColorWrite, .writes = true, .overwrites = true}},
+                .queueFamily = 0, .queueType = QueueType::Graphics},
+            GraphAccessPass{.queue = 1, .uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kComputeRead, .writes = false}},
+                .queueFamily = 1, .queueType = QueueType::Compute},
+        };
+        auto c2cPlan = buildGraphAccessPlan(exclTex, colorToCompute);
+        ACCESS_CHECK(c2cPlan.has_value());
+        ACCESS_CHECK(c2cPlan->passes[0].postBarriers.size() == 2);
+        ACCESS_CHECK(c2cPlan->passes[0].postBarriers[0].queueOwnership == GraphAccessQueueOwnershipOp::None &&
+            c2cPlan->passes[0].postBarriers[0].before == ResourceState::ColorAttachment &&
+            c2cPlan->passes[0].postBarriers[0].after == ResourceState::ShaderRead);
+        ACCESS_CHECK(c2cPlan->passes[0].postBarriers[1].queueOwnership == GraphAccessQueueOwnershipOp::Release &&
+            c2cPlan->passes[0].postBarriers[1].before == ResourceState::ShaderRead &&
+            c2cPlan->passes[0].postBarriers[1].after == ResourceState::ShaderRead);
+        ACCESS_CHECK(c2cPlan->passes[1].barriers.size() == 1 &&
+            c2cPlan->passes[1].barriers[0].queueOwnership == GraphAccessQueueOwnershipOp::Acquire &&
+            c2cPlan->passes[1].barriers[0].before == ResourceState::ShaderRead &&
+            c2cPlan->passes[1].barriers[0].after == ResourceState::ShaderRead);
+
+        // 3. Exclusive texture Copy TransferDestination -> Graphics ShaderRead:
+        //    ShaderRead is invalid on Copy, so Copy releases TransferDestination -> TransferDestination,
+        //    Graphics acquires TransferDestination -> TransferDestination, then transitions to ShaderRead.
+        const SyncScope kTransferWrite{PipelineStageBits::Transfer, AccessBits::TransferWrite};
+        const std::array copyToGraphics{
+            GraphAccessPass{.queue = 2, .uses = {{.resource = 0, .state = ResourceState::TransferDestination, .scope = kTransferWrite, .writes = true}},
+                .queueFamily = 2, .queueType = QueueType::Copy},
+            GraphAccessPass{.queue = 0, .uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kFragmentRead, .writes = false}},
+                .queueFamily = 0, .queueType = QueueType::Graphics},
+        };
+        auto copyPlan = buildGraphAccessPlan(exclTex, copyToGraphics);
+        ACCESS_CHECK(copyPlan.has_value());
+        ACCESS_CHECK(copyPlan->passes[0].postBarriers.size() == 1 &&
+            copyPlan->passes[0].postBarriers[0].queueOwnership == GraphAccessQueueOwnershipOp::Release &&
+            copyPlan->passes[0].postBarriers[0].before == ResourceState::TransferDestination &&
+            copyPlan->passes[0].postBarriers[0].after == ResourceState::TransferDestination);
+        ACCESS_CHECK(copyPlan->passes[1].barriers.size() == 2 &&
+            copyPlan->passes[1].barriers[0].queueOwnership == GraphAccessQueueOwnershipOp::Acquire &&
+            copyPlan->passes[1].barriers[0].before == ResourceState::TransferDestination &&
+            copyPlan->passes[1].barriers[0].after == ResourceState::TransferDestination &&
+            copyPlan->passes[1].barriers[1].queueOwnership == GraphAccessQueueOwnershipOp::None &&
+            copyPlan->passes[1].barriers[1].before == ResourceState::TransferDestination &&
+            copyPlan->passes[1].barriers[1].after == ResourceState::ShaderRead);
+
+        // 4. Same queue family elides QFOT even when logical queue indices differ.
+        const std::array sameFamily{
+            GraphAccessPass{.queue = 0, .uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true}},
+                .queueFamily = 0, .queueType = QueueType::Graphics},
+            GraphAccessPass{.queue = 1, .uses = {{.resource = 0, .state = ResourceState::ShaderRead, .scope = kComputeRead, .writes = false}},
+                .queueFamily = 0, .queueType = QueueType::Compute},
+        };
+        auto sameFamilyPlan = buildGraphAccessPlan(exclTex, sameFamily);
+        ACCESS_CHECK(sameFamilyPlan.has_value() && sameFamilyPlan->passes[0].postBarriers.empty());
+        ACCESS_CHECK(sameFamilyPlan->passes[1].barriers.size() == 1 &&
+            sameFamilyPlan->passes[1].barriers[0].queueOwnership == GraphAccessQueueOwnershipOp::None);
+
+        // 5. Cross-family pure overwrite reclaims ownership by discarding from Undefined without QFOT.
+        const std::array overwriteReclaim{
+            GraphAccessPass{.queue = 0, .uses = {{.resource = 0, .state = ResourceState::ColorAttachment, .scope = kColorWrite, .writes = true, .overwrites = true}},
+                .queueFamily = 0, .queueType = QueueType::Graphics},
+            GraphAccessPass{.queue = 1, .uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeWrite, .writes = true, .overwrites = true}},
+                .queueFamily = 1, .queueType = QueueType::Compute},
+        };
+        auto reclaimPlan = buildGraphAccessPlan(exclTex, overwriteReclaim);
+        ACCESS_CHECK(reclaimPlan.has_value() && reclaimPlan->passes[0].postBarriers.empty());
+        ACCESS_CHECK(reclaimPlan->passes[1].predecessors == std::vector<size_t>{0});
+        ACCESS_CHECK(reclaimPlan->passes[1].barriers.size() == 1 &&
+            reclaimPlan->passes[1].barriers[0].queueOwnership == GraphAccessQueueOwnershipOp::None &&
+            reclaimPlan->passes[1].barriers[0].before == ResourceState::Undefined &&
+            reclaimPlan->passes[1].barriers[0].after == ResourceState::General);
+
+        // 6. External exclusive resource owned by Family 0 read by Family 1 with no releasing pass -> rejected.
+        const std::array unpairedExternal{GraphAccessResource{
+            .type = render::RenderGraphResourceType::Buffer, .state = ResourceState::General,
+            .bufferSize = 256, .exclusiveQueueOwnership = true, .initialQueueFamily = 0}};
+        const std::array unpairedConsumer{
+            GraphAccessPass{.queue = 1, .uses = {{.resource = 0, .state = ResourceState::General, .scope = kComputeRead}},
+                .queueFamily = 1, .queueType = QueueType::Compute},
+        };
+        ACCESS_CHECK(render::hasError(buildGraphAccessPlan(unpairedExternal, unpairedConsumer), render::Error::InvalidArgument));
+        return RHITestResult::pass();
+    }
+};
+
+class AccessPlanSubresourceAliasPlanTest final : public RHITest {
+public:
+    AccessPlanSubresourceAliasPlanTest() { name = "render_graph_access_plan_subresource_alias_plan"; }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "contract", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = false, .validation = bench::Validation::Off, .queues = {}},
+            .coverage = {"graph.plan.contract.subresource_alias_plan"}};
+    }
+
+    RHITestResult run(RHITestContext&) override { return check(); }
+    RHITestResult runCpu(bench::Evidence&) override { return check(); }
+
+    RHITestResult check()
+    {
+        using render::detail::GraphResourceAliasCandidate;
+        using render::detail::GraphResourceAliasDependency;
+        using render::detail::buildGraphResourceAliasPlan;
+        using render::detail::kNoGraphResourceAliasSlot;
+
+        // Parallel subresource initialization for A (passes 0,1 -> 2) and B (passes 3,4 -> 5),
+        // with 2 -> 3 and 2 -> 4 ordering A strictly before B.
+        const std::array candidates{
+            GraphResourceAliasCandidate{
+                .resource = 0, .name = "TexA", .uses = {0, 1, 2},
+                .sizeBytes = 65536, .alignment = 4096, .memoryTypeBits = 1, .eligible = true,
+                .resourceType = render::RenderGraphResourceType::Texture2D,
+                .mipCount = 1, .layerCount = 2, .aspects = TextureAspectBits::Color,
+                .subresourceUses = {
+                    {.pass = 0, .writes = true, .reads = false, .initializes = true,
+                        .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}},
+                    {.pass = 1, .writes = true, .reads = false, .initializes = true,
+                        .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 1, .layerCount = 1}},
+                    {.pass = 2, .writes = false, .reads = true, .initializes = false,
+                        .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 2}},
+                },
+            },
+            GraphResourceAliasCandidate{
+                .resource = 1, .name = "TexB", .uses = {3, 4, 5},
+                .sizeBytes = 65536, .alignment = 4096, .memoryTypeBits = 1, .eligible = true,
+                .resourceType = render::RenderGraphResourceType::Texture2D,
+                .mipCount = 1, .layerCount = 2, .aspects = TextureAspectBits::Color,
+                .subresourceUses = {
+                    {.pass = 3, .writes = true, .reads = false, .initializes = true,
+                        .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}},
+                    {.pass = 4, .writes = true, .reads = false, .initializes = true,
+                        .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 1, .layerCount = 1}},
+                    {.pass = 5, .writes = false, .reads = true, .initializes = false,
+                        .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 2}},
+                },
+            },
+            // Incomplete subresource initialization (layer 1 never initialized before read) -> excluded!
+            GraphResourceAliasCandidate{
+                .resource = 2, .name = "TexIncomplete", .uses = {0, 2},
+                .sizeBytes = 65536, .alignment = 4096, .memoryTypeBits = 1, .eligible = true,
+                .resourceType = render::RenderGraphResourceType::Texture2D,
+                .mipCount = 1, .layerCount = 2, .aspects = TextureAspectBits::Color,
+                .subresourceUses = {
+                    {.pass = 0, .writes = true, .reads = false, .initializes = true,
+                        .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1}},
+                    {.pass = 2, .writes = false, .reads = true, .initializes = false,
+                        .textureRange = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 2}},
+                },
+            },
+        };
+        const std::array deps{
+            GraphResourceAliasDependency{0, 2}, GraphResourceAliasDependency{1, 2},
+            GraphResourceAliasDependency{2, 3}, GraphResourceAliasDependency{2, 4},
+            GraphResourceAliasDependency{3, 5}, GraphResourceAliasDependency{4, 5},
+        };
+        auto plan = buildGraphResourceAliasPlan(6, candidates, deps);
+        ACCESS_CHECK(plan.has_value());
+        ACCESS_CHECK(plan->slots.size() == 1);
+        ACCESS_CHECK(plan->resourceSlots[0] == 0 && plan->resourceSlots[1] == 0);
+        ACCESS_CHECK(plan->resourceSlots[2] == kNoGraphResourceAliasSlot);
+        ACCESS_CHECK(plan->handoffs.size() == 1);
+        ACCESS_CHECK(plan->handoffs[0].beforeResource == 0 && plan->handoffs[0].afterResource == 1);
+        ACCESS_CHECK(plan->handoffs[0].predecessors == std::vector<size_t>{2});
+        ACCESS_CHECK(plan->handoffs[0].activationPasses == (std::vector<size_t>{3, 4}));
+
+        // Unordered overlapping subresource writers on one candidate -> rejected.
+        const std::array racyCandidate{
+            GraphResourceAliasCandidate{
+                .resource = 0, .name = "RacyBuf", .uses = {0, 1},
+                .sizeBytes = 4096, .alignment = 256, .memoryTypeBits = 1, .eligible = true,
+                .resourceType = render::RenderGraphResourceType::Buffer,
+                .logicalBufferSize = 512,
+                .subresourceUses = {
+                    {.pass = 0, .writes = true, .reads = false, .initializes = true, .bufferRange = {0, 384}},
+                    {.pass = 1, .writes = true, .reads = false, .initializes = true, .bufferRange = {256, 256}},
+                },
+            },
+        };
+        ACCESS_CHECK(render::hasError(buildGraphResourceAliasPlan(2, racyCandidate, {}), render::Error::InvalidArgument));
+        return RHITestResult::pass();
+    }
+};
+
+class AccessPlanExclusiveComputeWriteTexturePass final : public render::ComputePass {
+public:
+    render::QueueType queueType() const override { return render::QueueType::Compute; }
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureOutput("image", "Exclusive compute-written texture")
+            .storageWrite()
+            .transient(render::RenderGraphInitialization::FullOverwrite)
+            .exclusiveQueue(true)
+            .format = render::Format::RGBA8Unorm;
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device || !context.device->capabilities().bindlessDescriptorHeap) {
+            return render::makeError(render::Error::Unsupported);
+        }
+        if (pipeline_) { return {}; }
+        if (auto r = render::ResourceRegistry::forDevice(*context.device)
+                .transform([&](auto value) { registry_ = std::move(value); }); !r) {
+            return r;
+        }
+        auto result = compileProbeShaderModule(*context.device, "accessPlanWriteTextureMain", shader_, log);
+        if (!result) { return result; }
+        return render::ShaderRegistry::instance().getComputePipeline(*context.device, render::ComputePipelineDesc{
+            .computeShader = {shader_.get(), "main"},
+            .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(AccessPlanVisibilityPush),
+        }).transform([&](auto value) { pipeline_ = std::move(value); });
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle image = context.outputTexture("image");
+        if (!image.valid() || !image.view() || !registry_ || !pipeline_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        render::ResourceLease imageLease;
+        if (auto r = registry_->storageImage(*image.view())
+                .transform([&](auto value) { imageLease = std::move(value); }); !r) {
+            return r;
+        }
+        if (auto r = registry_->bind(context.commandBuffer(), std::array{imageLease}); !r) { return r; }
+        const AccessPlanVisibilityPush push{
+            .inputResource = 0,
+            .outputResource = imageLease.shaderIndex(),
+            .width = context.width(),
+            .height = context.height(),
+        };
+        if (auto r = context.commandBuffer().pushBindlessData(&push, sizeof(push)); !r) { return r; }
+        if (auto r = context.commandBuffer().bindExecution(pipeline_->execution()); !r) { return r; }
+        return context.commandBuffer().dispatch((context.width() + 7u) / 8u, (context.height() + 7u) / 8u, 1u);
+    }
+
+private:
+    std::shared_ptr<render::ResourceRegistry> registry_;
+    std::unique_ptr<render::ShaderModule> shader_;
+    std::unique_ptr<render::ComputePipeline> pipeline_;
+};
+
+class AccessPlanExclusiveGraphicsColorPass final : public render::RasterPass {
+public:
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureInput("source", "Compute-produced exclusive texture")
+            .sampledRead()
+            .format = render::Format::RGBA8Unorm;
+        reflection.addTextureOutput("color", "Exclusive graphics color attachment")
+            .colorWrite()
+            .transient(render::RenderGraphInitialization::Clear)
+            .exclusiveQueue(true)
+            .format = render::Format::RGBA8Unorm;
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device || !context.device->capabilities().bindlessDescriptorHeap) {
+            return render::makeError(render::Error::Unsupported);
+        }
+        if (pipeline_) { return {}; }
+        if (auto r = render::ResourceRegistry::forDevice(*context.device)
+                .transform([&](auto value) { registry_ = std::move(value); }); !r) {
+            return r;
+        }
+        if (auto r = compileProbeShaderModule(*context.device, "accessPlanFullscreenVertexMain", vertexShader_, log); !r) { return r; }
+        if (auto r = compileProbeShaderModule(*context.device, "accessPlanFragmentReadTextureMain", fragmentShader_, log); !r) { return r; }
+        return render::ShaderRegistry::instance().getGraphicsPipeline(*context.device, render::GraphicsPipelineDesc{
+            .vertexShader = {vertexShader_.get()},
+            .fragmentShader = {fragmentShader_.get()},
+            .colorFormats = {render::Format::RGBA8Unorm},
+            .colorAttachmentCount = 1,
+            .topology = render::PrimitiveTopology::TriangleList,
+            .usesBindlessHeap = true,
+        }).transform([&](auto value) { pipeline_ = std::move(value); });
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle source = context.inputTexture("source");
+        const render::TextureHandle color = context.outputTexture("color");
+        if (!source.valid() || !source.view() || !color.valid() || !registry_ || !pipeline_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        render::ResourceLease sourceLease;
+        if (auto r = registry_->sampledImage(*source.view(), render::TextureLayout::ShaderRead)
+                .transform([&](auto value) { sourceLease = std::move(value); }); !r) {
+            return r;
+        }
+        const render::Rect area{.x = 0, .y = 0, .width = context.width(), .height = context.height()};
+        render::RenderingAttachmentDesc attachment{
+            .view = color.view(),
+            .layout = render::TextureLayout::ColorAttachment,
+            .loadOp = render::LoadOp::Clear,
+            .storeOp = render::StoreOp::Store,
+            .clearColor = render::ColorValue{0.0f, 0.0f, 0.0f, 1.0f},
+        };
+        if (auto r = context.commandBuffer().beginRendering({.renderArea = area, .colorAttachments = {&attachment, 1}}); !r) { return r; }
+        if (auto r = context.commandBuffer().setViewport({.width = float(context.width()), .height = float(context.height()), .maxDepth = 1.0f}); !r) { return r; }
+        context.commandBuffer().setScissor(area);
+        if (auto r = registry_->bind(context.commandBuffer(), std::array{sourceLease}); !r) { return r; }
+        const AccessPlanVisibilityPush push{
+            .inputResource = sourceLease.shaderIndex(),
+            .outputResource = 0,
+            .width = context.width(),
+            .height = context.height(),
+        };
+        if (auto r = context.commandBuffer().bindExecution(pipeline_->execution(), &push, sizeof(push)); !r) { return r; }
+        if (auto r = context.commandBuffer().draw(3); !r) { return r; }
+        context.commandBuffer().endRendering();
+        return {};
+    }
+
+private:
+    std::shared_ptr<render::ResourceRegistry> registry_;
+    std::unique_ptr<render::ShaderModule> vertexShader_;
+    std::unique_ptr<render::ShaderModule> fragmentShader_;
+    std::unique_ptr<render::GraphicsPipeline> pipeline_;
+};
+
+class AccessPlanExclusiveComputeReadTexturePass final : public render::ComputePass {
+public:
+    render::QueueType queueType() const override { return render::QueueType::Compute; }
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureInput("source", "Graphics-produced exclusive texture")
+            .sampledRead()
+            .format = render::Format::RGBA8Unorm;
+        reflection.addBufferOutput("pixel", "Exclusive compute-written pixel word")
+            .buffer(16)
+            .storageWrite()
+            .transient(render::RenderGraphInitialization::FullOverwrite)
+            .exclusiveQueue(true);
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (!context.device || !context.device->capabilities().bindlessDescriptorHeap) {
+            return render::makeError(render::Error::Unsupported);
+        }
+        if (pipeline_) { return {}; }
+        if (auto r = render::ResourceRegistry::forDevice(*context.device)
+                .transform([&](auto value) { registry_ = std::move(value); }); !r) {
+            return r;
+        }
+        auto result = compileProbeShaderModule(*context.device, "accessPlanComputeReadTextureMain", shader_, log);
+        if (!result) { return result; }
+        return render::ShaderRegistry::instance().getComputePipeline(*context.device, render::ComputePipelineDesc{
+            .computeShader = {shader_.get(), "main"},
+            .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(AccessPlanVisibilityPush),
+        }).transform([&](auto value) { pipeline_ = std::move(value); });
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::TextureHandle source = context.inputTexture("source");
+        const render::BufferHandle pixel = context.outputBuffer("pixel");
+        if (!source.valid() || !source.view() || !pixel.valid() || !pixel.buffer() || !registry_ || !pipeline_) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        render::ResourceLease sourceLease;
+        render::ResourceLease pixelLease;
+        if (auto r = registry_->sampledImage(*source.view(), render::TextureLayout::ShaderRead)
+                .transform([&](auto value) { sourceLease = std::move(value); }); !r) {
+            return r;
+        }
+        if (auto r = registry_->storageBuffer(*pixel.buffer())
+                .transform([&](auto value) { pixelLease = std::move(value); }); !r) {
+            return r;
+        }
+        if (auto r = registry_->bind(context.commandBuffer(), std::array{sourceLease, pixelLease}); !r) { return r; }
+        const AccessPlanVisibilityPush push{
+            .inputResource = sourceLease.shaderIndex(),
+            .outputResource = pixelLease.shaderIndex(),
+            .width = context.width(),
+            .height = context.height(),
+        };
+        if (auto r = context.commandBuffer().pushBindlessData(&push, sizeof(push)); !r) { return r; }
+        if (auto r = context.commandBuffer().bindExecution(pipeline_->execution()); !r) { return r; }
+        return context.commandBuffer().dispatch(1u, 1u, 1u);
+    }
+
+private:
+    std::shared_ptr<render::ResourceRegistry> registry_;
+    std::unique_ptr<render::ShaderModule> shader_;
+    std::unique_ptr<render::ComputePipeline> pipeline_;
+};
+
+class AccessPlanExclusiveCopyUploadBufferPass final : public render::UnsafePass {
+public:
+    render::QueueType queueType() const override { return render::QueueType::Copy; }
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferOutput("data", "Copy-uploaded exclusive buffer")
+            .buffer(16)
+            .transferWrite()
+            .transient(render::RenderGraphInitialization::FullOverwrite)
+            .exclusiveQueue(true);
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string&) override
+    {
+        if (!context.device) { return render::makeError(render::Error::InvalidArgument); }
+        if (staging_) { return {}; }
+        auto result = context.device->createBuffer({
+            .size = 16,
+            .usage = render::BufferUsageBits::TransferSource,
+            .memoryLocation = render::MemoryLocation::HostUpload,
+            .queueAccess = render::QueueAccessBits::Graphics | render::QueueAccessBits::Compute | render::QueueAccessBits::Copy,
+        }).transform([&](auto value) { staging_ = std::move(value); });
+        if (!result) { return result; }
+        constexpr std::array<uint32_t, 4> kWords{0x11223344u, 0xAABBCCDDu, 0xDEADBEEFu, 0xCAFEBABEu};
+        void* mapped = staging_->map();
+        if (!mapped) { return render::makeError(render::Error::Failure); }
+        std::memcpy(mapped, kWords.data(), sizeof(kWords));
+        staging_->unmap();
+        staging_->flush();
+        return {};
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::BufferHandle dst = context.outputBuffer("data");
+        if (!dst.valid() || !dst.buffer() || !staging_) { return render::makeError(render::Error::InvalidArgument); }
+        auto srcSlice = staging_->slice({0, 16});
+        auto dstSlice = dst.buffer()->slice({0, 16});
+        if (!srcSlice) { return render::makeError(srcSlice.error()); }
+        if (!dstSlice) { return render::makeError(dstSlice.error()); }
+        return context.commandBuffer().copyBuffer(*srcSlice, *dstSlice);
+    }
+
+private:
+    std::unique_ptr<render::Buffer> staging_;
+};
+
+class AccessPlanExclusiveCopyReadbackBufferPass final : public render::UnsafePass {
+public:
+    render::QueueType queueType() const override { return render::QueueType::Copy; }
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferInput("source", "Compute-produced exclusive buffer").buffer(16).transferRead();
+        reflection.addBufferOutput("data", "Host readback copy").buffer(16).transferWrite().hostReadback();
+        return reflection;
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        const render::BufferHandle src = context.inputBuffer("source");
+        const render::BufferHandle dst = context.outputBuffer("data");
+        if (!src.valid() || !src.buffer() || !dst.valid() || !dst.buffer()) {
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        auto srcSlice = src.buffer()->slice({0, 16});
+        auto dstSlice = dst.buffer()->slice({0, 16});
+        if (!srcSlice) { return render::makeError(srcSlice.error()); }
+        if (!dstSlice) { return render::makeError(dstSlice.error()); }
+        return context.commandBuffer().copyBuffer(*srcSlice, *dstSlice);
+    }
+};
+
+class AccessPlanExclusiveQueueOwnershipGPUTest final : public RHITest {
+public:
+    AccessPlanExclusiveQueueOwnershipGPUTest()
+    {
+        type = RHITestType::Rendering;
+        name = "render_graph_access_plan_exclusive_queue_ownership_gpu";
+    }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "sync", .profile = "sync", .layer = bench::Layer::RenderGraph,
+            .requirements = {.requiresDevice = true, .validation = bench::Validation::Synchronization, .queues = {}},
+            .coverage = {"graph.plan.gpu.exclusive_queue_ownership_transfer"}};
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        static const bool reg1 = render::registerRenderGraphPassType("AccessPlanExclusiveComputeWriteTexturePass",
+            "Compute exclusive texture write", [] { return std::make_unique<AccessPlanExclusiveComputeWriteTexturePass>(); });
+        static const bool reg2 = render::registerRenderGraphPassType("AccessPlanExclusiveGraphicsColorPass",
+            "Graphics exclusive color read/write", [] { return std::make_unique<AccessPlanExclusiveGraphicsColorPass>(); });
+        static const bool reg3 = render::registerRenderGraphPassType("AccessPlanExclusiveComputeReadTexturePass",
+            "Compute read exclusive graphics color", [] { return std::make_unique<AccessPlanExclusiveComputeReadTexturePass>(); });
+        static const bool reg4 = render::registerRenderGraphPassType("AccessPlanExclusiveCopyUploadBufferPass",
+            "Copy upload exclusive buffer", [] { return std::make_unique<AccessPlanExclusiveCopyUploadBufferPass>(); });
+        static const bool reg5 = render::registerRenderGraphPassType("AccessPlanExclusiveCopyReadbackBufferPass",
+            "Copy readback exclusive buffer", [] { return std::make_unique<AccessPlanExclusiveCopyReadbackBufferPass>(); });
+        static const bool reg6 = render::registerRenderGraphPassType("AccessPlanFragmentReadBufferPass",
+            "Fragment buffer read", [] { return std::make_unique<AccessPlanFragmentReadBufferPass>(); });
+        (void)reg1; (void)reg2; (void)reg3; (void)reg4; (void)reg5; (void)reg6;
+
+        constexpr uint32_t kDim = 16;
+        constexpr uint64_t kImageBytes = uint64_t(kDim) * kDim * 4ull;
+        constexpr uint32_t kExpectedTexturePixel = 0xFFC08040u;
+        constexpr uint32_t kExpectedBufferPixel = 0xBEEFDD44u;
+
+        for (bool preferUnified : {false, true}) {
+            struct ValidationTracker {
+                std::atomic_uint localCount{0};
+                std::atomic_uint* harness = nullptr;
+            } validation{.harness = context.validationMessageCount};
+
+            render::DeviceDesc desc{
+                .applicationName = "AccessPlan Exclusive QFOT GPU",
+                .enableValidation = context.enableValidation,
+                .enableSynchronizationValidation = context.enableValidation,
+                .enableBindlessDescriptorHeap = true,
+                .validationSink = {
+                    .callback = [](void* data, const render::ValidationMessage& message) noexcept {
+                        auto* tracker = static_cast<ValidationTracker*>(data);
+                        if (!tracker || !message.messageIdName) { return; }
+                        if (std::strstr(message.messageIdName, "VUID-") != nullptr ||
+                            std::strstr(message.messageIdName, "SYNC-") != nullptr) {
+                            ++tracker->localCount;
+                            if (tracker->harness) { ++*tracker->harness; }
+                        }
+                    },
+                    .context = &validation,
+                },
+                .enableAsyncCompute = true,
+            };
+            render::vulkan::deviceExtensions(desc).preferUnifiedImageLayouts = preferUnified;
+            std::unique_ptr<render::Device> device;
+            auto created = render::createDevice(desc).transform([&](auto value) { device = std::move(value); });
+            if (!created) {
+                if (render::hasError(created, render::Error::Unsupported)) {
+                    return RHITestResult::skip("bindless/sync device unsupported");
+                }
+                return RHITestResult::fail("createDevice failed");
+            }
+            auto* graphics = device->getQueue(QueueType::Graphics);
+            auto* compute = device->getQueue(QueueType::Compute);
+            auto* copy = device->getQueue(QueueType::Copy);
+            ACCESS_CHECK(graphics != nullptr);
+
+            const bool distinctCompute = compute != nullptr && !graphics->sameQueueFamily(*compute);
+            const bool distinctCopy = copy != nullptr && !graphics->sameQueueFamily(*copy);
+            if (!distinctCompute && !distinctCopy) {
+                return RHITestResult::skip("exclusive queue-family ownership test requires distinct queue families (--rhi-async-compute)");
+            }
+            if (!compute) { compute = graphics; }
+            if (!copy) { copy = graphics; }
+
+            std::unique_ptr<render::Buffer> imageReadback;
+            ACCESS_REQUIRE(device->createBuffer(render::BufferDesc{
+                .size = kImageBytes,
+                .usage = render::BufferUsageBits::TransferDestination,
+                .memoryLocation = render::MemoryLocation::HostReadback,
+            }).transform([&](auto value) { imageReadback = std::move(value); }));
+
+            std::unique_ptr<render::CommandPool> pool;
+            ACCESS_REQUIRE(device->createCommandPool(*graphics).transform([&](auto value) { pool = std::move(value); }));
+            std::unique_ptr<render::CommandBuffer> cmd;
+            ACCESS_REQUIRE(pool->createCommandBuffer().transform([&](auto value) { cmd = std::move(value); }));
+            render::QueueSubmissionTracker tracker;
+            ACCESS_REQUIRE(tracker.initialize(*device, *graphics));
+
+            const auto readbackPixels = [&](render::RenderGraphExecutor& executor, std::string_view outputName,
+                std::vector<uint32_t>& outPixels) -> render::Result<> {
+                auto* res = executor.outputResource(outputName);
+                if (!res || !res->texture) { return render::makeError(render::Error::InvalidArgument); }
+                render::RenderFrameContext frame(0);
+                if (auto r = frame.begin(0); !r) { return r; }
+                if (auto r = pool->reset(); !r) { return r; }
+                if (auto r = cmd->begin(frame.submissionContext()); !r) { return r; }
+                if (auto r = executor.transitionOutput(*cmd, outputName, ResourceState::TransferSource); !r) { return r; }
+                auto slice = imageReadback->slice({0, kImageBytes});
+                if (!slice) { return render::makeError(slice.error()); }
+                if (auto r = cmd->copyTextureToBuffer({
+                    .texture = res->texture, .buffer = *slice,
+                    .width = kDim, .height = kDim, .depth = 1, .mipLevel = 0, .baseLayer = 0}); !r) { return r; }
+                if (auto r = cmd->end(); !r) { return r; }
+                render::CommandBuffer* raw = cmd.get();
+                if (auto r = tracker.submit({.commandBuffers = {&raw, 1}}, frame); !r) { return r; }
+                if (auto r = frame.wait(5'000'000'000ull); !r) { return r; }
+                imageReadback->invalidate();
+                const void* mapped = imageReadback->map();
+                if (!mapped) { return render::makeError(render::Error::Failure); }
+                outPixels.resize(size_t(kDim) * kDim);
+                std::memcpy(outPixels.data(), mapped, kImageBytes);
+                imageReadback->unmap();
+                return {};
+            };
+
+            const auto buildGraph = [] {
+                render::RenderGraph graph;
+                graph.setName("ExclusiveQFOTChain");
+                graph.addNode("AccessPlanExclusiveComputeWriteTexturePass", "WriteTex");
+                graph.addNode("AccessPlanExclusiveGraphicsColorPass", "RenderTex");
+                graph.addNode("AccessPlanExclusiveComputeReadTexturePass", "ReadColorToBuf");
+                graph.addNode("AccessPlanExclusiveCopyReadbackBufferPass", "CopyReadback");
+                graph.addNode("AccessPlanExclusiveCopyUploadBufferPass", "UploadBuf");
+                graph.addNode("AccessPlanFragmentReadBufferPass", "ReadBufFrag");
+                graph.addEdge("WriteTex.image", "RenderTex.source");
+                graph.addEdge("RenderTex.color", "ReadColorToBuf.source");
+                graph.addEdge("ReadColorToBuf.pixel", "CopyReadback.source");
+                graph.addEdge("UploadBuf.data", "ReadBufFrag.source");
+                graph.markOutput("CopyReadback.data");
+                graph.markOutput("ReadBufFrag.color");
+                return graph;
+            };
+
+            struct RunOutputs {
+                std::vector<uint32_t> bufFragPixels;
+                uint32_t computePixelWord = 0;
+            };
+            const auto runGraph = [&](render::Queue* qGfx, render::Queue* qComp, render::Queue* qCopy,
+                render::FrameSubmissionMode mode, bool expectTransfers, RunOutputs& out) -> RHITestResult {
+                render::RenderGraph graph = buildGraph();
+                render::RenderGraphExecutor executor;
+                executor.setExecutionCaptureEnabled(true);
+                std::string log;
+                render::RenderGraphCompileOptions options{
+                    .extraOutputs = {"ReadBufFrag.color"},
+                    .enablePreviewOutputAccess = true,
+                };
+                ACCESS_REQUIRE(executor.compile(*device, graph, kDim, kDim, options, log));
+
+                // Run 4 consecutive frames to verify multi-frame ownership reclamation too.
+                for (uint32_t frame = 0; frame < 4; ++frame) {
+                    ACCESS_REQUIRE(executor.execute({
+                        .graphicsQueue = qGfx,
+                        .computeQueue = qComp,
+                        .copyQueue = qCopy,
+                        .submissionMode = mode,
+                    }));
+                    ACCESS_REQUIRE(executor.waitForSubmittedWork(5'000'000'000ull));
+                }
+
+                auto snapshot = executor.executionSnapshot();
+                ACCESS_CHECK(snapshot != nullptr && snapshot->success);
+                if (expectTransfers) {
+                    size_t releaseCount = 0;
+                    size_t acquireCount = 0;
+                    for (const auto& pass : snapshot->passes) {
+                        for (const auto& barrier : pass.barriers) {
+                            const bool hasBefore = barrier.beforeScope.stages != PipelineStageBits::None;
+                            const bool hasAfter = barrier.afterScope.stages != PipelineStageBits::None;
+                            if (hasBefore && !hasAfter) { ++releaseCount; }
+                            if (!hasBefore && hasAfter && barrier.before != ResourceState::Undefined) { ++acquireCount; }
+                        }
+                    }
+                    ACCESS_CHECK(releaseCount >= 2 && acquireCount >= 2);
+                }
+
+                auto* copyOut = executor.outputResource("CopyReadback.data");
+                ACCESS_CHECK(copyOut && copyOut->buffer);
+                copyOut->buffer->invalidate();
+                const void* mapped = copyOut->buffer->map();
+                ACCESS_CHECK(mapped != nullptr);
+                std::memcpy(&out.computePixelWord, mapped, sizeof(out.computePixelWord));
+                copyOut->buffer->unmap();
+                ACCESS_CHECK(out.computePixelWord == kExpectedTexturePixel);
+
+                ACCESS_REQUIRE(readbackPixels(executor, "ReadBufFrag.color", out.bufFragPixels));
+                for (uint32_t pixel : out.bufFragPixels) {
+                    ACCESS_CHECK(pixel == kExpectedBufferPixel);
+                }
+                return RHITestResult::pass();
+            };
+
+            RunOutputs reference;
+            if (auto r = runGraph(graphics, graphics, graphics, render::FrameSubmissionMode::Joined, false, reference);
+                !r.passed) {
+                return r;
+            }
+            for (auto mode : {render::FrameSubmissionMode::Joined, render::FrameSubmissionMode::Pipelined}) {
+                RunOutputs multiQueue;
+                if (auto r = runGraph(graphics, compute, copy, mode, true, multiQueue); !r.passed) {
+                    return r;
+                }
+                ACCESS_CHECK(multiQueue.computePixelWord == reference.computePixelWord);
+                ACCESS_CHECK(multiQueue.bufFragPixels == reference.bufFragPixels);
+            }
+
+            // Direct BufferSlice exclusive QFOT test across two distinct queue families
+            // using makeGraphAccessBufferResource + declaredGraphBufferSliceAccess.
+            if (distinctCompute || distinctCopy) {
+                render::Queue* otherQueue = distinctCopy ? copy : compute;
+                std::unique_ptr<render::Buffer> uploadBuf;
+                std::unique_ptr<render::Buffer> exclusiveBuf;
+                std::unique_ptr<render::Buffer> readbackBuf;
+                ACCESS_REQUIRE(device->createBuffer({
+                    .size = 512,
+                    .usage = render::BufferUsageBits::TransferSource,
+                    .memoryLocation = render::MemoryLocation::HostUpload,
+                    .queueAccess = render::QueueAccessBits::Graphics | render::QueueAccessBits::Compute | render::QueueAccessBits::Copy,
+                }).transform([&](auto v) { uploadBuf = std::move(v); }));
+                ACCESS_REQUIRE(device->createBuffer({
+                    .size = 512,
+                    .usage = render::BufferUsageBits::TransferSource | render::BufferUsageBits::TransferDestination | render::BufferUsageBits::Storage,
+                    .memoryLocation = render::MemoryLocation::Device,
+                    .queueAccess = otherQueue == copy ? render::QueueAccessBits::Copy : render::QueueAccessBits::Compute,
+                }).transform([&](auto v) { exclusiveBuf = std::move(v); }));
+                ACCESS_REQUIRE(device->createBuffer({
+                    .size = 512,
+                    .usage = render::BufferUsageBits::TransferDestination,
+                    .memoryLocation = render::MemoryLocation::HostReadback,
+                    .queueAccess = render::QueueAccessBits::Graphics | render::QueueAccessBits::Compute | render::QueueAccessBits::Copy,
+                }).transform([&](auto v) { readbackBuf = std::move(v); }));
+
+                std::array<uint32_t, 128> pattern{};
+                for (uint32_t i = 0; i < 128; ++i) { pattern[i] = 0x5A000000u | i; }
+                void* mapped = uploadBuf->map();
+                ACCESS_CHECK(mapped != nullptr);
+                std::memcpy(mapped, pattern.data(), sizeof(pattern));
+                uploadBuf->unmap();
+                uploadBuf->flush();
+
+                auto wholeSlice = exclusiveBuf->slice();
+                auto sliceLo = exclusiveBuf->slice({0, 256});
+                auto sliceHi = exclusiveBuf->slice({256, 256});
+                auto upLo = uploadBuf->slice({0, 256});
+                auto upHi = uploadBuf->slice({256, 256});
+                auto rbLo = readbackBuf->slice({0, 256});
+                auto rbHi = readbackBuf->slice({256, 256});
+                ACCESS_CHECK(wholeSlice && sliceLo && sliceHi && upLo && upHi && rbLo && rbHi);
+
+                auto resDesc = render::detail::makeGraphAccessBufferResource(
+                    *wholeSlice, ResourceState::Undefined, {}, true, UINT32_MAX, true);
+                ACCESS_CHECK(resDesc.has_value());
+                auto writeLoUse = render::detail::declaredGraphBufferSliceAccess(
+                    0, *wholeSlice, *sliceLo, render::RenderGraphResourceAccess::BufferTransferWrite,
+                    render::RenderGraphPassKind::Unsafe, true);
+                auto writeHiUse = render::detail::declaredGraphBufferSliceAccess(
+                    0, *wholeSlice, *sliceHi, render::RenderGraphResourceAccess::BufferTransferWrite,
+                    render::RenderGraphPassKind::Unsafe, true);
+                auto readLoUse = render::detail::declaredGraphBufferSliceAccess(
+                    0, *wholeSlice, *sliceLo, render::RenderGraphResourceAccess::BufferTransferRead,
+                    render::RenderGraphPassKind::Unsafe);
+                auto readHiUse = render::detail::declaredGraphBufferSliceAccess(
+                    0, *wholeSlice, *sliceHi, render::RenderGraphResourceAccess::BufferTransferRead,
+                    render::RenderGraphPassKind::Unsafe);
+                ACCESS_CHECK(writeLoUse && writeHiUse && readLoUse && readHiUse);
+
+                const std::array resArr{*resDesc};
+                const std::array slicePasses{
+                    GraphAccessPass{.queue = 0, .uses = {*writeLoUse, *writeHiUse},
+                        .queueFamily = otherQueue->queueFamilyIdentity(), .queueType = otherQueue->type()},
+                    GraphAccessPass{.queue = 1, .uses = {*readLoUse, *readHiUse},
+                        .queueFamily = graphics->queueFamilyIdentity(), .queueType = graphics->type()},
+                };
+                auto slicePlan = buildGraphAccessPlan(resArr, slicePasses);
+                ACCESS_CHECK(slicePlan.has_value());
+                ACCESS_CHECK(!slicePlan->passes[0].postBarriers.empty());
+                ACCESS_CHECK(!slicePlan->passes[1].barriers.empty());
+
+                std::unique_ptr<render::CommandPool> otherPool;
+                ACCESS_REQUIRE(device->createCommandPool(*otherQueue).transform([&](auto v) { otherPool = std::move(v); }));
+                std::unique_ptr<render::CommandBuffer> otherCmd;
+                ACCESS_REQUIRE(otherPool->createCommandBuffer().transform([&](auto v) { otherCmd = std::move(v); }));
+                render::QueueSubmissionTracker otherTracker;
+                ACCESS_REQUIRE(otherTracker.initialize(*device, *otherQueue));
+
+                const std::array bindings{render::detail::GraphAccessBinding{.buffer = *wholeSlice}};
+                const std::array<render::Queue*, 2> queues{otherQueue, graphics};
+
+                render::RenderFrameContext frame0(0);
+                ACCESS_REQUIRE(frame0.begin(0));
+                ACCESS_REQUIRE(otherCmd->begin(frame0.submissionContext()));
+                ACCESS_REQUIRE(render::detail::recordGraphAccessBarriers(*otherCmd, slicePlan->passes[0], bindings, queues));
+                ACCESS_REQUIRE(otherCmd->copyBuffer(*upLo, *sliceLo));
+                ACCESS_REQUIRE(otherCmd->copyBuffer(*upHi, *sliceHi));
+                ACCESS_REQUIRE(render::detail::recordGraphAccessPostBarriers(*otherCmd, slicePlan->passes[0], bindings, queues));
+                ACCESS_REQUIRE(otherCmd->end());
+                render::CommandBuffer* rawOther = otherCmd.get();
+                render::SubmissionReceipt producerReceipt;
+                ACCESS_REQUIRE(otherTracker.submit({.commandBuffers = {&rawOther, 1}}, frame0)
+                    .transform([&](auto r) { producerReceipt = std::move(r); }));
+
+                std::vector<render::SemaphoreSubmitDesc> waitSemaphores;
+                ACCESS_REQUIRE(producerReceipt.completion.appendWaits(waitSemaphores));
+                render::RenderFrameContext frame1(1);
+                ACCESS_REQUIRE(frame1.begin(1));
+                ACCESS_REQUIRE(pool->reset());
+                ACCESS_REQUIRE(cmd->begin(frame1.submissionContext()));
+                ACCESS_REQUIRE(render::detail::recordGraphAccessBarriers(*cmd, slicePlan->passes[1], bindings, queues));
+                ACCESS_REQUIRE(cmd->copyBuffer(*sliceLo, *rbLo));
+                ACCESS_REQUIRE(cmd->copyBuffer(*sliceHi, *rbHi));
+                ACCESS_REQUIRE(render::detail::recordGraphAccessPostBarriers(*cmd, slicePlan->passes[1], bindings, queues));
+                ACCESS_REQUIRE(cmd->end());
+                render::CommandBuffer* rawGfx = cmd.get();
+                ACCESS_REQUIRE(tracker.submit({.waitSemaphores = waitSemaphores, .commandBuffers = {&rawGfx, 1}}, frame1));
+                ACCESS_REQUIRE(frame0.wait(5'000'000'000ull));
+                ACCESS_REQUIRE(frame1.wait(5'000'000'000ull));
+
+                readbackBuf->invalidate();
+                const void* rbMapped = readbackBuf->map();
+                ACCESS_CHECK(rbMapped != nullptr);
+                std::array<uint32_t, 128> actual{};
+                std::memcpy(actual.data(), rbMapped, sizeof(actual));
+                readbackBuf->unmap();
+                ACCESS_CHECK(actual == pattern);
+            }
+
+            ACCESS_REQUIRE(device->waitIdle());
+            ACCESS_CHECK(validation.localCount.load() == 0);
+        }
+        return RHITestResult::pass("Cross-queue exclusive texture/buffer and BufferSlice QFOT chains match unified reference with 0 VUIDs");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(AccessPlanBufferSlicesTest);
+METALLIC_REGISTER_RHI_TEST(AccessPlanTextureSubresourcesTest);
+METALLIC_REGISTER_RHI_TEST(AccessPlanAliasedViewsTest);
+METALLIC_REGISTER_RHI_TEST(AccessPlanUninitializedReadTest);
+METALLIC_REGISTER_RHI_TEST(AccessPlanUnorderedMultiWriterTest);
+METALLIC_REGISTER_RHI_TEST(AccessPlanExclusiveQueueOwnershipCPUTest);
+METALLIC_REGISTER_RHI_TEST(AccessPlanSubresourceAliasPlanTest);
+METALLIC_REGISTER_RHI_TEST(AccessPlanExclusiveQueueOwnershipGPUTest);
 METALLIC_REGISTER_RHI_TEST(AccessPlanGPUReadVisibilityFrontierTest);
 METALLIC_REGISTER_RHI_TEST(AccessPlanProductionGraphAuditTest);
 METALLIC_REGISTER_RHI_TEST(ResourceLifecycleContractTest);

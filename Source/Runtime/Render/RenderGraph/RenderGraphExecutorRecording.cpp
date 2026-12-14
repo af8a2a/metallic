@@ -789,8 +789,21 @@ GraphAccessResource RenderGraphExecutor::Impl::accessInitialState(const RenderGr
     // Incoming completion waits cover prior queues. Keep a conservative local
     // scope as well: the external-command API does not expose queue identity,
     // and the last reader alone does not describe visibility of earlier writes.
-    return {resource.type, resource.state,
-        {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}};
+    GraphAccessResource initial{
+        .type = resource.type,
+        .state = resource.state,
+        .scope = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+        .exclusiveQueueOwnership = isExclusiveQueueOwnership(resource),
+        .initialQueueFamily = resource.ownerQueue ? resource.ownerQueue->queueFamilyIdentity() : UINT32_MAX,
+    };
+    if (resource.type == RenderGraphResourceType::Buffer) {
+        initial.bufferSize = resource.bufferDesc.size;
+    } else if (resource.type == RenderGraphResourceType::Texture2D) {
+        initial.mipCount = std::max(1u, resource.desc.mipCount);
+        initial.layerCount = std::max(1u, resource.desc.layerCount);
+        initial.aspects = defaultTextureAspectsForFormat(resource.desc.format);
+    }
+    return initial;
 }
 
 uint32_t RenderGraphExecutor::Impl::captureQueue(Queue* queue)
@@ -1022,13 +1035,15 @@ void RenderGraphExecutor::Impl::finishExecutionCapture(RenderGraphExecutionSnaps
 Result<> RenderGraphExecutor::Impl::buildAccessPlan(
     std::span<const uint32_t> queues,
     const FrameProviderPlan* providerPlan,
-    std::span<const uint32_t> providerQueues)
+    std::span<const uint32_t> providerQueues,
+    std::span<Queue* const> nativeQueues)
 {
     if (queues.size() != executionList.size()) { return makeError(Error::InvalidArgument); }
     const size_t producerCount = providerPlan != nullptr ? providerPlan->producerWorks.size() : 0;
     if (producerCount != 0 && !providerQueues.empty() && providerQueues.size() != producerCount) {
         return makeError(Error::InvalidArgument);
     }
+    accessPlanQueues.assign(nativeQueues.begin(), nativeQueues.end());
     // Builders may replace their public AS wrapper between frames. Logical
     // slots preserve GPU hazard state while publishing this frame's result.
     for (auto& [name, slot] : resources) {
@@ -1123,6 +1138,13 @@ Result<> RenderGraphExecutor::Impl::buildAccessPlan(
             const auto& work = providerPlan->producerWorks[prodIndex];
             auto& pass = passes.emplace_back();
             pass.queue = prodIndex < providerQueues.size() ? providerQueues[prodIndex] : 0u;
+            if (pass.queue < nativeQueues.size() && nativeQueues[pass.queue] != nullptr) {
+                pass.queueFamily = nativeQueues[pass.queue]->queueFamilyIdentity();
+                pass.queueType = nativeQueues[pass.queue]->type();
+            } else {
+                pass.queueFamily = pass.queue;
+                pass.queueType = work.preferredQueue;
+            }
             for (const auto& pub : work.publications) {
                 if (pub.type == RenderGraphResourceType::Texture2D && pub.texture == nullptr) { continue; }
                 if (pub.type == RenderGraphResourceType::Buffer && pub.buffer == nullptr) { continue; }
@@ -1147,6 +1169,13 @@ Result<> RenderGraphExecutor::Impl::buildAccessPlan(
         const auto& node = executionList[i];
         auto& pass = passes.emplace_back();
         pass.queue = queues[i];
+        if (pass.queue < nativeQueues.size() && nativeQueues[pass.queue] != nullptr) {
+            pass.queueFamily = nativeQueues[pass.queue]->queueFamilyIdentity();
+            pass.queueType = nativeQueues[pass.queue]->type();
+        } else {
+            pass.queueFamily = pass.queue;
+            pass.queueType = node.queueType;
+        }
         for (const auto& field : node.reflection.fields()) {
             auto* allocation = fieldResource(node, field);
             if (!allocation) { continue; }
@@ -1173,10 +1202,19 @@ Result<> RenderGraphExecutor::Impl::buildAccessPlan(
                     // prior occupant and must be discarded.
                     initial.back().state = ResourceState::Undefined;
                     initial.back().scope = {};
+                    initial.back().initialQueueFamily = UINT32_MAX;
+                    initial.back().requireInitialization = true;
                 }
             }
-            pass.uses.push_back({entry->second, stateForAccess(field.access),
-                fieldAccessScope(field, node.kind), fieldAccessWrites(field)});
+            pass.uses.push_back({
+                .resource = entry->second,
+                .state = stateForAccess(field.access),
+                .scope = fieldAccessScope(field, node.kind),
+                .writes = fieldAccessWrites(field),
+                .bufferRange = field.bufferRange,
+                .textureRange = field.textureRange,
+                .overwrites = field.initialization != RenderGraphInitialization::Unknown,
+            });
         }
         if (providerPlan != nullptr && i < providerPlan->passTrackedPublications.size()) {
             for (const auto& tracked : providerPlan->passTrackedPublications[i]) {
@@ -1220,8 +1258,16 @@ Result<> RenderGraphExecutor::Impl::buildAccessPlan(
                 appendPredecessor(producerCount + edge.successor, producerCount + edge.predecessor);
             }
             for (const auto& handoff : plan.handoffs) {
-                for (size_t predecessor : handoff.predecessors) {
-                    appendPredecessor(producerCount + handoff.activationPass, producerCount + predecessor);
+                if (!handoff.activationPasses.empty()) {
+                    for (size_t activationPass : handoff.activationPasses) {
+                        for (size_t predecessor : handoff.predecessors) {
+                            appendPredecessor(producerCount + activationPass, producerCount + predecessor);
+                        }
+                    }
+                } else {
+                    for (size_t predecessor : handoff.predecessors) {
+                        appendPredecessor(producerCount + handoff.activationPass, producerCount + predecessor);
+                    }
                 }
             }
             const SyncScope aliasScope{PipelineStageBits::AllCommands,
@@ -1231,27 +1277,56 @@ Result<> RenderGraphExecutor::Impl::buildAccessPlan(
                 for (size_t member : slot.resources) {
                     auto* resource = &resources.at(names[member]).resource;
                     const size_t identity = identities.at(resource);
-                    const auto activation = std::find_if(passes.begin() + static_cast<std::ptrdiff_t>(producerCount),
-                        passes.end(), [&](const auto& pass) {
-                            return std::any_of(pass.uses.begin(), pass.uses.end(), [&](const auto& use) {
-                                return use.resource == identity;
+                    std::vector<size_t> activationPasses;
+                    for (const auto& handoff : plan.handoffs) {
+                        if (handoff.afterResource != member) { continue; }
+                        if (!handoff.activationPasses.empty()) {
+                            for (size_t passIndex : handoff.activationPasses) {
+                                activationPasses.push_back(producerCount + passIndex);
+                            }
+                        } else {
+                            activationPasses.push_back(producerCount + handoff.activationPass);
+                        }
+                    }
+                    if (activationPasses.empty()) {
+                        const auto activation = std::find_if(passes.begin() + static_cast<std::ptrdiff_t>(producerCount),
+                            passes.end(), [&](const auto& pass) {
+                                return std::any_of(pass.uses.begin(), pass.uses.end(), [&](const auto& use) {
+                                    return use.resource == identity;
+                                });
                             });
-                        });
-                    if (activation == passes.end()) { return makeError(Error::InvalidArgument); }
-                    auto& barriers = planned->passes[size_t(activation - passes.begin())].barriers;
+                        if (activation == passes.end()) { return makeError(Error::InvalidArgument); }
+                        activationPasses.push_back(size_t(activation - passes.begin()));
+                    }
+                    std::sort(activationPasses.begin(), activationPasses.end());
+                    activationPasses.erase(
+                        std::unique(activationPasses.begin(), activationPasses.end()),
+                        activationPasses.end());
+
                     if (resource->type == RenderGraphResourceType::Texture2D) {
-                        for (auto& barrier : barriers) {
-                            if (barrier.resource == identity && barrier.before == ResourceState::Undefined) {
-                                // Discard transitions must follow the previous
-                                // physical occupant's accesses as well.
-                                barrier.beforeScope = aliasScope;
+                        for (size_t passIdx = producerCount; passIdx < planned->passes.size(); ++passIdx) {
+                            for (auto& barrier : planned->passes[passIdx].barriers) {
+                                if (barrier.resource == identity && barrier.before == ResourceState::Undefined) {
+                                    // Discard transitions on every subresource must follow
+                                    // the previous physical occupant's accesses as well.
+                                    barrier.beforeScope = aliasScope;
+                                }
                             }
                         }
                     }
                     // Buffers have no discard layout; this physical dependency
                     // orders all previous occupants before full initialization.
-                    barriers.insert(barriers.begin(), GraphAccessBarrier{.resource = identity,
-                        .beforeScope = aliasScope, .afterScope = aliasScope, .memoryAliasing = true});
+                    for (size_t actPass : activationPasses) {
+                        auto& barriers = planned->passes[actPass].barriers;
+                        const bool alreadyInserted = std::any_of(barriers.begin(), barriers.end(),
+                            [&](const GraphAccessBarrier& barrier) {
+                                return barrier.resource == identity && barrier.memoryAliasing;
+                            });
+                        if (!alreadyInserted) {
+                            barriers.insert(barriers.begin(), GraphAccessBarrier{.resource = identity,
+                                .beforeScope = aliasScope, .afterScope = aliasScope, .memoryAliasing = true});
+                        }
+                    }
                 }
             }
             return {};
@@ -1293,24 +1368,42 @@ Result<> RenderGraphExecutor::Impl::applyProviderProducerReadBarriers(CommandBuf
     if (readOnlyPass.uses.empty() && readOnlyPass.barriers.empty()) {
         return {};
     }
-    return recordGraphAccessBarriers(commands, readOnlyPass, accessBindings);
+    return recordGraphAccessBarriers(commands, readOnlyPass, accessBindings, accessPlanQueues);
+}
+
+Result<> RenderGraphExecutor::Impl::applyProviderProducerPostBarriers(CommandBuffer& commands, size_t producerIndex) const
+{
+    if (producerIndex >= accessPlanPassOffset || producerIndex >= accessPlan.passes.size()) {
+        return {};
+    }
+    return recordGraphAccessPostBarriers(commands, accessPlan.passes[producerIndex], accessBindings, accessPlanQueues);
 }
 
 Result<> RenderGraphExecutor::Impl::applyAccessPlan(CommandBuffer& commands, const GraphAccessPassPlan& pass,
-    std::span<RenderGraphResource* const> resolved, std::span<const GraphAccessBinding> bindings)
+    std::span<RenderGraphResource* const> resolved, std::span<const GraphAccessBinding> bindings,
+    std::span<Queue* const> queues, Queue* activeQueue)
 {
     for (const auto& use : pass.uses) {
         if (use.resource >= resolved.size() || !resolved[use.resource]) {
             return makeError(Error::InvalidArgument);
         }
     }
-    auto result = recordGraphAccessBarriers(commands, pass, bindings);
+    auto result = recordGraphAccessBarriers(commands, pass, bindings, queues);
     if (!result) { return result; }
     for (const auto& use : pass.uses) {
         auto& resource = *resolved[use.resource];
         resource.state = use.state;
+        if (activeQueue != nullptr && isExclusiveQueueOwnership(resource)) {
+            resource.ownerQueue = activeQueue;
+        }
     }
     return {};
+}
+
+Result<> RenderGraphExecutor::Impl::applyAccessPlanPostBarriers(CommandBuffer& commands, const GraphAccessPassPlan& pass,
+    std::span<const GraphAccessBinding> bindings, std::span<Queue* const> queues)
+{
+    return recordGraphAccessPostBarriers(commands, pass, bindings, queues);
 }
 
 Result<> RenderGraphExecutor::Impl::transition(CommandBuffer& commands, RenderGraphResource& resource,
@@ -1355,7 +1448,8 @@ Result<> RenderGraphExecutor::Impl::prepareNode(CommandBuffer& commandBuffer, Co
     const size_t passIndex = size_t(&node - executionList.data());
     CPUProfileScope phase(recordingProfile, "Apply access plan");
     const auto beforeSync = activeExecutionCapture ? commandBuffer.synchronizationStats() : SynchronizationStats{};
-    auto synchronized = applyAccessPlan(commandBuffer, accessPlan.passes[accessPlanPassOffset + passIndex], accessResources, accessBindings);
+    auto synchronized = applyAccessPlan(commandBuffer, accessPlan.passes[accessPlanPassOffset + passIndex],
+        accessResources, accessBindings, accessPlanQueues, recordingQueue);
     if (!synchronized) { return synchronized; }
     if (activeExecutionCapture) {
         activeExecutionCapture->passes[passIndex].synchronization =
@@ -1555,6 +1649,19 @@ Result<> RenderGraphExecutor::Impl::recordNode(NodeRecording& recording, bool ca
     if (recording.result) {
         recording.result = collectTemporalPublications(commands, context, *recording.node, recording.temporalPublications);
     }
+    if (recording.result) {
+        const size_t passIndex = size_t(recording.node - executionList.data());
+        const auto beforePostSync = context.executionCapture_ ? commands.synchronizationStats() : SynchronizationStats{};
+        recording.result = applyAccessPlanPostBarriers(commands,
+            accessPlan.passes[accessPlanPassOffset + passIndex], accessBindings, accessPlanQueues);
+        if (recording.result && context.executionCapture_) {
+            const auto delta = synchronizationDelta(beforePostSync, commands.synchronizationStats());
+            context.executionCapture_->synchronization.calls += delta.calls;
+            context.executionCapture_->synchronization.memoryBarriers += delta.memoryBarriers;
+            context.executionCapture_->synchronization.imageTransitions += delta.imageTransitions;
+            context.executionCapture_->synchronization.coalescedResources += delta.coalescedResources;
+        }
+    }
     tracyGpuProfiler.endZone(recording.profile);
     if (recording.result) { recording.endInterval(commands, recording.passTimer); }
     labels.suspend();
@@ -1742,6 +1849,21 @@ Result<> RenderGraphExecutor::Impl::executeNode(CommandBuffer& commandBuffer, Co
     if (result && upload != nullptr) {
         auto scope = context.profileScope("Upload flush");
         result = upload->flush(context.commandBuffer());
+    }
+    if (result) {
+        const size_t passIndex = size_t(&node - executionList.data());
+        const auto beforePostSync = context.executionCapture_
+            ? context.commandBuffer().synchronizationStats()
+            : SynchronizationStats{};
+        result = applyAccessPlanPostBarriers(context.commandBuffer(),
+            accessPlan.passes[accessPlanPassOffset + passIndex], accessBindings, accessPlanQueues);
+        if (result && context.executionCapture_) {
+            const auto delta = synchronizationDelta(beforePostSync, context.commandBuffer().synchronizationStats());
+            context.executionCapture_->synchronization.calls += delta.calls;
+            context.executionCapture_->synchronization.memoryBarriers += delta.memoryBarriers;
+            context.executionCapture_->synchronization.imageTransitions += delta.imageTransitions;
+            context.executionCapture_->synchronization.coalescedResources += delta.coalescedResources;
+        }
     }
     lastExecutionStats.preparationTaskCount += context.preparationTaskCount_;
     const RenderGraphCPUInterval interval{cpuBegin, RenderGraphLogClock::now()};
