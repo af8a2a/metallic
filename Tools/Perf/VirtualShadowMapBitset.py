@@ -566,7 +566,7 @@ def verify_experiment(source):
             if not all(row["gpuWorkAvailable"] for row in work_rows):
                 raise ValueError("Missing declared diagnostic workload readback")
             signature = optimization.diagnostic_signature(case, spec["cases"][0], 16)
-            unstable = {"markPageRequests"} | ({"markSamplePositions", "markLevelTests"} if mark_ray_pages else set())
+            unstable = {"markPageRequests", "markReceiverMaskAtomicOrs"} | ({"markSamplePositions", "markLevelTests"} if mark_ray_pages else set())
             stable_work = []
             for raw in case["frames"]:
                 if raw["frame"] < 16:
@@ -916,8 +916,10 @@ def report(args):
             "Canonical comparison starts at frame 16 after same-frame streaming freeze and camera cut; warmup ends at 32. Startup evidence is retained but is not used for arm equivalence.", "",
             "Source, binary, sealed package, actual mark/build SPIR-V and case/graph identities were verified. Ordinary timing has validation and diagnostic readbacks off. Timing texture semantic hashes are unavailable; only published residency/input fields are compared. Diagnostic HDR/depth/shadow/PNG hashes and every canonical frame's legacy 32 statistics match exactly.", "",
             diagnostic_note + " Missing counters are unavailable, never zero. No clock control or global GPU exclusivity is certified.", ""]
-        lines.extend(["The 13 workload counters outside Mark's reduced samples/level tests match exactly for every canonical frame and face. markPageRequests atomics stay excluded because shared-cache scheduling can change duplicate suppression.", ""] if mark_ray_pages else
-            ["The 15 stable legacy workload counters match exactly for every canonical frame and face. Executed markPageRequests atomics are excluded because shared-cache scheduling can change duplicate suppression.", ""])
+        stable_work_count = (len(result["diagnosticReceipts"]["stableWorkCounters"][0]["faces"][0]["counters"])
+            if result.get("diagnosticReceipts") and result["diagnosticReceipts"].get("stableWorkCounters") else 15)
+        lines.extend(["The 13 workload counters outside Mark's reduced samples/level tests match exactly for every canonical frame and face. markPageRequests and markReceiverMaskAtomicOrs atomics stay excluded because wave/shared-cache scheduling can change duplicate suppression.", ""] if mark_ray_pages else
+            [f"The {stable_work_count} stable workload counters match exactly for every canonical frame and face. Executed markPageRequests and markReceiverMaskAtomicOrs atomics are excluded because wave/shared-cache scheduling can change duplicate suppression.", ""])
         if one_pass:
             role = result["plan"]["policy"]["role"]
             lines.extend([f"Role: **{role}**. Multi-light primary and single-face overhead workloads use independent fixed budgets and are never pooled. Overall optimization acceptance requires both confirmations; this report alone does not authorize promotion.", "",

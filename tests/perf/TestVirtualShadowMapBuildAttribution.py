@@ -244,6 +244,37 @@ class AttributionTests(unittest.TestCase):
             attribution._attribution_scene_workload(diag_plan["workload"]),
         )
 
+    def test_v7_diagnostic_work_excludes_receiver_mask_atomic_ors_only(self):
+        diag = self.diagnostic_source(name="diag-v7-work")
+        for index in range(2):
+            def upgrade_v7(data, proc_index=index):
+                for row in data["cases"][0]["frames"]:
+                    work = row["shadow"]["gpuWork"]
+                    work["version"] = 7
+                    for face in work["faces"]:
+                        for counter in attribution.profile.WORK_COUNTERS_BY_VERSION[7]:
+                            face["counters"].setdefault(counter, 10)
+                        if proc_index == 1:
+                            face["counters"]["markReceiverMaskAtomicOrs"] += 219
+                    work["totals"] = {
+                        counter: sum(face["counters"][counter] for face in work["faces"])
+                        for counter in attribution.profile.WORK_COUNTERS_BY_VERSION[7]
+                    }
+            self.mutate(diag, index, upgrade_v7)
+        result = bitset.verify_experiment(diag)
+        counters = result["diagnosticReceipts"]["stableWorkCounters"][0]["faces"][0]["counters"]
+        self.assertNotIn("markPageRequests", counters)
+        self.assertNotIn("markReceiverMaskAtomicOrs", counters)
+        self.assertEqual(len(counters), len(attribution.profile.WORK_COUNTERS_BY_VERSION[7]) - 2)
+
+        def break_deterministic(data):
+            work = data["cases"][0]["frames"][16]["shadow"]["gpuWork"]
+            work["faces"][0]["counters"]["buildDecodedTriangles"] += 1
+            work["totals"]["buildDecodedTriangles"] += 1
+        self.mutate(diag, 1, break_deterministic)
+        with self.assertRaisesRegex(ValueError, "mismatch after input verification"):
+            bitset.verify_experiment(diag)
+
     def test_requires_declared_split_and_exact_budget(self):
         value = fixtures.graph("A", "timing", compact=True)
         with self.assertRaisesRegex(ValueError, "benchmarkBuildSubstages"):
