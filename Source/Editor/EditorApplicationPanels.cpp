@@ -2044,6 +2044,55 @@ void EditorApplication::drawCharacterRigPanel()
                         st.propInteractDeliveryCount, st.propInteractTransferCount);
                 }
 
+                // 4.10 M6.1 Implementation-Agnostic Motion Synthesis, SoA Dead Blending & Play Control
+                ImGui::Separator();
+                ImGui::TextDisabled("Motion Synthesis, Dead Blending & Play Control (M6.1):");
+                ImGui::TextDisabled("Active Backend: %s", st.motionSynthesisBackendName.c_str());
+                ctrlChanged |= ImGui::Checkbox("SoA Dead Blending (Orangeduck Momentum)##OzzM61", &ctrl.deadBlendingEnabled);
+                if (ctrl.deadBlendingEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Dead Blend Halflife##OzzM61", &ctrl.deadBlendHalflifeSec, 0.03f, 0.30f, "%.3f s");
+                    ctrlChanged |= ImGui::SliderFloat("Dead Blend Window##OzzM61", &ctrl.deadBlendDurationSec, 0.08f, 0.55f, "%.2f s");
+                    ImGui::TextDisabled("Dead Blend: %s | Cuts: %u | Residual: %.2f deg | %.1f us/f",
+                        st.deadBlendingActive ? "ACTIVE" : "idle",
+                        st.deadBlendCutCount, st.deadBlendMaxResidualDeg, st.deadBlendEvalUs);
+                }
+                static constexpr const char* kMotionCtrlLabels[] = {
+                    "Off (Scripted / Manual)",
+                    "Third-Person Play (WASD / Gamepad)",
+                    "Strafe Lock-On (Face Camera)",
+                    "Auto Trajectory Demo (Figure-8 / 180 Cuts)",
+                };
+                int mcIdx = static_cast<int>(ctrl.motionControlMode);
+                if (ImGui::Combo("Motion Control Mode##OzzM61", &mcIdx, kMotionCtrlLabels, static_cast<int>(std::size(kMotionCtrlLabels)))) {
+                    const auto nextMode = static_cast<render::CharacterMotionControlMode>(mcIdx);
+                    rig->setMotionControlMode(nextMode, /*resetPose=*/false);
+                    ctrl = rig->controls();
+                    ctrlChanged = true;
+                    if (nextMode == render::CharacterMotionControlMode::Off && characterPlayControlMode_) {
+                        setCharacterPlayControlMode(false);
+                    }
+                }
+                if (ImGui::Button(characterPlayControlMode_
+                        ? "Exit Interactive Play Mode [Esc]##OzzM61"
+                        : "Enter Interactive Play Mode (WASD / Gamepad) [F4]##OzzM61")) {
+                    setCharacterPlayControlMode(!characterPlayControlMode_);
+                    ctrl = rig->controls();
+                }
+                if (ctrl.motionControlMode != render::CharacterMotionControlMode::Off) {
+                    ctrlChanged |= ImGui::Checkbox("3D Predicted Trajectory Overlay##OzzM61", &ctrl.motionControlDebugTrajectory);
+                    ctrlChanged |= ImGui::Checkbox("Clamp Inside Stage & Pedestals##OzzM61", &ctrl.motionControlStageBoundsClamp);
+                    ctrlChanged |= ImGui::SliderFloat("Walk / Run Speed##OzzM61", &ctrl.motionControlRunSpeedMps, 1.50f, 3.80f, "%.2f m/s");
+                    ctrlChanged |= ImGui::SliderFloat("Spring Pos Halflife##OzzM61", &ctrl.motionControlPosHalflifeSec, 0.06f, 0.55f, "%.2f s");
+                    ctrlChanged |= ImGui::SliderFloat("Spring Rot Halflife##OzzM61", &ctrl.motionControlRotHalflifeSec, 0.05f, 0.45f, "%.2f s");
+                    ctrlChanged |= ImGui::SliderFloat("Max Sim->Root Clamp##OzzM61", &ctrl.motionControlRootClampM, 0.04f, 0.35f, "%.2f m");
+                    ImGui::TextDisabled("Gait: %s (%.2f m/s) | Sim->Root Lag: %.1f mm | Gamepad: %s | Backend: %.1f us",
+                        render::characterMotionGaitLabel(st.motionControlGait),
+                        std::hypot(st.simBoneWorldVel.x, st.simBoneWorldVel.z),
+                        st.simToRootLagMm,
+                        st.motionControlGamepadConnected ? "Connected" : "None",
+                        st.motionSynthesisEvalUs);
+                }
+
                 // 5. M5.3 Batch Offline .ozz + .additive.ozz Pre-Bake
                 ImGui::Separator();
                 if (ImGui::Button("Pre-Bake All .ozz + .additive.ozz##OzzM53")) {

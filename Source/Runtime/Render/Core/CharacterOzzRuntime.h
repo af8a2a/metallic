@@ -148,6 +148,16 @@ struct CharacterOzzAimJointSpec {
     float twistAngleRad = 0.0f;
 };
 
+struct CharacterOzzDeadBlendStatus {
+    bool active = false;
+    float elapsedSec = 0.0f;
+    float durationSec = 0.0f;
+    float halflifeSec = 0.12f;
+    float maxResidualDeg = 0.0f;
+    uint32_t cutCount = 0u;
+    float lastEvalUs = 0.0f;
+};
+
 class CharacterOzzRuntime {
 public:
     CharacterOzzRuntime();
@@ -288,6 +298,22 @@ public:
 
     // Optional debug / interop unpack from SoA workingLocal_ to rig local 4x4 matrices
     void exportWorkingToLocalMats(std::vector<float4x4>& outRigLocalMats) const;
+
+    // ------------------------------------------------------------------------
+    // M6.1 Per-Joint Exponential Dead Blending (Orangeduck Momentum-Preserving Cut Smoother)
+    // & Core-Bone Read/Write Bridge for IMotionSynthesisBackend (Classic MM & Neural LMM)
+    // ------------------------------------------------------------------------
+    void resetDeadBlend();
+    void triggerDeadBlend(float halflifeSec = 0.12f, float durationSec = 0.28f);
+    void applyDeadBlendAndTrackVelocity(float dtSeconds, bool enableDeadBlend, bool validVelocityHistory);
+    CharacterOzzDeadBlendStatus deadBlendStatus() const;
+
+    void writeCoreBoneLocalTrs(
+        std::span<const uint16_t> rigBoneIndices,
+        std::span<const AnimDecomposedTrs> coreTrs);
+    void readCoreBoneLocalTrs(
+        std::span<const uint16_t> rigBoneIndices,
+        std::vector<AnimDecomposedTrs>& outCoreTrs) const;
 
 private:
     struct Impl;

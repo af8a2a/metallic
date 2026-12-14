@@ -1860,6 +1860,11 @@ void EditorApplication::shutdown()
     if (shaderTrace_) { shaderTrace_->finishAfterDevice(); shaderTrace_.reset(); }
     debugRuntime_.reset();
 
+    if (characterControlGamepad_ != nullptr) {
+        SDL_CloseGamepad(characterControlGamepad_);
+        characterControlGamepad_ = nullptr;
+    }
+
     if (window_ != nullptr) {
         SDL_DestroyWindow(window_);
         window_ = nullptr;

@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/CharacterAnimationClip.h"
 #include "Runtime/Render/Core/CharacterAnimationStateMachine.h"
 #include "Runtime/Render/Core/CharacterFacialPerformance.h"
+#include "Runtime/Render/Core/CharacterMotionSynthesis.h"
 #include "Runtime/Render/Core/CharacterOzzRuntime.h"
 #include "Runtime/Render/Core/CharacterRigLogicEvaluator.h"
 #include "Runtime/Render/Core/CharacterSkinningParameters.h"
@@ -330,6 +331,25 @@ struct CharacterRigStatus {
     float propLastPlaceErrorMm = 0.0f;       // Resting base-to-pedestal seating error (mm)
     uint32_t propInteractDeliveryCount = 0u;
     uint32_t propInteractTransferCount = 0u;
+    // M6.1 Implementation-Agnostic Motion Synthesis, SoA Dead Blending & Spring Simulation Bone Telemetry
+    bool deadBlendingActive = false;
+    float deadBlendMaxResidualDeg = 0.0f;
+    uint32_t deadBlendCutCount = 0u;
+    float deadBlendEvalUs = 0.0f;
+    bool motionControlActive = false;
+    CharacterMotionControlMode motionControlMode = CharacterMotionControlMode::Off;
+    CharacterMotionGait motionControlGait = CharacterMotionGait::Idle;
+    CharacterMotionBackendKind motionBackendKind = CharacterMotionBackendKind::StateMachineAdapter;
+    std::string motionSynthesisBackendName;
+    float3 simBoneWorldPos{0.0f, 0.0f, 0.0f};
+    float3 simBoneWorldVel{0.0f, 0.0f, 0.0f};
+    float simBoneHeadingYawDeg = 0.0f;
+    float simToRootLagMm = 0.0f;
+    std::array<float3, kMotionTrajectoryHorizonCount> predictedTrajectoryWorldPos{};
+    std::array<float, kMotionTrajectoryHorizonCount> predictedTrajectoryYawDeg{};
+    float motionSynthesisCost = 0.0f;
+    float motionSynthesisEvalUs = 0.0f;
+    bool motionControlGamepadConnected = false;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -485,6 +505,20 @@ struct CharacterRigRuntimeControls {
     float propInteractSpeedScale = 1.0f;     // Reach / Grasp / Transfer / Place choreography tempo [0.5..2.0]
     float propInteractSpineBendDeg = 11.0f;  // Natural spine forward reach lean over pedestal [0..20 deg]
     bool propInteractGazeLock = true;        // Glance eyes & head naturally toward lantern/pedestal during reach, transfer & place
+    // M6.1 Implementation-Agnostic Motion Synthesis, SoA Dead Blending & Interactive Third-Person Controller
+    bool deadBlendingEnabled = true;         // Per-joint Orangeduck exponential velocity-extrapolation Dead Blending on cuts
+    float deadBlendHalflifeSec = 0.11f;      // Velocity decay half-life [0.03..0.30 s]
+    float deadBlendDurationSec = 0.26f;      // Smooth C2 blend window on pose cuts [0.08..0.55 s]
+    CharacterMotionControlMode motionControlMode = CharacterMotionControlMode::Off;
+    CharacterMotionBackendKind motionBackendKind = CharacterMotionBackendKind::StateMachineAdapter;
+    float motionControlWalkSpeedMps = 1.15f;   // Target walk speed [0.5..2.0 m/s]
+    float motionControlRunSpeedMps = 2.65f;    // Target run speed [1.5..3.8 m/s]
+    float motionControlSprintSpeedMps = 3.85f; // Target sprint speed [2.5..5.2 m/s]
+    float motionControlPosHalflifeSec = 0.22f; // Critically-damped spring velocity response halflife [0.06..0.55 s]
+    float motionControlRotHalflifeSec = 0.16f; // Critically-damped spring facing response halflife [0.05..0.45 s]
+    float motionControlRootClampM = 0.14f;     // Soft radial clamp between character root and simulation bone [0.04..0.35 m]
+    bool motionControlStageBoundsClamp = true; // Keep interactive character inside stage bounds & clear of pedestals
+    bool motionControlDebugTrajectory = true;  // Draw 3D Simulation Bone & +0.2/0.4/0.6s predicted trajectory in Viewport
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -550,6 +584,10 @@ public:
         turnInPlaceDwellSec_ = 0.0f;
         turnInPlaceCooldownSec_ = 0.0f;
         turnInPlaceActive_ = false;
+        ozzRuntime_.resetDeadBlend();
+        simBone_.initialized = false;
+        motionControlResetPending_ = true;
+        motionPrevPoseFeaturesValid_ = false;
     }
     // M5.4A World Root Motion & Path Choreography API
     void setRootMotionMode(CharacterRootMotionMode mode, bool resetOrigin = false);
@@ -886,6 +924,60 @@ public:
         std::vector<PropInteractFrameSample> frames;
     };
     std::vector<PropInteractAuditCaseMetrics> runM55BPropInteractionAudit();
+    // M6.1 Implementation-Agnostic Motion Synthesis Backend, SoA Dead Blending & Real-Time Controller API
+    void setMotionSynthesisBackend(std::unique_ptr<IMotionSynthesisBackend> backend);
+    const char* motionSynthesisBackendName() const;
+    void setMotionControlMode(CharacterMotionControlMode mode, bool resetPose = false);
+    void setMotionControlLiveInput(
+        float2 desiredMoveWorldXZ,
+        float desiredFacingYawDeg,
+        bool hasExplicitFacing,
+        CharacterMotionGait requestedGait,
+        bool gamepadConnected = false);
+    void clearMotionControlLiveInput();
+    void triggerDeadBlendNow(float halflifeSec = -1.0f, float durationSec = -1.0f);
+    const CharacterSimulationBone& liveSimulationBone() const { return simBone_; }
+
+    struct MotionControlFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float simX = 0.0f;
+        float simZ = 0.0f;
+        float rootYawDeg = 0.0f;
+        float simSpeedMps = 0.0f;
+        float simToRootLagMm = 0.0f;
+        float maxBoneStepDeg = 0.0f;
+        float boneAccelSpikeDeg = 0.0f;
+        float deadBlendResidualDeg = 0.0f;
+        float footSlideMm = 0.0f;
+        float leanPitchDeg = 0.0f;
+        float bankRollDeg = 0.0f;
+        int32_t handrailSide = -1;
+        uint8_t gait = 0u;
+    };
+    struct MotionControlAuditCaseMetrics {
+        std::string label;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        float deadBlendMaxBoneStepDeg = 0.0f;
+        float crossFadeMaxBoneStepDeg = 0.0f;
+        float deadBlendPeakAccelDeg = 0.0f;
+        float crossFadePeakAccelDeg = 0.0f;
+        float deadBlendEvalUs = 0.0f;
+        uint32_t deadBlendCuts = 0u;
+        float maxSimToRootLagMm = 0.0f;
+        float maxSpeedMps = 0.0f;
+        float totalDistanceM = 0.0f;
+        float totalFootSlideMm = 0.0f;
+        float maxFootErrMm = 0.0f;
+        float handrailActiveDutyPct = 0.0f;
+        float meanBackendUs = 0.0f;
+        float meanEvalUs = 0.0f;
+        std::vector<MotionControlFrameSample> frames;
+    };
+    std::vector<MotionControlAuditCaseMetrics> runM61ControlAndDeadBlendAudit();
     bool hasDetectedHandrail() const { return hasSceneHandrail_; }
     bool hasDetectedLanternProp() const { return !propLanternNodes_.empty(); }
     bool hasDetectedStaffProp() const { return !propStaffNodes_.empty(); }
@@ -1649,6 +1741,32 @@ private:
     bool scalpPublishedOnce_ = false;
 
     std::string lastLog_;
+
+    // M6.1 Implementation-Agnostic Motion Synthesis Backend, Spring Simulation Bone & Live Input State
+    std::unique_ptr<IMotionSynthesisBackend> motionSynthesisBackend_;
+    CharacterSimulationBone simBone_{};
+    CharacterMotionControlMode motionControlLastMode_ = CharacterMotionControlMode::Off;
+    float motionControlDemoTimeSec_ = 0.0f;
+    float2 motionLiveInputMoveXZ_{0.0f, 0.0f};
+    float motionLiveInputFacingYawDeg_ = 0.0f;
+    bool motionLiveInputHasExplicitFacing_ = false;
+    CharacterMotionGait motionLiveInputGait_ = CharacterMotionGait::Idle;
+    bool motionLiveInputActive_ = false;
+    bool motionLiveGamepadConnected_ = false;
+    bool motionControlLastActive_ = false;
+    bool motionControlResetPending_ = false;
+    float motionLastSimRootLagMm_ = 0.0f;
+    float motionLastBackendCost_ = 0.0f;
+    float motionLastBackendEvalUs_ = 0.0f;
+    std::string motionLastBackendName_ = "M6.1 State-Machine Adapter (ozz + Dead Blend)";
+    std::array<uint16_t, kMotionCoreBoneCount> motionCoreBoneIndices_{};
+    bool motionCoreBonesResolved_ = false;
+    // Cached previous-frame root-local foot & hip positions for 15-D pose feature velocity feedback
+    float3 motionPrevFootLocalL_{0.0f, 0.0f, 0.0f};
+    float3 motionPrevFootLocalR_{0.0f, 0.0f, 0.0f};
+    float3 motionPrevHipLocal_{0.0f, 0.0f, 0.0f};
+    bool motionPrevPoseFeaturesValid_ = false;
+    float lastBoneStepPrevDeg_ = 0.0f;
 };
 
 } // namespace metallic::render

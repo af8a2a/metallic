@@ -7,6 +7,7 @@
 #include "Runtime/Render/Profiling/TracyProfiler.h"
 #include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Scene/TerrainHeightField.h"
 #include "imgui_internal.h"
@@ -1508,6 +1509,25 @@ void EditorApplication::drawViewportPanel()
         if (ImGui::Button("Retry scene load")) { renderGraph_.markDirty(); }
         ImGui::SetItemTooltip("Scene preparation failed. Free GPU memory or adjust settings, then retry. See Console for details.");
     }
+    if (auto* charRig = subsystemHost_.get<render::CharacterRigSubsystem>();
+        charRig != nullptr && charRig->hasActiveRigForScene(&scene_)) {
+        ImGui::SameLine();
+        if (characterPlayControlMode_) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.52f, 0.38f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.62f, 0.45f, 1.0f));
+        }
+        if (ImGui::Button(characterPlayControlMode_ ? "Play Ctrl: ON [Esc]" : "Play Ctrl [F4]")) {
+            setCharacterPlayControlMode(!characterPlayControlMode_);
+        }
+        if (characterPlayControlMode_) {
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::SetItemTooltip(
+            "M6.1 Third-Person Character Play Control (WASD/Arrows=Move, Shift=Run, Ctrl=Sprint, C/RMB=Strafe Lock, "
+            "Mouse Drag/R-Stick=Orbit, SDL3 Gamepad supported, Esc/F4=Exit).");
+    } else if (characterPlayControlMode_) {
+        characterPlayControlMode_ = false;
+    }
 
     ImVec2 available = ImGui::GetContentRegionAvail();
     available.x = std::max(available.x, 1.0f);
@@ -1623,18 +1643,24 @@ void EditorApplication::drawViewportPanel()
     viewportHovered_ = !sliderCapturingMouse && viewportInteractionEnabled_ && mouseInsideImage &&
         ImGui::IsItemHovered();
     if (!sliderCapturingMouse) {
-        // Use the same camera for the overlays and the render graph later in this frame.
-        handleViewportCameraControls(min, max);
-        if (terrainPlacementKind_) {
-            viewportHoveredObject_ = scene::kNullSceneEntity;
-            viewportGizmoCapturingMouse_ = false;
-            if (viewportHovered_ && viewportCameraDragButton_ == kNoViewportCameraDragButton) {
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            }
+        if (characterPlayControlMode_) {
+            handleCharacterPlayControlInput(min, max);
+            drawCharacterMotionTrajectoryOverlay(min, max);
         } else {
-            drawViewportObjectHandles(min, max);
-            drawViewportGizmo(min, max);
-            drawViewportGizmoBounds(min, max);
+            // Use the same camera for the overlays and the render graph later in this frame.
+            handleViewportCameraControls(min, max);
+            drawCharacterMotionTrajectoryOverlay(min, max);
+            if (terrainPlacementKind_) {
+                viewportHoveredObject_ = scene::kNullSceneEntity;
+                viewportGizmoCapturingMouse_ = false;
+                if (viewportHovered_ && viewportCameraDragButton_ == kNoViewportCameraDragButton) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                }
+            } else {
+                drawViewportObjectHandles(min, max);
+                drawViewportGizmo(min, max);
+                drawViewportGizmoBounds(min, max);
+            }
         }
     }
 
@@ -1684,20 +1710,27 @@ void EditorApplication::drawViewportPanel()
         inspectorPropertyEditing_ || ImGuizmo::IsUsingAny();
     if (viewportHovered_ && !io.WantTextInput && !io.KeyCtrl && !io.KeyAlt &&
         !cameraGestureActive && !transformEditing) {
-        if (ImGui::IsKeyPressed(ImGuiKey_W, false)) {
-            gizmoOperation_ = GizmoOperation::Translate;
-            terrainPlacementKind_.reset();
-        } else if (canRotate && ImGui::IsKeyPressed(ImGuiKey_E, false)) {
-            gizmoOperation_ = GizmoOperation::Rotate;
-            terrainPlacementKind_.reset();
-        } else if (canScale && ImGui::IsKeyPressed(ImGuiKey_R, false)) {
-            gizmoOperation_ = GizmoOperation::Scale;
-            terrainPlacementKind_.reset();
-        } else if (!scaling && !terrainAnchor && ImGui::IsKeyPressed(ImGuiKey_X, false)) {
-            gizmoLocal_ = !gizmoLocal_;
+        if (ImGui::IsKeyPressed(ImGuiKey_F4, false)) {
+            if (auto* charRig = subsystemHost_.get<render::CharacterRigSubsystem>();
+                charRig != nullptr && charRig->hasActiveRigForScene(&scene_)) {
+                setCharacterPlayControlMode(!characterPlayControlMode_);
+            }
+        } else if (!characterPlayControlMode_) {
+            if (ImGui::IsKeyPressed(ImGuiKey_W, false)) {
+                gizmoOperation_ = GizmoOperation::Translate;
+                terrainPlacementKind_.reset();
+            } else if (canRotate && ImGui::IsKeyPressed(ImGuiKey_E, false)) {
+                gizmoOperation_ = GizmoOperation::Rotate;
+                terrainPlacementKind_.reset();
+            } else if (canScale && ImGui::IsKeyPressed(ImGuiKey_R, false)) {
+                gizmoOperation_ = GizmoOperation::Scale;
+                terrainPlacementKind_.reset();
+            } else if (!scaling && !terrainAnchor && ImGui::IsKeyPressed(ImGuiKey_X, false)) {
+                gizmoLocal_ = !gizmoLocal_;
+            }
         }
     }
-    if (!sliderCapturingMouse) {
+    if (!sliderCapturingMouse && !characterPlayControlMode_) {
         selectViewportObject(min, max);
     }
 
@@ -1822,6 +1855,303 @@ void EditorApplication::handleViewportCameraControls(const ImVec2& min, const Im
     if (changed) {
         applyViewportCameraProperties(std::move(properties), "Updated render camera from viewport", true);
     }
+}
+
+void EditorApplication::setCharacterPlayControlMode(bool enabled)
+{
+    auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+    if (enabled && (rig == nullptr || !rig->hasActiveRigForScene(&scene_))) {
+        characterPlayControlMode_ = false;
+        return;
+    }
+    characterPlayControlMode_ = enabled;
+    if (rig == nullptr) {
+        return;
+    }
+    if (enabled) {
+        if (rig->controls().motionControlMode == render::CharacterMotionControlMode::Off ||
+            rig->controls().motionControlMode == render::CharacterMotionControlMode::AutoTrajectoryDemo) {
+            rig->setMotionControlMode(render::CharacterMotionControlMode::ThirdPersonPlay, /*resetPose=*/false);
+        }
+        characterCameraControls_.activePreset = render::CharacterCameraPreset::FullBodyFront;
+        characterCameraControls_.focalLengthMm = 38.0f;
+        characterCameraControls_.orbitAzimuthOffsetDeg = 165.0f;
+        characterCameraControls_.orbitElevationOffsetDeg = 8.0f;
+        characterCameraControls_.distanceScale = 1.05f;
+        characterCameraControls_.followCharacterRoot = true;
+        characterCameraControls_.followCharacterHeading = false;
+        characterCameraControls_.turntableEnabled = false;
+        applyCharacterCameraControls(/*cameraCut=*/false);
+        sceneStatus_ = "Entered M6.1 Character Play Control (WASD/Gamepad=Move, Shift=Run, C=Strafe, Drag=Orbit, Esc=Exit).";
+    } else {
+        rig->clearMotionControlLiveInput();
+        sceneStatus_ = "Exited Character Play Control mode.";
+    }
+    viewportPreviewNeedsRender_ = true;
+}
+
+void EditorApplication::handleCharacterPlayControlInput(const ImVec2& min, const ImVec2& max)
+{
+    auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+    if (rig == nullptr || !rig->hasActiveRigForScene(&scene_)) {
+        characterPlayControlMode_ = false;
+        return;
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
+    const float dt = std::clamp(io.DeltaTime, 1.0f / 240.0f, 0.1f);
+    if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        setCharacterPlayControlMode(false);
+        return;
+    }
+
+    // 1. Auto-detect / maintain native SDL3 Gamepad connection (hot-plug safe)
+    if (characterControlGamepad_ != nullptr && !SDL_GamepadConnected(characterControlGamepad_)) {
+        SDL_CloseGamepad(characterControlGamepad_);
+        characterControlGamepad_ = nullptr;
+    }
+    if (characterControlGamepad_ == nullptr) {
+        int gpCount = 0;
+        if (SDL_JoystickID* ids = SDL_GetGamepads(&gpCount); ids != nullptr) {
+            if (gpCount > 0) {
+                characterControlGamepad_ = SDL_OpenGamepad(ids[0]);
+            }
+            SDL_free(ids);
+        }
+    }
+    const bool gpConnected = (characterControlGamepad_ != nullptr);
+
+    // 2. Orbit camera with Mouse Drag (LMB / RMB in viewport) OR Gamepad Right Stick, zoom with wheel
+    bool camChanged = false;
+    const bool dragOrbit = viewportHovered_ && (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right));
+    if (dragOrbit && (std::abs(io.MouseDelta.x) > 0.01f || std::abs(io.MouseDelta.y) > 0.01f)) {
+        characterCameraControls_.orbitAzimuthOffsetDeg = render::wrapAngleDeg180(
+            characterCameraControls_.orbitAzimuthOffsetDeg - io.MouseDelta.x * 0.28f);
+        characterCameraControls_.orbitElevationOffsetDeg = std::clamp(
+            characterCameraControls_.orbitElevationOffsetDeg + io.MouseDelta.y * 0.20f, -20.0f, 52.0f);
+        camChanged = true;
+    }
+    if (viewportHovered_ && std::abs(io.MouseWheel) > 1e-4f) {
+        characterCameraControls_.distanceScale = std::clamp(
+            characterCameraControls_.distanceScale * std::pow(0.90f, io.MouseWheel), 0.55f, 2.20f);
+        camChanged = true;
+    }
+
+    float gpMoveX = 0.0f, gpMoveY = 0.0f;
+    bool gpSprint = false;
+    bool gpStrafe = false;
+    if (gpConnected) {
+        auto readAxis = [&](SDL_GamepadAxis axis) -> float {
+            const float v = static_cast<float>(SDL_GetGamepadAxis(characterControlGamepad_, axis)) / 32767.0f;
+            return std::clamp(v, -1.0f, 1.0f);
+        };
+        const float lx = readAxis(SDL_GAMEPAD_AXIS_LEFTX);
+        const float ly = -readAxis(SDL_GAMEPAD_AXIS_LEFTY); // Up on stick = +forward
+        const float lMag = std::hypot(lx, ly);
+        if (lMag > 0.14f) {
+            const float norm = std::clamp((lMag - 0.14f) / 0.86f, 0.0f, 1.0f);
+            gpMoveX = (lx / lMag) * norm;
+            gpMoveY = (ly / lMag) * norm;
+        }
+        const float rx = readAxis(SDL_GAMEPAD_AXIS_RIGHTX);
+        const float ry = readAxis(SDL_GAMEPAD_AXIS_RIGHTY);
+        if (std::hypot(rx, ry) > 0.16f) {
+            characterCameraControls_.orbitAzimuthOffsetDeg = render::wrapAngleDeg180(
+                characterCameraControls_.orbitAzimuthOffsetDeg - rx * 135.0f * dt);
+            characterCameraControls_.orbitElevationOffsetDeg = std::clamp(
+                characterCameraControls_.orbitElevationOffsetDeg + ry * 85.0f * dt, -20.0f, 52.0f);
+            camChanged = true;
+        }
+        gpSprint = SDL_GetGamepadButton(characterControlGamepad_, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) ||
+            SDL_GetGamepadButton(characterControlGamepad_, SDL_GAMEPAD_BUTTON_LEFT_STICK);
+        gpStrafe = readAxis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.35f;
+    }
+
+    if (camChanged) {
+        characterCameraControls_.followCharacterRoot = true;
+        applyCharacterCameraControls(/*cameraCut=*/false);
+    }
+
+    // 3. Keyboard WASD / Arrow movement + Shift Run / Ctrl Sprint / C or RMB Strafe Lock-On
+    float kbRight = 0.0f;
+    float kbFwd = 0.0f;
+    bool kbRun = false;
+    bool kbSprint = false;
+    bool kbStrafe = false;
+    if (!io.WantTextInput) {
+        if (ImGui::IsKeyDown(ImGuiKey_W) || ImGui::IsKeyDown(ImGuiKey_UpArrow))    { kbFwd += 1.0f; }
+        if (ImGui::IsKeyDown(ImGuiKey_S) || ImGui::IsKeyDown(ImGuiKey_DownArrow))  { kbFwd -= 1.0f; }
+        if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_RightArrow)) { kbRight += 1.0f; }
+        if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow))  { kbRight -= 1.0f; }
+        kbRun = ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift);
+        kbSprint = kbRun && (ImGui::IsKeyDown(ImGuiKey_LeftCtrl) || ImGui::IsKeyDown(ImGuiKey_RightCtrl));
+        kbStrafe = ImGui::IsKeyDown(ImGuiKey_C) || (viewportHovered_ && ImGui::IsMouseDown(ImGuiMouseButton_Right));
+    }
+
+    float moveRight = (std::hypot(kbRight, kbFwd) > 0.05f) ? kbRight : gpMoveX;
+    float moveFwd = (std::hypot(kbRight, kbFwd) > 0.05f) ? kbFwd : gpMoveY;
+    const float mag = std::hypot(moveRight, moveFwd);
+    if (mag > 1.0f) {
+        moveRight /= mag;
+        moveFwd /= mag;
+    }
+
+    // 4. Project camera-relative input onto world XZ plane using live viewport camera basis
+    render::RenderGraphProperties properties = viewportCameraProperties();
+    ensureCameraProperties(properties, scene_.bounds());
+    const render::RenderGraphProperties& camera = properties["camera"];
+    float eye[3] = {0.0f, 1.5f, 3.0f};
+    float center[3] = {0.0f, 1.0f, 0.0f};
+    readVec3Property(camera, "eye", eye);
+    readVec3Property(camera, "center", center);
+    float3 camFwd(center[0] - eye[0], 0.0f, center[2] - eye[2]);
+    const float fwdLen = std::hypot(camFwd.x, camFwd.z);
+    if (fwdLen > 1e-4f) {
+        camFwd.x /= fwdLen;
+        camFwd.z /= fwdLen;
+    } else {
+        camFwd = float3(0.0f, 0.0f, -1.0f);
+    }
+    // Right-handed Y-up: camRight = cross(camFwd, +Y) = (-camFwd.z, 0, camFwd.x)
+    const float3 camRight(-camFwd.z, 0.0f, camFwd.x);
+    const float2 worldMoveXZ(
+        camFwd.x * moveFwd + camRight.x * moveRight,
+        camFwd.z * moveFwd + camRight.z * moveRight);
+    const float camYawDeg = std::atan2(camFwd.x, camFwd.z) * (180.0f / 3.14159265f);
+
+    const bool strafeActive = kbStrafe || gpStrafe ||
+        (rig->controls().motionControlMode == render::CharacterMotionControlMode::StrafeLockOn);
+    if (strafeActive && rig->controls().motionControlMode == render::CharacterMotionControlMode::ThirdPersonPlay) {
+        rig->controls().motionControlMode = render::CharacterMotionControlMode::StrafeLockOn;
+    } else if (!kbStrafe && !gpStrafe &&
+               rig->controls().motionControlMode == render::CharacterMotionControlMode::StrafeLockOn &&
+               characterPlayControlMode_) {
+        rig->controls().motionControlMode = render::CharacterMotionControlMode::ThirdPersonPlay;
+    }
+
+    render::CharacterMotionGait reqGait = render::CharacterMotionGait::Idle;
+    if (mag > 0.05f) {
+        if (kbSprint || gpSprint) {
+            reqGait = render::CharacterMotionGait::Sprint;
+        } else if (kbRun || (gpConnected && mag > 0.78f)) {
+            reqGait = render::CharacterMotionGait::Run;
+        } else {
+            reqGait = render::CharacterMotionGait::Walk;
+        }
+    }
+
+    rig->setMotionControlLiveInput(worldMoveXZ, camYawDeg, strafeActive, reqGait, gpConnected);
+    viewportPreviewNeedsRender_ = true;
+    (void)min;
+    (void)max;
+}
+
+void EditorApplication::drawCharacterMotionTrajectoryOverlay(const ImVec2& min, const ImVec2& max)
+{
+    const auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+    if (rig == nullptr || !rig->hasActiveRigForScene(&scene_)) {
+        return;
+    }
+    const auto& ctrl = rig->controls();
+    if (!ctrl.motionControlDebugTrajectory && !characterPlayControlMode_) {
+        return;
+    }
+    const render::CharacterRigStatus st = rig->status();
+    if (!st.motionControlActive && !characterPlayControlMode_) {
+        return;
+    }
+
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    if (drawList == nullptr) {
+        return;
+    }
+
+    if (ctrl.motionControlDebugTrajectory && (max.x - min.x) > 1.0f && (max.y - min.y) > 1.0f) {
+        render::RenderGraphProperties properties = viewportCameraProperties();
+        ensureCameraProperties(properties, scene_.bounds());
+        const ViewportCameraMatrices matrices = viewportCameraMatrices(properties["camera"], max.x - min.x, max.y - min.y);
+        {
+            const float lift = 0.015f;
+            // 1. Draw cyan Simulation Bone ground ring (radius = 0.24 m)
+            const float3 simP = st.simBoneWorldPos + float3(0.0f, lift, 0.0f);
+            constexpr int kSegs = 20;
+            constexpr float kRingR = 0.24f;
+            ImVec2 prevPt{};
+            bool hasPrev = false;
+            for (int i = 0; i <= kSegs; ++i) {
+                const float ang = (2.0f * 3.14159265f * static_cast<float>(i)) / static_cast<float>(kSegs);
+                const float3 ringW(simP.x + std::cos(ang) * kRingR, simP.y, simP.z + std::sin(ang) * kRingR);
+                ImVec2 scr{};
+                if (projectWorldToViewport(ringW, matrices, min, max, scr)) {
+                    if (hasPrev) {
+                        drawList->AddLine(prevPt, scr, IM_COL32(72, 232, 255, 210), 2.0f * mainScale_);
+                    }
+                    prevPt = scr;
+                    hasPrev = true;
+                } else {
+                    hasPrev = false;
+                }
+            }
+
+            // 2. Draw predicted future trajectory spline (+0.20s -> +0.40s -> +0.60s) with facing arrows
+            std::array<float3, 4> trajPts = {
+                simP,
+                st.predictedTrajectoryWorldPos[0] + float3(0.0f, lift, 0.0f),
+                st.predictedTrajectoryWorldPos[1] + float3(0.0f, lift, 0.0f),
+                st.predictedTrajectoryWorldPos[2] + float3(0.0f, lift, 0.0f),
+            };
+            static constexpr ImU32 kNodeColors[3] = {
+                IM_COL32(82, 245, 165, 245),
+                IM_COL32(72, 215, 255, 245),
+                IM_COL32(255, 198, 86, 245),
+            };
+            static constexpr const char* kNodeTags[3] = {"+0.2s", "+0.4s", "+0.6s"};
+
+            for (size_t i = 0u; i < 3u; ++i) {
+                ImVec2 sA{}, sB{};
+                if (projectWorldToViewport(trajPts[i], matrices, min, max, sA) &&
+                    projectWorldToViewport(trajPts[i + 1u], matrices, min, max, sB)) {
+                    drawList->AddLine(sA, sB, kNodeColors[i], 3.0f * mainScale_);
+                    drawList->AddCircleFilled(sB, 5.0f * mainScale_, kNodeColors[i]);
+                    // Facing direction tick at each horizon node
+                    const float yawR = st.predictedTrajectoryYawDeg[i] * (3.14159265f / 180.0f);
+                    const float3 tipW = trajPts[i + 1u] + float3(std::sin(yawR) * 0.20f, 0.0f, std::cos(yawR) * 0.20f);
+                    ImVec2 sTip{};
+                    if (projectWorldToViewport(tipW, matrices, min, max, sTip)) {
+                        drawList->AddLine(sB, sTip, IM_COL32(255, 255, 255, 220), 1.8f * mainScale_);
+                    }
+                    drawList->AddText(ImVec2(sB.x + 7.0f * mainScale_, sB.y - 8.0f * mainScale_), kNodeColors[i], kNodeTags[i]);
+                }
+            }
+        }
+    }
+
+    // 3. Compact translucent top-left HUD pill
+    const float hudPad = 10.0f * mainScale_;
+    const ImVec2 hudMin(min.x + hudPad, min.y + hudPad);
+    char line1[192];
+    char line2[192];
+    const float simSpd = std::hypot(st.simBoneWorldVel.x, st.simBoneWorldVel.z);
+    std::snprintf(line1, sizeof(line1), "%s | %s (%.2f m/s) | Lag: %.1fmm | DeadBlend: %s (%u cuts)",
+        characterPlayControlMode_ ? "PLAY CTRL" : "M6.1 TRAJECTORY",
+        render::characterMotionGaitLabel(st.motionControlGait),
+        simSpd,
+        st.simToRootLagMm,
+        ctrl.deadBlendingEnabled ? (st.deadBlendingActive ? "ACTIVE" : "READY") : "OFF",
+        st.deadBlendCutCount);
+    std::snprintf(line2, sizeof(line2), "Backend: %s | %s",
+        st.motionSynthesisBackendName.c_str(),
+        characterPlayControlMode_ ? "WASD Move | Shift Run | C Strafe | Drag Orbit | Esc Exit" : "Press F4 for WASD/Gamepad Play");
+    const ImVec2 t1 = ImGui::CalcTextSize(line1);
+    const ImVec2 t2 = ImGui::CalcTextSize(line2);
+    const ImVec2 hudMax(
+        hudMin.x + std::max(t1.x, t2.x) + 18.0f * mainScale_,
+        hudMin.y + t1.y + t2.y + 18.0f * mainScale_);
+    drawList->AddRectFilled(hudMin, hudMax, IM_COL32(12, 16, 24, 205), 6.0f * mainScale_);
+    drawList->AddRect(hudMin, hudMax,
+        characterPlayControlMode_ ? IM_COL32(72, 232, 175, 220) : IM_COL32(84, 156, 224, 190), 6.0f * mainScale_);
+    drawList->AddText(ImVec2(hudMin.x + 9.0f * mainScale_, hudMin.y + 6.0f * mainScale_), IM_COL32(130, 248, 210, 255), line1);
+    drawList->AddText(ImVec2(hudMin.x + 9.0f * mainScale_, hudMin.y + 10.0f * mainScale_ + t1.y), IM_COL32(205, 215, 228, 235), line2);
 }
 
 bool EditorApplication::updateViewportPreview(uint32_t width, uint32_t height)
