@@ -76,16 +76,16 @@ def _make_work_counters(
     mapped_ancestors: int = 0,
     slow_paths: int = 0,
     saved_rays_offset: int = 0,
-) -> list[int]:
+) -> dict[str, int]:
     total_rays = receivers * ray_count
     traced_rays = total_rays - saved_rays if arc_on else total_rays
     values = {name: 0 for name in WORK_COUNTERS_V7}
     values.update({
-        "markReceivers": receivers,
+        "markReceiverDispatches": receivers,
         "markPageRequests": 1200 + (5 if arc_on else 0),  # unstable counter ignored
         "markReceiverMaskAtomicOrs": 300 + (3 if arc_on else 0),  # unstable counter ignored
-        "buildTestedClusters": 4000,
-        "rasterDraws": 12,
+        "buildActiveTriangleSlots": 4000,
+        "rasterFineGroups": 12,
         "projectionReceivers": receivers,
         "projectionRays": traced_rays,
         "projectionAtlasLoads": atlas_loads,
@@ -97,7 +97,7 @@ def _make_work_counters(
         "projectionMappedAncestors": mapped_ancestors,
         "projectionMappingSlowPaths": slow_paths,
     })
-    return [values[name] for name in WORK_COUNTERS_V7]
+    return values
 
 
 def _write_synthetic_package(
@@ -285,11 +285,11 @@ def _write_synthetic_package(
                     for li, face in face_pairs
                 ],
             }
-            shadow_payload["exactBuildDiagnostics"] = {
+            shadow_payload["gpuBuildDiagnostics"] = {
                 "enabled": True,
                 "version": 7,
                 "faces": [
-                    {"lightIndex": li, "face": face, "counters": [10] * 60}
+                    {"lightIndex": li, "face": face, "counters": {f"diag{i}": 10 + i for i in range(60)}}
                     for li, face in face_pairs
                 ],
             }

@@ -599,9 +599,16 @@ def summarize_diagnostic_work(case: dict, start_frame: int) -> dict:
             key = (face_entry["lightIndex"], face_entry["face"])
             light_kind = kind_names.get(kinds.get(key, 0), "directional")
             values = face_entry["counters"]
-            if len(values) != len(work_counters):
-                raise ValueError(f"Frame {frame_idx}: gpuWork counter length mismatch")
-            cmap = dict(zip(work_counters, values))
+            if isinstance(values, dict):
+                if set(values) != set(work_counters):
+                    raise ValueError(f"Frame {frame_idx}: gpuWork counter keys mismatch")
+                cmap = {k: int(v) for k, v in values.items()}
+            elif isinstance(values, list):
+                if len(values) != len(work_counters):
+                    raise ValueError(f"Frame {frame_idx}: gpuWork counter length mismatch")
+                cmap = {k: int(v) for k, v in zip(work_counters, values)}
+            else:
+                raise ValueError(f"Frame {frame_idx}: unsupported gpuWork counters type {type(values).__name__}")
             for name in joint_counter_names:
                 val = int(cmap.get(name, 0))
                 totals[name] += val
@@ -616,16 +623,23 @@ def summarize_diagnostic_work(case: dict, start_frame: int) -> dict:
         per_frame_joint[frame_idx] = frame_joint
         stable_work_frames.append({"frame": frame_idx, "faces": frame_stable})
 
-        build_diag = shadow.get("exactBuildDiagnostics", {})
+        build_diag = shadow.get("gpuBuildDiagnostics") or shadow.get("exactBuildDiagnostics") or {}
         if not build_diag.get("enabled"):
-            raise ValueError(f"Frame {frame_idx}: missing enabled exactBuildDiagnostics")
+            raise ValueError(f"Frame {frame_idx}: missing enabled gpuBuildDiagnostics")
+        build_faces = []
+        for f in build_diag["faces"]:
+            bc = f["counters"]
+            if isinstance(bc, dict):
+                counters_norm = {k: int(v) for k, v in bc.items()}
+            elif isinstance(bc, list):
+                counters_norm = [int(v) for v in bc]
+            else:
+                raise ValueError(f"Frame {frame_idx}: unsupported gpuBuildDiagnostics counters type {type(bc).__name__}")
+            build_faces.append({"lightIndex": f["lightIndex"], "face": f["face"], "counters": counters_norm})
         build_frames.append({
             "frame": frame_idx,
             "version": build_diag["version"],
-            "faces": [
-                {"lightIndex": f["lightIndex"], "face": f["face"], "counters": list(f["counters"])}
-                for f in build_diag["faces"]
-            ],
+            "faces": build_faces,
         })
 
     post_warmup_frames = [per_frame_joint[f] for f in sorted(per_frame_joint) if f >= WARMUP_FRAMES]
