@@ -191,7 +191,7 @@ float3 shadowTransmittance(float3 origin, float3 direction, float distance,
     float3 weight = float3(1);
     for (uint layer = 0u; layer < 16u; ++layer) {
         HitInfo hit;
-        if (!traceClosest(ray, 0.001, max(distance, 0.001), push, hit)) { return weight * attenuation(stack, distance, push); }
+        if (!traceShadowClosest(ray, 0.001, max(distance, 0.001), push, hit)) { return weight * attenuation(stack, distance, push); }
         if (flag(push, 4)) { return float3(0); }
         let source = loadSceneMaterial(hit.materialIndex);
         weight *= attenuation(stack, hit.t, push);

@@ -58,7 +58,8 @@ Result<> ScenePathTracePass::execute(RenderGraphExecutionContext& context)
         rayPipelineEnabled(context.properties()) != compiledRayPipeline_ ||
         useVkGltfBsdf(context.properties()) != compiledVkGltf_ ||
         useSimpleBSDF(context.properties()) != compiledSimpleBSDF_ ||
-        boolProperty(context.properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_) {
+        boolProperty(context.properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_ ||
+        boolProperty(context.properties(), "shaderExecutionReorderShadow", true) != compiledInvocationReorderShadow_) {
         spdlog::error("ScenePathTracePass traversal backend changed without a valid graph recompile: {}", splitLog);
         return makeError(Error::InvalidArgument);
     }
