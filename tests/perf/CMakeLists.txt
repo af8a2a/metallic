@@ -101,4 +101,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME MetallicNsightCaptureStagingTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/TestNsightCaptureStaging.py")
     set_tests_properties(MetallicNsightCaptureStagingTests PROPERTIES LABELS "tools;perf;cpu" TIMEOUT 60)
+    add_test(NAME MetallicMeshletLODMetricTests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/TestAnalyzeMeshletLODMetric.py")
+    set_tests_properties(MetallicMeshletLODMetricTests PROPERTIES LABELS "tools;perf;cpu" TIMEOUT 30)
 endif()
