@@ -459,7 +459,7 @@ def recipe_evidence(directory: Path, bsdf: str, arm: str, validation: bool, grap
     arms = arms_for_bsdf(bsdf)
     ser_enabled = bool(arms[arm]["shaderExecutionReorder"])
     entries, targets, devices = [], [], []
-    for path in sorted(directory.glob("*.recipe.json")):
+    for path in sorted(directory.rglob("*.recipe.json")):
         recipe = read(path)
         require(recipe["schema"] == "metallic_pipeline_recipe" and recipe["version"] in (1, 2, 3, 4), "Unsupported pipeline recipe")
         device = recipe["source_device"]
@@ -475,7 +475,7 @@ def recipe_evidence(directory: Path, bsdf: str, arm: str, validation: bool, grap
             if stage["spirv_file"] is None:
                 continue
             require(Path(stage["spirv_file"]).name == stage["spirv_file"], "Recipe SPIR-V path escaped directory")
-            payload_path = directory / stage["spirv_file"]
+            payload_path = path.parent / stage["spirv_file"]
             raw = payload_path.read_bytes()
             decoded = spirv_ray_opcodes(raw)
             require(len(raw) == stage["spirv_bytes"] and traversal.fnv1a(raw) == stage["input_spirv_hash"], "Recipe SPIR-V hash mismatch")
@@ -604,12 +604,15 @@ def inspect_run(destination: Path, configuration: dict, bsdf: str, arm: str, val
         "vuid-",
     ):
         require(marker not in log, f"Runtime validation/error marker found ({marker}) in {destination}")
+    recipe_dir = destination / "recipes" / spec["id"]
+    if not recipe_dir.is_dir():
+        recipe_dir = destination / "recipes"
     return {
         "report": str(report_path),
         "report_sha256": digest(report_path),
         "xml_sha256": digest(destination / "Tests.xml"),
         "process": process,
-        "recipes": recipe_evidence(destination / "recipes", bsdf, arm, validation, graph),
+        "recipes": recipe_evidence(recipe_dir, bsdf, arm, validation, graph),
         "timings": experiment.gpu_timings(report, configuration),
     }
 

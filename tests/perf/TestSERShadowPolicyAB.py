@@ -181,6 +181,96 @@ class TestSERShadowPolicyAB(unittest.TestCase):
         self.assertEqual(v2["shadow_ser_verdict"], "cancel_shadow_ser")
         self.assertEqual(v2["overall_ser_verdict"], "workload_dependent_diagnostic_only")
 
+    def test_recipe_evidence_handles_case_id_subdirectory_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prep = tmp_path / "prep"
+            harness.prepare(prep, bsdf="vkGltf", root=ROOT)
+            graph = json.loads((prep / "MainOnly/Opaque1.json").read_text(encoding="utf-8"))
+
+            recipes_root = tmp_path / "recipes"
+            case_dir = recipes_root / "Opaque1"
+            case_dir.mkdir(parents=True)
+
+            raygen_spv = make_fake_spirv(
+                ["SPV_EXT_shader_invocation_reorder"],
+                [
+                    harness.SPV_OP_HIT_OBJECT_TRACE_RAY_EXT,
+                    harness.SPV_OP_REORDER_THREAD_WITH_HIT_OBJECT_EXT,
+                    harness.SPV_OP_HIT_OBJECT_EXECUTE_SHADER_EXT,
+                    harness.SPV_OP_TRACE_RAY_KHR,
+                ],
+            )
+            hit_spv = make_fake_spirv([], [])
+
+            def write_stage(filename: str, blob: bytes, module_name: str, entry: str) -> dict:
+                (case_dir / filename).write_bytes(blob)
+                return {
+                    "spirv_file": filename,
+                    "spirv_bytes": len(blob),
+                    "input_spirv_hash": harness.traversal.fnv1a(blob),
+                    "module_name": module_name,
+                    "source_entry_point": entry,
+                    "entry_point": "main",
+                    "debug_mode": "release",
+                    "descriptor_heap_mode": "mapped",
+                    "slang_optimization": "O1",
+                    "source_identity_ambiguous": False,
+                    "spirv_postprocess": "none",
+                    "spirv_postprocess_tool_version": "",
+                    "specialization_constants": [],
+                }
+
+            empty_stage = {"spirv_file": None, "entry_point": ""}
+            recipe = {
+                "schema": "metallic_pipeline_recipe",
+                "version": 4,
+                "pipeline_type": "ray_tracing",
+                "expected_pso_hash": "0123456789abcdef",
+                "cache_group": "ray_tracing",
+                "source_device": {
+                    "validation_enabled": True,
+                    "synchronization_validation_enabled": True,
+                    "enabled_features": {
+                        "ray_tracing_pipeline": True,
+                        "ray_tracing_invocation_reorder": True,
+                    },
+                },
+                "shaders": {
+                    "compute": empty_stage,
+                    "vertex": empty_stage,
+                    "task": empty_stage,
+                    "mesh": empty_stage,
+                    "fragment": empty_stage,
+                    "ray_generation": write_stage(
+                        "raygen.spv", raygen_spv, harness.vkgltf_ser.VK_MODULE, "vkGltfRayPipelinePathTraceMain"
+                    ),
+                    "miss": write_stage("miss.spv", hit_spv, harness.vkgltf_ser.VK_HIT_MODULE, "vkGltfRayPipelineMiss"),
+                    "closest_hit": write_stage(
+                        "chit.spv", hit_spv, harness.vkgltf_ser.VK_HIT_MODULE, "vkGltfRayPipelineClosestHit"
+                    ),
+                    "any_hit": write_stage(
+                        "ahit.spv", hit_spv, harness.vkgltf_ser.VK_HIT_MODULE, "vkGltfRayPipelineAnyHit"
+                    ),
+                },
+                "state": {
+                    "uses_bindless_heap": True,
+                    "disable_optimization": False,
+                    "max_recursion_depth": 1,
+                    "cluster_acceleration_structure": True,
+                    "enable_invocation_reorder": True,
+                },
+            }
+            (case_dir / "rt_target.recipe.json").write_text(json.dumps(recipe), encoding="utf-8")
+
+            # Both root (recursive) and <case_id> subdir paths must resolve sibling SPIR-V blobs cleanly.
+            ev_root = harness.recipe_evidence(recipes_root, "vkGltf", "MainOnly", True, graph)
+            ev_sub = harness.recipe_evidence(case_dir, "vkGltf", "MainOnly", True, graph)
+            self.assertEqual(ev_root["target"]["expected_pso_hash"], "0123456789abcdef")
+            self.assertEqual(ev_root["target"], ev_sub["target"])
+            self.assertEqual(ev_root["target"]["shaders"]["ray_generation"]["opcodes"]["opTraceRayKHR"], 1)
+            self.assertEqual(ev_root["target"]["shaders"]["ray_generation"]["opcodes"]["opHitObjectTraceRayEXT"], 1)
+
     def test_compile_native_statistics_and_three_block_rotation(self) -> None:
         rows = []
         for block in range(3):
