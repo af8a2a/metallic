@@ -78,6 +78,10 @@ Result<> RenderGraphExecutor::Impl::waitForSubmittedWork(uint64_t timeoutNanosec
         Result<> result = slot->frame.reset();
         if (!result) { return result; }
     }
+    // Release per-frame provider/temporal publication owners (e.g. retired
+    // MeshletStreamRuntime / ScenePathTraceResources) once submitted work is
+    // drained so same-graph scene refreshes do not retain the old stream.
+    clearFrameTransientState();
     // Host completion proves GPU work retired, NOT that prior writes are
     // visible to other queues. Prune active entries while preserving
     // cross-queue writer/layout visibility and #60 queue ownership frontiers.
