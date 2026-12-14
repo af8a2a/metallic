@@ -215,9 +215,11 @@ def validate_no_override_case(spec: dict, graph: dict, phase: str) -> dict:
             raise ValueError(f"{phase}: benchmarkBuildSubstages must be {expected_substages}")
 
     merged_graph = copy.deepcopy(graph)
+    for node in merged_graph.get("nodes", []):
+        node.setdefault("properties", {})
     if overrides:
         merged_shadows = next(node for node in merged_graph["nodes"] if node.get("name") == "Shadows")
-        merged_shadows.setdefault("properties", {}).update(overrides)
+        merged_shadows["properties"].update(overrides)
     normalized = optimization.normalized_workload(spec, merged_graph, "Both")
     return bitset.declared_output_workload(normalized)
 
@@ -287,7 +289,10 @@ def prepare_cases(args: argparse.Namespace) -> Path:
         bitset.reject_retired_properties(graph)
         base_case["comparisonStartFrame"] = COMPARISON_START_FRAME
         base_case["freezeStreamingFrame"] = COMPARISON_START_FRAME
-        base_case["events"] = [{"frame": COMPARISON_START_FRAME, "cameraCut": True}]
+        base_case["events"] = [
+            {"frame": COMPARISON_START_FRAME, "cameraCut": True, "forceShadowRedraw": True},
+            {"frame": COMPARISON_START_FRAME + 1, "forceShadowRedraw": False},
+        ]
         if scene == "Mixed":
             # Retain the authored Sun, Moon, point, and spot lights from OpenPbrVSMQuality.
             base_case.pop("lighting", None)
@@ -706,8 +711,13 @@ def verify_source(source: Path) -> dict:
             raise ValueError(f"Reference arm A did not execute raw page-table lookup: {a_diag['mappingTotals']}")
         if b_diag["mappingTotals"]["projectionMappingLoads"] <= 0:
             raise ValueError(f"Production arm B executed zero propagated mapping loads: {b_diag['mappingTotals']}")
-        if b_diag["mappingTotals"]["projectionMappedAncestors"] <= 0:
-            raise ValueError(f"Production arm B recorded zero propagated fine-ancestor hits: {b_diag['mappingTotals']}")
+        if b_diag["mappingTotals"]["projectionPageTableLoads"] >= a_diag["mappingTotals"]["projectionPageTableLoads"]:
+            raise ValueError(
+                "Production arm B did not reduce raw page-table loads relative to reference arm A: "
+                f"A={a_diag['mappingTotals']} B={b_diag['mappingTotals']}"
+            )
+        if b_diag["mappingTotals"]["projectionMappedAncestors"] < 0 or b_diag["mappingTotals"]["projectionMappingSlowPaths"] < 0:
+            raise ValueError(f"Production arm B recorded invalid propagated mapping totals: {b_diag['mappingTotals']}")
         diagnostic_summary = {
             "captureFrames": list(CAPTURE_FRAMES),
             "exactPNGLinearHDRDepthShadowAndStats32": True,

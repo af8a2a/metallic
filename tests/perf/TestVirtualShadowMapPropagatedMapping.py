@@ -451,12 +451,56 @@ class PropagatedMappingTests(unittest.TestCase):
         budget = acceptance.read(out / "Budget.json")
         self.assertEqual(budget["protocol"], pm.BUDGET_PROTOCOL)
         self.assertEqual(budget["scenes"], ["Sponza", "Mixed"])
+        expected_events = [
+            {"frame": pm.COMPARISON_START_FRAME, "cameraCut": True, "forceShadowRedraw": True},
+            {"frame": pm.COMPARISON_START_FRAME + 1, "forceShadowRedraw": False},
+        ]
         for scene in ("Sponza", "Mixed"):
             for phase in ("diagnostic", "timing", "attribution"):
                 spec = acceptance.read(out / "inputs" / f"{scene}-{phase}.json")
                 graph = acceptance.read(out / "inputs" / spec["cases"][0]["graph"])
+                self.assertEqual(spec["cases"][0]["events"], expected_events)
                 bitset.reject_retired_properties(graph)
-                pm.validate_no_override_case(spec, graph, phase)
+                planned = pm.validate_no_override_case(spec, graph, phase)
+                # Resolved C++ graphs emit explicit empty properties dicts on nodes that omitted them.
+                resolved_graph = copy.deepcopy(graph)
+                for node in resolved_graph["nodes"]:
+                    node.setdefault("properties", {})
+                self.assertEqual(planned, pm.validate_no_override_case(spec, resolved_graph, phase))
+
+    def test_full_budget_own_page_diagnostic_passes_and_non_reducing_fails(self):
+        def make_full_budget_own_page(item, case_data):
+            if item["arm"] == "B":
+                for frame in case_data["frames"]:
+                    if frame["frame"] < pm.COMPARISON_START_FRAME:
+                        continue
+                    for face in frame["shadow"]["gpuWork"]["faces"]:
+                        face["counters"]["projectionPageTableLoads"] = 0
+                        face["counters"]["projectionMappedAncestors"] = 0
+                        face["counters"]["projectionMappingSlowPaths"] = 0
+                    totals = frame["shadow"]["gpuWork"]["totals"]
+                    totals["projectionPageTableLoads"] = 0
+                    totals["projectionMappedAncestors"] = 0
+                    totals["projectionMappingSlowPaths"] = 0
+
+        batch = _build_batch(self.root, "diagnostic", scene="Sponza", mutate_case=make_full_budget_own_page)
+        verified = pm.verify_source(batch)
+        self.assertEqual(verified["diagnostic"]["productionMappingTotals"]["projectionPageTableLoads"], 0)
+        self.assertEqual(verified["diagnostic"]["productionMappingTotals"]["projectionMappedAncestors"], 0)
+        self.assertGreater(verified["diagnostic"]["productionMappingTotals"]["projectionMappingLoads"], 0)
+
+        def fail_no_reduction(item, case_data):
+            if item["arm"] == "B":
+                for frame in case_data["frames"]:
+                    if frame["frame"] < pm.COMPARISON_START_FRAME:
+                        continue
+                    for face in frame["shadow"]["gpuWork"]["faces"]:
+                        face["counters"]["projectionPageTableLoads"] = 500
+                    frame["shadow"]["gpuWork"]["totals"]["projectionPageTableLoads"] = 500
+
+        bad_batch = _build_batch(self.root / "bad", "diagnostic", scene="Sponza", mutate_case=fail_no_reduction)
+        with self.assertRaisesRegex(ValueError, "did not reduce raw page-table loads"):
+            pm.verify_source(bad_batch)
 
 
 if __name__ == "__main__":
