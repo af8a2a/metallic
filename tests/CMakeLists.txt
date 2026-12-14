@@ -383,6 +383,8 @@ add_executable(MetallicSceneTests
     scene/MeshletBuildParallelTests.cpp
     scene/MeshletReferenceSceneBuildTests.cpp
     scene/Main.cpp
+    scene/SceneMeshletTests.cpp
+    scene/SceneEditingAndEnvironmentTests.cpp
     scene/AstronomyTests.cpp
     scene/SceneGraphTests.cpp
     scene/TerrainHeightFieldTests.cpp
@@ -405,7 +407,11 @@ if(WIN32)
     target_compile_definitions(MetallicSceneTests PRIVATE NOMINMAX)
 endif()
 metallic_enable_stable_pch(MetallicSceneTests)
-set_source_files_properties(scene/Main.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+set_source_files_properties(
+    scene/Main.cpp
+    scene/SceneMeshletTests.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+)
 metallic_enable_unity_build(MetallicSceneTests)
 metallic_copy_openusd_runtime(MetallicSceneTests)
 metallic_copy_spdlog_runtime(MetallicSceneTests)
@@ -596,6 +602,9 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsRenderGraph
     rhi/RenderViewTests.cpp
     rhi/ShaderHotReloadTests.cpp
     rhi/RenderGraphTests.cpp
+    rhi/RenderGraphPreviewTests.cpp
+    rhi/RenderGraphWorkflowTests.cpp
+    rhi/RenderGraphStreamRenderTests.cpp
     rhi/RenderGraphReadySetTests.cpp
     rhi/RenderGraphAccessPlanTests.cpp
     rhi/RenderGraphTextureAliasPlanTests.cpp
@@ -717,6 +726,9 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsStreamingRT
 
 add_metallic_rhi_subsystem_tests(MetallicRHITestsGroomFur
     rhi/StrandRenderingTests.cpp
+    rhi/StrandRenderingSimulationTests.cpp
+    rhi/StrandRenderingPathTraceTests.cpp
+    rhi/StrandRenderingLumenPortraitTests.cpp
     rhi/ShellFurRenderingTests.cpp
 )
 
@@ -739,12 +751,10 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsVSM
 )
 
 set_source_files_properties(
-    rhi/RenderGraphTests.cpp
     rhi/FrameContextTests.cpp
     rhi/SurfaceCacheTests.cpp
     rhi/StreamerTests.cpp
     rhi/VirtualShadowMapSceneTests.cpp
-    rhi/StrandRenderingTests.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 
