@@ -47,19 +47,27 @@ has its own slot and activity checks and excludes layered caches.
 These are historical pass timings, not current gains or presented FPS. A new
 comparison needs identified reference and production binaries, not retired keys.
 
-- [Mapping (issue 9)](https://github.com/af8a2a/metallic/issues/9): the [compact-state archive](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapPropagatedMapping.md?plain=1#L218-L259)
-  reports **one** directional Sponza ABBA block (Projection −13.82% time).
-  The later 64-frame default diagnostic matched 12 captures against the candidate,
-  not a new timing arm. Missing: a current no-override comparison (≥12 byte-matched
-  PNG/HDR/depth/shadow frames) and ≥2 independent ABBA blocks with Projection,
-  Shadows and RenderGraph intervals, including Build cost attribution.
-- **Mixed equivalence:** [mapping probes](../tests/rhi/VirtualShadowMapPropagatedMappingTests.cpp#L371-L431) and
-  [mixed projection tests](../tests/rhi/VirtualShadowMapQualityTests.cpp#L1197-L1237) do not prove both
-  mode 2 and mode 3 fine-ancestor hits in the same full-scene one-pass run.
-  Require per-mode witnesses with directional and spot/point faces, plus single-face
-  and mixed reference comparisons of images, depth, HDR, stats32, Build diagnostics
-  and workload counters. Aggregate mapped hits cannot distinguish modes. The fixture
-  enables GPU work counters, so split equivalence needs a separate counters-off check.
+- [Mapping (issue 9)](https://github.com/af8a2a/metallic/issues/9): **closed on 2026-12-14** —
+  see [VirtualShadowMapPropagatedMapping.md](VirtualShadowMapPropagatedMapping.md).
+  Propagated mappings remain unconditionally active with retired switches on both
+  passes. Current two-binary no-override RTX 5060 verification (`44/44` processes,
+  `12` byte-matched PNG/HDR/depth/shadow frames, `0` VUIDs, `3` ABBA timing blocks,
+  `2` Build attribution blocks) shows Mixed `projectionMs` `+1.67%` (`-10.64 µs`,
+  `-39.5%` loads) and Sponza `projectionMs` `-9.43%` (`+10.30 µs`), with
+  unconditional warm-frame `vsmPropagateMappingMain` (`+9.71 µs` Sponza /
+  `+40.44 µs` Mixed Build) yielding full-budget warm `graphMs` deltas of `-1.76%`
+  (`[-2.43%, -1.08%]`) on Sponza and `-0.87%` (`[-1.38%, -0.36%]`) on Mixed;
+  clean-warm propagation skip and directional ABI trimming are documented as
+  follow-up optimizations.
+- **Mixed equivalence:** closed by [`virtual_shadow_map_propagated_mapping`](../tests/rhi/VirtualShadowMapPropagatedMappingTests.cpp#L130-L460)
+  (19 probes + dead local mip-slot preservation) and
+  [`virtual_shadow_map_propagated_mapping_mixed_equivalence`](../tests/rhi/VirtualShadowMapQualityTests.cpp#L4296-L4900)
+  (`40/40` frames in both `mapped` and `native` memory modes, `0` VUIDs):
+  single-face `VirtualShadowMapPass` vs `VirtualShadowMapLightsPass` parity (`4`
+  frames), simultaneous directional mode-2 + spot mode-3 + point mode-3
+  fine-ancestor witnesses in one-pass mixed runs (`28` frames, with 2 PTXAS 1-ULP
+  Room SMRT boundary deltas logged in `crossFaceSmrtStepDeltas`), and separate
+  counters-off celestial/local split equivalence (`8` frames).
 - [Directional Projection (issue 12)](https://github.com/af8a2a/metallic/issues/12): the [original three blocks](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalProjection.md?plain=1#L82-L91)
   showed 13.80% Projection gain but RenderGraph's 95% interval [−2.19%, 5.56%]
   missed the −2% floor. [Later two-block exploration and default checks](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/VirtualShadowMapDirectionalProjection.md?plain=1#L138-L163)
