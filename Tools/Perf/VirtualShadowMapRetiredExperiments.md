@@ -7,12 +7,29 @@ govern new captures. A historical protocol identifier can still be used by
 
 | Capture status | Experiment identifiers |
 | --- | --- |
-| Live | `compact-build` |
-| Retired | `cluster-bitset`, `directional-build`, `directional-mark`, `mark-clipmaps`, `mark-page-size`, `mark-ray-pages`, `directional-projection`, `one-pass-projection` |
+| Live | *(none)* |
+| Retired | `cluster-bitset`, `directional-build`, `compact-build`, `directional-mark`, `mark-clipmaps`, `mark-page-size`, `mark-ray-pages`, `directional-projection`, `one-pass-projection` |
 
 The old [four-arm Mark/culling experiment](VirtualShadowMapOptimization.py)
 also rejects new runs. Remove retired properties from new graphs. The
 `RETIRED_PROPERTIES` set includes both production and benchmark spellings.
+
+## Compact / indirect build
+
+The standalone `compact-build` experiment (including the 32-thread `vsmCompactMain`
+candidate evaluated on 2026-12-14) failed confirmation and is **retired / archived
+without adoption**. `VirtualShadowMapSettings::compactBuild` remains `false` by
+default as a reproduction-only control; `instanceBuild` retains the shared
+indirect-build infrastructure.
+
+For correctness regression coverage of the retained path, run `MetallicRHITestsVSM`
+with `--rhi-bindless --rhi-validation` and `--gtest_filter`:
+
+- `virtual_shadow_map_compact_build_arguments` (10 production-kernel probes)
+- `virtual_shadow_map_compact_build_equivalence` (72-state equivalence matrix)
+- `virtual_shadow_map_profiling` (split `VSM build finalize` / `VSM build finalize publish` checks)
+
+See the [split-finalize attribution and retirement decision](../../Documentation/VirtualShadowMapCompactBuild.md).
 
 ## Projection statistics
 

@@ -808,9 +808,11 @@ class BitsetTests(unittest.TestCase):
             value["cases"][0]["graph"] = f"{arm}.json"
             a.save(cases / f"Diagnostic-{arm}Cases.json", value)
             a.save(cases / f"{arm}.json", live_graph(graph(arm, "diagnostic", compact=True)))
-        plan = bitset.prepare_plan(SimpleNamespace(phase="diagnostic", experiment="compact-build",
-            cases_dir=cases, exe=self.root / "fake.exe"))
-        self.assertEqual(plan["protocol"], bitset.COMPACT_PROTOCOL)
+            workload = bitset.normalized_workload(value, a.read(cases / f"{arm}.json"), arm, compact=True)
+            self.assertEqual(workload["mode"], "diagnostic")
+        with self.assertRaisesRegex(ValueError, "Retired VSM experiment compact-build.*archived without adoption"):
+            bitset.prepare_plan(SimpleNamespace(phase="diagnostic", experiment="compact-build",
+                cases_dir=cases, exe=self.root / "fake.exe"))
 
     def test_bitset_switch_must_be_explicit_in_both_arms(self):
         for arm in bitset.ARMS:
@@ -1084,28 +1086,14 @@ class BitsetTests(unittest.TestCase):
         self.assertFalse(args.output.exists())
 
     def test_live_candidates_plan_and_reject_ignored_controls(self):
-        variants = (("compact-build", bitset.COMPACT_SWITCH, bitset.COMPACT_PROTOCOL),)
-        for name, switch, protocol in variants:
-            cases = self.root / name
-            cases.mkdir()
-            for arm in bitset.ARMS:
-                case = spec("diagnostic", arm)
-                case["cases"][0]["graph"] = f"{arm}.json"
+        self.assertEqual(bitset.LIVE_EXPERIMENTS, frozenset())
+        self.assertIn("compact-build", bitset.RETIRED_EXPERIMENTS)
+        for key in bitset.RETIRED_PROPERTIES:
+            for setting in (False, True):
                 value = live_graph(optimization_tests.graph("Both", "diagnostic"))
-                value["nodes"][0]["properties"][switch] = arm == "B"
-                a.save(cases / f"Diagnostic-{arm}Cases.json", case)
-                a.save(cases / f"{arm}.json", value)
-            args = SimpleNamespace(phase="diagnostic", experiment=name, cases_dir=cases, exe=self.root / "fake.exe")
-            self.assertEqual(bitset.prepare_plan(args)["protocol"], protocol)
-            for key in bitset.RETIRED_PROPERTIES:
-                value = a.read(cases / "A.json")
-                for setting in (False, True):
-                    value["nodes"][0]["properties"][key] = setting
-                    a.save(cases / "A.json", value)
-                    with self.assertRaisesRegex(ValueError, "Retired VSM graph properties"):
-                        bitset.prepare_plan(args)
-                value["nodes"][0]["properties"].pop(key)
-                a.save(cases / "A.json", value)
+                value["nodes"][0]["properties"][key] = setting
+                with self.assertRaisesRegex(ValueError, "Retired VSM graph properties"):
+                    bitset.reject_retired_properties(value)
 
     def test_single_face_rejects_retired_projection_properties(self):
         for key in ("directionalProjection", "benchmarkDirectionalProjection",
@@ -1122,32 +1110,36 @@ class BitsetTests(unittest.TestCase):
         cases.mkdir()
         mode = "diagnostic"
         args = SimpleNamespace(phase=mode, experiment="compact-build", cases_dir=cases, exe=self.root / "fake.exe")
-        for graph_value, case_value in ((True, False), (False, True), (False, False)):
-            with self.subTest(graph=graph_value, case=case_value):
-                for arm in bitset.ARMS:
-                    case = spec(mode, arm)
-                    case["cases"][0]["graph"] = f"{arm}.json"
-                    if case_value:
-                        case["cases"][0]["shadowProperties"] = {"benchmarkProjectionStatistics": True}
-                    value = live_graph(optimization_tests.graph("Both", mode))
-                    value["nodes"][0]["properties"].update({
-                        bitset.COMPACT_SWITCH: arm == "B", "benchmarkProjectionStatistics": graph_value})
-                    a.save(cases / f"{mode.title()}-{arm}Cases.json", case)
-                    a.save(cases / f"{arm}.json", value)
-                if graph_value or case_value:
-                    with self.assertRaisesRegex(ValueError, "benchmarkProjectionStatistics.*replay"):
-                        bitset.prepare_plan(args)
-                else:
-                    self.assertEqual(bitset.prepare_plan(args)["protocol"], bitset.COMPACT_PROTOCOL)
-
-        # Mutate one source at a time, leaving the accepted explicit-false
-        # settings in the other source in place.
-        case_path = cases / "Diagnostic-ACases.json"
-        case = a.read(case_path)
-        case["cases"][0]["shadowProperties"] = []
-        a.save(case_path, case)
-        with self.assertRaisesRegex(ValueError, "shadowProperties must be an object"):
+        with self.assertRaisesRegex(ValueError, "Retired VSM experiment compact-build"):
             bitset.prepare_plan(args)
+        with (mock.patch.object(bitset, "LIVE_EXPERIMENTS", frozenset(("compact-build",))),
+              mock.patch.object(bitset, "RETIRED_EXPERIMENTS", bitset.RETIRED_EXPERIMENTS - {"compact-build"})):
+            for graph_value, case_value in ((True, False), (False, True), (False, False)):
+                with self.subTest(graph=graph_value, case=case_value):
+                    for arm in bitset.ARMS:
+                        case = spec(mode, arm)
+                        case["cases"][0]["graph"] = f"{arm}.json"
+                        if case_value:
+                            case["cases"][0]["shadowProperties"] = {"benchmarkProjectionStatistics": True}
+                        value = live_graph(optimization_tests.graph("Both", mode))
+                        value["nodes"][0]["properties"].update({
+                            bitset.COMPACT_SWITCH: arm == "B", "benchmarkProjectionStatistics": graph_value})
+                        a.save(cases / f"{mode.title()}-{arm}Cases.json", case)
+                        a.save(cases / f"{arm}.json", value)
+                    if graph_value or case_value:
+                        with self.assertRaisesRegex(ValueError, "benchmarkProjectionStatistics.*replay"):
+                            bitset.prepare_plan(args)
+                    else:
+                        self.assertEqual(bitset.prepare_plan(args)["protocol"], bitset.COMPACT_PROTOCOL)
+
+            # Mutate one source at a time, leaving the accepted explicit-false
+            # settings in the other source in place.
+            case_path = cases / "Diagnostic-ACases.json"
+            case = a.read(case_path)
+            case["cases"][0]["shadowProperties"] = []
+            a.save(case_path, case)
+            with self.assertRaisesRegex(ValueError, "shadowProperties must be an object"):
+                bitset.prepare_plan(args)
         malformed = {"nodes": [{"type": "VirtualShadowMapPass", "properties": None}]}
         with self.assertRaisesRegex(ValueError, "properties.*must be an object"):
             bitset.reject_retired_properties(malformed)
@@ -1161,7 +1153,12 @@ class BitsetTests(unittest.TestCase):
             a.save(cases / f"Diagnostic-{arm}Cases.json", value)
             a.save(cases / f"{arm}.json", live_graph(graph(arm, "diagnostic", compact=True)))
         args = SimpleNamespace(phase="diagnostic", experiment="compact-build", cases_dir=cases, exe=self.root / "fake.exe", output=self.root / "run")
-        with mock.patch.object(a, "run", side_effect=RuntimeError("synthetic failure")) as launch:
+        with self.assertRaisesRegex(ValueError, "Retired VSM experiment compact-build"):
+            bitset.run(args)
+        self.assertFalse(args.output.exists())
+        with (mock.patch.object(bitset, "LIVE_EXPERIMENTS", frozenset(("compact-build",))),
+              mock.patch.object(bitset, "RETIRED_EXPERIMENTS", bitset.RETIRED_EXPERIMENTS - {"compact-build"}),
+              mock.patch.object(a, "run", side_effect=RuntimeError("synthetic failure")) as launch):
             with self.assertRaisesRegex(RuntimeError, "synthetic"):
                 bitset.run(args)
         self.assertEqual(launch.call_count, 1)

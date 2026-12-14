@@ -4,10 +4,10 @@ run --phase diagnostic|discovery|confirmation --cases-dir DIR --exe EXE --output
     [--diagnostic DIAGNOSTIC_SOURCE] [--reference DISCOVERY_SOURCE]
 report SOURCE NEW_REPORT [--diagnostic DIAGNOSTIC_SOURCE] [--reference DISCOVERY_SOURCE]
 
-Live experiments: compact-build.
-Retired live experiments: cluster-bitset, directional-build, directional-mark,
-mark-clipmaps, mark-page-size, mark-ray-pages, directional-projection,
-one-pass-projection. Historical report/verification remains supported.
+Live experiments: none.
+Retired live experiments: cluster-bitset, directional-build, compact-build,
+directional-mark, mark-clipmaps, mark-page-size, mark-ray-pages,
+directional-projection, one-pass-projection. Historical report/verification remains supported.
 The switch descriptions below document historical evidence as well as live candidates.
 Cases are Diagnostic-ACases.json/Diagnostic-BCases.json or Timing-A/B counterparts.
 A disables benchmarkClusterPageBitset, B enables it; both use production mark/cluster.
@@ -70,9 +70,10 @@ DIRECTIONAL_PROJECTION_PROTOCOL = "virtual-shadow-map-directional-projection-v1"
 DIRECTIONAL_PROJECTION_SWITCH = "benchmarkDirectionalProjection"
 ONE_PASS_PROTOCOL = "virtual-shadow-map-one-pass-projection-v1"
 ONE_PASS_SWITCH = "benchmarkOnePassProjection"
-RETIRED_EXPERIMENTS = frozenset(("cluster-bitset", "directional-build", "directional-mark", "mark-clipmaps", "mark-page-size",
+RETIRED_EXPERIMENTS = frozenset(("cluster-bitset", "directional-build", "compact-build",
+    "directional-mark", "mark-clipmaps", "mark-page-size",
     "mark-ray-pages", "directional-projection", "one-pass-projection"))
-LIVE_EXPERIMENTS = frozenset(("compact-build",))
+LIVE_EXPERIMENTS = frozenset()
 RETIRED_PROPERTIES = frozenset(("benchmarkLegacyMark", "benchmarkMarkSamples",
     "benchmarkDirectionalMark", "directionalMark", "benchmarkMarkClipmapSpecialization", "markClipmapSpecialization",
     "benchmarkMarkPageSizeSpecialization", "markPageSizeSpecialization", "benchmarkDisableClusterCull",
@@ -193,7 +194,10 @@ def declared_output_workload(workload):
 def require_live_experiment(args):
     name = getattr(args, "experiment", "cluster-bitset")
     if name in RETIRED_EXPERIMENTS:
-        raise ValueError(f"Retired VSM experiment {name}: its optimized path is unconditional; use report to verify historical evidence")
+        reason = ("archived without adoption (compactBuild remains off by default)"
+                  if name == "compact-build"
+                  else "its optimized path is unconditional")
+        raise ValueError(f"Retired VSM experiment {name}: {reason}; use report to verify historical evidence")
     if name not in LIVE_EXPERIMENTS:
         raise ValueError(f"Unknown live VSM experiment: {name}")
 
@@ -566,7 +570,7 @@ def verify_experiment(source):
             if not all(row["gpuWorkAvailable"] for row in work_rows):
                 raise ValueError("Missing declared diagnostic workload readback")
             signature = optimization.diagnostic_signature(case, spec["cases"][0], 16)
-            unstable = {"markPageRequests"} | ({"markSamplePositions", "markLevelTests"} if mark_ray_pages else set())
+            unstable = {"markPageRequests", "markReceiverMaskAtomicOrs"} | ({"markSamplePositions", "markLevelTests"} if mark_ray_pages else set())
             stable_work = []
             for raw in case["frames"]:
                 if raw["frame"] < 16:
@@ -574,16 +578,17 @@ def verify_experiment(source):
                 faces = raw["shadow"]["gpuWork"]["faces"]
                 if {face["lightIndex"] * 6 + face["face"] for face in faces} != set(range(len(raw["shadow"]["statistics"]))):
                     raise ValueError("Diagnostic workload must cover every legacy-statistics face")
+                work_counters = profile.WORK_COUNTERS_BY_VERSION[raw["shadow"]["gpuWork"]["version"]]
                 stable_work.append({"frame": raw["frame"], "faces": [
                     {"lightIndex": face["lightIndex"], "face": face["face"], "counters": {
-                        name: face["counters"][name] for name in profile.WORK_COUNTERS if name not in unstable}}
+                        name: face["counters"][name] for name in work_counters if name not in unstable}}
                     for face in sorted(faces, key=lambda value: (value["lightIndex"], value["face"]))]})
             signature["stableWorkCounters"] = stable_work
             if directional or compact or directional_mark or mark_clipmaps or one_pass or directional_projection or mark_page_size:
                 if not all(row["gpuBuildDiagnosticsAvailable"] for row in build_rows):
                     raise ValueError("Specialization requires complete build diagnostic readbacks")
-                if any(raw["shadow"]["gpuBuildDiagnostics"]["version"] != 3 for raw in case["frames"]):
-                    raise ValueError("Specialization requires version 3 with all 45 build counters")
+                if any(raw["shadow"]["gpuBuildDiagnostics"]["version"] < 3 for raw in case["frames"]):
+                    raise ValueError("Specialization requires build diagnostics version >= 3 with all build counters")
                 signature["exactBuildDiagnostics"] = [{"frame": raw["frame"],
                     "diagnostics": raw["shadow"]["gpuBuildDiagnostics"]}
                     for raw in case["frames"] if raw["frame"] >= 16]
@@ -903,18 +908,22 @@ def report(args):
             "A: direct cluster build; B: compact candidates and indirect build. All other graph settings are identical." if compact else
             "A: generic build; B: directional-only compiled build. All other graph settings are identical." if directional else
             "A: bitset disabled; B: enabled. Production mark and cluster culling remain enabled.")
-        diagnostic_note = ("All 45 build diagnostics and 15 stable workload counters match exactly. Only Mark SPIR-V changes; Build/Projection/Raster remains unchanged." if mark_page_size else
-            "All 45 build diagnostic counters and stable workload counters match exactly. Mark/Build/Raster SPIR-V remains unchanged; only directional Projection changes." if directional_projection else
-            "All 45 build diagnostic counters and per-face projection workload counters match exactly. Actual Mark/Build shader variants remain unchanged. Execution scope names verify the selected projection path." if one_pass else
-            "All 45 build diagnostic counters match exactly for every canonical frame and face. Actual build/projection SPIR-V is unchanged; Mark SPIR-V differs." if directional_mark or mark_clipmaps else
-            "All 45 build diagnostic counters match exactly for every canonical frame and face. Actual mark/projection SPIR-V is unchanged; build SPIR-V differs." if directional or compact else
+        build_counter_count = (len(result["diagnosticReceipts"]["exactBuildDiagnostics"][0]["diagnostics"]["totals"])
+            if result.get("diagnosticReceipts") and result["diagnosticReceipts"].get("exactBuildDiagnostics") else 45)
+        diagnostic_note = (f"All {build_counter_count} build diagnostics and 15 stable workload counters match exactly. Only Mark SPIR-V changes; Build/Projection/Raster remains unchanged." if mark_page_size else
+            f"All {build_counter_count} build diagnostic counters and stable workload counters match exactly. Mark/Build/Raster SPIR-V remains unchanged; only directional Projection changes." if directional_projection else
+            f"All {build_counter_count} build diagnostic counters and per-face projection workload counters match exactly. Actual Mark/Build shader variants remain unchanged. Execution scope names verify the selected projection path." if one_pass else
+            f"All {build_counter_count} build diagnostic counters match exactly for every canonical frame and face. Actual build/projection SPIR-V is unchanged; Mark SPIR-V differs." if directional_mark or mark_clipmaps else
+            f"All {build_counter_count} build diagnostic counters match exactly for every canonical frame and face. Actual mark/projection SPIR-V is unchanged; build SPIR-V differs." if directional or compact else
             "Build diagnostic counters describe different page/word scanning operations and are not an output-equivalence gate.")
         lines = [f"# VSM {title} {result['phase']}", "", description, "",
             "Canonical comparison starts at frame 16 after same-frame streaming freeze and camera cut; warmup ends at 32. Startup evidence is retained but is not used for arm equivalence.", "",
             "Source, binary, sealed package, actual mark/build SPIR-V and case/graph identities were verified. Ordinary timing has validation and diagnostic readbacks off. Timing texture semantic hashes are unavailable; only published residency/input fields are compared. Diagnostic HDR/depth/shadow/PNG hashes and every canonical frame's legacy 32 statistics match exactly.", "",
             diagnostic_note + " Missing counters are unavailable, never zero. No clock control or global GPU exclusivity is certified.", ""]
-        lines.extend(["The 13 workload counters outside Mark's reduced samples/level tests match exactly for every canonical frame and face. markPageRequests atomics stay excluded because shared-cache scheduling can change duplicate suppression.", ""] if mark_ray_pages else
-            ["The 15 stable legacy workload counters match exactly for every canonical frame and face. Executed markPageRequests atomics are excluded because shared-cache scheduling can change duplicate suppression.", ""])
+        stable_work_count = (len(result["diagnosticReceipts"]["stableWorkCounters"][0]["faces"][0]["counters"])
+            if result.get("diagnosticReceipts") and result["diagnosticReceipts"].get("stableWorkCounters") else 15)
+        lines.extend(["The 13 workload counters outside Mark's reduced samples/level tests match exactly for every canonical frame and face. markPageRequests and markReceiverMaskAtomicOrs atomics stay excluded because wave/shared-cache scheduling can change duplicate suppression.", ""] if mark_ray_pages else
+            [f"The {stable_work_count} stable workload counters match exactly for every canonical frame and face. Executed markPageRequests and markReceiverMaskAtomicOrs atomics are excluded because wave/shared-cache scheduling can change duplicate suppression.", ""])
         if one_pass:
             role = result["plan"]["policy"]["role"]
             lines.extend([f"Role: **{role}**. Multi-light primary and single-face overhead workloads use independent fixed budgets and are never pooled. Overall optimization acceptance requires both confirmations; this report alone does not authorize promotion.", "",

@@ -3726,7 +3726,7 @@ public:
             constexpr std::array modes{"Off", "Timing", "Work", "Both"};
             constexpr std::array stages{"VSM reset", "VSM mark", "VSM allocator", "VSM build", "VSM raster", "VSM projection", "VSM one-pass projection"};
             constexpr std::array buildStages{"VSM build direct", "VSM build compact", "VSM build compact sync",
-                "VSM build indirect", "VSM build finalize sync", "VSM build finalize"};
+                "VSM build indirect", "VSM build finalize sync", "VSM build finalize", "VSM build finalize publish"};
             struct ProfileCase { uint32_t variant, timedArm; };
             constexpr std::array<ProfileCase, 7> cases{{
                 {0, UINT32_MAX}, {1, 1}, {1, 3}, {2, 1}, {2, 3}, {3, UINT32_MAX}, {4, UINT32_MAX}}};
@@ -3896,7 +3896,7 @@ public:
                         for (size_t index = 0; index < node->sections.size(); ++index) {
                             const auto& section = node->sections[index];
                             if (section.name != "VSM build") { continue; }
-                            require(childCounts[index] == (splitBuild ? (compactBuild ? 5u : 3u) : 0u),
+                            require(childCounts[index] == (splitBuild ? (compactBuild ? 6u : 4u) : 0u),
                                 "Incomplete build substage intervals");
                             require(childTimes[index] <= section.gpuMilliseconds + std::max(1e-5, section.gpuMilliseconds * 1e-5),
                                 "Build substages exceed their aggregate interval");

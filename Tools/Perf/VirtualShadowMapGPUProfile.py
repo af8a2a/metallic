@@ -32,8 +32,14 @@ BUILD_SUBSTAGES = {
     "VSM build indirect": "indirectMs",
     "VSM build finalize sync": "finalizeSyncMs",
     "VSM build finalize": "finalizeMs",
+    "VSM build finalize publish": "finalizePublishMs",
 }
 BUILD_SUBSTAGE_PATTERNS = {
+    "direct": ("directMs", "finalizeSyncMs", "finalizeMs", "finalizePublishMs"),
+    "compact": ("compactMs", "compactSyncMs", "indirectMs", "finalizeSyncMs", "finalizeMs", "finalizePublishMs"),
+    "instance": ("instanceCullMs", "compactSyncMs", "indirectMs", "finalizeSyncMs", "finalizeMs", "finalizePublishMs"),
+}
+LEGACY_BUILD_SUBSTAGE_PATTERNS = {
     "direct": ("directMs", "finalizeSyncMs", "finalizeMs"),
     "compact": ("compactMs", "compactSyncMs", "indirectMs", "finalizeSyncMs", "finalizeMs"),
     "instance": ("instanceCullMs", "compactSyncMs", "indirectMs", "finalizeSyncMs", "finalizeMs"),
@@ -261,7 +267,7 @@ def load_package(source):
     return source, [(index, path, data) for index, (path, data) in enumerate(captures, 1)]
 
 
-def build_substage_frame(frame, required=False):
+def build_substage_frame(frame, required=False, allow_legacy=False):
     """Read optional children without adding them to inclusive build/stage totals."""
     aggregate = profile_frame(frame)
     sections = next(node for node in frame["nodes"] if node["name"] == "Shadows")["sections"]
@@ -282,15 +288,22 @@ def build_substage_frame(frame, required=False):
         if required:
             raise ValueError("Required build substages are missing")
         return result
-    faces, totals = [], {}
+    faces, totals, schemas = [], {}, set()
     for index, children in builds.items():
         names = tuple(name for name, _ in children)
         remaining = names[1:] if names[:1] == ("hierarchyMs",) else names
         branch = next((name for name, expected in BUILD_SUBSTAGE_PATTERNS.items() if remaining == expected), None)
+        schema = "split" if branch is not None else None
+        if branch is None and allow_legacy:
+            branch = next((name for name, expected in LEGACY_BUILD_SUBSTAGE_PATTERNS.items() if remaining == expected), None)
+            if branch is not None:
+                schema = "legacy"
         if names == ("hierarchyMs",):
             branch = "hierarchyOnly"
+            schema = "hierarchyOnly"
         if branch is None:
             raise ValueError("Missing, duplicated, reordered or inconsistent per-face/batched build substages")
+        schemas.add(schema)
         parent_ms = duration(sections[index]["gpuMs"], "VSM build")
         measured = sum(value for _, value in children)
         if measured > parent_ms + max(1e-5, parent_ms * 1e-5):
@@ -299,6 +312,8 @@ def build_substage_frame(frame, required=False):
         faces.append({"buildSection": index, "branch": branch, "buildMs": parent_ms, **values})
         for name, value in values.items():
             totals[name] = totals.get(name, 0.) + value
+    if len(schemas) > 1:
+        raise ValueError("Missing, duplicated, reordered or inconsistent per-face/batched build substages")
     return {**result, "buildSubstagesAvailable": True, "faceCount": aggregate["faceCount"],
             "buildRasterMode": aggregate["buildRasterMode"], "buildCount": aggregate["buildCount"],
             "buildMs": aggregate["buildMs"], "faces": faces, **totals}
