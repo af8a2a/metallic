@@ -4730,6 +4730,8 @@ public:
                                             }
                                         }
                                     }
+                                    std::string statsDiffSummary;
+                                    Json statsDiffs = Json::array();
                                     for (uint32_t face = 0; face < kLayers; ++face) {
                                         const bool active = baseline.statistics[face][11] != 0u;
                                         const bool omittedLocal = arm == 2 && localFaces[face] && active;
@@ -4739,26 +4741,64 @@ public:
                                                 const uint64_t expectedDelta = slot == 6u ? omittedFg[pubLayer] : omittedBg[pubLayer];
                                                 require(image.statistics[face][slot] >= baseline.statistics[face][slot] &&
                                                         uint64_t(image.statistics[face][slot] - baseline.statistics[face][slot]) == expectedDelta,
-                                                    phase + ": omitted local stats32 delta mismatch");
-                                            } else {
-                                                require(image.statistics[face][slot] == baseline.statistics[face][slot],
-                                                    phase + ": " + armNames[arm] + " stats32 mismatch at face " +
-                                                    std::to_string(face) + " slot " + std::to_string(slot));
+                                                    phase + ": omitted local stats32 delta mismatch at face " + std::to_string(face) +
+                                                    " slot " + std::to_string(slot) + " actual=" + std::to_string(image.statistics[face][slot]) +
+                                                    " baseline=" + std::to_string(baseline.statistics[face][slot]) +
+                                                    " expectedDelta=" + std::to_string(expectedDelta));
+                                            } else if (image.statistics[face][slot] != baseline.statistics[face][slot]) {
+                                                const int64_t delta = int64_t(image.statistics[face][slot]) - int64_t(baseline.statistics[face][slot]);
+                                                statsDiffs.push_back({{"face", face}, {"slot", slot},
+                                                    {"actual", image.statistics[face][slot]}, {"baseline", baseline.statistics[face][slot]},
+                                                    {"delta", delta}});
+                                                if (statsDiffs.size() <= 8u) {
+                                                    if (!statsDiffSummary.empty()) { statsDiffSummary += ", "; }
+                                                    statsDiffSummary += "f" + std::to_string(face) + "s" + std::to_string(slot) +
+                                                        "(" + std::to_string(image.statistics[face][slot]) + " vs " +
+                                                        std::to_string(baseline.statistics[face][slot]) + ", d=" + std::to_string(delta) + ")";
+                                                }
                                             }
                                         }
                                     }
+                                    std::string workDiffSummary;
+                                    Json workDiffs = Json::array();
                                     if (collectWork) {
                                         require(image.buildDiagnostics == baseline.buildDiagnostics,
                                             phase + ": " + armNames[arm] + " buildDiagnostics mismatch");
                                         for (uint32_t face = 0; face < kLayers; ++face) {
                                             for (uint32_t c = 0; c < kVirtualShadowMapWorkCounterCount; ++c) {
                                                 if (c == kVSMWorkMarkPageRequests || c == kVSMWorkMarkReceiverMaskAtomicOrs) { continue; }
-                                                require(image.workload[face][c] == baseline.workload[face][c],
-                                                    phase + ": " + armNames[arm] + " workload mismatch at face " +
-                                                    std::to_string(face) + " counter " + std::string(kVirtualShadowMapWorkCounterNames[c]));
+                                                if (image.workload[face][c] != baseline.workload[face][c]) {
+                                                    const int64_t delta = int64_t(image.workload[face][c]) - int64_t(baseline.workload[face][c]);
+                                                    workDiffs.push_back({{"face", face}, {"counter", kVirtualShadowMapWorkCounterNames[c]},
+                                                        {"actual", image.workload[face][c]}, {"baseline", baseline.workload[face][c]},
+                                                        {"delta", delta}});
+                                                    if (workDiffs.size() <= 12u) {
+                                                        if (!workDiffSummary.empty()) { workDiffSummary += ", "; }
+                                                        workDiffSummary += "f" + std::to_string(face) + "." +
+                                                            std::string(kVirtualShadowMapWorkCounterNames[c]) + "(" +
+                                                            std::to_string(image.workload[face][c]) + " vs " +
+                                                            std::to_string(baseline.workload[face][c]) + ", d=" + std::to_string(delta) + ")";
+                                                    }
+                                                }
                                             }
                                         }
                                     }
+                                    if (!statsDiffs.empty() || !workDiffs.empty()) {
+                                        report["mismatchDiagnostics"] = {
+                                            {"phase", phase},
+                                            {"arm", armNames[arm]},
+                                            {"statsDiffs", statsDiffs},
+                                            {"workDiffs", workDiffs},
+                                            {"omittedFg", omittedFg},
+                                            {"omittedBg", omittedBg},
+                                        };
+                                        save();
+                                    }
+                                    require(statsDiffs.empty(),
+                                        phase + ": " + armNames[arm] + " stats32 mismatch [" + statsDiffSummary + "]" +
+                                        (workDiffSummary.empty() ? "" : " work=[" + workDiffSummary + "]"));
+                                    require(workDiffs.empty(),
+                                        phase + ": " + armNames[arm] + " workload mismatch [" + workDiffSummary + "]");
                                     if (arm == 0 || arm == 2) {
                                         const auto node = std::ranges::find(timings.nodes, armNames[arm], &RenderGraphNodeExecutionStat::name);
                                         require(node != timings.nodes.end(), phase + ": missing projection timing node");
