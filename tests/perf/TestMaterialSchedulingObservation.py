@@ -96,6 +96,12 @@ class MaterialSchedulingObservationTests(unittest.TestCase):
         self.assertAlmostEqual(parsed[0]["programToFamilyRatio"], 13.0 / 3.0)
         self.assertEqual(parsed[0]["mode"], "fused")
         self.assertEqual(parsed[1]["programs"], 1)
+        # PipelineRecipe emits input_spirv_hash as a 16-char lowercase hex string.
+        h = obs.fnv1a64(b"metallic")
+        self.assertIsInstance(h, str)
+        self.assertEqual(len(h), 16)
+        self.assertEqual(h, h.lower())
+        int(h, 16)
 
     def test_observe_two_consecutive_processes_and_drift_rejection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mat-sched-obs-") as tmp:

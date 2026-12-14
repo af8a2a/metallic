@@ -219,11 +219,11 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def fnv1a64(data: bytes) -> int:
+def fnv1a64(data: bytes) -> str:
     value = 14695981039346656037
     for byte in data:
         value = ((value ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
-    return value
+    return f"{value:016x}"
 
 
 def seal_directory(directory: Path) -> dict[str, str]:
@@ -668,14 +668,14 @@ def inspect_deferred_recipes(recipe_dir: Path) -> dict:
         require(blob.is_file() and blob.parent == path.parent.resolve(), f"Missing/escaped SPIR-V blob: {stage['spirv_file']}")
         raw = blob.read_bytes()
         require(len(raw) == stage["spirv_bytes"], f"SPIR-V byte size mismatch in {path.name}")
-        require(fnv1a64(raw) == stage["input_spirv_hash"], f"SPIR-V FNV-1a64 mismatch in {path.name}")
+        require(fnv1a64(raw) == str(stage["input_spirv_hash"]).lower(), f"SPIR-V FNV-1a64 mismatch in {path.name}")
         entry = {
             "recipeFile": path.name,
             "recipePath": str(path),
             "moduleName": stage.get("module_name", ""),
             "entryPoint": stage.get("source_entry_point", ""),
             "spirvBytes": int(stage["spirv_bytes"]),
-            "inputSpirvHash": int(stage["input_spirv_hash"]),
+            "inputSpirvHash": str(stage["input_spirv_hash"]).lower(),
             "spirvSha256": hashlib.sha256(raw).hexdigest(),
             "expectedPsoHash": str(recipe.get("expected_pso_hash", "")),
         }
@@ -686,7 +686,7 @@ def inspect_deferred_recipes(recipe_dir: Path) -> dict:
                 seen_pso.add(pso_key)
                 material_recipes.append(entry)
     require(bool(material_recipes), f"No VisibilityBufferDeferred material recipes found in {recipe_dir}")
-    unique_spirv: dict[int, int] = {}
+    unique_spirv: dict[str, int] = {}
     for item in material_recipes:
         unique_spirv[item["inputSpirvHash"]] = item["spirvBytes"]
     return {
