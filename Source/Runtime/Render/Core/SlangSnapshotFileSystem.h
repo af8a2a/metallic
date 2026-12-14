@@ -2,7 +2,7 @@
 
 // Immutable source bytes and resolver namespaces for one compilation epoch.
 // Live notifications and complete boundary checks invalidate edited epochs.
-// No binary Slang module/IR inputs or source-writer locks are introduced.
+// No source-writer locks are introduced; optional binary module IR reuse is proof-validated.
 #include "SlangModuleIRCache.h"
 #include <slang-com-ptr.h>
 #include <slang.h>
