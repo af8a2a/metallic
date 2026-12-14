@@ -47,6 +47,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     const bool simpleBSDF = useSimpleBSDF(properties());
     const bool gltfExperiment = vkGltf || simpleBSDF;
     const bool invocationReorder = boolProperty(properties(), "shaderExecutionReorder", false);
+    const bool invocationReorderShadow = boolProperty(properties(), "shaderExecutionReorderShadow", true);
     if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateWavefrontPathTrace(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateRayMaterialQueue(properties(), log)) { return makeError(Error::Unsupported); }
@@ -616,8 +617,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             OpenPBRRayPipelineStage::ClosestHit, OpenPBRRayPipelineStage::AnyHit};
         for (size_t index = 0; index < stages.size(); ++index) {
             auto request = simpleBSDF ? makeSimpleBSDFRayPipelineShaderRequest(exportGuides, singleSampleGuides,
-                invocationReorder, stageKinds[index]) : vkGltf ? makeVkGltfRayPipelineShaderRequest(exportGuides, singleSampleGuides,
-                invocationReorder, stageKinds[index]) : makeOpenPBRRayPipelineShaderRequest(shaderProgram, shaderOptions, defines, stageKinds[index]);
+                invocationReorder, stageKinds[index], invocationReorderShadow) : vkGltf ? makeVkGltfRayPipelineShaderRequest(exportGuides, singleSampleGuides,
+                invocationReorder, stageKinds[index], invocationReorderShadow) : makeOpenPBRRayPipelineShaderRequest(shaderProgram, shaderOptions, defines, stageKinds[index]);
             if (gltfExperiment) { appendMaterialCoverageShaderRequest(request, shaderOptions); }
             const ShaderRequestView source(request);
             std::string diagnostics;
@@ -655,6 +656,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         compiledVkGltf_ = vkGltf;
         compiledSimpleBSDF_ = simpleBSDF;
         compiledInvocationReorder_ = invocationReorder;
+        compiledInvocationReorderShadow_ = invocationReorderShadow;
         return {};
     }
     const std::vector<ComputeResourceBindingDesc> cacheBindings = [baseBindings]() {
@@ -1254,6 +1256,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     compiledVkGltf_ = false;
     compiledSimpleBSDF_ = false;
     compiledInvocationReorder_ = false;
+    compiledInvocationReorderShadow_ = true;
     compiledHalfPrecision_ = boolProperty(properties(), "halfPrecision", true);
     compiledStochasticFiltering_ = boolProperty(properties(), "stochasticTextureFiltering", false);
     compiledTerrainVirtualTexture_ = usesTerrainVirtualTexture();
