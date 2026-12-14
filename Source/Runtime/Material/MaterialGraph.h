@@ -1,6 +1,7 @@
 #pragma once
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Material/MaterialValueIR.h"
+#include "Runtime/Scene/Scene.h"
 #include <filesystem>
 #include <span>
 
