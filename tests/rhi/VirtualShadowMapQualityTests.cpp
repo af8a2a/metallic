@@ -4175,6 +4175,688 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapPackedRasterWorkTest);
 
+struct SingleFaceEvidenceState {
+    std::map<std::string, Buffer*> buffers;
+    std::map<std::string, Format> hdrFormats;
+};
+std::shared_ptr<SingleFaceEvidenceState> singleFaceEvidence;
+constexpr uint64_t kSingleDepthOffset = kShadowStride;
+constexpr uint64_t kSingleDebugOffset = kSingleDepthOffset + kPixels * 4;
+constexpr uint64_t kSingleStatsOffset = kSingleDebugOffset + kPixels * 4;
+constexpr uint64_t kSingleWorkOffset = kSingleStatsOffset + kVirtualShadowMapFaceStatisticsSize;
+constexpr uint64_t kSingleBuildOffset = kSingleWorkOffset + kVirtualShadowMapWorkloadSize;
+constexpr uint64_t kSingleHDROffset = (kSingleBuildOffset + kVirtualShadowMapBuildDiagnosticSize + 15) & ~uint64_t(15);
+constexpr uint64_t kSingleReadbackSize = kSingleHDROffset + kPixels * 16;
+
+class VSMSingleFaceEvidencePass final : public UnsafePass {
+public:
+    explicit VSMSingleFaceEvidencePass(std::shared_ptr<SingleFaceEvidenceState> state) : state_(std::move(state)) {}
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        RenderPassReflection reflection;
+        reflection.addTextureInput("shadow").transferRead().format = Format::R8Unorm;
+        reflection.addTextureInput("debug").transferRead().format = Format::RGBA8Unorm;
+        reflection.addTextureInput("depth").transferRead().format = Format::D32Sfloat;
+        reflection.addTextureInput("hdr").transferRead().format = Format::Unknown;
+        reflection.addBufferInput("statistics").buffer(kVirtualShadowMapFaceStatisticsSize).transferRead();
+        reflection.addBufferInput("workload").buffer(kVirtualShadowMapWorkloadSize).transferRead();
+        reflection.addBufferInput("buildDiagnostics").buffer(kVirtualShadowMapBuildDiagnosticSize).transferRead();
+        reflection.addBufferOutput("data").buffer(kSingleReadbackSize).transferWrite().hostReadback();
+        reflection.addTextureOutput("color").transferWrite().format = Format::RGBA8Unorm;
+        return reflection;
+    }
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto& commands = context.commandBuffer();
+        auto* buffer = context.outputBuffer("data").buffer();
+        const auto name = context.properties().at("evidenceName").get<std::string>();
+        state_->buffers[name] = buffer;
+        auto shadowDst = buffer->slice({0, kPixels});
+        auto depthDst = buffer->slice({kSingleDepthOffset, kPixels * 4});
+        auto debugDst = buffer->slice({kSingleDebugOffset, kPixels * 4});
+        if (!shadowDst || !depthDst || !debugDst) { return makeError(Error::InvalidArgument); }
+        if (auto r = commands.copyTextureToBuffer({.texture = context.inputTexture("shadow").texture(),
+                .buffer = *shadowDst, .width = kWidth, .height = kHeight}); !r) { return r; }
+        if (auto r = commands.copyTextureToBuffer({.texture = context.inputTexture("depth").texture(),
+                .buffer = *depthDst, .width = kWidth, .height = kHeight}); !r) { return r; }
+        if (auto r = commands.copyTextureToBuffer({.texture = context.inputTexture("debug").texture(),
+                .buffer = *debugDst, .width = kWidth, .height = kHeight}); !r) { return r; }
+        for (const auto& [field, offset, size] : {
+                 std::tuple{"statistics", kSingleStatsOffset, uint64_t(kVirtualShadowMapFaceStatisticsSize)},
+                 std::tuple{"workload", kSingleWorkOffset, uint64_t(kVirtualShadowMapWorkloadSize)},
+                 std::tuple{"buildDiagnostics", kSingleBuildOffset, uint64_t(kVirtualShadowMapBuildDiagnosticSize)}}) {
+            auto src = context.inputBuffer(field).buffer()->slice({0, size});
+            auto dst = buffer->slice({offset, size});
+            if (!src || !dst) { return makeError(Error::InvalidArgument); }
+            if (auto r = commands.copyBuffer(*src, *dst); !r) { return r; }
+        }
+        const auto& hdr = context.inputTexture("hdr");
+        const Format format = hdr.desc().format;
+        require(format == Format::RGBA16Sfloat || format == Format::RGBA32Sfloat, "Single-face HDR requires floating-point output");
+        state_->hdrFormats[name] = format;
+        auto hdrDst = buffer->slice({kSingleHDROffset, kPixels * (format == Format::RGBA16Sfloat ? 8 : 16)});
+        if (!hdrDst) { return std::unexpected(hdrDst.error()); }
+        if (auto r = commands.copyTextureToBuffer({.texture = hdr.texture(), .buffer = *hdrDst,
+                .width = kWidth, .height = kHeight}); !r) { return r; }
+        return commands.copyTexture({.source = context.inputTexture("debug").texture(),
+            .destination = context.outputTexture("color").texture(), .width = kWidth, .height = kHeight});
+    }
+private:
+    std::shared_ptr<SingleFaceEvidenceState> state_;
+};
+
+struct SingleFaceSnapshot {
+    std::vector<uint8_t> shadow;
+    std::vector<uint8_t> debug;
+    std::vector<float> depth;
+    std::vector<uint8_t> hdr;
+    Format hdrFormat = Format::Unknown;
+    std::array<uint32_t, 32> statistics{};
+    std::array<uint64_t, kVirtualShadowMapWorkCounterCount> workload{};
+    std::array<uint64_t, kVirtualShadowMapBuildDiagnosticCounterCount> buildDiagnostics{};
+};
+
+SingleFaceSnapshot readSingleFaceSnapshot(const std::string& name)
+{
+    SingleFaceSnapshot result;
+    auto* buffer = singleFaceEvidence->buffers.at(name);
+    buffer->invalidate();
+    const auto* mapped = static_cast<const std::byte*>(buffer->map());
+    require(mapped != nullptr, "Map single-face VSM evidence");
+    result.shadow.resize(kPixels);
+    result.debug.resize(kPixels * 4);
+    result.depth.resize(kPixels);
+    std::memcpy(result.shadow.data(), mapped, kPixels);
+    std::memcpy(result.depth.data(), mapped + kSingleDepthOffset, kPixels * 4);
+    std::memcpy(result.debug.data(), mapped + kSingleDebugOffset, kPixels * 4);
+    std::memcpy(result.statistics.data(), mapped + kSingleStatsOffset, sizeof(result.statistics));
+    std::memcpy(result.workload.data(), mapped + kSingleWorkOffset, sizeof(result.workload));
+    std::memcpy(result.buildDiagnostics.data(), mapped + kSingleBuildOffset, sizeof(result.buildDiagnostics));
+    result.hdrFormat = singleFaceEvidence->hdrFormats.at(name);
+    const uint32_t componentBytes = result.hdrFormat == Format::RGBA16Sfloat ? 2 : 4;
+    result.hdr.resize(kPixels * 4 * componentBytes);
+    std::memcpy(result.hdr.data(), mapped + kSingleHDROffset, result.hdr.size());
+    buffer->unmap();
+    return result;
+}
+
+void registerSingleFaceEvidence()
+{
+    static const bool registered = registerRenderGraphPassType("VSMSingleFaceEvidencePass",
+        "Test-only single-face VSM publication readback",
+        [] { return std::make_unique<VSMSingleFaceEvidencePass>(singleFaceEvidence); });
+    require(registered, "Register single-face VSM evidence pass");
+}
+
+class VirtualShadowMapPropagatedMappingMixedEquivalenceTest final : public RHITest {
+public:
+    VirtualShadowMapPropagatedMappingMixedEquivalenceTest()
+    {
+        type = RHITestType::Rendering;
+        name = "virtual_shadow_map_propagated_mapping_mixed_equivalence";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto directory = std::filesystem::absolute(context.outputDirectory) /
+            "VirtualShadowMapPropagatedMappingMixedEquivalence";
+        Json report{
+            {"passed", false},
+            {"singleFaceFrames", Json::array()},
+            {"mixedFrames", Json::array()},
+            {"countersOffSplitFrames", Json::array()},
+            {"counterNames", kVirtualShadowMapWorkCounterNames},
+            {"buildDiagnosticCounterNames", kVirtualShadowMapBuildDiagnosticCounterNames},
+            {"witnessContract",
+                "Directional faces (kind 0) emit only propagated mapping modes 0/1/2; local faces (spot kind 1, point kind 2) emit only modes 0/1/3. Per-face projectionMappedAncestors partitioned by light kind witnesses mode 2 and mode 3 independently in the same full-scene one-pass run."},
+        };
+        bench::ValidationRecorder validation;
+        const auto save = [&] {
+            std::ofstream(directory / "VirtualShadowMapPropagatedMappingMixedEquivalence.json") << report.dump(2) << '\n';
+        };
+        try {
+            std::filesystem::create_directories(directory);
+            registerQualityEvidence();
+            registerSingleFaceEvidence();
+            const auto floor = writeFixture(directory / "Floor", false);
+            const auto room = writeFixture(directory / "Room", true);
+
+            const auto checkPropagateScope = [&](const RenderGraphExecutionStat& timings, const std::string& nodeName,
+                                                 const std::string& phase) -> uint32_t {
+                const auto node = std::ranges::find(timings.nodes, nodeName, &RenderGraphNodeExecutionStat::name);
+                require(node != timings.nodes.end(), phase + ": missing GPU profile node " + nodeName);
+                uint32_t propagateScopes = 0;
+                for (const auto& section : node->sections) {
+                    if (section.name != "VSM propagate mappings") { continue; }
+                    require(!section.cpuOnly && section.gpuTimingAvailable &&
+                            std::isfinite(section.gpuMilliseconds) && section.gpuMilliseconds >= 0.0,
+                        phase + ": invalid VSM propagate mappings GPU scope on " + nodeName);
+                    ++propagateScopes;
+                }
+                require(propagateScopes > 0u, phase + ": missing VSM propagate mappings GPU scope on " + nodeName);
+                return propagateScopes;
+            };
+
+            // Part 1: Single-face VirtualShadowMapPass vs VirtualShadowMapLightsPass (1 directional Sun, Hard),
+            // verifying byte-exact shadow/debug/depth/HDR/stats32/buildDiagnostics/workload and mode-2 ancestor witness.
+            {
+                scene::SceneDocument scene;
+                require(scene.load(floor.source), "Load single-face propagated mapping fixture");
+                RenderView view;
+                RenderGraphPreviewRenderer preview;
+                configurePreview(preview, scene, view, context, validation);
+                const ViewCamera camera{
+                    .eye = {0.f, 2.0f, 5.5f},
+                    .center = {0.f, 0.f, -2.0f},
+                    .fovDegrees = 50.f,
+                    .nearPlane = .1f,
+                    .farPlane = 100.f,
+                };
+                require(view.setCamera(camera), "Set single-face camera");
+                environment::WorldEnvironment world;
+                world.sun.enabled = true;
+                world.moon.enabled = false;
+                world.sun.direction = float3(1.f, -1.f, 0.f);
+                world.sun.illuminance = 3.f;
+                world.sun.angularRadius = 0.f;
+                require(preview.setWorldEnvironment(world), "Set single-face Sun environment");
+                scene::LightingSettings lighting;
+                lighting.autoExposure.enabled = false;
+                require(scene.setLighting(lighting), "Clear punctual lights for single-face comparison");
+                require(preview.setLighting(scene.lighting()), "Publish cleared punctual lights");
+
+                for (const uint32_t budget : {16u, 256u}) {
+                    evidence = std::make_shared<EvidenceState>();
+                    singleFaceEvidence = std::make_shared<SingleFaceEvidenceState>();
+                    RenderGraph graph;
+                    graph.setViewProperties({{"temporalJitter", false},
+                        {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}}});
+                    const auto raster = makeGraph(floor, "hard");
+                    graph.addNode("VisibilityBufferPass", "Raster", raster.findNode("Raster")->properties);
+
+                    const Json singleProps{
+                        {"physicalPageCount", budget}, {"pageSize", 32}, {"virtualPagesPerAxis", 16},
+                        {"clipmapCount", 4}, {"firstClipmapExtent", 1.5}, {"maxWorkItems", 131072},
+                        {"shadowBias", .002}, {"cacheEnabled", true}, {"receiverFootprint", true},
+                        {"maxPagePoolLoadFactor", 0.0}, {"benchmarkGPUWork", true},
+                        {"benchmarkGPUProfile", true}, {"benchmarkBuildSubstages", true},
+                    };
+                    graph.addNode("VirtualShadowMapPass", "Single", singleProps);
+                    graph.addEdge("Raster.depth", "Single.depth");
+                    graph.addEdge("Raster.rasterInfo", "Single.rasterInfo");
+                    graph.addNode("VisibilityBufferDeferredPass", "SingleDeferred",
+                        {{"lightingMode", "realtime"}, {"debugView", "final"}, {"materialBinning", true},
+                         {"shadow.enabled", false}, {"accumulate", false}, {"outputLinear", true}});
+                    for (const char* f : {"visibility", "depth", "rasterInfo"}) {
+                        graph.addEdge(std::string("Raster.") + f, std::string("SingleDeferred.") + f);
+                    }
+                    graph.addEdge("Single.shadow", "SingleDeferred.shadow");
+                    graph.addEdge("Single.parameters", "SingleDeferred.shadowParameters");
+                    graph.addNode("VSMSingleFaceEvidencePass", "SingleEvidence", {{"evidenceName", "Single"}});
+                    graph.addEdge("Single.shadow", "SingleEvidence.shadow");
+                    graph.addEdge("Single.debug", "SingleEvidence.debug");
+                    graph.addEdge("Raster.depth", "SingleEvidence.depth");
+                    graph.addEdge("SingleDeferred.color", "SingleEvidence.hdr");
+                    graph.addEdge("Single.statistics", "SingleEvidence.statistics");
+                    graph.addEdge("Single.workload", "SingleEvidence.workload");
+                    graph.addEdge("Single.buildDiagnostics", "SingleEvidence.buildDiagnostics");
+                    graph.markOutput("SingleEvidence.color");
+
+                    const Json lightsProps{
+                        {"lightCapacity", kCapacity}, {"physicalPageBudget", budget}, {"demandDrivenBudget", false},
+                        {"pageSize", 32}, {"virtualPagesPerAxis", 16}, {"clipmapCount", 4}, {"firstClipmapExtent", 1.5},
+                        {"maxWorkItems", 131072}, {"shadowBias", .002}, {"nearPlane", .05}, {"cacheEnabled", true},
+                        {"receiverFootprint", true}, {"maxPagePoolLoadFactor", 0.0}, {"filter", "hard"},
+                        {"compactOutputs", true}, {"debugOutput", true}, {"benchmarkGPUWork", true},
+                        {"benchmarkGPUProfile", true}, {"benchmarkBuildSubstages", true},
+                    };
+                    graph.addNode("VirtualShadowMapLightsPass", "Lights", lightsProps);
+                    graph.addEdge("Raster.depth", "Lights.depth");
+                    graph.addEdge("Raster.rasterInfo", "Lights.rasterInfo");
+                    graph.addNode("VisibilityBufferDeferredPass", "LightsDeferred",
+                        {{"lightingMode", "realtime"}, {"debugView", "final"}, {"materialBinning", true},
+                         {"shadow.enabled", false}, {"accumulate", false}, {"outputLinear", true}});
+                    for (const char* f : {"visibility", "depth", "rasterInfo"}) {
+                        graph.addEdge(std::string("Raster.") + f, std::string("LightsDeferred.") + f);
+                    }
+                    graph.addEdge("Lights.shadows", "LightsDeferred.virtualShadows");
+                    graph.addEdge("Lights.lights", "LightsDeferred.virtualShadowLights");
+                    graph.addNode("VSMQualityEvidencePass", "LightsEvidence",
+                        {{"evidenceName", "Lights"}, {"captureDebug", true}, {"debugInput", true},
+                         {"captureHDR", true}, {"captureWork", true}, {"captureCache", false}});
+                    for (const char* f : {"shadows", "lights", "statistics", "memory", "workload",
+                                          "buildDiagnostics", "projectionGridDiagnostics"}) {
+                        graph.addEdge(std::string("Lights.") + f, std::string("LightsEvidence.") + f);
+                    }
+                    graph.addEdge("Lights.debug", "LightsEvidence.debug");
+                    graph.addEdge("LightsDeferred.color", "LightsEvidence.hdr");
+                    graph.addEdge("Raster.depth", "LightsEvidence.depth");
+                    graph.addEdge("Raster.rasterInfo", "LightsEvidence.rasterInfo");
+                    graph.markOutput("LightsEvidence.color");
+
+                    for (uint32_t frame = 0; frame < 2u; ++frame) {
+                        const std::string phase = "SingleVsLights-Budget" + std::to_string(budget) +
+                            (frame == 0 ? "-Cold" : "-Warm");
+                        validation.phase(phase);
+                        require(preview.render(graph, kWidth, kHeight, "LightsEvidence.color"),
+                            phase + ": render failed: " + preview.lastLog());
+                        const auto& caps = preview.subsystemHost()->device()->capabilities();
+                        if (!caps.computeSubgroupBallotArithmetic || !caps.timestampQueries) {
+                            evidence.reset();
+                            singleFaceEvidence.reset();
+                            report["skipped"] = true;
+                            save();
+                            return RHITestResult::skip(
+                                "Propagated mapping mixed equivalence requires subgroup ballot/arithmetic and timestamp queries");
+                        }
+                        auto completed = preview.collectCompletedGpuExecutionStats();
+                        require(completed && completed->size() == 1 && completed->front().gpuTimingAvailable,
+                            phase + ": missing GPU execution stats");
+                        require(!completed->front().profilingOverflow, phase + ": GPU profiling timestamp overflow");
+                        const uint32_t singlePropScopes = checkPropagateScope(completed->front(), "Single", phase);
+                        const uint32_t lightsPropScopes = checkPropagateScope(completed->front(), "Lights", phase);
+
+                        const auto singleSnap = readSingleFaceSnapshot("Single");
+                        const auto lightsSnap = snapshot("Lights", true, true, true, false);
+                        require(singleSnap.shadow == lightsSnap.shadows[0], phase + ": single-face vs lights shadow mismatch");
+                        require(singleSnap.debug == lightsSnap.debug[0], phase + ": single-face vs lights debug mismatch");
+                        require(singleSnap.depth == lightsSnap.depth, phase + ": single-face vs lights depth mismatch");
+                        require(singleSnap.hdrFormat == lightsSnap.hdrFormat && singleSnap.hdr == lightsSnap.hdr,
+                            phase + ": single-face vs lights Deferred HDR mismatch");
+                        require(singleSnap.buildDiagnostics == lightsSnap.buildDiagnostics[0],
+                            phase + ": single-face vs lights buildDiagnostics mismatch");
+                        for (uint32_t slot = 0; slot < 32u; ++slot) {
+                            if (slot == 12u) {
+                                // Standalone reports capacity (physicalPageCount); shared pool reports admittedFine + 1.
+                                require(singleSnap.statistics[12] == budget &&
+                                        lightsSnap.statistics[0][12] == lightsSnap.statistics[0][1] + 1u,
+                                    phase + ": unexpected slot 12 allocation capacity encoding");
+                                continue;
+                            }
+                            require(singleSnap.statistics[slot] == lightsSnap.statistics[0][slot],
+                                phase + ": single-face vs lights stats32 mismatch at slot " + std::to_string(slot));
+                        }
+                        for (uint32_t c = 0; c < kVirtualShadowMapWorkCounterCount; ++c) {
+                            if (c == kVSMWorkMarkPageRequests || c == kVSMWorkMarkReceiverMaskAtomicOrs) { continue; }
+                            require(singleSnap.workload[c] == lightsSnap.workload[0][c],
+                                phase + ": single-face vs lights workload mismatch at counter " +
+                                std::string(kVirtualShadowMapWorkCounterNames[c]));
+                        }
+                        const uint64_t mappingLoads = singleSnap.workload[kVSMWorkProjectionMappingLoads];
+                        const uint64_t mode2Ancestors = singleSnap.workload[kVSMWorkProjectionMappedAncestors];
+                        report["singleFaceFrames"].push_back({
+                            {"phase", phase},
+                            {"budget", budget},
+                            {"requestedFinePages", singleSnap.statistics[0]},
+                            {"admittedFinePages", singleSnap.statistics[1]},
+                            {"unadmittedFinePages", singleSnap.statistics[2]},
+                            {"directionalMappingLoads", mappingLoads},
+                            {"directionalMode2MappedAncestors", mode2Ancestors},
+                            {"singlePropagateScopes", singlePropScopes},
+                            {"lightsPropagateScopes", lightsPropScopes},
+                            {"shadowSHA256", debug::debugSha256(singleSnap.shadow)},
+                            {"hdrSHA256", debug::debugSha256(singleSnap.hdr)},
+                        });
+                        save();
+                        require(mappingLoads > 0u, phase + ": single-face path executed zero mapping loads");
+                        if (budget == 16u) {
+                            require(mode2Ancestors > 0u,
+                                phase + ": constrained single-face directional path did not witness mode-2 fine-ancestor hits");
+                        }
+                    }
+                }
+                require(!validation.failed(), "Single-face propagated mapping Vulkan validation error");
+            }
+
+            // Shared helper to validate Standard / NoDebug / StatisticsFallback equivalence on mixed scenes.
+            const auto runMixedSuite = [&](bool countersOffSplit) {
+                uint64_t totalMode2Ancestors = 0;
+                uint64_t totalSpotMode3Ancestors = 0;
+                uint64_t totalPointMode3Ancestors = 0;
+                const std::vector<std::string> filters = countersOffSplit
+                    ? std::vector<std::string>{"smrt"}
+                    : std::vector<std::string>{"hard", "pcf", "smrt"};
+                constexpr std::array armNames{"Standard", "NoDebug", "StatisticsFallback"};
+
+                for (const std::string& filter : filters) {
+                    for (bool compact : {false, true}) {
+                        const std::vector<bool> roomModes = (!countersOffSplit && filter == "smrt" && compact)
+                            ? std::vector<bool>{false, true}
+                            : std::vector<bool>{false};
+                        for (bool isRoom : roomModes) {
+                            const auto& fixture = isRoom ? room : floor;
+                            const std::string suiteTag = std::string(countersOffSplit ? "SplitCountersOff-" : "MixedWitness-") +
+                                filter + (compact ? "-Compact" : "-LegacyLayout") + (isRoom ? "-Room" : "-Floor");
+                            scene::SceneDocument scene;
+                            require(isRoom ? scene.loadStreamMetadata(fixture.source) : scene.load(fixture.source),
+                                suiteTag + ": load fixture");
+                            RenderView view;
+                            RenderGraphPreviewRenderer preview;
+                            configurePreview(preview, scene, view, context, validation);
+                            const ViewCamera camera = isRoom
+                                ? ViewCamera{.eye = {0.f, 0.f, 3.f}, .center = {6.f, 6.f, 6.f}, .up = {0.f, 0.f, 1.f},
+                                             .fovDegrees = 65.f, .nearPlane = .05f, .farPlane = 30.f}
+                                : ViewCamera{.eye = {0.f, 2.0f, 5.5f}, .center = {0.f, 0.f, -2.0f},
+                                             .fovDegrees = 50.f, .nearPlane = .1f, .farPlane = 100.f};
+                            require(view.setCamera(camera), suiteTag + ": set camera");
+
+                            environment::WorldEnvironment world;
+                            world.sun.enabled = world.moon.enabled = true;
+                            world.sun.direction = float3(1.f, -1.f, 0.f);
+                            world.moon.direction = float3(-.6f, -1.f, .2f);
+                            world.sun.illuminance = 3.f;
+                            world.moon.illuminance = 2.f;
+                            world.sun.angularRadius = world.moon.angularRadius = .06f;
+                            require(preview.setWorldEnvironment(world), suiteTag + ": set celestial environment");
+
+                            scene::LightingSettings lighting;
+                            lighting.autoExposure.enabled = false;
+                            {
+                                scene::PunctualLight spot;
+                                spot.name = "Spot";
+                                spot.properties.type = "spot";
+                                spot.position = isRoom ? float3(1.f, 4.f, 0.f) : float3(0.5f, 2.2f, 1.0f);
+                                spot.direction = isRoom ? float3(0.f, -1.f, 0.f) : float3(0.f, -0.8f, -0.6f);
+                                spot.properties.intensity = 80.f;
+                                spot.properties.range = 20.f;
+                                spot.properties.outerConeAngle = 1.05f;
+                                spot.properties.innerConeAngle = .5f;
+                                spot.properties.sourceRadius = countersOffSplit ? 0.f : .15f;
+                                lighting.lights.push_back(spot);
+
+                                scene::PunctualLight point;
+                                point.name = "Point";
+                                point.properties.type = "point";
+                                point.position = isRoom ? float3(0.f, 0.f, 0.f) : float3(-0.8f, 2.2f, 1.5f);
+                                point.direction = float3(0.f, -1.f, 0.f);
+                                point.properties.intensity = 80.f;
+                                point.properties.range = 20.f;
+                                point.properties.outerConeAngle = 1.f;
+                                point.properties.innerConeAngle = .5f;
+                                point.properties.sourceRadius = countersOffSplit ? 0.f : .15f;
+                                lighting.lights.push_back(point);
+                            }
+                            require(scene.setLighting(lighting), suiteTag + ": publish mixed lights");
+                            require(preview.setLighting(scene.lighting()), suiteTag + ": set mixed lights");
+
+                            evidence = std::make_shared<EvidenceState>();
+                            RenderGraph graph;
+                            graph.setViewProperties({{"temporalJitter", false},
+                                {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}}});
+                            const auto raster = makeGraph(fixture, filter);
+                            graph.addNode("VisibilityBufferPass", "Raster", raster.findNode("Raster")->properties);
+
+                            for (uint32_t arm = 0; arm < armNames.size(); ++arm) {
+                                const std::string node = armNames[arm];
+                                const std::string capture = node + "Evidence";
+                                const std::string deferred = node + "Deferred";
+                                const bool debug = arm != 1;
+                                const bool collectWork = !countersOffSplit;
+                                Json settings{
+                                    {"lightCapacity", kCapacity}, {"physicalPageBudget", 44}, {"demandDrivenBudget", false},
+                                    {"pageSize", 32}, {"virtualPagesPerAxis", 16}, {"clipmapCount", 4},
+                                    {"firstClipmapExtent", 1.5}, {"maxWorkItems", 131072}, {"shadowBias", .002},
+                                    {"nearPlane", .05}, {"cacheEnabled", true}, {"receiverFootprint", true},
+                                    {"maxPagePoolLoadFactor", 0.0}, {"filter", filter}, {"pcfRadius", 1.5},
+                                    {"smrtRayCount", 2}, {"smrtSamplesPerRay", 8}, {"smrtMaxRayLength", 12},
+                                    {"smrtTemporalEnabled", false}, {"smrtTemporalMaxFrames", 32},
+                                    {"compactOutputs", compact}, {"debugOutput", debug},
+                                    {"benchmarkProjectionStatistics", arm == 2},
+                                    {"benchmarkCPUProfile", false},
+                                    {"benchmarkGPUProfile", arm == 0},
+                                    {"benchmarkBuildSubstages", arm == 0},
+                                    {"benchmarkProjectionProfile", arm == 0 || arm == 2},
+                                    {"benchmarkGPUWork", collectWork},
+                                };
+                                graph.addNode("VirtualShadowMapLightsPass", node, settings);
+                                graph.addEdge("Raster.depth", node + ".depth");
+                                graph.addEdge("Raster.rasterInfo", node + ".rasterInfo");
+                                graph.addNode("VisibilityBufferDeferredPass", deferred,
+                                    {{"lightingMode", "realtime"}, {"debugView", "final"}, {"materialBinning", compact},
+                                     {"shadow.enabled", false}, {"accumulate", false}, {"outputLinear", true}});
+                                for (const char* f : {"visibility", "depth", "rasterInfo"}) {
+                                    graph.addEdge(std::string("Raster.") + f, deferred + "." + f);
+                                }
+                                graph.addEdge(node + ".shadows", deferred + ".virtualShadows");
+                                graph.addEdge(node + ".lights", deferred + ".virtualShadowLights");
+                                graph.addNode("VSMQualityEvidencePass", capture,
+                                    {{"evidenceName", node}, {"captureDebug", debug}, {"debugInput", debug},
+                                     {"captureHDR", true}, {"captureWork", collectWork}, {"captureCache", false}});
+                                for (const char* f : {"shadows", "lights", "statistics", "memory"}) {
+                                    graph.addEdge(node + "." + f, capture + "." + f);
+                                }
+                                if (collectWork) {
+                                    for (const char* f : {"workload", "buildDiagnostics", "projectionGridDiagnostics"}) {
+                                        graph.addEdge(node + "." + f, capture + "." + f);
+                                    }
+                                }
+                                if (debug) { graph.addEdge(node + ".debug", capture + ".debug"); }
+                                graph.addEdge(deferred + ".color", capture + ".hdr");
+                                graph.addEdge("Raster.depth", capture + ".depth");
+                                graph.addEdge("Raster.rasterInfo", capture + ".rasterInfo");
+                                graph.markOutput(capture + ".color");
+                            }
+
+                            const std::array<std::pair<const char*, uint32_t>, 3> budgets{{
+                                {"ConstrainedCold", 44u},
+                                {"ConstrainedWarm", 44u},
+                                {"FullBudget", 512u},
+                            }};
+                            for (const auto& [budgetLabel, budget] : budgets) {
+                                const std::string phase = suiteTag + "-" + budgetLabel;
+                                validation.phase(phase);
+                                for (const char* node : armNames) {
+                                    require(graph.setNodeRuntimeProperty(graph.findNode(node)->id, "physicalPageBudget", budget),
+                                        phase + ": set physicalPageBudget");
+                                }
+                                require(preview.render(graph, kWidth, kHeight, "StandardEvidence.color"),
+                                    phase + ": render failed: " + preview.lastLog());
+                                auto completed = preview.collectCompletedGpuExecutionStats();
+                                require(completed && completed->size() == 1 && completed->front().gpuTimingAvailable,
+                                    phase + ": missing GPU execution stats");
+                                const auto& timings = completed->front();
+                                require(!timings.profilingOverflow, phase + ": GPU profiling timestamp overflow");
+                                const uint32_t propagateScopes = checkPropagateScope(timings, "Standard", phase);
+
+                                const bool collectWork = !countersOffSplit;
+                                const std::array images{
+                                    snapshot("Standard", true, true, collectWork, false),
+                                    snapshot("NoDebug", false, true, collectWork, false),
+                                    snapshot("StatisticsFallback", true, true, collectWork, false),
+                                };
+                                const auto& baseline = images[0];
+                                const uint32_t activeFaces = uint32_t(std::count_if(baseline.statistics.begin(),
+                                    baseline.statistics.end(), [](const auto& s) { return s[11] != 0u; }));
+                                require(activeFaces == 9u && baseline.header.admittedCount == 4u && baseline.header.totalFaces == 9u,
+                                    phase + ": mixed fixture did not admit all 4 lights / 9 faces");
+
+                                const float clearDepth = baseline.camera.clipOrtho[3] > .5f ? 0.f : 1.f;
+                                std::array<bool, kLayers> localFaces{}, localLayers{};
+                                std::array<uint32_t, kLayers> publicLayers{};
+                                std::array<uint32_t, kLayers> faceKinds{};
+                                for (uint32_t entryIdx = 0; entryIdx < kCapacity; ++entryIdx) {
+                                    const auto& entry = baseline.entries[entryIdx];
+                                    for (uint32_t f = 0; f < entry.faceCount; ++f) {
+                                        const uint32_t idx = entryIdx * 6u + f;
+                                        publicLayers[idx] = entry.baseLayer + (compact ? 0u : f);
+                                        localFaces[idx] = entry.kind != 0u;
+                                        faceKinds[idx] = entry.kind;
+                                        localLayers[publicLayers[idx]] |= localFaces[idx] && baseline.statistics[idx][11] != 0u;
+                                    }
+                                }
+
+                                for (uint32_t arm = 0; arm < images.size(); ++arm) {
+                                    const auto& image = images[arm];
+                                    require(image.depth == baseline.depth && image.shadows == baseline.shadows,
+                                        phase + ": " + armNames[arm] + " shadow/depth mismatch");
+                                    require(image.hdrFormat == baseline.hdrFormat && image.hdr == baseline.hdr,
+                                        phase + ": " + armNames[arm] + " Deferred HDR mismatch");
+                                    require(std::memcmp(&image.header, &baseline.header, sizeof(image.header)) == 0 &&
+                                            std::memcmp(image.entries.data(), baseline.entries.data(), sizeof(image.entries)) == 0,
+                                        phase + ": " + armNames[arm] + " light publication mismatch");
+
+                                    std::array<uint64_t, kLayers> omittedFg{}, omittedBg{};
+                                    if (arm != 1) {
+                                        for (uint32_t layer = 0; layer < kLayers; ++layer) {
+                                            require(image.debug[layer].size() == baseline.debug[layer].size(),
+                                                phase + ": debug layer size mismatch");
+                                            if (image.debug[layer].empty()) { continue; }
+                                            for (size_t px = 0; px < kPixels; ++px) {
+                                                const auto* stdPx = baseline.debug[layer].data() + px * 4;
+                                                const auto* cmpPx = image.debug[layer].data() + px * 4;
+                                                if (std::memcmp(stdPx, cmpPx, 4) == 0) { continue; }
+                                                const bool omitted = arm == 2 && localLayers[layer] &&
+                                                    baseline.shadows[layer][px] == 255 && image.shadows[layer][px] == 255 &&
+                                                    stdPx[0] == 255 && stdPx[1] == 0 && stdPx[2] == 255 && stdPx[3] == 255 &&
+                                                    cmpPx[0] == 0 && cmpPx[1] == 0 && cmpPx[2] == 0 && cmpPx[3] == 255;
+                                                require(omitted, phase + ": " + armNames[arm] + " changed written debug pixel");
+                                                if (baseline.depth[px] == clearDepth) { ++omittedBg[layer]; }
+                                                else { ++omittedFg[layer]; }
+                                            }
+                                        }
+                                    }
+                                    for (uint32_t face = 0; face < kLayers; ++face) {
+                                        const bool active = baseline.statistics[face][11] != 0u;
+                                        const bool omittedLocal = arm == 2 && localFaces[face] && active;
+                                        const uint32_t pubLayer = publicLayers[face];
+                                        for (uint32_t slot = 0; slot < 32u; ++slot) {
+                                            if (omittedLocal && (slot == 6u || slot == 8u)) {
+                                                const uint64_t expectedDelta = slot == 6u ? omittedFg[pubLayer] : omittedBg[pubLayer];
+                                                require(image.statistics[face][slot] >= baseline.statistics[face][slot] &&
+                                                        uint64_t(image.statistics[face][slot] - baseline.statistics[face][slot]) == expectedDelta,
+                                                    phase + ": omitted local stats32 delta mismatch");
+                                            } else {
+                                                require(image.statistics[face][slot] == baseline.statistics[face][slot],
+                                                    phase + ": " + armNames[arm] + " stats32 mismatch at face " +
+                                                    std::to_string(face) + " slot " + std::to_string(slot));
+                                            }
+                                        }
+                                    }
+                                    if (collectWork) {
+                                        require(image.buildDiagnostics == baseline.buildDiagnostics,
+                                            phase + ": " + armNames[arm] + " buildDiagnostics mismatch");
+                                        for (uint32_t face = 0; face < kLayers; ++face) {
+                                            for (uint32_t c = 0; c < kVirtualShadowMapWorkCounterCount; ++c) {
+                                                if (c == kVSMWorkMarkPageRequests || c == kVSMWorkMarkReceiverMaskAtomicOrs) { continue; }
+                                                require(image.workload[face][c] == baseline.workload[face][c],
+                                                    phase + ": " + armNames[arm] + " workload mismatch at face " +
+                                                    std::to_string(face) + " counter " + std::string(kVirtualShadowMapWorkCounterNames[c]));
+                                            }
+                                        }
+                                    }
+                                    if (arm == 0 || arm == 2) {
+                                        const auto node = std::ranges::find(timings.nodes, armNames[arm], &RenderGraphNodeExecutionStat::name);
+                                        require(node != timings.nodes.end(), phase + ": missing projection timing node");
+                                        uint32_t onePassScopes = 0, faceScopes = 0;
+                                        for (const auto& s : node->sections) {
+                                            if (s.name == "VSM one-pass projection") { ++onePassScopes; }
+                                            if (s.name == "VSM projection") { ++faceScopes; }
+                                        }
+                                        const bool expectOnePass = arm == 0;
+                                        require(onePassScopes == (expectOnePass ? 1u : 0u) &&
+                                                faceScopes == (expectOnePass ? 0u : activeFaces),
+                                            phase + ": " + armNames[arm] + " unexpected projection dispatch scope count");
+                                    }
+                                }
+
+                                Json frameEntry{
+                                    {"phase", phase},
+                                    {"filter", filter},
+                                    {"compact", compact},
+                                    {"room", isRoom},
+                                    {"budget", budget},
+                                    {"countersOffSplit", countersOffSplit},
+                                    {"propagateScopes", propagateScopes},
+                                    {"activeFaces", activeFaces},
+                                    {"shadowExact", true},
+                                    {"hdrExact", true},
+                                    {"depthExact", true},
+                                };
+                                if (collectWork) {
+                                    uint64_t dirLoads = 0, dirMode2 = 0;
+                                    uint64_t spotLoads = 0, spotMode3 = 0;
+                                    uint64_t pointLoads = 0, pointMode3 = 0;
+                                    uint64_t totalAncestors = 0;
+                                    for (uint32_t face = 0; face < kLayers; ++face) {
+                                        if (baseline.statistics[face][11] == 0u) { continue; }
+                                        const uint64_t loads = baseline.workload[face][kVSMWorkProjectionMappingLoads];
+                                        const uint64_t mapped = baseline.workload[face][kVSMWorkProjectionMappedAncestors];
+                                        totalAncestors += mapped;
+                                        if (faceKinds[face] == 0u) { dirLoads += loads; dirMode2 += mapped; }
+                                        else if (faceKinds[face] == 1u) { spotLoads += loads; spotMode3 += mapped; }
+                                        else if (faceKinds[face] == 2u) { pointLoads += loads; pointMode3 += mapped; }
+                                    }
+                                    const uint64_t localMode3 = spotMode3 + pointMode3;
+                                    require(dirMode2 + localMode3 == totalAncestors,
+                                        phase + ": per-mode ancestor decomposition failed to sum to total");
+                                    frameEntry["perModeWitness"] = {
+                                        {"directionalMappingLoads", dirLoads},
+                                        {"directionalMode2Ancestors", dirMode2},
+                                        {"spotMappingLoads", spotLoads},
+                                        {"spotMode3Ancestors", spotMode3},
+                                        {"pointMappingLoads", pointLoads},
+                                        {"pointMode3Ancestors", pointMode3},
+                                        {"localMode3Ancestors", localMode3},
+                                        {"totalMappedAncestors", totalAncestors},
+                                    };
+                                    totalMode2Ancestors += dirMode2;
+                                    totalSpotMode3Ancestors += spotMode3;
+                                    totalPointMode3Ancestors += pointMode3;
+                                    report["mixedFrames"].push_back(std::move(frameEntry));
+                                    save();
+                                    if (budget == 44u && !isRoom) {
+                                        require(dirLoads > 0u && dirMode2 > 0u,
+                                            phase + ": missing directional mode-2 fine-ancestor witness in mixed one-pass run");
+                                        require((spotLoads + pointLoads) > 0u && localMode3 > 0u,
+                                            phase + ": missing local mode-3 fine-ancestor witness in same mixed one-pass run");
+                                    }
+                                    if (budget == 44u && isRoom) {
+                                        require(pointLoads > 0u && pointMode3 > 0u,
+                                            phase + ": Room fixture missing point-face mode-3 fine-ancestor witness");
+                                    }
+                                } else {
+                                    report["countersOffSplitFrames"].push_back(std::move(frameEntry));
+                                    save();
+                                }
+                            }
+                            require(!validation.failed(), suiteTag + ": Vulkan validation error");
+                        }
+                    }
+                }
+                if (!countersOffSplit) {
+                    report["mixedWitnessTotals"] = {
+                        {"directionalMode2Ancestors", totalMode2Ancestors},
+                        {"spotMode3Ancestors", totalSpotMode3Ancestors},
+                        {"pointMode3Ancestors", totalPointMode3Ancestors},
+                    };
+                    save();
+                    require(totalMode2Ancestors > 0u && totalSpotMode3Ancestors > 0u && totalPointMode3Ancestors > 0u,
+                        "Mixed suite did not witness directional mode-2, spot mode-3, and point mode-3 fine-ancestor hits");
+                }
+            };
+
+            runMixedSuite(false);
+            runMixedSuite(true);
+
+            evidence.reset();
+            singleFaceEvidence.reset();
+            report["validation"] = validation.snapshot();
+            report["passed"] = true;
+            save();
+            return RHITestResult::pass(
+                "Propagated mapping single-face, mixed one-pass (simultaneous mode-2 directional and mode-3 spot/point witnesses), and counters-off celestial-local split equivalence verified");
+        } catch (const std::exception& error) {
+            evidence.reset();
+            singleFaceEvidence.reset();
+            report["error"] = error.what();
+            report["validation"] = validation.snapshot();
+            save();
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapPropagatedMappingMixedEquivalenceTest);
+
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapQualityTest);
 
 } // namespace
