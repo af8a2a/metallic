@@ -217,6 +217,20 @@ struct CharacterLookDevRigState {
     bool propPendulumEnabled = true;
     float propPendulumAmplitude = 1.0f;
     bool propTwoHandedIkEnabled = true;
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place
+    bool inertialPostureEnabled = true;
+    float inertialPostureStrength = 1.0f;
+    float inertialMaxPitchDeg = 16.0f;
+    float inertialMaxBankDeg = 18.0f;
+    float inertialSlopeLeanGain = 0.52f;
+    float inertialPropCounterGain = 1.0f;
+    bool strideWarpingEnabled = true;
+    float strideWarpStrength = 1.0f;
+    bool orientationWarpingEnabled = true;
+    float orientationWarpMaxDeg = 22.0f;
+    bool turnInPlaceEnabled = true;
+    float turnInPlaceTriggerDeg = 62.0f;
+    float turnInPlaceDwellSec = 0.28f;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -1148,6 +1162,19 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.propPendulumEnabled = controls.propPendulumEnabled;
     state.propPendulumAmplitude = controls.propPendulumAmplitude;
     state.propTwoHandedIkEnabled = controls.propTwoHandedIkEnabled;
+    state.inertialPostureEnabled = controls.inertialPostureEnabled;
+    state.inertialPostureStrength = controls.inertialPostureStrength;
+    state.inertialMaxPitchDeg = controls.inertialMaxPitchDeg;
+    state.inertialMaxBankDeg = controls.inertialMaxBankDeg;
+    state.inertialSlopeLeanGain = controls.inertialSlopeLeanGain;
+    state.inertialPropCounterGain = controls.inertialPropCounterGain;
+    state.strideWarpingEnabled = controls.strideWarpingEnabled;
+    state.strideWarpStrength = controls.strideWarpStrength;
+    state.orientationWarpingEnabled = controls.orientationWarpingEnabled;
+    state.orientationWarpMaxDeg = controls.orientationWarpMaxDeg;
+    state.turnInPlaceEnabled = controls.turnInPlaceEnabled;
+    state.turnInPlaceTriggerDeg = controls.turnInPlaceTriggerDeg;
+    state.turnInPlaceDwellSec = controls.turnInPlaceDwellSec;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1299,6 +1326,19 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.propPendulumEnabled = state.propPendulumEnabled;
     inOutControls.propPendulumAmplitude = detail::finiteOrClamp(state.propPendulumAmplitude, 1.0f, 0.0f, 2.0f);
     inOutControls.propTwoHandedIkEnabled = state.propTwoHandedIkEnabled;
+    inOutControls.inertialPostureEnabled = state.inertialPostureEnabled;
+    inOutControls.inertialPostureStrength = detail::finiteOrClamp(state.inertialPostureStrength, 1.0f, 0.0f, 2.0f);
+    inOutControls.inertialMaxPitchDeg = detail::finiteOrClamp(state.inertialMaxPitchDeg, 16.0f, 4.0f, 24.0f);
+    inOutControls.inertialMaxBankDeg = detail::finiteOrClamp(state.inertialMaxBankDeg, 18.0f, 4.0f, 28.0f);
+    inOutControls.inertialSlopeLeanGain = detail::finiteOrClamp(state.inertialSlopeLeanGain, 0.52f, 0.0f, 1.0f);
+    inOutControls.inertialPropCounterGain = detail::finiteOrClamp(state.inertialPropCounterGain, 1.0f, 0.0f, 2.0f);
+    inOutControls.strideWarpingEnabled = state.strideWarpingEnabled;
+    inOutControls.strideWarpStrength = detail::finiteOrClamp(state.strideWarpStrength, 1.0f, 0.0f, 1.0f);
+    inOutControls.orientationWarpingEnabled = state.orientationWarpingEnabled;
+    inOutControls.orientationWarpMaxDeg = detail::finiteOrClamp(state.orientationWarpMaxDeg, 22.0f, 0.0f, 35.0f);
+    inOutControls.turnInPlaceEnabled = state.turnInPlaceEnabled;
+    inOutControls.turnInPlaceTriggerDeg = detail::finiteOrClamp(state.turnInPlaceTriggerDeg, 62.0f, 35.0f, 110.0f);
+    inOutControls.turnInPlaceDwellSec = detail::finiteOrClamp(state.turnInPlaceDwellSec, 0.28f, 0.05f, 1.5f);
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1576,6 +1616,19 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"propPendulumEnabled", rig.propPendulumEnabled},
             {"propPendulumAmplitude", detail::finiteOrClamp(rig.propPendulumAmplitude, 1.0f, 0.0f, 2.0f)},
             {"propTwoHandedIkEnabled", rig.propTwoHandedIkEnabled},
+            {"inertialPostureEnabled", rig.inertialPostureEnabled},
+            {"inertialPostureStrength", detail::finiteOrClamp(rig.inertialPostureStrength, 1.0f, 0.0f, 2.0f)},
+            {"inertialMaxPitchDeg", detail::finiteOrClamp(rig.inertialMaxPitchDeg, 16.0f, 4.0f, 24.0f)},
+            {"inertialMaxBankDeg", detail::finiteOrClamp(rig.inertialMaxBankDeg, 18.0f, 4.0f, 28.0f)},
+            {"inertialSlopeLeanGain", detail::finiteOrClamp(rig.inertialSlopeLeanGain, 0.52f, 0.0f, 1.0f)},
+            {"inertialPropCounterGain", detail::finiteOrClamp(rig.inertialPropCounterGain, 1.0f, 0.0f, 2.0f)},
+            {"strideWarpingEnabled", rig.strideWarpingEnabled},
+            {"strideWarpStrength", detail::finiteOrClamp(rig.strideWarpStrength, 1.0f, 0.0f, 1.0f)},
+            {"orientationWarpingEnabled", rig.orientationWarpingEnabled},
+            {"orientationWarpMaxDeg", detail::finiteOrClamp(rig.orientationWarpMaxDeg, 22.0f, 0.0f, 35.0f)},
+            {"turnInPlaceEnabled", rig.turnInPlaceEnabled},
+            {"turnInPlaceTriggerDeg", detail::finiteOrClamp(rig.turnInPlaceTriggerDeg, 62.0f, 35.0f, 110.0f)},
+            {"turnInPlaceDwellSec", detail::finiteOrClamp(rig.turnInPlaceDwellSec, 0.28f, 0.05f, 1.5f)},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1865,6 +1918,19 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "propPendulumEnabled", dst.propPendulumEnabled, "rig", outError) ||
             !detail::readOptionalFloat(r, "propPendulumAmplitude", 0.0f, 2.0f, dst.propPendulumAmplitude, "rig", outError) ||
             !detail::readOptionalBool(r, "propTwoHandedIkEnabled", dst.propTwoHandedIkEnabled, "rig", outError) ||
+            !detail::readOptionalBool(r, "inertialPostureEnabled", dst.inertialPostureEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialPostureStrength", 0.0f, 2.0f, dst.inertialPostureStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialMaxPitchDeg", 4.0f, 24.0f, dst.inertialMaxPitchDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialMaxBankDeg", 4.0f, 28.0f, dst.inertialMaxBankDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialSlopeLeanGain", 0.0f, 1.0f, dst.inertialSlopeLeanGain, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialPropCounterGain", 0.0f, 2.0f, dst.inertialPropCounterGain, "rig", outError) ||
+            !detail::readOptionalBool(r, "strideWarpingEnabled", dst.strideWarpingEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "strideWarpStrength", 0.0f, 1.0f, dst.strideWarpStrength, "rig", outError) ||
+            !detail::readOptionalBool(r, "orientationWarpingEnabled", dst.orientationWarpingEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "orientationWarpMaxDeg", 0.0f, 35.0f, dst.orientationWarpMaxDeg, "rig", outError) ||
+            !detail::readOptionalBool(r, "turnInPlaceEnabled", dst.turnInPlaceEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "turnInPlaceTriggerDeg", 35.0f, 110.0f, dst.turnInPlaceTriggerDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "turnInPlaceDwellSec", 0.05f, 1.5f, dst.turnInPlaceDwellSec, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||

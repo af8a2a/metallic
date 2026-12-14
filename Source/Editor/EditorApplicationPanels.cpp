@@ -1970,6 +1970,40 @@ void EditorApplication::drawCharacterRigPanel()
                     }
                 }
 
+                // 4.8 M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place
+                ImGui::Separator();
+                ImGui::TextDisabled("Inertial COM Posture, Warping & Turn-in-Place (M5.5A):");
+                ctrlChanged |= ImGui::Checkbox("Inertial COM & Spine Lean##OzzM55A", &ctrl.inertialPostureEnabled);
+                if (ctrl.inertialPostureEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Inertial Strength##OzzM55A", &ctrl.inertialPostureStrength, 0.0f, 2.0f, "%.2fx");
+                    ctrlChanged |= ImGui::SliderFloat("Max Pitch Lean##OzzM55A", &ctrl.inertialMaxPitchDeg, 4.0f, 24.0f, "%.1f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Max Curve Bank##OzzM55A", &ctrl.inertialMaxBankDeg, 4.0f, 28.0f, "%.1f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Slope Lean Gain##OzzM55A", &ctrl.inertialSlopeLeanGain, 0.0f, 1.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Prop Counter-Balance##OzzM55A", &ctrl.inertialPropCounterGain, 0.0f, 2.0f, "%.2fx");
+                }
+                ctrlChanged |= ImGui::Checkbox("Stride Warping (Speed-Matched)##OzzM55A", &ctrl.strideWarpingEnabled);
+                if (ctrl.strideWarpingEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Stride Warp Strength##OzzM55A", &ctrl.strideWarpStrength, 0.0f, 1.0f, "%.2f");
+                }
+                ctrlChanged |= ImGui::Checkbox("Orientation Warping (Curve S-Twist)##OzzM55A", &ctrl.orientationWarpingEnabled);
+                if (ctrl.orientationWarpingEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Max Orient Lead Yaw##OzzM55A", &ctrl.orientationWarpMaxDeg, 0.0f, 35.0f, "%.1f deg");
+                }
+                ctrlChanged |= ImGui::Checkbox("Auto Turn-in-Place (Idle Camera Orbit)##OzzM55A", &ctrl.turnInPlaceEnabled);
+                if (ctrl.turnInPlaceEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Turn Trigger Yaw##OzzM55A", &ctrl.turnInPlaceTriggerDeg, 35.0f, 110.0f, "%.0f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Turn Dwell Hold##OzzM55A", &ctrl.turnInPlaceDwellSec, 0.05f, 1.50f, "%.2f s");
+                }
+                ImGui::TextDisabled("Lean Pitch: %+.1fd | Bank: %+.1fd | Slope: %+.1fd | COM: %.1fmm",
+                    st.inertialLeanPitchDeg, st.inertialBankRollDeg,
+                    st.inertialSlopePitchDeg, st.inertialComShiftMm);
+                ImGui::TextDisabled("Accel: %+.2f | Lat: %+.2f m/s2 | Stride: %.2fx | Orient: %+.1fd",
+                    st.inertialAccelFwdMps2, st.inertialCentripetalLatMps2,
+                    st.strideWarpEffectiveScale, st.orientationWarpYawDeg);
+                ImGui::TextDisabled("Turn-in-Place: %s | CamErr: %+.1fd | Pivots: %u",
+                    st.turnInPlaceActive ? "PIVOTING" : (ctrl.turnInPlaceEnabled ? "Armed" : "Off"),
+                    st.turnInPlaceYawErrDeg, st.turnInPlaceTriggerCount);
+
                 // 5. M5.3 Batch Offline .ozz + .additive.ozz Pre-Bake
                 ImGui::Separator();
                 if (ImGui::Button("Pre-Bake All .ozz + .additive.ozz##OzzM53")) {

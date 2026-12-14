@@ -254,6 +254,21 @@ struct CharacterRigStatus {
     bool hasStaffProp = false;
     float propPendulumSwingDeg = 0.0f;
     float propSecondaryGripErrMm = 0.0f;
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place Telemetry
+    bool inertialPostureActive = false;
+    float inertialLeanPitchDeg = 0.0f;       // Live spine forward (+)/backward (-) pitch lean (deg)
+    float inertialBankRollDeg = 0.0f;        // Live centripetal / counter-load roll bank (deg; - = lean left, + = lean right)
+    float inertialAccelFwdMps2 = 0.0f;       // Filtered longitudinal acceleration (m/s^2)
+    float inertialCentripetalLatMps2 = 0.0f; // Filtered lateral centripetal acceleration v*omega (m/s^2)
+    float inertialSlopePitchDeg = 0.0f;      // Sampled terrain uphill (+)/downhill (-) slope angle (deg)
+    float inertialComShiftMm = 0.0f;         // Live horizontal COM shift magnitude (mm)
+    bool strideWarpingActive = false;
+    float strideWarpEffectiveScale = 1.0f;   // Active swing-foot stride length multiplier [0.45..1.55]
+    bool orientationWarpingActive = false;
+    float orientationWarpYawDeg = 0.0f;      // Active upper-torso turn-lead / orientation warp yaw (deg)
+    bool turnInPlaceActive = false;
+    float turnInPlaceYawErrDeg = 0.0f;       // Camera vs character heading yaw delta (deg)
+    uint32_t turnInPlaceTriggerCount = 0u;   // Cumulative auto Turn-in-Place pivot step count
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -386,6 +401,20 @@ struct CharacterRigRuntimeControls {
     bool propPendulumEnabled = true;         // 2-DOF damped gravity pendulum for hanging brass lantern
     float propPendulumAmplitude = 1.0f;      // Pendulum inertial swing sensitivity [0..2.0]
     bool propTwoHandedIkEnabled = true;      // Enable secondary arm ozz::IKTwoBoneJob on two-handed staff
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place
+    bool inertialPostureEnabled = true;      // Master enable for inertial accel/banking/slope/prop spine & COM feedback
+    float inertialPostureStrength = 1.0f;    // Global inertial lean & COM response gain [0..2.0]
+    float inertialMaxPitchDeg = 16.0f;       // Max anatomical forward/backward spine pitch lean [4..24 deg]
+    float inertialMaxBankDeg = 18.0f;        // Max anatomical centripetal curve bank angle [4..28 deg]
+    float inertialSlopeLeanGain = 0.52f;     // Uphill forward / downhill backward torso slope lean ratio [0..1.0]
+    float inertialPropCounterGain = 1.0f;    // Weighted spine counter-balance when carrying lantern or staff [0..2.0]
+    bool strideWarpingEnabled = true;        // Dynamic swing-foot stride length warping matched to speedScale
+    float strideWarpStrength = 1.0f;         // Stride warping authority [0..1.0]
+    bool orientationWarpingEnabled = true;   // Pelvis/Spine curved-path orientation warping & turn-lead S-twist
+    float orientationWarpMaxDeg = 22.0f;     // Max orientation warp lead yaw angle [0..35 deg]
+    bool turnInPlaceEnabled = true;          // Auto Turn-in-Place locked-foot pivot when camera orbits behind Idle
+    float turnInPlaceTriggerDeg = 62.0f;     // Horizontal camera yaw threshold to trigger pivot step [35..110 deg]
+    float turnInPlaceDwellSec = 0.28f;       // Dwell hold before stepping so fleeting camera swings stay calm [0.05..1.5 s]
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -447,6 +476,10 @@ public:
         footLockResetPending_ = true;
         rootMotionResetPending_ = true;
         propPendulumInitialized_ = false;
+        inertialInitialized_ = false;
+        turnInPlaceDwellSec_ = 0.0f;
+        turnInPlaceCooldownSec_ = 0.0f;
+        turnInPlaceActive_ = false;
     }
     // M5.4A World Root Motion & Path Choreography API
     void setRootMotionMode(CharacterRootMotionMode mode, bool resetOrigin = false);
@@ -699,6 +732,47 @@ public:
         std::vector<HandInteractionFrameSample> frames;
     };
     std::vector<HandInteractionAuditCaseMetrics> runM54CHandInteractionAudit();
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place 60Hz Audit
+    struct InertialWarpingFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float rootYawDeg = 0.0f;
+        float speedMps = 0.0f;
+        float accelFwdMps2 = 0.0f;
+        float centripetalLatMps2 = 0.0f;
+        float leanPitchDeg = 0.0f;
+        float bankRollDeg = 0.0f;
+        float expectedBankDeg = 0.0f;
+        float slopePitchDeg = 0.0f;
+        float strideScale = 1.0f;
+        float orientWarpYawDeg = 0.0f;
+        float footSlideMm = 0.0f;
+        float footErrMm = 0.0f;
+        float camYawErrDeg = 0.0f;
+        bool turnInPlaceActive = false;
+    };
+    struct InertialWarpingAuditCaseMetrics {
+        std::string label;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        float minLeanPitchDeg = 0.0f;
+        float maxLeanPitchDeg = 0.0f;
+        float maxAbsBankRollDeg = 0.0f;
+        float meanBankPhysicsErrDeg = 0.0f; // Mean |actualBank - expectedCentripetalBank| during steady turn
+        float maxOrientWarpYawDeg = 0.0f;
+        float minStrideScale = 1.0f;
+        float maxStrideScale = 1.0f;
+        float measuredStrideRatio = 1.0f;   // Actual foot stride span ratio vs 1.0x baseline
+        float totalStanceSlideMm = 0.0f;
+        float maxFootErrMm = 0.0f;
+        uint32_t turnInPlaceTriggers = 0u;
+        float finalCamYawErrDeg = 0.0f;
+        float meanEvalUs = 0.0f;
+        std::vector<InertialWarpingFrameSample> frames;
+    };
+    std::vector<InertialWarpingAuditCaseMetrics> runM55AInertialAndWarpingAudit();
     bool hasDetectedHandrail() const { return hasSceneHandrail_; }
     bool hasDetectedLanternProp() const { return !propLanternNodes_.empty(); }
     bool hasDetectedStaffProp() const { return !propStaffNodes_.empty(); }
@@ -1246,6 +1320,33 @@ private:
     bool propLastAttachedActive_ = false;
     float propLastPendulumSwingDeg_ = 0.0f;
     float propLastSecondaryErrMm_ = 0.0f;
+
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place State
+    bool inertialInitialized_ = false;
+    float3 inertialMacroVel_{0.0f, 0.0f, 0.0f};
+    float3 inertialPrevVel_{0.0f, 0.0f, 0.0f};
+    float inertialPrevYawDeg_ = 0.0f;
+    float3 inertialSmoothedAccelW_{0.0f, 0.0f, 0.0f};
+    float inertialSmoothedYawRateRad_ = 0.0f;
+    float inertialPitchRad_ = 0.0f;
+    float inertialPitchVelRad_ = 0.0f;
+    float inertialBankRad_ = 0.0f;
+    float inertialBankVelRad_ = 0.0f;
+    float inertialOrientYawRad_ = 0.0f;
+    float inertialLastAccelFwdMps2_ = 0.0f;
+    float inertialLastCentripetalLatMps2_ = 0.0f;
+    float inertialLastSlopePitchDeg_ = 0.0f;
+    float inertialLastComShiftMm_ = 0.0f;
+    bool inertialLastActive_ = false;
+    bool strideWarpLastActive_ = false;
+    float strideWarpLastScale_ = 1.0f;
+    bool orientWarpLastActive_ = false;
+    float orientWarpLastYawDeg_ = 0.0f;
+    bool turnInPlaceActive_ = false;
+    float turnInPlaceDwellSec_ = 0.0f;
+    float turnInPlaceCooldownSec_ = 0.0f;
+    float turnInPlaceLastYawErrDeg_ = 0.0f;
+    uint32_t turnInPlaceTriggerCount_ = 0u;
 
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;
