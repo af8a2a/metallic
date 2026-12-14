@@ -231,17 +231,22 @@ class AttributionTests(unittest.TestCase):
         budget = attribution.verify_budget(a.read(prepared / "Budget.json"))
         self.assertEqual(budget["candidate"], "32-thread-compact")
         fake_exe = self.root / "MetallicRHITestsVSM.exe"
-        diag_plan = bitset.prepare_plan(SimpleNamespace(
-            phase="diagnostic", experiment="compact-build", cases_dir=prepared / "Diagnostic", exe=fake_exe))
-        disc_plan = bitset.prepare_plan(SimpleNamespace(
-            phase="discovery", experiment="compact-build", cases_dir=prepared / "Timing", exe=fake_exe))
+        for phase, subdir in (("diagnostic", "Diagnostic"), ("discovery", "Timing")):
+            with self.assertRaisesRegex(ValueError, "Retired VSM experiment compact-build"):
+                bitset.prepare_plan(SimpleNamespace(
+                    phase=phase, experiment="compact-build", cases_dir=prepared / subdir, exe=fake_exe))
+        diag_spec = a.read(prepared / "Diagnostic/Diagnostic-ACases.json")
+        diag_graph = a.read(prepared / "Diagnostic" / diag_spec["cases"][0]["graph"])
+        diag_workload = bitset.declared_output_workload(bitset.normalized_workload(diag_spec, diag_graph, "A", compact=True))
+        timing_spec = a.read(prepared / "Timing/Timing-BCases.json")
+        timing_graph = a.read(prepared / "Timing" / timing_spec["cases"][0]["graph"])
+        timing_workload = bitset.normalized_workload(timing_spec, timing_graph, "B", compact=True)
+        self.assertEqual(timing_workload["mode"], "timing")
         attr_plan = attribution.prepare_plan(prepared / "Attribution", fake_exe)
-        self.assertEqual(diag_plan["protocol"], bitset.COMPACT_PROTOCOL)
-        self.assertEqual(disc_plan["protocol"], bitset.COMPACT_PROTOCOL)
         self.assertEqual(attr_plan["protocol"], attribution.PROTOCOL)
         self.assertEqual(
             attribution._attribution_scene_workload(attr_plan["workload"]),
-            attribution._attribution_scene_workload(diag_plan["workload"]),
+            attribution._attribution_scene_workload(diag_workload),
         )
 
     def test_v7_diagnostic_work_excludes_receiver_mask_atomic_ors_only(self):

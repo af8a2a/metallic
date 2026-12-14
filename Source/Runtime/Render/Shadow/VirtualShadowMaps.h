@@ -92,7 +92,7 @@ struct VirtualShadowMapSettings
     bool collectGPUWork = false; // Diagnostic shader permutation; never use its timings as ordinary performance.
     bool profileBuildSubstages = false; // Optional nested timestamps for cost attribution, not ordinary A/B timing.
     bool optimizeProjectionStatistics = false; // Reproduction-only control for the rejected statistics experiment.
-    bool compactBuild = false; // Experimental cluster candidate compaction and indirect fine build.
+    bool compactBuild = false; // Retired reproduction-only control for the archived standalone compact-build experiment (instanceBuild retains shared indirect build).
     bool pageWindowRaster = false; // Share directional fine geometry across bounded page windows.
     bool clusterPageRaster = false; // Pack fine work into masked cluster/page mesh groups.
     bool packedRasterWork = false; // Limit stored hardware cluster/page records instead of triangle/page pairs.

@@ -4,10 +4,10 @@ run --phase diagnostic|discovery|confirmation --cases-dir DIR --exe EXE --output
     [--diagnostic DIAGNOSTIC_SOURCE] [--reference DISCOVERY_SOURCE]
 report SOURCE NEW_REPORT [--diagnostic DIAGNOSTIC_SOURCE] [--reference DISCOVERY_SOURCE]
 
-Live experiments: compact-build.
-Retired live experiments: cluster-bitset, directional-build, directional-mark,
-mark-clipmaps, mark-page-size, mark-ray-pages, directional-projection,
-one-pass-projection. Historical report/verification remains supported.
+Live experiments: none.
+Retired live experiments: cluster-bitset, directional-build, compact-build,
+directional-mark, mark-clipmaps, mark-page-size, mark-ray-pages,
+directional-projection, one-pass-projection. Historical report/verification remains supported.
 The switch descriptions below document historical evidence as well as live candidates.
 Cases are Diagnostic-ACases.json/Diagnostic-BCases.json or Timing-A/B counterparts.
 A disables benchmarkClusterPageBitset, B enables it; both use production mark/cluster.
@@ -70,9 +70,10 @@ DIRECTIONAL_PROJECTION_PROTOCOL = "virtual-shadow-map-directional-projection-v1"
 DIRECTIONAL_PROJECTION_SWITCH = "benchmarkDirectionalProjection"
 ONE_PASS_PROTOCOL = "virtual-shadow-map-one-pass-projection-v1"
 ONE_PASS_SWITCH = "benchmarkOnePassProjection"
-RETIRED_EXPERIMENTS = frozenset(("cluster-bitset", "directional-build", "directional-mark", "mark-clipmaps", "mark-page-size",
+RETIRED_EXPERIMENTS = frozenset(("cluster-bitset", "directional-build", "compact-build",
+    "directional-mark", "mark-clipmaps", "mark-page-size",
     "mark-ray-pages", "directional-projection", "one-pass-projection"))
-LIVE_EXPERIMENTS = frozenset(("compact-build",))
+LIVE_EXPERIMENTS = frozenset()
 RETIRED_PROPERTIES = frozenset(("benchmarkLegacyMark", "benchmarkMarkSamples",
     "benchmarkDirectionalMark", "directionalMark", "benchmarkMarkClipmapSpecialization", "markClipmapSpecialization",
     "benchmarkMarkPageSizeSpecialization", "markPageSizeSpecialization", "benchmarkDisableClusterCull",
@@ -193,7 +194,10 @@ def declared_output_workload(workload):
 def require_live_experiment(args):
     name = getattr(args, "experiment", "cluster-bitset")
     if name in RETIRED_EXPERIMENTS:
-        raise ValueError(f"Retired VSM experiment {name}: its optimized path is unconditional; use report to verify historical evidence")
+        reason = ("archived without adoption (compactBuild remains off by default)"
+                  if name == "compact-build"
+                  else "its optimized path is unconditional")
+        raise ValueError(f"Retired VSM experiment {name}: {reason}; use report to verify historical evidence")
     if name not in LIVE_EXPERIMENTS:
         raise ValueError(f"Unknown live VSM experiment: {name}")
 
