@@ -1061,6 +1061,11 @@ uint64_t MeshletStreamRuntime::immutableMetadataUploadedBytes() const
     return immutableMetadataUpload_ ? immutableMetadataUpload_->submittedBytes : 0;
 }
 
+uint64_t MeshletStreamRuntime::immutableMetadataTotalBytes() const
+{
+    return immutableMetadataUpload_ ? immutableMetadataUpload_->totalBytes : 0;
+}
+
 Result<> MeshletStreamRuntime::prepareImmutableMetadataRead(CommandBuffer& commandBuffer) const
 {
     if (!immutableMetadataReady()) { return makeError(Error::InvalidArgument); }
@@ -1070,11 +1075,12 @@ Result<> MeshletStreamRuntime::prepareImmutableMetadataRead(CommandBuffer& comma
     return addCommandDependency(commandBuffer, immutableMetadataUpload_->completion);
 }
 
-Result<> MeshletStreamRuntime::uploadImmutableMetadata(CommandBuffer& commandBuffer)
+Result<> MeshletStreamRuntime::uploadImmutableMetadata(CommandBuffer& commandBuffer, uint64_t maxMetadataBytes)
 {
     const auto upload = immutableMetadataUpload_;
     auto* frame = metallic::render::RenderFrameContext::from(commandBuffer);
-    if (!upload || !upload->staging || !frame || !frame->recording() || !commandBuffer.recording()) {
+    if (!upload || !upload->staging || !frame || !frame->recording() || !commandBuffer.recording() ||
+        maxMetadataBytes < 4 || (maxMetadataBytes != UINT64_MAX && (maxMetadataBytes % 4u) != 0)) {
         return makeError(Error::InvalidArgument);
     }
     // Do not reuse mapped staging while a previous accepted copy still reads it.
@@ -1086,7 +1092,7 @@ Result<> MeshletStreamRuntime::uploadImmutableMetadata(CommandBuffer& commandBuf
     }
     const uint64_t offset = upload->submittedBytes;
     if (offset >= upload->totalBytes) { return makeError(Error::InvalidArgument); }
-    const uint64_t bytes = std::min(upload->totalBytes - offset, upload->staging->desc().size);
+    const uint64_t bytes = std::min({upload->totalBytes - offset, upload->staging->desc().size, maxMetadataBytes});
     const uint64_t groupBytes = groupBuffer_->desc().size;
     const uint64_t groupCopyBytes = offset < groupBytes ? std::min(bytes, groupBytes - offset) : 0;
     const uint64_t topologyOffset = offset > groupBytes ? offset - groupBytes : 0;

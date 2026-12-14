@@ -11,12 +11,17 @@
 #include "Runtime/Render/Streamer/MeshletStreamResidency.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Streamer/StreamUploadCompletion.h"
+#include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/GPUDrivenStreamAssetConfig.h"
+#include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Streamer/StreamingTaskQueue.h"
+#include "Runtime/Render/Subsystem/RenderSubsystem.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 #include "Runtime/Scene/Scene.h"
+#include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Task/TaskSystem.h"
 
 #include <algorithm>
@@ -4873,6 +4878,655 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(StreamerUploadByteBudgetTest);
+
+class StreamerInitialLoadProgressCancelAndTimeoutTest final : public RHITest {
+public:
+    StreamerInitialLoadProgressCancelAndTimeoutTest()
+    {
+        type = RHITestType::Rendering;
+        name = "streamer_initial_load_progress_cancel_and_timeout";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using Clock = std::chrono::steady_clock;
+        const auto require = [](bool condition, const std::string& reason) {
+            if (!condition) { throw std::runtime_error(reason); }
+        };
+
+        std::atomic_uint validationMessages = 0;
+        std::unique_ptr<Device> device;
+        const auto created = createDevice({
+            .applicationName = "Streamer async initial load regression",
+            .enableValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true,
+            .enableShaderObject = true,
+            .enableRayTracingAccelerationStructure = true,
+            .enableRayQuery = true,
+            .enableClusterAccelerationStructure = true,
+            .validationSink = {
+                .callback = [](void* data, const ValidationMessage& message) noexcept {
+                    if (message.messageIdName && std::strstr(message.messageIdName, "VUID-")) {
+                        ++*static_cast<std::atomic_uint*>(data);
+                    }
+                },
+                .context = &validationMessages,
+            },
+        }).transform([&](auto value) { device = std::move(value); });
+        if (!created) {
+            return hasError(created, Error::Unsupported)
+                ? RHITestResult::skip("CLAS unavailable")
+                : RHITestResult::fail("Async initial load device creation failed");
+        }
+
+        try {
+            const auto directory = std::filesystem::absolute(context.outputDirectory / "AsyncInitialLoad");
+            std::filesystem::create_directories(directory);
+            const auto original = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/StandfordBunny/scene.gltf";
+            std::ifstream input(original);
+            auto source = nlohmann::json::parse(input);
+            const auto primitive = source.at("meshes").at(0).at("primitives").at(0);
+            for (uint32_t index = 1; index < 4; ++index) {
+                source["meshes"][0]["primitives"].push_back(primitive);
+            }
+            for (const auto& buffer : source.at("buffers")) {
+                const auto uri = buffer.at("uri").get<std::string>();
+                std::filesystem::copy_file(original.parent_path() / uri, directory / uri,
+                    std::filesystem::copy_options::overwrite_existing);
+            }
+            const auto sourcePath = directory / "Scene.gltf";
+            { std::ofstream output(sourcePath); output << source.dump(2); }
+            scene::Scene scene;
+            require(scene.load(sourcePath), scene.lastLoadResult().error);
+            const auto assetPath = directory / "Scene.meshstream.bin";
+            std::string log;
+            require(scene::buildMeshletStreamAsset({
+                .scene = &scene,
+                .sourcePath = sourcePath,
+                .outputPath = assetPath,
+                .compressionMode = scene::MeshletStreamPayloadCompression::ByteRle,
+            }, log), log);
+
+            MeshletStreamRuntimeDesc desc{
+                .sourcePath = sourcePath,
+                .streamAssetPath = assetPath,
+                .maxResidentBytes = 32ull << 20,
+                .maxResidentPages = 1024,
+                .maxLockedFallbackPages = 1024,
+                .maxPageUploadsPerFrame = 1,
+                .maxUploadBytesPerFrame = 1,
+                .maxGpuPageRequests = 1024,
+                .maxGpuPageUnloadRequests = 1024,
+                .maxActiveGroups = 2048,
+                .maxTraversalWorkers = 64,
+                .maxTraversalWorkItems = 4096,
+                .pageLoadConcurrency = 0,
+                .maxPageLoadsInFlight = 256,
+                .queuedFrameCount = 2,
+                .enableClusterRtx = true,
+                .enableClas = true,
+                .compactClas = true,
+                .maxClasBytes = 32ull << 20,
+                .maxClasBuildClusters = 4096,
+                .maxBlasClusterReferences = 4096,
+                .maxBlasBytes = 16ull << 20,
+                .maxBlasBuilds = 8,
+                .maxFallbackBlasBytes = 4ull << 20,
+                .prefetchPages = false,
+                .initialLoad = true,
+                .deviceImmutableMetadata = true,
+            };
+
+            // Tight per-batch ceilings guarantee multiple incremental metadata and root steps.
+            const MeshletStreamInitialLoadBatchLimits tightLimits{
+                .maxPagesPerBatch = 1,
+                .maxUploadBytesPerBatch = 256ull * 1024ull,
+                .maxMetadataBytesPerBatch = 16ull * 1024ull,
+            };
+
+            nlohmann::json report = nlohmann::json::object();
+            {
+                MeshletStreamRuntime runtime;
+                MeshletStreamInitialLoader loader;
+                std::unique_ptr<Semaphore> gate;
+                auto& queue = *device->getQueue(QueueType::Graphics);
+                struct GateGuard {
+                    Queue& queue;
+                    std::unique_ptr<Semaphore>& gate;
+                    ~GateGuard()
+                    {
+                        if (gate && gate->currentValue() < 2) { (void)gate->signal(2); }
+                        (void)queue.waitIdle();
+                    }
+                } gateGuard{queue, gate};
+
+                require(bool(device->createSemaphore().transform([&](auto value) { gate = std::move(value); })),
+                    "Could not create timeline gate semaphore");
+
+                // 1. Boundary validation and incremental non-blocking progress + bounded stall.
+                require(bool(runtime.initialize(*device, desc, log)), log);
+                require(bool(loader.initialize(*device, log)), log);
+                bool complete = false;
+                MeshletStreamInitialLoadBatchLimits invalidLimits = tightLimits;
+                invalidLimits.maxPagesPerBatch = 0;
+                require(hasError(loader.step(runtime, 4.0, complete, log, false, invalidLimits, false), Error::InvalidArgument),
+                    "step() accepted zero maxPagesPerBatch");
+                invalidLimits = tightLimits;
+                invalidLimits.maxMetadataBytesPerBatch = 6;
+                require(hasError(loader.step(runtime, 4.0, complete, log, false, invalidLimits, false), Error::InvalidArgument),
+                    "step() accepted unaligned maxMetadataBytesPerBatch");
+                require(hasError(loader.step(runtime, -1.0, complete, log, false, tightLimits, false), Error::InvalidArgument),
+                    "step() accepted negative budget");
+
+                double previousFraction = 0.0;
+                uint32_t previousCompleted = 0;
+                uint64_t previousMetadataBytes = 0;
+                bool sawMetadataStage = false;
+                bool sawRootsStage = false;
+                bool sawInFlight = false;
+                uint32_t stepIterations = 0;
+                double maxCallerStepMs = 0.0;
+
+                for (; stepIterations < 512 && !complete; ++stepIterations) {
+                    const auto tickStart = Clock::now();
+                    require(bool(loader.step(runtime, 4.0, complete, log, false, tightLimits, false)), log);
+                    const double tickMs = std::chrono::duration<double, std::milli>(Clock::now() - tickStart).count();
+                    maxCallerStepMs = std::max(maxCallerStepMs, tickMs);
+                    const auto progress = loader.progress(&runtime, false);
+                    require(progress.fraction >= previousFraction - 1e-9 && progress.fraction <= 1.0 + 1e-9,
+                        "Initial load progress fraction regressed or escaped [0, 1]");
+                    require(progress.completedResources >= previousCompleted,
+                        "Completed initial resources regressed");
+                    require(progress.metadataUploadedBytes >= previousMetadataBytes,
+                        "Uploaded metadata bytes regressed");
+                    previousFraction = progress.fraction;
+                    previousCompleted = progress.completedResources;
+                    previousMetadataBytes = progress.metadataUploadedBytes;
+                    sawMetadataStage = sawMetadataStage || progress.state == InitialLoadState::LoadingMetadata;
+                    sawRootsStage = sawRootsStage || progress.state == InitialLoadState::LoadingRoots;
+                    sawInFlight = sawInFlight || progress.gpuBatchInFlight;
+                    if (!complete && progress.gpuBatchInFlight) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                const auto finalProgress = loader.progress(&runtime, false);
+                require(complete && finalProgress.state == InitialLoadState::Ready && finalProgress.fraction == 1.0,
+                    "Incremental step() did not converge to Ready");
+                require(!finalProgress.gpuBatchInFlight && finalProgress.batchesSubmitted >= 2 &&
+                    finalProgress.batchesCompleted == finalProgress.batchesSubmitted,
+                    "Incremental loading did not execute multiple bounded GPU batches cleanly");
+                require(sawMetadataStage && sawRootsStage,
+                    "Incremental loading did not expose both LoadingMetadata and LoadingRoots states");
+                require(runtime.sceneReady() && runtime.immutableMetadataReady(),
+                    "Runtime readiness was not published after incremental step() completion");
+                require(runtime.profilingStats().fallbackBuildWorkspaceBytes == 0,
+                    "Incremental initial loading retained fallback BLAS build workspace");
+                require(finalProgress.maxMainThreadStallMilliseconds < 100.0 && maxCallerStepMs < 100.0,
+                    "Incremental main-thread stall exceeded interactive safety envelope (" +
+                    std::to_string(finalProgress.maxMainThreadStallMilliseconds) + " ms)");
+                report["incremental"] = {
+                    {"steps", stepIterations},
+                    {"batchesSubmitted", finalProgress.batchesSubmitted},
+                    {"batchesCompleted", finalProgress.batchesCompleted},
+                    {"uploadedBytes", finalProgress.uploadedBytes},
+                    {"maxStepMilliseconds", finalProgress.maxMainThreadStallMilliseconds},
+                    {"maxCallerStepMilliseconds", maxCallerStepMs},
+                    {"totalMainThreadMilliseconds", finalProgress.totalMainThreadMilliseconds},
+                    {"sawInFlight", sawInFlight},
+                };
+                require(bool(loader.reset()), "Loader reset after incremental load failed");
+                runtime.reset();
+
+                // 2. Mid-flight cancellation while GPU batch is gated on a real timeline semaphore,
+                //    followed by clean teardown and session rebuild with zero leaks.
+                require(bool(runtime.initialize(*device, desc, log)), log);
+                require(bool(loader.initialize(*device, log)), log);
+                loader.setExternalWait(SemaphoreSubmitDesc{
+                    .semaphore = gate.get(),
+                    .value = 1,
+                    .stages = PipelineStageBits::AllCommands,
+                });
+                complete = false;
+                require(bool(loader.step(runtime, 2.0, complete, log, false, tightLimits, true)), log);
+                require(!complete && loader.gpuBatchInFlight() && loader.stats().batches == 1 &&
+                    loader.stats().batchesCompleted == 0 && !runtime.sceneReady(),
+                    "Gated initial batch did not stay in flight before semaphore signal");
+
+                loader.requestCancel();
+                require(loader.cancelRequested() && loader.state() == InitialLoadState::Cancelling,
+                    "requestCancel() did not transition in-flight loader to Cancelling");
+                require(bool(loader.step(runtime, 2.0, complete, log, false, tightLimits, true)), log);
+                require(!complete && loader.state() == InitialLoadState::Cancelling &&
+                    loader.gpuBatchInFlight() && loader.stats().batches == 1 && !runtime.sceneReady(),
+                    "Cancelling loader submitted a new batch or published readiness while GPU work remained gated");
+
+                require(bool(gate->signal(1)), "Could not signal cancellation gate");
+                for (uint32_t poll = 0; poll < 256 && loader.state() != InitialLoadState::Cancelled; ++poll) {
+                    require(bool(loader.step(runtime, 4.0, complete, log, false, tightLimits, true)), log);
+                    if (loader.state() != InitialLoadState::Cancelled) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                require(!complete && loader.state() == InitialLoadState::Cancelled &&
+                    !loader.gpuBatchInFlight() && loader.stats().batches == 1 &&
+                    loader.stats().batchesCompleted == 1 && loader.stats().cancelledBatches == 1 &&
+                    !runtime.sceneReady(),
+                    "Cancelled initial loader did not drain accepted GPU work and halt cleanly");
+                require(bool(loader.reset()), "Loader reset after cancellation failed");
+                runtime.reset();
+                const auto afterCancelReset = runtime.profilingStats();
+                require(afterCancelReset.fallbackBuildWorkspaceBytes == 0 &&
+                    afterCancelReset.fallbackBuildReleasedBytes == 0 &&
+                    !runtime.sceneReady() && runtime.sceneReadiness().requiredPages == 0,
+                    "Cancelled session retained fallback workspace or readiness after reset");
+
+                // Rebuild a clean session without gate and verify full convergence.
+                require(bool(runtime.initialize(*device, desc, log)), log);
+                require(bool(loader.initialize(*device, log)), log);
+                complete = false;
+                for (uint32_t iter = 0; iter < 512 && !complete; ++iter) {
+                    require(bool(loader.step(runtime, 4.0, complete, log, false, tightLimits, false)), log);
+                    if (!complete && loader.gpuBatchInFlight()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                require(complete && runtime.sceneReady() &&
+                    runtime.profilingStats().fallbackBuildWorkspaceBytes == 0,
+                    "Rebuilt session after cancellation did not converge cleanly");
+                report["cancelAndRebuild"] = {
+                    {"rebuiltBatches", loader.stats().batches},
+                    {"rebuiltMaxStepMilliseconds", loader.stats().maxStepMilliseconds},
+                };
+                require(bool(loader.reset()), "Loader reset after rebuild failed");
+                runtime.reset();
+
+                // 3. Forced GPU timeout via unsignaled timeline semaphore gate and clean recovery.
+                require(bool(runtime.initialize(*device, desc, log)), log);
+                require(bool(loader.initialize(*device, log)), log);
+                loader.setExternalWait(SemaphoreSubmitDesc{
+                    .semaphore = gate.get(),
+                    .value = 2,
+                    .stages = PipelineStageBits::AllCommands,
+                });
+                loader.setGpuWaitTimeoutNanoseconds(40'000'000ull);
+                complete = false;
+                require(bool(loader.step(runtime, 2.0, complete, log, false, tightLimits, true)), log);
+                require(!complete && loader.gpuBatchInFlight(), "Forced timeout test did not submit gated batch");
+                std::this_thread::sleep_for(std::chrono::milliseconds(55));
+                const auto timeoutResult = loader.step(runtime, 5.0, complete, log, false, tightLimits, true);
+                require(hasError(timeoutResult, Error::Failure) && loader.state() == InitialLoadState::Failed &&
+                    !complete && !runtime.sceneReady() && log.find("timed out") != std::string::npos,
+                    "Forced GPU timeout did not fail cleanly with timeout diagnostic: " + log);
+                report["forcedTimeout"] = {
+                    {"error", log},
+                    {"stateFailed", loader.state() == InitialLoadState::Failed},
+                };
+                require(bool(gate->signal(2)), "Could not release timeout gate semaphore");
+                require(bool(loader.reset()), "Loader reset after forced timeout recovery failed");
+                runtime.reset();
+
+                // 4. StreamerSubsystem incremental pumpInitialLoads, cancelInitialLoads,
+                //    mid-flight session drop safety, and 3-stage timing telemetry.
+                RenderSubsystemHost host;
+                require(host.registerSubsystem<StreamerSubsystem>(log), log);
+                require(bool(host.initialize(*device, 2, log)), log);
+                require(bool(host.activate(StreamerSubsystem::kSubsystemId, log)), log);
+                auto* streamerSub = host.get<StreamerSubsystem>();
+                require(streamerSub != nullptr, "StreamerSubsystem missing from host");
+
+                // 4a. Cancel and clean collection.
+                std::shared_ptr<MeshletStreamRuntime> cancelledSession;
+                require(bool(streamerSub->acquireStream(desc, false, log).transform([&](auto value) {
+                    cancelledSession = std::move(value);
+                })), log);
+                require(streamerSub->hasPendingInitialLoads() && streamerSub->streamCount() == 1,
+                    "acquireStream did not register pending initial load");
+                {
+                    const auto firstTick = streamerSub->pumpInitialLoads(2.0, log, tightLimits, false);
+                    require(bool(firstTick), log);
+                }
+                require(bool(streamerSub->cancelInitialLoads(log)), log);
+                require(!streamerSub->hasPendingInitialLoads() &&
+                    streamerSub->initialLoadProgress().state == InitialLoadState::Cancelled,
+                    "cancelInitialLoads did not clear pending queue and report Cancelled");
+                cancelledSession.reset();
+                streamerSub->collectReleasedStreams();
+                require(streamerSub->streamCount() == 0,
+                    "Cancelled stream session leaked in StreamerSubsystem");
+
+                // 4b. Abandoning a session mid-flight without explicit cancel must drain GPU work safely.
+                std::shared_ptr<MeshletStreamRuntime> abandonedSession;
+                require(bool(streamerSub->acquireStream(desc, false, log).transform([&](auto value) {
+                    abandonedSession = std::move(value);
+                })), log);
+                require(bool(streamerSub->pumpInitialLoads(1.0, log, tightLimits, false)), log);
+                abandonedSession.reset();
+                streamerSub->collectReleasedStreams();
+                require(streamerSub->streamCount() == 0 && !streamerSub->hasPendingInitialLoads(),
+                    "Abandoned in-flight stream did not drain and collect cleanly");
+
+                // 4c. Full incremental subsystem pump + 3-stage timings (request -> first ready -> converged).
+                std::shared_ptr<MeshletStreamRuntime> activeSession;
+                require(bool(streamerSub->acquireStream(desc, false, log).transform([&](auto value) {
+                    activeSession = std::move(value);
+                })), log);
+                bool subComplete = false;
+                for (uint32_t tick = 0; tick < 512 && !subComplete; ++tick) {
+                    const auto pumped = streamerSub->pumpInitialLoads(4.0, log, tightLimits, false);
+                    require(bool(pumped), log);
+                    subComplete = *pumped;
+                    if (!subComplete && streamerSub->initialLoadProgress().gpuBatchInFlight) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                require(subComplete && !streamerSub->hasPendingInitialLoads() &&
+                    streamerSub->streamCount() == 1 && streamerSub->sceneReadiness().ready,
+                    "StreamerSubsystem::pumpInitialLoads did not converge to ready");
+                streamerSub->observeStreamConvergence(true);
+                const auto timings = streamerSub->loadStageTimings();
+                require(timings.hasFirstReady && timings.hasConverged &&
+                    timings.loadingSeconds() > 0.0 &&
+                    timings.requestToConvergedMilliseconds >= timings.requestToFirstReadyMilliseconds &&
+                    timings.firstReadyToConvergedMilliseconds >= 0.0 &&
+                    timings.batchesSubmitted >= 2 &&
+                    timings.batchesCompleted == timings.batchesSubmitted &&
+                    timings.maxMainThreadStallMilliseconds < 100.0,
+                    "StreamerSubsystem 3-stage timing telemetry is incomplete or exceeded stall bound");
+                report["subsystem"] = {
+                    {"loadingSeconds", timings.loadingSeconds()},
+                    {"requestToFirstReadyMilliseconds", timings.requestToFirstReadyMilliseconds},
+                    {"firstReadyToConvergedMilliseconds", timings.firstReadyToConvergedMilliseconds},
+                    {"requestToConvergedMilliseconds", timings.requestToConvergedMilliseconds},
+                    {"maxMainThreadStallMilliseconds", timings.maxMainThreadStallMilliseconds},
+                    {"batchesSubmitted", timings.batchesSubmitted},
+                    {"batchesCompleted", timings.batchesCompleted},
+                    {"uploadedBytes", timings.uploadedBytes},
+                };
+                activeSession.reset();
+                streamerSub->collectReleasedStreams();
+                require(streamerSub->streamCount() == 0, "Completed stream leaked after release");
+                host.shutdown();
+            }
+            std::ofstream(directory / "AsyncInitialLoad.json") << report.dump(2) << '\n';
+            device.reset();
+            require(validationMessages.load() == 0, "Async initial loading produced Vulkan validation errors");
+            return RHITestResult::pass("Incremental progress, bounded stall, gated cancel/rebuild, forced GPU timeout, and 3-stage subsystem timings");
+        } catch (const std::exception& error) {
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamerInitialLoadProgressCancelAndTimeoutTest);
+
+class StreamerSameGraphRefreshReplacesLiveStreamTest final : public RHITest {
+public:
+    StreamerSameGraphRefreshReplacesLiveStreamTest()
+    {
+        type = RHITestType::Rendering;
+        name = "streamer_same_graph_refresh_replaces_live_stream";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using Clock = std::chrono::steady_clock;
+        const auto require = [](bool condition, const std::string& reason) {
+            if (!condition) { throw std::runtime_error(reason); }
+        };
+        const auto countNonBlack = [](const std::vector<uint32_t>& pixels) {
+            return static_cast<size_t>(std::count_if(pixels.begin(), pixels.end(),
+                [](uint32_t pixel) { return (pixel & 0x00ffffffu) != 0; }));
+        };
+        const auto countChanged = [](const std::vector<uint32_t>& lhs, const std::vector<uint32_t>& rhs) {
+            size_t changed = 0;
+            const size_t count = std::min(lhs.size(), rhs.size());
+            for (size_t i = 0; i < count; ++i) {
+                for (uint32_t shift : {0u, 8u, 16u}) {
+                    if (std::abs(int((lhs[i] >> shift) & 255u) - int((rhs[i] >> shift) & 255u)) > 4) {
+                        ++changed;
+                        break;
+                    }
+                }
+            }
+            return changed;
+        };
+        const auto frameCamera = [](const scene::Bounds& bounds) {
+            const auto center = bounds.center();
+            const float radius = std::max(bounds.radius(), 0.05f);
+            ViewCamera camera{};
+            camera.center = {center.x, center.y, center.z};
+            camera.eye = {center.x, center.y + radius * 0.2f, center.z + radius * 2.4f};
+            camera.nearPlane = std::max(radius * 0.01f, 0.001f);
+            camera.farPlane = std::max(radius * 20.0f, 10.0f);
+            camera.fovDegrees = 45.0f;
+            return camera;
+        };
+
+        std::atomic_uint validationMessages = 0;
+        try {
+            const auto directory = std::filesystem::absolute(context.outputDirectory / "SameGraphRefresh");
+            std::filesystem::create_directories(directory);
+
+            // Prepare two distinct scenes with their own pre-cooked offline .meshstream.bin assets.
+            const auto bunnyOriginal = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/StandfordBunny/scene.gltf";
+            const auto bunnyCopy = directory / "Bunny.gltf";
+            std::filesystem::copy_file(bunnyOriginal, bunnyCopy, std::filesystem::copy_options::overwrite_existing);
+            {
+                std::ifstream in(bunnyOriginal);
+                const auto parsed = nlohmann::json::parse(in);
+                for (const auto& buffer : parsed.at("buffers")) {
+                    const auto uri = buffer.at("uri").get<std::string>();
+                    std::filesystem::copy_file(bunnyOriginal.parent_path() / uri, directory / uri,
+                        std::filesystem::copy_options::overwrite_existing);
+                }
+            }
+            const auto meetMatOriginal = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/meet_mat.glb";
+            const auto meetMatCopy = directory / "MeetMat.glb";
+            std::filesystem::copy_file(meetMatOriginal, meetMatCopy, std::filesystem::copy_options::overwrite_existing);
+
+            scene::SceneDocument sceneA;
+            scene::SceneDocument sceneB;
+            require(sceneA.load(bunnyCopy), sceneA.lastLoadResult().error);
+            require(sceneB.load(meetMatCopy), sceneB.lastLoadResult().error);
+
+            const auto assetPathA = scene::meshletStreamAssetPathFor(bunnyCopy);
+            const auto assetPathB = scene::meshletStreamAssetPathFor(meetMatCopy);
+            std::string log;
+            require(scene::buildMeshletStreamAsset({
+                .scene = &sceneA,
+                .sourcePath = bunnyCopy,
+                .outputPath = assetPathA,
+                .compressionMode = scene::MeshletStreamPayloadCompression::ByteRle,
+            }, log), log);
+            require(scene::buildMeshletStreamAsset({
+                .scene = &sceneB,
+                .sourcePath = meetMatCopy,
+                .outputPath = assetPathB,
+                .compressionMode = scene::MeshletStreamPayloadCompression::ByteRle,
+            }, log), log);
+
+            nlohmann::json report = nlohmann::json::object();
+            {
+                RenderGraphPreviewRenderer preview;
+                const auto initialized = preview.initialize(
+                    context.enableValidation,
+                    true,
+                    false,
+                    false,
+                    ValidationSink{
+                        .callback = [](void* data, const ValidationMessage& message) noexcept {
+                            if (message.messageIdName && std::strstr(message.messageIdName, "VUID-")) {
+                                ++*static_cast<std::atomic_uint*>(data);
+                            }
+                        },
+                        .context = &validationMessages,
+                    },
+                    false);
+                if (hasError(initialized, Error::Unsupported)) {
+                    return RHITestResult::skip("Preview mesh/CLAS capabilities unavailable");
+                }
+                require(bool(initialized), "Same-graph refresh preview initialization failed: " + preview.lastLog());
+                preview.setEnvironment({.enabled = false});
+
+                constexpr uint32_t kWidth = 192;
+                constexpr uint32_t kHeight = 128;
+                RenderView view;
+                require(view.setRenderResolution(kWidth, kHeight), "Invalid render view resolution");
+                view.setTemporalJitter(false);
+                preview.bindRenderView(&view);
+
+                RenderGraph graph;
+                graph.setName("StreamerSameGraphRefresh");
+                require(
+                    graph.addNode("VisibilityBufferPass", "VBuffer", {
+                        {"sceneBinding", "world"},
+                        {"initialLoad", true},
+                        {"deviceImmutableMetadata", true},
+                        {"enableClusterRtx", true},
+                        {"enableClas", true},
+                        {"compactClas", true},
+                        {"visualization", "meshlet"},
+                        {"maxResidentPages", 512},
+                        {"maxLockedFallbackPages", 512},
+                        {"maxActiveGroups", 4096},
+                    }) &&
+                    graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                        {"debugView", "baseColor"},
+                        {"accumulate", false},
+                    }) &&
+                    graph.addEdge("VBuffer.depth", "Deferred.depth") &&
+                    graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") &&
+                    graph.addEdge("VBuffer.visibility", "Deferred.visibility") &&
+                    graph.addEdge("VBuffer.domain", "Deferred.domain") &&
+                    graph.markOutput("VBuffer.color") &&
+                    graph.markOutput("Deferred.color"),
+                    "Could not construct same-graph refresh render graph");
+
+                auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+                require(streamer != nullptr, "StreamerSubsystem missing on preview host");
+
+                const auto renderPhase = [&](const char* phaseName, const scene::Scene& scene,
+                    const std::filesystem::path& expectedAssetPath, bool expectSameGeneration,
+                    uint64_t expectedGraphGen, std::vector<uint32_t>& outDeferredPixels,
+                    std::vector<uint32_t>& outVBufferPixels) {
+                    require(view.setCamera(frameCamera(scene.bounds())), "Could not frame camera for scene");
+                    view.cameraCut();
+                    preview.bindRuntimeScene(&scene);
+                    if (expectSameGeneration) {
+                        require(!graph.dirty(), std::string(phaseName) + ": graph became dirty before same-graph refresh");
+                    }
+                    const auto start = Clock::now();
+                    const auto deferredResult = preview.render(graph, kWidth, kHeight, "Deferred.color", true);
+                    const double firstFrameMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                    require(bool(deferredResult), std::string(phaseName) + " Deferred render failed: " + preview.lastLog());
+                    outDeferredPixels = preview.pixels();
+
+                    const auto stats = preview.executionStats();
+                    if (expectSameGeneration) {
+                        require(stats.graphGeneration == expectedGraphGen,
+                            std::string(phaseName) + ": same-graph scene refresh rebuilt the graph (gen " +
+                            std::to_string(stats.graphGeneration) + " != " + std::to_string(expectedGraphGen) + ")");
+                    }
+                    require(streamer->streamCount() == 1,
+                        std::string(phaseName) + ": expected exactly one live stream owner, got " +
+                        std::to_string(streamer->streamCount()));
+                    require(streamer->sceneReadiness().ready,
+                        std::string(phaseName) + ": stream was not ready after initial load");
+                    require(stats.streaming.size() == 1,
+                        std::string(phaseName) + ": expected exactly one streaming telemetry record");
+                    const auto& streamStats = stats.streaming.front();
+                    require(std::filesystem::equivalent(expectedAssetPath, streamStats.assetPath),
+                        std::string(phaseName) + ": runtime stream did not use expected offline asset (" +
+                        streamStats.assetPath + ")");
+                    require(streamStats.deviceImmutableMetadata && streamStats.immutableMetadataReady,
+                        std::string(phaseName) + ": device immutable metadata was not ready");
+                    const auto timings = streamer->loadStageTimings();
+                    require(timings.hasFirstReady && timings.loadingSeconds() > 0.0 && timings.batchesSubmitted > 0,
+                        std::string(phaseName) + ": missing initial load stage timings");
+
+                    const auto vbufferResult = preview.render(graph, kWidth, kHeight, "VBuffer.color", true);
+                    require(bool(vbufferResult), std::string(phaseName) + " VBuffer render failed: " + preview.lastLog());
+                    outVBufferPixels = preview.pixels();
+                    const auto vbufferStats = preview.executionStats();
+                    if (expectSameGeneration) {
+                        require(vbufferStats.graphGeneration == expectedGraphGen,
+                            std::string(phaseName) + ": reading VBuffer.color unexpectedly rebuilt graph");
+                    }
+                    require(vbufferStats.streaming.size() == 1 &&
+                        vbufferStats.streaming.front().frameIndex == streamStats.frameIndex + 1,
+                        std::string(phaseName) + ": second frame did not reuse the live stream session");
+
+                    const size_t deferredNonBlack = countNonBlack(outDeferredPixels);
+                    const size_t vbufferNonBlack = countNonBlack(outVBufferPixels);
+                    require(deferredNonBlack > 500 && vbufferNonBlack > 500,
+                        std::string(phaseName) + ": rendered output had negligible coverage (deferred=" +
+                        std::to_string(deferredNonBlack) + ", vbuffer=" + std::to_string(vbufferNonBlack) + ")");
+
+                    report[phaseName] = {
+                        {"graphGeneration", stats.graphGeneration},
+                        {"streamFrameIndex", streamStats.frameIndex},
+                        {"originalTopologyHash", streamStats.originalTopologyHash},
+                        {"assetPath", streamStats.assetPath},
+                        {"totalPages", streamStats.totalPages},
+                        {"residentPages", streamStats.residentPages},
+                        {"clasEnabled", streamStats.clasEnabled},
+                        {"streamCount", streamer->streamCount()},
+                        {"firstFrameMilliseconds", firstFrameMs},
+                        {"loadingSeconds", timings.loadingSeconds()},
+                        {"batchesSubmitted", timings.batchesSubmitted},
+                        {"maxMainThreadStallMilliseconds", timings.maxMainThreadStallMilliseconds},
+                        {"deferredNonBlackPixels", deferredNonBlack},
+                        {"vbufferNonBlackPixels", vbufferNonBlack},
+                    };
+                    return std::pair{stats.graphGeneration, streamStats.originalTopologyHash};
+                };
+
+                std::vector<uint32_t> deferredA1, vbufferA1;
+                std::vector<uint32_t> deferredB, vbufferB;
+                std::vector<uint32_t> deferredA2, vbufferA2;
+
+                // Cycle 1: Initial compile + Scene A (Bunny).
+                const auto [graphGen, topoHashA1] = renderPhase(
+                    "sceneA_initial", sceneA, assetPathA, false, 0, deferredA1, vbufferA1);
+
+                // Cycle 2: Same-graph automatic scene refresh replacing live stream A with Scene B (MeetMat).
+                const auto [graphGenB, topoHashB] = renderPhase(
+                    "sceneB_same_graph_refresh", sceneB, assetPathB, true, graphGen, deferredB, vbufferB);
+                require(graphGenB == graphGen && topoHashB != topoHashA1,
+                    "Same-graph refresh to Scene B did not replace the live stream topology on the same graph");
+                const size_t deferredDiffAB = countChanged(deferredA1, deferredB);
+                const size_t vbufferDiffAB = countChanged(vbufferA1, vbufferB);
+                require(deferredDiffAB > 500 && vbufferDiffAB > 500,
+                    "Same-graph refresh to Scene B did not update deferred materials or streamed geometry");
+
+                // Cycle 3: Same-graph automatic scene refresh back to Scene A (Bunny).
+                const auto [graphGenA2, topoHashA2] = renderPhase(
+                    "sceneA_same_graph_restore", sceneA, assetPathA, true, graphGen, deferredA2, vbufferA2);
+                require(graphGenA2 == graphGen && topoHashA2 == topoHashA1 && topoHashA2 != topoHashB,
+                    "Same-graph refresh back to Scene A did not restore Scene A's stream topology");
+                const size_t deferredDiffBA = countChanged(deferredB, deferredA2);
+                const size_t vbufferDiffBA = countChanged(vbufferB, vbufferA2);
+                require(deferredDiffBA > 500 && vbufferDiffBA > 500,
+                    "Same-graph refresh back to Scene A did not restore Scene A's geometry and materials");
+
+                report["pixelDiffs"] = {
+                    {"deferredAB", deferredDiffAB},
+                    {"vbufferAB", vbufferDiffAB},
+                    {"deferredBA", deferredDiffBA},
+                    {"vbufferBA", vbufferDiffBA},
+                };
+            }
+            std::ofstream(directory / "SameGraphRefresh.json") << report.dump(2) << '\n';
+            require(validationMessages.load() == 0,
+                "Same-graph stream replacement produced Vulkan validation errors");
+            return RHITestResult::pass("Same-graph scene refresh replaced live streams cleanly across Scene A -> B -> A with single stream owner and zero VUIDs");
+        } catch (const std::exception& error) {
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamerSameGraphRefreshReplacesLiveStreamTest);
 
 } // namespace
 } // namespace metallic::tests

@@ -229,7 +229,8 @@ void StreamerSubsystem::prepareBeforePacing(CPUProfileRecorder* profiler)
 {
     for (const auto& stream : streams_) {
         // A released view must not advance residency or launch more I/O.
-        if (stream.use_count() > 1) { stream->prepareMaintenance(profiler); }
+        const long internalRefs = (inFlightInitialLoadPin_ && stream.get() == inFlightInitialLoadPin_.get()) ? 2 : 1;
+        if (stream.use_count() > internalRefs) { stream->prepareMaintenance(profiler); }
     }
 }
 
@@ -259,7 +260,17 @@ void StreamerSubsystem::appendDebugBindings(const RenderSubsystemFrameContext&, 
 void StreamerSubsystem::shutdown()
 {
     // The host waits for submitted work and retires graph passes before this.
+    (void)initialLoader_.reset();
+    inFlightInitialLoadPin_.reset();
+    activeInitialLoadRuntime_.reset();
+    activeInitialLoadMetadataOnly_ = false;
     initialLoads_.clear();
+    loadRequestActive_ = false;
+    completedRequestBatchesSubmitted_ = 0;
+    completedRequestBatchesCompleted_ = 0;
+    completedRequestUploadedBytes_ = 0;
+    loadStageTimings_ = {};
+    lastInitialLoadProgress_ = {};
     streams_.clear();
     debugStreamIds_.clear();
     debugFrameStreams_.clear();
@@ -331,10 +342,11 @@ Result<> StreamerSubsystem::prepareScene(const SceneStreamingRequirements& requi
     const uint64_t identity = scene->resourceIdentity();
     const uint64_t structural = scene->sceneGraph().structuralRevision();
     // A session rebuild uses a unique cache for runtime instance edits and
-    // composed scenes. Never overwrite an asset still mapped by in-flight work.
+    // composed scenes. Distinct on-disk scenes reuse their validated offline
+    // stream assets; incompatible existing caches still redirect below.
     const bool runtimeCook = scene->isComposed() ||
-        (prepared->state && (prepared->state->sceneIdentity != identity ||
-         prepared->state->structuralRevision != structural));
+        (prepared->state && prepared->state->sceneIdentity == identity &&
+         prepared->state->structuralRevision != structural);
     if (!desc.regions.empty() && (runtimeCook || sourcePath.empty())) {
         log = "Geometry stream regions require an offline cook for this scene topology";
         return makeError(Error::InvalidArgument);
@@ -424,6 +436,7 @@ Result<> StreamerSubsystem::prepareScene(const SceneStreamingRequirements& requi
         auto result = acquireStream(desc, debugReadback, log).transform([&](auto value) { stream = std::move(value); });
         if (!result) { return result; }
         prepared->geometry = std::move(stream);
+        collectReleasedStreams();
         prepared->state = std::make_shared<SceneStreamingState>(
             SceneStreamingState{desc, identity, structural, debugReadback, regionSelection, desc.initialRegions});
         prepared->streamSourcePath = desc.sourcePath;
@@ -721,79 +734,295 @@ Result<std::shared_ptr<MeshletStreamRuntime>> StreamerSubsystem::acquireStream(
     if (desc.initialLoad || desc.deviceImmutableMetadata) {
         // Immutable Device tables are mandatory before any consumer, even when
         // root pages keep their existing lazy-loading policy.
+        const bool startingNewRequest = !hasPendingInitialLoads();
         initialLoads_.push_back({.runtime = session, .metadataOnly = !desc.initialLoad});
+        if (startingNewRequest) {
+            loadRequestActive_ = true;
+            loadRequestStartedAt_ = std::chrono::steady_clock::now();
+            loadFirstReadyAt_ = {};
+            loadConvergedAt_ = {};
+            completedRequestBatchesSubmitted_ = 0;
+            completedRequestBatchesCompleted_ = 0;
+            completedRequestUploadedBytes_ = 0;
+            loadStageTimings_ = {.active = true};
+            lastInitialLoadProgress_ = {};
+        }
     }
     streams_.push_back(session);
     outSession = std::move(session);
     return outSession;
 }
 
-Result<> StreamerSubsystem::completeInitialLoads(std::string& log)
+void StreamerSubsystem::pruneExpiredInitialLoads()
 {
-    for (auto& pending : initialLoads_) {
-        const auto session = pending.runtime.lock();
-        if (!session) { continue; }
-        if (pending.failure) { log = pending.failureLog; return makeError(*pending.failure); }
-        const auto fail = [&](Result<> result) {
-            // A failed decode/build can consume a root request. Require a fresh
-            // session instead of retrying the same partial state every frame.
-            pending.failure = result.error();
-            pending.failureLog = log;
-            return result;
-        };
-        // No graph command has used this new session. Keep initialization
-        // submissions independent of render frames, and drain before recording.
-        MeshletStreamInitialLoader loader;
-        auto result = loader.initialize(*device_, log);
-        if (!result) { return fail(result); }
-        const auto start = std::chrono::steady_clock::now();
-        auto progressAt = start;
-        bool complete = false;
-        while (!complete) {
-            const auto beforeBytes = loader.stats().uploadBytes;
-            const auto beforePages = session->sceneReadiness().completedPages;
-            result = loader.pump(*session, 16.0, complete, log, pending.metadataOnly);
-            if (!result) { return fail(result); }
-            const auto now = std::chrono::steady_clock::now();
-            const auto readiness = session->sceneReadiness();
-            if (!complete && now - progressAt >= std::chrono::seconds(5)) {
-                if (pending.metadataOnly) {
-                    spdlog::info("[StreamMetadataLoad] batches={} uploadedMiB={:.1f}",
-                        loader.stats().batches, double(session->immutableMetadataUploadedBytes()) / (1024.0 * 1024.0));
-                } else {
-                    spdlog::info("[StreamInitialLoad] resources={}/{} batches={} uploadedMiB={:.1f}",
-                        readiness.completedPages, readiness.requiredPages, loader.stats().batches,
-                        double(loader.stats().uploadBytes) / (1024.0 * 1024.0));
-                }
-                progressAt = now;
-            }
-            if (!complete && now - start >= std::chrono::minutes(5)) {
-                log = pending.metadataOnly ? "Immutable geometry metadata did not become ready within 5 minutes" :
-                    "Initial geometry loading did not become ready within 5 minutes";
-                return fail(makeError(Error::Failure));
-            }
-            if (!complete && beforeBytes == loader.stats().uploadBytes && beforePages == readiness.completedPages) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
+    std::erase_if(initialLoads_, [](const InitialLoad& entry) { return entry.runtime.expired(); });
+}
+
+Result<> StreamerSubsystem::switchInitialLoaderTarget(
+    const std::shared_ptr<MeshletStreamRuntime>& session, bool metadataOnly, std::string& log)
+{
+    const auto active = activeInitialLoadRuntime_.lock();
+    if (active && active.get() == session.get() && activeInitialLoadMetadataOnly_ == metadataOnly &&
+        initialLoader_.initialized()) {
+        return {};
+    }
+    if (initialLoader_.initialized()) {
+        std::string drainLog;
+        if (auto drained = initialLoader_.cancelAndDrain(drainLog, initialLoadGpuWaitTimeoutNanoseconds_); !drained) {
+            log = drainLog;
+            return drained;
         }
-        const auto stats = loader.stats();
-        result = loader.reset();
-        if (!result) { log = "Initial geometry loader handoff failed"; return fail(result); }
-        if (pending.metadataOnly) {
-            spdlog::info("[StreamMetadataLoad] ready batches={} uploadedMiB={:.1f} elapsedMs={:.3f} gpuWaitMs={:.3f}",
+        if (auto resetResult = initialLoader_.reset(); !resetResult) {
+            log = "Initial geometry loader reset failed before switching stream target";
+            return resetResult;
+        }
+    }
+    inFlightInitialLoadPin_.reset();
+    activeInitialLoadRuntime_.reset();
+    activeInitialLoadMetadataOnly_ = metadataOnly;
+    if (auto initResult = initialLoader_.initialize(*device_, log); !initResult) {
+        return initResult;
+    }
+    initialLoader_.setGpuWaitTimeoutNanoseconds(initialLoadGpuWaitTimeoutNanoseconds_);
+    activeInitialLoadRuntime_ = session;
+    return {};
+}
+
+Result<bool> StreamerSubsystem::pumpInitialLoads(
+    double budgetMilliseconds,
+    std::string& log,
+    const MeshletStreamInitialLoadBatchLimits& limits,
+    bool waitForGpuWithinBudget)
+{
+    log.clear();
+    if (!device_ || !limits.valid() || !std::isfinite(budgetMilliseconds) || budgetMilliseconds < 0.0) {
+        log = "StreamerSubsystem::pumpInitialLoads requires an initialized device, valid limits, and a finite budget";
+        return makeError(Error::InvalidArgument);
+    }
+    collectReleasedStreams();
+    pruneExpiredInitialLoads();
+    if (initialLoads_.empty()) {
+        if (initialLoader_.initialized()) {
+            std::string drainLog;
+            (void)initialLoader_.cancelAndDrain(drainLog, initialLoadGpuWaitTimeoutNanoseconds_);
+            (void)initialLoader_.reset();
+            inFlightInitialLoadPin_.reset();
+            activeInitialLoadRuntime_.reset();
+        }
+        if (loadRequestActive_ && !loadStageTimings_.hasFirstReady) {
+            loadFirstReadyAt_ = std::chrono::steady_clock::now();
+            loadStageTimings_.hasFirstReady = true;
+            loadStageTimings_.requestToFirstReadyMilliseconds =
+                std::chrono::duration<double, std::milli>(loadFirstReadyAt_ - loadRequestStartedAt_).count();
+        }
+        return true;
+    }
+
+    auto& pending = initialLoads_.front();
+    const auto session = pending.runtime.lock();
+    if (!session) {
+        initialLoads_.erase(initialLoads_.begin());
+        return initialLoads_.empty();
+    }
+    if (pending.failure) {
+        log = pending.failureLog;
+        return makeError(*pending.failure);
+    }
+    const auto fail = [&](Result<> result) -> Result<bool> {
+        pending.failure = result.error();
+        pending.failureLog = log;
+        lastInitialLoadProgress_ = initialLoader_.progress(session.get(), pending.metadataOnly);
+        lastInitialLoadProgress_.state = InitialLoadState::Failed;
+        lastInitialLoadProgress_.errorMessage = log;
+        return makeError(result.error());
+    };
+
+    if (auto targetResult = switchInitialLoaderTarget(session, pending.metadataOnly, log); !targetResult) {
+        return fail(targetResult);
+    }
+
+    bool complete = false;
+    auto stepResult = initialLoader_.step(*session, budgetMilliseconds, complete, log,
+        pending.metadataOnly, limits, waitForGpuWithinBudget);
+    if (initialLoader_.gpuBatchInFlight()) {
+        inFlightInitialLoadPin_ = session;
+    } else {
+        inFlightInitialLoadPin_.reset();
+    }
+    lastInitialLoadProgress_ = initialLoader_.progress(session.get(), pending.metadataOnly);
+    loadStageTimings_.maxMainThreadStallMilliseconds = std::max(
+        loadStageTimings_.maxMainThreadStallMilliseconds,
+        lastInitialLoadProgress_.maxMainThreadStallMilliseconds);
+    loadStageTimings_.batchesSubmitted = completedRequestBatchesSubmitted_ + lastInitialLoadProgress_.batchesSubmitted;
+    loadStageTimings_.batchesCompleted = completedRequestBatchesCompleted_ + lastInitialLoadProgress_.batchesCompleted;
+    loadStageTimings_.uploadedBytes = completedRequestUploadedBytes_ + lastInitialLoadProgress_.uploadedBytes;
+    if (!stepResult) { return fail(stepResult); }
+
+    if (complete) {
+        const auto stats = initialLoader_.stats();
+        const bool metadataOnly = pending.metadataOnly;
+        auto resetResult = initialLoader_.reset();
+        inFlightInitialLoadPin_.reset();
+        activeInitialLoadRuntime_.reset();
+        if (!resetResult) {
+            log = "Initial geometry loader handoff failed";
+            return fail(resetResult);
+        }
+        completedRequestBatchesSubmitted_ += stats.batches;
+        completedRequestBatchesCompleted_ += stats.batchesCompleted;
+        completedRequestUploadedBytes_ += stats.uploadBytes;
+        if (metadataOnly) {
+            spdlog::info("[StreamMetadataLoad] ready batches={} uploadedMiB={:.1f} maxStallMs={:.3f} gpuWaitMs={:.3f}",
                 stats.batches, double(session->immutableMetadataUploadedBytes()) / (1024.0 * 1024.0),
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-                stats.gpuWaitMilliseconds);
+                stats.maxStepMilliseconds, stats.gpuWaitMilliseconds);
         } else {
-            spdlog::info("[StreamInitialLoad] ready resources={} batches={} uploadedMiB={:.1f} elapsedMs={:.3f} gpuWaitMs={:.3f}",
+            spdlog::info("[StreamInitialLoad] ready resources={} batches={} uploadedMiB={:.1f} maxStallMs={:.3f} gpuWaitMs={:.3f}",
                 session->sceneReadiness().requiredPages, stats.batches,
                 double(stats.uploadBytes) / (1024.0 * 1024.0),
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-                stats.gpuWaitMilliseconds);
+                stats.maxStepMilliseconds, stats.gpuWaitMilliseconds);
         }
-        pending.runtime.reset();
+        initialLoads_.erase(initialLoads_.begin());
+        if (initialLoads_.empty()) {
+            lastInitialLoadProgress_.state = InitialLoadState::Ready;
+            lastInitialLoadProgress_.fraction = 1.0;
+            lastInitialLoadProgress_.gpuBatchInFlight = false;
+            if (loadRequestActive_ && !loadStageTimings_.hasFirstReady) {
+                loadFirstReadyAt_ = std::chrono::steady_clock::now();
+                loadStageTimings_.hasFirstReady = true;
+                loadStageTimings_.requestToFirstReadyMilliseconds =
+                    std::chrono::duration<double, std::milli>(loadFirstReadyAt_ - loadRequestStartedAt_).count();
+            }
+            return true;
+        }
     }
+    return false;
+}
+
+Result<> StreamerSubsystem::cancelInitialLoads(std::string& log)
+{
+    log.clear();
+    Result<> drainResult{};
+    if (initialLoader_.initialized()) {
+        drainResult = initialLoader_.cancelAndDrain(log, initialLoadGpuWaitTimeoutNanoseconds_);
+        const auto active = activeInitialLoadRuntime_.lock();
+        lastInitialLoadProgress_ = initialLoader_.progress(active.get(), activeInitialLoadMetadataOnly_);
+        auto resetResult = initialLoader_.reset();
+        if (drainResult && !resetResult) {
+            drainResult = resetResult;
+            log = "Initial geometry loader reset failed after cancellation";
+        }
+    } else {
+        lastInitialLoadProgress_.state = InitialLoadState::Cancelled;
+        lastInitialLoadProgress_.cancelRequested = true;
+        lastInitialLoadProgress_.gpuBatchInFlight = false;
+    }
+    inFlightInitialLoadPin_.reset();
+    activeInitialLoadRuntime_.reset();
+    activeInitialLoadMetadataOnly_ = false;
     initialLoads_.clear();
+    loadRequestActive_ = false;
+    completedRequestBatchesSubmitted_ = 0;
+    completedRequestBatchesCompleted_ = 0;
+    completedRequestUploadedBytes_ = 0;
+    loadStageTimings_.active = false;
+    collectReleasedStreams();
+    return drainResult;
+}
+
+bool StreamerSubsystem::hasPendingInitialLoads() const
+{
+    return std::any_of(initialLoads_.begin(), initialLoads_.end(),
+        [](const InitialLoad& entry) { return !entry.runtime.expired(); });
+}
+
+MeshletStreamInitialLoadProgress StreamerSubsystem::initialLoadProgress() const
+{
+    if (initialLoader_.initialized()) {
+        const auto active = activeInitialLoadRuntime_.lock();
+        if (active) {
+            return initialLoader_.progress(active.get(), activeInitialLoadMetadataOnly_);
+        }
+    }
+    for (const auto& entry : initialLoads_) {
+        if (const auto session = entry.runtime.lock()) {
+            MeshletStreamInitialLoadProgress progress = lastInitialLoadProgress_;
+            progress.metadataOnly = entry.metadataOnly;
+            progress.metadataReady = session->immutableMetadataReady();
+            progress.metadataUploadedBytes = session->immutableMetadataUploadedBytes();
+            progress.metadataTotalBytes = session->immutableMetadataTotalBytes();
+            const auto readiness = session->sceneReadiness();
+            progress.completedResources = readiness.completedPages;
+            progress.requiredResources = readiness.requiredPages;
+            if (entry.failure) {
+                progress.state = InitialLoadState::Failed;
+                progress.errorMessage = entry.failureLog;
+            } else if (progress.state == InitialLoadState::Idle) {
+                progress.state = progress.metadataReady ? InitialLoadState::LoadingRoots : InitialLoadState::LoadingMetadata;
+            }
+            return progress;
+        }
+    }
+    return lastInitialLoadProgress_;
+}
+
+void StreamerSubsystem::observeStreamConvergence(bool converged)
+{
+    if (!converged || !loadStageTimings_.hasFirstReady || loadStageTimings_.hasConverged) {
+        return;
+    }
+    loadConvergedAt_ = std::chrono::steady_clock::now();
+    loadStageTimings_.hasConverged = true;
+    loadStageTimings_.firstReadyToConvergedMilliseconds =
+        std::chrono::duration<double, std::milli>(loadConvergedAt_ - loadFirstReadyAt_).count();
+    loadStageTimings_.requestToConvergedMilliseconds =
+        std::chrono::duration<double, std::milli>(loadConvergedAt_ - loadRequestStartedAt_).count();
+}
+
+void StreamerSubsystem::setInitialLoadGpuWaitTimeoutNanoseconds(uint64_t timeoutNanoseconds)
+{
+    initialLoadGpuWaitTimeoutNanoseconds_ = timeoutNanoseconds;
+    initialLoader_.setGpuWaitTimeoutNanoseconds(timeoutNanoseconds);
+}
+
+Result<> StreamerSubsystem::completeInitialLoads(std::string& log)
+{
+    pruneExpiredInitialLoads();
+    if (initialLoads_.empty()) { return {}; }
+    const auto start = std::chrono::steady_clock::now();
+    auto progressAt = start;
+    const MeshletStreamInitialLoadBatchLimits fullLimits{};
+    while (!initialLoads_.empty()) {
+        const auto beforeProgress = initialLoadProgress();
+        auto pumped = pumpInitialLoads(16.0, log, fullLimits, true);
+        if (!pumped) { return makeError(pumped.error()); }
+        if (*pumped) { break; }
+        const auto now = std::chrono::steady_clock::now();
+        const auto afterProgress = initialLoadProgress();
+        if (now - progressAt >= std::chrono::seconds(5)) {
+            if (afterProgress.metadataOnly) {
+                spdlog::info("[StreamMetadataLoad] batches={} uploadedMiB={:.1f}",
+                    afterProgress.batchesSubmitted,
+                    double(afterProgress.metadataUploadedBytes) / (1024.0 * 1024.0));
+            } else {
+                spdlog::info("[StreamInitialLoad] resources={}/{} batches={} uploadedMiB={:.1f}",
+                    afterProgress.completedResources, afterProgress.requiredResources,
+                    afterProgress.batchesSubmitted,
+                    double(afterProgress.uploadedBytes) / (1024.0 * 1024.0));
+            }
+            progressAt = now;
+        }
+        if (now - start >= std::chrono::minutes(5)) {
+            log = afterProgress.metadataOnly
+                ? "Immutable geometry metadata did not become ready within 5 minutes"
+                : "Initial geometry loading did not become ready within 5 minutes";
+            return makeError(Error::Failure);
+        }
+        if (beforeProgress.uploadedBytes == afterProgress.uploadedBytes &&
+            beforeProgress.completedResources == afterProgress.completedResources &&
+            beforeProgress.batchesCompleted == afterProgress.batchesCompleted) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     return {};
 }
 
@@ -801,7 +1030,8 @@ StreamSceneReadiness StreamerSubsystem::sceneReadiness() const
 {
     StreamSceneReadiness result;
     for (const auto& stream : streams_) {
-        if (stream.use_count() == 1) { continue; }
+        const long internalRefs = (inFlightInitialLoadPin_ && stream.get() == inFlightInitialLoadPin_.get()) ? 2 : 1;
+        if (stream.use_count() <= internalRefs) { continue; }
         const auto state = stream->sceneReadiness();
         result.requiredPages += state.requiredPages;
         result.completedPages += state.completedPages;
@@ -812,7 +1042,26 @@ StreamSceneReadiness StreamerSubsystem::sceneReadiness() const
 
 void StreamerSubsystem::collectReleasedStreams()
 {
+    if (inFlightInitialLoadPin_) {
+        const bool inStreams = std::any_of(streams_.begin(), streams_.end(),
+            [&](const auto& session) { return session.get() == inFlightInitialLoadPin_.get(); });
+        const long internalRefs = inStreams ? 2 : 1;
+        if (inFlightInitialLoadPin_.use_count() <= internalRefs) {
+            std::string drainLog;
+            (void)initialLoader_.cancelAndDrain(drainLog, initialLoadGpuWaitTimeoutNanoseconds_);
+            (void)initialLoader_.reset();
+            const MeshletStreamRuntime* abandoned = inFlightInitialLoadPin_.get();
+            std::erase_if(initialLoads_, [&](const InitialLoad& entry) {
+                const auto locked = entry.runtime.lock();
+                return !locked || locked.get() == abandoned;
+            });
+            inFlightInitialLoadPin_.reset();
+            activeInitialLoadRuntime_.reset();
+            activeInitialLoadMetadataOnly_ = false;
+        }
+    }
     std::erase_if(streams_, [](const auto& session) { return session.use_count() == 1; });
+    pruneExpiredInitialLoads();
 }
 
 Result<> StreamerSubsystem::flush(CommandBuffer& commands, const StreamUploadPhaseCallback& phase)
