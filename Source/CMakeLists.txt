@@ -248,7 +248,6 @@ target_link_libraries(MetallicRuntimeRender PUBLIC
     metallic::sdl3
     metallic::aftermath
     metallic::nsight_events
-    metallic::streamline
     metallic::dlss_nr
     nlohmann_json
     MetallicShaderCompilerShared
@@ -262,6 +261,14 @@ target_link_libraries(MetallicRuntimeRender PRIVATE
     libzstd_static
     metallic::nsight_graphics_capture
     metallic::nvperf
+)
+
+# Link Streamline after imgui (which pulls metallic::volk) so CMake never
+# orders sl.interposer.lib ahead of volk.lib on Windows; otherwise Streamline's
+# Vulkan export thunks in .text shadow volk's writable function pointers and
+# volkInitialize faults with 0xc0000005.
+target_link_libraries(MetallicRuntimeRender PUBLIC
+    metallic::streamline
 )
 
 if(METALLIC_ENABLE_TRACY AND TRACY_ENABLE)

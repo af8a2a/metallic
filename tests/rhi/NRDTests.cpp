@@ -16,6 +16,7 @@
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Task/TaskSystem.h"
 #include <fstream>
 #include <limits>
 #include <span>
@@ -666,10 +667,17 @@ protected:
     bool requiresRayQueries() const override { return true; }
 };
 
+struct TaskSystemLifetime {
+    ~TaskSystemLifetime() { task::shutdownTaskSystem(); }
+};
+
 TEST(NRDWorkingColor, RTXDIRelaxSceneChromaticity)
 {
     ASSERT_TRUE(SDL_Init(SDL_INIT_VIDEO)) << SDL_GetError();
     struct VideoLifetime { ~VideoLifetime() { SDL_Quit(); } } video;
+    const auto taskInit = task::initializeTaskSystem();
+    ASSERT_TRUE(taskInit.has_value()) << taskInit.error().message;
+    TaskSystemLifetime taskScope;
     render::RenderSampleLoadResult sample;
     std::string log;
     ASSERT_TRUE(render::loadBuiltInRenderSample("rtxdi-sample", sample, log)) << log;
@@ -746,6 +754,9 @@ TEST(NRDWorkingColor, PhysicalAtmosphereHDRAndAerial)
 {
     ASSERT_TRUE(SDL_Init(SDL_INIT_VIDEO)) << SDL_GetError();
     struct VideoLifetime { ~VideoLifetime() { SDL_Quit(); } } video;
+    const auto taskInit = task::initializeTaskSystem();
+    ASSERT_TRUE(taskInit.has_value()) << taskInit.error().message;
+    TaskSystemLifetime taskScope;
     render::RenderSampleLoadResult sample;
     render::RenderSampleLoadResult physicalSample;
     std::string log;
