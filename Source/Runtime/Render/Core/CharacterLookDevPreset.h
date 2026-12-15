@@ -254,6 +254,13 @@ struct CharacterLookDevRigState {
     float motionControlRootClampM = 0.14f;
     bool motionControlStageBoundsClamp = true;
     bool motionControlDebugTrajectory = true;
+    // M6.2 Classic Motion Matching
+    CharacterMotionStyle motionMatchingStyle = CharacterMotionStyle::AutoAll;
+    float motionMatchingTrajectoryWeight = 1.35f;
+    float motionMatchingPoseWeight = 1.00f;
+    float motionMatchingContinuationBias = 0.22f;
+    float motionMatchingSearchIntervalSec = 0.08f;
+    bool motionMatchingAllowDodge = false;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -1262,6 +1269,12 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.motionControlRootClampM = controls.motionControlRootClampM;
     state.motionControlStageBoundsClamp = controls.motionControlStageBoundsClamp;
     state.motionControlDebugTrajectory = controls.motionControlDebugTrajectory;
+    state.motionMatchingStyle = controls.motionMatchingStyle;
+    state.motionMatchingTrajectoryWeight = controls.motionMatchingTrajectoryWeight;
+    state.motionMatchingPoseWeight = controls.motionMatchingPoseWeight;
+    state.motionMatchingContinuationBias = controls.motionMatchingContinuationBias;
+    state.motionMatchingSearchIntervalSec = controls.motionMatchingSearchIntervalSec;
+    state.motionMatchingAllowDodge = controls.motionMatchingAllowDodge;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1447,6 +1460,12 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.motionControlRootClampM = detail::finiteOrClamp(state.motionControlRootClampM, 0.14f, 0.04f, 0.40f);
     inOutControls.motionControlStageBoundsClamp = state.motionControlStageBoundsClamp;
     inOutControls.motionControlDebugTrajectory = state.motionControlDebugTrajectory;
+    inOutControls.motionMatchingStyle = state.motionMatchingStyle;
+    inOutControls.motionMatchingTrajectoryWeight = detail::finiteOrClamp(state.motionMatchingTrajectoryWeight, 1.35f, 0.2f, 3.5f);
+    inOutControls.motionMatchingPoseWeight = detail::finiteOrClamp(state.motionMatchingPoseWeight, 1.00f, 0.2f, 3.5f);
+    inOutControls.motionMatchingContinuationBias = detail::finiteOrClamp(state.motionMatchingContinuationBias, 0.22f, 0.0f, 0.85f);
+    inOutControls.motionMatchingSearchIntervalSec = detail::finiteOrClamp(state.motionMatchingSearchIntervalSec, 0.08f, 0.016f, 0.25f);
+    inOutControls.motionMatchingAllowDodge = state.motionMatchingAllowDodge;
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1763,6 +1782,12 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"motionControlRootClampM", detail::finiteOrClamp(rig.motionControlRootClampM, 0.14f, 0.04f, 0.40f)},
             {"motionControlStageBoundsClamp", rig.motionControlStageBoundsClamp},
             {"motionControlDebugTrajectory", rig.motionControlDebugTrajectory},
+            {"motionMatchingStyle", characterMotionStyleName(rig.motionMatchingStyle)},
+            {"motionMatchingTrajectoryWeight", detail::finiteOrClamp(rig.motionMatchingTrajectoryWeight, 1.35f, 0.2f, 3.5f)},
+            {"motionMatchingPoseWeight", detail::finiteOrClamp(rig.motionMatchingPoseWeight, 1.00f, 0.2f, 3.5f)},
+            {"motionMatchingContinuationBias", detail::finiteOrClamp(rig.motionMatchingContinuationBias, 0.22f, 0.0f, 0.85f)},
+            {"motionMatchingSearchIntervalSec", detail::finiteOrClamp(rig.motionMatchingSearchIntervalSec, 0.08f, 0.016f, 0.25f)},
+            {"motionMatchingAllowDodge", rig.motionMatchingAllowDodge},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -2081,6 +2106,11 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloat(r, "motionControlRootClampM", 0.04f, 0.40f, dst.motionControlRootClampM, "rig", outError) ||
             !detail::readOptionalBool(r, "motionControlStageBoundsClamp", dst.motionControlStageBoundsClamp, "rig", outError) ||
             !detail::readOptionalBool(r, "motionControlDebugTrajectory", dst.motionControlDebugTrajectory, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionMatchingTrajectoryWeight", 0.2f, 3.5f, dst.motionMatchingTrajectoryWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionMatchingPoseWeight", 0.2f, 3.5f, dst.motionMatchingPoseWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionMatchingContinuationBias", 0.0f, 0.85f, dst.motionMatchingContinuationBias, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionMatchingSearchIntervalSec", 0.016f, 0.25f, dst.motionMatchingSearchIntervalSec, "rig", outError) ||
+            !detail::readOptionalBool(r, "motionMatchingAllowDodge", dst.motionMatchingAllowDodge, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
@@ -2102,6 +2132,7 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         std::string propInteractModeToken;
         std::string motionControlModeToken;
         std::string motionBackendKindToken;
+        std::string motionMatchingStyleToken;
         float propSrcPedF = static_cast<float>(dst.propInteractSourcePedestal);
         float propDstPedF = static_cast<float>(dst.propInteractDestPedestal);
         if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
@@ -2115,6 +2146,7 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalString(r, "propInteractMode", propInteractModeToken, "rig", outError) ||
             !detail::readOptionalString(r, "motionControlMode", motionControlModeToken, "rig", outError) ||
             !detail::readOptionalString(r, "motionBackendKind", motionBackendKindToken, "rig", outError) ||
+            !detail::readOptionalString(r, "motionMatchingStyle", motionMatchingStyleToken, "rig", outError) ||
             !detail::readOptionalFloat(r, "propInteractSourcePedestal", 0.0f, 2.0f, propSrcPedF, "rig", outError) ||
             !detail::readOptionalFloat(r, "propInteractDestPedestal", 0.0f, 2.0f, propDstPedF, "rig", outError)) {
             return makeError(Error::InvalidArgument);
@@ -2136,6 +2168,14 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
                 return makeError(Error::InvalidArgument);
             }
             dst.motionBackendKind = parsedBk;
+        }
+        if (!motionMatchingStyleToken.empty()) {
+            if (const auto parsedStyle = parseCharacterMotionStyle(motionMatchingStyleToken)) {
+                dst.motionMatchingStyle = *parsedStyle;
+            } else {
+                outError = "Invalid rig.motionMatchingStyle value '" + motionMatchingStyleToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
         }
         if (!propInteractModeToken.empty()) {
             CharacterPropInteractMode parsedPi = CharacterPropInteractMode::Off;

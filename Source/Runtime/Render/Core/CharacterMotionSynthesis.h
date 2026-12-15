@@ -160,7 +160,7 @@ inline bool parseCharacterMotionBackendKind(std::string_view text, CharacterMoti
         outKind = CharacterMotionBackendKind::StateMachineAdapter;
         return true;
     }
-    if (k == "classicmm" || k == "classic" || k == "bvh" || k == "1") {
+    if (k == "classicmm" || k == "classic" || k == "mm" || k == "motionmatching" || k == "bvh" || k == "1") {
         outKind = CharacterMotionBackendKind::ClassicMotionMatching;
         return true;
     }

@@ -2044,10 +2044,65 @@ void EditorApplication::drawCharacterRigPanel()
                         st.propInteractDeliveryCount, st.propInteractTransferCount);
                 }
 
-                // 4.10 M6.1 Implementation-Agnostic Motion Synthesis, SoA Dead Blending & Play Control
+                // 4.10 M6.1 / M6.2 Implementation-Agnostic Motion Synthesis, Classic Motion Matching & Play Control
                 ImGui::Separator();
-                ImGui::TextDisabled("Motion Synthesis, Dead Blending & Play Control (M6.1):");
-                ImGui::TextDisabled("Active Backend: %s", st.motionSynthesisBackendName.c_str());
+                ImGui::TextDisabled("Motion Synthesis, Motion Matching & Play Control (M6.1 / M6.2):");
+                {
+                    static constexpr const char* kBackendLabels[] = {
+                        "M6.1 State-Machine Adapter (ozz + Dead Blend)",
+                        "M6.2 Classic Motion Matching (SIMD AABB + 8-Way DB)",
+                    };
+                    int bkIdx = (ctrl.motionBackendKind == render::CharacterMotionBackendKind::ClassicMotionMatching) ? 1 : 0;
+                    if (!st.motionDbLoaded) {
+                        ImGui::BeginDisabled();
+                    }
+                    if (ImGui::Combo("Synthesis Backend##OzzM62", &bkIdx, kBackendLabels, static_cast<int>(std::size(kBackendLabels)))) {
+                        const auto nextBk = (bkIdx == 1)
+                            ? render::CharacterMotionBackendKind::ClassicMotionMatching
+                            : render::CharacterMotionBackendKind::StateMachineAdapter;
+                        (void)rig->selectMotionSynthesisBackendKind(nextBk, /*resetPose=*/false);
+                        ctrl = rig->controls();
+                        ctrlChanged = true;
+                    }
+                    if (!st.motionDbLoaded) {
+                        ImGui::EndDisabled();
+                        ImGui::TextDisabled("MotionDB (.mcmdb.bin): Not Found (using M6.1 Adapter)");
+                    } else {
+                        ImGui::TextDisabled("MotionDB: %u segs / %u frames (%u searchable)",
+                            st.motionDbClipCount, st.motionDbFrameCount, st.motionDbSearchableFrames);
+                    }
+                }
+                if (st.motionDbLoaded && ctrl.motionBackendKind == render::CharacterMotionBackendKind::ClassicMotionMatching) {
+                    static constexpr const char* kStyleLabels[] = {
+                        "Auto (All Styles)",
+                        "SQ 8-Way Feminine",
+                        "Female Runway",
+                        "Goetia Arcane",
+                        "Vanargand II Agile",
+                        "Leviathan II Heroic",
+                    };
+                    int stIdx = static_cast<int>(ctrl.motionMatchingStyle);
+                    if (ImGui::Combo("Locomotion Style##OzzM62", &stIdx, kStyleLabels, static_cast<int>(std::size(kStyleLabels)))) {
+                        ctrl.motionMatchingStyle = static_cast<render::CharacterMotionStyle>(stIdx);
+                        ctrlChanged = true;
+                    }
+                    ctrlChanged |= ImGui::SliderFloat("Trajectory Weight##OzzM62", &ctrl.motionMatchingTrajectoryWeight, 0.25f, 3.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Pose Weight##OzzM62", &ctrl.motionMatchingPoseWeight, 0.25f, 3.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Continuation Bias##OzzM62", &ctrl.motionMatchingContinuationBias, 0.0f, 0.70f, "%.2f");
+                    float searchMs = ctrl.motionMatchingSearchIntervalSec * 1000.0f;
+                    if (ImGui::SliderFloat("Search Cadence##OzzM62", &searchMs, 16.0f, 200.0f, "%.0f ms")) {
+                        ctrl.motionMatchingSearchIntervalSec = searchMs * 0.001f;
+                        ctrlChanged = true;
+                    }
+                    ctrlChanged |= ImGui::Checkbox("Allow 8-Way Agile Dodge Matching##OzzM62", &ctrl.motionMatchingAllowDodge);
+                    ImGui::TextDisabled("Matched: %s @ %.2fs | Cost: %.2f | Pruned: %.1f%% | Search: %.1f us | Sw: %u",
+                        st.motionMatchedClipName.empty() ? "-" : st.motionMatchedClipName.c_str(),
+                        st.motionMatchedClipTimeSec,
+                        st.motionSynthesisCost,
+                        st.motionLastPrunedPct,
+                        st.motionLastSearchUs,
+                        st.motionClipSwitchCount);
+                }
                 ctrlChanged |= ImGui::Checkbox("SoA Dead Blending (Orangeduck Momentum)##OzzM61", &ctrl.deadBlendingEnabled);
                 if (ctrl.deadBlendingEnabled) {
                     ctrlChanged |= ImGui::SliderFloat("Dead Blend Halflife##OzzM61", &ctrl.deadBlendHalflifeSec, 0.03f, 0.30f, "%.3f s");

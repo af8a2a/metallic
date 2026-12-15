@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/CharacterAnimationClip.h"
 #include "Runtime/Render/Core/CharacterAnimationStateMachine.h"
 #include "Runtime/Render/Core/CharacterFacialPerformance.h"
+#include "Runtime/Render/Core/CharacterMotionMatching.h"
 #include "Runtime/Render/Core/CharacterMotionSynthesis.h"
 #include "Runtime/Render/Core/CharacterOzzRuntime.h"
 #include "Runtime/Render/Core/CharacterRigLogicEvaluator.h"
@@ -350,6 +351,17 @@ struct CharacterRigStatus {
     float motionSynthesisCost = 0.0f;
     float motionSynthesisEvalUs = 0.0f;
     bool motionControlGamepadConnected = false;
+    // M6.2 Classic Motion Matching Database & SIMD AABB Telemetry
+    bool motionDbLoaded = false;
+    uint32_t motionDbClipCount = 0u;
+    uint32_t motionDbFrameCount = 0u;
+    uint32_t motionDbSearchableFrames = 0u;
+    std::string motionMatchedClipName;
+    float motionMatchedClipTimeSec = 0.0f;
+    float motionLastSearchUs = 0.0f;
+    float motionLastPrunedPct = 0.0f;
+    uint32_t motionClipSwitchCount = 0u;
+    uint32_t motionSearchCount = 0u;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -519,6 +531,13 @@ struct CharacterRigRuntimeControls {
     float motionControlRootClampM = 0.14f;     // Soft radial clamp between character root and simulation bone [0.04..0.35 m]
     bool motionControlStageBoundsClamp = true; // Keep interactive character inside stage bounds & clear of pedestals
     bool motionControlDebugTrajectory = true;  // Draw 3D Simulation Bone & +0.2/0.4/0.6s predicted trajectory in Viewport
+    // M6.2 Classic Motion Matching (SIMD 2-Level AABB Search & Multi-Style Preference)
+    CharacterMotionStyle motionMatchingStyle = CharacterMotionStyle::AutoAll;
+    float motionMatchingTrajectoryWeight = 1.35f;   // Weight on +0.2/0.4/0.6s future trajectory pos & facing [0.2..3.5]
+    float motionMatchingPoseWeight = 1.00f;         // Weight on feet pos/vel & hip velocity [0.2..3.5]
+    float motionMatchingContinuationBias = 0.22f;   // Discount for staying on active clip frame [0..0.8]
+    float motionMatchingSearchIntervalSec = 0.08f;  // Periodic search cadence in seconds [0.016..0.25]
+    bool motionMatchingAllowDodge = false;          // Allow agile 8-way step dodges on extreme bursts
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -978,6 +997,61 @@ public:
         std::vector<MotionControlFrameSample> frames;
     };
     std::vector<MotionControlAuditCaseMetrics> runM61ControlAndDeadBlendAudit();
+    // M6.2 Classic Motion Matching Database, Backend Selection & 60 Hz Audit API
+    bool loadMotionMatchingDatabase(const std::filesystem::path& dbPath, std::string* outError = nullptr);
+    bool hasMotionMatchingDatabase() const { return motionDb_ != nullptr && motionDb_->isLoaded(); }
+    bool selectMotionSynthesisBackendKind(CharacterMotionBackendKind kind, bool resetPose = false);
+    MotionMatchingTelemetry liveMotionMatchingTelemetry() const;
+    struct MotionMatchingAuditFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float rootYawDeg = 0.0f;
+        float simSpeedMps = 0.0f;
+        float simToRootLagMm = 0.0f;
+        float matchCost = 0.0f;
+        float searchUs = 0.0f;
+        float prunedPct = 0.0f;
+        float maxBoneStepDeg = 0.0f;
+        float footSlideMm = 0.0f;
+        float leanPitchDeg = 0.0f;
+        float bankRollDeg = 0.0f;
+        uint32_t activeClipId = 0u;
+        int32_t handrailSide = -1;
+        uint8_t styleId = 0u;
+        uint8_t gait = 0u;
+    };
+    struct MotionMatchingAuditCaseMetrics {
+        std::string label;
+        std::string backendName;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        uint32_t uniqueClipsMatched = 0u;
+        uint32_t uniqueDirectionsMatched = 0u;
+        uint32_t uniqueStylesMatched = 0u;
+        uint32_t clipSwitches = 0u;
+        uint32_t deadBlendCuts = 0u;
+        float meanMatchCost = 0.0f;
+        float meanSearchUs = 0.0f;
+        float meanPrunedPct = 0.0f;
+        float maxBoneStepDeg = 0.0f;
+        float peakAccelDeg = 0.0f;
+        float maxSimToRootLagMm = 0.0f;
+        float maxSpeedMps = 0.0f;
+        float totalDistanceM = 0.0f;
+        float totalFootSlideMm = 0.0f;
+        float maxFootErrMm = 0.0f;
+        float handrailActiveDutyPct = 0.0f;
+        float meanEvalUs = 0.0f;
+        // Optional M6.1 State-Machine Adapter baseline comparison (populated on Case 1)
+        float smBaselineMaxBoneStepDeg = 0.0f;
+        float smBaselineTotalFootSlideMm = 0.0f;
+        uint32_t smBaselineUniqueClips = 0u;
+        std::vector<std::string> matchedClipNames;
+        std::vector<MotionMatchingAuditFrameSample> frames;
+    };
+    std::vector<MotionMatchingAuditCaseMetrics> runM62MotionMatchingAudit();
     bool hasDetectedHandrail() const { return hasSceneHandrail_; }
     bool hasDetectedLanternProp() const { return !propLanternNodes_.empty(); }
     bool hasDetectedStaffProp() const { return !propStaffNodes_.empty(); }
@@ -1767,6 +1841,19 @@ private:
     float3 motionPrevHipLocal_{0.0f, 0.0f, 0.0f};
     bool motionPrevPoseFeaturesValid_ = false;
     float lastBoneStepPrevDeg_ = 0.0f;
+    // M6.2 Classic Motion Matching Database & Bound DB Clip Table
+    const BoundAnimClip* resolveMotionDbClip(uint32_t dbClipIndex);
+    void syncMotionSynthesisBackendFromControls();
+    std::shared_ptr<MotionMatchingDatabase> motionDb_;
+    std::vector<const BoundAnimClip*> motionDbBoundClips_;
+    CharacterMotionBackendKind activeMotionBackendKind_ = CharacterMotionBackendKind::StateMachineAdapter;
+    ClassicMotionMatchingBackend* classicMmBackendPtr_ = nullptr;
+    std::string motionLastMatchedClipName_;
+    float motionLastMatchedClipTimeSec_ = 0.0f;
+    float motionLastSearchUs_ = 0.0f;
+    float motionLastPrunedPct_ = 0.0f;
+    uint32_t motionLastClipSwitchCount_ = 0u;
+    uint32_t motionLastSearchCount_ = 0u;
 };
 
 } // namespace metallic::render

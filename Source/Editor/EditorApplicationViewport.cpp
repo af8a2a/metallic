@@ -2133,15 +2133,24 @@ void EditorApplication::drawCharacterMotionTrajectoryOverlay(const ImVec2& min, 
     char line2[192];
     const float simSpd = std::hypot(st.simBoneWorldVel.x, st.simBoneWorldVel.z);
     std::snprintf(line1, sizeof(line1), "%s | %s (%.2f m/s) | Lag: %.1fmm | DeadBlend: %s (%u cuts)",
-        characterPlayControlMode_ ? "PLAY CTRL" : "M6.1 TRAJECTORY",
+        characterPlayControlMode_ ? "PLAY CTRL" : "M6.2 TRAJECTORY",
         render::characterMotionGaitLabel(st.motionControlGait),
         simSpd,
         st.simToRootLagMm,
         ctrl.deadBlendingEnabled ? (st.deadBlendingActive ? "ACTIVE" : "READY") : "OFF",
         st.deadBlendCutCount);
-    std::snprintf(line2, sizeof(line2), "Backend: %s | %s",
-        st.motionSynthesisBackendName.c_str(),
-        characterPlayControlMode_ ? "WASD Move | Shift Run | C Strafe | Drag Orbit | Esc Exit" : "Press F4 for WASD/Gamepad Play");
+    if (st.motionBackendKind == render::CharacterMotionBackendKind::ClassicMotionMatching && st.motionDbLoaded) {
+        std::snprintf(line2, sizeof(line2), "MM: %s @ %.2fs (Prune %.0f%%, %.1fus) | %s",
+            st.motionMatchedClipName.empty() ? "-" : st.motionMatchedClipName.c_str(),
+            st.motionMatchedClipTimeSec,
+            st.motionLastPrunedPct,
+            st.motionLastSearchUs,
+            characterPlayControlMode_ ? "WASD | Shift Run | C Strafe | Esc Exit" : "F4 Play");
+    } else {
+        std::snprintf(line2, sizeof(line2), "Backend: %s | %s",
+            st.motionSynthesisBackendName.c_str(),
+            characterPlayControlMode_ ? "WASD Move | Shift Run | C Strafe | Drag Orbit | Esc Exit" : "Press F4 for WASD/Gamepad Play");
+    }
     const ImVec2 t1 = ImGui::CalcTextSize(line1);
     const ImVec2 t2 = ImGui::CalcTextSize(line2);
     const ImVec2 hudMax(

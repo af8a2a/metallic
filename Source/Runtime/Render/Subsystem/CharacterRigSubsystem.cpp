@@ -927,6 +927,15 @@ void CharacterRigSubsystem::clearRigData()
     motionCoreBonesResolved_ = false;
     motionPrevPoseFeaturesValid_ = false;
     lastBoneStepPrevDeg_ = 0.0f;
+    motionDbBoundClips_.clear();
+    classicMmBackendPtr_ = nullptr;
+    activeMotionBackendKind_ = CharacterMotionBackendKind::StateMachineAdapter;
+    motionLastMatchedClipName_.clear();
+    motionLastMatchedClipTimeSec_ = 0.0f;
+    motionLastSearchUs_ = 0.0f;
+    motionLastPrunedPct_ = 0.0f;
+    motionLastClipSwitchCount_ = 0u;
+    motionLastSearchCount_ = 0u;
     if (motionSynthesisBackend_) {
         motionSynthesisBackend_->reset();
     }
@@ -2901,17 +2910,150 @@ void CharacterRigSubsystem::triggerPropHandTransfer()
 
 void CharacterRigSubsystem::setMotionSynthesisBackend(std::unique_ptr<IMotionSynthesisBackend> backend)
 {
+    classicMmBackendPtr_ = nullptr;
     if (backend) {
         motionSynthesisBackend_ = std::move(backend);
         motionSynthesisBackend_->reset();
         controls_.motionBackendKind = motionSynthesisBackend_->kind();
+        activeMotionBackendKind_ = controls_.motionBackendKind;
         motionLastBackendName_ = motionSynthesisBackend_->name();
+        if (activeMotionBackendKind_ == CharacterMotionBackendKind::ClassicMotionMatching) {
+            classicMmBackendPtr_ = dynamic_cast<ClassicMotionMatchingBackend*>(motionSynthesisBackend_.get());
+        }
     } else {
         motionSynthesisBackend_ = std::make_unique<StateMachineMotionSynthesisAdapter>();
         controls_.motionBackendKind = CharacterMotionBackendKind::StateMachineAdapter;
+        activeMotionBackendKind_ = CharacterMotionBackendKind::StateMachineAdapter;
         motionLastBackendName_ = motionSynthesisBackend_->name();
     }
     poseDirty_ = true;
+}
+
+bool CharacterRigSubsystem::loadMotionMatchingDatabase(const std::filesystem::path& dbPath, std::string* outError)
+{
+    auto db = std::make_shared<MotionMatchingDatabase>();
+    std::string err;
+    if (!db->loadFromFile(dbPath, &err)) {
+        if (outError != nullptr) { *outError = err; }
+        spdlog::warn("[CharacterRig][MotionDB] Failed to load '{}': {}", dbPath.string(), err);
+        return false;
+    }
+    motionDb_ = std::move(db);
+    motionDbBoundClips_.assign(motionDb_->clipCount(), nullptr);
+    if (classicMmBackendPtr_ != nullptr) {
+        classicMmBackendPtr_->setDatabase(motionDb_);
+    }
+    spdlog::info(
+        "[CharacterRig][MotionDB] Loaded '{}' | {} clip segments, {} frames ({} searchable @ {:.0f}Hz) | AABB {}L/{}S blocks",
+        dbPath.filename().string(),
+        motionDb_->clipCount(),
+        motionDb_->frameCount(),
+        motionDb_->searchableFrameCount(),
+        motionDb_->sampleRateHz(),
+        motionDb_->largeBlockCount(),
+        motionDb_->smallBlockCount());
+    poseDirty_ = true;
+    return true;
+}
+
+bool CharacterRigSubsystem::selectMotionSynthesisBackendKind(CharacterMotionBackendKind kind, bool resetPose)
+{
+    controls_.motionBackendKind = kind;
+    syncMotionSynthesisBackendFromControls();
+    if (resetPose) {
+        motionControlResetPending_ = true;
+        if (motionSynthesisBackend_) {
+            motionSynthesisBackend_->reset();
+        }
+    } else if (controls_.deadBlendingEnabled && ozzRuntime_.isReady()) {
+        ozzRuntime_.triggerDeadBlend(controls_.deadBlendHalflifeSec, controls_.deadBlendDurationSec);
+    }
+    ++smStateSerial_;
+    poseDirty_ = true;
+    return activeMotionBackendKind_ == kind;
+}
+
+MotionMatchingTelemetry CharacterRigSubsystem::liveMotionMatchingTelemetry() const
+{
+    if (classicMmBackendPtr_ != nullptr) {
+        return classicMmBackendPtr_->telemetry();
+    }
+    MotionMatchingTelemetry t{};
+    if (motionDb_ && motionDb_->isLoaded()) {
+        t.dbLoaded = true;
+        t.clipCount = motionDb_->clipCount();
+        t.totalFrames = motionDb_->frameCount();
+        t.searchableFrames = motionDb_->searchableFrameCount();
+    }
+    t.activeClipName = motionLastMatchedClipName_;
+    t.activeClipTimeSec = motionLastMatchedClipTimeSec_;
+    t.lastMatchCost = motionLastBackendCost_;
+    t.lastSearchUs = motionLastSearchUs_;
+    t.lastPrunedPct = motionLastPrunedPct_;
+    t.clipSwitchCount = motionLastClipSwitchCount_;
+    t.searchCount = motionLastSearchCount_;
+    return t;
+}
+
+const CharacterRigSubsystem::BoundAnimClip* CharacterRigSubsystem::resolveMotionDbClip(uint32_t dbClipIndex)
+{
+    if (!motionDb_ || !motionDb_->isLoaded() || dbClipIndex >= motionDb_->clipCount()) {
+        return nullptr;
+    }
+    if (motionDbBoundClips_.size() != motionDb_->clipCount()) {
+        motionDbBoundClips_.assign(motionDb_->clipCount(), nullptr);
+    }
+    if (motionDbBoundClips_[dbClipIndex] != nullptr) {
+        return motionDbBoundClips_[dbClipIndex];
+    }
+    const auto& cInfo = motionDb_->clips()[dbClipIndex];
+    const auto& dir = motionDb_->clipsDirectory();
+    std::error_code ec;
+    const std::filesystem::path ozzPath = dir / (cInfo.clipFileStem + ".ozz");
+    const std::filesystem::path binPath = dir / (cInfo.clipFileStem + ".mcanim.bin");
+    const BoundAnimClip* bound = nullptr;
+    if (std::filesystem::is_regular_file(ozzPath, ec)) {
+        bound = resolveAndLoadBoundClip(ozzPath.string());
+    }
+    if (bound == nullptr && std::filesystem::is_regular_file(binPath, ec)) {
+        bound = resolveAndLoadBoundClip(binPath.string());
+    }
+    if (bound == nullptr) {
+        bound = resolveAndLoadBoundClip(cInfo.clipFileStem);
+    }
+    motionDbBoundClips_[dbClipIndex] = bound;
+    return bound;
+}
+
+void CharacterRigSubsystem::syncMotionSynthesisBackendFromControls()
+{
+    const CharacterMotionBackendKind desired = controls_.motionBackendKind;
+    if (!motionSynthesisBackend_ || activeMotionBackendKind_ != desired) {
+        if (desired == CharacterMotionBackendKind::ClassicMotionMatching && motionDb_ && motionDb_->isLoaded()) {
+            auto mm = std::make_unique<ClassicMotionMatchingBackend>(motionDb_);
+            classicMmBackendPtr_ = mm.get();
+            motionSynthesisBackend_ = std::move(mm);
+            activeMotionBackendKind_ = CharacterMotionBackendKind::ClassicMotionMatching;
+            motionLastBackendName_ = motionSynthesisBackend_->name();
+            if (controls_.deadBlendingEnabled && ozzRuntime_.isReady() && poseEvaluated_) {
+                ozzRuntime_.triggerDeadBlend(controls_.deadBlendHalflifeSec, controls_.deadBlendDurationSec);
+            }
+        } else {
+            classicMmBackendPtr_ = nullptr;
+            motionSynthesisBackend_ = std::make_unique<StateMachineMotionSynthesisAdapter>();
+            activeMotionBackendKind_ = CharacterMotionBackendKind::StateMachineAdapter;
+            motionLastBackendName_ = motionSynthesisBackend_->name();
+        }
+    }
+    if (classicMmBackendPtr_ != nullptr) {
+        auto& cfg = classicMmBackendPtr_->searchConfig();
+        cfg.preferredStyle = controls_.motionMatchingStyle;
+        cfg.trajectoryWeight = std::clamp(controls_.motionMatchingTrajectoryWeight, 0.2f, 3.5f);
+        cfg.poseWeight = std::clamp(controls_.motionMatchingPoseWeight, 0.2f, 3.5f);
+        cfg.continuationBias = std::clamp(controls_.motionMatchingContinuationBias, 0.0f, 0.85f);
+        cfg.searchIntervalSec = std::clamp(controls_.motionMatchingSearchIntervalSec, 0.016f, 0.25f);
+        cfg.allowDodgeMatching = controls_.motionMatchingAllowDodge;
+    }
 }
 
 const char* CharacterRigSubsystem::motionSynthesisBackendName() const
@@ -2933,10 +3075,8 @@ void CharacterRigSubsystem::setMotionControlMode(CharacterMotionControlMode mode
         controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
         controls_.clipPlaying = true;
         controls_.propInteractMode = CharacterPropInteractMode::Off;
-        if (!motionSynthesisBackend_) {
-            motionSynthesisBackend_ = std::make_unique<StateMachineMotionSynthesisAdapter>();
-        }
-        motionLastBackendName_ = motionSynthesisBackend_->name();
+        syncMotionSynthesisBackendFromControls();
+        motionLastBackendName_ = motionSynthesisBackend_ ? motionSynthesisBackend_->name() : motionLastBackendName_;
         if (changed || resetPose) {
             motionSynthesisBackend_->reset();
             motionControlDemoTimeSec_ = 0.0f;
@@ -3781,6 +3921,18 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.motionSynthesisCost = motionLastBackendCost_;
     st.motionSynthesisEvalUs = motionLastBackendEvalUs_;
     st.motionControlGamepadConnected = motionLiveGamepadConnected_;
+    st.motionDbLoaded = (motionDb_ != nullptr && motionDb_->isLoaded());
+    if (st.motionDbLoaded) {
+        st.motionDbClipCount = motionDb_->clipCount();
+        st.motionDbFrameCount = motionDb_->frameCount();
+        st.motionDbSearchableFrames = motionDb_->searchableFrameCount();
+    }
+    st.motionMatchedClipName = motionLastMatchedClipName_;
+    st.motionMatchedClipTimeSec = motionLastMatchedClipTimeSec_;
+    st.motionLastSearchUs = motionLastSearchUs_;
+    st.motionLastPrunedPct = motionLastPrunedPct_;
+    st.motionClipSwitchCount = motionLastClipSwitchCount_;
+    st.motionSearchCount = motionLastSearchCount_;
     return st;
 }
 
@@ -3929,11 +4081,23 @@ CharacterRigSubsystem::OzzBatchBakeSummary CharacterRigSubsystem::prebakeAllDisc
         return summary;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const auto discovered = discoverCharacterAnimationClips(animationsSearchDir_);
-    for (const auto& dc : discovered) {
-        if (dc.isNativeOzz) {
-            continue;
+    std::vector<std::pair<DiscoveredCharacterAnimationClip, bool>> bakeList;
+    for (const auto& dc : discoverCharacterAnimationClips(animationsSearchDir_)) {
+        if (!dc.isNativeOzz) {
+            bakeList.emplace_back(dc, includeAdditive);
         }
+    }
+    // M6.2: Also pre-bake all MotionDB locomotion clips into native .ozz (base archive only, compact & instant!)
+    std::error_code mdbEc;
+    const std::filesystem::path motionDbDir = animationsSearchDir_ / "MotionDB";
+    if (std::filesystem::is_directory(motionDbDir, mdbEc)) {
+        for (const auto& dc : discoverCharacterAnimationClips(motionDbDir)) {
+            if (!dc.isNativeOzz) {
+                bakeList.emplace_back(dc, false);
+            }
+        }
+    }
+    for (const auto& [dc, bakeAdd] : bakeList) {
         ++summary.totalClips;
         OzzBatchBakeClipEntry entry{};
         entry.name = dc.name;
@@ -3968,7 +4132,7 @@ CharacterRigSubsystem::OzzBatchBakeSummary CharacterRigSubsystem::prebakeAllDisc
             else { ++summary.baseNewlyBaked; }
         }
 
-        if (includeAdditive) {
+        if (bakeAdd) {
             std::string addErr;
             auto addRes = ozzRuntime_.ensureAdditiveClipFromMcAnim(*clipRes, ozzBaseBones_, &addErr, forceRebuild);
             if (!addRes) {
@@ -3994,7 +4158,7 @@ CharacterRigSubsystem::OzzBatchBakeSummary CharacterRigSubsystem::prebakeAllDisc
         std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         if (auto it = clipBank_.find(key); it != clipBank_.end() && it->second) {
             it->second->ozzClipId = *baseRes;
-            if (includeAdditive) {
+            if (bakeAdd) {
                 std::string dummy;
                 if (auto addId = ozzRuntime_.ensureAdditiveClipFromMcAnim(*clipRes, ozzBaseBones_, &dummy, false)) {
                     it->second->ozzAdditiveClipId = *addId;
@@ -6296,6 +6460,640 @@ CharacterRigSubsystem::runM61ControlAndDeadBlendAudit()
     return results;
 }
 
+std::vector<CharacterRigSubsystem::MotionMatchingAuditCaseMetrics>
+CharacterRigSubsystem::runM62MotionMatchingAudit()
+{
+    std::vector<MotionMatchingAuditCaseMetrics> results;
+    if (!rigLoaded_ || !ozzRuntime_.isReady() || !hasMotionMatchingDatabase() ||
+        bPelvis_ < 0 || bLFoot_ < 0 || bRFoot_ < 0) {
+        return results;
+    }
+
+    // Save full live controls & runtime state so the 60 Hz audit is 100% non-destructive
+    const CharacterRigRuntimeControls savedControls = controls_;
+    const float savedAnimTime = animTimeSeconds_;
+    const float savedClipTime = clipTimeSeconds_;
+    const float savedSmTimelineTime = smTimelineTimeSec_;
+    const uint32_t savedSmLoopCount = smTimelineLoopCount_;
+    const float savedSmHeading = smHeadingYawDeg_;
+    const StateMachineSlot savedSmCurrent = smCurrent_;
+    const StateMachineSlot savedSmOutgoing = smOutgoing_;
+    const bool savedSmHasOutgoing = smHasOutgoing_;
+    const bool savedSmBlendActive = smBlendActive_;
+    const float savedSmBlendElapsed = smBlendElapsedSec_;
+    const float savedSmBlendDur = smBlendDurationSec_;
+    const float3 savedRootPos = rootWorldPos_;
+    const float3 savedRootVel = rootWorldVel_;
+    const float savedRootYaw = rootWorldYawDeg_;
+    const float savedRootSpeed = rootSmoothedSpeedMps_;
+    const float savedRootDist = rootTotalDistanceMeters_;
+    const auto savedRunwayPhase = runwayPhase_;
+    const float savedRunwayElapsed = runwayPhaseElapsedSec_;
+    const uint32_t savedRunwayLaps = runwayLapCount_;
+    const std::string savedPathLabel = rootPathPhaseLabel_;
+    const bool savedHasGazeCam = hasGazeCameraWorldPos_;
+    const float3 savedGazeCam = gazeCameraWorldPos_;
+
+    // Pre-warm all unique MotionDB .ozz archives into ozzRuntime_ so steady-state CPU timings exclude cold disk I/O
+    if (motionDb_ && motionDb_->isLoaded()) {
+        for (uint32_t ci = 0u; ci < motionDb_->clipCount(); ++ci) {
+            (void)resolveMotionDbClip(ci);
+        }
+    }
+
+    constexpr float kDt = 1.0f / 60.0f;
+    auto initMmControls = [&](CharacterMotionBackendKind backendKind) {
+        controls_ = savedControls;
+        controls_.enabled = true;
+        controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+        controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        controls_.clipPlaying = true;
+        controls_.clipLoop = true;
+        controls_.clipPlaybackSpeed = 1.0f;
+        controls_.clipFloorContactIk = true;
+        controls_.legIkEnabled = true;
+        controls_.animApplyTurnRootYaw = true;
+        controls_.ozzAnimationEnabled = true;
+        controls_.ozzPartialMask = CharacterOzzPartialMask::Off;
+        controls_.ozzAdditiveLayerEnabled = false;
+        controls_.ozzTwoBoneIkEnabled = true;
+        controls_.ozzAimIkEnabled = true;
+        controls_.ozzFootLockEnabled = true;
+        controls_.ozzFootAnkleAlignEnabled = true;
+        controls_.ozzFootLockWeight = 1.0f;
+        controls_.ozzFootAnkleAlignStrength = 0.88f;
+        controls_.rootMotionMode = CharacterRootMotionMode::InPlace;
+        controls_.rootMotionSpeedScale = 1.0f;
+        controls_.terrainAdaptationEnabled = false;
+        controls_.terrainMode = CharacterTerrainMode::FlatFloor;
+        controls_.terrainNormalAlignStrength = 0.92f;
+        controls_.terrainMaxSlopeDeg = 32.0f;
+        controls_.terrainMaxPelvisDropM = 0.16f;
+        controls_.handIkEnabled = true;
+        controls_.handrailContactEnabled = false;
+        controls_.handrailContactWeight = 1.0f;
+        controls_.handheldPropPreset = CharacterHandheldPropPreset::None;
+        controls_.worldReachEnabled = false;
+        controls_.propInteractMode = CharacterPropInteractMode::Off;
+        controls_.inertialPostureEnabled = true;
+        controls_.inertialPostureStrength = 1.0f;
+        controls_.strideWarpingEnabled = true;
+        controls_.orientationWarpingEnabled = true;
+        controls_.turnInPlaceEnabled = false;
+        controls_.deadBlendingEnabled = true;
+        controls_.deadBlendHalflifeSec = 0.11f;
+        controls_.deadBlendDurationSec = 0.24f;
+        controls_.motionBackendKind = backendKind;
+        controls_.motionMatchingStyle = CharacterMotionStyle::AutoAll;
+        controls_.motionMatchingTrajectoryWeight = 1.35f;
+        controls_.motionMatchingPoseWeight = 1.00f;
+        controls_.motionMatchingContinuationBias = 0.22f;
+        controls_.motionMatchingSearchIntervalSec = 0.08f;
+        controls_.motionMatchingAllowDodge = false;
+        controls_.motionControlPosHalflifeSec = 0.22f;
+        controls_.motionControlRotHalflifeSec = 0.16f;
+        controls_.motionControlRootClampM = 0.14f;
+        controls_.motionControlStageBoundsClamp = false;
+        controls_.smpPhysicsEnabled = false;
+        controls_.softBodyEnabled = false;
+        controls_.fixedTimeSeconds = -1.0f;
+        controls_.fixedStepDeltaSeconds = kDt;
+    };
+    auto sampleLockedFootSlideMm = [&]() -> float {
+        float lockedSlip = 0.0f;
+        for (size_t s = 0u; s < 2u; ++s) {
+            if (footLock_[s].locked && footLock_[s].lockWeight > 0.75f) {
+                lockedSlip = std::max(lockedSlip, footLock_[s].lastSlideMm);
+            }
+        }
+        return lockedSlip;
+    };
+    auto extractDirBucket = [](const std::string& clipName) -> std::string {
+        if (clipName.find("_FL") != std::string::npos) { return "FL"; }
+        if (clipName.find("_FR") != std::string::npos) { return "FR"; }
+        if (clipName.find("_BL") != std::string::npos) { return "BL"; }
+        if (clipName.find("_BR") != std::string::npos) { return "BR"; }
+        if (clipName.find("_L") != std::string::npos)  { return "L"; }
+        if (clipName.find("_R") != std::string::npos)  { return "R"; }
+        if (clipName.find("_B") != std::string::npos)  { return "B"; }
+        if (clipName.find("_F") != std::string::npos)  { return "F"; }
+        return "Other";
+    };
+
+    // ------------------------------------------------------------------------
+    // Case 1: MM_vs_SM_ContinuousTurning_Figure8 (8.0s A/B: Classic MM vs M6.1 SM Adapter)
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kFrames = 480u;
+        // 1A: Baseline M6.1 State-Machine Adapter
+        float smMaxStep = 0.0f;
+        float smTotalSlide = 0.0f;
+        std::unordered_set<std::string> smClips;
+        {
+            initMmControls(CharacterMotionBackendKind::StateMachineAdapter);
+            (void)selectMotionSynthesisBackendKind(CharacterMotionBackendKind::StateMachineAdapter, true);
+            setMotionControlMode(CharacterMotionControlMode::AutoTrajectoryDemo, true);
+            setRootWorldPose(float3(0.0f, 0.0f, 0.0f), 0.0f, true);
+            ozzRuntime_.resetDeadBlend();
+            resetHistoryNextFrame_ = false;
+            for (uint32_t f = 0u; f < kFrames; ++f) {
+                bool changed = false;
+                evaluatePose(kDt, changed);
+                if (f > 1u) { smMaxStep = std::max(smMaxStep, lastMaxBoneStepDeg_); }
+                smTotalSlide += sampleLockedFootSlideMm();
+                if (!smLastClipLabel_.empty()) { smClips.insert(smLastClipLabel_); }
+            }
+        }
+
+        // 1B: M6.2 Classic Motion Matching (SIMD 2-Level AABB + SoA Dead Blending)
+        initMmControls(CharacterMotionBackendKind::ClassicMotionMatching);
+        (void)selectMotionSynthesisBackendKind(CharacterMotionBackendKind::ClassicMotionMatching, true);
+        setMotionControlMode(CharacterMotionControlMode::AutoTrajectoryDemo, true);
+        setRootWorldPose(float3(0.0f, 0.0f, 0.0f), 0.0f, true);
+        ozzRuntime_.resetDeadBlend();
+        resetHistoryNextFrame_ = false;
+
+        MotionMatchingAuditCaseMetrics m{};
+        m.label = "MM_vs_SM_ContinuousTurning_Figure8";
+        m.backendName = motionSynthesisBackendName();
+        m.frameCount = kFrames;
+        m.durationSec = static_cast<float>(kFrames) * kDt;
+        m.smBaselineMaxBoneStepDeg = smMaxStep;
+        m.smBaselineTotalFootSlideMm = smTotalSlide;
+        m.smBaselineUniqueClips = static_cast<uint32_t>(smClips.size());
+        m.frames.resize(kFrames);
+
+        std::unordered_set<std::string> uniqClips;
+        std::unordered_set<std::string> uniqDirs;
+        std::unordered_set<uint8_t> uniqStyles;
+        double evalUsSum = 0.0, searchUsSum = 0.0, pruneSum = 0.0, costSum = 0.0;
+        uint32_t searchSamples = 0u;
+        uint32_t prevSearchCount = 0u;
+        float prevStep = 0.0f;
+
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            bool changed = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            evaluatePose(kDt, changed);
+            const auto t1 = std::chrono::steady_clock::now();
+            evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+            const MotionMatchingTelemetry mt = liveMotionMatchingTelemetry();
+            if (mt.searchCount > prevSearchCount) {
+                searchUsSum += mt.lastSearchUs;
+                pruneSum += mt.lastPrunedPct;
+                costSum += mt.lastMatchCost;
+                ++searchSamples;
+                prevSearchCount = mt.searchCount;
+            }
+            if (!mt.activeClipName.empty()) {
+                uniqClips.insert(mt.activeClipName);
+                uniqDirs.insert(extractDirBucket(mt.activeClipName));
+            }
+            uint8_t curStyle = 0u;
+            if (motionDb_ && mt.activeClipIndex < motionDb_->clipCount()) {
+                curStyle = motionDb_->clips()[mt.activeClipIndex].styleId;
+                uniqStyles.insert(curStyle);
+            }
+
+            const float stepDeg = lastMaxBoneStepDeg_;
+            const float accelDeg = (f > 1u) ? std::abs(stepDeg - prevStep) : 0.0f;
+            prevStep = stepDeg;
+
+            auto& fs = m.frames[f];
+            fs.timeSec = static_cast<float>(f) * kDt;
+            fs.posX = rootWorldPos_.x;
+            fs.posY = rootWorldPos_.y;
+            fs.posZ = rootWorldPos_.z;
+            fs.rootYawDeg = rootWorldYawDeg_;
+            fs.simSpeedMps = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
+            fs.simToRootLagMm = motionLastSimRootLagMm_;
+            fs.matchCost = mt.lastMatchCost;
+            fs.searchUs = mt.lastSearchUs;
+            fs.prunedPct = mt.lastPrunedPct;
+            fs.maxBoneStepDeg = stepDeg;
+            fs.footSlideMm = sampleLockedFootSlideMm();
+            fs.leanPitchDeg = inertialPitchRad_ * kRadToDeg;
+            fs.bankRollDeg = inertialBankRad_ * kRadToDeg;
+            fs.activeClipId = mt.activeClipIndex;
+            fs.styleId = curStyle;
+            fs.gait = static_cast<uint8_t>(simBone_.activeGait);
+
+            if (f > 1u) {
+                m.maxBoneStepDeg = std::max(m.maxBoneStepDeg, stepDeg);
+                m.peakAccelDeg = std::max(m.peakAccelDeg, accelDeg);
+            }
+            m.maxSimToRootLagMm = std::max(m.maxSimToRootLagMm, fs.simToRootLagMm);
+            m.maxSpeedMps = std::max(m.maxSpeedMps, fs.simSpeedMps);
+            m.totalFootSlideMm += fs.footSlideMm;
+        }
+        const MotionMatchingTelemetry endMt = liveMotionMatchingTelemetry();
+        m.uniqueClipsMatched = static_cast<uint32_t>(uniqClips.size());
+        m.uniqueDirectionsMatched = static_cast<uint32_t>(uniqDirs.size());
+        m.uniqueStylesMatched = static_cast<uint32_t>(uniqStyles.size());
+        m.clipSwitches = endMt.clipSwitchCount;
+        m.deadBlendCuts = ozzRuntime_.deadBlendStatus().cutCount;
+        m.meanMatchCost = searchSamples > 0u ? static_cast<float>(costSum / searchSamples) : 0.0f;
+        m.meanSearchUs = searchSamples > 0u ? static_cast<float>(searchUsSum / searchSamples) : 0.0f;
+        m.meanPrunedPct = searchSamples > 0u ? static_cast<float>(pruneSum / searchSamples) : 0.0f;
+        m.totalDistanceM = rootTotalDistanceMeters_;
+        m.meanEvalUs = static_cast<float>(evalUsSum / static_cast<double>(kFrames));
+        m.matchedClipNames.assign(uniqClips.begin(), uniqClips.end());
+        std::sort(m.matchedClipNames.begin(), m.matchedClipNames.end());
+        results.push_back(std::move(m));
+    }
+
+    // ------------------------------------------------------------------------
+    // Case 2: MM_8Way_StrafeLockOn_360Sweep (6.0s Full 8-Direction Coverage)
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kFrames = 360u;
+        initMmControls(CharacterMotionBackendKind::ClassicMotionMatching);
+        controls_.motionMatchingStyle = CharacterMotionStyle::SQ8Way;
+        (void)selectMotionSynthesisBackendKind(CharacterMotionBackendKind::ClassicMotionMatching, true);
+        setMotionControlMode(CharacterMotionControlMode::StrafeLockOn, true);
+        setRootWorldPose(float3(0.0f, 0.0f, 0.0f), 0.0f, true);
+        ozzRuntime_.resetDeadBlend();
+        resetHistoryNextFrame_ = false;
+
+        MotionMatchingAuditCaseMetrics m{};
+        m.label = "MM_8Way_StrafeLockOn_360Sweep";
+        m.backendName = motionSynthesisBackendName();
+        m.frameCount = kFrames;
+        m.durationSec = static_cast<float>(kFrames) * kDt;
+        m.frames.resize(kFrames);
+
+        std::unordered_set<std::string> uniqClips;
+        std::unordered_set<std::string> uniqDirs;
+        std::unordered_set<uint8_t> uniqStyles;
+        double evalUsSum = 0.0, searchUsSum = 0.0, pruneSum = 0.0, costSum = 0.0;
+        uint32_t searchSamples = 0u, prevSearchCount = 0u;
+        float prevStep = 0.0f;
+
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            const float ft = static_cast<float>(f) * kDt;
+            // Sweep stick cleanly across all 8 cardinal & diagonal directions (0..360 deg) while facing +Z!
+            const float sweepRad = ft * (2.0f * kPi / 5.4f);
+            const CharacterMotionGait g = (ft > 2.7f && ft < 5.4f) ? CharacterMotionGait::Run : CharacterMotionGait::Walk;
+            const float mag = (ft < 5.4f) ? 0.95f : 0.0f;
+            setMotionControlLiveInput(
+                float2(std::sin(sweepRad) * mag, std::cos(sweepRad) * mag),
+                0.0f,
+                true,
+                mag > 0.1f ? g : CharacterMotionGait::Idle,
+                true);
+
+            bool changed = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            evaluatePose(kDt, changed);
+            const auto t1 = std::chrono::steady_clock::now();
+            evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+            const MotionMatchingTelemetry mt = liveMotionMatchingTelemetry();
+            if (mt.searchCount > prevSearchCount) {
+                searchUsSum += mt.lastSearchUs;
+                pruneSum += mt.lastPrunedPct;
+                costSum += mt.lastMatchCost;
+                ++searchSamples;
+                prevSearchCount = mt.searchCount;
+            }
+            if (!mt.activeClipName.empty()) {
+                uniqClips.insert(mt.activeClipName);
+                uniqDirs.insert(extractDirBucket(mt.activeClipName));
+            }
+            uint8_t curStyle = 0u;
+            if (motionDb_ && mt.activeClipIndex < motionDb_->clipCount()) {
+                curStyle = motionDb_->clips()[mt.activeClipIndex].styleId;
+                uniqStyles.insert(curStyle);
+            }
+
+            const float stepDeg = lastMaxBoneStepDeg_;
+            const float accelDeg = (f > 1u) ? std::abs(stepDeg - prevStep) : 0.0f;
+            prevStep = stepDeg;
+
+            auto& fs = m.frames[f];
+            fs.timeSec = ft;
+            fs.posX = rootWorldPos_.x;
+            fs.posY = rootWorldPos_.y;
+            fs.posZ = rootWorldPos_.z;
+            fs.rootYawDeg = rootWorldYawDeg_;
+            fs.simSpeedMps = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
+            fs.simToRootLagMm = motionLastSimRootLagMm_;
+            fs.matchCost = mt.lastMatchCost;
+            fs.searchUs = mt.lastSearchUs;
+            fs.prunedPct = mt.lastPrunedPct;
+            fs.maxBoneStepDeg = stepDeg;
+            fs.footSlideMm = sampleLockedFootSlideMm();
+            fs.leanPitchDeg = inertialPitchRad_ * kRadToDeg;
+            fs.bankRollDeg = inertialBankRad_ * kRadToDeg;
+            fs.activeClipId = mt.activeClipIndex;
+            fs.styleId = curStyle;
+            fs.gait = static_cast<uint8_t>(simBone_.activeGait);
+
+            if (f > 1u) {
+                m.maxBoneStepDeg = std::max(m.maxBoneStepDeg, stepDeg);
+                m.peakAccelDeg = std::max(m.peakAccelDeg, accelDeg);
+            }
+            m.maxSimToRootLagMm = std::max(m.maxSimToRootLagMm, fs.simToRootLagMm);
+            m.maxSpeedMps = std::max(m.maxSpeedMps, fs.simSpeedMps);
+            m.totalFootSlideMm += fs.footSlideMm;
+        }
+        const MotionMatchingTelemetry endMt = liveMotionMatchingTelemetry();
+        m.uniqueClipsMatched = static_cast<uint32_t>(uniqClips.size());
+        m.uniqueDirectionsMatched = static_cast<uint32_t>(uniqDirs.size());
+        m.uniqueStylesMatched = static_cast<uint32_t>(uniqStyles.size());
+        m.clipSwitches = endMt.clipSwitchCount;
+        m.deadBlendCuts = ozzRuntime_.deadBlendStatus().cutCount;
+        m.meanMatchCost = searchSamples > 0u ? static_cast<float>(costSum / searchSamples) : 0.0f;
+        m.meanSearchUs = searchSamples > 0u ? static_cast<float>(searchUsSum / searchSamples) : 0.0f;
+        m.meanPrunedPct = searchSamples > 0u ? static_cast<float>(pruneSum / searchSamples) : 0.0f;
+        m.totalDistanceM = rootTotalDistanceMeters_;
+        m.meanEvalUs = static_cast<float>(evalUsSum / static_cast<double>(kFrames));
+        m.matchedClipNames.assign(uniqClips.begin(), uniqClips.end());
+        std::sort(m.matchedClipNames.begin(), m.matchedClipNames.end());
+        results.push_back(std::move(m));
+    }
+
+    // ------------------------------------------------------------------------
+    // Case 3: MM_MultiStyle_Runway_Goetia_Vanargand_Leviathan_Sprint (8.0s)
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kFrames = 480u;
+        initMmControls(CharacterMotionBackendKind::ClassicMotionMatching);
+        (void)selectMotionSynthesisBackendKind(CharacterMotionBackendKind::ClassicMotionMatching, true);
+        setMotionControlMode(CharacterMotionControlMode::ThirdPersonPlay, true);
+        setRootWorldPose(float3(0.0f, 0.0f, 0.0f), 0.0f, true);
+        ozzRuntime_.resetDeadBlend();
+        resetHistoryNextFrame_ = false;
+
+        MotionMatchingAuditCaseMetrics m{};
+        m.label = "MM_MultiStyle_4Packs_And_Sprint";
+        m.backendName = motionSynthesisBackendName();
+        m.frameCount = kFrames;
+        m.durationSec = static_cast<float>(kFrames) * kDt;
+        m.frames.resize(kFrames);
+
+        std::unordered_set<std::string> uniqClips;
+        std::unordered_set<std::string> uniqDirs;
+        std::unordered_set<uint8_t> uniqStyles;
+        double evalUsSum = 0.0, searchUsSum = 0.0, pruneSum = 0.0, costSum = 0.0;
+        uint32_t searchSamples = 0u, prevSearchCount = 0u;
+        float prevStep = 0.0f;
+
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            const float ft = static_cast<float>(f) * kDt;
+            if (ft < 1.6f) {
+                controls_.motionMatchingStyle = CharacterMotionStyle::Runway;
+                setMotionControlLiveInput(float2(0.0f, 1.0f), 0.0f, false, CharacterMotionGait::Walk, true);
+            } else if (ft < 3.2f) {
+                controls_.motionMatchingStyle = CharacterMotionStyle::Goetia;
+                setMotionControlLiveInput(float2(0.25f, 0.96f), 0.0f, false, CharacterMotionGait::Sprint, true);
+            } else if (ft < 4.8f) {
+                controls_.motionMatchingStyle = CharacterMotionStyle::Vanargand;
+                setMotionControlLiveInput(float2(-0.35f, 0.93f), 0.0f, false, CharacterMotionGait::Run, true);
+            } else if (ft < 6.4f) {
+                controls_.motionMatchingStyle = CharacterMotionStyle::Leviathan;
+                setMotionControlLiveInput(float2(0.0f, 1.0f), 0.0f, false, CharacterMotionGait::Sprint, true);
+            } else if (ft < 7.3f) {
+                controls_.motionMatchingStyle = CharacterMotionStyle::SQ8Way;
+                setMotionControlLiveInput(float2(0.0f, -1.0f), 180.0f, false, CharacterMotionGait::Walk, true);
+            } else {
+                controls_.motionMatchingStyle = CharacterMotionStyle::Runway;
+                setMotionControlLiveInput(float2(0.0f, 0.0f), 180.0f, false, CharacterMotionGait::Idle, true);
+            }
+
+            bool changed = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            evaluatePose(kDt, changed);
+            const auto t1 = std::chrono::steady_clock::now();
+            evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+            const MotionMatchingTelemetry mt = liveMotionMatchingTelemetry();
+            if (mt.searchCount > prevSearchCount) {
+                searchUsSum += mt.lastSearchUs;
+                pruneSum += mt.lastPrunedPct;
+                costSum += mt.lastMatchCost;
+                ++searchSamples;
+                prevSearchCount = mt.searchCount;
+            }
+            if (!mt.activeClipName.empty()) {
+                uniqClips.insert(mt.activeClipName);
+                uniqDirs.insert(extractDirBucket(mt.activeClipName));
+            }
+            uint8_t curStyle = 0u;
+            if (motionDb_ && mt.activeClipIndex < motionDb_->clipCount()) {
+                curStyle = motionDb_->clips()[mt.activeClipIndex].styleId;
+                uniqStyles.insert(curStyle);
+            }
+
+            const float stepDeg = lastMaxBoneStepDeg_;
+            const float accelDeg = (f > 1u) ? std::abs(stepDeg - prevStep) : 0.0f;
+            prevStep = stepDeg;
+
+            auto& fs = m.frames[f];
+            fs.timeSec = ft;
+            fs.posX = rootWorldPos_.x;
+            fs.posY = rootWorldPos_.y;
+            fs.posZ = rootWorldPos_.z;
+            fs.rootYawDeg = rootWorldYawDeg_;
+            fs.simSpeedMps = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
+            fs.simToRootLagMm = motionLastSimRootLagMm_;
+            fs.matchCost = mt.lastMatchCost;
+            fs.searchUs = mt.lastSearchUs;
+            fs.prunedPct = mt.lastPrunedPct;
+            fs.maxBoneStepDeg = stepDeg;
+            fs.footSlideMm = sampleLockedFootSlideMm();
+            fs.leanPitchDeg = inertialPitchRad_ * kRadToDeg;
+            fs.bankRollDeg = inertialBankRad_ * kRadToDeg;
+            fs.activeClipId = mt.activeClipIndex;
+            fs.styleId = curStyle;
+            fs.gait = static_cast<uint8_t>(simBone_.activeGait);
+
+            if (f > 1u) {
+                m.maxBoneStepDeg = std::max(m.maxBoneStepDeg, stepDeg);
+                m.peakAccelDeg = std::max(m.peakAccelDeg, accelDeg);
+            }
+            m.maxSimToRootLagMm = std::max(m.maxSimToRootLagMm, fs.simToRootLagMm);
+            m.maxSpeedMps = std::max(m.maxSpeedMps, fs.simSpeedMps);
+            m.totalFootSlideMm += fs.footSlideMm;
+        }
+        const MotionMatchingTelemetry endMt = liveMotionMatchingTelemetry();
+        m.uniqueClipsMatched = static_cast<uint32_t>(uniqClips.size());
+        m.uniqueDirectionsMatched = static_cast<uint32_t>(uniqDirs.size());
+        m.uniqueStylesMatched = static_cast<uint32_t>(uniqStyles.size());
+        m.clipSwitches = endMt.clipSwitchCount;
+        m.deadBlendCuts = ozzRuntime_.deadBlendStatus().cutCount;
+        m.meanMatchCost = searchSamples > 0u ? static_cast<float>(costSum / searchSamples) : 0.0f;
+        m.meanSearchUs = searchSamples > 0u ? static_cast<float>(searchUsSum / searchSamples) : 0.0f;
+        m.meanPrunedPct = searchSamples > 0u ? static_cast<float>(pruneSum / searchSamples) : 0.0f;
+        m.totalDistanceM = rootTotalDistanceMeters_;
+        m.meanEvalUs = static_cast<float>(evalUsSum / static_cast<double>(kFrames));
+        m.matchedClipNames.assign(uniqClips.begin(), uniqClips.end());
+        std::sort(m.matchedClipNames.begin(), m.matchedClipNames.end());
+        results.push_back(std::move(m));
+    }
+
+    // ------------------------------------------------------------------------
+    // Case 4: MM_Ramp14_Stairs5_Handrail_Interactive (9.0s Stage Full Stack)
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kFrames = 540u;
+        initMmControls(CharacterMotionBackendKind::ClassicMotionMatching);
+        controls_.terrainAdaptationEnabled = true;
+        controls_.terrainMode = terrainWalkableTris_.empty()
+            ? CharacterTerrainMode::RunwayRampAndStairs
+            : CharacterTerrainMode::AutoScene;
+        controls_.handrailContactEnabled = true;
+        controls_.motionControlStageBoundsClamp = true;
+        controls_.motionMatchingStyle = CharacterMotionStyle::Runway;
+        (void)selectMotionSynthesisBackendKind(CharacterMotionBackendKind::ClassicMotionMatching, true);
+        setMotionControlMode(CharacterMotionControlMode::ThirdPersonPlay, true);
+        setRootWorldPose(float3(-0.02f, 0.0f, -0.25f), 0.0f, true);
+        ozzRuntime_.resetDeadBlend();
+        resetHistoryNextFrame_ = false;
+
+        MotionMatchingAuditCaseMetrics m{};
+        m.label = "MM_Ramp14_Stairs5_Handrail_Interactive";
+        m.backendName = motionSynthesisBackendName();
+        m.frameCount = kFrames;
+        m.durationSec = static_cast<float>(kFrames) * kDt;
+        m.frames.resize(kFrames);
+
+        std::unordered_set<std::string> uniqClips;
+        std::unordered_set<std::string> uniqDirs;
+        std::unordered_set<uint8_t> uniqStyles;
+        uint32_t railFrames = 0u;
+        double evalUsSum = 0.0, searchUsSum = 0.0, pruneSum = 0.0, costSum = 0.0;
+        uint32_t searchSamples = 0u, prevSearchCount = 0u;
+        float prevStep = 0.0f;
+
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            const float ft = static_cast<float>(f) * kDt;
+            if (ft < 2.3f) {
+                setMotionControlLiveInput(float2(0.0f, 1.0f), 0.0f, false, CharacterMotionGait::Walk, true);
+            } else if (ft < 3.0f) {
+                setMotionControlLiveInput(float2(0.0f, 0.0f), 0.0f, false, CharacterMotionGait::Idle, true);
+            } else if (ft < 4.5f) {
+                setMotionControlLiveInput(float2(0.0f, -1.0f), 180.0f, false, CharacterMotionGait::Run, true);
+            } else if (ft < 7.8f) {
+                setMotionControlLiveInput(float2(0.0f, -0.95f), 180.0f, false, CharacterMotionGait::Walk, true);
+            } else {
+                setMotionControlLiveInput(float2(0.0f, 0.0f), 180.0f, false, CharacterMotionGait::Idle, true);
+            }
+
+            bool changed = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            evaluatePose(kDt, changed);
+            const auto t1 = std::chrono::steady_clock::now();
+            evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+            const MotionMatchingTelemetry mt = liveMotionMatchingTelemetry();
+            if (mt.searchCount > prevSearchCount) {
+                searchUsSum += mt.lastSearchUs;
+                pruneSum += mt.lastPrunedPct;
+                costSum += mt.lastMatchCost;
+                ++searchSamples;
+                prevSearchCount = mt.searchCount;
+            }
+            if (!mt.activeClipName.empty()) {
+                uniqClips.insert(mt.activeClipName);
+                uniqDirs.insert(extractDirBucket(mt.activeClipName));
+            }
+            uint8_t curStyle = 0u;
+            if (motionDb_ && mt.activeClipIndex < motionDb_->clipCount()) {
+                curStyle = motionDb_->clips()[mt.activeClipIndex].styleId;
+                uniqStyles.insert(curStyle);
+            }
+            if (handrailLastActive_) { ++railFrames; }
+
+            const float stepDeg = lastMaxBoneStepDeg_;
+            const float accelDeg = (f > 1u) ? std::abs(stepDeg - prevStep) : 0.0f;
+            prevStep = stepDeg;
+
+            auto& fs = m.frames[f];
+            fs.timeSec = ft;
+            fs.posX = rootWorldPos_.x;
+            fs.posY = rootWorldPos_.y;
+            fs.posZ = rootWorldPos_.z;
+            fs.rootYawDeg = rootWorldYawDeg_;
+            fs.simSpeedMps = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
+            fs.simToRootLagMm = motionLastSimRootLagMm_;
+            fs.matchCost = mt.lastMatchCost;
+            fs.searchUs = mt.lastSearchUs;
+            fs.prunedPct = mt.lastPrunedPct;
+            fs.maxBoneStepDeg = stepDeg;
+            fs.footSlideMm = sampleLockedFootSlideMm();
+            fs.leanPitchDeg = inertialPitchRad_ * kRadToDeg;
+            fs.bankRollDeg = inertialBankRad_ * kRadToDeg;
+            fs.activeClipId = mt.activeClipIndex;
+            fs.handrailSide = handrailLastActive_ ? handrailLastSide_ : -1;
+            fs.styleId = curStyle;
+            fs.gait = static_cast<uint8_t>(simBone_.activeGait);
+
+            if (f > 1u) {
+                m.maxBoneStepDeg = std::max(m.maxBoneStepDeg, stepDeg);
+                m.peakAccelDeg = std::max(m.peakAccelDeg, accelDeg);
+            }
+            m.maxSimToRootLagMm = std::max(m.maxSimToRootLagMm, fs.simToRootLagMm);
+            m.maxSpeedMps = std::max(m.maxSpeedMps, fs.simSpeedMps);
+            m.totalFootSlideMm += fs.footSlideMm;
+            m.maxFootErrMm = std::max(m.maxFootErrMm, terrainLastMaxFootErrMm_);
+        }
+        const MotionMatchingTelemetry endMt = liveMotionMatchingTelemetry();
+        m.uniqueClipsMatched = static_cast<uint32_t>(uniqClips.size());
+        m.uniqueDirectionsMatched = static_cast<uint32_t>(uniqDirs.size());
+        m.uniqueStylesMatched = static_cast<uint32_t>(uniqStyles.size());
+        m.clipSwitches = endMt.clipSwitchCount;
+        m.deadBlendCuts = ozzRuntime_.deadBlendStatus().cutCount;
+        m.meanMatchCost = searchSamples > 0u ? static_cast<float>(costSum / searchSamples) : 0.0f;
+        m.meanSearchUs = searchSamples > 0u ? static_cast<float>(searchUsSum / searchSamples) : 0.0f;
+        m.meanPrunedPct = searchSamples > 0u ? static_cast<float>(pruneSum / searchSamples) : 0.0f;
+        m.totalDistanceM = rootTotalDistanceMeters_;
+        m.handrailActiveDutyPct = 100.0f * static_cast<float>(railFrames) / static_cast<float>(kFrames);
+        m.meanEvalUs = static_cast<float>(evalUsSum / static_cast<double>(kFrames));
+        m.matchedClipNames.assign(uniqClips.begin(), uniqClips.end());
+        std::sort(m.matchedClipNames.begin(), m.matchedClipNames.end());
+        results.push_back(std::move(m));
+    }
+
+    // Restore full live state cleanly
+    controls_ = savedControls;
+    syncMotionSynthesisBackendFromControls();
+    animTimeSeconds_ = savedAnimTime;
+    clipTimeSeconds_ = savedClipTime;
+    smTimelineTimeSec_ = savedSmTimelineTime;
+    smTimelineLoopCount_ = savedSmLoopCount;
+    smHeadingYawDeg_ = savedSmHeading;
+    smCurrent_ = savedSmCurrent;
+    smOutgoing_ = savedSmOutgoing;
+    smHasOutgoing_ = savedSmHasOutgoing;
+    smBlendActive_ = savedSmBlendActive;
+    smBlendElapsedSec_ = savedSmBlendElapsed;
+    smBlendDurationSec_ = savedSmBlendDur;
+    rootWorldPos_ = savedRootPos;
+    rootWorldVel_ = savedRootVel;
+    rootWorldYawDeg_ = savedRootYaw;
+    rootSmoothedSpeedMps_ = savedRootSpeed;
+    rootTotalDistanceMeters_ = savedRootDist;
+    runwayPhase_ = savedRunwayPhase;
+    runwayPhaseElapsedSec_ = savedRunwayElapsed;
+    runwayLapCount_ = savedRunwayLaps;
+    rootPathPhaseLabel_ = savedPathLabel;
+    hasGazeCameraWorldPos_ = savedHasGazeCam;
+    gazeCameraWorldPos_ = savedGazeCam;
+    clearMotionControlLiveInput();
+    simBone_.reset(rootWorldPos_, rootWorldYawDeg_ * kDegToRad);
+    ozzRuntime_.resetDeadBlend();
+    footLockResetPending_ = true;
+    smpResetPending_ = true;
+    softBodyResetPending_ = true;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+    bool dummyChanged = false;
+    evaluatePose(0.0f, dummyChanged);
+    return results;
+}
+
 std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scene& scene)
 {
     auto tryDirStem = [](const std::filesystem::path& dir, const std::string& stem) -> std::filesystem::path {
@@ -7225,6 +8023,26 @@ bool CharacterRigSubsystem::loadRigManifest(
 
     // M4.1 Locate animation clip search folder & bind/load active .mcanim.bin / .ozz clip
     animationsSearchDir_ = mcDir / "Animations";
+    // M6.2 Auto-discover unified Motion Matching Database (.mcmdb.bin) under Animations/MotionDB
+    {
+        std::error_code mdbEc;
+        const std::filesystem::path motionDbDir = animationsSearchDir_ / "MotionDB";
+        if (std::filesystem::is_directory(motionDbDir, mdbEc)) {
+            std::filesystem::path dbCandidate = motionDbDir / "AnnieMotionDB.mcmdb.bin";
+            if (!std::filesystem::is_regular_file(dbCandidate, mdbEc)) {
+                dbCandidate.clear();
+                for (const auto& ent : std::filesystem::directory_iterator(motionDbDir, mdbEc)) {
+                    if (ent.is_regular_file(mdbEc) && ent.path().filename().string().ends_with(".mcmdb.bin")) {
+                        dbCandidate = ent.path();
+                        break;
+                    }
+                }
+            }
+            if (!dbCandidate.empty()) {
+                (void)loadMotionMatchingDatabase(dbCandidate);
+            }
+        }
+    }
     // M4.5B Initialize default state-to-clip bindings & timeline if requested
     initDefaultStateMachineBindings();
     rebindClipBankToSkeleton();
@@ -9217,11 +10035,10 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     motionControlLastActive_ = motionControlActive;
     MotionSynthesisFrame motionSynthFrame{};
     bool hasDirectMotionSynthPose = false;
+    bool motionSynthUsingDirectClip = false;
     if (motionControlActive) {
-        if (!motionSynthesisBackend_) {
-            motionSynthesisBackend_ = std::make_unique<StateMachineMotionSynthesisAdapter>();
-        }
-        motionLastBackendName_ = motionSynthesisBackend_->name();
+        syncMotionSynthesisBackendFromControls();
+        motionLastBackendName_ = motionSynthesisBackend_ ? motionSynthesisBackend_->name() : motionLastBackendName_;
         const float dtCtrl = (dtSeconds > 1e-5f) ? std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 15.0f) : 0.0f;
         const bool motionDidReset = (motionControlLastMode_ != controls_.motionControlMode ||
             !simBone_.initialized ||
@@ -9353,18 +10170,36 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         mQuery.terrainSlopePitchRad = inertialLastSlopePitchDeg_ * kDegToRad;
 
         // Populate 15-D live pose feature feedback in character root-local frame from previous evaluated world pose
+        const float rYaw = rootWorldYawDeg_ * kDegToRad;
+        const float cY = std::cos(rYaw);
+        const float sY = std::sin(rYaw);
+        const float3 refVelW = (std::hypot(rootWorldVel_.x, rootWorldVel_.z) > 1e-3f) ? rootWorldVel_ : simBone_.worldVel;
+        const float3 rootVelLocal(
+            refVelW.x * cY - refVelW.z * sY,
+            0.0f,
+            refVelW.x * sY + refVelW.z * cY);
+        mQuery.hipVelLocal = rootVelLocal;
+        if (bLFoot_ >= 0 && bRFoot_ >= 0 &&
+            static_cast<size_t>(bLFoot_) < bones_.size() &&
+            static_cast<size_t>(bRFoot_) < bones_.size()) {
+            mQuery.leftFootPosLocal = matrixTranslation(bones_[bLFoot_].restWorld);
+            mQuery.rightFootPosLocal = matrixTranslation(bones_[bRFoot_].restWorld);
+        }
         if (poseEvaluated_ && bLFoot_ >= 0 && bRFoot_ >= 0 && bPelvis_ >= 0 &&
             static_cast<size_t>(bLFoot_) < currentWorldMats_.size() &&
             static_cast<size_t>(bRFoot_) < currentWorldMats_.size() &&
             static_cast<size_t>(bPelvis_) < currentWorldMats_.size()) {
-            const float rYaw = rootWorldYawDeg_ * kDegToRad;
-            const float cY = std::cos(rYaw);
-            const float sY = std::sin(rYaw);
             auto toRootLocal = [&](const float3& pW) -> float3 {
                 const float dx = pW.x - rootWorldPos_.x;
-                const float dy = pW.y - rootWorldPos_.y;
+                const float dy = std::clamp(pW.y - rootWorldPos_.y - lastProceduralLiftMeters_, -0.10f, 1.50f);
                 const float dz = pW.z - rootWorldPos_.z;
                 return float3(dx * cY - dz * sY, dy, dx * sY + dz * cY);
+            };
+            auto clampVel3 = [](const float3& v, float maxAbs) -> float3 {
+                return float3(
+                    std::clamp(v.x, -maxAbs, maxAbs),
+                    std::clamp(v.y, -maxAbs * 0.5f, maxAbs * 0.5f),
+                    std::clamp(v.z, -maxAbs, maxAbs));
             };
             const float3 fl = toRootLocal(matrixTranslation(currentWorldMats_[bLFoot_]));
             const float3 fr = toRootLocal(matrixTranslation(currentWorldMats_[bRFoot_]));
@@ -9373,9 +10208,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             mQuery.rightFootPosLocal = fr;
             if (motionPrevPoseFeaturesValid_ && dtCtrl > 1e-5f) {
                 const float invD = 1.0f / dtCtrl;
-                mQuery.leftFootVelLocal = (fl - motionPrevFootLocalL_) * invD;
-                mQuery.rightFootVelLocal = (fr - motionPrevFootLocalR_) * invD;
-                mQuery.hipVelLocal = (hp - motionPrevHipLocal_) * invD;
+                mQuery.leftFootVelLocal = clampVel3((fl - motionPrevFootLocalL_) * invD, 3.8f);
+                mQuery.rightFootVelLocal = clampVel3((fr - motionPrevFootLocalR_) * invD, 3.8f);
+                mQuery.hipVelLocal = clampVel3((hp - motionPrevHipLocal_) * invD, 2.5f) + rootVelLocal;
             }
             motionPrevFootLocalL_ = fl;
             motionPrevFootLocalR_ = fr;
@@ -9389,12 +10224,40 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             std::chrono::steady_clock::now() - mbT0).count();
         if (backendOk) {
             motionLastBackendCost_ = motionSynthFrame.matchCost;
+            if (classicMmBackendPtr_ != nullptr) {
+                const auto& mmt = classicMmBackendPtr_->telemetry();
+                motionLastMatchedClipName_ = mmt.activeClipName;
+                motionLastMatchedClipTimeSec_ = mmt.activeClipTimeSec;
+                motionLastSearchUs_ = mmt.lastSearchUs;
+                motionLastPrunedPct_ = mmt.lastPrunedPct;
+                motionLastClipSwitchCount_ = mmt.clipSwitchCount;
+                motionLastSearchCount_ = mmt.searchCount;
+            }
             if (motionSynthFrame.writesDirectCorePose && !motionSynthFrame.coreBoneIndices.empty()) {
                 hasDirectMotionSynthPose = true;
                 if (motionSynthFrame.poseCutTriggered && controls_.deadBlendingEnabled && ozzRuntime_.isReady()) {
                     ozzRuntime_.triggerDeadBlend(
                         motionSynthFrame.suggestedBlendHalflifeSec,
                         controls_.deadBlendDurationSec);
+                }
+            } else if (motionSynthFrame.selectedClipId != UINT32_MAX) {
+                // M6.2 Direct DB Clip & Arbitrary Timestamp Dispatch (Single-Sample ozz + SoA Dead Blending!)
+                if (const BoundAnimClip* mmBound = resolveMotionDbClip(motionSynthFrame.selectedClipId)) {
+                    motionSynthUsingDirectClip = true;
+                    if (motionSynthFrame.poseCutTriggered && controls_.deadBlendingEnabled && ozzRuntime_.isReady()) {
+                        ozzRuntime_.triggerDeadBlend(
+                            motionSynthFrame.suggestedBlendHalflifeSec,
+                            controls_.deadBlendDurationSec);
+                    }
+                    smCurrent_.state = motionSynthFrame.recommendedState;
+                    smCurrent_.bound = mmBound;
+                    smCurrent_.clipTimeSec = motionSynthFrame.selectedClipTimeSec;
+                    smCurrent_.loop = motionSynthFrame.selectedClipLoop;
+                    smCurrent_.playbackSpeed = motionSynthFrame.recommendedPlaybackSpeed;
+                    smCurrent_.turnYawDeltaDeg = 0.0f;
+                    smBlendActive_ = false;
+                    smHasOutgoing_ = false;
+                    smBlendFromSnapshotActive_ = false;
                 }
             } else {
                 if (motionSynthFrame.recommendedState != smCurrent_.state || motionSynthFrame.poseCutTriggered) {
@@ -14199,7 +15062,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     }
                 }
             }
-        } else {
+        } else if (!motionSynthUsingDirectClip) {
             if (controls_.clipPlaying && smCurrent_.bound != nullptr && smCurrent_.bound->clip) {
                 smCurrent_.clipTimeSec = smCurrent_.bound->clip->wrapOrClampTime(
                     smCurrent_.clipTimeSec + dtSeconds * clipSpeed * smCurrent_.playbackSpeed,
