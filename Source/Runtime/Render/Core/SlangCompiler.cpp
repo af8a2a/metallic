@@ -636,6 +636,7 @@ void visitShaderRequestIdentity(const SlangShaderDesc& desc, SlangShaderDebugMod
     text(target.id);
     value(target.revision);
     value(static_cast<uint8_t>(sceneWorkingColorSpace()));
+    value(static_cast<uint8_t>(nrdColorSpaceMode()));
     text(SLANG_VERSION_NUMERIC);
     value(static_cast<int32_t>(optimizationLevel));
     text("spirv-direct");
@@ -747,6 +748,7 @@ uint64_t moduleIRCacheHash(const SlangShaderDesc& desc, SlangShaderDebugMode deb
     text(target.id);
     value(target.revision);
     value(static_cast<uint8_t>(sceneWorkingColorSpace()));
+    value(static_cast<uint8_t>(nrdColorSpaceMode()));
     text(SLANG_VERSION_NUMERIC);
     text(spGetBuildTagString());
     value(static_cast<int32_t>(optimizationLevel));

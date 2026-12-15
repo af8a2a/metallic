@@ -10,6 +10,7 @@
 namespace metallic::render {
 
 enum class SceneWorkingColorSpace : uint8_t { LinearRec709, ACEScg };
+enum class NRDColorSpaceMode : uint8_t { WorkingSpace, LinearRec709Adapter };
 enum class ColorPrimaries : uint8_t { Rec709, ACESAP1, ACESAP0, Rec2020 };
 enum class WhitePoint : uint8_t { D65, ACESD60 };
 enum class TransferFunction : uint8_t { Linear, sRGB };
@@ -44,6 +45,34 @@ inline SceneWorkingColorSpace sceneWorkingColorSpace()
         throw std::invalid_argument("METALLIC_WORKING_COLOR_SPACE must be acescg or rec709");
     }();
     return space;
+}
+
+// Immutable process-wide selection for NRD radiance transport and luminance
+// weights: "working" (default, AP1 passthrough under ACEScg) or "rec709"
+// (linear Rec.709 adapter for vendor comparison/compatibility). Under rec709
+// working space both modes transport linear Rec.709.
+inline NRDColorSpaceMode parseNRDColorSpaceMode(std::string_view value)
+{
+    if (value == "working") { return NRDColorSpaceMode::WorkingSpace; }
+    if (value == "rec709") { return NRDColorSpaceMode::LinearRec709Adapter; }
+    throw std::invalid_argument("METALLIC_NRD_COLOR_SPACE must be working or rec709");
+}
+
+inline NRDColorSpaceMode nrdColorSpaceMode()
+{
+    static const auto mode = [] {
+        const char* value = std::getenv("METALLIC_NRD_COLOR_SPACE");
+        if (value == nullptr || value[0] == '\0') { return NRDColorSpaceMode::WorkingSpace; }
+        return parseNRDColorSpaceMode(value);
+    }();
+    return mode;
+}
+
+inline bool nrdUsesAP1WorkingColor(
+    SceneWorkingColorSpace workingSpace = sceneWorkingColorSpace(),
+    NRDColorSpaceMode mode = nrdColorSpaceMode()) noexcept
+{
+    return workingSpace == SceneWorkingColorSpace::ACEScg && mode == NRDColorSpaceMode::WorkingSpace;
 }
 
 inline bool parseColorSpace(std::string_view name, ColorSpaceDesc& space)

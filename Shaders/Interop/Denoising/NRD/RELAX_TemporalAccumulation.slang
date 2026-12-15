@@ -469,12 +469,12 @@ void Preload(uint2 sharedPos, int2 globalPos)
 
     // Computing 2nd moments of input noisy luminance
 #if( NRD_SPEC )
-    float specular1stMoment = Color::Luminance(specularIllumination.rgb);
+    float specular1stMoment = _NRD_Luminance(specularIllumination.rgb);
     float specular2ndMoment = specular1stMoment * specular1stMoment;
 #endif
 
 #if( NRD_DIFF )
-    float diffuse1stMoment = Color::Luminance(diffuseIllumination.rgb);
+    float diffuse1stMoment = _NRD_Luminance(diffuseIllumination.rgb);
     float diffuse2ndMoment = diffuse1stMoment * diffuse1stMoment;
 #endif
 

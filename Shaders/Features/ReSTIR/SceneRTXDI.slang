@@ -301,8 +301,10 @@ void sceneRtxdiMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     // NRD denoises the attenuated lighting signals. Its composite adds this
     // emissive guide, which carries in-scattering exactly once.
     gEmissive[pixel] = float4((aerial.transmittance * surface.emissive + aerial.radiance) * physicalExposure, nrdInversePreExposure);
-    // RELAX accepts half-float Rec.709 radiance. Apply the same pre-exposure
-    // to both signals before frontend sanitization; hit distance is unchanged.
+    // RELAX accepts half-float radiance in the active NRD transport space
+    // (working AP1 by default, or linear Rec.709 under METALLIC_NRD_COLOR_SPACE=rec709).
+    // Apply the same pre-exposure to both signals before frontend sanitization;
+    // hit distance is unchanged.
     noisyDiffuse *= physicalExposure / nrdInversePreExposure;
     noisySpecular *= physicalExposure / nrdInversePreExposure;
     color *= physicalExposure;

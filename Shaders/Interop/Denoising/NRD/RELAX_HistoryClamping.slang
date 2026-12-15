@@ -130,7 +130,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
                 specularResponsiveFirstMomentYCoCg += specularSampleYCoCg;
                 specularResponsiveSecondMomentYCoCg += specularSampleYCoCg * specularSampleYCoCg;
 
-                float specularNoisyLuminance = Color::Luminance(specularNoisySample.rgb);
+                float specularNoisyLuminance = _NRD_Luminance(specularNoisySample.rgb);
                 specularNoisyFirstMoment += specularNoisySample.rgb;
                 specularNoisySecondMoment += specularNoisyLuminance * specularNoisyLuminance;
             #endif
@@ -139,7 +139,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
                 diffuseResponsiveFirstMomentYCoCg += diffuseSampleYCoCg;
                 diffuseResponsiveSecondMomentYCoCg += diffuseSampleYCoCg * diffuseSampleYCoCg;
 
-                float diffuseNoisyLuminance = Color::Luminance(diffuseNoisySample.rgb);
+                float diffuseNoisyLuminance = _NRD_Luminance(diffuseNoisySample.rgb);
                 diffuseNoisyFirstMoment += diffuseNoisySample.rgb;
                 diffuseNoisySecondMoment += diffuseNoisyLuminance * diffuseNoisyLuminance;
             #endif
@@ -190,7 +190,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
 
     // History acceleration based on (responsive - normal)
     // Decreased 3x for specular since specular reprojection logic already has a set of various history rejection heuristics that diffuse does not have
-    float specularHistoryDifferenceL = 0.33 * RELAX_ANTILAG_ACCELERATION_AMOUNT_SCALE * gHistoryAccelerationAmount * Color::Luminance(abs(specularResponsiveCenter.rgb - specularIlluminationAnd2ndMoment.rgb));
+    float specularHistoryDifferenceL = 0.33 * RELAX_ANTILAG_ACCELERATION_AMOUNT_SCALE * gHistoryAccelerationAmount * _NRD_Luminance(abs(specularResponsiveCenter.rgb - specularIlluminationAnd2ndMoment.rgb));
 
     // History acceleration amount should be proportional to history clamping amount
     specularHistoryDifferenceL *= specClampingFactor;
@@ -201,13 +201,13 @@ void Preload(uint2 sharedPos, int2 globalPos)
 
     // Using color space distance from responsive history to averaged noisy input to accelerate history
     float3 specularColorDistanceToNoisyInput = specularNoisyFirstMoment.rgb - specularResponsiveCenter;
-    float specularColorDistanceToNoisyInputL = Color::Luminance(abs(specularColorDistanceToNoisyInput));
+    float specularColorDistanceToNoisyInputL = _NRD_Luminance(abs(specularColorDistanceToNoisyInput));
     float3 specularColorAcceleration = (specularColorDistanceToNoisyInputL == 0) ? 0.0 : specularColorDistanceToNoisyInput * specularHistoryDifferenceL / specularColorDistanceToNoisyInputL;
 
     // Preventing overshooting and noise amplification by making sure luminance of accelerated responsive history
     // does not move beyond luminance of noisy input,
     // or does not move back from noisy input
-    float specularColorAccelerationL = Color::Luminance(abs(specularColorAcceleration.rgb));
+    float specularColorAccelerationL = _NRD_Luminance(abs(specularColorAcceleration.rgb));
     float specularColorAccelerationRatio = (specularColorAccelerationL == 0) ? 0 : specularColorDistanceToNoisyInputL / specularColorAccelerationL;
     if (specularColorAccelerationRatio < 1.0)
         specularColorAcceleration *= specularColorAccelerationRatio;
@@ -219,8 +219,8 @@ void Preload(uint2 sharedPos, int2 globalPos)
     outSpecularResponsive.rgb += specularColorAcceleration;
 
     // Calculating possibility for history reset
-    float specularL = Color::Luminance(specularIlluminationAnd2ndMoment.rgb);
-    float specularNoisyInputL = Color::Luminance(specularNoisyFirstMoment.rgb);
+    float specularL = _NRD_Luminance(specularIlluminationAnd2ndMoment.rgb);
+    float specularNoisyInputL = _NRD_Luminance(specularNoisyFirstMoment.rgb);
     float noisyspecularTemporalSigma = gHistoryResetTemporalSigmaScale * sqrt(max(0.0f, specularNoisySecondMoment - specularNoisyInputL * specularNoisyInputL));
     float noisyspecularSpatialSigma = gHistoryResetSpatialSigmaScale * specularResponsiveSigmaYCoCg.x;
     float specularHistoryResetAmount = 0.5 * gHistoryResetAmount * max(0, abs(specularL - specularNoisyInputL) - noisyspecularSpatialSigma - noisyspecularTemporalSigma) / (1.0e-6 + max(specularL, specularNoisyInputL) + noisyspecularSpatialSigma + noisyspecularTemporalSigma);
@@ -232,7 +232,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
     outSpecularResponsive.rgb = lerp(outSpecularResponsive.rgb, specNoisy, specularHistoryResetAmount);
 
     // 2nd moment correction
-    float outSpecularL = Color::Luminance(outSpecular.rgb);
+    float outSpecularL = _NRD_Luminance(outSpecular.rgb);
     float specularMomentCorrection = (outSpecularL * outSpecularL - specularL * specularL);
 
     outSpecular.a += specularMomentCorrection;
@@ -292,7 +292,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
         diffClampingFactor = 1.0;
 
     // History acceleration based on (responsive - normal)
-    float diffuseHistoryDifferenceL = RELAX_ANTILAG_ACCELERATION_AMOUNT_SCALE * gHistoryAccelerationAmount * Color::Luminance(abs(diffuseResponsiveCenter - diffuseIlluminationAnd2ndMoment.rgb));
+    float diffuseHistoryDifferenceL = RELAX_ANTILAG_ACCELERATION_AMOUNT_SCALE * gHistoryAccelerationAmount * _NRD_Luminance(abs(diffuseResponsiveCenter - diffuseIlluminationAnd2ndMoment.rgb));
 
     // History acceleration amount should be proportional to history clamping amount
     diffuseHistoryDifferenceL *= diffClampingFactor;
@@ -303,13 +303,13 @@ void Preload(uint2 sharedPos, int2 globalPos)
 
     // Using color space distance from responsive history to averaged noisy input to accelerate history
     float3 diffuseColorDistanceToNoisyInput = diffuseNoisyFirstMoment.rgb - diffuseResponsiveCenter;
-    float diffuseColorDistanceToNoisyInputL = Color::Luminance(abs(diffuseColorDistanceToNoisyInput));
+    float diffuseColorDistanceToNoisyInputL = _NRD_Luminance(abs(diffuseColorDistanceToNoisyInput));
     float3 diffuseColorAcceleration = (diffuseColorDistanceToNoisyInputL == 0) ? 0.0 : diffuseColorDistanceToNoisyInput * diffuseHistoryDifferenceL / diffuseColorDistanceToNoisyInputL;
 
     // Preventing overshooting and noise amplification by making sure luminance of accelerated responsive history
     // does not move beyond luminance of noisy input,
     // or does not move back from noisy input
-    float diffuseColorAccelerationL = Color::Luminance(abs(diffuseColorAcceleration.rgb));
+    float diffuseColorAccelerationL = _NRD_Luminance(abs(diffuseColorAcceleration.rgb));
     float diffuseColorAccelerationRatio = (diffuseColorAccelerationL == 0) ? 0 : diffuseColorDistanceToNoisyInputL / diffuseColorAccelerationL;
     if (diffuseColorAccelerationRatio < 1.0)
         diffuseColorAcceleration *= diffuseColorAccelerationRatio;
@@ -321,8 +321,8 @@ void Preload(uint2 sharedPos, int2 globalPos)
     outDiffuseResponsive.rgb += diffuseColorAcceleration;
 
     // Calculating possibility for history reset
-    float diffuseL = Color::Luminance(diffuseIlluminationAnd2ndMoment.rgb);
-    float diffuseNoisyInputL = Color::Luminance(diffuseNoisyFirstMoment.rgb);
+    float diffuseL = _NRD_Luminance(diffuseIlluminationAnd2ndMoment.rgb);
+    float diffuseNoisyInputL = _NRD_Luminance(diffuseNoisyFirstMoment.rgb);
     float noisydiffuseTemporalSigma = gHistoryResetTemporalSigmaScale * sqrt(max(0.0f, diffuseNoisySecondMoment - diffuseNoisyInputL * diffuseNoisyInputL));
     float noisydiffuseSpatialSigma = gHistoryResetSpatialSigmaScale * diffuseResponsiveSigmaYCoCg.x;
     float diffuseHistoryResetAmount = gHistoryResetAmount * max(0, abs(diffuseL - diffuseNoisyInputL) - noisydiffuseSpatialSigma - noisydiffuseTemporalSigma) / (1.0e-6 + max(diffuseL, diffuseNoisyInputL) + noisydiffuseSpatialSigma + noisydiffuseTemporalSigma);
@@ -333,7 +333,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
     outDiffuseResponsive.rgb = lerp(outDiffuseResponsive.rgb, diffNoisy, diffuseHistoryResetAmount);
 
     // 2nd moment correction
-    float outDiffuseL = Color::Luminance(outDiffuse.rgb);
+    float outDiffuseL = _NRD_Luminance(outDiffuse.rgb);
     float diffuseMomentCorrection = (outDiffuseL * outDiffuseL - diffuseL * diffuseL);
 
     outDiffuse.a += diffuseMomentCorrection;
