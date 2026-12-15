@@ -2434,6 +2434,11 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
             std::string rigActLog;
             (void)subsystemHost_.activate(render::CharacterRigSubsystem::kSubsystemId, rigActLog);
             if (auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>()) {
+                const auto initMc = initialCharacterRigControls_->motionControlMode;
+                if (initMc == render::CharacterMotionControlMode::ThirdPersonPlay ||
+                    initMc == render::CharacterMotionControlMode::StrafeLockOn) {
+                    pendingAutoPlayControl_ = true;
+                }
                 rig->setControls(*initialCharacterRigControls_);
                 if (!initialCharacterRigControls_->animationClipPath.empty()) {
                     const bool wantClip = initialCharacterRigControls_->posePreset == render::CharacterPosePreset::AnimationClip;

@@ -187,11 +187,11 @@ struct MotionDbClipInfo {
 };
 
 struct MotionMatchingSearchConfig {
-    CharacterMotionStyle preferredStyle = CharacterMotionStyle::AutoAll;
+    CharacterMotionStyle preferredStyle = CharacterMotionStyle::Runway;
     float trajectoryWeight = 1.35f;
     float poseWeight = 1.00f;
-    float continuationBias = 0.22f;       // Discount for staying on current clip frame (prevents thrashing)
-    float searchIntervalSec = 0.08f;      // Default 12.5 Hz cadence (overridden immediately on sharp inputs!)
+    float continuationBias = 0.32f;       // Proportional + additive hysteresis favoring current clip stability
+    float searchIntervalSec = 0.10f;      // Default 10 Hz cadence (overridden immediately on sharp inputs!)
     float styleMismatchPenalty = 3.60f;   // Soft penalty so non-preferred styles still cover missing directions
     bool allowDodgeMatching = false;      // Opt-in for agile step dodges on extreme bursts
 };
@@ -448,8 +448,11 @@ public:
         currentClipTimeSec_ = 0.0f;
         searchTimerSec_ = 0.0f;
         cutCooldownSec_ = 0.0f;
+        stepCommitTimerSec_ = 0.0f;
+        idleSettledSec_ = 0.0f;
         lastStyle_ = cfg_.preferredStyle;
         lastGait_ = CharacterMotionGait::Idle;
+        lastStrafeMode_ = false;
         telemetry_ = MotionMatchingTelemetry{};
         if (db_ && db_->isLoaded()) {
             telemetry_.dbLoaded = true;
@@ -476,11 +479,33 @@ public:
         const float dt = std::max(query.dtSeconds, 0.0f);
         searchTimerSec_ += dt;
         cutCooldownSec_ = std::max(0.0f, cutCooldownSec_ - dt);
+        stepCommitTimerSec_ = std::max(0.0f, stepCommitTimerSec_ - dt);
 
         // Advance active clip playback time continuously between searches
         const auto& clips = db_->clips();
         const auto& activeClipBefore = clips[std::min(currentClipIndex_, static_cast<uint32_t>(clips.size() - 1u))];
-        const float playSpeedBefore = computePlaybackSpeed(activeClipBefore, query.simSpeedMps);
+        const bool activeWasIdle = (activeClipBefore.gait == MotionDbGaitTag::Idle);
+        const bool activeWasStepping = (activeClipBefore.gait == MotionDbGaitTag::Walk ||
+            activeClipBefore.gait == MotionDbGaitTag::Run ||
+            activeClipBefore.gait == MotionDbGaitTag::Sprint);
+        if (activeWasIdle && query.simSpeedMps < 0.06f && query.desiredSpeedMps < 0.06f) {
+            idleSettledSec_ = std::min(idleSettledSec_ + dt, 5.0f);
+        } else {
+            idleSettledSec_ = 0.0f;
+        }
+
+        // Minimum single-step commitment (~0.32s): if a quick tap launched Walk, finish one crisp
+        // half-stride step instead of aborting back to Idle mid-lift and hover-sliding!
+        const bool holdStepCommitment = activeWasStepping && stepCommitTimerSec_ > 0.0f &&
+            query.gait == CharacterMotionGait::Idle;
+        MotionControlQuery effQuery = query;
+        if (holdStepCommitment) {
+            effQuery.gait = CharacterMotionGait::Walk;
+            effQuery.desiredSpeedMps = std::max(effQuery.desiredSpeedMps, 0.35f);
+            effQuery.forceResearch = false;
+        }
+
+        const float playSpeedBefore = computePlaybackSpeed(activeClipBefore, effQuery.simSpeedMps);
         currentClipTimeSec_ += dt * playSpeedBefore;
 
         bool clipEnded = false;
@@ -497,28 +522,34 @@ public:
         }
         currentFrameIndex_ = clipTimeToFrameIndex(activeClipBefore, currentClipTimeSec_);
 
-        // Decide whether to execute a database search this frame
+        // Decide whether to execute a database search this frame.
+        // Periodic searches wait for cutCooldownSec_ to expire so active SoA Dead Blends finish smoothly
+        // without mid-blend thrashing, while urgent gameplay changes bypass cooldown immediately.
         const bool styleChanged = (cfg_.preferredStyle != lastStyle_);
-        const bool gaitChanged = (query.gait != lastGait_);
+        const bool gaitChanged = (effQuery.gait != lastGait_);
+        const bool strafeChanged = (effQuery.strafeMode != lastStrafeMode_);
         const bool wantImmediateSearch =
-            query.resetState ||
-            query.forceResearch ||
+            effQuery.resetState ||
+            effQuery.forceResearch ||
             clipEnded ||
             styleChanged ||
             gaitChanged ||
+            strafeChanged ||
             (telemetry_.searchCount == 0u);
         const float cadence = std::clamp(cfg_.searchIntervalSec, 0.016f, 0.25f);
-        const bool doSearch = wantImmediateSearch || (searchTimerSec_ >= cadence);
+        const bool doSearch = wantImmediateSearch || (cutCooldownSec_ <= 0.0f && searchTimerSec_ >= cadence);
 
         bool triggeredCut = false;
         if (doSearch) {
+            const bool relaxHysteresis = effQuery.forceResearch || styleChanged || gaitChanged || strafeChanged;
             lastStyle_ = cfg_.preferredStyle;
-            lastGait_ = query.gait;
+            lastGait_ = effQuery.gait;
+            lastStrafeMode_ = effQuery.strafeMode;
             searchTimerSec_ = 0.0f;
 
             alignas(16) float qNorm[kMotionDbPaddedDim]{};
             alignas(16) float wSq[kMotionDbPaddedDim]{};
-            buildNormalizedQueryAndWeights(query, qNorm, wSq);
+            buildNormalizedQueryAndWeights(effQuery, qNorm, wSq);
 
             const auto t0 = std::chrono::steady_clock::now();
             const uint32_t prevClipIdx = currentClipIndex_;
@@ -527,10 +558,11 @@ public:
             uint32_t evaluated = 0u;
             float bestCost = std::numeric_limits<float>::max();
             const uint32_t bestFrame = runSimdAabbSearch(
-                query,
+                effQuery,
                 qNorm,
                 wSq,
                 clipEnded,
+                relaxHysteresis,
                 evaluated,
                 bestCost);
             const float searchUs = std::chrono::duration<float, std::micro>(
@@ -541,15 +573,27 @@ public:
             const float nextTimeSec = bm.clipTimeSec;
 
             const bool switchedClip = (nextClipIdx != prevClipIdx);
-            const float timeJump = std::abs(nextTimeSec - prevTimeSec);
-            const bool significantPhaseJump = (!switchedClip && timeJump > 0.16f);
+            float timeJump = std::abs(nextTimeSec - prevTimeSec);
+            if (!switchedClip && activeClipBefore.looping && activeClipBefore.durationSec > 1e-4f) {
+                timeJump = std::min(timeJump, std::abs(activeClipBefore.durationSec - timeJump));
+            }
+            const bool significantPhaseJump = (!switchedClip && timeJump > 0.28f);
 
             if (switchedClip || significantPhaseJump || clipEnded || telemetry_.searchCount == 0u) {
-                if ((switchedClip || significantPhaseJump) && telemetry_.searchCount > 0u &&
-                    (cutCooldownSec_ <= 0.0f || query.forceResearch || clipEnded)) {
+                // Guarantee EVERY post-init clip switch or phase jump triggers SoA Dead Blending
+                // (never silently hard-teleport to another clip while on cooldown!).
+                if ((switchedClip || significantPhaseJump || clipEnded) && telemetry_.searchCount > 0u) {
                     triggeredCut = true;
-                    cutCooldownSec_ = 0.09f;
+                    cutCooldownSec_ = 0.22f;
                     ++telemetry_.clipSwitchCount;
+                }
+                const auto& nextClip = clips[std::min(nextClipIdx, static_cast<uint32_t>(clips.size() - 1u))];
+                const bool enteringStepFromIdle = activeWasIdle &&
+                    (nextClip.gait == MotionDbGaitTag::Walk || nextClip.gait == MotionDbGaitTag::Run);
+                if (enteringStepFromIdle) {
+                    stepCommitTimerSec_ = 0.34f;
+                } else if (nextClip.gait == MotionDbGaitTag::Idle) {
+                    stepCommitTimerSec_ = 0.0f;
                 }
                 currentClipIndex_ = nextClipIdx;
                 currentFrameIndex_ = bestFrame;
@@ -594,8 +638,8 @@ public:
         outFrame.footContactProb = float2(curMeta.footContactL, curMeta.footContactR);
         outFrame.poseCutTriggered = triggeredCut;
         outFrame.suggestedBlendHalflifeSec = (curClip.gait == MotionDbGaitTag::Run || curClip.gait == MotionDbGaitTag::Sprint)
-            ? 0.085f
-            : 0.115f;
+            ? 0.095f
+            : 0.125f;
         outFrame.backendTag = "ClassicMotionMatching";
         outFrame.matchCost = telemetry_.lastMatchCost;
         outFrame.evalMicros = telemetry_.lastSearchUs;
@@ -634,9 +678,14 @@ private:
             return clip.frameStart;
         }
         const float u = std::clamp(timeSec / clip.durationSec, 0.0f, 1.0f);
-        const uint32_t localIdx = std::min(
+        uint32_t localIdx = std::min(
             clip.frameCount - 1u,
             static_cast<uint32_t>(std::lround(u * static_cast<float>(clip.frameCount - 1u))));
+        // Looping clips mark their duplicate final frame (frameCount - 1) as non-searchable;
+        // wrap cleanly to frame 0 so continuation hysteresis stays active seamlessly across every loop!
+        if (clip.looping && clip.frameCount > 2u && localIdx >= clip.frameCount - 1u) {
+            localIdx = 0u;
+        }
         return std::min(db_->frameCount() - 1u, clip.frameStart + localIdx);
     }
 
@@ -769,52 +818,112 @@ private:
     float computeFrameSemanticPenalty(
         const MotionControlQuery& query,
         const MotionDbFrameMeta& fm,
-        const MotionDbClipInfo& clip) const
+        const MotionDbClipInfo& clip,
+        bool hasActiveClip,
+        uint8_t activeStyleId,
+        MotionDbGaitTag activeGaitTag,
+        bool activeMirrored,
+        bool activeCurveMode,
+        float activeMoveAngleDeg) const
     {
         float pen = 0.0f;
 
-        // 1. Style preference soft bias
+        // 1. Style preference & same-style temporal cohesion (prevents cross-pack upper-body arm ping-pong!)
         if (cfg_.preferredStyle != CharacterMotionStyle::AutoAll) {
             const uint8_t targetStyleId = static_cast<uint8_t>(static_cast<uint32_t>(cfg_.preferredStyle) - 1u);
             if (fm.styleId != targetStyleId) {
                 pen += std::max(0.0f, cfg_.styleMismatchPenalty);
             }
+        } else if (hasActiveClip && fm.styleId != activeStyleId && clip.gait == activeGaitTag) {
+            pen += 2.40f;
         }
 
-        // 2. Strafe vs Curved-Arc coherence
+        // 1b. Anti-mirror-flutter guard: switching between X_F and X_F_Mir changes zero direction, speed, or style;
+        // suppress pointless half-stride mirror ping-pong during steady straight locomotion!
+        if (hasActiveClip &&
+            clip.styleId == activeStyleId &&
+            clip.gait == activeGaitTag &&
+            clip.curveMode == activeCurveMode &&
+            clip.mirrored != activeMirrored &&
+            std::abs(clip.moveAngleDeg - activeMoveAngleDeg) < 10.0f) {
+            pen += 2.20f;
+        }
+
+        // 2. Strafe vs Free Third-Person coherence
+        const float absYawErrDeg = std::abs(query.headingErrorRad) * (180.0f / kMotionPi);
         if (query.strafeMode && clip.curveMode) {
             pen += 2.2f;
-        } else if (!query.strafeMode && !clip.curveMode &&
-                   (clip.gait == MotionDbGaitTag::Walk || clip.gait == MotionDbGaitTag::Run) &&
-                   std::abs(clip.moveAngleDeg) > 105.0f) {
-            // In free third-person play, avoid accidental moonwalking backward unless explicitly reversing
-            pen += 1.4f;
         }
 
-        // 3. Gait consistency guard (prevents Idle/stationary-Turn leaking into active locomotion or Sprint!)
-        const bool isMovingFast = (query.simSpeedMps > 0.25f || query.desiredSpeedMps > 0.25f);
-        if (isMovingFast && clip.gait == MotionDbGaitTag::Idle) {
-            pen += 5.0f;
-        } else if ((query.simSpeedMps > 0.35f || query.desiredSpeedMps > 0.35f) && clip.gait == MotionDbGaitTag::Turn) {
-            // Stationary in-place pivot turns must never trigger while actively walking/running forward!
-            pen += 6.0f;
-        } else if (!isMovingFast && query.simSpeedMps < 0.10f && query.desiredSpeedMps < 0.10f) {
-            const float absYawErrDeg = std::abs(query.headingErrorRad) * (180.0f / kMotionPi);
+        // 3. Gait consistency guard (strictly isolates Idle/Walk/Run/Sprint/Turn!)
+        const bool isMoving = (query.simSpeedMps > 0.20f || query.desiredSpeedMps > 0.12f);
+        const bool isActivelyCommandingMove = (query.desiredSpeedMps >= 0.08f || query.simSpeedMps >= 0.14f);
+        if (clip.gait == MotionDbGaitTag::Turn) {
+            if (isActivelyCommandingMove) {
+                pen += 14.0f;
+            } else if (absYawErrDeg < 55.0f) {
+                pen += 5.5f;
+            }
+        } else if (isMoving && clip.gait == MotionDbGaitTag::Idle) {
+            pen += 8.0f;
+        } else if (!isMoving && query.simSpeedMps < 0.12f && query.desiredSpeedMps < 0.06f) {
             if (clip.gait == MotionDbGaitTag::Walk || clip.gait == MotionDbGaitTag::Run || clip.gait == MotionDbGaitTag::Sprint) {
-                pen += 4.5f;
-            } else if (clip.gait == MotionDbGaitTag::Turn && absYawErrDeg < 45.0f) {
-                pen += 3.5f;
+                pen += 8.0f;
             }
         }
         if (query.gait == CharacterMotionGait::Sprint && clip.gait != MotionDbGaitTag::Sprint) {
-            pen += (clip.gait == MotionDbGaitTag::Run) ? 2.2f : 5.5f;
-        } else if (query.gait == CharacterMotionGait::Run && clip.gait == MotionDbGaitTag::Walk && query.simSpeedMps > 2.15f) {
-            pen += 1.6f;
-        } else if (query.gait == CharacterMotionGait::Walk && clip.gait == MotionDbGaitTag::Sprint) {
-            pen += 4.0f;
+            pen += (clip.gait == MotionDbGaitTag::Run) ? 2.4f : 8.0f;
+        } else if (query.gait == CharacterMotionGait::Run) {
+            if (clip.gait == MotionDbGaitTag::Walk && query.simSpeedMps > 1.95f) {
+                pen += 5.5f;
+            } else if (clip.gait == MotionDbGaitTag::Sprint) {
+                pen += 5.5f;
+            }
+        } else if (query.gait == CharacterMotionGait::Walk) {
+            if (clip.gait == MotionDbGaitTag::Run) {
+                pen += 8.0f;
+            } else if (clip.gait == MotionDbGaitTag::Sprint) {
+                pen += 12.0f;
+            }
         }
 
         return pen;
+    }
+
+    static bool isClipAllowedForQuery(
+        const MotionControlQuery& query,
+        const MotionDbClipInfo& cl,
+        bool allowDodge,
+        bool allowStationaryTurn,
+        float absYawErrDeg)
+    {
+        if (!allowDodge && cl.gait == MotionDbGaitTag::Dodge) {
+            return false;
+        }
+        if (!allowStationaryTurn && cl.gait == MotionDbGaitTag::Turn) {
+            return false;
+        }
+        // Strict gait isolation: casual Walk (< 1.95 m/s) must NEVER erupt into 3.1 m/s Run/Sprint clips!
+        if (query.gait == CharacterMotionGait::Walk && query.desiredSpeedMps < 1.95f &&
+            (cl.gait == MotionDbGaitTag::Run || cl.gait == MotionDbGaitTag::Sprint)) {
+            return false;
+        }
+        // Stationary Idle must cleanly settle into Idle (never keep stepping on Walk/Run/Sprint)
+        if (query.gait == CharacterMotionGait::Idle && query.desiredSpeedMps < 0.06f && query.simSpeedMps < 0.14f &&
+            (cl.gait == MotionDbGaitTag::Walk || cl.gait == MotionDbGaitTag::Run || cl.gait == MotionDbGaitTag::Sprint)) {
+            return false;
+        }
+        // In Free Third-Person Play (!strafeMode), bRoot_ already rotates monotonically to face travel direction:
+        // restrict to clean forward-aligned F clips (|moveAngleDeg| <= 15 deg) so Skyrim's 45/90 deg diagonal/sideways
+        // strafe animations NEVER stack extra pelvis/torso yaw on top of bRoot_ and overshoot/snap back on turns!
+        // All 8 directional strafe clips remain 100% active in StrafeLockOn (C key / Gamepad LT).
+        if (!query.strafeMode &&
+            (cl.gait == MotionDbGaitTag::Walk || cl.gait == MotionDbGaitTag::Run || cl.gait == MotionDbGaitTag::Sprint)) {
+            if (std::abs(cl.moveAngleDeg) > 15.0f) {
+                return false;
+            }
+        }
+        return true;
     }
 
     uint32_t runSimdAabbSearch(
@@ -822,6 +931,7 @@ private:
         const float qNorm[kMotionDbPaddedDim],
         const float wSq[kMotionDbPaddedDim],
         bool clipEnded,
+        bool relaxHysteresis,
         uint32_t& outEvaluated,
         float& outBestCost) const
     {
@@ -844,16 +954,64 @@ private:
         float bestCost = std::numeric_limits<float>::max();
         outEvaluated = 0u;
 
-        // Seed bestCost from current frame with continuation hysteresis bonus!
-        // This tightens AABB pruning from the very first block while suppressing micro-thrashing.
-        if (!clipEnded && telemetry_.searchCount > 0u && bestIdx < nFrames) {
-            const auto& curFm = metas[bestIdx];
-            const auto& curClip = clips[curFm.clipIndex];
-            if (curFm.searchable != 0u && (cfg_.allowDodgeMatching || curClip.gait != MotionDbGaitTag::Dodge)) {
-                const float rawDist = computeFeatureDistanceSqSimd(qNorm, wSq, feats + static_cast<size_t>(bestIdx) * kMotionDbPaddedDim);
-                const float pen = computeFrameSemanticPenalty(query, curFm, curClip);
-                bestCost = std::max(0.0f, (rawDist + pen) - std::max(0.0f, cfg_.continuationBias));
-                ++outEvaluated;
+        const bool hasActiveClip = (!clipEnded && telemetry_.searchCount > 0u && currentClipIndex_ < clips.size());
+        const uint8_t activeStyleId = hasActiveClip ? clips[currentClipIndex_].styleId : 0u;
+        const MotionDbGaitTag activeGaitTag = hasActiveClip ? clips[currentClipIndex_].gait : MotionDbGaitTag::Idle;
+        const bool activeMirrored = hasActiveClip ? clips[currentClipIndex_].mirrored : false;
+        const bool activeCurveMode = hasActiveClip ? clips[currentClipIndex_].curveMode : false;
+        const float activeMoveAngleDeg = hasActiveClip ? clips[currentClipIndex_].moveAngleDeg : 0.0f;
+        const uint32_t activeClipIdx = currentClipIndex_;
+        const float activeClipTime = currentClipTimeSec_;
+        const float activeClipDur = hasActiveClip ? clips[currentClipIndex_].durationSec : 0.0f;
+        const bool activeClipLooping = hasActiveClip ? clips[currentClipIndex_].looping : true;
+        const float absYawErrDeg = std::abs(query.headingErrorRad) * (180.0f / kMotionPi);
+        // Only allow stationary 2.5s Turn90/180 after genuinely settled in Idle (>= 0.25s) — never on brief key taps!
+        const bool allowStationaryTurn =
+            (idleSettledSec_ >= 0.25f && query.desiredSpeedMps < 0.05f && query.simSpeedMps < 0.05f && absYawErrDeg >= 65.0f);
+
+        // Seed bestCost from current clip's causal 4-frame continuation neighborhood [cur-2 .. cur+1]
+        // with proportional + additive hysteresis! Evaluating the tiny causal neighborhood absorbs the
+        // 1-2 frame post-IK / velocity-EMA measurement lag so mirrored twins never hijack steady strides.
+        if (hasActiveClip && bestIdx < nFrames) {
+            const auto& curClip = clips[activeClipIdx];
+            if (isClipAllowedForQuery(query, curClip, cfg_.allowDodgeMatching, allowStationaryTurn, absYawErrDeg)) {
+                const uint32_t usableLen = (curClip.looping && curClip.frameCount > 2u)
+                    ? (curClip.frameCount - 1u)
+                    : curClip.frameCount;
+                const uint32_t curLocal = (bestIdx >= curClip.frameStart && bestIdx < curClip.frameStart + curClip.frameCount)
+                    ? (bestIdx - curClip.frameStart)
+                    : 0u;
+                float bestCurTotal = std::numeric_limits<float>::max();
+                for (int32_t off = -2; off <= 1; ++off) {
+                    uint32_t candLocal = 0u;
+                    if (curClip.looping && usableLen > 0u) {
+                        const int32_t wrapped = (static_cast<int32_t>(curLocal) + off) % static_cast<int32_t>(usableLen);
+                        candLocal = static_cast<uint32_t>((wrapped < 0) ? (wrapped + static_cast<int32_t>(usableLen)) : wrapped);
+                    } else {
+                        const int32_t clamped = std::clamp(
+                            static_cast<int32_t>(curLocal) + off,
+                            0,
+                            std::max(0, static_cast<int32_t>(curClip.frameCount) - 1));
+                        candLocal = static_cast<uint32_t>(clamped);
+                    }
+                    const uint32_t candIdx = std::min(nFrames - 1u, curClip.frameStart + candLocal);
+                    const auto& candFm = metas[candIdx];
+                    if (candFm.searchable == 0u) {
+                        continue;
+                    }
+                    const float rawDist = computeFeatureDistanceSqSimd(qNorm, wSq, feats + static_cast<size_t>(candIdx) * kMotionDbPaddedDim);
+                    const float pen = computeFrameSemanticPenalty(
+                        query, candFm, curClip, hasActiveClip, activeStyleId, activeGaitTag,
+                        activeMirrored, activeCurveMode, activeMoveAngleDeg);
+                    bestCurTotal = std::min(bestCurTotal, rawDist + pen);
+                    ++outEvaluated;
+                }
+                if (bestCurTotal < std::numeric_limits<float>::max()) {
+                    const float cb = std::clamp(cfg_.continuationBias, 0.0f, 0.85f);
+                    const float propDiscount = relaxHysteresis ? (cb * 0.25f) : (cb * 0.90f);
+                    const float addDiscount = relaxHysteresis ? (cb * 0.65f) : (cb * 3.50f);
+                    bestCost = std::max(0.0f, bestCurTotal * std::max(0.25f, 1.0f - propDiscount) - addDiscount);
+                }
             }
         }
 
@@ -883,8 +1041,18 @@ private:
                     if (fm.searchable == 0u) {
                         continue;
                     }
+                    // Skip redundant micro-phase seeks within +-0.28s of active playback cursor in the same clip
+                    if (hasActiveClip && static_cast<uint32_t>(fm.clipIndex) == activeClipIdx) {
+                        float dtPhase = std::abs(fm.clipTimeSec - activeClipTime);
+                        if (activeClipLooping && activeClipDur > 1e-4f) {
+                            dtPhase = std::min(dtPhase, std::abs(activeClipDur - dtPhase));
+                        }
+                        if (dtPhase <= 0.28f) {
+                            continue;
+                        }
+                    }
                     const auto& cl = clips[fm.clipIndex];
-                    if (!cfg_.allowDodgeMatching && cl.gait == MotionDbGaitTag::Dodge) {
+                    if (!isClipAllowedForQuery(query, cl, cfg_.allowDodgeMatching, allowStationaryTurn, absYawErrDeg)) {
                         continue;
                     }
                     ++outEvaluated;
@@ -893,7 +1061,9 @@ private:
                     if (rawDist >= bestCost) {
                         continue;
                     }
-                    const float totalCost = rawDist + computeFrameSemanticPenalty(query, fm, cl);
+                    const float totalCost = rawDist + computeFrameSemanticPenalty(
+                        query, fm, cl, hasActiveClip, activeStyleId, activeGaitTag,
+                        activeMirrored, activeCurveMode, activeMoveAngleDeg);
                     if (totalCost < bestCost) {
                         bestCost = totalCost;
                         bestIdx = f;
@@ -916,8 +1086,11 @@ private:
     float currentClipTimeSec_ = 0.0f;
     float searchTimerSec_ = 0.0f;
     float cutCooldownSec_ = 0.0f;
-    CharacterMotionStyle lastStyle_ = CharacterMotionStyle::AutoAll;
+    float stepCommitTimerSec_ = 0.0f;
+    float idleSettledSec_ = 0.0f;
+    CharacterMotionStyle lastStyle_ = CharacterMotionStyle::Runway;
     CharacterMotionGait lastGait_ = CharacterMotionGait::Idle;
+    bool lastStrafeMode_ = false;
 };
 
 } // namespace metallic::render

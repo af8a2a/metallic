@@ -324,7 +324,12 @@ inline void motionSpringTrackYawRad(
         return;
     }
     const float y = motionHalflifeToDamping(halflifeSec) * 0.5f;
-    const float j0 = motionWrapAngleRad(yawRad - desiredYawRad);
+    float j0 = motionWrapAngleRad(yawRad - desiredYawRad);
+    // Deterministic +/-pi branch-cut tie-breaker: prevent erratic left/right flip on exact 180 deg U-turns
+    if (std::abs(std::abs(j0) - kMotionPi) < 0.06f) {
+        const float turnSign = (std::abs(yawVelRad) > 0.05f) ? ((yawVelRad > 0.0f) ? -1.0f : 1.0f) : 1.0f;
+        j0 = turnSign * (kMotionPi - 0.01f);
+    }
     const float j1 = yawVelRad + j0 * y;
     const float eydt = motionFastNegExp(y * dt);
 
@@ -361,6 +366,7 @@ struct CharacterSimulationBone {
     std::array<MotionTrajectorySample, kMotionTrajectoryHorizonCount> futureSamples{};
     float2 pastPosLocalXZ{0.0f, 0.0f};
     float3 prevDesiredVelWorld{0.0f, 0.0f, 0.0f};
+    float sharpChangeCooldownSec = 0.0f;
 
     void reset(const float3& pos, float yawRad)
     {
@@ -371,6 +377,7 @@ struct CharacterSimulationBone {
         worldYawVelRad = 0.0f;
         desiredVelWorld = float3(0.0f, 0.0f, 0.0f);
         prevDesiredVelWorld = float3(0.0f, 0.0f, 0.0f);
+        sharpChangeCooldownSec = 0.0f;
         desiredYawRad = worldYawRad;
         activeGait = CharacterMotionGait::Idle;
         pastPosLocalXZ = float2(0.0f, 0.0f);
@@ -441,32 +448,69 @@ struct CharacterSimulationBone {
             reset(refRootPos, refRootYawRad);
         }
 
+        const float dtSafe = std::clamp(dt, 0.0f, 0.1f);
+        if (sharpChangeCooldownSec > 0.0f) {
+            sharpChangeCooldownSec = std::max(0.0f, sharpChangeCooldownSec - dtSafe);
+        }
+
         const float prevDesiredSpd = std::hypot(prevDesiredVelWorld.x, prevDesiredVelWorld.z);
         const float newDesiredSpd = std::hypot(targetVelWorld.x, targetVelWorld.z);
         bool sharpChange = false;
-        if ((prevDesiredSpd < 0.10f && newDesiredSpd >= 0.20f) ||
-            (prevDesiredSpd >= 0.25f && newDesiredSpd < 0.08f)) {
+        if ((prevDesiredSpd < 0.10f && newDesiredSpd >= 0.28f) ||
+            (prevDesiredSpd >= 0.30f && newDesiredSpd < 0.06f)) {
             sharpChange = true;
-        } else if (prevDesiredSpd >= 0.25f && newDesiredSpd >= 0.25f) {
+        } else if (prevDesiredSpd >= 0.55f && newDesiredSpd >= 0.55f) {
             const float dotDir =
                 (prevDesiredVelWorld.x * targetVelWorld.x + prevDesiredVelWorld.z * targetVelWorld.z) /
                 (prevDesiredSpd * newDesiredSpd);
-            if (dotDir < 0.50f) { // > 60 deg abrupt turn / reversal
+            // Trigger immediate re-search only on decisive cut-backs (> ~99 deg reversal),
+            // never on ordinary 45/90 deg WASD steering taps!
+            if (dotDir < -0.15f) {
                 sharpChange = true;
+            }
+        }
+        if (sharpChange) {
+            if (sharpChangeCooldownSec > 0.0f) {
+                sharpChange = false;
+            } else {
+                sharpChangeCooldownSec = 0.16f;
             }
         }
         prevDesiredVelWorld = targetVelWorld;
         desiredVelWorld = targetVelWorld;
         desiredYawRad = motionWrapAngleRad(targetYawRad);
 
-        // 1. Advance live simulation bone with exact critically-damped springs
-        motionSpringTrackVelocity(worldPos, worldVel, worldAccel, desiredVelWorld, posHalflifeSec, dt);
+        // 1. Advance live simulation bone with exact critically-damped springs.
+        // During sharp 180 deg reversals while moving briskly, tighten braking halflife slightly so
+        // horizontal velocity decelerates cleanly through the pivot instead of sliding backward!
+        const float curLiveSpd = std::hypot(worldVel.x, worldVel.z);
+        float effPosHalflife = posHalflifeSec;
+        if (curLiveSpd > 0.35f && newDesiredSpd > 0.35f) {
+            const float dotRev = (worldVel.x * desiredVelWorld.x + worldVel.z * desiredVelWorld.z) /
+                (curLiveSpd * newDesiredSpd);
+            if (dotRev < -0.25f) {
+                effPosHalflife = posHalflifeSec * 0.68f;
+            }
+        }
+        motionSpringTrackVelocity(worldPos, worldVel, worldAccel, desiredVelWorld, effPosHalflife, dt);
         motionSpringTrackYawRad(worldYawRad, worldYawVelRad, desiredYawRad, rotHalflifeSec, dt);
         clampToStageBounds(worldPos, worldVel, clampBounds, minX, maxX, minZ, maxZ, obstacles);
 
-        // Classify active gait from current simulated speed
+        // Classify active gait from post-clamp simulated speed & active intent:
+        // Enter Walk immediately on decisive press (>= 0.25 m/s) so starts never lag in Idle,
+        // and yield Idle cleanly when stopped or blocked by a wall/pedestal.
         const float liveSpd = std::hypot(worldVel.x, worldVel.z);
-        if (liveSpd < 0.14f && newDesiredSpd < 0.12f) {
+        if (clampBounds && liveSpd < 0.07f && curLiveSpd < 0.09f) {
+            activeGait = CharacterMotionGait::Idle;
+        } else if (newDesiredSpd >= 0.25f) {
+            if (liveSpd < 1.85f) {
+                activeGait = CharacterMotionGait::Walk;
+            } else if (liveSpd < 3.45f) {
+                activeGait = CharacterMotionGait::Run;
+            } else {
+                activeGait = CharacterMotionGait::Sprint;
+            }
+        } else if (liveSpd < 0.16f) {
             activeGait = CharacterMotionGait::Idle;
         } else if (liveSpd < 1.85f) {
             activeGait = CharacterMotionGait::Walk;

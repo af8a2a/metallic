@@ -255,11 +255,11 @@ struct CharacterLookDevRigState {
     bool motionControlStageBoundsClamp = true;
     bool motionControlDebugTrajectory = true;
     // M6.2 Classic Motion Matching
-    CharacterMotionStyle motionMatchingStyle = CharacterMotionStyle::AutoAll;
+    CharacterMotionStyle motionMatchingStyle = CharacterMotionStyle::Runway;
     float motionMatchingTrajectoryWeight = 1.35f;
     float motionMatchingPoseWeight = 1.00f;
-    float motionMatchingContinuationBias = 0.22f;
-    float motionMatchingSearchIntervalSec = 0.08f;
+    float motionMatchingContinuationBias = 0.32f;
+    float motionMatchingSearchIntervalSec = 0.10f;
     bool motionMatchingAllowDodge = false;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;

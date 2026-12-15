@@ -532,11 +532,11 @@ struct CharacterRigRuntimeControls {
     bool motionControlStageBoundsClamp = true; // Keep interactive character inside stage bounds & clear of pedestals
     bool motionControlDebugTrajectory = true;  // Draw 3D Simulation Bone & +0.2/0.4/0.6s predicted trajectory in Viewport
     // M6.2 Classic Motion Matching (SIMD 2-Level AABB Search & Multi-Style Preference)
-    CharacterMotionStyle motionMatchingStyle = CharacterMotionStyle::AutoAll;
+    CharacterMotionStyle motionMatchingStyle = CharacterMotionStyle::Runway;
     float motionMatchingTrajectoryWeight = 1.35f;   // Weight on +0.2/0.4/0.6s future trajectory pos & facing [0.2..3.5]
     float motionMatchingPoseWeight = 1.00f;         // Weight on feet pos/vel & hip velocity [0.2..3.5]
-    float motionMatchingContinuationBias = 0.22f;   // Discount for staying on active clip frame [0..0.8]
-    float motionMatchingSearchIntervalSec = 0.08f;  // Periodic search cadence in seconds [0.016..0.25]
+    float motionMatchingContinuationBias = 0.32f;   // Proportional + additive hysteresis favoring current clip [0..0.85]
+    float motionMatchingSearchIntervalSec = 0.10f;  // Periodic search cadence in seconds [0.016..0.25]
     bool motionMatchingAllowDodge = false;          // Allow agile 8-way step dodges on extreme bursts
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
@@ -1044,6 +1044,7 @@ public:
         float maxFootErrMm = 0.0f;
         float handrailActiveDutyPct = 0.0f;
         float meanEvalUs = 0.0f;
+        uint32_t turnInPlaceTriggers = 0u;
         // Optional M6.1 State-Machine Adapter baseline comparison (populated on Case 1)
         float smBaselineMaxBoneStepDeg = 0.0f;
         float smBaselineTotalFootSlideMm = 0.0f;
@@ -1829,16 +1830,20 @@ private:
     bool motionLiveGamepadConnected_ = false;
     bool motionControlLastActive_ = false;
     bool motionControlResetPending_ = false;
+    float motionRootMoveAuth_ = 0.0f;
     float motionLastSimRootLagMm_ = 0.0f;
     float motionLastBackendCost_ = 0.0f;
     float motionLastBackendEvalUs_ = 0.0f;
     std::string motionLastBackendName_ = "M6.1 State-Machine Adapter (ozz + Dead Blend)";
     std::array<uint16_t, kMotionCoreBoneCount> motionCoreBoneIndices_{};
     bool motionCoreBonesResolved_ = false;
-    // Cached previous-frame root-local foot & hip positions for 15-D pose feature velocity feedback
+    // Cached previous-frame root-local foot & hip positions + filtered velocities for 15-D pose feedback
     float3 motionPrevFootLocalL_{0.0f, 0.0f, 0.0f};
     float3 motionPrevFootLocalR_{0.0f, 0.0f, 0.0f};
     float3 motionPrevHipLocal_{0.0f, 0.0f, 0.0f};
+    float3 motionFilteredFootVelL_{0.0f, 0.0f, 0.0f};
+    float3 motionFilteredFootVelR_{0.0f, 0.0f, 0.0f};
+    float3 motionFilteredHipVel_{0.0f, 0.0f, 0.0f};
     bool motionPrevPoseFeaturesValid_ = false;
     float lastBoneStepPrevDeg_ = 0.0f;
     // M6.2 Classic Motion Matching Database & Bound DB Clip Table

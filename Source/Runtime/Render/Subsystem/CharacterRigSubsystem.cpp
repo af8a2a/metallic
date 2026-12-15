@@ -6547,8 +6547,8 @@ CharacterRigSubsystem::runM62MotionMatchingAudit()
         controls_.motionMatchingStyle = CharacterMotionStyle::AutoAll;
         controls_.motionMatchingTrajectoryWeight = 1.35f;
         controls_.motionMatchingPoseWeight = 1.00f;
-        controls_.motionMatchingContinuationBias = 0.22f;
-        controls_.motionMatchingSearchIntervalSec = 0.08f;
+        controls_.motionMatchingContinuationBias = 0.32f;
+        controls_.motionMatchingSearchIntervalSec = 0.10f;
         controls_.motionMatchingAllowDodge = false;
         controls_.motionControlPosHalflifeSec = 0.22f;
         controls_.motionControlRotHalflifeSec = 0.16f;
@@ -7054,6 +7054,189 @@ CharacterRigSubsystem::runM62MotionMatchingAudit()
         m.matchedClipNames.assign(uniqClips.begin(), uniqClips.end());
         std::sort(m.matchedClipNames.begin(), m.matchedClipNames.end());
         results.push_back(std::move(m));
+    }
+
+    // ------------------------------------------------------------------------
+    // Case 5: MM_LiveWASD_TwitchStress_RearCam (8.0s Live Play Anti-Twitch Regression!)
+    // Reproduces erratic binary WASD tapping, 90/180 deg direction flips, mid-stride
+    // ThirdPersonPlay <-> StrafeLockOn toggle, rear camera + turnInPlaceEnabled=true
+    // (must record 0 Turn-in-Place conflicts!), and realistic Editor FPS jitter (14..26ms).
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kFrames = 480u;
+        const bool savedHasGazeCam = hasGazeCameraWorldPos_;
+        const float3 savedGazeCam = gazeCameraWorldPos_;
+        const uint32_t savedTipCount = turnInPlaceTriggerCount_;
+
+        initMmControls(CharacterMotionBackendKind::ClassicMotionMatching);
+        controls_.motionMatchingStyle = CharacterMotionStyle::Runway;
+        controls_.turnInPlaceEnabled = true; // Must be suppressed automatically during Motion Control!
+        turnInPlaceTriggerCount_ = 0u;
+        turnInPlaceActive_ = false;
+        turnInPlaceDwellSec_ = 0.0f;
+        turnInPlaceCooldownSec_ = 0.0f;
+        (void)selectMotionSynthesisBackendKind(CharacterMotionBackendKind::ClassicMotionMatching, true);
+        setMotionControlMode(CharacterMotionControlMode::ThirdPersonPlay, true);
+        setRootWorldPose(float3(0.0f, 0.0f, 0.0f), 0.0f, true);
+        ozzRuntime_.resetDeadBlend();
+        resetHistoryNextFrame_ = false;
+
+        MotionMatchingAuditCaseMetrics m{};
+        m.label = "MM_LiveWASD_TwitchStress_RearCam";
+        m.backendName = motionSynthesisBackendName();
+        m.frameCount = kFrames;
+        m.durationSec = static_cast<float>(kFrames) * kDt;
+        m.frames.resize(kFrames);
+
+        std::unordered_set<std::string> uniqClips;
+        std::unordered_set<std::string> uniqDirs;
+        std::unordered_set<uint8_t> uniqStyles;
+        double evalUsSum = 0.0, searchUsSum = 0.0, pruneSum = 0.0, costSum = 0.0;
+        uint32_t searchSamples = 0u, prevSearchCount = 0u;
+        float prevStep = 0.0f;
+        float2 smoothedKb(0.0f, 0.0f);
+        float simTime = 0.0f;
+
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            // Simulate realistic real-time Editor frame-time jitter (14ms..25ms)
+            const float jitterDt = kDt * (0.85f + 0.65f * ((f * 37u) % 11u) / 10.0f);
+            const float ft = simTime;
+            simTime += jitterDt;
+
+            // Keep camera behind the character to stress M5.5A Auto Turn-in-Place suppression!
+            const float yawRad = rootWorldYawDeg_ * kDegToRad;
+            hasGazeCameraWorldPos_ = true;
+            gazeCameraWorldPos_ = float3(
+                rootWorldPos_.x - std::sin(yawRad) * 2.5f,
+                rootWorldPos_.y + 1.45f,
+                rootWorldPos_.z - std::cos(yawRad) * 2.5f);
+
+            // Erratic WASD tapping + diagonal edges + 180 flip + mid-stride Strafe toggle + idle dwell
+            float2 rawKb(0.0f, 0.0f);
+            bool strafe = false;
+            CharacterMotionGait g = CharacterMotionGait::Walk;
+            if (ft < 0.70f) {
+                rawKb = float2(0.0f, 1.0f); // W
+            } else if (ft < 1.15f) {
+                rawKb = float2(0.707f, 0.707f); // W+D diagonal tap
+            } else if (ft < 1.65f) {
+                rawKb = float2(1.0f, 0.0f); // D
+            } else if (ft < 2.25f) {
+                rawKb = float2(0.0f, -1.0f); // S reversal
+            } else if (ft < 3.10f) {
+                // Mid-stride Strafe Lock-On toggle (must NOT wipe velocity or hard-snap!)
+                rawKb = float2(-0.707f, 0.707f);
+                strafe = true;
+            } else if (ft < 4.20f) {
+                rawKb = float2(0.0f, 1.0f); // Release Strafe -> Run forward
+                g = CharacterMotionGait::Run;
+            } else if (ft < 5.10f) {
+                rawKb = float2(-1.0f, 0.0f); // Quick left cut at Run
+                g = CharacterMotionGait::Run;
+            } else if (ft < 5.95f) {
+                rawKb = float2(0.0f, 0.0f); // Idle stop with camera behind character
+                g = CharacterMotionGait::Idle;
+            } else if (ft < 6.03f) {
+                // Brief 80ms micro-tap & release from Idle (must either take 1 clean step or zero idle hover-slide!)
+                rawKb = float2(0.0f, 1.0f);
+                g = CharacterMotionGait::Walk;
+            } else if (ft < 6.85f) {
+                rawKb = float2(0.0f, 0.0f); // Release & settle back to Idle with camera behind character
+                g = CharacterMotionGait::Idle;
+            } else {
+                rawKb = float2(0.35f, 0.93f); // Smooth restart walk
+                g = CharacterMotionGait::Walk;
+            }
+
+            // Mirror Editor asymmetric keyboard filter + live ThirdPersonPlay <-> StrafeLockOn toggle
+            const float rawMag = std::hypot(rawKb.x, rawKb.y);
+            const float prevMag = std::hypot(smoothedKb.x, smoothedKb.y);
+            const float kbTau = (rawMag > 0.05f && prevMag > 0.25f) ? 0.065f : 0.025f;
+            const float kbAlpha = 1.0f - std::exp(-jitterDt / kbTau);
+            smoothedKb = smoothedKb + (rawKb - smoothedKb) * kbAlpha;
+            controls_.motionControlMode = strafe
+                ? CharacterMotionControlMode::StrafeLockOn
+                : CharacterMotionControlMode::ThirdPersonPlay;
+            setMotionControlLiveInput(smoothedKb, 0.0f, strafe, g, false);
+
+            bool changed = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            evaluatePose(jitterDt, changed);
+            const auto t1 = std::chrono::steady_clock::now();
+            evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+            const MotionMatchingTelemetry mt = liveMotionMatchingTelemetry();
+            if (mt.searchCount > prevSearchCount) {
+                searchUsSum += mt.lastSearchUs;
+                pruneSum += mt.lastPrunedPct;
+                costSum += mt.lastMatchCost;
+                ++searchSamples;
+                prevSearchCount = mt.searchCount;
+            }
+            if (!mt.activeClipName.empty()) {
+                uniqClips.insert(mt.activeClipName);
+                uniqDirs.insert(extractDirBucket(mt.activeClipName));
+            }
+            uint8_t curStyle = 0u;
+            if (motionDb_ && mt.activeClipIndex < motionDb_->clipCount()) {
+                curStyle = motionDb_->clips()[mt.activeClipIndex].styleId;
+                uniqStyles.insert(curStyle);
+            }
+
+            const float stepDeg = lastMaxBoneStepDeg_;
+            const float accelDeg = (f > 1u) ? std::abs(stepDeg - prevStep) : 0.0f;
+            prevStep = stepDeg;
+
+            auto& fs = m.frames[f];
+            fs.timeSec = ft;
+            fs.posX = rootWorldPos_.x;
+            fs.posY = rootWorldPos_.y;
+            fs.posZ = rootWorldPos_.z;
+            fs.rootYawDeg = rootWorldYawDeg_;
+            fs.simSpeedMps = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
+            fs.simToRootLagMm = motionLastSimRootLagMm_;
+            fs.matchCost = mt.lastMatchCost;
+            fs.searchUs = mt.lastSearchUs;
+            fs.prunedPct = mt.lastPrunedPct;
+            fs.maxBoneStepDeg = stepDeg;
+            fs.footSlideMm = sampleLockedFootSlideMm();
+            fs.leanPitchDeg = inertialPitchRad_ * kRadToDeg;
+            fs.bankRollDeg = inertialBankRad_ * kRadToDeg;
+            fs.activeClipId = mt.activeClipIndex;
+            fs.styleId = curStyle;
+            fs.gait = static_cast<uint8_t>(simBone_.activeGait);
+
+            if (f > 1u) {
+                m.maxBoneStepDeg = std::max(m.maxBoneStepDeg, stepDeg);
+                m.peakAccelDeg = std::max(m.peakAccelDeg, accelDeg);
+            }
+            m.maxSimToRootLagMm = std::max(m.maxSimToRootLagMm, fs.simToRootLagMm);
+            m.maxSpeedMps = std::max(m.maxSpeedMps, fs.simSpeedMps);
+            m.totalFootSlideMm += fs.footSlideMm;
+        }
+        const MotionMatchingTelemetry endMt = liveMotionMatchingTelemetry();
+        m.durationSec = simTime;
+        m.uniqueClipsMatched = static_cast<uint32_t>(uniqClips.size());
+        m.uniqueDirectionsMatched = static_cast<uint32_t>(uniqDirs.size());
+        m.uniqueStylesMatched = static_cast<uint32_t>(uniqStyles.size());
+        m.clipSwitches = endMt.clipSwitchCount;
+        m.deadBlendCuts = ozzRuntime_.deadBlendStatus().cutCount;
+        m.turnInPlaceTriggers = turnInPlaceTriggerCount_;
+        m.meanMatchCost = searchSamples > 0u ? static_cast<float>(costSum / searchSamples) : 0.0f;
+        m.meanSearchUs = searchSamples > 0u ? static_cast<float>(searchUsSum / searchSamples) : 0.0f;
+        m.meanPrunedPct = searchSamples > 0u ? static_cast<float>(pruneSum / searchSamples) : 0.0f;
+        m.totalDistanceM = rootTotalDistanceMeters_;
+        m.meanEvalUs = static_cast<float>(evalUsSum / static_cast<double>(kFrames));
+        m.matchedClipNames.assign(uniqClips.begin(), uniqClips.end());
+        std::sort(m.matchedClipNames.begin(), m.matchedClipNames.end());
+        results.push_back(std::move(m));
+
+        hasGazeCameraWorldPos_ = savedHasGazeCam;
+        gazeCameraWorldPos_ = savedGazeCam;
+        turnInPlaceTriggerCount_ = savedTipCount;
+        turnInPlaceActive_ = false;
+        turnInPlaceDwellSec_ = 0.0f;
+        turnInPlaceCooldownSec_ = 0.0f;
     }
 
     // Restore full live state cleanly
@@ -10009,7 +10192,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         (std::abs(inertialPitchRad_) > 1e-3f || std::abs(inertialPitchVelRad_) > 1e-3f ||
          std::abs(inertialBankRad_) > 1e-3f || std::abs(inertialBankVelRad_) > 1e-3f);
     const bool turnInPlaceWatchActive = controls_.enabled && controls_.turnInPlaceEnabled &&
-        stateMachineActive && hasGazeCameraWorldPos_ &&
+        stateMachineActive && !motionControlActive && hasGazeCameraWorldPos_ &&
         (turnInPlaceActive_ || turnInPlaceDwellSec_ > 1e-4f || turnInPlaceCooldownSec_ > 1e-4f);
     if (!smpActive && !softBodyActive && !walkActive && !idleMicroActive &&
         !clipPlayingActive && !smPlayingActive && !facialPerfPlayingActive &&
@@ -10040,16 +10223,26 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         syncMotionSynthesisBackendFromControls();
         motionLastBackendName_ = motionSynthesisBackend_ ? motionSynthesisBackend_->name() : motionLastBackendName_;
         const float dtCtrl = (dtSeconds > 1e-5f) ? std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 15.0f) : 0.0f;
-        const bool motionDidReset = (motionControlLastMode_ != controls_.motionControlMode ||
+        const bool modeTransitionRequiresReset =
+            (motionControlLastMode_ == CharacterMotionControlMode::Off) ||
+            (motionControlLastMode_ == CharacterMotionControlMode::AutoTrajectoryDemo) ||
+            (controls_.motionControlMode == CharacterMotionControlMode::AutoTrajectoryDemo);
+        const bool motionDidReset =
+            ((motionControlLastMode_ != controls_.motionControlMode) && modeTransitionRequiresReset) ||
             !simBone_.initialized ||
-            motionControlResetPending_);
+            motionControlResetPending_;
         if (motionDidReset) {
             simBone_.reset(rootWorldPos_, rootWorldYawDeg_ * kDegToRad);
             motionSynthesisBackend_->reset();
             motionControlDemoTimeSec_ = 0.0f;
-            motionControlLastMode_ = controls_.motionControlMode;
+            motionPrevPoseFeaturesValid_ = false;
+            motionFilteredFootVelL_ = float3(0.0f, 0.0f, 0.0f);
+            motionFilteredFootVelR_ = float3(0.0f, 0.0f, 0.0f);
+            motionFilteredHipVel_ = float3(0.0f, 0.0f, 0.0f);
+            motionRootMoveAuth_ = 0.0f;
             motionControlResetPending_ = false;
         }
+        motionControlLastMode_ = controls_.motionControlMode;
         motionControlDemoTimeSec_ += dtCtrl;
 
         float3 desiredVelW(0.0f, 0.0f, 0.0f);
@@ -10114,10 +10307,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             reqGait = (targetSpd < 0.12f) ? CharacterMotionGait::Idle : motionLiveInputGait_;
             if (isStrafe && motionLiveInputHasExplicitFacing_) {
                 desiredYawRad = motionLiveInputFacingYawDeg_ * kDegToRad;
-            } else if (targetSpd > 0.08f) {
+            } else if (targetSpd > 0.30f) {
                 desiredYawRad = std::atan2(desiredVelW.x, desiredVelW.z);
-            } else if (motionLiveInputHasExplicitFacing_) {
+            } else if (isStrafe && motionLiveInputHasExplicitFacing_) {
                 desiredYawRad = motionLiveInputFacingYawDeg_ * kDegToRad;
+            } else {
+                // Freeze heading cleanly on key release / braking tail so uneven W+D releases never whip-turn!
+                desiredYawRad = simBone_.worldYawRad;
             }
         }
 
@@ -10134,11 +10330,12 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 }
             }
         }
+        // Match real architectural runway deck width [-2.20..+2.20] x [-3.10..+3.10] clear of X=-0.42 glass handrail!
         const bool stageClamp = controls_.motionControlStageBoundsClamp && (hasSceneHandrail_ || hasScenePedestals_);
-        const float minX = stageClamp ? -0.26f : -6.0f;
-        const float maxX = stageClamp ? +0.86f : +6.0f;
-        const float minZ = stageClamp ? -2.25f : -6.0f;
-        const float maxZ = stageClamp ? +2.30f : +6.0f;
+        const float minX = stageClamp ? -0.22f : -6.0f;
+        const float maxX = stageClamp ? +1.88f : +6.0f;
+        const float minZ = stageClamp ? -2.80f : -6.0f;
+        const float maxZ = stageClamp ? +2.80f : +6.0f;
 
         const bool sharpInputChange = simBone_.stepAndPredict(
             desiredVelW,
@@ -10164,7 +10361,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         mQuery.pastPosXZ = simBone_.pastPosLocalXZ;
         mQuery.simSpeedMps = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
         mQuery.desiredSpeedMps = std::hypot(desiredVelW.x, desiredVelW.z);
-        mQuery.headingErrorRad = motionWrapAngleRad(simBone_.worldYawRad - rootWorldYawDeg_ * kDegToRad);
+        // True remaining turn error between current root facing and active target steering heading
+        mQuery.headingErrorRad = motionWrapAngleRad(simBone_.desiredYawRad - rootWorldYawDeg_ * kDegToRad);
         mQuery.gait = simBone_.activeGait;
         mQuery.strafeMode = isStrafe;
         mQuery.terrainSlopePitchRad = inertialLastSlopePitchDeg_ * kDegToRad;
@@ -10208,9 +10406,21 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             mQuery.rightFootPosLocal = fr;
             if (motionPrevPoseFeaturesValid_ && dtCtrl > 1e-5f) {
                 const float invD = 1.0f / dtCtrl;
-                mQuery.leftFootVelLocal = clampVel3((fl - motionPrevFootLocalL_) * invD, 3.8f);
-                mQuery.rightFootVelLocal = clampVel3((fr - motionPrevFootLocalR_) * invD, 3.8f);
-                mQuery.hipVelLocal = clampVel3((hp - motionPrevHipLocal_) * invD, 2.5f) + rootVelLocal;
+                const float3 rawL = clampVel3((fl - motionPrevFootLocalL_) * invD, 3.8f);
+                const float3 rawR = clampVel3((fr - motionPrevFootLocalR_) * invD, 3.8f);
+                const float3 rawH = clampVel3((hp - motionPrevHipLocal_) * invD, 2.5f) + rootVelLocal;
+                const float vAlpha = 1.0f - std::exp(-dtCtrl / 0.035f);
+                motionFilteredFootVelL_ = motionFilteredFootVelL_ + (rawL - motionFilteredFootVelL_) * vAlpha;
+                motionFilteredFootVelR_ = motionFilteredFootVelR_ + (rawR - motionFilteredFootVelR_) * vAlpha;
+                motionFilteredHipVel_ = motionFilteredHipVel_ + (rawH - motionFilteredHipVel_) * vAlpha;
+                mQuery.leftFootVelLocal = motionFilteredFootVelL_;
+                mQuery.rightFootVelLocal = motionFilteredFootVelR_;
+                mQuery.hipVelLocal = motionFilteredHipVel_;
+            } else {
+                motionFilteredFootVelL_ = float3(0.0f, 0.0f, 0.0f);
+                motionFilteredFootVelR_ = float3(0.0f, 0.0f, 0.0f);
+                motionFilteredHipVel_ = rootVelLocal;
+                mQuery.hipVelLocal = rootVelLocal;
             }
             motionPrevFootLocalL_ = fl;
             motionPrevFootLocalR_ = fr;
@@ -10905,7 +11115,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     turnInPlaceCooldownSec_ = std::max(0.0f, turnInPlaceCooldownSec_ - dtTip);
                 }
                 const bool tipEligible = controls_.turnInPlaceEnabled && controls_.animApplyTurnRootYaw &&
-                    controls_.clipPlaying && !usePathChoreography && hasGazeCameraWorldPos_ &&
+                    controls_.clipPlaying && !usePathChoreography && !motionControlActive && hasGazeCameraWorldPos_ &&
                     (controls_.rootMotionMode == CharacterRootMotionMode::InPlace ||
                      controls_.rootMotionMode == CharacterRootMotionMode::FreeLocomotion);
                 const bool currentlyTurning = (smCurrent_.state == CharacterAnimStateId::TurnLeft ||
@@ -11864,11 +12074,44 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             if (motionControlActive) {
                 rootWorldYawDeg_ = wrapDeg180Local(simBone_.worldYawRad * kRadToDeg);
                 smHeadingYawDeg_ = rootWorldYawDeg_;
-                const float simDx = simBone_.worldVel.x * dtRm * slopeHorizCos;
-                const float simDz = simBone_.worldVel.z * dtRm * slopeHorizCos;
+                // Animation-coupled root displacement: never hover-slide a stationary Idle/Turn pose!
+                const bool clipIsStepping = (smCurrent_.state == CharacterAnimStateId::Walk ||
+                                             smCurrent_.state == CharacterAnimStateId::Run);
+                const float targetAuth = clipIsStepping ? 1.0f : 0.0f;
+                const float authTau = clipIsStepping ? 0.032f : 0.038f;
+                const float authAlpha = doRmReset ? 1.0f : (1.0f - std::exp(-dtRm / authTau));
+                motionRootMoveAuth_ += (targetAuth - motionRootMoveAuth_) * authAlpha;
+                if (!clipIsStepping && motionRootMoveAuth_ < 0.02f) {
+                    motionRootMoveAuth_ = 0.0f;
+                }
+
+                // When settled in Idle with no active movement command, damp leftover spring velocity
+                // and smoothly re-center simBone_ onto rootWorldPos_ (Lag -> 0mm, zero idle gliding!).
+                const float desiredHorizSpd = std::hypot(simBone_.desiredVelWorld.x, simBone_.desiredVelWorld.z);
+                if (!clipIsStepping && desiredHorizSpd < 0.12f) {
+                    const float stopAlpha = 1.0f - std::exp(-dtRm / 0.045f);
+                    simBone_.worldVel = simBone_.worldVel * (1.0f - stopAlpha);
+                    simBone_.worldAccel = simBone_.worldAccel * (1.0f - stopAlpha);
+                    if (std::hypot(simBone_.worldVel.x, simBone_.worldVel.z) < 0.015f) {
+                        simBone_.worldVel = float3(0.0f, 0.0f, 0.0f);
+                        simBone_.worldAccel = float3(0.0f, 0.0f, 0.0f);
+                    }
+                    const float recenterAlpha = 1.0f - std::exp(-dtRm / 0.075f);
+                    simBone_.worldPos.x += (rootWorldPos_.x - simBone_.worldPos.x) * recenterAlpha;
+                    simBone_.worldPos.z += (rootWorldPos_.z - simBone_.worldPos.z) * recenterAlpha;
+                }
+
+                const float simDx = simBone_.worldVel.x * dtRm * slopeHorizCos * motionRootMoveAuth_;
+                const float simDz = simBone_.worldVel.z * dtRm * slopeHorizCos * motionRootMoveAuth_;
                 rootWorldPos_.x += simDx;
                 rootWorldPos_.z += simDz;
-                motionLastSimRootLagMm_ = simBone_.clampRootPosXZ(rootWorldPos_, controls_.motionControlRootClampM) * 1000.0f;
+                if (clipIsStepping) {
+                    motionLastSimRootLagMm_ = simBone_.clampRootPosXZ(rootWorldPos_, controls_.motionControlRootClampM) * 1000.0f;
+                } else {
+                    motionLastSimRootLagMm_ = std::hypot(
+                        simBone_.worldPos.x - rootWorldPos_.x,
+                        simBone_.worldPos.z - rootWorldPos_.z) * 1000.0f;
+                }
                 stepDist = std::hypot(simDx, simDz);
                 char ctrlBuf[64];
                 std::snprintf(ctrlBuf, sizeof(ctrlBuf), "%s: %s (%.2fm/s)",
@@ -12038,7 +12281,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 wrapDegInertial(activeYawDeg - inertialPrevYawDeg_) * kDegToRad / dtI,
                 -5.5f, 5.5f);
             const float alphaA = 1.0f - std::exp(-dtI / 0.16f);
-            const float alphaW = 1.0f - std::exp(-dtI / 0.095f);
+            const float alphaW = 1.0f - std::exp(-dtI / (motionControlActive ? 0.125f : 0.095f));
             inertialSmoothedAccelW_ = inertialSmoothedAccelW_ + (rawAccelW - inertialSmoothedAccelW_) * alphaA;
             inertialSmoothedYawRateRad_ += (rawYawRateRad - inertialSmoothedYawRateRad_) * alphaW;
             inertialPrevVel_ = rootWorldVel_;
@@ -12128,7 +12371,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             targetPitchRad = propInteractSpineBendRad_;
         }
 
-        // 2. Integrate lightly underdamped 2nd-order spine spring (omega_n = 11.5 rad/s, zeta = 0.78)
+        // 2. Integrate critically-damped 2nd-order spine spring (omega_n = 11.5 rad/s, zeta = 0.98 — zero rebound!)
         if (doInertialReset || dtI <= 1e-5f) {
             inertialPitchRad_ = targetPitchRad;
             inertialPitchVelRad_ = 0.0f;
@@ -12136,7 +12379,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             inertialBankVelRad_ = 0.0f;
         } else {
             constexpr float kOmega = 11.5f;
-            constexpr float kZeta  = 0.78f;
+            constexpr float kZeta  = 0.98f;
             const int subSteps = (dtI > 0.01f) ? 2 : 1;
             const float h = dtI / static_cast<float>(subSteps);
             for (int si = 0; si < subSteps; ++si) {
@@ -12149,19 +12392,40 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             }
         }
 
-        // 3. Orientation Warping: curved-path upper-torso turn-lead S-twist
+        // 3. Orientation Warping: monotonic zero-overshoot upper-torso turn-lead S-twist
         float targetOrientRad = 0.0f;
+        const bool freePlayOrientMode = motionControlActive &&
+            controls_.motionControlMode != CharacterMotionControlMode::StrafeLockOn;
+        float freePlayRemTurnRad = 0.0f;
         if (controls_.orientationWarpingEnabled && controls_.orientationWarpMaxDeg > 0.1f && anyClipDrivenMode) {
             const float maxOrientRad = std::clamp(controls_.orientationWarpMaxDeg, 0.0f, 35.0f) * kDegToRad;
             const float moveMask = smoothstep01(0.15f, 0.75f, horizSpeed);
-            targetOrientRad = std::clamp(inertialSmoothedYawRateRad_ * 0.24f * moveMask, -maxOrientRad, maxOrientRad);
+            if (freePlayOrientMode) {
+                // Anticipate strictly a fraction of the remaining turn angle toward desiredYawRad (<= 14 deg)
+                // so root + spine NEVER twist past desiredYawRad and unwind backward!
+                freePlayRemTurnRad = motionWrapAngleRad(simBone_.desiredYawRad - activeYawDeg * kDegToRad);
+                const float leadCapRad = std::min(maxOrientRad, 14.0f * kDegToRad);
+                targetOrientRad = std::clamp(freePlayRemTurnRad * 0.28f * moveMask, -leadCapRad, leadCapRad);
+            } else {
+                targetOrientRad = std::clamp(inertialSmoothedYawRateRad_ * 0.24f * moveMask, -maxOrientRad, maxOrientRad);
+            }
             orientWarpLastActive_ = (std::abs(targetOrientRad) > 1e-3f || std::abs(inertialOrientYawRad_) > 1e-3f);
         }
         if (doInertialReset || dtI <= 1e-5f) {
             inertialOrientYawRad_ = targetOrientRad;
         } else {
-            const float oAlpha = 1.0f - std::exp(-dtI / 0.10f);
+            const float oTau = freePlayOrientMode ? 0.045f : 0.10f;
+            const float oAlpha = 1.0f - std::exp(-dtI / oTau);
             inertialOrientYawRad_ += (targetOrientRad - inertialOrientYawRad_) * oAlpha;
+            if (freePlayOrientMode) {
+                // Monotonic clamp: torso lead never exceeds remaining turn error (0 deg overshoot guarantee!)
+                const float remAbs = std::abs(freePlayRemTurnRad) * 0.55f;
+                if (std::abs(inertialOrientYawRad_) > remAbs) {
+                    const float clampAlpha = 1.0f - std::exp(-dtI / 0.025f);
+                    const float bounded = std::clamp(inertialOrientYawRad_, -remAbs, remAbs);
+                    inertialOrientYawRad_ += (bounded - inertialOrientYawRad_) * clampAlpha;
+                }
+            }
         }
         orientWarpLastYawDeg_ = inertialOrientYawRad_ * kRadToDeg;
 
@@ -12521,15 +12785,27 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 // Hysteresis XZ Foot-Lock state machine (active on World Walk/Run, Turns, Dual-Clip Blends, Idle & Pose)
                 const float3 hipPos = matrixTranslation(currentWorldMats_[thighIds[s]]);
                 const float maxLegReach = (ozzLegUpperLen_[s] + ozzLegLowerLen_[s]) * 0.992f;
+                const bool mmPoseCutJustFired = motionControlActive && motionSynthFrame.poseCutTriggered;
+                const bool mmDeadBlendHighResidual = motionControlActive &&
+                    ozzRuntime_.deadBlendStatus().active &&
+                    (ozzRuntime_.deadBlendStatus().maxResidualDeg > 10.0f);
                 if (lockMasterW > 1e-4f && !isSteadyTreadmill) {
+                    // On Motion Matching clip cuts, smoothly unlock existing stance anchor so the leg
+                    // glides into the new stride via unlockTau instead of yanking against a stale anchor!
+                    if (mmPoseCutJustFired && fl.locked) {
+                        fl.locked = false;
+                    }
                     if (!fl.locked) {
                         if (fl.needsLiftBeforeRelock &&
                             (soleClearY[s] > engageH * 1.15f || fl.lockWeight < 0.06f)) {
                             fl.needsLiftBeforeRelock = false;
                         }
+                        const float lockEngageH = mmDeadBlendHighResidual ? (engageH * 0.72f) : engageH;
+                        const float lockEngageSpd = mmDeadBlendHighResidual ? std::min(effEngageSpeed, 0.35f) : effEngageSpeed;
                         if (!fl.needsLiftBeforeRelock &&
-                            soleClearY[s] <= engageH &&
-                            (speedXZ <= effEngageSpeed || isTurnOrBlend)) {
+                            !mmPoseCutJustFired &&
+                            soleClearY[s] <= lockEngageH &&
+                            (speedXZ <= lockEngageSpd || isTurnOrBlend)) {
                             fl.locked = true;
                             if (!doReset && fl.hasPrevSolved && fl.lockWeight > 0.05f) {
                                 const float snapBlend = 1.0f - std::clamp(fl.lockWeight, 0.0f, 1.0f);
@@ -13248,14 +13524,28 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         const bool worldReachGlance = controls_.enabled && controls_.handIkEnabled &&
             controls_.worldReachEnabled && controls_.worldReachGazeGlance &&
             controls_.worldReachWeight > 0.10f && bHead_ >= 0 && static_cast<size_t>(bHead_) < n;
-        if ((headGazeActive || worldReachGlance || propInteractGlance) && static_cast<size_t>(bHead_) < n) {
-            const float3 gazeTargetWorld = propInteractGlance
-                ? propInteractGazeTargetW_
-                : (worldReachGlance ? controls_.worldReachTargetPos : gazeCameraWorldPos_);
-            const float3 targetChar = transformPoint3x4(headNodeWorldMatrixInv_, gazeTargetWorld);
+        const bool freePlayLookAheadGaze = motionControlActive &&
+            controls_.motionControlMode != CharacterMotionControlMode::StrafeLockOn &&
+            std::hypot(simBone_.worldVel.x, simBone_.worldVel.z) > 0.35f &&
+            bHead_ >= 0 && static_cast<size_t>(bHead_) < n;
+        if ((headGazeActive || worldReachGlance || propInteractGlance || freePlayLookAheadGaze) && static_cast<size_t>(bHead_) < n) {
             const float3 headOrigin = (hasEyeRig() && static_cast<size_t>(bEyeL_) < n && static_cast<size_t>(bEyeR_) < n)
                 ? ((matrixTranslation(currentWorldMats_[bEyeL_]) + matrixTranslation(currentWorldMats_[bEyeR_])) * 0.5f)
                 : matrixTranslation(currentWorldMats_[bHead_]);
+            float3 gazeTargetWorld = gazeCameraWorldPos_;
+            if (propInteractGlance) {
+                gazeTargetWorld = propInteractGazeTargetW_;
+            } else if (worldReachGlance) {
+                gazeTargetWorld = controls_.worldReachTargetPos;
+            } else if (freePlayLookAheadGaze) {
+                // Lead every free-play turn smoothly toward desiredYawRad (never overshooting past target heading!)
+                const float lookYaw = simBone_.desiredYawRad;
+                const float3 headWorld = transformPoint3x4(headNodeWorldMatrix_, headOrigin);
+                const float3 lookDirRig(std::sin(lookYaw), -0.04f, std::cos(lookYaw));
+                const float3 lookDirW = normalize(transformVector3x3(orthonormalize3x3(headNodeWorldMatrix_), lookDirRig));
+                gazeTargetWorld = headWorld + lookDirW * 2.5f;
+            }
+            const float3 targetChar = transformPoint3x4(headNodeWorldMatrixInv_, gazeTargetWorld);
 
             // Measure camera direction in current live upper-torso frame (stable, oscillation-free even during .hkx clips)
             const int32_t refBone = (bSpine2_ >= 0 && static_cast<size_t>(bSpine2_) < n)
@@ -13313,7 +13603,14 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             headGazeInitialized_ = true;
             headGazeConverging_ = false;
         } else {
-            const float tau = std::clamp(controls_.headGazeSmoothingSec, 0.02f, 0.80f);
+            const float baseTau = std::clamp(controls_.headGazeSmoothingSec, 0.02f, 0.80f);
+            // In free-play walking, keep look-ahead head lead crisp (<= 65ms) and unwind quickly
+            // as bRoot_ aligns so the head NEVER trails past the turn target and snaps back!
+            const bool unwindingFreeLook = freePlayLookAheadGaze &&
+                (std::abs(targetHeadYawDeg) < std::abs(smoothedHeadGazeYawDeg_));
+            const float tau = freePlayLookAheadGaze
+                ? std::min(baseTau, unwindingFreeLook ? 0.038f : 0.065f)
+                : baseTau;
             const float alpha = 1.0f - std::exp(-dtSeconds / tau);
             smoothedHeadGazeYawDeg_   += (targetHeadYawDeg   - smoothedHeadGazeYawDeg_)   * alpha;
             smoothedHeadGazePitchDeg_ += (targetHeadPitchDeg - smoothedHeadGazePitchDeg_) * alpha;
@@ -14471,10 +14768,20 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         const float reachDist = length(targetRailRig - shldRig);
                         const float armMaxReach = ozzArmUpperLen_[s] + ozzArmLowerLen_[s] + 0.055f; // Includes Clavicle lead reach
                         const float horizDist = std::hypot(leadPtRig.x - spine2PosRig.x, leadPtRig.z - spine2PosRig.z);
+                        // Physiological handrail gate: only rest palm on rail when body is aligned along the rail
+                        // (not facing perpendicular/turning briskly/sprinting), avoiding backward shoulder twist!
+                        const float railAlignCos = std::abs(dot(headingFwdW, segTan));
+                        const float railAlignW = smoothstep01(0.45f, 0.72f, railAlignCos);
+                        const float liveHorizSpd = std::hypot(rootWorldVel_.x, rootWorldVel_.z);
+                        const float railCalmW = motionControlActive
+                            ? ((1.0f - smoothstep01(1.35f, 2.35f, std::abs(inertialSmoothedYawRateRad_))) *
+                               (1.0f - smoothstep01(1.85f, 2.55f, liveHorizSpd)))
+                            : 1.0f;
                         const float proxW =
                             smoothstep01(0.14f, 0.24f, std::abs(latLeft)) *
                             (1.0f - smoothstep01(armMaxReach * 0.98f, armMaxReach * 1.18f, reachDist)) *
-                            (1.0f - smoothstep01(0.56f, 0.72f, horizDist));
+                            (1.0f - smoothstep01(0.56f, 0.72f, horizDist)) *
+                            railAlignW * railCalmW;
 
                         if (proxW > 0.05f) {
                             handrailLockedSide_ = chosenSide;

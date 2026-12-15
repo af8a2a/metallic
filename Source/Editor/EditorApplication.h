@@ -188,7 +188,7 @@ private:
     bool drawSliderDebugOverlay(const ImVec2& min, const ImVec2& max);
     void setSliderDebugProperty(uint32_t nodeId, const char* key, render::RenderGraphProperties value);
     void handleViewportCameraControls(const ImVec2& min, const ImVec2& max);
-    void setCharacterPlayControlMode(bool enabled);
+    void setCharacterPlayControlMode(bool enabled, bool snapOverShoulderCamera = false);
     void handleCharacterPlayControlInput(const ImVec2& min, const ImVec2& max);
     void drawCharacterMotionTrajectoryOverlay(const ImVec2& min, const ImVec2& max);
     void drawViewportObjectHandles(const ImVec2& min, const ImVec2& max);
@@ -692,6 +692,8 @@ private:
     // M6.1 Interactive Third-Person Character Control Mode (WASD / Mouse Orbit / SDL3 Gamepad)
     SDL_Gamepad* characterControlGamepad_ = nullptr;
     bool characterPlayControlMode_ = false;
+    bool pendingAutoPlayControl_ = false;
+    float2 playControlSmoothedKbXZ_{0.0f, 0.0f};
     SceneSelection sceneSelection_;
     std::vector<std::filesystem::path> recentScenePaths_;
 };

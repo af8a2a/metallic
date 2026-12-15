@@ -1511,20 +1511,25 @@ void EditorApplication::drawViewportPanel()
     }
     if (auto* charRig = subsystemHost_.get<render::CharacterRigSubsystem>();
         charRig != nullptr && charRig->hasActiveRigForScene(&scene_)) {
+        if (pendingAutoPlayControl_) {
+            pendingAutoPlayControl_ = false;
+            setCharacterPlayControlMode(true, /*snapOverShoulderCamera=*/true);
+        }
         ImGui::SameLine();
-        if (characterPlayControlMode_) {
+        const bool wasPlayControl = characterPlayControlMode_;
+        if (wasPlayControl) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.52f, 0.38f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.62f, 0.45f, 1.0f));
         }
-        if (ImGui::Button(characterPlayControlMode_ ? "Play Ctrl: ON [Esc]" : "Play Ctrl [F4]")) {
-            setCharacterPlayControlMode(!characterPlayControlMode_);
+        if (ImGui::Button(wasPlayControl ? "Play Ctrl: ON [Esc]" : "Play Ctrl [F4]")) {
+            setCharacterPlayControlMode(!wasPlayControl, /*snapOverShoulderCamera=*/false);
         }
-        if (characterPlayControlMode_) {
+        if (wasPlayControl) {
             ImGui::PopStyleColor(2);
         }
         ImGui::SetItemTooltip(
-            "M6.1 Third-Person Character Play Control (WASD/Arrows=Move, Shift=Run, Ctrl=Sprint, C/RMB=Strafe Lock, "
-            "Mouse Drag/R-Stick=Orbit, SDL3 Gamepad supported, Esc/F4=Exit).");
+            "M6.2 Third-Person Character Play Control (WASD/Arrows=Move, Shift=Run, Ctrl=Sprint, C=Strafe Lock, "
+            "LMB/RMB Drag=Orbit, SDL3 Gamepad supported, Esc/F4=Exit).");
     } else if (characterPlayControlMode_) {
         characterPlayControlMode_ = false;
     }
@@ -1857,7 +1862,7 @@ void EditorApplication::handleViewportCameraControls(const ImVec2& min, const Im
     }
 }
 
-void EditorApplication::setCharacterPlayControlMode(bool enabled)
+void EditorApplication::setCharacterPlayControlMode(bool enabled, bool snapOverShoulderCamera)
 {
     auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
     if (enabled && (rig == nullptr || !rig->hasActiveRigForScene(&scene_))) {
@@ -1873,17 +1878,21 @@ void EditorApplication::setCharacterPlayControlMode(bool enabled)
             rig->controls().motionControlMode == render::CharacterMotionControlMode::AutoTrajectoryDemo) {
             rig->setMotionControlMode(render::CharacterMotionControlMode::ThirdPersonPlay, /*resetPose=*/false);
         }
-        characterCameraControls_.activePreset = render::CharacterCameraPreset::FullBodyFront;
-        characterCameraControls_.focalLengthMm = 38.0f;
-        characterCameraControls_.orbitAzimuthOffsetDeg = 165.0f;
-        characterCameraControls_.orbitElevationOffsetDeg = 8.0f;
-        characterCameraControls_.distanceScale = 1.05f;
+        if (snapOverShoulderCamera) {
+            characterCameraControls_.activePreset = render::CharacterCameraPreset::FullBodyFront;
+            characterCameraControls_.focalLengthMm = 38.0f;
+            characterCameraControls_.orbitAzimuthOffsetDeg = 165.0f;
+            characterCameraControls_.orbitElevationOffsetDeg = 8.0f;
+            characterCameraControls_.distanceScale = 1.05f;
+        }
         characterCameraControls_.followCharacterRoot = true;
         characterCameraControls_.followCharacterHeading = false;
         characterCameraControls_.turntableEnabled = false;
-        applyCharacterCameraControls(/*cameraCut=*/false);
-        sceneStatus_ = "Entered M6.1 Character Play Control (WASD/Gamepad=Move, Shift=Run, C=Strafe, Drag=Orbit, Esc=Exit).";
+        applyCharacterCameraControls(/*cameraCut=*/snapOverShoulderCamera);
+        playControlSmoothedKbXZ_ = float2(0.0f, 0.0f);
+        sceneStatus_ = "Entered M6.2 Character Play Control (WASD/Gamepad=Move, Shift=Run, C=Strafe, LMB/RMB Drag=Orbit, Esc=Exit).";
     } else {
+        playControlSmoothedKbXZ_ = float2(0.0f, 0.0f);
         rig->clearMotionControlLiveInput();
         sceneStatus_ = "Exited Character Play Control mode.";
     }
@@ -1972,7 +1981,8 @@ void EditorApplication::handleCharacterPlayControlInput(const ImVec2& min, const
         applyCharacterCameraControls(/*cameraCut=*/false);
     }
 
-    // 3. Keyboard WASD / Arrow movement + Shift Run / Ctrl Sprint / C or RMB Strafe Lock-On
+    // 3. Keyboard WASD / Arrow movement + Shift Run / Ctrl Sprint / C Strafe Lock-On
+    // Note: RMB drag is strictly reserved for smooth camera orbiting (never hijacks Strafe or resets locomotion!)
     float kbRight = 0.0f;
     float kbFwd = 0.0f;
     bool kbRun = false;
@@ -1985,11 +1995,28 @@ void EditorApplication::handleCharacterPlayControlInput(const ImVec2& min, const
         if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow))  { kbRight -= 1.0f; }
         kbRun = ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift);
         kbSprint = kbRun && (ImGui::IsKeyDown(ImGuiKey_LeftCtrl) || ImGui::IsKeyDown(ImGuiKey_RightCtrl));
-        kbStrafe = ImGui::IsKeyDown(ImGuiKey_C) || (viewportHovered_ && ImGui::IsMouseDown(ImGuiMouseButton_Right));
+        kbStrafe = ImGui::IsKeyDown(ImGuiKey_C);
     }
 
-    float moveRight = (std::hypot(kbRight, kbFwd) > 0.05f) ? kbRight : gpMoveX;
-    float moveFwd = (std::hypot(kbRight, kbFwd) > 0.05f) ? kbFwd : gpMoveY;
+    // Responsive asymmetric keyboard WASD filter:
+    // - Crisp 25ms start-from-rest & stop braking (instant tap response, zero sluggishness!)
+    // - Smooth 65ms direction filtering while already moving (absorbs uneven W+D diagonal release edges!)
+    const float kbRawMag = std::hypot(kbRight, kbFwd);
+    const float kbPrevMag = std::hypot(playControlSmoothedKbXZ_.x, playControlSmoothedKbXZ_.y);
+    const float2 kbTargetXZ = (kbRawMag > 1.0f)
+        ? float2(kbRight / kbRawMag, kbFwd / kbRawMag)
+        : float2(kbRight, kbFwd);
+    const float kbTau = (kbRawMag > 0.05f && kbPrevMag > 0.25f) ? 0.065f : 0.025f;
+    const float kbAlpha = 1.0f - std::exp(-dt / kbTau);
+    playControlSmoothedKbXZ_ = playControlSmoothedKbXZ_ + (kbTargetXZ - playControlSmoothedKbXZ_) * kbAlpha;
+    if (kbRawMag < 0.01f && std::hypot(playControlSmoothedKbXZ_.x, playControlSmoothedKbXZ_.y) < 0.04f) {
+        playControlSmoothedKbXZ_ = float2(0.0f, 0.0f);
+    }
+
+    const bool useKbInput = (kbRawMag > 0.05f) ||
+        (std::hypot(playControlSmoothedKbXZ_.x, playControlSmoothedKbXZ_.y) > 0.04f && std::hypot(gpMoveX, gpMoveY) < 0.05f);
+    float moveRight = useKbInput ? playControlSmoothedKbXZ_.x : gpMoveX;
+    float moveFwd = useKbInput ? playControlSmoothedKbXZ_.y : gpMoveY;
     const float mag = std::hypot(moveRight, moveFwd);
     if (mag > 1.0f) {
         moveRight /= mag;

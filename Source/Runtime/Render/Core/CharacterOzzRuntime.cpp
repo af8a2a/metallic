@@ -2311,8 +2311,13 @@ void CharacterOzzRuntime::triggerDeadBlend(float halflifeSec, float durationSec)
     }
     impl_->deadBlendPos = impl_->trackedPos;
     impl_->deadBlendRot = impl_->trackedRot;
-    impl_->deadBlendVelPos = impl_->trackedVelPos;
-    impl_->deadBlendVelAng = impl_->trackedVelAng;
+    // Gently damp captured extrapolation velocity (0.72x) to prevent inertial overshoot/limb whip on rapid cuts
+    impl_->deadBlendVelPos.resize(impl_->trackedVelPos.size());
+    impl_->deadBlendVelAng.resize(impl_->trackedVelAng.size());
+    for (size_t i = 0u; i < impl_->trackedVelPos.size(); ++i) {
+        impl_->deadBlendVelPos[i] = impl_->trackedVelPos[i] * 0.72f;
+        impl_->deadBlendVelAng[i] = impl_->trackedVelAng[i] * 0.72f;
+    }
     impl_->deadBlendHalflifeSec = std::clamp(halflifeSec, 0.03f, 0.35f);
     impl_->deadBlendDurationSec = std::clamp(durationSec, 0.08f, 0.65f);
     impl_->deadBlendElapsedSec = 0.0f;
@@ -2391,7 +2396,8 @@ void CharacterOzzRuntime::applyDeadBlendAndTrackVelocity(
             return float3(0.0f, 0.0f, 0.0f);
         }
         const float angle = 2.0f * std::atan2(sinHalf, std::clamp(qRel.w, -1.0f, 1.0f));
-        const float omega = std::min(angle * invDt, 18.0f); // Cap extreme seeks/teleports cleanly
+        // Biomechanical cap (~372 deg/s) prevents seek/FPS spikes from whipping limbs during extrapolation
+        const float omega = std::min(angle * invDt, 6.5f);
         const float s = omega / sinHalf;
         return float3(qRel.x * s, qRel.y * s, qRel.z * s);
     };
@@ -2399,6 +2405,7 @@ void CharacterOzzRuntime::applyDeadBlendAndTrackVelocity(
     constexpr float kRadToDeg = 57.29577951308232f;
     const float invDt = (dt > 1e-5f) ? (1.0f / dt) : 0.0f;
     const bool trackVel = impl_->hasTrackedPose && (invDt > 0.0f);
+    const float velSmoothAlpha = (dt > 1e-5f) ? (1.0f - std::exp(-dt / 0.030f)) : 1.0f;
     float maxResidualDeg = 0.0f;
 
     for (int s = 0; s < numSoa; ++s) {
@@ -2452,15 +2459,16 @@ void CharacterOzzRuntime::applyDeadBlendAndTrackVelocity(
                 modifiedSoa = true;
             }
 
-            // 3. Update live post-blend pose & velocity so chained rapid re-cuts inherit true momentum!
+            // 3. Update live post-blend pose & temporally smoothed velocity so rapid cuts inherit calm momentum
             if (trackVel) {
                 float3 vPos = (finalPos - impl_->trackedPos[j]) * invDt;
                 const float vLen = length(vPos);
-                if (vLen > 8.0f) {
-                    vPos = vPos * (8.0f / vLen);
+                if (vLen > 2.5f) {
+                    vPos = vPos * (2.5f / vLen);
                 }
-                impl_->trackedVelPos[j] = vPos;
-                impl_->trackedVelAng[j] = quatAngularVel(impl_->trackedRot[j], finalRot, invDt);
+                const float3 vAng = quatAngularVel(impl_->trackedRot[j], finalRot, invDt);
+                impl_->trackedVelPos[j] = impl_->trackedVelPos[j] + (vPos - impl_->trackedVelPos[j]) * velSmoothAlpha;
+                impl_->trackedVelAng[j] = impl_->trackedVelAng[j] + (vAng - impl_->trackedVelAng[j]) * velSmoothAlpha;
             } else {
                 impl_->trackedVelPos[j] = float3(0.0f, 0.0f, 0.0f);
                 impl_->trackedVelAng[j] = float3(0.0f, 0.0f, 0.0f);

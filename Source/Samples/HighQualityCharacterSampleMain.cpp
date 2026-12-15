@@ -10283,6 +10283,7 @@ int runM62MotionMatchingShowcaseCapture(
             {"maxFootErrMm", ac.maxFootErrMm},
             {"handrailActiveDutyPct", ac.handrailActiveDutyPct},
             {"meanEvalUs", ac.meanEvalUs},
+            {"turnInPlaceTriggers", ac.turnInPlaceTriggers},
             {"smBaselineMaxBoneStepDeg", ac.smBaselineMaxBoneStepDeg},
             {"smBaselineTotalFootSlideMm", ac.smBaselineTotalFootSlideMm},
             {"smBaselineUniqueClips", ac.smBaselineUniqueClips},
@@ -10290,12 +10291,12 @@ int runM62MotionMatchingShowcaseCapture(
             {"frames", std::move(framesArr)},
         });
         spdlog::info(
-            "[M62Audit] {:40s} | Clips:{}(Dirs:{},Sty:{}) Sw:{} DB:{} | Cost:{:.2f} Prune:{:.1f}% Search:{:.1f}us | Step:{:.1f}d Lag:{:.1f}mm Dist:{:.1f}m Rail:{:.1f}% | Eval:{:.1f}us/f",
+            "[M62Audit] {:40s} | Clips:{}(Dirs:{},Sty:{}) Sw:{} DB:{} TIP:{} | Cost:{:.2f} Prune:{:.1f}% Search:{:.1f}us | Step:{:.1f}d Acc:{:.1f}d Lag:{:.1f}mm Dist:{:.1f}m Rail:{:.1f}% | Eval:{:.1f}us/f",
             ac.label,
             ac.uniqueClipsMatched, ac.uniqueDirectionsMatched, ac.uniqueStylesMatched,
-            ac.clipSwitches, ac.deadBlendCuts,
+            ac.clipSwitches, ac.deadBlendCuts, ac.turnInPlaceTriggers,
             ac.meanMatchCost, ac.meanPrunedPct, ac.meanSearchUs,
-            ac.maxBoneStepDeg, ac.maxSimToRootLagMm, ac.totalDistanceM,
+            ac.maxBoneStepDeg, ac.peakAccelDeg, ac.maxSimToRootLagMm, ac.totalDistanceM,
             ac.handrailActiveDutyPct, ac.meanEvalUs);
     }
 
