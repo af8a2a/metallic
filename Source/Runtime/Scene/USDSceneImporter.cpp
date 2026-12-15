@@ -1,10 +1,12 @@
 #include "Runtime/Scene/USDSceneImporter.h"
+#include "Runtime/Scene/USDColorManagement.h"
 
 #include "pxr/base/gf/matrix4d.h"
 #include "pxr/base/gf/vec2d.h"
 #include "pxr/base/gf/vec2f.h"
 #include "pxr/base/gf/vec2h.h"
 #include "pxr/base/gf/vec3f.h"
+#include "pxr/base/gf/vec4f.h"
 #include "pxr/base/tf/errorMark.h"
 #include "pxr/base/tf/token.h"
 #include "pxr/base/vt/array.h"
@@ -14,6 +16,7 @@
 #include "pxr/usd/ar/resolvedPath.h"
 #include "pxr/usd/ar/resolver.h"
 #include "pxr/usd/sdf/assetPath.h"
+#include "pxr/usd/usd/colorSpaceAPI.h"
 #include "pxr/usd/usd/primFlags.h"
 #include "pxr/usd/usd/primRange.h"
 #include "pxr/usd/usd/stage.h"
@@ -171,9 +174,51 @@ uint8_t textureChannel(const TfToken& outputName)
     return 0;
 }
 
+std::string resolveAttributeColorSpaceToken(
+    const UsdAttribute& attribute,
+    bool includeInherited)
+{
+    if (!attribute) {
+        return {};
+    }
+    const TfToken direct = attribute.GetColorSpace();
+    if (!direct.IsEmpty()) {
+        return direct.GetString();
+    }
+    if (!includeInherited) {
+        return {};
+    }
+    const TfToken computed = UsdColorSpaceAPI::ComputeColorSpaceName(attribute);
+    if (!computed.IsEmpty()) {
+        return computed.GetString();
+    }
+    // UsdColorSpaceAPI::ComputeColorSpaceName returns empty for unregistered custom/OCIO
+    // names; walk ancestors explicitly so authored custom colorSpace:name values are diagnosed.
+    for (UsdPrim prim = attribute.GetPrim(); prim && !prim.IsPseudoRoot(); prim = prim.GetParent()) {
+        const UsdAttribute csAttr = UsdColorSpaceAPI(prim).GetColorSpaceNameAttr();
+        TfToken rawName;
+        if (csAttr && csAttr.Get(&rawName) && !rawName.IsEmpty()) {
+            return rawName.GetString();
+        }
+    }
+    return {};
+}
+
+std::string renderContextFromSurfaceOutput(const UsdShadeOutput& output)
+{
+    const std::string baseName = output.GetBaseName().GetString();
+    constexpr std::string_view kSurfaceSuffix = ":surface";
+    if (baseName.size() > kSurfaceSuffix.size() &&
+        baseName.compare(baseName.size() - kSurfaceSuffix.size(), kSurfaceSuffix.size(), kSurfaceSuffix) == 0) {
+        return baseName.substr(0, baseName.size() - kSurfaceSuffix.size());
+    }
+    return {};
+}
+
 struct TextureBinding {
     int32_t sourceIndex = kInvalidSceneIndex;
     uint8_t channel = 0;
+    render::TextureColorMetadata colorMetadata{};
 
     explicit operator bool() const
     {
@@ -182,10 +227,14 @@ struct TextureBinding {
 };
 
 struct TextureSource {
-    render::ColorSpaceDesc colorSpace = render::ksRGB;
     std::string key;
     std::string name;
     RenderImage::ChannelSource image;
+    std::string authoredSourceColorSpace;
+    std::string directFileColorSpace;
+    std::string inheritedFileColorSpace;
+    std::array<float, 4> scale{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 4> bias{0.0f, 0.0f, 0.0f, 0.0f};
     int32_t texCoord = 0;
     std::array<float, 6> uvTransform{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
 };
@@ -198,39 +247,139 @@ public:
     {
     }
 
-    TextureBinding binding(const UsdShadeInput& input)
+    TextureBinding binding(
+        const UsdShadeShader& surfaceShader,
+        const UsdShadeInput& input,
+        std::string_view materialPrimPath,
+        std::string_view inputName,
+        render::TextureSemantic semantic,
+        bool isNormalInput = false,
+        int32_t sharedColorSourceIndex = kInvalidSceneIndex)
     {
         if (!input) {
             return {};
         }
 
+        bool foundUnsupportedNode = false;
         for (const UsdAttribute& attribute : input.GetValueProducingAttributes(true)) {
-            const UsdShadeShader shader(attribute.GetPrim());
+            const UsdPrim producingPrim = attribute.GetPrim();
+            if (!producingPrim || producingPrim == surfaceShader.GetPrim()) {
+                continue;
+            }
+            const UsdShadeShader shader(producingPrim);
+            if (!shader) {
+                continue;
+            }
             TfToken shaderId;
-            if (!shader || !shader.GetIdAttr().Get(&shaderId) ||
-                shaderId != TfToken("UsdUVTexture")) {
+            (void)shader.GetIdAttr().Get(&shaderId);
+            std::optional<USDColorDiagnostic> nodeDiagnostic;
+            const USDShaderNodeSupport nodeSupport = classifyUsdInputShaderNode(
+                materialPrimPath,
+                inputName,
+                producingPrim.GetPath().GetString(),
+                shaderId.GetString(),
+                nodeDiagnostic);
+            if (nodeSupport != USDShaderNodeSupport::SupportedUsdUVTexture) {
+                if (nodeDiagnostic) {
+                    appendWarning(destination_.warning, nodeDiagnostic->format());
+                }
+                foundUnsupportedNode = true;
                 continue;
             }
 
             const int32_t sourceIndex = findOrCreateSource(shader);
             if (sourceIndex != kInvalidSceneIndex) {
+                const uint8_t channel = textureChannel(attribute.GetBaseName());
+                const TextureSource& source = sources_[static_cast<size_t>(sourceIndex)];
+
+                // Alpha channel of an sRGB RGBA texture shared with diffuseColor is always linear.
+                const bool sharedRgbaAlpha =
+                    semantic == render::TextureSemantic::Data &&
+                    inputName == "opacity" &&
+                    channel == 3u &&
+                    sharedColorSourceIndex != kInvalidSceneIndex &&
+                    sourceIndex == sharedColorSourceIndex;
+
+                render::ColorSpaceDesc resolvedSpace =
+                    semantic == render::TextureSemantic::Color ? render::ksRGB : render::kLinearRec709;
+                if (!sharedRgbaAlpha) {
+                    const std::string_view fileColorSpace =
+                        semantic == render::TextureSemantic::Color
+                            ? std::string_view(source.inheritedFileColorSpace)
+                            : std::string_view(source.directFileColorSpace);
+                    std::optional<USDColorDiagnostic> colorSpaceDiagnostic;
+                    if (!resolveUsdTextureSourceColorSpace(
+                            materialPrimPath,
+                            source.key,
+                            inputName,
+                            source.authoredSourceColorSpace,
+                            fileColorSpace,
+                            semantic,
+                            resolvedSpace,
+                            colorSpaceDiagnostic) &&
+                        colorSpaceDiagnostic) {
+                        appendWarning(destination_.warning, colorSpaceDiagnostic->format());
+                    }
+                }
+
+                std::optional<USDColorDiagnostic> scaleBiasDiagnostic;
+                if (!validateUsdUVTextureScaleBias(
+                        materialPrimPath,
+                        source.key,
+                        inputName,
+                        source.scale,
+                        source.bias,
+                        isNormalInput,
+                        scaleBiasDiagnostic) &&
+                    scaleBiasDiagnostic) {
+                    appendWarning(destination_.warning, scaleBiasDiagnostic->format());
+                }
+
                 return TextureBinding{
                     .sourceIndex = sourceIndex,
-                    .channel = textureChannel(attribute.GetBaseName()),
+                    .channel = channel,
+                    .colorMetadata = render::TextureColorMetadata{semantic, resolvedSpace},
                 };
+            }
+        }
+
+        if (!foundUnsupportedNode && input.HasConnectedSource()) {
+            for (const UsdShadeConnectionSourceInfo& sourceInfo : input.GetConnectedSources()) {
+                const UsdPrim sourcePrim = sourceInfo.source.GetPrim();
+                if (!sourcePrim || sourcePrim == surfaceShader.GetPrim()) {
+                    continue;
+                }
+                const UsdShadeShader connectedShader(sourcePrim);
+                if (!connectedShader) {
+                    continue;
+                }
+                TfToken shaderId;
+                (void)connectedShader.GetIdAttr().Get(&shaderId);
+                std::optional<USDColorDiagnostic> nodeDiagnostic;
+                if (classifyUsdInputShaderNode(
+                        materialPrimPath,
+                        inputName,
+                        sourcePrim.GetPath().GetString(),
+                        shaderId.GetString(),
+                        nodeDiagnostic) != USDShaderNodeSupport::SupportedUsdUVTexture &&
+                    nodeDiagnostic) {
+                    appendWarning(destination_.warning, nodeDiagnostic->format());
+                }
             }
         }
         return {};
     }
 
-    RenderTextureInfo directTexture(const TextureBinding& binding)
+    RenderTextureInfo directTexture(
+        const TextureBinding& binding,
+        render::TextureColorMetadata fallbackMetadata = {})
     {
         if (!validSource(binding.sourceIndex)) {
-            return {.colorMetadata = render::ksRGBColorTexture};
+            return {.colorMetadata = fallbackMetadata};
         }
         const auto found = directTextures_.find(binding.sourceIndex);
         if (found != directTextures_.end()) {
-            return makeTextureInfo(found->second, binding.sourceIndex);
+            return makeTextureInfo(found->second, binding.sourceIndex, binding.colorMetadata);
         }
 
         const TextureSource& source = sources_[static_cast<size_t>(binding.sourceIndex)];
@@ -245,7 +394,7 @@ public:
         texture.imageIndex = imageIndex;
         const int32_t textureIndex = appendTexture(std::move(texture));
         directTextures_.emplace(binding.sourceIndex, textureIndex);
-        return makeTextureInfo(textureIndex, binding.sourceIndex);
+        return makeTextureInfo(textureIndex, binding.sourceIndex, binding.colorMetadata);
     }
 
     RenderTextureInfo baseColorOpacityTexture(
@@ -257,7 +406,7 @@ public:
             return {.colorMetadata = render::ksRGBColorTexture};
         }
         if (color && !opacity) {
-            return directTexture(color);
+            return directTexture(color, render::ksRGBColorTexture);
         }
 
         std::array<ChannelBinding, 4> channels{};
@@ -269,7 +418,8 @@ public:
             std::string(materialName) + " BaseColorOpacity",
             channels,
             {255, 255, 255, 255},
-            color ? color.sourceIndex : opacity.sourceIndex);
+            color ? color.sourceIndex : opacity.sourceIndex,
+            color ? color.colorMetadata : render::ksRGBColorTexture);
     }
 
     RenderTextureInfo metallicRoughnessTexture(
@@ -290,7 +440,8 @@ public:
             std::string(materialName) + " MetallicRoughness",
             channels,
             {255, 255, 255, 255},
-            roughness ? roughness.sourceIndex : metallic.sourceIndex);
+            roughness ? roughness.sourceIndex : metallic.sourceIndex,
+            render::TextureColorMetadata{});
     }
 
 private:
@@ -459,12 +610,23 @@ private:
             shader.GetPrim(),
             "USD Texture " + std::to_string(sourceIndex));
         source.image = readImageSource(shader, source.name);
-        const TfToken colorSpace = shaderInputValue(shader, "sourceColorSpace", TfToken("auto"));
-        if (colorSpace == TfToken("raw")) { source.colorSpace = render::kLinearRec709; }
-        else if (colorSpace != TfToken("auto") && colorSpace != TfToken("sRGB") &&
-            !render::parseColorSpace(colorSpace.GetString(), source.colorSpace)) {
-            appendWarning(destination_.warning, "Unsupported USD texture sourceColorSpace: " + colorSpace.GetString());
+        if (const UsdShadeInput colorSpaceInput = shader.GetInput(TfToken("sourceColorSpace"))) {
+            TfToken tokenValue;
+            std::string stringValue;
+            if (colorSpaceInput.Get(&tokenValue)) {
+                source.authoredSourceColorSpace = tokenValue.GetString();
+            } else if (colorSpaceInput.Get(&stringValue)) {
+                source.authoredSourceColorSpace = std::move(stringValue);
+            }
         }
+        if (const UsdShadeInput fileInput = shader.GetInput(TfToken("file"))) {
+            source.directFileColorSpace = resolveAttributeColorSpaceToken(fileInput.GetAttr(), false);
+            source.inheritedFileColorSpace = resolveAttributeColorSpaceToken(fileInput.GetAttr(), true);
+        }
+        const GfVec4f scale = shaderInputValue(shader, "scale", GfVec4f(1.0f, 1.0f, 1.0f, 1.0f));
+        const GfVec4f bias = shaderInputValue(shader, "bias", GfVec4f(0.0f, 0.0f, 0.0f, 0.0f));
+        source.scale = {scale[0], scale[1], scale[2], scale[3]};
+        source.bias = {bias[0], bias[1], bias[2], bias[3]};
         readUvMapping(shader, source);
         sources_.push_back(std::move(source));
         sourceIndices_.emplace(key, sourceIndex);
@@ -493,15 +655,18 @@ private:
         return index;
     }
 
-    RenderTextureInfo makeTextureInfo(int32_t textureIndex, int32_t sourceIndex) const
+    RenderTextureInfo makeTextureInfo(
+        int32_t textureIndex,
+        int32_t sourceIndex,
+        render::TextureColorMetadata colorMetadata) const
     {
         RenderTextureInfo result;
         result.textureIndex = textureIndex;
+        result.colorMetadata = colorMetadata;
         if (validSource(sourceIndex)) {
             const TextureSource& source = sources_[static_cast<size_t>(sourceIndex)];
             result.texCoord = source.texCoord;
             result.uvTransform = source.uvTransform;
-            result.colorMetadata = {render::TextureSemantic::Color, source.colorSpace};
         }
         return result;
     }
@@ -510,7 +675,8 @@ private:
         std::string name,
         const std::array<ChannelBinding, 4>& bindings,
         const std::array<uint8_t, 4>& constants,
-        int32_t primarySourceIndex)
+        int32_t primarySourceIndex,
+        render::TextureColorMetadata colorMetadata)
     {
         RenderImage image;
         image.name = name;
@@ -542,7 +708,7 @@ private:
         texture.name = std::move(name);
         texture.imageIndex = imageIndex;
         const int32_t textureIndex = appendTexture(std::move(texture));
-        return makeTextureInfo(textureIndex, primarySourceIndex);
+        return makeTextureInfo(textureIndex, primarySourceIndex, colorMetadata);
     }
 
     std::filesystem::path scenePath_;
@@ -571,8 +737,9 @@ void convertMaterials(
             break;
         }
 
+        const std::string materialPrimPath = prim.GetPath().GetString();
         const int32_t materialIndex = static_cast<int32_t>(destination.materials.size());
-        materialIndices.emplace(prim.GetPath().GetString(), materialIndex);
+        materialIndices.emplace(materialPrimPath, materialIndex);
 
         RenderMaterial material;
         material.name = primDisplayName(
@@ -581,16 +748,57 @@ void convertMaterials(
 
         const UsdShadeShader shader = usdMaterial.ComputeSurfaceSource();
         TfToken shaderId;
-        if (!shader || !shader.GetIdAttr().Get(&shaderId) ||
-            shaderId != TfToken("UsdPreviewSurface")) {
-            appendWarning(
-                destination.warning,
-                "USD material '" + material.name +
-                    "' has no supported UsdPreviewSurface shader");
+        if (shader) {
+            (void)shader.GetIdAttr().Get(&shaderId);
+        }
+        std::optional<USDColorDiagnostic> surfaceDiagnostic;
+        const USDSurfaceShaderSupport universalSupport = classifyUsdSurfaceShader(
+            materialPrimPath,
+            shader ? shader.GetPrim().GetPath().GetString() : std::string(),
+            shaderId.GetString(),
+            {},
+            surfaceDiagnostic);
+        if (universalSupport != USDSurfaceShaderSupport::SupportedUsdPreviewSurface) {
+            if (!shader) {
+                std::string inspectedContext;
+                UsdShadeShader altShader =
+                    usdMaterial.ComputeSurfaceSource(TfTokenVector{TfToken("mtlx")});
+                if (altShader) {
+                    inspectedContext = "mtlx";
+                } else {
+                    for (const UsdShadeOutput& output : usdMaterial.GetSurfaceOutputs()) {
+                        const std::string ctx = renderContextFromSurfaceOutput(output);
+                        if (ctx.empty()) {
+                            continue;
+                        }
+                        altShader = usdMaterial.ComputeSurfaceSource(TfTokenVector{TfToken(ctx)});
+                        inspectedContext = ctx;
+                        if (altShader) {
+                            break;
+                        }
+                    }
+                }
+                if (altShader || !inspectedContext.empty()) {
+                    TfToken altShaderId;
+                    if (altShader) {
+                        (void)altShader.GetIdAttr().Get(&altShaderId);
+                    }
+                    (void)classifyUsdSurfaceShader(
+                        materialPrimPath,
+                        altShader ? altShader.GetPrim().GetPath().GetString() : std::string(),
+                        altShaderId.GetString(),
+                        inspectedContext,
+                        surfaceDiagnostic);
+                }
+            }
+            if (surfaceDiagnostic) {
+                appendWarning(destination.warning, surfaceDiagnostic->format());
+            }
             destination.materials.push_back(std::move(material));
             continue;
         }
 
+        const std::string surfaceShaderPath = shader.GetPrim().GetPath().GetString();
         const UsdShadeInput diffuseInput = shader.GetInput(TfToken("diffuseColor"));
         const UsdShadeInput emissiveInput = shader.GetInput(TfToken("emissiveColor"));
         const UsdShadeInput metallicInput = shader.GetInput(TfToken("metallic"));
@@ -599,13 +807,66 @@ void convertMaterials(
         const UsdShadeInput normalInput = shader.GetInput(TfToken("normal"));
         const UsdShadeInput occlusionInput = shader.GetInput(TfToken("occlusion"));
 
-        const TextureBinding diffuseTexture = textures.binding(diffuseInput);
-        const TextureBinding emissiveTexture = textures.binding(emissiveInput);
-        const TextureBinding metallicTexture = textures.binding(metallicInput);
-        const TextureBinding roughnessTexture = textures.binding(roughnessInput);
-        const TextureBinding opacityTexture = textures.binding(opacityInput);
-        const TextureBinding normalTexture = textures.binding(normalInput);
-        const TextureBinding occlusionTexture = textures.binding(occlusionInput);
+        const TextureBinding diffuseTexture = textures.binding(
+            shader, diffuseInput, materialPrimPath, "diffuseColor", render::TextureSemantic::Color);
+        const TextureBinding emissiveTexture = textures.binding(
+            shader, emissiveInput, materialPrimPath, "emissiveColor", render::TextureSemantic::Color);
+        const TextureBinding metallicTexture = textures.binding(
+            shader, metallicInput, materialPrimPath, "metallic", render::TextureSemantic::Data);
+        const TextureBinding roughnessTexture = textures.binding(
+            shader, roughnessInput, materialPrimPath, "roughness", render::TextureSemantic::Data);
+        const TextureBinding opacityTexture = textures.binding(
+            shader,
+            opacityInput,
+            materialPrimPath,
+            "opacity",
+            render::TextureSemantic::Data,
+            false,
+            diffuseTexture.sourceIndex);
+        const TextureBinding normalTexture = textures.binding(
+            shader, normalInput, materialPrimPath, "normal", render::TextureSemantic::Data, true);
+        const TextureBinding occlusionTexture = textures.binding(
+            shader, occlusionInput, materialPrimPath, "occlusion", render::TextureSemantic::Data);
+
+        const auto validateColorFactorInput = [&](const UsdShadeInput& input, std::string_view inputName) {
+            if (!input) {
+                return;
+            }
+            const UsdAttribute attr = input.GetAttr();
+            std::string colorSpaceToken;
+            if (attr.HasAuthoredValue() || attr.HasColorSpace()) {
+                colorSpaceToken = resolveAttributeColorSpaceToken(attr, true);
+            } else if (input.HasConnectedSource()) {
+                for (const UsdAttribute& producingAttr : input.GetValueProducingAttributes(false)) {
+                    if (producingAttr && (producingAttr.HasAuthoredValue() || producingAttr.HasColorSpace())) {
+                        colorSpaceToken = resolveAttributeColorSpaceToken(producingAttr, true);
+                        if (!colorSpaceToken.empty()) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (colorSpaceToken.empty()) {
+                return;
+            }
+            std::optional<USDColorDiagnostic> factorDiagnostic;
+            if (!validateUsdColorFactorColorSpace(
+                    materialPrimPath,
+                    surfaceShaderPath,
+                    inputName,
+                    colorSpaceToken,
+                    factorDiagnostic) &&
+                factorDiagnostic) {
+                appendWarning(destination.warning, factorDiagnostic->format());
+            }
+        };
+
+        if (!diffuseTexture) {
+            validateColorFactorInput(diffuseInput, "diffuseColor");
+        }
+        if (!emissiveTexture) {
+            validateColorFactorInput(emissiveInput, "emissiveColor");
+        }
 
         GfVec3f diffuse(0.18f, 0.18f, 0.18f);
         GfVec3f emissive(0.0f, 0.0f, 0.0f);
@@ -665,7 +926,8 @@ void convertMaterials(
             metallicTexture, roughnessTexture, material.name);
         material.normalTexture = textures.directTexture(normalTexture);
         material.occlusionTexture = textures.directTexture(occlusionTexture);
-        material.emissiveTexture = textures.directTexture(emissiveTexture);
+        material.emissiveTexture = textures.directTexture(
+            emissiveTexture, render::ksRGBColorTexture);
         material.metallicRoughnessTexture.colorMetadata = {};
         material.normalTexture.colorMetadata = {};
         material.occlusionTexture.colorMetadata = {};

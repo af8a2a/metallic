@@ -69,12 +69,31 @@ Metallic renders in scene-linear **ACEScg (AP1 / ACES white, approximately D60)*
 - **Luminance edge-stopping & moments**: Upstream NRD / `External/MathLib/ml.hlsli` hardcode Rec.709 luminance weights `(0.2126, 0.7152, 0.0722)`, which under-weight AP1 red by ~22% and over-weight AP1 blue by ~34%. Leaving the third-party `External/MathLib` submodule unmodified, Metallic's vendored Slang port (`Shaders/Interop/Denoising/NRD/`) routes illumination and material luminance calls in RELAX (`RELAX_TemporalAccumulation`, `RELAX_HistoryClamping`, `RELAX_AntiFirefly`, `RELAX_Atrous`, `RELAX_AtrousSmem`) and REBLUR (`REBLUR_TemporalStabilization`) through `_NRD_Luminance`, which uses AP1 `kAP1ToXYZ[1] = (0.2722287168, 0.6740817658, 0.0536895174)` when `METALLIC_WORKING_SPACE_ACESCG && METALLIC_NRD_COLOR_SPACE_WORKING`, and Rec.709 weights otherwise.
 - **Non-radiance / debug paths**: SIGMA shadow penumbra/translucency and validation heatmap overlays retain their original vendor thresholds; any negative AP1 values (outside the AP1 gamut) remain subject to NRD's non-negative sanitization contract.
 
+## USD & MaterialX Color Management Matrix (Issue #54 Slice 2B)
+
+`Source/Runtime/Scene/USDColorManagement.h` / `USDColorManagement.cpp` define the explicit supported/unsupported matrix and locatable diagnostic format (`[USDColorManagement][<Category>] prim='...' shader='...' input='...' value='...': <reason>`), compiled unconditionally into `MetallicRuntimeScene` and wired into `USDSceneImporter.cpp` (`METALLIC_ENABLE_OPENUSD=ON`) and `Scene::load` (`Scene.cpp`).
+
+| Construct / Feature | Status | Behavior & Locatable Diagnostic Contract |
+| --- | --- | --- |
+| Universal `outputs:surface` -> `UsdPreviewSurface` | **Supported** | Lowered to `RenderMaterial` (takes precedence over non-universal outputs on dual-authored materials). |
+| MaterialX surface (`outputs:mtlx:surface`, `ND_open_pbr_surface*`, `ND_standard_surface*`, `mtlx:*`) | **Unsupported** | `PXR_ENABLE_MATERIALX_SUPPORT=OFF`; emits `[UnsupportedSurfaceShader]` naming material prim path, shader path, renderContext output, and `shaderId`. |
+| Other custom USD surface shaders / unbound materials | **Unsupported** | Emits `[UnsupportedSurfaceShader]` naming material prim path, shader path, renderContext output, and `shaderId`. |
+| Standalone MaterialX documents (`.mtlx`) | **Unsupported** | `Scene::load` rejects `.mtlx` up front with `[UnsupportedMaterialXDocument]` instead of falling through to glTF failure. |
+| `UsdUVTexture` Color slots (`diffuseColor`, `emissiveColor`) | **Supported** | Supports `auto`/empty (LDR sRGB Rec.709; OpenEXR files honor EXR header chromaticities downstream), `sRGB`/`srgb_texture`/`srgb_rec709_scene`, `raw`/`lin_rec709`/`lin_rec709_scene`/`lin_srgb`, `acescg`/`lin_ap1`/`lin_ap1_scene`, `lin_ap0`/`lin_ap0_scene`/`aces2065_1`, `lin_rec2020`/`lin_rec2020_scene`, plus OpenUSD 26.08 `inputs:file(colorSpace)` & inherited `UsdColorSpaceAPI` fallback when `sourceColorSpace` is `auto`/empty. |
+| `UsdUVTexture` Data slots (`metallic`, `roughness`, `normal`, `occlusion`, `opacity`) | **Supported** | Accepts empty/`auto`/`raw`/`data`/`identity` (and linear `.a` alpha from an sRGB RGBA texture shared with `diffuseColor`). Any non-raw color-space tag preserves `TextureSemantic::Data` and emits `[TextureSemanticMismatch]`; unknown spaces emit `[UnsupportedTextureColorSpace]`. |
+| Unsupported / conflicting `UsdUVTexture` `sourceColorSpace` or `inputs:file(colorSpace)` (e.g. Display-P3, gamma-2.2, `acescct`, OCIO custom) | **Unsupported** | Emits `[UnsupportedTextureColorSpace]` naming material prim, shader prim, input slot, and offending value (`inputs:sourceColorSpace` takes precedence on conflict). |
+| `UsdUVTexture` `inputs:scale` / `inputs:bias` | **Supported (identity & normal unpack)** | Identity `(1,1,1,1)` / `(0,0,0,0)` and standard USD normal unpack `scale=(2,2,2,1|2), bias=(-1,-1,-1,0|-1)` on `normal` pass cleanly; other non-identity or non-finite values emit `[UnsupportedTextureScaleBias]`. |
+| Connected MaterialX / OCIO / non-`UsdUVTexture` input nodes (`ND_image_*`, `ND_convert_*`, `ND_ocio_*`, `UsdPrimvarReader_*`, etc.) | **Unsupported** | Emits `[UnsupportedShaderNode]` naming material prim, connected shader path, input slot, and `shaderId` instead of silently dropping the connection. |
+| `UsdPreviewSurface` `color3f` factors (`diffuseColor`, `emissiveColor`) + attribute/`UsdColorSpaceAPI` metadata | **Supported (linear Rec.709)** | Empty/`auto`/`raw`/`lin_rec709`/`lin_rec709_scene`/`lin_srgb` match Metallic's authoring linear Rec.709 `RenderMaterial` contract; non-Rec.709 or non-linear tags (e.g. `lin_ap1_scene`, `srgb_rec709_scene`, custom OCIO names) emit `[UnsupportedAttributeColorSpace]`. |
+
 ## Validation
 
-- **Pure-CPU tests (`MetallicSceneTests`, zero `GTEST_SKIP()` under both `METALLIC_HAS_OPENEXR_CORE=1` and `0`)**:
+- **Pure-CPU tests (`MetallicSceneTests`, zero `GTEST_SKIP()` under both `METALLIC_HAS_OPENEXR_CORE=1/0` and `METALLIC_HAS_OPENUSD=1/0`)**:
   - `OpenEXRColor.ChromaticitiesAndBradfordConversion`: SMPTE RP 177 + Bradford matrices vs `ColorSpaceMatrices.h`, Display-P3 and imaginary ACES AP0 primaries, neutral `0.18` preservation, precedence rules, and degenerate/malformed rejections.
   - `OpenEXRColor.DecodePixelExactChromaticitiesAndBoundaryErrors`: synthetic uncompressed `FLOAT` RGBA, `HALF` RGB, and single-channel `Y` EXRs, metadata attributes, and boundary rejections (or explicit unavailable-build diagnostic when `METALLIC_HAS_OPENEXR_CORE=0`).
   - `OpenEXRColor.SceneLoaderMaterialTexturesAndRepoAssets`: async `SceneLoader` glTF + EXR `RGBA32Sfloat` mip-chain decode, corrupted EXR warning propagation, and decoding shipped repo EXRs (`Asset/Terrain/TerrainRockWeight.exr` ZIP FLOAT R and `Asset/LookDev/WhiteStudio02/white_studio_02_colorchart_ref.exr` PIZ HALF RGB).
+  - `USDColorManagement.SupportedAndUnsupportedMatrixDiagnostics`: pure-CPU matrix coverage for `.mtlx` `Scene::load` rejection (`Asset/LookDev/OpenPbrDefault/open_pbr_default.mtlx`), surface shader & connected shader node classification, `UsdUVTexture` `sourceColorSpace` + `inputs:file(colorSpace)` aliases/conflicts, Data-slot semantic mismatches, `color3f` factor metadata, and `scale`/`bias` validation.
+  - `USDColorManagement.OpenUSDAEndToEndSupportedAndUnsupportedDiagnostics`: real `.usda` end-to-end `Scene::load` tests under `METALLIC_ENABLE_OPENUSD=ON` verifying zero warnings on supported AP1/Rec.2020/normal-unpack/shared-RGBA-alpha/inherited-`ColorSpaceAPI` scenes and exact locatable diagnostics (`prim`, `shader`, `input`, `value`) on MaterialX surfaces, `ND_*` graph nodes, unknown/OCIO texture spaces, Data-slot mismatches, non-identity `scale`/`bias`, and non-Rec.709 `color3f` factors (and verifying the explicit disabled-build diagnostic when `METALLIC_ENABLE_OPENUSD=OFF`).
 - **GPU tests (`MetallicRHITestsCore` / `MetallicRHITestsRenderGraph`, `--rhi-bindless --rhi-validation`)**:
   - `ColorSpace.*` (including `parseNRDColorSpaceMode` / `nrdUsesAP1WorkingColor` matrix) and `RHIRendering.working_color_cpu_gpu_texture_contract` (including per-shader `METALLIC_NRD_COLOR_SPACE_WORKING` override rejection and explicit working-space vs Rec.709 adapter probe rows).
   - `RHIRendering.openexr_material_texture_upload_and_color_flags`: uploads Display-P3 `baseColorTexture`, ACEScg `emissiveTexture`, and Data `metallicRoughnessTexture` through both `Scene::load` (`CPUMaterialTexturePrefetch`) and `SceneLoader` (`decodedMips`), validating `Format::RGBA32Sfloat`, `transform0.w` bit flags, and GPU `TextureResourceProbe.slang` readbacks.
@@ -90,9 +109,8 @@ Metallic renders in scene-linear **ACEScg (AP1 / ACES white, approximately D60)*
 | `rec709` / `working` (control) | `0.0000` | `0.0000` | `0.0000` | `0.0000` | `0.0000` | `0.0000` | `1.23%` | No (clamped at scene input) |
 - **Static audits**: `cmake -DSOURCE_DIRECTORY=. -P Tools/CheckWorkingColor.cmake` (`MetallicWorkingColorAudit`) and `Tools/CheckRepositoryConventions.py`.
 
-## Remaining External Boundaries (Tracked in Issue #54 Slice 2B)
+## Remaining External Boundaries
 
-The following items remain outside Slices 1 and 2A:
+The following item remains explicitly outside Issue #54:
 
-1. **Full USD / MaterialX color-management matrix (`METALLIC_ENABLE_OPENUSD=ON`)**: Complete USD/MaterialX color-space node graph lowering, supported/unsupported diagnostic matrix, and multi-format UsdUVTexture validation require an `OPENUSD=ON` build.
-2. **Full OpenColorIO (OCIO) config/LUT runtime**: Slices 1 and 2A parse standard `ocio:colorSpace` header names and CIE `chromaticities`, not arbitrary OCIO `.ocio` config files or custom 3D LUT view/display chains.
+1. **Full OpenColorIO (OCIO) config/LUT runtime**: Metallic resolves standard `ocio:colorSpace` / OpenUSD CIF color-space names and CIE `chromaticities` matrices, not arbitrary OCIO `.ocio` config files or custom 3D LUT view/display chains; unsupported OCIO/custom names are diagnosed explicitly at import time.
