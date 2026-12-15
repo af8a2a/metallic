@@ -25,6 +25,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace global_distance_field_tests {
 
 constexpr uint32_t kWidth = 193;
 constexpr uint32_t kHeight = 129;
@@ -1865,5 +1866,6 @@ public:
 
 METALLIC_REGISTER_RHI_TEST(GlobalDistanceFieldContinuationTest);
 
+} // namespace global_distance_field_tests
 } // namespace
 } // namespace metallic::tests

@@ -8,7 +8,7 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kNamedComputeABI = 0x4e43500000000002ull;
+constexpr uint64_t kSceneRayQueryNamedComputeABI = 0x4e43500000000002ull;
 
 class SceneRayQueryVisualizationPass final : public ComputePass {
 public:
@@ -111,7 +111,7 @@ public:
             *context.device,
             ComputeKernelDesc{
                 .spirv = computeCompile.spirv,
-                .parameters = parameterAbi<NamedComputeParameters>(kNamedComputeABI),
+                .parameters = parameterAbi<NamedComputeParameters>(kSceneRayQueryNamedComputeABI),
                 .debugName = "SceneRayQueryVisualizationPass",
             },
             log);
@@ -153,7 +153,7 @@ public:
             ? context.inputAccelerationStructure("accelerationStructure") : geometry_->accelerationStructure()).value;
         resources.output = writer.storageImageHandle(color.view());
         resources.view = writer.buffer(*viewBuffer);
-        auto encoded = encodeNamedParameters(writer, resources, push, kNamedComputeABI);
+        auto encoded = encodeNamedParameters(writer, resources, push, kSceneRayQueryNamedComputeABI);
         if (!encoded) { return makeError(encoded.error()); }
         return rayQueryProgram_.dispatch(context.commandBuffer(), *encoded,
             (context.width() + 7u) / 8u, (context.height() + 7u) / 8u);

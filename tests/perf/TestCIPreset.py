@@ -50,6 +50,11 @@ def policy_errors(document):
     variables = ci_preset(document, "configurePresets")["cacheVariables"]
     if variables.get("METALLIC_REQUIRE_PYTHON_TESTS") is not True:
         errors.append("CPU tooling requires Python")
+    if variables.get("METALLIC_UNITY_BUILD", False) is True:
+        errors.append("local metallic-ci preset must keep METALLIC_UNITY_BUILD disabled by default")
+    ninja_preset = next((preset for preset in document["configurePresets"] if preset["name"] == "metallic-ninja"), None)
+    if ninja_preset is not None and ninja_preset.get("cacheVariables", {}).get("METALLIC_UNITY_BUILD", False) is True:
+        errors.append("base metallic-ninja preset must keep METALLIC_UNITY_BUILD disabled by default")
     return errors
 
 
@@ -122,6 +127,16 @@ class CIPresetTests(unittest.TestCase):
     def test_optional_python_is_rejected(self):
         ci_preset(self.valid, "configurePresets")["cacheVariables"]["METALLIC_REQUIRE_PYTHON_TESTS"] = False
         self.assertIn("CPU tooling requires Python", policy_errors(self.valid))
+
+    def test_local_presets_keep_unity_build_off_by_default(self):
+        ci_preset(self.valid, "configurePresets")["cacheVariables"]["METALLIC_UNITY_BUILD"] = True
+        self.assertIn("local metallic-ci preset must keep METALLIC_UNITY_BUILD disabled by default",
+                      policy_errors(self.valid))
+        ninja_document = copy.deepcopy(self.document)
+        ninja_preset = next(preset for preset in ninja_document["configurePresets"] if preset["name"] == "metallic-ninja")
+        ninja_preset["cacheVariables"]["METALLIC_UNITY_BUILD"] = True
+        self.assertIn("base metallic-ninja preset must keep METALLIC_UNITY_BUILD disabled by default",
+                      policy_errors(ninja_document))
 
     def test_missing_command_is_rejected(self):
         model = {"tests": [{"name": "unbuilt", "properties": [

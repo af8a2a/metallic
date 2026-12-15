@@ -17,6 +17,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace gpu_clas_allocator_tests {
 using namespace render;
 constexpr uint32_t kSmallPageCount = 64;
 
@@ -565,5 +566,6 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GPUCLASAllocatorTest);
+} // namespace gpu_clas_allocator_tests
 } // namespace
 } // namespace metallic::tests

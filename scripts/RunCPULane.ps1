@@ -73,7 +73,8 @@ Invoke-LoggedNative -FilePath cmake -Arguments @(
     "-DPython3_EXECUTABLE=$pythonExecutable",
     '-DMETALLIC_ENABLE_NVIDIA_SDKS=OFF',
     '-DMETALLIC_ENABLE_SPIRV_TOOLS=OFF',
-    '-DMETALLIC_ENABLE_ISPC=OFF'
+    '-DMETALLIC_ENABLE_ISPC=OFF',
+    '-DMETALLIC_UNITY_BUILD=ON'
 ) -LogName 'configure.log'
 Invoke-LoggedNative -FilePath ./External/slang/bin/slangc.exe -Arguments @('-version') -LogName 'slang-version.log'
 Invoke-LoggedNative -FilePath cmake -Arguments @('--build', '--preset', 'metallic-ci', '--parallel', '2') -LogName 'build.log'

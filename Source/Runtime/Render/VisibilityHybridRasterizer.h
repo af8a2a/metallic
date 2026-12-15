@@ -39,6 +39,8 @@ public:
     uint32_t clusterCapacity() const { return push_.clusterCapacity; }
     static constexpr uint32_t kDispatchWidth = 65535;
     static constexpr uint32_t kSoftwareBin = 4;
+    static constexpr uint32_t kWorkloadCounterCount = 64;
+    static constexpr uint64_t kWorkloadBufferBytes = uint64_t(kWorkloadCounterCount) * sizeof(uint64_t);
     static constexpr uint32_t kCandidateBuildArgumentsOffset = 24;
     static constexpr uint32_t kCandidateScatterArgumentsOffset = 36;
     static constexpr uint32_t kCullFinalizeArgumentsOffset = 48;

@@ -18,7 +18,7 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kNamedComputeABI = 0x4e43500000000001ull;
+constexpr uint64_t kRTXCRMaterialSampleNamedComputeABI = 0x4e43500000000001ull;
 
 constexpr const char* kRTXCRMaterialSampleShaderModuleName = "Features/Samples/RTXCRMaterialSample";
 constexpr const char* kRTXCRMaterialSampleEntryPoint = "rtxcrMaterialSampleMain";
@@ -167,7 +167,7 @@ public:
             *context.device,
             ComputeKernelDesc{
                 .spirv = compileResult.spirv,
-                .parameters = parameterAbi<NamedComputeParameters>(kNamedComputeABI),
+                .parameters = parameterAbi<NamedComputeParameters>(kRTXCRMaterialSampleNamedComputeABI),
                 .debugName = "RTXCRMaterialSamplePass",
             },
             programLog);
@@ -242,7 +242,7 @@ public:
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(context.commandBuffer()));
         OutputImageResourceParameters resources{};
         resources.output = writer.storageImageHandle(color.view());
-        auto encoded = encodeNamedParameters(writer, resources, push, kNamedComputeABI);
+        auto encoded = encodeNamedParameters(writer, resources, push, kRTXCRMaterialSampleNamedComputeABI);
         if (!encoded) { return makeError(encoded.error()); }
         return program_.dispatch(context.commandBuffer(), *encoded,
             (context.width() + 7u) / 8u, (context.height() + 7u) / 8u);

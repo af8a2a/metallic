@@ -20,6 +20,7 @@
 
 namespace metallic::scene {
 namespace {
+namespace reference_codec_detail {
 
 constexpr uint32_t kMagic = 0x5246534du;
 constexpr uint32_t kCompression = 3;
@@ -387,11 +388,13 @@ bool readFloatBlock(Reader& input, uint8_t* output, uint32_t count, uint32_t dim
 using Compressor = std::unique_ptr<libdeflate_gdeflate_compressor, decltype(&libdeflate_free_gdeflate_compressor)>;
 using Decompressor = std::unique_ptr<libdeflate_gdeflate_decompressor, decltype(&libdeflate_free_gdeflate_decompressor)>;
 
+} // namespace reference_codec_detail
 } // namespace
 
 void canonicalizeMeshletStreamReferenceVertex(float* position3, float* normal3,
     float* texcoord2, float* tangent4, const MeshletStreamReferenceCodecOptions& options)
 {
+    using namespace reference_codec_detail;
     const uint32_t positionBits = std::min(options.discardedPositionBits, 23u);
     const uint32_t texcoordBits = std::min(options.discardedTexcoordBits, 23u);
     if (position3) {
@@ -418,6 +421,7 @@ void canonicalizeMeshletStreamReferenceVertex(float* position3, float* normal3,
 bool encodeMeshletStreamReferencePage(std::span<const uint8_t> decoded,
     std::vector<uint8_t>& stored, std::string& reason, const MeshletStreamReferenceCodecOptions& options)
 {
+    using namespace reference_codec_detail;
     stored.clear();
     if (decoded.size() < sizeof(MeshletStreamPayloadHeader) || options.discardedPositionBits > 23 ||
         options.discardedTexcoordBits > 23) { reason = "Reference page size or precision is invalid"; return false; }
@@ -535,6 +539,7 @@ bool encodeMeshletStreamReferencePage(std::span<const uint8_t> decoded,
 bool decodeMeshletStreamReferencePage(std::span<const uint8_t> stored,
     std::vector<uint8_t>& decoded, std::string& reason)
 {
+    using namespace reference_codec_detail;
     decoded.clear();
     const auto fail = [&] { decoded.clear(); reason = "Reference page envelope, checksum or data is invalid"; return false; };
     MeshletStreamPayloadHeader header;

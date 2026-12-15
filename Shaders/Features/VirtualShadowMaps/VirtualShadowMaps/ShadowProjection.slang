@@ -362,11 +362,28 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
     float storedDepth = vsmAtlasLoad(atlas, texel, push);
     vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
+#if VSM_REFINED_ATTRIBUTION_COUNTERS && VSM_REFINED_RECEIVER
+    uint refinedDiagHandle = 0xffffffffu;
+    if (!kLocalHardOnly && push.receiverGeometry != 0xffffffffu) {
+        refinedDiagHandle = vsmResolveReceiverContext(push.receiverGeometry).diagCounters;
+        vsmRefinedDiagAdd(refinedDiagHandle, 0u, 1u);
+        if (storedDepth != 0.0 && storedDepth > compareDepth) {
+            vsmRefinedDiagAdd(refinedDiagHandle, 1u, 1u);
+        }
+    }
+#endif
     if (!kLocalHardOnly && push.lodScreenRayLength > 0.0 && storedDepth != 0.0 && storedDepth > compareDepth) {
         float depthScale = length(projection.rowZ.xyz);
         float bias = projection.metric.z / depthScale;
         float blockerDistance = (storedDepth - compareDepth) / depthScale + bias;
         ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
+#if VSM_REFINED_ATTRIBUTION_COUNTERS && VSM_REFINED_RECEIVER
+        bool diagOrtho = view.current.upProjection.w > 0.5;
+        float diagViewHeight = diagOrtho ? view.current.clipOrtho.z : 2.0 * linearDepth * tan(view.current.viewport.w * 0.5);
+        if (blockerDistance - bias <= push.lodScreenRayLength * diagViewHeight) {
+            vsmRefinedDiagAdd(refinedDiagHandle, 12u, 1u);
+        }
+#endif
         float offset = vsmLODScreenRayOffset(position, normal, linearDepth, normalize(projection.rowZ.xyz),
             view, depth, push.lodScreenRayLength, blockerDistance, bias);
 #if VSM_REFINED_RECEIVER

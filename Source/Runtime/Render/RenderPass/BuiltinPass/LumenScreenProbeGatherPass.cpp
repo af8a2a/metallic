@@ -54,7 +54,7 @@ constexpr uint32_t kProbeIntegrationModeCount = 2;
 constexpr uint32_t kProbeIntegrationMaxDispatchX = 65535;
 constexpr uint32_t kGatherSamplesPerProbe = 8 * 8;
 constexpr uint32_t kTraceStride = 4 * sizeof(float);
-constexpr uint32_t kScreenTraceViewStride = 224;
+constexpr uint32_t kScreenProbeGatherViewStride = 224;
 constexpr uint32_t kRadianceCacheClipmapStride = 48;
 constexpr uint32_t kSpatialPassCount = 3;
 constexpr float kScreenTraceRelativeDepthThickness = 0.02f; // UE 5.7.4 HZBTraversal.RelativeDepthThickness.
@@ -418,7 +418,7 @@ RenderPassReflection LumenScreenProbeGatherPass::reflect(const RenderGraphCompil
         reflection.addTextureInput("previousColor", "Previous scene-linear direct and emissive color")
             .sampledRead().format = Format::RGBA32Sfloat;
         reflection.addBufferInput("traceView", "Screen trace view and history validity")
-            .buffer(kScreenTraceViewStride, kScreenTraceViewStride).storageRead();
+            .buffer(kScreenProbeGatherViewStride, kScreenProbeGatherViewStride).storageRead();
     }
     if (optionEnabled("detailTracing")) {
         LumenMeshSDFGrid::reflect(reflection, context);

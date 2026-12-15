@@ -188,4 +188,129 @@ public void hybridRasterPreparedTriangle(HybridScreenVertex a, HybridScreenVerte
     hybridRasterPreparedTriangleDecision(a,b,c,visibilityId,doubleSided,width,height,
         subpixelBits,pixelBuffer,incrementalDepth,decision);
 }
+
+// Opt-in bit-exact SW rasterization fast-path variants (Issue #25):
+// - Reference (0): unchanged full-bbox rectangle scan (production default).
+// - Micro1x1  (1): SWR2 single-sample fast path skips stepX/stepY and float plane
+//                  setup whenever a 1x1 bbox fails coverage.
+// - Scanline  (2): SWR3 exact overflow-free integer row-span clipping for wide
+//                  bboxes (width >= 5), preserving reference depth arithmetic.
+// - Adaptive  (3): SWR2 1x1 fast path + small rect (width <= 4) + SWR3 scanline.
+public static const uint kHybridRasterVariantReference = 0u;
+public static const uint kHybridRasterVariantMicro1x1 = 1u;
+public static const uint kHybridRasterVariantScanline = 2u;
+public static const uint kHybridRasterVariantAdaptive = 3u;
+public static const int kHybridScanlineMinSpan = 4; // width >= 5 pixels (upper.x - lower.x >= 4)
+
+internal void hybridScanlineClipEdge(int edge, int stepX, int span, inout int tMin, inout int tMax)
+{
+    if (stepX == 0) {
+        if (edge < 0) { tMax = -1; }
+    } else if (stepX > 0) {
+        if (edge < 0) {
+            uint num = 0u - uint(edge);
+            uint den = uint(stepX);
+            uint tEnter = (num - 1u) / den + 1u;
+            tMin = max(tMin, int(min(tEnter, uint(span + 1))));
+        }
+    } else {
+        if (edge < 0) {
+            tMax = -1;
+        } else {
+            uint num = uint(edge);
+            uint den = 0u - uint(stepX);
+            uint tExit = num / den;
+            tMax = min(tMax, int(min(tExit, uint(span))));
+        }
+    }
+}
+
+internal void hybridWriteReferenceDepthPixel(RWStructuredBuffer<uint64_t> pixels,
+    int x, int y, uint width, uint visibilityId,
+    float2 s0, float2 e1, float2 e2, float determinant, float3 z)
+{
+    float2 q = float2(x, y) + 0.5 - s0;
+    float b1 = (q.x * e2.y - q.y * e2.x) / determinant;
+    float b2 = (e1.x * q.y - e1.y * q.x) / determinant;
+    float depth = saturate(z.x + b1 * (z.y - z.x) + b2 * (z.z - z.x));
+    uint key = asuint(depth);
+    InterlockedMax(pixels[uint(y) * width + uint(x)], (uint64_t(key) << 32u) | uint64_t(visibilityId));
+}
+
+public void hybridRasterPreparedTriangleVariant(HybridScreenVertex a, HybridScreenVertex b, HybridScreenVertex c,
+    uint visibilityId, bool doubleSided, uint width, uint height, uint subpixelBits,
+    uint pixelBuffer, uint variant)
+{
+    if (variant == kHybridRasterVariantReference) {
+        hybridRasterPreparedTriangle(a, b, c, visibilityId, doubleSided, width, height, subpixelBits, pixelBuffer, false);
+        return;
+    }
+    int2 p0 = a.position, p1 = b.position, p2 = c.position;
+    int area = hybridEdge(p0, p1, p2);
+    if (area == 0 || (!doubleSided && area > 0)) { return; }
+    if (area < 0) {
+        int2 temp = p1; p1 = p2; p2 = temp;
+        float zTmp = b.depth; b.depth = c.depth; c.depth = zTmp;
+    }
+    int scale = 1 << subpixelBits;
+    int2 lower = max(int2(0), int2(ceil(float2(min(p0, min(p1, p2))) / scale - 0.5)));
+    int2 upper = min(int2(width, height) - 1, int2(floor(float2(max(p0, max(p1, p2))) / scale - 0.5)));
+    if (any(lower > upper)) { return; }
+
+    int3 bias = int3(hybridEdgeBias(p1, p2), hybridEdgeBias(p2, p0), hybridEdgeBias(p0, p1));
+    int2 point = lower * scale + scale / 2;
+    int3 rowEdges = int3(hybridEdge(p1, p2, point), hybridEdge(p2, p0, point), hybridEdge(p0, p1, point)) + bias;
+
+    bool useMicro1x1 = (variant == kHybridRasterVariantMicro1x1 || variant == kHybridRasterVariantAdaptive);
+    if (useMicro1x1 && all(lower == upper)) {
+        if (any(rowEdges < 0)) { return; }
+        float2 s0 = float2(p0) / scale;
+        float2 e1 = float2(p1) / scale - s0, e2 = float2(p2) / scale - s0;
+        float determinant = e1.x * e2.y - e1.y * e2.x;
+        if (abs(determinant) < 1e-12) { return; }
+        RWStructuredBuffer<uint64_t> pixels = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
+        hybridWriteReferenceDepthPixel(pixels, lower.x, lower.y, width, visibilityId,
+            s0, e1, e2, determinant, float3(a.depth, b.depth, c.depth));
+        return;
+    }
+
+    int3 stepX = -int3(p2.y - p1.y, p0.y - p2.y, p1.y - p0.y) * scale;
+    int3 stepY = int3(p2.x - p1.x, p0.x - p2.x, p1.x - p0.x) * scale;
+    float2 s0 = float2(p0) / scale;
+    float2 e1 = float2(p1) / scale - s0, e2 = float2(p2) / scale - s0;
+    float determinant = e1.x * e2.y - e1.y * e2.x;
+    if (abs(determinant) < 1e-12) { return; }
+    float3 z = float3(a.depth, b.depth, c.depth);
+    RWStructuredBuffer<uint64_t> pixels = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
+
+    bool useScanline = (variant == kHybridRasterVariantScanline || variant == kHybridRasterVariantAdaptive);
+    int span = upper.x - lower.x;
+    if (useScanline && span >= kHybridScanlineMinSpan) {
+        for (int y = lower.y; y <= upper.y; ++y) {
+            int tMin = 0;
+            int tMax = span;
+            hybridScanlineClipEdge(rowEdges.x, stepX.x, span, tMin, tMax);
+            hybridScanlineClipEdge(rowEdges.y, stepX.y, span, tMin, tMax);
+            hybridScanlineClipEdge(rowEdges.z, stepX.z, span, tMin, tMax);
+            for (int t = tMin; t <= tMax; ++t) {
+                hybridWriteReferenceDepthPixel(pixels, lower.x + t, y, width, visibilityId,
+                    s0, e1, e2, determinant, z);
+            }
+            rowEdges += stepY;
+        }
+        return;
+    }
+
+    for (int y = lower.y; y <= upper.y; ++y) {
+        int3 edges = rowEdges;
+        for (int x = lower.x; x <= upper.x; ++x) {
+            if (all(edges >= 0)) {
+                hybridWriteReferenceDepthPixel(pixels, x, y, width, visibilityId,
+                    s0, e1, e2, determinant, z);
+            }
+            edges += stepX;
+        }
+        rowEdges += stepY;
+    }
+}
 } // namespace Metallic.GPUDriven

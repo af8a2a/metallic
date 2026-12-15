@@ -152,6 +152,12 @@
             .stringValue0 = "METALLIC_WORKING_SPACE_ACESCG",
             .stringValue1 = sceneWorkingColorSpace() == SceneWorkingColorSpace::ACEScg ? "1" : "0"},
     });
+    compilerOptions_.push_back(slang::CompilerOptionEntry{
+        .name = slang::CompilerOptionName::MacroDefine,
+        .value = {.kind = slang::CompilerOptionValueKind::String,
+            .stringValue0 = "METALLIC_NRD_COLOR_SPACE_WORKING",
+            .stringValue1 = nrdColorSpaceMode() == NRDColorSpaceMode::WorkingSpace ? "1" : "0"},
+    });
 
     // Sessions cache imported modules. Keep a fresh session per request so a
     // source edit or SDK macro permutation cannot reuse stale module IR.

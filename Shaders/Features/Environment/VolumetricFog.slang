@@ -6,6 +6,7 @@ import ParameterRoot;
 import ScenePathMath;
 import Lighting;
 import LumenScreenTrace;
+import LumenTranslucencyVolumeEncoding;
 import VolumetricFogPunctual;
 import FogSkyOcclusion;
 using Metallic;
@@ -244,15 +245,12 @@ float3 fogIndirectScattering(float3 translatedWorldPositionCm, float3 cameraVect
     float3 volumeUV = float3(uv, z);
     float3 ambient = resolveUniform(p.indirectLight.ambient).SampleLevel(resolveUniform(p.sampler), volumeUV, 0).rgb;
     float3 directional = resolveUniform(p.indirectLight.directional).SampleLevel(resolveUniform(p.sampler), volumeUV, 0).rgb;
-    float3 normalizedAmbientColor = ambient / (WorkingColor::toXYZ(ambient).y + 0.00001f);
-    float4 red = float4(ambient.r, directional * normalizedAmbientColor.r);
-    float4 green = float4(ambient.g, directional * normalizedAmbientColor.g);
-    float4 blue = float4(ambient.b, directional * normalizedAmbientColor.b);
+    Lumen.LumenTranslucencyVolumeSH sh = Lumen.decodeLumenTranslucencyVolumeSH(ambient, directional);
     // The volume's SH coefficients use the UE axes. Metallic -Z/X/Y map to UE X/Y/Z.
     float3 directionUE = float3(-cameraVector.z, cameraVector.x, cameraVector.y);
     float g = p.lightDirectionPhase.w;
     float4 rotatedHG = float4(1.0f, directionUE.y, directionUE.z, directionUE.x) * float4(1.0f, g, g, g);
-    return max(float3(dot(red, rotatedHG), dot(green, rotatedHG), dot(blue, rotatedHG)), 0.0f);
+    return max(float3(dot(sh.red, rotatedHG), dot(sh.green, rotatedHG), dot(sh.blue, rotatedHG)), 0.0f);
 }
 
 void scatterFogLight(uint3 id, bool physicalSun)

@@ -14,6 +14,9 @@
 #include <bit>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
 #include <stdexcept>
 
 namespace metallic::tests {
@@ -505,6 +508,352 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(StreamMeshletLODSceneTest);
+
+class StreamFrontierTailSceneParityTest final : public RHITest {
+public:
+    StreamFrontierTailSceneParityTest()
+    {
+        type = RHITestType::Rendering;
+        name = "meshlet_lod_stream_frontier_tail_scene_parity";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using debug::DebugValue;
+        constexpr uint32_t kWidth = 256;
+        constexpr uint32_t kHeight = 256;
+
+        struct SceneSpec {
+            const char* id;
+            const char* sourceRel;
+            std::array<float, 3> eye;
+            std::array<float, 3> center;
+            float fovDegrees;
+            float znear;
+            float zfar;
+            bool requirePreCookedIfLarge;
+        };
+        const std::array<SceneSpec, 3> scenes{{
+            {"Sponza", "Asset/Sponza/glTF/Sponza.gltf", {-3.325359f, 9.545668f, -0.429330f}, {31.658249f, -17.904564f, -5.697884f}, 45.0f, 0.018548f, 1854.789185f, false},
+            {"ABeautifulGame", "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf", {0.0f, 0.42f, 1.15f}, {0.0f, 0.075f, 0.0f}, 45.0f, 0.001f, 10000.0f, true},
+            {"StandfordBunny", "Asset/StandfordBunny/scene.gltf", {-0.0168404f, 0.110154f, 0.22f}, {-0.0168404f, 0.110154f, -0.00153695f}, 60.0f, 0.001f, 10.0f, false},
+        }};
+
+        DebugValue report = {{"width", kWidth}, {"height", kHeight}, {"scenes", DebugValue::object()}};
+        uint32_t verifiedScenes = 0;
+
+        try {
+            for (const auto& spec : scenes) {
+                const auto sourcePath = std::filesystem::path(PROJECT_SOURCE_DIR) / spec.sourceRel;
+                if (!std::filesystem::exists(sourcePath)) { continue; }
+                const auto preCooked = std::filesystem::path(sourcePath.string() + ".meshstream.bin");
+                std::filesystem::path assetPath = preCooked;
+                std::string log;
+                if (!std::filesystem::exists(assetPath)) {
+                    if (spec.requirePreCookedIfLarge) { continue; }
+                    assetPath = std::filesystem::absolute(context.outputDirectory / (std::string(spec.id) + ".meshstream.bin"));
+                    if (!scene::buildMeshletStreamAssetOffline({.sourcePath = sourcePath, .outputPath = assetPath}, log)) {
+                        return RHITestResult::fail(std::string(spec.id) + " streamasset build: " + log);
+                    }
+                }
+                scene::MeshletStreamAsset asset;
+                if (!asset.open(assetPath, log)) { return RHITestResult::fail(std::string(spec.id) + ": " + log); }
+
+                RenderDebugRuntime debug;
+                RenderGraphPreviewRenderer preview;
+                const auto initialized = metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false);
+                if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("Requires mesh shaders"); }
+                if (!initialized) { return RHITestResult::fail(preview.lastLog()); }
+                preview.setDebugObserver(&debug);
+
+                const auto call = [&](const char* method, DebugValue params) {
+                    auto response = debug.core().dispatch({{"id", "frontier-tail-scene"}, {"method", method}, {"params", params}});
+                    if (response.value("status", "") != "ok") { throw std::runtime_error(response.dump()); }
+                    return response.at("result");
+                };
+                const auto readRows = [&](const std::string& job, const std::string& id) {
+                    auto rows = DebugValue::array();
+                    uint64_t total = 0;
+                    do {
+                        auto page = call("eval", {{"job", job}, {"expression", "buffers[\"" + id + "\"]"},
+                            {"offset", rows.size()}, {"count", 4096}}).at("value");
+                        total = page.at("total");
+                        for (auto& row : page.at("items")) { rows.push_back(std::move(row)); }
+                    } while (rows.size() < total);
+                    return rows;
+                };
+
+                uint32_t capacity = 0;
+                uint32_t lodStateWordCount = asset.instanceCount() * 4u;
+                for (const auto& inst : asset.instances()) {
+                    const uint32_t g = asset.primitives()[inst.primitiveIndex].groupCount;
+                    capacity += g;
+                    lodStateWordCount += 4u + 3u * g;
+                }
+                const uint32_t pageBudget = std::max(asset.pageCount() + 16u, 64u);
+                const uint64_t byteBudget = 512ull << 20;
+
+                RenderGraph graph;
+                graph.addNode("VisibilityBufferPass", "VBuffer", {
+                    {"path", sourcePath.generic_string()},
+                    {"streamAssetPath", assetPath.generic_string()},
+                    {"initialLoad", true},
+                    {"maxResidentBytes", byteBudget},
+                    {"maxResidentPages", pageBudget},
+                    {"maxLockedFallbackPages", pageBudget},
+                    {"maxPageUploadsPerFrame", pageBudget},
+                    {"maxUploadBytesPerFrame", uint64_t{0}},
+                    {"maxActiveGroups", std::max(capacity, 64u)},
+                    {"pageLoadConcurrency", 0},
+                    {"maxGpuPageRequests", std::max(asset.pageCount() * 2u, 256u)},
+                    {"maxGpuPageUnloadRequests", std::max(asset.pageCount() * 2u, 256u)},
+                    {"maxTraversalWorkers", 1024},
+                    {"maxTraversalWorkItems", std::max(capacity * 4u, 8192u)},
+                    {"distributedDemandMinGroups", 1},
+                    {"autoLod", true},
+                    {"lodPixelError", 1.5f},
+                    {"lodBias", 0.0f},
+                    {"benchmarkFrontierTailStats", true},
+                    {"benchmarkPersistentFrontierQueue", false},
+                    {"visualization", "triangle"},
+                    {"dlssJitter", false},
+                    {"camera", {
+                        {"eye", {spec.eye[0], spec.eye[1], spec.eye[2]}},
+                        {"center", {spec.center[0], spec.center[1], spec.center[2]}},
+                        {"up", {0.0f, 1.0f, 0.0f}},
+                        {"fovDegrees", spec.fovDegrees},
+                        {"znear", spec.znear},
+                        {"zfar", spec.zfar},
+                        {"projection", "perspective"},
+                    }},
+                });
+                graph.markOutput("VBuffer.visibility");
+                graph.markOutput("VBuffer.depth");
+                graph.markOutput("VBuffer.color");
+                const auto node = graph.findNode("VBuffer")->id;
+                RenderView renderView;
+                renderView.setRenderResolution(kWidth, kHeight);
+                if (!renderView.setCameraProperties(graph.findNode(node)->properties.at("camera"))) {
+                    return RHITestResult::fail(std::string(spec.id) + ": invalid camera");
+                }
+                preview.bindRenderView(&renderView);
+
+                const auto renderOut = [&](const char* output) {
+                    const auto res = preview.render(graph, kWidth, kHeight, output);
+                    debug.poll();
+                    if (!res) { throw std::runtime_error(std::string(spec.id) + " render(" + output + "): " + preview.lastLog()); }
+                    return preview.pixels();
+                };
+                const auto captureAll = [&]() {
+                    return call("capture.batch", {
+                        {"pass", "VBuffer"},
+                        {"checkpoint", "AfterTraversal"},
+                        {"resources", {
+                            {{"id", "streaming.VBuffer.activeHeader"}, {"count", 1}},
+                            {{"id", "streaming.VBuffer.lodState"}, {"count", lodStateWordCount}},
+                            {{"id", "streaming.VBuffer.activeGroups"}, {"count", std::max(capacity, 1u)}},
+                        }},
+                    }).at("job").get<std::string>();
+                };
+
+                // Settle streaming residency until the active cut is stable and non-empty.
+                uint32_t prevActive = 0;
+                bool settled = false;
+                for (uint32_t step = 0; step < 24; ++step) {
+                    for (uint32_t f = 0; f < 4; ++f) { (void)renderOut("VBuffer.visibility"); }
+                    const auto job = captureAll();
+                    (void)renderOut("VBuffer.visibility");
+                    const uint32_t active = readRows(job, "streaming.VBuffer.activeHeader").at(0).at("activeGroupCount").get<uint32_t>();
+                    const auto stats = call("eval", {{"expression", "streaming.instances[0].stats"}}).at("value");
+                    const uint32_t pending = stats.at("pendingPageCount").get<uint32_t>() +
+                        stats.at("queuedUploadCount").get<uint32_t>() +
+                        stats.at("pendingPageLoadCount").get<uint32_t>() +
+                        stats.at("activePageLoadCount").get<uint32_t>() +
+                        stats.at("pendingPatchCount").get<uint32_t>() +
+                        stats.at("frameGpuRequestCount").get<uint32_t>();
+                    if (active > 0 && pending == 0 && active == prevActive) {
+                        settled = true;
+                        break;
+                    }
+                    prevActive = active;
+                }
+                if (!settled) {
+                    return RHITestResult::fail(std::string(spec.id) + ": failed to settle residency");
+                }
+
+                struct SceneCapture {
+                    std::vector<uint32_t> visibility;
+                    std::vector<uint32_t> depth;
+                    std::vector<uint32_t> color;
+                    DebugValue activeHeader;
+                    DebugValue activeGroups;
+                    DebugValue lodState;
+                    bool distributedActive = false;
+                };
+                const auto captureArm = [&](bool persistentQueue) -> SceneCapture {
+                    graph.setNodeRuntimeProperty(node, "benchmarkPersistentFrontierQueue", persistentQueue);
+                    // One warm frame on the selected schedule, then exact capture.
+                    (void)renderOut("VBuffer.visibility");
+                    SceneCapture cap;
+                    const auto job = captureAll();
+                    cap.visibility = renderOut("VBuffer.visibility");
+                    cap.activeHeader = readRows(job, "streaming.VBuffer.activeHeader").at(0);
+                    cap.activeGroups = readRows(job, "streaming.VBuffer.activeGroups");
+                    cap.lodState = readRows(job, "streaming.VBuffer.lodState");
+                    cap.distributedActive = call("eval", {{"expression", "streaming.instances[0].distributedDemandActive"}}).at("value").get<bool>();
+                    cap.depth = renderOut("VBuffer.depth");
+                    cap.color = renderOut("VBuffer.color");
+                    return cap;
+                };
+
+                const SceneCapture armA = captureArm(false);
+                const SceneCapture armB = captureArm(true);
+
+                if (!armA.distributedActive || !armB.distributedActive) {
+                    return RHITestResult::fail(std::string(spec.id) + ": distributed demand did not activate");
+                }
+                const uint32_t activeCountA = armA.activeHeader.at("activeGroupCount").get<uint32_t>();
+                const uint32_t activeCountB = armB.activeHeader.at("activeGroupCount").get<uint32_t>();
+                if (activeCountA == 0 || activeCountA != activeCountB ||
+                    armA.activeHeader.at("overflowCount").get<uint32_t>() != 0 ||
+                    armB.activeHeader.at("overflowCount").get<uint32_t>() != 0) {
+                    return RHITestResult::fail(std::string(spec.id) + ": activeHeader mismatch (A=" +
+                        std::to_string(activeCountA) + ", B=" + std::to_string(activeCountB) + ")");
+                }
+                for (uint32_t idx = 0; idx < activeCountA; ++idx) {
+                    const auto& rowA = armA.activeGroups.at(idx);
+                    const auto& rowB = armB.activeGroups.at(idx);
+                    if (rowA.at("instanceIndex") != rowB.at("instanceIndex") ||
+                        rowA.at("primitiveIndex") != rowB.at("primitiveIndex") ||
+                        rowA.at("pageIndex") != rowB.at("pageIndex") ||
+                        rowA.at("clusterSelectionMask") != rowB.at("clusterSelectionMask")) {
+                        return RHITestResult::fail(std::string(spec.id) + ": ordered activeGroups diverged at slot " + std::to_string(idx));
+                    }
+                }
+                if (armA.visibility != armB.visibility) {
+                    return RHITestResult::fail(std::string(spec.id) + ": VBuffer.visibility byte parity mismatch");
+                }
+                if (armA.depth != armB.depth) {
+                    return RHITestResult::fail(std::string(spec.id) + ": VBuffer.depth byte parity mismatch");
+                }
+                if (armA.color != armB.color) {
+                    return RHITestResult::fail(std::string(spec.id) + ": VBuffer.color byte parity mismatch");
+                }
+                if (armA.lodState != armB.lodState) {
+                    return RHITestResult::fail(std::string(spec.id) + ": lodState parity mismatch");
+                }
+                size_t coveredPixels = 0;
+                for (uint32_t id : armA.visibility) { if (id != 0) { ++coveredPixels; } }
+                if (coveredPixels < 100) {
+                    return RHITestResult::fail(std::string(spec.id) + ": insufficient covered pixels (" + std::to_string(coveredPixels) + ")");
+                }
+
+                // Extract per-instance AC1 frontier distributions and active state memory utilization.
+                std::vector<uint32_t> visitedVec, testedVec, activeVec, emittedVec;
+                visitedVec.reserve(asset.instanceCount());
+                testedVec.reserve(asset.instanceCount());
+                activeVec.reserve(asset.instanceCount());
+                emittedVec.reserve(asset.instanceCount());
+                uint32_t base = asset.instanceCount() * 4u;
+                uint64_t sumActive = 0, sumTested = 0, sumVisited = 0;
+                uint32_t nonEmptyActiveInsts = 0;
+                for (uint32_t i = 0; i < asset.instanceCount(); ++i) {
+                    const uint32_t g = asset.primitives()[asset.instances()[i].primitiveIndex].groupCount;
+                    const uint32_t sparseOff = base + g * 2u;
+                    const uint32_t emitted = armA.lodState.at(i * 4u).get<uint32_t>();
+                    const uint32_t active = armA.lodState.at(sparseOff).get<uint32_t>();
+                    const uint32_t visited = armA.lodState.at(sparseOff + 1u).get<uint32_t>();
+                    const uint32_t tested = armA.lodState.at(sparseOff + 2u).get<uint32_t>();
+                    emittedVec.push_back(emitted);
+                    activeVec.push_back(active);
+                    visitedVec.push_back(visited);
+                    testedVec.push_back(tested);
+                    sumActive += active; sumTested += tested; sumVisited += visited;
+                    if (active != 0u) { ++nonEmptyActiveInsts; }
+                    base += 4u + 3u * g;
+                }
+                const auto distOf = [](std::vector<uint32_t> v) {
+                    std::sort(v.begin(), v.end());
+                    const size_t n = v.size();
+                    const uint64_t total = std::accumulate(v.begin(), v.end(), uint64_t{0});
+                    auto q = [&](double p) { return n == 0 ? 0u : v[std::min(n - 1, static_cast<size_t>(p * double(n - 1)))]; };
+                    std::vector<uint32_t> nz;
+                    for (uint32_t x : v) { if (x != 0u) { nz.push_back(x); } }
+                    const uint32_t nzP50 = nz.empty() ? 0u : nz[nz.size() / 2];
+                    const size_t top1 = std::max<size_t>(1, n / 100);
+                    const size_t top5 = std::max<size_t>(1, n / 20);
+                    uint64_t s1 = 0, s5 = 0;
+                    for (size_t i = n - top1; i < n; ++i) { s1 += v[i]; }
+                    for (size_t i = n - top5; i < n; ++i) { s5 += v[i]; }
+                    const uint32_t mx = n == 0 ? 0u : v.back();
+                    return DebugValue{
+                        {"total", total}, {"p50", q(0.50)}, {"nonzero_p50", nzP50},
+                        {"p90", q(0.90)}, {"p95", q(0.95)}, {"p99", q(0.99)}, {"max", mx},
+                        {"max_to_nonzero_p50", nzP50 > 0 ? double(mx) / double(nzP50) : 0.0},
+                        {"top1_pct_share", total > 0 ? double(s1) / double(total) : 0.0},
+                        {"top5_pct_share", total > 0 ? double(s5) / double(total) : 0.0},
+                    };
+                };
+                const uint64_t allocBytes = uint64_t(lodStateWordCount) * sizeof(uint32_t);
+                const uint64_t actualActiveBytes = uint64_t(nonEmptyActiveInsts) * 32ull + sumActive * 12ull;
+                const DebugValue testedDist = distOf(testedVec);
+                report["scenes"][spec.id] = {
+                    {"instances", asset.instanceCount()},
+                    {"primitives", asset.primitiveCount()},
+                    {"total_instance_groups", capacity},
+                    {"emitted_groups", activeCountA},
+                    {"covered_pixels", coveredPixels},
+                    {"parity", {
+                        {"visibility_byte_identical", true},
+                        {"depth_byte_identical", true},
+                        {"color_byte_identical", true},
+                        {"ordered_active_groups_identical", true},
+                        {"lod_state_identical", true},
+                    }},
+                    {"memory", {
+                        {"allocated_lod_state_bytes", allocBytes},
+                        {"actual_active_state_bytes", actualActiveBytes},
+                        {"active_state_utilization", allocBytes > 0 ? double(actualActiveBytes) / double(allocBytes) : 0.0},
+                    }},
+                    {"distributions", {
+                        {"visited_nodes", distOf(visitedVec)},
+                        {"tested_groups", testedDist},
+                        {"active_groups", distOf(activeVec)},
+                        {"emitted_groups", distOf(emittedVec)},
+                    }},
+                };
+                std::cout << std::fixed << std::setprecision(2)
+                    << "[StreamFrontierTailScene] scene=" << spec.id
+                    << " insts=" << asset.instanceCount()
+                    << " totalGroups=" << capacity
+                    << " activeGroups=" << sumActive
+                    << " emitted=" << activeCountA
+                    << " testedTotal=" << sumTested
+                    << " visitedTotal=" << sumVisited
+                    << " testedMax=" << testedDist["max"].get<uint32_t>()
+                    << " testedNzP50=" << testedDist["nonzero_p50"].get<uint32_t>()
+                    << " top1Pct=" << (testedDist["top1_pct_share"].get<double>() * 100.0) << "%"
+                    << " lodStateAllocB=" << allocBytes
+                    << " activeStateUtil=" << (allocBytes > 0 ? 100.0 * double(actualActiveBytes) / double(allocBytes) : 0.0) << "%"
+                    << " byteExactParity=true"
+                    << std::endl;
+                ++verifiedScenes;
+            }
+            if (verifiedScenes == 0) {
+                return RHITestResult::fail("No local streamed scenes were available for frontier tail parity");
+            }
+            std::filesystem::create_directories(context.outputDirectory);
+            std::ofstream reportFile(context.outputDirectory / "StreamFrontierTailScenes.json");
+            reportFile << report.dump(2);
+            if (!reportFile) { return RHITestResult::fail("Failed to write StreamFrontierTailScenes.json"); }
+            return RHITestResult::pass(std::to_string(verifiedScenes) +
+                " real streamed scenes verified 0-byte visibility/depth/color/ordered-activeGroups parity and exported AC1 frontier tail stats");
+        } catch (const std::exception& error) {
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamFrontierTailSceneParityTest);
 
 } // namespace
 } // namespace metallic::tests

@@ -317,6 +317,7 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
         runtimeEnumSetting("traversalBackend", "Path Tracing Backend", "rayQuery",
             {{"Ray Query", "rayQuery"}, {"Ray Pipeline (Experimental, Cache Off)", "rayPipeline"}}, true, true),
         runtimeBoolSetting("shaderExecutionReorder", "EXT Shader Execution Reordering (glTF Experiments)", false, true),
+        runtimeBoolSetting("shaderExecutionReorderShadow", "EXT SER on Shadow Queries (glTF Experiments)", true, true),
         runtimeBoolSetting("rayMaterialQueue", "M8 Ray Material Classification Queue", false, true),
         runtimeIntSetting(
             "maxDepth",
@@ -412,7 +413,8 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
     };
     // Sample count selects the one-ray or general OpenPBR guide program.
     for (auto& setting : settings) {
-        if (setting.key == "shaderExecutionReorder" || setting.key == "rayMaterialQueue") { setting.rebuildGraph = true; }
+        if (setting.key == "shaderExecutionReorder" || setting.key == "shaderExecutionReorderShadow" ||
+            setting.key == "rayMaterialQueue") { setting.rebuildGraph = true; }
     }
     if ((useOpenPBRBsdf(properties()) || useGltfExperimentBsdf(properties())) && exportDenoiserGuides(properties())) {
         for (auto& setting : settings) {
@@ -452,7 +454,8 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     if (rayPipelineEnabled(properties()) != compiledRayPipeline_ ||
         useVkGltfBsdf(properties()) != compiledVkGltf_ ||
         useSimpleBSDF(properties()) != compiledSimpleBSDF_ ||
-        boolProperty(properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_) { return compile(context, log); }
+        boolProperty(properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_ ||
+        boolProperty(properties(), "shaderExecutionReorderShadow", true) != compiledInvocationReorderShadow_) { return compile(context, log); }
     if (boolProperty(properties(), "splitPrimaryGuides", false) != compiledSplitPrimaryGuides_ ||
         boolProperty(properties(), "wavefrontPathTrace", false) != compiledWavefrontPathTrace_ ||
         boolProperty(properties(), "rayMaterialQueue", false) != compiledRayMaterialQueue_) {
@@ -783,6 +786,11 @@ bool ScenePathTracePass::validateTraversalBackend(const RenderGraphProperties& p
     const std::string backend = stringProperty(properties, "traversalBackend", "rayQuery");
     const bool gltfExperiment = useGltfExperimentBsdf(properties);
     const bool reorder = boolProperty(properties, "shaderExecutionReorder", false);
+    const bool shadowReorder = boolProperty(properties, "shaderExecutionReorderShadow", true);
+    if (!shadowReorder && !reorder) {
+        log += "shaderExecutionReorderShadow=false requires shaderExecutionReorder=true\n";
+        return false;
+    }
     if ((gltfExperiment || reorder) && (backend != "rayPipeline" || (reorder && !gltfExperiment))) {
         log += "vkGltf/simple BSDF and SER require the experimental rayPipeline backend; SER requires vkGltf or simple\n";
         return false;

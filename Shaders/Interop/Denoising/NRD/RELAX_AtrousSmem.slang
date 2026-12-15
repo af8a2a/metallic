@@ -85,12 +85,12 @@ void computeVariance(
         }
     }
 #if( NRD_SPEC )
-    float specular1stMoment = Color::Luminance(specularSum.rgb);
+    float specular1stMoment = _NRD_Luminance(specularSum.rgb);
     float specular2ndMoment = specularSum.a;
     specularVariance = max(0, specular2ndMoment - specular1stMoment * specular1stMoment);
 #endif
 #if( NRD_DIFF )
-    float diffuse1stMoment = Color::Luminance(diffuseSum.rgb);
+    float diffuse1stMoment = _NRD_Luminance(diffuseSum.rgb);
     float diffuse2ndMoment = diffuseSum.a;
     diffuseVariance = max(0, diffuse2ndMoment - diffuse1stMoment * diffuse1stMoment);
 #endif
@@ -190,7 +190,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
         float diffuseLobeAngleFraction = gLobeAngleFraction;
 
 #if( NRD_SPEC )
-        float centerSpecularLuminance = Color::Luminance(s_Spec[sharedMemoryIndex.y][sharedMemoryIndex.x].rgb);
+        float centerSpecularLuminance = _NRD_Luminance(s_Spec[sharedMemoryIndex.y][sharedMemoryIndex.x].rgb);
         float specularPhiLIlluminationInv = 1.0 / max(1.0e-4, gSpecPhiLuminance * sqrt(centerSpecularVar));
 
         float2 roughnessWeightParams = GetRoughnessWeightParams(centerRoughness, gRoughnessFraction);
@@ -233,7 +233,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
 #endif
 
 #if( NRD_DIFF )
-        float centerDiffuseLuminance = Color::Luminance(s_Diff[sharedMemoryIndex.y][sharedMemoryIndex.x].rgb);
+        float centerDiffuseLuminance = _NRD_Luminance(s_Diff[sharedMemoryIndex.y][sharedMemoryIndex.x].rgb);
         float diffusePhiLIlluminationInv = 1.0 / max(1.0e-4, gDiffPhiLuminance * sqrt(centerDiffuseVar));
 
         float diffuseLuminanceWeightRelaxation = 1.0;
@@ -305,7 +305,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
 
                 // Summing up specular
                 float4 sampleSpecularIlluminationAnd2ndMoment = s_Spec[sharedMemoryIndexP.y][sharedMemoryIndexP.x];
-                float sampleSpecularLuminance = Color::Luminance(sampleSpecularIlluminationAnd2ndMoment.rgb);
+                float sampleSpecularLuminance = _NRD_Luminance(sampleSpecularIlluminationAnd2ndMoment.rgb);
 
                 float specularLuminanceW = abs(centerSpecularLuminance - sampleSpecularLuminance) * specularPhiLIlluminationInv;
                 specularLuminanceW = min(gSpecMaxLuminanceRelativeDifference, specularLuminanceW);
@@ -329,7 +329,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
 
                 // Summing up diffuse
                 float4 sampleDiffuseIlluminationAnd2ndMoment = s_Diff[sharedMemoryIndexP.y][sharedMemoryIndexP.x];
-                float sampleDiffuseLuminance = Color::Luminance(sampleDiffuseIlluminationAnd2ndMoment.rgb);
+                float sampleDiffuseLuminance = _NRD_Luminance(sampleDiffuseIlluminationAnd2ndMoment.rgb);
 
                 float diffuseLuminanceW = abs(centerDiffuseLuminance - sampleDiffuseLuminance) * diffusePhiLIlluminationInv;
                 diffuseLuminanceW = min(gDiffMaxLuminanceRelativeDifference, diffuseLuminanceW);
@@ -350,7 +350,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
 #if( NRD_SPEC )
         sumWSpecular = max(sumWSpecular, 1e-6f);
         sumSpecularIlluminationAnd2ndMoment /= sumWSpecular;
-        float specular1stMoment = Color::Luminance(sumSpecularIlluminationAnd2ndMoment.rgb);
+        float specular1stMoment = _NRD_Luminance(sumSpecularIlluminationAnd2ndMoment.rgb);
         float specular2ndMoment = sumSpecularIlluminationAnd2ndMoment.a;
         float specularVariance = max(0, specular2ndMoment - specular1stMoment * specular1stMoment);
         float4 filteredSpecularIlluminationAndVariance = float4(sumSpecularIlluminationAnd2ndMoment.rgb, specularVariance);
@@ -362,7 +362,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
 #if( NRD_DIFF )
         sumWDiffuse = max(sumWDiffuse, 1e-6f);
         sumDiffuseIlluminationAnd2ndMoment /= sumWDiffuse;
-        float diffuse1stMoment = Color::Luminance(sumDiffuseIlluminationAnd2ndMoment.rgb);
+        float diffuse1stMoment = _NRD_Luminance(sumDiffuseIlluminationAnd2ndMoment.rgb);
         float diffuse2ndMoment = sumDiffuseIlluminationAnd2ndMoment.a;
         float diffuseVariance = max(0, diffuse2ndMoment - diffuse1stMoment * diffuse1stMoment);
         float4 filteredDiffuseIlluminationAndVariance = float4(sumDiffuseIlluminationAnd2ndMoment.rgb, diffuseVariance);
@@ -419,7 +419,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
 #if( NRD_SPEC )
                 float4 sampleSpecular = s_Spec[sharedMemoryIndexP.y][sharedMemoryIndexP.x];
                 float3 sampleSpecularIllumination = sampleSpecular.rgb;
-                float sampleSpecular1stMoment = Color::Luminance(sampleSpecularIllumination);
+                float sampleSpecular1stMoment = _NRD_Luminance(sampleSpecularIllumination);
                 float sampleSpecular2ndMoment = sampleSpecular.a;
                 float specularW = normalW * depthW;
                 specularW *= CompareMaterials(sampleMaterialID, centerMaterialID, gSpecMinMaterial);
@@ -436,7 +436,7 @@ void Preload(uint2 sharedPos, int2 globalPos)
 #if( NRD_DIFF )
                 float4 sampleDiffuse = s_Diff[sharedMemoryIndexP.y][sharedMemoryIndexP.x];
                 float3 sampleDiffuseIllumination = sampleDiffuse.rgb;
-                float sampleDiffuse1stMoment = Color::Luminance(sampleDiffuseIllumination);
+                float sampleDiffuse1stMoment = _NRD_Luminance(sampleDiffuseIllumination);
                 float sampleDiffuse2ndMoment = sampleDiffuse.a;
                 float diffuseW = normalW * depthW;
                 diffuseW *= CompareMaterials(sampleMaterialID, centerMaterialID, gDiffMinMaterial);

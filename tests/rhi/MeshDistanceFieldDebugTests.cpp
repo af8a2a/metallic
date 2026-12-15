@@ -15,6 +15,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace mesh_distance_field_debug_tests {
 
 constexpr uint32_t kWidth = 257;
 constexpr uint32_t kHeight = 145;
@@ -174,5 +175,6 @@ public:
 
 METALLIC_REGISTER_RHI_TEST(MeshDistanceFieldDebugTest);
 
+} // namespace mesh_distance_field_debug_tests
 } // namespace
 } // namespace metallic::tests

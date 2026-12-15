@@ -31,7 +31,7 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kNamedComputeABI = 0x4e43500000000003ull;
+constexpr uint64_t kGPUDrivenStreamNamedComputeABI = 0x4e43500000000003ull;
 
 std::filesystem::path pathFromProperties(
     const RenderGraphProperties& props,
@@ -53,13 +53,13 @@ std::filesystem::path scenePathFromProperties(const RenderGraphProperties& props
     return pathFromProperties(props, "path", kDefaultGPUDrivenScenePath);
 }
 
-bool boolProperty(const RenderGraphProperties& props, const char* key, bool fallback)
+bool streamAssetBoolProperty(const RenderGraphProperties& props, const char* key, bool fallback)
 {
     auto iter = props.find(key);
     return iter != props.end() && iter->is_boolean() ? iter->get<bool>() : fallback;
 }
 
-uint32_t uintProperty(const RenderGraphProperties& props, const char* key, uint32_t fallback)
+uint32_t streamAssetUintProperty(const RenderGraphProperties& props, const char* key, uint32_t fallback)
 {
     auto iter = props.find(key);
     if (iter == props.end() || !iter->is_number_integer()) {
@@ -86,7 +86,7 @@ uint32_t selectedLodProperty(const RenderGraphProperties& props)
 
 bool autoLodProperty(const RenderGraphProperties& props)
 {
-    return boolProperty(props, "autoLod", boolProperty(props, "enableGpuLodSelection", true));
+    return streamAssetBoolProperty(props, "autoLod", streamAssetBoolProperty(props, "enableGpuLodSelection", true));
 }
 
 uint32_t debugColorModeFromProperties(const RenderGraphProperties& props)
@@ -136,16 +136,16 @@ uint32_t rtasGranularityFromProperties(const RenderGraphProperties& props)
 uint32_t cullingFlagsFromProperties(const RenderGraphProperties& props)
 {
     uint32_t flags = 0;
-    if (boolProperty(props, "instanceFrustumCull", true)) {
+    if (streamAssetBoolProperty(props, "instanceFrustumCull", true)) {
         flags |= 1u << 0u;
     }
-    if (boolProperty(props, "instanceHzbCull", true)) {
+    if (streamAssetBoolProperty(props, "instanceHzbCull", true)) {
         flags |= 1u << 1u;
     }
-    if (boolProperty(props, "clusterFrustumCull", true)) {
+    if (streamAssetBoolProperty(props, "clusterFrustumCull", true)) {
         flags |= 1u << 2u;
     }
-    if (boolProperty(props, "clusterNormalConeCull", true)) {
+    if (streamAssetBoolProperty(props, "clusterNormalConeCull", true)) {
         flags |= 1u << 3u;
     }
     return flags;
@@ -310,7 +310,7 @@ public:
         RenderGraphField& color = reflection.addTextureOutput(
             "color",
             "Meshlet streamasset deferred color");
-        const bool rtasVisualization = boolProperty(properties(), "rtasVisualization", false);
+        const bool rtasVisualization = streamAssetBoolProperty(properties(), "rtasVisualization", false);
         if (rtasVisualization) {
             color.texture2D().storageReadWrite().format = Format::RGBA8Unorm;
             color.stageAccess(RenderGraphResourceAccess::TextureStorageWrite);
@@ -433,7 +433,7 @@ public:
         const auto preparedStream = context.preparedScene->geometry;
         const uint64_t sourceIdentity = runtimeScene != nullptr ? runtimeScene->resourceIdentity() : 0;
         const uint64_t sourceContentRevision = runtimeScene != nullptr ? runtimeScene->contentRevision() : 0;
-        const bool rtasVisualization = boolProperty(properties(), "rtasVisualization", false);
+        const bool rtasVisualization = streamAssetBoolProperty(properties(), "rtasVisualization", false);
         if (rtasVisualization) {
             if (!context.device->capabilities().rayQuery ||
                 !context.device->capabilities().clusterAccelerationStructure) {
@@ -1100,7 +1100,7 @@ private:
             .zFar = std::max(frame.camera.zfar, std::max(frame.camera.znear, 0.0001f) + 0.0001f),
             .orthoHeight = frame.camera.orthographic ? std::max(frame.camera.orthoHeight, 0.0001f) : 0.0f,
         };
-        if (boolProperty(properties(), "instanceFrustumCull", true)) {
+        if (streamAssetBoolProperty(properties(), "instanceFrustumCull", true)) {
             prepareInfo.lightFrustumPlanes = gpuSceneLightFrustumPlanes(
                 lightGridDesc_.eye, lightGridDesc_.center, lightGridDesc_.up,
                 lightGridDesc_.aspect, lightGridDesc_.fovRadians,
@@ -1299,7 +1299,7 @@ private:
             device,
             ComputeKernelDesc{
                 .spirv = compileResult.spirv,
-                .parameters = parameterAbi<NamedComputeParameters>(kNamedComputeABI),
+                .parameters = parameterAbi<NamedComputeParameters>(kGPUDrivenStreamNamedComputeABI),
                 .debugName = "GPUDrivenStreamAssetPass RTAS visualization",
             },
             log);
@@ -1519,7 +1519,7 @@ private:
         resources.scene = writer.accelerationStructure(streamRuntime_->accelerationStructure()).value;
         resources.output = writer.storageImageHandle(color.view());
         resources.view = writer.buffer(*viewBuffer);
-        auto encoded = encodeNamedParameters(writer, resources, push, kNamedComputeABI);
+        auto encoded = encodeNamedParameters(writer, resources, push, kGPUDrivenStreamNamedComputeABI);
         if (!encoded) { return makeError(encoded.error()); }
         return rayQueryProgram_.dispatch(context.commandBuffer(), *encoded,
             (context.width() + 7u) / 8u, (context.height() + 7u) / 8u);

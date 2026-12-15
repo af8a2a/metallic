@@ -197,8 +197,8 @@ public:
             runtimeBoolSetting("twoPassHZB", "Two-Pass Shadow HZB", false),
             runtimeIntSetting("framesStaticThreshold", "Frames Before Caster Becomes Static (0 Off)", 100, 0, 65535),
             runtimeBoolSetting("shadowLOD", "Shadow-specific Geometry LOD", false),
-            runtimeBoolSetting("shadowLODSmartBias", "Shadow LOD Screen Depth Bias", false),
-            runtimeFloatSetting("shadowLODScreenRayLength", "Shadow LOD Screen Ray Length", .015f, 0, 1),
+            runtimeBoolSetting("shadowLODSmartBias", "Shadow LOD Screen Depth Bias (Retired Repro Only; No Warm Cache)", false),
+            runtimeFloatSetting("shadowLODScreenRayLength", "Shadow LOD Screen Ray Length (Retired Repro Only)", .015f, 0, 1),
             runtimeFloatSetting("shadowLODErrorTexels", "Shadow LOD Error (texels)", 1, 0, 16),
             runtimeFloatSetting("shadowLODWorldErrorTexels", "Directional Coarse LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels, 0, 16),
             runtimeFloatSetting("shadowLODFineWorldErrorTexels", "Directional Fine LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODFineWorldErrorTexels, 0, 16),
@@ -248,6 +248,7 @@ public:
         if (device_ != context.device) {
             casterCache_ = {}; resolution_ = {}; publishedShadow_ = {};
             lodStatisticsPipeline_.reset();
+            lastShadowLODDiagnosticMask_ = kShadowLODDiagnosticNone;
         }
         device_ = context.device;
         if (boolProperty(&properties(), "shadowLOD", false)) {
@@ -389,6 +390,7 @@ public:
         if (sceneIdentity_ != info.sceneIdentity) {
             resolution_ = {};
             sceneIdentity_ = info.sceneIdentity;
+            lastShadowLODDiagnosticMask_ = kShadowLODDiagnosticNone;
         }
         // External one-shot command buffers can render uncached shadows without a frame completion point.
         const auto* frame = RenderFrameContext::from(commands);
@@ -408,6 +410,15 @@ public:
             const auto* receiverStream = gpuScene->visibilityStream({info.lightGridViewIndex, info.lightGridViewGeneration},
                 info.frameIndex, info.sceneIdentity);
             if (receiverStream) { receiver = {visibility.view(), receiverStream}; }
+        }
+        const uint32_t lodDiagnosticMask = diagnoseVirtualShadowMapLODSettings(
+            settings, active, false, receiver.stream != nullptr);
+        if (lodDiagnosticMask != lastShadowLODDiagnosticMask_) {
+            lastShadowLODDiagnosticMask_ = lodDiagnosticMask;
+            if (lodDiagnosticMask != kShadowLODDiagnosticNone) {
+                spdlog::warn("[VSMShadowLOD] {}: {}", context.passName(),
+                    formatVirtualShadowMapLODDiagnostics(lodDiagnosticMask));
+            }
         }
         std::array<uint32_t, 32> lodStatistics{};
         lodStatistics[0] = 3;
@@ -629,6 +640,7 @@ private:
     bool collectGPUWork_ = false;
     Device* device_ = nullptr;
     uint64_t sceneIdentity_ = 0;
+    uint32_t lastShadowLODDiagnosticMask_ = kShadowLODDiagnosticNone;
     VirtualShadowMapResolutionController resolution_;
     std::unique_ptr<ComputePipeline> lodStatisticsPipeline_;
     VirtualShadowMapCasterCache casterCache_;

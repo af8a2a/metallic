@@ -27,6 +27,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace vsm_physical_pool_tests {
 using namespace render;
 using Json = nlohmann::json;
 using Page = std::array<uint32_t, 4>;
@@ -2224,5 +2225,6 @@ public:
     VirtualShadowMapLightCacheRecoveryTest() : VirtualShadowMapPhysicalPoolTest(PoolScenario::LightCacheRecovery) {}
 };
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapLightCacheRecoveryTest);
+} // namespace vsm_physical_pool_tests
 } // namespace
 } // namespace metallic::tests

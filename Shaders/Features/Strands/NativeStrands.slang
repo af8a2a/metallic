@@ -12,6 +12,7 @@ import RTXCRMaterialParameters;
 import LumenProbeMath;
 import LumenRadianceCache;
 import LumenRadianceCacheInterpolation;
+import LumenTranslucencyVolumeEncoding;
 import WorkingColor;
 using Metallic;
 using Metallic.Material;
@@ -363,13 +364,10 @@ float3 evaluateStrandLumenVolumeGI(
     float3 ambient = max(resolveUniform(p.lumenGiAmbient).SampleLevel(giSampler, volumeUV, 0.0).rgb, float3(0.0));
     float3 directional = resolveUniform(p.lumenGiDirectional).SampleLevel(giSampler, volumeUV, 0.0).rgb;
 
-    // Reconstruct per-channel SH1 while bounding chroma scale <= 1.0 so saturated walls (e.g. Cornell red/green)
-    // match exact directional amplitude without overshoot.
-    float avgAmbient = dot(ambient, float3(1.0 / 3.0)) + 1e-5;
-    float3 chroma = min(ambient / avgAmbient, float3(1.0));
-    float4 shR = float4(ambient.r, directional * chroma.r);
-    float4 shG = float4(ambient.g, directional * chroma.g);
-    float4 shB = float4(ambient.b, directional * chroma.b);
+    Metallic.Lumen.LumenTranslucencyVolumeSH sh = Metallic.Lumen::decodeLumenTranslucencyVolumeSH(ambient, directional);
+    float4 shR = sh.red;
+    float4 shG = sh.green;
+    float4 shB = sh.blue;
 
     float3 nFake = dualPre.woPerp;
     float3 nEnv = safeNormalize(lerp(nFake, normalWS, 0.35), nFake);

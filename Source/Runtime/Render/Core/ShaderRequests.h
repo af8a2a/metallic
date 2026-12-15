@@ -435,7 +435,7 @@ enum class OpenPBRRayPipelineStage { RayGeneration, Miss, ClosestHit, AnyHit };
 // A separate material model and integrator. Do not inherit the OpenPBR cache,
 // LUT, native specialization constants, or custom-material source policy.
 inline ShaderRequest makeVkGltfRayPipelineShaderRequest(bool guides, bool singleSample, bool reorder,
-    OpenPBRRayPipelineStage stage = OpenPBRRayPipelineStage::RayGeneration)
+    OpenPBRRayPipelineStage stage = OpenPBRRayPipelineStage::RayGeneration, bool shadowReorder = true)
 {
     ShaderRequest request;
     request.module = stage == OpenPBRRayPipelineStage::RayGeneration
@@ -452,6 +452,9 @@ inline ShaderRequest makeVkGltfRayPipelineShaderRequest(bool guides, bool single
         {"METALLIC_HAS_RTXCR", "0"}, {"METALLIC_VKGLTF_GUIDES", guides && rayGeneration ? "1" : "0"},
         {"METALLIC_PT_SINGLE_SAMPLE", singleSample && rayGeneration ? "1" : "0"},
         {"METALLIC_VKGLTF_SER", reorder && rayGeneration ? "1" : "0"}};
+    if (reorder && !shadowReorder && rayGeneration) {
+        request.defines.emplace_back("METALLIC_VKGLTF_SER_NO_SHADOW", "1");
+    }
     request.capabilities.emplace_back("spvRayTracingKHR");
     if (reorder && rayGeneration) { request.capabilities.emplace_back("spvShaderInvocationReorderEXT"); }
     return request;
@@ -460,9 +463,9 @@ inline ShaderRequest makeVkGltfRayPipelineShaderRequest(bool guides, bool single
 // Same glTF material and integrator, through the compile-time BSDF interface.
 // Keep the direct factory and all hit-stage identities unchanged for controlled A/Bs.
 inline ShaderRequest makeSimpleBSDFRayPipelineShaderRequest(bool guides, bool singleSample, bool reorder,
-    OpenPBRRayPipelineStage stage = OpenPBRRayPipelineStage::RayGeneration)
+    OpenPBRRayPipelineStage stage = OpenPBRRayPipelineStage::RayGeneration, bool shadowReorder = true)
 {
-    auto request = makeVkGltfRayPipelineShaderRequest(guides, singleSample, reorder, stage);
+    auto request = makeVkGltfRayPipelineShaderRequest(guides, singleSample, reorder, stage, shadowReorder);
     if (stage == OpenPBRRayPipelineStage::RayGeneration) {
         request.defines.emplace_back("METALLIC_SIMPLE_BSDF", "1");
     }

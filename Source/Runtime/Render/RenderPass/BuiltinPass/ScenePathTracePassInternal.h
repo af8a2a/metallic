@@ -949,6 +949,7 @@ private:
     bool compiledVkGltf_ = false;
     bool compiledSimpleBSDF_ = false;
     bool compiledInvocationReorder_ = false;
+    bool compiledInvocationReorderShadow_ = true;
     bool compiledHalfPrecision_ = true;
     bool compiledStochasticFiltering_ = false;
     bool compiledTerrainVirtualTexture_ = false;

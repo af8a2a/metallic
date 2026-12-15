@@ -17,7 +17,7 @@
 namespace metallic::render {
 namespace {
 
-uint64_t alignUp(uint64_t value, uint64_t alignment)
+uint64_t alignPoolUp(uint64_t value, uint64_t alignment)
 {
     if (alignment <= 1) {
         return value;
@@ -348,7 +348,7 @@ Result<> MeshletStreamCLASPool::initialize(
         return result ? makeError(Error::Failure) : result;
     }
 
-    const uint64_t clusterStride = alignUp(
+    const uint64_t clusterStride = alignPoolUp(
         singleClusterSizes.accelerationStructureSize,
         properties.clusterStorageAlignment);
     const uint64_t storageBytes = (desc.maxStorageBytes / clusterStride) * clusterStride;
@@ -496,7 +496,7 @@ Result<> MeshletStreamCLASPool::initialize(
         clear();
         return makeError(Error::Failure);
     }
-    const uint64_t alignedScratchAddress = alignUp(scratchAddress, properties.scratchAlignment);
+    const uint64_t alignedScratchAddress = alignPoolUp(scratchAddress, properties.scratchAlignment);
     const uint64_t scratchOffset = alignedScratchAddress - scratchAddress;
     if (scratchOffset > scratchBytes || batchSizes.buildScratchSize > scratchBytes - scratchOffset) {
         log = "MeshletStreamCLASPool aligned scratch range exceeded its buffer";

@@ -10,10 +10,14 @@
 #include <utility>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#undef DeviceCapabilities
 #else
 #include <unistd.h>
 #endif
@@ -51,7 +55,7 @@ uint64_t payloadHash(const ShaderObjectCacheFileData& data)
     return hash;
 }
 
-std::filesystem::path temporaryPathFor(const std::filesystem::path& path)
+std::filesystem::path shaderObjectTemporaryPathFor(const std::filesystem::path& path)
 {
     static std::atomic<uint64_t> sequence{0};
 #if defined(_WIN32)
@@ -74,7 +78,7 @@ void removeTemporaryFile(const std::filesystem::path& path)
     std::filesystem::remove(path, removeError);
 }
 
-bool replaceFile(
+bool replaceShaderObjectCacheFile(
     const std::filesystem::path& temporary,
     const std::filesystem::path& destination,
     std::string& reason)
@@ -227,7 +231,7 @@ bool saveShaderObjectCacheFile(
         return false;
     }
 
-    const std::filesystem::path temporary = temporaryPathFor(path);
+    const std::filesystem::path temporary = shaderObjectTemporaryPathFor(path);
     {
         std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
         bool wrote = stream &&
@@ -251,7 +255,7 @@ bool saveShaderObjectCacheFile(
             return false;
         }
     }
-    if (!replaceFile(temporary, path, reason)) {
+    if (!replaceShaderObjectCacheFile(temporary, path, reason)) {
         removeTemporaryFile(temporary);
         return false;
     }

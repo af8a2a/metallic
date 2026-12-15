@@ -100,6 +100,18 @@ if(METALLIC_ENABLE_NRD)
     endif()
     add_test(NAME MetallicNRDTests COMMAND MetallicNRDTests --gtest_color=no)
     set_tests_properties(MetallicNRDTests PROPERTIES LABELS "rhi;nrd" TIMEOUT 300)
+    add_test(NAME MetallicNRDWorkingColorRec709Adapter
+        COMMAND MetallicNRDTests --gtest_color=no --gtest_filter=NRDWorkingColor.WideGamutMaterialAndLightingNoClipping)
+    set_tests_properties(MetallicNRDWorkingColorRec709Adapter PROPERTIES
+        LABELS "rhi;nrd;color"
+        TIMEOUT 180
+        ENVIRONMENT "METALLIC_WORKING_COLOR_SPACE=acescg;METALLIC_NRD_COLOR_SPACE=rec709")
+    add_test(NAME MetallicNRDWorkingColorRec709
+        COMMAND MetallicNRDTests --gtest_color=no --gtest_filter=NRDWorkingColor.WideGamutMaterialAndLightingNoClipping)
+    set_tests_properties(MetallicNRDWorkingColorRec709 PROPERTIES
+        LABELS "rhi;nrd;color"
+        TIMEOUT 180
+        ENVIRONMENT "METALLIC_WORKING_COLOR_SPACE=rec709")
 endif()
 
 add_executable(MetallicNsightLaunchOptionsTests editor/NsightLaunchOptionsTests.cpp)
@@ -146,7 +158,7 @@ if(WIN32 AND METALLIC_HAS_NSIGHT_GRAPHICS_CAPTURE AND METALLIC_NSIGHT_INTEGRATIO
 endif()
 
 if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.27)
-    foreach(dependency_case IN ITEMS reuse boolean missing compiler configuration crt flags features multiconfig)
+    foreach(dependency_case IN ITEMS reuse boolean missing compiler configuration crt flags features multiconfig presets)
         add_test(NAME MetallicDependencyCache.${dependency_case}
             COMMAND ${CMAKE_COMMAND}
                 "-DCASE=${dependency_case}"
@@ -383,6 +395,8 @@ add_executable(MetallicSceneTests
     scene/MeshletBuildParallelTests.cpp
     scene/MeshletReferenceSceneBuildTests.cpp
     scene/Main.cpp
+    scene/SceneMeshletTests.cpp
+    scene/SceneEditingAndEnvironmentTests.cpp
     scene/AstronomyTests.cpp
     scene/SceneGraphTests.cpp
     scene/TerrainHeightFieldTests.cpp
@@ -405,6 +419,12 @@ if(WIN32)
     target_compile_definitions(MetallicSceneTests PRIVATE NOMINMAX)
 endif()
 metallic_enable_stable_pch(MetallicSceneTests)
+set_source_files_properties(
+    scene/Main.cpp
+    scene/SceneMeshletTests.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+)
+metallic_enable_unity_build(MetallicSceneTests)
 metallic_copy_openusd_runtime(MetallicSceneTests)
 metallic_copy_spdlog_runtime(MetallicSceneTests)
 
@@ -493,8 +513,12 @@ if(WIN32)
     target_compile_definitions(MetallicRHITestHarness PUBLIC NOMINMAX)
     target_compile_options(MetallicRHITestHarness PUBLIC /EHsc)
 endif()
-set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES
+    SKIP_PRECOMPILE_HEADERS ON
+    SKIP_UNITY_BUILD_INCLUSION ON
+)
 metallic_enable_stable_pch(MetallicRHITestHarness)
+metallic_enable_unity_build(MetallicRHITestHarness)
 
 function(metallic_deploy_rhi_test_runtime target_name)
     if(WIN32)
@@ -518,9 +542,10 @@ function(add_metallic_rhi_subsystem_tests target_name)
     set(object_target "${target_name}Objects")
     add_library(${object_target} OBJECT ${ARGN})
     target_link_libraries(${object_target} PRIVATE MetallicRHITestHarness)
-    if(METALLIC_USE_PCH)
+    if(METALLIC_USE_PCH AND NOT CMAKE_DISABLE_PRECOMPILE_HEADERS)
         target_precompile_headers(${object_target} REUSE_FROM MetallicRHITestHarness)
     endif()
+    metallic_enable_unity_build(${object_target})
 
     add_executable(${target_name} $<TARGET_OBJECTS:${object_target}>)
     set_target_properties(${target_name} PROPERTIES LINKER_LANGUAGE CXX)
@@ -589,6 +614,9 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsRenderGraph
     rhi/RenderViewTests.cpp
     rhi/ShaderHotReloadTests.cpp
     rhi/RenderGraphTests.cpp
+    rhi/RenderGraphPreviewTests.cpp
+    rhi/RenderGraphWorkflowTests.cpp
+    rhi/RenderGraphStreamRenderTests.cpp
     rhi/RenderGraphReadySetTests.cpp
     rhi/RenderGraphAccessPlanTests.cpp
     rhi/RenderGraphTextureAliasPlanTests.cpp
@@ -710,6 +738,9 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsStreamingRT
 
 add_metallic_rhi_subsystem_tests(MetallicRHITestsGroomFur
     rhi/StrandRenderingTests.cpp
+    rhi/StrandRenderingSimulationTests.cpp
+    rhi/StrandRenderingPathTraceTests.cpp
+    rhi/StrandRenderingLumenPortraitTests.cpp
     rhi/ShellFurRenderingTests.cpp
 )
 
@@ -729,6 +760,14 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsVSM
     rhi/VirtualShadowMapPropagatedMappingTests.cpp
     rhi/VirtualShadowMapLODTests.cpp
     rhi/VirtualShadowMapAcceptanceTests.cpp
+)
+
+set_source_files_properties(
+    rhi/FrameContextTests.cpp
+    rhi/SurfaceCacheTests.cpp
+    rhi/StreamerTests.cpp
+    rhi/VirtualShadowMapSceneTests.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 
 # Aggregate full-suite executable reusing all subsystem OBJECT libraries (zero
@@ -1384,6 +1423,8 @@ if(WIN32)
     endif()
 endif()
 metallic_copy_spdlog_runtime(MetallicRHICPUTests)
+set_source_files_properties(rhi/stb/Stb.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+metallic_enable_unity_build(MetallicRHICPUTests)
 add_test(NAME MetallicRHICPUTests COMMAND MetallicRHICPUTests --gtest_color=no)
 set_tests_properties(MetallicRHICPUTests PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "rhi;rhi-fast;cpu" TIMEOUT 120)
 

@@ -5,7 +5,9 @@ module RTXDIConfidence;
 [[vk::push_constant]] ConstantBuffer<RTXDIConfidenceParams> gParams;
 
 import ShaderCore;
+import NRDEncoding;
 using Metallic;
+using Metallic.Interop.NRDEncoding;
 
 // RTXDI temporal lighting gradients converted to NRD history confidence.
 // This follows the FullSample gradient strata, A-trous filtering, confidence
@@ -61,8 +63,8 @@ float2 currentLightingLuminance(uint2 pixel)
     float3 diffuseAlbedo = baseColor * (1.0 - metalness);
     float3 specularF0 = lerp(float3(0.04, 0.04, 0.04), baseColor, metalness);
     float2 signal = float2(
-        luminance(Metallic.WorkingColor::fromLinearRec709(gNoisyDiffuse[pixel].rgb) * diffuseAlbedo),
-        luminance(Metallic.WorkingColor::fromLinearRec709(gNoisySpecular[pixel].rgb) * specularF0));
+        luminance(decodeNrdRadiance(gNoisyDiffuse[pixel].rgb) * diffuseAlbedo),
+        luminance(decodeNrdRadiance(gNoisySpecular[pixel].rgb) * specularF0));
     // NRD's 16F noisy inputs are pre-exposed. Compare absolute luminance so
     // darkness bias, denominator epsilon, and temporal history retain one domain
     // when the environment source or celestial irradiance changes.

@@ -16,6 +16,7 @@
 #include "Runtime/Scene/MeshletBuildParallel.h"
 #include "Runtime/Scene/DeferredMeshletBuild.h"
 #include "Runtime/Task/ParallelFor.h"
+#include "Runtime/Scene/USDColorManagement.h"
 #include "Runtime/Scene/USDSceneImporter.h"
 
 #include "meshoptimizer.h"
@@ -4369,6 +4370,15 @@ bool Scene::loadInternal(
     bool deferMeshletBuild,
     bool streamMetadata)
 {
+    if (isMaterialXDocumentPath(filename)) {
+        resourceIdentity_ = nextSceneResourceIdentity();
+        clearParsedData();
+        lastLoadResult_ = {};
+        lastLoadResult_.filename = filename;
+        lastLoadResult_.error = formatUnsupportedMaterialXFileDiagnostic(filename);
+        return false;
+    }
+
     if (!streamMetadata && detail::isUsdScenePath(filename)) {
         return loadUsdInternal(filename, progressCallback, deferMeshletBuild);
     }
@@ -6080,13 +6090,17 @@ bool Scene::setSourceEnabled(std::string_view sourceId, bool enabled)
 bool Scene::setImageDecodeResult(
     size_t imageIndex,
     std::vector<RenderImage::Mip> mips,
-    std::string warning)
+    std::string warning,
+    RenderImage::PixelFormat format,
+    RenderImage::EXRDecodeMetadata exrMetadata)
 {
     if (imageIndex >= images_.size()) {
         return false;
     }
     RenderImage& image = images_[imageIndex];
     image.decodedMips = std::move(mips);
+    image.decodedFormat = format;
+    image.exrMetadata = std::move(exrMetadata);
     image.decodeWarning = std::move(warning);
     image.decodeAttempted = true;
     return true;

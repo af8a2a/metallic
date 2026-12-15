@@ -45,8 +45,9 @@ static const uint kProbeRayResolution = kLumenProbeTraceResolution;
 static const uint kRaysPerProbe = kProbeRayResolution * kProbeRayResolution;
 static const float kSurfaceBias = 0.05f;
 static const float kMinTraceDistance = 0.0001f;
-static const float kInterpolationDepthWeight = -200.0f;
-static const float kMinInterpolationFallbackWeight = 0.0001f;
+static const float kInterpolationDepthWeight = -10000.0f;
+static const float kInterpolationDepthWeightFallback = -1000.0f;
+static const float kMinInterpolationWeight = 0.01f;
 
 typealias LumenSceneColorTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
 typealias LumenCompositeTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 1>;
@@ -449,7 +450,7 @@ void lumenTraceScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupT
         Texture2D<float4> normal = resolveUniform(params.normal);
 #if defined(METALLIC_LUMEN_JITTER_PROBE_DIRECTIONS)
         // Every lane and adaptive slot in a screen tile uses the same UE GetProbeTexelCenter.
-        uint2 screenTileCoord = lumenScreenTileCoord(probePixel, params.frameIndex);
+        uint2 screenTileCoord = lumenScreenTileCoord(probePixel, uint2(params.probeWidth, params.probeHeight), params.frameIndex);
         float2 probeTexelCenter = lumenProbeBlueNoiseVec2(resolveUniform(params.blueNoiseVec2), screenTileCoord,
             params.rayDirectionFrameIndex);
 #else
@@ -701,11 +702,9 @@ void lumenTraceScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupT
         float traceClass = float(hit.state.x);
 #if defined(METALLIC_LUMEN_RADIANCE_CACHE)
         const float transparency = hit.state.x == kGlobalDistanceFieldHit ? 0.0f : 1.0f;
-        if (coverage.valid) {
-            if (transparency > 0.5f) {
-                traceClass = 6.0f;
-            }
-            // UE 5.7.4 TraceVoxels calls SampleRadianceCacheAndApply for valid coverage.
+        if (coverage.valid && transparency > 0.5f) {
+            traceClass = 6.0f;
+            // UE6 skips Radiance Cache sampling when the ray already hit opaque GDF geometry.
             const float3 cacheRadiance = sampleLumenRadianceCache(cacheInputs, coverage, receiver.xyz, rayDirection);
 #if defined(METALLIC_LUMEN_PROBE_TRACE_READBACK)
             readback.flags |= kReadbackWRCSampled;
@@ -745,7 +744,7 @@ struct ScreenProbeSample
     float4 weights;
 };
 
-// UE 5.7.4 CalculateUniformUpsampleInterpolationWeights, opaque plane weighting.
+// UE6 CalculateUniformUpsampleInterpolationWeights, quadratic opaque plane weighting with fallback.
 ScreenProbeSample calculateProbeInterpolation(uint2 pixel, uint2 viewSize, uint2 probeSize, float4 receiver,
     float3 normal, Texture2D<float4> position)
 {
@@ -753,9 +752,11 @@ ScreenProbeSample calculateProbeInterpolation(uint2 pixel, uint2 viewSize, uint2
     const uint bilinearExpand = 1u;
     float2 bilinear = float2(pixel - screenTileCoord00 * kProbeDownsampleFactor + bilinearExpand) /
         float(kProbeDownsampleFactor + 2u * bilinearExpand);
-    ScreenProbeSample sample;
-    sample.weights = float4((1.0f - bilinear.y) * (1.0f - bilinear.x), (1.0f - bilinear.y) * bilinear.x,
+    float4 interpolationWeights = float4((1.0f - bilinear.y) * (1.0f - bilinear.x), (1.0f - bilinear.y) * bilinear.x,
         bilinear.y * (1.0f - bilinear.x), bilinear.y * bilinear.x);
+    ScreenProbeSample sample;
+    sample.weights = interpolationWeights;
+    float4 fallbackWeights = interpolationWeights;
 
     float4 scenePlane = float4(normal, dot(receiver.xyz, normal));
     [unroll]
@@ -764,13 +765,21 @@ ScreenProbeSample calculateProbeInterpolation(uint2 pixel, uint2 viewSize, uint2
         sample.atlasCoords[corner] = tile;
         float4 probe = position.Load(int3(uniformProbePosition(tile, viewSize), 0));
         float planeDistance = abs(dot(float4(probe.xyz, -1.0f), scenePlane));
-        float relativeDepthDifference = abs(planeDistance / receiver.w);
-        sample.weights[corner] *= probe.w > 0.0f ? exp2(kInterpolationDepthWeight * relativeDepthDifference) : 0.0f;
+        float relativeDepthDifference = planeDistance / receiver.w;
+        float relativeDepthDifferenceSq = relativeDepthDifference * relativeDepthDifference;
+        sample.weights[corner] *= probe.w > 0.0f ? exp2(kInterpolationDepthWeight * relativeDepthDifferenceSq) : 0.0f;
+        fallbackWeights[corner] *= probe.w > 0.0f ? exp2(kInterpolationDepthWeightFallback * relativeDepthDifferenceSq) : 0.0f;
     }
 
     float weightSum = dot(sample.weights, 1.0f);
-    if (weightSum >= kMinInterpolationFallbackWeight) {
-        sample.weights /= max(weightSum, kMinInterpolationFallbackWeight);
+    bool lightingValid = weightSum >= kMinInterpolationWeight;
+    if (!lightingValid) {
+        sample.weights = fallbackWeights;
+        weightSum = dot(sample.weights, 1.0f);
+        lightingValid = weightSum >= kMinInterpolationWeight;
+    }
+    if (lightingValid) {
+        sample.weights /= max(weightSum, kMinInterpolationWeight);
     } else {
         sample.weights = 0.0f;
     }
@@ -1065,8 +1074,7 @@ void lumenIntegrateScreenProbesMain(uint3 dispatchThread : SV_DispatchThreadID,
         // UE 5.7.4 InterpolateAndIntegrate, static lighting with zero moving fraction.
         encodedAlpha = sample.lightingValid ? 0.004f : 0.0f;
 #if defined(METALLIC_LUMEN_STOCHASTIC_INTERPOLATION)
-        // UE 5.7.4 STOCHASTIC_PROBE_INTERPOLATION and SCREEN_PROBE_JITTER_INDEX.
-        bool sampleProbes = any(sample.weights > 0.0f);
+        // UE6 STOCHASTIC_PROBE_INTERPOLATION and SCREEN_PROBE_JITTER_INDEX.
         float randomValue = min(lumenProbeBlueNoiseScalar(resolveUniform(params.blueNoiseScalar),
             thread.xy, params.frameIndex), 0.99f);
         float weightSum = dot(sample.weights, 1.0f);
@@ -1082,7 +1090,7 @@ void lumenIntegrateScreenProbesMain(uint3 dispatchThread : SV_DispatchThreadID,
             pickedProbe = sample.indices[0];
         }
         probeIndices = uint4(pickedProbe);
-        sample.weights = float4(sampleProbes ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+        sample.weights = float4(sample.lightingValid ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
 #endif
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
         if (sample.lightingValid) {

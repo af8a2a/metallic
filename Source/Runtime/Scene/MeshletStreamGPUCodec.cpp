@@ -9,6 +9,7 @@
 
 namespace metallic::scene {
 namespace {
+namespace gpu_codec_detail {
 
 constexpr uint32_t kMagic = 0x4750534du;
 constexpr uint32_t kTileBytes = 65536;
@@ -68,11 +69,13 @@ bool range(uint64_t offset, uint64_t size, uint64_t capacity)
 using Compressor = std::unique_ptr<libdeflate_gdeflate_compressor, decltype(&libdeflate_free_gdeflate_compressor)>;
 using Decompressor = std::unique_ptr<libdeflate_gdeflate_decompressor, decltype(&libdeflate_free_gdeflate_decompressor)>;
 
+} // namespace gpu_codec_detail
 } // namespace
 
 bool encodeMeshletStreamGpuPage(std::span<const uint8_t> decoded, bool compress,
     std::vector<uint8_t>& stored, std::string& reason)
 {
+    using namespace gpu_codec_detail;
     stored.clear();
     if (decoded.size() < sizeof(MeshletStreamPayloadHeader) || decoded.size() > UINT32_MAX || decoded.size() % 4) {
         reason = "GPU page size is invalid"; return false;
@@ -147,6 +150,7 @@ bool encodeMeshletStreamGpuPage(std::span<const uint8_t> decoded, bool compress,
 bool inspectMeshletStreamGpuPage(const MeshletStreamPageInfo& page,
     std::span<const uint8_t> stored, MeshletStreamGPUPage& result, std::string& reason)
 {
+    using namespace gpu_codec_detail;
     result = {};
     const auto fail = [&] { reason = "GPU page envelope, checksum or range is invalid"; return false; };
     if (stored.size() < sizeof(Envelope) || stored.size() != page.payloadSize ||
@@ -204,6 +208,7 @@ bool inspectMeshletStreamGpuPage(const MeshletStreamPageInfo& page,
 bool decodeMeshletStreamGpuPage(const MeshletStreamPageInfo& page,
     std::span<const uint8_t> stored, std::vector<uint8_t>& decoded, std::string& reason)
 {
+    using namespace gpu_codec_detail;
     MeshletStreamGPUPage info;
     if (!inspectMeshletStreamGpuPage(page, stored, info, reason)) { return false; }
     thread_local Decompressor decoder(libdeflate_alloc_gdeflate_decompressor(), libdeflate_free_gdeflate_decompressor);

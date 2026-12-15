@@ -19,14 +19,15 @@ public static const uint kLumenProbeSlotsPerTileAxis = 3u;
 public static const uint kLumenIrradianceProbeTileStride = kLumenProbeSlotsPerTileAxis * kLumenIrradianceProbeWithBorderResolution;
 public static const uint kLumenInvalidProbe = ~0u;
 
-static const float kProbeInterpolationDepthWeight = -200.0f;
+static const float kProbeInterpolationDepthWeight = -10000.0f;
+static const float kProbeInterpolationDepthWeightFallback = -1000.0f;
 static const float kMinProbeInterpolationWeight = 0.01f;
-static const float kMinProbeInterpolationFallbackWeight = 0.0001f;
 
 public struct LumenProbeSample
 {
     public uint4 indices;
     public float4 weights;
+    public float4 fallbackWeights;
     public bool lightingValid;
 };
 
@@ -64,15 +65,19 @@ public uint lumenProbeTraceAddress(uint probeIndex, uint2 ray)
     return (probeIndex * kLumenProbeTraceResolution + ray.y) * kLumenProbeTraceResolution + ray.x;
 }
 
+// UE6 LumenScreenProbeGather.cpp: Rank-1 lattice (i, 3i mod 8) indexed by bit-reversed frameIndex % 8.
 uint2 probeTileJitter(uint frameIndex)
 {
-    return uint2(lumenHammersley16(frameIndex % 8u, 8u, uint2(0u)) * kLumenProbeDownsampleFactor);
+    const uint latticeIndex = reversebits(frameIndex & 7u) >> 29u;
+    return uint2((latticeIndex * kLumenProbeDownsampleFactor) / 8u,
+        (((3u * latticeIndex) & 7u) * kLumenProbeDownsampleFactor) / 8u);
 }
 
-// UE 5.7.4 GetScreenTileCoord, including probes clamped to the final partial tile.
-public uint2 lumenScreenTileCoord(uint2 probePixel, uint frameIndex)
+// UE6 GetScreenTileCoord, centered for adaptive probes and clamped to valid tiles.
+public uint2 lumenScreenTileCoord(uint2 probePixel, uint2 probeSize, uint frameIndex)
 {
-    return (probePixel - probeTileJitter(frameIndex)) / kLumenProbeDownsampleFactor;
+    const int2 tileOffset = int2(probePixel) - int2(probeTileJitter(frameIndex)) + int(kLumenProbeDownsampleFactor / 2u);
+    return min(uint2(max(tileOffset, 0)) / kLumenProbeDownsampleFactor, probeSize - 1u);
 }
 
 public uint2 lumenUniformProbePosition(uint2 tile, uint2 viewSize, uint frameIndex)
@@ -83,9 +88,10 @@ public uint2 lumenUniformProbePosition(uint2 tile, uint2 viewSize, uint frameInd
 public uint2 adaptiveProbePosition(uint2 tile, uint sampleIndex, uint frameIndex)
 {
     uint2 uniformPosition = tile * kLumenProbeDownsampleFactor + probeTileJitter(frameIndex);
-    uint2 sampleSeed = lumenRand3DPCG16(int3(tile, frameIndex % 8u)).xy;
-    return uniformPosition + uint2(clamp(lumenHammersley16(sampleIndex, kLumenAdaptiveProbesPerTile, sampleSeed) *
+    uint2 sampleSeed = lumenRand3DPCG16(int3(tile, frameIndex & 7u)).xy;
+    int2 sampleOffset = int2(clamp(lumenHammersley16(sampleIndex, kLumenAdaptiveProbesPerTile, sampleSeed) *
         kLumenProbeDownsampleFactor, 0.0f, float(kLumenProbeDownsampleFactor - 1u)));
+    return uint2(int2(uniformPosition) - int(kLumenProbeDownsampleFactor / 2u) + sampleOffset);
 }
 
 uint2 firstUniformCorner(uint2 pixel, float2 noiseOffset, uint2 viewSize, uint2 probeSize, uint frameIndex, out uint2 screenCoord)
@@ -99,7 +105,7 @@ uint2 uniformCornerTile(uint2 firstCorner, uint corner, uint2 probeSize)
     return min(firstCorner + uint2(corner % 2u, corner / 2u), probeSize - 1u);
 }
 
-// UE 5.7.4 CalculateUniformUpsampleInterpolationWeights for opaque material mip 0.
+// UE6 CalculateUniformUpsampleInterpolationWeights for opaque material mip 0.
 LumenProbeSample calculateUniformProbeWeights(uint2 pixel, float2 noiseOffset, uint2 viewSize, uint2 probeSize, float4 receiver,
     float3 normal, Texture2D<float4> position, uint frameIndex, out uint2 firstCorner)
 {
@@ -109,10 +115,12 @@ LumenProbeSample calculateUniformProbeWeights(uint2 pixel, float2 noiseOffset, u
     float2 bilinear = float2(screenCoord - firstCorner * kLumenProbeDownsampleFactor + bilinearExpand) /
         float(kLumenProbeDownsampleFactor + 2u * bilinearExpand);
 
+    float4 interpolationWeights = float4((1.0f - bilinear.y) * (1.0f - bilinear.x), (1.0f - bilinear.y) * bilinear.x,
+        bilinear.y * (1.0f - bilinear.x), bilinear.y * bilinear.x);
     LumenProbeSample sample;
     sample.lightingValid = false;
-    sample.weights = float4((1.0f - bilinear.y) * (1.0f - bilinear.x), (1.0f - bilinear.y) * bilinear.x,
-        bilinear.y * (1.0f - bilinear.x), bilinear.y * bilinear.x);
+    sample.weights = interpolationWeights;
+    sample.fallbackWeights = interpolationWeights;
     float4 scenePlane = float4(normal, dot(receiver.xyz, normal));
     [unroll]
     for (uint corner = 0u; corner < 4u; ++corner) {
@@ -120,22 +128,26 @@ LumenProbeSample calculateUniformProbeWeights(uint2 pixel, float2 noiseOffset, u
         sample.indices[corner] = lumenProbeIndex(tile, 0u, probeSize.x);
         float4 probe = position.Load(int3(lumenUniformProbePosition(tile, viewSize, frameIndex), 0));
         float planeDistance = abs(dot(float4(probe.xyz, -1.0f), scenePlane));
-        float relativeDepthDifference = abs(planeDistance / receiver.w);
-        sample.weights[corner] *= probe.w > 0.0f ? exp2(kProbeInterpolationDepthWeight * relativeDepthDifference) : 0.0f;
+        float relativeDepthDifference = planeDistance / receiver.w;
+        float relativeDepthDifferenceSq = relativeDepthDifference * relativeDepthDifference;
+        sample.weights[corner] *= probe.w > 0.0f ? exp2(kProbeInterpolationDepthWeight * relativeDepthDifferenceSq) : 0.0f;
+        sample.fallbackWeights[corner] *= probe.w > 0.0f ? exp2(kProbeInterpolationDepthWeightFallback * relativeDepthDifferenceSq) : 0.0f;
     }
     return sample;
 }
 
-// UE 5.7.4 GetAdaptiveProbeInterpolationWeight, PLANE_WEIGHTING opaque branch.
-float getAdaptiveProbeWeight(uint2 pixel, float4 scenePlane, float sceneDepth, uint2 probePixel, float3 probePosition)
+// UE6 GetAdaptiveProbeInterpolationWeight, PLANE_WEIGHTING opaque branch.
+float2 getAdaptiveProbeWeight(float2 screenCoord, float4 scenePlane, float sceneDepth, uint2 probePixel, float3 probePosition)
 {
     float planeDistance = abs(dot(float4(probePosition, -1.0f), scenePlane));
-    float relativeDepthDifference = abs(planeDistance / sceneDepth);
-    float depthWeight = exp2(kProbeInterpolationDepthWeight * relativeDepthDifference);
-    float2 distanceToScreenProbe = abs(float2(probePixel) - float2(pixel));
-    float cornerWeight = 1.0f - saturate(min(distanceToScreenProbe.x, distanceToScreenProbe.y) /
-        float(kLumenProbeDownsampleFactor));
-    return depthWeight * cornerWeight;
+    float relativeDepthDifference = planeDistance / sceneDepth;
+    float relativeDepthDifferenceSq = relativeDepthDifference * relativeDepthDifference;
+    float depthWeight = exp2(kProbeInterpolationDepthWeight * relativeDepthDifferenceSq);
+    float fallbackDepthWeight = exp2(kProbeInterpolationDepthWeightFallback * relativeDepthDifferenceSq);
+    float2 distanceToScreenProbe = abs(float2(probePixel) - screenCoord);
+    const float2 tent = 1.0f - saturate(distanceToScreenProbe / float(kLumenProbeDownsampleFactor));
+    const float cornerWeight = tent.x * tent.y;
+    return float2(depthWeight * cornerWeight, fallbackDepthWeight * cornerWeight);
 }
 
 // UE 5.7.4 ScreenProbeAdaptivePlacementMarkCS. Positions and linear depth come from Deferred.
@@ -180,8 +192,8 @@ public bool shouldSpawnPackedAdaptiveProbe(uint2 pixel, uint sampleIndex, uint2 
             }
             uint2 cornerPixel = adaptiveProbePosition(cornerTile, cornerSampleIndex, frameIndex);
             float3 cornerPosition = position.Load(int3(cornerPixel, 0)).xyz;
-            const float weight = getAdaptiveProbeWeight(pixel, scenePlane, receiver.w, cornerPixel, cornerPosition);
-            cornerWeights[corner] = max(cornerWeights[corner], weight);
+            const float2 weight = getAdaptiveProbeWeight(float2(pixel), scenePlane, receiver.w, cornerPixel, cornerPosition);
+            cornerWeights[corner] = max(cornerWeights[corner], weight.x);
             if (dot(cornerWeights, 1.0f) >= kMinProbeInterpolationWeight) {
                 return false;
             }
@@ -221,8 +233,8 @@ public uint2 placeLumenAdaptiveProbe(uint2 tile, uint slot, uint2 viewSize, uint
             uint2 unusedCorner;
             if (markAdaptiveProbe(cornerPixel, viewSize, probeSize, position, normal, frameIndex, cornerReceiver,
                     cornerNormal, unusedCorner)) {
-                float weight = getAdaptiveProbeWeight(pixel, scenePlane, receiver.w, cornerPixel, cornerReceiver.xyz);
-                cornerWeights[corner] = max(cornerWeights[corner], weight);
+                float2 weight = getAdaptiveProbeWeight(float2(pixel), scenePlane, receiver.w, cornerPixel, cornerReceiver.xyz);
+                cornerWeights[corner] = max(cornerWeights[corner], weight.x);
                 if (dot(cornerWeights, 1.0f) >= kMinProbeInterpolationWeight) {
                     return invalid;
                 }
@@ -236,14 +248,19 @@ void normalizeLumenProbeSample(inout LumenProbeSample sample)
 {
     float weightSum = dot(sample.weights, 1.0f);
     sample.lightingValid = weightSum >= kMinProbeInterpolationWeight;
-    if (weightSum >= kMinProbeInterpolationFallbackWeight) {
-        sample.weights /= max(weightSum, kMinProbeInterpolationFallbackWeight);
+    if (!sample.lightingValid) {
+        sample.weights = sample.fallbackWeights;
+        weightSum = dot(sample.weights, 1.0f);
+        sample.lightingValid = weightSum >= kMinProbeInterpolationWeight;
+    }
+    if (sample.lightingValid) {
+        sample.weights /= max(weightSum, kMinProbeInterpolationWeight);
     } else {
         sample.weights = 0.0f;
     }
 }
 
-// UE 5.7.4 CalculateUpsampleInterpolationWeights. Substitute the best adaptive probe for a weak uniform corner.
+// UE6 CalculateUpsampleInterpolationWeights. Substitute the best adaptive probe for a weak uniform corner.
 public LumenProbeSample calculateLumenAdaptiveInterpolation(uint2 pixel, float2 noiseOffset, uint2 viewSize, uint2 probeSize, float4 receiver,
     float3 normal, Texture2D<float4> position, StructuredBuffer<uint2> probes, uint frameIndex)
 {
@@ -251,6 +268,7 @@ public LumenProbeSample calculateLumenAdaptiveInterpolation(uint2 pixel, float2 
     LumenProbeSample sample = calculateUniformProbeWeights(pixel, noiseOffset, viewSize, probeSize, receiver, normal, position,
         frameIndex, firstCorner);
     float4 scenePlane = float4(normal, dot(receiver.xyz, normal));
+    const float2 adaptiveWeightCoord = clamp(float2(pixel) + noiseOffset, 0.0f, float2(viewSize) - 1.0f);
     [unroll]
     for (uint corner = 0u; corner < 4u; ++corner) {
         if (sample.weights[corner] >= kMinProbeInterpolationWeight) {
@@ -264,9 +282,10 @@ public LumenProbeSample calculateLumenAdaptiveInterpolation(uint2 pixel, float2 
                 continue;
             }
             float3 probePosition = position.Load(int3(probePixel, 0)).xyz;
-            float weight = getAdaptiveProbeWeight(pixel, scenePlane, receiver.w, probePixel, probePosition);
-            if (weight > sample.weights[corner]) {
-                sample.weights[corner] = weight;
+            const float2 weight = getAdaptiveProbeWeight(adaptiveWeightCoord, scenePlane, receiver.w, probePixel, probePosition);
+            if (weight.x > sample.weights[corner]) {
+                sample.weights[corner] = weight.x;
+                sample.fallbackWeights[corner] = weight.y;
                 sample.indices[corner] = index;
             }
         }
@@ -276,7 +295,7 @@ public LumenProbeSample calculateLumenAdaptiveInterpolation(uint2 pixel, float2 
     return sample;
 }
 
-// UE 5.7.4 CalculateUpsampleInterpolationWeights with a global adaptive suffix and a per-tile reverse list.
+// UE6 CalculateUpsampleInterpolationWeights with a global adaptive suffix and a per-tile reverse list.
 public LumenProbeSample calculateLumenPackedAdaptiveInterpolation(uint2 pixel, float2 noiseOffset, uint2 viewSize, uint2 probeSize,
     float4 receiver, float3 normal, Texture2D<float4> position, StructuredBuffer<uint2> probes,
     StructuredBuffer<uint> tileCounts, StructuredBuffer<uint> tileIndices, uint frameIndex)
@@ -286,6 +305,7 @@ public LumenProbeSample calculateLumenPackedAdaptiveInterpolation(uint2 pixel, f
         frameIndex, firstCorner);
     const uint uniformCount = probeSize.x * probeSize.y;
     float4 scenePlane = float4(normal, dot(receiver.xyz, normal));
+    const float2 adaptiveWeightCoord = clamp(float2(pixel) + noiseOffset, 0.0f, float2(viewSize) - 1.0f);
     [unroll]
     for (uint corner = 0u; corner < 4u; ++corner) {
         uint2 tile = uniformCornerTile(firstCorner, corner, probeSize);
@@ -297,9 +317,10 @@ public LumenProbeSample calculateLumenPackedAdaptiveInterpolation(uint2 pixel, f
                 uint index = uniformCount + tileIndices[tileIndex * kLumenAdaptiveProbesPerTile + listIndex];
                 uint2 probePixel = probes[index];
                 float3 probePosition = position.Load(int3(probePixel, 0)).xyz;
-                const float weight = getAdaptiveProbeWeight(pixel, scenePlane, receiver.w, probePixel, probePosition);
-                if (weight > sample.weights[corner]) {
-                    sample.weights[corner] = weight;
+                const float2 weight = getAdaptiveProbeWeight(adaptiveWeightCoord, scenePlane, receiver.w, probePixel, probePosition);
+                if (weight.x > sample.weights[corner]) {
+                    sample.weights[corner] = weight.x;
+                    sample.fallbackWeights[corner] = weight.y;
                     sample.indices[corner] = index;
                 }
             }

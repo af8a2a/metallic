@@ -19,7 +19,7 @@ constexpr uint32_t kSceneMaxCustomValuePrograms = 64;
 constexpr size_t kMaxValueIRBytes = 16384;
 constexpr size_t kMaxGraphNodeCount = 128;
 
-void require(bool valid, const std::string& message)
+void requireMaterialGraph(bool valid, const std::string& message)
 {
     if (!valid) { throw std::runtime_error(message); }
 }
@@ -93,29 +93,29 @@ bool finish(const Json& irSource, const Json& defaults, const Json& parameterMet
         candidate.definition.valueParameterMetadata = parameterMetadata;
         const auto coverageIR = ir.slice(true), surfaceIR = ir.slice(false);
         for (const auto& node : coverageIR.nodes()) {
-            require(render::isCoverageSupportedOp(node.op), "Coverage supports arithmetic/UV/parameters/BaseAlpha/Noise2D; general texture and geometry operations require Surface");
+            requireMaterialGraph(render::isCoverageSupportedOp(node.op), "Coverage supports arithmetic/UV/parameters/BaseAlpha/Noise2D; general texture and geometry operations require Surface");
         }
         for (const auto& node : surfaceIR.nodes()) {
-            require(node.op != render::MaterialValueOp::Alpha, "BaseAlpha is a Coverage-only input");
+            requireMaterialGraph(node.op != render::MaterialValueOp::Alpha, "BaseAlpha is a Coverage-only input");
         }
-        require(outputSettings.alphaMode == "auto" || outputSettings.alphaMode == "opaque" ||
+        requireMaterialGraph(outputSettings.alphaMode == "auto" || outputSettings.alphaMode == "opaque" ||
             outputSettings.alphaMode == "mask" || outputSettings.alphaMode == "blend",
             "Output alphaMode must be auto, opaque, mask, or blend");
-        require(std::isfinite(outputSettings.thinFabricGrazing) &&
+        requireMaterialGraph(std::isfinite(outputSettings.thinFabricGrazing) &&
             outputSettings.thinFabricGrazing >= 0.0 && outputSettings.thinFabricGrazing <= 4.0,
             "Output thinFabricGrazing must be in [0, 4]");
-        require(std::isfinite(outputSettings.thinFabricDenier) &&
+        requireMaterialGraph(std::isfinite(outputSettings.thinFabricDenier) &&
             outputSettings.thinFabricDenier >= 0.0 && outputSettings.thinFabricDenier <= 120.0,
             "Output thinFabricDenier must be in [0, 120]");
         std::string resolvedAlphaMode = ir.outputs().contains("coverage") ? "mask" : "opaque";
         if (outputSettings.alphaMode == "blend") {
-            require(!ir.outputs().contains("coverage"),
+            requireMaterialGraph(!ir.outputs().contains("coverage"),
                 "ALPHA_BLEND uses baseColor alpha with thin-fabric grazing controls; custom Coverage IR requires alphaMode mask");
             resolvedAlphaMode = "blend";
         } else if (outputSettings.alphaMode == "mask") {
             resolvedAlphaMode = "mask";
         } else if (outputSettings.alphaMode == "opaque") {
-            require(!ir.outputs().contains("coverage"),
+            requireMaterialGraph(!ir.outputs().contains("coverage"),
                 "Custom Coverage output requires alphaMode mask or auto");
             resolvedAlphaMode = "opaque";
         }
@@ -384,9 +384,9 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
     const render::RealtimeBackendProfile& profile)
 {
     try {
-        require(graph.is_object() && graph.value("type", "") == "Metallic.MaterialGraph" && graph.at("version") == 1,
+        requireMaterialGraph(graph.is_object() && graph.value("type", "") == "Metallic.MaterialGraph" && graph.at("version") == 1,
             "Unsupported MaterialGraph format");
-        require(graph.at("nodes").is_array(), "MaterialGraph requires a nodes array");
+        requireMaterialGraph(graph.at("nodes").is_array(), "MaterialGraph requires a nodes array");
         if (graph["nodes"].size() > kMaxGraphNodeCount) {
             const auto& overflowNode = graph["nodes"][kMaxGraphNodeCount];
             std::string nodeDetail = "index " + std::to_string(kMaxGraphNodeCount);
@@ -404,28 +404,28 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
         Json defaults = Json::object(), definitions = Json::object();
         std::map<uint32_t, Json> parameterMetadataBySlot;
         for (const auto& node : graph["nodes"]) {
-            require(node.at("id").is_number_integer(), "Graph node ID must be an integer");
+            requireMaterialGraph(node.at("id").is_number_integer(), "Graph node ID must be an integer");
             const auto id = node["id"].get<int64_t>();
-            require(id > 0 && id <= 100000 && !nodes.contains(static_cast<uint32_t>(id)), "Duplicate or invalid graph node ID");
+            requireMaterialGraph(id > 0 && id <= 100000 && !nodes.contains(static_cast<uint32_t>(id)), "Duplicate or invalid graph node ID");
             const auto& desc = descriptor(node.at("kind").get<std::string>());
-            require(node.at("inputs").is_object(), "Node inputs must be an object");
+            requireMaterialGraph(node.at("inputs").is_object(), "Node inputs must be an object");
             if (desc.kind == "CustomClosure") {
-                require(node.contains("closure") && node["closure"].is_string(),
+                requireMaterialGraph(node.contains("closure") && node["closure"].is_string(),
                     "Node " + std::to_string(id) + ": CustomClosure requires a closure name");
                 const auto closureName = node["closure"].get<std::string>();
                 const auto registered = render::findCustomSurfaceClosure(closureName);
-                require(registered.has_value(),
+                requireMaterialGraph(registered.has_value(),
                     "Node " + std::to_string(id) + ": unknown custom closure '" + closureName + "'");
                 std::set<std::string> allowedInputs;
                 for (const auto& inputDesc : registered->inputs) { allowedInputs.insert(inputDesc.name); }
                 for (const auto& [key, value] : node["inputs"].items()) {
-                    require(allowedInputs.contains(key),
+                    requireMaterialGraph(allowedInputs.contains(key),
                         "Node " + std::to_string(id) + ": unknown input '" + key + "' for custom closure '" + closureName + "'");
                 }
             } else {
                 for (const auto& [key, value] : node["inputs"].items()) {
                     const bool legacyReflectance = desc.kind == "Slab" && key == "reflectance";
-                    require(legacyReflectance || std::find(desc.inputs.begin(), desc.inputs.end(), key) != desc.inputs.end(),
+                    requireMaterialGraph(legacyReflectance || std::find(desc.inputs.begin(), desc.inputs.end(), key) != desc.inputs.end(),
                         "Node " + std::to_string(id) + ": unknown input " + key);
                 }
             }
@@ -461,43 +461,43 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
 
         const auto collectInputDep = [&](const Json& value, bool surface, std::vector<uint32_t>& deps) {
             if (value.is_object() && value.contains("node")) {
-                require(value.size() == 1 && value["node"].is_number_integer(), "Invalid graph link");
+                requireMaterialGraph(value.size() == 1 && value["node"].is_number_integer(), "Invalid graph link");
                 const auto targetId = value["node"].get<int64_t>();
-                require(targetId > 0 && targetId <= 100000 && nodes.contains(static_cast<uint32_t>(targetId)), "Link references missing node");
+                requireMaterialGraph(targetId > 0 && targetId <= 100000 && nodes.contains(static_cast<uint32_t>(targetId)), "Link references missing node");
                 const auto& source = descriptor(nodes.at(static_cast<uint32_t>(targetId)).at("kind").get<std::string>());
-                require(source.surface == surface && source.kind != "Output", "Value / Surface pin type mismatch");
+                requireMaterialGraph(source.surface == surface && source.kind != "Output", "Value / Surface pin type mismatch");
                 deps.push_back(static_cast<uint32_t>(targetId));
                 return;
             }
-            require(!surface, "Surface input must be linked");
+            requireMaterialGraph(!surface, "Surface input must be linked");
         };
         const auto resolveInput = [&](const Json& value, bool surface) -> Json {
             if (value.is_object() && value.contains("node")) {
                 const auto targetId = static_cast<uint32_t>(value["node"].get<int64_t>());
                 return surface ? surfaces.at(targetId) : Json{{"ref", "n" + std::to_string(targetId)}};
             }
-            require(!surface, "Surface input must be linked");
+            requireMaterialGraph(!surface, "Surface input must be linked");
             // Literals and read-only IR input expressions share the established validator.
             return value;
         };
 
-        require(graph.at("output").is_number_integer(), "Output node ID must be an integer");
+        requireMaterialGraph(graph.at("output").is_number_integer(), "Output node ID must be an integer");
         const auto rootValue = graph["output"].get<int64_t>();
-        require(rootValue > 0 && rootValue <= 100000, "Invalid output node ID");
+        requireMaterialGraph(rootValue > 0 && rootValue <= 100000, "Invalid output node ID");
         const auto root = static_cast<uint32_t>(rootValue);
-        require(nodes.contains(root) && nodes.at(root).at("kind") == "Output", "Graph requires an Output root");
+        requireMaterialGraph(nodes.contains(root) && nodes.at(root).at("kind") == "Output", "Graph requires an Output root");
         const auto& rootNode = nodes.at(root);
         OutputMaterialSettings outputSettings;
         if (rootNode.contains("alphaMode")) {
-            require(rootNode["alphaMode"].is_string(), "Output alphaMode must be a string");
+            requireMaterialGraph(rootNode["alphaMode"].is_string(), "Output alphaMode must be a string");
             outputSettings.alphaMode = rootNode["alphaMode"].get<std::string>();
         }
         if (rootNode.contains("thinFabricGrazing")) {
-            require(rootNode["thinFabricGrazing"].is_number(), "Output thinFabricGrazing must be numeric");
+            requireMaterialGraph(rootNode["thinFabricGrazing"].is_number(), "Output thinFabricGrazing must be numeric");
             outputSettings.thinFabricGrazing = rootNode["thinFabricGrazing"].get<double>();
         }
         if (rootNode.contains("thinFabricDenier")) {
-            require(rootNode["thinFabricDenier"].is_number(), "Output thinFabricDenier must be numeric");
+            requireMaterialGraph(rootNode["thinFabricDenier"].is_number(), "Output thinFabricDenier must be numeric");
             outputSettings.thinFabricDenier = rootNode["thinFabricDenier"].get<double>();
         }
 
@@ -524,7 +524,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
 
             if (!frame.expanded) {
                 if (done.contains(id)) { continue; }
-                require(!active.contains(id), "Graph cycle at node " + std::to_string(id));
+                requireMaterialGraph(!active.contains(id), "Graph cycle at node " + std::to_string(id));
                 active.insert(id);
                 workStack.push_back(VisitFrame{id, true});
                 deps.clear();
@@ -534,7 +534,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                     // Leaf nodes have no graph input dependencies.
                 } else if (kind == "Texture") {
                     const auto footprint = node.value("footprint", "RayCone");
-                    require(footprint == "RayCone" || footprint == "ExplicitLOD", "Graph texture requires RayCone or ExplicitLOD");
+                    requireMaterialGraph(footprint == "RayCone" || footprint == "ExplicitLOD", "Graph texture requires RayCone or ExplicitLOD");
                     collectInputDep(nodeInputs.at("uv"), false, deps);
                     collectInputDep(nodeInputs.at("lod"), false, deps);
                 } else if (kind == "Noise2D") {
@@ -545,7 +545,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 } else if (kind == "Math") {
                     const auto op = node.at("operation").get<std::string>();
                     const auto foundOp = kMathOps.find(op);
-                    require(foundOp != kMathOps.end(), "Unsupported Math operation " + op);
+                    requireMaterialGraph(foundOp != kMathOps.end(), "Unsupported Math operation " + op);
                     collectInputDep(nodeInputs.at("a"), false, deps);
                     if (foundOp->second.second > 1) { collectInputDep(nodeInputs.at("b"), false, deps); }
                     if (foundOp->second.second > 2) { collectInputDep(nodeInputs.at("t"), false, deps); }
@@ -563,7 +563,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 } else if (kind == "CustomClosure") {
                     const auto closureName = node.at("closure").get<std::string>();
                     const auto registered = render::findCustomSurfaceClosure(closureName);
-                    require(registered.has_value(),
+                    requireMaterialGraph(registered.has_value(),
                         "Node " + std::to_string(id) + ": unknown custom closure '" + closureName + "'");
                     for (const auto& inputDesc : registered->inputs) {
                         if (nodeInputs.contains(inputDesc.name)) {
@@ -603,22 +603,22 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
             Json value;
             if (kind == "Constant") { value = node.at("value"); }
             else if (kind == "Parameter") {
-                require(node.at("slot").is_number_integer(), "Parameter slot must be an integer");
+                requireMaterialGraph(node.at("slot").is_number_integer(), "Parameter slot must be an integer");
                 const auto slot = node["slot"].get<int64_t>();
-                require(slot >= 0 && slot < static_cast<int64_t>(render::kMaterialValueParameterSlotCount), "Parameter slot must be 0..15");
+                requireMaterialGraph(slot >= 0 && slot < static_cast<int64_t>(render::kMaterialValueParameterSlotCount), "Parameter slot must be 0..15");
                 const auto key = std::to_string(slot);
-                require(!defaults.contains(key) || defaults[key] == node.at("default"), "Conflicting defaults for shared parameter slot");
+                requireMaterialGraph(!defaults.contains(key) || defaults[key] == node.at("default"), "Conflicting defaults for shared parameter slot");
                 defaults[key] = node.at("default");
                 if (node.contains("name") || node.contains("paramType") || node.contains("min") || node.contains("max")) {
                     const std::string paramName = node.contains("name") ? node["name"].get<std::string>() : std::string{};
                     const std::string paramType = node.contains("paramType") ? node["paramType"].get<std::string>() : std::string("vector");
                     const double paramMin = node.contains("min") ? node["min"].get<double>() : 0.0;
                     const double paramMax = node.contains("max") ? node["max"].get<double>() : 1.0;
-                    require(paramType == "scalar" || paramType == "color" || paramType == "vector", "Unsupported parameter type");
-                    require(std::isfinite(paramMin) && std::isfinite(paramMax) && paramMin <= paramMax, "Invalid parameter min/max range");
+                    requireMaterialGraph(paramType == "scalar" || paramType == "color" || paramType == "vector", "Unsupported parameter type");
+                    requireMaterialGraph(std::isfinite(paramMin) && std::isfinite(paramMax) && paramMin <= paramMax, "Invalid parameter min/max range");
                     Json meta{{"slot", slot}, {"name", paramName}, {"type", paramType}, {"min", paramMin}, {"max", paramMax}};
                     const auto slotKey = static_cast<uint32_t>(slot);
-                    require(!parameterMetadataBySlot.contains(slotKey) || parameterMetadataBySlot[slotKey] == meta,
+                    requireMaterialGraph(!parameterMetadataBySlot.contains(slotKey) || parameterMetadataBySlot[slotKey] == meta,
                         "Conflicting metadata for shared parameter slot");
                     parameterMetadataBySlot[slotKey] = std::move(meta);
                 }
@@ -627,7 +627,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 value = {{"op", kind == "UV" ? "uv" : kind == "Position" ? "position" : kind == "BaseAlpha" ? "alpha" : "geometryNormal"}};
             } else if (kind == "Texture") {
                 const auto footprint = node.value("footprint", "RayCone");
-                require(footprint == "RayCone" || footprint == "ExplicitLOD", "Graph texture requires RayCone or ExplicitLOD");
+                requireMaterialGraph(footprint == "RayCone" || footprint == "ExplicitLOD", "Graph texture requires RayCone or ExplicitLOD");
                 value = {{"op","textureSampleLinear"},{"texture",node.at("texture")},{"footprint",footprint},{"args",Json::array({get("uv"),get("lod")})}};
             } else if (kind == "Noise2D") {
                 value = {{"op","noise2D"},{"args",Json::array({get("uv"),get("scale")})}};
@@ -636,7 +636,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
             else if (kind == "Math") {
                 const auto op = node.at("operation").get<std::string>();
                 const auto foundOp = kMathOps.find(op);
-                require(foundOp != kMathOps.end(), "Unsupported Math operation " + op);
+                requireMaterialGraph(foundOp != kMathOps.end(), "Unsupported Math operation " + op);
                 Json args = Json::array({get("a")});
                 if (foundOp->second.second > 1) { args.push_back(get("b")); }
                 if (foundOp->second.second > 2) { args.push_back(get("t")); }
@@ -656,7 +656,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
             } else if (kind == "CustomClosure") {
                 const auto closureName = node.at("closure").get<std::string>();
                 const auto registered = render::findCustomSurfaceClosure(closureName);
-                require(registered.has_value(),
+                requireMaterialGraph(registered.has_value(),
                     "Node " + std::to_string(id) + ": unknown custom closure '" + closureName + "'");
                 Json resolvedInputs = Json::object();
                 for (const auto& inputDesc : registered->inputs) {
@@ -698,7 +698,7 @@ bool compileMaterialGraph(const Json& graph, CompiledMaterialFrontend& output, s
                 closureOrigins[id] = ClosureOrigin{.graphNodeId = id, .isOperator = false};
             } else if (kind == "Mix" || kind == "Layer") {
                 const auto a = get("a", true), b = get("b", true);
-                require(!a.contains("openPBR") && !b.contains("openPBR"), "Mix/Layer accepts Slab closures, not OpenPBR composites");
+                requireMaterialGraph(!a.contains("openPBR") && !b.contains("openPBR"), "Mix/Layer accepts Slab closures, not OpenPBR composites");
                 value = {{"op",kind == "Mix" ? "mix" : "layer"},{"a",a},{"b",b}};
                 if (kind == "Mix") { value["weight"] = get("weight"); }
                 closureOrigins[id] = ClosureOrigin{
@@ -1007,13 +1007,13 @@ bool compileSceneMaterialsBatch(
             if (manifest.is_object() && manifest.contains("materials") && manifest["materials"].is_array()) {
                 handledAsBatchManifest = true;
                 const auto& items = manifest["materials"];
-                require(!items.empty(), "Batch manifest contains no materials");
+                requireMaterialGraph(!items.empty(), "Batch manifest contains no materials");
                 const auto baseDir = inputPath.parent_path();
                 prepared.reserve(items.size());
                 sceneBudgetMaterials.reserve(items.size());
                 for (size_t i = 0; i < items.size(); ++i) {
                     const auto& item = items[i];
-                    require(item.is_object(), "Material[" + std::to_string(i) + "]: batch entry must be an object");
+                    requireMaterialGraph(item.is_object(), "Material[" + std::to_string(i) + "]: batch entry must be an object");
                     const std::string name = item.contains("name") && item["name"].is_string() && !item["name"].get<std::string>().empty()
                         ? item["name"].get<std::string>()
                         : ("Material_" + std::to_string(i));
@@ -1021,10 +1021,10 @@ bool compileSceneMaterialsBatch(
                     const bool hasGraph = item.contains("graph");
                     const bool hasSlang = item.contains("slang");
                     const bool hasValueProgram = item.contains("valueProgram");
-                    require(int(hasGraph) + int(hasSlang) + int(hasValueProgram) == 1,
+                    requireMaterialGraph(int(hasGraph) + int(hasSlang) + int(hasValueProgram) == 1,
                         label + ": batch entry must specify exactly one of 'graph', 'slang', or 'valueProgram'");
                     const Json paramDefaults = item.contains("parameters") ? item["parameters"] : Json::object();
-                    require(paramDefaults.is_object(), label + ": 'parameters' must be an object");
+                    requireMaterialGraph(paramDefaults.is_object(), label + ": 'parameters' must be an object");
                     CompiledMaterialFrontend compiled;
                     std::string compileError;
                     bool ok = false;
@@ -1040,7 +1040,7 @@ bool compileSceneMaterialsBatch(
                         }
                         ok = compileMaterialGraph(graphJson, compiled, compileError, profile);
                     } else if (hasSlang) {
-                        require(item["slang"].is_string(), label + ": 'slang' must be source text or a .material.slang path");
+                        requireMaterialGraph(item["slang"].is_string(), label + ": 'slang' must be source text or a .material.slang path");
                         std::string slangSource = item["slang"].get<std::string>();
                         const std::filesystem::path maybePath = baseDir / slangSource;
                         if (maybePath.extension() == ".slang" && std::filesystem::exists(maybePath)) {
@@ -1100,7 +1100,7 @@ bool compileSceneMaterialsBatch(
                     document.documentWarning());
             }
             const auto& materials = document.materials();
-            require(!materials.empty(), "Scene contains no materials: " + inputPath.string());
+            requireMaterialGraph(!materials.empty(), "Scene contains no materials: " + inputPath.string());
             prepared.reserve(materials.size());
             sceneBudgetMaterials.assign(materials.begin(), materials.end());
             for (size_t i = 0; i < materials.size(); ++i) {

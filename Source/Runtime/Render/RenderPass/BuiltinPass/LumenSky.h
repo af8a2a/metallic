@@ -37,7 +37,7 @@ inline LumenSkyParameters bindLumenSky(const RenderGraphExecutionContext& contex
         sky.rotationRadians = lighting.settings.rotationDegrees * (std::numbers::pi_v<float> / 180.0f);
         if (lighting.mapAvailable) {
             sky.radiance = writer.sampledImageHandle(lighting.radianceView);
-            sky.sampler = writer.samplerHandle({.addressU = SamplerAddressMode::Repeat});
+            sky.sampler = writer.samplerHandle({.mipFilter = SamplerFilter::Linear, .addressU = SamplerAddressMode::Repeat});
         }
     }
     return sky;

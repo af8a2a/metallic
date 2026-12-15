@@ -10,7 +10,11 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
 #include <limits>
+#include <numeric>
 
 namespace metallic::tests {
 namespace {
@@ -2065,6 +2069,1018 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(StreamLODCapacityTest);
+
+struct MultiInstanceFrontierScene {
+    std::vector<MeshletStreamGPUInstance> instances;
+    std::vector<MeshletStreamGPUPrimitive> primitives;
+    std::vector<MeshletStreamGPUGroup> groups;
+    std::vector<uint32_t> topology;
+    std::vector<StreamPageTableEntry> pageTable;
+    std::vector<uint32_t> instanceStateOffsets;
+    std::vector<uint32_t> instanceGroupCounts;
+    uint32_t lodInstanceOffsetsOffset = 0;
+    uint32_t demandInstanceOffsetsOffset = 0;
+    uint32_t demandTaskOffset = 0;
+    uint32_t totalStateWords = 0;
+    uint32_t totalDemandBits = 0;
+    uint32_t totalDemandTasks = 0;
+    uint32_t totalInstanceGroups = 0;
+    uint32_t maxPrimitiveGroupCount = 0;
+};
+
+bool buildMultiInstanceFrontierScene(
+    std::span<const StreamLODFixture> primitiveFixtures,
+    std::span<const uint32_t> instancePrimitiveIndices,
+    std::span<const uint8_t> instanceVisible,
+    std::span<const uint8_t> primitiveDropTerminal,
+    std::span<const uint8_t> primitiveDropMidParent,
+    MultiInstanceFrontierScene& out,
+    std::string& reason)
+{
+    out = {};
+    constexpr uint32_t kNodeWords = sizeof(MeshletLODBVHNode) / sizeof(uint32_t);
+    std::vector<std::vector<uint32_t>> primDemandRoots(primitiveFixtures.size());
+    std::vector<uint32_t> primTileOffsets(primitiveFixtures.size(), UINT32_MAX);
+    std::vector<uint32_t> primTileCounts(primitiveFixtures.size(), 0u);
+
+    for (uint32_t p = 0; p < primitiveFixtures.size(); ++p) {
+        const auto& fx = primitiveFixtures[p];
+        const uint32_t groupCount = static_cast<uint32_t>(fx.groups.size());
+        const uint32_t groupOffset = static_cast<uint32_t>(out.groups.size());
+        const uint32_t pageOffset = static_cast<uint32_t>(out.pageTable.size());
+        out.maxPrimitiveGroupCount = std::max(out.maxPrimitiveGroupCount, groupCount);
+
+        std::vector<MeshletLODRefinementBounds> refBounds;
+        if (!buildMeshletLodRefinementBounds(fx.groups, fx.ranges, fx.refined, refBounds, reason)) { return false; }
+        std::vector<MeshletLODBVHNode> bvhNodes, tiles;
+        if (!buildMeshletLodBvh(fx.groups, bvhNodes, reason, refBounds)) { return false; }
+        if (!buildMeshletLodTiles(fx.groups, tiles, reason, refBounds)) { return false; }
+        primDemandRoots[p] = buildMeshletLodDemandRoots(tiles);
+        const auto tileParents = buildMeshletLodTileParents(tiles);
+
+        std::vector<std::vector<uint32_t>> parents(groupCount);
+        const uint32_t refinedOffsetBase = static_cast<uint32_t>(out.topology.size());
+        for (uint32_t g = 0; g < groupCount; ++g) {
+            const auto& range = fx.ranges[g];
+            for (uint32_t c = 0; c < range.clusterCount; ++c) {
+                const uint32_t child = fx.refined[range.clusterOffset + c];
+                if (child == UINT32_MAX) {
+                    out.topology.push_back(UINT32_MAX);
+                } else {
+                    out.topology.push_back(groupOffset + child);
+                    auto& list = parents[child];
+                    if (list.empty() || list.back() != groupOffset + g) { list.push_back(groupOffset + g); }
+                }
+            }
+        }
+        std::vector<uint32_t> parentOffsets(groupCount, 0u);
+        for (uint32_t g = 0; g < groupCount; ++g) {
+            parentOffsets[g] = static_cast<uint32_t>(out.topology.size());
+            out.topology.insert(out.topology.end(), parents[g].begin(), parents[g].end());
+        }
+        const uint32_t bvhOffset = static_cast<uint32_t>(out.topology.size());
+        out.topology.resize(out.topology.size() + bvhNodes.size() * kNodeWords);
+        std::memcpy(out.topology.data() + bvhOffset, bvhNodes.data(), bvhNodes.size() * sizeof(MeshletLODBVHNode));
+
+        const uint32_t tileOffset = static_cast<uint32_t>(out.topology.size());
+        primTileOffsets[p] = tileOffset;
+        primTileCounts[p] = static_cast<uint32_t>(tiles.size());
+        out.topology.push_back(static_cast<uint32_t>(tiles.size()));
+        const uint32_t tileNodesOffset = static_cast<uint32_t>(out.topology.size());
+        out.topology.resize(out.topology.size() + tiles.size() * kNodeWords);
+        std::memcpy(out.topology.data() + tileNodesOffset, tiles.data(), tiles.size() * sizeof(MeshletLODBVHNode));
+        out.topology.insert(out.topology.end(), tileParents.begin(), tileParents.end());
+
+        MeshletStreamGPUPrimitive gpuPrim{};
+        gpuPrim.groupOffset = groupOffset;
+        gpuPrim.groupCount = groupCount;
+        gpuPrim.pageOffset = pageOffset;
+        gpuPrim.pageCount = groupCount;
+        gpuPrim.lodBvhOffset = bvhOffset;
+        gpuPrim.lodBvhNodeCount = static_cast<uint32_t>(bvhNodes.size());
+        gpuPrim.lodTileOffset = tileOffset;
+        out.primitives.push_back(gpuPrim);
+
+        for (uint32_t g = 0; g < groupCount; ++g) {
+            MeshletStreamGPUGroup gpuGroup{};
+            gpuGroup.primitiveIndex = p;
+            gpuGroup.pageIndex = pageOffset + g;
+            gpuGroup.lodLevel = fx.groups[g].level;
+            gpuGroup.clusterCount = fx.ranges[g].clusterCount;
+            std::copy_n(fx.groups[g].sphere.begin(), 4, std::begin(gpuGroup.boundsCenterRadius));
+            gpuGroup.maxQuadricError = fx.groups[g].error;
+            gpuGroup.clusterRefinedOffset = refinedOffsetBase + fx.ranges[g].clusterOffset;
+            gpuGroup.flags = fx.groups[g].flags;
+            gpuGroup.parentOffset = parentOffsets[g];
+            gpuGroup.parentCount = static_cast<uint32_t>(parents[g].size());
+            gpuGroup.refinementBounds = refBounds[g];
+            out.groups.push_back(gpuGroup);
+
+            bool drawable = g < fx.drawable.size() ? (fx.drawable[g] != 0u) : true;
+            if (p < primitiveDropTerminal.size() && primitiveDropTerminal[p] != 0u &&
+                (fx.groups[g].flags & kMeshletLODTerminalGroup) != 0u && g == groupCount - 1u) {
+                drawable = false;
+            }
+            if (p < primitiveDropMidParent.size() && primitiveDropMidParent[p] != 0u &&
+                fx.groups[g].level == 1u && (g % 7u == 0u)) {
+                drawable = false;
+            }
+            const bool isTerminal = (fx.groups[g].flags & kMeshletLODTerminalGroup) != 0u;
+            const uint32_t stateBits = drawable ? (isTerminal ? 3u : 2u) : 0u;
+            out.pageTable.push_back({.deviceOffsetAndState = ((pageOffset + g) * 64u) | stateBits, .lastRequestFrame = 0u});
+        }
+    }
+
+    const uint32_t instanceCount = static_cast<uint32_t>(instancePrimitiveIndices.size());
+    out.lodInstanceOffsetsOffset = static_cast<uint32_t>(out.topology.size());
+    uint64_t stateWords = uint64_t(instanceCount) * 4ull;
+    out.instanceStateOffsets.reserve(instanceCount);
+    out.instanceGroupCounts.reserve(instanceCount);
+    for (uint32_t i = 0; i < instanceCount; ++i) {
+        const uint32_t p = instancePrimitiveIndices[i];
+        const uint32_t groupCount = out.primitives[p].groupCount;
+        out.topology.push_back(static_cast<uint32_t>(stateWords));
+        out.instanceStateOffsets.push_back(static_cast<uint32_t>(stateWords));
+        out.instanceGroupCounts.push_back(groupCount);
+        out.totalInstanceGroups += groupCount;
+        stateWords += 4ull + uint64_t(groupCount) * 3ull;
+
+        MeshletStreamGPUInstance inst{};
+        inst.primitiveIndex = p;
+        inst.materialIndex = p;
+        inst.visible = i < instanceVisible.size() ? instanceVisible[i] : 1u;
+        inst.gpuSceneInstanceIndex = i;
+        inst.world0[0] = 1.0f;
+        inst.world1[1] = 1.0f;
+        inst.world2[2] = 1.0f;
+        inst.world3[3] = 1.0f;
+        inst.boundsCenterRadius[3] = 2.0f;
+        out.instances.push_back(inst);
+    }
+    out.totalStateWords = static_cast<uint32_t>(stateWords);
+
+    out.demandInstanceOffsetsOffset = static_cast<uint32_t>(out.topology.size());
+    uint64_t demandBits = 0, demandTasks = 0;
+    for (uint32_t i = 0; i < instanceCount; ++i) {
+        const uint32_t p = instancePrimitiveIndices[i];
+        out.topology.push_back(static_cast<uint32_t>(demandBits));
+        demandBits += out.primitives[p].groupCount;
+        out.topology.push_back(static_cast<uint32_t>(demandBits));
+        demandBits += primTileCounts[p];
+        out.topology.push_back(static_cast<uint32_t>(demandTasks));
+        const uint32_t taskCnt = static_cast<uint32_t>(primDemandRoots[p].size());
+        out.topology.push_back(taskCnt);
+        demandTasks += taskCnt;
+    }
+    out.totalDemandBits = static_cast<uint32_t>(demandBits);
+    out.totalDemandTasks = static_cast<uint32_t>(demandTasks);
+
+    out.demandTaskOffset = static_cast<uint32_t>(out.topology.size());
+    for (uint32_t i = 0; i < instanceCount; ++i) {
+        const uint32_t p = instancePrimitiveIndices[i];
+        out.topology.insert(out.topology.end(), primDemandRoots[p].begin(), primDemandRoots[p].end());
+    }
+    return true;
+}
+
+class StreamPersistentFrontierOracleTest final : public RHITest {
+public:
+    StreamPersistentFrontierOracleTest()
+    {
+        type = RHITestType::Rendering;
+        name = "meshlet_lod_stream_persistent_frontier_oracle";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        bench::TestDevice device;
+        const auto created = bench::createTestDevice(context, {
+            .applicationName = "Stream persistent frontier oracle & tail AB",
+            .enableValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true,
+        }).transform([&](auto value) { device = std::move(value); });
+        if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless compute"); }
+        STREAM_LOD_REQUIRE(created);
+
+        const auto& caps = device->capabilities();
+        const bool supportsWave32 = caps.computeSubgroupBallotArithmetic && caps.subgroupSize == 32u &&
+            caps.minSubgroupSize == 32u && caps.maxSubgroupSize == 32u;
+
+        const auto compilePipeline = [&](const char* entry, std::unique_ptr<ShaderModule>& mod,
+            std::unique_ptr<ComputePipeline>& pipe) -> RHITestResult {
+            ShaderCompileResult compiled;
+            const auto ok = compileSlangShaderToSpirv({
+                .moduleName = kMeshletStreamShaderModuleName,
+                .entryPointName = entry,
+                .searchPath = kMeshletStreamShaderSearchPath,
+            }, compiled.diagnostics).transform([&](auto value) { compiled = std::move(value); });
+            if (!ok) { return RHITestResult::fail(std::string(entry) + " compile failed: " + compiled.diagnostics); }
+            STREAM_LOD_REQUIRE(device->createShaderModule({.spirv = compiled.spirv}).transform([&](auto v) { mod = std::move(v); }));
+            STREAM_LOD_REQUIRE(device->createComputePipeline({
+                .computeShader = {mod.get(), "main"},
+                .usesBindlessHeap = true,
+                .bindlessUserPushDataSize = sizeof(MeshletStreamUserPush),
+            }).transform([&](auto v) { pipe = std::move(v); }));
+            return RHITestResult::pass("");
+        };
+
+        std::unique_ptr<ShaderModule> activeMod, coop64Mod, coop32Mod, demandMod;
+        std::unique_ptr<ComputePipeline> activePipe, coop64Pipe, coop32Pipe, demandPipe;
+        if (auto r = compilePipeline(kMeshletStreamActiveBuildEntryPoint, activeMod, activePipe); !r.passed) { return r; }
+        if (auto r = compilePipeline(kMeshletStreamCooperativeBuildEntryPoint, coop64Mod, coop64Pipe); !r.passed) { return r; }
+        if (auto r = compilePipeline(kMeshletStreamDemandEntryPoint, demandMod, demandPipe); !r.passed) { return r; }
+        if (supportsWave32) {
+            if (auto r = compilePipeline(kMeshletStreamCooperativeBuild32EntryPoint, coop32Mod, coop32Pipe); !r.passed) { return r; }
+        }
+
+        auto* queue = device->getQueue(QueueType::Graphics);
+        if (queue == nullptr) { return RHITestResult::fail("Missing graphics queue"); }
+        std::unique_ptr<CommandPool> pool;
+        std::unique_ptr<CommandBuffer> commands;
+        std::unique_ptr<Fence> fence;
+        STREAM_LOD_REQUIRE(device->createCommandPool(*queue).transform([&](auto v) { pool = std::move(v); }));
+        STREAM_LOD_REQUIRE(pool->createCommandBuffer().transform([&](auto v) { commands = std::move(v); }));
+        STREAM_LOD_REQUIRE(device->createFence(false).transform([&](auto v) { fence = std::move(v); }));
+
+        // Helper: run Baseline vs Persistent Queue on an arbitrary MultiInstanceFrontierScene,
+        // verify bit-exact parity of state/header/activeGroups/drawIndirect/frontierTailBuffer,
+        // and optionally execute 3-round ABBA GPU timestamping.
+        struct RunSummary {
+            std::vector<uint32_t> tailWords;
+            std::vector<uint32_t> queueHeader;
+            uint32_t activeGroupCount = 0;
+            uint32_t stateBytes = 0;
+            uint32_t demandBytes = 0;
+            uint32_t topologyBytes = 0;
+            bench::Json abbaJson = bench::Json::object();
+        };
+
+        const auto runSceneCase = [&](const std::string& label, const MultiInstanceFrontierScene& scene,
+            bool useWave32, uint32_t frontierQueueCap, uint32_t traversalWorkCap,
+            bool expectQueueOverflow, bool expectTileOverflow, bool expectL0Split,
+            bool runAbbaTiming, RunSummary& outSummary) -> RHITestResult {
+            const uint32_t instanceCount = static_cast<uint32_t>(scene.instances.size());
+            const uint32_t tailWordCount = kMeshletStreamFrontierTailHeaderWords +
+                instanceCount * kMeshletStreamFrontierTailInstanceWords;
+            const uint32_t queueWordCount = kMeshletStreamFrontierQueueHeaderWords +
+                std::max(frontierQueueCap, 1u) * 2u;
+            const uint32_t demandWordCount = kMeshletStreamDemandStatsWords +
+                (scene.totalDemandBits + 31u) / 32u;
+            const uint32_t requestWordCount = 16u + 1024u;
+            const uint32_t activeGroupCap = std::max(scene.totalInstanceGroups, 1u);
+            const uint32_t workCap = std::max(traversalWorkCap, 1u);
+            const uint32_t workBufferItems = std::max(workCap, std::max(scene.totalDemandTasks, 1u));
+
+            enum BufIdx {
+                BInstances, BPrimitives, BGroups, BTopology, BPageTable, BParams,
+                BState, BDemand, BWork, BActiveGroups, BActiveHeader, BDrawIndirect,
+                BRequests, BTraversalHeader, BFrontierTail, BFrontierQueue, BDummy, BCount
+            };
+            const std::array<uint32_t, BCount> strides{
+                sizeof(MeshletStreamGPUInstance), sizeof(MeshletStreamGPUPrimitive),
+                sizeof(MeshletStreamGPUGroup), 4u, sizeof(StreamPageTableEntry),
+                sizeof(MeshletStreamGPUParams), 4u, 4u, sizeof(MeshletStreamGPUTraversalWorkItem),
+                sizeof(MeshletStreamGPUActiveGroup), sizeof(MeshletStreamGPUActiveHeader),
+                sizeof(MeshletStreamGPUDrawIndirect), 4u, sizeof(MeshletStreamGPUTraversalHeader),
+                4u, 4u, 4u
+            };
+            const std::array<uint64_t, BCount> sizes{
+                scene.instances.size() * sizeof(MeshletStreamGPUInstance),
+                scene.primitives.size() * sizeof(MeshletStreamGPUPrimitive),
+                scene.groups.size() * sizeof(MeshletStreamGPUGroup),
+                scene.topology.size() * sizeof(uint32_t),
+                scene.pageTable.size() * sizeof(StreamPageTableEntry),
+                sizeof(MeshletStreamGPUParams),
+                uint64_t(scene.totalStateWords) * sizeof(uint32_t),
+                uint64_t(demandWordCount) * sizeof(uint32_t),
+                uint64_t(workBufferItems) * sizeof(MeshletStreamGPUTraversalWorkItem),
+                uint64_t(activeGroupCap) * sizeof(MeshletStreamGPUActiveGroup),
+                sizeof(MeshletStreamGPUActiveHeader),
+                kMeshletStreamDrawIndirectCommandCount * sizeof(MeshletStreamGPUDrawIndirect),
+                uint64_t(requestWordCount) * sizeof(uint32_t),
+                sizeof(MeshletStreamGPUTraversalHeader),
+                uint64_t(tailWordCount) * sizeof(uint32_t),
+                uint64_t(queueWordCount) * sizeof(uint32_t),
+                64u
+            };
+            outSummary.stateBytes = static_cast<uint32_t>(sizes[BState]);
+            outSummary.demandBytes = static_cast<uint32_t>(sizes[BDemand]);
+            outSummary.topologyBytes = static_cast<uint32_t>(sizes[BTopology]);
+
+            std::unique_ptr<BindlessHeap> heap;
+            STREAM_LOD_REQUIRE(device->createBindlessHeap({.maxBuffers = BCount}).transform([&](auto v) { heap = std::move(v); }));
+            std::array<std::unique_ptr<Buffer>, BCount> bufs;
+            std::array<BindlessHandle, BCount> handles;
+            for (uint32_t i = 0; i < BCount; ++i) {
+                const bool hostUpload = (i == BParams);
+                STREAM_LOD_REQUIRE(device->createBuffer({
+                    .size = sizes[i],
+                    .structureStride = strides[i],
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination,
+                    .memoryLocation = hostUpload ? MemoryLocation::HostUpload : MemoryLocation::Device,
+                }).transform([&](auto v) { bufs[i] = std::move(v); }));
+                STREAM_LOD_REQUIRE(heap->allocate(BindlessHandleKind::Buffer).transform([&](auto v) { handles[i] = std::move(v); }));
+                STREAM_LOD_REQUIRE(bufs[i]->slice().and_then([&](const auto& slice) {
+                    return heap->writeStorageBuffer(handles[i], slice);
+                }));
+            }
+
+            // Upload immutable geometry/scene tables once via staging buffer.
+            const uint64_t maxStaticBytes = std::max({sizes[BInstances], sizes[BPrimitives], sizes[BGroups],
+                sizes[BTopology], sizes[BPageTable], sizes[BRequests]});
+            std::unique_ptr<Buffer> staging;
+            STREAM_LOD_REQUIRE(device->createBuffer({
+                .size = maxStaticBytes,
+                .usage = BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::HostUpload,
+            }).transform([&](auto v) { staging = std::move(v); }));
+
+            const auto copyToDevice = [&](BufIdx target, const void* src, uint64_t byteSize) -> RHITestResult {
+                void* mapped = staging->map();
+                if (!mapped) { return RHITestResult::fail("staging map failed"); }
+                std::memcpy(mapped, src, byteSize);
+                staging->flush({0, byteSize});
+                staging->unmap();
+                STREAM_LOD_REQUIRE(fence->reset());
+                STREAM_LOD_REQUIRE(pool->reset());
+                STREAM_LOD_REQUIRE(commands->begin());
+                commands->hostWriteBarrier();
+                auto srcSlice = staging->slice({0, byteSize});
+                auto dstSlice = bufs[target]->slice({0, byteSize});
+                if (!srcSlice || !dstSlice) { return RHITestResult::fail("staging slice failed"); }
+                STREAM_LOD_REQUIRE(commands->copyBuffer(*srcSlice, *dstSlice));
+                const MemoryBarrierDesc barrier{
+                    .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                    .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                };
+                STREAM_LOD_REQUIRE(commands->synchronize({.memory = {&barrier, 1}}));
+                STREAM_LOD_REQUIRE(commands->end());
+                CommandBuffer* list[] = {commands.get()};
+                STREAM_LOD_REQUIRE(queue->submit({.commandBuffers = {list, 1}, .signalFence = fence.get()}));
+                STREAM_LOD_REQUIRE(fence->wait());
+                return RHITestResult::pass("");
+            };
+
+            if (auto r = copyToDevice(BInstances, scene.instances.data(), sizes[BInstances]); !r.passed) { return r; }
+            if (auto r = copyToDevice(BPrimitives, scene.primitives.data(), sizes[BPrimitives]); !r.passed) { return r; }
+            if (auto r = copyToDevice(BGroups, scene.groups.data(), sizes[BGroups]); !r.passed) { return r; }
+            if (auto r = copyToDevice(BTopology, scene.topology.data(), sizes[BTopology]); !r.passed) { return r; }
+            if (auto r = copyToDevice(BPageTable, scene.pageTable.data(), sizes[BPageTable]); !r.passed) { return r; }
+            std::vector<uint32_t> initRequests(requestWordCount, 0u);
+            initRequests[0] = 512u;
+            initRequests[1] = 512u;
+            if (auto r = copyToDevice(BRequests, initRequests.data(), sizes[BRequests]); !r.passed) { return r; }
+
+            const uint64_t readbackBytes = sizes[BActiveHeader] + sizes[BDrawIndirect] +
+                sizes[BState] + sizes[BActiveGroups] + sizes[BFrontierTail] + sizes[BFrontierQueue];
+            std::unique_ptr<Buffer> readback;
+            STREAM_LOD_REQUIRE(device->createBuffer({
+                .size = readbackBytes,
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback,
+            }).transform([&](auto v) { readback = std::move(v); }));
+
+            std::unique_ptr<TimestampQueryPool> timestamps;
+            if (runAbbaTiming && caps.timestampQueries) {
+                STREAM_LOD_REQUIRE(device->createTimestampQueryPool(*queue, {.queryCount = 16})
+                    .transform([&](auto v) { timestamps = std::move(v); }));
+            }
+
+            MeshletStreamUserPush push{};
+            push.pageBuffer = handles[BDummy].shaderIndex;
+            push.activeGroupBuffer = handles[BActiveGroups].shaderIndex;
+            push.pageTableBuffer = handles[BPageTable].shaderIndex;
+            push.paramsBuffer = handles[BParams].shaderIndex;
+            push.requestBuffer = handles[BRequests].shaderIndex;
+            push.residentPageBuffer = handles[BDummy].shaderIndex;
+            push.updateBuffer = handles[BDummy].shaderIndex;
+            push.activeHeaderBuffer = handles[BActiveHeader].shaderIndex;
+            push.instanceBuffer = handles[BInstances].shaderIndex;
+            push.primitiveBuffer = handles[BPrimitives].shaderIndex;
+            push.lodLevelBuffer = handles[BDummy].shaderIndex;
+            push.groupBuffer = handles[BGroups].shaderIndex;
+            push.nodeBuffer = handles[BDummy].shaderIndex;
+            push.drawIndirectBuffer = handles[BDrawIndirect].shaderIndex;
+            push.traversalHeaderBuffer = handles[BTraversalHeader].shaderIndex;
+            push.traversalWorkBuffer = handles[BWork].shaderIndex;
+            push.rasterBindingsBuffer = UINT32_MAX;
+
+            struct ArmOutput {
+                MeshletStreamGPUActiveHeader header{};
+                std::array<MeshletStreamGPUDrawIndirect, kMeshletStreamDrawIndirectCommandCount> indirect{};
+                std::vector<uint32_t> state;
+                std::vector<MeshletStreamGPUActiveGroup> activeGroups;
+                std::vector<uint32_t> tail;
+                std::vector<uint32_t> fqueue;
+            };
+            struct PhaseTimes {
+                double resetMs = 0.0;
+                double demandResetMs = 0.0;
+                double clearSeedMs = 0.0;
+                double demandMs = 0.0;
+                double frontierPass1Ms = 0.0;
+                double frontierTilesMs = 0.0;
+                double frontierCompactMs = 0.0;
+                double frontierTotalMs = 0.0;
+                double maskMs = 0.0;
+                double prefixMs = 0.0;
+                double emitMs = 0.0;
+                double totalTraversalMs = 0.0;
+            };
+
+            const auto executeArm = [&](bool persistentMode, bool tailDiagnostics, bool initState,
+                uint32_t frameIdx, float pixelError, bool doReadback, ArmOutput* outArm,
+                PhaseTimes* outTimes) -> RHITestResult {
+                MeshletStreamGPUParams params{};
+                params.culling.eye[2] = 4.0f;
+                params.culling.eye[3] = 1.0f;
+                params.culling.center[3] = 1.0f;
+                params.culling.upProjection[1] = 1.0f;
+                params.culling.viewport[0] = 1.0f;
+                params.culling.viewport[1] = 1080.0f;
+                params.culling.viewport[2] = 1080.0f;
+                params.culling.viewport[3] = 1.04719755f;
+                params.culling.clipOrtho[0] = 0.1f;
+                params.culling.clipOrtho[1] = 1000.0f;
+                params.culling.clipOrtho[2] = 10.0f;
+                params.culling.clipOrtho[3] = 1.0f;
+                params.previous = params.culling;
+                params.render = params.culling;
+                params.flags = kMeshletStreamParamEnableGpuLodSelection |
+                    kMeshletStreamParamSplitFrontier |
+                    (tailDiagnostics ? kMeshletStreamParamEnableFrontierTailDiagnostics : 0u) |
+                    (persistentMode ? kMeshletStreamParamPersistentFrontierQueue : 0u);
+                params.frameIndex = frameIdx;
+                params.drawTaskCount = activeGroupCap * 32u * kMeshletStreamTriangleChunkCount;
+                params.activeGroupCount = activeGroupCap;
+                params.maxActiveGroupClusters = 32u;
+                params.sceneInstanceCount = instanceCount;
+                params.scenePrimitiveCount = static_cast<uint32_t>(scene.primitives.size());
+                params.scenePageCount = static_cast<uint32_t>(scene.pageTable.size());
+                params.sceneGroupCount = static_cast<uint32_t>(scene.groups.size());
+                params.maxPrimitiveGroupCount = scene.maxPrimitiveGroupCount;
+                params.traversalWorkerCount = 4096u;
+                params.traversalWorkCapacity = workCap;
+                params.lodPixelError = pixelError;
+                params.previousLodPixelError = pixelError;
+                params.lodTopologyBuffer = handles[BTopology].shaderIndex;
+                params.lodStateBuffer = handles[BState].shaderIndex;
+                params.lodInstanceOffsetsOffset = scene.lodInstanceOffsetsOffset;
+                params.demandBuffer = handles[BDemand].shaderIndex;
+                params.demandTaskOffset = scene.demandTaskOffset;
+                params.demandInstanceOffsetsOffset = scene.demandInstanceOffsetsOffset;
+                params.demandStatsBuffer = handles[BDemand].shaderIndex;
+                params.frontierTailBuffer = tailDiagnostics ? handles[BFrontierTail].shaderIndex : UINT32_MAX;
+                params.frontierQueueBuffer = persistentMode ? handles[BFrontierQueue].shaderIndex : UINT32_MAX;
+                params.frontierQueueCapacity = persistentMode ? frontierQueueCap : 0u;
+
+                void* mapped = bufs[BParams]->map();
+                if (!mapped) { return RHITestResult::fail("params map failed"); }
+                std::memcpy(mapped, &params, sizeof(params));
+                bufs[BParams]->flush({0, sizeof(params)});
+                bufs[BParams]->unmap();
+
+                if (outTimes && timestamps) { STREAM_LOD_REQUIRE(timestamps->reset(0, 16)); }
+                STREAM_LOD_REQUIRE(fence->reset());
+                STREAM_LOD_REQUIRE(pool->reset());
+                STREAM_LOD_REQUIRE(commands->begin());
+                commands->hostWriteBarrier();
+                const MemoryBarrierDesc computeBarrier{
+                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                    .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                };
+                STREAM_LOD_REQUIRE(commands->synchronize({.memory = {&computeBarrier, 1}}));
+                STREAM_LOD_REQUIRE(commands->bindBindlessHeap(*heap));
+
+                const auto runPhase = [&](ComputePipeline& pipe, uint32_t phase, uint32_t groupsX,
+                    uint32_t groupsY = 1u) -> RHITestResult {
+                    STREAM_LOD_REQUIRE(commands->bindExecution(pipe.execution()));
+                    push.activeBuildPhase = phase;
+                    STREAM_LOD_REQUIRE(commands->pushBindlessData(&push, sizeof(push)));
+                    STREAM_LOD_REQUIRE(commands->dispatch(groupsX, groupsY, 1u));
+                    STREAM_LOD_REQUIRE(commands->synchronize({.memory = {&computeBarrier, 1}}));
+                    return RHITestResult::pass("");
+                };
+                const auto stamp = [&](uint32_t slot) -> RHITestResult {
+                    if (outTimes && timestamps) {
+                        STREAM_LOD_REQUIRE(commands->writeTimestamp(*timestamps, slot, PipelineStageBits::AllCommands));
+                    }
+                    return RHITestResult::pass("");
+                };
+
+                if (initState) {
+                    const uint32_t initGroups = (scene.totalStateWords + 63u) / 64u;
+                    if (auto r = runPhase(*activePipe, kMeshletStreamActiveBuildInitializeLODStatePhase,
+                            std::min(initGroups, 65535u), (initGroups + 65534u) / 65535u); !r.passed) { return r; }
+                }
+
+                const uint32_t resetThreads = std::max({
+                    1u,
+                    tailDiagnostics ? tailWordCount : 1u,
+                    persistentMode ? kMeshletStreamFrontierQueueHeaderWords : 1u,
+                });
+                const uint32_t resetGroups = (resetThreads + 63u) / 64u;
+                const uint32_t demandResetGroups = (demandWordCount + 63u) / 64u;
+                const uint32_t demandWorkerGroups = 4096u / 64u;
+                const uint32_t persistentWorkers = std::min(kMeshletStreamPersistentFrontierWorkers, std::max(instanceCount, 1u));
+                const bool splitHeavy = persistentMode && scene.maxPrimitiveGroupCount > kMeshletStreamFrontierHeavyGroupThreshold;
+                ComputePipeline& frontierPipe = (useWave32 && coop32Pipe) ? *coop32Pipe : *coop64Pipe;
+
+                if (auto r = stamp(0); !r.passed) { return r; }
+                if (auto r = runPhase(*activePipe, kMeshletStreamActiveBuildResetPhase, resetGroups); !r.passed) { return r; }
+                if (auto r = stamp(1); !r.passed) { return r; }
+                if (auto r = runPhase(*demandPipe, kMeshletStreamActiveBuildDemandResetPhase, demandResetGroups); !r.passed) { return r; }
+                if (auto r = stamp(2); !r.passed) { return r; }
+                if (auto r = runPhase(*coop64Pipe, kMeshletStreamActiveBuildClearPhase, instanceCount); !r.passed) { return r; }
+                if (auto r = stamp(3); !r.passed) { return r; }
+                if (auto r = runPhase(*demandPipe, kMeshletStreamActiveBuildDemandPhase, demandWorkerGroups); !r.passed) { return r; }
+                if (auto r = stamp(4); !r.passed) { return r; }
+                if (persistentMode) {
+                    if (auto r = runPhase(frontierPipe, kMeshletStreamActiveBuildPersistentFrontierPhase, persistentWorkers); !r.passed) { return r; }
+                    if (auto r = stamp(5); !r.passed) { return r; }
+                    if (splitHeavy) {
+                        const uint32_t tileWorkers = std::min(kMeshletStreamPersistentFrontierWorkers, workCap);
+                        if (auto r = runPhase(frontierPipe, kMeshletStreamActiveBuildPersistentFrontierTilesPhase, tileWorkers); !r.passed) { return r; }
+                    }
+                    if (auto r = stamp(6); !r.passed) { return r; }
+                    if (splitHeavy) {
+                        if (auto r = runPhase(frontierPipe, kMeshletStreamActiveBuildPersistentFrontierCompactPhase, persistentWorkers); !r.passed) { return r; }
+                    }
+                    if (auto r = stamp(7); !r.passed) { return r; }
+                    if (auto r = runPhase(*coop64Pipe, kMeshletStreamActiveBuildMaskPhase, persistentWorkers); !r.passed) { return r; }
+                    if (auto r = stamp(8); !r.passed) { return r; }
+                    if (auto r = runPhase(*activePipe, kMeshletStreamActiveBuildPrefixPhase, 1u); !r.passed) { return r; }
+                    if (auto r = stamp(9); !r.passed) { return r; }
+                    if (auto r = runPhase(frontierPipe, kMeshletStreamActiveBuildEmitPhase, persistentWorkers); !r.passed) { return r; }
+                    if (auto r = stamp(10); !r.passed) { return r; }
+                } else {
+                    if (auto r = runPhase(frontierPipe, kMeshletStreamActiveBuildFrontierPhase, instanceCount); !r.passed) { return r; }
+                    if (auto r = stamp(5); !r.passed) { return r; }
+                    if (auto r = stamp(6); !r.passed) { return r; }
+                    if (auto r = stamp(7); !r.passed) { return r; }
+                    if (auto r = runPhase(*coop64Pipe, kMeshletStreamActiveBuildMaskPhase, instanceCount); !r.passed) { return r; }
+                    if (auto r = stamp(8); !r.passed) { return r; }
+                    if (auto r = runPhase(*activePipe, kMeshletStreamActiveBuildPrefixPhase, 1u); !r.passed) { return r; }
+                    if (auto r = stamp(9); !r.passed) { return r; }
+                    if (auto r = runPhase(frontierPipe, kMeshletStreamActiveBuildEmitPhase, instanceCount); !r.passed) { return r; }
+                    if (auto r = stamp(10); !r.passed) { return r; }
+                }
+
+                if (doReadback && outArm) {
+                    const MemoryBarrierDesc toTransfer{
+                        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                    };
+                    STREAM_LOD_REQUIRE(commands->synchronize({.memory = {&toTransfer, 1}}));
+                    uint64_t dstOff = 0;
+                    for (BufIdx src : {BActiveHeader, BDrawIndirect, BState, BActiveGroups, BFrontierTail, BFrontierQueue}) {
+                        auto sSlice = bufs[src]->slice({0, sizes[src]});
+                        auto dSlice = readback->slice({dstOff, sizes[src]});
+                        if (!sSlice || !dSlice) { return RHITestResult::fail("readback slice failed"); }
+                        STREAM_LOD_REQUIRE(commands->copyBuffer(*sSlice, *dSlice));
+                        dstOff += sizes[src];
+                    }
+                }
+                STREAM_LOD_REQUIRE(commands->end());
+                CommandBuffer* list[] = {commands.get()};
+                STREAM_LOD_REQUIRE(queue->submit({.commandBuffers = {list, 1}, .signalFence = fence.get()}));
+                STREAM_LOD_REQUIRE(fence->wait());
+
+                if (doReadback && outArm) {
+                    readback->invalidate();
+                    const auto* raw = static_cast<const uint8_t*>(readback->map());
+                    if (!raw) { return RHITestResult::fail("readback map failed"); }
+                    uint64_t off = 0;
+                    std::memcpy(&outArm->header, raw + off, sizes[BActiveHeader]); off += sizes[BActiveHeader];
+                    std::memcpy(outArm->indirect.data(), raw + off, sizes[BDrawIndirect]); off += sizes[BDrawIndirect];
+                    outArm->state.resize(scene.totalStateWords);
+                    std::memcpy(outArm->state.data(), raw + off, sizes[BState]); off += sizes[BState];
+                    outArm->activeGroups.resize(activeGroupCap);
+                    std::memcpy(outArm->activeGroups.data(), raw + off, sizes[BActiveGroups]); off += sizes[BActiveGroups];
+                    outArm->tail.resize(tailWordCount);
+                    std::memcpy(outArm->tail.data(), raw + off, sizes[BFrontierTail]); off += sizes[BFrontierTail];
+                    outArm->fqueue.resize(queueWordCount);
+                    std::memcpy(outArm->fqueue.data(), raw + off, sizes[BFrontierQueue]);
+                    readback->unmap();
+                }
+                if (outTimes && timestamps) {
+                    std::array<TimestampQueryResult, 11> q{};
+                    STREAM_LOD_REQUIRE(timestamps->readResults(0, q));
+                    for (const auto& t : q) {
+                        if (!t.available) { return RHITestResult::fail(label + ": unavailable GPU timestamp"); }
+                    }
+                    outTimes->resetMs = timestamps->durationMilliseconds(q[0].value, q[1].value);
+                    outTimes->demandResetMs = timestamps->durationMilliseconds(q[1].value, q[2].value);
+                    outTimes->clearSeedMs = timestamps->durationMilliseconds(q[2].value, q[3].value);
+                    outTimes->demandMs = timestamps->durationMilliseconds(q[3].value, q[4].value);
+                    outTimes->frontierPass1Ms = timestamps->durationMilliseconds(q[4].value, q[5].value);
+                    outTimes->frontierTilesMs = timestamps->durationMilliseconds(q[5].value, q[6].value);
+                    outTimes->frontierCompactMs = timestamps->durationMilliseconds(q[6].value, q[7].value);
+                    outTimes->frontierTotalMs = timestamps->durationMilliseconds(q[4].value, q[7].value);
+                    outTimes->maskMs = timestamps->durationMilliseconds(q[7].value, q[8].value);
+                    outTimes->prefixMs = timestamps->durationMilliseconds(q[8].value, q[9].value);
+                    outTimes->emitMs = timestamps->durationMilliseconds(q[9].value, q[10].value);
+                    outTimes->totalTraversalMs = timestamps->durationMilliseconds(q[0].value, q[10].value);
+                }
+                return RHITestResult::pass("");
+            };
+
+            // 1. Exact correctness parity between Baseline (A) and Persistent Queue (B)
+            // across both frame 1 (fine) and frame 2 (coarse transition, clearing sparse state).
+            ArmOutput baseArm, baseCoarse, persArm, persCoarse;
+            if (auto r = executeArm(false, true, true, 1u, 0.05f, true, &baseArm, nullptr); !r.passed) { return r; }
+            if (auto r = executeArm(false, true, false, 2u, 500.0f, true, &baseCoarse, nullptr); !r.passed) { return r; }
+            if (auto r = executeArm(true, true, true, 1u, 0.05f, true, &persArm, nullptr); !r.passed) { return r; }
+            if (auto r = executeArm(true, true, false, 2u, 500.0f, true, &persCoarse, nullptr); !r.passed) { return r; }
+
+            if (std::memcmp(&baseArm.header, &persArm.header, sizeof(baseArm.header)) != 0) {
+                return RHITestResult::fail(label + ": activeHeader mismatch (base=" +
+                    std::to_string(baseArm.header.activeGroupCount) + ", pers=" +
+                    std::to_string(persArm.header.activeGroupCount) + ")");
+            }
+            if (std::memcmp(baseArm.indirect.data(), persArm.indirect.data(), sizeof(baseArm.indirect)) != 0) {
+                return RHITestResult::fail(label + ": drawIndirect mismatch");
+            }
+            if (baseArm.state != persArm.state) {
+                for (size_t w = 0; w < baseArm.state.size(); ++w) {
+                    if (baseArm.state[w] != persArm.state[w]) {
+                        return RHITestResult::fail(label + ": lodState mismatch at word " + std::to_string(w) +
+                            " (base=" + std::to_string(baseArm.state[w]) + ", pers=" + std::to_string(persArm.state[w]) + ")");
+                    }
+                }
+            }
+            const uint32_t emittedCount = baseArm.header.activeGroupCount;
+            if (emittedCount == 0 || emittedCount > activeGroupCap) {
+                return RHITestResult::fail(label + ": unexpected activeGroupCount=" + std::to_string(emittedCount));
+            }
+            if (std::memcmp(baseArm.activeGroups.data(), persArm.activeGroups.data(),
+                    uint64_t(emittedCount) * sizeof(MeshletStreamGPUActiveGroup)) != 0) {
+                return RHITestResult::fail(label + ": activeGroups ordered byte mismatch");
+            }
+            if (baseArm.tail != persArm.tail) {
+                for (size_t w = 0; w < baseArm.tail.size(); ++w) {
+                    if (baseArm.tail[w] != persArm.tail[w]) {
+                        return RHITestResult::fail(label + ": frontierTailBuffer mismatch at word " + std::to_string(w) +
+                            " (base=" + std::to_string(baseArm.tail[w]) + ", pers=" + std::to_string(persArm.tail[w]) + ")");
+                    }
+                }
+            }
+
+            // Check queue behavior assertions (overflow / split coverage).
+            const bool sawQueueOverflow = persArm.fqueue[10] != 0u;
+            const bool sawTileOverflow = persArm.fqueue[5] != 0u;
+            const uint32_t l0Enqueued = persArm.fqueue[11];
+            const uint32_t l0Processed = persArm.fqueue[12];
+            if (sawQueueOverflow != expectQueueOverflow) {
+                return RHITestResult::fail(label + ": unexpected queueOverflow=" + std::to_string(sawQueueOverflow));
+            }
+            if (sawTileOverflow != expectTileOverflow) {
+                return RHITestResult::fail(label + ": unexpected tileOverflow=" + std::to_string(sawTileOverflow));
+            }
+            if (expectL0Split && (l0Enqueued == 0u || l0Processed != l0Enqueued)) {
+                return RHITestResult::fail(label + ": L0 split tiles mismatch (enqueued=" +
+                    std::to_string(l0Enqueued) + ", processed=" + std::to_string(l0Processed) + ")");
+            }
+
+            // Verify all mathematical invariants of frontierTailBuffer against lodState and activeHeader.
+            const auto& tail = baseArm.tail;
+            uint64_t sumVisited = 0, sumEffective = 0, sumTiles = 0, sumTested = 0;
+            uint64_t sumActive = 0, sumBatches = 0, sumBarriers = 0, sumEmitted = 0;
+            uint32_t maxVisited = 0, maxEffective = 0, maxTiles = 0, maxTested = 0;
+            uint32_t maxActive = 0, maxBatches = 0, maxEmitted = 0;
+            uint32_t visibleCount = 0, readyCount = 0, nonEmptyTested = 0, nonEmptyActive = 0, emittedInstCount = 0;
+            for (uint32_t i = 0; i < instanceCount; ++i) {
+                const uint32_t b = kMeshletStreamFrontierTailHeaderWords + i * kMeshletStreamFrontierTailInstanceWords;
+                const uint32_t visited = tail[b + 0];
+                const uint32_t effective = tail[b + 1];
+                const uint32_t tilesCnt = tail[b + 2];
+                const uint32_t tested = tail[b + 3];
+                const uint32_t active = tail[b + 4];
+                const uint32_t batches = tail[b + 5];
+                const uint32_t barriers = tail[b + 6];
+                const uint32_t emitted = tail[b + 7];
+                const uint32_t sparseOff = scene.instanceStateOffsets[i] + scene.instanceGroupCounts[i] * 2u;
+                if (active != baseArm.state[sparseOff] || visited != baseArm.state[sparseOff + 1u] ||
+                    tested != baseArm.state[sparseOff + 2u]) {
+                    return RHITestResult::fail(label + ": per-instance tail stats diverge from lodState at inst " + std::to_string(i));
+                }
+                if (scene.instances[i].visible != 0u) { ++visibleCount; }
+                if (baseArm.state[i * 4u + 3u] != 0u) { ++readyCount; }
+                if (tested != 0u) { ++nonEmptyTested; }
+                if (active != 0u) { ++nonEmptyActive; }
+                if (emitted != 0u) { ++emittedInstCount; }
+                sumVisited += visited; sumEffective += effective; sumTiles += tilesCnt; sumTested += tested;
+                sumActive += active; sumBatches += batches; sumBarriers += barriers; sumEmitted += emitted;
+                maxVisited = std::max(maxVisited, visited);
+                maxEffective = std::max(maxEffective, effective);
+                maxTiles = std::max(maxTiles, tilesCnt);
+                maxTested = std::max(maxTested, tested);
+                maxActive = std::max(maxActive, active);
+                maxBatches = std::max(maxBatches, batches);
+                maxEmitted = std::max(maxEmitted, emitted);
+            }
+            if (tail[0] != visibleCount || tail[1] != readyCount || tail[2] != nonEmptyTested || tail[3] != nonEmptyActive ||
+                tail[4] != sumVisited || tail[5] != sumEffective || tail[6] != sumTiles || tail[7] != sumTested ||
+                tail[8] != sumActive || tail[9] != sumBatches || tail[10] != sumBarriers ||
+                tail[11] != maxVisited || tail[12] != maxEffective || tail[13] != maxTiles ||
+                tail[14] != maxTested || tail[15] != maxActive || tail[16] != maxBatches ||
+                tail[17] != sumEmitted || tail[17] != emittedCount || tail[18] != emittedInstCount || tail[19] != maxEmitted) {
+                return RHITestResult::fail(label + ": frontierTailBuffer header aggregate invariant failed");
+            }
+            const auto checkHistSum = [&](uint32_t offset, uint32_t bins) {
+                uint32_t total = 0;
+                for (uint32_t k = 0; k < bins; ++k) { total += tail[offset + k]; }
+                return total == visibleCount;
+            };
+            if (!checkHistSum(20u, 12u) || !checkHistSum(32u, 12u) || !checkHistSum(44u, 12u) || !checkHistSum(56u, 8u)) {
+                return RHITestResult::fail(label + ": frontierTailBuffer histogram bin sum != visibleInstances");
+            }
+
+            // Verify frame-2 coarse transition parity (ensuring zero stale sparse state across frames).
+            if (baseCoarse.state != persCoarse.state ||
+                std::memcmp(&baseCoarse.header, &persCoarse.header, sizeof(baseCoarse.header)) != 0 ||
+                std::memcmp(baseCoarse.activeGroups.data(), persCoarse.activeGroups.data(),
+                    uint64_t(baseCoarse.header.activeGroupCount) * sizeof(MeshletStreamGPUActiveGroup)) != 0 ||
+                baseCoarse.tail != persCoarse.tail) {
+                return RHITestResult::fail(label + ": frame-2 coarse transition parity mismatch");
+            }
+            if (baseCoarse.tail[8] >= baseArm.tail[8]) {
+                return RHITestResult::fail(label + ": frame-2 coarse pixelError did not coarsen active groups");
+            }
+
+            outSummary.tailWords = baseArm.tail;
+            outSummary.queueHeader.assign(persArm.fqueue.begin(), persArm.fqueue.begin() + kMeshletStreamFrontierQueueHeaderWords);
+            outSummary.activeGroupCount = emittedCount;
+
+            if (runAbbaTiming && timestamps) {
+                // Re-initialize state and run 1 warmup round + 3 interleaved ABBA rounds (A, B, B, A).
+                constexpr std::array<bool, 4> kOrder{false, true, true, false};
+                std::array<std::vector<PhaseTimes>, 2> measured;
+                uint32_t frameNo = 10u;
+                for (uint32_t round = 0; round < 4u; ++round) {
+                    for (uint32_t slot = 0; slot < 4u; ++slot) {
+                        const bool pers = kOrder[slot];
+                        PhaseTimes pt{};
+                        if (auto r = executeArm(pers, false, true, frameNo++, 0.05f, false, nullptr, &pt); !r.passed) {
+                            return r;
+                        }
+                        if (round > 0u) { measured[pers ? 1u : 0u].push_back(pt); }
+                    }
+                }
+                const auto medianOf = [](std::vector<double> v) {
+                    std::sort(v.begin(), v.end());
+                    return v.empty() ? 0.0 : (v.size() % 2 == 1 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]));
+                };
+                const auto summarizeSide = [&](const std::vector<PhaseTimes>& samples) {
+                    auto extract = [&](auto field) {
+                        std::vector<double> vals;
+                        vals.reserve(samples.size());
+                        for (const auto& s : samples) { vals.push_back(s.*field); }
+                        return medianOf(std::move(vals));
+                    };
+                    return bench::Json{
+                        {"samples", samples.size()},
+                        {"reset_ms", extract(&PhaseTimes::resetMs)},
+                        {"demand_reset_ms", extract(&PhaseTimes::demandResetMs)},
+                        {"clear_seed_ms", extract(&PhaseTimes::clearSeedMs)},
+                        {"demand_ms", extract(&PhaseTimes::demandMs)},
+                        {"frontier_pass1_ms", extract(&PhaseTimes::frontierPass1Ms)},
+                        {"frontier_tiles_ms", extract(&PhaseTimes::frontierTilesMs)},
+                        {"frontier_compact_ms", extract(&PhaseTimes::frontierCompactMs)},
+                        {"frontier_total_ms", extract(&PhaseTimes::frontierTotalMs)},
+                        {"mask_ms", extract(&PhaseTimes::maskMs)},
+                        {"prefix_ms", extract(&PhaseTimes::prefixMs)},
+                        {"emit_ms", extract(&PhaseTimes::emitMs)},
+                        {"total_traversal_ms", extract(&PhaseTimes::totalTraversalMs)},
+                    };
+                };
+                const bench::Json baseMed = summarizeSide(measured[0]);
+                const bench::Json persMed = summarizeSide(measured[1]);
+                const auto pct = [](double a, double b) { return a > 0.0 ? 100.0 * (b - a) / a : 0.0; };
+                outSummary.abbaJson = {
+                    {"rounds", 3},
+                    {"wave32", useWave32},
+                    {"baseline_median", baseMed},
+                    {"persistent_median", persMed},
+                    {"delta_pct", {
+                        {"clear_seed_pct", pct(baseMed["clear_seed_ms"].get<double>(), persMed["clear_seed_ms"].get<double>())},
+                        {"demand_pct", pct(baseMed["demand_ms"].get<double>(), persMed["demand_ms"].get<double>())},
+                        {"frontier_total_pct", pct(baseMed["frontier_total_ms"].get<double>(), persMed["frontier_total_ms"].get<double>())},
+                        {"mask_pct", pct(baseMed["mask_ms"].get<double>(), persMed["mask_ms"].get<double>())},
+                        {"emit_pct", pct(baseMed["emit_ms"].get<double>(), persMed["emit_ms"].get<double>())},
+                        {"total_traversal_pct", pct(baseMed["total_traversal_ms"].get<double>(), persMed["total_traversal_ms"].get<double>())},
+                    }},
+                };
+                std::cout << std::fixed << std::setprecision(4)
+                    << "[StreamFrontierTailAB] case=" << label
+                    << " wave32=" << (useWave32 ? 1 : 0)
+                    << " seedA=" << baseMed["clear_seed_ms"].get<double>()
+                    << " seedB=" << persMed["clear_seed_ms"].get<double>()
+                    << " demandA=" << baseMed["demand_ms"].get<double>()
+                    << " demandB=" << persMed["demand_ms"].get<double>()
+                    << " frontierA=" << baseMed["frontier_total_ms"].get<double>()
+                    << " frontierB=" << persMed["frontier_total_ms"].get<double>()
+                    << " (p1=" << persMed["frontier_pass1_ms"].get<double>()
+                    << ",tiles=" << persMed["frontier_tiles_ms"].get<double>()
+                    << ",cmp=" << persMed["frontier_compact_ms"].get<double>() << ")"
+                    << " maskA=" << baseMed["mask_ms"].get<double>()
+                    << " maskB=" << persMed["mask_ms"].get<double>()
+                    << " emitA=" << baseMed["emit_ms"].get<double>()
+                    << " emitB=" << persMed["emit_ms"].get<double>()
+                    << " totalA=" << baseMed["total_traversal_ms"].get<double>()
+                    << " totalB=" << persMed["total_traversal_ms"].get<double>()
+                    << " totalDelta=" << std::setprecision(2) << outSummary.abbaJson["delta_pct"]["total_traversal_pct"].get<double>() << "%"
+                    << " l0Tiles=" << persArm.fqueue[11]
+                    << " activeGroups=" << emittedCount
+                    << std::endl;
+            }
+            return RHITestResult::pass("");
+        };
+
+        // Part 1: Heterogeneous 96-instance oracle covering 12/64/512/4097 groups, mixed terminals,
+        // missing terminal/parent residency, hidden instances, partial tile overflow, and instance queue overflow.
+        std::vector<StreamLODFixture> oraclePrims;
+        oraclePrims.push_back(frontierLDSFixture(12u));
+        oraclePrims.push_back(frontierLDSFixture(64u));
+        oraclePrims.push_back(frontierLDSFixture(512u));
+        auto giant4097 = frontierLDSFixture(4097u);
+        // Make group 0 (L0) a mixed-depth terminal by removing parent edges pointing to group 0.
+        giant4097.groups[0].flags |= kMeshletLODTerminalGroup;
+        for (uint32_t& ref : giant4097.refined) {
+            if (ref == 0u) { ref = UINT32_MAX; }
+        }
+        oraclePrims.push_back(std::move(giant4097));
+
+        std::vector<uint32_t> oracleInstPrims;
+        std::vector<uint8_t> oracleInstVis;
+        for (uint32_t i = 0; i < 96u; ++i) {
+            const uint32_t prim = (i == 5u || i == 47u) ? 3u : (i % 16u == 0u) ? 2u : (i % 4u == 0u) ? 1u : 0u;
+            oracleInstPrims.push_back(prim);
+            oracleInstVis.push_back((i % 5u == 0u) ? 0u : 1u);
+        }
+        // Prim 1 drops a terminal (unready coverage), Prim 2 drops mid-level parents (dependency blocking).
+        std::vector<uint8_t> dropTerminal{0u, 1u, 0u, 0u};
+        std::vector<uint8_t> dropMidParent{0u, 0u, 1u, 0u};
+        MultiInstanceFrontierScene oracleScene;
+        std::string buildReason;
+        if (!buildMultiInstanceFrontierScene(oraclePrims, oracleInstPrims, oracleInstVis,
+                dropTerminal, dropMidParent, oracleScene, buildReason)) {
+            return RHITestResult::fail("Oracle scene build failed: " + buildReason);
+        }
+
+        RunSummary oracleSum;
+        for (bool wave32 : {false, true}) {
+            if (wave32 && !supportsWave32) { continue; }
+            const std::string tag = wave32 ? "Oracle96-WG32" : "Oracle96-WG64";
+            if (auto r = runSceneCase(tag + "-Normal", oracleScene, wave32, 96u, 16384u, false, false, true, false, oracleSum); !r.passed) { return r; }
+            if (auto r = runSceneCase(tag + "-TileOverflow", oracleScene, wave32, 96u, 3u, false, true, true, false, oracleSum); !r.passed) { return r; }
+            if (auto r = runSceneCase(tag + "-QueueOverflow", oracleScene, wave32, 4u, 16384u, true, false, false, false, oracleSum); !r.passed) { return r; }
+        }
+
+        // Part 2: Synthetic Zorah-skewed 2048-instance stress & Uniform 2048-instance control A/B.
+        const auto buildTailJson = [](const MultiInstanceFrontierScene& sc, const RunSummary& sum) {
+            const auto& tail = sum.tailWords;
+            const uint32_t n = static_cast<uint32_t>(sc.instances.size());
+            std::vector<uint32_t> testedVec, tilesVec, effVec, activeVec, batchesVec;
+            testedVec.reserve(n); tilesVec.reserve(n); effVec.reserve(n); activeVec.reserve(n); batchesVec.reserve(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t b = kMeshletStreamFrontierTailHeaderWords + i * kMeshletStreamFrontierTailInstanceWords;
+                effVec.push_back(tail[b + 1]);
+                tilesVec.push_back(tail[b + 2]);
+                testedVec.push_back(tail[b + 3]);
+                activeVec.push_back(tail[b + 4]);
+                batchesVec.push_back(tail[b + 5]);
+            }
+            const auto distSummary = [](std::vector<uint32_t> v) {
+                std::sort(v.begin(), v.end());
+                const size_t cnt = v.size();
+                const uint64_t total = std::accumulate(v.begin(), v.end(), uint64_t{0});
+                auto pct = [&](double q) {
+                    return cnt == 0 ? 0u : v[std::min(cnt - 1, static_cast<size_t>(q * double(cnt - 1)))];
+                };
+                const size_t top1Cnt = std::max<size_t>(1, cnt / 100);
+                const size_t top5Cnt = std::max<size_t>(1, cnt / 20);
+                uint64_t top1Sum = 0, top5Sum = 0;
+                for (size_t i = cnt - top1Cnt; i < cnt; ++i) { top1Sum += v[i]; }
+                for (size_t i = cnt - top5Cnt; i < cnt; ++i) { top5Sum += v[i]; }
+                std::vector<uint32_t> nonZero;
+                for (uint32_t x : v) { if (x != 0u) { nonZero.push_back(x); } }
+                const uint32_t nzP50 = nonZero.empty() ? 0u : nonZero[nonZero.size() / 2];
+                const uint32_t maxVal = cnt == 0 ? 0u : v.back();
+                return bench::Json{
+                    {"total", total},
+                    {"p50", pct(0.50)},
+                    {"nonzero_p50", nzP50},
+                    {"p90", pct(0.90)},
+                    {"p95", pct(0.95)},
+                    {"p99", pct(0.99)},
+                    {"max", maxVal},
+                    {"max_to_nonzero_p50", nzP50 > 0 ? double(maxVal) / double(nzP50) : 0.0},
+                    {"top1_pct_share", total > 0 ? double(top1Sum) / double(total) : 0.0},
+                    {"top5_pct_share", total > 0 ? double(top5Sum) / double(total) : 0.0},
+                };
+            };
+            const uint64_t actualActiveBytes = uint64_t(tail[3]) * 32ull + uint64_t(tail[8]) * 12ull;
+            const auto sliceVec = [&](uint32_t off, uint32_t len) {
+                return std::vector<uint32_t>(tail.begin() + off, tail.begin() + off + len);
+            };
+            return bench::Json{
+                {"instances", n},
+                {"visible_instances", tail[0]},
+                {"ready_instances", tail[1]},
+                {"nonempty_tested_instances", tail[2]},
+                {"nonempty_active_instances", tail[3]},
+                {"total_instance_groups", sc.totalInstanceGroups},
+                {"emitted_groups", tail[17]},
+                {"memory", {
+                    {"allocated_lod_state_bytes", sum.stateBytes},
+                    {"actual_active_state_bytes", actualActiveBytes},
+                    {"active_state_utilization", sum.stateBytes > 0 ? double(actualActiveBytes) / double(sum.stateBytes) : 0.0},
+                    {"demand_buffer_bytes", sum.demandBytes},
+                    {"lod_topology_bytes", sum.topologyBytes},
+                }},
+                {"distributions", {
+                    {"tested_groups", distSummary(std::move(testedVec))},
+                    {"tested_tiles", distSummary(std::move(tilesVec))},
+                    {"effective_nodes", distSummary(std::move(effVec))},
+                    {"active_groups", distSummary(std::move(activeVec))},
+                    {"wave_batches", distSummary(std::move(batchesVec))},
+                }},
+                {"histograms", {
+                    {"tested_groups_bins_12", sliceVec(20u, 12u)},
+                    {"tested_tiles_bins_12", sliceVec(32u, 12u)},
+                    {"effective_nodes_bins_12", sliceVec(44u, 12u)},
+                    {"wave_batches_bins_8", sliceVec(56u, 8u)},
+                }},
+                {"persistent_queue", {
+                    {"heavy_instances", sum.queueHeader[0]},
+                    {"light_instances", sum.queueHeader[1]},
+                    {"l0_tiles_enqueued", sum.queueHeader[11]},
+                    {"l0_tiles_processed", sum.queueHeader[12]},
+                    {"l0_tiles_overflow_inline", sum.queueHeader[13]},
+                    {"persistent_wgs_used", sum.queueHeader[14]},
+                    {"queue_overflow", sum.queueHeader[10]},
+                }},
+                {"abba_gpu_timing", sum.abbaJson},
+            };
+        };
+
+        bench::Json syntheticReport = {
+            {"subgroup_size", caps.subgroupSize},
+            {"wave32", supportsWave32},
+            {"timestamp_queries", caps.timestampQueries},
+            {"cases", bench::Json::object()},
+        };
+
+        // Case A: ZorahSkew-2048 (2036 small 12-group instances ~50% culled + 12 giant 4096-group hero instances).
+        {
+            std::vector<StreamLODFixture> prims;
+            prims.push_back(frontierLDSFixture(12u));
+            prims.push_back(frontierLDSFixture(4096u));
+            std::vector<uint32_t> instPrims(2048u, 0u);
+            std::vector<uint8_t> instVis(2048u, 1u);
+            for (uint32_t i = 0; i < 2048u; ++i) {
+                if (i >= 2036u) {
+                    instPrims[i] = 1u;
+                    instVis[i] = 1u;
+                } else {
+                    instVis[i] = (i & 1u) == 0u ? 1u : 0u;
+                }
+            }
+            MultiInstanceFrontierScene skewScene;
+            if (!buildMultiInstanceFrontierScene(prims, instPrims, instVis, {}, {}, skewScene, buildReason)) {
+                return RHITestResult::fail("ZorahSkew-2048 build failed: " + buildReason);
+            }
+            RunSummary skewSum;
+            if (auto r = runSceneCase("ZorahSkew-2048", skewScene, supportsWave32, 2048u, 65536u,
+                    false, false, true, true, skewSum); !r.passed) { return r; }
+            syntheticReport["cases"]["ZorahSkew-2048"] = buildTailJson(skewScene, skewSum);
+        }
+
+        // Case B: Uniform-2048 (2048 identical visible 24-group instances, zero tail skew).
+        {
+            std::vector<StreamLODFixture> prims;
+            prims.push_back(frontierLDSFixture(24u));
+            std::vector<uint32_t> instPrims(2048u, 0u);
+            std::vector<uint8_t> instVis(2048u, 1u);
+            MultiInstanceFrontierScene uniformScene;
+            if (!buildMultiInstanceFrontierScene(prims, instPrims, instVis, {}, {}, uniformScene, buildReason)) {
+                return RHITestResult::fail("Uniform-2048 build failed: " + buildReason);
+            }
+            RunSummary uniformSum;
+            if (auto r = runSceneCase("Uniform-2048", uniformScene, supportsWave32, 2048u, 65536u,
+                    false, false, false, true, uniformSum); !r.passed) { return r; }
+            syntheticReport["cases"]["Uniform-2048"] = buildTailJson(uniformScene, uniformSum);
+        }
+
+        std::filesystem::create_directories(context.outputDirectory);
+        std::ofstream outFile(context.outputDirectory / "StreamFrontierTailSyntheticAB.json");
+        outFile << syntheticReport.dump(2);
+        if (!outFile) { return RHITestResult::fail("Failed to write StreamFrontierTailSyntheticAB.json"); }
+        return RHITestResult::pass("Heterogeneous 96-instance WG64/WG32 persistent frontier oracle (normal, L0 tile overflow, instance queue overflow, frame transition) + ZorahSkew-2048 & Uniform-2048 bit-exact ABBA GPU timing passed");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamPersistentFrontierOracleTest);
 
 #undef STREAM_LOD_REQUIRE
 

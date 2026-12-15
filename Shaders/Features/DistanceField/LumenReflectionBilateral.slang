@@ -20,6 +20,7 @@ struct LumenReflectionBilateralParams
 static const uint kReflectionBilateralNumSamples = 4u;
 static const float kReflectionBilateralKernelRadius = 8.0f;
 static const float kReflectionBilateralDepthWeightScale = 10000.0f;
+static const float kReflectionBilateralMaxDisocclusionFrames = 2.0f;
 
 // UE 5.7.4 Common.ush, AtanFast (x >= 0), and LumenReflectionDenoiserCommon.ush.
 float reflectionAtanFast(float x)
@@ -53,7 +54,7 @@ float3 inverseTonemapReflectionDisocclusion(float3 lighting, float disocclusionF
     return lighting / (1.0f - disocclusionFactor * WorkingColor.luminance(lighting));
 }
 
-// UE 5.7.4 LumenReflectionDenoiserSpatial.usf, full-resolution opaque permutation.
+// UE6 LumenReflectionDenoiserSpatial.usf, full-resolution opaque permutation.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID)
@@ -75,29 +76,32 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID)
         float disocclusionFactor = 0.0f;
         float numFramesAccumulated = resolveUniform(params.currentAge).Load(int3(pixel, 0)) * 32.0f;
         uint maxFramesAccumulated = uint(getReflectionMaxFramesAccumulated(roughness));
-        if (maxFramesAccumulated > 1u) {
-            disocclusionFactor = numFramesAccumulated > 1.0f ? 0.0f : 1.0f;
+        if (maxFramesAccumulated > 1u && kReflectionBilateralMaxDisocclusionFrames > 0.0f) {
+            disocclusionFactor = 1.0f - saturate(numFramesAccumulated / kReflectionBilateralMaxDisocclusionFrames);
         }
 
         float3 specularLightingSum = tonemapReflectionDisocclusion(center.rgb, disocclusionFactor);
         float specularLightingWeightSum = 1.0f;
         float kernelRadiusInPixels = kReflectionBilateralKernelRadius * saturate(roughness * 8.0f);
-        bool filterSpecular = centerStdDev / max(centerLuminance, 0.1f) > 0.5f || disocclusionFactor > 0.0f;
+        uint numSamples = uint(lerp(float(kReflectionBilateralNumSamples),
+            2.0f * float(kReflectionBilateralNumSamples), disocclusionFactor) + 0.5f);
+        bool filterSpecular = centerStdDev / max(centerLuminance, 0.1f) > 0.5f || disocclusionFactor > 0.01f;
 
         if (kernelRadiusInPixels > 1.0f && filterSpecular) {
-            uint2 randomSeed = lumenRand3DPCG16(int3(pixel, params.frameIndex % 8u)).xy;
+            uint2 randomSeed = lumenRand3DPCG16(int3(pixel % 2u, params.frameIndex % 8u)).xy;
             let positions = resolveUniform(params.position);
             let normals = resolveUniform(params.normal);
             float4 position = positions.Load(int3(pixel, 0));
             float3 normal = normalize(normals.Load(int3(pixel, 0)).xyz);
             float3 translatedWorldPosition = position.xyz - params.camera.eye.xyz;
             float4 scenePlane = float4(normal, dot(translatedWorldPosition, normal));
-            float lobeHalfAngle = getReflectionLobeHalfAngle(roughness) * lerp(1.0f, 2.0f, disocclusionFactor);
+            float lobeHalfAngle = (getReflectionLobeHalfAngle(roughness) + 0.01f) * lerp(1.0f, 4.0f, disocclusionFactor);
+            lobeHalfAngle = clamp(lobeHalfAngle, 0.01f, 0.5f * kLumenProbePi);
 
-            for (uint neighborIndex = 0u; neighborIndex < kReflectionBilateralNumSamples; ++neighborIndex) {
-                float2 neighborOffsetInRect = lumenHammersley16(neighborIndex, kReflectionBilateralNumSamples, randomSeed);
+            for (uint neighborIndex = 0u; neighborIndex < numSamples; ++neighborIndex) {
+                float2 neighborOffsetInRect = lumenHammersley16(neighborIndex, numSamples, randomSeed);
                 float2 neighborOffset = uniformSampleDiskConcentric(neighborOffsetInRect) * kernelRadiusInPixels;
-                int2 neighborPixel = int2(float2(pixel) + neighborOffset);
+                int2 neighborPixel = int2(float2(pixel) + neighborOffset + 0.5f);
                 if (all(neighborPixel >= 0) && all(neighborPixel < int2(extent))) {
                     float3 neighborLighting = lightingAndMoment.Load(int3(neighborPixel, 0)).rgb;
                     if (isReflectionLightingValid(neighborLighting)) {
@@ -109,7 +113,7 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID)
 
                         float3 neighborNormal = normalize(normals.Load(int3(neighborPixel, 0)).xyz);
                         float angleBetweenNormals = reflectionNormalAngle(dot(scenePlane.xyz, neighborNormal));
-                        float normalWeight = 1.0f - saturate(angleBetweenNormals / (lobeHalfAngle + 0.01f));
+                        float normalWeight = 1.0f - saturate(angleBetweenNormals / lobeHalfAngle);
 
                         neighborLighting = reflectionRGBToDenoiserSpace(neighborLighting);
                         float luminanceDelta = abs(centerLuminance - WorkingColor.luminance(neighborLighting));

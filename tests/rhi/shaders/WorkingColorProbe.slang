@@ -29,5 +29,10 @@ void main()
 #ifdef METALLIC_TEST_NRD_ADAPTER
     output[9] = float4(materialTextureModulate(WorkingColor::fromLinearRec709(float3(0.8, 0.3, 0.7)), float3(0.5, 0.2, 0.8), 9), 1);
     output[8] = Metallic.Interop.NRDEncoding::packNrdRadianceHitDistance(WorkingColor::fromLinearRec709(float3(0.8, 0.3, 0.1)), 2.0, true);
+    float3 wideGamutAP1 = WorkingColor::fromACEScg(float3(0.0, 1.0, 0.0));
+    output[11] = Metallic.Interop.NRDEncoding::packNrdRadianceHitDistanceWorking(wideGamutAP1, 3.0, true);
+    output[12] = Metallic.Interop.NRDEncoding::packNrdRadianceHitDistanceRec709(wideGamutAP1, 3.0, true);
+    output[13] = float4(Metallic.Interop.NRDEncoding::decodeNrdRadiance(
+        Metallic.Interop.NRDEncoding::packNrdRadianceHitDistance(wideGamutAP1, 3.0, true).rgb), 1.0);
 #endif
 }

@@ -28,7 +28,24 @@ static const uint kReflectionTemporalTileSize = 8u;
 static const int kReflectionTemporalTileBorder = 2;
 static const uint kReflectionTemporalSharedSize = kReflectionTemporalTileSize + 2u * kReflectionTemporalTileBorder;
 static const float kReflectionHistoryDistanceThreshold = 0.03f;
-groupshared float3 sharedResolvedSpecularYCoCg[kReflectionTemporalSharedSize][kReflectionTemporalSharedSize];
+groupshared uint2 sharedResolvedSpecularYCoCg[kReflectionTemporalSharedSize][kReflectionTemporalSharedSize];
+
+// UE6 LumenReflectionDenoiserTemporal.usf, PackLighting / UnpackLighting.
+uint2 packReflectionLighting(float4 value)
+{
+    return uint2(
+        f32tof16(value.x) | (f32tof16(value.y) << 16u),
+        f32tof16(value.z) | (f32tof16(value.w) << 16u));
+}
+
+float4 unpackReflectionLighting(uint2 packed)
+{
+    return float4(
+        f16tof32(packed.x & 0xffffu),
+        f16tof32(packed.x >> 16u),
+        f16tof32(packed.y & 0xffffu),
+        f16tof32(packed.y >> 16u));
+}
 
 // UE 5.7.4 LumenReflectionDenoiserCommon.ush.
 float3 reflectionRGBToYCoCg(float3 rgb)
@@ -65,13 +82,12 @@ ReflectionNeighborhood getReflectionNeighborhood(uint2 localCoord, float3 center
             bool center = x == 0 && y == 0;
             bool corner = abs(x) == kernelSize && abs(y) == kernelSize;
             if (!center && !corner) {
-                float3 neighbor = sharedResolvedSpecularYCoCg[kReflectionTemporalTileBorder + int(localCoord.x) + x]
-                    [kReflectionTemporalTileBorder + int(localCoord.y) + y];
-                if (isReflectionLightingValid(neighbor)) {
-                    sampleSum += neighbor;
-                    sampleSqSum += neighbor * neighbor;
-                    weightSum += 1.0f;
-                }
+                float4 neighbor = unpackReflectionLighting(
+                    sharedResolvedSpecularYCoCg[kReflectionTemporalTileBorder + int(localCoord.x) + x]
+                        [kReflectionTemporalTileBorder + int(localCoord.y) + y]);
+                sampleSum += neighbor.xyz;
+                sampleSqSum += neighbor.xyz * neighbor.xyz;
+                weightSum += neighbor.w;
             }
         }
     }
@@ -167,7 +183,7 @@ float3 previousReflectionScreenPosition(ScreenTraceProjection previous, float3 w
     return previousClip.xyz / previousClip.w;
 }
 
-// UE 5.7.4 LumenReflectionDenoiserTemporal.usf, full-resolution opaque permutation.
+// UE6 LumenReflectionDenoiserTemporal.usf, opaque permutation.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local : SV_GroupThreadID,
@@ -180,30 +196,30 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
     for (uint y = local.y; y < kReflectionTemporalSharedSize; y += kReflectionTemporalTileSize) {
         for (uint x = local.x; x < kReflectionTemporalSharedSize; x += kReflectionTemporalTileSize) {
             int2 coord = int2(group.xy * kReflectionTemporalTileSize + uint2(x, y)) - kReflectionTemporalTileBorder;
-            float3 ycocg = kInvalidReflectionLighting;
+            float4 ycocgAndWeight = 0.0f;
             bool corner = (x == 0u || x + 1u == kReflectionTemporalSharedSize) &&
                 (y == 0u || y + 1u == kReflectionTemporalSharedSize);
             if (!corner && all(coord >= 0) && all(coord < int2(extent))) {
                 float3 sample = resolved.Load(int3(coord, 0)).rgb;
                 if (isReflectionLightingValid(sample)) {
-                    ycocg = reflectionRGBToYCoCg(reflectionRGBToDenoiserSpace(sample));
+                    ycocgAndWeight = float4(reflectionRGBToYCoCg(reflectionRGBToDenoiserSpace(sample)), 1.0f);
                 }
             }
-            sharedResolvedSpecularYCoCg[x][y] = ycocg;
+            sharedResolvedSpecularYCoCg[x][y] = packReflectionLighting(ycocgAndWeight);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (any(pixel >= extent)) { return; }
     float4 position = resolveUniform(params.position).Load(int3(pixel, 0));
-    float3 specularLighting = sharedResolvedSpecularYCoCg[local.x + kReflectionTemporalTileBorder]
-        [local.y + kReflectionTemporalTileBorder];
+    float4 centerResolved = resolved.Load(int3(pixel, 0));
+    float3 specularLighting = centerResolved.rgb;
     float secondMoment = 0.0f;
     float numFramesAccumulated = 0.0f;
     uint historyMethod = 0u;
 
     if (isReflectionLightingValid(specularLighting)) {
-        specularLighting = reflectionYCoCgToRGB(specularLighting);
+        specularLighting = reflectionRGBToDenoiserSpace(specularLighting);
         float luminance = WorkingColor.luminance(specularLighting);
         secondMoment = luminance * luminance;
 
@@ -230,47 +246,67 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
             float dominantDirectionFactor = s * (sqrt(s) + roughness);
             float3 normal = normalize(resolveUniform(params.normal).Load(int3(pixel, 0)).xyz);
             float noise = screenTraceNoise(float2(pixel), float(params.frameIndex % 8u));
-            ReflectionLightingHistory history = {};
-            bool preferredHistoryFailed = false;
-            if (dominantDirectionFactor >= 0.5f) {
+
+            ReflectionLightingHistory hitHistory = {};
+            if (dominantDirectionFactor > 0.5f) {
                 float hitDistance = resolveUniform(params.resolvedHitDistance).Load(int3(pixel, 0)) * 0.01f;
                 float3 virtualHit = screenTraceScreenToWorld(current, screenPosition, sceneDepth + hitDistance);
                 float3 historyScreen = previousReflectionScreenPosition(previous, virtualHit) + motionOffset;
-                history = getReflectionLightingHistory(params, previous, historyScreen, true,
+                hitHistory = getReflectionLightingHistory(params, previous, historyScreen, true,
                     translatedWorldPosition, normal, noise);
-                preferredHistoryFailed = !history.valid;
-                if (history.valid) { historyMethod = 1u; }
             }
 
-            if (!history.valid) {
-                float3 historyScreen = previousReflectionScreenPosition(previous, worldPosition) + motionOffset;
-                history = getReflectionLightingHistory(params, previous, historyScreen, false,
-                    translatedWorldPosition, normal, noise);
-                if (history.valid) { historyMethod = 2u; }
-            }
+            float3 surfaceHistoryScreen = previousReflectionScreenPosition(previous, worldPosition) + motionOffset;
+            ReflectionLightingHistory surfaceHistory = getReflectionLightingHistory(params, previous,
+                surfaceHistoryScreen, false, translatedWorldPosition, normal, noise);
 
             float maxFramesAccumulated = getReflectionMaxFramesAccumulated(roughness);
-            if (history.valid) {
-                float3 historyLighting = reflectionRGBToYCoCg(history.specular);
-                ReflectionNeighborhood neighborhood = getReflectionNeighborhood(local.xy, specularLighting);
+            if (surfaceHistory.valid || hitHistory.valid) {
+                bool reconstructedSample = false;
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
-                // UE 5.7.4 LumenReflectionDenoiserTemporal.usf reconstructed sample clamp.
                 if (any(pixel % 2u != lumenReflectionScreenTileJitter(pixel / 2u, params.frameIndex))) {
-                    neighborhood.extent *= 2.0f;
+                    reconstructedSample = true;
                 }
 #endif
-                float3 clampedHistory = clamp(historyLighting, neighborhood.center - neighborhood.extent,
-                    neighborhood.center + neighborhood.extent);
-                float normalizedDistance = length(abs(clampedHistory - historyLighting) / max(neighborhood.extent, 0.1f));
-                float confidence = saturate(1.0f - normalizedDistance);
-                history.specular = reflectionYCoCgToRGB(clampedHistory);
 
-                if (preferredHistoryFailed) { confidence = 0.0f; }
+                float3 hitYCoCg = reflectionRGBToYCoCg(hitHistory.specular);
+                float3 surfaceYCoCg = reflectionRGBToYCoCg(surfaceHistory.specular);
+                ReflectionNeighborhood neighborhood = getReflectionNeighborhood(local.xy, specularLighting);
+                if (reconstructedSample) {
+                    neighborhood.extent *= 2.0f;
+                }
+
+                float3 clampedHitYCoCg = clamp(hitYCoCg, neighborhood.center - neighborhood.extent,
+                    neighborhood.center + neighborhood.extent);
+                float3 clampedSurfaceYCoCg = clamp(surfaceYCoCg, neighborhood.center - neighborhood.extent,
+                    neighborhood.center + neighborhood.extent);
+
+                float hitError = length(neighborhood.center - hitYCoCg);
+                float surfaceError = length(neighborhood.center - surfaceYCoCg);
+
+                float surfaceHistoryAlpha = 0.0f;
+                if (!hitHistory.valid) {
+                    surfaceHistoryAlpha = 1.0f;
+                } else if (surfaceHistory.valid && hitError > surfaceError + 0.01f) {
+                    surfaceHistoryAlpha = 0.8f;
+                }
+
+                float3 historyYCoCg = lerp(hitYCoCg, surfaceYCoCg, surfaceHistoryAlpha);
+                float3 clampedHistoryYCoCg = lerp(clampedHitYCoCg, clampedSurfaceYCoCg, surfaceHistoryAlpha);
+
+                float normalizedDistance = length(abs(clampedHistoryYCoCg - historyYCoCg) / max(neighborhood.extent, 0.1f));
+                float confidence = saturate(1.0f - normalizedDistance);
+                float3 clampedHistoryLighting = reflectionYCoCgToRGB(clampedHistoryYCoCg);
+                float clampedSecondMoment = lerp(hitHistory.secondMoment, surfaceHistory.secondMoment, surfaceHistoryAlpha);
+
                 confidence = 0.75f * confidence + 0.25f;
-                numFramesAccumulated = min(history.numFramesAccumulated * confidence + 1.0f, maxFramesAccumulated);
-                float alpha = 1.0f / numFramesAccumulated;
-                specularLighting = lerp(history.specular, specularLighting, alpha);
-                secondMoment = lerp(history.secondMoment, secondMoment, alpha);
+                bool useSurfaceHistory = surfaceHistoryAlpha > 0.5f;
+                historyMethod = useSurfaceHistory ? 2u : 1u;
+                float baseNumFrames = useSurfaceHistory ? surfaceHistory.numFramesAccumulated : hitHistory.numFramesAccumulated;
+                numFramesAccumulated = min(baseNumFrames * confidence + 1.0f, maxFramesAccumulated);
+                float alpha = 1.0f / (numFramesAccumulated + (reconstructedSample ? 4.0f : 0.0f));
+                specularLighting = lerp(clampedHistoryLighting, specularLighting, alpha);
+                secondMoment = lerp(clampedSecondMoment, secondMoment, alpha);
             }
         }
 
@@ -279,10 +315,10 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
         specularLighting = reflectionDenoiserSpaceToRGB(specularLighting);
     }
 
-    float fade = resolved.Load(int3(pixel, 0)).a;
+    float fade = centerResolved.a;
     resolveUniform(params.temporalReflections)[pixel] = float4(specularLighting, fade);
     resolveUniform(params.temporalState)[pixel] = float2(numFramesAccumulated, float(historyMethod));
     resolveUniform(params.currentLighting)[pixel] = float4(specularLighting, secondMoment);
     resolveUniform(params.currentDepth)[pixel] = position.w;
-    resolveUniform(params.currentAge)[pixel] = numFramesAccumulated / 32.0f + 0.5f / 255.0f;
+    resolveUniform(params.currentAge)[pixel] = numFramesAccumulated / 32.0f;
 }

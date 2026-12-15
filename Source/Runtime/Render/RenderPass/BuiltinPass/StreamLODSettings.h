@@ -12,6 +12,8 @@ inline void applyStreamRayLODSettings(const RenderGraphProperties& properties,
     view.rtLodHysteresis = properties.value("rtLodHysteresis", 0.2f);
     view.preserveRasterLod = preserveRasterLod;
     view.terminalMaskDiagnostics = properties.value("benchmarkTerminalMaskStats", false);
+    view.frontierTailDiagnostics = properties.value("benchmarkFrontierTailStats", false);
+    view.persistentFrontierQueue = properties.value("benchmarkPersistentFrontierQueue", false);
     view.benchmarkDemandTraversal = properties.value("benchmarkDemandTraversal", false);
     view.rtTessellation.enabled = properties.value("rtTessellation", false);
     view.rtTessellation.edgePixels = properties.value("rtTessellationEdgePixels", 8.0f);

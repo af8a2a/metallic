@@ -2,6 +2,7 @@
 #include "Runtime/Scene/DeferredMeshletBuild.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 
+#include "Runtime/Render/Environment/OpenEXRDecode.h"
 #include "Runtime/Task/TaskSystem.h"
 
 #include <spdlog/spdlog.h>
@@ -13,7 +14,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstring>
 #include <deque>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -37,6 +40,77 @@ bool isTerminal(SceneLoadStatus status)
 uint64_t rgba8ByteSize(uint32_t width, uint32_t height)
 {
     return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ull;
+}
+
+uint64_t rgba32fByteSize(uint32_t width, uint32_t height)
+{
+    return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 16ull;
+}
+
+bool hasExrExtension(std::string_view uri)
+{
+    if (uri.size() < 4) {
+        return false;
+    }
+    const std::string_view tail = uri.substr(uri.size() - 4);
+    return tail[0] == '.' &&
+        std::tolower(static_cast<unsigned char>(tail[1])) == 'e' &&
+        std::tolower(static_cast<unsigned char>(tail[2])) == 'x' &&
+        std::tolower(static_cast<unsigned char>(tail[3])) == 'r';
+}
+
+bool readFileBytes(
+    const std::filesystem::path& path,
+    std::vector<uint8_t>& outBytes,
+    std::string& error)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        error = "failed to open file '" + path.string() + "'";
+        return false;
+    }
+    const std::streampos endPos = file.tellg();
+    if (endPos <= 0) {
+        error = "file '" + path.string() + "' is empty or unreadable";
+        return false;
+    }
+    const auto byteCount = static_cast<uint64_t>(endPos);
+    if (byteCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        error = "file '" + path.string() + "' is too large to read";
+        return false;
+    }
+    outBytes.resize(static_cast<size_t>(byteCount));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char*>(outBytes.data()), static_cast<std::streamsize>(byteCount))) {
+        outBytes.clear();
+        error = "failed to read bytes from '" + path.string() + "'";
+        return false;
+    }
+    return true;
+}
+
+RenderImage::EXRDecodeMetadata convertEXRMetadata(const MetallicEXRMetadata& src)
+{
+    RenderImage::EXRDecodeMetadata dst;
+    dst.valid = true;
+    dst.hasChromaticities = src.hasChromaticities;
+    dst.chromaticities = {
+        src.chromaticities.redX, src.chromaticities.redY,
+        src.chromaticities.greenX, src.chromaticities.greenY,
+        src.chromaticities.blueX, src.chromaticities.blueY,
+        src.chromaticities.whiteX, src.chromaticities.whiteY,
+    };
+    dst.hasWhiteLuminance = src.hasWhiteLuminance;
+    dst.whiteLuminance = src.whiteLuminance;
+    dst.hasAcesImageContainerFlag = src.hasAcesImageContainerFlag;
+    dst.acesImageContainerFlag = src.acesImageContainerFlag;
+    if (src.hasColorSpaceName) {
+        dst.colorSpaceName = src.colorSpaceName;
+    }
+    dst.sawRgb = src.sawRgb;
+    dst.sawAlpha = src.sawAlpha;
+    dst.sawLuma = src.sawLuma;
+    return dst;
 }
 
 std::filesystem::path imagePathForUri(
@@ -77,6 +151,26 @@ bool queryImageInfo(
     return false;
 }
 
+template <typename ImageSourceT>
+bool isExrImageSource(const SceneDocument& scene, const ImageSourceT& source)
+{
+    if (!source.encodedData.empty()) {
+        return metallicIsOpenEXRMagic(source.encodedData.data(), source.encodedData.size());
+    }
+    if (!source.uri.empty() && source.uri.rfind("data:", 0) != 0) {
+        if (hasExrExtension(source.uri)) {
+            return true;
+        }
+        const std::filesystem::path imagePath = imagePathForUri(scene, source.uri);
+        std::ifstream file(imagePath, std::ios::binary);
+        uint8_t magic[4]{};
+        if (file.read(reinterpret_cast<char*>(magic), sizeof(magic))) {
+            return metallicIsOpenEXRMagic(magic, sizeof(magic));
+        }
+    }
+    return false;
+}
+
 uint64_t saturatedAdd(uint64_t left, uint64_t right)
 {
     return left + std::min(right, std::numeric_limits<uint64_t>::max() - left);
@@ -84,13 +178,24 @@ uint64_t saturatedAdd(uint64_t left, uint64_t right)
 
 uint64_t estimatedImageWorkingBytes(const SceneDocument& scene, const RenderImage& image)
 {
-    const auto sourceBytes = [&scene](const auto& source) {
+    const auto sourceBytes = [&scene](const auto& source) -> uint64_t {
         int width = 0;
         int height = 0;
         int channels = 0;
-        return queryImageInfo(scene, source, width, height, channels) && width > 0 && height > 0
-            ? rgba8ByteSize(static_cast<uint32_t>(width), static_cast<uint32_t>(height))
-            : std::max<uint64_t>(source.encodedData.size(), 1u);
+        if (queryImageInfo(scene, source, width, height, channels) && width > 0 && height > 0) {
+            return rgba8ByteSize(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+        }
+        if (!source.encodedData.empty()) {
+            return std::max<uint64_t>(source.encodedData.size(), 1u);
+        }
+        if (!source.uri.empty() && source.uri.rfind("data:", 0) != 0) {
+            std::error_code ec;
+            const uint64_t fileBytes = std::filesystem::file_size(imagePathForUri(scene, source.uri), ec);
+            if (!ec && fileBytes > 0) {
+                return saturatedAdd(fileBytes, saturatedAdd(fileBytes, saturatedAdd(fileBytes, fileBytes)));
+            }
+        }
+        return 1u;
     };
     if (!image.channelComposition.has_value()) {
         const uint64_t baseBytes = sourceBytes(image);
@@ -165,8 +270,47 @@ std::vector<uint8_t> buildNextMip(
     return pixels;
 }
 
+std::vector<uint8_t> buildNextFloatMip(
+    const uint8_t* source,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight)
+{
+    const uint32_t width = std::max(sourceWidth / 2u, 1u);
+    const uint32_t height = std::max(sourceHeight / 2u, 1u);
+    std::vector<uint8_t> pixels(static_cast<size_t>(rgba32fByteSize(width, height)));
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            double sums[4]{};
+            uint32_t sampleCount = 0;
+            for (uint32_t offsetY = 0; offsetY < 2; ++offsetY) {
+                const uint32_t sourceY = std::min(y * 2u + offsetY, sourceHeight - 1u);
+                for (uint32_t offsetX = 0; offsetX < 2; ++offsetX) {
+                    const uint32_t sourceX = std::min(x * 2u + offsetX, sourceWidth - 1u);
+                    const size_t sourceOffset = static_cast<size_t>(sourceY * sourceWidth + sourceX) * 16u;
+                    float sample[4]{};
+                    std::memcpy(sample, source + sourceOffset, sizeof(sample));
+                    for (uint32_t component = 0; component < 4; ++component) {
+                        sums[component] += static_cast<double>(sample[component]);
+                    }
+                    ++sampleCount;
+                }
+            }
+            float out[4]{};
+            const double invCount = 1.0 / static_cast<double>(sampleCount);
+            for (uint32_t component = 0; component < 4; ++component) {
+                out[component] = static_cast<float>(sums[component] * invCount);
+            }
+            const size_t targetOffset = static_cast<size_t>(y * width + x) * 16u;
+            std::memcpy(pixels.data() + targetOffset, out, sizeof(out));
+        }
+    }
+    return pixels;
+}
+
 struct DecodedImageResult {
     std::vector<RenderImage::Mip> mips;
+    RenderImage::PixelFormat format = RenderImage::PixelFormat::RGBA8Unorm;
+    RenderImage::EXRDecodeMetadata exrMetadata{};
     std::string warning;
 };
 
@@ -184,6 +328,8 @@ void appendDecodeWarning(std::string& warning, std::string message)
 struct LoadedImageSource {
     uint32_t width = 0;
     uint32_t height = 0;
+    RenderImage::PixelFormat format = RenderImage::PixelFormat::RGBA8Unorm;
+    RenderImage::EXRDecodeMetadata exrMetadata{};
     std::vector<uint8_t> pixels;
 };
 
@@ -195,6 +341,71 @@ LoadedImageSource loadImageSource(
     std::string& warning)
 {
     LoadedImageSource result;
+    if (isExrImageSource(scene, source)) {
+        std::vector<uint8_t> fileBytes;
+        const uint8_t* encodedPtr = nullptr;
+        size_t encodedSize = 0;
+        if (!source.encodedData.empty()) {
+            encodedPtr = source.encodedData.data();
+            encodedSize = source.encodedData.size();
+        } else if (!source.uri.empty()) {
+            std::string ioError;
+            const std::filesystem::path imagePath = imagePathForUri(scene, source.uri);
+            if (!readFileBytes(imagePath, fileBytes, ioError)) {
+                appendDecodeWarning(warning, "failed to load OpenEXR image '" + std::string(label) + "': " + ioError);
+                return result;
+            }
+            encodedPtr = fileBytes.data();
+            encodedSize = fileBytes.size();
+        }
+        if (!metallicIsOpenEXRMagic(encodedPtr, encodedSize)) {
+            appendDecodeWarning(
+                warning,
+                "failed to decode OpenEXR image '" + std::string(label) + "': invalid OpenEXR magic header");
+            return result;
+        }
+        float* decodedRgba = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        MetallicEXRMetadata exrMeta{};
+        char decodeError[256]{};
+        if (!metallicDecodeOpenEXRMemoryWithMetadata(
+                encodedPtr,
+                encodedSize,
+                &decodedRgba,
+                &width,
+                &height,
+                &exrMeta,
+                decodeError,
+                sizeof(decodeError)) ||
+            decodedRgba == nullptr || width == 0 || height == 0) {
+            if (decodedRgba != nullptr) {
+                metallicFreeOpenEXRPixels(decodedRgba);
+            }
+            std::string message = "failed to decode OpenEXR image '" + std::string(label) + "'";
+            if (decodeError[0] != '\0') {
+                message += ": ";
+                message += decodeError;
+            }
+            appendDecodeWarning(warning, std::move(message));
+            return result;
+        }
+        const uint64_t byteSize = rgba32fByteSize(width, height);
+        if (byteSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            metallicFreeOpenEXRPixels(decodedRgba);
+            appendDecodeWarning(warning, std::string(label) + " is too large");
+            return result;
+        }
+        result.width = width;
+        result.height = height;
+        result.format = RenderImage::PixelFormat::RGBA32Sfloat;
+        result.exrMetadata = convertEXRMetadata(exrMeta);
+        result.pixels.resize(static_cast<size_t>(byteSize));
+        std::memcpy(result.pixels.data(), decodedRgba, static_cast<size_t>(byteSize));
+        metallicFreeOpenEXRPixels(decodedRgba);
+        return result;
+    }
+
     int width = 0;
     int height = 0;
     int channelCount = 0;
@@ -263,7 +474,9 @@ void appendMipChain(
         RenderImage::Mip mip;
         mip.width = std::max(source.width / 2u, 1u);
         mip.height = std::max(source.height / 2u, 1u);
-        mip.pixels = buildNextMip(source.pixels.data(), source.width, source.height);
+        mip.pixels = result.format == RenderImage::PixelFormat::RGBA32Sfloat
+            ? buildNextFloatMip(source.pixels.data(), source.width, source.height)
+            : buildNextMip(source.pixels.data(), source.width, source.height);
         result.mips.push_back(std::move(mip));
     }
 }
@@ -297,6 +510,12 @@ DecodedImageResult decodeImageBase(const SceneDocument& scene, size_t imageIndex
         for (const RenderImage::ChannelSource& source : composition.sources) {
             const std::string label = source.uri.empty() ? image.name : source.uri;
             LoadedImageSource loaded = loadImageSource(scene, source, label, result.warning);
+            if (loaded.format == RenderImage::PixelFormat::RGBA32Sfloat) {
+                appendDecodeWarning(
+                    result.warning,
+                    "8-bit channelComposition does not support float32 OpenEXR source '" + label + "'");
+                return result;
+            }
             if (targetWidth == 0 && !loaded.pixels.empty()) {
                 targetWidth = loaded.width;
                 targetHeight = loaded.height;
@@ -356,6 +575,8 @@ DecodedImageResult decodeImageBase(const SceneDocument& scene, size_t imageIndex
     baseMip.width = loaded.width;
     baseMip.height = loaded.height;
     baseMip.pixels = std::move(loaded.pixels);
+    result.format = loaded.format;
+    result.exrMetadata = std::move(loaded.exrMetadata);
     result.mips.push_back(std::move(baseMip));
     return result;
 }
@@ -967,7 +1188,11 @@ SceneLoadHandle SceneLoader::request(
                         }
                         // Publish only a complete chain; decoding never exposes a partial image.
                         (void)candidate->setImageDecodeResult(
-                            imageIndex, std::move(decoded->mips), std::move(decoded->warning));
+                            imageIndex,
+                            std::move(decoded->mips),
+                            std::move(decoded->warning),
+                            decoded->format,
+                            std::move(decoded->exrMetadata));
                         completeImageStage(imageIndex, "Mips: ");
                     });
                 if (auto dependency = decodeGraph.addDependency(imagesBegin, decodeTask); !dependency) {

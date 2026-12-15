@@ -61,7 +61,7 @@ struct LumenTemporalRoughSpecularParams {
 static_assert(offsetof(LumenTemporalRoughSpecularParams, roughSpecular) == 288 &&
     sizeof(LumenTemporalRoughSpecularParams) == 304);
 
-struct HistoryContent {
+struct TemporalGatherHistoryContent {
     uint64_t reprojectionRevision = 0;
     uint64_t sceneIdentity = 0;
     uint64_t sceneLifetimeRevision = 0;
@@ -74,7 +74,7 @@ struct HistoryContent {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t cameraCutSerial = 0;
-    bool operator==(const HistoryContent&) const = default;
+    bool operator==(const TemporalGatherHistoryContent&) const = default;
 };
 
 class LumenTemporalGatherPass final : public ComputePass {
@@ -141,7 +141,7 @@ private:
     // The shared manager invalidates its resources during ordinary editor camera
     // motion. Retain this pass's reprojectable history across that event.
     HistoryResourceManager history_;
-    std::optional<HistoryContent> lastContent_;
+    std::optional<TemporalGatherHistoryContent> lastContent_;
     uint64_t lastFrame_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
 };
@@ -296,7 +296,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             globalHistory->sunLightingReprojectionInvalidationRevision())
         : 0;
     const float sunIrradianceMax = world ? world->sunIrradianceMax() : 0.0f;
-    const HistoryContent content{
+    const TemporalGatherHistoryContent content{
         .reprojectionRevision = reprojectionRevision,
         .sceneIdentity = scene ? scene->resourceIdentity() : 0,
         .sceneLifetimeRevision = dynamic && scene ? scene->sceneGraph().lifetimeRevision() : 0,

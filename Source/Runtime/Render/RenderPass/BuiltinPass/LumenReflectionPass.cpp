@@ -29,7 +29,7 @@ constexpr uint64_t kLumenReflectionScheduleABI = 0x4c554d454e050008ull;
 constexpr uint64_t kLumenReflectionTemporalABI = 0x4c554d454e060001ull;
 constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070002ull;
 constexpr uint64_t kLumenReflectionCompositeABI = 0x4c554d454e080001ull;
-constexpr char kShaderModule[] = "Features/DistanceField/LumenReflection";
+constexpr char kLumenReflectionShaderModule[] = "Features/DistanceField/LumenReflection";
 constexpr char kScheduleModule[] = "Features/DistanceField/LumenReflectionSchedule";
 constexpr char kTemporalModule[] = "Features/DistanceField/LumenReflectionTemporal";
 constexpr char kBilateralModule[] = "Features/DistanceField/LumenReflectionBilateral";
@@ -37,7 +37,7 @@ constexpr char kCompositeModule[] = "Features/DistanceField/LumenReflectionCompo
 constexpr SlangMacroDefine kDownsample2X{"METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X", "1"};
 constexpr std::array kHistoryNames{"lighting", "depth", "age"};
 constexpr std::array kHistoryFormats{Format::RGBA16Sfloat, Format::R32Sfloat, Format::R8Unorm};
-constexpr uint32_t kScreenTraceViewStride = sizeof(ViewConstants) + 4 * sizeof(uint32_t);
+constexpr uint32_t kReflectionScreenTraceViewStride = sizeof(ViewConstants) + 4 * sizeof(uint32_t);
 constexpr uint32_t kReflectionTileSize = 8;
 constexpr uint32_t kReflectionMaxDispatchX = 65535;
 constexpr uint32_t kReflectionMaxExtent = 1u << 14u;
@@ -246,7 +246,7 @@ private:
     bool roughSpecular_ = false;
 };
 
-struct HistoryContent {
+struct LumenReflectionHistoryContent {
     uint64_t reprojectionRevision;
     uint64_t sceneIdentity;
     uint64_t sceneLifetimeRevision;
@@ -259,7 +259,7 @@ struct HistoryContent {
     uint32_t width;
     uint32_t height;
     uint32_t cameraCutSerial;
-    bool operator==(const HistoryContent&) const = default;
+    bool operator==(const LumenReflectionHistoryContent&) const = default;
 };
 
 class LumenReflectionPass final : public ComputePass {
@@ -307,7 +307,7 @@ private:
     float meshSDFTraceDistance_ = kLumenDefaultMeshSDFTraceDistance;
     // Preserve reprojectable history across ordinary camera motion, as diffuse gather does.
     HistoryResourceManager history_;
-    std::optional<HistoryContent> lastContent_;
+    std::optional<LumenReflectionHistoryContent> lastContent_;
     uint64_t lastFrame_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
 };
@@ -341,7 +341,7 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
         reflection.addTextureInput("previousColor", "Previous scene-linear color for reflection screen hits")
             .sampledRead().format = Format::RGBA32Sfloat;
         reflection.addBufferInput("traceView", "Screen trace view and history validity")
-            .buffer(kScreenTraceViewStride, kScreenTraceViewStride).storageRead();
+            .buffer(kReflectionScreenTraceViewStride, kReflectionScreenTraceViewStride).storageRead();
     }
     if (optionEnabled("detailTracing")) { LumenMeshSDFGrid::reflect(reflection, context); }
     const bool classifiedTracing = optionEnabled("classifiedTracing");
@@ -516,14 +516,14 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
         if (auto result = compileClassifiedTracing(traceDefines, log); !result) { return result; }
     } else {
         if (auto result = registry.getComputeKernel(*device_,
-                {.moduleName = kShaderModule, .entryPointName = "lumenReflectionTraceMain",
+                {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionTraceMain",
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = traceDefines},
                 {.parameters = parameterAbi<LumenReflectionParams>(kLumenReflectionABI), .debugName = "LumenReflectionTrace"},
                 trace_, log); !result) {
             return result;
         }
         if (auto result = registry.getComputeKernel(*device_,
-                {.moduleName = kShaderModule, .entryPointName = "lumenReflectionResolveMain",
+                {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionResolveMain",
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
                 {.parameters = parameterAbi<LumenReflectionParams>(kLumenReflectionABI), .debugName = "LumenReflectionResolve"},
                 resolve_, log); !result) {
@@ -595,7 +595,7 @@ Result<> LumenReflectionPass::compileClassifiedTracing(const std::vector<SlangMa
     tiledDefines.push_back({"METALLIC_LUMEN_REFLECTION_TILED_TRACING", "1"});
     const auto tiled = [&](const char* entry, const char* label, ComputeKernel& kernel) {
         return registry.getComputeKernel(*device_,
-            {.moduleName = kShaderModule, .entryPointName = entry,
+            {.moduleName = kLumenReflectionShaderModule, .entryPointName = entry,
                 .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = tiledDefines},
             {.parameters = parameterAbi<LumenReflectionTiledParams>(kLumenReflectionTiledABI), .debugName = label}, kernel, log);
     };
@@ -651,7 +651,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         ? (dynamic ? globalHistory->motionReprojectionInvalidationRevision() :
             globalHistory->sunLightingReprojectionInvalidationRevision())
         : 0;
-    const HistoryContent content{
+    const LumenReflectionHistoryContent content{
         .reprojectionRevision = reprojectionRevision,
         .sceneIdentity = scene ? scene->resourceIdentity() : 0,
         .sceneLifetimeRevision = dynamic && scene ? scene->sceneGraph().lifetimeRevision() : 0,

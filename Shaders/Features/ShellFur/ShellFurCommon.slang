@@ -1,6 +1,8 @@
 #language slang 2026
 implementing ShellFur;
 
+import LumenTranslucencyVolumeEncoding;
+
 static const float kShellFurPi = 3.14159265359;
 static const float kShellFurInvPi = 0.31830988618;
 static const uint kShellFurEnvFilterLayers = 8u;
@@ -737,18 +739,13 @@ float3 sfSampleLumenTranslucencyGI(ShellFurPassParams p, float2 screenUv, float 
     float3 ambient = max(resolveUniform(p.lumenGiAmbient).SampleLevel(giSampler, volumeUv, 0.0).rgb, float3(0.0));
     float3 directional = resolveUniform(p.lumenGiDirectional).SampleLevel(giSampler, volumeUv, 0.0).rgb;
 
-    // Reconstruct per-channel SH1 while bounding chroma <= 1.0 to avoid saturated overshoot.
-    float avgAmbient = dot(ambient, float3(1.0 / 3.0)) + 1e-5;
-    float3 chroma = min(ambient / avgAmbient, float3(1.0));
-    float4 shR = float4(ambient.r, directional * chroma.r);
-    float4 shG = float4(ambient.g, directional * chroma.g);
-    float4 shB = float4(ambient.b, directional * chroma.b);
+    Metallic.Lumen.LumenTranslucencyVolumeSH sh = Metallic.Lumen::decodeLumenTranslucencyVolumeSH(ambient, directional);
 
     // Cosine-convolved L1 diffuse transfer (l0 = pi, l1 = 2*pi/3); 4.0 restores physical irradiance.
     float3 n = sfSafeNormalize(normalW, float3(0.0, 1.0, 0.0));
     float4 transfer = sfLumenSh1Basis(n) *
         float4(kShellFurPi, 2.0 * kShellFurPi / 3.0, 2.0 * kShellFurPi / 3.0, 2.0 * kShellFurPi / 3.0);
-    float3 irradiance = max(float3(dot(shR, transfer), dot(shG, transfer), dot(shB, transfer)) * 4.0, float3(0.0));
+    float3 irradiance = max(float3(dot(sh.red, transfer), dot(sh.green, transfer), dot(sh.blue, transfer)) * 4.0, float3(0.0));
     return irradiance * giIntensity;
 }
 

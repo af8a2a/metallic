@@ -88,25 +88,83 @@ float3x3 buildRotationMatrix(float3 FromDirection, float3 ToDirection)
     return mtx;
 }
 
-// UE 5.7.4 Epic no-HZB, opaque horizon permutation with Short Range GI disabled.
-void updateOccludedHorizonForStep(Texture2D<float> Depth, ShortRangeAOProjection Projection,
-    float2 SampleScreenPos, float3 ViewSpacePosition, float3 ViewVector, float InvForegroundDistance,
-    float LowHorizonCos, inout float HorizonCos)
+struct SliceState
 {
-    float2 SampleScreenPosUV = SampleScreenPos * float2(0.5f, -0.5f) + 0.5f;
-    uint2 SamplePixel = min(uint2(SampleScreenPosUV * float2(Projection.ViewSize)), Projection.ViewSize - 1u);
-    float SampleDepth = convertFromDeviceZ(Projection, Depth.Load(int3(SamplePixel, 0)));
-    float3 SampleViewPos = screenToViewPos(Projection, SampleScreenPosUV, SampleDepth);
+    float2 ScreenPos;
+    float2 SliceDirection;
+    float2 StepFractionToStepRadius;
+    float StepsPerSlice;
+    float Random;
+    float StepIndex;
+    float2 SampleScreenUV[2];
+    float SampleDepth[2];
+    bool bSampleValid[2];
+};
+
+void sliceComputeDerivedState(Texture2D<float> Depth, ShortRangeAOProjection Projection, inout SliceState Slice)
+{
+    float StepFraction = Slice.StepIndex + Slice.Random;
+    float2 StepRadius = StepFraction * StepFraction * Slice.StepFractionToStepRadius;
+    float2 SampleOffset = 2.0f * (StepRadius + Projection.InvViewSize) * Slice.SliceDirection;
+
+    float2 SampleScreenPos0 = Slice.ScreenPos + SampleOffset;
+    float2 SampleScreenPos1 = Slice.ScreenPos - SampleOffset;
+
+    Slice.SampleScreenUV[0] = SampleScreenPos0 * float2(0.5f, -0.5f) + 0.5f;
+    uint2 SamplePixel0 = min(uint2(saturate(Slice.SampleScreenUV[0]) * float2(Projection.ViewSize)), Projection.ViewSize - 1u);
+    Slice.SampleDepth[0] = convertFromDeviceZ(Projection, Depth.Load(int3(SamplePixel0, 0)));
+
+    Slice.SampleScreenUV[1] = SampleScreenPos1 * float2(0.5f, -0.5f) + 0.5f;
+    uint2 SamplePixel1 = min(uint2(saturate(Slice.SampleScreenUV[1]) * float2(Projection.ViewSize)), Projection.ViewSize - 1u);
+    Slice.SampleDepth[1] = convertFromDeviceZ(Projection, Depth.Load(int3(SamplePixel1, 0)));
+
+    Slice.bSampleValid[0] = all(abs(SampleScreenPos0) < 1.0f);
+    Slice.bSampleValid[1] = all(abs(SampleScreenPos1) < 1.0f);
+}
+
+SliceState sliceInitState(Texture2D<float> Depth, ShortRangeAOProjection Projection, float2 ScreenPos,
+    float2 SliceDirection, float2 MaxScreenFractionForAO, float StepsPerSlice, float Random)
+{
+    SliceState Out;
+    Out.ScreenPos = ScreenPos;
+    Out.SliceDirection = SliceDirection;
+    Out.StepFractionToStepRadius = MaxScreenFractionForAO / (StepsPerSlice * StepsPerSlice);
+    Out.StepsPerSlice = StepsPerSlice;
+    Out.Random = Random;
+    Out.StepIndex = 0.0f;
+
+    sliceComputeDerivedState(Depth, Projection, Out);
+    return Out;
+}
+
+bool sliceHasWork(SliceState Slice)
+{
+    return Slice.StepIndex < Slice.StepsPerSlice;
+}
+
+void sliceAdvanceStep(Texture2D<float> Depth, ShortRangeAOProjection Projection, inout SliceState Slice)
+{
+    ++Slice.StepIndex;
+    if (sliceHasWork(Slice)) {
+        sliceComputeDerivedState(Depth, Projection, Slice);
+    }
+}
+
+// UE6 LumenScreenSpaceBentNormal.usf no-HZB, opaque horizon permutation with Short Range GI disabled.
+void updateOccludedHorizonForStep(SliceState Slice, ShortRangeAOProjection Projection,
+    float3 ViewSpacePosition, float3 ViewVector, float InvForegroundDistance,
+    float LowHorizonCos, uint DirectionIndex, inout float HorizonCos)
+{
+    float3 SampleViewPos = screenToViewPos(Projection, Slice.SampleScreenUV[DirectionIndex], Slice.SampleDepth[DirectionIndex]);
     float3 SampleDelta = SampleViewPos - ViewSpacePosition;
 
     float SampleDist = length(SampleDelta);
-    float3 ToSample = SampleDelta / SampleDist;
-    float NewHorizonCos = dot(ToSample, ViewVector);
+    float NewHorizonCos = dot(SampleDelta, ViewVector) / SampleDist;
 
     const float ForegroundSampleRejectPower = 1.0f;
     NewHorizonCos = lerp(NewHorizonCos, LowHorizonCos,
         saturate(pow(abs(SampleDelta.z) * InvForegroundDistance, ForegroundSampleRejectPower)));
-    HorizonCos = max(HorizonCos, NewHorizonCos);
+    HorizonCos = Slice.bSampleValid[DirectionIndex] ? max(HorizonCos, NewHorizonCos) : HorizonCos;
 }
 
 float3 calculateAOHorizonSearch(Texture2D<float> Depth, ShortRangeAOProjection Projection,
@@ -122,64 +180,61 @@ float3 calculateAOHorizonSearch(Texture2D<float> Depth, ShortRangeAOProjection P
     float3 ViewVector = -ViewSpacePosition / DistanceToCamera;
     float3 ViewNormal = mul(WorldToView, WorldNormal);
 
-    float Visibility = 0;
-    float3 ViewBentNormal = 0;
-    const float EffectiveSliceCount = 2;
-    const float StepsPerSliceForAO = 3;
+    float Visibility = 0.0f;
+    float Correction = 0.0f;
+    float3 ViewBentNormal = 0.0f;
+    const float EffectiveSliceCount = 2.0f;
+    const float StepsPerSliceForAO = 3.0f;
     const float2 MaxScreenFractionForAO = (float(kLumenProbeDownsampleFactor) * 2.0f) /
         float2(Projection.ViewSize);
 
-    for (float SliceIndex = 0; SliceIndex < EffectiveSliceCount; SliceIndex++) {
+    for (float SliceIndex = 0.0f; SliceIndex < EffectiveSliceCount; SliceIndex++) {
         float SliceFraction = (SliceIndex + UniformRandom.x) / EffectiveSliceCount;
         float Phi = SliceFraction * kLumenProbePi;
-        float CosPhi = cos(Phi);
-        float SinPhi = sin(Phi);
-        float3 SliceDirection = float3(CosPhi, SinPhi, 0);
+        float SinPhi, CosPhi;
+        sincos(Phi, SinPhi, CosPhi);
+        float3 SliceDirection = float3(CosPhi, SinPhi, 0.0f);
+
+        // Issue step-0 depth loads before normal-projection ALU to hide memory latency.
+        SliceState Slice = sliceInitState(Depth, Projection, ScreenPos, SliceDirection.xy,
+            MaxScreenFractionForAO, StepsPerSliceForAO, UniformRandom.y);
 
         float3 OrthogonalSliceDirection = SliceDirection - (dot(SliceDirection, ViewVector) * ViewVector);
-        float3 AxisVector = normalize(cross(OrthogonalSliceDirection, ViewVector));
+        float3 AxisVector = normalize(cross(SliceDirection, ViewVector));
         float3 ProjectedNormal = ViewNormal - AxisVector * dot(ViewNormal, AxisVector);
         float SignNorm = sign(dot(OrthogonalSliceDirection, ProjectedNormal));
         float ProjectedNormalLength = length(ProjectedNormal);
         float CosNormal = (float)saturate(dot(ProjectedNormal, ViewVector) / ProjectedNormalLength);
         float NormalAngle = SignNorm * acosFast(CosNormal);
+        float SinNormal = SignNorm * sqrt(saturate(1.0f - CosNormal * CosNormal));
 
-        float LowHorizonCos0 = cos(NormalAngle + .5f * kLumenProbePi);
-        float LowHorizonCos1 = cos(NormalAngle - .5f * kLumenProbePi);
+        // Correction factor for integrating the projected normal over the hemisphere.
+        Correction += ProjectedNormalLength * (NormalAngle * SinNormal + CosNormal);
+
+        float LowHorizonCos0 = -SinNormal; // cos(NormalAngle + 0.5 * PI)
+        float LowHorizonCos1 = SinNormal; // cos(NormalAngle - 0.5 * PI)
         float HorizonCos0 = LowHorizonCos0;
         float HorizonCos1 = LowHorizonCos1;
 
-        for (float StepIndex = 0; StepIndex < StepsPerSliceForAO; StepIndex++) {
-            float StepBaseNoise = float(SliceIndex + StepIndex * StepsPerSliceForAO) * 0.6180339887498948482f;
-            float StepNoise = frac(UniformRandom.y + StepBaseNoise);
-            float StepFraction = (StepIndex + StepNoise) / StepsPerSliceForAO;
-            float2 StepRadius = StepFraction * StepFraction * MaxScreenFractionForAO;
-            float2 SampleOffset = 2.0f * (StepRadius + Projection.InvViewSize) * SliceDirection.xy;
-
-            float2 SampleScreenPos0 = ScreenPos + SampleOffset;
-            if (all(SampleScreenPos0 > -1) && all(SampleScreenPos0 < 1)) {
-                updateOccludedHorizonForStep(Depth, Projection, SampleScreenPos0, ViewSpacePosition, ViewVector,
-                    InvForegroundDistance, LowHorizonCos0, HorizonCos0);
-            }
-
-            float2 SampleScreenPos1 = ScreenPos - SampleOffset;
-            if (all(SampleScreenPos1 > -1) && all(SampleScreenPos1 < 1)) {
-                updateOccludedHorizonForStep(Depth, Projection, SampleScreenPos1, ViewSpacePosition, ViewVector,
-                    InvForegroundDistance, LowHorizonCos1, HorizonCos1);
-            }
+        while (sliceHasWork(Slice)) {
+            updateOccludedHorizonForStep(Slice, Projection, ViewSpacePosition, ViewVector,
+                InvForegroundDistance, LowHorizonCos0, 0u, HorizonCos0);
+            updateOccludedHorizonForStep(Slice, Projection, ViewSpacePosition, ViewVector,
+                InvForegroundDistance, LowHorizonCos1, 1u, HorizonCos1);
+            sliceAdvanceStep(Depth, Projection, Slice);
         }
 
         float H0 = -acosFast(HorizonCos1);
         float H1 = acosFast(HorizonCos0);
 
-        float IntegralArc0 = (CosNormal + 2 * H0 * sin(NormalAngle) - cos(2 * H0 - NormalAngle)) / 4.0f;
-        float IntegralArc1 = (CosNormal + 2 * H1 * sin(NormalAngle) - cos(2 * H1 - NormalAngle)) / 4.0f;
+        float IntegralArc0 = (CosNormal + 2.0f * H0 * SinNormal - cos(2.0f * H0 - NormalAngle)) / 4.0f;
+        float IntegralArc1 = (CosNormal + 2.0f * H1 * SinNormal - cos(2.0f * H1 - NormalAngle)) / 4.0f;
         float SliceVisibility = ProjectedNormalLength * (IntegralArc0 + IntegralArc1);
 
-        float t0 = (6 * sin(H0 - NormalAngle) - sin(3 * H0 - NormalAngle) + 6 * sin(H1 - NormalAngle) -
-            sin(3 * H1 - NormalAngle) + 16 * sin(NormalAngle) - 3 * (sin(H0 + NormalAngle) + sin(H1 + NormalAngle))) / 12.0f;
-        float t1 = (-cos(3 * H0 - NormalAngle) - cos(3 * H1 - NormalAngle) + 8 * cos(NormalAngle) -
-            3 * (cos(H0 + NormalAngle) + cos(H1 + NormalAngle))) / 12.0f;
+        float t0 = (6.0f * sin(H0 - NormalAngle) - sin(3.0f * H0 - NormalAngle) + 6.0f * sin(H1 - NormalAngle) -
+            sin(3.0f * H1 - NormalAngle) + 16.0f * SinNormal - 3.0f * (sin(H0 + NormalAngle) + sin(H1 + NormalAngle))) / 12.0f;
+        float t1 = (-cos(3.0f * H0 - NormalAngle) - cos(3.0f * H1 - NormalAngle) + 8.0f * CosNormal -
+            3.0f * (cos(H0 + NormalAngle) + cos(H1 + NormalAngle))) / 12.0f;
         float3 LocalBentNormal = float3(SliceDirection.x * t0, SliceDirection.y * t0, -t1);
         LocalBentNormal = mul(buildRotationMatrix(float3(0, 0, -1), ViewVector), LocalBentNormal) * ProjectedNormalLength;
         ViewBentNormal += LocalBentNormal;
@@ -187,7 +242,7 @@ float3 calculateAOHorizonSearch(Texture2D<float> Depth, ShortRangeAOProjection P
         Visibility += SliceVisibility;
     }
 
-    Visibility = max(Visibility / EffectiveSliceCount, 0.03f);
+    Visibility = max(Visibility / Correction, 0.03f);
     return mul(normalize(ViewBentNormal), WorldToView) * Visibility;
 }
 
@@ -230,7 +285,7 @@ void lumenShortRangeAOMain(uint3 DispatchThreadId : SV_DispatchThreadID)
         Projection.FarPlane = View.current.clipOrtho.y;
 
         float SceneDepth = convertFromDeviceZ(Projection, DeviceZ);
-        float2 UniformRandom = lumenProbeBlueNoiseVec2(resolveUniform(Params.blueNoiseVec2), SvPosition, View.frame.x);
+        float2 UniformRandom = lumenProbeBlueNoiseVec2(resolveUniform(Params.blueNoiseVec2), ShortRangeAOCoord, View.frame.x);
         BentNormal = calculateAOHorizonSearch(Depth, Projection, SvPosition, SceneDepth, WorldNormal,
             WorldToView, UniformRandom);
     }

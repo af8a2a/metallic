@@ -17,6 +17,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace dynamic_world_rendering_tests {
 
 constexpr uint32_t kDynamicWorldSize = 128;
 constexpr uint32_t kDynamicWorldFrames = 16;
@@ -373,5 +374,6 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(DynamicWorldPlaybackRenderingTest);
 
+} // namespace dynamic_world_rendering_tests
 } // namespace
 } // namespace metallic::tests

@@ -52,12 +52,16 @@ def check_runtime_defaults(root: Path) -> list[str]:
              'traversalBackend runtime setting must default to "rayQuery"'),
             (r'runtimeBoolSetting\("shaderExecutionReorder",[^;]*,\s*false\b',
              'shaderExecutionReorder runtime setting must default to false'),
+            (r'runtimeBoolSetting\("shaderExecutionReorderShadow",[^;]*,\s*true\b',
+             'shaderExecutionReorderShadow runtime setting must default to true'),
             (r'runtimeBoolSetting\("rayMaterialQueue",[^;]*,\s*false\b',
              'rayMaterialQueue runtime setting must default to false'),
             (r'stringProperty\(properties,\s*"traversalBackend",\s*"rayQuery"\)',
              'validateTraversalBackend must default traversalBackend to "rayQuery"'),
             (r'boolProperty\(properties,\s*"shaderExecutionReorder",\s*false\)',
              'validateTraversalBackend must default shaderExecutionReorder to false'),
+            (r'boolProperty\(properties,\s*"shaderExecutionReorderShadow",\s*true\)',
+             'validateTraversalBackend must default shaderExecutionReorderShadow to true'),
             (r'boolProperty\(properties,\s*"splitPrimaryGuides",\s*false\)',
              'validatePrimaryGuideSplit must default splitPrimaryGuides to false'),
         )
@@ -89,7 +93,7 @@ def check_public_ser_api(root: Path) -> list[str]:
     if source is None:
         return errors
 
-    for token in ("HitObject::TraceRay(", "ReorderThread(", "HitObject::Invoke("):
+    for token in ("HitObject::TraceRay(", "ReorderThread(", "HitObject::Invoke(", "traceShadowClosest("):
         if token not in source:
             errors.append(f"{rel}: expected public Slang SER call {token}")
     for forbidden in ("OpHitObjectTraceReorderExecuteEXT", "__vulkanRayPayload", "SPV_NV_shader_invocation_reorder"):
@@ -119,6 +123,11 @@ def check_verifier_tolerances(root: Path) -> list[str]:
         )),
         ("Tools/Perf/SimpleBSDFGPU.py", (
             ("raw-byte-exact", "missing raw-byte-exact guide requirement"),
+        )),
+        ("Tools/Perf/SERShadowPolicyAB.py", (
+            ("raw-byte-exact", "missing raw-byte-exact guide requirement"),
+            ("ABSOLUTE, RELATIVE = traversal.ABSOLUTE, traversal.RELATIVE", "missing HDR tolerance binding"),
+            ("opHitObjectTraceReorderExecuteEXT", "missing legacy fused-SER rejection check"),
         )),
     )
     for rel, requirements in checks:

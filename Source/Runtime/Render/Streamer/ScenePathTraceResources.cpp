@@ -1,6 +1,8 @@
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/Core/OpenEXRColor.h"
 #include "Runtime/Render/Core/SceneColorConversion.h"
+#include "Runtime/Render/Environment/OpenEXRDecode.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/Core/ComputeResourceEncoder.h"
@@ -20,7 +22,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <bit>
@@ -58,6 +62,69 @@ struct UploadCPUTimer {
     SceneResourceLogClock::time_point begin = SceneResourceLogClock::now();
     ~UploadCPUTimer() { elapsed += sceneResourceElapsedMilliseconds(begin); }
 };
+
+double percentileMilliseconds(const std::vector<double>& samples, double fraction)
+{
+    if (samples.empty()) { return 0.0; }
+    std::vector<double> sorted = samples;
+    std::sort(sorted.begin(), sorted.end());
+    const double clamped = std::clamp(fraction, 0.0, 1.0);
+    const size_t rank = static_cast<size_t>(std::ceil(clamped * static_cast<double>(sorted.size())));
+    return sorted[rank > 0 ? std::min(rank - 1, sorted.size() - 1) : 0];
+}
+
+constexpr uint64_t kDefaultUploadBatchByteLimit = 64ull * 1024ull * 1024ull;
+constexpr uint64_t kMinUploadBatchByteLimit = 1ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxUploadBatchByteLimit = 64ull * 1024ull * 1024ull;
+constexpr uint32_t kDefaultUploadBatchRegionLimit = 128;
+constexpr uint32_t kMaxUploadBatchRegionLimit = 4096;
+
+Result<> parseUploadBatchConfig(
+    const RenderGraphProperties& properties,
+    uint64_t& outByteLimit,
+    uint32_t& outRegionLimit,
+    bool& outMergeMipCopies,
+    std::string& log)
+{
+    outByteLimit = kDefaultUploadBatchByteLimit;
+    outRegionLimit = kDefaultUploadBatchRegionLimit;
+    outMergeMipCopies = true;
+
+    if (const auto iter = properties.find("materialTextureUploadBatchRegions"); iter != properties.end()) {
+        if (!iter->is_number_integer()) {
+            log = "materialTextureUploadBatchRegions must be an integer in [1, 4096]";
+            return makeError(Error::InvalidArgument);
+        }
+        const int64_t value = iter->get<int64_t>();
+        if (value < 1 || value > static_cast<int64_t>(kMaxUploadBatchRegionLimit)) {
+            log = "materialTextureUploadBatchRegions out of range [1, 4096]: " + std::to_string(value);
+            return makeError(Error::InvalidArgument);
+        }
+        outRegionLimit = static_cast<uint32_t>(value);
+    }
+
+    if (const auto iter = properties.find("materialTextureUploadBatchMiB"); iter != properties.end()) {
+        if (!iter->is_number_integer()) {
+            log = "materialTextureUploadBatchMiB must be an integer in [1, 64]";
+            return makeError(Error::InvalidArgument);
+        }
+        const int64_t value = iter->get<int64_t>();
+        if (value < 1 || value > 64) {
+            log = "materialTextureUploadBatchMiB out of range [1, 64]: " + std::to_string(value);
+            return makeError(Error::InvalidArgument);
+        }
+        outByteLimit = static_cast<uint64_t>(value) * 1024ull * 1024ull;
+    }
+
+    if (const auto iter = properties.find("materialTextureMergeMipCopies"); iter != properties.end()) {
+        if (!iter->is_boolean()) {
+            log = "materialTextureMergeMipCopies must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+        outMergeMipCopies = iter->get<bool>();
+    }
+    return {};
+}
 
 class SceneResourceLogScope {
 public:
@@ -108,6 +175,7 @@ struct ScenePathTraceMaterialTexture {
     uint32_t residentFirstMip = 0;
     uint64_t byteSize = 4;
     Format format = Format::RGBA8Unorm;
+    std::optional<ColorPrimaries> exrResolvedPrimaries;
     ResourceState state = ResourceState::Undefined;
     bool uploaded = false;
 };
@@ -135,6 +203,8 @@ struct DecodedMaterialTexture {
     std::vector<uint8_t> pixels;
     uint32_t width = 0;
     uint32_t height = 0;
+    Format format = Format::RGBA8Unorm;
+    scene::RenderImage::EXRDecodeMetadata exrMetadata{};
     std::string label;
     const std::vector<scene::RenderImage::Mip>* preparedMips = nullptr;
 };
@@ -157,7 +227,7 @@ std::string resultMessage(std::string_view label, const Result<>& result)
 
 class SceneUploadStagingArena {
 public:
-    static constexpr uint64_t kPageByteSize = 64ull * 1024ull * 1024ull;
+    static constexpr uint64_t kDefaultPageByteSize = 64ull * 1024ull * 1024ull;
 
     SceneUploadStagingArena() = default;
     SceneUploadStagingArena(SceneUploadStagingArena&&) noexcept = default;
@@ -167,6 +237,13 @@ public:
     {
         clear();
     }
+
+    void setPageByteSize(uint64_t bytes)
+    {
+        pageByteSize_ = std::clamp(bytes, kMinUploadBatchByteLimit, kMaxUploadBatchByteLimit);
+    }
+
+    uint64_t pageByteSize() const noexcept { return pageByteSize_; }
 
     Result<> upload(
         Device& device,
@@ -219,7 +296,7 @@ public:
         }
 
         if (selectedPage == nullptr) {
-            const uint64_t pageSize = std::max(kPageByteSize, alignUp(byteSize, alignment));
+            const uint64_t pageSize = std::max(pageByteSize_, alignUp(byteSize, alignment));
             std::unique_ptr<Buffer> buffer;
             Result<> result = device.createBuffer(BufferDesc{
                     .size = pageSize,
@@ -281,6 +358,13 @@ public:
         return bytes;
     }
 
+    uint64_t usedBytes() const
+    {
+        uint64_t bytes = 0;
+        for (const auto& page : pages_) { bytes += page->cursor; }
+        return bytes;
+    }
+
     void clear()
     {
         pages_.clear();
@@ -310,6 +394,7 @@ private:
         return value + alignment - remainder;
     }
 
+    uint64_t pageByteSize_ = kDefaultPageByteSize;
     std::vector<std::unique_ptr<Page>> pages_;
 };
 
@@ -449,6 +534,378 @@ uint64_t rgba8ByteSize(uint32_t width, uint32_t height)
     return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ull;
 }
 
+uint64_t rgba32fByteSize(uint32_t width, uint32_t height)
+{
+    return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 16ull;
+}
+
+bool hasExrExtension(std::string_view uri)
+{
+    if (uri.size() < 4) { return false; }
+    const std::string_view tail = uri.substr(uri.size() - 4);
+    return tail[0] == '.' &&
+        std::tolower(static_cast<unsigned char>(tail[1])) == 'e' &&
+        std::tolower(static_cast<unsigned char>(tail[2])) == 'x' &&
+        std::tolower(static_cast<unsigned char>(tail[3])) == 'r';
+}
+
+bool isExrMaterialSource(const std::vector<uint8_t>* encodedData, const std::filesystem::path& filePath)
+{
+    if (encodedData != nullptr && !encodedData->empty()) {
+        return metallicIsOpenEXRMagic(encodedData->data(), encodedData->size());
+    }
+    if (!filePath.empty()) {
+        if (hasExrExtension(filePath.string())) { return true; }
+        std::ifstream file(filePath, std::ios::binary);
+        uint8_t magic[4]{};
+        if (file.read(reinterpret_cast<char*>(magic), sizeof(magic))) {
+            return metallicIsOpenEXRMagic(magic, sizeof(magic));
+        }
+    }
+    return false;
+}
+
+MetallicEXRMetadata toCExrMetadata(const scene::RenderImage::EXRDecodeMetadata& src)
+{
+    MetallicEXRMetadata dst{};
+    dst.hasChromaticities = src.hasChromaticities;
+    dst.chromaticities = {
+        src.chromaticities[0], src.chromaticities[1],
+        src.chromaticities[2], src.chromaticities[3],
+        src.chromaticities[4], src.chromaticities[5],
+        src.chromaticities[6], src.chromaticities[7],
+    };
+    dst.hasWhiteLuminance = src.hasWhiteLuminance;
+    dst.whiteLuminance = src.whiteLuminance;
+    dst.hasAcesImageContainerFlag = src.hasAcesImageContainerFlag;
+    dst.acesImageContainerFlag = src.acesImageContainerFlag;
+    if (!src.colorSpaceName.empty()) {
+        dst.hasColorSpaceName = true;
+        const size_t copyLen = std::min(src.colorSpaceName.size(), sizeof(dst.colorSpaceName) - 1);
+        std::memcpy(dst.colorSpaceName, src.colorSpaceName.data(), copyLen);
+        dst.colorSpaceName[copyLen] = '\0';
+    }
+    dst.sawRgb = src.sawRgb;
+    dst.sawAlpha = src.sawAlpha;
+    dst.sawLuma = src.sawLuma;
+    return dst;
+}
+
+scene::RenderImage::EXRDecodeMetadata fromCExrMetadata(const MetallicEXRMetadata& src)
+{
+    scene::RenderImage::EXRDecodeMetadata dst;
+    dst.valid = true;
+    dst.hasChromaticities = src.hasChromaticities;
+    dst.chromaticities = {
+        src.chromaticities.redX, src.chromaticities.redY,
+        src.chromaticities.greenX, src.chromaticities.greenY,
+        src.chromaticities.blueX, src.chromaticities.blueY,
+        src.chromaticities.whiteX, src.chromaticities.whiteY,
+    };
+    dst.hasWhiteLuminance = src.hasWhiteLuminance;
+    dst.whiteLuminance = src.whiteLuminance;
+    dst.hasAcesImageContainerFlag = src.hasAcesImageContainerFlag;
+    dst.acesImageContainerFlag = src.acesImageContainerFlag;
+    if (src.hasColorSpaceName) {
+        dst.colorSpaceName = src.colorSpaceName;
+    }
+    dst.sawRgb = src.sawRgb;
+    dst.sawAlpha = src.sawAlpha;
+    dst.sawLuma = src.sawLuma;
+    return dst;
+}
+
+bool decodeExrBytesForMaterial(
+    const uint8_t* encodedPtr,
+    size_t encodedSize,
+    std::string_view label,
+    uint32_t& outWidth,
+    uint32_t& outHeight,
+    std::vector<uint8_t>& outPixels,
+    scene::RenderImage::EXRDecodeMetadata& outMeta,
+    std::string& outWarning)
+{
+    if (!metallicIsOpenEXRMagic(encodedPtr, encodedSize)) {
+        outWarning = "failed to decode OpenEXR material texture '" + std::string(label) +
+            "': invalid OpenEXR magic header";
+        return false;
+    }
+    float* rgbaPixels = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    MetallicEXRMetadata meta{};
+    char errorBuf[256]{};
+    if (!metallicDecodeOpenEXRMemoryWithMetadata(
+            encodedPtr, encodedSize, &rgbaPixels, &width, &height, &meta, errorBuf, sizeof(errorBuf)) ||
+        rgbaPixels == nullptr || width == 0 || height == 0) {
+        if (rgbaPixels != nullptr) { metallicFreeOpenEXRPixels(rgbaPixels); }
+        outWarning = "failed to decode OpenEXR material texture '" + std::string(label) + "'";
+        if (errorBuf[0] != '\0') {
+            outWarning += ": ";
+            outWarning += errorBuf;
+        }
+        return false;
+    }
+    const uint64_t byteSize = rgba32fByteSize(width, height);
+    if (byteSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        metallicFreeOpenEXRPixels(rgbaPixels);
+        outWarning = "decoded OpenEXR material texture is too large";
+        return false;
+    }
+    outWidth = width;
+    outHeight = height;
+    outMeta = fromCExrMetadata(meta);
+    outPixels.resize(static_cast<size_t>(byteSize));
+    std::memcpy(outPixels.data(), rgbaPixels, static_cast<size_t>(byteSize));
+    metallicFreeOpenEXRPixels(rgbaPixels);
+    return true;
+}
+
+bool decodeExrFileForMaterial(
+    const std::filesystem::path& path,
+    std::string_view label,
+    uint32_t& outWidth,
+    uint32_t& outHeight,
+    std::vector<uint8_t>& outPixels,
+    scene::RenderImage::EXRDecodeMetadata& outMeta,
+    std::string& outWarning)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        outWarning = "failed to open OpenEXR material texture '" + path.string() + "'";
+        return false;
+    }
+    const std::streampos endPos = file.tellg();
+    if (endPos <= 0 || static_cast<uint64_t>(endPos) > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        outWarning = "OpenEXR material texture '" + path.string() + "' is empty or too large";
+        return false;
+    }
+    std::vector<uint8_t> encoded(static_cast<size_t>(endPos));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()))) {
+        outWarning = "failed to read OpenEXR material texture '" + path.string() + "'";
+        return false;
+    }
+    return decodeExrBytesForMaterial(
+        encoded.data(), encoded.size(), label, outWidth, outHeight, outPixels, outMeta, outWarning);
+}
+
+std::vector<uint8_t> buildNextRgba32fMip(
+    const uint8_t* sourcePixels,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight)
+{
+    const uint32_t targetWidth = std::max(sourceWidth / 2u, 1u);
+    const uint32_t targetHeight = std::max(sourceHeight / 2u, 1u);
+    std::vector<uint8_t> target(static_cast<size_t>(rgba32fByteSize(targetWidth, targetHeight)));
+    for (uint32_t y = 0; y < targetHeight; ++y) {
+        for (uint32_t x = 0; x < targetWidth; ++x) {
+            double sums[4]{};
+            uint32_t sampleCount = 0;
+            for (uint32_t offsetY = 0; offsetY < 2u; ++offsetY) {
+                const uint32_t sourceY = std::min(y * 2u + offsetY, sourceHeight - 1u);
+                for (uint32_t offsetX = 0; offsetX < 2u; ++offsetX) {
+                    const uint32_t sourceX = std::min(x * 2u + offsetX, sourceWidth - 1u);
+                    const size_t sourceOffset = static_cast<size_t>(sourceY * sourceWidth + sourceX) * 16u;
+                    float sample[4]{};
+                    std::memcpy(sample, sourcePixels + sourceOffset, sizeof(sample));
+                    for (uint32_t c = 0; c < 4u; ++c) { sums[c] += static_cast<double>(sample[c]); }
+                    ++sampleCount;
+                }
+            }
+            float out[4]{};
+            const double invCount = 1.0 / static_cast<double>(sampleCount);
+            for (uint32_t c = 0; c < 4u; ++c) { out[c] = static_cast<float>(sums[c] * invCount); }
+            const size_t targetOffset = static_cast<size_t>(y * targetWidth + x) * 16u;
+            std::memcpy(target.data() + targetOffset, out, sizeof(out));
+        }
+    }
+    return target;
+}
+
+std::vector<DecodedMaterialTexture> buildFloatMaterialMipChain(
+    const uint8_t* pixels,
+    uint32_t width,
+    uint32_t height,
+    std::string_view label)
+{
+    std::vector<DecodedMaterialTexture> mipChain;
+    mipChain.reserve(mipCountForDimensions(width, height));
+
+    DecodedMaterialTexture baseMip;
+    baseMip.width = width;
+    baseMip.height = height;
+    baseMip.format = Format::RGBA32Sfloat;
+    baseMip.label = std::string(label);
+    const uint64_t baseByteSize = rgba32fByteSize(width, height);
+    baseMip.pixels.assign(pixels, pixels + static_cast<size_t>(baseByteSize));
+    mipChain.push_back(std::move(baseMip));
+
+    while (mipChain.back().width > 1 || mipChain.back().height > 1) {
+        const DecodedMaterialTexture& sourceMip = mipChain.back();
+        DecodedMaterialTexture nextMip;
+        nextMip.width = std::max(sourceMip.width / 2u, 1u);
+        nextMip.height = std::max(sourceMip.height / 2u, 1u);
+        nextMip.format = Format::RGBA32Sfloat;
+        nextMip.label = std::string(label);
+        nextMip.pixels = buildNextRgba32fMip(sourceMip.pixels.data(), sourceMip.width, sourceMip.height);
+        mipChain.push_back(std::move(nextMip));
+    }
+    return mipChain;
+}
+
+std::vector<uint8_t> transformFloatPixelsRgb(
+    const uint8_t* sourcePixels,
+    uint32_t width,
+    uint32_t height,
+    const color::Matrix& matrix)
+{
+    const uint64_t byteSize = rgba32fByteSize(width, height);
+    std::vector<uint8_t> out(static_cast<size_t>(byteSize));
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    for (size_t i = 0; i < pixelCount; ++i) {
+        float px[4]{};
+        std::memcpy(px, sourcePixels + i * 16u, sizeof(px));
+        const color::RGB transformed = color::transform(matrix, {px[0], px[1], px[2]});
+        const float dst[4]{transformed[0], transformed[1], transformed[2], px[3]};
+        std::memcpy(out.data() + i * 16u, dst, sizeof(dst));
+    }
+    return out;
+}
+
+struct ImageColorUsage {
+    bool usedAsColorWithoutOverride = false;
+    bool usedAsColorWithExplicitOverride = false;
+    bool usedAsData = false;
+};
+
+ImageColorUsage collectImageColorUsage(const scene::Scene& loadedScene, size_t imageIndex)
+{
+    ImageColorUsage usage;
+    const auto recordTextureInfo = [&](const scene::RenderTextureInfo& info) {
+        if (info.textureIndex < 0 || static_cast<size_t>(info.textureIndex) >= loadedScene.textures().size()) {
+            return;
+        }
+        const int32_t texImage = loadedScene.textures()[static_cast<size_t>(info.textureIndex)].imageIndex;
+        if (texImage < 0 || static_cast<size_t>(texImage) != imageIndex) { return; }
+        if (info.colorMetadata.semantic == TextureSemantic::Data) {
+            usage.usedAsData = true;
+        } else if (info.colorMetadata.source.transfer == TransferFunction::sRGB) {
+            usage.usedAsColorWithoutOverride = true;
+        } else {
+            usage.usedAsColorWithExplicitOverride = true;
+        }
+    };
+    for (const scene::RenderMaterial& material : loadedScene.materials()) {
+        for (const auto* info : {
+                &material.baseColorTexture, &material.metallicRoughnessTexture, &material.normalTexture,
+                &material.displacementTexture, &material.occlusionTexture, &material.emissiveTexture,
+                &material.transmissionTexture, &material.thicknessTexture,
+                &material.diffuseTransmissionTexture, &material.diffuseTransmissionColorTexture,
+                &material.specularTexture, &material.specularColorTexture}) {
+            recordTextureInfo(*info);
+        }
+        for (const auto& customTex : material.customTextures) {
+            recordTextureInfo(customTex);
+        }
+        if (material.terrainLayers) {
+            for (const auto& w : material.terrainLayers->weightMaps) { recordTextureInfo(w); }
+            for (const auto& layer : material.terrainLayers->layers) {
+                recordTextureInfo(layer.baseColor);
+                recordTextureInfo(layer.normal);
+                recordTextureInfo(layer.roughness);
+            }
+        }
+    }
+    for (const scene::RenderDecal& decal : loadedScene.decals()) {
+        if (decal.baseColorTexture >= 0 &&
+            static_cast<size_t>(decal.baseColorTexture) < loadedScene.textures().size() &&
+            loadedScene.textures()[static_cast<size_t>(decal.baseColorTexture)].imageIndex == static_cast<int32_t>(imageIndex)) {
+            usage.usedAsColorWithoutOverride = true;
+        }
+        if (decal.roughnessTexture >= 0 &&
+            static_cast<size_t>(decal.roughnessTexture) < loadedScene.textures().size() &&
+            loadedScene.textures()[static_cast<size_t>(decal.roughnessTexture)].imageIndex == static_cast<int32_t>(imageIndex)) {
+            usage.usedAsData = true;
+        }
+    }
+    return usage;
+}
+
+bool resolveExrMaterialTextureColor(
+    const scene::Scene& loadedScene,
+    size_t imageIndex,
+    std::string_view label,
+    const scene::RenderImage::EXRDecodeMetadata& exrMetadata,
+    const uint8_t* basePixels,
+    uint32_t width,
+    uint32_t height,
+    const std::vector<scene::RenderImage::Mip>* preparedMips,
+    std::optional<ColorPrimaries>& outResolvedPrimaries,
+    std::vector<scene::RenderImage::Mip>& outTransformedMips,
+    std::vector<uint8_t>& outTransformedBase,
+    std::string& log)
+{
+    outResolvedPrimaries.reset();
+    outTransformedMips.clear();
+    outTransformedBase.clear();
+    if (!exrMetadata.valid) { return true; }
+
+    const ImageColorUsage usage = collectImageColorUsage(loadedScene, imageIndex);
+    if (!usage.usedAsColorWithoutOverride) { return true; }
+
+    color::EXRChromaticities srcChroma{};
+    std::string chromaError;
+    if (!color::resolveEXRChromaticities(toCExrMetadata(exrMetadata), std::nullopt, srcChroma, &chromaError)) {
+        appendScenePathTraceWarning(
+            log, "OpenEXR material texture '" + std::string(label) + "': " + chromaError);
+        return false;
+    }
+
+    if (const auto matched = color::matchKnownLinearColorSpace(srcChroma)) {
+        outResolvedPrimaries = matched->primaries;
+        return true;
+    }
+
+    // Custom chromaticities outside the 4-entry GPU primaries table (e.g. Display-P3):
+    // convert linear RGB to the active working color space on CPU unless shared with a Data or explicit-override slot.
+    if (usage.usedAsData || usage.usedAsColorWithExplicitOverride) {
+        appendScenePathTraceWarning(
+            log,
+            "OpenEXR material texture '" + std::string(label) +
+                "' with custom chromaticities is shared across incompatible color/data slots; preserving raw float channels");
+        return true;
+    }
+
+    const SceneWorkingColorSpace workingSpace = sceneWorkingColorSpace();
+    color::Matrix toWorking{};
+    if (!color::computeChromaticitiesToWorkingMatrix(srcChroma, workingSpace, toWorking, &chromaError)) {
+        appendScenePathTraceWarning(
+            log, "OpenEXR material texture '" + std::string(label) + "': " + chromaError);
+        return false;
+    }
+    if (preparedMips != nullptr && !preparedMips->empty()) {
+        outTransformedMips.reserve(preparedMips->size());
+        for (const auto& mip : *preparedMips) {
+            if (mip.pixels.size() < rgba32fByteSize(mip.width, mip.height)) {
+                appendScenePathTraceWarning(
+                    log, "OpenEXR material texture '" + std::string(label) + "' has truncated float mip data");
+                return false;
+            }
+            outTransformedMips.push_back(scene::RenderImage::Mip{
+                .width = mip.width,
+                .height = mip.height,
+                .pixels = transformFloatPixelsRgb(mip.pixels.data(), mip.width, mip.height, toWorking),
+            });
+        }
+    } else if (basePixels != nullptr) {
+        outTransformedBase = transformFloatPixelsRgb(basePixels, width, height, toWorking);
+    }
+    outResolvedPrimaries = workingSpace == SceneWorkingColorSpace::ACEScg
+        ? ColorPrimaries::ACESAP1 : ColorPrimaries::Rec709;
+    return true;
+}
+
 std::vector<uint8_t> buildNextRgba8Mip(
     const uint8_t* sourcePixels,
     uint32_t sourceWidth,
@@ -557,6 +1014,9 @@ bool decodeSceneTexture(
     if (!image.decodedMips.empty()) {
         outTexture.width = image.decodedMips.front().width;
         outTexture.height = image.decodedMips.front().height;
+        outTexture.format = image.decodedFormat == scene::RenderImage::PixelFormat::RGBA32Sfloat
+            ? Format::RGBA32Sfloat : Format::RGBA8Unorm;
+        outTexture.exrMetadata = image.exrMetadata;
         outTexture.preparedMips = &image.decodedMips;
         return outTexture.width > 0 && outTexture.height > 0;
     }
@@ -565,6 +1025,30 @@ bool decodeSceneTexture(
             log,
             image.decodeWarning.empty() ? "failed to decode material texture" : image.decodeWarning);
         return false;
+    }
+
+    std::filesystem::path resolvedPath;
+    if (image.encodedData.empty() && !image.uri.empty() && image.uri.rfind("data:", 0) != 0) {
+        resolvedPath = image.uri;
+        if (resolvedPath.is_relative()) {
+            resolvedPath = loadedScene.filename().parent_path() / resolvedPath;
+        }
+    }
+    if (isExrMaterialSource(image.encodedData.empty() ? nullptr : &image.encodedData, resolvedPath)) {
+        std::string exrWarning;
+        const bool decodedExr = !image.encodedData.empty()
+            ? decodeExrBytesForMaterial(
+                  image.encodedData.data(), image.encodedData.size(), outTexture.label,
+                  outTexture.width, outTexture.height, outTexture.pixels, outTexture.exrMetadata, exrWarning)
+            : decodeExrFileForMaterial(
+                  resolvedPath, outTexture.label,
+                  outTexture.width, outTexture.height, outTexture.pixels, outTexture.exrMetadata, exrWarning);
+        if (!decodedExr) {
+            appendScenePathTraceWarning(log, exrWarning);
+            return false;
+        }
+        outTexture.format = Format::RGBA32Sfloat;
+        return true;
     }
 
     int width = 0;
@@ -588,11 +1072,7 @@ bool decodeSceneTexture(
             appendScenePathTraceWarning(log, "data URI material textures are not supported yet");
             return false;
         }
-        std::filesystem::path imagePath = image.uri;
-        if (imagePath.is_relative()) {
-            imagePath = loadedScene.filename().parent_path() / imagePath;
-        }
-        pixels = stbi_load(imagePath.string().c_str(), &width, &height, &channelCount, 4);
+        pixels = stbi_load(resolvedPath.string().c_str(), &width, &height, &channelCount, 4);
     }
 
     if (pixels == nullptr || width <= 0 || height <= 0) {
@@ -635,6 +1115,8 @@ public:
         bool ok = false;
         uint32_t width = 0;
         uint32_t height = 0;
+        Format format = Format::RGBA8Unorm;
+        scene::RenderImage::EXRDecodeMetadata exrMetadata{};
         std::string label;
         std::vector<scene::RenderImage::Mip> mips;
         std::string warning;
@@ -712,6 +1194,40 @@ private:
             const auto& req = requests_[slot];
             ResultItem item;
             item.label = req.label;
+            if (isExrMaterialSource(req.encodedData, req.filePath)) {
+                uint32_t exrWidth = 0;
+                uint32_t exrHeight = 0;
+                std::vector<uint8_t> exrPixels;
+                const bool decodedExr = (req.encodedData && !req.encodedData->empty())
+                    ? decodeExrBytesForMaterial(
+                          req.encodedData->data(), req.encodedData->size(), req.label,
+                          exrWidth, exrHeight, exrPixels, item.exrMetadata, item.warning)
+                    : decodeExrFileForMaterial(
+                          req.filePath, req.label,
+                          exrWidth, exrHeight, exrPixels, item.exrMetadata, item.warning);
+                if (decodedExr && exrWidth > 0 && exrHeight > 0) {
+                    auto chain = buildFloatMaterialMipChain(exrPixels.data(), exrWidth, exrHeight, req.label);
+                    item.mips.reserve(chain.size());
+                    for (auto& mip : chain) {
+                        item.mips.push_back(scene::RenderImage::Mip{
+                            .width = mip.width,
+                            .height = mip.height,
+                            .pixels = std::move(mip.pixels),
+                        });
+                    }
+                    item.width = exrWidth;
+                    item.height = exrHeight;
+                    item.format = Format::RGBA32Sfloat;
+                    item.ok = true;
+                }
+                item.ready = true;
+                {
+                    std::lock_guard lock(mutex_);
+                    results_[slot] = std::move(item);
+                }
+                cv_.notify_all();
+                continue;
+            }
             int width = 0, height = 0, channelCount = 0;
             stbi_uc* pixels = nullptr;
             if (req.encodedData && !req.encodedData->empty()) {
@@ -782,20 +1298,24 @@ Result<> createMaterialTexture(
     std::string_view label,
     ScenePathTraceMaterialTexture& outTexture,
     std::string& log,
-    const std::vector<scene::RenderImage::Mip>* preparedMips = nullptr)
+    const std::vector<scene::RenderImage::Mip>* preparedMips = nullptr,
+    Format format = Format::RGBA8Unorm)
 {
     if ((pixels == nullptr && (preparedMips == nullptr || preparedMips->empty())) ||
-        width == 0 || height == 0) {
+        width == 0 || height == 0 ||
+        (format != Format::RGBA8Unorm && format != Format::RGBA32Sfloat)) {
         return makeError(Error::InvalidArgument);
     }
 
     outTexture = ScenePathTraceMaterialTexture{};
     outTexture.width = width;
     outTexture.height = height;
-    outTexture.format = Format::RGBA8Unorm;
+    outTexture.format = format;
     std::vector<DecodedMaterialTexture> generatedMipChain;
     if (preparedMips == nullptr || preparedMips->empty()) {
-        generatedMipChain = buildMaterialMipChain(pixels, width, height, label);
+        generatedMipChain = format == Format::RGBA32Sfloat
+            ? buildFloatMaterialMipChain(pixels, width, height, label)
+            : buildMaterialMipChain(pixels, width, height, label);
     }
     const size_t mipCount = preparedMips != nullptr && !preparedMips->empty()
         ? preparedMips->size()
@@ -808,7 +1328,7 @@ Result<> createMaterialTexture(
     outTexture.byteSize = 0;
     const uint64_t uploadAlignment = std::max<uint64_t>(
         device.capabilities().textureUploadBufferOffsetAlignment,
-        1ull);
+        format == Format::RGBA32Sfloat ? 16ull : 1ull);
     uint64_t allocationSize = 0;
     for (uint32_t mipIndex = 0; mipIndex < mipCount; ++mipIndex) {
         const uint32_t mipWidth = preparedMips != nullptr && !preparedMips->empty()
@@ -823,7 +1343,9 @@ Result<> createMaterialTexture(
         ScenePathTraceTextureMipUpload upload;
         upload.width = mipWidth;
         upload.height = mipHeight;
-        upload.byteSize = rgba8ByteSize(mipWidth, mipHeight);
+        upload.byteSize = format == Format::RGBA32Sfloat
+            ? rgba32fByteSize(mipWidth, mipHeight)
+            : rgba8ByteSize(mipWidth, mipHeight);
         upload.bufferOffset = (allocationSize + uploadAlignment - 1u) /
             uploadAlignment * uploadAlignment;
         if (mipPixels.size() < upload.byteSize ||
@@ -956,11 +1478,18 @@ void stampTextureFormat(SceneMaterialData::TextureInfo& info, const ScenePathTra
     info.sourceLodTerm = makeTextureLodTerm(texture.sourceWidth, texture.sourceHeight);
     info.sourceMipCount = texture.sourceMipCount;
     // KTX2 vkFormat declares the transfer function: sRGB views decode in
-    // hardware, while UNORM KTX2 is already linear. Legacy PNG views
-    // retain their existing shader-side sRGB conversion.
-    uint32_t flags = uint32_t(info.transform0[3]);
-    if (compressedBlockBytes(texture.format) != 0) { flags |= 1u; }
+    // hardware, while UNORM KTX2 and OpenEXR RGBA32Sfloat are already linear.
+    // Legacy PNG views retain their existing shader-side sRGB conversion.
+    const uint32_t originalFlags = uint32_t(info.transform0[3]);
+    uint32_t flags = originalFlags;
+    if (compressedBlockBytes(texture.format) != 0 || texture.format == Format::RGBA32Sfloat) { flags |= 1u; }
     if (normal && texture.format == Format::BC5Unorm) { flags |= 2u; }
+    if (texture.format == Format::RGBA32Sfloat &&
+        texture.exrResolvedPrimaries.has_value() &&
+        (originalFlags & 4u) == 0u &&
+        (originalFlags & 1u) == 0u) {
+        flags = (flags & ~(3u << 3u)) | (static_cast<uint32_t>(*texture.exrResolvedPrimaries) << 3u);
+    }
     info.transform0[3] = float(flags);
 }
 
@@ -983,7 +1512,7 @@ std::vector<uint32_t> buildTextureFormatFlags(const std::vector<ScenePathTraceMa
     std::vector<uint32_t> flags(textures.size(), 0u);
     for (size_t i = 0; i < textures.size(); ++i) {
         uint32_t value = 0u;
-        if (compressedBlockBytes(textures[i].format) != 0) { value |= 1u; }
+        if (compressedBlockBytes(textures[i].format) != 0 || textures[i].format == Format::RGBA32Sfloat) { value |= 1u; }
         if (textures[i].format == Format::BC5Unorm) { value |= 2u; }
         flags[i] = value;
     }
@@ -1355,17 +1884,20 @@ struct ScenePathTraceResources::Impl {
         Failed,
     };
 
-    static constexpr uint64_t kUploadBatchByteLimit = 64ull * 1024ull * 1024ull;
-    static constexpr uint32_t kUploadBatchRegionLimit = 128;
     static constexpr uint32_t kMaxUploadBatchesInFlight = 3;
 
     struct UploadBatch {
         SceneUploadStagingArena staging;
+        Queue* uploadQueue = nullptr;
+        Queue* acquireQueue = nullptr;
         std::unique_ptr<CommandPool> uploadPool;
         std::unique_ptr<CommandBuffer> uploadCommands;
         std::unique_ptr<CommandPool> acquirePool;
         std::unique_ptr<CommandBuffer> acquireCommands;
         std::unique_ptr<Semaphore> timeline;
+        uint64_t timelineCounter = 0;
+        uint64_t copySignalValue = 0;
+        uint64_t acquireSignalValue = 0;
         uint64_t completionValue = 0;
         SceneResourceLogClock::time_point copySubmitted{}, acquireSubmitted{};
         bool copyObserved = false, acquireObserved = false;
@@ -1668,18 +2200,43 @@ struct ScenePathTraceResources::Impl {
             }
         }
         phase.next("Record texture copies");
+        std::vector<TextureBarrierDesc> toTransferBarriers;
+        toTransferBarriers.reserve(migration.textures.size());
+        for (const auto& image : migration.textures) {
+            if (image.uploaded || image.texture == nullptr || image.mipUploads.empty()) {
+                return makeError(Error::InvalidArgument);
+            }
+            toTransferBarriers.push_back(TextureBarrierDesc{
+                .texture = image.texture.get(),
+                .oldLayout = textureLayoutForResourceState(image.state),
+                .newLayout = TextureLayout::TransferDestination,
+                .before = resourceSyncScope(image.state, PipelineStageBits::AllCommands),
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .range = {.baseMip = 0, .mipCount = image.mipCount, .baseLayer = 0, .layerCount = 1},
+            });
+        }
+        if (!toTransferBarriers.empty()) {
+            if (auto commandResult = migration.commands->synchronize({.textures = toTransferBarriers}); !commandResult) { return commandResult; }
+        }
         for (auto& image : migration.textures) {
-            if (!(result = uploadTexture(*migration.commands, image))) { return result; }
-            TextureBarrierDesc barrier{
+            image.state = ResourceState::TransferDestination;
+            if (!(result = recordTextureCopies(*migration.commands, image))) { return result; }
+        }
+        std::vector<TextureBarrierDesc> toShaderReadBarriers;
+        toShaderReadBarriers.reserve(migration.textures.size());
+        for (const auto& image : migration.textures) {
+            toShaderReadBarriers.push_back(TextureBarrierDesc{
                 .texture = image.texture.get(),
                 .oldLayout = TextureLayout::TransferDestination,
                 .newLayout = TextureLayout::ShaderRead,
                 .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
                 .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
                 .range = {.mipCount = image.mipCount, .layerCount = 1},
-            };
-            if (auto commandResult = migration.commands->synchronize({.textures = {&barrier, 1}}); !commandResult) { return commandResult; }
-            image.state = ResourceState::ShaderRead;
+            });
+        }
+        if (!toShaderReadBarriers.empty()) {
+            if (auto commandResult = migration.commands->synchronize({.textures = toShaderReadBarriers}); !commandResult) { return commandResult; }
+            for (auto& image : migration.textures) { image.state = ResourceState::ShaderRead; }
         }
         if (migration.timestamps && !(result = migration.commands->writeTimestamp(
             *migration.timestamps, 1, PipelineStageBits::BottomOfPipe))) { return result; }
@@ -2020,7 +2577,7 @@ struct ScenePathTraceResources::Impl {
         for (const ScenePathTraceBufferUpload& upload : bufferUploads) {
             byteSize += upload.byteSize;
         }
-        return byteSize;
+        return std::max(byteSize, stagingArena.usedBytes());
     }
 
     uint32_t pendingUploadRegionCount() const
@@ -2093,17 +2650,17 @@ struct ScenePathTraceResources::Impl {
         if (pendingBytes == 0 && pendingRegions == 0) {
             return false;
         }
-        const bool byteLimitExceeded = additionalBytes > kUploadBatchByteLimit ||
-            pendingBytes > kUploadBatchByteLimit - additionalBytes;
-        const bool regionLimitExceeded = additionalRegions > kUploadBatchRegionLimit ||
-            pendingRegions > kUploadBatchRegionLimit - additionalRegions;
+        const bool byteLimitExceeded = additionalBytes > uploadBatchByteLimit ||
+            pendingBytes > uploadBatchByteLimit - additionalBytes;
+        const bool regionLimitExceeded = additionalRegions > uploadBatchRegionLimit ||
+            pendingRegions > uploadBatchRegionLimit - additionalRegions;
         return byteLimitExceeded || regionLimitExceeded;
     }
 
     bool uploadBatchLimitReached() const
     {
-        return pendingUploadByteSize() >= kUploadBatchByteLimit ||
-            pendingUploadRegionCount() >= kUploadBatchRegionLimit;
+        return pendingUploadByteSize() >= uploadBatchByteLimit ||
+            pendingUploadRegionCount() >= uploadBatchRegionLimit;
     }
 
     ~Impl()
@@ -2111,25 +2668,49 @@ struct ScenePathTraceResources::Impl {
         clear();
     }
 
-    Result<> submitTextureUploads(Device& device, Queue& graphicsQueue, std::string& log)
+    Result<> acquireUploadBatch(
+        Device& device,
+        Queue& uploadQueue,
+        Queue& graphicsQueue,
+        bool requiresGraphicsAcquire,
+        std::unique_ptr<UploadBatch>& outBatch,
+        std::string& log)
     {
-        const uint64_t batchByteSize = pendingUploadByteSize();
-        const uint32_t batchRegionCount = pendingUploadRegionCount();
-        if (batchRegionCount == 0) {
+        Queue* const expectedAcquireQueue = requiresGraphicsAcquire ? &graphicsQueue : nullptr;
+        for (auto iter = freeUploadBatches.begin(); iter != freeUploadBatches.end(); ++iter) {
+            auto& candidate = *iter;
+            if (!candidate || !candidate->complete() ||
+                candidate->uploadQueue != &uploadQueue ||
+                candidate->acquireQueue != expectedAcquireQueue ||
+                candidate->uploadPool == nullptr || candidate->uploadCommands == nullptr ||
+                candidate->timeline == nullptr ||
+                (requiresGraphicsAcquire && (candidate->acquirePool == nullptr || candidate->acquireCommands == nullptr))) {
+                continue;
+            }
+            Result<> resetResult = candidate->uploadPool->reset();
+            if (resetResult && requiresGraphicsAcquire) {
+                resetResult = candidate->acquirePool->reset();
+            }
+            if (!resetResult) {
+                log += resultMessage("CommandPool::reset(reused scene texture upload batch)", resetResult);
+                return resetResult;
+            }
+            candidate->copySignalValue = 0;
+            candidate->acquireSignalValue = 0;
+            candidate->completionValue = 0;
+            candidate->copyObserved = false;
+            candidate->acquireObserved = false;
+            candidate->observedCompletionValue = 0;
+            outBatch = std::move(candidate);
+            freeUploadBatches.erase(iter);
+            ++uploadStats.reusedBatches;
             return {};
         }
-        // Keep submitted command buffers, timelines and staging alive even if
-        // creating or submitting the graphics acquire step subsequently fails.
-        auto& batch = uploadBatches.emplace_back(std::make_unique<UploadBatch>());
-        batch->staging = stagingArena.takeUsedPages();
-        Queue* uploadQueue = device.getQueue(QueueType::Copy);
-        if (uploadQueue == nullptr) {
-            uploadQueue = &graphicsQueue;
-        }
-        const bool requiresGraphicsAcquire = uploadQueue != &graphicsQueue;
 
-        auto phaseBegin = SceneResourceLogClock::now();
-        Result<> result = device.createCommandPool(*uploadQueue).transform([&](auto rhiValue) { batch->uploadPool = std::move(rhiValue); });
+        auto batch = std::make_unique<UploadBatch>();
+        batch->uploadQueue = &uploadQueue;
+        batch->acquireQueue = expectedAcquireQueue;
+        Result<> result = device.createCommandPool(uploadQueue).transform([&](auto rhiValue) { batch->uploadPool = std::move(rhiValue); });
         if (!result || batch->uploadPool == nullptr) {
             log += resultMessage("createCommandPool(scene texture uploads)", result);
             return result ? makeError(Error::Failure) : result;
@@ -2144,15 +2725,88 @@ struct ScenePathTraceResources::Impl {
             log += resultMessage("createSemaphore(scene uploads)", result);
             return result ? makeError(Error::Failure) : result;
         }
+        if (requiresGraphicsAcquire) {
+            result = device.createCommandPool(graphicsQueue).transform([&](auto rhiValue) { batch->acquirePool = std::move(rhiValue); });
+            if (!result || batch->acquirePool == nullptr) {
+                log += resultMessage("createCommandPool(scene upload acquire)", result);
+                return result ? makeError(Error::Failure) : result;
+            }
+            result = batch->acquirePool->createCommandBuffer().transform([&](auto rhiValue) { batch->acquireCommands = std::move(rhiValue); });
+            if (!result || batch->acquireCommands == nullptr) {
+                log += resultMessage("createCommandBuffer(scene upload acquire)", result);
+                return result ? makeError(Error::Failure) : result;
+            }
+        }
+        ++uploadStats.createdBatchSlots;
+        outBatch = std::move(batch);
+        return {};
+    }
+
+    Result<> submitTextureUploads(Device& device, Queue& graphicsQueue, std::string& log)
+    {
+        const uint64_t batchByteSize = pendingUploadByteSize();
+        const uint32_t batchRegionCount = pendingUploadRegionCount();
+        if (batchRegionCount == 0) {
+            return {};
+        }
+        Queue* uploadQueue = device.getQueue(QueueType::Copy);
+        if (uploadQueue == nullptr) {
+            uploadQueue = &graphicsQueue;
+        }
+        const bool requiresGraphicsAcquire = uploadQueue != &graphicsQueue;
+
+        auto phaseBegin = SceneResourceLogClock::now();
+        std::unique_ptr<UploadBatch> acquiredBatch;
+        Result<> result = acquireUploadBatch(device, *uploadQueue, graphicsQueue, requiresGraphicsAcquire, acquiredBatch, log);
         uploadStats.commandSetupMs += sceneResourceElapsedMilliseconds(phaseBegin);
+        if (!result) {
+            return result;
+        }
+        // Keep submitted command buffers, timelines and staging alive even if
+        // creating or submitting the graphics acquire step subsequently fails.
+        auto& batch = uploadBatches.emplace_back(std::move(acquiredBatch));
+        batch->staging = stagingArena.takeUsedPages();
+
         phaseBegin = SceneResourceLogClock::now();
         result = batch->uploadCommands->begin();
         if (!result) {
             log += resultMessage("CommandBuffer::begin(scene texture uploads)", result);
             return result;
         }
+        std::vector<TextureBarrierDesc> toTransferBarriers;
+        toTransferBarriers.reserve(pendingTextures.size());
         for (const auto index : pendingTextures) {
-            result = uploadTexture(*batch->uploadCommands, materialTextures[index]);
+            auto& texture = materialTextures[index];
+            if (texture.uploaded) { continue; }
+            if (texture.mipUploads.empty() || texture.texture == nullptr) {
+                return makeError(Error::InvalidArgument);
+            }
+            toTransferBarriers.push_back(TextureBarrierDesc{
+                .texture = texture.texture.get(),
+                .oldLayout = textureLayoutForResourceState(texture.state),
+                .newLayout = TextureLayout::TransferDestination,
+                .before = resourceSyncScope(texture.state, PipelineStageBits::AllCommands),
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .range = {.baseMip = 0, .mipCount = texture.mipCount, .baseLayer = 0, .layerCount = 1},
+            });
+        }
+        if (!toTransferBarriers.empty()) {
+            result = batch->uploadCommands->synchronize(BarrierDesc{
+                .textures = toTransferBarriers,
+            });
+            if (!result) {
+                return result;
+            }
+            ++uploadStats.barrierCommands;
+            for (const auto index : pendingTextures) {
+                auto& texture = materialTextures[index];
+                if (!texture.uploaded) {
+                    texture.state = ResourceState::TransferDestination;
+                }
+            }
+        }
+        for (const auto index : pendingTextures) {
+            result = recordTextureCopies(*batch->uploadCommands, materialTextures[index]);
             if (!result) {
                 return result;
             }
@@ -2175,10 +2829,13 @@ struct ScenePathTraceResources::Impl {
             return result;
         }
 
+        const uint64_t copySignalValue = ++batch->timelineCounter;
+        const uint64_t acquireSignalValue = requiresGraphicsAcquire ? ++batch->timelineCounter : 0;
+
         CommandBuffer* commandBuffers[] = {batch->uploadCommands.get()};
         const SemaphoreSubmitDesc signal{
             .semaphore = batch->timeline.get(),
-            .value = 1,
+            .value = copySignalValue,
             .stages = requiresGraphicsAcquire ? PipelineStageBits::Transfer : PipelineStageBits::AllCommands,
         };
         uploadStats.recordMs += sceneResourceElapsedMilliseconds(phaseBegin);
@@ -2193,24 +2850,17 @@ struct ScenePathTraceResources::Impl {
             return result;
         }
 
-        batch->completionValue = 1;
+        batch->copySignalValue = copySignalValue;
+        batch->completionValue = copySignalValue;
         ++uploadStats.submittedBatches;
+        if (!firstBatchSubmittedAt) {
+            firstBatchSubmittedAt = batch->copySubmitted;
+        }
         uploadStats.submittedBytes += batchByteSize;
+        uploadStats.submittedRegions += batchRegionCount;
         uploadStats.inFlightBatches = static_cast<uint32_t>(uploadBatches.size());
         uploadStats.peakInFlightBatches = std::max(uploadStats.peakInFlightBatches, uploadStats.inFlightBatches);
         if (requiresGraphicsAcquire) {
-            phaseBegin = SceneResourceLogClock::now();
-            result = device.createCommandPool(graphicsQueue).transform([&](auto rhiValue) { batch->acquirePool = std::move(rhiValue); });
-            if (!result || batch->acquirePool == nullptr) {
-                log += resultMessage("createCommandPool(scene upload acquire)", result);
-                return result ? makeError(Error::Failure) : result;
-            }
-            result = batch->acquirePool->createCommandBuffer().transform([&](auto rhiValue) { batch->acquireCommands = std::move(rhiValue); });
-            if (!result || batch->acquireCommands == nullptr) {
-                log += resultMessage("createCommandBuffer(scene upload acquire)", result);
-                return result ? makeError(Error::Failure) : result;
-            }
-            uploadStats.commandSetupMs += sceneResourceElapsedMilliseconds(phaseBegin);
             phaseBegin = SceneResourceLogClock::now();
             result = batch->acquireCommands->begin();
             if (!result) {
@@ -2227,12 +2877,12 @@ struct ScenePathTraceResources::Impl {
             CommandBuffer* acquireCommandBuffers[] = {batch->acquireCommands.get()};
             const SemaphoreSubmitDesc wait{
                 .semaphore = batch->timeline.get(),
-                .value = 1,
+                .value = copySignalValue,
                 .stages = PipelineStageBits::AllCommands,
             };
             const SemaphoreSubmitDesc acquireSignal{
                 .semaphore = batch->timeline.get(),
-                .value = 2,
+                .value = acquireSignalValue,
                 .stages = PipelineStageBits::AllCommands,
             };
             uploadStats.recordMs += sceneResourceElapsedMilliseconds(phaseBegin);
@@ -2247,7 +2897,8 @@ struct ScenePathTraceResources::Impl {
                 log += resultMessage("Queue::submit(scene upload acquire)", result);
                 return result;
             }
-            batch->completionValue = 2;
+            batch->acquireSignalValue = acquireSignalValue;
+            batch->completionValue = acquireSignalValue;
         }
         // The batch arena owns every staging page until its acquire completes.
         // Remove only this batch's pending uploads so later batches cannot
@@ -2287,37 +2938,60 @@ struct ScenePathTraceResources::Impl {
         return ready;
     }
 
+    void updateCompletionPercentiles()
+    {
+        uploadStats.copyCompletionP50Ms = percentileMilliseconds(copyCompletionSamplesMs, 0.50);
+        uploadStats.copyCompletionP95Ms = percentileMilliseconds(copyCompletionSamplesMs, 0.95);
+        uploadStats.acquireCompletionP50Ms = percentileMilliseconds(acquireCompletionSamplesMs, 0.50);
+        uploadStats.acquireCompletionP95Ms = percentileMilliseconds(acquireCompletionSamplesMs, 0.95);
+    }
+
     void retireCompletedTextureUploads()
     {
+        bool sampled = false;
         for (auto& batch : uploadBatches) {
             if (batch->completionValue == 0 || !batch->timeline) { continue; }
             const auto value = batch->timeline->currentValue();
             batch->observedCompletionValue = value;
-            if (value >= 1 && !batch->copyObserved) {
+            if (batch->copySignalValue != 0 && value >= batch->copySignalValue && !batch->copyObserved) {
                 const auto ms = sceneResourceElapsedMilliseconds(batch->copySubmitted);
                 uploadStats.copyCompletionObservedMs += ms;
                 uploadStats.maxCopyCompletionObservedMs = std::max(uploadStats.maxCopyCompletionObservedMs, ms);
                 ++uploadStats.copyCompletionSamples;
+                copyCompletionSamplesMs.push_back(ms);
                 batch->copyObserved = true;
+                sampled = true;
             }
-            if (value >= 2 && batch->completionValue == 2 && !batch->acquireObserved) {
+            if (batch->acquireSignalValue != 0 && value >= batch->acquireSignalValue && !batch->acquireObserved) {
                 const auto ms = sceneResourceElapsedMilliseconds(batch->acquireSubmitted);
                 uploadStats.acquireCompletionObservedMs += ms;
                 uploadStats.maxAcquireCompletionObservedMs = std::max(uploadStats.maxAcquireCompletionObservedMs, ms);
                 ++uploadStats.acquireCompletionSamples;
+                acquireCompletionSamplesMs.push_back(ms);
                 batch->acquireObserved = true;
+                sampled = true;
             }
+        }
+        if (sampled) {
+            updateCompletionPercentiles();
         }
         // Retire from the same observation used for timing. A second counter
         // query could complete acquire between queries and lose that sample.
         while (!uploadBatches.empty() && (uploadBatches.front()->completionValue == 0 ||
             uploadBatches.front()->observedCompletionValue >= uploadBatches.front()->completionValue)) {
-            auto& batch = *uploadBatches.front();
-            stagingArena.recycle(std::move(batch.staging));
-            if (batch.completionValue != 0) {
-                ++uploadStats.completedBatches;
-            }
+            auto completedBatch = std::move(uploadBatches.front());
             uploadBatches.pop_front();
+            stagingArena.recycle(std::move(completedBatch->staging));
+            if (completedBatch->completionValue != 0) {
+                ++uploadStats.completedBatches;
+                completedBatch->copySignalValue = 0;
+                completedBatch->acquireSignalValue = 0;
+                completedBatch->completionValue = 0;
+                completedBatch->copyObserved = false;
+                completedBatch->acquireObserved = false;
+                completedBatch->observedCompletionValue = 0;
+                freeUploadBatches.push_back(std::move(completedBatch));
+            }
         }
         uploadStats.inFlightBatches = static_cast<uint32_t>(uploadBatches.size());
     }
@@ -2327,18 +3001,28 @@ struct ScenePathTraceResources::Impl {
         if (uploadProfileReported) { return; }
         uploadProfileReported = true;
         uploadStats.textureWallMs = sceneResourceElapsedMilliseconds(textureLoadBegin);
+        uploadStats.firstBatchSubmitToReadyMs = firstBatchSubmittedAt
+            ? sceneResourceElapsedMilliseconds(*firstBatchSubmittedAt)
+            : 0.0;
+        updateCompletionPercentiles();
         if (device) { device->logMemoryBudget("texture uploads completed"); }
-        spdlog::info("[SceneResources] Upload profile wall={:.2f} header={:.2f} plan={:.2f} build={:.2f} open={:.2f} read={:.2f} decode={:.2f} image={:.2f} staging={:.2f} memcpy={:.2f} flush={:.2f} ms",
-            uploadStats.textureWallMs, uploadStats.textureHeaderMs, uploadStats.texturePlanMs, uploadStats.textureBuildMs,
+        spdlog::info("[SceneResources] Upload profile wall={:.2f} firstBatchToReady={:.2f} maxPumpStep={:.2f} header={:.2f} plan={:.2f} build={:.2f} open={:.2f} read={:.2f} decode={:.2f} image={:.2f} staging={:.2f} memcpy={:.2f} flush={:.2f} ms",
+            uploadStats.textureWallMs, uploadStats.firstBatchSubmitToReadyMs, uploadStats.maxPumpStepMs,
+            uploadStats.textureHeaderMs, uploadStats.texturePlanMs, uploadStats.textureBuildMs,
             uploadStats.ktx.openMs, uploadStats.ktx.readMs, uploadStats.ktx.decodeMs, uploadStats.imageCreateMs,
             uploadStats.stagingMs, uploadStats.stagingCopyMs, uploadStats.stagingFlushMs);
-        spdlog::info("[SceneResources] Upload profile setup={:.2f} record={:.2f} copySubmit={:.2f} acquireSubmit={:.2f} backpressure={:.2f} finalWait={:.2f} ms; opens={} mips={} decoders={} storedBytes={} decodedBytes={}",
+        spdlog::info("[SceneResources] Upload profile setup={:.2f} record={:.2f} copySubmit={:.2f} acquireSubmit={:.2f} backpressure={:.2f} finalWait={:.2f} ms; batches={} regions={} copyCmds={} barriers={} slots={} reused={} opens={} mips={} decoders={} storedBytes={} decodedBytes={}",
             uploadStats.commandSetupMs, uploadStats.recordMs, uploadStats.copySubmitMs, uploadStats.acquireSubmitMs,
-            uploadStats.backpressureMs, uploadStats.finalWaitMs, uploadStats.ktx.fileOpens, uploadStats.ktx.decodedMips,
-            uploadStats.ktx.decoderCreations, uploadStats.ktx.storedBytes, uploadStats.ktx.decodedBytes);
-        spdlog::info("[SceneResources] Host-observed completion latency (NOT GPU time): copy avg/max={:.2f}/{:.2f} acquire avg/max={:.2f}/{:.2f} ms",
-            uploadStats.copyCompletionObservedMs / std::max<uint64_t>(1, uploadStats.copyCompletionSamples), uploadStats.maxCopyCompletionObservedMs,
-            uploadStats.acquireCompletionObservedMs / std::max<uint64_t>(1, uploadStats.acquireCompletionSamples), uploadStats.maxAcquireCompletionObservedMs);
+            uploadStats.backpressureMs, uploadStats.finalWaitMs, uploadStats.submittedBatches,
+            uploadStats.submittedRegions, uploadStats.textureCopyCommands, uploadStats.barrierCommands,
+            uploadStats.createdBatchSlots, uploadStats.reusedBatches, uploadStats.ktx.fileOpens,
+            uploadStats.ktx.decodedMips, uploadStats.ktx.decoderCreations, uploadStats.ktx.storedBytes,
+            uploadStats.ktx.decodedBytes);
+        spdlog::info("[SceneResources] Host-observed completion latency (NOT GPU time): copy avg/p50/p95/max={:.2f}/{:.2f}/{:.2f}/{:.2f} acquire avg/p50/p95/max={:.2f}/{:.2f}/{:.2f}/{:.2f} ms",
+            uploadStats.copyCompletionObservedMs / std::max<uint64_t>(1, uploadStats.copyCompletionSamples),
+            uploadStats.copyCompletionP50Ms, uploadStats.copyCompletionP95Ms, uploadStats.maxCopyCompletionObservedMs,
+            uploadStats.acquireCompletionObservedMs / std::max<uint64_t>(1, uploadStats.acquireCompletionSamples),
+            uploadStats.acquireCompletionP50Ms, uploadStats.acquireCompletionP95Ms, uploadStats.maxAcquireCompletionObservedMs);
         spdlog::info("[SceneResources] CPU prefetch workers={} peakJobs={} peakBytes={}/{} decodeWait={:.2f} ms; build/open/read/decode are accumulated work, not wall time",
             uploadStats.prefetch.workers, uploadStats.prefetch.peakJobs, uploadStats.prefetch.peakBytes,
             uploadStats.prefetch.byteLimit, uploadStats.decodeWaitMs);
@@ -2356,6 +3040,24 @@ struct ScenePathTraceResources::Impl {
             }
         }
         retireCompletedTextureUploads();
+    }
+
+    void abortAsyncPrepare()
+    {
+        ktxPrefetch.reset();
+        cpuTexturePrefetch.reset();
+        textureDecodePending = false;
+        decodeWaitCpu = false;
+        decodeWaitBegin.reset();
+        waitForTextureUploads();
+        uploadBatches.clear();
+        freeUploadBatches.clear();
+        pendingTextures.clear();
+        pendingTextureBytes = pendingTextureRegions = 0;
+        bufferUploads.clear();
+        stagingArena.clear();
+        asyncPrepareStage = AsyncPrepareStage::Failed;
+        partialUploadResumeStage = AsyncPrepareStage::Idle;
     }
 
     Result<> planTextureResources(Device& device, const scene::Scene& scene, std::string& log)
@@ -2721,16 +3423,48 @@ struct ScenePathTraceResources::Impl {
                         cpuTexturePrefetch->pop();
                         return {};
                     }
+                    std::optional<ColorPrimaries> resolvedPrimaries;
+                    std::vector<scene::RenderImage::Mip> transformedMips;
+                    std::vector<uint8_t> transformedBase;
+                    const std::vector<scene::RenderImage::Mip>* mipsToUpload = &prefetchedCpu->mips;
+                    if (prefetchedCpu->format == Format::RGBA32Sfloat) {
+                        if (!resolveExrMaterialTextureColor(
+                                loadedScene, imageIndex, prefetchedCpu->label, prefetchedCpu->exrMetadata,
+                                nullptr, prefetchedCpu->width, prefetchedCpu->height, &prefetchedCpu->mips,
+                                resolvedPrimaries, transformedMips, transformedBase, log)) {
+                            cpuTexturePrefetch->pop();
+                            return {};
+                        }
+                        if (!transformedMips.empty()) { mipsToUpload = &transformedMips; }
+                    }
                     result = createMaterialTexture(device, stagingArena, nullptr,
                         prefetchedCpu->width, prefetchedCpu->height, prefetchedCpu->label,
-                        materialTexture, log, &prefetchedCpu->mips);
+                        materialTexture, log, mipsToUpload, prefetchedCpu->format);
+                    if (result) { materialTexture.exrResolvedPrimaries = resolvedPrimaries; }
                     cpuTexturePrefetch->pop();
                 } else {
                     DecodedMaterialTexture decodedTexture;
                     if (!decodeSceneTexture(loadedScene,textureIndex,decodedTexture,log) ||
                         (decodedTexture.pixels.empty() && decodedTexture.preparedMips == nullptr)) { return {}; }
-                    result = createMaterialTexture(device,stagingArena,decodedTexture.pixels.data(),
-                        decodedTexture.width,decodedTexture.height,decodedTexture.label,materialTexture,log,decodedTexture.preparedMips);
+                    std::optional<ColorPrimaries> resolvedPrimaries;
+                    std::vector<scene::RenderImage::Mip> transformedMips;
+                    std::vector<uint8_t> transformedBase;
+                    const std::vector<scene::RenderImage::Mip>* mipsToUpload = decodedTexture.preparedMips;
+                    const uint8_t* pixelsToUpload = decodedTexture.pixels.empty() ? nullptr : decodedTexture.pixels.data();
+                    if (decodedTexture.format == Format::RGBA32Sfloat) {
+                        if (!resolveExrMaterialTextureColor(
+                                loadedScene, imageIndex, decodedTexture.label, decodedTexture.exrMetadata,
+                                pixelsToUpload, decodedTexture.width, decodedTexture.height, mipsToUpload,
+                                resolvedPrimaries, transformedMips, transformedBase, log)) {
+                            return {};
+                        }
+                        if (!transformedMips.empty()) { mipsToUpload = &transformedMips; }
+                        else if (!transformedBase.empty()) { pixelsToUpload = transformedBase.data(); }
+                    }
+                    result = createMaterialTexture(device,stagingArena,pixelsToUpload,
+                        decodedTexture.width,decodedTexture.height,decodedTexture.label,materialTexture,log,
+                        mipsToUpload, decodedTexture.format);
+                    if (result) { materialTexture.exrResolvedPrimaries = resolvedPrimaries; }
                 }
             }
             if (!result) { ktxPrefetch.reset(); cpuTexturePrefetch.reset(); return result; }
@@ -2775,6 +3509,76 @@ struct ScenePathTraceResources::Impl {
         return {};
     }
 
+    Result<> recordTextureCopies(CommandBuffer& commandBuffer, ScenePathTraceMaterialTexture& texture)
+    {
+        if (texture.uploaded) {
+            return {};
+        }
+        if (texture.mipUploads.empty() || texture.texture == nullptr || texture.uploadBuffer == nullptr) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        const size_t mipCount = texture.mipUploads.size();
+        if (mergeMipCopies && mipCount > 1) {
+            std::array<BufferTextureRegion, 16> inlineRegions{};
+            std::vector<BufferTextureRegion> heapRegions;
+            BufferTextureRegion* regions = inlineRegions.data();
+            if (mipCount > inlineRegions.size()) {
+                heapRegions.resize(mipCount);
+                regions = heapRegions.data();
+            }
+            for (uint32_t mipIndex = 0; mipIndex < mipCount; ++mipIndex) {
+                const ScenePathTraceTextureMipUpload& upload = texture.mipUploads[mipIndex];
+                if (upload.width == 0 || upload.height == 0) {
+                    return makeError(Error::InvalidArgument);
+                }
+                auto bufferSlice = texture.uploadBuffer->slice({texture.uploadBufferOffset + upload.bufferOffset});
+                if (!bufferSlice) {
+                    return std::unexpected(bufferSlice.error());
+                }
+                regions[mipIndex] = BufferTextureRegion{
+                    .texture = texture.texture.get(),
+                    .buffer = *bufferSlice,
+                    .width = upload.width,
+                    .height = upload.height,
+                    .depth = 1,
+                    .mipLevel = mipIndex,
+                    .baseLayer = 0,
+                };
+            }
+            if (auto commandResult = commandBuffer.copyBufferToTextureRegions({regions, mipCount}); !commandResult) {
+                return commandResult;
+            }
+            ++uploadStats.textureCopyCommands;
+            uploadStats.textureCopyRegions += mipCount;
+        } else {
+            for (uint32_t mipIndex = 0; mipIndex < mipCount; ++mipIndex) {
+                const ScenePathTraceTextureMipUpload& upload = texture.mipUploads[mipIndex];
+                if (upload.width == 0 || upload.height == 0) {
+                    return makeError(Error::InvalidArgument);
+                }
+                if (auto commandResult = texture.uploadBuffer->slice({texture.uploadBufferOffset + upload.bufferOffset}).and_then([&](const auto& bufferSlice) {
+                    return commandBuffer.copyBufferToTexture(BufferTextureRegion{
+                        .texture = texture.texture.get(),
+                        .buffer = bufferSlice,
+                        .width = upload.width,
+                        .height = upload.height,
+                        .depth = 1,
+                        .mipLevel = mipIndex,
+                        .baseLayer = 0,
+                    });
+                }); !commandResult) {
+                    return commandResult;
+                }
+                ++uploadStats.textureCopyCommands;
+                ++uploadStats.textureCopyRegions;
+            }
+        }
+
+        texture.uploaded = true;
+        return {};
+    }
+
     Result<> uploadTexture(CommandBuffer& commandBuffer, ScenePathTraceMaterialTexture& texture)
     {
         if (texture.uploaded) {
@@ -2795,52 +3599,28 @@ struct ScenePathTraceResources::Impl {
         if (auto commandResult = commandBuffer.synchronize(BarrierDesc{
             .textures = {&toTransfer, 1},
         }); !commandResult) { return commandResult; }
+        ++uploadStats.barrierCommands;
         texture.state = ResourceState::TransferDestination;
-
-        for (uint32_t mipIndex = 0; mipIndex < texture.mipUploads.size(); ++mipIndex) {
-            const ScenePathTraceTextureMipUpload& upload = texture.mipUploads[mipIndex];
-            if (texture.uploadBuffer == nullptr || upload.width == 0 || upload.height == 0) {
-                return makeError(Error::InvalidArgument);
-            }
-
-            if (auto commandResult = (texture.uploadBuffer.get())->slice({texture.uploadBufferOffset + upload.bufferOffset}).and_then([&](const auto& bufferSlice) { return commandBuffer.copyBufferToTexture(BufferTextureRegion{
-                .texture = texture.texture.get(),
-                .buffer = bufferSlice,
-                .width = upload.width,
-                .height = upload.height,
-                .depth = 1,
-                .mipLevel = mipIndex,
-                .baseLayer = 0,
-            }); }); !commandResult) { return commandResult; }
-        }
-
-        texture.uploaded = true;
-        return {};
+        return recordTextureCopies(commandBuffer, texture);
     }
 
     Result<> transitionUploadsForRendering(CommandBuffer& commandBuffer)
     {
-        auto transitionTexture = [&commandBuffer](ScenePathTraceMaterialTexture& texture) -> Result<> {
+        std::vector<TextureBarrierDesc> textureBarriers;
+        textureBarriers.reserve(pendingTextures.size());
+        for (const auto index : pendingTextures) {
+            auto& texture = materialTextures[index];
             if (texture.texture == nullptr || texture.state != ResourceState::TransferDestination) {
-                return {};
+                continue;
             }
-            TextureBarrierDesc toShaderRead{
+            textureBarriers.push_back(TextureBarrierDesc{
                 .texture = texture.texture.get(),
                 .oldLayout = TextureLayout::TransferDestination,
                 .newLayout = TextureLayout::ShaderRead,
                 .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
                 .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
                 .range = {.baseMip = 0, .mipCount = texture.mipCount, .baseLayer = 0, .layerCount = 1},
-            };
-            if (auto commandResult = commandBuffer.synchronize(BarrierDesc{
-                .textures = {&toShaderRead, 1},
-            }); !commandResult) { return commandResult; }
-            texture.state = ResourceState::ShaderRead;
-            return {};
-        };
-
-        for (const auto index : pendingTextures) {
-            if (auto commandResult = transitionTexture(materialTextures[index]); !commandResult) { return commandResult; }
+            });
         }
 
         std::vector<BufferBarrierDesc> bufferBarriers;
@@ -2853,10 +3633,18 @@ struct ScenePathTraceResources::Impl {
                 .range = {.offset = 0, .size = upload.byteSize},
             });
         }
-        if (!bufferBarriers.empty()) {
+        if (!textureBarriers.empty() || !bufferBarriers.empty()) {
             if (auto commandResult = commandBuffer.synchronize(BarrierDesc{
                 .buffers = bufferBarriers,
+                .textures = textureBarriers,
             }); !commandResult) { return commandResult; }
+            ++uploadStats.barrierCommands;
+            for (const auto index : pendingTextures) {
+                auto& texture = materialTextures[index];
+                if (texture.texture != nullptr && texture.state == ResourceState::TransferDestination) {
+                    texture.state = ResourceState::ShaderRead;
+                }
+            }
         }
         return {};
     }
@@ -2885,6 +3673,8 @@ struct ScenePathTraceResources::Impl {
     {
         resetTextureStreaming();
         waitForTextureUploads();
+        uploadBatches.clear();
+        freeUploadBatches.clear();
         bufferUploads.clear();
         stagingArena.clear();
         materialBuffer.reset();
@@ -2918,6 +3708,9 @@ struct ScenePathTraceResources::Impl {
         scenePath.clear();
         prepared = false;
         uploadStats = {};
+        copyCompletionSamplesMs.clear();
+        acquireCompletionSamplesMs.clear();
+        firstBatchSubmittedAt.reset();
         uploadProfileReported = false;
         backpressureBegin.reset();
         pendingTextures.clear();
@@ -2960,12 +3753,22 @@ struct ScenePathTraceResources::Impl {
 
     bool textureSettingsMatch(const RenderGraphProperties& properties) const
     {
+        uint64_t requestedByteLimit = kDefaultUploadBatchByteLimit;
+        uint32_t requestedRegionLimit = kDefaultUploadBatchRegionLimit;
+        bool requestedMergeMipCopies = true;
+        std::string ignoredLog;
+        if (!parseUploadBatchConfig(properties, requestedByteLimit, requestedRegionLimit, requestedMergeMipCopies, ignoredLog)) {
+            return false;
+        }
         return textureRefineDimension == uint32_t(std::clamp(properties.value("materialTextureRefineDimension",512),1,4096)) &&
             textureColdFrames == uint32_t(std::clamp(properties.value("materialTextureColdFrames",180),2,36000)) &&
             textureMaskMaxDimension == uint32_t(std::clamp(properties.value("materialTextureMaskMaxDimension",0),0,32768)) &&
             textureMaxDimension == uint32_t(std::clamp(properties.value("materialTextureMaxDimension",512),1,32768)) &&
             textureBudgetBytes == uint64_t(std::clamp(properties.value("materialTextureBudgetMiB",2048),1,65536)) * 1024 * 1024 &&
-            diagnosticWaveHistogram == properties.value("diagnosticTextureFeedbackWaveHistogram", false);
+            diagnosticWaveHistogram == properties.value("diagnosticTextureFeedbackWaveHistogram", false) &&
+            uploadBatchByteLimit == requestedByteLimit &&
+            uploadBatchRegionLimit == requestedRegionLimit &&
+            mergeMipCopies == requestedMergeMipCopies;
     }
 
     void stampSource(const scene::Scene& sourceScene)
@@ -3020,9 +3823,13 @@ struct ScenePathTraceResources::Impl {
     std::optional<SceneResourceLogClock::time_point> decodeWaitBegin;
     std::vector<uint8_t> decodedKtxScratch;
     SceneResourceLogClock::time_point textureLoadBegin{}, lastUploadProgress{};
+    std::optional<SceneResourceLogClock::time_point> firstBatchSubmittedAt;
     std::optional<SceneResourceLogClock::time_point> backpressureBegin;
     SceneResourceLogClock::time_point finalWaitBegin{};
     bool uploadProfileReported = false;
+    uint64_t uploadBatchByteLimit = kDefaultUploadBatchByteLimit;
+    uint32_t uploadBatchRegionLimit = kDefaultUploadBatchRegionLimit;
+    bool mergeMipCopies = true;
     uint64_t textureBudgetBytes = 2048ull * 1024 * 1024;
     uint32_t textureMaxDimension = 512;
     uint32_t textureMaskMaxDimension = 0;
@@ -3032,6 +3839,9 @@ struct ScenePathTraceResources::Impl {
     TextureFeedbackWaveHistogramStats waveHistogramStats;
     uint32_t materialTextureCount = 0;
     std::deque<std::unique_ptr<UploadBatch>> uploadBatches;
+    std::vector<std::unique_ptr<UploadBatch>> freeUploadBatches;
+    std::vector<double> copyCompletionSamplesMs;
+    std::vector<double> acquireCompletionSamplesMs;
     SceneUploadStats uploadStats;
     AsyncPrepareStage asyncPrepareStage = AsyncPrepareStage::Idle;
     AsyncPrepareStage partialUploadResumeStage = AsyncPrepareStage::Idle;
@@ -3085,6 +3895,12 @@ Result<> ScenePathTraceResources::beginPrepareAsync(
         log = "Asynchronous scene preparation requires a matching valid runtime scene";
         return makeError(Error::InvalidArgument);
     }
+    uint64_t requestedByteLimit = kDefaultUploadBatchByteLimit;
+    uint32_t requestedRegionLimit = kDefaultUploadBatchRegionLimit;
+    bool requestedMergeMipCopies = true;
+    if (auto configResult = parseUploadBatchConfig(properties, requestedByteLimit, requestedRegionLimit, requestedMergeMipCopies, log); !configResult) {
+        return configResult;
+    }
     if (impl_->valid() &&
         impl_->scenePath == path && impl_->textureSettingsMatch(properties) &&
         impl_->sourceTopologyMatches(*boundScene)) {
@@ -3095,6 +3911,13 @@ Result<> ScenePathTraceResources::beginPrepareAsync(
     impl_->device = &device;
     impl_->graphicsQueue = &graphicsQueue;
     impl_->asyncScene = boundScene;
+    impl_->uploadBatchByteLimit = requestedByteLimit;
+    impl_->uploadBatchRegionLimit = requestedRegionLimit;
+    impl_->mergeMipCopies = requestedMergeMipCopies;
+    impl_->stagingArena.setPageByteSize(requestedByteLimit);
+    impl_->uploadStats.configuredBatchByteLimit = requestedByteLimit;
+    impl_->uploadStats.configuredBatchRegionLimit = requestedRegionLimit;
+    impl_->uploadStats.mergedMipCopies = requestedMergeMipCopies;
     impl_->textureBudgetBytes = uint64_t(std::clamp(properties.value("materialTextureBudgetMiB",2048),1,65536)) * 1024 * 1024;
     impl_->textureMaxDimension = uint32_t(std::clamp(properties.value("materialTextureMaxDimension",512),1,32768));
     impl_->textureMaskMaxDimension = uint32_t(std::clamp(properties.value("materialTextureMaskMaxDimension",0),0,32768));
@@ -3156,7 +3979,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
             impl_->asyncSourceVisibilityRevision ||
         impl_->asyncScene->materialRevision() != impl_->asyncSourceMaterialRevision) {
         log = "Scene topology or materials changed during asynchronous resource preparation.";
-        impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+        impl_->abortAsyncPrepare();
         progress.status = scene::SceneLoadStatus::Failed;
         progress.phase = scene::SceneLoadPhase::Failed;
         progress.error = log;
@@ -3164,6 +3987,11 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
     }
 
     const auto begin = SceneResourceLogClock::now();
+    struct PumpStepTimer {
+        double& maxMs;
+        SceneResourceLogClock::time_point start;
+        ~PumpStepTimer() { maxMs = std::max(maxMs, sceneResourceElapsedMilliseconds(start)); }
+    } pumpStepTimer{impl_->uploadStats.maxPumpStepMs, begin};
     const double budget = std::max(budgetMilliseconds, 0.1);
     Result<> result;
     while (sceneResourceElapsedMilliseconds(begin) < budget) {
@@ -3194,7 +4022,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
                 texturesComplete,
                 log);
             if (!result) {
-                impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+                impl_->abortAsyncPrepare();
                 return result.transform([&] { return std::move(complete); });
             }
             progress.phase = scene::SceneLoadPhase::GPUUpload;
@@ -3229,7 +4057,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
             result = buildGpuTerrainBindings(*impl_->asyncScene, impl_->textureIndexMap, impl_->materialTextures,
                 impl_->asyncGpuScene.materials, impl_->asyncGpuScene.terrainLayers, log);
             if (!result) {
-                impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+                impl_->abortAsyncPrepare();
                 return result.transform([&] { return std::move(complete); });
             }
             {
@@ -3238,7 +4066,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
                     impl_->pendingMaterialValues, impl_->pendingValueBuffer, log, nullptr,
                     impl_->textureIndexMap, formatFlags);
                 if (!result) {
-                    impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+                    impl_->abortAsyncPrepare();
                     return result.transform([&] { return std::move(complete); });
                 }
             }
@@ -3263,7 +4091,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
                     impl_->asyncGpuScene.materials, impl_->asyncSourceMaterialRevision, materialLog, impl_->asyncScene->materials());
                 if (!impl_->pendingMaterialGeneration) {
                     appendLogBlock(log, materialLog);
-                    impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+                    impl_->abortAsyncPrepare();
                     return makeError(Error::InvalidArgument);
                 }
                 const auto bytes = materialUploadBytes(*impl_->pendingMaterialGeneration,
@@ -3295,7 +4123,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
                 &impl_->bufferUploads,
                 &impl_->stagingArena);
             if (!result) {
-                impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+                impl_->abortAsyncPrepare();
                 return result.transform([&] { return std::move(complete); });
             }
             ++impl_->asyncBufferStep;
@@ -3316,9 +4144,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
                 *impl_->graphicsQueue,
                 log);
             if (!result) {
-                impl_->ktxPrefetch.reset();
-                impl_->cpuTexturePrefetch.reset();
-                impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+                impl_->abortAsyncPrepare();
                 return result.transform([&] { return std::move(complete); });
             }
             progress.phase = scene::SceneLoadPhase::GPUUpload;
@@ -3334,7 +4160,7 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
                 *impl_->graphicsQueue,
                 log);
             if (!result) {
-                impl_->asyncPrepareStage = Impl::AsyncPrepareStage::Failed;
+                impl_->abortAsyncPrepare();
                 return result.transform([&] { return std::move(complete); });
             }
             impl_->asyncPrepareStage = Impl::AsyncPrepareStage::WaitForGPU;
@@ -3358,9 +4184,12 @@ Result<bool> ScenePathTraceResources::pumpPrepareAsync(
             }
             impl_->retireCompletedTextureUploads();
             // All copy/acquire work has completed; keep no large idle staging
-            // pages attached to the prepared scene during normal rendering.
+            // pages or recycled command pools attached to the prepared scene.
+            impl_->freeUploadBatches.clear();
             impl_->stagingArena.clear();
             impl_->uploadStats.finalWaitMs += sceneResourceElapsedMilliseconds(impl_->finalWaitBegin);
+            impl_->uploadStats.maxPumpStepMs = std::max(
+                impl_->uploadStats.maxPumpStepMs, sceneResourceElapsedMilliseconds(begin));
             impl_->finishUploadProfile();
             spdlog::info("[SceneResources] Uploads completed batches={} bytes={} peakInFlight={}/{}",
                 impl_->uploadStats.completedBatches, impl_->uploadStats.submittedBytes,
@@ -3427,6 +4256,9 @@ Result<> ScenePathTraceResources::syncRuntimeScene(
             {"materialTextureRefineDimension", impl_->textureRefineDimension},
             {"materialTextureColdFrames", impl_->textureColdFrames},
             {"materialTextureBudgetMiB", impl_->textureBudgetBytes / (1024 * 1024)},
+            {"materialTextureUploadBatchRegions", impl_->uploadBatchRegionLimit},
+            {"materialTextureUploadBatchMiB", impl_->uploadBatchByteLimit / (1024 * 1024)},
+            {"materialTextureMergeMipCopies", impl_->mergeMipCopies},
         };
         Result<> result = prepare(
             device,

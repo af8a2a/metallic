@@ -17,6 +17,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace openpbr_fresnel_tests {
 using namespace render;
 using Float4 = std::array<float, 4>;
 constexpr uint64_t kABI = 0x4f50425246524501ull;
@@ -375,5 +376,6 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(OpenPBRFresnelBenchmark);
+} // namespace openpbr_fresnel_tests
 } // namespace
 } // namespace metallic::tests

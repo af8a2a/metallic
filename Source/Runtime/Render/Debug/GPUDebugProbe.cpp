@@ -13,7 +13,7 @@ namespace metallic::render {
 using debug::DebugValue;
 namespace {
 
-constexpr uint64_t kNamedComputeABI = 0x4e43500000000006ull;
+constexpr uint64_t kGPUDebugProbeNamedComputeABI = 0x4e43500000000006ull;
 [[noreturn]] void reject(std::string code, std::string message)
 {
     throw debug::DebugError{std::move(code), std::move(message)};
@@ -149,7 +149,7 @@ Result<> initializeDebugProbe(Device& device, ComputeKernel& program, std::strin
     if (!result) { log = shader.diagnostics; return result; }
     return program.initialize(device, {
         .spirv = shader.spirv,
-        .parameters = parameterAbi<NamedComputeParameters>(kNamedComputeABI),
+        .parameters = parameterAbi<NamedComputeParameters>(kGPUDebugProbeNamedComputeABI),
         .debugName = "DebugGPUProbe",
     }, log);
 }
@@ -170,7 +170,7 @@ Result<> recordDebugProbe(Device& device, CommandBuffer& commands, ComputeKernel
     if (!registry) { return makeError(registry.error()); }
     ParameterWriter writer(device, **registry, RenderFrameContext::from(commands));
     const GPUProbeResourceParameters resources{writer.buffer(probe.source->buffer), writer.buffer(&output)};
-    auto encoded = encodeNamedParameters(writer, resources, probe.push, kNamedComputeABI);
+    auto encoded = encodeNamedParameters(writer, resources, probe.push, kGPUDebugProbeNamedComputeABI);
     if (!encoded) { return makeError(encoded.error()); }
     const auto result = program.dispatch(commands, *encoded, probe.push.groupCount);
     std::swap(source.before, source.after);

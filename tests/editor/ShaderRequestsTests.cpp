@@ -3035,6 +3035,50 @@ TEST(ShaderRequests, SimpleBSDFHitStagesRemainSharedAcrossAllPolicies)
     EXPECT_STREQ(desc.entryPointName, "vkGltfRayPipelinePathTraceMain");
 }
 
+TEST(ShaderRequests, VkGltfAndSimpleBSDFShadowSERPolicyIsolatesRayGenOnly)
+{
+    for (bool guides : {false, true}) {
+        for (bool single : {false, true}) {
+            const auto full = makeVkGltfRayPipelineShaderRequest(guides, single, true,
+                OpenPBRRayPipelineStage::RayGeneration, true);
+            const auto mainOnly = makeVkGltfRayPipelineShaderRequest(guides, single, true,
+                OpenPBRRayPipelineStage::RayGeneration, false);
+            const auto serOffNoShadow = makeVkGltfRayPipelineShaderRequest(guides, single, false,
+                OpenPBRRayPipelineStage::RayGeneration, false);
+            const auto serOffDefault = makeVkGltfRayPipelineShaderRequest(guides, single, false,
+                OpenPBRRayPipelineStage::RayGeneration, true);
+
+            EXPECT_EQ(serOffNoShadow, serOffDefault);
+            EXPECT_NE(mainOnly, full);
+            EXPECT_EQ(std::count_if(full.defines.begin(), full.defines.end(), [](const auto& define) {
+                return define.first == "METALLIC_VKGLTF_SER_NO_SHADOW";
+            }), 0);
+            EXPECT_EQ(std::count_if(mainOnly.defines.begin(), mainOnly.defines.end(), [](const auto& define) {
+                return define.first == "METALLIC_VKGLTF_SER_NO_SHADOW" && define.second == "1";
+            }), 1);
+            EXPECT_EQ(std::count(mainOnly.capabilities.begin(), mainOnly.capabilities.end(),
+                "spvShaderInvocationReorderEXT"), 1);
+
+            auto simpleMainOnly = makeSimpleBSDFRayPipelineShaderRequest(guides, single, true,
+                OpenPBRRayPipelineStage::RayGeneration, false);
+            EXPECT_EQ(std::count_if(simpleMainOnly.defines.begin(), simpleMainOnly.defines.end(), [](const auto& define) {
+                return define.first == "METALLIC_VKGLTF_SER_NO_SHADOW" && define.second == "1";
+            }), 1);
+            EXPECT_EQ(std::count_if(simpleMainOnly.defines.begin(), simpleMainOnly.defines.end(), [](const auto& define) {
+                return define.first == "METALLIC_SIMPLE_BSDF" && define.second == "1";
+            }), 1);
+            std::erase_if(simpleMainOnly.defines, [](const auto& define) { return define.first == "METALLIC_SIMPLE_BSDF"; });
+            EXPECT_EQ(simpleMainOnly, mainOnly);
+
+            for (auto stage : {OpenPBRRayPipelineStage::Miss, OpenPBRRayPipelineStage::ClosestHit, OpenPBRRayPipelineStage::AnyHit}) {
+                const auto baseline = makeVkGltfRayPipelineShaderRequest(false, false, false, stage, true);
+                EXPECT_EQ(makeVkGltfRayPipelineShaderRequest(guides, single, true, stage, false), baseline);
+                EXPECT_EQ(makeSimpleBSDFRayPipelineShaderRequest(guides, single, true, stage, false), baseline);
+            }
+        }
+    }
+}
+
 TEST_F(ShaderRequestCompileTest, CoverageOnlyWarmupTracksCodeButNotInstanceParameters)
 {
     const auto root = std::filesystem::path(TEST_BINARY_DIR) / "coverage-only-warmup" /

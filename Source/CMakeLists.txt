@@ -23,6 +23,7 @@ if(WIN32)
     target_compile_definitions(MetallicDebugCore PRIVATE NOMINMAX)
     target_link_libraries(MetallicDebugCore PRIVATE advapi32)
 endif()
+metallic_enable_unity_build(MetallicDebugCore)
 
 add_library(MetallicRuntimeTask STATIC
     Runtime/Task/TaskSystem.cpp
@@ -240,18 +241,6 @@ target_include_directories(MetallicRuntimeRender SYSTEM PRIVATE
     "${CMAKE_SOURCE_DIR}/External/VulkanMemoryAllocator/include"
 )
 
-if(EXISTS "${CMAKE_SOURCE_DIR}/External/OpenUSD/pxr/imaging/plugin/hioOpenEXR/OpenEXR/OpenEXRCoreUnity.h")
-    target_sources(MetallicRuntimeRender PRIVATE
-        Runtime/Render/Environment/OpenEXRDecode.c
-    )
-    target_include_directories(MetallicRuntimeRender SYSTEM PRIVATE
-        "${CMAKE_SOURCE_DIR}/External/OpenUSD/pxr/imaging/plugin/hioOpenEXR/OpenEXR"
-    )
-    target_compile_definitions(MetallicRuntimeRender PRIVATE METALLIC_HAS_OPENEXR_CORE=1)
-else()
-    target_compile_definitions(MetallicRuntimeRender PRIVATE METALLIC_HAS_OPENEXR_CORE=0)
-endif()
-
 target_link_libraries(MetallicRuntimeRender PUBLIC
     MetallicDebugCore
     MetallicRuntimeTask
@@ -259,7 +248,6 @@ target_link_libraries(MetallicRuntimeRender PUBLIC
     metallic::sdl3
     metallic::aftermath
     metallic::nsight_events
-    metallic::streamline
     metallic::dlss_nr
     nlohmann_json
     MetallicShaderCompilerShared
@@ -273,6 +261,14 @@ target_link_libraries(MetallicRuntimeRender PRIVATE
     libzstd_static
     metallic::nsight_graphics_capture
     metallic::nvperf
+)
+
+# Link Streamline after imgui (which pulls metallic::volk) so CMake never
+# orders sl.interposer.lib ahead of volk.lib on Windows; otherwise Streamline's
+# Vulkan export thunks in .text shadow volk's writable function pointers and
+# volkInitialize faults with 0xc0000005.
+target_link_libraries(MetallicRuntimeRender PUBLIC
+    metallic::streamline
 )
 
 if(METALLIC_ENABLE_TRACY AND TRACY_ENABLE)
@@ -393,6 +389,7 @@ add_library(MetallicRuntimeScene STATIC
     Runtime/Scene/Scene.cpp
     Runtime/Scene/SceneDocument.cpp
     Runtime/Scene/StrandAsset.cpp
+    Runtime/Scene/USDColorManagement.cpp
     Runtime/Scene/USDGroomImporter.cpp
     Runtime/Scene/SceneGraph.cpp
     Runtime/Scene/SceneLoader.cpp
@@ -402,6 +399,9 @@ add_library(MetallicRuntimeScene STATIC
 )
 if(METALLIC_ENABLE_OPENUSD)
     target_sources(MetallicRuntimeScene PRIVATE Runtime/Scene/USDSceneImporter.cpp)
+    set_source_files_properties(Runtime/Scene/USDSceneImporter.cpp PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION ON
+    )
 else()
     target_sources(MetallicRuntimeScene PRIVATE Runtime/Scene/USDSceneImporterStub.cpp)
 endif()
@@ -414,6 +414,21 @@ target_include_directories(MetallicRuntimeScene SYSTEM PRIVATE
     "${CMAKE_SOURCE_DIR}/External/meshoptimizer/demo"
     "${CMAKE_SOURCE_DIR}/External/stb"
 )
+
+target_sources(MetallicRuntimeScene PRIVATE
+    Runtime/Render/Environment/OpenEXRDecode.c
+)
+set_source_files_properties(Runtime/Render/Environment/OpenEXRDecode.c PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION ON
+)
+if(EXISTS "${CMAKE_SOURCE_DIR}/External/OpenUSD/pxr/imaging/plugin/hioOpenEXR/OpenEXR/OpenEXRCoreUnity.h")
+    target_include_directories(MetallicRuntimeScene SYSTEM PRIVATE
+        "${CMAKE_SOURCE_DIR}/External/OpenUSD/pxr/imaging/plugin/hioOpenEXR/OpenEXR"
+    )
+    target_compile_definitions(MetallicRuntimeScene PUBLIC METALLIC_HAS_OPENEXR_CORE=1)
+else()
+    target_compile_definitions(MetallicRuntimeScene PUBLIC METALLIC_HAS_OPENEXR_CORE=0)
+endif()
 
 if(METALLIC_RTXCR_GEOMETRY_ROOT)
     target_include_directories(MetallicRuntimeScene SYSTEM PRIVATE
@@ -459,6 +474,25 @@ target_link_libraries(MetallicRuntimeRender PUBLIC
 
 metallic_enable_stable_pch(MetallicRuntimeScene)
 metallic_enable_stable_pch(MetallicRuntimeRender)
+
+set_source_files_properties(
+    Runtime/Scene/Scene.cpp
+    Runtime/Scene/SceneLoader.cpp
+    Runtime/Scene/TinyGLTFImpl.cpp
+    Runtime/Scene/MeshletStreamAsset.cpp
+    Runtime/Scene/SceneDocument.cpp
+    Runtime/Render/GAPI/Vulkan/VulkanRHI.cpp
+    Runtime/Render/Core/ColorGrading.cpp
+    Runtime/Render/Streamer/ScenePathTraceResources.cpp
+    Runtime/Render/Subsystem/CharacterRigSubsystem.cpp
+    Runtime/Render/Subsystem/EnvironmentLightingSubsystem.cpp
+    Runtime/Render/Subsystem/ShellFurSubsystem.cpp
+    Runtime/Render/RenderSample.cpp
+    Runtime/Render/RenderPass/BuiltinPass/VisibilityBufferPass.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+)
+metallic_enable_unity_build(MetallicRuntimeScene)
+metallic_enable_unity_build(MetallicRuntimeRender)
 
 # CPU-only offline cooker. Avoids editor/Vulkan/RTAS startup and can be built
 # independently while processing assets larger than resident scene memory.
@@ -584,6 +618,15 @@ if(WIN32)
 endif()
 
 metallic_enable_stable_pch(MetallicEditor)
+set_source_files_properties(
+    Editor/EditorApplication.cpp
+    Editor/EditorApplicationPanels.cpp
+    Editor/EditorApplicationScene.cpp
+    Editor/EditorApplicationViewport.cpp
+    Editor/NVMLMonitor.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+)
+metallic_enable_unity_build(MetallicEditor)
 
 if(WIN32)
     file(GLOB METALLIC_SLANG_RUNTIME_DLLS "${METALLIC_SLANG_ROOT}/bin/*.dll")

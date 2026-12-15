@@ -18,6 +18,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace openpbr_closure_tests {
 using namespace render;
 using Float4 = std::array<float, 4>;
 struct OpenPBRProbeParams
@@ -851,5 +852,6 @@ public:
     SurfaceLightingTest() : OpenPBRClosureTest(true) {}
 };
 METALLIC_REGISTER_RHI_TEST(SurfaceLightingTest);
+} // namespace openpbr_closure_tests
 } // namespace
 } // namespace metallic::tests

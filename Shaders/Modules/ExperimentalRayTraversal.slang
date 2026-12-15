@@ -54,6 +54,30 @@ public bool traceClosest(Ray ray, float nearDistance, float farDistance,
         payload.primitiveId, payload.barycentrics, ray, payload.t, push.bitangentFlip, hit);
 }
 
+public bool traceShadowClosest(Ray ray, float nearDistance, float farDistance,
+    ScenePathTracePush push, out HitInfo hit)
+{
+    hit = (HitInfo)0;
+    RayDesc desc;
+    desc.Origin = ray.origin;
+    desc.Direction = ray.direction;
+    desc.TMin = nearDistance;
+    desc.TMax = farDistance;
+    StreamRayHit payload = (StreamRayHit)0;
+    payload.t = -1.0;
+    let scene = resolveAccelerationStructure(
+        getSceneResourceParameterField<uint64_t>(kSceneSceneOffset));
+#if METALLIC_VKGLTF_SER && (!defined(METALLIC_VKGLTF_SER_NO_SHADOW) || !METALLIC_VKGLTF_SER_NO_SHADOW)
+    HitObject hitObject = HitObject::TraceRay(scene, RAY_FLAG_FORCE_NON_OPAQUE, 0xff, 0, 0, 0, desc, payload);
+    ReorderThread(hitObject);
+    HitObject::Invoke(hitObject, payload);
+#else
+    TraceRay(scene, RAY_FLAG_FORCE_NON_OPAQUE, 0xff, 0, 0, 0, desc, payload);
+#endif
+    return payload.t >= 0.0 && streamRaySurface(payload.instanceId, payload.clusterId,
+        payload.primitiveId, payload.barycentrics, ray, payload.t, push.bitangentFlip, hit);
+}
+
 public float3 accumulate(uint2 pixel, float3 color, ScenePathTracePush push)
 {
     let changes = resolveBuffer<StructuredBuffer<uint>>(

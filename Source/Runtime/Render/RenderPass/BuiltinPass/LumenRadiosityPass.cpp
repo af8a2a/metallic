@@ -25,12 +25,12 @@ constexpr uint64_t kRadiosityPersistentABI = 0x4c554d454e04000bull;
 constexpr uint64_t kRadiosityScheduleABI = 0x4c554d454e040003ull;
 constexpr uint32_t kProbeSpacing = 4;
 constexpr uint32_t kScheduleStateWords = 24;
-constexpr uint32_t kIndirectDispatchCount = 3;
+constexpr uint32_t kRadiosityIndirectDispatchCount = 3;
 constexpr uint32_t kDefaultRadiosityUpdateFactor = 64;
-constexpr float kDefaultMaxRayIntensity = 40.0f;
+constexpr float kRadiosityDefaultMaxRayIntensity = 40.0f;
 constexpr float kMaxHalfFloat = 65504.0f;
 constexpr std::array kSHNames{"probeSHRed", "probeSHGreen", "probeSHBlue"};
-constexpr std::array kHistoryNames{"indirectIrradiance", "lighting"};
+constexpr std::array kRadiosityHistoryNames{"indirectIrradiance", "lighting"};
 
 struct LumenRadiosityParams {
     ShaderLumenGlobalTraceBindings scene;
@@ -69,7 +69,7 @@ struct RadiosityLayout {
     uint32_t atlasSize = 256;
     uint32_t tileResolution = 32;
     float maxTraceDistance = 200.0f;
-    float maxRayIntensity = kDefaultMaxRayIntensity;
+    float maxRayIntensity = kRadiosityDefaultMaxRayIntensity;
     bool persistentCards = false;
     uint32_t maxCardsPerFrame = 1;
 
@@ -80,11 +80,11 @@ struct RadiosityLayout {
     }
 };
 
-std::optional<RadiosityLayout> readLayout(const RenderGraphProperties& properties)
+std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& properties)
 {
     try {
         RadiosityLayout layout{properties.value("atlasSize", 256u), properties.value("tileResolution", 32u),
-            properties.value("maxTraceDistance", 200.0f), properties.value("maxRayIntensity", kDefaultMaxRayIntensity),
+            properties.value("maxTraceDistance", 200.0f), properties.value("maxRayIntensity", kRadiosityDefaultMaxRayIntensity),
             properties.value("persistentCards", false)};
         if (layout.tileResolution < kProbeSpacing || layout.tileResolution % kProbeSpacing != 0 ||
             layout.atlasSize < layout.tileResolution || layout.atlasSize > 2048 ||
@@ -177,7 +177,7 @@ private:
 RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext&) const
 {
     RenderPassReflection reflection;
-    const auto layout = readLayout(properties()).value_or(RadiosityLayout{});
+    const auto layout = readRadiosityLayout(properties()).value_or(RadiosityLayout{});
     const uint32_t edge = layout.atlasSize;
     reflectLumenGlobalTraceInputs(reflection);
     for (std::string_view name : {"cardNormal", "cardAlbedo", "cardEmissive", "cardDirectLighting"}) {
@@ -200,14 +200,14 @@ RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext
             .buffer(uint64_t(probesPerAxis) * probesPerAxis * packedSHStride, packedSHStride).storageReadWrite();
         if (!layout.persistentCards) { output.transient(RenderGraphInitialization::FullOverwrite); }
     }
-    for (auto name : kHistoryNames) {
+    for (auto name : kRadiosityHistoryNames) {
         auto& output = reflection.addTextureOutput(name, "Scene-linear Surface Cache lighting")
             .texture2D(edge, edge).storageWrite();
         output.format = Format::RGBA16Sfloat;
         output.colorEncoding = DisplayColorEncoding::SceneLinear;
         if (!layout.persistentCards) {
             output.transient(RenderGraphInitialization::FullOverwrite);
-        } else if (name == kHistoryNames[0]) {
+        } else if (name == kRadiosityHistoryNames[0]) {
             output.storageReadWrite();
         } else {
             output.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
@@ -224,7 +224,7 @@ RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext
         reflection.addBufferOutput("updateState", "Radiosity update counters and priority histogram")
             .buffer(kScheduleStateWords * sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite().bufferLayout("u32");
         reflection.addBufferOutput("indirectArgs", "Refresh, trace and SH work group counts")
-            .buffer(kIndirectDispatchCount * 3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
+            .buffer(kRadiosityIndirectDispatchCount * 3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
             .stageAccess(RenderGraphResourceAccess::BufferIndirectRead);
         reflection.addBufferOutput("updateStatistics", "Updated resident, reset or retired, resident, budget")
             .buffer(4u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite().bufferLayout("u32");
@@ -234,7 +234,7 @@ RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext
 
 Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, std::string& log)
 {
-    const auto layout = readLayout(properties());
+    const auto layout = readRadiosityLayout(properties());
     if (!layout || !context.runtimeScene) {
         log = "Lumen Radiosity requires a world scene, a tile divisible by four, a matching Surface Cache atlas, "
             "maxRayIntensity in (0, 65504], and any maxCardsPerFrame setting within the atlas capacity";
@@ -333,21 +333,21 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
     history_.beginFrame(context.frameIndex());
     // Match UE's direct-only bootstrap. Later feedback invalidation can still
     // trace the freshly relit Surface Cache supplied by the graph.
-    const bool traceValid = history_.texture(kHistoryNames[1], HistorySlot::Previous).valid;
+    const bool traceValid = history_.texture(kRadiosityHistoryNames[1], HistorySlot::Previous).valid;
     if (lastContent_ != content || lastFrame_ + 1 != context.frameIndex()) { history_.invalidateAll(); }
     const TextureDesc historyDesc{
         .type = TextureType::Texture2D, .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
         .format = Format::RGBA16Sfloat, .width = edge, .height = edge, .depth = 1, .mipCount = 1, .layerCount = 1,
         .memoryLocation = MemoryLocation::Device};
-    for (const auto name : kHistoryNames) {
+    for (const auto name : kRadiosityHistoryNames) {
         if (auto result = history_.ensureTexture(name, historyDesc, TextureViewDesc{.format = historyDesc.format}); !result) {
             return result;
         }
     }
-    const auto previousIndirect = history_.texture(kHistoryNames[0], HistorySlot::Previous);
-    const auto previousLighting = history_.texture(kHistoryNames[1], HistorySlot::Previous);
-    const auto currentIndirect = history_.texture(kHistoryNames[0], HistorySlot::Current);
-    const auto currentLighting = history_.texture(kHistoryNames[1], HistorySlot::Current);
+    const auto previousIndirect = history_.texture(kRadiosityHistoryNames[0], HistorySlot::Previous);
+    const auto previousLighting = history_.texture(kRadiosityHistoryNames[1], HistorySlot::Previous);
+    const auto currentIndirect = history_.texture(kRadiosityHistoryNames[0], HistorySlot::Current);
+    const auto currentLighting = history_.texture(kRadiosityHistoryNames[1], HistorySlot::Current);
     const bool historyValid = previousIndirect.valid && previousLighting.valid;
     const bool refreshLighting = historyValid && lastLightingRevision_ != lightingRevision;
     const uint32_t temporalIndex = historyValid ? lastTemporalIndex_ + 1u : 1u;
@@ -414,7 +414,7 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
             std::span{imports}.first(importCount)); !result) {
         return result;
     }
-    for (const auto name : kHistoryNames) {
+    for (const auto name : kRadiosityHistoryNames) {
         auto result = history_.publishTextureState(commands, name, HistorySlot::Current, ResourceState::ShaderRead, true);
         if (!result) { return result; }
     }
@@ -450,8 +450,8 @@ LumenRadiosityParams LumenRadiosityPass::bindParams(RenderGraphExecutionContext&
     params.outputSHRed = params.probeSHRed;
     params.outputSHGreen = params.probeSHGreen;
     params.outputSHBlue = params.probeSHBlue;
-    params.outputIndirect = writeOutput(kHistoryNames[0]);
-    params.finalLighting = writeOutput(kHistoryNames[1]);
+    params.outputIndirect = writeOutput(kRadiosityHistoryNames[0]);
+    params.finalLighting = writeOutput(kRadiosityHistoryNames[1]);
     params.atlasSize = layout_.atlasSize;
     params.tileResolution = layout_.tileResolution;
     params.clipmapCount = clipmapCount;

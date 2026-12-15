@@ -10,6 +10,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace material_program_tests {
 
 // Independent CPU expectations for Slang scalar-layout records. Context is a
 // transient shader value in production; this test deliberately transports it.
@@ -269,5 +270,6 @@ public:
 METALLIC_REGISTER_RHI_TEST(MaterialProgramGuideCompileTest);
 
 #undef PROGRAM_REQUIRE
+} // namespace material_program_tests
 } // namespace
 } // namespace metallic::tests

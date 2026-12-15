@@ -84,7 +84,11 @@ void lumenPlaceAdaptiveProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Grou
 #if defined(METALLIC_LUMEN_JITTER_PROBE_DIRECTIONS)
 static const uint kRaysPerProbe = kLumenProbeGatherResolution * kLumenProbeGatherResolution;
 static const uint kTraceSamples = kLumenProbeTraceResolution * kLumenProbeTraceResolution;
-groupshared uint sharedLighting[kRaysPerProbe][3];
+static const float kCompositeWeightQuantizeScale = 4096.0f;
+groupshared uint sharedLightingR[kRaysPerProbe];
+groupshared uint sharedLightingG[kRaysPerProbe];
+groupshared uint sharedLightingB[kRaysPerProbe];
+groupshared uint sharedWeightSum[kRaysPerProbe];
 groupshared uint sharedMinHitDistance[kRaysPerProbe];
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
 groupshared uint sharedMoving[kRaysPerProbe];
@@ -96,7 +100,7 @@ float quantizeProbeMoving(float value)
 }
 #endif
 
-// UE 5.7.4 ScreenProbeCompositeTracesWithScatterCS.
+// UE6 ScreenProbeCompositeTracesWithScatterCS.
 [shader("compute")]
 [numthreads(kLumenProbeTraceResolution, kLumenProbeTraceResolution, 1)]
 void lumenCompositeScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
@@ -131,9 +135,10 @@ void lumenCompositeScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Gr
     // Metallic stores unencoded meters; +infinity distinguishes a gather bin with no valid ray.
     const uint emptyDistance = 0x7f800000u;
     if (writeGather) {
-        sharedLighting[gatherThread][0] = 0u;
-        sharedLighting[gatherThread][1] = 0u;
-        sharedLighting[gatherThread][2] = 0u;
+        sharedLightingR[gatherThread] = 0u;
+        sharedLightingG[gatherThread] = 0u;
+        sharedLightingB[gatherThread] = 0u;
+        sharedWeightSum[gatherThread] = 0u;
         sharedMinHitDistance[gatherThread] = emptyDistance;
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
         sharedMoving[gatherThread] = 0u;
@@ -145,7 +150,7 @@ void lumenCompositeScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Gr
     float hitDistance = resolveUniform(params.inputDistance)[traceAddress];
     if (hitDistance >= 0.0f) {
         Texture2D<float2> noise = resolveUniform(params.blueNoiseVec2);
-        uint2 screenTileCoord = lumenScreenTileCoord(probePixel, params.frameIndex);
+        uint2 screenTileCoord = lumenScreenTileCoord(probePixel, uint2(params.probeWidth, params.probeHeight), params.frameIndex);
         uint rayDirectionFrameIndex = params.rayDirectionFrameIndex;
         float2 probeTexelCenter = lumenProbeBlueNoiseVec2(noise, screenTileCoord, rayDirectionFrameIndex);
 #if defined(METALLIC_LUMEN_STRUCTURED_IMPORTANCE_SAMPLING)
@@ -169,25 +174,32 @@ void lumenCompositeScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Gr
         let traceRadiance = resolveUniform(ResourceHandle<StructuredBuffer<float4>>(params.inputRadiance.index));
         float3 lighting = traceRadiance[traceAddress].xyz * preExposure;
         uint3 quantizedLighting = lumenQuantizeProbeLighting(lighting * sampleWeight, kTraceSamples);
-        InterlockedAdd(sharedLighting[dest][0], quantizedLighting.x);
-        InterlockedAdd(sharedLighting[dest][1], quantizedLighting.y);
-        InterlockedAdd(sharedLighting[dest][2], quantizedLighting.z);
+        InterlockedAdd(sharedLightingR[dest], quantizedLighting.x);
+        InterlockedAdd(sharedLightingG[dest], quantizedLighting.y);
+        InterlockedAdd(sharedLightingB[dest], quantizedLighting.z);
+        // Max mipSize is 64 (6-bit ray coord), so min sampleWeight is 1/4096 and every weight is 4^-k.
+        const uint quantizedWeight = uint(sampleWeight * kCompositeWeightQuantizeScale);
+        InterlockedAdd(sharedWeightSum[dest], quantizedWeight);
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
-        const float weightQuantizeScale = float(0xffffffffu) / float(kTraceSamples);
-        const uint moving = resolveUniform(params.probeTraceMoving)[traceAddress];
-        InterlockedAdd(sharedMoving[dest], uint(float(moving) * sampleWeight * weightQuantizeScale));
+        if (resolveUniform(params.probeTraceMoving)[traceAddress] != 0u) {
+            InterlockedAdd(sharedMoving[dest], quantizedWeight);
+        }
 #endif
         InterlockedMin(sharedMinHitDistance[dest], asuint(hitDistance));
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (!writeGather) { return; }
-    uint3 sum = uint3(sharedLighting[gatherThread][0], sharedLighting[gatherThread][1], sharedLighting[gatherThread][2]);
-    radiance[address] = makeLumenFilteredProbeRadiance(lumenDecodeProbeLighting(sum, kTraceSamples) / preExposure, 0.0f);
+    uint3 sum = uint3(sharedLightingR[gatherThread], sharedLightingG[gatherThread], sharedLightingB[gatherThread]);
+    const float invWeightQuantizeScale = 1.0f / kCompositeWeightQuantizeScale;
+    const float weightSum = float(sharedWeightSum[gatherThread]) * invWeightQuantizeScale;
+    const bool anySampleValid = weightSum > 0.0f;
+    float3 compositedLighting = lumenDecodeProbeLighting(sum, kTraceSamples) / preExposure;
+    compositedLighting /= anySampleValid ? weightSum : 1.0f;
+    radiance[address] = makeLumenFilteredProbeRadiance(compositedLighting, 0.0f);
     uint minDistance = sharedMinHitDistance[gatherThread];
-    distance[address] = minDistance == emptyDistance ? -1.0f : asfloat(minDistance);
+    distance[address] = (anySampleValid && minDistance != emptyDistance) ? asfloat(minDistance) : -1.0f;
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
-    const float invWeightQuantizeScale = float(kTraceSamples) / float(0xffffffffu);
     resolveUniform(params.compositedProbeMoving)[address] = quantizeProbeMoving(float(sharedMoving[gatherThread]) * invWeightQuantizeScale);
 #endif
 }
@@ -325,7 +337,7 @@ void lumenFilterScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     StructuredBuffer<float> inputDistance = resolveUniform(params.inputDistance);
     float4 receiver = position.Load(int3(probePixel, 0));
 #if defined(METALLIC_LUMEN_JITTER_PROBE_DIRECTIONS)
-    uint2 screenTileCoord = lumenScreenTileCoord(probePixel, params.frameIndex);
+    uint2 screenTileCoord = lumenScreenTileCoord(probePixel, uint2(params.probeWidth, params.probeHeight), params.frameIndex);
     float2 probeTexelCenter = lumenProbeBlueNoiseVec2(resolveUniform(params.blueNoiseVec2), screenTileCoord,
         params.rayDirectionFrameIndex);
 #else
@@ -415,8 +427,9 @@ void lumenConvertScreenProbesToIrradianceMain(uint3 group : SV_GroupID, uint3 la
     uint2 outputCoord = probeCoord * kLumenIrradianceProbeWithBorderResolution + lane.xy;
 #endif
     ProbeIrradianceImage irradianceOutput = resolveUniform(params.irradianceOutput);
+    const uint2 probePixel = resolveUniform(params.probeInput)[probeIndex];
 #if !defined(METALLIC_LUMEN_ACTIVE_PROBES)
-    if (resolveUniform(params.probeInput)[probeIndex].x == kLumenInvalidProbe) {
+    if (probePixel.x == kLumenInvalidProbe) {
 #if defined(METALLIC_LUMEN_IRRADIANCE_SH3)
         if (threadIndex == 0u) { irradianceOutput[probeCoord] = 0.0f; }
         if (threadIndex < 6u) { directionalOutput[probeCoord + uint2(threadIndex * atlasWidth, 0u)] = 0.0f; }
@@ -456,7 +469,9 @@ void lumenConvertScreenProbesToIrradianceMain(uint3 group : SV_GroupID, uint3 la
     if (threadIndex == 0u) {
         float3 ambientRGB = float3(sharedSums[0], sharedSums[kNumLightingSHCoefficients],
             sharedSums[2u * kNumLightingSHCoefficients]) * normalizeWeight;
-        irradianceOutput[probeCoord] = float4(ambientRGB, 0.0f);
+        // Seed quantization from layout-invariant probePixel so compact and sparse atlases match bit-for-bit.
+        irradianceOutput[probeCoord] = float4(lumenQuantizeForFloatRenderTarget(
+            ambientRGB, int3(probePixel, params.frameIndex & 7u), kLumenR11G11B10QuantizationError), 0.0f);
     }
     if (threadIndex < 3u) {
         uint i = threadIndex * kNumLightingSHCoefficients;
@@ -480,7 +495,10 @@ void lumenConvertScreenProbesToIrradianceMain(uint3 group : SV_GroupID, uint3 la
         dotSH[channel] += dot(v1, diffuseTransferSH.v1);
         dotSH[channel] += v2 * diffuseTransferSH.v2;
     }
-    irradianceOutput[outputCoord] = float4(4.0f * kLumenProbePi * dotSH, 0.0f);
+    float3 irradiance = 4.0f * kLumenProbePi * dotSH;
+    irradianceOutput[outputCoord] = float4(lumenQuantizeForFloatRenderTarget(
+        irradiance, int3(probePixel * kLumenIrradianceProbeWithBorderResolution + lane.xy, params.frameIndex & 7u),
+        kLumenR11G11B10QuantizationError), 0.0f);
 #endif
 }
 #endif

@@ -372,8 +372,12 @@ Result<std::unique_ptr<Buffer>> MeshDistanceFieldGPU::uploadInstances(const scen
                 auto bounds = makeMeshDistanceFieldGPUObject(node.worldMatrix,
                     asset->geometryCenter, asset->geometryExtent, node.object);
                 if (primitive.materialIndex >= 0) {
-                    const auto& emissive = scene.materials()[primitive.materialIndex].emissiveFactor;
-                    bounds.flags = emissive.x > 0.0f || emissive.y > 0.0f || emissive.z > 0.0f;
+                    const auto& material = scene.materials()[primitive.materialIndex];
+                    const auto& emissive = material.emissiveFactor;
+                    const bool hasEmissive = emissive.x > 0.0f || emissive.y > 0.0f || emissive.z > 0.0f;
+                    const bool hasUnlitEmission = material.unlit &&
+                        (material.baseColorFactor.x > 0.0f || material.baseColorFactor.y > 0.0f || material.baseColorFactor.z > 0.0f);
+                    bounds.flags = (hasEmissive || hasUnlitEmission) ? 1u : 0u;
                 }
                 if (objectGridObjects) { gridObjects.push_back(bounds); }
                 if (updateInstances) {

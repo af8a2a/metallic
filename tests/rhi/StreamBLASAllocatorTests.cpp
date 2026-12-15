@@ -17,6 +17,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace stream_blas_allocator_tests {
 using namespace render;
 
 template<typename T>
@@ -1520,5 +1521,6 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamBLASAllocatorTest);
 
+} // namespace stream_blas_allocator_tests
 } // namespace
 } // namespace metallic::tests

@@ -8,6 +8,7 @@ import GlobalDistanceField;
 import LumenGlobalRay;
 import LumenProbeMath;
 import LumenSky;
+import LumenTranslucencyVolumeEncoding;
 using Metallic;
 using Metallic.DistanceField;
 using Metallic.Lumen;
@@ -103,7 +104,9 @@ void traceVolume(uint3 id : SV_DispatchThreadID)
         float3 direction = float3(dirUE.y, dirUE.z, -dirUE.x);
         LumenGlobalTraceRay ray = {float4(froxelWorldPosition(cell, p), 0.0f), float4(direction, 200.0f)};
         let hit = traceLumenGlobalRay(resolveLumenGlobalTraceScene(p.scene, p.tracing.x), ray);
-        radiance = hit.state.x == kGlobalDistanceFieldHit ? hit.radiance.rgb : sampleLumenSky(p.sky, direction);
+        radiance = hit.state.x == kGlobalDistanceFieldHit
+            ? hit.radiance.rgb
+            : sampleLumenSky(p.sky, direction, float(kOctResolution));
         float maxLighting = max(radiance.r, max(radiance.g, radiance.b));
         if (maxLighting > p.maxRayIntensity) { radiance *= p.maxRayIntensity / maxLighting; }
     }
@@ -165,9 +168,9 @@ void integrateVolume(uint3 id : SV_DispatchThreadID)
         g *= normalizeFactor;
         b *= normalizeFactor;
     }
-    float3 ambient = float3(r.x, g.x, b.x);
-    float3 weights = ambient / (dot(ambient, float3(1.0f)) + 0.00001f);
+    float3 ambient;
+    float3 directional;
+    encodeLumenTranslucencyVolumeSH(r, g, b, ambient, directional);
     resolveUniform(p.ambientOut)[id] = float4(ambient, 0.0f);
-    resolveUniform(p.directionalOut)[id] = float4(dot(float3(r.y, g.y, b.y), weights),
-        dot(float3(r.z, g.z, b.z), weights), dot(float3(r.w, g.w, b.w), weights), 0.0f);
+    resolveUniform(p.directionalOut)[id] = float4(directional, 0.0f);
 }

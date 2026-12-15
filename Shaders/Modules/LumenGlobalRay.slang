@@ -204,6 +204,24 @@ public LumenGlobalTraceResult traceLumenReflectionGlobalRay(LumenGlobalTraceScen
     return traceLumenGlobalRay(scene, ray, false, options, recedingExpansionRejected, cardTexelWeights);
 }
 
+// UE6 LumenRadianceCache.usf TraceForProbeTexel: disable ray-time surface expansion so
+// EvaluateGlobalDistanceFieldHit does not attenuate valid near hits from world-space probes.
+public LumenGlobalTraceResult traceLumenRadianceCacheGlobalRay(LumenGlobalTraceScene scene, LumenGlobalTraceRay ray)
+{
+    GlobalDistanceFieldTraceOptions options = {1.0f, false};
+    bool recedingExpansionRejected;
+    float4 cardTexelWeights;
+    return traceLumenGlobalRay(scene, ray, false, options, recedingExpansionRejected, cardTexelWeights);
+}
+
+public LumenGlobalTraceResult traceLumenRadianceCacheGlobalRayWithCardWeights(LumenGlobalTraceScene scene,
+    LumenGlobalTraceRay ray, out float4 cardTexelWeights)
+{
+    GlobalDistanceFieldTraceOptions options = {1.0f, false};
+    bool recedingExpansionRejected;
+    return traceLumenGlobalRay(scene, ray, false, options, recedingExpansionRejected, cardTexelWeights);
+}
+
 public LumenGlobalTraceResult traceLumenGlobalRay(LumenGlobalTraceScene scene, LumenGlobalTraceRay ray)
 {
     bool recedingExpansionRejected;

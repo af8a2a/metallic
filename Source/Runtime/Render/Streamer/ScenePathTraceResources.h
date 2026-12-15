@@ -56,8 +56,17 @@ struct SceneUploadStats {
     uint64_t submittedBatches = 0;
     uint64_t completedBatches = 0;
     uint64_t submittedBytes = 0;
+    uint64_t submittedRegions = 0;
+    uint64_t textureCopyCommands = 0;
+    uint64_t textureCopyRegions = 0;
+    uint64_t barrierCommands = 0;
     uint32_t inFlightBatches = 0;
     uint32_t peakInFlightBatches = 0;
+    uint32_t createdBatchSlots = 0;
+    uint64_t reusedBatches = 0;
+    uint32_t configuredBatchRegionLimit = 128;
+    uint64_t configuredBatchByteLimit = 64ull * 1024ull * 1024ull;
+    bool mergedMipCopies = true;
     Ktx2ReadStats ktx;
     Ktx2PrefetchStats prefetch;
     double decodeWaitMs = 0;
@@ -65,9 +74,12 @@ struct SceneUploadStats {
     double imageCreateMs = 0, stagingMs = 0, stagingCopyMs = 0, stagingFlushMs = 0;
     double commandSetupMs = 0, recordMs = 0, copySubmitMs = 0, acquireSubmitMs = 0;
     double backpressureMs = 0, finalWaitMs = 0, textureWallMs = 0;
+    double firstBatchSubmitToReadyMs = 0, maxPumpStepMs = 0;
     // Host-observed latency from successful submit to the first completion poll.
     // Includes scheduling/polling delay; these are NOT GPU execution timestamps.
     double copyCompletionObservedMs = 0, acquireCompletionObservedMs = 0;
+    double copyCompletionP50Ms = 0, copyCompletionP95Ms = 0;
+    double acquireCompletionP50Ms = 0, acquireCompletionP95Ms = 0;
     double maxCopyCompletionObservedMs = 0, maxAcquireCompletionObservedMs = 0;
     uint64_t copyCompletionSamples = 0, acquireCompletionSamples = 0;
     std::vector<SceneTextureLoadTiming> slowestTextures;

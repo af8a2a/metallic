@@ -38,6 +38,7 @@
 
 namespace metallic::tests {
 namespace {
+namespace vsm_acceptance_tests {
 using namespace render;
 using Json = nlohmann::json;
 
@@ -840,6 +841,10 @@ public:
                 const uint32_t frames = spec.value("frames", manifest.value("frames", 512u));
                 const uint32_t warmup = spec.value("warmupFrames", manifest.value("warmupFrames", 16u));
                 requireAcceptance(frames > warmup && frames <= 16384, "Invalid frame budget");
+                const auto start = spec.find("shadowStartFrame");
+                requireAcceptance(start == spec.end() || (start->is_number_unsigned() && start->get<uint64_t>() < warmup),
+                    "Shadow start must leave at least one shadow warmup frame");
+                const auto shadowStart = spec.value("shadowStartFrame", 0u);
                 const auto comparisons = spec.value("comparisonFrames", std::vector<uint32_t>{});
                 const auto captures = spec.value("captureFrames", std::vector<uint32_t>{});
                 const bool captureCloudView = spec.value("captureCloudView", false);
@@ -1288,6 +1293,12 @@ public:
                         currentCamera["center"][axis] = camera.at("center").at(axis).get<double>() + delta;
                     }
                     requireAcceptance(view.setCameraProperties(currentCamera), "Invalid frame camera");
+                    // Let streaming refine the visible geometry before seeding SMRT history and page feedback.
+                    if (shadowStart && (frame == 0 || frame == shadowStart)) {
+                        requireAcceptance(!referenceId && !receiverCoverage &&
+                            graph.setNodeRuntimeProperty(shadowId, "debugDisableShadows", frame < shadowStart),
+                            "Delayed shadow start requires a single Shadows pass without coverage export");
+                    }
                     if (spec.contains("freezeStreamingFrame") && frame == spec.at("freezeStreamingFrame").get<uint32_t>()) {
                         graph.setNodeRuntimeProperty(rasterId, "benchmarkFreezeStreaming", true);
                     }
@@ -1432,8 +1443,12 @@ public:
                         "Strict acceptance device unexpectedly enabled RayQuery/RTAS capabilities");
                     requireAcceptance(noRayTracingAllocations, "VSM graph allocated RHI ray tracing or CLAS memory");
                     if (diagnostic) {
-                        requireAcceptance(!spec.value("requireShadow", true) || row["shadow"]["header"]["admittedCount"].get<uint32_t>() > 0,
-                            "No source admitted for shadows");
+                        const auto admitted = row["shadow"]["header"]["admittedCount"].get<uint32_t>();
+                        if (frame < shadowStart) {
+                            requireAcceptance(admitted == 0, "Light admitted during streaming warmup");
+                        } else {
+                            requireAcceptance(!spec.value("requireShadow", true) || admitted > 0, "No source admitted for shadows");
+                        }
                         requireAcceptance(frame < warmup || !spec.value("requireShadow", true) ||
                             row["shadow"]["totals"][6].get<uint64_t>() > 0, "No visible receiver after warmup");
                         requireAcceptance(row["shadow"]["header"]["budgetDroppedCount"] == 0, "VSM light budget overflow");
@@ -1575,5 +1590,6 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapAcceptanceTest);
+} // namespace vsm_acceptance_tests
 } // namespace
 } // namespace metallic::tests

@@ -12,7 +12,7 @@
 namespace metallic::render {
 namespace {
 
-uint64_t alignUp(uint64_t value, uint64_t alignment)
+uint64_t alignResidencyUp(uint64_t value, uint64_t alignment)
 {
     if (alignment <= 1) {
         return value;
@@ -80,7 +80,7 @@ bool MeshletStreamStorage::initialize(
         reset();
         return false;
     }
-    capacityBytes_ = alignUp(capacityBytes, alignmentBytes_);
+    capacityBytes_ = alignResidencyUp(capacityBytes, alignmentBytes_);
     if (capacityBytes_ > maxCapacityBytes) {
         reason = "MeshletStreamStorage aligned byte budget exceeds the configured address limit";
         reset();
@@ -116,7 +116,7 @@ MeshletStreamStorageAllocation MeshletStreamStorage::allocate(uint64_t byteSize,
         first = freeBlocks_.size();
         for (size_t i = 0; i < freeBlocks_.size(); ++i) {
             const auto& block = freeBlocks_[i];
-            const uint64_t offset = alignUp(block.offset, alignmentBytes_);
+            const uint64_t offset = alignResidencyUp(block.offset, alignmentBytes_);
             if (offset < block.offset || offset - block.offset > block.size) { continue; }
             const uint64_t available = block.size - (offset - block.offset);
             if (available >= alignedSize && available < smallest) {
@@ -128,7 +128,7 @@ MeshletStreamStorageAllocation MeshletStreamStorage::allocate(uint64_t byteSize,
     }
     for (size_t index = first; index < freeBlocks_.size(); ++index) {
         FreeBlock& block = freeBlocks_[index];
-        const uint64_t alignedOffset = alignUp(block.offset, alignmentBytes_);
+        const uint64_t alignedOffset = alignResidencyUp(block.offset, alignmentBytes_);
         if (alignedOffset < block.offset) {
             continue;
         }
@@ -220,7 +220,7 @@ uint64_t MeshletStreamStorage::allocationSize(uint64_t byteSize) const
     if (byteSize == 0 || byteSize > UINT64_MAX - (alignmentBytes_ - 1u)) {
         return 0;
     }
-    return alignUp(byteSize, alignmentBytes_);
+    return alignResidencyUp(byteSize, alignmentBytes_);
 }
 
 bool MeshletStreamStorage::canAllocate(uint64_t byteSize) const
@@ -238,7 +238,7 @@ void MeshletStreamStorage::updateFreeBlockBounds() const
     largestAllocatableBytes_ = 0;
     for (const FreeBlock& block : freeBlocks_) {
         largestFreeBlockBytes_ = std::max(largestFreeBlockBytes_, block.size);
-        const uint64_t alignedOffset = alignUp(block.offset, alignmentBytes_);
+        const uint64_t alignedOffset = alignResidencyUp(block.offset, alignmentBytes_);
         if (alignedOffset < block.offset) {
             continue;
         }
@@ -278,7 +278,7 @@ bool MeshletStreamResidencyManager::initialize(
         return false;
     }
 
-    const uint64_t defaultStride = alignUp(desc.asset->maxPagePayloadBytes(), 256);
+    const uint64_t defaultStride = alignResidencyUp(desc.asset->maxPagePayloadBytes(), 256);
     const uint64_t legacyStride = desc.pageStride != 0 ? desc.pageStride : defaultStride;
     uint64_t maxResidentBytes = desc.maxResidentBytes;
     if (maxResidentBytes == 0) {
@@ -315,8 +315,12 @@ bool MeshletStreamResidencyManager::initialize(
     maxPageEvictionsPerFrame_ = desc.maxPageEvictionsPerFrame;
     maxEvictionBytesPerFrame_ = desc.maxEvictionBytesPerFrame;
     pageCount_ = asset_->pageCount();
-    if (latency_) { latencyExcludedPages_.assign((uint64_t(pageCount_) + 63) / 64, 0); }
-    unloadRequestBits_.assign((uint64_t(pageCount_) + 63) / 64, 0);
+    const size_t pageBitWords = (uint64_t(pageCount_) + 63u) / 64u;
+    trackedPages_.assign(pageBitWords, 0);
+    residentStatePages_.assign(pageBitWords, 0);
+    inFlightPages_.assign(pageBitWords, 0);
+    if (latency_) { latencyExcludedPages_.assign(pageBitWords, 0); }
+    unloadRequestBits_.assign(pageBitWords, 0);
     requestIndexBlocks_.resize((uint64_t(pageCount_) + kRequestIndexBlockSize - 1) / kRequestIndexBlockSize);
     requestPriorityBlocks_.resize(requestIndexBlocks_.size());
     if (maxResidentPages_ != 0) {
@@ -352,6 +356,9 @@ void MeshletStreamResidencyManager::reset()
     pageLoader_.reset();
     latency_.reset();
     latencyExcludedPages_.clear();
+    trackedPages_.clear();
+    residentStatePages_.clear();
+    inFlightPages_.clear();
     immediateGpuRequests_ = false;
     completionDrivenUploads_ = true;
     gpuDecompression_ = false;
@@ -459,9 +466,7 @@ void MeshletStreamResidencyManager::beginFrame(CPUProfileRecorder* profiler)
     if (latency_) {
         latency_->frameTimes[frameIndex_ % latency_->frameTimes.size()] = {frameIndex_, meshletStreamTimeMicroseconds()};
         latency_->expire(frameIndex_, [this](uint32_t id) {
-            const auto page = pages_.find(id);
-            return page != pages_.end() && (page->second.queued ||
-                page->second.state == MeshletStreamPageResidencyState::PendingUpload);
+            return id < pageCount_ && testPageBit(inFlightPages_, id);
         });
     }
     requestedPages_.clear();
@@ -658,12 +663,13 @@ void MeshletStreamResidencyManager::consumeReadyRequestTasks(CPUProfileRecorder*
             const bool prioritized = std::any_of(taskPages.begin(), taskPages.end(),
                 [](const PageRequest& request) { return request.screenBenefit >= 0.0f || request.prefetch; });
             size_t candidateCount = 0;
+            const auto assetPages = asset_->pages();
             for (auto request : taskPages) {
                 if (!pageAdmissionAllowed(request.pageIndex)) { continue; }
                 requestedPages_.push_back(request.pageIndex);
-                const auto found = pages_.find(request.pageIndex);
-                if (found != pages_.end()) {
-                    auto& page = found->second;
+                uint64_t firstRequestFrame = frameIndex_;
+                if (testPageBit(trackedPages_, request.pageIndex)) {
+                    auto& page = pages_.at(request.pageIndex);
                     page.lastUsedFrame = frameIndex_;
                     if (page.screenBenefit != request.screenBenefit) { page.screenBenefit = request.screenBenefit; }
                     if (!request.prefetch && page.prefetch) {
@@ -682,10 +688,11 @@ void MeshletStreamResidencyManager::consumeReadyRequestTasks(CPUProfileRecorder*
                         ++consumed;
                         continue;
                     }
+                    firstRequestFrame = page.firstRequestFrame;
                 }
-                request.payloadBytes = scene::meshletStreamDevicePayloadSize(asset_->pages()[request.pageIndex]);
+                request.payloadBytes = scene::meshletStreamDevicePayloadSize(assetPages[request.pageIndex]);
                 if (prioritized) {
-                    const uint64_t age = found == pages_.end() ? 0u : frameIndex_ - found->second.firstRequestFrame;
+                    const uint64_t age = frameIndex_ - firstRequestFrame;
                     request.priorityAge = static_cast<uint32_t>(std::min<uint64_t>(age, 120u));
                 }
                 taskPages[candidateCount++] = request;
@@ -864,7 +871,7 @@ bool MeshletStreamResidencyManager::lockFallbackPages(
     for (uint32_t pageIndex : pageIndices) {
         PageEntry& page = pages_.try_emplace(pageIndex).first->second;
         page.lockedFallback = true;
-        updateLatencyEligibility(pageIndex, page);
+        updatePageStatusBits(pageIndex, page);
         if (!pageAllocated(pageIndex) && !allocatePageStorage(pageIndex)) {
             reason = "failed to allocate fallback page storage";
             return false;
@@ -882,7 +889,7 @@ bool MeshletStreamResidencyManager::requestPage(uint32_t pageIndex)
         return false;
     }
 
-    auto pageIter = pages_.find(pageIndex);
+    auto pageIter = testPageBit(trackedPages_, pageIndex) ? pages_.find(pageIndex) : pages_.end();
     const bool allocated = pageIter != pages_.end() &&
         pageIter->second.deviceOffsetBytes != kInvalidStreamDeviceOffsetBytes;
     if (!allocated) {
@@ -903,7 +910,10 @@ bool MeshletStreamResidencyManager::requestPage(uint32_t pageIndex)
         }
     }
     const bool inserted = pageIter == pages_.end();
-    if (inserted) { pageIter = pages_.try_emplace(pageIndex).first; }
+    if (inserted) {
+        pageIter = pages_.try_emplace(pageIndex).first;
+        updatePageStatusBits(pageIndex, pageIter->second);
+    }
     PageEntry& page = pageIter->second;
     page.lastUsedFrame = frameIndex_;
     if (page.state == MeshletStreamPageResidencyState::Resident ||
@@ -920,6 +930,7 @@ bool MeshletStreamResidencyManager::requestPage(uint32_t pageIndex)
     if (!allocated && !allocatePageStorage(pageIndex)) {
         if (inserted) {
             pages_.erase(pageIter);
+            clearPageStatusBits(pageIndex);
         }
         return false;
     }
@@ -954,13 +965,17 @@ bool MeshletStreamResidencyManager::tryPinFallbackPage(uint32_t pageIndex)
     }
 
     auto [entry, inserted] = pages_.try_emplace(pageIndex);
+    if (inserted) { updatePageStatusBits(pageIndex, entry->second); }
     if (!pageAllocated(pageIndex) && !allocatePageStorage(pageIndex)) {
-        if (inserted) { pages_.erase(entry); }
+        if (inserted) {
+            pages_.erase(entry);
+            clearPageStatusBits(pageIndex);
+        }
         return false;
     }
     auto& page = entry->second;
     page.lockedFallback = true;
-    updateLatencyEligibility(pageIndex, page);
+    updatePageStatusBits(pageIndex, page);
     if (page.state == MeshletStreamPageResidencyState::Resident) {
         setPageState(pageIndex, MeshletStreamPageResidencyState::LockedFallback);
     }
@@ -972,7 +987,7 @@ void MeshletStreamResidencyManager::unpinFallbackPage(uint32_t pageIndex)
 {
     auto& page = pages_.at(pageIndex);
     page.lockedFallback = false;
-    updateLatencyEligibility(pageIndex, page);
+    updatePageStatusBits(pageIndex, page);
     if (page.state == MeshletStreamPageResidencyState::LockedFallback) {
         setPageState(pageIndex, MeshletStreamPageResidencyState::Resident);
     }
@@ -1076,11 +1091,11 @@ uint32_t MeshletStreamResidencyManager::consumeGpuRequests(const StreamGPUReques
     // Resident checks and latency tracking do not run for each duplicate.
     detail.next("Track merged demand");
     if (latency_) {
-        const uint64_t feedbackTime = meshletStreamTimeMicroseconds();
+        const auto batch = latency_->beginRequestBatch(
+            requests.frameIndex, frameIndex_, meshletStreamTimeMicroseconds());
         for (const auto& request : uniqueRequests) {
-            const uint64_t bit = uint64_t(1) << (request.pageIndex % 64);
-            if ((latencyExcludedPages_[request.pageIndex / 64] & bit) == 0) {
-                latency_->request(request.pageIndex, requests.frameIndex, frameIndex_, request.prefetch, feedbackTime);
+            if (!testPageBit(latencyExcludedPages_, request.pageIndex)) {
+                latency_->requestInBatch(batch, request.pageIndex, request.prefetch);
             }
         }
     }
@@ -1159,9 +1174,8 @@ uint32_t MeshletStreamResidencyManager::consumeGpuRequests(const StreamGPUReques
                 it = unusedResidentPages_.erase(it);
             }
             for (uint32_t id : uniqueUnloadRequests) {
-                const auto found = pages_.find(id);
-                if (found == pages_.end() || !residentState(found->second.state)) { continue; }
-                PageEntry& page = found->second;
+                if (!testPageBit(residentStatePages_, id)) { continue; }
+                PageEntry& page = pages_.at(id);
                 ++stats_.cpuWork.demandVisited;
                 if (!eligible(page)) {
                     ++stats_.cpuWork.demandNewerThanFeedback;
@@ -1338,6 +1352,7 @@ uint32_t MeshletStreamResidencyManager::processUploads(
                 !pageAllocated(pageIndex) ||
                 !page.queued) {
                 page.queued = false;
+                updatePageStatusBits(pageIndex, page);
                 continue;
             }
             const uint64_t enqueueTime = latency_ ? meshletStreamTimeMicroseconds() : 0;
@@ -1385,6 +1400,7 @@ uint32_t MeshletStreamResidencyManager::processUploads(
                 page.deviceSizeBytes <= page.allocationBytes;
             if (!validPayload) {
                 page.queued = false;
+                updatePageStatusBits(loadedPage.pageIndex, page);
                 releasePageStorage(loadedPage.pageIndex);
                 ++stats_.framePageLoadFailureCount;
                 ++stats_.totalPageLoadFailureCount;
@@ -1462,6 +1478,7 @@ uint32_t MeshletStreamResidencyManager::processUploads(
             !pageAllocated(pageIndex) ||
             !page.queued) {
             page.queued = false;
+            updatePageStatusBits(pageIndex, page);
             if (asynchronousLoads) {
                 preparedPageLoads_.pop_front();
             }
@@ -1509,6 +1526,7 @@ uint32_t MeshletStreamResidencyManager::processUploads(
                 page.deviceSizeBytes > page.allocationBytes ||
                 devicePayload.size() > std::numeric_limits<uint32_t>::max()) {
                 page.queued = false;
+                updatePageStatusBits(pageIndex, page);
                 releasePageStorage(pageIndex);
                 ++stats_.frameTransferBudgetFailureCount;
                 ++stats_.totalTransferBudgetFailureCount;
@@ -1630,56 +1648,48 @@ void MeshletStreamResidencyManager::buildInitialPageTable(std::span<StreamPageTa
 
 MeshletStreamPageResidencyState MeshletStreamResidencyManager::pageState(uint32_t pageIndex) const
 {
-    if (pageIndex >= pageCount_) {
+    if (pageIndex >= pageCount_ || !testPageBit(trackedPages_, pageIndex)) {
         return MeshletStreamPageResidencyState::Unloaded;
     }
-    const auto pageIter = pages_.find(pageIndex);
-    return pageIter != pages_.end()
-        ? pageIter->second.state
-        : MeshletStreamPageResidencyState::Unloaded;
+    return pages_.at(pageIndex).state;
 }
 
 uint64_t MeshletStreamResidencyManager::deviceOffsetForPage(uint32_t pageIndex) const
 {
-    if (pageIndex >= pageCount_) {
+    if (pageIndex >= pageCount_ || !testPageBit(trackedPages_, pageIndex)) {
         return UINT64_MAX;
     }
-    const auto pageIter = pages_.find(pageIndex);
-    if (pageIter == pages_.end()) {
-        return UINT64_MAX;
-    }
-    const uint32_t deviceOffset = pageIter->second.deviceOffsetBytes;
+    const uint32_t deviceOffset = pages_.at(pageIndex).deviceOffsetBytes;
     return deviceOffset == kInvalidStreamDeviceOffsetBytes ? UINT64_MAX : deviceOffset;
 }
 
 uint32_t MeshletStreamResidencyManager::deviceSizeForPage(uint32_t pageIndex) const
 {
-    if (pageIndex >= pageCount_) {
-        return 0;
+    if (pageIndex >= pageCount_ || !testPageBit(trackedPages_, pageIndex)) {
+        return 0u;
     }
-    const auto pageIter = pages_.find(pageIndex);
-    return pageIter != pages_.end() ? pageIter->second.deviceSizeBytes : 0u;
+    return pages_.at(pageIndex).deviceSizeBytes;
 }
 
 uint64_t MeshletStreamResidencyManager::allocationBytesForPage(uint32_t pageIndex) const
 {
-    const auto found = pages_.find(pageIndex);
-    return found == pages_.end() ? 0u : found->second.allocationBytes;
+    if (pageIndex >= pageCount_ || !testPageBit(trackedPages_, pageIndex)) {
+        return 0u;
+    }
+    return pages_.at(pageIndex).allocationBytes;
 }
 
 bool MeshletStreamResidencyManager::pageAllocated(uint32_t pageIndex) const
 {
-    if (pageIndex >= pageCount_) {
+    if (pageIndex >= pageCount_ || !testPageBit(trackedPages_, pageIndex)) {
         return false;
     }
-    const auto pageIter = pages_.find(pageIndex);
-    return pageIter != pages_.end() &&
-        pageIter->second.deviceOffsetBytes != kInvalidStreamDeviceOffsetBytes;
+    return pages_.at(pageIndex).deviceOffsetBytes != kInvalidStreamDeviceOffsetBytes;
 }
 
 bool MeshletStreamResidencyManager::pageResident(uint32_t pageIndex) const
 {
-    return residentState(pageState(pageIndex));
+    return pageIndex < pageCount_ && testPageBit(residentStatePages_, pageIndex);
 }
 
 uint64_t MeshletStreamResidencyManager::effectiveLastUsedFrame(const PageEntry& page) const
@@ -1692,14 +1702,10 @@ uint64_t MeshletStreamResidencyManager::effectiveLastUsedFrame(const PageEntry& 
 
 uint64_t MeshletStreamResidencyManager::pageAge(uint32_t pageIndex) const
 {
-    if (pageIndex >= pageCount_) {
+    if (pageIndex >= pageCount_ || !testPageBit(trackedPages_, pageIndex)) {
         return 0;
     }
-    const auto pageIter = pages_.find(pageIndex);
-    if (pageIter == pages_.end()) {
-        return 0;
-    }
-    const uint64_t lastUsedFrame = effectiveLastUsedFrame(pageIter->second);
+    const uint64_t lastUsedFrame = effectiveLastUsedFrame(pages_.at(pageIndex));
     return frameIndex_ >= lastUsedFrame ? frameIndex_ - lastUsedFrame : 0;
 }
 
@@ -2157,6 +2163,9 @@ void MeshletStreamResidencyManager::releasePageStorage(uint32_t pageIndex)
     }
     if (!page.lockedFallback) {
         pages_.erase(pageIndex);
+        clearPageStatusBits(pageIndex);
+    } else {
+        updatePageStatusBits(pageIndex, page);
     }
 }
 
@@ -2182,18 +2191,61 @@ void MeshletStreamResidencyManager::setPageState(uint32_t pageIndex, MeshletStre
         if (page.prefetch) { prefetchedResidentPages_.insert(pageIndex); }
     }
     page.state = state;
-    updateLatencyEligibility(pageIndex, page);
+    updatePageStatusBits(pageIndex, page);
     updateStateTables(pageIndex, oldState, state);
     recordPatch(pageIndex);
 }
 
-void MeshletStreamResidencyManager::updateLatencyEligibility(uint32_t pageIndex, const PageEntry& page)
+void MeshletStreamResidencyManager::updatePageStatusBits(uint32_t pageIndex, const PageEntry& page) noexcept
 {
-    if (!latency_) { return; }
-    auto& word = latencyExcludedPages_[pageIndex / 64];
-    const uint64_t bit = uint64_t(1) << (pageIndex % 64);
-    if (residentState(page.state) || page.lockedFallback) { word |= bit; }
-    else { word &= ~bit; }
+    const bool resident = residentState(page.state);
+    setPageBit(trackedPages_, pageIndex, true);
+    setPageBit(residentStatePages_, pageIndex, resident);
+    setPageBit(inFlightPages_, pageIndex,
+        page.queued || page.state == MeshletStreamPageResidencyState::PendingUpload);
+    if (!latencyExcludedPages_.empty()) {
+        setPageBit(latencyExcludedPages_, pageIndex, resident || page.lockedFallback);
+    }
+}
+
+void MeshletStreamResidencyManager::clearPageStatusBits(uint32_t pageIndex) noexcept
+{
+    setPageBit(trackedPages_, pageIndex, false);
+    setPageBit(residentStatePages_, pageIndex, false);
+    setPageBit(inFlightPages_, pageIndex, false);
+    if (!latencyExcludedPages_.empty()) {
+        setPageBit(latencyExcludedPages_, pageIndex, false);
+    }
+}
+
+bool MeshletStreamResidencyManager::verifyPageStatusBitsInvariant() const
+{
+    if (asset_ == nullptr) {
+        return trackedPages_.empty() && residentStatePages_.empty() &&
+            inFlightPages_.empty() && latencyExcludedPages_.empty();
+    }
+    const size_t expectedWords = (uint64_t(pageCount_) + 63u) / 64u;
+    if (trackedPages_.size() != expectedWords ||
+        residentStatePages_.size() != expectedWords ||
+        inFlightPages_.size() != expectedWords ||
+        (latency_ ? latencyExcludedPages_.size() != expectedWords : !latencyExcludedPages_.empty())) {
+        return false;
+    }
+    for (uint32_t pageIndex = 0; pageIndex < pageCount_; ++pageIndex) {
+        const auto found = pages_.find(pageIndex);
+        const bool expectedTracked = found != pages_.end();
+        const bool expectedResident = expectedTracked && residentState(found->second.state);
+        const bool expectedInFlight = expectedTracked &&
+            (found->second.queued || found->second.state == MeshletStreamPageResidencyState::PendingUpload);
+        const bool expectedLatencyExcluded = expectedTracked && (expectedResident || found->second.lockedFallback);
+        if (testPageBit(trackedPages_, pageIndex) != expectedTracked ||
+            testPageBit(residentStatePages_, pageIndex) != expectedResident ||
+            testPageBit(inFlightPages_, pageIndex) != expectedInFlight ||
+            (latency_ && testPageBit(latencyExcludedPages_, pageIndex) != expectedLatencyExcluded)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void MeshletStreamResidencyManager::queueUpload(uint32_t pageIndex)
@@ -2208,6 +2260,7 @@ void MeshletStreamResidencyManager::queueUpload(uint32_t pageIndex)
     }
     uploadQueue_.push_back(pageIndex);
     page.queued = true;
+    updatePageStatusBits(pageIndex, page);
     ++stats_.frameQueuedUploadCount;
     ++stats_.totalQueuedUploadCount;
 }
