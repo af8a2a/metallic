@@ -389,6 +389,7 @@ add_library(MetallicRuntimeScene STATIC
     Runtime/Scene/Scene.cpp
     Runtime/Scene/SceneDocument.cpp
     Runtime/Scene/StrandAsset.cpp
+    Runtime/Scene/USDColorManagement.cpp
     Runtime/Scene/USDGroomImporter.cpp
     Runtime/Scene/SceneGraph.cpp
     Runtime/Scene/SceneLoader.cpp

@@ -16,6 +16,7 @@
 #include "Runtime/Scene/MeshletBuildParallel.h"
 #include "Runtime/Scene/DeferredMeshletBuild.h"
 #include "Runtime/Task/ParallelFor.h"
+#include "Runtime/Scene/USDColorManagement.h"
 #include "Runtime/Scene/USDSceneImporter.h"
 
 #include "meshoptimizer.h"
@@ -4369,6 +4370,15 @@ bool Scene::loadInternal(
     bool deferMeshletBuild,
     bool streamMetadata)
 {
+    if (isMaterialXDocumentPath(filename)) {
+        resourceIdentity_ = nextSceneResourceIdentity();
+        clearParsedData();
+        lastLoadResult_ = {};
+        lastLoadResult_.filename = filename;
+        lastLoadResult_.error = formatUnsupportedMaterialXFileDiagnostic(filename);
+        return false;
+    }
+
     if (!streamMetadata && detail::isUsdScenePath(filename)) {
         return loadUsdInternal(filename, progressCallback, deferMeshletBuild);
     }

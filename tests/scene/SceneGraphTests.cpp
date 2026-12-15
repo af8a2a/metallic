@@ -1,6 +1,7 @@
 #include "Runtime/Scene/SceneGraph.h"
 #include "Runtime/Scene/SceneLoader.h"
 #include "Runtime/Scene/ScenePicker.h"
+#include "Runtime/Scene/USDColorManagement.h"
 #include "Runtime/Render/Core/OpenEXRColor.h"
 #include "Runtime/Render/Environment/OpenEXRDecode.h"
 #include "Runtime/Task/TaskSystem.h"
@@ -1305,6 +1306,576 @@ TEST(OpenEXRColor, SceneLoaderMaterialTexturesAndRepoAssets)
     (void)sumA;
     EXPECT_TRUE(p3Image.decodedMips.empty());
     EXPECT_NE(p3Image.decodeWarning.find("unavailable"), std::string::npos) << p3Image.decodeWarning;
+#endif
+}
+
+TEST(USDColorManagement, SupportedAndUnsupportedMatrixDiagnostics)
+{
+    using namespace metallic::render;
+
+    // 1. Standalone MaterialX (.mtlx) detection and Scene::load boundary diagnostic.
+    EXPECT_TRUE(isMaterialXDocumentPath("material.mtlx"));
+    EXPECT_TRUE(isMaterialXDocumentPath("LOOKDEV/OPEN_PBR.MTLX"));
+    EXPECT_FALSE(isMaterialXDocumentPath("scene.usda"));
+    EXPECT_FALSE(isMaterialXDocumentPath("scene.gltf"));
+
+    {
+        const std::filesystem::path mtlxPath =
+            std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/LookDev/OpenPbrDefault/open_pbr_default.mtlx";
+        ASSERT_TRUE(std::filesystem::exists(mtlxPath)) << mtlxPath.string();
+        Scene scene;
+        EXPECT_FALSE(scene.load(mtlxPath));
+        const std::string& err = scene.lastLoadResult().error;
+        EXPECT_NE(err.find("[USDColorManagement][UnsupportedMaterialXDocument]"), std::string::npos) << err;
+        EXPECT_NE(err.find("open_pbr_default.mtlx"), std::string::npos) << err;
+        EXPECT_NE(err.find("MaterialX"), std::string::npos) << err;
+    }
+
+    // 2. Surface shader classification matrix.
+    std::optional<USDColorDiagnostic> diag;
+    EXPECT_EQ(
+        classifyUsdSurfaceShader("/World/Mat", "/World/Mat/Preview", "UsdPreviewSurface", "", diag),
+        USDSurfaceShaderSupport::SupportedUsdPreviewSurface);
+    EXPECT_FALSE(diag.has_value());
+    EXPECT_EQ(
+        classifyUsdSurfaceShader("/World/Mat", "/World/Mat/Preview", "UsdPreviewSurface", "universal", diag),
+        USDSurfaceShaderSupport::SupportedUsdPreviewSurface);
+    EXPECT_FALSE(diag.has_value());
+
+    EXPECT_EQ(
+        classifyUsdSurfaceShader(
+            "/World/MtlxMat", "/World/MtlxMat/OpenPbr", "ND_open_pbr_surface_surfaceshader", "mtlx", diag),
+        USDSurfaceShaderSupport::UnsupportedMaterialXSurface);
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_EQ(diag->category, USDColorDiagnosticCategory::UnsupportedSurfaceShader);
+    const std::string mtlxSurfaceText = diag->format();
+    EXPECT_NE(mtlxSurfaceText.find("prim='/World/MtlxMat'"), std::string::npos) << mtlxSurfaceText;
+    EXPECT_NE(mtlxSurfaceText.find("shader='/World/MtlxMat/OpenPbr'"), std::string::npos) << mtlxSurfaceText;
+    EXPECT_NE(mtlxSurfaceText.find("input='outputs:mtlx:surface'"), std::string::npos) << mtlxSurfaceText;
+    EXPECT_NE(mtlxSurfaceText.find("value='ND_open_pbr_surface_surfaceshader'"), std::string::npos) << mtlxSurfaceText;
+
+    EXPECT_EQ(
+        classifyUsdSurfaceShader(
+            "/World/CustomMat", "/World/CustomMat/Omni", "OmniPBR", "mdl", diag),
+        USDSurfaceShaderSupport::UnsupportedSurfaceShader);
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_NE(diag->format().find("input='outputs:mdl:surface'"), std::string::npos);
+
+    EXPECT_EQ(
+        classifyUsdSurfaceShader("/World/EmptyMat", "", "", "", diag),
+        USDSurfaceShaderSupport::MissingSurfaceShader);
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_NE(diag->format().find("prim='/World/EmptyMat'"), std::string::npos);
+
+    // 3. Connected input shader node classification matrix.
+    EXPECT_EQ(
+        classifyUsdInputShaderNode("/World/Mat", "diffuseColor", "/World/Mat/Tex", "UsdUVTexture", diag),
+        USDShaderNodeSupport::SupportedUsdUVTexture);
+    EXPECT_FALSE(diag.has_value());
+
+    EXPECT_EQ(
+        classifyUsdInputShaderNode("/World/Mat", "diffuseColor", "/World/Mat/Img", "ND_image_color3", diag),
+        USDShaderNodeSupport::UnsupportedMaterialXNode);
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_EQ(diag->category, USDColorDiagnosticCategory::UnsupportedShaderNode);
+    EXPECT_NE(diag->format().find("value='ND_image_color3'"), std::string::npos);
+
+    EXPECT_EQ(
+        classifyUsdInputShaderNode(
+            "/World/Mat", "emissiveColor", "/World/Mat/Conv", "ND_convert_color3_color3", diag),
+        USDShaderNodeSupport::UnsupportedColorTransformNode);
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_NE(diag->format().find("input='emissiveColor'"), std::string::npos);
+
+    EXPECT_EQ(
+        classifyUsdInputShaderNode(
+            "/World/Mat", "diffuseColor", "/World/Mat/Ocio", "ocio_colorspace_transform", diag),
+        USDShaderNodeSupport::UnsupportedColorTransformNode);
+    ASSERT_TRUE(diag.has_value());
+
+    EXPECT_EQ(
+        classifyUsdInputShaderNode(
+            "/World/Mat", "diffuseColor", "/World/Mat/Reader", "UsdPrimvarReader_float3", diag),
+        USDShaderNodeSupport::UnsupportedShaderNode);
+    ASSERT_TRUE(diag.has_value());
+
+    // 4. UsdUVTexture sourceColorSpace + OpenUSD inputs:file(colorSpace) resolution matrix.
+    struct ColorTokenExpectation {
+        const char* sourceToken;
+        const char* fileToken;
+        ColorSpaceDesc expected;
+    };
+    const ColorSpaceDesc kAP0{ColorPrimaries::ACESAP0, WhitePoint::ACESD60, TransferFunction::Linear};
+    const ColorSpaceDesc kRec2020{ColorPrimaries::Rec2020, WhitePoint::D65, TransferFunction::Linear};
+    const std::array<ColorTokenExpectation, 14> supportedColorCases{{
+        {"", "", ksRGB},
+        {"auto", "", ksRGB},
+        {"sRGB", "", ksRGB},
+        {"srgb_texture", "", ksRGB},
+        {"srgb_rec709_scene", "", ksRGB},
+        {"raw", "", kLinearRec709},
+        {"lin_rec709", "", kLinearRec709},
+        {"lin_rec709_scene", "", kLinearRec709},
+        {"lin_srgb", "", kLinearRec709},
+        {"acescg", "", kACEScg},
+        {"lin_ap1", "", kACEScg},
+        {"auto", "lin_ap1_scene", kACEScg},
+        {"", "aces2065_1", kAP0},
+        {"auto", "lin_rec2020_scene", kRec2020},
+    }};
+    for (const auto& entry : supportedColorCases) {
+        ColorSpaceDesc resolved{};
+        EXPECT_TRUE(resolveUsdTextureSourceColorSpace(
+            "/World/Mat", "/World/Mat/Tex", "diffuseColor",
+            entry.sourceToken, entry.fileToken, TextureSemantic::Color, resolved, diag))
+            << "source='" << entry.sourceToken << "' file='" << entry.fileToken << "'";
+        EXPECT_EQ(resolved, entry.expected)
+            << "source='" << entry.sourceToken << "' file='" << entry.fileToken << "'";
+        EXPECT_FALSE(diag.has_value());
+    }
+
+    // Conflicting explicit sourceColorSpace vs inputs:file(colorSpace).
+    {
+        ColorSpaceDesc resolved{};
+        EXPECT_FALSE(resolveUsdTextureSourceColorSpace(
+            "/World/Mat", "/World/Mat/Tex", "diffuseColor",
+            "sRGB", "lin_ap1_scene", TextureSemantic::Color, resolved, diag));
+        EXPECT_EQ(resolved, ksRGB);
+        ASSERT_TRUE(diag.has_value());
+        EXPECT_EQ(diag->category, USDColorDiagnosticCategory::UnsupportedTextureColorSpace);
+        EXPECT_NE(diag->format().find("lin_ap1_scene"), std::string::npos);
+    }
+
+    // Unsupported Color-slot color spaces (e.g. Display-P3, gamma-2.2, OCIO custom).
+    for (const char* unsupportedToken : {"lin_p3d65_scene", "g22_rec709_scene", "acescct", "ocio_custom_space"}) {
+        ColorSpaceDesc resolved{};
+        EXPECT_FALSE(resolveUsdTextureSourceColorSpace(
+            "/World/Mat", "/World/Mat/Tex", "diffuseColor",
+            unsupportedToken, "", TextureSemantic::Color, resolved, diag))
+            << unsupportedToken;
+        EXPECT_EQ(resolved, ksRGB);
+        ASSERT_TRUE(diag.has_value());
+        EXPECT_EQ(diag->category, USDColorDiagnosticCategory::UnsupportedTextureColorSpace);
+        EXPECT_NE(diag->format().find(unsupportedToken), std::string::npos);
+    }
+
+    // Data-semantic slots accept auto/raw/data/identity and diagnose non-raw / unknown spaces.
+    for (const char* validDataToken : {"", "auto", "raw", "data", "identity"}) {
+        ColorSpaceDesc resolved{};
+        EXPECT_TRUE(resolveUsdTextureSourceColorSpace(
+            "/World/Mat", "/World/Mat/Rough", "roughness",
+            validDataToken, "", TextureSemantic::Data, resolved, diag))
+            << validDataToken;
+        EXPECT_EQ(resolved, kLinearRec709);
+        EXPECT_FALSE(diag.has_value());
+    }
+    {
+        ColorSpaceDesc resolved{};
+        EXPECT_FALSE(resolveUsdTextureSourceColorSpace(
+            "/World/Mat", "/World/Mat/Rough", "roughness",
+            "sRGB", "", TextureSemantic::Data, resolved, diag));
+        EXPECT_EQ(resolved, kLinearRec709);
+        ASSERT_TRUE(diag.has_value());
+        EXPECT_EQ(diag->category, USDColorDiagnosticCategory::TextureSemanticMismatch);
+        EXPECT_NE(diag->format().find("input='roughness'"), std::string::npos);
+    }
+    {
+        ColorSpaceDesc resolved{};
+        EXPECT_FALSE(resolveUsdTextureSourceColorSpace(
+            "/World/Mat", "/World/Mat/Rough", "roughness",
+            "ocio_unknown", "", TextureSemantic::Data, resolved, diag));
+        EXPECT_EQ(resolved, kLinearRec709);
+        ASSERT_TRUE(diag.has_value());
+        EXPECT_EQ(diag->category, USDColorDiagnosticCategory::UnsupportedTextureColorSpace);
+    }
+
+    // 5. Color factor attribute / ColorSpaceAPI metadata validation.
+    for (const char* okFactor : {"", "auto", "raw", "lin_rec709", "lin_rec709_scene", "lin_srgb"}) {
+        EXPECT_TRUE(validateUsdColorFactorColorSpace(
+            "/World/Mat", "/World/Mat/Preview", "diffuseColor", okFactor, diag))
+            << okFactor;
+        EXPECT_FALSE(diag.has_value());
+    }
+    for (const char* badFactor : {"lin_ap1_scene", "acescg", "srgb_rec709_scene", "ocio_custom"}) {
+        EXPECT_FALSE(validateUsdColorFactorColorSpace(
+            "/World/Mat", "/World/Mat/Preview", "diffuseColor", badFactor, diag))
+            << badFactor;
+        ASSERT_TRUE(diag.has_value());
+        EXPECT_EQ(diag->category, USDColorDiagnosticCategory::UnsupportedAttributeColorSpace);
+        EXPECT_NE(diag->format().find(badFactor), std::string::npos);
+    }
+
+    // 6. UsdUVTexture inputs:scale / inputs:bias validation (including normal-map unpack).
+    EXPECT_TRUE(validateUsdUVTextureScaleBias(
+        "/World/Mat", "/World/Mat/Tex", "diffuseColor",
+        {1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, false, diag));
+    EXPECT_FALSE(diag.has_value());
+
+    EXPECT_TRUE(validateUsdUVTextureScaleBias(
+        "/World/Mat", "/World/Mat/Norm", "normal",
+        {2.0f, 2.0f, 2.0f, 1.0f}, {-1.0f, -1.0f, -1.0f, 0.0f}, true, diag));
+    EXPECT_FALSE(diag.has_value());
+
+    EXPECT_FALSE(validateUsdUVTextureScaleBias(
+        "/World/Mat", "/World/Mat/Color", "diffuseColor",
+        {2.0f, 2.0f, 2.0f, 1.0f}, {-1.0f, -1.0f, -1.0f, 0.0f}, false, diag));
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_EQ(diag->category, USDColorDiagnosticCategory::UnsupportedTextureScaleBias);
+
+    EXPECT_FALSE(validateUsdUVTextureScaleBias(
+        "/World/Mat", "/World/Mat/Color", "diffuseColor",
+        {std::numeric_limits<float>::quiet_NaN(), 1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, false, diag));
+    ASSERT_TRUE(diag.has_value());
+}
+
+TEST(USDColorManagement, OpenUSDAEndToEndSupportedAndUnsupportedDiagnostics)
+{
+    struct TempDirGuard {
+        std::filesystem::path dir;
+        ~TempDirGuard()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+    const auto uniqueSuffix = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    TempDirGuard guard{
+        std::filesystem::temp_directory_path() / ("metallic_usd_color_matrix_" + uniqueSuffix)};
+    std::error_code mkdirErr;
+    ASSERT_TRUE(std::filesystem::create_directories(guard.dir, mkdirErr)) << mkdirErr.message();
+
+    const std::filesystem::path supportedUsda = guard.dir / "supported_color_matrix.usda";
+    {
+        std::ofstream out(supportedUsda, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        out << R"usda(#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Mesh "Tri" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (interpolation = "vertex")
+        rel material:binding = </World/Looks/SupportedSpaces>
+    }
+
+    def Scope "Looks"
+    {
+        def Material "SupportedSpaces"
+        {
+            token outputs:surface.connect = </World/Looks/SupportedSpaces/Preview.outputs:surface>
+
+            def Shader "Preview"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </World/Looks/SupportedSpaces/AlbedoAP1.outputs:rgb>
+                color3f inputs:emissiveColor.connect = </World/Looks/SupportedSpaces/Emissive2020.outputs:rgb>
+                float inputs:roughness.connect = </World/Looks/SupportedSpaces/RoughRaw.outputs:r>
+                normal3f inputs:normal.connect = </World/Looks/SupportedSpaces/NormalUnpack.outputs:rgb>
+                token outputs:surface
+            }
+
+            def Shader "AlbedoAP1"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @albedo_ap1.exr@
+                token inputs:sourceColorSpace = "lin_ap1_scene"
+                float3 outputs:rgb
+            }
+
+            def Shader "Emissive2020"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @emissive_2020.exr@ (
+                    colorSpace = "lin_rec2020_scene"
+                )
+                token inputs:sourceColorSpace = "auto"
+                float3 outputs:rgb
+            }
+
+            def Shader "RoughRaw"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @roughness.png@
+                token inputs:sourceColorSpace = "raw"
+                float outputs:r
+            }
+
+            def Shader "NormalUnpack"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @normal.png@
+                token inputs:sourceColorSpace = "raw"
+                float4 inputs:scale = (2, 2, 2, 1)
+                float4 inputs:bias = (-1, -1, -1, 0)
+                float3 outputs:rgb
+            }
+        }
+
+        def Material "SharedRgbaAlpha"
+        {
+            token outputs:surface.connect = </World/Looks/SharedRgbaAlpha/Preview.outputs:surface>
+
+            def Shader "Preview"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </World/Looks/SharedRgbaAlpha/BaseAlpha.outputs:rgb>
+                float inputs:opacity.connect = </World/Looks/SharedRgbaAlpha/BaseAlpha.outputs:a>
+                token outputs:surface
+            }
+
+            def Shader "BaseAlpha"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @foliage_rgba.png@
+                token inputs:sourceColorSpace = "sRGB"
+                float3 outputs:rgb
+                float outputs:a
+            }
+        }
+
+        def Scope "AP1Scope" (
+            prepend apiSchemas = ["ColorSpaceAPI"]
+        )
+        {
+            uniform token colorSpace:name = "lin_ap1_scene"
+
+            def Material "InheritedScopeAP1"
+            {
+                token outputs:surface.connect = </World/Looks/AP1Scope/InheritedScopeAP1/Preview.outputs:surface>
+
+                def Shader "Preview"
+                {
+                    uniform token info:id = "UsdPreviewSurface"
+                    color3f inputs:diffuseColor.connect = </World/Looks/AP1Scope/InheritedScopeAP1/AlbedoAuto.outputs:rgb>
+                    token outputs:surface
+                }
+
+                def Shader "AlbedoAuto"
+                {
+                    uniform token info:id = "UsdUVTexture"
+                    asset inputs:file = @inherited_ap1.exr@
+                    token inputs:sourceColorSpace = "auto"
+                    float3 outputs:rgb
+                }
+            }
+        }
+    }
+}
+)usda";
+    }
+
+#if METALLIC_HAS_OPENUSD
+    using namespace metallic::render;
+
+    {
+        Scene scene;
+        ASSERT_TRUE(scene.load(supportedUsda))
+            << scene.lastLoadResult().error << "\n" << scene.lastLoadResult().warning;
+        EXPECT_TRUE(scene.valid());
+        EXPECT_TRUE(scene.lastLoadResult().warning.empty()) << scene.lastLoadResult().warning;
+
+        const auto findMat = [&](std::string_view name) -> const RenderMaterial* {
+            for (const RenderMaterial& mat : scene.materials()) {
+                if (mat.name == name) {
+                    return &mat;
+                }
+            }
+            return nullptr;
+        };
+
+        const RenderMaterial* supported = findMat("SupportedSpaces");
+        ASSERT_NE(supported, nullptr);
+        EXPECT_EQ(supported->baseColorTexture.colorMetadata, (TextureColorMetadata{TextureSemantic::Color, kACEScg}));
+        EXPECT_EQ(
+            supported->emissiveTexture.colorMetadata,
+            (TextureColorMetadata{
+                TextureSemantic::Color,
+                ColorSpaceDesc{ColorPrimaries::Rec2020, WhitePoint::D65, TransferFunction::Linear}}));
+        EXPECT_EQ(supported->metallicRoughnessTexture.colorMetadata.semantic, TextureSemantic::Data);
+        EXPECT_EQ(supported->normalTexture.colorMetadata.semantic, TextureSemantic::Data);
+
+        const RenderMaterial* sharedRgba = findMat("SharedRgbaAlpha");
+        ASSERT_NE(sharedRgba, nullptr);
+        EXPECT_EQ(sharedRgba->baseColorTexture.colorMetadata, ksRGBColorTexture);
+
+        const RenderMaterial* inherited = findMat("InheritedScopeAP1");
+        ASSERT_NE(inherited, nullptr);
+        EXPECT_EQ(inherited->baseColorTexture.colorMetadata, (TextureColorMetadata{TextureSemantic::Color, kACEScg}));
+    }
+
+    const std::filesystem::path unsupportedUsda = guard.dir / "unsupported_color_matrix.usda";
+    {
+        std::ofstream out(unsupportedUsda, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        out << R"usda(#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Mesh "Tri"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (interpolation = "vertex")
+    }
+
+    def Scope "Looks"
+    {
+        def Material "MtlxOpenPbr"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/MtlxOpenPbr/OpenPbr.outputs:out>
+
+            def Shader "OpenPbr"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                token outputs:out
+            }
+        }
+
+        def Material "MtlxNodes"
+        {
+            token outputs:surface.connect = </World/Looks/MtlxNodes/Preview.outputs:surface>
+
+            def Shader "Preview"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </World/Looks/MtlxNodes/MtlxImg.outputs:out>
+                color3f inputs:emissiveColor.connect = </World/Looks/MtlxNodes/ColorConv.outputs:out>
+                token outputs:surface
+            }
+
+            def Shader "MtlxImg"
+            {
+                uniform token info:id = "ND_image_color3"
+                asset inputs:file = @albedo.png@
+                color3f outputs:out
+            }
+
+            def Shader "ColorConv"
+            {
+                uniform token info:id = "ND_convert_color3_color3"
+                color3f outputs:out
+            }
+        }
+
+        def Material "BadTextureSpaces"
+        {
+            token outputs:surface.connect = </World/Looks/BadTextureSpaces/Preview.outputs:surface>
+
+            def Shader "Preview"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </World/Looks/BadTextureSpaces/OcioTex.outputs:rgb>
+                float inputs:roughness.connect = </World/Looks/BadTextureSpaces/BadRough.outputs:r>
+                token outputs:surface
+            }
+
+            def Shader "OcioTex"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @albedo.png@
+                token inputs:sourceColorSpace = "ocio_custom_space"
+                float4 inputs:scale = (2, 1, 1, 1)
+                float3 outputs:rgb
+            }
+
+            def Shader "BadRough"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @roughness.png@
+                token inputs:sourceColorSpace = "sRGB"
+                float outputs:r
+            }
+        }
+
+        def Material "BadFactorSpace"
+        {
+            token outputs:surface.connect = </World/Looks/BadFactorSpace/Preview.outputs:surface>
+
+            def Shader "Preview"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.2, 0.8, 0.1) (
+                    colorSpace = "lin_ap1_scene"
+                )
+                color3f inputs:emissiveColor = (0.1, 0.1, 0.1) (
+                    colorSpace = "custom_ocio_factor"
+                )
+                token outputs:surface
+            }
+        }
+    }
+}
+)usda";
+    }
+
+    {
+        Scene scene;
+        ASSERT_TRUE(scene.load(unsupportedUsda))
+            << scene.lastLoadResult().error << "\n" << scene.lastLoadResult().warning;
+        const std::string& warning = scene.lastLoadResult().warning;
+
+        // MaterialX surface shader diagnostic.
+        EXPECT_NE(warning.find("[USDColorManagement][UnsupportedSurfaceShader]"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("prim='/World/Looks/MtlxOpenPbr'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("shader='/World/Looks/MtlxOpenPbr/OpenPbr'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("input='outputs:mtlx:surface'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("value='ND_open_pbr_surface_surfaceshader'"), std::string::npos) << warning;
+
+        // MaterialX texture & color-transform node diagnostics.
+        EXPECT_NE(warning.find("[USDColorManagement][UnsupportedShaderNode]"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("shader='/World/Looks/MtlxNodes/MtlxImg'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("value='ND_image_color3'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("shader='/World/Looks/MtlxNodes/ColorConv'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("value='ND_convert_color3_color3'"), std::string::npos) << warning;
+
+        // Unsupported texture colorSpace, scale/bias, and Data-slot semantic mismatch diagnostics.
+        EXPECT_NE(warning.find("[USDColorManagement][UnsupportedTextureColorSpace]"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("shader='/World/Looks/BadTextureSpaces/OcioTex'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("value='ocio_custom_space'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("[USDColorManagement][UnsupportedTextureScaleBias]"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("[USDColorManagement][TextureSemanticMismatch]"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("shader='/World/Looks/BadTextureSpaces/BadRough'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("input='roughness'"), std::string::npos) << warning;
+
+        // Non-Rec.709 / custom attribute colorSpace metadata on scalar color3f factors.
+        EXPECT_NE(warning.find("[USDColorManagement][UnsupportedAttributeColorSpace]"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("prim='/World/Looks/BadFactorSpace'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("value='lin_ap1_scene'"), std::string::npos) << warning;
+        EXPECT_NE(warning.find("value='custom_ocio_factor'"), std::string::npos) << warning;
+
+        // Verify BadRough still preserved Data semantics despite non-raw tag.
+        const auto badTexIt = std::find_if(
+            scene.materials().begin(),
+            scene.materials().end(),
+            [](const RenderMaterial& mat) { return mat.name == "BadTextureSpaces"; });
+        ASSERT_NE(badTexIt, scene.materials().end());
+        EXPECT_EQ(badTexIt->metallicRoughnessTexture.colorMetadata.semantic, TextureSemantic::Data);
+    }
+#else
+    // Without OpenUSD enabled, .usda import must fail cleanly with the explicit build diagnostic.
+    Scene scene;
+    EXPECT_FALSE(scene.load(supportedUsda));
+    EXPECT_NE(scene.lastLoadResult().error.find("METALLIC_ENABLE_OPENUSD=ON"), std::string::npos)
+        << scene.lastLoadResult().error;
 #endif
 }
 
