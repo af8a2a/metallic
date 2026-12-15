@@ -15,6 +15,10 @@
             log = "Working color space is process-wide; per-shader override is forbidden";
             return makeError(Error::InvalidArgument);
         }
+        if (macro.name != nullptr && std::string_view(macro.name) == "METALLIC_NRD_COLOR_SPACE_WORKING") {
+            log = "NRD color space mode is process-wide; per-shader override is forbidden";
+            return makeError(Error::InvalidArgument);
+        }
     }
     if (desc.linkProviders.size() > 256u) {
         log = "Too many Slang link providers in shader request.\n";

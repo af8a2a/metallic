@@ -5,7 +5,9 @@ module RTXDIComposite;
 [[vk::push_constant]] ConstantBuffer<RTXDICompositeParams> gParams;
 
 import ShaderCore;
+import NRDEncoding;
 using Metallic;
+using Metallic.Interop.NRDEncoding;
 
 #define gDenoisedDiffuse resolveUniform(gParams.denoisedDiffuse)
 
@@ -43,8 +45,8 @@ void rtxdiCompositeMain(
     // SceneRTXDI stores unscaled HDR emission/scattering in RGB and the inverse
     // NRD pre-exposure in alpha. HDRI retains alpha=1 for its existing contract.
     float inversePreExposure = max(emissive.a, 1.0);
-    float3 color = Metallic.WorkingColor::fromLinearRec709(gDenoisedDiffuse[pixel].rgb) * diffuseAlbedo * inversePreExposure;
-    color += Metallic.WorkingColor::fromLinearRec709(gDenoisedSpecular[pixel].rgb) * specularF0 * inversePreExposure;
+    float3 color = decodeNrdRadiance(gDenoisedDiffuse[pixel].rgb) * diffuseAlbedo * inversePreExposure;
+    color += decodeNrdRadiance(gDenoisedSpecular[pixel].rgb) * specularF0 * inversePreExposure;
     color += emissive.rgb;
     gOutput[pixel] = float4(push.outputLinear != 0u ? color : toneMap(color, push.exposure), 1.0);
 }

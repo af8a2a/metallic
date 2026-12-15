@@ -69,7 +69,7 @@ void runRCRS(
     float4 s = s_Spec[sharedMemoryIndex.y][sharedMemoryIndex.x];
     float3 specularIlluminationCenter = s.rgb;
     float specular2ndMomentCenter = s.a;
-    float specularLuminanceCenter = Color::Luminance(specularIlluminationCenter);
+    float specularLuminanceCenter = _NRD_Luminance(specularIlluminationCenter);
 
     float maxSpecularLuminance = -1.0;
     float minSpecularLuminance = 1.0e6;
@@ -81,7 +81,7 @@ void runRCRS(
     float4 d = s_Diff[sharedMemoryIndex.y][sharedMemoryIndex.x];
     float3 diffuseIlluminationCenter = d.rgb;
     float diffuse2ndMomentCenter = d.a;
-    float diffuseLuminanceCenter = Color::Luminance(diffuseIlluminationCenter);
+    float diffuseLuminanceCenter = _NRD_Luminance(diffuseIlluminationCenter);
 
     float maxDiffuseLuminance = -1.0;
     float minDiffuseLuminance = 1.0e6;
@@ -107,12 +107,12 @@ void runRCRS(
             // Fetching sample data
 #if( NRD_SPEC )
             float3 specularIlluminationSample = s_Spec[sharedMemoryIndexSample.y][sharedMemoryIndexSample.x].rgb;
-            float specularLuminanceSample = Color::Luminance(specularIlluminationSample);
+            float specularLuminanceSample = _NRD_Luminance(specularIlluminationSample);
 #endif
 
 #if( NRD_DIFF )
             float3 diffuseIlluminationSample = s_Diff[sharedMemoryIndexSample.y][sharedMemoryIndexSample.x].rgb;
-            float diffuseLuminanceSample = Color::Luminance(diffuseIlluminationSample);
+            float diffuseLuminanceSample = _NRD_Luminance(diffuseIlluminationSample);
 #endif
 
             float sampleMaterialID = s_MaterialID[sharedMemoryIndexSample.y][sharedMemoryIndexSample.x];

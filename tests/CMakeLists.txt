@@ -100,6 +100,18 @@ if(METALLIC_ENABLE_NRD)
     endif()
     add_test(NAME MetallicNRDTests COMMAND MetallicNRDTests --gtest_color=no)
     set_tests_properties(MetallicNRDTests PROPERTIES LABELS "rhi;nrd" TIMEOUT 300)
+    add_test(NAME MetallicNRDWorkingColorRec709Adapter
+        COMMAND MetallicNRDTests --gtest_color=no --gtest_filter=NRDWorkingColor.WideGamutMaterialAndLightingNoClipping)
+    set_tests_properties(MetallicNRDWorkingColorRec709Adapter PROPERTIES
+        LABELS "rhi;nrd;color"
+        TIMEOUT 180
+        ENVIRONMENT "METALLIC_WORKING_COLOR_SPACE=acescg;METALLIC_NRD_COLOR_SPACE=rec709")
+    add_test(NAME MetallicNRDWorkingColorRec709
+        COMMAND MetallicNRDTests --gtest_color=no --gtest_filter=NRDWorkingColor.WideGamutMaterialAndLightingNoClipping)
+    set_tests_properties(MetallicNRDWorkingColorRec709 PROPERTIES
+        LABELS "rhi;nrd;color"
+        TIMEOUT 180
+        ENVIRONMENT "METALLIC_WORKING_COLOR_SPACE=rec709")
 endif()
 
 add_executable(MetallicNsightLaunchOptionsTests editor/NsightLaunchOptionsTests.cpp)

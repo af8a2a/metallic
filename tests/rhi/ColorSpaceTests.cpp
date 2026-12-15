@@ -58,6 +58,13 @@ TEST(ColorSpace, MetadataAndAuthoringRemainIndependent)
     EXPECT_EQ(authored.baseColorTexture.colorMetadata.semantic, TextureSemantic::Color);
     EXPECT_EQ(textureColorFlags({TextureSemantic::Data, kACEScg}), 5u);
     EXPECT_THROW(textureColorFlags({TextureSemantic::Color, {ColorPrimaries::ACESAP1, WhitePoint::D65, TransferFunction::Linear}}), std::invalid_argument);
+    EXPECT_EQ(parseNRDColorSpaceMode("working"), NRDColorSpaceMode::WorkingSpace);
+    EXPECT_EQ(parseNRDColorSpaceMode("rec709"), NRDColorSpaceMode::LinearRec709Adapter);
+    EXPECT_THROW((void)parseNRDColorSpaceMode("ap0"), std::invalid_argument);
+    EXPECT_TRUE(nrdUsesAP1WorkingColor(SceneWorkingColorSpace::ACEScg, NRDColorSpaceMode::WorkingSpace));
+    EXPECT_FALSE(nrdUsesAP1WorkingColor(SceneWorkingColorSpace::ACEScg, NRDColorSpaceMode::LinearRec709Adapter));
+    EXPECT_FALSE(nrdUsesAP1WorkingColor(SceneWorkingColorSpace::LinearRec709, NRDColorSpaceMode::WorkingSpace));
+    EXPECT_FALSE(nrdUsesAP1WorkingColor(SceneWorkingColorSpace::LinearRec709, NRDColorSpaceMode::LinearRec709Adapter));
 }
 
 class WorkingColorGPUTest final : public RHITest {
@@ -79,6 +86,10 @@ public:
         const auto overrideResult = compileSlangShaderToSpirv({.moduleName = "WorkingColorProbe", .entryPointName = "main",
             .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders", .macroDefines = {&reservedDefine, 1}}, log);
         if (!hasError(overrideResult, Error::InvalidArgument)) { return fail("Per-shader basis override was accepted"); }
+        const SlangMacroDefine reservedNrdDefine{"METALLIC_NRD_COLOR_SPACE_WORKING", "0"};
+        const auto nrdOverrideResult = compileSlangShaderToSpirv({.moduleName = "WorkingColorProbe", .entryPointName = "main",
+            .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders", .macroDefines = {&reservedNrdDefine, 1}}, log);
+        if (!hasError(nrdOverrideResult, Error::InvalidArgument)) { return fail("Per-shader NRD color space override was accepted"); }
         const SlangMacroDefine adapterDefine{"METALLIC_TEST_NRD_ADAPTER", "1"};
         if (!compileSlangShaderToSpirv({.moduleName = "WorkingColorProbe", .entryPointName = "main",
                 .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders", .macroDefines = {&adapterDefine, 1}}, log).transform([&](auto value) { shader = std::move(value); })) { return fail("compile"); }
@@ -87,7 +98,7 @@ public:
         if (!program.initialize(gpuDevice, {.spirv = shader.spirv, .bindings = {&layout, 1},
                 .requiresRayQuery = false, .resourceParameterSize = sizeof(metallic::tests::BatchBarrierProbeResources)}, log)) { return fail("program"); }
         std::unique_ptr<Buffer> output;
-        if (!gpuDevice.createBuffer({.size = 11*16, .structureStride = 16, .usage = BufferUsageBits::Storage,
+        if (!gpuDevice.createBuffer({.size = 14*16, .structureStride = 16, .usage = BufferUsageBits::Storage,
                 .memoryLocation = MemoryLocation::HostReadback}).transform([&](auto value) { output = std::move(value); })) { return fail("buffer"); }
         std::unique_ptr<CommandPool> pool;
         std::unique_ptr<CommandBuffer> commands;
@@ -118,8 +129,27 @@ public:
             }
         }
         matches &= std::abs(actual[3] - color::luminance(red)) < 1e-6f;
-        matches &= std::abs(actual[32] - 0.8f) < 1e-5f && std::abs(actual[33] - 0.3f) < 1e-5f &&
-            std::abs(actual[34] - 0.1f) < 1e-5f && std::abs(actual[35] - 2.0f) < 1e-5f;
+        const auto expectedNrdPacked = nrdColorSpaceMode() == NRDColorSpaceMode::WorkingSpace
+            ? color::fromLinearRec709({0.8f, 0.3f, 0.1f})
+            : color::RGB{0.8f, 0.3f, 0.1f};
+        for (size_t c = 0; c < 3; ++c) { matches &= std::abs(actual[32 + c] - expectedNrdPacked[c]) < 1e-5f; }
+        matches &= std::abs(actual[35] - 2.0f) < 1e-5f;
+        auto clampNonNegative = [](color::RGB c) {
+            for (float& v : c) { v = std::clamp(v, 0.0f, 65504.0f); }
+            return c;
+        };
+        const auto wideWorking = color::fromSource({0.0f, 1.0f, 0.0f}, kACEScg);
+        const auto expectedWideWorking = clampNonNegative(wideWorking);
+        const auto expectedWideRec709 = clampNonNegative(color::ACEScgToRec709({0.0f, 1.0f, 0.0f}));
+        const auto expectedWideRoundTrip = nrdColorSpaceMode() == NRDColorSpaceMode::WorkingSpace
+            ? expectedWideWorking
+            : color::fromLinearRec709(expectedWideRec709);
+        for (size_t c = 0; c < 3; ++c) {
+            matches &= std::abs(actual[44 + c] - expectedWideWorking[c]) < 1e-5f;
+            matches &= std::abs(actual[48 + c] - expectedWideRec709[c]) < 1e-5f;
+            matches &= std::abs(actual[52 + c] - expectedWideRoundTrip[c]) < 1e-5f;
+        }
+        matches &= std::abs(actual[47] - 3.0f) < 1e-5f && std::abs(actual[51] - 3.0f) < 1e-5f;
         auto ap1Product = color::rec709ToACEScg({0.8f, 0.3f, 0.7f});
         for (size_t c = 0; c < 3; ++c) { ap1Product[c] *= sample[c]; }
         const auto expectedAP1 = color::fromSource(ap1Product, kACEScg);

@@ -375,8 +375,13 @@ float4 _NRD_DecodeNormalRoughness101010( float3 p )
 // Color space
 float _NRD_Luminance( float3 linearColor )
 {
-    // IMPORTANT: must be in sync with ML_LUMINANCE_DEFAULT
-    return dot( linearColor, float3( 0.2126, 0.7152, 0.0722 ) );
+    #if defined( METALLIC_WORKING_SPACE_ACESCG ) && METALLIC_WORKING_SPACE_ACESCG && ( !defined( METALLIC_NRD_COLOR_SPACE_WORKING ) || METALLIC_NRD_COLOR_SPACE_WORKING )
+        // Matches kAP1ToXYZ[1] in Source/Runtime/Render/Core/ColorSpaceMatrices.h.
+        return dot( linearColor, float3( 0.2722287168, 0.6740817658, 0.0536895174 ) );
+    #else
+        // IMPORTANT: must be in sync with ML_LUMINANCE_DEFAULT
+        return dot( linearColor, float3( 0.2126, 0.7152, 0.0722 ) );
+    #endif
 }
 
 float3 _NRD_LinearToYCoCg( float3 color )

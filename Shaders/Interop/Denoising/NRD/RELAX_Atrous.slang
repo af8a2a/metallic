@@ -52,7 +52,7 @@ license agreement from NVIDIA CORPORATION is strictly prohibited.
 
 #if( NRD_SPEC )
     float4 centerSpecularIlluminationAndVariance = gIn_Spec_Variance[pixelPos];
-    float centerSpecularLuminance = Color::Luminance(centerSpecularIlluminationAndVariance.rgb);
+    float centerSpecularLuminance = _NRD_Luminance(centerSpecularIlluminationAndVariance.rgb);
     float centerSpecularVar = centerSpecularIlluminationAndVariance.a;
     float specularPhiLIlluminationInv = 1.0 / max(1.0e-4, gSpecPhiLuminance * sqrt(centerSpecularVar));
 
@@ -100,7 +100,7 @@ license agreement from NVIDIA CORPORATION is strictly prohibited.
 
 #if( NRD_DIFF )
     float4 centerDiffuseIlluminationAndVariance = gIn_Diff_Variance[pixelPos];
-    float centerDiffuseLuminance = Color::Luminance(centerDiffuseIlluminationAndVariance.rgb);
+    float centerDiffuseLuminance = _NRD_Luminance(centerDiffuseIlluminationAndVariance.rgb);
     float centerDiffuseVar = centerDiffuseIlluminationAndVariance.a;
     float diffusePhiLIlluminationInv = 1.0 / max(1.0e-4, gDiffPhiLuminance * sqrt(centerDiffuseVar));
 
@@ -186,7 +186,7 @@ license agreement from NVIDIA CORPORATION is strictly prohibited.
             if (wSpecular > 1e-4)
             {
                 float4 sampleSpecularIlluminationAndVariance = gIn_Spec_Variance[p];
-                float sampleSpecularLuminance = Color::Luminance(sampleSpecularIlluminationAndVariance.rgb);
+                float sampleSpecularLuminance = _NRD_Luminance(sampleSpecularIlluminationAndVariance.rgb);
 
                 float specularLuminanceW = abs(centerSpecularLuminance - sampleSpecularLuminance) * specularPhiLIlluminationInv;
                 specularLuminanceW = min(gSpecMaxLuminanceRelativeDifference, specularLuminanceW);
@@ -213,7 +213,7 @@ license agreement from NVIDIA CORPORATION is strictly prohibited.
             if (wDiffuse > 1e-4)
             {
                 float4 sampleDiffuseIlluminationAndVariance = gIn_Diff_Variance[p];
-                float sampleDiffuseLuminance = Color::Luminance(sampleDiffuseIlluminationAndVariance.rgb);
+                float sampleDiffuseLuminance = _NRD_Luminance(sampleDiffuseIlluminationAndVariance.rgb);
 
                 float diffuseLuminanceW = abs(centerDiffuseLuminance - sampleDiffuseLuminance) * diffusePhiLIlluminationInv;
                 diffuseLuminanceW = min(gDiffMaxLuminanceRelativeDifference, diffuseLuminanceW);

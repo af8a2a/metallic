@@ -13,11 +13,14 @@
 #include "Runtime/Scene/MeshletStreamAsset.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Render/Core/ColorSpace.h"
+#include "Runtime/Render/Core/OpenEXRColor.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Task/TaskSystem.h"
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <span>
 
@@ -486,6 +489,112 @@ protected:
         return values;
     }
 
+    std::array<std::array<float, 3>, 2> frameRGB(
+        render::NRDDenoiserMode mode,
+        std::array<float, 3> diffuseRGB,
+        std::array<float, 3> specularRGB,
+        bool reset = false,
+        bool confidence = true)
+    {
+        auto toYCoCg = [](const std::array<float, 3>& rgb) -> std::array<float, 3> {
+            return {
+                0.25f * rgb[0] + 0.5f * rgb[1] + 0.25f * rgb[2],
+                0.5f * rgb[0] - 0.5f * rgb[2],
+                -0.25f * rgb[0] + 0.5f * rgb[1] - 0.25f * rgb[2],
+            };
+        };
+        auto fromYCoCg = [](const std::array<float, 3>& ycocg) -> std::array<float, 3> {
+            const float t = ycocg[0] - ycocg[2];
+            return {
+                std::max(t + ycocg[1], 0.0f),
+                std::max(ycocg[0] + ycocg[2], 0.0f),
+                std::max(t - ycocg[1], 0.0f),
+            };
+        };
+        const auto inDiffuse = mode == render::NRDDenoiserMode::Reblur ? toYCoCg(diffuseRGB) : diffuseRGB;
+        const auto inSpecular = mode == render::NRDDenoiserMode::Reblur ? toYCoCg(specularRGB) : specularRGB;
+
+        require(recording.begin(frameIndex));
+        require(command->begin(recording.submissionContext()));
+        for (size_t i = 0; i < textures.size(); ++i) {
+            render::TextureBarrierDesc barrier{
+                .texture = textures[i].get(),
+                .oldLayout = metallic::render::textureLayoutForResourceState(initialized ? render::ResourceState::General
+                                                                     : render::ResourceState::Undefined),
+                .newLayout = render::TextureLayout::TransferDestination,
+                .before = metallic::render::resourceSyncScope(initialized ? render::ResourceState::General
+                                                                     : render::ResourceState::Undefined, metallic::render::PipelineStageBits::AllCommands),
+                .after = {render::PipelineStageBits::Transfer, render::AccessBits::TransferWrite},
+            };
+            if (auto commandResult = command->synchronize({.textures = {&barrier, 1}}); !commandResult) { throw std::runtime_error(std::string("synchronize failed: ") + metallic::render::resultToString(commandResult)); }
+            render::ColorValue value{0, 0, 0, 0};
+            const auto resource = static_cast<rd::ResourceType>(i);
+            if (resource == rd::ResourceType::IN_DIFF_RADIANCE_HITDIST)
+                value = {inDiffuse[0], inDiffuse[1], inDiffuse[2], 0.5f};
+            if (resource == rd::ResourceType::IN_SPEC_RADIANCE_HITDIST)
+                value = {inSpecular[0], inSpecular[1], inSpecular[2], 0.5f};
+            if (resource == rd::ResourceType::IN_NORMAL_ROUGHNESS)
+                value = {0.5f, 0.5f, 0.25f, 0.0f};
+            if (resource == rd::ResourceType::IN_VIEWZ)
+                value = {2, 0, 0, 0};
+            if (resource == rd::ResourceType::IN_DIFF_CONFIDENCE || resource == rd::ResourceType::IN_SPEC_CONFIDENCE)
+                value = {1, 0, 0, 0};
+            if (auto commandResult = command->clearColorTexture(*textures[i], render::TextureLayout::TransferDestination, value); !commandResult) { throw std::runtime_error(std::string("clearColorTexture failed: ") + metallic::render::resultToString(commandResult)); }
+            barrier.oldLayout = render::TextureLayout::TransferDestination; barrier.before = {render::PipelineStageBits::Transfer, render::AccessBits::TransferWrite};
+            barrier.newLayout = render::TextureLayout::General; barrier.after = {render::PipelineStageBits::AllCommands, render::AccessBits::MemoryRead | render::AccessBits::MemoryWrite};
+            if (auto commandResult = command->synchronize({.textures = {&barrier, 1}}); !commandResult) { throw std::runtime_error(std::string("synchronize failed: ") + metallic::render::resultToString(commandResult)); }
+        }
+        auto settings = commonSettings(w, h);
+        settings.frameIndex = frameIndex++;
+        settings.isHistoryConfidenceAvailable = confidence;
+        settings.isBaseColorMetalnessAvailable = true;
+        settings.enableValidation = true;
+        if (reset)
+            settings.accumulationMode = rd::AccumulationMode::CLEAR_AND_RESTART;
+        require(runtime.setCommonSettings(settings));
+        require(runtime.denoise(mode, *command));
+        for (uint32_t i = 0; i < 2; ++i) {
+            auto output = pool[static_cast<size_t>(i ? rd::ResourceType::OUT_SPEC_RADIANCE_HITDIST
+                                                     : rd::ResourceType::OUT_DIFF_RADIANCE_HITDIST)];
+            render::TextureBarrierDesc barrier{
+                .texture = output.texture,
+                .oldLayout = render::TextureLayout::General,
+                .newLayout = render::TextureLayout::TransferSource,
+                .before = {render::PipelineStageBits::AllCommands, render::AccessBits::MemoryRead | render::AccessBits::MemoryWrite},
+                .after = {render::PipelineStageBits::Transfer, render::AccessBits::TransferRead},
+            };
+            if (auto commandResult = command->synchronize({.textures = {&barrier, 1}}); !commandResult) { throw std::runtime_error(std::string("synchronize failed: ") + metallic::render::resultToString(commandResult)); }
+            if (auto commandResult = (readback.get())->slice({i * 16}).and_then([&](const auto& bufferSlice) { return command->copyTextureToBuffer({.texture = output.texture,
+                                          .buffer = bufferSlice,
+                                          .textureOffsetX = w / 2,
+                                          .textureOffsetY = h / 2,
+                                          .width = 1,
+                                          .height = 1,
+                                          .depth = 1}); }); !commandResult) { throw std::runtime_error(std::string("copyTextureToBuffer failed: ") + metallic::render::resultToString(commandResult)); }
+            barrier.oldLayout = render::TextureLayout::TransferSource; barrier.before = {render::PipelineStageBits::Transfer, render::AccessBits::TransferRead};
+            barrier.newLayout = render::TextureLayout::General; barrier.after = {render::PipelineStageBits::AllCommands, render::AccessBits::MemoryRead | render::AccessBits::MemoryWrite};
+            if (auto commandResult = command->synchronize({.textures = {&barrier, 1}}); !commandResult) { throw std::runtime_error(std::string("synchronize failed: ") + metallic::render::resultToString(commandResult)); }
+        }
+        require(command->end());
+        render::CommandBuffer* list[] = {command.get()};
+        render::QueueSubmissionTracker tracker;
+        require(tracker.initialize(*device, *queue));
+        require(tracker.submit({.commandBuffers = {list, 1}}, recording));
+        require(queue->waitIdle());
+        initialized = true;
+        readback->invalidate();
+        const auto* pixels = static_cast<const float*>(readback->map());
+        std::array<float, 3> outDiffuse{pixels[0], pixels[1], pixels[2]};
+        std::array<float, 3> outSpecular{pixels[4], pixels[5], pixels[6]};
+        readback->unmap();
+        streamer->endFrame();
+        if (mode == render::NRDDenoiserMode::Reblur) {
+            outDiffuse = fromYCoCg(outDiffuse);
+            outSpecular = fromYCoCg(outSpecular);
+        }
+        return {outDiffuse, outSpecular};
+    }
+
     struct Video {
         bool ready = SDL_Init(SDL_INIT_VIDEO);
         ~Video()
@@ -622,6 +731,49 @@ TEST_F(NRDGPU, ReblurAndRelaxPreserveFlatRadiance)
     }
 }
 
+TEST_F(NRDGPU, WideGamutAP1RadiancePreserved)
+{
+    if (!device->capabilities().shaderImageGatherExtended)
+        GTEST_SKIP() << "REBLUR needs extended image gather";
+    // Each AP1 primary lies outside the Rec.709 gamut (negative Rec.709 channels).
+    // Passing non-negative AP1 directly through RGBA16F RELAX and YCoCg REBLUR
+    // must preserve all three channels without gamut clipping.
+    const std::array<std::array<float, 3>, 3> primaries{{
+        {0.0f, 2.0f, 0.0f},
+        {2.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 2.0f},
+    }};
+    for (const auto mode : {render::NRDDenoiserMode::Relax, render::NRDDenoiserMode::Reblur}) {
+        SCOPED_TRACE(static_cast<uint32_t>(mode));
+        if (mode == render::NRDDenoiserMode::Relax) {
+            rd::RelaxSettings settings;
+            settings.atrousIterationNum = 5;
+            settings.enableAntiFirefly = true;
+            require(runtime.setRelaxSettings(settings));
+        } else {
+            rd::ReblurSettings settings;
+            require(runtime.setReblurSettings(settings));
+        }
+        for (size_t p = 0; p < primaries.size(); ++p) {
+            const auto& diffIn = primaries[p];
+            const auto& specIn = primaries[(p + 1) % primaries.size()];
+            (void)frameRGB(mode, diffIn, specIn, true, true);
+            const auto out = frameRGB(mode, diffIn, specIn, false, true);
+            for (size_t c = 0; c < 3; ++c) {
+                EXPECT_TRUE(std::isfinite(out[0][c]));
+                EXPECT_TRUE(std::isfinite(out[1][c]));
+                EXPECT_GE(out[0][c], 0.0f);
+                EXPECT_GE(out[1][c], 0.0f);
+                EXPECT_NEAR(out[0][c], diffIn[c], 0.08f) << "diffuse AP1 primary " << p << " channel " << c;
+                EXPECT_NEAR(out[1][c], specIn[c], 0.08f) << "specular AP1 primary " << p << " channel " << c;
+            }
+            const auto diffRec709 = render::color::ACEScgToRec709(out[0]);
+            const float minRec709 = std::min({diffRec709[0], diffRec709[1], diffRec709[2]});
+            EXPECT_LT(minRec709, -0.05f) << "AP1 primary " << p << " collapsed into Rec.709 gamut";
+        }
+    }
+}
+
 TEST(NRDPlan, SigmaScheduleAndIsolatedAllocation)
 {
     rd::NRDPlan plan(true);
@@ -718,6 +870,323 @@ TEST(NRDWorkingColor, RTXDIRelaxSceneChromaticity)
         EXPECT_NEAR(chromaticities[0][channel], chromaticities[1][channel], 0.015f)
             << "NRD changed scene chromaticity in channel " << channel;
     }
+}
+
+bool writeFloatRGBAExr(
+    const std::filesystem::path& path,
+    uint32_t width,
+    uint32_t height,
+    const std::array<float, 4>& rgba,
+    const render::color::EXRChromaticities& chroma)
+{
+    std::vector<uint8_t> out;
+    const auto appendBytes = [&](const void* ptr, size_t len) {
+        const auto* b = static_cast<const uint8_t*>(ptr);
+        out.insert(out.end(), b, b + len);
+    };
+    const auto appendI32 = [&](int32_t v) { appendBytes(&v, sizeof(v)); };
+    const auto appendU32 = [&](uint32_t v) { appendBytes(&v, sizeof(v)); };
+    const auto appendU64 = [&](uint64_t v) { appendBytes(&v, sizeof(v)); };
+    const auto appendF32 = [&](float v) { appendBytes(&v, sizeof(v)); };
+    const auto appendAttr = [&](const char* name, const char* type, const void* payload, size_t len) {
+        appendBytes(name, std::strlen(name) + 1);
+        appendBytes(type, std::strlen(type) + 1);
+        appendI32(static_cast<int32_t>(len));
+        appendBytes(payload, len);
+    };
+    const uint8_t magic[4] = {0x76u, 0x2fu, 0x31u, 0x01u};
+    appendBytes(magic, sizeof(magic));
+    appendU32(2u);
+    {
+        std::vector<uint8_t> chlist;
+        for (const char* chName : {"A", "B", "G", "R"}) {
+            chlist.push_back(static_cast<uint8_t>(chName[0]));
+            chlist.push_back(0);
+            const int32_t pixelType = 2;
+            const uint8_t pad[4] = {0, 0, 0, 0};
+            const int32_t sampling[2] = {1, 1};
+            const auto push = [&](const void* p, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(p);
+                chlist.insert(chlist.end(), b, b + n);
+            };
+            push(&pixelType, 4);
+            push(pad, 4);
+            push(sampling, 8);
+        }
+        chlist.push_back(0);
+        appendAttr("channels", "chlist", chlist.data(), chlist.size());
+    }
+    const auto chromaVals = render::color::toChromaticitiesArray(chroma);
+    appendAttr("chromaticities", "chromaticities", chromaVals.data(), sizeof(chromaVals));
+    const uint8_t zeroByte = 0u;
+    appendAttr("compression", "compression", &zeroByte, 1);
+    const int32_t box[4] = {0, 0, static_cast<int32_t>(width) - 1, static_cast<int32_t>(height) - 1};
+    appendAttr("dataWindow", "box2i", box, sizeof(box));
+    appendAttr("displayWindow", "box2i", box, sizeof(box));
+    appendAttr("lineOrder", "lineOrder", &zeroByte, 1);
+    const float one = 1.0f;
+    const float center[2] = {0.0f, 0.0f};
+    appendAttr("pixelAspectRatio", "float", &one, sizeof(one));
+    appendAttr("screenWindowCenter", "v2f", center, sizeof(center));
+    appendAttr("screenWindowWidth", "float", &one, sizeof(one));
+    out.push_back(0u);
+
+    const size_t offsetTablePos = out.size();
+    for (uint32_t y = 0; y < height; ++y) { appendU64(0u); }
+    const int32_t linePayloadBytes = static_cast<int32_t>(width * 16u);
+    const float channelOrder[4] = {rgba[3], rgba[2], rgba[1], rgba[0]}; // A, B, G, R
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint64_t chunkOffset = static_cast<uint64_t>(out.size());
+        std::memcpy(out.data() + offsetTablePos + static_cast<size_t>(y) * 8u, &chunkOffset, 8u);
+        appendI32(static_cast<int32_t>(y));
+        appendI32(linePayloadBytes);
+        for (int c = 0; c < 4; ++c) {
+            for (uint32_t x = 0; x < width; ++x) { appendF32(channelOrder[c]); }
+        }
+    }
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    return file.good();
+}
+
+TEST(NRDWorkingColor, WideGamutMaterialAndLightingNoClipping)
+{
+#if !defined(METALLIC_HAS_OPENEXR_CORE) || !METALLIC_HAS_OPENEXR_CORE
+    GTEST_SKIP() << "OpenEXRCore unavailable for wide-gamut ACEScg EXR fixture";
+#else
+    ASSERT_TRUE(SDL_Init(SDL_INIT_VIDEO)) << SDL_GetError();
+    struct VideoLifetime { ~VideoLifetime() { SDL_Quit(); } } video;
+    const auto taskInit = task::initializeTaskSystem();
+    ASSERT_TRUE(taskInit.has_value()) << taskInit.error().message;
+    TaskSystemLifetime taskScope;
+
+    const auto fixtureDir = std::filesystem::path(PROJECT_SOURCE_DIR) / ".tmp/NRDWideGamutFixture";
+    std::filesystem::create_directories(fixtureDir);
+    const auto envPath = fixtureDir / "WideGamutEnvAP1.exr";
+    const auto matPath = fixtureDir / "WideGamutMaterialAP1.exr";
+    const auto geomPath = fixtureDir / "WideGamutGeom.bin";
+    const auto scenePath = fixtureDir / "WideGamutScene.gltf";
+
+    // Out-of-Rec.709 AP1 green environment (Rec.709 ~ (-1.03, 4.55, -0.13)) and
+    // out-of-Rec.709 AP1 green baseColor texture paired with a neutral surface.
+    ASSERT_TRUE(writeFloatRGBAExr(envPath, 8, 4, {0.04f, 4.0f, 0.04f, 1.0f}, render::color::kACEScgChromaticities));
+    ASSERT_TRUE(writeFloatRGBAExr(matPath, 4, 4, {0.18f, 0.90f, 0.18f, 1.0f}, render::color::kACEScgChromaticities));
+    {
+        const float positions[] = {
+            // Left quad (neutral diffuse surface)
+            -2.0f, -2.0f, 0.0f,  0.0f, -2.0f, 0.0f,  0.0f,  2.0f, 0.0f, -2.0f,  2.0f, 0.0f,
+            // Right quad (wide-gamut AP1 EXR baseColor surface)
+             0.0f, -2.0f, 0.0f,  2.0f, -2.0f, 0.0f,  2.0f,  2.0f, 0.0f,  0.0f,  2.0f, 0.0f,
+        };
+        const float normals[] = {
+            0, 0, 1,  0, 0, 1,  0, 0, 1,  0, 0, 1,
+            0, 0, 1,  0, 0, 1,  0, 0, 1,  0, 0, 1,
+        };
+        const float texcoords[] = {
+            0, 0,  1, 0,  1, 1,  0, 1,
+            0, 0,  1, 0,  1, 1,  0, 1,
+        };
+        const uint32_t indices[] = {
+            0, 1, 2,  0, 2, 3,
+            4, 5, 6,  4, 6, 7,
+        };
+        std::ofstream geom(geomPath, std::ios::binary);
+        geom.write(reinterpret_cast<const char*>(positions), sizeof(positions));
+        geom.write(reinterpret_cast<const char*>(normals), sizeof(normals));
+        geom.write(reinterpret_cast<const char*>(texcoords), sizeof(texcoords));
+        geom.write(reinterpret_cast<const char*>(indices), sizeof(indices));
+        ASSERT_TRUE(geom.good());
+    }
+    {
+        const auto gltf = render::RenderGraphProperties::parse(R"json({
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,1]}],
+            "nodes":[{"mesh":0},{"mesh":1}],
+            "buffers":[{"uri":"WideGamutGeom.bin","byteLength":304}],
+            "bufferViews":[
+                {"buffer":0,"byteOffset":0,"byteLength":96},
+                {"buffer":0,"byteOffset":96,"byteLength":96},
+                {"buffer":0,"byteOffset":192,"byteLength":64},
+                {"buffer":0,"byteOffset":256,"byteLength":48}
+            ],
+            "accessors":[
+                {"bufferView":0,"byteOffset":0,"componentType":5126,"count":8,"type":"VEC3","min":[-2,-2,0],"max":[2,2,0]},
+                {"bufferView":1,"byteOffset":0,"componentType":5126,"count":8,"type":"VEC3"},
+                {"bufferView":2,"byteOffset":0,"componentType":5126,"count":8,"type":"VEC2"},
+                {"bufferView":3,"byteOffset":0,"componentType":5125,"count":6,"type":"SCALAR"},
+                {"bufferView":3,"byteOffset":24,"componentType":5125,"count":6,"type":"SCALAR"}
+            ],
+            "images":[{"uri":"WideGamutMaterialAP1.exr"}],
+            "textures":[{"source":0}],
+            "materials":[
+                {"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.8,0.8,0.8,1.0],"metallicFactor":0.0,"roughnessFactor":0.95}},
+                {"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"baseColorTexture":{"index":0},"metallicFactor":0.0,"roughnessFactor":0.95}}
+            ],
+            "meshes":[
+                {"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]},
+                {"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":4,"material":1}]}
+            ]
+        })json");
+        std::ofstream sceneFile(scenePath);
+        sceneFile << gltf.dump();
+        ASSERT_TRUE(sceneFile.good());
+    }
+
+    scene::SceneDocument document;
+    ASSERT_TRUE(document.load(scenePath)) << document.documentWarning() << document.lastLoadResult().error;
+
+    render::RenderSampleLoadResult sample;
+    std::string log;
+    ASSERT_TRUE(render::loadBuiltInRenderSample("rtxdi-sample", sample, log)) << log;
+    auto* rtxdiNode = sample.graph.findNode("RTXDI");
+    auto* relaxNode = sample.graph.findNode("Relax");
+    auto* compositeNode = sample.graph.findNode("Composite");
+    ASSERT_NE(rtxdiNode, nullptr);
+    ASSERT_NE(relaxNode, nullptr);
+    ASSERT_NE(compositeNode, nullptr);
+    const render::RenderGraphProperties camera{
+        {"eye", {0.0, 0.0, 2.5}},
+        {"center", {0.0, 0.0, 0.0}},
+        {"up", {0.0, 1.0, 0.0}},
+        {"fovDegrees", 50.0},
+        {"znear", 0.05},
+        {"zfar", 100.0},
+        {"projection", "perspective"},
+    };
+    rtxdiNode->properties["path"] = scenePath.generic_string();
+    rtxdiNode->properties["lightSource"] = "scene";
+    rtxdiNode->properties["environmentSamples"] = 8;
+    rtxdiNode->properties["outputLinear"] = true;
+    rtxdiNode->properties["camera"] = camera;
+    relaxNode->properties["camera"] = camera;
+    compositeNode->properties["outputLinear"] = true;
+
+    render::RenderGraphPreviewRenderer preview;
+    preview.bindRuntimeScene(&document);
+    scene::LightingSettings lighting;
+    lighting.autoExposure.enabled = false;
+    lighting.exposureEV100 = 0.0f;
+    preview.setLighting(lighting);
+    preview.setEnvironment({
+        .enabled = true,
+        .path = envPath,
+        .intensity = 1.0f,
+        .rotationDegrees = 0.0f,
+        .visible = false,
+    });
+    environment::WorldEnvironment world;
+    world.sun.enabled = false;
+    world.moon.enabled = false;
+    ASSERT_TRUE(preview.setWorldEnvironment(world));
+
+    const auto initialized = preview.initialize(true, true, false);
+    if (render::hasError(initialized, render::Error::Unsupported)) { GTEST_SKIP() << "Ray query unavailable"; }
+    ASSERT_TRUE(initialized) << preview.lastLog();
+    ASSERT_TRUE(preview.subsystemHost()->configure<render::EnvironmentLightingSubsystem>(
+        {.initialDecodeTimeoutMilliseconds = 10000}, log)) << log;
+
+    constexpr uint32_t width = 64, height = 64;
+    struct RegionMetrics {
+        render::color::RGB energy{};
+        render::color::RGB rec709{};
+        render::color::RGB chroma{};
+        float total = 0.0f;
+    };
+    auto measure = [&](const std::vector<std::byte>& bytes, uint32_t xBegin, uint32_t xEnd) {
+        RegionMetrics m;
+        const auto* values = reinterpret_cast<const float*>(bytes.data());
+        for (uint32_t y = 8; y < height - 8; ++y) {
+            for (uint32_t x = xBegin; x < xEnd; ++x) {
+                const size_t idx = (size_t(y) * width + x) * 4u;
+                for (size_t c = 0; c < 3; ++c) {
+                    EXPECT_TRUE(std::isfinite(values[idx + c]));
+                    m.energy[c] += values[idx + c];
+                }
+            }
+        }
+        m.total = m.energy[0] + m.energy[1] + m.energy[2];
+        m.rec709 = render::color::toLinearRec709(m.energy);
+        if (m.total > 0.0f) {
+            for (size_t c = 0; c < 3; ++c) { m.chroma[c] = m.energy[c] / m.total; }
+        }
+        return m;
+    };
+
+    std::array<RegionMetrics, 2> full{};
+    std::array<RegionMetrics, 2> neutralHalf{};
+    std::array<RegionMetrics, 2> wideMaterialHalf{};
+    for (size_t mode = 0; mode < 2; ++mode) {
+        const char* output = mode == 0 ? "RTXDI.color" : "Composite.color";
+        for (uint32_t frame = 0; frame < 16; ++frame) {
+            preview.setRawReadbackEnabled(frame == 15);
+            ASSERT_TRUE(preview.render(sample.graph, width, height, output, frame == 15)) << preview.lastLog();
+        }
+        ASSERT_EQ(preview.readbackFormat(), render::Format::RGBA32Sfloat);
+        ASSERT_EQ(preview.readbackBytes().size(), size_t(width) * height * 16u);
+        full[mode] = measure(preview.readbackBytes(), 4, width - 4);
+        neutralHalf[mode] = measure(preview.readbackBytes(), 4, width / 2 - 4);
+        wideMaterialHalf[mode] = measure(preview.readbackBytes(), width / 2 + 4, width - 4);
+        ASSERT_GT(full[mode].total, 1.0f);
+        ASSERT_GT(neutralHalf[mode].total, 0.5f);
+        ASSERT_GT(wideMaterialHalf[mode].total, 0.5f);
+    }
+
+    auto maxChromaDiff = [](const RegionMetrics& a, const RegionMetrics& b) {
+        float diff = 0.0f;
+        for (size_t c = 0; c < 3; ++c) { diff = std::max(diff, std::abs(a.chroma[c] - b.chroma[c])); }
+        return diff;
+    };
+    const float fullChromaDelta = maxChromaDiff(full[0], full[1]);
+    const float neutralChromaDelta = maxChromaDiff(neutralHalf[0], neutralHalf[1]);
+    const float materialChromaDelta = maxChromaDiff(wideMaterialHalf[0], wideMaterialHalf[1]);
+    const float fullEnergyRelDelta = std::abs(full[1].total - full[0].total) / full[0].total;
+    const float neutralEnergyRelDelta = std::abs(neutralHalf[1].total - neutralHalf[0].total) / neutralHalf[0].total;
+    const bool rtxdiHasNegativeRec709 = full[0].rec709[0] < -0.05f * full[0].total;
+    const bool compositeHasNegativeRec709 = full[1].rec709[0] < -0.05f * full[1].total;
+    const bool neutralCompositeClipped = neutralHalf[1].rec709[0] > -0.02f * neutralHalf[1].total;
+
+    const auto workingSpace = render::sceneWorkingColorSpace();
+    const auto nrdMode = render::nrdColorSpaceMode();
+    const char* workingName = workingSpace == render::SceneWorkingColorSpace::ACEScg ? "acescg" : "rec709";
+    const char* nrdName = nrdMode == render::NRDColorSpaceMode::WorkingSpace ? "working" : "rec709";
+    std::cout << "[NRDWorkingColor] space=" << workingName
+              << " nrdMode=" << nrdName
+              << " rtxdiRec709R/Total=" << (full[0].rec709[0] / full[0].total)
+              << " compRec709R/Total=" << (full[1].rec709[0] / full[1].total)
+              << " neutralCompRec709R/Total=" << (neutralHalf[1].rec709[0] / neutralHalf[1].total)
+              << " fullChromaDelta=" << fullChromaDelta
+              << " neutralChromaDelta=" << neutralChromaDelta
+              << " materialChromaDelta=" << materialChromaDelta
+              << " fullEnergyRelDelta=" << fullEnergyRelDelta
+              << " neutralEnergyRelDelta=" << neutralEnergyRelDelta
+              << " clipped=" << (rtxdiHasNegativeRec709 && neutralCompositeClipped ? "true" : "false")
+              << std::endl;
+
+    if (workingSpace == render::SceneWorkingColorSpace::ACEScg &&
+        nrdMode == render::NRDColorSpaceMode::WorkingSpace) {
+        EXPECT_TRUE(rtxdiHasNegativeRec709) << "Fixture did not exercise out-of-Rec.709 AP1 radiance";
+        EXPECT_TRUE(compositeHasNegativeRec709) << "NRD AP1 passthrough clipped negative Rec.709 components";
+        EXPECT_FALSE(neutralCompositeClipped) << "Neutral-surface AP1 lighting clipped in NRD";
+        EXPECT_LT(fullChromaDelta, 0.015f);
+        EXPECT_LT(neutralChromaDelta, 0.015f);
+        EXPECT_LT(materialChromaDelta, 0.015f);
+        EXPECT_LT(fullEnergyRelDelta, 0.05f);
+        EXPECT_LT(neutralEnergyRelDelta, 0.05f);
+    } else if (workingSpace == render::SceneWorkingColorSpace::ACEScg &&
+               nrdMode == render::NRDColorSpaceMode::LinearRec709Adapter) {
+        EXPECT_TRUE(rtxdiHasNegativeRec709) << "NRD-off path should retain out-of-Rec.709 AP1 radiance";
+        EXPECT_TRUE(neutralCompositeClipped) << "Rec.709 adapter unexpectedly preserved negative Rec.709 components";
+        EXPECT_GT(neutralChromaDelta, 0.05f) << "Rec.709 adapter clipping should measurably shift neutral-surface chromaticity";
+        EXPECT_GT(neutralEnergyRelDelta, 0.10f) << "Rec.709 adapter clipping should measurably distort neutral-surface energy";
+    } else {
+        // Rec.709 working-space control mode: both paths operate in linear Rec.709.
+        EXPECT_FALSE(rtxdiHasNegativeRec709);
+        EXPECT_FALSE(compositeHasNegativeRec709);
+        EXPECT_LT(fullChromaDelta, 0.015f);
+        EXPECT_LT(neutralChromaDelta, 0.015f);
+        EXPECT_LT(materialChromaDelta, 0.015f);
+        EXPECT_LT(fullEnergyRelDelta, 0.05f);
+    }
+#endif
 }
 
 std::vector<float> physicalNRDReadback(const render::RenderGraphPreviewRenderer& preview)

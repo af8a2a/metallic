@@ -253,8 +253,8 @@ void Preload( uint2 sharedPos, int2 globalPos )
 
             float3 Fenv = BRDF::EnvironmentTerm_Rtg( Rf0, NoV, roughness );
 
-            float lumSpec = Color::Luminance( Fenv );
-            float lumDiff = Color::Luminance( albedo * ( 1.0 - Fenv ) );
+            float lumSpec = _NRD_Luminance( Fenv );
+            float lumDiff = _NRD_Luminance( albedo * ( 1.0 - Fenv ) );
             float specProb = lumSpec / ( lumDiff + lumSpec + NRD_EPS );
 
             float f = Math::SmoothStep( gSpecProbabilityThresholdsForMvModification.x, gSpecProbabilityThresholdsForMvModification.y, specProb );
