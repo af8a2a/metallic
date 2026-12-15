@@ -46,6 +46,78 @@ kernel (`VSM_ONE_PASS_DIR_FILTER_MODE=-3`). Otherwise the eligible batch stays
 combined. [Unified Mark's split](../Source/Runtime/Render/Shadow/VirtualShadowMapsBatched.cpp#L597-L650)
 has its own slot and activity checks and excludes layered caches.
 
+## Sun and spot costs on OpenPBR
+
+**Investigate page marking first for spot lights.** In this [single-light comparison](https://github.com/af8a2a/metallic/issues/19)
+Mark took 38.07% of Shadows for the spot and 8.21% for the Sun. The spot's
+Projection share was smaller even though its absolute time was higher.
+These shares bound what eliminating a stage could save within Shadows if
+everything else stayed fixed. They do not estimate the gain from any one
+specialization.
+
+| GPU interval | Sun µs | Sun % of Shadows | Spot µs | Spot % of Shadows |
+| --- | ---: | ---: | ---: | ---: |
+| Shadows | 175.32 [174.82–179.15] | 100 | 479.83 [478.50–487.34] | 100 |
+| Mark | 14.42 [14.24–14.53] | 8.21 [8.02–8.26] | 183.16 [182.61–183.52] | 38.07 [37.75–38.45] |
+| Build | 13.62 [13.42–14.21] | 7.82 [7.62–7.93] | 15.11 [15.02–15.20] | 3.10 [3.08–3.15] |
+| Projection | 48.19 [48.02–48.30] | 27.47 [26.74–27.86] | 99.14 [97.79–99.38] | 20.60 [20.39–20.79] |
+
+Each cell reports the median of six process medians. Brackets give their
+minimum and maximum. Each percentage uses the stage duration divided by
+the entire Shadows span in the same frame before taking medians.
+The three stages exclude reset, allocation,
+raster, temporal filtering and other pass work, so their shares need not sum
+to 100%. Build includes propagation.
+
+### Work and decisions
+
+In separate validation runs both lights had 60,933 visible receivers per
+post-warmup frame and one admitted face. The median `markSamplePositions`
+counts were 51,762 for the Sun and 2,071,722 for the spot. The
+[directional path](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ReceiverMarking.slang#L144-L149)
+counts a footprint. The [local loop](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ReceiverMarking.slang#L566-L579)
+counts [individual positions](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/PageMarking.slang#L111-L116),
+with steps 0 through 16 for each of two rays.
+These counters describe different work. A spot Mark experiment must preserve
+the receiver's requested pages and visibility across perspective and mip boundaries.
+
+- Keep [directional origin-plus-step sampling](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowFiltering.slang#L254-L276).
+  Skip linear UVZ increments for locals. [Perspective division and point-face selection](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowFiltering.slang#L494-L501)
+  depend on the dithered sample position.
+- Keep the integer clipmap fallback in derived mode 2. A persistent `LODOffset`
+  would duplicate parent selection and need invalidation on scroll, eviction
+  and overflow recovery. This warm fixture cannot justify that extra state.
+- Mixed one-pass Projection already [selects orthographic code for celestial jobs](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowProjection.slang#L560-L610).
+  A global directional define would also affect perspective lights. Both timed
+  arms used single-face Projection. Point lights, mixed dispatches and moving
+  cameras remain unmeasured here.
+
+### Replay
+
+Run the [paired replay](../Tools/Perf/VirtualShadowMapLightCosts.py) from
+the checkout root with an existing RHI build and a new output directory.
+
+```powershell
+python -B Tools/Perf/VirtualShadowMapLightCosts.py --exe $exe --output $output
+```
+
+The measurement used `0339dd0f`, Windows x64 Debug, RTX 5070 Ti and driver
+621.01. Both arms used the OpenPBR LookDev camera at 768 × 512, fixed exposure,
+no jitter or DLSS, 2,048 physical pages and temporal SMRT with two rays and
+16 samples per ray. The spot retained the Sun's direction and color, with
+its emitter three metres from (0, 1, 0). Cone and range attenuation change
+illumination. This comparison measures workloads without assuming image equivalence.
+
+Each light had one 48-frame diagnostic process with Vulkan synchronization
+validation and work counters. Timing used three Sun–spot–spot–Sun blocks
+with detailed GPU timestamps enabled and both validation and work counters
+disabled. Each fresh timing process excluded 32 warmup frames and retained
+all 64 subsequent frames. The longest Shadows span was 4.72 ms. Disk caches
+were retained and the GPU was shared. The serialized preview measures GPU
+spans without interactive presentation.
+`LightCosts.json` contains counters, process medians and ranges. The individual
+packages retain the frame records and executable hashes.
+
 ## Archived results and outstanding evidence
 
 These are historical pass timings, not current gains or presented FPS. A new
@@ -80,13 +152,6 @@ comparison needs identified reference and production binaries, not retired keys.
   Mixed combined one-pass (`Projection +10.58% [+10.43%, +10.74%]`, `Shadows +4.08%`, `RenderGraph +3.15% [+2.62%, +3.68%]`, `Build −0.01% [−0.13%, +0.12%]`),
   and Mixed split one-pass (`Projection +42.07% [+42.03%, +42.10%]`, `Shadows +19.83%`, `RenderGraph +12.96% [+12.41%, +13.50%]`, `Build +0.01% [−0.01%, +0.04%]`).
   Directional specialization remains unconditionally active as production default across per-face, combined one-pass celestial jobs, and split one-pass.
-- [Local costs (issue 19)](https://github.com/af8a2a/metallic/issues/19): no matched Sun-to-spot substitution
-  with scene, camera and settings otherwise fixed and Mark/Build/Projection shares
-  of Shadows reported for both. Directional timings cannot bound local savings.
-  [Directional SMRT already evaluates projected origin plus step](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowFiltering.slang#L254-L276);
-  don't assume linear UVZ stepping preserves [perspective interpolation and point-face selection](../Shaders/Features/VirtualShadowMaps/VirtualShadowMaps/ShadowFiltering.slang#L494-L501).
-  Keep integer fallback in derived mode 2 rather than adding persistent `LODOffset`
-  without proving invalidation on scroll, eviction and overflow recovery.
 
 ## Rejected and retired candidates
 
