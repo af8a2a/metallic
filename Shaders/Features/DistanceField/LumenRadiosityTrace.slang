@@ -50,7 +50,7 @@ void lumenTraceRadiosityMain(uint3 thread : SV_DispatchThreadID)
             if (traceClass == kGlobalDistanceFieldHit) {
                 radiance = traceResult.radiance.xyz;
             } else {
-                radiance = sampleLumenSky(params.sky, worldRayDirection);
+                radiance = sampleLumenSky(params.sky, worldRayDirection, float(kRadiosityRayResolution));
             }
             float maxLighting = max(radiance.x, max(radiance.y, radiance.z));
             if (maxLighting > params.maxRayIntensity) {

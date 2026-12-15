@@ -860,7 +860,7 @@ CaptureMaterial captureMaterial(const scene::RenderMaterial& source)
     const auto material = resolveWorkingMaterial(source);
     CaptureMaterial params{};
     params.baseColor = {material.baseColorFactor.x, material.baseColorFactor.y, material.baseColorFactor.z, 1.0f};
-    params.emissive = pack(material.emissiveFactor);
+    params.emissive = pack(material.emissiveFactor, material.unlit ? 1.0f : 0.0f);
     params.material = {material.metallicFactor, material.specularFactor, 1.0f, material.normalTextureScale};
     const std::array textures{material.baseColorTexture, material.metallicRoughnessTexture, material.emissiveTexture,
         material.normalTexture};

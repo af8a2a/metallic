@@ -111,7 +111,7 @@ void lumenComputeProbeLightingPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_
                 camera.viewport, camera.clipOrtho, historyScreenUV)) {
             historyScreenUV -= view.jitter.zw / float2(params.viewSize);
             if (all(historyScreenUV >= 0.0f) && all(historyScreenUV <= 1.0f)) {
-                uint2 jitter = lumenUniformProbePosition(0u, uint2(kLumenProbeDownsampleFactor), params.frameIndex - 1u);
+                uint2 jitter = lumenUniformProbePosition(0u, uint2(kLumenProbeDownsampleFactor), (params.frameIndex + 7u) & 7u);
                 float2 invViewSize = 1.0f / float2(params.viewSize);
                 float2 historyProbeCoord = (historyScreenUV - (float2(jitter) + 0.5f) * invViewSize)
                     / (float(kLumenProbeDownsampleFactor) * invViewSize);
@@ -144,7 +144,7 @@ void lumenComputeProbeLightingPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_
 
     if (transparency > 0.0f) {
 #if defined(METALLIC_LUMEN_RADIANCE_CACHE)
-        uint2 screenTileCoord = lumenScreenTileCoord(probePixel, params.frameIndex);
+        uint2 screenTileCoord = lumenScreenTileCoord(probePixel, params.probeSize, params.frameIndex);
         float2 center = lumenProbeBlueNoiseVec2(resolveUniform(params.blueNoiseVec2), screenTileCoord,
             params.rayDirectionFrameIndex);
         float3 direction = lumenEquiAreaSphericalMapping((float2(lane.xy) + center) / 8.0f);

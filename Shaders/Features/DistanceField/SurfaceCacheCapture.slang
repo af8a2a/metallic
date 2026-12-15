@@ -94,6 +94,7 @@ SurfaceCacheCaptureOutputs surfaceCacheCaptureFragmentMain(SurfaceCacheCaptureIn
     float3 baseColor = params.baseColor.xyz;
     float metallic = params.material.x;
     float3 emissive = params.emissive.xyz;
+    const bool isUnlit = params.emissive.w > 0.5f;
     float3 worldNormal = input.worldNormal;
 
     if (params.textures.x != kInvalidTexture) {
@@ -121,12 +122,19 @@ SurfaceCacheCaptureOutputs surfaceCacheCaptureFragmentMain(SurfaceCacheCaptureIn
         worldNormal = tangent * tangentNormal.x + bitangent * tangentNormal.y + worldNormal * tangentNormal.z;
     }
 
-    // UE 5.7.4 LumenCardBasePass.ush, opaque non-Substrate material inputs.
-    float specular = 0.5f * params.material.y;
-    float3 diffuseColor = baseColor - baseColor * metallic;
-    float3 specularColor = lerp(0.08f * specular.xxx, baseColor, metallic.xxx);
-    // EnvBRDFApproxFullyRough in BRDF.ush.
-    diffuseColor += specularColor * 0.45f;
+    // UE 5.7.4 LumenCardBasePass.ush & UE6 LumenCardMaterial.ush:126-131.
+    // KHR_materials_unlit: base color is final emitted radiance and diffuse albedo is zero.
+    float3 diffuseColor = float3(0.0f);
+    float3 outEmissive = emissive * params.material.z;
+    if (isUnlit) {
+        outEmissive = baseColor;
+    } else {
+        float specular = 0.5f * params.material.y;
+        diffuseColor = baseColor - baseColor * metallic;
+        float3 specularColor = lerp(0.08f * specular.xxx, baseColor, metallic.xxx);
+        // EnvBRDFApproxFullyRough in BRDF.ush.
+        diffuseColor += specularColor * 0.45f;
+    }
 
     float2 cardSpaceNormalXY = float2(0.0f, 0.0f);
     if (all(isFiniteSurfaceCacheValue(worldNormal))) {
@@ -137,7 +145,7 @@ SurfaceCacheCaptureOutputs surfaceCacheCaptureFragmentMain(SurfaceCacheCaptureIn
     SurfaceCacheCaptureOutputs output;
     output.albedo = float4(sqrt(diffuseColor), 1.0f);
     output.normal = float4(cardSpaceNormalXY * 0.5f + 0.5f, 0.0f, 1.0f);
-    output.emissive = float4(emissive * params.material.z, 0.0f);
+    output.emissive = float4(outEmissive, 0.0f);
     return output;
 }
 

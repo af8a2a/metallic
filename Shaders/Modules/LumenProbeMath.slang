@@ -154,6 +154,23 @@ public float3 lumenDecodeProbeLighting(uint3 quantized, uint raysPerProbe)
     return float3(quantized) * invLightingQuantizeScale;
 }
 
+// UE6 Quantization.cpp PF_FloatR11G11B10 (2^-6, 2^-6, 2^-5).
+public static const float3 kLumenR11G11B10QuantizationError = float3(1.0f / 64.0f, 1.0f / 64.0f, 1.0f / 32.0f);
+
+// UE6 Quantization.ush QuantizeFloatColor and LumenFloatQuantization.ush QuantizeForFloatRenderTarget.
+public float3 lumenQuantizeForFloatRenderTarget(float3 color, float randomScalar, float3 quantizationError)
+{
+    float3 error = color * quantizationError;
+    error = asfloat(asuint(error) & ~0x007fffffu);
+    return color + error * randomScalar;
+}
+
+public float3 lumenQuantizeForFloatRenderTarget(float3 color, int3 coord, float3 quantizationError)
+{
+    float randomScalar = float(lumenRand3DPCG16(coord).x) * (1.0f / 65536.0f);
+    return lumenQuantizeForFloatRenderTarget(color, randomScalar, quantizationError);
+}
+
 // UE 5.7.4 OctahedralCommon.ush, OctahedralMapWrapBorder.
 public uint2 wrapOctahedralBorder(uint2 texel, uint resolution, uint border)
 {

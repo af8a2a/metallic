@@ -289,21 +289,21 @@ void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     LumenGlobalTraceRay ray = {float4(trace.worldCenter, minTraceDistance), float4(direction, params.maxTraceDistance)};
 #if defined(METALLIC_LUMEN_WRC_SPARSE_CONTINUATION)
     float4 cardWeights;
-    LumenGlobalTraceResult hit = traceLumenGlobalRayWithCardWeights(scene, ray, cardWeights);
+    LumenGlobalTraceResult hit = traceLumenRadianceCacheGlobalRayWithCardWeights(scene, ray, cardWeights);
     // Even grids center probes at integers and odd grids at half integers.
     int3 worldCell = int3(floor(trace.worldCenter / clipmap.cornerAndCellSize.w + 0.25f));
     uint3 random = lumenRand3DPCG16(worldCell * int(traceResolution) +
         int3(traceTexel, params.frameNumber * 0x9e3779b9u + trace.clipmapIndex));
     sharedContinuation[lane.y][lane.x] = traceSparseContinuation(params, scene, ray, hit, cardWeights, random);
 #else
-    LumenGlobalTraceResult hit = traceLumenGlobalRay(scene, ray);
+    LumenGlobalTraceResult hit = traceLumenRadianceCacheGlobalRay(scene, ray);
 #endif
     const bool opaqueHit = hit.state.x == kGlobalDistanceFieldHit;
     // LumenSoftwareRayTracing.ush, the cache's bZeroRadianceIfRayStartsInsideGeometry branch.
     const bool sampleHitRadiance = opaqueHit && hit.metrics.x > minTraceDistance;
     sharedTraceRadiance[lane.y][lane.x] = sampleHitRadiance
         ? hit.radiance.xyz
-        : (!opaqueHit ? sampleLumenSky(params.sky, direction) : 0.0f);
+        : (!opaqueHit ? sampleLumenSky(params.sky, direction, float(traceResolution)) : 0.0f);
     sharedTraceHitDistance[lane.y][lane.x] = opaqueHit ? hit.metrics.x : params.maxTraceDistance;
     if (progressive) {
         sharedTraceHitClass[lane.y][lane.x] = (hit.state.x << 8u) | (hit.state.w << 1u) | uint(sampleHitRadiance);

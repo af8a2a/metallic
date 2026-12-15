@@ -140,7 +140,7 @@ float screenTraceLineBoxExit(float3 rayOrigin, float3 rayEnd, float3 boxMax)
     return saturate(min(furthestPlaneIntersections.x, min(furthestPlaneIntersections.y, furthestPlaneIntersections.z)));
 }
 
-// UE 5.7.4 HZBTracing.ush TraceHZB, default hierarchical full-resolution opaque path.
+// UE6 HZBTracing.ush TraceHZB, default hierarchical full-resolution opaque path.
 bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uint2 hzbExtent,
     uint mipCount, float3 rayOrigin, float3 rayDirection, float maxTraceDistance,
     float relativeDepthThickness, out float3 hitUVz, out bool hasEndpoint,
@@ -177,41 +177,33 @@ bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uin
     const float maxIterations = 50.0f;
     float mipLevel = baseMipLevel;
     float3 rayDirectionScreenUV = rayEndScreenUV - rayStartScreenUV;
+    float3 invRayDirectionScreenUV = 1.0f / rayDirectionScreenUV;
     float currentIntersectionTime = 0.0f;
     float lastAboveSurfaceTime = 0.0f;
-    float2 floorOffset = select(rayDirectionScreenUV.xy < 0.0f, 0.0f, 1.0f);
+    float2 floorOffset = select(rayDirectionScreenUV.xy < 0.0f, -0.005f, 1.005f);
     float3 rayScreenUV = rayStartScreenUV;
 
     // Step out of the starting tile before testing depth.
     {
         float2 currentMipTexelSize = exp2(mipLevel) * hzbBaseTexelSize;
         float2 currentMipResolution = 1.0f / currentMipTexelSize;
-        float2 uvOffset = 0.005f * currentMipTexelSize;
-        uvOffset = select(rayDirectionScreenUV.xy < 0.0f, -uvOffset, uvOffset);
-        float2 xyPlane = floor(rayScreenUV.xy * currentMipResolution) + floorOffset;
-        xyPlane = xyPlane * currentMipTexelSize + uvOffset;
-        float2 planeIntersectionTimes = (xyPlane - rayStartScreenUV.xy) / rayDirectionScreenUV.xy;
+        float2 xyPlane = (floor(rayScreenUV.xy * currentMipResolution) + floorOffset) * currentMipTexelSize;
+        float2 planeIntersectionTimes = (xyPlane - rayStartScreenUV.xy) * invRayDirectionScreenUV.xy;
         currentIntersectionTime = min(planeIntersectionTimes.x, planeIntersectionTimes.y);
         rayScreenUV = rayStartScreenUV + currentIntersectionTime * rayDirectionScreenUV;
-    }
-    if (currentIntersectionTime >= 1.0f) {
-        rayScreenUV = rayStartScreenUV;
     }
 
     float numIterations = 0.0f;
     while (mipLevel >= baseMipLevel && numIterations < maxIterations && currentIntersectionTime < 1.0f) {
         float2 currentMipTexelSize = exp2(mipLevel) * hzbBaseTexelSize;
         float2 currentMipResolution = 1.0f / currentMipTexelSize;
-        float2 uvOffset = 0.005f * currentMipTexelSize;
-        uvOffset = select(rayDirectionScreenUV.xy < 0.0f, -uvOffset, uvOffset);
-        float2 xyPlane = floor(rayScreenUV.xy * currentMipResolution) + floorOffset;
-        xyPlane = xyPlane * currentMipTexelSize + uvOffset;
+        float2 xyPlane = (floor(rayScreenUV.xy * currentMipResolution) + floorOffset) * currentMipTexelSize;
 
         float tileZ = mipLevel < 0.0f
             ? sampleScreenTraceFullDepth(hzb, uint2(view.extent), rayScreenUV.xy * hzbUvInvFactor)
             : sampleClosestHZB(hzb, uint2(view.extent), hzbExtent, mipCount, rayScreenUV.xy, mipLevel);
         float3 boundaryPlanes = float3(xyPlane, tileZ);
-        float3 planeIntersectionTimes = (boundaryPlanes - rayStartScreenUV) / rayDirectionScreenUV;
+        float3 planeIntersectionTimes = (boundaryPlanes - rayStartScreenUV) * invRayDirectionScreenUV;
         planeIntersectionTimes.z = rayDirectionScreenUV.z < 0.0f ? planeIntersectionTimes.z : 1.0f;
         float intersectionTime = min(planeIntersectionTimes.x, planeIntersectionTimes.y);
         bool aboveSurface = rayScreenUV.z > tileZ;
@@ -223,10 +215,13 @@ bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uin
             lastAboveSurfaceTime = intersectionTime;
         }
         currentIntersectionTime = aboveSurface ? intersectionTime : currentIntersectionTime;
-        rayScreenUV = rayStartScreenUV + min(currentIntersectionTime, 1.0f) * rayDirectionScreenUV;
+        rayScreenUV = rayStartScreenUV + currentIntersectionTime * rayDirectionScreenUV;
         mipLevel += skippedTile ? 1.0f : -1.0f;
         ++numIterations;
     }
+
+    // When numIterations is 0, stepping out of the start tile exited the ray interval; rewind to start.
+    rayScreenUV = rayStartScreenUV + (numIterations > 0.0f ? min(currentIntersectionTime, 1.0f) : 0.0f) * rayDirectionScreenUV;
 
     bool hit = false;
     if (mipLevel < baseMipLevel && currentIntersectionTime < 1.0f) {
