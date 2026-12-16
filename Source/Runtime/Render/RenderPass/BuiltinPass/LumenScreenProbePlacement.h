@@ -25,11 +25,13 @@ struct LumenScreenProbeFilterParams {
     ShaderSampledImage blueNoiseVec2;
     ShaderBuffer outputDistance;
     ShaderStorageImage irradianceOutput, shDirectionalOutput;
-    uint32_t rayDirectionFrameIndex;
-    ShaderBuffer previousProbeExposure;
-    float probeExposureFallback;
+    uint32_t rayDirectionFrameIndex = 0;
+    ShaderBuffer previousProbeExposure{};
+    float probeExposureFallback = 1.0f;
+    float globalLightingFastUpdate = 0.0f;
 };
-static_assert(sizeof(LumenScreenProbeFilterParams) == 76 && offsetof(LumenScreenProbeFilterParams, irradianceOutput) == 56);
+static_assert(sizeof(LumenScreenProbeFilterParams) == 80 && offsetof(LumenScreenProbeFilterParams, irradianceOutput) == 56 &&
+    offsetof(LumenScreenProbeFilterParams, globalLightingFastUpdate) == 76);
 
 std::optional<double> lumenAdaptiveProbeFraction(const RenderGraphProperties& properties);
 uint32_t lumenAdaptiveProbeCapacity(const RenderGraphProperties& properties, uint32_t uniformCount);

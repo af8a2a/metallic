@@ -63,7 +63,7 @@ struct LumenTemporalGatherParams
     ResourceHandle<ScalarTexture> temporalHistoryState;
     ResourceHandle<FullPrecisionTexture> temporalHistoryGeometry;
     uint publishTemporalHistory;
-    uint temporalHistoryPadding;
+    float globalLightingFastUpdate;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> roughSpecular;
     ResourceHandle<Texture2D<float4>> previousRoughSpecular;
@@ -443,6 +443,11 @@ void accumulateLighting(LumenTemporalGatherParams params, float3 worldPosition, 
 #else
     newNumFramesAccumulated = numFramesAccumulated;
 #endif
+    if (params.globalLightingFastUpdate > 0.0f) {
+        const float targetMaxFrames = lerp(params.maxFramesAccumulated,
+            min(params.maxFramesAccumulated, 6.0f), saturate(params.globalLightingFastUpdate));
+        newNumFramesAccumulated = min(newNumFramesAccumulated, targetMaxFrames);
+    }
     float alpha = 1.0f / (1.0f + newNumFramesAccumulated);
     bool lightingIsInvalid = newDiffuseLighting.w <= 0.0f;
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)

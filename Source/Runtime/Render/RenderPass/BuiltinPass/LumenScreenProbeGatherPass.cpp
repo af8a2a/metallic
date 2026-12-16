@@ -137,7 +137,7 @@ struct LumenActiveScreenProbeParams {
     ShaderBuffer workList, workState;
 };
 static_assert(sizeof(LumenActiveScreenProbeParams<LumenScreenProbeGatherParams>) == 316);
-static_assert(sizeof(LumenActiveScreenProbeParams<LumenScreenProbeFilterParams>) == 84);
+static_assert(sizeof(LumenActiveScreenProbeParams<LumenScreenProbeFilterParams>) == 88);
 
 struct LumenScreenProbeScheduleParams {
     ShaderBuffer probePositions, workList, workState, indirectArgs;
@@ -214,8 +214,8 @@ struct ScreenProbeDisocclusionParams {
     Params base;
     ShaderBuffer probeDisocclusion;
 };
-static_assert(sizeof(ScreenProbeDisocclusionParams<LumenScreenProbeFilterParams>) == 80);
-static_assert(sizeof(ScreenProbeDisocclusionParams<CompactScreenProbeFilterParams>) == 92);
+static_assert(sizeof(ScreenProbeDisocclusionParams<LumenScreenProbeFilterParams>) == 84);
+static_assert(sizeof(ScreenProbeDisocclusionParams<CompactScreenProbeFilterParams>) == 96);
 
 template <typename Params>
 struct ScreenProbeRoughSpecularParams {
@@ -262,7 +262,7 @@ static_assert(sizeof(CompactScreenProbeScheduleParams<LumenScreenProbeSchedulePa
 static_assert(sizeof(CompactScreenProbeScheduleParams<LumenScreenProbeRayScheduleParams>) == 44);
 static_assert(sizeof(CompactScreenProbeGatherParams<ActiveGatherParams>) == 328);
 static_assert(sizeof(CompactScreenProbeGatherParams<LumenScreenProbeFallbackParams>) == 336);
-static_assert(sizeof(CompactScreenProbeFilterParams) == 88);
+static_assert(sizeof(CompactScreenProbeFilterParams) == 92);
 
 struct LumenScreenProbeClearParams {
     ShaderBuffer workList, workState, traceRadiance, traceDistance, filteredRadiance, scratch, compositedDistance;
@@ -399,6 +399,9 @@ private:
     std::array<uint64_t, 12> previousTemporalContent_{};
     uint64_t previousTemporalFrame_ = 0;
     float previousTemporalSunIrradianceMax_ = 0.0f;
+    uint64_t previousCelestialFrame_ = 0;
+    float previousCelestialSunIrradianceMax_ = 0.0f;
+    LumenCelestialFastUpdateTracker celestialMotion_;
     float fullResolutionJitterWidth_ = 0.0f;
     double compiledAdaptiveProbeAllocationFraction_ = kLumenAdaptiveProbeAllocationFraction;
     uint32_t maxRayDirections_ = 8;
@@ -711,6 +714,9 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
         return makeError(Error::InvalidArgument);
     }
     temporalHistoryProducer_.clear();
+    celestialMotion_.reset();
+    previousCelestialFrame_ = 0;
+    previousCelestialSunIrradianceMax_ = 0.0f;
     temporalHistoryNames_ = {};
     if (const auto producer = properties().find("temporalHistoryProducer"); producer != properties().end()) {
         if (!producer->is_string() || producer->get_ref<const std::string&>().empty()) {
@@ -1661,6 +1667,18 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
         filterParams.rayDirectionFrameIndex = params.rayDirectionFrameIndex;
         filterParams.previousProbeExposure = params.previousProbeExposure;
         filterParams.probeExposureFallback = params.probeExposureFallback;
+        const auto* filterView = context.viewConstants();
+        const auto* filterWorld = context.world();
+        const float filterSunIrradianceMax = filterWorld ? filterWorld->sunIrradianceMax() : 0.0f;
+        const bool celestialContinuous = previousCelestialFrame_ + 1 == context.frameIndex() &&
+            (!filterView || filterView->frame[1] != 0u) &&
+            !lumenGlobalSunLightingChanged(previousCelestialSunIrradianceMax_, filterSunIrradianceMax);
+        const LumenCelestialMotionSample celestialSample = filterWorld
+            ? sampleLumenCelestialMotion(filterWorld->environmentSnapshot(), filterSunIrradianceMax)
+            : LumenCelestialMotionSample{};
+        filterParams.globalLightingFastUpdate = celestialMotion_.update(celestialSample, celestialContinuous);
+        previousCelestialFrame_ = context.frameIndex();
+        previousCelestialSunIrradianceMax_ = filterSunIrradianceMax;
         const auto encodeFilter = [&] {
             const ShaderBuffer* disocclusionPtr = compiledDisocclusionSpatialFilter_ ? &probeDisocclusion : nullptr;
             const LumenActiveScreenProbeParams<LumenScreenProbeFilterParams> bindings{filterParams, schedule.workList, schedule.workState};

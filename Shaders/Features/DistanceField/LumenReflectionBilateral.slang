@@ -15,6 +15,8 @@ struct LumenReflectionBilateralParams
     ResourceHandle<Texture2D<float>> currentAge;
     ResourceHandle<RWTexture2D<float4>> bilateralReflections;
     uint width, height, frameIndex;
+    ResourceHandle<Texture2D<float2>> blueNoise;
+    float globalLightingFastUpdate;
 };
 
 static const uint kReflectionBilateralNumSamples = 4u;
@@ -83,12 +85,18 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID)
         float3 specularLightingSum = tonemapReflectionDisocclusion(center.rgb, disocclusionFactor);
         float specularLightingWeightSum = 1.0f;
         float kernelRadiusInPixels = kReflectionBilateralKernelRadius * saturate(roughness * 8.0f);
-        uint numSamples = uint(lerp(float(kReflectionBilateralNumSamples),
-            2.0f * float(kReflectionBilateralNumSamples), disocclusionFactor) + 0.5f);
-        bool filterSpecular = centerStdDev / max(centerLuminance, 0.1f) > 0.5f || disocclusionFactor > 0.01f;
+        float fastUpdateBoost = saturate(params.globalLightingFastUpdate);
+        float filterBoost = max(disocclusionFactor, fastUpdateBoost * 0.5f);
+        uint numSamplePairs = uint(lerp(float(kReflectionBilateralNumSamples / 2u),
+            float(kReflectionBilateralNumSamples), filterBoost) + 0.5f);
+        bool filterSpecular = centerStdDev / max(centerLuminance, 0.1f) > 0.5f ||
+            disocclusionFactor > 0.01f || fastUpdateBoost > 0.25f;
 
         if (kernelRadiusInPixels > 1.0f && filterSpecular) {
-            uint2 randomSeed = lumenRand3DPCG16(int3(pixel % 2u, params.frameIndex % 8u)).xy;
+            // Use the STBN blue-noise LUT with antithetic stratified disk pairs so low tap
+            // counts distribute residual variance into high-frequency blue noise without
+            // center self-duplication or 2x2 grid imprinting.
+            float2 blueNoise = lumenProbeBlueNoiseVec2(resolveUniform(params.blueNoise), pixel, params.frameIndex);
             let positions = resolveUniform(params.position);
             let normals = resolveUniform(params.normal);
             float4 position = positions.Load(int3(pixel, 0));
@@ -98,32 +106,38 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID)
             float lobeHalfAngle = (getReflectionLobeHalfAngle(roughness) + 0.01f) * lerp(1.0f, 4.0f, disocclusionFactor);
             lobeHalfAngle = clamp(lobeHalfAngle, 0.01f, 0.5f * kLumenProbePi);
 
-            for (uint neighborIndex = 0u; neighborIndex < numSamples; ++neighborIndex) {
-                float2 neighborOffsetInRect = lumenHammersley16(neighborIndex, numSamples, randomSeed);
-                float2 neighborOffset = uniformSampleDiskConcentric(neighborOffsetInRect) * kernelRadiusInPixels;
-                int2 neighborPixel = int2(float2(pixel) + neighborOffset + 0.5f);
-                if (all(neighborPixel >= 0) && all(neighborPixel < int2(extent))) {
-                    float3 neighborLighting = lightingAndMoment.Load(int3(neighborPixel, 0)).rgb;
-                    if (isReflectionLightingValid(neighborLighting)) {
-                        float3 neighborTranslatedWorldPosition = positions.Load(int3(neighborPixel, 0)).xyz - params.camera.eye.xyz;
-                        float planeDistance = abs(dot(float4(neighborTranslatedWorldPosition, -1.0f), scenePlane));
-                        float relativeDepthDifference = planeDistance / position.w;
-                        float depthWeight = exp2(-kReflectionBilateralDepthWeightScale *
-                            (relativeDepthDifference * relativeDepthDifference));
+            for (uint pairIndex = 0u; pairIndex < numSamplePairs; ++pairIndex) {
+                float2 xi = frac(lumenHammersley16(pairIndex, numSamplePairs, uint2(0u, 0u)) + blueNoise);
+                float angle = xi.x * kLumenProbePi;
+                float radius = lerp(1.0f, kernelRadiusInPixels, sqrt(xi.y));
+                float2 baseOffset = float2(cos(angle), sin(angle)) * radius;
 
-                        float3 neighborNormal = normalize(normals.Load(int3(neighborPixel, 0)).xyz);
-                        float angleBetweenNormals = reflectionNormalAngle(dot(scenePlane.xyz, neighborNormal));
-                        float normalWeight = 1.0f - saturate(angleBetweenNormals / lobeHalfAngle);
+                [unroll]
+                for (int sign = -1; sign <= 1; sign += 2) {
+                    int2 neighborPixel = int2(round(float2(pixel) + float(sign) * baseOffset));
+                    if (all(neighborPixel >= 0) && all(neighborPixel < int2(extent)) && any(neighborPixel != int2(pixel))) {
+                        float3 neighborLighting = lightingAndMoment.Load(int3(neighborPixel, 0)).rgb;
+                        if (isReflectionLightingValid(neighborLighting)) {
+                            float3 neighborTranslatedWorldPosition = positions.Load(int3(neighborPixel, 0)).xyz - params.camera.eye.xyz;
+                            float planeDistance = abs(dot(float4(neighborTranslatedWorldPosition, -1.0f), scenePlane));
+                            float relativeDepthDifference = planeDistance / position.w;
+                            float depthWeight = exp2(-kReflectionBilateralDepthWeightScale *
+                                (relativeDepthDifference * relativeDepthDifference));
 
-                        neighborLighting = reflectionRGBToDenoiserSpace(neighborLighting);
-                        float luminanceDelta = abs(centerLuminance - WorkingColor.luminance(neighborLighting));
-                        float luminanceWeight = exp2(-luminanceDelta / max(centerStdDev, 0.001f));
-                        luminanceWeight = lerp(luminanceWeight, 1.0f, disocclusionFactor);
+                            float3 neighborNormal = normalize(normals.Load(int3(neighborPixel, 0)).xyz);
+                            float angleBetweenNormals = reflectionNormalAngle(dot(scenePlane.xyz, neighborNormal));
+                            float normalWeight = 1.0f - saturate(angleBetweenNormals / lobeHalfAngle);
 
-                        float specularNeighborWeight = depthWeight * normalWeight * luminanceWeight;
-                        specularLightingSum += tonemapReflectionDisocclusion(neighborLighting, disocclusionFactor) *
-                            specularNeighborWeight;
-                        specularLightingWeightSum += specularNeighborWeight;
+                            neighborLighting = reflectionRGBToDenoiserSpace(neighborLighting);
+                            float luminanceDelta = abs(centerLuminance - WorkingColor.luminance(neighborLighting));
+                            float luminanceWeight = exp2(-luminanceDelta / max(centerStdDev, 0.001f));
+                            luminanceWeight = lerp(luminanceWeight, 1.0f, disocclusionFactor);
+
+                            float specularNeighborWeight = depthWeight * normalWeight * luminanceWeight;
+                            specularLightingSum += tonemapReflectionDisocclusion(neighborLighting, disocclusionFactor) *
+                                specularNeighborWeight;
+                            specularLightingWeightSum += specularNeighborWeight;
+                        }
                     }
                 }
             }

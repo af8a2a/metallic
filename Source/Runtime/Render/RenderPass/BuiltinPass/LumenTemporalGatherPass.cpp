@@ -50,7 +50,8 @@ struct LumenTemporalGatherParams {
     float currentJitter[2];
     ShaderStorageImage fastUpdateAmount;
     ShaderStorageImage temporalHistoryState, temporalHistoryGeometry;
-    uint32_t publishTemporalHistory, temporalHistoryPadding;
+    uint32_t publishTemporalHistory;
+    float globalLightingFastUpdate;
 };
 static_assert(sizeof(LumenTemporalGatherParams) == 304 &&
     offsetof(LumenTemporalGatherParams, maxFramesAccumulated) == 240 &&
@@ -59,7 +60,8 @@ static_assert(sizeof(LumenTemporalGatherParams) == 304 &&
     offsetof(LumenTemporalGatherParams, currentJitter) == 276 &&
     offsetof(LumenTemporalGatherParams, fastUpdateAmount) == 284 &&
     offsetof(LumenTemporalGatherParams, temporalHistoryState) == 288 &&
-    offsetof(LumenTemporalGatherParams, publishTemporalHistory) == 296);
+    offsetof(LumenTemporalGatherParams, publishTemporalHistory) == 296 &&
+    offsetof(LumenTemporalGatherParams, globalLightingFastUpdate) == 300);
 
 struct LumenTemporalRoughSpecularParams {
     LumenTemporalGatherParams base;
@@ -209,6 +211,7 @@ private:
     std::optional<TemporalGatherHistoryContent> lastContent_;
     uint64_t lastFrame_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
+    LumenCelestialFastUpdateTracker celestialMotion_;
 };
 
 RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileContext& context) const
@@ -394,6 +397,7 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     if (compiledRoughSpecular_) { defines[defineCount++] = {"METALLIC_LUMEN_ROUGH_SPECULAR", "1"}; }
     if (compiledHistoryFix_) { defines[defineCount++] = {"METALLIC_LUMEN_HISTORY_FIX", "1"}; }
     lastContent_.reset();
+    celestialMotion_.reset();
     if (auto result = history_.initialize(*device_); !result) { return result; }
     const uint64_t baseABI = compiledFastLightingUpdate_ ? kLumenTemporalFastUpdateABI : kLumenTemporalGatherABI;
     const auto parameters = compiledRoughSpecular_ ?
@@ -458,10 +462,15 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     const std::array formats{Format::RGBA16Sfloat, Format::RGBA32Sfloat, Format::R32Uint, Format::RGBA16Sfloat};
     const std::array enabledHistories{true, true, compiledShortRangeAO_, compiledRoughSpecular_};
     history_.beginFrame(context.frameIndex());
-    if (lastContent_ != content || lastFrame_ + 1 != context.frameIndex() || !view || view->frame[1] == 0 ||
-        lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax)) {
+    const bool historyReset = lastContent_ != content || lastFrame_ + 1 != context.frameIndex() || !view || view->frame[1] == 0 ||
+        lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax);
+    if (historyReset) {
         history_.invalidateAll();
     }
+    const LumenCelestialMotionSample celestialSample = world
+        ? sampleLumenCelestialMotion(world->environmentSnapshot(), sunIrradianceMax)
+        : LumenCelestialMotionSample{};
+    const float globalLightingFastUpdate = celestialMotion_.update(celestialSample, !historyReset);
 
     for (size_t index = 0; index < names.size(); ++index) {
         if (!enabledHistories[index]) { continue; }
@@ -512,6 +521,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         : writer.storageImageHandle(currentDiffuse.view);
     params.currentGeometry = writer.storageImageHandle(currentGeometry.view);
     params.historyValid = historyValid;
+    params.globalLightingFastUpdate = globalLightingFastUpdate;
     params.width = content.width;
     params.height = content.height;
     if (view) {

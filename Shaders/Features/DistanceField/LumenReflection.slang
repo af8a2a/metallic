@@ -623,7 +623,7 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
         }
 
         if (kernelRadiusInPixels > float(kReflectionDownsampleFactor)) {
-            uint2 randomSeed = lumenRand3DPCG16(int3(pixel, params.frameIndex % 8u)).xy;
+            float2 blueNoise = lumenProbeBlueNoiseVec2(resolveUniform(params.blueNoise), pixel, params.frameIndex);
             let position = resolveUniform(params.position);
             float3 translatedWorldPosition = position.Load(int3(pixel, 0)).xyz - params.camera.eye.xyz;
             float3 v = -normalize(translatedWorldPosition);
@@ -645,7 +645,7 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
             float3 neighborLighting = 0.0f;
             float neighborWeightSum = 0.0f;
             for (uint neighborIndex = 0u; neighborIndex < kSpatialReconstructionNumSamples; ++neighborIndex) {
-                float2 neighborOffsetInRect = lumenHammersley16(neighborIndex, kSpatialReconstructionNumSamples, randomSeed);
+                float2 neighborOffsetInRect = frac(lumenHammersley16(neighborIndex, kSpatialReconstructionNumSamples, uint2(0u, 0u)) + blueNoise);
                 float2 neighborOffset = uniformSampleDiskConcentric(neighborOffsetInRect);
                 neighborOffset = neighborOffset.x * kernelMajorAxis + neighborOffset.y * kernelMinorAxis;
                 int2 neighborPixel = int2(float2(pixel) + neighborOffset + 0.5f);

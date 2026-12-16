@@ -114,12 +114,14 @@ struct LumenReflectionTemporalParams {
     uint32_t width, height;
     ViewCameraConstants currentCamera, previousCamera;
     uint32_t historyValid, dynamicReprojection, frameIndex;
+    float globalLightingFastUpdate;
 };
 static_assert(offsetof(LumenReflectionTemporalParams, temporalReflections) == 36 &&
     offsetof(LumenReflectionTemporalParams, width) == 56 &&
     offsetof(LumenReflectionTemporalParams, currentCamera) == 64 &&
     offsetof(LumenReflectionTemporalParams, previousCamera) == 144 &&
     offsetof(LumenReflectionTemporalParams, historyValid) == 224 &&
+    offsetof(LumenReflectionTemporalParams, globalLightingFastUpdate) == 236 &&
     sizeof(LumenReflectionTemporalParams) == 240);
 
 struct LumenReflectionBilateralParams {
@@ -127,10 +129,15 @@ struct LumenReflectionBilateralParams {
     ShaderSampledImage position, normal, specular, temporalReflections, currentLighting, currentAge;
     ShaderStorageImage bilateralReflections;
     uint32_t width, height, frameIndex;
+    ShaderSampledImage blueNoise;
+    float globalLightingFastUpdate;
 };
 static_assert(offsetof(LumenReflectionBilateralParams, position) == 80 &&
     offsetof(LumenReflectionBilateralParams, bilateralReflections) == 104 &&
-    offsetof(LumenReflectionBilateralParams, frameIndex) == 116 && sizeof(LumenReflectionBilateralParams) == 128);
+    offsetof(LumenReflectionBilateralParams, frameIndex) == 116 &&
+    offsetof(LumenReflectionBilateralParams, blueNoise) == 120 &&
+    offsetof(LumenReflectionBilateralParams, globalLightingFastUpdate) == 124 &&
+    sizeof(LumenReflectionBilateralParams) == 128);
 
 struct LumenReflectionCompositeParams {
     ShaderSampledImage sceneColor, specular, bilateralReflections, position, roughSpecular;
@@ -266,7 +273,7 @@ struct LumenReflectionHistoryContent {
     uint32_t width;
     uint32_t height;
     uint32_t cameraCutSerial;
-    ShaderLumenHeightFogParams heightFog;
+    LumenHeightFogHistoryKey heightFog;
     bool operator==(const LumenReflectionHistoryContent&) const = default;
 };
 
@@ -325,6 +332,7 @@ private:
     std::optional<LumenReflectionHistoryContent> lastContent_;
     uint64_t lastFrame_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
+    LumenCelestialFastUpdateTracker celestialMotion_;
 };
 
 RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContext& context) const
@@ -531,6 +539,7 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
         traceDefines.push_back({"METALLIC_LUMEN_REFLECTION_DETAIL_TRACING", "1"});
     }
     lastContent_.reset();
+    celestialMotion_.reset();
     if (auto result = history_.initialize(*device_); !result) { return result; }
     auto blueNoise = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Vec2, log, computeConsumer);
     if (!blueNoise) { return makeError(blueNoise.error()); }
@@ -725,15 +734,18 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .width = output.width,
         .height = output.height,
         .cameraCutSerial = view->frame[3],
-        .heightFog = heightFogParams,
+        .heightFog = lumenHeightFogHistoryKey(heightFogParams),
     };
     const uint64_t frameIndex = context.frameIndex();
     const float sunIrradianceMax = world ? world->sunIrradianceMax() : 0.0f;
     history_.beginFrame(frameIndex);
-    if (lastContent_ != content || lastFrame_ + 1 != frameIndex || view->frame[1] == 0 ||
-        lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax)) {
+    const bool historyReset = lastContent_ != content || lastFrame_ + 1 != frameIndex || view->frame[1] == 0 ||
+        lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax);
+    if (historyReset) {
         history_.invalidateAll();
     }
+    const float globalLightingFastUpdate = celestialMotion_.update(
+        sampleLumenCelestialMotion(environment, sunIrradianceMax), !historyReset);
     for (size_t index = 0; index < kHistoryNames.size(); ++index) {
         const TextureDesc desc{
             .type = TextureType::Texture2D,
@@ -835,6 +847,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .historyValid = historyValid,
         .dynamicReprojection = dynamic,
         .frameIndex = parameters.frameIndex,
+        .globalLightingFastUpdate = globalLightingFastUpdate,
     };
     const auto encodedTemporal = writer.encode(temporalParams, kLumenReflectionTemporalABI);
     if (!encodedTemporal) { return makeError(encodedTemporal.error()); }
@@ -851,6 +864,8 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .width = parameters.width,
         .height = parameters.height,
         .frameIndex = parameters.frameIndex,
+        .blueNoise = parameters.blueNoise,
+        .globalLightingFastUpdate = globalLightingFastUpdate,
     };
     const auto encodedBilateral = writer.encode(bilateralParams, kLumenReflectionBilateralABI);
     if (!encodedBilateral) { return makeError(encodedBilateral.error()); }

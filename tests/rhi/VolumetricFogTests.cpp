@@ -724,10 +724,12 @@ public:
                 "ReflectionsClassified.reflections",
                 "ReflectionsClassified.dedicatedReflectionRays",
                 "ReflectionsHalfRes.dedicatedReflectionRays",
+                "ReflectionsFog.temporalState",
             };
             const std::array<uint64_t, outputs.size()> sizes{
                 rgba32Bytes, rgba16Bytes, rgba16Bytes, rgba32Bytes, rgba16Bytes,
                 rgba16Bytes, rgba8Bytes, rgba16Bytes, rgba8Bytes, rgba8Bytes,
+                rgba8Bytes,
             };
             uint64_t totalReadbackBytes = 0;
             for (size_t i = 0; i < outputs.size(); ++i) {
@@ -803,6 +805,11 @@ public:
                 std::array<uint8_t, 4> value{};
                 std::memcpy(value.data(), base + pixel * 4, 4);
                 return value;
+            };
+            const auto readH2 = [](const std::byte* base, size_t pixel) {
+                std::array<uint16_t, 2> raw{};
+                std::memcpy(raw.data(), base + pixel * 4, 4);
+                return std::array<float, 2>{decodeHalf(raw[0]), decodeHalf(raw[1])};
             };
 
             auto environment = document.worldEnvironment();
@@ -985,6 +992,80 @@ public:
                     std::to_string(hitPixelsChecked) + " farMisses=" + std::to_string(missPixelsChecked) +
                     " sunMisses=" + std::to_string(directionalMissPixels));
             }
+
+            // Regression: rotating the sun while heightFog + volumetricFog are active must preserve
+            // reflection temporal history, smoothly accelerate convergence via globalLightingFastUpdate,
+            // recover back to higher frame counts once static, and still reset when fog medium changes.
+            const auto measureGlossyTemporalFrames = [&](const std::vector<std::byte>& bytes,
+                float& avgFrames, float& maxFrames, uint32_t& glossyCount) {
+                const auto* posBytes = bytes.data() + outputOffset(0);
+                const auto* specBytes = bytes.data() + outputOffset(1);
+                const auto* stateBytes = bytes.data() + outputOffset(10);
+                double sum = 0.0;
+                maxFrames = 0.0f;
+                glossyCount = 0;
+                for (size_t pixel = 0; pixel < pixelCount; ++pixel) {
+                    const auto pos = readF4(posBytes, pixel);
+                    const auto spec = readH4(specBytes, pixel);
+                    if (pos[3] <= 0.0f) { continue; }
+                    const bool hasSpec = spec[0] > 0.0f || spec[1] > 0.0f || spec[2] > 0.0f;
+                    const float fade = std::clamp((kMaxRoughness - spec[3]) * 10.0f, 0.0f, 1.0f);
+                    if (!hasSpec || fade <= 0.1f || spec[3] < 0.05f) { continue; }
+                    const auto state = readH2(stateBytes, pixel);
+                    sum += state[0];
+                    maxFrames = std::max(maxFrames, state[0]);
+                    ++glossyCount;
+                }
+                avgFrames = glossyCount > 0 ? float(sum / double(glossyCount)) : 0.0f;
+            };
+
+            std::vector<std::byte> convergedBytes;
+            for (int i = 0; i < 10; ++i) {
+                convergedBytes = executeAndReadback();
+            }
+            float convergedAvg = 0.0f, convergedMax = 0.0f;
+            uint32_t glossyCount = 0;
+            measureGlossyTemporalFrames(convergedBytes, convergedAvg, convergedMax, glossyCount);
+            if (glossyCount < 32u || !(convergedMax >= 6.0f)) {
+                return RHITestResult::fail("ReflectionsFog failed to accumulate glossy history before sun rotation: count=" +
+                    std::to_string(glossyCount) + " maxFrames=" + std::to_string(convergedMax));
+            }
+
+            environment.sun.direction = float3(0.08f, -0.32f, -0.9440339f);
+            if (!world.setWorldEnvironment(environment)) {
+                return RHITestResult::fail("Failed to rotate sun during heightFog reflection test");
+            }
+            const auto rotatedBytes = executeAndReadback();
+            float rotatedAvg = 0.0f, rotatedMax = 0.0f;
+            measureGlossyTemporalFrames(rotatedBytes, rotatedAvg, rotatedMax, glossyCount);
+            if (!(rotatedAvg >= 1.5f) || !(rotatedMax <= 4.5f)) {
+                return RHITestResult::fail("ReflectionsFog with heightFog failed to preserve & accelerate history on sun rotation: avg=" +
+                    std::to_string(rotatedAvg) + " max=" + std::to_string(rotatedMax));
+            }
+
+            std::vector<std::byte> recoveredBytes;
+            for (int i = 0; i < 14; ++i) {
+                recoveredBytes = executeAndReadback();
+            }
+            float recoveredAvg = 0.0f, recoveredMax = 0.0f;
+            measureGlossyTemporalFrames(recoveredBytes, recoveredAvg, recoveredMax, glossyCount);
+            if (!(recoveredMax >= 6.0f)) {
+                return RHITestResult::fail("ReflectionsFog did not recover accumulation count after sun stopped rotating: max=" +
+                    std::to_string(recoveredMax));
+            }
+
+            environment.volumetricFog.density = 0.35f;
+            if (!world.setWorldEnvironment(environment)) {
+                return RHITestResult::fail("Failed to edit volumetricFog density during reflection test");
+            }
+            const auto fogMediumEditBytes = executeAndReadback();
+            float mediumEditAvg = 0.0f, mediumEditMax = 0.0f;
+            measureGlossyTemporalFrames(fogMediumEditBytes, mediumEditAvg, mediumEditMax, glossyCount);
+            if (mediumEditMax != 0.0f) {
+                return RHITestResult::fail("ReflectionsFog retained stale history after volumetricFog medium density edit: max=" +
+                    std::to_string(mediumEditMax));
+            }
+
             if (context.validationMessageCount && context.validationMessageCount->load() != errors) {
                 return RHITestResult::fail("Vulkan validation reported an error during Lumen reflection fog/diagnostic test");
             }

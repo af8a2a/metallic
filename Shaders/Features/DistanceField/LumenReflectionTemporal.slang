@@ -22,6 +22,7 @@ struct LumenReflectionTemporalParams
     uint width, height;
     ViewCameraConstants currentCamera, previousCamera;
     uint historyValid, dynamicReprojection, frameIndex;
+    float globalLightingFastUpdate;
 };
 
 static const uint kReflectionTemporalTileSize = 8u;
@@ -261,6 +262,10 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
                 surfaceHistoryScreen, false, translatedWorldPosition, normal, noise);
 
             float maxFramesAccumulated = getReflectionMaxFramesAccumulated(roughness);
+            if (params.globalLightingFastUpdate > 0.0f) {
+                float fastMaxFrames = min(maxFramesAccumulated, 4.0f);
+                maxFramesAccumulated = lerp(maxFramesAccumulated, fastMaxFrames, saturate(params.globalLightingFastUpdate));
+            }
             if (surfaceHistory.valid || hitHistory.valid) {
                 bool reconstructedSample = false;
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)

@@ -43,6 +43,7 @@ struct LumenScreenProbeFilterParams
     uint rayDirectionFrameIndex;
     ResourceHandle<StructuredBuffer<float4>> previousProbeExposure;
     float probeExposureFallback;
+    float globalLightingFastUpdate;
 #if defined(METALLIC_LUMEN_ACTIVE_PROBES)
     ResourceHandle<StructuredBuffer<uint>> probeWorkList;
     ResourceHandle<StructuredBuffer<uint>> probeWorkState;
@@ -358,8 +359,8 @@ void lumenFilterScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     LumenFilteredProbeRadiance trace = inputRadiance[address];
     float3 totalRadiance = hitDistance >= 0.0f ? unpackLumenFilteredProbeRadiance(trace) : float3(0.0f);
     float totalWeight = hitDistance >= 0.0f ? 1.0f : 0.0f;
-    bool relaxAngleWeight = false;
-    bool strongFilter = false;
+    bool relaxAngleWeight = params.globalLightingFastUpdate > 0.25f;
+    bool strongFilter = params.globalLightingFastUpdate > 0.5f;
 #if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
     if (resolveUniform(params.probeDisocclusion)[probeIndex] > 0.5f) {
         relaxAngleWeight = true;
@@ -379,7 +380,6 @@ void lumenFilterScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
             lane.xy, receiver, coneDirection, hitDistance, relaxAngleWeight, probes, position, inputRadiance, inputDistance,
             totalRadiance, totalWeight);
     }
-#if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
     if (strongFilter) {
         const int2 movingOffsets[8] = {int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
             int2(-1, 1), int2(1, 1), int2(-1, -1), int2(1, -1)};
@@ -390,7 +390,6 @@ void lumenFilterScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
                 totalRadiance, totalWeight);
         }
     }
-#endif
     if (totalWeight > 0.0f) {
         totalRadiance /= totalWeight;
     }

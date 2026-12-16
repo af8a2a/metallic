@@ -110,4 +110,27 @@ inline ShaderLumenHeightFogParams packLumenHeightFogParams(
     return params;
 }
 
+struct LumenHeightFogHistoryKey {
+    std::array<float, 4> layer0{};
+    std::array<float, 4> layer1{};
+    std::array<float, 4> albedoAndFlags{};
+    std::array<float, 4> emissive{};
+    float directionalScatteringIntensity = 0.0f;
+
+    bool operator==(const LumenHeightFogHistoryKey&) const = default;
+};
+
+// Exclude smooth sun direction/irradiance from the reflection history key so rotating
+// the sun with volumetric fog enabled does not hard-reset reflection accumulation.
+inline LumenHeightFogHistoryKey lumenHeightFogHistoryKey(const ShaderLumenHeightFogParams& params)
+{
+    return {
+        .layer0 = params.layer0,
+        .layer1 = params.layer1,
+        .albedoAndFlags = params.albedoAndFlags,
+        .emissive = params.emissive,
+        .directionalScatteringIntensity = params.lightDirection[3],
+    };
+}
+
 } // namespace metallic::render::builtin_pass
