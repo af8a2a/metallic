@@ -220,7 +220,14 @@ void lumenRadiosityIntegrateMain(uint3 thread : SV_DispatchThreadID)
 #endif
             float numFramesAccumulated = history.w;
             newNumFramesAccumulated = min(numFramesAccumulated + 1.0f, float(kRadiosityMaxFrames));
-            float alpha = 1.0f / (1.0f + numFramesAccumulated);
+            float effectiveFrames = numFramesAccumulated;
+            if (params.fastUpdateAmount > 1.0f) {
+                effectiveFrames = 0.0f;
+            } else if (params.fastUpdateAmount > 0.0f) {
+                effectiveFrames = lerp(numFramesAccumulated, min(numFramesAccumulated, 1.0f),
+                    saturate(params.fastUpdateAmount));
+            }
+            float alpha = 1.0f / (1.0f + effectiveFrames);
             texelRadiance = lerp(history.xyz, texelRadiance, alpha);
             texelRadiance = radiosityQuantizeForRenderTarget(texelRadiance, int3(atlasCoord, params.temporalIndex + 2u));
 

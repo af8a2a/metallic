@@ -12,6 +12,7 @@
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GPUSceneLightFrustum.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/MeshCards.h"
 #include "Runtime/Scene/MeshDistanceField.h"
@@ -404,6 +405,7 @@ struct PublishedSurfaceCache {
     CaptureLighting lighting;
     std::optional<uint64_t> nonSunLightingRevision;
     std::vector<uint32_t> pendingLighting;
+    std::vector<uint32_t> pendingLightingAge;
     uint32_t nextLightingSlot = 0;
     uint32_t nextStochasticSlot = 0;
 };
@@ -469,6 +471,7 @@ private:
     AtlasLayout layout_;
     uint32_t maxDirectLightingCardsPerFrame_ = 0;
     uint32_t maxStochasticDirectLightingCardsPerFrame_ = 0;
+    bool prioritizeDirectLightingByView_ = false;
     uint32_t rectLightSamples_ = kDefaultRectLightSamples;
     uint32_t lightTileCullThreshold_ = kDefaultLightTileCullThreshold;
     float hardwareSunShadowMaxDistance_ = kDefaultHardwareSunShadowMaxDistance;
@@ -761,6 +764,12 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         return makeError(Error::InvalidArgument);
     }
     maxDirectLightingCardsPerFrame_ = properties().value("maxDirectLightingCardsPerFrame", 0u);
+    const auto prioritizeByView = properties().find("prioritizeDirectLightingByView");
+    if (prioritizeByView != properties().end() && !prioritizeByView->is_boolean()) {
+        log = "Surface Cache prioritizeDirectLightingByView must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
+    prioritizeDirectLightingByView_ = properties().value("prioritizeDirectLightingByView", false);
     const auto stochasticBudget = properties().find("maxStochasticDirectLightingCardsPerFrame");
     if (stochasticBudget != properties().end() && (!stochasticBudget->is_number_integer() ||
         stochasticBudget->get<double>() < 0.0 || stochasticBudget->get<double>() > UINT32_MAX ||
@@ -1117,7 +1126,8 @@ bool sameCardMaterials(size_t slot, const PublishedSurfaceCache& previous, const
 }
 
 SurfaceCacheUpdate planSurfaceCacheUpdate(const PublishedSurfaceCache* previous, PublishedSurfaceCache& next,
-    uint32_t capacity, uint32_t maxDirectLightingCardsPerFrame, uint32_t maxStochasticCardsPerFrame)
+    uint32_t capacity, uint32_t maxDirectLightingCardsPerFrame, uint32_t maxStochasticCardsPerFrame,
+    const ViewConstants* view, bool prioritizeDirectLightingByView)
 {
     SurfaceCacheUpdate update;
     update.fullCapture = !previous || !sameCardRoster(*previous->geometry, *next.geometry);
@@ -1149,8 +1159,14 @@ SurfaceCacheUpdate planSurfaceCacheUpdate(const PublishedSurfaceCache* previous,
         next.nextLightingSlot = previous->nextLightingSlot;
         next.nextStochasticSlot = previous->nextStochasticSlot;
     }
-    if (continueLighting) { next.pendingLighting = previous->pendingLighting; }
+    if (continueLighting) {
+        next.pendingLighting = previous->pendingLighting;
+        next.pendingLightingAge = previous->pendingLightingAge;
+    }
     if (budgetLighting && allLighting && next.pendingLighting.empty()) { next.pendingLighting.resize(cardCount); }
+    if (budgetLighting && next.pendingLightingAge.size() != next.pendingLighting.size()) {
+        next.pendingLightingAge.assign(next.pendingLighting.size(), 0u);
+    }
     const uint32_t relightFlags = kLumenCardRelit | (resetIndirect ? kLumenCardResetLighting : 0u);
 
     for (uint32_t slot = 0; slot < cardCount; ++slot) {
@@ -1170,27 +1186,113 @@ SurfaceCacheUpdate planSurfaceCacheUpdate(const PublishedSurfaceCache* previous,
         if (wanted == 0) { continue; }
         if (!stochastic) { wanted &= ~kLumenCardResetStochasticLighting; }
         else if (resetStochastic || capture) { wanted |= kLumenCardResetStochasticLighting; }
-        if (budgetLighting && !capture) { next.pendingLighting[slot] = wanted; }
-        else {
+        if (budgetLighting && !capture) {
+            if (next.pendingLighting.empty()) {
+                next.pendingLighting.resize(cardCount, 0u);
+                next.pendingLightingAge.resize(cardCount, 0u);
+            }
+            next.pendingLighting[slot] = wanted;
+        } else {
             update.lightingTiles.push_back(slot);
             update.flags[slot] |= wanted;
-            if (pending != 0) { next.pendingLighting[slot] = 0; }
+            if (pending != 0) {
+                next.pendingLighting[slot] = 0;
+                if (slot < next.pendingLightingAge.size()) { next.pendingLightingAge[slot] = 0; }
+            }
         }
     }
     if (budgetLighting && !next.pendingLighting.empty()) {
         const auto first = next.nextLightingSlot;
-        // Keep the cursor across light edits so an animated light cannot starve later atlas slots.
-        for (uint32_t offset = 0; offset < cardCount && update.lightingTiles.size() < maxDirectLightingCardsPerFrame; ++offset) {
-            const auto slot = (first + offset) % cardCount;
-            const uint32_t wanted = next.pendingLighting[slot];
-            if (wanted == 0) { continue; }
-            update.lightingTiles.push_back(slot);
-            update.flags[slot] |= wanted;
-            next.pendingLighting[slot] = 0;
-            next.nextLightingSlot = (slot + 1) % cardCount;
+        if (prioritizeDirectLightingByView && view && next.geometry && next.geometry->cards.size() >= cardCount) {
+            const auto asVector = [](const float (&xyz)[4]) { return float3(xyz[0], xyz[1], xyz[2]); };
+            const auto& camera = view->current;
+            const float3 eye = asVector(camera.eye);
+            const auto rawPlanes = gpuSceneLightFrustumPlanes(eye, asVector(camera.center),
+                asVector(camera.upProjection), camera.viewport[0], camera.viewport[3],
+                camera.clipOrtho[0], camera.clipOrtho[1], camera.upProjection[3] > 0.5f ? camera.clipOrtho[2] : 0.0f);
+            std::array<std::array<float, 4>, 6> planes{};
+            for (size_t i = 0; i < rawPlanes.size(); ++i) {
+                const auto& plane = rawPlanes[i];
+                const float length = std::sqrt(plane.x * plane.x + plane.y * plane.y + plane.z * plane.z);
+                const float scale = length > 0.0f ? -1.0f / length : 0.0f;
+                planes[i] = {plane.x * scale, plane.y * scale, plane.z * scale, plane.w * scale};
+            }
+            struct Candidate {
+                uint32_t slot = 0;
+                uint32_t order = 0;
+                float priority = 0.0f;
+            };
+            std::vector<Candidate> candidates;
+            candidates.reserve(cardCount);
+            constexpr float kMaxDistanceFromFrustum = 5.0f;
+            for (uint32_t offset = 0; offset < cardCount; ++offset) {
+                const uint32_t slot = (first + offset) % cardCount;
+                if (next.pendingLighting[slot] == 0u) { continue; }
+                const SurfaceCard& card = next.geometry->cards[slot];
+                const float relX = eye.x - card.origin[0];
+                const float relY = eye.y - card.origin[1];
+                const float relZ = eye.z - card.origin[2];
+                const float localX = relX * card.axisX[0] + relY * card.axisX[1] + relZ * card.axisX[2];
+                const float localY = relX * card.axisY[0] + relY * card.axisY[1] + relZ * card.axisY[2];
+                const float localZ = relX * card.axisZ[0] + relY * card.axisZ[1] + relZ * card.axisZ[2];
+                const float dx = std::max(std::abs(localX) - card.axisX[3], 0.0f);
+                const float dy = std::max(std::abs(localY) - card.axisY[3], 0.0f);
+                const float dz = std::max(std::abs(localZ) - card.axisZ[3], 0.0f);
+                const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float worldExtentX = std::abs(card.axisX[0]) * card.axisX[3] +
+                    std::abs(card.axisY[0]) * card.axisY[3] + std::abs(card.axisZ[0]) * card.axisZ[3];
+                const float worldExtentY = std::abs(card.axisX[1]) * card.axisX[3] +
+                    std::abs(card.axisY[1]) * card.axisY[3] + std::abs(card.axisZ[1]) * card.axisZ[3];
+                const float worldExtentZ = std::abs(card.axisX[2]) * card.axisX[3] +
+                    std::abs(card.axisY[2]) * card.axisY[3] + std::abs(card.axisZ[2]) * card.axisZ[3];
+                bool nearFrustum = true;
+                for (const auto& plane : planes) {
+                    const float centerDist = plane[0] * card.origin[0] + plane[1] * card.origin[1] +
+                        plane[2] * card.origin[2] + plane[3];
+                    const float radius = worldExtentX * std::abs(plane[0]) +
+                        worldExtentY * std::abs(plane[1]) + worldExtentZ * std::abs(plane[2]);
+                    nearFrustum = nearFrustum && (centerDist <= radius + kMaxDistanceFromFrustum);
+                }
+                const uint32_t age = slot < next.pendingLightingAge.size() ? next.pendingLightingAge[slot] : 0u;
+                const float priority = (nearFrustum ? 2.0f : 1.0f) * (1.0f + 0.5f * float(age)) /
+                    (1.0f + 0.1f * distance);
+                candidates.push_back({slot, offset, priority});
+            }
+            std::ranges::stable_sort(candidates, [](const Candidate& a, const Candidate& b) {
+                if (a.priority != b.priority) { return a.priority > b.priority; }
+                return a.order < b.order;
+            });
+            for (const auto& candidate : candidates) {
+                if (update.lightingTiles.size() >= maxDirectLightingCardsPerFrame) { break; }
+                const uint32_t slot = candidate.slot;
+                const uint32_t wanted = next.pendingLighting[slot];
+                update.lightingTiles.push_back(slot);
+                update.flags[slot] |= wanted;
+                next.pendingLighting[slot] = 0;
+                if (slot < next.pendingLightingAge.size()) { next.pendingLightingAge[slot] = 0; }
+                next.nextLightingSlot = (slot + 1) % cardCount;
+            }
+            for (uint32_t slot = 0; slot < cardCount && slot < next.pendingLightingAge.size(); ++slot) {
+                if (next.pendingLighting[slot] != 0u) { ++next.pendingLightingAge[slot]; }
+            }
+        } else {
+            // Keep the cursor across light edits so an animated light cannot starve later atlas slots.
+            for (uint32_t offset = 0; offset < cardCount && update.lightingTiles.size() < maxDirectLightingCardsPerFrame; ++offset) {
+                const auto slot = (first + offset) % cardCount;
+                const uint32_t wanted = next.pendingLighting[slot];
+                if (wanted == 0) { continue; }
+                update.lightingTiles.push_back(slot);
+                update.flags[slot] |= wanted;
+                next.pendingLighting[slot] = 0;
+                if (slot < next.pendingLightingAge.size()) { next.pendingLightingAge[slot] = 0; }
+                next.nextLightingSlot = (slot + 1) % cardCount;
+            }
         }
     }
-    if (std::ranges::none_of(next.pendingLighting, [](uint32_t flags) { return flags != 0; })) { next.pendingLighting.clear(); }
+    if (std::ranges::none_of(next.pendingLighting, [](uint32_t flags) { return flags != 0; })) {
+        next.pendingLighting.clear();
+        next.pendingLightingAge.clear();
+    }
 
     if (maxStochasticCardsPerFrame == 0u) { return update; }
     update.compositionTiles = update.lightingTiles;
@@ -1464,7 +1566,7 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
                 previous->materials->revision == scene.materialRevision()
             ? previous->materials : captureMaterials(scene);
         update = planSurfaceCacheUpdate(previous, next, layout_.capacity(), maxDirectLightingCardsPerFrame_,
-            maxStochasticDirectLightingCardsPerFrame_);
+            maxStochasticDirectLightingCardsPerFrame_, context.viewConstants(), prioritizeDirectLightingByView_);
     }
 
     using Access = RenderGraphResourceAccess;

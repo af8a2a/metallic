@@ -3095,6 +3095,9 @@ public:
         if (materialStats[1] != kCardsPerBox) {
             return RHITestResult::fail("Emitter edit did not reset precisely its six Radiosity cards");
         }
+        if (!(materialStats[0] > materialStats[1])) {
+            return RHITestResult::fail("Partial Radiosity card resets starved normal Radiosity tracing");
+        }
 
         // A uniform shrink triggers the minimum card depth extent. This moves
         // new fragments farther from the reversed-Z near plane in the same tile.
@@ -3194,6 +3197,102 @@ public:
         }
         if (!runFrame("Idle after draining the direct relight budget", {0u, 0u, 0u}, remaining)) {
             return RHITestResult::fail(log);
+        }
+
+        // Verify view-prioritized budgeted Surface Cache direct lighting and Radiosity burst budget on sun rotation.
+        constexpr uint32_t kRadiosityBurstBudget = 12u;
+        const auto* prioritizedSurfaceNode = graph.findNode(kPersistentSurface);
+        auto prioritizedSurfaceProps = prioritizedSurfaceNode->properties;
+        prioritizedSurfaceProps["prioritizeDirectLightingByView"] = true;
+        const auto* persistentRadiosityNode = graph.findNode(kPersistentRadiosity);
+        auto burstRadiosityProps = persistentRadiosityNode->properties;
+        burstRadiosityProps["lightingBurstMaxCardsPerFrame"] = kRadiosityBurstBudget;
+        if (!graph.setNodeProperties(prioritizedSurfaceNode->id, std::move(prioritizedSurfaceProps)) ||
+            !graph.setNodeProperties(persistentRadiosityNode->id, std::move(burstRadiosityProps)) ||
+            !executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("Could not compile prioritized Surface Cache and burst Radiosity: " + log);
+        }
+        camera.eye = {0.18f, 1.27f, 2.2f};
+        camera.center = {0.18f, 1.27f, 1.2f};
+        if (!view.setCamera(camera)) {
+            return RHITestResult::fail("Could not aim camera at emitter for view-prioritized direct lighting test");
+        }
+        if (!runFrame("Initialize view-prioritized budgeted Surface Cache", {1u, remaining, remaining}, remaining, GDFUpdate::Full)) {
+            return RHITestResult::fail(log);
+        }
+        editedLighting = renderWorld.lighting();
+        editedLighting.lights.back().properties.intensity *= 0.5f;
+        if (!renderWorld.setLighting(std::move(editedLighting))) {
+            return RHITestResult::fail("Could not edit the point light for view-prioritized direct lighting");
+        }
+        for (uint32_t step = 0; step * directBudget < remaining; ++step) {
+            auto frame = captureFrame(inspector, executor, submission, log);
+            if (!frame) { return RHITestResult::fail(log); }
+            const auto& surface = frame->surface->artifacts;
+            const auto stats = readSurfaceValue<std::array<uint32_t, 3>>(surface[kSurfaceUpdateStats].bytes, 0);
+            const uint32_t expectedCount = std::min(directBudget, remaining - step * directBudget);
+            if (stats != std::array{0u, 0u, expectedCount}) {
+                return RHITestResult::fail("View-prioritized direct lighting did not respect its card budget");
+            }
+            if (step == 0u) {
+                uint32_t emitterRelit = 0u;
+                for (uint32_t slot = 0; slot < remaining; ++slot) {
+                    const auto flags = readSurfaceValue<uint32_t>(surface[kSurfaceUpdateFlags].bytes, slot);
+                    if ((flags & kCardRelit) == 0u) { continue; }
+                    const auto card = readSurfaceValue<CapturedCard>(surface[kCardRecords].bytes, slot);
+                    if (card.metadata[0] == uint32_t(emitter)) { ++emitterRelit; }
+                }
+                if (emitterRelit != directBudget) {
+                    return RHITestResult::fail("View-prioritized direct lighting did not prioritize closer emitter cards first");
+                }
+            }
+            if ((step + 1u) * directBudget >= remaining) {
+                if (auto message = compareSurfaceUpdate(*frame, stats, remaining); !message.empty()) {
+                    return RHITestResult::fail("View-prioritized budgeted atlas did not converge to a full update: " + message);
+                }
+            }
+        }
+        world.sun.enabled = true;
+        world.sun.illuminance = 4.0f;
+        world.sun.direction = {0.0f, -0.8f, -0.6f};
+        if (!renderWorld.setWorldEnvironment(world)) {
+            return RHITestResult::fail("Could not enable sun for Radiosity burst test");
+        }
+        executor.setDebugObserver(nullptr);
+        for (uint32_t i = 0; i < 6; ++i) {
+            if (const auto result = executor.execute(submission); !result) {
+                return RHITestResult::fail("Warmup frame for Radiosity burst failed: " + std::string(render::resultToString(result)));
+            }
+            if (!executor.waitForSubmittedWork()) { return RHITestResult::fail("Could not wait for Radiosity warmup frame"); }
+        }
+        executor.setDebugObserver(&inspector);
+        world.sun.direction = {0.4f, -0.6f, -0.6928203f};
+        if (!renderWorld.setWorldEnvironment(world)) {
+            return RHITestResult::fail("Could not rotate sun for Radiosity burst test");
+        }
+        const auto burstFrame = captureFrame(inspector, executor, submission, log);
+        if (!burstFrame) { return RHITestResult::fail(log); }
+        const auto burstStats = readSurfaceValue<std::array<uint32_t, 4>>(
+            burstFrame->radiosity->artifacts[kRadiosityUpdateStats].bytes, 0);
+        if (burstStats[0] != kRadiosityBurstBudget || burstStats[1] != 0u || burstStats[3] != kRadiosityBurstBudget) {
+            return RHITestResult::fail("Radiosity failed to burst card update budget during smooth sun rotation: " +
+                nlohmann::json(burstStats).dump());
+        }
+        executor.setDebugObserver(nullptr);
+        for (uint32_t i = 0; i < 28; ++i) {
+            if (const auto result = executor.execute(submission); !result) {
+                return RHITestResult::fail("Decay frame for Radiosity burst failed: " + std::string(render::resultToString(result)));
+            }
+            if (!executor.waitForSubmittedWork()) { return RHITestResult::fail("Could not wait for Radiosity decay frame"); }
+        }
+        executor.setDebugObserver(&inspector);
+        const auto steady = captureFrame(inspector, executor, submission, log);
+        if (!steady) { return RHITestResult::fail(log); }
+        const auto steadyStats = readSurfaceValue<std::array<uint32_t, 4>>(
+            steady->radiosity->artifacts[kRadiosityUpdateStats].bytes, 0);
+        if (steadyStats[3] != kRadiosityCardBudget) {
+            return RHITestResult::fail("Radiosity burst budget failed to decay back to base maxCardsPerFrame when sun stopped: " +
+                nlohmann::json(steadyStats).dump());
         }
         if (validation.failed()) {
             return RHITestResult::fail("Persistent card Vulkan validation: " + validation.snapshot().dump());
@@ -4375,6 +4474,90 @@ public:
                     return RHITestResult::fail(recovered ? "History did not recover after a global light change" : log);
                 }
             }
+        }
+        // PhysicalAtmosphere sun rotation preserves diffuse & screen-trace history, while dropping below the
+        // horizon triggers the sea-level >4x reset and recovers cleanly on the following frame.
+        environment.source = environment::EnvironmentSource::PhysicalAtmosphere;
+        environment.sun.enabled = true;
+        environment.sun.irradianceMode = environment::CelestialIrradianceMode::Spectral;
+        environment.sun.topOfAtmosphereIrradiance = environment::kDefaultSunTOAIrradiance;
+        environment.sun.direction = environment::celestialDirectionFromElevationAzimuth(33.0f, 285.0f);
+        if (!world.setWorldEnvironment(environment)) {
+            return RHITestResult::fail("Could not switch dynamic temporal test to PhysicalAtmosphere");
+        }
+        const auto physicalSwitch = renderFrame();
+        if (!physicalSwitch || !historyEmpty(*physicalSwitch) || !historyEmpty(*physicalSwitch, false) ||
+            screenHistoryPixels(*physicalSwitch) != 0u) {
+            return RHITestResult::fail(physicalSwitch ? "Switching to PhysicalAtmosphere retained stale HDRI history" : log);
+        }
+        const auto physicalBaseline = renderFrame();
+        if (!physicalBaseline || !hasRetainedHistory(*physicalBaseline)) {
+            return RHITestResult::fail(physicalBaseline ? "PhysicalAtmosphere history did not accumulate after source switch" : log);
+        }
+        const auto averageHistoryWeight = [](const LumenTemporalFrame& frame) {
+            double sum = 0.0;
+            size_t count = 0;
+            for (size_t pixel = 0; pixel < kAtlasPixels; ++pixel) {
+                if (frame.position(pixel)[3] > 0.0f) {
+                    sum += frame.historyWeight(pixel);
+                    ++count;
+                }
+            }
+            return count > 0 ? float(sum / double(count)) : 0.0f;
+        };
+        std::optional<LumenTemporalFrame> physicalConverged;
+        for (int i = 0; i < 14; ++i) {
+            physicalConverged = renderFrame();
+            if (!physicalConverged) { return RHITestResult::fail(log); }
+        }
+        const float convergedWeight = averageHistoryWeight(*physicalConverged);
+        if (!(convergedWeight > 0.90f)) {
+            return RHITestResult::fail("PhysicalAtmosphere temporal history did not reach high convergence before sun rotation: " +
+                std::to_string(convergedWeight));
+        }
+        environment.sun.direction = environment::celestialDirectionFromElevationAzimuth(38.0f, 290.0f);
+        if (!world.setWorldEnvironment(environment)) {
+            return RHITestResult::fail("Could not rotate PhysicalAtmosphere sun in dynamic temporal test");
+        }
+        const auto physicalRotated = renderFrame();
+        if (!physicalRotated || !hasRetainedHistory(*physicalRotated)) {
+            return RHITestResult::fail(physicalRotated ? "PhysicalAtmosphere sun rotation discarded diffuse or screen-trace history" : log);
+        }
+        const float rotatedWeight = averageHistoryWeight(*physicalRotated);
+        if (!(rotatedWeight < 0.89f && rotatedWeight > 0.70f)) {
+            return RHITestResult::fail("PhysicalAtmosphere sun rotation did not smoothly accelerate temporal gather convergence: " +
+                std::to_string(rotatedWeight));
+        }
+        std::optional<LumenTemporalFrame> physicalSettled;
+        for (int i = 0; i < 14; ++i) {
+            physicalSettled = renderFrame();
+            if (!physicalSettled) { return RHITestResult::fail(log); }
+        }
+        const float settledWeight = averageHistoryWeight(*physicalSettled);
+        if (!(settledWeight > 0.90f)) {
+            return RHITestResult::fail("PhysicalAtmosphere temporal gather did not recover full accumulation after sun stopped: " +
+                std::to_string(settledWeight));
+        }
+        environment.sun.direction = environment::celestialDirectionFromElevationAzimuth(-10.0f, 290.0f);
+        if (!world.setWorldEnvironment(environment)) {
+            return RHITestResult::fail("Could not lower PhysicalAtmosphere sun below horizon in dynamic temporal test");
+        }
+        const auto physicalNight = renderFrame();
+        if (!physicalNight || !historyEmpty(*physicalNight) || !historyEmpty(*physicalNight, false) ||
+            screenHistoryPixels(*physicalNight) != 0u) {
+            return RHITestResult::fail(physicalNight ? "PhysicalAtmosphere horizon crossing retained stale daylight history" : log);
+        }
+        const auto physicalNightRecovered = renderFrame();
+        if (!physicalNightRecovered || !hasRetainedHistory(*physicalNightRecovered)) {
+            return RHITestResult::fail(physicalNightRecovered ? "PhysicalAtmosphere night history did not recover after horizon drop" : log);
+        }
+        environment.sun.direction = environment::celestialDirectionFromElevationAzimuth(-20.0f, 295.0f);
+        if (!world.setWorldEnvironment(environment)) {
+            return RHITestResult::fail("Could not rotate PhysicalAtmosphere sun while below horizon");
+        }
+        const auto physicalNightRotated = renderFrame();
+        if (!physicalNightRotated || !hasRetainedHistory(*physicalNightRotated)) {
+            return RHITestResult::fail(physicalNightRotated ? "PhysicalAtmosphere below-horizon sun rotation discarded history" : log);
         }
         camera.eye[0] += 0.12f;
         camera.center[0] += 0.12f;

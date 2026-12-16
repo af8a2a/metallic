@@ -56,6 +56,7 @@ public struct LumenRadiosityParams
     public uint traceValid;
     public float maxRayIntensity;
     public LumenSkyParameters sky;
+    public float fastUpdateAmount;
 #ifdef METALLIC_LUMEN_PERSISTENT_CARDS
     public ResourceHandle<StructuredBuffer<uint2>> scheduledCards;
     public ResourceHandle<StructuredBuffer<uint2>> refreshCards;

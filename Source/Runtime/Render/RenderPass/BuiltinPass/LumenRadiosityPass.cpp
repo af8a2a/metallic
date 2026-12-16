@@ -3,6 +3,7 @@
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenGlobalTraceBindings.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/HistoryResources.h"
@@ -46,16 +47,17 @@ struct LumenRadiosityParams {
     uint32_t viewFrameIndex, traceValid;
     float maxRayIntensity;
     LumenSkyParameters sky;
+    float fastUpdateAmount;
 };
-static_assert(sizeof(LumenRadiosityParams) == 176 && offsetof(LumenRadiosityParams, atlasSize) == 124 &&
-    offsetof(LumenRadiosityParams, sky) == 160);
+static_assert(sizeof(LumenRadiosityParams) == 180 && offsetof(LumenRadiosityParams, atlasSize) == 124 &&
+    offsetof(LumenRadiosityParams, sky) == 160 && offsetof(LumenRadiosityParams, fastUpdateAmount) == 176);
 
 struct PersistentRadiosityParams {
     LumenRadiosityParams lighting;
     ShaderBuffer scheduledCards, refreshCards, updateState;
 };
-static_assert(sizeof(PersistentRadiosityParams) == 188 &&
-    offsetof(PersistentRadiosityParams, scheduledCards) == 176);
+static_assert(sizeof(PersistentRadiosityParams) == 192 &&
+    offsetof(PersistentRadiosityParams, scheduledCards) == 180);
 
 struct RadiosityScheduleParams {
     ShaderBuffer cards, cardScene, domains, cardUpdates;
@@ -74,6 +76,7 @@ struct RadiosityLayout {
     bool persistentCards = false;
     bool surfaceCachePreCombinedIndirect = false;
     uint32_t maxCardsPerFrame = 1;
+    uint32_t lightingBurstMaxCardsPerFrame = 0;
 
     uint32_t capacity() const
     {
@@ -109,6 +112,12 @@ std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& 
             return std::nullopt;
         }
         layout.maxCardsPerFrame = properties.value("maxCardsPerFrame", updateTiles * updateTiles);
+        const auto burstBudget = properties.find("lightingBurstMaxCardsPerFrame");
+        if (burstBudget != properties.end() && (!burstBudget->is_number_integer() ||
+            burstBudget->get<int64_t>() < 0 || burstBudget->get<uint64_t>() > layout.capacity())) {
+            return std::nullopt;
+        }
+        layout.lightingBurstMaxCardsPerFrame = properties.value("lightingBurstMaxCardsPerFrame", 0u);
         return layout;
     } catch (const RenderGraphProperties::exception&) {
         return std::nullopt;
@@ -178,6 +187,10 @@ private:
     uint64_t lastFrame_ = 0;
     uint64_t lastLightingRevision_ = 0;
     uint32_t lastTemporalIndex_ = 0;
+    uint64_t lastPersistentFrame_ = 0;
+    float previousSunIrradianceMax_ = 0.0f;
+    uint32_t sunJumpSweepRemaining_ = 0;
+    LumenCelestialFastUpdateTracker celestialMotion_;
 };
 
 RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext&) const
@@ -259,6 +272,10 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
     if (!blueNoise) { return makeError(blueNoise.error()); }
     blueNoiseVec2_ = std::move(*blueNoise);
     lastContent_.reset();
+    celestialMotion_.reset();
+    lastPersistentFrame_ = 0;
+    previousSunIrradianceMax_ = 0.0f;
+    sunJumpSweepRemaining_ = 0;
     if (layout_.persistentCards) {
         if (!initializedAtlas_) { initializedAtlas_ = std::make_shared<PersistentRadiosityAtlas>(); }
     } else {
@@ -388,6 +405,17 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
     const bool refreshLighting = historyValid && lastLightingRevision_ != lightingRevision;
     const bool runRefreshDense = refreshLighting && !preCombined;
     const uint32_t temporalIndex = historyValid ? lastTemporalIndex_ + 1u : 1u;
+    const float sunIrradianceMax = world ? world->sunIrradianceMax() : 0.0f;
+    const bool denseSunJump = historyValid && lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax);
+    const LumenCelestialMotionSample denseCelestialSample = world
+        ? sampleLumenCelestialMotion(world->environmentSnapshot(), sunIrradianceMax)
+        : LumenCelestialMotionSample{};
+    float denseFastUpdate = celestialMotion_.update(denseCelestialSample, historyValid, 0.70f);
+    if (denseSunJump) {
+        celestialMotion_.triggerBurst();
+        denseFastUpdate = 2.0f;
+    }
+    previousSunIrradianceMax_ = sunIrradianceMax;
 
     auto params = bindParams(context, writer, *clipmapCount);
     if (historyValid) {
@@ -404,6 +432,7 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
     params.historyValid = historyValid;
     params.traceValid = traceValid;
     params.temporalIndex = temporalIndex;
+    params.fastUpdateAmount = denseFastUpdate;
     const auto encoded = writer.encode(params, kRadiosityABI);
     if (!encoded) { return makeError(encoded.error()); }
 
@@ -527,6 +556,31 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
     const auto outputBuffer = [&](const char* name) { return writer.buffer(context.outputBuffer(name).buffer()); };
     const PersistentRadiosityAtlas atlas{context.outputTexture("indirectIrradiance").texture()->memoryInfo().allocationId, sky};
     const bool cacheInitialized = *initializedAtlas_ == atlas;
+    const auto* world = context.world();
+    const float sunIrradianceMax = world ? world->sunIrradianceMax() : 0.0f;
+    const bool consecutive = cacheInitialized && lastPersistentFrame_ + 1 == context.frameIndex();
+    const bool sunJump = consecutive && lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax);
+    const LumenCelestialMotionSample celestialSample = world
+        ? sampleLumenCelestialMotion(world->environmentSnapshot(), sunIrradianceMax)
+        : LumenCelestialMotionSample{};
+    float fastUpdate = celestialMotion_.update(celestialSample, consecutive, 0.85f);
+    const uint32_t burstBudget = std::max(layout_.maxCardsPerFrame, layout_.lightingBurstMaxCardsPerFrame);
+    if (sunJump) {
+        celestialMotion_.triggerBurst();
+        sunJumpSweepRemaining_ = std::min(8u, std::max(1u, (layout_.capacity() + burstBudget - 1u) / burstBudget));
+    } else if (!consecutive) {
+        sunJumpSweepRemaining_ = 0u;
+    }
+    if (sunJumpSweepRemaining_ > 0u) {
+        fastUpdate = 2.0f;
+        --sunJumpSweepRemaining_;
+    }
+    const uint32_t effectiveMaxCardsPerFrame = fastUpdate > 0.0f && layout_.lightingBurstMaxCardsPerFrame > layout_.maxCardsPerFrame
+        ? layout_.lightingBurstMaxCardsPerFrame
+        : layout_.maxCardsPerFrame;
+    lastPersistentFrame_ = context.frameIndex();
+    previousSunIrradianceMax_ = sunIrradianceMax;
+
     PersistentRadiosityParams params{
         .lighting = bindParams(context, writer, clipmapCount),
         .scheduledCards = outputBuffer("scheduledCards"),
@@ -541,6 +595,7 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
     // Fresh/reset cards use the direct-only prepass until they have a valid phase.
     params.lighting.historyValid = 1u;
     params.lighting.traceValid = 1u;
+    params.lighting.fastUpdateAmount = fastUpdate;
     RadiosityScheduleParams schedule{
         .cards = params.lighting.scene.cards,
         .cardScene = params.lighting.scene.cardScene,
@@ -553,7 +608,7 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
         .indirectArgs = outputBuffer("indirectArgs"),
         .updateStatistics = outputBuffer("updateStatistics"),
         .capacity = layout_.capacity(),
-        .maxCardsPerFrame = layout_.maxCardsPerFrame,
+        .maxCardsPerFrame = effectiveMaxCardsPerFrame,
         .tileResolution = layout_.tileResolution,
         .cacheInitialized = cacheInitialized,
         // UE reserves zero for a card that has never received lighting.

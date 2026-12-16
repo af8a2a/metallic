@@ -43,7 +43,7 @@ struct RadiosityScheduleParams
 
 // UE 5.7.4 LumenSceneLighting.usf, GetPriorityBucketIndex. Each physical
 // tile is the whole card, so the card's local box is also the page bounds.
-uint getPriorityBucketIndex(RadiosityScheduleParams params, uint cardIndex, uint lastLightingUpdate)
+uint getPriorityBucketIndex(RadiosityScheduleParams params, uint cardIndex, uint lastLightingUpdate, uint cardFlags)
 {
     uint framesSinceLastUpdated = params.frameIndex - lastLightingUpdate;
     float updateSpeed = 1.0f;
@@ -72,6 +72,9 @@ uint getPriorityBucketIndex(RadiosityScheduleParams params, uint cardIndex, uint
         if (nearFrustum) {
             updateSpeed *= 2.0f;
         }
+    }
+    if ((cardFlags & kLumenCardRelit) != 0u) {
+        updateSpeed *= 2.0f;
     }
 
     if (lastLightingUpdate == 0u) {
@@ -128,21 +131,24 @@ void lumenRadiosityBuildPriorityMain(uint3 thread : SV_DispatchThreadID)
         if (update.reset) {
             InterlockedAdd(state[kNumActiveReset], 1u);
         } else {
-            uint bucketIndex = getPriorityBucketIndex(params, thread.x, update.state.x);
+            uint bucketIndex = getPriorityBucketIndex(params, thread.x, update.state.x, update.flags);
             InterlockedAdd(state[kHistogramOffset + bucketIndex], 1u);
         }
     }
 }
 
 // UE 5.7.4 LumenSceneLighting.usf, SelectMaxUpdateBucket. One card is one
-// budget unit in Metallic. Subtract mandatory resets from the normal budget.
+// budget unit in Metallic. Subtract mandatory resets from the normal budget
+// while preserving a small floor so partial resets cannot starve normal traces.
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void lumenRadiositySelectPriorityMain()
 {
     RadiosityScheduleParams params = getParameters<RadiosityScheduleParams>();
     RWStructuredBuffer<uint> state = resolveUniform(params.updateState);
-    const uint maxCardsToUpdate = params.maxCardsPerFrame - min(params.maxCardsPerFrame, state[kNumActiveReset]);
+    const uint minNormalUpdates = params.maxCardsPerFrame >= 2u ? max(1u, params.maxCardsPerFrame / 4u) : 0u;
+    const uint maxCardsToUpdate = max(params.maxCardsPerFrame - min(params.maxCardsPerFrame, state[kNumActiveReset]),
+        minNormalUpdates);
     uint updateTileSum = 0;
     uint priorityBucketIndex = 0;
     uint priorityBucketMaxTiles = maxCardsToUpdate;
@@ -185,7 +191,7 @@ void lumenRadiosityBuildCardListsMain(uint3 thread : SV_DispatchThreadID)
     }
     if (!update.active) { return; }
 
-    const uint bucketIndex = getPriorityBucketIndex(params, slot, update.state.x);
+    const uint bucketIndex = getPriorityBucketIndex(params, slot, update.state.x, update.flags);
     const uint maxUpdateBucket = state[kMaxUpdateBucket];
     bool updateThisCard = bucketIndex <= maxUpdateBucket;
     if (updateThisCard && bucketIndex == maxUpdateBucket) {
