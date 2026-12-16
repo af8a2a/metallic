@@ -256,6 +256,13 @@ bool panCamera(
 bool keyboardMoveCamera(float rightAmount, float forwardAmount, render::RenderGraphProperties& camera);
 
 bool drawCloudControls(environment::WeatherState& weather, const environment::AtmosphereState& atmosphere);
+bool drawCelestialLightControls(
+    environment::CelestialLight& light,
+    const environment::CelestialLight& evaluatedLight,
+    const environment::AtmosphereState& atmosphere,
+    environment::EnvironmentSource source,
+    bool isMoon,
+    bool automaticCelestial);
 bool drawFogVolumeProperties(environment::LocalFogVolume& volume);
 bool drawPunctualLightProperties(scene::PunctualLight& light);
 bool drawRectLightProperties(scene::RectLight& light);

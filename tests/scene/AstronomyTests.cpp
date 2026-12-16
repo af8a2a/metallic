@@ -7,6 +7,7 @@
 #include <numbers>
 
 #include "Runtime/Environment/Astronomy.h"
+#include "Runtime/Environment/PhysicalEnvironmentPresets.h"
 #include "Runtime/Environment/Weather.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 
@@ -263,6 +264,193 @@ TEST(Astronomy, RejectsInvalidAuthorStateAndStopsAtSupportedDateBounds)
     weather.cloudTopAltitudeKm = 4.0f;
     weather.windDirection = float2(0.0f);
     EXPECT_FALSE(validWeatherState(weather));
+}
+
+TEST(CelestialPhotometry, SpectralAndPhotometricConversionsRoundTripAndStayNonNegative)
+{
+    // Default Earth solar TOA spectrum round-trips through Photometric (Lux + Color) without loss.
+    const auto solarPhotometric = celestialSpectrumToPhotometric(kDefaultSunTOAIrradiance);
+    EXPECT_NEAR(celestialSpectrumIlluminance(kDefaultSunTOAIrradiance), 130938.0f, 5.0f);
+    EXPECT_NEAR(std::max({solarPhotometric.color.x, solarPhotometric.color.y, solarPhotometric.color.z}), 1.0f, 1e-6f);
+    const float3 solarRoundTrip = celestialPhotometricToSpectrum(solarPhotometric.color, solarPhotometric.illuminance);
+    EXPECT_NEAR(solarRoundTrip.x, kDefaultSunTOAIrradiance.x, 1e-4f);
+    EXPECT_NEAR(solarRoundTrip.y, kDefaultSunTOAIrradiance.y, 1e-4f);
+    EXPECT_NEAR(solarRoundTrip.z, kDefaultSunTOAIrradiance.z, 1e-4f);
+
+    // All Planckian blackbody colors 2000K..15000K lie strictly inside the non-negative spectral cone.
+    for (const float kelvin : {2000.0f, 3500.0f, 5000.0f, 5778.0f, 6500.0f, 10000.0f, 15000.0f}) {
+        const float3 color = kelvinToLinearRec709(kelvin);
+        const float3 spectrum = celestialPhotometricToSpectrum(color, 100000.0f);
+        EXPECT_GE(spectrum.x, 0.0f);
+        EXPECT_GE(spectrum.y, 0.0f);
+        EXPECT_GE(spectrum.z, 0.0f);
+        const float3 recBack = celestialSpectrumToLinearRec709(spectrum);
+        EXPECT_NEAR(recBack.x, color.x * 100000.0f, 1.0f) << kelvin;
+        EXPECT_NEAR(recBack.y, color.y * 100000.0f, 1.0f) << kelvin;
+        EXPECT_NEAR(recBack.z, color.z * 100000.0f, 1.0f) << kelvin;
+        if (kelvin <= 10000.0f) {
+            EXPECT_NEAR(estimateCorrelatedColorTemperatureKelvin(color), kelvin, 200.0f) << kelvin;
+        }
+    }
+
+    // Saturated out-of-spectral-cone primaries still produce strictly non-negative, finite spectra.
+    for (const float3 primary : {float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1),
+             float3(1, 1, 0), float3(0, 1, 1), float3(1, 0, 1)}) {
+        const float3 spectrum = celestialPhotometricToSpectrum(primary, 50000.0f);
+        EXPECT_TRUE(std::isfinite(spectrum.x) && std::isfinite(spectrum.y) && std::isfinite(spectrum.z));
+        EXPECT_GE(spectrum.x, 0.0f);
+        EXPECT_GE(spectrum.y, 0.0f);
+        EXPECT_GE(spectrum.z, 0.0f);
+        EXPECT_GT(celestialSpectrumIlluminance(spectrum), 0.0f);
+    }
+
+    // Zero illuminance or zero color produces zero spectrum.
+    expectSpectrumEqual(celestialPhotometricToSpectrum(float3(1.0f, 0.8f, 0.6f), 0.0f), float3(0.0f));
+    expectSpectrumEqual(celestialPhotometricToSpectrum(float3(0.0f), 100000.0f), float3(0.0f));
+}
+
+TEST(CelestialPhotometry, PresetsEvaluatePhotometricPhysicalAtmosphereAndPropagateToAutomaticMoon)
+{
+    for (const auto& preset : sunLightPresets()) {
+        WorldEnvironment world;
+        world.source = EnvironmentSource::PhysicalAtmosphere;
+        world.sun.enabled = true;
+        applyCelestialLightPreset(world.sun, preset);
+        EXPECT_TRUE(validWorldEnvironment(world)) << preset.id;
+        EXPECT_EQ(findMatchingCelestialLightPreset(world.sun, sunLightPresets(), EnvironmentSource::PhysicalAtmosphere),
+            &preset) << preset.id;
+        EXPECT_EQ(findMatchingCelestialLightPreset(world.sun, sunLightPresets(), EnvironmentSource::HDRI),
+            &preset) << preset.id;
+    }
+    for (const auto& preset : moonLightPresets()) {
+        WorldEnvironment world;
+        world.source = EnvironmentSource::PhysicalAtmosphere;
+        world.moon.enabled = true;
+        applyCelestialLightPreset(world.moon, preset);
+        EXPECT_TRUE(validWorldEnvironment(world)) << preset.id;
+        EXPECT_EQ(findMatchingCelestialLightPreset(world.moon, moonLightPresets(), EnvironmentSource::PhysicalAtmosphere),
+            &preset) << preset.id;
+    }
+
+    // Photometric Sun in PhysicalAtmosphere derives TOA spectrum in the snapshot
+    // (without mutating authored state) and feeds automatic lunar reflection.
+    WorldEnvironment world;
+    world.source = EnvironmentSource::PhysicalAtmosphere;
+    world.sun.enabled = true;
+    world.moon.enabled = true;
+    world.sun.irradianceMode = CelestialIrradianceMode::Photometric;
+    world.sun.color = float3(1.0f, 1.0f, 1.0f);
+    world.sun.illuminance = 100000.0f;
+    world.sun.topOfAtmosphereIrradiance = float3(0.0f, 0.0f, 0.0f); // Distinct from derived TOA.
+    world.astronomy.mode = AstronomyMode::Astronomical;
+    world.time.julianDateUTC = dateUTC(2024, 4, 24, 0.0); // Full moon.
+    const auto snapshot = evaluateWorldEnvironment(world);
+    const float3 expectedSunTOA = celestialPhotometricToSpectrum(world.sun.color, world.sun.illuminance);
+    expectSpectrumEqual(snapshot.celestial[0].topOfAtmosphereIrradiance, expectedSunTOA);
+    expectSpectrumEqual(snapshot.authoredCelestial[0].topOfAtmosphereIrradiance, float3(0.0f));
+    EXPECT_NEAR(celestialSpectrumIlluminance(snapshot.celestial[0].topOfAtmosphereIrradiance), 100000.0f, 2.0f);
+    expectSpectrumEqual(snapshot.celestial[1].topOfAtmosphereIrradiance,
+        reflectedMoonIrradiance(expectedSunTOA, snapshot.evaluatedAstronomy, world.astronomy.moonAlbedo));
+    EXPECT_EQ(snapshot.celestial[1].irradianceMode, CelestialIrradianceMode::Spectral);
+    EXPECT_GT(snapshot.celestial[1].illuminance, 0.05f);
+}
+
+TEST(CelestialPhotometry, ElevationAzimuthRoundTripAndSeaLevelTransmittanceIsMonotonic)
+{
+    for (const auto [el, az] : {std::pair{60.0f, 45.0f}, {30.0f, 135.0f}, {15.0f, 225.0f}, {-10.0f, 315.0f}}) {
+        const float3 dir = celestialDirectionFromElevationAzimuth(el, az);
+        const auto [outEl, outAz] = celestialElevationAzimuthFromDirection(dir);
+        EXPECT_NEAR(outEl, el, 1e-4f);
+        EXPECT_NEAR(outAz, az, 1e-3f);
+    }
+
+    const AtmosphereState earth;
+    const float noonLux = estimateSeaLevelIlluminance(earth, kDefaultSunTOAIrradiance,
+        celestialDirectionFromElevationAzimuth(90.0f, 0.0f));
+    const float afternoonLux = estimateSeaLevelIlluminance(earth, kDefaultSunTOAIrradiance,
+        celestialDirectionFromElevationAzimuth(30.0f, 180.0f));
+    const float sunsetLux = estimateSeaLevelIlluminance(earth, kDefaultSunTOAIrradiance,
+        celestialDirectionFromElevationAzimuth(5.0f, 270.0f));
+    const float nightLux = estimateSeaLevelIlluminance(earth, kDefaultSunTOAIrradiance,
+        celestialDirectionFromElevationAzimuth(-5.0f, 270.0f));
+    EXPECT_GT(noonLux, 100000.0f);
+    EXPECT_LT(noonLux, celestialSpectrumIlluminance(kDefaultSunTOAIrradiance));
+    EXPECT_GT(noonLux, afternoonLux);
+    EXPECT_GT(afternoonLux, sunsetLux);
+    EXPECT_GT(sunsetLux, 10000.0f);
+    EXPECT_FLOAT_EQ(nightLux, 0.0f);
+}
+
+TEST(PhysicalEnvironmentPresets, ApplyPreservesSceneGeometryAndMatchesPhysicalOrdering)
+{
+    const auto presets = physicalEnvironmentPresets();
+    ASSERT_GE(presets.size(), 6u);
+
+    auto findById = [&](std::string_view id) -> const PhysicalEnvironmentPreset& {
+        for (const auto& preset : presets) {
+            if (preset.id == id) { return preset; }
+        }
+        ADD_FAILURE() << "Missing preset " << id;
+        return presets.front();
+    };
+
+    for (const auto& preset : presets) {
+        WorldEnvironment world;
+        world.atmosphere.planetCenter = {100.0, -6360050.0, -250.0};
+        world.atmosphere.topRadiusKm = world.atmosphere.bottomRadiusKm + 3.0f; // Thin atmosphere tests cloud clamping.
+        world.atmosphere.aerialPerspectiveStartDepthKm = 0.25f;
+        world.weather.windSpeed = 12.5f;
+        world.weather.noiseSeed = 42u;
+        world.volumetricFog.localVolumes.emplace_back();
+        world.astronomy.mode = AstronomyMode::Astronomical;
+
+        applyPhysicalEnvironmentPreset(world, preset);
+        EXPECT_TRUE(validWorldEnvironment(world)) << preset.id;
+        EXPECT_EQ(world.source, EnvironmentSource::PhysicalAtmosphere) << preset.id;
+        EXPECT_EQ(world.astronomy.mode, AstronomyMode::Manual) << preset.id;
+        EXPECT_EQ(world.atmosphere.planetCenter, (std::array<double, 3>{100.0, -6360050.0, -250.0})) << preset.id;
+        EXPECT_FLOAT_EQ(world.atmosphere.aerialPerspectiveStartDepthKm, 0.25f) << preset.id;
+        EXPECT_FLOAT_EQ(world.weather.windSpeed, 12.5f) << preset.id;
+        EXPECT_EQ(world.weather.noiseSeed, 42u) << preset.id;
+        EXPECT_EQ(world.volumetricFog.localVolumes.size(), 1u) << preset.id;
+
+        EXPECT_EQ(findMatchingPhysicalEnvironmentPreset(world, preset.exposureEV100, true), &preset) << preset.id;
+        EXPECT_EQ(findMatchingPhysicalEnvironmentPreset(world, preset.exposureEV100 + 2.0f, true), nullptr) << preset.id;
+        EXPECT_EQ(findMatchingPhysicalEnvironmentPreset(world, preset.exposureEV100 + 2.0f, false), &preset) << preset.id;
+
+        auto modified = world;
+        modified.weather.aerosolDensity += 0.5f;
+        EXPECT_EQ(findMatchingPhysicalEnvironmentPreset(modified, preset.exposureEV100, true), nullptr) << preset.id;
+    }
+
+    WorldEnvironment noon, golden, overcast, twilight, night;
+    applyPhysicalEnvironmentPreset(noon, findById("clear-noon"));
+    applyPhysicalEnvironmentPreset(golden, findById("golden-hour"));
+    applyPhysicalEnvironmentPreset(overcast, findById("overcast-haze"));
+    applyPhysicalEnvironmentPreset(twilight, findById("blue-hour-twilight"));
+    applyPhysicalEnvironmentPreset(night, findById("clear-moonlit-night"));
+
+    const auto noonSnap = evaluateWorldEnvironment(noon);
+    const auto goldenSnap = evaluateWorldEnvironment(golden);
+    const auto overcastSnap = evaluateWorldEnvironment(overcast);
+    const auto nightSnap = evaluateWorldEnvironment(night);
+
+    const float noonGroundLux = estimateSeaLevelIlluminance(
+        noonSnap.atmosphere, noonSnap.celestial[0].topOfAtmosphereIrradiance, noonSnap.celestial[0].direction);
+    const float goldenGroundLux = estimateSeaLevelIlluminance(
+        goldenSnap.atmosphere, goldenSnap.celestial[0].topOfAtmosphereIrradiance, goldenSnap.celestial[0].direction);
+    const float nightMoonGroundLux = estimateSeaLevelIlluminance(
+        nightSnap.atmosphere, nightSnap.celestial[1].topOfAtmosphereIrradiance, nightSnap.celestial[1].direction);
+
+    EXPECT_GT(noonGroundLux, goldenGroundLux);
+    EXPECT_GT(goldenGroundLux, nightMoonGroundLux);
+    EXPECT_GT(nightMoonGroundLux, 0.1f);
+    EXPECT_FALSE(night.sun.enabled);
+    EXPECT_TRUE(night.moon.enabled);
+    EXPECT_GT(overcastSnap.atmosphere.mieExtinction.y, noonSnap.atmosphere.mieExtinction.y * 4.0f);
+    EXPECT_GT(findById("clear-noon").exposureEV100, findById("golden-hour").exposureEV100);
+    EXPECT_GT(findById("golden-hour").exposureEV100, findById("blue-hour-twilight").exposureEV100);
+    EXPECT_GT(findById("blue-hour-twilight").exposureEV100, findById("clear-moonlit-night").exposureEV100);
 }
 
 } // namespace

@@ -1,4 +1,5 @@
 #include "Editor/EditorApplicationInternal.h"
+#include "Runtime/Environment/PhysicalEnvironmentPresets.h"
 #include "Runtime/Render/Core/ShaderWarmup.h"
 #include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
 #include "Runtime/Render/ScreenSpaceShadows.h"
@@ -8,6 +9,7 @@
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Scene/IESProfile.h"
+#include "Runtime/Scene/PhysicalLightPresets.h"
 #include "imgui_internal.h"
 #include "ImGuizmo.h"
 #include <algorithm>
@@ -90,6 +92,182 @@ bool drawCloudControls(environment::WeatherState& weather, const environment::At
     return changed;
 }
 
+bool drawCelestialLightControls(
+    environment::CelestialLight& light,
+    const environment::CelestialLight& evaluatedLight,
+    const environment::AtmosphereState& atmosphere,
+    environment::EnvironmentSource source,
+    bool isMoon,
+    bool automaticCelestial)
+{
+    bool changed = false;
+    const bool physicalAtmosphere = source == environment::EnvironmentSource::PhysicalAtmosphere;
+    changed |= ImGui::Checkbox("Enabled", &light.enabled);
+    if (physicalAtmosphere) {
+        changed |= ImGui::Checkbox("Cast shadows on atmosphere", &light.castShadowsOnAtmosphere);
+    }
+
+    const bool automaticMoon = automaticCelestial && isMoon;
+    if (automaticMoon) {
+        ImGui::TextUnformatted("Moon spectrum and flux follow solar irradiance, lunar albedo and phase.");
+    } else {
+        const auto presets = isMoon ? environment::moonLightPresets() : environment::sunLightPresets();
+        const auto* matchedPreset = environment::findMatchingCelestialLightPreset(
+            light, presets, source, !automaticCelestial);
+        if (ImGui::BeginCombo("Preset", matchedPreset ? matchedPreset->label : "Custom")) {
+            for (const auto& preset : presets) {
+                const bool selected = matchedPreset == &preset;
+                if (ImGui::Selectable(preset.label, selected)) {
+                    const float savedAngularRadius = light.angularRadius;
+                    environment::applyCelestialLightPreset(light, preset);
+                    if (automaticCelestial) {
+                        light.angularRadius = savedAngularRadius;
+                    }
+                    changed = true;
+                }
+                if (preset.description && preset.description[0] != '\0') {
+                    ImGui::SetItemTooltip("%s", preset.description);
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        const auto photometric = environment::effectiveCelestialPhotometricValues(light, source);
+        auto commitPhotometric = [&](float3 nextColor, float nextLux) {
+            nextColor = float3(
+                std::max(nextColor.x, 0.0f),
+                std::max(nextColor.y, 0.0f),
+                std::max(nextColor.z, 0.0f));
+            const float maxLux = physicalAtmosphere
+                ? environment::maxPhysicalIlluminanceForColor(nextColor)
+                : 1e12f;
+            nextLux = std::clamp(nextLux, 0.0f, maxLux);
+            light.color = nextColor;
+            light.illuminance = nextLux;
+            if (physicalAtmosphere) {
+                light.irradianceMode = environment::CelestialIrradianceMode::Photometric;
+                light.topOfAtmosphereIrradiance = environment::celestialPhotometricToSpectrum(nextColor, nextLux);
+            }
+            changed = true;
+        };
+
+        float color[] = {photometric.color.x, photometric.color.y, photometric.color.z};
+        if (ImGui::ColorEdit3("Linear Rec.709 color", color, ImGuiColorEditFlags_Float)) {
+            commitPhotometric(float3(color[0], color[1], color[2]), photometric.illuminance);
+        }
+
+        float kelvin = environment::estimateCorrelatedColorTemperatureKelvin(photometric.color);
+        if (ImGui::DragFloat("Color temperature (K)", &kelvin, 25.0f, 1800.0f, 20000.0f,
+                "%.0f K", ImGuiSliderFlags_AlwaysClamp)) {
+            commitPhotometric(environment::kelvinToLinearRec709(kelvin), photometric.illuminance);
+        }
+        ImGui::SetItemTooltip("Sets Linear Rec.709 color from a Planckian blackbody temperature (1800K - 20000K).");
+
+        float illuminance = photometric.illuminance;
+        const float maxLux = physicalAtmosphere
+            ? environment::maxPhysicalIlluminanceForColor(photometric.color)
+            : 1e12f;
+        const float luxSpeed = illuminance < 10.0f
+            ? std::max(illuminance * 0.01f, 0.001f)
+            : std::max(illuminance * 0.01f, 0.1f);
+        const char* luxFormat = illuminance < 100.0f ? "%.3f" : "%.1f";
+        if (ImGui::DragFloat("Illuminance (lux)", &illuminance, luxSpeed, 0.0f, maxLux,
+                luxFormat, ImGuiSliderFlags_AlwaysClamp)) {
+            commitPhotometric(photometric.color, illuminance);
+        }
+        ImGui::SetItemTooltip(physicalAtmosphere
+            ? "Top-of-atmosphere incident illuminance perpendicular to emission direction "
+              "(matches Unreal / Unity HDRP physical directional lights). Atmospheric transmittance attenuates by elevation."
+            : "Incident illuminance (lux) perpendicular to emission direction.");
+
+        if (physicalAtmosphere) {
+            const float3 effectiveTOA = environment::effectiveCelestialTopOfAtmosphereIrradiance(light);
+            const float toaLux = environment::celestialSpectrumIlluminance(effectiveTOA);
+            const float3 activeDirection = automaticCelestial ? evaluatedLight.direction : light.direction;
+            const float seaLevelLux = environment::estimateSeaLevelIlluminance(atmosphere, effectiveTOA, activeDirection);
+            if (toaLux < 10.0f) {
+                ImGui::TextDisabled("Effective TOA: %.3f lux | Est. sea-level: %.3f lux", toaLux, seaLevelLux);
+            } else {
+                ImGui::TextDisabled("Effective TOA: %.1f lux | Est. sea-level: %.1f lux", toaLux, seaLevelLux);
+            }
+            if (light.irradianceMode == environment::CelestialIrradianceMode::Spectral) {
+                ImGui::TextDisabled("Mode: Spectral TOA (editing Color/Lux switches to Photometric)");
+            }
+        }
+    }
+
+    ImGui::BeginDisabled(automaticCelestial);
+    auto [elevationDeg, azimuthDeg] = environment::celestialElevationAzimuthFromDirection(light.direction);
+    bool angleChanged = false;
+    angleChanged |= ImGui::SliderFloat("Elevation (deg)", &elevationDeg, -90.0f, 90.0f, "%.2f deg");
+    angleChanged |= ImGui::SliderFloat("Azimuth (deg)", &azimuthDeg, 0.0f, 360.0f, "%.2f deg");
+    if (angleChanged) {
+        light.direction = environment::celestialDirectionFromElevationAzimuth(elevationDeg, azimuthDeg);
+        changed = true;
+    }
+    float radiusDegrees = light.angularRadius * 57.295779513f;
+    if (ImGui::SliderFloat("Angular radius (deg)", &radiusDegrees, 0.0f, 10.0f, "%.3f deg")) {
+        light.angularRadius = radiusDegrees / 57.295779513f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    if (automaticCelestial) {
+        ImGui::Text("Evaluated direction: %.4f, %.4f, %.4f", evaluatedLight.direction.x,
+            evaluatedLight.direction.y, evaluatedLight.direction.z);
+        ImGui::Text("Evaluated radius: %.4f deg", evaluatedLight.angularRadius * 57.295779513f);
+    }
+
+    const char* advancedLabel = physicalAtmosphere ? "Advanced (Spectral TOA)" : "Advanced";
+    if (ImGui::TreeNode(advancedLabel)) {
+        if (physicalAtmosphere && !automaticMoon) {
+            int modeIndex = light.irradianceMode == environment::CelestialIrradianceMode::Spectral ? 1 : 0;
+            if (ImGui::Combo("Irradiance mode", &modeIndex,
+                    "Photometric (Lux + Color)\0Spectral TOA (680/550/440 nm)\0")) {
+                const auto nextMode = modeIndex == 1
+                    ? environment::CelestialIrradianceMode::Spectral
+                    : environment::CelestialIrradianceMode::Photometric;
+                if (nextMode != light.irradianceMode) {
+                    if (nextMode == environment::CelestialIrradianceMode::Photometric) {
+                        const auto derived = environment::celestialSpectrumToPhotometric(light.topOfAtmosphereIrradiance);
+                        light.color = derived.color;
+                        light.illuminance = derived.illuminance;
+                    } else {
+                        light.topOfAtmosphereIrradiance = environment::celestialPhotometricToSpectrum(
+                            light.color, light.illuminance);
+                    }
+                    light.irradianceMode = nextMode;
+                    changed = true;
+                }
+            }
+
+            const float3 currentTOA = environment::effectiveCelestialTopOfAtmosphereIrradiance(light);
+            float irradiance[] = {currentTOA.x, currentTOA.y, currentTOA.z};
+            const float maxTOAComp = std::max({currentTOA.x, currentTOA.y, currentTOA.z});
+            const float toaSpeed = std::max(maxTOAComp * 0.01f, 1e-6f);
+            if (ImGui::DragFloat3("TOA irradiance (W/m2/nm)", irradiance, toaSpeed,
+                    0.0f, environment::kMaxCelestialTOAIrradiance, "%.6g", ImGuiSliderFlags_AlwaysClamp)) {
+                light.topOfAtmosphereIrradiance = float3(irradiance[0], irradiance[1], irradiance[2]);
+                light.irradianceMode = environment::CelestialIrradianceMode::Spectral;
+                const auto synced = environment::celestialSpectrumToPhotometric(light.topOfAtmosphereIrradiance);
+                light.color = synced.color;
+                light.illuminance = synced.illuminance;
+                changed = true;
+            }
+            ImGui::TextDisabled("Spectral samples: 680, 550, 440 nm (W/m^2/nm)");
+        }
+        ImGui::BeginDisabled(automaticCelestial);
+        float direction[] = {light.direction.x, light.direction.y, light.direction.z};
+        if (ImGui::DragFloat3("Emission direction", direction, 0.01f)) {
+            light.direction = float3(direction[0], direction[1], direction[2]);
+            changed = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
+    return changed;
+}
+
 bool drawFogVolumeProperties(environment::LocalFogVolume& volume)
 {
     bool changed = false;
@@ -118,12 +296,36 @@ bool drawPunctualLightProperties(scene::PunctualLight& light)
         ImGui::TextWrapped("Pose follows the source hierarchy. World-space edits are stored as local offsets.");
     }
     changed |= ImGui::Checkbox("Enabled", &light.enabled);
+    const bool spot = p.type == "spot";
+    {
+        const auto presets = spot ? scene::spotLightPresets() : scene::pointLightPresets();
+        const auto* matchedPreset = scene::findMatchingPunctualLightPreset(light, presets);
+        if (ImGui::BeginCombo("Preset", matchedPreset ? matchedPreset->label : "Custom")) {
+            for (const auto& preset : presets) {
+                const bool selected = matchedPreset == &preset;
+                if (ImGui::Selectable(preset.label, selected)) {
+                    scene::applyPunctualLightPreset(light, preset);
+                    changed = true;
+                }
+                if (preset.description && preset.description[0] != '\0') {
+                    ImGui::SetItemTooltip("%s", preset.description);
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
     float color[] = {p.color.x, p.color.y, p.color.z};
     if (ImGui::ColorEdit3("Linear Rec.709 color", color, ImGuiColorEditFlags_Float)) {
-        p.color = float3(color[0], color[1], color[2]);
+        p.color = float3(std::max(color[0], 0.0f), std::max(color[1], 0.0f), std::max(color[2], 0.0f));
         changed = true;
     }
-    const bool spot = p.type == "spot";
+    float kelvin = environment::estimateCorrelatedColorTemperatureKelvin(p.color);
+    if (ImGui::DragFloat("Color temperature (K)", &kelvin, 25.0f, 1800.0f, 20000.0f,
+            "%.0f K", ImGuiSliderFlags_AlwaysClamp)) {
+        p.color = environment::kelvinToLinearRec709(kelvin);
+        changed = true;
+    }
+    ImGui::SetItemTooltip("Sets Linear Rec.709 color from a Planckian blackbody temperature (1800K - 20000K).");
     ImGui::BeginDisabled(light.iesProfile && light.useIESIntensity);
     scene::LightUnit unit = p.intensityUnit;
     if (ImGui::BeginCombo("Unit", scene::lightUnitName(unit))) {
@@ -144,9 +346,22 @@ bool drawPunctualLightProperties(scene::PunctualLight& light)
     }
     const double minIntensity = p.intensityUnit == scene::LightUnit::EV100 ? -32.0 : 0.0;
     const double maxIntensity = p.intensityUnit == scene::LightUnit::EV100 ? 38.0 : 1e12;
+    const float intensitySpeed = p.intensityUnit == scene::LightUnit::EV100
+        ? 0.1f
+        : std::max(static_cast<float>(std::abs(p.intensity) * 0.01), 0.1f);
     changed |= ImGui::DragScalar("Intensity", ImGuiDataType_Double, &p.intensity,
-        0.1f, &minIntensity, &maxIntensity, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        intensitySpeed, &minIntensity, &maxIntensity, "%.3f", ImGuiSliderFlags_AlwaysClamp);
     ImGui::EndDisabled();
+    {
+        const double peakCandela = (light.iesProfile && light.useIESIntensity)
+            ? double(light.iesProfile->peakCandela)
+            : scene::lightIntensitySI(p.type, p.intensityUnit, p.intensity, p.innerConeAngle, p.outerConeAngle);
+        if (std::isfinite(peakCandela)) {
+            const double fluxLumens = scene::lightIntensityFromSI(
+                p.type, scene::LightUnit::Lumens, peakCandela, p.innerConeAngle, p.outerConeAngle);
+            ImGui::TextDisabled("Effective: %.1f cd | %.1f lm", peakCandela, fluxLumens);
+        }
+    }
     {
         float position[] = {light.position.x, light.position.y, light.position.z};
         if (ImGui::DragFloat3("Position (m)", position, 0.01f)) {
@@ -191,11 +406,40 @@ bool drawRectLightProperties(scene::RectLight& light)
 {
     bool changed = false;
     changed |= ImGui::Checkbox("Enabled", &light.enabled);
+    {
+        const auto presets = scene::rectLightPresets();
+        const auto* matchedPreset = scene::findMatchingRectLightPreset(light, presets);
+        if (ImGui::BeginCombo("Preset", matchedPreset ? matchedPreset->label : "Custom")) {
+            for (const auto& preset : presets) {
+                const bool selected = matchedPreset == &preset;
+                if (ImGui::Selectable(preset.label, selected)) {
+                    scene::applyRectLightPreset(light, preset);
+                    changed = true;
+                }
+                if (preset.description && preset.description[0] != '\0') {
+                    ImGui::SetItemTooltip("%s", preset.description);
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
     float color[]{light.color.x, light.color.y, light.color.z};
     if (ImGui::ColorEdit3("Linear Rec.709 color", color, ImGuiColorEditFlags_Float)) {
-        light.color = float3(color[0], color[1], color[2]);
+        light.color = float3(std::max(color[0], 0.0f), std::max(color[1], 0.0f), std::max(color[2], 0.0f));
         changed = true;
     }
+    float kelvin = environment::estimateCorrelatedColorTemperatureKelvin(light.color);
+    if (ImGui::DragFloat("Color temperature (K)", &kelvin, 25.0f, 1800.0f, 20000.0f,
+            "%.0f K", ImGuiSliderFlags_AlwaysClamp)) {
+        light.color = environment::kelvinToLinearRec709(kelvin);
+        changed = true;
+    }
+    ImGui::SetItemTooltip("Sets Linear Rec.709 color from a Planckian blackbody temperature (1800K - 20000K).");
+    const float luminanceSpeed = std::max(light.luminance * 0.01f, 0.5f);
+    changed |= ImGui::DragFloat("Luminance (cd/m²)", &light.luminance, luminanceSpeed, 0.0f, 1e12f,
+        "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::TextDisabled("Area: %.2f m² | Luminous flux: %.0f lm",
+        light.width * light.height, scene::rectLightLuminousFluxLumens(light));
     float position[]{light.position.x, light.position.y, light.position.z};
     if (ImGui::DragFloat3("Position (m)", position, 0.01f)) {
         light.position = float3(position[0], position[1], position[2]);
@@ -211,8 +455,6 @@ bool drawRectLightProperties(scene::RectLight& light)
     changed |= ImGui::DragFloat("Height (m)", &light.height, 0.01f, 0.001f, 1e6f,
         "%.3f", ImGuiSliderFlags_AlwaysClamp);
     changed |= ImGui::DragFloat("Roll (deg)", &light.rollDegrees, 0.5f);
-    changed |= ImGui::DragFloat("Luminance (cd/m²)", &light.luminance, 1.0f, 0.0f, 1e12f,
-        "%.2f", ImGuiSliderFlags_AlwaysClamp);
     changed |= ImGui::DragFloat("Range (m; 0 = infinite)", &light.range, 0.1f, 0.0f, 1e6f,
         "%.2f", ImGuiSliderFlags_AlwaysClamp);
     return changed;
@@ -4029,6 +4271,7 @@ void EditorApplication::drawEnvironmentControls()
 
     auto celestialEnvironment = scene_.worldEnvironment();
     bool celestialChanged = false;
+    const environment::PhysicalEnvironmentPreset* appliedEnvironmentPreset = nullptr;
     int sourceIndex = celestialEnvironment.source == environment::EnvironmentSource::PhysicalAtmosphere ? 1 : 0;
     ImGui::BeginDisabled(!scene_.valid());
     if (ImGui::Combo("Source", &sourceIndex, "HDRI\0Physical atmosphere\0")) {
@@ -4043,6 +4286,17 @@ void EditorApplication::drawEnvironmentControls()
             weather.cloudTopAltitudeKm = atmosphereHeight;
             weather.cloudBaseAltitudeKm = std::min(weather.cloudBaseAltitudeKm,
                 std::nextafter(atmosphereHeight, 0.0f));
+        }
+        if (sourceIndex == 1) {
+            for (auto* celestialLight : {&celestialEnvironment.sun, &celestialEnvironment.moon}) {
+                if (celestialLight->irradianceMode == environment::CelestialIrradianceMode::Photometric &&
+                    !environment::validPhysicalCelestialTOA(*celestialLight)) {
+                    celestialLight->illuminance = std::min(celestialLight->illuminance,
+                        environment::maxPhysicalIlluminanceForColor(celestialLight->color));
+                    celestialLight->topOfAtmosphereIrradiance = environment::celestialPhotometricToSpectrum(
+                        celestialLight->color, celestialLight->illuminance);
+                }
+            }
         }
         celestialChanged = true;
     }
@@ -4198,6 +4452,27 @@ void EditorApplication::drawEnvironmentControls()
         ImGui::PopItemWidth();
     }
     ImGui::BeginDisabled(!scene_.valid());
+    if (physicalAtmosphere) {
+        const auto presets = environment::physicalEnvironmentPresets();
+        const auto* matchedPreset = environment::findMatchingPhysicalEnvironmentPreset(
+            celestialEnvironment, scene_.lighting().exposureEV100, syncEnvironmentPresetExposure_);
+        if (ImGui::BeginCombo("Environment preset", matchedPreset ? matchedPreset->label : "Custom")) {
+            for (const auto& preset : presets) {
+                const bool selected = matchedPreset == &preset;
+                if (ImGui::Selectable(preset.label, selected)) {
+                    environment::applyPhysicalEnvironmentPreset(celestialEnvironment, preset);
+                    appliedEnvironmentPreset = &preset;
+                    celestialChanged = true;
+                }
+                if (preset.description && preset.description[0] != '\0') {
+                    ImGui::SetItemTooltip("%s", preset.description);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::Checkbox("Sync exposure with preset", &syncEnvironmentPresetExposure_);
+        ImGui::SetItemTooltip("Updates Manual EV100, resets exposure compensation, and ensures auto-exposure bounds cover the preset.");
+    }
     if (ImGui::TreeNode("Astronomy and clock")) {
         int astronomyMode = static_cast<int>(celestialEnvironment.astronomy.mode);
         if (ImGui::Combo("Celestial mode", &astronomyMode, "Manual\0Simplified day cycle\0Astronomical\0")) {
@@ -4234,54 +4509,16 @@ void EditorApplication::drawEnvironmentControls()
         ImGui::TreePop();
     }
     const bool automaticCelestial = celestialEnvironment.astronomy.mode != environment::AstronomyMode::Manual;
+    const auto evaluatedEnvironment = renderWorld_.environmentSnapshot();
     for (auto entry : {std::pair{"Sun", &celestialEnvironment.sun},
                       std::pair{"Moon", &celestialEnvironment.moon}}) {
         auto& light = *entry.second;
+        const bool isMoon = entry.second == &celestialEnvironment.moon;
         if (ImGui::TreeNode(entry.first)) {
-            celestialChanged |= ImGui::Checkbox("Enabled", &light.enabled);
-            if (physicalAtmosphere) {
-                celestialChanged |= ImGui::Checkbox("Cast shadows on atmosphere", &light.castShadowsOnAtmosphere);
-            }
-            const bool automaticMoon = automaticCelestial && entry.second == &celestialEnvironment.moon;
-            if (automaticMoon) {
-                ImGui::TextUnformatted("Moon spectrum and flux follow solar irradiance, lunar albedo and phase.");
-            } else if (physicalAtmosphere) {
-                float irradiance[] = {light.topOfAtmosphereIrradiance.x,
-                    light.topOfAtmosphereIrradiance.y, light.topOfAtmosphereIrradiance.z};
-                if (ImGui::DragFloat3("TOA irradiance (W/m2/nm)", irradiance, 0.01f,
-                        0.0f, 100.0f, "%.5f", ImGuiSliderFlags_AlwaysClamp)) {
-                    light.topOfAtmosphereIrradiance = float3(irradiance[0], irradiance[1], irradiance[2]);
-                    celestialChanged = true;
-                }
-                ImGui::TextUnformatted("Spectral samples: 680, 550, 440 nm");
-            } else {
-                float color[] = {light.color.x, light.color.y, light.color.z};
-                if (ImGui::ColorEdit3("Linear Rec.709 color", color, ImGuiColorEditFlags_Float)) {
-                    light.color = float3(color[0], color[1], color[2]);
-                    celestialChanged = true;
-                }
-                celestialChanged |= ImGui::DragFloat("Illuminance (lux)", &light.illuminance,
-                    0.1f, 0.0f, 1e12f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-            }
-            ImGui::BeginDisabled(automaticCelestial);
-            float direction[] = {light.direction.x, light.direction.y, light.direction.z};
-            if (ImGui::DragFloat3("Emission direction", direction, 0.01f)) {
-                light.direction = float3(direction[0], direction[1], direction[2]);
-                celestialChanged = true;
-            }
-            float radiusDegrees = light.angularRadius * 57.295779513f;
-            if (ImGui::SliderFloat("Angular radius (deg)", &radiusDegrees, 0.0f, 10.0f)) {
-                light.angularRadius = radiusDegrees / 57.295779513f;
-                celestialChanged = true;
-            }
-            ImGui::EndDisabled();
-            if (automaticCelestial) {
-                const auto evaluated = renderWorld_.environmentSnapshot();
-                const auto& evaluatedLight = evaluated.celestial[entry.second == &celestialEnvironment.sun ? 0 : 1];
-                ImGui::Text("Evaluated direction: %.4f, %.4f, %.4f", evaluatedLight.direction.x,
-                    evaluatedLight.direction.y, evaluatedLight.direction.z);
-                ImGui::Text("Evaluated radius: %.4f deg", evaluatedLight.angularRadius * 57.295779513f);
-            }
+            const auto& evaluatedLight = evaluatedEnvironment.celestial[isMoon ? 1 : 0];
+            celestialChanged |= drawCelestialLightControls(
+                light, evaluatedLight, celestialEnvironment.atmosphere,
+                celestialEnvironment.source, isMoon, automaticCelestial);
             ImGui::TreePop();
         }
     }
@@ -4384,7 +4621,32 @@ void EditorApplication::drawEnvironmentControls()
         }
         ImGui::TreePop();
     }
-    if (celestialChanged) { applyWorldEnvironmentEdit(std::move(celestialEnvironment)); }
+    if (celestialChanged) {
+        applyWorldEnvironmentEdit(std::move(celestialEnvironment));
+        if (appliedEnvironmentPreset != nullptr &&
+            !renderGraphStatus_.starts_with("World environment edit rejected:")) {
+            if (syncEnvironmentPresetExposure_) {
+                auto lighting = scene_.lighting();
+                lighting.exposureEV100 = appliedEnvironmentPreset->exposureEV100;
+                lighting.autoExposure.compensation = appliedEnvironmentPreset->autoExposureCompensation;
+                lighting.autoExposure.minEV100 = std::min(lighting.autoExposure.minEV100,
+                    appliedEnvironmentPreset->autoExposureMinEV100);
+                lighting.autoExposure.maxEV100 = std::max(lighting.autoExposure.maxEV100,
+                    appliedEnvironmentPreset->autoExposureMaxEV100);
+                lighting.autoExposure.histogramMinEV100 = std::min(lighting.autoExposure.histogramMinEV100,
+                    lighting.autoExposure.minEV100);
+                lighting.autoExposure.histogramMaxEV100 = std::max(lighting.autoExposure.histogramMaxEV100,
+                    lighting.autoExposure.maxEV100);
+                if (scene_.setLighting(lighting)) {
+                    renderWorld_.setLighting(scene_.lighting());
+                    sceneNonTransformDirty_ = true;
+                    updateSceneDirtyState();
+                    viewportPreviewNeedsRender_ = true;
+                }
+            }
+            renderGraphStatus_ = std::string("Applied environment preset: ") + appliedEnvironmentPreset->label;
+        }
+    }
     if (renderGraphStatus_.starts_with("World environment edit rejected:")) {
         ImGui::TextWrapped("%s", renderGraphStatus_.c_str());
     }

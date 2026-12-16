@@ -666,6 +666,7 @@ private:
     std::filesystem::path environmentPathBufferSynced_;
     std::vector<std::filesystem::path> discoveredEnvironmentPaths_;
     bool environmentPathsDiscovered_ = false;
+    bool syncEnvironmentPresetExposure_ = true;
     // M3.2 Modular Wardrobe Switcher & Portrait Studio Lighting Presets
     render::StudioLightingControls studioLightingControls_{};
     std::optional<render::StudioLightingControls> initialStudioLightingControls_;

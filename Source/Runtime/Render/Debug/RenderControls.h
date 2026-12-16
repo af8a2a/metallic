@@ -156,6 +156,22 @@ public:
             auto& sun = world.sun;
             if (edit("lighting.sun.enabled", Type::Bool, sun.enabled)) { sun.enabled = *replacement; }
             if (edit("lighting.sun.illuminance", Type::Float, sun.illuminance, 0, 1e12)) { sun.illuminance = *replacement; }
+            if (edit("lighting.sun.color", Type::Float3, {sun.color.x, sun.color.y, sun.color.z},
+                    Json::array({0.0, 0.0, 0.0}), Json::array({1e6, 1e6, 1e6}))) {
+                sun.color = float3(replacement->at(0).get<float>(), replacement->at(1).get<float>(), replacement->at(2).get<float>());
+            }
+            if (selected("lighting.sun.irradianceMode")) {
+                const Setting desc{.key = "lighting.sun.irradianceMode", .label = "lighting.sun.irradianceMode",
+                    .type = Type::Enum, .defaultValue = "spectral",
+                    .options = {{"Spectral TOA", "spectral"}, {"Photometric (Lux + Color)", "photometric"}},
+                    .invalidateHistory = true};
+                const Json current = environment::celestialIrradianceModeName(sun.irradianceMode);
+                if (replacement) { validateSetting(desc, *replacement); }
+                entries[desc.key] = describeSetting(desc, replacement ? *replacement : current);
+                if (replacement && current != *replacement) {
+                    environment::parseCelestialIrradianceMode(replacement->get<std::string>(), sun.irradianceMode);
+                }
+            }
             if (edit("lighting.sun.direction", Type::Float3, {sun.direction.x, sun.direction.y, sun.direction.z})) {
                 sun.direction = float3(replacement->at(0).get<float>(), replacement->at(1).get<float>(), replacement->at(2).get<float>());
             }

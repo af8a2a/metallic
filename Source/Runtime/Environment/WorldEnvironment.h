@@ -7,6 +7,7 @@
 
 #include "Runtime/Environment/Astronomy.h"
 #include "Runtime/Environment/Atmosphere.h"
+#include "Runtime/Environment/CelestialPhotometry.h"
 #include "Runtime/Environment/VolumetricFog.h"
 #include "Runtime/Environment/Weather.h"
 
@@ -30,9 +31,12 @@ struct CelestialLight {
     float angularRadius = 0.00465f; // Radians; physical PT disk, realtime directional approximation.
     bool enabled = false;
     // Spectral irradiance at the top of the atmosphere, sampled at 680, 550
-    // and 440 nm, in W/m^2/nm. Used by the physical provider; HDRI keeps lux.
-    float3 topOfAtmosphereIrradiance{1.474f, 1.8504f, 1.91198f};
+    // and 440 nm, in W/m^2/nm. Authoritative when irradianceMode == Spectral.
+    float3 topOfAtmosphereIrradiance = kDefaultSunTOAIrradiance;
     bool castShadowsOnAtmosphere = false;
+    // Selects whether physical atmosphere reads topOfAtmosphereIrradiance
+    // directly (Spectral, advanced) or derives it from color + illuminance (Photometric).
+    CelestialIrradianceMode irradianceMode = CelestialIrradianceMode::Spectral;
 
     bool operator==(const CelestialLight& other) const
     {
@@ -41,18 +45,87 @@ struct CelestialLight {
             color.y == other.color.y && color.z == other.color.z &&
             illuminance == other.illuminance && angularRadius == other.angularRadius &&
             enabled == other.enabled && castShadowsOnAtmosphere == other.castShadowsOnAtmosphere &&
+            irradianceMode == other.irradianceMode &&
             topOfAtmosphereIrradiance.x == other.topOfAtmosphereIrradiance.x &&
             topOfAtmosphereIrradiance.y == other.topOfAtmosphereIrradiance.y &&
             topOfAtmosphereIrradiance.z == other.topOfAtmosphereIrradiance.z;
     }
 };
 
+inline float3 effectiveCelestialTopOfAtmosphereIrradiance(const CelestialLight& light)
+{
+    return light.irradianceMode == CelestialIrradianceMode::Photometric
+        ? celestialPhotometricToSpectrum(light.color, light.illuminance)
+        : light.topOfAtmosphereIrradiance;
+}
+
+inline CelestialPhotometricValues effectiveCelestialPhotometricValues(
+    const CelestialLight& light, EnvironmentSource source)
+{
+    if (source == EnvironmentSource::PhysicalAtmosphere &&
+        light.irradianceMode == CelestialIrradianceMode::Spectral) {
+        return celestialSpectrumToPhotometric(light.topOfAtmosphereIrradiance);
+    }
+    return {light.color, light.illuminance};
+}
+
+inline void applyCelestialLightPreset(CelestialLight& light, const CelestialLightPreset& preset)
+{
+    light.irradianceMode = preset.irradianceMode;
+    light.color = preset.color;
+    light.illuminance = preset.illuminance;
+    light.topOfAtmosphereIrradiance = preset.topOfAtmosphereIrradiance;
+    light.angularRadius = preset.angularRadius;
+}
+
+inline const CelestialLightPreset* findMatchingCelestialLightPreset(
+    const CelestialLight& light, std::span<const CelestialLightPreset> presets,
+    EnvironmentSource source, bool checkAngularRadius = true)
+{
+    const auto nearlyEqual = [](float a, float b, float absTol, float relTol) {
+        return std::abs(a - b) <= absTol + relTol * std::max(std::abs(a), std::abs(b));
+    };
+    for (const auto& preset : presets) {
+        if (checkAngularRadius && !nearlyEqual(light.angularRadius, preset.angularRadius, 1e-4f, 1e-3f)) {
+            continue;
+        }
+        if (source == EnvironmentSource::PhysicalAtmosphere) {
+            if (light.irradianceMode != preset.irradianceMode) { continue; }
+            if (preset.irradianceMode == CelestialIrradianceMode::Spectral) {
+                const auto& a = light.topOfAtmosphereIrradiance;
+                const auto& b = preset.topOfAtmosphereIrradiance;
+                if (nearlyEqual(a.x, b.x, 1e-7f, 1e-3f) &&
+                    nearlyEqual(a.y, b.y, 1e-7f, 1e-3f) &&
+                    nearlyEqual(a.z, b.z, 1e-7f, 1e-3f)) {
+                    return &preset;
+                }
+            } else {
+                if (nearlyEqual(light.illuminance, preset.illuminance, 1e-3f, 1e-3f) &&
+                    nearlyEqual(light.color.x, preset.color.x, 2e-3f, 1e-3f) &&
+                    nearlyEqual(light.color.y, preset.color.y, 2e-3f, 1e-3f) &&
+                    nearlyEqual(light.color.z, preset.color.z, 2e-3f, 1e-3f)) {
+                    return &preset;
+                }
+            }
+        } else {
+            if (nearlyEqual(light.illuminance, preset.illuminance, 1e-3f, 1e-3f) &&
+                nearlyEqual(light.color.x, preset.color.x, 2e-3f, 1e-3f) &&
+                nearlyEqual(light.color.y, preset.color.y, 2e-3f, 1e-3f) &&
+                nearlyEqual(light.color.z, preset.color.z, 2e-3f, 1e-3f)) {
+                return &preset;
+            }
+        }
+    }
+    return nullptr;
+}
+
 inline bool validCelestialLight(const CelestialLight& light)
 {
     const auto& d = light.direction;
     const auto& c = light.color;
     const auto& toa = light.topOfAtmosphereIrradiance;
-    return std::isfinite(d.x) && std::isfinite(d.y) && std::isfinite(d.z) &&
+    return validCelestialIrradianceMode(light.irradianceMode) &&
+        std::isfinite(d.x) && std::isfinite(d.y) && std::isfinite(d.z) &&
         double(d.x) * d.x + double(d.y) * d.y + double(d.z) * d.z >= 1e-12 &&
         std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z) &&
         c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f &&
@@ -61,7 +134,17 @@ inline bool validCelestialLight(const CelestialLight& light)
         light.angularRadius <= 1.57079632679489661923f &&
         std::isfinite(toa.x) && std::isfinite(toa.y) && std::isfinite(toa.z) &&
         toa.x >= 0.0f && toa.y >= 0.0f && toa.z >= 0.0f &&
-        toa.x <= 100.0f && toa.y <= 100.0f && toa.z <= 100.0f;
+        toa.x <= kMaxCelestialTOAIrradiance && toa.y <= kMaxCelestialTOAIrradiance &&
+        toa.z <= kMaxCelestialTOAIrradiance;
+}
+
+inline bool validPhysicalCelestialTOA(const CelestialLight& light)
+{
+    const float3 toa = effectiveCelestialTopOfAtmosphereIrradiance(light);
+    return std::isfinite(toa.x) && std::isfinite(toa.y) && std::isfinite(toa.z) &&
+        toa.x >= 0.0f && toa.y >= 0.0f && toa.z >= 0.0f &&
+        toa.x <= kMaxCelestialTOAIrradiance && toa.y <= kMaxCelestialTOAIrradiance &&
+        toa.z <= kMaxCelestialTOAIrradiance;
 }
 
 // Detached, renderer-facing state. A caller owns its copy; editing the world
@@ -118,7 +201,9 @@ struct WorldEnvironment {
 
 inline bool validWorldEnvironment(const WorldEnvironment& world)
 {
-    return validCelestialLight(world.sun) && validCelestialLight(world.moon) &&
+    const bool physicalTOAValid = world.source != EnvironmentSource::PhysicalAtmosphere ||
+        (validPhysicalCelestialTOA(world.sun) && validPhysicalCelestialTOA(world.moon));
+    return validCelestialLight(world.sun) && validCelestialLight(world.moon) && physicalTOAValid &&
         (world.source == EnvironmentSource::HDRI || world.source == EnvironmentSource::PhysicalAtmosphere) &&
         validAtmosphereState(world.atmosphere) && validVolumetricFog(world.volumetricFog) && validEnvironmentTimeState(world.time) &&
         validAstronomyState(world.astronomy) && validWeatherState(world.weather) &&

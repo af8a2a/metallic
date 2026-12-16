@@ -167,10 +167,9 @@ CelestialShadowPlan buildCelestialShadowPlan(const environment::EnvironmentSnaps
             double(light.direction.y) * light.direction.y + double(light.direction.z) * light.direction.z);
         const double elevation = -(up[0] * light.direction.x + up[1] * light.direction.y +
             up[2] * light.direction.z) / directionLength;
-        const auto& s = light.topOfAtmosphereIrradiance;
         const double illuminance = snapshot.source == environment::EnvironmentSource::PhysicalAtmosphere
-            ? 683.0 * (18.3286150698 * s.x + 76.9932864076 * s.y + 11.6242660516 * s.z)
-            : light.illuminance;
+            ? double(environment::celestialSpectrumIlluminance(light.topOfAtmosphereIrradiance))
+            : double(light.illuminance);
         plan.importance[slot] = static_cast<float>(illuminance * std::max(elevation, 0.0));
         if (plan.importance[slot] > dominantImportance) {
             dominantImportance = plan.importance[slot];

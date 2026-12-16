@@ -216,13 +216,6 @@ AstronomyEvaluation simplifiedEvaluation(const AstronomyState& state, double jul
     return result;
 }
 
-float spectrumIlluminance(float3 spectrum)
-{
-    // Same 680/550/440 nm reconstruction and CIE Y quadrature as
-    // Shaders/Modules/Atmosphere.slang::spectralToWorking().
-    return float(683.0 * (18.3286150698 * spectrum.x + 76.9932864076 * spectrum.y + 11.6242660516 * spectrum.z));
-}
-
 } // namespace
 
 double effectiveJulianDateUTC(const EnvironmentTimeState& time, double elapsedSeconds)
@@ -266,6 +259,13 @@ EnvironmentSnapshot evaluateWorldEnvironment(const WorldEnvironment& authored, d
     result.celestial = {authored.sun, authored.moon};
     result.authoredCelestial = result.celestial;
     result.source = authored.source;
+    if (result.source == EnvironmentSource::PhysicalAtmosphere) {
+        for (auto& light : result.celestial) {
+            if (light.irradianceMode == CelestialIrradianceMode::Photometric) {
+                light.topOfAtmosphereIrradiance = celestialPhotometricToSpectrum(light.color, light.illuminance);
+            }
+        }
+    }
     result.authoredAtmosphere = authored.atmosphere;
     result.atmosphere = evaluateWeatherAtmosphere(authored.atmosphere, authored.weather);
     result.time = authored.time;
@@ -298,8 +298,9 @@ EnvironmentSnapshot evaluateWorldEnvironment(const WorldEnvironment& authored, d
             result.evaluatedAstronomy, authored.astronomy.moonAlbedo);
         // HDRI retains the Sun's authored lux, while automatic lunar lighting
         // uses reflected photometric irradiance instead of an authored tint.
-        moon.illuminance = spectrumIlluminance(moon.topOfAtmosphereIrradiance);
+        moon.illuminance = celestialSpectrumIlluminance(moon.topOfAtmosphereIrradiance);
         moon.color = float3(1.0f, 1.0f, 1.0f);
+        moon.irradianceMode = CelestialIrradianceMode::Spectral;
     }
     return result;
 }

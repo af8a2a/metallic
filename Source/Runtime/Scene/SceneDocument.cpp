@@ -550,6 +550,7 @@ nlohmann::json serializeCelestialLight(const environment::CelestialLight& light)
     return {{"enabled", light.enabled}, {"direction", {light.direction.x, light.direction.y, light.direction.z}},
         {"color", {light.color.x, light.color.y, light.color.z}}, {"illuminance", light.illuminance},
         {"angularRadius", light.angularRadius}, {"castShadowsOnAtmosphere", light.castShadowsOnAtmosphere},
+        {"irradianceMode", environment::celestialIrradianceModeName(light.irradianceMode)},
         {"topOfAtmosphereIrradiance", {light.topOfAtmosphereIrradiance.x,
             light.topOfAtmosphereIrradiance.y, light.topOfAtmosphereIrradiance.z}}};
 }
@@ -606,6 +607,13 @@ bool parseCelestialLight(const nlohmann::json& value, environment::CelestialLigh
     if (value.contains("castShadowsOnAtmosphere") && !value["castShadowsOnAtmosphere"].is_boolean()) {
         reason = "castShadowsOnAtmosphere must be a boolean";
         return false;
+    }
+    if (value.contains("irradianceMode")) {
+        if (!value["irradianceMode"].is_string() ||
+            !environment::parseCelestialIrradianceMode(value["irradianceMode"].get<std::string>(), light.irradianceMode)) {
+            reason = "irradianceMode must be spectral or photometric";
+            return false;
+        }
     }
     if (!readOptionalColor(value, light.color, reason) ||
         !readOptionalSpectrum(value, "direction", light.direction, reason) ||

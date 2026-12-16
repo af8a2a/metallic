@@ -1,3 +1,5 @@
+#include "Runtime/Environment/PhysicalEnvironmentPresets.h"
+#include "Runtime/Scene/PhysicalLightPresets.h"
 #include "SceneTestsInternal.h"
 
 namespace {
@@ -2304,6 +2306,147 @@ TEST(WorldEnvironment, PhysicalAtmosphereDocumentRoundTripAndTransactionalReject
     EXPECT_EQ(restored.worldEnvironment().atmosphere, AtmosphereState{});
     EXPECT_EQ(restored.worldEnvironment().volumetricFog, VolumetricFogState{});
     EXPECT_EQ(restored.worldEnvironment().sun.illuminance, world.sun.illuminance);
+}
+
+TEST(WorldEnvironment, PhotometricCelestialModeDocumentRoundTripAndValidation)
+{
+    using namespace metallic::scene_tests_detail;
+    using namespace metallic::scene;
+    using namespace metallic::environment;
+    const auto directory = prepareOutputDirectory() / "photometric_celestial_document";
+    std::filesystem::create_directories(directory);
+    const auto source = writeFullScene(directory);
+    std::filesystem::remove(SceneDocument::sidecarPathForSource(source));
+    SceneDocument document;
+    ASSERT_TRUE(document.load(source)) << document.documentWarning();
+
+    auto world = document.worldEnvironment();
+    world.source = EnvironmentSource::PhysicalAtmosphere;
+    world.sun.enabled = true;
+    world.sun.irradianceMode = CelestialIrradianceMode::Photometric;
+    world.sun.color = float3(1.0f, 0.92f, 0.80f);
+    world.sun.illuminance = 100000.0f;
+    world.moon.enabled = true;
+    world.moon.irradianceMode = CelestialIrradianceMode::Photometric;
+    world.moon.color = float3(0.8f, 0.9f, 1.0f);
+    world.moon.illuminance = 0.5f;
+    ASSERT_TRUE(document.setWorldEnvironment(world));
+
+    const auto snapshot = document.environmentSnapshot();
+    EXPECT_NEAR(celestialSpectrumIlluminance(snapshot.celestial[0].topOfAtmosphereIrradiance),
+        0.212639f * 100000.0f + 0.715169f * 92000.0f + 0.072192f * 80000.0f, 10.0f);
+
+    std::string message;
+    ASSERT_TRUE(document.save(message)) << message;
+    const auto sidecar = document.documentPath();
+    nlohmann::json saved;
+    { std::ifstream stream(sidecar); stream >> saved; }
+    EXPECT_EQ(saved["world"]["environment"]["sun"]["irradianceMode"], "photometric");
+    EXPECT_EQ(saved["world"]["environment"]["moon"]["irradianceMode"], "photometric");
+
+    SceneDocument restored;
+    ASSERT_TRUE(restored.load(sidecar)) << restored.documentWarning();
+    EXPECT_EQ(restored.worldEnvironment(), world);
+
+    // Invalid irradianceMode and over-ceiling photometric lux in PhysicalAtmosphere must be rejected.
+    const auto identity = restored.resourceIdentity();
+    for (const auto& invalidPatch : {
+             nlohmann::json{{"sun", {{"irradianceMode", "radiometric"}}}},
+             nlohmann::json{{"sun", {{"irradianceMode", 1}}}},
+             nlohmann::json{{"sun", {{"illuminance", 1.0e8}}}},
+         }) {
+        auto rejected = saved;
+        rejected["world"]["environment"]["sun"].update(invalidPatch["sun"]);
+        writeTextFile(sidecar, rejected.dump(2));
+        EXPECT_FALSE(restored.load(sidecar)) << invalidPatch.dump();
+        EXPECT_EQ(restored.worldEnvironment(), world);
+        EXPECT_EQ(restored.resourceIdentity(), identity);
+    }
+
+    // Legacy JSON without irradianceMode defaults back to Spectral.
+    auto legacy = saved;
+    legacy["world"]["environment"]["sun"].erase("irradianceMode");
+    legacy["world"]["environment"]["moon"].erase("irradianceMode");
+    writeTextFile(sidecar, legacy.dump(2));
+    ASSERT_TRUE(restored.load(sidecar)) << restored.documentWarning();
+    EXPECT_EQ(restored.worldEnvironment().sun.irradianceMode, CelestialIrradianceMode::Spectral);
+    EXPECT_EQ(restored.worldEnvironment().moon.irradianceMode, CelestialIrradianceMode::Spectral);
+
+    // Holistic physical environment preset + exposure sync persists cleanly across save/load.
+    const auto& goldenPreset = physicalEnvironmentPresets()[2];
+    ASSERT_STREQ(goldenPreset.id, "golden-hour");
+    auto presetWorld = restored.worldEnvironment();
+    applyPhysicalEnvironmentPreset(presetWorld, goldenPreset);
+    ASSERT_TRUE(restored.setWorldEnvironment(presetWorld));
+    auto presetLighting = restored.lighting();
+    presetLighting.exposureEV100 = goldenPreset.exposureEV100;
+    presetLighting.autoExposure.compensation = goldenPreset.autoExposureCompensation;
+    ASSERT_TRUE(restored.setLighting(presetLighting));
+    ASSERT_TRUE(restored.save(message)) << message;
+    SceneDocument reloadedPreset;
+    ASSERT_TRUE(reloadedPreset.load(sidecar)) << reloadedPreset.documentWarning();
+    EXPECT_EQ(findMatchingPhysicalEnvironmentPreset(
+        reloadedPreset.worldEnvironment(), reloadedPreset.lighting().exposureEV100, true), &goldenPreset);
+}
+
+TEST(WorldEnvironment, LocalPhysicalLightPresetsProduceValidSettingsAndUnitInvariantMatching)
+{
+    using namespace metallic::scene;
+    for (const auto& preset : pointLightPresets()) {
+        LightingSettings settings;
+        auto& light = settings.lights.emplace_back();
+        light.name = "Desk Bulb";
+        light.position = float3(1.0f, 2.5f, -3.0f);
+        light.properties.type = "point";
+        light.properties.range = 8.0;
+        applyPunctualLightPreset(light, preset);
+        EXPECT_TRUE(validLightingSettings(settings)) << preset.id;
+        EXPECT_EQ(light.name, "Desk Bulb");
+        EXPECT_FLOAT_EQ(light.position.y, 2.5f);
+        EXPECT_DOUBLE_EQ(light.properties.range, 8.0);
+        EXPECT_EQ(findMatchingPunctualLightPreset(light, pointLightPresets()), &preset) << preset.id;
+
+        // Switching display unit while preserving SI candela still matches the preset.
+        const double si = lightIntensitySI("point", light.properties.intensityUnit, light.properties.intensity);
+        light.properties.intensityUnit = LightUnit::Candela;
+        light.properties.intensity = si;
+        EXPECT_EQ(findMatchingPunctualLightPreset(light, pointLightPresets()), &preset) << preset.id;
+
+        light.properties.intensity *= 1.5;
+        EXPECT_EQ(findMatchingPunctualLightPreset(light, pointLightPresets()), nullptr) << preset.id;
+    }
+
+    for (const auto& preset : spotLightPresets()) {
+        LightingSettings settings;
+        auto& light = settings.lights.emplace_back();
+        light.properties.type = "spot";
+        light.direction = float3(0.0f, -1.0f, -0.5f);
+        applyPunctualLightPreset(light, preset);
+        EXPECT_TRUE(validLightingSettings(settings)) << preset.id;
+        EXPECT_EQ(findMatchingPunctualLightPreset(light, spotLightPresets()), &preset) << preset.id;
+
+        light.properties.outerConeAngle += 0.1;
+        EXPECT_EQ(findMatchingPunctualLightPreset(light, spotLightPresets()), nullptr) << preset.id;
+    }
+
+    for (const auto& preset : rectLightPresets()) {
+        LightingSettings settings;
+        auto& light = settings.rectLights.emplace_back();
+        light.name = "Key Softbox";
+        light.position = float3(-2.0f, 3.0f, 1.0f);
+        light.range = 12.0f;
+        applyRectLightPreset(light, preset);
+        EXPECT_TRUE(validLightingSettings(settings)) << preset.id;
+        EXPECT_EQ(light.name, "Key Softbox");
+        EXPECT_FLOAT_EQ(light.range, 12.0f);
+        EXPECT_EQ(findMatchingRectLightPreset(light, rectLightPresets()), &preset) << preset.id;
+        EXPECT_NEAR(rectLightLuminousFluxLumens(light),
+            std::numbers::pi_v<double> * double(preset.width) * double(preset.height) * double(preset.luminance), 1e-3)
+            << preset.id;
+
+        light.luminance *= 2.0f;
+        EXPECT_EQ(findMatchingRectLightPreset(light, rectLightPresets()), nullptr) << preset.id;
+    }
 }
 
 TEST(WorldEnvironment, DynamicAuthoringSnapshotsAndRevisionDomains)
