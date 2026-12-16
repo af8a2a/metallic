@@ -19,11 +19,19 @@ public struct LumenGlobalTraceRay
 public struct LumenGlobalTraceResult
 {
     public float4 metrics; // Hit distance, surface expansion, card weight sum, radiance factor.
-    public float4 normal; // World normal and dominant card weight.
+    public float4 normal; // World normal (GDF gradient / geometry world normal) and dominant card weight.
     public float4 radiance;
     public uint4 state; // Geometry classification, clipmap, steps, cache classification.
     public uint4 candidates;
     public uint4 card; // Dominant card, its scene object and bit-cast atlas UV.
+
+    // UE6 TR-03: expose world-space macro geometry normal while preserving the 96-byte structured-buffer ABI
+    // shared with LumenGlobalTracingPass.
+    public property float3 geometryWorldNormal
+    {
+        get { return normal.xyz; }
+        set { normal.xyz = newValue; }
+    }
 };
 
 static const uint kCacheSuppressed = 1u;
@@ -84,7 +92,7 @@ float sampleGlobalDistanceFieldNormalPage(QuantizedGlobalDistanceFieldSampler fi
 }
 
 float3 computeLumenGlobalDistanceFieldNormal(QuantizedGlobalDistanceFieldSampler field,
-    float3 worldPosition, float3 fallbackNormal)
+    float3 worldPosition, float3 fallbackNormal, out bool validGradient)
 {
     float texelOffset = 0.5f * field.domain.minAndVoxelSize.w;
     float3 x = float3(texelOffset, 0.0f, 0.0f);
@@ -98,7 +106,8 @@ float3 computeLumenGlobalDistanceFieldNormal(QuantizedGlobalDistanceFieldSampler
     float down = sampleGlobalDistanceFieldNormalPage(field, worldPosition - z);
     float3 gradient = float3(right - left, front - back, up - down);
     float gradientLength = length(gradient);
-    return gradientLength > 0.001f ? gradient / gradientLength : fallbackNormal;
+    validGradient = gradientLength > 0.001f;
+    return validGradient ? gradient / gradientLength : fallbackNormal;
 }
 
 LumenGlobalTraceResult traceLumenGlobalRay(LumenGlobalTraceScene scene, LumenGlobalTraceRay ray,
@@ -137,7 +146,9 @@ LumenGlobalTraceResult traceLumenGlobalRay(LumenGlobalTraceScene scene, LumenGlo
     field.domain = scene.domains[hitClipmapIndex];
     field.clipmapIndex = hitClipmapIndex;
     const float3 sampleWorldPosition = origin + rayDirection * hit.hitDistance;
-    const float3 sampleWorldNormal = computeLumenGlobalDistanceFieldNormal(field, sampleWorldPosition, -rayDirection);
+    bool validGradient;
+    const float3 sampleWorldNormal = computeLumenGlobalDistanceFieldNormal(field, sampleWorldPosition, -rayDirection,
+        validGradient);
     const float clipmapVoxelExtent = field.domain.minAndVoxelSize.w * 0.5f;
     const float3 gridSampleWorldPosition = sampleWorldPosition + sampleWorldNormal * clipmapVoxelExtent;
     float radianceFactor = 1.0f;
@@ -175,6 +186,9 @@ LumenGlobalTraceResult traceLumenGlobalRay(LumenGlobalTraceScene scene, LumenGlo
         result.card.xy = uint2(accumulator.cardIndex, scene.cache.cards[accumulator.cardIndex].metadata.x);
         result.card.zw = asuint(accumulator.physicalAtlasUV);
         cardTexelWeights = accumulator.texelWeights;
+        if (!validGradient) {
+            result.normal.xyz = scene.cache.cards[accumulator.cardIndex].axisZ.xyz;
+        }
     }
     return result;
 }

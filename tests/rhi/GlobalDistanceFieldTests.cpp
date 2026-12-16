@@ -1866,6 +1866,224 @@ public:
 
 METALLIC_REGISTER_RHI_TEST(GlobalDistanceFieldContinuationTest);
 
+class StreamableGdfSceneDocument final : public scene::SceneDocument {
+public:
+    scene::SceneEntity streamInstance(scene::SceneEntity prototype, std::string name, const float4x4& worldMatrix)
+    {
+        return instantiateMesh(prototype, std::move(name), worldMatrix);
+    }
+};
+
+class StreamingGdfInspector final : public render::IRenderDebugObserver {
+public:
+    bool detailedSnapshots() const override { return false; }
+    void compiled(debug::DebugValue graph) override { runtime.compiled(std::move(graph)); }
+    void beginExecution(render::Device& device, debug::DebugEvidenceStamp evidence,
+        render::RenderSubsystemHost* subsystems) override
+    {
+        response = runtime.core().dispatch(request);
+        runtime.beginExecution(device, std::move(evidence), subsystems);
+    }
+    void boundary(render::CommandBuffer& commands, std::string_view checkpoint, uint32_t passId,
+        std::string_view pass, std::span<const render::DebugResourceBinding> resources,
+        const debug::DebugValue& values) override
+    {
+        runtime.boundary(commands, checkpoint, passId, pass, resources, values);
+    }
+    void endExecution(bool success) override { runtime.endExecution(success); }
+
+    render::RenderDebugRuntime runtime{{}, render::RenderDebugDetail::Resources};
+    debug::DebugValue request, response;
+};
+
+class GlobalDistanceFieldStreamingThrottleTest final : public RHITest {
+public:
+    GlobalDistanceFieldStreamingThrottleTest()
+    {
+        name = "global_distance_field_streaming_rebuild_throttle";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kPagesPerLevel = kPersistentPageSlab * kPersistentPageEdge;
+        const auto fixtureDirectory = context.outputDirectory / "StreamingThrottleGlobalDistanceField";
+        std::error_code directoryError;
+        std::filesystem::create_directories(fixtureDirectory, directoryError);
+        if (directoryError) { return RHITestResult::fail(directoryError.message()); }
+        StreamableGdfSceneDocument document;
+        std::array<std::string, 2> paths;
+        std::string log;
+        if (!prepareFieldPaths(fixtureDirectory, document, paths, log)) { return RHITestResult::fail(log); }
+        const auto boxPrototype = document.objectForNode(0).entity();
+        if (boxPrototype == scene::kNullSceneEntity) {
+            return RHITestResult::fail("Missing prototype box for GDF streaming throttle fixture");
+        }
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {.applicationName = "GDF streaming rebuild throttle",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true, .validationSink = validation.sink()});
+        if (!device) { return RHITestResult::fail("Could not initialize the streaming GDF device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("Streaming throttle GDF requires R8 storage image support");
+        }
+
+        RenderGraph graph;
+        nlohmann::json properties{{"distanceFieldPaths", paths}, {"extent", kPersistentExtent},
+            {"resolution", kPersistentResolution}, {"quantized", true}, {"clipmapCount", kPersistentClipmapCount},
+            {"maxPhysicalPages", kPersistentCapacity}, {"buildObjectGrid", true}};
+        if (!graph.addNode("GlobalDistanceFieldPagesPass", std::string(kFullReferencePass), properties) ||
+            !graph.markOutput(makeRenderGraphFieldName(kFullReferencePass, "coarseMip"))) {
+            return RHITestResult::fail("Could not configure the full-rebuild GDF reference");
+        }
+        properties["persistentPages"] = true;
+        properties["streamingRebuildMinRadiusInVoxels"] = 4.0f;
+        properties["maxFullClipmapRebuildsPerFrame"] = 1u;
+        if (!graph.addNode("GlobalDistanceFieldPagesPass", std::string(kPersistentPass), std::move(properties)) ||
+            !graph.markOutput(makeRenderGraphFieldName(kPersistentPass, "coarseMip"))) {
+            return RHITestResult::fail("Could not configure the throttled persistent GDF candidate");
+        }
+
+        ViewCamera camera;
+        camera.nearPlane = kNearPlane;
+        camera.farPlane = 12.0f;
+        camera.orthographic = true;
+        camera.orthoHeight = kClipmapOrthoHeight;
+        camera.eye = {0.0f, 0.0f, 1.4f};
+        camera.center = {0.0f, 0.0f, 0.4f};
+        RenderView view;
+        if (!view.setRenderResolution(kWidth, kHeight) || !view.setCamera(camera)) {
+            return RHITestResult::fail("Invalid streaming throttle GDF view");
+        }
+
+        HistoryResourceManager history;
+        if (!history.initialize(gpu)) { return RHITestResult::fail("Could not initialize graph history"); }
+        StreamingGdfInspector inspector;
+        inspector.request = {{"method", "capture.batch"}, {"params", {
+            {"batches", debug::DebugValue::array({
+                {{"pass", kPersistentPass}, {"resources", persistentCaptureResources(kPersistentPass, true)}},
+                {{"pass", kFullReferencePass}, {"resources", persistentCaptureResources(kFullReferencePass, false)}},
+            })},
+        }}};
+        RenderGraphExecutor executor;
+        executor.bindRuntimeScene(&document);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kWidth, kHeight, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("Streaming throttle GDF compile: " + log);
+        }
+
+        const RenderGraphSubmitDesc submission{.graphicsQueue = gpu.getQueue(QueueType::Graphics),
+            .historyResources = &history, .recordingWorkerLimit = 1};
+        struct PairCapture {
+            std::shared_ptr<const debug::DebugCapture> persistent;
+            std::shared_ptr<const debug::DebugCapture> reference;
+        };
+        const auto runFrame = [&]() -> std::optional<PairCapture> {
+            if (auto result = executor.execute(submission); !result) {
+                log = "Streaming GDF execute: " + std::string(resultToString(result));
+                return std::nullopt;
+            }
+            if (!executor.waitForSubmittedWork()) { log = "Streaming GDF completion failed"; return std::nullopt; }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") {
+                log = "Streaming GDF capture: " + inspector.response.dump();
+                return std::nullopt;
+            }
+            const auto& jobs = inspector.response.at("result").at("jobs");
+            auto& core = inspector.runtime.core();
+            auto persistent = core.completedCapture(jobs.at(0).at("job").get<std::string>());
+            auto reference = core.completedCapture(jobs.at(1).at("job").get<std::string>());
+            if (!persistent || !reference) { log = "Streaming GDF readback missing"; return std::nullopt; }
+            return PairCapture{std::move(persistent), std::move(reference)};
+        };
+
+        // Frame 0 (cold start): all 3 clipmaps must initialize immediately without throttling.
+        constexpr std::array<uint32_t, 4> kFull{1u, kPersistentVirtualPages, 0u, kPersistentClipmapCount};
+        constexpr std::array<uint32_t, 4> kIdle{0u, 0u, kPersistentVirtualPages, 0u};
+        constexpr std::array<uint32_t, 4> kOneLevel{0u, kPagesPerLevel, kPersistentVirtualPages - kPagesPerLevel, 1u};
+        auto frame0 = runFrame();
+        if (!frame0) { return RHITestResult::fail("Cold start: " + log); }
+        if (auto err = checkPersistentClipmaps(*frame0->persistent, *frame0->reference, kFull); !err.empty()) {
+            return RHITestResult::fail("Cold start: " + err);
+        }
+
+        // Stream a large box (scale 2.5x -> world radius ~2.165 m >= 4 * voxelSize for all 3 clipmaps [0.5, 1.0, 2.0]).
+        float4x4 largeMatrix = float4x4::Identity();
+        largeMatrix.a[0] = largeMatrix.a[5] = largeMatrix.a[10] = 2.5f;
+        if (document.streamInstance(boxPrototype, "StreamedLargeBox", largeMatrix) == scene::kNullSceneEntity) {
+            return RHITestResult::fail("Could not stream large GDF box instance");
+        }
+        // With maxFullClipmapRebuildsPerFrame = 1, the 3 clipmaps rebuild one per frame (finest -> coarsest).
+        const size_t coarseLevelBytes = size_t(kPersistentMipEdge) * kPersistentMipEdge * kPersistentMipEdge;
+        for (uint32_t step = 0; step < kPersistentClipmapCount; ++step) {
+            auto frame = runFrame();
+            if (!frame) { return RHITestResult::fail("Large streaming frame " + std::to_string(step) + ": " + log); }
+            const auto update = readGdfElement<std::array<uint32_t, 4>>(frame->persistent->artifacts[6].bytes, 0);
+            if (update != kOneLevel) {
+                return RHITestResult::fail("Large streaming frame " + std::to_string(step) +
+                    " expected 1-clipmap throttled rebuild " + nlohmann::json(kOneLevel).dump() +
+                    ", got " + nlohmann::json(update).dump());
+            }
+            // Every clipmap rebuilt so far (0..step) must already match the full-rebuild coarse mip bit-for-bit.
+            for (uint32_t level = 0; level <= step; ++level) {
+                const size_t offset = size_t(level) * coarseLevelBytes;
+                if (std::memcmp(frame->persistent->artifacts[2].bytes.data() + offset,
+                        frame->reference->artifacts[2].bytes.data() + offset, coarseLevelBytes) != 0) {
+                    return RHITestResult::fail("Rebuilt clipmap " + std::to_string(level) +
+                        " differed from reference at streaming step " + std::to_string(step));
+                }
+            }
+            if (step + 1u == kPersistentClipmapCount) {
+                if (auto err = checkPersistentClipmaps(*frame->persistent, *frame->reference, kOneLevel); !err.empty()) {
+                    return RHITestResult::fail("Final large streaming frame parity: " + err);
+                }
+            }
+        }
+        auto settledLarge = runFrame();
+        if (!settledLarge) { return RHITestResult::fail("Idle after large streaming: " + log); }
+        if (auto err = checkPersistentClipmaps(*settledLarge->persistent, *settledLarge->reference, kIdle); !err.empty()) {
+            return RHITestResult::fail("Idle after large streaming: " + err);
+        }
+
+        // Stream a small box (scale 0.35x -> world radius ~0.303 m < 4 * 0.125 = 0.50 m in every clipmap).
+        // It must update only local dirty pages immediately without triggering any full clipmap rebuild.
+        float4x4 smallMatrix = float4x4::Identity();
+        smallMatrix.a[0] = smallMatrix.a[5] = smallMatrix.a[10] = 0.35f;
+        smallMatrix.a[12] = 1.45f;
+        smallMatrix.a[14] = 0.5f;
+        if (document.streamInstance(boxPrototype, "StreamedSmallBox", smallMatrix) == scene::kNullSceneEntity) {
+            return RHITestResult::fail("Could not stream small GDF box instance");
+        }
+        auto smallFrame = runFrame();
+        if (!smallFrame) { return RHITestResult::fail("Small streaming frame: " + log); }
+        const auto smallUpdate = readGdfElement<std::array<uint32_t, 4>>(smallFrame->persistent->artifacts[6].bytes, 0);
+        if (smallUpdate[0] != 0u || smallUpdate[1] == 0u || smallUpdate[1] >= kPagesPerLevel) {
+            return RHITestResult::fail("Small streamed box expected local dirty-page update (< " +
+                std::to_string(kPagesPerLevel) + " pages), got " + nlohmann::json(smallUpdate).dump());
+        }
+        if (auto err = checkPersistentClipmaps(*smallFrame->persistent, *smallFrame->reference, std::nullopt); !err.empty()) {
+            return RHITestResult::fail("Small streaming frame parity: " + err);
+        }
+        auto settledSmall = runFrame();
+        if (!settledSmall) { return RHITestResult::fail("Idle after small streaming: " + log); }
+        if (auto err = checkPersistentClipmaps(*settledSmall->persistent, *settledSmall->reference, kIdle); !err.empty()) {
+            return RHITestResult::fail("Idle after small streaming: " + err);
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("Streaming throttle GDF Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass("Verified cold-start full init, 1-clipmap/frame throttled large streaming rebuild "
+            "(converging to full parity in 3 frames), and local dirty-page update (" +
+            std::to_string(smallUpdate[1]) + " pages) for small streamed instances.");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(GlobalDistanceFieldStreamingThrottleTest);
+
 } // namespace global_distance_field_tests
 } // namespace
 } // namespace metallic::tests

@@ -234,14 +234,15 @@ float encodeSurfaceCacheDepth(float depth)
 }
 
 void writeSurfaceCacheLighting(SurfaceCacheLightingTexture finalLightingAtlas, uint2 texel,
-    Texture2D<float4> albedoAtlas, Texture2D<float4> emissiveAtlas, float3 directLighting)
+    Texture2D<float4> albedoAtlas, Texture2D<float4> emissiveAtlas, float3 directLighting,
+    float3 indirectLighting = float3(0.0f))
 {
     float3 encodedAlbedo = albedoAtlas.Load(int3(texel, 0)).xyz;
     float3 albedo = encodedAlbedo * encodedAlbedo;
     float3 emissive = emissiveAtlas.Load(int3(texel, 0)).xyz;
-    // CombineFinalLighting, with default diffuse boost and an initially empty indirect atlas.
+    // CombineFinalLighting: fold previousIndirect directly into Surface Cache lighting (UE6 DL-01).
     float3 diffuseLambert = albedo * (1.0f / kPi);
-    float3 finalLighting = directLighting * diffuseLambert + emissive;
+    float3 finalLighting = (directLighting + indirectLighting) * diffuseLambert + emissive;
     finalLighting = max(select(!isFiniteSurfaceCacheValue(finalLighting), 0.0f, finalLighting), 0.0f);
     finalLightingAtlas[texel] = float4(finalLighting, 0.0f);
 }
@@ -367,6 +368,302 @@ void surfaceCacheEncodeDepthMain(uint3 threadID : SV_DispatchThreadID)
         ? encodeSurfaceCacheDepth(1.0f - hardwareDepthAtlas.Load(int3(texel, 0))) : 1.0f;
 }
 
+static const uint kCardTileSize = 8u;
+static const uint kCardTileMaxLights = 8u;
+static const uint kShadowedFlagHasPreviousIndirect = 1u << 0u;
+static const uint kShadowedFlagHasCardUpdates = 1u << 1u;
+static const uint kShadowedFlagUseLightTileCulling = 1u << 2u;
+
+#if defined(METALLIC_SURFACE_CACHE_BUILD_LIGHT_TILES)
+#ifndef METALLIC_SURFACE_CACHE_LIGHT_TILE_GROUP_SIZE
+#define METALLIC_SURFACE_CACHE_LIGHT_TILE_GROUP_SIZE 32
+#endif
+#ifndef METALLIC_SURFACE_CACHE_LIGHT_TILE_WAVE_SIZE
+#define METALLIC_SURFACE_CACHE_LIGHT_TILE_WAVE_SIZE 0
+#endif
+
+static const uint kLightTileGroupSize = METALLIC_SURFACE_CACHE_LIGHT_TILE_GROUP_SIZE;
+
+struct SurfaceCacheBuildLightTilesParams
+{
+    ResourceHandle<Texture2D<float>> depth;
+    SamplerHandle pointSampler;
+    ResourceHandle<StructuredBuffer<SurfaceCacheCard>> cards;
+    ResourceHandle<StructuredBuffer<GPUPunctualLight>> localLights;
+    ResourceHandle<StructuredBuffer<uint>> updateTiles;
+    ResourceHandle<RWStructuredBuffer<uint>> tileLightLists;
+    uint atlasSize;
+    uint tileResolution;
+    uint updateCount;
+    uint tileCount;
+    uint subTilesPerCardAxis;
+    uint maxDispatchX;
+};
+
+groupshared uint gCardLightTileScratch[kLightTileGroupSize];
+
+uint cardLightTileGroupMin(uint groupThreadIndex, uint value)
+{
+    uint waveLaneCount = 1u;
+#if METALLIC_SURFACE_CACHE_LIGHT_TILE_WAVE_SIZE > 0
+    waveLaneCount = WaveGetLaneCount();
+    value = WaveActiveMin(value);
+#endif
+    if (waveLaneCount < kLightTileGroupSize) {
+        GroupMemoryBarrierWithGroupSync();
+        uint waveIndex = groupThreadIndex / waveLaneCount;
+        if (groupThreadIndex % waveLaneCount == 0u) {
+            gCardLightTileScratch[waveIndex] = value;
+        }
+        for (uint stride = kLightTileGroupSize / waveLaneCount / 2u; stride >= 1u; stride /= 2u) {
+            GroupMemoryBarrierWithGroupSync();
+            if (groupThreadIndex < stride) {
+                gCardLightTileScratch[groupThreadIndex] = min(gCardLightTileScratch[groupThreadIndex],
+                    gCardLightTileScratch[groupThreadIndex + stride]);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        value = gCardLightTileScratch[0];
+    }
+    return value;
+}
+
+uint cardLightTileGroupMax(uint groupThreadIndex, uint value)
+{
+    uint waveLaneCount = 1u;
+#if METALLIC_SURFACE_CACHE_LIGHT_TILE_WAVE_SIZE > 0
+    waveLaneCount = WaveGetLaneCount();
+    value = WaveActiveMax(value);
+#endif
+    if (waveLaneCount < kLightTileGroupSize) {
+        GroupMemoryBarrierWithGroupSync();
+        uint waveIndex = groupThreadIndex / waveLaneCount;
+        if (groupThreadIndex % waveLaneCount == 0u) {
+            gCardLightTileScratch[waveIndex] = value;
+        }
+        for (uint stride = kLightTileGroupSize / waveLaneCount / 2u; stride >= 1u; stride /= 2u) {
+            GroupMemoryBarrierWithGroupSync();
+            if (groupThreadIndex < stride) {
+                gCardLightTileScratch[groupThreadIndex] = max(gCardLightTileScratch[groupThreadIndex],
+                    gCardLightTileScratch[groupThreadIndex + stride]);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        value = gCardLightTileScratch[0];
+    }
+    return value;
+}
+
+uint2 cardTileQuadCoord(uint index)
+{
+    return uint2((index & 1u) | ((index & 4u) >> 1u), ((index & 2u) >> 1u) | ((index & 8u) >> 2u));
+}
+
+// UE6 IntersectionUtils.ush SphereIntersectCone (Eberly).
+bool sphereIntersectsSpotCone(float4 sphereCenterRadius, float3 coneOrigin, float3 coneDir, float cosCone, float sinCone)
+{
+    float3 u = coneOrigin - (sphereCenterRadius.w / max(sinCone, 1e-5f)) * coneDir;
+    float3 d = sphereCenterRadius.xyz - u;
+    float dSq = dot(d, d);
+    float e = dot(coneDir, d);
+    if (e > 0.0f && e * e >= dSq * (cosCone * cosCone)) {
+        d = sphereCenterRadius.xyz - coneOrigin;
+        dSq = dot(d, d);
+        e = -dot(coneDir, d);
+        if (e > 0.0f && e * e >= dSq * (sinCone * sinCone)) {
+            return dSq <= sphereCenterRadius.w * sphereCenterRadius.w;
+        }
+        return true;
+    }
+    return false;
+}
+
+uint packCardLightTileSample(float weight, uint lightIndex)
+{
+    float clamped = min(max(weight, 0.0f), 1.0e30f);
+    uint weightBits = max((asuint(clamped) << 1u) & 0xffff0000u, 0x00010000u);
+    return weightBits | (lightIndex & 0xffffu);
+}
+
+void insertCardLightTileSample(inout uint samples[kCardTileMaxLights], uint packed)
+{
+    [unroll]
+    for (uint i = 0u; i < kCardTileMaxLights; ++i) {
+        uint existing = samples[i];
+        if (packed > existing) {
+            samples[i] = packed;
+            packed = existing;
+            if (packed == 0u) { break; }
+        }
+    }
+}
+
+// UE6 LumenSceneDirectLightingCulling.usf fused single-pass BuildLightTilesCS (DL-02):
+// one wave per 8x8 card sub-tile performs GatherRed depth reduction and cooperative Top-K light culling.
+[shader("compute")]
+[numthreads(kLightTileGroupSize, 1, 1)]
+void lumenCardBuildLightTilesMain(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
+{
+    SurfaceCacheBuildLightTilesParams params = getParameters<SurfaceCacheBuildLightTilesParams>();
+    const uint dispatchTileIndex = groupID.y * params.maxDispatchX + groupID.x;
+    if (dispatchTileIndex >= params.tileCount) {
+        return;
+    }
+
+    const uint groupThreadIndex = groupThreadID.x;
+    const uint subTilesPerCard = params.subTilesPerCardAxis * params.subTilesPerCardAxis;
+    const uint cardListIndex = dispatchTileIndex / subTilesPerCard;
+    const uint subTileLinear = dispatchTileIndex % subTilesPerCard;
+    const uint cardIndex = params.updateCount != 0u
+        ? resolveUniform(params.updateTiles)[cardListIndex]
+        : cardListIndex;
+    const uint2 subTileCoord = uint2(subTileLinear % params.subTilesPerCardAxis, subTileLinear / params.subTilesPerCardAxis);
+    const uint tilesPerAxis = params.atlasSize / params.tileResolution;
+    const uint2 cardAtlasOrigin = uint2(cardIndex % tilesPerAxis, cardIndex / tilesPerAxis) * params.tileResolution;
+    const uint2 tileOriginInCard = subTileCoord * kCardTileSize;
+    const uint2 tileEndInCard = min(tileOriginInCard + kCardTileSize, uint2(params.tileResolution));
+    const uint tileBase = (cardIndex * subTilesPerCard + subTileLinear) * (kCardTileMaxLights + 1u);
+
+    float localMinDepth = 1.0f;
+    float localMaxDepth = 0.0f;
+    if (groupThreadIndex < 16u) {
+        const uint2 quadOriginInCard = tileOriginInCard + cardTileQuadCoord(groupThreadIndex) * 2u;
+        Texture2D<float> depthAtlas = resolveUniform(params.depth);
+        if (all(quadOriginInCard + 2u <= params.tileResolution)) {
+            const float2 atlasUV = (float2(cardAtlasOrigin + quadOriginInCard) + 1.0f) / float(params.atlasSize);
+            const float4 depths = depthAtlas.GatherRed(resolveUniform(params.pointSampler), atlasUV);
+            [unroll]
+            for (uint s = 0u; s < 4u; ++s) {
+                if (depths[s] < 1.0f) {
+                    localMinDepth = min(localMinDepth, depths[s]);
+                    localMaxDepth = max(localMaxDepth, depths[s]);
+                }
+            }
+        } else {
+            [unroll]
+            for (uint oy = 0u; oy < 2u; ++oy) {
+                [unroll]
+                for (uint ox = 0u; ox < 2u; ++ox) {
+                    const uint2 localCoord = quadOriginInCard + uint2(ox, oy);
+                    if (all(localCoord < params.tileResolution)) {
+                        const float d = depthAtlas.Load(int3(cardAtlasOrigin + localCoord, 0));
+                        if (d < 1.0f) {
+                            localMinDepth = min(localMinDepth, d);
+                            localMaxDepth = max(localMaxDepth, d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const float minDepth = asfloat(cardLightTileGroupMin(groupThreadIndex, asuint(localMinDepth)));
+    const float maxDepth = asfloat(cardLightTileGroupMax(groupThreadIndex, asuint(localMaxDepth)));
+    RWStructuredBuffer<uint> tileLightLists = resolveUniform(params.tileLightLists);
+    if (minDepth > maxDepth) {
+        if (groupThreadIndex == 0u) {
+            tileLightLists[tileBase] = 0u;
+        }
+        return;
+    }
+
+    const SurfaceCacheCard card = resolveUniform(params.cards)[cardIndex];
+    const float invTileRes = 1.0f / float(params.tileResolution);
+    const float2 uvMin = float2(tileOriginInCard) * invTileRes;
+    const float2 uvMax = float2(tileEndInCard) * invTileRes;
+    // Matches LumenSurfaceCache.slang::surfaceCacheWorldPosition exact sign conventions.
+    const float3 localCenter = float3(
+        card.axisX.w * (uvMin.x + uvMax.x - 1.0f),
+        card.axisY.w * (1.0f - (uvMin.y + uvMax.y)),
+        (1.0f - (minDepth + maxDepth)) * card.axisZ.w);
+    const float3 localExtent = float3(
+        card.axisX.w * (uvMax.x - uvMin.x),
+        card.axisY.w * (uvMax.y - uvMin.y),
+        (maxDepth - minDepth) * card.axisZ.w) + float3(1.0e-4f);
+    const float3 tileWorldCenter = card.origin.xyz + card.axisX.xyz * localCenter.x +
+        card.axisY.xyz * localCenter.y + card.axisZ.xyz * localCenter.z;
+    const float tileBoundingRadius = length(localExtent);
+
+    uint localSamples[kCardTileMaxLights];
+    [unroll]
+    for (uint i = 0u; i < kCardTileMaxLights; ++i) { localSamples[i] = 0u; }
+
+    StructuredBuffer<GPUPunctualLight> localLights = resolveUniform(params.localLights);
+    const uint lightCount = min(punctualLightCount(localLights), 65535u);
+    for (uint lightIndex = groupThreadIndex; lightIndex < lightCount; lightIndex += kLightTileGroupSize) {
+        const GPUPunctualLight light = localLights[lightIndex + 1u];
+        if (light.directionType.w < 0.5f) { continue; }
+        const float intensityLum = max(max(light.colorIntensity.r, light.colorIntensity.g), light.colorIntensity.b) *
+            max(light.colorIntensity.w, 0.0f);
+        if (!(intensityLum > 0.0f)) { continue; }
+
+        const float3 lightPos = light.positionRange.xyz;
+        const float lightRange = light.positionRange.w;
+        const float3 lightRel = lightPos - card.origin.xyz;
+        const float3 lightLocal = float3(dot(lightRel, card.axisX.xyz), dot(lightRel, card.axisY.xyz),
+            dot(lightRel, card.axisZ.xyz));
+        const float3 deltaLocal = max(abs(lightLocal - localCenter) - localExtent, 0.0f);
+        const float boxDistSq = dot(deltaLocal, deltaLocal);
+        if (lightRange > 0.0f && boxDistSq >= lightRange * lightRange) {
+            continue;
+        }
+
+        if (light.directionType.w > 1.5f) {
+            const float outerCos = light.spot.y;
+            const float dirLenSq = dot(light.directionType.xyz, light.directionType.xyz);
+            if (outerCos > 0.001f && dirLenSq > 0.0f) {
+                const float3 lightDir = light.directionType.xyz * rsqrt(dirLenSq);
+                const float coneAxisDist = dot(tileWorldCenter - lightPos, lightDir);
+                const float sinCone = sqrt(saturate(1.0f - outerCos * outerCos));
+                if (coneAxisDist + tileBoundingRadius <= 0.0f ||
+                    (lightRange > 0.0f && coneAxisDist - tileBoundingRadius >= lightRange) ||
+                    !sphereIntersectsSpotCone(float4(tileWorldCenter, tileBoundingRadius), lightPos, lightDir,
+                        outerCos, sinCone)) {
+                    continue;
+                }
+            }
+        }
+
+        float attenuation = 1.0f / max(boxDistSq, 1.0e-6f);
+        if (lightRange > 0.0f) {
+            float ratio = sqrt(boxDistSq) / lightRange;
+            float r2 = ratio * ratio;
+            attenuation *= saturate(1.0f - r2 * r2);
+        }
+        const float3 toLightCenter = lightPos - tileWorldCenter;
+        const float centerDist = length(toLightCenter);
+        const float facing = centerDist > 1.0e-5f ? saturate(dot(card.axisZ.xyz, toLightCenter / centerDist)) : 1.0f;
+        const float weight = intensityLum * attenuation * lerp(0.25f, 1.0f, facing);
+        if (weight > 0.0f) {
+            insertCardLightTileSample(localSamples, packCardLightTileSample(weight, lightIndex));
+        }
+    }
+
+    uint mergedIndices[kCardTileMaxLights];
+    uint mergedCount = 0u;
+    uint cursor = 0u;
+    for (uint iter = 0u; iter < kCardTileMaxLights; ++iter) {
+        const uint candidate = cursor < kCardTileMaxLights ? localSamples[cursor] : 0u;
+        const uint best = cardLightTileGroupMax(groupThreadIndex, candidate);
+        if (best == 0u) {
+            break;
+        }
+        if (candidate == best) {
+            ++cursor;
+        }
+        mergedIndices[mergedCount] = best & 0xffffu;
+        ++mergedCount;
+    }
+
+    if (groupThreadIndex == 0u) {
+        tileLightLists[tileBase] = mergedCount;
+    }
+    if (groupThreadIndex < mergedCount) {
+        tileLightLists[tileBase + 1u + groupThreadIndex] = mergedIndices[groupThreadIndex];
+    }
+}
+#endif
+
 struct SurfaceCacheShadowedLightingParams
 {
     ResourceHandle<Texture2D<float4>> albedo;
@@ -395,12 +692,16 @@ struct SurfaceCacheShadowedLightingParams
     ResourceHandle<SurfaceCacheIrradianceTexture> deterministicIrradiance;
     uint separateLighting;
     SurfaceCacheSunAtmosphereParams atmosphere;
-    uint reserved;
-#if defined(METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS) || defined(METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS)
+    ResourceHandle<Texture2D<float4>> previousIndirect;
+    ResourceHandle<StructuredBuffer<uint>> cardUpdates;
+    ResourceHandle<StructuredBuffer<uint>> tileLightLists;
+    uint flags;
+    float hardwareSunShadowMaxDistance;
+    float farFieldBias;
+#if defined(METALLIC_SURFACE_CACHE_HARDWARE_RAY_QUERY)
     uint64_t scene;
-#endif
-#if defined(METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS)
     uint samplePhase;
+    uint padding;
 #endif
 };
 
@@ -435,7 +736,7 @@ float3 shadowedSurfaceCacheLight(QuantizedGlobalDistanceFieldSampler distanceFie
     return directLighting * shadowFactor;
 }
 
-#if defined(METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS) || defined(METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS)
+#if defined(METALLIC_SURFACE_CACHE_HARDWARE_RAY_QUERY)
 bool traceSurfaceCacheHardwareShadow(RaytracingAccelerationStructure scene, float3 worldPosition,
     float3 direction, float distance, float normalCosine)
 {
@@ -455,6 +756,59 @@ bool traceSurfaceCacheHardwareShadow(RaytracingAccelerationStructure scene, floa
     query.TraceRayInline(scene, rayFlags, 0xffu, ray);
     while (query.Proceed()) {}
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+#endif
+
+#if defined(METALLIC_SURFACE_CACHE_HARDWARE_SUN_SHADOWS)
+bool traceSurfaceCacheHardwareSunShadow(RaytracingAccelerationStructure scene, float3 worldPosition,
+    float3 direction, float maxDistance, float normalCosine)
+{
+    const float surfaceBias = 0.01f;
+    const float slopeScaledSurfaceBias = 2.0f * surfaceBias;
+    RayDesc ray;
+    ray.Origin = worldPosition + direction * (surfaceBias + slopeScaledSurfaceBias * (1.0f - normalCosine));
+    ray.Direction = direction;
+    ray.TMin = 0.0f;
+    ray.TMax = min(kMaxCardShadowTraceDistance, maxDistance);
+
+    // Do not cull front-facing triangles so thin / single-sided geometry casts crisp sun shadows (UE6 DL-04).
+    const uint rayFlags = RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    RayQuery<rayFlags> query;
+    query.TraceRayInline(scene, rayFlags, 0xffu, ray);
+    while (query.Proceed()) {}
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+float3 hardwareShadowedSurfaceCacheSun(RaytracingAccelerationStructure scene,
+    QuantizedGlobalDistanceFieldSampler distanceField,
+    StructuredBuffer<GlobalDistanceFieldDomain> domains, uint clipmapCount,
+    float3 worldPosition, float3 worldNormal, PunctualLightSample sun, bool castsShadow,
+    float maxHardwareDistance, float farFieldBias, bool isFarFieldCard)
+{
+    const float normalCosine = saturate(dot(worldNormal, sun.direction));
+    const float3 directLighting = sun.illuminance * normalCosine;
+    if (!castsShadow || !any(directLighting > 0.0f)) {
+        return directLighting;
+    }
+    if (!isFarFieldCard && maxHardwareDistance > 0.0f &&
+        traceSurfaceCacheHardwareSunShadow(scene, worldPosition, sun.direction, maxHardwareDistance, normalCosine)) {
+        return float3(0.0f);
+    }
+    // UE6 FarFieldBias: fall back to Global SDF beyond near-field TLAS range (or from 0 on far-field cards).
+    const float gdfMinDistance = isFarFieldCard ? 0.0f : max(maxHardwareDistance, farFieldBias);
+    if (gdfMinDistance < kMaxCardShadowTraceDistance) {
+        const float slopeScaledSurfaceBias = 2.0f * kGlobalSDFShadowRayBias;
+        const float voxelSizeRelativeBias = kGlobalSDFShadowRayBias +
+            slopeScaledSurfaceBias * saturate(1.0f - normalCosine);
+        uint hitClipmap;
+        GlobalDistanceFieldTrace result = traceGlobalDistanceFieldClipmaps(distanceField, domains, clipmapCount,
+            worldPosition, sun.direction, gdfMinDistance, kMaxCardShadowTraceDistance, hitClipmap,
+            voxelSizeRelativeBias, 0.0f);
+        if (result.classification == kGlobalDistanceFieldHit) {
+            return float3(0.0f);
+        }
+    }
+    return directLighting;
 }
 #endif
 
@@ -563,21 +917,49 @@ void surfaceCacheShadowedLightingMain(uint3 threadID : SV_DispatchThreadID)
     sun.direction = params.lightDirection.xyz;
     sun.illuminance = surfaceCacheSunIrradiance(params.atmosphere, params.illuminance.xyz, worldPosition);
     sun.distance = kMaxCardShadowTraceDistance;
-    float3 directLighting = shadowedSurfaceCacheLight(distanceField, domains, params.clipmapCount,
-        worldPosition, worldNormal, sun, params.sunCastsShadow != 0u, false);
-    StructuredBuffer<GPUPunctualLight> localLights = resolveUniform(params.localLights);
-#if defined(METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS) || defined(METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS)
+#if defined(METALLIC_SURFACE_CACHE_HARDWARE_RAY_QUERY)
     RaytracingAccelerationStructure scene = resolveAccelerationStructure(params.scene);
 #endif
-    const uint lightCount = punctualLightCount(localLights);
-    for (uint lightIndex = 0u; lightIndex < lightCount; ++lightIndex) {
-        PunctualLightSample light = samplePunctualLight(localLights, lightIndex, worldPosition);
-#if defined(METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS)
-        directLighting += hardwareShadowedSurfaceCacheLight(scene, worldPosition, worldNormal, light);
+#if defined(METALLIC_SURFACE_CACHE_HARDWARE_SUN_SHADOWS)
+    const bool isFarFieldCard = (card.metadata.w & 1u) != 0u;
+    float3 directLighting = hardwareShadowedSurfaceCacheSun(scene, distanceField, domains, params.clipmapCount,
+        worldPosition, worldNormal, sun, params.sunCastsShadow != 0u,
+        params.hardwareSunShadowMaxDistance, params.farFieldBias, isFarFieldCard);
 #else
-        directLighting += shadowedSurfaceCacheLight(distanceField, domains, params.clipmapCount,
-            worldPosition, worldNormal, light, true, true);
+    float3 directLighting = shadowedSurfaceCacheLight(distanceField, domains, params.clipmapCount,
+        worldPosition, worldNormal, sun, params.sunCastsShadow != 0u, false);
 #endif
+    StructuredBuffer<GPUPunctualLight> localLights = resolveUniform(params.localLights);
+    if ((params.flags & kShadowedFlagUseLightTileCulling) != 0u) {
+        const uint subTilesPerCardAxis = (params.tileResolution + kCardTileSize - 1u) / kCardTileSize;
+        const uint2 localTexel = texel - tile * params.tileResolution;
+        const uint2 subTileCoord = localTexel / kCardTileSize;
+        const uint tileSlot = cardIndex * (subTilesPerCardAxis * subTilesPerCardAxis) +
+            subTileCoord.y * subTilesPerCardAxis + subTileCoord.x;
+        const uint tileBase = tileSlot * (kCardTileMaxLights + 1u);
+        StructuredBuffer<uint> tileLightLists = resolveUniform(params.tileLightLists);
+        const uint culledCount = min(tileLightLists[tileBase], kCardTileMaxLights);
+        for (uint i = 0u; i < culledCount; ++i) {
+            const uint lightIndex = tileLightLists[tileBase + 1u + i];
+            PunctualLightSample light = samplePunctualLight(localLights, lightIndex, worldPosition);
+#if defined(METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS)
+            directLighting += hardwareShadowedSurfaceCacheLight(scene, worldPosition, worldNormal, light);
+#else
+            directLighting += shadowedSurfaceCacheLight(distanceField, domains, params.clipmapCount,
+                worldPosition, worldNormal, light, true, true);
+#endif
+        }
+    } else {
+        const uint lightCount = punctualLightCount(localLights);
+        for (uint lightIndex = 0u; lightIndex < lightCount; ++lightIndex) {
+            PunctualLightSample light = samplePunctualLight(localLights, lightIndex, worldPosition);
+#if defined(METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS)
+            directLighting += hardwareShadowedSurfaceCacheLight(scene, worldPosition, worldNormal, light);
+#else
+            directLighting += shadowedSurfaceCacheLight(distanceField, domains, params.clipmapCount,
+                worldPosition, worldNormal, light, true, true);
+#endif
+        }
     }
     if (params.rectLighting.count != 0u) {
 #if defined(METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS)
@@ -595,8 +977,19 @@ void surfaceCacheShadowedLightingMain(uint3 threadID : SV_DispatchThreadID)
     if (params.exportDirectIrradiance != 0u) {
         resolveUniform(params.directIrradiance)[texel] = float4(directLighting, 0.0f);
     }
+    float3 previousIndirect = float3(0.0f);
+    if ((params.flags & kShadowedFlagHasPreviousIndirect) != 0u) {
+        bool resetCard = false;
+        if ((params.flags & kShadowedFlagHasCardUpdates) != 0u) {
+            const uint cardFlags = resolveUniform(params.cardUpdates)[cardIndex];
+            resetCard = (cardFlags & (kLumenCardCaptured | kLumenCardResetLighting)) != 0u;
+        }
+        if (!resetCard) {
+            previousIndirect = resolveUniform(params.previousIndirect).Load(int3(texel, 0)).rgb;
+        }
+    }
     writeSurfaceCacheLighting(finalLightingAtlas, texel, resolveUniform(params.albedo),
-        resolveUniform(params.emissive), directLighting);
+        resolveUniform(params.emissive), directLighting, previousIndirect);
 }
 
 struct SurfaceCacheComposeLightingParams
@@ -618,6 +1011,9 @@ struct SurfaceCacheComposeLightingParams
     uint samplePhase;
     uint exportDirectIrradiance;
     SurfaceCacheRectLightingParams rectLighting;
+    ResourceHandle<Texture2D<float4>> previousIndirect;
+    uint hasPreviousIndirect;
+    uint padding;
 #if defined(METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS)
     uint64_t scene;
 #endif
@@ -677,6 +1073,15 @@ void surfaceCacheComposeLightingMain(uint3 threadID : SV_DispatchThreadID)
     if (params.exportDirectIrradiance != 0u) {
         resolveUniform(params.directIrradiance)[texel] = float4(directLighting, 0.0f);
     }
+    float3 previousIndirect = float3(0.0f);
+    if (params.hasPreviousIndirect != 0u) {
+        uint2 tile = texel / params.tileResolution;
+        uint slot = tile.x + tile.y * (params.atlasSize / params.tileResolution);
+        uint flags = resolveUniform(params.cardUpdates)[slot];
+        if ((flags & (kLumenCardCaptured | kLumenCardResetLighting)) == 0u) {
+            previousIndirect = resolveUniform(params.previousIndirect).Load(int3(texel, 0)).rgb;
+        }
+    }
     writeSurfaceCacheLighting(lightingAtlas, texel, resolveUniform(params.albedo),
-        resolveUniform(params.emissive), directLighting);
+        resolveUniform(params.emissive), directLighting, previousIndirect);
 }

@@ -2,6 +2,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/Core/SceneColorConversion.h"
@@ -32,15 +33,22 @@ constexpr char kLumenSurfaceCacheShaderModule[] = "Features/DistanceField/Surfac
 constexpr uint64_t kCaptureABI = 0x4c554d454e010001ull;
 constexpr uint64_t kResolveABI = 0x4c554d454e010113ull;
 constexpr uint64_t kEncodeDepthABI = 0x4c554d454e010104ull;
-constexpr uint64_t kShadowedLightingABI = 0x4c554d454e010114ull;
-constexpr uint64_t kComposeLightingABI = 0x4c554d454e01010full;
-constexpr uint64_t kHardwarePunctualLightingABI = 0x4c554d454e010115ull;
-constexpr uint64_t kHardwareRectLightingABI = 0x4c554d454e010116ull;
-constexpr uint64_t kHardwareRectComposeABI = 0x4c554d454e010112ull;
-constexpr SlangMacroDefine kHardwareLightingDefines[]{{"METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS", "1"},
-    {"METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS", "1"}};
+constexpr uint64_t kBuildLightTilesABI = 0x4c554d454e010120ull;
+constexpr uint64_t kShadowedLightingABI = 0x4c554d454e010121ull;
+constexpr uint64_t kHardwareLightingABI = 0x4c554d454e010122ull;
+constexpr uint64_t kComposeLightingABI = 0x4c554d454e010123ull;
+constexpr uint64_t kHardwareRectComposeABI = 0x4c554d454e010124ull;
 constexpr uint32_t kGDFDomainStride = 32;
 constexpr uint32_t kCardsPerDispatchRow = 128u;
+constexpr uint32_t kCardTileSize = 8u;
+constexpr uint32_t kCardTileMaxLights = 8u;
+constexpr uint32_t kBuildLightTilesMaxDispatchX = 32768u;
+constexpr uint32_t kDefaultLightTileCullThreshold = 8u;
+constexpr float kDefaultHardwareSunShadowMaxDistance = 50.0f;
+constexpr float kDefaultFarFieldBias = 5.0f;
+constexpr uint32_t kShadowedFlagHasPreviousIndirect = 1u << 0u;
+constexpr uint32_t kShadowedFlagHasCardUpdates = 1u << 1u;
+constexpr uint32_t kShadowedFlagUseLightTileCulling = 1u << 2u;
 constexpr uint32_t kDefaultRectLightSamples = 8u;
 constexpr uint32_t kRectReGIRGridSize = 8u;
 constexpr uint32_t kRectReGIRLightsPerCell = 64u;
@@ -53,6 +61,14 @@ constexpr SamplerDesc kMaterialSampler{
     .addressU = SamplerAddressMode::Repeat,
     .addressV = SamplerAddressMode::Repeat,
     .addressW = SamplerAddressMode::Repeat,
+};
+constexpr SamplerDesc kPointClampSampler{
+    .minFilter = SamplerFilter::Nearest,
+    .magFilter = SamplerFilter::Nearest,
+    .mipFilter = SamplerFilter::Nearest,
+    .addressU = SamplerAddressMode::ClampToEdge,
+    .addressV = SamplerAddressMode::ClampToEdge,
+    .addressW = SamplerAddressMode::ClampToEdge,
 };
 using Float4 = std::array<float, 4>;
 
@@ -116,6 +132,13 @@ struct EncodeDepthParams {
     uint32_t updateCount;
 };
 
+struct BuildLightTilesParams {
+    ShaderSampledImage depth;
+    ShaderSampler pointSampler;
+    ShaderBuffer cards, localLights, updateTiles, tileLightLists;
+    uint32_t atlasSize, tileResolution, updateCount, tileCount, subTilesPerCardAxis, maxDispatchX;
+};
+
 struct alignas(16) ShadowedLightingParams {
     ShaderSampledImage albedo, normal, emissive, depth;
     ShaderStorageImage lighting;
@@ -134,18 +157,19 @@ struct alignas(16) ShadowedLightingParams {
     ShaderStorageImage deterministicIrradiance;
     uint32_t separateLighting;
     SunAtmosphereParams atmosphere;
-    uint32_t reserved;
+    ShaderSampledImage previousIndirect;
+    ShaderBuffer cardUpdates;
+    ShaderBuffer tileLightLists;
+    uint32_t flags;
+    float hardwareSunShadowMaxDistance;
+    float farFieldBias;
 };
 
-struct HardwarePunctualLightingParams {
-    ShadowedLightingParams base;
-    uint64_t scene;
-};
-
-struct HardwareRectLightingParams {
+struct HardwareLightingParams {
     ShadowedLightingParams base;
     uint64_t scene;
     uint32_t samplePhase;
+    uint32_t padding;
 };
 
 struct ComposeLightingParams {
@@ -154,6 +178,9 @@ struct ComposeLightingParams {
     ShaderBuffer cards, cardUpdates, updateTiles;
     uint32_t atlasSize, tileResolution, updateCount, samplePhase, exportDirectIrradiance;
     RectLightingParams rectLighting;
+    ShaderSampledImage previousIndirect;
+    uint32_t hasPreviousIndirect;
+    uint32_t padding;
 };
 
 struct HardwareRectComposeParams {
@@ -168,16 +195,19 @@ static_assert(sizeof(ResolveParams) == 112 && offsetof(ResolveParams, updateTile
     offsetof(ResolveParams, rectLighting) == 72 && offsetof(ResolveParams, deterministicIrradiance) == 92 &&
     offsetof(ResolveParams, atmosphere) == 100);
 static_assert(sizeof(EncodeDepthParams) == 28 && offsetof(EncodeDepthParams, updateTiles) == 20);
-static_assert(sizeof(ShadowedLightingParams) == 160 && offsetof(ShadowedLightingParams, pageTable) == 64 &&
+static_assert(sizeof(BuildLightTilesParams) == 48 && offsetof(BuildLightTilesParams, tileLightLists) == 20 &&
+    offsetof(BuildLightTilesParams, tileCount) == 36);
+static_assert(sizeof(ShadowedLightingParams) == 176 && offsetof(ShadowedLightingParams, pageTable) == 64 &&
     offsetof(ShadowedLightingParams, directIrradiance) == 96 && offsetof(ShadowedLightingParams, updateTiles) == 104 &&
     offsetof(ShadowedLightingParams, rectLighting) == 112 && offsetof(ShadowedLightingParams, deterministicIrradiance) == 132 &&
-    offsetof(ShadowedLightingParams, atmosphere) == 140);
-static_assert(sizeof(HardwarePunctualLightingParams) == 176 && offsetof(HardwarePunctualLightingParams, scene) == 160);
-static_assert(sizeof(HardwareRectLightingParams) == 176 && offsetof(HardwareRectLightingParams, scene) == 160 &&
-    offsetof(HardwareRectLightingParams, samplePhase) == 168);
-static_assert(sizeof(ComposeLightingParams) == 84 && offsetof(ComposeLightingParams, cardUpdates) == 36 &&
-    offsetof(ComposeLightingParams, rectLighting) == 64);
-static_assert(sizeof(HardwareRectComposeParams) == 96 && offsetof(HardwareRectComposeParams, scene) == 88);
+    offsetof(ShadowedLightingParams, atmosphere) == 140 && offsetof(ShadowedLightingParams, previousIndirect) == 152 &&
+    offsetof(ShadowedLightingParams, tileLightLists) == 160 &&
+    offsetof(ShadowedLightingParams, hardwareSunShadowMaxDistance) == 168);
+static_assert(sizeof(HardwareLightingParams) == 192 && offsetof(HardwareLightingParams, scene) == 176 &&
+    offsetof(HardwareLightingParams, samplePhase) == 184);
+static_assert(sizeof(ComposeLightingParams) == 96 && offsetof(ComposeLightingParams, cardUpdates) == 36 &&
+    offsetof(ComposeLightingParams, rectLighting) == 64 && offsetof(ComposeLightingParams, previousIndirect) == 84);
+static_assert(sizeof(HardwareRectComposeParams) == 104 && offsetof(HardwareRectComposeParams, scene) == 96);
 
 struct AtlasLayout {
     uint32_t edge = 128;
@@ -302,8 +332,11 @@ struct RectLightSampling {
 struct CaptureLighting {
     Float4 direction, illuminance;
     bool sunCastsShadow;
+    bool hardwareSunShadows;
     bool hardwarePunctualShadows;
     bool hardwareRectShadows;
+    float hardwareSunShadowMaxDistance = kDefaultHardwareSunShadowMaxDistance;
+    float farFieldBias = kDefaultFarFieldBias;
     std::vector<GPUPunctualLight> punctual;
     std::shared_ptr<IESProfilePublication> iesProfiles;
     std::vector<GPURectLight> rectLights;
@@ -330,7 +363,10 @@ struct CaptureLighting {
     bool sameLights(const CaptureLighting& other) const
     {
         return direction == other.direction && illuminance == other.illuminance &&
-            sunCastsShadow == other.sunCastsShadow && atmosphereRevisions == other.atmosphereRevisions && sameLocalLights(other);
+            sunCastsShadow == other.sunCastsShadow && hardwareSunShadows == other.hardwareSunShadows &&
+            hardwareSunShadowMaxDistance == other.hardwareSunShadowMaxDistance &&
+            farFieldBias == other.farFieldBias && atmosphereRevisions == other.atmosphereRevisions &&
+            sameLocalLights(other);
     }
 
     bool tracesShadows() const
@@ -338,6 +374,28 @@ struct CaptureLighting {
         return (sunCastsShadow && illuminance != Float4{}) || punctual.size() > 1;
     }
 };
+
+struct RadiosityHistoryContent {
+    uint64_t sceneIdentity, sceneContent, transform, visibility, nonSunLighting, environment;
+    bool operator==(const RadiosityHistoryContent&) const = default;
+};
+
+uint32_t selectLightTileWaveOpSize(const DeviceCapabilities& caps)
+{
+    if (!caps.computeSubgroupBallotArithmetic || !caps.computeSubgroupShuffle) { return 0u; }
+    uint32_t waveSize = 0u;
+    if (caps.subgroupSize == 32u) {
+        waveSize = 32u;
+    } else if (caps.subgroupSize == 64u) {
+        waveSize = 64u;
+    } else {
+        return 0u;
+    }
+    const bool boundsValid = (caps.minSubgroupSize == 0u && caps.maxSubgroupSize == 0u) ||
+        (caps.minSubgroupSize <= waveSize && caps.maxSubgroupSize >= waveSize);
+    if (!boundsValid || caps.maxComputeWorkgroupSubgroups < 1u) { return 0u; }
+    return waveSize;
+}
 
 struct PublishedSurfaceCache {
     std::array<uint64_t, 3> atlasAllocations{};
@@ -377,7 +435,7 @@ public:
     }
     RenderGraphSceneDependency sceneDependency() const override
     {
-        if (hardwarePunctualShadows()) {
+        if (usesHardwareRayQuery()) {
             return {.source = RenderGraphSceneSource::Input, .inputs = {"accelerationStructure"},
                 .recompileOnTransform = false};
         }
@@ -391,8 +449,11 @@ public:
 
 private:
     bool shadowedLighting() const;
+    bool hardwareSunShadows() const;
     bool hardwarePunctualShadows() const;
     bool hardwareRectShadows() const;
+    bool usesHardwareRayQuery() const { return hardwarePunctualShadows() || hardwareSunShadows(); }
+    bool asyncCompute() const;
     bool exportDirectIrradiance() const;
     bool persistentCards() const;
     bool objectCardRanges() const;
@@ -409,6 +470,11 @@ private:
     uint32_t maxDirectLightingCardsPerFrame_ = 0;
     uint32_t maxStochasticDirectLightingCardsPerFrame_ = 0;
     uint32_t rectLightSamples_ = kDefaultRectLightSamples;
+    uint32_t lightTileCullThreshold_ = kDefaultLightTileCullThreshold;
+    float hardwareSunShadowMaxDistance_ = kDefaultHardwareSunShadowMaxDistance;
+    float farFieldBias_ = kDefaultFarFieldBias;
+    std::string radiosityHistoryProducer_;
+    std::optional<RadiosityHistoryContent> lastRadiosityHistoryContent_;
     std::unordered_map<int32_t, std::vector<scene::MeshCardBuildRecord>> fields_;
     std::shared_ptr<const CaptureGeometry> captureGeometry_;
     std::shared_ptr<std::optional<PublishedSurfaceCache>> published_;
@@ -419,12 +485,19 @@ private:
     std::unique_ptr<GraphicsPipeline> pipeline_;
     std::array<ComputeKernel, 2> cardLighting_; // Authored and physical Sun, respectively.
     ComputeKernel encodeDepth_;
+    ComputeKernel buildLightTiles_;
     ComputeKernel composeLighting_;
 };
 
 bool LumenSurfaceCachePass::shadowedLighting() const
 {
     const auto property = properties().find("shadowedLighting");
+    return property != properties().end() && property->is_boolean() && property->get<bool>();
+}
+
+bool LumenSurfaceCachePass::hardwareSunShadows() const
+{
+    const auto property = properties().find("hardwareSunShadows");
     return property != properties().end() && property->is_boolean() && property->get<bool>();
 }
 
@@ -437,6 +510,12 @@ bool LumenSurfaceCachePass::hardwarePunctualShadows() const
 bool LumenSurfaceCachePass::hardwareRectShadows() const
 {
     const auto property = properties().find("hardwareRectShadows");
+    return property != properties().end() && property->is_boolean() && property->get<bool>();
+}
+
+bool LumenSurfaceCachePass::asyncCompute() const
+{
+    const auto property = properties().find("asyncCompute");
     return property != properties().end() && property->is_boolean() && property->get<bool>();
 }
 
@@ -468,14 +547,19 @@ RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileCont
 {
     RenderPassReflection reflection;
     const auto layout = readLayout(properties()).value_or(AtlasLayout{});
+    const bool allowAsync = asyncCompute();
+    const auto addAsyncAccess = [&](RenderGraphField& field, RenderGraphResourceAccess access) {
+        if (allowAsync) { field.stageAccess(access, RenderGraphPassKind::Unsafe); }
+    };
     for (size_t i = 0; i < kCaptureFormats.size(); ++i) {
-        reflection.addTextureOutput(kCaptureOutputs[i], "Surface Cache material atlas")
-            .texture2D(layout.edge, layout.edge).colorWrite().stageAccess(RenderGraphResourceAccess::TextureSampleRead)
-            .format = kCaptureFormats[i];
+        auto& field = reflection.addTextureOutput(kCaptureOutputs[i], "Surface Cache material atlas")
+            .texture2D(layout.edge, layout.edge).colorWrite().stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        field.format = kCaptureFormats[i];
+        addAsyncAccess(field, RenderGraphResourceAccess::TextureSampleRead);
     }
-    reflection.addTextureOutput("hardwareDepth", "Reversed-Z card capture depth")
-        .texture2D(layout.edge, layout.edge).depthStencilWrite().stageAccess(RenderGraphResourceAccess::TextureSampleRead)
-        .format = Format::D32Sfloat;
+    auto& hardwareDepth = reflection.addTextureOutput("hardwareDepth", "Reversed-Z card capture depth")
+        .texture2D(layout.edge, layout.edge).depthStencilWrite().stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+    hardwareDepth.format = Format::D32Sfloat;
     auto& depth = reflection.addTextureOutput("depth", "Card depth, with 1 reserved for uncovered texels")
         .texture2D(layout.edge, layout.edge).storageWrite().stageAccess(RenderGraphResourceAccess::TextureStorageWrite);
     depth.format = Format::R16Unorm;
@@ -483,40 +567,76 @@ RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileCont
     const bool useGdfShadows = shadowedLighting();
     if (separateDirectLighting || useGdfShadows) {
         depth.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        addAsyncAccess(depth, RenderGraphResourceAccess::TextureSampleRead);
+    }
+    if (!useGdfShadows) {
+        addAsyncAccess(hardwareDepth, RenderGraphResourceAccess::TextureSampleRead);
+        addAsyncAccess(depth, RenderGraphResourceAccess::TextureStorageWrite);
     }
     if (separateDirectLighting) {
-        reflection.addTextureOutput("deterministicIrradiance", "Direct irradiance before stochastic Rect lighting")
-            .texture2D(layout.edge, layout.edge).storageWrite().stageAccess(RenderGraphResourceAccess::TextureSampleRead)
-            .format = Format::RGBA32Sfloat;
+        auto& det = reflection.addTextureOutput("deterministicIrradiance", "Direct irradiance before stochastic Rect lighting")
+            .texture2D(layout.edge, layout.edge).storageWrite().stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        det.format = Format::RGBA32Sfloat;
+        addAsyncAccess(det, RenderGraphResourceAccess::TextureStorageWrite);
         reflection.addTextureOutput("stochasticDirectHistory", "Accumulated Rect irradiance and batch count")
             .texture2D(layout.edge, layout.edge).storageReadWrite()
             .stageAccess(RenderGraphResourceAccess::TextureStorageReadWrite).format = Format::RGBA32Sfloat;
     }
     if (useGdfShadows) {
-        reflection.addTextureInput("pageTable", "GDF page table").texture3D(0, 0, 0).sampledRead()
-            .stageAccess(RenderGraphResourceAccess::TextureSampleRead).format = Format::R32Uint;
-        reflection.addTextureInput("pageAtlas", "GDF fine page distances").texture3D(0, 0, 0).sampledRead()
-            .stageAccess(RenderGraphResourceAccess::TextureSampleRead).format = Format::R8Unorm;
-        reflection.addTextureInput("coarseMip", "GDF coarse distances").texture3D(0, 0, 0).sampledRead()
-            .stageAccess(RenderGraphResourceAccess::TextureSampleRead).format = Format::R8Unorm;
-        reflection.addBufferInput("domain", "GDF clipmap domains").buffer(0, kGDFDomainStride).storageRead()
+        auto& pt = reflection.addTextureInput("pageTable", "GDF page table").texture3D(0, 0, 0).sampledRead()
+            .stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        pt.format = Format::R32Uint;
+        addAsyncAccess(pt, RenderGraphResourceAccess::TextureSampleRead);
+        auto& pa = reflection.addTextureInput("pageAtlas", "GDF fine page distances").texture3D(0, 0, 0).sampledRead()
+            .stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        pa.format = Format::R8Unorm;
+        addAsyncAccess(pa, RenderGraphResourceAccess::TextureSampleRead);
+        auto& cm = reflection.addTextureInput("coarseMip", "GDF coarse distances").texture3D(0, 0, 0).sampledRead()
+            .stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        cm.format = Format::R8Unorm;
+        addAsyncAccess(cm, RenderGraphResourceAccess::TextureSampleRead);
+        auto& dom = reflection.addBufferInput("domain", "GDF clipmap domains").buffer(0, kGDFDomainStride).storageRead()
             .stageAccess(RenderGraphResourceAccess::BufferStorageRead);
+        addAsyncAccess(dom, RenderGraphResourceAccess::BufferStorageRead);
+
+        const uint32_t subTilesPerCardAxis = (layout.tile + kCardTileSize - 1u) / kCardTileSize;
+        const uint64_t tileListWords = uint64_t(layout.capacity()) * subTilesPerCardAxis * subTilesPerCardAxis *
+            (kCardTileMaxLights + 1u);
+        auto& tileLightLists = reflection.addBufferOutput("cardTileLightLists",
+            "Per-8x8 card sub-tile culled punctual light counts and indices")
+            .buffer(tileListWords * sizeof(uint32_t), sizeof(uint32_t)).bufferLayout("u32").storageReadWrite()
+            .stageAccess(RenderGraphResourceAccess::BufferStorageReadWrite);
+        addAsyncAccess(tileLightLists, RenderGraphResourceAccess::BufferStorageReadWrite);
     }
-    if (hardwarePunctualShadows()) {
-        reflection.addAccelerationStructureInput("accelerationStructure", "Current scene TLAS for card point and spot shadows")
+    if (usesHardwareRayQuery()) {
+        auto& as = reflection.addAccelerationStructureInput("accelerationStructure",
+            "Current scene TLAS for card hardware shadows")
             .accelerationStructureRead().stageAccess(RenderGraphResourceAccess::AccelerationStructureShaderRead);
+        addAsyncAccess(as, RenderGraphResourceAccess::AccelerationStructureShaderRead);
     }
-    reflection.addTextureOutput("lighting", "Scene-linear outgoing radiance")
-        .texture2D(layout.edge, layout.edge).storageWrite().stageAccess(RenderGraphResourceAccess::TextureStorageWrite)
-        .format = Format::RGBA16Sfloat;
+    auto& lightingOut = reflection.addTextureOutput("lighting", "Scene-linear outgoing radiance")
+        .texture2D(layout.edge, layout.edge).storageWrite().stageAccess(RenderGraphResourceAccess::TextureStorageWrite);
+    lightingOut.format = Format::RGBA16Sfloat;
+    addAsyncAccess(lightingOut, RenderGraphResourceAccess::TextureStorageWrite);
     if (exportDirectIrradiance()) {
-        reflection.addTextureOutput("directIrradiance", "Direct light irradiance before the card material response")
-            .texture2D(layout.edge, layout.edge).storageWrite().stageAccess(RenderGraphResourceAccess::TextureStorageWrite)
-            .format = Format::RGBA32Sfloat;
+        auto& directOut = reflection.addTextureOutput("directIrradiance",
+            "Direct light irradiance before the card material response")
+            .texture2D(layout.edge, layout.edge).storageWrite().stageAccess(RenderGraphResourceAccess::TextureStorageWrite);
+        directOut.format = Format::RGBA32Sfloat;
+        addAsyncAccess(directOut, RenderGraphResourceAccess::TextureStorageWrite);
+
+        auto& prevIndirect = reflection.addTextureInput("previousIndirect",
+            "Optional previous-frame Radiosity indirect irradiance for fused lighting combine")
+            .texture2D(layout.edge, layout.edge).sampledRead().setOptional();
+        prevIndirect.matchOutputExtent = false;
+        prevIndirect.format = Format::RGBA16Sfloat;
+        prevIndirect.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        addAsyncAccess(prevIndirect, RenderGraphResourceAccess::TextureSampleRead);
     }
-    reflection.addBufferOutput("cards", "World card boxes and scene object identity in atlas tile order")
+    auto& cardsOut = reflection.addBufferOutput("cards", "World card boxes and scene object identity in atlas tile order")
         .buffer(layout.capacity() * sizeof(SurfaceCard), sizeof(SurfaceCard)).transferWrite()
         .stageAccess(RenderGraphResourceAccess::BufferStorageRead);
+    addAsyncAccess(cardsOut, RenderGraphResourceAccess::BufferStorageRead);
     const auto metadataWords = objectCardRanges() ? kLumenCardSceneRangeBase + layout.capacity() * kLumenCardSceneRangeStride :
         kLumenCardSceneHeaderWords;
     reflection.addBufferOutput("scene", "Card count, tile resolution, scene identity and optional object ranges")
@@ -524,7 +644,10 @@ RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileCont
     if (persistentCards()) {
         auto& cardUpdates = reflection.addBufferOutput("cardUpdates", "Capture, direct lighting, and indirect history invalidation flags per tile")
             .buffer(layout.capacity() * sizeof(uint32_t), sizeof(uint32_t)).bufferLayout("u32").transferWrite();
-        if (separateLighting()) { cardUpdates.stageAccess(RenderGraphResourceAccess::BufferStorageRead); }
+        if (separateLighting() || exportDirectIrradiance()) {
+            cardUpdates.stageAccess(RenderGraphResourceAccess::BufferStorageRead);
+            addAsyncAccess(cardUpdates, RenderGraphResourceAccess::BufferStorageRead);
+        }
         reflection.addBufferOutput("updateStatistics", "Full capture flag, captured cards, and relit cards")
             .buffer(3 * sizeof(uint32_t), sizeof(uint32_t)).bufferLayout("u32").transferWrite();
     }
@@ -561,6 +684,12 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         log = "Surface Cache shadowedLighting must be a boolean";
         return makeError(Error::InvalidArgument);
     }
+    const auto hardwareSunProp = properties().find("hardwareSunShadows");
+    const bool hardwareSun = hardwareSunShadows();
+    if (hardwareSunProp != properties().end() && (!hardwareSunProp->is_boolean() || (hardwareSun && !shadowedLighting()))) {
+        log = "Surface Cache hardwareSunShadows must be a boolean and requires shadowedLighting when enabled";
+        return makeError(Error::InvalidArgument);
+    }
     const auto hardware = properties().find("hardwarePunctualShadows");
     const bool hardwarePunctual = hardwarePunctualShadows();
     if (hardware != properties().end() && (!hardware->is_boolean() || (hardwarePunctual && !shadowedLighting()))) {
@@ -573,9 +702,45 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         log = "Surface Cache hardwareRectShadows must be a boolean and requires hardwarePunctualShadows when enabled";
         return makeError(Error::InvalidArgument);
     }
+    const auto asyncProp = properties().find("asyncCompute");
+    if (asyncProp != properties().end() && !asyncProp->is_boolean()) {
+        log = "Surface Cache asyncCompute must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto sunMaxDistProp = properties().find("hardwareSunShadowMaxDistance");
+    if (sunMaxDistProp != properties().end() && (!sunMaxDistProp->is_number() ||
+        !std::isfinite(sunMaxDistProp->get<double>()) || sunMaxDistProp->get<double>() <= 0.0)) {
+        log = "Surface Cache hardwareSunShadowMaxDistance must be a finite positive number";
+        return makeError(Error::InvalidArgument);
+    }
+    hardwareSunShadowMaxDistance_ = properties().value("hardwareSunShadowMaxDistance", kDefaultHardwareSunShadowMaxDistance);
+    const auto farFieldBiasProp = properties().find("farFieldBias");
+    if (farFieldBiasProp != properties().end() && (!farFieldBiasProp->is_number() ||
+        !std::isfinite(farFieldBiasProp->get<double>()) || farFieldBiasProp->get<double>() < 0.0)) {
+        log = "Surface Cache farFieldBias must be a finite non-negative number";
+        return makeError(Error::InvalidArgument);
+    }
+    farFieldBias_ = properties().value("farFieldBias", kDefaultFarFieldBias);
+    const auto cullThresholdProp = properties().find("lightTileCullThreshold");
+    if (cullThresholdProp != properties().end() && (!cullThresholdProp->is_number_integer() ||
+        cullThresholdProp->get<double>() < 0.0 || cullThresholdProp->get<double>() > UINT32_MAX)) {
+        log = "Surface Cache lightTileCullThreshold must be an unsigned integer";
+        return makeError(Error::InvalidArgument);
+    }
+    lightTileCullThreshold_ = properties().value("lightTileCullThreshold", kDefaultLightTileCullThreshold);
+    radiosityHistoryProducer_.clear();
+    if (const auto producerProp = properties().find("radiosityHistoryProducer"); producerProp != properties().end()) {
+        if (!producerProp->is_string() ||
+            (!producerProp->get_ref<const std::string&>().empty() && !exportDirectIrradiance())) {
+            log = "Surface Cache radiosityHistoryProducer must be a string and requires exportDirectIrradiance when non-empty";
+            return makeError(Error::InvalidArgument);
+        }
+        radiosityHistoryProducer_ = producerProp->get_ref<const std::string&>();
+    }
+    lastRadiosityHistoryContent_.reset();
     const auto caps = context.device->capabilities();
-    if (hardwarePunctual && (!caps.rayQuery || !caps.rayTracingAccelerationStructure)) {
-        log = "Surface Cache hardwarePunctualShadows requires ray queries and scene acceleration structures";
+    if ((hardwarePunctual || hardwareSun) && (!caps.rayQuery || !caps.rayTracingAccelerationStructure)) {
+        log = "Surface Cache hardware shadows require ray queries and scene acceleration structures";
         return makeError(Error::Unsupported);
     }
     const auto persistent = properties().find("persistentCards");
@@ -662,8 +827,11 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         .usesBindlessHeap = true});
     if (!pipeline) { return makeError(pipeline.error()); }
     pipeline_ = std::move(*pipeline);
-    const std::span<const SlangMacroDefine> hardwareDefines{kHardwareLightingDefines};
-    const std::span<const SlangMacroDefine> rectDefines = hardwareRect ? hardwareDefines.last(1) : hardwareDefines.first(0);
+    const SlangMacroDefine rectComposeDefines[]{{"METALLIC_SURFACE_CACHE_HARDWARE_RAY_QUERY", "1"},
+        {"METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS", "1"}};
+    const std::span<const SlangMacroDefine> rectDefines = hardwareRect
+        ? std::span<const SlangMacroDefine>{rectComposeDefines}
+        : std::span<const SlangMacroDefine>{};
     if (separateLighting()) {
         if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
                 {.moduleName = kLumenSurfaceCacheShaderModule, .entryPointName = "surfaceCacheComposeLightingMain",
@@ -682,12 +850,32 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
                     .debugName = "LumenSurfaceCacheEncodeDepth"}, encodeDepth_, log); !r) {
             return r;
         }
+        const uint32_t waveOpSize = selectLightTileWaveOpSize(caps);
+        const SlangMacroDefine lightTileDefines[]{
+            {"METALLIC_SURFACE_CACHE_BUILD_LIGHT_TILES", "1"},
+            {"METALLIC_SURFACE_CACHE_LIGHT_TILE_WAVE_SIZE",
+                waveOpSize == 64u ? "64" : (waveOpSize == 32u ? "32" : "0")},
+            {"METALLIC_SURFACE_CACHE_LIGHT_TILE_GROUP_SIZE", waveOpSize == 64u ? "64" : "32"},
+        };
+        if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
+                {.moduleName = kLumenSurfaceCacheShaderModule, .entryPointName = "lumenCardBuildLightTilesMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = lightTileDefines},
+                {.parameters = parameterAbi<BuildLightTilesParams>(kBuildLightTilesABI),
+                    .debugName = "LumenSurfaceCacheBuildLightTiles"}, buildLightTiles_, log); !r) {
+            return r;
+        }
     }
     const bool useShadows = shadowedLighting();
-    const auto hardwareLighting = hardwareDefines.first(useShadows ? (hardwareRect ? 2u : hardwarePunctual ? 1u : 0u) : 0u);
+    const bool anyHardware = useShadows && (hardwareSun || hardwarePunctual || hardwareRect);
+    std::vector<SlangMacroDefine> hardwareLighting;
+    if (anyHardware) {
+        hardwareLighting.push_back({"METALLIC_SURFACE_CACHE_HARDWARE_RAY_QUERY", "1"});
+        if (hardwareSun) { hardwareLighting.push_back({"METALLIC_SURFACE_CACHE_HARDWARE_SUN_SHADOWS", "1"}); }
+        if (hardwarePunctual) { hardwareLighting.push_back({"METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS", "1"}); }
+        if (hardwareRect) { hardwareLighting.push_back({"METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS", "1"}); }
+    }
     const auto lightingAbi = !useShadows ? parameterAbi<ResolveParams>(kResolveABI) :
-        hardwareRect ? parameterAbi<HardwareRectLightingParams>(kHardwareRectLightingABI) :
-        hardwarePunctual ? parameterAbi<HardwarePunctualLightingParams>(kHardwarePunctualLightingABI) :
+        anyHardware ? parameterAbi<HardwareLightingParams>(kHardwareLightingABI) :
         parameterAbi<ShadowedLightingParams>(kShadowedLightingABI);
     for (bool physical : {true, false}) {
         std::vector<SlangMacroDefine> lightingDefines(hardwareLighting.begin(), hardwareLighting.end());
@@ -703,7 +891,10 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
 
 Result<std::unique_ptr<Buffer>> upload(Device& device, std::span<const std::byte> bytes, BufferUsageBits usage)
 {
-    auto buffer = device.createBuffer({.size = bytes.size(), .usage = usage, .memoryLocation = MemoryLocation::HostUpload});
+    const QueueAccessBits queueAccess = hasFlag(usage, BufferUsageBits::Storage)
+        ? (QueueAccessBits::Graphics | QueueAccessBits::Compute) : QueueAccessBits::Graphics;
+    auto buffer = device.createBuffer({.size = bytes.size(), .usage = usage, .memoryLocation = MemoryLocation::HostUpload,
+        .queueAccess = queueAccess});
     if (!buffer) { return makeError(buffer.error()); }
     void* data = (*buffer)->map();
     if (!data) { return makeError(Error::Failure); }
@@ -944,8 +1135,9 @@ SurfaceCacheUpdate planSurfaceCacheUpdate(const PublishedSurfaceCache* previous,
         (update.fullCapture || changedRectVisibility || !previous->lighting.sameRectLighting(next.lighting));
     const bool continueLighting = !update.fullCapture && !previous->pendingLighting.empty();
     // An opacity-mode edit can change hardware occlusion on other cards.
-    const bool changedShadowMaterials = previous && next.lighting.hardwarePunctualShadows && next.lighting.punctual.size() > 1u &&
-        previous->materials != next.materials;
+    const bool changedShadowMaterials = previous && previous->materials != next.materials &&
+        ((next.lighting.hardwarePunctualShadows && next.lighting.punctual.size() > 1u) ||
+            (next.lighting.hardwareSunShadows && next.lighting.sunCastsShadow && next.lighting.illuminance != Float4{}));
     update.publish = !previous || previous->geometry != next.geometry || previous->materials != next.materials ||
         changedLights || changedNonSunLighting || previous->lighting.clipmapEye != next.lighting.clipmapEye || continueLighting;
     if (!update.publish && !stochastic) { return update; }
@@ -1156,8 +1348,10 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
 
     const auto& geometry = *captureGeometry_;
     const bool shadowed = shadowedLighting();
+    const bool hardwareSun = hardwareSunShadows();
     const bool hardwarePunctual = hardwarePunctualShadows();
     const bool hardwareRect = hardwareRectShadows();
+    const bool anyHardware = hardwareSun || hardwarePunctual;
     const bool separate = maxStochasticDirectLightingCardsPerFrame_ != 0u;
     const bool exportIrradiance = exportDirectIrradiance();
     const auto worldEnvironment = resolveWorldEnvironment(&scene, context.world());
@@ -1168,12 +1362,21 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         .direction = {-sun.direction[0], -sun.direction[1], -sun.direction[2], 0.0f},
         .illuminance = {sun.irradiance[0], sun.irradiance[1], sun.irradiance[2], 0.0f},
         .sunCastsShadow = shadowed && (sun.flags & kGPUCelestialLightCastsShadow) != 0u,
+        .hardwareSunShadows = hardwareSun,
         .hardwarePunctualShadows = hardwarePunctual,
         .hardwareRectShadows = hardwareRect,
+        .hardwareSunShadowMaxDistance = hardwareSunShadowMaxDistance_,
+        .farFieldBias = farFieldBias_,
     }};
-    if (const auto* world = context.world(); world && world->scene() == &scene) {
+    const auto* world = context.world();
+    if (world && world->scene() == &scene) {
         next.nonSunLightingRevision = world->nonSunLightingRevision();
     }
+    const RadiosityHistoryContent currentRadiosityContent{
+        scene.resourceIdentity(), scene.contentRevision(), scene.geometryTransformRevision(),
+        scene.visibilityRevision(), world ? world->nonSunLightingRevision() : 0,
+        world ? world->environmentRevision() : 0,
+    };
     auto& lighting = next.lighting;
     if (physicalSun) {
         lighting.atmosphereRevisions = std::array{worldEnvironment.atmosphereRevision, worldEnvironment.weatherRevision};
@@ -1192,6 +1395,7 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
     TextureHandle pageTable, coarseMip;
     BufferHandle domains;
     uint32_t clipmapCount = 0;
+    bool hasIESProfiles = false;
     if (shadowed) {
         pageTable = context.inputTexture("pageTable");
         coarseMip = context.inputTexture("coarseMip");
@@ -1207,12 +1411,41 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         }
         std::vector<IESProfileAssignment> assignments;
         lighting.punctual = buildPunctualLightRecords(&scene, resolvedLighting, &assignments);
+        hasIESProfiles = !assignments.empty();
         auto profiles = publishIESProfiles(*device_, context.commandBuffer(), lighting.punctual, assignments);
         if (!profiles) { return makeError(profiles.error()); }
         lighting.iesProfiles = std::move(*profiles);
         if (clipmapCount > 1 && context.viewConstants()) {
             const auto& eye = context.viewConstants()->current.eye;
             lighting.clipmapEye = {eye[0], eye[1], eye[2]};
+        }
+    }
+
+    TextureView* previousIndirectView = nullptr;
+    std::string_view previousIndirectResourceName;
+    HistoryTextureRef historyPreviousIndirect{};
+    bool historyPreviousIndirectSelected = false;
+    if (exportIrradiance) {
+        const auto explicitPrevious = context.inputTexture("previousIndirect");
+        if (explicitPrevious.valid()) {
+            const auto& desc = explicitPrevious.desc();
+            if (desc.width != layout_.edge || desc.height != layout_.edge) {
+                spdlog::error("Surface Cache previousIndirect must match atlasSize {}", layout_.edge);
+                return makeError(Error::InvalidArgument);
+            }
+            previousIndirectView = explicitPrevious.view();
+            previousIndirectResourceName = "previousIndirect";
+        } else if (!radiosityHistoryProducer_.empty()) {
+            const auto prev = context.graphHistoryResources().texture(
+                radiosityHistoryProducer_ + ".indirectIrradiance", HistorySlot::Previous);
+            if (prev.valid && prev.desc && prev.desc->width == layout_.edge && prev.desc->height == layout_.edge &&
+                prev.desc->format == Format::RGBA16Sfloat && prev.writtenFrameIndex + 1 == context.frameIndex() &&
+                (published_ || lastRadiosityHistoryContent_ == currentRadiosityContent)) {
+                previousIndirectView = prev.view;
+                previousIndirectResourceName = "historyPreviousIndirect";
+                historyPreviousIndirect = prev;
+                historyPreviousIndirectSelected = true;
+            }
         }
     }
 
@@ -1241,7 +1474,8 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
     const RenderGraphStageUse captureUses[]{{"albedo", Access::TextureColorWrite}, {"normal", Access::TextureColorWrite},
         {"emissive", Access::TextureColorWrite}, {"hardwareDepth", Access::TextureDepthStencilWrite}};
     std::vector<RenderGraphStage> stages;
-    stages.reserve(7);
+    stages.reserve(8);
+    std::vector<RenderGraphTextureImport> importedTextures;
 
     std::unique_ptr<Buffer> cardUpload, sceneUpload, flagsUpload, statisticsUpload;
     if (update.uploadCards) {
@@ -1299,9 +1533,9 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
     const bool captures = update.fullCapture || !update.captureTiles.empty();
     const bool relights = update.fullCapture || !update.lightingTiles.empty();
     const bool composes = separate && (update.fullCapture || !update.compositionTiles.empty());
-    auto* sceneTLAS = hardwarePunctual && (relights || (hardwareRect && composes)) ?
+    auto* sceneTLAS = anyHardware && (relights || (hardwareRect && composes)) ?
         context.inputAccelerationStructure("accelerationStructure") : nullptr;
-    if (hardwarePunctual && (relights || (hardwareRect && composes)) && !sceneTLAS) {
+    if (anyHardware && (relights || (hardwareRect && composes)) && !sceneTLAS) {
         spdlog::error("Surface Cache hardware shadows require a published scene TLAS");
         return makeError(Error::InvalidArgument);
     }
@@ -1337,7 +1571,8 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
     bool publishRectSampling = false;
     uint32_t rectGridPhase = 0u;
     const auto executeAndPublish = [&]() -> Result<> {
-        if (auto result = context.executeStages(stages); !result) { return result; }
+        if (auto result = context.executeStages(stages, {}, importedTextures); !result) { return result; }
+        lastRadiosityHistoryContent_ = currentRadiosityContent;
         if (publishRectSampling) {
             auto transaction = std::make_shared<SubmissionTransaction>(
                 [state = rectSampling_, sampling = rectSampling, rectGridPhase] {
@@ -1431,8 +1666,10 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         }
         return {};
     };
+    const bool canRunLightingAsync = asyncCompute() && context.supportsParallelCompute() &&
+        !hasIESProfiles && !rectSampling;
     std::optional<CardDispatch> lightingDispatch, depthDispatch, compositionDispatch;
-    std::optional<EncodedParameters> resolveEncoded, depthEncoded, shadowedEncoded, compositionEncoded;
+    std::optional<EncodedParameters> resolveEncoded, depthEncoded, buildTilesEncoded, shadowedEncoded, compositionEncoded;
     if (relights) {
         auto dispatch = makeCardDispatch(*device_, layout_, update.lightingTiles, update.fullCapture);
         if (!dispatch) { return makeError(dispatch.error()); }
@@ -1474,9 +1711,21 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         auto encoded = writer.encode(params, kResolveABI);
         if (!encoded) { return makeError(encoded.error()); }
         resolveEncoded = std::move(*encoded);
-        stages.push_back({"Encode depth and shade cards", resolveUses, [&](CommandBuffer& cmd) {
-            return lightingDispatch->record(cardLighting_[physicalSun], cmd, *resolveEncoded, exactRectLightBuffer != nullptr);
-        }});
+        if (canRunLightingAsync) {
+            stages.push_back({"Encode depth and shade cards (async compute)", resolveUses,
+                [&](CommandBuffer&) {
+                    return context.parallelCompute(
+                        [&](CommandBuffer& computeCmd) {
+                            return lightingDispatch->record(cardLighting_[physicalSun], computeCmd, *resolveEncoded,
+                                exactRectLightBuffer != nullptr);
+                        },
+                        [](CommandBuffer&) -> Result<> { return {}; });
+                }, RenderGraphPassKind::Unsafe, true});
+        } else {
+            stages.push_back({"Encode depth and shade cards", resolveUses, [&](CommandBuffer& cmd) {
+                return lightingDispatch->record(cardLighting_[physicalSun], cmd, *resolveEncoded, exactRectLightBuffer != nullptr);
+            }});
+        }
     }
 
     const RenderGraphStageUse encodeDepthUses[]{{"normal", Access::TextureSampleRead},
@@ -1499,15 +1748,58 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         }});
     }
 
+    const RenderGraphStageUse buildTilesUses[]{{"depth", Access::TextureSampleRead},
+        {"cards", Access::BufferStorageRead}, {"cardTileLightLists", Access::BufferStorageWrite}};
     std::vector<RenderGraphStageUse> lightingUses{{"albedo", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"emissive", Access::TextureSampleRead}, {"depth", Access::TextureSampleRead}, {"cards", Access::BufferStorageRead},
         {"pageTable", Access::TextureSampleRead}, {"pageAtlas", Access::TextureSampleRead}, {"coarseMip", Access::TextureSampleRead},
         {"domain", Access::BufferStorageRead}, {lightingOutput, Access::TextureStorageWrite}};
     std::unique_ptr<Buffer> localLights;
+    bool importedHistoryPreviousIndirect = false;
+    const auto ensureHistoryIndirectImported = [&]() {
+        if (historyPreviousIndirectSelected && !importedHistoryPreviousIndirect) {
+            importedTextures.push_back({"historyPreviousIndirect", historyPreviousIndirect.texture,
+                historyPreviousIndirect.view, historyPreviousIndirect.state, ResourceState::ShaderRead});
+            importedHistoryPreviousIndirect = true;
+        }
+    };
+    uint32_t tileGroupsX = 0u, tileGroupsY = 0u;
+    bool useLightTileCulling = false;
     if (relights && shadowed) {
         auto records = upload(*device_, std::as_bytes(std::span(lighting.punctual)), BufferUsageBits::Storage);
         if (!records) { return makeError(records.error()); }
         localLights = std::move(*records);
+
+        const uint32_t punctualCount = lighting.punctual.size() > 1u ? uint32_t(lighting.punctual.size() - 1u) : 0u;
+        const uint32_t subTilesPerCardAxis = (layout_.tile + kCardTileSize - 1u) / kCardTileSize;
+        const uint32_t subTilesPerCard = subTilesPerCardAxis * subTilesPerCardAxis;
+        const uint32_t buildCardCount = lightingDispatch->count != 0u ? lightingDispatch->count
+            : uint32_t(geometry.cardsToDraw.size());
+        const uint32_t lightTileCount = buildCardCount * subTilesPerCard;
+        useLightTileCulling = punctualCount > lightTileCullThreshold_ && lightTileCount > 0u;
+        if (useLightTileCulling) {
+            tileGroupsX = std::min(lightTileCount, kBuildLightTilesMaxDispatchX);
+            tileGroupsY = (lightTileCount + kBuildLightTilesMaxDispatchX - 1u) / kBuildLightTilesMaxDispatchX;
+            ParameterWriter tileWriter(*device_, **registry, frame);
+            BuildLightTilesParams tileParams{
+                .depth = tileWriter.sampledImageHandle(context.outputTexture("depth").view()),
+                .pointSampler = tileWriter.samplerHandle(kPointClampSampler),
+                .cards = tileWriter.buffer(context.outputBuffer("cards").buffer()),
+                .localLights = tileWriter.buffer(localLights.get()),
+                .updateTiles = lightingDispatch->tiles ? tileWriter.buffer(lightingDispatch->tiles.get()) : ShaderBuffer{},
+                .tileLightLists = tileWriter.buffer(context.outputBuffer("cardTileLightLists").buffer()),
+                .atlasSize = layout_.edge,
+                .tileResolution = layout_.tile,
+                .updateCount = lightingDispatch->count,
+                .tileCount = lightTileCount,
+                .subTilesPerCardAxis = subTilesPerCardAxis,
+                .maxDispatchX = kBuildLightTilesMaxDispatchX,
+            };
+            auto encodedTiles = tileWriter.encode(tileParams, kBuildLightTilesABI);
+            if (!encodedTiles) { return makeError(encodedTiles.error()); }
+            buildTilesEncoded = std::move(*encodedTiles);
+        }
+
         ParameterWriter writer(*device_, **registry, frame);
         ShadowedLightingParams params{};
         writer.retain(lighting.iesProfiles);
@@ -1522,28 +1814,81 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         params.distanceSampler = writer.samplerHandle({});
         params.clipmapCount = clipmapCount;
         params.atlasSize = layout_.edge;
+        params.hardwareSunShadowMaxDistance = hardwareSunShadowMaxDistance_;
+        params.farFieldBias = farFieldBias_;
+        if (useLightTileCulling) {
+            params.tileLightLists = writer.buffer(context.outputBuffer("cardTileLightLists").buffer());
+            params.flags |= kShadowedFlagUseLightTileCulling;
+        }
         if (!separate && exportIrradiance) {
             params.directIrradiance = writer.storageImageHandle(context.outputTexture("directIrradiance").view());
             params.exportDirectIrradiance = true;
             lightingUses.push_back({"directIrradiance", Access::TextureStorageWrite});
+            if (previousIndirectView) {
+                params.previousIndirect = writer.sampledImageHandle(previousIndirectView);
+                params.flags |= kShadowedFlagHasPreviousIndirect;
+                ensureHistoryIndirectImported();
+                lightingUses.push_back({previousIndirectResourceName, Access::TextureSampleRead});
+                if (published_) {
+                    params.cardUpdates = writer.buffer(context.outputBuffer("cardUpdates").buffer());
+                    params.flags |= kShadowedFlagHasCardUpdates;
+                    lightingUses.push_back({"cardUpdates", Access::BufferStorageRead});
+                }
+            }
         }
         auto encodeLighting = [&]() -> Result<EncodedParameters> {
-            if (!hardwarePunctual) { return writer.encode(params, kShadowedLightingABI); }
+            if (!anyHardware) { return writer.encode(params, kShadowedLightingABI); }
             lightingUses.push_back({"accelerationStructure", Access::AccelerationStructureShaderRead});
             const uint64_t accelerationStructure = writer.accelerationStructure(sceneTLAS).value;
-            if (hardwareRect) {
-                return writer.encode(HardwareRectLightingParams{params, accelerationStructure, uint32_t(context.frameIndex())},
-                    kHardwareRectLightingABI);
-            }
-            return writer.encode(HardwarePunctualLightingParams{params, accelerationStructure}, kHardwarePunctualLightingABI);
+            return writer.encode(HardwareLightingParams{params, accelerationStructure,
+                uint32_t(context.frameIndex()), 0u}, kHardwareLightingABI);
         };
         auto encoded = encodeLighting();
         if (!encoded) { return makeError(encoded.error()); }
         shadowedEncoded = std::move(*encoded);
-        stages.push_back({hardwarePunctual ? "Shade cards with hardware punctual shadows" : "Shade cards with GDF shadows",
-            lightingUses, [&](CommandBuffer& cmd) {
-            return lightingDispatch->record(cardLighting_[physicalSun], cmd, *shadowedEncoded, true);
-        }});
+
+        if (canRunLightingAsync) {
+            if (useLightTileCulling) {
+                lightingUses.push_back({"cardTileLightLists", Access::BufferStorageReadWrite});
+            }
+            stages.push_back({anyHardware ? "Shade cards with hardware shadows (async compute)"
+                : "Shade cards with GDF shadows (async compute)", lightingUses,
+                [&, useLightTileCulling, tileGroupsX, tileGroupsY](CommandBuffer&) {
+                    return context.parallelCompute(
+                        [&, useLightTileCulling, tileGroupsX, tileGroupsY](CommandBuffer& computeCmd) -> Result<> {
+                            if (useLightTileCulling) {
+                                computeCmd.hostWriteBarrier();
+                                if (auto r = buildLightTiles_.dispatch(computeCmd, *buildTilesEncoded,
+                                        tileGroupsX, tileGroupsY, 1u); !r) {
+                                    return r;
+                                }
+                                const BufferBarrierDesc tileBarrier{
+                                    .buffer = context.outputBuffer("cardTileLightLists").buffer(),
+                                    .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                                };
+                                if (auto r = computeCmd.synchronize({.buffers = {&tileBarrier, 1}}); !r) {
+                                    return r;
+                                }
+                            }
+                            return lightingDispatch->record(cardLighting_[physicalSun], computeCmd, *shadowedEncoded, true);
+                        },
+                        [](CommandBuffer&) -> Result<> { return {}; });
+                }, RenderGraphPassKind::Unsafe, true});
+        } else {
+            if (useLightTileCulling) {
+                stages.push_back({"Build card light tiles", buildTilesUses,
+                    [&, tileGroupsX, tileGroupsY](CommandBuffer& cmd) -> Result<> {
+                        cmd.hostWriteBarrier();
+                        return buildLightTiles_.dispatch(cmd, *buildTilesEncoded, tileGroupsX, tileGroupsY, 1u);
+                    }});
+                lightingUses.push_back({"cardTileLightLists", Access::BufferStorageRead});
+            }
+            stages.push_back({anyHardware ? "Shade cards with hardware shadows" : "Shade cards with GDF shadows",
+                lightingUses, [&](CommandBuffer& cmd) {
+                return lightingDispatch->record(cardLighting_[physicalSun], cmd, *shadowedEncoded, true);
+            }});
+        }
     }
 
     std::vector<RenderGraphStageUse> composeUses{{"albedo", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
@@ -1577,6 +1922,12 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         if (exportIrradiance) {
             params.directIrradiance = writer.storageImageHandle(context.outputTexture("directIrradiance").view());
             composeUses.push_back({"directIrradiance", Access::TextureStorageWrite});
+            if (previousIndirectView) {
+                params.previousIndirect = writer.sampledImageHandle(previousIndirectView);
+                params.hasPreviousIndirect = 1u;
+                ensureHistoryIndirectImported();
+                composeUses.push_back({previousIndirectResourceName, Access::TextureSampleRead});
+            }
         }
         if (hardwareRect) { composeUses.push_back({"accelerationStructure", Access::AccelerationStructureShaderRead}); }
         auto encoded = hardwareRect ?

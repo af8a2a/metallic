@@ -36,6 +36,7 @@ public struct LumenMeshSDFTraceResult
     public float3 normal;
     public bool cardCovered;
     public uint instanceIndex;
+    public float3 geometryWorldNormal;
 };
 
 public struct LumenMeshSDFInstanceMotion
@@ -53,14 +54,22 @@ public float3 lumenMeshSDFPreviousPosition(LumenMeshSDFInstanceMotion motion, fl
 }
 
 float3 sampleLumenMeshSDFRadiance(LumenSurfaceCache cache, MeshDistanceFieldInstance instance,
-    float3 hitPosition, float3 hitNormal, out bool cardCovered)
+    float3 hitPosition, float3 hitNormal, out bool cardCovered, out uint dominantCardIndex)
 {
     // The fixed-resolution atlas uses a single resident tile per card.
     const float surfaceCacheBias = 0.20f; // 20 cm in UE.
     LumenCardSampleAccumulator accumulator = initLumenCardSampleAccumulator();
     sampleLumenMeshCards(cache, instance.indices.z, hitPosition, hitNormal, surfaceCacheBias, accumulator);
-    cardCovered = accumulator.cardIndex != ~0u;
+    dominantCardIndex = accumulator.cardIndex;
+    cardCovered = dominantCardIndex != ~0u;
     return evaluateLumenCardRadiance(accumulator);
+}
+
+float3 sampleLumenMeshSDFRadiance(LumenSurfaceCache cache, MeshDistanceFieldInstance instance,
+    float3 hitPosition, float3 hitNormal, out bool cardCovered)
+{
+    uint dominantCardIndex;
+    return sampleLumenMeshSDFRadiance(cache, instance, hitPosition, hitNormal, cardCovered, dominantCardIndex);
 }
 
 public struct LumenMeshSDFValidationBounds
@@ -138,8 +147,13 @@ public LumenMeshSDFTraceResult traceLumenMeshSDFs(LumenMeshSDFTraceScene scene, 
             const float3 interpolatePosition = input.origin + input.direction * hitDistance;
             result.normal = calculateMeshSDFWorldNormal(scene.meshes, instance, interpolatePosition);
 
+            uint dominantCardIndex;
             result.radiance = sampleLumenMeshSDFRadiance(scene.cache, instance, interpolatePosition, result.normal,
-                result.cardCovered);
+                result.cardCovered, dominantCardIndex);
+            // UE6 ConeTraceMeshSDFsAndInterpolateFromCards (TR-03): expose world-space macro geometry normal.
+            result.geometryWorldNormal = dot(result.normal, result.normal) > 0.0f
+                ? result.normal
+                : (result.cardCovered ? scene.cache.cards[dominantCardIndex].axisZ.xyz : -input.direction);
             result.transparency = 0.0f;
             result.instanceIndex = hitObject;
         }

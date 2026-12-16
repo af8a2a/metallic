@@ -270,10 +270,23 @@ void lumenRadiosityRefreshCardsMain(uint3 thread : SV_DispatchThreadID)
     }
 
     float3 finalLighting = 0.0f;
+#ifdef METALLIC_LUMEN_SURFACE_CACHE_PRECOMBINED_INDIRECT
+    if (active) {
+        if (reset) {
+            if (resolveUniform(params.scene.cardDepth).Load(int3(atlasCoord, 0)) < 1.0f) {
+                finalLighting = loadAndCombineRadiosityLighting(params, atlasCoord, float3(0.0f));
+            }
+        } else {
+            // Surface Cache already folded previousIndirect into input cardLighting (carried in previousIndirect).
+            finalLighting = resolveUniform(params.previousIndirect).Load(int3(atlasCoord, 0)).xyz;
+        }
+    }
+#else
     if (active && resolveUniform(params.scene.cardDepth).Load(int3(atlasCoord, 0)) < 1.0f) {
         const float3 texelRadiance = reset ? float3(0.0f) : indirect[atlasCoord].xyz;
         finalLighting = loadAndCombineRadiosityLighting(params, atlasCoord, texelRadiance);
     }
+#endif
     resolveUniform(params.finalLighting)[atlasCoord] = float4(finalLighting, 0.0f);
 }
 #endif

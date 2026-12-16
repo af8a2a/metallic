@@ -182,6 +182,10 @@ private:
         bool showEmptyMessage);
     void drawViewportPanel();
     void drawLumenDebugViews();
+    void drawLumenBudgetStatsOverlay(const ImVec2& min, const ImVec2& max);
+    void updateLumenProbeTraceCursor(const ImVec2& min, const ImVec2& max);
+    void pollLumenBudgetStats();
+    void recordLumenBudgetStatsReadback(render::CommandBuffer& commands, uint32_t frameSlot);
     render::RenderGraphNode* viewportSliderDebugNode();
     void drawSliderDebugControls();
     bool drawSliderDebugOverlay(const ImVec2& min, const ImVec2& max);
@@ -543,6 +547,35 @@ private:
     bool viewportPreviewValid_ = false;
     bool viewportCompileFailed_ = false;
     uint64_t viewportRealtimeGIScene_ = 0;
+    bool lumenBudgetStatsOpen_ = false;
+    uint32_t autoEnabledDedicatedReflectionRaysNodeId_ = 0;
+    struct LumenBudgetStatsSnapshot {
+        bool surfaceCacheValid = false;
+        uint32_t surfaceCacheFullCapture = 0;
+        uint32_t surfaceCacheCapturedCards = 0;
+        uint32_t surfaceCacheRelitCards = 0;
+        uint32_t surfaceCacheAtlasCapacity = 0;
+        uint32_t surfaceCacheRelightBudget = 0;
+        bool radiosityValid = false;
+        uint32_t radiosityUpdated = 0;
+        uint32_t radiosityResetOrRetired = 0;
+        uint32_t radiosityResidentCards = 0;
+        uint32_t radiosityBudget = 0;
+        bool radianceCacheValid = false;
+        std::array<uint32_t, 8> radianceCacheWords{};
+    };
+    struct LumenBudgetReadbackSlot {
+        std::shared_ptr<render::Buffer> staging;
+        render::GPUCompletionPoint completion;
+        bool pending = false;
+        bool hasSurfaceCache = false;
+        bool hasRadiosity = false;
+        bool hasRadianceCache = false;
+        uint32_t surfaceCacheAtlasCapacity = 0;
+        uint32_t surfaceCacheRelightBudget = 0;
+    };
+    LumenBudgetStatsSnapshot lumenBudgetStats_;
+    std::array<LumenBudgetReadbackSlot, kFrameSlotCount> lumenBudgetReadbackSlots_;
     uint32_t failedPreviewWidth_ = 0;
     uint32_t failedPreviewHeight_ = 0;
     std::string failedPreviewOutput_;

@@ -1,15 +1,25 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ImGuiDisplayShaders.h"
+#include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
+#include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenRadianceCacheStats.h"
+#include "Runtime/Scene/SceneDocument.h"
+#include "Runtime/Scene/SceneLighting.h"
 
 #include <imgui.h>
 #include <backends/imgui_impl_sdl3.h>
 #include <SDL3/SDL.h>
-#include <thread>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <thread>
+#include <vector>
 
 namespace metallic::tests {
 namespace {
@@ -317,6 +327,313 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(ImGuiPlatformQueueTest);
+
+class LumenVisualizeVZ1ToVZ4Test final : public RHITest {
+public:
+    LumenVisualizeVZ1ToVZ4Test() { type = RHITestType::Rendering; name = "lumen_visualize_vz1_vz2_vz4"; }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+        const auto scenePath = root / "Asset/Lumen/CornellBox.metallic_scene.json";
+        const auto graphPath = root / "Pipelines/Samples/lumen_cornell_box.metallic_graph.json";
+        if (!std::filesystem::exists(scenePath) || !std::filesystem::exists(graphPath)) {
+            return RHITestResult::skip("Missing CornellBox scene or lumen_cornell_box graph");
+        }
+
+        render::RenderGraphPreviewRenderer preview;
+        const auto init = metallic::tests::initializeSharedPreview(preview, context.enableValidation);
+        if (render::hasError(init, render::Error::Unsupported)) {
+            return RHITestResult::skip("Lumen visualize test requires bindless graphics support");
+        }
+        if (!init) {
+            return RHITestResult::fail(std::string("Shared preview initialization failed: ") + render::resultToString(init));
+        }
+        const auto& caps = preview.device()->capabilities();
+        if (!caps.bindlessDescriptorHeap || !caps.meshShader || !caps.taskShader || !caps.shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("Lumen visualize test requires bindless mesh/task shader and extended storage formats");
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(scenePath)) {
+            return RHITestResult::fail("Failed to load CornellBox scene: " + document.lastLoadResult().error);
+        }
+        // Give the interior blocks a known emissive signal so cardEmissiveView is cleanly
+        // exercised alongside non-emissive walls from the canonical Cornell Box view.
+        bool updatedBlockEmissive = false;
+        for (size_t matIndex = 0; matIndex < document.materials().size(); ++matIndex) {
+            if (document.materials()[matIndex].name == "Neutral Block") {
+                auto blockMat = document.materials()[matIndex];
+                blockMat.emissiveFactor = float3(0.9f, 0.45f, 0.15f);
+                if (!document.setMaterialProperties(static_cast<int32_t>(matIndex), blockMat)) {
+                    return RHITestResult::fail("Failed to configure Neutral Block emissive material");
+                }
+                updatedBlockEmissive = true;
+                break;
+            }
+        }
+        if (!updatedBlockEmissive) {
+            return RHITestResult::fail("Missing Neutral Block material in CornellBox scene");
+        }
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        scene::PunctualLight pointLight;
+        pointLight.name = "VZ1 Direct Light";
+        pointLight.properties.type = "point";
+        pointLight.properties.intensity = 10.0;
+        pointLight.properties.intensityUnit = scene::LightUnit::Candela;
+        pointLight.properties.range = 10.0;
+        pointLight.position = float3(0.0f, 1.75f, 0.0f);
+        lighting.lights.push_back(pointLight);
+        if (!preview.setLighting(std::move(lighting))) {
+            return RHITestResult::fail("Failed to configure direct test light");
+        }
+
+        render::RenderGraph graph;
+        std::string error;
+        if (!render::loadRenderGraphFromFile(graphPath, graph, error)) {
+            return RHITestResult::fail("Failed to load lumen_cornell_box graph: " + error);
+        }
+
+        constexpr uint32_t kWidth = 192u;
+        constexpr uint32_t kHeight = 112u;
+        render::RenderView view;
+        if (!view.setCameraProperties(graph.viewProperties().at("camera")) ||
+            !view.setRenderResolution(kWidth, kHeight)) {
+            return RHITestResult::fail("Failed to configure Cornell Box RenderView");
+        }
+        view.setTemporalJitter(false);
+        preview.bindRenderView(&view);
+
+        // 1. Verify backward compatibility with no new optional VZ-1/VZ-4 edges connected.
+        graph.markOutput("LumenSceneDebug.scene");
+        graph.markOutput("LumenSceneDebug.overview");
+        graph.markOutput("LumenProbeDebug.placement");
+        graph.markOutput("LumenProbeDebug.probeTraceOverlay");
+        if (!preview.render(graph, kWidth, kHeight, "LumenSceneDebug.overview", false)) {
+            return RHITestResult::fail("Backward-compatible Lumen visualize render failed: " + preview.lastLog());
+        }
+
+        // 2. Wire optional VZ-1 Surface Cache / Radiosity inputs and optional VZ-4 3D trace inputs.
+        if (!graph.addEdge("Radiosity.indirectIrradiance", "LumenSceneDebug.cardIndirect") ||
+            !graph.addEdge("SurfaceCache.albedo", "LumenSceneDebug.cardAlbedo") ||
+            !graph.addEdge("SurfaceCache.directIrradiance", "LumenSceneDebug.cardDirectIrradiance") ||
+            !graph.addEdge("SurfaceCache.emissive", "LumenSceneDebug.cardEmissive") ||
+            !graph.addEdge("Deferred.lumenPosition", "LumenProbeDebug.position") ||
+            !graph.addEdge("Deferred.lumenNormal", "LumenProbeDebug.normal") ||
+            !graph.addEdge("VBuffer.depth", "LumenProbeDebug.sceneDepth")) {
+            return RHITestResult::fail("Failed to wire optional VZ-1 / VZ-4 edges");
+        }
+        auto* gatherNode = graph.findNode("Gather");
+        auto* probeDebugNode = graph.findNode("LumenProbeDebug");
+        if (gatherNode == nullptr || probeDebugNode == nullptr) {
+            return RHITestResult::fail("Missing Gather or LumenProbeDebug node in lumen_cornell_box graph");
+        }
+        auto gatherProps = gatherNode->properties;
+        gatherProps["probeTraceReadback"] = {5, 3, 1, 1};
+        graph.setNodeProperties(gatherNode->id, std::move(gatherProps));
+        if (!graph.addEdge("Gather.probeTraceReadback", "LumenProbeDebug.probeTraceReadback")) {
+            return RHITestResult::fail("Failed to wire Gather.probeTraceReadback -> LumenProbeDebug.probeTraceReadback");
+        }
+        graph.setNodeRuntimeProperty(probeDebugNode->id, "cursorTileX", 5);
+        graph.setNodeRuntimeProperty(probeDebugNode->id, "cursorTileY", 3);
+        graph.setNodeRuntimeProperty(probeDebugNode->id, "probeTraceReadbackTiles",
+            render::RenderGraphProperties::array({5, 3, 1, 1}));
+        graph.setNodeRuntimeProperty(probeDebugNode->id, "lockTraces", false);
+
+        for (const char* output : {
+                "LumenSceneDebug.geometryNormals",
+                "LumenSceneDebug.surfaceCache",
+                "LumenSceneDebug.radiosityNumFrames",
+                "LumenSceneDebug.cardAlbedoView",
+                "LumenSceneDebug.cardDirectView",
+                "LumenSceneDebug.cardEmissiveView",
+                "Temporal.color",
+            }) {
+            graph.markOutput(output);
+        }
+
+        // Render two frames so Radiosity accumulates > 1 frame.
+        if (!preview.render(graph, kWidth, kHeight, "LumenSceneDebug.overview", false) ||
+            !preview.render(graph, kWidth, kHeight, "LumenSceneDebug.overview", false)) {
+            return RHITestResult::fail("VZ-1/VZ-2/VZ-4 multi-frame render failed: " + preview.lastLog());
+        }
+
+        const std::array<std::string_view, 9> readbackNames{
+            "LumenSceneDebug.geometryNormals",
+            "LumenSceneDebug.radiosityNumFrames",
+            "LumenSceneDebug.cardAlbedoView",
+            "LumenSceneDebug.cardDirectView",
+            "LumenSceneDebug.cardEmissiveView",
+            "LumenSceneDebug.overview",
+            "LumenProbeDebug.probeTraceOverlay",
+            "Temporal.color",
+            "LumenSceneDebug.surfaceCache",
+        };
+        std::vector<std::vector<std::byte>> readbackData;
+        std::vector<render::Format> readbackFormats;
+        if (auto r = preview.readbackOutputs(readbackNames, readbackData, &readbackFormats); !r) {
+            return RHITestResult::fail("readbackOutputs failed: " + std::string(render::resultToString(r)));
+        }
+        const size_t pixelCount = size_t(kWidth) * kHeight;
+        if (readbackData[0].size() != pixelCount * 8u ||
+            readbackData[1].size() != pixelCount * 4u ||
+            readbackData[2].size() != pixelCount * 4u ||
+            readbackData[3].size() != pixelCount * 8u ||
+            readbackData[4].size() != pixelCount * 8u ||
+            readbackData[5].size() != pixelCount * 4u ||
+            readbackData[6].size() != pixelCount * 8u ||
+            readbackData[7].size() != pixelCount * 16u ||
+            readbackData[8].size() != pixelCount * 8u) {
+            return RHITestResult::fail("Unexpected readback extent for VZ-1/VZ-2/VZ-4 outputs (expected " +
+                std::to_string(kWidth) + "x" + std::to_string(kHeight) + ", got bytes=" +
+                std::to_string(readbackData[0].size()) + ")");
+        }
+
+        const auto halfToFloat = [](uint16_t h) -> float {
+            const uint32_t exp = (h >> 10u) & 31u;
+            const uint32_t mant = h & 1023u;
+            const float sign = (h & 0x8000u) ? -1.0f : 1.0f;
+            if (exp == 0u) { return sign * float(mant) * 0x1p-24f; }
+            if (exp == 31u) { return 0.0f; }
+            return sign * std::ldexp(float(mant + 1024u), int(exp) - 25);
+        };
+        const auto loadRGBA8 = [](const std::vector<std::byte>& bytes, uint32_t x, uint32_t y) -> std::array<float, 4> {
+            const size_t base = (size_t(y) * kWidth + x) * 4u;
+            return {
+                float(std::to_integer<uint8_t>(bytes[base + 0])) / 255.0f,
+                float(std::to_integer<uint8_t>(bytes[base + 1])) / 255.0f,
+                float(std::to_integer<uint8_t>(bytes[base + 2])) / 255.0f,
+                float(std::to_integer<uint8_t>(bytes[base + 3])) / 255.0f,
+            };
+        };
+        const auto loadRGBA16F = [&](const std::vector<std::byte>& bytes, uint32_t x, uint32_t y) -> std::array<float, 4> {
+            uint16_t raw[4]{};
+            std::memcpy(raw, bytes.data() + (size_t(y) * kWidth + x) * 8u, sizeof(raw));
+            return {halfToFloat(raw[0]), halfToFloat(raw[1]), halfToFloat(raw[2]), halfToFloat(raw[3])};
+        };
+        const auto loadRGBA32F = [](const std::vector<std::byte>& bytes, uint32_t x, uint32_t y) -> std::array<float, 4> {
+            float raw[4]{};
+            std::memcpy(raw, bytes.data() + (size_t(y) * kWidth + x) * 16u, sizeof(raw));
+            return {raw[0], raw[1], raw[2], raw[3]};
+        };
+
+        // Check bRayHit sky separation at a missed corner pixel (0, 0).
+        const auto skyNormal = loadRGBA16F(readbackData[0], 0u, 0u);
+        if (skyNormal[0] != 0.0f || skyNormal[1] != 0.0f || skyNormal[2] != 0.0f) {
+            return RHITestResult::fail("Expected corner pixel (0, 0) to miss Cornell Box geometry");
+        }
+        {
+            const auto skyRad = loadRGBA8(readbackData[1], 0u, 0u);
+            const auto skyAlb = loadRGBA8(readbackData[2], 0u, 0u);
+            const auto skyDir = loadRGBA16F(readbackData[3], 0u, 0u);
+            const auto skyEmi = loadRGBA16F(readbackData[4], 0u, 0u);
+            const bool skyClean =
+                skyRad[0] == 0.0f && skyRad[1] == 0.0f && skyRad[2] == 0.0f &&
+                skyAlb[0] == 0.0f && skyAlb[1] == 0.0f && skyAlb[2] == 0.0f &&
+                skyDir[0] == 0.0f && skyDir[1] == 0.0f && skyDir[2] == 0.0f &&
+                skyEmi[0] == 0.0f && skyEmi[1] == 0.0f && skyEmi[2] == 0.0f;
+            if (!skyClean) {
+                return RHITestResult::fail("VZ-1 sky separation failed: missed ray received attribute encoding");
+            }
+        }
+
+        // Check VZ-1 Mode 24 radiosityNumFrames + attribute views have real signal across hits.
+        uint32_t radiosityHitPixels = 0u;
+        uint32_t albedoHitPixels = 0u;
+        uint32_t directHitPixels = 0u;
+        uint32_t emissiveHitPixels = 0u;
+        uint32_t nonEmissiveAlbedoPixels = 0u;
+        for (uint32_t y = 0u; y < kHeight; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const auto rad = loadRGBA8(readbackData[1], x, y);
+                if (rad[0] > 0.1f && std::abs(rad[0] - rad[1]) < 0.02f && std::abs(rad[1] - rad[2]) < 0.02f) {
+                    ++radiosityHitPixels;
+                }
+                const auto alb = loadRGBA8(readbackData[2], x, y);
+                const bool hasAlbedo = alb[0] + alb[1] + alb[2] > 0.15f;
+                if (hasAlbedo) { ++albedoHitPixels; }
+                const auto dir = loadRGBA16F(readbackData[3], x, y);
+                if (dir[0] + dir[1] + dir[2] > 0.05f) { ++directHitPixels; }
+                const auto emi = loadRGBA16F(readbackData[4], x, y);
+                const float emiSum = emi[0] + emi[1] + emi[2];
+                if (emiSum > 0.1f) { ++emissiveHitPixels; }
+                else if (hasAlbedo && emiSum < 0.01f) { ++nonEmissiveAlbedoPixels; }
+            }
+        }
+        if (radiosityHitPixels < 100u || albedoHitPixels < 100u || directHitPixels < 100u ||
+            emissiveHitPixels < 20u || nonEmissiveAlbedoPixels < 100u) {
+            return RHITestResult::fail("VZ-1 outputs missing expected signal (radiosity=" +
+                std::to_string(radiosityHitPixels) + ", albedo=" + std::to_string(albedoHitPixels) +
+                ", direct=" + std::to_string(directHitPixels) + ", emissive=" + std::to_string(emissiveHitPixels) +
+                ", nonEmissiveAlbedo=" + std::to_string(nonEmissiveAlbedoPixels) + ")");
+        }
+
+        // Check VZ-2 3-Tile overview has non-zero content in all 3 horizontal tiles.
+        constexpr uint32_t kTileMargin = 4u;
+        constexpr uint32_t kTileW = (kWidth - kTileMargin * 4u) / 3u;
+        constexpr uint32_t kTileH = (kHeight - kTileMargin * 4u) / 3u;
+        for (uint32_t tile = 0u; tile < 3u; ++tile) {
+            const uint32_t x0 = tile * kTileW + (tile + 1u) * kTileMargin;
+            uint32_t lit = 0u;
+            for (uint32_t y = kTileMargin + 4u; y < kTileMargin + kTileH - 4u; ++y) {
+                for (uint32_t x = x0 + 4u; x < x0 + kTileW - 4u; ++x) {
+                    const auto px = loadRGBA8(readbackData[5], x, y);
+                    if (px[0] + px[1] + px[2] > 0.08f) { ++lit; }
+                }
+            }
+            if (lit < 20u) {
+                return RHITestResult::fail("VZ-2 3-Tile overview tile " + std::to_string(tile) + " was empty");
+            }
+        }
+
+        // Check VZ-4 depth-tested 3D probe trace overlay drew rays over Temporal.color.
+        const auto countOverlayDiffPixels = [&](const std::vector<std::byte>& overlayBytes,
+            const std::vector<std::byte>& sceneBytes) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t y = 0u; y < kHeight; ++y) {
+                for (uint32_t x = 0u; x < kWidth; ++x) {
+                    const auto ov = loadRGBA16F(overlayBytes, x, y);
+                    const auto sc = loadRGBA32F(sceneBytes, x, y);
+                    if (std::abs(ov[0] - sc[0]) + std::abs(ov[1] - sc[1]) + std::abs(ov[2] - sc[2]) > 0.05f) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+        const uint32_t liveRayPixels = countOverlayDiffPixels(readbackData[6], readbackData[7]);
+        if (liveRayPixels < 20u) {
+            return RHITestResult::fail("VZ-4 3D probe trace overlay drew too few ray pixels (" +
+                std::to_string(liveRayPixels) + ")");
+        }
+
+        // Check VZ-4 lockTraces (IsDrawLocked) preserves frozen rays even after moving cursor to an empty sky tile.
+        graph.setNodeRuntimeProperty(probeDebugNode->id, "lockTraces", true);
+        graph.setNodeRuntimeProperty(probeDebugNode->id, "cursorTileX", 0);
+        graph.setNodeRuntimeProperty(probeDebugNode->id, "cursorTileY", 0);
+        if (!preview.render(graph, kWidth, kHeight, "LumenSceneDebug.overview", false)) {
+            return RHITestResult::fail("VZ-4 locked-frame render failed: " + preview.lastLog());
+        }
+        std::vector<std::vector<std::byte>> lockedData;
+        const std::array<std::string_view, 2> lockedNames{"LumenProbeDebug.probeTraceOverlay", "Temporal.color"};
+        if (auto r = preview.readbackOutputs(lockedNames, lockedData); !r) {
+            return RHITestResult::fail("VZ-4 locked readbackOutputs failed: " + std::string(render::resultToString(r)));
+        }
+        const uint32_t lockedRayPixels = countOverlayDiffPixels(lockedData[0], lockedData[1]);
+        if (lockedRayPixels < 20u) {
+            return RHITestResult::fail("VZ-4 lockTraces did not preserve frozen 3D probe rays (" +
+                std::to_string(lockedRayPixels) + ")");
+        }
+
+        // Verify VZ-3 RadianceCache stats contract layout compiles and matches expected 8 words.
+        render::builtin_pass::LumenRadianceCacheUpdateStats stats{};
+        static_assert(sizeof(stats) == 32u);
+
+        return RHITestResult::pass("VZ-1 Mode 24/attributes/sky separation, VZ-2 3-tile overview, and VZ-4 depth-tested/locked 3D probe rays verified");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(LumenVisualizeVZ1ToVZ4Test);
 
 } // namespace
 } // namespace metallic::tests

@@ -35,6 +35,7 @@ struct LumenRadianceCacheUpdateParams
     uint maxProbesToTrace;
     uint tempProbeCapacity;
     uint filterBatchCount;
+    ResourceHandle<RWStructuredBuffer<uint>> updateStatistics;
 };
 
 struct LumenCompactRadianceCacheMarkParams
@@ -61,6 +62,25 @@ struct LumenExtraRadianceCacheMarkParams
     ResourceHandle<RWStructuredBuffer<uint>> updateState;
     uint width;
     uint height;
+    uint gridResolution;
+    uint clipmapCount;
+};
+
+struct LumenTranslucencyRadianceCacheMarkParams
+{
+    ViewCameraConstants camera;
+    float3 frameJitter;
+    uint clipmapBias;
+    ResourceHandle<Texture2D<float4>> position;
+    ResourceHandle<Texture2D<float>> visibleDepth;
+    ResourceHandle<StructuredBuffer<float4>> gridBuffer;
+    ResourceHandle<StructuredBuffer<LumenRadianceCacheClipmap>> clipmaps;
+    ResourceHandle<RWStructuredBuffer<uint>> indirection;
+    ResourceHandle<RWStructuredBuffer<uint>> updateState;
+    uint gridWidth;
+    uint gridHeight;
+    uint maxSlices;
+    uint tileSize;
     uint gridResolution;
     uint clipmapCount;
 };
@@ -187,10 +207,10 @@ void lumenClearRadianceCacheStateMain(uint3 thread : SV_DispatchThreadID)
     }
 }
 
-void markRadianceCacheWorldPosition(float3 worldPosition, StructuredBuffer<LumenRadianceCacheClipmap> clipmaps,
-    RWStructuredBuffer<uint> indirection, RWStructuredBuffer<uint> state, uint gridResolution, uint clipmapCount)
+void markRadianceCacheWorldPositionInClipmap(float3 worldPosition, uint clipmapIndex,
+    StructuredBuffer<LumenRadianceCacheClipmap> clipmaps, RWStructuredBuffer<uint> indirection,
+    RWStructuredBuffer<uint> state, uint gridResolution, uint clipmapCount)
 {
-    uint clipmapIndex = lumenRadianceClipmapForPosition(worldPosition, clipmaps, 0.0f);
     if (clipmapIndex >= clipmapCount) {
         return;
     }
@@ -210,6 +230,14 @@ void markRadianceCacheWorldPosition(float3 worldPosition, StructuredBuffer<Lumen
             }
         }
     }
+}
+
+void markRadianceCacheWorldPosition(float3 worldPosition, StructuredBuffer<LumenRadianceCacheClipmap> clipmaps,
+    RWStructuredBuffer<uint> indirection, RWStructuredBuffer<uint> state, uint gridResolution, uint clipmapCount)
+{
+    uint clipmapIndex = lumenRadianceClipmapForPosition(worldPosition, clipmaps, 0.0f);
+    markRadianceCacheWorldPositionInClipmap(worldPosition, clipmapIndex, clipmaps, indirection, state,
+        gridResolution, clipmapCount);
 }
 
 // UE MarkRadianceProbesUsedByScreenProbesCS, with world meters from the Deferred receiver texture.
@@ -243,6 +271,86 @@ void lumenMarkExtraRadianceCacheProbesMain(uint3 thread : SV_DispatchThreadID)
     markRadianceCacheWorldPosition(receiver.xyz, resolveUniform(params.clipmaps),
         resolveUniform(params.indirection), resolveUniform(params.updateState),
         params.gridResolution, params.clipmapCount);
+}
+
+// UE6 MarkRadianceProbesUsedByTranslucencyVolumeCS (ShareRadianceCacheWithOpaque + ClipmapBias).
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void lumenMarkTranslucencyVolumeProbesMain(uint3 thread : SV_DispatchThreadID)
+{
+    LumenTranslucencyRadianceCacheMarkParams params = getParameters<LumenTranslucencyRadianceCacheMarkParams>();
+    uint2 cellXY = thread.xy;
+    if (cellXY.x >= params.gridWidth || cellXY.y >= params.gridHeight || params.maxSlices == 0u) {
+        return;
+    }
+    float4 gridZ = params.gridBuffer.index != 0xffffffffu
+        ? resolveUniform(params.gridBuffer)[0]
+        : float4(0.01f, 1.0f, 4.0f, float(params.maxSlices));
+    uint activeSlices = min(uint(gridZ.w), params.maxSlices);
+    if (activeSlices == 0u || gridZ.x <= 0.0f || gridZ.z <= 0.0f) {
+        return;
+    }
+    float maxVisibleDepthCm = 0.0f;
+    if (params.visibleDepth.index != 0xffffffffu) {
+        maxVisibleDepthCm = resolveUniform(params.visibleDepth).Load(int3(cellXY, 0));
+    } else if (params.position.index != 0xffffffffu) {
+        Texture2D<float4> posTex = resolveUniform(params.position);
+        uint2 posSize;
+        posTex.GetDimensions(posSize.x, posSize.y);
+        uint pixelShift = uint(firstbithigh(max(params.tileSize, 1u)));
+        uint footprint = 1u << (max(int(pixelShift) - 1, 0) + 2);
+        uint2 center = min(uint2((float2(cellXY) + 0.5f) * float(1u << pixelShift)), posSize - 1u);
+        uint2 low = (center / footprint) * footprint;
+        uint2 high = min(low + footprint, posSize);
+        float maxDepthM = 0.0f;
+        bool sawSky = false;
+        for (uint py = low.y; py < high.y && !sawSky; ++py) {
+            for (uint px = low.x; px < high.x; ++px) {
+                float d = posTex.Load(int3(px, py, 0)).w;
+                if (d <= 0.0f) {
+                    sawSky = true;
+                    break;
+                }
+                maxDepthM = max(maxDepthM, d);
+            }
+        }
+        maxVisibleDepthCm = (sawSky ? params.camera.clipOrtho.y : maxDepthM) * 100.0f;
+    } else {
+        return;
+    }
+    if (maxVisibleDepthCm <= 0.0f) {
+        return;
+    }
+    // UE6 LumenTranslucencyVolumeLighting.usf:56: disable froxel jitter when ClipmapBias > 0.
+    float3 offset = params.clipmapBias == 0u ? params.frameJitter : float3(0.5f, 0.5f, 0.5f);
+    float2 uv = (float2(cellXY) + offset.xy) / float2(params.gridWidth, params.gridHeight);
+    float2 ndc = (uv * 2.0f - 1.0f) * float2(1.0f, -1.0f);
+    float3 forward = safeNormalize(params.camera.center.xyz - params.camera.eye.xyz, float3(0.0f, 0.0f, -1.0f));
+    float3 right = safeNormalize(cross(forward, safeNormalize(params.camera.upProjection.xyz, float3(0.0f, 1.0f, 0.0f))), float3(1.0f, 0.0f, 0.0f));
+    float3 up = safeNormalize(cross(right, forward), float3(0.0f, 1.0f, 0.0f));
+    float3 raySlope = right * (ndc.x * params.camera.viewport.x) + up * ndc.y;
+    bool ortho = params.camera.upProjection.w > 0.5f;
+    float orthoHalfHeight = params.camera.clipOrtho.z * 0.5f;
+    float tanHalfFov = tan(params.camera.viewport.w * 0.5f);
+
+    StructuredBuffer<LumenRadianceCacheClipmap> clipmaps = resolveUniform(params.clipmaps);
+    RWStructuredBuffer<uint> indirection = resolveUniform(params.indirection);
+    RWStructuredBuffer<uint> updateState = resolveUniform(params.updateState);
+    for (uint z = 0u; z < activeSlices; ++z) {
+        float minVisibleDepthCm = (exp2(max(float(z) - 1.0f, 0.0f) / gridZ.z) - gridZ.y) / gridZ.x;
+        if (minVisibleDepthCm >= maxVisibleDepthCm) {
+            break;
+        }
+        float depthM = ((exp2((float(z) + offset.z) / gridZ.z) - gridZ.y) / gridZ.x) * 0.01f;
+        float halfHeight = ortho ? orthoHalfHeight : depthM * tanHalfFov;
+        float3 worldPosition = params.camera.eye.xyz + forward * depthM + raySlope * halfHeight;
+        uint clipmapIndex = lumenRadianceClipmapForPosition(worldPosition, clipmaps, 0.0f);
+        if (clipmapIndex < params.clipmapCount) {
+            clipmapIndex = min(clipmapIndex + params.clipmapBias, params.clipmapCount - 1u);
+            markRadianceCacheWorldPositionInClipmap(worldPosition, clipmapIndex, clipmaps,
+                indirection, updateState, params.gridResolution, params.clipmapCount);
+        }
+    }
 }
 
 [shader("compute")]
@@ -438,7 +546,8 @@ void lumenSelectRadianceCacheTraceProbesMain(uint3 thread : SV_DispatchThreadID)
         uint prevMinNewCost;
         uint extraCost = probeCost - kDownsampledTraceCost;
         InterlockedAdd(state[kMinNewTraceCost], extraCost, prevMinNewCost);
-        forceDownsample = prevMinNewCost + extraCost > params.probeTraceBudget * kNormalTraceCost;
+        uint effectiveBudget = min(state[kEffectivePriorityBudget], 0xffffffffu / kNormalTraceCost);
+        forceDownsample = prevMinNewCost + extraCost > effectiveBudget * kNormalTraceCost;
     }
 
     InterlockedAdd(state[kSelectedTraceCost], probeCost);
@@ -447,16 +556,20 @@ void lumenSelectRadianceCacheTraceProbesMain(uint3 thread : SV_DispatchThreadID)
     if (traceIndex < params.maxProbesToTrace) {
         LumenRadianceCacheClipmap clipmap = resolveUniform(params.clipmaps)[probeData.clipmapIndex];
         float3 worldPosition = lumenRadianceProbeWorldPosition(probeData.probeCoord, clipmap);
-        // UE6 PackProbeTraceData, LumenRadianceCacheTracingCommon.ush.
+        // UE6 PackProbeTraceData, LumenRadianceCacheTracingCommon.ush (bit 30 = bFirstTrace).
         uint packedTrace = (probeData.clipmapIndex << 24u) | probeIndex;
         packedTrace |= forceDownsample ? 1u << 31u : 0u;
         RWStructuredBuffer<uint2> probeFrames = resolveUniform(params.probeFrames);
         uint2 frames = probeFrames[probeIndex];
+        bool firstTrace = (bucket == 0u) || (params.historyValid == 0u) || (state[kGlobalLightingChange] != 0u);
 #if defined(METALLIC_LUMEN_WRC_HISTORY)
         if (frames.x < params.historyFirstFrame) {
-            packedTrace |= kLumenRadianceResetDirectionHistory;
+            firstTrace = true;
         }
 #endif
+        if (firstTrace) {
+            packedTrace |= kLumenRadianceResetDirectionHistory;
+        }
         resolveUniform(params.traceData)[traceIndex] = float4(worldPosition, asfloat(packedTrace));
         frames.x = params.frameNumber;
         probeFrames[probeIndex] = frames;
@@ -488,6 +601,23 @@ void lumenSetupRadianceCacheDispatchMain()
         writeCacheDispatch(indirectArgs, kFilterDispatchOffset + batch * 6u, filterGroups, filterGroups, batchProbes);
         writeCacheDispatch(indirectArgs, kFilterDispatchOffset + batch * 6u + 3u, borderGroups, borderGroups, batchProbes);
     }
+    // VZ-3: publish 8-word LumenRadianceCacheUpdateStats contract (LumenRadianceCacheStats.h).
+    RWStructuredBuffer<uint> stats = resolveUniform(params.updateStatistics);
+    uint effectiveBudget = min(state[kEffectivePriorityBudget], 0xffffffffu / kNormalTraceCost);
+    uint minNewCostRaw = state[kMinNewTraceCost];
+    uint flags = 0u;
+    if (params.historyValid != 0u) { flags |= 1u << 0u; }
+    if (state[kGlobalLightingChange] != 0u) { flags |= 1u << 1u; }
+    if (allocatedProbes + 1u >= params.maxProbes) { flags |= 1u << 2u; }
+    if (minNewCostRaw > (effectiveBudget * kNormalTraceCost) / 2u) { flags |= 1u << 3u; }
+    stats[0] = allocatedProbes;
+    stats[1] = params.maxProbes;
+    stats[2] = traceProbeCount;
+    stats[3] = params.probeTraceBudget;
+    stats[4] = (minNewCostRaw + kNormalTraceCost - 1u) / kNormalTraceCost;
+    stats[5] = params.maxProbesToTrace;
+    stats[6] = state[kMaxUpdateBucket];
+    stats[7] = flags;
 }
 
 // Sparse 1D freshness mask for progressive/continuation history modes: hides stale probes

@@ -6,6 +6,8 @@
 #include "Runtime/Render/Profiling/NsightEvents.h"
 #include "Runtime/Render/Profiling/TracyProfiler.h"
 #include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenRadianceCacheStats.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenProbePlacement.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Scene/TerrainHeightField.h"
@@ -14,6 +16,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 
@@ -1275,6 +1278,42 @@ void EditorApplication::selectViewportObject(const ImVec2& min, const ImVec2& ma
     sceneSelection_ = selection;
 }
 
+namespace {
+
+constexpr uint64_t kLumenBudgetSurfaceCacheOffset = 0u;
+constexpr uint64_t kLumenBudgetSurfaceCacheBytes = 3u * sizeof(uint32_t);
+constexpr uint64_t kLumenBudgetRadiosityOffset = 16u;
+constexpr uint64_t kLumenBudgetRadiosityBytes = 4u * sizeof(uint32_t);
+constexpr uint64_t kLumenBudgetRadianceCacheOffset = 32u;
+constexpr uint64_t kLumenBudgetRadianceCacheBytes =
+    render::builtin_pass::kLumenRadianceCacheStatsWordCount * sizeof(uint32_t);
+constexpr uint64_t kLumenBudgetStagingBytes = kLumenBudgetRadianceCacheOffset + kLumenBudgetRadianceCacheBytes;
+
+bool lumenPassHasOutput(const render::RenderGraphNode* node, std::string_view fieldName)
+{
+    if (node == nullptr) { return false; }
+    auto pass = render::createRenderGraphPass(node->type);
+    if (pass == nullptr) { return false; }
+    pass->setProperties(effectiveNodeProperties(*node));
+    const render::RenderPassReflection reflection = pass->reflect(render::RenderGraphCompileContext{});
+    for (const auto& field : reflection.fields()) {
+        if (field.visibility == render::RenderGraphFieldVisibility::Output && field.name == fieldName) {
+            return true;
+        }
+    }
+    return false;
+}
+
+render::builtin_pass::LumenRadianceCacheUpdateStats unpackRadianceCacheStats(const std::array<uint32_t, 8>& words)
+{
+    render::builtin_pass::LumenRadianceCacheUpdateStats stats{};
+    static_assert(sizeof(stats) == sizeof(words));
+    std::memcpy(&stats, words.data(), sizeof(stats));
+    return stats;
+}
+
+} // namespace
+
 void EditorApplication::drawLumenDebugViews()
 {
     const auto findPass = [this](std::string_view type) -> const render::RenderGraphNode* {
@@ -1285,24 +1324,77 @@ void EditorApplication::drawLumenDebugViews()
     };
     const auto* scene = findPass("LumenSceneVisualizePass");
     const auto* probes = findPass("LumenProbeVisualizePass");
-    if (scene == nullptr && probes == nullptr) { return; }
+    const auto* gather = findPass("LumenScreenProbeGatherPass");
+    const auto* temporal = findPass("LumenTemporalGatherPass");
+    const auto* reflections = findPass("LumenReflectionPass");
+    const auto* radianceCache = findPass("LumenRadianceCachePass");
+    const auto* surfaceCache = findPass("LumenSurfaceCachePass");
+    const auto* radiosity = findPass("LumenRadiosityPass");
+    if (scene == nullptr && probes == nullptr && gather == nullptr && temporal == nullptr &&
+        reflections == nullptr && radianceCache == nullptr && surfaceCache == nullptr && radiosity == nullptr) {
+        return;
+    }
+    if (render::detail::usesSceneRealtimeGI(renderGraph_) && viewportRealtimeGIScene_ == 0) {
+        return;
+    }
+
+    bool anyBudgetAlert = false;
+    if (lumenBudgetStatsOpen_) {
+        if (lumenBudgetStats_.radianceCacheValid) {
+            const auto rc = unpackRadianceCacheStats(lumenBudgetStats_.radianceCacheWords);
+            anyBudgetAlert = anyBudgetAlert || rc.atlasSaturated() || rc.budgetPressured() ||
+                (rc.maxNumProbes > 0u && rc.allocatedProbes >= rc.maxNumProbes - 1u) ||
+                (rc.traceBudget > 0u && (rc.minNewProbeTraceCost > rc.traceBudget / 2u || rc.tracedProbes > rc.traceBudget));
+        }
+        if (lumenBudgetStats_.radiosityValid && lumenBudgetStats_.radiosityBudget > 0u) {
+            anyBudgetAlert = anyBudgetAlert ||
+                lumenBudgetStats_.radiosityUpdated >= lumenBudgetStats_.radiosityBudget ||
+                lumenBudgetStats_.radiosityResetOrRetired >= lumenBudgetStats_.radiosityBudget;
+        }
+        if (lumenBudgetStats_.surfaceCacheValid) {
+            anyBudgetAlert = anyBudgetAlert ||
+                (lumenBudgetStats_.surfaceCacheRelightBudget > 0u &&
+                    lumenBudgetStats_.surfaceCacheRelitCards >= lumenBudgetStats_.surfaceCacheRelightBudget) ||
+                (lumenBudgetStats_.surfaceCacheAtlasCapacity > 0u &&
+                    lumenBudgetStats_.surfaceCacheCapturedCards >= lumenBudgetStats_.surfaceCacheAtlasCapacity);
+        }
+    }
 
     ImGui::SameLine();
-    if (ImGui::Button("Lumen")) { ImGui::OpenPopup("Lumen Debug Views"); }
-    ImGui::SetItemTooltip("Preview the Lumen Scene, probe traces and indirect lighting");
+    if (anyBudgetAlert) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.18f, 0.18f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.80f, 0.24f, 0.24f, 1.0f));
+    }
+    if (ImGui::Button(anyBudgetAlert ? "Lumen (!)" : "Lumen")) { ImGui::OpenPopup("Lumen Debug Views"); }
+    if (anyBudgetAlert) { ImGui::PopStyleColor(2); }
+    ImGui::SetItemTooltip(anyBudgetAlert
+        ? "Lumen budget/saturation warning active! Click to inspect views or toggle Lumen Budget Stats."
+        : "Preview the Lumen Scene, probe traces, reflections, indirect lighting and GPU budgets");
     if (!ImGui::BeginPopup("Lumen Debug Views")) { return; }
 
-    const auto view = [this](const render::RenderGraphNode* node, std::string_view field, const char* label,
-                          const char* tooltip = nullptr) {
+    const auto restoreAutoDedicatedReflections = [this]() {
+        if (autoEnabledDedicatedReflectionRaysNodeId_ == 0u) { return; }
+        if (renderGraph_.findNode(autoEnabledDedicatedReflectionRaysNodeId_) != nullptr) {
+            renderGraph_.setNodeRuntimeProperty(
+                autoEnabledDedicatedReflectionRaysNodeId_, "exportDedicatedReflectionRays", false);
+            renderGraph_.markDirty();
+        }
+        autoEnabledDedicatedReflectionRaysNodeId_ = 0u;
+    };
+
+    const auto view = [this, &restoreAutoDedicatedReflections](const render::RenderGraphNode* node,
+                          std::string_view field, const char* label, const char* tooltip = nullptr) {
         if (node == nullptr) { return; }
         auto output = render::makeRenderGraphFieldName(node->name, field);
         if (ImGui::MenuItem(label, nullptr, activePreviewOutput_ == output)) {
+            restoreAutoDedicatedReflections();
             setActivePreviewOutput(std::move(output));
         }
         if (tooltip != nullptr) { ImGui::SetItemTooltip("%s", tooltip); }
     };
     const auto presentation = renderGraph_.presentationOutputName();
     if (!presentation.empty() && ImGui::MenuItem("Final Output", nullptr, activePreviewOutput_ == presentation)) {
+        restoreAutoDedicatedReflections();
         if (graphExecutor_ != nullptr && graphExecutor_->compiled() &&
             ((scene != nullptr && graphExecutor_->outputResource(render::makeRenderGraphFieldName(scene->name, "scene"))) ||
              (probes != nullptr && graphExecutor_->outputResource(render::makeRenderGraphFieldName(probes->name, "placement"))))) {
@@ -1310,15 +1402,38 @@ void EditorApplication::drawLumenDebugViews()
         }
         setActivePreviewOutput(presentation);
     }
-    ImGui::Separator();
-    view(scene, "scene", "Lumen Scene");
-    view(scene, "geometryNormals", "Geometry Normals");
-    view(scene, "surfaceCache", "Surface Cache", "Magenta marks a geometry hit with missing card coverage.");
+
+    if (scene != nullptr) {
+        ImGui::SeparatorText("Lumen Scene");
+        view(scene, "overview", "Overview (3-Tile)",
+            "Geometry Normals, Lumen Scene, and Surface Cache in UE6 rounded 3-tile layout.");
+        view(scene, "scene", "Lumen Scene");
+        view(scene, "geometryNormals", "Geometry Normals");
+        view(scene, "surfaceCache", "Surface Cache", "Magenta marks a geometry hit with missing card coverage.");
+        view(scene, "radiosityNumFrames", "Radiosity Num Frames (Mode 24)",
+            "Radiosity accumulated frame count (0..4) with 1/8-texel UV grid overlay. Connect cardIndirect.");
+        view(scene, "cardAlbedoView", "Surface Cache Albedo",
+            "Encoded Surface Cache diffuse albedo at software trace hits (sky separated).");
+        view(scene, "cardDirectView", "Surface Cache Direct Irradiance",
+            "Surface Cache direct irradiance at software trace hits (sky separated).");
+        view(scene, "cardEmissiveView", "Surface Cache Emissive",
+            "Surface Cache emissive radiance at software trace hits (sky separated).");
+    }
+
     if (probes != nullptr) {
-        ImGui::Separator();
+        ImGui::SeparatorText("Screen Probes & 3D Traces");
         view(probes, "placement", "Probe Placement", "Yellow marks uniform probes. Magenta marks adaptive probes.");
         view(probes, "traceSource", "Probe Trace Source", "Red marks Screen, green Mesh SDF, blue GDF, and cyan World Radiance Cache.\n"
             "Orange marks unavailable GDF, violet partial coverage, and magenta the step limit.");
+        view(probes, "probeTraceOverlay", "3D Probe Traces (Cursor)",
+            "Depth-tested 3D probe rays at the cursor tile (press L in viewport to freeze/unlock).\n"
+            "Red=Screen, Green=MeshSDF, Blue=GDF, Cyan=WRC, Amber=Miss.");
+        const auto probeProps = effectiveNodeProperties(*probes);
+        bool locked = probeProps.value("lockTraces", false);
+        if (ImGui::MenuItem("Lock 3D Probe Traces", "L", &locked)) {
+            renderGraph_.setNodeRuntimeProperty(probes->id, "lockTraces", locked);
+        }
+        ImGui::SetItemTooltip("Freeze the captured 3D probe rays in world space so you can orbit the camera around them.");
         view(probes, "rawRadiance", "Raw Probe Radiance");
         view(probes, "filteredRadiance", "Filtered Probe Radiance");
         view(probes, "hitDistance", "Probe Hit Distance", "Black to white over the Distance Range (4 m by default).");
@@ -1338,13 +1453,406 @@ void EditorApplication::drawLumenDebugViews()
             }
             ImGui::EndMenu();
         }
-        ImGui::Separator();
-        view(findPass("LumenScreenProbeGatherPass"), "indirectDiffuse", "Final Gather");
-        view(findPass("LumenTemporalGatherPass"), "indirectDiffuse", "Temporal GI");
         view(probes, "historyWeightView", "History Weight");
     }
-    view(findPass("LumenRadianceCachePass"), "cacheRadiance", "World Radiance Cache Atlas");
+
+    if (gather != nullptr || temporal != nullptr || reflections != nullptr) {
+        ImGui::SeparatorText("Gather, Temporal & Reflections");
+        view(gather, "indirectDiffuse", "Final Gather");
+        view(temporal, "indirectDiffuse", "Temporal GI");
+        if (temporal != nullptr && lumenPassHasOutput(temporal, "fastUpdateAmount")) {
+            view(temporal, "fastUpdateAmount", "Fast Update Amount",
+                "Current diffuse fast-update amount before applying temporal history.");
+        }
+        if (probes == nullptr && temporal != nullptr) {
+            view(temporal, "historyWeight", "Temporal History Weight");
+        }
+        if (reflections != nullptr) {
+            const auto dedicatedOutput = render::makeRenderGraphFieldName(reflections->name, "dedicatedReflectionRays");
+            if (ImGui::MenuItem("Dedicated Reflection Rays", nullptr, activePreviewOutput_ == dedicatedOutput)) {
+                const auto reflProps = effectiveNodeProperties(*reflections);
+                if (!reflProps.value("exportDedicatedReflectionRays", false)) {
+                    renderGraph_.setNodeRuntimeProperty(reflections->id, "exportDedicatedReflectionRays", true);
+                    renderGraph_.markDirty();
+                    autoEnabledDedicatedReflectionRaysNodeId_ = reflections->id;
+                }
+                setActivePreviewOutput(dedicatedOutput);
+            }
+            ImGui::SetItemTooltip("Shows pixels tracing dedicated reflection rays (Red=active reflection ray, Gray=diffuse base).");
+        }
+    }
+
+    if (radianceCache != nullptr || surfaceCache != nullptr || radiosity != nullptr) {
+        ImGui::SeparatorText("Caches & Budgets");
+        view(radianceCache, "cacheRadiance", "World Radiance Cache Atlas");
+        view(surfaceCache, "lighting", "Surface Cache Lighting Atlas");
+        view(surfaceCache, "albedo", "Surface Cache Albedo Atlas");
+        view(radiosity, "indirectIrradiance", "Radiosity Indirect Atlas");
+        ImGui::Separator();
+        bool statsOpen = lumenBudgetStatsOpen_;
+        if (ImGui::MenuItem("Lumen Budget Stats", nullptr, &statsOpen)) {
+            lumenBudgetStatsOpen_ = statsOpen;
+            if (lumenBudgetStatsOpen_ && graphExecutor_ != nullptr && graphExecutor_->compiled()) {
+                for (const auto* node : {surfaceCache, radiosity, radianceCache}) {
+                    if (node == nullptr || !lumenPassHasOutput(node, "updateStatistics")) { continue; }
+                    const auto field = render::makeRenderGraphFieldName(node->name, "updateStatistics");
+                    if (!graphExecutor_->isExportedOutput(field)) {
+                        renderGraph_.markDirty();
+                        break;
+                    }
+                }
+            }
+        }
+        ImGui::SetItemTooltip("Async zero-stall GPU readback of Radiance Cache, Radiosity, and Surface Cache budgets with UE6 red threshold warnings.");
+    }
     ImGui::EndPopup();
+}
+
+void EditorApplication::pollLumenBudgetStats()
+{
+    for (auto& slot : lumenBudgetReadbackSlots_) {
+        if (!slot.pending || !slot.staging) { continue; }
+        if (slot.completion.valid()) {
+            if (slot.completion.isCancelled()) {
+                slot.pending = false;
+                continue;
+            }
+            if (!slot.completion.isComplete()) {
+                continue;
+            }
+        }
+        slot.staging->invalidate();
+        const auto* bytes = static_cast<const uint8_t*>(slot.staging->map());
+        if (bytes != nullptr) {
+            if (slot.hasSurfaceCache) {
+                uint32_t words[3]{};
+                std::memcpy(words, bytes + kLumenBudgetSurfaceCacheOffset, kLumenBudgetSurfaceCacheBytes);
+                lumenBudgetStats_.surfaceCacheValid = true;
+                lumenBudgetStats_.surfaceCacheFullCapture = words[0];
+                lumenBudgetStats_.surfaceCacheCapturedCards = words[1];
+                lumenBudgetStats_.surfaceCacheRelitCards = words[2];
+                lumenBudgetStats_.surfaceCacheAtlasCapacity = slot.surfaceCacheAtlasCapacity;
+                lumenBudgetStats_.surfaceCacheRelightBudget = slot.surfaceCacheRelightBudget;
+            } else {
+                lumenBudgetStats_.surfaceCacheValid = false;
+            }
+            if (slot.hasRadiosity) {
+                uint32_t words[4]{};
+                std::memcpy(words, bytes + kLumenBudgetRadiosityOffset, kLumenBudgetRadiosityBytes);
+                lumenBudgetStats_.radiosityValid = true;
+                lumenBudgetStats_.radiosityUpdated = words[0];
+                lumenBudgetStats_.radiosityResetOrRetired = words[1];
+                lumenBudgetStats_.radiosityResidentCards = words[2];
+                lumenBudgetStats_.radiosityBudget = words[3];
+            } else {
+                lumenBudgetStats_.radiosityValid = false;
+            }
+            if (slot.hasRadianceCache) {
+                std::memcpy(lumenBudgetStats_.radianceCacheWords.data(),
+                    bytes + kLumenBudgetRadianceCacheOffset, kLumenBudgetRadianceCacheBytes);
+                lumenBudgetStats_.radianceCacheValid = true;
+            } else {
+                lumenBudgetStats_.radianceCacheValid = false;
+            }
+            slot.staging->unmap();
+        }
+        slot.pending = false;
+    }
+}
+
+void EditorApplication::recordLumenBudgetStatsReadback(render::CommandBuffer& commands, uint32_t frameSlot)
+{
+    pollLumenBudgetStats();
+    if (!lumenBudgetStatsOpen_ || device_ == nullptr || graphExecutor_ == nullptr || !graphExecutor_->compiled()) {
+        return;
+    }
+    auto& slot = lumenBudgetReadbackSlots_[frameSlot % kFrameSlotCount];
+    if (slot.pending) {
+        return;
+    }
+
+    const auto findPass = [this](std::string_view type) -> const render::RenderGraphNode* {
+        for (const auto& node : renderGraph_.nodes()) {
+            if (node.type == type) { return &node; }
+        }
+        return nullptr;
+    };
+    const auto* surfaceCache = findPass("LumenSurfaceCachePass");
+    const auto* radiosity = findPass("LumenRadiosityPass");
+    const auto* radianceCache = findPass("LumenRadianceCachePass");
+
+    if (!slot.staging) {
+        auto created = device_->createBuffer(render::BufferDesc{
+            .size = kLumenBudgetStagingBytes,
+            .usage = render::BufferUsageBits::TransferDestination,
+            .memoryLocation = render::MemoryLocation::HostReadback,
+        });
+        if (!created) { return; }
+        slot.staging = std::move(*created);
+    }
+
+    const auto copyStats = [&](const render::RenderGraphNode* node, uint64_t dstOffset, uint64_t byteCount) -> bool {
+        if (node == nullptr) { return false; }
+        const std::string fieldName = render::makeRenderGraphFieldName(node->name, "updateStatistics");
+        if (!graphExecutor_->isExportedOutput(fieldName)) { return false; }
+        const auto* resource = graphExecutor_->outputResource(fieldName);
+        if (resource == nullptr || resource->type != render::RenderGraphResourceType::Buffer ||
+            resource->buffer == nullptr || resource->bufferDesc.size < byteCount ||
+            !render::hasFlag(resource->bufferDesc.usage, render::BufferUsageBits::TransferSource)) {
+            return false;
+        }
+        if (!graphExecutor_->transitionOutput(commands, fieldName, render::ResourceState::TransferSource)) {
+            return false;
+        }
+        const auto srcSlice = resource->buffer->slice({0u, byteCount});
+        const auto dstSlice = slot.staging->slice({dstOffset, byteCount});
+        if (!srcSlice || !dstSlice) { return false; }
+        return bool(commands.copyBuffer(*srcSlice, *dstSlice));
+    };
+
+    slot.hasSurfaceCache = copyStats(surfaceCache, kLumenBudgetSurfaceCacheOffset, kLumenBudgetSurfaceCacheBytes);
+    if (slot.hasSurfaceCache && surfaceCache != nullptr) {
+        const auto props = effectiveNodeProperties(*surfaceCache);
+        const uint32_t atlasSize = std::max(props.value("atlasSize", 512u), 1u);
+        const uint32_t tileRes = std::max(props.value("tileResolution", 32u), 1u);
+        const uint32_t tilesPerAxis = atlasSize / tileRes;
+        slot.surfaceCacheAtlasCapacity = tilesPerAxis * tilesPerAxis;
+        const uint32_t maxStochastic = props.value("maxStochasticDirectLightingCardsPerFrame", 0u);
+        const uint32_t maxDirect = props.value("maxDirectLightingCardsPerFrame", 0u);
+        slot.surfaceCacheRelightBudget = maxStochastic > 0u ? maxStochastic : maxDirect;
+    } else {
+        slot.surfaceCacheAtlasCapacity = 0u;
+        slot.surfaceCacheRelightBudget = 0u;
+    }
+    slot.hasRadiosity = copyStats(radiosity, kLumenBudgetRadiosityOffset, kLumenBudgetRadiosityBytes);
+    slot.hasRadianceCache = copyStats(radianceCache, kLumenBudgetRadianceCacheOffset, kLumenBudgetRadianceCacheBytes);
+
+    if (slot.hasSurfaceCache || slot.hasRadiosity || slot.hasRadianceCache) {
+        const render::BufferBarrierDesc hostBarrier{
+            .buffer = slot.staging.get(),
+            .before = {render::PipelineStageBits::Transfer, render::AccessBits::TransferWrite},
+            .after = {render::PipelineStageBits::Host, render::AccessBits::HostRead},
+            .range = {0u, kLumenBudgetStagingBytes},
+        };
+        if (commands.synchronize({.buffers = {&hostBarrier, 1}}) && commands.retainResource(slot.staging)) {
+            slot.completion = frameSlots_[frameSlot % kFrameSlotCount].context.completion();
+            slot.pending = true;
+        }
+    }
+}
+
+void EditorApplication::drawLumenBudgetStatsOverlay(const ImVec2& min, const ImVec2& max)
+{
+    if (!lumenBudgetStatsOpen_) { return; }
+    pollLumenBudgetStats();
+
+    const auto hasPass = [this](std::string_view type) {
+        return std::ranges::any_of(renderGraph_.nodes(),
+            [type](const auto& node) { return node.type == type; });
+    };
+    const bool hasRC = hasPass("LumenRadianceCachePass");
+    const bool hasRad = hasPass("LumenRadiosityPass");
+    const bool hasSC = hasPass("LumenSurfaceCachePass");
+    if (!hasRC && !hasRad && !hasSC) { return; }
+    if (render::detail::usesSceneRealtimeGI(renderGraph_) && viewportRealtimeGIScene_ == 0) { return; }
+
+    struct StatLine {
+        std::string text;
+        ImU32 color;
+    };
+    const ImU32 kNormal = IM_COL32(226, 232, 240, 255);
+    const ImU32 kMuted = IM_COL32(150, 162, 180, 255);
+    const ImU32 kWarn = IM_COL32(250, 204, 21, 255);
+    const ImU32 kAlert = IM_COL32(255, 86, 86, 255);
+    const ImU32 kSection = IM_COL32(125, 196, 255, 255);
+
+    std::vector<StatLine> lines;
+    bool anyAlert = false;
+    char buf[160]{};
+
+    if (hasRC) {
+        lines.push_back({"Radiance Cache", kSection});
+        if (lumenBudgetStats_.radianceCacheValid) {
+            const auto rc = unpackRadianceCacheStats(lumenBudgetStats_.radianceCacheWords);
+            const bool atlasAlert = rc.atlasSaturated() || (rc.maxNumProbes > 0u && rc.allocatedProbes >= rc.maxNumProbes - 1u);
+            const bool minCostAlert = rc.budgetPressured() || (rc.traceBudget > 0u && rc.minNewProbeTraceCost > rc.traceBudget / 2u);
+            const bool tracedAlert = rc.traceBudget > 0u && rc.tracedProbes > rc.traceBudget;
+            const bool tracedWarn = !tracedAlert && rc.traceBudget > 0u && rc.tracedProbes >= (rc.traceBudget * 3u) / 4u;
+            anyAlert = anyAlert || atlasAlert || minCostAlert || tracedAlert;
+
+            const float pct = rc.maxNumProbes > 0u ? 100.0f * float(rc.allocatedProbes) / float(rc.maxNumProbes) : 0.0f;
+            std::snprintf(buf, sizeof(buf), "  Probes: %u / %u (%.1f%%)%s",
+                rc.allocatedProbes, rc.maxNumProbes, pct, atlasAlert ? " [SATURATED]" : "");
+            lines.push_back({buf, atlasAlert ? kAlert : kNormal});
+
+            std::snprintf(buf, sizeof(buf), "  Traced: %u / %u (max %u)%s",
+                rc.tracedProbes, rc.traceBudget, rc.maxProbesToTrace, tracedAlert ? " [OVER]" : "");
+            lines.push_back({buf, tracedAlert ? kAlert : (tracedWarn ? kWarn : kNormal)});
+
+            std::snprintf(buf, sizeof(buf), "  MinNewCost: %u | Bucket: %u%s",
+                rc.minNewProbeTraceCost, rc.priorityBucket, minCostAlert ? " [PRESSURE]" : "");
+            lines.push_back({buf, minCostAlert ? kAlert : kNormal});
+
+            std::snprintf(buf, sizeof(buf), "  History: %s | GlobalLight: %s",
+                rc.historyValid() ? "Valid" : "Reset",
+                rc.globalLightingChanged() ? "Refreshing" : "Steady");
+            lines.push_back({buf, rc.globalLightingChanged() ? kWarn : kMuted});
+        } else {
+            lines.push_back({"  Waiting for async counter readback...", kMuted});
+        }
+    }
+
+    if (hasRad) {
+        lines.push_back({"Radiosity", kSection});
+        if (lumenBudgetStats_.radiosityValid) {
+            const bool budgetSat = lumenBudgetStats_.radiosityBudget > 0u &&
+                lumenBudgetStats_.radiosityUpdated >= lumenBudgetStats_.radiosityBudget;
+            const bool resetAlert = lumenBudgetStats_.radiosityBudget > 0u &&
+                lumenBudgetStats_.radiosityResetOrRetired >= lumenBudgetStats_.radiosityBudget;
+            const bool resetWarn = !resetAlert && lumenBudgetStats_.radiosityResidentCards > 0u &&
+                lumenBudgetStats_.radiosityResetOrRetired > lumenBudgetStats_.radiosityResidentCards / 4u;
+            anyAlert = anyAlert || budgetSat || resetAlert;
+
+            std::snprintf(buf, sizeof(buf), "  Updated: %u / %u | Resident: %u%s",
+                lumenBudgetStats_.radiosityUpdated, lumenBudgetStats_.radiosityBudget,
+                lumenBudgetStats_.radiosityResidentCards, budgetSat ? " [BUDGET]" : "");
+            lines.push_back({buf, budgetSat ? kAlert : kNormal});
+
+            std::snprintf(buf, sizeof(buf), "  Reset/Retired: %u%s",
+                lumenBudgetStats_.radiosityResetOrRetired, resetAlert ? " [OVERFLOW]" : "");
+            lines.push_back({buf, resetAlert ? kAlert : (resetWarn ? kWarn : kNormal)});
+        } else {
+            lines.push_back({"  Requires persistentCards=true", kMuted});
+        }
+    }
+
+    if (hasSC) {
+        lines.push_back({"Surface Cache", kSection});
+        if (lumenBudgetStats_.surfaceCacheValid) {
+            const bool relightSat = lumenBudgetStats_.surfaceCacheRelightBudget > 0u &&
+                lumenBudgetStats_.surfaceCacheRelitCards >= lumenBudgetStats_.surfaceCacheRelightBudget;
+            const bool capSat = lumenBudgetStats_.surfaceCacheAtlasCapacity > 0u &&
+                lumenBudgetStats_.surfaceCacheCapturedCards >= lumenBudgetStats_.surfaceCacheAtlasCapacity;
+            anyAlert = anyAlert || relightSat || capSat;
+
+            if (lumenBudgetStats_.surfaceCacheRelightBudget > 0u) {
+                std::snprintf(buf, sizeof(buf), "  Captured: %u | Relit: %u / %u%s",
+                    lumenBudgetStats_.surfaceCacheCapturedCards, lumenBudgetStats_.surfaceCacheRelitCards,
+                    lumenBudgetStats_.surfaceCacheRelightBudget, (relightSat || capSat) ? " [BUDGET]" : "");
+            } else {
+                std::snprintf(buf, sizeof(buf), "  Captured: %u | Relit: %u%s",
+                    lumenBudgetStats_.surfaceCacheCapturedCards, lumenBudgetStats_.surfaceCacheRelitCards,
+                    capSat ? " [FULL]" : "");
+            }
+            lines.push_back({buf, (relightSat || capSat) ? kAlert : kNormal});
+
+            std::snprintf(buf, sizeof(buf), "  Full Capture: %s",
+                lumenBudgetStats_.surfaceCacheFullCapture != 0u ? "YES" : "No");
+            lines.push_back({buf, lumenBudgetStats_.surfaceCacheFullCapture != 0u ? kWarn : kMuted});
+        } else {
+            lines.push_back({"  Requires persistentCards=true", kMuted});
+        }
+    }
+
+    const float pad = 10.0f * mainScale_;
+    const float lineHeight = ImGui::GetTextLineHeightWithSpacing();
+    const char* title = anyAlert ? "Lumen Budget Stats [ALERT]" : "Lumen Budget Stats";
+    float maxTextWidth = ImGui::CalcTextSize(title).x;
+    for (const auto& line : lines) {
+        maxTextWidth = std::max(maxTextWidth, ImGui::CalcTextSize(line.text.c_str()).x);
+    }
+    const float boxWidth = maxTextWidth + pad * 2.0f;
+    const float boxHeight = pad * 2.0f + lineHeight * float(lines.size() + 1u) + 4.0f * mainScale_;
+    const ImVec2 boxMax(max.x - 12.0f * mainScale_, min.y + 12.0f * mainScale_ + boxHeight);
+    const ImVec2 boxMin(std::max(min.x + 12.0f * mainScale_, boxMax.x - boxWidth), min.y + 12.0f * mainScale_);
+
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->AddRectFilled(boxMin, boxMax, IM_COL32(10, 13, 18, 212), 6.0f * mainScale_);
+    drawList->AddRect(boxMin, boxMax, anyAlert ? kAlert : IM_COL32(72, 86, 108, 220), 6.0f * mainScale_, 0,
+        (anyAlert ? 2.0f : 1.0f) * mainScale_);
+
+    float y = boxMin.y + pad;
+    drawList->AddText(ImVec2(boxMin.x + pad, y), anyAlert ? kAlert : IM_COL32(240, 245, 255, 255), title);
+    y += lineHeight + 2.0f * mainScale_;
+    drawList->AddLine(ImVec2(boxMin.x + pad, y - 3.0f * mainScale_),
+        ImVec2(boxMax.x - pad, y - 3.0f * mainScale_), IM_COL32(68, 78, 96, 180));
+    for (const auto& line : lines) {
+        drawList->AddText(ImVec2(boxMin.x + pad, y), line.color, line.text.c_str());
+        y += lineHeight;
+    }
+}
+
+void EditorApplication::updateLumenProbeTraceCursor(const ImVec2& min, const ImVec2& max)
+{
+    const auto* previewNode = findRenderGraphNodeForOutput(renderGraph_, activePreviewOutput_);
+    if (previewNode == nullptr || previewNode->type != "LumenProbeVisualizePass") { return; }
+    if (activePreviewOutput_ != render::makeRenderGraphFieldName(previewNode->name, "probeTraceOverlay")) { return; }
+
+    const uint32_t renderWidth = viewportView_.renderWidth(viewportTextureWidth_);
+    const uint32_t renderHeight = viewportView_.renderHeight(viewportTextureHeight_);
+    const uint32_t probeWidth = std::max(render::builtin_pass::lumenScreenProbeTiles(renderWidth), 1u);
+    const uint32_t probeHeight = std::max(render::builtin_pass::lumenScreenProbeTiles(renderHeight), 1u);
+
+    const auto props = effectiveNodeProperties(*previewNode);
+    bool locked = props.value("lockTraces", false);
+    const ImGuiIO& io = ImGui::GetIO();
+    if (viewportHovered_ && !io.WantTextInput && !io.KeyCtrl && !io.KeyAlt &&
+        ImGui::IsKeyPressed(ImGuiKey_L, false)) {
+        locked = !locked;
+        renderGraph_.setNodeRuntimeProperty(previewNode->id, "lockTraces", locked);
+    }
+
+    int tileX = props.value("cursorTileX", -1);
+    int tileY = props.value("cursorTileY", -1);
+    if (tileX < 0 || tileX >= int(probeWidth)) { tileX = int(probeWidth / 2u); }
+    if (tileY < 0 || tileY >= int(probeHeight)) { tileY = int(probeHeight / 2u); }
+
+    const float imageW = std::max(max.x - min.x, 1.0f);
+    const float imageH = std::max(max.y - min.y, 1.0f);
+    const bool cameraDragging = viewportCameraDragButton_ != kNoViewportCameraDragButton ||
+        ImGui::IsMouseDown(ImGuiMouseButton_Right) || ImGui::IsMouseDown(ImGuiMouseButton_Middle) || io.KeyAlt;
+    if (!locked && viewportHovered_ && !cameraDragging && !ImGuizmo::IsUsingAny()) {
+        const float u = std::clamp((io.MousePos.x - min.x) / imageW, 0.0f, 0.999999f);
+        const float v = std::clamp((io.MousePos.y - min.y) / imageH, 0.0f, 0.999999f);
+        const int nextTileX = std::clamp(int(u * float(renderWidth)) / int(render::builtin_pass::kLumenScreenProbeDownsampleFactor),
+            0, int(probeWidth) - 1);
+        const int nextTileY = std::clamp(int(v * float(renderHeight)) / int(render::builtin_pass::kLumenScreenProbeDownsampleFactor),
+            0, int(probeHeight) - 1);
+        if (nextTileX != tileX || nextTileY != tileY) {
+            tileX = nextTileX;
+            tileY = nextTileY;
+            renderGraph_.setNodeRuntimeProperty(previewNode->id, "cursorTileX", tileX);
+            renderGraph_.setNodeRuntimeProperty(previewNode->id, "cursorTileY", tileY);
+        }
+    }
+
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    if (!locked && renderWidth > 0u && renderHeight > 0u) {
+        const float tileScale = float(render::builtin_pass::kLumenScreenProbeDownsampleFactor);
+        const ImVec2 tileMin(
+            min.x + (float(tileX) * tileScale / float(renderWidth)) * imageW,
+            min.y + (float(tileY) * tileScale / float(renderHeight)) * imageH);
+        const ImVec2 tileMax(
+            min.x + (std::min(float(tileX + 1) * tileScale, float(renderWidth)) / float(renderWidth)) * imageW,
+            min.y + (std::min(float(tileY + 1) * tileScale, float(renderHeight)) / float(renderHeight)) * imageH);
+        drawList->AddRect(tileMin, tileMax, IM_COL32(255, 235, 80, 220), 0.0f, 0, 1.5f * mainScale_);
+    }
+
+    char statusBuf[128]{};
+    std::snprintf(statusBuf, sizeof(statusBuf), "3D Probe Traces | Tile (%d, %d) | %s",
+        tileX, tileY, locked ? "LOCKED (L to unlock)" : "LIVE (L to lock)");
+    const char* legend = "Red: Screen  |  Green: MeshSDF  |  Blue: GDF  |  Cyan: WRC  |  Amber: Miss";
+    const float pad = 8.0f * mainScale_;
+    const float lineH = ImGui::GetTextLineHeightWithSpacing();
+    const float boxW = std::max(ImGui::CalcTextSize(statusBuf).x, ImGui::CalcTextSize(legend).x) + pad * 2.0f;
+    const float boxH = pad * 2.0f + lineH * 2.0f;
+    const ImVec2 boxMin(min.x + 12.0f * mainScale_, std::max(min.y + 12.0f * mainScale_, max.y - 12.0f * mainScale_ - boxH));
+    const ImVec2 boxMax(boxMin.x + boxW, boxMin.y + boxH);
+    drawList->AddRectFilled(boxMin, boxMax, IM_COL32(10, 13, 18, 210), 5.0f * mainScale_);
+    drawList->AddRect(boxMin, boxMax, locked ? IM_COL32(250, 204, 21, 230) : IM_COL32(80, 96, 120, 210), 5.0f * mainScale_);
+    drawList->AddText(ImVec2(boxMin.x + pad, boxMin.y + pad),
+        locked ? IM_COL32(250, 204, 21, 255) : IM_COL32(235, 240, 248, 255), statusBuf);
+    drawList->AddText(ImVec2(boxMin.x + pad, boxMin.y + pad + lineH), IM_COL32(180, 192, 210, 255), legend);
 }
 
 void EditorApplication::drawViewportPanel()
@@ -1636,6 +2144,10 @@ void EditorApplication::drawViewportPanel()
             drawViewportGizmo(min, max);
             drawViewportGizmoBounds(min, max);
         }
+    }
+    if (hasRhiPreview) {
+        updateLumenProbeTraceCursor(min, max);
+        drawLumenBudgetStatsOverlay(min, max);
     }
 
     if (loadingScene) {
@@ -1936,6 +2448,19 @@ bool EditorApplication::updateViewportPreview(uint32_t width, uint32_t height)
     std::string log;
     render::RenderGraphCompileOptions compileOptions;
     compileOptions.extraOutputs.push_back(previewOutput);
+    if (lumenBudgetStatsOpen_ && !(render::detail::usesSceneRealtimeGI(renderGraph_) && realtimeGIScene == 0)) {
+        for (const auto& node : renderGraph_.nodes()) {
+            if (node.type != "LumenSurfaceCachePass" && node.type != "LumenRadiosityPass" &&
+                node.type != "LumenRadianceCachePass") {
+                continue;
+            }
+            if (!lumenPassHasOutput(&node, "updateStatistics")) { continue; }
+            const std::string statsOutput = render::makeRenderGraphFieldName(node.name, "updateStatistics");
+            if (std::ranges::find(compileOptions.extraOutputs, statsOutput) == compileOptions.extraOutputs.end()) {
+                compileOptions.extraOutputs.push_back(statsOutput);
+            }
+        }
+    }
     compileOptions.enablePreviewOutputAccess = true;
     const char* textureAliasing = std::getenv("METALLIC_RENDER_GRAPH_TEXTURE_ALIASING");
     compileOptions.enableTextureAliasing = textureAliasing != nullptr && std::string_view(textureAliasing) == "1";
@@ -1998,6 +2523,12 @@ void EditorApplication::destroyViewportDescriptor()
 void EditorApplication::destroyViewportTexture()
 {
     destroyViewportDescriptor();
+    for (auto& slot : lumenBudgetReadbackSlots_) {
+        slot.pending = false;
+        slot.completion = {};
+        slot.staging.reset();
+    }
+    lumenBudgetStats_ = {};
     historyResources_.invalidateAll();
     viewportTextureWidth_ = 0;
     viewportTextureHeight_ = 0;
@@ -2055,6 +2586,8 @@ bool EditorApplication::renderGraphPreview()
         viewportPreviewNeedsRender_ = false;
         return false;
     }
+
+    recordLumenBudgetStatsReadback(*frame.commandBuffer, currentFrameSlot_);
 
     renderGraph_.clearDirty();
     viewportPreviewNeedsRender_ = false;

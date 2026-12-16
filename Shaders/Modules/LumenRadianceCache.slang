@@ -7,6 +7,37 @@ public static const uint kLumenRadianceInvalidProbe = 0xffffffffu;
 public static const uint kLumenRadianceUsedProbe = 0xfffffffeu;
 public static const uint kLumenRadianceResetDirectionHistory = 1u << 30u;
 
+// UE6 LumenRadianceCacheInterpolation.ush:207-246, R16_UINT depth + orientation metadata.
+public struct LumenProbeDepth
+{
+    public float hitDistance;
+    public bool hit;
+    public bool frontface;
+    public bool twoSided;
+};
+
+public uint encodeLumenProbeDepth(LumenProbeDepth depth)
+{
+    if (!depth.hit) {
+        return 0xffffu;
+    }
+    float clamped = clamp(depth.hitDistance, 0.0f, 65503.0f);
+    uint encoded = packHalf2x16(float2(clamped, 0.0f)) & 0x7ffeu;
+    encoded |= depth.frontface ? 0x8000u : 0u;
+    encoded |= depth.twoSided ? 0x1u : 0u;
+    return encoded;
+}
+
+public LumenProbeDepth decodeLumenProbeDepth(uint encoded)
+{
+    LumenProbeDepth depth;
+    depth.hit = encoded != 0xffffu;
+    depth.frontface = (encoded & 0x8000u) != 0u;
+    depth.twoSided = (encoded & 0x1u) != 0u;
+    depth.hitDistance = depth.hit ? unpackHalf2x16ToFloat(encoded & 0x7ffeu).x : 65503.0f;
+    return depth;
+}
+
 // UE6 LumenRadianceCacheUpdate.ush, FAllocatedProbeData packed into uint2 per atlas slot.
 public struct LumenAllocatedProbeData
 {
@@ -41,11 +72,26 @@ public LumenAllocatedProbeData decodeLumenAllocatedProbeData(uint2 packed)
 public struct LumenRadianceCacheClipmap
 {
     public float4 cornerAndCellSize;
-    // Minimum ray distance, reciprocal fade size, reprojection radius scale, squared supersample distance.
+    // Minimum ray distance, reciprocal fade size, reprojection radius scale, atlas probes along Y (0 falls back to layout.w).
     public float4 traceSettings;
-    // Grid resolution, clipmap count, trace resolution, number of atlas probes on one axis.
+    // Grid resolution, clipmap count, trace resolution, power-of-two atlas probes along X.
     public uint4 layout;
 };
+
+public uint lumenRadianceAtlasProbesY(LumenRadianceCacheClipmap clipmap)
+{
+    return clipmap.traceSettings.w > 0.5f ? uint(clipmap.traceSettings.w) : clipmap.layout.w;
+}
+
+public uint lumenRadianceMaxProbes(LumenRadianceCacheClipmap clipmap)
+{
+    return clipmap.layout.w * lumenRadianceAtlasProbesY(clipmap);
+}
+
+public uint2 lumenRadianceProbeAtlasCoord(uint probeIndex, uint atlasProbesX)
+{
+    return uint2(probeIndex & (atlasProbesX - 1u), probeIndex >> uint(firstbithigh(atlasProbesX)));
+}
 
 // UE 5.7.4 LumenRadianceCacheInterpolation.ush, world coordinates in meters.
 public float3 lumenRadianceProbeCoordFloat(float3 world, LumenRadianceCacheClipmap clipmap)

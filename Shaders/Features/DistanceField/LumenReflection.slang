@@ -6,6 +6,7 @@ import ScenePathMath;
 import GlobalDistanceField;
 import GlobalDistanceFieldPages;
 import LumenGlobalRay;
+import LumenHeightFog;
 import LumenMeshSDFGrid;
 import LumenMeshSDFTrace;
 import LumenProbeMath;
@@ -63,6 +64,9 @@ struct LumenReflectionParams
     LumenReflectionMeshSDFBindings detail;
     ResourceHandle<RWTexture2D<float>> outputTraceDepth;
     ResourceHandle<Texture2D<float>> traceDepth;
+    LumenHeightFogParams heightFog;
+    ResourceHandle<RWTexture2D<float4>> outputDedicatedReflectionRays;
+    uint padding0, padding1, padding2;
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_TRACING)
     ResourceHandle<StructuredBuffer<uint>> activeTiles, clearTiles, workCounts, rayList;
     uint maxDispatchX;
@@ -74,6 +78,7 @@ static const float kMinReflectionConeAngle = 0.00001f;
 static const float kSurfaceBias = 0.05f; // UE SurfaceBias defaults to 5 cm.
 static const uint kReflectionScreenHit = 5u;
 static const uint kReflectionMeshSDFHit = 9u;
+static const uint kReflectionCacheSceneMismatch = 4u;
 static const float4 kEmptyReflectionTrace = float4(-1.0f, float(kGlobalDistanceFieldEmpty), -1.0f, 0.0f);
 
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
@@ -197,10 +202,14 @@ float3 traceReflectionVoxels(LumenReflectionParams params, LumenGlobalTraceScene
     const float stepFactor = lerp(stepFactorNoise, 1.0f, saturate(rayData.w / (kLumenProbePi / 256.0f)));
     const LumenGlobalTraceRay ray = {float4(samplePosition, startDistance), float4(rayData.xyz, maxTraceDistance)};
     const LumenGlobalTraceResult hit = traceLumenReflectionGlobalRay(scene, ray, stepFactor);
-    rayHitDistance = hit.state.x == kGlobalDistanceFieldHit ? -max(hit.metrics.x * 100.0f, 0.0f) : maxTraceDistanceCm;
+    const bool isHit = hit.state.x == kGlobalDistanceFieldHit;
+    rayHitDistance = isHit ? -max(hit.metrics.x * 100.0f, 0.0f) : maxTraceDistanceCm;
     debugTrace = float4(hit.metrics.x, float(hit.state.x),
         hit.state.y == ~0u ? -1.0f : float(hit.state.y), float(hit.state.w));
-    return hit.radiance.xyz;
+    if (!scene.identityMatches || hit.state.w == kReflectionCacheSceneMismatch) {
+        return hit.radiance.xyz;
+    }
+    return applyLumenHeightFog(hit.radiance.xyz, params.heightFog, position, rayData.xyz, hit.metrics.x, isHit);
 }
 
 float3 traceSoftwareReflection(LumenReflectionParams params, uint2 pixel, float4 position, float3 normal,
@@ -213,6 +222,8 @@ float3 traceSoftwareReflection(LumenReflectionParams params, uint2 pixel, float4
     float3 screenLighting;
     if (traceReflectionScreen(params, pixel, position.xyz, normal, rayData.xyz, maxTraceDistance,
             screenLighting, traceHitDistance)) {
+        screenLighting = applyLumenHeightFog(screenLighting, params.heightFog, position.xyz, rayData.xyz,
+            traceHitDistance, true);
         debugTrace = float4(traceHitDistance, float(kReflectionScreenHit), -1.0f, 0.0f);
         rayHitDistance = -max(traceHitDistance * 100.0f, 0.0f);
         return screenLighting;
@@ -232,6 +243,8 @@ float3 traceSoftwareReflection(LumenReflectionParams params, uint2 pixel, float4
         uint cardState;
         if (traceReflectionDetail(params, scene, pixel, position, samplePosition, rayData.xyz, maxTraceDistance,
                 traceHitDistance, lighting, opaqueHitDistance, cardState)) {
+            lighting = applyLumenHeightFog(lighting, params.heightFog, position.xyz, rayData.xyz,
+                opaqueHitDistance, true);
             debugTrace = float4(opaqueHitDistance, float(kReflectionMeshSDFHit), -1.0f, float(cardState));
             rayHitDistance = -max(opaqueHitDistance * 100.0f, 0.0f);
             return lighting;
@@ -242,6 +255,34 @@ float3 traceSoftwareReflection(LumenReflectionParams params, uint2 pixel, float4
     return traceReflectionVoxels(params, scene, pixel, position.xyz, samplePosition, rayData, traceHitDistance,
         maxTraceDistance, maxTraceDistanceCm, debugTrace, rayHitDistance);
 }
+
+#if defined(METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS)
+// UE6 LumenVisualize.ush:56-81 (VISUALIZE_MODE_DEDICATED_REFLECTION_RAYS), adapted to Metallic Y-up.
+void writeDedicatedReflectionRays(LumenReflectionParams params, uint2 pixel)
+{
+    const float4 position = resolveUniform(params.position).Load(int3(pixel, 0));
+    if (position.w <= 0.0f) {
+        resolveUniform(params.outputDedicatedReflectionRays)[pixel] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    const float3 rawNormal = resolveUniform(params.normal).Load(int3(pixel, 0)).xyz;
+    const float normalLenSq = dot(rawNormal, rawNormal);
+    const float3 normal = normalLenSq > 1e-12f ? rawNormal * rsqrt(normalLenSq) : float3(0.0f, 1.0f, 0.0f);
+    const float3 lightDir = float3(0.70710678f, 0.70710678f, 0.0f);
+    const float lighting = 0.5f * dot(lightDir, normal) + 0.5f;
+    const float gray = 0.06f + 0.34f * lighting;
+    float3 color = float3(gray, gray, gray);
+
+    const float4 specular = resolveUniform(params.specular).Load(int3(pixel, 0));
+    const float fadeAlpha = reflectionRoughnessFade(params.maxRoughness, specular.w);
+    if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f) {
+        const float rayStrength = (1.0f - saturate(specular.w)) * 0.8f + 0.2f;
+        color = lerp(color, float3(rayStrength, 0.0f, 0.0f), fadeAlpha);
+    }
+    resolveUniform(params.outputDedicatedReflectionRays)[pixel] = float4(saturate(color), 1.0f);
+}
+#endif
 
 float4 clampReflectionLighting(float3 lighting, float fadeAlpha, float maxRayIntensity)
 {
@@ -361,6 +402,9 @@ void lumenReflectionClearTilesMain(uint3 group : SV_GroupID, uint3 lane : SV_Gro
 #else
     resolveUniform(params.outputResolvedReflections)[pixel] = float4(kInvalidReflectionLighting, 0.0f);
     resolveUniform(params.outputResolvedHitDistance)[pixel] = asfloat(0x7f7fffffu);
+#if defined(METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS)
+    writeDedicatedReflectionRays(params, pixel);
+#endif
 #endif
 }
 
@@ -374,6 +418,9 @@ void lumenReflectionClearResolveTilesMain(uint3 group : SV_GroupID, uint3 lane :
     if (!getReflectionTilePixel(params, group.xy, lane.xy, true, 1u, pixel)) { return; }
     resolveUniform(params.outputResolvedReflections)[pixel] = float4(kInvalidReflectionLighting, 0.0f);
     resolveUniform(params.outputResolvedHitDistance)[pixel] = asfloat(0x7f7fffffu);
+#if defined(METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS)
+    writeDedicatedReflectionRays(params, pixel);
+#endif
 }
 #endif
 
@@ -397,6 +444,7 @@ void lumenReflectionTraceScreenTiledMain(uint3 group : SV_GroupID, uint3 lane : 
     float hitDistance;
     const bool hit = traceReflectionScreen(params, receiverPixel, position, normal, rayData.xyz, maxTraceDistance, lighting, hitDistance);
     if (hit) {
+        lighting = applyLumenHeightFog(lighting, params.heightFog, position, rayData.xyz, hitDistance, true);
         writeTiledReflectionTrace(params, pixel, lighting, float4(hitDistance, float(kReflectionScreenHit), -1.0f, 0.0f));
     }
     const float hitDistanceCm = hitDistance * 100.0f;
@@ -429,6 +477,7 @@ void lumenReflectionTraceDetailTiledMain(uint3 group : SV_GroupID, uint lane : S
     const bool hit = traceReflectionDetail(params, scene, receiverPixel, position, samplePosition, direction, maxTraceDistance,
         rayHitDistance[pixel] * 0.01f, lighting, hitDistance, cardState);
     if (hit) {
+        lighting = applyLumenHeightFog(lighting, params.heightFog, position.xyz, direction, hitDistance, true);
         writeTiledReflectionTrace(params, pixel, lighting, float4(hitDistance, float(kReflectionMeshSDFHit), -1.0f, float(cardState)));
     }
     const float hitDistanceCm = hitDistance * 100.0f;
@@ -646,6 +695,9 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
 
     resolveUniform(params.outputResolvedReflections)[pixel] = float4(centerLighting, fadeAlpha);
     resolveUniform(params.outputResolvedHitDistance)[pixel] = minRayHitT;
+#if defined(METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS)
+    writeDedicatedReflectionRays(params, pixel);
+#endif
 }
 
 [shader("compute")]

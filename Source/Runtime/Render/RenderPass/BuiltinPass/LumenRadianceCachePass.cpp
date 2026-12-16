@@ -1,7 +1,9 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenGlobalTraceBindings.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenRadianceCacheStats.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenProbePlacement.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
@@ -24,11 +26,12 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kUpdateABI = 0x4c554d454e05000bull;
-constexpr uint64_t kRadianceCacheTraceABI = 0x4c554d454e05000eull;
-constexpr uint64_t kCompactMarkABI = 0x4c554d454e05000cull;
+constexpr uint64_t kUpdateABI = 0x4c554d454e05000full;
+constexpr uint64_t kRadianceCacheTraceABI = 0x4c554d454e050011ull;
+constexpr uint64_t kCompactMarkABI = 0x4c554d454e050010ull;
 constexpr uint64_t kPriorityABI = 0x4c554d454e05000dull;
 constexpr uint64_t kExtraMarkABI = 0x4c554d454e050009ull;
+constexpr uint64_t kTranslucencyMarkABI = 0x4c554d454e050012ull;
 constexpr uint32_t kGlobalLightingTraceBudgetScale = 4;
 constexpr uint32_t kRadianceCacheMaxClipmaps = 6;
 constexpr uint32_t kTraceGroupEdge = 8;
@@ -36,12 +39,20 @@ constexpr uint32_t kUpdateThreads = 64;
 constexpr uint32_t kUpdateStateWords = 34;
 constexpr uint32_t kDefaultTempAtlasDownsampleFactor = 6;
 constexpr uint32_t kMaxTempAtlasDownsampleFactor = 64;
+constexpr uint32_t kMaxTranslucencyVolumeSlices = 64;
+constexpr float kDefaultMaxFramesAccumulated = 4.0f;
 constexpr uint32_t kGenerateTilesDispatchSlot = 0;
 constexpr uint32_t kAllocatedProbesDispatchSlot = 1;
 constexpr uint32_t kTraceDispatchSlot = 2;
 constexpr uint32_t kFilterDispatchSlotBase = 3;
 constexpr uint32_t kProbePositionStride = 2 * sizeof(uint32_t);
 constexpr uint64_t kMaxAtlasBufferBytes = 128ull * 1024 * 1024;
+
+uint32_t translucencyVolumeSliceCount(float nearMetres, float farMetres)
+{
+    const float range = (farMetres * 100.0f - nearMetres * 100.0f) * 0.01f;
+    return range > 1.0f ? static_cast<uint32_t>(std::log2(range) * 4.0f) + 1u : 1u;
+}
 
 struct RadianceCacheClipmap {
     std::array<float, 4> cornerAndCellSize;
@@ -60,20 +71,22 @@ struct RadianceCacheUpdateParams {
     std::array<float, 3> cameraPosition;
     uint32_t historyFirstFrame;
     uint32_t maxProbesToTrace, tempProbeCapacity, filterBatchCount;
+    ShaderBuffer updateStatistics;
 };
-static_assert(sizeof(RadianceCacheUpdateParams) == 108 &&
+static_assert(sizeof(RadianceCacheUpdateParams) == 112 &&
     offsetof(RadianceCacheUpdateParams, allocatedProbeData) == 24 &&
     offsetof(RadianceCacheUpdateParams, maxProbesToTrace) == 96 &&
     offsetof(RadianceCacheUpdateParams, tempProbeCapacity) == 100 &&
-    offsetof(RadianceCacheUpdateParams, filterBatchCount) == 104);
+    offsetof(RadianceCacheUpdateParams, filterBatchCount) == 104 &&
+    offsetof(RadianceCacheUpdateParams, updateStatistics) == 108);
 
 struct CompactRadianceCacheMarkParams {
     RadianceCacheUpdateParams update;
     ShaderBuffer adaptiveCount;
     uint32_t uniformCount;
 };
-static_assert(sizeof(CompactRadianceCacheMarkParams) == 116 &&
-    offsetof(CompactRadianceCacheMarkParams, adaptiveCount) == 108);
+static_assert(sizeof(CompactRadianceCacheMarkParams) == 120 &&
+    offsetof(CompactRadianceCacheMarkParams, adaptiveCount) == 112);
 
 struct RadianceCachePriorityParams {
     ShaderBuffer updateState, indirectArgs;
@@ -89,6 +102,21 @@ struct ExtraRadianceCacheMarkParams {
     uint32_t width, height, gridResolution, clipmapCount;
 };
 static_assert(sizeof(ExtraRadianceCacheMarkParams) == 32);
+
+struct TranslucencyRadianceCacheMarkParams {
+    ViewCameraConstants camera;
+    std::array<float, 3> frameJitter;
+    uint32_t clipmapBias;
+    ShaderSampledImage position, visibleDepth;
+    ShaderBuffer gridBuffer, clipmaps, indirection, updateState;
+    uint32_t gridWidth, gridHeight, maxSlices, tileSize, gridResolution, clipmapCount;
+};
+static_assert(sizeof(TranslucencyRadianceCacheMarkParams) == 144 &&
+    offsetof(TranslucencyRadianceCacheMarkParams, frameJitter) == 80 &&
+    offsetof(TranslucencyRadianceCacheMarkParams, clipmapBias) == 92 &&
+    offsetof(TranslucencyRadianceCacheMarkParams, position) == 96 &&
+    offsetof(TranslucencyRadianceCacheMarkParams, gridWidth) == 120 &&
+    offsetof(TranslucencyRadianceCacheMarkParams, clipmapCount) == 140);
 
 struct RadianceCacheTraceParams {
     ShaderLumenGlobalTraceBindings scene;
@@ -106,23 +134,30 @@ struct RadianceCacheTraceParams {
     float continuationProbability;
     uint32_t maxProbesToTrace;
     uint32_t probeTraceOffset;
+    ShaderSampledImage radianceAtlasRead;
+    ShaderSampledImage blueNoiseScalar;
+    float newDataTemporalWeight;
 };
-static_assert(sizeof(RadianceCacheTraceParams) == 144 &&
+static_assert(sizeof(RadianceCacheTraceParams) == 156 &&
     offsetof(RadianceCacheTraceParams, maxProbesToTrace) == 136 &&
-    offsetof(RadianceCacheTraceParams, probeTraceOffset) == 140);
+    offsetof(RadianceCacheTraceParams, probeTraceOffset) == 140 &&
+    offsetof(RadianceCacheTraceParams, radianceAtlasRead) == 144 &&
+    offsetof(RadianceCacheTraceParams, blueNoiseScalar) == 148 &&
+    offsetof(RadianceCacheTraceParams, newDataTemporalWeight) == 152);
 
 struct RadianceCacheLayout {
     uint32_t gridResolution = 48;
     uint32_t clipmapCount = 4;
     uint32_t probeResolution = 32;
-    uint32_t atlasProbesPerAxis = 128;
+    uint32_t atlasProbesX = 128;
+    uint32_t atlasProbesY = 128;
     uint32_t traceBudget = 100;
     uint32_t tempAtlasDownsampleFactor = kDefaultTempAtlasDownsampleFactor;
     float worldExtent = 25.0f;
     float maxTraceDistance = 200.0f;
 
     uint32_t gridCells() const { return gridResolution * gridResolution * gridResolution * clipmapCount; }
-    uint32_t probeCapacity() const { return atlasProbesPerAxis * atlasProbesPerAxis; }
+    uint32_t probeCapacity() const { return atlasProbesX * atlasProbesY; }
     uint32_t tempProbeCapacity() const
     {
         const uint32_t downsampled = (probeCapacity() + tempAtlasDownsampleFactor - 1u) / tempAtlasDownsampleFactor;
@@ -132,7 +167,8 @@ struct RadianceCacheLayout {
     }
     uint32_t maxFilterBatches() const { return (probeCapacity() + tempProbeCapacity() - 1u) / tempProbeCapacity(); }
     uint32_t indirectDispatchCount() const { return kFilterDispatchSlotBase + 2u * maxFilterBatches(); }
-    uint32_t borderedAtlasEdge() const { return (probeResolution + 2) * atlasProbesPerAxis; }
+    uint32_t borderedAtlasWidth() const { return (probeResolution + 2) * atlasProbesX; }
+    uint32_t borderedAtlasHeight() const { return (probeResolution + 2) * atlasProbesY; }
     uint64_t atlasTexels() const { return uint64_t(probeCapacity()) * probeResolution * probeResolution; }
     uint64_t tempAtlasTexels() const { return uint64_t(tempProbeCapacity()) * probeResolution * probeResolution; }
     uint64_t maxTraceTiles() const
@@ -147,18 +183,28 @@ std::optional<RadianceCacheLayout> readRadianceCacheLayout(const RenderGraphProp
 {
     try {
         for (const auto* name : {"gridResolution", "clipmapCount", "probeResolution", "atlasProbesPerAxis",
-                 "traceBudget", "tempAtlasDownsampleFactor"}) {
+                 "requestedAtlasProbes", "traceBudget", "tempAtlasDownsampleFactor"}) {
             const auto value = properties.find(name);
             if (value != properties.end() && (!value->is_number_integer() || value->get<int64_t>() < 0 ||
                     uint64_t(value->get<int64_t>()) > UINT32_MAX)) {
                 return std::nullopt;
             }
         }
+        const uint32_t legacyAxis = properties.value("atlasProbesPerAxis", 128u);
+        const uint32_t requested = properties.contains("requestedAtlasProbes")
+            ? properties.value("requestedAtlasProbes", 128u) : legacyAxis;
+        if (legacyAxis == 0u || legacyAxis > 128u || requested == 0u || requested > 128u) {
+            return std::nullopt;
+        }
+        // UE6 CalculateProbeAtlasResolution: pow2 X for fast mask/shift addressing, ceil(req^2 / X) Y.
+        const uint32_t atlasProbesX = std::bit_ceil(requested);
+        const uint32_t atlasProbesY = (requested * requested + atlasProbesX - 1u) / atlasProbesX;
         RadianceCacheLayout layout{
             .gridResolution = properties.value("gridResolution", 48u),
             .clipmapCount = properties.value("clipmapCount", 4u),
             .probeResolution = properties.value("probeResolution", 32u),
-            .atlasProbesPerAxis = properties.value("atlasProbesPerAxis", 128u),
+            .atlasProbesX = atlasProbesX,
+            .atlasProbesY = atlasProbesY,
             .traceBudget = properties.value("traceBudget", 100u),
             .tempAtlasDownsampleFactor = properties.value("tempAtlasDownsampleFactor", kDefaultTempAtlasDownsampleFactor),
             .worldExtent = properties.value("worldExtent", 25.0f),
@@ -167,7 +213,8 @@ std::optional<RadianceCacheLayout> readRadianceCacheLayout(const RenderGraphProp
         if (layout.gridResolution < 2 || layout.gridResolution > 128 || layout.clipmapCount == 0 ||
             layout.clipmapCount > kRadianceCacheMaxClipmaps || !std::has_single_bit(layout.probeResolution) ||
             layout.probeResolution < kTraceGroupEdge || layout.probeResolution > 64 ||
-            !std::has_single_bit(layout.atlasProbesPerAxis) || layout.atlasProbesPerAxis > 128 ||
+            !std::has_single_bit(layout.atlasProbesX) || layout.atlasProbesX > 128 ||
+            layout.atlasProbesY == 0 || layout.atlasProbesY > 128 ||
             layout.tempAtlasDownsampleFactor < 1 || layout.tempAtlasDownsampleFactor > kMaxTempAtlasDownsampleFactor ||
             layout.atlasTexels() * 2u * sizeof(uint32_t) > kMaxAtlasBufferBytes ||
             layout.gridCells() > UINT16_MAX * kUpdateThreads ||
@@ -186,7 +233,7 @@ std::array<RadianceCacheClipmap, kRadianceCacheMaxClipmaps> makeClipmaps(const R
     const std::array<float, 3>& eye)
 {
     std::array<RadianceCacheClipmap, kRadianceCacheMaxClipmaps> clipmaps{};
-    // UE 5.7.4 FClipmapGeometry and UpdateRadianceCacheState.
+    // UE6 FClipmapGeometry and UpdateRadianceCacheState (pow2 atlas X in layout.w, atlas Y in traceSettings.w).
     const double levelZeroCellSize = double(layout.worldExtent * 2.0f) / layout.gridResolution;
     for (uint32_t level = 0; level < layout.clipmapCount; ++level) {
         const double cellSize = std::ldexp(levelZeroCellSize, int(level));
@@ -198,8 +245,8 @@ std::array<RadianceCacheClipmap, kRadianceCacheMaxClipmaps> makeClipmaps(const R
         }
         clipmap.cornerAndCellSize[3] = float(cellSize);
         clipmap.traceSettings = {float(std::sqrt(cellSize * cellSize + cellSize * cellSize + cellSize * cellSize)),
-            1.0f, 1.5f, 0.0f};
-        clipmap.layout = {layout.gridResolution, layout.clipmapCount, layout.probeResolution, layout.atlasProbesPerAxis};
+            1.0f, 1.5f, float(layout.atlasProbesY)};
+        clipmap.layout = {layout.gridResolution, layout.clipmapCount, layout.probeResolution, layout.atlasProbesX};
     }
     return clipmaps;
 }
@@ -249,7 +296,13 @@ private:
     bool compactProbeAtlas_ = false;
     bool progressiveAccumulation_ = false;
     bool sparseContinuation_ = false;
+    bool retainProbesOnGlobalLightingChange_ = false;
+    bool markTranslucencyVolume_ = false;
     float continuationProbability_ = 0.30f;
+    float maxFramesAccumulated_ = kDefaultMaxFramesAccumulated;
+    uint32_t translucencyClipmapBias_ = 2u;
+    uint32_t translucencyGridPixelSize_ = 32u;
+    float translucencyEndDistanceMeters_ = 80.0f;
     std::optional<CacheContent> previousContent_;
     std::shared_ptr<SubmissionTransaction> previousSubmission_;
     SunLightingSample recordedSunLighting_;
@@ -257,8 +310,10 @@ private:
     std::array<RadianceCacheClipmap, kRadianceCacheMaxClipmaps> previousClipmaps_{};
     uint64_t previousFrame_ = 0;
     uint32_t historyFirstFrame_ = 0;
-    ComputeKernel place_, clear_, clearValid_, clearState_, mark_, markExtra_, remap_, allocate_, priority_, select_, setupArgs_, maskStale_;
+    ComputeKernel place_, clear_, clearValid_, clearState_, mark_, markExtra_, markTranslucency_;
+    ComputeKernel remap_, allocate_, priority_, select_, setupArgs_, maskStale_;
     ComputeKernel generateTiles_, traceArgs_, trace_, filter_, borders_;
+    std::unique_ptr<TextureView> blueNoiseScalar_;
 };
 
 RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileContext& context) const
@@ -284,6 +339,14 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
         .sampledRead().setOptional();
     extraPosition.format = Format::RGBA32Sfloat;
     extraPosition.matchOutputExtent = false;
+    auto& translucencyDepth = reflection.addTextureInput("translucencyVisibleDepth",
+        "Optional translucency volume furthest visible depth (cm) to mark biased shared WRC probes")
+        .sampledRead().setOptional();
+    translucencyDepth.format = Format::R32Sfloat;
+    translucencyDepth.matchOutputExtent = false;
+    reflection.addBufferInput("translucencyGrid",
+        "Optional translucency volume log-depth mapping (B, O, S, active slices)")
+        .buffer(16, 16).shaderRead().setOptional();
     if (properties().value("prepareReflectionInputs", RenderGraphProperties(false)) == true) {
         // Establish the shared sampled layouts at the graphics boundary before
         // Gather and Reflections branch. The cache shaders do not sample these inputs.
@@ -332,11 +395,14 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
     addBuffer("probeFrames", "Last traced and last used frame per slot", layout.probeCapacity(), 8);
     addBuffer("updateState", "Allocators, update budget, priority histogram and residency counters", kUpdateStateWords, 4)
         .bufferLayout("u32");
+    reflection.addBufferOutput("updateStatistics", "UE6 LumenRadianceCacheUpdateStats counters and pressure flags")
+        .buffer(kLumenRadianceCacheStatsWordCount * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
+        .bufferLayout("u32");
     addBuffer("traceData", "Selected world-space probes and packed tracing state", layout.probeCapacity(), 16);
     addBuffer("traceTiles", "Compacted directional trace tiles", layout.maxTraceTiles(), 8);
     addBuffer("indirectArgs", "Per-stage dispatch arguments", uint64_t(layout.indirectDispatchCount()) * 3u, 4)
         .stageAccess(RenderGraphResourceAccess::BufferIndirectRead);
-    addBuffer("rawAtlas", "Unfiltered directional radiance and latest hit distance in FP16", layout.atlasTexels(), 8);
+    addBuffer("rawAtlas", "Unfiltered directional radiance and latest R16_UINT hit depth", layout.atlasTexels(), 8);
     if (properties().value("progressiveAccumulation", RenderGraphProperties(false)) == true) {
         addBuffer("directionHistory", "Effective sample count and hit class per world probe direction", layout.atlasTexels(), 4)
             .bufferLayout("u32");
@@ -346,7 +412,8 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
     }
     addBuffer("filteredAtlas", "Compact spatially filtered probe radiance", layout.tempAtlasTexels(), 8);
     auto& radiance = reflection.addTextureOutput("cacheRadiance", "Persistent bordered directional radiance atlas")
-        .texture2D(layout.borderedAtlasEdge(), layout.borderedAtlasEdge()).storageWrite();
+        .texture2D(layout.borderedAtlasWidth(), layout.borderedAtlasHeight()).storageWrite()
+        .stageAccess(RenderGraphResourceAccess::TextureSampleReadGeneral);
     radiance.format = Format::RGBA16Sfloat;
     radiance.colorEncoding = DisplayColorEncoding::SceneLinear;
     return reflection;
@@ -355,43 +422,81 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
 Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& context, std::string& log)
 {
     const auto layout = readRadianceCacheLayout(properties());
-    if (!layout) {
-        log = "Invalid Lumen Radiance Cache clipmap layout, atlas size, distance or update budget";
+    if (!layout || !context.device || !context.graphicsQueue) {
+        log = "Invalid Lumen Radiance Cache clipmap layout, atlas size, distance, update budget, or device queue";
         return makeError(Error::InvalidArgument);
     }
-    const auto compact = properties().find("compactProbeAtlas");
-    if (compact != properties().end() && !compact->is_boolean()) {
-        log = "Lumen Radiance Cache compactProbeAtlas must be a boolean";
-        return makeError(Error::InvalidArgument);
-    }
-    const auto progressive = properties().find("progressiveAccumulation");
-    if (progressive != properties().end() && !progressive->is_boolean()) {
-        log = "Lumen Radiance Cache progressiveAccumulation must be a boolean";
-        return makeError(Error::InvalidArgument);
-    }
-    const auto sparse = properties().find("sparseContinuation");
-    if (sparse != properties().end() && !sparse->is_boolean()) {
-        log = "Lumen Radiance Cache sparseContinuation must be a boolean";
-        return makeError(Error::InvalidArgument);
-    }
+    const auto validateBool = [&](const char* name) -> Result<bool> {
+        const auto value = properties().find(name);
+        if (value == properties().end()) { return false; }
+        if (!value->is_boolean()) {
+            log = std::string("Lumen Radiance Cache ") + name + " must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+        return value->get<bool>();
+    };
+    const auto compact = validateBool("compactProbeAtlas");
+    if (!compact) { return makeError(compact.error()); }
+    const auto progressive = validateBool("progressiveAccumulation");
+    if (!progressive) { return makeError(progressive.error()); }
+    const auto sparse = validateBool("sparseContinuation");
+    if (!sparse) { return makeError(sparse.error()); }
+    const auto retainGlobal = validateBool("retainProbesOnGlobalLightingChange");
+    if (!retainGlobal) { return makeError(retainGlobal.error()); }
+    const auto markTranslucency = validateBool("markTranslucencyVolume");
+    if (!markTranslucency) { return makeError(markTranslucency.error()); }
     const auto probability = properties().find("continuationProbability");
     if (probability != properties().end() && (!probability->is_number() ||
         !std::isfinite(probability->get<double>()) || *probability < 0 || *probability > 1)) {
         log = "Lumen Radiance Cache continuationProbability must be a finite number in [0, 1]";
         return makeError(Error::InvalidArgument);
     }
+    const auto maxFrames = properties().find("maxFramesAccumulated");
+    if (maxFrames != properties().end() && (!maxFrames->is_number() ||
+        !std::isfinite(maxFrames->get<double>()) || maxFrames->get<double>() < 0.0 || maxFrames->get<double>() > 64.0)) {
+        log = "Lumen Radiance Cache maxFramesAccumulated must be a finite number in [0, 64]";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto bias = properties().find("translucencyClipmapBias");
+    if (bias != properties().end() && (!bias->is_number_integer() || bias->get<int64_t>() < 0 ||
+        bias->get<int64_t>() >= kRadianceCacheMaxClipmaps)) {
+        log = "Lumen Radiance Cache translucencyClipmapBias must be an integer in [0, 5]";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto tvTile = properties().find("translucencyGridPixelSize");
+    if (tvTile != properties().end() && (!tvTile->is_number_integer() || tvTile->get<int64_t>() < 1 ||
+        tvTile->get<int64_t>() > 128)) {
+        log = "Lumen Radiance Cache translucencyGridPixelSize must be an integer in [1, 128]";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto tvEnd = properties().find("translucencyEndDistanceMeters");
+    if (tvEnd != properties().end() && (!tvEnd->is_number() || !std::isfinite(tvEnd->get<double>()) ||
+        tvEnd->get<double>() < 0.01 || tvEnd->get<double>() > 1000.0)) {
+        log = "Lumen Radiance Cache translucencyEndDistanceMeters must be a finite number in [0.01, 1000]";
+        return makeError(Error::InvalidArgument);
+    }
     device_ = context.device;
     layout_ = *layout;
-    compactProbeAtlas_ = compact != properties().end() && *compact == true;
-    progressiveAccumulation_ = progressive != properties().end() && *progressive == true;
-    sparseContinuation_ = sparse != properties().end() && *sparse == true;
+    compactProbeAtlas_ = *compact;
+    progressiveAccumulation_ = *progressive;
+    sparseContinuation_ = *sparse;
+    retainProbesOnGlobalLightingChange_ = *retainGlobal;
+    markTranslucencyVolume_ = *markTranslucency;
     continuationProbability_ = properties().value("continuationProbability", 0.30f);
+    maxFramesAccumulated_ = properties().value("maxFramesAccumulated", kDefaultMaxFramesAccumulated);
+    translucencyClipmapBias_ = properties().value("translucencyClipmapBias", 2u);
+    translucencyGridPixelSize_ = properties().value("translucencyGridPixelSize", 32u);
+    translucencyEndDistanceMeters_ = properties().value("translucencyEndDistanceMeters", 80.0f);
     if (progressiveAccumulation_ && sparseContinuation_) {
         log = "Lumen Radiance Cache progressiveAccumulation and sparseContinuation require separate direct history";
         return makeError(Error::InvalidArgument);
     }
     // A cache rebuild ends residency without creating a new Sun lighting change.
     previousContent_.reset();
+    auto noise = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Scalar, log,
+        device_->getQueue(QueueType::Compute));
+    if (!noise) { return makeError(noise.error()); }
+    blueNoiseScalar_ = std::move(*noise);
     const std::array historyDefines{SlangMacroDefine{"METALLIC_LUMEN_WRC_HISTORY", "1"},
         SlangMacroDefine{sparseContinuation_ ? "METALLIC_LUMEN_WRC_SPARSE_CONTINUATION" : "METALLIC_LUMEN_WRC_PROGRESSIVE", "1"}};
     const auto compileKernel = [&](const char* module, const char* entry, ParameterABI abi, ComputeKernel& kernel) {
@@ -417,6 +522,10 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
     if (!markResult) { return markResult; }
     if (auto result = compileKernel(update, "lumenMarkExtraRadianceCacheProbesMain",
             parameterAbi<ExtraRadianceCacheMarkParams>(kExtraMarkABI), markExtra_); !result) {
+        return result;
+    }
+    if (auto result = compileKernel(update, "lumenMarkTranslucencyVolumeProbesMain",
+            parameterAbi<TranslucencyRadianceCacheMarkParams>(kTranslucencyMarkABI), markTranslucency_); !result) {
         return result;
     }
     if (auto result = compileKernel(update, "lumenSelectRadianceCachePriorityMain",
@@ -479,8 +588,10 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     // UE UpdateGlobalLightingState also compares Sky Light. This software permutation has no skylight.
     const bool globalLightingChanged = world && world->worldEnvironment().astronomy.mode == environment::AstronomyMode::Manual &&
         !world->worldEnvironment().moon.enabled && lumenGlobalSunLightingChanged(previousSunMax, currentSunLighting.maximum);
-    const bool historyValid = previousContent_ == content && previousFrame_ + 1u == context.frameIndex() &&
-        context.temporalValid("previousAllocatedProbeData") && previousSubmitted && !globalLightingChanged;
+    const bool hasPriorHistory = previousContent_ == content && previousFrame_ + 1u == context.frameIndex() &&
+        context.temporalValid("previousAllocatedProbeData") && previousSubmitted;
+    const bool smoothGlobalRefresh = hasPriorHistory && globalLightingChanged && retainProbesOnGlobalLightingChange_;
+    const bool historyValid = hasPriorHistory && (!globalLightingChanged || retainProbesOnGlobalLightingChange_);
     const uint32_t frameNumber = uint32_t(context.frameIndex() + 1u);
     uint32_t historyFirstFrame = 0u;
     const bool trackHistory = progressiveAccumulation_ || sparseContinuation_;
@@ -536,14 +647,35 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     const uint32_t denseCount = uniformCount * kLumenScreenProbeSlotsPerTile;
     const auto probePositions = compactProbeAtlas_ ? context.inputBuffer("probePositions") : context.outputBuffer("placedProbes");
     const uint64_t probeCount = probePositions.desc().size / kProbePositionStride;
-    if (probePositions.desc().structureStride != kProbePositionStride ||
+    const uint32_t displayWidth = context.displayWidth();
+    const uint32_t displayHeight = context.displayHeight();
+    const bool scaledExtent = width != displayWidth || height != displayHeight;
+    const bool probeLayoutInvalid = probePositions.desc().structureStride != kProbePositionStride ||
         probePositions.desc().size % kProbePositionStride != 0 ||
-        probeCount < (compactProbeAtlas_ ? uniformCount : denseCount) || probeCount > denseCount) {
+        probeCount < (compactProbeAtlas_ ? uniformCount : denseCount) ||
+        ((!compactProbeAtlas_ || !scaledExtent) && probeCount > denseCount);
+    if (probeLayoutInvalid) {
         spdlog::error("Lumen Radiance Cache {} probe positions are incompatible with receiver extent {}x{} "
-            "(graph extent {}x{}, {} bytes with stride {}, expected {} to {} probes)",
-            compactProbeAtlas_ ? "shared" : "dense", width, height, context.width(), context.height(),
+            "(display extent {}x{}, {} bytes with stride {}, expected {} to {} probes)",
+            compactProbeAtlas_ ? "shared" : "dense", width, height, displayWidth, displayHeight,
             probePositions.desc().size, probePositions.desc().structureStride, compactProbeAtlas_ ? uniformCount : denseCount, denseCount);
         return makeError(Error::InvalidArgument);
+    }
+    uint32_t effectiveProbeCount = uint32_t(std::min<uint64_t>(probeCount, denseCount));
+    if (compactProbeAtlas_ && scaledExtent) {
+        // Under dynamic render scaling (e.g. DLSS Ultra Performance), probePositions is sized to the
+        // presentation display extent while Placement writes only the render-extent prefix. Clamp to the
+        // matching adaptive capacity so mark never reads unwritten tail slots.
+        const uint64_t reflectedUniform = uint64_t(lumenScreenProbeTiles(displayWidth)) *
+            lumenScreenProbeTiles(displayHeight);
+        if (reflectedUniform > 0u && probeCount >= reflectedUniform) {
+            const double inferredFraction = double(probeCount - reflectedUniform) / double(reflectedUniform);
+            const uint64_t inferredAdaptive = uint64_t(float(uniformCount) * float(inferredFraction));
+            effectiveProbeCount = uint32_t(std::min<uint64_t>({probeCount, denseCount,
+                uint64_t(uniformCount) + inferredAdaptive}));
+        } else {
+            effectiveProbeCount = uint32_t(std::min<uint64_t>(probeCount, uniformCount));
+        }
     }
     const auto positionHandle = writer.sampledImageHandle(position.view());
     const auto screenProbeHandle = writer.buffer(probePositions.buffer());
@@ -556,7 +688,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         if (!encodedPlacement) { return makeError(encodedPlacement.error()); }
         placement = *encodedPlacement;
     }
-    const bool fullUpdate = !historyValid;
+    const bool fullUpdate = !historyValid || smoothGlobalRefresh;
     const uint32_t tempProbeCapacity = layout_.tempProbeCapacity();
     const uint32_t maxProbesToTrace = fullUpdate ? layout_.probeCapacity() : tempProbeCapacity;
     const uint32_t filterBatchCount = fullUpdate ? layout_.maxFilterBatches() : 1u;
@@ -564,13 +696,16 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         positionHandle, screenProbeHandle, bind("cacheClipmaps"), bind("previousClipmaps"),
         bind("cacheIndirection"), bind("previousAllocatedProbeData"), bind("allocatedProbeData"),
         bind("freeList"), bind("probeFrames"), bind("updateState"), bind("traceData"), bind("indirectArgs"),
-        layout_.gridResolution, layout_.clipmapCount, layout_.probeCapacity(), uint32_t(probeCount),
+        layout_.gridResolution, layout_.clipmapCount, layout_.probeCapacity(), effectiveProbeCount,
         frameNumber, historyValid, layout_.traceBudget, layout_.probeResolution, eye, historyFirstFrame,
-        maxProbesToTrace, tempProbeCapacity, filterBatchCount};
+        maxProbesToTrace, tempProbeCapacity, filterBatchCount, bind("updateStatistics")};
     const auto update = writer.encode(updateParams, kUpdateABI);
     if (!update) { return makeError(update.error()); }
-    // UE boosts the priority histogram only. New-probe downsampling still uses the input budget.
-    const uint32_t priorityBudget = layout_.traceBudget * (globalLightingChanged ? kGlobalLightingTraceBudgetScale : 1u);
+    // When retaining probes across global lighting jumps (RC-9), lift the priority budget so every
+    // resident probe retraces in-place without evicting slots or forcing half-res downsampling.
+    const uint32_t priorityBudget = smoothGlobalRefresh
+        ? (UINT32_MAX / 4u)
+        : (layout_.traceBudget * (globalLightingChanged ? kGlobalLightingTraceBudgetScale : 1u));
     const auto priority = writer.encode(RadianceCachePriorityParams{
         updateParams.updateState, updateParams.indirectArgs, priorityBudget,
         static_cast<uint32_t>(globalLightingChanged), layout_.probeCapacity()}, kPriorityABI);
@@ -590,6 +725,46 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         if (!encodedExtra) { return makeError(encodedExtra.error()); }
         markExtraEncoded = *encodedExtra;
     }
+    const auto translucencyDepth = context.inputTexture("translucencyVisibleDepth");
+    const auto translucencyGrid = context.inputBuffer("translucencyGrid");
+    if (translucencyDepth.valid() != translucencyGrid.valid()) {
+        spdlog::error("Lumen Radiance Cache requires translucencyVisibleDepth and translucencyGrid to be bound together");
+        return makeError(Error::InvalidArgument);
+    }
+    const bool externalTranslucencyMark = translucencyDepth.valid();
+    const bool runTranslucencyMark = externalTranslucencyMark || markTranslucencyVolume_;
+    EncodedParameters markTranslucencyEncoded;
+    uint32_t tvGridWidth = 0u, tvGridHeight = 0u;
+    if (runTranslucencyMark) {
+        if (externalTranslucencyMark) {
+            tvGridWidth = translucencyDepth.desc().width;
+            tvGridHeight = translucencyDepth.desc().height;
+            if (tvGridWidth == 0u || tvGridHeight == 0u || translucencyGrid.desc().size < 16u) {
+                spdlog::error("Lumen Radiance Cache translucency volume mark inputs have invalid dimensions");
+                return makeError(Error::InvalidArgument);
+            }
+        } else {
+            tvGridWidth = (width + translucencyGridPixelSize_ - 1u) / translucencyGridPixelSize_;
+            tvGridHeight = (height + translucencyGridPixelSize_ - 1u) / translucencyGridPixelSize_;
+        }
+        const uint32_t sequence = uint32_t(context.frameIndex()) & 1023u;
+        const std::array<float, 3> tvJitter{radicalInverse(sequence, 2), radicalInverse(sequence, 3),
+            radicalInverse(sequence, 5)};
+        const uint32_t maxSlices = externalTranslucencyMark
+            ? kMaxTranslucencyVolumeSlices
+            : std::min(translucencyVolumeSliceCount(view->current.clipOrtho[0], translucencyEndDistanceMeters_),
+                kMaxTranslucencyVolumeSlices);
+        const auto encodedTranslucency = writer.encode(TranslucencyRadianceCacheMarkParams{
+            view->current, tvJitter, translucencyClipmapBias_,
+            externalTranslucencyMark ? ShaderSampledImage{} : positionHandle,
+            externalTranslucencyMark ? writer.sampledImageHandle(translucencyDepth.view()) : ShaderSampledImage{},
+            externalTranslucencyMark ? writer.buffer(translucencyGrid.buffer()) : ShaderBuffer{},
+            bind("cacheClipmaps"), bind("cacheIndirection"), bind("updateState"),
+            tvGridWidth, tvGridHeight, maxSlices, translucencyGridPixelSize_,
+            layout_.gridResolution, layout_.clipmapCount}, kTranslucencyMarkABI);
+        if (!encodedTranslucency) { return makeError(encodedTranslucency.error()); }
+        markTranslucencyEncoded = *encodedTranslucency;
+    }
     auto traceScene = bindLumenGlobalTrace(context, writer);
     ShaderSampledImage cardAlbedo{};
     if (sparseContinuation_) {
@@ -608,13 +783,20 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     }
     const LumenSkyParameters sky = context.resources<EnvironmentResourceSet>() != nullptr
         ? bindLumenSky(context, writer) : LumenSkyParameters{};
+    const float newDataTemporalWeight = (historyValid && !smoothGlobalRefresh && !progressiveAccumulation_ &&
+        maxFramesAccumulated_ > 1.0f) ? (1.0f / maxFramesAccumulated_) : 1.0f;
+    const bool readRadianceHistory = newDataTemporalWeight < 1.0f;
+    auto* radianceView = context.outputTexture("cacheRadiance").view();
     const RadianceCacheTraceParams traceParams{
         traceScene, sky, bind("cacheClipmaps"), bind("cacheIndirection"), bind("traceData"),
         bind("updateState"), bind("traceTiles"), bind("indirectArgs"),
-        bind("rawAtlas"), bind("filteredAtlas"), writer.storageImageHandle(context.outputTexture("cacheRadiance").view()),
+        bind("rawAtlas"), bind("filteredAtlas"), writer.storageImageHandle(radianceView),
         *gdfClipmaps, eye, layout_.maxTraceDistance, progressiveAccumulation_ ? bind("directionHistory") : ShaderBuffer{},
         frameNumber, cardAlbedo, sparseContinuation_ ? bind("continuationHistory") : ShaderBuffer{},
-        continuationProbability_, maxProbesToTrace, 0u};
+        continuationProbability_, maxProbesToTrace, 0u,
+        readRadianceHistory ? writer.sampledImageHandle(radianceView, TextureLayout::General) : ShaderSampledImage{},
+        blueNoiseScalar_ ? writer.sampledImageHandle(blueNoiseScalar_.get()) : ShaderSampledImage{},
+        newDataTemporalWeight};
     const auto trace = writer.encode(traceParams, kRadianceCacheTraceABI);
     if (!trace) { return makeError(trace.error()); }
     std::vector<EncodedParameters> filterBatchParams;
@@ -634,7 +816,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     const RenderGraphStageUse placeUses[]{{"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"placedProbes", Access::BufferStorageWrite}};
     std::vector<RenderGraphStage> stages;
-    stages.reserve(14 + 2u * filterBatchCount);
+    stages.reserve(16 + 2u * filterBatchCount);
     stages.push_back({"Upload world probe clipmaps", uploadUses, [&](CommandBuffer& cmd) -> Result<> {
         if (auto result = cmd.retainResource(upload); !result) { return result; }
         cmd.hostWriteBarrier();
@@ -656,7 +838,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         (std::max({layout_.gridCells(), layout_.probeCapacity(), kUpdateStateWords}) + kUpdateThreads - 1u) / kUpdateThreads;
     const uint32_t clearStateGroups =
         (std::max(layout_.probeCapacity(), kUpdateStateWords) + kUpdateThreads - 1u) / kUpdateThreads;
-    const uint32_t markGroups = (uint32_t(probeCount) + kUpdateThreads - 1u) / kUpdateThreads;
+    const uint32_t markGroups = (effectiveProbeCount + kUpdateThreads - 1u) / kUpdateThreads;
     using Use = RenderGraphStageUse;
     constexpr Access read = Access::BufferStorageRead;
     constexpr Access write = Access::BufferStorageWrite;
@@ -720,6 +902,18 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
             (extraWidth + 7u) / 8u, (extraHeight + 7u) / 8u,
             {{"cacheClipmaps", read}, {"extraPosition", sample}, {"cacheIndirection", rw}, {"updateState", rw}});
     }
+    if (runTranslucencyMark && tvGridWidth > 0u && tvGridHeight > 0u) {
+        if (externalTranslucencyMark) {
+            dispatch2D("Mark world probes from translucency volume", markTranslucency_, markTranslucencyEncoded,
+                (tvGridWidth + 7u) / 8u, (tvGridHeight + 7u) / 8u,
+                {{"cacheClipmaps", read}, {"translucencyVisibleDepth", sample},
+                    {"translucencyGrid", Access::BufferShaderRead}, {"cacheIndirection", rw}, {"updateState", rw}});
+        } else {
+            dispatch2D("Mark world probes from translucency volume", markTranslucency_, markTranslucencyEncoded,
+                (tvGridWidth + 7u) / 8u, (tvGridHeight + 7u) / 8u,
+                {{"cacheClipmaps", read}, {"position", sample}, {"cacheIndirection", rw}, {"updateState", rw}});
+        }
+    }
     if (historyValid) {
         dispatchIndirect("Remap persistent world probes", remap_, *update, kAllocatedProbesDispatchSlot,
             {{"cacheClipmaps", read}, {"previousClipmaps", read}, {"previousAllocatedProbeData", read},
@@ -731,7 +925,8 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     dispatch("Select probe priority budget", priority_, *priority, 1, {{"updateState", rw}, {"indirectArgs", rw}});
     dispatchIndirect("Select probes to trace", select_, *update, kAllocatedProbesDispatchSlot,
         {{"cacheClipmaps", read}, {"allocatedProbeData", read}, {"updateState", rw}, {"probeFrames", rw}, {"traceData", write}});
-    dispatch("Set up probe dispatches", setupArgs_, *update, 1, {{"updateState", rw}, {"indirectArgs", rw}});
+    dispatch("Set up probe dispatches", setupArgs_, *update, 1,
+        {{"updateState", rw}, {"indirectArgs", rw}, {"updateStatistics", write}});
     dispatchIndirect("Generate directional trace tiles", generateTiles_, *trace, kGenerateTilesDispatchSlot,
         {{"cacheClipmaps", read}, {"traceData", read}, {"traceTiles", write}, {"updateState", rw}});
     dispatch("Set up directional trace dispatch", traceArgs_, *trace, 1, {{"updateState", read}, {"indirectArgs", rw}});
@@ -749,9 +944,15 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     }
     for (uint32_t batch = 0u; batch < filterBatchCount; ++batch) {
         const uint32_t filterSlot = kFilterDispatchSlotBase + batch * 2u;
-        dispatchIndirect("Filter directional probe radiance", filter_, filterBatchParams[batch], filterSlot,
-            {{"cacheClipmaps", read}, {"cacheIndirection", read}, {"traceData", read},
-                {"rawAtlas", read}, {"filteredAtlas", write}});
+        if (readRadianceHistory) {
+            dispatchIndirect("Filter directional probe radiance", filter_, filterBatchParams[batch], filterSlot,
+                {{"cacheClipmaps", read}, {"cacheIndirection", read}, {"traceData", read},
+                    {"rawAtlas", read}, {"cacheRadiance", Access::TextureSampleReadGeneral}, {"filteredAtlas", write}});
+        } else {
+            dispatchIndirect("Filter directional probe radiance", filter_, filterBatchParams[batch], filterSlot,
+                {{"cacheClipmaps", read}, {"cacheIndirection", read}, {"traceData", read},
+                    {"rawAtlas", read}, {"filteredAtlas", write}});
+        }
         dispatchIndirect("Fix up octahedral atlas borders", borders_, filterBatchParams[batch], filterSlot + 1u,
             {{"cacheClipmaps", read}, {"traceData", read}, {"filteredAtlas", read}, {"cacheRadiance", Access::TextureStorageWrite}});
     }

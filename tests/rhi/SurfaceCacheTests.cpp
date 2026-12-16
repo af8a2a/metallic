@@ -6078,5 +6078,914 @@ private:
 
 METALLIC_REGISTER_RHI_TEST(LumenSIS16x16Test);
 
+class LumenSurfaceCacheDL01PreCombinedTest final : public RHITest {
+public:
+    LumenSurfaceCacheDL01PreCombinedTest()
+    {
+        name = "lumen_surface_cache_dl01_precombined_indirect";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using HalfPixel = std::array<uint16_t, 4>;
+        using FloatPixel = std::array<float, 4>;
+        using BytePixel = std::array<uint8_t, 4>;
+        constexpr float kPi = 3.14159265358979323846f;
+
+        if (!LumenTemporalInputPass::ensureRegistered()) {
+            return RHITestResult::fail("Could not register LumenTemporalInputPass");
+        }
+        const auto fixture = context.outputDirectory / "LumenDL01PreCombined.gltf";
+        std::error_code copyError;
+        std::filesystem::copy_file(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/SingleBounce.gltf",
+            fixture, std::filesystem::copy_options::overwrite_existing, copyError);
+        if (copyError) { return RHITestResult::fail("Could not copy DL-01 fixture: " + copyError.message()); }
+        scene::SceneDocument document;
+        if (!document.load(fixture)) { return RHITestResult::fail(document.lastLoadResult().error); }
+        const auto receiver = document.objectForNode(0).entity();
+        const auto blocker = document.objectForNode(2).entity();
+        auto blockerAside = document.nodes()[2].worldMatrix;
+        blockerAside.a[12] += 1.3f;
+        if (!document.setObjectWorldMatrix(blocker, blockerAside)) {
+            return RHITestResult::fail("Could not position DL-01 blocker aside");
+        }
+
+        std::string log;
+        std::vector<std::string> fieldPaths, cardPaths;
+        for (int32_t mesh = 0; mesh < 3; ++mesh) {
+            const auto base = "LumenDL01Mesh" + std::to_string(mesh);
+            const auto field = context.outputDirectory / (base + ".meshdf");
+            const auto cards = context.outputDirectory / (base + ".meshcards");
+            if (!writeAnalyticBoxField(field, document, log, mesh) || !writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail(log);
+            }
+            fieldPaths.push_back(field.generic_string());
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {.applicationName = "Lumen DL-01 pre-combined indirect",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true, .validationSink = validation.sink()});
+        if (!device) { return RHITestResult::fail("Could not initialize DL-01 device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("DL-01 requires R8 GDF and R16 depth storage formats");
+        }
+
+        RenderWorld renderWorld;
+        renderWorld.setScene(&document);
+        renderWorld.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment worldEnv;
+        worldEnv.source = environment::EnvironmentSource::HDRI;
+        worldEnv.astronomy.mode = environment::AstronomyMode::Manual;
+        worldEnv.moon.enabled = false;
+        worldEnv.sun.enabled = true;
+        worldEnv.sun.direction = {0.0f, -0.8f, -0.6f};
+        worldEnv.sun.illuminance = 4.0f;
+        if (!renderWorld.setWorldEnvironment(worldEnv) || !renderWorld.setLighting(document.lighting())) {
+            return RHITestResult::fail("Could not initialize DL-01 lighting");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 3.0f};
+        camera.orthographic = true;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid DL-01 camera");
+        }
+
+        const auto wireGdfToSurface = [](RenderGraph& graph, std::string_view surfacePass) {
+            for (const char* field : {"pageTable", "pageAtlas", "coarseMip", "domain"}) {
+                if (!graph.addEdge(makeRenderGraphFieldName("GDF", field), makeRenderGraphFieldName(surfacePass, field))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto wireRadiosity = [](RenderGraph& graph, std::string_view surfacePass, std::string_view radPass,
+                                      bool persistent) {
+            for (const char* field : {"pageTable", "pageAtlas", "coarseMip", "domain", "objectGrid", "objectGridScene"}) {
+                if (!graph.addEdge(makeRenderGraphFieldName("GDF", field), makeRenderGraphFieldName(radPass, field))) {
+                    return false;
+                }
+            }
+            constexpr std::array bindings{std::pair{"cards", "cards"}, std::pair{"scene", "cardScene"},
+                std::pair{"depth", "cardDepth"}, std::pair{"lighting", "cardLighting"}, std::pair{"normal", "cardNormal"},
+                std::pair{"albedo", "cardAlbedo"}, std::pair{"emissive", "cardEmissive"},
+                std::pair{"directIrradiance", "cardDirectLighting"}};
+            for (const auto& [src, dst] : bindings) {
+                if (!graph.addEdge(makeRenderGraphFieldName(surfacePass, src), makeRenderGraphFieldName(radPass, dst))) {
+                    return false;
+                }
+            }
+            return !persistent || graph.addEdge(makeRenderGraphFieldName(surfacePass, "cardUpdates"),
+                makeRenderGraphFieldName(radPass, "cardUpdates"));
+        };
+
+        // Part A: Explicit optional previousIndirect texture input + reset-card zeroing.
+        {
+            RenderGraph graphA;
+            if (!graphA.addNode("GlobalDistanceFieldPagesPass", "GDF", {{"distanceFieldPaths", fieldPaths},
+                    {"center", {0.0, 0.5, 0.65}}, {"extent", 2.2}, {"resolution", 84}, {"maxPhysicalPages", 1728},
+                    {"quantized", true}, {"buildObjectGrid", true}, {"persistentPages", true}}) ||
+                !graphA.addNode("LumenTemporalInputPass", "PrevIndirect", {{"fastLightingSequence", false}}) ||
+                !graphA.addNode("LumenSurfaceCachePass", "SurfaceDirect", {{"meshCardPaths", cardPaths},
+                    {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                    {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+                !graphA.addNode("LumenSurfaceCachePass", "SurfaceCombined", {{"meshCardPaths", cardPaths},
+                    {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                    {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+                !wireGdfToSurface(graphA, "SurfaceDirect") || !wireGdfToSurface(graphA, "SurfaceCombined") ||
+                !graphA.addEdge("PrevIndirect.indirectDiffuse", "SurfaceCombined.previousIndirect") ||
+                !graphA.markOutput("SurfaceDirect.lighting") || !graphA.markOutput("SurfaceCombined.lighting")) {
+                return RHITestResult::fail("Could not build DL-01 Part A graph");
+            }
+            HistoryResourceManager historyA;
+            if (!historyA.initialize(gpu)) { return RHITestResult::fail("Could not initialize DL-01 Part A history"); }
+            CardUpdateInspector inspector;
+            inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+                {{"pass", "SurfaceDirect"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("SurfaceDirect.lighting")})}},
+                {{"pass", "SurfaceCombined"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("SurfaceCombined.albedo"), cardAtlasCapture("SurfaceCombined.emissive"),
+                    cardAtlasCapture("SurfaceCombined.depth"), cardAtlasCapture("SurfaceCombined.directIrradiance"),
+                    cardAtlasCapture("SurfaceCombined.lighting"),
+                    cardBufferCapture("SurfaceCombined.cardUpdates", kPersistentCardCapacity)})}},
+            })}}}};
+            RenderGraphExecutor executor;
+            executor.bindRenderWorld(&renderWorld);
+            executor.bindRenderView(&view);
+            executor.setDebugObserver(&inspector);
+            if (!executor.compile(gpu, graphA, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+                return RHITestResult::fail("DL-01 Part A compile: " + log);
+            }
+            const RenderGraphSubmitDesc submit{.graphicsQueue = gpu.getQueue(QueueType::Graphics),
+                .historyResources = &historyA, .recordingWorkerLimit = 1};
+            const auto stepA = [&](std::array<CardCapture, 2>& out) -> std::string {
+                if (const auto r = executor.execute(submit); !r) { return std::string(resultToString(r)); }
+                if (!executor.waitForSubmittedWork()) { return "Wait failed"; }
+                inspector.runtime.poll();
+                if (inspector.response.value("status", "") != "ok") { return inspector.response.dump(); }
+                const auto& jobs = inspector.response.at("result").at("jobs");
+                for (size_t i = 0; i < 2; ++i) {
+                    out[i] = inspector.runtime.core().completedCapture(jobs.at(i).at("job").get<std::string>());
+                    if (!out[i]) { return "Missing DL-01 Part A capture"; }
+                }
+                return {};
+            };
+
+            // Frame 0: initial full capture (kCardCaptured set) -> previousIndirect MUST be zeroed.
+            std::array<CardCapture, 2> f0;
+            if (auto err = stepA(f0); !err.empty()) { return RHITestResult::fail("DL-01 Part A F0: " + err); }
+            if (f0[0]->artifacts[0].bytes != f0[1]->artifacts[4].bytes) {
+                return RHITestResult::fail("DL-01 Part A F0: freshly captured card did not zero previousIndirect");
+            }
+
+            // Frame 1: Sun-only edit (no reset) -> previousIndirect MUST be folded into SurfaceCombined.lighting.
+            worldEnv.sun.illuminance = 8.0f;
+            if (!renderWorld.setWorldEnvironment(worldEnv)) { return RHITestResult::fail("DL-01 Part A sun edit failed"); }
+            std::array<CardCapture, 2> f1;
+            if (auto err = stepA(f1); !err.empty()) { return RHITestResult::fail("DL-01 Part A F1: " + err); }
+            for (uint32_t slot = 0; slot < kPersistentResidentCards; ++slot) {
+                const uint32_t flags = readSurfaceValue<uint32_t>(f1[1]->artifacts[5].bytes, slot);
+                if (flags != kCardRelit) {
+                    return RHITestResult::fail(std::format("DL-01 Part A F1 slot {} expected relit-only flag, got {}", slot, flags));
+                }
+            }
+            uint32_t combinedChecked = 0u, brightened = 0u;
+            const auto& kPrev = LumenTemporalInputPass::kConstantLighting;
+            for (size_t px = 0; px < kAtlasPixels; ++px) {
+                if (readSurfaceValue<uint16_t>(f1[1]->artifacts[2].bytes, px) == UINT16_MAX) { continue; }
+                const auto albedo = readSurfaceValue<BytePixel>(f1[1]->artifacts[0].bytes, px);
+                const auto emissive = readSurfaceValue<HalfPixel>(f1[1]->artifacts[1].bytes, px);
+                const auto direct = readSurfaceValue<FloatPixel>(f1[1]->artifacts[3].bytes, px);
+                const auto combined = readSurfaceValue<HalfPixel>(f1[1]->artifacts[4].bytes, px);
+                const auto directOnly = readSurfaceValue<HalfPixel>(f1[0]->artifacts[0].bytes, px);
+                for (size_t c = 0; c < 3; ++c) {
+                    const float enc = float(albedo[c]) / 255.0f;
+                    const float expected = (direct[c] + kPrev[c]) * (enc * enc / kPi) + halfToFloat(emissive[c]);
+                    const float actual = halfToFloat(combined[c]);
+                    if (std::abs(actual - expected) > std::max(0.002f, expected * 0.004f)) {
+                        return RHITestResult::fail(std::format("DL-01 Part A F1 pixel {} ch {}: got {}, expected {}",
+                            px, c, actual, expected));
+                    }
+                    if (enc > 0.1f && actual > halfToFloat(directOnly[c]) + 0.005f) { ++brightened; }
+                }
+                ++combinedChecked;
+            }
+            if (combinedChecked < 200u || brightened < 200u) {
+                return RHITestResult::fail(std::format("DL-01 Part A F1 insufficient coverage ({} checked, {} brightened)",
+                    combinedChecked, brightened));
+            }
+
+            // Frame 2: local point-light edit sets kCardLightingChanged (kLumenCardResetLighting) -> previousIndirect zeroed.
+            auto localLights = document.lighting();
+            scene::PunctualLight point;
+            point.properties.intensityUnit = scene::LightUnit::Candela;
+            point.properties.intensity = 4.0;
+            point.properties.range = 4.0;
+            point.position = {0.0f, 0.2f, 1.2f};
+            localLights.lights.push_back(point);
+            if (!renderWorld.setLighting(localLights)) { return RHITestResult::fail("DL-01 Part A point light edit failed"); }
+            std::array<CardCapture, 2> f2;
+            if (auto err = stepA(f2); !err.empty()) { return RHITestResult::fail("DL-01 Part A F2: " + err); }
+            for (uint32_t slot = 0; slot < kPersistentResidentCards; ++slot) {
+                const uint32_t flags = readSurfaceValue<uint32_t>(f2[1]->artifacts[5].bytes, slot);
+                if ((flags & kCardLightingChanged) == 0u) {
+                    return RHITestResult::fail(std::format("DL-01 Part A F2 slot {} missing reset flag", slot));
+                }
+            }
+            if (f2[0]->artifacts[0].bytes != f2[1]->artifacts[4].bytes) {
+                return RHITestResult::fail("DL-01 Part A F2: reset card did not zero previousIndirect");
+            }
+        }
+
+        // Part B: End-to-end radiosityHistoryProducer + surfaceCachePreCombinedIndirect parity (persistent & dense).
+        worldEnv.sun.illuminance = 4.0f;
+        worldEnv.sun.direction = {0.0f, -0.8f, -0.6f};
+        if (!renderWorld.setLighting(document.lighting()) || !renderWorld.setWorldEnvironment(worldEnv)) {
+            return RHITestResult::fail("Could not reset lighting for DL-01 Part B");
+        }
+        RenderGraph graphB;
+        if (!graphB.addNode("GlobalDistanceFieldPagesPass", "GDF", {{"distanceFieldPaths", fieldPaths},
+                {"center", {0.0, 0.5, 0.65}}, {"extent", 2.2}, {"resolution", 84}, {"maxPhysicalPages", 1728},
+                {"quantized", true}, {"buildObjectGrid", true}, {"persistentPages", true}}) ||
+            !graphB.addNode("LumenSurfaceCachePass", "BaseSurface", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graphB.addNode("LumenSurfaceCachePass", "PreSurface", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", true},
+                {"radiosityHistoryProducer", "PreRadiosity"}}) ||
+            !graphB.addNode("LumenSurfaceCachePass", "BaseDenseSurface", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", false}}) ||
+            !graphB.addNode("LumenSurfaceCachePass", "PreDenseSurface", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", false},
+                {"radiosityHistoryProducer", "PreDenseRadiosity"}}) ||
+            !graphB.addNode("LumenRadiosityPass", "BaseRadiosity", {{"atlasSize", kAtlasEdge},
+                {"tileResolution", kTileEdge}, {"maxTraceDistance", 4.0}, {"persistentCards", true},
+                {"maxCardsPerFrame", 6u}, {"surfaceCachePreCombinedIndirect", false}}) ||
+            !graphB.addNode("LumenRadiosityPass", "PreRadiosity", {{"atlasSize", kAtlasEdge},
+                {"tileResolution", kTileEdge}, {"maxTraceDistance", 4.0}, {"persistentCards", true},
+                {"maxCardsPerFrame", 6u}, {"surfaceCachePreCombinedIndirect", true}}) ||
+            !graphB.addNode("LumenRadiosityPass", "BaseDenseRadiosity", {{"atlasSize", kAtlasEdge},
+                {"tileResolution", kTileEdge}, {"maxTraceDistance", 4.0}, {"persistentCards", false},
+                {"surfaceCachePreCombinedIndirect", false}}) ||
+            !graphB.addNode("LumenRadiosityPass", "PreDenseRadiosity", {{"atlasSize", kAtlasEdge},
+                {"tileResolution", kTileEdge}, {"maxTraceDistance", 4.0}, {"persistentCards", false},
+                {"surfaceCachePreCombinedIndirect", true}}) ||
+            !wireGdfToSurface(graphB, "BaseSurface") || !wireGdfToSurface(graphB, "PreSurface") ||
+            !wireGdfToSurface(graphB, "BaseDenseSurface") || !wireGdfToSurface(graphB, "PreDenseSurface") ||
+            !wireRadiosity(graphB, "BaseSurface", "BaseRadiosity", true) ||
+            !wireRadiosity(graphB, "PreSurface", "PreRadiosity", true) ||
+            !wireRadiosity(graphB, "BaseDenseSurface", "BaseDenseRadiosity", false) ||
+            !wireRadiosity(graphB, "PreDenseSurface", "PreDenseRadiosity", false) ||
+            !graphB.markOutput("BaseRadiosity.lighting") || !graphB.markOutput("PreRadiosity.lighting") ||
+            !graphB.markOutput("BaseDenseRadiosity.lighting") || !graphB.markOutput("PreDenseRadiosity.lighting")) {
+            return RHITestResult::fail("Could not build DL-01 Part B graph");
+        }
+
+        HistoryResourceManager historyB;
+        if (!historyB.initialize(gpu)) { return RHITestResult::fail("Could not initialize DL-01 Part B history"); }
+        CardUpdateInspector inspectorB;
+        inspectorB.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "BaseSurface"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("BaseSurface.lighting"), cardAtlasCapture("BaseSurface.depth"),
+                cardBufferCapture("BaseSurface.cards", kPersistentCardCapacity * sizeof(CapturedCard) / sizeof(uint32_t))})}},
+            {{"pass", "PreSurface"}, {"resources", debug::DebugValue::array({cardAtlasCapture("PreSurface.lighting")})}},
+            {{"pass", "BaseRadiosity"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("BaseRadiosity.lighting"), cardAtlasCapture("BaseRadiosity.indirectIrradiance")})}},
+            {{"pass", "PreRadiosity"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("PreRadiosity.lighting"), cardAtlasCapture("PreRadiosity.indirectIrradiance")})}},
+            {{"pass", "BaseDenseSurface"}, {"resources", debug::DebugValue::array({cardAtlasCapture("BaseDenseSurface.lighting")})}},
+            {{"pass", "PreDenseSurface"}, {"resources", debug::DebugValue::array({cardAtlasCapture("PreDenseSurface.lighting")})}},
+            {{"pass", "BaseDenseRadiosity"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("BaseDenseRadiosity.lighting"), cardAtlasCapture("BaseDenseRadiosity.indirectIrradiance")})}},
+            {{"pass", "PreDenseRadiosity"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("PreDenseRadiosity.lighting"), cardAtlasCapture("PreDenseRadiosity.indirectIrradiance")})}},
+        })}}}};
+        RenderGraphExecutor executorB;
+        executorB.bindRenderWorld(&renderWorld);
+        executorB.bindRenderView(&view);
+        executorB.setDebugObserver(&inspectorB);
+        if (!executorB.compile(gpu, graphB, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("DL-01 Part B compile: " + log);
+        }
+        const RenderGraphSubmitDesc submitB{.graphicsQueue = gpu.getQueue(QueueType::Graphics),
+            .historyResources = &historyB, .recordingWorkerLimit = 1};
+        std::array<CardCapture, 8> captures;
+        const auto runB = [&]() -> std::string {
+            if (const auto r = executorB.execute(submitB); !r) { return std::string(resultToString(r)); }
+            if (!executorB.waitForSubmittedWork()) { return "Wait failed"; }
+            inspectorB.runtime.poll();
+            if (inspectorB.response.value("status", "") != "ok") { return inspectorB.response.dump(); }
+            const auto& jobs = inspectorB.response.at("result").at("jobs");
+            for (size_t i = 0; i < captures.size(); ++i) {
+                captures[i] = inspectorB.runtime.core().completedCapture(jobs.at(i).at("job").get<std::string>());
+                if (!captures[i]) { return "Missing DL-01 Part B capture"; }
+            }
+            return {};
+        };
+
+        // Warm up 4 frames so every persistent card (18 cards / 6 per frame = 3 frames) has valid indirect history.
+        for (uint32_t f = 0; f < 4u; ++f) {
+            if (auto err = runB(); !err.empty()) { return RHITestResult::fail("DL-01 Part B warmup: " + err); }
+        }
+        // Apply Sun-only edit to exercise pre-combined SurfaceCache -> Radiosity handoff in both modes.
+        worldEnv.sun.illuminance = 10.0f;
+        worldEnv.sun.direction = {-0.3f, -0.7f, -0.65f};
+        if (!renderWorld.setWorldEnvironment(worldEnv)) { return RHITestResult::fail("DL-01 Part B sun edit failed"); }
+        if (auto err = runB(); !err.empty()) { return RHITestResult::fail("DL-01 Part B sun edit run: " + err); }
+
+        const auto compareAtlas = [&](std::string_view label, const std::vector<uint8_t>& refBytes,
+                                      const std::vector<uint8_t>& candBytes) -> std::string {
+            for (size_t px = 0; px < kAtlasPixels; ++px) {
+                const auto r = readSurfaceValue<HalfPixel>(refBytes, px);
+                const auto c = readSurfaceValue<HalfPixel>(candBytes, px);
+                for (size_t ch = 0; ch < 3; ++ch) {
+                    const float rv = halfToFloat(r[ch]);
+                    const float cv = halfToFloat(c[ch]);
+                    if (!std::isfinite(cv) || std::abs(cv - rv) > std::max(0.005f, std::abs(rv) * 0.01f)) {
+                        return std::format("{} mismatch at pixel {} ch {}: preCombined={} vs baseline={}",
+                            label, px, ch, cv, rv);
+                    }
+                }
+            }
+            return {};
+        };
+        struct CompareTarget {
+            const char* label;
+            size_t refCap, candCap, art;
+        };
+        constexpr std::array targets{
+            CompareTarget{"Persistent Radiosity.lighting", 2u, 3u, 0u},
+            CompareTarget{"Persistent Radiosity.indirect", 2u, 3u, 1u},
+            CompareTarget{"Dense Radiosity.lighting", 6u, 7u, 0u},
+            CompareTarget{"Dense Radiosity.indirect", 6u, 7u, 1u},
+        };
+        for (const auto& target : targets) {
+            if (auto err = compareAtlas(target.label, captures[target.refCap]->artifacts[target.art].bytes,
+                    captures[target.candCap]->artifacts[target.art].bytes); !err.empty()) {
+                return RHITestResult::fail(err);
+            }
+        }
+        uint32_t persistentFolded = 0u, denseFolded = 0u;
+        for (uint32_t slot = 0; slot < kPersistentResidentCards; ++slot) {
+            const auto card = readSurfaceValue<CapturedCard>(captures[0]->artifacts[2].bytes, slot);
+            if (card.metadata[0] != uint32_t(receiver)) { continue; }
+            for (uint32_t row = 0; row < kTileEdge; ++row) {
+                const uint32_t rowBase = cardPixelOffset(slot, row);
+                for (uint32_t col = 0; col < kTileEdge; ++col) {
+                    const size_t px = rowBase + col;
+                    if (readSurfaceValue<uint16_t>(captures[0]->artifacts[1].bytes, px) == UINT16_MAX) { continue; }
+                    const float pBase = halfToFloat(readSurfaceValue<HalfPixel>(captures[0]->artifacts[0].bytes, px)[0]);
+                    const float pPre = halfToFloat(readSurfaceValue<HalfPixel>(captures[1]->artifacts[0].bytes, px)[0]);
+                    const float dBase = halfToFloat(readSurfaceValue<HalfPixel>(captures[4]->artifacts[0].bytes, px)[0]);
+                    const float dPre = halfToFloat(readSurfaceValue<HalfPixel>(captures[5]->artifacts[0].bytes, px)[0]);
+                    if (pPre > pBase + 0.002f) { ++persistentFolded; }
+                    if (dPre > dBase + 0.002f) { ++denseFolded; }
+                }
+            }
+        }
+        if (persistentFolded == 0u || denseFolded == 0u) {
+            return RHITestResult::fail(std::format("DL-01 Part B SurfaceCache did not fold previous indirect (persistent={}, dense={})",
+                persistentFolded, denseFolded));
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("DL-01 Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format("DL-01 verified explicit previousIndirect reset/combine and end-to-end Radiosity parity "
+            "(persistent {} / dense {} receiver texels folded).", persistentFolded, denseFolded));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenSurfaceCacheDL01PreCombinedTest);
+
+class LumenSurfaceCacheDL02LightTileCullingTest final : public RHITest {
+public:
+    LumenSurfaceCacheDL02LightTileCullingTest()
+    {
+        name = "lumen_surface_cache_dl02_light_tile_culling";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using FloatPixel = std::array<float, 4>;
+        using HalfPixel = std::array<uint16_t, 4>;
+        constexpr uint32_t kSubTilesPerCardAxis = kTileEdge / 8u;
+        constexpr uint32_t kSubTilesPerCard = kSubTilesPerCardAxis * kSubTilesPerCardAxis;
+        constexpr uint32_t kTileStride = 8u + 1u;
+        constexpr uint32_t kTileBufferWords = kPersistentCardCapacity * kSubTilesPerCard * kTileStride;
+
+        const auto fixture = context.outputDirectory / "LumenDL02LightTiles.gltf";
+        std::error_code copyError;
+        std::filesystem::copy_file(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/SingleBounce.gltf",
+            fixture, std::filesystem::copy_options::overwrite_existing, copyError);
+        if (copyError) { return RHITestResult::fail("Could not copy DL-02 fixture: " + copyError.message()); }
+        scene::SceneDocument document;
+        if (!document.load(fixture)) { return RHITestResult::fail(document.lastLoadResult().error); }
+        const auto receiver = document.objectForNode(0).entity();
+        const auto blocker = document.objectForNode(2).entity();
+        auto blockerAside = document.nodes()[2].worldMatrix;
+        blockerAside.a[12] += 1.3f;
+        if (!document.setObjectWorldMatrix(blocker, blockerAside)) {
+            return RHITestResult::fail("Could not move DL-02 blocker aside");
+        }
+        auto emitterMat = document.materials()[1];
+        emitterMat.emissiveFactor = float3(0.0f);
+        if (!document.setMaterialProperties(1, emitterMat)) {
+            return RHITestResult::fail("Could not disable DL-02 emissive material");
+        }
+
+        std::string log;
+        std::vector<std::string> fieldPaths, cardPaths;
+        for (int32_t mesh = 0; mesh < 3; ++mesh) {
+            const auto base = "LumenDL02Mesh" + std::to_string(mesh);
+            const auto field = context.outputDirectory / (base + ".meshdf");
+            const auto cards = context.outputDirectory / (base + ".meshcards");
+            if (!writeAnalyticBoxField(field, document, log, mesh) || !writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail(log);
+            }
+            fieldPaths.push_back(field.generic_string());
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {.applicationName = "Lumen DL-02 light tile culling",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true, .validationSink = validation.sink()});
+        if (!device) { return RHITestResult::fail("Could not initialize DL-02 device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("DL-02 requires R8 GDF and R16 depth storage formats");
+        }
+
+        RenderGraph graph;
+        if (!graph.addNode("GlobalDistanceFieldPagesPass", "GDF", {{"distanceFieldPaths", fieldPaths},
+                {"center", {0.0, 0.5, 0.65}}, {"extent", 2.2}, {"resolution", 84}, {"maxPhysicalPages", 1728},
+                {"quantized", true}, {"persistentPages", true}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "BruteForce", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", false}, {"lightTileCullThreshold", 1000u}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "Tiled", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", false}, {"lightTileCullThreshold", 8u}}) ||
+            !graph.markOutput("BruteForce.lighting") || !graph.markOutput("Tiled.lighting")) {
+            return RHITestResult::fail("Could not build DL-02 graph");
+        }
+        for (const char* pass : {"BruteForce", "Tiled"}) {
+            for (const char* field : {"pageTable", "pageAtlas", "coarseMip", "domain"}) {
+                if (!graph.addEdge(makeRenderGraphFieldName("GDF", field), makeRenderGraphFieldName(pass, field))) {
+                    return RHITestResult::fail("Could not connect GDF to DL-02 pass");
+                }
+            }
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env;
+        env.sun.enabled = env.moon.enabled = false;
+        if (!world.setWorldEnvironment(env)) { return RHITestResult::fail("Could not disable DL-02 sun"); }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 3.0f};
+        camera.orthographic = true;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid DL-02 camera");
+        }
+
+        CardUpdateInspector inspector;
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "BruteForce"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("BruteForce.directIrradiance"), cardAtlasCapture("BruteForce.lighting")})}},
+            {{"pass", "Tiled"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("Tiled.directIrradiance"), cardAtlasCapture("Tiled.lighting"),
+                cardAtlasCapture("Tiled.depth"),
+                cardBufferCapture("Tiled.cards", kPersistentCardCapacity * sizeof(CapturedCard) / sizeof(uint32_t)),
+                cardBufferCapture("Tiled.cardTileLightLists", kTileBufferWords)})}},
+        })}}}};
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("DL-02 compile: " + log);
+        }
+        const RenderGraphSubmitDesc submit{.graphicsQueue = gpu.getQueue(QueueType::Graphics), .recordingWorkerLimit = 1};
+        const auto runFrame = [&](std::array<CardCapture, 2>& out) -> std::string {
+            if (const auto r = executor.execute(submit); !r) { return std::string(resultToString(r)); }
+            if (!executor.waitForSubmittedWork()) { return "Wait failed"; }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") { return inspector.response.dump(); }
+            const auto& jobs = inspector.response.at("result").at("jobs");
+            for (size_t i = 0; i < 2; ++i) {
+                out[i] = inspector.runtime.core().completedCapture(jobs.at(i).at("job").get<std::string>());
+                if (!out[i]) { return "Missing DL-02 capture"; }
+            }
+            return {};
+        };
+
+        // Case 1: 12 punctual lights (4 active in front of receiver + 4 out-of-range + 4 off-cone spotlights).
+        // Receiver front +Z face is centered at (0, 0, 0.32).
+        scene::LightingSettings case1Lights;
+        const auto makePoint = [](float3 pos, float intensity, float range, float3 color = {1.0f, 1.0f, 1.0f}) {
+            scene::PunctualLight l;
+            l.properties.type = "point";
+            l.properties.intensityUnit = scene::LightUnit::Candela;
+            l.properties.intensity = intensity;
+            l.properties.range = range;
+            l.properties.color = {color.x, color.y, color.z};
+            l.position = pos;
+            return l;
+        };
+        const auto makeSpot = [](float3 pos, float3 dir, float intensity, float range, float inner, float outer) {
+            scene::PunctualLight l;
+            l.properties.type = "spot";
+            l.properties.intensityUnit = scene::LightUnit::Candela;
+            l.properties.intensity = intensity;
+            l.properties.range = range;
+            l.properties.innerConeAngle = inner;
+            l.properties.outerConeAngle = outer;
+            l.position = pos;
+            l.direction = dir;
+            return l;
+        };
+        case1Lights.lights = {
+            makePoint({-0.15f,  0.10f, 1.15f}, 4.0f, 3.0f, {1.0f, 0.9f, 0.8f}),
+            makePoint({ 0.15f,  0.10f, 1.15f}, 6.0f, 3.0f, {0.8f, 1.0f, 0.9f}),
+            makeSpot({-0.15f, -0.10f, 1.25f}, {0.0f, 0.0f, -1.0f}, 5.0f, 3.5f, 0.45f, 0.70f),
+            makeSpot({ 0.15f, -0.10f, 1.25f}, {0.0f, 0.0f, -1.0f}, 7.0f, 3.5f, 0.45f, 0.70f),
+            // 4 out-of-range high-intensity points.
+            makePoint({ 20.0f,  0.0f, 1.0f}, 100.0f, 2.0f),
+            makePoint({-20.0f,  0.0f, 1.0f}, 100.0f, 2.0f),
+            makePoint({  0.0f, 20.0f, 1.0f}, 100.0f, 2.0f),
+            makePoint({  0.0f,-20.0f, 1.0f}, 100.0f, 2.0f),
+            // 4 off-cone high-intensity spotlights in front of the entire scene pointing away / sideways.
+            makeSpot({ 0.0f,  0.0f, 2.2f}, {0.0f, 0.0f,  1.0f}, 100.0f, 5.0f, 0.15f, 0.25f),
+            makeSpot({ 0.2f,  0.0f, 2.2f}, {0.0f, 0.0f,  1.0f}, 100.0f, 5.0f, 0.15f, 0.25f),
+            makeSpot({ 0.0f,  0.0f, 2.4f}, {0.0f, 1.0f,  0.0f}, 100.0f, 5.0f, 0.10f, 0.20f),
+            makeSpot({ 0.0f,  0.0f, 2.4f}, {0.0f,-1.0f,  0.0f}, 100.0f, 5.0f, 0.10f, 0.20f),
+        };
+        if (!world.setLighting(case1Lights)) { return RHITestResult::fail("Could not set DL-02 Case 1 lights"); }
+        std::array<CardCapture, 2> case1;
+        if (auto err = runFrame(case1); !err.empty()) { return RHITestResult::fail("DL-02 Case 1: " + err); }
+
+        uint32_t receiverSlot = kPersistentCardCapacity;
+        for (uint32_t slot = 0; slot < kPersistentResidentCards; ++slot) {
+            const auto card = readSurfaceValue<CapturedCard>(case1[1]->artifacts[3].bytes, slot);
+            if (card.metadata[0] == uint32_t(receiver) && card.axisZ[2] > 0.99f) {
+                receiverSlot = slot;
+                break;
+            }
+        }
+        if (receiverSlot == kPersistentCardCapacity) { return RHITestResult::fail("DL-02 missing receiver +Z card"); }
+
+        // Verify exact numerical parity across all covered receiver front card texels and check culled light lists.
+        uint32_t receiverCovered = 0u;
+        float maxDirectDiff = 0.0f;
+        for (uint32_t row = 0; row < kTileEdge; ++row) {
+            const uint32_t rowBase = cardPixelOffset(receiverSlot, row);
+            for (uint32_t col = 0; col < kTileEdge; ++col) {
+                const size_t px = rowBase + col;
+                if (readSurfaceValue<uint16_t>(case1[1]->artifacts[2].bytes, px) == UINT16_MAX) { continue; }
+                const auto bruteDir = readSurfaceValue<FloatPixel>(case1[0]->artifacts[0].bytes, px);
+                const auto tiledDir = readSurfaceValue<FloatPixel>(case1[1]->artifacts[0].bytes, px);
+                const auto bruteLit = readSurfaceValue<HalfPixel>(case1[0]->artifacts[1].bytes, px);
+                const auto tiledLit = readSurfaceValue<HalfPixel>(case1[1]->artifacts[1].bytes, px);
+                for (size_t c = 0; c < 3; ++c) {
+                    const float diff = std::abs(tiledDir[c] - bruteDir[c]);
+                    maxDirectDiff = std::max(maxDirectDiff, diff);
+                    if (!std::isfinite(tiledDir[c]) || diff > std::max(1e-4f, bruteDir[c] * 2e-3f)) {
+                        return RHITestResult::fail(std::format("DL-02 Case 1 direct mismatch at px {} ch {}: tiled={} brute={}",
+                            px, c, tiledDir[c], bruteDir[c]));
+                    }
+                    if (std::abs(halfToFloat(tiledLit[c]) - halfToFloat(bruteLit[c])) >
+                        std::max(2e-3f, std::abs(halfToFloat(bruteLit[c])) * 5e-3f)) {
+                        return RHITestResult::fail("DL-02 Case 1 lighting mismatch between tiled and brute-force");
+                    }
+                }
+                ++receiverCovered;
+            }
+        }
+        const float centerIrr = readSurfaceValue<FloatPixel>(case1[1]->artifacts[0].bytes, tileCenter(receiverSlot))[0];
+        if (receiverCovered < 128u || !(centerIrr > 0.5f)) {
+            return RHITestResult::fail(std::format("DL-02 Case 1 insufficient illumination (covered={}, centerIrr={})",
+                receiverCovered, centerIrr));
+        }
+        for (uint32_t sub = 0; sub < kSubTilesPerCard; ++sub) {
+            const uint32_t base = (receiverSlot * kSubTilesPerCard + sub) * kTileStride;
+            const uint32_t count = readSurfaceValue<uint32_t>(case1[1]->artifacts[4].bytes, base);
+            if (count != 4u) {
+                return RHITestResult::fail(std::format("DL-02 Case 1 receiver sub-tile {} kept {} lights, expected 4",
+                    sub, count));
+            }
+            uint32_t seenMask = 0u;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t idx = readSurfaceValue<uint32_t>(case1[1]->artifacts[4].bytes, base + 1u + i);
+                if (idx >= 4u || (seenMask & (1u << idx)) != 0u) {
+                    return RHITestResult::fail(std::format("DL-02 Case 1 sub-tile {} selected unexpected/duplicate light {}",
+                        sub, idx));
+                }
+                seenMask |= 1u << idx;
+            }
+        }
+
+        // Case 2: 12 overlapping in-range lights with strictly distinct intensities 1..12 -> Top-8 must pick {4..11}.
+        scene::LightingSettings case2Lights;
+        for (uint32_t i = 0; i < 12u; ++i) {
+            case2Lights.lights.push_back(makePoint({0.0f, 0.0f, 1.25f}, float(i + 1u), 4.0f));
+        }
+        if (!world.setLighting(case2Lights)) { return RHITestResult::fail("Could not set DL-02 Case 2 lights"); }
+        std::array<CardCapture, 2> case2;
+        if (auto err = runFrame(case2); !err.empty()) { return RHITestResult::fail("DL-02 Case 2: " + err); }
+
+        for (uint32_t sub = 0; sub < kSubTilesPerCard; ++sub) {
+            const uint32_t base = (receiverSlot * kSubTilesPerCard + sub) * kTileStride;
+            const uint32_t count = readSurfaceValue<uint32_t>(case2[1]->artifacts[4].bytes, base);
+            if (count != 8u) {
+                return RHITestResult::fail(std::format("DL-02 Case 2 receiver sub-tile {} kept {} lights, expected Top-8",
+                    sub, count));
+            }
+            uint32_t mask = 0u;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t idx = readSurfaceValue<uint32_t>(case2[1]->artifacts[4].bytes, base + 1u + i);
+                if (idx < 4u || idx >= 12u || (mask & (1u << idx)) != 0u) {
+                    return RHITestResult::fail(std::format("DL-02 Case 2 sub-tile {} Top-8 selected unexpected light {}",
+                        sub, idx));
+                }
+                mask |= 1u << idx;
+            }
+            if (mask != 0xff0u) {
+                return RHITestResult::fail(std::format("DL-02 Case 2 sub-tile {} Top-8 mask 0x{:x} != 0xff0", sub, mask));
+            }
+        }
+        const float bruteTopK = readSurfaceValue<FloatPixel>(case2[0]->artifacts[0].bytes, tileCenter(receiverSlot))[0];
+        const float tiledTopK = readSurfaceValue<FloatPixel>(case2[1]->artifacts[0].bytes, tileCenter(receiverSlot))[0];
+        const float expectedRatio = 68.0f / 78.0f; // sum(5..12) / sum(1..12)
+        if (!(bruteTopK > 1.0f) || std::abs(tiledTopK / bruteTopK - expectedRatio) > 0.005f) {
+            return RHITestResult::fail(std::format("DL-02 Case 2 Top-8 irradiance ratio {:.5f} != {:.5f} (tiled={}, brute={})",
+                tiledTopK / std::max(bruteTopK, 1e-6f), expectedRatio, tiledTopK, bruteTopK));
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("DL-02 Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format("DL-02 light tile culling matched brute-force (max diff {:.6f}, culled 8/12) "
+            "and enforced Top-8 strongest selection (ratio {:.4f}).", maxDirectDiff, tiledTopK / bruteTopK));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenSurfaceCacheDL02LightTileCullingTest);
+
+class LumenSurfaceCacheDL04HardwareSunTest final : public RHITest {
+public:
+    LumenSurfaceCacheDL04HardwareSunTest()
+    {
+        name = "lumen_surface_cache_dl04_hardware_sun_shadows";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using FloatPixel = std::array<float, 4>;
+        constexpr float kSunIlluminance = 6.0f;
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {.applicationName = "Lumen DL-04 hardware sun shadows",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true, .enableRayTracingAccelerationStructure = true, .enableRayQuery = true,
+            .enableClusterAccelerationStructure = true, .validationSink = validation.sink()});
+        if (hasError(device, Error::Unsupported)) {
+            return RHITestResult::skip("DL-04 hardware sun shadows require scene acceleration structures and ray queries");
+        }
+        if (!device) { return RHITestResult::fail("Could not initialize DL-04 device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("DL-04 requires R8 GDF and R16 depth storage formats");
+        }
+
+        const auto fixture = context.outputDirectory / "LumenDL04HardwareSun.gltf";
+        std::error_code copyError;
+        std::filesystem::copy_file(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/SingleBounce.gltf",
+            fixture, std::filesystem::copy_options::overwrite_existing, copyError);
+        if (copyError) { return RHITestResult::fail("Could not copy DL-04 fixture: " + copyError.message()); }
+        scene::SceneDocument document;
+        if (!document.load(fixture)) { return RHITestResult::fail(document.lastLoadResult().error); }
+        const auto receiver = document.objectForNode(0).entity();
+        const auto farOccluder = document.objectForNode(1).entity();
+        const auto thinBlocker = document.objectForNode(2).entity();
+        auto emitterMat = document.materials()[1];
+        emitterMat.emissiveFactor = float3(0.0f);
+        if (!document.setMaterialProperties(1, emitterMat)) {
+            return RHITestResult::fail("Could not disable DL-04 emitter glow");
+        }
+
+        const auto makeThinBlockerMatrix = [](float x) {
+            float4x4 m = float4x4::Identity();
+            m.a[0] = 1.0f;
+            m.a[5] = 4.0f;
+            m.a[10] = 0.02f; // ~2.1 cm thick sheet in Z
+            m.a[12] = x;
+            m.a[13] = 0.0f;
+            m.a[14] = 1.2f;
+            return m;
+        };
+        const auto makeFarOccluderMatrix = [](float x) {
+            float4x4 m = float4x4::Identity();
+            m.a[12] = x;
+            m.a[13] = 0.0f;
+            m.a[14] = 1.6f; // spans z in [1.285, 1.915] -> 0.965..1.595 m from receiver +Z face (z=0.32)
+            return m;
+        };
+        if (!document.setObjectWorldMatrix(thinBlocker, makeThinBlockerMatrix(3.0f)) ||
+            !document.setObjectWorldMatrix(farOccluder, makeFarOccluderMatrix(3.0f))) {
+            return RHITestResult::fail("Could not place DL-04 occluders aside");
+        }
+
+        std::string log;
+        const auto receiverField = context.outputDirectory / "LumenDL04Receiver.meshdf";
+        const auto farField = context.outputDirectory / "LumenDL04FarOccluder.meshdf";
+        const auto receiverCards = context.outputDirectory / "LumenDL04Receiver.meshcards";
+        const auto blockerCards = context.outputDirectory / "LumenDL04Blocker.meshcards";
+        // Bake receiver (mesh 0) + far occluder (mesh 1) into GDF; thinBlocker (mesh 2) is TLAS-only!
+        if (!writeAnalyticBoxField(receiverField, document, log, 0) ||
+            !writeAnalyticBoxField(farField, document, log, 1) ||
+            !writeAnalyticBoxCards(receiverCards, document, 0, log) ||
+            !writeAnalyticBoxCards(blockerCards, document, 2, log)) {
+            return RHITestResult::fail(log);
+        }
+
+        RenderGraph graph;
+        const std::vector<std::string> cardList{receiverCards.generic_string(), blockerCards.generic_string()};
+        if (!graph.addNode("SceneAccelerationStructurePass", "SceneAS", {{"path", fixture.generic_string()},
+                {"AsyncComputePreferred", false}, {"meshletNormalConeCull", false}}) ||
+            !graph.addNode("GlobalDistanceFieldPagesPass", "GDF", {
+                {"distanceFieldPaths", {receiverField.generic_string(), farField.generic_string()}},
+                {"center", {0.0f, 0.0f, 0.65f}}, {"extent", 2.2f}, {"resolution", 84}, {"maxPhysicalPages", 1728},
+                {"quantized", true}, {"persistentPages", true}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceGDF", {{"meshCardPaths", cardList},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"hardwareSunShadows", false}, {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceHWSun", {{"meshCardPaths", cardList},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"hardwareSunShadows", true}, {"hardwareSunShadowMaxDistance", 50.0f}, {"farFieldBias", 5.0f},
+                {"asyncCompute", true}, {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceFallbackNear", {{"meshCardPaths", cardList},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"hardwareSunShadows", true}, {"hardwareSunShadowMaxDistance", 0.5f}, {"farFieldBias", 0.0f},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceFallbackBiased", {{"meshCardPaths", cardList},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"hardwareSunShadows", true}, {"hardwareSunShadowMaxDistance", 0.5f}, {"farFieldBias", 2.0f},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}})) {
+            return RHITestResult::fail("Could not build DL-04 graph");
+        }
+        for (const char* pass : {"SurfaceGDF", "SurfaceHWSun", "SurfaceFallbackNear", "SurfaceFallbackBiased"}) {
+            for (const char* field : {"pageTable", "pageAtlas", "coarseMip", "domain"}) {
+                if (!graph.addEdge(makeRenderGraphFieldName("GDF", field), makeRenderGraphFieldName(pass, field))) {
+                    return RHITestResult::fail("Could not wire GDF to DL-04 pass");
+                }
+            }
+            if (std::string_view(pass) != "SurfaceGDF" &&
+                !graph.addEdge("SceneAS.accelerationStructure", makeRenderGraphFieldName(pass, "accelerationStructure"))) {
+                return RHITestResult::fail("Could not wire TLAS to DL-04 pass");
+            }
+            if (!graph.markOutput(makeRenderGraphFieldName(pass, "directIrradiance"))) {
+                return RHITestResult::fail("Could not mark DL-04 output");
+            }
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env;
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.moon.enabled = false;
+        env.sun.enabled = true;
+        env.sun.direction = {0.0f, 0.0f, -1.0f}; // shines straight onto receiver +Z face
+        env.sun.illuminance = kSunIlluminance;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Could not set DL-04 sun");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 3.0f};
+        camera.orthographic = true;
+        camera.orthoHeight = 1.25f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid DL-04 camera");
+        }
+
+        CardUpdateInspector inspector;
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "SurfaceGDF"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("SurfaceGDF.directIrradiance"),
+                cardBufferCapture("SurfaceGDF.cards", kPersistentCardCapacity * sizeof(CapturedCard) / sizeof(uint32_t))})}},
+            {{"pass", "SurfaceHWSun"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("SurfaceHWSun.directIrradiance")})}},
+            {{"pass", "SurfaceFallbackNear"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("SurfaceFallbackNear.directIrradiance")})}},
+            {{"pass", "SurfaceFallbackBiased"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("SurfaceFallbackBiased.directIrradiance")})}},
+        })}}}};
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("DL-04 compile: " + log);
+        }
+        auto* graphicsQueue = gpu.getQueue(QueueType::Graphics);
+        auto* computeQueue = gpu.getQueue(QueueType::Compute);
+        const bool hasAsyncQueue = computeQueue && graphicsQueue && !computeQueue->sameQueue(*graphicsQueue);
+        const RenderGraphSubmitDesc submit{
+            .graphicsQueue = graphicsQueue,
+            .computeQueue = hasAsyncQueue ? computeQueue : nullptr,
+            .recordingWorkerLimit = 1};
+        std::array<CardCapture, 4> cap;
+        const auto runFrame = [&](std::string_view label) -> std::string {
+            if (const auto r = executor.execute(submit); !r) { return std::string(label) + ": " + std::string(resultToString(r)); }
+            if (!executor.waitForSubmittedWork()) { return std::string(label) + ": wait failed"; }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") { return std::string(label) + ": " + inspector.response.dump(); }
+            const auto& jobs = inspector.response.at("result").at("jobs");
+            for (size_t i = 0; i < cap.size(); ++i) {
+                cap[i] = inspector.runtime.core().completedCapture(jobs.at(i).at("job").get<std::string>());
+                if (!cap[i]) { return std::string(label) + ": missing capture"; }
+            }
+            return {};
+        };
+
+        // Phase 1: Both occluders aside -> all 4 passes light receiver +Z face at kSunIlluminance.
+        if (auto err = runFrame("Phase 1 open sun"); !err.empty()) { return RHITestResult::fail(err); }
+        const uint32_t asyncBranches = executor.executionStats().asyncComputeBranches;
+        if (hasAsyncQueue && asyncBranches == 0u) {
+            return RHITestResult::fail("DL-04 asyncCompute: true did not record an async compute branch on an independent compute queue");
+        }
+        uint32_t receiverSlot = kPersistentCardCapacity;
+        for (uint32_t slot = 0; slot < kCardCount; ++slot) {
+            const auto card = readSurfaceValue<CapturedCard>(cap[0]->artifacts[1].bytes, slot);
+            if (card.metadata[0] == uint32_t(receiver) && card.axisZ[2] > 0.99f) {
+                receiverSlot = slot;
+                break;
+            }
+        }
+        if (receiverSlot == kPersistentCardCapacity) { return RHITestResult::fail("DL-04 missing receiver +Z card"); }
+        const size_t centerPx = tileCenter(receiverSlot);
+        const auto irr = [&](size_t passIdx) {
+            return readSurfaceValue<FloatPixel>(cap[passIdx]->artifacts[0].bytes, centerPx)[0];
+        };
+        const auto approx = [](float value, float expected) {
+            return std::abs(value - expected) <= std::max(0.02f, expected * 0.02f);
+        };
+        if (!approx(irr(0), kSunIlluminance) || !approx(irr(1), kSunIlluminance)) {
+            return RHITestResult::fail(std::format("DL-04 Phase 1 open sun expected {} lx, got GDF={} HWSun={}",
+                kSunIlluminance, irr(0), irr(1)));
+        }
+
+        // Phase 2: Move 2cm TLAS-only thinBlocker between Sun and receiver.
+        if (!document.setObjectWorldMatrix(thinBlocker, makeThinBlockerMatrix(0.0f))) {
+            return RHITestResult::fail("Could not position DL-04 thin blocker");
+        }
+        if (auto err = runFrame("Phase 2 thin TLAS blocker"); !err.empty()) { return RHITestResult::fail(err); }
+        const float gdfBlocked = irr(0), hwBlocked = irr(1);
+        if (!approx(gdfBlocked, kSunIlluminance) || !approx(hwBlocked, 0.0f)) {
+            return RHITestResult::fail(std::format("DL-04 Phase 2 thin blocker expected GDF={} HWSun=0, got GDF={} HWSun={}",
+                kSunIlluminance, gdfBlocked, hwBlocked));
+        }
+
+        // Phase 3: Move thinBlocker aside, move GDF-baked farOccluder into beam (0.965..1.595 m beyond receiver).
+        if (!document.setObjectWorldMatrix(thinBlocker, makeThinBlockerMatrix(3.0f)) ||
+            !document.setObjectWorldMatrix(farOccluder, makeFarOccluderMatrix(0.0f))) {
+            return RHITestResult::fail("Could not position DL-04 far occluder");
+        }
+        if (auto err = runFrame("Phase 3 GDF fallback + farFieldBias"); !err.empty()) { return RHITestResult::fail(err); }
+        const float fallbackNear = irr(2), fallbackBiased = irr(3);
+        if (!approx(fallbackNear, 0.0f) || !approx(fallbackBiased, kSunIlluminance)) {
+            return RHITestResult::fail(std::format("DL-04 Phase 3 far fallback expected near=0 biased={}, got near={} biased={}",
+                kSunIlluminance, fallbackNear, fallbackBiased));
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("DL-04 Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format("DL-04 hardware sun shadows verified (thin TLAS blocker: GDF {:.2f} vs HW {:.2f} lx; "
+            "GDF fallback: near {:.2f} vs farFieldBias {:.2f} lx; asyncBranches={}).",
+            gdfBlocked, hwBlocked, fallbackNear, fallbackBiased, asyncBranches));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenSurfaceCacheDL04HardwareSunTest);
+
 } // namespace
 } // namespace metallic::tests

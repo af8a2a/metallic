@@ -8,6 +8,7 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Environment/VolumetricFogParameters.h"
 #include "Runtime/Render/Environment/LocalFogVolumePacking.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenHeightFog.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/SceneDocument.h"
@@ -16,6 +17,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <numbers>
@@ -505,5 +507,498 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(VolumetricFogToggleTest);
+
+std::array<float, 4> evaluateLumenHeightFogReference(
+    const builtin_pass::ShaderLumenHeightFogParams& fog,
+    const std::array<float, 3>& rayOriginMeters,
+    const std::array<float, 3>& rayDir,
+    float hitDistanceMeters,
+    bool isHit)
+{
+    if (fog.albedoAndFlags[3] <= 0.0f || (fog.layer0[0] <= 0.0f && fog.layer1[0] <= 0.0f)) {
+        return {0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    const double fogDistCm = isHit ? std::max(double(hitDistanceMeters) * 100.0, 0.0) : 1e13;
+    const double startDistCm = std::max(double(fog.layer0[3]), 0.0);
+    if (fogDistCm <= startDistCm) {
+        return {0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    const double lenSq = double(rayDir[0]) * rayDir[0] + double(rayDir[1]) * rayDir[1] + double(rayDir[2]) * rayDir[2];
+    const double invLen = lenSq > 1e-12 ? 1.0 / std::sqrt(lenSq) : 0.0;
+    const std::array<double, 3> dir = lenSq > 1e-12
+        ? std::array<double, 3>{rayDir[0] * invLen, rayDir[1] * invLen, rayDir[2] * invLen}
+        : std::array<double, 3>{0.0, 1.0, 0.0};
+    const double originYCm = double(rayOriginMeters[1]) * 100.0 + dir[1] * startDistCm;
+    const double rayLenCm = fogDistCm - startDistCm;
+    const double rayDirYCm = dir[1] * rayLenCm;
+    const double ln2 = std::numbers::ln2;
+    const auto layerShared = [&](const std::array<float, 4>& layer) {
+        if (layer[0] <= 0.0f) { return 0.0; }
+        const double originPower = std::clamp(-double(layer[1]) * (originYCm - double(layer[2])), -125.0, 126.0);
+        const double originTerms = double(layer[0]) * std::exp2(originPower);
+        const double falloff = std::clamp(double(layer[1]) * rayDirYCm, -127.0, 1e20);
+        if (std::abs(falloff) > 0.01) {
+            return originTerms * ((1.0 - std::exp2(-falloff)) / falloff);
+        }
+        return originTerms * (ln2 - 0.5 * ln2 * ln2 * falloff);
+    };
+    const double lineIntegral = (layerShared(fog.layer0) + layerShared(fog.layer1)) * rayLenCm;
+    const double transmittance = lineIntegral >= 80.0 ? 0.0 : std::clamp(std::exp2(-std::max(lineIntegral, 0.0)), 0.0, 1.0);
+    std::array<double, 3> inscatterColor{fog.emissive[0], fog.emissive[1], fog.emissive[2]};
+    if (fog.lightDirection[3] > 0.0f) {
+        const double cosTheta = -(dir[0] * fog.lightDirection[0] + dir[1] * fog.lightDirection[1] + dir[2] * fog.lightDirection[2]);
+        const double g = fog.layer1[3];
+        const double denom = std::max(1.0 + g * g + 2.0 * g * cosTheta, 1e-6);
+        const double phase = (1.0 - g * g) / (4.0 * std::numbers::pi * denom * std::sqrt(denom));
+        for (size_t c = 0; c < 3; ++c) {
+            inscatterColor[c] += double(fog.lightColor[c]) * fog.lightDirection[3] * phase * fog.albedoAndFlags[c];
+        }
+    }
+    return {
+        float(inscatterColor[0] * (1.0 - transmittance)),
+        float(inscatterColor[1] * (1.0 - transmittance)),
+        float(inscatterColor[2] * (1.0 - transmittance)),
+        float(transmittance),
+    };
+}
+
+class LumenReflectionHeightFogAndDiagnosticTest final : public RHITest
+{
+public:
+    LumenReflectionHeightFogAndDiagnosticTest()
+    {
+        name = "lumen_reflection_height_fog_and_dedicated_rays";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            // Verify CPU packing fast-path and parameter conversion first.
+            {
+                environment::EnvironmentSnapshot snap{};
+                snap.volumetricFog.enabled = false;
+                snap.volumetricFog.density = 0.45f;
+                if (builtin_pass::packLumenHeightFogParams(snap, true) != builtin_pass::ShaderLumenHeightFogParams{}) {
+                    return RHITestResult::fail("Disabled scene fog must pack to zero fast-path params");
+                }
+                snap.volumetricFog.enabled = true;
+                if (builtin_pass::packLumenHeightFogParams(snap, false) != builtin_pass::ShaderLumenHeightFogParams{}) {
+                    return RHITestResult::fail("heightFog=false must pack to zero fast-path params");
+                }
+                snap.volumetricFog.density = 0.0f;
+                snap.volumetricFog.secondDensity = 0.0f;
+                if (builtin_pass::packLumenHeightFogParams(snap, true) != builtin_pass::ShaderLumenHeightFogParams{}) {
+                    return RHITestResult::fail("Zero-density fog must pack to zero fast-path params");
+                }
+            }
+
+            const auto& caps = context.device.capabilities();
+            if (!caps.meshShader || !caps.taskShader || !caps.geometryShader || !caps.bindlessDescriptorHeap) {
+                return RHITestResult::skip("Lumen reflection height fog test requires --rhi-realtime");
+            }
+
+            scene::SceneDocument document;
+            const auto path = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/CornellBox.metallic_scene.json";
+            if (!document.load(path)) {
+                return RHITestResult::fail("Load Cornell box: " + document.documentWarning() + document.lastLoadResult().error);
+            }
+            const auto& gi = document.realtimeGI();
+            if (!gi || gi->distanceFieldPaths.empty() || gi->meshCardPaths.empty()) {
+                return RHITestResult::fail("CornellBox is missing realtime GI distance fields or mesh cards");
+            }
+
+            // Material 0 (Floor, Ceiling, BackWall): mirror -> hits on Floor/Ceiling and open-front misses on BackWall.
+            // Materials 1 & 2 (LeftWall, RightWall): remain matte rough (1.0) -> gray base in dedicatedReflectionRays,
+            //   with modest emissive so SurfaceCache cards provide bright direct hit radiance even without sun.
+            // Material 3 (ShortBlock, TallBlock): roughness 0.35 -> partial fade (0.5) at maxRoughness 0.4, also emissive.
+            if (document.materials().size() < 4) {
+                return RHITestResult::fail("Unexpected CornellBox material count");
+            }
+            {
+                auto mirror = document.materials()[0];
+                mirror.roughnessFactor = 0.0f;
+                mirror.metallicFactor = 0.8f;
+                mirror.specularFactor = 1.0f;
+                if (!document.setMaterialProperties(0, mirror)) {
+                    return RHITestResult::fail("Failed to update CornellBox mirror material");
+                }
+                auto leftWall = document.materials()[1];
+                leftWall.emissiveFactor = float3(2.0f, 0.3f, 0.2f);
+                if (!document.setMaterialProperties(1, leftWall)) {
+                    return RHITestResult::fail("Failed to update CornellBox left wall material");
+                }
+                auto rightWall = document.materials()[2];
+                rightWall.emissiveFactor = float3(0.2f, 2.0f, 0.3f);
+                if (!document.setMaterialProperties(2, rightWall)) {
+                    return RHITestResult::fail("Failed to update CornellBox right wall material");
+                }
+                auto partialFade = document.materials()[3];
+                partialFade.roughnessFactor = 0.35f;
+                partialFade.metallicFactor = 0.8f;
+                partialFade.specularFactor = 1.0f;
+                partialFade.emissiveFactor = float3(0.8f, 0.8f, 1.2f);
+                if (!document.setMaterialProperties(3, partialFade)) {
+                    return RHITestResult::fail("Failed to update CornellBox partial-fade material");
+                }
+            }
+
+            RenderWorld world;
+            world.setScene(&document);
+            world.setEnvironment({.enabled = false, .visible = false});
+
+            const auto toJsonPaths = [](const auto& paths) {
+                auto array = RenderGraphProperties::array();
+                for (const auto& entry : paths) { array.push_back(entry.generic_string()); }
+                return array;
+            };
+
+            constexpr float kMaxTraceDistance = 2.5f;
+            constexpr float kMaxRoughness = 0.4f;
+            constexpr float kMaxRayIntensity = 40.0f;
+
+            RenderGraph graph;
+            const auto edge = [&](std::string_view from, std::string_view src, std::string_view to, std::string_view dst) {
+                return graph.addEdge(makeRenderGraphFieldName(from, src), makeRenderGraphFieldName(to, dst));
+            };
+            if (!graph.addNode("VisibilityBufferPass", "VBuffer", {{"initialLoad", true}, {"enableClusterRtx", false}}) ||
+                !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {{"materialBinning", false}, {"outputLinear", true},
+                    {"exportLumenReceivers", true}, {"exportLumenSpecular", true}}) ||
+                !graph.addNode("GlobalDistanceFieldPagesPass", "GDF", {{"distanceFieldPaths", toJsonPaths(gi->distanceFieldPaths)},
+                    {"center", {0.0, 1.0, 0.0}}, {"extent", 1.8}, {"resolution", 112}, {"maxPhysicalPages", 1728},
+                    {"quantized", true}, {"buildObjectGrid", true}, {"persistentPages", true}}) ||
+                !graph.addNode("LumenSurfaceCachePass", "SurfaceCache", {{"meshCardPaths", toJsonPaths(gi->meshCardPaths)},
+                    {"atlasSize", 512}, {"tileResolution", 32}, {"persistentCards", true}})) {
+                return RHITestResult::fail("Failed to create CornellBox Lumen graph nodes");
+            }
+            for (const auto* field : {"visibility", "rasterInfo", "domain", "depth"}) {
+                if (!edge("VBuffer", field, "Deferred", field)) {
+                    return RHITestResult::fail("Failed to wire VBuffer -> Deferred");
+                }
+            }
+
+            const auto addReflectionNode = [&](const char* name, RenderGraphProperties props, bool wireSceneColor) {
+                props["maxTraceDistance"] = kMaxTraceDistance;
+                props["maxRoughness"] = kMaxRoughness;
+                props["maxRayIntensity"] = kMaxRayIntensity;
+                if (!graph.addNode("LumenReflectionPass", name, std::move(props))) { return false; }
+                for (const auto* field : {"pageTable", "pageAtlas", "coarseMip", "domain", "objectGrid", "objectGridScene"}) {
+                    if (!edge("GDF", field, name, field)) { return false; }
+                }
+                constexpr std::array surfaceBindings{std::pair{"cards", "cards"}, std::pair{"scene", "cardScene"},
+                    std::pair{"depth", "cardDepth"}, std::pair{"lighting", "cardLighting"}};
+                for (const auto& [src, dst] : surfaceBindings) {
+                    if (!edge("SurfaceCache", src, name, dst)) { return false; }
+                }
+                if (!edge("Deferred", "lumenPosition", name, "position") ||
+                    !edge("Deferred", "lumenNormal", name, "normal") ||
+                    !edge("Deferred", "lumenSpecular", name, "specular")) {
+                    return false;
+                }
+                if (wireSceneColor && !edge("Deferred", "color", name, "sceneColor")) { return false; }
+                return true;
+            };
+
+            if (!addReflectionNode("ReflectionsNoFog", {{"heightFog", false}, {"traceOnly", true}}, false) ||
+                !addReflectionNode("ReflectionsFog", {{"heightFog", true}, {"exportDedicatedReflectionRays", true}}, true) ||
+                !addReflectionNode("ReflectionsClassified", {{"heightFog", true}, {"classifiedTracing", true},
+                    {"traceOnly", true}, {"exportDedicatedReflectionRays", true}}, false) ||
+                !addReflectionNode("ReflectionsHalfRes", {{"heightFog", true}, {"classifiedTracing", true},
+                    {"downsampleFactor", 2}, {"traceOnly", true}, {"exportDedicatedReflectionRays", true}}, false)) {
+                return RHITestResult::fail("Failed to wire LumenReflectionPass test nodes");
+            }
+
+            constexpr uint32_t width = 128, height = 96;
+            constexpr size_t pixelCount = size_t(width) * height;
+            constexpr uint64_t rgba32Bytes = pixelCount * 16;
+            constexpr uint64_t rgba16Bytes = pixelCount * 8;
+            constexpr uint64_t rgba8Bytes = pixelCount * 4;
+            const std::array outputs{
+                "Deferred.lumenPosition",
+                "Deferred.lumenSpecular",
+                "ReflectionsNoFog.reflections",
+                "ReflectionsNoFog.trace",
+                "ReflectionsNoFog.rayData",
+                "ReflectionsFog.reflections",
+                "ReflectionsFog.dedicatedReflectionRays",
+                "ReflectionsClassified.reflections",
+                "ReflectionsClassified.dedicatedReflectionRays",
+                "ReflectionsHalfRes.dedicatedReflectionRays",
+            };
+            const std::array<uint64_t, outputs.size()> sizes{
+                rgba32Bytes, rgba16Bytes, rgba16Bytes, rgba32Bytes, rgba16Bytes,
+                rgba16Bytes, rgba8Bytes, rgba16Bytes, rgba8Bytes, rgba8Bytes,
+            };
+            uint64_t totalReadbackBytes = 0;
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                graph.markOutput(outputs[i]);
+                totalReadbackBytes += sizes[i];
+            }
+
+            auto readback = checked(context.device.createBuffer({.size = totalReadbackBytes,
+                .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback}),
+                "allocate reflection fog readback");
+
+            RenderView view;
+            view.setRenderResolution(width, height);
+            if (!view.setCamera({.eye = {0.0f, 1.0f, 3.2f}, .center = {0.0f, 1.0f, 0.0f}, .up = {0.0f, 1.0f, 0.0f},
+                    .fovDegrees = 62.0f, .nearPlane = 0.05f, .farPlane = 50.0f, .orthographic = false})) {
+                return RHITestResult::fail("Failed to configure CornellBox camera");
+            }
+
+            RenderGraphExecutor executor;
+            executor.bindRenderView(&view);
+            executor.bindRenderWorld(&world);
+            std::string log;
+            const auto errors = context.validationMessageCount ? context.validationMessageCount->load() : 0;
+            if (!executor.compile(context.device, graph, width, height, log)) {
+                return RHITestResult::fail("Compile reflection fog graph: " + log);
+            }
+
+            const auto executeAndReadback = [&]() -> std::vector<std::byte> {
+                checked(executor.execute({.graphicsQueue = &context.graphicsQueue}), "execute reflection fog graph");
+                checked(executor.waitForSubmittedWork(), "wait for reflection fog graph");
+                bench::GPUCommands capture(context.graphicsQueue);
+                checked(capture.initialize(context.device), "begin reflection fog capture");
+                uint64_t offset = 0;
+                for (size_t i = 0; i < outputs.size(); ++i) {
+                    auto& resource = *executor.outputResource(outputs[i]);
+                    checked(executor.transitionOutput(*capture.commands, outputs[i], ResourceState::TransferSource),
+                        "transition reflection output");
+                    checked(capture.commands->copyTextureToBuffer({.texture = resource.texture,
+                        .buffer = checked(readback->slice({offset, sizes[i]}), "reflection readback slice"),
+                        .width = resource.desc.width, .height = resource.desc.height, .depth = resource.desc.depth,
+                        .layerCount = resource.desc.layerCount}), "copy reflection output");
+                    offset += sizes[i];
+                }
+                const BufferBarrierDesc host{.buffer = readback.get(),
+                    .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                    .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                checked(capture.commands->synchronize({.buffers = {&host, 1}}), "publish reflection readback");
+                checked(capture.submitAndWait(), "submit reflection readback");
+                readback->invalidate();
+                const auto* mapped = static_cast<const std::byte*>(readback->map());
+                if (!mapped) { throw std::runtime_error("Could not map reflection readback buffer"); }
+                std::vector<std::byte> bytes(mapped, mapped + totalReadbackBytes);
+                readback->unmap();
+                return bytes;
+            };
+
+            const auto outputOffset = [&](size_t index) {
+                uint64_t offset = 0;
+                for (size_t i = 0; i < index; ++i) { offset += sizes[i]; }
+                return offset;
+            };
+            const auto readF4 = [](const std::byte* base, size_t pixel) {
+                std::array<float, 4> value{};
+                std::memcpy(value.data(), base + pixel * 16, 16);
+                return value;
+            };
+            const auto readH4 = [](const std::byte* base, size_t pixel) {
+                std::array<uint16_t, 4> raw{};
+                std::memcpy(raw.data(), base + pixel * 8, 8);
+                return std::array<float, 4>{decodeHalf(raw[0]), decodeHalf(raw[1]), decodeHalf(raw[2]), decodeHalf(raw[3])};
+            };
+            const auto readU8x4 = [](const std::byte* base, size_t pixel) {
+                std::array<uint8_t, 4> value{};
+                std::memcpy(value.data(), base + pixel * 4, 4);
+                return value;
+            };
+
+            auto environment = document.worldEnvironment();
+            environment.sun.enabled = false;
+            environment.moon.enabled = false;
+            environment.volumetricFog.enabled = false;
+
+            uint32_t hitPixelsChecked = 0, missPixelsChecked = 0, directionalMissPixels = 0;
+            uint32_t skyPixels = 0, grayPixels = 0, mirrorRedPixels = 0, fadePixels = 0;
+            double maxFogError = 0.0;
+
+            for (int frame = 0; frame < 3; ++frame) {
+                if (frame == 0) {
+                    environment.volumetricFog.enabled = false;
+                    environment.sun.enabled = false;
+                } else if (frame == 1) {
+                    environment.volumetricFog.enabled = true;
+                    environment.volumetricFog.density = 0.80f;
+                    environment.volumetricFog.heightFalloff = 0.2f;
+                    environment.volumetricFog.heightMeters = 0.0f;
+                    environment.volumetricFog.secondDensity = 0.0f;
+                    environment.volumetricFog.emissive = float3(1.0f, 0.25f, 0.0f);
+                    environment.volumetricFog.albedo = float3(1.0f, 1.0f, 1.0f);
+                    environment.volumetricFog.extinctionScale = 1.0f;
+                    environment.volumetricFog.startDistanceMeters = 0.0f;
+                    environment.sun.enabled = false;
+                } else {
+                    environment.volumetricFog.enabled = true;
+                    environment.volumetricFog.density = 0.20f;
+                    environment.volumetricFog.heightFalloff = 0.10f;
+                    environment.volumetricFog.heightMeters = 0.0f;
+                    environment.volumetricFog.secondDensity = 0.40f;
+                    environment.volumetricFog.secondHeightFalloff = 0.15f;
+                    environment.volumetricFog.secondHeightOffsetMeters = 1.0f;
+                    environment.volumetricFog.emissive = float3(0.0f, 0.0f, 0.0f);
+                    environment.volumetricFog.albedo = float3(1.0f, 0.9f, 0.7f);
+                    environment.volumetricFog.scatteringDistribution = 0.5f;
+                    environment.volumetricFog.directionalScatteringIntensity = 1.0f;
+                    environment.sun.enabled = true;
+                    environment.sun.direction = float3(0.0f, -0.3f, -0.9539392f);
+                    environment.sun.color = float3(1.0f, 0.95f, 0.85f);
+                    environment.sun.illuminance = 10.0f;
+                }
+
+                if (!world.setWorldEnvironment(environment)) {
+                    return RHITestResult::fail("Failed to update world environment on frame " + std::to_string(frame));
+                }
+                const auto bytes = executeAndReadback();
+                const auto* posBytes = bytes.data() + outputOffset(0);
+                const auto* specBytes = bytes.data() + outputOffset(1);
+                const auto* noFogReflBytes = bytes.data() + outputOffset(2);
+                const auto* traceBytes = bytes.data() + outputOffset(3);
+                const auto* rayBytes = bytes.data() + outputOffset(4);
+                const auto* fogReflBytes = bytes.data() + outputOffset(5);
+                const auto* fusedDiagBytes = bytes.data() + outputOffset(6);
+                const auto* classifiedReflBytes = bytes.data() + outputOffset(7);
+                const auto* classifiedDiagBytes = bytes.data() + outputOffset(8);
+                const auto* halfResDiagBytes = bytes.data() + outputOffset(9);
+
+                if (std::memcmp(fogReflBytes, classifiedReflBytes, rgba16Bytes) != 0) {
+                    return RHITestResult::fail("Classified and fused reflections diverged on frame " + std::to_string(frame));
+                }
+                if (std::memcmp(fusedDiagBytes, classifiedDiagBytes, rgba8Bytes) != 0 ||
+                    std::memcmp(fusedDiagBytes, halfResDiagBytes, rgba8Bytes) != 0) {
+                    return RHITestResult::fail("dedicatedReflectionRays differed between fused, classified, and half-res modes");
+                }
+
+                if (frame == 0) {
+                    if (std::memcmp(noFogReflBytes, fogReflBytes, rgba16Bytes) != 0) {
+                        return RHITestResult::fail("Disabled fog did not preserve bit-identical reflection radiance");
+                    }
+
+                    // Validate dedicatedReflectionRays classification across every pixel.
+                    for (size_t pixel = 0; pixel < pixelCount; ++pixel) {
+                        const auto pos = readF4(posBytes, pixel);
+                        const auto spec = readH4(specBytes, pixel);
+                        const auto diag = readU8x4(fusedDiagBytes, pixel);
+                        if (diag[3] != 255u) {
+                            return RHITestResult::fail("dedicatedReflectionRays alpha must be opaque 255");
+                        }
+                        if (pos[3] <= 0.0f) {
+                            if (diag[0] != 0u || diag[1] != 0u || diag[2] != 0u) {
+                                return RHITestResult::fail("Sky pixel in dedicatedReflectionRays was not black");
+                            }
+                            ++skyPixels;
+                            continue;
+                        }
+                        const bool hasSpec = spec[0] > 0.0f || spec[1] > 0.0f || spec[2] > 0.0f;
+                        const float fade = std::clamp((kMaxRoughness - spec[3]) * 10.0f, 0.0f, 1.0f);
+                        if (!hasSpec || fade <= 0.0f) {
+                            if (diag[0] != diag[1] || diag[1] != diag[2] || diag[0] < 14u) {
+                                return RHITestResult::fail("Non-reflection geometry pixel in dedicatedReflectionRays was not lit gray");
+                            }
+                            ++grayPixels;
+                        } else if (spec[3] < 0.01f) {
+                            if (diag[0] < 250u || diag[1] != 0u || diag[2] != 0u) {
+                                return RHITestResult::fail("Mirror pixel in dedicatedReflectionRays was not full red");
+                            }
+                            ++mirrorRedPixels;
+                        } else if (fade > 0.1f && fade < 0.9f) {
+                            if (!(diag[0] > diag[1] && diag[1] == diag[2] && diag[1] > 0u)) {
+                                return RHITestResult::fail("Partial-fade pixel in dedicatedReflectionRays did not blend red over gray");
+                            }
+                            ++fadePixels;
+                        }
+                    }
+                    if (skyPixels < 32u || grayPixels < 32u || mirrorRedPixels < 32u || fadePixels < 32u) {
+                        return RHITestResult::fail("Insufficient dedicatedReflectionRays pixel coverage: sky=" +
+                            std::to_string(skyPixels) + " gray=" + std::to_string(grayPixels) +
+                            " mirror=" + std::to_string(mirrorRedPixels) + " fade=" + std::to_string(fadePixels));
+                    }
+                    continue;
+                }
+
+                const auto snapshot = resolveWorldEnvironment(&document, &world);
+                const auto packedFog = builtin_pass::packLumenHeightFogParams(snapshot, true);
+                if (packedFog.albedoAndFlags[3] <= 0.0f) {
+                    return RHITestResult::fail("Expected active height fog params on frame " + std::to_string(frame));
+                }
+
+                if (std::memcmp(noFogReflBytes, fogReflBytes, rgba16Bytes) == 0) {
+                    return RHITestResult::fail("Active scene fog did not alter reflection radiance on frame " +
+                        std::to_string(frame));
+                }
+
+                for (size_t pixel = 0; pixel < pixelCount; ++pixel) {
+                    const auto rayData = readH4(rayBytes, pixel);
+                    if (rayData[3] <= 0.0f) { continue; }
+                    const auto pos = readF4(posBytes, pixel);
+                    const auto trace = readF4(traceBytes, pixel);
+                    const auto noFog = readH4(noFogReflBytes, pixel);
+                    const auto fogged = readH4(fogReflBytes, pixel);
+                    if (std::lround(trace[3]) == 4) { continue; } // kCacheSceneMismatch
+                    const bool isHit = std::lround(trace[1]) == 2; // kGlobalDistanceFieldHit
+                    if (!isHit && (noFog[0] != 0.0f || noFog[1] != 0.0f || noFog[2] != 0.0f)) {
+                        return RHITestResult::fail("heightFog=false leaked non-zero miss radiance on frame " +
+                            std::to_string(frame));
+                    }
+
+                    const auto fogRef = evaluateLumenHeightFogReference(packedFog, {pos[0], pos[1], pos[2]},
+                        {rayData[0], rayData[1], rayData[2]}, trace[0], isHit);
+                    std::array<float, 3> expected{
+                        noFog[0] * fogRef[3] + fogRef[0],
+                        noFog[1] * fogRef[3] + fogRef[1],
+                        noFog[2] * fogRef[3] + fogRef[2],
+                    };
+                    const float maxExpected = std::max({expected[0], expected[1], expected[2]});
+                    if (maxExpected > kMaxRayIntensity) {
+                        const float scale = kMaxRayIntensity / maxExpected;
+                        for (float& c : expected) { c *= scale; }
+                    }
+                    for (size_t c = 0; c < 3; ++c) {
+                        const double err = std::abs(double(fogged[c]) - double(expected[c]));
+                        maxFogError = std::isfinite(fogged[c]) ? std::max(maxFogError, err) : std::numeric_limits<double>::infinity();
+                        const double tol = std::max(0.02, 0.02 * std::abs(double(expected[c])));
+                        if (!(err <= tol)) {
+                            return RHITestResult::fail("Height fog reflection mismatch on frame " + std::to_string(frame) +
+                                " pixel " + std::to_string(pixel) + " ch " + std::to_string(c) +
+                                " got " + std::to_string(fogged[c]) + " expected " + std::to_string(expected[c]) +
+                                " isHit=" + std::to_string(isHit));
+                        }
+                    }
+
+                    if (frame == 1) {
+                        const float noFogMax = std::max({noFog[0], noFog[1], noFog[2]});
+                        if (isHit && fogRef[3] < 0.99f && noFogMax > 0.05f) { ++hitPixelsChecked; }
+                        if (!isHit) {
+                            const auto shortDistRef = evaluateLumenHeightFogReference(packedFog, {pos[0], pos[1], pos[2]},
+                                {rayData[0], rayData[1], rayData[2]}, kMaxTraceDistance, true);
+                            if (fogged[0] > 0.5f && shortDistRef[0] < 0.15f) { ++missPixelsChecked; }
+                        }
+                    } else if (frame == 2 && !isHit && fogged[0] > 0.1f) {
+                        ++directionalMissPixels;
+                    }
+                }
+            }
+
+            if (hitPixelsChecked < 32u || missPixelsChecked < 32u || directionalMissPixels < 32u) {
+                return RHITestResult::fail("Insufficient height fog reflection coverage: hits=" +
+                    std::to_string(hitPixelsChecked) + " farMisses=" + std::to_string(missPixelsChecked) +
+                    " sunMisses=" + std::to_string(directionalMissPixels));
+            }
+            if (context.validationMessageCount && context.validationMessageCount->load() != errors) {
+                return RHITestResult::fail("Vulkan validation reported an error during Lumen reflection fog/diagnostic test");
+            }
+            return RHITestResult::pass("Verified reflection analytical height fog (hits=" + std::to_string(hitPixelsChecked) +
+                ", 1e13f misses=" + std::to_string(missPixelsChecked) + ", sun misses=" + std::to_string(directionalMissPixels) +
+                ", maxErr=" + std::to_string(maxFogError) + ") and dedicatedReflectionRays (sky=" + std::to_string(skyPixels) +
+                ", gray=" + std::to_string(grayPixels) + ", mirror=" + std::to_string(mirrorRedPixels) +
+                ", fade=" + std::to_string(fadePixels) + ") across fused/classified/half-res modes");
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenReflectionHeightFogAndDiagnosticTest);
 } // namespace
 } // namespace metallic::tests

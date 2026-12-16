@@ -42,6 +42,9 @@ struct LumenRadianceCacheTraceParams
     float continuationProbability;
     uint maxProbesToTrace;
     uint probeTraceOffset;
+    ResourceHandle<Texture2D<float4>> radianceAtlasRead;
+    ResourceHandle<Texture2D<float>> blueNoiseScalar;
+    float newDataTemporalWeight;
 };
 
 struct RadianceCacheTraceData
@@ -135,20 +138,42 @@ float4 unpackRadianceDepth(uint2 packed)
     return float4(unpackHalf2x16ToFloat(packed.x), unpackHalf2x16ToFloat(packed.y));
 }
 
+// RC-7: pack radiance RGB (3x FP16) + UE6 R16_UINT depth metadata (hit/frontface/twoSided) into uint2.
+uint2 packRawRadianceDepth(float3 radiance, LumenProbeDepth depth)
+{
+    uint rg = packHalf2x16(radiance.xy);
+    uint b = packHalf2x16(float2(radiance.z, 0.0f)) & 0xffffu;
+    return uint2(rg, b | (encodeLumenProbeDepth(depth) << 16u));
+}
+
+float3 unpackRawRadiance(uint2 packed)
+{
+    return float3(unpackHalf2x16ToFloat(packed.x), unpackHalf2x16ToFloat(packed.y & 0xffffu).x);
+}
+
+LumenProbeDepth unpackRawDepth(uint2 packed)
+{
+    return decodeLumenProbeDepth(packed.y >> 16u);
+}
+
 float3 accumulateDirectionRadiance(RWStructuredBuffer<uint2> rawAtlas, RWStructuredBuffer<uint> history,
-    uint address, float3 radiance, float hitDistance, uint hitClass, bool reset, float minTraceDistance)
+    uint address, float3 radiance, float hitDistance, bool opaqueHit, uint hitClass, bool reset, float minTraceDistance)
 {
     uint sampleCount = 0u;
     if (!reset) {
         uint previous = history[address];
         if ((previous & 0xffu) != 0u && (previous >> 8u) == hitClass) {
-            float4 old = unpackRadianceDepth(rawAtlas[address]);
+            uint2 oldPacked = rawAtlas[address];
+            float3 oldRadiance = unpackRawRadiance(oldPacked);
+            LumenProbeDepth oldDepth = unpackRawDepth(oldPacked);
             // Angular jitter changes hit depth along the same surface. Keep
             // nearby transitions out of the average and retain the new depth.
-            float distanceTolerance = max(0.05f * min(hitDistance, old.w), 0.1f * minTraceDistance);
-            if (abs(hitDistance - old.w) <= distanceTolerance && all(isfinite(old.xyz))) {
+            float distanceTolerance = max(0.05f * min(hitDistance, oldDepth.hitDistance), 0.1f * minTraceDistance);
+            bool depthCompatible = (!opaqueHit && !oldDepth.hit) ||
+                (opaqueHit && oldDepth.hit && abs(hitDistance - oldDepth.hitDistance) <= distanceTolerance);
+            if (depthCompatible && all(isfinite(oldRadiance))) {
                 sampleCount = min(previous & 0xffu, kMaxDirectionHistorySamples - 1u);
-                radiance = lerp(old.xyz, radiance, rcp(float(sampleCount + 1u)));
+                radiance = lerp(oldRadiance, radiance, rcp(float(sampleCount + 1u)));
             }
         }
     }
@@ -219,9 +244,9 @@ float3 accumulateContinuation(RWStructuredBuffer<uint2> rawAtlas, RWStructuredBu
         if (!reset) {
             float4 previous = unpackRadianceDepth(history[address]);
             if (previous.w > 0.0f) {
-                float priorDistance = unpackRadianceDepth(rawAtlas[address]).w;
-                float tolerance = max(0.05f * min(hitDistance, priorDistance), 0.1f * minTraceDistance);
-                if (abs(hitDistance - priorDistance) <= tolerance) {
+                LumenProbeDepth priorDepth = unpackRawDepth(rawAtlas[address]);
+                float tolerance = max(0.05f * min(hitDistance, priorDepth.hitDistance), 0.1f * minTraceDistance);
+                if (priorDepth.hit && abs(hitDistance - priorDepth.hitDistance) <= tolerance) {
                     count = min(previous.w, kMaxContinuationHistorySamples - 1.0f);
                     sample.xyz = lerp(previous.xyz, sample.xyz, rcp(count + 1.0f));
                 }
@@ -295,7 +320,8 @@ void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     float3 radiance = sampleHitRadiance
         ? hit.radiance.xyz
         : (!opaqueHit ? sampleLumenSky(params.sky, direction, float(traceResolution)) : 0.0f);
-    float hitDistance = min(opaqueHit ? hit.metrics.x : params.maxTraceDistance, kMaxHalfFloat);
+    float hitDistance = min(opaqueHit ? hit.metrics.x : params.maxTraceDistance, 65503.0f);
+    LumenProbeDepth probeDepth = {hitDistance, opaqueHit, true, false};
     uint hitClass = progressive ? ((hit.state.x << 8u) | (hit.state.w << 1u) | uint(sampleHitRadiance)) : 0u;
 
     RWStructuredBuffer<uint2> rawAtlas = resolveUniform(params.rawAtlas);
@@ -305,7 +331,7 @@ void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
 #if defined(METALLIC_LUMEN_WRC_SPARSE_CONTINUATION)
         radiance = min(radiance + continuation.xyz, kMaxHalfFloat);
 #endif
-        uint2 packedSample = packRadianceDepth(radiance, hitDistance);
+        uint2 packedSample = packRawRadianceDepth(radiance, probeDepth);
         for (uint y = 0u; y < upsampleFactor; ++y) {
             for (uint x = 0u; x < upsampleFactor; ++x) {
                 uint address = rawProbeAddress(trace.probeIndex, probeTexelBase + uint2(x, y), probeResolution);
@@ -321,13 +347,13 @@ void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
         uint address = rawProbeAddress(trace.probeIndex, traceTexel, probeResolution);
         if (progressive) {
             radiance = accumulateDirectionRadiance(rawAtlas, resolveUniform(params.directionHistory), address,
-                radiance, hitDistance, hitClass, trace.resetDirectionHistory, minTraceDistance);
+                radiance, hitDistance, opaqueHit, hitClass, trace.resetDirectionHistory, minTraceDistance);
         }
 #if defined(METALLIC_LUMEN_WRC_SPARSE_CONTINUATION)
         radiance = min(radiance + accumulateContinuation(rawAtlas, resolveUniform(params.continuationHistory),
             address, continuation, hitDistance, trace.resetDirectionHistory, minTraceDistance), kMaxHalfFloat);
 #endif
-        rawAtlas[address] = packRadianceDepth(radiance, hitDistance);
+        rawAtlas[address] = packRawRadianceDepth(radiance, probeDepth);
     }
 }
 
@@ -355,11 +381,12 @@ bool radianceCacheProbeSeesPoint(RWStructuredBuffer<uint2> atlas, uint probeInde
         return true;
     }
     uint2 occlusionTexel = directionTexel(rayVector, probeResolution);
-    float depth = unpackRadianceDepth(atlas[rawProbeAddress(probeIndex, occlusionTexel, probeResolution)]).w;
+    float depth = unpackRawDepth(atlas[rawProbeAddress(probeIndex, occlusionTexel, probeResolution)]).hitDistance;
     return depth * depth >= distanceSq;
 }
 
-// UE6 LumenRadianceCache.usf, FilterProbeRadianceWithGatherCS (hit-point direction reprojection + compact TempRadianceAtlas).
+// UE6 LumenRadianceCache.usf, FilterProbeRadianceWithGatherCS (hit-point reprojection + R16_UINT depth +
+// post-filter temporal EMA + blue-noise stochastic quantization + compact TempRadianceAtlas).
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void lumenRadianceCacheFilterMain(uint3 thread : SV_DispatchThreadID)
@@ -379,9 +406,10 @@ void lumenRadianceCacheFilterMain(uint3 thread : SV_DispatchThreadID)
 
     RWStructuredBuffer<uint2> rawAtlas = resolveUniform(params.rawAtlas);
     uint atlasAddress = rawProbeAddress(trace.probeIndex, texel, probeResolution);
-    float4 traceSample = unpackRadianceDepth(rawAtlas[atlasAddress]);
-    float3 radiance = traceSample.xyz;
-    float hitDistance = traceSample.w;
+    uint2 rawPacked = rawAtlas[atlasAddress];
+    float3 radiance = unpackRawRadiance(rawPacked);
+    LumenProbeDepth selfDepth = unpackRawDepth(rawPacked);
+    float hitDistance = selfDepth.hitDistance;
     float totalWeight = 1.0f;
     float2 probeUV = (float2(texel) + 0.5f) / float(probeResolution);
     float3 direction = lumenEquiAreaSphericalMapping(probeUV);
@@ -407,25 +435,26 @@ void lumenRadianceCacheFilterMain(uint3 thread : SV_DispatchThreadID)
                 if (neighborToProbeHitDist > max(probeTMin, 1e-4f)) {
                     float3 neighborDir = neighborToProbeHit / neighborToProbeHitDist;
                     uint2 neighborTexel = directionTexel(neighborDir, probeResolution);
-                    float4 neighborSample = unpackRadianceDepth(rawAtlas[rawProbeAddress(neighborIndex, neighborTexel, probeResolution)]);
-                    float neighborHitDistance = neighborSample.w;
-
-                    float3 neighborOcclusionTestPosition = neighborWorldPosition + occlusionTestOffset * direction;
-                    float3 toNeighborOcclusionPosition = neighborOcclusionTestPosition - trace.worldCenter;
-                    float3 occlusionTestPosition = trace.worldCenter + occlusionTestOffset * direction;
-                    float3 toOcclusionPosition = occlusionTestPosition - neighborWorldPosition;
-                    float occlusionWeight = radianceCacheProbeSeesPoint(rawAtlas, trace.probeIndex, probeResolution,
-                        toNeighborOcclusionPosition) && radianceCacheProbeSeesPoint(rawAtlas, neighborIndex, probeResolution,
-                        toOcclusionPosition) ? 1.0f : 0.0f;
-
-                    float3 neighborHitPosition = neighborWorldPosition + neighborDir * neighborHitDistance;
+                    uint2 neighborPacked = rawAtlas[rawProbeAddress(neighborIndex, neighborTexel, probeResolution)];
+                    LumenProbeDepth neighborDepth = unpackRawDepth(neighborPacked);
+                    float occlusionWeight = (neighborDepth.frontface || neighborDepth.twoSided) ? 1.0f : 0.0f;
+                    if (occlusionWeight > 0.0f) {
+                        float3 neighborOcclusionTestPosition = neighborWorldPosition + occlusionTestOffset * direction;
+                        float3 toNeighborOcclusionPosition = neighborOcclusionTestPosition - trace.worldCenter;
+                        float3 occlusionTestPosition = trace.worldCenter + occlusionTestOffset * direction;
+                        float3 toOcclusionPosition = occlusionTestPosition - neighborWorldPosition;
+                        occlusionWeight = radianceCacheProbeSeesPoint(rawAtlas, trace.probeIndex, probeResolution,
+                            toNeighborOcclusionPosition) && radianceCacheProbeSeesPoint(rawAtlas, neighborIndex, probeResolution,
+                            toOcclusionPosition) ? 1.0f : 0.0f;
+                    }
+                    float3 neighborHitPosition = neighborWorldPosition + neighborDir * neighborDepth.hitDistance;
                     float3 toNeighborHit = neighborHitPosition - trace.worldCenter;
                     float toNeighborHitLength = length(toNeighborHit);
-                    if (toNeighborHitLength > 0.0f) {
+                    if (toNeighborHitLength > 0.0f && occlusionWeight > 0.0f) {
                         float neighborAngle = radianceCacheAcosFast(clamp(dot(toNeighborHit, direction) / toNeighborHitLength, -1.0f, 1.0f));
                         float angleWeight = 1.0f - saturate(neighborAngle / kSpatialFilterMaxRadianceHitAngle);
                         float weight = angleWeight * occlusionWeight;
-                        radiance += neighborSample.xyz * weight;
+                        radiance += unpackRawRadiance(neighborPacked) * weight;
                         totalWeight += weight;
                     }
                 }
@@ -433,8 +462,28 @@ void lumenRadianceCacheFilterMain(uint3 thread : SV_DispatchThreadID)
         }
     }
 
+    float3 filteredLighting = radiance / totalWeight;
+    uint2 probeAtlasCoord = lumenRadianceProbeAtlasCoord(trace.probeIndex, clipmap.layout.w);
+    // UE6 UpdateProbeLightingHistory (LumenRadianceCache.usf:827-836,980-984).
+    float newDataAlpha = trace.resetDirectionHistory ? 1.0f : params.newDataTemporalWeight;
+    if (newDataAlpha < 1.0f && params.radianceAtlasRead.index != 0xffffffffu) {
+        uint2 finalAtlasCoord = probeAtlasCoord * (probeResolution + 2u) + 1u + texel;
+        float3 historyLighting = resolveUniform(params.radianceAtlasRead).Load(int3(finalAtlasCoord, 0)).xyz;
+        if (all(isfinite(historyLighting))) {
+            filteredLighting = lerp(historyLighting, filteredLighting, newDataAlpha);
+        }
+    }
+    if (!all(isfinite(filteredLighting))) {
+        filteredLighting = 0.0f;
+    }
+    if (params.blueNoiseScalar.index != 0xffffffffu) {
+        float randomScalar = lumenProbeBlueNoiseScalar(resolveUniform(params.blueNoiseScalar),
+            probeAtlasCoord * probeResolution + texel, params.frameNumber & 7u);
+        // RGBA16Sfloat has 10 mantissa bits (UE6 QuantizeForFloatRenderTarget).
+        filteredLighting = lumenQuantizeForFloatRenderTarget(filteredLighting, randomScalar, float3(1.0f / 1024.0f));
+    }
     resolveUniform(params.filteredAtlas)[rawProbeAddress(thread.z, texel, probeResolution)] =
-        packRadianceDepth(radiance / totalWeight, hitDistance);
+        packRadianceDepth(filteredLighting, 0.0f);
 }
 
 // UE6 LumenRadianceCache.usf, FixupBordersAndGenerateMipsCS at the default single mip (reading compact TempRadianceAtlas).
@@ -458,7 +507,7 @@ void lumenRadianceCacheBordersMain(uint3 thread : SV_DispatchThreadID)
     }
 
     uint2 texel = wrapOctahedralBorder(finalProbeTexel, finalProbeResolution, border);
-    uint2 probeAtlasCoord = uint2(trace.probeIndex % clipmap.layout.w, trace.probeIndex / clipmap.layout.w);
+    uint2 probeAtlasCoord = lumenRadianceProbeAtlasCoord(trace.probeIndex, clipmap.layout.w);
     uint2 finalAtlasCoord = finalProbeTexel + finalProbeResolution * probeAtlasCoord;
     uint2 packedRadiance = resolveUniform(params.filteredAtlas)[rawProbeAddress(thread.z, texel, probeResolution)];
     resolveUniform(params.radianceAtlas)[finalAtlasCoord] = float4(unpackRadianceDepth(packedRadiance).xyz, 0.0f);

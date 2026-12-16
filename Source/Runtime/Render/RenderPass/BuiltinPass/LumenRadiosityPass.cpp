@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <vector>
 
 namespace metallic::render::builtin_pass {
 namespace {
@@ -71,6 +72,7 @@ struct RadiosityLayout {
     float maxTraceDistance = 200.0f;
     float maxRayIntensity = kRadiosityDefaultMaxRayIntensity;
     bool persistentCards = false;
+    bool surfaceCachePreCombinedIndirect = false;
     uint32_t maxCardsPerFrame = 1;
 
     uint32_t capacity() const
@@ -83,9 +85,13 @@ struct RadiosityLayout {
 std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& properties)
 {
     try {
+        const auto preCombined = properties.find("surfaceCachePreCombinedIndirect");
+        if (preCombined != properties.end() && !preCombined->is_boolean()) {
+            return std::nullopt;
+        }
         RadiosityLayout layout{properties.value("atlasSize", 256u), properties.value("tileResolution", 32u),
             properties.value("maxTraceDistance", 200.0f), properties.value("maxRayIntensity", kRadiosityDefaultMaxRayIntensity),
-            properties.value("persistentCards", false)};
+            properties.value("persistentCards", false), properties.value("surfaceCachePreCombinedIndirect", false)};
         if (layout.tileResolution < kProbeSpacing || layout.tileResolution % kProbeSpacing != 0 ||
             layout.atlasSize < layout.tileResolution || layout.atlasSize > 2048 ||
             layout.atlasSize % layout.tileResolution != 0 || !std::isfinite(layout.maxTraceDistance) ||
@@ -208,7 +214,10 @@ RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext
         if (!layout.persistentCards) {
             output.transient(RenderGraphInitialization::FullOverwrite);
         } else if (name == kRadiosityHistoryNames[0]) {
-            output.storageReadWrite();
+            output.storageReadWrite().stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+            if (layout.surfaceCachePreCombinedIndirect) {
+                output.stageAccess(RenderGraphResourceAccess::TextureTransferRead);
+            }
         } else {
             output.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
         }
@@ -256,10 +265,11 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
         initializedAtlas_.reset();
         if (auto result = history_.initialize(*device_); !result) { return result; }
     }
-    const auto compileKernel = [&](const char* module, const char* entry, ComputeKernel& kernel) {
-        constexpr SlangMacroDefine persistentDefine[]{{"METALLIC_LUMEN_PERSISTENT_CARDS", "1"}};
-        const auto defines = layout_.persistentCards ? std::span<const SlangMacroDefine>{persistentDefine} :
-            std::span<const SlangMacroDefine>{};
+    const auto compileKernel = [&](const char* module, const char* entry, ComputeKernel& kernel,
+        bool preCombinedRefresh = false) {
+        std::vector<SlangMacroDefine> defines;
+        if (layout_.persistentCards) { defines.push_back({"METALLIC_LUMEN_PERSISTENT_CARDS", "1"}); }
+        if (preCombinedRefresh) { defines.push_back({"METALLIC_LUMEN_SURFACE_CACHE_PRECOMBINED_INDIRECT", "1"}); }
         const auto abi = layout_.persistentCards ? parameterAbi<PersistentRadiosityParams>(kRadiosityPersistentABI) :
             parameterAbi<LumenRadiosityParams>(kRadiosityABI);
         return ShaderRegistry::instance().getComputeKernel(*device_,
@@ -274,9 +284,14 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
     if (auto result = compileKernel(integrateModule, "lumenRadiosityConvertToSHMain", convertToSH_); !result) { return result; }
     if (auto result = compileKernel(integrateModule, "lumenRadiosityIntegrateMain", integrate_); !result) { return result; }
     if (!layout_.persistentCards) {
+        if (layout_.surfaceCachePreCombinedIndirect) {
+            refreshDenseLighting_.clear();
+            return {};
+        }
         return compileKernel(integrateModule, "lumenRadiosityRefreshDenseLightingMain", refreshDenseLighting_);
     }
-    if (auto result = compileKernel(integrateModule, "lumenRadiosityRefreshCardsMain", refreshCards_); !result) { return result; }
+    if (auto result = compileKernel(integrateModule, "lumenRadiosityRefreshCardsMain", refreshCards_,
+            layout_.surfaceCachePreCombinedIndirect); !result) { return result; }
     constexpr char scheduleModule[] = "Features/DistanceField/LumenRadiositySchedule";
     const std::pair<const char*, ComputeKernel*> entries[]{
         {"lumenRadiosityClearScheduleMain", &clearSchedule_},
@@ -330,31 +345,58 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
         scene->geometryTransformRevision(), scene->visibilityRevision(), world ? world->nonSunLightingRevision() : 0,
         world ? world->environmentRevision() : 0, sky};
     const uint64_t lightingRevision = world ? world->lightingRevision() : 0;
+    const bool preCombined = layout_.surfaceCachePreCombinedIndirect;
+    auto& graphHistory = context.graphHistoryResources();
+    const std::string indirectHistoryKey = context.passName() + "." + std::string(kRadiosityHistoryNames[0]);
     history_.beginFrame(context.frameIndex());
     // Match UE's direct-only bootstrap. Later feedback invalidation can still
     // trace the freshly relit Surface Cache supplied by the graph.
     const bool traceValid = history_.texture(kRadiosityHistoryNames[1], HistorySlot::Previous).valid;
-    if (lastContent_ != content || lastFrame_ + 1 != context.frameIndex()) { history_.invalidateAll(); }
+    if (lastContent_ != content || lastFrame_ + 1 != context.frameIndex()) {
+        history_.invalidateAll();
+        if (preCombined) { graphHistory.invalidate(indirectHistoryKey); }
+    }
     const TextureDesc historyDesc{
-        .type = TextureType::Texture2D, .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+        .type = TextureType::Texture2D,
+        .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage | TextureUsageBits::TransferDestination,
         .format = Format::RGBA16Sfloat, .width = edge, .height = edge, .depth = 1, .mipCount = 1, .layerCount = 1,
-        .memoryLocation = MemoryLocation::Device};
-    for (const auto name : kRadiosityHistoryNames) {
-        if (auto result = history_.ensureTexture(name, historyDesc, TextureViewDesc{.format = historyDesc.format}); !result) {
+        .memoryLocation = MemoryLocation::Device,
+        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy};
+    if (preCombined) {
+        if (auto result = graphHistory.ensureTexture(indirectHistoryKey, historyDesc, TextureViewDesc{.format = historyDesc.format}); !result) {
             return result;
         }
+        if (auto result = history_.ensureTexture(kRadiosityHistoryNames[1], historyDesc, TextureViewDesc{.format = historyDesc.format}); !result) {
+            return result;
+        }
+    } else {
+        for (const auto name : kRadiosityHistoryNames) {
+            if (auto result = history_.ensureTexture(name, historyDesc, TextureViewDesc{.format = historyDesc.format}); !result) {
+                return result;
+            }
+        }
     }
-    const auto previousIndirect = history_.texture(kRadiosityHistoryNames[0], HistorySlot::Previous);
+    const auto previousIndirect = preCombined
+        ? graphHistory.texture(indirectHistoryKey, HistorySlot::Previous)
+        : history_.texture(kRadiosityHistoryNames[0], HistorySlot::Previous);
     const auto previousLighting = history_.texture(kRadiosityHistoryNames[1], HistorySlot::Previous);
-    const auto currentIndirect = history_.texture(kRadiosityHistoryNames[0], HistorySlot::Current);
+    const auto currentIndirect = preCombined
+        ? graphHistory.texture(indirectHistoryKey, HistorySlot::Current)
+        : history_.texture(kRadiosityHistoryNames[0], HistorySlot::Current);
     const auto currentLighting = history_.texture(kRadiosityHistoryNames[1], HistorySlot::Current);
     const bool historyValid = previousIndirect.valid && previousLighting.valid;
     const bool refreshLighting = historyValid && lastLightingRevision_ != lightingRevision;
+    const bool runRefreshDense = refreshLighting && !preCombined;
     const uint32_t temporalIndex = historyValid ? lastTemporalIndex_ + 1u : 1u;
 
     auto params = bindParams(context, writer, *clipmapCount);
     if (historyValid) {
-        params.scene.cardLighting = writer.sampledImageHandle(refreshLighting ? currentLighting.view : previousLighting.view);
+        if (runRefreshDense) {
+            params.scene.cardLighting = writer.sampledImageHandle(currentLighting.view);
+        } else if (!refreshLighting) {
+            params.scene.cardLighting = writer.sampledImageHandle(previousLighting.view);
+        }
+        // When preCombined && refreshLighting, SurfaceCache already folded previousIndirect into input cardLighting.
         params.previousIndirect = writer.sampledImageHandle(previousIndirect.view);
     }
     params.currentIndirect = writer.storageImageHandle(currentIndirect.view);
@@ -370,7 +412,8 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
         {"cardAlbedo", Access::TextureSampleRead}, {"cardEmissive", Access::TextureSampleRead},
         {"cardDirectLighting", Access::TextureSampleRead}, {"previousIndirect", Access::TextureSampleRead},
         {"currentLighting", Access::TextureStorageWrite}};
-    const char* traceSource = refreshLighting ? "currentLighting" : historyValid ? "previousLighting" : "cardLighting";
+    const char* traceSource = runRefreshDense ? "currentLighting" :
+        (historyValid && !refreshLighting) ? "previousLighting" : "cardLighting";
     const RenderGraphStageUse traceUses[] = {{"pageTable", Access::TextureSampleRead}, {"pageAtlas", Access::TextureSampleRead},
         {"coarseMip", Access::TextureSampleRead}, {"domain", Access::BufferStorageRead}, {"objectGrid", Access::BufferStorageRead},
         {"objectGridScene", Access::BufferStorageRead}, {"cardScene", Access::BufferStorageRead}, {"cards", Access::BufferStorageRead},
@@ -410,13 +453,24 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
             [&](CommandBuffer& cmd) { return integrate_.dispatch(cmd, *encoded, groups, groups, 1); }},
     };
     const size_t importCount = historyValid ? (refreshLighting ? 3u : 4u) : 2u;
-    if (auto result = context.executeStages(std::span{stages}.subspan(refreshLighting ? 0u : 1u), {},
+    if (auto result = context.executeStages(std::span{stages}.subspan(runRefreshDense ? 0u : 1u), {},
             std::span{imports}.first(importCount)); !result) {
         return result;
     }
-    for (const auto name : kRadiosityHistoryNames) {
-        auto result = history_.publishTextureState(commands, name, HistorySlot::Current, ResourceState::ShaderRead, true);
-        if (!result) { return result; }
+    if (preCombined) {
+        if (auto result = graphHistory.publishTextureState(commands, indirectHistoryKey, HistorySlot::Current,
+                ResourceState::ShaderRead, true); !result) {
+            return result;
+        }
+        if (auto result = history_.publishTextureState(commands, kRadiosityHistoryNames[1], HistorySlot::Current,
+                ResourceState::ShaderRead, true); !result) {
+            return result;
+        }
+    } else {
+        for (const auto name : kRadiosityHistoryNames) {
+            auto result = history_.publishTextureState(commands, name, HistorySlot::Current, ResourceState::ShaderRead, true);
+            if (!result) { return result; }
+        }
     }
     lastContent_ = content;
     lastFrame_ = context.frameIndex();
@@ -480,6 +534,10 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
         .updateState = outputBuffer("updateState"),
     };
     params.lighting.scene.cardLighting = writer.sampledImageHandle(context.outputTexture("lighting").view());
+    if (layout_.surfaceCachePreCombinedIndirect) {
+        // Carry Surface Cache's pre-combined lighting on the otherwise unused persistent previousIndirect slot.
+        params.lighting.previousIndirect = writer.sampledImageHandle(context.inputTexture("cardLighting").view());
+    }
     // Fresh/reset cards use the direct-only prepass until they have a valid phase.
     params.lighting.historyValid = 1u;
     params.lighting.traceValid = 1u;
@@ -544,11 +602,15 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
     const Use listUses[]{{"cards", read}, {"cardScene", read}, {"domain", read}, {"cardUpdates", read},
         {"cardState", rw}, {"updateState", rw}, {"scheduledCards", write}, {"refreshCards", write}};
     const Use finishUses[]{{"cardScene", read}, {"updateState", read}, {"indirectArgs", write}, {"updateStatistics", write}};
-    const Use refreshUses[]{{"indirectArgs", args}, {"updateState", read}, {"refreshCards", read},
+    std::vector<Use> refreshUses{{"indirectArgs", args}, {"updateState", read}, {"refreshCards", read},
         {"cardDepth", sample}, {"cardAlbedo", sample}, {"cardEmissive", sample}, {"cardDirectLighting", sample},
         {"traceRadiance", imageWrite}, {"filteredRadiance", imageWrite},
         {"probeSHRed", write}, {"probeSHGreen", write}, {"probeSHBlue", write},
-        {"indirectIrradiance", imageRW}, {"lighting", imageWrite}};
+        {"indirectIrradiance", layout_.surfaceCachePreCombinedIndirect ? imageWrite : imageRW},
+        {"lighting", imageWrite}};
+    if (layout_.surfaceCachePreCombinedIndirect) {
+        refreshUses.push_back({"cardLighting", sample});
+    }
     const Use traceUses[]{{"indirectArgs", args}, {"updateState", read}, {"scheduledCards", read},
         {"pageTable", sample}, {"pageAtlas", sample}, {"coarseMip", sample}, {"domain", read}, {"objectGrid", read},
         {"objectGridScene", read}, {"cardScene", read}, {"cards", read}, {"cardDepth", sample}, {"cardNormal", sample},
@@ -563,8 +625,10 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
         {"cards", read}, {"cardDepth", sample}, {"cardNormal", sample}, {"cardAlbedo", sample}, {"cardEmissive", sample},
         {"cardDirectLighting", sample}, {"probeSHRed", read}, {"probeSHGreen", read}, {"probeSHBlue", read},
         {"indirectIrradiance", imageRW}, {"lighting", imageWrite}};
+    const Use publishIndirectUses[]{{"indirectIrradiance", Access::TextureTransferRead},
+        {"publishedIndirect", Access::TextureTransferWrite}};
     const uint32_t slotGroups = (schedule.capacity + 63u) / 64u;
-    const RenderGraphStage stages[]{
+    std::vector<RenderGraphStage> stages{
         {"Clear card update counters", clearUses,
             [&](CommandBuffer& cmd) { return clearSchedule_.dispatch(cmd, *encodedSchedule, 1); }},
         {"Build card update priority histogram", buildPriorityUses,
@@ -575,7 +639,8 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
             [&](CommandBuffer& cmd) { return buildCardLists_.dispatch(cmd, *encodedSchedule, slotGroups); }},
         {"Publish card update dispatches and statistics", finishUses,
             [&](CommandBuffer& cmd) { return finishSchedule_.dispatch(cmd, *encodedSchedule, 1); }},
-        {"Refresh invalidated and directly relit card lighting", refreshUses,
+        {layout_.surfaceCachePreCombinedIndirect ? "Clear reset cards and publish pre-combined lighting" :
+            "Refresh invalidated and directly relit card lighting", refreshUses,
             [&](CommandBuffer& cmd) { return indirect(refreshCards_, 0, cmd); }},
         {"Trace selected card probes", traceUses, [&](CommandBuffer& cmd) { return indirect(trace_, 1, cmd); }},
         {"Filter selected card probes", filterUses, [&](CommandBuffer& cmd) { return indirect(filter_, 1, cmd); }},
@@ -583,7 +648,44 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
         {"Accumulate selected card irradiance and combine outgoing lighting", integrateUses,
             [&](CommandBuffer& cmd) { return indirect(integrate_, 1, cmd); }},
     };
-    if (auto result = context.executeStages(stages); !result) { return result; }
+    std::vector<RenderGraphTextureImport> importedTextures;
+    std::string indirectHistoryKey;
+    HistoryTextureRef currentHistory{};
+    if (layout_.surfaceCachePreCombinedIndirect) {
+        auto& graphHistory = context.graphHistoryResources();
+        indirectHistoryKey = context.passName() + "." + std::string(kRadiosityHistoryNames[0]);
+        const uint32_t edge = layout_.atlasSize;
+        const TextureDesc historyDesc{
+            .type = TextureType::Texture2D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage | TextureUsageBits::TransferDestination,
+            .format = Format::RGBA16Sfloat, .width = edge, .height = edge, .depth = 1, .mipCount = 1, .layerCount = 1,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy};
+        if (auto result = graphHistory.ensureTexture(indirectHistoryKey, historyDesc,
+                TextureViewDesc{.format = historyDesc.format}); !result) {
+            return result;
+        }
+        currentHistory = graphHistory.texture(indirectHistoryKey, HistorySlot::Current);
+        importedTextures.push_back({"publishedIndirect", currentHistory.texture, currentHistory.view,
+            currentHistory.state, ResourceState::ShaderRead});
+        stages.push_back({"Publish indirect irradiance history", publishIndirectUses,
+            [&, edge](CommandBuffer& cmd) {
+                return cmd.copyTexture(TextureCopyDesc{
+                    .source = context.outputTexture("indirectIrradiance").texture(),
+                    .destination = currentHistory.texture,
+                    .width = edge,
+                    .height = edge,
+                    .depth = 1,
+                });
+            }});
+    }
+    if (auto result = context.executeStages(stages, {}, importedTextures); !result) { return result; }
+    if (layout_.surfaceCachePreCombinedIndirect) {
+        if (auto result = context.graphHistoryResources().publishTextureState(commands, indirectHistoryKey,
+                HistorySlot::Current, ResourceState::ShaderRead, true); !result) {
+            return result;
+        }
+    }
     if (cacheInitialized) { return {}; }
     return commands.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
         [initialized = initializedAtlas_, atlas]() { *initialized = atlas; }, [] {}));

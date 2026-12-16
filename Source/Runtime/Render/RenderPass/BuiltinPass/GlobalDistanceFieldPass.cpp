@@ -28,6 +28,8 @@ constexpr uint64_t kGlobalDistanceFieldMipABI = 0x4744464d00000003ull;
 constexpr uint64_t kQuantizedGlobalDistanceFieldDebugABI = 0x4744514400000001ull;
 constexpr uint32_t kDefaultResolution = 64;
 constexpr float kInfluenceRangeInVoxels = 4.0f;
+constexpr float kDefaultStreamingRebuildMinRadiusInVoxels = 4.0f;
+constexpr uint32_t kDefaultMaxFullClipmapRebuildsPerFrame = 1u;
 constexpr uint32_t kCellsPerPage = 7;
 constexpr uint32_t kCullGridPagesPerAxis = 4;
 constexpr uint32_t kCullGridFullScan = UINT32_MAX;
@@ -99,6 +101,8 @@ struct alignas(16) GlobalDistanceFieldMipParams {
 
 struct PersistentPageState {
     uint64_t atlasAllocation, sceneIdentity, structuralRevision;
+    uint64_t meshReloadRevision = 0;
+    uint32_t pendingFullRebuildMask = 0;
     std::array<uint64_t, 3> instanceRevisions;
     ClipmapPageOrigins origins;
     std::shared_ptr<const std::vector<MeshDistanceFieldGPU::UpdateInstance>> instances;
@@ -300,8 +304,7 @@ PersistentPageUpdate planPersistentPageUpdate(const PersistentPageState& next, c
 {
     const uint32_t pagesPerLevel = pageSide * pageSide * pageSide;
     PersistentPageUpdate update{
-        .full = !previous || previous->sceneIdentity != next.sceneIdentity ||
-            previous->structuralRevision != next.structuralRevision,
+        .full = !previous || previous->sceneIdentity != next.sceneIdentity,
         .totalPages = pagesPerLevel * clipmapCount,
     };
     if (!update.full) {
@@ -332,50 +335,170 @@ PersistentPageUpdate planPersistentPageUpdate(const PersistentPageState& next, c
     return update;
 }
 
+void markDirtyInstancePagesForLevel(PersistentPageUpdate& update, const MeshDistanceFieldGPU::UpdateInstance& instance,
+    const GlobalDistanceFieldDomain& domain, uint32_t pageSide, uint32_t level)
+{
+    auto& delta = update.movements[level];
+    const double pageSize = double(domain.minAndVoxelSize[3]) * kCellsPerPage;
+    // The accepted Mesh SDF transform tolerates small scale and orthogonality errors.
+    const double pageRadius = double(domain.maxAndInfluenceRadius[3]) * 1.001 / pageSize;
+    const double pageRadiusSquared = pageRadius * pageRadius;
+    std::array<double, 3> minimum{}, maximum{};
+    std::array<int32_t, 3> first{}, last{};
+    for (size_t axis = 0; axis < minimum.size(); ++axis) {
+        const double origin = domain.minAndVoxelSize[axis];
+        minimum[axis] = (instance.minimum[axis] - origin) / pageSize;
+        maximum[axis] = (instance.maximum[axis] - origin) / pageSize;
+        // Newly exposed scroll slabs are already counted and recomposed.
+        first[axis] = static_cast<int32_t>(std::clamp(std::ceil(minimum[axis] - pageRadius) - 1.0,
+            double(std::max(0, -delta[axis])), double(pageSide)));
+        last[axis] = static_cast<int32_t>(std::clamp(std::floor(maximum[axis] + pageRadius),
+            -1.0, double(int32_t(pageSide) - 1 - std::max(0, delta[axis]))));
+    }
+    for (int32_t z = first[2]; z <= last[2]; ++z) {
+        const double dz = std::max({minimum[2] - (z + 1), z - maximum[2], 0.0});
+        for (int32_t y = first[1]; y <= last[1]; ++y) {
+            const double dy = std::max({minimum[1] - (y + 1), y - maximum[1], 0.0});
+            for (int32_t x = first[0]; x <= last[0]; ++x) {
+                const double dx = std::max({minimum[0] - (x + 1), x - maximum[0], 0.0});
+                // UE 5.7.4 BuildGridTilesCS uses squared distance between the tile and modified bounds.
+                if (dx * dx + dy * dy + dz * dz > pageRadiusSquared) { continue; }
+                const uint32_t page = x + pageSide * (y + pageSide * (z + pageSide * level));
+                if (update.dirtyPages.empty()) { update.dirtyPages.resize((update.totalPages + 31u) / 32u); }
+                const uint32_t bit = 1u << (page % 32u);
+                auto& word = update.dirtyPages[page / 32u];
+                if ((word & bit) == 0) {
+                    word |= bit;
+                    ++update.updatedPages;
+                    delta[3] = 1;
+                    update.levelMask |= 1u << level;
+                }
+            }
+        }
+    }
+}
+
 void markDirtyInstancePages(PersistentPageUpdate& update, const MeshDistanceFieldGPU::UpdateInstance& instance,
     const std::array<GlobalDistanceFieldDomain, kMaxClipmaps>& domains, uint32_t pageSide, uint32_t clipmapCount)
 {
     for (uint32_t level = 0; level < clipmapCount; ++level) {
-        const auto& domain = domains[level];
-        auto& delta = update.movements[level];
-        const double pageSize = double(domain.minAndVoxelSize[3]) * kCellsPerPage;
-        // The accepted Mesh SDF transform tolerates small scale and orthogonality errors.
-        const double pageRadius = double(domain.maxAndInfluenceRadius[3]) * 1.001 / pageSize;
-        const double pageRadiusSquared = pageRadius * pageRadius;
-        std::array<double, 3> minimum{}, maximum{};
-        std::array<int32_t, 3> first{}, last{};
-        for (size_t axis = 0; axis < minimum.size(); ++axis) {
-            const double origin = domain.minAndVoxelSize[axis];
-            minimum[axis] = (instance.minimum[axis] - origin) / pageSize;
-            maximum[axis] = (instance.maximum[axis] - origin) / pageSize;
-            // Newly exposed scroll slabs are already counted and recomposed.
-            first[axis] = static_cast<int32_t>(std::clamp(std::ceil(minimum[axis] - pageRadius) - 1.0,
-                double(std::max(0, -delta[axis])), double(pageSide)));
-            last[axis] = static_cast<int32_t>(std::clamp(std::floor(maximum[axis] + pageRadius),
-                -1.0, double(int32_t(pageSide) - 1 - std::max(0, delta[axis]))));
-        }
-        for (int32_t z = first[2]; z <= last[2]; ++z) {
-            const double dz = std::max({minimum[2] - (z + 1), z - maximum[2], 0.0});
-            for (int32_t y = first[1]; y <= last[1]; ++y) {
-                const double dy = std::max({minimum[1] - (y + 1), y - maximum[1], 0.0});
-                for (int32_t x = first[0]; x <= last[0]; ++x) {
-                    const double dx = std::max({minimum[0] - (x + 1), x - maximum[0], 0.0});
-                    // UE 5.7.4 BuildGridTilesCS uses squared distance between the tile and modified bounds.
-                    if (dx * dx + dy * dy + dz * dz > pageRadiusSquared) { continue; }
-                    const uint32_t page = x + pageSide * (y + pageSide * (z + pageSide * level));
-                    if (update.dirtyPages.empty()) { update.dirtyPages.resize((update.totalPages + 31u) / 32u); }
-                    const uint32_t bit = 1u << (page % 32u);
-                    auto& word = update.dirtyPages[page / 32u];
-                    if ((word & bit) == 0) {
-                        word |= bit;
+        markDirtyInstancePagesForLevel(update, instance, domains[level], pageSide, level);
+    }
+}
+
+void markClipmapFullRebuild(PersistentPageUpdate& update, uint32_t level, uint32_t pageSide)
+{
+    auto& delta = update.movements[level];
+    const int32_t minX = std::max(0, -delta[0]);
+    const int32_t maxX = int32_t(pageSide) - 1 - std::max(0, delta[0]);
+    const int32_t minY = std::max(0, -delta[1]);
+    const int32_t maxY = int32_t(pageSide) - 1 - std::max(0, delta[1]);
+    const int32_t minZ = std::max(0, -delta[2]);
+    const int32_t maxZ = int32_t(pageSide) - 1 - std::max(0, delta[2]);
+    if (update.dirtyPages.empty()) { update.dirtyPages.resize((update.totalPages + 31u) / 32u); }
+    for (int32_t z = 0; z < int32_t(pageSide); ++z) {
+        for (int32_t y = 0; y < int32_t(pageSide); ++y) {
+            for (int32_t x = 0; x < int32_t(pageSide); ++x) {
+                const uint32_t page = uint32_t(x) + pageSide * (uint32_t(y) + pageSide * (uint32_t(z) + pageSide * level));
+                const uint32_t bit = 1u << (page % 32u);
+                auto& word = update.dirtyPages[page / 32u];
+                if ((word & bit) == 0u) {
+                    word |= bit;
+                    if (x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ) {
                         ++update.updatedPages;
-                        delta[3] = 1;
-                        update.levelMask |= 1u << level;
                     }
                 }
             }
         }
     }
+    delta[3] = 1;
+    update.levelMask |= 1u << level;
+}
+
+bool instanceOverlapsClipmap(const MeshDistanceFieldGPU::UpdateInstance& instance, const GlobalDistanceFieldDomain& domain)
+{
+    const double radius = double(domain.maxAndInfluenceRadius[3]) * 1.001;
+    for (size_t axis = 0; axis < 3; ++axis) {
+        if (double(instance.maximum[axis]) + radius < double(domain.minAndVoxelSize[axis]) ||
+            double(instance.minimum[axis]) - radius > double(domain.maxAndInfluenceRadius[axis])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+float instanceBoundingSphereRadius(const MeshDistanceFieldGPU::UpdateInstance& instance)
+{
+    const float ex = 0.5f * (instance.maximum[0] - instance.minimum[0]);
+    const float ey = 0.5f * (instance.maximum[1] - instance.minimum[1]);
+    const float ez = 0.5f * (instance.maximum[2] - instance.minimum[2]);
+    return std::sqrt(ex * ex + ey * ey + ez * ez);
+}
+
+// UE6 GlobalDistanceField.cpp (TR-03): classify warm streaming / structural MeshSDF changes by voxel radius.
+// Instances smaller than streamingRebuildMinRadiusInVoxels * voxelSize only dirty local pages;
+// larger instances schedule a throttled full clipmap rebuild.
+void classifyStreamingInstanceChanges(PersistentPageUpdate& update,
+    std::span<const MeshDistanceFieldGPU::UpdateInstance> before,
+    std::span<const MeshDistanceFieldGPU::UpdateInstance> after,
+    const std::array<GlobalDistanceFieldDomain, kMaxClipmaps>& domains, uint32_t pageSide, uint32_t clipmapCount,
+    float minRadiusInVoxels, bool forceAllCurrentChanged, uint32_t& pendingFullRebuildMask)
+{
+    const auto placementLess = [](const MeshDistanceFieldGPU::UpdateInstance* a,
+        const MeshDistanceFieldGPU::UpdateInstance* b) {
+        if (a->object != b->object) { return a->object < b->object; }
+        if (a->gridFlags != b->gridFlags) { return a->gridFlags < b->gridFlags; }
+        if (a->minimum != b->minimum) { return a->minimum < b->minimum; }
+        if (a->maximum != b->maximum) { return a->maximum < b->maximum; }
+        return a->worldMatrix < b->worldMatrix;
+    };
+    const auto samePlacement = [](const MeshDistanceFieldGPU::UpdateInstance* a,
+        const MeshDistanceFieldGPU::UpdateInstance* b) {
+        return a->object == b->object && a->gridFlags == b->gridFlags &&
+            a->minimum == b->minimum && a->maximum == b->maximum && a->worldMatrix == b->worldMatrix;
+    };
+
+    const auto recordChanged = [&](const MeshDistanceFieldGPU::UpdateInstance& instance) {
+        const float radius = instanceBoundingSphereRadius(instance);
+        for (uint32_t level = 0; level < clipmapCount; ++level) {
+            if ((pendingFullRebuildMask & (1u << level)) != 0u) { continue; }
+            if (!instanceOverlapsClipmap(instance, domains[level])) { continue; }
+            const float minRadius = minRadiusInVoxels * domains[level].minAndVoxelSize[3];
+            if (radius >= minRadius) {
+                pendingFullRebuildMask |= 1u << level;
+            } else {
+                markDirtyInstancePagesForLevel(update, instance, domains[level], pageSide, level);
+            }
+        }
+    };
+
+    if (forceAllCurrentChanged) {
+        for (const auto& inst : before) { recordChanged(inst); }
+        for (const auto& inst : after) { recordChanged(inst); }
+        return;
+    }
+
+    std::vector<const MeshDistanceFieldGPU::UpdateInstance*> sortedBefore, sortedAfter;
+    sortedBefore.reserve(before.size());
+    sortedAfter.reserve(after.size());
+    for (const auto& inst : before) { sortedBefore.push_back(&inst); }
+    for (const auto& inst : after) { sortedAfter.push_back(&inst); }
+    std::sort(sortedBefore.begin(), sortedBefore.end(), placementLess);
+    std::sort(sortedAfter.begin(), sortedAfter.end(), placementLess);
+
+    size_t oldIdx = 0, newIdx = 0;
+    while (oldIdx < sortedBefore.size() && newIdx < sortedAfter.size()) {
+        if (samePlacement(sortedBefore[oldIdx], sortedAfter[newIdx])) {
+            ++oldIdx;
+            ++newIdx;
+        } else if (placementLess(sortedBefore[oldIdx], sortedAfter[newIdx])) {
+            recordChanged(*sortedBefore[oldIdx++]);
+        } else {
+            recordChanged(*sortedAfter[newIdx++]);
+        }
+    }
+    while (oldIdx < sortedBefore.size()) { recordChanged(*sortedBefore[oldIdx++]); }
+    while (newIdx < sortedAfter.size()) { recordChanged(*sortedAfter[newIdx++]); }
 }
 
 void markChangedInstancePages(PersistentPageUpdate& update, const PersistentPageState& previous,
@@ -533,6 +656,22 @@ public:
             log = "Global Distance Field buildCullGrid must be a boolean";
             return makeError(Error::InvalidArgument);
         }
+        const auto minRadiusProp = properties().find("streamingRebuildMinRadiusInVoxels");
+        if (minRadiusProp != properties().end() && (!minRadiusProp->is_number() ||
+            !std::isfinite(minRadiusProp->get<double>()) || minRadiusProp->get<double>() < 0.0)) {
+            log = "Global Distance Field streamingRebuildMinRadiusInVoxels must be a finite non-negative number";
+            return makeError(Error::InvalidArgument);
+        }
+        const float streamingRebuildMinRadiusInVoxels = properties().value(
+            "streamingRebuildMinRadiusInVoxels", kDefaultStreamingRebuildMinRadiusInVoxels);
+        const auto maxRebuildsProp = properties().find("maxFullClipmapRebuildsPerFrame");
+        if (maxRebuildsProp != properties().end() && (!maxRebuildsProp->is_number_integer() ||
+            maxRebuildsProp->get<double>() < 1.0 || maxRebuildsProp->get<double>() > UINT32_MAX)) {
+            log = "Global Distance Field maxFullClipmapRebuildsPerFrame must be a positive integer";
+            return makeError(Error::InvalidArgument);
+        }
+        const uint32_t maxFullClipmapRebuildsPerFrame = properties().value(
+            "maxFullClipmapRebuildsPerFrame", kDefaultMaxFullClipmapRebuildsPerFrame);
         const uint32_t clipmapCount = readClipmapCount(properties());
         if (clipmapCount == 0 || (clipmapCount > 1 && !quantized)) {
             log = "Global Distance Field clipmapCount must be an integer from 1 to 6. Multiple levels require quantized pages.";
@@ -610,6 +749,23 @@ public:
         }
         const bool reloadMeshes = device_ != context.device || meshSource != meshSource_ || paths != meshPaths_ ||
             bakeRevisions.size() != paths.size() || bakeRevisions != meshBakeRevisions_;
+        const bool preserveWarmState = persistent && persistentPageState_ && *persistentPageState_ &&
+            device_ == context.device && meshSource_[0] == scene.resourceIdentity() &&
+            buildObjectGrid_ == buildObjectGrid && domains_ == domains &&
+            resolution_ == resolution && clipmapCount_ == clipmapCount && maxPhysicalPages_ == maxPhysicalPages;
+        bool existingBakeModified = false;
+        if (reloadMeshes && preserveWarmState) {
+            for (size_t oldIdx = 0; oldIdx < meshPaths_.size() && oldIdx < meshBakeRevisions_.size(); ++oldIdx) {
+                const auto found = std::find(paths.begin(), paths.end(), meshPaths_[oldIdx]);
+                if (found != paths.end()) {
+                    const size_t newIdx = size_t(found - paths.begin());
+                    if (newIdx >= bakeRevisions.size() || bakeRevisions[newIdx] != meshBakeRevisions_[oldIdx]) {
+                        existingBakeModified = true;
+                        break;
+                    }
+                }
+            }
+        }
         if (reloadMeshes) {
             const auto result = meshFields_.initialize(*context.device, *context.graphicsQueue, scene, paths, log);
             if (!result) {
@@ -621,14 +777,22 @@ public:
             meshBakeRevisions_ = std::move(bakeRevisions);
         }
         // The executor recompiles world-bound passes on scene edits while
-        // retaining their graph allocations. Keep their submitted page state.
+        // retaining their graph allocations. Preserve warm page state across
+        // streaming/structural reloads so TR-03 can throttle clipmap rebuilds.
         if (persistent) {
-            if (!persistentPageState_ || reloadMeshes || buildObjectGrid_ != buildObjectGrid || domains_ != domains ||
-                resolution_ != resolution || clipmapCount_ != clipmapCount || maxPhysicalPages_ != maxPhysicalPages) {
+            if (!preserveWarmState) {
                 persistentPageState_ = std::make_shared<std::optional<PersistentPageState>>();
+                meshReloadRevision_ = 0;
+                existingBakeModifiedOnReload_ = std::make_shared<bool>(false);
+            } else if (reloadMeshes) {
+                ++meshReloadRevision_;
+                if (!existingBakeModifiedOnReload_) { existingBakeModifiedOnReload_ = std::make_shared<bool>(false); }
+                *existingBakeModifiedOnReload_ = *existingBakeModifiedOnReload_ || existingBakeModified;
             }
         } else {
             persistentPageState_.reset();
+            meshReloadRevision_ = 0;
+            existingBakeModifiedOnReload_.reset();
         }
         device_ = context.device;
         resolution_ = resolution;
@@ -638,6 +802,8 @@ public:
         domains_ = domains;
         buildObjectGrid_ = buildObjectGrid;
         buildCullGrid_ = usePages_ && (cullGrid == properties().end() || cullGrid->get<bool>());
+        streamingRebuildMinRadiusInVoxels_ = streamingRebuildMinRadiusInVoxels;
+        maxFullClipmapRebuildsPerFrame_ = maxFullClipmapRebuildsPerFrame;
         Result<> result;
         if (usePages_) {
             auto& shaders = ShaderRegistry::instance();
@@ -726,6 +892,8 @@ public:
         std::optional<PersistentPageUpdate> update;
         std::optional<EncodedParameters> encodedUpdate;
         bool instanceContentChanged = false;
+        bool streamingOrStructureChanged = false;
+        uint32_t pendingMask = 0u;
         if (persistentPageState_) {
             if (!frame) {
                 spdlog::error("Persistent Global Distance Field requires a tracked render frame");
@@ -735,6 +903,8 @@ public:
                 .atlasAllocation = context.outputTexture("pageAtlas").texture()->memoryInfo().allocationId,
                 .sceneIdentity = scene.resourceIdentity(),
                 .structuralRevision = scene.sceneGraph().structuralRevision(),
+                .meshReloadRevision = meshReloadRevision_,
+                .pendingFullRebuildMask = 0u,
                 .instanceRevisions = {scene.geometryTransformRevision(), scene.visibilityRevision(),
                     buildObjectGrid_ ? scene.materialRevision() : 0},
                 .origins = origins,
@@ -743,15 +913,20 @@ public:
             if (previous && previous->atlasAllocation == nextState.atlasAllocation) { previousState = &*previous; }
             update = planPersistentPageUpdate(nextState, previousState, pagesPerAxis(resolution_), clipmapCount_);
             if (!update->full) {
-                instanceContentChanged = previousState->instanceRevisions != nextState.instanceRevisions;
+                streamingOrStructureChanged = previousState->structuralRevision != nextState.structuralRevision ||
+                    previousState->meshReloadRevision != nextState.meshReloadRevision;
+                instanceContentChanged = !streamingOrStructureChanged &&
+                    previousState->instanceRevisions != nextState.instanceRevisions;
+                pendingMask = previousState->pendingFullRebuildMask & ((1u << clipmapCount_) - 1u);
                 nextState.instances = previousState->instances;
             }
         }
         uint32_t instanceCount = 0;
         uint32_t unsupportedTransforms = 0;
         std::unique_ptr<Buffer> instances, objectGridObjects;
-        if (!update || update->levelMask != 0 || instanceContentChanged) {
-            const bool captureInstances = update ? update->full || instanceContentChanged : buildCullGrid_;
+        if (!update || update->levelMask != 0 || instanceContentChanged || streamingOrStructureChanged || pendingMask != 0u) {
+            const bool captureInstances = update
+                ? (update->full || instanceContentChanged || streamingOrStructureChanged) : buildCullGrid_;
             auto updateInstances = captureInstances ? std::make_shared<std::vector<MeshDistanceFieldGPU::UpdateInstance>>() :
                 nullptr;
             auto uploaded = meshFields_.uploadInstances(scene, instanceCount, unsupportedTransforms,
@@ -759,14 +934,31 @@ public:
             if (!uploaded) { return makeError(uploaded.error()); }
             instances = std::move(*uploaded);
             if (updateInstances) { nextState.instances = std::move(updateInstances); }
-            if (instanceContentChanged) {
+            if (streamingOrStructureChanged && previousState && previousState->instances && nextState.instances) {
+                classifyStreamingInstanceChanges(*update, *previousState->instances, *nextState.instances,
+                    domains, pagesPerAxis(resolution_), clipmapCount_, streamingRebuildMinRadiusInVoxels_,
+                    existingBakeModifiedOnReload_ && *existingBakeModifiedOnReload_, pendingMask);
+            } else if (instanceContentChanged) {
                 markChangedInstancePages(*update, *previousState, nextState, domains, pagesPerAxis(resolution_),
                     clipmapCount_);
+            }
+            if (update && !update->full && pendingMask != 0u) {
+                uint32_t fullRebuildsThisFrame = 0u;
+                while (pendingMask != 0u && fullRebuildsThisFrame < maxFullClipmapRebuildsPerFrame_) {
+                    const uint32_t level = static_cast<uint32_t>(std::countr_zero(pendingMask));
+                    markClipmapFullRebuild(*update, level, pagesPerAxis(resolution_));
+                    pendingMask &= ~(1u << level);
+                    ++fullRebuildsThisFrame;
+                }
+                nextState.pendingFullRebuildMask = pendingMask;
             }
         }
         const auto publishPageState = [&]() {
             return commands.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
-                [state = persistentPageState_, nextState]() { *state = nextState; }, [] {}));
+                [state = persistentPageState_, flag = existingBakeModifiedOnReload_, nextState]() {
+                    *state = nextState;
+                    if (flag) { *flag = false; }
+                }, [] {}));
         };
         if (update) {
             const GlobalDistanceFieldUpdateStatsParams statistics{
@@ -785,7 +977,7 @@ public:
                     return publishUpdateStats_.dispatch(cmd, *encodedUpdate, 1);
                 }}};
                 auto result = context.executeComputeStages(reuse);
-                if (result && instanceContentChanged) { return publishPageState(); }
+                if (result && (instanceContentChanged || streamingOrStructureChanged)) { return publishPageState(); }
                 return result;
             }
         }
@@ -1016,6 +1208,10 @@ private:
     uint32_t resolution_ = 0;
     uint32_t maxPhysicalPages_ = 0;
     uint32_t clipmapCount_ = 1;
+    float streamingRebuildMinRadiusInVoxels_ = kDefaultStreamingRebuildMinRadiusInVoxels;
+    uint32_t maxFullClipmapRebuildsPerFrame_ = kDefaultMaxFullClipmapRebuildsPerFrame;
+    uint64_t meshReloadRevision_ = 0;
+    std::shared_ptr<bool> existingBakeModifiedOnReload_;
     std::array<float, kMaxClipmaps> extents_{};
     std::array<GlobalDistanceFieldDomain, kMaxClipmaps> domains_{};
     ComputeKernel program_;

@@ -3,6 +3,7 @@
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenGlobalTraceBindings.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenHeightFog.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenMeshSDFGrid.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
@@ -23,8 +24,8 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kLumenReflectionABI = 0x4c554d454e050009ull;
-constexpr uint64_t kLumenReflectionTiledABI = 0x4c554d454e05000aull;
+constexpr uint64_t kLumenReflectionABI = 0x4c554d454e05000bull;
+constexpr uint64_t kLumenReflectionTiledABI = 0x4c554d454e05000cull;
 constexpr uint64_t kLumenReflectionScheduleABI = 0x4c554d454e050008ull;
 constexpr uint64_t kLumenReflectionTemporalABI = 0x4c554d454e060001ull;
 constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070002ull;
@@ -35,6 +36,7 @@ constexpr char kTemporalModule[] = "Features/DistanceField/LumenReflectionTempor
 constexpr char kBilateralModule[] = "Features/DistanceField/LumenReflectionBilateral";
 constexpr char kCompositeModule[] = "Features/DistanceField/LumenReflectionComposite";
 constexpr SlangMacroDefine kDownsample2X{"METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X", "1"};
+constexpr SlangMacroDefine kExportDedicatedRays{"METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS", "1"};
 constexpr std::array kHistoryNames{"lighting", "depth", "age"};
 constexpr std::array kHistoryFormats{Format::RGBA16Sfloat, Format::R32Sfloat, Format::R8Unorm};
 constexpr uint32_t kReflectionScreenTraceViewStride = sizeof(ViewConstants) + 4 * sizeof(uint32_t);
@@ -75,21 +77,26 @@ struct LumenReflectionParams {
     ShaderLumenMeshSDFGridBindings detail;
     ShaderStorageImage outputTraceDepth;
     ShaderSampledImage traceDepth;
+    ShaderLumenHeightFogParams heightFog;
+    ShaderStorageImage outputDedicatedReflectionRays;
+    uint32_t padding0, padding1, padding2;
 };
 static_assert(offsetof(LumenReflectionParams, camera) == 80 && offsetof(LumenReflectionParams, width) == 160 &&
     offsetof(LumenReflectionParams, maxRayIntensity) == 72 && offsetof(LumenReflectionParams, maxTraceDistance) == 176 &&
     offsetof(LumenReflectionParams, outputRayData) == 184 && offsetof(LumenReflectionParams, rayData) == 200 &&
     offsetof(LumenReflectionParams, screen) == 212 && offsetof(LumenReflectionParams, detail) == 228 &&
     offsetof(LumenReflectionParams, outputTraceDepth) == 296 &&
-    sizeof(LumenReflectionParams) == 304);
+    offsetof(LumenReflectionParams, heightFog) == 304 &&
+    offsetof(LumenReflectionParams, outputDedicatedReflectionRays) == 400 &&
+    sizeof(LumenReflectionParams) == 416);
 
 struct LumenReflectionTiledParams {
     LumenReflectionParams base;
     ShaderBuffer activeTiles, clearTiles, workCounts, rayList;
     uint32_t maxDispatchX;
 };
-static_assert(offsetof(LumenReflectionTiledParams, activeTiles) == 304 &&
-    offsetof(LumenReflectionTiledParams, maxDispatchX) == 320 && sizeof(LumenReflectionTiledParams) == 336);
+static_assert(offsetof(LumenReflectionTiledParams, activeTiles) == 416 &&
+    offsetof(LumenReflectionTiledParams, maxDispatchX) == 432 && sizeof(LumenReflectionTiledParams) == 448);
 
 struct LumenReflectionScheduleParams {
     ShaderSampledImage position, specular, rayData, rayHitDistance, trace;
@@ -259,6 +266,7 @@ struct LumenReflectionHistoryContent {
     uint32_t width;
     uint32_t height;
     uint32_t cameraCutSerial;
+    ShaderLumenHeightFogParams heightFog;
     bool operator==(const LumenReflectionHistoryContent&) const = default;
 };
 
@@ -279,6 +287,11 @@ private:
     bool optionEnabled(std::string_view name) const
     {
         return reflectionOptionEnabled(properties(), name);
+    }
+    bool optionEnabledDefaultTrue(std::string_view name) const
+    {
+        const auto value = properties().find(name);
+        return value == properties().end() || *value == true;
     }
     bool halfResolution() const
     {
@@ -305,6 +318,8 @@ private:
     float maxRoughness_ = kDefaultMaxRoughness;
     float maxRayIntensity_ = kDefaultMaxRayIntensity;
     float meshSDFTraceDistance_ = kLumenDefaultMeshSDFTraceDistance;
+    bool heightFog_ = true;
+    bool exportDedicatedReflectionRays_ = false;
     // Preserve reprojectable history across ordinary camera motion, as diffuse gather does.
     HistoryResourceManager history_;
     std::optional<LumenReflectionHistoryContent> lastContent_;
@@ -420,6 +435,13 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
         .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
     bilateralReflections.format = Format::RGBA16Sfloat;
     bilateralReflections.colorEncoding = DisplayColorEncoding::SceneLinear;
+    if (optionEnabled("exportDedicatedReflectionRays")) {
+        auto& dedicatedRays = reflection.addTextureOutput("dedicatedReflectionRays",
+            "Dedicated reflection ray activity over directional-lit geometry")
+            .storageWrite().transient(Initialization::FullOverwrite);
+        dedicatedRays.format = Format::RGBA8Unorm;
+        dedicatedRays.colorEncoding = DisplayColorEncoding::DisplayLinearRec709;
+    }
     if (!optionEnabled("traceOnly")) { reflectComposite(reflection, optionEnabled("roughSpecular")); }
     return reflection;
 }
@@ -431,13 +453,15 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
         return makeError(Error::InvalidArgument);
     }
     for (std::string_view option : {"dynamicReprojection", "screenTraces", "detailTracing", "classifiedTracing", "roughSpecular",
-            "traceOnly", "asyncCompute"}) {
+            "traceOnly", "asyncCompute", "heightFog", "exportDedicatedReflectionRays"}) {
         const auto value = properties().find(option);
         if (value != properties().end() && !value->is_boolean()) {
             log = "Lumen Reflection " + std::string(option) + " must be a boolean";
             return makeError(Error::InvalidArgument);
         }
     }
+    heightFog_ = optionEnabledDefaultTrue("heightFog");
+    exportDedicatedReflectionRays_ = optionEnabled("exportDedicatedReflectionRays");
     if (optionEnabled("asyncCompute") && !optionEnabled("traceOnly")) {
         log = "Lumen Reflection asyncCompute requires traceOnly";
         return makeError(Error::InvalidArgument);
@@ -522,9 +546,11 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
                 trace_, log); !result) {
             return result;
         }
+        std::vector<SlangMacroDefine> resolveDefines;
+        if (exportDedicatedReflectionRays_) { resolveDefines.push_back(kExportDedicatedRays); }
         if (auto result = registry.getComputeKernel(*device_,
                 {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionResolveMain",
-                    .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = resolveDefines},
                 {.parameters = parameterAbi<LumenReflectionParams>(kLumenReflectionABI), .debugName = "LumenReflectionResolve"},
                 resolve_, log); !result) {
             return result;
@@ -615,33 +641,44 @@ Result<> LumenReflectionPass::compileClassifiedTracing(const std::vector<SlangMa
     }
     auto tiledDefines = traceDefines;
     tiledDefines.push_back({"METALLIC_LUMEN_REFLECTION_TILED_TRACING", "1"});
-    const auto tiled = [&](const char* entry, const char* label, ComputeKernel& kernel) {
+    auto tiledResolveDefines = tiledDefines;
+    if (exportDedicatedReflectionRays_) { tiledResolveDefines.push_back(kExportDedicatedRays); }
+    const auto tiled = [&](const char* entry, const char* label, ComputeKernel& kernel,
+                           const std::vector<SlangMacroDefine>& defines) {
         return registry.getComputeKernel(*device_,
             {.moduleName = kLumenReflectionShaderModule, .entryPointName = entry,
-                .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = tiledDefines},
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = defines},
             {.parameters = parameterAbi<LumenReflectionTiledParams>(kLumenReflectionTiledABI), .debugName = label}, kernel, log);
     };
     const KernelEntry tiledEntries[]{
         {"lumenReflectionGenerateTiledRaysMain", "LumenReflectionGenerateTiledRays", generateTiledRays_},
-        {"lumenReflectionClearTilesMain", "LumenReflectionClearTiles", clearTiles_},
         {"lumenReflectionTraceGDFTiledMain", "LumenReflectionTraceGDFRays", traceGDFRays_},
-        {"lumenReflectionResolveTiledMain", "LumenReflectionResolveTiles", resolve_},
     };
     for (const auto& [entry, label, kernel] : tiledEntries) {
-        if (auto result = tiled(entry, label, kernel); !result) { return result; }
+        if (auto result = tiled(entry, label, kernel, tiledDefines); !result) { return result; }
+    }
+    if (auto result = tiled("lumenReflectionClearTilesMain", "LumenReflectionClearTiles", clearTiles_,
+            halfResolution() ? tiledDefines : tiledResolveDefines); !result) {
+        return result;
+    }
+    if (auto result = tiled("lumenReflectionResolveTiledMain", "LumenReflectionResolveTiles", resolve_,
+            tiledResolveDefines); !result) {
+        return result;
     }
     if (halfResolution()) {
-        if (auto result = tiled("lumenReflectionClearResolveTilesMain", "LumenReflectionClearResolveTiles", clearResolveTiles_); !result) {
+        if (auto result = tiled("lumenReflectionClearResolveTilesMain", "LumenReflectionClearResolveTiles", clearResolveTiles_,
+                tiledResolveDefines); !result) {
             return result;
         }
     }
     if (optionEnabled("screenTraces")) {
-        if (auto result = tiled("lumenReflectionTraceScreenTiledMain", "LumenReflectionTraceScreenTiles", traceScreenTiles_); !result) {
+        if (auto result = tiled("lumenReflectionTraceScreenTiledMain", "LumenReflectionTraceScreenTiles", traceScreenTiles_,
+                tiledDefines); !result) {
             return result;
         }
     }
     if (optionEnabled("detailTracing")) {
-        return tiled("lumenReflectionTraceDetailTiledMain", "LumenReflectionTraceDetailRays", traceDetailRays_);
+        return tiled("lumenReflectionTraceDetailTiledMain", "LumenReflectionTraceDetailRays", traceDetailRays_, tiledDefines);
     }
     return {};
 }
@@ -669,6 +706,8 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     const bool dynamic = optionEnabled("dynamicReprojection");
     const bool screenTraces = optionEnabled("screenTraces");
     const bool half = halfResolution();
+    const auto environment = resolveWorldEnvironment(context.runtimeScene(), world);
+    const ShaderLumenHeightFogParams heightFogParams = packLumenHeightFogParams(environment, heightFog_);
     const uint64_t reprojectionRevision = globalHistory
         ? (dynamic ? globalHistory->motionReprojectionInvalidationRevision() :
             globalHistory->sunLightingReprojectionInvalidationRevision())
@@ -686,6 +725,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .width = output.width,
         .height = output.height,
         .cameraCutSerial = view->frame[3],
+        .heightFog = heightFogParams,
     };
     const uint64_t frameIndex = context.frameIndex();
     const float sunIrradianceMax = world ? world->sunIrradianceMax() : 0.0f;
@@ -751,6 +791,11 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .bilateralReflections = sampledOutput("bilateralReflections"),
         .outputTraceDepth = half ? storage("traceDepth") : ShaderStorageImage{},
         .traceDepth = half ? sampledOutput("traceDepth") : ShaderSampledImage{},
+        .heightFog = heightFogParams,
+        .outputDedicatedReflectionRays = exportDedicatedReflectionRays_ ? storage("dedicatedReflectionRays") : ShaderStorageImage{},
+        .padding0 = 0,
+        .padding1 = 0,
+        .padding2 = 0,
     };
     if (screenTraces) {
         parameters.screen = {writer.buffer(context.inputBuffer("closestHZB").buffer()), sampled("previousDepth"),
@@ -836,12 +881,15 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             {"previousDepth", Access::TextureSampleRead}, {"previousColor", Access::TextureSampleRead},
             {"traceView", Access::BufferStorageRead}});
     }
-    const RenderGraphStageUse resolveUses[]{
+    std::vector<RenderGraphStageUse> resolveUses{
         {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"specular", Access::TextureSampleRead}, {"reflections", Access::TextureSampleRead},
         {"rayData", Access::TextureSampleRead}, {"rayHitDistance", Access::TextureSampleRead},
         {"resolvedReflections", Access::TextureStorageWrite}, {"resolvedHitDistance", Access::TextureStorageWrite},
     };
+    if (exportDedicatedReflectionRays_) {
+        resolveUses.push_back({"dedicatedReflectionRays", Access::TextureStorageWrite});
+    }
     std::vector<RenderGraphStageUse> temporalUses{
         {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"specular", Access::TextureSampleRead}, {"resolvedReflections", Access::TextureSampleRead},
@@ -952,10 +1000,16 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             {"reflections", store}, {"trace", store}, {"rayData", store}, {"rayHitDistance", store}, {"traceDepth", store}};
         std::vector<RenderGraphStageUse> clearUses{traceArgs, traceCounts, {traceClearTiles, read},
             {"reflections", store}, {"trace", store}, {"rayData", store}, {"rayHitDistance", store}};
-        const RenderGraphStageUse clearResolveUses[]{dispatchArgs, workCounts, {"reflectionClearTiles", read},
+        std::vector<RenderGraphStageUse> clearResolveUses{dispatchArgs, workCounts, {"reflectionClearTiles", read},
             {"resolvedReflections", store}, {"resolvedHitDistance", store}};
+        if (exportDedicatedReflectionRays_) {
+            clearResolveUses.insert(clearResolveUses.end(), {
+                {"position", sample}, {"normal", sample}, {"specular", sample},
+                {"dedicatedReflectionRays", store},
+            });
+        }
         if (half) { clearUses.push_back({"traceDepth", store}); }
-        else { clearUses.insert(clearUses.end(), std::begin(clearResolveUses) + 3, std::end(clearResolveUses)); }
+        else { clearUses.insert(clearUses.end(), clearResolveUses.begin() + 3, clearResolveUses.end()); }
         const RenderGraphStageUse screenUses[]{traceArgs, traceCounts, traceTiles,
             {"position", sample}, {"normal", sample}, {"specular", sample}, {"rayData", sample},
             {"closestHZB", read}, {"previousDepth", sample}, {"previousColor", sample}, {"traceView", read},
