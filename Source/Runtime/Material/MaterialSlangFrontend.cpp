@@ -193,13 +193,15 @@ private:
             return {Json{{"op", "dielectricCoat"}, {"ior", value(0)}, {"roughness", value(1)},
                 {"thickness", value(2)}, {"absorption", value(3)}}, true};
         }
-        if (name == "customClosure" || name == "orenNayar") {
+        if (name == "customClosure" || name == "orenNayar" || name == "stylizedToon") {
             std::string closureName;
             size_t firstValueArg = 0;
             if (name == "customClosure") {
                 check(!args.empty() && args[0].isString, "customClosure requires a registered closure name string as first argument");
                 closureName = args[0].value.get<std::string>();
                 firstValueArg = 1;
+            } else if (name == "stylizedToon") {
+                closureName = "StylizedToon";
             } else {
                 closureName = "OrenNayar";
             }

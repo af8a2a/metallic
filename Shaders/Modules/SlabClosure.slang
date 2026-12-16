@@ -10,6 +10,7 @@ internal static const float kSlabPi = 3.14159265358979323846;
 internal static const float kSlabMinAlpha = 0.002;
 public static const uint kSlabCustomKernelNone = 0u;
 public static const uint kSlabCustomKernelOrenNayar = 1u;
+public static const uint kSlabCustomKernelStylizedToon = 2u;
 
 // 9x9 GGX height-correlated split-sum (A, B), indexed by (sqrt(roughness), sqrt(sqrt(mu))).
 internal static const float2 kSlabGgxAb[81] = {
@@ -376,6 +377,8 @@ public struct PreparedSingleSlab
     public float fuzzLambdaO;
     public float tFuzzO;
     public float pSpec;
+    public float stylizedMode;
+    public float3 toonParams; // x: rampThreshold, y: rampSmoothness, z: specularWeight
     public uint customKernel;
     public bool hasSpec;
     public bool hasDiff;
@@ -411,6 +414,112 @@ public struct PreparedSingleSlab
         return saturate(fuzzWeight * fuzzColor * eFuzz + tFuzz * eSlab);
     }
 
+    // Stylized PBR-Toon projected lighting response f(wo, wi) * projected_ramp(NdotL).
+    // Supports:
+    //   - 2-band & 3-band soft cel ramp (stylizedMode >= 0) with warm chromatic terminator band
+    //   - Real-time view-driven anisotropic Kajiya-Kay dual-band Anime Hair Angel-Ring (stylizedMode < 0)
+    //   - Light-aware grazing Fresnel rim light (back-rim & silhouette pop)
+    //   - Back-hemisphere diffuse roll-off so studio back-rim lights never wash out front shadows
+    public float3 evalStylizedToonProjected(float3 wiWS)
+    {
+        if (!valid) { return float3(0); }
+        float3 woWS = toWorld(woLocal);
+        float ndl = dot(normalWS, wiWS);
+        float ndv = saturate(woLocal.z);
+
+        float3 baseAlbedo = diffuse;
+        float3 shadowTint = f0;
+        float3 termTint = f90;
+        float3 rimCol = fuzzColor;
+        float rampThreshold = saturate(toonParams.x);
+        float rampSoft = clamp(toonParams.y, 0.015, 0.50);
+        float specWeight = clamp(toonParams.z, 0.0, 2.0);
+        float rimStr = saturate(fuzzWeight);
+        float rimExp = lerp(1.6, 5.5, saturate(fuzzRoughness));
+
+        // 1. Controllable 2-band / 3-band Cel Ramp with subtle form-preserving shading
+        float rampCenter = lerp(-0.35, 0.65, rampThreshold);
+        float litBand = smoothstep(rampCenter - rampSoft, rampCenter + rampSoft, ndl);
+        float bandWeight = litBand;
+        if (stylizedMode > 0.5) {
+            float midCenter = rampCenter - 0.32;
+            float midBand = smoothstep(midCenter - rampSoft * 1.15, midCenter + rampSoft * 1.15, ndl);
+            float threeBandMix = saturate((stylizedMode - 0.5) * 2.0);
+            bandWeight = lerp(litBand, 0.42 * midBand + 0.58 * litBand, threeBandMix);
+        }
+
+        float3 shadowCol = baseAlbedo * shadowTint;
+        float3 litCol = baseAlbedo * (0.86 + 0.14 * saturate(ndl));
+        float3 toonDiffuse = lerp(shadowCol, litCol, bandWeight);
+
+        // 2. Warm / Chromatic Terminator Band peaking strictly along the lit-shadow boundary
+        float termBell = 4.0 * litBand * (1.0 - litBand);
+        float termStrength = (stylizedMode >= 0.0 && stylizedMode <= 0.5)
+            ? (stylizedMode * 2.0)
+            : (stylizedMode > 0.5 ? 0.55 : 0.45);
+        float3 termBoost = float3(0.58) + 0.92 * termTint;
+        toonDiffuse = lerp(toonDiffuse, toonDiffuse * termBoost, saturate(termBell * termStrength * 0.68));
+
+        // Roll off diffuse smoothly on back hemisphere so back-rim lights only add crisp rim
+        // while Lumen GI cleanly owns deep ambient shadow fill.
+        float hemiMask = smoothstep(-0.32, 0.08, ndl);
+        float3 outRadiance = toonDiffuse * (hemiMask * 0.78 / kSlabPi);
+
+        // 3. Stylized Specular: Real-Time View-Driven Anime Hair Angel-Ring vs PBR-Toon Cel Specular
+        float3 hSum = wiWS + woWS;
+        float hLen2 = dot(hSum, hSum);
+        if (specWeight > 1e-4 && hLen2 > 1e-12) {
+            float3 h = hSum * rsqrt(hLen2);
+            if (stylizedMode < 0.0) {
+                // Real-time view-driven dual-band Kajiya-Kay angel ring gliding along strand flow (bitangentWS).
+                // Tuned with a tight primary ribbon shifted onto the crown/bangs arch + soft violet secondary halo
+                // and a soft highlight knee so bright studio softboxes never clip bangs to flat white.
+                float angelStrength = saturate(-stylizedMode);
+                float3 hairDir = bitangentWS;
+                float shift1 = -0.41 + 0.19 * ndv;
+                float shift2 = -0.14 + 0.12 * ndv;
+                float3 t1 = normalize(hairDir + normalWS * shift1);
+                float3 t2 = normalize(hairDir + normalWS * shift2);
+                float th1 = dot(t1, h);
+                float th2 = dot(t2, h);
+                float sinTH1 = sqrt(max(1.0 - th1 * th1, 0.0));
+                float sinTH2 = sqrt(max(1.0 - th2 * th2, 0.0));
+
+                float exp1 = lerp(230.0, 44.0, roughness);
+                float exp2 = lerp(68.0, 16.0, roughness);
+                float rawRing1 = pow(sinTH1, exp1);
+                float crispRing1 = smoothstep(0.42, 0.72, rawRing1);
+                float softRing2 = smoothstep(0.28, 0.76, pow(sinTH2, exp2)) * 0.28;
+                // Keep the angel ring strictly on lit front-facing hair curves (not back-facing graze)
+                float litGate = smoothstep(0.08, 0.36, ndl) * smoothstep(0.18, 0.46, ndv);
+
+                float ringEnergy = (crispRing1 * 0.36 + softRing2 * 0.11) * specWeight * angelStrength * litGate;
+                ringEnergy = ringEnergy / (1.0 + 0.58 * ringEnergy);
+                float3 ringTint = lerp(baseAlbedo * 0.50 + float3(0.50), rimCol, 0.68);
+                outRadiance += ringTint * (ringEnergy / kSlabPi);
+            } else {
+                float ndh = saturate(dot(normalWS, h));
+                float specExp = lerp(110.0, 10.0, roughness);
+                float rawSpec = pow(ndh, specExp);
+                float celSpec = lerp(rawSpec, smoothstep(0.30, 0.58, rawSpec), 0.65);
+                float litGate = litBand * saturate(ndl * 2.5);
+                float3 specTint = lerp(float3(1.0), rimCol, 0.65);
+                outRadiance += specTint * (celSpec * specWeight * litGate * 0.30 / kSlabPi);
+            }
+        }
+
+        // 4. Light-Aware Stylized Grazing Rim Light (pops strongly under back/side rim lights)
+        if (rimStr > 1e-4) {
+            float rawRim = pow(1.0 - ndv, rimExp);
+            float crispRim = lerp(rawRim, smoothstep(0.20, 0.58, rawRim), 0.58);
+            float backAlignment = saturate(dot(-woWS, wiWS) * 0.5 + 0.5);
+            float rimGate = smoothstep(-0.85, 0.35, ndl) * (0.35 + 0.65 * backAlignment);
+            outRadiance += rimCol * (crispRim * rimStr * rimGate * 0.52 / kSlabPi);
+        }
+
+        return max(outRadiance, float3(0));
+    }
+
     public float3 evalBrdf(float3 wiWS, out float pdf, out uint flags, float coatIOR = 0.0)
     {
         pdf = 0.0;
@@ -420,6 +529,11 @@ public struct PreparedSingleSlab
         float muI = wiLocal.z;
         float muO = woLocal.z;
         if (muI <= 0.0 || muO <= 0.0) { return float3(0); }
+        if (customKernel == kSlabCustomKernelStylizedToon) {
+            flags = kBSDFReflection | kBSDFDiffuse | (toonParams.z > 1e-4 ? kBSDFGlossy : 0u);
+            pdf = muI / kSlabPi;
+            return evalStylizedToonProjected(wiWS) / max(muI, 0.08);
+        }
 
         float3 fSlab = float3(0);
         float pdfSpec = 0.0;
@@ -540,6 +654,20 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, 
     p.fuzzRoughness = saturate(slab.opticalDepthFuzzRoughness.w);
     p.fuzzColor = saturate(slab.fuzzColor.xyz);
     p.customKernel = uint(round(max(slab.fuzzColor.w, 0.0)));
+    p.stylizedMode = clamp(slab.f0Anisotropy.w, -1.0, 1.0);
+    p.toonParams = max(slab.opticalDepthFuzzRoughness.xyz, float3(0.0));
+
+    if (p.customKernel == kSlabCustomKernelStylizedToon) {
+        p.hasDiff = true;
+        p.hasSpec = false;
+        p.hasFuzz = false;
+        p.tSubO = float3(1.0);
+        p.tAvg = float3(1.0);
+        p.tFuzzO = 1.0;
+        p.eTotalO = saturate(p.diffuse);
+        p.pSpec = 0.0;
+        return p;
+    }
 
     p.hasDiff = any(p.diffuse > float3(0));
     p.hasSpec = any(p.f0 > float3(0)) || any(p.f90 > float3(0));
@@ -620,6 +748,31 @@ public struct SlabPreparedClosure : IPreparedSurfaceClosure
     public float coatIOR;
 
     public float3 shadingNormal() { return primaryNormalWS; }
+
+    public override float3 evalProjected(float3 wiWS)
+    {
+        if (operation == 0u) {
+            if (!top.valid) { return float3(0); }
+            if (top.customKernel == kSlabCustomKernelStylizedToon) {
+                return top.evalStylizedToonProjected(wiWS);
+            }
+            return eval(wiWS).f * abs(dot(primaryNormalWS, wiWS));
+        }
+        if (top.customKernel == kSlabCustomKernelStylizedToon || bottom.customKernel == kSlabCustomKernelStylizedToon) {
+            float3 fA = top.valid
+                ? (top.customKernel == kSlabCustomKernelStylizedToon
+                    ? top.evalStylizedToonProjected(wiWS)
+                    : eval(wiWS).f * abs(dot(top.normalWS, wiWS)))
+                : float3(0);
+            float3 fB = bottom.valid
+                ? (bottom.customKernel == kSlabCustomKernelStylizedToon
+                    ? bottom.evalStylizedToonProjected(wiWS)
+                    : eval(wiWS).f * abs(dot(bottom.normalWS, wiWS)))
+                : float3(0);
+            return operation == 1u ? lerp(fA, fB, weight) : max(fA, fB);
+        }
+        return eval(wiWS).f * abs(dot(primaryNormalWS, wiWS));
+    }
 
     public BSDFEval eval(float3 wiWS)
     {

@@ -143,6 +143,32 @@ public SceneSurfaceSummary summarizeSlabSurface(SlabMaterialInputs inputs)
         spec = saturate(f0A + atten * inputs.second.f0Anisotropy.rgb);
         rough = any(f0A > float3(0)) ? roughA : inputs.second.diffuseRoughness.w;
     }
+    bool isStylizedToon = (inputs.control.x == 0.0) &&
+        (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5);
+    if (isStylizedToon) {
+        float3 baseCol = saturate(inputs.first.diffuseRoughness.rgb);
+        float3 shadowTint = saturate(inputs.first.f0Anisotropy.rgb);
+        // Tint Lumen GI diffuse albedo gently toward shadowTint so indirect bounce
+        // inherits clean pastel anime shadow color instead of muddy neutral grey.
+        float3 toonGiAlbedo = saturate(baseCol * lerp(shadowTint, float3(1.0), 0.62));
+        summary.diffuseColor = toonGiAlbedo;
+        summary.specularReflectance = float3(0.03);
+        summary.guideSpecularReflectance = float3(0.03);
+        summary.dielectricReflectance = float3(0.03);
+        summary.baseColor = toonGiAlbedo;
+        summary.albedo = toonGiAlbedo;
+        summary.conductorFraction = 0.0;
+        summary.diffuseWeight = 1.0;
+        summary.roughness = saturate(inputs.first.diffuseRoughness.w);
+        summary.ior = 1.45;
+        summary.occlusion = 1.0;
+        summary.fuzzWeight = saturate(inputs.first.f90FuzzWeight.w * 0.42);
+        summary.fuzzColor = saturate(inputs.first.fuzzColor.rgb);
+        summary.fuzzRoughness = saturate(inputs.first.opticalDepthFuzzRoughness.w);
+        // Let Lumen GI (Gather -> Temporal -> SkinSSS) fuse soft indirect lighting cleanly!
+        summary.numericalEnvironment = false;
+        return summary;
+    }
     summary.diffuseColor = saturate(diff);
     summary.specularReflectance = saturate(spec);
     summary.guideSpecularReflectance = summary.specularReflectance;
