@@ -9,6 +9,8 @@ if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../CompilerLauncher.cmake")
 option(METALLIC_ENABLE_OPENUSD "Include OpenUSD and oneTBB in the dependency package" ON)
+option(METALLIC_ENABLE_OPENRIGLOGIC "Include OpenRigLogic in the dependency package" ON)
+option(METALLIC_ENABLE_OZZ_ANIMATION "Include ozz-animation in the dependency package" ON)
 set(METALLIC_DEPENDENCY_JOBS 8 CACHE STRING "Maximum parallel compiler jobs per dependency")
 include("${CMAKE_CURRENT_LIST_DIR}/../DependencyCache.cmake")
 metallic_dependency_identity()
@@ -22,6 +24,7 @@ if(EXISTS "${METALLIC_DEPENDENCY_ROOT}/metallic-dependencies.txt")
 endif()
 
 include(ExternalProject)
+include("${CMAKE_CURRENT_LIST_DIR}/../GitSubmodules.cmake")
 # Use a cache file so list-valued flags and launcher paths survive spaces and
 # semicolons. Both the ABI key and the child builds use these exact settings.
 set(initial_cache "")
@@ -42,13 +45,15 @@ foreach(variable IN ITEMS CMAKE_C_COMPILER CMAKE_CXX_COMPILER CMAKE_MAKE_PROGRAM
     endif()
 endforeach()
 set(recipe_root "${CMAKE_CURRENT_LIST_DIR}")
-set(package_build "${CMAKE_CURRENT_BINARY_DIR}/${METALLIC_DEPENDENCY_HASH}")
+string(SUBSTRING "${METALLIC_DEPENDENCY_HASH}" 0 16 _package_build_id)
+set(package_build "${CMAKE_CURRENT_BINARY_DIR}/${_package_build_id}")
 file(MAKE_DIRECTORY "${package_build}")
 file(CONFIGURE OUTPUT "${package_build}/InitialCache.cmake" CONTENT "@initial_cache@" @ONLY)
 
 set(previous_target "")
 function(metallic_add_dependency name)
     set(source "${METALLIC_REPOSITORY_ROOT}/External/${name}")
+    ensure_git_submodule("External/${name}" "${source}/CMakeLists.txt" "${name}")
     if(NOT EXISTS "${source}/CMakeLists.txt")
         message(FATAL_ERROR "Initialize External/${name} with git submodule update --init --recursive -- External/${name}")
     endif()
@@ -78,6 +83,38 @@ endfunction()
 metallic_add_dependency(SDL3 -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_INSTALL=ON)
 metallic_add_dependency(spdlog -DBUILD_SHARED_LIBS=OFF -DSPDLOG_BUILD_SHARED=OFF
     -DSPDLOG_BUILD_EXAMPLE=OFF -DSPDLOG_BUILD_TESTS=OFF -DSPDLOG_INSTALL=ON)
+if(METALLIC_ENABLE_OPENRIGLOGIC)
+    metallic_add_dependency(OpenRigLogic
+        -DREAD_ONLY_SOURCE_TREE=ON
+        -DRL_LIBRARY_TYPE=STATIC
+        -DRL_BUILD_TESTS=OFF
+        -DRL_BUILD_BENCHMARKS=OFF
+        -DRL_BUILD_EXAMPLES=OFF
+        -DRL_BUILD_TOOLS=OFF
+        -DRL_BUILD_FUZZER=OFF
+        -DRL_BUILD_PYTHON_WRAPPER:STRING=
+        -DTREAT_WARNINGS_AS_ERRORS=OFF
+        -DRL_BUILD_WITH_SSE=ON
+        -DRL_BUILD_WITH_AVX=OFF
+        -DRL_BUILD_WITH_AVX2=OFF
+        -DRL_BUILD_WITH_AVX512F=OFF
+        -DRL_BUILD_WITH_FMA=OFF
+        -DRL_BUILD_WITH_HALF_FLOATS=OFF)
+endif()
+if(METALLIC_ENABLE_OZZ_ANIMATION)
+    metallic_add_dependency(ozz-animation
+        -DBUILD_SHARED_LIBS=OFF
+        -Dozz_build_tools=OFF
+        -Dozz_build_fbx=OFF
+        -Dozz_build_gltf=OFF
+        -Dozz_build_data=OFF
+        -Dozz_build_samples=OFF
+        -Dozz_build_howtos=OFF
+        -Dozz_build_tests=OFF
+        -Dozz_build_simd_ref=OFF
+        -Dozz_build_postfix=OFF
+        -Dozz_build_msvc_rt_dll=ON)
+endif()
 if(METALLIC_ENABLE_OPENUSD)
     metallic_add_dependency(oneTBB -DBUILD_SHARED_LIBS=ON -DTBB_INSTALL=ON)
     metallic_add_dependency(OpenUSD -DBUILD_SHARED_LIBS=ON -DPXR_FIND_TBB_IN_CONFIG=ON)

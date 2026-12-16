@@ -26,6 +26,20 @@ jobs:
       - name: Check workflow source contract (not a YAML parser)
         shell: pwsh
         run: python -B tests/perf/TestCPUWorkflow.py
+      - name: Compute exact PREBUILT dependency cache key
+        id: deps-cache-key
+        shell: pwsh
+        run: ./scripts/ComputeDependencyCacheKey.ps1
+      - name: Cache prebuilt dependencies
+        uses: actions/cache@v4
+        with:
+          path: .cache/dependencies
+          key: ${{ steps.deps-cache-key.outputs.key }}
+      - name: Cache pinned Slang SDK archive
+        uses: actions/cache@v4
+        with:
+          path: .cache/slang
+          key: metallic-slang-${{ runner.os }}-${{ hashFiles('scripts/InstallSlang.ps1') }}
       - name: Install CPU Python dependencies, configure, build and test CPU preset
         shell: pwsh
         run: ./scripts/RunCPULane.ps1

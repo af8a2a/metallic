@@ -66,11 +66,24 @@ Invoke-LoggedNative -FilePath $pythonExecutable -Arguments @(
 Invoke-LoggedNative -FilePath $pythonExecutable -Arguments @('-m', 'pip', 'check') -LogName 'python-check.log'
 Invoke-LoggedNative -FilePath $pythonExecutable -Arguments @('-m', 'pip', 'list', '--format=freeze') -LogName 'python-packages.log'
 
+# Build or reuse the ABI-keyed PREBUILT dependency package (SDL3, spdlog,
+# OpenRigLogic, ozz-animation; OpenUSD disabled) before configuring metallic-ci.
+Invoke-LoggedNative -FilePath cmake -Arguments @(
+    '--preset', 'metallic-deps-debug',
+    '-DMETALLIC_ENABLE_OPENUSD=OFF',
+    '-DMETALLIC_DEPENDENCY_JOBS=2'
+) -LogName 'deps-configure.log'
+Invoke-LoggedNative -FilePath cmake -Arguments @(
+    '--build', '--preset', 'metallic-deps-debug',
+    '--parallel', '2'
+) -LogName 'deps-build.log'
+
 # The existing bootstrap fetches required submodules and hash-pinned Slang/GDeflate/zstd.
 # No Vulkan SDK, optional NVIDIA SDK, ISPC, or SPIRV-Tools installation is requested.
 Invoke-LoggedNative -FilePath cmake -Arguments @(
     '--preset', 'metallic-ci',
     "-DPython3_EXECUTABLE=$pythonExecutable",
+    '-DMETALLIC_DEPENDENCY_MODE=PREBUILT',
     '-DMETALLIC_ENABLE_NVIDIA_SDKS=OFF',
     '-DMETALLIC_ENABLE_SPIRV_TOOLS=OFF',
     '-DMETALLIC_ENABLE_ISPC=OFF',

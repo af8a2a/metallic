@@ -21,9 +21,11 @@ def code_lines(source):
                      if not line.lstrip().startswith('#'))
 
 
-def contract_errors(workflow, script, requirements):
+def contract_errors(workflow, script, requirements, key_script=None):
     """Check specific source shapes only; this is not general syntax validation."""
     workflow, script = code_lines(workflow), code_lines(script)
+    if key_script is not None:
+        key_script = code_lines(key_script)
     errors = []
 
     def require(source, fragment, name):
@@ -39,6 +41,9 @@ def contract_errors(workflow, script, requirements):
     require(workflow, 'submodules: false', 'bounded submodules')
     require(workflow, "uses: actions/setup-python@v5\n        with:\n          python-version: '3.12'", 'Python 3.12')
     require(workflow, 'shell: pwsh\n        run: python -B tests/perf/TestCPUWorkflow.py', 'source contract step')
+    require(workflow, 'id: deps-cache-key\n        shell: pwsh\n        run: ./scripts/ComputeDependencyCacheKey.ps1', 'dependency cache key step')
+    require(workflow, 'uses: actions/cache@v4\n        with:\n          path: .cache/dependencies\n          key: ${{ steps.deps-cache-key.outputs.key }}', 'prebuilt dependency cache step')
+    require(workflow, "uses: actions/cache@v4\n        with:\n          path: .cache/slang\n          key: metallic-slang-${{ runner.os }}-${{ hashFiles('scripts/InstallSlang.ps1') }}", 'slang archive cache step')
     require(workflow, 'shell: pwsh\n        run: ./scripts/RunCPULane.ps1', 'lane script step')
     require(workflow, 'if: always()\n        uses: actions/upload-artifact@v4', 'always upload diagnostics')
     for path in ('build-ci/ci-logs/', 'build-ci/CTestResults.xml',
@@ -47,6 +52,8 @@ def contract_errors(workflow, script, requirements):
         require(workflow, path, f'artifact {path}')
     if 'continue-on-error:' in workflow:
         errors.append('masked workflow failure')
+    if 'restore-keys:' in workflow:
+        errors.append('stale dependency restore-keys')
     if re.search(r'contents:\s*write|submodules:\s*(true|recursive)', workflow):
         errors.append('unbounded checkout or permissions')
 
@@ -98,15 +105,39 @@ def contract_errors(workflow, script, requirements):
     configure_python = '"-DPython3_EXECUTABLE=$pythonExecutable",'
     require(script, configure_python, 'CMake Python identity')
     install = python_commands[3][0]
+    deps_configure = """Invoke-LoggedNative -FilePath cmake -Arguments @(
+    '--preset', 'metallic-deps-debug',
+    '-DMETALLIC_ENABLE_OPENUSD=OFF',
+    '-DMETALLIC_DEPENDENCY_JOBS=2'
+) -LogName 'deps-configure.log'"""
+    deps_build = """Invoke-LoggedNative -FilePath cmake -Arguments @(
+    '--build', '--preset', 'metallic-deps-debug',
+    '--parallel', '2'
+) -LogName 'deps-build.log'"""
+    require(script, deps_configure, 'prebuilt dependency configure')
+    require(script, deps_build, 'prebuilt dependency build')
     configure = "Invoke-LoggedNative -FilePath cmake -Arguments @(\n    '--preset', 'metallic-ci',"
     if install in script and configure in script and script.index(install) > script.index(configure):
         errors.append('install before configure')
+    if deps_build in script and configure in script and script.index(deps_build) > script.index(configure):
+        errors.append('prebuilt dependencies before configure')
     if configure in script and configure_python in script:
         configure_body = script.split(configure, 1)[1].split(") -LogName 'configure.log'", 1)[0]
         require(configure_body, configure_python, 'configured Python argument')
+        require(configure_body, "'-DMETALLIC_DEPENDENCY_MODE=PREBUILT'", 'CI prebuilt dependency mode')
         require(configure_body, "'-DMETALLIC_UNITY_BUILD=ON'", 'CI unity build enabled')
     else:
+        require(script, "'-DMETALLIC_DEPENDENCY_MODE=PREBUILT'", 'CI prebuilt dependency mode')
         require(script, "'-DMETALLIC_UNITY_BUILD=ON'", 'CI unity build enabled')
+    if key_script is not None:
+        require(key_script, "$ErrorActionPreference = 'Stop'", 'key script errors stop')
+        require(key_script, '$PSNativeCommandUseErrorActionPreference = $false', 'key script explicit native status')
+        require(key_script, '$env:VCToolsVersion', 'key script VC tools identity')
+        require(key_script, '$env:WindowsSDKVersion', 'key script Windows SDK identity')
+        require(key_script, 'git ls-tree HEAD "External/$dependency"', 'key script locked submodule identity')
+        require(key_script, 'Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "key=$cacheKey"', 'key script GitHub output')
+        if re.search(r'Get-ChildItem\s+Env:|Write-(?:Host|Output)\s+\$environment|\$environment\s*\|', key_script, re.I):
+            errors.append('key script environment disclosure')
     pins = [line.strip() for line in code_lines(requirements).splitlines() if line.strip()]
     if pins != CPU_PINS:
         errors.append('CPU dependency pins')
@@ -128,6 +159,7 @@ class CPUWorkflowSourceTests(unittest.TestCase):
         self.workflow = (ROOT / '.github/workflows/CPU.yml').read_text(encoding='utf-8')
         self.script = (ROOT / 'scripts/RunCPULane.ps1').read_text(encoding='utf-8')
         self.requirements = (ROOT / 'requirements-cpu.txt').read_text(encoding='utf-8')
+        self.key_script = (ROOT / 'scripts/ComputeDependencyCacheKey.ps1').read_text(encoding='utf-8')
 
     def reject(self, source, old, new, expected):
         original = getattr(self, source)
@@ -136,10 +168,11 @@ class CPUWorkflowSourceTests(unittest.TestCase):
         workflow = mutated if source == 'workflow' else self.workflow
         script = mutated if source == 'script' else self.script
         requirements = mutated if source == 'requirements' else self.requirements
-        self.assertIn(expected, contract_errors(workflow, script, requirements))
+        key_script = mutated if source == 'key_script' else self.key_script
+        self.assertIn(expected, contract_errors(workflow, script, requirements, key_script))
 
     def test_candidate_source_contract(self):
-        self.assertEqual(contract_errors(self.workflow, self.script, self.requirements), [])
+        self.assertEqual(contract_errors(self.workflow, self.script, self.requirements, self.key_script), [])
 
     def test_each_native_failure_is_preserved(self):
         for variable, error in (('nativeExitCode', 'logged native failure'),
@@ -165,13 +198,30 @@ class CPUWorkflowSourceTests(unittest.TestCase):
         self.reject('script', "'-DMETALLIC_UNITY_BUILD=ON'", '', 'CI unity build enabled')
         self.reject('script', "    '-DMETALLIC_UNITY_BUILD=ON'", "    # '-DMETALLIC_UNITY_BUILD=ON'", 'CI unity build enabled')
 
+    def test_prebuilt_dependencies_and_exact_cache_cannot_drift(self):
+        self.reject('script', "'-DMETALLIC_DEPENDENCY_MODE=PREBUILT'", "'-DMETALLIC_DEPENDENCY_MODE=SOURCE'", 'CI prebuilt dependency mode')
+        self.reject('script', "'-DMETALLIC_DEPENDENCY_JOBS=2'", "'-DMETALLIC_DEPENDENCY_JOBS=8'", 'prebuilt dependency configure')
+        self.reject('script', "'-DMETALLIC_ENABLE_OPENUSD=OFF'", "'-DMETALLIC_ENABLE_OPENUSD=ON'", 'prebuilt dependency configure')
+        self.reject('script', "'--preset', 'metallic-deps-debug',\n    '--parallel', '2'",
+                    "'--preset', 'metallic-deps-debug',\n    '--parallel', '0'", 'prebuilt dependency build')
+        self.reject('workflow', 'run: ./scripts/ComputeDependencyCacheKey.ps1', 'run: echo key', 'dependency cache key step')
+        self.reject('workflow', 'path: .cache/dependencies', 'path: build-dependencies', 'prebuilt dependency cache step')
+        self.reject('workflow', 'path: .cache/slang', 'path: External/slang', 'slang archive cache step')
+        self.assertIn('stale dependency restore-keys', contract_errors(
+            self.workflow + '\n          restore-keys: metallic-deps-\n', self.script, self.requirements, self.key_script))
+        self.reject('key_script', '$env:VCToolsVersion', "'fixed'", 'key script VC tools identity')
+        self.reject('key_script', '$env:WindowsSDKVersion', "'fixed'", 'key script Windows SDK identity')
+        self.assertIn('key script environment disclosure', contract_errors(
+            self.workflow, self.script, self.requirements, self.key_script + '\n$environment | Write-Output\n'))
+
     def test_configure_preset_cannot_drift(self):
         self.reject('script', "'--preset', 'metallic-ci',\n", "'--preset', 'metallic-dev',\n", 'configure preset')
 
     def test_build_preset_and_parallelism_cannot_drift(self):
         self.reject('script', "'--build', '--preset', 'metallic-ci'",
                     "'--build', '--preset', 'metallic-full'", 'bounded preset build')
-        self.reject('script', "'--parallel', '2'", "'--parallel', '0'", 'bounded preset build')
+        self.reject('script', "'--preset', 'metallic-ci', '--parallel', '2'",
+                    "'--preset', 'metallic-ci', '--parallel', '0'", 'bounded preset build')
 
     def test_test_preset_cannot_drift(self):
         self.reject('script', "'--preset', 'metallic-ci', '--output-on-failure'",

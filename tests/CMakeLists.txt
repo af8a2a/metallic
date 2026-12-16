@@ -158,7 +158,7 @@ if(WIN32 AND METALLIC_HAS_NSIGHT_GRAPHICS_CAPTURE AND METALLIC_NSIGHT_INTEGRATIO
 endif()
 
 if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.27)
-    foreach(dependency_case IN ITEMS reuse boolean missing compiler configuration crt flags features multiconfig presets)
+    foreach(dependency_case IN ITEMS reuse boolean missing compiler configuration crt flags features riglogic ozz multiconfig presets)
         add_test(NAME MetallicDependencyCache.${dependency_case}
             COMMAND ${CMAKE_COMMAND}
                 "-DCASE=${dependency_case}"
