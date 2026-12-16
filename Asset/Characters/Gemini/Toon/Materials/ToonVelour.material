@@ -1,0 +1,95 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Materials/StylizedToon.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.5,
+    "occlusionStrength": 0.8,
+    "ior": 1.45
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/Velour_Albedo.jpg",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Velour_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/Velour_ORM.png",
+    "normalTexture": "asset://Characters/Gemini/Textures/Velour_Normal.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.3,
+      0.19,
+      0.54,
+      1.0
+    ],
+    "1": [
+      0.74,
+      0.38,
+      0.96,
+      1.0
+    ],
+    "2": [
+      0.86,
+      0.66,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.88,
+      0.88,
+      0.88,
+      0.88
+    ],
+    "4": [
+      0.46,
+      0.46,
+      0.46,
+      0.46
+    ],
+    "5": [
+      0.085,
+      0.085,
+      0.085,
+      0.085
+    ],
+    "6": [
+      0.28,
+      0.28,
+      0.28,
+      0.28
+    ],
+    "7": [
+      0.64,
+      0.64,
+      0.64,
+      0.64
+    ],
+    "8": [
+      0.38,
+      0.38,
+      0.38,
+      0.38
+    ],
+    "9": [
+      0.9,
+      0.9,
+      0.9,
+      0.9
+    ],
+    "10": [
+      0.8,
+      0.8,
+      0.8,
+      0.8
+    ],
+    "11": [
+      1.14,
+      1.08,
+      1.18,
+      1.0
+    ]
+  }
+}

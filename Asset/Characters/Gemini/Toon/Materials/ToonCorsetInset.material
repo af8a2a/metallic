@@ -1,0 +1,95 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Materials/StylizedToon.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.32,
+    "occlusionStrength": 0.68,
+    "ior": 1.45
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/CorsetInset_Albedo.jpg",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/CorsetInset_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/CorsetInset_ORM.png",
+    "normalTexture": "asset://Characters/Gemini/Textures/Satin_Normal.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.68,
+      0.63,
+      0.8,
+      1.0
+    ],
+    "1": [
+      0.94,
+      0.78,
+      0.96,
+      1.0
+    ],
+    "2": [
+      1.0,
+      0.96,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.62,
+      0.62,
+      0.62,
+      0.62
+    ],
+    "4": [
+      0.44,
+      0.44,
+      0.44,
+      0.44
+    ],
+    "5": [
+      0.1,
+      0.1,
+      0.1,
+      0.1
+    ],
+    "6": [
+      0.58,
+      0.58,
+      0.58,
+      0.58
+    ],
+    "7": [
+      0.42,
+      0.42,
+      0.42,
+      0.42
+    ],
+    "8": [
+      0.52,
+      0.52,
+      0.52,
+      0.52
+    ],
+    "9": [
+      0.76,
+      0.76,
+      0.76,
+      0.76
+    ],
+    "10": [
+      0.68,
+      0.68,
+      0.68,
+      0.68
+    ],
+    "11": [
+      1.04,
+      1.03,
+      1.05,
+      1.0
+    ]
+  }
+}
