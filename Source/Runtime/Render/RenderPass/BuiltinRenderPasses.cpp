@@ -32,6 +32,9 @@ void registerBuiltInRenderGraphPasses()
     registerRenderGraphPassType("ToonFaceCompositePass",
         "Stylized PBR-Toon face-only bangs depth-offset shadow and near-depth-gated eye/eyebrow/eyelash see-through composite",
         []() { return builtin_pass::createToonFaceCompositePass(); });
+    registerRenderGraphPassType("StylizedOutlinePass",
+        "Distance-adaptive VBuffer depth/normal/outlineGroup chromatic stylized ink outline pass",
+        []() { return builtin_pass::createStylizedOutlinePass(); });
     registerRenderGraphPassType("ShellFurVisibilityPass",
         "Task/Mesh Shader shell-fur extrusion with welded smooth normals, micro-parallax, and stochastic Early-Z Fur V-Buffer",
         []() { return builtin_pass::createShellFurVisibilityPass(); });

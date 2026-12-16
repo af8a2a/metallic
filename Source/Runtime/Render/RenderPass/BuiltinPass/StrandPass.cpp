@@ -6,6 +6,7 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/ScreenSpaceSubsurfaceParameters.h"
 #include "Runtime/Render/Core/ToonFaceCompositeParameters.h"
+#include "Runtime/Render/Core/StylizedOutlineParameters.h"
 #include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
@@ -3367,6 +3368,7 @@ private:
     HistoryResourceManager history_;
 };
 #include "ToonFaceCompositePass.inl"
+#include "StylizedOutlinePass.inl"
 } // namespace
 std::unique_ptr<RenderGraphPass> createStrandVisibilityPass()
 {
@@ -3387,5 +3389,9 @@ std::unique_ptr<RenderGraphPass> createScreenSpaceSubsurfacePass()
 std::unique_ptr<RenderGraphPass> createToonFaceCompositePass()
 {
     return std::make_unique<ToonFaceCompositePass>();
+}
+std::unique_ptr<RenderGraphPass> createStylizedOutlinePass()
+{
+    return std::make_unique<StylizedOutlinePass>();
 }
 } // namespace metallic::render::builtin_pass
