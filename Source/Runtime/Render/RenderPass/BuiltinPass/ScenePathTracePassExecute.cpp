@@ -225,6 +225,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         recompileContext.device = device_;
         recompileContext.graphicsQueue = graphicsQueue_;
         recompileContext.runtimeScene = lightScene;
+        recompileContext.preparedScene = preparedScene_;
         recompileContext.renderWorld = context.world();
         recompileContext.subsystemHost = context.subsystems();
         recompileContext.width = context.width();

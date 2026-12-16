@@ -971,6 +971,7 @@ private:
     Result<Buffer*> resolveViewBuffer(RenderGraphExecutionContext& context, const ViewConstants& view,
         uint32_t width, uint32_t height);
     SceneLightResources lights_;
+    std::shared_ptr<PreparedSceneResources> preparedScene_;
     ScenePathTraceResources sceneResources_;
     std::optional<scene_path_trace_detail::DecalViewKey> decalViewKey_;
     std::array<std::unique_ptr<Buffer>, scene_path_trace_detail::kDecalBuffers.size()> decalBuffers_;

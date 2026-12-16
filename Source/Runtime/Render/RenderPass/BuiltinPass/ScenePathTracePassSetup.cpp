@@ -441,6 +441,7 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     if (!validateTextureFeedbackWaveHistogram(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateRayMaterialQueue(properties(), log)) { return makeError(Error::Unsupported); }
+    if (context.preparedScene) { preparedScene_ = context.preparedScene; }
     // Brand-new passes have not compiled yet; let RenderGraphExecutor run
     // compile() in its parallel TaskGraph + deferPipelineCacheSaves scope.
     if (compiledShaderKey_.empty()) { return {}; }

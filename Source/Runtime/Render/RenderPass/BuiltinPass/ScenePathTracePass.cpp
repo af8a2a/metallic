@@ -138,6 +138,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         log = "Scene resources were not prepared by StreamerSubsystem";
         return makeError(Error::InvalidArgument);
     }
+    preparedScene_ = context.preparedScene;
     sceneResources_ = *context.preparedScene->snapshot->pathTraceResources;
     if (!validateMaterialTarget(log)) { return makeError(Error::Unsupported); }
     const auto valuePrograms = sceneResources_.materialBinding()->values();
