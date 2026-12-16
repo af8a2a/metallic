@@ -29,6 +29,9 @@ void registerBuiltInRenderGraphPasses()
     registerRenderGraphPassType("ScreenSpaceSubsurfacePass",
         "Separable Christensen-Burley screen-space skin SSS with pre-SSS hair DOM shadow and opaqueDomDepth backlit translucency",
         []() { return builtin_pass::createScreenSpaceSubsurfacePass(); });
+    registerRenderGraphPassType("ToonFaceCompositePass",
+        "Stylized PBR-Toon face-only bangs depth-offset shadow and near-depth-gated eye/eyebrow/eyelash see-through composite",
+        []() { return builtin_pass::createToonFaceCompositePass(); });
     registerRenderGraphPassType("ShellFurVisibilityPass",
         "Task/Mesh Shader shell-fur extrusion with welded smooth normals, micro-parallax, and stochastic Early-Z Fur V-Buffer",
         []() { return builtin_pass::createShellFurVisibilityPass(); });

@@ -14,6 +14,7 @@ public static const uint kInstanceDoubleSided = 1u << 1u;
 public static const uint kInstanceAlphaMasked = 1u << 2u;
 public static const uint kInstanceAlphaBlend = 1u << 3u;
 public static const uint kInstanceAlphaCoverage = kInstanceAlphaMasked | kInstanceAlphaBlend;
+public static const uint kInstanceToonOverlay = 1u << 5u;
 public static const uint kDrawBucketCount = 4u;
 
 public float3 transformPoint(SceneTransform transform, float3 localPosition)

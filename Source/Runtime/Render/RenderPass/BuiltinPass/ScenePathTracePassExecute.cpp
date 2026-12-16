@@ -856,6 +856,15 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, upscalerAlphaBlendMask),
                 .textureView = alphaMask.view()});
         }
+        if (compiledExportToonSurfaceMask_) {
+            const auto toonMask = context.outputTexture("toonSurfaceMask");
+            if (!toonMask.valid() || toonMask.view() == nullptr ||
+                toonMask.texture()->desc().format != Format::R8Uint) {
+                return makeError(Error::InvalidArgument);
+            }
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonSurfaceMask),
+                .textureView = toonMask.view()});
+        }
         if (compiledExportLumenReceivers_) {
             for (const auto& receiver : lumenReceiverOutputs(properties())) {
                 bindings.push_back({.binding = receiver.member, .textureView = context.outputTexture(receiver.name).view()});
@@ -885,6 +894,21 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             }
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, oitTransparentLayer), .textureView = transparentLayer.view()});
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, oitTransparentDepth), .textureView = transparentDepth.view()});
+        }
+        if (compiledShadeToonOverlay_) {
+            const auto overlayVis = context.inputTexture("toonOverlayVisibility");
+            const auto overlayDepth = context.inputTexture("toonOverlayDepth");
+            const auto overlayLayer = context.outputTexture("toonOverlayLayer");
+            if (!overlayLayer.valid() || overlayLayer.view() == nullptr) {
+                return makeError(Error::InvalidArgument);
+            }
+            if (overlayVis.valid() && overlayVis.view() != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonOverlayVisibility), .textureView = overlayVis.view()});
+            }
+            if (overlayDepth.valid() && overlayDepth.view() != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonOverlayDepth), .textureView = overlayDepth.view()});
+            }
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonOverlayLayer), .textureView = overlayLayer.view()});
         }
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibility), .textureViews = {&visibilityView, 1}});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, visibilityDepth), .textureViews = {&visibilityDepthView, 1}});
@@ -1141,7 +1165,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             {"output.cameraAerialCache", Access::BufferStorageReadWrite}};
         std::array<RenderGraphStageUse, 4> aerialUses{{{aerialName, Access::BufferStorageWrite}}};
         size_t aerialUseCount = 1;
-        std::array<RenderGraphStage, 12> stages{};
+        std::array<RenderGraphStage, 14> stages{};
         size_t stageCount = 0;
         std::vector<ComputeDispatchBinding> bakeBindings;
         const bool compressTerrain = compiledTerrainVirtualTextureCompression_;
@@ -1541,6 +1565,21 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                     });
                 }, RenderGraphPassKind::Compute};
         }
+        if (visibilityDeferred_ && compiledShadeToonOverlay_ && toonOverlayShadeProgram_.valid()) {
+            stages[stageCount++] = {"Deferred Toon Overlay shade", resources.uses,
+                [&](CommandBuffer& commands) -> Result<> {
+                    return dispatchResources(toonOverlayShadeProgram_, encoderFor(toonOverlayShadeProgram_), {
+                        .commandBuffer = &commands,
+                        .bindings = bindings,
+                        .pushData = &push,
+                        .pushDataSize = sizeof(push),
+                        .groupCountX = (context.width() + 7) / 8,
+                        .groupCountY = (context.height() + 7) / 8,
+                        .groupCountZ = 1,
+                        .profiler = profiler,
+                    });
+                }, RenderGraphPassKind::Compute};
+        }
         result = context.executeStages(std::span(stages).first(stageCount),
             resources.buffers, resources.textures);
         if (!result) { return result; }
@@ -1693,6 +1732,9 @@ ScenePathTracePass::StageResources ScenePathTracePass::stageResources(RenderGrap
         if (boolProperty(context.properties(), "exportAlphaBlendMask", false)) {
             resources.uses.push_back({"alphaBlendMask", Access::TextureStorageWrite});
         }
+        if (compiledExportToonSurfaceMask_) {
+            resources.uses.push_back({"toonSurfaceMask", Access::TextureStorageReadWrite});
+        }
         if (compiledExportLumenReceivers_) {
             for (const auto& receiver : lumenReceiverOutputs(properties())) {
                 resources.uses.push_back({receiver.name, Access::TextureStorageWrite});
@@ -1707,6 +1749,11 @@ ScenePathTracePass::StageResources ScenePathTracePass::stageResources(RenderGrap
             if (context.inputBuffer("oitNodes").valid()) { resources.uses.push_back({"oitNodes", Access::BufferShaderRead}); }
             resources.uses.push_back({"transparentLayer", Access::TextureStorageWrite});
             resources.uses.push_back({"transparentDepth", Access::TextureStorageWrite});
+        }
+        if (compiledShadeToonOverlay_) {
+            if (context.inputTexture("toonOverlayVisibility").valid()) { resources.uses.push_back({"toonOverlayVisibility", Access::TextureSampleRead}); }
+            if (context.inputTexture("toonOverlayDepth").valid()) { resources.uses.push_back({"toonOverlayDepth", Access::TextureSampleRead}); }
+            resources.uses.push_back({"toonOverlayLayer", Access::TextureStorageWrite});
         }
     }
     if (exportDenoiserGuides(context.properties())) {

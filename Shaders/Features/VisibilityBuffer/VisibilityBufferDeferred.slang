@@ -104,6 +104,10 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
         if (alphaBlendMaskHandle.index != 0xffffffffu) {
             resolveUniform(alphaBlendMaskHandle)[pixel] = 0.0f;
         }
+        let toonMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<uint>>>(kSceneToonSurfaceMaskOffset);
+        if (toonMaskHandle.index != 0xffffffffu) {
+            resolveUniform(toonMaskHandle)[pixel] = 0u;
+        }
     }
 #endif
     radiance = environmentRadiance(ray.direction, push, true, ray.origin);
@@ -123,6 +127,11 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
         let alphaBlendMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerAlphaBlendMaskOffset);
         if (alphaBlendMaskHandle.index != 0xffffffffu) {
             resolveUniform(alphaBlendMaskHandle)[pixel] = (hasSurface && isAlphaBlend) ? 1.0f : 0.0f;
+        }
+        let toonMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<uint>>>(kSceneToonSurfaceMaskOffset);
+        if (toonMaskHandle.index != 0xffffffffu) {
+            uint packedToonMask = hasSurface ? (sceneMaterials()[hit.materialIndex].terrainLayerBinding.z & 0xffu) : 0u;
+            resolveUniform(toonMaskHandle)[pixel] = packedToonMask;
         }
     }
 #endif

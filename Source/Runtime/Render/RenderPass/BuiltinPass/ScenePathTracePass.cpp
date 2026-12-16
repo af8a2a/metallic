@@ -485,6 +485,14 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             .kind = ComputeResourceBindingKind::StorageImage, .optional = true});
         baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, characterWrinkles),
             .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonSurfaceMask),
+            .kind = ComputeResourceBindingKind::StorageImage, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonOverlayVisibility),
+            .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonOverlayDepth),
+            .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonOverlayLayer),
+            .kind = ComputeResourceBindingKind::StorageImage, .optional = true});
         if (materialBinningEnabled(properties())) {
             baseBindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialBins), .kind = ComputeResourceBindingKind::DataBuffer, .dataStride = 8, .dataAlignment = 8});
             baseBindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialTiles), .kind = ComputeResourceBindingKind::DataBuffer, .dataStride = 8, .dataAlignment = 8});
@@ -1268,6 +1276,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     compiledExportLumenReceivers_ = exportLumenReceivers;
     compiledExportSubsurfaceBuffers_ = exportSubsurfaceBuffers;
     compiledShadeOitAlphaBlend_ = visibilityDeferred_ && boolProperty(properties(), "shadeOitAlphaBlend", false);
+    compiledExportToonSurfaceMask_ = visibilityDeferred_ && boolProperty(properties(), "exportToonSurfaceMask", false);
+    compiledShadeToonOverlay_ = visibilityDeferred_ && boolProperty(properties(), "shadeToonOverlay", false);
     compiledRetainEnvironmentDiffuse_ = retainEnvironmentDiffuse;
     compiledExportLumenPreviousPosition_ = exportLumenPreviousPosition;
     compiledExportLumenSpecular_ = exportLumenSpecular;
@@ -1279,6 +1289,13 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             clearPrograms();
             compiledShaderKey_.clear();
             return oitRes;
+        }
+    }
+    if (compiledShadeToonOverlay_) {
+        if (auto toonRes = ensureDeferredToonOverlayProgram(log); !toonRes) {
+            clearPrograms();
+            compiledShaderKey_.clear();
+            return toonRes;
         }
     }
     return {};
@@ -2116,6 +2133,7 @@ void ScenePathTracePass::clearPrograms()
     aerialCompositeFastProgram_.clear();
     deferredDebugProgram_.clear();
     oitShadeProgram_.clear();
+    toonOverlayShadeProgram_.clear();
     compiledBaseBindings_.clear();
     lastDeferredFastPathMode_ = 0u;
     closurePrograms_.clear();
@@ -2243,6 +2261,55 @@ Result<> ScenePathTracePass::ensureDeferredOitProgram(std::string& log)
         {.definitionHash = findMaterialProgram(MaterialProgramId::OpenPBRComposite)->key.definitionHash});
     if (!diagnostics.empty()) { log += diagnostics + '\n'; }
     if (compiled && artifact) { registerMaterialExecutable(&oitShadeProgram_, std::move(artifact)); }
+    return compiled;
+}
+
+Result<> ScenePathTracePass::ensureDeferredToonOverlayProgram(std::string& log)
+{
+    if (toonOverlayShadeProgram_.valid()) { return {}; }
+    if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+    ShaderRequest request{
+        .module = "Features/VisibilityBuffer/VisibilityBufferToonOverlayShade",
+        .entry = "visibilityBufferToonOverlayShadeMain",
+        .capabilities = {"spvGroupNonUniformBallot"},
+    };
+    const auto flag = [](bool value) { return value ? "1" : "0"; };
+    request.defines = {
+        {"METALLIC_CUSTOM_MATERIALS", flag(compiledShaderOptions_.customMaterials)},
+        {"METALLIC_HAS_RTXCR", "0"},
+        {"METALLIC_DEFERRED_LIGHT_GRID", "1"},
+        {"METALLIC_REALTIME_DEFERRED", "1"},
+        {"METALLIC_OPENPBR_CUSTOM_LAYERS", "1"},
+        {"METALLIC_DEFERRED_FP16", "0"},
+    };
+    if (!compiledPhysicalAtmosphere_) {
+        request.defines.emplace_back("METALLIC_PHYSICAL_ATMOSPHERE", "0");
+    }
+    if (compiledStochasticFiltering_) {
+        request.defines.emplace_back("METALLIC_DEFERRED_STOCHASTIC_FILTERING", "1");
+    }
+    if (compiledShaderOptions_.customMaterials) {
+        request.searchPaths.push_back(compiledShaderOptions_.materialInclude);
+    }
+    appendMaterialCoverageShaderRequest(request, compiledShaderOptions_);
+    const PathTraceShaderPolicy sourcePolicy{
+        compiledInlineComputeRoot_, compiledTrustedSceneParameters_, compiledTextureFeedbackWaveRequested_,
+        compiledTextureFeedbackWaveHistogramRequested_};
+    applyPathTraceShaderPolicy(request, sourcePolicy);
+    const ShaderRequestView source(request);
+    std::shared_ptr<const MaterialExecutableArtifact> artifact;
+    std::string diagnostics;
+    auto compiled = compileMaterialExecutable(*device_,
+        source.desc(),
+        {.pushConstantSize = sizeof(ScenePathTracePush), .bindings = compiledBaseBindings_,
+            .debugName = "ScenePathTracePass.DeferredToonOverlayShade",
+            .requiresRayQuery = false,
+            .resourceParameterSize = sizeof(SceneRealtimeResourceParameters),
+            .rootTransport = sourcePolicy.rootTransport()},
+        toonOverlayShadeProgram_, artifact, diagnostics,
+        {.definitionHash = findMaterialProgram(MaterialProgramId::OpenPBRComposite)->key.definitionHash});
+    if (!diagnostics.empty()) { log += diagnostics + '\n'; }
+    if (compiled && artifact) { registerMaterialExecutable(&toonOverlayShadeProgram_, std::move(artifact)); }
     return compiled;
 }
 

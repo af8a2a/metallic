@@ -396,11 +396,12 @@ bool streamSphereOccluded(
 }
 
 bool streamClusterVisibleInOcclusionPhase(float3 center, float radius, uint instanceState,
-    GPUDrivenStreamAssetParams params, GPUDrivenStreamAssetRasterBindings bindings, GPUDrivenStreamAssetPush push, out bool retryLate)
+    GPUDrivenStreamAssetParams params, GPUDrivenStreamAssetRasterBindings bindings, GPUDrivenStreamAssetPush push, out bool retryLate,
+    bool skipHzb = false)
 {
     retryLate = false;
     bool early = push.traversalPhase == 0u;
-    if ((bindings.cullingFlags & kCullMeshletHZB) == 0u) {
+    if (skipHzb || (bindings.cullingFlags & kCullMeshletHZB) == 0u) {
         return instanceState == (early ? kStreamInstanceVisEarlyVisible : kStreamInstanceVisLateVisible);
     }
     if (early ? instanceState != kStreamInstanceVisEarlyVisible
@@ -492,8 +493,15 @@ void gpuDrivenStreamAssetInstanceCullMain(
         return;
     }
 
+    bool skipInstanceHzb = false;
+    if (bindings.gpuSceneInstanceBuffer != 0xffffffffu && gpuSceneInstanceIndex < params.sceneInstanceCount) {
+        StructuredBuffer<GPUDrivenPreviewInstance> gpuInstances =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(bindings.gpuSceneInstanceBuffer));
+        skipInstanceHzb = (gpuInstances[gpuSceneInstanceIndex].identity.w & kInstanceToonOverlay) != 0u;
+    }
+
     bool occluded = false;
-    if ((bindings.cullingFlags & kCullInstanceHZB) != 0u &&
+    if (!skipInstanceHzb && (bindings.cullingFlags & kCullInstanceHZB) != 0u &&
         (rasterPhase != 0u || bindings.hzbValid != 0u)) {
         uint currentHzb = params.frameIndex & 1u;
         uint hzbIndex = rasterPhase == 0u ? (currentHzb ^ 1u) : currentHzb;

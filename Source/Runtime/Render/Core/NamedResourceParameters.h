@@ -350,6 +350,10 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_STORAGE(2D<float4>) oitTransparentLayer;
     DR_PUBLIC DR_STORAGE(2D<float>) oitTransparentDepth;
     DR_PUBLIC DR_BUFFER characterWrinkles;
+    DR_PUBLIC DR_STORAGE(2D<uint>) toonSurfaceMask;
+    DR_PUBLIC DR_SAMPLED(2D<uint>) toonOverlayVisibility;
+    DR_PUBLIC DR_SAMPLED(2D<float>) toonOverlayDepth;
+    DR_PUBLIC DR_STORAGE(2D<float4>) toonOverlayLayer;
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -381,7 +385,11 @@ static_assert(offsetof(SceneRealtimeResourceParameters, oitNodes) == 528);
 static_assert(offsetof(SceneRealtimeResourceParameters, oitTransparentLayer) == 532);
 static_assert(offsetof(SceneRealtimeResourceParameters, oitTransparentDepth) == 536);
 static_assert(offsetof(SceneRealtimeResourceParameters, characterWrinkles) == 540);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 544);
+static_assert(offsetof(SceneRealtimeResourceParameters, toonSurfaceMask) == 544);
+static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayVisibility) == 548);
+static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayDepth) == 552);
+static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayLayer) == 556);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 560);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
@@ -406,6 +414,10 @@ public static const uint kSceneOitNodesOffset = 528;
 public static const uint kSceneOitTransparentLayerOffset = 532;
 public static const uint kSceneOitTransparentDepthOffset = 536;
 public static const uint kSceneCharacterWrinklesOffset = 540;
+public static const uint kSceneToonSurfaceMaskOffset = 544;
+public static const uint kSceneToonOverlayVisibilityOffset = 548;
+public static const uint kSceneToonOverlayDepthOffset = 552;
+public static const uint kSceneToonOverlayLayerOffset = 556;
 #endif
 
 // Primary-guide split extends the packet without changing the scene ABI used

@@ -83,6 +83,7 @@ enum GPUSceneGPUInstanceFlags : uint32_t {
     GPUSceneGPUInstanceDoubleSided = 1u << 1,
     GPUSceneGPUInstanceMasked = 1u << 2,
     GPUSceneGPUInstanceBlend = 1u << 3,
+    GPUSceneGPUInstanceToonOverlay = 1u << 5,
 };
 
 struct alignas(16) GPUSceneGPUGeometryRecord {

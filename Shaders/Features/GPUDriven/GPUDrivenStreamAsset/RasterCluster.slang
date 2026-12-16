@@ -435,7 +435,8 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
     StructuredBuffer<uint> visibilityStates =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(rasterBindings.instanceVisibilityBuffer));
     if (testVisibility && !streamClusterVisibleInOcclusionPhase(worldSphereCenter, worldSphereRadius,
-        visibilityStates[group.gpuSceneInstanceIndex], params, rasterBindings, push, retryLate)) {
+        visibilityStates[group.gpuSceneInstanceIndex], params, rasterBindings, push, retryLate,
+        (instanceFlags & kInstanceToonOverlay) != 0u)) {
         return false;
     }
 
@@ -464,7 +465,7 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
     cullInfo.worldSphere = float4(worldSphereCenter, worldSphereRadius + affineSlack);
     cullInfo.classificationFlags = rasterBindings.classificationFlags |
         ((!isfinite(rawSphereRadius) || rawSphereRadius < 0.0) ? kStreamClassificationDisableMetadata : 0u);
-    cullInfo.forceHardware = (instanceFlags & kInstanceAlphaCoverage) != 0u || rasterBindings.tessellationBuffer != 0xffffffffu;
+    cullInfo.forceHardware = (instanceFlags & (kInstanceAlphaCoverage | kInstanceToonOverlay)) != 0u || rasterBindings.tessellationBuffer != 0xffffffffu;
     return true;
 }
 

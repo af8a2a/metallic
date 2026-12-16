@@ -22,7 +22,8 @@
         "autoLod": false,
         "lodLevel": 0,
         "temporalJitter": true,
-        "oitAlphaBlend": true
+        "oitAlphaBlend": true,
+        "toonFeatureOverlay": true
       }
     },
     {
@@ -40,7 +41,9 @@
         "exportLumenPreviousPosition": true,
         "exportLumenDiffuseAlbedo": true,
         "exportSubsurfaceBuffers": true,
-        "shadeOitAlphaBlend": true
+        "shadeOitAlphaBlend": true,
+        "exportToonSurfaceMask": true,
+        "shadeToonOverlay": true
       }
     },
     {
@@ -276,6 +279,29 @@
       }
     },
     {
+      "id": 24,
+      "name": "ToonFaceComposite",
+      "type": "ToonFaceCompositePass",
+      "position": { "x": 1490, "y": 180 },
+      "properties": {
+        "enabled": true,
+        "bangsShadowEnabled": true,
+        "useSceneKeyLight": true,
+        "bangsShadowOffsetM": 0.016,
+        "bangsShadowMaxDepthDeltaM": 0.085,
+        "bangsShadowSoftnessPx": 1.15,
+        "bangsShadowStrength": 0.80,
+        "bangsShadowMinPx": 2.0,
+        "bangsShadowMaxPx": 22.0,
+        "bangsShadowTint": [0.74, 0.56, 0.68],
+        "seeThroughEnabled": true,
+        "seeThroughMaxDepthDeltaM": 0.085,
+        "eyeSeeThrough": 0.36,
+        "eyebrowSeeThrough": 0.64,
+        "eyelashSeeThrough": 0.78
+      }
+    },
+    {
       "id": 15,
       "name": "Fiber",
       "type": "StrandLightingPass",
@@ -385,6 +411,8 @@
     { "id": 100, "src": "VBuffer.domain", "dst": "Deferred.domain" },
     { "id": 127, "src": "VBuffer.oitHead", "dst": "Deferred.oitHead" },
     { "id": 128, "src": "VBuffer.oitNodes", "dst": "Deferred.oitNodes" },
+    { "id": 139, "src": "VBuffer.toonOverlayVisibility", "dst": "Deferred.toonOverlayVisibility" },
+    { "id": 140, "src": "VBuffer.toonOverlayDepth", "dst": "Deferred.toonOverlayDepth" },
 
     { "id": 4, "src": "DeformScalp.scalpVertices", "dst": "SimGuides.scalpVertices" },
     { "id": 5, "src": "DeformScalp.scalpVertices", "dst": "InterpStrands.scalpVertices" },
@@ -491,7 +519,13 @@
     { "id": 119, "src": "Strands.domOpacity", "dst": "SkinSSS.domOpacity" },
     { "id": 120, "src": "Strands.opaqueDomDepth", "dst": "SkinSSS.opaqueDomDepth" },
 
-    { "id": 77, "src": "SkinSSS.color", "dst": "Fiber.opaqueColor" },
+    { "id": 141, "src": "SkinSSS.color", "dst": "ToonFaceComposite.sourceColor" },
+    { "id": 142, "src": "VBuffer.depth", "dst": "ToonFaceComposite.sceneDepth" },
+    { "id": 143, "src": "Deferred.toonSurfaceMask", "dst": "ToonFaceComposite.toonSurfaceMask" },
+    { "id": 144, "src": "Deferred.toonOverlayLayer", "dst": "ToonFaceComposite.toonOverlayLayer" },
+    { "id": 145, "src": "VBuffer.toonOverlayDepth", "dst": "ToonFaceComposite.toonOverlayDepth" },
+
+    { "id": 77, "src": "ToonFaceComposite.color", "dst": "Fiber.opaqueColor" },
     { "id": 78, "src": "VBuffer.depth", "dst": "Fiber.opaqueDepth" },
     { "id": 101, "src": "Deferred.motionVectors", "dst": "Fiber.opaqueMotion" },
     { "id": 79, "src": "InterpStrands.segments", "dst": "Fiber.segments" },

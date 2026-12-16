@@ -122,6 +122,11 @@ void visibilityBufferDebugMain(uint3 dispatchId : SV_DispatchThreadID)
         if (alphaBlendMaskHandle.index != 0xffffffffu) {
             resolveUniform(alphaBlendMaskHandle)[pixel] = (hasSurface && isAlphaBlend) ? 1.0f : 0.0f;
         }
+        let toonMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<uint>>>(kSceneToonSurfaceMaskOffset);
+        if (toonMaskHandle.index != 0xffffffffu) {
+            uint packedToonMask = hasSurface ? (sceneMaterials()[hit.materialIndex].terrainLayerBinding.z & 0xffu) : 0u;
+            resolveUniform(toonMaskHandle)[pixel] = packedToonMask;
+        }
     }
 #endif
 

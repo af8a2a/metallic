@@ -107,7 +107,9 @@ Result<> validateTrustedSceneResourceContract(const SlangShaderDesc& source,
             (mod == "Features/VisibilityBuffer/VisibilityBufferDebug" &&
                 entry == "visibilityBufferDebugMain") ||
             (mod == "Features/VisibilityBuffer/VisibilityBufferOitShade" &&
-                entry == "visibilityBufferOitShadeMain");
+                entry == "visibilityBufferOitShadeMain") ||
+            (mod == "Features/VisibilityBuffer/VisibilityBufferToonOverlayShade" &&
+                entry == "visibilityBufferToonOverlayShadeMain");
     }
     if (layout.resourceParameterSize == sizeof(ScenePrimarySplitResourceParameters) &&
         source.moduleName && source.entryPointName) {

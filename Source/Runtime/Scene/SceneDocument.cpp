@@ -319,6 +319,7 @@ nlohmann::json serializeMaterialProperties(const RenderMaterial& properties)
         {"unlit", properties.unlit},
         {"featurePolicies", material::serializeFeaturePolicies(properties.featurePolicies)},
     };
+    if (properties.toonSurfaceMask != 0u) { value["toonSurfaceMask"] = properties.toonSurfaceMask; }
     for (const auto& [name, member] : kMaterialScalarFields) { value[name] = properties.*member; }
     value["rtxcrHair"] = properties.rtxcrHair;
     if (properties.rtxcrHair) {
@@ -498,6 +499,14 @@ bool parseMaterialProperties(const nlohmann::json& value, RenderMaterial& proper
             return false;
         }
         properties.decalReceiverMask = mask.get<uint32_t>();
+    }
+    if (value.contains("toonSurfaceMask")) {
+        const auto& mask = value["toonSurfaceMask"];
+        if (!mask.is_number_unsigned() || mask.get<uint64_t>() > 255ull) {
+            reason = "toonSurfaceMask must be an unsigned 8-bit integer [0, 255]";
+            return false;
+        }
+        properties.toonSurfaceMask = mask.get<uint32_t>();
     }
     if (value.contains("unlit")) {
         if (!value["unlit"].is_boolean()) { reason = "unlit must be a boolean"; return false; }
