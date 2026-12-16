@@ -217,6 +217,50 @@ struct CharacterLookDevRigState {
     bool propPendulumEnabled = true;
     float propPendulumAmplitude = 1.0f;
     bool propTwoHandedIkEnabled = true;
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place
+    bool inertialPostureEnabled = true;
+    float inertialPostureStrength = 1.0f;
+    float inertialMaxPitchDeg = 16.0f;
+    float inertialMaxBankDeg = 18.0f;
+    float inertialSlopeLeanGain = 0.52f;
+    float inertialPropCounterGain = 1.0f;
+    bool strideWarpingEnabled = true;
+    float strideWarpStrength = 1.0f;
+    bool orientationWarpingEnabled = true;
+    float orientationWarpMaxDeg = 22.0f;
+    bool turnInPlaceEnabled = true;
+    float turnInPlaceTriggerDeg = 62.0f;
+    float turnInPlaceDwellSec = 0.28f;
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State Machine
+    CharacterPropInteractMode propInteractMode = CharacterPropInteractMode::Off;
+    uint8_t propInteractSourcePedestal = 0u;
+    uint8_t propInteractDestPedestal = 1u;
+    bool propInteractAutoHandTransfer = true;
+    bool propInteractPreferredHandRight = true;
+    float propInteractSpeedScale = 1.0f;
+    float propInteractSpineBendDeg = 11.0f;
+    bool propInteractGazeLock = true;
+    // M6.1 Implementation-Agnostic Motion Synthesis, SoA Dead Blending & Interactive Play Control
+    bool deadBlendingEnabled = true;
+    float deadBlendHalflifeSec = 0.11f;
+    float deadBlendDurationSec = 0.26f;
+    CharacterMotionControlMode motionControlMode = CharacterMotionControlMode::Off;
+    CharacterMotionBackendKind motionBackendKind = CharacterMotionBackendKind::StateMachineAdapter;
+    float motionControlWalkSpeedMps = 1.15f;
+    float motionControlRunSpeedMps = 2.65f;
+    float motionControlSprintSpeedMps = 3.85f;
+    float motionControlPosHalflifeSec = 0.22f;
+    float motionControlRotHalflifeSec = 0.16f;
+    float motionControlRootClampM = 0.14f;
+    bool motionControlStageBoundsClamp = true;
+    bool motionControlDebugTrajectory = true;
+    // M6.2 Classic Motion Matching
+    CharacterMotionStyle motionMatchingStyle = CharacterMotionStyle::Runway;
+    float motionMatchingTrajectoryWeight = 1.35f;
+    float motionMatchingPoseWeight = 1.00f;
+    float motionMatchingContinuationBias = 0.32f;
+    float motionMatchingSearchIntervalSec = 0.10f;
+    bool motionMatchingAllowDodge = false;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -723,6 +767,49 @@ inline bool parseCharacterHandheldPropPreset(std::string_view text, CharacterHan
     return false;
 }
 
+inline const char* characterPropInteractModeName(CharacterPropInteractMode mode)
+{
+    switch (mode) {
+    case CharacterPropInteractMode::Off:             return "off";
+    case CharacterPropInteractMode::DeliverAtoB:     return "deliver-a-b";
+    case CharacterPropInteractMode::DeliverBtoC:     return "deliver-b-c";
+    case CharacterPropInteractMode::RoundTripPatrol: return "patrol";
+    case CharacterPropInteractMode::PickupAndCarry:  return "pickup";
+    case CharacterPropInteractMode::TransferDemo:    return "transfer";
+    }
+    return "off";
+}
+
+inline bool parseCharacterPropInteractMode(std::string_view text, CharacterPropInteractMode& outMode)
+{
+    const std::string key = detail::normalizeLookDevToken(text);
+    if (key == "off" || key == "none") {
+        outMode = CharacterPropInteractMode::Off;
+        return true;
+    }
+    if (key == "deliverab" || key == "ab" || key == "atob" || key == "deliver") {
+        outMode = CharacterPropInteractMode::DeliverAtoB;
+        return true;
+    }
+    if (key == "deliverbc" || key == "bc" || key == "btoc") {
+        outMode = CharacterPropInteractMode::DeliverBtoC;
+        return true;
+    }
+    if (key == "patrol" || key == "roundtrip" || key == "roundtrippatrol" || key == "loop") {
+        outMode = CharacterPropInteractMode::RoundTripPatrol;
+        return true;
+    }
+    if (key == "pickup" || key == "pickupcarry" || key == "pickupandcarry" || key == "grab") {
+        outMode = CharacterPropInteractMode::PickupAndCarry;
+        return true;
+    }
+    if (key == "transfer" || key == "transferdemo" || key == "handoff" || key == "swap") {
+        outMode = CharacterPropInteractMode::TransferDemo;
+        return true;
+    }
+    return false;
+}
+
 inline bool parseCharacterEyeGazeMode(std::string_view text, CharacterEyeGazeMode& outMode)
 {
     const std::string key = detail::normalizeLookDevToken(text);
@@ -1148,6 +1235,46 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.propPendulumEnabled = controls.propPendulumEnabled;
     state.propPendulumAmplitude = controls.propPendulumAmplitude;
     state.propTwoHandedIkEnabled = controls.propTwoHandedIkEnabled;
+    state.inertialPostureEnabled = controls.inertialPostureEnabled;
+    state.inertialPostureStrength = controls.inertialPostureStrength;
+    state.inertialMaxPitchDeg = controls.inertialMaxPitchDeg;
+    state.inertialMaxBankDeg = controls.inertialMaxBankDeg;
+    state.inertialSlopeLeanGain = controls.inertialSlopeLeanGain;
+    state.inertialPropCounterGain = controls.inertialPropCounterGain;
+    state.strideWarpingEnabled = controls.strideWarpingEnabled;
+    state.strideWarpStrength = controls.strideWarpStrength;
+    state.orientationWarpingEnabled = controls.orientationWarpingEnabled;
+    state.orientationWarpMaxDeg = controls.orientationWarpMaxDeg;
+    state.turnInPlaceEnabled = controls.turnInPlaceEnabled;
+    state.turnInPlaceTriggerDeg = controls.turnInPlaceTriggerDeg;
+    state.turnInPlaceDwellSec = controls.turnInPlaceDwellSec;
+    state.propInteractMode = controls.propInteractMode;
+    state.propInteractSourcePedestal = controls.propInteractSourcePedestal;
+    state.propInteractDestPedestal = controls.propInteractDestPedestal;
+    state.propInteractAutoHandTransfer = controls.propInteractAutoHandTransfer;
+    state.propInteractPreferredHandRight = controls.propInteractPreferredHandRight;
+    state.propInteractSpeedScale = controls.propInteractSpeedScale;
+    state.propInteractSpineBendDeg = controls.propInteractSpineBendDeg;
+    state.propInteractGazeLock = controls.propInteractGazeLock;
+    state.deadBlendingEnabled = controls.deadBlendingEnabled;
+    state.deadBlendHalflifeSec = controls.deadBlendHalflifeSec;
+    state.deadBlendDurationSec = controls.deadBlendDurationSec;
+    state.motionControlMode = controls.motionControlMode;
+    state.motionBackendKind = controls.motionBackendKind;
+    state.motionControlWalkSpeedMps = controls.motionControlWalkSpeedMps;
+    state.motionControlRunSpeedMps = controls.motionControlRunSpeedMps;
+    state.motionControlSprintSpeedMps = controls.motionControlSprintSpeedMps;
+    state.motionControlPosHalflifeSec = controls.motionControlPosHalflifeSec;
+    state.motionControlRotHalflifeSec = controls.motionControlRotHalflifeSec;
+    state.motionControlRootClampM = controls.motionControlRootClampM;
+    state.motionControlStageBoundsClamp = controls.motionControlStageBoundsClamp;
+    state.motionControlDebugTrajectory = controls.motionControlDebugTrajectory;
+    state.motionMatchingStyle = controls.motionMatchingStyle;
+    state.motionMatchingTrajectoryWeight = controls.motionMatchingTrajectoryWeight;
+    state.motionMatchingPoseWeight = controls.motionMatchingPoseWeight;
+    state.motionMatchingContinuationBias = controls.motionMatchingContinuationBias;
+    state.motionMatchingSearchIntervalSec = controls.motionMatchingSearchIntervalSec;
+    state.motionMatchingAllowDodge = controls.motionMatchingAllowDodge;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1299,6 +1426,46 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.propPendulumEnabled = state.propPendulumEnabled;
     inOutControls.propPendulumAmplitude = detail::finiteOrClamp(state.propPendulumAmplitude, 1.0f, 0.0f, 2.0f);
     inOutControls.propTwoHandedIkEnabled = state.propTwoHandedIkEnabled;
+    inOutControls.inertialPostureEnabled = state.inertialPostureEnabled;
+    inOutControls.inertialPostureStrength = detail::finiteOrClamp(state.inertialPostureStrength, 1.0f, 0.0f, 2.0f);
+    inOutControls.inertialMaxPitchDeg = detail::finiteOrClamp(state.inertialMaxPitchDeg, 16.0f, 4.0f, 24.0f);
+    inOutControls.inertialMaxBankDeg = detail::finiteOrClamp(state.inertialMaxBankDeg, 18.0f, 4.0f, 28.0f);
+    inOutControls.inertialSlopeLeanGain = detail::finiteOrClamp(state.inertialSlopeLeanGain, 0.52f, 0.0f, 1.0f);
+    inOutControls.inertialPropCounterGain = detail::finiteOrClamp(state.inertialPropCounterGain, 1.0f, 0.0f, 2.0f);
+    inOutControls.strideWarpingEnabled = state.strideWarpingEnabled;
+    inOutControls.strideWarpStrength = detail::finiteOrClamp(state.strideWarpStrength, 1.0f, 0.0f, 1.0f);
+    inOutControls.orientationWarpingEnabled = state.orientationWarpingEnabled;
+    inOutControls.orientationWarpMaxDeg = detail::finiteOrClamp(state.orientationWarpMaxDeg, 22.0f, 0.0f, 35.0f);
+    inOutControls.turnInPlaceEnabled = state.turnInPlaceEnabled;
+    inOutControls.turnInPlaceTriggerDeg = detail::finiteOrClamp(state.turnInPlaceTriggerDeg, 62.0f, 35.0f, 110.0f);
+    inOutControls.turnInPlaceDwellSec = detail::finiteOrClamp(state.turnInPlaceDwellSec, 0.28f, 0.05f, 1.5f);
+    inOutControls.propInteractMode = state.propInteractMode;
+    inOutControls.propInteractSourcePedestal = std::min<uint8_t>(state.propInteractSourcePedestal, 2u);
+    inOutControls.propInteractDestPedestal = std::min<uint8_t>(state.propInteractDestPedestal, 2u);
+    inOutControls.propInteractAutoHandTransfer = state.propInteractAutoHandTransfer;
+    inOutControls.propInteractPreferredHandRight = state.propInteractPreferredHandRight;
+    inOutControls.propInteractSpeedScale = detail::finiteOrClamp(state.propInteractSpeedScale, 1.0f, 0.5f, 2.0f);
+    inOutControls.propInteractSpineBendDeg = detail::finiteOrClamp(state.propInteractSpineBendDeg, 11.0f, 0.0f, 20.0f);
+    inOutControls.propInteractGazeLock = state.propInteractGazeLock;
+    inOutControls.deadBlendingEnabled = state.deadBlendingEnabled;
+    inOutControls.deadBlendHalflifeSec = detail::finiteOrClamp(state.deadBlendHalflifeSec, 0.11f, 0.03f, 0.35f);
+    inOutControls.deadBlendDurationSec = detail::finiteOrClamp(state.deadBlendDurationSec, 0.26f, 0.08f, 0.65f);
+    inOutControls.motionControlMode = state.motionControlMode;
+    inOutControls.motionBackendKind = state.motionBackendKind;
+    inOutControls.motionControlWalkSpeedMps = detail::finiteOrClamp(state.motionControlWalkSpeedMps, 1.15f, 0.4f, 2.2f);
+    inOutControls.motionControlRunSpeedMps = detail::finiteOrClamp(state.motionControlRunSpeedMps, 2.65f, 1.2f, 4.0f);
+    inOutControls.motionControlSprintSpeedMps = detail::finiteOrClamp(state.motionControlSprintSpeedMps, 3.85f, 2.0f, 5.5f);
+    inOutControls.motionControlPosHalflifeSec = detail::finiteOrClamp(state.motionControlPosHalflifeSec, 0.22f, 0.05f, 0.60f);
+    inOutControls.motionControlRotHalflifeSec = detail::finiteOrClamp(state.motionControlRotHalflifeSec, 0.16f, 0.04f, 0.50f);
+    inOutControls.motionControlRootClampM = detail::finiteOrClamp(state.motionControlRootClampM, 0.14f, 0.04f, 0.40f);
+    inOutControls.motionControlStageBoundsClamp = state.motionControlStageBoundsClamp;
+    inOutControls.motionControlDebugTrajectory = state.motionControlDebugTrajectory;
+    inOutControls.motionMatchingStyle = state.motionMatchingStyle;
+    inOutControls.motionMatchingTrajectoryWeight = detail::finiteOrClamp(state.motionMatchingTrajectoryWeight, 1.35f, 0.2f, 3.5f);
+    inOutControls.motionMatchingPoseWeight = detail::finiteOrClamp(state.motionMatchingPoseWeight, 1.00f, 0.2f, 3.5f);
+    inOutControls.motionMatchingContinuationBias = detail::finiteOrClamp(state.motionMatchingContinuationBias, 0.22f, 0.0f, 0.85f);
+    inOutControls.motionMatchingSearchIntervalSec = detail::finiteOrClamp(state.motionMatchingSearchIntervalSec, 0.08f, 0.016f, 0.25f);
+    inOutControls.motionMatchingAllowDodge = state.motionMatchingAllowDodge;
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1350,6 +1517,11 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         }
     }
     rig.setRootMotionMode(state.rootMotionMode, /*resetOrigin=*/true);
+    if (state.propInteractMode != CharacterPropInteractMode::Off) {
+        rig.setPropInteractMode(state.propInteractMode, /*restart=*/true);
+    } else if (state.motionControlMode != CharacterMotionControlMode::Off) {
+        rig.setMotionControlMode(state.motionControlMode, /*resetPose=*/false);
+    }
     if (state.facialPerformancePreset != CharacterFacialPerformancePreset::Off) {
         rig.setFacialPerformancePreset(state.facialPerformancePreset, /*resetTime=*/true);
     }
@@ -1576,6 +1748,46 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"propPendulumEnabled", rig.propPendulumEnabled},
             {"propPendulumAmplitude", detail::finiteOrClamp(rig.propPendulumAmplitude, 1.0f, 0.0f, 2.0f)},
             {"propTwoHandedIkEnabled", rig.propTwoHandedIkEnabled},
+            {"inertialPostureEnabled", rig.inertialPostureEnabled},
+            {"inertialPostureStrength", detail::finiteOrClamp(rig.inertialPostureStrength, 1.0f, 0.0f, 2.0f)},
+            {"inertialMaxPitchDeg", detail::finiteOrClamp(rig.inertialMaxPitchDeg, 16.0f, 4.0f, 24.0f)},
+            {"inertialMaxBankDeg", detail::finiteOrClamp(rig.inertialMaxBankDeg, 18.0f, 4.0f, 28.0f)},
+            {"inertialSlopeLeanGain", detail::finiteOrClamp(rig.inertialSlopeLeanGain, 0.52f, 0.0f, 1.0f)},
+            {"inertialPropCounterGain", detail::finiteOrClamp(rig.inertialPropCounterGain, 1.0f, 0.0f, 2.0f)},
+            {"strideWarpingEnabled", rig.strideWarpingEnabled},
+            {"strideWarpStrength", detail::finiteOrClamp(rig.strideWarpStrength, 1.0f, 0.0f, 1.0f)},
+            {"orientationWarpingEnabled", rig.orientationWarpingEnabled},
+            {"orientationWarpMaxDeg", detail::finiteOrClamp(rig.orientationWarpMaxDeg, 22.0f, 0.0f, 35.0f)},
+            {"turnInPlaceEnabled", rig.turnInPlaceEnabled},
+            {"turnInPlaceTriggerDeg", detail::finiteOrClamp(rig.turnInPlaceTriggerDeg, 62.0f, 35.0f, 110.0f)},
+            {"turnInPlaceDwellSec", detail::finiteOrClamp(rig.turnInPlaceDwellSec, 0.28f, 0.05f, 1.5f)},
+            {"propInteractMode", characterPropInteractModeName(rig.propInteractMode)},
+            {"propInteractSourcePedestal", static_cast<int>(std::min<uint8_t>(rig.propInteractSourcePedestal, 2u))},
+            {"propInteractDestPedestal", static_cast<int>(std::min<uint8_t>(rig.propInteractDestPedestal, 2u))},
+            {"propInteractAutoHandTransfer", rig.propInteractAutoHandTransfer},
+            {"propInteractPreferredHandRight", rig.propInteractPreferredHandRight},
+            {"propInteractSpeedScale", detail::finiteOrClamp(rig.propInteractSpeedScale, 1.0f, 0.5f, 2.0f)},
+            {"propInteractSpineBendDeg", detail::finiteOrClamp(rig.propInteractSpineBendDeg, 11.0f, 0.0f, 20.0f)},
+            {"propInteractGazeLock", rig.propInteractGazeLock},
+            {"deadBlendingEnabled", rig.deadBlendingEnabled},
+            {"deadBlendHalflifeSec", detail::finiteOrClamp(rig.deadBlendHalflifeSec, 0.11f, 0.03f, 0.35f)},
+            {"deadBlendDurationSec", detail::finiteOrClamp(rig.deadBlendDurationSec, 0.26f, 0.08f, 0.65f)},
+            {"motionControlMode", characterMotionControlModeName(rig.motionControlMode)},
+            {"motionBackendKind", characterMotionBackendKindName(rig.motionBackendKind)},
+            {"motionControlWalkSpeedMps", detail::finiteOrClamp(rig.motionControlWalkSpeedMps, 1.15f, 0.4f, 2.2f)},
+            {"motionControlRunSpeedMps", detail::finiteOrClamp(rig.motionControlRunSpeedMps, 2.65f, 1.2f, 4.0f)},
+            {"motionControlSprintSpeedMps", detail::finiteOrClamp(rig.motionControlSprintSpeedMps, 3.85f, 2.0f, 5.5f)},
+            {"motionControlPosHalflifeSec", detail::finiteOrClamp(rig.motionControlPosHalflifeSec, 0.22f, 0.05f, 0.60f)},
+            {"motionControlRotHalflifeSec", detail::finiteOrClamp(rig.motionControlRotHalflifeSec, 0.16f, 0.04f, 0.50f)},
+            {"motionControlRootClampM", detail::finiteOrClamp(rig.motionControlRootClampM, 0.14f, 0.04f, 0.40f)},
+            {"motionControlStageBoundsClamp", rig.motionControlStageBoundsClamp},
+            {"motionControlDebugTrajectory", rig.motionControlDebugTrajectory},
+            {"motionMatchingStyle", characterMotionStyleName(rig.motionMatchingStyle)},
+            {"motionMatchingTrajectoryWeight", detail::finiteOrClamp(rig.motionMatchingTrajectoryWeight, 1.35f, 0.2f, 3.5f)},
+            {"motionMatchingPoseWeight", detail::finiteOrClamp(rig.motionMatchingPoseWeight, 1.00f, 0.2f, 3.5f)},
+            {"motionMatchingContinuationBias", detail::finiteOrClamp(rig.motionMatchingContinuationBias, 0.22f, 0.0f, 0.85f)},
+            {"motionMatchingSearchIntervalSec", detail::finiteOrClamp(rig.motionMatchingSearchIntervalSec, 0.08f, 0.016f, 0.25f)},
+            {"motionMatchingAllowDodge", rig.motionMatchingAllowDodge},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -1865,6 +2077,40 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalBool(r, "propPendulumEnabled", dst.propPendulumEnabled, "rig", outError) ||
             !detail::readOptionalFloat(r, "propPendulumAmplitude", 0.0f, 2.0f, dst.propPendulumAmplitude, "rig", outError) ||
             !detail::readOptionalBool(r, "propTwoHandedIkEnabled", dst.propTwoHandedIkEnabled, "rig", outError) ||
+            !detail::readOptionalBool(r, "inertialPostureEnabled", dst.inertialPostureEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialPostureStrength", 0.0f, 2.0f, dst.inertialPostureStrength, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialMaxPitchDeg", 4.0f, 24.0f, dst.inertialMaxPitchDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialMaxBankDeg", 4.0f, 28.0f, dst.inertialMaxBankDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialSlopeLeanGain", 0.0f, 1.0f, dst.inertialSlopeLeanGain, "rig", outError) ||
+            !detail::readOptionalFloat(r, "inertialPropCounterGain", 0.0f, 2.0f, dst.inertialPropCounterGain, "rig", outError) ||
+            !detail::readOptionalBool(r, "strideWarpingEnabled", dst.strideWarpingEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "strideWarpStrength", 0.0f, 1.0f, dst.strideWarpStrength, "rig", outError) ||
+            !detail::readOptionalBool(r, "orientationWarpingEnabled", dst.orientationWarpingEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "orientationWarpMaxDeg", 0.0f, 35.0f, dst.orientationWarpMaxDeg, "rig", outError) ||
+            !detail::readOptionalBool(r, "turnInPlaceEnabled", dst.turnInPlaceEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "turnInPlaceTriggerDeg", 35.0f, 110.0f, dst.turnInPlaceTriggerDeg, "rig", outError) ||
+            !detail::readOptionalFloat(r, "turnInPlaceDwellSec", 0.05f, 1.5f, dst.turnInPlaceDwellSec, "rig", outError) ||
+            !detail::readOptionalBool(r, "propInteractAutoHandTransfer", dst.propInteractAutoHandTransfer, "rig", outError) ||
+            !detail::readOptionalBool(r, "propInteractPreferredHandRight", dst.propInteractPreferredHandRight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propInteractSpeedScale", 0.5f, 2.0f, dst.propInteractSpeedScale, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propInteractSpineBendDeg", 0.0f, 20.0f, dst.propInteractSpineBendDeg, "rig", outError) ||
+            !detail::readOptionalBool(r, "propInteractGazeLock", dst.propInteractGazeLock, "rig", outError) ||
+            !detail::readOptionalBool(r, "deadBlendingEnabled", dst.deadBlendingEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "deadBlendHalflifeSec", 0.03f, 0.35f, dst.deadBlendHalflifeSec, "rig", outError) ||
+            !detail::readOptionalFloat(r, "deadBlendDurationSec", 0.08f, 0.65f, dst.deadBlendDurationSec, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionControlWalkSpeedMps", 0.4f, 2.2f, dst.motionControlWalkSpeedMps, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionControlRunSpeedMps", 1.2f, 4.0f, dst.motionControlRunSpeedMps, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionControlSprintSpeedMps", 2.0f, 5.5f, dst.motionControlSprintSpeedMps, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionControlPosHalflifeSec", 0.05f, 0.60f, dst.motionControlPosHalflifeSec, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionControlRotHalflifeSec", 0.04f, 0.50f, dst.motionControlRotHalflifeSec, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionControlRootClampM", 0.04f, 0.40f, dst.motionControlRootClampM, "rig", outError) ||
+            !detail::readOptionalBool(r, "motionControlStageBoundsClamp", dst.motionControlStageBoundsClamp, "rig", outError) ||
+            !detail::readOptionalBool(r, "motionControlDebugTrajectory", dst.motionControlDebugTrajectory, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionMatchingTrajectoryWeight", 0.2f, 3.5f, dst.motionMatchingTrajectoryWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionMatchingPoseWeight", 0.2f, 3.5f, dst.motionMatchingPoseWeight, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionMatchingContinuationBias", 0.0f, 0.85f, dst.motionMatchingContinuationBias, "rig", outError) ||
+            !detail::readOptionalFloat(r, "motionMatchingSearchIntervalSec", 0.016f, 0.25f, dst.motionMatchingSearchIntervalSec, "rig", outError) ||
+            !detail::readOptionalBool(r, "motionMatchingAllowDodge", dst.motionMatchingAllowDodge, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
@@ -1883,6 +2129,12 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         std::string rootMotionModeToken;
         std::string terrainModeToken;
         std::string handheldPropToken;
+        std::string propInteractModeToken;
+        std::string motionControlModeToken;
+        std::string motionBackendKindToken;
+        std::string motionMatchingStyleToken;
+        float propSrcPedF = static_cast<float>(dst.propInteractSourcePedestal);
+        float propDstPedF = static_cast<float>(dst.propInteractDestPedestal);
         if (!detail::readOptionalString(r, "animTargetState", animStateToken, "rig", outError) ||
             !detail::readOptionalString(r, "animTimelinePreset", animTimelineToken, "rig", outError) ||
             !detail::readOptionalString(r, "facialPerformancePreset", facialPerfToken, "rig", outError) ||
@@ -1890,8 +2142,48 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalString(r, "ozzAdditiveMask", ozzAdditiveMaskToken, "rig", outError) ||
             !detail::readOptionalString(r, "rootMotionMode", rootMotionModeToken, "rig", outError) ||
             !detail::readOptionalString(r, "terrainMode", terrainModeToken, "rig", outError) ||
-            !detail::readOptionalString(r, "handheldPropPreset", handheldPropToken, "rig", outError)) {
+            !detail::readOptionalString(r, "handheldPropPreset", handheldPropToken, "rig", outError) ||
+            !detail::readOptionalString(r, "propInteractMode", propInteractModeToken, "rig", outError) ||
+            !detail::readOptionalString(r, "motionControlMode", motionControlModeToken, "rig", outError) ||
+            !detail::readOptionalString(r, "motionBackendKind", motionBackendKindToken, "rig", outError) ||
+            !detail::readOptionalString(r, "motionMatchingStyle", motionMatchingStyleToken, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propInteractSourcePedestal", 0.0f, 2.0f, propSrcPedF, "rig", outError) ||
+            !detail::readOptionalFloat(r, "propInteractDestPedestal", 0.0f, 2.0f, propDstPedF, "rig", outError)) {
             return makeError(Error::InvalidArgument);
+        }
+        dst.propInteractSourcePedestal = static_cast<uint8_t>(std::lround(std::clamp(propSrcPedF, 0.0f, 2.0f)));
+        dst.propInteractDestPedestal = static_cast<uint8_t>(std::lround(std::clamp(propDstPedF, 0.0f, 2.0f)));
+        if (!motionControlModeToken.empty()) {
+            CharacterMotionControlMode parsedMc = CharacterMotionControlMode::Off;
+            if (!parseCharacterMotionControlMode(motionControlModeToken, parsedMc)) {
+                outError = "Invalid rig.motionControlMode value '" + motionControlModeToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.motionControlMode = parsedMc;
+        }
+        if (!motionBackendKindToken.empty()) {
+            CharacterMotionBackendKind parsedBk = CharacterMotionBackendKind::StateMachineAdapter;
+            if (!parseCharacterMotionBackendKind(motionBackendKindToken, parsedBk)) {
+                outError = "Invalid rig.motionBackendKind value '" + motionBackendKindToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.motionBackendKind = parsedBk;
+        }
+        if (!motionMatchingStyleToken.empty()) {
+            if (const auto parsedStyle = parseCharacterMotionStyle(motionMatchingStyleToken)) {
+                dst.motionMatchingStyle = *parsedStyle;
+            } else {
+                outError = "Invalid rig.motionMatchingStyle value '" + motionMatchingStyleToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+        }
+        if (!propInteractModeToken.empty()) {
+            CharacterPropInteractMode parsedPi = CharacterPropInteractMode::Off;
+            if (!parseCharacterPropInteractMode(propInteractModeToken, parsedPi)) {
+                outError = "Invalid rig.propInteractMode value '" + propInteractModeToken + "'.";
+                return makeError(Error::InvalidArgument);
+            }
+            dst.propInteractMode = parsedPi;
         }
         if (!handheldPropToken.empty()) {
             CharacterHandheldPropPreset parsedProp = CharacterHandheldPropPreset::None;

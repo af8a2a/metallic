@@ -3,6 +3,8 @@
 #include "Runtime/Render/Core/CharacterAnimationClip.h"
 #include "Runtime/Render/Core/CharacterAnimationStateMachine.h"
 #include "Runtime/Render/Core/CharacterFacialPerformance.h"
+#include "Runtime/Render/Core/CharacterMotionMatching.h"
+#include "Runtime/Render/Core/CharacterMotionSynthesis.h"
 #include "Runtime/Render/Core/CharacterOzzRuntime.h"
 #include "Runtime/Render/Core/CharacterRigLogicEvaluator.h"
 #include "Runtime/Render/Core/CharacterSkinningParameters.h"
@@ -87,6 +89,52 @@ enum class CharacterHandheldPropPreset : uint8_t {
     CeremonialStaffRight = 3,   // Carved ebony/gold staff in Right Hand (single-hand stride carry)
     CeremonialStaffTwoHand = 4, // Staff in Right Hand + Left Arm secondary-grip ozz::IKTwoBoneJob
 };
+
+// M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State Machine
+enum class CharacterPropInteractMode : uint8_t {
+    Off = 0,             // Classic M5.4C direct attach / detach
+    DeliverAtoB = 1,     // Pick Lantern from Plaza Pedestal A -> Auto Hand-Transfer + Ramp Handrail -> Place on Front Deck Pedestal B
+    DeliverBtoC = 2,     // Pick Lantern from Front Deck B -> Descend Ramp + Climb 5-Step Stairs -> Place on Rear Deck Pedestal C
+    RoundTripPatrol = 3, // Continuous autonomous patrol A -> B -> C -> A across ramp & stairs
+    PickupAndCarry = 4,  // Approach source pedestal, pick up lantern, and hold/carry interactively
+    TransferDemo = 5,    // Smooth two-hand chest-level Right <-> Left prop transfer loop
+};
+
+enum class CharacterPropInteractPhase : uint8_t {
+    Idle = 0,
+    ApproachSource = 1,
+    AlignToSource = 2,
+    ReachToSource = 3,
+    GraspClose = 4,
+    LiftFromSource = 5,
+    CarryTransport = 6,
+    HandTransfer = 7,
+    ApproachDest = 8,
+    AlignToDest = 9,
+    ReachToDest = 10,
+    ReleaseAtDest = 11,
+    RetractComplete = 12,
+};
+
+inline const char* characterPropInteractPhaseLabel(CharacterPropInteractPhase phase)
+{
+    switch (phase) {
+    case CharacterPropInteractPhase::Idle:            return "Idle (Prop On Pedestal)";
+    case CharacterPropInteractPhase::ApproachSource:  return "Approach Source Pedestal";
+    case CharacterPropInteractPhase::AlignToSource:   return "Align To Source";
+    case CharacterPropInteractPhase::ReachToSource:   return "Reach & Lean To Bail";
+    case CharacterPropInteractPhase::GraspClose:      return "15-Bone Grasp Close";
+    case CharacterPropInteractPhase::LiftFromSource:  return "Zero-Snap Lift";
+    case CharacterPropInteractPhase::CarryTransport:  return "Carry Across Stage";
+    case CharacterPropInteractPhase::HandTransfer:    return "Hand-to-Hand Transfer";
+    case CharacterPropInteractPhase::ApproachDest:    return "Approach Dest Pedestal";
+    case CharacterPropInteractPhase::AlignToDest:     return "Align To Destination";
+    case CharacterPropInteractPhase::ReachToDest:     return "Lower & Damp Pendulum";
+    case CharacterPropInteractPhase::ReleaseAtDest:   return "Zero-Snap Release";
+    case CharacterPropInteractPhase::RetractComplete: return "Retract & Settle";
+    }
+    return "Idle";
+}
 
 struct CharacterMorphSliderDesc {
     uint32_t index = 0;
@@ -254,6 +302,66 @@ struct CharacterRigStatus {
     bool hasStaffProp = false;
     float propPendulumSwingDeg = 0.0f;
     float propSecondaryGripErrMm = 0.0f;
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place Telemetry
+    bool inertialPostureActive = false;
+    float inertialLeanPitchDeg = 0.0f;       // Live spine forward (+)/backward (-) pitch lean (deg)
+    float inertialBankRollDeg = 0.0f;        // Live centripetal / counter-load roll bank (deg; - = lean left, + = lean right)
+    float inertialAccelFwdMps2 = 0.0f;       // Filtered longitudinal acceleration (m/s^2)
+    float inertialCentripetalLatMps2 = 0.0f; // Filtered lateral centripetal acceleration v*omega (m/s^2)
+    float inertialSlopePitchDeg = 0.0f;      // Sampled terrain uphill (+)/downhill (-) slope angle (deg)
+    float inertialComShiftMm = 0.0f;         // Live horizontal COM shift magnitude (mm)
+    bool strideWarpingActive = false;
+    float strideWarpEffectiveScale = 1.0f;   // Active swing-foot stride length multiplier [0.45..1.55]
+    bool orientationWarpingActive = false;
+    float orientationWarpYawDeg = 0.0f;      // Active upper-torso turn-lead / orientation warp yaw (deg)
+    bool turnInPlaceActive = false;
+    float turnInPlaceYawErrDeg = 0.0f;       // Camera vs character heading yaw delta (deg)
+    uint32_t turnInPlaceTriggerCount = 0u;   // Cumulative auto Turn-in-Place pivot step count
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer Telemetry
+    bool propInteractActive = false;
+    CharacterPropInteractMode propInteractMode = CharacterPropInteractMode::Off;
+    CharacterPropInteractPhase propInteractPhase = CharacterPropInteractPhase::Idle;
+    std::string propInteractPhaseLabel;
+    bool propPedestalsDetected = false;
+    int32_t propRestingPedestal = 0;         // 0=A(Plaza), 1=B(FrontDeck), 2=C(RearDeck), -1=InHand
+    int32_t propSourcePedestal = 0;
+    int32_t propDestPedestal = 1;
+    int32_t propCarryHandSide = -1;          // -1=none, 0=Left, 1=Right
+    float3 propLiveWorldPos{0.0f, 0.0f, 0.0f};
+    float propLastHandoffJumpMm = 0.0f;      // Peak world-space position jump at exact World<->Hand / Hand<->Hand frame
+    float propLastPlaceErrorMm = 0.0f;       // Resting base-to-pedestal seating error (mm)
+    uint32_t propInteractDeliveryCount = 0u;
+    uint32_t propInteractTransferCount = 0u;
+    // M6.1 Implementation-Agnostic Motion Synthesis, SoA Dead Blending & Spring Simulation Bone Telemetry
+    bool deadBlendingActive = false;
+    float deadBlendMaxResidualDeg = 0.0f;
+    uint32_t deadBlendCutCount = 0u;
+    float deadBlendEvalUs = 0.0f;
+    bool motionControlActive = false;
+    CharacterMotionControlMode motionControlMode = CharacterMotionControlMode::Off;
+    CharacterMotionGait motionControlGait = CharacterMotionGait::Idle;
+    CharacterMotionBackendKind motionBackendKind = CharacterMotionBackendKind::StateMachineAdapter;
+    std::string motionSynthesisBackendName;
+    float3 simBoneWorldPos{0.0f, 0.0f, 0.0f};
+    float3 simBoneWorldVel{0.0f, 0.0f, 0.0f};
+    float simBoneHeadingYawDeg = 0.0f;
+    float simToRootLagMm = 0.0f;
+    std::array<float3, kMotionTrajectoryHorizonCount> predictedTrajectoryWorldPos{};
+    std::array<float, kMotionTrajectoryHorizonCount> predictedTrajectoryYawDeg{};
+    float motionSynthesisCost = 0.0f;
+    float motionSynthesisEvalUs = 0.0f;
+    bool motionControlGamepadConnected = false;
+    // M6.2 Classic Motion Matching Database & SIMD AABB Telemetry
+    bool motionDbLoaded = false;
+    uint32_t motionDbClipCount = 0u;
+    uint32_t motionDbFrameCount = 0u;
+    uint32_t motionDbSearchableFrames = 0u;
+    std::string motionMatchedClipName;
+    float motionMatchedClipTimeSec = 0.0f;
+    float motionLastSearchUs = 0.0f;
+    float motionLastPrunedPct = 0.0f;
+    uint32_t motionClipSwitchCount = 0u;
+    uint32_t motionSearchCount = 0u;
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -386,6 +494,50 @@ struct CharacterRigRuntimeControls {
     bool propPendulumEnabled = true;         // 2-DOF damped gravity pendulum for hanging brass lantern
     float propPendulumAmplitude = 1.0f;      // Pendulum inertial swing sensitivity [0..2.0]
     bool propTwoHandedIkEnabled = true;      // Enable secondary arm ozz::IKTwoBoneJob on two-handed staff
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place
+    bool inertialPostureEnabled = true;      // Master enable for inertial accel/banking/slope/prop spine & COM feedback
+    float inertialPostureStrength = 1.0f;    // Global inertial lean & COM response gain [0..2.0]
+    float inertialMaxPitchDeg = 16.0f;       // Max anatomical forward/backward spine pitch lean [4..24 deg]
+    float inertialMaxBankDeg = 18.0f;        // Max anatomical centripetal curve bank angle [4..28 deg]
+    float inertialSlopeLeanGain = 0.52f;     // Uphill forward / downhill backward torso slope lean ratio [0..1.0]
+    float inertialPropCounterGain = 1.0f;    // Weighted spine counter-balance when carrying lantern or staff [0..2.0]
+    bool strideWarpingEnabled = true;        // Dynamic swing-foot stride length warping matched to speedScale
+    float strideWarpStrength = 1.0f;         // Stride warping authority [0..1.0]
+    bool orientationWarpingEnabled = true;   // Pelvis/Spine curved-path orientation warping & turn-lead S-twist
+    float orientationWarpMaxDeg = 22.0f;     // Max orientation warp lead yaw angle [0..35 deg]
+    bool turnInPlaceEnabled = true;          // Auto Turn-in-Place locked-foot pivot when camera orbits behind Idle
+    float turnInPlaceTriggerDeg = 62.0f;     // Horizontal camera yaw threshold to trigger pivot step [35..110 deg]
+    float turnInPlaceDwellSec = 0.28f;       // Dwell hold before stepping so fleeting camera swings stay calm [0.05..1.5 s]
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State Machine
+    CharacterPropInteractMode propInteractMode = CharacterPropInteractMode::Off;
+    uint8_t propInteractSourcePedestal = 0u; // 0=Pedestal A (Plaza), 1=Pedestal B (Front Deck), 2=Pedestal C (Rear Deck)
+    uint8_t propInteractDestPedestal = 1u;
+    bool propInteractAutoHandTransfer = true; // Auto-transfer lantern away from handrail-facing side so free hand glides on rail
+    bool propInteractPreferredHandRight = true; // Preferred pickup hand (true=Right, false=Left)
+    float propInteractSpeedScale = 1.0f;     // Reach / Grasp / Transfer / Place choreography tempo [0.5..2.0]
+    float propInteractSpineBendDeg = 11.0f;  // Natural spine forward reach lean over pedestal [0..20 deg]
+    bool propInteractGazeLock = true;        // Glance eyes & head naturally toward lantern/pedestal during reach, transfer & place
+    // M6.1 Implementation-Agnostic Motion Synthesis, SoA Dead Blending & Interactive Third-Person Controller
+    bool deadBlendingEnabled = true;         // Per-joint Orangeduck exponential velocity-extrapolation Dead Blending on cuts
+    float deadBlendHalflifeSec = 0.11f;      // Velocity decay half-life [0.03..0.30 s]
+    float deadBlendDurationSec = 0.26f;      // Smooth C2 blend window on pose cuts [0.08..0.55 s]
+    CharacterMotionControlMode motionControlMode = CharacterMotionControlMode::Off;
+    CharacterMotionBackendKind motionBackendKind = CharacterMotionBackendKind::StateMachineAdapter;
+    float motionControlWalkSpeedMps = 1.15f;   // Target walk speed [0.5..2.0 m/s]
+    float motionControlRunSpeedMps = 2.65f;    // Target run speed [1.5..3.8 m/s]
+    float motionControlSprintSpeedMps = 3.85f; // Target sprint speed [2.5..5.2 m/s]
+    float motionControlPosHalflifeSec = 0.22f; // Critically-damped spring velocity response halflife [0.06..0.55 s]
+    float motionControlRotHalflifeSec = 0.16f; // Critically-damped spring facing response halflife [0.05..0.45 s]
+    float motionControlRootClampM = 0.14f;     // Soft radial clamp between character root and simulation bone [0.04..0.35 m]
+    bool motionControlStageBoundsClamp = true; // Keep interactive character inside stage bounds & clear of pedestals
+    bool motionControlDebugTrajectory = true;  // Draw 3D Simulation Bone & +0.2/0.4/0.6s predicted trajectory in Viewport
+    // M6.2 Classic Motion Matching (SIMD 2-Level AABB Search & Multi-Style Preference)
+    CharacterMotionStyle motionMatchingStyle = CharacterMotionStyle::Runway;
+    float motionMatchingTrajectoryWeight = 1.35f;   // Weight on +0.2/0.4/0.6s future trajectory pos & facing [0.2..3.5]
+    float motionMatchingPoseWeight = 1.00f;         // Weight on feet pos/vel & hip velocity [0.2..3.5]
+    float motionMatchingContinuationBias = 0.32f;   // Proportional + additive hysteresis favoring current clip [0..0.85]
+    float motionMatchingSearchIntervalSec = 0.10f;  // Periodic search cadence in seconds [0.016..0.25]
+    bool motionMatchingAllowDodge = false;          // Allow agile 8-way step dodges on extreme bursts
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -447,6 +599,14 @@ public:
         footLockResetPending_ = true;
         rootMotionResetPending_ = true;
         propPendulumInitialized_ = false;
+        inertialInitialized_ = false;
+        turnInPlaceDwellSec_ = 0.0f;
+        turnInPlaceCooldownSec_ = 0.0f;
+        turnInPlaceActive_ = false;
+        ozzRuntime_.resetDeadBlend();
+        simBone_.initialized = false;
+        motionControlResetPending_ = true;
+        motionPrevPoseFeaturesValid_ = false;
     }
     // M5.4A World Root Motion & Path Choreography API
     void setRootMotionMode(CharacterRootMotionMode mode, bool resetOrigin = false);
@@ -699,6 +859,200 @@ public:
         std::vector<HandInteractionFrameSample> frames;
     };
     std::vector<HandInteractionAuditCaseMetrics> runM54CHandInteractionAudit();
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place 60Hz Audit
+    struct InertialWarpingFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float rootYawDeg = 0.0f;
+        float speedMps = 0.0f;
+        float accelFwdMps2 = 0.0f;
+        float centripetalLatMps2 = 0.0f;
+        float leanPitchDeg = 0.0f;
+        float bankRollDeg = 0.0f;
+        float expectedBankDeg = 0.0f;
+        float slopePitchDeg = 0.0f;
+        float strideScale = 1.0f;
+        float orientWarpYawDeg = 0.0f;
+        float footSlideMm = 0.0f;
+        float footErrMm = 0.0f;
+        float camYawErrDeg = 0.0f;
+        bool turnInPlaceActive = false;
+    };
+    struct InertialWarpingAuditCaseMetrics {
+        std::string label;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        float minLeanPitchDeg = 0.0f;
+        float maxLeanPitchDeg = 0.0f;
+        float maxAbsBankRollDeg = 0.0f;
+        float meanBankPhysicsErrDeg = 0.0f; // Mean |actualBank - expectedCentripetalBank| during steady turn
+        float maxOrientWarpYawDeg = 0.0f;
+        float minStrideScale = 1.0f;
+        float maxStrideScale = 1.0f;
+        float measuredStrideRatio = 1.0f;   // Actual foot stride span ratio vs 1.0x baseline
+        float totalStanceSlideMm = 0.0f;
+        float maxFootErrMm = 0.0f;
+        uint32_t turnInPlaceTriggers = 0u;
+        float finalCamYawErrDeg = 0.0f;
+        float meanEvalUs = 0.0f;
+        std::vector<InertialWarpingFrameSample> frames;
+    };
+    std::vector<InertialWarpingAuditCaseMetrics> runM55AInertialAndWarpingAudit();
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer API
+    void setPropInteractMode(CharacterPropInteractMode mode, bool restart = true);
+    void startPropDeliveryTask(uint8_t sourcePedestal, uint8_t destPedestal, bool autoTransfer = true);
+    void triggerPropHandTransfer();
+    void resetPropInteractionState(uint8_t restingPedestal = 0u);
+    bool hasDetectedPedestals() const { return hasScenePedestals_; }
+
+    struct PropInteractFrameSample {
+        float timeSec = 0.0f;
+        uint8_t phase = 0u;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float propX = 0.0f;
+        float propY = 0.0f;
+        float propZ = 0.0f;
+        float leftArmW = 0.0f;
+        float rightArmW = 0.0f;
+        float handErrMm = 0.0f;
+        float handoffJumpMm = 0.0f;
+        float pendulumDeg = 0.0f;
+        float spineLeanDeg = 0.0f;
+        int32_t carrySide = -1;
+        int32_t handrailSide = -1;
+    };
+    struct PropInteractAuditCaseMetrics {
+        std::string label;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        bool reachedPickup = false;
+        bool reachedTransfer = false;
+        bool reachedPlacement = false;
+        uint32_t deliveriesCompleted = 0u;
+        uint32_t transfersCompleted = 0u;
+        float maxHandoffJumpMm = 0.0f;   // Peak world jump across Pickup / Transfer / Place handoff frames
+        float maxGraspReachErrMm = 0.0f; // Peak hand-to-bail error during locked Grasp / Transfer
+        float finalPlaceErrMm = 0.0f;    // Resting base-to-pedestal seating error (mm)
+        float maxPendulumDeg = 0.0f;
+        float handrailCarryDutyPct = 0.0f;
+        float meanEvalUs = 0.0f;
+        std::vector<PropInteractFrameSample> frames;
+    };
+    std::vector<PropInteractAuditCaseMetrics> runM55BPropInteractionAudit();
+    // M6.1 Implementation-Agnostic Motion Synthesis Backend, SoA Dead Blending & Real-Time Controller API
+    void setMotionSynthesisBackend(std::unique_ptr<IMotionSynthesisBackend> backend);
+    const char* motionSynthesisBackendName() const;
+    void setMotionControlMode(CharacterMotionControlMode mode, bool resetPose = false);
+    void setMotionControlLiveInput(
+        float2 desiredMoveWorldXZ,
+        float desiredFacingYawDeg,
+        bool hasExplicitFacing,
+        CharacterMotionGait requestedGait,
+        bool gamepadConnected = false);
+    void clearMotionControlLiveInput();
+    void triggerDeadBlendNow(float halflifeSec = -1.0f, float durationSec = -1.0f);
+    const CharacterSimulationBone& liveSimulationBone() const { return simBone_; }
+
+    struct MotionControlFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float simX = 0.0f;
+        float simZ = 0.0f;
+        float rootYawDeg = 0.0f;
+        float simSpeedMps = 0.0f;
+        float simToRootLagMm = 0.0f;
+        float maxBoneStepDeg = 0.0f;
+        float boneAccelSpikeDeg = 0.0f;
+        float deadBlendResidualDeg = 0.0f;
+        float footSlideMm = 0.0f;
+        float leanPitchDeg = 0.0f;
+        float bankRollDeg = 0.0f;
+        int32_t handrailSide = -1;
+        uint8_t gait = 0u;
+    };
+    struct MotionControlAuditCaseMetrics {
+        std::string label;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        float deadBlendMaxBoneStepDeg = 0.0f;
+        float crossFadeMaxBoneStepDeg = 0.0f;
+        float deadBlendPeakAccelDeg = 0.0f;
+        float crossFadePeakAccelDeg = 0.0f;
+        float deadBlendEvalUs = 0.0f;
+        uint32_t deadBlendCuts = 0u;
+        float maxSimToRootLagMm = 0.0f;
+        float maxSpeedMps = 0.0f;
+        float totalDistanceM = 0.0f;
+        float totalFootSlideMm = 0.0f;
+        float maxFootErrMm = 0.0f;
+        float handrailActiveDutyPct = 0.0f;
+        float meanBackendUs = 0.0f;
+        float meanEvalUs = 0.0f;
+        std::vector<MotionControlFrameSample> frames;
+    };
+    std::vector<MotionControlAuditCaseMetrics> runM61ControlAndDeadBlendAudit();
+    // M6.2 Classic Motion Matching Database, Backend Selection & 60 Hz Audit API
+    bool loadMotionMatchingDatabase(const std::filesystem::path& dbPath, std::string* outError = nullptr);
+    bool hasMotionMatchingDatabase() const { return motionDb_ != nullptr && motionDb_->isLoaded(); }
+    bool selectMotionSynthesisBackendKind(CharacterMotionBackendKind kind, bool resetPose = false);
+    MotionMatchingTelemetry liveMotionMatchingTelemetry() const;
+    struct MotionMatchingAuditFrameSample {
+        float timeSec = 0.0f;
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        float rootYawDeg = 0.0f;
+        float simSpeedMps = 0.0f;
+        float simToRootLagMm = 0.0f;
+        float matchCost = 0.0f;
+        float searchUs = 0.0f;
+        float prunedPct = 0.0f;
+        float maxBoneStepDeg = 0.0f;
+        float footSlideMm = 0.0f;
+        float leanPitchDeg = 0.0f;
+        float bankRollDeg = 0.0f;
+        uint32_t activeClipId = 0u;
+        int32_t handrailSide = -1;
+        uint8_t styleId = 0u;
+        uint8_t gait = 0u;
+    };
+    struct MotionMatchingAuditCaseMetrics {
+        std::string label;
+        std::string backendName;
+        uint32_t frameCount = 0u;
+        float durationSec = 0.0f;
+        uint32_t uniqueClipsMatched = 0u;
+        uint32_t uniqueDirectionsMatched = 0u;
+        uint32_t uniqueStylesMatched = 0u;
+        uint32_t clipSwitches = 0u;
+        uint32_t deadBlendCuts = 0u;
+        float meanMatchCost = 0.0f;
+        float meanSearchUs = 0.0f;
+        float meanPrunedPct = 0.0f;
+        float maxBoneStepDeg = 0.0f;
+        float peakAccelDeg = 0.0f;
+        float maxSimToRootLagMm = 0.0f;
+        float maxSpeedMps = 0.0f;
+        float totalDistanceM = 0.0f;
+        float totalFootSlideMm = 0.0f;
+        float maxFootErrMm = 0.0f;
+        float handrailActiveDutyPct = 0.0f;
+        float meanEvalUs = 0.0f;
+        uint32_t turnInPlaceTriggers = 0u;
+        // Optional M6.1 State-Machine Adapter baseline comparison (populated on Case 1)
+        float smBaselineMaxBoneStepDeg = 0.0f;
+        float smBaselineTotalFootSlideMm = 0.0f;
+        uint32_t smBaselineUniqueClips = 0u;
+        std::vector<std::string> matchedClipNames;
+        std::vector<MotionMatchingAuditFrameSample> frames;
+    };
+    std::vector<MotionMatchingAuditCaseMetrics> runM62MotionMatchingAudit();
     bool hasDetectedHandrail() const { return hasSceneHandrail_; }
     bool hasDetectedLanternProp() const { return !propLanternNodes_.empty(); }
     bool hasDetectedStaffProp() const { return !propStaffNodes_.empty(); }
@@ -1247,6 +1601,70 @@ private:
     float propLastPendulumSwingDeg_ = 0.0f;
     float propLastSecondaryErrMm_ = 0.0f;
 
+    // M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place State
+    bool inertialInitialized_ = false;
+    float3 inertialMacroVel_{0.0f, 0.0f, 0.0f};
+    float3 inertialPrevVel_{0.0f, 0.0f, 0.0f};
+    float inertialPrevYawDeg_ = 0.0f;
+    float3 inertialSmoothedAccelW_{0.0f, 0.0f, 0.0f};
+    float inertialSmoothedYawRateRad_ = 0.0f;
+    float inertialPitchRad_ = 0.0f;
+    float inertialPitchVelRad_ = 0.0f;
+    float inertialBankRad_ = 0.0f;
+    float inertialBankVelRad_ = 0.0f;
+    float inertialOrientYawRad_ = 0.0f;
+    float inertialLastAccelFwdMps2_ = 0.0f;
+    float inertialLastCentripetalLatMps2_ = 0.0f;
+    float inertialLastSlopePitchDeg_ = 0.0f;
+    float inertialLastComShiftMm_ = 0.0f;
+    bool inertialLastActive_ = false;
+    bool strideWarpLastActive_ = false;
+    float strideWarpLastScale_ = 1.0f;
+    bool orientWarpLastActive_ = false;
+    float orientWarpLastYawDeg_ = 0.0f;
+    bool turnInPlaceActive_ = false;
+    float turnInPlaceDwellSec_ = 0.0f;
+    float turnInPlaceCooldownSec_ = 0.0f;
+    float turnInPlaceLastYawErrDeg_ = 0.0f;
+    uint32_t turnInPlaceTriggerCount_ = 0u;
+
+    // M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State
+    struct InteractivePedestalAnchor {
+        std::string name;
+        float3 basePos{0.0f, 0.0f, 0.0f};      // Supporting floor center (X, groundY, Z)
+        float topSurfaceY = 0.72f;             // Flat marble seating surface height
+        float3 standPos{0.0f, 0.0f, 0.0f};     // Ergonomic character stand mark (X, groundY, Z)
+        float standYawDeg = 90.0f;             // Facing yaw toward pedestal center
+    };
+    std::vector<InteractivePedestalAnchor> propPedestals_;
+    std::vector<uint32_t> pedestalRenderNodes_;
+    bool hasScenePedestals_ = false;
+    CharacterPropInteractMode propInteractLastMode_ = CharacterPropInteractMode::Off;
+    CharacterPropInteractPhase propInteractPhase_ = CharacterPropInteractPhase::Idle;
+    float propInteractPhaseTimeSec_ = 0.0f;
+    int32_t propRestingPedestal_ = 0;          // 0=A, 1=B, 2=C, -1=held in hand
+    int32_t propSourcePedestal_ = 0;
+    int32_t propDestPedestal_ = 1;
+    int32_t propCarrySide_ = -1;               // -1=none, 0=Left, 1=Right
+    int32_t propTransferFromSide_ = -1;
+    int32_t propTransferToSide_ = -1;
+    bool propTransferPending_ = false;
+    bool propTransferSwitched_ = false;
+    float propInteractGripCurl_ = 0.0f;        // Smooth [0..1] finger curl progression during Grasp/Release/Transfer
+    float propInteractSpineBendRad_ = 0.0f;    // Smoothed reach spine pitch toward pedestal
+    float propInteractSpineYawRad_ = 0.0f;     // Smoothed reach torso yaw toward pedestal
+    bool propInteractGazeActive_ = false;
+    float3 propInteractGazeTargetW_{0.0f, 1.0f, 0.0f};
+    float3 propLastWorldPos_{0.58f, 1.008f, 0.02f};
+    bool propLastWorldPosValid_ = false;
+    float3 propHandoffRefPos_{0.0f, 0.0f, 0.0f};
+    bool propHandoffCheckPending_ = false;
+    float propLastHandoffJumpMm_ = 0.0f;
+    float propLastPlaceErrMm_ = 0.0f;
+    uint32_t propInteractDeliveryCount_ = 0u;
+    uint32_t propInteractTransferCount_ = 0u;
+    bool propInteractLastActive_ = false;
+
     // M4.5B Multi-HKX Skeletal Animation State Machine & Timeline Choreography
     std::unordered_map<std::string, std::unique_ptr<BoundAnimClip>> clipBank_;
     std::array<std::string, kCharacterAnimStateCount> smStateClipNames_{};
@@ -1398,6 +1816,49 @@ private:
     bool scalpPublishedOnce_ = false;
 
     std::string lastLog_;
+
+    // M6.1 Implementation-Agnostic Motion Synthesis Backend, Spring Simulation Bone & Live Input State
+    std::unique_ptr<IMotionSynthesisBackend> motionSynthesisBackend_;
+    CharacterSimulationBone simBone_{};
+    CharacterMotionControlMode motionControlLastMode_ = CharacterMotionControlMode::Off;
+    float motionControlDemoTimeSec_ = 0.0f;
+    float2 motionLiveInputMoveXZ_{0.0f, 0.0f};
+    float motionLiveInputFacingYawDeg_ = 0.0f;
+    bool motionLiveInputHasExplicitFacing_ = false;
+    CharacterMotionGait motionLiveInputGait_ = CharacterMotionGait::Idle;
+    bool motionLiveInputActive_ = false;
+    bool motionLiveGamepadConnected_ = false;
+    bool motionControlLastActive_ = false;
+    bool motionControlResetPending_ = false;
+    float motionRootMoveAuth_ = 0.0f;
+    float motionLastSimRootLagMm_ = 0.0f;
+    float motionLastBackendCost_ = 0.0f;
+    float motionLastBackendEvalUs_ = 0.0f;
+    std::string motionLastBackendName_ = "M6.1 State-Machine Adapter (ozz + Dead Blend)";
+    std::array<uint16_t, kMotionCoreBoneCount> motionCoreBoneIndices_{};
+    bool motionCoreBonesResolved_ = false;
+    // Cached previous-frame root-local foot & hip positions + filtered velocities for 15-D pose feedback
+    float3 motionPrevFootLocalL_{0.0f, 0.0f, 0.0f};
+    float3 motionPrevFootLocalR_{0.0f, 0.0f, 0.0f};
+    float3 motionPrevHipLocal_{0.0f, 0.0f, 0.0f};
+    float3 motionFilteredFootVelL_{0.0f, 0.0f, 0.0f};
+    float3 motionFilteredFootVelR_{0.0f, 0.0f, 0.0f};
+    float3 motionFilteredHipVel_{0.0f, 0.0f, 0.0f};
+    bool motionPrevPoseFeaturesValid_ = false;
+    float lastBoneStepPrevDeg_ = 0.0f;
+    // M6.2 Classic Motion Matching Database & Bound DB Clip Table
+    const BoundAnimClip* resolveMotionDbClip(uint32_t dbClipIndex);
+    void syncMotionSynthesisBackendFromControls();
+    std::shared_ptr<MotionMatchingDatabase> motionDb_;
+    std::vector<const BoundAnimClip*> motionDbBoundClips_;
+    CharacterMotionBackendKind activeMotionBackendKind_ = CharacterMotionBackendKind::StateMachineAdapter;
+    ClassicMotionMatchingBackend* classicMmBackendPtr_ = nullptr;
+    std::string motionLastMatchedClipName_;
+    float motionLastMatchedClipTimeSec_ = 0.0f;
+    float motionLastSearchUs_ = 0.0f;
+    float motionLastPrunedPct_ = 0.0f;
+    uint32_t motionLastClipSwitchCount_ = 0u;
+    uint32_t motionLastSearchCount_ = 0u;
 };
 
 } // namespace metallic::render

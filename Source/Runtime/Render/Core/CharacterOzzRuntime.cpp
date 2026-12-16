@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -422,6 +423,25 @@ struct CharacterOzzRuntime::Impl {
     bool hasSnapshot = false;
     bool hasPrevWorking = false;
 
+    // M6.1 Per-Joint Orangeduck Dead Blending buffers (zero-alloc after initRuntimeBuffers)
+    std::vector<float3> trackedPos;
+    std::vector<AnimQuat> trackedRot;
+    std::vector<float3> trackedVelPos;
+    std::vector<float3> trackedVelAng;
+    bool hasTrackedPose = false;
+
+    std::vector<float3> deadBlendPos;
+    std::vector<AnimQuat> deadBlendRot;
+    std::vector<float3> deadBlendVelPos;
+    std::vector<float3> deadBlendVelAng;
+    bool deadBlendActive = false;
+    float deadBlendElapsedSec = 0.0f;
+    float deadBlendDurationSec = 0.28f;
+    float deadBlendHalflifeSec = 0.12f;
+    float deadBlendMaxResidualDeg = 0.0f;
+    uint32_t deadBlendCutCount = 0u;
+    float deadBlendLastEvalUs = 0.0f;
+
     std::vector<CachedClip> clips;
     std::unordered_map<std::string, uint32_t> clipKeyToId;
 
@@ -452,6 +472,23 @@ struct CharacterOzzRuntime::Impl {
         }
         hasSnapshot = false;
         hasPrevWorking = false;
+
+        trackedPos.assign(static_cast<size_t>(numJoints), float3(0.0f, 0.0f, 0.0f));
+        trackedRot.assign(static_cast<size_t>(numJoints), animQuatIdentity());
+        trackedVelPos.assign(static_cast<size_t>(numJoints), float3(0.0f, 0.0f, 0.0f));
+        trackedVelAng.assign(static_cast<size_t>(numJoints), float3(0.0f, 0.0f, 0.0f));
+        hasTrackedPose = false;
+        deadBlendPos.assign(static_cast<size_t>(numJoints), float3(0.0f, 0.0f, 0.0f));
+        deadBlendRot.assign(static_cast<size_t>(numJoints), animQuatIdentity());
+        deadBlendVelPos.assign(static_cast<size_t>(numJoints), float3(0.0f, 0.0f, 0.0f));
+        deadBlendVelAng.assign(static_cast<size_t>(numJoints), float3(0.0f, 0.0f, 0.0f));
+        deadBlendActive = false;
+        deadBlendElapsedSec = 0.0f;
+        deadBlendDurationSec = 0.28f;
+        deadBlendHalflifeSec = 0.12f;
+        deadBlendMaxResidualDeg = 0.0f;
+        deadBlendCutCount = 0u;
+        deadBlendLastEvalUs = 0.0f;
 
         // Precompute DFS subtree end index for each joint
         ozzSubtreeEnd.resize(static_cast<size_t>(numJoints));
@@ -588,6 +625,20 @@ void CharacterOzzRuntime::clear()
     }
     impl_->hasSnapshot = false;
     impl_->hasPrevWorking = false;
+    impl_->trackedPos.clear();
+    impl_->trackedRot.clear();
+    impl_->trackedVelPos.clear();
+    impl_->trackedVelAng.clear();
+    impl_->hasTrackedPose = false;
+    impl_->deadBlendPos.clear();
+    impl_->deadBlendRot.clear();
+    impl_->deadBlendVelPos.clear();
+    impl_->deadBlendVelAng.clear();
+    impl_->deadBlendActive = false;
+    impl_->deadBlendElapsedSec = 0.0f;
+    impl_->deadBlendMaxResidualDeg = 0.0f;
+    impl_->deadBlendCutCount = 0u;
+    impl_->deadBlendLastEvalUs = 0.0f;
     impl_->clips.clear();
     impl_->clipKeyToId.clear();
 #endif
@@ -2230,6 +2281,298 @@ void CharacterOzzRuntime::exportWorkingToLocalMats(std::vector<float4x4>& outRig
     }
 #else
     (void)outRigLocalMats;
+#endif
+}
+
+void CharacterOzzRuntime::resetDeadBlend()
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!impl_) {
+        return;
+    }
+    impl_->hasTrackedPose = false;
+    impl_->deadBlendActive = false;
+    impl_->deadBlendElapsedSec = 0.0f;
+    impl_->deadBlendMaxResidualDeg = 0.0f;
+    impl_->deadBlendCutCount = 0u;
+    impl_->deadBlendLastEvalUs = 0.0f;
+    std::fill(impl_->trackedVelPos.begin(), impl_->trackedVelPos.end(), float3(0.0f, 0.0f, 0.0f));
+    std::fill(impl_->trackedVelAng.begin(), impl_->trackedVelAng.end(), float3(0.0f, 0.0f, 0.0f));
+    std::fill(impl_->deadBlendVelPos.begin(), impl_->deadBlendVelPos.end(), float3(0.0f, 0.0f, 0.0f));
+    std::fill(impl_->deadBlendVelAng.begin(), impl_->deadBlendVelAng.end(), float3(0.0f, 0.0f, 0.0f));
+#endif
+}
+
+void CharacterOzzRuntime::triggerDeadBlend(float halflifeSec, float durationSec)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady() || !impl_->hasTrackedPose) {
+        return;
+    }
+    impl_->deadBlendPos = impl_->trackedPos;
+    impl_->deadBlendRot = impl_->trackedRot;
+    // Gently damp captured extrapolation velocity (0.72x) to prevent inertial overshoot/limb whip on rapid cuts
+    impl_->deadBlendVelPos.resize(impl_->trackedVelPos.size());
+    impl_->deadBlendVelAng.resize(impl_->trackedVelAng.size());
+    for (size_t i = 0u; i < impl_->trackedVelPos.size(); ++i) {
+        impl_->deadBlendVelPos[i] = impl_->trackedVelPos[i] * 0.72f;
+        impl_->deadBlendVelAng[i] = impl_->trackedVelAng[i] * 0.72f;
+    }
+    impl_->deadBlendHalflifeSec = std::clamp(halflifeSec, 0.03f, 0.35f);
+    impl_->deadBlendDurationSec = std::clamp(durationSec, 0.08f, 0.65f);
+    impl_->deadBlendElapsedSec = 0.0f;
+    impl_->deadBlendActive = true;
+    ++impl_->deadBlendCutCount;
+#else
+    (void)halflifeSec;
+    (void)durationSec;
+#endif
+}
+
+void CharacterOzzRuntime::applyDeadBlendAndTrackVelocity(
+    float dtSeconds,
+    bool enableDeadBlend,
+    bool validVelocityHistory)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady()) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int numJoints = impl_->skeleton->num_joints();
+    const int numSoa = impl_->skeleton->num_soa_joints();
+    const float dt = (dtSeconds > 1e-5f) ? std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 15.0f) : 0.0f;
+
+    if (!validVelocityHistory) {
+        impl_->hasTrackedPose = false;
+        impl_->deadBlendActive = false;
+        impl_->deadBlendMaxResidualDeg = 0.0f;
+    }
+    if (!enableDeadBlend) {
+        impl_->deadBlendActive = false;
+        impl_->deadBlendMaxResidualDeg = 0.0f;
+    }
+
+    // Precompute Orangeduck exponential velocity-decay integration constants once per frame
+    const bool runBlend = enableDeadBlend && impl_->deadBlendActive && (dt > 1e-6f);
+    float blendAlpha = 1.0f;
+    float expDecay = 1.0f;
+    float integScale = 0.0f;
+    if (runBlend) {
+        impl_->deadBlendElapsedSec += dt;
+        const float u = std::clamp(impl_->deadBlendElapsedSec / std::max(impl_->deadBlendDurationSec, 0.02f), 0.0f, 1.0f);
+        // C2 quintic smoothstep: zero velocity/accel kinks at both ends of blend window
+        blendAlpha = u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
+        constexpr float kLn2 = 0.6931471805599453f;
+        const float y = kLn2 / std::max(impl_->deadBlendHalflifeSec, 0.02f);
+        const float yd = y * dt;
+        expDecay = 1.0f / (1.0f + yd + 0.48f * yd * yd + 0.235f * yd * yd * yd);
+        integScale = (1.0f - expDecay) / y;
+    }
+
+    auto quatFromScaledAxis = [](const float3& v) -> AnimQuat {
+        const float theta = length(v);
+        if (theta < 1e-6f) {
+            return animQuatNormalize(AnimQuat{0.5f * v.x, 0.5f * v.y, 0.5f * v.z, 1.0f});
+        }
+        const float half = 0.5f * theta;
+        const float s = std::sin(half) / theta;
+        return AnimQuat{v.x * s, v.y * s, v.z * s, std::cos(half)};
+    };
+
+    auto quatAngularVel = [](const AnimQuat& qPrev, const AnimQuat& qCurr, float invDt) -> float3 {
+        // qDelta = qCurr * conj(qPrev) in shortest hemisphere
+        AnimQuat qRel{
+            qCurr.w * (-qPrev.x) + qCurr.x * qPrev.w + qCurr.y * (-qPrev.z) - qCurr.z * (-qPrev.y),
+            qCurr.w * (-qPrev.y) - qCurr.x * (-qPrev.z) + qCurr.y * qPrev.w + qCurr.z * (-qPrev.x),
+            qCurr.w * (-qPrev.z) + qCurr.x * (-qPrev.y) - qCurr.y * (-qPrev.x) + qCurr.z * qPrev.w,
+            qCurr.w * qPrev.w - qCurr.x * (-qPrev.x) - qCurr.y * (-qPrev.y) - qCurr.z * (-qPrev.z),
+        };
+        if (qRel.w < 0.0f) {
+            qRel.x = -qRel.x; qRel.y = -qRel.y; qRel.z = -qRel.z; qRel.w = -qRel.w;
+        }
+        const float sinHalf = std::sqrt(qRel.x * qRel.x + qRel.y * qRel.y + qRel.z * qRel.z);
+        if (sinHalf < 1e-6f) {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+        const float angle = 2.0f * std::atan2(sinHalf, std::clamp(qRel.w, -1.0f, 1.0f));
+        // Biomechanical cap (~372 deg/s) prevents seek/FPS spikes from whipping limbs during extrapolation
+        const float omega = std::min(angle * invDt, 6.5f);
+        const float s = omega / sinHalf;
+        return float3(qRel.x * s, qRel.y * s, qRel.z * s);
+    };
+
+    constexpr float kRadToDeg = 57.29577951308232f;
+    const float invDt = (dt > 1e-5f) ? (1.0f / dt) : 0.0f;
+    const bool trackVel = impl_->hasTrackedPose && (invDt > 0.0f);
+    const float velSmoothAlpha = (dt > 1e-5f) ? (1.0f - std::exp(-dt / 0.030f)) : 1.0f;
+    float maxResidualDeg = 0.0f;
+
+    for (int s = 0; s < numSoa; ++s) {
+        auto& soa = impl_->workingLocal[static_cast<size_t>(s)];
+        alignas(16) float tx[4], ty[4], tz[4];
+        alignas(16) float rx[4], ry[4], rz[4], rw[4];
+        ozz::math::StorePtr(soa.translation.x, tx);
+        ozz::math::StorePtr(soa.translation.y, ty);
+        ozz::math::StorePtr(soa.translation.z, tz);
+        ozz::math::StorePtr(soa.rotation.x, rx);
+        ozz::math::StorePtr(soa.rotation.y, ry);
+        ozz::math::StorePtr(soa.rotation.z, rz);
+        ozz::math::StorePtr(soa.rotation.w, rw);
+
+        const int validLanes = std::min(4, numJoints - s * 4);
+        bool modifiedSoa = false;
+
+        for (int lane = 0; lane < validLanes; ++lane) {
+            const size_t j = static_cast<size_t>(s * 4 + lane);
+            float3 finalPos(tx[lane], ty[lane], tz[lane]);
+            AnimQuat finalRot = animQuatNormalize(AnimQuat{rx[lane], ry[lane], rz[lane], rw[lane]});
+
+            if (runBlend && blendAlpha < 0.9999f) {
+                // 1. Extrapolate outgoing joint with exponential velocity decay
+                float3& dbPos = impl_->deadBlendPos[j];
+                AnimQuat& dbRot = impl_->deadBlendRot[j];
+                float3& dbVPos = impl_->deadBlendVelPos[j];
+                float3& dbVAng = impl_->deadBlendVelAng[j];
+
+                dbPos = dbPos + dbVPos * integScale;
+                dbVPos = dbVPos * expDecay;
+
+                const AnimQuat dq = quatFromScaledAxis(dbVAng * integScale);
+                dbRot = animQuatNormalize(animQuatMul(dq, dbRot));
+                dbVAng = dbVAng * expDecay;
+
+                // Measure remaining angular error scaled by outgoing weight (1 - blendAlpha)
+                const float dAbs = std::min(1.0f, std::abs(
+                    dbRot.x * finalRot.x + dbRot.y * finalRot.y + dbRot.z * finalRot.z + dbRot.w * finalRot.w));
+                const float errDeg = 2.0f * std::acos(dAbs) * kRadToDeg * (1.0f - blendAlpha);
+                if (errDeg > maxResidualDeg) {
+                    maxResidualDeg = errDeg;
+                }
+
+                // 2. Smooth C2 blend from momentum-extrapolated outgoing pose to incoming target pose
+                finalPos = dbPos * (1.0f - blendAlpha) + finalPos * blendAlpha;
+                finalRot = animQuatSlerp(dbRot, finalRot, blendAlpha);
+
+                tx[lane] = finalPos.x; ty[lane] = finalPos.y; tz[lane] = finalPos.z;
+                rx[lane] = finalRot.x; ry[lane] = finalRot.y; rz[lane] = finalRot.z; rw[lane] = finalRot.w;
+                modifiedSoa = true;
+            }
+
+            // 3. Update live post-blend pose & temporally smoothed velocity so rapid cuts inherit calm momentum
+            if (trackVel) {
+                float3 vPos = (finalPos - impl_->trackedPos[j]) * invDt;
+                const float vLen = length(vPos);
+                if (vLen > 2.5f) {
+                    vPos = vPos * (2.5f / vLen);
+                }
+                const float3 vAng = quatAngularVel(impl_->trackedRot[j], finalRot, invDt);
+                impl_->trackedVelPos[j] = impl_->trackedVelPos[j] + (vPos - impl_->trackedVelPos[j]) * velSmoothAlpha;
+                impl_->trackedVelAng[j] = impl_->trackedVelAng[j] + (vAng - impl_->trackedVelAng[j]) * velSmoothAlpha;
+            } else {
+                impl_->trackedVelPos[j] = float3(0.0f, 0.0f, 0.0f);
+                impl_->trackedVelAng[j] = float3(0.0f, 0.0f, 0.0f);
+            }
+            impl_->trackedPos[j] = finalPos;
+            impl_->trackedRot[j] = finalRot;
+        }
+
+        if (modifiedSoa) {
+            soa.translation.x = ozz::math::simd_float4::LoadPtr(tx);
+            soa.translation.y = ozz::math::simd_float4::LoadPtr(ty);
+            soa.translation.z = ozz::math::simd_float4::LoadPtr(tz);
+            soa.rotation.x = ozz::math::simd_float4::LoadPtr(rx);
+            soa.rotation.y = ozz::math::simd_float4::LoadPtr(ry);
+            soa.rotation.z = ozz::math::simd_float4::LoadPtr(rz);
+            soa.rotation.w = ozz::math::simd_float4::LoadPtr(rw);
+        }
+    }
+
+    impl_->hasTrackedPose = true;
+    impl_->deadBlendMaxResidualDeg = maxResidualDeg;
+    if (runBlend && (blendAlpha >= 0.9999f || maxResidualDeg < 0.04f)) {
+        impl_->deadBlendActive = false;
+        impl_->deadBlendMaxResidualDeg = 0.0f;
+    }
+    impl_->deadBlendLastEvalUs = std::chrono::duration<float, std::micro>(
+        std::chrono::steady_clock::now() - t0).count();
+#else
+    (void)dtSeconds;
+    (void)enableDeadBlend;
+    (void)validVelocityHistory;
+#endif
+}
+
+CharacterOzzDeadBlendStatus CharacterOzzRuntime::deadBlendStatus() const
+{
+    CharacterOzzDeadBlendStatus st{};
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (impl_) {
+        st.active = impl_->deadBlendActive;
+        st.elapsedSec = impl_->deadBlendElapsedSec;
+        st.durationSec = impl_->deadBlendDurationSec;
+        st.halflifeSec = impl_->deadBlendHalflifeSec;
+        st.maxResidualDeg = impl_->deadBlendMaxResidualDeg;
+        st.cutCount = impl_->deadBlendCutCount;
+        st.lastEvalUs = impl_->deadBlendLastEvalUs;
+    }
+#endif
+    return st;
+}
+
+void CharacterOzzRuntime::writeCoreBoneLocalTrs(
+    std::span<const uint16_t> rigBoneIndices,
+    std::span<const AnimDecomposedTrs> coreTrs)
+{
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady()) {
+        return;
+    }
+    const size_t count = std::min(rigBoneIndices.size(), coreTrs.size());
+    for (size_t i = 0u; i < count; ++i) {
+        const uint16_t rigIdx = rigBoneIndices[i];
+        if (static_cast<size_t>(rigIdx) >= impl_->rigToOzzJoint.size()) {
+            continue;
+        }
+        const int32_t oj = impl_->rigToOzzJoint[static_cast<size_t>(rigIdx)];
+        if (oj < 0) {
+            continue;
+        }
+        writeSoaJointTrs(
+            impl_->workingLocal[static_cast<size_t>(oj / 4)],
+            oj & 3,
+            coreTrs[i].pos,
+            animQuatNormalize(coreTrs[i].rot),
+            coreTrs[i].scale);
+    }
+#else
+    (void)rigBoneIndices;
+    (void)coreTrs;
+#endif
+}
+
+void CharacterOzzRuntime::readCoreBoneLocalTrs(
+    std::span<const uint16_t> rigBoneIndices,
+    std::vector<AnimDecomposedTrs>& outCoreTrs) const
+{
+    outCoreTrs.resize(rigBoneIndices.size());
+#if defined(METALLIC_HAS_OZZ_ANIMATION) && METALLIC_HAS_OZZ_ANIMATION
+    if (!isReady()) {
+        return;
+    }
+    for (size_t i = 0u; i < rigBoneIndices.size(); ++i) {
+        const uint16_t rigIdx = rigBoneIndices[i];
+        if (static_cast<size_t>(rigIdx) >= impl_->rigToOzzJoint.size()) {
+            continue;
+        }
+        const int32_t oj = impl_->rigToOzzJoint[static_cast<size_t>(rigIdx)];
+        if (oj < 0) {
+            continue;
+        }
+        outCoreTrs[i] = readSoaJointTrs(impl_->workingLocal[static_cast<size_t>(oj / 4)], oj & 3);
+    }
+#else
+    (void)rigBoneIndices;
 #endif
 }
 

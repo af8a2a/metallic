@@ -1970,6 +1970,184 @@ void EditorApplication::drawCharacterRigPanel()
                     }
                 }
 
+                // 4.8 M5.5A Full-Body Inertial COM Posture, Stride/Orientation Warping & Auto Turn-in-Place
+                ImGui::Separator();
+                ImGui::TextDisabled("Inertial COM Posture, Warping & Turn-in-Place (M5.5A):");
+                ctrlChanged |= ImGui::Checkbox("Inertial COM & Spine Lean##OzzM55A", &ctrl.inertialPostureEnabled);
+                if (ctrl.inertialPostureEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Inertial Strength##OzzM55A", &ctrl.inertialPostureStrength, 0.0f, 2.0f, "%.2fx");
+                    ctrlChanged |= ImGui::SliderFloat("Max Pitch Lean##OzzM55A", &ctrl.inertialMaxPitchDeg, 4.0f, 24.0f, "%.1f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Max Curve Bank##OzzM55A", &ctrl.inertialMaxBankDeg, 4.0f, 28.0f, "%.1f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Slope Lean Gain##OzzM55A", &ctrl.inertialSlopeLeanGain, 0.0f, 1.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Prop Counter-Balance##OzzM55A", &ctrl.inertialPropCounterGain, 0.0f, 2.0f, "%.2fx");
+                }
+                ctrlChanged |= ImGui::Checkbox("Stride Warping (Speed-Matched)##OzzM55A", &ctrl.strideWarpingEnabled);
+                if (ctrl.strideWarpingEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Stride Warp Strength##OzzM55A", &ctrl.strideWarpStrength, 0.0f, 1.0f, "%.2f");
+                }
+                ctrlChanged |= ImGui::Checkbox("Orientation Warping (Curve S-Twist)##OzzM55A", &ctrl.orientationWarpingEnabled);
+                if (ctrl.orientationWarpingEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Max Orient Lead Yaw##OzzM55A", &ctrl.orientationWarpMaxDeg, 0.0f, 35.0f, "%.1f deg");
+                }
+                ctrlChanged |= ImGui::Checkbox("Auto Turn-in-Place (Idle Camera Orbit)##OzzM55A", &ctrl.turnInPlaceEnabled);
+                if (ctrl.turnInPlaceEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Turn Trigger Yaw##OzzM55A", &ctrl.turnInPlaceTriggerDeg, 35.0f, 110.0f, "%.0f deg");
+                    ctrlChanged |= ImGui::SliderFloat("Turn Dwell Hold##OzzM55A", &ctrl.turnInPlaceDwellSec, 0.05f, 1.50f, "%.2f s");
+                }
+                ImGui::TextDisabled("Lean Pitch: %+.1fd | Bank: %+.1fd | Slope: %+.1fd | COM: %.1fmm",
+                    st.inertialLeanPitchDeg, st.inertialBankRollDeg,
+                    st.inertialSlopePitchDeg, st.inertialComShiftMm);
+                ImGui::TextDisabled("Accel: %+.2f | Lat: %+.2f m/s2 | Stride: %.2fx | Orient: %+.1fd",
+                    st.inertialAccelFwdMps2, st.inertialCentripetalLatMps2,
+                    st.strideWarpEffectiveScale, st.orientationWarpYawDeg);
+                ImGui::TextDisabled("Turn-in-Place: %s | CamErr: %+.1fd | Pivots: %u",
+                    st.turnInPlaceActive ? "PIVOTING" : (ctrl.turnInPlaceEnabled ? "Armed" : "Off"),
+                    st.turnInPlaceYawErrDeg, st.turnInPlaceTriggerCount);
+
+                // 4.9 M5.5B World Prop Pickup / Carry / Place & Hand-to-Hand Transfer State Machine
+                ImGui::Separator();
+                ImGui::TextDisabled("World Prop Pickup, Transfer & Placement (M5.5B):");
+                static constexpr const char* kPropInteractLabels[] = {
+                    "Off (Manual M5.4C Prop)",
+                    "Deliver A -> B (Ramp + Auto Transfer + Rail)",
+                    "Deliver B -> C (Ramp Down + 5-Step Stairs)",
+                    "Round-Trip Autonomous Patrol (A -> B -> C -> A)",
+                    "Pickup & Carry (From Source Pedestal)",
+                    "Two-Hand Transfer Loop (Right <-> Left)",
+                };
+                int piIdx = static_cast<int>(ctrl.propInteractMode);
+                if (ImGui::Combo("Prop Interaction##OzzM55B", &piIdx, kPropInteractLabels, static_cast<int>(std::size(kPropInteractLabels)))) {
+                    rig->setPropInteractMode(static_cast<render::CharacterPropInteractMode>(piIdx), /*restart=*/true);
+                    ctrl = rig->controls();
+                    ctrlChanged = true;
+                }
+                if (ctrl.propInteractMode != render::CharacterPropInteractMode::Off) {
+                    ctrlChanged |= ImGui::Checkbox("Auto Hand-to-Hand Rail Transfer##OzzM55B", &ctrl.propInteractAutoHandTransfer);
+                    ctrlChanged |= ImGui::Checkbox("Prefer Right Hand Pickup##OzzM55B", &ctrl.propInteractPreferredHandRight);
+                    ctrlChanged |= ImGui::Checkbox("Gaze Focus On Pedestal/Lantern##OzzM55B", &ctrl.propInteractGazeLock);
+                    ctrlChanged |= ImGui::SliderFloat("Interaction Tempo##OzzM55B", &ctrl.propInteractSpeedScale, 0.5f, 2.0f, "%.2fx");
+                    ctrlChanged |= ImGui::SliderFloat("Reach Spine Bend##OzzM55B", &ctrl.propInteractSpineBendDeg, 0.0f, 20.0f, "%.1f deg");
+                    if (ImGui::Button("Swap Prop Hand Now##OzzM55B")) {
+                        rig->triggerPropHandTransfer();
+                        viewportPreviewNeedsRender_ = true;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Restart Task##OzzM55B")) {
+                        rig->setPropInteractMode(ctrl.propInteractMode, /*restart=*/true);
+                        viewportPreviewNeedsRender_ = true;
+                    }
+                    const char* handStr = (st.propCarryHandSide == 0) ? "LEFT" : (st.propCarryHandSide == 1 ? "RIGHT" : "On Pedestal");
+                    ImGui::TextDisabled("Phase: %s | Hand: %s | Pedestals: %s",
+                        st.propInteractPhaseLabel.c_str(), handStr, st.propPedestalsDetected ? "3 Ready" : "Analytical");
+                    ImGui::TextDisabled("Handoff Jump: %.2f mm | Place Err: %.2f mm | Done: %u | Swaps: %u",
+                        st.propLastHandoffJumpMm, st.propLastPlaceErrorMm,
+                        st.propInteractDeliveryCount, st.propInteractTransferCount);
+                }
+
+                // 4.10 M6.1 / M6.2 Implementation-Agnostic Motion Synthesis, Classic Motion Matching & Play Control
+                ImGui::Separator();
+                ImGui::TextDisabled("Motion Synthesis, Motion Matching & Play Control (M6.1 / M6.2):");
+                {
+                    static constexpr const char* kBackendLabels[] = {
+                        "M6.1 State-Machine Adapter (ozz + Dead Blend)",
+                        "M6.2 Classic Motion Matching (SIMD AABB + 8-Way DB)",
+                    };
+                    int bkIdx = (ctrl.motionBackendKind == render::CharacterMotionBackendKind::ClassicMotionMatching) ? 1 : 0;
+                    if (!st.motionDbLoaded) {
+                        ImGui::BeginDisabled();
+                    }
+                    if (ImGui::Combo("Synthesis Backend##OzzM62", &bkIdx, kBackendLabels, static_cast<int>(std::size(kBackendLabels)))) {
+                        const auto nextBk = (bkIdx == 1)
+                            ? render::CharacterMotionBackendKind::ClassicMotionMatching
+                            : render::CharacterMotionBackendKind::StateMachineAdapter;
+                        (void)rig->selectMotionSynthesisBackendKind(nextBk, /*resetPose=*/false);
+                        ctrl = rig->controls();
+                        ctrlChanged = true;
+                    }
+                    if (!st.motionDbLoaded) {
+                        ImGui::EndDisabled();
+                        ImGui::TextDisabled("MotionDB (.mcmdb.bin): Not Found (using M6.1 Adapter)");
+                    } else {
+                        ImGui::TextDisabled("MotionDB: %u segs / %u frames (%u searchable)",
+                            st.motionDbClipCount, st.motionDbFrameCount, st.motionDbSearchableFrames);
+                    }
+                }
+                if (st.motionDbLoaded && ctrl.motionBackendKind == render::CharacterMotionBackendKind::ClassicMotionMatching) {
+                    static constexpr const char* kStyleLabels[] = {
+                        "Auto (All Styles)",
+                        "SQ 8-Way Feminine",
+                        "Female Runway",
+                        "Goetia Arcane",
+                        "Vanargand II Agile",
+                        "Leviathan II Heroic",
+                    };
+                    int stIdx = static_cast<int>(ctrl.motionMatchingStyle);
+                    if (ImGui::Combo("Locomotion Style##OzzM62", &stIdx, kStyleLabels, static_cast<int>(std::size(kStyleLabels)))) {
+                        ctrl.motionMatchingStyle = static_cast<render::CharacterMotionStyle>(stIdx);
+                        ctrlChanged = true;
+                    }
+                    ctrlChanged |= ImGui::SliderFloat("Trajectory Weight##OzzM62", &ctrl.motionMatchingTrajectoryWeight, 0.25f, 3.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Pose Weight##OzzM62", &ctrl.motionMatchingPoseWeight, 0.25f, 3.0f, "%.2f");
+                    ctrlChanged |= ImGui::SliderFloat("Continuation Bias##OzzM62", &ctrl.motionMatchingContinuationBias, 0.0f, 0.70f, "%.2f");
+                    float searchMs = ctrl.motionMatchingSearchIntervalSec * 1000.0f;
+                    if (ImGui::SliderFloat("Search Cadence##OzzM62", &searchMs, 16.0f, 200.0f, "%.0f ms")) {
+                        ctrl.motionMatchingSearchIntervalSec = searchMs * 0.001f;
+                        ctrlChanged = true;
+                    }
+                    ctrlChanged |= ImGui::Checkbox("Allow 8-Way Agile Dodge Matching##OzzM62", &ctrl.motionMatchingAllowDodge);
+                    ImGui::TextDisabled("Matched: %s @ %.2fs | Cost: %.2f | Pruned: %.1f%% | Search: %.1f us | Sw: %u",
+                        st.motionMatchedClipName.empty() ? "-" : st.motionMatchedClipName.c_str(),
+                        st.motionMatchedClipTimeSec,
+                        st.motionSynthesisCost,
+                        st.motionLastPrunedPct,
+                        st.motionLastSearchUs,
+                        st.motionClipSwitchCount);
+                }
+                ctrlChanged |= ImGui::Checkbox("SoA Dead Blending (Orangeduck Momentum)##OzzM61", &ctrl.deadBlendingEnabled);
+                if (ctrl.deadBlendingEnabled) {
+                    ctrlChanged |= ImGui::SliderFloat("Dead Blend Halflife##OzzM61", &ctrl.deadBlendHalflifeSec, 0.03f, 0.30f, "%.3f s");
+                    ctrlChanged |= ImGui::SliderFloat("Dead Blend Window##OzzM61", &ctrl.deadBlendDurationSec, 0.08f, 0.55f, "%.2f s");
+                    ImGui::TextDisabled("Dead Blend: %s | Cuts: %u | Residual: %.2f deg | %.1f us/f",
+                        st.deadBlendingActive ? "ACTIVE" : "idle",
+                        st.deadBlendCutCount, st.deadBlendMaxResidualDeg, st.deadBlendEvalUs);
+                }
+                static constexpr const char* kMotionCtrlLabels[] = {
+                    "Off (Scripted / Manual)",
+                    "Third-Person Play (WASD / Gamepad)",
+                    "Strafe Lock-On (Face Camera)",
+                    "Auto Trajectory Demo (Figure-8 / 180 Cuts)",
+                };
+                int mcIdx = static_cast<int>(ctrl.motionControlMode);
+                if (ImGui::Combo("Motion Control Mode##OzzM61", &mcIdx, kMotionCtrlLabels, static_cast<int>(std::size(kMotionCtrlLabels)))) {
+                    const auto nextMode = static_cast<render::CharacterMotionControlMode>(mcIdx);
+                    rig->setMotionControlMode(nextMode, /*resetPose=*/false);
+                    ctrl = rig->controls();
+                    ctrlChanged = true;
+                    if (nextMode == render::CharacterMotionControlMode::Off && characterPlayControlMode_) {
+                        setCharacterPlayControlMode(false);
+                    }
+                }
+                if (ImGui::Button(characterPlayControlMode_
+                        ? "Exit Interactive Play Mode [Esc]##OzzM61"
+                        : "Enter Interactive Play Mode (WASD / Gamepad) [F4]##OzzM61")) {
+                    setCharacterPlayControlMode(!characterPlayControlMode_);
+                    ctrl = rig->controls();
+                }
+                if (ctrl.motionControlMode != render::CharacterMotionControlMode::Off) {
+                    ctrlChanged |= ImGui::Checkbox("3D Predicted Trajectory Overlay##OzzM61", &ctrl.motionControlDebugTrajectory);
+                    ctrlChanged |= ImGui::Checkbox("Clamp Inside Stage & Pedestals##OzzM61", &ctrl.motionControlStageBoundsClamp);
+                    ctrlChanged |= ImGui::SliderFloat("Walk / Run Speed##OzzM61", &ctrl.motionControlRunSpeedMps, 1.50f, 3.80f, "%.2f m/s");
+                    ctrlChanged |= ImGui::SliderFloat("Spring Pos Halflife##OzzM61", &ctrl.motionControlPosHalflifeSec, 0.06f, 0.55f, "%.2f s");
+                    ctrlChanged |= ImGui::SliderFloat("Spring Rot Halflife##OzzM61", &ctrl.motionControlRotHalflifeSec, 0.05f, 0.45f, "%.2f s");
+                    ctrlChanged |= ImGui::SliderFloat("Max Sim->Root Clamp##OzzM61", &ctrl.motionControlRootClampM, 0.04f, 0.35f, "%.2f m");
+                    ImGui::TextDisabled("Gait: %s (%.2f m/s) | Sim->Root Lag: %.1f mm | Gamepad: %s | Backend: %.1f us",
+                        render::characterMotionGaitLabel(st.motionControlGait),
+                        std::hypot(st.simBoneWorldVel.x, st.simBoneWorldVel.z),
+                        st.simToRootLagMm,
+                        st.motionControlGamepadConnected ? "Connected" : "None",
+                        st.motionSynthesisEvalUs);
+                }
+
                 // 5. M5.3 Batch Offline .ozz + .additive.ozz Pre-Bake
                 ImGui::Separator();
                 if (ImGui::Button("Pre-Bake All .ozz + .additive.ozz##OzzM53")) {

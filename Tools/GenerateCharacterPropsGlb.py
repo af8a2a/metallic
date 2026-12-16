@@ -48,6 +48,16 @@ STAIR_Z_END = -1.85
 RAIL_FRONT_Z = 2.35
 RAIL_REAR_Z = -2.25
 
+# M5.5B Architectural Interactive Pedestals (synchronized with CharacterRigSubsystem M5.5B pedestal anchors)
+# Each pedestal has height 0.72 m above its supporting deck/plaza floor, with a recessed brass cup at topSurfaceY
+# so the Filigree Brass Lantern's hex base (local Y = -0.285 m) sits flush at topSurfaceY (grip center = topSurfaceY + 0.285 m).
+PEDESTAL_HEIGHT = 0.72
+PEDESTAL_ANCHORS = [
+    ("PedestalA_Plaza",     +0.58, 0.00, +0.02),
+    ("PedestalB_FrontDeck", +0.56, 0.40, +2.15),
+    ("PedestalC_RearDeck",  +0.56, 0.40, -2.10),
+]
+
 
 class PropMeshBuilder:
     """Clean indexed triangle mesh builder with analytical normals, tangents, and UVs."""
@@ -571,10 +581,11 @@ def build_lantern_glb(out_path: Path) -> dict:
         brass.add_cylinder_segment(p_t, p_mid, 0.0024, 0.0024, sides=6)
         brass.add_cylinder_segment(p_t2, p_mid, 0.0024, 0.0024, sides=6)
 
-    # 4. Ornate base pedestal & hanging finial drop (Y = -0.256 down to -0.295)
-    brass.add_cylinder_segment((0.0, -0.256, 0.0), (0.0, -0.270, 0.0), 0.058, 0.064, sides=6)
-    brass.add_cylinder_segment((0.0, -0.270, 0.0), (0.0, -0.285, 0.0), 0.062, 0.022, sides=6)
-    brass.add_sphere((0.0, -0.292, 0.0), 0.011, lat_steps=8, lon_steps=12, scale_y=1.45)
+    # 4. Ornate flat-footed brass base pedestal (Y = -0.256 down to flat bottom at exactly -0.288 m)
+    # Allows both graceful pendulum hanging AND rock-solid 0.0 mm flush seating on flat marble pedestals!
+    brass.add_cylinder_segment((0.0, -0.256, 0.0), (0.0, -0.270, 0.0), 0.058, 0.066, sides=6)
+    brass.add_cylinder_segment((0.0, -0.270, 0.0), (0.0, -0.282, 0.0), 0.066, 0.054, sides=6)
+    brass.add_cylinder_segment((0.0, -0.282, 0.0), (0.0, -0.288, 0.0), 0.056, 0.058, sides=12)
 
     # 5. Warm glowing amber-gold emissive lantern core (triggers real Lumen GI!)
     emissive_core.add_cylinder_segment((0.0, -0.142, 0.0), (0.0, -0.246, 0.0), 0.044, 0.036, sides=16)
@@ -694,16 +705,92 @@ def build_staff_glb(out_path: Path) -> dict:
     )
 
 
+def build_pedestals_glb(out_path: Path) -> dict:
+    """
+    M5.5B Architectural Marble & Champagne-Brass Interactive Prop Pedestals (A: Plaza, B: Front Deck, C: Rear Deck).
+    Each pedestal rises exactly PEDESTAL_HEIGHT (0.72 m) from its supporting floor to its flat seating crown,
+    with an outer chamfered brass bezel ring and dark honed marble octagonal column.
+    """
+    marble = PropMeshBuilder()
+    brass = PropMeshBuilder()
+    dark_bronze = PropMeshBuilder()
+
+    h = PEDESTAL_HEIGHT
+    for _name, px, py0, pz in PEDESTAL_ANCHORS:
+        # 1. Stepped bronze floor plinth (Y = 0 .. 0.055 m)
+        dark_bronze.add_cylinder_segment((px, py0, pz), (px, py0 + 0.032, pz), 0.165, 0.158, sides=8)
+        brass.add_cylinder_segment((px, py0 + 0.032, pz), (px, py0 + 0.052, pz), 0.148, 0.136, sides=8)
+
+        # 2. Fluted dark honed-marble column shaft (Y = 0.052 .. 0.655 m)
+        marble.add_cylinder_segment((px, py0 + 0.052, pz), (px, py0 + 0.140, pz), 0.128, 0.106, sides=8)
+        marble.add_cylinder_segment((px, py0 + 0.140, pz), (px, py0 + h - 0.105, pz), 0.104, 0.100, sides=8)
+        marble.add_cylinder_segment((px, py0 + h - 0.105, pz), (px, py0 + h - 0.050, pz), 0.102, 0.132, sides=8)
+
+        # 3. Four vertical champagne-brass inlay flutes around shaft
+        for fi in range(4):
+            ang = math.radians(fi * 90.0 + 45.0)
+            fx = px + math.cos(ang) * 0.101
+            fz = pz + math.sin(ang) * 0.101
+            brass.add_cylinder_segment((fx, py0 + 0.145, fz), (fx, py0 + h - 0.110, fz), 0.0055, 0.0055, sides=8)
+
+        # 4. Capital collar & flat top table crown (top surface EXACTLY at py0 + h!)
+        dark_bronze.add_cylinder_segment((px, py0 + h - 0.050, pz), (px, py0 + h - 0.022, pz), 0.140, 0.156, sides=8)
+        # Flat stone seating tabletop (radius 0.148 m, top at py0 + h)
+        marble.add_cylinder_segment((px, py0 + h - 0.022, pz), (px, py0 + h, pz), 0.154, 0.148, sides=16)
+        # Champagne-brass perimeter trim torus framing the seating dish + central target medallion
+        brass.add_torus((px, py0 + h - 0.002, pz), (0.0, 1.0, 0.0), 0.144, 0.0065, major_steps=28, minor_steps=10)
+        brass.add_torus((px, py0 + h + 0.001, pz), (0.0, 1.0, 0.0), 0.068, 0.0032, major_steps=24, minor_steps=8)
+
+    materials = [
+        {
+            "name": "Stage_Pedestal_HonedMarble",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.22, 0.23, 0.26, 1.0],
+                "metallicFactor": 0.04,
+                "roughnessFactor": 0.28,
+            },
+        },
+        {
+            "name": "Stage_Pedestal_ChampagneBrass",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.84, 0.69, 0.42, 1.0],
+                "metallicFactor": 0.94,
+                "roughnessFactor": 0.22,
+            },
+        },
+        {
+            "name": "Stage_Pedestal_DarkBronze",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.16, 0.14, 0.12, 1.0],
+                "metallicFactor": 0.88,
+                "roughnessFactor": 0.34,
+            },
+        },
+    ]
+
+    return write_multi_node_glb(
+        out_path,
+        [
+            ("Stage_Pedestal_MarbleColumn", marble, 0),
+            ("Stage_Pedestal_BrassTrim", brass, 1),
+            ("Stage_Pedestal_BronzePlinth", dark_bronze, 2),
+        ],
+        materials,
+        "RunwayStagePedestals",
+    )
+
+
 def compose_interactive_scene(
     base_stage_scene: Path,
     handrail_rel: str,
+    pedestals_rel: str,
     lantern_rel: str,
     staff_rel: str,
     out_scene: Path,
 ) -> None:
     doc = json.loads(base_stage_scene.read_text(encoding="utf-8"))
     sources = doc.get("sources", [])
-    drop_ids = {"stage_handrail", "prop_brass_lantern", "prop_ceremonial_staff"}
+    drop_ids = {"stage_handrail", "stage_pedestals", "prop_brass_lantern", "prop_ceremonial_staff"}
     sources = [s for s in sources if s.get("id") not in drop_ids]
 
     ident = [
@@ -728,9 +815,16 @@ def compose_interactive_scene(
         "enabled": True,
     })
     sources.append({
+        "id": "stage_pedestals",
+        "path": pedestals_rel,
+        "mountMatrix": ident,
+        "enabled": True,
+    })
+    # Default resting pose sits cleanly atop Pedestal A (+0.58, 0.72 + 0.288 = 1.008, +0.02)
+    sources.append({
         "id": "prop_brass_lantern",
         "path": lantern_rel,
-        "mountMatrix": translate_m(1.85, 0.34, 0.0),
+        "mountMatrix": translate_m(0.58, PEDESTAL_HEIGHT + 0.288, 0.02),
         "enabled": True,
     })
     sources.append({
@@ -745,11 +839,16 @@ def compose_interactive_scene(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate M5.4C PBR Handrail & Interactive Props GLBs and scene")
+    parser = argparse.ArgumentParser(description="Generate M5.4C/M5.5B PBR Handrail, Pedestals & Interactive Props GLBs and scene")
     parser.add_argument(
         "--out-handrail",
         type=Path,
         default=Path("Asset/LookDev/GroomShowcase/LocalCharacters/Stages/RunwayStageHandrail.glb"),
+    )
+    parser.add_argument(
+        "--out-pedestals",
+        type=Path,
+        default=Path("Asset/LookDev/GroomShowcase/LocalCharacters/Stages/RunwayStagePedestals.glb"),
     )
     parser.add_argument(
         "--out-lantern",
@@ -774,19 +873,23 @@ def main() -> int:
     args = parser.parse_args()
 
     s_rail = build_handrail_glb(args.out_handrail)
-    print(f"[GenerateCharacterPropsGlb] Handrail -> {s_rail['path']} ({s_rail['bytes']:,} B, {s_rail['tris']} tris)")
+    print(f"[GenerateCharacterPropsGlb] Handrail  -> {s_rail['path']} ({s_rail['bytes']:,} B, {s_rail['tris']} tris)")
+
+    s_ped = build_pedestals_glb(args.out_pedestals)
+    print(f"[GenerateCharacterPropsGlb] Pedestals -> {s_ped['path']} ({s_ped['bytes']:,} B, {s_ped['tris']} tris)")
 
     s_lan = build_lantern_glb(args.out_lantern)
-    print(f"[GenerateCharacterPropsGlb] Lantern  -> {s_lan['path']} ({s_lan['bytes']:,} B, {s_lan['tris']} tris)")
+    print(f"[GenerateCharacterPropsGlb] Lantern   -> {s_lan['path']} ({s_lan['bytes']:,} B, {s_lan['tris']} tris)")
 
     s_stf = build_staff_glb(args.out_staff)
-    print(f"[GenerateCharacterPropsGlb] Staff    -> {s_stf['path']} ({s_stf['bytes']:,} B, {s_stf['tris']} tris)")
+    print(f"[GenerateCharacterPropsGlb] Staff     -> {s_stf['path']} ({s_stf['bytes']:,} B, {s_stf['tris']} tris)")
 
     if args.base_stage_scene.is_file():
         parent = args.out_scene.parent
         compose_interactive_scene(
             args.base_stage_scene,
             args.out_handrail.relative_to(parent).as_posix(),
+            args.out_pedestals.relative_to(parent).as_posix(),
             args.out_lantern.relative_to(parent).as_posix(),
             args.out_staff.relative_to(parent).as_posix(),
             args.out_scene,
