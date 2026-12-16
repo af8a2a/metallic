@@ -1,0 +1,102 @@
+{
+    "name": "Lumen / Cornell Box (HWRT ReSTIR)",
+    "version": 1,
+    "nodes": [
+        {"id": 1, "name": "VBuffer", "type": "VisibilityBufferPass", "position": {"x": 50, "y": 0},
+            "properties": {"visualization": "none", "enableClusterRtx": true}},
+        {"id": 2, "name": "Deferred", "type": "VisibilityBufferDeferredPass", "position": {"x": 340, "y": 0},
+            "properties": {
+                "materialBinning": false, "outputLinear": true,
+                "exportLumenReceivers": true, "exportLumenDiffuseAlbedo": true,
+                "exportLumenPreviousPosition": true
+            }},
+        {"id": 3, "name": "SurfaceCache", "type": "LumenSurfaceCachePass", "position": {"x": 340, "y": 350},
+            "properties": {
+                "meshCardPaths": [
+                    "Asset/Lumen/CornellBoxBakes/CornellBoxFloor.meshcards",
+                    "Asset/Lumen/CornellBoxBakes/CornellBoxCeiling.meshcards",
+                    "Asset/Lumen/CornellBoxBakes/CornellBoxBackWall.meshcards",
+                    "Asset/Lumen/CornellBoxBakes/CornellBoxLeftWall.meshcards",
+                    "Asset/Lumen/CornellBoxBakes/CornellBoxRightWall.meshcards",
+                    "Asset/Lumen/CornellBoxBakes/CornellBoxShortBlock.meshcards",
+                    "Asset/Lumen/CornellBoxBakes/CornellBoxTallBlock.meshcards",
+                    "Asset/Lumen/CornellBoxBakes/CornellBoxCeilingEmitter.meshcards"
+                ],
+                "atlasSize": 256, "tileResolution": 32,
+                "shadowedLighting": true,
+                "hardwareSunShadows": true,
+                "hardwarePunctualShadows": true,
+                "hardwareRectShadows": true,
+                "exportDirectIrradiance": true,
+                "objectCardRanges": true
+            }},
+        {"id": 4, "name": "Radiosity", "type": "LumenRadiosityPass", "position": {"x": 665, "y": 420},
+            "properties": {
+                "atlasSize": 256, "tileResolution": 32,
+                "maxTraceDistance": 5, "hardwareRayTracing": true
+            }},
+        {"id": 5, "name": "Gather", "type": "LumenReSTIRGatherPass", "position": {"x": 665, "y": 140},
+            "properties": {
+                "maxTraceDistance": 5, "downsampleFactor": 2,
+                "temporalResampling": true, "numSpatialPasses": 2, "numSpatialSamples": 4,
+                "spatialVisibility": "hwrtFinal",
+                "upsampleMethod": "spiral", "upsampleNumSamples": 12,
+                "dynamicReprojection": true,
+                "exportIndirectIrradiance": true, "exportResolveVariance": true
+            }},
+        {"id": 6, "name": "ShortRangeAO", "type": "LumenShortRangeAOPass", "position": {"x": 665, "y": -140}},
+        {"id": 7, "name": "Temporal", "type": "LumenTemporalGatherPass", "position": {"x": 990, "y": 140},
+            "properties": {
+                "maxFramesAccumulated": 16, "stochasticHistoryQuantization": true,
+                "dynamicReprojection": true, "shortRangeAO": true, "historyFix": true,
+                "neighborhoodClamp": true, "neighborhoodClampGamma": 1.5,
+                "varianceGuidedBilateral": true
+            }},
+        {"id": 8, "name": "FinalBlit", "type": "FinalBlitPass", "position": {"x": 1280, "y": 140}}
+    ],
+    "edges": [
+        {"id": 1, "src": "VBuffer.visibility", "dst": "Deferred.visibility"},
+        {"id": 2, "src": "VBuffer.depth", "dst": "Deferred.depth"},
+        {"id": 3, "src": "VBuffer.rasterInfo", "dst": "Deferred.rasterInfo"},
+        {"id": 4, "src": "VBuffer.domain", "dst": "Deferred.domain"},
+        {"id": 5, "src": "VBuffer.accelerationStructure", "dst": "SurfaceCache.accelerationStructure"},
+        {"id": 6, "src": "VBuffer.accelerationStructure", "dst": "Radiosity.accelerationStructure"},
+        {"id": 7, "src": "VBuffer.accelerationStructure", "dst": "Gather.accelerationStructure"},
+        {"id": 8, "src": "SurfaceCache.cards", "dst": "Radiosity.cards"},
+        {"id": 9, "src": "SurfaceCache.scene", "dst": "Radiosity.cardScene"},
+        {"id": 10, "src": "SurfaceCache.depth", "dst": "Radiosity.cardDepth"},
+        {"id": 11, "src": "SurfaceCache.lighting", "dst": "Radiosity.cardLighting"},
+        {"id": 12, "src": "SurfaceCache.normal", "dst": "Radiosity.cardNormal"},
+        {"id": 13, "src": "SurfaceCache.albedo", "dst": "Radiosity.cardAlbedo"},
+        {"id": 14, "src": "SurfaceCache.emissive", "dst": "Radiosity.cardEmissive"},
+        {"id": 15, "src": "SurfaceCache.directIrradiance", "dst": "Radiosity.cardDirectLighting"},
+        {"id": 16, "src": "SurfaceCache.cards", "dst": "Gather.cards"},
+        {"id": 17, "src": "SurfaceCache.scene", "dst": "Gather.cardScene"},
+        {"id": 18, "src": "SurfaceCache.depth", "dst": "Gather.cardDepth"},
+        {"id": 19, "src": "Radiosity.lighting", "dst": "Gather.cardLighting"},
+        {"id": 20, "src": "Deferred.lumenPosition", "dst": "Gather.position"},
+        {"id": 21, "src": "Deferred.lumenNormal", "dst": "Gather.normal"},
+        {"id": 22, "src": "Deferred.lumenDiffuse", "dst": "Gather.diffuse"},
+        {"id": 23, "src": "Deferred.color", "dst": "Gather.directColor"},
+        {"id": 24, "src": "Deferred.lumenPreviousPosition", "dst": "Gather.previousPosition"},
+        {"id": 25, "src": "VBuffer.depth", "dst": "ShortRangeAO.depth"},
+        {"id": 26, "src": "Deferred.lumenNormal", "dst": "ShortRangeAO.normal"},
+        {"id": 27, "src": "Gather.indirectIrradiance", "dst": "Temporal.currentIndirectDiffuse"},
+        {"id": 28, "src": "Gather.resolveVariance", "dst": "Temporal.resolveVariance"},
+        {"id": 29, "src": "Deferred.lumenPosition", "dst": "Temporal.position"},
+        {"id": 30, "src": "Deferred.lumenNormal", "dst": "Temporal.normal"},
+        {"id": 31, "src": "Deferred.color", "dst": "Temporal.directColor"},
+        {"id": 32, "src": "Deferred.lumenPreviousPosition", "dst": "Temporal.previousPosition"},
+        {"id": 33, "src": "Deferred.lumenDiffuseAlbedo", "dst": "Temporal.diffuseAlbedo"},
+        {"id": 34, "src": "ShortRangeAO.shortRangeAORaw", "dst": "Temporal.shortRangeAORaw"},
+        {"id": 35, "src": "Temporal.color", "dst": "FinalBlit.source"}
+    ],
+    "outputs": ["FinalBlit.color", "Temporal.indirectDiffuse"],
+    "view": {
+        "camera": {
+            "eye": [0, 1.03, 3.55], "center": [0, 0.98, 0], "up": [0, 1, 0],
+            "projection": "perspective", "fovDegrees": 43, "znear": 0.05, "zfar": 8
+        },
+        "temporalJitter": false
+    }
+}

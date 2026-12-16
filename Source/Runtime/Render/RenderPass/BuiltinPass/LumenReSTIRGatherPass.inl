@@ -1,0 +1,1190 @@
+// Included at the end of LumenScreenProbeGatherPass.cpp (global scope) so build-nrd-sl
+// builds LumenReSTIRGatherPass incrementally without triggering a CMake reconfigure.
+
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenHardwareRayTracing.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenHeightFog.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
+#include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <spdlog/spdlog.h>
+
+namespace metallic::render::builtin_pass {
+namespace {
+
+constexpr char kLumenReSTIRShaderModule[] = "Features/DistanceField/LumenReSTIRGather";
+
+constexpr uint64_t kLumenReSTIRValidateABI         = 0x4c554d454e0a0001ull;
+constexpr uint64_t kLumenReSTIRInitialSampleABI    = 0x4c554d454e0a0002ull;
+constexpr uint64_t kLumenReSTIRTemporalResampleABI = 0x4c554d454e0a0003ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleABI  = 0x4c554d454e0a0004ull;
+constexpr uint64_t kLumenReSTIRUpsampleABI         = 0x4c554d454e0a0005ull;
+
+constexpr uint32_t kRestirTraceFlagHasWRC    = 1u << 0u;
+constexpr uint32_t kRestirTraceFlagHeightFog = 1u << 1u;
+
+constexpr uint32_t kRestirTemporalFlagHistoryValid = 1u << 0u;
+constexpr uint32_t kRestirTemporalFlagHasPrevPos   = 1u << 1u;
+constexpr uint32_t kRestirTemporalFlagEnabled      = 1u << 2u;
+
+constexpr uint32_t kRestirVisibilityNone      = 0u;
+constexpr uint32_t kRestirVisibilityScreenHZB = 1u;
+constexpr uint32_t kRestirVisibilityHwrtFinal = 2u;
+constexpr uint32_t kRestirVisibilityHwrtLazy  = 3u;
+
+constexpr uint32_t kRestirUpsampleJitteredBilinear = 0u;
+constexpr uint32_t kRestirUpsampleSpiral           = 1u;
+constexpr uint32_t kRestirUpsamplePassthrough      = 2u;
+
+constexpr uint32_t kRestirUpsampleFlagWriteIrradiance = 1u << 0u;
+constexpr uint32_t kRestirUpsampleFlagWriteRoughSpec  = 1u << 1u;
+constexpr uint32_t kRestirUpsampleFlagWriteVariance   = 1u << 2u;
+constexpr uint32_t kRestirUpsampleFlagWriteDebug      = 1u << 3u;
+constexpr uint32_t kRestirUpsampleFlagFastUpdate      = 1u << 4u;
+
+constexpr uint32_t kRestirScreenTraceViewStride = sizeof(ViewConstants) + 4u * sizeof(uint32_t);
+constexpr uint32_t kRestirRadianceCacheClipmapStride = 48u;
+
+struct alignas(16) LumenReSTIRValidateParams {
+    ShaderLumenHardwareTraceBindings hwTrace;
+    ShaderLumenHeightFogParams heightFog;
+    LumenSkyParameters sky;
+    ShaderSampledImage prevReservoirGeom;
+    ShaderSampledImage prevReservoirRadiance;
+    ShaderSampledImage prevDownsampledPos;
+    ShaderSampledImage prevDownsampledNormal;
+    ShaderStorageImage outReservoirGeom;
+    ShaderStorageImage outReservoirRadiance;
+    ShaderBuffer cacheIndirection;
+    ShaderBuffer cacheClipmaps;
+    ShaderSampledImage cacheRadiance;
+    uint32_t reservoirWidth;
+    uint32_t reservoirHeight;
+    uint32_t flags;
+    float maxTraceDistance;
+    float maxRayIntensity;
+    float rayBias;
+    float minSurfaceCacheDistance;
+};
+static_assert(sizeof(LumenReSTIRValidateParams) == 240 &&
+    offsetof(LumenReSTIRValidateParams, heightFog) == 64 &&
+    offsetof(LumenReSTIRValidateParams, sky) == 160 &&
+    offsetof(LumenReSTIRValidateParams, prevReservoirGeom) == 176 &&
+    offsetof(LumenReSTIRValidateParams, reservoirWidth) == 212 &&
+    offsetof(LumenReSTIRValidateParams, maxTraceDistance) == 224);
+
+struct alignas(16) LumenReSTIRInitialSampleParams {
+    ShaderLumenHardwareTraceBindings hwTrace;
+    ShaderLumenHeightFogParams heightFog;
+    LumenSkyParameters sky;
+    ShaderSampledImage position;
+    ShaderSampledImage normal;
+    ShaderSampledImage blueNoiseVec2;
+    ShaderStorageImage outDownsampledPos;
+    ShaderStorageImage outDownsampledNormal;
+    ShaderStorageImage outReservoirGeom;
+    ShaderStorageImage outReservoirRadiance;
+    ShaderBuffer cacheIndirection;
+    ShaderBuffer cacheClipmaps;
+    ShaderSampledImage cacheRadiance;
+    uint32_t width;
+    uint32_t height;
+    uint32_t reservoirWidth;
+    uint32_t reservoirHeight;
+    uint32_t downsampleFactor;
+    uint32_t temporalIndex;
+    uint32_t flags;
+    uint32_t padding0;
+    float maxTraceDistance;
+    float maxRayIntensity;
+    float rayBias;
+    float minSurfaceCacheDistance;
+    uint32_t padding1;
+    uint32_t padding2;
+};
+static_assert(sizeof(LumenReSTIRInitialSampleParams) == 272 &&
+    offsetof(LumenReSTIRInitialSampleParams, heightFog) == 64 &&
+    offsetof(LumenReSTIRInitialSampleParams, sky) == 160 &&
+    offsetof(LumenReSTIRInitialSampleParams, position) == 176 &&
+    offsetof(LumenReSTIRInitialSampleParams, width) == 216 &&
+    offsetof(LumenReSTIRInitialSampleParams, maxTraceDistance) == 248);
+
+struct LumenReSTIRTemporalResampleParams {
+    ShaderSampledImage initReservoirGeom;
+    ShaderSampledImage initReservoirRadiance;
+    ShaderSampledImage downsampledPos;
+    ShaderSampledImage downsampledNormal;
+    ShaderSampledImage prevReservoirGeom;
+    ShaderSampledImage prevReservoirRadiance;
+    ShaderSampledImage prevDownsampledPos;
+    ShaderSampledImage prevDownsampledNormal;
+    ShaderSampledImage previousPosition;
+    ShaderSampledImage blueNoiseScalar;
+    ShaderBuffer view;
+    ShaderStorageImage outReservoirGeom;
+    ShaderStorageImage outReservoirRadiance;
+    uint32_t width;
+    uint32_t height;
+    uint32_t reservoirWidth;
+    uint32_t reservoirHeight;
+    uint32_t prevReservoirWidth;
+    uint32_t prevReservoirHeight;
+    uint32_t downsampleFactor;
+    uint32_t temporalIndex;
+    uint32_t flags;
+    float maxTemporalM;
+    float planeErrorThreshold;
+    float normalDotThreshold;
+    float globalLightingFastUpdate;
+    uint32_t padding0;
+    uint32_t padding1;
+};
+static_assert(sizeof(LumenReSTIRTemporalResampleParams) == 112 &&
+    offsetof(LumenReSTIRTemporalResampleParams, width) == 52 &&
+    offsetof(LumenReSTIRTemporalResampleParams, flags) == 84 &&
+    offsetof(LumenReSTIRTemporalResampleParams, maxTemporalM) == 88);
+
+struct LumenReSTIRSpatialResampleParams {
+    ShaderLumenHardwareTraceBindings hwTrace;
+    ShaderSampledImage inReservoirGeom;
+    ShaderSampledImage inReservoirRadiance;
+    ShaderSampledImage downsampledPos;
+    ShaderSampledImage downsampledNormal;
+    ShaderSampledImage blueNoiseScalar;
+    ShaderStorageImage outReservoirGeom;
+    ShaderStorageImage outReservoirRadiance;
+    ShaderBuffer closestHZB;
+    ShaderBuffer traceView;
+    uint32_t width;
+    uint32_t height;
+    uint32_t reservoirWidth;
+    uint32_t reservoirHeight;
+    uint32_t downsampleFactor;
+    uint32_t temporalIndex;
+    uint32_t passIndex;
+    uint32_t numPasses;
+    uint32_t numSamples;
+    uint32_t visibilityMode;
+    uint32_t flags;
+    float kernelRadiusFraction;
+    float planeErrorThreshold;
+    float normalDotThreshold;
+    float maxSpatialM;
+    float rayBias;
+    float screenTraceRelativeDepthThickness;
+    float screenOcclusionMaxDistance;
+    uint32_t padding0;
+};
+static_assert(sizeof(LumenReSTIRSpatialResampleParams) == 176 &&
+    offsetof(LumenReSTIRSpatialResampleParams, inReservoirGeom) == 64 &&
+    offsetof(LumenReSTIRSpatialResampleParams, width) == 100 &&
+    offsetof(LumenReSTIRSpatialResampleParams, kernelRadiusFraction) == 144 &&
+    offsetof(LumenReSTIRSpatialResampleParams, rayBias) == 160);
+
+struct LumenReSTIRUpsampleParams {
+    ShaderSampledImage reservoirGeom;
+    ShaderSampledImage reservoirRadiance;
+    ShaderSampledImage downsampledPos;
+    ShaderSampledImage downsampledNormal;
+    ShaderSampledImage position;
+    ShaderSampledImage normal;
+    ShaderSampledImage diffuse;
+    ShaderSampledImage directColor;
+    ShaderSampledImage specular;
+    ShaderSampledImage blueNoiseScalar;
+    ShaderBuffer view;
+    ShaderStorageImage outIndirectDiffuse;
+    ShaderStorageImage outIndirectIrradiance;
+    ShaderStorageImage outRoughSpecular;
+    ShaderStorageImage outColor;
+    ShaderStorageImage outResolveVariance;
+    ShaderStorageImage outDebug;
+    uint32_t width;
+    uint32_t height;
+    uint32_t reservoirWidth;
+    uint32_t reservoirHeight;
+    uint32_t downsampleFactor;
+    uint32_t temporalIndex;
+    uint32_t upsampleMethod;
+    uint32_t numSamples;
+    uint32_t flags;
+    float kernelSize;
+    float depthWeightScale;
+    float normalWeightPower;
+    float maxRayIntensity;
+    uint32_t padding0;
+    uint32_t padding1;
+};
+static_assert(sizeof(LumenReSTIRUpsampleParams) == 128 &&
+    offsetof(LumenReSTIRUpsampleParams, width) == 68 &&
+    offsetof(LumenReSTIRUpsampleParams, flags) == 100 &&
+    offsetof(LumenReSTIRUpsampleParams, kernelSize) == 104);
+
+struct ReSTIRHistoryContent {
+    uint64_t reprojectionRevision = 0;
+    uint64_t sceneIdentity = 0;
+    uint64_t sceneLifetimeRevision = 0;
+    uint64_t sceneStructuralRevision = 0;
+    uint64_t sceneContentRevision = 0;
+    uint64_t geometryTransformRevision = 0;
+    uint64_t visibilityRevision = 0;
+    uint64_t nonSunLightingRevision = 0;
+    uint64_t environmentRevision = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t reservoirWidth = 0;
+    uint32_t reservoirHeight = 0;
+    uint32_t downsampleFactor = 0;
+    uint32_t cameraCutSerial = 0;
+    LumenHeightFogHistoryKey heightFog{};
+    bool operator==(const ReSTIRHistoryContent&) const = default;
+};
+
+uint32_t parseRestirVisibilityMode(const RenderGraphProperties& props)
+{
+    const auto it = props.find("spatialVisibility");
+    if (it == props.end() || !it->is_string()) { return kRestirVisibilityHwrtFinal; }
+    const std::string_view value = it->get_ref<const std::string&>();
+    if (value == "none") { return kRestirVisibilityNone; }
+    if (value == "screenHZB") { return kRestirVisibilityScreenHZB; }
+    if (value == "hwrtLazy") { return kRestirVisibilityHwrtLazy; }
+    return kRestirVisibilityHwrtFinal;
+}
+
+uint32_t parseRestirUpsampleMethod(const RenderGraphProperties& props)
+{
+    const auto it = props.find("upsampleMethod");
+    if (it == props.end() || !it->is_string()) { return kRestirUpsampleSpiral; }
+    const std::string_view value = it->get_ref<const std::string&>();
+    if (value == "jitteredBilinear") { return kRestirUpsampleJitteredBilinear; }
+    if (value == "passthrough") { return kRestirUpsamplePassthrough; }
+    return kRestirUpsampleSpiral;
+}
+
+class LumenReSTIRGatherPass final : public ComputePass {
+public:
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsExternalFrameOverlap() const override { return false; }
+    bool supportsAsyncQueue() const override { return optionEnabled("asyncOverlap"); }
+    QueueType queueType() const override { return QueueType::Graphics; }
+
+    std::span<const RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array required{
+            EnvironmentLightingSubsystem::kSubsystemId,
+            GPUSceneSubsystem::kSubsystemId,
+        };
+        return required;
+    }
+
+    RenderGraphSceneDependency sceneDependency() const override
+    {
+        return lumenHardwareTraceSceneDependency(true);
+    }
+
+    Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
+        RenderGraphResourceRequestBuilder& builder, std::string& log) override
+    {
+        return declareLumenSky(context, builder, log);
+    }
+
+    std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
+    {
+        return {
+            {.key = "downsampleFactor", .label = "Reservoir Downsample",
+                .type = RenderGraphRuntimeSettingType::Enum, .defaultValue = 2,
+                .options = {{"Full Res (1x1)", 1}, {"Half Res (2x2)", 2}},
+                .invalidateHistory = true, .rebuildGraph = true},
+            {.key = "spatialVisibility", .label = "Spatial Visibility",
+                .type = RenderGraphRuntimeSettingType::Enum, .defaultValue = "hwrtFinal",
+                .options = {{"HWRT Final (Default)", "hwrtFinal"}, {"HWRT Lazy", "hwrtLazy"},
+                    {"Screen HZB", "screenHZB"}, {"None", "none"}},
+                .invalidateHistory = false, .rebuildGraph = true},
+            {.key = "upsampleMethod", .label = "Upsample Method",
+                .type = RenderGraphRuntimeSettingType::Enum, .defaultValue = "spiral",
+                .options = {{"Spiral Pattern", "spiral"}, {"Jittered Bilinear", "jitteredBilinear"},
+                    {"Passthrough", "passthrough"}},
+                .invalidateHistory = false, .rebuildGraph = false},
+            {.key = "temporalResampling", .label = "Temporal Resampling",
+                .type = RenderGraphRuntimeSettingType::Bool, .defaultValue = true,
+                .invalidateHistory = true, .rebuildGraph = false},
+            {.key = "spatialResampling", .label = "Spatial Resampling",
+                .type = RenderGraphRuntimeSettingType::Bool, .defaultValue = true,
+                .invalidateHistory = false, .rebuildGraph = true},
+            {.key = "numSpatialPasses", .label = "Spatial Passes",
+                .type = RenderGraphRuntimeSettingType::Int, .defaultValue = 2,
+                .minValue = 0, .maxValue = 4,
+                .invalidateHistory = false, .rebuildGraph = true},
+            {.key = "validateEveryNFrames", .label = "Validate Every N Frames",
+                .type = RenderGraphRuntimeSettingType::Int, .defaultValue = 0,
+                .minValue = 0, .maxValue = 16,
+                .invalidateHistory = false, .rebuildGraph = true},
+        };
+    }
+
+    RenderPassReflection reflect(const RenderGraphCompileContext& context) const override;
+    Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override;
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override;
+    Result<> execute(RenderGraphExecutionContext& context) override;
+
+private:
+    bool optionEnabled(std::string_view name, bool fallback = false) const
+    {
+        const auto it = properties().find(name);
+        return it != properties().end() && it->is_boolean() ? it->get<bool>() : fallback;
+    }
+
+    uint32_t readDownsampleFactor() const
+    {
+        const auto it = properties().find("downsampleFactor");
+        if (it != properties().end() && it->is_number_integer()) {
+            const int64_t v = it->get<int64_t>();
+            if (v == 1 || v == 2) { return static_cast<uint32_t>(v); }
+        }
+        return 2u;
+    }
+
+    uint32_t readNumSpatialPasses() const
+    {
+        if (!optionEnabled("spatialResampling", true)) { return 0u; }
+        const auto it = properties().find("numSpatialPasses");
+        if (it != properties().end() && it->is_number_integer()) {
+            return static_cast<uint32_t>(std::clamp<int64_t>(it->get<int64_t>(), 0, 4));
+        }
+        return 2u;
+    }
+
+    uint32_t readValidateEveryNFrames() const
+    {
+        const auto it = properties().find("validateEveryNFrames");
+        if (it != properties().end() && it->is_number_integer()) {
+            return static_cast<uint32_t>(std::clamp<int64_t>(it->get<int64_t>(), 0, 64));
+        }
+        return 0u;
+    }
+
+    bool needsPingPongB() const
+    {
+        return readNumSpatialPasses() >= 2u || readValidateEveryNFrames() > 0u;
+    }
+
+    Device* device_ = nullptr;
+    ComputeKernel validateKernel_;
+    ComputeKernel initialSampleKernel_;
+    ComputeKernel temporalResampleKernel_;
+    ComputeKernel spatialResampleKernel_;
+    ComputeKernel upsampleKernel_;
+    std::unique_ptr<TextureView> blueNoiseVec2_;
+    std::unique_ptr<TextureView> blueNoiseScalar_;
+
+    uint32_t downsampleFactor_ = 2u;
+    uint32_t numSpatialPasses_ = 2u;
+    uint32_t numSpatialSamples_ = 4u;
+    uint32_t validateEveryNFrames_ = 0u;
+    uint32_t spatialVisibilityMode_ = kRestirVisibilityHwrtFinal;
+    uint32_t upsampleMethod_ = kRestirUpsampleSpiral;
+    uint32_t upsampleNumSamples_ = 12u;
+    int32_t fixedJitterIndex_ = -1;
+    float maxTraceDistance_ = 40.0f;
+    float maxRayIntensity_ = 40.0f;
+    float maxTemporalM_ = 20.0f;
+    float spatialKernelRadius_ = 0.05f;
+    float resamplingAngleThresholdDeg_ = 25.0f;
+    float resamplingPlaneErrorThreshold_ = 0.01f;
+    float upsampleKernelSize_ = 2.5f;
+    float upsampleDepthWeightScale_ = 100000.0f;
+    float upsampleNormalWeightPower_ = 8.0f;
+    float rayBias_ = 0.005f;
+    float minSurfaceCacheDistance_ = 0.02f;
+    float screenTraceRelativeDepthThickness_ = 0.02f;
+    float screenOcclusionMaxDistance_ = 2.0f;
+
+    bool temporalResampling_ = true;
+    bool dynamicReprojection_ = false;
+    bool fastLightingUpdate_ = false;
+    bool roughSpecular_ = false;
+    bool exportIndirectIrradiance_ = false;
+    bool exportResolveVariance_ = false;
+    bool exportDebug_ = false;
+    bool radianceCache_ = false;
+    bool heightFog_ = true;
+
+    HistoryResourceManager history_;
+    std::optional<ReSTIRHistoryContent> lastContent_;
+    uint64_t lastFrame_ = 0;
+    float previousSunIrradianceMax_ = 0.0f;
+    LumenCelestialFastUpdateTracker celestialMotion_;
+};
+
+RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileContext& context) const
+{
+    using Access = RenderGraphResourceAccess;
+    RenderPassReflection reflection;
+
+    reflectLumenHardwareTraceInputs(reflection);
+
+    reflection.addTextureInput("position", "Receiver world position and positive linear view depth")
+        .sampledRead().format = Format::RGBA32Sfloat;
+    reflection.addTextureInput("normal", "Receiver shading normal")
+        .sampledRead().format = Format::RGBA16Sfloat;
+    reflection.addTextureInput("diffuse", "Receiver diffuse response")
+        .sampledRead().format = Format::RGBA16Sfloat;
+    reflection.addTextureInput("directColor", "Unexposed deferred scene color before indirect diffuse")
+        .sampledRead().format = Format::RGBA32Sfloat;
+
+    if (optionEnabled("dynamicReprojection", false)) {
+        reflection.addTextureInput("previousPosition", "Previous world position of the current receiver and validity")
+            .sampledRead().format = Format::RGBA32Sfloat;
+    }
+    if (optionEnabled("roughSpecular", false)) {
+        reflection.addTextureInput("specular", "Receiver integrated specular response and perceptual roughness")
+            .sampledRead().format = Format::RGBA16Sfloat;
+        auto& rough = reflection.addTextureOutput("roughSpecular", "Unmodulated ReSTIR rough specular radiance")
+            .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+        rough.format = Format::RGBA16Sfloat;
+        rough.colorEncoding = DisplayColorEncoding::SceneLinear;
+    }
+    if (optionEnabled("radianceCache", false)) {
+        reflection.addBufferInput("cacheIndirection", "World Radiance Cache clipmap cell-to-probe indices")
+            .buffer(0, sizeof(uint32_t)).storageRead();
+        reflection.addBufferInput("cacheClipmaps", "World Radiance Cache clipmap geometry and atlas layout")
+            .buffer(0, kRestirRadianceCacheClipmapStride).storageRead();
+        auto& cacheRad = reflection.addTextureInput("cacheRadiance", "Bordered directional World Radiance Cache atlas")
+            .sampledRead();
+        cacheRad.format = Format::RGBA16Sfloat;
+        cacheRad.matchOutputExtent = false;
+    }
+    if (parseRestirVisibilityMode(properties()) == kRestirVisibilityScreenHZB) {
+        reflection.addBufferInput("closestHZB", "Current closest reversed-Z depth hierarchy")
+            .buffer(0, sizeof(float)).storageRead();
+        reflection.addBufferInput("traceView", "Screen trace view constants")
+            .buffer(kRestirScreenTraceViewStride, kRestirScreenTraceViewStride).storageRead();
+    }
+
+    const uint32_t ds = readDownsampleFactor();
+
+    auto addTransientRes = [&](const char* name, const char* desc, Format fmt, bool fullOverwrite) {
+        auto& f = reflection.addTextureOutput(name, desc)
+            .storageWrite().stageAccess(Access::TextureSampleRead);
+        f.format = fmt;
+        f.matchOutputExtent = false;
+        f.extentSourceInput = "position";
+        f.extentDivisor = ds;
+        if (fullOverwrite) { f.transient(RenderGraphInitialization::FullOverwrite); }
+    };
+    addTransientRes("reservoirGeomA", "Transient packed ReSTIR reservoir geometry/weights A", Format::RGBA32Uint, true);
+    addTransientRes("reservoirRadianceA", "Transient ReSTIR reservoir radiance/M A", Format::RGBA16Sfloat, true);
+    if (needsPingPongB()) {
+        addTransientRes("reservoirGeomB", "Transient packed ReSTIR reservoir geometry/weights B", Format::RGBA32Uint, false);
+        addTransientRes("reservoirRadianceB", "Transient ReSTIR reservoir radiance/M B", Format::RGBA16Sfloat, false);
+    }
+
+    auto& indirect = reflection.addTextureOutput("indirectDiffuse", "Unexposed ReSTIR indirect diffuse after receiver response")
+        .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+    indirect.format = Format::RGBA16Sfloat;
+    indirect.colorEncoding = DisplayColorEncoding::SceneLinear;
+
+    if (optionEnabled("exportIndirectIrradiance", false)) {
+        auto& irr = reflection.addTextureOutput("indirectIrradiance", "Unexposed ReSTIR indirect irradiance over pi before material response")
+            .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+        irr.format = Format::RGBA16Sfloat;
+        irr.colorEncoding = DisplayColorEncoding::SceneLinear;
+    }
+
+    auto& color = reflection.addTextureOutput("color", "Unexposed scene color with ReSTIR indirect diffuse")
+        .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+    color.format = Format::RGBA32Sfloat;
+    color.colorEncoding = DisplayColorEncoding::SceneLinear;
+
+    if (optionEnabled("exportResolveVariance", false)) {
+        reflection.addTextureOutput("resolveVariance", "Spatial upsample Welford relative variance for bilateral filtering")
+            .storageWrite().transient(RenderGraphInitialization::FullOverwrite).format = Format::R16Sfloat;
+    }
+
+    if (optionEnabled("exportDebug", false)) {
+        auto& dbg = reflection.addTextureOutput("reservoirDebug", "ReSTIR reservoir diagnostic (M, W, hitDistance, flags)")
+            .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+        dbg.format = Format::RGBA16Sfloat;
+    }
+
+    return reflection;
+}
+
+Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context, std::string& log)
+{
+    const uint32_t ds = readDownsampleFactor();
+    const uint32_t passes = readNumSpatialPasses();
+    const uint32_t validateN = readValidateEveryNFrames();
+    const uint32_t visMode = parseRestirVisibilityMode(properties());
+    const uint32_t upMethod = parseRestirUpsampleMethod(properties());
+    const bool tempResample = optionEnabled("temporalResampling", true);
+    const bool dynReproj = optionEnabled("dynamicReprojection", false);
+    const bool fastUpdate = optionEnabled("fastLightingUpdate", false);
+    const bool roughSpec = optionEnabled("roughSpecular", false);
+    const bool expIrr = optionEnabled("exportIndirectIrradiance", false);
+    const bool expVar = optionEnabled("exportResolveVariance", false);
+    const bool expDbg = optionEnabled("exportDebug", false);
+    const bool wrc = optionEnabled("radianceCache", false);
+    const bool fog = optionEnabled("heightFog", true);
+
+    if (!initialSampleKernel_.valid() || ds != downsampleFactor_ || passes != numSpatialPasses_ ||
+        validateN != validateEveryNFrames_ || visMode != spatialVisibilityMode_ || upMethod != upsampleMethod_ ||
+        tempResample != temporalResampling_ || dynReproj != dynamicReprojection_ || fastUpdate != fastLightingUpdate_ ||
+        roughSpec != roughSpecular_ || expIrr != exportIndirectIrradiance_ || expVar != exportResolveVariance_ ||
+        expDbg != exportDebug_ || wrc != radianceCache_ || fog != heightFog_) {
+        return compile(context, log);
+    }
+    return {};
+}
+
+Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context, std::string& log)
+{
+    if (!context.device || !context.graphicsQueue) {
+        log = "LumenReSTIRGatherPass requires a rendering device and a graphics queue";
+        return makeError(Error::InvalidArgument);
+    }
+    if (auto r = validateLumenHardwareTraceCapabilities(context.device, log); !r) {
+        return r;
+    }
+
+    for (std::string_view key : {"temporalResampling", "spatialResampling", "dynamicReprojection",
+             "fastLightingUpdate", "roughSpecular", "exportIndirectIrradiance", "exportResolveVariance",
+             "exportDebug", "radianceCache", "heightFog", "asyncOverlap"}) {
+        const auto it = properties().find(key);
+        if (it != properties().end() && !it->is_boolean()) {
+            log = "LumenReSTIRGatherPass property '" + std::string(key) + "' must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+    }
+
+    if (const auto it = properties().find("downsampleFactor"); it != properties().end()) {
+        if (!it->is_number_integer() || (it->get<int64_t>() != 1 && it->get<int64_t>() != 2)) {
+            log = "LumenReSTIRGatherPass downsampleFactor must be 1 or 2";
+            return makeError(Error::InvalidArgument);
+        }
+    }
+    if (const auto it = properties().find("spatialVisibility"); it != properties().end()) {
+        if (!it->is_string() || (it->get_ref<const std::string&>() != "none" &&
+                it->get_ref<const std::string&>() != "screenHZB" &&
+                it->get_ref<const std::string&>() != "hwrtFinal" &&
+                it->get_ref<const std::string&>() != "hwrtLazy")) {
+            log = "LumenReSTIRGatherPass spatialVisibility must be one of none, screenHZB, hwrtFinal, hwrtLazy";
+            return makeError(Error::InvalidArgument);
+        }
+    }
+    if (const auto it = properties().find("upsampleMethod"); it != properties().end()) {
+        if (!it->is_string() || (it->get_ref<const std::string&>() != "spiral" &&
+                it->get_ref<const std::string&>() != "jitteredBilinear" &&
+                it->get_ref<const std::string&>() != "passthrough")) {
+            log = "LumenReSTIRGatherPass upsampleMethod must be one of spiral, jitteredBilinear, passthrough";
+            return makeError(Error::InvalidArgument);
+        }
+    }
+
+    try {
+        downsampleFactor_ = readDownsampleFactor();
+        temporalResampling_ = optionEnabled("temporalResampling", true);
+        numSpatialPasses_ = readNumSpatialPasses();
+        numSpatialSamples_ = std::clamp(properties().value("numSpatialSamples", 4u), 1u, 8u);
+        validateEveryNFrames_ = readValidateEveryNFrames();
+        spatialVisibilityMode_ = parseRestirVisibilityMode(properties());
+        upsampleMethod_ = parseRestirUpsampleMethod(properties());
+        upsampleNumSamples_ = std::clamp(properties().value("upsampleNumSamples", 12u), 1u, 16u);
+        fixedJitterIndex_ = properties().value("fixedJitterIndex", -1);
+        maxTraceDistance_ = properties().value("maxTraceDistance", 40.0f);
+        maxRayIntensity_ = properties().value("maxRayIntensity", 40.0f);
+        maxTemporalM_ = static_cast<float>(std::clamp(properties().value("maxTemporalM", 20u), 1u, 64u));
+        spatialKernelRadius_ = properties().value("spatialKernelRadius", 0.05f);
+        resamplingAngleThresholdDeg_ = properties().value("resamplingAngleThresholdDeg", 25.0f);
+        resamplingPlaneErrorThreshold_ = properties().value("resamplingPlaneErrorThreshold", 0.01f);
+        upsampleKernelSize_ = properties().value("upsampleKernelSize", 2.5f);
+        upsampleDepthWeightScale_ = properties().value("upsampleDepthWeightScale", 100000.0f);
+        upsampleNormalWeightPower_ = properties().value("upsampleNormalWeightPower", 8.0f);
+        rayBias_ = properties().value("rayBias", 0.005f);
+        minSurfaceCacheDistance_ = properties().value("minSurfaceCacheDistance", 0.02f);
+        screenTraceRelativeDepthThickness_ = properties().value("screenTraceRelativeDepthThickness", 0.02f);
+        screenOcclusionMaxDistance_ = properties().value("screenOcclusionMaxDistance", 2.0f);
+    } catch (const RenderGraphProperties::exception& e) {
+        log = "Invalid LumenReSTIRGatherPass properties: " + std::string(e.what());
+        return makeError(Error::InvalidArgument);
+    }
+
+    if (!(std::isfinite(maxTraceDistance_) && maxTraceDistance_ >= 0.01f) ||
+        !(std::isfinite(maxRayIntensity_) && maxRayIntensity_ > 0.0f && maxRayIntensity_ <= 64000.0f) ||
+        !(std::isfinite(spatialKernelRadius_) && spatialKernelRadius_ > 0.0f && spatialKernelRadius_ <= 0.5f) ||
+        !(std::isfinite(resamplingAngleThresholdDeg_) && resamplingAngleThresholdDeg_ > 0.0f && resamplingAngleThresholdDeg_ <= 90.0f) ||
+        !(std::isfinite(resamplingPlaneErrorThreshold_) && resamplingPlaneErrorThreshold_ > 0.0f) ||
+        !(std::isfinite(upsampleKernelSize_) && upsampleKernelSize_ >= 0.5f && upsampleKernelSize_ <= 16.0f) ||
+        !(std::isfinite(rayBias_) && rayBias_ >= 0.0005f)) {
+        log = "LumenReSTIRGatherPass numeric parameters out of valid range";
+        return makeError(Error::InvalidArgument);
+    }
+
+    dynamicReprojection_ = optionEnabled("dynamicReprojection", false);
+    fastLightingUpdate_ = optionEnabled("fastLightingUpdate", false);
+    roughSpecular_ = optionEnabled("roughSpecular", false);
+    exportIndirectIrradiance_ = optionEnabled("exportIndirectIrradiance", false);
+    exportResolveVariance_ = optionEnabled("exportResolveVariance", false);
+    exportDebug_ = optionEnabled("exportDebug", false);
+    radianceCache_ = optionEnabled("radianceCache", false);
+    heightFog_ = optionEnabled("heightFog", true);
+
+    device_ = context.device;
+    lastContent_.reset();
+    celestialMotion_.reset();
+    if (auto r = history_.initialize(*device_); !r) { return r; }
+
+    auto bnVec2 = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Vec2, log);
+    if (!bnVec2) { return makeError(bnVec2.error()); }
+    blueNoiseVec2_ = std::move(*bnVec2);
+
+    auto bnScalar = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Scalar, log);
+    if (!bnScalar) { return makeError(bnScalar.error()); }
+    blueNoiseScalar_ = std::move(*bnScalar);
+
+    auto& registry = ShaderRegistry::instance();
+    const auto compileStage = [&](const char* entry, const char* debugName, ParameterABI abi,
+                                  ComputeKernel& outKernel) -> Result<> {
+        return registry.getComputeKernel(*device_,
+            {.moduleName = kLumenReSTIRShaderModule, .entryPointName = entry,
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                .capabilities = kLumenHardwareTraceShaderCapabilities},
+            {.parameters = abi, .debugName = debugName},
+            outKernel, log);
+    };
+
+    if (auto r = compileStage("lumenReSTIRValidateMain", "LumenReSTIRValidate",
+            parameterAbi<LumenReSTIRValidateParams>(kLumenReSTIRValidateABI), validateKernel_); !r) { return r; }
+    if (auto r = compileStage("lumenReSTIRInitialSampleMain", "LumenReSTIRInitialSample",
+            parameterAbi<LumenReSTIRInitialSampleParams>(kLumenReSTIRInitialSampleABI), initialSampleKernel_); !r) { return r; }
+    if (auto r = compileStage("lumenReSTIRTemporalResampleMain", "LumenReSTIRTemporalResample",
+            parameterAbi<LumenReSTIRTemporalResampleParams>(kLumenReSTIRTemporalResampleABI), temporalResampleKernel_); !r) { return r; }
+    if (auto r = compileStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResample",
+            parameterAbi<LumenReSTIRSpatialResampleParams>(kLumenReSTIRSpatialResampleABI), spatialResampleKernel_); !r) { return r; }
+    if (auto r = compileStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrate",
+            parameterAbi<LumenReSTIRUpsampleParams>(kLumenReSTIRUpsampleABI), upsampleKernel_); !r) { return r; }
+
+    return {};
+}
+
+Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
+{
+    const auto* view = context.viewConstants();
+    auto* viewBuffer = context.viewConstantsBuffer();
+    if (!view || !viewBuffer) {
+        spdlog::error("LumenReSTIRGatherPass requires graph view constants");
+        return makeError(Error::InvalidArgument);
+    }
+
+    auto registry = ResourceRegistry::forDevice(*device_);
+    if (!registry) { return makeError(registry.error()); }
+
+    const auto posTex = context.inputTexture("position");
+    const auto resTex = context.outputTexture("reservoirGeomA");
+    const uint32_t width = posTex.desc().width;
+    const uint32_t height = posTex.desc().height;
+    const uint32_t resW = resTex.desc().width;
+    const uint32_t resH = resTex.desc().height;
+
+    const auto* world = context.world();
+    const auto* scene = world ? world->scene() : context.runtimeScene();
+    const auto* globalHistory = context.historyResources();
+    const uint64_t reprojectionRevision = globalHistory
+        ? (dynamicReprojection_ ? globalHistory->motionReprojectionInvalidationRevision()
+            : globalHistory->sunLightingReprojectionInvalidationRevision())
+        : 0;
+    const float sunIrradianceMax = world ? world->sunIrradianceMax() : 0.0f;
+    const ShaderLumenHeightFogParams heightFogParams = world
+        ? packLumenHeightFogParams(world->environmentSnapshot(), heightFog_)
+        : ShaderLumenHeightFogParams{};
+
+    const ReSTIRHistoryContent content{
+        .reprojectionRevision = reprojectionRevision,
+        .sceneIdentity = scene ? scene->resourceIdentity() : 0,
+        .sceneLifetimeRevision = dynamicReprojection_ && scene ? scene->sceneGraph().lifetimeRevision() : 0,
+        .sceneStructuralRevision = dynamicReprojection_ && scene ? scene->sceneGraph().structuralRevision() : 0,
+        .sceneContentRevision = scene ? scene->contentRevision() : 0,
+        .geometryTransformRevision = !dynamicReprojection_ && scene ? scene->geometryTransformRevision() : 0,
+        .visibilityRevision = scene ? scene->visibilityRevision() : 0,
+        .nonSunLightingRevision = world ? world->nonSunLightingRevision() : 0,
+        .environmentRevision = world ? world->environmentRevision() : 0,
+        .width = width,
+        .height = height,
+        .reservoirWidth = resW,
+        .reservoirHeight = resH,
+        .downsampleFactor = downsampleFactor_,
+        .cameraCutSerial = view->frame[3],
+        .heightFog = lumenHeightFogHistoryKey(heightFogParams),
+    };
+
+    const std::string scope = "LumenReSTIRGather." + context.passName() + ".";
+    const std::array histNames{
+        scope + "reservoirGeom",
+        scope + "reservoirRadiance",
+        scope + "downsampledPos",
+        scope + "downsampledNormal",
+    };
+    const std::array histFormats{
+        Format::RGBA32Uint,
+        Format::RGBA16Sfloat,
+        Format::RGBA32Sfloat,
+        Format::RGBA16Sfloat,
+    };
+
+    history_.beginFrame(context.frameIndex());
+    const bool historyReset = lastContent_ != content || lastFrame_ + 1 != context.frameIndex() ||
+        view->frame[1] == 0 || lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax);
+    if (historyReset) {
+        history_.invalidateAll();
+    }
+
+    const LumenCelestialMotionSample celestialSample = world
+        ? sampleLumenCelestialMotion(world->environmentSnapshot(), sunIrradianceMax)
+        : LumenCelestialMotionSample{};
+    const float globalLightingFastUpdate = celestialMotion_.update(celestialSample, !historyReset);
+
+    for (size_t i = 0; i < histNames.size(); ++i) {
+        const TextureDesc desc{
+            .type = TextureType::Texture2D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+            .format = histFormats[i],
+            .width = resW,
+            .height = resH,
+            .depth = 1,
+            .mipCount = 1,
+            .layerCount = 1,
+            .memoryLocation = MemoryLocation::Device,
+        };
+        if (auto r = history_.ensureTexture(histNames[i], desc, TextureViewDesc{.format = desc.format}); !r) {
+            return r;
+        }
+    }
+
+    const auto currResGeom = history_.texture(histNames[0], HistorySlot::Current);
+    const auto currResRad  = history_.texture(histNames[1], HistorySlot::Current);
+    const auto currDownPos = history_.texture(histNames[2], HistorySlot::Current);
+    const auto currDownNrm = history_.texture(histNames[3], HistorySlot::Current);
+
+    const auto prevResGeom = history_.texture(histNames[0], HistorySlot::Previous);
+    const auto prevResRad  = history_.texture(histNames[1], HistorySlot::Previous);
+    const auto prevDownPos = history_.texture(histNames[2], HistorySlot::Previous);
+    const auto prevDownNrm = history_.texture(histNames[3], HistorySlot::Previous);
+
+    const bool historyValid = !historyReset && prevResGeom.valid && prevResRad.valid &&
+        prevDownPos.valid && prevDownNrm.valid;
+
+    auto& commands = context.commandBuffer();
+    ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+
+    auto hwTrace = bindLumenHardwareTrace(context, writer);
+    if (!hwTrace) { return makeError(hwTrace.error()); }
+
+    const LumenSkyParameters sky = context.resources<EnvironmentResourceSet>() != nullptr
+        ? bindLumenSky(context, writer) : LumenSkyParameters{};
+
+    const auto sampledIn = [&](const char* name) { return writer.sampledImageHandle(context.inputTexture(name).view()); };
+    const auto sampledOut = [&](const char* name) { return writer.sampledImageHandle(context.outputTexture(name).view()); };
+    const auto storageOut = [&](const char* name) { return writer.storageImageHandle(context.outputTexture(name).view()); };
+
+    const uint32_t temporalIndex = fixedJitterIndex_ >= 0
+        ? static_cast<uint32_t>(fixedJitterIndex_)
+        : static_cast<uint32_t>(context.frameIndex());
+
+    const uint32_t traceFlags = (radianceCache_ ? kRestirTraceFlagHasWRC : 0u) |
+        (heightFog_ ? kRestirTraceFlagHeightFog : 0u);
+    const ShaderBuffer cacheIndir = radianceCache_ ? writer.buffer(context.inputBuffer("cacheIndirection").buffer()) : ShaderBuffer{};
+    const ShaderBuffer cacheClips = radianceCache_ ? writer.buffer(context.inputBuffer("cacheClipmaps").buffer()) : ShaderBuffer{};
+    const ShaderSampledImage cacheRad = radianceCache_ ? sampledIn("cacheRadiance") : ShaderSampledImage{};
+
+    const float normalDotThreshold = std::cos(resamplingAngleThresholdDeg_ * (std::numbers::pi_v<float> / 180.0f));
+    const uint32_t resGroupsX = (resW + 7u) / 8u;
+    const uint32_t resGroupsY = (resH + 7u) / 8u;
+    const uint32_t fullGroupsX = (width + 7u) / 8u;
+    const uint32_t fullGroupsY = (height + 7u) / 8u;
+
+    using Access = RenderGraphResourceAccess;
+    const auto importTex = [](std::string_view name, const HistoryTextureRef& tex) {
+        return RenderGraphTextureImport{name, tex.texture, tex.view, tex.state, ResourceState::ShaderRead};
+    };
+
+    std::vector<RenderGraphTextureImport> importedTextures{
+        importTex("currReservoirGeom", currResGeom),
+        importTex("currReservoirRadiance", currResRad),
+        importTex("currDownsampledPos", currDownPos),
+        importTex("currDownsampledNormal", currDownNrm),
+    };
+    if (historyValid) {
+        importedTextures.push_back(importTex("prevReservoirGeom", prevResGeom));
+        importedTextures.push_back(importTex("prevReservoirRadiance", prevResRad));
+        importedTextures.push_back(importTex("prevDownsampledPos", prevDownPos));
+        importedTextures.push_back(importTex("prevDownsampledNormal", prevDownNrm));
+    }
+
+    const auto appendHwrtUses = [&](std::vector<RenderGraphStageUse>& uses) {
+        uses.insert(uses.end(), {
+            {"accelerationStructure", Access::AccelerationStructureShaderRead},
+            {"cards", Access::BufferStorageRead},
+            {"cardScene", Access::BufferStorageRead},
+            {"cardDepth", Access::TextureSampleRead},
+            {"cardLighting", Access::TextureSampleRead},
+        });
+    };
+    const auto appendWrcUses = [&](std::vector<RenderGraphStageUse>& uses) {
+        if (!radianceCache_) { return; }
+        uses.insert(uses.end(), {
+            {"cacheIndirection", Access::BufferStorageRead},
+            {"cacheClipmaps", Access::BufferStorageRead},
+            {"cacheRadiance", Access::TextureSampleRead},
+        });
+    };
+
+    std::vector<RenderGraphStage> stages;
+
+    // ------------------------------------------------------------------------
+    // Stage 0 (Optional): Periodic Hardware Validation of Temporal History
+    // ------------------------------------------------------------------------
+    const bool runValidation = historyValid && temporalResampling_ &&
+        validateEveryNFrames_ > 0u && (context.frameIndex() % validateEveryNFrames_) == 0u;
+    EncodedParameters encodedValidate{};
+    std::vector<RenderGraphStageUse> validateUses;
+    if (runValidation) {
+        const LumenReSTIRValidateParams valParams{
+            .hwTrace = *hwTrace,
+            .heightFog = heightFogParams,
+            .sky = sky,
+            .prevReservoirGeom = writer.sampledImageHandle(prevResGeom.view),
+            .prevReservoirRadiance = writer.sampledImageHandle(prevResRad.view),
+            .prevDownsampledPos = writer.sampledImageHandle(prevDownPos.view),
+            .prevDownsampledNormal = writer.sampledImageHandle(prevDownNrm.view),
+            .outReservoirGeom = storageOut("reservoirGeomB"),
+            .outReservoirRadiance = storageOut("reservoirRadianceB"),
+            .cacheIndirection = cacheIndir,
+            .cacheClipmaps = cacheClips,
+            .cacheRadiance = cacheRad,
+            .reservoirWidth = resW,
+            .reservoirHeight = resH,
+            .flags = traceFlags,
+            .maxTraceDistance = maxTraceDistance_,
+            .maxRayIntensity = maxRayIntensity_,
+            .rayBias = rayBias_,
+            .minSurfaceCacheDistance = minSurfaceCacheDistance_,
+        };
+        auto enc = writer.encode(valParams, kLumenReSTIRValidateABI);
+        if (!enc) { return makeError(enc.error()); }
+        encodedValidate = *enc;
+        appendHwrtUses(validateUses);
+        appendWrcUses(validateUses);
+        validateUses.insert(validateUses.end(), {
+            {"prevReservoirGeom", Access::TextureSampleRead},
+            {"prevReservoirRadiance", Access::TextureSampleRead},
+            {"prevDownsampledPos", Access::TextureSampleRead},
+            {"prevDownsampledNormal", Access::TextureSampleRead},
+            {"reservoirGeomB", Access::TextureStorageWrite},
+            {"reservoirRadianceB", Access::TextureStorageWrite},
+        });
+        stages.push_back({"Validate ReSTIR temporal reservoir history", validateUses,
+            [&](CommandBuffer& cmd) { return validateKernel_.dispatch(cmd, encodedValidate, resGroupsX, resGroupsY, 1); }});
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 1: Fused Downsample + Initial Sampling via Inline RayQuery
+    // ------------------------------------------------------------------------
+    const LumenReSTIRInitialSampleParams initParams{
+        .hwTrace = *hwTrace,
+        .heightFog = heightFogParams,
+        .sky = sky,
+        .position = sampledIn("position"),
+        .normal = sampledIn("normal"),
+        .blueNoiseVec2 = writer.sampledImageHandle(blueNoiseVec2_.get()),
+        .outDownsampledPos = writer.storageImageHandle(currDownPos.view),
+        .outDownsampledNormal = writer.storageImageHandle(currDownNrm.view),
+        .outReservoirGeom = storageOut("reservoirGeomA"),
+        .outReservoirRadiance = storageOut("reservoirRadianceA"),
+        .cacheIndirection = cacheIndir,
+        .cacheClipmaps = cacheClips,
+        .cacheRadiance = cacheRad,
+        .width = width,
+        .height = height,
+        .reservoirWidth = resW,
+        .reservoirHeight = resH,
+        .downsampleFactor = downsampleFactor_,
+        .temporalIndex = temporalIndex,
+        .flags = traceFlags,
+        .padding0 = 0u,
+        .maxTraceDistance = maxTraceDistance_,
+        .maxRayIntensity = maxRayIntensity_,
+        .rayBias = rayBias_,
+        .minSurfaceCacheDistance = minSurfaceCacheDistance_,
+        .padding1 = 0u,
+        .padding2 = 0u,
+    };
+    auto encodedInit = writer.encode(initParams, kLumenReSTIRInitialSampleABI);
+    if (!encodedInit) { return makeError(encodedInit.error()); }
+    std::vector<RenderGraphStageUse> initUses{
+        {"position", Access::TextureSampleRead},
+        {"normal", Access::TextureSampleRead},
+        {"currDownsampledPos", Access::TextureStorageWrite},
+        {"currDownsampledNormal", Access::TextureStorageWrite},
+        {"reservoirGeomA", Access::TextureStorageWrite},
+        {"reservoirRadianceA", Access::TextureStorageWrite},
+    };
+    appendHwrtUses(initUses);
+    appendWrcUses(initUses);
+    stages.push_back({"Initial ReSTIR sampling (Inline RayQuery)", initUses,
+        [&](CommandBuffer& cmd) { return initialSampleKernel_.dispatch(cmd, *encodedInit, resGroupsX, resGroupsY, 1); }});
+
+    // ------------------------------------------------------------------------
+    // Stage 2: Temporal Resampling (writes Temporal History BEFORE Spatial!)
+    // ------------------------------------------------------------------------
+    const ShaderSampledImage histGeomSampled = historyValid
+        ? (runValidation ? sampledOut("reservoirGeomB") : writer.sampledImageHandle(prevResGeom.view))
+        : sampledOut("reservoirGeomA");
+    const ShaderSampledImage histRadSampled = historyValid
+        ? (runValidation ? sampledOut("reservoirRadianceB") : writer.sampledImageHandle(prevResRad.view))
+        : sampledOut("reservoirRadianceA");
+    const ShaderSampledImage prevPosSampled = dynamicReprojection_ ? sampledIn("previousPosition") : sampledIn("position");
+
+    const LumenReSTIRTemporalResampleParams tempParams{
+        .initReservoirGeom = sampledOut("reservoirGeomA"),
+        .initReservoirRadiance = sampledOut("reservoirRadianceA"),
+        .downsampledPos = writer.sampledImageHandle(currDownPos.view),
+        .downsampledNormal = writer.sampledImageHandle(currDownNrm.view),
+        .prevReservoirGeom = histGeomSampled,
+        .prevReservoirRadiance = histRadSampled,
+        .prevDownsampledPos = historyValid ? writer.sampledImageHandle(prevDownPos.view) : writer.sampledImageHandle(currDownPos.view),
+        .prevDownsampledNormal = historyValid ? writer.sampledImageHandle(prevDownNrm.view) : writer.sampledImageHandle(currDownNrm.view),
+        .previousPosition = prevPosSampled,
+        .blueNoiseScalar = writer.sampledImageHandle(blueNoiseScalar_.get()),
+        .view = writer.buffer(viewBuffer),
+        .outReservoirGeom = writer.storageImageHandle(currResGeom.view),
+        .outReservoirRadiance = writer.storageImageHandle(currResRad.view),
+        .width = width,
+        .height = height,
+        .reservoirWidth = resW,
+        .reservoirHeight = resH,
+        .prevReservoirWidth = resW,
+        .prevReservoirHeight = resH,
+        .downsampleFactor = downsampleFactor_,
+        .temporalIndex = temporalIndex,
+        .flags = (historyValid ? kRestirTemporalFlagHistoryValid : 0u) |
+            (dynamicReprojection_ ? kRestirTemporalFlagHasPrevPos : 0u) |
+            (temporalResampling_ ? kRestirTemporalFlagEnabled : 0u),
+        .maxTemporalM = maxTemporalM_,
+        .planeErrorThreshold = resamplingPlaneErrorThreshold_,
+        .normalDotThreshold = normalDotThreshold,
+        .globalLightingFastUpdate = globalLightingFastUpdate,
+        .padding0 = 0u,
+        .padding1 = 0u,
+    };
+    auto encodedTemporal = writer.encode(tempParams, kLumenReSTIRTemporalResampleABI);
+    if (!encodedTemporal) { return makeError(encodedTemporal.error()); }
+    std::vector<RenderGraphStageUse> tempUses{
+        {"reservoirGeomA", Access::TextureSampleRead},
+        {"reservoirRadianceA", Access::TextureSampleRead},
+        {"currDownsampledPos", Access::TextureSampleRead},
+        {"currDownsampledNormal", Access::TextureSampleRead},
+        {"currReservoirGeom", Access::TextureStorageWrite},
+        {"currReservoirRadiance", Access::TextureStorageWrite},
+    };
+    if (dynamicReprojection_) { tempUses.push_back({"previousPosition", Access::TextureSampleRead}); }
+    if (historyValid) {
+        tempUses.push_back({runValidation ? "reservoirGeomB" : "prevReservoirGeom", Access::TextureSampleRead});
+        tempUses.push_back({runValidation ? "reservoirRadianceB" : "prevReservoirRadiance", Access::TextureSampleRead});
+        tempUses.push_back({"prevDownsampledPos", Access::TextureSampleRead});
+        tempUses.push_back({"prevDownsampledNormal", Access::TextureSampleRead});
+    }
+    stages.push_back({"Temporal ReSTIR resampling", tempUses,
+        [&](CommandBuffer& cmd) { return temporalResampleKernel_.dispatch(cmd, *encodedTemporal, resGroupsX, resGroupsY, 1); }});
+
+    // ------------------------------------------------------------------------
+    // Stage 3: Spatial Resampling Ping-Pong (0..4 passes)
+    // ------------------------------------------------------------------------
+    const char* finalGeomName = "currReservoirGeom";
+    const char* finalRadName = "currReservoirRadiance";
+    ShaderSampledImage finalGeomHandle = writer.sampledImageHandle(currResGeom.view);
+    ShaderSampledImage finalRadHandle = writer.sampledImageHandle(currResRad.view);
+
+    std::vector<EncodedParameters> encodedSpatial;
+    std::vector<std::vector<RenderGraphStageUse>> spatialUsesList;
+    encodedSpatial.reserve(numSpatialPasses_);
+    spatialUsesList.reserve(numSpatialPasses_);
+
+    const ShaderBuffer closestHZB = spatialVisibilityMode_ == kRestirVisibilityScreenHZB
+        ? writer.buffer(context.inputBuffer("closestHZB").buffer()) : ShaderBuffer{};
+    const ShaderBuffer traceView = spatialVisibilityMode_ == kRestirVisibilityScreenHZB
+        ? writer.buffer(context.inputBuffer("traceView").buffer()) : ShaderBuffer{};
+
+    for (uint32_t passIndex = 0; passIndex < numSpatialPasses_; ++passIndex) {
+        const bool writeA = (passIndex % 2u) == 0u;
+        const char* outGeomName = writeA ? "reservoirGeomA" : "reservoirGeomB";
+        const char* outRadName  = writeA ? "reservoirRadianceA" : "reservoirRadianceB";
+        const bool isLastPass = (passIndex + 1u) >= numSpatialPasses_;
+        const bool usesHwrt = spatialVisibilityMode_ == kRestirVisibilityHwrtLazy ||
+            (spatialVisibilityMode_ == kRestirVisibilityHwrtFinal && isLastPass);
+
+        const LumenReSTIRSpatialResampleParams spParams{
+            .hwTrace = *hwTrace,
+            .inReservoirGeom = finalGeomHandle,
+            .inReservoirRadiance = finalRadHandle,
+            .downsampledPos = writer.sampledImageHandle(currDownPos.view),
+            .downsampledNormal = writer.sampledImageHandle(currDownNrm.view),
+            .blueNoiseScalar = writer.sampledImageHandle(blueNoiseScalar_.get()),
+            .outReservoirGeom = storageOut(outGeomName),
+            .outReservoirRadiance = storageOut(outRadName),
+            .closestHZB = closestHZB,
+            .traceView = traceView,
+            .width = width,
+            .height = height,
+            .reservoirWidth = resW,
+            .reservoirHeight = resH,
+            .downsampleFactor = downsampleFactor_,
+            .temporalIndex = temporalIndex,
+            .passIndex = passIndex,
+            .numPasses = numSpatialPasses_,
+            .numSamples = numSpatialSamples_,
+            .visibilityMode = spatialVisibilityMode_,
+            .flags = 0u,
+            .kernelRadiusFraction = spatialKernelRadius_,
+            .planeErrorThreshold = resamplingPlaneErrorThreshold_,
+            .normalDotThreshold = normalDotThreshold,
+            .maxSpatialM = std::min(maxTemporalM_ * 8.0f, 512.0f),
+            .rayBias = rayBias_,
+            .screenTraceRelativeDepthThickness = screenTraceRelativeDepthThickness_,
+            .screenOcclusionMaxDistance = screenOcclusionMaxDistance_,
+            .padding0 = 0u,
+        };
+        auto enc = writer.encode(spParams, kLumenReSTIRSpatialResampleABI);
+        if (!enc) { return makeError(enc.error()); }
+        encodedSpatial.push_back(*enc);
+
+        std::vector<RenderGraphStageUse> spUses{
+            {finalGeomName, Access::TextureSampleRead},
+            {finalRadName, Access::TextureSampleRead},
+            {"currDownsampledPos", Access::TextureSampleRead},
+            {"currDownsampledNormal", Access::TextureSampleRead},
+            {outGeomName, Access::TextureStorageWrite},
+            {outRadName, Access::TextureStorageWrite},
+        };
+        if (usesHwrt) { appendHwrtUses(spUses); }
+        if (spatialVisibilityMode_ == kRestirVisibilityScreenHZB) {
+            spUses.push_back({"closestHZB", Access::BufferStorageRead});
+            spUses.push_back({"traceView", Access::BufferStorageRead});
+        }
+        spatialUsesList.push_back(std::move(spUses));
+
+        const size_t stageSlot = encodedSpatial.size() - 1u;
+        stages.push_back({"Spatial ReSTIR resampling", spatialUsesList.back(),
+            [&, stageSlot](CommandBuffer& cmd) {
+                return spatialResampleKernel_.dispatch(cmd, encodedSpatial[stageSlot], resGroupsX, resGroupsY, 1);
+            }});
+
+        finalGeomName = outGeomName;
+        finalRadName = outRadName;
+        finalGeomHandle = sampledOut(outGeomName);
+        finalRadHandle = sampledOut(outRadName);
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 4: Full-Resolution Upsample & Diffuse / RoughSpecular Integration
+    // ------------------------------------------------------------------------
+    const ShaderStorageImage indirectDiffuseOut = storageOut("indirectDiffuse");
+    const ShaderStorageImage indirectIrradianceOut = exportIndirectIrradiance_
+        ? storageOut("indirectIrradiance") : indirectDiffuseOut;
+    const ShaderStorageImage roughSpecOut = roughSpecular_ ? storageOut("roughSpecular") : indirectDiffuseOut;
+    const ShaderStorageImage varianceOut = exportResolveVariance_ ? storageOut("resolveVariance") : ShaderStorageImage{};
+    const ShaderStorageImage debugOut = exportDebug_ ? storageOut("reservoirDebug") : indirectDiffuseOut;
+
+    const LumenReSTIRUpsampleParams upParams{
+        .reservoirGeom = finalGeomHandle,
+        .reservoirRadiance = finalRadHandle,
+        .downsampledPos = writer.sampledImageHandle(currDownPos.view),
+        .downsampledNormal = writer.sampledImageHandle(currDownNrm.view),
+        .position = sampledIn("position"),
+        .normal = sampledIn("normal"),
+        .diffuse = sampledIn("diffuse"),
+        .directColor = sampledIn("directColor"),
+        .specular = roughSpecular_ ? sampledIn("specular") : sampledIn("diffuse"),
+        .blueNoiseScalar = writer.sampledImageHandle(blueNoiseScalar_.get()),
+        .view = writer.buffer(viewBuffer),
+        .outIndirectDiffuse = indirectDiffuseOut,
+        .outIndirectIrradiance = indirectIrradianceOut,
+        .outRoughSpecular = roughSpecOut,
+        .outColor = storageOut("color"),
+        .outResolveVariance = varianceOut,
+        .outDebug = debugOut,
+        .width = width,
+        .height = height,
+        .reservoirWidth = resW,
+        .reservoirHeight = resH,
+        .downsampleFactor = downsampleFactor_,
+        .temporalIndex = temporalIndex,
+        .upsampleMethod = upsampleMethod_,
+        .numSamples = upsampleNumSamples_,
+        .flags = (exportIndirectIrradiance_ ? kRestirUpsampleFlagWriteIrradiance : 0u) |
+            (roughSpecular_ ? kRestirUpsampleFlagWriteRoughSpec : 0u) |
+            (exportResolveVariance_ ? kRestirUpsampleFlagWriteVariance : 0u) |
+            (exportDebug_ ? kRestirUpsampleFlagWriteDebug : 0u) |
+            (fastLightingUpdate_ ? kRestirUpsampleFlagFastUpdate : 0u),
+        .kernelSize = upsampleKernelSize_,
+        .depthWeightScale = upsampleDepthWeightScale_,
+        .normalWeightPower = upsampleNormalWeightPower_,
+        .maxRayIntensity = maxRayIntensity_,
+        .padding0 = 0u,
+        .padding1 = 0u,
+    };
+    auto encodedUpsample = writer.encode(upParams, kLumenReSTIRUpsampleABI);
+    if (!encodedUpsample) { return makeError(encodedUpsample.error()); }
+
+    std::vector<RenderGraphStageUse> upUses{
+        {finalGeomName, Access::TextureSampleRead},
+        {finalRadName, Access::TextureSampleRead},
+        {"currDownsampledPos", Access::TextureSampleRead},
+        {"currDownsampledNormal", Access::TextureSampleRead},
+        {"position", Access::TextureSampleRead},
+        {"normal", Access::TextureSampleRead},
+        {"diffuse", Access::TextureSampleRead},
+        {"directColor", Access::TextureSampleRead},
+        {"indirectDiffuse", Access::TextureStorageWrite},
+        {"color", Access::TextureStorageWrite},
+    };
+    if (roughSpecular_) {
+        upUses.push_back({"specular", Access::TextureSampleRead});
+        upUses.push_back({"roughSpecular", Access::TextureStorageWrite});
+    }
+    if (exportIndirectIrradiance_) { upUses.push_back({"indirectIrradiance", Access::TextureStorageWrite}); }
+    if (exportResolveVariance_) { upUses.push_back({"resolveVariance", Access::TextureStorageWrite}); }
+    if (exportDebug_) { upUses.push_back({"reservoirDebug", Access::TextureStorageWrite}); }
+
+    stages.push_back({"Upsample and integrate ReSTIR diffuse/rough specular", upUses,
+        [&](CommandBuffer& cmd) { return upsampleKernel_.dispatch(cmd, *encodedUpsample, fullGroupsX, fullGroupsY, 1); }});
+
+    if (auto r = context.executeStages(stages, {}, importedTextures); !r) { return r; }
+
+    for (const auto& name : histNames) {
+        if (auto r = history_.publishTextureState(commands, name, HistorySlot::Current, ResourceState::ShaderRead, true); !r) {
+            return r;
+        }
+    }
+    lastContent_ = content;
+    lastFrame_ = context.frameIndex();
+    previousSunIrradianceMax_ = sunIrradianceMax;
+    return {};
+}
+
+} // namespace
+
+std::unique_ptr<RenderGraphPass> createLumenReSTIRGatherPass()
+{
+    return std::make_unique<LumenReSTIRGatherPass>();
+}
+
+} // namespace metallic::render::builtin_pass

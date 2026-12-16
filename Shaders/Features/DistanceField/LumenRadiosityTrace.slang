@@ -4,6 +4,9 @@ import ShaderCore;
 import ParameterRoot;
 import GlobalDistanceField;
 import LumenGlobalRay;
+#ifdef METALLIC_LUMEN_RADIOSITY_HWRT
+import LumenHardwareRayTracing;
+#endif
 import LumenRadiosity;
 import LumenSky;
 
@@ -14,13 +17,31 @@ using Metallic.Lumen;
 // UE 5.7.4 LumenRadiosity.cpp:91–112,946–949. The reference distances are in centimeters.
 static const float kRadiosityMinTraceDistance = 0.10f;
 static const float kRadiositySurfaceBias = 0.05f;
+#ifdef METALLIC_LUMEN_RADIOSITY_HWRT
+static const float kRadiosityHardwareSurfaceBias = 0.01f;
+static const float kRadiosityHardwareMinSurfaceCacheDistance = 0.01f;
 
-// UE 5.7.4 LumenRadiosity.usf:82, opaque Global SDF and unblurred skylight on miss.
+struct HardwareRadiosityTraceParams
+{
+    LumenHardwareTraceBindings hwScene;
+    LumenRadiosityParams lighting;
+#ifndef METALLIC_LUMEN_PERSISTENT_CARDS
+    uint pad0;
+#endif
+};
+#endif
+
+// UE 5.7.4 LumenRadiosity.usf:82, opaque Global SDF (or inline RayQuery HWRT) and unblurred skylight on miss.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void lumenTraceRadiosityMain(uint3 thread : SV_DispatchThreadID)
 {
+#ifdef METALLIC_LUMEN_RADIOSITY_HWRT
+    HardwareRadiosityTraceParams hwParams = getParameters<HardwareRadiosityTraceParams>();
+    LumenRadiosityParams params = hwParams.lighting;
+#else
     LumenRadiosityParams params = getParameters<LumenRadiosityParams>();
+#endif
     uint2 atlasCoord;
     if (!getRadiosityDispatchTexel(params, thread, 1u, atlasCoord)) {
         return;
@@ -39,6 +60,29 @@ void lumenTraceRadiosityMain(uint3 thread : SV_DispatchThreadID)
             float3 worldNormal = texel.worldNormal;
             float2 probeTexelCenter = radiosityProbeTexelCenter(params, texel);
             float3 worldRayDirection = radiosityRay(texel, traceTexelCoord, probeTexelCenter).xyz;
+#ifdef METALLIC_LUMEN_RADIOSITY_HWRT
+            const float normalCosine = saturate(dot(worldNormal, worldRayDirection));
+            const float hardwareBias = kRadiosityHardwareSurfaceBias * (1.0f + (1.0f - normalCosine));
+            LumenHardwareRayInput rayInput;
+            rayInput.origin = worldPosition + worldNormal * hardwareBias;
+            rayInput.tMin = 0.0f;
+            rayInput.direction = worldRayDirection;
+            rayInput.tMax = params.maxTraceDistance;
+            rayInput.surfaceCacheBias = 0.0f;
+            rayInput.minSurfaceCacheDistance = kRadiosityHardwareMinSurfaceCacheDistance;
+            rayInput.instanceMask = 0xffu;
+            rayInput.avoidSelfIntersections = true;
+            rayInput.sampleSurfaceCache = true;
+            LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(hwParams.hwScene);
+            LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(hwScene, rayInput);
+            if (hit.bHit) {
+                radiance = hit.radiance;
+                traceClass = kGlobalDistanceFieldHit;
+            } else {
+                radiance = sampleLumenSky(params.sky, worldRayDirection, float(kRadiosityRayResolution));
+                traceClass = 0u;
+            }
+#else
             worldPosition += worldNormal * kRadiositySurfaceBias;
             float3 samplePosition = worldPosition + kRadiositySurfaceBias * worldRayDirection;
             LumenGlobalTraceRay ray = {float4(samplePosition, kRadiosityMinTraceDistance),
@@ -52,6 +96,7 @@ void lumenTraceRadiosityMain(uint3 thread : SV_DispatchThreadID)
             } else {
                 radiance = sampleLumenSky(params.sky, worldRayDirection, float(kRadiosityRayResolution));
             }
+#endif
             float maxLighting = max(radiance.x, max(radiance.y, radiance.z));
             if (maxLighting > params.maxRayIntensity) {
                 radiance *= params.maxRayIntensity / maxLighting;

@@ -2011,3 +2011,5 @@ std::unique_ptr<RenderGraphPass> createLumenScreenProbeGatherPass()
 }
 
 } // namespace metallic::render::builtin_pass
+
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenReSTIRGatherPass.inl"

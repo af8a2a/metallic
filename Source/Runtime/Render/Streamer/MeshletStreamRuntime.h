@@ -549,6 +549,38 @@ struct MeshletStreamDeferredGPUResourcesView {
     }
 };
 
+enum MeshletStreamInstanceMetaFlags : uint32_t {
+    kMeshletStreamInstanceDoubleSided = 1u << 0,
+    kMeshletStreamInstanceAlphaMasked = 1u << 1,
+    kMeshletStreamInstanceAlphaBlend  = 1u << 2,
+    kMeshletStreamInstanceVisible     = 1u << 3,
+    kMeshletStreamInstanceCastShadow  = 1u << 4,
+    kMeshletStreamInstanceMoving      = 1u << 5,
+};
+
+struct MeshletStreamInstanceMeta {
+    uint32_t objectId = UINT32_MAX;
+    uint32_t flags = 0;
+};
+static_assert(sizeof(MeshletStreamInstanceMeta) == 8);
+
+struct MeshletStreamRayTracingView {
+    MeshletStreamDeferredGPUResourcesView stream;
+    Buffer* instanceMetaBuffer = nullptr;
+    uint32_t instanceMetaCount = 0;
+    bool gpuSceneOpaqueClassified = false;
+    bool hasTessellationSidecar = false;
+    bool hasGroomInstance = false;
+
+    bool valid() const
+    {
+        return stream.pageBuffer != nullptr &&
+            stream.pageTableBuffer != nullptr &&
+            instanceMetaBuffer != nullptr &&
+            instanceMetaCount != 0;
+    }
+};
+
 struct MeshletStreamUserPush {
     uint32_t pageBuffer = 0;
     uint32_t activeGroupBuffer = 0;
@@ -797,6 +829,11 @@ public:
         const scene::Scene& scene,
         std::span<const uint32_t> runtimeRenderNodeIndices,
         std::string& log, CPUProfileScope* profile = nullptr);
+    Result<> syncInstanceMeta(
+        const scene::Scene& scene,
+        std::span<const uint32_t> runtimeRenderNodeIndices,
+        uint64_t frameIndex,
+        std::string& log);
     struct DynamicInstanceTransformOverride {
         uint32_t renderNodeIndex = 0u;
         float4x4 worldMatrix = float4x4::Identity();
@@ -868,6 +905,7 @@ public:
     Result<> cmdPrepareVisibility(CommandBuffer& commandBuffer);
     Result<> cmdPrepareDeferred(CommandBuffer& commandBuffer);
     MeshletStreamDeferredGPUResourcesView deferredGpuResources() const;
+    MeshletStreamRayTracingView rayTracingStreamView(bool hasGroomInstance = false) const;
     MeshletStreamShadowGeometryView shadowGeometryResources() const;
     // Consume after the frame's page publication, including after cmdEndFrame.
     // Does not change the primary view's traversal/cut or issue stream requests.
@@ -1048,6 +1086,19 @@ private:
     std::unique_ptr<Buffer> rasterBindingsBuffer_;
     std::unique_ptr<Buffer> fallbackViewConstantsBuffer_;
     std::vector<ResidentPageFrame> residentPageFrames_;
+    std::vector<std::unique_ptr<Buffer>> instanceMetaBuffers_;
+    uint32_t instanceMetaSlot_ = 0;
+    uint32_t instanceMetaCount_ = 0;
+    uint64_t instanceMetaSceneIdentity_ = 0;
+    uint64_t instanceMetaStructuralRevision_ = 0;
+    uint64_t instanceMetaContentRevision_ = 0;
+    uint64_t instanceMetaTransformRevision_ = 0;
+    uint64_t instanceMetaVisibilityRevision_ = 0;
+    uint64_t instanceMetaRegionRevision_ = 0;
+    uint64_t instanceMetaLastFrameIndex_ = UINT64_MAX;
+    bool instanceMetaValid_ = false;
+    bool instanceMetaHadMoving_ = false;
+    std::vector<uint64_t> instanceMetaTransformRevisions_;
     std::unique_ptr<Buffer> instanceBuffer_;
     std::unique_ptr<Buffer> rasterInstanceCandidatesBuffer_;
     std::unique_ptr<Buffer> primitiveBuffer_;

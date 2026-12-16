@@ -771,8 +771,11 @@ bool traceSurfaceCacheHardwareSunShadow(RaytracingAccelerationStructure scene, f
     ray.TMin = 0.0f;
     ray.TMax = min(kMaxCardShadowTraceDistance, maxDistance);
 
-    // Do not cull front-facing triangles so thin / single-sided geometry casts crisp sun shadows (UE6 DL-04).
-    const uint rayFlags = RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    // Match UE6 LumenSceneDirectLightingHardwareRayTracing.usf (ForceTwoSided=0 -> RAY_FLAG_CULL_FRONT_FACING_TRIANGLES)
+    // and traceSurfaceCacheHardwareShadow: in Vulkan CW=front convention, culling front-facing triangles prevents
+    // coarse Surface Cache card texels from self-shadowing while still hitting CCW glTF occluder entry faces.
+    const uint rayFlags = RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES |
+        RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
     RayQuery<rayFlags> query;
     query.TraceRayInline(scene, rayFlags, 0xffu, ray);
     while (query.Proceed()) {}
@@ -909,10 +912,12 @@ void surfaceCacheShadowedLightingMain(uint3 threadID : SV_DispatchThreadID)
     Texture2D<float4> normalAtlas = resolveUniform(params.normal);
     float3 worldNormal = decodeSurfaceCacheNormal(card, normalAtlas.Load(int3(texel, 0)).xy);
 
+#if !defined(METALLIC_SURFACE_CACHE_HARDWARE_ONLY_SHADOWS)
     StructuredBuffer<GlobalDistanceFieldDomain> domains = resolveUniform(params.domains);
     QuantizedGlobalDistanceFieldSampler distanceField = {resolveUniform(params.pageTable),
         resolveUniform(params.pageAtlas), resolveUniform(params.coarseMip), resolveUniform(params.distanceSampler),
         domains[0], 0u};
+#endif
     PunctualLightSample sun;
     sun.direction = params.lightDirection.xyz;
     sun.illuminance = surfaceCacheSunIrradiance(params.atmosphere, params.illuminance.xyz, worldPosition);
@@ -920,7 +925,14 @@ void surfaceCacheShadowedLightingMain(uint3 threadID : SV_DispatchThreadID)
 #if defined(METALLIC_SURFACE_CACHE_HARDWARE_RAY_QUERY)
     RaytracingAccelerationStructure scene = resolveAccelerationStructure(params.scene);
 #endif
-#if defined(METALLIC_SURFACE_CACHE_HARDWARE_SUN_SHADOWS)
+#if defined(METALLIC_SURFACE_CACHE_HARDWARE_ONLY_SHADOWS)
+    const float sunCosine = saturate(dot(worldNormal, sun.direction));
+    float3 directLighting = sun.illuminance * sunCosine;
+    if (params.sunCastsShadow != 0u && any(directLighting > 0.0f) &&
+        traceSurfaceCacheHardwareSunShadow(scene, worldPosition, sun.direction, kMaxCardShadowTraceDistance, sunCosine)) {
+        directLighting = float3(0.0f);
+    }
+#elif defined(METALLIC_SURFACE_CACHE_HARDWARE_SUN_SHADOWS)
     const bool isFarFieldCard = (card.metadata.w & 1u) != 0u;
     float3 directLighting = hardwareShadowedSurfaceCacheSun(scene, distanceField, domains, params.clipmapCount,
         worldPosition, worldNormal, sun, params.sunCastsShadow != 0u,

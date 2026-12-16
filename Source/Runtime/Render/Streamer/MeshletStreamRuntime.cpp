@@ -1467,6 +1467,35 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         }
     }
 
+    instanceMetaBuffers_.clear();
+    instanceMetaBuffers_.resize(std::max(desc.queuedFrameCount, 3u));
+    const uint64_t instanceMetaBytes = std::max<uint64_t>(
+        static_cast<uint64_t>(asset_.instanceCount()) * sizeof(MeshletStreamInstanceMeta),
+        sizeof(MeshletStreamInstanceMeta));
+    for (std::unique_ptr<Buffer>& metaBuffer : instanceMetaBuffers_) {
+        result = createHostStorageBuffer(
+            device,
+            instanceMetaBytes,
+            metaBuffer,
+            log,
+            "MeshletStreamRuntime HWRT instance meta");
+        if (!result) {
+            return result;
+        }
+    }
+    instanceMetaSlot_ = 0;
+    instanceMetaCount_ = static_cast<uint32_t>(asset_.instanceCount());
+    instanceMetaSceneIdentity_ = 0;
+    instanceMetaStructuralRevision_ = 0;
+    instanceMetaContentRevision_ = 0;
+    instanceMetaTransformRevision_ = 0;
+    instanceMetaVisibilityRevision_ = 0;
+    instanceMetaRegionRevision_ = 0;
+    instanceMetaLastFrameIndex_ = UINT64_MAX;
+    instanceMetaValid_ = false;
+    instanceMetaHadMoving_ = false;
+    instanceMetaTransformRevisions_.clear();
+
     if (uint64_t(desc.rasterMaterialTextureCapacity) + 4u > device.capabilities().maxBindlessSampledImages) {
         log = "Stream raster material textures exceed the device descriptor capacity";
         return makeError(Error::Unsupported);
@@ -1887,6 +1916,151 @@ Result<> MeshletStreamRuntime::createFallbackBuildWorkspace(Device& device, std:
         }
     }
     return {};
+}
+
+Result<> MeshletStreamRuntime::syncInstanceMeta(
+    const scene::Scene& scene,
+    std::span<const uint32_t> runtimeRenderNodeIndices,
+    uint64_t frameIndex,
+    std::string& log)
+{
+    if (!ready() || !scene.valid() || instanceMetaBuffers_.empty()) {
+        log = "MeshletStreamRuntime is not ready for HWRT instance metadata sync.";
+        return makeError(Error::InvalidArgument);
+    }
+    const std::span<const scene::MeshletStreamInstanceInfo> instances = asset_.instances();
+    if (runtimeRenderNodeIndices.size() != instances.size()) {
+        log = "MeshletStreamRuntime HWRT instance metadata mapping does not match stream instances.";
+        return makeError(Error::InvalidArgument);
+    }
+
+    const uint64_t sceneIdentity = scene.resourceIdentity();
+    const uint64_t structuralRevision = scene.sceneGraph().structuralRevision();
+    const uint64_t contentRevision = scene.contentRevision();
+    const uint64_t transformRevision = scene.transformRevision();
+    const uint64_t visibilityRevision = scene.visibilityRevision();
+    const uint64_t regionRevision = regionPublicationRevision_;
+
+    const bool sameInputs = instanceMetaValid_ &&
+        instanceMetaSceneIdentity_ == sceneIdentity &&
+        instanceMetaStructuralRevision_ == structuralRevision &&
+        instanceMetaContentRevision_ == contentRevision &&
+        instanceMetaTransformRevision_ == transformRevision &&
+        instanceMetaVisibilityRevision_ == visibilityRevision &&
+        instanceMetaRegionRevision_ == regionRevision &&
+        instanceMetaCount_ == static_cast<uint32_t>(instances.size());
+
+    if (sameInputs && (frameIndex == instanceMetaLastFrameIndex_ || !instanceMetaHadMoving_)) {
+        instanceMetaLastFrameIndex_ = frameIndex;
+        return {};
+    }
+
+    const bool comparePreviousMotion = instanceMetaValid_ &&
+        instanceMetaSceneIdentity_ == sceneIdentity &&
+        instanceMetaStructuralRevision_ == structuralRevision &&
+        instanceMetaTransformRevisions_.size() == instances.size() &&
+        frameIndex != instanceMetaLastFrameIndex_;
+
+    std::vector<MeshletStreamInstanceMeta> records(instances.size());
+    std::vector<uint64_t> nextTransformRevisions(instances.size(), 0);
+    const auto renderNodes = scene.renderNodes();
+    const auto renderPrimitives = scene.renderPrimitives();
+    const auto materials = scene.materials();
+    bool anyMoving = false;
+
+    for (size_t index = 0; index < instances.size(); ++index) {
+        const uint32_t runtimeRenderNodeIndex = runtimeRenderNodeIndices[index];
+        if (runtimeRenderNodeIndex >= renderNodes.size()) {
+            log = "MeshletStreamRuntime HWRT instance metadata render-node index out of range.";
+            return makeError(Error::InvalidArgument);
+        }
+        const scene::RenderNode& renderNode = renderNodes[runtimeRenderNodeIndex];
+        nextTransformRevisions[index] = renderNode.transformRevision;
+
+        int32_t materialIndex = renderNode.materialIndex;
+        if (materialIndex < 0 && renderNode.renderPrimitiveIndex >= 0 &&
+            static_cast<size_t>(renderNode.renderPrimitiveIndex) < renderPrimitives.size()) {
+            materialIndex = renderPrimitives[static_cast<size_t>(renderNode.renderPrimitiveIndex)].materialIndex;
+        }
+
+        uint32_t flags = 0;
+        const bool visible = renderNode.visible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0);
+        if (visible) {
+            flags |= kMeshletStreamInstanceVisible;
+        }
+        bool isBlend = false;
+        if (materialIndex >= 0 && static_cast<size_t>(materialIndex) < materials.size()) {
+            const scene::RenderMaterial& material = materials[static_cast<size_t>(materialIndex)];
+            if (material.doubleSided) {
+                flags |= kMeshletStreamInstanceDoubleSided;
+            }
+            if (material.alphaMode == "MASK") {
+                flags |= kMeshletStreamInstanceAlphaMasked;
+            } else if (material.alphaMode == "BLEND") {
+                flags |= kMeshletStreamInstanceAlphaBlend;
+                isBlend = true;
+            }
+        }
+        if (visible && !isBlend) {
+            flags |= kMeshletStreamInstanceCastShadow;
+        }
+        if (comparePreviousMotion && renderNode.transformRevision != instanceMetaTransformRevisions_[index]) {
+            flags |= kMeshletStreamInstanceMoving;
+            anyMoving = true;
+        }
+
+        records[index] = MeshletStreamInstanceMeta{
+            .objectId = static_cast<uint32_t>(renderNode.object),
+            .flags = flags,
+        };
+    }
+
+    const uint32_t nextSlot = instanceMetaValid_
+        ? static_cast<uint32_t>((instanceMetaSlot_ + 1u) % instanceMetaBuffers_.size())
+        : 0u;
+    Buffer* targetBuffer = instanceMetaBuffers_[nextSlot].get();
+    if (targetBuffer == nullptr) {
+        log = "MeshletStreamRuntime HWRT instance metadata buffer is null.";
+        return makeError(Error::Failure);
+    }
+    if (!records.empty()) {
+        const Result<> uploadResult = updateHostBuffer(
+            *targetBuffer,
+            records.data(),
+            static_cast<uint64_t>(records.size()) * sizeof(MeshletStreamInstanceMeta));
+        if (!uploadResult) {
+            log = "Failed to upload MeshletStreamRuntime HWRT instance metadata.";
+            return uploadResult;
+        }
+    }
+
+    instanceMetaSlot_ = nextSlot;
+    instanceMetaCount_ = static_cast<uint32_t>(records.size());
+    instanceMetaSceneIdentity_ = sceneIdentity;
+    instanceMetaStructuralRevision_ = structuralRevision;
+    instanceMetaContentRevision_ = contentRevision;
+    instanceMetaTransformRevision_ = transformRevision;
+    instanceMetaVisibilityRevision_ = visibilityRevision;
+    instanceMetaRegionRevision_ = regionRevision;
+    instanceMetaLastFrameIndex_ = frameIndex;
+    instanceMetaValid_ = true;
+    instanceMetaHadMoving_ = anyMoving;
+    instanceMetaTransformRevisions_ = std::move(nextTransformRevisions);
+    return {};
+}
+
+MeshletStreamRayTracingView MeshletStreamRuntime::rayTracingStreamView(bool hasGroomInstance) const
+{
+    MeshletStreamRayTracingView view{};
+    view.stream = deferredGpuResources();
+    if (instanceMetaValid_ && instanceMetaSlot_ < instanceMetaBuffers_.size()) {
+        view.instanceMetaBuffer = instanceMetaBuffers_[instanceMetaSlot_].get();
+        view.instanceMetaCount = instanceMetaCount_;
+    }
+    view.gpuSceneOpaqueClassified = gpuSceneInstanceHandle_.valid();
+    view.hasTessellationSidecar = tessellation_ != nullptr;
+    view.hasGroomInstance = hasGroomInstance;
+    return view;
 }
 
 

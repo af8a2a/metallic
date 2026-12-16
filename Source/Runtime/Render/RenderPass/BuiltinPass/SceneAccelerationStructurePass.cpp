@@ -169,6 +169,18 @@ public:
             if (!result) { return result; }
         }
 
+        const scene::Scene* activeScene =
+            (context.preparedScene() && context.preparedScene()->sourceScene)
+                ? context.preparedScene()->sourceScene
+                : (context.world() ? context.world()->scene() : context.runtimeScene());
+        const uint64_t sceneIdentity = activeScene ? activeScene->resourceIdentity() : 0;
+        const auto publishStream = [&](RayTracingAccelerationStructure* publishedTlas, bool groomMerged) {
+            if (auto* gpuScene = context.subsystem<GPUSceneSubsystem>()) {
+                gpuScene->publishRayTracingStream(publishedTlas, context.frameIndex(), sceneIdentity,
+                    geometry_->rayTracingStreamView(groomMerged));
+            }
+        };
+
         const auto* groomSubsystem = context.subsystem<GroomSubsystem>();
         const bool hasGroom = groomCurveMode_ != "off" &&
             groomSubsystem != nullptr &&
@@ -176,6 +188,7 @@ public:
             geometry_->tlasInstanceBuffer() != nullptr &&
             geometry_->tlasInstanceCount() > 0u;
         if (!hasGroom) {
+            publishStream(geometry_->accelerationStructure(), false);
             return context.publishAccelerationStructure("accelerationStructure", geometry_->accelerationStructure());
         }
 
@@ -411,6 +424,7 @@ public:
             mergedTlasSceneInstCount_ = sceneInstCount;
         }
 
+        publishStream(mergedTlas_.get(), true);
         return context.publishAccelerationStructure("accelerationStructure", mergedTlas_.get());
     }
 

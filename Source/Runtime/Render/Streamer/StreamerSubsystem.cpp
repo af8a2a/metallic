@@ -519,6 +519,8 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
             preparePhase.next("Stream runtime scene sync");
             auto result = stream.syncRuntimeScene(*scene, renderNodes, log, prepareWork);
             if (!result) { return result; }
+            result = stream.syncInstanceMeta(*scene, renderNodes, context.frameIndex(), log);
+            if (!result) { return result; }
 
         }
         preparePhase.next("Stream GPUScene mapping sync");

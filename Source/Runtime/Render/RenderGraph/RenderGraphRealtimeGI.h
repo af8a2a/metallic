@@ -41,10 +41,15 @@ inline bool usesSceneRealtimeGI(const RenderGraph& graph)
 
 inline bool sceneRealtimeGIAllowsPhysicalAtmosphere(const RenderGraph& graph)
 {
-    const auto* reflections = graph.findNode("Reflections");
-    if (!reflections) { return false; }
-    const auto allowed = reflections->properties.find("allowPhysicalAtmosphere");
-    return allowed != reflections->properties.end() && *allowed == true;
+    if (const auto* reflections = graph.findNode("Reflections")) {
+        const auto allowed = reflections->properties.find("allowPhysicalAtmosphere");
+        if (allowed != reflections->properties.end() && *allowed == true) { return true; }
+    }
+    if (const auto* gather = graph.findNode("Gather"); gather && gather->type == "LumenReSTIRGatherPass") {
+        const auto allowed = gather->properties.find("allowPhysicalAtmosphere");
+        return allowed != gather->properties.end() && *allowed == true;
+    }
+    return false;
 }
 
 inline uint64_t realtimeGISceneIdentity(const scene::Scene* scene, const RenderWorld& world,
@@ -67,10 +72,21 @@ inline RenderGraphProperties applyRealtimeGIProperties(const RenderGraphNode& no
 inline bool resolveSceneRealtimeGI(RenderGraph& graph, const scene::Scene* scene, RealtimeGIProperties& overrides,
     std::string& log)
 {
-    for (std::string_view name : kRealtimeGIPasses) {
-        if (!graph.findNode(name)) {
-            log = "Scene realtime GI requires pass '" + std::string(name) + "'";
-            return false;
+    const auto* gatherNode = graph.findNode("Gather");
+    const bool hardwareReSTIR = gatherNode && gatherNode->type == "LumenReSTIRGatherPass";
+    if (hardwareReSTIR) {
+        for (std::string_view name : {"SurfaceCache", "Radiosity", "Gather", "Temporal"}) {
+            if (!graph.findNode(name)) {
+                log = "Scene realtime GI (HWRT ReSTIR) requires pass '" + std::string(name) + "'";
+                return false;
+            }
+        }
+    } else {
+        for (std::string_view name : kRealtimeGIPasses) {
+            if (!graph.findNode(name)) {
+                log = "Scene realtime GI requires pass '" + std::string(name) + "'";
+                return false;
+            }
         }
     }
 
@@ -81,37 +97,44 @@ inline bool resolveSceneRealtimeGI(RenderGraph& graph, const scene::Scene* scene
             for (const auto& path : value) { result.push_back(path.generic_string()); }
             return result;
         };
-        const auto* gdfNode = graph.findNode("GlobalDistanceFieldPages");
-        auto& gdf = overrides[gdfNode->id];
-        const auto bounds = scene->bounds();
-        const auto center = bounds.center();
-        gdf = {{"distanceFieldPaths", paths(gi.distanceFieldPaths)},
-            {"center", gi.center.value_or(std::array<double, 3>{center.x, center.y, center.z})},
-            {"extent", gi.extent.value_or(std::max(bounds.radius(), 1.0f))}};
-        if (gi.clipmapCount && !gdfNode->properties.contains("clipmapCount")) {
-            gdf["clipmapCount"] = *gi.clipmapCount;
+        if (const auto* gdfNode = graph.findNode("GlobalDistanceFieldPages")) {
+            auto& gdf = overrides[gdfNode->id];
+            const auto bounds = scene->bounds();
+            const auto center = bounds.center();
+            gdf = {{"distanceFieldPaths", paths(gi.distanceFieldPaths)},
+                {"center", gi.center.value_or(std::array<double, 3>{center.x, center.y, center.z})},
+                {"extent", gi.extent.value_or(std::max(bounds.radius(), 1.0f))}};
+            if (gi.clipmapCount && !gdfNode->properties.contains("clipmapCount")) {
+                gdf["clipmapCount"] = *gi.clipmapCount;
+            }
         }
         overrides[graph.findNode("SurfaceCache")->id] = {{"meshCardPaths", paths(gi.meshCardPaths)}};
-        const bool detail = !gi.detailDistanceFieldPaths.empty();
-        overrides[graph.findNode("Reflections")->id] = {{"detailTracing", detail},
-            {"detailDistanceFieldPaths", paths(gi.detailDistanceFieldPaths)}};
-        if (!detail) {
-            for (const auto& edge : graph.edges()) {
-                if (edge.dstPass == "Reflections" && edge.dstField == "detailDepth") {
-                    graph.removeEdge(edge.id);
-                    break;
+        if (const auto* reflectionsNode = graph.findNode("Reflections")) {
+            const bool detail = !gi.detailDistanceFieldPaths.empty();
+            overrides[reflectionsNode->id] = {{"detailTracing", detail},
+                {"detailDistanceFieldPaths", paths(gi.detailDistanceFieldPaths)}};
+            if (!detail) {
+                for (const auto& edge : graph.edges()) {
+                    if (edge.dstPass == "Reflections" && edge.dstField == "detailDepth") {
+                        graph.removeEdge(edge.id);
+                        break;
+                    }
                 }
             }
         }
     } else {
         std::vector<std::string> consumers;
-        const std::string_view composedPass = graph.findNode("ReflectionComposite") ? "ReflectionComposite" : "Reflections";
+        const std::string_view composedPass = graph.findNode("ReflectionComposite")
+            ? "ReflectionComposite"
+            : (graph.findNode("Reflections") ? "Reflections" : "Temporal");
         for (const auto& edge : graph.edges()) {
             if (edge.srcPass == composedPass && edge.srcField == "color") {
                 consumers.push_back(makeRenderGraphFieldName(edge.dstPass, edge.dstField));
             }
         }
-        for (std::string_view name : kRealtimeGIPasses) { graph.removeNode(graph.findNode(name)->id); }
+        for (std::string_view name : kRealtimeGIPasses) {
+            if (const auto* node = graph.findNode(name)) { graph.removeNode(node->id); }
+        }
         for (std::string_view name : kOptionalRealtimeGIPasses) {
             if (const auto* node = graph.findNode(name)) { graph.removeNode(node->id); }
         }

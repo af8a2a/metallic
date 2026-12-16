@@ -1120,6 +1120,10 @@ public:
         }
         gpuSceneSubsystem->publishVisibilityStream(gpuSceneView_, context.frameIndex(), sceneResourceIdentity_,
             streamEnabled_ ? streamRuntime_->deferredGpuResources() : MeshletStreamDeferredGPUResourcesView{});
+        if (streamEnabled_ && streamRuntime_->tlasReady()) {
+            gpuSceneSubsystem->publishRayTracingStream(streamRuntime_->accelerationStructure(),
+                context.frameIndex(), sceneResourceIdentity_, streamRuntime_->rayTracingStreamView(false));
+        }
         auto shadowGeometry = streamEnabled_ ? streamRuntime_->shadowGeometryResources() : MeshletStreamShadowGeometryView{};
         shadowGeometry.owner = streamEnabled_ ? streamRuntime_ : nullptr;
         gpuSceneSubsystem->publishShadowGeometry(gpuSceneView_, context.frameIndex(), sceneResourceIdentity_,

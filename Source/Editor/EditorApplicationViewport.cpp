@@ -1326,6 +1326,7 @@ void EditorApplication::drawLumenDebugViews()
     const auto* scene = findPass("LumenSceneVisualizePass");
     const auto* probes = findPass("LumenProbeVisualizePass");
     const auto* gather = findPass("LumenScreenProbeGatherPass");
+    if (gather == nullptr) { gather = findPass("LumenReSTIRGatherPass"); }
     const auto* temporal = findPass("LumenTemporalGatherPass");
     const auto* reflections = findPass("LumenReflectionPass");
     const auto* radianceCache = findPass("LumenRadianceCachePass");
@@ -1459,7 +1460,16 @@ void EditorApplication::drawLumenDebugViews()
 
     if (gather != nullptr || temporal != nullptr || reflections != nullptr) {
         ImGui::SeparatorText("Gather, Temporal & Reflections");
-        view(gather, "indirectDiffuse", "Final Gather");
+        const bool restirGather = gather != nullptr && gather->type == "LumenReSTIRGatherPass";
+        view(gather, "indirectDiffuse", restirGather ? "ReSTIR Final Gather" : "Final Gather");
+        if (restirGather && lumenPassHasOutput(gather, "resolveVariance")) {
+            view(gather, "resolveVariance", "ReSTIR Resolve Variance",
+                "Spatial/upsample Welford relative variance feeding Temporal bilateral filtering.");
+        }
+        if (restirGather && lumenPassHasOutput(gather, "reservoirDebug")) {
+            view(gather, "reservoirDebug", "ReSTIR Debug (HitDist / M / Variance)",
+                "R=HitDistance/MaxDist, G=Reservoir M/MaxM, B=Luminance.");
+        }
         view(temporal, "indirectDiffuse", "Temporal GI");
         if (temporal != nullptr && lumenPassHasOutput(temporal, "fastUpdateAmount")) {
             view(temporal, "fastUpdateAmount", "Fast Update Amount",

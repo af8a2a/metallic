@@ -106,6 +106,8 @@ void registerBuiltInRenderGraphPasses()
         []() { return builtin_pass::createLumenReflectionCompositePass(); });
     registerRenderGraphPassType("LumenScreenProbeGatherPass", "Gather single-bounce Surface Cache lighting for visible diffuse receivers",
         []() { return builtin_pass::createLumenScreenProbeGatherPass(); });
+    registerRenderGraphPassType("LumenReSTIRGatherPass", "Gather hardware ray-traced Surface Cache lighting via Inline RayQuery and ReSTIR GI",
+        []() { return builtin_pass::createLumenReSTIRGatherPass(); });
     registerRenderGraphPassType("LumenScreenProbePlacementPass", "Place a compact screen probe atlas for Final Gather and World Radiance Cache",
         []() { return builtin_pass::createLumenScreenProbePlacementPass(); });
     registerRenderGraphPassType("LumenScreenTraceSetupPass", "Build the current closest depth hierarchy and retain screen trace history",

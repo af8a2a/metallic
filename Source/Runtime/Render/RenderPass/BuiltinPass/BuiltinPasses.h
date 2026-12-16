@@ -29,6 +29,7 @@ std::unique_ptr<RenderGraphPass> createLumenGlobalTracingPass();
 std::unique_ptr<RenderGraphPass> createLumenReflectionPass();
 std::unique_ptr<RenderGraphPass> createLumenReflectionCompositePass();
 std::unique_ptr<RenderGraphPass> createLumenScreenProbeGatherPass();
+std::unique_ptr<RenderGraphPass> createLumenReSTIRGatherPass();
 std::unique_ptr<RenderGraphPass> createLumenScreenProbePlacementPass();
 std::unique_ptr<RenderGraphPass> createLumenScreenTraceSetupPass();
 std::unique_ptr<RenderGraphPass> createLumenTemporalGatherPass();

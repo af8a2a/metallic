@@ -64,6 +64,10 @@ struct LumenTemporalGatherParams
     ResourceHandle<FullPrecisionTexture> temporalHistoryGeometry;
     uint publishTemporalHistory;
     float globalLightingFastUpdate;
+    float neighborhoodClampGamma;
+    ResourceHandle<Texture2D<float>> resolveVariance;
+    ResourceHandle<Texture2D<float>> previousResolveVariance;
+    ResourceHandle<RWTexture2D<float>> currentResolveVariance;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> roughSpecular;
     ResourceHandle<Texture2D<float4>> previousRoughSpecular;
@@ -100,7 +104,9 @@ struct LumenHistoryFixParams
     ResourceHandle<Texture2D<uint>> tempShortRangeAO;
     ResourceHandle<PackedShortRangeAOTexture> shortRangeAO;
     ResourceHandle<PackedShortRangeAOTexture> currentShortRangeAO;
-    uint padding0;
+    ResourceHandle<Texture2D<float>> resolveVariance;
+    float bilateralVarianceThreshold;
+    float bilateralStrongVarianceThreshold;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> tempRoughSpecular;
     ResourceHandle<DiffuseTexture> roughSpecularOutput;
@@ -352,16 +358,80 @@ float3 quantizeHistoryLighting(float3 lighting, float randomScalar)
 #endif
 }
 
+#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP) || defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+float temporalLuminance(float3 color)
+{
+    return dot(max(color, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+float3 temporalKarisTonemap(float3 color)
+{
+    float3 c = max(color, 0.0f);
+    return c / (1.0f + temporalLuminance(c));
+}
+
+float3 temporalKarisInverseTonemap(float3 color)
+{
+    float3 c = max(color, 0.0f);
+    return c / max(1.0f - temporalLuminance(c), 1e-4f);
+}
+#endif
+
+#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
+float3 clampHistoryTo3x3Neighborhood(Texture2D<float4> currentTex, Texture2D<float4> position,
+    Texture2D<float4> normalTex, uint2 pixel, uint2 viewSize, float3 surfaceNormal, float gamma,
+    float3 centerColor, float3 historyColor)
+{
+    float3 centerT = temporalKarisTonemap(centerColor);
+    float3 m1 = centerT;
+    float3 m2 = centerT * centerT;
+    float count = 1.0f;
+    const int2 maxCoord = int2(viewSize) - 1;
+    [unroll]
+    for (int oy = -1; oy <= 1; ++oy) {
+        [unroll]
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (ox == 0 && oy == 0) { continue; }
+            int2 nc = clamp(int2(pixel) + int2(ox, oy), int2(0), maxCoord);
+            int3 nTexel = int3(nc, 0);
+            float4 nPos = position.Load(nTexel);
+            if (nPos.w <= 0.0f) { continue; }
+            float3 nNorm = normalize(normalTex.Load(nTexel).xyz);
+            if (dot(nNorm, surfaceNormal) < 0.5f) { continue; }
+            float3 sampleT = temporalKarisTonemap(currentTex.Load(nTexel).rgb);
+            m1 += sampleT;
+            m2 += sampleT * sampleT;
+            count += 1.0f;
+        }
+    }
+    if (count < 2.0f) {
+        return historyColor;
+    }
+    float invCount = 1.0f / count;
+    float3 mean = m1 * invCount;
+    float3 stdDev = sqrt(max(m2 * invCount - mean * mean, 0.0f));
+    float g = max(gamma, 0.5f);
+    float3 boxMin = max(mean - g * stdDev, 0.0f);
+    float3 boxMax = min(mean + g * stdDev, 0.9999f);
+    float3 clampedT = clamp(temporalKarisTonemap(historyColor), boxMin, boxMax);
+    return temporalKarisInverseTonemap(clampedT);
+}
+#endif
+
 // UE 5.7.4 StochasticLightingTileClassification.usf, the opaque linear-depth branch.
 // With instance motion, the previous world point supplies the same two values
 // as GetHistoryScreenPosition: previous screen UV and previous scene depth.
-void accumulateLighting(LumenTemporalGatherParams params, float3 worldPosition, float3 previousWorldPosition,
+void accumulateLighting(LumenTemporalGatherParams params, uint2 pixel, float3 worldPosition, float3 previousWorldPosition,
     float3 normal, float4 newDiffuseLighting, float randomScalar,
+    Texture2D<float4> position, Texture2D<float4> normalTex, Texture2D<float4> indirectDiffuse,
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
     inout half4 outShortRangeAO, uint2 shortRangeAOSharedCoord, bool validReconstruction,
 #endif
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     inout float3 outRoughSpecular,
+#endif
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+    float currentVariance, inout float outResolveVariance,
 #endif
     out float3 outDiffuseIndirect, out float newNumFramesAccumulated, out float outHistoryWeight,
     out float outFastUpdateAmount)
@@ -456,14 +526,34 @@ void accumulateLighting(LumenTemporalGatherParams params, float3 worldPosition, 
     if (lightingIsInvalid && newNumFramesAccumulated >= 1.0f) {
         alpha = 1.0f / (1.0f + 4.0f * newNumFramesAccumulated);
     }
+#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
+    historyDiffuseIndirect = clampHistoryTo3x3Neighborhood(
+        indirectDiffuse, position, normalTex, pixel, viewSize, normal,
+        params.neighborhoodClampGamma, newDiffuseLighting.rgb, historyDiffuseIndirect);
+#endif
     outDiffuseIndirect = lerp(historyDiffuseIndirect, newDiffuseLighting.rgb, alpha);
     outHistoryWeight = 1.0f - alpha;
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+    Texture2D<float> prevResolveVarTex = resolveUniform(params.previousResolveVariance);
+    float4 prevVar4 = float4(
+        prevResolveVarTex.Load(int3(p00, 0)),
+        prevResolveVarTex.Load(int3(p10, 0)),
+        prevResolveVarTex.Load(int3(p01, 0)),
+        prevResolveVarTex.Load(int3(p11, 0)));
+    float historyVariance = max(weightedAverage(prevVar4, finalWeights), 0.0f);
+    outResolveVariance = lerp(historyVariance, currentVariance, max(alpha, 0.15f));
+#endif
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     // UE LumenScreenProbeGatherTemporal.usf reuses the diffuse geometry taps and age.
     Texture2D<float4> previousRoughSpecular = resolveUniform(params.previousRoughSpecular);
     float3 historyRoughSpecular = weightedAverage(previousRoughSpecular.Load(int3(p00, 0)).rgb,
         previousRoughSpecular.Load(int3(p10, 0)).rgb, previousRoughSpecular.Load(int3(p01, 0)).rgb,
         previousRoughSpecular.Load(int3(p11, 0)).rgb, finalWeights);
+#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
+    historyRoughSpecular = clampHistoryTo3x3Neighborhood(
+        resolveUniform(params.roughSpecular), position, normalTex, pixel, viewSize, normal,
+        params.neighborhoodClampGamma, outRoughSpecular, historyRoughSpecular);
+#endif
     outRoughSpecular = lerp(historyRoughSpecular, outRoughSpecular, alpha);
 #endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
@@ -511,6 +601,10 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
     float newNumFramesAccumulated = 0.0f;
     float outHistoryWeight = 0.0f;
     float outFastUpdateAmount = 0.0f;
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+    float currentVariance = surface.w > 0.0f ? max(resolveUniform(params.resolveVariance).Load(texel), 0.0f) : 0.0f;
+    float outResolveVariance = currentVariance;
+#endif
 #if defined(METALLIC_LUMEN_DITHER_HISTORY) || defined(METALLIC_LUMEN_SHORT_RANGE_AO)
     // UE 5.7.4 BlueNoiseScalar(ScreenCoord, ScreenProbeGatherStateFrameIndex).
     float randomScalar = lumenProbeBlueNoiseScalar(resolveUniform(params.blueNoiseScalar), thread.xy, params.frameIndex);
@@ -540,12 +634,16 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         previousSurface = resolveUniform(params.previousPosition).Load(texel);
 #endif
         if (previousSurface.w > 0.0f) {
-            accumulateLighting(params, surface.xyz, previousSurface.xyz, surfaceNormal, newDiffuseLighting, randomScalar,
+            accumulateLighting(params, thread.xy, surface.xyz, previousSurface.xyz, surfaceNormal, newDiffuseLighting, randomScalar,
+                position, normal, indirectDiffuse,
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
                 outShortRangeAO, shortRangeAOSharedCoord, validReconstruction,
 #endif
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
                 outRoughSpecular,
+#endif
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+                currentVariance, outResolveVariance,
 #endif
                 outDiffuseIndirect, newNumFramesAccumulated, outHistoryWeight, outFastUpdateAmount);
         }
@@ -562,6 +660,9 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
 #endif
     currentDiffuse[thread.xy] = float4(storedDiffuse, packedState);
     currentGeometry[thread.xy] = float4(surfaceNormal, surface.w);
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+    resolveUniform(params.currentResolveVariance)[thread.xy] = surface.w > 0.0f ? outResolveVariance : 0.0f;
+#endif
     if (params.publishTemporalHistory != 0u) {
         float4 unusedFastUpdate;
         float storedAge = unpackHistoryState(packedState.xxxx, params.maxFramesAccumulated, unusedFastUpdate).x;
@@ -642,9 +743,16 @@ void accumulateHistoryFixNeighbor(LumenHistoryFixParams params, uint2 viewSize, 
     const float normalWeight = historyFixNormalWeight(centerNormal, neighborNormal);
     const float weight = (inView && neighborValid) ? (depthWeight * normalWeight) : 0.0f;
 
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+    diffuseSum += temporalKarisTonemap(tempDiffuse.Load(neighborTexel).rgb) * weight;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    roughSpecularSum += temporalKarisTonemap(tempRoughSpecular.Load(neighborTexel).rgb) * weight;
+#endif
+#else
     diffuseSum += tempDiffuse.Load(neighborTexel).rgb * weight;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     roughSpecularSum += tempRoughSpecular.Load(neighborTexel).rgb * weight;
+#endif
 #endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
     shortRangeAOSum += unpackSharedShortRangeAO(tempShortRangeAO.Load(neighborTexel)) * half(weight);
@@ -692,22 +800,46 @@ void lumenHistoryFixMain(uint3 thread : SV_DispatchThreadID, uint3 group : SV_Gr
             disocclusionFactor = 1.0f - numFramesAccumulated / params.historyFixNumFrames;
         }
     }
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+    float varianceFactor = 0.0f;
+    if (centerSurface.w > 0.0f) {
+        const float resolvedVar = max(resolveUniform(params.resolveVariance).Load(texel), 0.0f);
+        const float denom = max(params.bilateralStrongVarianceThreshold - params.bilateralVarianceThreshold, 1e-3f);
+        varianceFactor = saturate((resolvedVar - params.bilateralVarianceThreshold) / denom);
+    }
+    const float effectiveBlur = max(disocclusionFactor, varianceFactor);
+#else
+    const float effectiveBlur = disocclusionFactor;
+#endif
 
-    if (disocclusionFactor > 0.0f) {
+    if (effectiveBlur > 0.0f) {
         const float3 centerNormal = normalize(normal.Load(texel).xyz);
         const float depthWeightScale = params.historyFixDepthWeightScale / (centerSurface.w * centerSurface.w);
 
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+        float3 diffuseSum = temporalKarisTonemap(finalDiffuse);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        float3 roughSpecularSum = temporalKarisTonemap(finalRoughSpecular);
+#endif
+#else
         float3 diffuseSum = finalDiffuse;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
         float3 roughSpecularSum = finalRoughSpecular;
+#endif
 #endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
         half4 shortRangeAOSum = unpackSharedShortRangeAO(packedShortRangeAO);
 #endif
         float weightSum = 1.0f;
 
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+        const float radiusScale = lerp(0.5f, 1.0f, disocclusionFactor);
+        const float kernelRadius = max(params.historyFixKernelRadius * radiusScale * effectiveBlur, 1.0f);
+        const uint numPairs = max(1u, uint(ceil(float(params.historyFixNumSamplePairs) * effectiveBlur)));
+#else
         const float kernelRadius = max(params.historyFixKernelRadius * disocclusionFactor, 1.0f);
         const uint numPairs = uint(ceil(float(params.historyFixNumSamplePairs) * disocclusionFactor));
+#endif
         const uint2 randomSeed = lumenRand3DPCG16(int3(group.xy, params.frameIndex)).xy;
 
         for (uint pairIndex = 0u; pairIndex < numPairs; ++pairIndex) {
@@ -739,10 +871,20 @@ void lumenHistoryFixMain(uint3 thread : SV_DispatchThreadID, uint3 group : SV_Gr
         const float invWeightSum = 1.0f / weightSum;
         const float3 rgba16fQuantizationError = float3(1.0f / 1024.0f);
         const int3 quantizationSeed = int3(thread.xy, params.frameIndex * 2u);
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+        finalDiffuse = lumenQuantizeForFloatRenderTarget(
+            temporalKarisInverseTonemap(diffuseSum * invWeightSum), quantizationSeed, rgba16fQuantizationError);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        finalRoughSpecular = lumenQuantizeForFloatRenderTarget(
+            -min(-temporalKarisInverseTonemap(roughSpecularSum * invWeightSum), 0.0f),
+            quantizationSeed + int3(0, 0, 1), rgba16fQuantizationError);
+#endif
+#else
         finalDiffuse = lumenQuantizeForFloatRenderTarget(diffuseSum * invWeightSum, quantizationSeed, rgba16fQuantizationError);
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
         finalRoughSpecular = lumenQuantizeForFloatRenderTarget(
             -min(-(roughSpecularSum * invWeightSum), 0.0f), quantizationSeed + int3(0, 0, 1), rgba16fQuantizationError);
+#endif
 #endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
         packedShortRangeAO = packSharedShortRangeAO(shortRangeAOSum * half(invWeightSum));

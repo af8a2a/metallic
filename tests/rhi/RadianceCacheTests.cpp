@@ -981,5 +981,638 @@ public:
 
 METALLIC_REGISTER_RHI_TEST(LumenTranslucencyVolumeSharedWrcAndTemporalTest);
 
+bool readTexture2DRgba16f(render::Device& device, render::Queue* graphicsQueue,
+    render::RenderGraphExecutor& executor, const char* outputName,
+    std::vector<std::array<float, 4>>& outPixels, uint32_t& outWidth, uint32_t& outHeight,
+    std::string& errOut)
+{
+    using namespace render;
+    const auto* res = executor.outputResource(outputName);
+    if (!res || !res->texture) {
+        errOut = std::string("Missing RGBA16F output ") + outputName;
+        return false;
+    }
+    if (res->desc.format != Format::RGBA16Sfloat) {
+        errOut = std::string("Unexpected format on ") + outputName + " (expected RGBA16Sfloat)";
+        return false;
+    }
+    outWidth = res->desc.width;
+    outHeight = res->desc.height;
+    const uint64_t texels = uint64_t(outWidth) * outHeight;
+    const uint64_t bytes = texels * 8ull;
+    auto rb = device.createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+        .memoryLocation = MemoryLocation::HostReadback});
+    auto pool = device.createCommandPool(*graphicsQueue);
+    auto fence = device.createFence(false);
+    if (!rb || !pool || !fence) {
+        errOut = "Failed to allocate RGBA16F readback helpers";
+        return false;
+    }
+    auto cmd = (*pool)->createCommandBuffer();
+    if (!cmd) {
+        errOut = "Failed to create RGBA16F readback command buffer";
+        return false;
+    }
+    auto slice = (*rb)->slice({0, bytes});
+    if (!slice || !(*cmd)->begin() ||
+        !executor.transitionOutput(**cmd, outputName, ResourceState::TransferSource) ||
+        !(*cmd)->copyTextureToBuffer({.texture = res->texture, .buffer = *slice,
+            .width = outWidth, .height = outHeight, .depth = 1u})) {
+        errOut = std::string("Failed to record RGBA16F readback for ") + outputName;
+        return false;
+    }
+    const BufferBarrierDesc hostBarrier{.buffer = rb->get(),
+        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+        .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+    if (!(*cmd)->synchronize({.buffers = {&hostBarrier, 1}}) || !(*cmd)->end()) {
+        errOut = "Failed to finalize RGBA16F readback command buffer";
+        return false;
+    }
+    CommandBuffer* raw = cmd->get();
+    if (!graphicsQueue->submit({.commandBuffers = {&raw, 1}, .signalFence = fence->get()}) ||
+        !(*fence)->wait(UINT64_MAX)) {
+        errOut = "Failed to wait for RGBA16F readback";
+        return false;
+    }
+    (*rb)->invalidate();
+    const auto* words = static_cast<const uint16_t*>((*rb)->map());
+    if (!words) {
+        errOut = "Failed to map RGBA16F readback buffer";
+        return false;
+    }
+    outPixels.resize(static_cast<size_t>(texels));
+    for (uint64_t i = 0; i < texels; ++i) {
+        outPixels[static_cast<size_t>(i)] = {
+            decodeHalfFloat(words[i * 4u + 0u]),
+            decodeHalfFloat(words[i * 4u + 1u]),
+            decodeHalfFloat(words[i * 4u + 2u]),
+            decodeHalfFloat(words[i * 4u + 3u]),
+        };
+    }
+    (*rb)->unmap();
+    return true;
+}
+
+bool readTexture2DR16f(render::Device& device, render::Queue* graphicsQueue,
+    render::RenderGraphExecutor& executor, const char* outputName,
+    std::vector<float>& outPixels, uint32_t& outWidth, uint32_t& outHeight,
+    std::string& errOut)
+{
+    using namespace render;
+    const auto* res = executor.outputResource(outputName);
+    if (!res || !res->texture) {
+        errOut = std::string("Missing R16F output ") + outputName;
+        return false;
+    }
+    if (res->desc.format != Format::R16Sfloat) {
+        errOut = std::string("Unexpected format on ") + outputName + " (expected R16Sfloat)";
+        return false;
+    }
+    outWidth = res->desc.width;
+    outHeight = res->desc.height;
+    const uint64_t texels = uint64_t(outWidth) * outHeight;
+    const uint64_t bytes = texels * 2ull;
+    auto rb = device.createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+        .memoryLocation = MemoryLocation::HostReadback});
+    auto pool = device.createCommandPool(*graphicsQueue);
+    auto fence = device.createFence(false);
+    if (!rb || !pool || !fence) {
+        errOut = "Failed to allocate R16F readback helpers";
+        return false;
+    }
+    auto cmd = (*pool)->createCommandBuffer();
+    if (!cmd) {
+        errOut = "Failed to create R16F readback command buffer";
+        return false;
+    }
+    auto slice = (*rb)->slice({0, bytes});
+    if (!slice || !(*cmd)->begin() ||
+        !executor.transitionOutput(**cmd, outputName, ResourceState::TransferSource) ||
+        !(*cmd)->copyTextureToBuffer({.texture = res->texture, .buffer = *slice,
+            .width = outWidth, .height = outHeight, .depth = 1u})) {
+        errOut = std::string("Failed to record R16F readback for ") + outputName;
+        return false;
+    }
+    const BufferBarrierDesc hostBarrier{.buffer = rb->get(),
+        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+        .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+    if (!(*cmd)->synchronize({.buffers = {&hostBarrier, 1}}) || !(*cmd)->end()) {
+        errOut = "Failed to finalize R16F readback command buffer";
+        return false;
+    }
+    CommandBuffer* raw = cmd->get();
+    if (!graphicsQueue->submit({.commandBuffers = {&raw, 1}, .signalFence = fence->get()}) ||
+        !(*fence)->wait(UINT64_MAX)) {
+        errOut = "Failed to wait for R16F readback";
+        return false;
+    }
+    (*rb)->invalidate();
+    const auto* words = static_cast<const uint16_t*>((*rb)->map());
+    if (!words) {
+        errOut = "Failed to map R16F readback buffer";
+        return false;
+    }
+    outPixels.resize(static_cast<size_t>(texels));
+    for (uint64_t i = 0; i < texels; ++i) {
+        outPixels[static_cast<size_t>(i)] = decodeHalfFloat(words[i]);
+    }
+    (*rb)->unmap();
+    return true;
+}
+
+struct ImageRgbStats {
+    double meanLuma = 0.0;
+    double litFraction = 0.0;
+    uint64_t nonFiniteCount = 0;
+    uint64_t negativeCount = 0;
+};
+
+ImageRgbStats analyzeRgbPixels(const std::vector<std::array<float, 4>>& pixels)
+{
+    ImageRgbStats stats{};
+    double lumaSum = 0.0;
+    uint64_t litCount = 0;
+    for (const auto& px : pixels) {
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(px[c])) { ++stats.nonFiniteCount; }
+            else if (px[c] < -1e-5f) { ++stats.negativeCount; }
+        }
+        const double luma = 0.2126 * std::max(double(px[0]), 0.0) +
+            0.7152 * std::max(double(px[1]), 0.0) +
+            0.0722 * std::max(double(px[2]), 0.0);
+        lumaSum += luma;
+        if (luma > 1e-4) { ++litCount; }
+    }
+    if (!pixels.empty()) {
+        stats.meanLuma = lumaSum / double(pixels.size());
+        stats.litFraction = double(litCount) / double(pixels.size());
+    }
+    return stats;
+}
+
+std::array<double, 3> regionMeanRgb(const std::vector<std::array<float, 4>>& pixels,
+    uint32_t width, uint32_t height, float uMin, float uMax, float vMin, float vMax)
+{
+    const uint32_t x0 = std::min(width, static_cast<uint32_t>(std::floor(uMin * float(width))));
+    const uint32_t x1 = std::min(width, static_cast<uint32_t>(std::ceil(uMax * float(width))));
+    const uint32_t y0 = std::min(height, static_cast<uint32_t>(std::floor(vMin * float(height))));
+    const uint32_t y1 = std::min(height, static_cast<uint32_t>(std::ceil(vMax * float(height))));
+    std::array<double, 3> sum{0.0, 0.0, 0.0};
+    uint64_t count = 0;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const auto& px = pixels[size_t(y) * width + x];
+            sum[0] += std::max(double(px[0]), 0.0);
+            sum[1] += std::max(double(px[1]), 0.0);
+            sum[2] += std::max(double(px[2]), 0.0);
+            ++count;
+        }
+    }
+    if (count > 0) {
+        sum[0] /= double(count);
+        sum[1] /= double(count);
+        sum[2] /= double(count);
+    }
+    return sum;
+}
+
+// HWRT Lumen Phase 1: Pure-HWRT zero-GDF Cornell Box ReSTIR gather test.
+// Validates inline RayQuery + SurfaceCache + HWRT Radiosity + ReSTIR (Validation/Initial/Temporal/Spatial/Upsample)
+// + enhanced TemporalGather (ShortRangeAO + HistoryFix + neighborhoodClamp + varianceGuidedBilateral),
+// color bleeding, fixedJitterIndex determinism, downsampleFactor=1 vs 2, and zero Vulkan VUIDs.
+class LumenReSTIRGatherCornellBoxTest final : public RHITest {
+public:
+    LumenReSTIRGatherCornellBoxTest()
+    {
+        type = RHITestType::Rendering;
+        name = "lumen_restir_gather_cornell_box";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 128u, kHeight = 128u;
+
+        bench::ValidationRecorder validation;
+        auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+            context.enableValidation, true, false, context.enableValidation, validation.sink()));
+        if (hasError(created, Error::Unsupported)) {
+            return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+        }
+        if (!created) {
+            return RHITestResult::fail("Failed to create ray-query device for ReSTIR CornellBox test");
+        }
+        std::unique_ptr<Device> device = std::move(*created);
+        const auto caps = device->capabilities();
+        if (!caps.rayQuery || !caps.rayTracingAccelerationStructure || !caps.clusterAccelerationStructure) {
+            return RHITestResult::skip("HWRT Lumen ReSTIR requires rayQuery, rayTracingAccelerationStructure, and clusterAccelerationStructure");
+        }
+        Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+        if (!graphicsQueue) {
+            return RHITestResult::fail("Missing graphics queue on ray-query device");
+        }
+
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+        scene::SceneDocument document;
+        if (!document.load(root / "Asset/Lumen/CornellBox.metallic_scene.json")) {
+            return RHITestResult::fail("Failed to load CornellBox scene: " + document.lastLoadResult().error);
+        }
+
+        RenderGraph graph;
+        std::string log;
+        if (!loadRenderGraphFromFile(root / "Pipelines/Samples/lumen_cornell_box_restir.metallic_graph.json", graph, log)) {
+            return RHITestResult::fail("Failed to load lumen_cornell_box_restir graph: " + log);
+        }
+        if (graph.findNode("GlobalDistanceFieldPages") != nullptr) {
+            return RHITestResult::fail("Pure-HWRT lumen_cornell_box_restir graph must not contain GlobalDistanceFieldPages");
+        }
+        auto* gatherNode = graph.findNode("Gather");
+        if (!gatherNode || gatherNode->type != "LumenReSTIRGatherPass") {
+            return RHITestResult::fail("Missing LumenReSTIRGatherPass 'Gather' node");
+        }
+        // Enable deterministic jitter and periodic Stage 0 hardware history validation.
+        auto gatherProps = gatherNode->properties;
+        gatherProps["fixedJitterIndex"] = 3;
+        gatherProps["validateEveryNFrames"] = 1;
+        graph.setNodeProperties(gatherNode->id, gatherProps);
+        if (!graph.markOutput("Gather.indirectDiffuse") ||
+            !graph.markOutput("Gather.resolveVariance") ||
+            !graph.markOutput("Temporal.indirectDiffuse")) {
+            return RHITestResult::fail("Failed to mark ReSTIR CornellBox diagnostic outputs");
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment(document.environment());
+        (void)world.setWorldEnvironment(document.worldEnvironment());
+        if (!world.setLighting(document.lighting())) {
+            return RHITestResult::fail("Failed to set CornellBox lighting");
+        }
+
+        RenderView view;
+        if (!view.setCamera(makeCornellCamera()) || !view.setRenderResolution(kWidth, kHeight)) {
+            return RHITestResult::fail("Failed to configure CornellBox camera");
+        }
+        view.setTemporalJitter(false);
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        if (!executor.compile(*device, graph, kWidth, kHeight, log)) {
+            return RHITestResult::fail("Pure-HWRT ReSTIR CornellBox compile failed: " + log);
+        }
+
+        const auto runFrame = [&](RenderGraphExecutor& exec) -> bool {
+            return exec.execute({.graphicsQueue = graphicsQueue, .recordingWorkerLimit = 1}) &&
+                exec.waitForSubmittedWork();
+        };
+
+        // Frame 0 capture for determinism check against a second fresh executor.
+        if (!runFrame(executor)) {
+            return RHITestResult::fail("ReSTIR CornellBox frame 0 failed");
+        }
+        std::vector<std::array<float, 4>> frame0Gather;
+        uint32_t w = 0, h = 0;
+        if (!readTexture2DRgba16f(*device, graphicsQueue, executor, "Gather.indirectDiffuse", frame0Gather, w, h, log)) {
+            return RHITestResult::fail(log);
+        }
+
+        // Run frames 1..5 to exercise Temporal Resampling + Stage 0 Validation + Spatial HWRT Final + TemporalGather.
+        for (uint32_t frame = 1; frame < 6; ++frame) {
+            if (!runFrame(executor)) {
+                return RHITestResult::fail("ReSTIR CornellBox frame " + std::to_string(frame) + " failed");
+            }
+        }
+
+        std::vector<std::array<float, 4>> temporalIndirect;
+        std::vector<float> resolveVariance;
+        if (!readTexture2DRgba16f(*device, graphicsQueue, executor, "Temporal.indirectDiffuse", temporalIndirect, w, h, log) ||
+            !readTexture2DR16f(*device, graphicsQueue, executor, "Gather.resolveVariance", resolveVariance, w, h, log)) {
+            return RHITestResult::fail(log);
+        }
+
+        const ImageRgbStats ds2Stats = analyzeRgbPixels(temporalIndirect);
+        if (ds2Stats.nonFiniteCount > 0 || ds2Stats.negativeCount > 0) {
+            return RHITestResult::fail("ReSTIR CornellBox (ds=2) produced non-finite (" +
+                std::to_string(ds2Stats.nonFiniteCount) + ") or negative (" +
+                std::to_string(ds2Stats.negativeCount) + ") texels");
+        }
+        if (!(ds2Stats.meanLuma > 0.005 && ds2Stats.litFraction > 0.40)) {
+            return RHITestResult::fail("ReSTIR CornellBox (ds=2) indirect GI too dark (meanLuma=" +
+                std::to_string(ds2Stats.meanLuma) + ", litFraction=" + std::to_string(ds2Stats.litFraction) + ")");
+        }
+
+        uint64_t varNonFinite = 0, varNegative = 0;
+        double varSum = 0.0;
+        for (float v : resolveVariance) {
+            if (!std::isfinite(v)) { ++varNonFinite; }
+            else if (v < -1e-5f) { ++varNegative; }
+            else { varSum += double(v); }
+        }
+        if (varNonFinite > 0 || varNegative > 0) {
+            return RHITestResult::fail("Gather.resolveVariance produced non-finite or negative values");
+        }
+
+        // Verify physical red-left / green-right color bleeding on neutral interior surfaces.
+        const auto leftRgb = regionMeanRgb(temporalIndirect, w, h, 0.20f, 0.42f, 0.35f, 0.75f);
+        const auto rightRgb = regionMeanRgb(temporalIndirect, w, h, 0.58f, 0.80f, 0.35f, 0.75f);
+        const double leftRG = leftRgb[0] / std::max(leftRgb[1], 1e-5);
+        const double rightGR = rightRgb[1] / std::max(rightRgb[0], 1e-5);
+        if (!(leftRG > 1.08 && rightGR > 1.08)) {
+            return RHITestResult::fail("ReSTIR CornellBox failed red-left / green-right color bleed (left R/G=" +
+                std::to_string(leftRG) + ", right G/R=" + std::to_string(rightGR) + ")");
+        }
+
+        // Determinism check: a second fresh executor at frame 0 with fixedJitterIndex=3 must match Gather.indirectDiffuse.
+        {
+            RenderGraphExecutor detExec;
+            detExec.bindRenderWorld(&world);
+            detExec.bindRenderView(&view);
+            if (!detExec.compile(*device, graph, kWidth, kHeight, log)) {
+                return RHITestResult::fail("ReSTIR CornellBox determinism executor compile failed: " + log);
+            }
+            if (!runFrame(detExec)) {
+                return RHITestResult::fail("ReSTIR CornellBox determinism frame 0 failed");
+            }
+            std::vector<std::array<float, 4>> detGather;
+            if (!readTexture2DRgba16f(*device, graphicsQueue, detExec, "Gather.indirectDiffuse", detGather, w, h, log)) {
+                return RHITestResult::fail(log);
+            }
+            double maxAbsDiff = 0.0;
+            for (size_t i = 0; i < frame0Gather.size(); ++i) {
+                for (int c = 0; c < 3; ++c) {
+                    maxAbsDiff = std::max(maxAbsDiff, std::abs(double(frame0Gather[i][c]) - double(detGather[i][c])));
+                }
+            }
+            if (!(maxAbsDiff <= 1e-3)) {
+                return RHITestResult::fail("ReSTIR CornellBox fixedJitterIndex determinism failed (maxAbsDiff=" +
+                    std::to_string(maxAbsDiff) + ")");
+            }
+        }
+
+        // Full-resolution (downsampleFactor = 1) verification.
+        gatherProps["downsampleFactor"] = 1;
+        graph.setNodeProperties(gatherNode->id, gatherProps);
+        if (!executor.compile(*device, graph, kWidth, kHeight, log)) {
+            return RHITestResult::fail("ReSTIR CornellBox (ds=1) compile failed: " + log);
+        }
+        for (uint32_t frame = 0; frame < 3; ++frame) {
+            if (!runFrame(executor)) {
+                return RHITestResult::fail("ReSTIR CornellBox (ds=1) frame " + std::to_string(frame) + " failed");
+            }
+        }
+        std::vector<std::array<float, 4>> ds1Indirect;
+        if (!readTexture2DRgba16f(*device, graphicsQueue, executor, "Temporal.indirectDiffuse", ds1Indirect, w, h, log)) {
+            return RHITestResult::fail(log);
+        }
+        const ImageRgbStats ds1Stats = analyzeRgbPixels(ds1Indirect);
+        if (ds1Stats.nonFiniteCount > 0 || ds1Stats.negativeCount > 0 || !(ds1Stats.meanLuma > 0.005)) {
+            return RHITestResult::fail("ReSTIR CornellBox (ds=1) invalid or dark indirect GI (meanLuma=" +
+                std::to_string(ds1Stats.meanLuma) + ")");
+        }
+
+        if (auto idle = device->waitIdle(); !idle) {
+            return RHITestResult::fail("ReSTIR CornellBox waitIdle failed");
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("ReSTIR CornellBox Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass("Verified zero-GDF HWRT ReSTIR CornellBox (ds2 meanLuma=" +
+            std::to_string(ds2Stats.meanLuma) + ", left R/G=" + std::to_string(leftRG) +
+            ", right G/R=" + std::to_string(rightGR) + ", meanVar=" +
+            std::to_string(resolveVariance.empty() ? 0.0 : varSum / double(resolveVariance.size())) +
+            ", ds1 meanLuma=" + std::to_string(ds1Stats.meanLuma) + ")");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenReSTIRGatherCornellBoxTest);
+
+// HWRT Lumen Phase 1: Pure-HWRT zero-GDF Sponza GI multi-frame + camera motion test.
+// Validates persistent HWRT SurfaceCache + HWRT Radiosity + ReSTIR (roughSpecular + hwrtFinal)
+// + ShortRangeAO + TemporalGather (HistoryFix + neighborhoodClamp + varianceGuidedBilateral) + VSM.
+class LumenReSTIRGatherSponzaGITest final : public RHITest {
+public:
+    LumenReSTIRGatherSponzaGITest()
+    {
+        type = RHITestType::Rendering;
+        name = "lumen_restir_gather_sponza_gi";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 320u, kHeight = 180u;
+
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+        const auto scenePath = root / "Asset/Sponza/SponzaGI.metallic_scene.json";
+        const auto graphPath = root / "Pipelines/Samples/sponza_gi_hwrt_restir.metallic_graph.json";
+        if (!std::filesystem::exists(scenePath) || !std::filesystem::exists(graphPath)) {
+            return RHITestResult::skip("Missing SponzaGI scene or sponza_gi_hwrt_restir graph");
+        }
+
+        bench::ValidationRecorder validation;
+        auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+            context.enableValidation, true, false, context.enableValidation, validation.sink()));
+        if (hasError(created, Error::Unsupported)) {
+            return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+        }
+        if (!created) {
+            return RHITestResult::fail("Failed to create ray-query device for ReSTIR Sponza GI test");
+        }
+        std::unique_ptr<Device> device = std::move(*created);
+        const auto caps = device->capabilities();
+        if (!caps.rayQuery || !caps.rayTracingAccelerationStructure || !caps.clusterAccelerationStructure) {
+            return RHITestResult::skip("HWRT Lumen ReSTIR requires rayQuery, rayTracingAccelerationStructure, and clusterAccelerationStructure");
+        }
+        Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+        if (!graphicsQueue) {
+            return RHITestResult::fail("Missing graphics queue on ray-query device");
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(scenePath)) {
+            return RHITestResult::fail("Failed to load SponzaGI scene: " + document.lastLoadResult().error);
+        }
+
+        RenderGraph graph;
+        std::string log;
+        if (!loadRenderGraphFromFile(graphPath, graph, log)) {
+            return RHITestResult::fail("Failed to load sponza_gi_hwrt_restir graph: " + log);
+        }
+        if (graph.findNode("GlobalDistanceFieldPages") != nullptr) {
+            return RHITestResult::fail("Pure-HWRT sponza_gi_hwrt_restir graph must not contain GlobalDistanceFieldPages");
+        }
+        if (!graph.markOutput("SurfaceCache.lighting") ||
+            !graph.markOutput("Radiosity.lighting") ||
+            !graph.markOutput("Gather.indirectDiffuse") ||
+            !graph.markOutput("Gather.resolveVariance") ||
+            !graph.markOutput("Temporal.indirectDiffuse") ||
+            !graph.markOutput("Temporal.roughSpecular")) {
+            return RHITestResult::fail("Failed to mark Sponza GI ReSTIR diagnostic outputs");
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment(document.environment());
+        (void)world.setWorldEnvironment(document.worldEnvironment());
+        if (!world.setLighting(document.lighting())) {
+            return RHITestResult::fail("Failed to set SponzaGI lighting");
+        }
+
+        const auto makeStartCamera = []() {
+            ViewCamera camera;
+            camera.eye = {8.7f, 1.65f, 0.15f};
+            camera.center = {-8.0f, 1.3f, -0.3f};
+            camera.up = {0.0f, 1.0f, 0.0f};
+            camera.fovDegrees = 60.0f;
+            camera.nearPlane = 0.05f;
+            camera.farPlane = 100.0f;
+            return camera;
+        };
+
+        RenderView view;
+        if (!view.setCamera(makeStartCamera()) || !view.setRenderResolution(kWidth, kHeight)) {
+            return RHITestResult::fail("Failed to configure SponzaGI camera");
+        }
+        view.setTemporalJitter(false);
+
+        const auto runSponzaTrajectory = [&](RenderGraphExecutor& exec, const char* tag) -> std::string {
+            ViewCamera camera = makeStartCamera();
+            if (!view.setCamera(camera)) { return std::string(tag) + ": setCamera failed"; }
+            view.cameraCut();
+            for (uint32_t frame = 0; frame < 6; ++frame) {
+                if (!exec.execute({.graphicsQueue = graphicsQueue, .recordingWorkerLimit = 1}) ||
+                    !exec.waitForSubmittedWork()) {
+                    return std::string(tag) + " static frame " + std::to_string(frame) + " failed";
+                }
+            }
+            camera.eye = {8.3f, 1.65f, 0.35f};
+            camera.center = {-8.0f, 1.3f, -0.05f};
+            if (!view.setCamera(camera) ||
+                !exec.execute({.graphicsQueue = graphicsQueue, .recordingWorkerLimit = 1}) ||
+                !exec.waitForSubmittedWork()) {
+                return std::string(tag) + " motion frame 6 failed";
+            }
+            camera.eye = {7.9f, 1.65f, 0.55f};
+            camera.center = {-8.0f, 1.3f, 0.20f};
+            if (!view.setCamera(camera) ||
+                !exec.execute({.graphicsQueue = graphicsQueue, .recordingWorkerLimit = 1}) ||
+                !exec.waitForSubmittedWork()) {
+                return std::string(tag) + " motion frame 7 failed";
+            }
+            return {};
+        };
+
+        // 1. Run pure-HWRT zero-GDF ReSTIR graph.
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        if (!executor.compile(*device, graph, kWidth, kHeight, log)) {
+            return RHITestResult::fail("Pure-HWRT ReSTIR SponzaGI compile failed: " + log);
+        }
+        if (auto err = runSponzaTrajectory(executor, "HWRT ReSTIR SponzaGI"); !err.empty()) {
+            return RHITestResult::fail(err);
+        }
+
+        std::vector<std::array<float, 4>> hwrtSc, hwrtRad, hwrtGather, indirectDiffuse, roughSpecular;
+        std::vector<float> resolveVariance;
+        uint32_t w = 0, h = 0;
+        if (!readTexture2DRgba16f(*device, graphicsQueue, executor, "SurfaceCache.lighting", hwrtSc, w, h, log) ||
+            !readTexture2DRgba16f(*device, graphicsQueue, executor, "Radiosity.lighting", hwrtRad, w, h, log) ||
+            !readTexture2DRgba16f(*device, graphicsQueue, executor, "Gather.indirectDiffuse", hwrtGather, w, h, log) ||
+            !readTexture2DRgba16f(*device, graphicsQueue, executor, "Temporal.indirectDiffuse", indirectDiffuse, w, h, log) ||
+            !readTexture2DRgba16f(*device, graphicsQueue, executor, "Temporal.roughSpecular", roughSpecular, w, h, log) ||
+            !readTexture2DR16f(*device, graphicsQueue, executor, "Gather.resolveVariance", resolveVariance, w, h, log)) {
+            return RHITestResult::fail(log);
+        }
+
+        const ImageRgbStats hwrtScStats = analyzeRgbPixels(hwrtSc);
+        const ImageRgbStats hwrtRadStats = analyzeRgbPixels(hwrtRad);
+        const ImageRgbStats hwrtGatherStats = analyzeRgbPixels(hwrtGather);
+        const ImageRgbStats diffStats = analyzeRgbPixels(indirectDiffuse);
+        const ImageRgbStats specStats = analyzeRgbPixels(roughSpecular);
+        if (diffStats.nonFiniteCount > 0 || diffStats.negativeCount > 0) {
+            return RHITestResult::fail("SponzaGI ReSTIR indirectDiffuse has non-finite or negative texels");
+        }
+        if (specStats.nonFiniteCount > 0 || specStats.negativeCount > 0) {
+            return RHITestResult::fail("SponzaGI ReSTIR roughSpecular has non-finite or negative texels");
+        }
+        for (float v : resolveVariance) {
+            if (!std::isfinite(v) || v < -1e-5f) {
+                return RHITestResult::fail("SponzaGI ReSTIR resolveVariance has non-finite or negative texels");
+            }
+        }
+
+        // 2. Run SWRT baseline (sponza_gi_realtime) along the identical trajectory for physical energy parity check.
+        const auto swrtGraphPath = root / "Pipelines/Samples/sponza_gi_realtime.metallic_graph.json";
+        RenderGraph swrtGraph;
+        if (!loadRenderGraphFromFile(swrtGraphPath, swrtGraph, log)) {
+            return RHITestResult::fail("Failed to load sponza_gi_realtime reference graph: " + log);
+        }
+        if (!swrtGraph.markOutput("SurfaceCache.lighting") ||
+            !swrtGraph.markOutput("Radiosity.lighting") ||
+            !swrtGraph.markOutput("Gather.indirectDiffuse") ||
+            !swrtGraph.markOutput("Temporal.indirectDiffuse")) {
+            return RHITestResult::fail("Failed to mark SWRT SponzaGI reference outputs");
+        }
+        RenderGraphExecutor swrtExecutor;
+        swrtExecutor.bindRenderWorld(&world);
+        swrtExecutor.bindRenderView(&view);
+        if (!swrtExecutor.compile(*device, swrtGraph, kWidth, kHeight, log)) {
+            return RHITestResult::fail("SWRT SponzaGI reference compile failed: " + log);
+        }
+        if (auto err = runSponzaTrajectory(swrtExecutor, "SWRT SponzaGI"); !err.empty()) {
+            return RHITestResult::fail(err);
+        }
+
+        std::vector<std::array<float, 4>> swrtSc, swrtRad, swrtGather, swrtIndirect;
+        if (!readTexture2DRgba16f(*device, graphicsQueue, swrtExecutor, "SurfaceCache.lighting", swrtSc, w, h, log) ||
+            !readTexture2DRgba16f(*device, graphicsQueue, swrtExecutor, "Radiosity.lighting", swrtRad, w, h, log) ||
+            !readTexture2DRgba16f(*device, graphicsQueue, swrtExecutor, "Gather.indirectDiffuse", swrtGather, w, h, log) ||
+            !readTexture2DRgba16f(*device, graphicsQueue, swrtExecutor, "Temporal.indirectDiffuse", swrtIndirect, w, h, log)) {
+            return RHITestResult::fail(log);
+        }
+        const ImageRgbStats swrtScStats = analyzeRgbPixels(swrtSc);
+        const ImageRgbStats swrtRadStats = analyzeRgbPixels(swrtRad);
+        const ImageRgbStats swrtGatherStats = analyzeRgbPixels(swrtGather);
+        const ImageRgbStats swrtDiffStats = analyzeRgbPixels(swrtIndirect);
+
+        const double ratio = diffStats.meanLuma / std::max(swrtDiffStats.meanLuma, 1e-6);
+        const std::string telemetry =
+            "HWRT[SC=" + std::to_string(hwrtScStats.meanLuma) +
+            " Rad=" + std::to_string(hwrtRadStats.meanLuma) +
+            " Gather=" + std::to_string(hwrtGatherStats.meanLuma) +
+            " Temp=" + std::to_string(diffStats.meanLuma) +
+            " lit=" + std::to_string(diffStats.litFraction) +
+            " Spec=" + std::to_string(specStats.meanLuma) +
+            "] vs SWRT[SC=" + std::to_string(swrtScStats.meanLuma) +
+            " Rad=" + std::to_string(swrtRadStats.meanLuma) +
+            " Gather=" + std::to_string(swrtGatherStats.meanLuma) +
+            " Temp=" + std::to_string(swrtDiffStats.meanLuma) +
+            " lit=" + std::to_string(swrtDiffStats.litFraction) +
+            "] ratio=" + std::to_string(ratio);
+
+        if (!(diffStats.meanLuma > 0.0005 && diffStats.litFraction > 0.20)) {
+            return RHITestResult::fail("SponzaGI ReSTIR indirectDiffuse degenerate: " + telemetry);
+        }
+        if (!(specStats.meanLuma > 0.0005)) {
+            return RHITestResult::fail("SponzaGI ReSTIR roughSpecular too dark: " + telemetry);
+        }
+        if (!(ratio >= 0.45 && ratio <= 2.5)) {
+            return RHITestResult::fail("SponzaGI ReSTIR energy diverges from SWRT baseline: " + telemetry);
+        }
+
+        if (auto idle = device->waitIdle(); !idle) {
+            return RHITestResult::fail("SponzaGI ReSTIR waitIdle failed");
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("SponzaGI ReSTIR Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass("Verified zero-GDF HWRT ReSTIR SponzaGI parity vs SWRT across camera motion: " + telemetry);
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenReSTIRGatherSponzaGITest);
+
 } // namespace
 } // namespace metallic::tests

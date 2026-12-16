@@ -200,6 +200,13 @@ public:
         uint64_t sceneIdentity, MeshletStreamShadowGeometryView resources);
     const MeshletStreamShadowGeometryView* shadowGeometry(
         GPUSceneViewId view, uint64_t frameIndex, uint64_t sceneIdentity) const;
+    // TLAS-keyed stream publication for inline RayQuery consumers (Lumen HWRT)
+    // independent of whether VisibilityBufferPass or SceneAccelerationStructurePass built the TLAS.
+    void publishRayTracingStream(const RayTracingAccelerationStructure* accelerationStructure,
+        uint64_t frameIndex, uint64_t sceneIdentity, MeshletStreamRayTracingView resources);
+    const MeshletStreamRayTracingView* rayTracingStreamForAccelerationStructure(
+        const RayTracingAccelerationStructure* accelerationStructure,
+        uint64_t frameIndex, uint64_t sceneIdentity) const;
     Result<> ensureViewGpuResources(
         GPUSceneViewId view,
         const GPUSceneViewDesc& desc,
@@ -363,6 +370,12 @@ private:
         MeshletStreamShadowGeometryView resources;
     };
     std::unordered_map<uint64_t, ShadowGeometrySnapshot> shadowGeometry_;
+    struct RayTracingStreamSnapshot {
+        uint64_t frameIndex = 0;
+        uint64_t sceneIdentity = 0;
+        MeshletStreamRayTracingView resources;
+    };
+    std::unordered_map<const RayTracingAccelerationStructure*, RayTracingStreamSnapshot> rayTracingStreams_;
     std::unordered_map<uint64_t, std::vector<std::shared_ptr<ClusterLightGrid>>> lightGrids_;
     std::vector<GPURectLight> rectLights_;
     uint64_t nextViewGpuResourceAllocationId_ = 1;

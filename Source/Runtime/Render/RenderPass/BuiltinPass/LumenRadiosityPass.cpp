@@ -3,6 +3,7 @@
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenGlobalTraceBindings.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenHardwareRayTracing.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
@@ -11,12 +12,14 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/GAPI/CommandSubmission.h"
 #include "Runtime/Render/Subsystem/GPUSceneLightFrustum.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/Scene.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace metallic::render::builtin_pass {
@@ -24,6 +27,8 @@ namespace {
 
 constexpr uint64_t kRadiosityABI = 0x4c554d454e04000aull;
 constexpr uint64_t kRadiosityPersistentABI = 0x4c554d454e04000bull;
+constexpr uint64_t kRadiosityHardwareABI = 0x4c554d454e04000cull;
+constexpr uint64_t kRadiosityPersistentHardwareABI = 0x4c554d454e04000dull;
 constexpr uint64_t kRadiosityScheduleABI = 0x4c554d454e040003ull;
 constexpr uint32_t kProbeSpacing = 4;
 constexpr uint32_t kScheduleStateWords = 24;
@@ -59,6 +64,25 @@ struct PersistentRadiosityParams {
 static_assert(sizeof(PersistentRadiosityParams) == 192 &&
     offsetof(PersistentRadiosityParams, scheduledCards) == 180);
 
+struct HardwareRadiosityTraceParams {
+    ShaderLumenHardwareTraceBindings hwScene;
+    LumenRadiosityParams lighting;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(HardwareRadiosityTraceParams) == 248 &&
+    alignof(HardwareRadiosityTraceParams) == 8 &&
+    offsetof(HardwareRadiosityTraceParams, hwScene) == 0 &&
+    offsetof(HardwareRadiosityTraceParams, lighting) == 64);
+
+struct PersistentHardwareRadiosityTraceParams {
+    ShaderLumenHardwareTraceBindings hwScene;
+    PersistentRadiosityParams lighting;
+};
+static_assert(sizeof(PersistentHardwareRadiosityTraceParams) == 256 &&
+    alignof(PersistentHardwareRadiosityTraceParams) == 8 &&
+    offsetof(PersistentHardwareRadiosityTraceParams, hwScene) == 0 &&
+    offsetof(PersistentHardwareRadiosityTraceParams, lighting) == 64);
+
 struct RadiosityScheduleParams {
     ShaderBuffer cards, cardScene, domains, cardUpdates;
     ShaderBuffer cardState, scheduledCards, refreshCards, updateState, indirectArgs, updateStatistics;
@@ -75,6 +99,7 @@ struct RadiosityLayout {
     float maxRayIntensity = kRadiosityDefaultMaxRayIntensity;
     bool persistentCards = false;
     bool surfaceCachePreCombinedIndirect = false;
+    bool hardwareRayTracing = false;
     uint32_t maxCardsPerFrame = 1;
     uint32_t lightingBurstMaxCardsPerFrame = 0;
 
@@ -88,13 +113,16 @@ struct RadiosityLayout {
 std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& properties)
 {
     try {
-        const auto preCombined = properties.find("surfaceCachePreCombinedIndirect");
-        if (preCombined != properties.end() && !preCombined->is_boolean()) {
-            return std::nullopt;
+        for (const char* flag : {"persistentCards", "surfaceCachePreCombinedIndirect", "hardwareRayTracing"}) {
+            const auto value = properties.find(flag);
+            if (value != properties.end() && !value->is_boolean()) {
+                return std::nullopt;
+            }
         }
         RadiosityLayout layout{properties.value("atlasSize", 256u), properties.value("tileResolution", 32u),
             properties.value("maxTraceDistance", 200.0f), properties.value("maxRayIntensity", kRadiosityDefaultMaxRayIntensity),
-            properties.value("persistentCards", false), properties.value("surfaceCachePreCombinedIndirect", false)};
+            properties.value("persistentCards", false), properties.value("surfaceCachePreCombinedIndirect", false),
+            properties.value("hardwareRayTracing", false)};
         if (layout.tileResolution < kProbeSpacing || layout.tileResolution % kProbeSpacing != 0 ||
             layout.atlasSize < layout.tileResolution || layout.atlasSize > 2048 ||
             layout.atlasSize % layout.tileResolution != 0 || !std::isfinite(layout.maxTraceDistance) ||
@@ -156,8 +184,17 @@ class LumenRadiosityPass final : public ComputePass {
 public:
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
+        if (hardwareRayTracingEnabled()) {
+            static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId,
+                GPUSceneSubsystem::kSubsystemId};
+            return required;
+        }
         static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId};
         return required;
+    }
+    RenderGraphSceneDependency sceneDependency() const override
+    {
+        return lumenHardwareTraceSceneDependency(hardwareRayTracingEnabled());
     }
     Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
         RenderGraphResourceRequestBuilder& builder, std::string& log) override
@@ -171,6 +208,11 @@ public:
     bool supportsExternalFrameOverlap() const override { return false; }
 
 private:
+    bool hardwareRayTracingEnabled() const
+    {
+        const auto prop = properties().find("hardwareRayTracing");
+        return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
+    }
     LumenRadiosityParams bindParams(RenderGraphExecutionContext& context, ParameterWriter& writer,
         uint32_t clipmapCount) const;
     Result<> executePersistent(RenderGraphExecutionContext& context, ParameterWriter& writer, uint32_t clipmapCount,
@@ -178,6 +220,7 @@ private:
 
     Device* device_ = nullptr;
     std::unique_ptr<TextureView> blueNoiseVec2_;
+    std::unique_ptr<Buffer> hwrtScheduleDomain_;
     RadiosityLayout layout_;
     ComputeKernel refreshDenseLighting_, trace_, filter_, convertToSH_, integrate_;
     ComputeKernel clearSchedule_, buildPriority_, selectPriority_, buildCardLists_, finishSchedule_, refreshCards_;
@@ -198,7 +241,11 @@ RenderPassReflection LumenRadiosityPass::reflect(const RenderGraphCompileContext
     RenderPassReflection reflection;
     const auto layout = readRadiosityLayout(properties()).value_or(RadiosityLayout{});
     const uint32_t edge = layout.atlasSize;
-    reflectLumenGlobalTraceInputs(reflection);
+    if (layout.hardwareRayTracing) {
+        reflectLumenHardwareTraceInputs(reflection);
+    } else {
+        reflectLumenGlobalTraceInputs(reflection);
+    }
     for (std::string_view name : {"cardNormal", "cardAlbedo", "cardEmissive", "cardDirectLighting"}) {
         auto& input = reflection.addTextureInput(std::string(name), "Surface Cache input for radiosity")
             .texture2D(edge, edge).sampledRead();
@@ -266,8 +313,37 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
         log = "Lumen Radiosity requires a graphics queue to upload blue noise";
         return makeError(Error::InvalidArgument);
     }
+    if (layout->hardwareRayTracing) {
+        if (auto r = validateLumenHardwareTraceCapabilities(context.device, log); !r) {
+            return r;
+        }
+    }
     layout_ = *layout;
     device_ = context.device;
+    hwrtScheduleDomain_.reset();
+    if (layout_.hardwareRayTracing && layout_.persistentCards) {
+        // Default 50 m first-clipmap extent (UE6 priority distance falloff) without requiring a GDF domain input.
+        const std::array<float, 8> defaultDomain{-25.0f, -25.0f, -25.0f, 0.25f, 25.0f, 25.0f, 25.0f, 0.0f};
+        auto domainBuf = device_->createBuffer({
+            .size = sizeof(defaultDomain),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::HostUpload,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!domainBuf) {
+            log = "Failed to allocate HWRT Radiosity schedule domain buffer";
+            return makeError(domainBuf.error());
+        }
+        void* mapped = (*domainBuf)->map();
+        if (!mapped) {
+            log = "Failed to map HWRT Radiosity schedule domain buffer";
+            return makeError(Error::Failure);
+        }
+        std::memcpy(mapped, defaultDomain.data(), sizeof(defaultDomain));
+        (*domainBuf)->flush({0, sizeof(defaultDomain)});
+        (*domainBuf)->unmap();
+        hwrtScheduleDomain_ = std::move(*domainBuf);
+    }
     auto blueNoise = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Vec2, log);
     if (!blueNoise) { return makeError(blueNoise.error()); }
     blueNoiseVec2_ = std::move(*blueNoise);
@@ -283,20 +359,29 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
         if (auto result = history_.initialize(*device_); !result) { return result; }
     }
     const auto compileKernel = [&](const char* module, const char* entry, ComputeKernel& kernel,
-        bool preCombinedRefresh = false) {
+        bool preCombinedRefresh = false, bool hardwareTrace = false) {
         std::vector<SlangMacroDefine> defines;
         if (layout_.persistentCards) { defines.push_back({"METALLIC_LUMEN_PERSISTENT_CARDS", "1"}); }
         if (preCombinedRefresh) { defines.push_back({"METALLIC_LUMEN_SURFACE_CACHE_PRECOMBINED_INDIRECT", "1"}); }
-        const auto abi = layout_.persistentCards ? parameterAbi<PersistentRadiosityParams>(kRadiosityPersistentABI) :
-            parameterAbi<LumenRadiosityParams>(kRadiosityABI);
+        if (hardwareTrace) { defines.push_back({"METALLIC_LUMEN_RADIOSITY_HWRT", "1"}); }
+        const auto abi = hardwareTrace
+            ? (layout_.persistentCards ? parameterAbi<PersistentHardwareRadiosityTraceParams>(kRadiosityPersistentHardwareABI)
+                                       : parameterAbi<HardwareRadiosityTraceParams>(kRadiosityHardwareABI))
+            : (layout_.persistentCards ? parameterAbi<PersistentRadiosityParams>(kRadiosityPersistentABI)
+                                       : parameterAbi<LumenRadiosityParams>(kRadiosityABI));
+        const std::span<const char* const> capabilities = hardwareTrace
+            ? std::span<const char* const>{kLumenHardwareTraceShaderCapabilities}
+            : std::span<const char* const>{};
         return ShaderRegistry::instance().getComputeKernel(*device_,
             {.moduleName = module, .entryPointName = entry, .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-                .macroDefines = defines},
+                .capabilities = capabilities, .macroDefines = defines},
             {.parameters = abi, .debugName = entry}, kernel, log);
     };
     constexpr char traceModule[] = "Features/DistanceField/LumenRadiosityTrace";
     constexpr char integrateModule[] = "Features/DistanceField/LumenRadiosityIntegrate";
-    if (auto result = compileKernel(traceModule, "lumenTraceRadiosityMain", trace_); !result) { return result; }
+    if (auto result = compileKernel(traceModule, "lumenTraceRadiosityMain", trace_, false, layout_.hardwareRayTracing); !result) {
+        return result;
+    }
     if (auto result = compileKernel(traceModule, "lumenFilterRadiosityMain", filter_); !result) { return result; }
     if (auto result = compileKernel(integrateModule, "lumenRadiosityConvertToSHMain", convertToSH_); !result) { return result; }
     if (auto result = compileKernel(integrateModule, "lumenRadiosityIntegrateMain", integrate_); !result) { return result; }
@@ -330,8 +415,12 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
 
 Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
 {
-    const auto clipmapCount = lumenGlobalTraceClipmapCount(context);
-    if (!clipmapCount) { return makeError(Error::InvalidArgument); }
+    uint32_t clipmapCount = 0;
+    if (!layout_.hardwareRayTracing) {
+        const auto resolvedClipmaps = lumenGlobalTraceClipmapCount(context);
+        if (!resolvedClipmaps) { return makeError(Error::InvalidArgument); }
+        clipmapCount = *resolvedClipmaps;
+    }
 
     const auto edge = layout_.atlasSize;
     for (auto name : {"cardDepth", "cardLighting", "cardNormal", "cardAlbedo", "cardEmissive", "cardDirectLighting"}) {
@@ -354,7 +443,7 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
     auto& commands = context.commandBuffer();
     ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
     if (layout_.persistentCards) {
-        return executePersistent(context, writer, *clipmapCount, sky);
+        return executePersistent(context, writer, clipmapCount, sky);
     }
 
     // Card history is world-space. Camera cuts affect the screen histories only.
@@ -417,7 +506,7 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
     }
     previousSunIrradianceMax_ = sunIrradianceMax;
 
-    auto params = bindParams(context, writer, *clipmapCount);
+    auto params = bindParams(context, writer, clipmapCount);
     if (historyValid) {
         if (runRefreshDense) {
             params.scene.cardLighting = writer.sampledImageHandle(currentLighting.view);
@@ -435,6 +524,16 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
     params.fastUpdateAmount = denseFastUpdate;
     const auto encoded = writer.encode(params, kRadiosityABI);
     if (!encoded) { return makeError(encoded.error()); }
+    EncodedParameters traceEncoded = *encoded;
+    if (layout_.hardwareRayTracing) {
+        auto hwScene = bindLumenHardwareTrace(context, writer);
+        if (!hwScene) { return makeError(hwScene.error()); }
+        // Multi-bounce feedback: trace against the same feedback lighting atlas selected above.
+        hwScene->cardLighting = params.scene.cardLighting;
+        const auto encodedHw = writer.encode(HardwareRadiosityTraceParams{*hwScene, params, 0u}, kRadiosityHardwareABI);
+        if (!encodedHw) { return makeError(encodedHw.error()); }
+        traceEncoded = *encodedHw;
+    }
 
     using Access = RenderGraphResourceAccess;
     const RenderGraphStageUse refreshUses[]{{"cardDepth", Access::TextureSampleRead},
@@ -443,12 +542,21 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
         {"currentLighting", Access::TextureStorageWrite}};
     const char* traceSource = runRefreshDense ? "currentLighting" :
         (historyValid && !refreshLighting) ? "previousLighting" : "cardLighting";
-    const RenderGraphStageUse traceUses[] = {{"pageTable", Access::TextureSampleRead}, {"pageAtlas", Access::TextureSampleRead},
-        {"coarseMip", Access::TextureSampleRead}, {"domain", Access::BufferStorageRead}, {"objectGrid", Access::BufferStorageRead},
-        {"objectGridScene", Access::BufferStorageRead}, {"cardScene", Access::BufferStorageRead}, {"cards", Access::BufferStorageRead},
-        {"cardDepth", Access::TextureSampleRead}, {"cardNormal", Access::TextureSampleRead},
-        {"traceRadiance", Access::TextureStorageWrite},
-        {traceSource, Access::TextureSampleRead}};
+    std::vector<RenderGraphStageUse> traceUses;
+    if (layout_.hardwareRayTracing) {
+        traceUses = {{"accelerationStructure", Access::AccelerationStructureShaderRead},
+            {"cardScene", Access::BufferStorageRead}, {"cards", Access::BufferStorageRead},
+            {"cardDepth", Access::TextureSampleRead}, {"cardNormal", Access::TextureSampleRead},
+            {"traceRadiance", Access::TextureStorageWrite},
+            {traceSource, Access::TextureSampleRead}};
+    } else {
+        traceUses = {{"pageTable", Access::TextureSampleRead}, {"pageAtlas", Access::TextureSampleRead},
+            {"coarseMip", Access::TextureSampleRead}, {"domain", Access::BufferStorageRead}, {"objectGrid", Access::BufferStorageRead},
+            {"objectGridScene", Access::BufferStorageRead}, {"cardScene", Access::BufferStorageRead}, {"cards", Access::BufferStorageRead},
+            {"cardDepth", Access::TextureSampleRead}, {"cardNormal", Access::TextureSampleRead},
+            {"traceRadiance", Access::TextureStorageWrite},
+            {traceSource, Access::TextureSampleRead}};
+    }
     const RenderGraphStageUse filterUses[] = {{"cards", Access::BufferStorageRead},
         {"cardDepth", Access::TextureSampleRead}, {"cardNormal", Access::TextureSampleRead},
         {"traceRadiance", Access::TextureSampleRead}, {"filteredRadiance", Access::TextureStorageWrite}};
@@ -473,7 +581,7 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
     const RenderGraphStage stages[] = {
         {"Combine fresh card direct lighting with retained irradiance", refreshUses,
             [&](CommandBuffer& cmd) { return refreshDenseLighting_.dispatch(cmd, *encoded, groups, groups, 1); }},
-        {"Trace card probes", traceUses, [&](CommandBuffer& cmd) { return trace_.dispatch(cmd, *encoded, groups, groups, 1); }},
+        {"Trace card probes", traceUses, [&](CommandBuffer& cmd) { return trace_.dispatch(cmd, traceEncoded, groups, groups, 1); }},
         {"Filter card probes", filterUses, [&](CommandBuffer& cmd) { return filter_.dispatch(cmd, *encoded, groups, groups, 1); }},
         {"Convert card probes to SH", shUses,
             [&](CommandBuffer& cmd) { return convertToSH_.dispatch(cmd, *encoded, probeGroups, probeGroups, 1); }},
@@ -516,7 +624,15 @@ LumenRadiosityParams LumenRadiosityPass::bindParams(RenderGraphExecutionContext&
     const auto writeOutput = [&](const char* name) { return writer.storageImageHandle(context.outputTexture(name).view()); };
     const auto outputBuffer = [&](const char* name) { return writer.buffer(context.outputBuffer(name).buffer()); };
     LumenRadiosityParams params{};
-    params.scene = bindLumenGlobalTrace(context, writer);
+    if (layout_.hardwareRayTracing) {
+        params.scene.cards = writer.buffer(context.inputBuffer("cards").buffer());
+        params.scene.cardScene = writer.buffer(context.inputBuffer("cardScene").buffer());
+        params.scene.cardDepth = sampled("cardDepth");
+        params.scene.cardLighting = sampled("cardLighting");
+        params.scene.sampler = writer.samplerHandle({});
+    } else {
+        params.scene = bindLumenGlobalTrace(context, writer);
+    }
     params.sky = bindLumenSky(context, writer);
     params.cardNormal = sampled("cardNormal");
     params.cardAlbedo = sampled("cardAlbedo");
@@ -599,7 +715,7 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
     RadiosityScheduleParams schedule{
         .cards = params.lighting.scene.cards,
         .cardScene = params.lighting.scene.cardScene,
-        .domains = params.lighting.scene.domains,
+        .domains = layout_.hardwareRayTracing ? writer.buffer(hwrtScheduleDomain_.get()) : params.lighting.scene.domains,
         .cardUpdates = writer.buffer(context.inputBuffer("cardUpdates").buffer()),
         .cardState = outputBuffer("cardState"),
         .scheduledCards = params.scheduledCards,
@@ -634,11 +750,23 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
     if (!encodedSchedule) { return makeError(encodedSchedule.error()); }
     const auto encodedLighting = writer.encode(params, kRadiosityPersistentABI);
     if (!encodedLighting) { return makeError(encodedLighting.error()); }
-    const auto indirect = [&](ComputeKernel& kernel, uint32_t argumentIndex, CommandBuffer& cmd) -> Result<> {
+    EncodedParameters encodedTrace = *encodedLighting;
+    if (layout_.hardwareRayTracing) {
+        auto hwScene = bindLumenHardwareTrace(context, writer);
+        if (!hwScene) { return makeError(hwScene.error()); }
+        // Multi-bounce feedback: persistent probes trace against the persistent outgoing lighting atlas.
+        hwScene->cardLighting = params.lighting.scene.cardLighting;
+        const auto encodedHw = writer.encode(
+            PersistentHardwareRadiosityTraceParams{*hwScene, params}, kRadiosityPersistentHardwareABI);
+        if (!encodedHw) { return makeError(encodedHw.error()); }
+        encodedTrace = *encodedHw;
+    }
+    const auto indirect = [&](ComputeKernel& kernel, const EncodedParameters& encodedParams,
+        uint32_t argumentIndex, CommandBuffer& cmd) -> Result<> {
         constexpr uint32_t stride = 3u * sizeof(uint32_t);
         const auto args = context.outputBuffer("indirectArgs").buffer()->slice({argumentIndex * stride, stride});
         if (!args) { return makeError(args.error()); }
-        return kernel.dispatchIndirect(cmd, *encodedLighting, *args);
+        return kernel.dispatchIndirect(cmd, encodedParams, *args);
     };
 
     using Access = RenderGraphResourceAccess;
@@ -651,11 +779,13 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
     constexpr Access imageRW = Access::TextureStorageReadWrite;
     constexpr Access args = Access::BufferIndirectRead;
     const Use clearUses[]{{"updateState", write}};
-    const Use buildPriorityUses[]{{"cards", read}, {"cardScene", read}, {"domain", read}, {"cardUpdates", read},
+    std::vector<Use> buildPriorityUses{{"cards", read}, {"cardScene", read}, {"cardUpdates", read},
         {"cardState", read}, {"updateState", rw}};
+    if (!layout_.hardwareRayTracing) { buildPriorityUses.push_back({"domain", read}); }
     const Use selectPriorityUses[]{{"updateState", rw}};
-    const Use listUses[]{{"cards", read}, {"cardScene", read}, {"domain", read}, {"cardUpdates", read},
+    std::vector<Use> listUses{{"cards", read}, {"cardScene", read}, {"cardUpdates", read},
         {"cardState", rw}, {"updateState", rw}, {"scheduledCards", write}, {"refreshCards", write}};
+    if (!layout_.hardwareRayTracing) { listUses.push_back({"domain", read}); }
     const Use finishUses[]{{"cardScene", read}, {"updateState", read}, {"indirectArgs", write}, {"updateStatistics", write}};
     std::vector<Use> refreshUses{{"indirectArgs", args}, {"updateState", read}, {"refreshCards", read},
         {"cardDepth", sample}, {"cardAlbedo", sample}, {"cardEmissive", sample}, {"cardDirectLighting", sample},
@@ -666,10 +796,18 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
     if (layout_.surfaceCachePreCombinedIndirect) {
         refreshUses.push_back({"cardLighting", sample});
     }
-    const Use traceUses[]{{"indirectArgs", args}, {"updateState", read}, {"scheduledCards", read},
-        {"pageTable", sample}, {"pageAtlas", sample}, {"coarseMip", sample}, {"domain", read}, {"objectGrid", read},
-        {"objectGridScene", read}, {"cardScene", read}, {"cards", read}, {"cardDepth", sample}, {"cardNormal", sample},
-        {"lighting", sample}, {"traceRadiance", imageWrite}};
+    std::vector<Use> traceUses;
+    if (layout_.hardwareRayTracing) {
+        traceUses = {{"indirectArgs", args}, {"updateState", read}, {"scheduledCards", read},
+            {"accelerationStructure", Access::AccelerationStructureShaderRead},
+            {"cardScene", read}, {"cards", read}, {"cardDepth", sample}, {"cardNormal", sample},
+            {"lighting", sample}, {"traceRadiance", imageWrite}};
+    } else {
+        traceUses = {{"indirectArgs", args}, {"updateState", read}, {"scheduledCards", read},
+            {"pageTable", sample}, {"pageAtlas", sample}, {"coarseMip", sample}, {"domain", read}, {"objectGrid", read},
+            {"objectGridScene", read}, {"cardScene", read}, {"cards", read}, {"cardDepth", sample}, {"cardNormal", sample},
+            {"lighting", sample}, {"traceRadiance", imageWrite}};
+    }
     const Use filterUses[]{{"indirectArgs", args}, {"updateState", read}, {"scheduledCards", read},
         {"cards", read}, {"cardDepth", sample}, {"cardNormal", sample},
         {"traceRadiance", sample}, {"filteredRadiance", imageWrite}};
@@ -696,12 +834,12 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
             [&](CommandBuffer& cmd) { return finishSchedule_.dispatch(cmd, *encodedSchedule, 1); }},
         {layout_.surfaceCachePreCombinedIndirect ? "Clear reset cards and publish pre-combined lighting" :
             "Refresh invalidated and directly relit card lighting", refreshUses,
-            [&](CommandBuffer& cmd) { return indirect(refreshCards_, 0, cmd); }},
-        {"Trace selected card probes", traceUses, [&](CommandBuffer& cmd) { return indirect(trace_, 1, cmd); }},
-        {"Filter selected card probes", filterUses, [&](CommandBuffer& cmd) { return indirect(filter_, 1, cmd); }},
-        {"Convert selected card probes to SH", shUses, [&](CommandBuffer& cmd) { return indirect(convertToSH_, 2, cmd); }},
+            [&](CommandBuffer& cmd) { return indirect(refreshCards_, *encodedLighting, 0, cmd); }},
+        {"Trace selected card probes", traceUses, [&](CommandBuffer& cmd) { return indirect(trace_, encodedTrace, 1, cmd); }},
+        {"Filter selected card probes", filterUses, [&](CommandBuffer& cmd) { return indirect(filter_, *encodedLighting, 1, cmd); }},
+        {"Convert selected card probes to SH", shUses, [&](CommandBuffer& cmd) { return indirect(convertToSH_, *encodedLighting, 2, cmd); }},
         {"Accumulate selected card irradiance and combine outgoing lighting", integrateUses,
-            [&](CommandBuffer& cmd) { return indirect(integrate_, 1, cmd); }},
+            [&](CommandBuffer& cmd) { return indirect(integrate_, *encodedLighting, 1, cmd); }},
     };
     std::vector<RenderGraphTextureImport> importedTextures;
     std::string indirectHistoryKey;

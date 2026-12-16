@@ -23,11 +23,11 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e030008ull;
-constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e030009ull;
+constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e03000cull;
+constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e03000dull;
 constexpr uint64_t kLumenTemporalRoughSpecularABIBit = 0x0000000000100000ull;
-constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03000aull;
-constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03000bull;
+constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03000eull;
+constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03000full;
 
 struct LumenTemporalGatherParams {
     ShaderSampledImage indirectDiffuse, position, normal, directColor;
@@ -52,8 +52,11 @@ struct LumenTemporalGatherParams {
     ShaderStorageImage temporalHistoryState, temporalHistoryGeometry;
     uint32_t publishTemporalHistory;
     float globalLightingFastUpdate;
+    float neighborhoodClampGamma;
+    ShaderSampledImage resolveVariance, previousResolveVariance;
+    ShaderStorageImage currentResolveVariance;
 };
-static_assert(sizeof(LumenTemporalGatherParams) == 304 &&
+static_assert(sizeof(LumenTemporalGatherParams) == 320 &&
     offsetof(LumenTemporalGatherParams, maxFramesAccumulated) == 240 &&
     offsetof(LumenTemporalGatherParams, previousPosition) == 252 &&
     offsetof(LumenTemporalGatherParams, shortRangeAORaw) == 256 &&
@@ -61,15 +64,17 @@ static_assert(sizeof(LumenTemporalGatherParams) == 304 &&
     offsetof(LumenTemporalGatherParams, fastUpdateAmount) == 284 &&
     offsetof(LumenTemporalGatherParams, temporalHistoryState) == 288 &&
     offsetof(LumenTemporalGatherParams, publishTemporalHistory) == 296 &&
-    offsetof(LumenTemporalGatherParams, globalLightingFastUpdate) == 300);
+    offsetof(LumenTemporalGatherParams, globalLightingFastUpdate) == 300 &&
+    offsetof(LumenTemporalGatherParams, neighborhoodClampGamma) == 304 &&
+    offsetof(LumenTemporalGatherParams, currentResolveVariance) == 316);
 
 struct LumenTemporalRoughSpecularParams {
     LumenTemporalGatherParams base;
     ShaderSampledImage roughSpecular, previousRoughSpecular;
     ShaderStorageImage roughSpecularOutput, currentRoughSpecular;
 };
-static_assert(offsetof(LumenTemporalRoughSpecularParams, roughSpecular) == 304 &&
-    sizeof(LumenTemporalRoughSpecularParams) == 320);
+static_assert(offsetof(LumenTemporalRoughSpecularParams, roughSpecular) == 320 &&
+    sizeof(LumenTemporalRoughSpecularParams) == 336);
 
 struct LumenHistoryFixParams {
     ShaderSampledImage tempDiffuse, position, normal, directColor, indirectDiffuse;
@@ -82,12 +87,15 @@ struct LumenHistoryFixParams {
     float historyFixKernelRadius, historyFixDepthWeightScale;
     ShaderSampledImage tempShortRangeAO;
     ShaderStorageImage shortRangeAO, currentShortRangeAO;
-    uint32_t padding0;
+    ShaderSampledImage resolveVariance;
+    float bilateralVarianceThreshold, bilateralStrongVarianceThreshold;
 };
-static_assert(sizeof(LumenHistoryFixParams) == 104 &&
+static_assert(sizeof(LumenHistoryFixParams) == 112 &&
     offsetof(LumenHistoryFixParams, width) == 48 &&
     offsetof(LumenHistoryFixParams, maxFramesAccumulated) == 72 &&
-    offsetof(LumenHistoryFixParams, tempShortRangeAO) == 88);
+    offsetof(LumenHistoryFixParams, tempShortRangeAO) == 88 &&
+    offsetof(LumenHistoryFixParams, resolveVariance) == 100 &&
+    offsetof(LumenHistoryFixParams, bilateralVarianceThreshold) == 104);
 
 struct LumenHistoryFixRoughSpecularParams {
     LumenHistoryFixParams base;
@@ -95,8 +103,8 @@ struct LumenHistoryFixRoughSpecularParams {
     ShaderStorageImage roughSpecularOutput, currentRoughSpecular;
     uint32_t padding1;
 };
-static_assert(offsetof(LumenHistoryFixRoughSpecularParams, tempRoughSpecular) == 104 &&
-    sizeof(LumenHistoryFixRoughSpecularParams) == 120);
+static_assert(offsetof(LumenHistoryFixRoughSpecularParams, tempRoughSpecular) == 112 &&
+    sizeof(LumenHistoryFixRoughSpecularParams) == 128);
 
 struct TemporalGatherHistoryContent {
     uint64_t reprojectionRevision = 0;
@@ -129,11 +137,21 @@ public:
         const auto fixNumSamples = properties().value("historyFixNumSamples", RenderGraphProperties(8u));
         const auto fixKernelRadius = properties().value("historyFixKernelRadius", RenderGraphProperties(16.0f));
         const auto fixDepthWeightScale = properties().value("historyFixDepthWeightScale", RenderGraphProperties(10000.0f));
+        const auto clampProp = properties().value("neighborhoodClamp", RenderGraphProperties(false));
+        const auto clampGamma = properties().value("neighborhoodClampGamma", RenderGraphProperties(1.5f));
+        const auto varBilateral = properties().value("varianceGuidedBilateral", RenderGraphProperties(false));
+        const auto varThresh = properties().value("bilateralVarianceThreshold", RenderGraphProperties(0.04f));
+        const auto strongVarThresh = properties().value("bilateralStrongVarianceThreshold", RenderGraphProperties(0.5f));
         return !ao.is_boolean() || ao != compiledShortRangeAO_ ||
             !dynamic.is_boolean() || dynamic != compiledDynamicReprojection_ ||
             !fast.is_boolean() || fast != compiledFastLightingUpdate_ ||
             !roughSpecular.is_boolean() || roughSpecular != compiledRoughSpecular_ ||
             !historyFix.is_boolean() || historyFix != compiledHistoryFix_ ||
+            !clampProp.is_boolean() || clampProp != compiledNeighborhoodClamp_ ||
+            !clampGamma.is_number() || clampGamma.get<float>() != neighborhoodClampGamma_ ||
+            !varBilateral.is_boolean() || varBilateral != compiledVarianceGuidedBilateral_ ||
+            !varThresh.is_number() || varThresh.get<float>() != bilateralVarianceThreshold_ ||
+            !strongVarThresh.is_number() || strongVarThresh.get<float>() != bilateralStrongVarianceThreshold_ ||
             !fixNumFrames.is_number() || fixNumFrames.get<float>() != historyFixNumFrames_ ||
             !fixNumSamples.is_number_integer() || fixNumSamples.get<int64_t>() < 1 ||
             fixNumSamples.get<int64_t>() != int64_t(historyFixNumSamples_) ||
@@ -191,6 +209,18 @@ private:
         return value != properties().end() && *value == true;
     }
 
+    bool neighborhoodClampEnabled() const
+    {
+        const auto value = properties().find("neighborhoodClamp");
+        return value != properties().end() && *value == true;
+    }
+
+    bool varianceGuidedBilateralEnabled() const
+    {
+        const auto value = properties().find("varianceGuidedBilateral");
+        return value != properties().end() && *value == true;
+    }
+
     Device* device_ = nullptr;
     ComputeKernel kernel_;
     ComputeKernel historyFixKernel_;
@@ -200,11 +230,16 @@ private:
     uint32_t historyFixNumSamples_ = 8u;
     float historyFixKernelRadius_ = 16.0f;
     float historyFixDepthWeightScale_ = 10000.0f;
+    float neighborhoodClampGamma_ = 1.5f;
+    float bilateralVarianceThreshold_ = 0.04f;
+    float bilateralStrongVarianceThreshold_ = 0.5f;
     bool compiledShortRangeAO_ = false;
     bool compiledDynamicReprojection_ = false;
     bool compiledFastLightingUpdate_ = false;
     bool compiledRoughSpecular_ = false;
     bool compiledHistoryFix_ = false;
+    bool compiledNeighborhoodClamp_ = false;
+    bool compiledVarianceGuidedBilateral_ = false;
     // The shared manager invalidates its resources during ordinary editor camera
     // motion. Retain this pass's reprojectable history across that event.
     HistoryResourceManager history_;
@@ -259,6 +294,10 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
     }
     if (historyFix) {
         using Access = RenderGraphResourceAccess;
+        if (varianceGuidedBilateralEnabled()) {
+            reflection.addTextureInput("resolveVariance", "Optional spatial resolve relative variance for variance-guided bilateral HistoryFix")
+                .sampledRead().format = Format::R16Sfloat;
+        }
         auto& tempDiffuse = reflection.addTextureOutput("historyFixTempDiffuse", "Pre-HistoryFix temporal diffuse and packed state")
             .storageWrite().stageAccess(Access::TextureSampleRead).transient(RenderGraphInitialization::FullOverwrite);
         tempDiffuse.format = Format::RGBA16Sfloat;
@@ -370,11 +409,48 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
         return makeError(Error::InvalidArgument);
     }
     historyFixDepthWeightScale_ = properties().value("historyFixDepthWeightScale", 10000.0f);
+    const auto clampProp = properties().find("neighborhoodClamp");
+    if (clampProp != properties().end() && !clampProp->is_boolean()) {
+        log = "Lumen Temporal Gather neighborhoodClamp must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto clampGamma = properties().find("neighborhoodClampGamma");
+    if (clampGamma != properties().end() &&
+        (!clampGamma->is_number() || !std::isfinite(clampGamma->get<float>()) ||
+            clampGamma->get<float>() < 0.25f || clampGamma->get<float>() > 8.0f)) {
+        log = "Lumen Temporal Gather neighborhoodClampGamma must be a finite number in [0.25, 8]";
+        return makeError(Error::InvalidArgument);
+    }
+    neighborhoodClampGamma_ = properties().value("neighborhoodClampGamma", 1.5f);
+    const auto varBilateral = properties().find("varianceGuidedBilateral");
+    if (varBilateral != properties().end() &&
+        (!varBilateral->is_boolean() || (*varBilateral == true && !historyFixEnabled()))) {
+        log = "Lumen Temporal Gather varianceGuidedBilateral must be a boolean and requires historyFix when enabled";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto varThresh = properties().find("bilateralVarianceThreshold");
+    if (varThresh != properties().end() &&
+        (!varThresh->is_number() || !std::isfinite(varThresh->get<float>()) ||
+            varThresh->get<float>() < 0.0f || varThresh->get<float>() > 1.0f)) {
+        log = "Lumen Temporal Gather bilateralVarianceThreshold must be a finite number in [0, 1]";
+        return makeError(Error::InvalidArgument);
+    }
+    bilateralVarianceThreshold_ = properties().value("bilateralVarianceThreshold", 0.04f);
+    const auto strongVarThresh = properties().find("bilateralStrongVarianceThreshold");
+    if (strongVarThresh != properties().end() &&
+        (!strongVarThresh->is_number() || !std::isfinite(strongVarThresh->get<float>()) ||
+            strongVarThresh->get<float>() <= bilateralVarianceThreshold_ || strongVarThresh->get<float>() > 2.0f)) {
+        log = "Lumen Temporal Gather bilateralStrongVarianceThreshold must exceed bilateralVarianceThreshold and be <= 2";
+        return makeError(Error::InvalidArgument);
+    }
+    bilateralStrongVarianceThreshold_ = properties().value("bilateralStrongVarianceThreshold", 0.5f);
     compiledShortRangeAO_ = shortRangeAOEnabled();
     compiledDynamicReprojection_ = dynamicReprojection();
     compiledFastLightingUpdate_ = fastLightingUpdateEnabled();
     compiledRoughSpecular_ = roughSpecularEnabled();
     compiledHistoryFix_ = historyFixEnabled();
+    compiledNeighborhoodClamp_ = neighborhoodClampEnabled();
+    compiledVarianceGuidedBilateral_ = varianceGuidedBilateralEnabled();
     device_ = context.device;
     const bool ditherHistory = properties().value("stochasticHistoryQuantization", false);
     if (ditherHistory || compiledShortRangeAO_) {
@@ -388,7 +464,7 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     } else {
         blueNoiseScalar_.reset();
     }
-    std::array<SlangMacroDefine, 6> defines{};
+    std::array<SlangMacroDefine, 8> defines{};
     size_t defineCount = 0;
     if (ditherHistory) { defines[defineCount++] = {"METALLIC_LUMEN_DITHER_HISTORY", "1"}; }
     if (compiledDynamicReprojection_) { defines[defineCount++] = {"METALLIC_LUMEN_DYNAMIC_REPROJECTION", "1"}; }
@@ -396,6 +472,8 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     if (compiledFastLightingUpdate_) { defines[defineCount++] = {"METALLIC_LUMEN_FAST_LIGHTING_UPDATE", "1"}; }
     if (compiledRoughSpecular_) { defines[defineCount++] = {"METALLIC_LUMEN_ROUGH_SPECULAR", "1"}; }
     if (compiledHistoryFix_) { defines[defineCount++] = {"METALLIC_LUMEN_HISTORY_FIX", "1"}; }
+    if (compiledNeighborhoodClamp_) { defines[defineCount++] = {"METALLIC_LUMEN_NEIGHBORHOOD_CLAMP", "1"}; }
+    if (compiledVarianceGuidedBilateral_) { defines[defineCount++] = {"METALLIC_LUMEN_VARIANCE_BILATERAL", "1"}; }
     lastContent_.reset();
     celestialMotion_.reset();
     if (auto result = history_.initialize(*device_); !result) { return result; }
@@ -458,9 +536,11 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
 
     const std::string historyScope = "LumenTemporalGather." + context.passName() + ".";
     const std::array names{historyScope + "diffuse", historyScope + "geometry", historyScope + "shortRangeAO",
-        historyScope + "roughSpecular"};
-    const std::array formats{Format::RGBA16Sfloat, Format::RGBA32Sfloat, Format::R32Uint, Format::RGBA16Sfloat};
-    const std::array enabledHistories{true, true, compiledShortRangeAO_, compiledRoughSpecular_};
+        historyScope + "roughSpecular", historyScope + "resolveVariance"};
+    const std::array formats{Format::RGBA16Sfloat, Format::RGBA32Sfloat, Format::R32Uint, Format::RGBA16Sfloat,
+        Format::R16Sfloat};
+    const std::array enabledHistories{true, true, compiledShortRangeAO_, compiledRoughSpecular_,
+        compiledVarianceGuidedBilateral_};
     history_.beginFrame(context.frameIndex());
     const bool historyReset = lastContent_ != content || lastFrame_ + 1 != context.frameIndex() || !view || view->frame[1] == 0 ||
         lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax);
@@ -495,8 +575,11 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     const auto previousGeometry = history_.texture(names[1], HistorySlot::Previous);
     const auto previousShortRangeAO = compiledShortRangeAO_ ? history_.texture(names[2], HistorySlot::Previous) : HistoryTextureRef{};
     const auto previousRoughSpecular = compiledRoughSpecular_ ? history_.texture(names[3], HistorySlot::Previous) : HistoryTextureRef{};
+    const auto previousResolveVariance = compiledVarianceGuidedBilateral_ ? history_.texture(names[4], HistorySlot::Previous) : HistoryTextureRef{};
     const bool historyValid = previousDiffuse.valid && previousGeometry.valid &&
-        (!compiledShortRangeAO_ || previousShortRangeAO.valid) && (!compiledRoughSpecular_ || previousRoughSpecular.valid);
+        (!compiledShortRangeAO_ || previousShortRangeAO.valid) &&
+        (!compiledRoughSpecular_ || previousRoughSpecular.valid) &&
+        (!compiledVarianceGuidedBilateral_ || previousResolveVariance.valid);
 
     auto& commands = context.commandBuffer();
     ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
@@ -522,6 +605,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     params.currentGeometry = writer.storageImageHandle(currentGeometry.view);
     params.historyValid = historyValid;
     params.globalLightingFastUpdate = globalLightingFastUpdate;
+    params.neighborhoodClampGamma = neighborhoodClampGamma_;
     params.width = content.width;
     params.height = content.height;
     if (view) {
@@ -610,6 +694,21 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             textures.push_back(import("previousRoughSpecular", previousRoughSpecular));
         }
     }
+    HistoryTextureRef currentResolveVariance{};
+    if (compiledVarianceGuidedBilateral_) {
+        currentResolveVariance = history_.texture(names[4], HistorySlot::Current);
+        params.resolveVariance = writer.sampledImageHandle(context.inputTexture("resolveVariance").view());
+        params.previousResolveVariance = historyValid
+            ? writer.sampledImageHandle(previousResolveVariance.view) : params.resolveVariance;
+        params.currentResolveVariance = writer.storageImageHandle(currentResolveVariance.view);
+        uses.push_back({"resolveVariance", Access::TextureSampleRead});
+        uses.push_back({"currentResolveVariance", Access::TextureStorageWrite});
+        textures.push_back(import("currentResolveVariance", currentResolveVariance));
+        if (historyValid) {
+            uses.push_back({"previousResolveVariance", Access::TextureSampleRead});
+            textures.push_back(import("previousResolveVariance", previousResolveVariance));
+        }
+    }
     const bool publishScreenHistory = publishesScreenTraceHistory();
     const auto screenNames = publishScreenHistory ? lumenScreenTraceHistoryNames(context.passName()) : std::array<std::string, 2>{};
     const bool publishTemporal = publishesTemporalHistory();
@@ -682,6 +781,8 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         fix.historyFixNumSamplePairs = (std::clamp(historyFixNumSamples_, 1u, 32u) + 1u) / 2u;
         fix.historyFixKernelRadius = std::clamp(historyFixKernelRadius_, 1.0f, 64.0f);
         fix.historyFixDepthWeightScale = std::max(historyFixDepthWeightScale_, 0.0f);
+        fix.bilateralVarianceThreshold = bilateralVarianceThreshold_;
+        fix.bilateralStrongVarianceThreshold = bilateralStrongVarianceThreshold_;
         fixUses = {
             {"historyFixTempDiffuse", Access::TextureSampleRead},
             {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
@@ -689,6 +790,10 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             {"indirectDiffuse", Access::TextureStorageWrite}, {"color", Access::TextureStorageWrite},
             {"currentDiffuse", Access::TextureStorageWrite},
         };
+        if (compiledVarianceGuidedBilateral_) {
+            fix.resolveVariance = writer.sampledImageHandle(currentResolveVariance.view);
+            fixUses.push_back({"currentResolveVariance", Access::TextureSampleRead});
+        }
         if (compiledShortRangeAO_) {
             fix.diffuseAlbedo = params.diffuseAlbedo;
             fix.hasDiffuseAlbedo = 1u;

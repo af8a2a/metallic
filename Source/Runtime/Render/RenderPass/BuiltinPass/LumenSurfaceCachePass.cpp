@@ -455,6 +455,10 @@ private:
     bool hardwarePunctualShadows() const;
     bool hardwareRectShadows() const;
     bool usesHardwareRayQuery() const { return hardwarePunctualShadows() || hardwareSunShadows(); }
+    bool usesHardwareOnlyShadows() const
+    {
+        return shadowedLighting() && hardwareSunShadows() && hardwarePunctualShadows() && hardwareRectShadows();
+    }
     bool asyncCompute() const;
     bool exportDirectIrradiance() const;
     bool persistentCards() const;
@@ -567,12 +571,13 @@ RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileCont
         .texture2D(layout.edge, layout.edge).storageWrite().stageAccess(RenderGraphResourceAccess::TextureStorageWrite);
     depth.format = Format::R16Unorm;
     const bool separateDirectLighting = separateLighting();
-    const bool useGdfShadows = shadowedLighting();
-    if (separateDirectLighting || useGdfShadows) {
+    const bool useShadowed = shadowedLighting();
+    const bool useGdfShadows = useShadowed && !usesHardwareOnlyShadows();
+    if (separateDirectLighting || useShadowed) {
         depth.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
         addAsyncAccess(depth, RenderGraphResourceAccess::TextureSampleRead);
     }
-    if (!useGdfShadows) {
+    if (!useShadowed) {
         addAsyncAccess(hardwareDepth, RenderGraphResourceAccess::TextureSampleRead);
         addAsyncAccess(depth, RenderGraphResourceAccess::TextureStorageWrite);
     }
@@ -601,7 +606,8 @@ RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileCont
         auto& dom = reflection.addBufferInput("domain", "GDF clipmap domains").buffer(0, kGDFDomainStride).storageRead()
             .stageAccess(RenderGraphResourceAccess::BufferStorageRead);
         addAsyncAccess(dom, RenderGraphResourceAccess::BufferStorageRead);
-
+    }
+    if (useShadowed) {
         const uint32_t subTilesPerCardAxis = (layout.tile + kCardTileSize - 1u) / kCardTileSize;
         const uint64_t tileListWords = uint64_t(layout.capacity()) * subTilesPerCardAxis * subTilesPerCardAxis *
             (kCardTileMaxLights + 1u);
@@ -882,6 +888,9 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         if (hardwareSun) { hardwareLighting.push_back({"METALLIC_SURFACE_CACHE_HARDWARE_SUN_SHADOWS", "1"}); }
         if (hardwarePunctual) { hardwareLighting.push_back({"METALLIC_SURFACE_CACHE_HARDWARE_LOCAL_SHADOWS", "1"}); }
         if (hardwareRect) { hardwareLighting.push_back({"METALLIC_SURFACE_CACHE_HARDWARE_RECT_SHADOWS", "1"}); }
+        if (hardwareSun && hardwarePunctual && hardwareRect) {
+            hardwareLighting.push_back({"METALLIC_SURFACE_CACHE_HARDWARE_ONLY_SHADOWS", "1"});
+        }
     }
     const auto lightingAbi = !useShadows ? parameterAbi<ResolveParams>(kResolveABI) :
         anyHardware ? parameterAbi<HardwareLightingParams>(kHardwareLightingABI) :
@@ -1494,22 +1503,25 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         lighting.rectLightSamples = rectLightSamples_;
         lighting.rectGridCenterRadius = geometry.rectGridCenterRadius;
     }
+    const bool hardwareOnly = shadowed && hardwareSun && hardwarePunctual && hardwareRect;
     TextureHandle pageTable, coarseMip;
     BufferHandle domains;
     uint32_t clipmapCount = 0;
     bool hasIESProfiles = false;
     if (shadowed) {
-        pageTable = context.inputTexture("pageTable");
-        coarseMip = context.inputTexture("coarseMip");
-        domains = context.inputBuffer("domain");
-        const auto& table = pageTable.desc();
-        const auto& coarse = coarseMip.desc();
-        clipmapCount = coarse.depth / coarse.width;
-        if (clipmapCount < 1 || clipmapCount > 6 || coarse.width != coarse.height ||
-            coarse.depth != coarse.width * clipmapCount || table.width != table.height ||
-            table.depth != table.width * clipmapCount || domains.desc().size != clipmapCount * kGDFDomainStride) {
-            spdlog::error("Surface Cache shadowed lighting requires matching quantized GDF clipmap resources");
-            return makeError(Error::InvalidArgument);
+        if (!hardwareOnly) {
+            pageTable = context.inputTexture("pageTable");
+            coarseMip = context.inputTexture("coarseMip");
+            domains = context.inputBuffer("domain");
+            const auto& table = pageTable.desc();
+            const auto& coarse = coarseMip.desc();
+            clipmapCount = coarse.depth / coarse.width;
+            if (clipmapCount < 1 || clipmapCount > 6 || coarse.width != coarse.height ||
+                coarse.depth != coarse.width * clipmapCount || table.width != table.height ||
+                table.depth != table.width * clipmapCount || domains.desc().size != clipmapCount * kGDFDomainStride) {
+                spdlog::error("Surface Cache shadowed lighting requires matching quantized GDF clipmap resources");
+                return makeError(Error::InvalidArgument);
+            }
         }
         std::vector<IESProfileAssignment> assignments;
         lighting.punctual = buildPunctualLightRecords(&scene, resolvedLighting, &assignments);
@@ -1517,7 +1529,7 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         auto profiles = publishIESProfiles(*device_, context.commandBuffer(), lighting.punctual, assignments);
         if (!profiles) { return makeError(profiles.error()); }
         lighting.iesProfiles = std::move(*profiles);
-        if (clipmapCount > 1 && context.viewConstants()) {
+        if (!hardwareOnly && clipmapCount > 1 && context.viewConstants()) {
             const auto& eye = context.viewConstants()->current.eye;
             lighting.clipmapEye = {eye[0], eye[1], eye[2]};
         }
@@ -1854,8 +1866,13 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         {"cards", Access::BufferStorageRead}, {"cardTileLightLists", Access::BufferStorageWrite}};
     std::vector<RenderGraphStageUse> lightingUses{{"albedo", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"emissive", Access::TextureSampleRead}, {"depth", Access::TextureSampleRead}, {"cards", Access::BufferStorageRead},
-        {"pageTable", Access::TextureSampleRead}, {"pageAtlas", Access::TextureSampleRead}, {"coarseMip", Access::TextureSampleRead},
-        {"domain", Access::BufferStorageRead}, {lightingOutput, Access::TextureStorageWrite}};
+        {lightingOutput, Access::TextureStorageWrite}};
+    if (!hardwareOnly) {
+        lightingUses.push_back({"pageTable", Access::TextureSampleRead});
+        lightingUses.push_back({"pageAtlas", Access::TextureSampleRead});
+        lightingUses.push_back({"coarseMip", Access::TextureSampleRead});
+        lightingUses.push_back({"domain", Access::BufferStorageRead});
+    }
     std::unique_ptr<Buffer> localLights;
     bool importedHistoryPreviousIndirect = false;
     const auto ensureHistoryIndirectImported = [&]() {
@@ -1908,10 +1925,12 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
         bindLighting(writer, params);
         params.depth = writer.sampledImageHandle(context.outputTexture("depth").view());
         params.sunCastsShadow = lighting.sunCastsShadow;
-        params.pageTable = writer.sampledImageHandle(pageTable.view());
-        params.pageAtlas = writer.sampledImageHandle(context.inputTexture("pageAtlas").view());
-        params.coarseMip = writer.sampledImageHandle(coarseMip.view());
-        params.domains = writer.buffer(domains.buffer());
+        if (!hardwareOnly) {
+            params.pageTable = writer.sampledImageHandle(pageTable.view());
+            params.pageAtlas = writer.sampledImageHandle(context.inputTexture("pageAtlas").view());
+            params.coarseMip = writer.sampledImageHandle(coarseMip.view());
+            params.domains = writer.buffer(domains.buffer());
+        }
         params.localLights = writer.buffer(localLights.get());
         params.distanceSampler = writer.samplerHandle({});
         params.clipmapCount = clipmapCount;

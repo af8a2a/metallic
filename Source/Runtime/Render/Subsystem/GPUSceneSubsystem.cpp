@@ -1555,17 +1555,47 @@ const MeshletStreamShadowGeometryView* GPUSceneSubsystem::shadowGeometry(
         ? &found->second.resources : nullptr;
 }
 
+void GPUSceneSubsystem::publishRayTracingStream(const RayTracingAccelerationStructure* accelerationStructure,
+    uint64_t frameIndex, uint64_t sceneIdentity, MeshletStreamRayTracingView resources)
+{
+    if (accelerationStructure == nullptr || !resources.valid()) {
+        return;
+    }
+    rayTracingStreams_[accelerationStructure] = {frameIndex, sceneIdentity, std::move(resources)};
+}
+
+const MeshletStreamRayTracingView* GPUSceneSubsystem::rayTracingStreamForAccelerationStructure(
+    const RayTracingAccelerationStructure* accelerationStructure,
+    uint64_t frameIndex, uint64_t sceneIdentity) const
+{
+    if (accelerationStructure == nullptr) {
+        return nullptr;
+    }
+    const auto found = rayTracingStreams_.find(accelerationStructure);
+    if (found == rayTracingStreams_.end() || found->second.frameIndex != frameIndex ||
+        !found->second.resources.valid()) {
+        return nullptr;
+    }
+    if (sceneIdentity != 0 && found->second.sceneIdentity != 0 &&
+        found->second.sceneIdentity != sceneIdentity) {
+        return nullptr;
+    }
+    return &found->second.resources;
+}
+
 void GPUSceneSubsystem::endFrame(const RenderSubsystemFrameContext&)
 {
     // This publication is only consumed while recording the matching frame.
     // Recorded consumers retain their runtime until the submission retires.
     shadowGeometry_.clear();
+    rayTracingStreams_.clear();
 }
 
 void GPUSceneSubsystem::shutdown()
 {
     visibilityStreams_.clear();
     shadowGeometry_.clear();
+    rayTracingStreams_.clear();
     if (pendingPublication_ != nullptr) { pendingPublication_->cancel(); }
     pendingPublication_.reset();
     scene_.invalidateGpuResources();

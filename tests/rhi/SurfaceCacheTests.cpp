@@ -3,13 +3,19 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ColorSpace.h"
+#include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/HistoryResources.h"
+#include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Debug/LumenProbeTraceReadback.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenHardwareRayTracing.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenProbePlacement.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/MeshCards.h"
 #include "Runtime/Scene/MeshDistanceField.h"
@@ -7215,6 +7221,779 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenSurfaceCacheDL04HardwareSunTest);
+
+struct HWRTProbeRay {
+    std::array<float, 4> originAndTMin{};
+    std::array<float, 4> dirAndTMax{};
+    std::array<uint32_t, 4> options{}; // x: avoidSelf, y: sampleSurfaceCache, z: mask, w: pad
+};
+static_assert(sizeof(HWRTProbeRay) == 48);
+
+struct HWRTProbeOutput {
+    std::array<float, 4> normalAndHitT{};
+    std::array<float, 4> radianceAndPad{};
+    std::array<float, 4> hitPosAndPad{};
+    std::array<uint32_t, 4> flagsAndIds{}; // x: bits(hit,front,twoSided,validSC,moving,visOccluded), y: objectId, z: instanceId, w: cardIdx
+};
+static_assert(sizeof(HWRTProbeOutput) == 64);
+
+struct HWRTProbeParams {
+    render::builtin_pass::ShaderLumenHardwareTraceBindings hwScene;
+    render::ShaderBuffer rays;
+    render::ShaderBuffer outputs;
+    uint32_t rayCount = 0;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(HWRTProbeParams) == 80 && alignof(HWRTProbeParams) == 8 &&
+    offsetof(HWRTProbeParams, rays) == 64);
+
+constexpr uint64_t kHWRTProbeTestABI = 0x4c554d454e990001ull;
+constexpr uint32_t kHWRTProbeRayCount = 8u;
+
+struct WorldAABB {
+    float3 min{std::numeric_limits<float>::infinity()};
+    float3 max{-std::numeric_limits<float>::infinity()};
+    float3 center() const { return (min + max) * 0.5f; }
+    float3 extent() const { return max - min; }
+};
+
+WorldAABB computeRenderNodeWorldBounds(const scene::Scene& scene, uint32_t nodeIndex)
+{
+    WorldAABB bounds;
+    const auto& rn = scene.renderNodes()[nodeIndex];
+    const auto& prim = scene.renderPrimitives()[rn.renderPrimitiveIndex];
+    const auto& m = rn.worldMatrix.a;
+    for (const float3& p : prim.positions) {
+        const float3 w{
+            m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+            m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+            m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]};
+        bounds.min = {std::min(bounds.min.x, w.x), std::min(bounds.min.y, w.y), std::min(bounds.min.z, w.z)};
+        bounds.max = {std::max(bounds.max.x, w.x), std::max(bounds.max.y, w.y), std::max(bounds.max.z, w.z)};
+    }
+    return bounds;
+}
+
+class LumenHWRTProbeTestPass final : public render::ComputePass {
+public:
+    static bool ensureRegistered()
+    {
+        static const bool registered = render::registerRenderGraphPassType(
+            "LumenHWRTProbeTestPass", "Inline RayQuery HWRT Lumen shared-base probe pass",
+            [] { return std::make_unique<LumenHWRTProbeTestPass>(); });
+        return registered;
+    }
+
+    std::span<const render::RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array required{render::GPUSceneSubsystem::kSubsystemId};
+        return required;
+    }
+
+    render::RenderGraphSceneDependency sceneDependency() const override
+    {
+        return render::builtin_pass::lumenHardwareTraceSceneDependency(true);
+    }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        render::builtin_pass::reflectLumenHardwareTraceInputs(reflection);
+        reflection.addBufferOutput("probeResults", "HWRT probe ray outputs")
+            .buffer(uint64_t(kHWRTProbeRayCount) * sizeof(HWRTProbeOutput), sizeof(uint32_t))
+            .storageWrite().bufferLayout("u32");
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        using namespace render;
+        if (auto r = builtin_pass::validateLumenHardwareTraceCapabilities(context.device, log); !r) {
+            return r;
+        }
+        device_ = context.device;
+        const std::string shaderDir = properties().value("shaderDir", std::string{});
+        if (shaderDir.empty()) {
+            log = "LumenHWRTProbeTestPass requires shaderDir property";
+            return makeError(Error::InvalidArgument);
+        }
+
+        const auto& jsonRays = properties().at("rays");
+        if (!jsonRays.is_array() || jsonRays.size() != kHWRTProbeRayCount) {
+            log = "LumenHWRTProbeTestPass requires exactly 8 rays";
+            return makeError(Error::InvalidArgument);
+        }
+        std::array<HWRTProbeRay, kHWRTProbeRayCount> rays{};
+        for (size_t i = 0; i < kHWRTProbeRayCount; ++i) {
+            const auto& r = jsonRays.at(i);
+            for (size_t c = 0; c < 4; ++c) {
+                rays[i].originAndTMin[c] = r.at("o").at(c).get<float>();
+                rays[i].dirAndTMax[c] = r.at("d").at(c).get<float>();
+                rays[i].options[c] = r.at("opt").at(c).get<uint32_t>();
+            }
+        }
+        auto rayBuf = device_->createBuffer({
+            .size = sizeof(rays),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::HostUpload,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!rayBuf) { return makeError(rayBuf.error()); }
+        void* mapped = (*rayBuf)->map();
+        if (!mapped) { return makeError(Error::Failure); }
+        std::memcpy(mapped, rays.data(), sizeof(rays));
+        (*rayBuf)->flush({0, sizeof(rays)});
+        (*rayBuf)->unmap();
+        rayBuffer_ = std::move(*rayBuf);
+
+        const std::filesystem::path shaderPath = std::filesystem::path(shaderDir) / "LumenHWRTProbeTest.slang";
+        {
+            std::ofstream out(shaderPath, std::ios::binary | std::ios::trunc);
+            out << R"SLANG(#language slang 2026
+module LumenHWRTProbeTest;
+
+import ShaderCore;
+import ParameterRoot;
+import LumenHardwareRayTracing;
+
+using Metallic;
+using Metallic.Lumen;
+
+struct ProbeRay
+{
+    float4 originAndTMin;
+    float4 dirAndTMax;
+    uint4 options;
+};
+
+struct ProbeOutput
+{
+    float4 normalAndHitT;
+    float4 radianceAndPad;
+    float4 hitPosAndPad;
+    uint4 flagsAndIds;
+};
+
+struct ProbeParams
+{
+    LumenHardwareTraceBindings hwScene;
+    ResourceHandle<StructuredBuffer<ProbeRay>> rays;
+    ResourceHandle<RWStructuredBuffer<ProbeOutput>> outputs;
+    uint rayCount;
+    uint pad0;
+};
+
+[shader("compute")]
+[numthreads(8, 1, 1)]
+void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
+{
+    ProbeParams params = getParameters<ProbeParams>();
+    if (tid.x >= params.rayCount) { return; }
+
+    ProbeRay r = resolveUniform(params.rays)[tid.x];
+    LumenHardwareTraceScene scene = resolveLumenHardwareTraceScene(params.hwScene);
+
+    LumenHardwareRayInput input;
+    input.origin = r.originAndTMin.xyz;
+    input.tMin = r.originAndTMin.w;
+    input.direction = r.dirAndTMax.xyz;
+    input.tMax = r.dirAndTMax.w;
+    input.surfaceCacheBias = 0.0f;
+    input.minSurfaceCacheDistance = 0.005f;
+    input.instanceMask = r.options.z;
+    input.avoidSelfIntersections = r.options.x != 0u;
+    input.sampleSurfaceCache = r.options.y != 0u;
+
+    LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(scene, input);
+    bool visOccluded = traceLumenHardwareVisibilityRay(
+        scene, input.origin, input.direction, input.tMin, input.tMax, input.instanceMask);
+
+    uint flags = (hit.bHit ? 1u : 0u) |
+        (hit.bFrontFace ? 2u : 0u) |
+        (hit.bTwoSided ? 4u : 0u) |
+        (hit.bValidSurfaceCache ? 8u : 0u) |
+        (hit.bIsMoving ? 16u : 0u) |
+        (visOccluded ? 32u : 0u);
+
+    ProbeOutput outRec;
+    outRec.normalAndHitT = float4(hit.geometryWorldNormal, hit.hitDistance);
+    outRec.radianceAndPad = float4(hit.radiance, 0.0f);
+    outRec.hitPosAndPad = float4(hit.hitPosition, 0.0f);
+    outRec.flagsAndIds = uint4(flags, hit.objectId, hit.instanceId, hit.dominantCardIndex);
+    resolveUniform(params.outputs)[tid.x] = outRec;
+}
+)SLANG";
+            if (!out) {
+                log = "Failed to write LumenHWRTProbeTest.slang";
+                return makeError(Error::Failure);
+            }
+        }
+
+        const char* extraPaths[] = {PROJECT_SOURCE_DIR "/Shaders"};
+        return ShaderRegistry::instance().getComputeKernel(
+            *device_,
+            {.moduleName = "LumenHWRTProbeTest",
+             .entryPointName = "lumenHWRTProbeMain",
+             .searchPath = shaderDir.c_str(),
+             .additionalSearchPaths = extraPaths,
+             .capabilities = builtin_pass::kLumenHardwareTraceShaderCapabilities},
+            {.parameters = parameterAbi<HWRTProbeParams>(kHWRTProbeTestABI),
+             .debugName = "LumenHWRTProbeTest"},
+            kernel_,
+            log);
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        using namespace render;
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) { return makeError(registry.error()); }
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(context.commandBuffer()));
+        auto hwScene = builtin_pass::bindLumenHardwareTrace(context, writer);
+        if (!hwScene) { return makeError(hwScene.error()); }
+        HWRTProbeParams params{
+            .hwScene = *hwScene,
+            .rays = writer.buffer(rayBuffer_.get()),
+            .outputs = writer.buffer(context.outputBuffer("probeResults").buffer()),
+            .rayCount = kHWRTProbeRayCount,
+        };
+        auto encoded = writer.encode(params, kHWRTProbeTestABI);
+        if (!encoded) { return makeError(encoded.error()); }
+        const RenderGraphStageUse uses[]{
+            {"accelerationStructure", RenderGraphResourceAccess::AccelerationStructureShaderRead},
+            {"cards", RenderGraphResourceAccess::BufferStorageRead},
+            {"cardScene", RenderGraphResourceAccess::BufferStorageRead},
+            {"cardDepth", RenderGraphResourceAccess::TextureSampleRead},
+            {"cardLighting", RenderGraphResourceAccess::TextureSampleRead},
+            {"probeResults", RenderGraphResourceAccess::BufferStorageWrite},
+        };
+        const RenderGraphStage stage{
+            "Probe HWRT Lumen shared base", uses,
+            [&](CommandBuffer& cmd) { return kernel_.dispatch(cmd, *encoded, 1u, 1u, 1u); }};
+        return context.executeStages({&stage, 1u});
+    }
+
+private:
+    render::Device* device_ = nullptr;
+    std::unique_ptr<render::Buffer> rayBuffer_;
+    render::ComputeKernel kernel_;
+};
+
+class LumenHWRTBaseTest final : public RHITest {
+public:
+    LumenHWRTBaseTest()
+    {
+        name = "lumen_hwrt_base_normal_backface_visibility";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        LumenHWRTProbeTestPass::ensureRegistered();
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {.applicationName = "Lumen HWRT shared base test",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true, .enableRayTracingAccelerationStructure = true, .enableRayQuery = true,
+            .enableClusterAccelerationStructure = true, .validationSink = validation.sink()});
+        if (hasError(device, Error::Unsupported)) {
+            return RHITestResult::skip("Lumen HWRT base test requires ray query and CLAS support");
+        }
+        if (!device) { return RHITestResult::fail("Could not initialize Lumen HWRT base device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("Lumen HWRT base test requires R16 depth storage formats");
+        }
+
+        const auto fixture = context.outputDirectory / "LumenHWRTBase.gltf";
+        std::error_code copyError;
+        std::filesystem::copy_file(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/SingleBounce.gltf",
+            fixture, std::filesystem::copy_options::overwrite_existing, copyError);
+        if (copyError) { return RHITestResult::fail("Could not copy HWRT base fixture: " + copyError.message()); }
+        scene::SceneDocument document;
+        if (!document.load(fixture)) { return RHITestResult::fail(document.lastLoadResult().error); }
+        const auto receiver = document.objectForNode(0).entity();
+        const auto emitter = document.objectForNode(1).entity();
+        const auto blocker = document.objectForNode(2).entity();
+
+        auto emitterMat = document.materials()[1];
+        emitterMat.emissiveFactor = float3(6.0f, 2.0f, 1.0f);
+        if (!document.setMaterialProperties(1, emitterMat)) {
+            return RHITestResult::fail("Could not configure HWRT base emitter material");
+        }
+
+        const WorldAABB rBounds = computeRenderNodeWorldBounds(document, 0);
+        const float3 rCenter = rBounds.center();
+
+        // Position emitter directly in front of receiver (+Z).
+        auto emitterMatrix = document.nodes()[1].worldMatrix;
+        const WorldAABB eInitial = computeRenderNodeWorldBounds(document, 1);
+        emitterMatrix.a[12] += rCenter.x - eInitial.center().x;
+        emitterMatrix.a[13] += rCenter.y - eInitial.center().y;
+        emitterMatrix.a[14] += (rBounds.max.z + 1.2f) - eInitial.min.z;
+        if (!document.setObjectWorldMatrix(emitter, emitterMatrix)) {
+            return RHITestResult::fail("Could not place HWRT base emitter");
+        }
+        const WorldAABB eBounds = computeRenderNodeWorldBounds(document, 1);
+        const float3 eCenter = eBounds.center();
+
+        // Position blocker aside with negative-scale mirror + non-uniform scale (det = -0.75 < 0).
+        const auto makeMirroredBlockerMatrix = [&](float xOffset) {
+            float4x4 m = float4x4::Identity();
+            m.a[0] = -1.0f;
+            m.a[5] = 1.5f;
+            m.a[10] = 0.5f;
+            m.a[12] = rCenter.x - 2.0f + xOffset;
+            m.a[13] = rCenter.y;
+            m.a[14] = rCenter.z;
+            return m;
+        };
+        if (!document.setObjectWorldMatrix(blocker, makeMirroredBlockerMatrix(0.0f))) {
+            return RHITestResult::fail("Could not place mirrored HWRT base blocker");
+        }
+        const WorldAABB bBounds = computeRenderNodeWorldBounds(document, 2);
+        const float3 bCenter = bBounds.center();
+
+        std::string log;
+        std::vector<std::string> cardPaths;
+        for (int32_t mesh = 0; mesh < 3; ++mesh) {
+            const auto cards = context.outputDirectory / ("LumenHWRTBase" + std::to_string(mesh) + ".meshcards");
+            if (!writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail(log);
+            }
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        const auto makeRayJson = [](float3 o, float tMin, float3 d, float tMax, uint32_t avoidSelf, uint32_t sampleSC) {
+            return RenderGraphProperties{
+                {"o", {o.x, o.y, o.z, tMin}},
+                {"d", {d.x, d.y, d.z, tMax}},
+                {"opt", {avoidSelf, sampleSC, 0xffu, 0u}},
+            };
+        };
+        RenderGraphProperties raysJson = RenderGraphProperties::array({
+            // 0: Unmirrored front hit on receiver +Z face (sunlit)
+            makeRayJson({rCenter.x, rCenter.y, rBounds.max.z + 0.5f}, 0.0f, {0.0f, 0.0f, -1.0f}, 5.0f, 1u, 1u),
+            // 1: Front hit on bright emissive emitter -Z face
+            makeRayJson({eCenter.x, eCenter.y, eBounds.min.z - 0.3f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u),
+            // 2: Front hit on negative-scale mirrored blocker +Z face (det < 0)
+            makeRayJson({bCenter.x, bCenter.y, bBounds.max.z + 0.5f}, 0.0f, {0.0f, 0.0f, -1.0f}, 5.0f, 1u, 1u),
+            // 3: Single-sided backface hit from inside receiver (dist > skipBackFaceHitDistance)
+            makeRayJson(rCenter, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u),
+            // 4: AvoidSelfIntersections ON (0.015 m inside receiver +Z wall -> skips backface, hits emitter)
+            makeRayJson({rCenter.x, rCenter.y, rBounds.max.z - 0.015f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u),
+            // 5: AvoidSelfIntersections OFF (same ray -> stops at receiver backface, dark)
+            makeRayJson({rCenter.x, rCenter.y, rBounds.max.z - 0.015f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 0u, 1u),
+            // 6: Open sky miss + clear visibility
+            makeRayJson({rCenter.x, rBounds.max.y + 1.0f, rCenter.z}, 0.0f, {0.0f, 1.0f, 0.0f}, 10.0f, 1u, 1u),
+            // 7: Short visibility ray terminating before receiver
+            makeRayJson({rCenter.x, rCenter.y, rBounds.max.z + 0.5f}, 0.0f, {0.0f, 0.0f, -1.0f}, 0.25f, 1u, 0u),
+        });
+
+        RenderGraph graph;
+        if (!graph.addNode("SceneAccelerationStructurePass", "SceneAS", {{"AsyncComputePreferred", false},
+                {"meshletNormalConeCull", false}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceHWRT", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"hardwareSunShadows", true}, {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenHWRTProbeTestPass", "Probe", {{"shaderDir", context.outputDirectory.generic_string()},
+                {"rays", std::move(raysJson)}}) ||
+            !graph.addEdge("SceneAS.accelerationStructure", "SurfaceHWRT.accelerationStructure") ||
+            !graph.addEdge("SceneAS.accelerationStructure", "Probe.accelerationStructure") ||
+            !graph.addEdge("SurfaceHWRT.cards", "Probe.cards") ||
+            !graph.addEdge("SurfaceHWRT.scene", "Probe.cardScene") ||
+            !graph.addEdge("SurfaceHWRT.depth", "Probe.cardDepth") ||
+            !graph.addEdge("SurfaceHWRT.lighting", "Probe.cardLighting") ||
+            !graph.markOutput("Probe.probeResults")) {
+            return RHITestResult::fail("Could not build zero-GDF HWRT base probe graph");
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env;
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.moon.enabled = false;
+        env.sun.enabled = true;
+        // Shine from +Y,+Z so sun rays clear the emitter in front of receiver +Z face.
+        env.sun.direction = {0.0f, -0.8f, -0.6f};
+        env.sun.illuminance = 4.0f;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Could not configure HWRT base lighting");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 4.0f};
+        camera.orthographic = true;
+        camera.orthoHeight = 4.0f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid HWRT base camera");
+        }
+
+        CardUpdateInspector inspector;
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "Probe"}, {"resources", debug::DebugValue::array({
+                cardBufferCapture("Probe.probeResults", kHWRTProbeRayCount * sizeof(HWRTProbeOutput) / sizeof(uint32_t))})}}
+        })}}}};
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("HWRT base compile: " + log);
+        }
+        const RenderGraphSubmitDesc submit{.graphicsQueue = gpu.getQueue(QueueType::Graphics), .recordingWorkerLimit = 1};
+        const auto runFrame = [&](std::array<HWRTProbeOutput, kHWRTProbeRayCount>& out, std::string_view label) -> std::string {
+            if (const auto r = executor.execute(submit); !r) { return std::string(label) + ": " + std::string(resultToString(r)); }
+            if (!executor.waitForSubmittedWork()) { return std::string(label) + ": wait failed"; }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") { return std::string(label) + ": " + inspector.response.dump(); }
+            const auto job = inspector.response.at("result").at("jobs").at(0).at("job").get<std::string>();
+            const auto cap = inspector.runtime.core().completedCapture(job);
+            if (!cap || cap->artifacts.empty() || cap->artifacts[0].bytes.size() != sizeof(out)) {
+                return std::string(label) + ": invalid probe readback size";
+            }
+            std::memcpy(out.data(), cap->artifacts[0].bytes.data(), sizeof(out));
+            return {};
+        };
+
+        auto nearNormal = [](const std::array<float, 4>& n, float3 expected) {
+            return std::abs(n[0] - expected.x) < 1e-3f &&
+                std::abs(n[1] - expected.y) < 1e-3f &&
+                std::abs(n[2] - expected.z) < 1e-3f;
+        };
+
+        // Frame 1: Static geometry validation across all 8 probe rays.
+        std::array<HWRTProbeOutput, kHWRTProbeRayCount> f1{};
+        if (auto err = runFrame(f1, "Frame 1"); !err.empty()) { return RHITestResult::fail(err); }
+
+        const auto checkBit = [](const HWRTProbeOutput& o, uint32_t bit) { return (o.flagsAndIds[0] & bit) != 0u; };
+        constexpr uint32_t kHit = 1u, kFront = 2u, kTwoSided = 4u, kValidSC = 8u, kMoving = 16u, kVisBlocked = 32u;
+
+        // Ray 0: Unmirrored receiver +Z front hit.
+        if (!checkBit(f1[0], kHit) || !checkBit(f1[0], kFront) || !checkBit(f1[0], kValidSC) || !checkBit(f1[0], kVisBlocked) ||
+            checkBit(f1[0], kMoving) || f1[0].flagsAndIds[1] != uint32_t(receiver) ||
+            !nearNormal(f1[0].normalAndHitT, {0.0f, 0.0f, 1.0f}) || !(f1[0].radianceAndPad[0] > 0.1f)) {
+            return RHITestResult::fail(std::format("Ray 0 receiver front hit failed: flags=0x{:x} obj={} n=({:.4f},{:.4f},{:.4f}) rad={:.4f}",
+                f1[0].flagsAndIds[0], f1[0].flagsAndIds[1], f1[0].normalAndHitT[0], f1[0].normalAndHitT[1],
+                f1[0].normalAndHitT[2], f1[0].radianceAndPad[0]));
+        }
+        // Ray 1: Emissive emitter -Z front hit.
+        if (!checkBit(f1[1], kHit) || !checkBit(f1[1], kFront) || !checkBit(f1[1], kValidSC) ||
+            f1[1].flagsAndIds[1] != uint32_t(emitter) ||
+            !nearNormal(f1[1].normalAndHitT, {0.0f, 0.0f, -1.0f}) || !(f1[1].radianceAndPad[0] > 1.0f)) {
+            return RHITestResult::fail(std::format("Ray 1 emitter hit failed: flags=0x{:x} obj={} n=({:.4f},{:.4f},{:.4f}) rad={:.4f}",
+                f1[1].flagsAndIds[0], f1[1].flagsAndIds[1], f1[1].normalAndHitT[0], f1[1].normalAndHitT[1],
+                f1[1].normalAndHitT[2], f1[1].radianceAndPad[0]));
+        }
+        // Ray 2: Negative-scale mirrored blocker +Z front hit (verifies sign(det) mirror normal correction!).
+        if (!checkBit(f1[2], kHit) || !checkBit(f1[2], kFront) || checkBit(f1[2], kMoving) ||
+            f1[2].flagsAndIds[1] != uint32_t(blocker) || !nearNormal(f1[2].normalAndHitT, {0.0f, 0.0f, 1.0f})) {
+            return RHITestResult::fail(std::format("Ray 2 mirrored blocker normal failed: flags=0x{:x} obj={} n=({:.4f},{:.4f},{:.4f})",
+                f1[2].flagsAndIds[0], f1[2].flagsAndIds[1], f1[2].normalAndHitT[0], f1[2].normalAndHitT[1], f1[2].normalAndHitT[2]));
+        }
+        // Ray 3: Single-sided backface hit (dist > 0.05m) -> dark hit, no exterior SurfaceCache leak.
+        if (!checkBit(f1[3], kHit) || checkBit(f1[3], kFront) || checkBit(f1[3], kTwoSided) || checkBit(f1[3], kValidSC) ||
+            f1[3].flagsAndIds[1] != uint32_t(receiver) ||
+            f1[3].radianceAndPad[0] != 0.0f || f1[3].radianceAndPad[1] != 0.0f || f1[3].radianceAndPad[2] != 0.0f) {
+            return RHITestResult::fail(std::format("Ray 3 backface dark hit failed: flags=0x{:x} obj={} rad=({:.4f},{:.4f},{:.4f})",
+                f1[3].flagsAndIds[0], f1[3].flagsAndIds[1], f1[3].radianceAndPad[0], f1[3].radianceAndPad[1], f1[3].radianceAndPad[2]));
+        }
+        // Ray 4 vs Ray 5: AvoidSelfIntersections Retrace skips short 1.5cm self-backface and reaches emitter.
+        if (!checkBit(f1[4], kHit) || !checkBit(f1[4], kFront) || !checkBit(f1[4], kValidSC) ||
+            f1[4].flagsAndIds[1] != uint32_t(emitter) || !(f1[4].radianceAndPad[0] > 1.0f)) {
+            return RHITestResult::fail(std::format("Ray 4 AvoidSelfIntersections retrace failed: flags=0x{:x} obj={} t={:.4f} rad={:.4f}",
+                f1[4].flagsAndIds[0], f1[4].flagsAndIds[1], f1[4].normalAndHitT[3], f1[4].radianceAndPad[0]));
+        }
+        if (!checkBit(f1[5], kHit) || checkBit(f1[5], kFront) || checkBit(f1[5], kValidSC) ||
+            f1[5].flagsAndIds[1] != uint32_t(receiver) || !(f1[5].normalAndHitT[3] < 0.03f) ||
+            f1[5].radianceAndPad[0] != 0.0f) {
+            return RHITestResult::fail(std::format("Ray 5 un-retraced self-backface control failed: flags=0x{:x} obj={} t={:.4f} rad={:.4f}",
+                f1[5].flagsAndIds[0], f1[5].flagsAndIds[1], f1[5].normalAndHitT[3], f1[5].radianceAndPad[0]));
+        }
+        // Ray 6 & Ray 7: Sky miss and finite visibility clear parity.
+        if (checkBit(f1[6], kHit) || checkBit(f1[6], kVisBlocked) || std::abs(f1[6].normalAndHitT[3] - 10.0f) > 1e-3f) {
+            return RHITestResult::fail(std::format("Ray 6 sky miss failed: flags=0x{:x} t={:.4f}", f1[6].flagsAndIds[0], f1[6].normalAndHitT[3]));
+        }
+        if (checkBit(f1[7], kHit) || checkBit(f1[7], kVisBlocked)) {
+            return RHITestResult::fail(std::format("Ray 7 finite clear visibility failed: flags=0x{:x}", f1[7].flagsAndIds[0]));
+        }
+
+        // Frame 2: Move mirrored blocker slightly -> bIsMoving becomes true on blocker only.
+        const float shiftX = std::min(0.03f, 0.15f * bBounds.extent().x);
+        if (!document.setObjectWorldMatrix(blocker, makeMirroredBlockerMatrix(shiftX))) {
+            return RHITestResult::fail("Could not translate mirrored blocker on Frame 2");
+        }
+        std::array<HWRTProbeOutput, kHWRTProbeRayCount> f2{};
+        if (auto err = runFrame(f2, "Frame 2 moving"); !err.empty()) { return RHITestResult::fail(err); }
+        if (!checkBit(f2[2], kHit) || !checkBit(f2[2], kMoving) || checkBit(f2[0], kMoving)) {
+            return RHITestResult::fail(std::format("Frame 2 bIsMoving check failed: blockerFlags=0x{:x} receiverFlags=0x{:x}",
+                f2[2].flagsAndIds[0], f2[0].flagsAndIds[0]));
+        }
+
+        // Frame 3: Keep blocker stationary -> bIsMoving resets cleanly to false.
+        std::array<HWRTProbeOutput, kHWRTProbeRayCount> f3{};
+        if (auto err = runFrame(f3, "Frame 3 stationary"); !err.empty()) { return RHITestResult::fail(err); }
+        if (!checkBit(f3[2], kHit) || checkBit(f3[2], kMoving)) {
+            return RHITestResult::fail(std::format("Frame 3 bIsMoving reset failed: blockerFlags=0x{:x}", f3[2].flagsAndIds[0]));
+        }
+
+        if (validation.failed()) {
+            return RHITestResult::fail("HWRT base Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format(
+            "HWRT shared base verified (zero-GDF SurfaceCache, mirrored normal=({:.3f},{:.3f},{:.3f}), "
+            "backface dark, AvoidSelfIntersections retrace rad={:.2f}, visibility parity, bIsMoving 0->1->0).",
+            f1[2].normalAndHitT[0], f1[2].normalAndHitT[1], f1[2].normalAndHitT[2], f1[4].radianceAndPad[0]));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenHWRTBaseTest);
+
+class LumenRadiosityHWRTTest final : public RHITest {
+public:
+    LumenRadiosityHWRTTest()
+    {
+        name = "lumen_radiosity_hwrt";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using HalfPixel = std::array<uint16_t, 4>;
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {.applicationName = "Lumen Radiosity HWRT test",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true, .enableRayTracingAccelerationStructure = true, .enableRayQuery = true,
+            .enableClusterAccelerationStructure = true, .validationSink = validation.sink()});
+        if (hasError(device, Error::Unsupported)) {
+            return RHITestResult::skip("Lumen Radiosity HWRT requires ray query and CLAS support");
+        }
+        if (!device) { return RHITestResult::fail("Could not initialize Lumen Radiosity HWRT device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("Lumen Radiosity HWRT requires R16 depth storage formats");
+        }
+
+        const auto fixture = context.outputDirectory / "LumenRadiosityHWRT.gltf";
+        std::error_code copyError;
+        std::filesystem::copy_file(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/SingleBounce.gltf",
+            fixture, std::filesystem::copy_options::overwrite_existing, copyError);
+        if (copyError) { return RHITestResult::fail("Could not copy Radiosity HWRT fixture: " + copyError.message()); }
+        scene::SceneDocument document;
+        if (!document.load(fixture)) { return RHITestResult::fail(document.lastLoadResult().error); }
+        const auto receiver = document.objectForNode(0).entity();
+        const auto emitter = document.objectForNode(1).entity();
+        const auto blocker = document.objectForNode(2).entity();
+
+        auto emitterMat = document.materials()[1];
+        emitterMat.emissiveFactor = float3(8.0f, 3.0f, 1.0f);
+        if (!document.setMaterialProperties(1, emitterMat)) {
+            return RHITestResult::fail("Could not configure Radiosity HWRT emitter material");
+        }
+
+        const WorldAABB rBounds = computeRenderNodeWorldBounds(document, 0);
+        const float3 rCenter = rBounds.center();
+        auto emitterMatrix = document.nodes()[1].worldMatrix;
+        const WorldAABB eInitial = computeRenderNodeWorldBounds(document, 1);
+        emitterMatrix.a[12] += rCenter.x - eInitial.center().x;
+        emitterMatrix.a[13] += rCenter.y - eInitial.center().y;
+        emitterMatrix.a[14] += (rBounds.max.z + 1.2f) - eInitial.min.z;
+        if (!document.setObjectWorldMatrix(emitter, emitterMatrix)) {
+            return RHITestResult::fail("Could not align Radiosity HWRT emitter along +Z");
+        }
+        const WorldAABB eBounds = computeRenderNodeWorldBounds(document, 1);
+        const float3 rToE = normalize(eBounds.center() - rCenter);
+        const float3 midPos = {rCenter.x, rCenter.y, 0.5f * (rBounds.max.z + eBounds.min.z)};
+
+        const auto makeThinBlockerMatrix = [&](float offAxisShift) {
+            float4x4 m = float4x4::Identity();
+            // Thin 2cm wall orthogonal to +Z between receiver and emitter.
+            m.a[0] = 3.0f; m.a[5] = 3.0f; m.a[10] = 0.02f;
+            m.a[12] = midPos.x + offAxisShift; m.a[13] = midPos.y; m.a[14] = midPos.z;
+            return m;
+        };
+        if (!document.setObjectWorldMatrix(blocker, makeThinBlockerMatrix(4.0f))) {
+            return RHITestResult::fail("Could not move Radiosity HWRT blocker aside");
+        }
+
+        std::string log;
+        std::vector<std::string> cardPaths;
+        for (int32_t mesh = 0; mesh < 3; ++mesh) {
+            const auto cards = context.outputDirectory / ("LumenRadiosityHWRT" + std::to_string(mesh) + ".meshcards");
+            if (!writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail(log);
+            }
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        // Pure HWRT graph: ZERO GlobalDistanceFieldPagesPass!
+        RenderGraph graph;
+        if (!graph.addNode("SceneAccelerationStructurePass", "SceneAS", {{"AsyncComputePreferred", false},
+                {"meshletNormalConeCull", false}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceHWRT", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"hardwareSunShadows", true}, {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenRadiosityPass", "RadiosityDense", {{"atlasSize", kAtlasEdge},
+                {"tileResolution", kTileEdge}, {"persistentCards", false}, {"hardwareRayTracing", true}}) ||
+            !graph.addNode("LumenRadiosityPass", "RadiosityPersistent", {{"atlasSize", kAtlasEdge},
+                {"tileResolution", kTileEdge}, {"persistentCards", true}, {"maxCardsPerFrame", kPersistentResidentCards},
+                {"hardwareRayTracing", true}}) ||
+            !graph.addEdge("SceneAS.accelerationStructure", "SurfaceHWRT.accelerationStructure") ||
+            !graph.addEdge("SurfaceHWRT.cardUpdates", "RadiosityPersistent.cardUpdates")) {
+            return RHITestResult::fail("Could not build zero-GDF Radiosity HWRT graph");
+        }
+        for (const char* pass : {"RadiosityDense", "RadiosityPersistent"}) {
+            if (!graph.addEdge("SceneAS.accelerationStructure", makeRenderGraphFieldName(pass, "accelerationStructure")) ||
+                !graph.addEdge("SurfaceHWRT.cards", makeRenderGraphFieldName(pass, "cards")) ||
+                !graph.addEdge("SurfaceHWRT.scene", makeRenderGraphFieldName(pass, "cardScene")) ||
+                !graph.addEdge("SurfaceHWRT.depth", makeRenderGraphFieldName(pass, "cardDepth")) ||
+                !graph.addEdge("SurfaceHWRT.lighting", makeRenderGraphFieldName(pass, "cardLighting")) ||
+                !graph.addEdge("SurfaceHWRT.normal", makeRenderGraphFieldName(pass, "cardNormal")) ||
+                !graph.addEdge("SurfaceHWRT.albedo", makeRenderGraphFieldName(pass, "cardAlbedo")) ||
+                !graph.addEdge("SurfaceHWRT.emissive", makeRenderGraphFieldName(pass, "cardEmissive")) ||
+                !graph.addEdge("SurfaceHWRT.directIrradiance", makeRenderGraphFieldName(pass, "cardDirectLighting")) ||
+                !graph.markOutput(makeRenderGraphFieldName(pass, "lighting"))) {
+                return RHITestResult::fail("Could not wire zero-GDF Radiosity HWRT inputs");
+            }
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env;
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.sun.enabled = false;
+        env.moon.enabled = false;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Could not configure Radiosity HWRT dark sun environment");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 4.0f};
+        camera.orthographic = true;
+        camera.orthoHeight = 4.0f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid Radiosity HWRT camera");
+        }
+
+        HistoryResourceManager history;
+        if (!history.initialize(gpu)) { return RHITestResult::fail("Could not initialize Radiosity HWRT history"); }
+        CardUpdateInspector inspector;
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "SurfaceHWRT"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("SurfaceHWRT.depth"),
+                cardBufferCapture("SurfaceHWRT.cards", kPersistentCardCapacity * sizeof(CapturedCard) / sizeof(uint32_t))})}},
+            {{"pass", "RadiosityDense"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("RadiosityDense.indirectIrradiance")})}},
+            {{"pass", "RadiosityPersistent"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("RadiosityPersistent.indirectIrradiance")})}},
+        })}}}};
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("Radiosity HWRT compile: " + log);
+        }
+        const RenderGraphSubmitDesc submit{.graphicsQueue = gpu.getQueue(QueueType::Graphics),
+            .historyResources = &history, .recordingWorkerLimit = 1};
+
+        std::array<CardCapture, 3> cap{};
+        const auto runFrame = [&](std::string_view label) -> std::string {
+            if (const auto r = executor.execute(submit); !r) { return std::string(label) + ": " + std::string(resultToString(r)); }
+            if (!executor.waitForSubmittedWork()) { return std::string(label) + ": wait failed"; }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") { return std::string(label) + ": " + inspector.response.dump(); }
+            const auto& jobs = inspector.response.at("result").at("jobs");
+            for (size_t i = 0; i < cap.size(); ++i) {
+                cap[i] = inspector.runtime.core().completedCapture(jobs.at(i).at("job").get<std::string>());
+                if (!cap[i]) { return std::string(label) + ": missing capture"; }
+            }
+            return {};
+        };
+
+        // Run 5 frames with clear line of sight so both dense and persistent Radiosity converge.
+        for (uint32_t f = 0; f < 5u; ++f) {
+            if (auto err = runFrame("Open frame"); !err.empty()) { return RHITestResult::fail(err); }
+        }
+
+        uint32_t facingSlot = kPersistentCardCapacity;
+        for (uint32_t slot = 0; slot < kPersistentResidentCards; ++slot) {
+            const auto card = readSurfaceValue<CapturedCard>(cap[0]->artifacts[1].bytes, slot);
+            const float facing = card.axisZ[0] * rToE.x + card.axisZ[1] * rToE.y + card.axisZ[2] * rToE.z;
+            if (card.metadata[0] == uint32_t(receiver) && facing > 0.95f) {
+                facingSlot = slot;
+                break;
+            }
+        }
+        if (facingSlot == kPersistentCardCapacity) {
+            return RHITestResult::fail("Could not find receiver card facing emitter");
+        }
+
+        const auto avgCardRed = [&](const CardCapture& radiosityCap) -> std::pair<float, bool> {
+            double sum = 0.0;
+            uint32_t count = 0u;
+            for (uint32_t row = 0; row < kTileEdge; ++row) {
+                const uint32_t base = cardPixelOffset(facingSlot, row);
+                for (uint32_t col = 0; col < kTileEdge; ++col) {
+                    const size_t px = base + col;
+                    if (readSurfaceValue<uint16_t>(cap[0]->artifacts[0].bytes, px) == UINT16_MAX) { continue; }
+                    const auto rgba = readSurfaceValue<HalfPixel>(radiosityCap->artifacts[0].bytes, px);
+                    for (size_t c = 0; c < 4; ++c) {
+                        if (!std::isfinite(halfToFloat(rgba[c]))) { return {0.0f, false}; }
+                    }
+                    sum += halfToFloat(rgba[0]);
+                    ++count;
+                }
+            }
+            return {count > 0u ? float(sum / double(count)) : 0.0f, count > 0u};
+        };
+
+        const auto [openDense, okDenseOpen] = avgCardRed(cap[1]);
+        const auto [openPersist, okPersistOpen] = avgCardRed(cap[2]);
+        if (!okDenseOpen || !okPersistOpen || !(openDense > 0.08f) || !(openPersist > 0.08f)) {
+            return RHITestResult::fail(std::format("HWRT Radiosity open-view indirect too weak or non-finite: dense={:.4f} persistent={:.4f}",
+                openDense, openPersist));
+        }
+
+        // Slide 2cm thin blocker right between emitter and receiver and converge 10 frames
+        // (persistent cards decay at 0.8^N per frame when alpha=0.2 -> 0.8^10 ~ 0.107 << 0.25).
+        if (!document.setObjectWorldMatrix(blocker, makeThinBlockerMatrix(0.0f))) {
+            return RHITestResult::fail("Could not place thin blocker between emitter and receiver");
+        }
+        for (uint32_t f = 0; f < 10u; ++f) {
+            if (auto err = runFrame("Blocked frame"); !err.empty()) { return RHITestResult::fail(err); }
+        }
+        const auto [blockedDense, okDenseBlocked] = avgCardRed(cap[1]);
+        const auto [blockedPersist, okPersistBlocked] = avgCardRed(cap[2]);
+        if (!okDenseBlocked || !okPersistBlocked ||
+            !(blockedDense < openDense * 0.25f) || !(blockedPersist < openPersist * 0.25f)) {
+            return RHITestResult::fail(std::format(
+                "HWRT Radiosity thin blocker failed to occlude emitter: dense {:.4f}->{:.4f}, persistent {:.4f}->{:.4f}",
+                openDense, blockedDense, openPersist, blockedPersist));
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("Radiosity HWRT Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format(
+            "Zero-GDF HWRT Radiosity verified: dense {:.4f} -> {:.4f}, persistent {:.4f} -> {:.4f} (2cm thin blocker).",
+            openDense, blockedDense, openPersist, blockedPersist));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenRadiosityHWRTTest);
 
 } // namespace
 } // namespace metallic::tests
