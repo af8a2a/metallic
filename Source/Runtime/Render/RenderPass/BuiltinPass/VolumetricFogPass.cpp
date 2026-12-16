@@ -471,7 +471,8 @@ Result<> VolumetricFogPass::execute(RenderGraphExecutionContext& context)
     if (conservative) { lightUses.push_back({"conservativeDepth", Access::TextureSampleRead}); }
     if (rayTraced) { lightUses.push_back({"shadow", Access::TextureSampleRead}); }
     const auto* globalHistory = context.historyResources();
-    const auto revision = (globalHistory ? *globalHistory : context.graphHistoryResources()).reprojectionInvalidationRevision();
+    const auto revision = (globalHistory ? *globalHistory : context.graphHistoryResources())
+        .sunLightingReprojectionInvalidationRevision();
     const auto* view = context.viewConstants();
     const auto cut = view ? view->frame[3] : 0;
     std::vector<RenderGraphTextureImport> imports;

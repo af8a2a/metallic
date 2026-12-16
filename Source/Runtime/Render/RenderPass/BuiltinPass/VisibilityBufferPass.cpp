@@ -774,11 +774,11 @@ public:
         }
         bool cameraCut = false;
         if (HistoryResourceManager* historyResources = context.historyResources()) {
-            // CameraMotion resets progressive accumulation, but the previous
-            // camera still projects into the previous HZB. Only discontinuities
-            // invalidate that history; ordinary motion uses two-pass recovery.
+            // CameraMotion and pure lighting changes do not move or replace
+            // geometry, so the previous camera still projects into the previous
+            // HZB. Only geometry changes or discontinuities invalidate it.
             const uint64_t invalidationRevision =
-                historyResources->reprojectionInvalidationRevision();
+                historyResources->geometryReprojectionInvalidationRevision();
             cameraCut = observedReprojectionInvalidationRevision_ != 0 &&
                 observedReprojectionInvalidationRevision_ != invalidationRevision;
             observedReprojectionInvalidationRevision_ = invalidationRevision;

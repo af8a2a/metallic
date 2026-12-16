@@ -1,14 +1,53 @@
 #include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Environment/CelestialPhotometry.h"
 #include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Render/Environment/AtmosphereResources.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Scene/Scene.h"
 #include "Runtime/Scene/SceneLighting.h"
 
-#include <utility>
-#include <cmath>
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <utility>
 
 namespace metallic::render {
+namespace {
+
+float computeEffectiveCelestialIrradianceMax(const environment::EnvironmentSnapshot& snapshot)
+{
+    std::array<float, 3> total{};
+    if (snapshot.source == environment::EnvironmentSource::PhysicalAtmosphere) {
+        for (const auto& source : snapshot.celestial) {
+            if (!source.enabled || !environment::validCelestialLight(source)) { continue; }
+            const float3 transmittance = environment::estimateSeaLevelTransmittance(
+                snapshot.atmosphere, source.direction);
+            const float3 toa = environment::effectiveCelestialTopOfAtmosphereIrradiance(source);
+            const auto working = atmosphereSpectrumToWorkingColor({
+                toa.x * transmittance.x,
+                toa.y * transmittance.y,
+                toa.z * transmittance.z,
+            });
+            for (size_t channel = 0; channel < 3; ++channel) {
+                if (std::isfinite(working[channel]) && working[channel] > 0.0f) {
+                    total[channel] += working[channel];
+                }
+            }
+        }
+    } else {
+        const auto lights = buildCelestialLightRecords(snapshot);
+        for (const auto& light : lights) {
+            for (size_t channel = 0; channel < 3; ++channel) {
+                if (std::isfinite(light.irradiance[channel]) && light.irradiance[channel] > 0.0f) {
+                    total[channel] += light.irradiance[channel];
+                }
+            }
+        }
+    }
+    return std::max({total[0], total[1], total[2]});
+}
+
+} // namespace
 
 struct RenderWorld::State {
     scene::LightingSettings lighting;
@@ -165,13 +204,14 @@ bool RenderWorld::setWorldEnvironment(environment::WorldEnvironment environment)
     if (state_->worldEnvironment.time.julianDateUTC != environment.time.julianDateUTC) {
         environmentJulianDateUTC_ = environment.time.julianDateUTC;
     }
-    auto previousWithNewSun = state_->worldEnvironment;
-    previousWithNewSun.sun = environment.sun;
-    const bool sunOnly = !environment_.enabled && environment.source == environment::EnvironmentSource::HDRI &&
-        environment.astronomy.mode == environment::AstronomyMode::Manual && !environment.moon.enabled &&
-        previousWithNewSun == environment;
+    const auto& previous = state_->worldEnvironment;
+    const bool celestialOnly =
+        previous.source == environment.source &&
+        previous.atmosphere == environment.atmosphere &&
+        previous.volumetricFog == environment.volumetricFog &&
+        previous.weather == environment.weather;
     state_->worldEnvironment = std::move(environment);
-    updateEvaluatedEnvironment(&state_->evaluatedEnvironment, true, sunOnly);
+    updateEvaluatedEnvironment(&state_->evaluatedEnvironment, true, celestialOnly);
     return true;
 }
 
@@ -226,12 +266,12 @@ void RenderWorld::updateEvaluatedEnvironment(const environment::EnvironmentSnaps
     if (weatherChanged) { ++weatherRevision_; }
     if (atmosphereChanged || weatherChanged) { ++environmentRevision_; }
     if (authoredChange || celestialChanged || atmosphereChanged || astronomyChanged || weatherChanged) {
-        markLightingChanged(sunOnly);
+        const bool smoothCelestialOnly = !atmosphereChanged && !weatherChanged &&
+            (authoredChange ? sunOnly : (previous != nullptr && (celestialChanged || astronomyChanged)));
+        markLightingChanged(smoothCelestialOnly);
     }
     if (celestialChanged || atmosphereChanged) {
-        const auto lights = buildCelestialLightRecords(next);
-        const auto& irradiance = lights[static_cast<uint32_t>(environment::CelestialLightIndex::Sun)].irradiance;
-        sunIrradianceMax_ = std::max({irradiance[0], irradiance[1], irradiance[2]});
+        sunIrradianceMax_ = computeEffectiveCelestialIrradianceMax(next);
     }
     next.celestialRevision = celestialRevision_;
     next.atmosphereRevision = atmosphereRevision_;

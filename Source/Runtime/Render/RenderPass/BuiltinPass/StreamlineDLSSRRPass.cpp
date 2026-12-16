@@ -7,6 +7,8 @@
 #include "Runtime/Render/Core/NamedComputeParameters.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanStreamline.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
@@ -469,12 +471,20 @@ public:
             0,
             std::numeric_limits<uint32_t>::max());
         const auto* view = context.viewConstants();
+        const auto* world = context.world();
+        const float sunIrradianceMax = world != nullptr ? world->sunIrradianceMax() : 0.0f;
         const uint64_t historyRevision = context.historyResources() != nullptr
-            ? (view != nullptr ? context.historyResources()->reprojectionInvalidationRevision()
+            ? (view != nullptr
+                ? (!rayReconstruction
+                    ? context.historyResources()->motionReprojectionInvalidationRevision()
+                    : context.historyResources()->sunLightingReprojectionInvalidationRevision())
                 : context.historyResources()->invalidationRevision()) : 0;
+        const bool globalSunLightingJump = world != nullptr && hasPreviousCamera_ &&
+            lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax);
         const bool reset =
             forceReset_ || (view != nullptr && view->frame[1] == 0) ||
             lastFrame_ + 1 != context.frameIndex() || lastHistoryRevision_ != historyRevision ||
+            globalSunLightingJump ||
             lastMode_ != mode ||
             (!rayReconstruction && lastPreset_ != preset) ||
             lastResetSerial_ != resetSerial ||
@@ -717,6 +727,7 @@ public:
             forceReset_ = false;
             lastFrame_ = context.frameIndex();
             lastHistoryRevision_ = historyRevision;
+            previousSunIrradianceMax_ = sunIrradianceMax;
         }
         return result;
     }
@@ -1455,6 +1466,7 @@ private:
     ComputeKernel guideResolve_;
     uint64_t lastFrame_ = 0;
     uint64_t lastHistoryRevision_ = 0;
+    float previousSunIrradianceMax_ = 0.0f;
     DLSSVariant variant_ = DLSSVariant::SuperResolution;
     vulkan::StreamlineDLSSRRMode lastMode_ = vulkan::StreamlineDLSSRRMode::Off;
     vulkan::StreamlineDLSSSRPreset lastPreset_ = vulkan::StreamlineDLSSSRPreset::Default;

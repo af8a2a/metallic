@@ -284,7 +284,8 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
         {"giDirectional", Access::TextureStorageWrite}};
 
     const auto* globalHistory = context.historyResources();
-    const auto revision = (globalHistory ? *globalHistory : context.graphHistoryResources()).reprojectionInvalidationRevision();
+    const auto revision = (globalHistory ? *globalHistory : context.graphHistoryResources())
+        .sunLightingReprojectionInvalidationRevision();
     const auto* view = context.viewConstants();
     const uint32_t cut = view ? view->frame[3] : 0u;
     std::vector<RenderGraphTextureImport> imports;

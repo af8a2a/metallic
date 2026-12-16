@@ -1,5 +1,7 @@
 #include "Runtime/Render/Core/ResourceSynchronization.h"
+#include "Runtime/Environment/CelestialPhotometry.h"
 #include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include <stdexcept>
@@ -721,6 +723,142 @@ public:
         after = revisions();
         if (after[3] == before[3] || after[4] == before[4]) {
             return RHITestResult::fail("A Sun change must not mask another lighting invalidation");
+        }
+
+        // PhysicalAtmosphere sun rotation preserves reprojectable scopes while sea-level transmittance
+        // detects horizon crossings (>4x drop) instead of staying stuck on constant TOA irradiance.
+        auto physical = environment::WorldEnvironment{};
+        physical.source = environment::EnvironmentSource::PhysicalAtmosphere;
+        physical.sun.enabled = true;
+        physical.sun.direction = environment::celestialDirectionFromElevationAzimuth(33.0f, 285.0f);
+        if (!world.setWorldEnvironment(physical) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not switch to PhysicalAtmosphere baseline: " + log);
+        }
+        host.endFrame();
+        const float physicalDayIrradiance = world.sunIrradianceMax();
+        const uint64_t nonSunBeforePhysicalRotate = world.nonSunLightingRevision();
+        if (!(physicalDayIrradiance > 0.0f)) {
+            return RHITestResult::fail("PhysicalAtmosphere daylight produced non-positive sea-level irradiance");
+        }
+        before = revisions();
+        physical.sun.direction = environment::celestialDirectionFromElevationAzimuth(38.0f, 290.0f);
+        if (!world.setWorldEnvironment(physical) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not rotate PhysicalAtmosphere sun: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        const float physicalRotatedIrradiance = world.sunIrradianceMax();
+        if (host.lastChanges() != lightingOnly || world.nonSunLightingRevision() != nonSunBeforePhysicalRotate ||
+            after[0] == before[0] || after[1] == before[1] ||
+            after[2] != before[2] || after[3] != before[3] || after[4] != before[4] ||
+            builtin_pass::lumenGlobalSunLightingChanged(physicalDayIrradiance, physicalRotatedIrradiance)) {
+            return RHITestResult::fail("PhysicalAtmosphere sun rotation must preserve reprojectable lighting scopes");
+        }
+
+        // Moving the physical sun below the horizon drops sea-level irradiance to zero (>4x jump).
+        before = after;
+        physical.sun.direction = environment::celestialDirectionFromElevationAzimuth(-10.0f, 290.0f);
+        if (!world.setWorldEnvironment(physical) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not lower PhysicalAtmosphere sun below horizon: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.nonSunLightingRevision() != nonSunBeforePhysicalRotate ||
+            after[2] != before[2] || after[3] != before[3] || after[4] != before[4] ||
+            world.sunIrradianceMax() != 0.0f ||
+            !builtin_pass::lumenGlobalSunLightingChanged(physicalRotatedIrradiance, world.sunIrradianceMax())) {
+            return RHITestResult::fail("PhysicalAtmosphere horizon crossing did not report a sea-level irradiance drop");
+        }
+
+        before = after;
+        physical.sun.direction = environment::celestialDirectionFromElevationAzimuth(-20.0f, 295.0f);
+        if (!world.setWorldEnvironment(physical) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not rotate PhysicalAtmosphere sun below horizon: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.sunIrradianceMax() != 0.0f ||
+            builtin_pass::lumenGlobalSunLightingChanged(0.0f, world.sunIrradianceMax()) ||
+            after[2] != before[2] || after[3] != before[3] || after[4] != before[4]) {
+            return RHITestResult::fail("Moving PhysicalAtmosphere sun while below horizon must not trigger a global jump");
+        }
+
+        // Automatic astronomy clock progression without cloud wind also preserves reprojectable scopes.
+        physical.astronomy.mode = environment::AstronomyMode::Astronomical;
+        physical.time.paused = false;
+        physical.time.timeScale = 60.0;
+        physical.weather.cloudEnabled = false;
+        if (!world.setWorldEnvironment(physical) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not configure automatic astronomy baseline: " + log);
+        }
+        host.endFrame();
+        const uint64_t nonSunBeforeClock = world.nonSunLightingRevision();
+        before = revisions();
+        world.advanceWorldEnvironment(1.0);
+        if (!host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not advance automatic astronomy clock: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (host.lastChanges() != lightingOnly || world.nonSunLightingRevision() != nonSunBeforeClock ||
+            after[2] != before[2] || after[3] != before[3] || after[4] != before[4]) {
+            return RHITestResult::fail("Automatic astronomy sun progression must preserve reprojectable scopes");
+        }
+
+        // HDRI enabled + Moon enabled still treats Sun direction rotation as a smooth celestial edit.
+        world.setEnvironment({.enabled = true, .visible = true});
+        auto hdriMoon = environment::WorldEnvironment{};
+        hdriMoon.source = environment::EnvironmentSource::HDRI;
+        hdriMoon.sun.enabled = true;
+        hdriMoon.sun.illuminance = 24.0f;
+        hdriMoon.sun.direction = environment::celestialDirectionFromElevationAzimuth(40.0f, 120.0f);
+        hdriMoon.moon.enabled = true;
+        hdriMoon.moon.illuminance = 0.5f;
+        hdriMoon.moon.direction = environment::celestialDirectionFromElevationAzimuth(20.0f, 300.0f);
+        if (!world.setWorldEnvironment(hdriMoon) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not stage HDRI + Moon baseline: " + log);
+        }
+        host.endFrame();
+        const uint64_t nonSunBeforeHdriRotate = world.nonSunLightingRevision();
+        const float hdriIrradianceBefore = world.sunIrradianceMax();
+        before = revisions();
+        hdriMoon.sun.direction = environment::celestialDirectionFromElevationAzimuth(45.0f, 130.0f);
+        if (!world.setWorldEnvironment(hdriMoon) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not rotate Sun with HDRI + Moon enabled: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (host.lastChanges() != lightingOnly || world.nonSunLightingRevision() != nonSunBeforeHdriRotate ||
+            after[2] != before[2] || after[3] != before[3] || after[4] != before[4] ||
+            builtin_pass::lumenGlobalSunLightingChanged(hdriIrradianceBefore, world.sunIrradianceMax())) {
+            return RHITestResult::fail("HDRI + Moon enabled Sun rotation must preserve reprojectable scopes");
+        }
+
+        // Non-celestial world environment changes (fog / atmosphere medium) still invalidate non-sun scopes.
+        before = after;
+        const uint64_t nonSunBeforeFog = world.nonSunLightingRevision();
+        hdriMoon.volumetricFog.density += 0.1f;
+        if (!world.setWorldEnvironment(hdriMoon) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not edit volumetric fog density: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.nonSunLightingRevision() == nonSunBeforeFog ||
+            after[3] == before[3] || after[4] == before[4]) {
+            return RHITestResult::fail("Volumetric fog edits must still invalidate non-sun lighting scopes");
+        }
+
+        before = after;
+        const uint64_t nonSunBeforeMedium = world.nonSunLightingRevision();
+        hdriMoon.atmosphere.mieAnisotropy = 0.5f;
+        if (!world.setWorldEnvironment(hdriMoon) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not edit atmosphere medium: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.nonSunLightingRevision() == nonSunBeforeMedium ||
+            after[3] == before[3] || after[4] == before[4]) {
+            return RHITestResult::fail("Atmosphere medium edits must still invalidate non-sun lighting scopes");
         }
 
         before = revisions();

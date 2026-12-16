@@ -586,8 +586,8 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         submittedSunLighting_->scene == scene && submittedSunLighting_->sceneLifetime == currentSunLighting.sceneLifetime;
     const float previousSunMax = sameLightingScene ? submittedSunLighting_->maximum : 0.0f;
     // UE UpdateGlobalLightingState also compares Sky Light. This software permutation has no skylight.
-    const bool globalLightingChanged = world && world->worldEnvironment().astronomy.mode == environment::AstronomyMode::Manual &&
-        !world->worldEnvironment().moon.enabled && lumenGlobalSunLightingChanged(previousSunMax, currentSunLighting.maximum);
+    const bool globalLightingChanged = world &&
+        lumenGlobalSunLightingChanged(previousSunMax, currentSunLighting.maximum);
     const bool hasPriorHistory = previousContent_ == content && previousFrame_ + 1u == context.frameIndex() &&
         context.temporalValid("previousAllocatedProbeData") && previousSubmitted;
     const bool smoothGlobalRefresh = hasPriorHistory && globalLightingChanged && retainProbesOnGlobalLightingChange_;
