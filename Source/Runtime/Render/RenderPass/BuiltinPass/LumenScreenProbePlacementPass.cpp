@@ -60,18 +60,42 @@ public:
     {
         const auto& position = context.inputTexture("position").desc();
         const auto& normal = context.inputTexture("normal").desc();
-        if (position.width != context.width() || position.height != context.height() ||
-                normal.width != context.width() || normal.height != context.height()) {
-            spdlog::error("Lumen screen probe placement guides must match the graph render extent");
+        if (position.width == 0u || position.height == 0u ||
+                normal.width != position.width || normal.height != position.height) {
+            spdlog::error("Lumen screen probe placement guides must have non-zero matching extents ({}x{} vs {}x{})",
+                position.width, position.height, normal.width, normal.height);
             return makeError(Error::InvalidArgument);
+        }
+        const uint32_t uniformCount = lumenScreenProbeTiles(position.width) * lumenScreenProbeTiles(position.height);
+        const uint32_t adaptiveCapacity = lumenAdaptiveProbeCapacity(properties(), uniformCount);
+        const uint64_t capacity = uint64_t(uniformCount) + adaptiveCapacity;
+        constexpr uint32_t word = sizeof(uint32_t);
+        const struct {
+            const char* name;
+            uint64_t size;
+            uint32_t stride;
+        } outputs[]{
+            {"probePositions", capacity * 2 * word, 2 * word},
+            {"probeOrigins", capacity * word, word},
+            {"probeAdaptiveCount", word, word},
+            {"probeTileAdaptiveCounts", uint64_t(uniformCount) * word, word},
+            {"probePlacementMasks", uint64_t(uniformCount) * word, word},
+            {"probeTileAdaptiveIndices", uint64_t(uniformCount) * kAdaptiveProbesPerTile * word, word},
+        };
+        for (const auto& output : outputs) {
+            const auto& desc = context.outputBuffer(output.name).desc();
+            if (desc.size < output.size || desc.structureStride != output.stride) {
+                spdlog::error("Lumen screen probe placement output '{}' ({} bytes, stride {}) cannot hold receiver extent {}x{} "
+                    "(requires {} bytes, stride {})", output.name, desc.size, desc.structureStride,
+                    position.width, position.height, output.size, output.stride);
+                return makeError(Error::InvalidArgument);
+            }
         }
         auto registry = ResourceRegistry::forDevice(*device_);
         if (!registry) { return makeError(registry.error()); }
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(context.commandBuffer()));
-        const uint32_t uniformCount = lumenScreenProbeTiles(context.width()) * lumenScreenProbeTiles(context.height());
         std::vector<RenderGraphStage> stages;
-        if (auto result = placement_.appendStages(context, writer, lumenAdaptiveProbeCapacity(properties(), uniformCount), stages);
-            !result) {
+        if (auto result = placement_.appendStages(context, writer, adaptiveCapacity, stages); !result) {
             return result;
         }
         return context.executeStages(stages);
@@ -142,13 +166,16 @@ Result<> LumenCompactProbePlacement::appendStages(RenderGraphExecutionContext& c
     uint32_t adaptiveCapacity, std::vector<RenderGraphStage>& stages)
 {
     const auto bind = [&](const char* name) { return writer.buffer(context.outputBuffer(name).buffer()); };
-    const uint32_t probeWidth = lumenScreenProbeTiles(context.width());
-    const uint32_t probeHeight = lumenScreenProbeTiles(context.height());
+    const auto position = context.inputTexture("position");
+    const uint32_t width = position.desc().width;
+    const uint32_t height = position.desc().height;
+    const uint32_t probeWidth = lumenScreenProbeTiles(width);
+    const uint32_t probeHeight = lumenScreenProbeTiles(height);
     const auto encoded = writer.encode(CompactProbeAtlasPlacementParams{
-        writer.sampledImageHandle(context.inputTexture("position").view()),
+        writer.sampledImageHandle(position.view()),
         writer.sampledImageHandle(context.inputTexture("normal").view()),
         bind("probePositions"), bind("probeOrigins"), bind("probePlacementMasks"), bind("probeAdaptiveCount"),
-        bind("probeTileAdaptiveCounts"), bind("probeTileAdaptiveIndices"), context.width(), context.height(),
+        bind("probeTileAdaptiveCounts"), bind("probeTileAdaptiveIndices"), width, height,
         probeWidth, probeHeight, adaptiveCapacity, uint32_t(context.frameIndex())}, kCompactProbeAtlasPlacementABI);
     if (!encoded) { return makeError(encoded.error()); }
 

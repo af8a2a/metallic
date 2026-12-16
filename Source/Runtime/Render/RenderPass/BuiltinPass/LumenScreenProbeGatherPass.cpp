@@ -1318,7 +1318,7 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
             };
             for (const auto& input : inputs) {
                 const auto& desc = context.inputBuffer(input.name).desc();
-                if (desc.size != input.size || desc.structureStride != input.stride) {
+                if (desc.size < input.size || desc.structureStride != input.stride) {
                     spdlog::error("Lumen Gather shared placement input '{}' must match its compact atlas layout and capacity", input.name);
                     return makeError(Error::InvalidArgument);
                 }

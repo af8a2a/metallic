@@ -212,7 +212,9 @@
         "screenTraceRelativeDepthThickness": 0.015,
         "irradianceFormat": "SH3",
         "maxRayDirections": 64,
-        "exportIndirectIrradiance": true
+        "exportIndirectIrradiance": true,
+        "disocclusionSpatialFilter": true,
+        "temporalHistoryProducer": "Temporal"
       }
     },
     {
@@ -229,9 +231,11 @@
       "position": { "x": 1260, "y": 0 },
       "properties": {
         "publishScreenTraceHistory": false,
+        "publishTemporalHistory": true,
         "maxFramesAccumulated": 24,
         "stochasticHistoryQuantization": true,
-        "shortRangeAO": true
+        "shortRangeAO": true,
+        "historyFix": true
       }
     },
     {
