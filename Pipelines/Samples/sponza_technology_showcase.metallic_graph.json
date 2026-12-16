@@ -45,7 +45,7 @@
         {"id": 6, "name": "Radiosity", "type": "LumenRadiosityPass", "position": {"x": 680, "y": 470},
             "properties": {
                 "atlasSize": 512, "tileResolution": 64, "maxTraceDistance": 40,
-                "persistentCards": true, "maxCardsPerFrame": 4, "maxRayIntensity": 40000
+                "persistentCards": true, "maxCardsPerFrame": 8, "lightingBurstMaxCardsPerFrame": 16, "maxRayIntensity": 40000
             }},
         {"id": 7, "name": "ScreenTrace", "type": "LumenScreenTraceSetupPass", "position": {"x": 680, "y": -140},
             "properties": {
@@ -57,12 +57,13 @@
                 "activeProbeDispatch": true, "splitProbeTracing": true, "compactProbeAtlas": true,
                 "screenGDFContinuation": true, "screenTraceRelativeDepthThickness": 0.003, "irradianceFormat": "SH3",
                 "maxRayDirections": 64, "structuredImportanceSampling": true, "fastLightingUpdate": true,
-                "roughSpecular": true, "probeExposureHistory": true
+                "roughSpecular": true, "probeExposureHistory": true,
+                "disocclusionSpatialFilter": true, "temporalHistoryProducer": "Temporal"
             }},
         {"id": 9, "name": "Temporal", "type": "LumenTemporalGatherPass", "position": {"x": 1310, "y": 140},
             "properties": {
-                "publishScreenTraceHistory": true, "dynamicReprojection": true, "fastLightingUpdate": true,
-                "maxFramesAccumulated": 32, "stochasticHistoryQuantization": true, "roughSpecular": true
+                "publishScreenTraceHistory": true, "publishTemporalHistory": true, "dynamicReprojection": true, "fastLightingUpdate": true,
+                "maxFramesAccumulated": 32, "stochasticHistoryQuantization": true, "roughSpecular": true, "historyFix": true
             }},
         {"id": 10, "name": "FinalBlit", "type": "FinalBlitPass", "position": {"x": 3610, "y": 140}},
         {"id": 11, "name": "Reflections", "type": "LumenReflectionPass", "position": {"x": 1630, "y": 140},
