@@ -575,7 +575,7 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
         fastUpdate = 2.0f;
         --sunJumpSweepRemaining_;
     }
-    const uint32_t effectiveMaxCardsPerFrame = fastUpdate > 0.0f && layout_.lightingBurstMaxCardsPerFrame > layout_.maxCardsPerFrame
+    const uint32_t effectiveMaxCardsPerFrame = fastUpdate >= 0.25f && layout_.lightingBurstMaxCardsPerFrame > layout_.maxCardsPerFrame
         ? layout_.lightingBurstMaxCardsPerFrame
         : layout_.maxCardsPerFrame;
     lastPersistentFrame_ = context.frameIndex();

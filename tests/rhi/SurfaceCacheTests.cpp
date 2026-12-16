@@ -4538,6 +4538,52 @@ public:
             return RHITestResult::fail("PhysicalAtmosphere temporal gather did not recover full accumulation after sun stopped: " +
                 std::to_string(settledWeight));
         }
+
+        // Continuous cloud wind drift (windSpeed > 0) must preserve diffuse & screen-trace history across frames,
+        // while a large single-step cloud teleport still triggers a full discontinuity reset.
+        environment.time.paused = true;
+        environment.weather.cloudEnabled = true;
+        environment.weather.cloudCoverage = 0.75f;
+        environment.weather.cloudDensity = 1.0f;
+        environment.weather.cloudExtinctionPerKm = 448.75f;
+        environment.weather.cloudPatternWorldSizeKm = 1.28f;
+        environment.weather.windSpeed = 15.0f;
+        if (!world.setWorldEnvironment(environment)) {
+            return RHITestResult::fail("Could not enable drifting clouds in dynamic temporal test");
+        }
+        const auto windInit = renderFrame();
+        if (!windInit || !historyEmpty(*windInit)) {
+            return RHITestResult::fail(windInit ? "Authored cloud enable unexpectedly retained pre-cloud history" : log);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const auto warmup = renderFrame();
+            if (!warmup || !hasRetainedHistory(*warmup)) {
+                return RHITestResult::fail(warmup ? "Drifting-cloud warmup failed to build temporal history" : log);
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            world.advanceWorldEnvironment(1.0 / 60.0);
+            const auto drifted = renderFrame();
+            if (!drifted || !hasRetainedHistory(*drifted)) {
+                return RHITestResult::fail(drifted ? "Smooth cloud wind drift discarded Lumen temporal or screen-trace history" : log);
+            }
+        }
+        world.advanceWorldEnvironment(60.0); // 900 m cloud teleport exceeds smooth drift bound.
+        const auto windTeleported = renderFrame();
+        if (!windTeleported || !historyEmpty(*windTeleported) || !historyEmpty(*windTeleported, false) ||
+            screenHistoryPixels(*windTeleported) != 0u) {
+            return RHITestResult::fail(windTeleported ? "Discontinuous cloud wind jump retained stale GI history" : log);
+        }
+        const auto windRecovered = renderFrame();
+        if (!windRecovered || !hasRetainedHistory(*windRecovered)) {
+            return RHITestResult::fail(windRecovered ? "Temporal history did not recover after discontinuous cloud wind jump" : log);
+        }
+        environment.weather.windSpeed = 0.0f;
+        environment.weather.cloudEnabled = false;
+        if (!world.setWorldEnvironment(environment)) {
+            return RHITestResult::fail("Could not restore cloudless environment after wind drift check");
+        }
+        if (!renderFrame() || !renderFrame()) { return RHITestResult::fail(log); }
         environment.sun.direction = environment::celestialDirectionFromElevationAzimuth(-10.0f, 290.0f);
         if (!world.setWorldEnvironment(environment)) {
             return RHITestResult::fail("Could not lower PhysicalAtmosphere sun below horizon in dynamic temporal test");

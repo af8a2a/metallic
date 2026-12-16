@@ -47,6 +47,19 @@ float computeEffectiveCelestialIrradianceMax(const environment::EnvironmentSnaps
     return std::max({total[0], total[1], total[2]});
 }
 
+double smoothCloudDriftLimitMetres(const environment::WeatherState& weather)
+{
+    double referenceScaleMetres = double(weather.cloudPatternWorldSizeKm) * 1000.0;
+    if (weather.voxelCloud) {
+        const auto& box = *weather.voxelCloud;
+        const double extentX = std::abs(double(box.maximumMetres.x) - double(box.minimumMetres.x));
+        const double extentZ = std::abs(double(box.maximumMetres.z) - double(box.minimumMetres.z));
+        if (extentX > 0.0) { referenceScaleMetres = std::min(referenceScaleMetres, extentX); }
+        if (extentZ > 0.0) { referenceScaleMetres = std::min(referenceScaleMetres, extentZ); }
+    }
+    return std::min(50.0, 0.05 * referenceScaleMetres);
+}
+
 } // namespace
 
 struct RenderWorld::State {
@@ -256,19 +269,27 @@ void RenderWorld::updateEvaluatedEnvironment(const environment::EnvironmentSnaps
         !(next.astronomy == state_->evaluatedEnvironment.astronomy) ||
         (next.astronomy.mode != environment::AstronomyMode::Manual &&
          next.evaluatedAstronomy.julianDateUTC != state_->evaluatedEnvironment.evaluatedAstronomy.julianDateUTC);
+    const bool authoredWeatherChanged = !(next.weather == state_->evaluatedEnvironment.weather);
     const bool weatherMotion = next.elapsedSeconds != state_->evaluatedEnvironment.elapsedSeconds &&
         environment::weatherMovesClouds(next.source, next.weather);
-    const bool weatherChanged = !(next.weather == state_->evaluatedEnvironment.weather) || weatherMotion ||
+    const bool voxelCloudOffsetChanged =
         next.voxelCloudWindOffsetMetres != state_->evaluatedEnvironment.voxelCloudWindOffsetMetres;
+    const bool weatherChanged = authoredWeatherChanged || weatherMotion || voxelCloudOffsetChanged;
+    const double cloudDeltaSeconds = std::abs(next.elapsedSeconds - state_->evaluatedEnvironment.elapsedSeconds);
+    const double cloudTravelMetres = cloudDeltaSeconds * double(std::max(next.weather.windSpeed, 0.0f));
+    const bool smoothWeatherMotion = !authoredChange && previous != nullptr && !authoredWeatherChanged &&
+        (weatherMotion || voxelCloudOffsetChanged) &&
+        cloudTravelMetres <= smoothCloudDriftLimitMetres(next.weather);
     if (celestialChanged) { ++celestialRevision_; }
     if (atmosphereChanged) { ++atmosphereRevision_; }
     if (astronomyChanged) { ++astronomyRevision_; }
     if (weatherChanged) { ++weatherRevision_; }
-    if (atmosphereChanged || weatherChanged) { ++environmentRevision_; }
+    const bool environmentDiscontinuity = atmosphereChanged || (weatherChanged && !smoothWeatherMotion);
+    if (environmentDiscontinuity) { ++environmentRevision_; }
     if (authoredChange || celestialChanged || atmosphereChanged || astronomyChanged || weatherChanged) {
-        const bool smoothCelestialOnly = !atmosphereChanged && !weatherChanged &&
-            (authoredChange ? sunOnly : (previous != nullptr && (celestialChanged || astronomyChanged)));
-        markLightingChanged(smoothCelestialOnly);
+        const bool smoothDynamicLightingOnly = !environmentDiscontinuity &&
+            (authoredChange ? sunOnly : (previous != nullptr && (celestialChanged || astronomyChanged || smoothWeatherMotion)));
+        markLightingChanged(smoothDynamicLightingOnly);
     }
     if (celestialChanged || atmosphereChanged) {
         sunIrradianceMax_ = computeEffectiveCelestialIrradianceMax(next);

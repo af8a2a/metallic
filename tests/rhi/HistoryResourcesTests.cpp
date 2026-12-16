@@ -805,6 +805,113 @@ public:
             return RHITestResult::fail("Automatic astronomy sun progression must preserve reprojectable scopes");
         }
 
+        // Continuous cloud wind drift (windSpeed > 0) must advance weatherRevision for cloud shadows
+        // while keeping environmentRevision, nonSunLightingRevision, and reprojectable scopes intact.
+        physical.astronomy.mode = environment::AstronomyMode::Manual;
+        physical.time.paused = true;
+        physical.weather.cloudEnabled = true;
+        physical.weather.cloudCoverage = 0.75f;
+        physical.weather.cloudDensity = 1.0f;
+        physical.weather.cloudExtinctionPerKm = 448.75f;
+        physical.weather.cloudPatternWorldSizeKm = 1.28f;
+        physical.weather.windSpeed = 12.0f;
+        if (!world.setWorldEnvironment(physical) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not stage drifting cloud wind baseline: " + log);
+        }
+        host.endFrame();
+        const uint64_t weatherBeforeWind = world.environmentSnapshot().weatherRevision;
+        const uint64_t envBeforeWind = world.environmentRevision();
+        const uint64_t nonSunBeforeWind = world.nonSunLightingRevision();
+        before = revisions();
+        world.advanceWorldEnvironment(1.0 / 60.0);
+        if (!host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not advance smooth cloud wind frame: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.environmentSnapshot().weatherRevision <= weatherBeforeWind ||
+            world.environmentRevision() != envBeforeWind ||
+            world.nonSunLightingRevision() != nonSunBeforeWind ||
+            host.lastChanges() != lightingOnly ||
+            after[0] == before[0] || after[1] == before[1] ||
+            after[2] != before[2] || after[3] != before[3] || after[4] != before[4]) {
+            return RHITestResult::fail("Smooth cloud wind drift must preserve environmentRevision and reprojectable GI history scopes");
+        }
+
+        // Combined smooth astronomical clock + drifting cloud wind also preserves reprojectable scopes.
+        physical.astronomy.mode = environment::AstronomyMode::Astronomical;
+        physical.time.paused = false;
+        physical.time.timeScale = 60.0;
+        if (!world.setWorldEnvironment(physical) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not stage combined astronomy + cloud wind baseline: " + log);
+        }
+        host.endFrame();
+        const uint64_t weatherBeforeCombined = world.environmentSnapshot().weatherRevision;
+        const uint64_t celestialBeforeCombined = world.environmentSnapshot().celestialRevision;
+        const uint64_t envBeforeCombined = world.environmentRevision();
+        const uint64_t nonSunBeforeCombined = world.nonSunLightingRevision();
+        before = revisions();
+        world.advanceWorldEnvironment(1.0 / 60.0);
+        if (!host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not advance combined astronomy + cloud wind frame: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.environmentSnapshot().weatherRevision <= weatherBeforeCombined ||
+            world.environmentSnapshot().celestialRevision <= celestialBeforeCombined ||
+            world.environmentRevision() != envBeforeCombined ||
+            world.nonSunLightingRevision() != nonSunBeforeCombined ||
+            after[2] != before[2] || after[3] != before[3] || after[4] != before[4]) {
+            return RHITestResult::fail("Combined smooth sun progression and cloud wind drift must preserve reprojectable scopes");
+        }
+
+        // Discontinuous cloud wind teleport (e.g. 600s jump = 7.2 km) must invalidate environmentRevision and history.
+        const uint64_t envBeforeWindJump = world.environmentRevision();
+        const uint64_t nonSunBeforeWindJump = world.nonSunLightingRevision();
+        before = revisions();
+        world.advanceWorldEnvironment(600.0);
+        if (!host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not advance discontinuous cloud wind jump: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.environmentRevision() == envBeforeWindJump ||
+            world.nonSunLightingRevision() == nonSunBeforeWindJump ||
+            after[3] == before[3] || after[4] == before[4]) {
+            return RHITestResult::fail("Large discontinuous cloud wind jump must invalidate environmentRevision and non-sun history");
+        }
+
+        // Absolute elapsed-time seek (previous == nullptr) must also invalidate environmentRevision and history.
+        const uint64_t envBeforeSeek = world.environmentRevision();
+        const uint64_t nonSunBeforeSeek = world.nonSunLightingRevision();
+        before = revisions();
+        if (!world.setEnvironmentElapsedSeconds(0.0) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not execute absolute wind seek: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.environmentRevision() == envBeforeSeek ||
+            world.nonSunLightingRevision() == nonSunBeforeSeek ||
+            after[3] == before[3] || after[4] == before[4]) {
+            return RHITestResult::fail("Absolute cloud wind seek must invalidate environmentRevision and non-sun history");
+        }
+
+        // Authored weather edits (e.g. cloudCoverage) still invalidate environmentRevision and history.
+        const uint64_t envBeforeWeatherEdit = world.environmentRevision();
+        const uint64_t nonSunBeforeWeatherEdit = world.nonSunLightingRevision();
+        before = revisions();
+        physical.weather.cloudCoverage = 0.45f;
+        if (!world.setWorldEnvironment(physical) || !host.beginFrame(frameIndex++, 0, &manager, log)) {
+            return RHITestResult::fail("Could not apply authored cloud coverage edit: " + log);
+        }
+        host.endFrame();
+        after = revisions();
+        if (world.environmentRevision() == envBeforeWeatherEdit ||
+            world.nonSunLightingRevision() == nonSunBeforeWeatherEdit ||
+            after[3] == before[3] || after[4] == before[4]) {
+            return RHITestResult::fail("Authored weather edits must still invalidate environmentRevision and non-sun history");
+        }
+
         // HDRI enabled + Moon enabled still treats Sun direction rotation as a smooth celestial edit.
         world.setEnvironment({.enabled = true, .visible = true});
         auto hdriMoon = environment::WorldEnvironment{};
