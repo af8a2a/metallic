@@ -7247,7 +7247,20 @@ struct HWRTProbeParams {
 static_assert(sizeof(HWRTProbeParams) == 80 && alignof(HWRTProbeParams) == 8 &&
     offsetof(HWRTProbeParams, rays) == 64);
 
+struct HWRTProbeMaterialParams {
+    render::builtin_pass::ShaderLumenHardwareTraceBindings hwScene;
+    render::builtin_pass::ShaderLumenHardwareMaterialBindings hwMaterial;
+    render::ShaderBuffer rays;
+    render::ShaderBuffer outputs;
+    uint32_t rayCount = 0;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(HWRTProbeMaterialParams) == 160 && alignof(HWRTProbeMaterialParams) == 16 &&
+    offsetof(HWRTProbeMaterialParams, hwMaterial) == 64 &&
+    offsetof(HWRTProbeMaterialParams, rays) == 144);
+
 constexpr uint64_t kHWRTProbeTestABI = 0x4c554d454e990001ull;
+constexpr uint64_t kHWRTProbeMaterialTestABI = 0x4c554d454e990002ull;
 constexpr uint32_t kHWRTProbeRayCount = 8u;
 
 struct WorldAABB {
@@ -7293,6 +7306,13 @@ public:
     render::RenderGraphSceneDependency sceneDependency() const override
     {
         return render::builtin_pass::lumenHardwareTraceSceneDependency(true);
+    }
+
+    render::SceneStreamingRequirements sceneResourcesRequired(const render::RenderGraphCompileContext&) const override
+    {
+        const bool needsMaterials =
+            properties().value("hardwareAlphaTest", false) || properties().value("hitLighting", false);
+        return render::builtin_pass::lumenHardwareTraceSceneResourcesRequired(needsMaterials);
     }
 
     render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
@@ -7375,6 +7395,10 @@ struct ProbeOutput
 struct ProbeParams
 {
     LumenHardwareTraceBindings hwScene;
+#if (defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK) || \
+    (defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING)
+    LumenHardwareMaterialBindings hwMaterial;
+#endif
     ResourceHandle<StructuredBuffer<ProbeRay>> rays;
     ResourceHandle<RWStructuredBuffer<ProbeOutput>> outputs;
     uint rayCount;
@@ -7401,17 +7425,27 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
     input.instanceMask = r.options.z;
     input.avoidSelfIntersections = r.options.x != 0u;
     input.sampleSurfaceCache = r.options.y != 0u;
+    input.forceHitLighting = r.options.w != 0u;
 
+#if (defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK) || \
+    (defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING)
+    LumenHardwareMaterialScene matScene = resolveLumenHardwareMaterialScene(params.hwMaterial);
+    LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(scene, matScene, input);
+    bool visOccluded = traceLumenHardwareVisibilityRay(
+        scene, matScene, input.origin, input.direction, input.tMin, input.tMax, input.instanceMask);
+#else
     LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(scene, input);
     bool visOccluded = traceLumenHardwareVisibilityRay(
         scene, input.origin, input.direction, input.tMin, input.tMax, input.instanceMask);
+#endif
 
     uint flags = (hit.bHit ? 1u : 0u) |
         (hit.bFrontFace ? 2u : 0u) |
         (hit.bTwoSided ? 4u : 0u) |
         (hit.bValidSurfaceCache ? 8u : 0u) |
         (hit.bIsMoving ? 16u : 0u) |
-        (visOccluded ? 32u : 0u);
+        (visOccluded ? 32u : 0u) |
+        (hit.bHitLightingEvaluated ? 64u : 0u);
 
     ProbeOutput outRec;
     outRec.normalAndHitT = float4(hit.geometryWorldNormal, hit.hitDistance);
@@ -7442,13 +7476,21 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
         }
 
         const bool allowPositionFetch = properties().value("usePositionFetch", true);
+        hardwareAlphaTest_ = properties().value("hardwareAlphaTest", false);
+        hitLighting_ = properties().value("hitLighting", false);
+        const bool usesMaterials = hardwareAlphaTest_ || hitLighting_;
         std::vector<SlangMacroDefine> defines;
         std::vector<const char*> capabilities;
-        builtin_pass::appendLumenHardwareTraceShaderOptions(*device_, defines, capabilities, allowPositionFetch);
-        const char* debugName =
-            (allowPositionFetch && builtin_pass::lumenHardwareTraceSupportsPositionFetch(*device_))
+        builtin_pass::appendLumenHardwareTraceShaderOptions(
+            *device_, defines, capabilities, allowPositionFetch, hardwareAlphaTest_, hitLighting_);
+        const char* debugName = usesMaterials
+            ? "LumenHWRTProbeTest_Material"
+            : ((allowPositionFetch && builtin_pass::lumenHardwareTraceSupportsPositionFetch(*device_))
                 ? "LumenHWRTProbeTest_PosFetch"
-                : "LumenHWRTProbeTest_Decode";
+                : "LumenHWRTProbeTest_Decode");
+        const auto abi = usesMaterials
+            ? parameterAbi<HWRTProbeMaterialParams>(kHWRTProbeMaterialTestABI)
+            : parameterAbi<HWRTProbeParams>(kHWRTProbeTestABI);
         const char* extraPaths[] = {PROJECT_SOURCE_DIR "/Shaders"};
         return ShaderRegistry::instance().getComputeKernel(
             *device_,
@@ -7458,7 +7500,7 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
              .additionalSearchPaths = extraPaths,
              .capabilities = capabilities,
              .macroDefines = defines},
-            {.parameters = parameterAbi<HWRTProbeParams>(kHWRTProbeTestABI),
+            {.parameters = abi,
              .debugName = debugName},
             kernel_,
             log);
@@ -7472,14 +7514,31 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(context.commandBuffer()));
         auto hwScene = builtin_pass::bindLumenHardwareTrace(context, writer);
         if (!hwScene) { return makeError(hwScene.error()); }
-        HWRTProbeParams params{
-            .hwScene = *hwScene,
-            .rays = writer.buffer(rayBuffer_.get()),
-            .outputs = writer.buffer(context.outputBuffer("probeResults").buffer()),
-            .rayCount = kHWRTProbeRayCount,
-        };
-        auto encoded = writer.encode(params, kHWRTProbeTestABI);
-        if (!encoded) { return makeError(encoded.error()); }
+        EncodedParameters encoded;
+        if (hardwareAlphaTest_ || hitLighting_) {
+            auto hwMaterial = builtin_pass::bindLumenHardwareMaterial(context, writer);
+            if (!hwMaterial) { return makeError(hwMaterial.error()); }
+            HWRTProbeMaterialParams params{
+                .hwScene = *hwScene,
+                .hwMaterial = *hwMaterial,
+                .rays = writer.buffer(rayBuffer_.get()),
+                .outputs = writer.buffer(context.outputBuffer("probeResults").buffer()),
+                .rayCount = kHWRTProbeRayCount,
+            };
+            auto enc = writer.encode(params, kHWRTProbeMaterialTestABI);
+            if (!enc) { return makeError(enc.error()); }
+            encoded = std::move(*enc);
+        } else {
+            HWRTProbeParams params{
+                .hwScene = *hwScene,
+                .rays = writer.buffer(rayBuffer_.get()),
+                .outputs = writer.buffer(context.outputBuffer("probeResults").buffer()),
+                .rayCount = kHWRTProbeRayCount,
+            };
+            auto enc = writer.encode(params, kHWRTProbeTestABI);
+            if (!enc) { return makeError(enc.error()); }
+            encoded = std::move(*enc);
+        }
         const RenderGraphStageUse uses[]{
             {"accelerationStructure", RenderGraphResourceAccess::AccelerationStructureShaderRead},
             {"cards", RenderGraphResourceAccess::BufferStorageRead},
@@ -7490,12 +7549,14 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
         };
         const RenderGraphStage stage{
             "Probe HWRT Lumen shared base", uses,
-            [&](CommandBuffer& cmd) { return kernel_.dispatch(cmd, *encoded, 1u, 1u, 1u); }};
+            [&](CommandBuffer& cmd) { return kernel_.dispatch(cmd, encoded, 1u, 1u, 1u); }};
         return context.executeStages({&stage, 1u});
     }
 
 private:
     render::Device* device_ = nullptr;
+    bool hardwareAlphaTest_ = false;
+    bool hitLighting_ = false;
     std::unique_ptr<render::Buffer> rayBuffer_;
     render::ComputeKernel kernel_;
 };
@@ -8365,6 +8426,547 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenHWRTPositionFetchParityTest);
+
+class LumenHWRTAlphaMaskAndHitLightingTest final : public RHITest {
+public:
+    LumenHWRTAlphaMaskAndHitLightingTest()
+    {
+        name = "lumen_hwrt_alpha_mask_and_hit_lighting_lite";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        LumenHWRTProbeTestPass::ensureRegistered();
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {.applicationName = "Lumen HWRT Phase 3 alpha-mask and hit-lighting test",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true, .enableRayTracingAccelerationStructure = true, .enableRayQuery = true,
+            .enableClusterAccelerationStructure = true, .validationSink = validation.sink()});
+        if (hasError(device, Error::Unsupported)) {
+            return RHITestResult::skip("Lumen HWRT Phase 3 test requires ray query and CLAS support");
+        }
+        if (!device) { return RHITestResult::fail("Could not initialize Lumen HWRT Phase 3 device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("Lumen HWRT Phase 3 test requires R16 depth storage formats");
+        }
+
+        const auto fixtureDir = context.outputDirectory / "LumenHWRTPhase3";
+        std::error_code fsError;
+        std::filesystem::create_directories(fixtureDir, fsError);
+        if (fsError) { return RHITestResult::fail("Failed to create Phase 3 fixture directory: " + fsError.message()); }
+
+        // Texture 0: cutout.png (left half u<0.5 transparent alpha=0, right half u>=0.5 solid green alpha=255).
+        // Texture 1: stripe.png (left half u<0.5 bright red, right half u>=0.5 bright blue).
+        constexpr int kTexEdge = 32;
+        std::vector<uint8_t> cutoutRgba(size_t(kTexEdge) * kTexEdge * 4u);
+        std::vector<uint8_t> stripeRgba(size_t(kTexEdge) * kTexEdge * 4u);
+        for (int y = 0; y < kTexEdge; ++y) {
+            for (int x = 0; x < kTexEdge; ++x) {
+                const size_t base = size_t((y * kTexEdge + x) * 4);
+                const bool rightHalf = x >= (kTexEdge / 2);
+                cutoutRgba[base + 0] = rightHalf ? 30u : 20u;
+                cutoutRgba[base + 1] = rightHalf ? 180u : 20u;
+                cutoutRgba[base + 2] = rightHalf ? 40u : 20u;
+                cutoutRgba[base + 3] = rightHalf ? 255u : 0u;
+
+                stripeRgba[base + 0] = rightHalf ? 25u : 255u;
+                stripeRgba[base + 1] = 25u;
+                stripeRgba[base + 2] = rightHalf ? 255u : 25u;
+                stripeRgba[base + 3] = 255u;
+            }
+        }
+        const auto cutoutPath = fixtureDir / "cutout.png";
+        const auto stripePath = fixtureDir / "stripe.png";
+        if (stbi_write_png(cutoutPath.string().c_str(), kTexEdge, kTexEdge, 4, cutoutRgba.data(), kTexEdge * 4) == 0 ||
+            stbi_write_png(stripePath.string().c_str(), kTexEdge, kTexEdge, 4, stripeRgba.data(), kTexEdge * 4) == 0) {
+            return RHITestResult::fail("Failed to write Phase 3 PNG textures");
+        }
+
+        struct MeshBlob {
+            std::vector<float> pos;
+            std::vector<float> nrm;
+            std::vector<float> uv;
+            std::vector<uint16_t> idx;
+            std::array<float, 3> minB{};
+            std::array<float, 3> maxB{};
+        };
+        const auto appendFace = [](MeshBlob& m,
+            std::array<float, 3> p0, std::array<float, 3> p1, std::array<float, 3> p2, std::array<float, 3> p3,
+            std::array<float, 3> n) {
+            const uint16_t base = static_cast<uint16_t>(m.pos.size() / 3u);
+            const std::array<std::array<float, 3>, 4> pts{p0, p1, p2, p3};
+            constexpr std::array<std::array<float, 2>, 4> uvs{{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
+            for (size_t i = 0; i < 4; ++i) {
+                m.pos.insert(m.pos.end(), pts[i].begin(), pts[i].end());
+                m.nrm.insert(m.nrm.end(), n.begin(), n.end());
+                m.uv.insert(m.uv.end(), uvs[i].begin(), uvs[i].end());
+            }
+            const std::array<uint16_t, 6> tri{
+                base, uint16_t(base + 1u), uint16_t(base + 2u),
+                base, uint16_t(base + 2u), uint16_t(base + 3u)};
+            m.idx.insert(m.idx.end(), tri.begin(), tri.end());
+        };
+        const auto makeVerticalQuadNegZ = [&](float xMin, float xMax, float yMin, float yMax, float z) {
+            MeshBlob m;
+            // Outward normal (0, 0, -1); u increases along +X from xMin (0) to xMax (1).
+            appendFace(m, {xMin, yMin, z}, {xMin, yMax, z}, {xMax, yMax, z}, {xMax, yMin, z}, {0.0f, 0.0f, -1.0f});
+            m.minB = {xMin, yMin, z};
+            m.maxB = {xMax, yMax, z};
+            return m;
+        };
+        const auto makeBox = [&](float xMin, float xMax, float yMin, float yMax, float zMin, float zMax) {
+            MeshBlob m;
+            // -Z front face (u increases with +X)
+            appendFace(m, {xMin, yMin, zMin}, {xMin, yMax, zMin}, {xMax, yMax, zMin}, {xMax, yMin, zMin}, {0.0f, 0.0f, -1.0f});
+            // +Z back face
+            appendFace(m, {xMin, yMin, zMax}, {xMax, yMin, zMax}, {xMax, yMax, zMax}, {xMin, yMax, zMax}, {0.0f, 0.0f, 1.0f});
+            // -X face
+            appendFace(m, {xMin, yMin, zMin}, {xMin, yMin, zMax}, {xMin, yMax, zMax}, {xMin, yMax, zMin}, {-1.0f, 0.0f, 0.0f});
+            // +X face
+            appendFace(m, {xMax, yMin, zMin}, {xMax, yMax, zMin}, {xMax, yMax, zMax}, {xMax, yMin, zMax}, {1.0f, 0.0f, 0.0f});
+            // -Y face
+            appendFace(m, {xMin, yMin, zMin}, {xMax, yMin, zMin}, {xMax, yMin, zMax}, {xMin, yMin, zMax}, {0.0f, -1.0f, 0.0f});
+            // +Y face
+            appendFace(m, {xMin, yMax, zMin}, {xMin, yMax, zMax}, {xMax, yMax, zMax}, {xMax, yMax, zMin}, {0.0f, 1.0f, 0.0f});
+            m.minB = {xMin, yMin, zMin};
+            m.maxB = {xMax, yMax, zMax};
+            return m;
+        };
+
+        // 7 meshes:
+        // 0: CutoutScreen (MASK quad, z=0, x in [-1, 1], left transparent hole, right solid green) - unbaked
+        // 1: BackdropEmitter (emissive box behind cutout, z in [1.4, 1.8], x in [-1, 1]) - BAKED (.meshcards)
+        // 2: UnbakedEmissive (green emissive quad, z=0, x in [2, 4]) - UNBAKED
+        // 3: UnbakedUnlit (KHR_materials_unlit blue quad, z=0, x in [5, 7]) - UNBAKED
+        // 4: SunlitTextured (red/blue striped box, z in [0, 0.2], x in [-4, -2]) - BAKED (.meshcards)
+        // 5: UnbakedSunlit (matte white quad, z=0, x in [-7, -5]) - UNBAKED
+        // 6: SunBlocker (opaque quad casting sun shadow onto left half of UnbakedSunlit, z=-0.6, x in [-7, -6]) - UNBAKED
+        const std::array<MeshBlob, 7> meshes{
+            makeVerticalQuadNegZ(-1.0f, 1.0f, -1.0f, 1.0f, 0.0f),
+            makeBox(-1.0f, 1.0f, -1.0f, 1.0f, 1.4f, 1.8f),
+            makeVerticalQuadNegZ(2.0f, 4.0f, -1.0f, 1.0f, 0.0f),
+            makeVerticalQuadNegZ(5.0f, 7.0f, -1.0f, 1.0f, 0.0f),
+            makeBox(-4.0f, -2.0f, -1.0f, 1.0f, 0.0f, 0.2f),
+            makeVerticalQuadNegZ(-7.0f, -5.0f, -1.0f, 1.0f, 0.0f),
+            makeVerticalQuadNegZ(-7.0f, -6.0f, -1.0f, 1.0f, -0.6f),
+        };
+
+        std::vector<uint8_t> binBytes;
+        const auto appendBytes = [&](const void* data, size_t bytes) -> size_t {
+            while ((binBytes.size() & 3u) != 0u) { binBytes.push_back(0u); }
+            const size_t offset = binBytes.size();
+            const auto* ptr = static_cast<const uint8_t*>(data);
+            binBytes.insert(binBytes.end(), ptr, ptr + bytes);
+            return offset;
+        };
+
+        RenderGraphProperties gltf = RenderGraphProperties::object();
+        gltf["asset"] = {{"version", "2.0"}};
+        gltf["extensionsUsed"] = RenderGraphProperties::array({"KHR_materials_emissive_strength", "KHR_materials_unlit"});
+        gltf["scene"] = 0;
+        gltf["scenes"] = RenderGraphProperties::array({RenderGraphProperties{{"nodes", {0, 1, 2, 3, 4, 5, 6}}}});
+        gltf["nodes"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"name", "CutoutScreen"}, {"mesh", 0}},
+            RenderGraphProperties{{"name", "BackdropEmitter"}, {"mesh", 1}},
+            RenderGraphProperties{{"name", "UnbakedEmissive"}, {"mesh", 2}},
+            RenderGraphProperties{{"name", "UnbakedUnlit"}, {"mesh", 3}},
+            RenderGraphProperties{{"name", "SunlitTextured"}, {"mesh", 4}},
+            RenderGraphProperties{{"name", "UnbakedSunlit"}, {"mesh", 5}},
+            RenderGraphProperties{{"name", "SunBlocker"}, {"mesh", 6}},
+        });
+        gltf["bufferViews"] = RenderGraphProperties::array();
+        gltf["accessors"] = RenderGraphProperties::array();
+        gltf["meshes"] = RenderGraphProperties::array();
+
+        for (size_t i = 0; i < meshes.size(); ++i) {
+            const auto& m = meshes[i];
+            const uint32_t bvBase = static_cast<uint32_t>(i * 4u);
+            const size_t posBytes = m.pos.size() * sizeof(float);
+            const size_t nrmBytes = m.nrm.size() * sizeof(float);
+            const size_t uvBytes = m.uv.size() * sizeof(float);
+            const size_t idxBytes = m.idx.size() * sizeof(uint16_t);
+            const size_t posOff = appendBytes(m.pos.data(), posBytes);
+            const size_t nrmOff = appendBytes(m.nrm.data(), nrmBytes);
+            const size_t uvOff = appendBytes(m.uv.data(), uvBytes);
+            const size_t idxOff = appendBytes(m.idx.data(), idxBytes);
+            const uint32_t vertCount = static_cast<uint32_t>(m.pos.size() / 3u);
+
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", posOff}, {"byteLength", posBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", nrmOff}, {"byteLength", nrmBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", uvOff}, {"byteLength", uvBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", idxOff}, {"byteLength", idxBytes}});
+
+            gltf["accessors"].push_back({{"bufferView", bvBase + 0u}, {"componentType", 5126}, {"count", vertCount},
+                {"type", "VEC3"}, {"min", {m.minB[0], m.minB[1], m.minB[2]}}, {"max", {m.maxB[0], m.maxB[1], m.maxB[2]}}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 1u}, {"componentType", 5126}, {"count", vertCount}, {"type", "VEC3"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 2u}, {"componentType", 5126}, {"count", vertCount}, {"type", "VEC2"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 3u}, {"componentType", 5123}, {"count", m.idx.size()}, {"type", "SCALAR"}});
+
+            gltf["meshes"].push_back({{"primitives", RenderGraphProperties::array({RenderGraphProperties{
+                {"attributes", {{"POSITION", bvBase + 0u}, {"NORMAL", bvBase + 1u}, {"TEXCOORD_0", bvBase + 2u}}},
+                {"indices", bvBase + 3u},
+                {"material", i},
+            }})}});
+        }
+
+        const auto binPath = fixtureDir / "Scene.bin";
+        {
+            std::ofstream binOut(binPath, std::ios::binary | std::ios::trunc);
+            binOut.write(reinterpret_cast<const char*>(binBytes.data()), static_cast<std::streamsize>(binBytes.size()));
+            if (!binOut) { return RHITestResult::fail("Failed to write Phase 3 Scene.bin"); }
+        }
+        gltf["buffers"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"uri", "Scene.bin"}, {"byteLength", binBytes.size()}},
+        });
+        gltf["images"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"uri", "cutout.png"}},
+            RenderGraphProperties{{"uri", "stripe.png"}},
+        });
+        gltf["samplers"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"magFilter", 9729}, {"minFilter", 9729}, {"wrapS", 10497}, {"wrapT", 10497}},
+        });
+        gltf["textures"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"sampler", 0}, {"source", 0}},
+            RenderGraphProperties{{"sampler", 0}, {"source", 1}},
+        });
+        gltf["materials"] = RenderGraphProperties::array({
+            // 0: CutoutScreen (MASK)
+            RenderGraphProperties{
+                {"name", "CutoutMask"},
+                {"alphaMode", "MASK"},
+                {"alphaCutoff", 0.5},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {1.0, 1.0, 1.0, 1.0}}, {"baseColorTexture", {{"index", 0}}},
+                    {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            // 1: BackdropEmitter (warm emissive, baked)
+            RenderGraphProperties{
+                {"name", "BackdropEmitter"},
+                {"emissiveFactor", {1.0, 0.4, 0.1}},
+                {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 8.0}}}}},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+            // 2: UnbakedEmissive (green emissive, no .meshcards; pure Rec.709 green -> ACEScg G/R ~ 2.67)
+            RenderGraphProperties{
+                {"name", "UnbakedEmissive"},
+                {"doubleSided", true},
+                {"emissiveFactor", {0.0, 1.0, 0.0}},
+                {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 6.0}}}}},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+            // 3: UnbakedUnlit (KHR_materials_unlit blue, no .meshcards; ACEScg B ~ 0.84, B/R ~ 6.7)
+            RenderGraphProperties{
+                {"name", "UnbakedUnlit"},
+                {"doubleSided", true},
+                {"extensions", {{"KHR_materials_unlit", RenderGraphProperties::object()}}},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.05, 0.15, 0.95, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+            // 4: SunlitTextured (red/blue stripe, baked)
+            RenderGraphProperties{
+                {"name", "SunlitTextured"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {1.0, 1.0, 1.0, 1.0}}, {"baseColorTexture", {{"index", 1}}},
+                    {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            // 5: UnbakedSunlit (matte white, no .meshcards)
+            RenderGraphProperties{
+                {"name", "UnbakedSunlit"},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.9, 0.85, 0.8, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            // 6: SunBlocker (dark opaque shadow caster)
+            RenderGraphProperties{
+                {"name", "SunBlocker"},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.05, 0.05, 0.05, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+        });
+
+        const auto gltfPath = fixtureDir / "Scene.gltf";
+        {
+            std::ofstream gltfOut(gltfPath, std::ios::trunc);
+            gltfOut << gltf.dump(2) << '\n';
+            if (!gltfOut) { return RHITestResult::fail("Failed to write Phase 3 Scene.gltf"); }
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load Phase 3 fixture: " + document.lastLoadResult().error);
+        }
+        const auto cutoutObj = document.objectForNode(0).entity();
+        const auto backdropObj = document.objectForNode(1).entity();
+        const auto unbakedEmissiveObj = document.objectForNode(2).entity();
+        const auto unbakedUnlitObj = document.objectForNode(3).entity();
+        const auto sunlitTexturedObj = document.objectForNode(4).entity();
+        const auto unbakedSunlitObj = document.objectForNode(5).entity();
+
+        // Bake .meshcards ONLY for BackdropEmitter (1) and SunlitTextured (4); leave 0, 2, 3, 5, 6 unbaked!
+        std::string log;
+        std::vector<std::string> cardPaths;
+        for (int32_t mesh : {1, 4}) {
+            const auto cards = fixtureDir / ("Phase3Mesh" + std::to_string(mesh) + ".meshcards");
+            if (!writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail("Phase 3 writeAnalyticBoxCards: " + log);
+            }
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        // Verify contract check: LumenRadiosityPass must reject hardwareAlphaTest=true when hardwareRayTracing=false.
+        {
+            RenderGraph invalidGraph;
+            RenderWorld tmpWorld;
+            tmpWorld.setScene(&document);
+            RenderView tmpView;
+            ViewCamera tmpCam;
+            tmpCam.eye = {0.0f, 0.0f, -4.0f};
+            (void)tmpView.setCamera(tmpCam);
+            (void)tmpView.setRenderResolution(kAtlasEdge, kAtlasEdge);
+            if (!invalidGraph.addNode("LumenRadiosityPass", "InvalidRad", {{"atlasSize", kAtlasEdge},
+                    {"tileResolution", kTileEdge}, {"hardwareRayTracing", false}, {"hardwareAlphaTest", true}}) ||
+                !invalidGraph.markOutput("InvalidRad.lighting")) {
+                return RHITestResult::fail("Could not construct invalid Radiosity contract test graph");
+            }
+            RenderGraphExecutor invalidExec;
+            invalidExec.bindRenderWorld(&tmpWorld);
+            invalidExec.bindRenderView(&tmpView);
+            std::string rejectLog;
+            if (invalidExec.compile(gpu, invalidGraph, kAtlasEdge, kAtlasEdge, {}, rejectLog)) {
+                return RHITestResult::fail("LumenRadiosityPass accepted hardwareAlphaTest=true without hardwareRayTracing=true");
+            }
+        }
+
+        const auto makeRayJson = [](float3 o, float tMin, float3 d, float tMax,
+            uint32_t avoidSelf, uint32_t sampleSC, uint32_t forceHitLighting = 0u) {
+            return RenderGraphProperties{
+                {"o", {o.x, o.y, o.z, tMin}},
+                {"d", {d.x, d.y, d.z, tMax}},
+                {"opt", {avoidSelf, sampleSC, 0xffu, forceHitLighting}},
+            };
+        };
+        const RenderGraphProperties raysJson = RenderGraphProperties::array({
+            // 0: Cutout transparent hole (x=-0.5, u=0.25, alpha=0) -> passes through to BackdropEmitter (z=1.4)
+            makeRayJson({-0.5f, 0.0f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 0u),
+            // 1: Short visibility ray through transparent hole (tMax=0.8 stops before BackdropEmitter)
+            makeRayJson({-0.5f, 0.0f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 0.8f, 1u, 1u, 0u),
+            // 2: Cutout solid green half (x=+0.5, u=0.75, alpha=1) -> blocks both trace and visibility rays
+            makeRayJson({0.5f, 0.0f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 0.8f, 1u, 1u, 0u),
+            // 3: Unbaked green emissive (x=3.0, no .meshcards) -> Hit-Lighting Lite fallback
+            makeRayJson({3.0f, 0.0f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 0u),
+            // 4: Unbaked KHR_materials_unlit blue (x=6.0, no .meshcards) -> exact unlit color (no sun multiply)
+            makeRayJson({6.0f, 0.0f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 0u),
+            // 5: Baked SunlitTextured red stripe (x=-3.5, u=0.25) with forceHitLighting=1 -> direct textured Hit-Lighting Lite
+            makeRayJson({-3.5f, 0.0f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 1u),
+            // 6: Unbaked sunlit diffuse right half (x=-5.5, clear to sun) -> bright sunlit Hit-Lighting Lite
+            makeRayJson({-5.5f, 0.0f, -0.3f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 0u),
+            // 7: Unbaked sunlit diffuse left half (x=-6.5, shadowed by SunBlocker at z=-0.6) -> dark Hit-Lighting Lite
+            makeRayJson({-6.5f, 0.0f, -0.3f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 0u),
+        });
+
+        RenderGraph graph;
+        if (!graph.addNode("SceneAccelerationStructurePass", "SceneAS", {{"AsyncComputePreferred", false},
+                {"meshletNormalConeCull", false}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceHWRT", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"hardwareSunShadows", true}, {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenRadiosityPass", "RadiosityAlpha", {{"atlasSize", kAtlasEdge},
+                {"tileResolution", kTileEdge}, {"persistentCards", true}, {"maxCardsPerFrame", 12u},
+                {"hardwareRayTracing", true}, {"hardwareAlphaTest", true}}) ||
+            !graph.addNode("LumenHWRTProbeTestPass", "ProbeBaseline", {{"shaderDir", fixtureDir.generic_string()},
+                {"rays", raysJson}, {"hardwareAlphaTest", false}, {"hitLighting", false}}) ||
+            !graph.addNode("LumenHWRTProbeTestPass", "ProbePhase3", {{"shaderDir", fixtureDir.generic_string()},
+                {"rays", raysJson}, {"hardwareAlphaTest", true}, {"hitLighting", true}}) ||
+            !graph.addEdge("SceneAS.accelerationStructure", "SurfaceHWRT.accelerationStructure") ||
+            !graph.addEdge("SceneAS.accelerationStructure", "RadiosityAlpha.accelerationStructure") ||
+            !graph.addEdge("SurfaceHWRT.cards", "RadiosityAlpha.cards") ||
+            !graph.addEdge("SurfaceHWRT.scene", "RadiosityAlpha.cardScene") ||
+            !graph.addEdge("SurfaceHWRT.depth", "RadiosityAlpha.cardDepth") ||
+            !graph.addEdge("SurfaceHWRT.lighting", "RadiosityAlpha.cardLighting") ||
+            !graph.addEdge("SurfaceHWRT.normal", "RadiosityAlpha.cardNormal") ||
+            !graph.addEdge("SurfaceHWRT.albedo", "RadiosityAlpha.cardAlbedo") ||
+            !graph.addEdge("SurfaceHWRT.emissive", "RadiosityAlpha.cardEmissive") ||
+            !graph.addEdge("SurfaceHWRT.directIrradiance", "RadiosityAlpha.cardDirectLighting") ||
+            !graph.addEdge("SurfaceHWRT.cardUpdates", "RadiosityAlpha.cardUpdates") ||
+            !graph.markOutput("RadiosityAlpha.lighting")) {
+            return RHITestResult::fail("Could not build HWRT Phase 3 test graph");
+        }
+        for (const char* pass : {"ProbeBaseline", "ProbePhase3"}) {
+            if (!graph.addEdge("SceneAS.accelerationStructure", makeRenderGraphFieldName(pass, "accelerationStructure")) ||
+                !graph.addEdge("SurfaceHWRT.cards", makeRenderGraphFieldName(pass, "cards")) ||
+                !graph.addEdge("SurfaceHWRT.scene", makeRenderGraphFieldName(pass, "cardScene")) ||
+                !graph.addEdge("SurfaceHWRT.depth", makeRenderGraphFieldName(pass, "cardDepth")) ||
+                !graph.addEdge("SurfaceHWRT.lighting", makeRenderGraphFieldName(pass, "cardLighting")) ||
+                !graph.markOutput(makeRenderGraphFieldName(pass, "probeResults"))) {
+                return RHITestResult::fail("Could not wire HWRT Phase 3 probe inputs");
+            }
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env;
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.moon.enabled = false;
+        env.sun.enabled = true;
+        // Sunlight travels along +Z (toSun = (0, 0, -1)) illuminating all -Z-facing quads perpendicularly.
+        env.sun.direction = {0.0f, 0.0f, 1.0f};
+        env.sun.illuminance = 6.0f;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Could not configure HWRT Phase 3 lighting");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, -6.0f};
+        camera.center = {0.0f, 0.0f, 0.0f};
+        camera.orthographic = true;
+        camera.orthoHeight = 6.0f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid HWRT Phase 3 camera");
+        }
+
+        HistoryResourceManager history;
+        if (!history.initialize(gpu)) { return RHITestResult::fail("Could not initialize Phase 3 history"); }
+        CardUpdateInspector inspector;
+        constexpr uint32_t kProbeWords = kHWRTProbeRayCount * sizeof(HWRTProbeOutput) / sizeof(uint32_t);
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "ProbeBaseline"}, {"resources", debug::DebugValue::array({
+                cardBufferCapture("ProbeBaseline.probeResults", kProbeWords)})}},
+            {{"pass", "ProbePhase3"}, {"resources", debug::DebugValue::array({
+                cardBufferCapture("ProbePhase3.probeResults", kProbeWords)})}},
+        })}}}};
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("HWRT Phase 3 compile: " + log);
+        }
+        const RenderGraphSubmitDesc submit{.graphicsQueue = gpu.getQueue(QueueType::Graphics),
+            .historyResources = &history, .recordingWorkerLimit = 1};
+        if (const auto r = executor.execute(submit); !r) {
+            return RHITestResult::fail("HWRT Phase 3 execute: " + std::string(resultToString(r)));
+        }
+        if (!executor.waitForSubmittedWork()) {
+            return RHITestResult::fail("HWRT Phase 3 wait failed");
+        }
+        inspector.runtime.poll();
+        if (inspector.response.value("status", "") != "ok") {
+            return RHITestResult::fail("HWRT Phase 3 readback: " + inspector.response.dump());
+        }
+        const auto& jobs = inspector.response.at("result").at("jobs");
+        if (jobs.size() != 2u) {
+            return RHITestResult::fail("HWRT Phase 3 expected 2 readback jobs");
+        }
+
+        std::array<HWRTProbeOutput, kHWRTProbeRayCount> baseOut{};
+        std::array<HWRTProbeOutput, kHWRTProbeRayCount> p3Out{};
+        const auto readOut = [&](size_t idx, std::array<HWRTProbeOutput, kHWRTProbeRayCount>& dst) -> bool {
+            const auto cap = inspector.runtime.core().completedCapture(jobs.at(idx).at("job").get<std::string>());
+            if (!cap || cap->artifacts.empty() || cap->artifacts[0].bytes.size() != sizeof(dst)) { return false; }
+            std::memcpy(dst.data(), cap->artifacts[0].bytes.data(), sizeof(dst));
+            return true;
+        };
+        if (!readOut(0u, baseOut) || !readOut(1u, p3Out)) {
+            return RHITestResult::fail("HWRT Phase 3 probe readback size mismatch");
+        }
+
+        for (size_t i = 0; i < kHWRTProbeRayCount; ++i) {
+            for (size_t c = 0; c < 4; ++c) {
+                if (!std::isfinite(baseOut[i].normalAndHitT[c]) || !std::isfinite(p3Out[i].normalAndHitT[c]) ||
+                    !std::isfinite(baseOut[i].radianceAndPad[c]) || !std::isfinite(p3Out[i].radianceAndPad[c])) {
+                    return RHITestResult::fail(std::format("Ray {} produced non-finite output", i));
+                }
+            }
+        }
+
+        const auto checkBit = [](const HWRTProbeOutput& o, uint32_t bit) { return (o.flagsAndIds[0] & bit) != 0u; };
+        constexpr uint32_t kHit = 1u, kValidSC = 8u, kVisBlocked = 32u, kHitLight = 64u;
+
+        // Ray 0: Alpha-mask cutout hole passes through CutoutScreen to baked BackdropEmitter (vs baseline stopped on cutout).
+        if (!checkBit(baseOut[0], kHit) || baseOut[0].flagsAndIds[1] != uint32_t(cutoutObj) ||
+            !checkBit(p3Out[0], kHit) || !checkBit(p3Out[0], kValidSC) || checkBit(p3Out[0], kHitLight) ||
+            p3Out[0].flagsAndIds[1] != uint32_t(backdropObj) || !(p3Out[0].radianceAndPad[0] > 2.0f)) {
+            return RHITestResult::fail(std::format(
+                "Ray 0 alpha-mask cutout pass-through failed: base(flags=0x{:x} obj={} t={:.3f}) p3(flags=0x{:x} obj={} t={:.3f} rad={:.3f})",
+                baseOut[0].flagsAndIds[0], baseOut[0].flagsAndIds[1], baseOut[0].normalAndHitT[3],
+                p3Out[0].flagsAndIds[0], p3Out[0].flagsAndIds[1], p3Out[0].normalAndHitT[3], p3Out[0].radianceAndPad[0]));
+        }
+        // Ray 1: Visibility ray through cutout hole is CLEAR under Tier B alpha-mask (vs blocked on baseline).
+        if (!checkBit(baseOut[1], kVisBlocked) || checkBit(p3Out[1], kHit) || checkBit(p3Out[1], kVisBlocked)) {
+            return RHITestResult::fail(std::format(
+                "Ray 1 alpha-mask visibility pass-through failed: baseFlags=0x{:x} p3Flags=0x{:x}",
+                baseOut[1].flagsAndIds[0], p3Out[1].flagsAndIds[0]));
+        }
+        // Ray 2: Solid cutout texel (u=0.75, alpha=1) still blocks both trace & visibility rays.
+        if (!checkBit(p3Out[2], kHit) || !checkBit(p3Out[2], kVisBlocked) ||
+            p3Out[2].flagsAndIds[1] != uint32_t(cutoutObj) || std::abs(p3Out[2].normalAndHitT[3] - 0.5f) > 0.05f) {
+            return RHITestResult::fail(std::format(
+                "Ray 2 solid cutout hit failed: flags=0x{:x} obj={} t={:.3f}",
+                p3Out[2].flagsAndIds[0], p3Out[2].flagsAndIds[1], p3Out[2].normalAndHitT[3]));
+        }
+        // Ray 3: Unbaked green emissive (no .meshcards) is black on baseline, bright green via Hit-Lighting Lite.
+        if (checkBit(baseOut[3], kValidSC) || checkBit(baseOut[3], kHitLight) || baseOut[3].radianceAndPad[1] > 1e-4f ||
+            !checkBit(p3Out[3], kHit) || checkBit(p3Out[3], kValidSC) || !checkBit(p3Out[3], kHitLight) ||
+            p3Out[3].flagsAndIds[1] != uint32_t(unbakedEmissiveObj) ||
+            !(p3Out[3].radianceAndPad[1] > 3.0f) || !(p3Out[3].radianceAndPad[1] > p3Out[3].radianceAndPad[0] * 2.0f)) {
+            return RHITestResult::fail(std::format(
+                "Ray 3 unbaked emissive Hit-Lighting Lite failed: baseRad=({:.3f},{:.3f},{:.3f}) p3(flags=0x{:x} rad=({:.3f},{:.3f},{:.3f}))",
+                baseOut[3].radianceAndPad[0], baseOut[3].radianceAndPad[1], baseOut[3].radianceAndPad[2],
+                p3Out[3].flagsAndIds[0], p3Out[3].radianceAndPad[0], p3Out[3].radianceAndPad[1], p3Out[3].radianceAndPad[2]));
+        }
+        // Ray 4: Unbaked KHR_materials_unlit blue -> exact unlit radiance (not amplified by 6.0 sun).
+        if (baseOut[4].radianceAndPad[2] > 1e-4f ||
+            !checkBit(p3Out[4], kHit) || !checkBit(p3Out[4], kHitLight) ||
+            p3Out[4].flagsAndIds[1] != uint32_t(unbakedUnlitObj) ||
+            !(p3Out[4].radianceAndPad[2] > 0.65f) || !(p3Out[4].radianceAndPad[2] < 1.15f) ||
+            !(p3Out[4].radianceAndPad[2] > p3Out[4].radianceAndPad[0] * 2.5f)) {
+            return RHITestResult::fail(std::format(
+                "Ray 4 unbaked KHR_materials_unlit failed: p3(flags=0x{:x} rad=({:.3f},{:.3f},{:.3f}))",
+                p3Out[4].flagsAndIds[0], p3Out[4].radianceAndPad[0], p3Out[4].radianceAndPad[1], p3Out[4].radianceAndPad[2]));
+        }
+        // Ray 5: forceHitLighting=1 on baked SunlitTextured red stripe -> Hit-Lighting Lite evaluates crisp textured red.
+        if (!checkBit(baseOut[5], kValidSC) || checkBit(baseOut[5], kHitLight) ||
+            !checkBit(p3Out[5], kHit) || checkBit(p3Out[5], kValidSC) || !checkBit(p3Out[5], kHitLight) ||
+            p3Out[5].flagsAndIds[1] != uint32_t(sunlitTexturedObj) ||
+            !(p3Out[5].radianceAndPad[0] > 0.8f) || !(p3Out[5].radianceAndPad[0] > p3Out[5].radianceAndPad[2] * 4.0f)) {
+            return RHITestResult::fail(std::format(
+                "Ray 5 forceHitLighting textured red stripe failed: baseFlags=0x{:x} p3(flags=0x{:x} rad=({:.3f},{:.3f},{:.3f}))",
+                baseOut[5].flagsAndIds[0], p3Out[5].flagsAndIds[0],
+                p3Out[5].radianceAndPad[0], p3Out[5].radianceAndPad[1], p3Out[5].radianceAndPad[2]));
+        }
+        // Ray 6 vs Ray 7: Unbaked sunlit diffuse bright on clear half, shadowed behind SunBlocker on occluded half.
+        if (baseOut[6].radianceAndPad[0] > 1e-4f ||
+            !checkBit(p3Out[6], kHit) || !checkBit(p3Out[6], kHitLight) ||
+            p3Out[6].flagsAndIds[1] != uint32_t(unbakedSunlitObj) || !(p3Out[6].radianceAndPad[0] > 0.8f)) {
+            return RHITestResult::fail(std::format(
+                "Ray 6 unbaked sunlit Hit-Lighting Lite failed: p3(flags=0x{:x} rad=({:.3f},{:.3f},{:.3f}))",
+                p3Out[6].flagsAndIds[0], p3Out[6].radianceAndPad[0], p3Out[6].radianceAndPad[1], p3Out[6].radianceAndPad[2]));
+        }
+        if (!checkBit(p3Out[7], kHit) || !checkBit(p3Out[7], kHitLight) ||
+            p3Out[7].flagsAndIds[1] != uint32_t(unbakedSunlitObj) || !(p3Out[7].radianceAndPad[0] < 0.05f)) {
+            return RHITestResult::fail(std::format(
+                "Ray 7 unbaked sun-shadowed Hit-Lighting Lite failed: p3(flags=0x{:x} rad=({:.3f},{:.3f},{:.3f}))",
+                p3Out[7].flagsAndIds[0], p3Out[7].radianceAndPad[0], p3Out[7].radianceAndPad[1], p3Out[7].radianceAndPad[2]));
+        }
+
+        if (validation.failed()) {
+            return RHITestResult::fail("HWRT Phase 3 Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format(
+            "HWRT Phase 3 verified (Tier B alpha-mask pass-through/block in trace & visibility + Radiosity alpha-test; "
+            "Tier 2 Hit-Lighting Lite unbaked emissive={:.2f}, unlit={:.2f}, forceHitLighting red={:.2f}, sunlit={:.2f} vs shadow={:.3f}, 0 VUIDs).",
+            p3Out[3].radianceAndPad[1], p3Out[4].radianceAndPad[2], p3Out[5].radianceAndPad[0],
+            p3Out[6].radianceAndPad[0], p3Out[7].radianceAndPad[0]));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenHWRTAlphaMaskAndHitLightingTest);
 
 } // namespace
 } // namespace metallic::tests

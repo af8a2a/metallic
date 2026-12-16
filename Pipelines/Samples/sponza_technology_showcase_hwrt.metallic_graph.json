@@ -47,7 +47,7 @@
         {"id": 6, "name": "Radiosity", "type": "LumenRadiosityPass", "position": {"x": 680, "y": 470},
             "properties": {
                 "atlasSize": 512, "tileResolution": 64, "maxTraceDistance": 40,
-                "hardwareRayTracing": true, "persistentCards": true, "maxCardsPerFrame": 8,
+                "hardwareRayTracing": true, "hardwareAlphaTest": true, "persistentCards": true, "maxCardsPerFrame": 8,
                 "lightingBurstMaxCardsPerFrame": 16, "maxRayIntensity": 40000
             }},
         {"id": 7, "name": "ScreenTrace", "type": "LumenScreenTraceSetupPass", "position": {"x": 680, "y": -140},
@@ -60,7 +60,8 @@
                 "temporalResampling": true, "numSpatialPasses": 2, "numSpatialSamples": 4,
                 "spatialVisibility": "hwrtFinal", "upsampleMethod": "spiral", "upsampleNumSamples": 12,
                 "radianceCache": false, "dynamicReprojection": true, "fastLightingUpdate": true,
-                "roughSpecular": true, "exportResolveVariance": true
+                "roughSpecular": true, "exportResolveVariance": true,
+                "hardwareAlphaTest": true, "hitLighting": true
             }},
         {"id": 9, "name": "Temporal", "type": "LumenTemporalGatherPass", "position": {"x": 1310, "y": 140},
             "properties": {
@@ -71,7 +72,9 @@
             }},
         {"id": 11, "name": "Reflections", "type": "LumenReflectionPass", "position": {"x": 1310, "y": 470},
             "properties": {
-                "hardwareRayTracing": true, "maxTraceDistance": 40, "dynamicReprojection": true,
+                "hardwareRayTracing": true, "hardwareAlphaTest": true,
+                "hitLighting": true, "hitLightingRoughnessThreshold": 0.2,
+                "maxTraceDistance": 40, "dynamicReprojection": true,
                 "screenTraces": true, "classifiedTracing": true, "traceOnly": true,
                 "downsampleFactor": 2, "heightFog": true,
                 "allowPhysicalAtmosphere": true, "maxRayIntensity": 40000

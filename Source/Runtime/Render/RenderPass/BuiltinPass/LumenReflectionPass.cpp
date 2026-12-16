@@ -32,6 +32,8 @@ constexpr uint64_t kLumenReflectionABI = 0x4c554d454e05000bull;
 constexpr uint64_t kLumenReflectionTiledABI = 0x4c554d454e05000cull;
 constexpr uint64_t kLumenReflectionHardwareABI = 0x4c554d454e05000dull;
 constexpr uint64_t kLumenReflectionTiledHardwareABI = 0x4c554d454e05000eull;
+constexpr uint64_t kLumenReflectionHardwareMaterialABI = 0x4c554d454e05000full;
+constexpr uint64_t kLumenReflectionTiledHardwareMaterialABI = 0x4c554d454e050010ull;
 constexpr uint64_t kLumenReflectionScheduleABI = 0x4c554d454e050008ull;
 constexpr uint64_t kLumenReflectionTemporalABI = 0x4c554d454e060001ull;
 constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070002ull;
@@ -44,6 +46,7 @@ constexpr char kCompositeModule[] = "Features/DistanceField/LumenReflectionCompo
 constexpr SlangMacroDefine kDownsample2X{"METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X", "1"};
 constexpr SlangMacroDefine kExportDedicatedRays{"METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS", "1"};
 constexpr SlangMacroDefine kHardwareRayTracing{"METALLIC_LUMEN_REFLECTION_HWRT", "1"};
+constexpr SlangMacroDefine kHardwareRayTracingMaterial{"METALLIC_LUMEN_REFLECTION_HWRT_MATERIAL", "1"};
 constexpr std::array kHistoryNames{"lighting", "depth", "age"};
 constexpr std::array kHistoryFormats{Format::RGBA16Sfloat, Format::R32Sfloat, Format::R8Unorm};
 constexpr uint32_t kReflectionScreenTraceViewStride = sizeof(ViewConstants) + 4 * sizeof(uint32_t);
@@ -53,6 +56,7 @@ constexpr uint32_t kReflectionMaxExtent = 1u << 14u;
 constexpr uint32_t kReflectionDispatchBytes = 3 * sizeof(uint32_t);
 constexpr float kDefaultMaxRoughness = 0.4f;
 constexpr float kDefaultMaxRayIntensity = 40.0f;
+constexpr float kDefaultHitLightingRoughnessThreshold = 0.2f;
 // Leave room for filter roundoff below the FP16 invalid-lighting sentinel.
 constexpr float kMaxStoredRayIntensity = 64000.0f;
 
@@ -126,6 +130,38 @@ static_assert(sizeof(LumenReflectionTiledHardwareParams) == 528 &&
     offsetof(LumenReflectionTiledHardwareParams, hwScene) == 0 &&
     offsetof(LumenReflectionTiledHardwareParams, sky) == 64 &&
     offsetof(LumenReflectionTiledHardwareParams, tiled) == 80);
+
+struct alignas(16) LumenReflectionHardwareMaterialParams {
+    ShaderLumenHardwareTraceBindings hwScene;
+    LumenSkyParameters sky;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+    float hitLightingRoughnessThreshold;
+    uint32_t materialPad0, materialPad1, materialPad2;
+    LumenReflectionParams base;
+};
+static_assert(sizeof(LumenReflectionHardwareMaterialParams) == 592 &&
+    alignof(LumenReflectionHardwareMaterialParams) == 16 &&
+    offsetof(LumenReflectionHardwareMaterialParams, hwScene) == 0 &&
+    offsetof(LumenReflectionHardwareMaterialParams, sky) == 64 &&
+    offsetof(LumenReflectionHardwareMaterialParams, hwMaterial) == 80 &&
+    offsetof(LumenReflectionHardwareMaterialParams, hitLightingRoughnessThreshold) == 160 &&
+    offsetof(LumenReflectionHardwareMaterialParams, base) == 176);
+
+struct alignas(16) LumenReflectionTiledHardwareMaterialParams {
+    ShaderLumenHardwareTraceBindings hwScene;
+    LumenSkyParameters sky;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+    float hitLightingRoughnessThreshold;
+    uint32_t materialPad0, materialPad1, materialPad2;
+    LumenReflectionTiledParams tiled;
+};
+static_assert(sizeof(LumenReflectionTiledHardwareMaterialParams) == 624 &&
+    alignof(LumenReflectionTiledHardwareMaterialParams) == 16 &&
+    offsetof(LumenReflectionTiledHardwareMaterialParams, hwScene) == 0 &&
+    offsetof(LumenReflectionTiledHardwareMaterialParams, sky) == 64 &&
+    offsetof(LumenReflectionTiledHardwareMaterialParams, hwMaterial) == 80 &&
+    offsetof(LumenReflectionTiledHardwareMaterialParams, hitLightingRoughnessThreshold) == 160 &&
+    offsetof(LumenReflectionTiledHardwareMaterialParams, tiled) == 176);
 
 struct LumenReflectionScheduleParams {
     ShaderSampledImage position, specular, rayData, rayHitDistance, trace;
@@ -319,6 +355,12 @@ public:
         }
         return {};
     }
+    SceneStreamingRequirements sceneResourcesRequired(const RenderGraphCompileContext&) const override
+    {
+        return lumenHardwareTraceSceneResourcesRequired(
+            optionEnabled("hardwareRayTracing") &&
+            (optionEnabled("hardwareAlphaTest") || optionEnabled("hitLighting")));
+    }
     RenderGraphSceneDependency sceneDependency() const override
     {
         return lumenHardwareTraceSceneDependency(optionEnabled("hardwareRayTracing"));
@@ -355,6 +397,7 @@ private:
         const auto factor = properties().find("downsampleFactor");
         return factor != properties().end() && *factor == 2;
     }
+    bool usesHardwareMaterials() const { return hardwareAlphaTest_ || hitLighting_; }
     Result<> compileClassifiedTracing(const std::vector<SlangMacroDefine>& traceDefines, std::string& log);
 
     Device* device_ = nullptr;
@@ -375,9 +418,12 @@ private:
     float maxRoughness_ = kDefaultMaxRoughness;
     float maxRayIntensity_ = kDefaultMaxRayIntensity;
     float meshSDFTraceDistance_ = kLumenDefaultMeshSDFTraceDistance;
+    float hitLightingRoughnessThreshold_ = kDefaultHitLightingRoughnessThreshold;
     bool heightFog_ = true;
     bool exportDedicatedReflectionRays_ = false;
     bool hardwareRayTracing_ = false;
+    bool hardwareAlphaTest_ = false;
+    bool hitLighting_ = false;
     // Preserve reprojectable history across ordinary camera motion, as diffuse gather does.
     HistoryResourceManager history_;
     std::optional<LumenReflectionHistoryContent> lastContent_;
@@ -517,7 +563,8 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
         return makeError(Error::InvalidArgument);
     }
     for (std::string_view option : {"dynamicReprojection", "screenTraces", "detailTracing", "classifiedTracing", "roughSpecular",
-            "traceOnly", "asyncCompute", "heightFog", "exportDedicatedReflectionRays", "hardwareRayTracing"}) {
+            "traceOnly", "asyncCompute", "heightFog", "exportDedicatedReflectionRays", "hardwareRayTracing",
+            "hardwareAlphaTest", "hitLighting"}) {
         const auto value = properties().find(option);
         if (value != properties().end() && !value->is_boolean()) {
             log = "Lumen Reflection " + std::string(option) + " must be a boolean";
@@ -527,6 +574,12 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     heightFog_ = optionEnabledDefaultTrue("heightFog");
     exportDedicatedReflectionRays_ = optionEnabled("exportDedicatedReflectionRays");
     hardwareRayTracing_ = optionEnabled("hardwareRayTracing");
+    hardwareAlphaTest_ = optionEnabled("hardwareAlphaTest");
+    hitLighting_ = optionEnabled("hitLighting");
+    if ((hardwareAlphaTest_ || hitLighting_) && !hardwareRayTracing_) {
+        log = "Lumen Reflection hardwareAlphaTest and hitLighting require hardwareRayTracing";
+        return makeError(Error::InvalidArgument);
+    }
     if (hardwareRayTracing_ && optionEnabled("detailTracing")) {
         log = "Lumen Reflection hardwareRayTracing cannot be combined with detailTracing (Mesh SDFs are replaced by hardware ray tracing)";
         return makeError(Error::InvalidArgument);
@@ -568,6 +621,20 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     }
     if (!(maxRayIntensity_ > 0.0f && maxRayIntensity_ <= kMaxStoredRayIntensity)) {
         log = "Lumen Reflection maxRayIntensity must be in (0, 64000]";
+        return makeError(Error::InvalidArgument);
+    }
+    if (const auto threshold = properties().find("hitLightingRoughnessThreshold"); threshold != properties().end()) {
+        if (!threshold->is_number()) {
+            log = "Lumen Reflection hitLightingRoughnessThreshold must be a finite number in [0, 1]";
+            return makeError(Error::InvalidArgument);
+        }
+        hitLightingRoughnessThreshold_ = threshold->get<float>();
+    } else {
+        hitLightingRoughnessThreshold_ = kDefaultHitLightingRoughnessThreshold;
+    }
+    if (!(std::isfinite(hitLightingRoughnessThreshold_) && hitLightingRoughnessThreshold_ >= 0.0f &&
+            hitLightingRoughnessThreshold_ <= 1.0f)) {
+        log = "Lumen Reflection hitLightingRoughnessThreshold must be a finite number in [0, 1]";
         return makeError(Error::InvalidArgument);
     }
 
@@ -615,15 +682,21 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
         if (hardwareRayTracing_) {
             auto hwTraceDefines = traceDefines;
             hwTraceDefines.push_back(kHardwareRayTracing);
+            const bool hwMaterials = usesHardwareMaterials();
+            if (hwMaterials) { hwTraceDefines.push_back(kHardwareRayTracingMaterial); }
             std::vector<const char*> hwCapabilities;
-            appendLumenHardwareTraceShaderOptions(*device_, hwTraceDefines, hwCapabilities);
+            appendLumenHardwareTraceShaderOptions(*device_, hwTraceDefines, hwCapabilities, true,
+                hardwareAlphaTest_, hitLighting_);
+            const auto hwAbi = hwMaterials
+                ? parameterAbi<LumenReflectionHardwareMaterialParams>(kLumenReflectionHardwareMaterialABI)
+                : parameterAbi<LumenReflectionHardwareParams>(kLumenReflectionHardwareABI);
             if (auto result = registry.getComputeKernel(*device_,
                     {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionTraceMain",
                         .searchPath = PROJECT_SOURCE_DIR "/Shaders",
                         .capabilities = hwCapabilities,
                         .macroDefines = hwTraceDefines},
-                    {.parameters = parameterAbi<LumenReflectionHardwareParams>(kLumenReflectionHardwareABI),
-                        .debugName = "LumenReflectionHardwareTrace"},
+                    {.parameters = hwAbi,
+                        .debugName = hwMaterials ? "LumenReflectionHardwareMaterialTrace" : "LumenReflectionHardwareTrace"},
                     trace_, log); !result) {
                 return result;
             }
@@ -745,15 +818,21 @@ Result<> LumenReflectionPass::compileClassifiedTracing(const std::vector<SlangMa
     if (hardwareRayTracing_) {
         auto hwTiledDefines = tiledDefines;
         hwTiledDefines.push_back(kHardwareRayTracing);
+        const bool hwMaterials = usesHardwareMaterials();
+        if (hwMaterials) { hwTiledDefines.push_back(kHardwareRayTracingMaterial); }
         std::vector<const char*> hwCapabilities;
-        appendLumenHardwareTraceShaderOptions(*device_, hwTiledDefines, hwCapabilities);
+        appendLumenHardwareTraceShaderOptions(*device_, hwTiledDefines, hwCapabilities, true,
+            hardwareAlphaTest_, hitLighting_);
+        const auto hwAbi = hwMaterials
+            ? parameterAbi<LumenReflectionTiledHardwareMaterialParams>(kLumenReflectionTiledHardwareMaterialABI)
+            : parameterAbi<LumenReflectionTiledHardwareParams>(kLumenReflectionTiledHardwareABI);
         if (auto result = registry.getComputeKernel(*device_,
                 {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionTraceHardwareTiledMain",
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders",
                     .capabilities = hwCapabilities,
                     .macroDefines = hwTiledDefines},
-                {.parameters = parameterAbi<LumenReflectionTiledHardwareParams>(kLumenReflectionTiledHardwareABI),
-                    .debugName = "LumenReflectionTraceHardwareRays"},
+                {.parameters = hwAbi,
+                    .debugName = hwMaterials ? "LumenReflectionTraceHardwareMaterialRays" : "LumenReflectionTraceHardwareRays"},
                 traceGDFRays_, log); !result) {
             return result;
         }
@@ -879,6 +958,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     const auto sampledOutput = [&](const char* name) { return writer.sampledImageHandle(context.outputTexture(name).view()); };
     const auto storage = [&](const char* name) { return writer.storageImageHandle(context.outputTexture(name).view()); };
     std::optional<ShaderLumenHardwareTraceBindings> hwScene;
+    std::optional<ShaderLumenHardwareMaterialBindings> hwMaterial;
     LumenSkyParameters sky{};
     if (hardwareRayTracing_) {
         auto boundHw = bindLumenHardwareTrace(context, writer);
@@ -886,6 +966,11 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         hwScene.emplace(*boundHw);
         if (context.resources<EnvironmentResourceSet>() != nullptr) {
             sky = bindLumenSky(context, writer);
+        }
+        if (usesHardwareMaterials()) {
+            auto boundMat = bindLumenHardwareMaterial(context, writer, &sky);
+            if (!boundMat) { return makeError(boundMat.error()); }
+            hwMaterial.emplace(*boundMat);
         }
     }
     LumenReflectionParams parameters{
@@ -935,8 +1020,12 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     if (!encoded) { return makeError(encoded.error()); }
     std::optional<EncodedParameters> encodedHardwareTrace;
     if (hardwareRayTracing_ && !optionEnabled("classifiedTracing")) {
-        const auto encodedHw = writer.encode(LumenReflectionHardwareParams{*hwScene, sky, parameters},
-            kLumenReflectionHardwareABI);
+        const auto encodedHw = hwMaterial
+            ? writer.encode(LumenReflectionHardwareMaterialParams{
+                    *hwScene, sky, *hwMaterial, hitLightingRoughnessThreshold_, 0u, 0u, 0u, parameters},
+                kLumenReflectionHardwareMaterialABI)
+            : writer.encode(LumenReflectionHardwareParams{*hwScene, sky, parameters},
+                kLumenReflectionHardwareABI);
         if (!encodedHw) { return makeError(encodedHw.error()); }
         encodedHardwareTrace.emplace(*encodedHw);
     }
@@ -1106,8 +1195,12 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         if (!traceTiled) { return makeError(traceTiled.error()); }
         std::optional<EncodedParameters> traceTiledHardware;
         if (hardwareRayTracing_) {
-            const auto encodedHw = writer.encode(LumenReflectionTiledHardwareParams{*hwScene, sky, traceParams},
-                kLumenReflectionTiledHardwareABI);
+            const auto encodedHw = hwMaterial
+                ? writer.encode(LumenReflectionTiledHardwareMaterialParams{
+                        *hwScene, sky, *hwMaterial, hitLightingRoughnessThreshold_, 0u, 0u, 0u, traceParams},
+                    kLumenReflectionTiledHardwareMaterialABI)
+                : writer.encode(LumenReflectionTiledHardwareParams{*hwScene, sky, traceParams},
+                    kLumenReflectionTiledHardwareABI);
             if (!encodedHw) { return makeError(encodedHw.error()); }
             traceTiledHardware.emplace(*encodedHw);
         }

@@ -24,9 +24,16 @@ static const float kRadiosityHardwareMinSurfaceCacheDistance = 0.01f;
 struct HardwareRadiosityTraceParams
 {
     LumenHardwareTraceBindings hwScene;
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    LumenHardwareMaterialBindings hwMaterial;
+#endif
     LumenRadiosityParams lighting;
 #ifndef METALLIC_LUMEN_PERSISTENT_CARDS
     uint pad0;
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    uint pad1;
+    uint pad2;
+#endif
 #endif
 };
 #endif
@@ -73,8 +80,14 @@ void lumenTraceRadiosityMain(uint3 thread : SV_DispatchThreadID)
             rayInput.instanceMask = 0xffu;
             rayInput.avoidSelfIntersections = true;
             rayInput.sampleSurfaceCache = true;
+            rayInput.forceHitLighting = false;
             LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(hwParams.hwScene);
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+            LumenHardwareMaterialScene hwMat = resolveLumenHardwareMaterialScene(hwParams.hwMaterial);
+            LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(hwScene, hwMat, rayInput);
+#else
             LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(hwScene, rayInput);
+#endif
             if (hit.bHit) {
                 radiance = hit.radiance;
                 traceClass = kGlobalDistanceFieldHit;

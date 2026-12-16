@@ -23,11 +23,14 @@ namespace {
 
 constexpr char kLumenReSTIRShaderModule[] = "Features/DistanceField/LumenReSTIRGather";
 
-constexpr uint64_t kLumenReSTIRValidateABI         = 0x4c554d454e0a0001ull;
-constexpr uint64_t kLumenReSTIRInitialSampleABI    = 0x4c554d454e0a0002ull;
-constexpr uint64_t kLumenReSTIRTemporalResampleABI = 0x4c554d454e0a0003ull;
-constexpr uint64_t kLumenReSTIRSpatialResampleABI  = 0x4c554d454e0a0004ull;
-constexpr uint64_t kLumenReSTIRUpsampleABI         = 0x4c554d454e0a0005ull;
+constexpr uint64_t kLumenReSTIRValidateABI                = 0x4c554d454e0a0001ull;
+constexpr uint64_t kLumenReSTIRInitialSampleABI           = 0x4c554d454e0a0002ull;
+constexpr uint64_t kLumenReSTIRTemporalResampleABI        = 0x4c554d454e0a0003ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleABI         = 0x4c554d454e0a0004ull;
+constexpr uint64_t kLumenReSTIRUpsampleABI                = 0x4c554d454e0a0005ull;
+constexpr uint64_t kLumenReSTIRValidateMaterialABI        = 0x4c554d454e0a0011ull;
+constexpr uint64_t kLumenReSTIRInitialSampleMaterialABI   = 0x4c554d454e0a0012ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleMaterialABI = 0x4c554d454e0a0014ull;
 
 constexpr uint32_t kRestirTraceFlagHasWRC    = 1u << 0u;
 constexpr uint32_t kRestirTraceFlagHeightFog = 1u << 1u;
@@ -82,6 +85,13 @@ static_assert(sizeof(LumenReSTIRValidateParams) == 240 &&
     offsetof(LumenReSTIRValidateParams, reservoirWidth) == 212 &&
     offsetof(LumenReSTIRValidateParams, maxTraceDistance) == 224);
 
+struct alignas(16) LumenReSTIRValidateMaterialParams {
+    LumenReSTIRValidateParams base;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+};
+static_assert(sizeof(LumenReSTIRValidateMaterialParams) == 320 &&
+    offsetof(LumenReSTIRValidateMaterialParams, hwMaterial) == 240);
+
 struct alignas(16) LumenReSTIRInitialSampleParams {
     ShaderLumenHardwareTraceBindings hwTrace;
     ShaderLumenHeightFogParams heightFog;
@@ -117,6 +127,13 @@ static_assert(sizeof(LumenReSTIRInitialSampleParams) == 272 &&
     offsetof(LumenReSTIRInitialSampleParams, position) == 176 &&
     offsetof(LumenReSTIRInitialSampleParams, width) == 216 &&
     offsetof(LumenReSTIRInitialSampleParams, maxTraceDistance) == 248);
+
+struct alignas(16) LumenReSTIRInitialSampleMaterialParams {
+    LumenReSTIRInitialSampleParams base;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+};
+static_assert(sizeof(LumenReSTIRInitialSampleMaterialParams) == 352 &&
+    offsetof(LumenReSTIRInitialSampleMaterialParams, hwMaterial) == 272);
 
 struct LumenReSTIRTemporalResampleParams {
     ShaderSampledImage initReservoirGeom;
@@ -189,6 +206,13 @@ static_assert(sizeof(LumenReSTIRSpatialResampleParams) == 176 &&
     offsetof(LumenReSTIRSpatialResampleParams, width) == 100 &&
     offsetof(LumenReSTIRSpatialResampleParams, kernelRadiusFraction) == 144 &&
     offsetof(LumenReSTIRSpatialResampleParams, rayBias) == 160);
+
+struct alignas(16) LumenReSTIRSpatialResampleMaterialParams {
+    LumenReSTIRSpatialResampleParams base;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+};
+static_assert(sizeof(LumenReSTIRSpatialResampleMaterialParams) == 256 &&
+    offsetof(LumenReSTIRSpatialResampleMaterialParams, hwMaterial) == 176);
 
 struct LumenReSTIRUpsampleParams {
     ShaderSampledImage reservoirGeom;
@@ -291,6 +315,12 @@ public:
         return lumenHardwareTraceSceneDependency(true);
     }
 
+    SceneStreamingRequirements sceneResourcesRequired(const RenderGraphCompileContext&) const override
+    {
+        return lumenHardwareTraceSceneResourcesRequired(
+            optionEnabled("hardwareAlphaTest", false) || optionEnabled("hitLighting", false));
+    }
+
     Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
         RenderGraphResourceRequestBuilder& builder, std::string& log) override
     {
@@ -328,6 +358,12 @@ public:
                 .type = RenderGraphRuntimeSettingType::Int, .defaultValue = 0,
                 .minValue = 0, .maxValue = 16,
                 .invalidateHistory = false, .rebuildGraph = true},
+            {.key = "hardwareAlphaTest", .label = "HWRT Alpha Test",
+                .type = RenderGraphRuntimeSettingType::Bool, .defaultValue = false,
+                .invalidateHistory = true, .rebuildGraph = true},
+            {.key = "hitLighting", .label = "HWRT Hit Lighting Fallback",
+                .type = RenderGraphRuntimeSettingType::Bool, .defaultValue = false,
+                .invalidateHistory = true, .rebuildGraph = true},
         };
     }
 
@@ -417,6 +453,8 @@ private:
     bool exportDebug_ = false;
     bool radianceCache_ = false;
     bool heightFog_ = true;
+    bool hardwareAlphaTest_ = false;
+    bool hitLighting_ = false;
 
     HistoryResourceManager history_;
     std::optional<ReSTIRHistoryContent> lastContent_;
@@ -535,12 +573,15 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
     const bool expDbg = optionEnabled("exportDebug", false);
     const bool wrc = optionEnabled("radianceCache", false);
     const bool fog = optionEnabled("heightFog", true);
+    const bool hwAlphaTest = optionEnabled("hardwareAlphaTest", false);
+    const bool hitLight = optionEnabled("hitLighting", false);
 
     if (!initialSampleKernel_.valid() || ds != downsampleFactor_ || passes != numSpatialPasses_ ||
         validateN != validateEveryNFrames_ || visMode != spatialVisibilityMode_ || upMethod != upsampleMethod_ ||
         tempResample != temporalResampling_ || dynReproj != dynamicReprojection_ || fastUpdate != fastLightingUpdate_ ||
         roughSpec != roughSpecular_ || expIrr != exportIndirectIrradiance_ || expVar != exportResolveVariance_ ||
-        expDbg != exportDebug_ || wrc != radianceCache_ || fog != heightFog_) {
+        expDbg != exportDebug_ || wrc != radianceCache_ || fog != heightFog_ ||
+        hwAlphaTest != hardwareAlphaTest_ || hitLight != hitLighting_) {
         return compile(context, log);
     }
     return {};
@@ -558,7 +599,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
 
     for (std::string_view key : {"temporalResampling", "spatialResampling", "dynamicReprojection",
              "fastLightingUpdate", "roughSpecular", "exportIndirectIrradiance", "exportResolveVariance",
-             "exportDebug", "radianceCache", "heightFog", "asyncOverlap"}) {
+             "exportDebug", "radianceCache", "heightFog", "hardwareAlphaTest", "hitLighting", "asyncOverlap"}) {
         const auto it = properties().find(key);
         if (it != properties().end() && !it->is_boolean()) {
             log = "LumenReSTIRGatherPass property '" + std::string(key) + "' must be a boolean";
@@ -637,6 +678,8 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     exportDebug_ = optionEnabled("exportDebug", false);
     radianceCache_ = optionEnabled("radianceCache", false);
     heightFog_ = optionEnabled("heightFog", true);
+    hardwareAlphaTest_ = optionEnabled("hardwareAlphaTest", false);
+    hitLighting_ = optionEnabled("hitLighting", false);
 
     device_ = context.device;
     lastContent_.reset();
@@ -651,9 +694,11 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     if (!bnScalar) { return makeError(bnScalar.error()); }
     blueNoiseScalar_ = std::move(*bnScalar);
 
+    const bool needsMaterials = hardwareAlphaTest_ || hitLighting_;
     std::vector<SlangMacroDefine> hwrtDefines;
     std::vector<const char*> hwrtCapabilities;
-    appendLumenHardwareTraceShaderOptions(*device_, hwrtDefines, hwrtCapabilities);
+    appendLumenHardwareTraceShaderOptions(
+        *device_, hwrtDefines, hwrtCapabilities, true, hardwareAlphaTest_, hitLighting_);
 
     auto& registry = ShaderRegistry::instance();
     const auto compileStage = [&](const char* entry, const char* debugName, ParameterABI abi,
@@ -667,14 +712,24 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
             outKernel, log);
     };
 
+    const ParameterABI validateAbi = needsMaterials
+        ? parameterAbi<LumenReSTIRValidateMaterialParams>(kLumenReSTIRValidateMaterialABI)
+        : parameterAbi<LumenReSTIRValidateParams>(kLumenReSTIRValidateABI);
+    const ParameterABI initialSampleAbi = needsMaterials
+        ? parameterAbi<LumenReSTIRInitialSampleMaterialParams>(kLumenReSTIRInitialSampleMaterialABI)
+        : parameterAbi<LumenReSTIRInitialSampleParams>(kLumenReSTIRInitialSampleABI);
+    const ParameterABI spatialResampleAbi = hardwareAlphaTest_
+        ? parameterAbi<LumenReSTIRSpatialResampleMaterialParams>(kLumenReSTIRSpatialResampleMaterialABI)
+        : parameterAbi<LumenReSTIRSpatialResampleParams>(kLumenReSTIRSpatialResampleABI);
+
     if (auto r = compileStage("lumenReSTIRValidateMain", "LumenReSTIRValidate",
-            parameterAbi<LumenReSTIRValidateParams>(kLumenReSTIRValidateABI), validateKernel_); !r) { return r; }
+            validateAbi, validateKernel_); !r) { return r; }
     if (auto r = compileStage("lumenReSTIRInitialSampleMain", "LumenReSTIRInitialSample",
-            parameterAbi<LumenReSTIRInitialSampleParams>(kLumenReSTIRInitialSampleABI), initialSampleKernel_); !r) { return r; }
+            initialSampleAbi, initialSampleKernel_); !r) { return r; }
     if (auto r = compileStage("lumenReSTIRTemporalResampleMain", "LumenReSTIRTemporalResample",
             parameterAbi<LumenReSTIRTemporalResampleParams>(kLumenReSTIRTemporalResampleABI), temporalResampleKernel_); !r) { return r; }
     if (auto r = compileStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResample",
-            parameterAbi<LumenReSTIRSpatialResampleParams>(kLumenReSTIRSpatialResampleABI), spatialResampleKernel_); !r) { return r; }
+            spatialResampleAbi, spatialResampleKernel_); !r) { return r; }
     if (auto r = compileStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrate",
             parameterAbi<LumenReSTIRUpsampleParams>(kLumenReSTIRUpsampleABI), upsampleKernel_); !r) { return r; }
 
@@ -796,6 +851,14 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     const LumenSkyParameters sky = context.resources<EnvironmentResourceSet>() != nullptr
         ? bindLumenSky(context, writer) : LumenSkyParameters{};
 
+    const bool needsMaterials = hardwareAlphaTest_ || hitLighting_;
+    ShaderLumenHardwareMaterialBindings hwMaterial{};
+    if (needsMaterials) {
+        auto mat = bindLumenHardwareMaterial(context, writer, &sky);
+        if (!mat) { return makeError(mat.error()); }
+        hwMaterial = *mat;
+    }
+
     const auto sampledIn = [&](const char* name) { return writer.sampledImageHandle(context.inputTexture(name).view()); };
     const auto sampledOut = [&](const char* name) { return writer.sampledImageHandle(context.outputTexture(name).view()); };
     const auto storageOut = [&](const char* name) { return writer.storageImageHandle(context.outputTexture(name).view()); };
@@ -883,7 +946,9 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
             .rayBias = rayBias_,
             .minSurfaceCacheDistance = minSurfaceCacheDistance_,
         };
-        auto enc = writer.encode(valParams, kLumenReSTIRValidateABI);
+        auto enc = needsMaterials
+            ? writer.encode(LumenReSTIRValidateMaterialParams{valParams, hwMaterial}, kLumenReSTIRValidateMaterialABI)
+            : writer.encode(valParams, kLumenReSTIRValidateABI);
         if (!enc) { return makeError(enc.error()); }
         encodedValidate = *enc;
         appendHwrtUses(validateUses);
@@ -932,7 +997,9 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         .padding1 = 0u,
         .padding2 = 0u,
     };
-    auto encodedInit = writer.encode(initParams, kLumenReSTIRInitialSampleABI);
+    auto encodedInit = needsMaterials
+        ? writer.encode(LumenReSTIRInitialSampleMaterialParams{initParams, hwMaterial}, kLumenReSTIRInitialSampleMaterialABI)
+        : writer.encode(initParams, kLumenReSTIRInitialSampleABI);
     if (!encodedInit) { return makeError(encodedInit.error()); }
     std::vector<RenderGraphStageUse> initUses{
         {"position", Access::TextureSampleRead},
@@ -1067,7 +1134,9 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
             .screenOcclusionMaxDistance = screenOcclusionMaxDistance_,
             .padding0 = 0u,
         };
-        auto enc = writer.encode(spParams, kLumenReSTIRSpatialResampleABI);
+        auto enc = hardwareAlphaTest_
+            ? writer.encode(LumenReSTIRSpatialResampleMaterialParams{spParams, hwMaterial}, kLumenReSTIRSpatialResampleMaterialABI)
+            : writer.encode(spParams, kLumenReSTIRSpatialResampleABI);
         if (!enc) { return makeError(enc.error()); }
         encodedSpatial.push_back(*enc);
 

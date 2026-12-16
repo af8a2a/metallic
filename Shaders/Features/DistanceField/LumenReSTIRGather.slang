@@ -43,7 +43,12 @@ static const uint kRestirUpsampleFlagFastUpdate       = 1u << 4u;
 
 static const float kRestirDisocclusionVarianceCap = 0.9f;
 
-// 240 bytes, 16-byte aligned (hwTrace at offset 0, heightFog at offset 64).
+#if (defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK) || \
+    (defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING)
+#define METALLIC_LUMEN_RESTIR_HWRT_MATERIAL 1
+#endif
+
+// 240 bytes (320 bytes with hwMaterial), 16-byte aligned (hwTrace at offset 0, heightFog at offset 64).
 struct LumenReSTIRValidateParams
 {
     LumenHardwareTraceBindings hwTrace;
@@ -65,9 +70,12 @@ struct LumenReSTIRValidateParams
     float maxRayIntensity;
     float rayBias;
     float minSurfaceCacheDistance;
+#if defined(METALLIC_LUMEN_RESTIR_HWRT_MATERIAL)
+    LumenHardwareMaterialBindings hwMaterial;
+#endif
 };
 
-// 272 bytes, 16-byte aligned.
+// 272 bytes (352 bytes with hwMaterial), 16-byte aligned.
 struct LumenReSTIRInitialSampleParams
 {
     LumenHardwareTraceBindings hwTrace;
@@ -97,6 +105,9 @@ struct LumenReSTIRInitialSampleParams
     float minSurfaceCacheDistance;
     uint padding1;
     uint padding2;
+#if defined(METALLIC_LUMEN_RESTIR_HWRT_MATERIAL)
+    LumenHardwareMaterialBindings hwMaterial;
+#endif
 };
 
 // 112 bytes, 16-byte aligned.
@@ -132,7 +143,7 @@ struct LumenReSTIRTemporalResampleParams
     uint padding1;
 };
 
-// 176 bytes, 16-byte aligned (hwTrace at offset 0).
+// 176 bytes (256 bytes with hwMaterial), 16-byte aligned (hwTrace at offset 0).
 struct LumenReSTIRSpatialResampleParams
 {
     LumenHardwareTraceBindings hwTrace;
@@ -164,6 +175,9 @@ struct LumenReSTIRSpatialResampleParams
     float screenTraceRelativeDepthThickness;
     float screenOcclusionMaxDistance;
     uint padding0;
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    LumenHardwareMaterialBindings hwMaterial;
+#endif
 };
 
 // 128 bytes, 16-byte aligned.
@@ -216,6 +230,9 @@ float3 clampRestirRadiance(float3 radiance, float maxRayIntensity)
 
 LumenReSTIRSample traceRestirSample(
     LumenHardwareTraceScene hwScene,
+#if defined(METALLIC_LUMEN_RESTIR_HWRT_MATERIAL)
+    LumenHardwareMaterialScene matScene,
+#endif
     LumenSkyParameters sky,
     LumenHeightFogParams heightFog,
     ResourceHandle<StructuredBuffer<uint>> cacheIndirection,
@@ -260,8 +277,13 @@ LumenReSTIRSample traceRestirSample(
     rayInput.instanceMask = 0xffu;
     rayInput.avoidSelfIntersections = true;
     rayInput.sampleSurfaceCache = true;
+    rayInput.forceHitLighting = false;
 
+#if defined(METALLIC_LUMEN_RESTIR_HWRT_MATERIAL)
+    LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(hwScene, matScene, rayInput);
+#else
     LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(hwScene, rayInput);
+#endif
 
     LumenReSTIRSample sample = {};
     sample.rayDirection = rayDirection;
@@ -344,6 +366,16 @@ void lumenReSTIRValidateMain(uint3 thread : SV_DispatchThreadID)
     float3 histNormal = histNormalRaw * rsqrt(nLenSq);
 
     LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(params.hwTrace);
+#if defined(METALLIC_LUMEN_RESTIR_HWRT_MATERIAL)
+    LumenHardwareMaterialScene matScene = resolveLumenHardwareMaterialScene(params.hwMaterial);
+    LumenReSTIRSample fresh = traceRestirSample(
+        hwScene, matScene, params.sky, params.heightFog,
+        params.cacheIndirection, params.cacheClipmaps, params.cacheRadiance,
+        params.flags,
+        histPos.xyz, histPos.w, histNormal, history.sample.rayDirection,
+        params.maxTraceDistance, params.maxRayIntensity,
+        params.rayBias, params.minSurfaceCacheDistance);
+#else
     LumenReSTIRSample fresh = traceRestirSample(
         hwScene, params.sky, params.heightFog,
         params.cacheIndirection, params.cacheClipmaps, params.cacheRadiance,
@@ -351,6 +383,7 @@ void lumenReSTIRValidateMain(uint3 thread : SV_DispatchThreadID)
         histPos.xyz, histPos.w, histNormal, history.sample.rayDirection,
         params.maxTraceDistance, params.maxRayIntensity,
         params.rayBias, params.minSurfaceCacheDistance);
+#endif
 
     const bool oldHit = restirSampleIsFiniteHit(history.sample);
     const bool newHit = restirSampleIsFiniteHit(fresh);
@@ -430,6 +463,16 @@ void lumenReSTIRInitialSampleMain(uint3 thread : SV_DispatchThreadID)
     float samplePdf = max(hemi.w, 1e-5f);
 
     LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(params.hwTrace);
+#if defined(METALLIC_LUMEN_RESTIR_HWRT_MATERIAL)
+    LumenHardwareMaterialScene matScene = resolveLumenHardwareMaterialScene(params.hwMaterial);
+    LumenReSTIRSample sample = traceRestirSample(
+        hwScene, matScene, params.sky, params.heightFog,
+        params.cacheIndirection, params.cacheClipmaps, params.cacheRadiance,
+        params.flags,
+        receiverPos.xyz, receiverPos.w, worldNormal, rayDir,
+        params.maxTraceDistance, params.maxRayIntensity,
+        params.rayBias, params.minSurfaceCacheDistance);
+#else
     LumenReSTIRSample sample = traceRestirSample(
         hwScene, params.sky, params.heightFog,
         params.cacheIndirection, params.cacheClipmaps, params.cacheRadiance,
@@ -437,6 +480,7 @@ void lumenReSTIRInitialSampleMain(uint3 thread : SV_DispatchThreadID)
         receiverPos.xyz, receiverPos.w, worldNormal, rayDir,
         params.maxTraceDistance, params.maxRayIntensity,
         params.rayBias, params.minSurfaceCacheDistance);
+#endif
 
     float pHat = restirTargetPdf(worldNormal, sample.rayDirection, sample.outgoingRadiance);
     LumenReSTIRReservoir reservoir = {};
@@ -667,7 +711,14 @@ bool restirSampleVisibleFromCenter(
             float tMax = max(shiftedSample.hitDistance - bias * 2.0f, 0.0f);
             if (tMax <= bias) { return true; }
             LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(params.hwTrace);
-            return !traceLumenHardwareVisibilityRay(hwScene, centerPos + centerNormal * bias, shiftedSample.rayDirection, bias, tMax);
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+            LumenHardwareMaterialScene matScene = resolveLumenHardwareMaterialScene(params.hwMaterial);
+            return !traceLumenHardwareVisibilityRay(
+                hwScene, matScene, centerPos + centerNormal * bias, shiftedSample.rayDirection, bias, tMax);
+#else
+            return !traceLumenHardwareVisibilityRay(
+                hwScene, centerPos + centerNormal * bias, shiftedSample.rayDirection, bias, tMax);
+#endif
         }
         return true;
     }
@@ -680,8 +731,14 @@ bool restirSampleVisibleFromCenter(
 
     if (params.visibilityMode == kRestirVisibilityHwrtFinal || params.visibilityMode == kRestirVisibilityHwrtLazy) {
         LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(params.hwTrace);
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+        LumenHardwareMaterialScene matScene = resolveLumenHardwareMaterialScene(params.hwMaterial);
+        return !traceLumenHardwareVisibilityRay(
+            hwScene, matScene, centerPos + centerNormal * bias, shiftedSample.rayDirection, bias, tMax);
+#else
         return !traceLumenHardwareVisibilityRay(
             hwScene, centerPos + centerNormal * bias, shiftedSample.rayDirection, bias, tMax);
+#endif
     }
 
     if (params.visibilityMode == kRestirVisibilityScreenHZB) {

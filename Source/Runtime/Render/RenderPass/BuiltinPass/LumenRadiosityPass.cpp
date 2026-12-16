@@ -29,6 +29,8 @@ constexpr uint64_t kRadiosityABI = 0x4c554d454e04000aull;
 constexpr uint64_t kRadiosityPersistentABI = 0x4c554d454e04000bull;
 constexpr uint64_t kRadiosityHardwareABI = 0x4c554d454e04000cull;
 constexpr uint64_t kRadiosityPersistentHardwareABI = 0x4c554d454e04000dull;
+constexpr uint64_t kRadiosityHardwareMaterialABI = 0x4c554d454e04000eull;
+constexpr uint64_t kRadiosityPersistentHardwareMaterialABI = 0x4c554d454e04000full;
 constexpr uint64_t kRadiosityScheduleABI = 0x4c554d454e040003ull;
 constexpr uint32_t kProbeSpacing = 4;
 constexpr uint32_t kScheduleStateWords = 24;
@@ -83,6 +85,31 @@ static_assert(sizeof(PersistentHardwareRadiosityTraceParams) == 256 &&
     offsetof(PersistentHardwareRadiosityTraceParams, hwScene) == 0 &&
     offsetof(PersistentHardwareRadiosityTraceParams, lighting) == 64);
 
+struct HardwareMaterialRadiosityTraceParams {
+    ShaderLumenHardwareTraceBindings hwScene;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+    LumenRadiosityParams lighting;
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+    uint32_t pad2 = 0;
+};
+static_assert(sizeof(HardwareMaterialRadiosityTraceParams) == 336 &&
+    alignof(HardwareMaterialRadiosityTraceParams) == 16 &&
+    offsetof(HardwareMaterialRadiosityTraceParams, hwScene) == 0 &&
+    offsetof(HardwareMaterialRadiosityTraceParams, hwMaterial) == 64 &&
+    offsetof(HardwareMaterialRadiosityTraceParams, lighting) == 144);
+
+struct PersistentHardwareMaterialRadiosityTraceParams {
+    ShaderLumenHardwareTraceBindings hwScene;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+    PersistentRadiosityParams lighting;
+};
+static_assert(sizeof(PersistentHardwareMaterialRadiosityTraceParams) == 336 &&
+    alignof(PersistentHardwareMaterialRadiosityTraceParams) == 16 &&
+    offsetof(PersistentHardwareMaterialRadiosityTraceParams, hwScene) == 0 &&
+    offsetof(PersistentHardwareMaterialRadiosityTraceParams, hwMaterial) == 64 &&
+    offsetof(PersistentHardwareMaterialRadiosityTraceParams, lighting) == 144);
+
 struct RadiosityScheduleParams {
     ShaderBuffer cards, cardScene, domains, cardUpdates;
     ShaderBuffer cardState, scheduledCards, refreshCards, updateState, indirectArgs, updateStatistics;
@@ -100,6 +127,7 @@ struct RadiosityLayout {
     bool persistentCards = false;
     bool surfaceCachePreCombinedIndirect = false;
     bool hardwareRayTracing = false;
+    bool hardwareAlphaTest = false;
     uint32_t maxCardsPerFrame = 1;
     uint32_t lightingBurstMaxCardsPerFrame = 0;
 
@@ -113,7 +141,7 @@ struct RadiosityLayout {
 std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& properties)
 {
     try {
-        for (const char* flag : {"persistentCards", "surfaceCachePreCombinedIndirect", "hardwareRayTracing"}) {
+        for (const char* flag : {"persistentCards", "surfaceCachePreCombinedIndirect", "hardwareRayTracing", "hardwareAlphaTest"}) {
             const auto value = properties.find(flag);
             if (value != properties.end() && !value->is_boolean()) {
                 return std::nullopt;
@@ -122,7 +150,10 @@ std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& 
         RadiosityLayout layout{properties.value("atlasSize", 256u), properties.value("tileResolution", 32u),
             properties.value("maxTraceDistance", 200.0f), properties.value("maxRayIntensity", kRadiosityDefaultMaxRayIntensity),
             properties.value("persistentCards", false), properties.value("surfaceCachePreCombinedIndirect", false),
-            properties.value("hardwareRayTracing", false)};
+            properties.value("hardwareRayTracing", false), properties.value("hardwareAlphaTest", false)};
+        if (layout.hardwareAlphaTest && !layout.hardwareRayTracing) {
+            return std::nullopt;
+        }
         if (layout.tileResolution < kProbeSpacing || layout.tileResolution % kProbeSpacing != 0 ||
             layout.atlasSize < layout.tileResolution || layout.atlasSize > 2048 ||
             layout.atlasSize % layout.tileResolution != 0 || !std::isfinite(layout.maxTraceDistance) ||
@@ -196,6 +227,10 @@ public:
     {
         return lumenHardwareTraceSceneDependency(hardwareRayTracingEnabled());
     }
+    SceneStreamingRequirements sceneResourcesRequired(const RenderGraphCompileContext&) const override
+    {
+        return lumenHardwareTraceSceneResourcesRequired(hardwareRayTracingEnabled() && hardwareAlphaTestEnabled());
+    }
     Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
         RenderGraphResourceRequestBuilder& builder, std::string& log) override
     {
@@ -211,6 +246,11 @@ private:
     bool hardwareRayTracingEnabled() const
     {
         const auto prop = properties().find("hardwareRayTracing");
+        return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
+    }
+    bool hardwareAlphaTestEnabled() const
+    {
+        const auto prop = properties().find("hardwareAlphaTest");
         return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
     }
     LumenRadiosityParams bindParams(RenderGraphExecutionContext& context, ParameterWriter& writer,
@@ -366,11 +406,16 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
         if (preCombinedRefresh) { defines.push_back({"METALLIC_LUMEN_SURFACE_CACHE_PRECOMBINED_INDIRECT", "1"}); }
         if (hardwareTrace) {
             defines.push_back({"METALLIC_LUMEN_RADIOSITY_HWRT", "1"});
-            appendLumenHardwareTraceShaderOptions(*device_, defines, capabilities);
+            appendLumenHardwareTraceShaderOptions(*device_, defines, capabilities, true, layout_.hardwareAlphaTest, false);
         }
         const auto abi = hardwareTrace
-            ? (layout_.persistentCards ? parameterAbi<PersistentHardwareRadiosityTraceParams>(kRadiosityPersistentHardwareABI)
-                                       : parameterAbi<HardwareRadiosityTraceParams>(kRadiosityHardwareABI))
+            ? (layout_.hardwareAlphaTest
+                ? (layout_.persistentCards
+                    ? parameterAbi<PersistentHardwareMaterialRadiosityTraceParams>(kRadiosityPersistentHardwareMaterialABI)
+                    : parameterAbi<HardwareMaterialRadiosityTraceParams>(kRadiosityHardwareMaterialABI))
+                : (layout_.persistentCards
+                    ? parameterAbi<PersistentHardwareRadiosityTraceParams>(kRadiosityPersistentHardwareABI)
+                    : parameterAbi<HardwareRadiosityTraceParams>(kRadiosityHardwareABI)))
             : (layout_.persistentCards ? parameterAbi<PersistentRadiosityParams>(kRadiosityPersistentABI)
                                        : parameterAbi<LumenRadiosityParams>(kRadiosityABI));
         return ShaderRegistry::instance().getComputeKernel(*device_,
@@ -531,9 +576,19 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
         if (!hwScene) { return makeError(hwScene.error()); }
         // Multi-bounce feedback: trace against the same feedback lighting atlas selected above.
         hwScene->cardLighting = params.scene.cardLighting;
-        const auto encodedHw = writer.encode(HardwareRadiosityTraceParams{*hwScene, params, 0u}, kRadiosityHardwareABI);
-        if (!encodedHw) { return makeError(encodedHw.error()); }
-        traceEncoded = *encodedHw;
+        if (layout_.hardwareAlphaTest) {
+            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &params.sky);
+            if (!hwMaterial) { return makeError(hwMaterial.error()); }
+            const auto encodedHw = writer.encode(
+                HardwareMaterialRadiosityTraceParams{*hwScene, *hwMaterial, params, 0u, 0u, 0u},
+                kRadiosityHardwareMaterialABI);
+            if (!encodedHw) { return makeError(encodedHw.error()); }
+            traceEncoded = *encodedHw;
+        } else {
+            const auto encodedHw = writer.encode(HardwareRadiosityTraceParams{*hwScene, params, 0u}, kRadiosityHardwareABI);
+            if (!encodedHw) { return makeError(encodedHw.error()); }
+            traceEncoded = *encodedHw;
+        }
     }
 
     using Access = RenderGraphResourceAccess;
@@ -757,10 +812,20 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
         if (!hwScene) { return makeError(hwScene.error()); }
         // Multi-bounce feedback: persistent probes trace against the persistent outgoing lighting atlas.
         hwScene->cardLighting = params.lighting.scene.cardLighting;
-        const auto encodedHw = writer.encode(
-            PersistentHardwareRadiosityTraceParams{*hwScene, params}, kRadiosityPersistentHardwareABI);
-        if (!encodedHw) { return makeError(encodedHw.error()); }
-        encodedTrace = *encodedHw;
+        if (layout_.hardwareAlphaTest) {
+            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &params.lighting.sky);
+            if (!hwMaterial) { return makeError(hwMaterial.error()); }
+            const auto encodedHw = writer.encode(
+                PersistentHardwareMaterialRadiosityTraceParams{*hwScene, *hwMaterial, params},
+                kRadiosityPersistentHardwareMaterialABI);
+            if (!encodedHw) { return makeError(encodedHw.error()); }
+            encodedTrace = *encodedHw;
+        } else {
+            const auto encodedHw = writer.encode(
+                PersistentHardwareRadiosityTraceParams{*hwScene, params}, kRadiosityPersistentHardwareABI);
+            if (!encodedHw) { return makeError(encodedHw.error()); }
+            encodedTrace = *encodedHw;
+        }
     }
     const auto indirect = [&](ComputeKernel& kernel, const EncodedParameters& encodedParams,
         uint32_t argumentIndex, CommandBuffer& cmd) -> Result<> {

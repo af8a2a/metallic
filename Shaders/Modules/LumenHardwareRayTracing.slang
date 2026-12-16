@@ -3,11 +3,15 @@ module LumenHardwareRayTracing;
 
 import ShaderCore;
 import LumenSurfaceCache;
+import LumenSky;
 import GPUDriven;
+import Material;
+import MaterialTextureDecode;
 #include "../Interop/StreamCLASTessellation.h"
 
 using Metallic;
 using Metallic.GPUDriven;
+using Metallic.Material;
 
 namespace Metallic.Lumen
 {
@@ -65,6 +69,34 @@ public struct LumenHardwareTraceScene
     public float defaultSurfaceCacheBias;
 };
 
+// 80-byte additive material & lighting parameter block matching C++ ShaderLumenHardwareMaterialBindings.
+public struct LumenHardwareMaterialBindings
+{
+    public ResourceHandle<StructuredBuffer<StreamInstance>> streamInstances;
+    public ResourceHandle<StructuredBuffer<SceneMaterialData>> materials;
+    public BufferSpan<uint> materialTextures;
+    public SamplerHandle materialSampler;
+    public uint streamInstanceCount;
+    public uint materialCount;
+    public float4 sunDirection; // xyz = unit direction TO sun, w = sun shadow enabled (>0.5)
+    public float4 sunRadiance;  // xyz = working-color sun illuminance, w = reserved
+    public LumenSkyParameters sky;
+};
+
+public struct LumenHardwareMaterialScene
+{
+    public StructuredBuffer<StreamInstance> streamInstances;
+    public StructuredBuffer<SceneMaterialData> materials;
+    public BufferSpan<uint> materialTextures;
+    public SamplerState materialSampler;
+    public uint streamInstanceCount;
+    public uint materialCount;
+    public float3 sunDirection;
+    public bool sunShadowEnabled;
+    public float3 sunRadiance;
+    public LumenSkyParameters sky;
+};
+
 public struct LumenHardwareRayInput
 {
     public float3 origin;
@@ -76,6 +108,7 @@ public struct LumenHardwareRayInput
     public uint instanceMask;
     public bool avoidSelfIntersections;
     public bool sampleSurfaceCache;
+    public bool forceHitLighting = false;
 };
 
 public struct LumenHardwareRayResult
@@ -85,6 +118,7 @@ public struct LumenHardwareRayResult
     public bool bTwoSided;
     public bool bValidSurfaceCache;
     public bool bIsMoving;
+    public bool bHitLightingEvaluated;
     public float hitDistance;
     public float3 hitPosition;
     public float3 geometryWorldNormal;
@@ -115,6 +149,146 @@ public LumenHardwareTraceScene resolveLumenHardwareTraceScene(LumenHardwareTrace
     scene.skipTwoSidedHitDistance = bindings.skipTwoSidedHitDistance;
     scene.defaultSurfaceCacheBias = bindings.defaultSurfaceCacheBias;
     return scene;
+}
+
+public LumenHardwareMaterialScene resolveLumenHardwareMaterialScene(LumenHardwareMaterialBindings bindings)
+{
+    LumenHardwareMaterialScene matScene;
+    matScene.streamInstances = resolveUniform(bindings.streamInstances);
+    matScene.materials = resolveUniform(bindings.materials);
+    matScene.materialTextures = bindings.materialTextures;
+    matScene.materialSampler = resolveUniform(bindings.materialSampler);
+    matScene.streamInstanceCount = bindings.streamInstanceCount;
+    matScene.materialCount = bindings.materialCount;
+    matScene.sunDirection = bindings.sunDirection.xyz;
+    matScene.sunShadowEnabled = bindings.sunDirection.w > 0.5f;
+    matScene.sunRadiance = bindings.sunRadiance.xyz;
+    matScene.sky = bindings.sky;
+    return matScene;
+}
+
+static const float kLumenHWRTPi = 3.14159265359f;
+
+float2 decodeLumenHardwareTexcoord(
+    LumenHardwareTraceScene scene,
+    uint clusterId,
+    uint triangleIndex,
+    float2 bary)
+{
+    uint resolvedClusterId = clusterId;
+    uint resolvedTriangle = triangleIndex;
+    float2 resolvedBary = bary;
+    if ((scene.flags & kLumenHWRTFlagHasTessSidecar) != 0u && scene.streamChanges.index != 0xffffffffu) {
+        StructuredBuffer<uint> changes = resolveUniform(scene.streamChanges);
+        uint count, stride;
+        changes.GetDimensions(count, stride);
+        if (count >= METALLIC_STREAM_BLAS_HEADER_WORDS) {
+            uint64_t address = uint64_t(changes[METALLIC_STREAM_BLAS_TESS_ADDRESS_WORD]) |
+                (uint64_t(changes[METALLIC_STREAM_BLAS_TESS_ADDRESS_WORD + 1u]) << 32u);
+            if (address != 0u) {
+                StreamCLASTessellationGeometry geometry = *((StreamCLASTessellationGeometry*)address);
+                if (clusterId >= geometry.baseClusterId && clusterId - geometry.baseClusterId < geometry.maxPatches) {
+                    uint index = clusterId - geometry.baseClusterId;
+                    StreamCLASTessellationLeaf leaf = ((StreamCLASTessellationLeaf*)geometry.leaves)[index];
+                    uint3 indices = ((uint3*)geometry.triangles)[index * METALLIC_TESS_TRIANGLES_PER_PATCH + triangleIndex];
+                    StreamCLASTessellationVertex v0 = ((StreamCLASTessellationVertex*)geometry.vertices)[index * METALLIC_TESS_VERTICES_PER_PATCH + indices.x];
+                    StreamCLASTessellationVertex v1 = ((StreamCLASTessellationVertex*)geometry.vertices)[index * METALLIC_TESS_VERTICES_PER_PATCH + indices.y];
+                    StreamCLASTessellationVertex v2 = ((StreamCLASTessellationVertex*)geometry.vertices)[index * METALLIC_TESS_VERTICES_PER_PATCH + indices.z];
+                    float3 d0 = float3(1.0f - v0.sourceU - v0.sourceV, v0.sourceU, v0.sourceV);
+                    float3 d1 = float3(1.0f - v1.sourceU - v1.sourceV, v1.sourceU, v1.sourceV);
+                    float3 d2 = float3(1.0f - v2.sourceU - v2.sourceV, v2.sourceU, v2.sourceV);
+                    float3 w = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
+                    resolvedBary = (d0 * w.x + d1 * w.y + d2 * w.z).yz;
+                    resolvedClusterId = leaf.pageIndex * METALLIC_STREAM_CLAS_CLUSTER_STRIDE + leaf.clusterIndex;
+                    resolvedTriangle = leaf.sourceTriangle;
+                }
+            }
+        }
+    }
+    uint pageIndex = resolvedClusterId >> METALLIC_STREAM_CLAS_CLUSTER_SHIFT;
+    uint localCluster = resolvedClusterId & (METALLIC_STREAM_CLAS_CLUSTER_STRIDE - 1u);
+    float2 uvs[3];
+    decodeStreamTexcoordsAtPage(pageIndex, localCluster, resolvedTriangle,
+        scene.streamPages, scene.streamPageTable, uvs);
+    float3 weights = float3(1.0f - resolvedBary.x - resolvedBary.y, resolvedBary.x, resolvedBary.y);
+    return uvs[0] * weights.x + uvs[1] * weights.y + uvs[2] * weights.z;
+}
+
+bool trySampleLumenHardwareMaterialTexture(
+    LumenHardwareMaterialScene matScene,
+    MaterialTextureInfo texInfo,
+    float2 baseUv,
+    out float4 sampleValue)
+{
+    sampleValue = float4(1.0f);
+    if (texInfo.textureIndex == 0xffffffffu || !matScene.materialTextures.contains(texInfo.textureIndex)) {
+        return false;
+    }
+    uint handle = matScene.materialTextures.load(texInfo.textureIndex);
+    if (handle == 0xffffffffu) {
+        return false;
+    }
+    float2 uv = transformMaterialUv(texInfo, baseUv);
+    Texture2D<float4> tex = resolveNonUniform(ResourceHandle<Texture2D<float4>>(handle));
+    sampleValue = tex.SampleLevel(matScene.materialSampler, uv, 0.0f);
+    return true;
+}
+
+bool evaluateLumenHardwareAlphaMask(
+    LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    uint instanceId,
+    uint clusterId,
+    uint triangleIndex,
+    float2 bary)
+{
+    if (instanceId >= matScene.streamInstanceCount || matScene.materialCount == 0u) {
+        return true;
+    }
+    uint materialIndex = matScene.streamInstances[instanceId].materialIndex;
+    if (materialIndex >= matScene.materialCount) {
+        return true;
+    }
+    float alpha = matScene.materials[materialIndex].baseColor.a;
+    float alphaCutoff = matScene.materials[materialIndex].params.z;
+    MaterialTextureInfo texInfo = matScene.materials[materialIndex].baseColorTexture;
+    if (texInfo.textureIndex != 0xffffffffu && matScene.materialTextures.contains(texInfo.textureIndex)) {
+        float2 baseUv = decodeLumenHardwareTexcoord(scene, clusterId, triangleIndex, bary);
+        float4 texSample;
+        if (trySampleLumenHardwareMaterialTexture(matScene, texInfo, baseUv, texSample)) {
+            alpha *= texSample.a;
+        }
+    }
+    return alpha >= alphaCutoff;
+}
+
+bool acceptLumenHardwareCandidateMaterial(
+    LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    uint candidateInstanceId,
+    uint clusterId,
+    uint triangleIndex,
+    float2 bary,
+    bool visibilityRay)
+{
+    if ((candidateInstanceId & kLumenHWRTGroomInstanceIdBit) != 0u ||
+        candidateInstanceId >= scene.instanceMetaCount) {
+        return false;
+    }
+    LumenHWRTInstanceMeta meta = scene.instanceMeta[candidateInstanceId];
+    // Skip AlphaBlend translucents cleanly.
+    if ((meta.flags & kLumenHWRTInstanceAlphaBlend) != 0u) {
+        return false;
+    }
+    if (visibilityRay && (meta.flags & kLumenHWRTInstanceCastShadow) == 0u) {
+        return false;
+    }
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    if ((meta.flags & kLumenHWRTInstanceAlphaMasked) != 0u) {
+        return evaluateLumenHardwareAlphaMask(scene, matScene, candidateInstanceId, clusterId, triangleIndex, bary);
+    }
+#endif
+    return true;
 }
 
 bool decodeLumenHardwareTessellationTriangle(LumenHardwareTraceScene scene, uint clusterId, uint triangle,
@@ -399,5 +573,345 @@ public LumenHardwareRayResult traceLumenHardwareRaySurfaceCache(
         result.cardTexelWeights = acc.texelWeights;
     }
     return result;
+}
+
+struct LumenMinimalHardwareMaterialHit
+{
+    LumenMinimalHardwareHit base;
+    uint clusterId;
+    uint triangleIndex;
+    float2 barycentrics;
+};
+
+LumenMinimalHardwareMaterialHit traceLumenHardwareMinimalRayMaterial(
+    LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    float3 origin,
+    float3 direction,
+    float tMin,
+    float tMax,
+    uint instanceMask)
+{
+    LumenMinimalHardwareMaterialHit outHit = (LumenMinimalHardwareMaterialHit)0;
+    outHit.base.hitT = tMax;
+    outHit.base.objectId = 0xffffffffu;
+    outHit.base.instanceId = 0xffffffffu;
+    if (!(tMax > tMin)) {
+        return outHit;
+    }
+
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = max(tMin, 0.0f);
+    ray.TMax = tMax;
+
+    RayQuery<RAY_FLAG_NONE> query;
+    query.TraceRayInline(scene.tlas, RAY_FLAG_NONE, instanceMask, ray);
+    while (query.Proceed()) {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            acceptLumenHardwareCandidateMaterial(scene, matScene, query.CandidateInstanceID(),
+                uint(query.CandidateClusterID()), query.CandidatePrimitiveIndex(),
+                query.CandidateTriangleBarycentrics(), false)) {
+            query.CommitNonOpaqueTriangleHit();
+        }
+    }
+
+    uint status = query.CommittedStatus();
+    if (status == COMMITTED_NOTHING) {
+        return outHit;
+    }
+
+    outHit.base.bHit = true;
+    outHit.base.hitT = query.CommittedRayT();
+    outHit.base.instanceId = query.CommittedInstanceID();
+
+    if (status != COMMITTED_TRIANGLE_HIT ||
+        (outHit.base.instanceId & kLumenHWRTGroomInstanceIdBit) != 0u ||
+        outHit.base.instanceId >= scene.instanceMetaCount) {
+        outHit.base.bIsGroomOrUnbacked = true;
+        outHit.base.bFrontFace = true;
+        outHit.base.outwardWorldNormal = -direction;
+        return outHit;
+    }
+
+    LumenHWRTInstanceMeta meta = scene.instanceMeta[outHit.base.instanceId];
+    outHit.base.objectId = meta.objectId;
+    outHit.base.bTwoSided = (meta.flags & kLumenHWRTInstanceDoubleSided) != 0u;
+    outHit.base.bIsMoving = (meta.flags & kLumenHWRTInstanceMoving) != 0u;
+
+#if defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING
+    outHit.clusterId = uint(query.CommittedClusterID());
+    outHit.triangleIndex = query.CommittedPrimitiveIndex();
+    outHit.barycentrics = query.CommittedTriangleBarycentrics();
+#endif
+
+    float3 a = float3(0.0f);
+    float3 b = float3(0.0f);
+    float3 c = float3(0.0f);
+#if defined(METALLIC_LUMEN_HWRT_POSITION_FETCH) && METALLIC_LUMEN_HWRT_POSITION_FETCH
+    float3 verts[3] = query.CommittedGetIntersectionTriangleVertexPositions();
+    a = verts[0];
+    b = verts[1];
+    c = verts[2];
+    bool decoded = true;
+#else
+    uint clusterId = uint(query.CommittedClusterID());
+    uint triangleIndex = query.CommittedPrimitiveIndex();
+    bool decoded = decodeLumenHardwareTessellationTriangle(scene, clusterId, triangleIndex, a, b, c);
+    if (!decoded) {
+        uint pageIndex = clusterId >> METALLIC_STREAM_CLAS_CLUSTER_SHIFT;
+        uint localCluster = clusterId & (METALLIC_STREAM_CLAS_CLUSTER_STRIDE - 1u);
+        StreamTriangleDecodeContext decodeCtx;
+        decoded = decodeStreamCommittedTriangleAtPage(
+            pageIndex, localCluster, triangleIndex,
+            scene.streamPages, scene.streamPageTable, a, b, c, decodeCtx);
+    }
+#endif
+
+    if (decoded) {
+        float3 localN = cross(b - a, c - a);
+        float localLen2 = dot(localN, localN);
+        if (localLen2 > 0.0f) {
+            outHit.base.outwardWorldNormal = transformLumenHitNormalToWorld(
+                query.CommittedObjectToWorld3x4(), localN * rsqrt(localLen2), -direction);
+        } else {
+            outHit.base.outwardWorldNormal = -direction;
+        }
+    } else {
+        outHit.base.outwardWorldNormal = -direction;
+    }
+    outHit.base.bFrontFace = dot(outHit.base.outwardWorldNormal, -direction) >= 0.0f;
+    return outHit;
+}
+
+// Tier B Alpha-Mask-aware visibility ray (returns true if occluded, false if clear).
+// When METALLIC_LUMEN_HWRT_ALPHA_MASK is disabled, compiles straight to the Tier A fast path.
+public bool traceLumenHardwareVisibilityRay(
+    LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    float3 origin,
+    float3 direction,
+    float tMin,
+    float tMax,
+    uint instanceMask = 0xffu)
+{
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    if (!(tMax > tMin)) {
+        return false;
+    }
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = max(tMin, 0.0f);
+    ray.TMax = tMax;
+
+    const uint rayFlags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    RayQuery<rayFlags> query;
+    query.TraceRayInline(scene.tlas, rayFlags, instanceMask, ray);
+    while (query.Proceed()) {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            acceptLumenHardwareCandidateMaterial(scene, matScene, query.CandidateInstanceID(),
+                uint(query.CandidateClusterID()), query.CandidatePrimitiveIndex(),
+                query.CandidateTriangleBarycentrics(), true)) {
+            query.CommitNonOpaqueTriangleHit();
+        }
+    }
+    return query.CommittedStatus() != COMMITTED_NOTHING;
+#else
+    return traceLumenHardwareVisibilityRay(scene, origin, direction, tMin, tMax, instanceMask);
+#endif
+}
+
+// Tier 2 Hit-Lighting Lite evaluation (inline compute, zero RayGen/SBT).
+// Formula:
+//   - Unlit (KHR_materials_unlit): max(baseColor, 0)
+//   - Lit: emissive + directSun (1 alpha-mask-aware HWRT visibility ray) + skyAmbient (0.25 * sky(N, 2.0) * diffuse / pi)
+// where diffuse = saturate(baseColor) * (1 - metallic) + lerp(0.04, saturate(baseColor), metallic) * 0.45.
+float3 evaluateLumenHardwareHitLighting(
+    LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    LumenMinimalHardwareMaterialHit hit,
+    float3 hitPosition,
+    float3 shadingNormal,
+    uint instanceMask)
+{
+    if (hit.base.instanceId >= matScene.streamInstanceCount || matScene.materialCount == 0u) {
+        return float3(0.0f);
+    }
+    uint materialIndex = matScene.streamInstances[hit.base.instanceId].materialIndex;
+    if (materialIndex >= matScene.materialCount) {
+        return float3(0.0f);
+    }
+
+    float4 baseColorFactor = matScene.materials[materialIndex].baseColor;
+    float4 emissiveFactor = matScene.materials[materialIndex].emissive;
+    float metallicFactor = matScene.materials[materialIndex].params.x;
+    MaterialTextureInfo baseTex = matScene.materials[materialIndex].baseColorTexture;
+    MaterialTextureInfo mrTex = matScene.materials[materialIndex].metallicRoughnessTexture;
+    MaterialTextureInfo emissiveTex = matScene.materials[materialIndex].emissiveTexture;
+
+    bool hasAnyTex = (baseTex.textureIndex != 0xffffffffu) ||
+        (mrTex.textureIndex != 0xffffffffu) ||
+        (emissiveTex.textureIndex != 0xffffffffu);
+    float2 baseUv = hasAnyTex
+        ? decodeLumenHardwareTexcoord(scene, hit.clusterId, hit.triangleIndex, hit.barycentrics)
+        : float2(0.0f);
+
+    float3 baseColor = baseColorFactor.rgb;
+    float4 baseSample;
+    if (trySampleLumenHardwareMaterialTexture(matScene, baseTex, baseUv, baseSample)) {
+        baseColor = materialTextureModulate(baseColor, baseSample.rgb, baseTex.transform0.w);
+    }
+
+    // KHR_materials_unlit: base color is emitted radiance directly; diffuse & sun terms are zero.
+    if (emissiveFactor.w > 0.5f) {
+        return select(isnan(baseColor) || isinf(baseColor), float3(0.0f), max(baseColor, float3(0.0f)));
+    }
+
+    float metallic = saturate(metallicFactor);
+    float4 mrSample;
+    if (trySampleLumenHardwareMaterialTexture(matScene, mrTex, baseUv, mrSample)) {
+        metallic = saturate(metallicFactor * mrSample.b);
+    }
+
+    float3 emissive = max(emissiveFactor.rgb, float3(0.0f));
+    float4 emissiveSample;
+    if (trySampleLumenHardwareMaterialTexture(matScene, emissiveTex, baseUv, emissiveSample)) {
+        emissive = max(materialTextureModulate(emissiveFactor.rgb, emissiveSample.rgb, emissiveTex.transform0.w), float3(0.0f));
+    }
+
+    float3 clampedBase = saturate(baseColor);
+    float3 diffuseColor = clampedBase * (1.0f - metallic) + lerp(float3(0.04f), clampedBase, metallic) * 0.45f;
+    float3 diffuseLambert = diffuseColor * (1.0f / kLumenHWRTPi);
+
+    float3 directSun = float3(0.0f);
+    float sunLum = max(matScene.sunRadiance.x, max(matScene.sunRadiance.y, matScene.sunRadiance.z));
+    float NoL = dot(shadingNormal, matScene.sunDirection);
+    if (sunLum > 0.0f && NoL > 0.0f) {
+        float3 shadowOrigin = hitPosition + shadingNormal * 0.01f;
+        bool occluded = matScene.sunShadowEnabled &&
+            traceLumenHardwareVisibilityRay(scene, matScene, shadowOrigin, matScene.sunDirection, 0.001f, 200.0f, instanceMask);
+        if (!occluded) {
+            directSun = diffuseLambert * matScene.sunRadiance * NoL;
+        }
+    }
+
+    float3 indirectFallback = sampleLumenSky(matScene.sky, shadingNormal, 2.0f) * diffuseLambert * 0.25f;
+    float3 hitRadiance = emissive + directSun + indirectFallback;
+    return select(isnan(hitRadiance) || isinf(hitRadiance), float3(0.0f), max(hitRadiance, float3(0.0f)));
+}
+
+// Material-aware overload supporting Tier B Alpha-Mask (METALLIC_LUMEN_HWRT_ALPHA_MASK=1)
+// and Tier 2 Hit-Lighting Lite (METALLIC_LUMEN_HWRT_HIT_LIGHTING=1).
+// When both macros are disabled, compiles straight to the Phase 1/2 Tier A SurfaceCache path.
+public LumenHardwareRayResult traceLumenHardwareRaySurfaceCache(
+    LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    LumenHardwareRayInput input)
+{
+#if (defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK) || \
+    (defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING)
+    LumenHardwareRayResult result = (LumenHardwareRayResult)0;
+    result.hitDistance = input.tMax;
+    result.objectId = 0xffffffffu;
+    result.instanceId = 0xffffffffu;
+    result.dominantCardIndex = 0xffffffffu;
+
+    uint mask = input.instanceMask != 0u ? input.instanceMask : 0xffu;
+    float rayTMin = max(input.tMin, 0.0f);
+    LumenMinimalHardwareMaterialHit hit = traceLumenHardwareMinimalRayMaterial(
+        scene, matScene, input.origin, input.direction, rayTMin, input.tMax, mask);
+
+    // UE6 AVOID_SELF_INTERSECTIONS_MODE_RETRACE: single retrace on short backface or two-sided self-hits.
+    if (input.avoidSelfIntersections && hit.base.bHit && !hit.base.bIsGroomOrUnbacked) {
+        float skipDistance = -1.0f;
+        if (hit.base.bTwoSided) {
+            if (hit.base.hitT < scene.skipTwoSidedHitDistance) {
+                skipDistance = hit.base.hitT + 0.001f;
+            }
+        } else if (!hit.base.bFrontFace) {
+            if (hit.base.hitT < scene.skipBackFaceHitDistance) {
+                skipDistance = scene.skipBackFaceHitDistance;
+            }
+        }
+        if (skipDistance > rayTMin && skipDistance < input.tMax) {
+            hit = traceLumenHardwareMinimalRayMaterial(
+                scene, matScene, input.origin, input.direction, skipDistance, input.tMax, mask);
+        }
+    }
+
+    if (!hit.base.bHit) {
+        return result;
+    }
+
+    result.bHit = true;
+    result.bFrontFace = hit.base.bFrontFace;
+    result.bTwoSided = hit.base.bTwoSided;
+    result.bIsMoving = hit.base.bIsMoving;
+    result.hitDistance = hit.base.hitT;
+    result.hitPosition = input.origin + input.direction * hit.base.hitT;
+    result.objectId = hit.base.objectId;
+    result.instanceId = hit.base.instanceId;
+    result.geometryWorldNormal = (hit.base.bTwoSided && !hit.base.bFrontFace)
+        ? -hit.base.outwardWorldNormal
+        : hit.base.outwardWorldNormal;
+
+    if (!input.sampleSurfaceCache || hit.base.bIsGroomOrUnbacked) {
+        return result;
+    }
+
+    // Single-sided backface hit: return dark hit (blocks leaks, never samples exterior card or Hit-Lighting).
+    if (!hit.base.bFrontFace && !hit.base.bTwoSided) {
+        return result;
+    }
+
+    // UE6 MinTraceDistanceToSampleSurfaceCache: suppress near-field GI feedback loops cleanly.
+    if (hit.base.hitT < input.minSurfaceCacheDistance) {
+        result.bValidSurfaceCache = true;
+        result.radiance = float3(0.0f);
+        return result;
+    }
+
+#if defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING
+    if (!input.forceHitLighting) {
+        float surfaceCacheBias = input.surfaceCacheBias > 0.0f
+            ? input.surfaceCacheBias
+            : scene.defaultSurfaceCacheBias;
+        LumenCardSampleAccumulator acc = initLumenCardSampleAccumulator();
+        sampleLumenMeshCards(scene.cache, hit.base.objectId, result.hitPosition, result.geometryWorldNormal,
+            surfaceCacheBias, acc);
+        if (acc.sampleWeightSum > 0.0f) {
+            result.bValidSurfaceCache = true;
+            result.radiance = evaluateLumenCardRadiance(acc);
+            result.dominantCardIndex = acc.cardIndex;
+            result.cardAtlasUV = acc.physicalAtlasUV;
+            result.cardTexelWeights = acc.texelWeights;
+        }
+    }
+    if (input.forceHitLighting || !result.bValidSurfaceCache) {
+        result.radiance = evaluateLumenHardwareHitLighting(
+            scene, matScene, hit, result.hitPosition, result.geometryWorldNormal, mask);
+        result.bHitLightingEvaluated = true;
+    }
+#else
+    float surfaceCacheBias = input.surfaceCacheBias > 0.0f
+        ? input.surfaceCacheBias
+        : scene.defaultSurfaceCacheBias;
+    LumenCardSampleAccumulator acc = initLumenCardSampleAccumulator();
+    sampleLumenMeshCards(scene.cache, hit.base.objectId, result.hitPosition, result.geometryWorldNormal,
+        surfaceCacheBias, acc);
+    if (acc.sampleWeightSum > 0.0f) {
+        result.bValidSurfaceCache = true;
+        result.radiance = evaluateLumenCardRadiance(acc);
+        result.dominantCardIndex = acc.cardIndex;
+        result.cardAtlasUV = acc.physicalAtlasUV;
+        result.cardTexelWeights = acc.texelWeights;
+    }
+#endif
+    return result;
+#else
+    return traceLumenHardwareRaySurfaceCache(scene, input);
+#endif
 }
 } // namespace Metallic.Lumen

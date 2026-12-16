@@ -123,6 +123,7 @@
                 "tileResolution": 64,
                 "maxTraceDistance": 40,
                 "hardwareRayTracing": true,
+                "hardwareAlphaTest": true,
                 "persistentCards": true,
                 "maxCardsPerFrame": 4,
                 "lightingBurstMaxCardsPerFrame": 16
@@ -148,6 +149,7 @@
                 "atlasProbesPerAxis": 32,
                 "maxTraceDistance": 40,
                 "hardwareRayTracing": true,
+                "hardwareAlphaTest": true,
                 "prepareReflectionInputs": true
             }
         },
@@ -171,7 +173,9 @@
                 "roughSpecular": true,
                 "exportIndirectIrradiance": true,
                 "exportResolveVariance": true,
-                "asyncOverlap": true
+                "asyncOverlap": true,
+                "hardwareAlphaTest": true,
+                "hitLighting": true
             }
         },
         {
@@ -207,6 +211,9 @@
             "position": {"x": 1440, "y": 810},
             "properties": {
                 "hardwareRayTracing": true,
+                "hardwareAlphaTest": true,
+                "hitLighting": true,
+                "hitLightingRoughnessThreshold": 0.2,
                 "maxTraceDistance": 40,
                 "dynamicReprojection": true,
                 "screenTraces": true,

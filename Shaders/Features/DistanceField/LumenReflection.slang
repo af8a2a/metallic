@@ -82,6 +82,11 @@ struct LumenReflectionHardwareParams
 {
     LumenHardwareTraceBindings hwScene;
     LumenSkyParameters sky;
+#if defined(METALLIC_LUMEN_REFLECTION_HWRT_MATERIAL)
+    LumenHardwareMaterialBindings hwMaterial;
+    float hitLightingRoughnessThreshold;
+    uint materialPad0, materialPad1, materialPad2;
+#endif
     LumenReflectionParams base;
 };
 #endif
@@ -96,6 +101,7 @@ static const uint kReflectionScreenHit = 5u;
 static const uint kReflectionMeshSDFHit = 9u;
 static const uint kReflectionHardwareHit = 10u;
 static const uint kReflectionCacheSceneMismatch = 4u;
+static const uint kReflectionHitLighting = 5u;
 static const float4 kEmptyReflectionTrace = float4(-1.0f, float(kGlobalDistanceFieldEmpty), -1.0f, 0.0f);
 
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
@@ -275,10 +281,10 @@ float3 traceSoftwareReflection(LumenReflectionParams params, uint2 pixel, float4
 
 #if defined(METALLIC_LUMEN_REFLECTION_HWRT)
 // UE6 RF-5: inline RayQuery hardware reflection trace with Surface Cache evaluation,
-// sky miss fallback, and analytical height fog (UT-03).
-float3 traceReflectionHardwareRay(LumenHardwareTraceBindings hwSceneBindings, LumenSkyParameters sky,
-    LumenReflectionParams params, float4 position, float3 normal, float4 rayData, float traceHitDistance,
-    float maxTraceDistance, float maxTraceDistanceCm, out float4 debugTrace, out float rayHitDistance)
+// optional Tier B Alpha-Mask and Tier 2 Hit-Lighting Lite, sky miss fallback, and analytical height fog (UT-03).
+float3 traceReflectionHardwareRay(LumenReflectionHardwareParams hwParams, float4 position, float3 normal,
+    float roughness, float4 rayData, float traceHitDistance, float maxTraceDistance, float maxTraceDistanceCm,
+    out float4 debugTrace, out float rayHitDistance)
 {
     // Distance-adaptive normal bias (UE6 ApplyRayBias) prevents FP32/normal-map self-hits on distant geometry.
     const float normalBias = max(kHardwareSurfaceBias, min(max(position.w, 0.0f) * 0.0015f, 0.05f));
@@ -298,28 +304,40 @@ float3 traceReflectionHardwareRay(LumenHardwareTraceBindings hwSceneBindings, Lu
     rayInput.instanceMask = 0xffu;
     rayInput.avoidSelfIntersections = true;
     rayInput.sampleSurfaceCache = true;
+#if defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING
+    rayInput.forceHitLighting = (roughness < hwParams.hitLightingRoughnessThreshold);
+#else
+    rayInput.forceHitLighting = false;
+#endif
 
-    const LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(hwSceneBindings);
+    const LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(hwParams.hwScene);
+#if defined(METALLIC_LUMEN_REFLECTION_HWRT_MATERIAL)
+    const LumenHardwareMaterialScene hwMatScene = resolveLumenHardwareMaterialScene(hwParams.hwMaterial);
+    const LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(hwScene, hwMatScene, rayInput);
+#else
     const LumenHardwareRayResult hit = traceLumenHardwareRaySurfaceCache(hwScene, rayInput);
+#endif
     if (hit.bHit) {
         const float3 toHit = hit.hitPosition - position.xyz;
         const float dist = length(toHit);
         const float resolvedHitDistance = dist > 1e-4f ? dist : hit.hitDistance;
         rayHitDistance = -min(max(resolvedHitDistance * 100.0f, 0.0f), 65504.0f);
-        debugTrace = float4(resolvedHitDistance, float(kReflectionHardwareHit), -1.0f,
-            float(hit.bValidSurfaceCache ? kCacheSampled : kCacheUncovered));
+        const uint cacheState = hit.bHitLightingEvaluated
+            ? kReflectionHitLighting
+            : (hit.bValidSurfaceCache ? kCacheSampled : kCacheUncovered);
+        debugTrace = float4(resolvedHitDistance, float(kReflectionHardwareHit), -1.0f, float(cacheState));
         const float3 lighting = (hit.bFrontFace || hit.bTwoSided) ? hit.radiance : float3(0.0f);
-        return applyLumenHeightFog(lighting, params.heightFog, position.xyz, rayData.xyz, resolvedHitDistance, true);
+        return applyLumenHeightFog(lighting, hwParams.base.heightFog, position.xyz, rayData.xyz, resolvedHitDistance, true);
     }
 
     rayHitDistance = maxTraceDistanceCm;
     debugTrace = float4(-1.0f, float(kGlobalDistanceFieldMiss), -1.0f, 0.0f);
-    const float3 skyRadiance = sampleLumenSky(sky, rayData.xyz);
-    return applyLumenHeightFog(skyRadiance, params.heightFog, position.xyz, rayData.xyz, maxTraceDistance, false);
+    const float3 skyRadiance = sampleLumenSky(hwParams.sky, rayData.xyz);
+    return applyLumenHeightFog(skyRadiance, hwParams.base.heightFog, position.xyz, rayData.xyz, maxTraceDistance, false);
 }
 
 float3 traceHardwareReflection(LumenReflectionHardwareParams hwParams, uint2 pixel, float4 position, float3 normal,
-    float4 rayData, out float4 debugTrace, out float rayHitDistance)
+    float roughness, float4 rayData, out float4 debugTrace, out float rayHitDistance)
 {
     const LumenReflectionParams params = hwParams.base;
     const float maxTraceDistanceCm = reflectionTraceDistanceCm(params);
@@ -337,7 +355,7 @@ float3 traceHardwareReflection(LumenReflectionHardwareParams hwParams, uint2 pix
     }
     traceHitDistance = reflectionTraceDistanceThroughR16(traceHitDistance);
 #endif
-    return traceReflectionHardwareRay(hwParams.hwScene, hwParams.sky, params, position, normal, rayData,
+    return traceReflectionHardwareRay(hwParams, position, normal, roughness, rayData,
         traceHitDistance, maxTraceDistance, maxTraceDistanceCm, debugTrace, rayHitDistance);
 }
 #endif
@@ -406,7 +424,8 @@ void lumenReflectionTraceMain(uint3 thread : SV_DispatchThreadID)
         rayData = generateReflectionRay(params, pixel, position.xyz, normal, specular.w);
 
 #if defined(METALLIC_LUMEN_REFLECTION_HWRT)
-        float3 lighting = traceHardwareReflection(hwParams, pixel, position, normal, rayData, debugTrace, rayHitDistance);
+        float3 lighting = traceHardwareReflection(hwParams, pixel, position, normal, specular.w, rayData,
+            debugTrace, rayHitDistance);
 #else
         float3 lighting = traceSoftwareReflection(params, pixel, position, normal, rayData, debugTrace, rayHitDistance);
 #endif
@@ -597,13 +616,14 @@ void lumenReflectionTraceHardwareTiledMain(uint3 group : SV_GroupID, uint lane :
     const float3 rawNormal = resolveUniform(params.normal).Load(int3(receiverPixel, 0)).xyz;
     const float normalLenSq = dot(rawNormal, rawNormal);
     const float3 normal = normalLenSq > 1e-12f ? rawNormal * rsqrt(normalLenSq) : float3(0.0f, 1.0f, 0.0f);
+    const float roughness = resolveUniform(params.specular).Load(int3(receiverPixel, 0)).w;
     const float4 rayData = resolveUniform(params.rayData).Load(int3(pixel, 0));
     const float maxTraceDistanceCm = reflectionTraceDistanceCm(params);
     const float maxTraceDistance = reflectionQuantizedMaxDistance(maxTraceDistanceCm);
     let rayHitDistance = resolveUniform(params.outputRayHitDistance);
     float4 debugTrace;
     float hitDistanceCm;
-    const float3 lighting = traceReflectionHardwareRay(hwParams.hwScene, hwParams.sky, params, position, normal,
+    const float3 lighting = traceReflectionHardwareRay(hwParams, position, normal, roughness,
         rayData, rayHitDistance[pixel] * 0.01f, maxTraceDistance, maxTraceDistanceCm, debugTrace, hitDistanceCm);
     writeTiledReflectionTrace(params, pixel, lighting, debugTrace);
     rayHitDistance[pixel] = hitDistanceCm;

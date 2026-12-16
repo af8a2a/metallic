@@ -6,6 +6,8 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenRadianceCacheStats.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Scene/MeshCards.h"
+#include "Runtime/Scene/MeshDistanceField.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Scene/SceneLighting.h"
 #include "SharedPreviewDevice.h"
@@ -17,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -2102,6 +2105,605 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenRadianceCacheHWRTTest);
+
+std::array<float, 3> wrcEquiAreaSphericalMapping(float u, float v)
+{
+    constexpr float kPi = 3.14159265358979323846f;
+    const float sx = 2.0f * u - 1.0f;
+    const float sy = 2.0f * v - 1.0f;
+    const float d = 1.0f - (std::abs(sx) + std::abs(sy));
+    const float r = 1.0f - std::abs(d);
+    const float phi = r == 0.0f ? 0.0f : (kPi / 4.0f) * ((std::abs(sy) - std::abs(sx)) / r + 1.0f);
+    const float f = r * std::sqrt(std::max(0.0f, 2.0f - r * r));
+    const auto sgn = [](float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); };
+    return {f * sgn(sx) * std::abs(std::cos(phi)), f * sgn(sy) * std::abs(std::sin(phi)), sgn(d) * (1.0f - r * r)};
+}
+
+bool writeWrcAnalyticBoxCards(const std::filesystem::path& path, const scene::Scene& document, int32_t meshIndex,
+    std::string& log)
+{
+    scene::MeshDistanceFieldGeometry geometry;
+    if (!scene::getMeshDistanceFieldGeometry(document, meshIndex, geometry, log)) { return false; }
+    std::array<float, 3> minimum = geometry.positions.front();
+    std::array<float, 3> maximum = minimum;
+    for (const auto& p : geometry.positions) {
+        for (size_t a = 0; a < 3; ++a) {
+            minimum[a] = std::min(minimum[a], p[a]);
+            maximum[a] = std::max(maximum[a], p[a]);
+        }
+    }
+    std::array<float, 3> center{}, halfExtent{};
+    for (size_t a = 0; a < 3; ++a) {
+        center[a] = 0.5f * (minimum[a] + maximum[a]);
+        halfExtent[a] = 0.5f * (maximum[a] - minimum[a]);
+    }
+    scene::MeshCards field;
+    field.sourceFingerprint = geometry.fingerprint;
+    field.sourceMeshIndex = meshIndex;
+    for (uint32_t dir = 0u; dir < 6u; ++dir) {
+        const uint32_t axis = dir / 2u;
+        const uint32_t x = axis == 0u ? 1u : 0u;
+        const uint32_t y = axis == 2u ? 1u : 2u;
+        const float sign = (dir % 2u) == 0u ? -1.0f : 1.0f;
+        scene::MeshCardBuildRecord card{};
+        card.origin = center;
+        card.origin[axis] += sign * 0.9f * halfExtent[axis];
+        card.axisX[x] = 1.0f;
+        card.axisY[y] = 1.0f;
+        card.axisZ[axis] = sign;
+        card.extent = {halfExtent[x], halfExtent[y], 0.2f * halfExtent[axis]};
+        card.axisAlignedDirectionIndex = dir;
+        field.cards.push_back(card);
+    }
+    return scene::saveMeshCards(path, field, log);
+}
+
+bool writeWrcAlphaMaskFixture(const std::filesystem::path& dir, std::filesystem::path& gltfOut, std::string& log)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) { log = "Failed to create alpha-mask fixture dir: " + ec.message(); return false; }
+
+    // 32x4 split-cutout PNG: left half (u < 0.5) alpha=0 transparent hole, right half (u >= 0.5) alpha=255 opaque black.
+    // Width=32 keeps bilinear transition strictly narrow (~0.03 in UV) around u=0.5 and repeat seam u=0/1.
+    constexpr uint32_t kTexW = 32u, kTexH = 4u;
+    std::vector<uint8_t> rgba(size_t(kTexW) * kTexH * 4u, 0u);
+    for (uint32_t y = 0u; y < kTexH; ++y) {
+        for (uint32_t x = kTexW / 2u; x < kTexW; ++x) {
+            const size_t idx = (size_t(y) * kTexW + x) * 4u;
+            rgba[idx + 3u] = 255u;
+        }
+    }
+    if (!saveRgba8Png(dir / "split_cutout.png", rgba.data(), kTexW, kTexH, log)) { return false; }
+
+    std::vector<uint8_t> bin;
+    const auto appendBytes = [&](const void* data, size_t bytes) -> uint32_t {
+        const uint32_t offset = uint32_t(bin.size());
+        const auto* src = static_cast<const uint8_t*>(data);
+        bin.insert(bin.end(), src, src + bytes);
+        while (bin.size() % 4u != 0u) { bin.push_back(0u); }
+        return offset;
+    };
+
+    struct MeshChunk {
+        uint32_t posOff, posBytes, normOff, normBytes, uvOff, uvBytes, idxOff, idxBytes;
+        uint32_t vertexCount, indexCount;
+        std::array<float, 3> posMin, posMax;
+    };
+
+    const auto appendBox = [&](std::array<float, 3> lo, std::array<float, 3> hi) -> MeshChunk {
+        const float x0 = lo[0], y0 = lo[1], z0 = lo[2];
+        const float x1 = hi[0], y1 = hi[1], z1 = hi[2];
+        const std::array<std::array<float, 3>, 24> pos{{
+            // +Z
+            {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1},
+            // -Z
+            {x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0},
+            // +Y
+            {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, {x0, y1, z0},
+            // -Y
+            {x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1},
+            // +X
+            {x1, y0, z1}, {x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1},
+            // -X
+            {x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0},
+        }};
+        const std::array<std::array<float, 3>, 24> norm{{
+            {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1},
+            {0, 0, -1}, {0, 0, -1}, {0, 0, -1}, {0, 0, -1},
+            {0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0},
+            {0, -1, 0}, {0, -1, 0}, {0, -1, 0}, {0, -1, 0},
+            {1, 0, 0}, {1, 0, 0}, {1, 0, 0}, {1, 0, 0},
+            {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0},
+        }};
+        std::array<std::array<float, 2>, 24> uv{};
+        std::array<uint16_t, 36> idx{};
+        for (uint16_t f = 0u; f < 6u; ++f) {
+            uv[f * 4u + 0u] = {0.0f, 0.0f};
+            uv[f * 4u + 1u] = {1.0f, 0.0f};
+            uv[f * 4u + 2u] = {1.0f, 1.0f};
+            uv[f * 4u + 3u] = {0.0f, 1.0f};
+            const uint16_t v = uint16_t(f * 4u);
+            idx[f * 6u + 0u] = v + 0u; idx[f * 6u + 1u] = v + 1u; idx[f * 6u + 2u] = v + 2u;
+            idx[f * 6u + 3u] = v + 0u; idx[f * 6u + 4u] = v + 2u; idx[f * 6u + 5u] = v + 3u;
+        }
+        MeshChunk c{};
+        c.posBytes = uint32_t(sizeof(pos)); c.posOff = appendBytes(pos.data(), c.posBytes);
+        c.normBytes = uint32_t(sizeof(norm)); c.normOff = appendBytes(norm.data(), c.normBytes);
+        c.uvBytes = uint32_t(sizeof(uv)); c.uvOff = appendBytes(uv.data(), c.uvBytes);
+        c.idxBytes = uint32_t(sizeof(idx)); c.idxOff = appendBytes(idx.data(), c.idxBytes);
+        c.vertexCount = 24u; c.indexCount = 36u;
+        c.posMin = lo; c.posMax = hi;
+        return c;
+    };
+
+    const auto appendQuadZ = [&](float x0, float x1, float y0, float y1, float z) -> MeshChunk {
+        const std::array<std::array<float, 3>, 4> pos{{
+            {x0, y0, z}, {x1, y0, z}, {x1, y1, z}, {x0, y1, z},
+        }};
+        const std::array<std::array<float, 3>, 4> norm{{
+            {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1},
+        }};
+        const std::array<std::array<float, 2>, 4> uv{{
+            {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f},
+        }};
+        const std::array<uint16_t, 6> idx{0u, 1u, 2u, 0u, 2u, 3u};
+        MeshChunk c{};
+        c.posBytes = uint32_t(sizeof(pos)); c.posOff = appendBytes(pos.data(), c.posBytes);
+        c.normBytes = uint32_t(sizeof(norm)); c.normOff = appendBytes(norm.data(), c.normBytes);
+        c.uvBytes = uint32_t(sizeof(uv)); c.uvOff = appendBytes(uv.data(), c.uvBytes);
+        c.idxBytes = uint32_t(sizeof(idx)); c.idxOff = appendBytes(idx.data(), c.idxBytes);
+        c.vertexCount = 4u; c.indexCount = 6u;
+        c.posMin = {x0, y0, z}; c.posMax = {x1, y1, z};
+        return c;
+    };
+
+    // Mesh 0: Receiver floor (fills 100% of camera view so all probes lie at z >= 0.0m, > 0.80m in front of blocker).
+    // Mesh 1: Bright emissive back wall at z = -2.00m (sole light source in scene).
+    // Mesh 2: Alpha-masked split-cutout blocker quad at z = -0.80m (u < 0.5 -> x < 0 transparent, u >= 0.5 -> x >= 0 opaque).
+    const std::array<MeshChunk, 3> chunks{
+        appendBox({-2.2f, -0.15f, 0.15f}, {2.2f, 0.05f, 2.0f}),
+        appendBox({-3.4f, -0.2f, -2.20f}, {3.4f, 3.2f, -2.00f}),
+        appendQuadZ(-5.0f, 5.0f, -1.0f, 4.2f, -0.80f),
+    };
+
+    {
+        std::ofstream binFile(dir / "scene.bin", std::ios::binary);
+        binFile.write(reinterpret_cast<const char*>(bin.data()), std::streamsize(bin.size()));
+        if (!binFile) { log = "Failed to write alpha-mask fixture scene.bin"; return false; }
+    }
+
+    render::RenderGraphProperties bufferViews = render::RenderGraphProperties::array();
+    render::RenderGraphProperties accessors = render::RenderGraphProperties::array();
+    render::RenderGraphProperties meshes = render::RenderGraphProperties::array();
+    const std::array<const char*, 3> meshNames{"ReceiverFloor", "EmissiveBackWall", "AlphaMaskBlocker"};
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const auto& c = chunks[i];
+        const uint32_t baseBv = uint32_t(bufferViews.size());
+        const uint32_t baseAcc = uint32_t(accessors.size());
+        bufferViews.push_back({{"buffer", 0}, {"byteOffset", c.posOff}, {"byteLength", c.posBytes}, {"target", 34962}});
+        bufferViews.push_back({{"buffer", 0}, {"byteOffset", c.normOff}, {"byteLength", c.normBytes}, {"target", 34962}});
+        bufferViews.push_back({{"buffer", 0}, {"byteOffset", c.uvOff}, {"byteLength", c.uvBytes}, {"target", 34962}});
+        bufferViews.push_back({{"buffer", 0}, {"byteOffset", c.idxOff}, {"byteLength", c.idxBytes}, {"target", 34963}});
+        accessors.push_back({{"bufferView", baseBv + 0u}, {"componentType", 5126}, {"count", c.vertexCount}, {"type", "VEC3"},
+            {"min", {c.posMin[0], c.posMin[1], c.posMin[2]}}, {"max", {c.posMax[0], c.posMax[1], c.posMax[2]}}});
+        accessors.push_back({{"bufferView", baseBv + 1u}, {"componentType", 5126}, {"count", c.vertexCount}, {"type", "VEC3"}});
+        accessors.push_back({{"bufferView", baseBv + 2u}, {"componentType", 5126}, {"count", c.vertexCount}, {"type", "VEC2"}});
+        accessors.push_back({{"bufferView", baseBv + 3u}, {"componentType", 5123}, {"count", c.indexCount}, {"type", "SCALAR"}});
+        meshes.push_back({
+            {"name", meshNames[i]},
+            {"primitives", render::RenderGraphProperties::array({{
+                {"attributes", {{"POSITION", baseAcc + 0u}, {"NORMAL", baseAcc + 1u}, {"TEXCOORD_0", baseAcc + 2u}}},
+                {"indices", baseAcc + 3u},
+                {"material", uint32_t(i)},
+            }})},
+        });
+    }
+
+    const render::RenderGraphProperties gltf{
+        {"asset", {{"version", "2.0"}}},
+        {"scene", 0},
+        {"extensionsUsed", {"KHR_materials_specular", "KHR_materials_emissive_strength"}},
+        {"scenes", render::RenderGraphProperties::array({{{"name", "WrcAlphaMask"}, {"nodes", {0, 1, 2}}}})},
+        {"nodes", render::RenderGraphProperties::array({
+            {{"name", "ReceiverFloor"}, {"mesh", 0}},
+            {{"name", "EmissiveBackWall"}, {"mesh", 1}},
+            {{"name", "AlphaMaskBlocker"}, {"mesh", 2}},
+        })},
+        {"images", render::RenderGraphProperties::array({{{"uri", "split_cutout.png"}}})},
+        {"textures", render::RenderGraphProperties::array({{{"source", 0}}})},
+        {"materials", render::RenderGraphProperties::array({
+            {
+                {"name", "ReceiverMat"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.4, 0.4, 0.4, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+                {"extensions", {{"KHR_materials_specular", {{"specularFactor", 0.0}}}}},
+            },
+            {
+                {"name", "EmissiveWallMat"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+                {"emissiveFactor", {1.0, 1.0, 1.0}},
+                {"extensions", {
+                    {"KHR_materials_specular", {{"specularFactor", 0.0}}},
+                    {"KHR_materials_emissive_strength", {{"emissiveStrength", 12.0}}},
+                }},
+            },
+            {
+                {"name", "AlphaMaskBlockerMat"},
+                {"alphaMode", "MASK"},
+                {"alphaCutoff", 0.5},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {
+                    {"baseColorFactor", {0.0, 0.0, 0.0, 1.0}},
+                    {"baseColorTexture", {{"index", 0}}},
+                    {"metallicFactor", 0.0},
+                    {"roughnessFactor", 1.0},
+                }},
+                {"extensions", {{"KHR_materials_specular", {{"specularFactor", 0.0}}}}},
+            },
+        })},
+        {"meshes", meshes},
+        {"accessors", accessors},
+        {"bufferViews", bufferViews},
+        {"buffers", render::RenderGraphProperties::array({{{"uri", "scene.bin"}, {"byteLength", uint32_t(bin.size())}}})},
+    };
+    gltfOut = dir / "wrc_alpha_mask.gltf";
+    std::ofstream gltfFile(gltfOut, std::ios::binary);
+    gltfFile << gltf.dump(2);
+    gltfFile.flush();
+    if (!gltfFile) { log = "Failed to write wrc_alpha_mask.gltf"; return false; }
+    return true;
+}
+
+// HWRT Lumen Phase 3 (Tier B Alpha-Mask): verifies zero-GDF LumenRadianceCachePass
+// (hardwareRayTracing=true, hardwareAlphaTest=true) sees through transparent cutout holes
+// (alpha < alphaCutoff) to a bright emissive back wall while still blocking opaque texels
+// (alpha >= alphaCutoff), verifies hardwareAlphaTest=false remains blocked, verifies
+// hardwareAlphaTest=true with hardwareRayTracing=false is rejected at compile time, and 0 VUIDs.
+class LumenRadianceCacheHWRTAlphaMaskTest final : public RHITest {
+public:
+    LumenRadianceCacheHWRTAlphaMaskTest()
+    {
+        type = RHITestType::Rendering;
+        name = "lumen_radiance_cache_hwrt_alpha_mask";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using namespace render::builtin_pass;
+        constexpr uint32_t kWidth = 64u, kHeight = 48u;
+        constexpr uint32_t kGridRes = 16u, kClipmaps = 1u, kProbeRes = 8u;
+        constexpr uint32_t kGridCells = kGridRes * kGridRes * kGridRes * kClipmaps;
+        constexpr uint32_t kAtlasAxis = 16u, kAtlasSlots = kAtlasAxis * kAtlasAxis;
+        constexpr uint32_t kBorderedEdge = (kProbeRes + 2u) * kAtlasAxis;
+        constexpr uint32_t kDirections = kProbeRes * kProbeRes;
+
+        bench::ValidationRecorder validation;
+        auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+            context.enableValidation, true, false, context.enableValidation, validation.sink()));
+        if (hasError(created, Error::Unsupported)) {
+            return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+        }
+        if (!created) {
+            return RHITestResult::fail("Failed to create ray-query device for HWRT WRC alpha-mask test");
+        }
+        std::unique_ptr<Device> device = std::move(*created);
+        const auto caps = device->capabilities();
+        if (!caps.rayQuery || !caps.rayTracingAccelerationStructure || !caps.clusterAccelerationStructure) {
+            return RHITestResult::skip("HWRT WRC alpha-mask requires rayQuery, rayTracingAccelerationStructure, and clusterAccelerationStructure");
+        }
+        Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+        if (!graphicsQueue) {
+            return RHITestResult::fail("Missing graphics queue on ray-query device");
+        }
+
+        // 1. Contract check: hardwareAlphaTest=true without hardwareRayTracing=true must fail compile().
+        {
+            scene::SceneDocument cornell;
+            RenderGraph badGraph;
+            std::string badLog;
+            if (!loadCornellLumenBase(cornell, badGraph, badLog)) {
+                return RHITestResult::fail(badLog);
+            }
+            const RenderGraphProperties badProps{
+                {"hardwareRayTracing", false}, {"hardwareAlphaTest", true},
+                {"gridResolution", kGridRes}, {"clipmapCount", kClipmaps}, {"probeResolution", kProbeRes},
+                {"atlasProbesPerAxis", kAtlasAxis}, {"traceBudget", kAtlasSlots},
+                {"worldExtent", 3.0f}, {"maxTraceDistance", 8.0f},
+            };
+            if (!wireCornellRadianceCache(badGraph, "BadCache", badProps) ||
+                !badGraph.markOutput("BadCache.cacheRadiance")) {
+                return RHITestResult::fail("Failed to wire invalid SWRT+hardwareAlphaTest contract graph");
+            }
+            RenderWorld badWorld;
+            badWorld.setScene(&cornell);
+            RenderView badView;
+            if (!badView.setCamera(makeCornellCamera()) || !badView.setRenderResolution(kWidth, kHeight)) {
+                return RHITestResult::fail("Failed to set contract test view");
+            }
+            RenderGraphExecutor badExec;
+            badExec.bindRenderWorld(&badWorld);
+            badExec.bindRenderView(&badView);
+            if (badExec.compile(*device, badGraph, kWidth, kHeight, badLog)) {
+                return RHITestResult::fail("LumenRadianceCachePass accepted hardwareAlphaTest=true with hardwareRayTracing=false");
+            }
+            if (badLog.find("hardwareAlphaTest") == std::string::npos) {
+                return RHITestResult::fail("Expected hardwareAlphaTest contract error, got: " + badLog);
+            }
+        }
+
+        // 2. Build self-contained 3-mesh alpha-masked split-cutout fixture + analytic Surface Cache cards.
+        const auto fixtureDir = std::filesystem::absolute(context.outputDirectory / "wrc-hwrt-alpha-mask");
+        std::filesystem::path gltfPath;
+        std::string log;
+        if (!writeWrcAlphaMaskFixture(fixtureDir, gltfPath, log)) {
+            return RHITestResult::fail(log);
+        }
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load wrc_alpha_mask.gltf: " + document.lastLoadResult().error);
+        }
+        const auto floorCards = fixtureDir / "floor.meshcards";
+        const auto wallCards = fixtureDir / "wall.meshcards";
+        if (!writeWrcAnalyticBoxCards(floorCards, document, 0, log) ||
+            !writeWrcAnalyticBoxCards(wallCards, document, 1, log)) {
+            return RHITestResult::fail("Failed to bake analytic cards for alpha-mask fixture: " + log);
+        }
+
+        RenderGraph graph;
+        const bool baseOk =
+            graph.addNode("VisibilityBufferPass", "VBuffer",
+                {{"visualization", "none"}, {"enableClusterRtx", true}}) &&
+            graph.addNode("VisibilityBufferDeferredPass", "Deferred",
+                {{"materialBinning", false}, {"outputLinear", true}, {"exportLumenReceivers", true}}) &&
+            graph.addNode("LumenSurfaceCachePass", "SurfaceCache", {
+                {"meshCardPaths", {floorCards.generic_string(), wallCards.generic_string()}},
+                {"atlasSize", 128}, {"tileResolution", 32},
+                {"shadowedLighting", true},
+                {"hardwareSunShadows", true},
+                {"hardwarePunctualShadows", true},
+                {"hardwareRectShadows", true},
+                {"exportDirectIrradiance", true},
+                {"objectCardRanges", true},
+            }) &&
+            graph.addEdge("VBuffer.visibility", "Deferred.visibility") &&
+            graph.addEdge("VBuffer.depth", "Deferred.depth") &&
+            graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") &&
+            graph.addEdge("VBuffer.domain", "Deferred.domain") &&
+            graph.addEdge("VBuffer.accelerationStructure", "SurfaceCache.accelerationStructure");
+        if (!baseOk) {
+            return RHITestResult::fail("Failed to wire zero-GDF alpha-mask base graph");
+        }
+
+        const auto wireHwrtCache = [&](const std::string& passName, bool alphaTest) {
+            const auto dst = [&](std::string_view field) { return makeRenderGraphFieldName(passName, field); };
+            const RenderGraphProperties props{
+                {"hardwareRayTracing", true}, {"hardwareAlphaTest", alphaTest},
+                {"gridResolution", kGridRes}, {"clipmapCount", kClipmaps}, {"probeResolution", kProbeRes},
+                {"atlasProbesPerAxis", kAtlasAxis}, {"traceBudget", kAtlasSlots},
+                {"tempAtlasDownsampleFactor", 1u},
+                {"worldExtent", 3.0f}, {"maxTraceDistance", 8.0f}, {"maxFramesAccumulated", 1.0f},
+            };
+            return graph.addNode("LumenRadianceCachePass", passName, props) &&
+                graph.addEdge("Deferred.lumenPosition", dst("position")) &&
+                graph.addEdge("Deferred.lumenNormal", dst("normal")) &&
+                graph.addEdge("VBuffer.accelerationStructure", dst("accelerationStructure")) &&
+                graph.addEdge("SurfaceCache.cards", dst("cards")) &&
+                graph.addEdge("SurfaceCache.scene", dst("cardScene")) &&
+                graph.addEdge("SurfaceCache.depth", dst("cardDepth")) &&
+                graph.addEdge("SurfaceCache.lighting", dst("cardLighting")) &&
+                graph.markOutput(dst("cacheRadiance"));
+        };
+        if (!wireHwrtCache("CacheNoAlpha", false) || !wireHwrtCache("CacheAlpha", true)) {
+            return RHITestResult::fail("Failed to wire CacheNoAlpha / CacheAlpha nodes");
+        }
+        if (graph.findNode("GlobalDistanceFieldPages") != nullptr) {
+            return RHITestResult::fail("Zero-GDF HWRT WRC alpha-mask graph must not contain GlobalDistanceFieldPages");
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env{};
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.sun.enabled = false;
+        env.moon.enabled = false;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Failed to configure dark sun/sky environment for alpha-mask test");
+        }
+
+        // Camera pitched downward onto ReceiverFloor so 100% of screen probes lie at z >= 0.0m,
+        // strictly >= 0.80m (> probeTMin=0.65m) in front of the alpha-masked blocker at z=-0.80m.
+        ViewCamera camera;
+        camera.eye = {0.0f, 1.15f, 1.45f};
+        camera.center = {0.0f, 0.05f, 0.80f};
+        camera.up = {0.0f, 1.0f, 0.0f};
+        camera.fovDegrees = 35.0f;
+        camera.nearPlane = 0.05f;
+        camera.farPlane = 12.0f;
+
+        RenderView view;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kWidth, kHeight)) {
+            return RHITestResult::fail("Failed to configure HWRT WRC alpha-mask camera");
+        }
+        view.setTemporalJitter(false);
+
+        WrcDebugInspector inspector;
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "CacheAlpha"}, {"resources", debug::DebugValue::array({
+                wrcBufferCapture("CacheAlpha.cacheClipmaps", 12u),
+                wrcBufferCapture("CacheAlpha.cacheIndirection", kGridCells),
+                wrcBufferCapture("CacheAlpha.rawAtlas", 2u * kAtlasSlots * kDirections),
+                wrcTextureCapture("CacheAlpha.cacheRadiance", kBorderedEdge, kBorderedEdge),
+            })}},
+            {{"pass", "CacheNoAlpha"}, {"resources", debug::DebugValue::array({
+                wrcBufferCapture("CacheNoAlpha.cacheIndirection", kGridCells),
+                wrcBufferCapture("CacheNoAlpha.rawAtlas", 2u * kAtlasSlots * kDirections),
+                wrcTextureCapture("CacheNoAlpha.cacheRadiance", kBorderedEdge, kBorderedEdge),
+            })}},
+        })}}}};
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(*device, graph, kWidth, kHeight, log)) {
+            return RHITestResult::fail("Zero-GDF HWRT WRC alpha-mask compile failed: " + log);
+        }
+
+        // Run 2 frames so material textures and CLAS residency are settled, then inspect Frame 1 capture.
+        for (uint32_t frame = 0u; frame < 2u; ++frame) {
+            if (!executor.execute({.graphicsQueue = graphicsQueue, .recordingWorkerLimit = 1}) ||
+                !executor.waitForSubmittedWork()) {
+                return RHITestResult::fail("HWRT WRC alpha-mask frame " + std::to_string(frame) + " failed");
+            }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") {
+                return RHITestResult::fail("HWRT WRC alpha-mask capture failed: " + inspector.response.dump());
+            }
+        }
+
+        auto& core = inspector.runtime.core();
+        const auto& jobs = inspector.response.at("result").at("jobs");
+        const auto alphaCap = core.completedCapture(jobs.at(0).at("job").get<std::string>());
+        const auto noAlphaCap = core.completedCapture(jobs.at(1).at("job").get<std::string>());
+        if (!alphaCap || !noAlphaCap || alphaCap->artifacts.size() != 4u || noAlphaCap->artifacts.size() != 3u) {
+            return RHITestResult::fail("Missing HWRT WRC alpha-mask capture artifacts");
+        }
+
+        const AtlasLuminanceSummary alphaLum = summarizeResidentRadianceAtlas(
+            alphaCap->artifacts[1].bytes, alphaCap->artifacts[3].bytes, kGridCells, kAtlasAxis, kAtlasAxis, kProbeRes);
+        const AtlasLuminanceSummary noAlphaLum = summarizeResidentRadianceAtlas(
+            noAlphaCap->artifacts[0].bytes, noAlphaCap->artifacts[2].bytes, kGridCells, kAtlasAxis, kAtlasAxis, kProbeRes);
+        if (alphaLum.texelCount == 0u || alphaLum.nonFiniteCount != 0u || alphaLum.negativeCount != 0u ||
+            noAlphaLum.texelCount == 0u || noAlphaLum.nonFiniteCount != 0u || noAlphaLum.negativeCount != 0u) {
+            return RHITestResult::fail("Invalid or non-finite cacheRadiance values in alpha-mask test");
+        }
+
+        // Read clipmap 0 geometry from CacheAlpha.cacheClipmaps (cornerAndCellSize + traceSettings).
+        const float cornerX = readPackedValue<float>(alphaCap->artifacts[0].bytes, 0);
+        const float cornerY = readPackedValue<float>(alphaCap->artifacts[0].bytes, 1);
+        const float cornerZ = readPackedValue<float>(alphaCap->artifacts[0].bytes, 2);
+        const float cellSize = readPackedValue<float>(alphaCap->artifacts[0].bytes, 3);
+        const float probeTMin = readPackedValue<float>(alphaCap->artifacts[0].bytes, 4);
+
+        const auto decodeRawTexel = [](const std::vector<uint8_t>& rawBytes, uint32_t slot, uint32_t dirIdx,
+            double& lumaOut, float& distOut, bool& hitOut) -> bool {
+            const size_t base = size_t(slot * kDirections + dirIdx) * 2u;
+            const uint32_t w0 = readPackedValue<uint32_t>(rawBytes, base);
+            const uint32_t w1 = readPackedValue<uint32_t>(rawBytes, base + 1u);
+            const float r = decodeHalfFloat(uint16_t(w0 & 0xffffu));
+            const float g = decodeHalfFloat(uint16_t(w0 >> 16u));
+            const float b = decodeHalfFloat(uint16_t(w1 & 0xffffu));
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || r < 0.0f || g < 0.0f || b < 0.0f) {
+                return false;
+            }
+            lumaOut = 0.2126 * double(r) + 0.7152 * double(g) + 0.0722 * double(b);
+            const uint16_t depthCode = uint16_t(w1 >> 16u);
+            hitOut = depthCode != 0xffffu;
+            distOut = hitOut ? decodeHalfFloat(uint16_t(depthCode & 0x7ffeu)) : 65503.0f;
+            return std::isfinite(distOut);
+        };
+
+        uint64_t holeRays = 0u, opaqueRays = 0u;
+        double holeAlphaLumaSum = 0.0, holeNoAlphaLumaSum = 0.0, opaqueAlphaLumaSum = 0.0;
+        for (uint32_t cz = 0u; cz < kGridRes; ++cz) {
+            for (uint32_t cy = 0u; cy < kGridRes; ++cy) {
+                for (uint32_t cx = 0u; cx < kGridRes; ++cx) {
+                    const uint32_t addr = cx + (cy + cz * kGridRes) * kGridRes;
+                    const uint32_t slotAlpha = readPackedValue<uint32_t>(alphaCap->artifacts[1].bytes, addr);
+                    const uint32_t slotNoAlpha = readPackedValue<uint32_t>(noAlphaCap->artifacts[0].bytes, addr);
+                    if (slotAlpha >= kAtlasSlots || slotNoAlpha >= kAtlasSlots) { continue; }
+                    const float px = cornerX + (float(cx) + 0.5f) * cellSize;
+                    const float py = cornerY + (float(cy) + 0.5f) * cellSize;
+                    const float pz = cornerZ + (float(cz) + 0.5f) * cellSize;
+                    if (py < 0.15f || pz < 0.0f) { continue; }
+
+                    for (uint32_t ty = 0u; ty < kProbeRes; ++ty) {
+                        for (uint32_t tx = 0u; tx < kProbeRes; ++tx) {
+                            const auto dir = wrcEquiAreaSphericalMapping(
+                                (float(tx) + 0.5f) / float(kProbeRes), (float(ty) + 0.5f) / float(kProbeRes));
+                            if (dir[2] >= -0.35f) { continue; }
+                            const float tBlocker = (-0.80f - pz) / dir[2];
+                            const float tWall = (-2.00f - pz) / dir[2];
+                            if (tBlocker <= probeTMin + 0.05f || tWall >= 7.8f) { continue; }
+                            const float xBlocker = px + tBlocker * dir[0];
+                            const float xWall = px + tWall * dir[0];
+                            const float yWall = py + tWall * dir[1];
+                            if (yWall < 0.25f || yWall > 2.85f || std::abs(xWall) > 3.0f) { continue; }
+
+                            const uint32_t dirIdx = ty * kProbeRes + tx;
+                            double lumaA = 0.0, lumaN = 0.0;
+                            float distA = 0.0f, distN = 0.0f;
+                            bool hitA = false, hitN = false;
+                            if (!decodeRawTexel(alphaCap->artifacts[2].bytes, slotAlpha, dirIdx, lumaA, distA, hitA) ||
+                                !decodeRawTexel(noAlphaCap->artifacts[1].bytes, slotNoAlpha, dirIdx, lumaN, distN, hitN)) {
+                                return RHITestResult::fail("Non-finite or negative rawAtlas texel in alpha-mask test");
+                            }
+
+                            if (xBlocker > -4.2f && xBlocker < -0.60f) {
+                                // Left half (u in [0.08, 0.44]): transparent cutout hole (alpha=0 < 0.5).
+                                ++holeRays;
+                                holeAlphaLumaSum += lumaA;
+                                holeNoAlphaLumaSum += lumaN;
+                                if (!hitA || !(distA > tBlocker + 0.5f) || !(lumaA > 1.0)) {
+                                    return RHITestResult::fail("CacheAlpha failed to pass through transparent cutout hole (tBlocker=" +
+                                        std::to_string(tBlocker) + " tWall=" + std::to_string(tWall) +
+                                        " distA=" + std::to_string(distA) + " lumaA=" + std::to_string(lumaA) + ")");
+                                }
+                                if (!hitN || std::abs(distN - tBlocker) > 0.25f || !(lumaN < 0.05)) {
+                                    return RHITestResult::fail("CacheNoAlpha unexpectedly saw through alpha-masked blocker (tBlocker=" +
+                                        std::to_string(tBlocker) + " distN=" + std::to_string(distN) +
+                                        " lumaN=" + std::to_string(lumaN) + ")");
+                                }
+                            } else if (xBlocker > 0.60f && xBlocker < 4.2f) {
+                                // Right half (u in [0.56, 0.92]): solid opaque cutout (alpha=1 >= 0.5).
+                                ++opaqueRays;
+                                opaqueAlphaLumaSum += lumaA;
+                                if (!hitA || std::abs(distA - tBlocker) > 0.25f || !(lumaA < 0.05)) {
+                                    return RHITestResult::fail("CacheAlpha leaked through opaque half of alpha-masked blocker (tBlocker=" +
+                                        std::to_string(tBlocker) + " distA=" + std::to_string(distA) +
+                                        " lumaA=" + std::to_string(lumaA) + ")");
+                                }
+                                if (!hitN || std::abs(distN - tBlocker) > 0.25f || !(lumaN < 0.05)) {
+                                    return RHITestResult::fail("CacheNoAlpha failed to block opaque half (tBlocker=" +
+                                        std::to_string(tBlocker) + " distN=" + std::to_string(distN) +
+                                        " lumaN=" + std::to_string(lumaN) + ")");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (holeRays == 0u || opaqueRays == 0u) {
+            return RHITestResult::fail("HWRT WRC alpha-mask test sampled insufficient rays (holeRays=" +
+                std::to_string(holeRays) + " opaqueRays=" + std::to_string(opaqueRays) + ")");
+        }
+        if (!(alphaLum.meanLuminance > 0.1 && noAlphaLum.meanLuminance < 0.02)) {
+            return RHITestResult::fail("HWRT WRC alpha-mask filtered atlas contrast mismatch (alphaMean=" +
+                std::to_string(alphaLum.meanLuminance) + " noAlphaMean=" + std::to_string(noAlphaLum.meanLuminance) + ")");
+        }
+
+        if (auto idle = device->waitIdle(); !idle) {
+            return RHITestResult::fail("HWRT WRC alpha-mask waitIdle failed");
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("HWRT WRC alpha-mask Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass("Verified zero-GDF HWRT WRC Tier B alpha-mask (holeRays=" +
+            std::to_string(holeRays) + " alphaHoleLuma=" + std::to_string(holeAlphaLumaSum / double(holeRays)) +
+            " noAlphaHoleLuma=" + std::to_string(holeNoAlphaLumaSum / double(holeRays)) +
+            ", opaqueRays=" + std::to_string(opaqueRays) +
+            " alphaOpaqueLuma=" + std::to_string(opaqueAlphaLumaSum / double(opaqueRays)) +
+            ", atlasMean alpha=" + std::to_string(alphaLum.meanLuminance) +
+            " vs noAlpha=" + std::to_string(noAlphaLum.meanLuminance) + ")");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenRadianceCacheHWRTAlphaMaskTest);
 
 } // namespace
 } // namespace metallic::tests

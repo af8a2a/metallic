@@ -54,6 +54,9 @@ struct LumenRadianceCacheTraceParams
 struct LumenHardwareRadianceCacheTraceParams
 {
     LumenHardwareTraceBindings hwScene;
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    LumenHardwareMaterialBindings hwMaterial;
+#endif
     LumenRadianceCacheTraceParams trace;
     uint pad0;
 };
@@ -250,6 +253,9 @@ float4 traceSparseContinuation(LumenRadianceCacheTraceParams params, LumenGlobal
 
 #if defined(METALLIC_LUMEN_WRC_HWRT)
 float4 traceSparseContinuationHardware(LumenRadianceCacheTraceParams params, LumenHardwareTraceScene scene,
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    LumenHardwareMaterialScene matScene,
+#endif
     float3 primaryDir, float minTraceDistance, LumenHardwareRayResult firstHit, uint3 random)
 {
     bool eligible = firstHit.bHit && firstHit.bValidSurfaceCache &&
@@ -275,7 +281,12 @@ float4 traceSparseContinuationHardware(LumenRadianceCacheTraceParams params, Lum
         secondRay.instanceMask = 0xffu;
         secondRay.avoidSelfIntersections = true;
         secondRay.sampleSurfaceCache = true;
+        secondRay.forceHitLighting = false;
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+        LumenHardwareRayResult secondHit = traceLumenHardwareRaySurfaceCache(scene, matScene, secondRay);
+#else
         LumenHardwareRayResult secondHit = traceLumenHardwareRaySurfaceCache(scene, secondRay);
+#endif
         covered = secondHit.bHit && secondHit.bValidSurfaceCache && secondHit.hitDistance > kContinuationMinTraceDistance;
         if (covered) {
             float3 albedo = coveredCardAlbedo(resolveUniform(params.cardAlbedo), scene.cache.sampler,
@@ -378,12 +389,22 @@ void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     // so probes inside walls record bFrontFace=false (rejected by RC-7 Filter) without leaking.
     hwRay.avoidSelfIntersections = false;
     hwRay.sampleSurfaceCache = true;
+    hwRay.forceHitLighting = false;
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    LumenHardwareMaterialScene hwMatScene = resolveLumenHardwareMaterialScene(hwParams.hwMaterial);
+    LumenHardwareRayResult hwHit = traceLumenHardwareRaySurfaceCache(hwScene, hwMatScene, hwRay);
+#else
     LumenHardwareRayResult hwHit = traceLumenHardwareRaySurfaceCache(hwScene, hwRay);
+#endif
 #if defined(METALLIC_LUMEN_WRC_SPARSE_CONTINUATION)
     int3 worldCell = int3(floor(trace.worldCenter / clipmap.cornerAndCellSize.w + 0.25f));
     uint3 random = lumenRand3DPCG16(worldCell * int(traceResolution) +
         int3(traceTexel, params.frameNumber * 0x9e3779b9u + trace.clipmapIndex));
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    float4 continuation = traceSparseContinuationHardware(params, hwScene, hwMatScene, direction, minTraceDistance, hwHit, random);
+#else
     float4 continuation = traceSparseContinuationHardware(params, hwScene, direction, minTraceDistance, hwHit, random);
+#endif
 #endif
     const bool opaqueHit = hwHit.bHit;
     const bool sampleHitRadiance = opaqueHit;

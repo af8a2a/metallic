@@ -1,6 +1,7 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
 #include "harness/ValidationRecorder.h"
+#include "stb/stb_image_write.h"
 #include "Runtime/Render/Core/ImGuiDisplayShaders.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <ranges>
 #include <string>
@@ -950,6 +952,396 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(LumenFlagshipHWRTReSTIRPipelineTest);
+
+// HWRT Lumen Phase 3: validates Tier B lightweight alpha-mask (baseColor.a >= alphaCutoff)
+// across InitialSampling + hwrtFinal spatial visibility AND Tier 2 Hit-Lighting Lite fallback
+// on an unbaked emissive prop (zero .meshcards) in LumenReSTIRGatherPass.
+class LumenReSTIRHWRTAlphaMaskAndUnbakedEmissiveTest final : public RHITest {
+public:
+    LumenReSTIRHWRTAlphaMaskAndUnbakedEmissiveTest()
+    {
+        type = RHITestType::Rendering;
+        name = "lumen_restir_hwrt_alpha_mask_and_unbaked_emissive";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 128u, kHeight = 128u;
+
+        bench::ValidationRecorder validation;
+        auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+            context.enableValidation, true, false, context.enableValidation, validation.sink()));
+        if (hasError(created, Error::Unsupported)) {
+            return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+        }
+        if (!created) {
+            return RHITestResult::fail("Failed to create ray-query device for ReSTIR Phase 3 test");
+        }
+        std::unique_ptr<Device> device = std::move(*created);
+        const auto caps = device->capabilities();
+        if (!caps.rayQuery || !caps.rayTracingAccelerationStructure || !caps.clusterAccelerationStructure) {
+            return RHITestResult::skip("HWRT Lumen Phase 3 requires rayQuery, rayTracingAccelerationStructure, and clusterAccelerationStructure");
+        }
+        Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+        if (!graphicsQueue) {
+            return RHITestResult::fail("Missing graphics queue on ray-query device");
+        }
+
+        // Build self-contained 3-quad glTF fixture:
+        //   0: Receiver floor (y = 0, x/z in [-2.5, 2.5], neutral white diffuse, OPAQUE)
+        //   1: AlphaMaskBlocker (y = 0.35, x/z in [-3.5, 3.5], MASK cutoff=0.5, u<0.5 transparent / u>=0.5 opaque black)
+        //   2: UnbakedEmitter (y = 1.50, x in [-0.9, 0.9], z in [-1.2, 1.8], emissive [12, 7, 2], NO .meshcards!)
+        const auto fixtureDir = std::filesystem::absolute(context.outputDirectory / "restir-phase3-fixture");
+        std::error_code fsErr;
+        std::filesystem::create_directories(fixtureDir, fsErr);
+        if (fsErr) {
+            return RHITestResult::fail("Failed to create ReSTIR Phase 3 fixture directory: " + fsErr.message());
+        }
+
+        constexpr int kTexEdge = 64;
+        std::vector<uint8_t> cutoutRgba(static_cast<size_t>(kTexEdge * kTexEdge * 4), 0u);
+        for (int y = 0; y < kTexEdge; ++y) {
+            for (int x = 0; x < kTexEdge; ++x) {
+                const size_t base = static_cast<size_t>((y * kTexEdge + x) * 4);
+                const bool opaqueHalf = x >= (kTexEdge / 2);
+                cutoutRgba[base + 0] = 10u;
+                cutoutRgba[base + 1] = 10u;
+                cutoutRgba[base + 2] = 10u;
+                cutoutRgba[base + 3] = opaqueHalf ? 255u : 0u;
+            }
+        }
+        const auto cutoutPath = fixtureDir / "cutout.png";
+        if (stbi_write_png(cutoutPath.string().c_str(), kTexEdge, kTexEdge, 4, cutoutRgba.data(), kTexEdge * 4) == 0) {
+            return RHITestResult::fail("Failed to write cutout.png");
+        }
+
+        struct QuadData {
+            float pos[4][3];
+            float nrm[4][3];
+            float uv[4][2];
+            uint16_t idx[6];
+        };
+        const auto makeHorizontalQuad = [](float xMin, float xMax, float zMin, float zMax, float y, bool faceUp) {
+            QuadData q{};
+            const float ny = faceUp ? 1.0f : -1.0f;
+            if (faceUp) {
+                // CCW from +Y -> outward normal +Y.
+                q.pos[0][0] = xMin; q.pos[0][1] = y; q.pos[0][2] = zMax; q.uv[0][0] = 0.0f; q.uv[0][1] = 1.0f;
+                q.pos[1][0] = xMax; q.pos[1][1] = y; q.pos[1][2] = zMax; q.uv[1][0] = 1.0f; q.uv[1][1] = 1.0f;
+                q.pos[2][0] = xMax; q.pos[2][1] = y; q.pos[2][2] = zMin; q.uv[2][0] = 1.0f; q.uv[2][1] = 0.0f;
+                q.pos[3][0] = xMin; q.pos[3][1] = y; q.pos[3][2] = zMin; q.uv[3][0] = 0.0f; q.uv[3][1] = 0.0f;
+            } else {
+                // CCW from -Y -> outward normal -Y.
+                q.pos[0][0] = xMin; q.pos[0][1] = y; q.pos[0][2] = zMin; q.uv[0][0] = 0.0f; q.uv[0][1] = 0.0f;
+                q.pos[1][0] = xMax; q.pos[1][1] = y; q.pos[1][2] = zMin; q.uv[1][0] = 1.0f; q.uv[1][1] = 0.0f;
+                q.pos[2][0] = xMax; q.pos[2][1] = y; q.pos[2][2] = zMax; q.uv[2][0] = 1.0f; q.uv[2][1] = 1.0f;
+                q.pos[3][0] = xMin; q.pos[3][1] = y; q.pos[3][2] = zMax; q.uv[3][0] = 0.0f; q.uv[3][1] = 1.0f;
+            }
+            for (int v = 0; v < 4; ++v) {
+                q.nrm[v][0] = 0.0f; q.nrm[v][1] = ny; q.nrm[v][2] = 0.0f;
+            }
+            q.idx[0] = 0; q.idx[1] = 1; q.idx[2] = 2;
+            q.idx[3] = 0; q.idx[4] = 2; q.idx[5] = 3;
+            return q;
+        };
+
+        const std::array<QuadData, 3> quads{
+            makeHorizontalQuad(-2.5f, 2.5f, -2.5f, 2.5f, 0.0f, true),
+            makeHorizontalQuad(-3.5f, 3.5f, -3.5f, 3.5f, 0.35f, false),
+            makeHorizontalQuad(-0.9f, 0.9f, -1.2f, 1.8f, 1.50f, false),
+        };
+        const auto binPath = fixtureDir / "Scene.bin";
+        {
+            std::ofstream binOut(binPath, std::ios::binary);
+            binOut.write(reinterpret_cast<const char*>(quads.data()), static_cast<std::streamsize>(sizeof(quads)));
+            if (!binOut) { return RHITestResult::fail("Failed to write ReSTIR Phase 3 Scene.bin"); }
+        }
+
+        RenderGraphProperties gltf = RenderGraphProperties::object();
+        gltf["asset"] = {{"version", "2.0"}};
+        gltf["extensionsUsed"] = RenderGraphProperties::array({"KHR_materials_emissive_strength"});
+        gltf["scene"] = 0;
+        gltf["scenes"] = RenderGraphProperties::array({RenderGraphProperties{{"nodes", {0, 1, 2}}}});
+        gltf["nodes"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"name", "Receiver"}, {"mesh", 0}},
+            RenderGraphProperties{{"name", "AlphaMaskBlocker"}, {"mesh", 1}},
+            RenderGraphProperties{{"name", "UnbakedEmitter"}, {"mesh", 2}},
+        });
+        gltf["buffers"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"uri", "Scene.bin"}, {"byteLength", sizeof(quads)}},
+        });
+        gltf["bufferViews"] = RenderGraphProperties::array();
+        gltf["accessors"] = RenderGraphProperties::array();
+        gltf["meshes"] = RenderGraphProperties::array();
+
+        const std::array<std::array<float, 3>, 3> minBounds{
+            std::array{-2.5f, 0.0f, -2.5f},
+            std::array{-3.5f, 0.35f, -3.5f},
+            std::array{-0.9f, 1.50f, -1.2f},
+        };
+        const std::array<std::array<float, 3>, 3> maxBounds{
+            std::array{2.5f, 0.0f, 2.5f},
+            std::array{3.5f, 0.35f, 3.5f},
+            std::array{0.9f, 1.50f, 1.8f},
+        };
+        for (size_t q = 0; q < quads.size(); ++q) {
+            const size_t base = q * sizeof(QuadData);
+            const uint32_t bvBase = static_cast<uint32_t>(q * 4u);
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", base + offsetof(QuadData, pos)}, {"byteLength", sizeof(QuadData::pos)}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", base + offsetof(QuadData, nrm)}, {"byteLength", sizeof(QuadData::nrm)}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", base + offsetof(QuadData, uv)}, {"byteLength", sizeof(QuadData::uv)}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", base + offsetof(QuadData, idx)}, {"byteLength", sizeof(QuadData::idx)}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 0u}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"},
+                {"min", {minBounds[q][0], minBounds[q][1], minBounds[q][2]}},
+                {"max", {maxBounds[q][0], maxBounds[q][1], maxBounds[q][2]}}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 1u}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 2u}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 3u}, {"componentType", 5123}, {"count", 6}, {"type", "SCALAR"}});
+            gltf["meshes"].push_back({{"primitives", RenderGraphProperties::array({RenderGraphProperties{
+                {"attributes", {{"POSITION", bvBase + 0u}, {"NORMAL", bvBase + 1u}, {"TEXCOORD_0", bvBase + 2u}}},
+                {"indices", bvBase + 3u},
+                {"material", q},
+            }})}});
+        }
+        gltf["images"] = RenderGraphProperties::array({RenderGraphProperties{{"uri", "cutout.png"}}});
+        gltf["samplers"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"magFilter", 9728}, {"minFilter", 9728}, {"wrapS", 33071}, {"wrapT", 33071}},
+        });
+        gltf["textures"] = RenderGraphProperties::array({RenderGraphProperties{{"sampler", 0}, {"source", 0}}});
+        gltf["materials"] = RenderGraphProperties::array({
+            RenderGraphProperties{
+                {"name", "ReceiverWhite"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.85, 0.85, 0.85, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            RenderGraphProperties{
+                {"name", "CutoutBlocker"},
+                {"alphaMode", "MASK"},
+                {"alphaCutoff", 0.5},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {1.0, 1.0, 1.0, 1.0}}, {"baseColorTexture", {{"index", 0}}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            RenderGraphProperties{
+                {"name", "UnbakedWarmEmitter"},
+                {"doubleSided", true},
+                {"emissiveFactor", {1.0, 0.58, 0.17}},
+                {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 12.0}}}}},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+        });
+        const auto gltfPath = fixtureDir / "Scene.gltf";
+        {
+            std::ofstream gltfOut(gltfPath);
+            gltfOut << gltf.dump(2) << '\n';
+            if (!gltfOut) { return RHITestResult::fail("Failed to write ReSTIR Phase 3 Scene.gltf"); }
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load ReSTIR Phase 3 fixture: " + document.lastLoadResult().error);
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment darkEnv{};
+        darkEnv.sun.enabled = false;
+        darkEnv.moon.enabled = false;
+        (void)world.setWorldEnvironment(darkEnv);
+        scene::LightingSettings lighting{};
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        if (!world.setLighting(lighting)) {
+            return RHITestResult::fail("Failed to set ReSTIR Phase 3 lighting");
+        }
+
+        ViewCamera camera{};
+        camera.eye = {0.0f, 0.28f, 2.5f};
+        camera.center = {0.0f, 0.0f, 0.2f};
+        camera.up = {0.0f, 1.0f, 0.0f};
+        camera.fovDegrees = 68.0f;
+        camera.nearPlane = 0.05f;
+        camera.farPlane = 16.0f;
+        RenderView view;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kWidth, kHeight)) {
+            return RHITestResult::fail("Failed to configure ReSTIR Phase 3 camera");
+        }
+        view.setTemporalJitter(false);
+
+        const auto decodeHalfStrict = [](uint16_t h) -> float {
+            const uint32_t exp = (h >> 10u) & 31u;
+            const uint32_t mant = h & 1023u;
+            if (exp == 31u) {
+                return mant == 0u ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN();
+            }
+            const float sign = (h & 0x8000u) ? -1.0f : 1.0f;
+            if (exp == 0u) { return sign * float(mant) * 0x1p-24f; }
+            return sign * std::ldexp(float(mant + 1024u), int(exp) - 25);
+        };
+
+        struct ModeMeasurement {
+            double leftLuma = 0.0;
+            double rightLuma = 0.0;
+            uint64_t nonFinite = 0;
+            uint64_t negative = 0;
+        };
+
+        const auto runMode = [&](bool hardwareAlphaTest, bool hitLighting, ModeMeasurement& out, std::string& errOut) -> bool {
+            RenderGraph graph;
+            const bool wired =
+                graph.addNode("VisibilityBufferPass", "VBuffer", {{"visualization", "none"}, {"enableClusterRtx", true}}) &&
+                graph.addNode("VisibilityBufferDeferredPass", "Deferred",
+                    {{"materialBinning", false}, {"outputLinear", true}, {"exportLumenReceivers", true}}) &&
+                graph.addNode("LumenSurfaceCachePass", "SurfaceCache",
+                    {{"meshCardPaths", RenderGraphProperties::array()}, {"atlasSize", 64}, {"tileResolution", 32}, {"shadowedLighting", false}}) &&
+                graph.addNode("LumenReSTIRGatherPass", "Gather", {
+                    {"maxTraceDistance", 6.0}, {"downsampleFactor", 2},
+                    {"temporalResampling", true}, {"numSpatialPasses", 2}, {"numSpatialSamples", 4},
+                    {"spatialVisibility", "hwrtFinal"}, {"upsampleMethod", "spiral"}, {"upsampleNumSamples", 12},
+                    {"fixedJitterIndex", 2},
+                    {"hardwareAlphaTest", hardwareAlphaTest}, {"hitLighting", hitLighting},
+                }) &&
+                graph.addNode("FinalBlitPass", "FinalBlit") &&
+                graph.addEdge("VBuffer.visibility", "Deferred.visibility") &&
+                graph.addEdge("VBuffer.depth", "Deferred.depth") &&
+                graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") &&
+                graph.addEdge("VBuffer.domain", "Deferred.domain") &&
+                graph.addEdge("VBuffer.accelerationStructure", "Gather.accelerationStructure") &&
+                graph.addEdge("SurfaceCache.cards", "Gather.cards") &&
+                graph.addEdge("SurfaceCache.scene", "Gather.cardScene") &&
+                graph.addEdge("SurfaceCache.depth", "Gather.cardDepth") &&
+                graph.addEdge("SurfaceCache.lighting", "Gather.cardLighting") &&
+                graph.addEdge("Deferred.lumenPosition", "Gather.position") &&
+                graph.addEdge("Deferred.lumenNormal", "Gather.normal") &&
+                graph.addEdge("Deferred.lumenDiffuse", "Gather.diffuse") &&
+                graph.addEdge("Deferred.color", "Gather.directColor") &&
+                graph.addEdge("Gather.color", "FinalBlit.source") &&
+                graph.markOutput("FinalBlit.color") &&
+                graph.markOutput("Gather.indirectDiffuse");
+            if (!wired) { errOut = "Failed to build ReSTIR Phase 3 test graph"; return false; }
+
+            RenderGraphExecutor executor;
+            executor.bindRenderWorld(&world);
+            executor.bindRenderView(&view);
+            if (!executor.compile(*device, graph, kWidth, kHeight, errOut)) { return false; }
+            view.cameraCut();
+            for (uint32_t frame = 0; frame < 4; ++frame) {
+                if (!executor.execute({.graphicsQueue = graphicsQueue, .recordingWorkerLimit = 1}) ||
+                    !executor.waitForSubmittedWork()) {
+                    errOut = "ReSTIR Phase 3 execute failed at frame " + std::to_string(frame);
+                    return false;
+                }
+            }
+
+            const auto* res = executor.outputResource("Gather.indirectDiffuse");
+            if (!res || !res->texture || res->desc.format != Format::RGBA16Sfloat) {
+                errOut = "Missing RGBA16F Gather.indirectDiffuse output";
+                return false;
+            }
+            const uint32_t w = res->desc.width, h = res->desc.height;
+            const uint64_t bytes = uint64_t(w) * h * 8ull;
+            auto rb = device->createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback});
+            auto pool = device->createCommandPool(*graphicsQueue);
+            auto fence = device->createFence(false);
+            if (!rb || !pool || !fence) { errOut = "Failed to create Phase 3 readback resources"; return false; }
+            auto cmd = (*pool)->createCommandBuffer();
+            auto slice = (*rb)->slice({0, bytes});
+            if (!cmd || !slice || !(*cmd)->begin() ||
+                !executor.transitionOutput(**cmd, "Gather.indirectDiffuse", ResourceState::TransferSource) ||
+                !(*cmd)->copyTextureToBuffer({.texture = res->texture, .buffer = *slice, .width = w, .height = h, .depth = 1u})) {
+                errOut = "Failed to record Phase 3 readback";
+                return false;
+            }
+            const BufferBarrierDesc hostBarrier{.buffer = rb->get(),
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+            if (!(*cmd)->synchronize({.buffers = {&hostBarrier, 1}}) || !(*cmd)->end()) {
+                errOut = "Failed to finish Phase 3 readback command buffer";
+                return false;
+            }
+            CommandBuffer* raw = cmd->get();
+            if (!graphicsQueue->submit({.commandBuffers = {&raw, 1}, .signalFence = fence->get()}) ||
+                !(*fence)->wait(UINT64_MAX)) {
+                errOut = "Failed to wait for Phase 3 readback";
+                return false;
+            }
+            (*rb)->invalidate();
+            const auto* words = static_cast<const uint16_t*>((*rb)->map());
+            if (!words) { errOut = "Failed to map Phase 3 readback"; return false; }
+
+            out = {};
+            const uint32_t y0 = static_cast<uint32_t>(std::floor(0.50f * float(h)));
+            const uint32_t y1 = static_cast<uint32_t>(std::ceil(0.58f * float(h)));
+            const uint32_t lx0 = static_cast<uint32_t>(std::floor(0.08f * float(w)));
+            const uint32_t lx1 = static_cast<uint32_t>(std::ceil(0.24f * float(w)));
+            const uint32_t rx0 = static_cast<uint32_t>(std::floor(0.76f * float(w)));
+            const uint32_t rx1 = static_cast<uint32_t>(std::ceil(0.92f * float(w)));
+            double leftSum = 0.0, rightSum = 0.0;
+            uint64_t leftCount = 0, rightCount = 0;
+
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const size_t idx = (size_t(y) * w + x) * 4u;
+                    const float r = decodeHalfStrict(words[idx + 0]);
+                    const float g = decodeHalfStrict(words[idx + 1]);
+                    const float b = decodeHalfStrict(words[idx + 2]);
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) { ++out.nonFinite; }
+                    if (r < -1e-4f || g < -1e-4f || b < -1e-4f) { ++out.negative; }
+                    const double luma = 0.2126 * std::max(double(r), 0.0) +
+                        0.7152 * std::max(double(g), 0.0) +
+                        0.0722 * std::max(double(b), 0.0);
+                    if (y >= y0 && y < y1) {
+                        if (x >= lx0 && x < lx1) { leftSum += luma; ++leftCount; }
+                        else if (x >= rx0 && x < rx1) { rightSum += luma; ++rightCount; }
+                    }
+                }
+            }
+            (*rb)->unmap();
+            if (leftCount > 0) { out.leftLuma = leftSum / double(leftCount); }
+            if (rightCount > 0) { out.rightLuma = rightSum / double(rightCount); }
+            return true;
+        };
+
+        std::string err;
+        ModeMeasurement baseMode{}, hitOnlyMode{}, fullPhase3Mode{};
+        if (!runMode(false, false, baseMode, err) ||
+            !runMode(false, true, hitOnlyMode, err) ||
+            !runMode(true, true, fullPhase3Mode, err)) {
+            return RHITestResult::fail(err);
+        }
+
+        if (baseMode.nonFinite > 0 || baseMode.negative > 0 ||
+            hitOnlyMode.nonFinite > 0 || hitOnlyMode.negative > 0 ||
+            fullPhase3Mode.nonFinite > 0 || fullPhase3Mode.negative > 0) {
+            return RHITestResult::fail("ReSTIR Phase 3 produced non-finite or negative texels");
+        }
+        const std::string stats =
+            "off[L=" + std::to_string(baseMode.leftLuma) + ", R=" + std::to_string(baseMode.rightLuma) +
+            "] hitOnly[L=" + std::to_string(hitOnlyMode.leftLuma) + ", R=" + std::to_string(hitOnlyMode.rightLuma) +
+            "] alpha+hit[L=" + std::to_string(fullPhase3Mode.leftLuma) + ", R=" + std::to_string(fullPhase3Mode.rightLuma) + "]";
+
+        if (!(baseMode.leftLuma < 0.01 && baseMode.rightLuma < 0.01)) {
+            return RHITestResult::fail("Unbaked emissive unexpectedly lit receiver with hitLighting=false: " + stats);
+        }
+        if (!(hitOnlyMode.leftLuma < 0.05 && hitOnlyMode.rightLuma < 0.05)) {
+            return RHITestResult::fail("Tier A (hardwareAlphaTest=false) unexpectedly leaked through MASK blocker: " + stats);
+        }
+        if (!(fullPhase3Mode.leftLuma > 0.20 && fullPhase3Mode.rightLuma < 0.05 &&
+              fullPhase3Mode.leftLuma > std::max(fullPhase3Mode.rightLuma, 1e-4) * 5.0)) {
+            return RHITestResult::fail("Phase 3 alpha-mask cutout + unbaked Hit-Lighting Lite contrast failed: " + stats);
+        }
+
+        if (auto idle = device->waitIdle(); !idle) {
+            return RHITestResult::fail("ReSTIR Phase 3 waitIdle failed");
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("ReSTIR Phase 3 Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass("Verified ReSTIR Tier B alpha-mask cutout + Tier 2 unbaked emissive Hit-Lighting Lite: " + stats);
+    }
+};
+METALLIC_REGISTER_RHI_TEST(LumenReSTIRHWRTAlphaMaskAndUnbakedEmissiveTest);
 
 } // namespace
 } // namespace metallic::tests

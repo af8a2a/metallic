@@ -8,17 +8,22 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Environment/VolumetricFogParameters.h"
 #include "Runtime/Render/Environment/LocalFogVolumePacking.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenHeightFog.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Scene/MeshCards.h"
+#include "Runtime/Scene/MeshDistanceField.h"
 #include "Runtime/Scene/SceneDocument.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <numbers>
@@ -1681,5 +1686,761 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenReflectionHWRTTest);
+
+template<typename PixelFn>
+std::vector<uint8_t> buildRgba32Tga(uint32_t width, uint32_t height, PixelFn&& pixelFn)
+{
+    std::vector<uint8_t> bytes(18u + size_t(width) * height * 4u, 0u);
+    bytes[2] = 2u; // Uncompressed true-color
+    bytes[12] = static_cast<uint8_t>(width & 0xffu);
+    bytes[13] = static_cast<uint8_t>((width >> 8u) & 0xffu);
+    bytes[14] = static_cast<uint8_t>(height & 0xffu);
+    bytes[15] = static_cast<uint8_t>((height >> 8u) & 0xffu);
+    bytes[16] = 32u;   // 32-bit BGRA
+    bytes[17] = 0x28u; // Top-left origin + 8 alpha bits
+    size_t dst = 18u;
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const auto rgba = pixelFn(x, y);
+            bytes[dst + 0u] = rgba[2];
+            bytes[dst + 1u] = rgba[1];
+            bytes[dst + 2u] = rgba[0];
+            bytes[dst + 3u] = rgba[3];
+            dst += 4u;
+        }
+    }
+    return bytes;
+}
+
+bool writeAnalyticBoxCardsForReflectionTest(const std::filesystem::path& path, const scene::Scene& document,
+    int32_t meshIndex, std::string& log)
+{
+    scene::MeshDistanceFieldGeometry geometry;
+    if (!scene::getMeshDistanceFieldGeometry(document, meshIndex, geometry, log)) { return false; }
+    std::array<float, 3> minimum = geometry.positions.front();
+    std::array<float, 3> maximum = minimum;
+    for (const auto& position : geometry.positions) {
+        for (size_t axis = 0; axis < minimum.size(); ++axis) {
+            minimum[axis] = std::min(minimum[axis], position[axis]);
+            maximum[axis] = std::max(maximum[axis], position[axis]);
+        }
+    }
+    std::array<float, 3> center{}, halfExtent{};
+    for (size_t axis = 0; axis < center.size(); ++axis) {
+        center[axis] = (minimum[axis] + maximum[axis]) * 0.5f;
+        halfExtent[axis] = (maximum[axis] - minimum[axis]) * 0.5f;
+    }
+
+    scene::MeshCards field;
+    field.sourceFingerprint = geometry.fingerprint;
+    field.sourceMeshIndex = meshIndex;
+    for (uint32_t direction = 0; direction < 6u; ++direction) {
+        const uint32_t axis = direction / 2u;
+        const uint32_t x = axis == 0u ? 1u : 0u;
+        const uint32_t y = axis == 2u ? 1u : 2u;
+        const float sign = (direction % 2u == 0u) ? -1.0f : 1.0f;
+        scene::MeshCardBuildRecord card{};
+        card.origin = center;
+        card.origin[axis] += sign * 0.9f * halfExtent[axis];
+        card.axisX[x] = 1.0f;
+        card.axisY[y] = 1.0f;
+        card.axisZ[axis] = sign;
+        card.extent = {halfExtent[x], halfExtent[y], 0.2f * halfExtent[axis]};
+        card.axisAlignedDirectionIndex = direction;
+        field.cards.push_back(card);
+    }
+    return scene::saveMeshCards(path, field, log);
+}
+
+class LumenReflectionHWRTHitLightingAndAlphaMaskTest final : public RHITest {
+public:
+    LumenReflectionHWRTHitLightingAndAlphaMaskTest()
+    {
+        name = "lumen_reflection_hwrt_hit_lighting_and_alpha_mask";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            bench::ValidationRecorder validation;
+            auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+                context.enableValidation, true, false, context.enableValidation, validation.sink()));
+            if (hasError(created, Error::Unsupported)) {
+                return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+            }
+            if (!created) {
+                return RHITestResult::fail("Failed to create ray-query device for Phase 3 HWRT reflection test");
+            }
+            std::unique_ptr<Device> device = std::move(*created);
+            const auto caps = device->capabilities();
+            if (!caps.meshShader || !caps.taskShader || !caps.geometryShader || !caps.bindlessDescriptorHeap ||
+                !caps.rayQuery || !caps.rayTracingAccelerationStructure || !caps.clusterAccelerationStructure) {
+                return RHITestResult::skip("Phase 3 HWRT reflections require mesh/task/bindless, rayQuery, RTAS, and CLAS");
+            }
+            Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+            if (!graphicsQueue) {
+                return RHITestResult::fail("Missing graphics queue on ray-query device");
+            }
+
+            constexpr uint32_t width = 320u, height = 160u;
+            constexpr size_t pixelCount = size_t(width) * height;
+            constexpr float kMaxTraceDistance = 12.0f;
+            constexpr float kMaxRoughness = 0.4f;
+            constexpr float kMaxRayIntensity = 40.0f;
+            constexpr float kHitLightingThreshold = 0.2f;
+
+            // 1. Property validation & sceneResourcesRequired contract checks.
+            {
+                const RenderGraphCompileContext compileCtx{
+                    .device = device.get(),
+                    .graphicsQueue = graphicsQueue,
+                    .width = width,
+                    .height = height,
+                };
+                const auto expectCompileReject = [&](RenderGraphProperties props, std::string_view expectedSubstr,
+                    std::string_view label) -> std::string {
+                    auto pass = builtin_pass::createLumenReflectionPass();
+                    pass->setProperties(std::move(props));
+                    std::string rejectLog;
+                    if (pass->compile(compileCtx, rejectLog)) {
+                        return std::string(label) + ": LumenReflectionPass unexpectedly compiled";
+                    }
+                    if (!expectedSubstr.empty() && rejectLog.find(expectedSubstr) == std::string::npos) {
+                        return std::string(label) + ": unexpected compile error log: " + rejectLog;
+                    }
+                    return {};
+                };
+                if (auto err = expectCompileReject({{"hardwareRayTracing", false}, {"hardwareAlphaTest", true}},
+                        "require hardwareRayTracing", "hardwareAlphaTest without HWRT"); !err.empty()) {
+                    return RHITestResult::fail(err);
+                }
+                if (auto err = expectCompileReject({{"hardwareRayTracing", false}, {"hitLighting", true}},
+                        "require hardwareRayTracing", "hitLighting without HWRT"); !err.empty()) {
+                    return RHITestResult::fail(err);
+                }
+                if (auto err = expectCompileReject({{"hardwareRayTracing", true}, {"hitLighting", true},
+                        {"hitLightingRoughnessThreshold", 1.5f}},
+                        "hitLightingRoughnessThreshold", "out-of-range hitLightingRoughnessThreshold"); !err.empty()) {
+                    return RHITestResult::fail(err);
+                }
+                if (auto err = expectCompileReject({{"hardwareRayTracing", true}, {"hardwareAlphaTest", 1}},
+                        "must be a boolean", "non-boolean hardwareAlphaTest"); !err.empty()) {
+                    return RHITestResult::fail(err);
+                }
+
+                auto pass = builtin_pass::createLumenReflectionPass();
+                pass->setProperties({{"hardwareRayTracing", true}});
+                if (pass->sceneResourcesRequired(compileCtx).features != SceneResourceFeatureBits::None) {
+                    return RHITestResult::fail("Phase 2 HWRT reflections must not request MaterialTextures when alphaTest/hitLighting are off");
+                }
+                pass->setProperties({{"hardwareRayTracing", true}, {"hardwareAlphaTest", true}});
+                const auto expectedMatFeatures = SceneResourceFeatureBits::Materials | SceneResourceFeatureBits::MaterialTextures;
+                if (pass->sceneResourcesRequired(compileCtx).features != expectedMatFeatures) {
+                    return RHITestResult::fail("Phase 3 HWRT reflections with hardwareAlphaTest=true must request Materials|MaterialTextures");
+                }
+                pass->setProperties({{"hardwareRayTracing", true}, {"hitLighting", true}});
+                if (pass->sceneResourcesRequired(compileCtx).features != expectedMatFeatures) {
+                    return RHITestResult::fail("Phase 3 HWRT reflections with hitLighting=true must request Materials|MaterialTextures");
+                }
+            }
+
+            // 2. Build self-contained inline glTF + TGA textures + partial .meshcards fixture:
+            //    - Mesh 0: Mirror floor (roughness=0.02 < 0.2), x in [-2.3, 0.4]
+            //    - Mesh 1: Green baked target wall (BAKED .meshcards), x in [-5.4, -0.8], z in [-2.2, -2.0]
+            //    - Mesh 2: Alpha-masked cutout quad (alphaMode=MASK, alphaCutoff=0.5, z=-0.4, x in [-3.8, -0.6]):
+            //              left half (x in [-3.8, -2.2]) alpha=0 (hole), right half (x in [-2.2, -0.6]) alpha=255 (solid)
+            //    - Mesh 3: High-frequency red/blue striped wall (BAKED 16x16 .meshcards), x in [-0.7, 2.9], z in [-2.2, -2.0]
+            //    - Mesh 4: Unbaked yellow emissive wall (NO .meshcards -> !bValidSurfaceCache), x in [3.1, 5.8], z in [-2.2, -2.0]
+            //    - Mesh 5: Rougher floor (roughness=0.30 >= 0.2), x in [0.4, 2.3]
+            const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() /
+                ("metallic_lumen_refl_phase3_" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            struct CleanupGuard {
+                std::filesystem::path dir;
+                ~CleanupGuard() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+            } cleanup{tmpDir};
+            std::filesystem::create_directories(tmpDir);
+
+            const auto writeBytes = [](const std::filesystem::path& p, const void* data, size_t len) {
+                std::ofstream f(p, std::ios::binary | std::ios::trunc);
+                if (!f.is_open()) { return false; }
+                f.write(static_cast<const char*>(data), static_cast<std::streamsize>(len));
+                return f.good();
+            };
+
+            const auto cutoutTga = buildRgba32Tga(64u, 64u, [](uint32_t x, uint32_t) -> std::array<uint8_t, 4> {
+                const uint8_t alpha = (x < 32u) ? 0u : 255u;
+                return {12u, 12u, 180u, alpha};
+            });
+            // 16 red/blue cycles across 256px width -> 1 full cycle per texel in a 16x16 SurfaceCache card
+            // (averages to uniform purple in SurfaceCache, while Hit-Lighting Lite resolves crisp red/blue stripes).
+            const auto stripesTga = buildRgba32Tga(256u, 64u, [](uint32_t x, uint32_t) -> std::array<uint8_t, 4> {
+                const bool red = ((x / 8u) % 2u) == 0u;
+                return red ? std::array<uint8_t, 4>{255u, 0u, 0u, 255u}
+                           : std::array<uint8_t, 4>{0u, 0u, 255u, 255u};
+            });
+
+            std::vector<uint8_t> bin;
+            auto bufferViews = nlohmann::json::array();
+            auto accessors = nlohmann::json::array();
+            auto meshes = nlohmann::json::array();
+            auto nodes = nlohmann::json::array();
+
+            const auto appendMesh = [&](const char* meshName,
+                const std::vector<std::array<float, 3>>& positions,
+                const std::vector<std::array<float, 3>>& normals,
+                const std::vector<std::array<float, 2>>& uvs,
+                const std::vector<uint32_t>& indices,
+                uint32_t materialIndex) {
+                const auto pushData = [&](const void* ptr, size_t byteLen, uint32_t target) -> uint32_t {
+                    const uint32_t viewIdx = static_cast<uint32_t>(bufferViews.size());
+                    const size_t offset = bin.size();
+                    bin.resize(offset + byteLen);
+                    std::memcpy(bin.data() + offset, ptr, byteLen);
+                    bufferViews.push_back({{"buffer", 0}, {"byteOffset", offset}, {"byteLength", byteLen}, {"target", target}});
+                    return viewIdx;
+                };
+                std::array<float, 3> pMin = positions.front();
+                std::array<float, 3> pMax = positions.front();
+                for (const auto& p : positions) {
+                    for (size_t a = 0; a < 3; ++a) {
+                        pMin[a] = std::min(pMin[a], p[a]);
+                        pMax[a] = std::max(pMax[a], p[a]);
+                    }
+                }
+                const uint32_t posView = pushData(positions.data(), positions.size() * 12u, 34962u);
+                const uint32_t nrmView = pushData(normals.data(), normals.size() * 12u, 34962u);
+                const uint32_t uvView = pushData(uvs.data(), uvs.size() * 8u, 34962u);
+                const uint32_t idxView = pushData(indices.data(), indices.size() * 4u, 34963u);
+
+                const uint32_t posAcc = static_cast<uint32_t>(accessors.size());
+                accessors.push_back({{"bufferView", posView}, {"componentType", 5126}, {"count", positions.size()},
+                    {"type", "VEC3"}, {"min", {pMin[0], pMin[1], pMin[2]}}, {"max", {pMax[0], pMax[1], pMax[2]}}});
+                const uint32_t nrmAcc = static_cast<uint32_t>(accessors.size());
+                accessors.push_back({{"bufferView", nrmView}, {"componentType", 5126}, {"count", normals.size()}, {"type", "VEC3"}});
+                const uint32_t uvAcc = static_cast<uint32_t>(accessors.size());
+                accessors.push_back({{"bufferView", uvView}, {"componentType", 5126}, {"count", uvs.size()}, {"type", "VEC2"}});
+                const uint32_t idxAcc = static_cast<uint32_t>(accessors.size());
+                accessors.push_back({{"bufferView", idxView}, {"componentType", 5125}, {"count", indices.size()}, {"type", "SCALAR"}});
+
+                const uint32_t meshIdx = static_cast<uint32_t>(meshes.size());
+                meshes.push_back({{"name", meshName}, {"primitives", {{
+                    {"attributes", {{"POSITION", posAcc}, {"NORMAL", nrmAcc}, {"TEXCOORD_0", uvAcc}}},
+                    {"indices", idxAcc},
+                    {"material", materialIndex},
+                }}}});
+                nodes.push_back({{"name", meshName}, {"mesh", meshIdx}});
+            };
+
+            const auto appendBox = [&](const char* meshName, float x0, float x1, float y0, float y1, float z0, float z1,
+                uint32_t materialIndex) {
+                std::vector<std::array<float, 3>> pos, nrm;
+                std::vector<std::array<float, 2>> uv;
+                std::vector<uint32_t> idx;
+                const auto pushQuad = [&](std::array<float, 3> v0, std::array<float, 3> v1, std::array<float, 3> v2,
+                    std::array<float, 3> v3, std::array<float, 3> normal) {
+                    const uint32_t base = static_cast<uint32_t>(pos.size());
+                    pos.insert(pos.end(), {v0, v1, v2, v3});
+                    nrm.insert(nrm.end(), {normal, normal, normal, normal});
+                    uv.insert(uv.end(), {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}});
+                    idx.insert(idx.end(), {base, base + 1u, base + 2u, base, base + 2u, base + 3u});
+                };
+                pushQuad({x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, {0.0f, 0.0f, 1.0f});  // +Z
+                pushQuad({x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {0.0f, 0.0f, -1.0f}); // -Z
+                pushQuad({x1, y0, z1}, {x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {1.0f, 0.0f, 0.0f});  // +X
+                pushQuad({x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}, {-1.0f, 0.0f, 0.0f}); // -X
+                pushQuad({x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, {x0, y1, z0}, {0.0f, 1.0f, 0.0f});  // +Y
+                pushQuad({x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}, {0.0f, -1.0f, 0.0f}); // -Y
+                appendMesh(meshName, pos, nrm, uv, idx, materialIndex);
+            };
+
+            const auto appendFrontQuad = [&](const char* meshName, float x0, float x1, float y0, float y1, float z,
+                uint32_t materialIndex) {
+                const std::vector<std::array<float, 3>> pos{{x0, y0, z}, {x1, y0, z}, {x1, y1, z}, {x0, y1, z}};
+                const std::vector<std::array<float, 3>> nrm(4u, {0.0f, 0.0f, 1.0f});
+                const std::vector<std::array<float, 2>> uv{{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+                const std::vector<uint32_t> idx{0u, 1u, 2u, 0u, 2u, 3u};
+                appendMesh(meshName, pos, nrm, uv, idx, materialIndex);
+            };
+
+            appendBox("MirrorFloor", -2.3f, 0.4f, -0.1f, 0.0f, 0.0f, 1.2f, 0u);          // Mesh 0
+            appendBox("GreenBakedWall", -5.4f, -0.8f, 0.0f, 3.0f, -2.2f, -2.0f, 2u);     // Mesh 1 (baked)
+            appendFrontQuad("AlphaCutoutQuad", -3.8f, -0.6f, 0.05f, 2.0f, -0.4f, 3u);    // Mesh 2 (alpha-mask)
+            appendBox("StripedBakedWall", -0.7f, 2.9f, 0.0f, 3.0f, -2.2f, -2.0f, 4u);    // Mesh 3 (baked)
+            appendBox("UnbakedEmissiveBox", 3.1f, 5.8f, 0.0f, 3.0f, -2.2f, -2.0f, 5u);   // Mesh 4 (unbaked)
+            appendBox("RougherFloor", 0.4f, 2.3f, -0.1f, 0.0f, 0.0f, 1.2f, 1u);          // Mesh 5
+
+            const nlohmann::json gltf{
+                {"asset", {{"version", "2.0"}}},
+                {"extensionsUsed", {"KHR_materials_emissive_strength"}},
+                {"scene", 0},
+                {"scenes", {{{"nodes", {0, 1, 2, 3, 4, 5}}}}},
+                {"nodes", nodes},
+                {"meshes", meshes},
+                {"buffers", {{{"uri", "scene.bin"}, {"byteLength", bin.size()}}}},
+                {"bufferViews", bufferViews},
+                {"accessors", accessors},
+                {"images", {
+                    {{"name", "CutoutMask"}, {"uri", "cutout.tga"}},
+                    {{"name", "StripeEmissive"}, {"uri", "stripes.tga"}},
+                }},
+                {"textures", {{{"source", 0}}, {{"source", 1}}}},
+                {"materials", {
+                    {
+                        {"name", "MirrorFloor"},
+                        {"pbrMetallicRoughness", {{"baseColorFactor", {1.0, 1.0, 1.0, 1.0}},
+                            {"metallicFactor", 1.0}, {"roughnessFactor", 0.02}}},
+                    },
+                    {
+                        {"name", "RougherFloor"},
+                        {"pbrMetallicRoughness", {{"baseColorFactor", {1.0, 1.0, 1.0, 1.0}},
+                            {"metallicFactor", 1.0}, {"roughnessFactor", 0.30}}},
+                    },
+                    {
+                        {"name", "GreenWall"},
+                        {"pbrMetallicRoughness", {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}},
+                            {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+                        {"emissiveFactor", {0.02, 1.0, 0.02}},
+                        {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 3.0}}}}},
+                    },
+                    {
+                        {"name", "CutoutOccluder"},
+                        {"pbrMetallicRoughness", {{"baseColorFactor", {0.05, 0.05, 0.3, 1.0}},
+                            {"baseColorTexture", {{"index", 0}}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+                        {"alphaMode", "MASK"},
+                        {"alphaCutoff", 0.5},
+                        {"doubleSided", true},
+                    },
+                    {
+                        {"name", "StripedWall"},
+                        {"pbrMetallicRoughness", {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}},
+                            {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+                        {"emissiveFactor", {1.0, 1.0, 1.0}},
+                        {"emissiveTexture", {{"index", 1}}},
+                        {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 3.0}}}}},
+                    },
+                    {
+                        {"name", "UnbakedEmissive"},
+                        {"pbrMetallicRoughness", {{"baseColorFactor", {0.1, 0.1, 0.1, 1.0}},
+                            {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+                        {"emissiveFactor", {1.0, 0.85, 0.02}},
+                        {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 3.0}}}}},
+                    },
+                }},
+            };
+
+            const std::filesystem::path gltfPath = tmpDir / "phase3_reflections.gltf";
+            const std::string gltfText = gltf.dump();
+            if (!writeBytes(tmpDir / "cutout.tga", cutoutTga.data(), cutoutTga.size()) ||
+                !writeBytes(tmpDir / "stripes.tga", stripesTga.data(), stripesTga.size()) ||
+                !writeBytes(tmpDir / "scene.bin", bin.data(), bin.size()) ||
+                !writeBytes(gltfPath, gltfText.data(), gltfText.size())) {
+                return RHITestResult::fail("Failed to write temporary Phase 3 reflection glTF fixture");
+            }
+
+            scene::SceneDocument document;
+            if (!document.load(gltfPath)) {
+                return RHITestResult::fail("Failed to load Phase 3 reflection glTF fixture: " + document.lastLoadResult().error);
+            }
+
+            const std::filesystem::path greenCardsPath = tmpDir / "green_wall.meshcards";
+            const std::filesystem::path stripedCardsPath = tmpDir / "striped_wall.meshcards";
+            std::string cardLog;
+            if (!writeAnalyticBoxCardsForReflectionTest(greenCardsPath, document, 1, cardLog) ||
+                !writeAnalyticBoxCardsForReflectionTest(stripedCardsPath, document, 3, cardLog)) {
+                return RHITestResult::fail("Failed to write analytic .meshcards for Phase 3 fixture: " + cardLog);
+            }
+
+            RenderWorld world;
+            world.setScene(&document);
+            world.setEnvironment({.enabled = false, .visible = false});
+            auto env = document.worldEnvironment();
+            env.sun.enabled = false;
+            env.moon.enabled = false;
+            env.volumetricFog.enabled = false;
+            if (!world.setWorldEnvironment(env)) {
+                return RHITestResult::fail("Failed to initialize Phase 3 reflection test environment");
+            }
+
+            RenderView view;
+            view.setRenderResolution(width, height);
+            if (!view.setCamera({.eye = {0.0f, 1.0f, 3.2f}, .center = {0.0f, 0.35f, 0.0f}, .up = {0.0f, 1.0f, 0.0f},
+                    .fovDegrees = 50.0f, .nearPlane = 0.05f, .farPlane = 50.0f, .orthographic = false})) {
+                return RHITestResult::fail("Failed to configure Phase 3 reflection camera");
+            }
+
+            RenderGraph graph;
+            const auto edge = [&](std::string_view from, std::string_view src, std::string_view to, std::string_view dst) {
+                return graph.addEdge(makeRenderGraphFieldName(from, src), makeRenderGraphFieldName(to, dst));
+            };
+            const auto cardPathsJson = RenderGraphProperties::array({
+                greenCardsPath.generic_string(),
+                stripedCardsPath.generic_string(),
+            });
+            if (!graph.addNode("VisibilityBufferPass", "VBuffer", {{"visualization", "none"},
+                    {"enableClusterRtx", true}, {"initialLoad", true}}) ||
+                !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {{"materialBinning", false},
+                    {"outputLinear", true}, {"exportLumenReceivers", true}, {"exportLumenSpecular", true}}) ||
+                !graph.addNode("LumenSurfaceCachePass", "SurfaceCache", {{"meshCardPaths", cardPathsJson},
+                    {"atlasSize", 256}, {"tileResolution", 16}, {"shadowedLighting", true},
+                    {"hardwareSunShadows", true}, {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true},
+                    {"objectCardRanges", true}, {"persistentCards", false}})) {
+                return RHITestResult::fail("Failed to construct Phase 3 base render graph");
+            }
+            for (const auto* field : {"visibility", "rasterInfo", "domain", "depth"}) {
+                if (!edge("VBuffer", field, "Deferred", field)) {
+                    return RHITestResult::fail("Failed to wire VBuffer -> Deferred");
+                }
+            }
+            if (!edge("VBuffer", "accelerationStructure", "SurfaceCache", "accelerationStructure")) {
+                return RHITestResult::fail("Failed to wire VBuffer TLAS -> SurfaceCache");
+            }
+
+            const auto addReflNode = [&](const char* nodeName, RenderGraphProperties props) -> bool {
+                props["hardwareRayTracing"] = true;
+                props["heightFog"] = false;
+                props["traceOnly"] = true;
+                props["maxTraceDistance"] = kMaxTraceDistance;
+                props["maxRoughness"] = kMaxRoughness;
+                props["maxRayIntensity"] = kMaxRayIntensity;
+                if (!graph.addNode("LumenReflectionPass", nodeName, std::move(props))) { return false; }
+                if (!edge("VBuffer", "accelerationStructure", nodeName, "accelerationStructure")) { return false; }
+                constexpr std::array surfaceBindings{std::pair{"cards", "cards"}, std::pair{"scene", "cardScene"},
+                    std::pair{"depth", "cardDepth"}, std::pair{"lighting", "cardLighting"}};
+                for (const auto& [src, dst] : surfaceBindings) {
+                    if (!edge("SurfaceCache", src, nodeName, dst)) { return false; }
+                }
+                return edge("Deferred", "lumenPosition", nodeName, "position") &&
+                    edge("Deferred", "lumenNormal", nodeName, "normal") &&
+                    edge("Deferred", "lumenSpecular", nodeName, "specular");
+            };
+
+            if (!addReflNode("ReflectionsTierA", {}) ||
+                !addReflNode("ReflectionsAlphaOnly", {{"hardwareAlphaTest", true}, {"hitLighting", false}}) ||
+                !addReflNode("ReflectionsPhase3Fused", {{"hardwareAlphaTest", true}, {"hitLighting", true},
+                    {"hitLightingRoughnessThreshold", kHitLightingThreshold}}) ||
+                !addReflNode("ReflectionsPhase3Classified", {{"hardwareAlphaTest", true}, {"hitLighting", true},
+                    {"hitLightingRoughnessThreshold", kHitLightingThreshold}, {"classifiedTracing", true}})) {
+                return RHITestResult::fail("Failed to add Phase 3 LumenReflectionPass nodes");
+            }
+
+            constexpr uint64_t rgba32Bytes = pixelCount * 16u;
+            constexpr uint64_t rgba16Bytes = pixelCount * 8u;
+            const std::array outputs{
+                "Deferred.lumenPosition",
+                "Deferred.lumenSpecular",
+                "ReflectionsTierA.reflections",
+                "ReflectionsTierA.trace",
+                "ReflectionsAlphaOnly.reflections",
+                "ReflectionsAlphaOnly.trace",
+                "ReflectionsPhase3Fused.reflections",
+                "ReflectionsPhase3Fused.trace",
+                "ReflectionsPhase3Classified.reflections",
+                "ReflectionsPhase3Classified.trace",
+                "ReflectionsPhase3Fused.bilateralReflections",
+                "ReflectionsPhase3Classified.bilateralReflections",
+            };
+            const std::array<uint64_t, outputs.size()> sizes{
+                rgba32Bytes, rgba16Bytes,
+                rgba16Bytes, rgba32Bytes,
+                rgba16Bytes, rgba32Bytes,
+                rgba16Bytes, rgba32Bytes,
+                rgba16Bytes, rgba32Bytes,
+                rgba16Bytes, rgba16Bytes,
+            };
+            uint64_t totalReadbackBytes = 0;
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                graph.markOutput(outputs[i]);
+                totalReadbackBytes += sizes[i];
+            }
+
+            auto readback = checked(device->createBuffer({.size = totalReadbackBytes,
+                .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback}),
+                "allocate Phase 3 reflection readback");
+
+            RenderGraphExecutor executor;
+            executor.bindRenderView(&view);
+            executor.bindRenderWorld(&world);
+            std::string compileLog;
+            if (!executor.compile(*device, graph, width, height, compileLog)) {
+                return RHITestResult::fail("Compile Phase 3 reflection graph: " + compileLog);
+            }
+
+            checked(executor.execute({.graphicsQueue = graphicsQueue, .recordingWorkerLimit = 1}),
+                "execute Phase 3 reflection graph");
+            checked(executor.waitForSubmittedWork(), "wait for Phase 3 reflection graph");
+
+            bench::GPUCommands capture(*graphicsQueue);
+            checked(capture.initialize(*device), "begin Phase 3 reflection capture");
+            uint64_t copyOffset = 0;
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                auto& resource = *executor.outputResource(outputs[i]);
+                checked(executor.transitionOutput(*capture.commands, outputs[i], ResourceState::TransferSource),
+                    "transition Phase 3 reflection output");
+                checked(capture.commands->copyTextureToBuffer({.texture = resource.texture,
+                    .buffer = checked(readback->slice({copyOffset, sizes[i]}), "Phase 3 readback slice"),
+                    .width = resource.desc.width, .height = resource.desc.height, .depth = resource.desc.depth,
+                    .layerCount = resource.desc.layerCount}), "copy Phase 3 reflection output");
+                copyOffset += sizes[i];
+            }
+            const BufferBarrierDesc host{.buffer = readback.get(),
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+            checked(capture.commands->synchronize({.buffers = {&host, 1}}), "publish Phase 3 readback");
+            checked(capture.submitAndWait(), "submit Phase 3 readback");
+
+            readback->invalidate();
+            const auto* mapped = static_cast<const std::byte*>(readback->map());
+            if (!mapped) { return RHITestResult::fail("Could not map Phase 3 reflection readback"); }
+            std::vector<std::byte> bytes(mapped, mapped + totalReadbackBytes);
+            readback->unmap();
+
+            const auto outputPtr = [&](size_t index) -> const std::byte* {
+                uint64_t off = 0;
+                for (size_t i = 0; i < index; ++i) { off += sizes[i]; }
+                return bytes.data() + off;
+            };
+            const auto readF4 = [](const std::byte* base, size_t p) {
+                std::array<float, 4> v{};
+                std::memcpy(v.data(), base + p * 16u, 16u);
+                return v;
+            };
+            const auto readH4 = [](const std::byte* base, size_t p) {
+                std::array<uint16_t, 4> raw{};
+                std::memcpy(raw.data(), base + p * 8u, 8u);
+                return std::array<float, 4>{decodeHalf(raw[0]), decodeHalf(raw[1]), decodeHalf(raw[2]), decodeHalf(raw[3])};
+            };
+
+            // Verify finite outputs across all reflection and trace buffers.
+            for (size_t idx : {size_t(2), size_t(4), size_t(6), size_t(8), size_t(10), size_t(11)}) {
+                const auto* base = outputPtr(idx);
+                for (size_t p = 0; p < pixelCount; ++p) {
+                    for (float c : readH4(base, p)) {
+                        if (!std::isfinite(c)) {
+                            return RHITestResult::fail(std::string("Non-finite FP16 pixel in ") + outputs[idx]);
+                        }
+                    }
+                }
+            }
+            for (size_t idx : {size_t(3), size_t(5), size_t(7), size_t(9)}) {
+                const auto* base = outputPtr(idx);
+                for (size_t p = 0; p < pixelCount; ++p) {
+                    for (float c : readF4(base, p)) {
+                        if (!std::isfinite(c)) {
+                            return RHITestResult::fail(std::string("Non-finite FP32 trace pixel in ") + outputs[idx]);
+                        }
+                    }
+                }
+            }
+
+            const auto* posBytes = outputPtr(0);
+            const auto* specBytes = outputPtr(1);
+            const auto* tierARefl = outputPtr(2);
+            const auto* tierATrace = outputPtr(3);
+            const auto* alphaRefl = outputPtr(4);
+            const auto* alphaTrace = outputPtr(5);
+            const auto* p3FusedRefl = outputPtr(6);
+            const auto* p3FusedTrace = outputPtr(7);
+            const auto* p3ClassRefl = outputPtr(8);
+            const auto* p3ClassTrace = outputPtr(9);
+            const auto* p3FusedBilat = outputPtr(10);
+            const auto* p3ClassBilat = outputPtr(11);
+
+            if (std::memcmp(p3FusedRefl, p3ClassRefl, rgba16Bytes) != 0 ||
+                std::memcmp(p3FusedTrace, p3ClassTrace, rgba32Bytes) != 0 ||
+                std::memcmp(p3FusedBilat, p3ClassBilat, rgba16Bytes) != 0) {
+                return RHITestResult::fail("Phase 3 HWRT fused and classified reflections diverged");
+            }
+
+            // Zone accumulators.
+            uint32_t holeCount = 0, solidCount = 0, stripeCount = 0, roughBakedCount = 0, unbakedCount = 0;
+            double holeTierAG = 0.0, holeTierAT = 0.0;
+            double holeAlphaG = 0.0, holeAlphaR = 0.0, holeAlphaT = 0.0;
+            uint32_t holeAlphaCacheHits = 0, holeP3HitLightHits = 0;
+            double holeP3G = 0.0, holeP3T = 0.0;
+
+            double solidAlphaG = 0.0, solidAlphaT = 0.0, solidP3G = 0.0, solidP3T = 0.0;
+
+            uint32_t stripeTierACacheHits = 0, stripeP3HitLightHits = 0;
+            uint32_t stripeP3PureRed = 0, stripeP3PureBlue = 0;
+            double stripeTierAContrastSum = 0.0, stripeP3ContrastSum = 0.0;
+
+            uint32_t roughBakedP3CacheHits = 0, roughBakedP3HitLightCount = 0;
+            double roughBakedMaxDiff = 0.0;
+
+            uint32_t unbakedAlphaUncovered = 0, unbakedP3HitLightHits = 0;
+            double unbakedTierASum = 0.0, unbakedAlphaSum = 0.0;
+            double unbakedP3R = 0.0, unbakedP3G = 0.0, unbakedP3B = 0.0;
+
+            for (size_t p = 0; p < pixelCount; ++p) {
+                const auto pos = readF4(posBytes, p);
+                if (pos[3] <= 0.0f || std::abs(pos[1]) > 0.02f || pos[2] < 0.40f || pos[2] > 0.85f) {
+                    continue;
+                }
+                const auto spec = readH4(specBytes, p);
+                const float roughness = spec[3];
+                const auto tA = readF4(tierATrace, p);
+                const auto rA = readH4(tierARefl, p);
+                const auto tAlpha = readF4(alphaTrace, p);
+                const auto rAlpha = readH4(alphaRefl, p);
+                const auto tP3 = readF4(p3FusedTrace, p);
+                const auto rP3 = readH4(p3FusedRefl, p);
+
+                if (roughness < 0.05f && pos[0] >= -2.10f && pos[0] <= -1.85f) {
+                    // Zone 1A: Alpha-mask transparent hole -> Green baked target wall behind quad.
+                    ++holeCount;
+                    holeTierAG += rA[1];
+                    holeTierAT += tA[0];
+                    holeAlphaG += rAlpha[1];
+                    holeAlphaR += rAlpha[0];
+                    holeAlphaT += tAlpha[0];
+                    if (std::lround(tAlpha[1]) == 10 && std::lround(tAlpha[3]) == 3) { ++holeAlphaCacheHits; }
+                    holeP3G += rP3[1];
+                    holeP3T += tP3[0];
+                    if (std::lround(tP3[1]) == 10 && std::lround(tP3[3]) == 5) { ++holeP3HitLightHits; }
+                } else if (roughness < 0.05f && pos[0] >= -1.25f && pos[0] <= -0.75f) {
+                    // Zone 1B: Alpha-mask solid half -> blocked by cutout quad at z = -0.4.
+                    ++solidCount;
+                    solidAlphaG += rAlpha[1];
+                    solidAlphaT += tAlpha[0];
+                    solidP3G += rP3[1];
+                    solidP3T += tP3[0];
+                } else if (roughness < 0.05f && pos[0] >= -0.25f && pos[0] <= 0.30f) {
+                    // Zone 2: Mirror reflecting high-frequency red/blue striped baked wall.
+                    if (std::lround(tA[1]) == 10 && std::lround(tP3[1]) == 10) {
+                        ++stripeCount;
+                        if (std::lround(tA[3]) == 3) { ++stripeTierACacheHits; }
+                        if (std::lround(tP3[3]) == 5) { ++stripeP3HitLightHits; }
+                        stripeTierAContrastSum += std::abs(double(rA[0]) - double(rA[2])) /
+                            std::max(double(rA[0]) + double(rA[2]), 1e-4);
+                        stripeP3ContrastSum += std::abs(double(rP3[0]) - double(rP3[2])) /
+                            std::max(double(rP3[0]) + double(rP3[2]), 1e-4);
+                        if (rP3[0] > 1.0f && rP3[0] > rP3[2] * 3.0f) { ++stripeP3PureRed; }
+                        if (rP3[2] > 1.0f && rP3[2] > rP3[0] * 3.0f) { ++stripeP3PureBlue; }
+                    }
+                } else if (roughness >= 0.25f && pos[0] >= 0.60f && pos[0] <= 1.05f) {
+                    // Zone 3: Rougher surface (>= threshold 0.2) hitting baked striped wall stays on SurfaceCache.
+                    if (std::lround(tA[1]) == 10 && std::lround(tA[3]) == 3) {
+                        ++roughBakedCount;
+                        if (std::lround(tP3[1]) == 10 && std::lround(tP3[3]) == 3) { ++roughBakedP3CacheHits; }
+                        if (std::lround(tP3[3]) == 5) { ++roughBakedP3HitLightCount; }
+                        for (size_t c = 0; c < 3; ++c) {
+                            roughBakedMaxDiff = std::max(roughBakedMaxDiff, std::abs(double(rP3[c]) - double(rA[c])));
+                        }
+                    }
+                } else if (roughness >= 0.25f && pos[0] >= 1.65f && pos[0] <= 2.10f) {
+                    // Zone 4: Rougher surface hitting unbaked emissive box falls back to Hit-Lighting Lite.
+                    if (std::lround(tA[1]) == 10 && std::lround(tA[3]) == 2) {
+                        ++unbakedCount;
+                        unbakedTierASum += double(rA[0]) + double(rA[1]) + double(rA[2]);
+                        unbakedAlphaSum += double(rAlpha[0]) + double(rAlpha[1]) + double(rAlpha[2]);
+                        if (std::lround(tAlpha[1]) == 10 && std::lround(tAlpha[3]) == 2) { ++unbakedAlphaUncovered; }
+                        if (std::lround(tP3[1]) == 10 && std::lround(tP3[3]) == 5) { ++unbakedP3HitLightHits; }
+                        unbakedP3R += rP3[0];
+                        unbakedP3G += rP3[1];
+                        unbakedP3B += rP3[2];
+                    }
+                }
+            }
+
+            if (holeCount < 32u || solidCount < 32u || stripeCount < 64u ||
+                roughBakedCount < 64u || unbakedCount < 32u) {
+                return RHITestResult::fail("Insufficient Phase 3 zone coverage: hole=" + std::to_string(holeCount) +
+                    " solid=" + std::to_string(solidCount) + " stripe=" + std::to_string(stripeCount) +
+                    " roughBaked=" + std::to_string(roughBakedCount) + " unbaked=" + std::to_string(unbakedCount));
+            }
+
+            // Validate Zone 1A/1B: Alpha-masked cutout hole passes through while solid half blocks.
+            const double meanHoleTierAG = holeTierAG / double(holeCount);
+            const double meanHoleTierAT = holeTierAT / double(holeCount);
+            const double meanHoleAlphaG = holeAlphaG / double(holeCount);
+            const double meanHoleAlphaR = holeAlphaR / double(holeCount);
+            const double meanHoleAlphaT = holeAlphaT / double(holeCount);
+            const double meanHoleP3G = holeP3G / double(holeCount);
+            const double meanHoleP3T = holeP3T / double(holeCount);
+            const double meanSolidAlphaG = solidAlphaG / double(solidCount);
+            const double meanSolidAlphaT = solidAlphaT / double(solidCount);
+            const double meanSolidP3G = solidP3G / double(solidCount);
+            const double meanSolidP3T = solidP3T / double(solidCount);
+            if (!(meanHoleTierAT < 1.95 && meanHoleTierAG < 0.25)) {
+                return RHITestResult::fail("Tier A unexpectedly bypassed alpha-masked cutout hole: hitT=" +
+                    std::to_string(meanHoleTierAT) + " green=" + std::to_string(meanHoleTierAG));
+            }
+            if (!(meanHoleAlphaT > 2.35 && meanHoleAlphaG > 1.5 && meanHoleAlphaG > meanHoleAlphaR * 1.5 &&
+                    holeAlphaCacheHits == holeCount)) {
+                return RHITestResult::fail("hardwareAlphaTest=true failed to pass through transparent cutout hole: hitT=" +
+                    std::to_string(meanHoleAlphaT) + " green=" + std::to_string(meanHoleAlphaG) +
+                    " cacheHits=" + std::to_string(holeAlphaCacheHits) + "/" + std::to_string(holeCount));
+            }
+            if (!(meanHoleP3T > 2.35 && meanHoleP3G > 1.5 && holeP3HitLightHits == holeCount)) {
+                return RHITestResult::fail("Phase 3 alpha+hitLighting failed through cutout hole: hitT=" +
+                    std::to_string(meanHoleP3T) + " green=" + std::to_string(meanHoleP3G) +
+                    " hitLightHits=" + std::to_string(holeP3HitLightHits) + "/" + std::to_string(holeCount));
+            }
+            if (!(meanSolidAlphaT < 1.95 && meanSolidAlphaG < 0.25 && meanSolidP3T < 1.95 && meanSolidP3G < 0.25)) {
+                return RHITestResult::fail("Alpha-masked solid half failed to block reflection rays: alphaHitT=" +
+                    std::to_string(meanSolidAlphaT) + " alphaG=" + std::to_string(meanSolidAlphaG) +
+                    " p3HitT=" + std::to_string(meanSolidP3T) + " p3G=" + std::to_string(meanSolidP3G));
+            }
+
+            // Validate Zone 2: Mirror (< threshold 0.2) resolves crisp high-frequency textured Hit-Lighting Lite.
+            const double meanTierAContrast = stripeTierAContrastSum / double(stripeCount);
+            const double meanP3Contrast = stripeP3ContrastSum / double(stripeCount);
+            if (stripeTierACacheHits != stripeCount || stripeP3HitLightHits != stripeCount ||
+                stripeP3PureRed < 16u || stripeP3PureBlue < 16u || !(meanP3Contrast > meanTierAContrast + 0.30)) {
+                return RHITestResult::fail("Mirror Hit-Lighting Lite failed high-frequency stripe resolution: tierACache=" +
+                    std::to_string(stripeTierACacheHits) + "/" + std::to_string(stripeCount) +
+                    " p3HitLight=" + std::to_string(stripeP3HitLightHits) + "/" + std::to_string(stripeCount) +
+                    " pureRed=" + std::to_string(stripeP3PureRed) + " pureBlue=" + std::to_string(stripeP3PureBlue) +
+                    " contrast " + std::to_string(meanTierAContrast) + " -> " + std::to_string(meanP3Contrast));
+            }
+
+            // Validate Zone 3: Rougher surface (>= threshold 0.2) on baked wall stays strictly on SurfaceCache.
+            if (roughBakedP3CacheHits != roughBakedCount || roughBakedP3HitLightCount != 0u || !(roughBakedMaxDiff <= 0.02)) {
+                return RHITestResult::fail("Rougher surface (>= threshold) did not stay on SurfaceCache path: cacheHits=" +
+                    std::to_string(roughBakedP3CacheHits) + "/" + std::to_string(roughBakedCount) +
+                    " unexpectedHitLight=" + std::to_string(roughBakedP3HitLightCount) +
+                    " maxDiff=" + std::to_string(roughBakedMaxDiff));
+            }
+
+            // Validate Zone 4: Unbaked emissive box (!bValidSurfaceCache) falls back to Hit-Lighting Lite.
+            const double meanUnbakedTierA = unbakedTierASum / double(unbakedCount);
+            const double meanUnbakedAlpha = unbakedAlphaSum / double(unbakedCount);
+            const double meanUnbakedP3R = unbakedP3R / double(unbakedCount);
+            const double meanUnbakedP3G = unbakedP3G / double(unbakedCount);
+            const double meanUnbakedP3B = unbakedP3B / double(unbakedCount);
+            if (!(meanUnbakedTierA < 0.05 && meanUnbakedAlpha < 0.05 && unbakedAlphaUncovered == unbakedCount)) {
+                return RHITestResult::fail("Unbaked box unexpectedly emitted radiance without hitLighting: tierA=" +
+                    std::to_string(meanUnbakedTierA) + " alphaOnly=" + std::to_string(meanUnbakedAlpha));
+            }
+            if (unbakedP3HitLightHits != unbakedCount ||
+                !(meanUnbakedP3R > 1.2 && meanUnbakedP3G > 1.0 && meanUnbakedP3B < 0.5)) {
+                return RHITestResult::fail("Unbaked emissive box failed Hit-Lighting Lite fallback: hitLight=" +
+                    std::to_string(unbakedP3HitLightHits) + "/" + std::to_string(unbakedCount) +
+                    " rgb=(" + std::to_string(meanUnbakedP3R) + "," + std::to_string(meanUnbakedP3G) + "," +
+                    std::to_string(meanUnbakedP3B) + ")");
+            }
+
+            if (validation.failed()) {
+                return RHITestResult::fail("Phase 3 HWRT reflection Vulkan validation: " + validation.snapshot().dump());
+            }
+
+            return RHITestResult::pass("Verified Phase 3 HWRT reflection alpha-mask + Hit-Lighting Lite (hole hitT " +
+                std::to_string(meanHoleTierAT) + "->" + std::to_string(meanHoleAlphaT) + " green " +
+                std::to_string(meanHoleTierAG) + "->" + std::to_string(meanHoleAlphaG) +
+                ", solid hitT=" + std::to_string(meanSolidP3T) + ", stripeContrast " +
+                std::to_string(meanTierAContrast) + "->" + std::to_string(meanP3Contrast) +
+                " red=" + std::to_string(stripeP3PureRed) + " blue=" + std::to_string(stripeP3PureBlue) +
+                ", roughSurfaceCache=" + std::to_string(roughBakedP3CacheHits) + "/" + std::to_string(roughBakedCount) +
+                ", unbakedFallbackRGB=(" + std::to_string(meanUnbakedP3R) + "," + std::to_string(meanUnbakedP3G) + "," +
+                std::to_string(meanUnbakedP3B) + "))");
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenReflectionHWRTHitLightingAndAlphaMaskTest);
 } // namespace
 } // namespace metallic::tests

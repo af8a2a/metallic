@@ -31,6 +31,7 @@ namespace {
 constexpr uint64_t kUpdateABI = 0x4c554d454e05000full;
 constexpr uint64_t kRadianceCacheTraceABI = 0x4c554d454e050011ull;
 constexpr uint64_t kRadianceCacheHardwareTraceABI = 0x4c554d454e050013ull;
+constexpr uint64_t kRadianceCacheHardwareMaterialTraceABI = 0x4c554d454e050014ull;
 constexpr uint64_t kCompactMarkABI = 0x4c554d454e050010ull;
 constexpr uint64_t kPriorityABI = 0x4c554d454e05000dull;
 constexpr uint64_t kExtraMarkABI = 0x4c554d454e050009ull;
@@ -157,6 +158,18 @@ static_assert(sizeof(HardwareRadianceCacheTraceParams) == 224 &&
     alignof(HardwareRadianceCacheTraceParams) == 8 &&
     offsetof(HardwareRadianceCacheTraceParams, hwScene) == 0 &&
     offsetof(HardwareRadianceCacheTraceParams, trace) == 64);
+
+struct alignas(16) HardwareMaterialRadianceCacheTraceParams {
+    ShaderLumenHardwareTraceBindings hwScene;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+    RadianceCacheTraceParams trace;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(HardwareMaterialRadianceCacheTraceParams) == 304 &&
+    alignof(HardwareMaterialRadianceCacheTraceParams) == 16 &&
+    offsetof(HardwareMaterialRadianceCacheTraceParams, hwScene) == 0 &&
+    offsetof(HardwareMaterialRadianceCacheTraceParams, hwMaterial) == 64 &&
+    offsetof(HardwareMaterialRadianceCacheTraceParams, trace) == 144);
 
 struct RadianceCacheLayout {
     uint32_t gridResolution = 48;
@@ -303,6 +316,10 @@ public:
     {
         return lumenHardwareTraceSceneDependency(hardwareRayTracingEnabled());
     }
+    SceneStreamingRequirements sceneResourcesRequired(const RenderGraphCompileContext&) const override
+    {
+        return lumenHardwareTraceSceneResourcesRequired(hardwareRayTracingEnabled() && hardwareAlphaTestEnabled());
+    }
     Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
         RenderGraphResourceRequestBuilder& builder, std::string& log) override
     {
@@ -318,9 +335,15 @@ private:
         const auto prop = properties().find("hardwareRayTracing");
         return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
     }
+    bool hardwareAlphaTestEnabled() const
+    {
+        const auto prop = properties().find("hardwareAlphaTest");
+        return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
+    }
     Device* device_ = nullptr;
     RadianceCacheLayout layout_;
     bool hardwareRayTracing_ = false;
+    bool hardwareAlphaTest_ = false;
     bool compactProbeAtlas_ = false;
     bool progressiveAccumulation_ = false;
     bool sparseContinuation_ = false;
@@ -469,6 +492,12 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
     };
     const auto hwrt = validateBool("hardwareRayTracing");
     if (!hwrt) { return makeError(hwrt.error()); }
+    const auto hwAlphaTest = validateBool("hardwareAlphaTest");
+    if (!hwAlphaTest) { return makeError(hwAlphaTest.error()); }
+    if (*hwAlphaTest && !*hwrt) {
+        log = "Lumen Radiance Cache hardwareAlphaTest requires hardwareRayTracing=true";
+        return makeError(Error::InvalidArgument);
+    }
     if (*hwrt) {
         if (auto result = validateLumenHardwareTraceCapabilities(context.device, log); !result) {
             return result;
@@ -517,6 +546,7 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
     device_ = context.device;
     layout_ = *layout;
     hardwareRayTracing_ = *hwrt;
+    hardwareAlphaTest_ = *hwAlphaTest;
     compactProbeAtlas_ = *compact;
     progressiveAccumulation_ = *progressive;
     sparseContinuation_ = *sparse;
@@ -604,14 +634,19 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
         }
         traceDefines.push_back({"METALLIC_LUMEN_WRC_HWRT", "1"});
         std::vector<const char*> traceCapabilities;
-        appendLumenHardwareTraceShaderOptions(*device_, traceDefines, traceCapabilities);
+        appendLumenHardwareTraceShaderOptions(*device_, traceDefines, traceCapabilities,
+            /*allowPositionFetch=*/true, /*allowAlphaMask=*/hardwareAlphaTest_, /*allowHitLighting=*/false);
+        const ParameterABI traceAbi = hardwareAlphaTest_
+            ? parameterAbi<HardwareMaterialRadianceCacheTraceParams>(kRadianceCacheHardwareMaterialTraceABI)
+            : parameterAbi<HardwareRadianceCacheTraceParams>(kRadianceCacheHardwareTraceABI);
         if (auto result = ShaderRegistry::instance().getComputeKernel(*device_,
                 {.moduleName = trace, .entryPointName = "lumenRadianceCacheTraceMain",
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders",
                     .capabilities = traceCapabilities,
                     .macroDefines = traceDefines},
-                {.parameters = parameterAbi<HardwareRadianceCacheTraceParams>(kRadianceCacheHardwareTraceABI),
-                    .debugName = "lumenRadianceCacheTraceMainHWRT"}, trace_, log); !result) {
+                {.parameters = traceAbi,
+                    .debugName = hardwareAlphaTest_ ? "lumenRadianceCacheTraceMainHWRTAlphaMask" : "lumenRadianceCacheTraceMainHWRT"},
+                trace_, log); !result) {
             return result;
         }
     } else {
@@ -883,10 +918,20 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         if (sparseContinuation_) {
             hwScene->cardLighting = cardDirectRadiance;
         }
-        const auto encodedHw = writer.encode(HardwareRadianceCacheTraceParams{*hwScene, traceParams, 0u},
-            kRadianceCacheHardwareTraceABI);
-        if (!encodedHw) { return makeError(encodedHw.error()); }
-        hwTraceEncoded = *encodedHw;
+        if (hardwareAlphaTest_) {
+            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &sky);
+            if (!hwMaterial) { return makeError(hwMaterial.error()); }
+            const auto encodedHw = writer.encode(
+                HardwareMaterialRadianceCacheTraceParams{*hwScene, *hwMaterial, traceParams, 0u},
+                kRadianceCacheHardwareMaterialTraceABI);
+            if (!encodedHw) { return makeError(encodedHw.error()); }
+            hwTraceEncoded = *encodedHw;
+        } else {
+            const auto encodedHw = writer.encode(HardwareRadianceCacheTraceParams{*hwScene, traceParams, 0u},
+                kRadianceCacheHardwareTraceABI);
+            if (!encodedHw) { return makeError(encodedHw.error()); }
+            hwTraceEncoded = *encodedHw;
+        }
     }
     std::vector<EncodedParameters> filterBatchParams;
     filterBatchParams.reserve(filterBatchCount);
