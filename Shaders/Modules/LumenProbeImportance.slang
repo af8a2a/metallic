@@ -8,12 +8,26 @@ using Metallic;
 
 namespace Metallic.Lumen
 {
+static const uint kScreenDataGroupSize = 8u;
+static const uint kScreenDataElementCount = kScreenDataGroupSize * kScreenDataGroupSize;
+#if defined(METALLIC_LUMEN_TRACE_RESOLUTION_16)
+static const uint kImportanceTraceResolution = 16u;
+#else
 static const uint kImportanceTraceResolution = 8u;
+#endif
 static const uint kImportanceTraceCount = kImportanceTraceResolution * kImportanceTraceResolution;
 static const uint kImportanceUniformLevel = 1u;
 static const float kImportanceMinPDFToTrace = 0.1f;
+static const float kSpatialFilterDisocclusionMaxFrames = 4.0f;
+static const float kSpatialFilterDisocclusionFraction = 0.4f;
 
-groupshared ThreeBandSHVector brdfSphericalHarmonics[kImportanceTraceCount * 2u];
+#if defined(METALLIC_LUMEN_STRUCTURED_IMPORTANCE_SAMPLING)
+// UE6 1x LDS in-place power-of-two reduction (64 slots instead of 128).
+groupshared ThreeBandSHVector brdfSphericalHarmonics[kScreenDataElementCount];
+#endif
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+groupshared float sharedDisocclusionPixels[kScreenDataElementCount];
+#endif
 groupshared uint numSphericalHarmonics;
 groupshared uint2 raysToRefine[kImportanceTraceCount * 2u];
 groupshared uint numRaysToSubdivide;
@@ -44,6 +58,11 @@ ThreeBandSHVector addProbeSH(ThreeBandSHVector a, ThreeBandSHVector b)
     return a;
 }
 
+uint roundUpToPowerOfTwo(uint value)
+{
+    return value <= 1u ? 1u : (1u << (uint(firstbithigh(value - 1u)) + 1u));
+}
+
 // UE GetWorldPositionFromScreenUV. Metallic's position guide already stores linear view depth.
 float3 probeWorldPositionAtUV(ViewCameraConstants camera, float2 jitter, float2 screenUV, float sceneDepth)
 {
@@ -59,13 +78,95 @@ float3 probeWorldPositionAtUV(ViewCameraConstants camera, float2 jitter, float2 
     return camera.eye.xyz + forward * sceneDepth + right * offset.x + up * offset.y;
 }
 
-// UE 5.7.4 ScreenProbeComputeBRDFProbabilityDensityFunctionCS, opaque hemispherical receivers.
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+float4 getFootprintBilinearCustomWeights(float2 fraction, float4 customWeights)
+{
+    float4 weights;
+    weights.x = (1.0f - fraction.x) * (1.0f - fraction.y);
+    weights.y = fraction.x * (1.0f - fraction.y);
+    weights.z = (1.0f - fraction.x) * fraction.y;
+    weights.w = fraction.x * fraction.y;
+    return weights * customWeights;
+}
+
+bool isProbeFootprintPixelDisoccluded(ViewConstants view, uint2 extent, uint2 pixel, float3 pixelWorldPosition,
+    float3 worldNormal, ResourceHandle<Texture2D<float4>> previousPositionHandle, uint hasPreviousPosition,
+    ResourceHandle<Texture2D<float>> previousTemporalStateHandle,
+    ResourceHandle<Texture2D<float4>> previousTemporalGeometryHandle, uint disocclusionHistoryValid)
+{
+    if (disocclusionHistoryValid == 0u) {
+        return true;
+    }
+    float3 previousWorldPosition = pixelWorldPosition;
+    if (hasPreviousPosition != 0u) {
+        float4 prevSurface = resolveUniform(previousPositionHandle).Load(int3(pixel, 0));
+        if (prevSurface.w <= 0.0f) {
+            return true;
+        }
+        previousWorldPosition = prevSurface.xyz;
+    }
+    ViewCameraConstants previousCamera = view.previous;
+    float3 previousForward = ScenePath.cameraForwardFrom(previousCamera.eye, previousCamera.center);
+    float reprojectedSceneDepth = dot(previousWorldPosition - previousCamera.eye.xyz, previousForward);
+    float2 historyScreenUV;
+    if (reprojectedSceneDepth < previousCamera.clipOrtho.x || reprojectedSceneDepth > previousCamera.clipOrtho.y
+        || !ScenePath.projectWorldToUv(previousWorldPosition, previousCamera.eye, previousCamera.center,
+            previousCamera.upProjection, previousCamera.viewport, previousCamera.clipOrtho, historyScreenUV)) {
+        return true;
+    }
+    historyScreenUV -= view.jitter.zw / float2(extent);
+    if (any(historyScreenUV < 0.0f) || any(historyScreenUV > 1.0f)) {
+        return true;
+    }
+    float2 historyCoord = clamp(historyScreenUV * float2(extent) - 0.5f, float2(0.0f), float2(extent - 1u));
+    int2 p00 = int2(floor(historyCoord));
+    int2 maxCoord = int2(extent) - 1;
+    int2 p10 = min(p00 + int2(1, 0), maxCoord);
+    int2 p01 = min(p00 + int2(0, 1), maxCoord);
+    int2 p11 = min(p00 + int2(1, 1), maxCoord);
+    float2 fraction = frac(historyCoord);
+
+    Texture2D<float4> previousTemporalGeometry = resolveUniform(previousTemporalGeometryHandle);
+    float4 geometry00 = previousTemporalGeometry.Load(int3(p00, 0));
+    float4 geometry10 = previousTemporalGeometry.Load(int3(p10, 0));
+    float4 geometry01 = previousTemporalGeometry.Load(int3(p01, 0));
+    float4 geometry11 = previousTemporalGeometry.Load(int3(p11, 0));
+    float4 historyDepths = float4(geometry00.w, geometry10.w, geometry01.w, geometry11.w);
+    float4 depthDiff = abs(historyDepths - reprojectedSceneDepth);
+    float3 viewDir = normalize(view.current.eye.xyz - pixelWorldPosition);
+    float depthThreshold = 0.01f / clamp(saturate(dot(viewDir, worldNormal)), 0.1f, 1.0f);
+    float4 depthWeights = select(historyDepths > 0.0f && depthDiff < reprojectedSceneDepth * depthThreshold, 1.0f, 0.0f);
+    float4 normalWeights = select(float4(dot(geometry00.xyz, worldNormal), dot(geometry10.xyz, worldNormal),
+        dot(geometry01.xyz, worldNormal), dot(geometry11.xyz, worldNormal)) < 0.7071067811865476f, 0.0f, 1.0f);
+    float4 historyWeights = getFootprintBilinearCustomWeights(fraction, depthWeights) * normalWeights;
+    float4 visibilityWeights = select(historyWeights > 0.01f, 1.0f, 0.0f);
+    if (!any(visibilityWeights > 0.0f)) {
+        return true;
+    }
+    float4 finalWeights = getFootprintBilinearCustomWeights(fraction, visibilityWeights);
+    Texture2D<float> previousTemporalState = resolveUniform(previousTemporalStateHandle);
+    float4 prevAges = float4(
+        previousTemporalState.Load(int3(p00, 0)),
+        previousTemporalState.Load(int3(p10, 0)),
+        previousTemporalState.Load(int3(p01, 0)),
+        previousTemporalState.Load(int3(p11, 0)));
+    float numFramesAccumulated = dot(prevAges + 1.0f, finalWeights) / max(dot(finalWeights, 1.0f), 0.00001f);
+    return numFramesAccumulated < kSpatialFilterDisocclusionMaxFrames;
+}
+#endif
+
+// UE6 ScreenProbeGatherScreenDataCS, opaque hemispherical receivers with 1x LDS reduction and optional disocclusion.
 // A full 8x8 workgroup calls this for one valid probe.
 public void lumenEvaluateProbeBrdfPdf(Texture2D<float4> position, Texture2D<float4> normal,
-    ViewCameraConstants camera, float2 viewJitter, uint2 extent, uint2 probePixel, uint2 lane,
-    uint downsampleFactor, out ThreeBandSHVector brdfPdf)
+    ViewConstants view, uint2 extent, uint2 probePixel, uint2 lane, uint downsampleFactor,
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+    ResourceHandle<Texture2D<float4>> previousPosition, ResourceHandle<Texture2D<float>> previousTemporalState,
+    ResourceHandle<Texture2D<float4>> previousTemporalGeometry, uint hasPreviousPosition,
+    uint disocclusionHistoryValid, out float outProbeDisocclusion,
+#endif
+    out ThreeBandSHVector brdfPdf)
 {
-    uint threadIndex = lane.y * kImportanceTraceResolution + lane.x;
+    uint threadIndex = lane.y * kScreenDataGroupSize + lane.x;
     if (threadIndex == 0u) {
         numSphericalHarmonics = 0u;
     }
@@ -73,8 +174,8 @@ public void lumenEvaluateProbeBrdfPdf(Texture2D<float4> position, Texture2D<floa
 
     float2 invExtent = 1.0f / float2(extent);
     float2 screenUV = (float2(probePixel) + 0.5f) * invExtent;
-    float2 threadOffset = ((float2(lane) + 0.5f) / float(kImportanceTraceResolution) * 2.0f - 1.0f) * float(downsampleFactor);
-    bool centerSample = all(lane == kImportanceTraceResolution / 2u);
+    float2 threadOffset = ((float2(lane) + 0.5f) / float(kScreenDataGroupSize) * 2.0f - 1.0f) * float(downsampleFactor);
+    bool centerSample = all(lane == kScreenDataGroupSize / 2u);
     if (centerSample) {
         threadOffset = 0.0f;
     }
@@ -83,54 +184,64 @@ public void lumenEvaluateProbeBrdfPdf(Texture2D<float4> position, Texture2D<floa
     pixelScreenUV = clamp(pixelScreenUV, float2(0.0f), float2(extent - 1u) * invExtent);
     // Keep the known-valid center pixel when the viewport-edge UV rounds down on conversion.
     uint2 pixel = centerSample ? probePixel : uint2(pixelScreenUV * float2(extent));
-    float pixelSceneDepth = position.Load(int3(pixel, 0)).w;
+    float4 pixelSurface = position.Load(int3(pixel, 0));
+    float pixelSceneDepth = pixelSurface.w;
     // Metallic clears the receiver guide where there is no opaque surface.
     if (pixelSceneDepth > 0.0f) {
         float3 worldNormal = normalize(normal.Load(int3(pixel, 0)).xyz);
-        float3 pixelPosition = probeWorldPositionAtUV(camera, viewJitter, pixelScreenUV, pixelSceneDepth);
+        float3 pixelPosition = probeWorldPositionAtUV(view.current, view.jitter.xy, pixelScreenUV, pixelSceneDepth);
         float4 pixelPlane = float4(worldNormal, dot(worldNormal, pixelPosition));
         float probeSceneDepth = position.Load(int3(probePixel, 0)).w;
-        float3 probeWorldPosition = probeWorldPositionAtUV(camera, viewJitter, screenUV, probeSceneDepth);
+        float3 probeWorldPosition = probeWorldPositionAtUV(view.current, view.jitter.xy, screenUV, probeSceneDepth);
 
         float planeDistance = abs(dot(float4(probeWorldPosition, -1.0f), pixelPlane));
         float relativeDepthDifference = planeDistance / probeSceneDepth;
         float depthWeight = exp2(-10000.0f * (relativeDepthDifference * relativeDepthDifference));
-        if (depthWeight > 0.1f || centerSample) {
+        if (depthWeight > 0.01f || centerSample) {
             uint index;
             InterlockedAdd(numSphericalHarmonics, 1u, index);
+#if defined(METALLIC_LUMEN_STRUCTURED_IMPORTANCE_SAMPLING)
             brdfSphericalHarmonics[index] = calcDiffuseTransferSH3(worldNormal, 1.0f);
+#endif
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+            bool disoccluded = isProbeFootprintPixelDisoccluded(view, extent, pixel, pixelSurface.xyz, worldNormal,
+                previousPosition, hasPreviousPosition, previousTemporalState, previousTemporalGeometry,
+                disocclusionHistoryValid);
+            sharedDisocclusionPixels[index] = disoccluded ? 1.0f : 0.0f;
+#endif
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint numSHToAccumulate = numSphericalHarmonics;
-    uint offset = 0u;
-    while (numSHToAccumulate > 1u) {
-        uint threadBaseIndex = threadIndex * 4u;
-        if (threadBaseIndex < numSHToAccumulate) {
-            ThreeBandSHVector pdf = brdfSphericalHarmonics[threadBaseIndex + offset];
-            if (threadBaseIndex + 1u < numSHToAccumulate) {
-                pdf = addProbeSH(pdf, brdfSphericalHarmonics[threadBaseIndex + 1u + offset]);
-            }
-            if (threadBaseIndex + 2u < numSHToAccumulate) {
-                pdf = addProbeSH(pdf, brdfSphericalHarmonics[threadBaseIndex + 2u + offset]);
-            }
-            if (threadBaseIndex + 3u < numSHToAccumulate) {
-                pdf = addProbeSH(pdf, brdfSphericalHarmonics[threadBaseIndex + 3u + offset]);
-            }
-            brdfSphericalHarmonics[threadIndex + offset + numSHToAccumulate] = pdf;
+    uint numElementsToAccumulate = roundUpToPowerOfTwo(numSphericalHarmonics);
+    while (numElementsToAccumulate > 1u) {
+        numElementsToAccumulate >>= 1u;
+        if (threadIndex < numElementsToAccumulate && threadIndex + numElementsToAccumulate < numSphericalHarmonics) {
+#if defined(METALLIC_LUMEN_STRUCTURED_IMPORTANCE_SAMPLING)
+            brdfSphericalHarmonics[threadIndex] = addProbeSH(
+                brdfSphericalHarmonics[threadIndex],
+                brdfSphericalHarmonics[threadIndex + numElementsToAccumulate]);
+#endif
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+            sharedDisocclusionPixels[threadIndex] += sharedDisocclusionPixels[threadIndex + numElementsToAccumulate];
+#endif
         }
-        offset += numSHToAccumulate;
-        numSHToAccumulate = (numSHToAccumulate + 3u) / 4u;
         GroupMemoryBarrierWithGroupSync();
     }
 
-    float normalizeWeight = 1.0f / float(numSphericalHarmonics);
-    ThreeBandSHVector pdf = brdfSphericalHarmonics[offset];
+    brdfPdf = (ThreeBandSHVector)0;
+#if defined(METALLIC_LUMEN_STRUCTURED_IMPORTANCE_SAMPLING)
+    float normalizeWeight = numSphericalHarmonics > 0u ? (1.0f / float(numSphericalHarmonics)) : 0.0f;
+    ThreeBandSHVector pdf = numSphericalHarmonics > 0u ? brdfSphericalHarmonics[0] : (ThreeBandSHVector)0;
     // Preserve UE's PF_R16F BRDF buffer precision with Metallic's structured buffer.
     brdfPdf.v0 = f16tof32(f32tof16(pdf.v0 * normalizeWeight));
     brdfPdf.v1 = f16tof32(f32tof16(pdf.v1 * normalizeWeight));
     brdfPdf.v2 = f16tof32(f32tof16(pdf.v2 * normalizeWeight));
+#endif
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+    outProbeDisocclusion = (numSphericalHarmonics > 0u &&
+        sharedDisocclusionPixels[0] >= float(numSphericalHarmonics) * kSpatialFilterDisocclusionFraction) ? 1.0f : 0.0f;
+#endif
 }
 
 uint2 packRaySortInfo(uint2 texelCoord, uint level, float pdf)

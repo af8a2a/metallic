@@ -619,16 +619,16 @@ public:
             !streamerContract->hasUndeclaredImplicitAccesses || streamerContract->conservativeReason.empty()) {
             return RHITestResult::fail("StreamerSubsystem missing explicit ProviderOwned conservative externalDomainContract()");
         }
-        // Verify LumenRadianceCachePass declares indirection history as graph-owned temporal fields!
+        // Verify LumenRadianceCachePass declares allocatedProbeData history as graph-owned temporal fields!
         {
             auto rcPass = builtin_pass::createLumenRadianceCachePass();
             const auto refl = rcPass->reflect({.width = 64, .height = 64});
-            const auto* prevInd = refl.findField("previousIndirection", RenderGraphFieldVisibility::Input);
-            const auto* savedInd = refl.findField("savedIndirection", RenderGraphFieldVisibility::Output);
-            if (!prevInd || !prevInd->isTemporal() || !prevInd->temporal.graphOwnedHistory ||
-                prevInd->temporal.frameOffset != -1 || !savedInd || !savedInd->isTemporal() ||
-                !savedInd->temporal.graphOwnedHistory) {
-                return RHITestResult::fail("LumenRadianceCachePass did not declare previousIndirection/savedIndirection as graph-owned temporal history");
+            const auto* prevAlloc = refl.findField("previousAllocatedProbeData", RenderGraphFieldVisibility::Input);
+            const auto* currAlloc = refl.findField("allocatedProbeData", RenderGraphFieldVisibility::Output);
+            if (!prevAlloc || !prevAlloc->isTemporal() || !prevAlloc->temporal.graphOwnedHistory ||
+                prevAlloc->temporal.frameOffset != -1 || !currAlloc || !currAlloc->isTemporal() ||
+                !currAlloc->temporal.graphOwnedHistory) {
+                return RHITestResult::fail("LumenRadianceCachePass did not declare previousAllocatedProbeData/allocatedProbeData as graph-owned temporal history");
             }
         }
         if (auto err = checkPassContract(builtin_pass::createNrdDenoisePass(),

@@ -15,7 +15,8 @@ struct LumenRadianceCacheUpdateParams
     ResourceHandle<StructuredBuffer<LumenRadianceCacheClipmap>> clipmaps;
     ResourceHandle<StructuredBuffer<LumenRadianceCacheClipmap>> previousClipmaps;
     ResourceHandle<RWStructuredBuffer<uint>> indirection;
-    ResourceHandle<RWStructuredBuffer<uint>> previousIndirection;
+    ResourceHandle<StructuredBuffer<uint2>> previousAllocatedProbeData;
+    ResourceHandle<RWStructuredBuffer<uint2>> allocatedProbeData;
     ResourceHandle<RWStructuredBuffer<uint>> freeList;
     ResourceHandle<RWStructuredBuffer<uint2>> probeFrames;
     ResourceHandle<RWStructuredBuffer<uint>> updateState;
@@ -31,6 +32,9 @@ struct LumenRadianceCacheUpdateParams
     uint probeResolution;
     float3 cameraPosition;
     uint historyFirstFrame;
+    uint maxProbesToTrace;
+    uint tempProbeCapacity;
+    uint filterBatchCount;
 };
 
 struct LumenCompactRadianceCacheMarkParams
@@ -43,8 +47,10 @@ struct LumenCompactRadianceCacheMarkParams
 struct LumenRadianceCachePriorityParams
 {
     ResourceHandle<RWStructuredBuffer<uint>> updateState;
+    ResourceHandle<RWStructuredBuffer<uint>> indirectArgs;
     uint probeTraceBudget;
     uint globalLightingChanged;
+    uint maxProbes;
 };
 
 struct LumenExtraRadianceCacheMarkParams
@@ -79,13 +85,15 @@ static const uint kEffectivePriorityBudget = 30u;
 static const uint kGlobalLightingChange = 31u;
 static const uint kUpdateStateCount = 34u;
 
-// UE 5.7.4 LumenRadianceCacheUpdate.ush and LumenRadianceCache.cpp defaults.
+// UE6 LumenRadianceCacheUpdate.ush and LumenRadianceCache.cpp defaults.
 static const uint kNeverTraced = 0u;
 static const uint kDownsampledTraceCost = 1u;
 static const uint kNormalTraceCost = 4u;
-static const uint kSupersampledTraceCost = 16u;
 static const uint kKeepCachedProbesFrames = 8u;
 static const float kDownsampleDistanceSq = 40.0f * 40.0f;
+static const uint kGenerateTilesDispatchOffset = 0u;
+static const uint kAllocatedProbeDispatchOffset = 3u;
+static const uint kFilterDispatchOffset = 9u;
 
 uint cacheGridCellCount(LumenRadianceCacheUpdateParams params)
 {
@@ -106,18 +114,12 @@ bool cacheCellInBounds(int3 cell, uint gridResolution)
     return all(cell >= 0) && all(cell < int(gridResolution));
 }
 
-uint getProbeTraceCost(float3 cameraPosition, float3 probeWorldPosition, float supersampleDistanceSq)
+uint getProbeTraceCost(float3 cameraPosition, float3 probeWorldPosition)
 {
-    // GetDistanceToCameraFromViewVector, perspective branch.
-    float cameraDistance = length(cameraPosition - probeWorldPosition);
-    float distanceFromCameraSq = cameraDistance * cameraDistance;
-    if (distanceFromCameraSq >= kDownsampleDistanceSq) {
-        return kDownsampledTraceCost;
-    }
-    if (distanceFromCameraSq < supersampleDistanceSq) {
-        return kSupersampledTraceCost;
-    }
-    return kNormalTraceCost;
+    // UE6 LumenRadianceCacheUpdate.ush GetProbeTraceCost (Level 0 downsampled or Level 1 normal).
+    float3 toCamera = cameraPosition - probeWorldPosition;
+    float distanceFromCameraSq = dot(toCamera, toCamera);
+    return distanceFromCameraSq >= kDownsampleDistanceSq ? kDownsampledTraceCost : kNormalTraceCost;
 }
 
 uint priorityBucketIndex(uint lastTracedFrame, uint lastUsedFrame, uint clipmapIndex)
@@ -132,7 +134,7 @@ uint priorityBucketIndex(uint lastTracedFrame, uint lastUsedFrame, uint clipmapI
     return bucketIndex;
 }
 
-// UE ClearProbeIndirectionCS and ClearRadianceCacheUpdateResourcesCS.
+// UE6 ClearProbeIndirectionCS (full 3D cold-start/reset) + ClearRadianceCacheUpdateResourcesCS.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lumenClearRadianceCacheUpdateMain(uint3 thread : SV_DispatchThreadID)
@@ -142,7 +144,45 @@ void lumenClearRadianceCacheUpdateMain(uint3 thread : SV_DispatchThreadID)
     if (index < cacheGridCellCount(params)) {
         resolveUniform(params.indirection)[index] = kLumenRadianceInvalidProbe;
     }
-    if (index < kUpdateStateCount && (index >= kTraceProbeCount || params.historyValid == 0u)) {
+    if (index < params.maxProbes) {
+        resolveUniform(params.allocatedProbeData)[index] = uint2(0u);
+    }
+    if (index < kUpdateStateCount) {
+        resolveUniform(params.updateState)[index] = 0u;
+    }
+}
+
+// UE6 ClearProbeIndirectionCS (CLEAR_VALID_ONLY=1): sparse 1D clear of only previously allocated cells.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lumenClearValidIndirectionMain(uint3 thread : SV_DispatchThreadID)
+{
+    LumenRadianceCacheUpdateParams params = getParameters<LumenRadianceCacheUpdateParams>();
+    uint probeIndex = thread.x;
+    uint allocatedProbes = min(resolveUniform(params.updateState)[kProbeAllocator], params.maxProbes);
+    if (probeIndex >= allocatedProbes) {
+        return;
+    }
+    LumenAllocatedProbeData probeData = decodeLumenAllocatedProbeData(
+        resolveUniform(params.previousAllocatedProbeData)[probeIndex]);
+    if (probeData.valid) {
+        uint address = lumenRadianceIndirectionAddress(probeData.probeCoord, probeData.clipmapIndex,
+            params.gridResolution, params.clipmapCount);
+        resolveUniform(params.indirection)[address] = kLumenRadianceInvalidProbe;
+    }
+}
+
+// UE6 ClearRadianceCacheUpdateResourcesCS + clear current temporal allocatedProbeData slot.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lumenClearRadianceCacheStateMain(uint3 thread : SV_DispatchThreadID)
+{
+    LumenRadianceCacheUpdateParams params = getParameters<LumenRadianceCacheUpdateParams>();
+    uint index = thread.x;
+    if (index < params.maxProbes) {
+        resolveUniform(params.allocatedProbeData)[index] = uint2(0u);
+    }
+    if (index >= kTraceProbeCount && index < kUpdateStateCount) {
         resolveUniform(params.updateState)[index] = 0u;
     }
 }
@@ -227,48 +267,50 @@ void lumenMarkCompactRadianceCacheProbesMain(uint3 thread : SV_DispatchThreadID)
     }
 }
 
-// UE UpdateCacheForUsedProbesCS, retaining positions still used or younger than
-// the cache lifetime and returning all other physical slots to the free list.
+// UE6 UpdateCacheForUsedProbesCS (1D sparse over AllocatedProbeData), retaining
+// positions still used or younger than the cache lifetime and freeing all other slots.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lumenRemapRadianceCacheProbesMain(uint3 thread : SV_DispatchThreadID)
 {
     LumenRadianceCacheUpdateParams params = getParameters<LumenRadianceCacheUpdateParams>();
-    if (params.historyValid == 0u || thread.x >= cacheGridCellCount(params)) {
+    uint probeIndex = thread.x;
+    RWStructuredBuffer<uint> state = resolveUniform(params.updateState);
+    if (params.historyValid == 0u || probeIndex >= min(state[kProbeAllocator], params.maxProbes)) {
         return;
     }
-    uint lastProbe = resolveUniform(params.previousIndirection)[thread.x];
-    if (lastProbe == kLumenRadianceInvalidProbe) {
+    LumenAllocatedProbeData probeData = decodeLumenAllocatedProbeData(
+        resolveUniform(params.previousAllocatedProbeData)[probeIndex]);
+    if (!probeData.valid) {
         return;
     }
-    uint clipmapIndex;
-    uint3 lastCell = cacheCellForAddress(thread.x, params, clipmapIndex);
-    float3 worldPosition = lumenRadianceProbeWorldPosition(lastCell, resolveUniform(params.previousClipmaps)[clipmapIndex]);
+    uint clipmapIndex = probeData.clipmapIndex;
+    float3 worldPosition = lumenRadianceProbeWorldPosition(probeData.probeCoord,
+        resolveUniform(params.previousClipmaps)[clipmapIndex]);
     int3 cell = int3(floor(lumenRadianceProbeCoordFloat(worldPosition, resolveUniform(params.clipmaps)[clipmapIndex])));
     RWStructuredBuffer<uint> indirection = resolveUniform(params.indirection);
-    RWStructuredBuffer<uint> state = resolveUniform(params.updateState);
     if (cacheCellInBounds(cell, params.gridResolution)) {
         uint address = lumenRadianceIndirectionAddress(uint3(cell), clipmapIndex, params.gridResolution, params.clipmapCount);
         uint marker = indirection[address];
         RWStructuredBuffer<uint2> probeFrames = resolveUniform(params.probeFrames);
-        uint2 frames = probeFrames[lastProbe];
+        uint2 frames = probeFrames[probeIndex];
         if (marker == kLumenRadianceUsedProbe || params.frameNumber - frames.y < kKeepCachedProbesFrames) {
             if (marker == kLumenRadianceUsedProbe) {
                 frames.y = params.frameNumber;
-                probeFrames[lastProbe] = frames;
+                probeFrames[probeIndex] = frames;
                 InterlockedAdd(state[kReusedMarkedProbes], 1u);
             }
-            indirection[address] = lastProbe;
+            indirection[address] = probeIndex;
             return;
         }
     }
     uint freeIndex;
     InterlockedAdd(state[kFreeListCount], 1u, freeIndex);
-    resolveUniform(params.freeList)[freeIndex] = lastProbe;
+    resolveUniform(params.freeList)[freeIndex] = probeIndex;
     InterlockedAdd(state[kEvictedProbes], 1u);
 }
 
-// UE AllocateUsedProbesCS, persistent cache permutation.
+// UE6 AllocateUsedProbesCS, persistent cache permutation with AllocatedProbeData caching.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lumenAllocateRadianceCacheProbesMain(uint3 thread : SV_DispatchThreadID)
@@ -313,13 +355,28 @@ void lumenAllocateRadianceCacheProbesMain(uint3 thread : SV_DispatchThreadID)
     LumenRadianceCacheClipmap clipmap = resolveUniform(params.clipmaps)[clipmapIndex];
     float3 worldPosition = lumenRadianceProbeWorldPosition(cell, clipmap);
     uint bucket = priorityBucketIndex(frames.x, frames.y, clipmapIndex);
-    InterlockedAdd(state[kPriorityHistogram + bucket], getProbeTraceCost(params.cameraPosition, worldPosition, clipmap.traceSettings.w));
+    uint traceCost = getProbeTraceCost(params.cameraPosition, worldPosition);
+    InterlockedAdd(state[kPriorityHistogram + bucket], traceCost);
     if (bucket == 0u) {
         InterlockedAdd(state[kMinNewTraceCost], kDownsampledTraceCost);
     }
+    LumenAllocatedProbeData allocatedData;
+    allocatedData.probeCoord = cell;
+    allocatedData.clipmapIndex = clipmapIndex;
+    allocatedData.priorityBucketIndex = bucket;
+    allocatedData.probeTraceCost = traceCost;
+    allocatedData.valid = true;
+    resolveUniform(params.allocatedProbeData)[probeIndex] = encodeLumenAllocatedProbeData(allocatedData);
 }
 
-// UE SelectMaxPriorityBucketCS.
+void writeCacheDispatch(RWStructuredBuffer<uint> indirectArgs, uint offset, uint x, uint y, uint z)
+{
+    indirectArgs[offset] = x;
+    indirectArgs[offset + 1u] = y;
+    indirectArgs[offset + 2u] = z;
+}
+
+// UE6 SelectMaxPriorityBucketCS + DispatchAllocatedProbesIndirectArgs setup.
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void lumenSelectRadianceCachePriorityMain()
@@ -343,31 +400,29 @@ void lumenSelectRadianceCachePriorityMain()
     state[kLastBucketBudget] = lastBucketBudget;
     state[kEffectivePriorityBudget] = params.probeTraceBudget;
     state[kGlobalLightingChange] = params.globalLightingChanged;
+    uint allocatedProbes = min(state[kProbeAllocator], params.maxProbes);
+    writeCacheDispatch(resolveUniform(params.indirectArgs), kAllocatedProbeDispatchOffset,
+        (allocatedProbes + 63u) / 64u, 1u, 1u);
 }
 
-// UE AllocateProbeTracesCS. Newly mapped slots are always traced before a
-// consumer can sample them, with reference downsampling when over budget.
+// UE6 AllocateProbeTracesCS (1D sparse over AllocatedProbeData) with MaxProbesToTrace clamp.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lumenSelectRadianceCacheTraceProbesMain(uint3 thread : SV_DispatchThreadID)
 {
     LumenRadianceCacheUpdateParams params = getParameters<LumenRadianceCacheUpdateParams>();
-    if (thread.x >= cacheGridCellCount(params)) {
-        return;
-    }
-    uint probeIndex = resolveUniform(params.indirection)[thread.x];
-    if (probeIndex >= params.maxProbes) {
-        return;
-    }
-    uint clipmapIndex;
-    uint3 cell = cacheCellForAddress(thread.x, params, clipmapIndex);
-    LumenRadianceCacheClipmap clipmap = resolveUniform(params.clipmaps)[clipmapIndex];
-    float3 worldPosition = lumenRadianceProbeWorldPosition(cell, clipmap);
-    uint probeCost = getProbeTraceCost(params.cameraPosition, worldPosition, clipmap.traceSettings.w);
-    RWStructuredBuffer<uint2> probeFrames = resolveUniform(params.probeFrames);
-    uint2 frames = probeFrames[probeIndex];
-    uint bucket = priorityBucketIndex(frames.x, frames.y, clipmapIndex);
+    uint probeIndex = thread.x;
     RWStructuredBuffer<uint> state = resolveUniform(params.updateState);
+    if (probeIndex >= min(state[kProbeAllocator], params.maxProbes)) {
+        return;
+    }
+    LumenAllocatedProbeData probeData = decodeLumenAllocatedProbeData(
+        resolveUniform(params.allocatedProbeData)[probeIndex]);
+    if (!probeData.valid) {
+        return;
+    }
+    uint bucket = probeData.priorityBucketIndex;
+    uint probeCost = probeData.probeTraceCost;
     uint maxBucket = state[kMaxUpdateBucket];
     if (bucket > maxBucket) {
         return;
@@ -389,27 +444,26 @@ void lumenSelectRadianceCacheTraceProbesMain(uint3 thread : SV_DispatchThreadID)
     InterlockedAdd(state[kSelectedTraceCost], probeCost);
     uint traceIndex;
     InterlockedAdd(state[kTraceProbeCount], 1u, traceIndex);
-    // UE PackProbeTraceData, LumenRadianceCacheTracingCommon.ush.
-    uint packedTrace = (clipmapIndex << 24u) | probeIndex;
-    packedTrace |= forceDownsample ? 1u << 31u : 0u;
+    if (traceIndex < params.maxProbesToTrace) {
+        LumenRadianceCacheClipmap clipmap = resolveUniform(params.clipmaps)[probeData.clipmapIndex];
+        float3 worldPosition = lumenRadianceProbeWorldPosition(probeData.probeCoord, clipmap);
+        // UE6 PackProbeTraceData, LumenRadianceCacheTracingCommon.ush.
+        uint packedTrace = (probeData.clipmapIndex << 24u) | probeIndex;
+        packedTrace |= forceDownsample ? 1u << 31u : 0u;
+        RWStructuredBuffer<uint2> probeFrames = resolveUniform(params.probeFrames);
+        uint2 frames = probeFrames[probeIndex];
 #if defined(METALLIC_LUMEN_WRC_HISTORY)
-    if (frames.x < params.historyFirstFrame) {
-        packedTrace |= kLumenRadianceResetDirectionHistory;
-    }
+        if (frames.x < params.historyFirstFrame) {
+            packedTrace |= kLumenRadianceResetDirectionHistory;
+        }
 #endif
-    resolveUniform(params.traceData)[traceIndex] = float4(worldPosition, asfloat(packedTrace));
-    frames.x = params.frameNumber;
-    probeFrames[probeIndex] = frames;
+        resolveUniform(params.traceData)[traceIndex] = float4(worldPosition, asfloat(packedTrace));
+        frames.x = params.frameNumber;
+        probeFrames[probeIndex] = frames;
+    }
 }
 
-void writeCacheDispatch(RWStructuredBuffer<uint> indirectArgs, uint offset, uint x, uint y, uint z)
-{
-    indirectArgs[offset] = x;
-    indirectArgs[offset + 1u] = y;
-    indirectArgs[offset + 2u] = z;
-}
-
-// UE SetupProbeIndirectArgsCS, restricting arguments to the directional-radiance path.
+// UE6 SetupProbeIndirectArgsCS: 1D GenerateUniformProbeTraceTilesCS + chunked TempRadianceAtlas batches.
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void lumenSetupRadianceCacheDispatchMain()
@@ -417,32 +471,44 @@ void lumenSetupRadianceCacheDispatchMain()
     LumenRadianceCacheUpdateParams params = getParameters<LumenRadianceCacheUpdateParams>();
     RWStructuredBuffer<uint> state = resolveUniform(params.updateState);
     state[kFreeListCount] = uint(clamp(asint(state[kFreeListCount]), 0, int(params.maxProbes)));
-    state[kProbeAllocator] = min(state[kProbeAllocator], params.maxProbes);
-    uint traceProbeCount = state[kTraceProbeCount];
+    uint allocatedProbes = min(state[kProbeAllocator], params.maxProbes);
+    state[kProbeAllocator] = allocatedProbes;
+    uint traceProbeCount = min(state[kTraceProbeCount], params.maxProbesToTrace);
+    state[kTraceProbeCount] = traceProbeCount;
     RWStructuredBuffer<uint> indirectArgs = resolveUniform(params.indirectArgs);
     uint filterGroups = (params.probeResolution + 7u) / 8u;
     uint borderGroups = (params.probeResolution + 2u + 7u) / 8u;
-    writeCacheDispatch(indirectArgs, 0u, 1u, 1u, traceProbeCount);
-    writeCacheDispatch(indirectArgs, 3u, filterGroups, filterGroups, traceProbeCount);
-    writeCacheDispatch(indirectArgs, 6u, borderGroups, borderGroups, traceProbeCount);
+    writeCacheDispatch(indirectArgs, kGenerateTilesDispatchOffset, (traceProbeCount + 63u) / 64u, 1u, 1u);
+    writeCacheDispatch(indirectArgs, kAllocatedProbeDispatchOffset, (allocatedProbes + 63u) / 64u, 1u, 1u);
+    for (uint batch = 0u; batch < params.filterBatchCount; ++batch) {
+        uint batchStart = batch * params.tempProbeCapacity;
+        uint batchProbes = traceProbeCount > batchStart
+            ? min(traceProbeCount - batchStart, params.tempProbeCapacity)
+            : 0u;
+        writeCacheDispatch(indirectArgs, kFilterDispatchOffset + batch * 6u, filterGroups, filterGroups, batchProbes);
+        writeCacheDispatch(indirectArgs, kFilterDispatchOffset + batch * 6u + 3u, borderGroups, borderGroups, batchProbes);
+    }
 }
 
-// Materialize UE ExtractRadianceCacheState's indirection rollover in the
-// graph's persistent previous grid.
+// Sparse 1D freshness mask for progressive/continuation history modes: hides stale probes
+// from Filter and downstream Gather while AllocatedProbeData preserves full residency.
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void lumenSaveRadianceCacheIndirectionMain(uint3 thread : SV_DispatchThreadID)
+void lumenMaskStaleRadianceCacheIndirectionMain(uint3 thread : SV_DispatchThreadID)
 {
     LumenRadianceCacheUpdateParams params = getParameters<LumenRadianceCacheUpdateParams>();
-    if (thread.x < cacheGridCellCount(params)) {
-        RWStructuredBuffer<uint> indirection = resolveUniform(params.indirection);
-        uint probeIndex = indirection[thread.x];
-        resolveUniform(params.previousIndirection)[thread.x] = probeIndex;
-#if defined(METALLIC_LUMEN_WRC_HISTORY)
-        if (probeIndex < params.maxProbes &&
-            resolveUniform(params.probeFrames)[probeIndex].x < params.historyFirstFrame) {
-            indirection[thread.x] = kLumenRadianceInvalidProbe;
-        }
-#endif
+    uint probeIndex = thread.x;
+    if (probeIndex >= min(resolveUniform(params.updateState)[kProbeAllocator], params.maxProbes)) {
+        return;
+    }
+    LumenAllocatedProbeData probeData = decodeLumenAllocatedProbeData(
+        resolveUniform(params.allocatedProbeData)[probeIndex]);
+    if (!probeData.valid) {
+        return;
+    }
+    if (resolveUniform(params.probeFrames)[probeIndex].x < params.historyFirstFrame) {
+        uint address = lumenRadianceIndirectionAddress(probeData.probeCoord, probeData.clipmapIndex,
+            params.gridResolution, params.clipmapCount);
+        resolveUniform(params.indirection)[address] = kLumenRadianceInvalidProbe;
     }
 }

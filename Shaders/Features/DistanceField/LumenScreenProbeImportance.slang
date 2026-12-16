@@ -39,6 +39,12 @@ struct LumenScreenProbeImportanceParams
     uint rayDirectionFrameIndex;
     uint historyValid;
     SamplerHandle cacheSampler;
+    ResourceHandle<Texture2D<float4>> previousPosition;
+    ResourceHandle<Texture2D<float>> previousTemporalState;
+    ResourceHandle<Texture2D<float4>> previousTemporalGeometry;
+    ResourceHandle<RWStructuredBuffer<float>> probeDisocclusion;
+    uint hasPreviousPosition;
+    uint disocclusionHistoryValid;
 };
 
 bool resolveImportanceProbe(LumenScreenProbeImportanceParams params, uint3 group, out uint probeIndex)
@@ -69,12 +75,28 @@ void lumenComputeProbeBrdfPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_Grou
     uint probeIndex;
     if (!resolveImportanceProbe(params, group, probeIndex)) { return; }
     uint2 probePixel = resolveUniform(params.probePositions)[probeIndex];
-    if (probePixel.x == kLumenInvalidProbe) { return; }
+    if (probePixel.x == kLumenInvalidProbe) {
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+        if (all(lane.xy == 0u)) {
+            resolveUniform(params.probeDisocclusion)[probeIndex] = 0.0f;
+        }
+#endif
+        return;
+    }
     ViewConstants view = resolveUniform(params.view)[0];
     ThreeBandSHVector pdf;
-    lumenEvaluateProbeBrdfPdf(resolveUniform(params.position), resolveUniform(params.normal), view.current,
-        view.jitter.xy, params.viewSize, probePixel, lane.xy, kLumenProbeDownsampleFactor, pdf);
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+    float probeDisocclusion = 0.0f;
+#endif
+    lumenEvaluateProbeBrdfPdf(resolveUniform(params.position), resolveUniform(params.normal), view,
+        params.viewSize, probePixel, lane.xy, kLumenProbeDownsampleFactor,
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+        params.previousPosition, params.previousTemporalState, params.previousTemporalGeometry,
+        params.hasPreviousPosition, params.disocclusionHistoryValid, probeDisocclusion,
+#endif
+        pdf);
     if (all(lane.xy == 0u)) {
+#if defined(METALLIC_LUMEN_STRUCTURED_IMPORTANCE_SAMPLING)
         RWStructuredBuffer<float> output = resolveUniform(params.brdfPdf);
         uint base = probeIndex * 9u;
         [unroll]
@@ -83,14 +105,19 @@ void lumenComputeProbeBrdfPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_Grou
             output[base + coefficient + 4u] = pdf.v1[coefficient];
         }
         output[base + 8u] = pdf.v2;
+#endif
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+        resolveUniform(params.probeDisocclusion)[probeIndex] = probeDisocclusion;
+#endif
     }
 }
 
-groupshared float sharedLightingPdf[64 * 4];
+static const uint kLightingPdfTraceCount = kLumenProbeTraceResolution * kLumenProbeTraceResolution;
+groupshared float sharedLightingPdf[kLightingPdfTraceCount * 2u];
 
-// UE 5.7.4 LumenScreenProbeImportanceSampling.usf, incoming-lighting history and PDF.
+// UE6 LumenScreenProbeImportanceSampling.usf, incoming-lighting history and PDF (cross-res gather/trace mapping).
 [shader("compute")]
-[numthreads(8, 8, 1)]
+[numthreads(kLumenProbeTraceResolution, kLumenProbeTraceResolution, 1)]
 void lumenComputeProbeLightingPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
 {
     LumenScreenProbeImportanceParams params = getParameters<LumenScreenProbeImportanceParams>();
@@ -115,6 +142,8 @@ void lumenComputeProbeLightingPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_
                 float2 invViewSize = 1.0f / float2(params.viewSize);
                 float2 historyProbeCoord = (historyScreenUV - (float2(jitter) + 0.5f) * invViewSize)
                     / (float(kLumenProbeDownsampleFactor) * invViewSize);
+                // History radiance is stored at gather octahedron resolution (8x8); map from trace resolution.
+                const uint2 historyTexel = (lane.xy * kLumenProbeGatherResolution) / kLumenProbeTraceResolution;
                 float3 normal = normalize(resolveUniform(params.normal).Load(int3(probePixel, 0)).xyz);
                 float4 plane = float4(normal, dot(receiver.xyz, normal));
                 StructuredBuffer<float4> historyGeometry = resolveUniform(params.previousGeometry);
@@ -130,7 +159,7 @@ void lumenComputeProbeLightingPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_
                             float planeDistance = abs(dot(float4(geometry.xyz, -1), plane));
                             float relativeDepthDifference = planeDistance / receiver.w;
                             float positionWeight = exp2(-10000.0f * (relativeDepthDifference * relativeDepthDifference)) > .1f ? 1.0f : 0.0f;
-                            lighting += unpackLumenFilteredProbeRadiance(historyRadiance[lumenProbeGatherAddress(neighborIndex, lane.xy)])
+                            lighting += unpackLumenFilteredProbeRadiance(historyRadiance[lumenProbeGatherAddress(neighborIndex, historyTexel)])
                                 * positionWeight;
                             historyWeight += positionWeight;
                         }
@@ -147,7 +176,7 @@ void lumenComputeProbeLightingPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_
         uint2 screenTileCoord = lumenScreenTileCoord(probePixel, params.probeSize, params.frameIndex);
         float2 center = lumenProbeBlueNoiseVec2(resolveUniform(params.blueNoiseVec2), screenTileCoord,
             params.rayDirectionFrameIndex);
-        float3 direction = lumenEquiAreaSphericalMapping((float2(lane.xy) + center) / 8.0f);
+        float3 direction = lumenEquiAreaSphericalMapping((float2(lane.xy) + center) / float(kLumenProbeTraceResolution));
         LumenRadianceCacheInputs cache = {resolveUniform(params.cacheIndirection), resolveUniform(params.cacheClipmaps),
             resolveUniform(params.cacheRadiance), resolveUniform(params.cacheSampler)};
         LumenRadianceCacheCoverage coverage = getLumenRadianceCacheCoverage(cache, receiver.xyz);
@@ -161,10 +190,10 @@ void lumenComputeProbeLightingPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_
     }
 
     float pdf = WorkingColor::toXYZ(lighting).y;
-    uint threadIndex = lane.y * 8u + lane.x;
+    uint threadIndex = lane.y * kLumenProbeTraceResolution + lane.x;
     sharedLightingPdf[threadIndex] = pdf;
     GroupMemoryBarrierWithGroupSync();
-    uint count = 64u;
+    uint count = kLightingPdfTraceCount;
     uint offset = 0u;
     while (count > 1u) {
         uint base = threadIndex * 4u;
@@ -185,7 +214,7 @@ void lumenComputeProbeLightingPdfMain(uint3 group : SV_GroupID, uint3 lane : SV_
 }
 
 [shader("compute")]
-[numthreads(8, 8, 1)]
+[numthreads(kLumenProbeTraceResolution, kLumenProbeTraceResolution, 1)]
 void lumenGenerateStructuredProbeRaysMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
 {
     LumenScreenProbeImportanceParams params = getParameters<LumenScreenProbeImportanceParams>();

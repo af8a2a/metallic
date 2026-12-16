@@ -6177,12 +6177,10 @@ public:
                         sawStreamerPub = true;
                     }
                     if (res.ownership == RenderGraphResourceOwnership::TemporalOwned &&
-                        (res.name.find("indirection") != std::string::npos ||
-                         res.name.find("Indirection") != std::string::npos)) {
+                        res.name.find("allocatedProbeData") != std::string::npos) {
                         const uint64_t backing = res.memory.backingAllocationId != 0
                             ? res.memory.backingAllocationId : res.memory.allocationId;
-                        const bool isWrite = res.name.find("savedIndirection") != std::string::npos ||
-                            res.producerName == "RadianceCache";
+                        const bool isWrite = res.producerName == "RadianceCache";
                         if (frame == 0 && isWrite) {
                             savedVersionF0 = res.versionId;
                             savedBackingF0 = backing;
@@ -6195,7 +6193,7 @@ public:
             }
             if (!sawStreamerPub || savedVersionF0 == 0 || savedVersionF1 <= savedVersionF0 ||
                 prevVersionF1 != savedVersionF0 || savedBackingF0 == 0) {
-                return RHITestResult::fail("Part A: LumenRadianceCache temporal indirection traceability or Streamer ProviderOwned publication failed (savedF0=" +
+                return RHITestResult::fail("Part A: LumenRadianceCache temporal allocatedProbeData traceability or Streamer ProviderOwned publication failed (savedF0=" +
                     std::to_string(savedVersionF0) + " prevF1=" + std::to_string(prevVersionF1) +
                     " savedF1=" + std::to_string(savedVersionF1) + " streamer=" + std::to_string(sawStreamerPub) + ")");
             }

@@ -546,17 +546,39 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     return compileComposite(*device_, optionEnabled("roughSpecular"), composite_, log);
 }
 
+constexpr uint32_t kReflectionCompactionTilesWaveOps = 16u;
+
+uint32_t selectReflectionWaveOpSize(const DeviceCapabilities& caps)
+{
+    // ComputeKernel does not enable ALLOW_VARYING_SUBGROUP_SIZE, so Vulkan compute
+    // stages execute with the device default subgroupSize (prefer 32, also support 64).
+    if (!caps.computeSubgroupBallotArithmetic || !caps.computeSubgroupShuffle) { return 0u; }
+    uint32_t waveSize = 0u;
+    if (caps.subgroupSize == 32u) {
+        waveSize = 32u;
+    } else if (caps.subgroupSize == 64u) {
+        waveSize = 64u;
+    } else {
+        return 0u;
+    }
+    const bool boundsValid = (caps.minSubgroupSize == 0u && caps.maxSubgroupSize == 0u) ||
+        (caps.minSubgroupSize <= waveSize && caps.maxSubgroupSize >= waveSize);
+    const uint32_t requiredSubgroups =
+        (kReflectionCompactionTilesWaveOps * kReflectionTileSize * kReflectionTileSize) / waveSize;
+    if (!boundsValid || caps.maxComputeWorkgroupSubgroups < requiredSubgroups) { return 0u; }
+    return waveSize;
+}
+
 Result<> LumenReflectionPass::compileClassifiedTracing(const std::vector<SlangMacroDefine>& traceDefines, std::string& log)
 {
     auto& registry = ShaderRegistry::instance();
     const auto caps = device_->capabilities();
     std::vector<SlangMacroDefine> scheduleDefines;
     if (halfResolution()) { scheduleDefines.push_back(kDownsample2X); }
-    // UE's wave permutation assigns 16 tiles to one 1024-lane group.
-    if (caps.subgroupSize == 32u && caps.minSubgroupSize == 32u && caps.maxComputeWorkgroupSubgroups >= 32u &&
-        caps.computeSubgroupBallotArithmetic && caps.computeSubgroupShuffle) {
-        scheduleDefines.push_back({"METALLIC_LUMEN_REFLECTION_WAVE_OPS", "1"});
-    }
+    // UE6 WAVE_OP_WAVE_SIZE = 0 | 32 | 64: 16 tiles (1024 lanes) per compaction group on Wave32/Wave64.
+    const uint32_t waveOpSize = selectReflectionWaveOpSize(caps);
+    scheduleDefines.push_back({"METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE",
+        waveOpSize == 64u ? "64" : (waveOpSize == 32u ? "32" : "0")});
     const auto schedule = [&](const char* entry, const char* label, ComputeKernel& kernel) {
         return registry.getComputeKernel(*device_,
             {.moduleName = kScheduleModule, .entryPointName = entry,

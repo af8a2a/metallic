@@ -3,7 +3,7 @@ module LumenTemporalGather;
 import ShaderCore;
 import ParameterRoot;
 import ScenePathMath;
-#if defined(METALLIC_LUMEN_DITHER_HISTORY) || defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+#if defined(METALLIC_LUMEN_DITHER_HISTORY) || defined(METALLIC_LUMEN_SHORT_RANGE_AO) || defined(METALLIC_LUMEN_HISTORY_FIX)
 import LumenProbeMath;
 #endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
@@ -13,7 +13,7 @@ import LumenShortRangeAOComposite;
 
 using Metallic;
 using Metallic.ScenePath;
-#if defined(METALLIC_LUMEN_DITHER_HISTORY) || defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+#if defined(METALLIC_LUMEN_DITHER_HISTORY) || defined(METALLIC_LUMEN_SHORT_RANGE_AO) || defined(METALLIC_LUMEN_HISTORY_FIX)
 using Metallic.Lumen;
 #endif
 
@@ -60,6 +60,10 @@ struct LumenTemporalGatherParams
 #else
     uint shortRangeAOPadding;
 #endif
+    ResourceHandle<ScalarTexture> temporalHistoryState;
+    ResourceHandle<FullPrecisionTexture> temporalHistoryGeometry;
+    uint publishTemporalHistory;
+    uint temporalHistoryPadding;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> roughSpecular;
     ResourceHandle<Texture2D<float4>> previousRoughSpecular;
@@ -67,6 +71,44 @@ struct LumenTemporalGatherParams
     ResourceHandle<DiffuseTexture> currentRoughSpecular;
 #endif
 };
+
+#if defined(METALLIC_LUMEN_HISTORY_FIX)
+struct LumenHistoryFixParams
+{
+    ResourceHandle<Texture2D<float4>> tempDiffuse;
+    ResourceHandle<Texture2D<float4>> position;
+    ResourceHandle<Texture2D<float4>> normal;
+    ResourceHandle<Texture2D<float4>> directColor;
+    ResourceHandle<Texture2D<float4>> indirectDiffuse;
+    ResourceHandle<Texture2D<float4>> diffuseAlbedo;
+    ResourceHandle<Texture2D<float>> sceneDepth;
+    ResourceHandle<DiffuseTexture> indirectOutput;
+    ResourceHandle<FullPrecisionTexture> color;
+    ResourceHandle<DiffuseTexture> currentDiffuse;
+    ResourceHandle<ScalarTexture> screenHistoryDepth;
+    ResourceHandle<FullPrecisionTexture> screenHistoryColor;
+    uint width;
+    uint height;
+    uint frameIndex;
+    uint publishScreenTraceHistory;
+    uint hasDiffuseAlbedo;
+    uint historyFixNumSamplePairs;
+    float maxFramesAccumulated;
+    float historyFixNumFrames;
+    float historyFixKernelRadius;
+    float historyFixDepthWeightScale;
+    ResourceHandle<Texture2D<uint>> tempShortRangeAO;
+    ResourceHandle<PackedShortRangeAOTexture> shortRangeAO;
+    ResourceHandle<PackedShortRangeAOTexture> currentShortRangeAO;
+    uint padding0;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    ResourceHandle<Texture2D<float4>> tempRoughSpecular;
+    ResourceHandle<DiffuseTexture> roughSpecularOutput;
+    ResourceHandle<DiffuseTexture> currentRoughSpecular;
+    uint padding1;
+#endif
+};
+#endif
 
 static const float kLumenHistoryDistanceThreshold = 0.01f;
 static const float kLumenHistoryNormalCosThreshold = 0.7071067811865476f;
@@ -451,7 +493,9 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
     Texture2D<float4> position = resolveUniform(params.position);
     Texture2D<float4> normal = resolveUniform(params.normal);
     Texture2D<float4> indirectDiffuse = resolveUniform(params.indirectDiffuse);
+#if !defined(METALLIC_LUMEN_HISTORY_FIX)
     Texture2D<float4> directColor = resolveUniform(params.directColor);
+#endif
     float4 surface = position.Load(texel);
     float3 surfaceNormal = surface.w > 0.0f ? normalize(normal.Load(texel).xyz) : 0.0f;
     float4 newDiffuseLighting = indirectDiffuse.Load(texel);
@@ -502,12 +546,34 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         }
     }
 
-    DiffuseTexture indirectOutput = resolveUniform(params.indirectOutput);
-    FullPrecisionTexture color = resolveUniform(params.color);
     ScalarTexture historyWeight = resolveUniform(params.historyWeight);
     DiffuseTexture currentDiffuse = resolveUniform(params.currentDiffuse);
     FullPrecisionTexture currentGeometry = resolveUniform(params.currentGeometry);
     float3 storedDiffuse = quantizeHistoryLighting(outDiffuseIndirect, randomScalar);
+    float packedState = packHistoryState(outFastUpdateAmount, newNumFramesAccumulated, params.maxFramesAccumulated);
+    historyWeight[thread.xy] = outHistoryWeight;
+#if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
+    resolveUniform(params.fastUpdateAmount)[thread.xy] = outFastUpdateAmount;
+#endif
+    currentDiffuse[thread.xy] = float4(storedDiffuse, packedState);
+    currentGeometry[thread.xy] = float4(surfaceNormal, surface.w);
+    if (params.publishTemporalHistory != 0u) {
+        float4 unusedFastUpdate;
+        float storedAge = unpackHistoryState(packedState.xxxx, params.maxFramesAccumulated, unusedFastUpdate).x;
+        resolveUniform(params.temporalHistoryState)[thread.xy] = surface.w > 0.0f ? storedAge : 0.0f;
+        resolveUniform(params.temporalHistoryGeometry)[thread.xy] = float4(surfaceNormal, surface.w);
+    }
+#if defined(METALLIC_LUMEN_HISTORY_FIX)
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    float3 storedRoughSpecular = quantizeHistoryLighting(-min(-outRoughSpecular, 0.0f), randomScalar);
+    resolveUniform(params.currentRoughSpecular)[thread.xy] = float4(storedRoughSpecular, 0.0f);
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+    resolveUniform(params.currentShortRangeAO)[thread.xy] = packSharedShortRangeAO(outShortRangeAO);
+#endif
+#else
+    DiffuseTexture indirectOutput = resolveUniform(params.indirectOutput);
+    FullPrecisionTexture color = resolveUniform(params.color);
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     float3 storedRoughSpecular = quantizeHistoryLighting(-min(-outRoughSpecular, 0.0f), randomScalar);
     resolveUniform(params.roughSpecularOutput)[thread.xy] = float4(storedRoughSpecular, 0.0f);
@@ -535,11 +601,178 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         resolveUniform(params.screenHistoryDepth)[thread.xy] = resolveUniform(params.sceneDepth).Load(texel);
         resolveUniform(params.screenHistoryColor)[thread.xy] = sceneColor;
     }
-    historyWeight[thread.xy] = outHistoryWeight;
-#if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
-    resolveUniform(params.fastUpdateAmount)[thread.xy] = outFastUpdateAmount;
 #endif
-    currentDiffuse[thread.xy] = float4(storedDiffuse, packHistoryState(outFastUpdateAmount, newNumFramesAccumulated,
-        params.maxFramesAccumulated));
-    currentGeometry[thread.xy] = float4(surfaceNormal, surface.w);
 }
+
+#if defined(METALLIC_LUMEN_HISTORY_FIX)
+// UE6 FastMathThirdParty.ush acosFast for cosine in [0, 1].
+float historyFixNormalWeight(float3 centerNormal, float3 neighborNormal)
+{
+    float cosAngle = saturate(dot(centerNormal, neighborNormal));
+    float angleBetweenNormals = (-0.156583f * cosAngle + (0.5f * kLumenProbePi)) * sqrt(1.0f - cosAngle);
+    return 1.0f - saturate(angleBetweenNormals);
+}
+
+void accumulateHistoryFixNeighbor(LumenHistoryFixParams params, uint2 viewSize, float4 centerSurface, float3 centerNormal,
+    float depthWeightScale, Texture2D<float4> tempDiffuse, Texture2D<float4> position, Texture2D<float4> normal,
+    int2 neighborCoordInt, inout float3 diffuseSum,
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    Texture2D<float4> tempRoughSpecular, inout float3 roughSpecularSum,
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+    Texture2D<uint> tempShortRangeAO, inout half4 shortRangeAOSum,
+#endif
+    inout float weightSum)
+{
+    const bool inView = all(neighborCoordInt >= int2(0)) && all(neighborCoordInt < int2(viewSize));
+    const uint2 neighborCoord = uint2(clamp(neighborCoordInt, int2(0), int2(viewSize) - 1));
+    const int3 neighborTexel = int3(neighborCoord, 0);
+
+    const float4 neighborSurface = position.Load(neighborTexel);
+    const bool neighborValid = neighborSurface.w > 0.0f;
+    const float3 neighborNormal = neighborValid ? normalize(normal.Load(neighborTexel).xyz) : float3(0.0f);
+
+    const float planeDistance = dot(neighborSurface.xyz - centerSurface.xyz, centerNormal);
+    const float depthWeight = exp2(-depthWeightScale * (planeDistance * planeDistance));
+    const float normalWeight = historyFixNormalWeight(centerNormal, neighborNormal);
+    const float weight = (inView && neighborValid) ? (depthWeight * normalWeight) : 0.0f;
+
+    diffuseSum += tempDiffuse.Load(neighborTexel).rgb * weight;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    roughSpecularSum += tempRoughSpecular.Load(neighborTexel).rgb * weight;
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+    shortRangeAOSum += unpackSharedShortRangeAO(tempShortRangeAO.Load(neighborTexel)) * half(weight);
+#endif
+    weightSum += weight;
+}
+
+// UE6 LumenScreenProbeHistoryFix.usf ScreenProbeHistoryFixCS, fused with final composite.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void lumenHistoryFixMain(uint3 thread : SV_DispatchThreadID, uint3 group : SV_GroupID)
+{
+    LumenHistoryFixParams params = getParameters<LumenHistoryFixParams>();
+    const uint2 viewSize = uint2(params.width, params.height);
+    if (any(thread.xy >= viewSize)) {
+        return;
+    }
+    const int3 texel = int3(thread.xy, 0);
+    Texture2D<float4> tempDiffuse = resolveUniform(params.tempDiffuse);
+    Texture2D<float4> position = resolveUniform(params.position);
+    Texture2D<float4> normal = resolveUniform(params.normal);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    Texture2D<float4> tempRoughSpecular = resolveUniform(params.tempRoughSpecular);
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+    Texture2D<uint> tempShortRangeAO = resolveUniform(params.tempShortRangeAO);
+#endif
+
+    const float4 centerDiffuseState = tempDiffuse.Load(texel);
+    float3 finalDiffuse = centerDiffuseState.rgb;
+    const float packedState = centerDiffuseState.a;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    float3 finalRoughSpecular = tempRoughSpecular.Load(texel).rgb;
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+    uint packedShortRangeAO = tempShortRangeAO.Load(texel);
+#endif
+
+    const float4 centerSurface = position.Load(texel);
+    float disocclusionFactor = 0.0f;
+    if (centerSurface.w > 0.0f) {
+        float4 unusedFastUpdate;
+        const float numFramesAccumulated = unpackHistoryState(packedState.xxxx, params.maxFramesAccumulated, unusedFastUpdate).x;
+        if (numFramesAccumulated < params.historyFixNumFrames) {
+            disocclusionFactor = 1.0f - numFramesAccumulated / params.historyFixNumFrames;
+        }
+    }
+
+    if (disocclusionFactor > 0.0f) {
+        const float3 centerNormal = normalize(normal.Load(texel).xyz);
+        const float depthWeightScale = params.historyFixDepthWeightScale / (centerSurface.w * centerSurface.w);
+
+        float3 diffuseSum = finalDiffuse;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        float3 roughSpecularSum = finalRoughSpecular;
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+        half4 shortRangeAOSum = unpackSharedShortRangeAO(packedShortRangeAO);
+#endif
+        float weightSum = 1.0f;
+
+        const float kernelRadius = max(params.historyFixKernelRadius * disocclusionFactor, 1.0f);
+        const uint numPairs = uint(ceil(float(params.historyFixNumSamplePairs) * disocclusionFactor));
+        const uint2 randomSeed = lumenRand3DPCG16(int3(group.xy, params.frameIndex)).xy;
+
+        for (uint pairIndex = 0u; pairIndex < numPairs; ++pairIndex) {
+            const float2 e = lumenHammersley16(pairIndex, numPairs, randomSeed);
+            const float sampleRadius = sqrt(lerp(1.0f, kernelRadius * kernelRadius, e.x));
+            float sinPhi, cosPhi;
+            sincos(kLumenProbePi * e.y, sinPhi, cosPhi);
+            const int2 offset = int2(round(float2(cosPhi, sinPhi) * sampleRadius));
+            accumulateHistoryFixNeighbor(params, viewSize, centerSurface, centerNormal, depthWeightScale,
+                tempDiffuse, position, normal, int2(thread.xy) + offset, diffuseSum,
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+                tempRoughSpecular, roughSpecularSum,
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+                tempShortRangeAO, shortRangeAOSum,
+#endif
+                weightSum);
+            accumulateHistoryFixNeighbor(params, viewSize, centerSurface, centerNormal, depthWeightScale,
+                tempDiffuse, position, normal, int2(thread.xy) - offset, diffuseSum,
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+                tempRoughSpecular, roughSpecularSum,
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+                tempShortRangeAO, shortRangeAOSum,
+#endif
+                weightSum);
+        }
+
+        const float invWeightSum = 1.0f / weightSum;
+        const float3 rgba16fQuantizationError = float3(1.0f / 1024.0f);
+        const int3 quantizationSeed = int3(thread.xy, params.frameIndex * 2u);
+        finalDiffuse = lumenQuantizeForFloatRenderTarget(diffuseSum * invWeightSum, quantizationSeed, rgba16fQuantizationError);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        finalRoughSpecular = lumenQuantizeForFloatRenderTarget(
+            -min(-(roughSpecularSum * invWeightSum), 0.0f), quantizationSeed + int3(0, 0, 1), rgba16fQuantizationError);
+#endif
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+        packedShortRangeAO = packSharedShortRangeAO(shortRangeAOSum * half(invWeightSum));
+#endif
+    }
+
+    resolveUniform(params.currentDiffuse)[thread.xy] = float4(finalDiffuse, packedState);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    resolveUniform(params.roughSpecularOutput)[thread.xy] = float4(finalRoughSpecular, 0.0f);
+    resolveUniform(params.currentRoughSpecular)[thread.xy] = float4(finalRoughSpecular, 0.0f);
+#endif
+    const float indirectAlpha = resolveUniform(params.indirectDiffuse).Load(texel).w;
+    float3 sceneIndirect = finalDiffuse;
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+    resolveUniform(params.shortRangeAO)[thread.xy] = packedShortRangeAO;
+    resolveUniform(params.currentShortRangeAO)[thread.xy] = packedShortRangeAO;
+    float4 diffuseAlbedo = resolveUniform(params.diffuseAlbedo).Load(texel);
+    float3 historyTexel = float3(half3(finalDiffuse));
+    sceneIndirect = applyLumenShortRangeAO(historyTexel, diffuseAlbedo.rgb, packedShortRangeAO) * diffuseAlbedo.a;
+    resolveUniform(params.indirectOutput)[thread.xy] = float4(sceneIndirect, indirectAlpha);
+#else
+    if (params.hasDiffuseAlbedo != 0u) {
+        float4 diffuseAlbedo = resolveUniform(params.diffuseAlbedo).Load(texel);
+        sceneIndirect = float3(half3(finalDiffuse)) * diffuseAlbedo.rgb * diffuseAlbedo.a;
+        resolveUniform(params.indirectOutput)[thread.xy] = float4(sceneIndirect, indirectAlpha);
+    } else {
+        resolveUniform(params.indirectOutput)[thread.xy] = float4(finalDiffuse, indirectAlpha);
+    }
+#endif
+    float4 scene = resolveUniform(params.directColor).Load(texel);
+    float4 sceneColor = float4(scene.rgb + sceneIndirect, scene.a);
+    resolveUniform(params.color)[thread.xy] = sceneColor;
+    if (params.publishScreenTraceHistory != 0u) {
+        resolveUniform(params.screenHistoryDepth)[thread.xy] = resolveUniform(params.sceneDepth).Load(texel);
+        resolveUniform(params.screenHistoryColor)[thread.xy] = sceneColor;
+    }
+}
+#endif

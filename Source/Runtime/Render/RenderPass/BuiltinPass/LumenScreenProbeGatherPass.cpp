@@ -4,9 +4,11 @@
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenGlobalTraceBindings.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenMeshSDFGrid.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenProbePlacement.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/PostProcessParameters.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/RenderView.h"
@@ -39,14 +41,16 @@ constexpr uint64_t kCompactScreenProbeRayScheduleABI = 0x4c554d454e01001cull;
 constexpr uint64_t kCompactScreenProbeGatherABI = 0x4c554d454e010034ull;
 constexpr uint64_t kCompactScreenProbeFallbackABI = 0x4c554d454e010035ull;
 constexpr uint64_t kCompactScreenProbeFilterABI = 0x4c554d454e010038ull;
-constexpr uint64_t kScreenProbeImportanceABI = 0x4c554d454e010030ull;
+constexpr uint64_t kScreenProbeImportanceABI = 0x4c554d454e01003aull;
 constexpr uint64_t kScreenProbeIntegrationScheduleABI = 0x4c554d454e010039ull;
 constexpr uint64_t kStructuredImportanceABIBit = 0x0000000000800000ull;
 constexpr uint64_t kFastLightingUpdateABIBit = 0x0000000000400000ull;
 constexpr uint64_t kRoughSpecularABIBit = 0x0000000000200000ull;
 constexpr uint64_t kIntegrationTilesABIBit = 0x0000000000100000ull;
+constexpr uint64_t kProbeDisocclusionABIBit = 0x0000000000080000ull;
 constexpr const char* kStructuredImportanceDefine = "METALLIC_LUMEN_STRUCTURED_IMPORTANCE_SAMPLING";
 constexpr const char* kFastLightingUpdateDefine = "METALLIC_LUMEN_FAST_LIGHTING_UPDATE";
+constexpr const char* kProbeDisocclusionDefine = "METALLIC_LUMEN_PROBE_DISOCCLUSION";
 constexpr uint32_t kProbeCompactionThreads = 64;
 constexpr uint32_t kProbeDispatchArgumentBytes = 3 * sizeof(uint32_t);
 constexpr uint32_t kProbeIntegrationTileSize = 8;
@@ -206,6 +210,14 @@ struct ScreenProbeMotionParams {
 };
 
 template <typename Params>
+struct ScreenProbeDisocclusionParams {
+    Params base;
+    ShaderBuffer probeDisocclusion;
+};
+static_assert(sizeof(ScreenProbeDisocclusionParams<LumenScreenProbeFilterParams>) == 80);
+static_assert(sizeof(ScreenProbeDisocclusionParams<CompactScreenProbeFilterParams>) == 92);
+
+template <typename Params>
 struct ScreenProbeRoughSpecularParams {
     Params base;
     ProbeRoughSpecularBindings roughSpecular;
@@ -237,8 +249,14 @@ struct LumenScreenProbeImportanceParams {
     ShaderBuffer brdfPdf, lightingPdf, rayInfo, filteredRadiance, previousRadiance, previousGeometry, savedRadiance, savedGeometry;
     uint32_t width, height, probeWidth, probeHeight, frameIndex, rayDirectionFrameIndex, historyValid;
     ShaderSampler cacheSampler;
+    ShaderSampledImage previousPosition, previousTemporalState, previousTemporalGeometry;
+    ShaderBuffer probeDisocclusion;
+    uint32_t hasPreviousPosition, disocclusionHistoryValid;
 };
-static_assert(sizeof(LumenScreenProbeImportanceParams) == 104 && offsetof(LumenScreenProbeImportanceParams, width) == 72);
+static_assert(sizeof(LumenScreenProbeImportanceParams) == 128 &&
+    offsetof(LumenScreenProbeImportanceParams, width) == 72 &&
+    offsetof(LumenScreenProbeImportanceParams, previousPosition) == 104 &&
+    offsetof(LumenScreenProbeImportanceParams, probeDisocclusion) == 116);
 using ActiveGatherParams = LumenActiveScreenProbeParams<LumenScreenProbeGatherParams>;
 static_assert(sizeof(CompactScreenProbeScheduleParams<LumenScreenProbeScheduleParams>) == 28);
 static_assert(sizeof(CompactScreenProbeScheduleParams<LumenScreenProbeRayScheduleParams>) == 44);
@@ -281,6 +299,8 @@ public:
         const auto roughSpecular = properties().value("roughSpecular", RenderGraphProperties(false));
         const auto classifiedIntegration = properties().value("classifiedIntegration", RenderGraphProperties(false));
         const auto compactFilteredRadiance = properties().value("compactFilteredRadiance", RenderGraphProperties(false));
+        const auto disocclusionFilter = properties().value("disocclusionSpatialFilter", RenderGraphProperties(false));
+        const auto temporalProducer = properties().value("temporalHistoryProducer", RenderGraphProperties(std::string{}));
         if (compiledTraceResolution_ && (!requested.is_number_integer() || requested != compiledTraceResolution_ ||
                 !active.is_boolean() || active != compiledActiveProbeDispatch_ ||
                 !split.is_boolean() || split != compiledSplitProbeTracing_ ||
@@ -290,11 +310,13 @@ public:
                 jitterWidth.get<float>() != fullResolutionJitterWidth_ || !compareJitter.is_boolean() ||
                 compareJitter != compiledProbeJitterComparison_ || !exportIrradiance.is_boolean() ||
                 exportIrradiance != compiledExportIndirectIrradiance_ || !structured.is_boolean() ||
-                (structured == true && requested == 8) != compiledStructuredImportance_ ||
+                structured != compiledStructuredImportance_ ||
                 !fastLightingUpdate.is_boolean() || fastLightingUpdate != compiledFastLightingUpdate_ ||
                 !roughSpecular.is_boolean() || roughSpecular != compiledRoughSpecular_ || !classifiedIntegration.is_boolean() ||
                 classifiedIntegration != compiledClassifiedIntegration_ || !compactFilteredRadiance.is_boolean() ||
-                compactFilteredRadiance != compiledCompactFilteredRadiance_)) {
+                compactFilteredRadiance != compiledCompactFilteredRadiance_ || !disocclusionFilter.is_boolean() ||
+                disocclusionFilter != compiledDisocclusionSpatialFilter_ || !temporalProducer.is_string() ||
+                temporalProducer.get_ref<const std::string&>() != temporalHistoryProducer_)) {
             return compile(context, log);
         }
         return {};
@@ -309,7 +331,7 @@ public:
             .type = RenderGraphRuntimeSettingType::Enum, .defaultValue = 8,
             .options = {{"64 (Standard)", 8}, {"256 (Reference)", 16}},
             .invalidateHistory = true, .rebuildGraph = true},
-            {.key = "structuredImportanceSampling", .label = "Structured Importance Sampling (64 Rays)",
+            {.key = "structuredImportanceSampling", .label = "Structured Importance Sampling",
                 .type = RenderGraphRuntimeSettingType::Bool, .defaultValue = false,
                 .invalidateHistory = true, .rebuildGraph = true}};
     }
@@ -371,6 +393,12 @@ private:
     bool compiledRoughSpecular_ = false;
     bool compiledClassifiedIntegration_ = false;
     bool compiledCompactFilteredRadiance_ = false;
+    bool compiledDisocclusionSpatialFilter_ = false;
+    std::string temporalHistoryProducer_;
+    std::array<std::string, 2> temporalHistoryNames_;
+    std::array<uint64_t, 12> previousTemporalContent_{};
+    uint64_t previousTemporalFrame_ = 0;
+    float previousTemporalSunIrradianceMax_ = 0.0f;
     float fullResolutionJitterWidth_ = 0.0f;
     double compiledAdaptiveProbeAllocationFraction_ = kLumenAdaptiveProbeAllocationFraction;
     uint32_t maxRayDirections_ = 8;
@@ -460,7 +488,19 @@ RenderPassReflection LumenScreenProbeGatherPass::reflect(const RenderGraphCompil
         reflection.addBufferOutput("probeMoving", "Fraction of moving directions per screen probe")
             .buffer(slots * sizeof(float), sizeof(float)).storageReadWrite().bufferLayout("f32");
     }
-    if (finalGather && optionEnabled("structuredImportanceSampling") && traceResolution() == 8u) {
+    if (finalGather && !optionEnabled("fixedProbeDirections") && optionEnabled("disocclusionSpatialFilter")) {
+        if (!optionEnabled("fastLightingUpdate")) {
+            reflection.addTextureInput("previousPosition", "Optional previous world position of each current receiver")
+                .sampledRead().setOptional().format = Format::RGBA32Sfloat;
+        }
+        reflection.addTextureInput("previousTemporalState", "Optional previous-frame temporal accumulation age in frames")
+            .sampledRead().setOptional().format = Format::R32Sfloat;
+        reflection.addTextureInput("previousTemporalGeometry", "Optional previous-frame world normal and linear depth")
+            .sampledRead().setOptional().format = Format::RGBA32Sfloat;
+        reflection.addBufferOutput("probeDisocclusion", "Per-probe disocclusion flag relaxing spatial filter angle rejection")
+            .buffer(slots * sizeof(float), sizeof(float)).storageReadWrite().bufferLayout("f32");
+    }
+    if (finalGather && optionEnabled("structuredImportanceSampling")) {
         reflection.addBufferOutput("probeBrdfPdfSH", "Directional BRDF PDF with nine SH3 coefficients per probe")
             .buffer(slots * 9u * sizeof(float), sizeof(float)).storageReadWrite().bufferLayout("f32");
         reflection.addBufferOutput("probeLightingPdf", "Normalized incoming-lighting PDF in trace tile order")
@@ -613,7 +653,7 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
             "detailTracing", "screenGDFContinuation", "gdfPrefixValidation", "gdfPrefixRejectReceding",
             "gdfPrefixMeshValidation", "fixedProbeDirections", "activeProbeDispatch", "splitProbeTracing", "compactProbeAtlas",
             "probeJitterComparison", "exportIndirectIrradiance", "fastLightingUpdate", "roughSpecular", "classifiedIntegration",
-            "compactFilteredRadiance"}) {
+            "compactFilteredRadiance", "disocclusionSpatialFilter"}) {
         const auto value = properties().find(name);
         if (value != properties().end() && !value->is_boolean()) {
             log += "Lumen Screen Probe Gather requires a boolean " + std::string(name);
@@ -664,7 +704,25 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
         log = "Lumen structuredImportanceSampling requires jittered Final Gather";
         return makeError(Error::InvalidArgument);
     }
-    compiledStructuredImportance_ = structured == true && traceResolution() == 8u;
+    compiledStructuredImportance_ = structured == true;
+    compiledDisocclusionSpatialFilter_ = optionEnabled("disocclusionSpatialFilter");
+    if (compiledDisocclusionSpatialFilter_ && !jitterDirections) {
+        log = "Lumen disocclusionSpatialFilter requires jittered Final Gather";
+        return makeError(Error::InvalidArgument);
+    }
+    temporalHistoryProducer_.clear();
+    temporalHistoryNames_ = {};
+    if (const auto producer = properties().find("temporalHistoryProducer"); producer != properties().end()) {
+        if (!producer->is_string() || producer->get_ref<const std::string&>().empty()) {
+            log = "Lumen temporalHistoryProducer must be a non-empty pass name";
+            return makeError(Error::InvalidArgument);
+        }
+        temporalHistoryProducer_ = producer->get_ref<const std::string&>();
+        temporalHistoryNames_ = lumenTemporalHistoryNames(temporalHistoryProducer_);
+    }
+    previousTemporalContent_ = {};
+    previousTemporalFrame_ = 0;
+    previousTemporalSunIrradianceMax_ = 0.0f;
     const bool screenTraces = optionEnabled("screenTraces");
     const bool splitProbeTracing = optionEnabled("splitProbeTracing");
     if (splitProbeTracing && (!activeProbeDispatch || !screenTraces)) {
@@ -853,8 +911,11 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
         if (auto result = meshGrid_.compile(*device_, log); !result) { return result; }
     }
     const auto probeABI = [&]<typename Params, typename Motion = ProbeTraceMotionBindings>(uint64_t key, bool rough = false,
-        bool classified = false) {
+        bool classified = false, bool disocclusion = false) {
         const auto integrateABI = [&]<typename Base>(uint64_t baseKey) {
+            if (disocclusion) {
+                return parameterAbi<ScreenProbeDisocclusionParams<Base>>(baseKey | kProbeDisocclusionABIBit);
+            }
             if (!rough) { return parameterAbi<Base>(baseKey); }
             using Rough = ScreenProbeRoughSpecularParams<Base>;
             return classified ? parameterAbi<ScreenProbeIntegrationParams<Rough>>(baseKey | kRoughSpecularABIBit | kIntegrationTilesABIBit) :
@@ -1025,17 +1086,25 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
     std::vector<SlangMacroDefine> filterDefines;
     if (compiledCompactFilteredRadiance_) { filterDefines.push_back({"METALLIC_LUMEN_COMPACT_FILTERED_RADIANCE", "1"}); }
     if (compiledFastLightingUpdate_) { filterDefines.push_back({kFastLightingUpdateDefine, "1"}); }
-    if (compiledStructuredImportance_) {
-        filterDefines.push_back({kStructuredImportanceDefine, "1"});
+    if (compiledStructuredImportance_) { filterDefines.push_back({kStructuredImportanceDefine, "1"}); }
+    if (compiledDisocclusionSpatialFilter_) { filterDefines.push_back({kProbeDisocclusionDefine, "1"}); }
+    if (compiledStructuredImportance_ || compiledDisocclusionSpatialFilter_) {
         std::vector<SlangMacroDefine> importanceDefines;
         if (compiledCompactFilteredRadiance_) { importanceDefines.push_back({"METALLIC_LUMEN_COMPACT_FILTERED_RADIANCE", "1"}); }
         if (activeProbeDispatch) { importanceDefines.push_back({"METALLIC_LUMEN_ACTIVE_PROBES", "1"}); }
         if (compactAtlas) { importanceDefines.push_back({"METALLIC_LUMEN_COMPACT_PROBE_ATLAS", "1"}); }
         if (radianceCache) { importanceDefines.push_back({"METALLIC_LUMEN_RADIANCE_CACHE", "1"}); }
-        const std::pair<const char*, ComputeKernel*> importanceKernels[]{
-            {"lumenComputeProbeBrdfPdfMain", &brdfPdf_}, {"lumenComputeProbeLightingPdfMain", &lightingPdf_},
-            {"lumenGenerateStructuredProbeRaysMain", &structuredRays_}, {"lumenSaveProbeLightingHistoryMain", &saveProbeHistory_},
+        if (compiledStructuredImportance_) { importanceDefines.push_back({kStructuredImportanceDefine, "1"}); }
+        if (compiledDisocclusionSpatialFilter_) { importanceDefines.push_back({kProbeDisocclusionDefine, "1"}); }
+        if (compiledTraceResolution_ == 16u) { importanceDefines.push_back({"METALLIC_LUMEN_TRACE_RESOLUTION_16", "1"}); }
+        std::vector<std::pair<const char*, ComputeKernel*>> importanceKernels{
+            {"lumenComputeProbeBrdfPdfMain", &brdfPdf_},
         };
+        if (compiledStructuredImportance_) {
+            importanceKernels.emplace_back("lumenComputeProbeLightingPdfMain", &lightingPdf_);
+            importanceKernels.emplace_back("lumenGenerateStructuredProbeRaysMain", &structuredRays_);
+            importanceKernels.emplace_back("lumenSaveProbeLightingHistoryMain", &saveProbeHistory_);
+        }
         for (const auto& [entry, kernel] : importanceKernels) {
             if (auto result = ShaderRegistry::instance().getComputeKernel(*device_,
                     {.moduleName = "Features/DistanceField/LumenScreenProbeImportance", .entryPointName = entry,
@@ -1050,10 +1119,13 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
     if (compiledTraceResolution_ == 16u) { filterDefines.push_back({"METALLIC_LUMEN_TRACE_RESOLUTION_16", "1"}); }
     if (jitterDirections && useSH3()) { filterDefines.push_back({"METALLIC_LUMEN_IRRADIANCE_SH3", "1"}); }
     auto filterABI = activeProbeDispatch ?
-        probeABI.operator()<LumenActiveScreenProbeParams<LumenScreenProbeFilterParams>, ProbeFilterMotionBindings>(kActiveScreenProbeFilterABI) :
-        probeABI.operator()<LumenScreenProbeFilterParams, ProbeFilterMotionBindings>(kScreenProbeFilterABI);
+        probeABI.operator()<LumenActiveScreenProbeParams<LumenScreenProbeFilterParams>, ProbeFilterMotionBindings>(
+            kActiveScreenProbeFilterABI, false, false, compiledDisocclusionSpatialFilter_) :
+        probeABI.operator()<LumenScreenProbeFilterParams, ProbeFilterMotionBindings>(
+            kScreenProbeFilterABI, false, false, compiledDisocclusionSpatialFilter_);
     if (compactAtlas) {
-        filterABI = probeABI.operator()<CompactScreenProbeFilterParams, ProbeFilterMotionBindings>(kCompactScreenProbeFilterABI);
+        filterABI = probeABI.operator()<CompactScreenProbeFilterParams, ProbeFilterMotionBindings>(
+            kCompactScreenProbeFilterABI, false, false, compiledDisocclusionSpatialFilter_);
     }
     const auto createFilter = [&](const char* entry, const char* name, ComputeKernel& kernel) {
         return ShaderRegistry::instance().getComputeKernel(*device_,
@@ -1265,30 +1337,110 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
             compactAtlas ? uniformCount + adaptiveCapacity : uniformCount * kLumenScreenProbeSlotsPerTile};
     }
     ShaderBuffer structuredRayInfo{};
+    ShaderBuffer probeDisocclusion{};
     EncodedParameters importanceParams;
     bool importanceHistoryValid = false;
-    if (compiledStructuredImportance_) {
+    bool disocclusionHasPreviousPosition = false;
+    bool disocclusionHistoryValid = false;
+    bool disocclusionUsesExplicitInputs = false;
+    bool disocclusionUsesGraphHistory = false;
+    std::vector<RenderGraphTextureImport> importedTextures;
+    if (compiledDisocclusionSpatialFilter_) {
+        probeDisocclusion = writer.buffer(context.outputBuffer("probeDisocclusion").buffer());
+    }
+    if (compiledStructuredImportance_ || compiledDisocclusionSpatialFilter_) {
         auto* viewBuffer = context.viewConstantsBuffer();
-        if (!viewBuffer) {
-            spdlog::error("Lumen structured probe importance sampling requires graph view constants");
+        const auto* view = context.viewConstants();
+        if (!viewBuffer || !view) {
+            spdlog::error("Lumen structured probe importance sampling and disocclusion filter require graph view constants");
             return makeError(Error::InvalidArgument);
         }
-        structuredRayInfo = writer.buffer(context.outputBuffer("structuredRayInfo").buffer());
-        // A camera cut invalidates reprojection even when the graph history slots remain valid.
-        importanceHistoryValid = context.viewConstants()->frame[1] != 0u &&
-            context.temporalValid("previousImportanceRadiance") &&
-            context.temporalValid("previousImportanceGeometry");
-        const auto historyBuffer = [&](const char* name) { return writer.buffer(context.temporalBuffer(name).buffer.buffer()); };
+        ShaderBuffer brdfPdfBuf{}, lightingPdfBuf{};
+        ShaderBuffer prevImpRadiance{}, prevImpGeometry{}, savedImpRadiance{}, savedImpGeometry{};
+        if (compiledStructuredImportance_) {
+            structuredRayInfo = writer.buffer(context.outputBuffer("structuredRayInfo").buffer());
+            brdfPdfBuf = writer.buffer(context.outputBuffer("probeBrdfPdfSH").buffer());
+            lightingPdfBuf = writer.buffer(context.outputBuffer("probeLightingPdf").buffer());
+            // A camera cut invalidates reprojection even when the graph history slots remain valid.
+            importanceHistoryValid = view->frame[1] != 0u &&
+                context.temporalValid("previousImportanceRadiance") &&
+                context.temporalValid("previousImportanceGeometry");
+            const auto historyBuffer = [&](const char* name) { return writer.buffer(context.temporalBuffer(name).buffer.buffer()); };
+            if (importanceHistoryValid) {
+                prevImpRadiance = historyBuffer("previousImportanceRadiance");
+                prevImpGeometry = historyBuffer("previousImportanceGeometry");
+            }
+            savedImpRadiance = historyBuffer("savedImportanceRadiance");
+            savedImpGeometry = historyBuffer("savedImportanceGeometry");
+        }
+        ShaderSampledImage disocclusionPrevPos{}, disocclusionPrevState{}, disocclusionPrevGeometry{};
+        if (compiledDisocclusionSpatialFilter_) {
+            const auto prevPosInput = context.inputTexture("previousPosition");
+            if (prevPosInput.valid()) {
+                disocclusionPrevPos = writer.sampledImageHandle(prevPosInput.view());
+                disocclusionHasPreviousPosition = true;
+            }
+            const auto explicitState = context.inputTexture("previousTemporalState");
+            const auto explicitGeometry = context.inputTexture("previousTemporalGeometry");
+            if (explicitState.valid() && explicitGeometry.valid()) {
+                if (view->frame[1] != 0u) {
+                    disocclusionPrevState = writer.sampledImageHandle(explicitState.view());
+                    disocclusionPrevGeometry = writer.sampledImageHandle(explicitGeometry.view());
+                    disocclusionHistoryValid = true;
+                    disocclusionUsesExplicitInputs = true;
+                }
+            } else if (!temporalHistoryProducer_.empty()) {
+                const auto* world = context.world();
+                const auto* scene = world ? world->scene() : context.runtimeScene();
+                const auto* globalHistory = context.historyResources();
+                const float sunIrradianceMax = world ? world->sunIrradianceMax() : 0.0f;
+                const std::array<uint64_t, 12> temporalContent{
+                    globalHistory ? (disocclusionHasPreviousPosition ? globalHistory->motionReprojectionInvalidationRevision() :
+                        globalHistory->sunLightingReprojectionInvalidationRevision()) : 0,
+                    scene ? scene->resourceIdentity() : 0,
+                    disocclusionHasPreviousPosition && scene ? scene->sceneGraph().lifetimeRevision() : 0,
+                    disocclusionHasPreviousPosition && scene ? scene->sceneGraph().structuralRevision() : 0,
+                    scene ? scene->contentRevision() : 0,
+                    !disocclusionHasPreviousPosition && scene ? scene->geometryTransformRevision() : 0,
+                    scene ? scene->visibilityRevision() : 0,
+                    world ? world->nonSunLightingRevision() : 0,
+                    world ? world->environmentRevision() : 0,
+                    params.width, params.height,
+                    view->frame[3],
+                };
+                const bool contentValid = previousTemporalContent_ == temporalContent &&
+                    previousTemporalFrame_ + 1 == context.frameIndex() && view->frame[1] != 0u &&
+                    !lumenGlobalSunLightingChanged(previousTemporalSunIrradianceMax_, sunIrradianceMax);
+                auto& graphHistory = context.graphHistoryResources();
+                const auto prevState = graphHistory.texture(temporalHistoryNames_[0], HistorySlot::Previous);
+                const auto prevGeometry = graphHistory.texture(temporalHistoryNames_[1], HistorySlot::Previous);
+                const auto matchesFrame = [&](const HistoryTextureRef& texture) {
+                    return texture.valid && texture.desc->width == params.width && texture.desc->height == params.height;
+                };
+                if (contentValid && matchesFrame(prevState) && matchesFrame(prevGeometry)) {
+                    disocclusionPrevState = writer.sampledImageHandle(prevState.view);
+                    disocclusionPrevGeometry = writer.sampledImageHandle(prevGeometry.view);
+                    disocclusionHistoryValid = true;
+                    disocclusionUsesGraphHistory = true;
+                    importedTextures.push_back({"historyPreviousTemporalState", prevState.texture, prevState.view,
+                        prevState.state, ResourceState::ShaderRead});
+                    importedTextures.push_back({"historyPreviousTemporalGeometry", prevGeometry.texture, prevGeometry.view,
+                        prevGeometry.state, ResourceState::ShaderRead});
+                }
+                previousTemporalContent_ = temporalContent;
+                previousTemporalFrame_ = context.frameIndex();
+                previousTemporalSunIrradianceMax_ = sunIrradianceMax;
+            }
+        }
         auto result = writer.encode(LumenScreenProbeImportanceParams{
             params.position, params.normal, params.blueNoiseVec2, params.probePositions, schedule.workList, schedule.workState,
             writer.buffer(viewBuffer), params.cacheIndirection, params.cacheClipmaps, params.cacheRadiance,
-            writer.buffer(context.outputBuffer("probeBrdfPdfSH").buffer()),
-            writer.buffer(context.outputBuffer("probeLightingPdf").buffer()), structuredRayInfo, params.traceInput,
-            importanceHistoryValid ? historyBuffer("previousImportanceRadiance") : ShaderBuffer{},
-            importanceHistoryValid ? historyBuffer("previousImportanceGeometry") : ShaderBuffer{},
-            historyBuffer("savedImportanceRadiance"), historyBuffer("savedImportanceGeometry"),
+            brdfPdfBuf, lightingPdfBuf, structuredRayInfo, params.traceInput,
+            prevImpRadiance, prevImpGeometry, savedImpRadiance, savedImpGeometry,
             params.width, params.height, params.probeWidth, params.probeHeight, params.frameIndex,
-            params.rayDirectionFrameIndex, importanceHistoryValid, params.scene.sampler}, kScreenProbeImportanceABI);
+            params.rayDirectionFrameIndex, importanceHistoryValid, params.scene.sampler,
+            disocclusionPrevPos, disocclusionPrevState, disocclusionPrevGeometry, probeDisocclusion,
+            disocclusionHasPreviousPosition ? 1u : 0u, disocclusionHistoryValid ? 1u : 0u}, kScreenProbeImportanceABI);
         if (!result) { return makeError(result.error()); }
         importanceParams = *result;
     }
@@ -1303,8 +1455,12 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
         filterMotion = {traceMoving, bindOutput("compositedProbeMoving"), probeMoving};
     }
     const auto encodeProbeParams = [&]<typename Params, typename Motion>(const Params& bindings, uint64_t key, const Motion& motion,
-        const ProbeRoughSpecularBindings* rough = nullptr, const ProbeIntegrationTileBindings* tiles = nullptr) {
+        const ProbeRoughSpecularBindings* rough = nullptr, const ProbeIntegrationTileBindings* tiles = nullptr,
+        const ShaderBuffer* disocclusion = nullptr) {
         const auto encodeIntegration = [&]<typename Base>(const Base& base, uint64_t baseKey) {
+            if (disocclusion) {
+                return writer.encode(ScreenProbeDisocclusionParams<Base>{base, *disocclusion}, baseKey | kProbeDisocclusionABIBit);
+            }
             if (!rough) { return writer.encode(base, baseKey); }
             using Rough = ScreenProbeRoughSpecularParams<Base>;
             const Rough roughParams{base, *rough};
@@ -1506,12 +1662,14 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
         filterParams.previousProbeExposure = params.previousProbeExposure;
         filterParams.probeExposureFallback = params.probeExposureFallback;
         const auto encodeFilter = [&] {
+            const ShaderBuffer* disocclusionPtr = compiledDisocclusionSpatialFilter_ ? &probeDisocclusion : nullptr;
             const LumenActiveScreenProbeParams<LumenScreenProbeFilterParams> bindings{filterParams, schedule.workList, schedule.workState};
             if (compactAtlas) {
-                return encodeProbeParams(CompactScreenProbeFilterParams{bindings, atlas.origins}, kCompactScreenProbeFilterABI, filterMotion);
+                return encodeProbeParams(CompactScreenProbeFilterParams{bindings, atlas.origins}, kCompactScreenProbeFilterABI, filterMotion,
+                    nullptr, nullptr, disocclusionPtr);
             }
-            return activeProbeDispatch ? encodeProbeParams(bindings, kActiveScreenProbeFilterABI, filterMotion) :
-                encodeProbeParams(filterParams, kScreenProbeFilterABI, filterMotion);
+            return activeProbeDispatch ? encodeProbeParams(bindings, kActiveScreenProbeFilterABI, filterMotion, nullptr, nullptr, disocclusionPtr) :
+                encodeProbeParams(filterParams, kScreenProbeFilterABI, filterMotion, nullptr, nullptr, disocclusionPtr);
         };
         if (!radianceCache && compactAtlas) {
             if (auto result = placement_.appendStages(context, writer, adaptiveCapacity, stages); !result) { return result; }
@@ -1545,6 +1703,7 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
                 {outputNames[index], Access::BufferStorageWrite}};
             useProbeSchedule(filterUses[index]);
             if (fastLightingUpdate) { filterUses[index].push_back({"probeMoving", Access::BufferStorageRead}); }
+            if (compiledDisocclusionSpatialFilter_) { filterUses[index].push_back({"probeDisocclusion", Access::BufferStorageRead}); }
             if (compactAtlas && !jitterDirections) { filterUses[index].push_back({"probeOrigins", Access::BufferStorageRead}); }
             filterParams.inputRadiance = inputs[index];
             filterParams.outputRadiance = outputs[index];
@@ -1619,9 +1778,28 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
         }
     }
     std::vector<RenderGraphStageUse> brdfPdfUses, lightingPdfUses, generateRayUses;
-    if (compiledStructuredImportance_) {
+    if (compiledStructuredImportance_ || compiledDisocclusionSpatialFilter_) {
         brdfPdfUses = {{"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
-            {probePositionsName, Access::BufferStorageRead}, {"probeBrdfPdfSH", Access::BufferStorageWrite}};
+            {probePositionsName, Access::BufferStorageRead}};
+        if (compiledStructuredImportance_) { brdfPdfUses.push_back({"probeBrdfPdfSH", Access::BufferStorageWrite}); }
+        if (compiledDisocclusionSpatialFilter_) {
+            brdfPdfUses.push_back({"probeDisocclusion", Access::BufferStorageWrite});
+            if (disocclusionHasPreviousPosition) { brdfPdfUses.push_back({"previousPosition", Access::TextureSampleRead}); }
+            if (disocclusionUsesExplicitInputs) {
+                brdfPdfUses.insert(brdfPdfUses.end(), {{"previousTemporalState", Access::TextureSampleRead},
+                    {"previousTemporalGeometry", Access::TextureSampleRead}});
+            } else if (disocclusionUsesGraphHistory) {
+                brdfPdfUses.insert(brdfPdfUses.end(), {{"historyPreviousTemporalState", Access::TextureSampleRead},
+                    {"historyPreviousTemporalGeometry", Access::TextureSampleRead}});
+            }
+        }
+        useProbeSchedule(brdfPdfUses);
+        stages.push_back({compiledDisocclusionSpatialFilter_ ? "Gather screen probe screen data" : "Compute screen probe BRDF PDF",
+            brdfPdfUses, [&](CommandBuffer& cmd) {
+                return dispatchProbes(brdfPdf_, importanceParams, cmd);
+            }});
+    }
+    if (compiledStructuredImportance_) {
         lightingPdfUses = {{"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
             {probePositionsName, Access::BufferStorageRead}, {"probeLightingPdf", Access::BufferStorageWrite}};
         if (importanceHistoryValid) {
@@ -1634,12 +1812,8 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
         }
         generateRayUses = {{probePositionsName, Access::BufferStorageRead}, {"probeBrdfPdfSH", Access::BufferStorageRead},
             {"probeLightingPdf", Access::BufferStorageRead}, {"structuredRayInfo", Access::BufferStorageWrite}};
-        useProbeSchedule(brdfPdfUses);
         useProbeSchedule(lightingPdfUses);
         useProbeSchedule(generateRayUses);
-        stages.push_back({"Compute screen probe BRDF PDF", brdfPdfUses, [&](CommandBuffer& cmd) {
-            return dispatchProbes(brdfPdf_, importanceParams, cmd);
-        }});
         stages.push_back({"Compute screen probe lighting PDF", lightingPdfUses, [&](CommandBuffer& cmd) {
             return dispatchProbes(lightingPdf_, importanceParams, cmd);
         }});
@@ -1796,7 +1970,14 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
             return integrate_.dispatch(cmd, *encodedIntegrate, integrationColumns, integrationRows, 1);
         }});
     }
-    auto result = context.executeStages(stages);
+    auto result = context.executeStages(stages, {}, importedTextures);
+    if (result && disocclusionUsesGraphHistory) {
+        auto& graphHistory = context.graphHistoryResources();
+        for (const auto& name : temporalHistoryNames_) {
+            result = graphHistory.publishTextureState(commands, name, HistorySlot::Previous, ResourceState::ShaderRead);
+            if (!result) { return result; }
+        }
+    }
     if (result && compiledStructuredImportance_) {
         context.setTemporalWritten("savedImportanceRadiance", true);
         context.setTemporalWritten("savedImportanceGeometry", true);

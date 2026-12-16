@@ -58,6 +58,9 @@ struct LumenScreenProbeFilterParams
     ResourceHandle<RWStructuredBuffer<float>> compositedProbeMoving;
     ResourceHandle<RWStructuredBuffer<float>> probeMoving;
 #endif
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+    ResourceHandle<StructuredBuffer<float>> probeDisocclusion;
+#endif
 };
 
 #if defined(METALLIC_LUMEN_ACTIVE_PROBES)
@@ -260,9 +263,9 @@ float getFilterPositionWeight(float probeDepth, float sceneDepth)
     return exp2(-kSpatialFilterPositionWeightScale * (relativeDepthDifference * relativeDepthDifference));
 }
 
-// UE 5.7.4 GatherNeighborRadiance without adaptive neighbor search or extra AO.
+// UE6 GatherNeighborRadiance without adaptive neighbor search or extra AO.
 void gatherNeighborRadiance(int2 neighborTile, uint2 probeSize, uint2 ray, float4 receiver, float3 coneDirection,
-    float hitDistance, float screenProbeTracesMoving, StructuredBuffer<uint2> probes, Texture2D<float4> position,
+    float hitDistance, bool relaxAngleWeight, StructuredBuffer<uint2> probes, Texture2D<float4> position,
     StructuredBuffer<LumenFilteredProbeRadiance> inputRadiance, StructuredBuffer<float> inputDistance,
     inout float3 totalRadiance, inout float totalWeight)
 {
@@ -291,7 +294,7 @@ void gatherNeighborRadiance(int2 neighborTile, uint2 probeSize, uint2 ray, float
         return;
     }
     float angleWeight = 1.0f;
-    if (screenProbeTracesMoving <= 0.01f) {
+    if (!relaxAngleWeight) {
         if (hitDistance >= 0.0f) {
             neighborRadianceDepth = min(neighborRadianceDepth, hitDistance);
         }
@@ -355,27 +358,35 @@ void lumenFilterScreenProbesMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     LumenFilteredProbeRadiance trace = inputRadiance[address];
     float3 totalRadiance = hitDistance >= 0.0f ? unpackLumenFilteredProbeRadiance(trace) : float3(0.0f);
     float totalWeight = hitDistance >= 0.0f ? 1.0f : 0.0f;
+    bool relaxAngleWeight = false;
+    bool strongFilter = false;
+#if defined(METALLIC_LUMEN_PROBE_DISOCCLUSION)
+    if (resolveUniform(params.probeDisocclusion)[probeIndex] > 0.5f) {
+        relaxAngleWeight = true;
+    }
+#endif
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
-    const float screenProbeTracesMoving = resolveUniform(params.probeMoving)[probeIndex];
-#else
-    const float screenProbeTracesMoving = 0.0f;
+    if (resolveUniform(params.probeMoving)[probeIndex] > 0.01f) {
+        strongFilter = true;
+        relaxAngleWeight = true;
+    }
 #endif
 
     const int2 offsets[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
     [loop]
     for (uint offsetIndex = 0u; offsetIndex < 4u; ++offsetIndex) {
         gatherNeighborRadiance(int2(screenTileCoord) + offsets[offsetIndex], uint2(params.probeWidth, params.probeHeight),
-            lane.xy, receiver, coneDirection, hitDistance, screenProbeTracesMoving, probes, position, inputRadiance, inputDistance,
+            lane.xy, receiver, coneDirection, hitDistance, relaxAngleWeight, probes, position, inputRadiance, inputDistance,
             totalRadiance, totalWeight);
     }
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
-    if (screenProbeTracesMoving > 0.01f) {
+    if (strongFilter) {
         const int2 movingOffsets[8] = {int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
             int2(-1, 1), int2(1, 1), int2(-1, -1), int2(1, -1)};
         [loop]
         for (uint offsetIndex = 0u; offsetIndex < 8u; ++offsetIndex) {
             gatherNeighborRadiance(int2(screenTileCoord) + movingOffsets[offsetIndex], uint2(params.probeWidth, params.probeHeight),
-                lane.xy, receiver, coneDirection, hitDistance, screenProbeTracesMoving, probes, position, inputRadiance, inputDistance,
+                lane.xy, receiver, coneDirection, hitDistance, relaxAngleWeight, probes, position, inputRadiance, inputDistance,
                 totalRadiance, totalWeight);
         }
     }

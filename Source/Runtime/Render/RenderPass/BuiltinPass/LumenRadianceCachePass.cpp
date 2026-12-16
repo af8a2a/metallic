@@ -13,26 +13,33 @@
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/Scene.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kUpdateABI = 0x4c554d454e050005ull;
-constexpr uint64_t kRadianceCacheTraceABI = 0x4c554d454e05000aull;
-constexpr uint64_t kCompactMarkABI = 0x4c554d454e050007ull;
-constexpr uint64_t kPriorityABI = 0x4c554d454e050004ull;
+constexpr uint64_t kUpdateABI = 0x4c554d454e05000bull;
+constexpr uint64_t kRadianceCacheTraceABI = 0x4c554d454e05000eull;
+constexpr uint64_t kCompactMarkABI = 0x4c554d454e05000cull;
+constexpr uint64_t kPriorityABI = 0x4c554d454e05000dull;
 constexpr uint64_t kExtraMarkABI = 0x4c554d454e050009ull;
 constexpr uint32_t kGlobalLightingTraceBudgetScale = 4;
 constexpr uint32_t kRadianceCacheMaxClipmaps = 6;
 constexpr uint32_t kTraceGroupEdge = 8;
 constexpr uint32_t kUpdateThreads = 64;
 constexpr uint32_t kUpdateStateWords = 34;
-constexpr uint32_t kRadianceCacheIndirectDispatchCount = 4;
+constexpr uint32_t kDefaultTempAtlasDownsampleFactor = 6;
+constexpr uint32_t kMaxTempAtlasDownsampleFactor = 64;
+constexpr uint32_t kGenerateTilesDispatchSlot = 0;
+constexpr uint32_t kAllocatedProbesDispatchSlot = 1;
+constexpr uint32_t kTraceDispatchSlot = 2;
+constexpr uint32_t kFilterDispatchSlotBase = 3;
 constexpr uint32_t kProbePositionStride = 2 * sizeof(uint32_t);
 constexpr uint64_t kMaxAtlasBufferBytes = 128ull * 1024 * 1024;
 
@@ -45,27 +52,36 @@ static_assert(sizeof(RadianceCacheClipmap) == 48);
 
 struct RadianceCacheUpdateParams {
     ShaderSampledImage position;
-    ShaderBuffer screenProbePositions, clipmaps, previousClipmaps, indirection, previousIndirection;
+    ShaderBuffer screenProbePositions, clipmaps, previousClipmaps, indirection;
+    ShaderBuffer previousAllocatedProbeData, allocatedProbeData;
     ShaderBuffer freeList, probeFrames, updateState, traceData, indirectArgs;
     uint32_t gridResolution, clipmapCount, maxProbes, screenProbeCount;
     uint32_t frameNumber, historyValid, probeTraceBudget, probeResolution;
     std::array<float, 3> cameraPosition;
     uint32_t historyFirstFrame;
+    uint32_t maxProbesToTrace, tempProbeCapacity, filterBatchCount;
 };
-static_assert(sizeof(RadianceCacheUpdateParams) == 92);
+static_assert(sizeof(RadianceCacheUpdateParams) == 108 &&
+    offsetof(RadianceCacheUpdateParams, allocatedProbeData) == 24 &&
+    offsetof(RadianceCacheUpdateParams, maxProbesToTrace) == 96 &&
+    offsetof(RadianceCacheUpdateParams, tempProbeCapacity) == 100 &&
+    offsetof(RadianceCacheUpdateParams, filterBatchCount) == 104);
 
 struct CompactRadianceCacheMarkParams {
     RadianceCacheUpdateParams update;
     ShaderBuffer adaptiveCount;
     uint32_t uniformCount;
 };
-static_assert(sizeof(CompactRadianceCacheMarkParams) == 100 && offsetof(CompactRadianceCacheMarkParams, adaptiveCount) == 92);
+static_assert(sizeof(CompactRadianceCacheMarkParams) == 116 &&
+    offsetof(CompactRadianceCacheMarkParams, adaptiveCount) == 108);
 
 struct RadianceCachePriorityParams {
-    ShaderBuffer updateState;
-    uint32_t probeTraceBudget, globalLightingChanged;
+    ShaderBuffer updateState, indirectArgs;
+    uint32_t probeTraceBudget, globalLightingChanged, maxProbes;
 };
-static_assert(sizeof(RadianceCachePriorityParams) == 12);
+static_assert(sizeof(RadianceCachePriorityParams) == 20 &&
+    offsetof(RadianceCachePriorityParams, indirectArgs) == 4 &&
+    offsetof(RadianceCachePriorityParams, maxProbes) == 16);
 
 struct ExtraRadianceCacheMarkParams {
     ShaderSampledImage extraPosition;
@@ -88,8 +104,12 @@ struct RadianceCacheTraceParams {
     ShaderSampledImage cardAlbedo;
     ShaderBuffer continuationHistory;
     float continuationProbability;
+    uint32_t maxProbesToTrace;
+    uint32_t probeTraceOffset;
 };
-static_assert(sizeof(RadianceCacheTraceParams) == 136);
+static_assert(sizeof(RadianceCacheTraceParams) == 144 &&
+    offsetof(RadianceCacheTraceParams, maxProbesToTrace) == 136 &&
+    offsetof(RadianceCacheTraceParams, probeTraceOffset) == 140);
 
 struct RadianceCacheLayout {
     uint32_t gridResolution = 48;
@@ -97,16 +117,28 @@ struct RadianceCacheLayout {
     uint32_t probeResolution = 32;
     uint32_t atlasProbesPerAxis = 128;
     uint32_t traceBudget = 100;
+    uint32_t tempAtlasDownsampleFactor = kDefaultTempAtlasDownsampleFactor;
     float worldExtent = 25.0f;
     float maxTraceDistance = 200.0f;
 
     uint32_t gridCells() const { return gridResolution * gridResolution * gridResolution * clipmapCount; }
     uint32_t probeCapacity() const { return atlasProbesPerAxis * atlasProbesPerAxis; }
+    uint32_t tempProbeCapacity() const
+    {
+        const uint32_t downsampled = (probeCapacity() + tempAtlasDownsampleFactor - 1u) / tempAtlasDownsampleFactor;
+        const uint64_t budgetCapacity = uint64_t(traceBudget) * 4u;
+        const uint64_t desired = std::max<uint64_t>({downsampled, budgetCapacity, 1u});
+        return uint32_t(std::min<uint64_t>(probeCapacity(), desired));
+    }
+    uint32_t maxFilterBatches() const { return (probeCapacity() + tempProbeCapacity() - 1u) / tempProbeCapacity(); }
+    uint32_t indirectDispatchCount() const { return kFilterDispatchSlotBase + 2u * maxFilterBatches(); }
     uint32_t borderedAtlasEdge() const { return (probeResolution + 2) * atlasProbesPerAxis; }
     uint64_t atlasTexels() const { return uint64_t(probeCapacity()) * probeResolution * probeResolution; }
+    uint64_t tempAtlasTexels() const { return uint64_t(tempProbeCapacity()) * probeResolution * probeResolution; }
     uint64_t maxTraceTiles() const
     {
-        const uint32_t tilesPerAxis = 2 * probeResolution / kTraceGroupEdge;
+        // UE6 dropped Level-2 supersampling; probes trace at most full probeResolution.
+        const uint32_t tilesPerAxis = (probeResolution + kTraceGroupEdge - 1u) / kTraceGroupEdge;
         return uint64_t(probeCapacity()) * tilesPerAxis * tilesPerAxis;
     }
 };
@@ -114,7 +146,8 @@ struct RadianceCacheLayout {
 std::optional<RadianceCacheLayout> readRadianceCacheLayout(const RenderGraphProperties& properties)
 {
     try {
-        for (const auto* name : {"gridResolution", "clipmapCount", "probeResolution", "atlasProbesPerAxis", "traceBudget"}) {
+        for (const auto* name : {"gridResolution", "clipmapCount", "probeResolution", "atlasProbesPerAxis",
+                 "traceBudget", "tempAtlasDownsampleFactor"}) {
             const auto value = properties.find(name);
             if (value != properties.end() && (!value->is_number_integer() || value->get<int64_t>() < 0 ||
                     uint64_t(value->get<int64_t>()) > UINT32_MAX)) {
@@ -127,6 +160,7 @@ std::optional<RadianceCacheLayout> readRadianceCacheLayout(const RenderGraphProp
             .probeResolution = properties.value("probeResolution", 32u),
             .atlasProbesPerAxis = properties.value("atlasProbesPerAxis", 128u),
             .traceBudget = properties.value("traceBudget", 100u),
+            .tempAtlasDownsampleFactor = properties.value("tempAtlasDownsampleFactor", kDefaultTempAtlasDownsampleFactor),
             .worldExtent = properties.value("worldExtent", 25.0f),
             .maxTraceDistance = properties.value("maxTraceDistance", 200.0f),
         };
@@ -134,6 +168,7 @@ std::optional<RadianceCacheLayout> readRadianceCacheLayout(const RenderGraphProp
             layout.clipmapCount > kRadianceCacheMaxClipmaps || !std::has_single_bit(layout.probeResolution) ||
             layout.probeResolution < kTraceGroupEdge || layout.probeResolution > 64 ||
             !std::has_single_bit(layout.atlasProbesPerAxis) || layout.atlasProbesPerAxis > 128 ||
+            layout.tempAtlasDownsampleFactor < 1 || layout.tempAtlasDownsampleFactor > kMaxTempAtlasDownsampleFactor ||
             layout.atlasTexels() * 2u * sizeof(uint32_t) > kMaxAtlasBufferBytes ||
             layout.gridCells() > UINT16_MAX * kUpdateThreads ||
             layout.traceBudget > UINT32_MAX / kGlobalLightingTraceBudgetScale ||
@@ -191,7 +226,7 @@ public:
             .domainName = "render.pass.lumen-radiance-cache",
             .ownership = RenderGraphResourceOwnership::ExternallyOwned,
             .hasUndeclaredImplicitAccesses = true,
-            .conservativeReason = "Persistent probe atlas, probeFrames, and freeList remain conservative; indirection history is declaratively TemporalOwned",
+            .conservativeReason = "Persistent cacheIndirection, probe atlas, probeFrames, freeList, and indirectArgs remain conservative; allocatedProbeData history is declaratively TemporalOwned",
         };
     }
     std::span<const RenderSubsystemId> requiredSubsystems() const override
@@ -222,7 +257,7 @@ private:
     std::array<RadianceCacheClipmap, kRadianceCacheMaxClipmaps> previousClipmaps_{};
     uint64_t previousFrame_ = 0;
     uint32_t historyFirstFrame_ = 0;
-    ComputeKernel place_, clear_, mark_, markExtra_, remap_, allocate_, priority_, select_, setupArgs_, save_;
+    ComputeKernel place_, clear_, clearValid_, clearState_, mark_, markExtra_, remap_, allocate_, priority_, select_, setupArgs_, maskStale_;
     ComputeKernel generateTiles_, traceArgs_, trace_, filter_, borders_;
 };
 
@@ -287,17 +322,19 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
         return reflection.addBufferOutput(name, description).buffer(count * stride, stride).storageReadWrite();
     };
     addBuffer("cacheIndirection", "World probe cell to physical atlas slot", layout.gridCells(), 4).bufferLayout("u32");
-    reflection.addBufferInput("previousIndirection", "Last frame's world probe cell to atlas slot")
-        .buffer(uint64_t(layout.gridCells()) * 4u, 4).storageRead().temporalRead("indirection", -1, /*graphOwned=*/true);
-    reflection.addBufferOutput("savedIndirection", "Saved world probe cell to atlas slot for next frame")
-        .buffer(uint64_t(layout.gridCells()) * 4u, 4).storageWrite().temporalWrite("indirection", /*graphOwned=*/true);
+    reflection.addBufferInput("previousAllocatedProbeData", "Last frame's resident world probe descriptors")
+        .buffer(uint64_t(layout.probeCapacity()) * 8u, 8).storageRead()
+        .temporalRead("allocatedProbeData", -1, /*graphOwned=*/true);
+    reflection.addBufferOutput("allocatedProbeData", "Resident world probe descriptors for sparse 1D maintenance")
+        .buffer(uint64_t(layout.probeCapacity()) * 8u, 8).storageReadWrite()
+        .temporalWrite("allocatedProbeData", /*graphOwned=*/true);
     addBuffer("freeList", "Freed atlas slots", layout.probeCapacity(), 4);
     addBuffer("probeFrames", "Last traced and last used frame per slot", layout.probeCapacity(), 8);
     addBuffer("updateState", "Allocators, update budget, priority histogram and residency counters", kUpdateStateWords, 4)
         .bufferLayout("u32");
     addBuffer("traceData", "Selected world-space probes and packed tracing state", layout.probeCapacity(), 16);
     addBuffer("traceTiles", "Compacted directional trace tiles", layout.maxTraceTiles(), 8);
-    addBuffer("indirectArgs", "Per-stage dispatch arguments", kRadianceCacheIndirectDispatchCount * 3u, 4)
+    addBuffer("indirectArgs", "Per-stage dispatch arguments", uint64_t(layout.indirectDispatchCount()) * 3u, 4)
         .stageAccess(RenderGraphResourceAccess::BufferIndirectRead);
     addBuffer("rawAtlas", "Unfiltered directional radiance and latest hit distance in FP16", layout.atlasTexels(), 8);
     if (properties().value("progressiveAccumulation", RenderGraphProperties(false)) == true) {
@@ -307,7 +344,7 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
     if (sparseContinuation) {
         addBuffer("continuationHistory", "Indirect radiance and effective sample count per direction", layout.atlasTexels(), 8);
     }
-    addBuffer("filteredAtlas", "Spatially filtered probe radiance", layout.atlasTexels(), 8);
+    addBuffer("filteredAtlas", "Compact spatially filtered probe radiance", layout.tempAtlasTexels(), 8);
     auto& radiance = reflection.addTextureOutput("cacheRadiance", "Persistent bordered directional radiance atlas")
         .texture2D(layout.borderedAtlasEdge(), layout.borderedAtlasEdge()).storageWrite();
     radiance.format = Format::RGBA16Sfloat;
@@ -389,9 +426,12 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
     using KernelEntry = std::pair<const char*, ComputeKernel*>;
     const KernelEntry updates[]{
         {"lumenClearRadianceCacheUpdateMain", &clear_},
+        {"lumenClearValidIndirectionMain", &clearValid_},
+        {"lumenClearRadianceCacheStateMain", &clearState_},
         {"lumenRemapRadianceCacheProbesMain", &remap_}, {"lumenAllocateRadianceCacheProbesMain", &allocate_},
         {"lumenSelectRadianceCacheTraceProbesMain", &select_},
-        {"lumenSetupRadianceCacheDispatchMain", &setupArgs_}, {"lumenSaveRadianceCacheIndirectionMain", &save_},
+        {"lumenSetupRadianceCacheDispatchMain", &setupArgs_},
+        {"lumenMaskStaleRadianceCacheIndirectionMain", &maskStale_},
     };
     for (const auto& [entry, kernel] : updates) {
         if (auto result = compileKernel(update, entry, parameterAbi<RadianceCacheUpdateParams>(kUpdateABI), *kernel); !result) {
@@ -440,7 +480,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     const bool globalLightingChanged = world && world->worldEnvironment().astronomy.mode == environment::AstronomyMode::Manual &&
         !world->worldEnvironment().moon.enabled && lumenGlobalSunLightingChanged(previousSunMax, currentSunLighting.maximum);
     const bool historyValid = previousContent_ == content && previousFrame_ + 1u == context.frameIndex() &&
-        context.temporalValid("previousIndirection") && previousSubmitted && !globalLightingChanged;
+        context.temporalValid("previousAllocatedProbeData") && previousSubmitted && !globalLightingChanged;
     const uint32_t frameNumber = uint32_t(context.frameIndex() + 1u);
     uint32_t historyFirstFrame = 0u;
     const bool trackHistory = progressiveAccumulation_ || sparseContinuation_;
@@ -474,13 +514,13 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     auto& commands = context.commandBuffer();
     ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
     const auto buffer = [&](const char* name) -> Buffer* {
-        if (std::string_view(name) == "previousIndirection" || std::string_view(name) == "savedIndirection") {
+        if (std::string_view(name) == "previousAllocatedProbeData" || std::string_view(name) == "allocatedProbeData") {
             return context.temporalBuffer(name).buffer.buffer();
         }
         return context.outputBuffer(name).buffer();
     };
     const auto bind = [&](const char* name) { return writer.buffer(buffer(name)); };
-    if (buffer("previousIndirection") == nullptr || buffer("savedIndirection") == nullptr) {
+    if (buffer("previousAllocatedProbeData") == nullptr || buffer("allocatedProbeData") == nullptr) {
         return makeError(Error::InvalidArgument);
     }
     const auto position = context.inputTexture("position");
@@ -516,18 +556,24 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         if (!encodedPlacement) { return makeError(encodedPlacement.error()); }
         placement = *encodedPlacement;
     }
+    const bool fullUpdate = !historyValid;
+    const uint32_t tempProbeCapacity = layout_.tempProbeCapacity();
+    const uint32_t maxProbesToTrace = fullUpdate ? layout_.probeCapacity() : tempProbeCapacity;
+    const uint32_t filterBatchCount = fullUpdate ? layout_.maxFilterBatches() : 1u;
     const RadianceCacheUpdateParams updateParams{
         positionHandle, screenProbeHandle, bind("cacheClipmaps"), bind("previousClipmaps"),
-        bind("cacheIndirection"), bind("previousIndirection"), bind("freeList"), bind("probeFrames"),
-        bind("updateState"), bind("traceData"), bind("indirectArgs"),
+        bind("cacheIndirection"), bind("previousAllocatedProbeData"), bind("allocatedProbeData"),
+        bind("freeList"), bind("probeFrames"), bind("updateState"), bind("traceData"), bind("indirectArgs"),
         layout_.gridResolution, layout_.clipmapCount, layout_.probeCapacity(), uint32_t(probeCount),
-        frameNumber, historyValid, layout_.traceBudget, layout_.probeResolution, eye, historyFirstFrame};
+        frameNumber, historyValid, layout_.traceBudget, layout_.probeResolution, eye, historyFirstFrame,
+        maxProbesToTrace, tempProbeCapacity, filterBatchCount};
     const auto update = writer.encode(updateParams, kUpdateABI);
     if (!update) { return makeError(update.error()); }
     // UE boosts the priority histogram only. New-probe downsampling still uses the input budget.
     const uint32_t priorityBudget = layout_.traceBudget * (globalLightingChanged ? kGlobalLightingTraceBudgetScale : 1u);
     const auto priority = writer.encode(RadianceCachePriorityParams{
-        updateParams.updateState, priorityBudget, static_cast<uint32_t>(globalLightingChanged)}, kPriorityABI);
+        updateParams.updateState, updateParams.indirectArgs, priorityBudget,
+        static_cast<uint32_t>(globalLightingChanged), layout_.probeCapacity()}, kPriorityABI);
     if (!priority) { return makeError(priority.error()); }
     const auto mark = compactProbeAtlas_ ? writer.encode(CompactRadianceCacheMarkParams{updateParams,
         writer.buffer(context.inputBuffer("probeAdaptiveCount").buffer()), uniformCount}, kCompactMarkABI) : update;
@@ -544,10 +590,6 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         if (!encodedExtra) { return makeError(encodedExtra.error()); }
         markExtraEncoded = *encodedExtra;
     }
-    auto saveParams = updateParams;
-    saveParams.previousIndirection = bind("savedIndirection");
-    const auto saveUpdate = writer.encode(saveParams, kUpdateABI);
-    if (!saveUpdate) { return makeError(saveUpdate.error()); }
     auto traceScene = bindLumenGlobalTrace(context, writer);
     ShaderSampledImage cardAlbedo{};
     if (sparseContinuation_) {
@@ -566,14 +608,25 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     }
     const LumenSkyParameters sky = context.resources<EnvironmentResourceSet>() != nullptr
         ? bindLumenSky(context, writer) : LumenSkyParameters{};
-    const auto trace = writer.encode(RadianceCacheTraceParams{
+    const RadianceCacheTraceParams traceParams{
         traceScene, sky, bind("cacheClipmaps"), bind("cacheIndirection"), bind("traceData"),
         bind("updateState"), bind("traceTiles"), bind("indirectArgs"),
         bind("rawAtlas"), bind("filteredAtlas"), writer.storageImageHandle(context.outputTexture("cacheRadiance").view()),
         *gdfClipmaps, eye, layout_.maxTraceDistance, progressiveAccumulation_ ? bind("directionHistory") : ShaderBuffer{},
         frameNumber, cardAlbedo, sparseContinuation_ ? bind("continuationHistory") : ShaderBuffer{},
-        continuationProbability_}, kRadianceCacheTraceABI);
+        continuationProbability_, maxProbesToTrace, 0u};
+    const auto trace = writer.encode(traceParams, kRadianceCacheTraceABI);
     if (!trace) { return makeError(trace.error()); }
+    std::vector<EncodedParameters> filterBatchParams;
+    filterBatchParams.reserve(filterBatchCount);
+    filterBatchParams.push_back(*trace);
+    for (uint32_t batch = 1u; batch < filterBatchCount; ++batch) {
+        auto batchParams = traceParams;
+        batchParams.probeTraceOffset = batch * tempProbeCapacity;
+        const auto encodedBatch = writer.encode(batchParams, kRadianceCacheTraceABI);
+        if (!encodedBatch) { return makeError(encodedBatch.error()); }
+        filterBatchParams.push_back(*encodedBatch);
+    }
 
     using Access = RenderGraphResourceAccess;
     const RenderGraphStageUse uploadUses[]{{"cacheClipmaps", Access::BufferTransferWrite},
@@ -581,7 +634,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     const RenderGraphStageUse placeUses[]{{"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"placedProbes", Access::BufferStorageWrite}};
     std::vector<RenderGraphStage> stages;
-    stages.reserve(15);
+    stages.reserve(14 + 2u * filterBatchCount);
     stages.push_back({"Upload world probe clipmaps", uploadUses, [&](CommandBuffer& cmd) -> Result<> {
         if (auto result = cmd.retainResource(upload); !result) { return result; }
         cmd.hostWriteBarrier();
@@ -598,7 +651,11 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
             return place_.dispatch(cmd, placement, probeWidth, probeHeight, 1);
         }});
     }
-    const auto groups = (layout_.gridCells() + kUpdateThreads - 1u) / kUpdateThreads;
+    const uint32_t gridGroups = (layout_.gridCells() + kUpdateThreads - 1u) / kUpdateThreads;
+    const uint32_t clearGroups =
+        (std::max({layout_.gridCells(), layout_.probeCapacity(), kUpdateStateWords}) + kUpdateThreads - 1u) / kUpdateThreads;
+    const uint32_t clearStateGroups =
+        (std::max(layout_.probeCapacity(), kUpdateStateWords) + kUpdateThreads - 1u) / kUpdateThreads;
     const uint32_t markGroups = (uint32_t(probeCount) + kUpdateThreads - 1u) / kUpdateThreads;
     using Use = RenderGraphStageUse;
     constexpr Access read = Access::BufferStorageRead;
@@ -608,42 +665,48 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     constexpr Access sample = Access::TextureSampleRead;
 
     // Store the owners of the stage-use spans until all stages have been recorded.
-    std::array<std::vector<Use>, 14> stageUses;
-    size_t useIndex = 0;
+    std::deque<std::vector<Use>> stageUses;
     const auto dispatch = [&](const char* name, ComputeKernel& kernel, const EncodedParameters& encoded,
         uint32_t groupCount, std::initializer_list<Use> uses) {
-        auto& ownedUses = stageUses[useIndex++];
-        ownedUses.assign(uses);
-        stages.push_back({name, ownedUses, [&kernel, &encoded, groupCount](CommandBuffer& cmd) {
+        auto& ownedUses = stageUses.emplace_back(uses);
+        stages.push_back({name, ownedUses, [&kernel, encoded, groupCount](CommandBuffer& cmd) {
             return kernel.dispatch(cmd, encoded, groupCount, 1, 1);
         }});
     };
     const auto dispatch2D = [&](const char* name, ComputeKernel& kernel, const EncodedParameters& encoded,
         uint32_t groupsX, uint32_t groupsY, std::initializer_list<Use> uses) {
-        auto& ownedUses = stageUses[useIndex++];
-        ownedUses.assign(uses);
-        stages.push_back({name, ownedUses, [&kernel, &encoded, groupsX, groupsY](CommandBuffer& cmd) {
+        auto& ownedUses = stageUses.emplace_back(uses);
+        stages.push_back({name, ownedUses, [&kernel, encoded, groupsX, groupsY](CommandBuffer& cmd) {
             return kernel.dispatch(cmd, encoded, groupsX, groupsY, 1);
         }});
     };
-    const auto dispatchIndirect = [&](const char* name, ComputeKernel& kernel, uint32_t argumentIndex,
-        std::initializer_list<Use> uses, bool traceWork = false) {
-        auto& ownedUses = stageUses[useIndex++];
-        ownedUses.assign(uses);
+    const auto dispatchIndirect = [&](const char* name, ComputeKernel& kernel, const EncodedParameters& encoded,
+        uint32_t argumentIndex, std::initializer_list<Use> uses, bool traceWork = false) {
+        auto& ownedUses = stageUses.emplace_back(uses);
         ownedUses.push_back({"indirectArgs", indirect});
         if (traceWork && progressiveAccumulation_) { ownedUses.push_back({"directionHistory", rw}); }
         if (traceWork && sparseContinuation_) {
             ownedUses.push_back({"cardAlbedo", sample});
             ownedUses.push_back({"continuationHistory", rw});
         }
-        stages.push_back({name, ownedUses, [&, argumentIndex, kernelPtr = &kernel](CommandBuffer& cmd) -> Result<> {
+        stages.push_back({name, ownedUses, [&, argumentIndex, kernelPtr = &kernel, encoded](CommandBuffer& cmd) -> Result<> {
             constexpr uint32_t stride = 3 * sizeof(uint32_t);
             const auto args = buffer("indirectArgs")->slice({argumentIndex * stride, stride});
             if (!args) { return makeError(args.error()); }
-            return kernelPtr->dispatchIndirect(cmd, *trace, *args);
+            return kernelPtr->dispatchIndirect(cmd, encoded, *args);
         }});
     };
-    dispatch("Clear world probe requests", clear_, *update, groups, {{"cacheIndirection", write}, {"updateState", rw}});
+    if (historyValid) {
+        // ClearState only resets allocatedProbeData and updateState[2..33], leaving kProbeAllocator[0] intact.
+        // Running it before ClearValid turns the updateState WAR into a RAW memory barrier rather than an execution-only barrier.
+        dispatch("Clear world probe update state", clearState_, *update, clearStateGroups,
+            {{"allocatedProbeData", write}, {"updateState", rw}});
+        dispatchIndirect("Clear valid world probe indirection", clearValid_, *update, kAllocatedProbesDispatchSlot,
+            {{"previousAllocatedProbeData", read}, {"updateState", read}, {"cacheIndirection", write}});
+    } else {
+        dispatch("Clear world probe requests", clear_, *update, clearGroups,
+            {{"cacheIndirection", write}, {"allocatedProbeData", write}, {"updateState", rw}});
+    }
     if (compactProbeAtlas_) {
         dispatch("Mark world probes from screen probes", mark_, *mark, markGroups,
             {{"cacheClipmaps", read}, {"probePositions", read}, {"probeAdaptiveCount", read}, {"position", sample},
@@ -658,43 +721,43 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
             {{"cacheClipmaps", read}, {"extraPosition", sample}, {"cacheIndirection", rw}, {"updateState", rw}});
     }
     if (historyValid) {
-        dispatch("Remap persistent world probes", remap_, *update, groups,
-            {{"cacheClipmaps", read}, {"previousClipmaps", read}, {"previousIndirection", read},
+        dispatchIndirect("Remap persistent world probes", remap_, *update, kAllocatedProbesDispatchSlot,
+            {{"cacheClipmaps", read}, {"previousClipmaps", read}, {"previousAllocatedProbeData", read},
                 {"cacheIndirection", rw}, {"updateState", rw}, {"probeFrames", rw}, {"freeList", write}});
     }
-    dispatch("Allocate requested world probes", allocate_, *update, groups,
-        {{"cacheClipmaps", read}, {"cacheIndirection", rw}, {"updateState", rw}, {"probeFrames", rw}, {"freeList", read}});
-    dispatch("Select probe priority budget", priority_, *priority, 1, {{"updateState", rw}});
-    dispatch("Select probes to trace", select_, *update, groups,
-        {{"cacheClipmaps", read}, {"cacheIndirection", read}, {"updateState", rw}, {"probeFrames", rw}, {"traceData", write}});
-    dispatch("Set up probe dispatches", setupArgs_, *update, 1, {{"updateState", rw}, {"indirectArgs", write}});
-    dispatchIndirect("Generate directional trace tiles", generateTiles_, 0,
+    dispatch("Allocate requested world probes", allocate_, *update, gridGroups,
+        {{"cacheClipmaps", read}, {"cacheIndirection", rw}, {"allocatedProbeData", write},
+            {"updateState", rw}, {"probeFrames", rw}, {"freeList", read}});
+    dispatch("Select probe priority budget", priority_, *priority, 1, {{"updateState", rw}, {"indirectArgs", rw}});
+    dispatchIndirect("Select probes to trace", select_, *update, kAllocatedProbesDispatchSlot,
+        {{"cacheClipmaps", read}, {"allocatedProbeData", read}, {"updateState", rw}, {"probeFrames", rw}, {"traceData", write}});
+    dispatch("Set up probe dispatches", setupArgs_, *update, 1, {{"updateState", rw}, {"indirectArgs", rw}});
+    dispatchIndirect("Generate directional trace tiles", generateTiles_, *trace, kGenerateTilesDispatchSlot,
         {{"cacheClipmaps", read}, {"traceData", read}, {"traceTiles", write}, {"updateState", rw}});
     dispatch("Set up directional trace dispatch", traceArgs_, *trace, 1, {{"updateState", read}, {"indirectArgs", rw}});
-    dispatchIndirect("Trace world probe radiance", trace_, 3,
+    dispatchIndirect("Trace world probe radiance", trace_, *trace, kTraceDispatchSlot,
         {{"cacheClipmaps", read}, {"traceData", read}, {"traceTiles", read}, {"updateState", sparseContinuation_ ? rw : read},
             {"rawAtlas", trackHistory ? rw : write},
             {"pageTable", sample}, {"pageAtlas", sample}, {"coarseMip", sample}, {"domain", read},
             {"objectGrid", read}, {"objectGridScene", read}, {"cards", read}, {"cardScene", read},
             {"cardDepth", sample}, {sparseContinuation_ ? "cardDirectRadiance" : "cardLighting", sample}}, true);
     if (trackHistory) {
-        // Keep private residency for the scheduler and publish only probes
-        // traced in this lighting epoch before filtering or Gather can read them.
-        dispatch("Save and publish fresh world probe indirection", save_, *saveUpdate, groups,
-            {{"cacheIndirection", rw}, {"probeFrames", read}, {"savedIndirection", write}});
+        // Keep full residency in allocatedProbeData and mask stale probes from
+        // cacheIndirection before filtering or downstream Gather can read them.
+        dispatchIndirect("Mask stale world probe indirection", maskStale_, *update, kAllocatedProbesDispatchSlot,
+            {{"allocatedProbeData", read}, {"probeFrames", read}, {"updateState", read}, {"cacheIndirection", rw}});
     }
-    dispatchIndirect("Filter directional probe radiance", filter_, 1,
-        {{"cacheClipmaps", read}, {"cacheIndirection", read}, {"traceData", read},
-            {"rawAtlas", read}, {"filteredAtlas", write}});
-    dispatchIndirect("Fix up octahedral atlas borders", borders_, 2,
-        {{"cacheClipmaps", read}, {"traceData", read}, {"filteredAtlas", read}, {"cacheRadiance", Access::TextureStorageWrite}});
-    if (!trackHistory) {
-        dispatch("Save world probe indirection", save_, *saveUpdate, groups,
-            {{"cacheIndirection", read}, {"savedIndirection", write}});
+    for (uint32_t batch = 0u; batch < filterBatchCount; ++batch) {
+        const uint32_t filterSlot = kFilterDispatchSlotBase + batch * 2u;
+        dispatchIndirect("Filter directional probe radiance", filter_, filterBatchParams[batch], filterSlot,
+            {{"cacheClipmaps", read}, {"cacheIndirection", read}, {"traceData", read},
+                {"rawAtlas", read}, {"filteredAtlas", write}});
+        dispatchIndirect("Fix up octahedral atlas borders", borders_, filterBatchParams[batch], filterSlot + 1u,
+            {{"cacheClipmaps", read}, {"traceData", read}, {"filteredAtlas", read}, {"cacheRadiance", Access::TextureStorageWrite}});
     }
 
     if (auto result = context.executeStages(stages); !result) { return result; }
-    context.setTemporalWritten("savedIndirection", true);
+    context.setTemporalWritten("allocatedProbeData", true);
     auto submission = std::make_shared<SubmissionTransaction>([] {}, [] {});
     if (auto result = commands.addSubmissionTransaction(submission); !result) { return result; }
     previousSubmission_ = std::move(submission);

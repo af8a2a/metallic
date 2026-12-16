@@ -2124,7 +2124,7 @@ public:
             cardBufferCapture("RadianceCache.updateState", 32),
             cardBufferCapture("RadianceCache.cacheIndirection", kGridCells)});
         if (progressive_) {
-            cacheResources.push_back(cardBufferCapture("RadianceCache.savedIndirection", kGridCells));
+            cacheResources.push_back(cardBufferCapture("RadianceCache.allocatedProbeData", 2u * kAtlasSlots));
             cacheResources.push_back(cardBufferCapture("RadianceCache.probeFrames", 2u * kAtlasSlots));
             cacheResources.push_back(cardBufferCapture("RadianceCache.directionHistory", kAtlasSlots * kDirectionsPerProbe));
         }
@@ -2145,7 +2145,7 @@ public:
             return RHITestResult::fail("Could not initialize WRC fixture lighting");
         }
 
-        std::vector<uint8_t> previousIndirection;
+        std::vector<uint32_t> previousIndirection;
         uint32_t firstFrameOfLighting = 0;
         bool accumulated = false;
         bool pruned = false;
@@ -2170,11 +2170,38 @@ public:
             using GdfStatistics = std::array<uint32_t, 4>;
             const auto& counters = cache->artifacts[0].bytes;
             const auto& publishedIndirection = cache->artifacts[1].bytes;
-            const auto& indirection = progressive_ ? cache->artifacts[2].bytes : publishedIndirection;
-            if (counters.size() != sizeof(CacheStatistics) || indirection.size() != kGridCells * sizeof(uint32_t) ||
-                    publishedIndirection.size() != indirection.size() ||
+            if (counters.size() != sizeof(CacheStatistics) ||
+                    publishedIndirection.size() != kGridCells * sizeof(uint32_t) ||
                     gdf->artifacts[0].bytes.size() != sizeof(GdfStatistics)) {
                 return std::string(stage) + ": Unexpected cache or GDF readback size";
+            }
+            constexpr uint32_t kInvalidSlot = std::numeric_limits<uint32_t>::max();
+            std::vector<uint32_t> indirection(kGridCells, kInvalidSlot);
+            if (progressive_) {
+                const auto& allocatedData = cache->artifacts[2].bytes;
+                if (allocatedData.size() != 2u * kAtlasSlots * sizeof(uint32_t)) {
+                    return std::string(stage) + ": Unexpected AllocatedProbeData readback size";
+                }
+                for (uint32_t slot = 0; slot < kAtlasSlots; ++slot) {
+                    const uint32_t word0 = readSurfaceValue<uint32_t>(allocatedData, slot * 2u);
+                    if ((word0 & (1u << 31u)) == 0u) { continue; }
+                    const uint32_t x = word0 & 0xffu;
+                    const uint32_t y = (word0 >> 8u) & 0xffu;
+                    const uint32_t z = (word0 >> 16u) & 0xffu;
+                    const uint32_t clipmap = (word0 >> 24u) & 0x7u;
+                    if (clipmap != 0u || x >= kGridResolution || y >= kGridResolution || z >= kGridResolution) {
+                        return std::string(stage) + ": AllocatedProbeData has out-of-range cell or clipmap";
+                    }
+                    const uint32_t cell = x + (y + z * kGridResolution) * kGridResolution;
+                    if (indirection[cell] != kInvalidSlot) {
+                        return std::string(stage) + ": Duplicate resident world cell in AllocatedProbeData";
+                    }
+                    indirection[cell] = slot;
+                }
+            } else {
+                for (uint32_t cell = 0; cell < kGridCells; ++cell) {
+                    indirection[cell] = readSurfaceValue<uint32_t>(publishedIndirection, cell);
+                }
             }
             const auto stats = readSurfaceValue<CacheStatistics>(counters, 0);
             const auto gdfStats = readSurfaceValue<GdfStatistics>(gdf->artifacts[0].bytes, 0);
@@ -2205,7 +2232,7 @@ public:
                 }
                 uint32_t traceFrame = 0;
                 for (uint32_t cell = 0; cell < kGridCells; ++cell) {
-                    const uint32_t slot = readSurfaceValue<uint32_t>(indirection, cell);
+                    const uint32_t slot = indirection[cell];
                     if (slot < kAtlasSlots) {
                         traceFrame = std::max(traceFrame, readSurfaceValue<uint32_t>(frames, slot * 2u));
                     }
@@ -2214,12 +2241,17 @@ public:
                 if (reset) { firstFrameOfLighting = traceFrame; }
 
                 for (uint32_t cell = 0; cell < kGridCells; ++cell) {
-                    const uint32_t slot = readSurfaceValue<uint32_t>(indirection, cell);
-                    if (slot >= kAtlasSlots) { continue; }
+                    const uint32_t slot = indirection[cell];
+                    const uint32_t published = readSurfaceValue<uint32_t>(publishedIndirection, cell);
+                    if (slot >= kAtlasSlots) {
+                        if (published != kInvalidSlot) {
+                            return std::string(stage) + ": Published indirection contains a slot missing from AllocatedProbeData";
+                        }
+                        continue;
+                    }
                     const uint32_t lastTraced = readSurfaceValue<uint32_t>(frames, slot * 2u);
                     const bool fresh = lastTraced >= firstFrameOfLighting;
-                    const uint32_t published = readSurfaceValue<uint32_t>(publishedIndirection, cell);
-                    if (published != (fresh ? slot : std::numeric_limits<uint32_t>::max())) {
+                    if (published != (fresh ? slot : kInvalidSlot)) {
                         return std::string(stage) + ": Published indirection disagrees with slot lighting freshness";
                     }
                     if (!fresh) {
@@ -2239,8 +2271,8 @@ public:
             if (retain) {
                 uint32_t overlap = 0;
                 for (size_t cell = 0; cell < kGridCells; ++cell) {
-                    const uint32_t before = readSurfaceValue<uint32_t>(previousIndirection, cell);
-                    const uint32_t after = readSurfaceValue<uint32_t>(indirection, cell);
+                    const uint32_t before = previousIndirection[cell];
+                    const uint32_t after = indirection[cell];
                     if (before < kAtlasSlots && after < kAtlasSlots) {
                         if (before != after) { return std::string(stage) + ": Resident world cell changed physical slots"; }
                         ++overlap;
@@ -2248,7 +2280,7 @@ public:
                 }
                 if (overlap < reused) { return std::string(stage) + ": WRC reuse counters exceed retained world cells"; }
             }
-            previousIndirection = indirection;
+            previousIndirection = std::move(indirection);
             return {};
         };
         if (auto message = check("Cold start with active Sun", false, true, true); !message.empty()) {
@@ -5499,6 +5531,552 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenRoughSpecularTransitionTest);
+
+debug::DebugValue cardFloatBufferCapture(std::string id, uint32_t count)
+{
+    return {{"id", std::move(id)}, {"layout", "f32"}, {"count", count}};
+}
+
+class LumenHistoryFixTest final : public RHITest {
+public:
+    LumenHistoryFixTest()
+    {
+        name = "lumen_history_fix";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        scene::SceneDocument document;
+        RenderGraph graph;
+        std::string log;
+        if (!loadSingleBounceFixture(context, document, graph, log)) { return RHITestResult::fail(log); }
+        if (!prepareGraph(graph)) { return RHITestResult::fail("Could not wire the Lumen HistoryFix test graph"); }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 2.2f};
+        camera.center = {0.0f, 0.0f, 0.0f};
+        camera.fovDegrees = 42.0f;
+        camera.farPlane = 8.0f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kSingleBounceEdge, kSingleBounceEdge)) {
+            return RHITestResult::fail("Could not initialize the HistoryFix camera");
+        }
+        bench::ValidationRecorder validation;
+        CardUpdateInspector inspector;
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        preview.bindRenderView(&view);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+            return RHITestResult::fail("HistoryFix preview setup: " + preview.lastLog());
+        }
+        preview.setEnvironment({.enabled = false, .visible = false});
+        if (!preview.setWorldEnvironment(environment::WorldEnvironment{}) || !preview.setLighting(document.lighting())) {
+            return RHITestResult::fail("Could not initialize the HistoryFix scene");
+        }
+        preview.setRecordingWorkerLimit(1);
+        preview.setDebugObserver(&inspector);
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "Deferred"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("Deferred.lumenPosition"), cardAtlasCapture("Deferred.lumenNormal"),
+                cardAtlasCapture("Deferred.lumenDiffuseAlbedo"), cardAtlasCapture("Deferred.color")})}},
+            {{"pass", "Temporal"}, {"resources", debug::DebugValue::array({
+                cardAtlasCapture("Temporal.historyFixTempDiffuse"), cardAtlasCapture("Temporal.indirectDiffuse"),
+                cardAtlasCapture("Temporal.historyWeight"), cardAtlasCapture("Temporal.color")})}},
+        })}}}};
+
+        std::array<CardCapture, 2> frame;
+        auto renderAndVerifyDisoccluded = [&](std::string_view label, float& outTvBefore, float& outTvAfter) -> std::string {
+            if (auto err = captureFrame(graph, preview, inspector, frame); !err.empty()) { return err; }
+            double sumBefore = 0.0, sumAfter = 0.0;
+            uint32_t pairs = 0, litPixels = 0;
+            for (uint32_t y = 0; y < kSingleBounceEdge; ++y) {
+                for (uint32_t x = 0; x < kSingleBounceEdge; ++x) {
+                    const size_t pixel = size_t(y) * kSingleBounceEdge + x;
+                    const auto pos = readSurfaceValue<std::array<float, 4>>(frame[0]->artifacts[0].bytes, pixel);
+                    const auto albedo = readHalf4(frame[0]->artifacts[2], pixel);
+                    const auto direct = readSurfaceValue<std::array<float, 4>>(frame[0]->artifacts[3].bytes, pixel);
+                    const auto indirect = readHalf4(frame[1]->artifacts[1], pixel);
+                    const float weight = readSurfaceValue<float>(frame[1]->artifacts[2].bytes, pixel);
+                    const auto color = readSurfaceValue<std::array<float, 4>>(frame[1]->artifacts[3].bytes, pixel);
+                    if (weight != 0.0f) {
+                        return std::format("{}: disoccluded frame retained non-zero history weight {} at pixel {}", label, weight, pixel);
+                    }
+                    for (size_t c = 0; c < 3; ++c) {
+                        if (!std::isfinite(indirect[c]) || indirect[c] < 0.0f) {
+                            return std::format("{}: non-finite or negative indirect diffuse at pixel {}", label, pixel);
+                        }
+                        if (std::abs(color[c] - (direct[c] + indirect[c])) > std::max(0.0005f, std::abs(indirect[c]) * 0.002f)) {
+                            return std::format("{}: composite color mismatch at pixel {}", label, pixel);
+                        }
+                    }
+                    if (pos[3] <= 0.0f) {
+                        if (indirect[0] != 0.0f || indirect[1] != 0.0f || indirect[2] != 0.0f) {
+                            return std::format("{}: background pixel received indirect lighting", label);
+                        }
+                        continue;
+                    }
+                    if (indirect[0] > 0.005f || indirect[1] > 0.005f || indirect[2] > 0.005f) { ++litPixels; }
+                    if (x + 1u < kSingleBounceEdge) {
+                        const size_t rightPixel = pixel + 1u;
+                        const auto posR = readSurfaceValue<std::array<float, 4>>(frame[0]->artifacts[0].bytes, rightPixel);
+                        if (posR[3] > 0.0f && std::abs(posR[3] - pos[3]) < 0.02f * pos[3]) {
+                            const auto n0 = readHalf4(frame[0]->artifacts[1], pixel);
+                            const auto n1 = readHalf4(frame[0]->artifacts[1], rightPixel);
+                            const float ndot = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
+                            if (ndot > 0.99f) {
+                                const auto temp0 = readHalf4(frame[1]->artifacts[0], pixel);
+                                const auto temp1 = readHalf4(frame[1]->artifacts[0], rightPixel);
+                                const auto albedoR = readHalf4(frame[0]->artifacts[2], rightPixel);
+                                const auto indR = readHalf4(frame[1]->artifacts[1], rightPixel);
+                                for (size_t c = 0; c < 3; ++c) {
+                                    const float unfixed0 = temp0[c] * albedo[c] * albedo[3];
+                                    const float unfixed1 = temp1[c] * albedoR[c] * albedoR[3];
+                                    sumBefore += std::abs(unfixed0 - unfixed1);
+                                    sumAfter += std::abs(indirect[c] - indR[c]);
+                                }
+                                ++pairs;
+                            }
+                        }
+                    }
+                }
+            }
+            if (litPixels < 200u || pairs < 200u) {
+                return std::format("{}: insufficient lit receiver coverage ({} lit, {} coplanar pairs)", label, litPixels, pairs);
+            }
+            outTvBefore = float(sumBefore / double(pairs));
+            outTvAfter = float(sumAfter / double(pairs));
+            if (!(outTvBefore > 0.0001f && outTvAfter < outTvBefore * 0.85f)) {
+                return std::format("{}: HistoryFix did not smooth disoccluded noise (before {:.6f}, after {:.6f})",
+                    label, outTvBefore, outTvAfter);
+            }
+            return {};
+        };
+
+        float f0Before = 0.0f, f0After = 0.0f;
+        if (auto err = renderAndVerifyDisoccluded("Frame 0", f0Before, f0After); !err.empty()) { return RHITestResult::fail(err); }
+
+        // Accumulate past historyFixNumFrames (4) and verify converged pixels pass through identically.
+        for (uint32_t step = 0; step < 5u; ++step) {
+            if (auto err = captureFrame(graph, preview, inspector, frame); !err.empty()) { return RHITestResult::fail(err); }
+        }
+        uint32_t convergedChecked = 0, litConverged = 0;
+        for (size_t pixel = 0; pixel < kAtlasPixels; ++pixel) {
+            const auto pos = readSurfaceValue<std::array<float, 4>>(frame[0]->artifacts[0].bytes, pixel);
+            if (pos[3] <= 0.0f) { continue; }
+            const float weight = readSurfaceValue<float>(frame[1]->artifacts[2].bytes, pixel);
+            if (weight < 0.79f) { continue; }
+            const auto albedo = readHalf4(frame[0]->artifacts[2], pixel);
+            const auto temp = readHalf4(frame[1]->artifacts[0], pixel);
+            const auto indirect = readHalf4(frame[1]->artifacts[1], pixel);
+            for (size_t c = 0; c < 3; ++c) {
+                const float expected = temp[c] * albedo[c] * albedo[3];
+                if (std::abs(indirect[c] - expected) > std::max(0.0005f, expected * 0.002f)) {
+                    return RHITestResult::fail(std::format(
+                        "Converged pixel {} channel {} diverged from HistoryFix pass-through ({} vs {})",
+                        pixel, c, indirect[c], expected));
+                }
+            }
+            if (indirect[0] > 0.005f || indirect[1] > 0.005f || indirect[2] > 0.005f) { ++litConverged; }
+            ++convergedChecked;
+        }
+        if (convergedChecked < 200u || litConverged < 200u) {
+            return RHITestResult::fail(std::format("Too few converged lit receiver pixels checked ({} converged, {} lit)",
+                convergedChecked, litConverged));
+        }
+
+        // Camera cut resets history and re-engages HistoryFix smoothing.
+        view.cameraCut();
+        float cutBefore = 0.0f, cutAfter = 0.0f;
+        if (auto err = renderAndVerifyDisoccluded("Camera cut", cutBefore, cutAfter); !err.empty()) { return RHITestResult::fail(err); }
+        if (validation.failed()) {
+            return RHITestResult::fail("HistoryFix Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format("HistoryFix smoothed disoccluded TV {:.5f}->{:.5f} (cut {:.5f}->{:.5f}) "
+            "and passed {} converged pixels through verbatim", f0Before, f0After, cutBefore, cutAfter, convergedChecked));
+    }
+
+private:
+    static std::array<float, 4> readHalf4(const debug::DebugArtifact& artifact, size_t pixel)
+    {
+        const auto h = readSurfaceValue<std::array<uint16_t, 4>>(artifact.bytes, pixel);
+        return {halfToFloat(h[0]), halfToFloat(h[1]), halfToFloat(h[2]), halfToFloat(h[3])};
+    }
+
+    static bool prepareGraph(render::RenderGraph& graph)
+    {
+        using namespace render;
+        const auto* deferred = graph.findNode("Deferred");
+        const auto* gather = graph.findNode("Gather");
+        if (!deferred || !gather) { return false; }
+        auto deferredProps = deferred->properties;
+        deferredProps.update({{"exportLumenPreviousPosition", true}, {"exportLumenDiffuseAlbedo", true}});
+        auto gatherProps = gather->properties;
+        gatherProps.update({{"finalGather", true}, {"irradianceFormat", "SH3"}, {"exportIndirectIrradiance", true},
+            {"stochasticInterpolation", true}, {"activeProbeDispatch", true}, {"compactProbeAtlas", true}});
+        if (!graph.setNodeProperties(deferred->id, std::move(deferredProps)) ||
+            !graph.setNodeProperties(gather->id, std::move(gatherProps)) ||
+            !graph.addNode("LumenTemporalGatherPass", "Temporal", {{"dynamicReprojection", true},
+                {"maxFramesAccumulated", 8u}, {"historyFix", true}, {"historyFixNumFrames", 4.0f},
+                {"historyFixNumSamples", 8u}, {"historyFixKernelRadius", 16.0f}, {"historyFixDepthWeightScale", 10000.0f}})) {
+            return false;
+        }
+        return graph.addEdge("Deferred.lumenPosition", "Temporal.position") &&
+            graph.addEdge("Deferred.lumenNormal", "Temporal.normal") &&
+            graph.addEdge("Deferred.lumenPreviousPosition", "Temporal.previousPosition") &&
+            graph.addEdge("Deferred.lumenDiffuseAlbedo", "Temporal.diffuseAlbedo") &&
+            graph.addEdge("Deferred.color", "Temporal.directColor") &&
+            graph.addEdge("Gather.indirectIrradiance", "Temporal.currentIndirectDiffuse") &&
+            graph.markOutput("Temporal.color");
+    }
+
+    static std::string captureFrame(render::RenderGraph& graph, render::RenderGraphPreviewRenderer& preview,
+        CardUpdateInspector& inspector, std::array<CardCapture, 2>& frame)
+    {
+        if (!preview.render(graph, kSingleBounceEdge, kSingleBounceEdge, "Temporal.color", false)) {
+            return "HistoryFix render failed: " + preview.lastLog();
+        }
+        inspector.runtime.poll();
+        const auto& response = inspector.response;
+        if (response.value("status", "") != "ok") { return response.dump(); }
+        auto& core = inspector.runtime.core();
+        const auto& jobs = response.at("result").at("jobs");
+        for (size_t index = 0; index < frame.size(); ++index) {
+            const auto id = jobs.at(index).at("job").get<std::string>();
+            frame[index] = core.completedCapture(id);
+            if (!frame[index]) { return core.dispatch({{"method", "jobs.get"}, {"params", {{"job", id}}}}).dump(); }
+            if (frame[index]->artifacts.size() != 4u) { return "Unexpected HistoryFix capture artifact count"; }
+        }
+        return {};
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenHistoryFixTest);
+
+class LumenScreenProbeDisocclusionTest final : public RHITest {
+public:
+    LumenScreenProbeDisocclusionTest()
+    {
+        name = "lumen_screen_probe_disocclusion";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        scene::SceneDocument document;
+        RenderGraph graph;
+        std::string log;
+        if (!loadSingleBounceFixture(context, document, graph, log)) { return RHITestResult::fail(log); }
+        const auto blocker = std::ranges::find_if(document.renderNodes(), [&](const auto& node) {
+            return document.renderPrimitives()[node.renderPrimitiveIndex].meshIndex == 2;
+        });
+        if (blocker == document.renderNodes().end() || !prepareGraph(graph)) {
+            return RHITestResult::fail("Could not configure ScreenProbeDisocclusion fixture");
+        }
+        const auto blockerObject = blocker->object;
+        auto blockerTransform = document.nodes().at(2).worldMatrix;
+        // Place the blocker in front of the center band of the receiver so moving it disoccludes receiver geometry.
+        blockerTransform.a[12] = 0.0f;
+        blockerTransform.a[13] = 0.0f;
+        if (!document.setObjectWorldMatrix(blockerObject, blockerTransform)) {
+            return RHITestResult::fail("Could not position blocker in front of receiver");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 2.2f};
+        camera.center = {0.0f, 0.0f, 0.0f};
+        camera.fovDegrees = 42.0f;
+        camera.farPlane = 8.0f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kSingleBounceEdge, kSingleBounceEdge)) {
+            return RHITestResult::fail("Could not initialize ScreenProbeDisocclusion camera");
+        }
+        bench::ValidationRecorder validation;
+        CardUpdateInspector inspector;
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        preview.bindRenderView(&view);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+            return RHITestResult::fail("Disocclusion preview setup: " + preview.lastLog());
+        }
+        preview.setEnvironment({.enabled = false, .visible = false});
+        if (!preview.setWorldEnvironment(environment::WorldEnvironment{}) || !preview.setLighting(document.lighting())) {
+            return RHITestResult::fail("Could not initialize ScreenProbeDisocclusion scene");
+        }
+        preview.setRecordingWorkerLimit(1);
+        preview.setDebugObserver(&inspector);
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "Gather"}, {"resources", debug::DebugValue::array({
+                cardBufferCapture("Gather.probeWorkState", 2u), cardBufferCapture("Gather.probeWorkList", kProbeSlots),
+                cardFloatBufferCapture("Gather.probeDisocclusion", kProbeSlots)})}},
+            {{"pass", "Temporal"}, {"resources", debug::DebugValue::array({cardAtlasCapture("Temporal.historyWeight")})}},
+        })}}}};
+
+        std::array<CardCapture, 2> frame;
+        auto countDisocclusion = [&](uint32_t& active, uint32_t& disoccluded, uint32_t& converged) -> std::string {
+            active = readSurfaceValue<uint32_t>(frame[0]->artifacts[0].bytes, 0);
+            if (active == 0 || active > kProbeSlots) { return "Invalid active probe count"; }
+            disoccluded = 0;
+            converged = 0;
+            for (uint32_t i = 0; i < active; ++i) {
+                const uint32_t slot = readSurfaceValue<uint32_t>(frame[0]->artifacts[1].bytes, i);
+                if (slot >= kProbeSlots) { return "Invalid active probe index"; }
+                const float flag = readSurfaceValue<float>(frame[0]->artifacts[2].bytes, slot);
+                if (flag != 0.0f && flag != 1.0f) {
+                    return std::format("Non-binary probeDisocclusion value {} at slot {}", flag, slot);
+                }
+                if (flag > 0.5f) { ++disoccluded; } else { ++converged; }
+            }
+            return {};
+        };
+
+        // Frame 0: no temporal history -> all active probes disoccluded.
+        if (auto err = captureFrame(graph, preview, inspector, frame); !err.empty()) { return RHITestResult::fail(err); }
+        uint32_t f0Active = 0, f0Disoccluded = 0, f0Converged = 0;
+        if (auto err = countDisocclusion(f0Active, f0Disoccluded, f0Converged); !err.empty()) { return RHITestResult::fail(err); }
+        if (f0Disoccluded != f0Active) {
+            return RHITestResult::fail(std::format("Frame 0 expected all {} probes disoccluded, got {}", f0Active, f0Disoccluded));
+        }
+
+        // Accumulate 5 stationary frames so temporal history exceeds DisocclusionMaxFrames (4).
+        for (uint32_t step = 0; step < 5u; ++step) {
+            if (auto err = captureFrame(graph, preview, inspector, frame); !err.empty()) { return RHITestResult::fail(err); }
+        }
+        uint32_t steadyActive = 0, steadyDisoccluded = 0, steadyConverged = 0;
+        if (auto err = countDisocclusion(steadyActive, steadyDisoccluded, steadyConverged); !err.empty()) { return RHITestResult::fail(err); }
+        if (steadyConverged < steadyActive / 2u) {
+            return RHITestResult::fail(std::format("Stationary frames failed to clear probe disocclusion ({} converged / {} active)",
+                steadyConverged, steadyActive));
+        }
+
+        // Move blocker upward to expose the center receiver band: newly revealed probes flip to 1 while static probes remain 0.
+        blockerTransform.a[13] += 0.35f;
+        if (!document.setObjectWorldMatrix(blockerObject, blockerTransform)) {
+            return RHITestResult::fail("Could not translate blocker for disocclusion test");
+        }
+        if (auto err = captureFrame(graph, preview, inspector, frame); !err.empty()) { return RHITestResult::fail(err); }
+        uint32_t movedActive = 0, movedDisoccluded = 0, movedConverged = 0;
+        if (auto err = countDisocclusion(movedActive, movedDisoccluded, movedConverged); !err.empty()) { return RHITestResult::fail(err); }
+        if (!(movedDisoccluded > steadyDisoccluded && movedConverged > 0u)) {
+            return RHITestResult::fail(std::format("Blocker motion did not produce partial disocclusion (steady {}/{}, moved {}/{})",
+                steadyDisoccluded, steadyActive, movedDisoccluded, movedActive));
+        }
+
+        // Camera cut invalidates temporal history -> all active probes disoccluded again.
+        view.cameraCut();
+        if (auto err = captureFrame(graph, preview, inspector, frame); !err.empty()) { return RHITestResult::fail(err); }
+        uint32_t cutActive = 0, cutDisoccluded = 0, cutConverged = 0;
+        if (auto err = countDisocclusion(cutActive, cutDisoccluded, cutConverged); !err.empty()) { return RHITestResult::fail(err); }
+        if (cutDisoccluded != cutActive) {
+            return RHITestResult::fail(std::format("Camera cut expected all {} probes disoccluded, got {}", cutActive, cutDisoccluded));
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("ScreenProbeDisocclusion Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format("Disocclusion flags: F0 {}/{}, steady {}/{}, blocker-move {}/{}, cut {}/{}",
+            f0Disoccluded, f0Active, steadyDisoccluded, steadyActive, movedDisoccluded, movedActive, cutDisoccluded, cutActive));
+    }
+
+private:
+    static constexpr uint32_t kTilesPerAxis = render::builtin_pass::lumenScreenProbeTiles(kSingleBounceEdge);
+    static constexpr uint32_t kProbeSlots = kTilesPerAxis * kTilesPerAxis * 3u / 2u;
+
+    static bool prepareGraph(render::RenderGraph& graph)
+    {
+        using namespace render;
+        const auto* deferred = graph.findNode("Deferred");
+        const auto* gather = graph.findNode("Gather");
+        if (!deferred || !gather) { return false; }
+        auto deferredProps = deferred->properties;
+        deferredProps["exportLumenPreviousPosition"] = true;
+        auto gatherProps = gather->properties;
+        gatherProps.update({{"finalGather", true}, {"irradianceFormat", "SH3"}, {"activeProbeDispatch", true},
+            {"compactProbeAtlas", true}, {"disocclusionSpatialFilter", true}, {"temporalHistoryProducer", "Temporal"}});
+        if (!graph.setNodeProperties(deferred->id, std::move(deferredProps)) ||
+            !graph.setNodeProperties(gather->id, std::move(gatherProps)) ||
+            !graph.addNode("LumenTemporalGatherPass", "Temporal", {{"dynamicReprojection", true},
+                {"maxFramesAccumulated", 8u}, {"publishTemporalHistory", true}})) {
+            return false;
+        }
+        return graph.addEdge("Deferred.lumenPreviousPosition", "Gather.previousPosition") &&
+            graph.addEdge("Deferred.lumenPreviousPosition", "Temporal.previousPosition") &&
+            graph.addEdge("Deferred.lumenPosition", "Temporal.position") &&
+            graph.addEdge("Deferred.lumenNormal", "Temporal.normal") &&
+            graph.addEdge("Deferred.color", "Temporal.directColor") &&
+            graph.addEdge("Gather.indirectDiffuse", "Temporal.currentIndirectDiffuse") &&
+            graph.markOutput("Temporal.color");
+    }
+
+    static std::string captureFrame(render::RenderGraph& graph, render::RenderGraphPreviewRenderer& preview,
+        CardUpdateInspector& inspector, std::array<CardCapture, 2>& frame)
+    {
+        if (!preview.render(graph, kSingleBounceEdge, kSingleBounceEdge, "Temporal.color", false)) {
+            return "ScreenProbeDisocclusion render failed: " + preview.lastLog();
+        }
+        inspector.runtime.poll();
+        const auto& response = inspector.response;
+        if (response.value("status", "") != "ok") { return response.dump(); }
+        auto& core = inspector.runtime.core();
+        const auto& jobs = response.at("result").at("jobs");
+        for (size_t index = 0; index < frame.size(); ++index) {
+            const auto id = jobs.at(index).at("job").get<std::string>();
+            frame[index] = core.completedCapture(id);
+            if (!frame[index]) { return core.dispatch({{"method", "jobs.get"}, {"params", {{"job", id}}}}).dump(); }
+        }
+        return {};
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenScreenProbeDisocclusionTest);
+
+class LumenSIS16x16Test final : public RHITest {
+public:
+    LumenSIS16x16Test()
+    {
+        name = "lumen_sis_16x16";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        scene::SceneDocument document;
+        RenderGraph graph;
+        std::string log;
+        if (!loadSingleBounceFixture(context, document, graph, log)) { return RHITestResult::fail(log); }
+        const auto* gather = graph.findNode("Gather");
+        if (!gather) { return RHITestResult::fail("Missing Gather node in SingleBounce fixture"); }
+        auto gatherProps = gather->properties;
+        gatherProps.update({{"finalGather", true}, {"irradianceFormat", "SH3"}, {"tracingOctahedronResolution", 16},
+            {"structuredImportanceSampling", true}, {"activeProbeDispatch", true}, {"compactProbeAtlas", true}});
+        if (!graph.setNodeProperties(gather->id, std::move(gatherProps)) || !graph.markOutput("Gather.color")) {
+            return RHITestResult::fail("Could not configure 16x16 SIS graph");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 2.2f};
+        camera.center = {0.0f, 0.0f, 0.0f};
+        camera.fovDegrees = 42.0f;
+        camera.farPlane = 8.0f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kSingleBounceEdge, kSingleBounceEdge)) {
+            return RHITestResult::fail("Could not initialize 16x16 SIS camera");
+        }
+        bench::ValidationRecorder validation;
+        CardUpdateInspector inspector;
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        preview.bindRenderView(&view);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false, context.enableValidation, validation.sink())) {
+            return RHITestResult::fail("16x16 SIS preview setup: " + preview.lastLog());
+        }
+        preview.setEnvironment({.enabled = false, .visible = false});
+        if (!preview.setWorldEnvironment(environment::WorldEnvironment{}) || !preview.setLighting(document.lighting())) {
+            return RHITestResult::fail("Could not initialize 16x16 SIS scene");
+        }
+        preview.setRecordingWorkerLimit(1);
+        preview.setDebugObserver(&inspector);
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "Gather"}, {"resources", debug::DebugValue::array({
+                cardBufferCapture("Gather.probeWorkState", 2u), cardBufferCapture("Gather.probeWorkList", kProbeSlots),
+                cardFloatBufferCapture("Gather.probeBrdfPdfSH", kProbeSlots * 9u),
+                cardFloatBufferCapture("Gather.probeLightingPdf", kProbeSlots * kRaysPerProbe),
+                cardBufferCapture("Gather.structuredRayInfo", kProbeSlots * kRaysPerProbe),
+                cardAtlasCapture("Gather.indirectDiffuse")})}},
+        })}}}};
+
+        uint32_t subdividedRays = 0;
+        uint32_t nonUniformLightingProbes = 0;
+        uint32_t litPixels = 0;
+        for (uint32_t frameIndex = 0; frameIndex < 3u; ++frameIndex) {
+            if (!preview.render(graph, kSingleBounceEdge, kSingleBounceEdge, "Gather.color", false)) {
+                return RHITestResult::fail("16x16 SIS render failed: " + preview.lastLog());
+            }
+            inspector.runtime.poll();
+            const auto& response = inspector.response;
+            if (response.value("status", "") != "ok") { return RHITestResult::fail(response.dump()); }
+            auto& core = inspector.runtime.core();
+            const auto id = response.at("result").at("jobs").at(0).at("job").get<std::string>();
+            const auto capture = core.completedCapture(id);
+            if (!capture) {
+                return RHITestResult::fail(core.dispatch({{"method", "jobs.get"}, {"params", {{"job", id}}}}).dump());
+            }
+            if (capture->artifacts.size() != 6u) { return RHITestResult::fail("Unexpected 16x16 SIS capture artifact count"); }
+
+            const uint32_t active = readSurfaceValue<uint32_t>(capture->artifacts[0].bytes, 0);
+            if (active == 0 || active > kProbeSlots) {
+                return RHITestResult::fail(std::format("Frame {} invalid active probe count {}", frameIndex, active));
+            }
+            for (uint32_t i = 0; i < active; ++i) {
+                const uint32_t slot = readSurfaceValue<uint32_t>(capture->artifacts[1].bytes, i);
+                if (slot >= kProbeSlots) { return RHITestResult::fail("Invalid probe slot"); }
+                const float sh0 = readSurfaceValue<float>(capture->artifacts[2].bytes, slot * 9u);
+                if (!std::isfinite(sh0) || sh0 <= 0.0f) {
+                    return RHITestResult::fail(std::format("Frame {} slot {} invalid 1x LDS BRDF SH0 {}", frameIndex, slot, sh0));
+                }
+                for (uint32_t c = 1u; c < 9u; ++c) {
+                    const float sh = readSurfaceValue<float>(capture->artifacts[2].bytes, slot * 9u + c);
+                    if (!std::isfinite(sh)) { return RHITestResult::fail("Non-finite BRDF SH coefficient"); }
+                }
+                float pdfSum = 0.0f, minPdf = 1e9f, maxPdf = 0.0f;
+                for (uint32_t r = 0; r < kRaysPerProbe; ++r) {
+                    const float pdf = readSurfaceValue<float>(capture->artifacts[3].bytes, slot * kRaysPerProbe + r);
+                    if (!std::isfinite(pdf) || pdf < 0.0f) {
+                        return RHITestResult::fail(std::format("Frame {} slot {} invalid lighting PDF {}", frameIndex, slot, pdf));
+                    }
+                    pdfSum += pdf;
+                    minPdf = std::min(minPdf, pdf);
+                    maxPdf = std::max(maxPdf, pdf);
+                    const uint32_t info = readSurfaceValue<uint32_t>(capture->artifacts[4].bytes, slot * kRaysPerProbe + r);
+                    const uint32_t tx = info & 0x3fu;
+                    const uint32_t ty = (info >> 6u) & 0x3fu;
+                    const uint32_t level = (info >> 12u) & 0xfu;
+                    if (level > 1u) {
+                        return RHITestResult::fail(std::format("Frame {} slot {} ray {} invalid SIS level {}", frameIndex, slot, r, level));
+                    }
+                    const uint32_t mipSize = 32u >> level;
+                    if (tx >= mipSize || ty >= mipSize) {
+                        return RHITestResult::fail(std::format("Frame {} slot {} ray {} OOB coord ({},{}) for mip {}",
+                            frameIndex, slot, r, tx, ty, mipSize));
+                    }
+                    if (level == 0u) { ++subdividedRays; }
+                }
+                if (pdfSum > 0.0f && std::abs(pdfSum - 1.0f) > 0.05f) {
+                    return RHITestResult::fail(std::format("Frame {} slot {} 16x16 lighting PDF sum {} != 1", frameIndex, slot, pdfSum));
+                }
+                if (frameIndex == 2u && maxPdf > minPdf + 0.0005f) { ++nonUniformLightingProbes; }
+            }
+            if (frameIndex == 2u) {
+                for (size_t pixel = 0; pixel < kAtlasPixels; ++pixel) {
+                    const auto h = readSurfaceValue<std::array<uint16_t, 4>>(capture->artifacts[5].bytes, pixel);
+                    const float r = halfToFloat(h[0]), g = halfToFloat(h[1]), b = halfToFloat(h[2]);
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                        return RHITestResult::fail("16x16 SIS produced non-finite indirect diffuse");
+                    }
+                    if (r > 0.005f || g > 0.005f || b > 0.005f) { ++litPixels; }
+                }
+            }
+        }
+        if (subdividedRays == 0u || nonUniformLightingProbes == 0u || litPixels < 200u) {
+            return RHITestResult::fail(std::format("16x16 SIS did not exercise subdivision/history ({} subdivided, {} non-uniform PDF probes, {} lit pixels)",
+                subdividedRays, nonUniformLightingProbes, litPixels));
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("16x16 SIS Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format("16x16 SIS verified across 3 frames ({} subdivided level-0 rays, {} history-guided PDF probes, {} lit pixels)",
+            subdividedRays, nonUniformLightingProbes, litPixels));
+    }
+
+private:
+    static constexpr uint32_t kTilesPerAxis = render::builtin_pass::lumenScreenProbeTiles(kSingleBounceEdge);
+    static constexpr uint32_t kProbeSlots = kTilesPerAxis * kTilesPerAxis * 3u / 2u;
+    static constexpr uint32_t kRaysPerProbe = 16u * 16u;
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenSIS16x16Test);
 
 } // namespace
 } // namespace metallic::tests

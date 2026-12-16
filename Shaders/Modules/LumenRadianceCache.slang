@@ -7,6 +7,37 @@ public static const uint kLumenRadianceInvalidProbe = 0xffffffffu;
 public static const uint kLumenRadianceUsedProbe = 0xfffffffeu;
 public static const uint kLumenRadianceResetDirectionHistory = 1u << 30u;
 
+// UE6 LumenRadianceCacheUpdate.ush, FAllocatedProbeData packed into uint2 per atlas slot.
+public struct LumenAllocatedProbeData
+{
+    public uint3 probeCoord;
+    public uint clipmapIndex;
+    public uint priorityBucketIndex;
+    public uint probeTraceCost;
+    public bool valid;
+};
+
+public uint2 encodeLumenAllocatedProbeData(LumenAllocatedProbeData data)
+{
+    uint word0 = (data.probeCoord.x & 0xffu) | ((data.probeCoord.y & 0xffu) << 8u) |
+        ((data.probeCoord.z & 0xffu) << 16u) | ((data.clipmapIndex & 0x7u) << 24u) |
+        (data.valid ? (1u << 31u) : 0u);
+    uint costBit = data.probeTraceCost == 1u ? 0u : 1u;
+    uint word1 = (data.priorityBucketIndex & 0xfu) | (costBit << 4u);
+    return uint2(word0, word1);
+}
+
+public LumenAllocatedProbeData decodeLumenAllocatedProbeData(uint2 packed)
+{
+    LumenAllocatedProbeData data;
+    data.probeCoord = uint3(packed.x & 0xffu, (packed.x >> 8u) & 0xffu, (packed.x >> 16u) & 0xffu);
+    data.clipmapIndex = (packed.x >> 24u) & 0x7u;
+    data.valid = (packed.x & (1u << 31u)) != 0u;
+    data.priorityBucketIndex = packed.y & 0xfu;
+    data.probeTraceCost = ((packed.y >> 4u) & 0x1u) == 0u ? 1u : 4u;
+    return data;
+}
+
 public struct LumenRadianceCacheClipmap
 {
     public float4 cornerAndCellSize;

@@ -35,8 +35,13 @@ static const uint kReflectionDownsampleFactor = 2u;
 static const uint kReflectionDownsampleFactor = 1u;
 #endif
 
-// UE r.Lumen.Reflections.TraceCompaction.GroupSizeInTraceTiles, with the fallback forced to one tile.
-#if defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if !defined(METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE)
+#define METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE 0
+#endif
+
+// UE6 WAVE_OP_WAVE_SIZE = 0 | 32 | 64: 16 tiles (1024 threads) per compaction group on Wave32/Wave64;
+// 1 tile (64 threads) for the non-wave-ops fallback to keep sharedTraceTexels compact and coherent.
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
 static const uint kTilesPerCompactionGroup = 16u;
 #else
 static const uint kTilesPerCompactionGroup = 1u;
@@ -90,8 +95,10 @@ void lumenReflectionInitWorkMain()
     workCounts[kGDFRayCount] = 0u;
 }
 
-#if defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE < 64
 groupshared uint sharedReflectionTileMask;
+#endif
 #else
 groupshared uint sharedReflectionTileMask[kReflectionTilePixels];
 #endif
@@ -110,8 +117,9 @@ void lumenReflectionMarkTilesMain(uint3 group : SV_GroupID, uint3 thread : SV_Di
         const float fadeAlpha = saturate((params.maxRoughness - specular.w) * (1.0f / 0.1f));
         reflectionBit = position.w > 0.0f && any(specular.xyz > 0.0f) && fadeAlpha > 0.0f ? kReflectionTileBit : 0u;
     }
-#if defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
     reflectionBit = WaveActiveBitOr(reflectionBit);
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE < 64
     if (WaveGetLaneCount() < kReflectionTilePixels) {
         if (index == 0u) { sharedReflectionTileMask = 0u; }
         GroupMemoryBarrierWithGroupSync();
@@ -119,6 +127,7 @@ void lumenReflectionMarkTilesMain(uint3 group : SV_GroupID, uint3 thread : SV_Di
         GroupMemoryBarrierWithGroupSync();
         reflectionBit = sharedReflectionTileMask;
     }
+#endif
 #else
     sharedReflectionTileMask[index] = reflectionBit;
     [unroll]
@@ -136,7 +145,7 @@ void lumenReflectionMarkTilesMain(uint3 group : SV_GroupID, uint3 thread : SV_Di
     }
 }
 
-#if !defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE == 0
 groupshared uint sharedNumTiles;
 groupshared uint sharedNumClearTiles;
 groupshared uint sharedTileData[kReflectionTilePixels];
@@ -183,29 +192,37 @@ void lumenReflectionBuildTileListsMain(uint3 group : SV_GroupID, uint index : SV
 #else
     const uint2 tileDimensions = resolveTileDimensions;
 #endif
-#if defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
     const uint2 tile = group.xy * kReflectionTileSize + reflectionScheduleZOrder2D(index);
-    if (all(tile < tileDimensions)) {
-        const bool tileUsed = reflectionTileUsed(tileMask, tile, resolveTileDimensions);
-        const uint activeInWave = WaveActiveCountBits(tileUsed);
-        uint globalTileOffset = 0u;
-        if (WaveIsFirstLane() && activeInWave > 0u) {
-            InterlockedAdd(workCounts[kActiveTileCount], activeInWave, globalTileOffset);
-        }
-        globalTileOffset = WaveReadLaneFirst(globalTileOffset);
-        if (tileUsed) {
-            activeTiles[globalTileOffset + WavePrefixCountBits(true)] = packReflectionTile(tile);
-        }
+    const bool inBounds = all(tile < tileDimensions);
+    bool tileUsed = false;
+    if (inBounds) {
+        tileUsed = reflectionTileUsed(tileMask, tile, resolveTileDimensions);
+    }
+    const bool validUsed = tileUsed;
+    const bool validClear = inBounds && !tileUsed;
 
-        const uint clearInWave = WaveActiveCountBits(!tileUsed);
-        uint globalClearTileOffset = 0u;
-        if (WaveIsFirstLane() && clearInWave > 0u) {
-            InterlockedAdd(workCounts[kClearTileCount], clearInWave, globalClearTileOffset);
-        }
-        globalClearTileOffset = WaveReadLaneFirst(globalClearTileOffset);
-        if (!tileUsed) {
-            clearTiles[globalClearTileOffset + WavePrefixCountBits(true)] = packReflectionTile(tile);
-        }
+    // Keep all subgroup operations in uniform control flow across all 32/64 lanes.
+    const uint activeInWave = WaveActiveCountBits(validUsed);
+    const uint activeOffsetInWave = WavePrefixCountBits(validUsed);
+    uint globalTileOffset = 0u;
+    if (WaveIsFirstLane() && activeInWave > 0u) {
+        InterlockedAdd(workCounts[kActiveTileCount], activeInWave, globalTileOffset);
+    }
+    globalTileOffset = WaveReadLaneFirst(globalTileOffset);
+    if (validUsed) {
+        activeTiles[globalTileOffset + activeOffsetInWave] = packReflectionTile(tile);
+    }
+
+    const uint clearInWave = WaveActiveCountBits(validClear);
+    const uint clearOffsetInWave = WavePrefixCountBits(validClear);
+    uint globalClearTileOffset = 0u;
+    if (WaveIsFirstLane() && clearInWave > 0u) {
+        InterlockedAdd(workCounts[kClearTileCount], clearInWave, globalClearTileOffset);
+    }
+    globalClearTileOffset = WaveReadLaneFirst(globalClearTileOffset);
+    if (validClear) {
+        clearTiles[globalClearTileOffset + clearOffsetInWave] = packReflectionTile(tile);
     }
 #else
     if (index == 0u) {
@@ -262,21 +279,21 @@ void lumenReflectionSetupTileArgsMain()
 }
 
 groupshared uint sharedGlobalTraceTexelStartOffset;
-#if defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
 groupshared uint sharedGroupSum;
 #else
 groupshared uint sharedTraceTexelAllocator;
 groupshared uint sharedTraceTexels[kCompactionGroupThreads];
 #endif
 
-// UE ReflectionCompactTracesCS default software mode. Ray validity and hit state use Metallic's trace resources.
+// UE6 ReflectionCompactTracesCS default software mode (WAVE_OP_WAVE_SIZE = 0 | 32 | 64).
 [shader("compute")]
 [numthreads(kCompactionGroupThreads, 1, 1)]
 void lumenReflectionCompactRaysMain(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
     let params = getParameters<LumenReflectionScheduleParams>();
     let counts = resolveUniform(params.workCounts);
-#if defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
     if (index == 0u) { sharedGroupSum = 0u; }
 #else
     if (index == 0u) { sharedTraceTexelAllocator = 0u; }
@@ -312,7 +329,7 @@ void lumenReflectionCompactRaysMain(uint3 group : SV_GroupID, uint index : SV_Gr
 #endif
             if (traceValid) {
                 traceTexel = packReflectionTraceTexel(pixel);
-#if !defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE == 0
                 uint sharedOffset;
                 InterlockedAdd(sharedTraceTexelAllocator, 1u, sharedOffset);
                 sharedTraceTexels[sharedOffset] = traceTexel;
@@ -328,18 +345,20 @@ void lumenReflectionCompactRaysMain(uint3 group : SV_GroupID, uint index : SV_Gr
     const uint countIndex = kGDFRayCount;
 #endif
     let rayList = resolveUniform(params.rayList);
-#if defined(METALLIC_LUMEN_REFLECTION_WAVE_OPS)
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
     const uint lastLane = WaveGetLaneCount() - 1u;
     const uint lane = WaveGetLaneIndex();
     const uint offsetInWave = WavePrefixCountBits(traceValid);
     uint offsetInGroup = 0u;
     if (lane == lastLane) {
         const uint waveSum = offsetInWave + (traceValid ? 1u : 0u);
-        InterlockedAdd(sharedGroupSum, waveSum, offsetInGroup);
+        if (waveSum > 0u) {
+            InterlockedAdd(sharedGroupSum, waveSum, offsetInGroup);
+        }
     }
     offsetInGroup = WaveReadLaneAt(offsetInGroup, lastLane) + offsetInWave;
     GroupMemoryBarrierWithGroupSync();
-    if (index == 0u) {
+    if (index == 0u && sharedGroupSum > 0u) {
         InterlockedAdd(counts[countIndex], sharedGroupSum, sharedGlobalTraceTexelStartOffset);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -347,7 +366,7 @@ void lumenReflectionCompactRaysMain(uint3 group : SV_GroupID, uint index : SV_Gr
         rayList[sharedGlobalTraceTexelStartOffset + offsetInGroup] = traceTexel;
     }
 #else
-    if (index == 0u) {
+    if (index == 0u && sharedTraceTexelAllocator > 0u) {
         InterlockedAdd(counts[countIndex], sharedTraceTexelAllocator, sharedGlobalTraceTexelStartOffset);
     }
     GroupMemoryBarrierWithGroupSync();
