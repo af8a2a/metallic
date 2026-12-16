@@ -39,6 +39,7 @@
 #include <Windows.h>
 #include <cderr.h>
 #include <commdlg.h>
+#include "Editor/WindowsDisplayLuminance.h"
 #endif
 
 namespace metallic {
@@ -1663,11 +1664,20 @@ bool EditorApplication::createOrResizeSwapchain(uint32_t width, uint32_t height)
 
     (void)device_->waitIdle();
     const auto previousOutput = displayOutput_;
+#if defined(_WIN32)
+    const auto capabilities = windowsDisplayLuminance(window_);
+    if (!capabilities) {
+        spdlog::warn("[DisplayOutput] Could not query the current monitor ({}); requesting SDR",
+            render::resultToString(capabilities));
+    }
+    displayLuminance_ = capabilities.value_or(render::DisplayLuminanceCapabilities{});
+#else
     const SDL_PropertiesID windowProperties = SDL_GetWindowProperties(window_);
     displayLuminance_ = render::displayLuminanceFromScRGB(
         SDL_GetBooleanProperty(windowProperties, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false),
         SDL_GetFloatProperty(windowProperties, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 0.0f),
         SDL_GetFloatProperty(windowProperties, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f));
+#endif
     if (followSystemPaperWhite_) {
         displayOutput_ = render::withSystemPaperWhite(displayOutput_, displayLuminance_);
     }

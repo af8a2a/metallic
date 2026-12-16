@@ -6,7 +6,39 @@
 namespace metallic::tests {
 namespace {
 
-TEST(DisplayLuminance, ConvertsWindowsWhiteAndHeadroom)
+TEST(DisplayLuminance, WindowsMonitorChangeReplacesWhiteAndAbsolutePeak)
+{
+    const auto primary = render::displayLuminanceFromWindows(true, 3000, 1160.0f);
+    const auto secondary = render::displayLuminanceFromWindows(true, 4800, 380.0f);
+    EXPECT_EQ(primary.sdrWhiteNits, 240.0f);
+    EXPECT_EQ(primary.reportedPeakNits, 1160.0f);
+    EXPECT_TRUE(secondary.hdrEnabled);
+    EXPECT_EQ(secondary.sdrWhiteNits, 384.0f);
+    EXPECT_EQ(secondary.reportedPeakNits, 380.0f);
+    const auto followed = render::withSystemPaperWhite({.mode = render::DisplayOutputMode::HDR_scRGB}, secondary);
+    EXPECT_FLOAT_EQ(followed.paperWhiteNits, 384.0f);
+    EXPECT_FLOAT_EQ(followed.peakNits, 1000.0f);
+    EXPECT_TRUE(secondary.exceedsReportedPeak(followed.paperWhiteNits));
+    EXPECT_TRUE(secondary.exceedsReportedPeak(followed.peakNits));
+    EXPECT_FALSE(render::usableReportedDisplayPeak(followed, secondary));
+    EXPECT_FLOAT_EQ(render::withSystemPaperWhite(followed, primary).paperWhiteNits, 240.0f);
+}
+
+TEST(DisplayLuminance, WindowsMissingWhiteAndPeakAreIndependent)
+{
+    const auto missingWhite = render::displayLuminanceFromWindows(true, 0, 800.0f);
+    EXPECT_FALSE(missingWhite.sdrWhiteNits);
+    EXPECT_EQ(missingWhite.reportedPeakNits, 800.0f);
+    for (float peak : {0.0f, -1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        const auto missingPeak = render::displayLuminanceFromWindows(true, 3000, peak);
+        EXPECT_TRUE(missingPeak.hdrEnabled);
+        EXPECT_EQ(missingPeak.sdrWhiteNits, 240.0f);
+        EXPECT_FALSE(missingPeak.reportedPeakNits);
+    }
+    EXPECT_FALSE(render::displayLuminanceFromWindows(false, 1000, 800.0f).reportedPeakNits);
+}
+
+TEST(DisplayLuminance, ConvertsSDLWhiteAndHeadroom)
 {
     const auto display = render::displayLuminanceFromScRGB(true, 2.5f, 4.0f);
     EXPECT_TRUE(display.hdrEnabled);
