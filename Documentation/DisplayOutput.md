@@ -20,4 +20,23 @@ The editor requests `HDR_scRGB` by default on Windows. The **Display Output** me
 2. With a luminance meter, measure the 80/203/400/1000-nit patches in the unobstructed main viewport and record the display, OS settings, paper white, mastering target, and results. In either HDR mode the patch signal is absolute and does not change with the paper-white/mastering sliders; the physical display may tone-map or clip above its limits. In SDR, the calibration pattern normalizes by the selected paper white and clips above it; do not expect those four absolute readings from the SDR panel.
 3. Move the editor between displays or change Windows HDR state, then confirm the readings and active pair refresh. Check detached previews separately as SDR. For a short switch/present smoke, launch `Metallic.exe --smoke-test` with `METALLIC_SMOKE_TEST_SAMPLE=hdr-calibration`, `METALLIC_SMOKE_TEST_FRAMES=16`, and `METALLIC_SMOKE_TEST_OUTPUT_PROFILES=1`; that last flag cycles profiles instead of holding the initial environment setting.
 
-**Evidence status:** The [historical Windows 16-frame smoke](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/DisplayOutput.md) recorded all three Vulkan pairs and presentation. It did not measure panel luminance; the [historical ACEScg validation](https://github.com/af8a2a/metallic/blob/bc24b91d6530ddd11804585903c19acba188c308/Documentation/ACEScgMigrationValidation.md) also excluded physical HDR calibration. Fresh hardware measurement and cross-display verification for the new diagnostics are pending ([issue 55](https://github.com/af8a2a/metallic/issues/55)).
+**Evidence status:** The [2026-12-16 Windows validation](ACEScgMigrationValidation.md#hdr-output) confirmed all three negotiated pairs and 28 successful presents, including in-process profile switching. Physical luminance and cross-display behavior remain unverified ([issue 55](https://github.com/af8a2a/metallic/issues/55)).
+
+### Record physical luminance
+
+Use an interactive session, not the short smoke run. In the main window, open the calibration sample and close menus covering the viewport. The [upper half of the pattern](../Shaders/Modules/Core/DisplayOutput.slang#L55) has four neutral patches, left to right. Place the meter at 25% of the **pattern** height and at 12.5%, 37.5%, 62.5% and 87.5% of its width. Exclude letterboxing and editor chrome. Use the same viewport size, display preset and stabilization interval for all profiles.
+
+| Signal at the patch center | 80 nit | 203 nit | 400 nit | 1000 nit |
+| --- | ---: | ---: | ---: | ---: |
+| Expected [linear HDR composition](../Shaders/Features/PostProcess/FinalBlit.slang#L98), before any PQ conversion | 1 | 2.5375 | 5 | 12.5 |
+| Expected SDR sRGB code (8-bit, paper white 203 nits) | 168 | 255 | 255 | 255 |
+
+Copy the following table into the run record. Attach the active `[DisplayOutput]` line for each row and note the meter model, panel, OS HDR and SDR-white settings, viewport size and any display tone mapping. Enter **meter readings in cd/m²** only. Leave missing measurements blank. If the active profile changes during the sequence, record the transition and repeat that row.
+
+| Active profile | Left | Center-left | Center-right | Right | Observed clipping or roll-off |
+| --- | --- | --- | --- | --- | --- |
+| `SDR_sRGB` | | | | | |
+| `HDR_scRGB` | | | | | |
+| `HDR10_PQ` | | | | | |
+
+For HDR, report the measured minus nominal luminance for each patch. For SDR, compare the last three patches to the displayed white at this setting, not to the HDR nit labels. Neither the OS estimate nor a PPM preview is a meter reading.
