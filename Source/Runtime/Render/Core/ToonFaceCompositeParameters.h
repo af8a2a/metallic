@@ -2,6 +2,10 @@
 #include "StrandParameters.h"
 
 #ifdef __cplusplus
+#include "Runtime/Render/Core/ComputeResourceEncoder.h"
+#include <cstddef>
+#include <cstdint>
+
 namespace metallic::render {
 
 // Compact 8-bit semantic mask exported per pixel by VisibilityBufferDeferredPass
@@ -29,11 +33,17 @@ inline constexpr bool isToonOverlaySurfaceClass(uint32_t surfaceMask) noexcept
 
 using ToonSampledUInt = StrandSampled;
 
-inline constexpr uint32_t kToonCompositeFlagEnabled       = 1u << 0u;
-inline constexpr uint32_t kToonCompositeFlagBangsShadow   = 1u << 1u;
-inline constexpr uint32_t kToonCompositeFlagSeeThrough    = 1u << 2u;
-inline constexpr uint32_t kToonCompositeFlagHasOverlay    = 1u << 3u;
-inline constexpr uint32_t kToonCompositeFlagOrtho         = 1u << 4u;
+inline constexpr uint32_t kToonCompositeFlagEnabled        = 1u << 0u;
+inline constexpr uint32_t kToonCompositeFlagBangsShadow    = 1u << 1u;
+inline constexpr uint32_t kToonCompositeFlagSeeThrough     = 1u << 2u;
+inline constexpr uint32_t kToonCompositeFlagHasOverlay     = 1u << 3u;
+inline constexpr uint32_t kToonCompositeFlagOrtho          = 1u << 4u;
+inline constexpr uint32_t kToonCompositeFlagRayQuery3D     = 1u << 5u;
+inline constexpr uint32_t kToonCompositeFlagHasWorldPos    = 1u << 6u;
+inline constexpr uint32_t kToonCompositeFlagHasWorldNormal = 1u << 7u;
+
+inline constexpr uint32_t kToonBangsShadowModeRayQuery3D  = 0u;
+inline constexpr uint32_t kToonBangsShadowModeScreenSpace = 1u;
 
 struct alignas(16) ToonFaceCompositeParams
 {
@@ -42,10 +52,19 @@ struct alignas(16) ToonFaceCompositeParams
     ToonSampledUInt toonSurfaceMask{};
     StrandSampled toonOverlayLayer{};
     StrandSampledDepth toonOverlayDepth{};
+    StrandSampled scenePosition{};
+    StrandSampled sceneNormal{};
     StrandStorage outColor{};
+    ShaderAccelerationStructure tlas{};
+    ShaderBuffer streamInstances{};
+    ShaderBuffer materials{};
     StrandUInt width = 0u;
     StrandUInt height = 0u;
     StrandUInt flags = 0u;
+    StrandUInt frameIndex = 0u;
+    StrandUInt streamInstanceCount = 0u;
+    StrandUInt materialCount = 0u;
+    StrandUInt rayQuerySamples = 8u;
     StrandUInt pad0 = 0u;
     // Camera basis for exact linear-depth reconstruction & world-to-view light projection.
     // camRight.xyz = right, camRight.w = tanHalfFovX (or ortho halfWidth)
@@ -56,17 +75,26 @@ struct alignas(16) ToonFaceCompositeParams
     float camUp[4]{};
     float camFwd[4]{};
     float camEye[4]{};
-    // xyz: unit direction TOWARD key light in world space; w: bangsShadowOffsetM (world meters)
+    // xyz: unit direction TOWARD key light in world space; w: bangsShadowOffsetM (SS fallback)
     float lightDirAndOffset[4]{};
-    // x: bangsShadowMaxDepthDeltaM, y: bangsShadowSoftnessPx, z: bangsShadowStrength, w: bangsShadowMaxPx
+    // x: bangsShadowMaxDepthDeltaM, y: bangsShadowSoftnessPx (SS), z: bangsShadowStrength, w: bangsShadowMaxPx (SS)
     float bangsShadowParams[4]{};
-    // rgb: working-space shadow tint on FaceSkin; w: bangsShadowMinPx
+    // rgb: working-space shadow tint on FaceSkin; w: bangsShadowMinPx (SS)
     float bangsShadowTint[4]{};
     // x: seeThroughMaxDepthDeltaM, y: eyeSeeThrough, z: eyebrowSeeThrough, w: eyelashSeeThrough
     float seeThroughParams[4]{};
+    // x: coneHalfAngleRad (RT soft penumbra), y: minElevation (RT), z: rayOriginBiasM (RT), w: maxRayDistM (RT)
+    float rayQueryParams[4]{};
 };
 
-inline constexpr uint64_t kToonFaceCompositeABI = 0x544F4F4E46414301ull;
+static_assert(sizeof(ToonFaceCompositeParams) == 224 &&
+              offsetof(ToonFaceCompositeParams, tlas) == 32 &&
+              offsetof(ToonFaceCompositeParams, streamInstances) == 40 &&
+              offsetof(ToonFaceCompositeParams, materials) == 44 &&
+              offsetof(ToonFaceCompositeParams, camRight) == 80 &&
+              offsetof(ToonFaceCompositeParams, rayQueryParams) == 208);
+
+inline constexpr uint64_t kToonFaceCompositeABI = 0x544F4F4E46414302ull;
 } // namespace metallic::render
 #else
 namespace Metallic {
@@ -85,11 +113,16 @@ static const uint kToonSurfaceOutlineShift   = 4u;
 
 typealias ToonSampledUInt = ResourceHandle<Texture2D<uint>>;
 
-static const uint kToonCompositeFlagEnabled     = 1u << 0u;
-static const uint kToonCompositeFlagBangsShadow = 1u << 1u;
-static const uint kToonCompositeFlagSeeThrough  = 1u << 2u;
-static const uint kToonCompositeFlagHasOverlay  = 1u << 3u;
-static const uint kToonCompositeFlagOrtho       = 1u << 4u;
+static const uint kToonCompositeFlagEnabled        = 1u << 0u;
+static const uint kToonCompositeFlagBangsShadow    = 1u << 1u;
+static const uint kToonCompositeFlagSeeThrough     = 1u << 2u;
+static const uint kToonCompositeFlagHasOverlay     = 1u << 3u;
+static const uint kToonCompositeFlagOrtho          = 1u << 4u;
+static const uint kToonCompositeFlagRayQuery3D     = 1u << 5u;
+static const uint kToonCompositeFlagHasWorldPos    = 1u << 6u;
+static const uint kToonCompositeFlagHasWorldNormal = 1u << 7u;
+
+static const uint kToonHWRTGroomInstanceIdBit = 0x00800000u;
 
 struct ToonFaceCompositeParams
 {
@@ -98,10 +131,24 @@ struct ToonFaceCompositeParams
     ToonSampledUInt toonSurfaceMask;
     StrandSampled toonOverlayLayer;
     StrandSampledDepth toonOverlayDepth;
+    StrandSampled scenePosition;
+    StrandSampled sceneNormal;
     StrandStorage outColor;
+    uint64_t tlas;
+#if defined(METALLIC_TOON_RAYQUERY) && METALLIC_TOON_RAYQUERY
+    ResourceHandle<StructuredBuffer<Metallic.GPUDriven.StreamInstance>> streamInstances;
+    ResourceHandle<StructuredBuffer<Metallic.Material.SceneMaterialData>> materials;
+#else
+    ResourceHandle<ByteAddressBuffer> streamInstances;
+    ResourceHandle<ByteAddressBuffer> materials;
+#endif
     StrandUInt width;
     StrandUInt height;
     StrandUInt flags;
+    StrandUInt frameIndex;
+    StrandUInt streamInstanceCount;
+    StrandUInt materialCount;
+    StrandUInt rayQuerySamples;
     StrandUInt pad0;
     float4 camRight;
     float4 camUp;
@@ -111,6 +158,7 @@ struct ToonFaceCompositeParams
     float4 bangsShadowParams;
     float4 bangsShadowTint;
     float4 seeThroughParams;
+    float4 rayQueryParams;
 };
 } // namespace Metallic
 #endif
