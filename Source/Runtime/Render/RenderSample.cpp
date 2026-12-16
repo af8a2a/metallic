@@ -145,6 +145,21 @@ public:
     std::string graphPath() const override { return "Pipelines/Samples/realtime_lighting_vsm.metallic_graph.json"; }
 };
 
+class RealtimeLightingHWRTReSTIRSample final : public RealtimeLightingSample {
+public:
+    std::string_view id() const override { return "realtime-lighting-hwrt-restir"; }
+    std::string_view name() const override { return "Real-time / Pure HWRT Lumen ReSTIR"; }
+    std::string_view description() const override
+    {
+        return "Pure hardware ray-traced Lumen flagship template (zero Global Distance Field) combining RayQuery Surface Cache, "
+            "HWRT Radiosity, HWRT World Radiance Cache, LumenReSTIRGatherPass, HWRT Reflections, ShortRangeAO, "
+            "enhanced TemporalGather (neighborhoodClamp + varianceGuidedBilateral), NRD SIGMA shadows, and DLSS-SR.";
+    }
+    std::string scenePath() const override { return "Asset/Sponza/SponzaGI.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/realtime_lighting_hwrt_restir.metallic_graph.json"; }
+    std::optional<RenderSampleEnvironmentDesc> environment() const override { return std::nullopt; }
+};
+
 class GPUDrivenVSMSample final : public RealtimeLightingSample {
 public:
     std::string_view id() const override { return "gpu-driven-vsm"; }
@@ -2100,6 +2115,12 @@ std::vector<const RenderSample*> builtInRenderSamples()
         "Volumetric clouds cast shadows across the Sponza atrium, with projected decals, fog, rectangular lights and IES spotlights.",
         "Asset/Sponza/SponzaTechnologyShowcase.metallic_scene.json",
         "Pipelines/Samples/sponza_technology_showcase.metallic_graph.json", true};
+    static const GIPlaygroundSample sponzaTechnologyShowcaseHWRT{"sponza-technology-showcase-hwrt", "Sponza / Technology Showcase (HWRT)",
+        "Hardware ray-traced Lumen Sponza showcase combining RayQuery Surface Cache, HWRT Radiosity, LumenReSTIRGatherPass, "
+        "HWRT Reflections, enhanced TemporalGather (neighborhoodClamp + varianceGuidedBilateral), volumetric clouds and fog, "
+        "VSM, projected decals, rectangular lights and IES spotlights.",
+        "Asset/Sponza/SponzaTechnologyShowcase.metallic_scene.json",
+        "Pipelines/Samples/sponza_technology_showcase_hwrt.metallic_graph.json", true};
     static const SponzaTechnologyShowcaseAdvancedSample sponzaTechnologyShowcaseAdvanced;
     static const GIPlaygroundSample sponzaGIPathTracing{"sponza-gi-path-tracing", "Sponza with GI / Path Tracing",
         "Progressive OpenPBR path tracing of the sunlit Sponza atrium.",
@@ -2114,6 +2135,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const GlobalDistanceFieldClipmapsSample globalDistanceFieldClipmaps;
     static const RealtimeLightingSample realtimeLighting;
     static const RealtimeLightingVSMSample realtimeLightingVSM;
+    static const RealtimeLightingHWRTReSTIRSample realtimeLightingHWRTReSTIR;
     static const GPUDrivenVSMSample gpuDrivenVSM;
     static const GPUDrivenZorahFullVSMSample gpuDrivenZorahFullVSM;
     static const GPUDrivenTessellationVSMSample gpuDrivenTessellationVSM;
@@ -2164,11 +2186,13 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &sponzaGIAtmosphere,
         &sponzaVolumetricFog,
         &sponzaTechnologyShowcase,
+        &sponzaTechnologyShowcaseHWRT,
         &sponzaTechnologyShowcaseAdvanced,
         &sponzaGIPathTracing,
         &sponzaGICompare,
         &realtimeLighting,
         &realtimeLightingVSM,
+        &realtimeLightingHWRTReSTIR,
         &gpuDrivenVSM,
         &gpuDrivenZorahFullVSM,
         &gpuDrivenTessellationVSM,

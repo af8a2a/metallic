@@ -1,0 +1,240 @@
+{
+    "name": "Sponza / Technology Showcase (HWRT)",
+    "version": 1,
+    "nodes": [
+        {"id": 1, "name": "VBuffer", "type": "VisibilityBufferPass", "position": {"x": 50, "y": 140},
+            "properties": {
+                "path": "Asset/Sponza/SponzaTechnologyShowcase.metallic_scene.json", "visualization": "none", "enableClusterRtx": true,
+                "initialLoad": true, "autoLod": false, "lodLevel": 0,
+                "instanceFrustumCull": true, "hybridRaster": false,
+                "instanceHzbCull": true, "meshletFrustumCull": true, "meshletNormalConeCull": true
+            }},
+        {"id": 2, "name": "Shadows", "type": "VirtualShadowMapLightsPass", "position": {"x": 370, "y": -140},
+            "properties": {
+                "enabled": true, "benchmarkGPUProfile": false, "benchmarkBuildSubstages": false,
+                "unifiedMark": true, "compactShadowViews": true, "packedRasterWork": true,
+                "packedCoarseRaster": true, "benchmarkDirtyPageHierarchy": true, "benchmarkInstanceBuild": true,
+                "pageSize": 128, "virtualPagesPerAxis": 128, "clipmapCount": 6,
+                "maxWorkItems": 1048576, "firstClipmapExtent": 1.0, "shadowBias": 0.002,
+                "cacheEnabled": true, "cacheLayering": false, "lightCapacity": 5,
+                "physicalPageBudget": 2048, "nearPlane": 0.001, "filter": "smrt",
+                "pcfRadius": 1.0, "smrtRayCount": 2, "smrtSamplesPerRay": 16,
+                "smrtMaxRayLength": 10.0, "smrtRayLengthScale": 0.0, "smrtMaxRayAngle": 0.03,
+                "smrtTemporalEnabled": true, "smrtTemporalMaxFrames": 32, "receiverFootprint": true,
+                "tessellationFactor": 4, "tessellationSubdivisionDepth": 0, "compactOutputs": true,
+                "debugOutput": false, "publishWorldShadows": true
+            }},
+        {"id": 3, "name": "Deferred", "type": "VisibilityBufferDeferredPass", "position": {"x": 680, "y": 140},
+            "properties": {
+                "path": "Asset/Sponza/SponzaTechnologyShowcase.metallic_scene.json", "materialBinning": true, "outputLinear": true,
+                "directionalAtmosphereShadows": true, "independentViewClouds": true,
+                "exportLumenReceivers": true, "exportLumenPreviousPosition": true, "exportLumenSpecular": true,
+                "exportUpscalerGuides": true, "decalFullScan": false
+            }},
+        {"id": 4, "name": "GlobalDistanceFieldPages", "type": "GlobalDistanceFieldPagesPass", "position": {"x": 50, "y": 800},
+            "properties": {
+                "resolution": 252, "maxPhysicalPages": 12288, "quantized": true,
+                "clipmapCount": 1, "buildObjectGrid": true, "persistentPages": true,
+                "distanceFieldPaths": ["Asset/Sponza/SponzaGIBakes/SponzaOpaque.meshdf"], "center": [0, 5, 0], "extent": 16
+            }},
+        {"id": 5, "name": "SurfaceCache", "type": "LumenSurfaceCachePass", "position": {"x": 370, "y": 470},
+            "properties": {
+                "atlasSize": 512, "tileResolution": 64, "shadowedLighting": true,
+                "hardwareSunShadows": true, "hardwarePunctualShadows": true, "hardwareRectShadows": true,
+                "exportDirectIrradiance": true, "persistentCards": true, "objectCardRanges": true,
+                "meshCardPaths": ["Asset/Sponza/SponzaGIBakes/SponzaOpaque.meshcards"]
+            }},
+        {"id": 6, "name": "Radiosity", "type": "LumenRadiosityPass", "position": {"x": 680, "y": 470},
+            "properties": {
+                "atlasSize": 512, "tileResolution": 64, "maxTraceDistance": 40,
+                "hardwareRayTracing": true, "persistentCards": true, "maxCardsPerFrame": 8,
+                "lightingBurstMaxCardsPerFrame": 16, "maxRayIntensity": 40000
+            }},
+        {"id": 7, "name": "ScreenTrace", "type": "LumenScreenTraceSetupPass", "position": {"x": 680, "y": -140},
+            "properties": {
+                "historySource": "composited", "historyProducer": "Temporal", "dynamicReprojection": true
+            }},
+        {"id": 8, "name": "Gather", "type": "LumenReSTIRGatherPass", "position": {"x": 990, "y": 140},
+            "properties": {
+                "maxTraceDistance": 40, "maxRayIntensity": 40000, "downsampleFactor": 2,
+                "temporalResampling": true, "numSpatialPasses": 2, "numSpatialSamples": 4,
+                "spatialVisibility": "hwrtFinal", "upsampleMethod": "spiral", "upsampleNumSamples": 12,
+                "radianceCache": false, "dynamicReprojection": true, "fastLightingUpdate": true,
+                "roughSpecular": true, "exportResolveVariance": true
+            }},
+        {"id": 9, "name": "Temporal", "type": "LumenTemporalGatherPass", "position": {"x": 1310, "y": 140},
+            "properties": {
+                "publishScreenTraceHistory": true, "dynamicReprojection": true, "fastLightingUpdate": true,
+                "maxFramesAccumulated": 16, "stochasticHistoryQuantization": true, "roughSpecular": true,
+                "historyFix": true, "neighborhoodClamp": true,
+                "neighborhoodClampGamma": 1.5, "varianceGuidedBilateral": true
+            }},
+        {"id": 11, "name": "Reflections", "type": "LumenReflectionPass", "position": {"x": 1310, "y": 470},
+            "properties": {
+                "hardwareRayTracing": true, "maxTraceDistance": 40, "dynamicReprojection": true,
+                "screenTraces": true, "classifiedTracing": true, "traceOnly": true,
+                "downsampleFactor": 2, "heightFog": true,
+                "allowPhysicalAtmosphere": true, "maxRayIntensity": 40000
+            }},
+        {"id": 19, "name": "ReflectionComposite", "type": "LumenReflectionCompositePass", "position": {"x": 1630, "y": 140},
+            "properties": {
+                "roughSpecular": true
+            }},
+        {"id": 18, "name": "CloudView", "type": "VolumetricCloudViewPass", "position": {"x": 1970, "y": 140},
+            "properties": {"distanceToSampleMaxCountKm": 0.6}},
+        {"id": 15, "name": "TranslucencyVolume", "type": "LumenTranslucencyVolumePass", "position": {"x": 1060, "y": 800},
+            "properties": {
+                "gridPixelSize": 32, "endDistanceMeters": 80
+            }},
+        {"id": 16, "name": "Fog", "type": "VolumetricFogPass", "position": {"x": 1740, "y": 800},
+            "properties": {
+                "gridPixelSize": 16, "gridSizeZ": 64, "rayTracedShadows": false,
+                "temporalReprojection": true, "localFogVolumes": true, "localFogStartDistanceMeters": 1.0
+            }},
+        {"id": 17, "name": "FogComposite", "type": "VolumetricFogCompositePass", "position": {"x": 2290, "y": 140}},
+        {"id": 12, "name": "DLSSSR", "type": "StreamlineDLSSSRPass", "position": {"x": 2650, "y": 140},
+            "properties": {
+                "mode": "Quality", "fallbackToInput": true
+            }},
+        {"id": 13, "name": "AutoExposure", "type": "AutoExposurePass", "position": {"x": 2970, "y": 140},
+            "properties": {}},
+        {"id": 20, "name": "SunLensFlare", "type": "SunLensFlarePass", "position": {"x": 3290, "y": 140},
+            "properties": {"intensity": 0.006, "bokehSizePercent": 6, "threshold": 8,
+                "elements": [[1, 0.8, 0.4, 0.60], [1, 1, 0.6, 0.53], [0.8, 0.8, 1, 0.46], [0.5, 1, 0.4, 0.39],
+                    [0.5, 0.8, 1, 0.31], [0.9, 1, 0.8, 0.27], [1, 0.8, 0.4, 0.22], [0.9, 0.7, 0.7, 0.15]]}},
+        {"id": 14, "name": "ColorGrading", "type": "ColorGradingLUTPass", "position": {"x": 2970, "y": 470},
+            "properties": {
+                "toneCurve": "aces2"
+            }},
+        {"id": 10, "name": "FinalBlit", "type": "FinalBlitPass", "position": {"x": 3610, "y": 140}}
+    ],
+    "edges": [
+        {"id": 1, "src": "VBuffer.visibility", "dst": "Deferred.visibility"},
+        {"id": 2, "src": "VBuffer.depth", "dst": "Deferred.depth"},
+        {"id": 3, "src": "VBuffer.rasterInfo", "dst": "Deferred.rasterInfo"},
+        {"id": 4, "src": "VBuffer.domain", "dst": "Deferred.domain"},
+        {"id": 5, "src": "VBuffer.visibility", "dst": "Shadows.visibility"},
+        {"id": 6, "src": "VBuffer.depth", "dst": "Shadows.depth"},
+        {"id": 7, "src": "VBuffer.rasterInfo", "dst": "Shadows.rasterInfo"},
+        {"id": 8, "src": "Shadows.shadows", "dst": "Deferred.virtualShadows"},
+        {"id": 9, "src": "Shadows.lights", "dst": "Deferred.virtualShadowLights"},
+        {"id": 10, "src": "Shadows.worldShadowFaces", "dst": "Deferred.worldShadowFaces"},
+        {"id": 11, "src": "VBuffer.accelerationStructure", "dst": "SurfaceCache.accelerationStructure"},
+        {"id": 12, "src": "VBuffer.accelerationStructure", "dst": "Radiosity.accelerationStructure"},
+        {"id": 13, "src": "VBuffer.accelerationStructure", "dst": "Gather.accelerationStructure"},
+        {"id": 14, "src": "VBuffer.accelerationStructure", "dst": "Reflections.accelerationStructure"},
+        {"id": 15, "src": "SurfaceCache.cards", "dst": "Radiosity.cards"},
+        {"id": 16, "src": "SurfaceCache.scene", "dst": "Radiosity.cardScene"},
+        {"id": 17, "src": "SurfaceCache.depth", "dst": "Radiosity.cardDepth"},
+        {"id": 18, "src": "SurfaceCache.lighting", "dst": "Radiosity.cardLighting"},
+        {"id": 19, "src": "SurfaceCache.normal", "dst": "Radiosity.cardNormal"},
+        {"id": 20, "src": "SurfaceCache.albedo", "dst": "Radiosity.cardAlbedo"},
+        {"id": 21, "src": "SurfaceCache.emissive", "dst": "Radiosity.cardEmissive"},
+        {"id": 22, "src": "SurfaceCache.directIrradiance", "dst": "Radiosity.cardDirectLighting"},
+        {"id": 23, "src": "SurfaceCache.cardUpdates", "dst": "Radiosity.cardUpdates"},
+        {"id": 24, "src": "VBuffer.depth", "dst": "ScreenTrace.depth"},
+        {"id": 25, "src": "VBuffer.depth", "dst": "Temporal.sceneDepth"},
+        {"id": 26, "src": "SurfaceCache.cards", "dst": "Gather.cards"},
+        {"id": 27, "src": "SurfaceCache.scene", "dst": "Gather.cardScene"},
+        {"id": 28, "src": "SurfaceCache.depth", "dst": "Gather.cardDepth"},
+        {"id": 29, "src": "Radiosity.lighting", "dst": "Gather.cardLighting"},
+        {"id": 30, "src": "Deferred.lumenPosition", "dst": "Gather.position"},
+        {"id": 31, "src": "Deferred.lumenNormal", "dst": "Gather.normal"},
+        {"id": 32, "src": "Deferred.lumenDiffuse", "dst": "Gather.diffuse"},
+        {"id": 33, "src": "Deferred.color", "dst": "Gather.directColor"},
+        {"id": 34, "src": "Deferred.lumenPreviousPosition", "dst": "Gather.previousPosition"},
+        {"id": 35, "src": "Deferred.lumenSpecular", "dst": "Gather.specular"},
+        {"id": 36, "src": "Gather.indirectDiffuse", "dst": "Temporal.currentIndirectDiffuse"},
+        {"id": 37, "src": "Gather.roughSpecular", "dst": "Temporal.currentRoughSpecular"},
+        {"id": 38, "src": "Gather.resolveVariance", "dst": "Temporal.resolveVariance"},
+        {"id": 39, "src": "Deferred.lumenPosition", "dst": "Temporal.position"},
+        {"id": 40, "src": "Deferred.lumenNormal", "dst": "Temporal.normal"},
+        {"id": 41, "src": "Deferred.color", "dst": "Temporal.directColor"},
+        {"id": 42, "src": "Deferred.lumenPreviousPosition", "dst": "Temporal.previousPosition"},
+        {"id": 43, "src": "SurfaceCache.cards", "dst": "Reflections.cards"},
+        {"id": 44, "src": "SurfaceCache.scene", "dst": "Reflections.cardScene"},
+        {"id": 45, "src": "SurfaceCache.depth", "dst": "Reflections.cardDepth"},
+        {"id": 46, "src": "Radiosity.lighting", "dst": "Reflections.cardLighting"},
+        {"id": 47, "src": "Deferred.lumenPosition", "dst": "Reflections.position"},
+        {"id": 48, "src": "Deferred.lumenNormal", "dst": "Reflections.normal"},
+        {"id": 49, "src": "Deferred.lumenSpecular", "dst": "Reflections.specular"},
+        {"id": 50, "src": "Deferred.lumenPreviousPosition", "dst": "Reflections.previousPosition"},
+        {"id": 51, "src": "ScreenTrace.closestHZB", "dst": "Reflections.closestHZB"},
+        {"id": 52, "src": "ScreenTrace.previousDepth", "dst": "Reflections.previousDepth"},
+        {"id": 53, "src": "ScreenTrace.previousColor", "dst": "Reflections.previousColor"},
+        {"id": 54, "src": "ScreenTrace.traceView", "dst": "Reflections.traceView"},
+        {"id": 55, "src": "Temporal.color", "dst": "ReflectionComposite.sceneColor"},
+        {"id": 56, "src": "Temporal.roughSpecular", "dst": "ReflectionComposite.roughSpecular"},
+        {"id": 57, "src": "Reflections.bilateralReflections", "dst": "ReflectionComposite.bilateralReflections"},
+        {"id": 58, "src": "Deferred.lumenPosition", "dst": "ReflectionComposite.position"},
+        {"id": 59, "src": "Deferred.lumenSpecular", "dst": "ReflectionComposite.specular"},
+        {"id": 60, "src": "ReflectionComposite.color", "dst": "CloudView.sceneColor"},
+        {"id": 61, "src": "VBuffer.depth", "dst": "CloudView.depth"},
+        {"id": 62, "src": "VBuffer.rasterInfo", "dst": "CloudView.rasterInfo"},
+        {"id": 63, "src": "Deferred.cameraAerial", "dst": "CloudView.cameraAerial"},
+        {"id": 64, "src": "Shadows.worldShadowFaces", "dst": "CloudView.worldShadowFaces"},
+        {"id": 65, "src": "GlobalDistanceFieldPages.pageTable", "dst": "TranslucencyVolume.pageTable"},
+        {"id": 66, "src": "GlobalDistanceFieldPages.pageAtlas", "dst": "TranslucencyVolume.pageAtlas"},
+        {"id": 67, "src": "GlobalDistanceFieldPages.coarseMip", "dst": "TranslucencyVolume.coarseMip"},
+        {"id": 68, "src": "GlobalDistanceFieldPages.domain", "dst": "TranslucencyVolume.domain"},
+        {"id": 69, "src": "GlobalDistanceFieldPages.objectGrid", "dst": "TranslucencyVolume.objectGrid"},
+        {"id": 70, "src": "GlobalDistanceFieldPages.objectGridScene", "dst": "TranslucencyVolume.objectGridScene"},
+        {"id": 71, "src": "SurfaceCache.cards", "dst": "TranslucencyVolume.cards"},
+        {"id": 72, "src": "SurfaceCache.scene", "dst": "TranslucencyVolume.cardScene"},
+        {"id": 73, "src": "SurfaceCache.depth", "dst": "TranslucencyVolume.cardDepth"},
+        {"id": 74, "src": "Radiosity.lighting", "dst": "TranslucencyVolume.cardLighting"},
+        {"id": 75, "src": "VBuffer.depth", "dst": "TranslucencyVolume.depth"},
+        {"id": 76, "src": "VBuffer.rasterInfo", "dst": "TranslucencyVolume.rasterInfo"},
+        {"id": 77, "src": "VBuffer.depth", "dst": "Fog.depth"},
+        {"id": 78, "src": "VBuffer.rasterInfo", "dst": "Fog.rasterInfo"},
+        {"id": 79, "src": "Shadows.worldShadowFaces", "dst": "Fog.worldShadowFaces"},
+        {"id": 80, "src": "TranslucencyVolume.giAmbient", "dst": "Fog.giAmbient"},
+        {"id": 81, "src": "TranslucencyVolume.giDirectional", "dst": "Fog.giDirectional"},
+        {"id": 82, "src": "TranslucencyVolume.giGrid", "dst": "Fog.giGrid"},
+        {"id": 83, "src": "CloudView.color", "dst": "FogComposite.sceneColor"},
+        {"id": 84, "src": "VBuffer.depth", "dst": "FogComposite.depth"},
+        {"id": 85, "src": "Fog.integrated", "dst": "FogComposite.integrated"},
+        {"id": 86, "src": "Fog.view", "dst": "FogComposite.view"},
+        {"id": 87, "src": "FogComposite.color", "dst": "DLSSSR.inputColor"},
+        {"id": 88, "src": "Deferred.motionVectors", "dst": "DLSSSR.motionVectors"},
+        {"id": 89, "src": "Deferred.deviceDepth", "dst": "DLSSSR.depth"},
+        {"id": 90, "src": "DLSSSR.color", "dst": "AutoExposure.source"},
+        {"id": 91, "src": "AutoExposure.color", "dst": "SunLensFlare.source"},
+        {"id": 92, "src": "AutoExposure.exposure", "dst": "SunLensFlare.exposure"},
+        {"id": 93, "src": "VBuffer.depth", "dst": "SunLensFlare.depth"},
+        {"id": 94, "src": "VBuffer.rasterInfo", "dst": "SunLensFlare.rasterInfo"},
+        {"id": 95, "src": "CloudView.transmittance", "dst": "SunLensFlare.cloudTransmittance"},
+        {"id": 96, "src": "SunLensFlare.color", "dst": "FinalBlit.source"},
+        {"id": 97, "src": "ColorGrading.lut", "dst": "FinalBlit.lut"}
+    ],
+    "outputs": [],
+    "view": {
+        "camera": {
+            "eye": [
+                6.7,
+                3.45,
+                0.35
+            ],
+            "center": [
+                -3.5,
+                2.38,
+                -0.15
+            ],
+            "up": [
+                0,
+                1,
+                0
+            ],
+            "projection": "perspective",
+            "fovDegrees": 76.0,
+            "znear": 0.05,
+            "zfar": 100.0
+        },
+        "temporalJitter": true,
+        "renderResolution": {
+            "width": 1280,
+            "height": 720,
+            "adaptive": true
+        }
+    }
+}

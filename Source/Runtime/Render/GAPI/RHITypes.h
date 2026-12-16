@@ -532,6 +532,7 @@ struct DeviceCapabilities {
     bool rayTracingPipeline = false;
     bool rayTracingInvocationReorder = false;
     bool rayTracingLinearSweptSpheres = false;
+    bool rayTracingPositionFetch = false;
     // Device hint only: extension support does not guarantee actual reordering.
     bool rayTracingInvocationReorderReorderingHint = false;
     bool clusterAccelerationStructure = false;
@@ -757,6 +758,7 @@ enum class RayTracingAccelerationStructureBuildFlags : uint8_t {
     PreferFastBuild = 1u << 1,
     AllowUpdate = 1u << 2,
     AllowCompaction = 1u << 3,
+    AllowDataAccess = 1u << 4,
 };
 
 constexpr RayTracingAccelerationStructureBuildFlags operator|(

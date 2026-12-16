@@ -248,11 +248,18 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
     hit.bTwoSided = (meta.flags & kLumenHWRTInstanceDoubleSided) != 0u;
     hit.bIsMoving = (meta.flags & kLumenHWRTInstanceMoving) != 0u;
 
-    uint clusterId = uint(query.CommittedClusterID());
-    uint triangleIndex = query.CommittedPrimitiveIndex();
     float3 a = float3(0.0f);
     float3 b = float3(0.0f);
     float3 c = float3(0.0f);
+#if defined(METALLIC_LUMEN_HWRT_POSITION_FETCH) && METALLIC_LUMEN_HWRT_POSITION_FETCH
+    float3 verts[3] = query.CommittedGetIntersectionTriangleVertexPositions();
+    a = verts[0];
+    b = verts[1];
+    c = verts[2];
+    bool decoded = true;
+#else
+    uint clusterId = uint(query.CommittedClusterID());
+    uint triangleIndex = query.CommittedPrimitiveIndex();
     bool decoded = decodeLumenHardwareTessellationTriangle(scene, clusterId, triangleIndex, a, b, c);
     if (!decoded) {
         uint pageIndex = clusterId >> METALLIC_STREAM_CLAS_CLUSTER_SHIFT;
@@ -262,6 +269,7 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
             pageIndex, localCluster, triangleIndex,
             scene.streamPages, scene.streamPageTable, a, b, c, decodeCtx);
     }
+#endif
 
     if (decoded) {
         float3 localN = cross(b - a, c - a);

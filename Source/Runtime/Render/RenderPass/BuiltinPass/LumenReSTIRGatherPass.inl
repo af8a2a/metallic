@@ -651,13 +651,18 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     if (!bnScalar) { return makeError(bnScalar.error()); }
     blueNoiseScalar_ = std::move(*bnScalar);
 
+    std::vector<SlangMacroDefine> hwrtDefines;
+    std::vector<const char*> hwrtCapabilities;
+    appendLumenHardwareTraceShaderOptions(*device_, hwrtDefines, hwrtCapabilities);
+
     auto& registry = ShaderRegistry::instance();
     const auto compileStage = [&](const char* entry, const char* debugName, ParameterABI abi,
                                   ComputeKernel& outKernel) -> Result<> {
         return registry.getComputeKernel(*device_,
             {.moduleName = kLumenReSTIRShaderModule, .entryPointName = entry,
                 .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-                .capabilities = kLumenHardwareTraceShaderCapabilities},
+                .capabilities = hwrtCapabilities,
+                .macroDefines = hwrtDefines},
             {.parameters = abi, .debugName = debugName},
             outKernel, log);
     };

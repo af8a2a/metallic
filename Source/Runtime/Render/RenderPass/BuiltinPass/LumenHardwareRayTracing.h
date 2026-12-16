@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/SlangCompilerApi.h"
 #include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenGlobalTraceBindings.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
@@ -13,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <spdlog/spdlog.h>
+#include <vector>
 
 namespace metallic::render::builtin_pass {
 
@@ -109,6 +111,37 @@ inline constexpr std::array<const char*, 3> kLumenHardwareTraceShaderCapabilitie
     "SPV_NV_cluster_acceleration_structure",
     "spvRayTracingClusterAccelerationStructureNV",
 };
+
+inline constexpr std::array<const char*, 2> kLumenHardwareTracePositionFetchCapabilities{
+    "SPV_KHR_ray_tracing_position_fetch",
+    "spvRayQueryPositionFetchKHR",
+};
+
+inline bool lumenHardwareTraceSupportsPositionFetch(const Device& device)
+{
+    const auto& caps = device.capabilities();
+    return caps.rayQuery &&
+        caps.rayTracingAccelerationStructure &&
+        caps.clusterAccelerationStructure &&
+        caps.rayTracingPositionFetch;
+}
+
+inline void appendLumenHardwareTraceShaderOptions(
+    const Device& device,
+    std::vector<SlangMacroDefine>& defines,
+    std::vector<const char*>& capabilities,
+    bool allowPositionFetch = true)
+{
+    for (const char* cap : kLumenHardwareTraceShaderCapabilities) {
+        capabilities.push_back(cap);
+    }
+    if (allowPositionFetch && lumenHardwareTraceSupportsPositionFetch(device)) {
+        defines.push_back({"METALLIC_LUMEN_HWRT_POSITION_FETCH", "1"});
+        for (const char* cap : kLumenHardwareTracePositionFetchCapabilities) {
+            capabilities.push_back(cap);
+        }
+    }
+}
 
 inline Result<> validateLumenHardwareTraceCapabilities(const Device* device, std::string& log)
 {

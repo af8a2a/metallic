@@ -1,11 +1,15 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
+#include "harness/ValidationRecorder.h"
 #include "Runtime/Render/Core/ImGuiDisplayShaders.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenRadianceCacheStats.h"
+#include "Runtime/Render/RenderSample.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "Runtime/Scene/SceneLighting.h"
 
@@ -18,6 +22,10 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
+#include <ranges>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -634,6 +642,314 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(LumenVisualizeVZ1ToVZ4Test);
+
+class LumenFlagshipHWRTReSTIRPipelineTest final : public RHITest {
+public:
+    LumenFlagshipHWRTReSTIRPipelineTest()
+    {
+        type = RHITestType::Rendering;
+        name = "lumen_flagship_hwrt_restir_pipeline";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 320u, kHeight = 180u;
+
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+        const auto scenePath = root / "Asset/Sponza/SponzaGI.metallic_scene.json";
+        if (!std::filesystem::exists(scenePath)) {
+            return RHITestResult::skip("Missing SponzaGI.metallic_scene.json");
+        }
+
+        // 1. Load built-in flagship sample and verify zero-GDF + SceneRealtimeGI contract (both GI and non-GI stripping).
+        RenderSampleLoadResult sample;
+        std::string log;
+        if (!loadBuiltInRenderSample("realtime-lighting-hwrt-restir", sample, log)) {
+            return RHITestResult::fail("Failed to load realtime-lighting-hwrt-restir sample: " + log);
+        }
+        if (sample.desc.previewOutput != "FinalBlit.color") {
+            return RHITestResult::fail("Unexpected previewOutput on realtime-lighting-hwrt-restir: " + sample.desc.previewOutput);
+        }
+        if (sample.graph.findNode("GlobalDistanceFieldPages") != nullptr) {
+            return RHITestResult::fail("Flagship HWRT graph must not contain GlobalDistanceFieldPages");
+        }
+        const auto* gatherNode = sample.graph.findNode("Gather");
+        if (!gatherNode || gatherNode->type != "LumenReSTIRGatherPass") {
+            return RHITestResult::fail("Flagship HWRT graph must use LumenReSTIRGatherPass for Gather");
+        }
+
+        // Verify clean stripping on non-GI scenes (e.g., meet_mat.glb).
+        {
+            RenderGraph stripped = sample.graph;
+            detail::RealtimeGIProperties stripOverrides;
+            std::string stripLog;
+            if (!detail::resolveSceneRealtimeGI(stripped, nullptr, stripOverrides, stripLog) ||
+                !stripped.validate(stripLog)) {
+                return RHITestResult::fail("Non-GI stripping failed on realtime_lighting_hwrt_restir: " + stripLog);
+            }
+            for (std::string_view giPass : {"GlobalDistanceFieldPages", "SurfaceCache", "Radiosity", "ScreenTrace",
+                     "RadianceCache", "Gather", "ShortRangeAO", "Temporal", "Reflections", "ReflectionComposite"}) {
+                if (stripped.findNode(giPass) != nullptr) {
+                    return RHITestResult::fail("Non-GI stripping failed to remove pass: " + std::string(giPass));
+                }
+            }
+            const bool wiredDirect = std::ranges::any_of(stripped.edges(), [](const RenderGraphEdge& e) {
+                return e.srcPass == "Deferred" && e.srcField == "color" &&
+                    e.dstPass == "DLSSSR" && e.dstField == "inputColor";
+            });
+            if (!wiredDirect) {
+                return RHITestResult::fail("Non-GI stripping did not reconnect Deferred.color -> DLSSSR.inputColor");
+            }
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(scenePath)) {
+            return RHITestResult::fail("Failed to load SponzaGI scene: " + document.lastLoadResult().error);
+        }
+
+        // Verify SponzaGI resolution injects meshCardPaths without enabling detailTracing on HWRT Reflections.
+        {
+            RenderGraph resolved = sample.graph;
+            detail::RealtimeGIProperties giOverrides;
+            std::string giLog;
+            if (!detail::resolveSceneRealtimeGI(resolved, &document, giOverrides, giLog) ||
+                !resolved.validate(giLog)) {
+                return RHITestResult::fail("SceneRealtimeGI resolution failed on realtime_lighting_hwrt_restir: " + giLog);
+            }
+            if (resolved.findNode("GlobalDistanceFieldPages") != nullptr) {
+                return RHITestResult::fail("Resolved flagship HWRT graph unexpectedly gained GlobalDistanceFieldPages");
+            }
+            const auto* scNode = resolved.findNode("SurfaceCache");
+            const auto* reflNode = resolved.findNode("Reflections");
+            if (!scNode || !scNode->properties.contains("meshCardPaths") || scNode->properties["meshCardPaths"].empty()) {
+                return RHITestResult::fail("SceneRealtimeGI resolution did not populate SurfaceCache.meshCardPaths");
+            }
+            if (!reflNode || !reflNode->properties.value("hardwareRayTracing", false) ||
+                reflNode->properties.value("detailTracing", false)) {
+                return RHITestResult::fail("SceneRealtimeGI resolution corrupted HWRT Reflections properties");
+            }
+        }
+
+        // 2. Full-stack multi-frame GPU execution (VBuffer CLAS -> RayTracedShadows -> Deferred ->
+        //    zero-GDF HWRT SurfaceCache/Radiosity/RadianceCache/ReSTIR Gather/ShortRangeAO/Temporal/
+        //    AsyncCompute HWRT Reflections/ReflectionComposite -> DLSSSR fallback -> AutoExposure -> DLSSNR -> FinalBlit).
+        bench::ValidationRecorder validation;
+        auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+            context.enableValidation, true, false, context.enableValidation, validation.sink()));
+        if (hasError(created, Error::Unsupported)) {
+            return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+        }
+        if (!created) {
+            return RHITestResult::fail("Failed to create ray-query device for flagship HWRT pipeline test");
+        }
+        std::unique_ptr<Device> device = std::move(*created);
+        const auto caps = device->capabilities();
+        if (!caps.rayQuery || !caps.rayTracingAccelerationStructure || !caps.clusterAccelerationStructure) {
+            return RHITestResult::skip("Flagship HWRT Lumen requires rayQuery, rayTracingAccelerationStructure, and clusterAccelerationStructure");
+        }
+        Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+        Queue* computeQueue = device->getQueue(QueueType::Compute);
+        if (!graphicsQueue) {
+            return RHITestResult::fail("Missing graphics queue on ray-query device");
+        }
+
+        RenderGraph graph = sample.graph;
+        if (!graph.markOutput("FinalBlit.color") ||
+            !graph.markOutput("Temporal.indirectDiffuse") ||
+            !graph.markOutput("Reflections.bilateralReflections") ||
+            !graph.markOutput("ReflectionComposite.color")) {
+            return RHITestResult::fail("Failed to mark flagship HWRT diagnostic outputs");
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment(document.environment());
+        (void)world.setWorldEnvironment(document.worldEnvironment());
+        if (!world.setLighting(document.lighting())) {
+            return RHITestResult::fail("Failed to set SponzaGI lighting");
+        }
+
+        ViewCamera camera;
+        camera.eye = {8.7f, 1.65f, 0.15f};
+        camera.center = {-8.0f, 1.3f, -0.3f};
+        camera.up = {0.0f, 1.0f, 0.0f};
+        camera.fovDegrees = 60.0f;
+        camera.nearPlane = 0.05f;
+        camera.farPlane = 100.0f;
+
+        RenderView view;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kWidth, kHeight)) {
+            return RHITestResult::fail("Failed to configure SponzaGI camera");
+        }
+        view.setTemporalJitter(true);
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        if (!executor.compile(*device, graph, kWidth, kHeight, log)) {
+            return RHITestResult::fail("Flagship HWRT ReSTIR graph compile failed: " + log);
+        }
+
+        const auto runFrame = [&]() -> bool {
+            return executor.execute({
+                .graphicsQueue = graphicsQueue,
+                .computeQueue = computeQueue,
+                .recordingWorkerLimit = 1,
+            }) && executor.waitForSubmittedWork();
+        };
+
+        // 4 static frames + 2 camera motion frames exercising temporal/historyFix/async reflections/ScreenTrace.
+        for (uint32_t frame = 0; frame < 4; ++frame) {
+            if (!runFrame()) {
+                return RHITestResult::fail("Flagship HWRT static frame " + std::to_string(frame) + " failed");
+            }
+        }
+        camera.eye = {8.3f, 1.65f, 0.35f};
+        camera.center = {-8.0f, 1.3f, -0.05f};
+        if (!view.setCamera(camera) || !runFrame()) {
+            return RHITestResult::fail("Flagship HWRT motion frame 4 failed");
+        }
+        camera.eye = {7.9f, 1.65f, 0.55f};
+        camera.center = {-8.0f, 1.3f, 0.20f};
+        if (!view.setCamera(camera) || !runFrame()) {
+            return RHITestResult::fail("Flagship HWRT motion frame 5 failed");
+        }
+
+        const auto decodeHalfStrict = [](uint16_t h) -> float {
+            const uint32_t exp = (h >> 10u) & 31u;
+            const uint32_t mant = h & 1023u;
+            if (exp == 31u) {
+                return mant == 0u ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN();
+            }
+            const float sign = (h & 0x8000u) ? -1.0f : 1.0f;
+            if (exp == 0u) { return sign * float(mant) * 0x1p-24f; }
+            return sign * std::ldexp(float(mant + 1024u), int(exp) - 25);
+        };
+
+        struct TextureStats {
+            double meanLuma = 0.0;
+            double litFraction = 0.0;
+            uint64_t litCount = 0;
+            uint64_t nonFiniteCount = 0;
+            uint64_t negativeCount = 0;
+        };
+
+        const auto inspectTexture = [&](const char* outputName, Format expectedFormat, TextureStats& outStats,
+                                        std::string& errOut) -> bool {
+            const auto* res = executor.outputResource(outputName);
+            if (!res || !res->texture) {
+                errOut = std::string("Missing flagship output ") + outputName;
+                return false;
+            }
+            if (res->desc.format != expectedFormat) {
+                errOut = std::string("Unexpected format on ") + outputName;
+                return false;
+            }
+            const uint32_t w = res->desc.width;
+            const uint32_t h = res->desc.height;
+            const uint64_t texels = uint64_t(w) * h;
+            const uint64_t pixelBytes = expectedFormat == Format::RGBA32Sfloat ? 16ull : 8ull;
+            const uint64_t bytes = texels * pixelBytes;
+            auto rb = device->createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback});
+            auto pool = device->createCommandPool(*graphicsQueue);
+            auto fence = device->createFence(false);
+            if (!rb || !pool || !fence) { errOut = "Failed to allocate readback resources"; return false; }
+            auto cmd = (*pool)->createCommandBuffer();
+            auto slice = (*rb)->slice({0, bytes});
+            if (!cmd || !slice || !(*cmd)->begin() ||
+                !executor.transitionOutput(**cmd, outputName, ResourceState::TransferSource) ||
+                !(*cmd)->copyTextureToBuffer({.texture = res->texture, .buffer = *slice,
+                    .width = w, .height = h, .depth = 1u})) {
+                errOut = std::string("Failed to record readback for ") + outputName;
+                return false;
+            }
+            const BufferBarrierDesc hostBarrier{.buffer = rb->get(),
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+            if (!(*cmd)->synchronize({.buffers = {&hostBarrier, 1}}) || !(*cmd)->end()) {
+                errOut = "Failed to end readback command buffer";
+                return false;
+            }
+            CommandBuffer* raw = cmd->get();
+            if (!graphicsQueue->submit({.commandBuffers = {&raw, 1}, .signalFence = fence->get()}) ||
+                !(*fence)->wait(UINT64_MAX)) {
+                errOut = "Failed to wait for readback";
+                return false;
+            }
+            (*rb)->invalidate();
+            const void* mapped = (*rb)->map();
+            if (!mapped) { errOut = "Failed to map readback buffer"; return false; }
+
+            outStats = {};
+            double lumaSum = 0.0;
+            for (uint64_t i = 0; i < texels; ++i) {
+                float rgb[3]{};
+                if (expectedFormat == Format::RGBA32Sfloat) {
+                    const auto* f = static_cast<const float*>(mapped) + i * 4u;
+                    rgb[0] = f[0]; rgb[1] = f[1]; rgb[2] = f[2];
+                } else {
+                    const auto* u = static_cast<const uint16_t*>(mapped) + i * 4u;
+                    rgb[0] = decodeHalfStrict(u[0]);
+                    rgb[1] = decodeHalfStrict(u[1]);
+                    rgb[2] = decodeHalfStrict(u[2]);
+                }
+                for (int c = 0; c < 3; ++c) {
+                    if (!std::isfinite(rgb[c])) { ++outStats.nonFiniteCount; }
+                    else if (rgb[c] < -1e-4f) { ++outStats.negativeCount; }
+                }
+                const double luma = 0.2126 * std::max(double(rgb[0]), 0.0) +
+                    0.7152 * std::max(double(rgb[1]), 0.0) +
+                    0.0722 * std::max(double(rgb[2]), 0.0);
+                lumaSum += luma;
+                if (luma > 1e-4) { ++outStats.litCount; }
+            }
+            (*rb)->unmap();
+            if (texels > 0) {
+                outStats.meanLuma = lumaSum / double(texels);
+                outStats.litFraction = double(outStats.litCount) / double(texels);
+            }
+            return true;
+        };
+
+        TextureStats indirectStats{}, reflStats{}, compStats{};
+        if (!inspectTexture("Temporal.indirectDiffuse", Format::RGBA16Sfloat, indirectStats, log) ||
+            !inspectTexture("Reflections.bilateralReflections", Format::RGBA16Sfloat, reflStats, log) ||
+            !inspectTexture("ReflectionComposite.color", Format::RGBA32Sfloat, compStats, log)) {
+            return RHITestResult::fail(log);
+        }
+
+        if (indirectStats.nonFiniteCount > 0 || indirectStats.negativeCount > 0 ||
+            reflStats.nonFiniteCount > 0 || reflStats.negativeCount > 0 ||
+            compStats.nonFiniteCount > 0 || compStats.negativeCount > 0) {
+            return RHITestResult::fail("Flagship HWRT outputs contained non-finite or negative texels");
+        }
+        if (!(indirectStats.meanLuma > 0.0005 && indirectStats.litFraction > 0.20)) {
+            return RHITestResult::fail("Flagship HWRT Temporal.indirectDiffuse too dark (meanLuma=" +
+                std::to_string(indirectStats.meanLuma) + ", lit=" + std::to_string(indirectStats.litFraction) + ")");
+        }
+        if (!(compStats.meanLuma > 0.01 && compStats.litFraction > 0.50)) {
+            return RHITestResult::fail("Flagship HWRT ReflectionComposite.color too dark (meanLuma=" +
+                std::to_string(compStats.meanLuma) + ", lit=" + std::to_string(compStats.litFraction) + ")");
+        }
+        if (reflStats.litCount == 0) {
+            return RHITestResult::fail("Flagship HWRT Reflections.bilateralReflections produced zero lit pixels");
+        }
+
+        if (auto idle = device->waitIdle(); !idle) {
+            return RHITestResult::fail("Flagship HWRT waitIdle failed");
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("Flagship HWRT Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass("Verified full zero-GDF flagship HWRT Lumen ReSTIR pipeline (indirectMean=" +
+            std::to_string(indirectStats.meanLuma) + ", indirectLit=" + std::to_string(indirectStats.litFraction) +
+            ", reflMean=" + std::to_string(reflStats.meanLuma) + ", reflLitPx=" + std::to_string(reflStats.litCount) +
+            ", compositeMean=" + std::to_string(compStats.meanLuma) + ")");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(LumenFlagshipHWRTReSTIRPipelineTest);
 
 } // namespace
 } // namespace metallic::tests

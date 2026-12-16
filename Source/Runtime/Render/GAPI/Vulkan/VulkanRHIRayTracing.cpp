@@ -34,6 +34,11 @@ VkBuildAccelerationStructureFlagsKHR toVkAccelerationStructureBuildFlags(
     if (hasFlag(flags, RayTracingAccelerationStructureBuildFlags::AllowCompaction)) {
         result |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
     }
+#ifdef VK_KHR_ray_tracing_position_fetch
+    if (hasFlag(flags, RayTracingAccelerationStructureBuildFlags::AllowDataAccess)) {
+        result |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
+    }
+#endif
     return result;
 }
 
@@ -72,9 +77,27 @@ Result<VkClusterAccelerationStructureOpTypeNV> toVkClusterTriangleOperation(
 
 bool validClusterTriangleBuildFlags(RayTracingAccelerationStructureBuildFlags flags)
 {
-    return flags == RayTracingAccelerationStructureBuildFlags::None ||
-        flags == RayTracingAccelerationStructureBuildFlags::PreferFastTrace ||
-        flags == RayTracingAccelerationStructureBuildFlags::PreferFastBuild;
+    const auto baseFlags = static_cast<RayTracingAccelerationStructureBuildFlags>(
+        static_cast<uint8_t>(flags) &
+        ~static_cast<uint8_t>(RayTracingAccelerationStructureBuildFlags::AllowDataAccess));
+    return baseFlags == RayTracingAccelerationStructureBuildFlags::None ||
+        baseFlags == RayTracingAccelerationStructureBuildFlags::PreferFastTrace ||
+        baseFlags == RayTracingAccelerationStructureBuildFlags::PreferFastBuild;
+}
+
+VkBuildAccelerationStructureFlagsKHR clusterBuildFlags(
+    const DeviceCapabilities& caps,
+    RayTracingAccelerationStructureBuildFlags flags)
+{
+    VkBuildAccelerationStructureFlagsKHR result = toVkAccelerationStructureBuildFlags(flags);
+#ifdef VK_KHR_ray_tracing_position_fetch
+    if (caps.rayTracingPositionFetch) {
+        result |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
+    }
+#else
+    (void)caps;
+#endif
+    return result;
 }
 
 VkClusterAccelerationStructureTypeNV toVkClusterObjectType(ClusterAccelerationStructureObjectType type)
@@ -339,6 +362,14 @@ Result<> CommandBuffer::buildRayTracingAccelerationStructure(
 
     const RayTracingAccelerationStructureDesc& destinationDesc =
         desc.destination->impl_->desc;
+    if (hasFlag(destinationDesc.buildFlags, RayTracingAccelerationStructureBuildFlags::AllowDataAccess)) {
+        if (destinationDesc.type == RayTracingAccelerationStructureType::TopLevel) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (!impl_->device->capabilities.rayTracingPositionFetch) {
+            return makeError(Error::Unsupported);
+        }
+    }
     if (desc.mode == RayTracingAccelerationStructureBuildMode::Update) {
         if (!hasFlag(
                 destinationDesc.buildFlags,
@@ -695,7 +726,8 @@ Result<> CommandBuffer::buildClusterAccelerationStructureTriangles(
     VkClusterAccelerationStructureInputInfoNV input{
         .sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV,
         .maxAccelerationStructureCount = static_cast<uint32_t>(desc.clusters.size()),
-        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+        .flags = clusterBuildFlags(impl_->device->capabilities,
+            RayTracingAccelerationStructureBuildFlags::PreferFastTrace),
         .opType = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV,
         .opMode = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_EXPLICIT_DESTINATIONS_NV,
         .opInput = {.pTriangleClusters = &triangleInput},
@@ -850,6 +882,10 @@ Result<> CommandBuffer::buildClusterAccelerationStructureTrianglesIndirect(
     const auto& properties = impl_->device->physicalProperties.cluster;
     const auto operation = toVkClusterTriangleOperation(bounds.operation);
     if (!operation || !validClusterTriangleBuildFlags(bounds.flags)) { return makeError(Error::InvalidArgument); }
+    if (hasFlag(bounds.flags, RayTracingAccelerationStructureBuildFlags::AllowDataAccess) &&
+        !impl_->device->capabilities.rayTracingPositionFetch) {
+        return makeError(Error::Unsupported);
+    }
     const bool buildTemplate = bounds.operation == ClusterAccelerationStructureTriangleOperation::BuildTemplate;
     const bool instantiate = bounds.operation == ClusterAccelerationStructureTriangleOperation::InstantiateTemplate;
     const uint64_t recordSize = instantiate ? sizeof(ClusterAccelerationStructureTriangleTemplateInstantiationInfo) :
@@ -909,7 +945,7 @@ Result<> CommandBuffer::buildClusterAccelerationStructureTrianglesIndirect(
     VkClusterAccelerationStructureInputInfoNV input{
         .sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV,
         .maxAccelerationStructureCount = bounds.maxAccelerationStructureCount,
-        .flags = toVkAccelerationStructureBuildFlags(bounds.flags),
+        .flags = clusterBuildFlags(impl_->device->capabilities, bounds.flags),
         .opType = *operation,
         .opMode = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV,
         .opInput = {.pTriangleClusters = &triangleInput},
@@ -1162,6 +1198,10 @@ Result<> CommandBuffer::buildClusterAccelerationStructureBottomLevels(
                 uint64_t(desc.maxAccelerationStructureCount) * desc.destinationSizeStride, 4)))) {
         return makeError(Error::InvalidArgument);
     }
+    if (hasFlag(desc.flags, RayTracingAccelerationStructureBuildFlags::AllowDataAccess) &&
+        !impl_->device->capabilities.rayTracingPositionFetch) {
+        return makeError(Error::Unsupported);
+    }
     VkClusterAccelerationStructureClustersBottomLevelInputNV bottomLevelInput{
         .sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_CLUSTERS_BOTTOM_LEVEL_INPUT_NV,
         .maxTotalClusterCount = desc.maxTotalClusterCount,
@@ -1171,7 +1211,7 @@ Result<> CommandBuffer::buildClusterAccelerationStructureBottomLevels(
     VkClusterAccelerationStructureInputInfoNV input{
         .sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV,
         .maxAccelerationStructureCount = desc.maxAccelerationStructureCount,
-        .flags = toVkAccelerationStructureBuildFlags(desc.flags),
+        .flags = clusterBuildFlags(impl_->device->capabilities, desc.flags),
         .opType = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV,
         .opMode = desc.destinationMode ==
                 ClusterAccelerationStructureDestinationMode::Implicit
@@ -1404,6 +1444,14 @@ Result<RayTracingAccelerationStructureBuildSizes> Device::queryRayTracingAcceler
 {
     if (!impl_) { return makeError(Error::InvalidArgument); }
     if (!impl_->capabilities.rayTracingAccelerationStructure) { return makeError(Error::Unsupported); }
+    if (hasFlag(inputs.flags, RayTracingAccelerationStructureBuildFlags::AllowDataAccess)) {
+        if (inputs.type == RayTracingAccelerationStructureType::TopLevel) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (!impl_->capabilities.rayTracingPositionFetch) {
+            return makeError(Error::Unsupported);
+        }
+    }
     VkAccelerationStructureGeometryKHR geometry{.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
 #ifdef VK_NV_ray_tracing_linear_swept_spheres
     VkAccelerationStructureGeometryLinearSweptSpheresDataNV lssGeometry{
@@ -1472,6 +1520,14 @@ Result<std::unique_ptr<RayTracingAccelerationStructure>> Device::createRayTracin
         return makeError(Error::InvalidArgument);
     }
     if (!impl_->capabilities.rayTracingAccelerationStructure) { return makeError(Error::Unsupported); }
+    if (hasFlag(desc.buildFlags, RayTracingAccelerationStructureBuildFlags::AllowDataAccess)) {
+        if (desc.type == RayTracingAccelerationStructureType::TopLevel) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (!impl_->capabilities.rayTracingPositionFetch) {
+            return makeError(Error::Unsupported);
+        }
+    }
     auto storage = createBuffer({.size = desc.size,
         .usage = BufferUsageBits::AccelerationStructureStorage | BufferUsageBits::ShaderDeviceAddress,
         .memoryLocation = MemoryLocation::Device, .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute});
@@ -1625,6 +1681,10 @@ Result<ClusterAccelerationStructureBuildSizes> Device::queryClusterAccelerationS
     }
     const auto operation = toVkClusterTriangleOperation(desc.operation);
     if (!operation || !validClusterTriangleBuildFlags(desc.flags)) { return makeError(Error::InvalidArgument); }
+    if (hasFlag(desc.flags, RayTracingAccelerationStructureBuildFlags::AllowDataAccess) &&
+        !impl_->capabilities.rayTracingPositionFetch) {
+        return makeError(Error::Unsupported);
+    }
     const auto& properties = impl_->physicalProperties.cluster;
     if (desc.maxClusterTriangleCount > std::min(properties.maxTrianglesPerCluster, 0x1ffu) ||
         desc.maxClusterVertexCount > std::min(properties.maxVerticesPerCluster, 0x1ffu) ||
@@ -1655,7 +1715,7 @@ Result<ClusterAccelerationStructureBuildSizes> Device::queryClusterAccelerationS
     VkClusterAccelerationStructureInputInfoNV inputInfo{
         .sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV,
         .maxAccelerationStructureCount = desc.maxAccelerationStructureCount,
-        .flags = toVkAccelerationStructureBuildFlags(desc.flags),
+        .flags = clusterBuildFlags(impl_->capabilities, desc.flags),
         .opType = *operation,
         .opMode = destinationMode == ClusterAccelerationStructureDestinationMode::Implicit
             ? VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV
@@ -1695,6 +1755,10 @@ Result<ClusterAccelerationStructureBuildSizes> Device::queryClusterAccelerationS
     if (impl_->functions.vkGetClusterAccelerationStructureBuildSizesNV == nullptr) {
         return makeError(Error::Unsupported);
     }
+    if (hasFlag(desc.flags, RayTracingAccelerationStructureBuildFlags::AllowDataAccess) &&
+        !impl_->capabilities.rayTracingPositionFetch) {
+        return makeError(Error::Unsupported);
+    }
     VkClusterAccelerationStructureClustersBottomLevelInputNV bottomLevelInput{
         .sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_CLUSTERS_BOTTOM_LEVEL_INPUT_NV,
         .maxTotalClusterCount = desc.maxTotalClusterCount,
@@ -1704,7 +1768,7 @@ Result<ClusterAccelerationStructureBuildSizes> Device::queryClusterAccelerationS
     VkClusterAccelerationStructureInputInfoNV inputInfo{
         .sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV,
         .maxAccelerationStructureCount = desc.maxAccelerationStructureCount,
-        .flags = toVkAccelerationStructureBuildFlags(desc.flags),
+        .flags = clusterBuildFlags(impl_->capabilities, desc.flags),
         .opType = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV,
         .opMode = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV,
         .opInput = {.pClustersBottomLevel = &bottomLevelInput},

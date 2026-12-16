@@ -2,6 +2,7 @@
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenBlueNoise.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenGlobalTraceBindings.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenHardwareRayTracing.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenRadianceCacheStats.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenProbePlacement.h"
@@ -22,12 +23,14 @@
 #include <cstring>
 #include <deque>
 #include <initializer_list>
+#include <vector>
 
 namespace metallic::render::builtin_pass {
 namespace {
 
 constexpr uint64_t kUpdateABI = 0x4c554d454e05000full;
 constexpr uint64_t kRadianceCacheTraceABI = 0x4c554d454e050011ull;
+constexpr uint64_t kRadianceCacheHardwareTraceABI = 0x4c554d454e050013ull;
 constexpr uint64_t kCompactMarkABI = 0x4c554d454e050010ull;
 constexpr uint64_t kPriorityABI = 0x4c554d454e05000dull;
 constexpr uint64_t kExtraMarkABI = 0x4c554d454e050009ull;
@@ -144,6 +147,16 @@ static_assert(sizeof(RadianceCacheTraceParams) == 156 &&
     offsetof(RadianceCacheTraceParams, radianceAtlasRead) == 144 &&
     offsetof(RadianceCacheTraceParams, blueNoiseScalar) == 148 &&
     offsetof(RadianceCacheTraceParams, newDataTemporalWeight) == 152);
+
+struct HardwareRadianceCacheTraceParams {
+    ShaderLumenHardwareTraceBindings hwScene;
+    RadianceCacheTraceParams trace;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(HardwareRadianceCacheTraceParams) == 224 &&
+    alignof(HardwareRadianceCacheTraceParams) == 8 &&
+    offsetof(HardwareRadianceCacheTraceParams, hwScene) == 0 &&
+    offsetof(HardwareRadianceCacheTraceParams, trace) == 64);
 
 struct RadianceCacheLayout {
     uint32_t gridResolution = 48;
@@ -278,8 +291,17 @@ public:
     }
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
+        if (hardwareRayTracingEnabled()) {
+            static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId,
+                GPUSceneSubsystem::kSubsystemId};
+            return required;
+        }
         static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId};
         return required;
+    }
+    RenderGraphSceneDependency sceneDependency() const override
+    {
+        return lumenHardwareTraceSceneDependency(hardwareRayTracingEnabled());
     }
     Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
         RenderGraphResourceRequestBuilder& builder, std::string& log) override
@@ -291,8 +313,14 @@ public:
     Result<> execute(RenderGraphExecutionContext& context) override;
 
 private:
+    bool hardwareRayTracingEnabled() const
+    {
+        const auto prop = properties().find("hardwareRayTracing");
+        return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
+    }
     Device* device_ = nullptr;
     RadianceCacheLayout layout_;
+    bool hardwareRayTracing_ = false;
     bool compactProbeAtlas_ = false;
     bool progressiveAccumulation_ = false;
     bool sparseContinuation_ = false;
@@ -320,7 +348,11 @@ RenderPassReflection LumenRadianceCachePass::reflect(const RenderGraphCompileCon
 {
     const auto layout = readRadianceCacheLayout(properties()).value_or(RadianceCacheLayout{});
     RenderPassReflection reflection;
-    reflectLumenGlobalTraceInputs(reflection);
+    if (hardwareRayTracingEnabled()) {
+        reflectLumenHardwareTraceInputs(reflection);
+    } else {
+        reflectLumenGlobalTraceInputs(reflection);
+    }
     const auto sparse = properties().find("sparseContinuation");
     const bool sparseContinuation = sparse != properties().end() && *sparse == true;
     auto& cardDirect = reflection.addTextureInput("cardDirectRadiance", "Surface Cache direct outgoing radiance and emission")
@@ -435,6 +467,13 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
         }
         return value->get<bool>();
     };
+    const auto hwrt = validateBool("hardwareRayTracing");
+    if (!hwrt) { return makeError(hwrt.error()); }
+    if (*hwrt) {
+        if (auto result = validateLumenHardwareTraceCapabilities(context.device, log); !result) {
+            return result;
+        }
+    }
     const auto compact = validateBool("compactProbeAtlas");
     if (!compact) { return makeError(compact.error()); }
     const auto progressive = validateBool("progressiveAccumulation");
@@ -477,6 +516,7 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
     }
     device_ = context.device;
     layout_ = *layout;
+    hardwareRayTracing_ = *hwrt;
     compactProbeAtlas_ = *compact;
     progressiveAccumulation_ = *progressive;
     sparseContinuation_ = *sparse;
@@ -549,11 +589,34 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
     }
     const KernelEntry traces[]{
         {"lumenRadianceCacheGenerateTilesMain", &generateTiles_},
-        {"lumenRadianceCacheTraceArgsMain", &traceArgs_}, {"lumenRadianceCacheTraceMain", &trace_},
+        {"lumenRadianceCacheTraceArgsMain", &traceArgs_},
         {"lumenRadianceCacheFilterMain", &filter_}, {"lumenRadianceCacheBordersMain", &borders_},
     };
     for (const auto& [entry, kernel] : traces) {
         if (auto result = compileKernel(trace, entry, parameterAbi<RadianceCacheTraceParams>(kRadianceCacheTraceABI), *kernel); !result) {
+            return result;
+        }
+    }
+    if (hardwareRayTracing_) {
+        std::vector<SlangMacroDefine> traceDefines;
+        if (progressiveAccumulation_ || sparseContinuation_) {
+            traceDefines.insert(traceDefines.end(), historyDefines.begin(), historyDefines.end());
+        }
+        traceDefines.push_back({"METALLIC_LUMEN_WRC_HWRT", "1"});
+        std::vector<const char*> traceCapabilities;
+        appendLumenHardwareTraceShaderOptions(*device_, traceDefines, traceCapabilities);
+        if (auto result = ShaderRegistry::instance().getComputeKernel(*device_,
+                {.moduleName = trace, .entryPointName = "lumenRadianceCacheTraceMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .capabilities = traceCapabilities,
+                    .macroDefines = traceDefines},
+                {.parameters = parameterAbi<HardwareRadianceCacheTraceParams>(kRadianceCacheHardwareTraceABI),
+                    .debugName = "lumenRadianceCacheTraceMainHWRT"}, trace_, log); !result) {
+            return result;
+        }
+    } else {
+        if (auto result = compileKernel(trace, "lumenRadianceCacheTraceMain",
+                parameterAbi<RadianceCacheTraceParams>(kRadianceCacheTraceABI), trace_); !result) {
             return result;
         }
     }
@@ -564,7 +627,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
 {
     const auto* view = context.viewConstants();
     if (!view || view->current.upProjection[3] > 0.5f) {
-        spdlog::error("Software Lumen Radiance Cache requires a perspective graph camera");
+        spdlog::error("Lumen Radiance Cache requires a perspective graph camera");
         return makeError(Error::InvalidArgument);
     }
     const auto* world = context.world();
@@ -572,9 +635,16 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         spdlog::error("This Lumen Radiance Cache permutation requires physical atmosphere to be disabled");
         return makeError(Error::InvalidArgument);
     }
-    const auto gdfClipmaps = lumenGlobalTraceClipmapCount(context);
-    if (!gdfClipmaps) { return makeError(Error::InvalidArgument); }
-    const auto* scene = world ? world->scene() : context.runtimeScene();
+    uint32_t gdfClipmapCount = 0u;
+    if (!hardwareRayTracing_) {
+        const auto gdfClipmaps = lumenGlobalTraceClipmapCount(context);
+        if (!gdfClipmaps) { return makeError(Error::InvalidArgument); }
+        gdfClipmapCount = *gdfClipmaps;
+    }
+    const auto* scene =
+        (context.preparedScene() && context.preparedScene()->sourceScene)
+            ? context.preparedScene()->sourceScene
+            : (world ? world->scene() : context.runtimeScene());
     const CacheContent content{scene ? scene->resourceIdentity() : 0, scene ? scene->contentRevision() : 0,
         scene ? scene->geometryTransformRevision() : 0, scene ? scene->visibilityRevision() : 0,
         world ? world->nonSunLightingRevision() : 0, world ? world->environmentRevision() : 0};
@@ -653,7 +723,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     const bool probeLayoutInvalid = probePositions.desc().structureStride != kProbePositionStride ||
         probePositions.desc().size % kProbePositionStride != 0 ||
         probeCount < (compactProbeAtlas_ ? uniformCount : denseCount) ||
-        ((!compactProbeAtlas_ || !scaledExtent) && probeCount > denseCount);
+        (!scaledExtent && probeCount > denseCount);
     if (probeLayoutInvalid) {
         spdlog::error("Lumen Radiance Cache {} probe positions are incompatible with receiver extent {}x{} "
             "(display extent {}x{}, {} bytes with stride {}, expected {} to {} probes)",
@@ -765,8 +835,12 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         if (!encodedTranslucency) { return makeError(encodedTranslucency.error()); }
         markTranslucencyEncoded = *encodedTranslucency;
     }
-    auto traceScene = bindLumenGlobalTrace(context, writer);
+    ShaderLumenGlobalTraceBindings traceScene{};
+    if (!hardwareRayTracing_) {
+        traceScene = bindLumenGlobalTrace(context, writer);
+    }
     ShaderSampledImage cardAlbedo{};
+    ShaderSampledImage cardDirectRadiance{};
     if (sparseContinuation_) {
         const auto direct = context.inputTexture("cardDirectRadiance");
         const auto albedo = context.inputTexture("cardAlbedo");
@@ -778,7 +852,10 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
             spdlog::error("Lumen sparse continuation requires direct radiance and albedo to match the card depth atlas");
             return makeError(Error::InvalidArgument);
         }
-        traceScene.cardLighting = writer.sampledImageHandle(direct.view());
+        cardDirectRadiance = writer.sampledImageHandle(direct.view());
+        if (!hardwareRayTracing_) {
+            traceScene.cardLighting = cardDirectRadiance;
+        }
         cardAlbedo = writer.sampledImageHandle(albedo.view());
     }
     const LumenSkyParameters sky = context.resources<EnvironmentResourceSet>() != nullptr
@@ -791,7 +868,7 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         traceScene, sky, bind("cacheClipmaps"), bind("cacheIndirection"), bind("traceData"),
         bind("updateState"), bind("traceTiles"), bind("indirectArgs"),
         bind("rawAtlas"), bind("filteredAtlas"), writer.storageImageHandle(radianceView),
-        *gdfClipmaps, eye, layout_.maxTraceDistance, progressiveAccumulation_ ? bind("directionHistory") : ShaderBuffer{},
+        gdfClipmapCount, eye, layout_.maxTraceDistance, progressiveAccumulation_ ? bind("directionHistory") : ShaderBuffer{},
         frameNumber, cardAlbedo, sparseContinuation_ ? bind("continuationHistory") : ShaderBuffer{},
         continuationProbability_, maxProbesToTrace, 0u,
         readRadianceHistory ? writer.sampledImageHandle(radianceView, TextureLayout::General) : ShaderSampledImage{},
@@ -799,6 +876,18 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
         newDataTemporalWeight};
     const auto trace = writer.encode(traceParams, kRadianceCacheTraceABI);
     if (!trace) { return makeError(trace.error()); }
+    EncodedParameters hwTraceEncoded;
+    if (hardwareRayTracing_) {
+        auto hwScene = bindLumenHardwareTrace(context, writer);
+        if (!hwScene) { return makeError(hwScene.error()); }
+        if (sparseContinuation_) {
+            hwScene->cardLighting = cardDirectRadiance;
+        }
+        const auto encodedHw = writer.encode(HardwareRadianceCacheTraceParams{*hwScene, traceParams, 0u},
+            kRadianceCacheHardwareTraceABI);
+        if (!encodedHw) { return makeError(encodedHw.error()); }
+        hwTraceEncoded = *encodedHw;
+    }
     std::vector<EncodedParameters> filterBatchParams;
     filterBatchParams.reserve(filterBatchCount);
     filterBatchParams.push_back(*trace);
@@ -930,12 +1019,21 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     dispatchIndirect("Generate directional trace tiles", generateTiles_, *trace, kGenerateTilesDispatchSlot,
         {{"cacheClipmaps", read}, {"traceData", read}, {"traceTiles", write}, {"updateState", rw}});
     dispatch("Set up directional trace dispatch", traceArgs_, *trace, 1, {{"updateState", read}, {"indirectArgs", rw}});
-    dispatchIndirect("Trace world probe radiance", trace_, *trace, kTraceDispatchSlot,
-        {{"cacheClipmaps", read}, {"traceData", read}, {"traceTiles", read}, {"updateState", sparseContinuation_ ? rw : read},
-            {"rawAtlas", trackHistory ? rw : write},
-            {"pageTable", sample}, {"pageAtlas", sample}, {"coarseMip", sample}, {"domain", read},
-            {"objectGrid", read}, {"objectGridScene", read}, {"cards", read}, {"cardScene", read},
-            {"cardDepth", sample}, {sparseContinuation_ ? "cardDirectRadiance" : "cardLighting", sample}}, true);
+    if (hardwareRayTracing_) {
+        dispatchIndirect("Trace world probe radiance (HWRT)", trace_, hwTraceEncoded, kTraceDispatchSlot,
+            {{"cacheClipmaps", read}, {"traceData", read}, {"traceTiles", read}, {"updateState", sparseContinuation_ ? rw : read},
+                {"rawAtlas", trackHistory ? rw : write},
+                {"accelerationStructure", Access::AccelerationStructureShaderRead},
+                {"cards", read}, {"cardScene", read},
+                {"cardDepth", sample}, {sparseContinuation_ ? "cardDirectRadiance" : "cardLighting", sample}}, true);
+    } else {
+        dispatchIndirect("Trace world probe radiance", trace_, *trace, kTraceDispatchSlot,
+            {{"cacheClipmaps", read}, {"traceData", read}, {"traceTiles", read}, {"updateState", sparseContinuation_ ? rw : read},
+                {"rawAtlas", trackHistory ? rw : write},
+                {"pageTable", sample}, {"pageAtlas", sample}, {"coarseMip", sample}, {"domain", read},
+                {"objectGrid", read}, {"objectGridScene", read}, {"cards", read}, {"cardScene", read},
+                {"cardDepth", sample}, {sparseContinuation_ ? "cardDirectRadiance" : "cardLighting", sample}}, true);
+    }
     if (trackHistory) {
         // Keep full residency in allocatedProbeData and mask stale probes from
         // cacheIndirection before filtering or downstream Gather can read them.

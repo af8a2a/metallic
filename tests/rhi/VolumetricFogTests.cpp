@@ -10,6 +10,7 @@
 #include "Runtime/Render/Environment/LocalFogVolumePacking.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenHeightFog.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
+#include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/SceneDocument.h"
 
@@ -1081,5 +1082,604 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenReflectionHeightFogAndDiagnosticTest);
+
+class LumenReflectionHWRTTest final : public RHITest
+{
+public:
+    LumenReflectionHWRTTest()
+    {
+        name = "lumen_reflection_hwrt";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            bench::ValidationRecorder validation;
+            auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+                context.enableValidation, true, false, context.enableValidation, validation.sink()));
+            if (hasError(created, Error::Unsupported)) {
+                return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+            }
+            if (!created) {
+                return RHITestResult::fail("Failed to create ray-query device for LumenReflectionHWRTTest");
+            }
+            std::unique_ptr<Device> device = std::move(*created);
+            const auto caps = device->capabilities();
+            if (!caps.meshShader || !caps.taskShader || !caps.geometryShader || !caps.bindlessDescriptorHeap ||
+                !caps.rayQuery || !caps.rayTracingAccelerationStructure || !caps.clusterAccelerationStructure) {
+                return RHITestResult::skip("Lumen reflection HWRT requires mesh/task/bindless, rayQuery, RTAS, and CLAS");
+            }
+            Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+            Queue* computeQueue = device->getQueue(QueueType::Compute);
+            if (!graphicsQueue) {
+                return RHITestResult::fail("Missing graphics queue on ray-query device");
+            }
+            const bool hasAsyncQueue = computeQueue && !computeQueue->sameQueue(*graphicsQueue);
+
+            scene::SceneDocument document;
+            const auto path = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/CornellBox.metallic_scene.json";
+            if (!document.load(path)) {
+                return RHITestResult::fail("Load Cornell box: " + document.documentWarning() + document.lastLoadResult().error);
+            }
+            const auto& gi = document.realtimeGI();
+            if (!gi || gi->meshCardPaths.empty()) {
+                return RHITestResult::fail("CornellBox is missing realtime GI meshCardPaths");
+            }
+            if (document.materials().size() < 4) {
+                return RHITestResult::fail("Unexpected CornellBox material count");
+            }
+
+            // Material 0 (Floor, Ceiling, BackWall): mirror -> Floor/Ceiling hit walls, BackWall misses out open front.
+            // Materials 1 & 2 (LeftWall, RightWall): matte rough (1.0) + bright opposing Red/Green emissive.
+            // Material 3 (ShortBlock, TallBlock): roughness 0.35 (partial fade 0.5 at maxRoughness 0.4), zero emissive so
+            //   flattening ShortBlock into a 2cm dark wall cleanly occludes LeftWall reflections on Frame 2.
+            {
+                auto mirror = document.materials()[0];
+                mirror.roughnessFactor = 0.0f;
+                mirror.metallicFactor = 0.8f;
+                mirror.specularFactor = 1.0f;
+                if (!document.setMaterialProperties(0, mirror)) {
+                    return RHITestResult::fail("Failed to configure CornellBox mirror material");
+                }
+                auto leftWall = document.materials()[1];
+                leftWall.emissiveFactor = float3(2.5f, 0.25f, 0.15f);
+                if (!document.setMaterialProperties(1, leftWall)) {
+                    return RHITestResult::fail("Failed to configure CornellBox red left wall material");
+                }
+                auto rightWall = document.materials()[2];
+                rightWall.emissiveFactor = float3(0.05f, 2.5f, 0.15f);
+                if (!document.setMaterialProperties(2, rightWall)) {
+                    return RHITestResult::fail("Failed to configure CornellBox green right wall material");
+                }
+                auto blocks = document.materials()[3];
+                blocks.roughnessFactor = 0.35f;
+                blocks.metallicFactor = 0.8f;
+                blocks.specularFactor = 1.0f;
+                blocks.emissiveFactor = float3(0.0f, 0.0f, 0.0f);
+                if (!document.setMaterialProperties(3, blocks)) {
+                    return RHITestResult::fail("Failed to configure CornellBox block material");
+                }
+            }
+
+            scene::SceneEntity shortBlock = scene::kNullSceneEntity;
+            for (const auto& node : document.renderNodes()) {
+                if (node.materialIndex == 3 && node.worldMatrix.a[12] < 0.0f) {
+                    shortBlock = node.object;
+                    break;
+                }
+            }
+            if (shortBlock == scene::kNullSceneEntity) {
+                return RHITestResult::fail("Could not locate CornellBox Short Block entity for thin-blocker test");
+            }
+
+            const auto toJsonPaths = [](const auto& paths) {
+                auto array = RenderGraphProperties::array();
+                for (const auto& entry : paths) { array.push_back(entry.generic_string()); }
+                return array;
+            };
+
+            constexpr uint32_t width = 128u, height = 96u;
+            constexpr size_t pixelCount = size_t(width) * height;
+            constexpr float kMaxTraceDistance = 2.5f;
+            constexpr float kMaxRoughness = 0.4f;
+            constexpr float kMaxRayIntensity = 40.0f;
+
+            RenderWorld world;
+            world.setScene(&document);
+            world.setEnvironment({.enabled = false, .visible = false});
+
+            RenderView view;
+            view.setRenderResolution(width, height);
+            if (!view.setCamera({.eye = {0.0f, 1.0f, 3.2f}, .center = {0.0f, 1.0f, 0.0f}, .up = {0.0f, 1.0f, 0.0f},
+                    .fovDegrees = 62.0f, .nearPlane = 0.05f, .farPlane = 50.0f, .orthographic = false})) {
+                return RHITestResult::fail("Failed to configure HWRT CornellBox camera");
+            }
+
+            const auto buildBaseHwrtGraph = [&](RenderGraph& g) -> bool {
+                const auto edge = [&](std::string_view from, std::string_view src, std::string_view to, std::string_view dst) {
+                    return g.addEdge(makeRenderGraphFieldName(from, src), makeRenderGraphFieldName(to, dst));
+                };
+                if (!g.addNode("VisibilityBufferPass", "VBuffer", {{"visualization", "none"},
+                        {"enableClusterRtx", true}, {"initialLoad", true}}) ||
+                    !g.addNode("VisibilityBufferDeferredPass", "Deferred", {{"materialBinning", false},
+                        {"outputLinear", true}, {"exportLumenReceivers", true}, {"exportLumenSpecular", true}}) ||
+                    !g.addNode("LumenSurfaceCachePass", "SurfaceCache", {{"meshCardPaths", toJsonPaths(gi->meshCardPaths)},
+                        {"atlasSize", 512}, {"tileResolution", 32}, {"shadowedLighting", true},
+                        {"hardwareSunShadows", true}, {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true},
+                        {"objectCardRanges", true}, {"persistentCards", false}})) {
+                    return false;
+                }
+                for (const auto* field : {"visibility", "rasterInfo", "domain", "depth"}) {
+                    if (!edge("VBuffer", field, "Deferred", field)) { return false; }
+                }
+                return edge("VBuffer", "accelerationStructure", "SurfaceCache", "accelerationStructure");
+            };
+
+            const auto addHwrtReflectionNode = [&](RenderGraph& g, const char* name, RenderGraphProperties props,
+                bool wireSceneColor) -> bool {
+                const auto edge = [&](std::string_view from, std::string_view src, std::string_view to, std::string_view dst) {
+                    return g.addEdge(makeRenderGraphFieldName(from, src), makeRenderGraphFieldName(to, dst));
+                };
+                props["hardwareRayTracing"] = true;
+                props["maxTraceDistance"] = kMaxTraceDistance;
+                props["maxRoughness"] = kMaxRoughness;
+                props["maxRayIntensity"] = kMaxRayIntensity;
+                if (!g.addNode("LumenReflectionPass", name, std::move(props))) { return false; }
+                if (!edge("VBuffer", "accelerationStructure", name, "accelerationStructure")) { return false; }
+                constexpr std::array surfaceBindings{std::pair{"cards", "cards"}, std::pair{"scene", "cardScene"},
+                    std::pair{"depth", "cardDepth"}, std::pair{"lighting", "cardLighting"}};
+                for (const auto& [src, dst] : surfaceBindings) {
+                    if (!edge("SurfaceCache", src, name, dst)) { return false; }
+                }
+                if (!edge("Deferred", "lumenPosition", name, "position") ||
+                    !edge("Deferred", "lumenNormal", name, "normal") ||
+                    !edge("Deferred", "lumenSpecular", name, "specular")) {
+                    return false;
+                }
+                if (wireSceneColor && !edge("Deferred", "color", name, "sceneColor")) { return false; }
+                return true;
+            };
+
+            // Verify explicit mutual exclusion: hardwareRayTracing + detailTracing must fail compile cleanly.
+            {
+                RenderGraph invalidGraph;
+                if (!buildBaseHwrtGraph(invalidGraph) ||
+                    !addHwrtReflectionNode(invalidGraph, "InvalidReflections",
+                        {{"detailTracing", true}, {"traceOnly", true},
+                            {"detailDistanceFieldPaths", toJsonPaths(gi->distanceFieldPaths)}}, false)) {
+                    return RHITestResult::fail("Failed to construct detailTracing mutual-exclusion check graph");
+                }
+                invalidGraph.markOutput("InvalidReflections.bilateralReflections");
+                RenderGraphExecutor invalidExec;
+                invalidExec.bindRenderView(&view);
+                invalidExec.bindRenderWorld(&world);
+                std::string rejectLog;
+                if (invalidExec.compile(*device, invalidGraph, width, height, rejectLog)) {
+                    return RHITestResult::fail("LumenReflectionPass unexpectedly accepted hardwareRayTracing=true with detailTracing=true");
+                }
+            }
+
+            // Build pure-HWRT zero-GDF/zero-MeshSDF reflection test graph covering fused, classified full-res,
+            // and half-res + traceOnly + asyncCompute modes.
+            RenderGraph graph;
+            if (!buildBaseHwrtGraph(graph) ||
+                !addHwrtReflectionNode(graph, "ReflectionsHwrtNoFog", {{"heightFog", false}, {"traceOnly", true}}, false) ||
+                !addHwrtReflectionNode(graph, "ReflectionsHwrtFused",
+                    {{"heightFog", true}, {"exportDedicatedReflectionRays", true}}, true) ||
+                !addHwrtReflectionNode(graph, "ReflectionsHwrtClassified",
+                    {{"heightFog", true}, {"classifiedTracing", true}, {"traceOnly", true},
+                        {"exportDedicatedReflectionRays", true}}, false) ||
+                !addHwrtReflectionNode(graph, "ReflectionsHwrtHalfAsync",
+                    {{"heightFog", true}, {"classifiedTracing", true}, {"downsampleFactor", 2},
+                        {"traceOnly", true}, {"asyncCompute", hasAsyncQueue},
+                        {"exportDedicatedReflectionRays", true}}, false)) {
+                return RHITestResult::fail("Failed to build zero-GDF HWRT reflection graph");
+            }
+            if (graph.findNode("GlobalDistanceFieldPages") != nullptr) {
+                return RHITestResult::fail("Pure-HWRT reflection test graph must not contain GlobalDistanceFieldPages");
+            }
+
+            constexpr uint64_t rgba32Bytes = pixelCount * 16;
+            constexpr uint64_t rgba16Bytes = pixelCount * 8;
+            constexpr uint64_t rgba8Bytes = pixelCount * 4;
+            const std::array outputs{
+                "Deferred.lumenPosition",
+                "Deferred.lumenSpecular",
+                "ReflectionsHwrtNoFog.reflections",
+                "ReflectionsHwrtNoFog.trace",
+                "ReflectionsHwrtNoFog.rayData",
+                "ReflectionsHwrtFused.reflections",
+                "ReflectionsHwrtFused.dedicatedReflectionRays",
+                "ReflectionsHwrtClassified.reflections",
+                "ReflectionsHwrtClassified.dedicatedReflectionRays",
+                "ReflectionsHwrtHalfAsync.bilateralReflections",
+                "ReflectionsHwrtHalfAsync.dedicatedReflectionRays",
+                "ReflectionsHwrtFused.color",
+            };
+            const std::array<uint64_t, outputs.size()> sizes{
+                rgba32Bytes, rgba16Bytes, rgba16Bytes, rgba32Bytes, rgba16Bytes,
+                rgba16Bytes, rgba8Bytes, rgba16Bytes, rgba8Bytes, rgba16Bytes, rgba8Bytes, rgba32Bytes,
+            };
+            uint64_t totalReadbackBytes = 0;
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                graph.markOutput(outputs[i]);
+                totalReadbackBytes += sizes[i];
+            }
+
+            auto readback = checked(device->createBuffer({.size = totalReadbackBytes,
+                .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback}),
+                "allocate HWRT reflection readback");
+
+            RenderGraphExecutor executor;
+            executor.bindRenderView(&view);
+            executor.bindRenderWorld(&world);
+            std::string log;
+            if (!executor.compile(*device, graph, width, height, log)) {
+                return RHITestResult::fail("Compile HWRT reflection graph: " + log);
+            }
+
+            const RenderGraphSubmitDesc submit{
+                .graphicsQueue = graphicsQueue,
+                .computeQueue = hasAsyncQueue ? computeQueue : nullptr,
+                .recordingWorkerLimit = 1,
+            };
+
+            const auto executeAndReadback = [&]() -> std::vector<std::byte> {
+                checked(executor.execute(submit), "execute HWRT reflection graph");
+                checked(executor.waitForSubmittedWork(), "wait for HWRT reflection graph");
+                bench::GPUCommands capture(*graphicsQueue);
+                checked(capture.initialize(*device), "begin HWRT reflection capture");
+                uint64_t offset = 0;
+                for (size_t i = 0; i < outputs.size(); ++i) {
+                    auto& resource = *executor.outputResource(outputs[i]);
+                    checked(executor.transitionOutput(*capture.commands, outputs[i], ResourceState::TransferSource),
+                        "transition HWRT reflection output");
+                    checked(capture.commands->copyTextureToBuffer({.texture = resource.texture,
+                        .buffer = checked(readback->slice({offset, sizes[i]}), "HWRT reflection readback slice"),
+                        .width = resource.desc.width, .height = resource.desc.height, .depth = resource.desc.depth,
+                        .layerCount = resource.desc.layerCount}), "copy HWRT reflection output");
+                    offset += sizes[i];
+                }
+                const BufferBarrierDesc host{.buffer = readback.get(),
+                    .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                    .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                checked(capture.commands->synchronize({.buffers = {&host, 1}}), "publish HWRT reflection readback");
+                checked(capture.submitAndWait(), "submit HWRT reflection readback");
+                readback->invalidate();
+                const auto* mapped = static_cast<const std::byte*>(readback->map());
+                if (!mapped) { throw std::runtime_error("Could not map HWRT reflection readback buffer"); }
+                std::vector<std::byte> bytes(mapped, mapped + totalReadbackBytes);
+                readback->unmap();
+                return bytes;
+            };
+
+            const auto outputOffset = [&](size_t index) {
+                uint64_t offset = 0;
+                for (size_t i = 0; i < index; ++i) { offset += sizes[i]; }
+                return offset;
+            };
+            const auto readF4 = [](const std::byte* base, size_t pixel) {
+                std::array<float, 4> value{};
+                std::memcpy(value.data(), base + pixel * 16, 16);
+                return value;
+            };
+            const auto readH4 = [](const std::byte* base, size_t pixel) {
+                std::array<uint16_t, 4> raw{};
+                std::memcpy(raw.data(), base + pixel * 8, 8);
+                return std::array<float, 4>{decodeHalf(raw[0]), decodeHalf(raw[1]), decodeHalf(raw[2]), decodeHalf(raw[3])};
+            };
+            const auto readU8x4 = [](const std::byte* base, size_t pixel) {
+                std::array<uint8_t, 4> value{};
+                std::memcpy(value.data(), base + pixel * 4, 4);
+                return value;
+            };
+            const auto verifyFiniteImages = [&](const std::vector<std::byte>& bytes, const char* label) -> std::string {
+                for (size_t idx : {size_t(2), size_t(5), size_t(7), size_t(9)}) {
+                    const auto* base = bytes.data() + outputOffset(idx);
+                    for (size_t p = 0; p < pixelCount; ++p) {
+                        const auto v = readH4(base, p);
+                        for (float c : v) {
+                            if (!std::isfinite(c)) {
+                                return std::string(label) + ": non-finite FP16 reflection pixel in " + outputs[idx];
+                            }
+                        }
+                    }
+                }
+                const auto* colorBase = bytes.data() + outputOffset(11);
+                for (size_t p = 0; p < pixelCount; ++p) {
+                    const auto v = readF4(colorBase, p);
+                    for (float c : v) {
+                        if (!std::isfinite(c)) {
+                            return std::string(label) + ": non-finite composite color pixel";
+                        }
+                    }
+                }
+                return {};
+            };
+
+            auto environment = document.worldEnvironment();
+            environment.sun.enabled = false;
+            environment.moon.enabled = false;
+            environment.volumetricFog.enabled = false;
+            if (!world.setWorldEnvironment(environment)) {
+                return RHITestResult::fail("Failed to initialize HWRT test environment");
+            }
+
+            // Frame 0: unoccluded mirror reflection + fused/classified/half-async parity + dedicatedReflectionRays.
+            const auto frame0 = executeAndReadback();
+            if (auto err = verifyFiniteImages(frame0, "Frame 0"); !err.empty()) { return RHITestResult::fail(err); }
+            if (hasAsyncQueue && executor.executionStats().asyncComputeBranches == 0u) {
+                return RHITestResult::fail("ReflectionsHwrtHalfAsync asyncCompute=true did not execute on the async compute queue");
+            }
+            {
+                const auto* posBytes = frame0.data() + outputOffset(0);
+                const auto* specBytes = frame0.data() + outputOffset(1);
+                const auto* noFogRefl = frame0.data() + outputOffset(2);
+                const auto* traceBytes = frame0.data() + outputOffset(3);
+                const auto* fusedRefl = frame0.data() + outputOffset(5);
+                const auto* fusedDiag = frame0.data() + outputOffset(6);
+                const auto* classRefl = frame0.data() + outputOffset(7);
+                const auto* classDiag = frame0.data() + outputOffset(8);
+                const auto* halfAsyncBilateral = frame0.data() + outputOffset(9);
+                const auto* halfAsyncDiag = frame0.data() + outputOffset(10);
+
+                if (std::memcmp(fusedRefl, classRefl, rgba16Bytes) != 0) {
+                    return RHITestResult::fail("Frame 0: HWRT fused and classified reflections diverged");
+                }
+                if (std::memcmp(noFogRefl, fusedRefl, rgba16Bytes) != 0) {
+                    return RHITestResult::fail("Frame 0: disabled fog altered HWRT reflection radiance");
+                }
+                if (std::memcmp(fusedDiag, classDiag, rgba8Bytes) != 0 ||
+                    std::memcmp(fusedDiag, halfAsyncDiag, rgba8Bytes) != 0) {
+                    return RHITestResult::fail("Frame 0: HWRT dedicatedReflectionRays differed across fused/classified/half-async modes");
+                }
+
+                uint32_t skyPixels = 0, grayPixels = 0, mirrorRedPixels = 0, fadePixels = 0;
+                std::vector<size_t> leftWallMirrorPixels;
+                std::vector<size_t> rightWallMirrorPixels;
+                double openLeftRedSum = 0.0, openRightGreenSum = 0.0, halfAsyncLeftRedSum = 0.0;
+                for (size_t p = 0; p < pixelCount; ++p) {
+                    const auto pos = readF4(posBytes, p);
+                    const auto spec = readH4(specBytes, p);
+                    const auto diag = readU8x4(fusedDiag, p);
+                    if (diag[3] != 255u) {
+                        return RHITestResult::fail("HWRT dedicatedReflectionRays alpha must be 255");
+                    }
+                    if (pos[3] <= 0.0f) {
+                        if (diag[0] != 0u || diag[1] != 0u || diag[2] != 0u) {
+                            return RHITestResult::fail("HWRT dedicatedReflectionRays sky pixel was not black");
+                        }
+                        ++skyPixels;
+                        continue;
+                    }
+                    const bool hasSpec = spec[0] > 0.0f || spec[1] > 0.0f || spec[2] > 0.0f;
+                    const float fade = std::clamp((kMaxRoughness - spec[3]) * 10.0f, 0.0f, 1.0f);
+                    if (!hasSpec || fade <= 0.0f) {
+                        if (diag[0] != diag[1] || diag[1] != diag[2] || diag[0] < 14u) {
+                            return RHITestResult::fail("HWRT dedicatedReflectionRays rough surface was not lit gray");
+                        }
+                        ++grayPixels;
+                    } else if (spec[3] < 0.01f) {
+                        if (diag[0] < 250u || diag[1] != 0u || diag[2] != 0u) {
+                            return RHITestResult::fail("HWRT dedicatedReflectionRays mirror pixel was not full red");
+                        }
+                        ++mirrorRedPixels;
+                    } else if (fade > 0.1f && fade < 0.9f) {
+                        if (!(diag[0] > diag[1] && diag[1] == diag[2] && diag[1] > 0u)) {
+                            return RHITestResult::fail("HWRT dedicatedReflectionRays partial-fade pixel did not blend red over gray");
+                        }
+                        ++fadePixels;
+                    }
+
+                    if ((pos[1] < 0.02f || pos[1] > 1.98f) && spec[3] < 0.01f) {
+                        const auto trace = readF4(traceBytes, p);
+                        const auto refl = readH4(fusedRefl, p);
+                        if (std::lround(trace[1]) == 10) { // kReflectionHardwareHit
+                            if (pos[0] > -0.92f && refl[0] > 0.8f && refl[0] > refl[1] * 2.0f && refl[0] > refl[2] * 2.0f) {
+                                leftWallMirrorPixels.push_back(p);
+                                openLeftRedSum += refl[0];
+                                halfAsyncLeftRedSum += readH4(halfAsyncBilateral, p)[0];
+                            } else if (pos[0] < 0.92f && refl[1] > 0.8f && refl[1] > refl[0] * 2.0f && refl[1] > refl[2] * 2.0f) {
+                                rightWallMirrorPixels.push_back(p);
+                                openRightGreenSum += refl[1];
+                            }
+                        }
+                    }
+                }
+                if (skyPixels < 32u || grayPixels < 32u || mirrorRedPixels < 32u || fadePixels < 32u) {
+                    return RHITestResult::fail("Insufficient HWRT dedicatedReflectionRays coverage: sky=" +
+                        std::to_string(skyPixels) + " gray=" + std::to_string(grayPixels) +
+                        " mirror=" + std::to_string(mirrorRedPixels) + " fade=" + std::to_string(fadePixels));
+                }
+                if (leftWallMirrorPixels.size() < 32u || rightWallMirrorPixels.size() < 32u) {
+                    return RHITestResult::fail("Insufficient HWRT mirror reflections off Left/Right walls: left=" +
+                        std::to_string(leftWallMirrorPixels.size()) + " right=" + std::to_string(rightWallMirrorPixels.size()));
+                }
+                const double openLeftRed = openLeftRedSum / double(leftWallMirrorPixels.size());
+                const double openRightGreen = openRightGreenSum / double(rightWallMirrorPixels.size());
+                const double halfAsyncLeftRed = halfAsyncLeftRedSum / double(leftWallMirrorPixels.size());
+                if (!(halfAsyncLeftRed > 0.5)) {
+                    return RHITestResult::fail("Half-res async HWRT reflection lost Left Wall mirror radiance: " +
+                        std::to_string(halfAsyncLeftRed));
+                }
+
+                // Frame 1: UT-03 analytical exponential height fog on HWRT hits and 1e13f misses.
+                environment.volumetricFog.enabled = true;
+                environment.volumetricFog.density = 0.80f;
+                environment.volumetricFog.heightFalloff = 0.2f;
+                environment.volumetricFog.heightMeters = 0.0f;
+                environment.volumetricFog.secondDensity = 0.0f;
+                environment.volumetricFog.emissive = float3(1.0f, 0.25f, 0.0f);
+                environment.volumetricFog.albedo = float3(1.0f, 1.0f, 1.0f);
+                environment.volumetricFog.extinctionScale = 1.0f;
+                environment.volumetricFog.startDistanceMeters = 0.0f;
+                if (!world.setWorldEnvironment(environment)) {
+                    return RHITestResult::fail("Failed to enable height fog on HWRT Frame 1");
+                }
+                const auto frame1 = executeAndReadback();
+                if (auto err = verifyFiniteImages(frame1, "Frame 1"); !err.empty()) { return RHITestResult::fail(err); }
+                uint32_t hwrtHitFogPixels = 0, hwrtFarMissFogPixels = 0;
+                double maxFogErr = 0.0;
+                {
+                    const auto* f1Pos = frame1.data() + outputOffset(0);
+                    const auto* f1NoFog = frame1.data() + outputOffset(2);
+                    const auto* f1Trace = frame1.data() + outputOffset(3);
+                    const auto* f1Ray = frame1.data() + outputOffset(4);
+                    const auto* f1Fog = frame1.data() + outputOffset(5);
+                    const auto* f1Class = frame1.data() + outputOffset(7);
+                    if (std::memcmp(f1Fog, f1Class, rgba16Bytes) != 0) {
+                        return RHITestResult::fail("Frame 1: HWRT fused and classified fogged reflections diverged");
+                    }
+                    if (std::memcmp(f1NoFog, f1Fog, rgba16Bytes) == 0) {
+                        return RHITestResult::fail("Frame 1: active height fog did not alter HWRT reflection radiance");
+                    }
+                    const auto packedFog = builtin_pass::packLumenHeightFogParams(
+                        resolveWorldEnvironment(&document, &world), true);
+                    for (size_t p = 0; p < pixelCount; ++p) {
+                        const auto rayData = readH4(f1Ray, p);
+                        if (rayData[3] <= 0.0f) { continue; }
+                        const auto pos = readF4(f1Pos, p);
+                        const auto trace = readF4(f1Trace, p);
+                        const auto noFog = readH4(f1NoFog, p);
+                        const auto fogged = readH4(f1Fog, p);
+                        const bool isHit = std::lround(trace[1]) == 10; // kReflectionHardwareHit
+                        if (!isHit && (noFog[0] != 0.0f || noFog[1] != 0.0f || noFog[2] != 0.0f)) {
+                            return RHITestResult::fail("Frame 1: HWRT heightFog=false leaked non-zero miss radiance");
+                        }
+                        const auto fogRef = evaluateLumenHeightFogReference(packedFog, {pos[0], pos[1], pos[2]},
+                            {rayData[0], rayData[1], rayData[2]}, trace[0], isHit);
+                        std::array<float, 3> expected{
+                            noFog[0] * fogRef[3] + fogRef[0],
+                            noFog[1] * fogRef[3] + fogRef[1],
+                            noFog[2] * fogRef[3] + fogRef[2],
+                        };
+                        const float maxExp = std::max({expected[0], expected[1], expected[2]});
+                        if (maxExp > kMaxRayIntensity) {
+                            const float s = kMaxRayIntensity / maxExp;
+                            for (float& c : expected) { c *= s; }
+                        }
+                        for (size_t c = 0; c < 3; ++c) {
+                            const double err = std::abs(double(fogged[c]) - double(expected[c]));
+                            maxFogErr = std::max(maxFogErr, err);
+                            const double tol = std::max(0.02, 0.02 * std::abs(double(expected[c])));
+                            if (!(err <= tol)) {
+                                return RHITestResult::fail("Frame 1: HWRT height fog mismatch pixel " + std::to_string(p) +
+                                    " ch " + std::to_string(c) + " got " + std::to_string(fogged[c]) +
+                                    " expected " + std::to_string(expected[c]) + " isHit=" + std::to_string(isHit));
+                            }
+                        }
+                        const float noFogMax = std::max({noFog[0], noFog[1], noFog[2]});
+                        if (isHit && fogRef[3] < 0.99f && noFogMax > 0.05f) { ++hwrtHitFogPixels; }
+                        if (!isHit) {
+                            const auto shortRef = evaluateLumenHeightFogReference(packedFog, {pos[0], pos[1], pos[2]},
+                                {rayData[0], rayData[1], rayData[2]}, kMaxTraceDistance, true);
+                            if (fogged[0] > 0.5f && shortRef[0] < 0.15f) { ++hwrtFarMissFogPixels; }
+                        }
+                    }
+                    if (hwrtHitFogPixels < 32u || hwrtFarMissFogPixels < 32u) {
+                        return RHITestResult::fail("Insufficient HWRT height fog coverage: hits=" +
+                            std::to_string(hwrtHitFogPixels) + " farMisses=" + std::to_string(hwrtFarMissFogPixels));
+                    }
+                }
+
+                // Frame 2: disable fog and slide ShortBlock flattened to a 2cm dark wall 3cm in front of LeftWall
+                // (x = -0.96, thickness 2cm << GDF voxel size) to prove triangle-accurate HWRT thin-blocker occlusion.
+                environment.volumetricFog.enabled = false;
+                if (!world.setWorldEnvironment(environment)) {
+                    return RHITestResult::fail("Failed to disable fog for HWRT thin-blocker frame");
+                }
+                float4x4 blockerMatrix = float4x4::Identity();
+                blockerMatrix.a[0] = 0.01f / 0.29f;
+                blockerMatrix.a[5] = 0.995f / 0.28f;
+                blockerMatrix.a[10] = 0.95f / 0.27f;
+                blockerMatrix.a[12] = -0.96f;
+                blockerMatrix.a[13] = 1.0f;
+                blockerMatrix.a[14] = 0.0f;
+                if (!document.setObjectWorldMatrix(shortBlock, blockerMatrix)) {
+                    return RHITestResult::fail("Failed to move thin 2cm blocker in front of Left Wall");
+                }
+                const auto frame2 = executeAndReadback();
+                if (auto err = verifyFiniteImages(frame2, "Frame 2"); !err.empty()) { return RHITestResult::fail(err); }
+                double blockedLeftRed = 0.0, blockedRightGreen = 0.0;
+                {
+                    const auto* f2Pos = frame2.data() + outputOffset(0);
+                    const auto* f2Fused = frame2.data() + outputOffset(5);
+                    const auto* f2Class = frame2.data() + outputOffset(7);
+                    if (std::memcmp(f2Fused, f2Class, rgba16Bytes) != 0) {
+                        return RHITestResult::fail("Frame 2: HWRT fused and classified thin-blocker reflections diverged");
+                    }
+                    double leftSum = 0.0, rightSum = 0.0;
+                    uint32_t leftCount = 0, rightCount = 0;
+                    for (size_t p : leftWallMirrorPixels) {
+                        const auto pos = readF4(f2Pos, p);
+                        if (pos[3] > 0.0f && (pos[1] < 0.02f || pos[1] > 1.98f)) {
+                            leftSum += readH4(f2Fused, p)[0];
+                            ++leftCount;
+                        }
+                    }
+                    for (size_t p : rightWallMirrorPixels) {
+                        const auto pos = readF4(f2Pos, p);
+                        if (pos[3] > 0.0f && (pos[1] < 0.02f || pos[1] > 1.98f)) {
+                            rightSum += readH4(f2Fused, p)[1];
+                            ++rightCount;
+                        }
+                    }
+                    if (leftCount < 32u || rightCount < 32u) {
+                        return RHITestResult::fail("Thin-blocker frame lost Floor/Ceiling visibility: left=" +
+                            std::to_string(leftCount) + " right=" + std::to_string(rightCount));
+                    }
+                    blockedLeftRed = leftSum / double(leftCount);
+                    blockedRightGreen = rightSum / double(rightCount);
+                    if (!(blockedLeftRed < openLeftRed * 0.25) || !(blockedRightGreen > openRightGreen * 0.70)) {
+                        return RHITestResult::fail("2cm HWRT thin blocker failed selective occlusion: leftRed " +
+                            std::to_string(openLeftRed) + " -> " + std::to_string(blockedLeftRed) +
+                            ", rightGreen " + std::to_string(openRightGreen) + " -> " + std::to_string(blockedRightGreen));
+                    }
+                }
+
+                // Frame 3: enable procedural skylight and verify HWRT miss sky evaluation.
+                world.setEnvironment({.enabled = true, .intensity = 2.0f, .visible = true});
+                const auto frame3 = executeAndReadback();
+                if (auto err = verifyFiniteImages(frame3, "Frame 3"); !err.empty()) { return RHITestResult::fail(err); }
+                uint32_t skyMissPixels = 0;
+                {
+                    const auto* f3Trace = frame3.data() + outputOffset(3);
+                    const auto* f3Ray = frame3.data() + outputOffset(4);
+                    const auto* f3Fused = frame3.data() + outputOffset(5);
+                    const auto* f3Class = frame3.data() + outputOffset(7);
+                    if (std::memcmp(f3Fused, f3Class, rgba16Bytes) != 0) {
+                        return RHITestResult::fail("Frame 3: HWRT fused and classified sky reflections diverged");
+                    }
+                    for (size_t p = 0; p < pixelCount; ++p) {
+                        if (readH4(f3Ray, p)[3] <= 0.0f) { continue; }
+                        if (std::lround(readF4(f3Trace, p)[1]) == 1) { // kGlobalDistanceFieldMiss
+                            const auto refl = readH4(f3Fused, p);
+                            if (refl[0] + refl[1] + refl[2] > 0.3f) { ++skyMissPixels; }
+                        }
+                    }
+                    if (skyMissPixels < 32u) {
+                        return RHITestResult::fail("Frame 3: HWRT miss rays did not evaluate LumenSky (skyMissPixels=" +
+                            std::to_string(skyMissPixels) + ")");
+                    }
+                }
+
+                if (validation.failed()) {
+                    return RHITestResult::fail("LumenReflectionHWRTTest Vulkan validation: " + validation.snapshot().dump());
+                }
+                return RHITestResult::pass("Verified zero-GDF HWRT reflections across fused/classified/half-async modes (leftRed " +
+                    std::to_string(openLeftRed) + " -> " + std::to_string(blockedLeftRed) + " behind 2cm blocker, rightGreen " +
+                    std::to_string(openRightGreen) + " -> " + std::to_string(blockedRightGreen) + ", fogHits=" +
+                    std::to_string(hwrtHitFogPixels) + ", fog1e13Misses=" + std::to_string(hwrtFarMissFogPixels) +
+                    ", maxFogErr=" + std::to_string(maxFogErr) + ", skyMisses=" + std::to_string(skyMissPixels) +
+                    ", asyncBranches=" + std::to_string(executor.executionStats().asyncComputeBranches) + ")");
+            }
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenReflectionHWRTTest);
 } // namespace
 } // namespace metallic::tests

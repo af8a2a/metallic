@@ -214,6 +214,18 @@ MT_VK_FEATURE(rayTracingLinearSweptSpheres, true, false, false, 0, ,
     caps.rayTracingLinearSweptSpheres = rayTracingLinearSweptSpheres;)
 #endif
 
+#ifdef VK_KHR_ray_tracing_position_fetch
+MT_VK_SIMPLE(rayTracingPositionFetch, VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+    VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
+    rayTracingPositionFetch, true, false,
+    result.rayTracingAccelerationStructure && (result.rayQuery || result.rayTracingPipeline), 0,
+    caps.rayTracingPositionFetch = rayTracingPositionFetch;)
+#else
+MT_VK_FEATURE(rayTracingPositionFetch, true, false, false, 0, ,
+    caps.rayTracingPositionFetch = rayTracingPositionFetch;)
+#endif
+
 // SDK prerequisite, derived by the backend; ordinary ray queries do not need it.
 MT_VK_FEATURE(pushDescriptor, false, false,
     request.streamline && extensions.pushDescriptor, 1,

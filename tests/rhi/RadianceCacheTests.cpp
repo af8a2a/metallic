@@ -1614,5 +1614,494 @@ public:
 
 METALLIC_REGISTER_RHI_TEST(LumenReSTIRGatherSponzaGITest);
 
+// HWRT Lumen Phase 2 (RC-11 + real RC-7 backface flags): verifies zero-GDF
+// LumenRadianceCachePass (hardwareRayTracing=true) on CornellBox:
+//  - Zero GlobalDistanceFieldPages node / inputs
+//  - Non-square pow2-X atlas (RC-9) + 8-word updateStatistics (VZ-3)
+//  - Real HWRT R16_UINT depth metadata: frontface hits, single-sided backface hits
+//    with exact zero raw radiance, and 0xFFFF sky misses
+//  - RC-7 spatial filter thin-wall backface rejection on adjacent interior/exterior probes
+//  - RC-6 post-filter temporal EMA damping vs instant snap
+//  - HWRT sparse continuation (2nd-bounce RayQuery + cardAlbedo)
+//  - Zero Vulkan validation errors
+class LumenRadianceCacheHWRTTest final : public RHITest {
+public:
+    LumenRadianceCacheHWRTTest()
+    {
+        type = RHITestType::Rendering;
+        name = "lumen_radiance_cache_hwrt";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using namespace render::builtin_pass;
+        constexpr uint32_t kWidth = 96u, kHeight = 64u;
+        constexpr uint32_t kGridRes = 32u, kClipmaps = 2u, kProbeRes = 8u;
+        constexpr uint32_t kGridCells = kGridRes * kGridRes * kGridRes * kClipmaps;
+        constexpr uint32_t kRequestedAtlas = 28u;
+        constexpr uint32_t kAtlasX = 32u;
+        constexpr uint32_t kAtlasY = (kRequestedAtlas * kRequestedAtlas + kAtlasX - 1u) / kAtlasX; // 25
+        constexpr uint32_t kAtlasSlots = kAtlasX * kAtlasY; // 800
+        constexpr uint32_t kBorderedW = (kProbeRes + 2u) * kAtlasX;
+        constexpr uint32_t kBorderedH = (kProbeRes + 2u) * kAtlasY;
+        constexpr uint32_t kDirections = kProbeRes * kProbeRes;
+
+        bench::ValidationRecorder validation;
+        auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+            context.enableValidation, true, false, context.enableValidation, validation.sink()));
+        if (hasError(created, Error::Unsupported)) {
+            return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+        }
+        if (!created) {
+            return RHITestResult::fail("Failed to create ray-query device for HWRT Radiance Cache test");
+        }
+        std::unique_ptr<Device> device = std::move(*created);
+        const auto caps = device->capabilities();
+        if (!caps.rayQuery || !caps.rayTracingAccelerationStructure || !caps.clusterAccelerationStructure) {
+            return RHITestResult::skip("HWRT Lumen Radiance Cache requires rayQuery, rayTracingAccelerationStructure, and clusterAccelerationStructure");
+        }
+        Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+        if (!graphicsQueue) {
+            return RHITestResult::fail("Missing graphics queue on ray-query device");
+        }
+
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+        scene::SceneDocument document;
+        if (!document.load(root / "Asset/Lumen/CornellBox.metallic_scene.json")) {
+            return RHITestResult::fail("Failed to load CornellBox scene: " + document.lastLoadResult().error);
+        }
+        const auto& gi = document.realtimeGI();
+        if (!gi || gi->meshCardPaths.empty()) {
+            return RHITestResult::fail("CornellBox scene is missing realtimeGI meshCardPaths");
+        }
+        RenderGraphProperties cardPaths = RenderGraphProperties::array();
+        for (const auto& p : gi->meshCardPaths) {
+            cardPaths.push_back(p.generic_string());
+        }
+
+        RenderGraph graph;
+        const bool baseOk =
+            graph.addNode("VisibilityBufferPass", "VBuffer",
+                {{"visualization", "none"}, {"enableClusterRtx", true}}) &&
+            graph.addNode("VisibilityBufferDeferredPass", "Deferred",
+                {{"materialBinning", false}, {"outputLinear", true}, {"exportLumenReceivers", true}}) &&
+            graph.addNode("LumenSurfaceCachePass", "SurfaceCache", {
+                {"meshCardPaths", cardPaths},
+                {"atlasSize", 256}, {"tileResolution", 32},
+                {"shadowedLighting", true},
+                {"hardwareSunShadows", true},
+                {"hardwarePunctualShadows", true},
+                {"hardwareRectShadows", true},
+                {"exportDirectIrradiance", true},
+                {"objectCardRanges", true},
+            }) &&
+            graph.addEdge("VBuffer.visibility", "Deferred.visibility") &&
+            graph.addEdge("VBuffer.depth", "Deferred.depth") &&
+            graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") &&
+            graph.addEdge("VBuffer.domain", "Deferred.domain") &&
+            graph.addEdge("VBuffer.accelerationStructure", "SurfaceCache.accelerationStructure");
+        if (!baseOk) {
+            return RHITestResult::fail("Failed to wire zero-GDF CornellBox base graph");
+        }
+
+        const auto wireHwrtCache = [&](const std::string& passName, const RenderGraphProperties& props, bool sparse) {
+            const auto dst = [&](std::string_view field) { return makeRenderGraphFieldName(passName, field); };
+            bool ok = graph.addNode("LumenRadianceCachePass", passName, props) &&
+                graph.addEdge("Deferred.lumenPosition", dst("position")) &&
+                graph.addEdge("Deferred.lumenNormal", dst("normal")) &&
+                graph.addEdge("VBuffer.accelerationStructure", dst("accelerationStructure")) &&
+                graph.addEdge("SurfaceCache.cards", dst("cards")) &&
+                graph.addEdge("SurfaceCache.scene", dst("cardScene")) &&
+                graph.addEdge("SurfaceCache.depth", dst("cardDepth")) &&
+                graph.addEdge("SurfaceCache.lighting", dst("cardLighting"));
+            if (ok && sparse) {
+                ok = graph.addEdge("SurfaceCache.lighting", dst("cardDirectRadiance")) &&
+                    graph.addEdge("SurfaceCache.albedo", dst("cardAlbedo"));
+            }
+            return ok && graph.markOutput(dst("cacheRadiance"));
+        };
+
+        const RenderGraphProperties baseCacheProps{
+            {"hardwareRayTracing", true},
+            {"gridResolution", kGridRes}, {"clipmapCount", kClipmaps}, {"probeResolution", kProbeRes},
+            {"requestedAtlasProbes", kRequestedAtlas}, {"traceBudget", kAtlasSlots},
+            {"tempAtlasDownsampleFactor", 1u},
+            {"worldExtent", 2.0f}, {"maxTraceDistance", 8.0f}, {"maxFramesAccumulated", 4.0f},
+        };
+        auto instantProps = baseCacheProps;
+        instantProps["maxFramesAccumulated"] = 1.0f;
+        auto sparseProps = instantProps;
+        sparseProps["sparseContinuation"] = true;
+        sparseProps["continuationProbability"] = 0.5f;
+
+        if (!wireHwrtCache("CacheHWRT", baseCacheProps, false) ||
+            !wireHwrtCache("CacheHWRTInstant", instantProps, false) ||
+            !wireHwrtCache("CacheHWRTSparse", sparseProps, true)) {
+            return RHITestResult::fail("Failed to wire HWRT LumenRadianceCachePass nodes");
+        }
+        if (graph.findNode("GlobalDistanceFieldPages") != nullptr) {
+            return RHITestResult::fail("Zero-GDF HWRT WRC graph must not contain GlobalDistanceFieldPages");
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env{};
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.moon.enabled = false;
+        env.sun.enabled = true;
+        env.sun.illuminance = 8.0f;
+        env.sun.direction = {0.0f, -0.35f, -0.94f};
+        if (!world.setWorldEnvironment(env) || !world.setLighting(document.lighting())) {
+            return RHITestResult::fail("Failed to configure CornellBox sun/lighting");
+        }
+
+        // Place camera at the front opening so clipmap 0 (cellSize=0.125m, probeTMin=0.2165m) covers
+        // both the Tall Block and Short Block, placing resident probes strictly inside single-sided blocks
+        // adjacent to exterior lit probes.
+        ViewCamera camera;
+        camera.eye = {0.0f, 1.0f, 1.45f};
+        camera.center = {0.0f, 0.90f, -0.30f};
+        camera.up = {0.0f, 1.0f, 0.0f};
+        camera.fovDegrees = 65.0f;
+        camera.nearPlane = 0.05f;
+        camera.farPlane = 12.0f;
+
+        RenderView view;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kWidth, kHeight)) {
+            return RHITestResult::fail("Failed to configure HWRT WRC test camera");
+        }
+        view.setTemporalJitter(false);
+
+        WrcDebugInspector inspector;
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "CacheHWRT"}, {"resources", debug::DebugValue::array({
+                wrcBufferCapture("CacheHWRT.updateStatistics", kLumenRadianceCacheStatsWordCount),
+                wrcBufferCapture("CacheHWRT.cacheIndirection", kGridCells),
+                wrcBufferCapture("CacheHWRT.rawAtlas", 2u * kAtlasSlots * kDirections),
+                wrcTextureCapture("CacheHWRT.cacheRadiance", kBorderedW, kBorderedH),
+            })}},
+            {{"pass", "CacheHWRTInstant"}, {"resources", debug::DebugValue::array({
+                wrcBufferCapture("CacheHWRTInstant.updateStatistics", kLumenRadianceCacheStatsWordCount),
+                wrcBufferCapture("CacheHWRTInstant.cacheIndirection", kGridCells),
+                wrcTextureCapture("CacheHWRTInstant.cacheRadiance", kBorderedW, kBorderedH),
+            })}},
+            {{"pass", "CacheHWRTSparse"}, {"resources", debug::DebugValue::array({
+                wrcBufferCapture("CacheHWRTSparse.updateState", 34u),
+                wrcBufferCapture("CacheHWRTSparse.cacheIndirection", kGridCells),
+                wrcTextureCapture("CacheHWRTSparse.cacheRadiance", kBorderedW, kBorderedH),
+            })}},
+        })}}}};
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        std::string log;
+        if (!executor.compile(*device, graph, kWidth, kHeight, log)) {
+            return RHITestResult::fail("Zero-GDF HWRT WRC compile failed: " + log);
+        }
+
+        struct FrameReadback {
+            LumenRadianceCacheUpdateStats emaStats{}, instantStats{};
+            AtlasLuminanceSummary emaLum{}, instantLum{}, sparseLum{};
+            std::vector<uint32_t> emaIndirection, instantIndirection;
+            std::vector<double> emaSlotLuma, instantSlotLuma;
+            uint32_t sparseTraceCount = 0, sparseCoveredCount = 0;
+            uint64_t frontfaceHits = 0, backfaceHits = 0, skyMisses = 0;
+            uint64_t backfaceZeroFiltered = 0, boundaryPairs = 0;
+            double frontfaceFilteredMean = 0.0, backfaceFilteredMean = 0.0;
+        };
+
+        const auto extractIndirectionAndSlotLuma = [&](const std::vector<uint8_t>& indirectionBytes,
+            const std::vector<uint8_t>& atlasBytes, std::vector<uint32_t>& indirectionOut,
+            std::vector<double>& slotLumaOut) {
+            indirectionOut.resize(kGridCells);
+            std::memcpy(indirectionOut.data(), indirectionBytes.data(), kGridCells * sizeof(uint32_t));
+            slotLumaOut.assign(kAtlasSlots, 0.0);
+            std::vector<uint8_t> seenSlot(kAtlasSlots, 0u);
+            for (uint32_t cell = 0u; cell < kGridCells; ++cell) {
+                const uint32_t slot = indirectionOut[cell];
+                if (slot >= kAtlasSlots || seenSlot[slot] != 0u) { continue; }
+                seenSlot[slot] = 1u;
+                const uint32_t px = slot % kAtlasX;
+                const uint32_t py = slot / kAtlasX;
+                double sum = 0.0;
+                for (uint32_t ty = 0u; ty < kProbeRes; ++ty) {
+                    for (uint32_t tx = 0u; tx < kProbeRes; ++tx) {
+                        const uint32_t ax = px * (kProbeRes + 2u) + 1u + tx;
+                        const uint32_t ay = py * (kProbeRes + 2u) + 1u + ty;
+                        const size_t base = size_t(ay * kBorderedW + ax) * 4u;
+                        const float r = decodeHalfFloat(readPackedValue<uint16_t>(atlasBytes, base + 0u));
+                        const float g = decodeHalfFloat(readPackedValue<uint16_t>(atlasBytes, base + 1u));
+                        const float b = decodeHalfFloat(readPackedValue<uint16_t>(atlasBytes, base + 2u));
+                        sum += 0.2126 * double(r) + 0.7152 * double(g) + 0.0722 * double(b);
+                    }
+                }
+                slotLumaOut[slot] = sum / double(kDirections);
+            }
+        };
+
+        const auto runAndCapture = [&](std::string_view label, FrameReadback& out) -> std::string {
+            if (!executor.execute({.graphicsQueue = graphicsQueue, .recordingWorkerLimit = 1}) ||
+                !executor.waitForSubmittedWork()) {
+                return std::string(label) + ": execute failed";
+            }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") {
+                return std::string(label) + ": debug capture failed: " + inspector.response.dump();
+            }
+            auto& core = inspector.runtime.core();
+            const auto& jobs = inspector.response.at("result").at("jobs");
+            const auto ema = core.completedCapture(jobs.at(0).at("job").get<std::string>());
+            const auto inst = core.completedCapture(jobs.at(1).at("job").get<std::string>());
+            const auto sparse = core.completedCapture(jobs.at(2).at("job").get<std::string>());
+            if (!ema || !inst || !sparse || ema->artifacts.size() != 4u || inst->artifacts.size() != 3u ||
+                sparse->artifacts.size() != 3u) {
+                return std::string(label) + ": missing batch capture artifacts";
+            }
+            if (ema->artifacts[0].bytes.size() != sizeof(LumenRadianceCacheUpdateStats) ||
+                inst->artifacts[0].bytes.size() != sizeof(LumenRadianceCacheUpdateStats)) {
+                return std::string(label) + ": unexpected updateStatistics byte size";
+            }
+            out.emaStats = readPackedValue<LumenRadianceCacheUpdateStats>(ema->artifacts[0].bytes, 0);
+            out.instantStats = readPackedValue<LumenRadianceCacheUpdateStats>(inst->artifacts[0].bytes, 0);
+            out.emaLum = summarizeResidentRadianceAtlas(ema->artifacts[1].bytes, ema->artifacts[3].bytes,
+                kGridCells, kAtlasX, kAtlasY, kProbeRes);
+            out.instantLum = summarizeResidentRadianceAtlas(inst->artifacts[1].bytes, inst->artifacts[2].bytes,
+                kGridCells, kAtlasX, kAtlasY, kProbeRes);
+            out.sparseLum = summarizeResidentRadianceAtlas(sparse->artifacts[1].bytes, sparse->artifacts[2].bytes,
+                kGridCells, kAtlasX, kAtlasY, kProbeRes);
+            if (out.emaLum.texelCount == 0 || out.emaLum.nonFiniteCount != 0 || out.emaLum.negativeCount != 0 ||
+                out.instantLum.texelCount == 0 || out.instantLum.nonFiniteCount != 0 || out.instantLum.negativeCount != 0 ||
+                out.sparseLum.texelCount == 0 || out.sparseLum.nonFiniteCount != 0 || out.sparseLum.negativeCount != 0) {
+                return std::string(label) + ": invalid cacheRadiance atlas values";
+            }
+            const auto sparseState = readPackedValue<std::array<uint32_t, 34>>(sparse->artifacts[0].bytes, 0);
+            out.sparseTraceCount = sparseState[32];
+            out.sparseCoveredCount = sparseState[33];
+            extractIndirectionAndSlotLuma(ema->artifacts[1].bytes, ema->artifacts[3].bytes,
+                out.emaIndirection, out.emaSlotLuma);
+            extractIndirectionAndSlotLuma(inst->artifacts[1].bytes, inst->artifacts[2].bytes,
+                out.instantIndirection, out.instantSlotLuma);
+
+            std::vector<uint8_t> seen(kAtlasSlots, 0u);
+            std::vector<uint32_t> probeBackfaceCount(kAtlasSlots, 0u);
+            std::vector<uint32_t> probeFrontfaceCount(kAtlasSlots, 0u);
+            std::vector<double> probeFrontfaceLuma(kAtlasSlots, 0.0);
+            double frontfaceFilteredSum = 0.0, backfaceFilteredSum = 0.0;
+            for (uint32_t cell = 0u; cell < kGridCells; ++cell) {
+                const uint32_t slot = readPackedValue<uint32_t>(ema->artifacts[1].bytes, cell);
+                if (slot >= kAtlasSlots || seen[slot] != 0u) { continue; }
+                seen[slot] = 1u;
+                const uint32_t px = slot % kAtlasX;
+                const uint32_t py = slot / kAtlasX;
+                for (uint32_t d = 0u; d < kDirections; ++d) {
+                    const uint32_t tx = d % kProbeRes;
+                    const uint32_t ty = d / kProbeRes;
+                    const size_t wordBase = size_t(slot * kDirections + d) * 2u;
+                    const uint32_t w0 = readPackedValue<uint32_t>(ema->artifacts[2].bytes, wordBase);
+                    const uint32_t w1 = readPackedValue<uint32_t>(ema->artifacts[2].bytes, wordBase + 1u);
+                    const float r = decodeHalfFloat(uint16_t(w0 & 0xffffu));
+                    const float g = decodeHalfFloat(uint16_t(w0 >> 16u));
+                    const float b = decodeHalfFloat(uint16_t(w1 & 0xffffu));
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || r < 0.0f || g < 0.0f || b < 0.0f) {
+                        return std::string(label) + ": non-finite or negative rawAtlas radiance";
+                    }
+                    const uint32_t ax = px * (kProbeRes + 2u) + 1u + tx;
+                    const uint32_t ay = py * (kProbeRes + 2u) + 1u + ty;
+                    const size_t texBase = size_t(ay * kBorderedW + ax) * 4u;
+                    const float fr = decodeHalfFloat(readPackedValue<uint16_t>(ema->artifacts[3].bytes, texBase + 0u));
+                    const float fg = decodeHalfFloat(readPackedValue<uint16_t>(ema->artifacts[3].bytes, texBase + 1u));
+                    const float fb = decodeHalfFloat(readPackedValue<uint16_t>(ema->artifacts[3].bytes, texBase + 2u));
+                    const double fluma = 0.2126 * double(fr) + 0.7152 * double(fg) + 0.0722 * double(fb);
+
+                    const uint16_t depthCode = uint16_t(w1 >> 16u);
+                    if (depthCode == 0xffffu) {
+                        ++out.skyMisses;
+                    } else {
+                        const float dist = decodeHalfFloat(uint16_t(depthCode & 0x7ffeu));
+                        if (!std::isfinite(dist) || dist <= 0.0f) {
+                            return std::string(label) + ": RC-7 R16_UINT hit decoded invalid distance";
+                        }
+                        const bool frontface = (depthCode & 0x8000u) != 0u;
+                        const bool twoSided = (depthCode & 0x1u) != 0u;
+                        if (!frontface && !twoSided) {
+                            if (r != 0.0f || g != 0.0f || b != 0.0f) {
+                                return std::string(label) + ": HWRT single-sided backface hit emitted non-zero raw radiance";
+                            }
+                            ++out.backfaceHits;
+                            ++probeBackfaceCount[slot];
+                            backfaceFilteredSum += fluma;
+                            if (fluma <= 1e-4) {
+                                ++out.backfaceZeroFiltered;
+                            }
+                        } else {
+                            ++out.frontfaceHits;
+                            ++probeFrontfaceCount[slot];
+                            frontfaceFilteredSum += fluma;
+                            probeFrontfaceLuma[slot] += fluma;
+                        }
+                    }
+                }
+            }
+            if (out.frontfaceHits > 0u) {
+                out.frontfaceFilteredMean = frontfaceFilteredSum / double(out.frontfaceHits);
+            }
+            if (out.backfaceHits > 0u) {
+                out.backfaceFilteredMean = backfaceFilteredSum / double(out.backfaceHits);
+            }
+
+            // Count adjacent resident 6-neighbor pairs straddling a single-sided wall boundary
+            // (one interior probe recording backface hits next to a lit exterior probe).
+            const auto indirectionAddr = [](uint32_t x, uint32_t y, uint32_t z, uint32_t clip) -> uint32_t {
+                return x + clip * kGridRes + (y + z * kGridRes) * kGridRes * kClipmaps;
+            };
+            constexpr std::array<std::array<int, 3>, 6> kOffsets{{
+                {-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1},
+            }};
+            for (uint32_t clip = 0u; clip < kClipmaps; ++clip) {
+                for (uint32_t cz = 0u; cz < kGridRes; ++cz) {
+                    for (uint32_t cy = 0u; cy < kGridRes; ++cy) {
+                        for (uint32_t cx = 0u; cx < kGridRes; ++cx) {
+                            const uint32_t slot = readPackedValue<uint32_t>(
+                                ema->artifacts[1].bytes, indirectionAddr(cx, cy, cz, clip));
+                            if (slot >= kAtlasSlots || probeBackfaceCount[slot] == 0u) { continue; }
+                            for (const auto& off : kOffsets) {
+                                const int nx = int(cx) + off[0];
+                                const int ny = int(cy) + off[1];
+                                const int nz = int(cz) + off[2];
+                                if (nx < 0 || nx >= int(kGridRes) || ny < 0 || ny >= int(kGridRes) ||
+                                    nz < 0 || nz >= int(kGridRes)) {
+                                    continue;
+                                }
+                                const uint32_t nSlot = readPackedValue<uint32_t>(
+                                    ema->artifacts[1].bytes, indirectionAddr(uint32_t(nx), uint32_t(ny), uint32_t(nz), clip));
+                                if (nSlot < kAtlasSlots && probeFrontfaceCount[nSlot] > 0u &&
+                                    (probeFrontfaceLuma[nSlot] / double(probeFrontfaceCount[nSlot])) > 0.02) {
+                                    ++out.boundaryPairs;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return {};
+        };
+
+        FrameReadback f0{};
+        if (auto err = runAndCapture("Frame 0", f0); !err.empty()) {
+            return RHITestResult::fail(err);
+        }
+        if (f0.emaStats.allocatedProbes == 0u || f0.emaStats.allocatedProbes > kAtlasSlots ||
+            f0.emaStats.maxNumProbes != kAtlasSlots || f0.emaStats.tracedProbes != f0.emaStats.allocatedProbes ||
+            f0.emaStats.traceBudget != kAtlasSlots || f0.emaStats.historyValid() ||
+            !f0.emaStats.globalLightingChanged() || f0.emaStats.atlasSaturated()) {
+            return RHITestResult::fail("Frame 0 VZ-3 HWRT updateStatistics mismatch (alloc=" +
+                std::to_string(f0.emaStats.allocatedProbes) + " traced=" + std::to_string(f0.emaStats.tracedProbes) +
+                " max=" + std::to_string(f0.emaStats.maxNumProbes) + " flags=" + std::to_string(f0.emaStats.flags) + ")");
+        }
+        if (f0.frontfaceHits == 0u || f0.backfaceHits == 0u || f0.skyMisses == 0u) {
+            return RHITestResult::fail("Frame 0 RC-7/RC-11 expected frontface hits, real backface hits, and 0xFFFF sky misses (front=" +
+                std::to_string(f0.frontfaceHits) + " back=" + std::to_string(f0.backfaceHits) +
+                " sky=" + std::to_string(f0.skyMisses) + ")");
+        }
+        if (f0.boundaryPairs == 0u || !(f0.frontfaceFilteredMean > 0.01) ||
+            f0.backfaceZeroFiltered == 0u || !(f0.backfaceFilteredMean < f0.frontfaceFilteredMean * 0.25)) {
+            return RHITestResult::fail("Frame 0 RC-7 HWRT thin-wall backface filter rejection failed (boundaryPairs=" +
+                std::to_string(f0.boundaryPairs) + " backZero=" + std::to_string(f0.backfaceZeroFiltered) +
+                "/" + std::to_string(f0.backfaceHits) + " backMean=" + std::to_string(f0.backfaceFilteredMean) +
+                " frontMean=" + std::to_string(f0.frontfaceFilteredMean) + ")");
+        }
+        if (std::abs(f0.emaLum.meanLuminance - f0.instantLum.meanLuminance) >
+            0.01 * std::max(f0.instantLum.meanLuminance, 1.0)) {
+            return RHITestResult::fail("Frame 0 RC-6 HWRT cold-start bFirstTrace did not match instant snap");
+        }
+        if (f0.sparseTraceCount == 0u || f0.sparseCoveredCount == 0u || !(f0.sparseLum.meanLuminance > 0.01)) {
+            return RHITestResult::fail("Frame 0 HWRT sparseContinuation failed (traced=" +
+                std::to_string(f0.sparseTraceCount) + " covered=" + std::to_string(f0.sparseCoveredCount) +
+                " luma=" + std::to_string(f0.sparseLum.meanLuminance) + ")");
+        }
+
+        // Frame 1: 3.5x sun jump (within 4x threshold -> historyValid == true, RC-6 EMA blends at alpha=0.25).
+        env.sun.illuminance = 28.0f;
+        if (!world.setWorldEnvironment(env)) {
+            return RHITestResult::fail("Failed to update sun illuminance for Frame 1");
+        }
+        FrameReadback f1{};
+        if (auto err = runAndCapture("Frame 1", f1); !err.empty()) {
+            return RHITestResult::fail(err);
+        }
+        if (!f1.emaStats.historyValid() || f1.emaStats.globalLightingChanged() ||
+            f1.emaStats.allocatedProbes < f0.emaStats.allocatedProbes ||
+            f1.emaStats.tracedProbes != f1.emaStats.allocatedProbes) {
+            return RHITestResult::fail("Frame 1 VZ-3 HWRT expected steady-state historyValid with full retrace (alloc0=" +
+                std::to_string(f0.emaStats.allocatedProbes) + " alloc1=" + std::to_string(f1.emaStats.allocatedProbes) +
+                " traced1=" + std::to_string(f1.emaStats.tracedProbes) + " flags1=" + std::to_string(f1.emaStats.flags) + ")");
+        }
+        // Measure RC-6 EMA damping on persistent cells (resident in both Frame 0 and Frame 1,
+        // where bFirstTrace == false and newDataAlpha = 1/4 = 0.25 applies without dilution from
+        // newly allocated jittered Frame-1 probes), plus confirm atlas-wide damping.
+        uint64_t persistentCells = 0u;
+        double persEma0 = 0.0, persEma1 = 0.0, persInst0 = 0.0, persInst1 = 0.0;
+        for (uint32_t cell = 0u; cell < kGridCells; ++cell) {
+            const uint32_t emaSlot0 = f0.emaIndirection[cell];
+            const uint32_t emaSlot1 = f1.emaIndirection[cell];
+            const uint32_t instSlot0 = f0.instantIndirection[cell];
+            const uint32_t instSlot1 = f1.instantIndirection[cell];
+            if (emaSlot0 < kAtlasSlots && emaSlot1 < kAtlasSlots) {
+                if (emaSlot1 != emaSlot0) {
+                    return RHITestResult::fail("Frame 1 HWRT steady-state historyValid reassigned a persistent probe slot");
+                }
+                if (instSlot0 < kAtlasSlots && instSlot1 < kAtlasSlots) {
+                    persEma0 += f0.emaSlotLuma[emaSlot0];
+                    persEma1 += f1.emaSlotLuma[emaSlot1];
+                    persInst0 += f0.instantSlotLuma[instSlot0];
+                    persInst1 += f1.instantSlotLuma[instSlot1];
+                    ++persistentCells;
+                }
+            }
+        }
+        if (persistentCells == 0u) {
+            return RHITestResult::fail("Frame 1 HWRT found zero persistent probes across Frame 0 -> Frame 1");
+        }
+        persEma0 /= double(persistentCells);
+        persEma1 /= double(persistentCells);
+        persInst0 /= double(persistentCells);
+        persInst1 /= double(persistentCells);
+        const double instDelta = persInst1 - persInst0;
+        const double emaDelta = persEma1 - persEma0;
+        if (!(persInst1 > persInst0 * 1.15 &&
+            emaDelta > 0.10 * instDelta && emaDelta < 0.45 * instDelta &&
+            f1.emaLum.meanLuminance < f1.instantLum.meanLuminance)) {
+            return RHITestResult::fail("Frame 1 RC-6 HWRT EMA did not damp sun jump on persistent probes (persistent=" +
+                std::to_string(persistentCells) + " persInst0=" + std::to_string(persInst0) +
+                " persInst1=" + std::to_string(persInst1) + " persEma0=" + std::to_string(persEma0) +
+                " persEma1=" + std::to_string(persEma1) + " ratio=" + std::to_string(emaDelta / std::max(instDelta, 1e-6)) +
+                " atlasEma1=" + std::to_string(f1.emaLum.meanLuminance) +
+                " atlasInst1=" + std::to_string(f1.instantLum.meanLuminance) + ")");
+        }
+
+        if (auto idle = device->waitIdle(); !idle) {
+            return RHITestResult::fail("HWRT WRC waitIdle failed");
+        }
+        if (validation.failed()) {
+            return RHITestResult::fail("HWRT WRC Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass("Verified zero-GDF HWRT WRC (alloc=" +
+            std::to_string(f0.emaStats.allocatedProbes) + ", persistent=" + std::to_string(persistentCells) +
+            ", front=" + std::to_string(f0.frontfaceHits) +
+            ", back=" + std::to_string(f0.backfaceHits) + " [zeroFiltered=" + std::to_string(f0.backfaceZeroFiltered) +
+            ", pairs=" + std::to_string(f0.boundaryPairs) + ", backMean=" + std::to_string(f0.backfaceFilteredMean) +
+            " vs frontMean=" + std::to_string(f0.frontfaceFilteredMean) + "], sky=" + std::to_string(f0.skyMisses) +
+            ", sparseCovered=" + std::to_string(f0.sparseCoveredCount) + "/" + std::to_string(f0.sparseTraceCount) +
+            ", persEmaRatio=" + std::to_string(emaDelta / std::max(instDelta, 1e-6)) + ")");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenRadianceCacheHWRTTest);
+
 } // namespace
 } // namespace metallic::tests

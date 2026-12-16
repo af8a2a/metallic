@@ -110,9 +110,12 @@ inline bool resolveSceneRealtimeGI(RenderGraph& graph, const scene::Scene* scene
         }
         overrides[graph.findNode("SurfaceCache")->id] = {{"meshCardPaths", paths(gi.meshCardPaths)}};
         if (const auto* reflectionsNode = graph.findNode("Reflections")) {
-            const bool detail = !gi.detailDistanceFieldPaths.empty();
-            overrides[reflectionsNode->id] = {{"detailTracing", detail},
-                {"detailDistanceFieldPaths", paths(gi.detailDistanceFieldPaths)}};
+            const bool hwrtReflections = reflectionsNode->properties.value("hardwareRayTracing", false);
+            const bool detail = !hwrtReflections && !gi.detailDistanceFieldPaths.empty();
+            if (!hwrtReflections) {
+                overrides[reflectionsNode->id] = {{"detailTracing", detail},
+                    {"detailDistanceFieldPaths", paths(gi.detailDistanceFieldPaths)}};
+            }
             if (!detail) {
                 for (const auto& edge : graph.edges()) {
                     if (edge.dstPass == "Reflections" && edge.dstField == "detailDepth") {

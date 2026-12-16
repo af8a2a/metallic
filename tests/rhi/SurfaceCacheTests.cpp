@@ -7347,9 +7347,7 @@ public:
         rayBuffer_ = std::move(*rayBuf);
 
         const std::filesystem::path shaderPath = std::filesystem::path(shaderDir) / "LumenHWRTProbeTest.slang";
-        {
-            std::ofstream out(shaderPath, std::ios::binary | std::ios::trunc);
-            out << R"SLANG(#language slang 2026
+        constexpr std::string_view kProbeShaderSource = R"SLANG(#language slang 2026
 module LumenHWRTProbeTest;
 
 import ShaderCore;
@@ -7423,12 +7421,34 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
     resolveUniform(params.outputs)[tid.x] = outRec;
 }
 )SLANG";
+        bool needsWrite = true;
+        if (std::ifstream existing(shaderPath, std::ios::binary | std::ios::ate); existing) {
+            const auto existingSize = existing.tellg();
+            if (existingSize == static_cast<std::streamoff>(kProbeShaderSource.size())) {
+                std::string current(kProbeShaderSource.size(), '\0');
+                existing.seekg(0);
+                if (existing.read(current.data(), existingSize) && current == kProbeShaderSource) {
+                    needsWrite = false;
+                }
+            }
+        }
+        if (needsWrite) {
+            std::ofstream out(shaderPath, std::ios::binary | std::ios::trunc);
+            out.write(kProbeShaderSource.data(), static_cast<std::streamsize>(kProbeShaderSource.size()));
             if (!out) {
                 log = "Failed to write LumenHWRTProbeTest.slang";
                 return makeError(Error::Failure);
             }
         }
 
+        const bool allowPositionFetch = properties().value("usePositionFetch", true);
+        std::vector<SlangMacroDefine> defines;
+        std::vector<const char*> capabilities;
+        builtin_pass::appendLumenHardwareTraceShaderOptions(*device_, defines, capabilities, allowPositionFetch);
+        const char* debugName =
+            (allowPositionFetch && builtin_pass::lumenHardwareTraceSupportsPositionFetch(*device_))
+                ? "LumenHWRTProbeTest_PosFetch"
+                : "LumenHWRTProbeTest_Decode";
         const char* extraPaths[] = {PROJECT_SOURCE_DIR "/Shaders"};
         return ShaderRegistry::instance().getComputeKernel(
             *device_,
@@ -7436,9 +7456,10 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
              .entryPointName = "lumenHWRTProbeMain",
              .searchPath = shaderDir.c_str(),
              .additionalSearchPaths = extraPaths,
-             .capabilities = builtin_pass::kLumenHardwareTraceShaderCapabilities},
+             .capabilities = capabilities,
+             .macroDefines = defines},
             {.parameters = parameterAbi<HWRTProbeParams>(kHWRTProbeTestABI),
-             .debugName = "LumenHWRTProbeTest"},
+             .debugName = debugName},
             kernel_,
             log);
     }
@@ -7994,6 +8015,356 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenRadiosityHWRTTest);
+
+class LumenHWRTPositionFetchParityTest final : public RHITest {
+public:
+    LumenHWRTPositionFetchParityTest()
+    {
+        name = "lumen_hwrt_position_fetch_parity";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        LumenHWRTProbeTestPass::ensureRegistered();
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {.applicationName = "Lumen HWRT position fetch parity test",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true, .enableRayTracingAccelerationStructure = true, .enableRayQuery = true,
+            .enableClusterAccelerationStructure = true, .validationSink = validation.sink()});
+        if (hasError(device, Error::Unsupported)) {
+            return RHITestResult::skip("Lumen HWRT position fetch parity test requires ray query and CLAS support");
+        }
+        if (!device) { return RHITestResult::fail("Could not initialize Lumen HWRT position fetch parity device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("Lumen HWRT position fetch parity test requires R16 depth storage formats");
+        }
+        if (!builtin_pass::lumenHardwareTraceSupportsPositionFetch(gpu)) {
+            return RHITestResult::skip("GPU/driver does not support VK_KHR_ray_tracing_position_fetch");
+        }
+
+        const auto fixture = context.outputDirectory / "LumenHWRTPosFetchParity.gltf";
+        std::error_code copyError;
+        std::filesystem::copy_file(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/SingleBounce.gltf",
+            fixture, std::filesystem::copy_options::overwrite_existing, copyError);
+        if (copyError) { return RHITestResult::fail("Could not copy HWRT parity fixture: " + copyError.message()); }
+        scene::SceneDocument document;
+        if (!document.load(fixture)) { return RHITestResult::fail(document.lastLoadResult().error); }
+        const auto receiver = document.objectForNode(0).entity();
+        const auto emitter = document.objectForNode(1).entity();
+        const auto blocker = document.objectForNode(2).entity();
+
+        auto emitterMat = document.materials()[1];
+        emitterMat.emissiveFactor = float3(6.0f, 2.0f, 1.0f);
+        if (!document.setMaterialProperties(1, emitterMat)) {
+            return RHITestResult::fail("Could not configure HWRT parity emitter material");
+        }
+
+        const WorldAABB rBounds = computeRenderNodeWorldBounds(document, 0);
+        const float3 rCenter = rBounds.center();
+
+        // Emitter: rotated 30 deg around Y + non-uniform scale (1.2, 0.8, 1.5), det = +1.44 > 0.
+        constexpr float kThetaY = 0.52359878f;
+        const float cy = std::cos(kThetaY);
+        const float sy = std::sin(kThetaY);
+        float4x4 emitterMatrix = float4x4::Identity();
+        emitterMatrix.a[0] = 1.2f * cy;
+        emitterMatrix.a[2] = -1.2f * sy;
+        emitterMatrix.a[5] = 0.8f;
+        emitterMatrix.a[8] = 1.5f * sy;
+        emitterMatrix.a[10] = 1.5f * cy;
+        emitterMatrix.a[12] = rCenter.x;
+        emitterMatrix.a[13] = rCenter.y;
+        emitterMatrix.a[14] = rBounds.max.z + 1.88f;
+        if (!document.setObjectWorldMatrix(emitter, emitterMatrix)) {
+            return RHITestResult::fail("Could not place rotated/scaled HWRT parity emitter");
+        }
+        const float3 emitterExpectedN{-sy, 0.0f, -cy};
+        const float3 emitterFaceCenter{
+            emitterMatrix.a[12] - 0.315f * emitterMatrix.a[8],
+            emitterMatrix.a[13] - 0.315f * emitterMatrix.a[9],
+            emitterMatrix.a[14] - 0.315f * emitterMatrix.a[10]};
+
+        // Blocker: rotated 25 deg around X + negative-scale mirror + non-uniform scale (-1.0, 1.5, 0.5), det = -0.75 < 0.
+        constexpr float kThetaX = 0.43633231f;
+        const float cx = std::cos(kThetaX);
+        const float sx = std::sin(kThetaX);
+        float4x4 blockerMatrix = float4x4::Identity();
+        blockerMatrix.a[0] = -1.0f;
+        blockerMatrix.a[5] = 1.5f * cx;
+        blockerMatrix.a[6] = 1.5f * sx;
+        blockerMatrix.a[9] = -0.5f * sx;
+        blockerMatrix.a[10] = 0.5f * cx;
+        blockerMatrix.a[12] = rCenter.x - 2.5f;
+        blockerMatrix.a[13] = rCenter.y;
+        blockerMatrix.a[14] = rCenter.z;
+        if (!document.setObjectWorldMatrix(blocker, blockerMatrix)) {
+            return RHITestResult::fail("Could not place rotated+mirrored HWRT parity blocker");
+        }
+        const float3 blockerExpectedNZ{0.0f, -sx, cx};
+        const float3 blockerFaceCenterZ{
+            blockerMatrix.a[12] + 0.52f * blockerMatrix.a[8],
+            blockerMatrix.a[13] + 0.52f * blockerMatrix.a[9],
+            blockerMatrix.a[14] + 0.52f * blockerMatrix.a[10]};
+        const float3 blockerExpectedNX{1.0f, 0.0f, 0.0f};
+        const float3 blockerFaceCenterX{
+            blockerMatrix.a[12] - 0.55f * blockerMatrix.a[0],
+            blockerMatrix.a[13],
+            blockerMatrix.a[14]};
+
+        std::string log;
+        std::vector<std::string> cardPaths;
+        for (int32_t mesh = 0; mesh < 3; ++mesh) {
+            const auto cards = context.outputDirectory / ("LumenHWRTPosFetchParity" + std::to_string(mesh) + ".meshcards");
+            if (!writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail(log);
+            }
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        const auto makeRayJson = [](float3 o, float tMin, float3 d, float tMax, uint32_t avoidSelf, uint32_t sampleSC) {
+            return RenderGraphProperties{
+                {"o", {o.x, o.y, o.z, tMin}},
+                {"d", {d.x, d.y, d.z, tMax}},
+                {"opt", {avoidSelf, sampleSC, 0xffu, 0u}},
+            };
+        };
+        const RenderGraphProperties raysJson = RenderGraphProperties::array({
+            // 0: Unmirrored receiver +Z front hit (sunlit)
+            makeRayJson({rCenter.x, rCenter.y, rBounds.max.z + 0.5f}, 0.0f, {0.0f, 0.0f, -1.0f}, 5.0f, 1u, 1u),
+            // 1: Rotated (30 deg Y) + non-uniform scaled emitter -Z front hit (emissive)
+            makeRayJson(
+                {emitterFaceCenter.x + 0.45f * emitterExpectedN.x,
+                 emitterFaceCenter.y + 0.45f * emitterExpectedN.y,
+                 emitterFaceCenter.z + 0.45f * emitterExpectedN.z},
+                0.0f, {-emitterExpectedN.x, -emitterExpectedN.y, -emitterExpectedN.z}, 5.0f, 1u, 1u),
+            // 2: Rotated (25 deg X) + negative-scale mirrored blocker +Z front hit (det = -0.75 < 0)
+            makeRayJson(
+                {blockerFaceCenterZ.x + 0.45f * blockerExpectedNZ.x,
+                 blockerFaceCenterZ.y + 0.45f * blockerExpectedNZ.y,
+                 blockerFaceCenterZ.z + 0.45f * blockerExpectedNZ.z},
+                0.0f, {-blockerExpectedNZ.x, -blockerExpectedNZ.y, -blockerExpectedNZ.z}, 5.0f, 1u, 1u),
+            // 3: Negative-scale mirrored blocker X-flipped front hit (local -X -> world +X)
+            makeRayJson(
+                {blockerFaceCenterX.x + 0.45f, blockerFaceCenterX.y, blockerFaceCenterX.z},
+                0.0f, {-1.0f, 0.0f, 0.0f}, 5.0f, 1u, 1u),
+            // 4: Single-sided backface hit from inside receiver (dist > skipBackFaceHitDistance)
+            makeRayJson(rCenter, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u),
+            // 5: AvoidSelfIntersections ON (1.5 cm inside receiver +Z wall -> retraces to rotated emitter)
+            makeRayJson({rCenter.x, rCenter.y, rBounds.max.z - 0.015f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u),
+            // 6: AvoidSelfIntersections OFF (same ray -> stops at receiver backface, dark)
+            makeRayJson({rCenter.x, rCenter.y, rBounds.max.z - 0.015f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 0u, 1u),
+            // 7: Open sky miss
+            makeRayJson({rCenter.x, rBounds.max.y + 1.0f, rCenter.z}, 0.0f, {0.0f, 1.0f, 0.0f}, 10.0f, 1u, 1u),
+        });
+
+        RenderGraph graph;
+        if (!graph.addNode("SceneAccelerationStructurePass", "SceneAS", {{"AsyncComputePreferred", false},
+                {"meshletNormalConeCull", false}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceHWRT", {{"meshCardPaths", cardPaths},
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"shadowedLighting", true},
+                {"hardwareSunShadows", true}, {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenHWRTProbeTestPass", "ProbeDecode", {{"shaderDir", context.outputDirectory.generic_string()},
+                {"rays", raysJson}, {"usePositionFetch", false}}) ||
+            !graph.addNode("LumenHWRTProbeTestPass", "ProbePosFetch", {{"shaderDir", context.outputDirectory.generic_string()},
+                {"rays", raysJson}, {"usePositionFetch", true}}) ||
+            !graph.addEdge("SceneAS.accelerationStructure", "SurfaceHWRT.accelerationStructure")) {
+            return RHITestResult::fail("Could not build HWRT position fetch parity graph");
+        }
+        for (const char* pass : {"ProbeDecode", "ProbePosFetch"}) {
+            if (!graph.addEdge("SceneAS.accelerationStructure", makeRenderGraphFieldName(pass, "accelerationStructure")) ||
+                !graph.addEdge("SurfaceHWRT.cards", makeRenderGraphFieldName(pass, "cards")) ||
+                !graph.addEdge("SurfaceHWRT.scene", makeRenderGraphFieldName(pass, "cardScene")) ||
+                !graph.addEdge("SurfaceHWRT.depth", makeRenderGraphFieldName(pass, "cardDepth")) ||
+                !graph.addEdge("SurfaceHWRT.lighting", makeRenderGraphFieldName(pass, "cardLighting")) ||
+                !graph.markOutput(makeRenderGraphFieldName(pass, "probeResults"))) {
+                return RHITestResult::fail("Could not wire HWRT position fetch parity probe inputs");
+            }
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env;
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.moon.enabled = false;
+        env.sun.enabled = true;
+        env.sun.direction = {0.0f, -0.8f, -0.6f};
+        env.sun.illuminance = 4.0f;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Could not configure HWRT parity lighting");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.0f, 4.0f};
+        camera.orthographic = true;
+        camera.orthoHeight = 4.0f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid HWRT parity camera");
+        }
+
+        CardUpdateInspector inspector;
+        constexpr uint32_t kProbeWords = kHWRTProbeRayCount * sizeof(HWRTProbeOutput) / sizeof(uint32_t);
+        inspector.request = {{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+            {{"pass", "ProbeDecode"}, {"resources", debug::DebugValue::array({
+                cardBufferCapture("ProbeDecode.probeResults", kProbeWords)})}},
+            {{"pass", "ProbePosFetch"}, {"resources", debug::DebugValue::array({
+                cardBufferCapture("ProbePosFetch.probeResults", kProbeWords)})}},
+        })}}}};
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("HWRT position fetch parity compile: " + log);
+        }
+        const RenderGraphSubmitDesc submit{.graphicsQueue = gpu.getQueue(QueueType::Graphics), .recordingWorkerLimit = 1};
+        if (const auto r = executor.execute(submit); !r) {
+            return RHITestResult::fail("HWRT position fetch parity execute: " + std::string(resultToString(r)));
+        }
+        if (!executor.waitForSubmittedWork()) {
+            return RHITestResult::fail("HWRT position fetch parity wait failed");
+        }
+        inspector.runtime.poll();
+        if (inspector.response.value("status", "") != "ok") {
+            return RHITestResult::fail("HWRT position fetch parity readback: " + inspector.response.dump());
+        }
+        const auto& jobs = inspector.response.at("result").at("jobs");
+        if (jobs.size() != 2u) {
+            return RHITestResult::fail("HWRT position fetch parity expected 2 readback jobs");
+        }
+
+        std::array<HWRTProbeOutput, kHWRTProbeRayCount> decodeOut{};
+        std::array<HWRTProbeOutput, kHWRTProbeRayCount> posFetchOut{};
+        const auto readOutput = [&](size_t jobIndex, std::array<HWRTProbeOutput, kHWRTProbeRayCount>& dst) -> bool {
+            const auto cap = inspector.runtime.core().completedCapture(jobs.at(jobIndex).at("job").get<std::string>());
+            if (!cap || cap->artifacts.empty() || cap->artifacts[0].bytes.size() != sizeof(dst)) { return false; }
+            std::memcpy(dst.data(), cap->artifacts[0].bytes.data(), sizeof(dst));
+            return true;
+        };
+        if (!readOutput(0u, decodeOut) || !readOutput(1u, posFetchOut)) {
+            return RHITestResult::fail("HWRT position fetch parity readback size mismatch");
+        }
+
+        float maxNormalDelta = 0.0f;
+        float maxHitTDelta = 0.0f;
+        float maxRadianceDelta = 0.0f;
+        for (size_t i = 0; i < kHWRTProbeRayCount; ++i) {
+            const auto& dec = decodeOut[i];
+            const auto& pf = posFetchOut[i];
+            if (dec.flagsAndIds != pf.flagsAndIds) {
+                return RHITestResult::fail(std::format(
+                    "Ray {} flags/ids mismatch: decode=(0x{:x},{},{},{}) posFetch=(0x{:x},{},{},{})",
+                    i, dec.flagsAndIds[0], dec.flagsAndIds[1], dec.flagsAndIds[2], dec.flagsAndIds[3],
+                    pf.flagsAndIds[0], pf.flagsAndIds[1], pf.flagsAndIds[2], pf.flagsAndIds[3]));
+            }
+            for (size_t c = 0; c < 3; ++c) {
+                if (!std::isfinite(dec.normalAndHitT[c]) || !std::isfinite(pf.normalAndHitT[c]) ||
+                    !std::isfinite(dec.radianceAndPad[c]) || !std::isfinite(pf.radianceAndPad[c]) ||
+                    !std::isfinite(dec.hitPosAndPad[c]) || !std::isfinite(pf.hitPosAndPad[c])) {
+                    return RHITestResult::fail(std::format("Ray {} produced non-finite output", i));
+                }
+                const float nDelta = std::abs(pf.normalAndHitT[c] - dec.normalAndHitT[c]);
+                const float pDelta = std::abs(pf.hitPosAndPad[c] - dec.hitPosAndPad[c]);
+                const float rDelta = std::abs(pf.radianceAndPad[c] - dec.radianceAndPad[c]);
+                maxNormalDelta = std::max(maxNormalDelta, nDelta);
+                maxRadianceDelta = std::max(maxRadianceDelta, rDelta);
+                if (nDelta >= 1e-4f || pDelta >= 1e-4f || rDelta >= 1e-3f) {
+                    return RHITestResult::fail(std::format(
+                        "Ray {} parity exceeded tolerance: nDelta={:.6f} pDelta={:.6f} rDelta={:.6f} "
+                        "decN=({:.5f},{:.5f},{:.5f}) pfN=({:.5f},{:.5f},{:.5f})",
+                        i, nDelta, pDelta, rDelta,
+                        dec.normalAndHitT[0], dec.normalAndHitT[1], dec.normalAndHitT[2],
+                        pf.normalAndHitT[0], pf.normalAndHitT[1], pf.normalAndHitT[2]));
+                }
+            }
+            const float tDelta = std::abs(pf.normalAndHitT[3] - dec.normalAndHitT[3]);
+            maxHitTDelta = std::max(maxHitTDelta, tDelta);
+            if (!std::isfinite(dec.normalAndHitT[3]) || !std::isfinite(pf.normalAndHitT[3]) || tDelta >= 1e-4f) {
+                return RHITestResult::fail(std::format(
+                    "Ray {} hitT parity mismatch: decode={:.6f} posFetch={:.6f}",
+                    i, dec.normalAndHitT[3], pf.normalAndHitT[3]));
+            }
+        }
+
+        const auto nearNormal = [](const std::array<float, 4>& n, float3 expected) {
+            return std::abs(n[0] - expected.x) < 1e-3f &&
+                std::abs(n[1] - expected.y) < 1e-3f &&
+                std::abs(n[2] - expected.z) < 1e-3f;
+        };
+        const auto checkBit = [](const HWRTProbeOutput& o, uint32_t bit) { return (o.flagsAndIds[0] & bit) != 0u; };
+        constexpr uint32_t kHit = 1u, kFront = 2u, kValidSC = 8u, kVisBlocked = 32u;
+
+        // Ground-truth checks on posFetch results so neither path can degenerately match a fallback.
+        if (!checkBit(posFetchOut[0], kHit) || !checkBit(posFetchOut[0], kFront) || !checkBit(posFetchOut[0], kValidSC) ||
+            posFetchOut[0].flagsAndIds[1] != uint32_t(receiver) ||
+            !nearNormal(posFetchOut[0].normalAndHitT, {0.0f, 0.0f, 1.0f}) || !(posFetchOut[0].radianceAndPad[0] > 0.1f)) {
+            return RHITestResult::fail("Ray 0 unmirrored receiver ground-truth failed");
+        }
+        if (!checkBit(posFetchOut[1], kHit) || !checkBit(posFetchOut[1], kFront) || !checkBit(posFetchOut[1], kValidSC) ||
+            posFetchOut[1].flagsAndIds[1] != uint32_t(emitter) ||
+            !nearNormal(posFetchOut[1].normalAndHitT, emitterExpectedN) || !(posFetchOut[1].radianceAndPad[0] > 1.0f)) {
+            return RHITestResult::fail(std::format(
+                "Ray 1 rotated+scaled emitter ground-truth failed: obj={} n=({:.4f},{:.4f},{:.4f}) expected=({:.4f},{:.4f},{:.4f}) rad={:.4f}",
+                posFetchOut[1].flagsAndIds[1],
+                posFetchOut[1].normalAndHitT[0], posFetchOut[1].normalAndHitT[1], posFetchOut[1].normalAndHitT[2],
+                emitterExpectedN.x, emitterExpectedN.y, emitterExpectedN.z, posFetchOut[1].radianceAndPad[0]));
+        }
+        if (!checkBit(posFetchOut[2], kHit) || !checkBit(posFetchOut[2], kFront) ||
+            posFetchOut[2].flagsAndIds[1] != uint32_t(blocker) ||
+            !nearNormal(posFetchOut[2].normalAndHitT, blockerExpectedNZ)) {
+            return RHITestResult::fail(std::format(
+                "Ray 2 rotated+mirrored blocker (+Z) ground-truth failed: obj={} n=({:.4f},{:.4f},{:.4f}) expected=({:.4f},{:.4f},{:.4f})",
+                posFetchOut[2].flagsAndIds[1],
+                posFetchOut[2].normalAndHitT[0], posFetchOut[2].normalAndHitT[1], posFetchOut[2].normalAndHitT[2],
+                blockerExpectedNZ.x, blockerExpectedNZ.y, blockerExpectedNZ.z));
+        }
+        if (!checkBit(posFetchOut[3], kHit) || !checkBit(posFetchOut[3], kFront) ||
+            posFetchOut[3].flagsAndIds[1] != uint32_t(blocker) ||
+            !nearNormal(posFetchOut[3].normalAndHitT, blockerExpectedNX)) {
+            return RHITestResult::fail(std::format(
+                "Ray 3 mirrored blocker (+X) ground-truth failed: obj={} n=({:.4f},{:.4f},{:.4f})",
+                posFetchOut[3].flagsAndIds[1],
+                posFetchOut[3].normalAndHitT[0], posFetchOut[3].normalAndHitT[1], posFetchOut[3].normalAndHitT[2]));
+        }
+        if (!checkBit(posFetchOut[4], kHit) || checkBit(posFetchOut[4], kFront) || checkBit(posFetchOut[4], kValidSC) ||
+            posFetchOut[4].flagsAndIds[1] != uint32_t(receiver) ||
+            posFetchOut[4].radianceAndPad[0] != 0.0f || !nearNormal(posFetchOut[4].normalAndHitT, {0.0f, 0.0f, 1.0f})) {
+            return RHITestResult::fail("Ray 4 receiver backface dark hit ground-truth failed");
+        }
+        if (!checkBit(posFetchOut[5], kHit) || !checkBit(posFetchOut[5], kFront) || !checkBit(posFetchOut[5], kValidSC) ||
+            posFetchOut[5].flagsAndIds[1] != uint32_t(emitter) ||
+            !nearNormal(posFetchOut[5].normalAndHitT, emitterExpectedN) || !(posFetchOut[5].radianceAndPad[0] > 1.0f)) {
+            return RHITestResult::fail("Ray 5 AvoidSelfIntersections retrace ground-truth failed");
+        }
+        if (!checkBit(posFetchOut[6], kHit) || checkBit(posFetchOut[6], kFront) || checkBit(posFetchOut[6], kValidSC) ||
+            posFetchOut[6].flagsAndIds[1] != uint32_t(receiver) || !(posFetchOut[6].normalAndHitT[3] < 0.03f) ||
+            posFetchOut[6].radianceAndPad[0] != 0.0f) {
+            return RHITestResult::fail("Ray 6 un-retraced backface control ground-truth failed");
+        }
+        if (checkBit(posFetchOut[7], kHit) || checkBit(posFetchOut[7], kVisBlocked) ||
+            std::abs(posFetchOut[7].normalAndHitT[3] - 10.0f) > 1e-3f) {
+            return RHITestResult::fail("Ray 7 sky miss ground-truth failed");
+        }
+
+        if (validation.failed()) {
+            return RHITestResult::fail("HWRT position fetch parity Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format(
+            "HWRT position fetch parity verified across unmirrored, rotated+scaled, and det<0 mirrored geometry "
+            "(maxNormalDelta={:.6f}, maxHitTDelta={:.6f}, maxRadianceDelta={:.6f}, 0 VUIDs).",
+            maxNormalDelta, maxHitTDelta, maxRadianceDelta));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenHWRTPositionFetchParityTest);
 
 } // namespace
 } // namespace metallic::tests

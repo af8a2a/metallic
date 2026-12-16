@@ -361,17 +361,18 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
     const auto compileKernel = [&](const char* module, const char* entry, ComputeKernel& kernel,
         bool preCombinedRefresh = false, bool hardwareTrace = false) {
         std::vector<SlangMacroDefine> defines;
+        std::vector<const char*> capabilities;
         if (layout_.persistentCards) { defines.push_back({"METALLIC_LUMEN_PERSISTENT_CARDS", "1"}); }
         if (preCombinedRefresh) { defines.push_back({"METALLIC_LUMEN_SURFACE_CACHE_PRECOMBINED_INDIRECT", "1"}); }
-        if (hardwareTrace) { defines.push_back({"METALLIC_LUMEN_RADIOSITY_HWRT", "1"}); }
+        if (hardwareTrace) {
+            defines.push_back({"METALLIC_LUMEN_RADIOSITY_HWRT", "1"});
+            appendLumenHardwareTraceShaderOptions(*device_, defines, capabilities);
+        }
         const auto abi = hardwareTrace
             ? (layout_.persistentCards ? parameterAbi<PersistentHardwareRadiosityTraceParams>(kRadiosityPersistentHardwareABI)
                                        : parameterAbi<HardwareRadiosityTraceParams>(kRadiosityHardwareABI))
             : (layout_.persistentCards ? parameterAbi<PersistentRadiosityParams>(kRadiosityPersistentABI)
                                        : parameterAbi<LumenRadiosityParams>(kRadiosityABI));
-        const std::span<const char* const> capabilities = hardwareTrace
-            ? std::span<const char* const>{kLumenHardwareTraceShaderCapabilities}
-            : std::span<const char* const>{};
         return ShaderRegistry::instance().getComputeKernel(*device_,
             {.moduleName = module, .entryPointName = entry, .searchPath = PROJECT_SOURCE_DIR "/Shaders",
                 .capabilities = capabilities, .macroDefines = defines},

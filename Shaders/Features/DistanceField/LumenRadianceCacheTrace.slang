@@ -4,6 +4,9 @@ import ShaderCore;
 import ParameterRoot;
 import GlobalDistanceField;
 import LumenGlobalRay;
+#if defined(METALLIC_LUMEN_WRC_HWRT)
+import LumenHardwareRayTracing;
+#endif
 import LumenProbeMath;
 import LumenRadianceCache;
 import LumenSky;
@@ -46,6 +49,15 @@ struct LumenRadianceCacheTraceParams
     ResourceHandle<Texture2D<float>> blueNoiseScalar;
     float newDataTemporalWeight;
 };
+
+#if defined(METALLIC_LUMEN_WRC_HWRT)
+struct LumenHardwareRadianceCacheTraceParams
+{
+    LumenHardwareTraceBindings hwScene;
+    LumenRadianceCacheTraceParams trace;
+    uint pad0;
+};
+#endif
 
 struct RadianceCacheTraceData
 {
@@ -236,6 +248,52 @@ float4 traceSparseContinuation(LumenRadianceCacheTraceParams params, LumenGlobal
     return float4(indirect, float(eligible));
 }
 
+#if defined(METALLIC_LUMEN_WRC_HWRT)
+float4 traceSparseContinuationHardware(LumenRadianceCacheTraceParams params, LumenHardwareTraceScene scene,
+    float3 primaryDir, float minTraceDistance, LumenHardwareRayResult firstHit, uint3 random)
+{
+    bool eligible = firstHit.bHit && firstHit.bValidSurfaceCache &&
+        firstHit.dominantCardIndex != 0xffffffffu && firstHit.hitDistance > minTraceDistance &&
+        (firstHit.bFrontFace || firstHit.bTwoSided) &&
+        dot(firstHit.geometryWorldNormal, primaryDir) < 0.0f;
+    uint acceptedValues = uint(round(params.continuationProbability * 65536.0f));
+    bool selected = eligible && random.x + acceptedValues >= 65536u;
+    bool covered = false;
+    float3 indirect = 0.0f;
+    if (selected) {
+        float3 normal = firstHit.geometryWorldNormal;
+        float2 directionSample = (float2(random.yz) + 0.5f) * (1.0f / 65536.0f);
+        float3 direction = openPBRLocalToWorld(openPBRMakeBasis(normal), openPBRSampleUnitHemisphereCosine(directionSample));
+        float3 position = firstHit.hitPosition + (normal + direction) * kContinuationSurfaceBias;
+        LumenHardwareRayInput secondRay;
+        secondRay.origin = position;
+        secondRay.tMin = kContinuationMinTraceDistance;
+        secondRay.direction = direction;
+        secondRay.tMax = params.maxTraceDistance;
+        secondRay.surfaceCacheBias = 0.0f;
+        secondRay.minSurfaceCacheDistance = kContinuationMinTraceDistance;
+        secondRay.instanceMask = 0xffu;
+        secondRay.avoidSelfIntersections = true;
+        secondRay.sampleSurfaceCache = true;
+        LumenHardwareRayResult secondHit = traceLumenHardwareRaySurfaceCache(scene, secondRay);
+        covered = secondHit.bHit && secondHit.bValidSurfaceCache && secondHit.hitDistance > kContinuationMinTraceDistance;
+        if (covered) {
+            float3 albedo = coveredCardAlbedo(resolveUniform(params.cardAlbedo), scene.cache.sampler,
+                firstHit.cardAtlasUV, firstHit.cardTexelWeights);
+            indirect = secondHit.radiance * albedo * (65536.0f / float(acceptedValues));
+        }
+    }
+    uint traceCount = WaveActiveCountBits(selected);
+    uint coveredCount = WaveActiveCountBits(covered);
+    if (WaveIsFirstLane() && traceCount > 0u) {
+        RWStructuredBuffer<uint> state = resolveUniform(params.updateState);
+        InterlockedAdd(state[kContinuationTraceCountWord], traceCount);
+        InterlockedAdd(state[kContinuationCoveredHitCountWord], coveredCount);
+    }
+    return float4(indirect, float(eligible));
+}
+#endif
+
 float3 accumulateContinuation(RWStructuredBuffer<uint2> rawAtlas, RWStructuredBuffer<uint2> history,
     uint address, float4 sample, float hitDistance, bool reset, float minTraceDistance)
 {
@@ -261,12 +319,17 @@ float3 accumulateContinuation(RWStructuredBuffer<uint2> rawAtlas, RWStructuredBu
 }
 #endif
 
-// UE6 LumenRadianceCache.usf, TraceForProbeTexel and TraceFromProbesCS (direct register write, no LDS/barriers).
+// UE6 LumenRadianceCache.usf / LumenRadianceCacheHardwareRayTracing.usf: direct register write, no LDS/splat.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
 {
+#if defined(METALLIC_LUMEN_WRC_HWRT)
+    LumenHardwareRadianceCacheTraceParams hwParams = getParameters<LumenHardwareRadianceCacheTraceParams>();
+    LumenRadianceCacheTraceParams params = hwParams.trace;
+#else
     LumenRadianceCacheTraceParams params = getParameters<LumenRadianceCacheTraceParams>();
+#endif
     uint tileIndex = group.y * kTraceTileGroupStride + group.x;
     if (tileIndex >= resolveUniform(params.updateState)[kTraceTileCountWord]) {
         return;
@@ -301,6 +364,40 @@ void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     float2 probeUV = (float2(traceTexel) + directionOffset) / float(traceResolution);
     float3 direction = lumenEquiAreaSphericalMapping(probeUV);
     float minTraceDistance = max(kMinTraceDistance, clipmap.traceSettings.x);
+#if defined(METALLIC_LUMEN_WRC_HWRT)
+    LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(hwParams.hwScene);
+    LumenHardwareRayInput hwRay;
+    hwRay.origin = trace.worldCenter;
+    hwRay.tMin = minTraceDistance;
+    hwRay.direction = direction;
+    hwRay.tMax = max(params.maxTraceDistance, minTraceDistance);
+    hwRay.surfaceCacheBias = 0.0f;
+    hwRay.minSurfaceCacheDistance = 0.0f;
+    hwRay.instanceMask = 0xffu;
+    // UE6 LumenRadianceCacheHardwareRayTracing.usf:334: disable backface culling / self-hit skip
+    // so probes inside walls record bFrontFace=false (rejected by RC-7 Filter) without leaking.
+    hwRay.avoidSelfIntersections = false;
+    hwRay.sampleSurfaceCache = true;
+    LumenHardwareRayResult hwHit = traceLumenHardwareRaySurfaceCache(hwScene, hwRay);
+#if defined(METALLIC_LUMEN_WRC_SPARSE_CONTINUATION)
+    int3 worldCell = int3(floor(trace.worldCenter / clipmap.cornerAndCellSize.w + 0.25f));
+    uint3 random = lumenRand3DPCG16(worldCell * int(traceResolution) +
+        int3(traceTexel, params.frameNumber * 0x9e3779b9u + trace.clipmapIndex));
+    float4 continuation = traceSparseContinuationHardware(params, hwScene, direction, minTraceDistance, hwHit, random);
+#endif
+    const bool opaqueHit = hwHit.bHit;
+    const bool sampleHitRadiance = opaqueHit;
+    float3 radiance = sampleHitRadiance
+        ? hwHit.radiance
+        : sampleLumenSky(params.sky, direction, float(traceResolution));
+    float hitDistance = min(opaqueHit ? hwHit.hitDistance : params.maxTraceDistance, 65503.0f);
+    // RC-7 + RC-11: write genuine hardware frontface & two-sided metadata into R16_UINT depth.
+    LumenProbeDepth probeDepth = {hitDistance, opaqueHit, hwHit.bFrontFace, hwHit.bTwoSided};
+    uint hitClass = progressive
+        ? ((uint(opaqueHit) << 8u) | (uint(hwHit.bValidSurfaceCache) << 2u) |
+           (uint(hwHit.bFrontFace) << 1u) | uint(hwHit.bTwoSided))
+        : 0u;
+#else
     LumenGlobalTraceScene scene = resolveLumenGlobalTraceScene(params.scene, params.gdfClipmapCount);
     LumenGlobalTraceRay ray = {float4(trace.worldCenter, minTraceDistance), float4(direction, params.maxTraceDistance)};
 #if defined(METALLIC_LUMEN_WRC_SPARSE_CONTINUATION)
@@ -323,6 +420,7 @@ void lumenRadianceCacheTraceMain(uint3 group : SV_GroupID, uint3 lane : SV_Group
     float hitDistance = min(opaqueHit ? hit.metrics.x : params.maxTraceDistance, 65503.0f);
     LumenProbeDepth probeDepth = {hitDistance, opaqueHit, true, false};
     uint hitClass = progressive ? ((hit.state.x << 8u) | (hit.state.w << 1u) | uint(sampleHitRadiance)) : 0u;
+#endif
 
     RWStructuredBuffer<uint2> rawAtlas = resolveUniform(params.rawAtlas);
     if (traceResolution < probeResolution) {
