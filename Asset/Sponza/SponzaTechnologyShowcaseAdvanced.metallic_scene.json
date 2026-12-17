@@ -42,20 +42,20 @@
             },
             "volumetricFog": {
                 "enabled": true,
-                "density": 0.06,
-                "heightFalloff": 0.24,
+                "density": 0.02,
+                "heightFalloff": 0.32,
                 "distanceMeters": 36.0,
                 "albedo": [0.89, 0.93, 0.99],
                 "scatteringDistribution": 0.30,
-                "directionalScatteringIntensity": 2.0,
+                "directionalScatteringIntensity": 0.8,
                 "localVolumes": [
                     {
                         "name": "Local fog bank",
                         "sceneGraphParent": {"sourceId": "view", "nodeIndex": 2},
                         "centerMeters": [-4.25, 0.95, -0.65],
                         "radiusMeters": 2.7,
-                        "radialExtinction": 0.43,
-                        "heightExtinction": 0.55,
+                        "radialExtinction": 0.22,
+                        "heightExtinction": 0.28,
                         "heightFalloff": 1000.0,
                         "albedo": [0.76, 0.86, 0.97]
                     }
