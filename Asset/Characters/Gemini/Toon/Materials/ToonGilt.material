@@ -1,0 +1,94 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Materials/StylizedToon.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.24,
+    "occlusionStrength": 0.55,
+    "ior": 1.45
+  },
+  "resources": {
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Gilt_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/Gilt_ORM.png",
+    "normalTexture": "asset://Characters/Gemini/Textures/Gilt_Normal.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.34,
+      0.15,
+      0.04,
+      1.0
+    ],
+    "1": [
+      1.0,
+      0.58,
+      0.14,
+      1.0
+    ],
+    "2": [
+      1.0,
+      0.96,
+      0.78,
+      1.0
+    ],
+    "3": [
+      0.95,
+      0.95,
+      0.95,
+      0.95
+    ],
+    "4": [
+      0.43,
+      0.43,
+      0.43,
+      0.43
+    ],
+    "5": [
+      0.06,
+      0.06,
+      0.06,
+      0.06
+    ],
+    "6": [
+      1.62,
+      1.62,
+      1.62,
+      1.62
+    ],
+    "7": [
+      0.18,
+      0.18,
+      0.18,
+      0.18
+    ],
+    "8": [
+      0.62,
+      0.62,
+      0.62,
+      0.62
+    ],
+    "9": [
+      0.42,
+      0.42,
+      0.42,
+      0.42
+    ],
+    "10": [
+      0.55,
+      0.55,
+      0.55,
+      0.55
+    ],
+    "11": [
+      0.96,
+      0.74,
+      0.3,
+      1.0
+    ]
+  }
+}

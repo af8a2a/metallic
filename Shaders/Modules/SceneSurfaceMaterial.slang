@@ -148,18 +148,25 @@ public SceneSurfaceSummary summarizeSlabSurface(SlabMaterialInputs inputs)
     if (isStylizedToon) {
         float3 baseCol = saturate(inputs.first.diffuseRoughness.rgb);
         float3 shadowTint = saturate(inputs.first.f0Anisotropy.rgb);
+        float mode = inputs.first.f0Anisotropy.w;
         // Tint Lumen GI diffuse albedo gently toward shadowTint so indirect bounce
         // inherits clean pastel anime shadow color instead of muddy neutral grey.
-        float3 toonGiAlbedo = saturate(baseCol * lerp(shadowTint, float3(1.0), 0.62));
+        float giShadowBlend = mode < 0.0 ? 0.50 : (mode > 0.92 ? 0.45 : 0.62);
+        float3 toonGiAlbedo = saturate(baseCol * lerp(shadowTint, float3(1.0), giShadowBlend));
+        float3 envSpec = mode > 0.92
+            ? saturate(lerp(float3(0.08), baseCol * 0.48, 0.55))
+            : float3(0.03);
         summary.diffuseColor = toonGiAlbedo;
-        summary.specularReflectance = float3(0.03);
-        summary.guideSpecularReflectance = float3(0.03);
-        summary.dielectricReflectance = float3(0.03);
+        summary.specularReflectance = envSpec;
+        summary.guideSpecularReflectance = envSpec;
+        summary.dielectricReflectance = envSpec;
         summary.baseColor = toonGiAlbedo;
         summary.albedo = toonGiAlbedo;
-        summary.conductorFraction = 0.0;
+        summary.conductorFraction = mode > 0.92 && mode <= 0.965 ? 0.45 : 0.0;
         summary.diffuseWeight = 1.0;
-        summary.roughness = saturate(inputs.first.diffuseRoughness.w);
+        summary.roughness = mode > 0.92
+            ? clamp(inputs.first.diffuseRoughness.w * 0.72, 0.10, 0.42)
+            : saturate(inputs.first.diffuseRoughness.w);
         summary.ior = 1.45;
         summary.occlusion = 1.0;
         summary.fuzzWeight = saturate(inputs.first.f90FuzzWeight.w * 0.42);

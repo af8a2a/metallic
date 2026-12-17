@@ -382,6 +382,7 @@ public struct PreparedSingleSlab
     public float3 faceSdf;       // x: sdfPosX (+X right key), y: sdfNegX (-X left key), z: effective sdfWeight
     public float3 headForwardWS; // Live world-space head forward unit vector (for Face SDF)
     public float3 headRightWS;   // Live world-space head right (+X / viewer-right) unit vector (for Face SDF)
+    public float auxParam0;      // Per-texel ORM.b (hair zigzag angel-ring shift / detail mask, default 0.5)
     public uint customKernel;
     public bool hasSpec;
     public bool hasDiff;
@@ -488,31 +489,50 @@ public struct PreparedSingleSlab
 
         float3 shadowCol = baseAlbedo * shadowTint;
         float3 litCol = baseAlbedo * (0.86 + 0.14 * litGrad);
+
+        // Anime Metallic Horizon-Band Contrast (stylizedMode in (0.92, 0.965])
+        if (stylizedMode > 0.92 && stylizedMode <= 0.965) {
+            float3 reflDir = reflect(-woWS, normalWS);
+            float horizonBand = smoothstep(-0.20, 0.18, reflDir.y);
+            float chromeStripe = 0.62 + 0.38 * smoothstep(0.14, 0.48, abs(reflDir.y - 0.12));
+            shadowCol *= 0.72;
+            litCol = baseAlbedo * ((0.88 + 0.42 * horizonBand) * chromeStripe);
+        } else if (stylizedMode > 0.965) {
+            // Faceted Anime Gem / Pearl: rich jewel-depth shadow + bright top plane
+            shadowCol *= 0.80;
+            litCol = baseAlbedo * (0.94 + 0.18 * litGrad);
+        }
+
         float3 toonDiffuse = lerp(shadowCol, litCol, bandWeight);
 
         // 2. Warm / Chromatic Terminator Band peaking strictly along the lit-shadow boundary
         float termBell = 4.0 * litBand * (1.0 - litBand);
         float termStrength = (stylizedMode >= 0.0 && stylizedMode <= 0.5)
             ? (stylizedMode * 2.0)
-            : (stylizedMode > 0.5 ? 0.55 : 0.45);
+            : (stylizedMode < 0.0 ? 0.62 : (stylizedMode > 0.92 ? 0.42 : 0.58));
         float3 termBoost = float3(0.58) + 0.92 * termTint;
         toonDiffuse = lerp(toonDiffuse, toonDiffuse * termBoost, saturate(termBell * termStrength * 0.68));
 
         float3 outRadiance = toonDiffuse * (hemiMask * 0.78 / kSlabPi);
 
-        // 3. Stylized Specular: Real-Time View-Driven Anime Hair Angel-Ring vs PBR-Toon Cel Specular
+        // 3. Stylized Specular Archetypes:
+        //    - stylizedMode < 0.0        : Real-Time View-Driven Zigzag Dual-Band Anime Hair Angel-Ring
+        //    - stylizedMode in [0, 0.50] : Soft Cel Skin Specular
+        //    - stylizedMode in (0.50,0.78]: Anisotropic Cross-Weave Silk / Satin Sheen
+        //    - stylizedMode in (0.78,0.92]: Plush Charlie-Inspired Royal Velvet Microfiber Bloom
+        //    - stylizedMode in (0.92,0.965]: Stepped Anime Metallic Razor Cutout ("高光切边")
+        //    - stylizedMode > 0.965      : Faceted Anime Gem / Pearl Internal Caustic + Diamond Cutout
         float3 hSum = wiWS + woWS;
         float hLen2 = dot(hSum, hSum);
         if (specWeight > 1e-4 && hLen2 > 1e-12) {
             float3 h = hSum * rsqrt(hLen2);
             if (stylizedMode < 0.0) {
-                // Real-time view-driven dual-band Kajiya-Kay angel ring gliding along strand flow (bitangentWS).
-                // Tuned with a tight primary ribbon shifted onto the crown/bangs arch + soft violet secondary halo
-                // and a soft highlight knee so bright studio softboxes never clip bangs to flat white.
+                // Real-time view-driven dual-band Kajiya-Kay angel ring with per-strand zigzag tangent shift (auxParam0).
                 float angelStrength = saturate(-stylizedMode);
                 float3 hairDir = bitangentWS;
-                float shift1 = -0.41 + 0.19 * ndv;
-                float shift2 = -0.14 + 0.12 * ndv;
+                float strandShift = auxParam0 - 0.5;
+                float shift1 = -0.32 + 0.24 * ndv + strandShift * 0.48;
+                float shift2 = -0.04 + 0.16 * ndv + strandShift * 0.30;
                 float3 t1 = normalize(hairDir + normalWS * shift1);
                 float3 t2 = normalize(hairDir + normalWS * shift2);
                 float th1 = dot(t1, h);
@@ -520,18 +540,88 @@ public struct PreparedSingleSlab
                 float sinTH1 = sqrt(max(1.0 - th1 * th1, 0.0));
                 float sinTH2 = sqrt(max(1.0 - th2 * th2, 0.0));
 
-                float exp1 = lerp(230.0, 44.0, roughness);
-                float exp2 = lerp(68.0, 16.0, roughness);
+                float exp1 = lerp(260.0, 56.0, roughness);
+                float exp2 = lerp(74.0, 18.0, roughness);
                 float rawRing1 = pow(sinTH1, exp1);
-                float crispRing1 = smoothstep(0.42, 0.72, rawRing1);
-                float softRing2 = smoothstep(0.28, 0.76, pow(sinTH2, exp2)) * 0.28;
-                // Keep the angel ring strictly on lit front-facing hair curves (not back-facing graze)
-                float litGate = smoothstep(0.08, 0.36, ndl) * smoothstep(0.18, 0.46, ndv);
+                float rawRing2 = pow(sinTH2, exp2);
+                // Crisp stepped anime angel-ring silhouette + bright silk core (avoids broad plastic cylinder glare)
+                float crispRing1 = smoothstep(0.46, 0.68, rawRing1) * 0.62 + smoothstep(0.76, 0.88, rawRing1) * 0.38;
+                // Chromatic secondary orchid-violet halo ribbon shifted below primary arch
+                float chromaRing2 = smoothstep(0.30, 0.68, rawRing2) * 0.34;
+                float litGate = smoothstep(0.04, 0.32, ndl) * smoothstep(0.16, 0.44, ndv);
 
-                float ringEnergy = (crispRing1 * 0.36 + softRing2 * 0.11) * specWeight * angelStrength * litGate;
-                ringEnergy = ringEnergy / (1.0 + 0.58 * ringEnergy);
-                float3 ringTint = lerp(baseAlbedo * 0.50 + float3(0.50), rimCol, 0.68);
-                outRadiance += ringTint * (ringEnergy / kSlabPi);
+                float e1 = crispRing1 * 0.44 * specWeight * angelStrength * litGate;
+                float e2 = chromaRing2 * 0.24 * specWeight * angelStrength * litGate;
+                float3 ring1Tint = lerp(baseAlbedo * 0.28 + float3(0.72), rimCol, 0.62);
+                float3 ring2Tint = lerp(termTint, rimCol, 0.38);
+                float3 ringTotal = ring1Tint * (e1 / (1.0 + 0.52 * e1)) + ring2Tint * (e2 / (1.0 + 0.65 * e2));
+
+                // Subtle backlit strand translucency along grazing back-hair tips
+                float backScatter = smoothstep(-0.75, 0.35, dot(-woWS, wiWS)) * pow(1.0 - ndv, 2.2);
+                float3 tipGlow = lerp(baseAlbedo, termTint, 0.55) * (backScatter * 0.14 * angelStrength);
+                outRadiance += (ringTotal + tipGlow) / kSlabPi;
+            } else if (stylizedMode > 0.965) {
+                // Faceted Anime Gem / Pearl: opposite-facet internal caustic glow + diamond-hard specular cutout
+                float ndh = saturate(dot(normalWS, h));
+                float oppLight = saturate(dot(normalWS, -wiWS) * 0.60 + 0.40);
+                float internalGlow = pow(oppLight, 2.0) * (0.45 + 0.55 * pow(1.0 - ndv, 1.35));
+                float internalStep = lerp(internalGlow, smoothstep(0.24, 0.64, internalGlow), 0.55);
+                float specExp = lerp(180.0, 32.0, roughness);
+                float rawSpec = pow(ndh, specExp);
+                float razorFacet = smoothstep(0.56, 0.64, rawSpec) * 0.92;
+                float starPin = smoothstep(0.84, 0.89, pow(ndh, specExp * 2.4)) * 0.80;
+                float litGate = smoothstep(-0.15, 0.18, ndl);
+                float3 jewelInner = termTint * (internalStep * 0.48 * specWeight);
+                float3 jewelSpec = lerp(float3(1.0), rimCol, 0.35) * ((razorFacet + starPin) * specWeight * litGate * 0.72);
+                float3 gemTotal = jewelInner + jewelSpec;
+                gemTotal = gemTotal / (float3(1.0) + 0.32 * gemTotal);
+                outRadiance += gemTotal / kSlabPi;
+            } else if (stylizedMode > 0.92) {
+                // Stylized Anime Metal: 2-tier razor-sharp stepped specular edge cutout ("刀切高光")
+                float ndh = saturate(dot(normalWS, h));
+                float specExp = lerp(140.0, 22.0, roughness);
+                float rawSpec = pow(ndh, specExp);
+                float midSheen = smoothstep(0.18, 0.30, rawSpec) * 0.36;
+                float razorCut = smoothstep(0.54, 0.62, rawSpec) * 0.85;
+                float glintPin = smoothstep(0.82, 0.88, pow(ndh, specExp * 2.2)) * 0.65;
+                float litGate = smoothstep(-0.08, 0.22, ndl);
+                float3 goldMidCol = lerp(baseAlbedo, rimCol, 0.45);
+                float3 goldBladeCol = lerp(float3(1.0, 0.97, 0.86), rimCol, 0.30);
+                float3 metalSpec = (goldMidCol * midSheen + goldBladeCol * (razorCut + glintPin)) * (specWeight * litGate * 0.58);
+                metalSpec = metalSpec / (float3(1.0) + 0.35 * metalSpec);
+                outRadiance += metalSpec / kSlabPi;
+            } else if (stylizedMode > 0.78) {
+                // Plush Royal Velvet / Velour: Charlie-inspired grazing microfiber sheen gated to lit folds
+                float ndh = saturate(dot(normalWS, h));
+                float sinH = sqrt(max(1.0 - ndh * ndh, 0.0));
+                float velvetInv = pow(sinH, lerp(3.2, 1.6, roughness)) * pow(1.0 - ndv, 1.35);
+                float napLobe = pow(ndh, lerp(28.0, 8.0, roughness)) * 0.32;
+                float plushBand = smoothstep(0.20, 0.56, velvetInv) * 0.58 + smoothstep(0.32, 0.66, napLobe) * 0.22;
+                float litGate = litBand * smoothstep(0.06, 0.38, ndl);
+                float3 velvetCol = lerp(baseAlbedo * 0.45 + termTint * 0.55, rimCol, 0.58);
+                float3 velvetSpec = velvetCol * (plushBand * specWeight * litGate * 0.62);
+                velvetSpec = velvetSpec / (float3(1.0) + 0.45 * velvetSpec);
+                outRadiance += velvetSpec / kSlabPi;
+            } else if (stylizedMode > 0.50) {
+                // Anisotropic Silk / Satin: cross-weave stretched ribbon + crisp shimmering glint core
+                float ht = dot(tangentWS, h);
+                float hb = dot(bitangentWS, h);
+                float ndh = saturate(dot(normalWS, h));
+                float anisoAmt = saturate((stylizedMode - 0.50) / 0.28);
+                float rBase = max(roughness, 0.14);
+                float aT = max(rBase * lerp(0.85, 0.34, anisoAmt), 0.06);
+                float aB = max(rBase * lerp(1.10, 1.65, anisoAmt), 0.14);
+                float invDenom = rcp(max(ndh * ndh, 0.06));
+                float anisoExp = -(ht * ht / (aT * aT) + hb * hb / (aB * aB)) * invDenom * 0.32;
+                float anisoLobe = exp(max(anisoExp, -20.0)) * saturate(ndh * 2.2);
+                float broadSheen = smoothstep(0.14, 0.48, anisoLobe) * 0.24;
+                float crispGlint = smoothstep(0.62, 0.80, anisoLobe) * 0.42;
+                float litGate = (0.20 + 0.80 * litBand) * smoothstep(0.02, 0.28, ndl);
+                float3 silkEdgeCol = lerp(termTint, rimCol, 0.62);
+                float3 silkCoreCol = lerp(float3(1.0), rimCol, 0.35);
+                float3 silkSpec = (silkEdgeCol * broadSheen + silkCoreCol * crispGlint) * (specWeight * litGate * 0.48);
+                silkSpec = silkSpec / (float3(1.0) + 0.45 * silkSpec);
+                outRadiance += silkSpec / kSlabPi;
             } else {
                 float ndh = saturate(dot(normalWS, h));
                 float specExp = lerp(110.0, 10.0, roughness);
@@ -713,6 +803,29 @@ internal void unpackStylizedHeadBasis(float4 packed, out float3 headForwardWS, o
     headRightWS = normalize(refRight * cos(packed.w) + refOrthoUp * sin(packed.w));
 }
 
+// NaN-free bit-packing for non-FaceSDF StylizedToon per-texel aux params (ORM.b hair shift / detail) in normal.w.
+// Top nibble 0x4 guarantees IEEE-754 positive normal float (exponent in [128..143]), keeping tangent untouched!
+public float packStylizedAuxParam(float aux0, float aux1)
+{
+    uint a12 = uint(round(saturate(aux0) * 4095.0)) & 0xfffu;
+    uint b12 = uint(round(saturate(aux1) * 4095.0)) & 0xfffu;
+    uint bits = 0x40000000u | (b12 << 12u) | a12;
+    return asfloat(bits);
+}
+
+internal bool unpackStylizedAuxParam(float packed, out float aux0, out float aux1)
+{
+    uint bits = asuint(packed);
+    if ((bits & 0xf0000000u) != 0x40000000u) {
+        aux0 = 0.5;
+        aux1 = 0.0;
+        return false;
+    }
+    aux0 = float(bits & 0xfffu) * (1.0 / 4095.0);
+    aux1 = float((bits >> 12u) & 0xfffu) * (1.0 / 4095.0);
+    return true;
+}
+
 internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float4 normalAndAux, float4 tangentWS, float3 woWS, float coatIOR = 0.0)
 {
     PreparedSingleSlab p = (PreparedSingleSlab)0;
@@ -720,6 +833,10 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float4 normalAndA
     float sdfPosX = 0.0, sdfNegX = 0.0, sdfWeight = 0.0;
     bool hasFaceSdf = (customKernel == kSlabCustomKernelStylizedToon) &&
         unpackStylizedFaceSdf(normalAndAux.w, sdfPosX, sdfNegX, sdfWeight);
+    float aux0 = 0.5, aux1 = 0.0;
+    if (!hasFaceSdf && customKernel == kSlabCustomKernelStylizedToon) {
+        unpackStylizedAuxParam(normalAndAux.w, aux0, aux1);
+    }
 
     float3 normalWS = normalAndAux.xyz;
     float3 n = dot(normalWS, normalWS) > 1e-12 ? normalize(normalWS) : float3(0, 0, 1);
@@ -749,6 +866,7 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float4 normalAndA
     p.customKernel = customKernel;
     p.stylizedMode = clamp(slab.f0Anisotropy.w, -1.0, 1.0);
     p.toonParams = max(slab.opticalDepthFuzzRoughness.xyz, float3(0.0));
+    p.auxParam0 = aux0;
     if (hasFaceSdf) {
         p.faceSdf = float3(sdfPosX, sdfNegX, sdfWeight);
         unpackStylizedHeadBasis(tangentWS, p.headForwardWS, p.headRightWS);

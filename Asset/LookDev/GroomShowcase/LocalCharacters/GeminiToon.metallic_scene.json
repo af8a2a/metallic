@@ -82,7 +82,7 @@
       "sourceName": "Gemini_Gilt",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Materials/Gilt.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonGilt.material"
       },
       "properties": {
         "toonSurfaceMask": 120
@@ -94,7 +94,7 @@
       "sourceName": "Gemini_Ivory",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Materials/Ivory.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonIvory.material"
       },
       "properties": {
         "toonSurfaceMask": 120
@@ -106,7 +106,7 @@
       "sourceName": "Gemini_Iolite",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Materials/Iolite.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonIolite.material"
       },
       "properties": {
         "toonSurfaceMask": 120

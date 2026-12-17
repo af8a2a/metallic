@@ -171,13 +171,22 @@
         "components": "xxxx",
         "args": [{ "ref": "sdfNegSample" }]
       },
+      "ormB": {
+        "op": "swizzle",
+        "components": "zzzz",
+        "args": [{ "ref": "orm" }]
+      },
       "faceSdfEffWeight": {
         "op": "mul",
         "args": [{ "ref": "pFaceSdfWeight" }, { "ref": "sdfMask" }]
       },
-      "faceSdfPack": {
+      "faceSdfVec3": {
         "op": "vec3",
         "args": [{ "ref": "sdfPosX" }, { "ref": "sdfNegX" }, { "ref": "faceSdfEffWeight" }]
+      },
+      "faceSdfPack": {
+        "op": "append",
+        "args": [{ "ref": "faceSdfVec3" }, { "ref": "ormB" }]
       },
       "aoFactor": {
         "op": "mix",

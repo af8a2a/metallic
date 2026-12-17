@@ -1049,9 +1049,8 @@ public struct SceneSingleSlabModel : ISceneSlabModel
         closure.slab = inputs.first;
         closure.normal = float4(resolveSceneSlabNormal(inputs.firstNormalTS, frame), 0.0);
         closure.tangent = frame.tangent;
-        bool isToonFaceSdf = (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5) &&
-            (inputs.second.diffuseRoughness.z > 1e-4);
-        if (isToonFaceSdf) {
+        bool isToon = (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5);
+        if (isToon && inputs.second.diffuseRoughness.z > 1e-4) {
             float3 headFwdWS, headRightWS;
             Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headFwdWS, headRightWS);
             closure.normal.w = packStylizedFaceSdf(
@@ -1059,6 +1058,8 @@ public struct SceneSingleSlabModel : ISceneSlabModel
                 inputs.second.diffuseRoughness.y,
                 inputs.second.diffuseRoughness.z);
             closure.tangent = packStylizedHeadBasis(headFwdWS, headRightWS);
+        } else if (isToon) {
+            closure.normal.w = packStylizedAuxParam(inputs.second.diffuseRoughness.w, 0.0);
         }
         return closure;
     }
@@ -1076,10 +1077,9 @@ public struct SceneDualSlabModel : ISceneSlabModel
         closure.secondNormal = float4(resolveSceneSlabNormal(inputs.secondNormalTS, frame), 0.0);
         closure.tangent = frame.tangent;
         closure.control = inputs.control;
-        bool isToonFaceSdf = (inputs.control.x < 0.5) &&
-            (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5) &&
-            (inputs.second.diffuseRoughness.z > 1e-4);
-        if (isToonFaceSdf) {
+        bool isToon = (inputs.control.x < 0.5) &&
+            (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5);
+        if (isToon && inputs.second.diffuseRoughness.z > 1e-4) {
             float3 headFwdWS, headRightWS;
             Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headFwdWS, headRightWS);
             closure.firstNormal.w = packStylizedFaceSdf(
@@ -1087,6 +1087,8 @@ public struct SceneDualSlabModel : ISceneSlabModel
                 inputs.second.diffuseRoughness.y,
                 inputs.second.diffuseRoughness.z);
             closure.tangent = packStylizedHeadBasis(headFwdWS, headRightWS);
+        } else if (isToon) {
+            closure.firstNormal.w = packStylizedAuxParam(inputs.second.diffuseRoughness.w, 0.0);
         }
         return closure;
     }
