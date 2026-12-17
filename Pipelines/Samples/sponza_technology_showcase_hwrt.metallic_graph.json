@@ -54,7 +54,7 @@
                 "temporalResampling": true, "numSpatialPasses": 2, "numSpatialSamples": 4,
                 "spatialVisibility": "hwrtFinal", "upsampleMethod": "spiral", "upsampleNumSamples": 12,
                 "radianceCache": false, "dynamicReprojection": true, "fastLightingUpdate": true,
-                "roughSpecular": true, "exportIndirectIrradiance": true, "exportColor": false,
+                "roughSpecular": true, "exportIndirectDiffuse": false, "exportIndirectIrradiance": true, "exportColor": false,
                 "exportResolveVariance": true,
                 "hardwareAlphaTest": true, "hitLighting": true
             }},
@@ -139,7 +139,6 @@
         {"id": 29, "src": "Radiosity.lighting", "dst": "Gather.cardLighting"},
         {"id": 30, "src": "Deferred.lumenPosition", "dst": "Gather.position"},
         {"id": 31, "src": "Deferred.lumenNormal", "dst": "Gather.normal"},
-        {"id": 32, "src": "Deferred.lumenDiffuse", "dst": "Gather.diffuse"},
         {"id": 33, "src": "Deferred.lumenDiffuseAlbedo", "dst": "Temporal.diffuseAlbedo"},
         {"id": 34, "src": "Deferred.lumenPreviousPosition", "dst": "Gather.previousPosition"},
         {"id": 35, "src": "Deferred.lumenSpecular", "dst": "Gather.specular"},

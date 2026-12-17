@@ -24,10 +24,8 @@ struct LumenReflectionTemporalParams
     uint historyValid, dynamicReprojection, frameIndex;
     float globalLightingFastUpdate;
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
-    ResourceHandle<StructuredBuffer<uint>> activeTiles, clearTiles, workCounts;
-    uint maxDispatchX;
-    ResourceHandle<RWTexture2D<float4>> bilateralReflections;
-    uint tiledPad0, tiledPad1, tiledPad2;
+    ResourceHandle<StructuredBuffer<uint>> activeTiles, workCounts;
+    uint maxDispatchX, tiledPad0;
 #endif
 };
 
@@ -189,28 +187,6 @@ float3 previousReflectionScreenPosition(ScreenTraceProjection previous, float3 w
     float4 previousClip = screenTraceWorldToClip(previous, worldPosition);
     return previousClip.xyz / previousClip.w;
 }
-
-#if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void lumenReflectionClearDenoisedTilesMain(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
-{
-    LumenReflectionTemporalParams params = getParameters<LumenReflectionTemporalParams>();
-    const uint tileCount = resolveUniform(params.workCounts)[1u];
-    const uint tileIndex = group.y * min(tileCount, params.maxDispatchX) + group.x;
-    if (tileIndex >= tileCount) { return; }
-    const uint tile = resolveUniform(params.clearTiles)[tileIndex];
-    const uint2 pixel = uint2(tile & 0xfffu, tile >> 12u) * kReflectionTemporalTileSize + local.xy;
-    if (any(pixel >= uint2(params.width, params.height))) { return; }
-    const float4 invalid = float4(kInvalidReflectionLighting, 0.0f);
-    resolveUniform(params.temporalReflections)[pixel] = invalid;
-    resolveUniform(params.temporalState)[pixel] = float2(0.0f, 0.0f);
-    resolveUniform(params.currentLighting)[pixel] = invalid;
-    resolveUniform(params.currentDepth)[pixel] = 0.0f;
-    resolveUniform(params.currentAge)[pixel] = 0.0f;
-    resolveUniform(params.bilateralReflections)[pixel] = invalid;
-}
-#endif
 
 // UE6 LumenReflectionDenoiserTemporal.usf, opaque permutation.
 [shader("compute")]

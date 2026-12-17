@@ -111,11 +111,14 @@ void lumenReflectionMarkTilesMain(uint3 group : SV_GroupID, uint3 thread : SV_Di
     let params = getParameters<LumenReflectionScheduleParams>();
     uint reflectionBit = 0u;
     if (all(thread.xy < uint2(params.width, params.height))) {
-        const float4 position = resolveUniform(params.position).Load(int3(thread.xy, 0));
         const float4 specular = resolveUniform(params.specular).Load(int3(thread.xy, 0));
-        // Match the existing Metallic full-resolution ray generation material adapter.
+        // Match the existing Metallic full-resolution ray generation material adapter;
+        // check specular/roughness before loading the 16-byte RGBA32F world position.
         const float fadeAlpha = saturate((params.maxRoughness - specular.w) * (1.0f / 0.1f));
-        reflectionBit = position.w > 0.0f && any(specular.xyz > 0.0f) && fadeAlpha > 0.0f ? kReflectionTileBit : 0u;
+        if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f &&
+            resolveUniform(params.position).Load(int3(thread.xy, 0)).w > 0.0f) {
+            reflectionBit = kReflectionTileBit;
+        }
     }
 #if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
     reflectionBit = WaveActiveBitOr(reflectionBit);
@@ -315,17 +318,30 @@ void lumenReflectionCompactRaysMain(uint3 group : SV_GroupID, uint index : SV_Gr
 #else
             const float sceneDepth = resolveUniform(params.position).Load(int3(pixel, 0)).w;
 #endif
-            const float rayCone = resolveUniform(params.rayData).Load(int3(pixel, 0)).w;
-            const float traceClass = resolveUniform(params.trace).Load(int3(pixel, 0)).y;
-            const float traceHitDistanceCm = resolveUniform(params.rayHitDistance).Load(int3(pixel, 0));
-            const bool acceptTrace = rayCone > 0.0f && traceClass != 5.0f && traceClass != 9.0f;
 #if defined(METALLIC_LUMEN_REFLECTION_COMPACT_DETAIL)
-            traceValid = sceneDepth > 0.0f && acceptTrace && sceneDepth < params.cardTraceEndDistance &&
-                traceHitDistanceCm * 0.01f <= params.meshSDFTraceDistance;
+            if (sceneDepth > 0.0f && sceneDepth < params.cardTraceEndDistance) {
+                const float rayCone = resolveUniform(params.rayData).Load(int3(pixel, 0)).w;
+                if (rayCone > 0.0f) {
+                    const float traceClass = resolveUniform(params.trace).Load(int3(pixel, 0)).y;
+                    if (traceClass != 5.0f && traceClass != 9.0f) {
+                        const float traceHitDistanceCm = resolveUniform(params.rayHitDistance).Load(int3(pixel, 0));
+                        traceValid = traceHitDistanceCm * 0.01f <= params.meshSDFTraceDistance;
+                    }
+                }
+            }
 #else
-            // Ray generation also caps and quantizes the tracing extent in centimeters.
-            const float maxTraceDistanceCm = f16tof32(f32tof16(min(params.maxTraceDistance * 100.0f, 65504.0f)) & 0x7fffu);
-            traceValid = sceneDepth > 0.0f && acceptTrace && traceHitDistanceCm <= maxTraceDistanceCm;
+            if (sceneDepth > 0.0f) {
+                const float rayCone = resolveUniform(params.rayData).Load(int3(pixel, 0)).w;
+                if (rayCone > 0.0f) {
+                    const float traceClass = resolveUniform(params.trace).Load(int3(pixel, 0)).y;
+                    if (traceClass != 5.0f && traceClass != 9.0f) {
+                        // Ray generation also caps and quantizes the tracing extent in centimeters.
+                        const float maxTraceDistanceCm = f16tof32(f32tof16(min(params.maxTraceDistance * 100.0f, 65504.0f)) & 0x7fffu);
+                        const float traceHitDistanceCm = resolveUniform(params.rayHitDistance).Load(int3(pixel, 0));
+                        traceValid = traceHitDistanceCm <= maxTraceDistanceCm;
+                    }
+                }
+            }
 #endif
             if (traceValid) {
                 traceTexel = packReflectionTraceTexel(pixel);

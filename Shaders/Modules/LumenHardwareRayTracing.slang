@@ -160,6 +160,7 @@ public struct LumenHardwareRayResult
     public bool bValidSurfaceCache;
     public bool bIsMoving;
     public bool bHitLightingEvaluated;
+    public bool bIsGroomOrUnbacked;
     public float hitDistance;
     public float3 hitPosition;
     public float3 geometryWorldNormal;
@@ -169,6 +170,11 @@ public struct LumenHardwareRayResult
     public uint dominantCardIndex;
     public float2 cardAtlasUV;
     public float4 cardTexelWeights;
+#if defined(METALLIC_LUMEN_HWRT_HIT_BOOKMARK) && METALLIC_LUMEN_HWRT_HIT_BOOKMARK
+    public uint hitClusterId;
+    public uint hitTriangleIndex;
+    public float2 hitBarycentrics;
+#endif
 };
 
 public LumenHardwareTraceScene resolveLumenHardwareTraceScene(LumenHardwareTraceBindings bindings)
@@ -496,6 +502,11 @@ struct LumenMinimalHardwareHit
     float3 outwardWorldNormal;
     uint objectId;
     uint instanceId;
+#if defined(METALLIC_LUMEN_HWRT_HIT_BOOKMARK) && METALLIC_LUMEN_HWRT_HIT_BOOKMARK
+    uint clusterId;
+    uint triangleIndex;
+    float2 barycentrics;
+#endif
 };
 
 LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
@@ -551,6 +562,15 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
     hit.objectId = meta.objectId;
     hit.bTwoSided = (meta.flags & kLumenHWRTInstanceDoubleSided) != 0u;
     hit.bIsMoving = (meta.flags & kLumenHWRTInstanceMoving) != 0u;
+#if defined(METALLIC_LUMEN_HWRT_HIT_BOOKMARK) && METALLIC_LUMEN_HWRT_HIT_BOOKMARK
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
+    hit.clusterId = uint(query.CommittedClusterID());
+#else
+    hit.clusterId = 0u;
+#endif
+    hit.triangleIndex = query.CommittedPrimitiveIndex();
+    hit.barycentrics = query.CommittedTriangleBarycentrics();
+#endif
 
     float3 a = float3(0.0f);
     float3 b = float3(0.0f);
@@ -667,10 +687,16 @@ public LumenHardwareRayResult traceLumenHardwareRaySurfaceCache(
     result.bFrontFace = hit.bFrontFace;
     result.bTwoSided = hit.bTwoSided;
     result.bIsMoving = hit.bIsMoving;
+    result.bIsGroomOrUnbacked = hit.bIsGroomOrUnbacked;
     result.hitDistance = hit.hitT;
     result.hitPosition = input.origin + input.direction * hit.hitT;
     result.objectId = hit.objectId;
     result.instanceId = hit.instanceId;
+#if defined(METALLIC_LUMEN_HWRT_HIT_BOOKMARK) && METALLIC_LUMEN_HWRT_HIT_BOOKMARK
+    result.hitClusterId = hit.clusterId;
+    result.hitTriangleIndex = hit.triangleIndex;
+    result.hitBarycentrics = hit.barycentrics;
+#endif
     // Flip toward incident ray for two-sided backface hits so shading & SurfaceCache sample the facing side.
     result.geometryWorldNormal = (hit.bTwoSided && !hit.bFrontFace)
         ? -hit.outwardWorldNormal
@@ -778,7 +804,8 @@ LumenMinimalHardwareMaterialHit traceLumenHardwareMinimalRayMaterial(
     outHit.base.bTwoSided = (meta.flags & kLumenHWRTInstanceDoubleSided) != 0u;
     outHit.base.bIsMoving = (meta.flags & kLumenHWRTInstanceMoving) != 0u;
 
-#if defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING
+#if (defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING) || \
+    (defined(METALLIC_LUMEN_HWRT_HIT_BOOKMARK) && METALLIC_LUMEN_HWRT_HIT_BOOKMARK)
 #if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     outHit.clusterId = uint(query.CommittedClusterID());
 #else
@@ -884,7 +911,8 @@ float3 evaluateLumenHardwareHitLighting(
     LumenMinimalHardwareMaterialHit hit,
     float3 hitPosition,
     float3 shadingNormal,
-    uint instanceMask)
+    uint instanceMask,
+    bool bAlphaMaskSunShadow = true)
 {
     if (hit.base.instanceId >= matScene.streamInstanceCount || matScene.materialCount == 0u) {
         return float3(0.0f);
@@ -940,8 +968,12 @@ float3 evaluateLumenHardwareHitLighting(
     float NoL = dot(shadingNormal, matScene.sunDirection);
     if (sunLum > 0.0f && NoL > 0.0f) {
         float3 shadowOrigin = hitPosition + shadingNormal * 0.01f;
-        bool occluded = matScene.sunShadowEnabled &&
-            traceLumenHardwareVisibilityRay(scene, matScene, shadowOrigin, matScene.sunDirection, 0.001f, 200.0f, instanceMask);
+        bool occluded = false;
+        if (matScene.sunShadowEnabled) {
+            occluded = bAlphaMaskSunShadow
+                ? traceLumenHardwareVisibilityRay(scene, matScene, shadowOrigin, matScene.sunDirection, 0.001f, 200.0f, instanceMask)
+                : traceLumenHardwareVisibilityRay(scene, shadowOrigin, matScene.sunDirection, 0.001f, 200.0f, instanceMask);
+        }
         if (!occluded) {
             directSun = diffuseLambert * matScene.sunRadiance * NoL;
         }
@@ -950,6 +982,28 @@ float3 evaluateLumenHardwareHitLighting(
     float3 indirectFallback = sampleLumenSky(matScene.sky, shadingNormal, 2.0f) * diffuseLambert * 0.25f;
     float3 hitRadiance = emissive + directSun + indirectFallback;
     return select(isnan(hitRadiance) || isinf(hitRadiance), float3(0.0f), max(hitRadiance, float3(0.0f)));
+}
+
+public float3 evaluateLumenHardwareHitLightingBookmark(
+    LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    uint instanceId,
+    uint clusterId,
+    uint triangleIndex,
+    float2 barycentrics,
+    float3 hitPosition,
+    float3 shadingNormal,
+    uint instanceMask = 0xffu)
+{
+    LumenMinimalHardwareMaterialHit hit = (LumenMinimalHardwareMaterialHit)0;
+    hit.base.bHit = true;
+    hit.base.instanceId = instanceId;
+    hit.clusterId = clusterId;
+    hit.triangleIndex = triangleIndex;
+    hit.barycentrics = barycentrics;
+    // Indirect-bounce ReSTIR Hit-Lighting uses fixed-function Tier A opaque sun shadow rays to avoid
+    // shader-loop Alpha-Mask RayQuery overhead inside compacted indirect dispatches.
+    return evaluateLumenHardwareHitLighting(scene, matScene, hit, hitPosition, shadingNormal, instanceMask, false);
 }
 
 // Material-aware overload supporting Tier B Alpha-Mask (METALLIC_LUMEN_HWRT_ALPHA_MASK=1)
@@ -999,10 +1053,16 @@ public LumenHardwareRayResult traceLumenHardwareRaySurfaceCache(
     result.bFrontFace = hit.base.bFrontFace;
     result.bTwoSided = hit.base.bTwoSided;
     result.bIsMoving = hit.base.bIsMoving;
+    result.bIsGroomOrUnbacked = hit.base.bIsGroomOrUnbacked;
     result.hitDistance = hit.base.hitT;
     result.hitPosition = input.origin + input.direction * hit.base.hitT;
     result.objectId = hit.base.objectId;
     result.instanceId = hit.base.instanceId;
+#if defined(METALLIC_LUMEN_HWRT_HIT_BOOKMARK) && METALLIC_LUMEN_HWRT_HIT_BOOKMARK
+    result.hitClusterId = hit.clusterId;
+    result.hitTriangleIndex = hit.triangleIndex;
+    result.hitBarycentrics = hit.barycentrics;
+#endif
     result.geometryWorldNormal = (hit.base.bTwoSided && !hit.base.bFrontFace)
         ? -hit.base.outwardWorldNormal
         : hit.base.outwardWorldNormal;

@@ -74,6 +74,13 @@ struct LumenReflectionParams
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_TRACING)
     ResourceHandle<StructuredBuffer<uint>> activeTiles, clearTiles, workCounts, rayList;
     uint maxDispatchX;
+    ResourceHandle<RWTexture2D<float4>> outputTemporalReflections;
+    ResourceHandle<RWTexture2D<float2>> outputTemporalState;
+    ResourceHandle<RWTexture2D<float4>> outputCurrentLighting;
+    ResourceHandle<RWTexture2D<float>> outputCurrentDepth;
+    ResourceHandle<RWTexture2D<float>> outputCurrentAge;
+    ResourceHandle<RWTexture2D<float4>> outputBilateralReflections;
+    uint tiledPad0;
 #endif
 };
 
@@ -504,6 +511,17 @@ void lumenReflectionGenerateTiledRaysMain(uint3 group : SV_GroupID, uint3 lane :
 #endif
 }
 
+void clearDenoisedReflectionPixel(LumenReflectionParams params, uint2 pixel)
+{
+    const float4 invalid = float4(kInvalidReflectionLighting, 0.0f);
+    resolveUniform(params.outputTemporalReflections)[pixel] = invalid;
+    resolveUniform(params.outputTemporalState)[pixel] = float2(0.0f, 0.0f);
+    resolveUniform(params.outputCurrentLighting)[pixel] = invalid;
+    resolveUniform(params.outputCurrentDepth)[pixel] = 0.0f;
+    resolveUniform(params.outputCurrentAge)[pixel] = 0.0f;
+    resolveUniform(params.outputBilateralReflections)[pixel] = invalid;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void lumenReflectionClearTilesMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
@@ -518,6 +536,7 @@ void lumenReflectionClearTilesMain(uint3 group : SV_GroupID, uint3 lane : SV_Gro
 #else
     resolveUniform(params.outputResolvedReflections)[pixel] = float4(kInvalidReflectionLighting, 0.0f);
     resolveUniform(params.outputResolvedHitDistance)[pixel] = asfloat(0x7f7fffffu);
+    clearDenoisedReflectionPixel(params, pixel);
 #if defined(METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS)
     writeDedicatedReflectionRays(params, pixel);
 #endif
@@ -534,6 +553,7 @@ void lumenReflectionClearResolveTilesMain(uint3 group : SV_GroupID, uint3 lane :
     if (!getReflectionTilePixel(params, group.xy, lane.xy, true, 1u, pixel)) { return; }
     resolveUniform(params.outputResolvedReflections)[pixel] = float4(kInvalidReflectionLighting, 0.0f);
     resolveUniform(params.outputResolvedHitDistance)[pixel] = asfloat(0x7f7fffffu);
+    clearDenoisedReflectionPixel(params, pixel);
 #if defined(METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS)
     writeDedicatedReflectionRays(params, pixel);
 #endif
