@@ -1,0 +1,168 @@
+{
+  "type": "Metallic.MaterialDefinition",
+  "version": 1,
+  "definitionVersion": 1,
+  "implementation": "Slab.Surface",
+  "defaults": {
+    "featurePolicies": {
+      "metalness": "Auto",
+      "transmission": "Auto"
+    },
+    "features": {
+      "alphaMode": "opaque",
+      "doubleSided": false,
+      "unlit": false
+    },
+    "parameters": {
+      "alphaCutoff": 0.5,
+      "attenuationColor": [1.0, 1.0, 1.0],
+      "attenuationDistance": 0.0,
+      "baseColor": [1.0, 1.0, 1.0],
+      "diffuseTransmission": 0.0,
+      "diffuseTransmissionColor": [1.0, 1.0, 1.0],
+      "displacementCenter": 0.5,
+      "displacementMagnitude": 0.0,
+      "emission": [0.0, 0.0, 0.0],
+      "ior": 1.45,
+      "metalness": 0.0,
+      "normalScale": 0.45,
+      "occlusionStrength": 0.65,
+      "opacity": 1.0,
+      "roughness": 1.0,
+      "specularColor": [1.0, 1.0, 1.0],
+      "specularWeight": 1.0,
+      "thickness": 0.0,
+      "transmission": 0.0
+    },
+    "resources": {
+      "baseColorTexture": null,
+      "metallicRoughnessTexture": null,
+      "normalTexture": null,
+      "occlusionTexture": null,
+      "emissiveTexture": null,
+      "specularTexture": null,
+      "specularColorTexture": null,
+      "transmissionTexture": null,
+      "thicknessTexture": null,
+      "diffuseTransmissionTexture": null,
+      "diffuseTransmissionColorTexture": null,
+      "displacementTexture": null,
+      "customTexture0": null,
+      "customTexture1": null,
+      "customTexture2": null,
+      "customTexture3": null,
+      "customTexture4": null,
+      "customTexture5": null,
+      "customTexture6": null,
+      "customTexture7": null
+    },
+    "valueParameterMetadata": [
+      { "slot": 0,  "name": "Shadow Tint",          "type": "color",  "min": 0.0,  "max": 1.0 },
+      { "slot": 1,  "name": "Terminator Tint",      "type": "color",  "min": 0.0,  "max": 1.0 },
+      { "slot": 2,  "name": "Rim & Highlight Color","type": "color",  "min": 0.0,  "max": 1.0 },
+      { "slot": 3,  "name": "Stylized Mode",        "type": "scalar", "min": -1.0, "max": 1.0 },
+      { "slot": 4,  "name": "Ramp Threshold",       "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 5,  "name": "Ramp Smoothness",      "type": "scalar", "min": 0.02, "max": 0.5 },
+      { "slot": 6,  "name": "Specular Weight",      "type": "scalar", "min": 0.0,  "max": 2.0 },
+      { "slot": 7,  "name": "Rim Strength",         "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 8,  "name": "Rim Power",            "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 9,  "name": "Roughness Scale",      "type": "scalar", "min": 0.1,  "max": 2.0 },
+      { "slot": 10, "name": "AO Strength",          "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 11, "name": "Base Color Tint",      "type": "color",  "min": 0.0,  "max": 1.5 }
+    ],
+    "valueParameters": {
+      "0":  [0.58, 0.48, 0.66, 1.0],
+      "1":  [0.96, 0.52, 0.46, 1.0],
+      "2":  [0.96, 0.90, 1.00, 1.0],
+      "3":  [0.42, 0.42, 0.42, 0.42],
+      "4":  [0.44, 0.44, 0.44, 0.44],
+      "5":  [0.12, 0.12, 0.12, 0.12],
+      "6":  [0.45, 0.45, 0.45, 0.45],
+      "7":  [0.38, 0.38, 0.38, 0.38],
+      "8":  [0.50, 0.50, 0.50, 0.50],
+      "9":  [1.00, 1.00, 1.00, 1.00],
+      "10": [0.50, 0.50, 0.50, 0.50],
+      "11": [1.00, 1.00, 1.00, 1.00]
+    }
+  },
+  "surfaceProgram": {
+    "version": 3,
+    "nodes": {
+      "uv": { "op": "uv" },
+      "alb": {
+        "op": "textureSampleLinear",
+        "texture": "baseColor",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uv" }, 0.0]
+      },
+      "orm": {
+        "op": "textureSampleLinear",
+        "texture": "metallicRoughness",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uv" }, 0.0]
+      },
+      "ao": {
+        "op": "swizzle",
+        "components": "xxxx",
+        "args": [{ "ref": "orm" }]
+      },
+      "rawRough": {
+        "op": "swizzle",
+        "components": "yyyy",
+        "args": [{ "ref": "orm" }]
+      },
+      "pShadowTint":    { "op": "parameter", "index": 0 },
+      "pTermTint":      { "op": "parameter", "index": 1 },
+      "pRimColor":      { "op": "parameter", "index": 2 },
+      "pMode":          { "op": "parameter", "index": 3 },
+      "pThreshold":     { "op": "parameter", "index": 4 },
+      "pSmoothness":    { "op": "parameter", "index": 5 },
+      "pSpecWeight":    { "op": "parameter", "index": 6 },
+      "pRimStrength":   { "op": "parameter", "index": 7 },
+      "pRimPower":      { "op": "parameter", "index": 8 },
+      "pRoughScale":    { "op": "parameter", "index": 9 },
+      "pAoStrength":    { "op": "parameter", "index": 10 },
+      "pBaseTint":      { "op": "parameter", "index": 11 },
+      "aoFactor": {
+        "op": "mix",
+        "args": [1.0, { "ref": "ao" }, { "ref": "pAoStrength" }]
+      },
+      "tintedAlb": {
+        "op": "mul",
+        "args": [{ "ref": "alb" }, { "ref": "pBaseTint" }]
+      },
+      "finalBase": {
+        "op": "saturate",
+        "args": [{ "op": "mul", "args": [{ "ref": "tintedAlb" }, { "ref": "aoFactor" }] }]
+      },
+      "finalRough": {
+        "op": "clamp",
+        "args": [
+          { "op": "mul", "args": [{ "ref": "rawRough" }, { "ref": "pRoughScale" }] },
+          0.04,
+          1.0
+        ]
+      }
+    },
+    "outputs": {
+      "emissive": 0.0
+    },
+    "closure": {
+      "op": "customClosure",
+      "name": "StylizedToon",
+      "inputs": {
+        "baseColor":      { "ref": "finalBase" },
+        "shadowTint":     { "ref": "pShadowTint" },
+        "terminatorTint": { "ref": "pTermTint" },
+        "rimColor":       { "ref": "pRimColor" },
+        "roughness":      { "ref": "finalRough" },
+        "stylizedMode":   { "ref": "pMode" },
+        "rampThreshold":  { "ref": "pThreshold" },
+        "rampSmoothness": { "ref": "pSmoothness" },
+        "specularWeight": { "ref": "pSpecWeight" },
+        "rimStrength":    { "ref": "pRimStrength" },
+        "rimPower":       { "ref": "pRimPower" }
+      }
+    }
+  }
+}

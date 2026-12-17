@@ -303,3 +303,108 @@ void gpuDrivenStreamAssetOitFragmentMain(GPUDrivenStreamAssetVertexOutput input,
     oitNodes[nodeIdx] = uint4(visibilityId, asuint(input.position.z), packedOpacity, prevHead);
 }
 
+// ============================================================================
+// Stylized Toon Feature Overlay Capture (Eye / Eyebrow / Eyelash behind Bangs)
+// ============================================================================
+// Emits only kInstanceToonOverlay clusters into dedicated toonOverlayVisibility
+// (R32Uint) + toonOverlayDepth (D32Sfloat) with standard hardware depth compare.
+[shader("mesh")]
+[numthreads(64, 1, 1)]
+[outputtopology("triangle")]
+void gpuDrivenStreamAssetToonOverlayMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex,
+    out vertices GPUDrivenStreamAssetVertexOutput vertices[kMaxMeshletVertices],
+    out indices uint3 triangles[kMaxMeshletTriangles],
+    out primitives GPUDrivenStreamAssetPrimitiveOutput primitives[kMaxMeshletTriangles],
+    uniform GPUDrivenStreamAssetPush push)
+{
+    uint draw = hybridFlatGroup(groupID);
+    bool prebinned = push.hybridClusterBuffer != 0xffffffffu;
+    uint record = prebinned ? draw : draw / kMeshletTriangleChunkCount;
+    uint chunk = prebinned ? 0u : draw % kMeshletTriangleChunkCount;
+    bool overflowHardware = false;
+    if (prebinned) {
+        StructuredBuffer<uint> bins =
+            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.hybridClusterBuffer));
+        uint item = record;
+        overflowHardware = bins[kHybridBinOverflowWord] != 0u;
+        if (!hybridStreamHardwareRecord(bins, item, record)) { SetMeshOutputCounts(0, 0); return; }
+    }
+    if (lane == 0u) {
+        bool retryLate = false;
+        if (!prebinned || overflowHardware) {
+            g_StreamMeshValid = loadStreamRasterCluster(record, true, false, push, g_StreamMeshCluster, retryLate) ? 1u : 0u;
+        } else {
+            g_StreamMeshValid = loadStreamRasterCluster(record, push, g_StreamMeshCluster) ? 1u : 0u;
+        }
+        if (g_StreamMeshValid != 0u && (g_StreamMeshCluster.instanceFlags & kInstanceToonOverlay) == 0u) {
+            g_StreamMeshValid = 0u;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (g_StreamMeshValid == 0u) { SetMeshOutputCounts(0, 0); return; }
+    StreamRasterCluster c = g_StreamMeshCluster;
+    uint vertexCount = c.vertexCount;
+    uint triangleCount = c.triangleCount;
+    uint start = chunk * kMeshletTriangleChunkSize;
+    if (start >= triangleCount) { SetMeshOutputCounts(0, 0); return; }
+    uint count = prebinned ? triangleCount : min(triangleCount - start, kMeshletTriangleChunkSize);
+    SetMeshOutputCounts(vertexCount, count);
+    StructuredBuffer<uint> pages =
+        resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
+    StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
+    StructuredBuffer<ViewConstants> views =
+        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(c.viewConstantsBuffer));
+    ViewConstants view = views[0];
+    uint groupIndex = c.groupIndex;
+    float3 w0 = activeGroups[groupIndex].world0.xyz;
+    float3 w1 = activeGroups[groupIndex].world1.xyz;
+    float3 w2 = activeGroups[groupIndex].world2.xyz;
+    float3 w3 = activeGroups[groupIndex].world3.xyz;
+    uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
+    uint positionStride = c.positionStrideWords;
+    bool hasAlphaCoverage = (c.instanceFlags & kInstanceAlphaCoverage) != 0u;
+    uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
+        (hasAlphaCoverage ? kStreamVertexFlagAlphaCoverage : 0u);
+    bool isOrtho = view.currentBasis.upHalfFov.w > 0.5;
+    float3 n0 = cross(w1, w2);
+    float3 n1 = cross(w2, w0);
+    float3 n2 = cross(w0, w1);
+    for (uint vertex = lane; vertex < vertexCount; vertex += 64u) {
+        uint word = c.positionWord + vertex * positionStride;
+        float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
+        float3 world = w0 * local.x + w1 * local.y + w2 * local.z + w3;
+        vertices[vertex].position = streamProjectWorldToClip(world, view);
+        vertices[vertex].doubleSided = vertexFlags;
+        vertices[vertex].texcoord = hasAlphaCoverage ? streamClusterUv(c, vertex, push) : float2(0.0);
+        vertices[vertex].instanceIndex = instanceIndex;
+        float viewCos = 1.0;
+        if (hasAlphaCoverage) {
+            float3 localN;
+            if (streamClusterNormal(c, vertex, push, localN)) {
+                float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
+                float nLenSq = dot(worldN, worldN);
+                if (nLenSq > 1.0e-12) {
+                    worldN *= rsqrt(nLenSq);
+                    float3 viewDir = isOrtho
+                        ? -view.currentBasis.forward.xyz
+                        : normalize(view.current.eye.xyz - world);
+                    viewCos = dot(worldN, viewDir);
+                }
+            }
+        }
+        vertices[vertex].viewCos = viewCos;
+    }
+    bool reflected = c.reflected;
+    for (uint i = lane; i < count; i += 64u) {
+        uint address = c.triangleBaseByte + (start + i) * 3u;
+        uint3 indices = uint3(readPageByte(pages, address), readPageByte(pages, address + 1u), readPageByte(pages, address + 2u));
+        indices = uint3(indices.x < vertexCount ? indices.x : 0u,
+            indices.y < vertexCount ? indices.y : 0u, indices.z < vertexCount ? indices.z : 0u);
+        if (reflected) { indices = indices.xzy; }
+        triangles[i] = indices;
+        primitives[i].visibilityId = packVisibilityId(c.recordIndex, start + i);
+    }
+}
+
+

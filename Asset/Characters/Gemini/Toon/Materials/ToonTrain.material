@@ -1,0 +1,95 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Materials/StylizedToon.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.36,
+    "occlusionStrength": 0.72,
+    "ior": 1.45
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Textures/Train_Albedo.jpg",
+    "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Train_ORM.png",
+    "occlusionTexture": "asset://Characters/Gemini/Textures/Train_ORM.png",
+    "normalTexture": "asset://Characters/Gemini/Textures/Satin_Normal.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.42,
+      0.32,
+      0.68,
+      1.0
+    ],
+    "1": [
+      0.82,
+      0.56,
+      1.0,
+      1.0
+    ],
+    "2": [
+      0.96,
+      0.9,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.7,
+      0.7,
+      0.7,
+      0.7
+    ],
+    "4": [
+      0.45,
+      0.45,
+      0.45,
+      0.45
+    ],
+    "5": [
+      0.09,
+      0.09,
+      0.09,
+      0.09
+    ],
+    "6": [
+      0.78,
+      0.78,
+      0.78,
+      0.78
+    ],
+    "7": [
+      0.54,
+      0.54,
+      0.54,
+      0.54
+    ],
+    "8": [
+      0.48,
+      0.48,
+      0.48,
+      0.48
+    ],
+    "9": [
+      0.72,
+      0.72,
+      0.72,
+      0.72
+    ],
+    "10": [
+      0.72,
+      0.72,
+      0.72,
+      0.72
+    ],
+    "11": [
+      1.06,
+      1.04,
+      1.1,
+      1.0
+    ]
+  }
+}

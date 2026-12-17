@@ -46,6 +46,7 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
     public float3 subsurfaceColor;
     public float subsurfaceRadius;
     public bool useRectLights;
+    public bool evalRectLightsViaClosure;
     public uint4 gridCounts;
     public ClusterLightGridLookup lookup;
     public bool rectLTCPrepared;
@@ -93,13 +94,28 @@ public struct ClusteredSurfaceLights<TVisibility : IClusteredLightVisibility> : 
                 : candidates[gridCounts.x + (index - lookup.count)];
             // Rectangle payloads follow the stable punctual slots in the source ID domain.
             if (result.source >= gridCounts.y) {
-                if (!useRectLights) { return result; }
+                if (!useRectLights && !evalRectLightsViaClosure) { return result; }
                 let rect = getResourceParameterField<SceneRealtimeResourceParameters, RectLightResourceParameters>(
                     kSceneRectLightsOffset);
                 let rectangle = resolveBuffer<StructuredBuffer<GPURectLight>>(rect.lights)[result.source - gridCounts.y];
                 float3 center = rectangle.positionRange.xyz - position;
                 float attenuation = rectLightAttenuation(rectangle, center);
                 if (attenuation == 0.0) { return result; }
+                if (!useRectLights) {
+                    float distSq = max(dot(center, center), 1e-4);
+                    float dist = sqrt(distSq);
+                    float3 toLight = center / dist;
+                    float facing = max(dot(-toLight, rectangle.direction.xyz), 0.0);
+                    if (facing <= 1e-5) { return result; }
+                    float area = rectLightArea(rectangle);
+                    float solidAngle = area * facing / (distSq + area / kPi);
+                    result.direction = toLight;
+                    result.illuminance = rectangle.radiance.rgb * (solidAngle * attenuation);
+                    result.distance = dist;
+                    result.inverseSourcePdf = any(result.illuminance > 0.0) ? 1.0 : 0.0;
+                    result.integrated = false;
+                    return result;
+                }
                 if (!rectLTCPrepared) {
                     let samplerState = resolveUniform(
                         getSceneResourceParameterField<SamplerHandle>(kSceneOpenPBRLUTSamplerOffset));
@@ -162,6 +178,7 @@ public ClusteredSurfaceLights<TVisibility> makeClusteredSurfaceLights<TVisibilit
     lights.subsurfaceColor = summary.subsurfaceColor;
     lights.subsurfaceRadius = summary.subsurfaceRadius;
     lights.useRectLights = useRectLights;
+    lights.evalRectLightsViaClosure = (!useRectLights) && (!summary.numericalEnvironment);
     if ((push.debugFlags & kOpenPBRDebugDisableDirectLighting) != 0u) { return lights; }
     let grid = resolveBuffer<StructuredBuffer<ClusterLightGridParams>>(
         getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneLightGridParamsOffset))[0];

@@ -65,6 +65,48 @@ struct CustomClosureRegistryState
             return slab;
         };
         closures.emplace(orenNayar.name, std::move(orenNayar));
+
+        CustomSurfaceClosureDesc stylizedToon;
+        stylizedToon.name = "StylizedToon";
+        stylizedToon.kernelId = kSlabCustomKernelStylizedToon;
+        stylizedToon.inputs = {
+            {"baseColor",      {0.75f, 0.75f, 0.75f, 0.0f}, false},
+            {"shadowTint",     {0.58f, 0.48f, 0.66f, 0.0f}, false},
+            {"terminatorTint", {0.96f, 0.52f, 0.46f, 0.0f}, false},
+            {"rimColor",       {0.96f, 0.90f, 1.00f, 0.0f}, false},
+            {"roughness",      {0.35f, 0.35f, 0.35f, 0.35f}, true},
+            {"stylizedMode",   {0.30f, 0.30f, 0.30f, 0.30f}, true},
+            {"rampThreshold",  {0.45f, 0.45f, 0.45f, 0.45f}, true},
+            {"rampSmoothness", {0.12f, 0.12f, 0.12f, 0.12f}, true},
+            {"specularWeight", {0.45f, 0.45f, 0.45f, 0.45f}, true},
+            {"rimStrength",    {0.35f, 0.35f, 0.35f, 0.35f}, true},
+            {"rimPower",       {0.50f, 0.50f, 0.50f, 0.50f}, true},
+            {"normalTS",       {0.0f,  0.0f,  1.0f,  0.0f}, false},
+        };
+        stylizedToon.lowerToClosureIR = [](const std::map<std::string, Json>& inputs) -> Json {
+            Json slab{
+                {"op", "slab"},
+                {"customKernel", static_cast<uint32_t>(kSlabCustomKernelStylizedToon)},
+                {"diffuseAlbedo", inputs.at("baseColor")},
+                {"f0", inputs.at("shadowTint")},
+                {"f90", inputs.at("terminatorTint")},
+                {"roughness", inputs.at("roughness")},
+                {"anisotropy", inputs.at("stylizedMode")},
+                {"opticalDepth", Json{{"op", "vec3"}, {"args", Json::array({
+                    inputs.at("rampThreshold"),
+                    inputs.at("rampSmoothness"),
+                    inputs.at("specularWeight"),
+                })}}},
+                {"fuzzWeight", inputs.at("rimStrength")},
+                {"fuzzColor", inputs.at("rimColor")},
+                {"fuzzRoughness", inputs.at("rimPower")},
+            };
+            if (const auto it = inputs.find("normalTS"); it != inputs.end()) {
+                slab["normalTS"] = it->second;
+            }
+            return slab;
+        };
+        closures.emplace(stylizedToon.name, std::move(stylizedToon));
     }
 };
 
@@ -617,7 +659,7 @@ bool registerCustomSurfaceClosure(CustomSurfaceClosureDesc desc, std::string& er
 
 bool unregisterCustomSurfaceClosure(std::string_view name)
 {
-    if (name == "OrenNayar") { return false; }
+    if (name == "OrenNayar" || name == "StylizedToon") { return false; }
     auto& state = customClosureRegistry();
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto it = state.closures.find(std::string(name));

@@ -400,8 +400,13 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                 ? max(resolveUniform(p.lumenIndirectDiffuse).Load(int3(px, 0)).rgb * lumenIndirectScale, float3(0.0))
                 : float3(0.0);
             isSubsurface = diffAndRadius.w > 1e-4;
+            bool isStylizedToon = false;
+            if ((p.flags & kSSSFlagHasToonSurfaceMask) != 0u) {
+                uint toonMask = resolveUniform(p.toonSurfaceMask).Load(int3(px, 0));
+                isStylizedToon = (toonMask & 0x8u) != 0u;
+            }
 
-            if (!hasDom || f.hasDom == 0u) {
+            if (!hasDom || f.hasDom == 0u || isStylizedToon) {
                 if (isSubsurface) {
                     float3 postAlbedo = sssSplitAlbedoFactor(p, px);
                     diffOutVal = float4(max((diffAndRadius.rgb + lumenIndirect) / postAlbedo, float3(0.0)), diffAndRadius.w);

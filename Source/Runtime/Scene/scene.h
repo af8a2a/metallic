@@ -461,6 +461,8 @@ struct RenderMaterial {
     float thinFabricDenier = 0.0f;
     bool doubleSided = false;
     uint32_t decalReceiverMask = 1;
+    // Packed 8-bit stylized toon surface semantics: [2:0] class, [3] stylized bit, [7:4] outline group.
+    uint32_t toonSurfaceMask = 0;
     float normalTextureScale = 1.0f;
     // GPU raster displacement in world units: (linear height.r - centre) * magnitude.
     float displacementMagnitude = 0.0f;

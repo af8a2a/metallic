@@ -97,6 +97,12 @@ std::vector<GPUSceneGPUInstanceRecord> buildGpuInstanceRecords(
         } else if (bucket == GPUSceneDrawBucket::Blend) {
             flags |= GPUSceneGPUInstanceBlend;
         }
+        if (instance.material.index < gpuScene.materials().size()) {
+            const uint32_t toonClass = gpuScene.materials()[instance.material.index].material.toonSurfaceMask & 0x7u;
+            if (toonClass >= 3u && toonClass <= 5u) {
+                flags |= GPUSceneGPUInstanceToonOverlay;
+            }
+        }
         gpu.identity = {
             instance.geometry.index,
             instance.material.index,

@@ -48,6 +48,10 @@ void shadeSkyPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, Cam
         if (alphaBlendMaskHandle.index != 0xffffffffu) {
             resolveUniform(alphaBlendMaskHandle)[pixel] = 0.0f;
         }
+        let toonMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<uint>>>(kSceneToonSurfaceMaskOffset);
+        if (toonMaskHandle.index != 0xffffffffu) {
+            resolveUniform(toonMaskHandle)[pixel] = 0u;
+        }
     }
 
 #if defined(METALLIC_PHYSICAL_ATMOSPHERE) && METALLIC_PHYSICAL_ATMOSPHERE == 0

@@ -104,6 +104,8 @@ Asset/LookDev/GroomShowcase/LocalCharacters/*
 # Only the public scene and its matching rig participate in character discovery.
 !/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiFullBody.metallic_scene.json
 !/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiFullBody.mcrig.json
+!/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToon.metallic_scene.json
+!/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToon.mcrig.json
 Asset/LookDev/GroomShowcase/GroomLookDev_Annie*.metallic_scene.json
 Captures/NsightGraphics/
 Captures/*.tracy
@@ -111,6 +113,7 @@ Captures/*.png
 *.bin
 # Gemini's runtime skin and authored walk are source assets. Ozz caches are local.
 !/Asset/Characters/Gemini/Gemini.mcskin.bin
+!/Asset/Characters/Gemini/Toon/GeminiToonHair.mcskin.bin
 !/Asset/Characters/Gemini/Animations/GeminiWalk.mcanim.bin
 /Asset/Characters/Gemini/*.ozz
 /Asset/Characters/Gemini/Animations/*.ozz

@@ -285,6 +285,18 @@ public:
                 .storageReadWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
         }
+        if (toonFeatureOverlayEnabled()) {
+            auto& overlayVis = reflection.addTextureOutput(
+                "toonOverlayVisibility", "Nearest eye/eyebrow/eyelash visibility ID for stylized see-through behind bangs");
+            overlayVis.colorWrite().transient(RenderGraphInitialization::Clear);
+            overlayVis.format = Format::R32Uint;
+            overlayVis.usage = overlayVis.usage | TextureUsageBits::Sampled;
+            auto& overlayDepth = reflection.addTextureOutput(
+                "toonOverlayDepth", "Reversed-Z depth of nearest toon overlay feature");
+            overlayDepth.depthStencilWrite().transient(RenderGraphInitialization::Clear);
+            overlayDepth.format = Format::D32Sfloat;
+            overlayDepth.usage = overlayDepth.usage | TextureUsageBits::Sampled;
+        }
         auto& rasterInfo = reflection.addBufferOutput("rasterInfo", "Raster camera and GPUScene identity")
             .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo)).shaderRead();
         rasterInfo.memoryLocation = MemoryLocation::HostUpload;
@@ -361,6 +373,9 @@ public:
         auto oitAlphaBlend = runtimeBoolSetting("oitAlphaBlend", "Analytical PPLL OIT for ALPHA_BLEND", false, true);
         oitAlphaBlend.rebuildGraph = true;
         settings.push_back(std::move(oitAlphaBlend));
+        auto toonFeatureOverlay = runtimeBoolSetting("toonFeatureOverlay", "Toon Eye/Eyebrow/Eyelash Overlay Capture", false, true);
+        toonFeatureOverlay.rebuildGraph = true;
+        settings.push_back(std::move(toonFeatureOverlay));
         auto tessellation = runtimeBoolSetting("tessellation", "Material Displacement Tessellation", false, true);
         auto edgePixels = runtimeFloatSetting("tessellationEdgePixels", "Tessellation Edge (render px)", 8.0f, 1.0f, 256.0f, true);
         auto factor = runtimeIntSetting("tessellationMaxFactor", "Tessellation Leaf Edge Factor", 4, 1, 8, true);
@@ -509,6 +524,7 @@ public:
             streamEnabled_ &&
             compiledTessellationKey_ == tessellationKey() &&
             compiledOitAlphaBlend_ == oitAlphaBlendEnabled() &&
+            compiledToonFeatureOverlay_ == toonFeatureOverlayEnabled() &&
             compiledTextureMaxDimension_ == properties().value("materialTextureMaxDimension", 512) &&
             compiledTextureBudgetMiB_ == properties().value("materialTextureBudgetMiB", 2048) &&
             compiledTextureRefineDimension_ == properties().value("materialTextureRefineDimension", 512) &&
@@ -679,6 +695,7 @@ public:
 
         compiledTessellationKey_ = tessellationKey();
         compiledOitAlphaBlend_ = oitAlphaBlendEnabled();
+        compiledToonFeatureOverlay_ = toonFeatureOverlayEnabled();
         compiledCoverageKey_ = coverageKey;
         compiledTextureMaxDimension_ = properties().value("materialTextureMaxDimension", 512);
         compiledTextureBudgetMiB_ = properties().value("materialTextureBudgetMiB", 2048);
@@ -983,6 +1000,20 @@ public:
         const bool oitActive = streamEnabled_ && oitAlphaBlendEnabled() &&
             streamOitClearPipeline_ != nullptr && streamOitPipeline_ != nullptr &&
             context.outputBuffer("oitHead").valid() && context.outputBuffer("oitNodes").valid();
+        const bool toonOverlayActive = streamEnabled_ && toonFeatureOverlayEnabled() &&
+            streamToonOverlayPipeline_ != nullptr &&
+            context.outputTexture("toonOverlayVisibility").valid() &&
+            context.outputTexture("toonOverlayDepth").valid();
+        hasToonOverlayMaterials_ = false;
+        if (toonOverlayActive && compiledScene_ != nullptr) {
+            for (const auto& mat : compiledScene_->materials()) {
+                const uint32_t cls = mat.toonSurfaceMask & 0x7u;
+                if (cls >= 3u && cls <= 5u) {
+                    hasToonOverlayMaterials_ = true;
+                    break;
+                }
+            }
+        }
         std::vector<RenderGraphStageUse> rasterUses{
             {"visibility", Access::TextureColorWrite}, {"depth", Access::TextureDepthStencilWrite}};
         if (tessellationEnabled()) {
@@ -992,6 +1023,10 @@ public:
         if (oitActive) {
             rasterUses.push_back({"oitHead", Access::BufferStorageReadWrite});
             rasterUses.push_back({"oitNodes", Access::BufferStorageWrite});
+        }
+        if (toonOverlayActive) {
+            rasterUses.push_back({"toonOverlayVisibility", Access::TextureColorWrite});
+            rasterUses.push_back({"toonOverlayDepth", Access::TextureDepthStencilWrite});
         }
         const RenderGraphStageUse oitClearUses[] = {
             {"oitHead", Access::BufferStorageWrite}};
@@ -1136,6 +1171,7 @@ public:
 private:
     bool tessellationEnabled() const { return boolProperty(&properties(), "tessellation", false); }
     bool oitAlphaBlendEnabled() const { return boolProperty(&properties(), "oitAlphaBlend", false); }
+    bool toonFeatureOverlayEnabled() const { return boolProperty(&properties(), "toonFeatureOverlay", false); }
     uint32_t oitNodeBudget() const
     {
         return uint32_t(std::clamp(properties().value("oitNodeBudget", 8388608), 65536, 33554432));
@@ -1270,11 +1306,14 @@ private:
         streamOitClearShader_.reset();
         streamOitMeshShader_.reset();
         streamOitFragmentShader_.reset();
+        streamToonOverlayMeshShader_.reset();
+        streamToonOverlayFragmentShader_.reset();
         streamCullResetShader_.reset();
         streamInstanceCullShader_.reset();
         streamVisibilityPipeline_.reset();
         streamOitClearPipeline_.reset();
         streamOitPipeline_.reset();
+        streamToonOverlayPipeline_.reset();
         streamOitHeadHandle_ = {};
         streamOitNodesHandle_ = {};
         streamCullResetPipeline_.reset();
@@ -1563,6 +1602,18 @@ private:
                 streamOitFragmentShader_.reset();
                 streamOitClearPipeline_.reset();
                 streamOitPipeline_.reset();
+            }
+            if (toonFeatureOverlayEnabled()) {
+                shaderJobs.push_back({kMeshletStreamShaderModuleName, "gpuDrivenStreamAssetToonOverlayMeshMain", true, &streamToonOverlayMeshShader_, nullptr, false});
+                if (tessellationEnabled()) {
+                    shaderJobs.push_back({kMeshletStreamShaderModuleName, kMeshletStreamFragmentEntryPoint, false, &streamToonOverlayFragmentShader_, nullptr, false});
+                } else {
+                    streamToonOverlayFragmentShader_.reset();
+                }
+            } else {
+                streamToonOverlayMeshShader_.reset();
+                streamToonOverlayFragmentShader_.reset();
+                streamToonOverlayPipeline_.reset();
             }
             shaderJobs.push_back({kMeshletStreamShaderModuleName, kMeshletStreamCullResetEntryPoint, false, &streamCullResetShader_});
             shaderJobs.push_back({kMeshletStreamShaderModuleName, kMeshletStreamInstanceCullEntryPoint, false, &streamInstanceCullShader_});
@@ -1907,6 +1958,34 @@ private:
                 log += resultMessage(
                     "createGraphicsPipeline(VisibilityBufferPass stream OIT)",
                     result);
+                log += '\n';
+                return result ? makeError(Error::Failure) : result;
+            }
+        }
+        if (streamEnabled_ && toonFeatureOverlayEnabled()) {
+            ShaderModule* overlayFrag = streamToonOverlayFragmentShader_ != nullptr
+                ? streamToonOverlayFragmentShader_.get()
+                : streamFragmentShader_.get();
+            GraphicsPipelineDesc overlayPipelineDesc{
+                .meshShader = {streamToonOverlayMeshShader_.get()},
+                .fragmentShader = {overlayFrag},
+                .colorFormats = {Format::R32Uint},
+                .colorAttachmentCount = 1u,
+                .depthStencilFormat = Format::D32Sfloat,
+                .rasterization = RasterizationState{
+                    .cullMode = CullMode::None,
+                    .frontFace = FrontFace::CounterClockwise,
+                },
+                .depthStencil = DepthStencilState{
+                    .depthTestEnable = true,
+                    .depthWriteEnable = true,
+                    .depthCompareOp = depthCompareOp(),
+                },
+                .usesBindlessHeap = true,
+            };
+            result = ShaderRegistry::instance().getGraphicsPipeline(device, overlayPipelineDesc).transform([&](auto rhiValue) { streamToonOverlayPipeline_ = std::move(rhiValue); });
+            if (!result || streamToonOverlayPipeline_ == nullptr) {
+                log += resultMessage("createGraphicsPipeline(VisibilityBufferPass stream toon overlay)", result);
                 log += '\n';
                 return result ? makeError(Error::Failure) : result;
             }
@@ -3169,6 +3248,57 @@ private:
             oitCommands.endRendering();
             oitCommands.endDebugLabel();
         }
+        if (toonFeatureOverlayEnabled() && streamToonOverlayPipeline_ != nullptr) {
+            const auto overlayVis = context.outputTexture("toonOverlayVisibility");
+            const auto overlayDepth = context.outputTexture("toonOverlayDepth");
+            if (overlayVis.valid() && overlayDepth.valid() &&
+                overlayVis.view() != nullptr && overlayDepth.view() != nullptr) {
+                CommandBuffer& overlayCommands = context.commandBuffer();
+                auto overlayProfile = context.profileScope(
+                    overlayCommands, phase == GPUSceneCullPhase::Early ? "ToonOverlay early" : "ToonOverlay late");
+                overlayCommands.beginDebugLabel({.name = "Visibility Toon Overlay: eye/brow/lash capture"});
+                const LoadOp overlayLoad = (phase == GPUSceneCullPhase::Early) ? LoadOp::Clear : LoadOp::Load;
+                const RenderingAttachmentDesc overlayColorAttachment{
+                    .view = overlayVis.view(),
+                    .layout = TextureLayout::ColorAttachment,
+                    .loadOp = overlayLoad,
+                    .storeOp = StoreOp::Store,
+                    .clearColor = ColorValue{0.0f, 0.0f, 0.0f, 0.0f},
+                };
+                const RenderingAttachmentDesc overlayDepthAttachment{
+                    .view = overlayDepth.view(),
+                    .layout = TextureLayout::DepthStencilAttachment,
+                    .loadOp = overlayLoad,
+                    .storeOp = StoreOp::Store,
+                    .clearDepth = depthClearValue(),
+                };
+                if (auto rendering = overlayCommands.beginRendering(RenderingDesc{
+                    .renderArea = renderArea,
+                    .colorAttachments = {&overlayColorAttachment, 1},
+                    .depthStencilAttachment = &overlayDepthAttachment,
+                }); !rendering) { return rendering; }
+                if (hasToonOverlayMaterials_) {
+                    if (auto r = overlayCommands.setViewport(Viewport{
+                        .x = 0.0f,
+                        .y = 0.0f,
+                        .width = static_cast<float>(frameWidth_),
+                        .height = static_cast<float>(frameHeight_),
+                        .minDepth = 0.0f,
+                        .maxDepth = 1.0f,
+                    }); !r) { return r; }
+                    overlayCommands.setScissor(renderArea);
+                    if (auto r = overlayCommands.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !r) { return r; }
+                    if (auto r = overlayCommands.bindExecution(streamToonOverlayPipeline_->execution(), &push, sizeof(push)); !r) { return r; }
+                    if (prebin) {
+                        if (auto r = (hybridRasterizer_->clusterArguments()).slice({0, 12}).and_then([&](const auto& bufferSlice) { return overlayCommands.drawMeshTasksIndirect(bufferSlice); }); !r) { return r; }
+                    } else {
+                        if (auto r = streamRuntime_->cmdDrawMeshTasks(overlayCommands, false); !r) { return r; }
+                    }
+                }
+                overlayCommands.endRendering();
+                overlayCommands.endDebugLabel();
+            }
+        }
         return {};
     }
 
@@ -4164,6 +4294,8 @@ private:
     std::unique_ptr<ShaderModule> streamOitClearShader_;
     std::unique_ptr<ShaderModule> streamOitMeshShader_;
     std::unique_ptr<ShaderModule> streamOitFragmentShader_;
+    std::unique_ptr<ShaderModule> streamToonOverlayMeshShader_;
+    std::unique_ptr<ShaderModule> streamToonOverlayFragmentShader_;
     std::unique_ptr<ShaderModule> streamCullResetShader_;
     std::unique_ptr<ShaderModule> streamInstanceCullShader_;
     std::unique_ptr<GraphicsPipeline> compositePipeline_;
@@ -4175,6 +4307,9 @@ private:
     std::unique_ptr<GraphicsPipeline> streamVisibilityPipeline_;
     std::unique_ptr<ComputePipeline> streamOitClearPipeline_;
     std::unique_ptr<GraphicsPipeline> streamOitPipeline_;
+    std::unique_ptr<GraphicsPipeline> streamToonOverlayPipeline_;
+    bool compiledToonFeatureOverlay_ = false;
+    bool hasToonOverlayMaterials_ = false;
     ResourceLease streamOitHeadHandle_;
     ResourceLease streamOitNodesHandle_;
     std::unique_ptr<ComputePipeline> streamCullResetPipeline_;

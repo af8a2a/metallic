@@ -1668,6 +1668,7 @@ ScenePathTraceGPUMaterial makeMaterial(
         "diffuseTransmissionColorTexture");
     gpuMaterial.specularTexture = makeTextureInfo(material.specularTexture, "specularTexture");
     gpuMaterial.specularColorTexture = makeTextureInfo(material.specularColorTexture, "specularColorTexture");
+    gpuMaterial.terrainLayerBinding[2] = material.toonSurfaceMask & 0xffu;
     return gpuMaterial;
 }
 

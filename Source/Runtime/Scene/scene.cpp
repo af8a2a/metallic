@@ -5333,6 +5333,7 @@ bool materialPropertiesEqual(const RenderMaterial& lhs, const RenderMaterial& rh
         lhs.thinFabricGrazing == rhs.thinFabricGrazing && lhs.thinFabricDenier == rhs.thinFabricDenier &&
         lhs.doubleSided == rhs.doubleSided &&
         lhs.decalReceiverMask == rhs.decalReceiverMask &&
+        lhs.toonSurfaceMask == rhs.toonSurfaceMask &&
         lhs.normalTextureScale == rhs.normalTextureScale && lhs.occlusionTextureStrength == rhs.occlusionTextureStrength &&
         lhs.specularFactor == rhs.specularFactor && sameColor(lhs.specularColorFactor, rhs.specularColorFactor) &&
         lhs.unlit == rhs.unlit &&
@@ -5391,6 +5392,7 @@ bool validMaterialProperties(const RenderMaterial& properties)
         (properties.alphaMode == "OPAQUE" || properties.alphaMode == "MASK" || properties.alphaMode == "BLEND") &&
         std::isfinite(properties.thinFabricGrazing) && properties.thinFabricGrazing >= 0.0f && properties.thinFabricGrazing <= 4.0f &&
         std::isfinite(properties.thinFabricDenier) && properties.thinFabricDenier >= 0.0f && properties.thinFabricDenier <= 120.0f &&
+        properties.toonSurfaceMask <= 255u &&
         std::isfinite(properties.normalTextureScale) && unit(properties.occlusionTextureStrength) &&
         unit(properties.specularFactor) && color(properties.specularColorFactor) &&
         std::isfinite(properties.displacementMagnitude) && unit(properties.displacementCenter) &&
@@ -5439,6 +5441,7 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
     current.thinFabricDenier = properties.thinFabricDenier;
     current.doubleSided = properties.doubleSided;
     current.decalReceiverMask = properties.decalReceiverMask;
+    current.toonSurfaceMask = properties.toonSurfaceMask;
     current.normalTextureScale = properties.normalTextureScale;
     current.displacementMagnitude = properties.displacementMagnitude;
     current.displacementCenter = properties.displacementCenter;

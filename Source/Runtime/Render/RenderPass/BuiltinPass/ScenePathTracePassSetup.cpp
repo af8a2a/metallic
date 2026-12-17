@@ -152,6 +152,12 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
             reflection.addBufferInput("oitNodes", "Optional ALPHA_BLEND OIT per-pixel linked-list nodes (16 B/node) from VBuffer")
                 .buffer(0, 16u).storageRead().setOptional();
         }
+        if (boolProperty(properties(), "shadeToonOverlay", false)) {
+            reflection.addTextureInput("toonOverlayVisibility", "Optional nearest eye/eyebrow/eyelash visibility ID from VBuffer")
+                .sampledRead().setOptional().format = Format::R32Uint;
+            reflection.addTextureInput("toonOverlayDepth", "Optional reversed-Z depth of nearest toon overlay feature")
+                .sampledRead().setOptional().format = Format::D32Sfloat;
+        }
     }
     auto& color = reflection.addTextureOutput("color", visibilityDeferred_ ? "OpenPBR deferred physical HDR" :
         (realtime_ ? "Real-time physical lighting and SH GI" : "Path-traced glTF scene"))
@@ -182,6 +188,12 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
         reflection.addTextureOutput("alphaBlendMask", "Per-pixel stochastic ALPHA_BLEND coverage flag for upscaler anti-ghosting")
             .storageWrite().format = Format::R8Unorm;
     }
+    if (visibilityDeferred_ && boolProperty(properties(), "exportToonSurfaceMask", false)) {
+        auto& toonMask = reflection.addTextureOutput("toonSurfaceMask", "Per-pixel packed 8-bit stylized toon surface class/flag/outline group")
+            .storageReadWrite();
+        toonMask.format = Format::R8Uint;
+        toonMask.usage = toonMask.usage | TextureUsageBits::Sampled;
+    }
     if (visibilityDeferred_ && boolProperty(properties(), "exportLumenReceivers", false)) {
         for (const auto& receiver : lumenReceiverOutputs(properties())) {
             reflection.addTextureOutput(receiver.name, receiver.description).storageWrite().format = receiver.format;
@@ -205,6 +217,13 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
             .storageWrite();
         transparentDepth.format = Format::R32Sfloat;
         transparentDepth.usage = transparentDepth.usage | TextureUsageBits::Sampled;
+    }
+    if (visibilityDeferred_ && boolProperty(properties(), "shadeToonOverlay", false)) {
+        auto& toonOverlayLayer = reflection.addTextureOutput("toonOverlayLayer", "Shaded HDR eye/eyebrow/eyelash radiance (RGB) + feature class code (A) occluded behind bangs")
+            .storageWrite();
+        toonOverlayLayer.format = Format::RGBA16Sfloat;
+        toonOverlayLayer.colorEncoding = DisplayColorEncoding::SceneLinear;
+        toonOverlayLayer.usage = toonOverlayLayer.usage | TextureUsageBits::Sampled;
     }
     if (exportGuides) {
         reflection.addTextureOutput("albedo", "DLSS-RR diffuse albedo guide")
@@ -504,6 +523,8 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
             compiledExportLumenReceivers_ != boolProperty(properties(), "exportLumenReceivers", false) ||
             compiledExportSubsurfaceBuffers_ != boolProperty(properties(), "exportSubsurfaceBuffers", false) ||
             compiledShadeOitAlphaBlend_ != boolProperty(properties(), "shadeOitAlphaBlend", false) ||
+            compiledExportToonSurfaceMask_ != boolProperty(properties(), "exportToonSurfaceMask", false) ||
+            compiledShadeToonOverlay_ != boolProperty(properties(), "shadeToonOverlay", false) ||
             compiledRetainEnvironmentDiffuse_ != boolProperty(properties(), "retainEnvironmentDiffuse", false) ||
             compiledExportLumenPreviousPosition_ != boolProperty(properties(), "exportLumenPreviousPosition", false) ||
             compiledExportLumenDiffuseAlbedo_ != boolProperty(properties(), "exportLumenDiffuseAlbedo", false) ||

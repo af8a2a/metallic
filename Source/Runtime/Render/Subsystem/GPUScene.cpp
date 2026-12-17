@@ -239,6 +239,7 @@ uint64_t materialFingerprint(const scene::RenderMaterial& material, const float4
     hashString(hash, material.alphaMode);
     hashValue(hash, material.thinFabricGrazing);
     hashValue(hash, material.thinFabricDenier);
+    hashValue(hash, material.toonSurfaceMask);
     // Presence affects opaque promotion. Parameter edits and replacements of an
     // existing program retain the bucket and do not require geometry rebuilds.
     hashValue(hash, !material.valueProgram.empty());

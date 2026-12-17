@@ -23,8 +23,12 @@ const char* closureOpName(const MaterialClosureNode& node)
 {
     if (node.op == MaterialClosureOp::Slab) {
         if (node.dielectricCoat) { return "DielectricCoat"; }
-        if (static_cast<uint32_t>(std::lround(node.slab.fuzzColor[3])) == kSlabCustomKernelOrenNayar) {
+        const uint32_t customKernel = static_cast<uint32_t>(std::lround(node.slab.fuzzColor[3]));
+        if (customKernel == kSlabCustomKernelOrenNayar) {
             return "CustomClosure:OrenNayar";
+        }
+        if (customKernel == kSlabCustomKernelStylizedToon) {
+            return "CustomClosure:StylizedToon";
         }
         return "Slab";
     }

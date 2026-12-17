@@ -1,0 +1,444 @@
+{
+  "version": 4,
+  "sources": [
+    {
+      "id": "main",
+      "path": "../../../Characters/Gemini/Gemini.glb"
+    },
+    {
+      "id": "toonHair",
+      "path": "../../../Characters/Gemini/Toon/GeminiToonHair.glb"
+    },
+    {
+      "id": "studio",
+      "path": "../../../Characters/Gemini/Studio.glb"
+    }
+  ],
+  "nodes": [],
+  "materials": [
+    {
+      "sourceId": "main",
+      "materialIndex": 0,
+      "sourceName": "Gemini_Skin",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonHeadSkin.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 25
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 1,
+      "sourceName": "Gemini_SkinBody",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonBodySkin.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 26
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 2,
+      "sourceName": "Gemini_Gloves",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonGloves.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 56
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 3,
+      "sourceName": "Gemini_Velour",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonVelour.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 56
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 4,
+      "sourceName": "Gemini_Pearl",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Stockings.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 88
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 5,
+      "sourceName": "Gemini_Gilt",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Gilt.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 120
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 6,
+      "sourceName": "Gemini_Ivory",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Ivory.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 120
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 7,
+      "sourceName": "Gemini_Iolite",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Iolite.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 120
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 8,
+      "sourceName": "Gemini_Satin",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonSatin.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 72
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 11,
+      "sourceName": "Gemini_IrisSilk",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonIrisSilk.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 72
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 12,
+      "sourceName": "Gemini_Lace",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Lace.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 8
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 13,
+      "sourceName": "Gemini_CorsetInset",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonCorsetInset.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 72
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 14,
+      "sourceName": "Gemini_Lilac",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonLilac.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 72
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 15,
+      "sourceName": "Gemini_Train",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonTrain.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 72
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 16,
+      "sourceName": "Gemini_Tail",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Tail.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 136
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 18,
+      "sourceName": "Gemini_Boot",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Boot.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 104
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 21,
+      "sourceName": "Gemini_Eyes",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Eye.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 11
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 22,
+      "sourceName": "Gemini_Ears",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/Ears.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 136
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 23,
+      "sourceName": "Gemini_EarFluff",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Materials/EarFluff.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 8
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 19,
+      "sourceName": "Gemini_Liner",
+      "properties": {
+        "toonSurfaceMask": 11
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 24,
+      "sourceName": "Gemini_HairCap",
+      "properties": {
+        "baseColorFactor": [
+          0.46,
+          0.34,
+          0.72,
+          1.0
+        ],
+        "roughnessFactor": 0.45,
+        "toonSurfaceMask": 47
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 0,
+      "sourceName": "Toon_Bangs",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonBangs.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 46
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 1,
+      "sourceName": "Toon_BackHair",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonBackHair.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 47
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 2,
+      "sourceName": "Toon_Eyebrows",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonEyebrow.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 12
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 3,
+      "sourceName": "Toon_Eyelashes",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonEyelash.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 13
+      }
+    }
+  ],
+  "world": {
+    "environment": {
+      "enabled": true,
+      "path": "../../WhiteStudio02/white_studio_02_4k.exr",
+      "colorSpace": "lin_rec709",
+      "intensity": 0.6,
+      "rotationDegrees": 270.0,
+      "visible": true
+    },
+    "lighting": {
+      "exposureEV100": 0.0,
+      "autoExposure": {
+        "enabled": false,
+        "minEV100": -10.0,
+        "maxEV100": 20.0,
+        "compensation": 0.0,
+        "lowPercent": 70.0,
+        "highPercent": 90.0,
+        "histogramMinEV100": -10.0,
+        "histogramMaxEV100": 20.0,
+        "speedUp": 3.0,
+        "speedDown": 1.0,
+        "transitionDistance": 1.5
+      },
+      "lights": [
+        {
+          "type": "spot",
+          "name": "Warm Hair & Shoulder Rim Spot",
+          "position": [
+            1.28,
+            2.25,
+            -1.75
+          ],
+          "direction": [
+            -0.46,
+            -0.44,
+            0.77
+          ],
+          "color": [
+            1.0,
+            0.91,
+            0.78
+          ],
+          "intensity": 4.5,
+          "intensityUnit": "candela",
+          "range": 10.5,
+          "innerConeAngle": 0.42,
+          "outerConeAngle": 0.88,
+          "enabled": true
+        }
+      ],
+      "rectLights": [
+        {
+          "name": "Studio Full-Body Key Softbox",
+          "position": [
+            1.5,
+            1.92,
+            2.28
+          ],
+          "direction": [
+            -0.47,
+            -0.24,
+            -0.85
+          ],
+          "color": [
+            1.0,
+            0.975,
+            0.94
+          ],
+          "width": 1.6,
+          "height": 2.15,
+          "luminance": 5.9,
+          "range": 12.0,
+          "enabled": true
+        },
+        {
+          "name": "Studio Soft Fill Softbox",
+          "position": [
+            -1.62,
+            1.48,
+            2.02
+          ],
+          "direction": [
+            0.57,
+            -0.07,
+            -0.82
+          ],
+          "color": [
+            0.95,
+            0.96,
+            1.0
+          ],
+          "width": 1.7,
+          "height": 2.05,
+          "luminance": 1.35,
+          "range": 12.0,
+          "enabled": true
+        },
+        {
+          "name": "Studio Cool Rim Softbox",
+          "position": [
+            -1.58,
+            1.62,
+            -1.85
+          ],
+          "direction": [
+            0.59,
+            -0.24,
+            0.77
+          ],
+          "color": [
+            0.84,
+            0.9,
+            1.0
+          ],
+          "width": 1.38,
+          "height": 1.85,
+          "luminance": 3.0,
+          "range": 12.0,
+          "enabled": true
+        }
+      ]
+    },
+    "grooms": []
+  }
+}

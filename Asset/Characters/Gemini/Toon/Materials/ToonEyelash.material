@@ -1,0 +1,21 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Materials/OpenPBR.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "baseColor": [
+      0.055,
+      0.035,
+      0.085
+    ],
+    "metalness": 0.0,
+    "roughness": 0.52,
+    "specularWeight": 0.3,
+    "ior": 1.44
+  }
+}

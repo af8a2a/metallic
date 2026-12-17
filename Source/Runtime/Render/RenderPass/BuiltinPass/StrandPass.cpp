@@ -5,16 +5,22 @@
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/ScreenSpaceSubsurfaceParameters.h"
+#include "Runtime/Render/Core/ToonFaceCompositeParameters.h"
+#include "Runtime/Render/Core/StylizedOutlineParameters.h"
 #include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
+#include "Runtime/Render/Material/SceneMaterialData.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenTraceHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/SceneLightResources.h"
+#include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
+#include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 #include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/StrandAsset.h"
@@ -3008,6 +3014,10 @@ public:
                                 .sampledRead()
                                 .setOptional();
         strandDepth.format = Format::R32Sfloat;
+        auto& toonMask = r.addTextureInput("toonSurfaceMask", "Optional packed 8-bit stylized toon surface mask to bypass coarse opaque DOM shadow on stylized characters")
+                             .sampledRead()
+                             .setOptional();
+        toonMask.format = Format::R8Uint;
 
         auto& outColor = r.addTextureOutput("color", "HDR opaque scene with Separable Burley SSS, hair-shadow bleed, and backlit translucency")
                              .storageReadWrite()
@@ -3148,6 +3158,7 @@ public:
         auto sceneDepth = context.inputTexture("sceneDepth");
         auto diffuseAlbedo = context.inputTexture("diffuseAlbedo");
         auto strandDepth = context.inputTexture("strandDepth");
+        auto toonSurfaceMask = context.inputTexture("toonSurfaceMask");
 
         const bool hasHairDom = strandFrame.valid() && domDepth.valid() && domOpacity.valid();
         const bool hasOpaqueDom = strandFrame.valid() && opaqueDomDepth.valid();
@@ -3156,6 +3167,7 @@ public:
         const bool hasSceneDepth = strandFrame.valid() && sceneDepth.valid();
         const bool hasDiffuseAlbedo = diffuseAlbedo.valid();
         const bool hasStrandDepth = strandFrame.valid() && strandDepth.valid();
+        const bool hasToonSurfaceMask = toonSurfaceMask.valid() && toonSurfaceMask.view() != nullptr;
 
         // Compute vertical focal length in pixels from active camera projection (fallback to 38 deg vertical FOV)
         float projScale = 0.5f * float(height) / std::tan(38.0f * 0.5f * std::numbers::pi_v<float> / 180.0f);
@@ -3182,7 +3194,8 @@ public:
                      (hasShortRangeAO ? kSSSFlagHasShortRangeAO : 0u) |
                      (hasSceneDepth ? kSSSFlagHasSceneDepth : 0u) |
                      (hasDiffuseAlbedo ? kSSSFlagHasDiffuseAlbedo : 0u) |
-                     (hasStrandDepth ? kSSSFlagHasStrandDepth : 0u);
+                     (hasStrandDepth ? kSSSFlagHasStrandDepth : 0u) |
+                     (hasToonSurfaceMask ? kSSSFlagHasToonSurfaceMask : 0u);
 
         if (strandFrame.valid()) {
             base.strandFrame = writer.bufferSpan<StrandFrame>(strandFrame.buffer());
@@ -3210,6 +3223,9 @@ public:
         }
         if (hasStrandDepth) {
             base.strandDepth = writer.sampledImageHandle(strandDepth.view());
+        }
+        if (hasToonSurfaceMask) {
+            base.toonSurfaceMask = writer.sampledImageHandle(toonSurfaceMask.view());
         }
         base.tileMask = writer.bufferSpan<uint32_t>(tileMask.buffer);
 
@@ -3311,6 +3327,9 @@ public:
         if (hasStrandDepth) {
             prepUses.push_back({"strandDepth", Access::TextureSampleRead});
         }
+        if (hasToonSurfaceMask) {
+            prepUses.push_back({"toonSurfaceMask", Access::TextureSampleRead});
+        }
 
         const std::vector<RenderGraphStageUse> blurHUses{
             {kDiffAName, Access::TextureSampleRead},
@@ -3365,6 +3384,8 @@ private:
     ComputeKernel burleyVCompositeKernel_;
     HistoryResourceManager history_;
 };
+#include "ToonFaceCompositePass.inl"
+#include "StylizedOutlinePass.inl"
 } // namespace
 std::unique_ptr<RenderGraphPass> createStrandVisibilityPass()
 {
@@ -3381,5 +3402,13 @@ std::unique_ptr<RenderGraphPass> createStrandTemporalResolvePass()
 std::unique_ptr<RenderGraphPass> createScreenSpaceSubsurfacePass()
 {
     return std::make_unique<ScreenSpaceSubsurfacePass>();
+}
+std::unique_ptr<RenderGraphPass> createToonFaceCompositePass()
+{
+    return std::make_unique<ToonFaceCompositePass>();
+}
+std::unique_ptr<RenderGraphPass> createStylizedOutlinePass()
+{
+    return std::make_unique<StylizedOutlinePass>();
 }
 } // namespace metallic::render::builtin_pass

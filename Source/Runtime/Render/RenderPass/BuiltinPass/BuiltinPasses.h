@@ -43,6 +43,8 @@ std::unique_ptr<RenderGraphPass> createStrandVisibilityPass();
 std::unique_ptr<RenderGraphPass> createStrandLightingPass();
 std::unique_ptr<RenderGraphPass> createStrandTemporalResolvePass();
 std::unique_ptr<RenderGraphPass> createScreenSpaceSubsurfacePass();
+std::unique_ptr<RenderGraphPass> createToonFaceCompositePass();
+std::unique_ptr<RenderGraphPass> createStylizedOutlinePass();
 std::unique_ptr<RenderGraphPass> createShellFurVisibilityPass();
 std::unique_ptr<RenderGraphPass> createShellFurLightingPass();
 std::unique_ptr<RenderGraphPass> createShellFurBlendPass();

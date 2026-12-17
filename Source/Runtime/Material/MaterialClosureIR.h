@@ -13,10 +13,13 @@ enum class MaterialClosureOp : uint32_t { Slab, Mix, Layer };
 enum class MaterialClosureFamily : uint32_t { SingleSlabClosure, DualSlabClosure, OpenPBRCompositeClosure };
 
 // Audited GPU closure kernel IDs carried in MaterialSlabRecord::fuzzColor[3].
-// 0 = standard Slab (Lambert + anisotropic GGX + Charlie fuzz); 1 = Fujii Oren-Nayar rough diffuse.
+// 0 = standard Slab (Lambert + anisotropic GGX + Charlie fuzz);
+// 1 = Fujii Oren-Nayar rough diffuse;
+// 2 = StylizedToon (2/3-band cel ramp + warm terminator + view-driven hair angel-ring + rim).
 inline constexpr uint32_t kSlabCustomKernelNone = 0u;
 inline constexpr uint32_t kSlabCustomKernelOrenNayar = 1u;
-inline constexpr uint32_t kSlabCustomKernelMax = kSlabCustomKernelOrenNayar;
+inline constexpr uint32_t kSlabCustomKernelStylizedToon = 2u;
+inline constexpr uint32_t kSlabCustomKernelMax = kSlabCustomKernelStylizedToon;
 
 // Physical Substrate-like Slab record (80 bytes, 5 x float4, std430-aligned).
 // Default values form a pure Lambertian diffuse slab (f0 = f90 = 0, fuzzWeight = 0)

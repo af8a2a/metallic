@@ -19,10 +19,12 @@
           "zfar": 100.0
         },
         "visualization": "none",
+        "enableClusterRtx": true,
         "autoLod": false,
         "lodLevel": 0,
         "temporalJitter": true,
-        "oitAlphaBlend": true
+        "oitAlphaBlend": true,
+        "toonFeatureOverlay": true
       }
     },
     {
@@ -40,7 +42,9 @@
         "exportLumenPreviousPosition": true,
         "exportLumenDiffuseAlbedo": true,
         "exportSubsurfaceBuffers": true,
-        "shadeOitAlphaBlend": true
+        "shadeOitAlphaBlend": true,
+        "exportToonSurfaceMask": true,
+        "shadeToonOverlay": true
       }
     },
     {
@@ -276,6 +280,54 @@
       }
     },
     {
+      "id": 24,
+      "name": "ToonFaceComposite",
+      "type": "ToonFaceCompositePass",
+      "position": { "x": 1490, "y": 180 },
+      "properties": {
+        "enabled": true,
+        "bangsShadowEnabled": true,
+        "bangsShadowMode": 0,
+        "useSceneKeyLight": true,
+        "bangsShadowRaySamples": 8,
+        "bangsShadowConeDegrees": 2.6,
+        "bangsShadowMinElevation": 0.30,
+        "bangsShadowRayBiasM": 0.0018,
+        "bangsShadowMaxRayDistM": 0.14,
+        "bangsShadowOffsetM": 0.016,
+        "bangsShadowMaxDepthDeltaM": 0.085,
+        "bangsShadowSoftnessPx": 1.15,
+        "bangsShadowStrength": 0.82,
+        "bangsShadowMinPx": 2.0,
+        "bangsShadowMaxPx": 22.0,
+        "bangsShadowTint": [0.68, 0.48, 0.60],
+        "seeThroughEnabled": true,
+        "seeThroughMaxDepthDeltaM": 0.085,
+        "eyeSeeThrough": 0.36,
+        "eyebrowSeeThrough": 0.64,
+        "eyelashSeeThrough": 0.78
+      }
+    },
+    {
+      "id": 25,
+      "name": "StylizedOutline",
+      "type": "StylizedOutlinePass",
+      "position": { "x": 1525, "y": 180 },
+      "properties": {
+        "enabled": true,
+        "outlineWidthPx": 1.48,
+        "faceWidthScale": 0.56,
+        "outlineOpacity": 0.90,
+        "distanceRefM": 1.65,
+        "depthThreshold": 0.013,
+        "normalThreshold": 0.54,
+        "groupEdgeStrength": 0.84,
+        "colorDarken": 0.18,
+        "skinInkBias": [0.24, 0.105, 0.125],
+        "clothInkBias": [0.135, 0.085, 0.245]
+      }
+    },
+    {
       "id": 15,
       "name": "Fiber",
       "type": "StrandLightingPass",
@@ -385,6 +437,8 @@
     { "id": 100, "src": "VBuffer.domain", "dst": "Deferred.domain" },
     { "id": 127, "src": "VBuffer.oitHead", "dst": "Deferred.oitHead" },
     { "id": 128, "src": "VBuffer.oitNodes", "dst": "Deferred.oitNodes" },
+    { "id": 139, "src": "VBuffer.toonOverlayVisibility", "dst": "Deferred.toonOverlayVisibility" },
+    { "id": 140, "src": "VBuffer.toonOverlayDepth", "dst": "Deferred.toonOverlayDepth" },
 
     { "id": 4, "src": "DeformScalp.scalpVertices", "dst": "SimGuides.scalpVertices" },
     { "id": 5, "src": "DeformScalp.scalpVertices", "dst": "InterpStrands.scalpVertices" },
@@ -490,8 +544,24 @@
     { "id": 118, "src": "Strands.domDepth", "dst": "SkinSSS.domDepth" },
     { "id": 119, "src": "Strands.domOpacity", "dst": "SkinSSS.domOpacity" },
     { "id": 120, "src": "Strands.opaqueDomDepth", "dst": "SkinSSS.opaqueDomDepth" },
+    { "id": 154, "src": "Deferred.toonSurfaceMask", "dst": "SkinSSS.toonSurfaceMask" },
 
-    { "id": 77, "src": "SkinSSS.color", "dst": "Fiber.opaqueColor" },
+    { "id": 141, "src": "SkinSSS.color", "dst": "ToonFaceComposite.sourceColor" },
+    { "id": 142, "src": "VBuffer.depth", "dst": "ToonFaceComposite.sceneDepth" },
+    { "id": 143, "src": "Deferred.toonSurfaceMask", "dst": "ToonFaceComposite.toonSurfaceMask" },
+    { "id": 144, "src": "Deferred.toonOverlayLayer", "dst": "ToonFaceComposite.toonOverlayLayer" },
+    { "id": 145, "src": "VBuffer.toonOverlayDepth", "dst": "ToonFaceComposite.toonOverlayDepth" },
+    { "id": 151, "src": "Deferred.lumenPosition", "dst": "ToonFaceComposite.scenePosition" },
+    { "id": 152, "src": "Deferred.lumenNormal", "dst": "ToonFaceComposite.sceneNormal" },
+    { "id": 153, "src": "VBuffer.accelerationStructure", "dst": "ToonFaceComposite.accelerationStructure" },
+
+    { "id": 146, "src": "ToonFaceComposite.color", "dst": "StylizedOutline.sourceColor" },
+    { "id": 147, "src": "VBuffer.depth", "dst": "StylizedOutline.sceneDepth" },
+    { "id": 148, "src": "Deferred.toonSurfaceMask", "dst": "StylizedOutline.toonSurfaceMask" },
+    { "id": 149, "src": "Deferred.lumenNormal", "dst": "StylizedOutline.sceneNormal" },
+    { "id": 150, "src": "Deferred.lumenDiffuseAlbedo", "dst": "StylizedOutline.diffuseAlbedo" },
+
+    { "id": 77, "src": "StylizedOutline.color", "dst": "Fiber.opaqueColor" },
     { "id": 78, "src": "VBuffer.depth", "dst": "Fiber.opaqueDepth" },
     { "id": 101, "src": "Deferred.motionVectors", "dst": "Fiber.opaqueMotion" },
     { "id": 79, "src": "InterpStrands.segments", "dst": "Fiber.segments" },

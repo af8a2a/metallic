@@ -1,0 +1,296 @@
+#language slang 2026
+module StylizedOutline;
+import ShaderCore;
+import Material;
+using Metallic;
+using Metallic.Material;
+#include "../../../Source/Runtime/Render/Core/StylizedOutlineParameters.h"
+import ParameterRoot;
+
+float outlineRevZToLinearZ(StylizedOutlineParams p, float revZ)
+{
+    float zNear = p.camFwd.w;
+    float zFar  = p.camEye.w;
+    if ((p.flags & kStylizedOutlineFlagOrtho) != 0u) {
+        return lerp(zFar, zNear, revZ);
+    }
+    return (zNear * zFar) / max(zNear + revZ * (zFar - zNear), 1e-6);
+}
+
+bool isExemptFaceFeature(uint surfaceClass)
+{
+    return surfaceClass >= kToonSurfaceClassEyeLiner && surfaceClass <= kToonSurfaceClassEyelash;
+}
+
+float3 computeCameraViewDir(StylizedOutlineParams p, uint2 px)
+{
+    float2 ndc = ((float2(px) + 0.5) / float2(max(p.width, 1u), max(p.height, 1u))) * 2.0 - 1.0;
+    if ((p.flags & kStylizedOutlineFlagOrtho) != 0u) {
+        return normalize(-p.camFwd.xyz);
+    }
+    // Screen +Y is downward (-camUp), screen +X is +camRight.
+    float3 rayDir = p.camFwd.xyz + p.camRight.xyz * (ndc.x * p.camRight.w) - p.camUp.xyz * (ndc.y * p.camUp.w);
+    return normalize(-rayDir);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
+{
+    StylizedOutlineParams p = getParameters<StylizedOutlineParams>();
+    uint2 px = tid.xy;
+    if (px.x >= p.width || px.y >= p.height) {
+        return;
+    }
+
+    float4 src = resolveUniform(p.sourceColor).Load(int3(px, 0));
+    float3 color = max(src.rgb, float3(0.0));
+
+    if ((p.flags & kStylizedOutlineFlagEnabled) == 0u) {
+        resolveUniform(p.outColor)[px] = float4(color, src.a);
+        return;
+    }
+
+    uint centerMask = resolveUniform(p.toonSurfaceMask).Load(int3(px, 0));
+    uint centerGroup = (centerMask >> kToonSurfaceOutlineShift) & 0xFu;
+    uint centerClass = centerMask & kToonSurfaceClassMask;
+
+    // Fast zero-overhead passthrough for photoreal scenes, background sky/studio,
+    // and outline-exempt facial features (Eyes, Liner, Eyebrows, Eyelashes, Lace, EarFluff).
+    if (centerGroup == kToonOutlineGroupDisabled || isExemptFaceFeature(centerClass)) {
+        resolveUniform(p.outColor)[px] = float4(color, src.a);
+        return;
+    }
+
+    float centerRevZ = resolveUniform(p.sceneDepth).Load(int3(px, 0));
+    if (centerRevZ <= 0.0) {
+        resolveUniform(p.outColor)[px] = float4(color, src.a);
+        return;
+    }
+
+    float zC = outlineRevZToLinearZ(p, centerRevZ);
+    bool hasNormal = (p.flags & kStylizedOutlineFlagHasNormal) != 0u;
+    bool hasAlbedo = (p.flags & kStylizedOutlineFlagHasAlbedo) != 0u;
+
+    float3 nC = float3(0.0);
+    bool nCValid = false;
+    if (hasNormal) {
+        nC = resolveUniform(p.sceneNormal).Load(int3(px, 0)).xyz;
+        float nLen2 = dot(nC, nC);
+        if (nLen2 > 0.25) {
+            nC *= rsqrt(nLen2);
+            nCValid = true;
+        }
+    }
+
+    // Distance-adaptive line width in pixels: crisp hairline on FaceSkin & metallic trims,
+    // refined silhouette weight across closeup / bust / fullbody.
+    float baseWidthPx = p.widthParams.x;
+    float faceWidthScale = p.widthParams.y;
+    float distRefM = max(p.widthParams.z, 0.25);
+    float opacity = saturate(p.widthParams.w);
+    float minWidthPx = max(p.skinInkBias.w, 0.45);
+    float maxWidthPx = max(p.clothInkBias.w, minWidthPx);
+
+    float distScale = clamp(pow(distRefM / max(zC, 0.28), 0.42), 0.72, 1.45);
+    float groupWidthScale = 1.0;
+    float groupOpacityScale = 1.0;
+    bool isFaceSkin = (centerClass == kToonSurfaceClassFaceSkin);
+    bool isBodySkin = (centerClass == kToonSurfaceClassBodySkin);
+    if (isFaceSkin) {
+        groupWidthScale = faceWidthScale;
+        groupOpacityScale = 0.78;
+    } else if (isBodySkin) {
+        groupWidthScale = lerp(faceWidthScale, 1.0, 0.62);
+        groupOpacityScale = 0.88;
+    } else if (centerGroup == kToonOutlineGroupMetal) {
+        groupWidthScale = 0.64;
+        groupOpacityScale = 0.72;
+    } else if (centerGroup == kToonOutlineGroupFur) {
+        groupWidthScale = 0.82;
+        groupOpacityScale = 0.84;
+    } else if (centerGroup == kToonOutlineGroupHair) {
+        groupWidthScale = 0.96;
+        groupOpacityScale = 0.96;
+    }
+
+    float targetWidthPx = clamp(baseWidthPx * distScale * groupWidthScale, minWidthPx, maxWidthPx);
+    float subpixelCoverage = saturate(targetWidthPx);
+    float outerRadiusPx = max(targetWidthPx, 1.0);
+    int outerStep = clamp(int(ceil(outerRadiusPx)), 1, 3);
+
+    // Grazing-angle-aware depth slope estimate so curved cheeks/arms never zebra-stripe.
+    float mPerPx = ((p.flags & kStylizedOutlineFlagOrtho) != 0u)
+        ? (2.0 * p.camUp.w / float(max(p.height, 1u)))
+        : (2.0 * zC * p.camUp.w / float(max(p.height, 1u)));
+    float3 viewDir = computeCameraViewDir(p, px);
+    float ndv = nCValid ? clamp(abs(dot(nC, viewDir)), 0.14, 1.0) : 0.65;
+    float tanGrazing = sqrt(max(1.0 - ndv * ndv, 0.0)) / ndv;
+    float depthThreshRel = max(p.edgeParams.x, 0.002);
+    float normalThresh = clamp(p.edgeParams.y, 0.10, 1.80);
+    float groupEdgeStrength = saturate(p.edgeParams.z);
+
+    // Normal crease lines are strictly enabled on cloth/hair/boots and disabled on skin/metal
+    // so nose bridges, cheeks, clavicles, and gold chains remain ultra-clean.
+    bool allowNormalCrease = hasNormal && nCValid && !isFaceSkin && !isBodySkin &&
+                             (centerGroup != kToonOutlineGroupMetal) &&
+                             (centerGroup != kToonOutlineGroupFur) &&
+                             (centerGroup != kToonOutlineGroupStocking);
+
+    static const int2 kDirs8[8] = {
+        int2( 1,  0), int2(-1,  0), int2( 0,  1), int2( 0, -1),
+        int2( 1,  1), int2(-1,  1), int2( 1, -1), int2(-1, -1),
+    };
+    static const float kDirLen[8] = {
+        1.0, 1.0, 1.0, 1.0,
+        1.41421356, 1.41421356, 1.41421356, 1.41421356,
+    };
+
+    int2 maxCoord = int2(int(p.width) - 1, int(p.height) - 1);
+
+    // Evaluate ring 0 (1-px inner core) and ring 1 (outer extension) independently so
+    // wider target widths NEVER dilute the crisp 1-px core silhouette!
+    float bestEdge = 0.0;
+    float silhouetteBoost = 0.0;
+
+    int ringCount = (outerStep > 1 && targetWidthPx > 1.02) ? 2 : 1;
+
+    [unroll]
+    for (int ring = 0; ring < 2; ++ring) {
+        if (ring >= ringCount) {
+            break;
+        }
+        int stepMul = (ring == 0) ? 1 : outerStep;
+        float ringWeight = (ring == 0)
+            ? 1.0
+            : saturate((targetWidthPx - float(outerStep - 1)) * 0.95);
+        if (ringWeight <= 1e-4) {
+            continue;
+        }
+
+        float rDepthSum = 0.0, rDepthMax = 0.0;
+        float rGroupSum = 0.0, rGroupMax = 0.0;
+        float rNormSum  = 0.0, rNormMax  = 0.0;
+        float rWsum = 0.0;
+
+        [unroll]
+        for (int i = 0; i < 8; ++i) {
+            if (ring == 1 && i >= 4 && targetWidthPx < 1.55) {
+                continue;
+            }
+            int2 nPx = clamp(int2(px) + kDirs8[i] * stepMul, int2(0, 0), maxCoord);
+            float dirWeight = (i < 4) ? 1.0 : 0.72;
+            rWsum += dirWeight;
+
+            uint nMask = resolveUniform(p.toonSurfaceMask).Load(int3(nPx, 0));
+            uint nGroup = (nMask >> kToonSurfaceOutlineShift) & 0xFu;
+            uint nClass = nMask & kToonSurfaceClassMask;
+            float nRevZ = resolveUniform(p.sceneDepth).Load(int3(nPx, 0));
+
+            // 1. Silhouette / Depth-Discontinuity Edge (foreground-owned -> zero DLSS ghosting!)
+            float dEdge = 0.0;
+            float zN = (nRevZ > 0.0) ? outlineRevZToLinearZ(p, nRevZ) : p.camEye.w;
+            if (nRevZ <= 0.0) {
+                dEdge = 1.0;
+                silhouetteBoost = max(silhouetteBoost, ringWeight);
+            } else {
+                float dz = zN - zC;
+                float stepDistPx = kDirLen[i] * float(stepMul);
+                float expectedSlopeDz = stepDistPx * mPerPx * tanGrazing * 1.50;
+                float classDepthMul = isFaceSkin ? 1.30 : (centerGroup == kToonOutlineGroupHair ? 0.85 : 1.0);
+                float dThresh = max(depthThreshRel * zC * classDepthMul, expectedSlopeDz + 0.0070);
+                if (dz > dThresh) {
+                    dEdge = smoothstep(dThresh, dThresh * 2.0, dz);
+                    if (nGroup == kToonOutlineGroupDisabled && dz > 0.18) {
+                        silhouetteBoost = max(silhouetteBoost, dEdge * ringWeight);
+                    }
+                }
+            }
+
+            // 2. Semantic OutlineGroup Boundary Edge (exempt eyes/brows/lashes never halo FaceSkin!)
+            float gEdge = 0.0;
+            if (nGroup != centerGroup && !isExemptFaceFeature(nClass)) {
+                if (zN >= zC - 0.004 || nGroup == kToonOutlineGroupDisabled) {
+                    float seamMul = (nGroup == kToonOutlineGroupDisabled) ? 0.96 : 0.78;
+                    if (isFaceSkin && nClass == kToonSurfaceClassHairBangs) {
+                        seamMul = 0.42;
+                    }
+                    gEdge = seamMul;
+                }
+            }
+
+            // 3. Sharp Geometric Normal Crease Edge (Hair/Cloth pleats only; OFF on skin/metal/fur)
+            float nEdge = 0.0;
+            if (allowNormalCrease && ring == 0 && nGroup == centerGroup && nRevZ > 0.0 && abs(zN - zC) < 0.025) {
+                float3 nN = resolveUniform(p.sceneNormal).Load(int3(nPx, 0)).xyz;
+                float nNLen2 = dot(nN, nN);
+                if (nNLen2 > 0.25) {
+                    nN *= rsqrt(nNLen2);
+                    float nDiff = 1.0 - dot(nC, nN);
+                    if (nDiff > normalThresh) {
+                        nEdge = smoothstep(normalThresh, normalThresh * 1.85, nDiff) * 0.64;
+                    }
+                }
+            }
+
+            rDepthSum += dEdge * dirWeight;
+            rDepthMax = max(rDepthMax, dEdge);
+            rGroupSum += gEdge * dirWeight;
+            rGroupMax = max(rGroupMax, gEdge);
+            rNormSum  += nEdge * dirWeight;
+            rNormMax  = max(rNormMax, nEdge);
+        }
+
+        float invW = 1.0 / max(rWsum, 1e-4);
+        // Blend directional peak with ring coverage for crisp, continuous strokes without noisy dots.
+        float depthSig  = saturate(lerp(rDepthSum * invW * 3.0, rDepthMax, 0.52));
+        float groupSig  = saturate(lerp(rGroupSum * invW * 2.8, rGroupMax, 0.46)) * groupEdgeStrength;
+        float normalSig = saturate(lerp(rNormSum  * invW * 2.8, rNormMax,  0.35));
+
+        float ringEdge = max(depthSig, max(groupSig, normalSig));
+        // Outer ring emphasizes true outer silhouette & strong depth contours (tapered inner seams).
+        float ringScale = (ring == 0) ? 1.0 : (ringWeight * lerp(0.55, 0.92, silhouetteBoost));
+        bestEdge = max(bestEdge, ringEdge * ringScale);
+    }
+
+    float crispEdge = smoothstep(0.18, 0.78, bestEdge);
+    // Give outer character silhouettes slightly fuller ink authority than interior material seams.
+    float effOpacity = saturate(opacity * groupOpacityScale * lerp(0.88, 1.08, silhouetteBoost));
+    float inkAlpha = saturate(crispEdge * subpixelCoverage * effOpacity);
+
+    if (inkAlpha <= 1e-4) {
+        resolveUniform(p.outColor)[px] = float4(color, src.a);
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Chromatic Darkened Ink Coloring (Scene-Linear HDR Multiplicative)
+    // Calibrated in linear light space (~gamma 2.2) so post-ACES2 tonemapping
+    // yields rich warm rose-cocoa skin ink, deep royal-plum hair/cloth ink,
+    // and burnished bronze metallic ink — never pale washed tint or dead black.
+    // ------------------------------------------------------------------------
+    float colorDarken = clamp(p.edgeParams.w, 0.05, 0.75);
+    float3 chromaRef = color;
+    if (hasAlbedo) {
+        float4 alb = resolveUniform(p.diffuseAlbedo).Load(int3(px, 0));
+        if (alb.a > 0.5) {
+            chromaRef = max(alb.rgb, float3(0.01));
+        }
+    }
+    float refLuma = max(dot(chromaRef, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+    float3 normalizedHue = saturate(chromaRef / refLuma);
+    float3 chromaBoosted = lerp(float3(1.0), normalizedHue, 0.48);
+
+    float3 inkBias = p.clothInkBias.rgb;
+    if (isFaceSkin || isBodySkin) {
+        inkBias = p.skinInkBias.rgb;
+    } else if (centerGroup == kToonOutlineGroupMetal) {
+        inkBias = float3(0.24, 0.16, 0.09);
+    }
+
+    float3 inkMultiplier = saturate(inkBias * chromaBoosted * (colorDarken / 0.18));
+    float3 inkColor = color * inkMultiplier;
+    float3 finalColor = lerp(color, inkColor, inkAlpha);
+
+    resolveUniform(p.outColor)[px] = float4(max(finalColor, float3(0.0)), src.a);
+}
