@@ -150,6 +150,16 @@ private:
         result = verify("NRDDenoisePass", properties,
             {{"denoisedDiffuse", unknown}, {"denoisedSpecular", unknown}, {"validation", unknown}});
         if (!result.passed) { return result; }
+        for (const bool roughSpecular : {false, true}) {
+            if (roughSpecular) {
+                result = verify("LumenNRDCompositePass", {{"roughSpecular", true}},
+                    {{"indirectDiffuse", overwrite}, {"roughSpecular", overwrite}, {"color", overwrite}});
+            } else {
+                result = verify("LumenNRDCompositePass", properties,
+                    {{"indirectDiffuse", overwrite}, {"color", overwrite}});
+            }
+            if (!result.passed) { return result; }
+        }
         result = verify("DLSSNRPass", properties, {{"color", unknown}});
         if (!result.passed) { return result; }
 

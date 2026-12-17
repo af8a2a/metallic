@@ -2128,6 +2128,11 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const GIPlaygroundSample sponzaGICompare{"sponza-gi-compare", "Sponza with GI / GI Comparison",
         "Compare path tracing and realtime GI with VSM in the same view.",
         sponzaGIScene, "Pipelines/Samples/sponza_gi_compare.metallic_graph.json"};
+    static const GIPlaygroundSample sponzaGIHWRTReSTIRRelaxCompare{"sponza-gi-hwrt-restir-relax-compare",
+        "Sponza with GI / HWRT ReSTIR vs NRD RELAX",
+        "Side-by-side comparison of pure HWRT ReSTIR (2x2 spiral + enhanced LumenTemporalGatherPass) vs "
+        "full-res passthrough HWRT ReSTIR denoised with NRD RELAX using live viewConstants.",
+        sponzaGIScene, "Pipelines/Samples/sponza_gi_hwrt_restir_relax_compare.metallic_graph.json"};
     static const LumenLargeSceneSample lumenLargeScene;
     static const LumenReflectionSample lumenReflection;
     static const LumenRadianceCacheSample lumenRadianceCache;
@@ -2190,6 +2195,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &sponzaTechnologyShowcaseAdvanced,
         &sponzaGIPathTracing,
         &sponzaGICompare,
+        &sponzaGIHWRTReSTIRRelaxCompare,
         &realtimeLighting,
         &realtimeLightingVSM,
         &realtimeLightingHWRTReSTIR,

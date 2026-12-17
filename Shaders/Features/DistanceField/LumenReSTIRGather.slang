@@ -14,10 +14,16 @@ import LumenHeightFog;
 import LumenRadianceCache;
 import LumenRadianceCacheInterpolation;
 import LumenScreenTrace;
+#if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
+import NRDEncoding;
+#endif
 
 using Metallic;
 using Metallic.ScenePath;
 using Metallic.Lumen;
+#if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
+using Metallic.Interop.NRDEncoding;
+#endif
 
 static const uint kRestirTraceFlagHasWRC      = 1u << 0u;
 static const uint kRestirTraceFlagHeightFog   = 1u << 1u;
@@ -40,6 +46,8 @@ static const uint kRestirUpsampleFlagWriteRoughSpec   = 1u << 1u;
 static const uint kRestirUpsampleFlagWriteVariance    = 1u << 2u;
 static const uint kRestirUpsampleFlagWriteDebug       = 1u << 3u;
 static const uint kRestirUpsampleFlagFastUpdate       = 1u << 4u;
+static const uint kRestirUpsampleFlagHasPrevPos       = 1u << 5u;
+static const uint kRestirUpsampleFlagHistoryValid     = 1u << 6u;
 
 static const float kRestirDisocclusionVarianceCap = 0.9f;
 
@@ -180,7 +188,7 @@ struct LumenReSTIRSpatialResampleParams
 #endif
 };
 
-// 128 bytes, 16-byte aligned.
+// 128 bytes (160 bytes with NRD export), 16-byte aligned.
 struct LumenReSTIRUpsampleParams
 {
     ResourceHandle<Texture2D<uint4>> reservoirGeom;
@@ -215,6 +223,16 @@ struct LumenReSTIRUpsampleParams
     float maxRayIntensity;
     uint padding0;
     uint padding1;
+#if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
+    ResourceHandle<Texture2D<float4>> previousPosition;
+    ResourceHandle<RWTexture2D<float4>> outNrdNoisyDiffuse;
+    ResourceHandle<RWTexture2D<float4>> outNrdNoisySpecular;
+    ResourceHandle<RWTexture2D<float4>> outNrdNormalRoughness;
+    ResourceHandle<RWTexture2D<float4>> outNrdMotionVectors;
+    ResourceHandle<RWTexture2D<float>> outNrdViewZ;
+    float maxTraceDistance;
+    uint nrdPad0;
+#endif
 };
 
 float3 clampRestirRadiance(float3 radiance, float maxRayIntensity)
@@ -933,8 +951,10 @@ void accumulateUpsampleTap(
     float3 viewDir,
     float sampleRoughness,
     bool evalRoughSpec,
+    float maxTraceDistance,
     inout float3 diffuseSum,
     inout float3 specSum,
+    inout float hitDistSum,
     inout float movingSum,
     inout float totalWeight,
     inout float welfordMean,
@@ -955,6 +975,14 @@ void accumulateUpsampleTap(
         float3 specTerm = sampleLighting * specPdf;
         specSum += restirTonemap(specTerm) * weight;
     }
+
+    float tapHitDist = 0.0f;
+    if (r.M > 0.0f && (r.sample.flags & kRestirFlagValid) != 0u) {
+        tapHitDist = restirSampleIsFiniteHit(r.sample)
+            ? max(r.sample.hitDistance, 0.0f)
+            : maxTraceDistance;
+    }
+    hitDistSum += tapHitDist * weight;
 
     if ((r.sample.flags & kRestirFlagMoving) != 0u) {
         movingSum += weight;
@@ -1003,6 +1031,13 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         if (writeDebug) {
             resolveUniform(params.outDebug)[pixel] = float4(0.0f);
         }
+#if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
+        resolveUniform(params.outNrdNoisyDiffuse)[pixel] = packNrdRadianceHitDistance(float3(0.0f), 0.0f, true);
+        resolveUniform(params.outNrdNoisySpecular)[pixel] = packNrdRadianceHitDistance(float3(0.0f), 0.0f, true);
+        resolveUniform(params.outNrdNormalRoughness)[pixel] = packNrdNormalRoughness(float3(0.0f, 1.0f, 0.0f), 1.0f, 0.0f);
+        resolveUniform(params.outNrdMotionVectors)[pixel] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        resolveUniform(params.outNrdViewZ)[pixel] = kNRDFP16Max;
+#endif
         return;
     }
 
@@ -1038,19 +1073,25 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
 
     float3 diffuseSum = float3(0.0f);
     float3 specSum = float3(0.0f);
+    float hitDistSum = 0.0f;
     float movingSum = 0.0f;
     float totalWeight = 0.0f;
     float welfordMean = 0.0f;
     float welfordS = 0.0f;
     float4 debugOut = float4(0.0f);
+#if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
+    const float nrdMaxTraceDistance = max(params.maxTraceDistance, 0.0f);
+#else
+    const float nrdMaxTraceDistance = 0.0f;
+#endif
 
     if (params.upsampleMethod == kRestirUpsamplePassthrough ||
         (params.downsampleFactor == 1u && params.upsampleMethod != kRestirUpsampleSpiral)) {
         uint2 rCoord = min(pixel / params.downsampleFactor, resSize - 1u);
         LumenReSTIRReservoir r = loadRestirReservoir(geomTex, radTex, rCoord);
         if (r.M > 0.0f) {
-            accumulateUpsampleTap(r, 1.0f, worldNormal, viewDir, sampleRoughness, evalRoughSpec,
-                diffuseSum, specSum, movingSum, totalWeight, welfordMean, welfordS);
+            accumulateUpsampleTap(r, 1.0f, worldNormal, viewDir, sampleRoughness, evalRoughSpec, nrdMaxTraceDistance,
+                diffuseSum, specSum, hitDistSum, movingSum, totalWeight, welfordMean, welfordS);
             debugOut = float4(r.M, r.W, r.sample.hitDistance, float(r.sample.flags));
         }
     } else if (params.upsampleMethod == kRestirUpsampleJitteredBilinear) {
@@ -1075,8 +1116,8 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
             if (w > 1e-5f) {
                 LumenReSTIRReservoir r = loadRestirReservoir(geomTex, radTex, rCoord);
                 if (r.M > 0.0f) {
-                    accumulateUpsampleTap(r, w, worldNormal, viewDir, sampleRoughness, evalRoughSpec,
-                        diffuseSum, specSum, movingSum, totalWeight, welfordMean, welfordS);
+                    accumulateUpsampleTap(r, w, worldNormal, viewDir, sampleRoughness, evalRoughSpec, nrdMaxTraceDistance,
+                        diffuseSum, specSum, hitDistSum, movingSum, totalWeight, welfordMean, welfordS);
                 }
             }
         }
@@ -1115,8 +1156,8 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
                     if (s == 0u) {
                         debugOut = float4(r.M, r.W, r.sample.hitDistance, float(r.sample.flags));
                     }
-                    accumulateUpsampleTap(r, w, worldNormal, viewDir, sampleRoughness, evalRoughSpec,
-                        diffuseSum, specSum, movingSum, totalWeight, welfordMean, welfordS);
+                    accumulateUpsampleTap(r, w, worldNormal, viewDir, sampleRoughness, evalRoughSpec, nrdMaxTraceDistance,
+                        diffuseSum, specSum, hitDistSum, movingSum, totalWeight, welfordMean, welfordS);
                 }
             }
         }
@@ -1147,8 +1188,8 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         if (bestScore > 0.0f) {
             LumenReSTIRReservoir r = loadRestirReservoir(geomTex, radTex, bestCoord);
             if (r.M > 0.0f) {
-                accumulateUpsampleTap(r, 1.0f, worldNormal, viewDir, sampleRoughness, evalRoughSpec,
-                    diffuseSum, specSum, movingSum, totalWeight, welfordMean, welfordS);
+                accumulateUpsampleTap(r, 1.0f, worldNormal, viewDir, sampleRoughness, evalRoughSpec, nrdMaxTraceDistance,
+                    diffuseSum, specSum, hitDistSum, movingSum, totalWeight, welfordMean, welfordS);
                 lightingValid = true;
             }
         }
@@ -1197,4 +1238,41 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
     if (writeDebug) {
         resolveUniform(params.outDebug)[pixel] = debugOut;
     }
+#if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
+    float avgHitDist = (lightingValid && totalWeight > 1e-6f)
+        ? clamp(hitDistSum / totalWeight, 0.0f, nrdMaxTraceDistance)
+        : 0.0f;
+    if (!isfinite(avgHitDist)) {
+        avgHitDist = 0.0f;
+    }
+    resolveUniform(params.outNrdNoisyDiffuse)[pixel] =
+        packNrdRadianceHitDistance(irradianceOverPi, avgHitDist, true);
+    if (writeRoughSpec) {
+        resolveUniform(params.outNrdNoisySpecular)[pixel] =
+            packNrdRadianceHitDistance(roughSpecOut, avgHitDist, true);
+    } else {
+        resolveUniform(params.outNrdNoisySpecular)[pixel] =
+            packNrdRadianceHitDistance(float3(0.0f), 0.0f, true);
+    }
+    resolveUniform(params.outNrdNormalRoughness)[pixel] =
+        packNrdNormalRoughness(worldNormal, writeRoughSpec ? saturate(roughness) : 1.0f, 0.0f);
+
+    float2 nrdMv = float2(0.0f, 0.0f);
+    if ((params.flags & kRestirUpsampleFlagHistoryValid) != 0u) {
+        ViewConstants nrdView = resolveUniform(params.view)[0];
+        float3 motionWorldPos = receiverPos.xyz;
+        if ((params.flags & kRestirUpsampleFlagHasPrevPos) != 0u) {
+            float4 prevSurf = resolveUniform(params.previousPosition).Load(texel);
+            if (prevSurf.w > 0.5f) {
+                motionWorldPos = prevSurf.xyz;
+            }
+        }
+        nrdMv = ScenePath.motionVectorToPrevious(motionWorldPos, float2(pixel) + 0.5f, nrdView);
+        if (!all(isfinite(nrdMv))) {
+            nrdMv = float2(0.0f, 0.0f);
+        }
+    }
+    resolveUniform(params.outNrdMotionVectors)[pixel] = float4(nrdMv, 0.0f, 0.0f);
+    resolveUniform(params.outNrdViewZ)[pixel] = clamp(receiverPos.w, 0.0f, kNRDFP16Max);
+#endif
 }

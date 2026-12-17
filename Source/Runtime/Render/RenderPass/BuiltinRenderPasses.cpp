@@ -214,6 +214,10 @@ void registerBuiltInRenderGraphPasses()
         "Denoise connected NRD radiance resources",
         []() { return builtin_pass::createNrdDenoisePass(); });
     registerRenderGraphPassType(
+        "LumenNRDCompositePass",
+        "Composite NRD RELAX denoised Lumen indirect diffuse and optional rough specular over direct scene color",
+        []() { return builtin_pass::createLumenNrdCompositePass(); });
+    registerRenderGraphPassType(
         "StreamlineDLSSSRPass",
         "Upscale an HDR color target with NVIDIA DLSS Super Resolution",
         []() { return builtin_pass::createStreamlineDlssSrPass(); });

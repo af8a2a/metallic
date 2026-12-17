@@ -1,6 +1,7 @@
 // Included at the end of LumenScreenProbeGatherPass.cpp (global scope) so build-nrd-sl
 // builds LumenReSTIRGatherPass incrementally without triggering a CMake reconfigure.
 
+#include "Runtime/Render/RenderGraph/NRDRuntime.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenHardwareRayTracing.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenHeightFog.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
@@ -31,6 +32,7 @@ constexpr uint64_t kLumenReSTIRUpsampleABI                = 0x4c554d454e0a0005ul
 constexpr uint64_t kLumenReSTIRValidateMaterialABI        = 0x4c554d454e0a0011ull;
 constexpr uint64_t kLumenReSTIRInitialSampleMaterialABI   = 0x4c554d454e0a0012ull;
 constexpr uint64_t kLumenReSTIRSpatialResampleMaterialABI = 0x4c554d454e0a0014ull;
+constexpr uint64_t kLumenReSTIRUpsampleNRDABI             = 0x4c554d454e0a0015ull;
 
 constexpr uint32_t kRestirTraceFlagHasWRC    = 1u << 0u;
 constexpr uint32_t kRestirTraceFlagHeightFog = 1u << 1u;
@@ -53,6 +55,8 @@ constexpr uint32_t kRestirUpsampleFlagWriteRoughSpec  = 1u << 1u;
 constexpr uint32_t kRestirUpsampleFlagWriteVariance   = 1u << 2u;
 constexpr uint32_t kRestirUpsampleFlagWriteDebug      = 1u << 3u;
 constexpr uint32_t kRestirUpsampleFlagFastUpdate      = 1u << 4u;
+constexpr uint32_t kRestirUpsampleFlagHasPrevPos      = 1u << 5u;
+constexpr uint32_t kRestirUpsampleFlagHistoryValid    = 1u << 6u;
 
 constexpr uint32_t kRestirScreenTraceViewStride = sizeof(ViewConstants) + 4u * sizeof(uint32_t);
 constexpr uint32_t kRestirRadianceCacheClipmapStride = 48u;
@@ -253,6 +257,23 @@ static_assert(sizeof(LumenReSTIRUpsampleParams) == 128 &&
     offsetof(LumenReSTIRUpsampleParams, flags) == 100 &&
     offsetof(LumenReSTIRUpsampleParams, kernelSize) == 104);
 
+struct alignas(16) LumenReSTIRUpsampleNRDParams {
+    LumenReSTIRUpsampleParams base;
+    ShaderSampledImage previousPosition;
+    ShaderStorageImage outNrdNoisyDiffuse;
+    ShaderStorageImage outNrdNoisySpecular;
+    ShaderStorageImage outNrdNormalRoughness;
+    ShaderStorageImage outNrdMotionVectors;
+    ShaderStorageImage outNrdViewZ;
+    float maxTraceDistance;
+    uint32_t nrdPad0;
+};
+static_assert(sizeof(LumenReSTIRUpsampleNRDParams) == 160 &&
+    offsetof(LumenReSTIRUpsampleNRDParams, previousPosition) == 128 &&
+    offsetof(LumenReSTIRUpsampleNRDParams, outNrdNoisyDiffuse) == 132 &&
+    offsetof(LumenReSTIRUpsampleNRDParams, outNrdViewZ) == 148 &&
+    offsetof(LumenReSTIRUpsampleNRDParams, maxTraceDistance) == 152);
+
 struct ReSTIRHistoryContent {
     uint64_t reprojectionRevision = 0;
     uint64_t sceneIdentity = 0;
@@ -451,6 +472,7 @@ private:
     bool exportIndirectIrradiance_ = false;
     bool exportResolveVariance_ = false;
     bool exportDebug_ = false;
+    bool exportNRDInputs_ = false;
     bool radianceCache_ = false;
     bool heightFog_ = true;
     bool hardwareAlphaTest_ = false;
@@ -557,6 +579,26 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
         dbg.format = Format::RGBA16Sfloat;
     }
 
+    if (optionEnabled("exportNRDInputs", false)) {
+        auto addNrdOut = [&](const char* name, const char* desc, Format fmt, bool sceneLinear) {
+            auto& f = reflection.addTextureOutput(name, desc)
+                .storageWrite().stageAccess(Access::TextureSampleRead)
+                .transient(RenderGraphInitialization::FullOverwrite);
+            f.format = fmt;
+            if (sceneLinear) { f.colorEncoding = DisplayColorEncoding::SceneLinear; }
+        };
+        addNrdOut("nrdNoisyDiffuse", "NRD RELAX/REBLUR packed noisy diffuse irradiance and hit distance",
+            Format::RGBA16Sfloat, true);
+        addNrdOut("nrdNoisySpecular", "NRD RELAX/REBLUR packed noisy rough specular radiance and hit distance",
+            Format::RGBA16Sfloat, true);
+        addNrdOut("nrdNormalRoughness", "NRD packed world normal and perceptual roughness",
+            nrdNormalRoughnessFormat(), false);
+        addNrdOut("nrdMotionVectors", "NRD 2D previous-minus-current screen UV motion vectors",
+            Format::RGBA16Sfloat, false);
+        addNrdOut("nrdViewZ", "NRD positive linear view depth (kNRDFP16Max on sky)",
+            Format::R16Sfloat, false);
+    }
+
     return reflection;
 }
 
@@ -574,6 +616,7 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
     const bool expIrr = optionEnabled("exportIndirectIrradiance", false);
     const bool expVar = optionEnabled("exportResolveVariance", false);
     const bool expDbg = optionEnabled("exportDebug", false);
+    const bool expNrd = optionEnabled("exportNRDInputs", false);
     const bool wrc = optionEnabled("radianceCache", false);
     const bool fog = optionEnabled("heightFog", true);
     const bool hwAlphaTest = optionEnabled("hardwareAlphaTest", false);
@@ -587,7 +630,7 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
         validateN != validateEveryNFrames_ || visMode != spatialVisibilityMode_ || upMethod != upsampleMethod_ ||
         tempResample != temporalResampling_ || dynReproj != dynamicReprojection_ || fastUpdate != fastLightingUpdate_ ||
         roughSpec != roughSpecular_ || expIrr != exportIndirectIrradiance_ || expVar != exportResolveVariance_ ||
-        expDbg != exportDebug_ || wrc != radianceCache_ || fog != heightFog_ ||
+        expDbg != exportDebug_ || expNrd != exportNRDInputs_ || wrc != radianceCache_ || fog != heightFog_ ||
         hwAlphaTest != hardwareAlphaTest_ || hitLight != hitLighting_ ||
         hwPosFetch != hardwarePositionFetch_ || backendChanged) {
         return compile(context, log);
@@ -611,7 +654,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
 
     for (std::string_view key : {"temporalResampling", "spatialResampling", "dynamicReprojection",
              "fastLightingUpdate", "roughSpecular", "exportIndirectIrradiance", "exportResolveVariance",
-             "exportDebug", "radianceCache", "heightFog", "hardwareAlphaTest", "hitLighting", "asyncOverlap"}) {
+             "exportDebug", "exportNRDInputs", "radianceCache", "heightFog", "hardwareAlphaTest", "hitLighting", "asyncOverlap"}) {
         const auto it = properties().find(key);
         if (it != properties().end() && !it->is_boolean()) {
             log = "LumenReSTIRGatherPass property '" + std::string(key) + "' must be a boolean";
@@ -688,6 +731,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     exportIndirectIrradiance_ = optionEnabled("exportIndirectIrradiance", false);
     exportResolveVariance_ = optionEnabled("exportResolveVariance", false);
     exportDebug_ = optionEnabled("exportDebug", false);
+    exportNRDInputs_ = optionEnabled("exportNRDInputs", false);
     radianceCache_ = optionEnabled("radianceCache", false);
     heightFog_ = optionEnabled("heightFog", true);
     hardwareAlphaTest_ = optionEnabled("hardwareAlphaTest", false);
@@ -747,8 +791,23 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
             parameterAbi<LumenReSTIRTemporalResampleParams>(kLumenReSTIRTemporalResampleABI), temporalResampleKernel_); !r) { return r; }
     if (auto r = compileStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResample",
             spatialResampleAbi, spatialResampleKernel_); !r) { return r; }
-    if (auto r = compileStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrate",
-            parameterAbi<LumenReSTIRUpsampleParams>(kLumenReSTIRUpsampleABI), upsampleKernel_); !r) { return r; }
+    if (exportNRDInputs_) {
+        std::vector<SlangMacroDefine> upsampleNrdDefines = hwrtDefines;
+        upsampleNrdDefines.push_back({"METALLIC_LUMEN_RESTIR_EXPORT_NRD", "1"});
+        if (auto r = registry.getComputeKernel(*device_,
+                {.moduleName = kLumenReSTIRShaderModule, .entryPointName = "lumenReSTIRUpsampleIntegrateMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .capabilities = hwrtCapabilities,
+                    .macroDefines = upsampleNrdDefines},
+                {.parameters = parameterAbi<LumenReSTIRUpsampleNRDParams>(kLumenReSTIRUpsampleNRDABI),
+                    .debugName = "LumenReSTIRUpsampleIntegrateNRD"},
+                upsampleKernel_, log); !r) {
+            return r;
+        }
+    } else if (auto r = compileStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrate",
+            parameterAbi<LumenReSTIRUpsampleParams>(kLumenReSTIRUpsampleABI), upsampleKernel_); !r) {
+        return r;
+    }
 
     return {};
 }
@@ -1224,7 +1283,9 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
             (roughSpecular_ ? kRestirUpsampleFlagWriteRoughSpec : 0u) |
             (exportResolveVariance_ ? kRestirUpsampleFlagWriteVariance : 0u) |
             (exportDebug_ ? kRestirUpsampleFlagWriteDebug : 0u) |
-            (fastLightingUpdate_ ? kRestirUpsampleFlagFastUpdate : 0u),
+            (fastLightingUpdate_ ? kRestirUpsampleFlagFastUpdate : 0u) |
+            (dynamicReprojection_ ? kRestirUpsampleFlagHasPrevPos : 0u) |
+            ((historyValid && view->frame[1] != 0u) ? kRestirUpsampleFlagHistoryValid : 0u),
         .kernelSize = upsampleKernelSize_,
         .depthWeightScale = upsampleDepthWeightScale_,
         .normalWeightPower = upsampleNormalWeightPower_,
@@ -1232,7 +1293,21 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         .padding0 = 0u,
         .padding1 = 0u,
     };
-    auto encodedUpsample = writer.encode(upParams, kLumenReSTIRUpsampleABI);
+    auto encodedUpsample = exportNRDInputs_
+        ? writer.encode(
+            LumenReSTIRUpsampleNRDParams{
+                .base = upParams,
+                .previousPosition = prevPosSampled,
+                .outNrdNoisyDiffuse = storageOut("nrdNoisyDiffuse"),
+                .outNrdNoisySpecular = storageOut("nrdNoisySpecular"),
+                .outNrdNormalRoughness = storageOut("nrdNormalRoughness"),
+                .outNrdMotionVectors = storageOut("nrdMotionVectors"),
+                .outNrdViewZ = storageOut("nrdViewZ"),
+                .maxTraceDistance = maxTraceDistance_,
+                .nrdPad0 = 0u,
+            },
+            kLumenReSTIRUpsampleNRDABI)
+        : writer.encode(upParams, kLumenReSTIRUpsampleABI);
     if (!encodedUpsample) { return makeError(encodedUpsample.error()); }
 
     std::vector<RenderGraphStageUse> upUses{
@@ -1254,6 +1329,14 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     if (exportIndirectIrradiance_) { upUses.push_back({"indirectIrradiance", Access::TextureStorageWrite}); }
     if (exportResolveVariance_) { upUses.push_back({"resolveVariance", Access::TextureStorageWrite}); }
     if (exportDebug_) { upUses.push_back({"reservoirDebug", Access::TextureStorageWrite}); }
+    if (exportNRDInputs_) {
+        if (dynamicReprojection_) { upUses.push_back({"previousPosition", Access::TextureSampleRead}); }
+        upUses.push_back({"nrdNoisyDiffuse", Access::TextureStorageWrite});
+        upUses.push_back({"nrdNoisySpecular", Access::TextureStorageWrite});
+        upUses.push_back({"nrdNormalRoughness", Access::TextureStorageWrite});
+        upUses.push_back({"nrdMotionVectors", Access::TextureStorageWrite});
+        upUses.push_back({"nrdViewZ", Access::TextureStorageWrite});
+    }
 
     stages.push_back({"Upsample and integrate ReSTIR diffuse/rough specular", upUses,
         [&](CommandBuffer& cmd) { return upsampleKernel_.dispatch(cmd, *encodedUpsample, fullGroupsX, fullGroupsY, 1); }});

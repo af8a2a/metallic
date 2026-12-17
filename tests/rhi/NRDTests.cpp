@@ -1783,5 +1783,535 @@ TEST_F(NRDRayTracingGPU, RayTracedShadowOcclusionAndHistory)
     EXPECT_EQ(resized.size(), size_t(w) * h);
     EXPECT_EQ(*std::min_element(resized.begin(), resized.end()), 255);
 }
+
+uint16_t encodeFp16ForNrdTest(float value)
+{
+    if (!std::isfinite(value)) { return 0x7bffu; }
+    if (value == 0.0f) { return 0u; }
+    const uint32_t sign = value < 0.0f ? 0x8000u : 0u;
+    const float absVal = std::abs(value);
+    if (absVal >= 65504.0f) { return static_cast<uint16_t>(sign | 0x7bffu); }
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &absVal, sizeof(bits));
+    const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xffu) - 127 + 15;
+    const uint32_t mant = bits & 0x7fffffu;
+    if (exp <= 0) { return static_cast<uint16_t>(sign); }
+    if (exp >= 31) { return static_cast<uint16_t>(sign | 0x7bffu); }
+    const uint32_t halfMant = (mant + 0x1000u) >> 13u;
+    if (halfMant >= 0x400u) {
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 1) << 10u));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | halfMant);
+}
+
+float decodeFp16ForNrdTest(uint16_t h)
+{
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            const float sub = std::ldexp(static_cast<float>(mant), -24);
+            return sign ? -sub : sub;
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7f800000u | (mant << 13u);
+    } else {
+        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+uint32_t packA2B10G10R10UnormForNrdTest(float r, float g, float b, float a)
+{
+    const uint32_t R = static_cast<uint32_t>(std::lround(std::clamp(r, 0.0f, 1.0f) * 1023.0f));
+    const uint32_t G = static_cast<uint32_t>(std::lround(std::clamp(g, 0.0f, 1.0f) * 1023.0f));
+    const uint32_t B = static_cast<uint32_t>(std::lround(std::clamp(b, 0.0f, 1.0f) * 1023.0f));
+    const uint32_t A = static_cast<uint32_t>(std::lround(std::clamp(a, 0.0f, 1.0f) * 3.0f));
+    return R | (G << 10u) | (B << 20u) | (A << 30u);
+}
+
+struct NRDPassTestInputState {
+    std::array<float, 3> diffuseRadiance{2.0f, 1.0f, 0.5f};
+    std::array<float, 3> specularRadiance{0.6f, 0.4f, 0.2f};
+    std::array<float, 3> diffuseAlbedo{0.5f, 0.25f, 0.8f};
+    std::array<float, 4> geomDirectColor{0.3f, 0.2f, 0.1f, 1.0f};
+    std::array<float, 4> skyDirectColor{0.25f, 0.55f, 0.95f, 0.75f};
+    float mvU = 0.0f;
+    float mvV = 0.0f;
+    uint32_t observedJitterEnabled = 0u;
+    uint32_t observedCutSerial = 0u;
+    uint32_t observedPrevValid = 0u;
+};
+
+NRDPassTestInputState gNrdPassTestState;
+
+class NRDSyntheticInputsPass final : public render::ComputePass {
+public:
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureOutput("noisyDiffuse").transferWrite().format = render::Format::RGBA16Sfloat;
+        reflection.addTextureOutput("noisySpecular").transferWrite().format = render::Format::RGBA16Sfloat;
+        reflection.addTextureOutput("normalRoughness").transferWrite().format = render::nrdNormalRoughnessFormat();
+        reflection.addTextureOutput("motionVectors").transferWrite().format = render::Format::RGBA16Sfloat;
+        reflection.addTextureOutput("viewZ").transferWrite().format = render::Format::R16Sfloat;
+        reflection.addTextureOutput("position").transferWrite().format = render::Format::RGBA32Sfloat;
+        reflection.addTextureOutput("diffuse").transferWrite().format = render::Format::RGBA16Sfloat;
+        reflection.addTextureOutput("directColor").transferWrite().format = render::Format::RGBA32Sfloat;
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string&) override
+    {
+        device_ = context.device;
+        return device_ != nullptr ? render::Result<>{} : render::makeError(render::Error::InvalidArgument);
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        if (device_ == nullptr) { return render::makeError(render::Error::InvalidArgument); }
+        if (const auto* view = context.viewConstants()) {
+            gNrdPassTestState.observedPrevValid = view->frame[1];
+            gNrdPassTestState.observedJitterEnabled = view->frame[2];
+            gNrdPassTestState.observedCutSerial = view->frame[3];
+        }
+        const uint32_t w = context.width();
+        const uint32_t h = context.height();
+        const uint32_t halfW = w / 2u;
+        const size_t pixels = static_cast<size_t>(w) * h;
+
+        std::vector<uint16_t> diffBuf(pixels * 4u, 0u);
+        std::vector<uint16_t> specBuf(pixels * 4u, 0u);
+        std::vector<uint32_t> nrmBuf(pixels, 0u);
+        std::vector<uint16_t> mvBuf(pixels * 4u, 0u);
+        std::vector<uint16_t> vzBuf(pixels, 0u);
+        std::vector<float> posBuf(pixels * 4u, 0.0f);
+        std::vector<uint16_t> albBuf(pixels * 4u, 0u);
+        std::vector<float> directBuf(pixels * 4u, 0.0f);
+
+        const uint32_t geomNormal = packA2B10G10R10UnormForNrdTest(0.5f, 0.5f, 0.25f, 0.0f);
+        const uint32_t skyNormal = packA2B10G10R10UnormForNrdTest(0.5f, 0.5f, 1.0f, 0.0f);
+        const uint16_t geomZ = encodeFp16ForNrdTest(2.0f);
+        const uint16_t skyZ = encodeFp16ForNrdTest(65504.0f);
+        const uint16_t mvHalfU = encodeFp16ForNrdTest(gNrdPassTestState.mvU);
+        const uint16_t mvHalfV = encodeFp16ForNrdTest(gNrdPassTestState.mvV);
+        const uint16_t diffHit = encodeFp16ForNrdTest(1.5f);
+        const uint16_t specHit = encodeFp16ForNrdTest(1.0f);
+
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t idx = static_cast<size_t>(y) * w + x;
+                const bool isGeom = x < halfW;
+                if (isGeom) {
+                    diffBuf[idx * 4u + 0u] = encodeFp16ForNrdTest(gNrdPassTestState.diffuseRadiance[0]);
+                    diffBuf[idx * 4u + 1u] = encodeFp16ForNrdTest(gNrdPassTestState.diffuseRadiance[1]);
+                    diffBuf[idx * 4u + 2u] = encodeFp16ForNrdTest(gNrdPassTestState.diffuseRadiance[2]);
+                    diffBuf[idx * 4u + 3u] = diffHit;
+                    specBuf[idx * 4u + 0u] = encodeFp16ForNrdTest(gNrdPassTestState.specularRadiance[0]);
+                    specBuf[idx * 4u + 1u] = encodeFp16ForNrdTest(gNrdPassTestState.specularRadiance[1]);
+                    specBuf[idx * 4u + 2u] = encodeFp16ForNrdTest(gNrdPassTestState.specularRadiance[2]);
+                    specBuf[idx * 4u + 3u] = specHit;
+                    nrmBuf[idx] = geomNormal;
+                    mvBuf[idx * 4u + 0u] = mvHalfU;
+                    mvBuf[idx * 4u + 1u] = mvHalfV;
+                    vzBuf[idx] = geomZ;
+                    posBuf[idx * 4u + 0u] = (static_cast<float>(x) + 0.5f) / static_cast<float>(w) - 0.5f;
+                    posBuf[idx * 4u + 1u] = (static_cast<float>(y) + 0.5f) / static_cast<float>(h) - 0.5f;
+                    posBuf[idx * 4u + 2u] = 0.0f;
+                    posBuf[idx * 4u + 3u] = 2.0f;
+                    albBuf[idx * 4u + 0u] = encodeFp16ForNrdTest(gNrdPassTestState.diffuseAlbedo[0]);
+                    albBuf[idx * 4u + 1u] = encodeFp16ForNrdTest(gNrdPassTestState.diffuseAlbedo[1]);
+                    albBuf[idx * 4u + 2u] = encodeFp16ForNrdTest(gNrdPassTestState.diffuseAlbedo[2]);
+                    albBuf[idx * 4u + 3u] = encodeFp16ForNrdTest(1.0f);
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        directBuf[idx * 4u + c] = gNrdPassTestState.geomDirectColor[c];
+                    }
+                } else {
+                    nrmBuf[idx] = skyNormal;
+                    vzBuf[idx] = skyZ;
+                    // Intentionally non-zero albedo on sky to verify sky ignores diffuse & denoised radiance.
+                    albBuf[idx * 4u + 0u] = encodeFp16ForNrdTest(0.9f);
+                    albBuf[idx * 4u + 1u] = encodeFp16ForNrdTest(0.9f);
+                    albBuf[idx * 4u + 2u] = encodeFp16ForNrdTest(0.9f);
+                    albBuf[idx * 4u + 3u] = encodeFp16ForNrdTest(1.0f);
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        directBuf[idx * 4u + c] = gNrdPassTestState.skyDirectColor[c];
+                    }
+                }
+            }
+        }
+
+        auto& commands = context.commandBuffer();
+        auto uploadTexture = [&](const char* name, const void* data, uint64_t bytes) -> render::Result<> {
+            auto dst = context.outputTexture(name);
+            if (!dst.valid() || dst.texture() == nullptr) {
+                return render::makeError(render::Error::InvalidArgument);
+            }
+            auto bufRes = device_->createBuffer({
+                .size = bytes,
+                .usage = render::BufferUsageBits::TransferSource,
+                .memoryLocation = render::MemoryLocation::HostUpload,
+            });
+            if (!bufRes) { return render::makeError(bufRes.error()); }
+            auto staging = std::shared_ptr<render::Buffer>(std::move(*bufRes));
+            void* mapped = staging->map();
+            if (mapped == nullptr) { return render::makeError(render::Error::Failure); }
+            std::memcpy(mapped, data, bytes);
+            staging->flush({0u, bytes});
+            staging->unmap();
+            if (auto r = commands.retainResource(staging); !r) { return r; }
+            auto slice = staging->slice();
+            if (!slice) { return render::makeError(slice.error()); }
+            commands.hostWriteBarrier();
+            return commands.copyBufferToTexture({
+                .texture = dst.texture(),
+                .buffer = *slice,
+                .width = w,
+                .height = h,
+                .depth = 1u,
+            });
+        };
+
+        if (auto r = uploadTexture("noisyDiffuse", diffBuf.data(), diffBuf.size() * sizeof(uint16_t)); !r) { return r; }
+        if (auto r = uploadTexture("noisySpecular", specBuf.data(), specBuf.size() * sizeof(uint16_t)); !r) { return r; }
+        if (auto r = uploadTexture("normalRoughness", nrmBuf.data(), nrmBuf.size() * sizeof(uint32_t)); !r) { return r; }
+        if (auto r = uploadTexture("motionVectors", mvBuf.data(), mvBuf.size() * sizeof(uint16_t)); !r) { return r; }
+        if (auto r = uploadTexture("viewZ", vzBuf.data(), vzBuf.size() * sizeof(uint16_t)); !r) { return r; }
+        if (auto r = uploadTexture("position", posBuf.data(), posBuf.size() * sizeof(float)); !r) { return r; }
+        if (auto r = uploadTexture("diffuse", albBuf.data(), albBuf.size() * sizeof(uint16_t)); !r) { return r; }
+        if (auto r = uploadTexture("directColor", directBuf.data(), directBuf.size() * sizeof(float)); !r) { return r; }
+        return {};
+    }
+
+private:
+    render::Device* device_ = nullptr;
+};
+
+class NRDCompositeReadbackPass final : public render::ComputePass {
+public:
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext& context) const override
+    {
+        const uint64_t pixels = static_cast<uint64_t>(std::max(context.width, 1u)) * std::max(context.height, 1u);
+        render::RenderPassReflection reflection;
+        reflection.addTextureInput("indirectDiffuse").transferRead().format = render::Format::RGBA16Sfloat;
+        reflection.addTextureInput("roughSpecular").transferRead().setOptional().format = render::Format::RGBA16Sfloat;
+        reflection.addTextureInput("color").transferRead().format = render::Format::RGBA32Sfloat;
+        reflection.addBufferOutput("indirectDiffuseBuf").buffer(pixels * 8u, 8u).transferWrite().hostReadback();
+        reflection.addBufferOutput("roughSpecularBuf").buffer(pixels * 8u, 8u).transferWrite().hostReadback();
+        reflection.addBufferOutput("colorBuf").buffer(pixels * 16u, 16u).transferWrite().hostReadback();
+        return reflection;
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        auto& commands = context.commandBuffer();
+        const uint32_t w = context.width();
+        const uint32_t h = context.height();
+        auto copyOut = [&](const char* inName, const char* outName) -> render::Result<> {
+            auto src = context.inputTexture(inName);
+            auto dst = context.outputBuffer(outName);
+            if (!src.valid() || !dst.valid() || src.texture() == nullptr || dst.buffer() == nullptr) {
+                return render::makeError(render::Error::InvalidArgument);
+            }
+            auto slice = dst.buffer()->slice();
+            if (!slice) { return render::makeError(slice.error()); }
+            return commands.copyTextureToBuffer({
+                .texture = src.texture(),
+                .buffer = *slice,
+                .width = w,
+                .height = h,
+                .depth = 1u,
+            });
+        };
+        if (auto r = copyOut("indirectDiffuse", "indirectDiffuseBuf"); !r) { return r; }
+        if (context.inputTexture("roughSpecular").valid()) {
+            if (auto r = copyOut("roughSpecular", "roughSpecularBuf"); !r) { return r; }
+        }
+        if (auto r = copyOut("color", "colorBuf"); !r) { return r; }
+        const render::MemoryBarrierDesc toHost{
+            .before = {render::PipelineStageBits::Transfer, render::AccessBits::TransferWrite},
+            .after = {render::PipelineStageBits::Host, render::AccessBits::HostRead},
+        };
+        return commands.synchronize({.memory = {&toHost, 1}});
+    }
+};
+
+TEST(NRDPasses, DenoiseViewConstantsOptionalInputsAndLumenComposite)
+{
+    ASSERT_TRUE(SDL_Init(SDL_INIT_VIDEO)) << SDL_GetError();
+    struct VideoLifetime { ~VideoLifetime() { SDL_Quit(); } } video;
+    const auto taskInit = task::initializeTaskSystem();
+    ASSERT_TRUE(taskInit.has_value()) << taskInit.error().message;
+    TaskSystemLifetime taskScope;
+
+    std::atomic<uint32_t> validationErrors{0u};
+    std::unique_ptr<render::Device> device;
+    const auto created = render::createDevice({
+        .applicationName = "Metallic NRDDenoisePass + LumenNRDCompositePass Test",
+        .enableValidation = true,
+        .enableBindlessDescriptorHeap = true,
+        .validationSink = {
+            .callback = [](void* ctx, const render::ValidationMessage& message) noexcept {
+                if ((message.severity == render::ValidationSeverity::Warning ||
+                     message.severity == render::ValidationSeverity::Error) &&
+                    render::hasFlag(message.type, render::ValidationCategory::Validation)) {
+                    static_cast<std::atomic<uint32_t>*>(ctx)->fetch_add(1u);
+                }
+            },
+            .context = &validationErrors,
+        },
+    }).transform([&](auto value) { device = std::move(value); });
+    if (render::hasError(created, render::Error::Unsupported)) {
+        GTEST_SKIP() << "Bindless descriptor heaps unavailable";
+    }
+    ASSERT_TRUE(created) << render::resultToString(created);
+
+    static const bool registeredSynthetic = render::registerRenderGraphPassType(
+        "NRDSyntheticInputsTestPass",
+        "Synthetic NRD + Lumen geometry/sky fixture",
+        []() { return std::make_unique<NRDSyntheticInputsPass>(); });
+    static const bool registeredReadback = render::registerRenderGraphPassType(
+        "NRDCompositeReadbackTestPass",
+        "Readback copy for LumenNRDCompositePass outputs",
+        []() { return std::make_unique<NRDCompositeReadbackPass>(); });
+    (void)registeredSynthetic;
+    (void)registeredReadback;
+    render::registerBuiltInRenderGraphPasses();
+
+    constexpr uint32_t kWidth = 32u;
+    constexpr uint32_t kHeight = 32u;
+
+    auto buildGraph = [](bool roughSpecular, const render::RenderGraphProperties& compositeProps) {
+        render::RenderGraph graph;
+        graph.addNode("NRDSyntheticInputsTestPass", "Inputs");
+        // Deliberately omit camera property + baseColorMetalness/diffuseConfidence/specularConfidence.
+        graph.addNode("NRDDenoisePass", "Relax", {
+            {"denoiser", "RELAX"},
+            {"enableValidation", false},
+            {"relaxConfidenceInputs", true},
+            {"denoisingRange", 95.0f},
+            {"relaxHistoryLength", 30},
+            {"relaxFastHistoryLength", 6},
+            {"relaxAtrousIterations", 5},
+            {"relaxAntiFirefly", true},
+        });
+        graph.addNode("LumenNRDCompositePass", "Composite", compositeProps);
+        graph.addNode("NRDCompositeReadbackTestPass", "Readback");
+
+        EXPECT_TRUE(graph.addEdge("Inputs.noisyDiffuse", "Relax.noisyDiffuse"));
+        EXPECT_TRUE(graph.addEdge("Inputs.noisySpecular", "Relax.noisySpecular"));
+        EXPECT_TRUE(graph.addEdge("Inputs.normalRoughness", "Relax.normalRoughness"));
+        EXPECT_TRUE(graph.addEdge("Inputs.motionVectors", "Relax.motionVectors"));
+        EXPECT_TRUE(graph.addEdge("Inputs.viewZ", "Relax.viewZ"));
+
+        EXPECT_TRUE(graph.addEdge("Relax.denoisedDiffuse", "Composite.denoisedDiffuse"));
+        if (roughSpecular) {
+            EXPECT_TRUE(graph.addEdge("Relax.denoisedSpecular", "Composite.denoisedSpecular"));
+        }
+        EXPECT_TRUE(graph.addEdge("Inputs.position", "Composite.position"));
+        EXPECT_TRUE(graph.addEdge("Inputs.diffuse", "Composite.diffuse"));
+        EXPECT_TRUE(graph.addEdge("Inputs.directColor", "Composite.directColor"));
+
+        EXPECT_TRUE(graph.addEdge("Composite.indirectDiffuse", "Readback.indirectDiffuse"));
+        if (roughSpecular) {
+            EXPECT_TRUE(graph.addEdge("Composite.roughSpecular", "Readback.roughSpecular"));
+        }
+        EXPECT_TRUE(graph.addEdge("Composite.color", "Readback.color"));
+
+        EXPECT_TRUE(graph.markOutput("Readback.indirectDiffuseBuf"));
+        EXPECT_TRUE(graph.markOutput("Readback.roughSpecularBuf"));
+        EXPECT_TRUE(graph.markOutput("Readback.colorBuf"));
+        return graph;
+    };
+
+    // Contract check: non-boolean roughSpecular property must be rejected during compile.
+    {
+        render::RenderGraph badGraph = buildGraph(false, {{"roughSpecular", "yes"}});
+        render::RenderGraphExecutor badExecutor;
+        std::string badLog;
+        const auto badCompile = badExecutor.compile(*device, badGraph, kWidth, kHeight, badLog);
+        EXPECT_TRUE(render::hasError(badCompile, render::Error::InvalidArgument)) << badLog;
+    }
+
+    // Part A: roughSpecular == true with live RenderView (jitter + moving camera + cameraCut + jitter toggle).
+    {
+        render::RenderView view;
+        ASSERT_TRUE(view.setRenderResolution(kWidth, kHeight));
+        render::ViewCamera pose{};
+        pose.eye = {0.0f, 0.0f, 2.0f};
+        pose.center = {0.0f, 0.0f, 0.0f};
+        pose.up = {0.0f, 1.0f, 0.0f};
+        pose.fovDegrees = 50.0f;
+        pose.nearPlane = 0.05f;
+        pose.farPlane = 200.0f;
+        ASSERT_TRUE(view.setCamera(pose));
+        view.setTemporalJitter(true);
+
+        render::RenderGraph graph = buildGraph(true, {{"roughSpecular", true}});
+        render::RenderGraphExecutor executor;
+        executor.bindRenderView(&view);
+        std::string log;
+        ASSERT_TRUE(executor.compile(*device, graph, kWidth, kHeight, log)) << log;
+
+        struct PixelSamples {
+            std::array<float, 4> geomIndirect{};
+            std::array<float, 4> skyIndirect{};
+            std::array<float, 4> geomRoughSpec{};
+            std::array<float, 4> skyRoughSpec{};
+            std::array<float, 4> geomColor{};
+            std::array<float, 4> skyColor{};
+        };
+
+        auto runFrame = [&]() -> PixelSamples {
+            auto execRes = executor.execute({
+                .graphicsQueue = device->getQueue(render::QueueType::Graphics),
+                .computeQueue = device->getQueue(render::QueueType::Compute),
+            });
+            EXPECT_TRUE(execRes) << render::resultToString(execRes);
+            auto waitRes = executor.waitForSubmittedWork(10'000'000'000ull);
+            EXPECT_TRUE(waitRes) << render::resultToString(waitRes);
+
+            auto readHalf4 = [&](const char* name, uint32_t x, uint32_t y) -> std::array<float, 4> {
+                auto* res = executor.outputResource(name);
+                EXPECT_NE(res, nullptr);
+                EXPECT_NE(res->buffer, nullptr);
+                res->buffer->invalidate();
+                const auto* raw = static_cast<const uint16_t*>(res->buffer->map());
+                EXPECT_NE(raw, nullptr);
+                const size_t base = (static_cast<size_t>(y) * kWidth + x) * 4u;
+                std::array<float, 4> out{};
+                for (size_t c = 0; c < 4u; ++c) { out[c] = decodeFp16ForNrdTest(raw[base + c]); }
+                res->buffer->unmap();
+                return out;
+            };
+            auto readFloat4 = [&](const char* name, uint32_t x, uint32_t y) -> std::array<float, 4> {
+                auto* res = executor.outputResource(name);
+                EXPECT_NE(res, nullptr);
+                EXPECT_NE(res->buffer, nullptr);
+                res->buffer->invalidate();
+                const auto* raw = static_cast<const float*>(res->buffer->map());
+                EXPECT_NE(raw, nullptr);
+                const size_t base = (static_cast<size_t>(y) * kWidth + x) * 4u;
+                std::array<float, 4> out{raw[base + 0u], raw[base + 1u], raw[base + 2u], raw[base + 3u]};
+                res->buffer->unmap();
+                return out;
+            };
+
+            constexpr uint32_t gx = 8u, gy = 16u;
+            constexpr uint32_t sx = 24u, sy = 16u;
+            return {
+                .geomIndirect = readHalf4("Readback.indirectDiffuseBuf", gx, gy),
+                .skyIndirect = readHalf4("Readback.indirectDiffuseBuf", sx, sy),
+                .geomRoughSpec = readHalf4("Readback.roughSpecularBuf", gx, gy),
+                .skyRoughSpec = readHalf4("Readback.roughSpecularBuf", sx, sy),
+                .geomColor = readFloat4("Readback.colorBuf", gx, gy),
+                .skyColor = readFloat4("Readback.colorBuf", sx, sy),
+            };
+        };
+
+        gNrdPassTestState = {};
+        // Frame 0: initial frame with jitter enabled.
+        const auto f0 = runFrame();
+        EXPECT_EQ(gNrdPassTestState.observedJitterEnabled, 1u);
+        EXPECT_NEAR(f0.geomIndirect[0], 1.00f, 0.12f);
+        EXPECT_NEAR(f0.geomIndirect[1], 0.25f, 0.06f);
+        EXPECT_NEAR(f0.geomIndirect[2], 0.40f, 0.08f);
+        EXPECT_FLOAT_EQ(f0.geomIndirect[3], 1.0f);
+        EXPECT_NEAR(f0.geomRoughSpec[0], 0.60f, 0.10f);
+        EXPECT_NEAR(f0.geomRoughSpec[1], 0.40f, 0.08f);
+        EXPECT_NEAR(f0.geomRoughSpec[2], 0.20f, 0.06f);
+        EXPECT_FLOAT_EQ(f0.geomRoughSpec[3], 0.0f);
+        EXPECT_NEAR(f0.geomColor[0], 0.30f + f0.geomIndirect[0], 1e-3f);
+        EXPECT_NEAR(f0.geomColor[1], 0.20f + f0.geomIndirect[1], 1e-3f);
+        EXPECT_NEAR(f0.geomColor[2], 0.10f + f0.geomIndirect[2], 1e-3f);
+        EXPECT_FLOAT_EQ(f0.geomColor[3], 1.0f);
+        for (size_t c = 0; c < 4u; ++c) {
+            EXPECT_FLOAT_EQ(f0.skyIndirect[c], 0.0f);
+            EXPECT_FLOAT_EQ(f0.skyRoughSpec[c], 0.0f);
+            EXPECT_FLOAT_EQ(f0.skyColor[c], gNrdPassTestState.skyDirectColor[c]);
+        }
+
+        // Frame 1: stationary accumulation with temporal jitter advancing.
+        const auto f1 = runFrame();
+        EXPECT_EQ(gNrdPassTestState.observedPrevValid, 1u);
+        EXPECT_NEAR(f1.geomIndirect[0], 1.00f, 0.12f);
+        EXPECT_NEAR(f1.geomIndirect[1], 0.25f, 0.06f);
+        EXPECT_NEAR(f1.geomIndirect[2], 0.40f, 0.08f);
+
+        // Frame 2: smooth camera translation without cameraCut (exercise view->previous + motion vectors).
+        const float dx = 0.05f;
+        const float halfW = 2.0f * std::tan(50.0f * 0.5f * 3.14159265359f / 180.0f);
+        pose.eye[0] += dx;
+        pose.center[0] += dx;
+        ASSERT_TRUE(view.setCamera(pose));
+        gNrdPassTestState.mvU = 0.5f * dx / halfW;
+        gNrdPassTestState.mvV = 0.0f;
+        const auto f2 = runFrame();
+        EXPECT_EQ(gNrdPassTestState.observedPrevValid, 1u);
+        EXPECT_TRUE(std::isfinite(f2.geomIndirect[0]) && std::isfinite(f2.geomRoughSpec[0]));
+        EXPECT_NEAR(f2.geomIndirect[0], 1.00f, 0.15f);
+        EXPECT_NEAR(f2.geomIndirect[2], 0.40f, 0.10f);
+
+        // Frame 3: cameraCut() + step change in radiance -> NRD must reset history immediately.
+        gNrdPassTestState.mvU = 0.0f;
+        gNrdPassTestState.diffuseRadiance = {0.4f, 0.8f, 1.6f};
+        gNrdPassTestState.specularRadiance = {1.2f, 0.2f, 0.4f};
+        view.cameraCut();
+        const auto f3 = runFrame();
+        EXPECT_EQ(gNrdPassTestState.observedPrevValid, 0u);
+        EXPECT_NEAR(f3.geomIndirect[0], 0.20f, 0.10f) << "cameraCut did not reset NRD diffuse history";
+        EXPECT_NEAR(f3.geomIndirect[1], 0.20f, 0.08f);
+        EXPECT_NEAR(f3.geomIndirect[2], 1.28f, 0.15f) << "cameraCut did not reset NRD diffuse history";
+        EXPECT_NEAR(f3.geomRoughSpec[0], 1.20f, 0.15f) << "cameraCut did not reset NRD specular history";
+        EXPECT_NEAR(f3.geomRoughSpec[2], 0.40f, 0.10f);
+
+        // Frame 4: toggle temporal jitter off + step change -> NRD must reset history immediately.
+        view.setTemporalJitter(false);
+        gNrdPassTestState.diffuseRadiance = {1.6f, 0.4f, 0.2f};
+        gNrdPassTestState.specularRadiance = {0.3f, 0.9f, 0.1f};
+        const auto f4 = runFrame();
+        EXPECT_EQ(gNrdPassTestState.observedJitterEnabled, 0u);
+        EXPECT_NEAR(f4.geomIndirect[0], 0.80f, 0.12f) << "jitter toggle did not reset NRD history";
+        EXPECT_NEAR(f4.geomIndirect[2], 0.16f, 0.08f) << "jitter toggle did not reset NRD history";
+    }
+
+    // Part B: roughSpecular == false default mode on LumenNRDCompositePass (no denoisedSpecular wired).
+    {
+        gNrdPassTestState = {};
+        render::RenderGraph graph = buildGraph(false, render::RenderGraphProperties::object());
+        render::RenderGraphExecutor executor;
+        std::string log;
+        ASSERT_TRUE(executor.compile(*device, graph, kWidth, kHeight, log)) << log;
+        ASSERT_TRUE(executor.execute({
+            .graphicsQueue = device->getQueue(render::QueueType::Graphics),
+            .computeQueue = device->getQueue(render::QueueType::Compute),
+        }));
+        ASSERT_TRUE(executor.waitForSubmittedWork(10'000'000'000ull));
+        auto* colorRes = executor.outputResource("Readback.colorBuf");
+        ASSERT_NE(colorRes, nullptr);
+        ASSERT_NE(colorRes->buffer, nullptr);
+        colorRes->buffer->invalidate();
+        const auto* raw = static_cast<const float*>(colorRes->buffer->map());
+        ASSERT_NE(raw, nullptr);
+        const size_t geomBase = (16u * kWidth + 8u) * 4u;
+        const size_t skyBase = (16u * kWidth + 24u) * 4u;
+        EXPECT_NEAR(raw[geomBase + 0u], 1.30f, 0.12f);
+        EXPECT_NEAR(raw[geomBase + 1u], 0.45f, 0.08f);
+        EXPECT_NEAR(raw[geomBase + 2u], 0.50f, 0.10f);
+        EXPECT_FLOAT_EQ(raw[geomBase + 3u], 1.0f);
+        for (size_t c = 0; c < 4u; ++c) {
+            EXPECT_FLOAT_EQ(raw[skyBase + c], gNrdPassTestState.skyDirectColor[c]);
+        }
+        colorRes->buffer->unmap();
+    }
+
+    EXPECT_EQ(validationErrors.load(), 0u) << "Vulkan validation reported errors in NRDDenoisePass/LumenNRDCompositePass";
+}
 } // namespace
 } // namespace metallic::tests

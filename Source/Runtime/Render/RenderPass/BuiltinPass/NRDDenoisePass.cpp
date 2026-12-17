@@ -1,6 +1,19 @@
+#include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/RenderFrameContext.h"
+#include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderGraph/NRDRuntime.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace metallic::render::builtin_pass {
 namespace {
@@ -63,28 +76,34 @@ public:
         viewZ.usage = TextureUsageBits::Sampled;
         RenderGraphField& baseColorMetalness = reflection.addTextureInput(
             "baseColorMetalness",
-            "Base color and metalness").storageReadWrite();
+            "Base color and metalness").storageReadWrite().setOptional();
         baseColorMetalness.format = Format::RGBA8Unorm;
         baseColorMetalness.usage = TextureUsageBits::Sampled;
         RenderGraphField& diffuseConfidence = reflection.addTextureInput(
             "diffuseConfidence",
-            "Diffuse history confidence").storageReadWrite();
+            "Diffuse history confidence").storageReadWrite().setOptional();
         diffuseConfidence.format = Format::R8Unorm;
         diffuseConfidence.usage = TextureUsageBits::Sampled;
         RenderGraphField& specularConfidence = reflection.addTextureInput(
             "specularConfidence",
-            "Specular history confidence").storageReadWrite();
+            "Specular history confidence").storageReadWrite().setOptional();
         specularConfidence.format = Format::R8Unorm;
         specularConfidence.usage = TextureUsageBits::Sampled;
-        reflection.addTextureOutput("denoisedDiffuse", "NRD denoised diffuse radiance and hit distance")
-            .storageReadWrite()
-            .format = Format::RGBA16Sfloat;
-        reflection.addTextureOutput("denoisedSpecular", "NRD denoised specular radiance and hit distance")
-            .storageReadWrite()
-            .format = Format::RGBA16Sfloat;
-        reflection.addTextureOutput("validation", "NRD validation/debug output")
-            .storageReadWrite()
-            .format = Format::RGBA8Unorm;
+        RenderGraphField& denoisedDiffuse = reflection.addTextureOutput(
+            "denoisedDiffuse",
+            "NRD denoised diffuse radiance and hit distance").storageReadWrite();
+        denoisedDiffuse.format = Format::RGBA16Sfloat;
+        denoisedDiffuse.usage = TextureUsageBits::Storage | TextureUsageBits::Sampled;
+        RenderGraphField& denoisedSpecular = reflection.addTextureOutput(
+            "denoisedSpecular",
+            "NRD denoised specular radiance and hit distance").storageReadWrite();
+        denoisedSpecular.format = Format::RGBA16Sfloat;
+        denoisedSpecular.usage = TextureUsageBits::Storage | TextureUsageBits::Sampled;
+        RenderGraphField& validation = reflection.addTextureOutput(
+            "validation",
+            "NRD validation/debug output").storageReadWrite();
+        validation.format = Format::RGBA8Unorm;
+        validation.usage = TextureUsageBits::Storage | TextureUsageBits::Sampled;
         return reflection;
     }
 
@@ -130,6 +149,14 @@ public:
             return makeError(Error::Unsupported);
         }
 
+        if (device_ != context.device) {
+            nrd_.reset();
+            frameIndex_ = 0;
+            hasPreviousCamera_ = false;
+            hadBaseColorMetalness_ = false;
+            hadDiffuseConfidence_ = false;
+            hadSpecularConfidence_ = false;
+        }
         device_ = context.device;
         return {};
 #endif
@@ -158,15 +185,16 @@ public:
             !validTexture(normalRoughness) ||
             !validTexture(motionVectors) ||
             !validTexture(viewZ) ||
-            !validTexture(baseColorMetalness) ||
-            !validTexture(diffuseConfidence) ||
-            !validTexture(specularConfidence) ||
             !validTexture(denoisedDiffuse) ||
             !validTexture(denoisedSpecular) ||
             !validTexture(validation) ||
             device_ == nullptr) {
             return makeError(Error::InvalidArgument);
         }
+
+        const bool hasBaseColorMetalness = validTexture(baseColorMetalness);
+        const bool hasDiffuseConfidence = validTexture(diffuseConfidence);
+        const bool hasSpecularConfidence = validTexture(specularConfidence);
 
         const uint32_t denoiserMode = denoiserModeFromProperties(context.properties());
         const uint32_t resetSerial = uintProperty(
@@ -175,18 +203,30 @@ public:
             0,
             0,
             std::numeric_limits<uint32_t>::max());
-        if (lastDenoiserMode_ != denoiserMode || lastResetSerial_ != resetSerial ||
-            (context.viewConstants() != nullptr && context.viewConstants()->frame[1] == 0)) {
+        const ViewConstants* view = context.viewConstants();
+        const bool hasView = view != nullptr;
+        const bool temporalJitter = hasView && view->frame[2] != 0u;
+        const uint32_t cameraCutSerial = hasView ? view->frame[3] : 0u;
+        const bool resetAccumulation =
+            lastDenoiserMode_ != denoiserMode ||
+            lastResetSerial_ != resetSerial ||
+            hadViewConstants_ != hasView ||
+            (hasView && (view->frame[1] == 0u ||
+                         lastCameraCutSerial_ != cameraCutSerial ||
+                         temporalJitter != lastTemporalJitter_));
+        if (resetAccumulation) {
             frameIndex_ = 0;
             hasPreviousCamera_ = false;
             lastDenoiserMode_ = denoiserMode;
             lastResetSerial_ = resetSerial;
+            lastCameraCutSerial_ = cameraCutSerial;
+            lastTemporalJitter_ = temporalJitter;
+            hadViewConstants_ = hasView;
         }
 
-        const NRDCameraSnapshot currentCamera = cameraFromProperties(
-            context.width(),
-            context.height(),
-            context.properties());
+        const NRDCameraSnapshot currentCamera = hasView
+            ? cameraFromViewConstants(view->current, context.width(), context.height())
+            : cameraFromProperties(context.width(), context.height(), context.properties());
 
         Result<> result = ensureNrd(
             context,
@@ -205,9 +245,11 @@ public:
             return result;
         }
 
-        const NRDCameraSnapshot& previousCamera = hasPreviousCamera_
-            ? previousCamera_
-            : currentCamera;
+        const NRDCameraSnapshot previousCamera = hasView
+            ? ((hasPreviousCamera_ && view->frame[1] != 0u)
+                ? cameraFromViewConstants(view->previous, context.width(), context.height())
+                : currentCamera)
+            : (hasPreviousCamera_ ? previousCamera_ : currentCamera);
         result = runNrd(
             context,
             denoiserMode,
@@ -216,7 +258,11 @@ public:
             denoisedDiffuse,
             denoisedSpecular,
             currentCamera,
-            previousCamera);
+            previousCamera,
+            view,
+            hasBaseColorMetalness,
+            hasDiffuseConfidence,
+            hasSpecularConfidence);
         if (result) {
             ++frameIndex_;
             previousCamera_ = currentCamera;
@@ -356,6 +402,49 @@ private:
         return projection == "orthographic" || projection == "ortho";
     }
 
+    static NRDCameraSnapshot cameraFromViewConstants(
+        const ViewCameraConstants& camera,
+        uint32_t fallbackWidth,
+        uint32_t fallbackHeight)
+    {
+        constexpr float kPi = 3.14159265358979323846f;
+        NRDCameraSnapshot snapshot;
+        snapshot.eye = float3(
+            finiteOr(camera.eye[0], snapshot.eye.x),
+            finiteOr(camera.eye[1], snapshot.eye.y),
+            finiteOr(camera.eye[2], snapshot.eye.z));
+        snapshot.center = float3(
+            finiteOr(camera.center[0], snapshot.center.x),
+            finiteOr(camera.center[1], snapshot.center.y),
+            finiteOr(camera.center[2], snapshot.center.z));
+        snapshot.up = float3(
+            finiteOr(camera.upProjection[0], snapshot.up.x),
+            finiteOr(camera.upProjection[1], snapshot.up.y),
+            finiteOr(camera.upProjection[2], snapshot.up.z));
+        snapshot.orthographic = finiteOr(camera.upProjection[3], 0.0f) > 0.5f;
+        const float fallbackAspect = fallbackHeight == 0
+            ? 1.0f
+            : static_cast<float>(fallbackWidth) / static_cast<float>(fallbackHeight);
+        snapshot.aspectRatio = (std::isfinite(camera.viewport[0]) && camera.viewport[0] > 0.0f)
+            ? camera.viewport[0]
+            : fallbackAspect;
+        const float minFov = 1.0f * (kPi / 180.0f);
+        const float maxFov = 179.0f * (kPi / 180.0f);
+        snapshot.fovRadians = (std::isfinite(camera.viewport[3]) && camera.viewport[3] > 0.0f)
+            ? std::clamp(camera.viewport[3], minFov, maxFov)
+            : (50.0f * (kPi / 180.0f));
+        snapshot.zNear = std::max(finiteOr(camera.clipOrtho[0], snapshot.zNear), 0.0001f);
+        snapshot.zFar = std::max(finiteOr(camera.clipOrtho[1], snapshot.zFar), snapshot.zNear + 0.001f);
+        const float cameraDistance = std::max(length(snapshot.eye - snapshot.center), 0.001f);
+        const float defaultOrthoHeight = std::max(
+            2.0f * cameraDistance * std::tan(snapshot.fovRadians * 0.5f),
+            0.0001f);
+        snapshot.orthoHeight = (std::isfinite(camera.clipOrtho[2]) && camera.clipOrtho[2] > 0.0f)
+            ? std::max(camera.clipOrtho[2], 0.0001f)
+            : defaultOrthoHeight;
+        return snapshot;
+    }
+
     static NRDCameraSnapshot cameraFromProperties(
         uint32_t width,
         uint32_t height,
@@ -484,6 +573,14 @@ private:
             return makeError(Error::InvalidArgument);
         }
 
+        const bool hasBaseColorMetalness = validTexture(baseColorMetalness);
+        const bool hasDiffuseConfidence = validTexture(diffuseConfidence);
+        const bool hasSpecularConfidence = validTexture(specularConfidence);
+        const bool optionalInputRemoved =
+            (hadBaseColorMetalness_ && !hasBaseColorMetalness) ||
+            (hadDiffuseConfidence_ && !hasDiffuseConfidence) ||
+            (hadSpecularConfidence_ && !hasSpecularConfidence);
+
         NRDUserTexturePool pool{};
         auto put = [&pool](denoising::ResourceType resource, TextureHandle texture) {
             pool[static_cast<size_t>(resource)] = NRDTextureRef{
@@ -498,9 +595,15 @@ private:
         put(denoising::ResourceType::IN_NORMAL_ROUGHNESS, normalRoughness);
         put(denoising::ResourceType::IN_MV, motionVectors);
         put(denoising::ResourceType::IN_VIEWZ, viewZ);
-        put(denoising::ResourceType::IN_BASECOLOR_METALNESS, baseColorMetalness);
-        put(denoising::ResourceType::IN_DIFF_CONFIDENCE, diffuseConfidence);
-        put(denoising::ResourceType::IN_SPEC_CONFIDENCE, specularConfidence);
+        if (hasBaseColorMetalness) {
+            put(denoising::ResourceType::IN_BASECOLOR_METALNESS, baseColorMetalness);
+        }
+        if (hasDiffuseConfidence) {
+            put(denoising::ResourceType::IN_DIFF_CONFIDENCE, diffuseConfidence);
+        }
+        if (hasSpecularConfidence) {
+            put(denoising::ResourceType::IN_SPEC_CONFIDENCE, specularConfidence);
+        }
         put(denoising::ResourceType::OUT_VALIDATION, validation);
         put(denoising::ResourceType::IN_SIGNAL, noisyDiffuse);
         put(denoising::ResourceType::OUT_SIGNAL, denoisedDiffuse);
@@ -510,7 +613,8 @@ private:
         const bool sizeChanged = nrd_ == nullptr ||
             !nrd_->valid() ||
             nrd_->width() != width ||
-            nrd_->height() != height;
+            nrd_->height() != height ||
+            optionalInputRemoved;
         if (sizeChanged) {
             nrd_ = std::make_unique<NRDRuntime>();
             std::string log;
@@ -521,6 +625,9 @@ private:
             }
             frameIndex_ = 0;
             hasPreviousCamera_ = false;
+            hadBaseColorMetalness_ = hasBaseColorMetalness;
+            hadDiffuseConfidence_ = hasDiffuseConfidence;
+            hadSpecularConfidence_ = hasSpecularConfidence;
             return {};
         }
 
@@ -531,10 +638,19 @@ private:
         nrd_->setUserPoolTexture(denoising::ResourceType::IN_NORMAL_ROUGHNESS, *normalRoughness.texture(), *normalRoughness.view());
         nrd_->setUserPoolTexture(denoising::ResourceType::IN_MV, *motionVectors.texture(), *motionVectors.view());
         nrd_->setUserPoolTexture(denoising::ResourceType::IN_VIEWZ, *viewZ.texture(), *viewZ.view());
-        nrd_->setUserPoolTexture(denoising::ResourceType::IN_BASECOLOR_METALNESS, *baseColorMetalness.texture(), *baseColorMetalness.view());
-        nrd_->setUserPoolTexture(denoising::ResourceType::IN_DIFF_CONFIDENCE, *diffuseConfidence.texture(), *diffuseConfidence.view());
-        nrd_->setUserPoolTexture(denoising::ResourceType::IN_SPEC_CONFIDENCE, *specularConfidence.texture(), *specularConfidence.view());
+        if (hasBaseColorMetalness) {
+            nrd_->setUserPoolTexture(denoising::ResourceType::IN_BASECOLOR_METALNESS, *baseColorMetalness.texture(), *baseColorMetalness.view());
+        }
+        if (hasDiffuseConfidence) {
+            nrd_->setUserPoolTexture(denoising::ResourceType::IN_DIFF_CONFIDENCE, *diffuseConfidence.texture(), *diffuseConfidence.view());
+        }
+        if (hasSpecularConfidence) {
+            nrd_->setUserPoolTexture(denoising::ResourceType::IN_SPEC_CONFIDENCE, *specularConfidence.texture(), *specularConfidence.view());
+        }
         nrd_->setUserPoolTexture(denoising::ResourceType::OUT_VALIDATION, *validation.texture(), *validation.view());
+        hadBaseColorMetalness_ = hasBaseColorMetalness;
+        hadDiffuseConfidence_ = hasDiffuseConfidence;
+        hadSpecularConfidence_ = hasSpecularConfidence;
         return {};
     }
 
@@ -546,7 +662,11 @@ private:
         TextureHandle denoisedDiffuse,
         TextureHandle denoisedSpecular,
         const NRDCameraSnapshot& currentCamera,
-        const NRDCameraSnapshot& previousCamera)
+        const NRDCameraSnapshot& previousCamera,
+        const ViewConstants* view,
+        bool hasBaseColorMetalness,
+        bool hasDiffuseConfidence,
+        bool hasSpecularConfidence)
     {
         if (nrd_ == nullptr || !nrd_->valid()) {
             return makeError(Error::InvalidArgument);
@@ -561,6 +681,25 @@ private:
         commonSettings.motionVectorScale[0] = floatProperty(properties, "motionVectorScaleX", 1.0f, -65504.0f, 65504.0f);
         commonSettings.motionVectorScale[1] = floatProperty(properties, "motionVectorScaleY", 1.0f, -65504.0f, 65504.0f);
         commonSettings.motionVectorScale[2] = 0.0f;
+        if (view != nullptr && view->frame[2] != 0u) {
+            // Metallic ViewConstants::jitter holds subpixel sample offsets in [-0.5, 0.5] render pixels
+            // (+x right, +y down: samplePixel = pixel + 0.5 + jitter.xy, matching RasterCluster.slang and
+            // OpenPBRPrimaryGuides.slang). NRD CommonSettings::cameraJitter expects the identical sign and
+            // [-0.5, 0.5] pixel range (NRDSettings.h:111, NRDPlan.cpp:58-62, RELAX_Validation.slang:160).
+            commonSettings.cameraJitter[0] = std::clamp(finiteOr(view->jitter[0], 0.0f), -0.5f, 0.5f);
+            commonSettings.cameraJitter[1] = std::clamp(finiteOr(view->jitter[1], 0.0f), -0.5f, 0.5f);
+            commonSettings.cameraJitterPrev[0] = frameIndex_ == 0
+                ? commonSettings.cameraJitter[0]
+                : std::clamp(finiteOr(view->jitter[2], 0.0f), -0.5f, 0.5f);
+            commonSettings.cameraJitterPrev[1] = frameIndex_ == 0
+                ? commonSettings.cameraJitter[1]
+                : std::clamp(finiteOr(view->jitter[3], 0.0f), -0.5f, 0.5f);
+        } else {
+            commonSettings.cameraJitter[0] = 0.0f;
+            commonSettings.cameraJitter[1] = 0.0f;
+            commonSettings.cameraJitterPrev[0] = 0.0f;
+            commonSettings.cameraJitterPrev[1] = 0.0f;
+        }
         commonSettings.resourceSize[0] = static_cast<uint16_t>(context.width());
         commonSettings.resourceSize[1] = static_cast<uint16_t>(context.height());
         commonSettings.resourceSizePrev[0] = static_cast<uint16_t>(context.width());
@@ -576,10 +715,12 @@ private:
             ? denoising::AccumulationMode::CLEAR_AND_RESTART
             : denoising::AccumulationMode::CONTINUE;
         commonSettings.isMotionVectorInWorldSpace = boolProperty(&properties, "motionVectorInWorldSpace", false);
-        commonSettings.isBaseColorMetalnessAvailable = true;
+        commonSettings.isBaseColorMetalnessAvailable = hasBaseColorMetalness;
         commonSettings.isHistoryConfidenceAvailable =
             denoiserMode == kNRDDenoiserModeRelax &&
-            boolProperty(&properties, "relaxConfidenceInputs", true);
+            boolProperty(&properties, "relaxConfidenceInputs", true) &&
+            hasDiffuseConfidence &&
+            hasSpecularConfidence;
         commonSettings.enableValidation = boolProperty(&properties, "enableValidation", true);
 
         Result<> result = nrd_->setCommonSettings(commonSettings);
@@ -669,6 +810,12 @@ private:
     uint32_t frameIndex_ = 0;
     uint32_t lastDenoiserMode_ = std::numeric_limits<uint32_t>::max();
     uint32_t lastResetSerial_ = 0;
+    uint32_t lastCameraCutSerial_ = 0;
+    bool lastTemporalJitter_ = false;
+    bool hadViewConstants_ = false;
+    bool hadBaseColorMetalness_ = false;
+    bool hadDiffuseConfidence_ = false;
+    bool hadSpecularConfidence_ = false;
     NRDCameraSnapshot previousCamera_;
     bool hasPreviousCamera_ = false;
 #if METALLIC_HAS_NRD
@@ -676,11 +823,243 @@ private:
 #endif
 };
 
+constexpr uint64_t kLumenNRDCompositeABI = 0x4c554d454e040001ull;
+constexpr uint64_t kLumenNRDCompositeRoughSpecularABIBit = 0x0000000000100000ull;
+
+struct alignas(16) LumenNRDCompositeParams {
+    ShaderSampledImage denoisedDiffuse;
+    ShaderSampledImage denoisedSpecular;
+    ShaderSampledImage position;
+    ShaderSampledImage diffuse;
+    ShaderSampledImage directColor;
+    ShaderStorageImage indirectDiffuse;
+    ShaderStorageImage roughSpecular;
+    ShaderStorageImage color;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t flags = 0;
+    uint32_t padding = 0;
+};
+static_assert(sizeof(LumenNRDCompositeParams) == 48 &&
+    alignof(LumenNRDCompositeParams) == 16 &&
+    offsetof(LumenNRDCompositeParams, denoisedDiffuse) == 0 &&
+    offsetof(LumenNRDCompositeParams, denoisedSpecular) == 4 &&
+    offsetof(LumenNRDCompositeParams, position) == 8 &&
+    offsetof(LumenNRDCompositeParams, diffuse) == 12 &&
+    offsetof(LumenNRDCompositeParams, directColor) == 16 &&
+    offsetof(LumenNRDCompositeParams, indirectDiffuse) == 20 &&
+    offsetof(LumenNRDCompositeParams, roughSpecular) == 24 &&
+    offsetof(LumenNRDCompositeParams, color) == 28 &&
+    offsetof(LumenNRDCompositeParams, width) == 32 &&
+    offsetof(LumenNRDCompositeParams, height) == 36 &&
+    offsetof(LumenNRDCompositeParams, flags) == 40);
+
+class LumenNRDCompositePass final : public ComputePass {
+public:
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsAsyncQueue() const override { return true; }
+    bool supportsPipelinedSubmission() const override { return true; }
+
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        RenderPassReflection reflection;
+        const bool roughSpecular = roughSpecularEnabled();
+        reflection.addTextureInput("denoisedDiffuse", "NRD RELAX denoised indirect diffuse radiance")
+            .sampledRead()
+            .format = Format::RGBA16Sfloat;
+        if (roughSpecular) {
+            reflection.addTextureInput("denoisedSpecular", "NRD RELAX denoised rough specular radiance")
+                .sampledRead()
+                .format = Format::RGBA16Sfloat;
+        }
+        reflection.addTextureInput("position", "Receiver world position and linear depth validity (w > 0)")
+            .sampledRead()
+            .format = Format::RGBA32Sfloat;
+        reflection.addTextureInput("diffuse", "Receiver diffuse albedo / response")
+            .sampledRead()
+            .format = Format::RGBA16Sfloat;
+        reflection.addTextureInput("directColor", "Unexposed direct scene lighting and sky")
+            .sampledRead()
+            .format = Format::RGBA32Sfloat;
+
+        auto& indirectDiffuse = reflection.addTextureOutput("indirectDiffuse", "Composited diffuse indirect lighting")
+            .storageWrite()
+            .transient(RenderGraphInitialization::FullOverwrite);
+        indirectDiffuse.format = Format::RGBA16Sfloat;
+        indirectDiffuse.colorEncoding = DisplayColorEncoding::SceneLinear;
+
+        if (roughSpecular) {
+            auto& roughSpecOut = reflection.addTextureOutput("roughSpecular", "Denoised rough specular indirect lighting")
+                .storageWrite()
+                .transient(RenderGraphInitialization::FullOverwrite);
+            roughSpecOut.format = Format::RGBA16Sfloat;
+            roughSpecOut.colorEncoding = DisplayColorEncoding::SceneLinear;
+        }
+
+        auto& color = reflection.addTextureOutput("color", "Composited direct plus NRD-denoised indirect scene color")
+            .storageWrite()
+            .transient(RenderGraphInitialization::FullOverwrite);
+        color.format = Format::RGBA32Sfloat;
+        color.colorEncoding = DisplayColorEncoding::SceneLinear;
+        return reflection;
+    }
+
+    std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
+    {
+        return {
+            runtimeBoolSetting("roughSpecular", "Rough Specular", false, true),
+        };
+    }
+
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (context.device == nullptr) {
+            log = "LumenNRDCompositePass requires a device";
+            return makeError(Error::InvalidArgument);
+        }
+        if (!context.device->capabilities().bindlessDescriptorHeap) {
+            log = "LumenNRDCompositePass requires bindless descriptor heaps";
+            return makeError(Error::Unsupported);
+        }
+        const auto roughSpecIt = properties().find("roughSpecular");
+        if (roughSpecIt != properties().end() && !roughSpecIt->is_boolean()) {
+            log = "LumenNRDCompositePass roughSpecular must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+        const bool roughSpecular = roughSpecIt != properties().end() && roughSpecIt->get<bool>();
+        if (kernel_.valid() && device_ == context.device && compiledRoughSpecular_ == roughSpecular) {
+            return {};
+        }
+
+        device_ = context.device;
+        std::vector<SlangMacroDefine> defines;
+        if (roughSpecular) {
+            defines.push_back({"METALLIC_LUMEN_ROUGH_SPECULAR", "1"});
+        }
+        const uint64_t abi = roughSpecular
+            ? (kLumenNRDCompositeABI | kLumenNRDCompositeRoughSpecularABIBit)
+            : kLumenNRDCompositeABI;
+        Result<> result = ShaderRegistry::instance().getComputeKernel(
+            *device_,
+            SlangShaderDesc{
+                .moduleName = "Features/DistanceField/LumenNRDComposite",
+                .entryPointName = "lumenNrdCompositeMain",
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                .macroDefines = defines,
+            },
+            ComputeKernelDesc{
+                .parameters = parameterAbi<LumenNRDCompositeParams>(abi),
+                .debugName = roughSpecular ? "LumenNRDCompositeRoughSpecular" : "LumenNRDComposite",
+            },
+            kernel_,
+            log);
+        if (!result) {
+            kernel_.clear();
+            return result;
+        }
+        compiledRoughSpecular_ = roughSpecular;
+        return {};
+    }
+
+    Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        const auto roughSpec = properties().value("roughSpecular", RenderGraphProperties(false));
+        return !roughSpec.is_boolean() ||
+            roughSpec.get<bool>() != compiledRoughSpecular_ ||
+            !kernel_.valid() ||
+            device_ != context.device
+            ? compile(context, log)
+            : Result<>{};
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        if (device_ == nullptr || !kernel_.valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+        const TextureHandle denoisedDiffuse = context.inputTexture("denoisedDiffuse");
+        const TextureHandle position = context.inputTexture("position");
+        const TextureHandle diffuse = context.inputTexture("diffuse");
+        const TextureHandle directColor = context.inputTexture("directColor");
+        const TextureHandle indirectDiffuse = context.outputTexture("indirectDiffuse");
+        const TextureHandle color = context.outputTexture("color");
+        if (!validTexture(denoisedDiffuse) ||
+            !validTexture(position) ||
+            !validTexture(diffuse) ||
+            !validTexture(directColor) ||
+            !validTexture(indirectDiffuse) ||
+            !validTexture(color)) {
+            return makeError(Error::InvalidArgument);
+        }
+
+        TextureHandle denoisedSpecular{};
+        TextureHandle roughSpecularOut{};
+        if (compiledRoughSpecular_) {
+            denoisedSpecular = context.inputTexture("denoisedSpecular");
+            roughSpecularOut = context.outputTexture("roughSpecular");
+            if (!validTexture(denoisedSpecular) || !validTexture(roughSpecularOut)) {
+                return makeError(Error::InvalidArgument);
+            }
+        }
+
+        auto registry = ResourceRegistry::forDevice(*device_);
+        if (!registry) { return makeError(registry.error()); }
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(context.commandBuffer()));
+        LumenNRDCompositeParams params{};
+        params.denoisedDiffuse = writer.sampledImageHandle(denoisedDiffuse.view());
+        if (compiledRoughSpecular_) {
+            params.denoisedSpecular = writer.sampledImageHandle(denoisedSpecular.view());
+            params.roughSpecular = writer.storageImageHandle(roughSpecularOut.view());
+        }
+        params.position = writer.sampledImageHandle(position.view());
+        params.diffuse = writer.sampledImageHandle(diffuse.view());
+        params.directColor = writer.sampledImageHandle(directColor.view());
+        params.indirectDiffuse = writer.storageImageHandle(indirectDiffuse.view());
+        params.color = writer.storageImageHandle(color.view());
+        params.width = context.width();
+        params.height = context.height();
+        params.flags = compiledRoughSpecular_ ? 1u : 0u;
+
+        const uint64_t abi = compiledRoughSpecular_
+            ? (kLumenNRDCompositeABI | kLumenNRDCompositeRoughSpecularABIBit)
+            : kLumenNRDCompositeABI;
+        auto encoded = writer.encode(params, abi);
+        if (!encoded) { return makeError(encoded.error()); }
+        return kernel_.dispatch(
+            context.commandBuffer(),
+            *encoded,
+            (context.width() + 7u) / 8u,
+            (context.height() + 7u) / 8u,
+            1u);
+    }
+
+private:
+    static bool validTexture(TextureHandle texture)
+    {
+        return texture.valid() && texture.texture() != nullptr && texture.view() != nullptr;
+    }
+
+    bool roughSpecularEnabled() const
+    {
+        const auto value = properties().find("roughSpecular");
+        return value != properties().end() && value->is_boolean() && value->get<bool>();
+    }
+
+    Device* device_ = nullptr;
+    ComputeKernel kernel_;
+    bool compiledRoughSpecular_ = false;
+};
+
 } // namespace
 
 std::unique_ptr<RenderGraphPass> createNrdDenoisePass()
 {
     return std::make_unique<NRDDenoisePass>();
+}
+
+std::unique_ptr<RenderGraphPass> createLumenNrdCompositePass()
+{
+    return std::make_unique<LumenNRDCompositePass>();
 }
 
 } // namespace metallic::render::builtin_pass

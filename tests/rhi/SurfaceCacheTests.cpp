@@ -11,6 +11,7 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Debug/LumenProbeTraceReadback.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
+#include "Runtime/Render/RenderGraph/NRDRuntime.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenHardwareRayTracing.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenProbePlacement.h"
@@ -9755,6 +9756,589 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenHWRTStandardTriangleBlasCrossVendorTest);
+
+// HWRT Lumen Phase 4: validates sponza_gi_hwrt_restir_relax_compare.metallic_graph.json and runs an
+// end-to-end multi-frame Vulkan-validated A/B comparison between Side A (LumenReSTIRGatherPass ds=2 spiral ->
+// enhanced LumenTemporalGatherPass) and Side B (LumenReSTIRGatherPass ds=1 passthrough exportNRDInputs ->
+// NRDDenoisePass RELAX consuming context.viewConstants() -> LumenNRDCompositePass) across static, camera motion,
+// and camera cut frames.
+class LumenHWRTReSTIRNRDRelaxABCompareTest final : public RHITest {
+public:
+    LumenHWRTReSTIRNRDRelaxABCompareTest()
+    {
+        name = "lumen_hwrt_restir_nrd_relax_ab_compare";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+
+        // 1. Validate the shipped Phase 4 RELAX A/B sample graph regardless of NRD build flag.
+        {
+            const std::filesystem::path graphPath =
+                std::filesystem::path(PROJECT_SOURCE_DIR) / "Pipelines/Samples/sponza_gi_hwrt_restir_relax_compare.metallic_graph.json";
+            RenderGraph sampleGraph;
+            std::string graphLog;
+            if (!loadRenderGraphFromFile(graphPath, sampleGraph, graphLog) || !sampleGraph.validate(graphLog)) {
+                return RHITestResult::fail("Phase 4 RELAX compare sample graph failed validation: " + graphLog);
+            }
+            for (const auto& node : sampleGraph.nodes()) {
+                if (node.type == "GlobalDistanceFieldPagesPass") {
+                    return RHITestResult::fail("Phase 4 RELAX compare sample graph must not contain GlobalDistanceFieldPagesPass");
+                }
+            }
+            const auto* gatherNrd = sampleGraph.findNode("GatherNRD");
+            if (!gatherNrd || gatherNrd->type != "LumenReSTIRGatherPass" ||
+                gatherNrd->properties.value("downsampleFactor", 0) != 1 ||
+                gatherNrd->properties.value("upsampleMethod", std::string{}) != "passthrough" ||
+                !gatherNrd->properties.value("exportNRDInputs", false)) {
+                return RHITestResult::fail("Phase 4 RELAX compare sample graph GatherNRD must use ds=1, passthrough, exportNRDInputs=true");
+            }
+            const auto* relax = sampleGraph.findNode("Relax");
+            if (!relax || relax->type != "NRDDenoisePass" ||
+                relax->properties.value("denoiser", std::string{}) != "RELAX" ||
+                relax->properties.contains("camera")) {
+                return RHITestResult::fail("Phase 4 RELAX compare sample graph Relax must use denoiser=RELAX without hardcoded camera");
+            }
+            const auto* composite = sampleGraph.findNode("RelaxComposite");
+            if (!composite || composite->type != "LumenNRDCompositePass") {
+                return RHITestResult::fail("Phase 4 RELAX compare sample graph missing LumenNRDCompositePass 'RelaxComposite'");
+            }
+        }
+
+#if !METALLIC_HAS_NRD
+        return RHITestResult::skip("lumen_hwrt_restir_nrd_relax_ab_compare requires METALLIC_ENABLE_NRD=ON");
+#else
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {
+            .applicationName = "Lumen HWRT Phase 4 ReSTIR vs NRD RELAX A/B test",
+            .enableValidation = context.enableValidation,
+            .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true,
+            .enableShaderObject = true,
+            .enableMeshShader = true,
+            .enableTaskShader = true,
+            .enableTaskShaderSubgroupBallot = true,
+            .enableGeometryShader = true,
+            .enableSubgroupSizeControl = true,
+            .enableComputeFullSubgroups = true,
+            .preferredTaskSubgroupSize = 32,
+            .enableRayTracingAccelerationStructure = true,
+            .enableRayQuery = true,
+            .enableClusterAccelerationStructure = false,
+            .validationSink = validation.sink(),
+        });
+        if (hasError(device, Error::Unsupported)) {
+            return RHITestResult::skip("Phase 4 ReSTIR vs RELAX test requires RayQuery + Mesh/Task shader device");
+        }
+        if (!device) { return RHITestResult::fail("Could not initialize Phase 4 ReSTIR vs RELAX device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("Phase 4 ReSTIR vs RELAX test requires R16 depth storage formats");
+        }
+
+        const auto fixtureDir = context.outputDirectory / "LumenHWRTPhase4RelaxAB";
+        std::error_code fsError;
+        std::filesystem::create_directories(fixtureDir, fsError);
+        if (fsError) { return RHITestResult::fail("Failed to create Phase 4 fixture directory: " + fsError.message()); }
+
+        struct MeshBlob {
+            std::vector<float> pos;
+            std::vector<float> nrm;
+            std::vector<float> uv;
+            std::vector<uint16_t> idx;
+            std::array<float, 3> minB{};
+            std::array<float, 3> maxB{};
+        };
+        const auto appendFace = [](MeshBlob& m,
+            std::array<float, 3> p0, std::array<float, 3> p1, std::array<float, 3> p2, std::array<float, 3> p3,
+            std::array<float, 3> n) {
+            const uint16_t base = static_cast<uint16_t>(m.pos.size() / 3u);
+            const std::array<std::array<float, 3>, 4> pts{p0, p1, p2, p3};
+            constexpr std::array<std::array<float, 2>, 4> uvs{{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
+            for (size_t i = 0; i < 4; ++i) {
+                m.pos.insert(m.pos.end(), pts[i].begin(), pts[i].end());
+                m.nrm.insert(m.nrm.end(), n.begin(), n.end());
+                m.uv.insert(m.uv.end(), uvs[i].begin(), uvs[i].end());
+            }
+            const std::array<uint16_t, 6> tri{
+                base, uint16_t(base + 1u), uint16_t(base + 2u),
+                base, uint16_t(base + 2u), uint16_t(base + 3u)};
+            m.idx.insert(m.idx.end(), tri.begin(), tri.end());
+        };
+        const auto makeBox = [&](float xMin, float xMax, float yMin, float yMax, float zMin, float zMax) {
+            MeshBlob m;
+            appendFace(m, {xMin, yMin, zMin}, {xMin, yMax, zMin}, {xMax, yMax, zMin}, {xMax, yMin, zMin}, {0.0f, 0.0f, -1.0f});
+            appendFace(m, {xMin, yMin, zMax}, {xMax, yMin, zMax}, {xMax, yMax, zMax}, {xMin, yMax, zMax}, {0.0f, 0.0f, 1.0f});
+            appendFace(m, {xMin, yMin, zMin}, {xMin, yMin, zMax}, {xMin, yMax, zMax}, {xMin, yMax, zMin}, {-1.0f, 0.0f, 0.0f});
+            appendFace(m, {xMax, yMin, zMin}, {xMax, yMax, zMin}, {xMax, yMax, zMax}, {xMax, yMin, zMax}, {1.0f, 0.0f, 0.0f});
+            appendFace(m, {xMin, yMin, zMin}, {xMax, yMin, zMin}, {xMax, yMin, zMax}, {xMin, yMin, zMax}, {0.0f, -1.0f, 0.0f});
+            appendFace(m, {xMin, yMax, zMin}, {xMin, yMax, zMax}, {xMax, yMax, zMax}, {xMax, yMax, zMin}, {0.0f, 1.0f, 0.0f});
+            m.minB = {xMin, yMin, zMin};
+            m.maxB = {xMax, yMax, zMax};
+            return m;
+        };
+
+        // Open-sky courtyard scene: guarantees BOTH substantial open sky (y > 0.65) AND strong diffuse+roughSpecular GI.
+        // 0: Floor (neutral white diffuse, baked)
+        // 1: BackWall (neutral white diffuse, tops out at y=0.65 leaving open sky above, baked)
+        // 2: LeftEmitter (large warm emissive panel driving GI bounce onto Floor and BackWall, baked)
+        // 3: GlossyTile (mid-roughness floor insert exercising roughSpecular path, unbaked)
+        const std::array<MeshBlob, 4> meshes{
+            makeBox(-3.5f, 3.5f, -1.2f, -1.0f, -3.5f, 2.2f),
+            makeBox(-3.5f, 3.5f, -1.0f, 0.65f, 1.6f, 2.0f),
+            makeBox(-3.4f, -3.0f, -1.0f, 1.6f, -2.5f, 1.8f),
+            makeBox(0.0f, 2.2f, -1.0f, -0.96f, -1.8f, 1.0f),
+        };
+
+        std::vector<uint8_t> binBytes;
+        const auto appendBytes = [&](const void* data, size_t bytes) -> size_t {
+            while ((binBytes.size() & 3u) != 0u) { binBytes.push_back(0u); }
+            const size_t offset = binBytes.size();
+            const auto* ptr = static_cast<const uint8_t*>(data);
+            binBytes.insert(binBytes.end(), ptr, ptr + bytes);
+            return offset;
+        };
+
+        RenderGraphProperties gltf = RenderGraphProperties::object();
+        gltf["asset"] = {{"version", "2.0"}};
+        gltf["extensionsUsed"] = RenderGraphProperties::array({"KHR_materials_emissive_strength"});
+        gltf["scene"] = 0;
+        gltf["scenes"] = RenderGraphProperties::array({RenderGraphProperties{{"nodes", {0, 1, 2, 3}}}});
+        gltf["nodes"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"name", "Floor"}, {"mesh", 0}},
+            RenderGraphProperties{{"name", "BackWall"}, {"mesh", 1}},
+            RenderGraphProperties{{"name", "LeftEmitter"}, {"mesh", 2}},
+            RenderGraphProperties{{"name", "GlossyTile"}, {"mesh", 3}},
+        });
+        gltf["bufferViews"] = RenderGraphProperties::array();
+        gltf["accessors"] = RenderGraphProperties::array();
+        gltf["meshes"] = RenderGraphProperties::array();
+
+        for (size_t i = 0; i < meshes.size(); ++i) {
+            const auto& m = meshes[i];
+            const uint32_t bvBase = static_cast<uint32_t>(i * 4u);
+            const size_t posBytes = m.pos.size() * sizeof(float);
+            const size_t nrmBytes = m.nrm.size() * sizeof(float);
+            const size_t uvBytes = m.uv.size() * sizeof(float);
+            const size_t idxBytes = m.idx.size() * sizeof(uint16_t);
+            const size_t posOff = appendBytes(m.pos.data(), posBytes);
+            const size_t nrmOff = appendBytes(m.nrm.data(), nrmBytes);
+            const size_t uvOff = appendBytes(m.uv.data(), uvBytes);
+            const size_t idxOff = appendBytes(m.idx.data(), idxBytes);
+            const uint32_t vertCount = static_cast<uint32_t>(m.pos.size() / 3u);
+
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", posOff}, {"byteLength", posBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", nrmOff}, {"byteLength", nrmBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", uvOff}, {"byteLength", uvBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", idxOff}, {"byteLength", idxBytes}});
+
+            gltf["accessors"].push_back({{"bufferView", bvBase + 0u}, {"componentType", 5126}, {"count", vertCount},
+                {"type", "VEC3"}, {"min", {m.minB[0], m.minB[1], m.minB[2]}}, {"max", {m.maxB[0], m.maxB[1], m.maxB[2]}}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 1u}, {"componentType", 5126}, {"count", vertCount}, {"type", "VEC3"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 2u}, {"componentType", 5126}, {"count", vertCount}, {"type", "VEC2"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 3u}, {"componentType", 5123}, {"count", m.idx.size()}, {"type", "SCALAR"}});
+
+            gltf["meshes"].push_back({{"primitives", RenderGraphProperties::array({RenderGraphProperties{
+                {"attributes", {{"POSITION", bvBase + 0u}, {"NORMAL", bvBase + 1u}, {"TEXCOORD_0", bvBase + 2u}}},
+                {"indices", bvBase + 3u},
+                {"material", i},
+            }})}});
+        }
+
+        const auto binPath = fixtureDir / "Scene.bin";
+        {
+            std::ofstream binOut(binPath, std::ios::binary | std::ios::trunc);
+            binOut.write(reinterpret_cast<const char*>(binBytes.data()), static_cast<std::streamsize>(binBytes.size()));
+            if (!binOut) { return RHITestResult::fail("Failed to write Phase 4 Scene.bin"); }
+        }
+        gltf["buffers"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"uri", "Scene.bin"}, {"byteLength", binBytes.size()}},
+        });
+        gltf["materials"] = RenderGraphProperties::array({
+            RenderGraphProperties{
+                {"name", "FloorWhite"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.85, 0.85, 0.85, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.88}}},
+            },
+            RenderGraphProperties{
+                {"name", "BackWallWhite"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.85, 0.85, 0.85, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.88}}},
+            },
+            RenderGraphProperties{
+                {"name", "LeftWarmEmitter"},
+                {"emissiveFactor", {1.0, 0.55, 0.18}},
+                {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 10.0}}}}},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.1, 0.1, 0.1, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+            RenderGraphProperties{
+                {"name", "GlossyTile"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.8, 0.85, 0.9, 1.0}}, {"metallicFactor", 0.2}, {"roughnessFactor", 0.35}}},
+            },
+        });
+
+        const auto gltfPath = fixtureDir / "Scene.gltf";
+        {
+            std::ofstream gltfOut(gltfPath, std::ios::trunc);
+            gltfOut << gltf.dump(2) << '\n';
+            if (!gltfOut) { return RHITestResult::fail("Failed to write Phase 4 Scene.gltf"); }
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load Phase 4 fixture: " + document.lastLoadResult().error);
+        }
+
+        std::string log;
+        std::vector<std::string> cardPaths;
+        for (int32_t mesh : {0, 1, 2}) {
+            const auto cards = fixtureDir / ("Phase4Mesh" + std::to_string(mesh) + ".meshcards");
+            if (!writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail("Phase 4 writeAnalyticBoxCards: " + log);
+            }
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        RenderGraph graph;
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {{"visualization", "none"}, {"enableClusterRtx", false}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"materialBinning", false}, {"outputLinear", true},
+                {"exportLumenReceivers", true}, {"exportLumenPreviousPosition", true},
+                {"exportLumenSpecular", true}, {"exportLumenDiffuseAlbedo", true}}) ||
+            !graph.addNode("SceneAccelerationStructurePass", "SceneAS", {
+                {"AsyncComputePreferred", false}, {"accelerationStructureBackend", "auto"}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceCache", {
+                {"meshCardPaths", cardPaths}, {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge},
+                {"shadowedLighting", true}, {"hardwareSunShadows", true},
+                {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenRadiosityPass", "Radiosity", {
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"persistentCards", true},
+                {"maxCardsPerFrame", 18u}, {"hardwareRayTracing", true}, {"hardwareAlphaTest", true}}) ||
+            !graph.addNode("LumenReSTIRGatherPass", "Gather", {
+                {"maxTraceDistance", 24.0f}, {"downsampleFactor", 2u},
+                {"temporalResampling", true}, {"numSpatialPasses", 2u}, {"numSpatialSamples", 4u},
+                {"spatialVisibility", "hwrtFinal"}, {"upsampleMethod", "spiral"}, {"upsampleNumSamples", 12u},
+                {"dynamicReprojection", true}, {"fastLightingUpdate", true},
+                {"roughSpecular", true}, {"exportIndirectIrradiance", true}, {"exportResolveVariance", true},
+                {"hardwareAlphaTest", true}, {"hitLighting", true}}) ||
+            !graph.addNode("LumenTemporalGatherPass", "Temporal", {
+                {"maxFramesAccumulated", 16u}, {"stochasticHistoryQuantization", true},
+                {"dynamicReprojection", true}, {"fastLightingUpdate", true},
+                {"roughSpecular", true}, {"historyFix", true},
+                {"neighborhoodClamp", true}, {"neighborhoodClampGamma", 1.5f},
+                {"varianceGuidedBilateral", true}}) ||
+            !graph.addNode("LumenReSTIRGatherPass", "GatherNRD", {
+                {"maxTraceDistance", 24.0f}, {"downsampleFactor", 1u},
+                {"temporalResampling", true}, {"numSpatialPasses", 1u}, {"numSpatialSamples", 4u},
+                {"spatialVisibility", "hwrtFinal"}, {"upsampleMethod", "passthrough"},
+                {"dynamicReprojection", true}, {"fastLightingUpdate", true},
+                {"roughSpecular", true}, {"exportNRDInputs", true},
+                {"hardwareAlphaTest", true}, {"hitLighting", true}}) ||
+            !graph.addNode("NRDDenoisePass", "Relax", {
+                {"denoiser", "RELAX"}, {"enableValidation", false}, {"relaxConfidenceInputs", false},
+                {"denoisingRange", 95.0f}, {"relaxHistoryLength", 30u}, {"relaxFastHistoryLength", 6u},
+                {"relaxAtrousIterations", 5u}, {"relaxAntiFirefly", true}}) ||
+            !graph.addNode("LumenNRDCompositePass", "RelaxComposite", {{"roughSpecular", true}}) ||
+            !graph.addNode("SliderDebugPass", "Slider", {{"splitPosition", 0.5f}, {"orientation", "vertical"}}) ||
+            !graph.addNode("FinalBlitPass", "FinalBlit")) {
+            return RHITestResult::fail("Could not add Phase 4 RELAX A/B graph nodes");
+        }
+
+        const auto edge = [&](std::string_view from, std::string_view src, std::string_view to, std::string_view dst) {
+            return graph.addEdge(makeRenderGraphFieldName(from, src), makeRenderGraphFieldName(to, dst));
+        };
+        if (!edge("VBuffer", "visibility", "Deferred", "visibility") ||
+            !edge("VBuffer", "depth", "Deferred", "depth") ||
+            !edge("VBuffer", "rasterInfo", "Deferred", "rasterInfo") ||
+            !edge("SceneAS", "accelerationStructure", "SurfaceCache", "accelerationStructure") ||
+            !edge("SceneAS", "accelerationStructure", "Radiosity", "accelerationStructure") ||
+            !edge("SurfaceCache", "cards", "Radiosity", "cards") ||
+            !edge("SurfaceCache", "scene", "Radiosity", "cardScene") ||
+            !edge("SurfaceCache", "depth", "Radiosity", "cardDepth") ||
+            !edge("SurfaceCache", "lighting", "Radiosity", "cardLighting") ||
+            !edge("SurfaceCache", "normal", "Radiosity", "cardNormal") ||
+            !edge("SurfaceCache", "albedo", "Radiosity", "cardAlbedo") ||
+            !edge("SurfaceCache", "emissive", "Radiosity", "cardEmissive") ||
+            !edge("SurfaceCache", "directIrradiance", "Radiosity", "cardDirectLighting") ||
+            !edge("SurfaceCache", "cardUpdates", "Radiosity", "cardUpdates") ||
+            // Side A: Gather (ds=2 spiral) -> Temporal
+            !edge("SceneAS", "accelerationStructure", "Gather", "accelerationStructure") ||
+            !edge("SurfaceCache", "cards", "Gather", "cards") ||
+            !edge("SurfaceCache", "scene", "Gather", "cardScene") ||
+            !edge("SurfaceCache", "depth", "Gather", "cardDepth") ||
+            !edge("Radiosity", "lighting", "Gather", "cardLighting") ||
+            !edge("Deferred", "lumenPosition", "Gather", "position") ||
+            !edge("Deferred", "lumenNormal", "Gather", "normal") ||
+            !edge("Deferred", "lumenDiffuse", "Gather", "diffuse") ||
+            !edge("Deferred", "color", "Gather", "directColor") ||
+            !edge("Deferred", "lumenPreviousPosition", "Gather", "previousPosition") ||
+            !edge("Deferred", "lumenSpecular", "Gather", "specular") ||
+            !edge("Gather", "indirectIrradiance", "Temporal", "currentIndirectDiffuse") ||
+            !edge("Gather", "roughSpecular", "Temporal", "currentRoughSpecular") ||
+            !edge("Gather", "resolveVariance", "Temporal", "resolveVariance") ||
+            !edge("Deferred", "lumenPosition", "Temporal", "position") ||
+            !edge("Deferred", "lumenNormal", "Temporal", "normal") ||
+            !edge("Deferred", "color", "Temporal", "directColor") ||
+            !edge("Deferred", "lumenPreviousPosition", "Temporal", "previousPosition") ||
+            !edge("Deferred", "lumenDiffuseAlbedo", "Temporal", "diffuseAlbedo") ||
+            // Side B: GatherNRD (ds=1 passthrough) -> Relax -> RelaxComposite
+            !edge("SceneAS", "accelerationStructure", "GatherNRD", "accelerationStructure") ||
+            !edge("SurfaceCache", "cards", "GatherNRD", "cards") ||
+            !edge("SurfaceCache", "scene", "GatherNRD", "cardScene") ||
+            !edge("SurfaceCache", "depth", "GatherNRD", "cardDepth") ||
+            !edge("Radiosity", "lighting", "GatherNRD", "cardLighting") ||
+            !edge("Deferred", "lumenPosition", "GatherNRD", "position") ||
+            !edge("Deferred", "lumenNormal", "GatherNRD", "normal") ||
+            !edge("Deferred", "lumenDiffuse", "GatherNRD", "diffuse") ||
+            !edge("Deferred", "color", "GatherNRD", "directColor") ||
+            !edge("Deferred", "lumenPreviousPosition", "GatherNRD", "previousPosition") ||
+            !edge("Deferred", "lumenSpecular", "GatherNRD", "specular") ||
+            !edge("GatherNRD", "nrdNoisyDiffuse", "Relax", "noisyDiffuse") ||
+            !edge("GatherNRD", "nrdNoisySpecular", "Relax", "noisySpecular") ||
+            !edge("GatherNRD", "nrdNormalRoughness", "Relax", "normalRoughness") ||
+            !edge("GatherNRD", "nrdMotionVectors", "Relax", "motionVectors") ||
+            !edge("GatherNRD", "nrdViewZ", "Relax", "viewZ") ||
+            !edge("Relax", "denoisedDiffuse", "RelaxComposite", "denoisedDiffuse") ||
+            !edge("Relax", "denoisedSpecular", "RelaxComposite", "denoisedSpecular") ||
+            !edge("Deferred", "lumenPosition", "RelaxComposite", "position") ||
+            !edge("Deferred", "lumenDiffuse", "RelaxComposite", "diffuse") ||
+            !edge("Deferred", "color", "RelaxComposite", "directColor") ||
+            // Presentation
+            !edge("Temporal", "color", "Slider", "sourceA") ||
+            !edge("RelaxComposite", "color", "Slider", "sourceB") ||
+            !edge("Slider", "color", "FinalBlit", "source") ||
+            !graph.markOutput("FinalBlit.color") ||
+            !graph.markOutput("Temporal.indirectDiffuse") ||
+            !graph.markOutput("RelaxComposite.indirectDiffuse")) {
+            return RHITestResult::fail("Could not wire Phase 4 RELAX A/B comparison graph");
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = true});
+        environment::WorldEnvironment env;
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.moon.enabled = false;
+        env.sun.enabled = true;
+        env.sun.direction = {0.25f, -0.8f, 0.545f};
+        env.sun.illuminance = 3.0f;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Could not configure Phase 4 lighting");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.2f, 0.35f, -3.2f};
+        camera.center = {0.0f, 0.30f, 1.6f};
+        camera.up = {0.0f, 1.0f, 0.0f};
+        camera.fovDegrees = 60.0f;
+        camera.nearPlane = 0.05f;
+        camera.farPlane = 48.0f;
+        camera.orthographic = false;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid Phase 4 perspective camera");
+        }
+        view.setTemporalJitter(true);
+
+        HistoryResourceManager history;
+        if (!history.initialize(gpu)) { return RHITestResult::fail("Could not initialize Phase 4 history"); }
+
+        CardUpdateInspector inspector;
+        const auto makeCaptureBatch = [&]() {
+            return debug::DebugValue{{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+                {{"pass", "Deferred"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("Deferred.lumenPosition"),
+                    cardAtlasCapture("Deferred.color")})}},
+                {{"pass", "Temporal"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("Temporal.indirectDiffuse"),
+                    cardAtlasCapture("Temporal.color")})}},
+                {{"pass", "RelaxComposite"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("RelaxComposite.indirectDiffuse"),
+                    cardAtlasCapture("RelaxComposite.color")})}},
+                {{"pass", "Slider"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("Slider.color")})}},
+            })}}}};
+        };
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("Phase 4 RELAX A/B compile failed: " + log);
+        }
+
+        const RenderGraphSubmitDesc submit{.graphicsQueue = gpu.getQueue(QueueType::Graphics),
+            .historyResources = &history, .recordingWorkerLimit = 1};
+
+        struct FrameMetrics {
+            uint64_t skyPixels = 0;
+            uint64_t geomPixels = 0;
+            double meanLumaA = 0.0;
+            double meanLumaB = 0.0;
+            double maxSkyErrA = 0.0;
+            double maxSkyErrB = 0.0;
+        };
+
+        const auto runFrame = [&](bool verifyMetrics, FrameMetrics& out, std::string_view label) -> std::string {
+            inspector.request = makeCaptureBatch();
+            inspector.response = debug::DebugValue{};
+            if (const auto r = executor.execute(submit); !r) {
+                return std::string(label) + ": execute failed (" + std::string(resultToString(r)) + ")";
+            }
+            if (!executor.waitForSubmittedWork()) {
+                return std::string(label) + ": waitForSubmittedWork failed";
+            }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") {
+                return std::string(label) + ": readback failed (" + inspector.response.dump() + ")";
+            }
+            if (!verifyMetrics) { return {}; }
+            const auto& jobs = inspector.response.at("result").at("jobs");
+            if (jobs.size() != 4u) { return std::string(label) + ": expected 4 capture jobs"; }
+            const auto getCap = [&](size_t jobIdx) {
+                return inspector.runtime.core().completedCapture(jobs.at(jobIdx).at("job").get<std::string>());
+            };
+            const auto defCap = getCap(0u);
+            const auto tmpCap = getCap(1u);
+            const auto rlxCap = getCap(2u);
+            const auto sldCap = getCap(3u);
+            if (!defCap || !tmpCap || !rlxCap || !sldCap ||
+                defCap->artifacts.size() != 2u || tmpCap->artifacts.size() != 2u ||
+                rlxCap->artifacts.size() != 2u || sldCap->artifacts.size() != 1u) {
+                return std::string(label) + ": incomplete capture artifacts";
+            }
+            const size_t bytesF32 = kAtlasPixels * 16u;
+            const size_t bytesF16 = kAtlasPixels * 8u;
+            if (defCap->artifacts[0].bytes.size() != bytesF32 || defCap->artifacts[1].bytes.size() != bytesF32 ||
+                tmpCap->artifacts[0].bytes.size() != bytesF16 || tmpCap->artifacts[1].bytes.size() != bytesF32 ||
+                rlxCap->artifacts[0].bytes.size() != bytesF16 || rlxCap->artifacts[1].bytes.size() != bytesF32 ||
+                sldCap->artifacts[0].bytes.size() != bytesF32) {
+                return std::string(label) + ": readback byte size mismatch";
+            }
+
+            const auto& posBytes = defCap->artifacts[0].bytes;
+            const auto& dirBytes = defCap->artifacts[1].bytes;
+            const auto& giABytes = tmpCap->artifacts[0].bytes;
+            const auto& colABytes = tmpCap->artifacts[1].bytes;
+            const auto& giBBytes = rlxCap->artifacts[0].bytes;
+            const auto& colBBytes = rlxCap->artifacts[1].bytes;
+            const auto& sldBytes = sldCap->artifacts[0].bytes;
+
+            out = {};
+            double sumA = 0.0, sumB = 0.0;
+            uint64_t nonFinite = 0, negative = 0;
+            for (size_t p = 0; p < kAtlasPixels; ++p) {
+                const auto pos = readSurfaceValue<std::array<float, 4>>(posBytes, p);
+                const auto dir = readSurfaceValue<std::array<float, 4>>(dirBytes, p);
+                const auto giAHalf = readSurfaceValue<std::array<uint16_t, 4>>(giABytes, p);
+                const auto giBHalf = readSurfaceValue<std::array<uint16_t, 4>>(giBBytes, p);
+                const auto colA = readSurfaceValue<std::array<float, 4>>(colABytes, p);
+                const auto colB = readSurfaceValue<std::array<float, 4>>(colBBytes, p);
+                const auto sld = readSurfaceValue<std::array<float, 4>>(sldBytes, p);
+
+                const std::array<float, 3> giA{halfToFloat(giAHalf[0]), halfToFloat(giAHalf[1]), halfToFloat(giAHalf[2])};
+                const std::array<float, 3> giB{halfToFloat(giBHalf[0]), halfToFloat(giBHalf[1]), halfToFloat(giBHalf[2])};
+                for (size_t c = 0; c < 3; ++c) {
+                    if (!std::isfinite(giA[c]) || !std::isfinite(giB[c]) ||
+                        !std::isfinite(colA[c]) || !std::isfinite(colB[c]) || !std::isfinite(sld[c])) {
+                        ++nonFinite;
+                    }
+                    if (giA[c] < -1e-4f || giB[c] < -1e-4f || colA[c] < -1e-4f || colB[c] < -1e-4f) {
+                        ++negative;
+                    }
+                }
+                if (pos[3] <= 0.0f) {
+                    ++out.skyPixels;
+                    for (size_t c = 0; c < 3; ++c) {
+                        out.maxSkyErrA = std::max(out.maxSkyErrA, std::max<double>(std::abs(giA[c]), std::abs(colA[c] - dir[c])));
+                        out.maxSkyErrB = std::max(out.maxSkyErrB, std::max<double>(std::abs(giB[c]), std::abs(colB[c] - dir[c])));
+                    }
+                } else {
+                    ++out.geomPixels;
+                    const double lumaA = 0.2126 * std::max<double>(giA[0], 0.0) +
+                        0.7152 * std::max<double>(giA[1], 0.0) + 0.0722 * std::max<double>(giA[2], 0.0);
+                    const double lumaB = 0.2126 * std::max<double>(giB[0], 0.0) +
+                        0.7152 * std::max<double>(giB[1], 0.0) + 0.0722 * std::max<double>(giB[2], 0.0);
+                    sumA += lumaA;
+                    sumB += lumaB;
+                }
+            }
+            if (nonFinite > 0 || negative > 0) {
+                return std::format("{}: nonFinite={} negative={}", label, nonFinite, negative);
+            }
+            if (out.skyPixels < 1000u || out.geomPixels < 2000u) {
+                return std::format("{}: unexpected scene coverage sky={} geom={}", label, out.skyPixels, out.geomPixels);
+            }
+            out.meanLumaA = sumA / double(out.geomPixels);
+            out.meanLumaB = sumB / double(out.geomPixels);
+            if (out.maxSkyErrA > 1e-3 || out.maxSkyErrB > 1e-3) {
+                return std::format("{}: sky preservation failed (maxSkyErrA={:.6f} maxSkyErrB={:.6f})",
+                    label, out.maxSkyErrA, out.maxSkyErrB);
+            }
+            if (!(out.meanLumaA > 0.05) || !(out.meanLumaB > 0.05)) {
+                return std::format("{}: dark GI output (meanLumaA={:.4f} meanLumaB={:.4f})",
+                    label, out.meanLumaA, out.meanLumaB);
+            }
+            return {};
+        };
+
+        FrameMetrics unused{}, staticM{}, motionM{}, cutM{};
+        // Frames 0..2: static convergence with temporal jitter enabled.
+        if (auto err = runFrame(false, unused, "Phase 4 Frame 0"); !err.empty()) { return RHITestResult::fail(err); }
+        if (auto err = runFrame(false, unused, "Phase 4 Frame 1"); !err.empty()) { return RHITestResult::fail(err); }
+        if (auto err = runFrame(true, staticM, "Phase 4 Frame 2 static"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // Frames 3..4: smooth camera translation exercising live viewConstants previous camera + NRD motion vectors.
+        camera.eye = {0.45f, 0.35f, -3.15f};
+        camera.center = {0.20f, 0.30f, 1.6f};
+        if (!view.setCamera(camera)) { return RHITestResult::fail("Phase 4 Frame 3 camera update failed"); }
+        if (auto err = runFrame(false, unused, "Phase 4 Frame 3 motion"); !err.empty()) { return RHITestResult::fail(err); }
+
+        camera.eye = {0.70f, 0.35f, -3.10f};
+        camera.center = {0.40f, 0.30f, 1.6f};
+        if (!view.setCamera(camera)) { return RHITestResult::fail("Phase 4 Frame 4 camera update failed"); }
+        if (auto err = runFrame(true, motionM, "Phase 4 Frame 4 motion"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // Frame 5: camera cut resetting NRD RELAX + LumenTemporalGatherPass + ReSTIR histories cleanly.
+        camera.eye = {-0.45f, 0.40f, -3.05f};
+        camera.center = {-0.15f, 0.30f, 1.6f};
+        if (!view.setCamera(camera)) { return RHITestResult::fail("Phase 4 Frame 5 camera update failed"); }
+        view.cameraCut();
+        if (auto err = runFrame(true, cutM, "Phase 4 Frame 5 cut"); !err.empty()) { return RHITestResult::fail(err); }
+
+        const double staticRatio = staticM.meanLumaB / std::max(staticM.meanLumaA, 1e-6);
+        const double motionRatio = motionM.meanLumaB / std::max(motionM.meanLumaA, 1e-6);
+        const double cutRatio = cutM.meanLumaB / std::max(cutM.meanLumaA, 1e-6);
+        if (staticRatio < 0.45 || staticRatio > 2.2 ||
+            motionRatio < 0.45 || motionRatio > 2.2 ||
+            cutRatio < 0.35 || cutRatio > 2.8) {
+            return RHITestResult::fail(std::format(
+                "Phase 4 Side A vs Side B mean GI energy diverged: static(A={:.4f}, B={:.4f}, ratio={:.3f}) "
+                "motion(A={:.4f}, B={:.4f}, ratio={:.3f}) cut(A={:.4f}, B={:.4f}, ratio={:.3f})",
+                staticM.meanLumaA, staticM.meanLumaB, staticRatio,
+                motionM.meanLumaA, motionM.meanLumaB, motionRatio,
+                cutM.meanLumaA, cutM.meanLumaB, cutRatio));
+        }
+
+        if (validation.failed()) {
+            return RHITestResult::fail("Phase 4 RELAX A/B Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format(
+            "HWRT Phase 4 ReSTIR vs NRD RELAX A/B verified (sample graph valid; 6 frames w/ jitter, motion & cut; "
+            "static A={:.3f}/B={:.3f} [{:.2f}x], motion A={:.3f}/B={:.3f} [{:.2f}x], cut A={:.3f}/B={:.3f} [{:.2f}x]; "
+            "sky={} geom={}; 0 VUIDs).",
+            staticM.meanLumaA, staticM.meanLumaB, staticRatio,
+            motionM.meanLumaA, motionM.meanLumaB, motionRatio,
+            cutM.meanLumaA, cutM.meanLumaB, cutRatio,
+            staticM.skyPixels, staticM.geomPixels));
+#endif
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenHWRTReSTIRNRDRelaxABCompareTest);
 
 } // namespace
 } // namespace metallic::tests

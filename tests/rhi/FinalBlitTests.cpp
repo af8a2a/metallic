@@ -575,6 +575,7 @@ public:
             {"cornell_box_compare.metallic_graph.json", {"Slider.color", true}},
             {"sponza_gi_realtime.metallic_graph.json", {"Reflections.color", true}},
             {"sponza_gi_hwrt_restir.metallic_graph.json", {"Temporal.color", true}},
+            {"sponza_gi_hwrt_restir_relax_compare.metallic_graph.json", {"Slider.color", true}},
             {"sponza_gi_atmosphere.metallic_graph.json", {"DLSSSR.color", false, true}},
             {"sponza_gi_path_tracing.metallic_graph.json", {"PathTrace.color", true}},
             {"sponza_gi_compare.metallic_graph.json", {"Slider.color", true}},
