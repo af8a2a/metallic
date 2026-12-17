@@ -218,6 +218,11 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         if (closure.op == MaterialClosureOp::Slab) {
             statements += slabAssign(root, "result.inputs.first", "result.inputs.firstNormalTS");
             statements += "    result.inputs.secondNormalTS = float4(0.0, 0.0, 1.0, 0.0);\n";
+            const std::string auxKey = "closure" + std::to_string(root) + "AuxData";
+            if (const auto foundAux = ir.outputs().find(auxKey); foundAux != ir.outputs().end()) {
+                statements += "    result.inputs.second.diffuseRoughness = saturate(v" +
+                    std::to_string(foundAux->second) + ");\n";
+            }
         } else {
             const uint32_t leftId = closure.operands[0];
             const uint32_t rightId = closure.operands[1];

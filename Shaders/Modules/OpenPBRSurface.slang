@@ -1047,8 +1047,19 @@ public struct SceneSingleSlabModel : ISceneSlabModel
     {
         Closure closure;
         closure.slab = inputs.first;
-        closure.normal = float4(resolveSceneSlabNormal(inputs.firstNormalTS, frame), 0);
+        closure.normal = float4(resolveSceneSlabNormal(inputs.firstNormalTS, frame), 0.0);
         closure.tangent = frame.tangent;
+        bool isToonFaceSdf = (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5) &&
+            (inputs.second.diffuseRoughness.z > 1e-4);
+        if (isToonFaceSdf) {
+            float3 headFwdWS, headRightWS;
+            Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headFwdWS, headRightWS);
+            closure.normal.w = packStylizedFaceSdf(
+                inputs.second.diffuseRoughness.x,
+                inputs.second.diffuseRoughness.y,
+                inputs.second.diffuseRoughness.z);
+            closure.tangent = packStylizedHeadBasis(headFwdWS, headRightWS);
+        }
         return closure;
     }
 };
@@ -1061,10 +1072,22 @@ public struct SceneDualSlabModel : ISceneSlabModel
         Closure closure;
         closure.first = inputs.first;
         closure.second = inputs.second;
-        closure.firstNormal = float4(resolveSceneSlabNormal(inputs.firstNormalTS, frame), 0);
-        closure.secondNormal = float4(resolveSceneSlabNormal(inputs.secondNormalTS, frame), 0);
+        closure.firstNormal = float4(resolveSceneSlabNormal(inputs.firstNormalTS, frame), 0.0);
+        closure.secondNormal = float4(resolveSceneSlabNormal(inputs.secondNormalTS, frame), 0.0);
         closure.tangent = frame.tangent;
         closure.control = inputs.control;
+        bool isToonFaceSdf = (inputs.control.x < 0.5) &&
+            (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5) &&
+            (inputs.second.diffuseRoughness.z > 1e-4);
+        if (isToonFaceSdf) {
+            float3 headFwdWS, headRightWS;
+            Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headFwdWS, headRightWS);
+            closure.firstNormal.w = packStylizedFaceSdf(
+                inputs.second.diffuseRoughness.x,
+                inputs.second.diffuseRoughness.y,
+                inputs.second.diffuseRoughness.z);
+            closure.tangent = packStylizedHeadBasis(headFwdWS, headRightWS);
+        }
         return closure;
     }
 };

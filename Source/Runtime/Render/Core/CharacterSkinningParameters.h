@@ -156,7 +156,7 @@ struct CharacterPublishScalpParams
     CHAR_SKIN_FLOAT4(headWorldRow2);
 };
 
-// M4.3/M4.5A Dynamic Facial Wrinkle, Corneal Eye Optics, Tear-Line Meniscus & Cheek Blush Uniforms (64B)
+// M4.3/M4.5A Dynamic Facial Wrinkle, Corneal Eye Optics, Tear-Line Meniscus, Cheek Blush & Live Head Basis Uniforms (96B)
 // Bound via SceneRealtimeResourceParameters::characterWrinkles into OpenPBR / VisibilityBufferDeferred shading.
 #ifdef __cplusplus
 struct alignas(16) CharacterDynamicWrinkleParams
@@ -164,13 +164,15 @@ struct alignas(16) CharacterDynamicWrinkleParams
 struct CharacterDynamicWrinkleParams
 #endif
 {
-    CharSkinUInt enabled;             // 1 when any dynamic wrinkle or periocular/eye/blush feature is active
+    CharSkinUInt enabled;             // 1 when any dynamic wrinkle, periocular/eye/blush, or live head-basis feature is active
     CharSkinUInt targetMaterialIndex; // Exact scene sourceMaterialIndex for HeadSkin (0xffffffffu = none)
-    CharSkinUInt flags;               // bit0..3 wrinkle/debug, bit4 eyeOptics, bit5 tearLine, bit6 cheekBlush
+    CharSkinUInt flags;               // bit0..3 wrinkle/debug, bit4 eyeOptics, bit5 tearLine, bit6 cheekBlush, bit7 headBasis
     CharSkinUInt eyeMaterialIndex;    // Exact scene sourceMaterialIndex for Eyes (0xffffffffu = none)
     CHAR_SKIN_FLOAT4(weights0);       // x: forehead, y: glabella, z: crowsfeetL, w: crowsfeetR
     CHAR_SKIN_FLOAT4(weights1);       // x: nasolabialL, y: nasolabialR, z: normalStrength, w: cavityStrength
     CHAR_SKIN_FLOAT4(params2);        // x: roughnessStrength, y: uvCenterU, z: packed(eyeOpticsStr, eyeLidShadow), w: packed(tearLineStr, cheekBlush)
+    CHAR_SKIN_FLOAT4(headForwardWS);  // xyz: live world-space head forward unit vector, w: 1.0 when valid
+    CHAR_SKIN_FLOAT4(headRightWS);    // xyz: live world-space head right (+X / viewer-right) unit vector, w: 0.0
 };
 
 #ifdef __cplusplus
@@ -181,6 +183,7 @@ inline constexpr uint32_t kCharacterWrinkleFlagDebugMask = 1u << 3u;
 inline constexpr uint32_t kCharacterWrinkleFlagEyeOptics = 1u << 4u;
 inline constexpr uint32_t kCharacterWrinkleFlagTearLine  = 1u << 5u;
 inline constexpr uint32_t kCharacterWrinkleFlagBlush     = 1u << 6u;
+inline constexpr uint32_t kCharacterWrinkleFlagHeadBasis = 1u << 7u;
 inline constexpr uint64_t kCharacterSkinStreamABI = 0x43484152534b4932ull;   // "CHARSKI2"
 inline constexpr uint64_t kCharacterRefitClustersABI = 0x4348415252454654ull; // "CHARREFT"
 inline constexpr uint64_t kCharacterPublishScalpABI = 0x4348415253434c32ull;  // "CHARSCL2"
@@ -192,7 +195,9 @@ static_assert(sizeof(CharacterSkinnedScalpVertex) == 64);
 static_assert(sizeof(CharacterSkinStreamParams) == 128);
 static_assert(sizeof(CharacterRefitClustersParams) == 64);
 static_assert(sizeof(CharacterPublishScalpParams) == 144 && offsetof(CharacterPublishScalpParams, headWorldRow0) == 96);
-static_assert(sizeof(CharacterDynamicWrinkleParams) == 64);
+static_assert(sizeof(CharacterDynamicWrinkleParams) == 96 &&
+    offsetof(CharacterDynamicWrinkleParams, headForwardWS) == 64 &&
+    offsetof(CharacterDynamicWrinkleParams, headRightWS) == 80);
 #endif
 
 #undef CHAR_SKIN_FLOAT4

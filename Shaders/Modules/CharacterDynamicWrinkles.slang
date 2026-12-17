@@ -7,16 +7,18 @@ namespace Metallic.CharacterWrinkles
 {
 using Metallic;
 
-// Matches C++ metallic::render::CharacterDynamicWrinkleParams (64B) in CharacterSkinningParameters.h
+// Matches C++ metallic::render::CharacterDynamicWrinkleParams (96B) in CharacterSkinningParameters.h
 public struct CharacterDynamicWrinkleParams
 {
     public uint enabled;
     public uint targetMaterialIndex;
     public uint flags;
     public uint eyeMaterialIndex;
-    public float4 weights0; // x: forehead, y: glabella, z: crowsfeetL, w: crowsfeetR
-    public float4 weights1; // x: nasolabialL, y: nasolabialR, z: normalStrength, w: cavityStrength
-    public float4 params2;  // x: roughnessStrength, y: uvCenterU, z: packed(eyeOpticsStr, eyeLidShadow), w: packed(tearLineStr, cheekBlush)
+    public float4 weights0;      // x: forehead, y: glabella, z: crowsfeetL, w: crowsfeetR
+    public float4 weights1;      // x: nasolabialL, y: nasolabialR, z: normalStrength, w: cavityStrength
+    public float4 params2;       // x: roughnessStrength, y: uvCenterU, z: packed(eyeOpticsStr, eyeLidShadow), w: packed(tearLineStr, cheekBlush)
+    public float4 headForwardWS; // xyz: live world-space head forward unit vector, w: 1.0 when valid
+    public float4 headRightWS;   // xyz: live world-space head right (+X / viewer-right) unit vector, w: 0.0
 };
 
 public static const uint kWrinkleFlagNormal    = 1u << 0u;
@@ -26,6 +28,7 @@ public static const uint kWrinkleFlagDebugMask = 1u << 3u;
 public static const uint kWrinkleFlagEyeOptics = 1u << 4u;
 public static const uint kWrinkleFlagTearLine  = 1u << 5u;
 public static const uint kWrinkleFlagBlush     = 1u << 6u;
+public static const uint kWrinkleFlagHeadBasis = 1u << 7u;
 
 public struct DynamicWrinkleEval
 {
@@ -78,9 +81,33 @@ internal bool loadDynamicCharacterParams(out CharacterDynamicWrinkleParams p)
     p.targetMaterialIndex = w0.y;
     p.flags = w0.z;
     p.eyeMaterialIndex = w0.w;
-    p.weights0 = asfloat(rawBuf.Load4(16u));
-    p.weights1 = asfloat(rawBuf.Load4(32u));
-    p.params2  = asfloat(rawBuf.Load4(48u));
+    p.weights0      = asfloat(rawBuf.Load4(16u));
+    p.weights1      = asfloat(rawBuf.Load4(32u));
+    p.params2       = asfloat(rawBuf.Load4(48u));
+    p.headForwardWS = asfloat(rawBuf.Load4(64u));
+    p.headRightWS   = asfloat(rawBuf.Load4(80u));
+    return true;
+}
+
+// Loads live animated character head world-space basis vectors (forward + right) for StylizedToon Face SDF.
+// Returns false with canonical rest-pose basis (+Z forward, +X right) when no rigged character head is active.
+public bool loadCharacterHeadBasisWS(out float3 headForwardWS, out float3 headRightWS)
+{
+    headForwardWS = float3(0.0, 0.0, 1.0);
+    headRightWS = float3(1.0, 0.0, 0.0);
+    CharacterDynamicWrinkleParams p;
+    if (!loadDynamicCharacterParams(p)) {
+        return false;
+    }
+    if ((p.flags & kWrinkleFlagHeadBasis) == 0u || p.headForwardWS.w < 0.5) {
+        return false;
+    }
+    float3 fwd = Metallic::safeNormalize(p.headForwardWS.xyz, float3(0.0, 0.0, 1.0));
+    float3 r = p.headRightWS.xyz - fwd * dot(p.headRightWS.xyz, fwd);
+    float3 refUp = abs(fwd.y) < 0.995 ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, -1.0);
+    float3 fallbackR = Metallic::safeNormalize(cross(refUp, fwd), float3(1.0, 0.0, 0.0));
+    headForwardWS = fwd;
+    headRightWS = Metallic::safeNormalize(r, fallbackR);
     return true;
 }
 
@@ -530,6 +557,9 @@ public DynamicWrinkleEval evaluateDynamicFacialWrinkles(
     const bool tearOn  = (p.flags & kWrinkleFlagTearLine) != 0u;
     const bool blushOn = (p.flags & kWrinkleFlagBlush) != 0u;
     const bool anyWrinkleFlag = (p.flags & (kWrinkleFlagNormal | kWrinkleFlagRoughness | kWrinkleFlagCavity)) != 0u;
+    if (!anyWrinkleFlag && !debugOn && !tearOn && !blushOn) {
+        return res;
+    }
 
     float cavity = 0.0;
     float ridge = 0.0;

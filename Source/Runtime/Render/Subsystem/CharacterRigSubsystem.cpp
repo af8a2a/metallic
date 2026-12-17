@@ -3233,9 +3233,50 @@ CharacterDynamicWrinkleParams CharacterRigSubsystem::currentDynamicWrinkleParams
     p.flags = 0u;
     p.eyeMaterialIndex = eyeMaterialIndex_;
     p.params2[1] = headUvCenterU_;
+    p.headForwardWS[0] = 0.0f;
+    p.headForwardWS[1] = 0.0f;
+    p.headForwardWS[2] = 1.0f;
+    p.headForwardWS[3] = 0.0f;
+    p.headRightWS[0] = 1.0f;
+    p.headRightWS[1] = 0.0f;
+    p.headRightWS[2] = 0.0f;
+    p.headRightWS[3] = 0.0f;
 
     if (!rigLoaded_ || !controls_.enabled) {
         return p;
+    }
+
+    // 0. Live animated head bone world-space orthonormal basis (Face SDF shading in StylizedToon)
+    bool hasHeadBasis = false;
+    float3 headFwdW(0.0f, 0.0f, 1.0f);
+    float3 headRightW(1.0f, 0.0f, 0.0f);
+    if (bHead_ >= 0 && static_cast<size_t>(bHead_) < bones_.size()) {
+        const size_t headIdx = static_cast<size_t>(bHead_);
+        const float4x4& headM = (poseEvaluated_ && headIdx < currentWorldMats_.size())
+            ? currentWorldMats_[headIdx]
+            : bones_[headIdx].restWorld;
+        const float4x4 restInvR = transpose3x3(orthonormalize3x3(bones_[headIdx].restWorld));
+        const float4x4 liveR = orthonormalize3x3(headM);
+        const float4x4 nodeR = orthonormalize3x3(headNodeWorldMatrix_);
+        const float3 fwdChar = transformVector3x3(liveR, transformVector3x3(restInvR, float3(0.0f, 0.0f, 1.0f)));
+        const float3 rightChar = transformVector3x3(liveR, transformVector3x3(restInvR, float3(1.0f, 0.0f, 0.0f)));
+        const float3 fwdRaw = transformVector3x3(nodeR, fwdChar);
+        const float fwdLen = length(fwdRaw);
+        if (fwdLen > 1e-5f) {
+            headFwdW = fwdRaw * (1.0f / fwdLen);
+            float3 rightRaw = transformVector3x3(nodeR, rightChar);
+            rightRaw = rightRaw - headFwdW * dot(rightRaw, headFwdW);
+            const float rightLen = length(rightRaw);
+            if (rightLen > 1e-5f) {
+                headRightW = rightRaw * (1.0f / rightLen);
+            } else {
+                const float3 refUp = std::abs(headFwdW.y) < 0.995f
+                    ? float3(0.0f, 1.0f, 0.0f)
+                    : float3(0.0f, 0.0f, -1.0f);
+                headRightW = normalize(cross(refUp, headFwdW));
+            }
+            hasHeadBasis = true;
+        }
     }
 
     auto packUnorm2x16 = [](float a, float b) -> float {
@@ -3296,7 +3337,7 @@ CharacterDynamicWrinkleParams CharacterRigSubsystem::currentDynamicWrinkleParams
     const bool debugOn = controls_.dynamicWrinkleDebugMask &&
         (headMaterialIndex_ != UINT32_MAX || eyeMaterialIndex_ != UINT32_MAX);
     const bool anyWrinkle = wrinklesActive && maxW > 1e-4f;
-    if (!anyWrinkle && !eyeOpticsOn && !tearLineOn && !(blushOn && cheekBlush > 1e-4f) && !debugOn) {
+    if (!anyWrinkle && !eyeOpticsOn && !tearLineOn && !(blushOn && cheekBlush > 1e-4f) && !debugOn && !hasHeadBasis) {
         return p;
     }
 
@@ -3311,6 +3352,7 @@ CharacterDynamicWrinkleParams CharacterRigSubsystem::currentDynamicWrinkleParams
     if (eyeOpticsOn)  { p.flags |= kCharacterWrinkleFlagEyeOptics; }
     if (tearLineOn)   { p.flags |= kCharacterWrinkleFlagTearLine; }
     if (blushOn && cheekBlush > 1e-4f) { p.flags |= kCharacterWrinkleFlagBlush; }
+    if (hasHeadBasis) { p.flags |= kCharacterWrinkleFlagHeadBasis; }
 
     p.weights0[0] = wForehead;
     p.weights0[1] = wGlabella;
@@ -3324,6 +3366,14 @@ CharacterDynamicWrinkleParams CharacterRigSubsystem::currentDynamicWrinkleParams
     p.params2[1] = headUvCenterU_;
     p.params2[2] = packUnorm2x16(eyeOpticsStr, eyeLidShadow);
     p.params2[3] = packUnorm2x16(tearLineStr, cheekBlush);
+    p.headForwardWS[0] = headFwdW.x;
+    p.headForwardWS[1] = headFwdW.y;
+    p.headForwardWS[2] = headFwdW.z;
+    p.headForwardWS[3] = hasHeadBasis ? 1.0f : 0.0f;
+    p.headRightWS[0] = headRightW.x;
+    p.headRightWS[1] = headRightW.y;
+    p.headRightWS[2] = headRightW.z;
+    p.headRightWS[3] = 0.0f;
     return p;
 }
 

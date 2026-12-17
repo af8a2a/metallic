@@ -68,7 +68,8 @@
       { "slot": 8,  "name": "Rim Power",            "type": "scalar", "min": 0.0,  "max": 1.0 },
       { "slot": 9,  "name": "Roughness Scale",      "type": "scalar", "min": 0.1,  "max": 2.0 },
       { "slot": 10, "name": "AO Strength",          "type": "scalar", "min": 0.0,  "max": 1.0 },
-      { "slot": 11, "name": "Base Color Tint",      "type": "color",  "min": 0.0,  "max": 1.5 }
+      { "slot": 11, "name": "Base Color Tint",      "type": "color",  "min": 0.0,  "max": 1.5 },
+      { "slot": 12, "name": "Face SDF Weight",      "type": "scalar", "min": 0.0,  "max": 1.0 }
     ],
     "valueParameters": {
       "0":  [0.58, 0.48, 0.66, 1.0],
@@ -82,7 +83,8 @@
       "8":  [0.50, 0.50, 0.50, 0.50],
       "9":  [1.00, 1.00, 1.00, 1.00],
       "10": [0.50, 0.50, 0.50, 0.50],
-      "11": [1.00, 1.00, 1.00, 1.00]
+      "11": [1.00, 1.00, 1.00, 1.00],
+      "12": [0.00, 0.00, 0.00, 0.00]
     }
   },
   "surfaceProgram": {
@@ -123,6 +125,60 @@
       "pRoughScale":    { "op": "parameter", "index": 9 },
       "pAoStrength":    { "op": "parameter", "index": 10 },
       "pBaseTint":      { "op": "parameter", "index": 11 },
+      "pFaceSdfWeight": { "op": "parameter", "index": 12 },
+      "uvU": {
+        "op": "swizzle",
+        "components": "xxxx",
+        "args": [{ "ref": "uv" }]
+      },
+      "uvV": {
+        "op": "swizzle",
+        "components": "yyyy",
+        "args": [{ "ref": "uv" }]
+      },
+      "uvMirrored": {
+        "op": "vec3",
+        "args": [
+          { "op": "oneMinus", "args": [{ "ref": "uvU" }] },
+          { "ref": "uvV" },
+          0.0
+        ]
+      },
+      "sdfPosSample": {
+        "op": "textureSampleLinear",
+        "texture": "custom0",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uv" }, 0.0]
+      },
+      "sdfNegSample": {
+        "op": "textureSampleLinear",
+        "texture": "custom0",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uvMirrored" }, 0.0]
+      },
+      "sdfPosX": {
+        "op": "swizzle",
+        "components": "xxxx",
+        "args": [{ "ref": "sdfPosSample" }]
+      },
+      "sdfMask": {
+        "op": "swizzle",
+        "components": "yyyy",
+        "args": [{ "ref": "sdfPosSample" }]
+      },
+      "sdfNegX": {
+        "op": "swizzle",
+        "components": "xxxx",
+        "args": [{ "ref": "sdfNegSample" }]
+      },
+      "faceSdfEffWeight": {
+        "op": "mul",
+        "args": [{ "ref": "pFaceSdfWeight" }, { "ref": "sdfMask" }]
+      },
+      "faceSdfPack": {
+        "op": "vec3",
+        "args": [{ "ref": "sdfPosX" }, { "ref": "sdfNegX" }, { "ref": "faceSdfEffWeight" }]
+      },
       "aoFactor": {
         "op": "mix",
         "args": [1.0, { "ref": "ao" }, { "ref": "pAoStrength" }]
@@ -161,7 +217,8 @@
         "rampSmoothness": { "ref": "pSmoothness" },
         "specularWeight": { "ref": "pSpecWeight" },
         "rimStrength":    { "ref": "pRimStrength" },
-        "rimPower":       { "ref": "pRimPower" }
+        "rimPower":       { "ref": "pRimPower" },
+        "faceSdf":        { "ref": "faceSdfPack" }
       }
     }
   }

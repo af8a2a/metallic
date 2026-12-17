@@ -81,7 +81,8 @@ struct CustomClosureRegistryState
             {"specularWeight", {0.45f, 0.45f, 0.45f, 0.45f}, true},
             {"rimStrength",    {0.35f, 0.35f, 0.35f, 0.35f}, true},
             {"rimPower",       {0.50f, 0.50f, 0.50f, 0.50f}, true},
-            {"normalTS",       {0.0f,  0.0f,  1.0f,  0.0f}, false},
+            {"faceSdf",        {0.0f,  0.0f,  0.0f,  0.0f},  false},
+            {"normalTS",       {0.0f,  0.0f,  1.0f,  0.0f},  false},
         };
         stylizedToon.lowerToClosureIR = [](const std::map<std::string, Json>& inputs) -> Json {
             Json slab{
@@ -101,6 +102,9 @@ struct CustomClosureRegistryState
                 {"fuzzColor", inputs.at("rimColor")},
                 {"fuzzRoughness", inputs.at("rimPower")},
             };
+            if (const auto it = inputs.find("faceSdf"); it != inputs.end()) {
+                slab["auxData"] = it->second;
+            }
             if (const auto it = inputs.find("normalTS"); it != inputs.end()) {
                 slab["normalTS"] = it->second;
             }
@@ -246,7 +250,7 @@ struct MaterialValueIRBuilder
                 "Slab requires either diffuseAlbedo or legacy reflectance");
             static const std::set<std::string> allowedKeys{
                 "op", "diffuseAlbedo", "reflectance", "f0", "f90", "roughness", "anisotropy",
-                "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS", "customKernel"};
+                "opticalDepth", "fuzzWeight", "fuzzColor", "fuzzRoughness", "normalTS", "customKernel", "auxData"};
             for (const auto& [k, _] : value.items()) {
                 require(allowedKeys.contains(k), "Unsupported Slab parameter '" + k + "'");
             }
@@ -389,6 +393,16 @@ struct MaterialValueIRBuilder
             node.slab.f90FuzzWeight = {f90[0], f90[1], f90[2], sampleScalar(fuzzWeightNode, 0.0f, 1.0f, 0.5f)};
             node.slab.opticalDepthFuzzRoughness = {depthVal[0], depthVal[1], depthVal[2], sampleScalar(fuzzRoughNode, 0.0f, 1.0f, 0.5f)};
             node.slab.fuzzColor = {fuzzC[0], fuzzC[1], fuzzC[2], static_cast<float>(customKernel)};
+            if (value.contains("auxData")) {
+                const uint32_t auxNode = expression(value["auxData"]);
+                const auto& an = ir.nodes_[auxNode];
+                const bool isConstZero = an.op == MaterialValueOp::Constant &&
+                    std::abs(an.constant[0]) < 1e-6f && std::abs(an.constant[1]) < 1e-6f &&
+                    std::abs(an.constant[2]) < 1e-6f && std::abs(an.constant[3]) < 1e-6f;
+                if (!isConstZero) {
+                    nodeOutputs["AuxData"] = auxNode;
+                }
+            }
         }
         if (value.contains("normalTS")) {
             const uint32_t normalNode = expression(value["normalTS"]);

@@ -378,7 +378,10 @@ public struct PreparedSingleSlab
     public float tFuzzO;
     public float pSpec;
     public float stylizedMode;
-    public float3 toonParams; // x: rampThreshold, y: rampSmoothness, z: specularWeight
+    public float3 toonParams;    // x: rampThreshold, y: rampSmoothness, z: specularWeight
+    public float3 faceSdf;       // x: sdfPosX (+X right key), y: sdfNegX (-X left key), z: effective sdfWeight
+    public float3 headForwardWS; // Live world-space head forward unit vector (for Face SDF)
+    public float3 headRightWS;   // Live world-space head right (+X / viewer-right) unit vector (for Face SDF)
     public uint customKernel;
     public bool hasSpec;
     public bool hasDiff;
@@ -437,7 +440,7 @@ public struct PreparedSingleSlab
         float rimStr = saturate(fuzzWeight);
         float rimExp = lerp(1.6, 5.5, saturate(fuzzRoughness));
 
-        // 1. Controllable 2-band / 3-band Cel Ramp with subtle form-preserving shading
+        // 1. Controllable 2-band / 3-band Cel Ramp with optional Live-Head-Basis Face SDF override
         float rampCenter = lerp(-0.35, 0.65, rampThreshold);
         float litBand = smoothstep(rampCenter - rampSoft, rampCenter + rampSoft, ndl);
         float bandWeight = litBand;
@@ -448,8 +451,43 @@ public struct PreparedSingleSlab
             bandWeight = lerp(litBand, 0.42 * midBand + 0.58 * litBand, threeBandMix);
         }
 
+        // Roll off diffuse smoothly on back hemisphere so back-rim lights only add crisp rim
+        // while Lumen GI cleanly owns deep ambient shadow fill.
+        float hemiMask = smoothstep(-0.32, 0.08, ndl);
+        float litGrad = saturate(ndl);
+
+        if (faceSdf.z > 1e-4) {
+            float lFwd = dot(wiWS, headForwardWS);
+            float lRight = dot(wiWS, headRightWS);
+            float horizLen = sqrt(lFwd * lFwd + lRight * lRight);
+            float horizGate = smoothstep(0.10, 0.35, horizLen);
+            float sdfW = saturate(faceSdf.z) * horizGate;
+            if (sdfW > 1e-4) {
+                float cosAz = clamp(lFwd / max(horizLen, 1e-5), -1.0, 1.0);
+                float sinAz = lRight / max(horizLen, 1e-5);
+                // Exact linear azimuth threshold in [0..1]: 0 deg front -> 0.0, 90 deg side -> 0.5, 180 deg back -> 1.0
+                float angleThresh = acos(cosAz) / kSlabPi;
+                // Smooth mirror selection across center plane: +X right light -> sdfPosX, -X left light -> sdfNegX
+                float rightSelect = smoothstep(-0.035, 0.035, sinAz);
+                float sdfVal = lerp(faceSdf.y, faceSdf.x, rightSelect);
+                float sdfSoft = clamp(rampSoft * 0.20, 0.012, 0.080);
+                float sdfLit = smoothstep(angleThresh - sdfSoft, angleThresh + sdfSoft, sdfVal);
+
+                litBand = lerp(litBand, sdfLit, sdfW);
+                bandWeight = lerp(bandWeight, sdfLit, sdfW);
+
+                // Keep SDF-lit side immune to raw eye-socket/nose-crease normal dips,
+                // while cleanly rolling shadowed & pure-backlit (180 deg) direct radiance to zero.
+                float shadowFloor = 0.18 * smoothstep(-0.92, -0.10, lFwd);
+                float litFade = smoothstep(-0.995, -0.82, lFwd);
+                float sdfHemi = lerp(shadowFloor, litFade, sdfLit);
+                hemiMask = lerp(hemiMask, sdfHemi, sdfW);
+                litGrad = lerp(litGrad, 0.55 + 0.45 * saturate(lFwd), sdfW);
+            }
+        }
+
         float3 shadowCol = baseAlbedo * shadowTint;
-        float3 litCol = baseAlbedo * (0.86 + 0.14 * saturate(ndl));
+        float3 litCol = baseAlbedo * (0.86 + 0.14 * litGrad);
         float3 toonDiffuse = lerp(shadowCol, litCol, bandWeight);
 
         // 2. Warm / Chromatic Terminator Band peaking strictly along the lit-shadow boundary
@@ -460,9 +498,6 @@ public struct PreparedSingleSlab
         float3 termBoost = float3(0.58) + 0.92 * termTint;
         toonDiffuse = lerp(toonDiffuse, toonDiffuse * termBoost, saturate(termBell * termStrength * 0.68));
 
-        // Roll off diffuse smoothly on back hemisphere so back-rim lights only add crisp rim
-        // while Lumen GI cleanly owns deep ambient shadow fill.
-        float hemiMask = smoothstep(-0.32, 0.08, ndl);
         float3 outRadiance = toonDiffuse * (hemiMask * 0.78 / kSlabPi);
 
         // 3. Stylized Specular: Real-Time View-Driven Anime Hair Angel-Ring vs PBR-Toon Cel Specular
@@ -627,17 +662,75 @@ public struct PreparedSingleSlab
     }
 };
 
-internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, float4 tangentWS, float3 woWS, float coatIOR = 0.0)
+// Compact, NaN-free bit-packing for StylizedToon Face SDF inside SingleSlabClosure.normal.w (keeps 112B/224B ABI).
+public float packStylizedFaceSdf(float sdfPosX, float sdfNegX, float sdfWeight)
+{
+    float w = saturate(sdfWeight);
+    if (w <= 1e-4) { return 0.0; }
+    uint l10 = uint(round(saturate(sdfPosX) * 1023.0)) & 0x3ffu;
+    uint r10 = uint(round(saturate(sdfNegX) * 1023.0)) & 0x3ffu;
+    uint w8  = clamp(uint(round(w * 255.0)), 1u, 255u) & 0xffu;
+    // Top nibble 0x3 guarantees positive normal IEEE-754 float (exponent in [96..127]), zero NaN/Inf/denorm.
+    uint bits = 0x30000000u | (w8 << 20u) | (r10 << 10u) | l10;
+    return asfloat(bits);
+}
+
+internal bool unpackStylizedFaceSdf(float packed, out float sdfPosX, out float sdfNegX, out float sdfWeight)
+{
+    uint bits = asuint(packed);
+    if ((bits & 0xf0000000u) != 0x30000000u) {
+        sdfPosX = 0.0;
+        sdfNegX = 0.0;
+        sdfWeight = 0.0;
+        return false;
+    }
+    sdfPosX   = float(bits & 0x3ffu) * (1.0 / 1023.0);
+    sdfNegX   = float((bits >> 10u) & 0x3ffu) * (1.0 / 1023.0);
+    sdfWeight = float((bits >> 20u) & 0xffu) * (1.0 / 255.0);
+    return sdfWeight > 1e-4;
+}
+
+// Lossless full-float32 orthonormal (headForwardWS, headRightWS) packing into float4(forwardWS, rollAngle).
+public float4 packStylizedHeadBasis(float3 headForwardWS, float3 headRightWS)
+{
+    float3 fwd = dot(headForwardWS, headForwardWS) > 1e-12 ? normalize(headForwardWS) : float3(0.0, 0.0, 1.0);
+    float3 refUp = abs(fwd.y) < 0.995 ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, -1.0);
+    float3 refRight = normalize(cross(refUp, fwd));
+    float3 refOrthoUp = cross(fwd, refRight);
+    float3 rightOrtho = headRightWS - fwd * dot(headRightWS, fwd);
+    float3 rightN = dot(rightOrtho, rightOrtho) > 1e-12 ? normalize(rightOrtho) : refRight;
+    float roll = atan2(dot(rightN, refOrthoUp), dot(rightN, refRight));
+    return float4(fwd, roll);
+}
+
+internal void unpackStylizedHeadBasis(float4 packed, out float3 headForwardWS, out float3 headRightWS)
+{
+    float3 fwd = dot(packed.xyz, packed.xyz) > 1e-12 ? normalize(packed.xyz) : float3(0.0, 0.0, 1.0);
+    float3 refUp = abs(fwd.y) < 0.995 ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, -1.0);
+    float3 refRight = normalize(cross(refUp, fwd));
+    float3 refOrthoUp = cross(fwd, refRight);
+    headForwardWS = fwd;
+    headRightWS = normalize(refRight * cos(packed.w) + refOrthoUp * sin(packed.w));
+}
+
+internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float4 normalAndAux, float4 tangentWS, float3 woWS, float coatIOR = 0.0)
 {
     PreparedSingleSlab p = (PreparedSingleSlab)0;
+    uint customKernel = uint(round(max(slab.fuzzColor.w, 0.0)));
+    float sdfPosX = 0.0, sdfNegX = 0.0, sdfWeight = 0.0;
+    bool hasFaceSdf = (customKernel == kSlabCustomKernelStylizedToon) &&
+        unpackStylizedFaceSdf(normalAndAux.w, sdfPosX, sdfNegX, sdfWeight);
+
+    float3 normalWS = normalAndAux.xyz;
     float3 n = dot(normalWS, normalWS) > 1e-12 ? normalize(normalWS) : float3(0, 0, 1);
-    float3 t = tangentWS.xyz - n * dot(tangentWS.xyz, n);
+    float4 geomTangent = hasFaceSdf ? float4(0, 0, 0, 1) : tangentWS;
+    float3 t = geomTangent.xyz - n * dot(geomTangent.xyz, n);
     if (dot(t, t) < 1e-12) {
         float3 axis = abs(n.z) < 0.999 ? float3(0, 0, 1) : float3(0, 1, 0);
         t = cross(axis, n);
     }
     t = normalize(t);
-    float3 b = cross(n, t) * (tangentWS.w < 0.0 ? -1.0 : 1.0);
+    float3 b = cross(n, t) * (geomTangent.w < 0.0 ? -1.0 : 1.0);
 
     p.normalWS = n;
     p.tangentWS = t;
@@ -653,9 +746,17 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float3 normalWS, 
     p.fuzzWeight = saturate(slab.f90FuzzWeight.w);
     p.fuzzRoughness = saturate(slab.opticalDepthFuzzRoughness.w);
     p.fuzzColor = saturate(slab.fuzzColor.xyz);
-    p.customKernel = uint(round(max(slab.fuzzColor.w, 0.0)));
+    p.customKernel = customKernel;
     p.stylizedMode = clamp(slab.f0Anisotropy.w, -1.0, 1.0);
     p.toonParams = max(slab.opticalDepthFuzzRoughness.xyz, float3(0.0));
+    if (hasFaceSdf) {
+        p.faceSdf = float3(sdfPosX, sdfNegX, sdfWeight);
+        unpackStylizedHeadBasis(tangentWS, p.headForwardWS, p.headRightWS);
+    } else {
+        p.faceSdf = float3(0.0);
+        p.headForwardWS = float3(0.0, 0.0, 1.0);
+        p.headRightWS = float3(1.0, 0.0, 0.0);
+    }
 
     if (p.customKernel == kSlabCustomKernelStylizedToon) {
         p.hasDiff = true;
@@ -862,7 +963,7 @@ public struct SingleSlabClosure : ISurfaceClosure
     public Prepared prepare(float3 woWS, TransportMode mode)
     {
         Prepared result = (Prepared)0;
-        result.top = prepareSingleSlab(slab, normal.xyz, tangent, woWS);
+        result.top = prepareSingleSlab(slab, normal, tangent, woWS);
         result.primaryNormalWS = result.top.normalWS;
         result.operation = 0u;
         result.pFirst = 1.0;
@@ -885,14 +986,14 @@ public struct DualSlabClosure : ISurfaceClosure
     {
         Prepared result = (Prepared)0;
         result.coatIOR = control.w;
-        result.top = prepareSingleSlab(first, firstNormal.xyz, tangent, woWS, result.coatIOR);
+        result.top = prepareSingleSlab(first, firstNormal, tangent, woWS, result.coatIOR);
         result.operation = uint(control.x);
         if (result.operation == 0u) {
             result.primaryNormalWS = result.top.normalWS;
             result.pFirst = 1.0;
             return result;
         }
-        result.bottom = prepareSingleSlab(second, secondNormal.xyz, tangent, woWS);
+        result.bottom = prepareSingleSlab(second, secondNormal, tangent, woWS);
         result.opticalDepth = max(first.opticalDepthFuzzRoughness.xyz, float3(0));
         result.weight = saturate(control.y);
 
