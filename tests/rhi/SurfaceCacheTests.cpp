@@ -7328,9 +7328,12 @@ public:
     render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
     {
         using namespace render;
-        if (auto r = builtin_pass::validateLumenHardwareTraceCapabilities(context.device, log); !r) {
+        const auto hwBackend = builtin_pass::parseLumenHardwareTraceBackendProperty(properties(), log);
+        if (!hwBackend) { return makeError(hwBackend.error()); }
+        if (auto r = builtin_pass::validateLumenHardwareTraceCapabilities(context.device, log, *hwBackend); !r) {
             return r;
         }
+        hardwareBackend_ = *hwBackend;
         device_ = context.device;
         const std::string shaderDir = properties().value("shaderDir", std::string{});
         if (shaderDir.empty()) {
@@ -7479,10 +7482,12 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
         hardwareAlphaTest_ = properties().value("hardwareAlphaTest", false);
         hitLighting_ = properties().value("hitLighting", false);
         const bool usesMaterials = hardwareAlphaTest_ || hitLighting_;
+        bindingMode_ = builtin_pass::resolveLumenHardwareTraceBindingMode(
+            *device_, hardwareBackend_, allowPositionFetch, hardwareAlphaTest_, hitLighting_);
         std::vector<SlangMacroDefine> defines;
         std::vector<const char*> capabilities;
         builtin_pass::appendLumenHardwareTraceShaderOptions(
-            *device_, defines, capabilities, allowPositionFetch, hardwareAlphaTest_, hitLighting_);
+            *device_, defines, capabilities, allowPositionFetch, hardwareAlphaTest_, hitLighting_, hardwareBackend_);
         const char* debugName = usesMaterials
             ? "LumenHWRTProbeTest_Material"
             : ((allowPositionFetch && builtin_pass::lumenHardwareTraceSupportsPositionFetch(*device_))
@@ -7512,11 +7517,11 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
         auto registry = ResourceRegistry::forDevice(*device_);
         if (!registry) { return makeError(registry.error()); }
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(context.commandBuffer()));
-        auto hwScene = builtin_pass::bindLumenHardwareTrace(context, writer);
+        auto hwScene = builtin_pass::bindLumenHardwareTrace(context, writer, 0.05f, 0.01f, 0.10f, bindingMode_);
         if (!hwScene) { return makeError(hwScene.error()); }
         EncodedParameters encoded;
         if (hardwareAlphaTest_ || hitLighting_) {
-            auto hwMaterial = builtin_pass::bindLumenHardwareMaterial(context, writer);
+            auto hwMaterial = builtin_pass::bindLumenHardwareMaterial(context, writer, nullptr, bindingMode_);
             if (!hwMaterial) { return makeError(hwMaterial.error()); }
             HWRTProbeMaterialParams params{
                 .hwScene = *hwScene,
@@ -7555,6 +7560,10 @@ void lumenHWRTProbeMain(uint3 tid : SV_DispatchThreadID)
 
 private:
     render::Device* device_ = nullptr;
+    render::builtin_pass::LumenHardwareTraceGeometryBackend hardwareBackend_ =
+        render::builtin_pass::LumenHardwareTraceGeometryBackend::Auto;
+    render::builtin_pass::LumenHardwareTraceBindingMode bindingMode_ =
+        render::builtin_pass::LumenHardwareTraceBindingMode::Any;
     bool hardwareAlphaTest_ = false;
     bool hitLighting_ = false;
     std::unique_ptr<render::Buffer> rayBuffer_;
@@ -8967,6 +8976,785 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(LumenHWRTAlphaMaskAndHitLightingTest);
+
+// G-6 Cross-Vendor Pure-Khronos Standard Triangle BLAS HWRT Lumen test:
+// Runs on a VkDevice with enableClusterAccelerationStructure = FALSE (emulating AMD/Intel/non-CLAS GPUs),
+// proving ZERO SPV_NV_cluster_acceleration_structure usage across SceneAccelerationStructurePass(triangles),
+// LumenSurfaceCachePass, LumenRadiosityPass, LumenRadianceCachePass, LumenReSTIRGatherPass, LumenReflectionPass,
+// and LumenHWRTProbeTestPass (both position_fetch=1 and position_fetch=0 vertex-buffer fallback parity,
+// det<0 mirrored normals, Tier B cutout alpha-mask, Tier 2 unbaked emissive Hit-Lighting Lite, bIsMoving 0->1->0).
+class LumenHWRTStandardTriangleBlasCrossVendorTest final : public RHITest {
+public:
+    LumenHWRTStandardTriangleBlasCrossVendorTest()
+    {
+        name = "lumen_hwrt_standard_triangle_blas_cross_vendor";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        LumenHWRTProbeTestPass::ensureRegistered();
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {
+            .applicationName = "Lumen HWRT G-6 Standard Triangles cross-vendor test",
+            .enableValidation = context.enableValidation,
+            .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true,
+            .enableShaderObject = true,
+            .enableMeshShader = true,
+            .enableTaskShader = true,
+            .enableTaskShaderSubgroupBallot = true,
+            .enableGeometryShader = true,
+            .enableSubgroupSizeControl = true,
+            .enableComputeFullSubgroups = true,
+            .preferredTaskSubgroupSize = 32,
+            .enableRayTracingAccelerationStructure = true,
+            .enableRayQuery = true,
+            .enableClusterAccelerationStructure = false,
+            .validationSink = validation.sink(),
+        });
+        if (hasError(device, Error::Unsupported)) {
+            return RHITestResult::skip("Cross-vendor HWRT Lumen test requires VK_KHR_ray_query and VK_KHR_acceleration_structure");
+        }
+        if (!device) { return RHITestResult::fail("Could not initialize non-CLAS cross-vendor ray-query device"); }
+        auto& gpu = **device;
+        if (!gpu.capabilities().shaderStorageImageExtendedFormats) {
+            return RHITestResult::skip("Cross-vendor HWRT Lumen test requires R16 depth storage formats");
+        }
+        if (gpu.capabilities().clusterAccelerationStructure) {
+            return RHITestResult::fail("Cross-vendor test device unexpectedly enabled clusterAccelerationStructure");
+        }
+
+        // Verify capability & backend resolution contract on a non-CLAS VkDevice.
+        {
+            std::string capLog;
+            if (!builtin_pass::validateLumenHardwareTraceCapabilities(
+                    &gpu, capLog, builtin_pass::LumenHardwareTraceGeometryBackend::Auto)) {
+                return RHITestResult::fail("Auto HWRT backend unexpectedly rejected on non-CLAS device: " + capLog);
+            }
+            if (builtin_pass::resolveLumenHardwareTraceBackend(
+                    gpu, builtin_pass::LumenHardwareTraceGeometryBackend::Auto) !=
+                builtin_pass::LumenHardwareTraceGeometryBackend::StandardTriangles) {
+                return RHITestResult::fail("Auto HWRT backend did not resolve to StandardTriangles on non-CLAS device");
+            }
+            if (builtin_pass::validateLumenHardwareTraceCapabilities(
+                    &gpu, capLog, builtin_pass::LumenHardwareTraceGeometryBackend::ClusterAS)) {
+                return RHITestResult::fail("Explicit 'clas' backend unexpectedly accepted on non-CLAS device");
+            }
+            if (builtin_pass::lumenHardwareTraceShaderUsesClusterAS(
+                    gpu, builtin_pass::LumenHardwareTraceGeometryBackend::Auto, true, true, true)) {
+                return RHITestResult::fail("Shader requested ClusterAS capability on non-CLAS device");
+            }
+        }
+
+        const auto fixtureDir = context.outputDirectory / "LumenHWRTStandardTrianglesG6";
+        std::error_code fsError;
+        std::filesystem::create_directories(fixtureDir, fsError);
+        if (fsError) { return RHITestResult::fail("Failed to create G-6 fixture directory: " + fsError.message()); }
+
+        // 32x32 split cutout PNG: u < 0.5 transparent (alpha=0), u >= 0.5 solid green (alpha=255).
+        constexpr int kTexEdge = 32;
+        std::vector<uint8_t> cutoutRgba(size_t(kTexEdge) * kTexEdge * 4u);
+        for (int y = 0; y < kTexEdge; ++y) {
+            for (int x = 0; x < kTexEdge; ++x) {
+                const size_t base = size_t((y * kTexEdge + x) * 4);
+                const bool rightHalf = x >= (kTexEdge / 2);
+                cutoutRgba[base + 0] = rightHalf ? 30u : 20u;
+                cutoutRgba[base + 1] = rightHalf ? 180u : 20u;
+                cutoutRgba[base + 2] = rightHalf ? 40u : 20u;
+                cutoutRgba[base + 3] = rightHalf ? 255u : 0u;
+            }
+        }
+        const auto cutoutPath = fixtureDir / "cutout.png";
+        if (stbi_write_png(cutoutPath.string().c_str(), kTexEdge, kTexEdge, 4, cutoutRgba.data(), kTexEdge * 4) == 0) {
+            return RHITestResult::fail("Failed to write G-6 cutout.png");
+        }
+
+        struct MeshBlob {
+            std::vector<float> pos;
+            std::vector<float> nrm;
+            std::vector<float> uv;
+            std::vector<uint16_t> idx;
+            std::array<float, 3> minB{};
+            std::array<float, 3> maxB{};
+        };
+        const auto appendFace = [](MeshBlob& m,
+            std::array<float, 3> p0, std::array<float, 3> p1, std::array<float, 3> p2, std::array<float, 3> p3,
+            std::array<float, 3> n) {
+            const uint16_t base = static_cast<uint16_t>(m.pos.size() / 3u);
+            const std::array<std::array<float, 3>, 4> pts{p0, p1, p2, p3};
+            constexpr std::array<std::array<float, 2>, 4> uvs{{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
+            for (size_t i = 0; i < 4; ++i) {
+                m.pos.insert(m.pos.end(), pts[i].begin(), pts[i].end());
+                m.nrm.insert(m.nrm.end(), n.begin(), n.end());
+                m.uv.insert(m.uv.end(), uvs[i].begin(), uvs[i].end());
+            }
+            const std::array<uint16_t, 6> tri{
+                base, uint16_t(base + 1u), uint16_t(base + 2u),
+                base, uint16_t(base + 2u), uint16_t(base + 3u)};
+            m.idx.insert(m.idx.end(), tri.begin(), tri.end());
+        };
+        const auto makeVerticalQuadNegZ = [&](float xMin, float xMax, float yMin, float yMax, float z) {
+            MeshBlob m;
+            // Outward normal (0, 0, -1); u increases along +X from xMin (0) to xMax (1).
+            appendFace(m, {xMin, yMin, z}, {xMin, yMax, z}, {xMax, yMax, z}, {xMax, yMin, z}, {0.0f, 0.0f, -1.0f});
+            m.minB = {xMin, yMin, z};
+            m.maxB = {xMax, yMax, z};
+            return m;
+        };
+        const auto makeHorizontalQuadUp = [&](float xMin, float xMax, float zMin, float zMax, float y) {
+            MeshBlob m;
+            // Outward normal (0, 1, 0).
+            appendFace(m, {xMin, y, zMin}, {xMin, y, zMax}, {xMax, y, zMax}, {xMax, y, zMin}, {0.0f, 1.0f, 0.0f});
+            m.minB = {xMin, y, zMin};
+            m.maxB = {xMax, y, zMax};
+            return m;
+        };
+        const auto makeBox = [&](float xMin, float xMax, float yMin, float yMax, float zMin, float zMax) {
+            MeshBlob m;
+            appendFace(m, {xMin, yMin, zMin}, {xMin, yMax, zMin}, {xMax, yMax, zMin}, {xMax, yMin, zMin}, {0.0f, 0.0f, -1.0f});
+            appendFace(m, {xMin, yMin, zMax}, {xMax, yMin, zMax}, {xMax, yMax, zMax}, {xMin, yMax, zMax}, {0.0f, 0.0f, 1.0f});
+            appendFace(m, {xMin, yMin, zMin}, {xMin, yMin, zMax}, {xMin, yMax, zMax}, {xMin, yMax, zMin}, {-1.0f, 0.0f, 0.0f});
+            appendFace(m, {xMax, yMin, zMin}, {xMax, yMax, zMin}, {xMax, yMax, zMax}, {xMax, yMin, zMax}, {1.0f, 0.0f, 0.0f});
+            appendFace(m, {xMin, yMin, zMin}, {xMax, yMin, zMin}, {xMax, yMin, zMax}, {xMin, yMin, zMax}, {0.0f, -1.0f, 0.0f});
+            appendFace(m, {xMin, yMax, zMin}, {xMin, yMax, zMax}, {xMax, yMax, zMax}, {xMax, yMax, zMin}, {0.0f, 1.0f, 0.0f});
+            m.minB = {xMin, yMin, zMin};
+            m.maxB = {xMax, yMax, zMax};
+            return m;
+        };
+
+        // 6 meshes:
+        // 0: ReceiverFloor (baked neutral diffuse box, top at y=-1.0)
+        // 1: MirrorStrip (unbaked smooth metallic mirror at y=-0.99, roughness=0.04 < 0.2)
+        // 2: CutoutScreen (unbaked MASK quad at z=0.0, x in [-1, 1], left transparent hole, right solid green)
+        // 3: BackdropEmitter (baked warm emissive box behind cutout, z in [1.4, 1.8])
+        // 4: UnbakedEmissive (unbaked pure green emissive quad at z=0.0, x in [1.8, 3.8], zero .meshcards!)
+        // 5: MirroredCube (baked unit box [-0.5, 0.5]^3 transformed with det<0 negative scale + Y rotation)
+        const std::array<MeshBlob, 6> meshes{
+            makeBox(-3.5f, 3.5f, -1.2f, -1.0f, -3.5f, 3.5f),
+            makeHorizontalQuadUp(-1.0f, 3.2f, -2.0f, -0.1f, -0.99f),
+            makeVerticalQuadNegZ(-1.0f, 1.0f, -0.8f, 1.2f, 0.0f),
+            makeBox(-1.0f, 1.0f, -0.8f, 1.2f, 1.4f, 1.8f),
+            makeVerticalQuadNegZ(1.8f, 3.8f, -0.8f, 1.2f, 0.0f),
+            makeBox(-0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f),
+        };
+
+        std::vector<uint8_t> binBytes;
+        const auto appendBytes = [&](const void* data, size_t bytes) -> size_t {
+            while ((binBytes.size() & 3u) != 0u) { binBytes.push_back(0u); }
+            const size_t offset = binBytes.size();
+            const auto* ptr = static_cast<const uint8_t*>(data);
+            binBytes.insert(binBytes.end(), ptr, ptr + bytes);
+            return offset;
+        };
+
+        RenderGraphProperties gltf = RenderGraphProperties::object();
+        gltf["asset"] = {{"version", "2.0"}};
+        gltf["extensionsUsed"] = RenderGraphProperties::array({"KHR_materials_emissive_strength"});
+        gltf["scene"] = 0;
+        gltf["scenes"] = RenderGraphProperties::array({RenderGraphProperties{{"nodes", {0, 1, 2, 3, 4, 5}}}});
+        gltf["nodes"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"name", "ReceiverFloor"}, {"mesh", 0}},
+            RenderGraphProperties{{"name", "MirrorStrip"}, {"mesh", 1}},
+            RenderGraphProperties{{"name", "CutoutScreen"}, {"mesh", 2}},
+            RenderGraphProperties{{"name", "BackdropEmitter"}, {"mesh", 3}},
+            RenderGraphProperties{{"name", "UnbakedEmissive"}, {"mesh", 4}},
+            RenderGraphProperties{{"name", "MirroredCube"}, {"mesh", 5}},
+        });
+        gltf["bufferViews"] = RenderGraphProperties::array();
+        gltf["accessors"] = RenderGraphProperties::array();
+        gltf["meshes"] = RenderGraphProperties::array();
+
+        for (size_t i = 0; i < meshes.size(); ++i) {
+            const auto& m = meshes[i];
+            const uint32_t bvBase = static_cast<uint32_t>(i * 4u);
+            const size_t posBytes = m.pos.size() * sizeof(float);
+            const size_t nrmBytes = m.nrm.size() * sizeof(float);
+            const size_t uvBytes = m.uv.size() * sizeof(float);
+            const size_t idxBytes = m.idx.size() * sizeof(uint16_t);
+            const size_t posOff = appendBytes(m.pos.data(), posBytes);
+            const size_t nrmOff = appendBytes(m.nrm.data(), nrmBytes);
+            const size_t uvOff = appendBytes(m.uv.data(), uvBytes);
+            const size_t idxOff = appendBytes(m.idx.data(), idxBytes);
+            const uint32_t vertCount = static_cast<uint32_t>(m.pos.size() / 3u);
+
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", posOff}, {"byteLength", posBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", nrmOff}, {"byteLength", nrmBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", uvOff}, {"byteLength", uvBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", idxOff}, {"byteLength", idxBytes}});
+
+            gltf["accessors"].push_back({{"bufferView", bvBase + 0u}, {"componentType", 5126}, {"count", vertCount},
+                {"type", "VEC3"}, {"min", {m.minB[0], m.minB[1], m.minB[2]}}, {"max", {m.maxB[0], m.maxB[1], m.maxB[2]}}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 1u}, {"componentType", 5126}, {"count", vertCount}, {"type", "VEC3"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 2u}, {"componentType", 5126}, {"count", vertCount}, {"type", "VEC2"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 3u}, {"componentType", 5123}, {"count", m.idx.size()}, {"type", "SCALAR"}});
+
+            gltf["meshes"].push_back({{"primitives", RenderGraphProperties::array({RenderGraphProperties{
+                {"attributes", {{"POSITION", bvBase + 0u}, {"NORMAL", bvBase + 1u}, {"TEXCOORD_0", bvBase + 2u}}},
+                {"indices", bvBase + 3u},
+                {"material", i},
+            }})}});
+        }
+
+        const auto binPath = fixtureDir / "Scene.bin";
+        {
+            std::ofstream binOut(binPath, std::ios::binary | std::ios::trunc);
+            binOut.write(reinterpret_cast<const char*>(binBytes.data()), static_cast<std::streamsize>(binBytes.size()));
+            if (!binOut) { return RHITestResult::fail("Failed to write G-6 Scene.bin"); }
+        }
+        gltf["buffers"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"uri", "Scene.bin"}, {"byteLength", binBytes.size()}},
+        });
+        gltf["images"] = RenderGraphProperties::array({RenderGraphProperties{{"uri", "cutout.png"}}});
+        gltf["samplers"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"magFilter", 9729}, {"minFilter", 9729}, {"wrapS", 10497}, {"wrapT", 10497}},
+        });
+        gltf["textures"] = RenderGraphProperties::array({RenderGraphProperties{{"sampler", 0}, {"source", 0}}});
+        gltf["materials"] = RenderGraphProperties::array({
+            // 0: ReceiverFloor
+            RenderGraphProperties{
+                {"name", "ReceiverFloor"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.85, 0.85, 0.85, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            // 1: MirrorStrip
+            RenderGraphProperties{
+                {"name", "MirrorStrip"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.95, 0.95, 0.95, 1.0}}, {"metallicFactor", 1.0}, {"roughnessFactor", 0.04}}},
+            },
+            // 2: CutoutScreen (MASK)
+            RenderGraphProperties{
+                {"name", "CutoutMask"},
+                {"alphaMode", "MASK"},
+                {"alphaCutoff", 0.5},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {1.0, 1.0, 1.0, 1.0}}, {"baseColorTexture", {{"index", 0}}},
+                    {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            // 3: BackdropEmitter (warm emissive, baked)
+            RenderGraphProperties{
+                {"name", "BackdropEmitter"},
+                {"emissiveFactor", {1.0, 0.4, 0.1}},
+                {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 8.0}}}}},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+            // 4: UnbakedEmissive (pure green emissive, unbaked -> Hit-Lighting Lite fallback)
+            RenderGraphProperties{
+                {"name", "UnbakedEmissive"},
+                {"doubleSided", true},
+                {"emissiveFactor", {0.0, 1.0, 0.0}},
+                {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 6.0}}}}},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.0, 0.0, 0.0, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+            // 5: MirroredCube (matte gray, baked)
+            RenderGraphProperties{
+                {"name", "MirroredCube"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.65, 0.65, 0.65, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.8}}},
+            },
+        });
+
+        const auto gltfPath = fixtureDir / "Scene.gltf";
+        {
+            std::ofstream gltfOut(gltfPath, std::ios::trunc);
+            gltfOut << gltf.dump(2) << '\n';
+            if (!gltfOut) { return RHITestResult::fail("Failed to write G-6 Scene.gltf"); }
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load G-6 fixture: " + document.lastLoadResult().error);
+        }
+        const auto floorObj = document.objectForNode(0).entity();
+        const auto cutoutObj = document.objectForNode(2).entity();
+        const auto backdropObj = document.objectForNode(3).entity();
+        const auto unbakedEmissiveObj = document.objectForNode(4).entity();
+        const auto mirroredObj = document.objectForNode(5).entity();
+
+        // Negative-scale mirror + Y-rotation (det = -1.2 * 0.9 * 0.8 = -0.864 < 0).
+        constexpr float kMirroredYawRad = 25.0f * (3.14159265359f / 180.0f);
+        const float cosA = std::cos(kMirroredYawRad);
+        const float sinA = std::sin(kMirroredYawRad);
+        const auto makeMirroredCubeMatrix = [&](float xOffset) {
+            float4x4 m = float4x4::Identity();
+            // Column 0 = R_y(yaw) * (-1.2, 0, 0)
+            m.a[0] = -1.2f * cosA;
+            m.a[1] = 0.0f;
+            m.a[2] = 1.2f * sinA;
+            // Column 1 = R_y(yaw) * (0, 0.9, 0)
+            m.a[4] = 0.0f;
+            m.a[5] = 0.9f;
+            m.a[6] = 0.0f;
+            // Column 2 = R_y(yaw) * (0, 0, 0.8)
+            m.a[8] = 0.8f * sinA;
+            m.a[9] = 0.0f;
+            m.a[10] = 0.8f * cosA;
+            // Translation
+            m.a[12] = -2.5f + xOffset;
+            m.a[13] = 0.2f;
+            m.a[14] = 0.4f;
+            return m;
+        };
+        if (!document.setObjectWorldMatrix(mirroredObj, makeMirroredCubeMatrix(0.0f))) {
+            return RHITestResult::fail("Failed to set MirroredCube transform");
+        }
+        const float3 mirroredExpectedN{-sinA, 0.0f, -cosA};
+
+        // Bake .meshcards for ReceiverFloor (0), BackdropEmitter (3), and MirroredCube (5); leave 1, 2, 4 unbaked.
+        std::string log;
+        std::vector<std::string> cardPaths;
+        for (int32_t mesh : {0, 3, 5}) {
+            const auto cards = fixtureDir / ("G6Mesh" + std::to_string(mesh) + ".meshcards");
+            if (!writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail("G-6 writeAnalyticBoxCards: " + log);
+            }
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        // Verify explicit 'clas' backend is rejected at pass compile() on this non-CLAS device.
+        {
+            RenderGraph rejectGraph;
+            RenderWorld tmpWorld;
+            tmpWorld.setScene(&document);
+            RenderView tmpView;
+            ViewCamera tmpCam;
+            tmpCam.eye = {0.0f, 0.5f, -3.5f};
+            (void)tmpView.setCamera(tmpCam);
+            (void)tmpView.setRenderResolution(kAtlasEdge, kAtlasEdge);
+            if (!rejectGraph.addNode("LumenRadiosityPass", "RejectClasRad", {{"atlasSize", kAtlasEdge},
+                    {"tileResolution", kTileEdge}, {"hardwareRayTracing", true}, {"hardwareRayTracingBackend", "clas"}}) ||
+                !rejectGraph.markOutput("RejectClasRad.lighting")) {
+                return RHITestResult::fail("Could not build reject-clas contract test graph");
+            }
+            RenderGraphExecutor rejectExec;
+            rejectExec.bindRenderWorld(&tmpWorld);
+            rejectExec.bindRenderView(&tmpView);
+            std::string rejectLog;
+            if (rejectExec.compile(gpu, rejectGraph, kAtlasEdge, kAtlasEdge, {}, rejectLog)) {
+                return RHITestResult::fail("LumenRadiosityPass accepted hardwareRayTracingBackend='clas' on non-CLAS device");
+            }
+        }
+
+        const auto makeRayJson = [](float3 o, float tMin, float3 d, float tMax,
+            uint32_t avoidSelf, uint32_t sampleSC, uint32_t forceHitLighting = 0u) {
+            return RenderGraphProperties{
+                {"o", {o.x, o.y, o.z, tMin}},
+                {"d", {d.x, d.y, d.z, tMax}},
+                {"opt", {avoidSelf, sampleSC, 0xffu, forceHitLighting}},
+            };
+        };
+        const RenderGraphProperties raysJson = RenderGraphProperties::array({
+            // 0: Cutout transparent hole (x=-0.5, u=0.25) -> passes through to baked BackdropEmitter (z=1.4)
+            makeRayJson({-0.5f, 0.2f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 0u),
+            // 1: Short visibility ray through cutout hole (tMax=0.8 stops before BackdropEmitter)
+            makeRayJson({-0.5f, 0.2f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 0.8f, 1u, 1u, 0u),
+            // 2: Cutout solid green half (x=+0.5, u=0.75) -> blocks both trace and visibility
+            makeRayJson({0.5f, 0.2f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 0.8f, 1u, 1u, 0u),
+            // 3: Unbaked green emissive (x=2.8, zero .meshcards) -> Hit-Lighting Lite fallback
+            makeRayJson({2.8f, 0.2f, -0.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 0u),
+            // 4: Negative-scale mirrored+rotated MirroredCube (-Z local face -> world normal (-sin25, 0, -cos25))
+            makeRayJson({-2.5f, 0.2f, -1.5f}, 0.0f, {0.0f, 0.0f, 1.0f}, 5.0f, 1u, 1u, 0u),
+            // 5: Single-sided backface hit inside BackdropEmitter (dist 0.15 > 0.05 -> dark hit)
+            makeRayJson({0.0f, 0.2f, 1.55f}, 0.0f, {0.0f, 0.0f, -1.0f}, 5.0f, 1u, 1u, 0u),
+            // 6: Unmirrored ReceiverFloor +Y front hit (baked SurfaceCache)
+            makeRayJson({-0.5f, -0.4f, -2.5f}, 0.0f, {0.0f, -1.0f, 0.0f}, 5.0f, 1u, 1u, 0u),
+            // 7: Open sky miss + clear visibility
+            makeRayJson({0.0f, 2.0f, -2.0f}, 0.0f, {0.0f, 1.0f, 0.0f}, 10.0f, 1u, 1u, 0u),
+        });
+
+        constexpr uint32_t kWrcProbeRes = 8u;
+        constexpr uint32_t kWrcAtlasProbesPerAxis = 16u;
+        constexpr uint32_t kWrcAtlasEdge = (kWrcProbeRes + 2u) * kWrcAtlasProbesPerAxis;
+        const bool supportsPosFetch = builtin_pass::lumenHardwareTraceSupportsPositionFetch(gpu);
+
+        RenderGraph graph;
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {{"visualization", "none"}, {"enableClusterRtx", false}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"materialBinning", false}, {"outputLinear", true},
+                {"exportLumenReceivers", true}, {"exportLumenSpecular", true}}) ||
+            !graph.addNode("SceneAccelerationStructurePass", "SceneAS", {
+                {"AsyncComputePreferred", false}, {"accelerationStructureBackend", "triangles"}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceHWRT", {
+                {"meshCardPaths", cardPaths}, {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge},
+                {"shadowedLighting", true}, {"hardwareSunShadows", true},
+                {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true},
+                {"exportDirectIrradiance", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenRadiosityPass", "Radiosity", {
+                {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge}, {"persistentCards", true},
+                {"maxCardsPerFrame", 18u}, {"hardwareRayTracing", true},
+                {"hardwareRayTracingBackend", "triangles"}, {"hardwareAlphaTest", true}}) ||
+            !graph.addNode("LumenRadianceCachePass", "RadianceCache", {
+                {"gridResolution", 16u}, {"clipmapCount", 2u}, {"probeResolution", kWrcProbeRes},
+                {"atlasProbesPerAxis", kWrcAtlasProbesPerAxis}, {"worldExtent", 8.0f}, {"maxTraceDistance", 16.0f},
+                {"hardwareRayTracing", true}, {"hardwareRayTracingBackend", "triangles"}, {"hardwareAlphaTest", true}}) ||
+            !graph.addNode("LumenReSTIRGatherPass", "Gather", {
+                {"maxTraceDistance", 16.0f}, {"downsampleFactor", 2u},
+                {"temporalResampling", true}, {"numSpatialPasses", 2u}, {"numSpatialSamples", 4u},
+                {"spatialVisibility", "hwrtFinal"}, {"upsampleMethod", "spiral"}, {"upsampleNumSamples", 12u},
+                {"radianceCache", true}, {"fixedJitterIndex", 2},
+                {"hardwareRayTracingBackend", "triangles"}, {"hardwareAlphaTest", true}, {"hitLighting", true}}) ||
+            !graph.addNode("LumenReflectionPass", "Reflections", {
+                {"maxTraceDistance", 16.0f}, {"maxRoughness", 0.5f}, {"traceOnly", true},
+                {"classifiedTracing", false}, {"screenTraces", false}, {"dynamicReprojection", false},
+                {"hardwareRayTracing", true}, {"hardwareRayTracingBackend", "triangles"},
+                {"hardwareAlphaTest", true}, {"hitLighting", true}, {"hitLightingRoughnessThreshold", 0.2f}}) ||
+            !graph.addNode("LumenHWRTProbeTestPass", "ProbePosFetch", {
+                {"shaderDir", fixtureDir.generic_string()}, {"rays", raysJson},
+                {"hardwareRayTracingBackend", "triangles"}, {"usePositionFetch", true},
+                {"hardwareAlphaTest", true}, {"hitLighting", true}}) ||
+            !graph.addNode("LumenHWRTProbeTestPass", "ProbeFallback", {
+                {"shaderDir", fixtureDir.generic_string()}, {"rays", raysJson},
+                {"hardwareRayTracingBackend", "triangles"}, {"usePositionFetch", false},
+                {"hardwareAlphaTest", true}, {"hitLighting", true}}) ||
+            !graph.addNode("LumenHWRTProbeTestPass", "ProbeAutoTierA", {
+                {"shaderDir", fixtureDir.generic_string()}, {"rays", raysJson},
+                {"hardwareRayTracingBackend", "auto"}, {"usePositionFetch", true},
+                {"hardwareAlphaTest", false}, {"hitLighting", false}})) {
+            return RHITestResult::fail("Could not add G-6 cross-vendor graph nodes");
+        }
+
+        const auto edge = [&](std::string_view from, std::string_view src, std::string_view to, std::string_view dst) {
+            return graph.addEdge(makeRenderGraphFieldName(from, src), makeRenderGraphFieldName(to, dst));
+        };
+        if (!edge("VBuffer", "visibility", "Deferred", "visibility") ||
+            !edge("VBuffer", "depth", "Deferred", "depth") ||
+            !edge("VBuffer", "rasterInfo", "Deferred", "rasterInfo") ||
+            !edge("SceneAS", "accelerationStructure", "SurfaceHWRT", "accelerationStructure") ||
+            !edge("SceneAS", "accelerationStructure", "Radiosity", "accelerationStructure") ||
+            !edge("SurfaceHWRT", "cards", "Radiosity", "cards") ||
+            !edge("SurfaceHWRT", "scene", "Radiosity", "cardScene") ||
+            !edge("SurfaceHWRT", "depth", "Radiosity", "cardDepth") ||
+            !edge("SurfaceHWRT", "lighting", "Radiosity", "cardLighting") ||
+            !edge("SurfaceHWRT", "normal", "Radiosity", "cardNormal") ||
+            !edge("SurfaceHWRT", "albedo", "Radiosity", "cardAlbedo") ||
+            !edge("SurfaceHWRT", "emissive", "Radiosity", "cardEmissive") ||
+            !edge("SurfaceHWRT", "directIrradiance", "Radiosity", "cardDirectLighting") ||
+            !edge("SurfaceHWRT", "cardUpdates", "Radiosity", "cardUpdates") ||
+            !edge("SceneAS", "accelerationStructure", "RadianceCache", "accelerationStructure") ||
+            !edge("SurfaceHWRT", "cards", "RadianceCache", "cards") ||
+            !edge("SurfaceHWRT", "scene", "RadianceCache", "cardScene") ||
+            !edge("SurfaceHWRT", "depth", "RadianceCache", "cardDepth") ||
+            !edge("Radiosity", "lighting", "RadianceCache", "cardLighting") ||
+            !edge("Deferred", "lumenPosition", "RadianceCache", "position") ||
+            !edge("Deferred", "lumenNormal", "RadianceCache", "normal") ||
+            !edge("SceneAS", "accelerationStructure", "Gather", "accelerationStructure") ||
+            !edge("SurfaceHWRT", "cards", "Gather", "cards") ||
+            !edge("SurfaceHWRT", "scene", "Gather", "cardScene") ||
+            !edge("SurfaceHWRT", "depth", "Gather", "cardDepth") ||
+            !edge("Radiosity", "lighting", "Gather", "cardLighting") ||
+            !edge("RadianceCache", "cacheIndirection", "Gather", "cacheIndirection") ||
+            !edge("RadianceCache", "cacheClipmaps", "Gather", "cacheClipmaps") ||
+            !edge("RadianceCache", "cacheRadiance", "Gather", "cacheRadiance") ||
+            !edge("Deferred", "lumenPosition", "Gather", "position") ||
+            !edge("Deferred", "lumenNormal", "Gather", "normal") ||
+            !edge("Deferred", "lumenDiffuse", "Gather", "diffuse") ||
+            !edge("Deferred", "color", "Gather", "directColor") ||
+            !edge("SceneAS", "accelerationStructure", "Reflections", "accelerationStructure") ||
+            !edge("SurfaceHWRT", "cards", "Reflections", "cards") ||
+            !edge("SurfaceHWRT", "scene", "Reflections", "cardScene") ||
+            !edge("SurfaceHWRT", "depth", "Reflections", "cardDepth") ||
+            !edge("Radiosity", "lighting", "Reflections", "cardLighting") ||
+            !edge("Deferred", "lumenPosition", "Reflections", "position") ||
+            !edge("Deferred", "lumenNormal", "Reflections", "normal") ||
+            !edge("Deferred", "lumenSpecular", "Reflections", "specular") ||
+            !graph.markOutput("Radiosity.lighting") ||
+            !graph.markOutput("RadianceCache.cacheRadiance") ||
+            !graph.markOutput("Gather.indirectDiffuse") ||
+            !graph.markOutput("Reflections.bilateralReflections")) {
+            return RHITestResult::fail("Could not wire G-6 cross-vendor Lumen passes");
+        }
+        for (const char* pass : {"ProbePosFetch", "ProbeFallback", "ProbeAutoTierA"}) {
+            if (!edge("SceneAS", "accelerationStructure", pass, "accelerationStructure") ||
+                !edge("SurfaceHWRT", "cards", pass, "cards") ||
+                !edge("SurfaceHWRT", "scene", pass, "cardScene") ||
+                !edge("SurfaceHWRT", "depth", pass, "cardDepth") ||
+                !edge("SurfaceHWRT", "lighting", pass, "cardLighting") ||
+                !graph.markOutput(makeRenderGraphFieldName(pass, "probeResults"))) {
+                return RHITestResult::fail("Could not wire G-6 cross-vendor probe passes");
+            }
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env;
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.moon.enabled = false;
+        env.sun.enabled = true;
+        // Sunlight angled down onto ReceiverFloor (+Y) and toward -Z faces.
+        env.sun.direction = {0.0f, -0.70710678f, 0.70710678f};
+        env.sun.illuminance = 5.0f;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Could not configure G-6 lighting");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.6f, 0.35f, -3.2f};
+        camera.center = {0.6f, -0.55f, 0.5f};
+        camera.up = {0.0f, 1.0f, 0.0f};
+        camera.fovDegrees = 60.0f;
+        camera.nearPlane = 0.05f;
+        camera.farPlane = 32.0f;
+        camera.orthographic = false;
+        if (!view.setCamera(camera) || !view.setRenderResolution(kAtlasEdge, kAtlasEdge)) {
+            return RHITestResult::fail("Invalid G-6 perspective camera");
+        }
+        view.setTemporalJitter(false);
+
+        HistoryResourceManager history;
+        if (!history.initialize(gpu)) { return RHITestResult::fail("Could not initialize G-6 history"); }
+        CardUpdateInspector inspector;
+        constexpr uint32_t kProbeWords = kHWRTProbeRayCount * sizeof(HWRTProbeOutput) / sizeof(uint32_t);
+        const auto makeProbeBatch = [&]() {
+            return debug::DebugValue{{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+                {{"pass", "ProbePosFetch"}, {"resources", debug::DebugValue::array({
+                    cardBufferCapture("ProbePosFetch.probeResults", kProbeWords)})}},
+                {{"pass", "ProbeFallback"}, {"resources", debug::DebugValue::array({
+                    cardBufferCapture("ProbeFallback.probeResults", kProbeWords)})}},
+                {{"pass", "ProbeAutoTierA"}, {"resources", debug::DebugValue::array({
+                    cardBufferCapture("ProbeAutoTierA.probeResults", kProbeWords)})}},
+            })}}}};
+        };
+        const auto makeFullBatch = [&]() {
+            return debug::DebugValue{{"method", "capture.batch"}, {"params", {{"batches", debug::DebugValue::array({
+                {{"pass", "ProbePosFetch"}, {"resources", debug::DebugValue::array({
+                    cardBufferCapture("ProbePosFetch.probeResults", kProbeWords)})}},
+                {{"pass", "ProbeFallback"}, {"resources", debug::DebugValue::array({
+                    cardBufferCapture("ProbeFallback.probeResults", kProbeWords)})}},
+                {{"pass", "ProbeAutoTierA"}, {"resources", debug::DebugValue::array({
+                    cardBufferCapture("ProbeAutoTierA.probeResults", kProbeWords)})}},
+                {{"pass", "Radiosity"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("Radiosity.lighting")})}},
+                {{"pass", "RadianceCache"}, {"resources", debug::DebugValue::array({
+                    debug::DebugValue{{"id", "RadianceCache.cacheRadiance"},
+                        {"roi", {{"x", 0}, {"y", 0}, {"width", kWrcAtlasEdge}, {"height", kWrcAtlasEdge}}}}})}},
+                {{"pass", "Gather"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("Gather.indirectDiffuse")})}},
+                {{"pass", "Reflections"}, {"resources", debug::DebugValue::array({
+                    cardAtlasCapture("Reflections.bilateralReflections")})}},
+            })}}}};
+        };
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        executor.setDebugObserver(&inspector);
+        if (!executor.compile(gpu, graph, kAtlasEdge, kAtlasEdge, RenderGraphCompileOptions{.enableDebugReadback = true}, log)) {
+            return RHITestResult::fail("G-6 cross-vendor graph compile failed: " + log);
+        }
+
+        const RenderGraphSubmitDesc submit{.graphicsQueue = gpu.getQueue(QueueType::Graphics),
+            .historyResources = &history, .recordingWorkerLimit = 1};
+        struct ProbeFrame {
+            std::array<HWRTProbeOutput, kHWRTProbeRayCount> posFetch{};
+            std::array<HWRTProbeOutput, kHWRTProbeRayCount> fallback{};
+            std::array<HWRTProbeOutput, kHWRTProbeRayCount> autoTierA{};
+        };
+        const auto readProbeJob = [&](size_t idx, std::array<HWRTProbeOutput, kHWRTProbeRayCount>& dst) -> bool {
+            const auto& jobs = inspector.response.at("result").at("jobs");
+            const auto cap = inspector.runtime.core().completedCapture(jobs.at(idx).at("job").get<std::string>());
+            if (!cap || cap->artifacts.empty() || cap->artifacts[0].bytes.size() != sizeof(dst)) { return false; }
+            std::memcpy(dst.data(), cap->artifacts[0].bytes.data(), sizeof(dst));
+            return true;
+        };
+        const auto runFrame = [&](bool captureLumenOutputs, ProbeFrame& probes, std::string_view label) -> std::string {
+            inspector.request = captureLumenOutputs ? makeFullBatch() : makeProbeBatch();
+            if (const auto r = executor.execute(submit); !r) { return std::string(label) + ": " + std::string(resultToString(r)); }
+            if (!executor.waitForSubmittedWork()) { return std::string(label) + ": wait failed"; }
+            inspector.runtime.poll();
+            if (inspector.response.value("status", "") != "ok") { return std::string(label) + ": " + inspector.response.dump(); }
+            if (!readProbeJob(0u, probes.posFetch) || !readProbeJob(1u, probes.fallback) || !readProbeJob(2u, probes.autoTierA)) {
+                return std::string(label) + ": probe readback mismatch";
+            }
+            return {};
+        };
+
+        // Frame 0: Static baseline across all 5 HWRT Lumen passes + 3 probes.
+        ProbeFrame f0{};
+        if (auto err = runFrame(false, f0, "G-6 Frame 0"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // Frame 1: Translate MirroredCube slightly -> bIsMoving becomes 1 on MirroredCube only!
+        if (!document.setObjectWorldMatrix(mirroredObj, makeMirroredCubeMatrix(0.04f))) {
+            return RHITestResult::fail("G-6 failed to translate MirroredCube on Frame 1");
+        }
+        ProbeFrame f1{};
+        if (auto err = runFrame(false, f1, "G-6 Frame 1 moving"); !err.empty()) { return RHITestResult::fail(err); }
+
+        // Frame 2: Keep MirroredCube stationary -> bIsMoving resets to 0; capture all 4 Lumen consumer outputs.
+        ProbeFrame f2{};
+        if (auto err = runFrame(true, f2, "G-6 Frame 2 final"); !err.empty()) { return RHITestResult::fail(err); }
+
+        const auto checkBit = [](const HWRTProbeOutput& o, uint32_t bit) { return (o.flagsAndIds[0] & bit) != 0u; };
+        constexpr uint32_t kHit = 1u, kFront = 2u, kValidSC = 8u, kMoving = 16u, kVisBlocked = 32u, kHitLight = 64u;
+        const auto nearNormal = [](const std::array<float, 4>& n, float3 expected) {
+            return std::abs(n[0] - expected.x) < 1e-3f &&
+                std::abs(n[1] - expected.y) < 1e-3f &&
+                std::abs(n[2] - expected.z) < 1e-3f;
+        };
+
+        // Verify position_fetch=1 vs position_fetch=0 vertex-buffer fallback parity across all 8 rays on Frame 0.
+        float maxNormalDelta = 0.0f, maxHitTDelta = 0.0f, maxRadDelta = 0.0f;
+        for (size_t i = 0; i < kHWRTProbeRayCount; ++i) {
+            const auto& pf = f0.posFetch[i];
+            const auto& fb = f0.fallback[i];
+            for (size_t c = 0; c < 4; ++c) {
+                if (!std::isfinite(pf.normalAndHitT[c]) || !std::isfinite(fb.normalAndHitT[c]) ||
+                    !std::isfinite(pf.radianceAndPad[c]) || !std::isfinite(fb.radianceAndPad[c])) {
+                    return RHITestResult::fail(std::format("G-6 Ray {} non-finite probe output", i));
+                }
+            }
+            if (pf.flagsAndIds[0] != fb.flagsAndIds[0] || pf.flagsAndIds[1] != fb.flagsAndIds[1]) {
+                return RHITestResult::fail(std::format(
+                    "G-6 Ray {} posFetch vs fallback flags/obj mismatch: pf=(0x{:x}, obj={}) fb=(0x{:x}, obj={})",
+                    i, pf.flagsAndIds[0], pf.flagsAndIds[1], fb.flagsAndIds[0], fb.flagsAndIds[1]));
+            }
+            for (size_t c = 0; c < 3; ++c) {
+                maxNormalDelta = std::max(maxNormalDelta, std::abs(pf.normalAndHitT[c] - fb.normalAndHitT[c]));
+                maxRadDelta = std::max(maxRadDelta, std::abs(pf.radianceAndPad[c] - fb.radianceAndPad[c]));
+            }
+            maxHitTDelta = std::max(maxHitTDelta, std::abs(pf.normalAndHitT[3] - fb.normalAndHitT[3]));
+        }
+        if (maxNormalDelta > 1e-4f || maxHitTDelta > 1e-4f || maxRadDelta > 1e-3f) {
+            return RHITestResult::fail(std::format(
+                "G-6 posFetch vs fallback parity exceeded tolerance: normal={:.6f} hitT={:.6f} rad={:.6f}",
+                maxNormalDelta, maxHitTDelta, maxRadDelta));
+        }
+
+        // Ground-truth checks on Standard Triangles probe results:
+        // Ray 0 & Ray 1: Tier B cutout alpha-mask hole pass-through vs Tier A block.
+        if (!checkBit(f0.autoTierA[0], kHit) || f0.autoTierA[0].flagsAndIds[1] != uint32_t(cutoutObj) ||
+            !checkBit(f0.posFetch[0], kHit) || !checkBit(f0.posFetch[0], kValidSC) || checkBit(f0.posFetch[0], kHitLight) ||
+            f0.posFetch[0].flagsAndIds[1] != uint32_t(backdropObj) || !(f0.posFetch[0].radianceAndPad[0] > 2.0f)) {
+            return RHITestResult::fail(std::format(
+                "G-6 Ray 0 Standard Triangles cutout pass-through failed: auto(flags=0x{:x} obj={}) pf(flags=0x{:x} obj={} rad={:.3f})",
+                f0.autoTierA[0].flagsAndIds[0], f0.autoTierA[0].flagsAndIds[1],
+                f0.posFetch[0].flagsAndIds[0], f0.posFetch[0].flagsAndIds[1], f0.posFetch[0].radianceAndPad[0]));
+        }
+        if (!checkBit(f0.autoTierA[1], kVisBlocked) || checkBit(f0.posFetch[1], kHit) || checkBit(f0.posFetch[1], kVisBlocked)) {
+            return RHITestResult::fail(std::format(
+                "G-6 Ray 1 Standard Triangles visibility alpha-mask failed: auto=0x{:x} pf=0x{:x}",
+                f0.autoTierA[1].flagsAndIds[0], f0.posFetch[1].flagsAndIds[0]));
+        }
+        // Ray 2: Solid cutout half blocks trace & visibility.
+        if (!checkBit(f0.posFetch[2], kHit) || !checkBit(f0.posFetch[2], kVisBlocked) ||
+            f0.posFetch[2].flagsAndIds[1] != uint32_t(cutoutObj)) {
+            return RHITestResult::fail("G-6 Ray 2 Standard Triangles solid cutout block failed");
+        }
+        // Ray 3: Unbaked green emissive -> Tier 2 Hit-Lighting Lite fallback on Standard Triangles.
+        if (checkBit(f0.autoTierA[3], kHitLight) || f0.autoTierA[3].radianceAndPad[1] > 1e-4f ||
+            !checkBit(f0.posFetch[3], kHit) || checkBit(f0.posFetch[3], kValidSC) || !checkBit(f0.posFetch[3], kHitLight) ||
+            f0.posFetch[3].flagsAndIds[1] != uint32_t(unbakedEmissiveObj) ||
+            !(f0.posFetch[3].radianceAndPad[1] > 3.0f) || !(f0.posFetch[3].radianceAndPad[1] > f0.posFetch[3].radianceAndPad[0] * 2.0f)) {
+            return RHITestResult::fail(std::format(
+                "G-6 Ray 3 Standard Triangles unbaked emissive Hit-Lighting Lite failed: pf(flags=0x{:x} rad=({:.3f},{:.3f},{:.3f}))",
+                f0.posFetch[3].flagsAndIds[0],
+                f0.posFetch[3].radianceAndPad[0], f0.posFetch[3].radianceAndPad[1], f0.posFetch[3].radianceAndPad[2]));
+        }
+        // Ray 4: Negative-scale mirrored+rotated cube normal + bIsMoving 0 -> 1 -> 0!
+        if (!checkBit(f0.posFetch[4], kHit) || !checkBit(f0.posFetch[4], kFront) || checkBit(f0.posFetch[4], kMoving) ||
+            f0.posFetch[4].flagsAndIds[1] != uint32_t(mirroredObj) ||
+            !nearNormal(f0.posFetch[4].normalAndHitT, mirroredExpectedN)) {
+            return RHITestResult::fail(std::format(
+                "G-6 Ray 4 mirrored normal check failed: flags=0x{:x} obj={} n=({:.4f},{:.4f},{:.4f}) expected=({:.4f},{:.4f},{:.4f})",
+                f0.posFetch[4].flagsAndIds[0], f0.posFetch[4].flagsAndIds[1],
+                f0.posFetch[4].normalAndHitT[0], f0.posFetch[4].normalAndHitT[1], f0.posFetch[4].normalAndHitT[2],
+                mirroredExpectedN.x, mirroredExpectedN.y, mirroredExpectedN.z));
+        }
+        if (!checkBit(f1.posFetch[4], kHit) || !checkBit(f1.posFetch[4], kMoving) || checkBit(f1.posFetch[6], kMoving)) {
+            return RHITestResult::fail(std::format(
+                "G-6 Frame 1 bIsMoving check failed: mirrored=0x{:x} floor=0x{:x}",
+                f1.posFetch[4].flagsAndIds[0], f1.posFetch[6].flagsAndIds[0]));
+        }
+        if (!checkBit(f2.posFetch[4], kHit) || checkBit(f2.posFetch[4], kMoving)) {
+            return RHITestResult::fail(std::format(
+                "G-6 Frame 2 bIsMoving reset failed: mirrored=0x{:x}", f2.posFetch[4].flagsAndIds[0]));
+        }
+        // Ray 5 (backface dark), Ray 6 (floor +Y), Ray 7 (sky miss).
+        if (!checkBit(f0.posFetch[5], kHit) || checkBit(f0.posFetch[5], kFront) ||
+            f0.posFetch[5].radianceAndPad[0] != 0.0f || f0.posFetch[5].radianceAndPad[1] != 0.0f) {
+            return RHITestResult::fail("G-6 Ray 5 backface dark check failed");
+        }
+        if (!checkBit(f0.posFetch[6], kHit) || !checkBit(f0.posFetch[6], kFront) || !checkBit(f0.posFetch[6], kValidSC) ||
+            f0.posFetch[6].flagsAndIds[1] != uint32_t(floorObj) || !nearNormal(f0.posFetch[6].normalAndHitT, {0.0f, 1.0f, 0.0f})) {
+            return RHITestResult::fail("G-6 Ray 6 ReceiverFloor ground-truth failed");
+        }
+        if (checkBit(f0.posFetch[7], kHit) || checkBit(f0.posFetch[7], kVisBlocked) ||
+            std::abs(f0.posFetch[7].normalAndHitT[3] - 10.0f) > 1e-3f) {
+            return RHITestResult::fail("G-6 Ray 7 sky miss check failed");
+        }
+
+        // Inspect all 4 downstream HWRT Lumen consumer textures from Frame 2 (Radiosity, RadianceCache, Gather, Reflections).
+        const auto& jobs = inspector.response.at("result").at("jobs");
+        if (jobs.size() != 7u) {
+            return RHITestResult::fail("G-6 Frame 2 expected 7 readback jobs");
+        }
+        struct TexSummary {
+            double maxLuma = 0.0;
+            uint64_t litPixels = 0;
+            uint64_t nonFinite = 0;
+            uint64_t negative = 0;
+        };
+        const auto inspectRgba16f = [&](size_t jobIdx, uint32_t expectedW, uint32_t expectedH,
+                                        TexSummary& out, std::string_view name) -> std::string {
+            const auto cap = inspector.runtime.core().completedCapture(jobs.at(jobIdx).at("job").get<std::string>());
+            const size_t expectedBytes = size_t(expectedW) * expectedH * 8u;
+            if (!cap || cap->artifacts.empty() || cap->artifacts[0].bytes.size() != expectedBytes) {
+                return std::string("G-6 readback size mismatch for ") + std::string(name);
+            }
+            const auto& bytes = cap->artifacts[0].bytes;
+            const size_t pixels = size_t(expectedW) * expectedH;
+            out = {};
+            for (size_t p = 0; p < pixels; ++p) {
+                const auto rgba = readSurfaceValue<std::array<uint16_t, 4>>(bytes, p);
+                const float r = halfToFloat(rgba[0]);
+                const float g = halfToFloat(rgba[1]);
+                const float b = halfToFloat(rgba[2]);
+                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) { ++out.nonFinite; continue; }
+                if (r < -1e-4f || g < -1e-4f || b < -1e-4f) { ++out.negative; }
+                const double luma = 0.2126 * std::max(double(r), 0.0) +
+                    0.7152 * std::max(double(g), 0.0) +
+                    0.0722 * std::max(double(b), 0.0);
+                out.maxLuma = std::max(out.maxLuma, luma);
+                if (luma > 1e-3) { ++out.litPixels; }
+            }
+            if (out.nonFinite > 0 || out.negative > 0) {
+                return std::format("G-6 {} had nonFinite={} negative={}", name, out.nonFinite, out.negative);
+            }
+            if (out.litPixels == 0 || !(out.maxLuma > 0.05)) {
+                return std::format("G-6 {} produced dark output (litPixels={} maxLuma={:.4f})", name, out.litPixels, out.maxLuma);
+            }
+            return {};
+        };
+
+        TexSummary radSummary{}, wrcSummary{}, gatherSummary{}, reflSummary{};
+        if (auto err = inspectRgba16f(3u, kAtlasEdge, kAtlasEdge, radSummary, "Radiosity.lighting"); !err.empty()) {
+            return RHITestResult::fail(err);
+        }
+        if (auto err = inspectRgba16f(4u, kWrcAtlasEdge, kWrcAtlasEdge, wrcSummary, "RadianceCache.cacheRadiance"); !err.empty()) {
+            return RHITestResult::fail(err);
+        }
+        if (auto err = inspectRgba16f(5u, kAtlasEdge, kAtlasEdge, gatherSummary, "Gather.indirectDiffuse"); !err.empty()) {
+            return RHITestResult::fail(err);
+        }
+        if (auto err = inspectRgba16f(6u, kAtlasEdge, kAtlasEdge, reflSummary, "Reflections.bilateralReflections"); !err.empty()) {
+            return RHITestResult::fail(err);
+        }
+
+        if (validation.failed()) {
+            return RHITestResult::fail("G-6 cross-vendor Standard Triangles Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format(
+            "G-6 cross-vendor pure-Khronos Standard Triangle BLAS verified on non-CLAS VkDevice "
+            "(posFetch={} parity normal={:.6f} hitT={:.6f}; cutout+unbakedHitLight={:.2f}; mirrored det<0 + bIsMoving 0->1->0; "
+            "Radiosity max={:.2f}, WRC max={:.2f}, ReSTIR max={:.2f}, Reflections max={:.2f}, 0 VUIDs).",
+            supportsPosFetch ? 1 : 0, maxNormalDelta, maxHitTDelta, f0.posFetch[3].radianceAndPad[1],
+            radSummary.maxLuma, wrcSummary.maxLuma, gatherSummary.maxLuma, reflSummary.maxLuma));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenHWRTStandardTriangleBlasCrossVendorTest);
 
 } // namespace
 } // namespace metallic::tests

@@ -128,6 +128,8 @@ struct RadiosityLayout {
     bool surfaceCachePreCombinedIndirect = false;
     bool hardwareRayTracing = false;
     bool hardwareAlphaTest = false;
+    bool hardwarePositionFetch = true;
+    LumenHardwareTraceGeometryBackend hardwareRayTracingBackend = LumenHardwareTraceGeometryBackend::Auto;
     uint32_t maxCardsPerFrame = 1;
     uint32_t lightingBurstMaxCardsPerFrame = 0;
 
@@ -262,6 +264,7 @@ private:
     std::unique_ptr<TextureView> blueNoiseVec2_;
     std::unique_ptr<Buffer> hwrtScheduleDomain_;
     RadiosityLayout layout_;
+    LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
     ComputeKernel refreshDenseLighting_, trace_, filter_, convertToSH_, integrate_;
     ComputeKernel clearSchedule_, buildPriority_, selectPriority_, buildCardLists_, finishSchedule_, refreshCards_;
     std::shared_ptr<PersistentRadiosityAtlas> initializedAtlas_;
@@ -353,13 +356,24 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
         log = "Lumen Radiosity requires a graphics queue to upload blue noise";
         return makeError(Error::InvalidArgument);
     }
-    if (layout->hardwareRayTracing) {
-        if (auto r = validateLumenHardwareTraceCapabilities(context.device, log); !r) {
+    auto resolvedLayout = *layout;
+    const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), log);
+    if (!hwBackend) { return makeError(hwBackend.error()); }
+    const auto hwPosFetch = parseLumenHardwarePositionFetchProperty(properties(), log);
+    if (!hwPosFetch) { return makeError(hwPosFetch.error()); }
+    resolvedLayout.hardwareRayTracingBackend = *hwBackend;
+    resolvedLayout.hardwarePositionFetch = *hwPosFetch;
+    if (resolvedLayout.hardwareRayTracing) {
+        if (auto r = validateLumenHardwareTraceCapabilities(context.device, log, resolvedLayout.hardwareRayTracingBackend); !r) {
             return r;
         }
     }
-    layout_ = *layout;
+    layout_ = resolvedLayout;
     device_ = context.device;
+    hardwareBindingMode_ = layout_.hardwareRayTracing
+        ? resolveLumenHardwareTraceBindingMode(*device_, layout_.hardwareRayTracingBackend,
+            layout_.hardwarePositionFetch, layout_.hardwareAlphaTest, false)
+        : LumenHardwareTraceBindingMode::Any;
     hwrtScheduleDomain_.reset();
     if (layout_.hardwareRayTracing && layout_.persistentCards) {
         // Default 50 m first-clipmap extent (UE6 priority distance falloff) without requiring a GDF domain input.
@@ -406,7 +420,8 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
         if (preCombinedRefresh) { defines.push_back({"METALLIC_LUMEN_SURFACE_CACHE_PRECOMBINED_INDIRECT", "1"}); }
         if (hardwareTrace) {
             defines.push_back({"METALLIC_LUMEN_RADIOSITY_HWRT", "1"});
-            appendLumenHardwareTraceShaderOptions(*device_, defines, capabilities, true, layout_.hardwareAlphaTest, false);
+            appendLumenHardwareTraceShaderOptions(*device_, defines, capabilities,
+                layout_.hardwarePositionFetch, layout_.hardwareAlphaTest, false, layout_.hardwareRayTracingBackend);
         }
         const auto abi = hardwareTrace
             ? (layout_.hardwareAlphaTest
@@ -572,12 +587,12 @@ Result<> LumenRadiosityPass::execute(RenderGraphExecutionContext& context)
     if (!encoded) { return makeError(encoded.error()); }
     EncodedParameters traceEncoded = *encoded;
     if (layout_.hardwareRayTracing) {
-        auto hwScene = bindLumenHardwareTrace(context, writer);
+        auto hwScene = bindLumenHardwareTrace(context, writer, 0.05f, 0.01f, 0.10f, hardwareBindingMode_);
         if (!hwScene) { return makeError(hwScene.error()); }
         // Multi-bounce feedback: trace against the same feedback lighting atlas selected above.
         hwScene->cardLighting = params.scene.cardLighting;
         if (layout_.hardwareAlphaTest) {
-            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &params.sky);
+            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &params.sky, hardwareBindingMode_);
             if (!hwMaterial) { return makeError(hwMaterial.error()); }
             const auto encodedHw = writer.encode(
                 HardwareMaterialRadiosityTraceParams{*hwScene, *hwMaterial, params, 0u, 0u, 0u},
@@ -808,12 +823,12 @@ Result<> LumenRadiosityPass::executePersistent(RenderGraphExecutionContext& cont
     if (!encodedLighting) { return makeError(encodedLighting.error()); }
     EncodedParameters encodedTrace = *encodedLighting;
     if (layout_.hardwareRayTracing) {
-        auto hwScene = bindLumenHardwareTrace(context, writer);
+        auto hwScene = bindLumenHardwareTrace(context, writer, 0.05f, 0.01f, 0.10f, hardwareBindingMode_);
         if (!hwScene) { return makeError(hwScene.error()); }
         // Multi-bounce feedback: persistent probes trace against the persistent outgoing lighting atlas.
         hwScene->cardLighting = params.lighting.scene.cardLighting;
         if (layout_.hardwareAlphaTest) {
-            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &params.lighting.sky);
+            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &params.lighting.sky, hardwareBindingMode_);
             if (!hwMaterial) { return makeError(hwMaterial.error()); }
             const auto encodedHw = writer.encode(
                 PersistentHardwareMaterialRadiosityTraceParams{*hwScene, *hwMaterial, params},

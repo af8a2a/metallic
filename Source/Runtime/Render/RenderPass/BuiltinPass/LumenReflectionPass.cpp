@@ -424,6 +424,9 @@ private:
     bool hardwareRayTracing_ = false;
     bool hardwareAlphaTest_ = false;
     bool hitLighting_ = false;
+    bool hardwarePositionFetch_ = true;
+    LumenHardwareTraceGeometryBackend hardwareRayTracingBackend_ = LumenHardwareTraceGeometryBackend::Auto;
+    LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
     // Preserve reprojectable history across ordinary camera motion, as diffuse gather does.
     HistoryResourceManager history_;
     std::optional<LumenReflectionHistoryContent> lastContent_;
@@ -576,6 +579,12 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     hardwareRayTracing_ = optionEnabled("hardwareRayTracing");
     hardwareAlphaTest_ = optionEnabled("hardwareAlphaTest");
     hitLighting_ = optionEnabled("hitLighting");
+    const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), log);
+    if (!hwBackend) { return makeError(hwBackend.error()); }
+    const auto hwPosFetch = parseLumenHardwarePositionFetchProperty(properties(), log);
+    if (!hwPosFetch) { return makeError(hwPosFetch.error()); }
+    hardwareRayTracingBackend_ = *hwBackend;
+    hardwarePositionFetch_ = *hwPosFetch;
     if ((hardwareAlphaTest_ || hitLighting_) && !hardwareRayTracing_) {
         log = "Lumen Reflection hardwareAlphaTest and hitLighting require hardwareRayTracing";
         return makeError(Error::InvalidArgument);
@@ -585,7 +594,7 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
         return makeError(Error::InvalidArgument);
     }
     if (hardwareRayTracing_) {
-        if (auto result = validateLumenHardwareTraceCapabilities(context.device, log); !result) { return result; }
+        if (auto result = validateLumenHardwareTraceCapabilities(context.device, log, hardwareRayTracingBackend_); !result) { return result; }
     }
     if (optionEnabled("asyncCompute") && !optionEnabled("traceOnly")) {
         log = "Lumen Reflection asyncCompute requires traceOnly";
@@ -639,6 +648,10 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     }
 
     device_ = context.device;
+    hardwareBindingMode_ = hardwareRayTracing_
+        ? resolveLumenHardwareTraceBindingMode(*device_, hardwareRayTracingBackend_,
+            hardwarePositionFetch_, hardwareAlphaTest_, hitLighting_)
+        : LumenHardwareTraceBindingMode::Any;
     Queue* computeConsumer = optionEnabled("asyncCompute") ? device_->getQueue(QueueType::Compute) : nullptr;
     std::vector<SlangMacroDefine> traceDefines;
     if (halfResolution()) { traceDefines.push_back(kDownsample2X); }
@@ -685,8 +698,8 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
             const bool hwMaterials = usesHardwareMaterials();
             if (hwMaterials) { hwTraceDefines.push_back(kHardwareRayTracingMaterial); }
             std::vector<const char*> hwCapabilities;
-            appendLumenHardwareTraceShaderOptions(*device_, hwTraceDefines, hwCapabilities, true,
-                hardwareAlphaTest_, hitLighting_);
+            appendLumenHardwareTraceShaderOptions(*device_, hwTraceDefines, hwCapabilities,
+                hardwarePositionFetch_, hardwareAlphaTest_, hitLighting_, hardwareRayTracingBackend_);
             const auto hwAbi = hwMaterials
                 ? parameterAbi<LumenReflectionHardwareMaterialParams>(kLumenReflectionHardwareMaterialABI)
                 : parameterAbi<LumenReflectionHardwareParams>(kLumenReflectionHardwareABI);
@@ -821,8 +834,8 @@ Result<> LumenReflectionPass::compileClassifiedTracing(const std::vector<SlangMa
         const bool hwMaterials = usesHardwareMaterials();
         if (hwMaterials) { hwTiledDefines.push_back(kHardwareRayTracingMaterial); }
         std::vector<const char*> hwCapabilities;
-        appendLumenHardwareTraceShaderOptions(*device_, hwTiledDefines, hwCapabilities, true,
-            hardwareAlphaTest_, hitLighting_);
+        appendLumenHardwareTraceShaderOptions(*device_, hwTiledDefines, hwCapabilities,
+            hardwarePositionFetch_, hardwareAlphaTest_, hitLighting_, hardwareRayTracingBackend_);
         const auto hwAbi = hwMaterials
             ? parameterAbi<LumenReflectionTiledHardwareMaterialParams>(kLumenReflectionTiledHardwareMaterialABI)
             : parameterAbi<LumenReflectionTiledHardwareParams>(kLumenReflectionTiledHardwareABI);
@@ -961,14 +974,14 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     std::optional<ShaderLumenHardwareMaterialBindings> hwMaterial;
     LumenSkyParameters sky{};
     if (hardwareRayTracing_) {
-        auto boundHw = bindLumenHardwareTrace(context, writer);
+        auto boundHw = bindLumenHardwareTrace(context, writer, 0.05f, 0.01f, 0.10f, hardwareBindingMode_);
         if (!boundHw) { return makeError(boundHw.error()); }
         hwScene.emplace(*boundHw);
         if (context.resources<EnvironmentResourceSet>() != nullptr) {
             sky = bindLumenSky(context, writer);
         }
         if (usesHardwareMaterials()) {
-            auto boundMat = bindLumenHardwareMaterial(context, writer, &sky);
+            auto boundMat = bindLumenHardwareMaterial(context, writer, &sky, hardwareBindingMode_);
             if (!boundMat) { return makeError(boundMat.error()); }
             hwMaterial.emplace(*boundMat);
         }

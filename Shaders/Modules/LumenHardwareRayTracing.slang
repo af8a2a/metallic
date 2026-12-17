@@ -4,13 +4,17 @@ module LumenHardwareRayTracing;
 import ShaderCore;
 import LumenSurfaceCache;
 import LumenSky;
-import GPUDriven;
 import Material;
 import MaterialTextureDecode;
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
+import GPUDriven;
 #include "../Interop/StreamCLASTessellation.h"
+#endif
 
 using Metallic;
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
 using Metallic.GPUDriven;
+#endif
 using Metallic.Material;
 
 namespace Metallic.Lumen
@@ -24,9 +28,10 @@ public static const uint kLumenHWRTInstanceVisible     = 1u << 3;
 public static const uint kLumenHWRTInstanceCastShadow  = 1u << 4;
 public static const uint kLumenHWRTInstanceMoving      = 1u << 5;
 
-public static const uint kLumenHWRTFlagGpuSceneOpaque  = 1u << 0;
-public static const uint kLumenHWRTFlagHasTessSidecar  = 1u << 1;
-public static const uint kLumenHWRTFlagAllowGroomHits  = 1u << 2;
+public static const uint kLumenHWRTFlagGpuSceneOpaque    = 1u << 0;
+public static const uint kLumenHWRTFlagHasTessSidecar    = 1u << 1;
+public static const uint kLumenHWRTFlagAllowGroomHits    = 1u << 2;
+public static const uint kLumenHWRTFlagStandardTriangles = 1u << 3;
 
 public struct LumenHWRTInstanceMeta
 {
@@ -34,14 +39,36 @@ public struct LumenHWRTInstanceMeta
     public uint flags;
 };
 
+// 32-byte tightly packed vertex matching C++ LumenHWRTTriangleVertex (GPUSceneSubsystem.h).
+public struct LumenHWRTTriangleVertex
+{
+    public float4 positionAndU; // xyz = object-space position, w = texcoord0.x
+    public float4 normalAndV;   // xyz = object-space normal,   w = texcoord0.y
+};
+
+// 16-byte per-instance descriptor matching C++ LumenHWRTTriangleInstanceDesc (GPUSceneSubsystem.h).
+public struct LumenHWRTTriangleInstanceDesc
+{
+    public uint vertexOffset;
+    public uint indexOffset;
+    public uint materialIndex;
+    public uint triangleCount;
+};
+
 // 64-byte bindless parameter block matching C++ ShaderLumenHardwareTraceBindings.
 public struct LumenHardwareTraceBindings
 {
     public uint64_t tlas;
     public ResourceHandle<StructuredBuffer<LumenHWRTInstanceMeta>> instanceMeta;
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     public ResourceHandle<StructuredBuffer<uint>> streamPages;
     public ResourceHandle<StructuredBuffer<uint2>> streamPageTable;
     public ResourceHandle<StructuredBuffer<uint>> streamChanges;
+#else
+    public ResourceHandle<StructuredBuffer<LumenHWRTTriangleVertex>> triangleVertices;
+    public ResourceHandle<StructuredBuffer<uint>> triangleIndices;
+    public ResourceHandle<StructuredBuffer<LumenHWRTTriangleInstanceDesc>> triangleGeometryTable;
+#endif
     public ResourceHandle<StructuredBuffer<SurfaceCacheCard>> cards;
     public ResourceHandle<StructuredBuffer<uint>> cardScene;
     public ResourceHandle<Texture2D<float>> cardDepth;
@@ -58,9 +85,15 @@ public struct LumenHardwareTraceScene
 {
     public RaytracingAccelerationStructure tlas;
     public StructuredBuffer<LumenHWRTInstanceMeta> instanceMeta;
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     public StructuredBuffer<uint> streamPages;
     public StructuredBuffer<uint2> streamPageTable;
     public ResourceHandle<StructuredBuffer<uint>> streamChanges;
+#else
+    public ResourceHandle<StructuredBuffer<LumenHWRTTriangleVertex>> triangleVertices;
+    public ResourceHandle<StructuredBuffer<uint>> triangleIndices;
+    public ResourceHandle<StructuredBuffer<LumenHWRTTriangleInstanceDesc>> triangleGeometryTable;
+#endif
     public LumenSurfaceCache cache;
     public uint instanceMetaCount;
     public uint flags;
@@ -72,7 +105,11 @@ public struct LumenHardwareTraceScene
 // 80-byte additive material & lighting parameter block matching C++ ShaderLumenHardwareMaterialBindings.
 public struct LumenHardwareMaterialBindings
 {
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     public ResourceHandle<StructuredBuffer<StreamInstance>> streamInstances;
+#else
+    public ResourceHandle<StructuredBuffer<LumenHWRTTriangleInstanceDesc>> triangleGeometryTable;
+#endif
     public ResourceHandle<StructuredBuffer<SceneMaterialData>> materials;
     public BufferSpan<uint> materialTextures;
     public SamplerHandle materialSampler;
@@ -85,7 +122,11 @@ public struct LumenHardwareMaterialBindings
 
 public struct LumenHardwareMaterialScene
 {
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     public StructuredBuffer<StreamInstance> streamInstances;
+#else
+    public StructuredBuffer<LumenHWRTTriangleInstanceDesc> triangleGeometryTable;
+#endif
     public StructuredBuffer<SceneMaterialData> materials;
     public BufferSpan<uint> materialTextures;
     public SamplerState materialSampler;
@@ -136,9 +177,15 @@ public LumenHardwareTraceScene resolveLumenHardwareTraceScene(LumenHardwareTrace
     scene.tlas = resolveDescriptor(DescriptorHandle<RaytracingAccelerationStructure>(
         uint2(uint(bindings.tlas), uint(bindings.tlas >> 32u))));
     scene.instanceMeta = resolveUniform(bindings.instanceMeta);
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     scene.streamPages = resolveUniform(bindings.streamPages);
     scene.streamPageTable = resolveUniform(bindings.streamPageTable);
     scene.streamChanges = bindings.streamChanges;
+#else
+    scene.triangleVertices = bindings.triangleVertices;
+    scene.triangleIndices = bindings.triangleIndices;
+    scene.triangleGeometryTable = bindings.triangleGeometryTable;
+#endif
     StructuredBuffer<uint> cardScene = resolveUniform(bindings.cardScene);
     SamplerState linearSampler = resolveUniform(bindings.sampler);
     scene.cache = {resolveUniform(bindings.cards), resolveUniform(bindings.cardDepth),
@@ -154,7 +201,11 @@ public LumenHardwareTraceScene resolveLumenHardwareTraceScene(LumenHardwareTrace
 public LumenHardwareMaterialScene resolveLumenHardwareMaterialScene(LumenHardwareMaterialBindings bindings)
 {
     LumenHardwareMaterialScene matScene;
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     matScene.streamInstances = resolveUniform(bindings.streamInstances);
+#else
+    matScene.triangleGeometryTable = resolveUniform(bindings.triangleGeometryTable);
+#endif
     matScene.materials = resolveUniform(bindings.materials);
     matScene.materialTextures = bindings.materialTextures;
     matScene.materialSampler = resolveUniform(bindings.materialSampler);
@@ -169,8 +220,20 @@ public LumenHardwareMaterialScene resolveLumenHardwareMaterialScene(LumenHardwar
 
 static const float kLumenHWRTPi = 3.14159265359f;
 
+uint resolveLumenHardwareMaterialIndex(LumenHardwareMaterialScene matScene, uint instanceId)
+{
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
+    return matScene.streamInstances[instanceId].materialIndex;
+#else
+    return matScene.triangleGeometryTable[instanceId].materialIndex;
+#endif
+}
+
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
 float2 decodeLumenHardwareTexcoord(
     LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    uint instanceId,
     uint clusterId,
     uint triangleIndex,
     float2 bary)
@@ -213,6 +276,71 @@ float2 decodeLumenHardwareTexcoord(
     float3 weights = float3(1.0f - resolvedBary.x - resolvedBary.y, resolvedBary.x, resolvedBary.y);
     return uvs[0] * weights.x + uvs[1] * weights.y + uvs[2] * weights.z;
 }
+#else
+bool decodeLumenHardwareStandardTrianglePositions(
+    LumenHardwareTraceScene scene,
+    uint instanceId,
+    uint triangleIndex,
+    out float3 a,
+    out float3 b,
+    out float3 c)
+{
+    a = b = c = float3(0.0f);
+    if ((scene.flags & kLumenHWRTFlagStandardTriangles) == 0u ||
+        scene.triangleGeometryTable.index == 0xffffffffu ||
+        scene.triangleVertices.index == 0xffffffffu ||
+        scene.triangleIndices.index == 0xffffffffu ||
+        instanceId >= scene.instanceMetaCount) {
+        return false;
+    }
+    StructuredBuffer<LumenHWRTTriangleInstanceDesc> geomTable = resolveUniform(scene.triangleGeometryTable);
+    LumenHWRTTriangleInstanceDesc desc = geomTable[instanceId];
+    if (triangleIndex >= desc.triangleCount) {
+        return false;
+    }
+    StructuredBuffer<uint> indices = resolveUniform(scene.triangleIndices);
+    StructuredBuffer<LumenHWRTTriangleVertex> vertices = resolveUniform(scene.triangleVertices);
+    uint baseIdx = desc.indexOffset + triangleIndex * 3u;
+    uint i0 = desc.vertexOffset + indices[baseIdx + 0u];
+    uint i1 = desc.vertexOffset + indices[baseIdx + 1u];
+    uint i2 = desc.vertexOffset + indices[baseIdx + 2u];
+    a = vertices[i0].positionAndU.xyz;
+    b = vertices[i1].positionAndU.xyz;
+    c = vertices[i2].positionAndU.xyz;
+    return true;
+}
+
+float2 decodeLumenHardwareTexcoord(
+    LumenHardwareTraceScene scene,
+    LumenHardwareMaterialScene matScene,
+    uint instanceId,
+    uint clusterId,
+    uint triangleIndex,
+    float2 bary)
+{
+    if ((scene.flags & kLumenHWRTFlagStandardTriangles) == 0u ||
+        scene.triangleVertices.index == 0xffffffffu ||
+        scene.triangleIndices.index == 0xffffffffu ||
+        instanceId >= matScene.streamInstanceCount) {
+        return float2(0.0f);
+    }
+    LumenHWRTTriangleInstanceDesc desc = matScene.triangleGeometryTable[instanceId];
+    if (triangleIndex >= desc.triangleCount) {
+        return float2(0.0f);
+    }
+    StructuredBuffer<uint> indices = resolveUniform(scene.triangleIndices);
+    StructuredBuffer<LumenHWRTTriangleVertex> vertices = resolveUniform(scene.triangleVertices);
+    uint baseIdx = desc.indexOffset + triangleIndex * 3u;
+    LumenHWRTTriangleVertex v0 = vertices[desc.vertexOffset + indices[baseIdx + 0u]];
+    LumenHWRTTriangleVertex v1 = vertices[desc.vertexOffset + indices[baseIdx + 1u]];
+    LumenHWRTTriangleVertex v2 = vertices[desc.vertexOffset + indices[baseIdx + 2u]];
+    float2 uv0 = float2(v0.positionAndU.w, v0.normalAndV.w);
+    float2 uv1 = float2(v1.positionAndU.w, v1.normalAndV.w);
+    float2 uv2 = float2(v2.positionAndU.w, v2.normalAndV.w);
+    float3 weights = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
+    return uv0 * weights.x + uv1 * weights.y + uv2 * weights.z;
+}
+#endif
 
 bool trySampleLumenHardwareMaterialTexture(
     LumenHardwareMaterialScene matScene,
@@ -245,7 +373,7 @@ bool evaluateLumenHardwareAlphaMask(
     if (instanceId >= matScene.streamInstanceCount || matScene.materialCount == 0u) {
         return true;
     }
-    uint materialIndex = matScene.streamInstances[instanceId].materialIndex;
+    uint materialIndex = resolveLumenHardwareMaterialIndex(matScene, instanceId);
     if (materialIndex >= matScene.materialCount) {
         return true;
     }
@@ -253,7 +381,7 @@ bool evaluateLumenHardwareAlphaMask(
     float alphaCutoff = matScene.materials[materialIndex].params.z;
     MaterialTextureInfo texInfo = matScene.materials[materialIndex].baseColorTexture;
     if (texInfo.textureIndex != 0xffffffffu && matScene.materialTextures.contains(texInfo.textureIndex)) {
-        float2 baseUv = decodeLumenHardwareTexcoord(scene, clusterId, triangleIndex, bary);
+        float2 baseUv = decodeLumenHardwareTexcoord(scene, matScene, instanceId, clusterId, triangleIndex, bary);
         float4 texSample;
         if (trySampleLumenHardwareMaterialTexture(matScene, texInfo, baseUv, texSample)) {
             alpha *= texSample.a;
@@ -291,6 +419,7 @@ bool acceptLumenHardwareCandidateMaterial(
     return true;
 }
 
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
 bool decodeLumenHardwareTessellationTriangle(LumenHardwareTraceScene scene, uint clusterId, uint triangle,
     out float3 a, out float3 b, out float3 c)
 {
@@ -323,6 +452,7 @@ bool decodeLumenHardwareTessellationTriangle(LumenHardwareTraceScene scene, uint
     c = float3(v2.x, v2.y, v2.z);
     return true;
 }
+#endif
 
 float3 transformLumenHitNormalToWorld(float3x4 objectToWorld, float3 localNormal, float3 fallback)
 {
@@ -431,7 +561,7 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
     b = verts[1];
     c = verts[2];
     bool decoded = true;
-#else
+#elif defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     uint clusterId = uint(query.CommittedClusterID());
     uint triangleIndex = query.CommittedPrimitiveIndex();
     bool decoded = decodeLumenHardwareTessellationTriangle(scene, clusterId, triangleIndex, a, b, c);
@@ -443,6 +573,9 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
             pageIndex, localCluster, triangleIndex,
             scene.streamPages, scene.streamPageTable, a, b, c, decodeCtx);
     }
+#else
+    uint triangleIndex = query.CommittedPrimitiveIndex();
+    bool decoded = decodeLumenHardwareStandardTrianglePositions(scene, hit.instanceId, triangleIndex, a, b, c);
 #endif
 
     if (decoded) {
@@ -611,7 +744,12 @@ LumenMinimalHardwareMaterialHit traceLumenHardwareMinimalRayMaterial(
     while (query.Proceed()) {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             acceptLumenHardwareCandidateMaterial(scene, matScene, query.CandidateInstanceID(),
-                uint(query.CandidateClusterID()), query.CandidatePrimitiveIndex(),
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
+                uint(query.CandidateClusterID()),
+#else
+                0u,
+#endif
+                query.CandidatePrimitiveIndex(),
                 query.CandidateTriangleBarycentrics(), false)) {
             query.CommitNonOpaqueTriangleHit();
         }
@@ -641,7 +779,11 @@ LumenMinimalHardwareMaterialHit traceLumenHardwareMinimalRayMaterial(
     outHit.base.bIsMoving = (meta.flags & kLumenHWRTInstanceMoving) != 0u;
 
 #if defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     outHit.clusterId = uint(query.CommittedClusterID());
+#else
+    outHit.clusterId = 0u;
+#endif
     outHit.triangleIndex = query.CommittedPrimitiveIndex();
     outHit.barycentrics = query.CommittedTriangleBarycentrics();
 #endif
@@ -655,7 +797,7 @@ LumenMinimalHardwareMaterialHit traceLumenHardwareMinimalRayMaterial(
     b = verts[1];
     c = verts[2];
     bool decoded = true;
-#else
+#elif defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
     uint clusterId = uint(query.CommittedClusterID());
     uint triangleIndex = query.CommittedPrimitiveIndex();
     bool decoded = decodeLumenHardwareTessellationTriangle(scene, clusterId, triangleIndex, a, b, c);
@@ -667,6 +809,9 @@ LumenMinimalHardwareMaterialHit traceLumenHardwareMinimalRayMaterial(
             pageIndex, localCluster, triangleIndex,
             scene.streamPages, scene.streamPageTable, a, b, c, decodeCtx);
     }
+#else
+    uint triangleIndex = query.CommittedPrimitiveIndex();
+    bool decoded = decodeLumenHardwareStandardTrianglePositions(scene, outHit.base.instanceId, triangleIndex, a, b, c);
 #endif
 
     if (decoded) {
@@ -712,7 +857,12 @@ public bool traceLumenHardwareVisibilityRay(
     while (query.Proceed()) {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             acceptLumenHardwareCandidateMaterial(scene, matScene, query.CandidateInstanceID(),
-                uint(query.CandidateClusterID()), query.CandidatePrimitiveIndex(),
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
+                uint(query.CandidateClusterID()),
+#else
+                0u,
+#endif
+                query.CandidatePrimitiveIndex(),
                 query.CandidateTriangleBarycentrics(), true)) {
             query.CommitNonOpaqueTriangleHit();
         }
@@ -739,7 +889,7 @@ float3 evaluateLumenHardwareHitLighting(
     if (hit.base.instanceId >= matScene.streamInstanceCount || matScene.materialCount == 0u) {
         return float3(0.0f);
     }
-    uint materialIndex = matScene.streamInstances[hit.base.instanceId].materialIndex;
+    uint materialIndex = resolveLumenHardwareMaterialIndex(matScene, hit.base.instanceId);
     if (materialIndex >= matScene.materialCount) {
         return float3(0.0f);
     }
@@ -755,7 +905,7 @@ float3 evaluateLumenHardwareHitLighting(
         (mrTex.textureIndex != 0xffffffffu) ||
         (emissiveTex.textureIndex != 0xffffffffu);
     float2 baseUv = hasAnyTex
-        ? decodeLumenHardwareTexcoord(scene, hit.clusterId, hit.triangleIndex, hit.barycentrics)
+        ? decodeLumenHardwareTexcoord(scene, matScene, hit.base.instanceId, hit.clusterId, hit.triangleIndex, hit.barycentrics)
         : float2(0.0f);
 
     float3 baseColor = baseColorFactor.rgb;

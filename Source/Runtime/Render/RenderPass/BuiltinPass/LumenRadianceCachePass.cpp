@@ -344,6 +344,9 @@ private:
     RadianceCacheLayout layout_;
     bool hardwareRayTracing_ = false;
     bool hardwareAlphaTest_ = false;
+    bool hardwarePositionFetch_ = true;
+    LumenHardwareTraceGeometryBackend hardwareRayTracingBackend_ = LumenHardwareTraceGeometryBackend::Auto;
+    LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
     bool compactProbeAtlas_ = false;
     bool progressiveAccumulation_ = false;
     bool sparseContinuation_ = false;
@@ -498,8 +501,12 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
         log = "Lumen Radiance Cache hardwareAlphaTest requires hardwareRayTracing=true";
         return makeError(Error::InvalidArgument);
     }
+    const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), log);
+    if (!hwBackend) { return makeError(hwBackend.error()); }
+    const auto hwPosFetch = parseLumenHardwarePositionFetchProperty(properties(), log);
+    if (!hwPosFetch) { return makeError(hwPosFetch.error()); }
     if (*hwrt) {
-        if (auto result = validateLumenHardwareTraceCapabilities(context.device, log); !result) {
+        if (auto result = validateLumenHardwareTraceCapabilities(context.device, log, *hwBackend); !result) {
             return result;
         }
     }
@@ -547,6 +554,12 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
     layout_ = *layout;
     hardwareRayTracing_ = *hwrt;
     hardwareAlphaTest_ = *hwAlphaTest;
+    hardwarePositionFetch_ = *hwPosFetch;
+    hardwareRayTracingBackend_ = *hwBackend;
+    hardwareBindingMode_ = hardwareRayTracing_
+        ? resolveLumenHardwareTraceBindingMode(*device_, hardwareRayTracingBackend_,
+            hardwarePositionFetch_, hardwareAlphaTest_, false)
+        : LumenHardwareTraceBindingMode::Any;
     compactProbeAtlas_ = *compact;
     progressiveAccumulation_ = *progressive;
     sparseContinuation_ = *sparse;
@@ -635,7 +648,8 @@ Result<> LumenRadianceCachePass::compile(const RenderGraphCompileContext& contex
         traceDefines.push_back({"METALLIC_LUMEN_WRC_HWRT", "1"});
         std::vector<const char*> traceCapabilities;
         appendLumenHardwareTraceShaderOptions(*device_, traceDefines, traceCapabilities,
-            /*allowPositionFetch=*/true, /*allowAlphaMask=*/hardwareAlphaTest_, /*allowHitLighting=*/false);
+            /*allowPositionFetch=*/hardwarePositionFetch_, /*allowAlphaMask=*/hardwareAlphaTest_,
+            /*allowHitLighting=*/false, hardwareRayTracingBackend_);
         const ParameterABI traceAbi = hardwareAlphaTest_
             ? parameterAbi<HardwareMaterialRadianceCacheTraceParams>(kRadianceCacheHardwareMaterialTraceABI)
             : parameterAbi<HardwareRadianceCacheTraceParams>(kRadianceCacheHardwareTraceABI);
@@ -913,13 +927,13 @@ Result<> LumenRadianceCachePass::execute(RenderGraphExecutionContext& context)
     if (!trace) { return makeError(trace.error()); }
     EncodedParameters hwTraceEncoded;
     if (hardwareRayTracing_) {
-        auto hwScene = bindLumenHardwareTrace(context, writer);
+        auto hwScene = bindLumenHardwareTrace(context, writer, 0.05f, 0.01f, 0.10f, hardwareBindingMode_);
         if (!hwScene) { return makeError(hwScene.error()); }
         if (sparseContinuation_) {
             hwScene->cardLighting = cardDirectRadiance;
         }
         if (hardwareAlphaTest_) {
-            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &sky);
+            auto hwMaterial = bindLumenHardwareMaterial(context, writer, &sky, hardwareBindingMode_);
             if (!hwMaterial) { return makeError(hwMaterial.error()); }
             const auto encodedHw = writer.encode(
                 HardwareMaterialRadianceCacheTraceParams{*hwScene, *hwMaterial, traceParams, 0u},

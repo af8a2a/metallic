@@ -42,6 +42,67 @@ VkBuildAccelerationStructureFlagsKHR toVkAccelerationStructureBuildFlags(
     return result;
 }
 
+VkIndexType toVkTriangleIndexType(RayTracingTriangleIndexType type)
+{
+    switch (type) {
+    case RayTracingTriangleIndexType::None:
+        return VK_INDEX_TYPE_NONE_KHR;
+    case RayTracingTriangleIndexType::UInt16:
+        return VK_INDEX_TYPE_UINT16;
+    case RayTracingTriangleIndexType::UInt32:
+        return VK_INDEX_TYPE_UINT32;
+    }
+    return VK_INDEX_TYPE_MAX_ENUM;
+}
+
+uint64_t triangleIndexByteSize(RayTracingTriangleIndexType type)
+{
+    switch (type) {
+    case RayTracingTriangleIndexType::None:
+        return 0;
+    case RayTracingTriangleIndexType::UInt16:
+        return 2;
+    case RayTracingTriangleIndexType::UInt32:
+        return 4;
+    }
+    return UINT64_MAX;
+}
+
+uint32_t triangleVertexComponentBytes(Format format)
+{
+    switch (format) {
+    case Format::RG8Unorm:
+    case Format::RG8Snorm:
+    case Format::RGBA8Unorm:
+    case Format::RGBA8Snorm:
+        return 1;
+    case Format::RG16Unorm:
+    case Format::RG16Snorm:
+    case Format::RG16Sfloat:
+    case Format::RGBA16Unorm:
+    case Format::RGBA16Snorm:
+    case Format::RGBA16Sfloat:
+        return 2;
+    default:
+        return 4;
+    }
+}
+
+VkBuildAccelerationStructureFlagsKHR triangleBlasBuildFlags(
+    const DeviceCapabilities& caps,
+    RayTracingAccelerationStructureBuildFlags flags)
+{
+    VkBuildAccelerationStructureFlagsKHR result = toVkAccelerationStructureBuildFlags(flags);
+#ifdef VK_KHR_ray_tracing_position_fetch
+    if (caps.rayTracingPositionFetch) {
+        result |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
+    }
+#else
+    (void)caps;
+#endif
+    return result;
+}
+
 VkGeometryInstanceFlagsKHR toVkInstanceFlags(RayTracingInstanceFlags flags)
 {
     VkGeometryInstanceFlagsKHR result = 0;
@@ -459,12 +520,85 @@ Result<> CommandBuffer::buildRayTracingAccelerationStructure(
 #else
             return makeError(Error::Unsupported);
 #endif
+        } else if (desc.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::Triangles) {
+            const VkFormat vkVertexFormat = toVkFormat(desc.triangleVertexFormat);
+            const auto vertexInfo = formatInfo(desc.triangleVertexFormat);
+            if (vkVertexFormat == VK_FORMAT_UNDEFINED || !vertexInfo.bytesPerBlock || vertexInfo.blockExtent != 1) {
+                return makeError(Error::InvalidArgument);
+            }
+            VkFormatProperties vertexFormatProperties{};
+            impl_->device->instanceFunctions.vkGetPhysicalDeviceFormatProperties(
+                impl_->device->physicalDevice, vkVertexFormat, &vertexFormatProperties);
+            if (!(vertexFormatProperties.bufferFeatures & VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR)) {
+                return makeError(Error::InvalidArgument);
+            }
+            const uint32_t componentBytes = triangleVertexComponentBytes(desc.triangleVertexFormat);
+            if (desc.triangleVertexStride < vertexInfo.bytesPerBlock ||
+                (desc.triangleVertexStride % componentBytes) != 0u) {
+                return makeError(Error::InvalidArgument);
+            }
+            const VkIndexType vkIndexType = toVkTriangleIndexType(desc.triangleIndexType);
+            const uint64_t indexElementBytes = triangleIndexByteSize(desc.triangleIndexType);
+            if (vkIndexType == VK_INDEX_TYPE_MAX_ENUM || indexElementBytes == UINT64_MAX) {
+                return makeError(Error::InvalidArgument);
+            }
+            uint32_t maxVertex = desc.triangleMaxVertex;
+            if (desc.triangleIndexType == RayTracingTriangleIndexType::None) {
+                if (desc.triangleIndexBuffer.valid()) {
+                    return makeError(Error::InvalidArgument);
+                }
+                if (maxVertex == 0u) {
+                    const uint64_t impliedVerts = uint64_t(desc.primitiveCount) * 3ull;
+                    if (impliedVerts == 0ull || impliedVerts - 1ull > UINT32_MAX) {
+                        return makeError(Error::InvalidArgument);
+                    }
+                    maxVertex = static_cast<uint32_t>(impliedVerts - 1ull);
+                }
+            } else {
+                const uint64_t requiredIndexBytes = uint64_t(desc.primitiveCount) * 3ull * indexElementBytes;
+                if (!validCommandSlice(*impl_, desc.triangleIndexBuffer,
+                        BufferUsageBits::AccelerationStructureBuildInput, requiredIndexBytes, indexElementBytes)) {
+                    return makeError(Error::InvalidArgument);
+                }
+            }
+            const uint64_t highestVertex = uint64_t(desc.triangleFirstVertex) + uint64_t(maxVertex);
+            if (highestVertex > (UINT64_MAX - vertexInfo.bytesPerBlock) / uint64_t(desc.triangleVertexStride)) {
+                return makeError(Error::InvalidArgument);
+            }
+            const uint64_t requiredVertexBytes =
+                highestVertex * uint64_t(desc.triangleVertexStride) + vertexInfo.bytesPerBlock;
+            if (!validCommandSlice(*impl_, desc.triangleVertexBuffer,
+                    BufferUsageBits::AccelerationStructureBuildInput, requiredVertexBytes, componentBytes)) {
+                return makeError(Error::InvalidArgument);
+            }
+            VkDeviceAddress transformAddress = 0;
+            if (desc.triangleTransformBuffer.valid()) {
+                if (!validCommandSlice(*impl_, desc.triangleTransformBuffer,
+                        BufferUsageBits::AccelerationStructureBuildInput, sizeof(VkTransformMatrixKHR), 16)) {
+                    return makeError(Error::InvalidArgument);
+                }
+                transformAddress = desc.triangleTransformBuffer.deviceAddress();
+            }
+            geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            geometry.geometry.triangles = VkAccelerationStructureGeometryTrianglesDataKHR{
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                .vertexFormat = vkVertexFormat,
+                .vertexData = {.deviceAddress = desc.triangleVertexBuffer.deviceAddress()},
+                .vertexStride = desc.triangleVertexStride,
+                .maxVertex = maxVertex,
+                .indexType = vkIndexType,
+                .indexData = {.deviceAddress = desc.triangleIndexType != RayTracingTriangleIndexType::None
+                    ? desc.triangleIndexBuffer.deviceAddress() : 0ull},
+                .transformData = {.deviceAddress = transformAddress},
+            };
         } else {
             return makeError(Error::InvalidArgument);
         }
         geometries.push_back(geometry);
         ranges.push_back(VkAccelerationStructureBuildRangeInfoKHR{
             .primitiveCount = desc.primitiveCount,
+            .firstVertex = desc.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::Triangles
+                ? desc.triangleFirstVertex : 0u,
         });
     } else {
         return makeError(Error::InvalidArgument);
@@ -481,13 +615,22 @@ Result<> CommandBuffer::buildRayTracingAccelerationStructure(
         if (result && desc.instanceBuffer.valid()) { result = retainResource(desc.instanceBuffer.retainAllocation()); }
         if (result && desc.aabbBuffer.valid()) { result = retainResource(desc.aabbBuffer.retainAllocation()); }
         if (result && desc.lssVertexBuffer.valid()) { result = retainResource(desc.lssVertexBuffer.retainAllocation()); }
+        if (result && desc.triangleVertexBuffer.valid()) { result = retainResource(desc.triangleVertexBuffer.retainAllocation()); }
+        if (result && desc.triangleIndexBuffer.valid()) { result = retainResource(desc.triangleIndexBuffer.retainAllocation()); }
+        if (result && desc.triangleTransformBuffer.valid()) { result = retainResource(desc.triangleTransformBuffer.retainAllocation()); }
         return result;
     };
+
+    const VkBuildAccelerationStructureFlagsKHR vkBuildFlags =
+        (destinationDesc.type == RayTracingAccelerationStructureType::BottomLevel &&
+         desc.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::Triangles)
+            ? triangleBlasBuildFlags(impl_->device->capabilities, destinationDesc.buildFlags)
+            : toVkAccelerationStructureBuildFlags(destinationDesc.buildFlags);
 
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
         .type = toVkAccelerationStructureType(destinationDesc.type),
-        .flags = toVkAccelerationStructureBuildFlags(destinationDesc.buildFlags),
+        .flags = vkBuildFlags,
         .mode = desc.mode == RayTracingAccelerationStructureBuildMode::Update
             ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
             : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
@@ -1491,16 +1634,54 @@ Result<RayTracingAccelerationStructureBuildSizes> Device::queryRayTracingAcceler
 #else
             return makeError(Error::Unsupported);
 #endif
+        } else if (inputs.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::Triangles) {
+            const VkFormat vkVertexFormat = toVkFormat(inputs.triangleVertexFormat);
+            const auto vertexInfo = formatInfo(inputs.triangleVertexFormat);
+            if (vkVertexFormat == VK_FORMAT_UNDEFINED || !vertexInfo.bytesPerBlock || vertexInfo.blockExtent != 1) {
+                return makeError(Error::InvalidArgument);
+            }
+            VkFormatProperties vertexFormatProperties{};
+            impl_->instanceFunctions.vkGetPhysicalDeviceFormatProperties(
+                impl_->physicalDevice, vkVertexFormat, &vertexFormatProperties);
+            if (!(vertexFormatProperties.bufferFeatures & VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR)) {
+                return makeError(Error::InvalidArgument);
+            }
+            const VkIndexType vkIndexType = toVkTriangleIndexType(inputs.triangleIndexType);
+            if (vkIndexType == VK_INDEX_TYPE_MAX_ENUM) {
+                return makeError(Error::InvalidArgument);
+            }
+            uint32_t maxVertex = inputs.triangleMaxVertex;
+            if (inputs.triangleIndexType == RayTracingTriangleIndexType::None && maxVertex == 0u) {
+                const uint64_t impliedVerts = uint64_t(inputs.primitiveCount) * 3ull;
+                if (impliedVerts == 0ull || impliedVerts - 1ull > UINT32_MAX) {
+                    return makeError(Error::InvalidArgument);
+                }
+                maxVertex = static_cast<uint32_t>(impliedVerts - 1ull);
+            }
+            geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            geometry.geometry.triangles = VkAccelerationStructureGeometryTrianglesDataKHR{
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                .vertexFormat = vkVertexFormat,
+                .vertexStride = vertexInfo.bytesPerBlock,
+                .maxVertex = maxVertex,
+                .indexType = vkIndexType,
+                .transformData = {.deviceAddress = inputs.triangleHasTransform ? 16ull : 0ull},
+            };
         } else {
             return makeError(Error::InvalidArgument);
         }
     } else {
         return makeError(Error::InvalidArgument);
     }
+    const VkBuildAccelerationStructureFlagsKHR vkQueryFlags =
+        (inputs.type == RayTracingAccelerationStructureType::BottomLevel &&
+         inputs.bottomLevelGeometryKind == RayTracingBottomLevelGeometryKind::Triangles)
+            ? triangleBlasBuildFlags(impl_->capabilities, inputs.flags)
+            : toVkAccelerationStructureBuildFlags(inputs.flags);
     const VkAccelerationStructureBuildGeometryInfoKHR info{
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
         .type = toVkAccelerationStructureType(inputs.type),
-        .flags = toVkAccelerationStructureBuildFlags(inputs.flags),
+        .flags = vkQueryFlags,
         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         .geometryCount = 1, .pGeometries = &geometry,
     };

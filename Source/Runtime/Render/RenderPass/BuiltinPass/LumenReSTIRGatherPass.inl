@@ -455,6 +455,9 @@ private:
     bool heightFog_ = true;
     bool hardwareAlphaTest_ = false;
     bool hitLighting_ = false;
+    bool hardwarePositionFetch_ = true;
+    LumenHardwareTraceGeometryBackend hardwareRayTracingBackend_ = LumenHardwareTraceGeometryBackend::Auto;
+    LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
 
     HistoryResourceManager history_;
     std::optional<ReSTIRHistoryContent> lastContent_;
@@ -575,13 +578,18 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
     const bool fog = optionEnabled("heightFog", true);
     const bool hwAlphaTest = optionEnabled("hardwareAlphaTest", false);
     const bool hitLight = optionEnabled("hitLighting", false);
+    const bool hwPosFetch = optionEnabled("hardwarePositionFetch", true);
+    std::string backendLog;
+    const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), backendLog);
+    const bool backendChanged = !hwBackend || *hwBackend != hardwareRayTracingBackend_;
 
     if (!initialSampleKernel_.valid() || ds != downsampleFactor_ || passes != numSpatialPasses_ ||
         validateN != validateEveryNFrames_ || visMode != spatialVisibilityMode_ || upMethod != upsampleMethod_ ||
         tempResample != temporalResampling_ || dynReproj != dynamicReprojection_ || fastUpdate != fastLightingUpdate_ ||
         roughSpec != roughSpecular_ || expIrr != exportIndirectIrradiance_ || expVar != exportResolveVariance_ ||
         expDbg != exportDebug_ || wrc != radianceCache_ || fog != heightFog_ ||
-        hwAlphaTest != hardwareAlphaTest_ || hitLight != hitLighting_) {
+        hwAlphaTest != hardwareAlphaTest_ || hitLight != hitLighting_ ||
+        hwPosFetch != hardwarePositionFetch_ || backendChanged) {
         return compile(context, log);
     }
     return {};
@@ -593,7 +601,11 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
         log = "LumenReSTIRGatherPass requires a rendering device and a graphics queue";
         return makeError(Error::InvalidArgument);
     }
-    if (auto r = validateLumenHardwareTraceCapabilities(context.device, log); !r) {
+    const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), log);
+    if (!hwBackend) { return makeError(hwBackend.error()); }
+    const auto hwPosFetch = parseLumenHardwarePositionFetchProperty(properties(), log);
+    if (!hwPosFetch) { return makeError(hwPosFetch.error()); }
+    if (auto r = validateLumenHardwareTraceCapabilities(context.device, log, *hwBackend); !r) {
         return r;
     }
 
@@ -680,8 +692,12 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     heightFog_ = optionEnabled("heightFog", true);
     hardwareAlphaTest_ = optionEnabled("hardwareAlphaTest", false);
     hitLighting_ = optionEnabled("hitLighting", false);
+    hardwarePositionFetch_ = *hwPosFetch;
+    hardwareRayTracingBackend_ = *hwBackend;
 
     device_ = context.device;
+    hardwareBindingMode_ = resolveLumenHardwareTraceBindingMode(
+        *device_, hardwareRayTracingBackend_, hardwarePositionFetch_, hardwareAlphaTest_, hitLighting_);
     lastContent_.reset();
     celestialMotion_.reset();
     if (auto r = history_.initialize(*device_); !r) { return r; }
@@ -698,7 +714,8 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     std::vector<SlangMacroDefine> hwrtDefines;
     std::vector<const char*> hwrtCapabilities;
     appendLumenHardwareTraceShaderOptions(
-        *device_, hwrtDefines, hwrtCapabilities, true, hardwareAlphaTest_, hitLighting_);
+        *device_, hwrtDefines, hwrtCapabilities,
+        hardwarePositionFetch_, hardwareAlphaTest_, hitLighting_, hardwareRayTracingBackend_);
 
     auto& registry = ShaderRegistry::instance();
     const auto compileStage = [&](const char* entry, const char* debugName, ParameterABI abi,
@@ -845,7 +862,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     auto& commands = context.commandBuffer();
     ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
 
-    auto hwTrace = bindLumenHardwareTrace(context, writer);
+    auto hwTrace = bindLumenHardwareTrace(context, writer, 0.05f, 0.01f, 0.10f, hardwareBindingMode_);
     if (!hwTrace) { return makeError(hwTrace.error()); }
 
     const LumenSkyParameters sky = context.resources<EnvironmentResourceSet>() != nullptr
@@ -854,7 +871,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     const bool needsMaterials = hardwareAlphaTest_ || hitLighting_;
     ShaderLumenHardwareMaterialBindings hwMaterial{};
     if (needsMaterials) {
-        auto mat = bindLumenHardwareMaterial(context, writer, &sky);
+        auto mat = bindLumenHardwareMaterial(context, writer, &sky, hardwareBindingMode_);
         if (!mat) { return makeError(mat.error()); }
         hwMaterial = *mat;
     }

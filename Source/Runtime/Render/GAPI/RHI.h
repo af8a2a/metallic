@@ -265,6 +265,11 @@ struct RayTracingAccelerationStructureBuildInputs {
         RayTracingBottomLevelGeometryKind::Aabbs;
     uint32_t primitiveCount = 0;
     bool lssChainedEndCaps = false;
+    // Standard triangle BLAS size-query inputs (bottomLevelGeometryKind == Triangles):
+    Format triangleVertexFormat = Format::RGB32Sfloat;
+    uint32_t triangleMaxVertex = 0;
+    RayTracingTriangleIndexType triangleIndexType = RayTracingTriangleIndexType::None;
+    bool triangleHasTransform = false;
 };
 
 struct RayTracingAccelerationStructureBuildSizes {
@@ -326,6 +331,15 @@ struct RayTracingAccelerationStructureBuildDesc {
     // RenderGraph declares the AS write and synchronizes subsequent consumers.
     // Standalone builds retain the legacy post-build dependency by default.
     bool graphManagedSynchronization = false;
+    // Standard triangle BLAS build inputs (bottomLevelGeometryKind == Triangles):
+    BufferSlice triangleVertexBuffer;
+    uint32_t triangleVertexStride = 12;
+    uint32_t triangleMaxVertex = 0;
+    Format triangleVertexFormat = Format::RGB32Sfloat;
+    BufferSlice triangleIndexBuffer;
+    RayTracingTriangleIndexType triangleIndexType = RayTracingTriangleIndexType::None;
+    BufferSlice triangleTransformBuffer;
+    uint32_t triangleFirstVertex = 0;
 };
 
 struct ClusterAccelerationStructureBottomLevelBuildSizesDesc {

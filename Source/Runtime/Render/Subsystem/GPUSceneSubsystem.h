@@ -96,6 +96,58 @@ struct GPUSceneViewGPUResourcesView {
     bool hzbInitialized = false;
 };
 
+// 32-byte tightly packed vertex for Standard Triangle BLAS HWRT Lumen (non-NV fallback).
+// Object-space position sits at byte offset 0 (stride 32, RGB32Sfloat) so the same buffer serves
+// both VkAccelerationStructureGeometryTrianglesDataKHR::vertexData and Slang StructuredBuffer reads.
+struct alignas(16) LumenHWRTTriangleVertex {
+    std::array<float, 4> positionAndU{}; // xyz = object-space position, w = texcoord0.x
+    std::array<float, 4> normalAndV{};   // xyz = object-space normal,   w = texcoord0.y
+};
+static_assert(sizeof(LumenHWRTTriangleVertex) == 32 && alignof(LumenHWRTTriangleVertex) == 16 &&
+    offsetof(LumenHWRTTriangleVertex, positionAndU) == 0 &&
+    offsetof(LumenHWRTTriangleVertex, normalAndV) == 16);
+
+// 16-byte per-instance triangle geometry descriptor indexed by TLAS customIndex (instanceId).
+struct alignas(16) LumenHWRTTriangleInstanceDesc {
+    uint32_t vertexOffset = 0;   // base element index into triangleVertices
+    uint32_t indexOffset = 0;    // base element index into triangleIndices (uint32_t)
+    uint32_t materialIndex = 0;  // scene material index (0..scene.materials().size()-1)
+    uint32_t triangleCount = 0;  // primitive triangle count for bounds checking
+};
+static_assert(sizeof(LumenHWRTTriangleInstanceDesc) == 16 && alignof(LumenHWRTTriangleInstanceDesc) == 16 &&
+    offsetof(LumenHWRTTriangleInstanceDesc, vertexOffset) == 0 &&
+    offsetof(LumenHWRTTriangleInstanceDesc, indexOffset) == 4 &&
+    offsetof(LumenHWRTTriangleInstanceDesc, materialIndex) == 8 &&
+    offsetof(LumenHWRTTriangleInstanceDesc, triangleCount) == 12);
+
+// Unified HWRT geometry view published per TLAS (supports both NV CLAS and Standard Triangles).
+// Inherits MeshletStreamRayTracingView so all existing CLAS fields and callers stay 100% compatible.
+struct LumenHardwareRayTracingStreamView : MeshletStreamRayTracingView {
+    bool usesStandardTriangles = false;
+    Buffer* triangleGeometryTable = nullptr; // StructuredBuffer<LumenHWRTTriangleInstanceDesc>
+    Buffer* triangleVertices = nullptr;      // StructuredBuffer<LumenHWRTTriangleVertex>
+    Buffer* triangleIndices = nullptr;       // StructuredBuffer<uint32_t>
+    uint32_t triangleGeometryCount = 0;
+
+    LumenHardwareRayTracingStreamView() = default;
+    LumenHardwareRayTracingStreamView(const MeshletStreamRayTracingView& base)
+        : MeshletStreamRayTracingView(base)
+    {}
+
+    bool valid() const
+    {
+        if (usesStandardTriangles) {
+            return instanceMetaBuffer != nullptr &&
+                instanceMetaCount != 0 &&
+                triangleGeometryTable != nullptr &&
+                triangleVertices != nullptr &&
+                triangleIndices != nullptr &&
+                triangleGeometryCount != 0;
+        }
+        return MeshletStreamRayTracingView::valid();
+    }
+};
+
 class GPUSceneSubsystem final : public IRenderSubsystem, public IRenderGraphResourceProvider {
 public:
     struct Desc {};
@@ -200,11 +252,11 @@ public:
         uint64_t sceneIdentity, MeshletStreamShadowGeometryView resources);
     const MeshletStreamShadowGeometryView* shadowGeometry(
         GPUSceneViewId view, uint64_t frameIndex, uint64_t sceneIdentity) const;
-    // TLAS-keyed stream publication for inline RayQuery consumers (Lumen HWRT)
-    // independent of whether VisibilityBufferPass or SceneAccelerationStructurePass built the TLAS.
+    // TLAS-keyed geometry publication for inline RayQuery consumers (Lumen HWRT), supporting
+    // both NV CLAS streams (VisibilityBufferPass/SceneAccelerationStructurePass) and Standard Triangle BLAS.
     void publishRayTracingStream(const RayTracingAccelerationStructure* accelerationStructure,
-        uint64_t frameIndex, uint64_t sceneIdentity, MeshletStreamRayTracingView resources);
-    const MeshletStreamRayTracingView* rayTracingStreamForAccelerationStructure(
+        uint64_t frameIndex, uint64_t sceneIdentity, LumenHardwareRayTracingStreamView resources);
+    const LumenHardwareRayTracingStreamView* rayTracingStreamForAccelerationStructure(
         const RayTracingAccelerationStructure* accelerationStructure,
         uint64_t frameIndex, uint64_t sceneIdentity) const;
     Result<> ensureViewGpuResources(
@@ -373,7 +425,7 @@ private:
     struct RayTracingStreamSnapshot {
         uint64_t frameIndex = 0;
         uint64_t sceneIdentity = 0;
-        MeshletStreamRayTracingView resources;
+        LumenHardwareRayTracingStreamView resources;
     };
     std::unordered_map<const RayTracingAccelerationStructure*, RayTracingStreamSnapshot> rayTracingStreams_;
     std::unordered_map<uint64_t, std::vector<std::shared_ptr<ClusterLightGrid>>> lightGrids_;

@@ -52,8 +52,6 @@ struct VulkanDeviceFeatureRequest {
         VulkanDeviceFeatureRequest result;
 #define MT_VK_FEATURE(id, requested, preferred, support, score, enable, publish) result.id = (requested);
 #include "VulkanDeviceFeatureCatalog.inl"
-        // Ray-query workloads can only obtain geometry through CLAS.
-        result.clusterAccelerationStructure |= result.rayQuery;
         result.preferredTaskSubgroupSize = desc.preferredTaskSubgroupSize;
         return result;
     }

@@ -254,17 +254,25 @@ TEST_F(DeviceFeatures, OptionalRequestsDoNotDisqualifyFallback)
 }
 
 #ifdef VK_NV_cluster_acceleration_structure
-TEST_F(DeviceFeatures, RayQueriesRequireClustersWhileRasterOnlyRemainsAvailable)
+TEST_F(DeviceFeatures, RayQueriesWorkWithoutClustersWhileExplicitClusterRequestRemainsEnforced)
 {
     supportAS();
     extensions.rayQuery = true;
     probe.rayQueryFeatures.rayQuery = VK_TRUE;
     EXPECT_TRUE(select().matches(request()));
     desc.enableRayQuery = true;
-    EXPECT_TRUE(request().clusterAccelerationStructure);
-    EXPECT_FALSE(select().matches(request()));
+    EXPECT_FALSE(request().clusterAccelerationStructure);
+    EXPECT_TRUE(select().matches(request()));
+    EXPECT_TRUE(select().rayQuery);
+    EXPECT_TRUE(select().rayTracingAccelerationStructure);
+    EXPECT_FALSE(select().clusterAccelerationStructure);
+    // Hardware CLAS support must remain disabled unless explicitly requested.
     extensions.clusterAccelerationStructure = true;
     probe.clusterAccelerationStructureFeatures.clusterAccelerationStructure = VK_TRUE;
+    EXPECT_TRUE(select().matches(request()));
+    EXPECT_FALSE(select().clusterAccelerationStructure);
+    desc.enableClusterAccelerationStructure = true;
+    EXPECT_TRUE(request().clusterAccelerationStructure);
     EXPECT_TRUE(select().matches(request()));
     EXPECT_TRUE(select().clusterAccelerationStructure);
     probe.clusterAccelerationStructureFeatures.clusterAccelerationStructure = VK_FALSE;

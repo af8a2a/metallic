@@ -1556,7 +1556,7 @@ const MeshletStreamShadowGeometryView* GPUSceneSubsystem::shadowGeometry(
 }
 
 void GPUSceneSubsystem::publishRayTracingStream(const RayTracingAccelerationStructure* accelerationStructure,
-    uint64_t frameIndex, uint64_t sceneIdentity, MeshletStreamRayTracingView resources)
+    uint64_t frameIndex, uint64_t sceneIdentity, LumenHardwareRayTracingStreamView resources)
 {
     if (accelerationStructure == nullptr || !resources.valid()) {
         return;
@@ -1564,7 +1564,7 @@ void GPUSceneSubsystem::publishRayTracingStream(const RayTracingAccelerationStru
     rayTracingStreams_[accelerationStructure] = {frameIndex, sceneIdentity, std::move(resources)};
 }
 
-const MeshletStreamRayTracingView* GPUSceneSubsystem::rayTracingStreamForAccelerationStructure(
+const LumenHardwareRayTracingStreamView* GPUSceneSubsystem::rayTracingStreamForAccelerationStructure(
     const RayTracingAccelerationStructure* accelerationStructure,
     uint64_t frameIndex, uint64_t sceneIdentity) const
 {

@@ -816,6 +816,13 @@ struct RayTracingAccelerationStructureProperties {
 enum class RayTracingBottomLevelGeometryKind : uint8_t {
     Aabbs,
     LinearSweptSpheres,
+    Triangles,
+};
+
+enum class RayTracingTriangleIndexType : uint8_t {
+    None,
+    UInt16,
+    UInt32,
 };
 
 // Both backends expose a traceable TopLevel resource and the same shader address ABI.

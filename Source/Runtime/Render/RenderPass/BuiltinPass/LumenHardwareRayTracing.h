@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <numbers>
 #include <spdlog/spdlog.h>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace metallic::render::builtin_pass {
@@ -55,9 +57,10 @@ static_assert(sizeof(LumenHWRTInstanceMeta) == 8 &&
     offsetof(LumenHWRTInstanceMeta, flags) == offsetof(MeshletStreamInstanceMeta, flags));
 
 enum LumenHWRTSceneFlags : uint32_t {
-    kLumenHWRTFlagGpuSceneOpaque = 1u << 0,
-    kLumenHWRTFlagHasTessSidecar = 1u << 1,
-    kLumenHWRTFlagAllowGroomHits = 1u << 2,
+    kLumenHWRTFlagGpuSceneOpaque    = 1u << 0,
+    kLumenHWRTFlagHasTessSidecar    = 1u << 1,
+    kLumenHWRTFlagAllowGroomHits    = 1u << 2,
+    kLumenHWRTFlagStandardTriangles = 1u << 3,
 };
 
 // 64-byte, 8-byte-aligned shared bindless parameter block matching
@@ -149,6 +152,82 @@ inline void reflectLumenHardwareTraceInputs(RenderPassReflection& reflection)
     reflectLumenSurfaceCacheInputs(reflection);
 }
 
+enum class LumenHardwareTraceGeometryBackend : uint32_t {
+    Auto = 0,
+    ClusterAS = 1,
+    StandardTriangles = 2,
+};
+
+enum class LumenHardwareTraceBindingMode : uint32_t {
+    Any = 0,
+    ClusterAS = 1,
+    StandardTriangles = 2,
+};
+
+inline Result<LumenHardwareTraceGeometryBackend> parseLumenHardwareTraceBackendProperty(
+    const RenderGraphProperties& properties,
+    std::string& log,
+    std::string_view key = "hardwareRayTracingBackend")
+{
+    const auto it = properties.find(key);
+    if (it == properties.end()) {
+        return LumenHardwareTraceGeometryBackend::Auto;
+    }
+    if (!it->is_string()) {
+        log = "Property '" + std::string(key) + "' must be one of \"auto\", \"clas\", or \"triangles\"";
+        return makeError(Error::InvalidArgument);
+    }
+    const std::string_view value = it->get_ref<const std::string&>();
+    if (value == "auto") {
+        return LumenHardwareTraceGeometryBackend::Auto;
+    }
+    if (value == "clas") {
+        return LumenHardwareTraceGeometryBackend::ClusterAS;
+    }
+    if (value == "triangles") {
+        return LumenHardwareTraceGeometryBackend::StandardTriangles;
+    }
+    log = "Property '" + std::string(key) + "' must be one of \"auto\", \"clas\", or \"triangles\"";
+    return makeError(Error::InvalidArgument);
+}
+
+inline Result<bool> parseLumenHardwarePositionFetchProperty(
+    const RenderGraphProperties& properties,
+    std::string& log,
+    std::string_view key = "hardwarePositionFetch")
+{
+    const auto it = properties.find(key);
+    if (it == properties.end()) {
+        return true;
+    }
+    if (!it->is_boolean()) {
+        log = "Property '" + std::string(key) + "' must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
+    return it->get<bool>();
+}
+
+inline LumenHardwareTraceGeometryBackend resolveLumenHardwareTraceBackend(
+    const Device& device,
+    LumenHardwareTraceGeometryBackend requested)
+{
+    if (requested != LumenHardwareTraceGeometryBackend::Auto) {
+        return requested;
+    }
+    return device.capabilities().clusterAccelerationStructure
+        ? LumenHardwareTraceGeometryBackend::ClusterAS
+        : LumenHardwareTraceGeometryBackend::StandardTriangles;
+}
+
+inline constexpr std::array<const char*, 1> kLumenHardwareTraceBaseCapabilities{
+    "spvRayQueryKHR",
+};
+
+inline constexpr std::array<const char*, 2> kLumenHardwareTraceClusterCapabilities{
+    "SPV_NV_cluster_acceleration_structure",
+    "spvRayTracingClusterAccelerationStructureNV",
+};
+
 inline constexpr std::array<const char*, 3> kLumenHardwareTraceShaderCapabilities{
     "spvRayQueryKHR",
     "SPV_NV_cluster_acceleration_structure",
@@ -165,8 +244,40 @@ inline bool lumenHardwareTraceSupportsPositionFetch(const Device& device)
     const auto& caps = device.capabilities();
     return caps.rayQuery &&
         caps.rayTracingAccelerationStructure &&
-        caps.clusterAccelerationStructure &&
         caps.rayTracingPositionFetch;
+}
+
+inline bool lumenHardwareTraceShaderUsesClusterAS(
+    const Device& device,
+    LumenHardwareTraceGeometryBackend requestedBackend = LumenHardwareTraceGeometryBackend::Auto,
+    bool allowPositionFetch = true,
+    bool allowAlphaMask = false,
+    bool allowHitLighting = false)
+{
+    const auto resolved = resolveLumenHardwareTraceBackend(device, requestedBackend);
+    if (resolved != LumenHardwareTraceGeometryBackend::ClusterAS) {
+        return false;
+    }
+    const bool usesPositionFetch = allowPositionFetch && lumenHardwareTraceSupportsPositionFetch(device);
+    // Pure-Khronos Tier A / Tier 1 with position_fetch never calls CommittedClusterID().
+    return !usesPositionFetch || allowAlphaMask || allowHitLighting;
+}
+
+inline LumenHardwareTraceBindingMode resolveLumenHardwareTraceBindingMode(
+    const Device& device,
+    LumenHardwareTraceGeometryBackend requestedBackend = LumenHardwareTraceGeometryBackend::Auto,
+    bool allowPositionFetch = true,
+    bool allowAlphaMask = false,
+    bool allowHitLighting = false)
+{
+    const bool usesPositionFetch = allowPositionFetch && lumenHardwareTraceSupportsPositionFetch(device);
+    if (usesPositionFetch && !allowAlphaMask && !allowHitLighting) {
+        return LumenHardwareTraceBindingMode::Any;
+    }
+    const auto resolved = resolveLumenHardwareTraceBackend(device, requestedBackend);
+    return resolved == LumenHardwareTraceGeometryBackend::ClusterAS
+        ? LumenHardwareTraceBindingMode::ClusterAS
+        : LumenHardwareTraceBindingMode::StandardTriangles;
 }
 
 inline void appendLumenHardwareTraceShaderOptions(
@@ -175,12 +286,24 @@ inline void appendLumenHardwareTraceShaderOptions(
     std::vector<const char*>& capabilities,
     bool allowPositionFetch = true,
     bool allowAlphaMask = false,
-    bool allowHitLighting = false)
+    bool allowHitLighting = false,
+    LumenHardwareTraceGeometryBackend requestedBackend = LumenHardwareTraceGeometryBackend::Auto)
 {
-    for (const char* cap : kLumenHardwareTraceShaderCapabilities) {
+    for (const char* cap : kLumenHardwareTraceBaseCapabilities) {
         capabilities.push_back(cap);
     }
-    if (allowPositionFetch && lumenHardwareTraceSupportsPositionFetch(device)) {
+    const bool usesPositionFetch = allowPositionFetch && lumenHardwareTraceSupportsPositionFetch(device);
+    const bool usesClusterAS = lumenHardwareTraceShaderUsesClusterAS(
+        device, requestedBackend, allowPositionFetch, allowAlphaMask, allowHitLighting);
+    if (usesClusterAS) {
+        defines.push_back({"METALLIC_LUMEN_HWRT_CLUSTER_AS", "1"});
+        for (const char* cap : kLumenHardwareTraceClusterCapabilities) {
+            capabilities.push_back(cap);
+        }
+    } else {
+        defines.push_back({"METALLIC_LUMEN_HWRT_CLUSTER_AS", "0"});
+    }
+    if (usesPositionFetch) {
         defines.push_back({"METALLIC_LUMEN_HWRT_POSITION_FETCH", "1"});
         for (const char* cap : kLumenHardwareTracePositionFetchCapabilities) {
             capabilities.push_back(cap);
@@ -194,12 +317,19 @@ inline void appendLumenHardwareTraceShaderOptions(
     }
 }
 
-inline Result<> validateLumenHardwareTraceCapabilities(const Device* device, std::string& log)
+inline Result<> validateLumenHardwareTraceCapabilities(
+    const Device* device,
+    std::string& log,
+    LumenHardwareTraceGeometryBackend requestedBackend = LumenHardwareTraceGeometryBackend::Auto)
 {
     if (!device || !device->capabilities().rayQuery ||
-        !device->capabilities().rayTracingAccelerationStructure ||
+        !device->capabilities().rayTracingAccelerationStructure) {
+        log = "Lumen Hardware Ray Tracing requires VK_KHR_ray_query and VK_KHR_acceleration_structure";
+        return makeError(Error::Unsupported);
+    }
+    if (requestedBackend == LumenHardwareTraceGeometryBackend::ClusterAS &&
         !device->capabilities().clusterAccelerationStructure) {
-        log = "Lumen Hardware Ray Tracing requires VK_KHR_ray_query, VK_KHR_acceleration_structure, and VK_NV_cluster_acceleration_structure";
+        log = "Lumen Hardware Ray Tracing backend 'clas' requires VK_NV_cluster_acceleration_structure";
         return makeError(Error::Unsupported);
     }
     return {};
@@ -210,7 +340,8 @@ inline Result<ShaderLumenHardwareTraceBindings> bindLumenHardwareTrace(
     ParameterWriter& writer,
     float skipBackFaceHitDistance = 0.05f,
     float skipTwoSidedHitDistance = 0.01f,
-    float defaultSurfaceCacheBias = 0.10f)
+    float defaultSurfaceCacheBias = 0.10f,
+    LumenHardwareTraceBindingMode expectedMode = LumenHardwareTraceBindingMode::Any)
 {
     auto* tlas = context.inputAccelerationStructure("accelerationStructure");
     if (tlas == nullptr) {
@@ -229,10 +360,20 @@ inline Result<ShaderLumenHardwareTraceBindings> bindLumenHardwareTrace(
             ? context.preparedScene()->sourceScene
             : (context.world() ? context.world()->scene() : context.runtimeScene());
     const uint64_t sceneIdentity = scene ? scene->resourceIdentity() : 0;
-    const MeshletStreamRayTracingView* rtView =
+    const LumenHardwareRayTracingStreamView* rtView =
         gpuScene->rayTracingStreamForAccelerationStructure(tlas, context.frameIndex(), sceneIdentity);
     if (rtView == nullptr || !rtView->valid()) {
         spdlog::error("Lumen Hardware Ray Tracing could not find a published ray tracing stream view for the bound TLAS");
+        return makeError(Error::InvalidArgument);
+    }
+    if (expectedMode == LumenHardwareTraceBindingMode::ClusterAS && rtView->usesStandardTriangles) {
+        spdlog::error("Lumen Hardware Ray Tracing shader compiled for CLAS cannot bind a Standard Triangles TLAS "
+            "(set hardwareRayTracingBackend='triangles' or match producer accelerationStructureBackend)");
+        return makeError(Error::InvalidArgument);
+    }
+    if (expectedMode == LumenHardwareTraceBindingMode::StandardTriangles && !rtView->usesStandardTriangles) {
+        spdlog::error("Lumen Hardware Ray Tracing shader compiled for Standard Triangles cannot bind a CLAS TLAS "
+            "(set SceneAccelerationStructurePass accelerationStructureBackend='triangles' or match hardwareRayTracingBackend)");
         return makeError(Error::InvalidArgument);
     }
 
@@ -248,11 +389,20 @@ inline Result<ShaderLumenHardwareTraceBindings> bindLumenHardwareTrace(
     ShaderLumenHardwareTraceBindings bindings{};
     bindings.tlas = writer.accelerationStructure(tlas);
     bindings.instanceMeta = writer.buffer(rtView->instanceMetaBuffer);
-    bindings.streamPages = writer.buffer(rtView->stream.pageBuffer);
-    bindings.streamPageTable = writer.buffer(rtView->stream.pageTableBuffer);
-    if (rtView->hasTessellationSidecar && rtView->stream.shadingChangeBuffer != nullptr) {
-        bindings.streamChanges = writer.buffer(rtView->stream.shadingChangeBuffer);
-        bindings.flags |= kLumenHWRTFlagHasTessSidecar;
+    if (rtView->usesStandardTriangles) {
+        bindings.streamPages = writer.buffer(rtView->triangleVertices);
+        bindings.streamPageTable = writer.buffer(rtView->triangleIndices);
+        bindings.streamChanges = writer.buffer(rtView->triangleGeometryTable);
+        bindings.flags |= kLumenHWRTFlagStandardTriangles;
+        bindings.instanceMetaCount = std::min(rtView->instanceMetaCount, rtView->triangleGeometryCount);
+    } else {
+        bindings.streamPages = writer.buffer(rtView->stream.pageBuffer);
+        bindings.streamPageTable = writer.buffer(rtView->stream.pageTableBuffer);
+        if (rtView->hasTessellationSidecar && rtView->stream.shadingChangeBuffer != nullptr) {
+            bindings.streamChanges = writer.buffer(rtView->stream.shadingChangeBuffer);
+            bindings.flags |= kLumenHWRTFlagHasTessSidecar;
+        }
+        bindings.instanceMetaCount = rtView->instanceMetaCount;
     }
     if (rtView->gpuSceneOpaqueClassified) {
         bindings.flags |= kLumenHWRTFlagGpuSceneOpaque;
@@ -262,7 +412,6 @@ inline Result<ShaderLumenHardwareTraceBindings> bindLumenHardwareTrace(
     bindings.cardDepth = writer.sampledImageHandle(cardDepth.view());
     bindings.cardLighting = writer.sampledImageHandle(cardLighting.view());
     bindings.sampler = writer.samplerHandle({});
-    bindings.instanceMetaCount = rtView->instanceMetaCount;
     bindings.skipBackFaceHitDistance = skipBackFaceHitDistance;
     bindings.skipTwoSidedHitDistance = skipTwoSidedHitDistance;
     bindings.defaultSurfaceCacheBias = defaultSurfaceCacheBias;
@@ -276,7 +425,8 @@ inline Result<ShaderLumenHardwareTraceBindings> bindLumenHardwareTrace(
 inline Result<ShaderLumenHardwareMaterialBindings> bindLumenHardwareMaterial(
     const RenderGraphExecutionContext& context,
     ParameterWriter& writer,
-    const LumenSkyParameters* skyOverride = nullptr)
+    const LumenSkyParameters* skyOverride = nullptr,
+    LumenHardwareTraceBindingMode expectedMode = LumenHardwareTraceBindingMode::Any)
 {
     auto* tlas = context.inputAccelerationStructure("accelerationStructure");
     if (tlas == nullptr) {
@@ -295,10 +445,22 @@ inline Result<ShaderLumenHardwareMaterialBindings> bindLumenHardwareMaterial(
             ? context.preparedScene()->sourceScene
             : (context.world() ? context.world()->scene() : context.runtimeScene());
     const uint64_t sceneIdentity = scene ? scene->resourceIdentity() : 0;
-    const MeshletStreamRayTracingView* rtView =
+    const LumenHardwareRayTracingStreamView* rtView =
         gpuScene->rayTracingStreamForAccelerationStructure(tlas, context.frameIndex(), sceneIdentity);
-    if (rtView == nullptr || !rtView->valid() || rtView->stream.instanceBuffer == nullptr) {
-        spdlog::error("Lumen Hardware Material bindings require a valid stream instanceBuffer for the bound TLAS");
+    if (rtView == nullptr || !rtView->valid()) {
+        spdlog::error("Lumen Hardware Material bindings require a valid ray tracing stream view for the bound TLAS");
+        return makeError(Error::InvalidArgument);
+    }
+    if (expectedMode == LumenHardwareTraceBindingMode::ClusterAS && rtView->usesStandardTriangles) {
+        spdlog::error("Lumen Hardware Material shader compiled for CLAS cannot bind a Standard Triangles TLAS");
+        return makeError(Error::InvalidArgument);
+    }
+    if (expectedMode == LumenHardwareTraceBindingMode::StandardTriangles && !rtView->usesStandardTriangles) {
+        spdlog::error("Lumen Hardware Material shader compiled for Standard Triangles cannot bind a CLAS TLAS");
+        return makeError(Error::InvalidArgument);
+    }
+    if (!rtView->usesStandardTriangles && rtView->stream.instanceBuffer == nullptr) {
+        spdlog::error("Lumen Hardware Material bindings require a valid stream instanceBuffer for the bound CLAS TLAS");
         return makeError(Error::InvalidArgument);
     }
 
@@ -355,11 +517,18 @@ inline Result<ShaderLumenHardwareMaterialBindings> bindLumenHardwareMaterial(
         return makeError(Error::InvalidArgument);
     }
 
-    const uint32_t maxStreamInstances = static_cast<uint32_t>(
-        std::min<uint64_t>(rtView->stream.instanceBuffer->desc().size / sizeof(MeshletStreamGPUInstance), UINT32_MAX));
-
     ShaderLumenHardwareMaterialBindings bindings{};
-    bindings.streamInstances = writer.buffer(rtView->stream.instanceBuffer);
+    if (rtView->usesStandardTriangles) {
+        const uint32_t maxGeomDescs = static_cast<uint32_t>(
+            std::min<uint64_t>(rtView->triangleGeometryTable->desc().size / sizeof(LumenHWRTTriangleInstanceDesc), UINT32_MAX));
+        bindings.streamInstances = writer.buffer(rtView->triangleGeometryTable);
+        bindings.streamInstanceCount = std::min(rtView->triangleGeometryCount, maxGeomDescs);
+    } else {
+        const uint32_t maxStreamInstances = static_cast<uint32_t>(
+            std::min<uint64_t>(rtView->stream.instanceBuffer->desc().size / sizeof(MeshletStreamGPUInstance), UINT32_MAX));
+        bindings.streamInstances = writer.buffer(rtView->stream.instanceBuffer);
+        bindings.streamInstanceCount = std::min(rtView->instanceMetaCount, maxStreamInstances);
+    }
     bindings.materials = writer.buffer(materialBuf);
     bindings.materialTextures = writer.sampledImages(textureViews);
     bindings.materialSampler = writer.samplerHandle({
@@ -370,7 +539,6 @@ inline Result<ShaderLumenHardwareMaterialBindings> bindLumenHardwareMaterial(
         .addressV = SamplerAddressMode::Repeat,
         .addressW = SamplerAddressMode::Repeat,
     });
-    bindings.streamInstanceCount = std::min(rtView->instanceMetaCount, maxStreamInstances);
     bindings.materialCount = materialCount;
 
     const auto worldEnvironment = resolveWorldEnvironment(scene, context.world());
