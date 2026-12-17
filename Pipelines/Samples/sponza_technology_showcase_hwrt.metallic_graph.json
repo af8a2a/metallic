@@ -31,12 +31,6 @@
                 "exportLumenReceivers": true, "exportLumenPreviousPosition": true, "exportLumenSpecular": true,
                 "exportUpscalerGuides": true, "decalFullScan": false
             }},
-        {"id": 4, "name": "GlobalDistanceFieldPages", "type": "GlobalDistanceFieldPagesPass", "position": {"x": 50, "y": 800},
-            "properties": {
-                "resolution": 252, "maxPhysicalPages": 12288, "quantized": true,
-                "clipmapCount": 1, "buildObjectGrid": true, "persistentPages": true,
-                "distanceFieldPaths": ["Asset/Sponza/SponzaGIBakes/SponzaOpaque.meshdf"], "center": [0, 5, 0], "extent": 16
-            }},
         {"id": 5, "name": "SurfaceCache", "type": "LumenSurfaceCachePass", "position": {"x": 370, "y": 470},
             "properties": {
                 "atlasSize": 512, "tileResolution": 64, "shadowedLighting": true,
@@ -87,7 +81,8 @@
             "properties": {"distanceToSampleMaxCountKm": 0.6}},
         {"id": 15, "name": "TranslucencyVolume", "type": "LumenTranslucencyVolumePass", "position": {"x": 1060, "y": 800},
             "properties": {
-                "gridPixelSize": 32, "endDistanceMeters": 80
+                "gridPixelSize": 32, "endDistanceMeters": 80,
+                "hardwareRayTracing": true, "hardwareAlphaTest": true
             }},
         {"id": 16, "name": "Fog", "type": "VolumetricFogPass", "position": {"x": 1740, "y": 800},
             "properties": {
@@ -176,12 +171,7 @@
         {"id": 62, "src": "VBuffer.rasterInfo", "dst": "CloudView.rasterInfo"},
         {"id": 63, "src": "Deferred.cameraAerial", "dst": "CloudView.cameraAerial"},
         {"id": 64, "src": "Shadows.worldShadowFaces", "dst": "CloudView.worldShadowFaces"},
-        {"id": 65, "src": "GlobalDistanceFieldPages.pageTable", "dst": "TranslucencyVolume.pageTable"},
-        {"id": 66, "src": "GlobalDistanceFieldPages.pageAtlas", "dst": "TranslucencyVolume.pageAtlas"},
-        {"id": 67, "src": "GlobalDistanceFieldPages.coarseMip", "dst": "TranslucencyVolume.coarseMip"},
-        {"id": 68, "src": "GlobalDistanceFieldPages.domain", "dst": "TranslucencyVolume.domain"},
-        {"id": 69, "src": "GlobalDistanceFieldPages.objectGrid", "dst": "TranslucencyVolume.objectGrid"},
-        {"id": 70, "src": "GlobalDistanceFieldPages.objectGridScene", "dst": "TranslucencyVolume.objectGridScene"},
+        {"id": 65, "src": "VBuffer.accelerationStructure", "dst": "TranslucencyVolume.accelerationStructure"},
         {"id": 71, "src": "SurfaceCache.cards", "dst": "TranslucencyVolume.cards"},
         {"id": 72, "src": "SurfaceCache.scene", "dst": "TranslucencyVolume.cardScene"},
         {"id": 73, "src": "SurfaceCache.depth", "dst": "TranslucencyVolume.cardDepth"},

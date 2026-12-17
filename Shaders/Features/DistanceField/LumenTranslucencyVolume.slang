@@ -6,6 +6,9 @@ import ParameterRoot;
 import ScenePathMath;
 import GlobalDistanceField;
 import LumenGlobalRay;
+#if defined(METALLIC_LUMEN_TRANSLUCENCY_HWRT) && METALLIC_LUMEN_TRANSLUCENCY_HWRT
+import LumenHardwareRayTracing;
+#endif
 import LumenProbeMath;
 import LumenRadianceCache;
 import LumenRadianceCacheInterpolation;
@@ -109,7 +112,16 @@ static const uint kRayCount = kOctResolution * kOctResolution;
 [numthreads(4, 4, 4)]
 void traceVolume(uint3 id : SV_DispatchThreadID)
 {
+#if defined(METALLIC_LUMEN_TRANSLUCENCY_HWRT) && METALLIC_LUMEN_TRANSLUCENCY_HWRT
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    let hwP = getParameters<LumenTranslucencyVolumeHardwareMaterialParameters>();
+#else
+    let hwP = getParameters<LumenTranslucencyVolumeHardwareParameters>();
+#endif
+    let p = hwP.volume;
+#else
     let p = getParameters<LumenTranslucencyVolumeParameters>();
+#endif
     uint3 cell = uint3(id.xy, id.z / kRayCount);
     if (any(id.xy >= p.grid.xy) || cell.z >= p.tracing.z) { return; }
     float3 radiance = 0.0f;
@@ -135,6 +147,48 @@ void traceVolume(uint3 id : SV_DispatchThreadID)
                 traceDistance = min(traceDistance, coverage.minTraceDistance);
             }
         }
+#if defined(METALLIC_LUMEN_TRANSLUCENCY_HWRT) && METALLIC_LUMEN_TRANSLUCENCY_HWRT
+        bool opaqueHit = false;
+        float traceHitDistance = traceDistance;
+        if (traceDistance > 0.02f) {
+            LumenHardwareRayInput rayInput;
+            rayInput.origin = worldPosition;
+            rayInput.tMin = 0.02f;
+            rayInput.direction = direction;
+            rayInput.tMax = traceDistance;
+            rayInput.surfaceCacheBias = 0.0f;
+            rayInput.minSurfaceCacheDistance = 0.02f;
+            rayInput.instanceMask = 0xffu;
+            rayInput.avoidSelfIntersections = true;
+            rayInput.sampleSurfaceCache = true;
+            rayInput.forceHitLighting = false;
+            LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(hwP.hwScene);
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+            LumenHardwareMaterialScene hwMat = resolveLumenHardwareMaterialScene(hwP.hwMaterial);
+            let hit = traceLumenHardwareRaySurfaceCache(hwScene, hwMat, rayInput);
+#else
+            let hit = traceLumenHardwareRaySurfaceCache(hwScene, rayInput);
+#endif
+            opaqueHit = hit.bHit;
+            if (opaqueHit) {
+                traceHitDistance = hit.hitDistance;
+                radiance = hit.radiance;
+            }
+        }
+        if (!opaqueHit) {
+            if (coverage.valid) {
+                LumenRadianceCacheInputs cacheInputs = {
+                    resolveUniform(p.cacheIndirection),
+                    resolveUniform(p.cacheClipmaps),
+                    resolveUniform(p.cacheRadiance),
+                    resolveUniform(p.cacheSampler)
+                };
+                radiance = sampleLumenRadianceCache(cacheInputs, coverage, worldPosition, direction);
+            } else {
+                radiance = sampleLumenSky(p.sky, direction, float(kOctResolution));
+            }
+        }
+#else
         LumenGlobalTraceRay ray = {float4(worldPosition, 0.0f), float4(direction, traceDistance)};
         let hit = traceLumenGlobalRay(resolveLumenGlobalTraceScene(p.scene, p.tracing.x), ray);
         bool opaqueHit = hit.state.x == kGlobalDistanceFieldHit;
@@ -152,6 +206,7 @@ void traceVolume(uint3 id : SV_DispatchThreadID)
         } else {
             radiance = sampleLumenSky(p.sky, direction, float(kOctResolution));
         }
+#endif
         // TV-3: UE6 GetSkylightLeaking attenuated by hit distance.
         if (p.lightingTemporal.x > 0.0f && (opaqueHit || coverage.valid)) {
             float leakFactor = saturate(traceHitDistance * p.lightingTemporal.y);

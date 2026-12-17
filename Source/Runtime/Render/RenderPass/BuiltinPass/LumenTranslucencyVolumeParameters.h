@@ -3,10 +3,13 @@
 #ifdef __cplusplus
 #include "Runtime/Render/Core/RenderView.h"
 #include "LumenGlobalTraceBindings.h"
+#include "LumenHardwareRayTracing.h"
 #include "LumenSky.h"
 
 namespace metallic::render::builtin_pass {
 using VolumeTraceBindings = ShaderLumenGlobalTraceBindings;
+using VolumeHardwareTraceBindings = ShaderLumenHardwareTraceBindings;
+using VolumeHardwareMaterialBindings = ShaderLumenHardwareMaterialBindings;
 using VolumeFloat3 = std::array<float, 3>;
 using VolumeFloat4 = std::array<float, 4>;
 using VolumeUInt4 = std::array<uint32_t, 4>;
@@ -22,6 +25,10 @@ using VolumeRGBOut = ShaderStorageImage;
 #else
 namespace Metallic.Lumen {
 typealias VolumeTraceBindings = LumenGlobalTraceBindings;
+#if defined(METALLIC_LUMEN_TRANSLUCENCY_HWRT) && METALLIC_LUMEN_TRANSLUCENCY_HWRT
+typealias VolumeHardwareTraceBindings = LumenHardwareTraceBindings;
+typealias VolumeHardwareMaterialBindings = LumenHardwareMaterialBindings;
+#endif
 typealias VolumeFloat3 = float3;
 typealias VolumeFloat4 = float4;
 typealias VolumeUInt4 = uint4;
@@ -62,8 +69,31 @@ struct LumenTranslucencyVolumeParameters {
     VolumeRGBOut ambientUnfilteredOut, directionalUnfilteredOut;
 };
 
+#if defined(__cplusplus) || (defined(METALLIC_LUMEN_TRANSLUCENCY_HWRT) && METALLIC_LUMEN_TRANSLUCENCY_HWRT)
+#ifdef __cplusplus
+struct alignas(16) LumenTranslucencyVolumeHardwareParameters {
+#else
+struct LumenTranslucencyVolumeHardwareParameters {
+#endif
+    VolumeHardwareTraceBindings hwScene;
+    LumenTranslucencyVolumeParameters volume;
+};
+
+#ifdef __cplusplus
+struct alignas(16) LumenTranslucencyVolumeHardwareMaterialParameters {
+#else
+struct LumenTranslucencyVolumeHardwareMaterialParameters {
+#endif
+    VolumeHardwareTraceBindings hwScene;
+    VolumeHardwareMaterialBindings hwMaterial;
+    LumenTranslucencyVolumeParameters volume;
+};
+#endif
+
 #ifdef __cplusplus
 constexpr uint64_t kLumenTranslucencyVolumeABI = 0x4c54564f00000003ull;
+constexpr uint64_t kLumenTranslucencyVolumeHardwareABI = 0x4c54564f00000004ull;
+constexpr uint64_t kLumenTranslucencyVolumeHardwareMaterialABI = 0x4c54564f00000005ull;
 static_assert(offsetof(LumenTranslucencyVolumeParameters, previousCamera) == 80);
 static_assert(offsetof(LumenTranslucencyVolumeParameters, maxRayIntensity) == 204);
 static_assert(offsetof(LumenTranslucencyVolumeParameters, wrcConfig) == 208);
@@ -73,5 +103,12 @@ static_assert(offsetof(LumenTranslucencyVolumeParameters, cacheIndirection) == 3
 static_assert(offsetof(LumenTranslucencyVolumeParameters, ambientHistory) == 356);
 static_assert(offsetof(LumenTranslucencyVolumeParameters, directionalUnfilteredOut) == 380);
 static_assert(sizeof(LumenTranslucencyVolumeParameters) == 384);
+static_assert(offsetof(LumenTranslucencyVolumeHardwareParameters, hwScene) == 0);
+static_assert(offsetof(LumenTranslucencyVolumeHardwareParameters, volume) == 64);
+static_assert(sizeof(LumenTranslucencyVolumeHardwareParameters) == 448);
+static_assert(offsetof(LumenTranslucencyVolumeHardwareMaterialParameters, hwScene) == 0);
+static_assert(offsetof(LumenTranslucencyVolumeHardwareMaterialParameters, hwMaterial) == 64);
+static_assert(offsetof(LumenTranslucencyVolumeHardwareMaterialParameters, volume) == 144);
+static_assert(sizeof(LumenTranslucencyVolumeHardwareMaterialParameters) == 528);
 #endif
 } // namespace metallic::render::builtin_pass (C++) / Metallic.Lumen (Slang)

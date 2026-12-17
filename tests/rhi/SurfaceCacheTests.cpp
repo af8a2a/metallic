@@ -10340,5 +10340,482 @@ public:
 
 METALLIC_REGISTER_RHI_TEST(LumenHWRTReSTIRNRDRelaxABCompareTest);
 
+// Validates LumenTranslucencyVolumePass inline RayQuery HWRT integration:
+// 1. sponza_technology_showcase_hwrt.metallic_graph.json loads/validates with zero GlobalDistanceFieldPagesPass
+//    nodes and wires VBuffer.accelerationStructure -> TranslucencyVolume.accelerationStructure (HWRT + AlphaTest).
+// 2. Rejects invalid hardwareAlphaTest=true when hardwareRayTracing=false.
+// 3. Executes zero-GDF HWRT LumenTranslucencyVolumePass on a non-CLAS pure-Khronos VkDevice (StandardTriangles
+//    fallback), verifying Tier B alpha-mask cutout transmission, temporal reprojection blending, and cameraCut reset
+//    with zero Vulkan validation errors.
+class LumenTranslucencyVolumeHWRTTest final : public RHITest {
+public:
+    LumenTranslucencyVolumeHWRTTest()
+    {
+        name = "lumen_translucency_volume_hwrt";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+
+        // 1. Validate shipped Sponza HWRT showcase graph is zero-GDF and wires HWRT TranslucencyVolume.
+        {
+            const std::filesystem::path graphPath =
+                std::filesystem::path(PROJECT_SOURCE_DIR) / "Pipelines/Samples/sponza_technology_showcase_hwrt.metallic_graph.json";
+            RenderGraph sampleGraph;
+            std::string graphLog;
+            if (!loadRenderGraphFromFile(graphPath, sampleGraph, graphLog) || !sampleGraph.validate(graphLog)) {
+                return RHITestResult::fail("sponza_technology_showcase_hwrt failed validation: " + graphLog);
+            }
+            for (const auto& node : sampleGraph.nodes()) {
+                if (node.type == "GlobalDistanceFieldPagesPass") {
+                    return RHITestResult::fail("sponza_technology_showcase_hwrt must not contain GlobalDistanceFieldPagesPass");
+                }
+            }
+            const auto* tvNode = sampleGraph.findNode("TranslucencyVolume");
+            if (!tvNode || tvNode->type != "LumenTranslucencyVolumePass" ||
+                !tvNode->properties.value("hardwareRayTracing", false) ||
+                !tvNode->properties.value("hardwareAlphaTest", false)) {
+                return RHITestResult::fail(
+                    "sponza_technology_showcase_hwrt TranslucencyVolume must enable hardwareRayTracing and hardwareAlphaTest");
+            }
+            bool hasAsEdge = false;
+            for (const auto& e : sampleGraph.edges()) {
+                if (e.srcPass == "VBuffer" && e.srcField == "accelerationStructure" &&
+                    e.dstPass == "TranslucencyVolume" && e.dstField == "accelerationStructure") {
+                    hasAsEdge = true;
+                    break;
+                }
+            }
+            if (!hasAsEdge) {
+                return RHITestResult::fail(
+                    "sponza_technology_showcase_hwrt missing VBuffer.accelerationStructure -> TranslucencyVolume.accelerationStructure edge");
+            }
+        }
+
+        bench::ValidationRecorder validation;
+        auto device = bench::createTestDevice(context, {
+            .applicationName = "Lumen Translucency Volume HWRT test",
+            .enableValidation = context.enableValidation,
+            .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true,
+            .enableShaderObject = true,
+            .enableMeshShader = true,
+            .enableTaskShader = true,
+            .enableTaskShaderSubgroupBallot = true,
+            .enableGeometryShader = true,
+            .enableSubgroupSizeControl = true,
+            .enableComputeFullSubgroups = true,
+            .preferredTaskSubgroupSize = 32,
+            .enableRayTracingAccelerationStructure = true,
+            .enableRayQuery = true,
+            .enableClusterAccelerationStructure = false,
+            .validationSink = validation.sink(),
+        });
+        if (hasError(device, Error::Unsupported)) {
+            return RHITestResult::skip("lumen_translucency_volume_hwrt requires RayQuery + Mesh/Task shader device");
+        }
+        if (!device) { return RHITestResult::fail("Could not initialize Lumen Translucency Volume HWRT device"); }
+        auto& gpu = **device;
+        auto* graphicsQueue = gpu.getQueue(QueueType::Graphics);
+        if (!graphicsQueue) { return RHITestResult::fail("Missing graphics queue"); }
+
+        // 2. Reject invalid hardwareAlphaTest=true with hardwareRayTracing=false.
+        {
+            RenderGraph badGraph;
+            std::string badLog;
+            if (!badGraph.addNode("LumenTranslucencyVolumePass", "BadVolume",
+                    {{"hardwareRayTracing", false}, {"hardwareAlphaTest", true}}) ||
+                !badGraph.markOutput("BadVolume.giAmbient")) {
+                return RHITestResult::fail("Could not construct invalid-option TranslucencyVolume test graph");
+            }
+            RenderGraphExecutor badExecutor;
+            if (badExecutor.compile(gpu, badGraph, 128, 128, badLog)) {
+                return RHITestResult::fail(
+                    "LumenTranslucencyVolumePass unexpectedly accepted hardwareAlphaTest=true with hardwareRayTracing=false");
+            }
+        }
+
+        // 3. Build procedural zero-GDF room with warm emissive wall behind a fully transparent MASK cutout baffle.
+        const auto fixtureDir = context.outputDirectory / "LumenTranslucencyVolumeHWRT";
+        std::error_code fsError;
+        std::filesystem::create_directories(fixtureDir, fsError);
+        if (fsError) { return RHITestResult::fail("Failed to create fixture directory: " + fsError.message()); }
+
+        struct MeshBlob {
+            std::vector<float> pos;
+            std::vector<float> nrm;
+            std::vector<float> uv;
+            std::vector<uint16_t> idx;
+            std::array<float, 3> minB{};
+            std::array<float, 3> maxB{};
+        };
+        const auto appendFace = [](MeshBlob& m,
+            std::array<float, 3> p0, std::array<float, 3> p1, std::array<float, 3> p2, std::array<float, 3> p3,
+            std::array<float, 3> n) {
+            const uint16_t base = static_cast<uint16_t>(m.pos.size() / 3u);
+            const std::array<std::array<float, 3>, 4> pts{p0, p1, p2, p3};
+            constexpr std::array<std::array<float, 2>, 4> uvs{{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
+            for (size_t i = 0; i < 4; ++i) {
+                m.pos.insert(m.pos.end(), pts[i].begin(), pts[i].end());
+                m.nrm.insert(m.nrm.end(), n.begin(), n.end());
+                m.uv.insert(m.uv.end(), uvs[i].begin(), uvs[i].end());
+            }
+            const std::array<uint16_t, 6> tri{
+                base, uint16_t(base + 1u), uint16_t(base + 2u),
+                base, uint16_t(base + 2u), uint16_t(base + 3u)};
+            m.idx.insert(m.idx.end(), tri.begin(), tri.end());
+        };
+        const auto makeBox = [&](float xMin, float xMax, float yMin, float yMax, float zMin, float zMax) {
+            MeshBlob m;
+            appendFace(m, {xMin, yMin, zMin}, {xMin, yMax, zMin}, {xMax, yMax, zMin}, {xMax, yMin, zMin}, {0.0f, 0.0f, -1.0f});
+            appendFace(m, {xMin, yMin, zMax}, {xMax, yMin, zMax}, {xMax, yMax, zMax}, {xMin, yMax, zMax}, {0.0f, 0.0f, 1.0f});
+            appendFace(m, {xMin, yMin, zMin}, {xMin, yMin, zMax}, {xMin, yMax, zMax}, {xMin, yMax, zMin}, {-1.0f, 0.0f, 0.0f});
+            appendFace(m, {xMax, yMin, zMin}, {xMax, yMax, zMin}, {xMax, yMax, zMax}, {xMax, yMin, zMax}, {1.0f, 0.0f, 0.0f});
+            appendFace(m, {xMin, yMin, zMin}, {xMax, yMin, zMin}, {xMax, yMin, zMax}, {xMin, yMin, zMax}, {0.0f, -1.0f, 0.0f});
+            appendFace(m, {xMin, yMax, zMin}, {xMin, yMax, zMax}, {xMax, yMax, zMax}, {xMax, yMax, zMin}, {0.0f, 1.0f, 0.0f});
+            m.minB = {xMin, yMin, zMin};
+            m.maxB = {xMax, yMax, zMax};
+            return m;
+        };
+
+        // 0: Floor (neutral white diffuse, baked)
+        // 1: BackWall (neutral white diffuse, baked)
+        // 2: LeftEmitter (strong warm emissive panel, baked)
+        // 3: RightWall (neutral white diffuse, baked)
+        // 4: CutoutBaffle (alphaMode=MASK alpha=0.0 thin doubleSided baffle right in front of LeftEmitter, unbaked)
+        const std::array<MeshBlob, 5> meshes{
+            makeBox(-3.5f, 3.5f, -1.2f, -1.0f, -3.5f, 2.5f),
+            makeBox(-3.5f, 3.5f, -1.0f, 2.5f, 2.1f, 2.5f),
+            makeBox(-3.4f, -3.0f, -1.0f, 2.5f, -3.2f, 2.1f),
+            makeBox(3.0f, 3.4f, -1.0f, 2.5f, -3.2f, 2.1f),
+            makeBox(-2.65f, -2.55f, -1.0f, 2.5f, -3.2f, 2.1f),
+        };
+
+        std::vector<uint8_t> binBytes;
+        const auto appendBytes = [&](const void* data, size_t bytes) -> size_t {
+            while ((binBytes.size() & 3u) != 0u) { binBytes.push_back(0u); }
+            const size_t offset = binBytes.size();
+            const auto* ptr = static_cast<const uint8_t*>(data);
+            binBytes.insert(binBytes.end(), ptr, ptr + bytes);
+            return offset;
+        };
+
+        RenderGraphProperties gltf = RenderGraphProperties::object();
+        gltf["asset"] = {{"version", "2.0"}};
+        gltf["extensionsUsed"] = RenderGraphProperties::array({"KHR_materials_emissive_strength"});
+        gltf["scene"] = 0;
+        gltf["scenes"] = RenderGraphProperties::array({RenderGraphProperties{{"nodes", {0, 1, 2, 3, 4}}}});
+        gltf["nodes"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"name", "Floor"}, {"mesh", 0}},
+            RenderGraphProperties{{"name", "BackWall"}, {"mesh", 1}},
+            RenderGraphProperties{{"name", "LeftEmitter"}, {"mesh", 2}},
+            RenderGraphProperties{{"name", "RightWall"}, {"mesh", 3}},
+            RenderGraphProperties{{"name", "CutoutBaffle"}, {"mesh", 4}},
+        });
+        gltf["bufferViews"] = RenderGraphProperties::array();
+        gltf["accessors"] = RenderGraphProperties::array();
+        gltf["meshes"] = RenderGraphProperties::array();
+
+        for (size_t i = 0; i < meshes.size(); ++i) {
+            const auto& m = meshes[i];
+            const uint32_t bvBase = static_cast<uint32_t>(i * 4u);
+            const size_t posBytes = m.pos.size() * sizeof(float);
+            const size_t nrmBytes = m.nrm.size() * sizeof(float);
+            const size_t uvBytes = m.uv.size() * sizeof(float);
+            const size_t idxBytes = m.idx.size() * sizeof(uint16_t);
+            const size_t posOff = appendBytes(m.pos.data(), posBytes);
+            const size_t nrmOff = appendBytes(m.nrm.data(), nrmBytes);
+            const size_t uvOff = appendBytes(m.uv.data(), uvBytes);
+            const size_t idxOff = appendBytes(m.idx.data(), idxBytes);
+            const uint32_t vertCount = static_cast<uint32_t>(m.pos.size() / 3u);
+
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", posOff}, {"byteLength", posBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", nrmOff}, {"byteLength", nrmBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", uvOff}, {"byteLength", uvBytes}});
+            gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", idxOff}, {"byteLength", idxBytes}});
+
+            gltf["accessors"].push_back({{"bufferView", bvBase + 0u}, {"componentType", 5126}, {"count", vertCount},
+                {"type", "VEC3"}, {"min", {m.minB[0], m.minB[1], m.minB[2]}}, {"max", {m.maxB[0], m.maxB[1], m.maxB[2]}}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 1u}, {"componentType", 5126}, {"count", vertCount}, {"type", "VEC3"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 2u}, {"componentType", 5126}, {"count", vertCount}, {"type", "VEC2"}});
+            gltf["accessors"].push_back({{"bufferView", bvBase + 3u}, {"componentType", 5123}, {"count", m.idx.size()}, {"type", "SCALAR"}});
+
+            gltf["meshes"].push_back({{"primitives", RenderGraphProperties::array({RenderGraphProperties{
+                {"attributes", {{"POSITION", bvBase + 0u}, {"NORMAL", bvBase + 1u}, {"TEXCOORD_0", bvBase + 2u}}},
+                {"indices", bvBase + 3u},
+                {"material", i},
+            }})}});
+        }
+
+        const auto binPath = fixtureDir / "Scene.bin";
+        {
+            std::ofstream binOut(binPath, std::ios::binary | std::ios::trunc);
+            binOut.write(reinterpret_cast<const char*>(binBytes.data()), static_cast<std::streamsize>(binBytes.size()));
+            if (!binOut) { return RHITestResult::fail("Failed to write TranslucencyVolume HWRT Scene.bin"); }
+        }
+        gltf["buffers"] = RenderGraphProperties::array({
+            RenderGraphProperties{{"uri", "Scene.bin"}, {"byteLength", binBytes.size()}},
+        });
+        gltf["materials"] = RenderGraphProperties::array({
+            RenderGraphProperties{
+                {"name", "FloorWhite"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.75, 0.75, 0.75, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            RenderGraphProperties{
+                {"name", "BackWallWhite"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.75, 0.75, 0.75, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            RenderGraphProperties{
+                {"name", "LeftWarmEmitter"},
+                {"emissiveFactor", {1.0, 0.55, 0.18}},
+                {"extensions", {{"KHR_materials_emissive_strength", {{"emissiveStrength", 14.0}}}}},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.1, 0.1, 0.1, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+            RenderGraphProperties{
+                {"name", "RightWallWhite"},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.75, 0.75, 0.75, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}},
+            },
+            RenderGraphProperties{
+                {"name", "CutoutScreen"},
+                {"alphaMode", "MASK"},
+                {"alphaCutoff", 0.5},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {{"baseColorFactor", {0.05, 0.05, 0.05, 0.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 1.0}}},
+            },
+        });
+
+        const auto gltfPath = fixtureDir / "Scene.gltf";
+        {
+            std::ofstream gltfOut(gltfPath, std::ios::trunc);
+            gltfOut << gltf.dump(2) << '\n';
+            if (!gltfOut) { return RHITestResult::fail("Failed to write TranslucencyVolume HWRT Scene.gltf"); }
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load TranslucencyVolume HWRT fixture: " + document.lastLoadResult().error);
+        }
+
+        std::string log;
+        std::vector<std::string> cardPaths;
+        for (int32_t mesh : {0, 1, 2, 3}) {
+            const auto cards = fixtureDir / ("TVMesh" + std::to_string(mesh) + ".meshcards");
+            if (!writeAnalyticBoxCards(cards, document, mesh, log)) {
+                return RHITestResult::fail("TranslucencyVolume HWRT writeAnalyticBoxCards: " + log);
+            }
+            cardPaths.push_back(cards.generic_string());
+        }
+
+        RenderGraph graph;
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {{"visualization", "none"}, {"enableClusterRtx", false}}) ||
+            !graph.addNode("SceneAccelerationStructurePass", "SceneAS", {
+                {"AsyncComputePreferred", false}, {"accelerationStructureBackend", "triangles"}}) ||
+            !graph.addNode("LumenSurfaceCachePass", "SurfaceCache", {
+                {"meshCardPaths", cardPaths}, {"atlasSize", kAtlasEdge}, {"tileResolution", kTileEdge},
+                {"shadowedLighting", true}, {"hardwareSunShadows", true},
+                {"hardwarePunctualShadows", true}, {"hardwareRectShadows", true}, {"persistentCards", true}}) ||
+            !graph.addNode("LumenTranslucencyVolumePass", "VolumeNoAlpha", {
+                {"gridPixelSize", 16u}, {"endDistanceMeters", 20.0f}, {"spatialFilter", true},
+                {"jitter", false}, {"temporalReprojection", false},
+                {"hardwareRayTracing", true}, {"hardwareAlphaTest", false}, {"hardwareRayTracingBackend", "triangles"}}) ||
+            !graph.addNode("LumenTranslucencyVolumePass", "VolumeAlpha", {
+                {"gridPixelSize", 16u}, {"endDistanceMeters", 20.0f}, {"spatialFilter", true},
+                {"jitter", false}, {"temporalReprojection", true}, {"historyWeight", 0.8f},
+                {"hardwareRayTracing", true}, {"hardwareAlphaTest", true}, {"hardwareRayTracingBackend", "auto"}})) {
+            return RHITestResult::fail("Could not add TranslucencyVolume HWRT graph nodes");
+        }
+
+        const auto edge = [&](std::string_view from, std::string_view src, std::string_view to, std::string_view dst) {
+            return graph.addEdge(makeRenderGraphFieldName(from, src), makeRenderGraphFieldName(to, dst));
+        };
+        const auto wireVolume = [&](std::string_view passName) {
+            return edge("VBuffer", "depth", passName, "depth") &&
+                edge("VBuffer", "rasterInfo", passName, "rasterInfo") &&
+                edge("SceneAS", "accelerationStructure", passName, "accelerationStructure") &&
+                edge("SurfaceCache", "cards", passName, "cards") &&
+                edge("SurfaceCache", "scene", passName, "cardScene") &&
+                edge("SurfaceCache", "depth", passName, "cardDepth") &&
+                edge("SurfaceCache", "lighting", passName, "cardLighting");
+        };
+        if (!edge("SceneAS", "accelerationStructure", "SurfaceCache", "accelerationStructure") ||
+            !wireVolume("VolumeNoAlpha") ||
+            !wireVolume("VolumeAlpha") ||
+            !graph.markOutput("VolumeNoAlpha.giAmbient") ||
+            !graph.markOutput("VolumeAlpha.giAmbient") ||
+            !graph.markOutput("VolumeAlpha.giDirectional") ||
+            !graph.markOutput("VolumeAlpha.giAmbientUnfiltered")) {
+            return RHITestResult::fail("Could not wire zero-GDF TranslucencyVolume HWRT graph");
+        }
+
+        RenderWorld world;
+        world.setScene(&document);
+        world.setEnvironment({.enabled = false, .visible = false});
+        environment::WorldEnvironment env;
+        env.source = environment::EnvironmentSource::HDRI;
+        env.astronomy.mode = environment::AstronomyMode::Manual;
+        env.sun.enabled = false;
+        env.moon.enabled = false;
+        if (!world.setWorldEnvironment(env) || !world.setLighting(scene::LightingSettings{})) {
+            return RHITestResult::fail("Could not configure TranslucencyVolume HWRT lighting");
+        }
+
+        RenderView view;
+        ViewCamera camera;
+        camera.eye = {0.0f, 0.5f, -3.0f};
+        camera.center = {0.0f, 0.4f, 2.0f};
+        camera.up = {0.0f, 1.0f, 0.0f};
+        camera.fovDegrees = 60.0f;
+        camera.nearPlane = 0.05f;
+        camera.farPlane = 24.0f;
+        if (!view.setCamera(camera) || !view.setRenderResolution(128, 128)) {
+            return RHITestResult::fail("Invalid TranslucencyVolume HWRT camera");
+        }
+        view.setTemporalJitter(false);
+
+        HistoryResourceManager history;
+        if (!history.initialize(gpu)) { return RHITestResult::fail("Could not initialize TranslucencyVolume HWRT history"); }
+
+        RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        executor.bindRenderView(&view);
+        if (!executor.compile(gpu, graph, 128, 128, log)) {
+            return RHITestResult::fail("TranslucencyVolume HWRT compile failed: " + log);
+        }
+
+        const auto readVolumeStats = [&](const char* outputName, bool checkNonNegative, double& meanOut, std::string& errOut) -> bool {
+            const auto* res = executor.outputResource(outputName);
+            if (!res || !res->texture) { errOut = std::string("Missing output ") + outputName; return false; }
+            const auto& td = res->desc;
+            const uint64_t bytes = uint64_t(td.width) * td.height * td.depth * 8ull;
+            auto rb = gpu.createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback});
+            auto pool = gpu.createCommandPool(*graphicsQueue);
+            auto fence = gpu.createFence(false);
+            if (!rb || !pool || !fence) { errOut = "Failed to allocate 3D readback helpers"; return false; }
+            auto cmd = (*pool)->createCommandBuffer();
+            if (!cmd) { errOut = "Failed to create readback command buffer"; return false; }
+            auto slice = (*rb)->slice({0, bytes});
+            if (!slice || !(*cmd)->begin() ||
+                !executor.transitionOutput(**cmd, outputName, ResourceState::TransferSource) ||
+                !(*cmd)->copyTextureToBuffer({.texture = res->texture, .buffer = *slice,
+                    .width = td.width, .height = td.height, .depth = td.depth})) {
+                errOut = std::string("Failed to record 3D readback for ") + outputName;
+                return false;
+            }
+            const BufferBarrierDesc hostBarrier{.buffer = rb->get(),
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+            if (!(*cmd)->synchronize({.buffers = {&hostBarrier, 1}}) || !(*cmd)->end()) {
+                errOut = "Failed to finalize readback command buffer";
+                return false;
+            }
+            CommandBuffer* raw = cmd->get();
+            if (!graphicsQueue->submit({.commandBuffers = {&raw, 1}, .signalFence = fence->get()}) ||
+                !(*fence)->wait(UINT64_MAX)) {
+                errOut = "Failed to wait for 3D readback";
+                return false;
+            }
+            (*rb)->invalidate();
+            const auto* words = static_cast<const uint16_t*>((*rb)->map());
+            if (!words) { errOut = "Failed to map 3D readback"; return false; }
+            double sum = 0.0;
+            const uint64_t texels = uint64_t(td.width) * td.height * td.depth;
+            for (uint64_t i = 0; i < texels; ++i) {
+                const float r = halfToFloat(words[i * 4u + 0u]);
+                const float g = halfToFloat(words[i * 4u + 1u]);
+                const float b = halfToFloat(words[i * 4u + 2u]);
+                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) ||
+                    (checkNonNegative && (r < -1e-4f || g < -1e-4f || b < -1e-4f))) {
+                    (*rb)->unmap();
+                    errOut = std::format("Invalid texel ({:.4f}, {:.4f}, {:.4f}) in {}", r, g, b, outputName);
+                    return false;
+                }
+                sum += 0.2126 * std::max<double>(r, 0.0) +
+                    0.7152 * std::max<double>(g, 0.0) +
+                    0.0722 * std::max<double>(b, 0.0);
+            }
+            (*rb)->unmap();
+            meanOut = texels > 0 ? sum / double(texels) : 0.0;
+            return true;
+        };
+
+        const RenderGraphSubmitDesc submit{.graphicsQueue = graphicsQueue, .historyResources = &history, .recordingWorkerLimit = 1};
+
+        // Frame 0: cold start with emitter ON behind the transparent MASK cutout baffle.
+        view.cameraCut();
+        if (!executor.execute(submit) || !executor.waitForSubmittedWork()) {
+            return RHITestResult::fail("TranslucencyVolume HWRT Frame 0 execute failed");
+        }
+        double noAlpha0 = 0.0, alpha0 = 0.0, unf0 = 0.0, dir0 = 0.0;
+        if (!readVolumeStats("VolumeNoAlpha.giAmbient", true, noAlpha0, log) ||
+            !readVolumeStats("VolumeAlpha.giAmbient", true, alpha0, log) ||
+            !readVolumeStats("VolumeAlpha.giAmbientUnfiltered", true, unf0, log) ||
+            !readVolumeStats("VolumeAlpha.giDirectional", false, dir0, log)) {
+            return RHITestResult::fail(log);
+        }
+        if (!(alpha0 > 0.15) || !(alpha0 > noAlpha0 * 3.0 + 0.05)) {
+            return RHITestResult::fail(std::format(
+                "HWRT TranslucencyVolume Tier B alpha-mask transmission failed (alpha0={:.4f}, noAlpha0={:.4f})",
+                alpha0, noAlpha0));
+        }
+        if (std::abs(alpha0 - unf0) > 0.015 * std::max(unf0, 0.1)) {
+            return RHITestResult::fail(std::format(
+                "HWRT TranslucencyVolume Frame 0 cold-start mismatch (alpha0={:.4f}, unf0={:.4f})", alpha0, unf0));
+        }
+
+        // Frame 1: enable bright sun without cameraCut -> unfiltered jumps sharply while temporal retains ~80% history.
+        env.sun.enabled = true;
+        env.sun.direction = {0.25f, -0.75f, 0.612f};
+        env.sun.illuminance = 40.0f;
+        if (!world.setWorldEnvironment(env)) {
+            return RHITestResult::fail("Could not update world sun for temporal test");
+        }
+        if (!executor.execute(submit) || !executor.waitForSubmittedWork()) {
+            return RHITestResult::fail("TranslucencyVolume HWRT Frame 1 execute failed");
+        }
+        double alpha1 = 0.0, unf1 = 0.0;
+        if (!readVolumeStats("VolumeAlpha.giAmbient", true, alpha1, log) ||
+            !readVolumeStats("VolumeAlpha.giAmbientUnfiltered", true, unf1, log)) {
+            return RHITestResult::fail(log);
+        }
+        const double unfDelta = unf1 - unf0;
+        const double alphaDelta = alpha1 - alpha0;
+        if (!(unf1 > unf0 * 1.3) || !(alphaDelta > 0.0) || !(alphaDelta < 0.55 * unfDelta)) {
+            return RHITestResult::fail(std::format(
+                "HWRT TranslucencyVolume Frame 1 temporal blending mismatch (alpha0={:.4f}, unf0={:.4f}, alpha1={:.4f}, unf1={:.4f})",
+                alpha0, unf0, alpha1, unf1));
+        }
+
+        // Frame 2: cameraCut resets temporal history cleanly so giAmbient snaps to giAmbientUnfiltered.
+        view.cameraCut();
+        if (!executor.execute(submit) || !executor.waitForSubmittedWork()) {
+            return RHITestResult::fail("TranslucencyVolume HWRT Frame 2 execute failed");
+        }
+        double alpha2 = 0.0, unf2 = 0.0;
+        if (!readVolumeStats("VolumeAlpha.giAmbient", true, alpha2, log) ||
+            !readVolumeStats("VolumeAlpha.giAmbientUnfiltered", true, unf2, log)) {
+            return RHITestResult::fail(log);
+        }
+        if (std::abs(alpha2 - unf2) > 0.015 * std::max(unf2, 0.1)) {
+            return RHITestResult::fail(std::format(
+                "HWRT TranslucencyVolume Frame 2 cameraCut did not reset history (alpha2={:.4f}, unf2={:.4f})",
+                alpha2, unf2));
+        }
+
+        if (validation.failed()) {
+            return RHITestResult::fail("TranslucencyVolume HWRT Vulkan validation: " + validation.snapshot().dump());
+        }
+        return RHITestResult::pass(std::format(
+            "LumenTranslucencyVolumePass HWRT verified (sponza_technology_showcase_hwrt zero-GDF valid; "
+            "invalid alphaTest rejected; non-CLAS StandardTriangles cutout alpha={:.3f} vs opaque={:.3f}; "
+            "temporal blend {:.3f}->{:.3f} [unf={:.3f}] + cameraCut reset {:.3f}; 0 VUIDs).",
+            alpha0, noAlpha0, alpha0, alpha1, unf1, alpha2));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(LumenTranslucencyVolumeHWRTTest);
+
 } // namespace
 } // namespace metallic::tests

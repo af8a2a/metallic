@@ -29,8 +29,20 @@ public:
         return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo"},
             .recompileOnTransform = false};
     }
+    SceneStreamingRequirements sceneResourcesRequired(const RenderGraphCompileContext&) const override
+    {
+        return lumenHardwareTraceSceneResourcesRequired(
+            optionEnabled("hardwareRayTracing") && optionEnabled("hardwareAlphaTest"));
+    }
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
+        if (optionEnabled("hardwareRayTracing")) {
+            static constexpr std::array required{
+                EnvironmentLightingSubsystem::kSubsystemId,
+                GPUSceneSubsystem::kSubsystemId,
+            };
+            return required;
+        }
         static constexpr std::array required{EnvironmentLightingSubsystem::kSubsystemId};
         return required;
     }
@@ -43,6 +55,10 @@ public:
     {
         auto temporalSetting = runtimeBoolSetting("temporalReprojection", "Temporal reprojection", false);
         temporalSetting.rebuildGraph = true;
+        auto hwrtSetting = runtimeBoolSetting("hardwareRayTracing", "Hardware ray tracing", false, true);
+        hwrtSetting.rebuildGraph = true;
+        auto alphaTestSetting = runtimeBoolSetting("hardwareAlphaTest", "HWRT alpha test", false, true);
+        alphaTestSetting.rebuildGraph = true;
         return {runtimeIntSetting("gridPixelSize", "Pixels per GI cell", 32, 1, 128),
             runtimeFloatSetting("endDistanceMeters", "GI volume distance (m)", 80.0f, 0.01f, 1000.0f),
             runtimeFloatSetting("maxRayIntensity", "Maximum ray intensity", 20.0f, 0.0f, 65504.0f),
@@ -52,7 +68,9 @@ public:
             runtimeFloatSetting("skylightLeaking", "Skylight leaking", 0.0f, 0.0f, 1.0f, true),
             runtimeFloatSetting("fullSkylightLeakingDistanceMeters", "Full skylight leaking distance (m)", 20.0f, 0.01f, 1000.0f, true),
             temporalSetting,
-            runtimeFloatSetting("historyWeight", "Temporal history weight", 0.9f, 0.0f, 0.99f, true)};
+            runtimeFloatSetting("historyWeight", "Temporal history weight", 0.9f, 0.0f, 0.99f, true),
+            hwrtSetting,
+            alphaTestSetting};
     }
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override;
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override;
@@ -60,10 +78,21 @@ public:
     Result<> execute(RenderGraphExecutionContext& context) override;
 
 private:
+    bool optionEnabled(const char* name, bool fallback = false) const
+    {
+        const auto it = properties().find(name);
+        return it != properties().end() && it->is_boolean() ? it->get<bool>() : fallback;
+    }
+
     Device* device_ = nullptr;
     ComputeKernel depth_, trace_, filterX_, filterY_, filterZ_, integrate_;
     std::unique_ptr<TextureView> blueNoise_;
     HistoryResourceManager history_;
+    bool hardwareRayTracing_ = false;
+    bool hardwareAlphaTest_ = false;
+    bool hardwarePositionFetch_ = true;
+    LumenHardwareTraceGeometryBackend hardwareRayTracingBackend_ = LumenHardwareTraceGeometryBackend::Auto;
+    LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
     struct Previous {
         ViewCameraConstants camera{};
         uint64_t frame = UINT64_MAX;
@@ -104,11 +133,31 @@ Result<> LumenTranslucencyVolumePass::prepare(const RenderGraphCompileContext& c
         !validateFloat("skylightLeaking", 0.0, 1.0) ||
         !validateFloat("fullSkylightLeakingDistanceMeters", 0.01, 1000.0) ||
         !validateBool("temporalReprojection") ||
-        !validateFloat("historyWeight", 0.0, 0.99)) {
+        !validateFloat("historyWeight", 0.0, 0.99) ||
+        !validateBool("hardwareRayTracing") ||
+        !validateBool("hardwareAlphaTest")) {
         log = "LumenTranslucencyVolumePass requires a device, graphics queue, gridPixelSize in [1,128], "
             "endDistanceMeters in [0.01,1000], maxRayIntensity in [0,65504], radianceCacheClipmapBias in [0,5], "
-            "skylightLeaking in [0,1], fullSkylightLeakingDistanceMeters in [0.01,1000], and historyWeight in [0,0.99]";
+            "skylightLeaking in [0,1], fullSkylightLeakingDistanceMeters in [0.01,1000], historyWeight in [0,0.99], "
+            "and boolean hardwareRayTracing/hardwareAlphaTest";
         return makeError(Error::InvalidArgument);
+    }
+    const bool hwrt = optionEnabled("hardwareRayTracing");
+    const bool hwAlphaTest = optionEnabled("hardwareAlphaTest");
+    if (hwAlphaTest && !hwrt) {
+        log = "LumenTranslucencyVolumePass hardwareAlphaTest requires hardwareRayTracing=true";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), log);
+    if (!hwBackend) { return makeError(hwBackend.error()); }
+    const auto hwPosFetch = parseLumenHardwarePositionFetchProperty(properties(), log);
+    if (!hwPosFetch) { return makeError(hwPosFetch.error()); }
+    if (hwrt) {
+        if (auto r = validateLumenHardwareTraceCapabilities(context.device, log, *hwBackend); !r) { return r; }
+    }
+    if (trace_.valid() && (hwrt != hardwareRayTracing_ || hwAlphaTest != hardwareAlphaTest_ ||
+            *hwPosFetch != hardwarePositionFetch_ || *hwBackend != hardwareRayTracingBackend_)) {
+        return compile(context, log);
     }
     return {};
 }
@@ -122,7 +171,11 @@ RenderPassReflection LumenTranslucencyVolumePass::reflect(const RenderGraphCompi
     auto& raster = r.addBufferInput("rasterInfo", "Camera that produced depth")
         .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo)).shaderRead();
     raster.memoryLocation = MemoryLocation::HostUpload;
-    reflectLumenGlobalTraceInputs(r);
+    if (optionEnabled("hardwareRayTracing")) {
+        reflectLumenHardwareTraceInputs(r);
+    } else {
+        reflectLumenGlobalTraceInputs(r);
+    }
     r.addBufferInput("cacheIndirection", "Optional shared Lumen Radiance Cache cell indirection")
         .buffer(0, sizeof(uint32_t)).storageRead().setOptional();
     r.addBufferInput("cacheClipmaps", "Optional shared Lumen Radiance Cache clipmap descriptors")
@@ -159,7 +212,20 @@ RenderPassReflection LumenTranslucencyVolumePass::reflect(const RenderGraphCompi
 Result<> LumenTranslucencyVolumePass::compile(const RenderGraphCompileContext& context, std::string& log)
 {
     if (auto r = prepare(context, log); !r) { return r; }
+    const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), log);
+    if (!hwBackend) { return makeError(hwBackend.error()); }
+    const auto hwPosFetch = parseLumenHardwarePositionFetchProperty(properties(), log);
+    if (!hwPosFetch) { return makeError(hwPosFetch.error()); }
+    hardwareRayTracing_ = optionEnabled("hardwareRayTracing");
+    hardwareAlphaTest_ = optionEnabled("hardwareAlphaTest");
+    hardwarePositionFetch_ = *hwPosFetch;
+    hardwareRayTracingBackend_ = *hwBackend;
     device_ = context.device;
+    hardwareBindingMode_ = hardwareRayTracing_
+        ? resolveLumenHardwareTraceBindingMode(
+              *device_, hardwareRayTracingBackend_, hardwarePositionFetch_, hardwareAlphaTest_, false)
+        : LumenHardwareTraceBindingMode::Any;
+
     const auto kernel = [&](const char* name, ComputeKernel& result) {
         return ShaderRegistry::instance().getComputeKernel(*device_,
             {.moduleName = "Features/DistanceField/LumenTranslucencyVolume", .entryPointName = name,
@@ -168,7 +234,25 @@ Result<> LumenTranslucencyVolumePass::compile(const RenderGraphCompileContext& c
             result, log);
     };
     if (auto r = kernel("reduceVisibleDepth", depth_); !r) { return r; }
-    if (auto r = kernel("traceVolume", trace_); !r) { return r; }
+    if (hardwareRayTracing_) {
+        std::vector<SlangMacroDefine> defines{{"METALLIC_LUMEN_TRANSLUCENCY_HWRT", "1"}};
+        std::vector<const char*> capabilities;
+        appendLumenHardwareTraceShaderOptions(
+            *device_, defines, capabilities, hardwarePositionFetch_, hardwareAlphaTest_, false,
+            hardwareRayTracingBackend_);
+        const ParameterABI traceAbi = hardwareAlphaTest_
+            ? parameterAbi<LumenTranslucencyVolumeHardwareMaterialParameters>(kLumenTranslucencyVolumeHardwareMaterialABI)
+            : parameterAbi<LumenTranslucencyVolumeHardwareParameters>(kLumenTranslucencyVolumeHardwareABI);
+        if (auto r = ShaderRegistry::instance().getComputeKernel(*device_,
+                {.moduleName = "Features/DistanceField/LumenTranslucencyVolume", .entryPointName = "traceVolume",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .capabilities = capabilities,
+                    .macroDefines = defines},
+                {.parameters = traceAbi, .debugName = hardwareAlphaTest_ ? "traceVolumeHWRTAlpha" : "traceVolumeHWRT"},
+                trace_, log); !r) { return r; }
+    } else {
+        if (auto r = kernel("traceVolume", trace_); !r) { return r; }
+    }
     if (auto r = kernel("filterX", filterX_); !r) { return r; }
     if (auto r = kernel("filterY", filterY_); !r) { return r; }
     if (auto r = kernel("filterZ", filterZ_); !r) { return r; }
@@ -196,8 +280,12 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
         spdlog::error("LumenTranslucencyVolumePass requires depth and raster metadata for its current scene and frame");
         return makeError(Error::InvalidArgument);
     }
-    const auto clipmaps = lumenGlobalTraceClipmapCount(context);
-    if (!clipmaps) { return makeError(Error::InvalidArgument); }
+    uint32_t clipmapCount = 0u;
+    if (!hardwareRayTracing_) {
+        const auto clipmaps = lumenGlobalTraceClipmapCount(context);
+        if (!clipmaps) { return makeError(Error::InvalidArgument); }
+        clipmapCount = *clipmaps;
+    }
     const auto cacheIndirection = context.inputBuffer("cacheIndirection");
     const auto cacheClipmaps = context.inputBuffer("cacheClipmaps");
     const auto cacheRadiance = context.inputTexture("cacheRadiance");
@@ -243,7 +331,7 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
     std::copy_n(raster.clipOrtho, 4, p.camera.clipOrtho);
     p.previousCamera = p.camera;
     p.grid = {extent.width, extent.height, activeSlices, properties().value("gridPixelSize", 32u)};
-    p.tracing = {*clipmaps, jitter ? frame % 8u : 0u, extent.depth, spatialFilter};
+    p.tracing = {clipmapCount, jitter ? frame % 8u : 0u, extent.depth, spatialFilter};
     const uint32_t sequence = frame & 1023u;
     p.frameJitter = jitter ? VolumeFloat3{radicalInverse(sequence, 2), radicalInverse(sequence, 3),
         radicalInverse(sequence, 5)} : VolumeFloat3{0.5f, 0.5f, 0.5f};
@@ -251,7 +339,32 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
     p.wrcConfig = {wrcEnabled ? 1u : 0u, clipmapBias, temporal ? 1u : 0u, 0u};
     p.lightingTemporal = {skylightLeaking, 1.0f / fullSkylightLeakingDistance, 0.0f, static_cast<float>(activeSlices)};
     p.sky = bindLumenSky(context, writer);
-    p.scene = bindLumenGlobalTrace(context, writer);
+
+    ShaderLumenHardwareTraceBindings hwScene{};
+    ShaderLumenHardwareMaterialBindings hwMaterial{};
+    std::vector<Use> traceUses;
+    if (hardwareRayTracing_) {
+        auto hwTrace = bindLumenHardwareTrace(context, writer, 0.05f, 0.01f, 0.10f, hardwareBindingMode_);
+        if (!hwTrace) { return makeError(hwTrace.error()); }
+        hwScene = *hwTrace;
+        if (hardwareAlphaTest_) {
+            auto mat = bindLumenHardwareMaterial(context, writer, &p.sky, hardwareBindingMode_);
+            if (!mat) { return makeError(mat.error()); }
+            hwMaterial = *mat;
+        }
+        traceUses = {{"depth", Access::TextureSampleRead}, {"maxVisibleDepth", Access::TextureSampleRead},
+            {"accelerationStructure", Access::AccelerationStructureShaderRead},
+            {"cards", Access::BufferStorageRead}, {"cardScene", Access::BufferStorageRead},
+            {"cardDepth", Access::TextureSampleRead}, {"cardLighting", Access::TextureSampleRead},
+            {"traceRadiance", Access::TextureStorageWrite}};
+    } else {
+        p.scene = bindLumenGlobalTrace(context, writer);
+        traceUses = {{"depth", Access::TextureSampleRead}, {"maxVisibleDepth", Access::TextureSampleRead},
+            {"pageTable", Access::TextureSampleRead}, {"pageAtlas", Access::TextureSampleRead}, {"coarseMip", Access::TextureSampleRead},
+            {"domain", Access::BufferStorageRead}, {"objectGrid", Access::BufferStorageRead}, {"objectGridScene", Access::BufferStorageRead},
+            {"cards", Access::BufferStorageRead}, {"cardScene", Access::BufferStorageRead}, {"cardDepth", Access::TextureSampleRead},
+            {"cardLighting", Access::TextureSampleRead}, {"traceRadiance", Access::TextureStorageWrite}};
+    }
     p.blueNoise = writer.sampledImageHandle(blueNoise_.get());
     p.depth = writer.sampledImageHandle(depth.view());
     p.maxVisibleDepth = writer.sampledImageHandle(context.outputTexture("maxVisibleDepth").view());
@@ -265,11 +378,6 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
     p.ambientOut = writer.storageImageHandle(ambient.view());
     p.directionalOut = writer.storageImageHandle(context.outputTexture("giDirectional").view());
 
-    std::vector<Use> traceUses{{"depth", Access::TextureSampleRead}, {"maxVisibleDepth", Access::TextureSampleRead},
-        {"pageTable", Access::TextureSampleRead}, {"pageAtlas", Access::TextureSampleRead}, {"coarseMip", Access::TextureSampleRead},
-        {"domain", Access::BufferStorageRead}, {"objectGrid", Access::BufferStorageRead}, {"objectGridScene", Access::BufferStorageRead},
-        {"cards", Access::BufferStorageRead}, {"cardScene", Access::BufferStorageRead}, {"cardDepth", Access::TextureSampleRead},
-        {"cardLighting", Access::TextureSampleRead}, {"traceRadiance", Access::TextureStorageWrite}};
     if (wrcEnabled) {
         p.cacheIndirection = writer.buffer(cacheIndirection.buffer());
         p.cacheClipmaps = writer.buffer(cacheClipmaps.buffer());
@@ -342,28 +450,39 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
 
     auto packet = writer.encode(p, kLumenTranslucencyVolumeABI);
     if (!packet) { return makeError(packet.error()); }
+    EncodedParameters tracePacket = *packet;
+    if (hardwareRayTracing_) {
+        auto hwEncoded = hardwareAlphaTest_
+            ? writer.encode(LumenTranslucencyVolumeHardwareMaterialParameters{hwScene, hwMaterial, p},
+                  kLumenTranslucencyVolumeHardwareMaterialABI)
+            : writer.encode(LumenTranslucencyVolumeHardwareParameters{hwScene, p},
+                  kLumenTranslucencyVolumeHardwareABI);
+        if (!hwEncoded) { return makeError(hwEncoded.error()); }
+        tracePacket = *hwEncoded;
+    }
 
     const Use depthUses[]{{"depth", Access::TextureSampleRead}, {"maxVisibleDepth", Access::TextureStorageWrite}};
     const Use filterForward[]{{"traceRadiance", Access::TextureSampleRead}, {"filteredRadiance", Access::TextureStorageWrite}};
     const Use filterBackward[]{{"filteredRadiance", Access::TextureSampleRead}, {"traceRadiance", Access::TextureStorageWrite}};
     std::vector<RenderGraphStage> stages;
-    const auto add = [&](const char* label, const ComputeKernel& kernel, std::span<const Use> uses,
-                         uint32_t groupXY, uint32_t groupsZ) {
+    const auto add = [&](const char* label, const ComputeKernel& kernel, const EncodedParameters& encoded,
+                         std::span<const Use> uses, uint32_t groupXY, uint32_t groupsZ) {
         uint32_t groupsX = (extent.width + groupXY - 1u) / groupXY;
         uint32_t groupsY = (extent.height + groupXY - 1u) / groupXY;
-        stages.push_back({label, uses, [&kernel, &packet, groupsX, groupsY, groupsZ](CommandBuffer& cmd) {
-            return kernel.dispatch(cmd, *packet, groupsX, groupsY, groupsZ);
+        stages.push_back({label, uses, [&kernel, encoded, groupsX, groupsY, groupsZ](CommandBuffer& cmd) {
+            return kernel.dispatch(cmd, encoded, groupsX, groupsY, groupsZ);
         }});
     };
     const uint32_t traceGroupsZ = (extent.depth * 9u + 3u) / 4u;
-    add("Lumen volume furthest depth", depth_, depthUses, 8, 1);
-    add("Trace Lumen volume", trace_, traceUses, 4, traceGroupsZ);
+    add("Lumen volume furthest depth", depth_, *packet, depthUses, 8, 1);
+    add(hardwareRayTracing_ ? "Trace Lumen volume (HWRT)" : "Trace Lumen volume",
+        trace_, tracePacket, traceUses, 4, traceGroupsZ);
     if (spatialFilter) {
-        add("Filter Lumen volume X", filterX_, filterForward, 4, traceGroupsZ);
-        add("Filter Lumen volume Y", filterY_, filterBackward, 4, traceGroupsZ);
-        add("Filter Lumen volume Z", filterZ_, filterForward, 4, traceGroupsZ);
+        add("Filter Lumen volume X", filterX_, *packet, filterForward, 4, traceGroupsZ);
+        add("Filter Lumen volume Y", filterY_, *packet, filterBackward, 4, traceGroupsZ);
+        add("Filter Lumen volume Z", filterZ_, *packet, filterForward, 4, traceGroupsZ);
     }
-    add("Integrate Lumen volume SH", integrate_, integrateUses, 4, (extent.depth + 3u) / 4u);
+    add("Integrate Lumen volume SH", integrate_, *packet, integrateUses, 4, (extent.depth + 3u) / 4u);
     if (auto r = context.executeStages(stages, {}, imports); !r) { return r; }
     if (temporal) {
         if (auto r = history_.publishTextureState(commands, "ambient", HistorySlot::Current, ResourceState::ShaderRead, true); !r) {
