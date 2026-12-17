@@ -558,6 +558,18 @@ enum MeshletStreamInstanceMetaFlags : uint32_t {
     kMeshletStreamInstanceMoving      = 1u << 5,
 };
 
+// Semantic 8-bit TLAS instance visibility mask shared across CLAS, Standard Triangle BLAS,
+// Groom TLAS instances, and Lumen inline RayQuery passes. All non-Lumen callers pass 0xffu,
+// so any visible instance with a non-zero semantic mask remains visible to non-Lumen passes.
+enum MeshletStreamTlasMask : uint32_t {
+    kMeshletStreamTlasMaskOpaque      = 1u << 0, // 0x01: visible opaque mesh (!AlphaMasked && !AlphaBlend)
+    kMeshletStreamTlasMaskAlphaMasked = 1u << 1, // 0x02: visible alpha-masked mesh (alphaMode == MASK)
+    kMeshletStreamTlasMaskAlphaBlend  = 1u << 2, // 0x04: visible alpha-blend mesh (alphaMode == BLEND)
+    kMeshletStreamTlasMaskCastShadow  = 1u << 3, // 0x08: visible shadow-casting mesh (visible && !AlphaBlend)
+    kMeshletStreamTlasMaskGroom       = 1u << 4, // 0x10: hair groom curve BLAS instance
+    kMeshletStreamTlasMaskDoubleSided = 1u << 5, // 0x20: visible double-sided mesh
+};
+
 struct MeshletStreamInstanceMeta {
     uint32_t objectId = UINT32_MAX;
     uint32_t flags = 0;

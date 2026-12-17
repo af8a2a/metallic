@@ -33,6 +33,22 @@ public static const uint kLumenHWRTFlagHasTessSidecar    = 1u << 1;
 public static const uint kLumenHWRTFlagAllowGroomHits    = 1u << 2;
 public static const uint kLumenHWRTFlagStandardTriangles = 1u << 3;
 
+// Semantic 8-bit TLAS instance visibility masks (matching MeshletStreamTlasMask / LumenHWRTInstanceMask).
+public static const uint kLumenHWRTMaskOpaque          = 1u << 0;
+public static const uint kLumenHWRTMaskAlphaMasked     = 1u << 1;
+public static const uint kLumenHWRTMaskAlphaBlend      = 1u << 2;
+public static const uint kLumenHWRTMaskCastShadow      = 1u << 3;
+public static const uint kLumenHWRTMaskGroom           = 1u << 4;
+public static const uint kLumenHWRTMaskDoubleSided     = 1u << 5;
+public static const uint kLumenHWRTMaskOpaqueAndMasked = kLumenHWRTMaskOpaque | kLumenHWRTMaskAlphaMasked;
+
+bool canUseLumenHardwareForceOpaque(LumenHardwareTraceScene scene, uint effectiveMask)
+{
+    return (scene.flags & kLumenHWRTFlagGpuSceneOpaque) != 0u &&
+        effectiveMask != 0u &&
+        (effectiveMask & ~(kLumenHWRTMaskOpaque | kLumenHWRTMaskAlphaMasked | kLumenHWRTMaskCastShadow)) == 0u;
+}
+
 public struct LumenHWRTInstanceMeta
 {
     public uint objectId;
@@ -531,23 +547,84 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
     ray.TMin = max(tMin, 0.0f);
     ray.TMax = tMax;
 
-    RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene.tlas, RAY_FLAG_NONE, instanceMask, ray);
-    while (query.Proceed()) {
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            acceptLumenHardwareCandidate(scene, query.CandidateInstanceID(), false)) {
-            query.CommitNonOpaqueTriangleHit();
+    uint status = COMMITTED_NOTHING;
+    float committedRayT = tMax;
+    uint committedInstanceId = 0xffffffffu;
+    uint committedClusterId = 0u;
+    uint committedTriangleIndex = 0u;
+    float2 committedBarycentrics = float2(0.0f);
+    float3x4 committedObjectToWorld = float3x4(
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f);
+    float3 fetchedA = float3(0.0f);
+    float3 fetchedB = float3(0.0f);
+    float3 fetchedC = float3(0.0f);
+
+    if (canUseLumenHardwareForceOpaque(scene, instanceMask)) {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+        query.TraceRayInline(scene.tlas, RAY_FLAG_FORCE_OPAQUE, instanceMask, ray);
+        while (query.Proceed()) {}
+        status = query.CommittedStatus();
+        if (status != COMMITTED_NOTHING) {
+            committedRayT = query.CommittedRayT();
+            committedInstanceId = query.CommittedInstanceID();
+            if (status == COMMITTED_TRIANGLE_HIT &&
+                (committedInstanceId & kLumenHWRTGroomInstanceIdBit) == 0u &&
+                committedInstanceId < scene.instanceMetaCount) {
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
+                committedClusterId = uint(query.CommittedClusterID());
+#endif
+                committedTriangleIndex = query.CommittedPrimitiveIndex();
+                committedBarycentrics = query.CommittedTriangleBarycentrics();
+                committedObjectToWorld = query.CommittedObjectToWorld3x4();
+#if defined(METALLIC_LUMEN_HWRT_POSITION_FETCH) && METALLIC_LUMEN_HWRT_POSITION_FETCH
+                float3 verts[3] = query.CommittedGetIntersectionTriangleVertexPositions();
+                fetchedA = verts[0];
+                fetchedB = verts[1];
+                fetchedC = verts[2];
+#endif
+            }
+        }
+    } else {
+        RayQuery<RAY_FLAG_NONE> query;
+        query.TraceRayInline(scene.tlas, RAY_FLAG_NONE, instanceMask, ray);
+        while (query.Proceed()) {
+            if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                acceptLumenHardwareCandidate(scene, query.CandidateInstanceID(), false)) {
+                query.CommitNonOpaqueTriangleHit();
+            }
+        }
+        status = query.CommittedStatus();
+        if (status != COMMITTED_NOTHING) {
+            committedRayT = query.CommittedRayT();
+            committedInstanceId = query.CommittedInstanceID();
+            if (status == COMMITTED_TRIANGLE_HIT &&
+                (committedInstanceId & kLumenHWRTGroomInstanceIdBit) == 0u &&
+                committedInstanceId < scene.instanceMetaCount) {
+#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
+                committedClusterId = uint(query.CommittedClusterID());
+#endif
+                committedTriangleIndex = query.CommittedPrimitiveIndex();
+                committedBarycentrics = query.CommittedTriangleBarycentrics();
+                committedObjectToWorld = query.CommittedObjectToWorld3x4();
+#if defined(METALLIC_LUMEN_HWRT_POSITION_FETCH) && METALLIC_LUMEN_HWRT_POSITION_FETCH
+                float3 verts[3] = query.CommittedGetIntersectionTriangleVertexPositions();
+                fetchedA = verts[0];
+                fetchedB = verts[1];
+                fetchedC = verts[2];
+#endif
+            }
         }
     }
 
-    uint status = query.CommittedStatus();
     if (status == COMMITTED_NOTHING) {
         return hit;
     }
 
     hit.bHit = true;
-    hit.hitT = query.CommittedRayT();
-    hit.instanceId = query.CommittedInstanceID();
+    hit.hitT = committedRayT;
+    hit.instanceId = committedInstanceId;
 
     if (status != COMMITTED_TRIANGLE_HIT ||
         (hit.instanceId & kLumenHWRTGroomInstanceIdBit) != 0u ||
@@ -563,39 +640,28 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
     hit.bTwoSided = (meta.flags & kLumenHWRTInstanceDoubleSided) != 0u;
     hit.bIsMoving = (meta.flags & kLumenHWRTInstanceMoving) != 0u;
 #if defined(METALLIC_LUMEN_HWRT_HIT_BOOKMARK) && METALLIC_LUMEN_HWRT_HIT_BOOKMARK
-#if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
-    hit.clusterId = uint(query.CommittedClusterID());
-#else
-    hit.clusterId = 0u;
-#endif
-    hit.triangleIndex = query.CommittedPrimitiveIndex();
-    hit.barycentrics = query.CommittedTriangleBarycentrics();
+    hit.clusterId = committedClusterId;
+    hit.triangleIndex = committedTriangleIndex;
+    hit.barycentrics = committedBarycentrics;
 #endif
 
-    float3 a = float3(0.0f);
-    float3 b = float3(0.0f);
-    float3 c = float3(0.0f);
+    float3 a = fetchedA;
+    float3 b = fetchedB;
+    float3 c = fetchedC;
 #if defined(METALLIC_LUMEN_HWRT_POSITION_FETCH) && METALLIC_LUMEN_HWRT_POSITION_FETCH
-    float3 verts[3] = query.CommittedGetIntersectionTriangleVertexPositions();
-    a = verts[0];
-    b = verts[1];
-    c = verts[2];
     bool decoded = true;
 #elif defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
-    uint clusterId = uint(query.CommittedClusterID());
-    uint triangleIndex = query.CommittedPrimitiveIndex();
-    bool decoded = decodeLumenHardwareTessellationTriangle(scene, clusterId, triangleIndex, a, b, c);
+    bool decoded = decodeLumenHardwareTessellationTriangle(scene, committedClusterId, committedTriangleIndex, a, b, c);
     if (!decoded) {
-        uint pageIndex = clusterId >> METALLIC_STREAM_CLAS_CLUSTER_SHIFT;
-        uint localCluster = clusterId & (METALLIC_STREAM_CLAS_CLUSTER_STRIDE - 1u);
+        uint pageIndex = committedClusterId >> METALLIC_STREAM_CLAS_CLUSTER_SHIFT;
+        uint localCluster = committedClusterId & (METALLIC_STREAM_CLAS_CLUSTER_STRIDE - 1u);
         StreamTriangleDecodeContext decodeCtx;
         decoded = decodeStreamCommittedTriangleAtPage(
-            pageIndex, localCluster, triangleIndex,
+            pageIndex, localCluster, committedTriangleIndex,
             scene.streamPages, scene.streamPageTable, a, b, c, decodeCtx);
     }
 #else
-    uint triangleIndex = query.CommittedPrimitiveIndex();
-    bool decoded = decodeLumenHardwareStandardTrianglePositions(scene, hit.instanceId, triangleIndex, a, b, c);
+    bool decoded = decodeLumenHardwareStandardTrianglePositions(scene, hit.instanceId, committedTriangleIndex, a, b, c);
 #endif
 
     if (decoded) {
@@ -603,7 +669,7 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
         float localLen2 = dot(localN, localN);
         if (localLen2 > 0.0f) {
             hit.outwardWorldNormal = transformLumenHitNormalToWorld(
-                query.CommittedObjectToWorld3x4(), localN * rsqrt(localLen2), -direction);
+                committedObjectToWorld, localN * rsqrt(localLen2), -direction);
         } else {
             hit.outwardWorldNormal = -direction;
         }
@@ -622,7 +688,7 @@ public bool traceLumenHardwareVisibilityRay(
     float3 direction,
     float tMin,
     float tMax,
-    uint instanceMask = 0xffu)
+    uint instanceMask = kLumenHWRTMaskCastShadow)
 {
     if (!(tMax > tMin)) {
         return false;
@@ -633,9 +699,18 @@ public bool traceLumenHardwareVisibilityRay(
     ray.TMin = max(tMin, 0.0f);
     ray.TMax = tMax;
 
+    uint effectiveMask = (instanceMask != 0u && instanceMask != 0xffu) ? instanceMask : kLumenHWRTMaskCastShadow;
+    if (canUseLumenHardwareForceOpaque(scene, effectiveMask)) {
+        const uint fastFlags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE;
+        RayQuery<fastFlags> query;
+        query.TraceRayInline(scene.tlas, fastFlags, effectiveMask, ray);
+        while (query.Proceed()) {}
+        return query.CommittedStatus() != COMMITTED_NOTHING;
+    }
+
     const uint rayFlags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
     RayQuery<rayFlags> query;
-    query.TraceRayInline(scene.tlas, rayFlags, instanceMask, ray);
+    query.TraceRayInline(scene.tlas, rayFlags, effectiveMask, ray);
     while (query.Proceed()) {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             acceptLumenHardwareCandidate(scene, query.CandidateInstanceID(), true)) {
@@ -656,7 +731,9 @@ public LumenHardwareRayResult traceLumenHardwareRaySurfaceCache(
     result.instanceId = 0xffffffffu;
     result.dominantCardIndex = 0xffffffffu;
 
-    uint mask = input.instanceMask != 0u ? input.instanceMask : 0xffu;
+    uint mask = (input.instanceMask != 0u && input.instanceMask != 0xffu)
+        ? input.instanceMask
+        : kLumenHWRTMaskOpaqueAndMasked;
     float rayTMin = max(input.tMin, 0.0f);
     LumenMinimalHardwareHit hit = traceLumenHardwareMinimalRay(
         scene, input.origin, input.direction, rayTMin, input.tMax, mask);
@@ -866,7 +943,7 @@ public bool traceLumenHardwareVisibilityRay(
     float3 direction,
     float tMin,
     float tMax,
-    uint instanceMask = 0xffu)
+    uint instanceMask = kLumenHWRTMaskCastShadow)
 {
 #if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
     if (!(tMax > tMin)) {
@@ -970,9 +1047,10 @@ float3 evaluateLumenHardwareHitLighting(
         float3 shadowOrigin = hitPosition + shadingNormal * 0.01f;
         bool occluded = false;
         if (matScene.sunShadowEnabled) {
+            uint shadowMask = (instanceMask != 0u && instanceMask != 0xffu) ? instanceMask : kLumenHWRTMaskCastShadow;
             occluded = bAlphaMaskSunShadow
-                ? traceLumenHardwareVisibilityRay(scene, matScene, shadowOrigin, matScene.sunDirection, 0.001f, 200.0f, instanceMask)
-                : traceLumenHardwareVisibilityRay(scene, shadowOrigin, matScene.sunDirection, 0.001f, 200.0f, instanceMask);
+                ? traceLumenHardwareVisibilityRay(scene, matScene, shadowOrigin, matScene.sunDirection, 0.001f, 200.0f, shadowMask)
+                : traceLumenHardwareVisibilityRay(scene, shadowOrigin, matScene.sunDirection, 0.001f, 200.0f, shadowMask);
         }
         if (!occluded) {
             directSun = diffuseLambert * matScene.sunRadiance * NoL;
@@ -1022,7 +1100,9 @@ public LumenHardwareRayResult traceLumenHardwareRaySurfaceCache(
     result.instanceId = 0xffffffffu;
     result.dominantCardIndex = 0xffffffffu;
 
-    uint mask = input.instanceMask != 0u ? input.instanceMask : 0xffu;
+    uint mask = (input.instanceMask != 0u && input.instanceMask != 0xffu)
+        ? input.instanceMask
+        : kLumenHWRTMaskOpaqueAndMasked;
     float rayTMin = max(input.tMin, 0.0f);
     LumenMinimalHardwareMaterialHit hit = traceLumenHardwareMinimalRayMaterial(
         scene, matScene, input.origin, input.direction, rayTMin, input.tMax, mask);
@@ -1101,7 +1181,7 @@ public LumenHardwareRayResult traceLumenHardwareRaySurfaceCache(
     }
     if (input.forceHitLighting || !result.bValidSurfaceCache) {
         result.radiance = evaluateLumenHardwareHitLighting(
-            scene, matScene, hit, result.hitPosition, result.geometryWorldNormal, mask);
+            scene, matScene, hit, result.hitPosition, result.geometryWorldNormal, input.instanceMask);
         result.bHitLightingEvaluated = true;
     }
 #else

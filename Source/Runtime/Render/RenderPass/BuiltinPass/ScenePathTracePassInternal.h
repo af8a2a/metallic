@@ -517,11 +517,16 @@ public:
     {
         return rayPipelineEnabled(properties()) ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute;
     }
+    bool supportsAsyncQueue() const override
+    {
+        return visibilityDeferred_ && boolProperty(properties(), "asyncOverlap", false);
+    }
     QueueType queueType() const override
     {
         // The VSM face table and terrain atlas share graphics-queue backing across frames.
         return visibilityDeferred_ && (usesTerrainVirtualTexture() ||
-            boolProperty(properties(), "directionalAtmosphereShadows", false))
+            boolProperty(properties(), "directionalAtmosphereShadows", false) ||
+            boolProperty(properties(), "asyncOverlap", false))
             ? QueueType::Graphics : ComputePass::queueType();
     }
     bool supportsFrameOverlap() const override

@@ -132,6 +132,7 @@ struct RadiosityLayout {
     LumenHardwareTraceGeometryBackend hardwareRayTracingBackend = LumenHardwareTraceGeometryBackend::Auto;
     uint32_t maxCardsPerFrame = 1;
     uint32_t lightingBurstMaxCardsPerFrame = 0;
+    bool asyncCompute = false;
 
     uint32_t capacity() const
     {
@@ -143,7 +144,7 @@ struct RadiosityLayout {
 std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& properties)
 {
     try {
-        for (const char* flag : {"persistentCards", "surfaceCachePreCombinedIndirect", "hardwareRayTracing", "hardwareAlphaTest"}) {
+        for (const char* flag : {"persistentCards", "surfaceCachePreCombinedIndirect", "hardwareRayTracing", "hardwareAlphaTest", "asyncCompute"}) {
             const auto value = properties.find(flag);
             if (value != properties.end() && !value->is_boolean()) {
                 return std::nullopt;
@@ -153,6 +154,7 @@ std::optional<RadiosityLayout> readRadiosityLayout(const RenderGraphProperties& 
             properties.value("maxTraceDistance", 200.0f), properties.value("maxRayIntensity", kRadiosityDefaultMaxRayIntensity),
             properties.value("persistentCards", false), properties.value("surfaceCachePreCombinedIndirect", false),
             properties.value("hardwareRayTracing", false), properties.value("hardwareAlphaTest", false)};
+        layout.asyncCompute = properties.value("asyncCompute", false);
         if (layout.hardwareAlphaTest && !layout.hardwareRayTracing) {
             return std::nullopt;
         }
@@ -215,6 +217,8 @@ struct RadiosityContent {
 
 class LumenRadiosityPass final : public ComputePass {
 public:
+    bool supportsAsyncQueue() const override { return asyncComputeEnabled(); }
+    QueueType queueType() const override { return asyncComputeEnabled() ? QueueType::Compute : QueueType::Graphics; }
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
         if (hardwareRayTracingEnabled()) {
@@ -253,6 +257,11 @@ private:
     bool hardwareAlphaTestEnabled() const
     {
         const auto prop = properties().find("hardwareAlphaTest");
+        return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
+    }
+    bool asyncComputeEnabled() const
+    {
+        const auto prop = properties().find("asyncCompute");
         return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
     }
     LumenRadiosityParams bindParams(RenderGraphExecutionContext& context, ParameterWriter& writer,
@@ -398,7 +407,8 @@ Result<> LumenRadiosityPass::compile(const RenderGraphCompileContext& context, s
         (*domainBuf)->unmap();
         hwrtScheduleDomain_ = std::move(*domainBuf);
     }
-    auto blueNoise = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Vec2, log);
+    Queue* const computeConsumer = layout_.asyncCompute ? device_->getQueue(QueueType::Compute) : nullptr;
+    auto blueNoise = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Vec2, log, computeConsumer);
     if (!blueNoise) { return makeError(blueNoise.error()); }
     blueNoiseVec2_ = std::move(*blueNoise);
     lastContent_.reset();

@@ -47,6 +47,22 @@ static_assert(kLumenHWRTInstanceDoubleSided == kMeshletStreamInstanceDoubleSided
     kLumenHWRTInstanceCastShadow == kMeshletStreamInstanceCastShadow &&
     kLumenHWRTInstanceMoving == kMeshletStreamInstanceMoving);
 
+enum LumenHWRTInstanceMask : uint32_t {
+    kLumenHWRTMaskOpaque          = 1u << 0,
+    kLumenHWRTMaskAlphaMasked     = 1u << 1,
+    kLumenHWRTMaskAlphaBlend      = 1u << 2,
+    kLumenHWRTMaskCastShadow      = 1u << 3,
+    kLumenHWRTMaskGroom           = 1u << 4,
+    kLumenHWRTMaskDoubleSided     = 1u << 5,
+    kLumenHWRTMaskOpaqueAndMasked = kLumenHWRTMaskOpaque | kLumenHWRTMaskAlphaMasked,
+};
+static_assert(kLumenHWRTMaskOpaque == kMeshletStreamTlasMaskOpaque &&
+    kLumenHWRTMaskAlphaMasked == kMeshletStreamTlasMaskAlphaMasked &&
+    kLumenHWRTMaskAlphaBlend == kMeshletStreamTlasMaskAlphaBlend &&
+    kLumenHWRTMaskCastShadow == kMeshletStreamTlasMaskCastShadow &&
+    kLumenHWRTMaskGroom == kMeshletStreamTlasMaskGroom &&
+    kLumenHWRTMaskDoubleSided == kMeshletStreamTlasMaskDoubleSided);
+
 struct LumenHWRTInstanceMeta {
     uint32_t objectId = UINT32_MAX;
     uint32_t flags = 0;

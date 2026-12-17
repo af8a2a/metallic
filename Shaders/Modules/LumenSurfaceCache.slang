@@ -69,19 +69,15 @@ struct LumenCardSample
 };
 
 // UE 5.7.4 LumenSurfaceCacheSampling.ush:108, with one resident tile per card.
-LumenCardSample computeSurfaceCacheSample(LumenSurfaceCache cache, uint cardIndex, float2 localSamplePosition,
-    float2 localExtent)
+LumenCardSample computeSurfaceCacheSample(uint tileResolution, uint tilesPerRow, float2 physicalAtlasSize,
+    float2 invPhysicalAtlasSize, uint cardIndex, float2 localSamplePosition, float2 localExtent)
 {
     float2 cardUV = min(saturate(float2(+0.5f, -0.5f) * (localSamplePosition / localExtent) + 0.5f), 0.999999f);
-    uint width, height;
-    cache.depth.GetDimensions(width, height);
-    uint tilesPerRow = width / cache.tileResolution;
-    uint2 atlasBias = uint2(cardIndex % tilesPerRow, cardIndex / tilesPerRow) * cache.tileResolution;
+    uint2 atlasBias = uint2(cardIndex % tilesPerRow, cardIndex / tilesPerRow) * tileResolution;
     float subTexelPrecisionBias = 1.0f / 512.0f;
-    float2 coordInTile = clamp(cardUV * float(cache.tileResolution), 0.5f,
-        float(cache.tileResolution) - 0.5f - subTexelPrecisionBias);
-    float2 physicalAtlasSize = float2(width, height);
-    float2 physicalAtlasUV = (coordInTile + float2(atlasBias)) * (1.0f / physicalAtlasSize);
+    float2 coordInTile = clamp(cardUV * float(tileResolution), 0.5f,
+        float(tileResolution) - 0.5f - subTexelPrecisionBias);
+    float2 physicalAtlasUV = (coordInTile + float2(atlasBias)) * invPhysicalAtlasSize;
     float2 fracUV = frac(physicalAtlasUV * physicalAtlasSize + 0.5f + subTexelPrecisionBias);
 
     LumenCardSample sample;
@@ -107,8 +103,9 @@ float3 sampleSurfaceCacheAtlas(Texture2D<float4> atlas, SamplerState sampler, fl
 }
 
 // UE 5.7.4 LumenSurfaceCacheSampling.ush:258, opaque mesh cards and final lighting.
-void sampleLumenCard(LumenSurfaceCache cache, SurfaceCacheCard card, uint cardIndex, float3 worldPosition,
-    float normalWeight, float surfaceCacheBias, inout LumenCardSampleAccumulator accumulator)
+void sampleLumenCard(LumenSurfaceCache cache, uint tilesPerRow, float2 physicalAtlasSize, float2 invPhysicalAtlasSize,
+    SurfaceCacheCard card, uint cardIndex, float3 worldPosition, float normalWeight, float surfaceCacheBias,
+    inout LumenCardSampleAccumulator accumulator)
 {
     float3 offset = worldPosition - card.origin.xyz;
     float3 cardSpacePosition = float3(dot(offset, card.axisX.xyz), dot(offset, card.axisY.xyz), dot(offset, card.axisZ.xyz));
@@ -118,24 +115,23 @@ void sampleLumenCard(LumenSurfaceCache cache, SurfaceCacheCard card, uint cardIn
     }
 
     cardSpacePosition.xy = clamp(cardSpacePosition.xy, -localExtent.xy, localExtent.xy);
-    LumenCardSample cardSample = computeSurfaceCacheSample(cache, cardIndex, cardSpacePosition.xy, localExtent.xy);
+    LumenCardSample cardSample = computeSurfaceCacheSample(
+        cache.tileResolution, tilesPerRow, physicalAtlasSize, invPhysicalAtlasSize,
+        cardIndex, cardSpacePosition.xy, localExtent.xy);
     float4 texelDepths = cache.depth.GatherRed(cache.sampler, cardSample.physicalAtlasUV);
     float normalizedHitDistance = -(cardSpacePosition.z / localExtent.z) * 0.5f + 0.5f;
     float biasThreshold = surfaceCacheBias / localExtent.z;
-    float biasFalloff = 0.25f * biasThreshold;
-    float4 texelVisibility = 0.0f;
-    for (uint texelIndex = 0u; texelIndex < 4u; ++texelIndex) {
-        if (texelDepths[texelIndex] < 1.0f) {
-            texelVisibility[texelIndex] = 1.0f - saturate(
-                (abs(normalizedHitDistance - texelDepths[texelIndex]) - biasThreshold) / biasFalloff);
-        }
-    }
+    float invBiasFalloff = 1.0f / (0.25f * biasThreshold);
+    float4 texelVisibility = select(
+        texelDepths < 1.0f,
+        1.0f - saturate((abs(normalizedHitDistance - texelDepths) - biasThreshold) * invBiasFalloff),
+        float4(0.0f));
 
     float4 texelWeights = cardSample.texelBilinearWeights * texelVisibility;
-    float cardSampleWeight = normalWeight * dot(texelWeights, 1.0f);
+    float texelWeightSum = dot(texelWeights, 1.0f);
+    float cardSampleWeight = normalWeight * texelWeightSum;
     if (cardSampleWeight > 0.0f) {
-        float texelWeightSum = dot(texelWeights, 1.0f);
-        texelWeights /= texelWeightSum;
+        texelWeights *= (1.0f / texelWeightSum);
         float3 finalLighting = sampleSurfaceCacheAtlas(cache.lighting, cache.sampler, cardSample.physicalAtlasUV, texelWeights);
         accumulator.lightingSum += finalLighting * cardSampleWeight;
         accumulator.sampleWeightSum += cardSampleWeight;
@@ -148,19 +144,6 @@ void sampleLumenCard(LumenSurfaceCache cache, SurfaceCacheCard card, uint cardIn
     }
 }
 
-void sampleLumenCardRange(LumenSurfaceCache cache, uint first, uint end, float3 worldPosition, float3 worldNormal,
-    float surfaceCacheBias, inout LumenCardSampleAccumulator accumulator)
-{
-    for (uint cardIndex = first; cardIndex < end; ++cardIndex) {
-        SurfaceCacheCard card = cache.cards[cardIndex];
-        float normalProjection = dot(worldNormal, card.axisZ.xyz);
-        if (normalProjection > 0.0f) {
-            float normalWeight = normalProjection * normalProjection;
-            sampleLumenCard(cache, card, cardIndex, worldPosition, normalWeight, surfaceCacheBias, accumulator);
-        }
-    }
-}
-
 // UE 5.7.4 LumenSurfaceCacheSampling.ush:476. Baked cards are cardinal in mesh space, so the signed
 // mesh-axis projection uses the card's world-space Z axis, including mirrored instances.
 public void sampleLumenMeshCards(LumenSurfaceCache cache, uint objectId, float3 worldPosition, float3 worldNormal,
@@ -168,36 +151,90 @@ public void sampleLumenMeshCards(LumenSurfaceCache cache, uint objectId, float3 
 {
     uint words, stride;
     cache.scene.GetDimensions(words, stride);
-    uint rangeCount = 0u;
-    if (words >= kLumenCardSceneRangeBase) {
-        if (cache.scene[kLumenCardSceneHeaderWords] == kLumenCardSceneRangeTag) {
-            rangeCount = cache.scene[kLumenCardSceneRangeCount];
-            if (rangeCount > (words - kLumenCardSceneRangeBase) / kLumenCardSceneRangeStride) { rangeCount = 0u; }
-        }
-    }
-    if (rangeCount == 0u) {
-        // The original four-word metadata is also accepted from custom producers.
-        for (uint slot = 0u; slot < cache.cardCount; ++slot) {
-            if (cache.cards[slot].metadata.x == objectId) {
-                sampleLumenCardRange(cache, slot, slot + 1u, worldPosition, worldNormal, surfaceCacheBias, accumulator);
-            }
-        }
-        return;
-    }
 
     uint first = 0u;
-    uint end = rangeCount;
-    while (first < end) {
-        const uint middle = first + (end - first) / 2u;
-        const uint word = kLumenCardSceneRangeBase + middle * kLumenCardSceneRangeStride;
-        if (cache.scene[word] < objectId) { first = middle + 1u; }
-        else { end = middle; }
+    uint end = cache.cardCount;
+    bool filterObjectId = true;
+    uint2 atlasDims = uint2(0u, 0u);
+
+    if (words >= kLumenCardSceneRangeBase && cache.scene[kLumenCardSceneHeaderWords] == kLumenCardSceneRangeTag) {
+        uint rangeCount = cache.scene[kLumenCardSceneRangeCount];
+        if (rangeCount <= (words - kLumenCardSceneRangeBase) / kLumenCardSceneRangeStride) {
+            uint directBase = kLumenCardSceneRangeBase + rangeCount * kLumenCardSceneRangeStride;
+            bool resolvedDirect = false;
+            if (directBase + kLumenCardSceneDirectHeaderWords <= words &&
+                cache.scene[directBase] == kLumenCardSceneDirectTag) {
+                uint directCount = cache.scene[directBase + kLumenCardSceneDirectObjectCountOffset];
+                if (objectId >= directCount) {
+                    return;
+                }
+                uint entryWord = directBase + kLumenCardSceneDirectHeaderWords + objectId;
+                if (entryWord < words) {
+                    uint packed = cache.scene[entryWord];
+                    if (packed == 0u) {
+                        return;
+                    }
+                    if ((packed & kLumenCardSceneDirectMultiRangeBit) == 0u) {
+                        first = packed & 0xffffu;
+                        end = first + ((packed >> 16u) & 0x7fffu);
+                        atlasDims = uint2(
+                            cache.scene[directBase + kLumenCardSceneDirectAtlasWidthOffset],
+                            cache.scene[directBase + kLumenCardSceneDirectAtlasHeightOffset]);
+                        filterObjectId = false;
+                        resolvedDirect = true;
+                    }
+                }
+            }
+
+            if (!resolvedDirect) {
+                if (rangeCount == 0u) {
+                    return;
+                }
+                uint lo = 0u;
+                uint hi = rangeCount;
+                while (lo < hi) {
+                    const uint middle = lo + (hi - lo) / 2u;
+                    const uint word = kLumenCardSceneRangeBase + middle * kLumenCardSceneRangeStride;
+                    if (cache.scene[word] < objectId) { lo = middle + 1u; }
+                    else { hi = middle; }
+                }
+                if (lo >= rangeCount || cache.scene[kLumenCardSceneRangeBase + lo * kLumenCardSceneRangeStride] != objectId) {
+                    return;
+                }
+                const uint firstWord = kLumenCardSceneRangeBase + lo * kLumenCardSceneRangeStride;
+                first = cache.scene[firstWord + 1u];
+                end = cache.scene[firstWord + 2u];
+                filterObjectId = false;
+                for (uint idx = lo + 1u; idx < rangeCount; ++idx) {
+                    const uint word = kLumenCardSceneRangeBase + idx * kLumenCardSceneRangeStride;
+                    if (cache.scene[word] != objectId) { break; }
+                    first = min(first, cache.scene[word + 1u]);
+                    end = max(end, cache.scene[word + 2u]);
+                    filterObjectId = true;
+                }
+            }
+        }
     }
-    for (; first < rangeCount; ++first) {
-        const uint word = kLumenCardSceneRangeBase + first * kLumenCardSceneRangeStride;
-        if (cache.scene[word] != objectId) { break; }
-        sampleLumenCardRange(cache, cache.scene[word + 1u], cache.scene[word + 2u], worldPosition, worldNormal,
-            surfaceCacheBias, accumulator);
+
+    if (atlasDims.x == 0u) {
+        cache.depth.GetDimensions(atlasDims.x, atlasDims.y);
+    }
+    uint tilesPerRow = atlasDims.x / cache.tileResolution;
+    float2 physicalAtlasSize = float2(atlasDims);
+    float2 invPhysicalAtlasSize = 1.0f / physicalAtlasSize;
+
+    // Single unified loop guarantees only one inlined copy of sampleLumenCard to minimize VGPR pressure.
+    for (uint cardIndex = first; cardIndex < end; ++cardIndex) {
+        SurfaceCacheCard card = cache.cards[cardIndex];
+        if (filterObjectId && card.metadata.x != objectId) {
+            continue;
+        }
+        float normalProjection = dot(worldNormal, card.axisZ.xyz);
+        if (normalProjection > 0.0f) {
+            float normalWeight = normalProjection * normalProjection;
+            sampleLumenCard(cache, tilesPerRow, physicalAtlasSize, invPhysicalAtlasSize, card, cardIndex,
+                worldPosition, normalWeight, surfaceCacheBias, accumulator);
+        }
     }
 }
 

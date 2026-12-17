@@ -317,23 +317,39 @@ void gpuDrivenStreamAssetBuildTlasInputMain(
     bool addressValid =
         accelerationStructureReference.x != 0u ||
         accelerationStructureReference.y != 0u;
-    uint visibilityMask = instance.visible != 0u && addressValid ? 0xffu : 0u;
+    // Semantic 8-bit TLAS visibility mask (matches MeshletStreamTlasMask / LumenHWRTInstanceMask):
+    //   0x01 Opaque | 0x02 AlphaMasked | 0x04 AlphaBlend | 0x08 CastShadow | 0x10 Groom | 0x20 DoubleSided.
+    // Standalone runtimes without GPUScene metadata keep 0xff + FORCE_NO_OPAQUE for full compatibility.
+    uint visibilityMask = 0u;
+    uint opacityFlags = 8u; // VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR
+    if (instance.visible != 0u && addressValid) {
+        if (params.gpuSceneInstanceBufferIndexPlusOne != 0u && instance.gpuSceneInstanceIndex != kInvalidClusterIndex) {
+            StructuredBuffer<GPUDrivenPreviewInstance> gpuInstances =
+                resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(params.gpuSceneInstanceBufferIndexPlusOne - 1u));
+            uint coverageFlags = gpuInstances[instance.gpuSceneInstanceIndex].identity.w;
+            bool isBlend = (coverageFlags & kInstanceAlphaBlend) != 0u;
+            bool isMasked = (coverageFlags & kInstanceAlphaMasked) != 0u;
+            if (isBlend) {
+                visibilityMask = 0x04u; // AlphaBlend (hardware-culled from Lumen opaque/masked & shadow queries)
+            } else if (isMasked) {
+                visibilityMask = 0x02u | 0x08u; // AlphaMasked | CastShadow
+            } else {
+                opacityFlags = 4u; // VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR
+                visibilityMask = 0x01u | 0x08u; // Opaque | CastShadow
+            }
+            if ((coverageFlags & kInstanceDoubleSided) != 0u) {
+                visibilityMask |= 0x20u; // DoubleSided
+            }
+        } else {
+            visibilityMask = 0xffu;
+        }
+    }
 
     GPUDrivenStreamAssetTLASInstance output;
     output.transform0 = float4(instance.world0.x, instance.world1.x, instance.world2.x, instance.world3.x);
     output.transform1 = float4(instance.world0.y, instance.world1.y, instance.world2.y, instance.world3.y);
     output.transform2 = float4(instance.world0.z, instance.world1.z, instance.world2.z, instance.world3.z);
     output.customIndexMask = (instanceIndex & 0x00ffffffu) | (visibilityMask << 24u);
-    // Standalone runtimes without GPUScene metadata retain software coverage.
-    uint opacityFlags = 8u; // VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR
-    if (params.gpuSceneInstanceBufferIndexPlusOne != 0u && instance.gpuSceneInstanceIndex != kInvalidClusterIndex) {
-        StructuredBuffer<GPUDrivenPreviewInstance> gpuInstances =
-            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(params.gpuSceneInstanceBufferIndexPlusOne - 1u));
-        uint coverageFlags = gpuInstances[instance.gpuSceneInstanceIndex].identity.w;
-        if ((coverageFlags & (kInstanceAlphaMasked | kInstanceAlphaBlend)) == 0u) {
-            opacityFlags = 4u; // VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR
-        }
-    }
     output.shaderBindingTableFlags = opacityFlags << 24u;
     output.accelerationStructureReferenceLow = accelerationStructureReference.x;
     output.accelerationStructureReferenceHigh = accelerationStructureReference.y;

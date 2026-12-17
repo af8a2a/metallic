@@ -550,7 +550,7 @@ bool LumenSurfaceCachePass::separateLighting() const
     return property != properties().end() && property->is_number_integer() && property->get<double>() > 0.0;
 }
 
-RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileContext&) const
+RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileContext& context) const
 {
     RenderPassReflection reflection;
     const auto layout = readLayout(properties()).value_or(AtlasLayout{});
@@ -646,8 +646,22 @@ RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileCont
         .buffer(layout.capacity() * sizeof(SurfaceCard), sizeof(SurfaceCard)).transferWrite()
         .stageAccess(RenderGraphResourceAccess::BufferStorageRead);
     addAsyncAccess(cardsOut, RenderGraphResourceAccess::BufferStorageRead);
-    const auto metadataWords = objectCardRanges() ? kLumenCardSceneRangeBase + layout.capacity() * kLumenCardSceneRangeStride :
-        kLumenCardSceneHeaderWords;
+    size_t directTableWords = 0;
+    if (objectCardRanges()) {
+        uint32_t directObjectCapacity = kLumenCardSceneDirectDefaultCapacity;
+        if (context.runtimeScene != nullptr) {
+            for (const auto& node : context.runtimeScene->renderNodes()) {
+                const auto objectId = uint32_t(node.object);
+                if (objectId < kLumenCardSceneDirectMaxCapacity) {
+                    directObjectCapacity = std::max(directObjectCapacity, objectId + 1u);
+                }
+            }
+        }
+        directTableWords = kLumenCardSceneDirectHeaderWords + size_t(directObjectCapacity);
+    }
+    const auto metadataWords = objectCardRanges()
+        ? kLumenCardSceneRangeBase + layout.capacity() * kLumenCardSceneRangeStride + directTableWords
+        : kLumenCardSceneHeaderWords;
     reflection.addBufferOutput("scene", "Card count, tile resolution, scene identity and optional object ranges")
         .buffer(metadataWords * sizeof(uint32_t), sizeof(uint32_t)).bufferLayout("u32").transferWrite();
     if (persistentCards()) {
@@ -1616,6 +1630,34 @@ Result<> LumenSurfaceCachePass::execute(RenderGraphExecutionContext& context)
             metadata[kLumenCardSceneRangeCount] = uint32_t(ranges.size());
             for (size_t index = 0; index < ranges.size(); ++index) {
                 std::ranges::copy(ranges[index], metadata.begin() + kLumenCardSceneRangeBase + index * kLumenCardSceneRangeStride);
+            }
+            const size_t directBase = kLumenCardSceneRangeBase + ranges.size() * kLumenCardSceneRangeStride;
+            uint32_t directObjectCount = 0;
+            bool directObjectIdOverflow = false;
+            for (const auto& range : ranges) {
+                if (range[0] >= kLumenCardSceneDirectMaxCapacity) {
+                    directObjectIdOverflow = true;
+                    break;
+                }
+                directObjectCount = std::max(directObjectCount, range[0] + 1u);
+            }
+            if (!directObjectIdOverflow &&
+                directBase + kLumenCardSceneDirectHeaderWords + size_t(directObjectCount) <= metadata.size()) {
+                metadata[directBase] = kLumenCardSceneDirectTag;
+                metadata[directBase + kLumenCardSceneDirectObjectCountOffset] = directObjectCount;
+                metadata[directBase + kLumenCardSceneDirectAtlasWidthOffset] = layout_.edge;
+                metadata[directBase + kLumenCardSceneDirectAtlasHeightOffset] = layout_.edge;
+                for (const auto& range : ranges) {
+                    const uint32_t object = range[0];
+                    const uint32_t first = range[1];
+                    const uint32_t count = range[2] - range[1];
+                    uint32_t& slot = metadata[directBase + kLumenCardSceneDirectHeaderWords + object];
+                    if (slot != 0u || first > 0xffffu || count == 0u || count > 0x7fffu) {
+                        slot = kLumenCardSceneDirectMultiRangeBit;
+                    } else {
+                        slot = first | (count << 16u);
+                    }
+                }
             }
         }
         auto cardsBuffer = upload(*device_, std::as_bytes(std::span(geometry.cards)), BufferUsageBits::TransferSource);
