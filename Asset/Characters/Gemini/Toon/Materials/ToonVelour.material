@@ -8,7 +8,7 @@
     "alphaMode": "opaque"
   },
   "parameters": {
-    "normalScale": 0.46,
+    "normalScale": 0.56,
     "occlusionStrength": 0.82,
     "ior": 1.45
   },
@@ -16,7 +16,7 @@
     "baseColorTexture": "asset://Characters/Gemini/Textures/Velour_Albedo.jpg",
     "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/Velour_ORM.png",
     "occlusionTexture": "asset://Characters/Gemini/Textures/Velour_ORM.png",
-    "normalTexture": "asset://Characters/Gemini/Textures/Velour_Normal.png"
+    "normalTexture": "asset://Characters/Gemini/Toon/Textures/ToonTwill_Normal.png"
   },
   "valueParameters": {
     "0": [

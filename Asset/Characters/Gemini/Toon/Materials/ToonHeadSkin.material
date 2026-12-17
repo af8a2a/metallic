@@ -8,12 +8,12 @@
     "alphaMode": "opaque"
   },
   "parameters": {
-    "normalScale": 0.14,
+    "normalScale": 0.04,
     "occlusionStrength": 0.22,
     "ior": 1.45
   },
   "resources": {
-    "baseColorTexture": "asset://Characters/Gemini/Textures/HeadSkin_Albedo.jpg",
+    "baseColorTexture": "asset://Characters/Gemini/Toon/Textures/ToonHeadSkin_Albedo.png",
     "metallicRoughnessTexture": "asset://Characters/Gemini/Textures/HeadSkin_ORM.png",
     "occlusionTexture": "asset://Characters/Gemini/Textures/HeadSkin_ORM.png",
     "normalTexture": "asset://Characters/Gemini/Textures/HeadSkin_Normal.png",

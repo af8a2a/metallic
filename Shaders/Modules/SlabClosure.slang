@@ -527,12 +527,14 @@ public struct PreparedSingleSlab
         if (specWeight > 1e-4 && hLen2 > 1e-12) {
             float3 h = hSum * rsqrt(hLen2);
             if (stylizedMode < 0.0) {
-                // Real-time view-driven dual-band Kajiya-Kay angel ring with per-strand zigzag tangent shift (auxParam0).
+                // GFL2-inspired matte-velvet anime hair with delicate broken fine-needle brushstroke highlights (auxParam0).
+                // Eliminates glossy plastic cylinder glare while preserving a graceful view-driven silk arch across the crown/bangs.
                 float angelStrength = saturate(-stylizedMode);
                 float3 hairDir = bitangentWS;
                 float strandShift = auxParam0 - 0.5;
-                float shift1 = -0.32 + 0.24 * ndv + strandShift * 0.48;
-                float shift2 = -0.04 + 0.16 * ndv + strandShift * 0.30;
+                float needleBreak = smoothstep(0.32, 0.74, auxParam0);
+                float shift1 = -0.30 + 0.22 * ndv + strandShift * 0.56;
+                float shift2 = -0.02 + 0.14 * ndv + strandShift * 0.34;
                 float3 t1 = normalize(hairDir + normalWS * shift1);
                 float3 t2 = normalize(hairDir + normalWS * shift2);
                 float th1 = dot(t1, h);
@@ -540,25 +542,26 @@ public struct PreparedSingleSlab
                 float sinTH1 = sqrt(max(1.0 - th1 * th1, 0.0));
                 float sinTH2 = sqrt(max(1.0 - th2 * th2, 0.0));
 
-                float exp1 = lerp(260.0, 56.0, roughness);
-                float exp2 = lerp(74.0, 18.0, roughness);
+                // Tight slender needle arch even at matte-velvet roughness (0.55..0.72)
+                float exp1 = lerp(220.0, 92.0, roughness);
+                float exp2 = lerp(76.0, 26.0, roughness);
                 float rawRing1 = pow(sinTH1, exp1);
                 float rawRing2 = pow(sinTH2, exp2);
-                // Crisp stepped anime angel-ring silhouette + bright silk core (avoids broad plastic cylinder glare)
-                float crispRing1 = smoothstep(0.46, 0.68, rawRing1) * 0.62 + smoothstep(0.76, 0.88, rawRing1) * 0.38;
-                // Chromatic secondary orchid-violet halo ribbon shifted below primary arch
-                float chromaRing2 = smoothstep(0.30, 0.68, rawRing2) * 0.34;
-                float litGate = smoothstep(0.04, 0.32, ndl) * smoothstep(0.16, 0.44, ndv);
+                // Delicate broken fine needle strokes (soft GFL2 painted luster, never hard plastic slabs)
+                float fineNeedles = smoothstep(0.42, 0.72, rawRing1) * (0.28 + 0.72 * needleBreak);
+                float needleTip   = smoothstep(0.74, 0.90, rawRing1) * needleBreak * 0.42;
+                float softHalo2   = smoothstep(0.28, 0.72, rawRing2) * 0.26;
+                float litGate = smoothstep(0.06, 0.36, ndl) * smoothstep(0.18, 0.46, ndv);
 
-                float e1 = crispRing1 * 0.44 * specWeight * angelStrength * litGate;
-                float e2 = chromaRing2 * 0.24 * specWeight * angelStrength * litGate;
-                float3 ring1Tint = lerp(baseAlbedo * 0.28 + float3(0.72), rimCol, 0.62);
-                float3 ring2Tint = lerp(termTint, rimCol, 0.38);
-                float3 ringTotal = ring1Tint * (e1 / (1.0 + 0.52 * e1)) + ring2Tint * (e2 / (1.0 + 0.65 * e2));
+                float e1 = (fineNeedles * 0.31 + needleTip * 0.20) * specWeight * angelStrength * litGate;
+                float e2 = softHalo2 * 0.16 * specWeight * angelStrength * litGate;
+                float3 ring1Tint = lerp(baseAlbedo * 0.44 + float3(0.56), rimCol, 0.55);
+                float3 ring2Tint = lerp(termTint, rimCol, 0.46);
+                float3 ringTotal = ring1Tint * (e1 / (1.0 + 0.65 * e1)) + ring2Tint * (e2 / (1.0 + 0.75 * e2));
 
-                // Subtle backlit strand translucency along grazing back-hair tips
-                float backScatter = smoothstep(-0.75, 0.35, dot(-woWS, wiWS)) * pow(1.0 - ndv, 2.2);
-                float3 tipGlow = lerp(baseAlbedo, termTint, 0.55) * (backScatter * 0.14 * angelStrength);
+                // Subtle airy backlit strand edge glow along flowing back hair
+                float backScatter = smoothstep(-0.75, 0.35, dot(-woWS, wiWS)) * pow(1.0 - ndv, 2.3);
+                float3 tipGlow = lerp(baseAlbedo, termTint, 0.50) * (backScatter * 0.11 * angelStrength);
                 outRadiance += (ringTotal + tipGlow) / kSlabPi;
             } else if (stylizedMode > 0.965) {
                 // Faceted Anime Gem / Pearl: opposite-facet internal caustic glow + diamond-hard specular cutout

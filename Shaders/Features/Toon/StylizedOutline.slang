@@ -84,12 +84,13 @@ void evaluateDepthOffsetBladeRim(
     }
     outCoolRatio = saturate(backGate / max(keyGate + backGate, 1e-4));
 
-    // Semantic class rim scaling: crisp hero blade on hair/cloth/shoulders, delicate rim on face.
+    // Semantic class rim scaling: crisp hero blade on hair/cloth/shoulders; keep front FaceSkin chin
+    // framed by crisp dark GFL2 ink outline rather than a bright white border (allow delicate side-profile rim).
     bool isFaceSkin = (centerClass == kToonSurfaceClassFaceSkin);
     bool isBodySkin = (centerClass == kToonSurfaceClassBodySkin);
     float groupRimScale = 1.00;
     if (isFaceSkin) {
-        groupRimScale = saturate(p.rimParams.z);
+        groupRimScale = saturate(p.rimParams.z) * smoothstep(0.42, 0.74, nScreenLen);
     } else if (isBodySkin) {
         groupRimScale = 0.88;
     } else if (centerGroup == kToonOutlineGroupHair) {
@@ -222,19 +223,19 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     bool isBodySkin = (centerClass == kToonSurfaceClassBodySkin);
     if (isFaceSkin) {
         groupWidthScale = faceWidthScale;
-        groupOpacityScale = 0.78;
-    } else if (isBodySkin) {
-        groupWidthScale = lerp(faceWidthScale, 1.0, 0.62);
-        groupOpacityScale = 0.88;
-    } else if (centerGroup == kToonOutlineGroupMetal) {
-        groupWidthScale = 0.64;
-        groupOpacityScale = 0.72;
-    } else if (centerGroup == kToonOutlineGroupFur) {
-        groupWidthScale = 0.82;
-        groupOpacityScale = 0.84;
-    } else if (centerGroup == kToonOutlineGroupHair) {
-        groupWidthScale = 0.96;
         groupOpacityScale = 0.96;
+    } else if (isBodySkin) {
+        groupWidthScale = lerp(faceWidthScale, 1.0, 0.68);
+        groupOpacityScale = 0.92;
+    } else if (centerGroup == kToonOutlineGroupMetal) {
+        groupWidthScale = 0.72;
+        groupOpacityScale = 0.82;
+    } else if (centerGroup == kToonOutlineGroupFur) {
+        groupWidthScale = 0.86;
+        groupOpacityScale = 0.88;
+    } else if (centerGroup == kToonOutlineGroupHair) {
+        groupWidthScale = 1.00;
+        groupOpacityScale = 1.00;
     }
 
     float targetWidthPx = clamp(baseWidthPx * distScale * groupWidthScale, minWidthPx, maxWidthPx);
@@ -335,10 +336,10 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
                 float dz = zN - zC;
                 float stepDistPx = kDirLen[i] * float(stepMul);
                 float expectedSlopeDz = stepDistPx * mPerPx * tanGrazing * 1.50;
-                float classDepthMul = isFaceSkin ? 1.30 : (centerGroup == kToonOutlineGroupHair ? 0.85 : 1.0);
-                float dThresh = max(depthThreshRel * zC * classDepthMul, expectedSlopeDz + 0.0070);
+                float classDepthMul = isFaceSkin ? 1.02 : (centerGroup == kToonOutlineGroupHair ? 0.82 : 0.94);
+                float dThresh = max(depthThreshRel * zC * classDepthMul, expectedSlopeDz + 0.0065);
                 if (dz > dThresh) {
-                    dEdge = smoothstep(dThresh, dThresh * 2.0, dz);
+                    dEdge = smoothstep(dThresh, dThresh * 1.90, dz);
                     if (nGroup == kToonOutlineGroupDisabled && dz > 0.18) {
                         silhouetteBoost = max(silhouetteBoost, dEdge * ringWeight);
                     }
@@ -349,15 +350,15 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
             float gEdge = 0.0;
             if (nGroup != centerGroup && !isExemptFaceFeature(nClass)) {
                 if (zN >= zC - 0.004 || nGroup == kToonOutlineGroupDisabled) {
-                    float seamMul = (nGroup == kToonOutlineGroupDisabled) ? 0.96 : 0.78;
+                    float seamMul = (nGroup == kToonOutlineGroupDisabled) ? 0.98 : 0.84;
                     if (isFaceSkin && nClass == kToonSurfaceClassHairBangs) {
-                        seamMul = 0.42;
+                        seamMul = 0.24;
                     }
                     gEdge = seamMul;
                 }
             }
 
-            // 3. Sharp Geometric Normal Crease Edge (Hair/Cloth pleats only; OFF on skin/metal/fur)
+            // 3. Sharp Geometric Normal Crease Edge (GFL2 cloth folds & hair-lock ridges; OFF on skin/metal/fur)
             float nEdge = 0.0;
             if (allowNormalCrease && ring == 0 && nGroup == centerGroup && nRevZ > 0.0 && abs(zN - zC) < 0.025) {
                 float3 nN = resolveUniform(p.sceneNormal).Load(int3(nPx, 0)).xyz;
@@ -366,7 +367,7 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
                     nN *= rsqrt(nNLen2);
                     float nDiff = 1.0 - dot(nC, nN);
                     if (nDiff > normalThresh) {
-                        nEdge = smoothstep(normalThresh, normalThresh * 1.85, nDiff) * 0.64;
+                        nEdge = smoothstep(normalThresh, normalThresh * 1.75, nDiff) * 0.84;
                     }
                 }
             }
