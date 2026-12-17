@@ -72,8 +72,16 @@ public:
     Result<> execute(RenderGraphExecutionContext& context) override;
     bool supportsFrameOverlap() const override { return true; }
     bool supportsExternalFrameOverlap() const override { return false; }
+    bool supportsAsyncQueue() const override { return asyncCompute(); }
+    QueueType queueType() const override { return asyncCompute() ? QueueType::Compute : QueueType::Graphics; }
 
 private:
+    bool asyncCompute() const
+    {
+        const auto prop = properties().find("asyncCompute");
+        return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
+    }
+
     bool usesCompositedHistory() const
     {
         const auto source = properties().find("historySource");
@@ -122,6 +130,11 @@ Result<> LumenScreenTraceSetupPass::compile(const RenderGraphCompileContext& con
     const auto dynamic = properties().find("dynamicReprojection");
     if (dynamic != properties().end() && !dynamic->is_boolean()) {
         log = "Lumen screen trace dynamicReprojection must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto asyncProp = properties().find("asyncCompute");
+    if (asyncProp != properties().end() && !asyncProp->is_boolean()) {
+        log = "Lumen screen trace asyncCompute must be a boolean";
         return makeError(Error::InvalidArgument);
     }
     const auto source = properties().find("historySource");

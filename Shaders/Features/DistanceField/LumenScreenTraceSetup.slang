@@ -9,6 +9,7 @@ using Metallic.Lumen;
 
 typealias ScreenTraceDepthImage = _Texture<float, __Shape2D, 0, 0, 0, 1, 0, 0, 6>;
 typealias ScreenTraceColorImage = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 1>;
+typealias ScreenTraceHistoryColorImage = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
 
 struct LumenScreenTraceSetupParams
 {
@@ -21,7 +22,7 @@ struct LumenScreenTraceSetupParams
     ResourceHandle<ScreenTraceDepthImage> previousDepth;
     ResourceHandle<ScreenTraceColorImage> previousColor;
     ResourceHandle<ScreenTraceDepthImage> currentDepth;
-    ResourceHandle<ScreenTraceColorImage> currentColor;
+    ResourceHandle<ScreenTraceHistoryColorImage> currentColor;
     ResourceHandle<RWStructuredBuffer<float>> closestHZB;
     ResourceHandle<RWStructuredBuffer<LumenScreenTraceView>> view;
     uint writeCurrentHistory;
@@ -57,7 +58,8 @@ void lumenScreenTraceSetupMain(uint3 dispatch : SV_DispatchThreadID)
     resolveUniform(params.previousColor)[dispatch.xy] = previousColor;
     if (params.writeCurrentHistory != 0u) {
         resolveUniform(params.currentDepth)[dispatch.xy] = depth;
-        resolveUniform(params.currentColor)[dispatch.xy] = resolveUniform(params.color).Load(pixel);
+        const float4 curColor = resolveUniform(params.color).Load(pixel);
+        resolveUniform(params.currentColor)[dispatch.xy] = float4(min(curColor.rgb, 65000.0f), curColor.a);
     }
     resolveUniform(params.closestHZB)[dispatch.y * extent.x + dispatch.x] = depth;
     if (all(dispatch.xy == 0u)) {

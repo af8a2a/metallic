@@ -222,29 +222,33 @@ public float restirShiftSample(
         return 1.0f;
     }
 
-    float3 hitPos = srcPos + srcSample.rayDirection * srcSample.hitDistance;
-    float3 hitToSrc = srcPos - hitPos;
-    float3 hitToDst = dstPos - hitPos;
-    float distSrcSq = dot(hitToSrc, hitToSrc);
-    float distDstSq = dot(hitToDst, hitToDst);
-    if (distSrcSq <= 1e-8f || distDstSq <= 1e-8f) {
+    const float srcDist = srcSample.hitDistance;
+    if (srcDist <= 1e-4f) {
+        return 0.0f;
+    }
+    const float cosSrc = -dot(srcSample.hitNormal, srcSample.rayDirection);
+    if (cosSrc <= 1e-4f) {
         return 0.0f;
     }
 
-    float invDistSrc = rsqrt(distSrcSq);
-    float invDistDst = rsqrt(distDstSq);
-    float3 shiftedDir = -hitToDst * invDistDst;
+    const float3 hitToDst = (dstPos - srcPos) - srcSample.rayDirection * srcDist;
+    const float distDstSq = dot(hitToDst, hitToDst);
+    if (distDstSq <= 1e-8f) {
+        return 0.0f;
+    }
+
+    const float invDistDst = rsqrt(distDstSq);
+    const float3 shiftedDir = -hitToDst * invDistDst;
     if (dot(dstNormal, shiftedDir) <= 1e-4f) {
         return 0.0f;
     }
 
-    float cosSrc = dot(srcSample.hitNormal, hitToSrc * invDistSrc);
-    float cosDst = dot(srcSample.hitNormal, hitToDst * invDistDst);
-    if (cosSrc <= 1e-4f || cosDst <= 1e-4f) {
+    const float cosDst = -dot(srcSample.hitNormal, shiftedDir);
+    if (cosDst <= 1e-4f) {
         return 0.0f;
     }
 
-    float jacobian = (cosDst * distSrcSq) / (cosSrc * distDstSq);
+    const float jacobian = (cosDst * (srcDist * srcDist)) / (cosSrc * distDstSq);
     if (!isfinite(jacobian) || jacobian < kRestirJacobianMin || jacobian > kRestirJacobianMax) {
         return 0.0f;
     }
@@ -309,34 +313,46 @@ public struct RestirPairwiseCombiner
         // 1) Canonical sample shifted to neighbor domain -> accumulates canonical MIS weight m_{c,i}.
         if (canonicalPHat > 0.0f && canonical.W > 0.0f) {
             LumenReSTIRSample shiftedCanonical;
-            float jCtoN = restirShiftSample(neighborPos, neighborNormal, centerPos, canonical.sample, shiftedCanonical);
-            float pHatAtNeighborFromCanonical = jCtoN > 0.0f
-                ? restirTargetPdf(neighborNormal, shiftedCanonical.rayDirection, shiftedCanonical.outgoingRadiance) * jCtoN
-                : 0.0f;
-            float denomC = mcScaled * canonicalPHat + mi * pHatAtNeighborFromCanonical;
-            float misC = denomC > 0.0f ? (invValidCount * (mcScaled * canonicalPHat) / denomC) : invValidCount;
+            const float jCtoN = restirShiftSample(neighborPos, neighborNormal, centerPos, canonical.sample, shiftedCanonical);
+            float pHatAtNeighborFromCanonical = 0.0f;
+            if (jCtoN > 0.0f) {
+                const float canonicalLuma = Metallic.WorkingColor::luminance(max(canonical.sample.outgoingRadiance, float3(0.0f)));
+                pHatAtNeighborFromCanonical = canonicalLuma * max(dot(neighborNormal, shiftedCanonical.rayDirection), 0.0f) * jCtoN;
+            }
+            const float denomC = mcScaled * canonicalPHat + mi * pHatAtNeighborFromCanonical;
+            const float misC = denomC > 0.0f ? (invValidCount * (mcScaled * canonicalPHat) / denomC) : invValidCount;
             canonicalMisWeight += misC;
         } else {
             canonicalMisWeight += invValidCount;
         }
 
         // 2) Neighbor sample shifted to center domain -> stream into RIS with weight m_i * pHat_{c<-i} * W_i.
-        float pHatNeighbor = restirTargetPdf(neighborNormal, neighbor.sample.rayDirection, neighbor.sample.outgoingRadiance);
-        if (pHatNeighbor <= 0.0f || neighbor.W <= 0.0f) {
+        if (neighbor.W <= 0.0f) {
             return false;
         }
-        float jNtoC = restirShiftSample(centerPos, centerNormal, neighborPos, neighbor.sample, shiftedFromNeighbor);
+        const float neighborLuma = Metallic.WorkingColor::luminance(max(neighbor.sample.outgoingRadiance, float3(0.0f)));
+        if (!(isfinite(neighborLuma) && neighborLuma > 0.0f)) {
+            return false;
+        }
+        const float cosN = dot(neighborNormal, neighbor.sample.rayDirection);
+        if (cosN <= 1e-5f) {
+            return false;
+        }
+        const float pHatNeighbor = neighborLuma * cosN;
+        const float jNtoC = restirShiftSample(centerPos, centerNormal, neighborPos, neighbor.sample, shiftedFromNeighbor);
         if (jNtoC <= 0.0f) {
             return false;
         }
-        pHatAtCenterFromNeighbor = restirTargetPdf(centerNormal, shiftedFromNeighbor.rayDirection, shiftedFromNeighbor.outgoingRadiance) * jNtoC;
+        // restirShiftSample already guarantees dot(centerNormal, shiftedFromNeighbor.rayDirection) > 1e-4.
+        const float pHatAtCenterUnjacobianed = neighborLuma * dot(centerNormal, shiftedFromNeighbor.rayDirection);
+        pHatAtCenterFromNeighbor = pHatAtCenterUnjacobianed * jNtoC;
         if (pHatAtCenterFromNeighbor <= 0.0f) {
             return false;
         }
 
-        float denomN = mi * pHatNeighbor + mcScaled * pHatAtCenterFromNeighbor;
-        float misN = denomN > 0.0f ? (invValidCount * (mi * pHatNeighbor) / denomN) : 0.0f;
-        float wNew = misN * pHatAtCenterFromNeighbor * neighbor.W;
+        const float denomN = mi * pHatNeighbor + mcScaled * pHatAtCenterFromNeighbor;
+        const float misN = denomN > 0.0f ? (invValidCount * (mi * pHatNeighbor) / denomN) : 0.0f;
+        const float wNew = misN * pHatAtCenterFromNeighbor * neighbor.W;
         if (!(isfinite(wNew) && wNew > 0.0f)) {
             return false;
         }
@@ -344,8 +360,8 @@ public struct RestirPairwiseCombiner
         wSum += wNew;
         if (uRand * wSum < wNew) {
             selectedSample = shiftedFromNeighbor;
-            // Store un-Jacobian'd pHat in center domain for final W = wSum / pHat_c(y_sel).
-            selectedPHat = restirTargetPdf(centerNormal, shiftedFromNeighbor.rayDirection, shiftedFromNeighbor.outgoingRadiance);
+            // Reuse un-Jacobian'd pHat in center domain for final W = wSum / pHat_c(y_sel).
+            selectedPHat = pHatAtCenterUnjacobianed;
             selectedFromNeighbor = true;
             return true;
         }

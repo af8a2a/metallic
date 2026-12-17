@@ -46,7 +46,8 @@
             }},
         {"id": 7, "name": "ScreenTrace", "type": "LumenScreenTraceSetupPass", "position": {"x": 680, "y": -140},
             "properties": {
-                "historySource": "composited", "historyProducer": "Temporal", "dynamicReprojection": true
+                "historySource": "composited", "historyProducer": "Temporal", "dynamicReprojection": true,
+                "asyncCompute": true
             }},
         {"id": 8, "name": "Gather", "type": "LumenReSTIRGatherPass", "position": {"x": 990, "y": 140},
             "properties": {
@@ -55,13 +56,15 @@
                 "spatialVisibility": "hwrtFinal", "upsampleMethod": "spiral", "upsampleNumSamples": 12,
                 "radianceCache": false, "dynamicReprojection": true, "fastLightingUpdate": true,
                 "roughSpecular": true, "exportIndirectDiffuse": false, "exportIndirectIrradiance": true, "exportColor": false,
-                "exportResolveVariance": true,
+                "exportResolveVariance": true, "asyncOverlap": true,
                 "hardwareAlphaTest": true, "hitLighting": true
             }},
         {"id": 9, "name": "Temporal", "type": "LumenTemporalGatherPass", "position": {"x": 1310, "y": 140},
             "properties": {
                 "publishScreenTraceHistory": true, "dynamicReprojection": true, "fastLightingUpdate": true,
                 "maxFramesAccumulated": 16, "stochasticHistoryQuantization": true, "roughSpecular": true,
+                "composeReflections": true, "exportRoughSpecular": false, "exportDiagnostics": false,
+                "asyncOverlap": true,
                 "historyFix": true, "neighborhoodClamp": true,
                 "neighborhoodClampGamma": 1.5, "varianceGuidedBilateral": true
             }},
@@ -71,19 +74,15 @@
                 "hitLighting": true, "hitLightingRoughnessThreshold": 0.2,
                 "maxTraceDistance": 40, "dynamicReprojection": true,
                 "screenTraces": true, "classifiedTracing": true, "traceOnly": true,
-                "downsampleFactor": 2, "heightFog": true,
+                "downsampleFactor": 2, "asyncCompute": true, "heightFog": true,
                 "allowPhysicalAtmosphere": true, "maxRayIntensity": 40000
-            }},
-        {"id": 19, "name": "ReflectionComposite", "type": "LumenReflectionCompositePass", "position": {"x": 1630, "y": 140},
-            "properties": {
-                "roughSpecular": true
             }},
         {"id": 18, "name": "CloudView", "type": "VolumetricCloudViewPass", "position": {"x": 1970, "y": 140},
             "properties": {"distanceToSampleMaxCountKm": 0.6}},
         {"id": 15, "name": "TranslucencyVolume", "type": "LumenTranslucencyVolumePass", "position": {"x": 1060, "y": 800},
             "properties": {
                 "gridPixelSize": 32, "endDistanceMeters": 80,
-                "hardwareRayTracing": true, "hardwareAlphaTest": true
+                "hardwareRayTracing": true, "hardwareAlphaTest": true, "asyncCompute": true
             }},
         {"id": 16, "name": "Fog", "type": "VolumetricFogPass", "position": {"x": 1740, "y": 800},
             "properties": {
@@ -161,12 +160,9 @@
         {"id": 52, "src": "ScreenTrace.previousDepth", "dst": "Reflections.previousDepth"},
         {"id": 53, "src": "ScreenTrace.previousColor", "dst": "Reflections.previousColor"},
         {"id": 54, "src": "ScreenTrace.traceView", "dst": "Reflections.traceView"},
-        {"id": 55, "src": "Temporal.color", "dst": "ReflectionComposite.sceneColor"},
-        {"id": 56, "src": "Temporal.roughSpecular", "dst": "ReflectionComposite.roughSpecular"},
-        {"id": 57, "src": "Reflections.bilateralReflections", "dst": "ReflectionComposite.bilateralReflections"},
-        {"id": 58, "src": "Deferred.lumenPosition", "dst": "ReflectionComposite.position"},
-        {"id": 59, "src": "Deferred.lumenSpecular", "dst": "ReflectionComposite.specular"},
-        {"id": 60, "src": "ReflectionComposite.color", "dst": "CloudView.sceneColor"},
+        {"id": 57, "src": "Reflections.bilateralReflections", "dst": "Temporal.bilateralReflections"},
+        {"id": 59, "src": "Deferred.lumenSpecular", "dst": "Temporal.specular"},
+        {"id": 60, "src": "Temporal.color", "dst": "CloudView.sceneColor"},
         {"id": 61, "src": "VBuffer.depth", "dst": "CloudView.depth"},
         {"id": 62, "src": "VBuffer.rasterInfo", "dst": "CloudView.rasterInfo"},
         {"id": 63, "src": "Deferred.cameraAerial", "dst": "CloudView.cameraAerial"},

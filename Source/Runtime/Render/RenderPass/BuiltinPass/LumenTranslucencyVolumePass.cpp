@@ -23,7 +23,8 @@ uint32_t gridSliceCount(float nearMetres, float farMetres)
 
 class LumenTranslucencyVolumePass final : public ComputePass {
 public:
-    QueueType queueType() const override { return QueueType::Graphics; }
+    bool supportsAsyncQueue() const override { return optionEnabled("asyncCompute"); }
+    QueueType queueType() const override { return optionEnabled("asyncCompute") ? QueueType::Compute : QueueType::Graphics; }
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo"},
@@ -59,6 +60,8 @@ public:
         hwrtSetting.rebuildGraph = true;
         auto alphaTestSetting = runtimeBoolSetting("hardwareAlphaTest", "HWRT alpha test", false, true);
         alphaTestSetting.rebuildGraph = true;
+        auto asyncSetting = runtimeBoolSetting("asyncCompute", "Async compute queue", false, true);
+        asyncSetting.rebuildGraph = true;
         return {runtimeIntSetting("gridPixelSize", "Pixels per GI cell", 32, 1, 128),
             runtimeFloatSetting("endDistanceMeters", "GI volume distance (m)", 80.0f, 0.01f, 1000.0f),
             runtimeFloatSetting("maxRayIntensity", "Maximum ray intensity", 20.0f, 0.0f, 65504.0f),
@@ -70,7 +73,8 @@ public:
             temporalSetting,
             runtimeFloatSetting("historyWeight", "Temporal history weight", 0.9f, 0.0f, 0.99f, true),
             hwrtSetting,
-            alphaTestSetting};
+            alphaTestSetting,
+            asyncSetting};
     }
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override;
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override;
@@ -135,11 +139,12 @@ Result<> LumenTranslucencyVolumePass::prepare(const RenderGraphCompileContext& c
         !validateBool("temporalReprojection") ||
         !validateFloat("historyWeight", 0.0, 0.99) ||
         !validateBool("hardwareRayTracing") ||
-        !validateBool("hardwareAlphaTest")) {
+        !validateBool("hardwareAlphaTest") ||
+        !validateBool("asyncCompute")) {
         log = "LumenTranslucencyVolumePass requires a device, graphics queue, gridPixelSize in [1,128], "
             "endDistanceMeters in [0.01,1000], maxRayIntensity in [0,65504], radianceCacheClipmapBias in [0,5], "
             "skylightLeaking in [0,1], fullSkylightLeakingDistanceMeters in [0.01,1000], historyWeight in [0,0.99], "
-            "and boolean hardwareRayTracing/hardwareAlphaTest";
+            "and boolean hardwareRayTracing/hardwareAlphaTest/asyncCompute";
         return makeError(Error::InvalidArgument);
     }
     const bool hwrt = optionEnabled("hardwareRayTracing");
@@ -257,7 +262,8 @@ Result<> LumenTranslucencyVolumePass::compile(const RenderGraphCompileContext& c
     if (auto r = kernel("filterY", filterY_); !r) { return r; }
     if (auto r = kernel("filterZ", filterZ_); !r) { return r; }
     if (auto r = kernel("integrateVolume", integrate_); !r) { return r; }
-    auto noise = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Vec2, log);
+    Queue* computeConsumer = optionEnabled("asyncCompute") ? device_->getQueue(QueueType::Compute) : nullptr;
+    auto noise = loadLumenBlueNoise(*device_, *context.graphicsQueue, LumenBlueNoise::Vec2, log, computeConsumer);
     if (!noise) { return makeError(noise.error()); }
     blueNoise_ = std::move(*noise);
     if (auto r = history_.initialize(*device_); !r) { return r; }
@@ -415,6 +421,9 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
         const auto prepareHistory = [&](const char* name) {
             auto desc = extent;
             desc.usage = TextureUsageBits::Storage | TextureUsageBits::Sampled;
+            desc.queueAccess = optionEnabled("asyncCompute")
+                ? (QueueAccessBits::Graphics | QueueAccessBits::Compute)
+                : QueueAccessBits::Graphics;
             return history_.ensureTexture(name, desc, {.format = desc.format});
         };
         if (auto r = prepareHistory("ambient"); !r) { return r; }

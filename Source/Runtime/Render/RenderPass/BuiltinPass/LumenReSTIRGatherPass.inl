@@ -722,6 +722,7 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
     const uint32_t validateN = readValidateEveryNFrames();
     const uint32_t visMode = parseRestirVisibilityMode(properties());
     const uint32_t upMethod = parseRestirUpsampleMethod(properties());
+    const uint32_t upSamples = std::clamp(properties().value("upsampleNumSamples", 12u), 1u, 16u);
     const bool tempResample = optionEnabled("temporalResampling", true);
     const bool dynReproj = optionEnabled("dynamicReprojection", false);
     const bool fastUpdate = optionEnabled("fastLightingUpdate", false);
@@ -743,6 +744,7 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
 
     if (!initialSampleKernel_.valid() || ds != downsampleFactor_ || passes != numSpatialPasses_ ||
         validateN != validateEveryNFrames_ || visMode != spatialVisibilityMode_ || upMethod != upsampleMethod_ ||
+        upSamples != upsampleNumSamples_ ||
         tempResample != temporalResampling_ || dynReproj != dynamicReprojection_ || fastUpdate != fastLightingUpdate_ ||
         roughSpec != roughSpecular_ || expDiff != exportIndirectDiffuse_ || expIrr != exportIndirectIrradiance_ ||
         expColor != exportColor_ || expVar != exportResolveVariance_ ||
@@ -967,14 +969,30 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
         if (auto r = compileHwrtStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResampleHwrt",
                 spatialHwrtAbi, spatialHwrtDefines, spatialHwrtCapabilities, spatialResampleHwrtKernel_); !r) { return r; }
     }
+    const uint32_t effectiveUpsampleMethod =
+        (downsampleFactor_ == 1u && upsampleMethod_ != kRestirUpsampleSpiral) ? kRestirUpsamplePassthrough : upsampleMethod_;
+    const char* upsampleMethodStr = effectiveUpsampleMethod == kRestirUpsampleJitteredBilinear ? "0"
+        : (effectiveUpsampleMethod == kRestirUpsampleSpiral ? "1" : "2");
+    const std::string upsampleNumTapsStr = std::to_string(upsampleNumSamples_);
+    std::vector<SlangMacroDefine> upsampleDefines{
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_METHOD", upsampleMethodStr},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_NUM_TAPS", upsampleNumTapsStr.c_str()},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_ROUGH_SPEC", roughSpecular_ ? "1" : "0"},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_DIFFUSE", exportIndirectDiffuse_ ? "1" : "0"},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_IRRADIANCE", exportIndirectIrradiance_ ? "1" : "0"},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_COLOR", exportColor_ ? "1" : "0"},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_VARIANCE", exportResolveVariance_ ? "1" : "0"},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_DEBUG", exportDebug_ ? "1" : "0"},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_FAST_UPDATE", fastLightingUpdate_ ? "1" : "0"},
+    };
     if (exportNRDInputs_) {
-        static constexpr std::array nrdDefines{SlangMacroDefine{"METALLIC_LUMEN_RESTIR_EXPORT_NRD", "1"}};
+        upsampleDefines.push_back({"METALLIC_LUMEN_RESTIR_EXPORT_NRD", "1"});
         if (auto r = compilePureComputeStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrateNRD",
-                parameterAbi<LumenReSTIRUpsampleNRDParams>(kLumenReSTIRUpsampleNRDABI), nrdDefines, upsampleKernel_); !r) {
+                parameterAbi<LumenReSTIRUpsampleNRDParams>(kLumenReSTIRUpsampleNRDABI), upsampleDefines, upsampleKernel_); !r) {
             return r;
         }
     } else if (auto r = compilePureComputeStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrate",
-            parameterAbi<LumenReSTIRUpsampleParams>(kLumenReSTIRUpsampleABI), {}, upsampleKernel_); !r) {
+            parameterAbi<LumenReSTIRUpsampleParams>(kLumenReSTIRUpsampleABI), upsampleDefines, upsampleKernel_); !r) {
         return r;
     }
 

@@ -23,12 +23,13 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e030010ull;
-constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e030011ull;
+constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e030018ull;
+constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e030019ull;
 constexpr uint64_t kLumenTemporalRoughSpecularABIBit = 0x0000000000100000ull;
-constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e030012ull;
-constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e030013ull;
+constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03001aull;
+constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03001bull;
 constexpr uint32_t kHistoryFixMaxDispatchX = 65535u;
+constexpr float kDefaultReflectionMaxRoughness = 0.4f;
 
 struct LumenTemporalGatherParams {
     ShaderSampledImage indirectDiffuse, position, normal, directColor;
@@ -61,8 +62,11 @@ struct LumenTemporalGatherParams {
     float historyFixNumFrames;
     float bilateralVarianceThreshold;
     uint32_t hasDiffuseAlbedo;
+    ShaderSampledImage bilateralReflections, specular;
+    float reflectionMaxRoughness;
+    uint32_t composePad0;
 };
-static_assert(sizeof(LumenTemporalGatherParams) == 352 &&
+static_assert(sizeof(LumenTemporalGatherParams) == 368 &&
     offsetof(LumenTemporalGatherParams, maxFramesAccumulated) == 240 &&
     offsetof(LumenTemporalGatherParams, previousPosition) == 252 &&
     offsetof(LumenTemporalGatherParams, shortRangeAORaw) == 256 &&
@@ -75,15 +79,17 @@ static_assert(sizeof(LumenTemporalGatherParams) == 352 &&
     offsetof(LumenTemporalGatherParams, currentResolveVariance) == 316 &&
     offsetof(LumenTemporalGatherParams, historyFinalDiffuse) == 320 &&
     offsetof(LumenTemporalGatherParams, historyFixWorkCount) == 332 &&
-    offsetof(LumenTemporalGatherParams, hasDiffuseAlbedo) == 348);
+    offsetof(LumenTemporalGatherParams, hasDiffuseAlbedo) == 348 &&
+    offsetof(LumenTemporalGatherParams, bilateralReflections) == 352 &&
+    offsetof(LumenTemporalGatherParams, reflectionMaxRoughness) == 360);
 
 struct LumenTemporalRoughSpecularParams {
     LumenTemporalGatherParams base;
     ShaderSampledImage roughSpecular, previousRoughSpecular;
     ShaderStorageImage roughSpecularOutput, currentRoughSpecular;
 };
-static_assert(offsetof(LumenTemporalRoughSpecularParams, roughSpecular) == 352 &&
-    sizeof(LumenTemporalRoughSpecularParams) == 368);
+static_assert(offsetof(LumenTemporalRoughSpecularParams, roughSpecular) == 368 &&
+    sizeof(LumenTemporalRoughSpecularParams) == 384);
 
 struct LumenHistoryFixParams {
     ShaderSampledImage tempDiffuse, position, normal, directColor, indirectDiffuse;
@@ -100,15 +106,20 @@ struct LumenHistoryFixParams {
     float bilateralVarianceThreshold, bilateralStrongVarianceThreshold;
     ShaderBuffer historyFixWorkCount, historyFixActiveTiles, historyFixDispatchArgs;
     uint32_t maxDispatchX;
+    ShaderSampledImage bilateralReflections, specular;
+    float reflectionMaxRoughness;
+    uint32_t composePad0;
 };
-static_assert(sizeof(LumenHistoryFixParams) == 128 &&
+static_assert(sizeof(LumenHistoryFixParams) == 144 &&
     offsetof(LumenHistoryFixParams, width) == 48 &&
     offsetof(LumenHistoryFixParams, maxFramesAccumulated) == 72 &&
     offsetof(LumenHistoryFixParams, tempShortRangeAO) == 88 &&
     offsetof(LumenHistoryFixParams, resolveVariance) == 100 &&
     offsetof(LumenHistoryFixParams, bilateralVarianceThreshold) == 104 &&
     offsetof(LumenHistoryFixParams, historyFixWorkCount) == 112 &&
-    offsetof(LumenHistoryFixParams, maxDispatchX) == 124);
+    offsetof(LumenHistoryFixParams, maxDispatchX) == 124 &&
+    offsetof(LumenHistoryFixParams, bilateralReflections) == 128 &&
+    offsetof(LumenHistoryFixParams, reflectionMaxRoughness) == 136);
 
 struct LumenHistoryFixRoughSpecularParams {
     LumenHistoryFixParams base;
@@ -116,8 +127,8 @@ struct LumenHistoryFixRoughSpecularParams {
     ShaderStorageImage roughSpecularOutput, currentRoughSpecular;
     uint32_t padding1;
 };
-static_assert(offsetof(LumenHistoryFixRoughSpecularParams, tempRoughSpecular) == 128 &&
-    sizeof(LumenHistoryFixRoughSpecularParams) == 144);
+static_assert(offsetof(LumenHistoryFixRoughSpecularParams, tempRoughSpecular) == 144 &&
+    sizeof(LumenHistoryFixRoughSpecularParams) == 160);
 
 struct TemporalGatherHistoryContent {
     uint64_t reprojectionRevision = 0;
@@ -155,6 +166,10 @@ public:
         const auto varBilateral = properties().value("varianceGuidedBilateral", RenderGraphProperties(false));
         const auto varThresh = properties().value("bilateralVarianceThreshold", RenderGraphProperties(0.04f));
         const auto strongVarThresh = properties().value("bilateralStrongVarianceThreshold", RenderGraphProperties(0.5f));
+        const auto composeReflections = properties().value("composeReflections", RenderGraphProperties(false));
+        const auto reflMaxRough = properties().value("reflectionMaxRoughness", RenderGraphProperties(kDefaultReflectionMaxRoughness));
+        const auto exportRoughSpec = properties().value("exportRoughSpecular", RenderGraphProperties(true));
+        const auto exportDiagnostics = properties().value("exportDiagnostics", RenderGraphProperties(true));
         return !ao.is_boolean() || ao != compiledShortRangeAO_ ||
             !dynamic.is_boolean() || dynamic != compiledDynamicReprojection_ ||
             !fast.is_boolean() || fast != compiledFastLightingUpdate_ ||
@@ -169,7 +184,11 @@ public:
             !fixNumSamples.is_number_integer() || fixNumSamples.get<int64_t>() < 1 ||
             fixNumSamples.get<int64_t>() != int64_t(historyFixNumSamples_) ||
             !fixKernelRadius.is_number() || fixKernelRadius.get<float>() != historyFixKernelRadius_ ||
-            !fixDepthWeightScale.is_number() || fixDepthWeightScale.get<float>() != historyFixDepthWeightScale_
+            !fixDepthWeightScale.is_number() || fixDepthWeightScale.get<float>() != historyFixDepthWeightScale_ ||
+            !composeReflections.is_boolean() || composeReflections != compiledComposeReflections_ ||
+            !reflMaxRough.is_number() || reflMaxRough.get<float>() != reflectionMaxRoughness_ ||
+            !exportRoughSpec.is_boolean() || exportRoughSpec != compiledExportRoughSpecular_ ||
+            !exportDiagnostics.is_boolean() || exportDiagnostics != compiledExportDiagnostics_
             ? compile(context, log) : Result<>{};
     }
     Result<> execute(RenderGraphExecutionContext& context) override;
@@ -234,11 +253,30 @@ private:
         return value != properties().end() && *value == true;
     }
 
+    bool composeReflectionsEnabled() const
+    {
+        const auto value = properties().find("composeReflections");
+        return value != properties().end() && *value == true;
+    }
+
+    bool exportRoughSpecularEnabled() const
+    {
+        const auto value = properties().find("exportRoughSpecular");
+        return value == properties().end() || *value == true;
+    }
+
+    bool exportDiagnosticsEnabled() const
+    {
+        const auto value = properties().find("exportDiagnostics");
+        return value == properties().end() || *value == true;
+    }
+
     Device* device_ = nullptr;
     ComputeKernel kernel_;
     ComputeKernel historyFixInitWorkKernel_;
     ComputeKernel historyFixSetupArgsKernel_;
     ComputeKernel historyFixKernel_;
+    ComputeKernel historyFixCommitKernel_;
     std::unique_ptr<TextureView> blueNoiseScalar_;
     float maxFramesAccumulated_ = 10.0f;
     float historyFixNumFrames_ = 4.0f;
@@ -248,6 +286,7 @@ private:
     float neighborhoodClampGamma_ = 1.5f;
     float bilateralVarianceThreshold_ = 0.04f;
     float bilateralStrongVarianceThreshold_ = 0.5f;
+    float reflectionMaxRoughness_ = kDefaultReflectionMaxRoughness;
     bool compiledShortRangeAO_ = false;
     bool compiledDynamicReprojection_ = false;
     bool compiledFastLightingUpdate_ = false;
@@ -255,6 +294,9 @@ private:
     bool compiledHistoryFix_ = false;
     bool compiledNeighborhoodClamp_ = false;
     bool compiledVarianceGuidedBilateral_ = false;
+    bool compiledComposeReflections_ = false;
+    bool compiledExportRoughSpecular_ = true;
+    bool compiledExportDiagnostics_ = true;
     // The shared manager invalidates its resources during ordinary editor camera
     // motion. Retain this pass's reprojectable history across that event.
     HistoryResourceManager history_;
@@ -302,10 +344,18 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
     if (roughSpecular) {
         reflection.addTextureInput("currentRoughSpecular", "Current unexposed rough specular radiance before receiver response")
             .sampledRead().format = Format::RGBA16Sfloat;
-        auto& roughOutput = reflection.addTextureOutput("roughSpecular", "Accumulated unexposed rough specular radiance")
-            .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-        roughOutput.format = Format::RGBA16Sfloat;
-        roughOutput.colorEncoding = DisplayColorEncoding::SceneLinear;
+        if (exportRoughSpecularEnabled()) {
+            auto& roughOutput = reflection.addTextureOutput("roughSpecular", "Accumulated unexposed rough specular radiance")
+                .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+            roughOutput.format = Format::RGBA16Sfloat;
+            roughOutput.colorEncoding = DisplayColorEncoding::SceneLinear;
+        }
+    }
+    if (composeReflectionsEnabled()) {
+        reflection.addTextureInput("bilateralReflections", "Bilateral-filtered reflection radiance and roughness fade")
+            .sampledRead().format = Format::RGBA16Sfloat;
+        reflection.addTextureInput("specular", "Integrated receiver specular response and perceptual roughness")
+            .sampledRead().format = Format::RGBA16Sfloat;
     }
     if (historyFix) {
         using Access = RenderGraphResourceAccess;
@@ -343,19 +393,24 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
             .stageAccess(Access::BufferIndirectRead).transient(RenderGraphInitialization::FullOverwrite);
     }
 
-    auto& indirect = reflection.addTextureOutput("indirectDiffuse", "Accumulated unexposed indirect diffuse")
-        .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-    indirect.format = Format::RGBA16Sfloat;
-    indirect.colorEncoding = DisplayColorEncoding::SceneLinear;
+    const bool exportDiagnostics = exportDiagnosticsEnabled();
+    if (exportDiagnostics) {
+        auto& indirect = reflection.addTextureOutput("indirectDiffuse", "Accumulated unexposed indirect diffuse")
+            .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+        indirect.format = Format::RGBA16Sfloat;
+        indirect.colorEncoding = DisplayColorEncoding::SceneLinear;
+    }
     auto& color = reflection.addTextureOutput("color", "Unexposed scene color with accumulated indirect diffuse")
         .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
     color.format = Format::RGBA32Sfloat;
     color.colorEncoding = DisplayColorEncoding::SceneLinear;
-    reflection.addTextureOutput("historyWeight", "Accumulated history contribution after geometry rejection")
-        .storageWrite().transient(RenderGraphInitialization::FullOverwrite).format = Format::R32Sfloat;
-    if (fastLightingUpdateEnabled()) {
-        reflection.addTextureOutput("fastUpdateAmount", "Current diffuse fast-update amount before applying history")
+    if (exportDiagnostics) {
+        reflection.addTextureOutput("historyWeight", "Accumulated history contribution after geometry rejection")
             .storageWrite().transient(RenderGraphInitialization::FullOverwrite).format = Format::R32Sfloat;
+        if (fastLightingUpdateEnabled()) {
+            reflection.addTextureOutput("fastUpdateAmount", "Current diffuse fast-update amount before applying history")
+                .storageWrite().transient(RenderGraphInitialization::FullOverwrite).format = Format::R32Sfloat;
+        }
     }
     return reflection;
 }
@@ -472,6 +527,33 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
         return makeError(Error::InvalidArgument);
     }
     bilateralStrongVarianceThreshold_ = properties().value("bilateralStrongVarianceThreshold", 0.5f);
+    const auto composeRefl = properties().find("composeReflections");
+    if (composeRefl != properties().end() && !composeRefl->is_boolean()) {
+        log = "Lumen Temporal Gather composeReflections must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto reflMaxRough = properties().find("reflectionMaxRoughness");
+    if (reflMaxRough != properties().end() &&
+        (!reflMaxRough->is_number() || !std::isfinite(reflMaxRough->get<float>()) ||
+            reflMaxRough->get<float>() < 0.0f || reflMaxRough->get<float>() > 1.0f)) {
+        log = "Lumen Temporal Gather reflectionMaxRoughness must be a finite number in [0, 1]";
+        return makeError(Error::InvalidArgument);
+    }
+    reflectionMaxRoughness_ = properties().value("reflectionMaxRoughness", kDefaultReflectionMaxRoughness);
+    const auto exportRough = properties().find("exportRoughSpecular");
+    if (exportRough != properties().end() && !exportRough->is_boolean()) {
+        log = "Lumen Temporal Gather exportRoughSpecular must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
+    if (roughSpecularEnabled() && !exportRoughSpecularEnabled() && !composeReflectionsEnabled()) {
+        log = "Lumen Temporal Gather exportRoughSpecular=false requires composeReflections when roughSpecular is enabled";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto exportDiag = properties().find("exportDiagnostics");
+    if (exportDiag != properties().end() && !exportDiag->is_boolean()) {
+        log = "Lumen Temporal Gather exportDiagnostics must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
     compiledShortRangeAO_ = shortRangeAOEnabled();
     compiledDynamicReprojection_ = dynamicReprojection();
     compiledFastLightingUpdate_ = fastLightingUpdateEnabled();
@@ -479,6 +561,9 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     compiledHistoryFix_ = historyFixEnabled();
     compiledNeighborhoodClamp_ = neighborhoodClampEnabled();
     compiledVarianceGuidedBilateral_ = varianceGuidedBilateralEnabled();
+    compiledComposeReflections_ = composeReflectionsEnabled();
+    compiledExportRoughSpecular_ = exportRoughSpecularEnabled();
+    compiledExportDiagnostics_ = exportDiagnosticsEnabled();
     device_ = context.device;
     const bool ditherHistory = properties().value("stochasticHistoryQuantization", false);
     if (ditherHistory || compiledShortRangeAO_) {
@@ -492,7 +577,7 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     } else {
         blueNoiseScalar_.reset();
     }
-    std::array<SlangMacroDefine, 8> defines{};
+    std::array<SlangMacroDefine, 12> defines{};
     size_t defineCount = 0;
     if (ditherHistory) { defines[defineCount++] = {"METALLIC_LUMEN_DITHER_HISTORY", "1"}; }
     if (compiledDynamicReprojection_) { defines[defineCount++] = {"METALLIC_LUMEN_DYNAMIC_REPROJECTION", "1"}; }
@@ -502,6 +587,14 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     if (compiledHistoryFix_) { defines[defineCount++] = {"METALLIC_LUMEN_HISTORY_FIX", "1"}; }
     if (compiledNeighborhoodClamp_) { defines[defineCount++] = {"METALLIC_LUMEN_NEIGHBORHOOD_CLAMP", "1"}; }
     if (compiledVarianceGuidedBilateral_) { defines[defineCount++] = {"METALLIC_LUMEN_VARIANCE_BILATERAL", "1"}; }
+    if (compiledComposeReflections_) { defines[defineCount++] = {"METALLIC_LUMEN_COMPOSE_REFLECTIONS", "1"}; }
+    if (compiledRoughSpecular_ && compiledExportRoughSpecular_) {
+        defines[defineCount++] = {"METALLIC_LUMEN_EXPORT_ROUGH_SPECULAR", "1"};
+    }
+    if (compiledExportDiagnostics_) { defines[defineCount++] = {"METALLIC_LUMEN_EXPORT_DIAGNOSTICS", "1"}; }
+    if (compiledHistoryFix_ && !compiledExportDiagnostics_) {
+        defines[defineCount++] = {"METALLIC_LUMEN_DIRECT_TO_HISTORY", "1"};
+    }
     lastContent_.reset();
     celestialMotion_.reset();
     if (auto result = history_.initialize(*device_); !result) { return result; }
@@ -532,10 +625,16 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
                 {.parameters = fixParameters, .debugName = "LumenHistoryFixSetupArgs"}, historyFixSetupArgsKernel_, log); !result) {
             return result;
         }
+        if (auto result = ShaderRegistry::instance().getComputeKernel(*device_,
+                {.moduleName = "Features/DistanceField/LumenTemporalGather", .entryPointName = "lumenHistoryFixMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = {defines.data(), defineCount}},
+                {.parameters = fixParameters, .debugName = "LumenHistoryFix"}, historyFixKernel_, log); !result) {
+            return result;
+        }
         return ShaderRegistry::instance().getComputeKernel(*device_,
-            {.moduleName = "Features/DistanceField/LumenTemporalGather", .entryPointName = "lumenHistoryFixMain",
+            {.moduleName = "Features/DistanceField/LumenTemporalGather", .entryPointName = "lumenHistoryFixCommitMain",
                 .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = {defines.data(), defineCount}},
-            {.parameters = fixParameters, .debugName = "LumenHistoryFix"}, historyFixKernel_, log);
+            {.parameters = fixParameters, .debugName = "LumenHistoryFixCommit"}, historyFixCommitKernel_, log);
     }
     return {};
 }
@@ -636,10 +735,14 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     params.directColor = writer.sampledImageHandle(context.inputTexture("directColor").view());
     params.previousDiffuse = historyValid ? writer.sampledImageHandle(previousDiffuse.view) : params.indirectDiffuse;
     params.previousGeometry = historyValid ? writer.sampledImageHandle(previousGeometry.view) : ShaderSampledImage{};
-    params.indirectOutput = writer.storageImageHandle(context.outputTexture("indirectDiffuse").view());
+    if (compiledExportDiagnostics_) {
+        params.indirectOutput = writer.storageImageHandle(context.outputTexture("indirectDiffuse").view());
+        params.historyWeight = writer.storageImageHandle(context.outputTexture("historyWeight").view());
+    }
+    const bool directToHistory = compiledHistoryFix_ && !compiledExportDiagnostics_;
     params.color = writer.storageImageHandle(context.outputTexture("color").view());
-    params.historyWeight = writer.storageImageHandle(context.outputTexture("historyWeight").view());
-    params.currentDiffuse = compiledHistoryFix_
+    // Direct-to-History (when diagnostic outputs are off) avoids duplicate full-res temp writes on steady-state tiles.
+    params.currentDiffuse = (compiledHistoryFix_ && !directToHistory)
         ? writer.storageImageHandle(context.outputTexture("historyFixTempDiffuse").view())
         : writer.storageImageHandle(currentDiffuse.view);
     params.currentGeometry = writer.storageImageHandle(currentGeometry.view);
@@ -660,10 +763,25 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     std::vector<RenderGraphStageUse> uses{
         {"currentIndirectDiffuse", Access::TextureSampleRead}, {"position", Access::TextureSampleRead},
         {"normal", Access::TextureSampleRead}, {"directColor", Access::TextureSampleRead},
-        {"indirectDiffuse", Access::TextureStorageWrite}, {"color", Access::TextureStorageWrite},
-        {"historyWeight", Access::TextureStorageWrite}, {"currentDiffuse", Access::TextureStorageWrite},
+        {"color", Access::TextureStorageWrite},
+        {"currentDiffuse", Access::TextureStorageWrite},
         {"currentGeometry", Access::TextureStorageWrite},
     };
+    if (compiledExportDiagnostics_) {
+        uses.insert(uses.end(), {
+            {"indirectDiffuse", Access::TextureStorageWrite},
+            {"historyWeight", Access::TextureStorageWrite},
+        });
+    }
+    if (compiledComposeReflections_) {
+        params.bilateralReflections = writer.sampledImageHandle(context.inputTexture("bilateralReflections").view());
+        params.specular = writer.sampledImageHandle(context.inputTexture("specular").view());
+        params.reflectionMaxRoughness = reflectionMaxRoughness_;
+        uses.insert(uses.end(), {
+            {"bilateralReflections", Access::TextureSampleRead},
+            {"specular", Access::TextureSampleRead},
+        });
+    }
     if (compiledHistoryFix_) {
         params.historyFinalDiffuse = writer.storageImageHandle(currentDiffuse.view);
         params.historyFixWorkCount = writer.buffer(context.outputBuffer("historyFixWorkCount").buffer());
@@ -671,16 +789,18 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         params.historyFixNumFrames = std::min(historyFixNumFrames_, maxFramesAccumulated_);
         params.bilateralVarianceThreshold = bilateralVarianceThreshold_;
         uses.insert(uses.end(), {
-            {"historyFixTempDiffuse", Access::TextureStorageWrite},
             {"historyFixWorkCount", Access::BufferStorageReadWrite},
             {"historyFixActiveTiles", Access::BufferStorageWrite},
         });
+        if (!directToHistory) {
+            uses.push_back({"historyFixTempDiffuse", Access::TextureStorageWrite});
+        }
     }
     if (dynamic) {
         params.previousPosition = writer.sampledImageHandle(context.inputTexture("previousPosition").view());
         uses.push_back({"previousPosition", Access::TextureSampleRead});
     }
-    if (compiledFastLightingUpdate_) {
+    if (compiledFastLightingUpdate_ && compiledExportDiagnostics_) {
         params.fastUpdateAmount = writer.storageImageHandle(context.outputTexture("fastUpdateAmount").view());
         uses.push_back({"fastUpdateAmount", Access::TextureStorageWrite});
     }
@@ -702,7 +822,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         params.diffuseAlbedo = writer.sampledImageHandle(context.inputTexture("diffuseAlbedo").view());
         params.hasDiffuseAlbedo = 1u;
         params.shortRangeAO = writer.storageImageHandle(context.outputTexture("shortRangeAO").view());
-        params.currentShortRangeAO = compiledHistoryFix_
+        params.currentShortRangeAO = (compiledHistoryFix_ && !directToHistory)
             ? writer.storageImageHandle(context.outputTexture("historyFixTempShortRangeAO").view())
             : writer.storageImageHandle(currentShortRangeAO.view);
         params.historyFinalShortRangeAO = writer.storageImageHandle(currentShortRangeAO.view);
@@ -710,7 +830,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         uses.insert(uses.end(), {{"shortRangeAORaw", Access::TextureSampleRead},
             {"diffuseAlbedo", Access::TextureSampleRead},
             {"shortRangeAO", Access::TextureStorageWrite}, {"currentShortRangeAO", Access::TextureStorageWrite}});
-        if (compiledHistoryFix_) {
+        if (compiledHistoryFix_ && !directToHistory) {
             uses.push_back({"historyFixTempShortRangeAO", Access::TextureStorageWrite});
         }
         textures.push_back(import("currentShortRangeAO", currentShortRangeAO));
@@ -730,16 +850,21 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     if (compiledRoughSpecular_) {
         currentRoughSpecular = history_.texture(names[3], HistorySlot::Current);
         roughSpecularParams.roughSpecular = writer.sampledImageHandle(context.inputTexture("currentRoughSpecular").view());
-        roughSpecularParams.roughSpecularOutput = writer.storageImageHandle(context.outputTexture("roughSpecular").view());
-        roughSpecularParams.currentRoughSpecular = compiledHistoryFix_
+        if (compiledExportRoughSpecular_) {
+            roughSpecularParams.roughSpecularOutput = writer.storageImageHandle(context.outputTexture("roughSpecular").view());
+        }
+        roughSpecularParams.currentRoughSpecular = (compiledHistoryFix_ && !directToHistory)
             ? writer.storageImageHandle(context.outputTexture("historyFixTempRoughSpecular").view())
             : writer.storageImageHandle(currentRoughSpecular.view);
         params.historyFinalRoughSpecular = writer.storageImageHandle(currentRoughSpecular.view);
         roughSpecularParams.previousRoughSpecular = historyValid ? writer.sampledImageHandle(previousRoughSpecular.view) :
             roughSpecularParams.roughSpecular;
         uses.insert(uses.end(), {{"currentRoughSpecular", Access::TextureSampleRead},
-            {"roughSpecular", Access::TextureStorageWrite}, {"roughSpecularHistory", Access::TextureStorageWrite}});
-        if (compiledHistoryFix_) {
+            {"roughSpecularHistory", Access::TextureStorageWrite}});
+        if (compiledExportRoughSpecular_) {
+            uses.push_back({"roughSpecular", Access::TextureStorageWrite});
+        }
+        if (compiledHistoryFix_ && !directToHistory) {
             uses.push_back({"historyFixTempRoughSpecular", Access::TextureStorageWrite});
         }
         textures.push_back(import("roughSpecularHistory", currentRoughSpecular));
@@ -807,7 +932,9 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
 
     std::vector<RenderGraphStage> stages;
     EncodedParameters encodedHistoryFix{};
+    EncodedParameters encodedHistoryFixCommit{};
     std::vector<RenderGraphStageUse> fixUses;
+    std::vector<RenderGraphStageUse> commitUses;
     const RenderGraphStageUse initFixUses[]{{"historyFixWorkCount", Access::BufferStorageWrite}};
     const RenderGraphStageUse setupFixUses[]{
         {"historyFixWorkCount", Access::BufferStorageRead},
@@ -816,14 +943,18 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     if (compiledHistoryFix_) {
         LumenHistoryFixRoughSpecularParams fixRoughParams{};
         auto& fix = fixRoughParams.base;
-        fix.tempDiffuse = writer.sampledImageHandle(context.outputTexture("historyFixTempDiffuse").view());
+        fix.tempDiffuse = directToHistory
+            ? writer.sampledImageHandle(currentDiffuse.view)
+            : writer.sampledImageHandle(context.outputTexture("historyFixTempDiffuse").view());
         fix.position = params.position;
         fix.normal = params.normal;
         fix.directColor = params.directColor;
         fix.indirectDiffuse = params.indirectDiffuse;
         fix.indirectOutput = params.indirectOutput;
         fix.color = params.color;
-        fix.currentDiffuse = writer.storageImageHandle(currentDiffuse.view);
+        fix.currentDiffuse = directToHistory
+            ? writer.storageImageHandle(context.outputTexture("historyFixTempDiffuse").view())
+            : writer.storageImageHandle(currentDiffuse.view);
         fix.width = params.width;
         fix.height = params.height;
         fix.frameIndex = params.frameIndex;
@@ -843,12 +974,36 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             {"historyFixDispatchArgs", Access::BufferIndirectRead},
             {"historyFixWorkCount", Access::BufferStorageRead},
             {"historyFixActiveTiles", Access::BufferStorageRead},
-            {"historyFixTempDiffuse", Access::TextureSampleRead},
+            {directToHistory ? "currentDiffuse" : "historyFixTempDiffuse", Access::TextureSampleRead},
             {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
-            {"directColor", Access::TextureSampleRead}, {"currentIndirectDiffuse", Access::TextureSampleRead},
-            {"indirectDiffuse", Access::TextureStorageWrite}, {"color", Access::TextureStorageWrite},
-            {"currentDiffuse", Access::TextureStorageWrite},
+            {"directColor", Access::TextureSampleRead},
+            {"color", Access::TextureStorageWrite},
+            {directToHistory ? "historyFixTempDiffuse" : "currentDiffuse", Access::TextureStorageWrite},
         };
+        if (directToHistory) {
+            commitUses = {
+                {"historyFixDispatchArgs", Access::BufferIndirectRead},
+                {"historyFixWorkCount", Access::BufferStorageRead},
+                {"historyFixActiveTiles", Access::BufferStorageRead},
+                {"historyFixTempDiffuse", Access::TextureSampleRead},
+                {"currentDiffuse", Access::TextureStorageWrite},
+            };
+        }
+        if (compiledExportDiagnostics_) {
+            fixUses.insert(fixUses.end(), {
+                {"currentIndirectDiffuse", Access::TextureSampleRead},
+                {"indirectDiffuse", Access::TextureStorageWrite},
+            });
+        }
+        if (compiledComposeReflections_) {
+            fix.bilateralReflections = params.bilateralReflections;
+            fix.specular = params.specular;
+            fix.reflectionMaxRoughness = params.reflectionMaxRoughness;
+            fixUses.insert(fixUses.end(), {
+                {"bilateralReflections", Access::TextureSampleRead},
+                {"specular", Access::TextureSampleRead},
+            });
+        }
         if (compiledVarianceGuidedBilateral_) {
             fix.resolveVariance = writer.sampledImageHandle(currentResolveVariance.view);
             fixUses.push_back({"currentResolveVariance", Access::TextureSampleRead});
@@ -856,23 +1011,48 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         if (compiledShortRangeAO_) {
             fix.diffuseAlbedo = params.diffuseAlbedo;
             fix.hasDiffuseAlbedo = 1u;
-            fix.tempShortRangeAO = writer.sampledImageHandle(context.outputTexture("historyFixTempShortRangeAO").view());
+            fix.tempShortRangeAO = directToHistory
+                ? writer.sampledImageHandle(currentShortRangeAO.view)
+                : writer.sampledImageHandle(context.outputTexture("historyFixTempShortRangeAO").view());
             fix.shortRangeAO = params.shortRangeAO;
-            fix.currentShortRangeAO = writer.storageImageHandle(currentShortRangeAO.view);
+            fix.currentShortRangeAO = directToHistory
+                ? writer.storageImageHandle(context.outputTexture("historyFixTempShortRangeAO").view())
+                : writer.storageImageHandle(currentShortRangeAO.view);
             fixUses.insert(fixUses.end(), {{"diffuseAlbedo", Access::TextureSampleRead},
-                {"historyFixTempShortRangeAO", Access::TextureSampleRead},
-                {"shortRangeAO", Access::TextureStorageWrite}, {"currentShortRangeAO", Access::TextureStorageWrite}});
+                {directToHistory ? "currentShortRangeAO" : "historyFixTempShortRangeAO", Access::TextureSampleRead},
+                {"shortRangeAO", Access::TextureStorageWrite},
+                {directToHistory ? "historyFixTempShortRangeAO" : "currentShortRangeAO", Access::TextureStorageWrite}});
+            if (directToHistory) {
+                commitUses.insert(commitUses.end(), {
+                    {"historyFixTempShortRangeAO", Access::TextureSampleRead},
+                    {"currentShortRangeAO", Access::TextureStorageWrite},
+                });
+            }
         } else if (params.hasDiffuseAlbedo != 0u) {
             fix.diffuseAlbedo = params.diffuseAlbedo;
             fix.hasDiffuseAlbedo = 1u;
             fixUses.push_back({"diffuseAlbedo", Access::TextureSampleRead});
         }
         if (compiledRoughSpecular_) {
-            fixRoughParams.tempRoughSpecular = writer.sampledImageHandle(context.outputTexture("historyFixTempRoughSpecular").view());
+            fixRoughParams.tempRoughSpecular = directToHistory
+                ? writer.sampledImageHandle(currentRoughSpecular.view)
+                : writer.sampledImageHandle(context.outputTexture("historyFixTempRoughSpecular").view());
             fixRoughParams.roughSpecularOutput = roughSpecularParams.roughSpecularOutput;
-            fixRoughParams.currentRoughSpecular = writer.storageImageHandle(currentRoughSpecular.view);
-            fixUses.insert(fixUses.end(), {{"historyFixTempRoughSpecular", Access::TextureSampleRead},
-                {"roughSpecular", Access::TextureStorageWrite}, {"roughSpecularHistory", Access::TextureStorageWrite}});
+            fixRoughParams.currentRoughSpecular = directToHistory
+                ? writer.storageImageHandle(context.outputTexture("historyFixTempRoughSpecular").view())
+                : writer.storageImageHandle(currentRoughSpecular.view);
+            fixUses.insert(fixUses.end(), {
+                {directToHistory ? "roughSpecularHistory" : "historyFixTempRoughSpecular", Access::TextureSampleRead},
+                {directToHistory ? "historyFixTempRoughSpecular" : "roughSpecularHistory", Access::TextureStorageWrite}});
+            if (compiledExportRoughSpecular_) {
+                fixUses.push_back({"roughSpecular", Access::TextureStorageWrite});
+            }
+            if (directToHistory) {
+                commitUses.insert(commitUses.end(), {
+                    {"historyFixTempRoughSpecular", Access::TextureSampleRead},
+                    {"roughSpecularHistory", Access::TextureStorageWrite},
+                });
+            }
         }
         if (publishScreenHistory) {
             fix.sceneDepth = params.sceneDepth;
@@ -888,6 +1068,26 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             : writer.encode(fix, fixBaseABI);
         if (!fixEncoded) { return makeError(fixEncoded.error()); }
         encodedHistoryFix = *fixEncoded;
+
+        if (directToHistory) {
+            LumenHistoryFixRoughSpecularParams commitRoughParams = fixRoughParams;
+            commitRoughParams.base.tempDiffuse = writer.sampledImageHandle(context.outputTexture("historyFixTempDiffuse").view());
+            commitRoughParams.base.currentDiffuse = writer.storageImageHandle(currentDiffuse.view);
+            if (compiledShortRangeAO_) {
+                commitRoughParams.base.tempShortRangeAO = writer.sampledImageHandle(context.outputTexture("historyFixTempShortRangeAO").view());
+                commitRoughParams.base.currentShortRangeAO = writer.storageImageHandle(currentShortRangeAO.view);
+            }
+            if (compiledRoughSpecular_) {
+                commitRoughParams.tempRoughSpecular = writer.sampledImageHandle(context.outputTexture("historyFixTempRoughSpecular").view());
+                commitRoughParams.currentRoughSpecular = writer.storageImageHandle(currentRoughSpecular.view);
+            }
+            const auto commitEncoded = compiledRoughSpecular_
+                ? writer.encode(commitRoughParams, fixBaseABI | kLumenTemporalRoughSpecularABIBit)
+                : writer.encode(commitRoughParams.base, fixBaseABI);
+            if (!commitEncoded) { return makeError(commitEncoded.error()); }
+            encodedHistoryFixCommit = *commitEncoded;
+        }
+
         stages.push_back({"Initialize history fix work count", initFixUses,
             [&](CommandBuffer& cmd) {
                 return historyFixInitWorkKernel_.dispatch(cmd, encodedHistoryFix, 1u, 1u, 1u);
@@ -909,6 +1109,15 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
                 if (!dispatch) { return makeError(dispatch.error()); }
                 return historyFixKernel_.dispatchIndirect(cmd, encodedHistoryFix, *dispatch);
             }});
+        if (directToHistory) {
+            stages.push_back({"Commit fixed lighting history", commitUses,
+                [&](CommandBuffer& cmd) -> Result<> {
+                    const auto dispatch = context.outputBuffer("historyFixDispatchArgs").buffer()->slice(
+                        {0u, 3u * sizeof(uint32_t)});
+                    if (!dispatch) { return makeError(dispatch.error()); }
+                    return historyFixCommitKernel_.dispatchIndirect(cmd, encodedHistoryFixCommit, *dispatch);
+                }});
+        }
     }
     auto result = context.executeStages(stages, {}, textures);
     if (!result) { return result; }

@@ -16,7 +16,7 @@ inline std::array<std::string, 2> lumenScreenTraceHistoryNames(std::string_view 
 inline Result<> ensureLumenScreenTraceHistory(HistoryResourceManager& history,
     const std::array<std::string, 2>& names, uint32_t width, uint32_t height, bool preserveGeometryMotion = false)
 {
-    constexpr std::array formats{Format::R32Sfloat, Format::RGBA32Sfloat};
+    constexpr std::array formats{Format::R32Sfloat, Format::RGBA16Sfloat};
     for (size_t index = 0; index < names.size(); ++index) {
         const TextureDesc desc{
             .type = TextureType::Texture2D,
@@ -24,6 +24,7 @@ inline Result<> ensureLumenScreenTraceHistory(HistoryResourceManager& history,
             .format = formats[index],
             .width = width, .height = height, .depth = 1, .mipCount = 1, .layerCount = 1,
             .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
         };
         if (auto result = history.ensureTexture(names[index], desc, {}, preserveGeometryMotion); !result) { return result; }
     }
