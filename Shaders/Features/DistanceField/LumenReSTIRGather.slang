@@ -1243,7 +1243,7 @@ void lumenReSTIRSpatialResampleMain(uint3 thread : SV_DispatchThreadID)
 // ============================================================================
 // Stage 4: Full-Resolution Upsample & Diffuse / RoughSpecular Integration
 // ============================================================================
-float ggxSpecLobePdf(float3 N, float3 V, float3 L, float roughness)
+float ggxSpecLobePdfFast(float3 N, float3 V, float3 L, float a2, float a2Over4Pi)
 {
     float NoL = dot(N, L);
     if (NoL <= 1e-4f) {
@@ -1257,16 +1257,13 @@ float ggxSpecLobePdf(float3 N, float3 V, float3 L, float roughness)
     float3 H = hUnnorm * rsqrt(hLenSq);
     float NoH = saturate(dot(N, H));
     float VoH = max(dot(V, H), 0.05f);
-    float a = roughness * roughness;
-    float a2 = a * a;
     float d = (NoH * a2 - NoH) * NoH + 1.0f;
-    float D = a2 / max(kLumenProbePi * d * d, 1e-6f);
     // Exact normalized GGX half-vector PDF transformed to incident solid angle L: integrates to 1 over hemisphere.
-    return min((D * NoH) / (4.0f * VoH), 16.0f);
+    return min((a2Over4Pi * NoH) / max(d * d * VoH, 1e-6f), 16.0f);
 }
 
 // Fast upsample tap accumulator: skips unused oct14 hitNormal decode, skips rayDir/GGX on dark taps,
-// and accumulates weighted first/second luminance moments (2 FMAs, zero per-tap divisions).
+// hoists 1/pi and debugOut out of the hot loop, and uses 2-FMA luminance moments (zero per-tap divisions).
 void accumulateUpsampleTapFast(
     Texture2D<uint4> geomTex,
     Texture2D<float4> radTex,
@@ -1274,9 +1271,9 @@ void accumulateUpsampleTapFast(
     float weight,
     float3 worldNormal,
     float3 viewDir,
-    float sampleRoughness,
+    float specA2,
+    float specA2Over4Pi,
     bool evalRoughSpec,
-    bool captureDebug,
     float maxTraceDistance,
     inout float3 diffuseSum,
     inout float3 specSum,
@@ -1284,8 +1281,7 @@ void accumulateUpsampleTapFast(
     inout float movingSum,
     inout float totalWeight,
     inout float lumaSum,
-    inout float lumaSqSum,
-    inout float4 debugOut)
+    inout float lumaSqSum)
 {
     // Issue both reservoir texture loads together to hide latency; skip unused oct14 hitNormal decode.
     const int3 tapCoord = int3(rCoord, 0);
@@ -1297,20 +1293,18 @@ void accumulateUpsampleTapFast(
     const uint flags = geom.z & 0xfu;
     const float wRaw = asfloat(geom.w);
     const float W = (isfinite(wRaw) && wRaw > 0.0f) ? wRaw : 0.0f;
-    if (captureDebug) {
-        debugOut = float4(rad.a, W, asfloat(geom.y), float(flags));
-    }
 
     const float3 radRgb = max(rad.rgb, float3(0.0f));
     if (W > 0.0f && any(radRgb > 0.0f)) {
         const float3 rayDir = unpackRestirOct16(geom.x);
         const float NoL = max(dot(worldNormal, rayDir), 0.0f);
         const float3 sampleLighting = radRgb * W;
-        const float3 diffuseTerm = sampleLighting * (NoL * (1.0f / kLumenProbePi));
+        // Scale by 1/pi once after the loop (linear for both diffuseSum and luminance moments).
+        const float3 diffuseTerm = sampleLighting * NoL;
         diffuseSum += diffuseTerm * weight;
 
         if (evalRoughSpec) {
-            const float specPdf = ggxSpecLobePdf(worldNormal, viewDir, rayDir, sampleRoughness);
+            const float specPdf = ggxSpecLobePdfFast(worldNormal, viewDir, rayDir, specA2, specA2Over4Pi);
             const float3 specTerm = sampleLighting * specPdf;
             specSum += restirTonemap(specTerm) * weight;
         }
@@ -1387,17 +1381,26 @@ float evalRestirUpsampleBilateralWeight(
     if (depthExp < -16.61f) {
         return 0.0f;
     }
-    const float3 sNorm = unpackRestirOct16(rawDown.y);
-    const float normalCos = saturate(dot(centerNormal, sNorm));
-    if (normalCos <= 0.0f) {
+    // Decode octahedral normal without rsqrt when power == 8: cos^2 = (dot(N, u)^2) / dot(u, u).
+    const int qx = int(rawDown.y << 16u) >> 16;
+    const int qy = int(rawDown.y) >> 16;
+    const float2 oct = float2(float(qx), float(qy)) * (1.0f / 32767.0f);
+    float3 uNorm = float3(oct.x, oct.y, 1.0f - abs(oct.x) - abs(oct.y));
+    const float octFold = max(-uNorm.z, 0.0f);
+    uNorm.x += uNorm.x >= 0.0f ? -octFold : octFold;
+    uNorm.y += uNorm.y >= 0.0f ? -octFold : octFold;
+    const float uDot = dot(centerNormal, uNorm);
+    if (uDot <= 0.0f) {
         return 0.0f;
     }
+    const float uLenSq = dot(uNorm, uNorm);
     float normalW;
     if (ev.normalWeightPower == 8.0f) {
-        float c2 = normalCos * normalCos;
-        float c4 = c2 * c2;
+        const float c2 = min((uDot * uDot) / uLenSq, 1.0f);
+        const float c4 = c2 * c2;
         normalW = c4 * c4;
     } else {
+        const float normalCos = saturate(uDot * rsqrt(uLenSq));
         normalW = pow(normalCos, ev.normalWeightPower);
     }
     if (normalW <= 1e-5f) {
@@ -1474,12 +1477,16 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
     float3 viewDir = float3(0.0f, 0.0f, 1.0f);
     float roughness = 1.0f;
     float diffuseLerp = 1.0f;
-    float sampleRoughness = 1.0f;
+    float specA2 = 1.0f;
+    float specA2Over4Pi = 1.0f / (4.0f * kLumenProbePi);
     bool evalRoughSpec = false;
     if (writeRoughSpec) {
         roughness = resolveUniform(params.specular).Load(texel).w;
         diffuseLerp = lumenProbeRoughSpecularDiffuseLerp(roughness);
-        sampleRoughness = max(roughness, 0.2f);
+        const float sampleRoughness = max(roughness, 0.2f);
+        const float specA = sampleRoughness * sampleRoughness;
+        specA2 = specA * specA;
+        specA2Over4Pi = specA2 * (1.0f / (4.0f * kLumenProbePi));
         evalRoughSpec = diffuseLerp < 1.0f;
         if (evalRoughSpec) {
             viewDir = view.current.upProjection.w > 0.5f
@@ -1500,7 +1507,6 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
     float totalWeight = 0.0f;
     float lumaSum = 0.0f;
     float lumaSqSum = 0.0f;
-    float4 debugOut = float4(0.0f);
 #if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
     const float nrdMaxTraceDistance = max(params.maxTraceDistance, 0.0f);
 #else
@@ -1511,8 +1517,8 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         (params.downsampleFactor == 1u && params.upsampleMethod != kRestirUpsampleSpiral)) {
         uint2 rCoord = min(pixel / params.downsampleFactor, resSize - 1u);
         accumulateUpsampleTapFast(geomTex, radTex, rCoord, 1.0f,
-            worldNormal, viewDir, sampleRoughness, evalRoughSpec, writeDebug, nrdMaxTraceDistance,
-            diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum, debugOut);
+            worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+            diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
     } else if (params.upsampleMethod == kRestirUpsampleJitteredBilinear) {
         float2 aligned = (float2(pixel) - float2(tileJitter)) / float(params.downsampleFactor);
         int2 baseCoord = clamp(int2(floor(aligned)), int2(0), max(int2(resSize) - 2, int2(0)));
@@ -1522,21 +1528,41 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
             fracCoord.x * (1.0f - fracCoord.y),
             (1.0f - fracCoord.x) * fracCoord.y,
             fracCoord.x * fracCoord.y);
-        const int2 corners[4] = {int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1)};
-        [unroll]
-        for (uint c = 0u; c < 4u; ++c) {
-            uint2 rCoord = min(uint2(baseCoord + corners[c]), resSize - 1u);
-            float w = bilWeights[c] * evalRestirUpsampleBilateralWeight(
-                planeEval, worldNormal, rCoord, downGeomTex.Load(int3(rCoord, 0)));
-            if (w > 1e-5f) {
-                accumulateUpsampleTapFast(geomTex, radTex, rCoord, w,
-                    worldNormal, viewDir, sampleRoughness, evalRoughSpec, false, nrdMaxTraceDistance,
-                    diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum, debugOut);
-            }
+        const uint2 rc0 = min(uint2(baseCoord), resSize - 1u);
+        const uint2 rc1 = min(uint2(baseCoord + int2(1, 0)), resSize - 1u);
+        const uint2 rc2 = min(uint2(baseCoord + int2(0, 1)), resSize - 1u);
+        const uint2 rc3 = min(uint2(baseCoord + int2(1, 1)), resSize - 1u);
+        const uint2 dg0 = downGeomTex.Load(int3(rc0, 0));
+        const uint2 dg1 = downGeomTex.Load(int3(rc1, 0));
+        const uint2 dg2 = downGeomTex.Load(int3(rc2, 0));
+        const uint2 dg3 = downGeomTex.Load(int3(rc3, 0));
+        const float w0 = bilWeights.x * evalRestirUpsampleBilateralWeight(planeEval, worldNormal, rc0, dg0);
+        const float w1 = bilWeights.y * evalRestirUpsampleBilateralWeight(planeEval, worldNormal, rc1, dg1);
+        const float w2 = bilWeights.z * evalRestirUpsampleBilateralWeight(planeEval, worldNormal, rc2, dg2);
+        const float w3 = bilWeights.w * evalRestirUpsampleBilateralWeight(planeEval, worldNormal, rc3, dg3);
+        if (w0 > 1e-5f) {
+            accumulateUpsampleTapFast(geomTex, radTex, rc0, w0,
+                worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
+        }
+        if (w1 > 1e-5f) {
+            accumulateUpsampleTapFast(geomTex, radTex, rc1, w1,
+                worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
+        }
+        if (w2 > 1e-5f) {
+            accumulateUpsampleTapFast(geomTex, radTex, rc2, w2,
+                worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
+        }
+        if (w3 > 1e-5f) {
+            accumulateUpsampleTapFast(geomTex, radTex, rc3, w3,
+                worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
         }
     } else {
         // Default: Golden-angle spiral upsample aligned to the jittered reservoir grid (fixes UE6 B5).
-        // 0 B groupshared preserves full SM L1 cache & occupancy; 1 sincos + 4-FMA rotation recurrence + 2-FMA planeDist.
+        // 4-tap batched downGeomTex loads overlap texture latency while staying at 0 B groupshared.
         const uint numTaps = clamp(params.numSamples, 1u, 16u);
         const float noise = lumenProbeBlueNoiseScalar(resolveUniform(params.blueNoiseScalar), pixel, params.temporalIndex);
         const float2 centerResFloat = (float2(pixel) - float2(tileJitter)) / float(params.downsampleFactor);
@@ -1545,26 +1571,86 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         sincos(noise * kRestirGoldenAngle, rotDir.y, rotDir.x);
         const float radiusStepScale = params.kernelSize * rsqrt(float(numTaps));
 
-        for (uint s = 0u; s < numTaps; ++s) {
-            int2 offset = int2(0, 0);
-            if (s > 0u) {
+        const int2 resSizeInt = int2(resSize);
+        for (uint sBase = 0u; sBase < numTaps; sBase += 4u) {
+            uint2 rc0 = uint2(0u, 0u), rc1 = uint2(0u, 0u), rc2 = uint2(0u, 0u), rc3 = uint2(0u, 0u);
+            bool v0 = false, v1 = false, v2 = false, v3 = false;
+
+            // Tap 0 of batch
+            {
+                const uint s = sBase;
+                int2 offset = int2(0, 0);
+                if (s > 0u) {
+                    rotDir = float2(
+                        rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
+                        rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
+                    offset = int2(round(rotDir * (sqrt(float(s)) * radiusStepScale)));
+                }
+                const int2 c = centerRes + offset;
+                v0 = all(c >= int2(0)) && all(c < resSizeInt);
+                rc0 = uint2(c);
+            }
+            // Tap 1 of batch
+            if (sBase + 1u < numTaps) {
+                const uint s = sBase + 1u;
                 rotDir = float2(
                     rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
                     rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
-                float radius = sqrt(float(s)) * radiusStepScale;
-                offset = int2(round(rotDir * radius));
+                const int2 c = centerRes + int2(round(rotDir * (sqrt(float(s)) * radiusStepScale)));
+                v1 = all(c >= int2(0)) && all(c < resSizeInt);
+                rc1 = uint2(c);
             }
-            int2 rCoordInt = centerRes + offset;
-            if (any(rCoordInt < int2(0)) || any(rCoordInt >= int2(resSize))) {
-                continue;
+            // Tap 2 of batch
+            if (sBase + 2u < numTaps) {
+                const uint s = sBase + 2u;
+                rotDir = float2(
+                    rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
+                    rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
+                const int2 c = centerRes + int2(round(rotDir * (sqrt(float(s)) * radiusStepScale)));
+                v2 = all(c >= int2(0)) && all(c < resSizeInt);
+                rc2 = uint2(c);
             }
-            const uint2 rCoord = uint2(rCoordInt);
-            const float w = evalRestirUpsampleBilateralWeight(
-                planeEval, worldNormal, rCoord, downGeomTex.Load(int3(rCoord, 0)));
-            if (w > 1e-5f) {
-                accumulateUpsampleTapFast(geomTex, radTex, rCoord, w,
-                    worldNormal, viewDir, sampleRoughness, evalRoughSpec, (s == 0u) && writeDebug, nrdMaxTraceDistance,
-                    diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum, debugOut);
+            // Tap 3 of batch
+            if (sBase + 3u < numTaps) {
+                const uint s = sBase + 3u;
+                rotDir = float2(
+                    rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
+                    rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
+                const int2 c = centerRes + int2(round(rotDir * (sqrt(float(s)) * radiusStepScale)));
+                v3 = all(c >= int2(0)) && all(c < resSizeInt);
+                rc3 = uint2(c);
+            }
+
+            // Issue all 4 downsampled-geometry loads back-to-back to overlap L1/L2 latency.
+            const uint2 dg0 = v0 ? downGeomTex.Load(int3(rc0, 0)) : uint2(0u, 0u);
+            const uint2 dg1 = v1 ? downGeomTex.Load(int3(rc1, 0)) : uint2(0u, 0u);
+            const uint2 dg2 = v2 ? downGeomTex.Load(int3(rc2, 0)) : uint2(0u, 0u);
+            const uint2 dg3 = v3 ? downGeomTex.Load(int3(rc3, 0)) : uint2(0u, 0u);
+
+            const float w0 = v0 ? evalRestirUpsampleBilateralWeight(planeEval, worldNormal, rc0, dg0) : 0.0f;
+            const float w1 = v1 ? evalRestirUpsampleBilateralWeight(planeEval, worldNormal, rc1, dg1) : 0.0f;
+            const float w2 = v2 ? evalRestirUpsampleBilateralWeight(planeEval, worldNormal, rc2, dg2) : 0.0f;
+            const float w3 = v3 ? evalRestirUpsampleBilateralWeight(planeEval, worldNormal, rc3, dg3) : 0.0f;
+
+            if (w0 > 1e-5f) {
+                accumulateUpsampleTapFast(geomTex, radTex, rc0, w0,
+                    worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                    diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
+            }
+            if (w1 > 1e-5f) {
+                accumulateUpsampleTapFast(geomTex, radTex, rc1, w1,
+                    worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                    diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
+            }
+            if (w2 > 1e-5f) {
+                accumulateUpsampleTapFast(geomTex, radTex, rc2, w2,
+                    worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                    diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
+            }
+            if (w3 > 1e-5f) {
+                accumulateUpsampleTapFast(geomTex, radTex, rc3, w3,
+                    worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                    diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
             }
         }
     }
@@ -1595,8 +1681,8 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         }
         if (bestScore > 0.0f) {
             accumulateUpsampleTapFast(geomTex, radTex, bestCoord, 1.0f,
-                worldNormal, viewDir, sampleRoughness, evalRoughSpec, false, nrdMaxTraceDistance,
-                diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum, debugOut);
+                worldNormal, viewDir, specA2, specA2Over4Pi, evalRoughSpec, nrdMaxTraceDistance,
+                diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
             lightingValid = totalWeight > 1e-4f;
         }
     }
@@ -1607,8 +1693,10 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
     float encodedAlpha = 0.0f;
 
     if (lightingValid && totalWeight > 1e-6f) {
-        float invWeight = 1.0f / totalWeight;
-        irradianceOverPi = clampRestirRadiance(diffuseSum * invWeight, params.maxRayIntensity);
+        const float invWeight = 1.0f / totalWeight;
+        const float invPi = 1.0f / kLumenProbePi;
+        const float invWeightPi = invWeight * invPi;
+        irradianceOverPi = clampRestirRadiance(diffuseSum * invWeightPi, params.maxRayIntensity);
         if (writeRoughSpec) {
             if (evalRoughSpec) {
                 float3 specRaw = restirInverseTonemap(specSum * invWeight);
@@ -1619,8 +1707,8 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
             }
         }
         // Normalized relative variance (stdDev^2 / (mean^2 + eps)) clamped below DisocclusionVariance (1.0).
-        const float meanLuma = lumaSum * invWeight;
-        const float rawVar = max(lumaSqSum * invWeight - meanLuma * meanLuma, 0.0f);
+        const float meanLuma = lumaSum * invWeightPi;
+        const float rawVar = max(lumaSqSum * (invWeightPi * invPi) - meanLuma * meanLuma, 0.0f);
         const float normVar = rawVar / max(meanLuma * meanLuma + 0.01f, 0.01f);
         resolveVariance = min(normVar, kRestirDisocclusionVarianceCap);
 
@@ -1649,7 +1737,16 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         resolveUniform(params.outResolveVariance)[pixel] = resolveVariance;
     }
     if (writeDebug) {
-        resolveUniform(params.outDebug)[pixel] = debugOut;
+        const float2 dbgResFloat = (float2(pixel) - float2(tileJitter)) / float(params.downsampleFactor);
+        const uint2 dbgCoord = params.upsampleMethod == kRestirUpsampleSpiral
+            ? uint2(clamp(int2(round(dbgResFloat)), int2(0), int2(resSize) - 1))
+            : min(pixel / params.downsampleFactor, resSize - 1u);
+        const uint4 dbgGeom = geomTex.Load(int3(dbgCoord, 0));
+        const float4 dbgRad = radTex.Load(int3(dbgCoord, 0));
+        const float dbgW = (isfinite(asfloat(dbgGeom.w)) && asfloat(dbgGeom.w) > 0.0f) ? asfloat(dbgGeom.w) : 0.0f;
+        resolveUniform(params.outDebug)[pixel] = (isfinite(dbgRad.a) && dbgRad.a > 0.0f)
+            ? float4(dbgRad.a, dbgW, asfloat(dbgGeom.y), float(dbgGeom.z & 0xfu))
+            : float4(0.0f);
     }
 #if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
     float avgHitDist = (lightingValid && totalWeight > 1e-6f)

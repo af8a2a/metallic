@@ -333,8 +333,11 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
         reflection.addBufferOutput("historyFixWorkCount", "Number of tiles needing HistoryFix")
             .buffer(sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite().bufferLayout("u32")
             .transient(RenderGraphInitialization::FullOverwrite);
-        reflection.addBufferOutput("historyFixActiveTiles", "Packed coordinates of tiles needing HistoryFix")
-            .buffer(tileCount * sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite().bufferLayout("u32");
+        auto& activeTiles = reflection.addBufferOutput("historyFixActiveTiles", "Packed coordinates of tiles needing HistoryFix")
+            .buffer(tileCount * sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite().bufferLayout("u32")
+            .transient(RenderGraphInitialization::FullOverwrite);
+        activeTiles.extentSourceInput = "position";
+        activeTiles.extentDivisor = 8u;
         reflection.addBufferOutput("historyFixDispatchArgs", "Indirect compute dispatch arguments for HistoryFix")
             .buffer(3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
             .stageAccess(Access::BufferIndirectRead).transient(RenderGraphInitialization::FullOverwrite);
@@ -574,7 +577,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     const std::string historyScope = "LumenTemporalGather." + context.passName() + ".";
     const std::array names{historyScope + "diffuse", historyScope + "geometry", historyScope + "shortRangeAO",
         historyScope + "roughSpecular", historyScope + "resolveVariance"};
-    const std::array formats{Format::RGBA16Sfloat, Format::RGBA32Sfloat, Format::R32Uint, Format::RGBA16Sfloat,
+    const std::array formats{Format::RGBA16Sfloat, Format::RG32Uint, Format::R32Uint, Format::RGBA16Sfloat,
         Format::R16Sfloat};
     const std::array enabledHistories{true, true, compiledShortRangeAO_, compiledRoughSpecular_,
         compiledVarianceGuidedBilateral_};
@@ -632,7 +635,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     params.normal = writer.sampledImageHandle(context.inputTexture("normal").view());
     params.directColor = writer.sampledImageHandle(context.inputTexture("directColor").view());
     params.previousDiffuse = historyValid ? writer.sampledImageHandle(previousDiffuse.view) : params.indirectDiffuse;
-    params.previousGeometry = historyValid ? writer.sampledImageHandle(previousGeometry.view) : params.position;
+    params.previousGeometry = historyValid ? writer.sampledImageHandle(previousGeometry.view) : ShaderSampledImage{};
     params.indirectOutput = writer.storageImageHandle(context.outputTexture("indirectDiffuse").view());
     params.color = writer.storageImageHandle(context.outputTexture("color").view());
     params.historyWeight = writer.storageImageHandle(context.outputTexture("historyWeight").view());

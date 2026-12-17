@@ -39,10 +39,10 @@ static const uint kReflectionDownsampleFactor = 1u;
 #define METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE 0
 #endif
 
-// UE6 WAVE_OP_WAVE_SIZE = 0 | 32 | 64: 16 tiles (1024 threads) per compaction group on Wave32/Wave64;
-// 1 tile (64 threads) for the non-wave-ops fallback to keep sharedTraceTexels compact and coherent.
+// 4 tiles (256 threads) per compaction group on Wave32/Wave64 maximizes SM occupancy
+// and shrinks workgroup barrier synchronization domains; 1 tile (64 threads) for non-wave-ops fallback.
 #if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
-static const uint kTilesPerCompactionGroup = 16u;
+static const uint kTilesPerCompactionGroup = 4u;
 #else
 static const uint kTilesPerCompactionGroup = 1u;
 #endif
@@ -322,24 +322,19 @@ void lumenReflectionCompactRaysMain(uint3 group : SV_GroupID, uint index : SV_Gr
             if (sceneDepth > 0.0f && sceneDepth < params.cardTraceEndDistance) {
                 const float rayCone = resolveUniform(params.rayData).Load(int3(pixel, 0)).w;
                 if (rayCone > 0.0f) {
-                    const float traceClass = resolveUniform(params.trace).Load(int3(pixel, 0)).y;
-                    if (traceClass != 5.0f && traceClass != 9.0f) {
-                        const float traceHitDistanceCm = resolveUniform(params.rayHitDistance).Load(int3(pixel, 0));
-                        traceValid = traceHitDistanceCm * 0.01f <= params.meshSDFTraceDistance;
-                    }
+                    // Screen/MeshSDF hits store strictly negative rayHitDistance (< 0); misses store >= 0.
+                    const float traceHitDistanceCm = resolveUniform(params.rayHitDistance).Load(int3(pixel, 0));
+                    traceValid = traceHitDistanceCm >= 0.0f && traceHitDistanceCm * 0.01f <= params.meshSDFTraceDistance;
                 }
             }
 #else
             if (sceneDepth > 0.0f) {
                 const float rayCone = resolveUniform(params.rayData).Load(int3(pixel, 0)).w;
                 if (rayCone > 0.0f) {
-                    const float traceClass = resolveUniform(params.trace).Load(int3(pixel, 0)).y;
-                    if (traceClass != 5.0f && traceClass != 9.0f) {
-                        // Ray generation also caps and quantizes the tracing extent in centimeters.
-                        const float maxTraceDistanceCm = f16tof32(f32tof16(min(params.maxTraceDistance * 100.0f, 65504.0f)) & 0x7fffu);
-                        const float traceHitDistanceCm = resolveUniform(params.rayHitDistance).Load(int3(pixel, 0));
-                        traceValid = traceHitDistanceCm <= maxTraceDistanceCm;
-                    }
+                    // Ray generation also caps and quantizes the tracing extent in centimeters.
+                    const float maxTraceDistanceCm = f16tof32(f32tof16(min(params.maxTraceDistance * 100.0f, 65504.0f)) & 0x7fffu);
+                    const float traceHitDistanceCm = resolveUniform(params.rayHitDistance).Load(int3(pixel, 0));
+                    traceValid = traceHitDistanceCm >= 0.0f && traceHitDistanceCm <= maxTraceDistanceCm;
                 }
             }
 #endif

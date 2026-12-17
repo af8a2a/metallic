@@ -653,9 +653,11 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
             .buffer(3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
             .stageAccess(Access::BufferIndirectRead).bufferLayout("u32")
             .transient(RenderGraphInitialization::FullOverwrite);
-        reflection.addBufferOutput("hitLightingItems", "Compacted 24-byte ReSTIR hit-lighting bookmarks")
+        auto& hlItems = reflection.addBufferOutput("hitLightingItems", "Compacted 24-byte ReSTIR hit-lighting bookmarks")
             .buffer(maxItems * kRestirHitLightingItemStride, kRestirHitLightingItemStride)
             .storageReadWrite().transient(RenderGraphInitialization::FullOverwrite);
+        hlItems.extentSourceInput = "position";
+        hlItems.extentDivisor = ds;
     }
 
     if (expDiff) {

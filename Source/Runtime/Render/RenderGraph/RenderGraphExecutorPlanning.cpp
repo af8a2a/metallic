@@ -1513,11 +1513,31 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     .logicalResourceId = (uint64_t{1} << 63) | nextAccelerationStructureResourceId.fetch_add(1),
                 };
             } else {
+                uint64_t resolvedBufferSize = field.size;
+                if (!field.extentSourceInput.empty()) {
+                    const auto input = inputAliases.find(makeRenderGraphFieldName(node.name, field.extentSourceInput));
+                    if (input == inputAliases.end() || field.extentDivisor == 0) {
+                        log = validationPrefix("invalid derived buffer extent for " + fullName);
+                        return makeError(Error::InvalidArgument);
+                    }
+                    const auto sourceExtent = resolvedTextureExtents.find(input->second);
+                    if (sourceExtent == resolvedTextureExtents.end()) {
+                        log = validationPrefix("buffer extent source is not a texture output: " + input->second);
+                        return makeError(Error::InvalidArgument);
+                    }
+                    const auto tiles = [&](uint32_t n) -> uint64_t {
+                        return uint64_t(n / field.extentDivisor + (n % field.extentDivisor != 0u));
+                    };
+                    const uint64_t elements = std::max<uint64_t>(
+                        tiles(sourceExtent->second.width) * tiles(sourceExtent->second.height), 1u);
+                    const uint64_t elementBytes = field.structureStride > 0u ? field.structureStride : 1u;
+                    resolvedBufferSize = elements * elementBytes;
+                }
                 if (!field.debugLayout.empty()) {
                     static const auto layouts = renderDebugLayouts();
                     const auto layout = layouts.find(field.debugLayout);
                     if (layout == layouts.end() || !layout->second.stride ||
-                        layout->second.stride != field.structureStride || field.size % layout->second.stride != 0) {
+                        layout->second.stride != field.structureStride || resolvedBufferSize % layout->second.stride != 0) {
                         log = validationPrefix("buffer debug layout/stride mismatch for '" + fullName + "': " + field.debugLayout);
                         return makeError(Error::InvalidArgument);
                     }
@@ -1560,7 +1580,7 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     : node.queueType == QueueType::Copy ? QueueAccessBits::Copy
                     : QueueAccessBits::Graphics;
                 BufferDesc desc{
-                    .size = field.size,
+                    .size = resolvedBufferSize,
                     .structureStride = field.structureStride,
                     .usage = usage,
                     .memoryLocation = markedBufferOutput

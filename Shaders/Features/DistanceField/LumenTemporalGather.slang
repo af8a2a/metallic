@@ -29,12 +29,12 @@ struct LumenTemporalGatherParams
     ResourceHandle<Texture2D<float4>> normal;
     ResourceHandle<Texture2D<float4>> directColor;
     ResourceHandle<Texture2D<float4>> previousDiffuse;
-    ResourceHandle<Texture2D<float4>> previousGeometry;
+    ResourceHandle<Texture2D<uint2>> previousGeometry;
     ResourceHandle<DiffuseTexture> indirectOutput;
     ResourceHandle<FullPrecisionTexture> color;
     ResourceHandle<ScalarTexture> historyWeight;
     ResourceHandle<DiffuseTexture> currentDiffuse;
-    ResourceHandle<FullPrecisionTexture> currentGeometry;
+    ResourceHandle<RWTexture2D<uint2>> currentGeometry;
     uint historyValid;
     uint width;
     uint height;
@@ -401,16 +401,6 @@ float3 temporalKarisInverseTonemap(float3 color)
 }
 #endif
 
-#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
-static const uint kClampTileSize = 8u;
-static const int kClampBorder = 1;
-static const uint kClampSharedSize = kClampTileSize + 2u * uint(kClampBorder);
-groupshared uint2 sharedClampDiffuse[kClampSharedSize][kClampSharedSize];
-groupshared uint sharedClampNormal[kClampSharedSize][kClampSharedSize];
-#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-groupshared uint2 sharedClampRoughSpec[kClampSharedSize][kClampSharedSize];
-#endif
-
 uint packTemporalOct16(float3 n)
 {
     float3 an = abs(n);
@@ -428,12 +418,21 @@ float3 unpackTemporalOct16(uint packed)
 {
     float2 p = float2(float(packed & 0xffffu), float(packed >> 16u)) * (2.0f / 65535.0f) - 1.0f;
     float3 n = float3(p.x, p.y, 1.0f - abs(p.x) - abs(p.y));
-    if (n.z < 0.0f) {
-        float2 s = float2(n.x >= 0.0f ? 1.0f : -1.0f, n.y >= 0.0f ? 1.0f : -1.0f);
-        n.xy = (1.0f - abs(n.yx)) * s;
-    }
-    return normalize(n);
+    float t = max(-n.z, 0.0f);
+    n.x += n.x >= 0.0f ? -t : t;
+    n.y += n.y >= 0.0f ? -t : t;
+    return n * rsqrt(max(dot(n, n), 1e-12f));
 }
+
+#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
+static const uint kClampTileSize = 8u;
+static const int kClampBorder = 1;
+static const uint kClampSharedSize = kClampTileSize + 2u * uint(kClampBorder);
+groupshared uint2 sharedClampDiffuse[kClampSharedSize][kClampSharedSize];
+groupshared uint sharedClampNormal[kClampSharedSize][kClampSharedSize];
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+groupshared uint2 sharedClampRoughSpec[kClampSharedSize][kClampSharedSize];
+#endif
 
 uint2 packClampHalf4(float3 rgb, float w)
 {
@@ -590,12 +589,13 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 wor
     int2 p01 = min(p00 + int2(0, 1), maxCoord);
     int2 p11 = min(p00 + int2(1, 1), maxCoord);
 
-    Texture2D<float4> previousGeometry = resolveUniform(params.previousGeometry);
-    float4 geometry00 = previousGeometry.Load(int3(p00, 0));
-    float4 geometry10 = previousGeometry.Load(int3(p10, 0));
-    float4 geometry01 = previousGeometry.Load(int3(p01, 0));
-    float4 geometry11 = previousGeometry.Load(int3(p11, 0));
-    float4 historySampleSceneDepth = float4(geometry00.w, geometry10.w, geometry01.w, geometry11.w);
+    Texture2D<uint2> previousGeometry = resolveUniform(params.previousGeometry);
+    uint2 geometry00 = previousGeometry.Load(int3(p00, 0));
+    uint2 geometry10 = previousGeometry.Load(int3(p10, 0));
+    uint2 geometry01 = previousGeometry.Load(int3(p01, 0));
+    uint2 geometry11 = previousGeometry.Load(int3(p11, 0));
+    float4 historySampleSceneDepth = float4(
+        asfloat(geometry00.x), asfloat(geometry10.x), asfloat(geometry01.x), asfloat(geometry11.x));
     float4 distanceToHistoryValue = abs(historySampleSceneDepth - reprojectedSceneDepth);
     float lumenDisocclusionDistanceThreshold = kLumenHistoryDistanceThreshold;
     lumenDisocclusionDistanceThreshold *= lerp(0.5f, 1.5f, randomScalar);
@@ -603,8 +603,11 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 wor
     lumenDisocclusionDistanceThreshold /= clamp(saturate(dot(v, normal)), 0.1f, 1.0f);
     float4 lumenDepthWeights = select(distanceToHistoryValue >= reprojectedSceneDepth * lumenDisocclusionDistanceThreshold,
         0.0f, 1.0f);
-    float4 historyNormalWeights = select(float4(dot(geometry00.xyz, normal), dot(geometry10.xyz, normal),
-        dot(geometry01.xyz, normal), dot(geometry11.xyz, normal)) < kLumenHistoryNormalCosThreshold, 0.0f, 1.0f);
+    float4 historyNormalWeights = select(float4(
+        dot(unpackTemporalOct16(geometry00.y), normal),
+        dot(unpackTemporalOct16(geometry10.y), normal),
+        dot(unpackTemporalOct16(geometry01.y), normal),
+        dot(unpackTemporalOct16(geometry11.y), normal)) < kLumenHistoryNormalCosThreshold, 0.0f, 1.0f);
     float2 historyFraction = historyFootprint.zw;
     float4 lumenHistoryWeights = getBilinearCustomWeights(historyFraction, lumenDepthWeights);
     lumenHistoryWeights *= historyNormalWeights;
@@ -614,17 +617,20 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 wor
     }
 
     // LumenScreenProbeGatherTemporal.usf full-resolution diffuse history.
-    float4 finalWeights = getBilinearCustomWeights(historyFraction, visibilityWeights);
+    // Pre-normalize finalWeights once to replace 5 separate divisions across diffuse/age/fastUpdate/spec/variance.
+    const float4 rawFinalWeights = getBilinearCustomWeights(historyFraction, visibilityWeights);
+    const float4 normWeights = rawFinalWeights * (1.0f / max(dot(rawFinalWeights, 1.0f), 0.00001f));
     Texture2D<float4> previousDiffuse = resolveUniform(params.previousDiffuse);
     float4 history00 = previousDiffuse.Load(int3(p00, 0));
     float4 history10 = previousDiffuse.Load(int3(p10, 0));
     float4 history01 = previousDiffuse.Load(int3(p01, 0));
     float4 history11 = previousDiffuse.Load(int3(p11, 0));
-    float3 historyDiffuseIndirect = weightedAverage(history00.rgb, history10.rgb, history01.rgb, history11.rgb, finalWeights);
+    float3 historyDiffuseIndirect = history00.rgb * normWeights.x + history10.rgb * normWeights.y +
+        history01.rgb * normWeights.z + history11.rgb * normWeights.w;
     float4 historyFastUpdateAmount;
     float4 historyNumFramesAccumulated = unpackHistoryState(float4(history00.w, history10.w, history01.w, history11.w),
         params.maxFramesAccumulated, historyFastUpdateAmount);
-    const float numFramesAccumulated = min(weightedAverage(historyNumFramesAccumulated + 1.0f, finalWeights),
+    const float numFramesAccumulated = min(dot(historyNumFramesAccumulated + 1.0f, normWeights),
         params.maxFramesAccumulated);
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
     // UE 5.7.4 defaults for FractionOfLightingMovingForFastUpdateMode and MaxFastUpdateModeAmount.
@@ -634,7 +640,7 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 wor
     float fastUpdateAmount = saturate(lightingIsMoving * invFractionOfLightingMovingForFastUpdateMode);
     fastUpdateAmount = saturate(min((fastUpdateAmount - 0.2f) / 0.8f, maxFastUpdateAmount));
     outFastUpdateAmount = fastUpdateAmount;
-    float fastUpdateHistory = weightedAverage(historyFastUpdateAmount, finalWeights);
+    float fastUpdateHistory = dot(historyFastUpdateAmount, normWeights);
     fastUpdateHistory = min(fastUpdateHistory, maxFastUpdateAmount);
     fastUpdateAmount = max(fastUpdateAmount, fastUpdateHistory);
     newNumFramesAccumulated = min(numFramesAccumulated, (1.0f - fastUpdateAmount) * params.maxFramesAccumulated);
@@ -657,9 +663,10 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 wor
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     // UE LumenScreenProbeGatherTemporal.usf reuses the diffuse geometry taps and age.
     Texture2D<float4> previousRoughSpecular = resolveUniform(params.previousRoughSpecular);
-    float3 historyRoughSpecular = weightedAverage(previousRoughSpecular.Load(int3(p00, 0)).rgb,
-        previousRoughSpecular.Load(int3(p10, 0)).rgb, previousRoughSpecular.Load(int3(p01, 0)).rgb,
-        previousRoughSpecular.Load(int3(p11, 0)).rgb, finalWeights);
+    float3 historyRoughSpecular = previousRoughSpecular.Load(int3(p00, 0)).rgb * normWeights.x +
+        previousRoughSpecular.Load(int3(p10, 0)).rgb * normWeights.y +
+        previousRoughSpecular.Load(int3(p01, 0)).rgb * normWeights.z +
+        previousRoughSpecular.Load(int3(p11, 0)).rgb * normWeights.w;
 #endif
 #if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
     clampHistoryTo3x3NeighborhoodShared(lane, normal, params.neighborhoodClampGamma,
@@ -678,7 +685,7 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 wor
         prevResolveVarTex.Load(int3(p10, 0)),
         prevResolveVarTex.Load(int3(p01, 0)),
         prevResolveVarTex.Load(int3(p11, 0)));
-    float historyVariance = max(weightedAverage(prevVar4, finalWeights), 0.0f);
+    float historyVariance = max(dot(prevVar4, normWeights), 0.0f);
     outResolveVariance = lerp(historyVariance, currentVariance, max(alpha, 0.15f));
 #endif
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
@@ -691,7 +698,7 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 wor
     half4 historyShortRangeAO01 = unpackSharedShortRangeAO(previousShortRangeAO.Load(int3(p01, 0)));
     half4 historyShortRangeAO11 = unpackSharedShortRangeAO(previousShortRangeAO.Load(int3(p11, 0)));
     half4 historyShortRangeAO = weightedAverageShortRangeAO(historyShortRangeAO00, historyShortRangeAO10,
-        historyShortRangeAO01, historyShortRangeAO11, half4(finalWeights));
+        historyShortRangeAO01, historyShortRangeAO11, half4(rawFinalWeights));
     ShortRangeAONeighborhood neighborhood = getShortRangeAONeighborhood(shortRangeAOSharedCoord, outShortRangeAO);
     historyShortRangeAO = clamp(historyShortRangeAO, neighborhood.center - neighborhood.extent,
         neighborhood.center + neighborhood.extent);
@@ -800,7 +807,7 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
 
         ScalarTexture historyWeight = resolveUniform(params.historyWeight);
         DiffuseTexture currentDiffuse = resolveUniform(params.currentDiffuse);
-        FullPrecisionTexture currentGeometry = resolveUniform(params.currentGeometry);
+        RWTexture2D<uint2> currentGeometry = resolveUniform(params.currentGeometry);
         storedDiffuse = quantizeHistoryLighting(outDiffuseIndirect, randomScalar);
         packedState = packHistoryState(outFastUpdateAmount, newNumFramesAccumulated, params.maxFramesAccumulated);
         historyWeight[thread.xy] = outHistoryWeight;
@@ -808,7 +815,9 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         resolveUniform(params.fastUpdateAmount)[thread.xy] = outFastUpdateAmount;
 #endif
         currentDiffuse[thread.xy] = float4(storedDiffuse, packedState);
-        currentGeometry[thread.xy] = float4(surfaceNormal, surface.w);
+        currentGeometry[thread.xy] = surface.w > 0.0f
+            ? uint2(asuint(surface.w), packTemporalOct16(surfaceNormal))
+            : uint2(0u, 0u);
 #if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
         const float storedVariance = surface.w > 0.0f ? outResolveVariance : 0.0f;
         resolveUniform(params.currentResolveVariance)[thread.xy] = storedVariance;
@@ -940,18 +949,29 @@ void accumulateHistoryFixNeighbor(LumenHistoryFixParams params, uint2 viewSize, 
 #endif
     inout float weightSum)
 {
-    const bool inView = all(neighborCoordInt >= int2(0)) && all(neighborCoordInt < int2(viewSize));
-    const uint2 neighborCoord = uint2(clamp(neighborCoordInt, int2(0), int2(viewSize) - 1));
-    const int3 neighborTexel = int3(neighborCoord, 0);
-
+    if (any(neighborCoordInt < int2(0)) || any(neighborCoordInt >= int2(viewSize))) {
+        return;
+    }
+    const int3 neighborTexel = int3(neighborCoordInt, 0);
     const float4 neighborSurface = position.Load(neighborTexel);
-    const bool neighborValid = neighborSurface.w > 0.0f;
-    const float3 neighborNormal = neighborValid ? normalize(normal.Load(neighborTexel).xyz) : float3(0.0f);
-
+    if (neighborSurface.w <= 0.0f) {
+        return;
+    }
     const float planeDistance = dot(neighborSurface.xyz - centerSurface.xyz, centerNormal);
-    const float depthWeight = exp2(-depthWeightScale * (planeDistance * planeDistance));
+    const float depthExp = -depthWeightScale * (planeDistance * planeDistance);
+    // Early-out before normal load, exp2, and radiance loads when depth weight is < 1e-5.
+    if (depthExp < -16.61f) {
+        return;
+    }
+    const float3 neighborNormal = normalize(normal.Load(neighborTexel).xyz);
     const float normalWeight = historyFixNormalWeight(centerNormal, neighborNormal);
-    const float weight = (inView && neighborValid) ? (depthWeight * normalWeight) : 0.0f;
+    if (normalWeight <= 1e-5f) {
+        return;
+    }
+    const float weight = exp2(depthExp) * normalWeight;
+    if (weight <= 1e-5f) {
+        return;
+    }
 
 #if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
     diffuseSum += temporalKarisTonemap(tempDiffuse.Load(neighborTexel).rgb) * weight;
@@ -991,7 +1011,7 @@ void lumenHistoryFixSetupArgsMain()
 }
 
 // UE6 LumenScreenProbeHistoryFix.usf ScreenProbeHistoryFixCS, fused with final composite.
-// Dispatched indirectly over active tiles that have at least one disoccluded or high-variance pixel.
+// Dispatched indirectly over active 8x8 tiles (preserves coalesced 2D texture writes & L1 spatial locality).
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)

@@ -476,7 +476,16 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
     const uint32_t tracingWidth = half ? (context.width + 1u) / 2u : context.width;
     const uint32_t tracingHeight = half ? (context.height + 1u) / 2u : context.height;
     const auto setTraceExtent = [&](RenderGraphField& field) {
-        if (half) { field.texture2D(tracingWidth, tracingHeight).matchOutputExtent = false; }
+        if (half) {
+            field.matchOutputExtent = false;
+            field.extentSourceInput = "position";
+            field.extentDivisor = 2;
+        }
+    };
+    const auto setDerivedBufferExtent = [](RenderGraphField& field, uint32_t divisor) -> RenderGraphField& {
+        field.extentSourceInput = "position";
+        field.extentDivisor = divisor;
+        return field;
     };
     const bool hardwareRayTracing = optionEnabled("hardwareRayTracing");
     if (hardwareRayTracing) {
@@ -512,13 +521,16 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
             return reflection.addBufferOutput(name, description).buffer(words * sizeof(uint32_t), sizeof(uint32_t))
                 .storageReadWrite().bufferLayout("u32");
         };
-        addWorkBuffer("reflectionTileMask", "Per-tile reflection participation bit", tileCount)
-            .transient(Initialization::FullOverwrite);
-        addWorkBuffer("reflectionActiveTiles", "Packed full-resolution reflection tiles", tileCount);
-        addWorkBuffer("reflectionClearTiles", "Packed tiles without reflection rays", tileCount);
+        setDerivedBufferExtent(addWorkBuffer("reflectionTileMask", "Per-tile reflection participation bit", tileCount)
+            .transient(Initialization::FullOverwrite), kReflectionTileSize);
+        setDerivedBufferExtent(addWorkBuffer("reflectionActiveTiles", "Packed full-resolution reflection tiles", tileCount),
+            kReflectionTileSize);
+        setDerivedBufferExtent(addWorkBuffer("reflectionClearTiles", "Packed tiles without reflection rays", tileCount),
+            kReflectionTileSize);
         addWorkBuffer("reflectionWorkCounts", "Active tiles, clear tiles, Mesh SDF rays and GDF rays", 4)
             .transient(Initialization::FullOverwrite);
-        addWorkBuffer("reflectionRayList", "Packed pixel coordinates from the latest unfinished-ray compaction", pixelCount);
+        setDerivedBufferExtent(addWorkBuffer("reflectionRayList", "Packed pixel coordinates from the latest unfinished-ray compaction", pixelCount),
+            half ? 2u : 1u);
         const auto addDispatchArgs = [&](const char* name, const char* description) {
             reflection.addBufferOutput(name, description)
                 .buffer(uint32_t(ReflectionDispatch::Count) * kReflectionDispatchBytes, sizeof(uint32_t)).storageWrite()
@@ -527,8 +539,10 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
         addDispatchArgs("reflectionDispatchArgs", "Active tiles, clear tiles, compaction, Mesh SDF and GDF dispatches");
         if (half) {
             const uint64_t traceTiles = uint64_t(reflectionTileCount(tracingWidth)) * reflectionTileCount(tracingHeight);
-            addWorkBuffer("reflectionTraceActiveTiles", "Packed half-resolution tracing tiles", traceTiles);
-            addWorkBuffer("reflectionTraceClearTiles", "Half-resolution tiles without reflection rays", traceTiles);
+            setDerivedBufferExtent(addWorkBuffer("reflectionTraceActiveTiles", "Packed half-resolution tracing tiles", traceTiles),
+                kReflectionTileSize * 2u);
+            setDerivedBufferExtent(addWorkBuffer("reflectionTraceClearTiles", "Half-resolution tiles without reflection rays", traceTiles),
+                kReflectionTileSize * 2u);
             addWorkBuffer("reflectionTraceWorkCounts", "Active and clear tracing tiles, Mesh SDF rays and GDF rays", 4)
                 .transient(Initialization::FullOverwrite);
             addDispatchArgs("reflectionTraceDispatchArgs", "Half-resolution tracing, compaction and traversal dispatches");
@@ -544,7 +558,6 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
         "Hit distance in meters, trace classification (5 Screen, 9 Mesh SDF), GDF clipmap and card cache classification")
         .storageWrite();
     trace.format = Format::RGBA32Sfloat;
-    if (classifiedTracing) { trace.stageAccess(Access::TextureSampleRead); }
     setTraceExtent(trace);
     auto& rayData = reflection.addTextureOutput("rayData", "Reflection ray direction and reciprocal PDF")
         .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
@@ -788,7 +801,7 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     return compileComposite(*device_, optionEnabled("roughSpecular"), composite_, log);
 }
 
-constexpr uint32_t kReflectionCompactionTilesWaveOps = 16u;
+constexpr uint32_t kReflectionCompactionTilesWaveOps = 4u;
 
 uint32_t selectReflectionWaveOpSize(const DeviceCapabilities& caps)
 {
@@ -1244,7 +1257,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         if (!tiled) { return makeError(tiled.error()); }
         const auto makeSchedule = [&](const LumenReflectionTiledParams& tiles, const char* arguments) {
             return writer.encode(LumenReflectionScheduleParams{
-                parameters.position, parameters.specular, parameters.rayData, parameters.rayHitDistance, sampledOutput("trace"),
+                parameters.position, parameters.specular, parameters.rayData, parameters.rayHitDistance, ShaderSampledImage{},
                 work("reflectionTileMask"), tiles.activeTiles, tiles.clearTiles, tiles.workCounts,
                 tiles.rayList, work(arguments), parameters.width, parameters.height, kReflectionMaxDispatchX,
                 parameters.maxRoughness, meshSDFTraceDistance_, kLumenCardTraceEndDistance, parameters.maxTraceDistance,
@@ -1322,7 +1335,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             {"closestHZB", read}, {"previousDepth", sample}, {"previousColor", sample}, {"traceView", read},
             {"reflections", store}, {"trace", store}, {"rayHitDistance", store}};
         const RenderGraphStageUse compactUses[]{traceArgs, traceTiles, {traceWorkCounts, readWrite},
-            {half ? "traceDepth" : "position", sample}, {"rayData", sample}, {"rayHitDistance", sample}, {"trace", sample},
+            {half ? "traceDepth" : "position", sample}, {"rayData", sample}, {"rayHitDistance", sample},
             {"reflectionRayList", write}};
         std::vector<RenderGraphStageUse> traceListUses{traceArgs, traceCounts, {"reflectionRayList", read},
             {"position", sample}, {"specular", sample}, {"rayData", sample},

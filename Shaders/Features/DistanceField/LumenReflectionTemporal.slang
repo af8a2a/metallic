@@ -153,31 +153,36 @@ ReflectionLightingHistory getReflectionLightingHistory(LumenReflectionTemporalPa
     if (!any(weights > 0.01f)) { return history; }
 
     let previousLighting = resolveUniform(params.previousLighting);
-    float4 specularHistory[4];
+    float4 specularAndSecondMoment = 0.0f;
+    [unroll]
     for (uint i = 0u; i < 4u; ++i) {
-        specularHistory[i] = previousLighting.Load(int3(taps[i], 0));
-        if (isReflectionLightingValid(specularHistory[i].rgb)) {
-            specularHistory[i].rgb = reflectionRGBToDenoiserSpace(specularHistory[i].rgb);
-        } else {
-            weights[i] = 0.0f;
+        if (weights[i] > 0.0f) {
+            float4 sampleHistory = previousLighting.Load(int3(taps[i], 0));
+            if (isReflectionLightingValid(sampleHistory.rgb)) {
+                sampleHistory.rgb = reflectionRGBToDenoiserSpace(sampleHistory.rgb);
+                specularAndSecondMoment += sampleHistory * weights[i];
+            } else {
+                weights[i] = 0.0f;
+            }
         }
     }
 
     history.valid = any(weights > 0.01f);
     if (history.valid) {
-        float weightSum = dot(weights, 1.0f);
-        float4 specularAndSecondMoment = 0.0f;
-        for (uint i = 0u; i < 4u; ++i) {
-            specularAndSecondMoment += specularHistory[i] * weights[i];
-        }
-        specularAndSecondMoment = specularAndSecondMoment / weightSum;
+        float invWeightSum = 1.0f / dot(weights, 1.0f);
+        specularAndSecondMoment *= invWeightSum;
         history.specular = specularAndSecondMoment.rgb;
         history.secondMoment = specularAndSecondMoment.w;
 
         let previousAge = resolveUniform(params.previousAge);
-        float4 age = float4(previousAge.Load(int3(taps[0], 0)), previousAge.Load(int3(taps[1], 0)),
-            previousAge.Load(int3(taps[2], 0)), previousAge.Load(int3(taps[3], 0)));
-        history.numFramesAccumulated = (dot(age, weights) * 32.0f) / weightSum;
+        float ageWeighted = 0.0f;
+        [unroll]
+        for (uint i = 0u; i < 4u; ++i) {
+            if (weights[i] > 0.0f) {
+                ageWeighted += previousAge.Load(int3(taps[i], 0)) * weights[i];
+            }
+        }
+        history.numFramesAccumulated = (ageWeighted * 32.0f) * invWeightSum;
     }
     return history;
 }

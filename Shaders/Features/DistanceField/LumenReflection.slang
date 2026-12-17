@@ -585,7 +585,8 @@ void lumenReflectionTraceScreenTiledMain(uint3 group : SV_GroupID, uint3 lane : 
     }
     const float hitDistanceCm = hitDistance * 100.0f;
     // Use the explicit half conversion of the fused handoff before the R16F store.
-    resolveUniform(params.outputRayHitDistance)[pixel] = hit ? -max(hitDistanceCm, 0.0f) : quantizeReflectionDistanceCm(hitDistanceCm);
+    // Encode hits strictly negative (< 0) so Compact can skip reading the RGBA32F trace texture.
+    resolveUniform(params.outputRayHitDistance)[pixel] = hit ? -max(hitDistanceCm, 1e-3f) : quantizeReflectionDistanceCm(hitDistanceCm);
 }
 #endif
 
@@ -617,7 +618,7 @@ void lumenReflectionTraceDetailTiledMain(uint3 group : SV_GroupID, uint lane : S
         writeTiledReflectionTrace(params, pixel, lighting, float4(hitDistance, float(kReflectionMeshSDFHit), -1.0f, float(cardState)));
     }
     const float hitDistanceCm = hitDistance * 100.0f;
-    rayHitDistance[pixel] = hit ? -max(hitDistanceCm, 0.0f) : quantizeReflectionDistanceCm(hitDistanceCm);
+    rayHitDistance[pixel] = hit ? -max(hitDistanceCm, 1e-3f) : quantizeReflectionDistanceCm(hitDistanceCm);
 }
 #endif
 
@@ -679,12 +680,14 @@ static const uint kSpatialReconstructionNumSamples = 5u;
 static const float kSpatialReconstructionKernelRadius = 8.0f;
 
 // UE 5.7.4 LumenReflectionResolve.usf, GetSampleWeight and BRDF.ush, D_GGX.
-float getReflectionSampleWeight(float3 rayDirection, float rayPDF, float3x3 tangentBasis, float3 v, float a2)
+// Only h.z = dot(worldNormal, H) is needed, avoiding tangent-basis construction and reciprocal round-trips.
+float getReflectionSampleWeight(float3 rayDirection, float invRayPDF, float3 worldNormal, float3 v, float a2, float a2OverPi)
 {
-    float3 h = mul(tangentBasis, normalize(v + rayDirection));
-    float d = (h.z * a2 - h.z) * h.z + 1.0f;
-    float sampleNDF = a2 / (kLumenProbePi * d * d);
-    return sampleNDF / rayPDF;
+    float3 hUnnorm = v + rayDirection;
+    float hLenSq = dot(hUnnorm, hUnnorm);
+    float hz = hLenSq > 1e-12f ? dot(worldNormal, hUnnorm * rsqrt(hLenSq)) : 0.0f;
+    float d = (hz * a2 - hz) * hz + 1.0f;
+    return (a2OverPi / (d * d)) * invRayPDF;
 }
 
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
@@ -765,7 +768,11 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
     float4 centerRay;
     const float fadeAlpha = reflectionRoughnessFade(params.maxRoughness, specular.w);
-    if (resolveUniform(params.position).Load(int3(pixel, 0)).w > 0.0f && any(specular.xyz > 0.0f) && fadeAlpha > 0.0f) {
+    float4 centerPosition = 0.0f;
+    if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f) {
+        centerPosition = resolveUniform(params.position).Load(int3(pixel, 0));
+    }
+    if (centerPosition.w > 0.0f) {
         float centerWeightSum;
         upsampleReflection2x2(params, pixel, centerLighting, centerWeightSum, minRayHitT, centerRay);
         let rayHitDistance = resolveUniform(params.rayHitDistance);
@@ -775,6 +782,7 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
     const float fadeAlpha = centerReflection.a;
     // Trace writes a positive cone for every emitted ray, including valid black misses.
     if (centerRay.w > 0.0f) {
+        const float4 centerPosition = resolveUniform(params.position).Load(int3(pixel, 0));
         let rayHitDistance = resolveUniform(params.rayHitDistance);
         centerLighting = reflectionRGBToDenoiserSpace(centerReflection.rgb);
         float centerWeightSum = 1.0f;
@@ -790,37 +798,41 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
         if (kernelRadiusInPixels > float(kReflectionDownsampleFactor)) {
             float2 blueNoise = lumenProbeBlueNoiseVec2(resolveUniform(params.blueNoise), pixel, params.frameIndex);
             let position = resolveUniform(params.position);
-            float3 translatedWorldPosition = position.Load(int3(pixel, 0)).xyz - params.camera.eye.xyz;
+            float3 translatedWorldPosition = centerPosition.xyz - params.camera.eye.xyz;
             float3 v = -normalize(translatedWorldPosition);
-            float3x3 tangentBasis = getReflectionTangentBasis(
-                normalize(resolveUniform(params.normal).Load(int3(pixel, 0)).xyz));
+            float3 worldNormal = normalize(resolveUniform(params.normal).Load(int3(pixel, 0)).xyz);
             float effectiveRoughness = clamp(roughness, 0.0f, 1.0f);
             float alpha = effectiveRoughness * effectiveRoughness;
             float a2 = alpha * alpha;
+            float a2OverPi = a2 * (1.0f / kLumenProbePi);
             float2 kernelMajorAxis = float2(kernelRadiusInPixels, 0.0f);
             float2 kernelMinorAxis = float2(0.0f, kernelRadiusInPixels);
 
             float centerRayHitT = minRayHitT;
             float centerSampleWeight = centerRay.w != 0.0f
-                ? getReflectionSampleWeight(centerRay.xyz, 1.0f / abs(centerRay.w), tangentBasis, v, a2) : 0.0f;
+                ? getReflectionSampleWeight(centerRay.xyz, abs(centerRay.w), worldNormal, v, a2, a2OverPi) : 0.0f;
             centerSampleWeight = max(centerSampleWeight, 0.001f);
             centerLighting *= centerSampleWeight;
             centerWeightSum = centerSampleWeight;
 
             float3 neighborLighting = 0.0f;
             float neighborWeightSum = 0.0f;
+            const uint2 tracingExtent = (extent + kReflectionDownsampleFactor - 1u) / kReflectionDownsampleFactor;
+#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
+            let traceDepthTex = resolveUniform(params.traceDepth);
+#endif
             for (uint neighborIndex = 0u; neighborIndex < kSpatialReconstructionNumSamples; ++neighborIndex) {
                 float2 neighborOffsetInRect = frac(lumenHammersley16(neighborIndex, kSpatialReconstructionNumSamples, uint2(0u, 0u)) + blueNoise);
                 float2 neighborOffset = uniformSampleDiskConcentric(neighborOffsetInRect);
                 neighborOffset = neighborOffset.x * kernelMajorAxis + neighborOffset.y * kernelMinorAxis;
                 int2 neighborPixel = int2(float2(pixel) + neighborOffset + 0.5f);
                 int2 neighborTracingCoord = neighborPixel / int(kReflectionDownsampleFactor);
-                const uint2 tracingExtent = (extent + kReflectionDownsampleFactor - 1u) / kReflectionDownsampleFactor;
                 if (all(neighborTracingCoord >= 0) && all(neighborTracingCoord < int2(tracingExtent))) {
-                    const float4 neighborRay = rayData.Load(int3(neighborTracingCoord, 0));
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
-                    if (resolveUniform(params.traceDepth).Load(int3(neighborTracingCoord, 0)) > 0.0f) {
+                    if (traceDepthTex.Load(int3(neighborTracingCoord, 0)) > 0.0f) {
+                        const float4 neighborRay = rayData.Load(int3(neighborTracingCoord, 0));
 #else
+                    const float4 neighborRay = rayData.Load(int3(neighborTracingCoord, 0));
                     if (neighborRay.w > 0.0f) {
 #endif
                         const uint2 receiverPixel = reflectionRayReceiverPixel(params, uint2(neighborTracingCoord));
@@ -829,14 +841,14 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
                         traceHitDistance = min(traceHitDistance, centerRayHitT);
 
                         float3 neighborHitPosition = neighborTranslatedWorldPosition + neighborRay.xyz * (traceHitDistance * 0.01f);
-                        float distanceToNeighborHit = length(neighborHitPosition - translatedWorldPosition);
-                        float3 directionToNeighborHit = neighborRay.xyz;
-                        if (distanceToNeighborHit > 0.0f) {
-                            directionToNeighborHit = (neighborHitPosition - translatedWorldPosition) / distanceToNeighborHit;
-                        }
+                        float3 toNeighborHit = neighborHitPosition - translatedWorldPosition;
+                        float distSq = dot(toNeighborHit, toNeighborHit);
+                        float3 directionToNeighborHit = distSq > 0.0f
+                            ? toNeighborHit * rsqrt(distSq)
+                            : neighborRay.xyz;
 
-                        float sampleWeight = getReflectionSampleWeight(directionToNeighborHit, 1.0f / abs(neighborRay.w),
-                            tangentBasis, v, a2);
+                        float sampleWeight = getReflectionSampleWeight(directionToNeighborHit, abs(neighborRay.w),
+                            worldNormal, v, a2, a2OverPi);
                         if (sampleWeight > 1e-6f) {
                             float3 sampleRadiance = reflectionRGBToDenoiserSpace(reflections.Load(int3(neighborTracingCoord, 0)).rgb);
                             neighborLighting += sampleRadiance * sampleWeight;
