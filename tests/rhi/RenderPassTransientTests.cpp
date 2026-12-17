@@ -127,12 +127,14 @@ private:
             if (!result.passed) { return result; }
         }
         for (const bool exportGuides : {false, true}) {
+            // Path tracing declares cross-frame temporal accumulation historyCurrent (Persistent / Unknown).
             if (exportGuides) {
                 result = verify("ScenePathTracePass", {{"exportDenoiserGuides", true}},
                     {{"color", unknown}, {"albedo", unknown}, {"specularAlbedo", unknown}, {"normalRoughness", unknown},
-                        {"motionVectors", unknown}, {"linearDepth", unknown}, {"specularHitDistance", unknown}, {"depth", unknown}});
+                        {"motionVectors", unknown}, {"linearDepth", unknown}, {"specularHitDistance", unknown}, {"depth", unknown},
+                        {"historyCurrent", unknown}});
             } else {
-                result = verify("ScenePathTracePass", properties, {{"color", unknown}});
+                result = verify("ScenePathTracePass", properties, {{"color", unknown}, {"historyCurrent", unknown}});
             }
             if (!result.passed) { return result; }
             if (exportGuides) {

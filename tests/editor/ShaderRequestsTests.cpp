@@ -2304,7 +2304,7 @@ TEST(TerrainVirtualTextureJobs, WorkerPartitionsMatchSerialEviction)
 
 TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)
 {
-    static_assert(sizeof(SceneRealtimeResourceParameters) == 544);
+    static_assert(sizeof(SceneRealtimeResourceParameters) == 560);
     static_assert(offsetof(SceneRealtimeResourceParameters, atmosphereWorldShadowFaces) == 452);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTTable) == 456);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTHeightfield) == 460);
@@ -2316,6 +2316,10 @@ TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderReq
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTNormalRoughnessBlocks) == 492);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedback) == 496);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTFeedbackReadback) == 500);
+    static_assert(offsetof(SceneRealtimeResourceParameters, toonSurfaceMask) == 544);
+    static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayVisibility) == 548);
+    static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayDepth) == 552);
+    static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayLayer) == 556);
 
     const SceneShaderOptions base;
     auto vt = base;
