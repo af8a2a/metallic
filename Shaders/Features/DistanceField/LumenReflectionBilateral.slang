@@ -17,6 +17,11 @@ struct LumenReflectionBilateralParams
     uint width, height, frameIndex;
     ResourceHandle<Texture2D<float2>> blueNoise;
     float globalLightingFastUpdate;
+#if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
+    ResourceHandle<StructuredBuffer<uint>> activeTiles, workCounts;
+    uint maxDispatchX;
+    uint tiledPad0;
+#endif
 };
 
 static const uint kReflectionBilateralNumSamples = 4u;
@@ -59,10 +64,19 @@ float3 inverseTonemapReflectionDisocclusion(float3 lighting, float disocclusionF
 // UE6 LumenReflectionDenoiserSpatial.usf, full-resolution opaque permutation.
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID)
+void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID, uint3 group : SV_GroupID,
+    uint3 local : SV_GroupThreadID)
 {
     LumenReflectionBilateralParams params = getParameters<LumenReflectionBilateralParams>();
-    uint2 pixel = thread.xy;
+#if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
+    const uint tileCount = resolveUniform(params.workCounts)[0u];
+    const uint tileIndex = group.y * min(tileCount, params.maxDispatchX) + group.x;
+    if (tileIndex >= tileCount) { return; }
+    const uint tile = resolveUniform(params.activeTiles)[tileIndex];
+    const uint2 pixel = uint2(tile & 0xfffu, tile >> 12u) * 8u + local.xy;
+#else
+    const uint2 pixel = thread.xy;
+#endif
     uint2 extent = uint2(params.width, params.height);
     if (any(pixel >= extent)) { return; }
 

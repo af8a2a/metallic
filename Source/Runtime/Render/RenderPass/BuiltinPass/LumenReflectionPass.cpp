@@ -36,7 +36,9 @@ constexpr uint64_t kLumenReflectionHardwareMaterialABI = 0x4c554d454e05000full;
 constexpr uint64_t kLumenReflectionTiledHardwareMaterialABI = 0x4c554d454e050010ull;
 constexpr uint64_t kLumenReflectionScheduleABI = 0x4c554d454e050008ull;
 constexpr uint64_t kLumenReflectionTemporalABI = 0x4c554d454e060001ull;
+constexpr uint64_t kLumenReflectionTemporalTiledABI = 0x4c554d454e060002ull;
 constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070002ull;
+constexpr uint64_t kLumenReflectionBilateralTiledABI = 0x4c554d454e070003ull;
 constexpr uint64_t kLumenReflectionCompositeABI = 0x4c554d454e080001ull;
 constexpr char kLumenReflectionShaderModule[] = "Features/DistanceField/LumenReflection";
 constexpr char kScheduleModule[] = "Features/DistanceField/LumenReflectionSchedule";
@@ -47,6 +49,7 @@ constexpr SlangMacroDefine kDownsample2X{"METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2
 constexpr SlangMacroDefine kExportDedicatedRays{"METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS", "1"};
 constexpr SlangMacroDefine kHardwareRayTracing{"METALLIC_LUMEN_REFLECTION_HWRT", "1"};
 constexpr SlangMacroDefine kHardwareRayTracingMaterial{"METALLIC_LUMEN_REFLECTION_HWRT_MATERIAL", "1"};
+constexpr SlangMacroDefine kTiledDenoise{"METALLIC_LUMEN_REFLECTION_TILED_DENOISE", "1"};
 constexpr std::array kHistoryNames{"lighting", "depth", "age"};
 constexpr std::array kHistoryFormats{Format::RGBA16Sfloat, Format::R32Sfloat, Format::R8Unorm};
 constexpr uint32_t kReflectionScreenTraceViewStride = sizeof(ViewConstants) + 4 * sizeof(uint32_t);
@@ -189,6 +192,18 @@ static_assert(offsetof(LumenReflectionTemporalParams, temporalReflections) == 36
     offsetof(LumenReflectionTemporalParams, globalLightingFastUpdate) == 236 &&
     sizeof(LumenReflectionTemporalParams) == 240);
 
+struct LumenReflectionTemporalTiledParams {
+    LumenReflectionTemporalParams base;
+    ShaderBuffer activeTiles, clearTiles, workCounts;
+    uint32_t maxDispatchX;
+    ShaderStorageImage bilateralReflections;
+    uint32_t tiledPad0, tiledPad1, tiledPad2;
+};
+static_assert(offsetof(LumenReflectionTemporalTiledParams, activeTiles) == 240 &&
+    offsetof(LumenReflectionTemporalTiledParams, maxDispatchX) == 252 &&
+    offsetof(LumenReflectionTemporalTiledParams, bilateralReflections) == 256 &&
+    sizeof(LumenReflectionTemporalTiledParams) == 272);
+
 struct LumenReflectionBilateralParams {
     ViewCameraConstants camera;
     ShaderSampledImage position, normal, specular, temporalReflections, currentLighting, currentAge;
@@ -203,6 +218,16 @@ static_assert(offsetof(LumenReflectionBilateralParams, position) == 80 &&
     offsetof(LumenReflectionBilateralParams, blueNoise) == 120 &&
     offsetof(LumenReflectionBilateralParams, globalLightingFastUpdate) == 124 &&
     sizeof(LumenReflectionBilateralParams) == 128);
+
+struct LumenReflectionBilateralTiledParams {
+    LumenReflectionBilateralParams base;
+    ShaderBuffer activeTiles, workCounts;
+    uint32_t maxDispatchX;
+    uint32_t tiledPad0;
+};
+static_assert(offsetof(LumenReflectionBilateralTiledParams, activeTiles) == 128 &&
+    offsetof(LumenReflectionBilateralTiledParams, maxDispatchX) == 136 &&
+    sizeof(LumenReflectionBilateralTiledParams) == 144);
 
 struct LumenReflectionCompositeParams {
     ShaderSampledImage sceneColor, specular, bilateralReflections, position, roughSpecular;
@@ -409,6 +434,7 @@ private:
     ComputeKernel compactDetailRays_, setupDetailArgs_, traceDetailRays_;
     ComputeKernel compactGDFRays_, setupGDFArgs_, traceGDFRays_;
     ComputeKernel resolve_;
+    ComputeKernel clearDenoisedTiles_;
     ComputeKernel temporal_;
     ComputeKernel bilateral_;
     ComputeKernel composite_;
@@ -730,18 +756,35 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
             return result;
         }
     }
-    const auto temporalDefines = halfResolution() ? std::span(&kDownsample2X, 1u) : std::span<const SlangMacroDefine>{};
+    const bool classified = optionEnabled("classifiedTracing");
+    std::vector<SlangMacroDefine> temporalDefines;
+    if (halfResolution()) { temporalDefines.push_back(kDownsample2X); }
+    if (classified) { temporalDefines.push_back(kTiledDenoise); }
+    const auto temporalAbi = classified
+        ? parameterAbi<LumenReflectionTemporalTiledParams>(kLumenReflectionTemporalTiledABI)
+        : parameterAbi<LumenReflectionTemporalParams>(kLumenReflectionTemporalABI);
     auto result = registry.getComputeKernel(*device_,
         {.moduleName = kTemporalModule, .entryPointName = "lumenReflectionTemporalMain",
             .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = temporalDefines},
-        {.parameters = parameterAbi<LumenReflectionTemporalParams>(kLumenReflectionTemporalABI),
-            .debugName = "LumenReflectionTemporal"}, temporal_, log);
+        {.parameters = temporalAbi,
+            .debugName = classified ? "LumenReflectionTemporalTiled" : "LumenReflectionTemporal"}, temporal_, log);
     if (!result) { return result; }
+    if (classified) {
+        result = registry.getComputeKernel(*device_,
+            {.moduleName = kTemporalModule, .entryPointName = "lumenReflectionClearDenoisedTilesMain",
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = temporalDefines},
+            {.parameters = temporalAbi, .debugName = "LumenReflectionClearDenoisedTiles"}, clearDenoisedTiles_, log);
+        if (!result) { return result; }
+    }
+    const auto bilateralDefines = classified ? std::span(&kTiledDenoise, 1u) : std::span<const SlangMacroDefine>{};
+    const auto bilateralAbi = classified
+        ? parameterAbi<LumenReflectionBilateralTiledParams>(kLumenReflectionBilateralTiledABI)
+        : parameterAbi<LumenReflectionBilateralParams>(kLumenReflectionBilateralABI);
     result = registry.getComputeKernel(*device_,
         {.moduleName = kBilateralModule, .entryPointName = "lumenReflectionBilateralMain",
-            .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
-        {.parameters = parameterAbi<LumenReflectionBilateralParams>(kLumenReflectionBilateralABI),
-            .debugName = "LumenReflectionBilateral"}, bilateral_, log);
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = bilateralDefines},
+        {.parameters = bilateralAbi,
+            .debugName = classified ? "LumenReflectionBilateralTiled" : "LumenReflectionBilateral"}, bilateral_, log);
     if (!result || optionEnabled("traceOnly")) { return result; }
     return compileComposite(*device_, optionEnabled("roughSpecular"), composite_, log);
 }
@@ -1069,9 +1112,6 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .frameIndex = parameters.frameIndex,
         .globalLightingFastUpdate = globalLightingFastUpdate,
     };
-    const auto encodedTemporal = writer.encode(temporalParams, kLumenReflectionTemporalABI);
-    if (!encodedTemporal) { return makeError(encodedTemporal.error()); }
-
     const LumenReflectionBilateralParams bilateralParams{
         .camera = parameters.camera,
         .position = parameters.position,
@@ -1087,8 +1127,17 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .blueNoise = parameters.blueNoise,
         .globalLightingFastUpdate = globalLightingFastUpdate,
     };
-    const auto encodedBilateral = writer.encode(bilateralParams, kLumenReflectionBilateralABI);
-    if (!encodedBilateral) { return makeError(encodedBilateral.error()); }
+    const bool classified = optionEnabled("classifiedTracing");
+    std::optional<EncodedParameters> encodedTemporal;
+    std::optional<EncodedParameters> encodedBilateral;
+    if (!classified) {
+        const auto encT = writer.encode(temporalParams, kLumenReflectionTemporalABI);
+        if (!encT) { return makeError(encT.error()); }
+        encodedTemporal.emplace(*encT);
+        const auto encB = writer.encode(bilateralParams, kLumenReflectionBilateralABI);
+        if (!encB) { return makeError(encB.error()); }
+        encodedBilateral.emplace(*encB);
+    }
 
     const bool traceOnly = optionEnabled("traceOnly");
     const bool roughSpecular = optionEnabled("roughSpecular");
@@ -1288,6 +1337,25 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         std::vector<RenderGraphStageUse> tiledResolveUses(std::begin(resolveUses), std::end(resolveUses));
         tiledResolveUses.insert(tiledResolveUses.end(), {dispatchArgs, workCounts, activeTiles});
         if (half) { tiledResolveUses.push_back({"traceDepth", sample}); }
+        const auto encodedTemporalTiled = writer.encode(LumenReflectionTemporalTiledParams{
+            temporalParams, tiledParams.activeTiles, tiledParams.clearTiles, tiledParams.workCounts,
+            kReflectionMaxDispatchX, bilateralParams.bilateralReflections, 0u, 0u, 0u,
+        }, kLumenReflectionTemporalTiledABI);
+        if (!encodedTemporalTiled) { return makeError(encodedTemporalTiled.error()); }
+        const auto encodedBilateralTiled = writer.encode(LumenReflectionBilateralTiledParams{
+            bilateralParams, tiledParams.activeTiles, tiledParams.workCounts, kReflectionMaxDispatchX, 0u,
+        }, kLumenReflectionBilateralTiledABI);
+        if (!encodedBilateralTiled) { return makeError(encodedBilateralTiled.error()); }
+        const RenderGraphStageUse clearDenoisedUses[]{
+            dispatchArgs, workCounts, {"reflectionClearTiles", read},
+            {"temporalReflections", store}, {"temporalState", store},
+            {"currentLighting", store}, {"currentDepth", store}, {"currentAge", store},
+            {"bilateralReflections", store},
+        };
+        std::vector<RenderGraphStageUse> tiledTemporalUses(temporalUses.begin(), temporalUses.end());
+        tiledTemporalUses.insert(tiledTemporalUses.end(), {dispatchArgs, workCounts, activeTiles});
+        std::vector<RenderGraphStageUse> tiledBilateralUses(std::begin(bilateralUses), std::end(bilateralUses));
+        tiledBilateralUses.insert(tiledBilateralUses.end(), {dispatchArgs, workCounts, activeTiles});
         stages.insert(stages.end(), {
             {"Initialize reflection work counts", initUses, [&](CommandBuffer& cmd) {
                 return initWork_.dispatch(cmd, *schedule, 1, 1);
@@ -1300,6 +1368,9 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             }},
             {"Set up reflection tile dispatches", setupUses, [&](CommandBuffer& cmd) {
                 return setupTileArgs_.dispatch(cmd, *schedule, 1, 1);
+            }},
+            {"Clear unused denoised reflection tiles", clearDenoisedUses, [&](CommandBuffer& cmd) {
+                return indirect(clearDenoisedTiles_, *encodedTemporalTiled, ReflectionDispatch::ClearTiles, cmd);
             }},
         });
         if (half) {
@@ -1364,8 +1435,19 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             {"Resolve active reflection tiles", tiledResolveUses, [&](CommandBuffer& cmd) {
                 return indirect(resolve_, *tiled, ReflectionDispatch::ActiveTiles, cmd);
             }},
+            {"Reproject and accumulate reflections", tiledTemporalUses, [&](CommandBuffer& cmd) {
+                return indirect(temporal_, *encodedTemporalTiled, ReflectionDispatch::ActiveTiles, cmd);
+            }},
+            {"Bilateral filter reflections", tiledBilateralUses, [&](CommandBuffer& cmd) {
+                return indirect(bilateral_, *encodedBilateralTiled, ReflectionDispatch::ActiveTiles, cmd);
+            }},
         });
-        result = executeWithDenoising();
+        if (encodedComposite) {
+            stages.push_back({"Composite reflections", std::span(compositeUses).first(roughSpecular ? 6u : 4u), [&](CommandBuffer& cmd) {
+                return composite_.dispatch(cmd, *encodedComposite, groupsX, groupsY);
+            }});
+        }
+        result = context.executeStages(stages, {}, textures);
     } else {
         if (meshGridFrame) {
             LumenMeshSDFGrid::appendTraceUses(traceUses);

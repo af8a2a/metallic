@@ -23,6 +23,12 @@ struct LumenReflectionTemporalParams
     ViewCameraConstants currentCamera, previousCamera;
     uint historyValid, dynamicReprojection, frameIndex;
     float globalLightingFastUpdate;
+#if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
+    ResourceHandle<StructuredBuffer<uint>> activeTiles, clearTiles, workCounts;
+    uint maxDispatchX;
+    ResourceHandle<RWTexture2D<float4>> bilateralReflections;
+    uint tiledPad0, tiledPad1, tiledPad2;
+#endif
 };
 
 static const uint kReflectionTemporalTileSize = 8u;
@@ -184,6 +190,28 @@ float3 previousReflectionScreenPosition(ScreenTraceProjection previous, float3 w
     return previousClip.xyz / previousClip.w;
 }
 
+#if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void lumenReflectionClearDenoisedTilesMain(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
+{
+    LumenReflectionTemporalParams params = getParameters<LumenReflectionTemporalParams>();
+    const uint tileCount = resolveUniform(params.workCounts)[1u];
+    const uint tileIndex = group.y * min(tileCount, params.maxDispatchX) + group.x;
+    if (tileIndex >= tileCount) { return; }
+    const uint tile = resolveUniform(params.clearTiles)[tileIndex];
+    const uint2 pixel = uint2(tile & 0xfffu, tile >> 12u) * kReflectionTemporalTileSize + local.xy;
+    if (any(pixel >= uint2(params.width, params.height))) { return; }
+    const float4 invalid = float4(kInvalidReflectionLighting, 0.0f);
+    resolveUniform(params.temporalReflections)[pixel] = invalid;
+    resolveUniform(params.temporalState)[pixel] = float2(0.0f, 0.0f);
+    resolveUniform(params.currentLighting)[pixel] = invalid;
+    resolveUniform(params.currentDepth)[pixel] = 0.0f;
+    resolveUniform(params.currentAge)[pixel] = 0.0f;
+    resolveUniform(params.bilateralReflections)[pixel] = invalid;
+}
+#endif
+
 // UE6 LumenReflectionDenoiserTemporal.usf, opaque permutation.
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -191,27 +219,40 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
     uint3 group : SV_GroupID)
 {
     LumenReflectionTemporalParams params = getParameters<LumenReflectionTemporalParams>();
-    uint2 pixel = thread.xy;
+#if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
+    const uint tileCount = resolveUniform(params.workCounts)[0u];
+    const uint tileIndex = group.y * min(tileCount, params.maxDispatchX) + group.x;
+    const bool tileValid = tileIndex < tileCount;
+    const uint tile = tileValid ? resolveUniform(params.activeTiles)[tileIndex] : 0u;
+    const uint2 tileOrigin = uint2(tile & 0xfffu, tile >> 12u) * kReflectionTemporalTileSize;
+    const uint2 pixel = tileOrigin + local.xy;
+#else
+    const bool tileValid = true;
+    const uint2 tileOrigin = group.xy * kReflectionTemporalTileSize;
+    const uint2 pixel = thread.xy;
+#endif
     uint2 extent = uint2(params.width, params.height);
     let resolved = resolveUniform(params.resolvedReflections);
-    for (uint y = local.y; y < kReflectionTemporalSharedSize; y += kReflectionTemporalTileSize) {
-        for (uint x = local.x; x < kReflectionTemporalSharedSize; x += kReflectionTemporalTileSize) {
-            int2 coord = int2(group.xy * kReflectionTemporalTileSize + uint2(x, y)) - kReflectionTemporalTileBorder;
-            float4 ycocgAndWeight = 0.0f;
-            bool corner = (x == 0u || x + 1u == kReflectionTemporalSharedSize) &&
-                (y == 0u || y + 1u == kReflectionTemporalSharedSize);
-            if (!corner && all(coord >= 0) && all(coord < int2(extent))) {
-                float3 sample = resolved.Load(int3(coord, 0)).rgb;
-                if (isReflectionLightingValid(sample)) {
-                    ycocgAndWeight = float4(reflectionRGBToYCoCg(reflectionRGBToDenoiserSpace(sample)), 1.0f);
+    if (tileValid) {
+        for (uint y = local.y; y < kReflectionTemporalSharedSize; y += kReflectionTemporalTileSize) {
+            for (uint x = local.x; x < kReflectionTemporalSharedSize; x += kReflectionTemporalTileSize) {
+                int2 coord = int2(tileOrigin + uint2(x, y)) - kReflectionTemporalTileBorder;
+                float4 ycocgAndWeight = 0.0f;
+                bool corner = (x == 0u || x + 1u == kReflectionTemporalSharedSize) &&
+                    (y == 0u || y + 1u == kReflectionTemporalSharedSize);
+                if (!corner && all(coord >= 0) && all(coord < int2(extent))) {
+                    float3 sample = resolved.Load(int3(coord, 0)).rgb;
+                    if (isReflectionLightingValid(sample)) {
+                        ycocgAndWeight = float4(reflectionRGBToYCoCg(reflectionRGBToDenoiserSpace(sample)), 1.0f);
+                    }
                 }
+                sharedResolvedSpecularYCoCg[x][y] = packReflectionLighting(ycocgAndWeight);
             }
-            sharedResolvedSpecularYCoCg[x][y] = packReflectionLighting(ycocgAndWeight);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (any(pixel >= extent)) { return; }
+    if (!tileValid || any(pixel >= extent)) { return; }
     float4 position = resolveUniform(params.position).Load(int3(pixel, 0));
     float4 centerResolved = resolved.Load(int3(pixel, 0));
     float3 specularLighting = centerResolved.rgb;

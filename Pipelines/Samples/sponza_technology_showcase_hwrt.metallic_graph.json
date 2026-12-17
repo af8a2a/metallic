@@ -29,7 +29,7 @@
                 "path": "Asset/Sponza/SponzaTechnologyShowcase.metallic_scene.json", "materialBinning": true, "outputLinear": true,
                 "directionalAtmosphereShadows": true, "independentViewClouds": true,
                 "exportLumenReceivers": true, "exportLumenPreviousPosition": true, "exportLumenSpecular": true,
-                "exportUpscalerGuides": true, "decalFullScan": false
+                "exportLumenDiffuseAlbedo": true, "exportUpscalerGuides": true, "decalFullScan": false
             }},
         {"id": 5, "name": "SurfaceCache", "type": "LumenSurfaceCachePass", "position": {"x": 370, "y": 470},
             "properties": {
@@ -54,7 +54,8 @@
                 "temporalResampling": true, "numSpatialPasses": 2, "numSpatialSamples": 4,
                 "spatialVisibility": "hwrtFinal", "upsampleMethod": "spiral", "upsampleNumSamples": 12,
                 "radianceCache": false, "dynamicReprojection": true, "fastLightingUpdate": true,
-                "roughSpecular": true, "exportResolveVariance": true,
+                "roughSpecular": true, "exportIndirectIrradiance": true, "exportColor": false,
+                "exportResolveVariance": true,
                 "hardwareAlphaTest": true, "hitLighting": true
             }},
         {"id": 9, "name": "Temporal", "type": "LumenTemporalGatherPass", "position": {"x": 1310, "y": 140},
@@ -139,10 +140,10 @@
         {"id": 30, "src": "Deferred.lumenPosition", "dst": "Gather.position"},
         {"id": 31, "src": "Deferred.lumenNormal", "dst": "Gather.normal"},
         {"id": 32, "src": "Deferred.lumenDiffuse", "dst": "Gather.diffuse"},
-        {"id": 33, "src": "Deferred.color", "dst": "Gather.directColor"},
+        {"id": 33, "src": "Deferred.lumenDiffuseAlbedo", "dst": "Temporal.diffuseAlbedo"},
         {"id": 34, "src": "Deferred.lumenPreviousPosition", "dst": "Gather.previousPosition"},
         {"id": 35, "src": "Deferred.lumenSpecular", "dst": "Gather.specular"},
-        {"id": 36, "src": "Gather.indirectDiffuse", "dst": "Temporal.currentIndirectDiffuse"},
+        {"id": 36, "src": "Gather.indirectIrradiance", "dst": "Temporal.currentIndirectDiffuse"},
         {"id": 37, "src": "Gather.roughSpecular", "dst": "Temporal.currentRoughSpecular"},
         {"id": 38, "src": "Gather.resolveVariance", "dst": "Temporal.resolveVariance"},
         {"id": 39, "src": "Deferred.lumenPosition", "dst": "Temporal.position"},

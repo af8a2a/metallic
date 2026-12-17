@@ -24,15 +24,16 @@ namespace {
 
 constexpr char kLumenReSTIRShaderModule[] = "Features/DistanceField/LumenReSTIRGather";
 
-constexpr uint64_t kLumenReSTIRValidateABI                = 0x4c554d454e0a0001ull;
-constexpr uint64_t kLumenReSTIRInitialSampleABI           = 0x4c554d454e0a0002ull;
-constexpr uint64_t kLumenReSTIRTemporalResampleABI        = 0x4c554d454e0a0003ull;
-constexpr uint64_t kLumenReSTIRSpatialResampleABI         = 0x4c554d454e0a0004ull;
-constexpr uint64_t kLumenReSTIRUpsampleABI                = 0x4c554d454e0a0005ull;
-constexpr uint64_t kLumenReSTIRValidateMaterialABI        = 0x4c554d454e0a0011ull;
-constexpr uint64_t kLumenReSTIRInitialSampleMaterialABI   = 0x4c554d454e0a0012ull;
-constexpr uint64_t kLumenReSTIRSpatialResampleMaterialABI = 0x4c554d454e0a0014ull;
-constexpr uint64_t kLumenReSTIRUpsampleNRDABI             = 0x4c554d454e0a0015ull;
+constexpr uint64_t kLumenReSTIRValidateABI                = 0x4c554d454e0a0101ull;
+constexpr uint64_t kLumenReSTIRInitialSampleABI           = 0x4c554d454e0a0102ull;
+constexpr uint64_t kLumenReSTIRTemporalResampleABI        = 0x4c554d454e0a0103ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleNoHwrtABI   = 0x4c554d454e0a0104ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleHwrtABI     = 0x4c554d454e0a0106ull;
+constexpr uint64_t kLumenReSTIRUpsampleABI                = 0x4c554d454e0a0105ull;
+constexpr uint64_t kLumenReSTIRValidateMaterialABI        = 0x4c554d454e0a0111ull;
+constexpr uint64_t kLumenReSTIRInitialSampleMaterialABI   = 0x4c554d454e0a0112ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleMaterialABI = 0x4c554d454e0a0116ull;
+constexpr uint64_t kLumenReSTIRUpsampleNRDABI             = 0x4c554d454e0a0115ull;
 
 constexpr uint32_t kRestirTraceFlagHasWRC    = 1u << 0u;
 constexpr uint32_t kRestirTraceFlagHeightFog = 1u << 1u;
@@ -57,6 +58,7 @@ constexpr uint32_t kRestirUpsampleFlagWriteDebug      = 1u << 3u;
 constexpr uint32_t kRestirUpsampleFlagFastUpdate      = 1u << 4u;
 constexpr uint32_t kRestirUpsampleFlagHasPrevPos      = 1u << 5u;
 constexpr uint32_t kRestirUpsampleFlagHistoryValid    = 1u << 6u;
+constexpr uint32_t kRestirUpsampleFlagWriteColor      = 1u << 7u;
 
 constexpr uint32_t kRestirScreenTraceViewStride = sizeof(ViewConstants) + 4u * sizeof(uint32_t);
 constexpr uint32_t kRestirRadianceCacheClipmapStride = 48u;
@@ -67,34 +69,39 @@ struct alignas(16) LumenReSTIRValidateParams {
     LumenSkyParameters sky;
     ShaderSampledImage prevReservoirGeom;
     ShaderSampledImage prevReservoirRadiance;
-    ShaderSampledImage prevDownsampledPos;
-    ShaderSampledImage prevDownsampledNormal;
+    ShaderSampledImage prevDownsampledGeom;
     ShaderStorageImage outReservoirGeom;
     ShaderStorageImage outReservoirRadiance;
     ShaderBuffer cacheIndirection;
     ShaderBuffer cacheClipmaps;
     ShaderSampledImage cacheRadiance;
+    ShaderBuffer view;
+    uint32_t width;
+    uint32_t height;
     uint32_t reservoirWidth;
     uint32_t reservoirHeight;
+    uint32_t downsampleFactor;
+    uint32_t prevTemporalIndex;
     uint32_t flags;
     float maxTraceDistance;
     float maxRayIntensity;
     float rayBias;
     float minSurfaceCacheDistance;
 };
-static_assert(sizeof(LumenReSTIRValidateParams) == 240 &&
+static_assert(sizeof(LumenReSTIRValidateParams) == 256 &&
     offsetof(LumenReSTIRValidateParams, heightFog) == 64 &&
     offsetof(LumenReSTIRValidateParams, sky) == 160 &&
     offsetof(LumenReSTIRValidateParams, prevReservoirGeom) == 176 &&
-    offsetof(LumenReSTIRValidateParams, reservoirWidth) == 212 &&
-    offsetof(LumenReSTIRValidateParams, maxTraceDistance) == 224);
+    offsetof(LumenReSTIRValidateParams, view) == 208 &&
+    offsetof(LumenReSTIRValidateParams, width) == 212 &&
+    offsetof(LumenReSTIRValidateParams, maxTraceDistance) == 240);
 
 struct alignas(16) LumenReSTIRValidateMaterialParams {
     LumenReSTIRValidateParams base;
     ShaderLumenHardwareMaterialBindings hwMaterial;
 };
-static_assert(sizeof(LumenReSTIRValidateMaterialParams) == 320 &&
-    offsetof(LumenReSTIRValidateMaterialParams, hwMaterial) == 240);
+static_assert(sizeof(LumenReSTIRValidateMaterialParams) == 336 &&
+    offsetof(LumenReSTIRValidateMaterialParams, hwMaterial) == 256);
 
 struct alignas(16) LumenReSTIRInitialSampleParams {
     ShaderLumenHardwareTraceBindings hwTrace;
@@ -103,8 +110,7 @@ struct alignas(16) LumenReSTIRInitialSampleParams {
     ShaderSampledImage position;
     ShaderSampledImage normal;
     ShaderSampledImage blueNoiseVec2;
-    ShaderStorageImage outDownsampledPos;
-    ShaderStorageImage outDownsampledNormal;
+    ShaderStorageImage outDownsampledGeom;
     ShaderStorageImage outReservoirGeom;
     ShaderStorageImage outReservoirRadiance;
     ShaderBuffer cacheIndirection;
@@ -117,37 +123,32 @@ struct alignas(16) LumenReSTIRInitialSampleParams {
     uint32_t downsampleFactor;
     uint32_t temporalIndex;
     uint32_t flags;
-    uint32_t padding0;
     float maxTraceDistance;
     float maxRayIntensity;
     float rayBias;
     float minSurfaceCacheDistance;
-    uint32_t padding1;
-    uint32_t padding2;
 };
-static_assert(sizeof(LumenReSTIRInitialSampleParams) == 272 &&
+static_assert(sizeof(LumenReSTIRInitialSampleParams) == 256 &&
     offsetof(LumenReSTIRInitialSampleParams, heightFog) == 64 &&
     offsetof(LumenReSTIRInitialSampleParams, sky) == 160 &&
     offsetof(LumenReSTIRInitialSampleParams, position) == 176 &&
-    offsetof(LumenReSTIRInitialSampleParams, width) == 216 &&
-    offsetof(LumenReSTIRInitialSampleParams, maxTraceDistance) == 248);
+    offsetof(LumenReSTIRInitialSampleParams, width) == 212 &&
+    offsetof(LumenReSTIRInitialSampleParams, maxTraceDistance) == 240);
 
 struct alignas(16) LumenReSTIRInitialSampleMaterialParams {
     LumenReSTIRInitialSampleParams base;
     ShaderLumenHardwareMaterialBindings hwMaterial;
 };
-static_assert(sizeof(LumenReSTIRInitialSampleMaterialParams) == 352 &&
-    offsetof(LumenReSTIRInitialSampleMaterialParams, hwMaterial) == 272);
+static_assert(sizeof(LumenReSTIRInitialSampleMaterialParams) == 336 &&
+    offsetof(LumenReSTIRInitialSampleMaterialParams, hwMaterial) == 256);
 
 struct LumenReSTIRTemporalResampleParams {
     ShaderSampledImage initReservoirGeom;
     ShaderSampledImage initReservoirRadiance;
-    ShaderSampledImage downsampledPos;
-    ShaderSampledImage downsampledNormal;
+    ShaderSampledImage downsampledGeom;
     ShaderSampledImage prevReservoirGeom;
     ShaderSampledImage prevReservoirRadiance;
-    ShaderSampledImage prevDownsampledPos;
-    ShaderSampledImage prevDownsampledNormal;
+    ShaderSampledImage prevDownsampledGeom;
     ShaderSampledImage previousPosition;
     ShaderSampledImage blueNoiseScalar;
     ShaderBuffer view;
@@ -161,6 +162,7 @@ struct LumenReSTIRTemporalResampleParams {
     uint32_t prevReservoirHeight;
     uint32_t downsampleFactor;
     uint32_t temporalIndex;
+    uint32_t prevTemporalIndex;
     uint32_t flags;
     float maxTemporalM;
     float planeErrorThreshold;
@@ -168,19 +170,20 @@ struct LumenReSTIRTemporalResampleParams {
     float globalLightingFastUpdate;
     uint32_t padding0;
     uint32_t padding1;
+    uint32_t padding2;
 };
 static_assert(sizeof(LumenReSTIRTemporalResampleParams) == 112 &&
-    offsetof(LumenReSTIRTemporalResampleParams, width) == 52 &&
-    offsetof(LumenReSTIRTemporalResampleParams, flags) == 84 &&
-    offsetof(LumenReSTIRTemporalResampleParams, maxTemporalM) == 88);
+    offsetof(LumenReSTIRTemporalResampleParams, width) == 44 &&
+    offsetof(LumenReSTIRTemporalResampleParams, prevTemporalIndex) == 76 &&
+    offsetof(LumenReSTIRTemporalResampleParams, flags) == 80 &&
+    offsetof(LumenReSTIRTemporalResampleParams, maxTemporalM) == 84);
 
-struct LumenReSTIRSpatialResampleParams {
-    ShaderLumenHardwareTraceBindings hwTrace;
+struct alignas(16) LumenReSTIRSpatialResampleBaseParams {
     ShaderSampledImage inReservoirGeom;
     ShaderSampledImage inReservoirRadiance;
-    ShaderSampledImage downsampledPos;
-    ShaderSampledImage downsampledNormal;
+    ShaderSampledImage downsampledGeom;
     ShaderSampledImage blueNoiseScalar;
+    ShaderBuffer view;
     ShaderStorageImage outReservoirGeom;
     ShaderStorageImage outReservoirRadiance;
     ShaderBuffer closestHZB;
@@ -205,14 +208,21 @@ struct LumenReSTIRSpatialResampleParams {
     float screenOcclusionMaxDistance;
     uint32_t padding0;
 };
-static_assert(sizeof(LumenReSTIRSpatialResampleParams) == 176 &&
-    offsetof(LumenReSTIRSpatialResampleParams, inReservoirGeom) == 64 &&
-    offsetof(LumenReSTIRSpatialResampleParams, width) == 100 &&
-    offsetof(LumenReSTIRSpatialResampleParams, kernelRadiusFraction) == 144 &&
-    offsetof(LumenReSTIRSpatialResampleParams, rayBias) == 160);
+static_assert(sizeof(LumenReSTIRSpatialResampleBaseParams) == 112 &&
+    offsetof(LumenReSTIRSpatialResampleBaseParams, view) == 16 &&
+    offsetof(LumenReSTIRSpatialResampleBaseParams, width) == 36 &&
+    offsetof(LumenReSTIRSpatialResampleBaseParams, kernelRadiusFraction) == 80 &&
+    offsetof(LumenReSTIRSpatialResampleBaseParams, rayBias) == 96);
+
+struct alignas(16) LumenReSTIRSpatialResampleHwrtParams {
+    ShaderLumenHardwareTraceBindings hwTrace;
+    LumenReSTIRSpatialResampleBaseParams base;
+};
+static_assert(sizeof(LumenReSTIRSpatialResampleHwrtParams) == 176 &&
+    offsetof(LumenReSTIRSpatialResampleHwrtParams, base) == 64);
 
 struct alignas(16) LumenReSTIRSpatialResampleMaterialParams {
-    LumenReSTIRSpatialResampleParams base;
+    LumenReSTIRSpatialResampleHwrtParams hwrt;
     ShaderLumenHardwareMaterialBindings hwMaterial;
 };
 static_assert(sizeof(LumenReSTIRSpatialResampleMaterialParams) == 256 &&
@@ -221,8 +231,7 @@ static_assert(sizeof(LumenReSTIRSpatialResampleMaterialParams) == 256 &&
 struct LumenReSTIRUpsampleParams {
     ShaderSampledImage reservoirGeom;
     ShaderSampledImage reservoirRadiance;
-    ShaderSampledImage downsampledPos;
-    ShaderSampledImage downsampledNormal;
+    ShaderSampledImage downsampledGeom;
     ShaderSampledImage position;
     ShaderSampledImage normal;
     ShaderSampledImage diffuse;
@@ -251,11 +260,12 @@ struct LumenReSTIRUpsampleParams {
     float maxRayIntensity;
     uint32_t padding0;
     uint32_t padding1;
+    uint32_t padding2;
 };
 static_assert(sizeof(LumenReSTIRUpsampleParams) == 128 &&
-    offsetof(LumenReSTIRUpsampleParams, width) == 68 &&
-    offsetof(LumenReSTIRUpsampleParams, flags) == 100 &&
-    offsetof(LumenReSTIRUpsampleParams, kernelSize) == 104);
+    offsetof(LumenReSTIRUpsampleParams, width) == 64 &&
+    offsetof(LumenReSTIRUpsampleParams, flags) == 96 &&
+    offsetof(LumenReSTIRUpsampleParams, kernelSize) == 100);
 
 struct alignas(16) LumenReSTIRUpsampleNRDParams {
     LumenReSTIRUpsampleParams base;
@@ -438,7 +448,8 @@ private:
     ComputeKernel validateKernel_;
     ComputeKernel initialSampleKernel_;
     ComputeKernel temporalResampleKernel_;
-    ComputeKernel spatialResampleKernel_;
+    ComputeKernel spatialResampleNoHwrtKernel_;
+    ComputeKernel spatialResampleHwrtKernel_;
     ComputeKernel upsampleKernel_;
     std::unique_ptr<TextureView> blueNoiseVec2_;
     std::unique_ptr<TextureView> blueNoiseScalar_;
@@ -470,6 +481,7 @@ private:
     bool fastLightingUpdate_ = false;
     bool roughSpecular_ = false;
     bool exportIndirectIrradiance_ = false;
+    bool exportColor_ = true;
     bool exportResolveVariance_ = false;
     bool exportDebug_ = false;
     bool exportNRDInputs_ = false;
@@ -484,6 +496,7 @@ private:
     HistoryResourceManager history_;
     std::optional<ReSTIRHistoryContent> lastContent_;
     uint64_t lastFrame_ = 0;
+    uint32_t prevTemporalIndex_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
     LumenCelestialFastUpdateTracker celestialMotion_;
 };
@@ -501,8 +514,10 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
         .sampledRead().format = Format::RGBA16Sfloat;
     reflection.addTextureInput("diffuse", "Receiver diffuse response")
         .sampledRead().format = Format::RGBA16Sfloat;
-    reflection.addTextureInput("directColor", "Unexposed deferred scene color before indirect diffuse")
-        .sampledRead().format = Format::RGBA32Sfloat;
+    if (optionEnabled("exportColor", true)) {
+        reflection.addTextureInput("directColor", "Unexposed deferred scene color before indirect diffuse")
+            .sampledRead().format = Format::RGBA32Sfloat;
+    }
 
     if (optionEnabled("dynamicReprojection", false)) {
         reflection.addTextureInput("previousPosition", "Previous world position of the current receiver and validity")
@@ -563,10 +578,12 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
         irr.colorEncoding = DisplayColorEncoding::SceneLinear;
     }
 
-    auto& color = reflection.addTextureOutput("color", "Unexposed scene color with ReSTIR indirect diffuse")
-        .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-    color.format = Format::RGBA32Sfloat;
-    color.colorEncoding = DisplayColorEncoding::SceneLinear;
+    if (optionEnabled("exportColor", true)) {
+        auto& color = reflection.addTextureOutput("color", "Unexposed scene color with ReSTIR indirect diffuse")
+            .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+        color.format = Format::RGBA32Sfloat;
+        color.colorEncoding = DisplayColorEncoding::SceneLinear;
+    }
 
     if (optionEnabled("exportResolveVariance", false)) {
         reflection.addTextureOutput("resolveVariance", "Spatial upsample Welford relative variance for bilateral filtering")
@@ -614,6 +631,7 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
     const bool fastUpdate = optionEnabled("fastLightingUpdate", false);
     const bool roughSpec = optionEnabled("roughSpecular", false);
     const bool expIrr = optionEnabled("exportIndirectIrradiance", false);
+    const bool expColor = optionEnabled("exportColor", true);
     const bool expVar = optionEnabled("exportResolveVariance", false);
     const bool expDbg = optionEnabled("exportDebug", false);
     const bool expNrd = optionEnabled("exportNRDInputs", false);
@@ -629,7 +647,8 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
     if (!initialSampleKernel_.valid() || ds != downsampleFactor_ || passes != numSpatialPasses_ ||
         validateN != validateEveryNFrames_ || visMode != spatialVisibilityMode_ || upMethod != upsampleMethod_ ||
         tempResample != temporalResampling_ || dynReproj != dynamicReprojection_ || fastUpdate != fastLightingUpdate_ ||
-        roughSpec != roughSpecular_ || expIrr != exportIndirectIrradiance_ || expVar != exportResolveVariance_ ||
+        roughSpec != roughSpecular_ || expIrr != exportIndirectIrradiance_ || expColor != exportColor_ ||
+        expVar != exportResolveVariance_ ||
         expDbg != exportDebug_ || expNrd != exportNRDInputs_ || wrc != radianceCache_ || fog != heightFog_ ||
         hwAlphaTest != hardwareAlphaTest_ || hitLight != hitLighting_ ||
         hwPosFetch != hardwarePositionFetch_ || backendChanged) {
@@ -653,7 +672,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     }
 
     for (std::string_view key : {"temporalResampling", "spatialResampling", "dynamicReprojection",
-             "fastLightingUpdate", "roughSpecular", "exportIndirectIrradiance", "exportResolveVariance",
+             "fastLightingUpdate", "roughSpecular", "exportIndirectIrradiance", "exportColor", "exportResolveVariance",
              "exportDebug", "exportNRDInputs", "radianceCache", "heightFog", "hardwareAlphaTest", "hitLighting", "asyncOverlap"}) {
         const auto it = properties().find(key);
         if (it != properties().end() && !it->is_boolean()) {
@@ -729,6 +748,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     fastLightingUpdate_ = optionEnabled("fastLightingUpdate", false);
     roughSpecular_ = optionEnabled("roughSpecular", false);
     exportIndirectIrradiance_ = optionEnabled("exportIndirectIrradiance", false);
+    exportColor_ = optionEnabled("exportColor", true);
     exportResolveVariance_ = optionEnabled("exportResolveVariance", false);
     exportDebug_ = optionEnabled("exportDebug", false);
     exportNRDInputs_ = optionEnabled("exportNRDInputs", false);
@@ -743,6 +763,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     hardwareBindingMode_ = resolveLumenHardwareTraceBindingMode(
         *device_, hardwareRayTracingBackend_, hardwarePositionFetch_, hardwareAlphaTest_, hitLighting_);
     lastContent_.reset();
+    prevTemporalIndex_ = 0u;
     celestialMotion_.reset();
     if (auto r = history_.initialize(*device_); !r) { return r; }
 
@@ -755,20 +776,39 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     blueNoiseScalar_ = std::move(*bnScalar);
 
     const bool needsMaterials = hardwareAlphaTest_ || hitLighting_;
-    std::vector<SlangMacroDefine> hwrtDefines;
+    std::vector<SlangMacroDefine> hwrtDefines{{"METALLIC_LUMEN_RESTIR_HWRT", "1"}};
     std::vector<const char*> hwrtCapabilities;
     appendLumenHardwareTraceShaderOptions(
         *device_, hwrtDefines, hwrtCapabilities,
         hardwarePositionFetch_, hardwareAlphaTest_, hitLighting_, hardwareRayTracingBackend_);
 
+    // Spatial HWRT visibility never invokes Hit-Lighting, only optional Tier B Alpha-Mask.
+    std::vector<SlangMacroDefine> spatialHwrtDefines{{"METALLIC_LUMEN_RESTIR_HWRT", "1"}};
+    std::vector<const char*> spatialHwrtCapabilities;
+    appendLumenHardwareTraceShaderOptions(
+        *device_, spatialHwrtDefines, spatialHwrtCapabilities,
+        hardwarePositionFetch_, hardwareAlphaTest_, false, hardwareRayTracingBackend_);
+
     auto& registry = ShaderRegistry::instance();
-    const auto compileStage = [&](const char* entry, const char* debugName, ParameterABI abi,
-                                  ComputeKernel& outKernel) -> Result<> {
+    const auto compileHwrtStage = [&](const char* entry, const char* debugName, ParameterABI abi,
+                                      const std::vector<SlangMacroDefine>& defines,
+                                      const std::vector<const char*>& capabilities,
+                                      ComputeKernel& outKernel) -> Result<> {
         return registry.getComputeKernel(*device_,
             {.moduleName = kLumenReSTIRShaderModule, .entryPointName = entry,
                 .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-                .capabilities = hwrtCapabilities,
-                .macroDefines = hwrtDefines},
+                .capabilities = capabilities,
+                .macroDefines = defines},
+            {.parameters = abi, .debugName = debugName},
+            outKernel, log);
+    };
+    const auto compilePureComputeStage = [&](const char* entry, const char* debugName, ParameterABI abi,
+                                             std::span<const SlangMacroDefine> defines,
+                                             ComputeKernel& outKernel) -> Result<> {
+        return registry.getComputeKernel(*device_,
+            {.moduleName = kLumenReSTIRShaderModule, .entryPointName = entry,
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                .macroDefines = defines},
             {.parameters = abi, .debugName = debugName},
             outKernel, log);
     };
@@ -779,33 +819,30 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     const ParameterABI initialSampleAbi = needsMaterials
         ? parameterAbi<LumenReSTIRInitialSampleMaterialParams>(kLumenReSTIRInitialSampleMaterialABI)
         : parameterAbi<LumenReSTIRInitialSampleParams>(kLumenReSTIRInitialSampleABI);
-    const ParameterABI spatialResampleAbi = hardwareAlphaTest_
+    const ParameterABI spatialHwrtAbi = hardwareAlphaTest_
         ? parameterAbi<LumenReSTIRSpatialResampleMaterialParams>(kLumenReSTIRSpatialResampleMaterialABI)
-        : parameterAbi<LumenReSTIRSpatialResampleParams>(kLumenReSTIRSpatialResampleABI);
+        : parameterAbi<LumenReSTIRSpatialResampleHwrtParams>(kLumenReSTIRSpatialResampleHwrtABI);
 
-    if (auto r = compileStage("lumenReSTIRValidateMain", "LumenReSTIRValidate",
-            validateAbi, validateKernel_); !r) { return r; }
-    if (auto r = compileStage("lumenReSTIRInitialSampleMain", "LumenReSTIRInitialSample",
-            initialSampleAbi, initialSampleKernel_); !r) { return r; }
-    if (auto r = compileStage("lumenReSTIRTemporalResampleMain", "LumenReSTIRTemporalResample",
-            parameterAbi<LumenReSTIRTemporalResampleParams>(kLumenReSTIRTemporalResampleABI), temporalResampleKernel_); !r) { return r; }
-    if (auto r = compileStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResample",
-            spatialResampleAbi, spatialResampleKernel_); !r) { return r; }
+    if (auto r = compileHwrtStage("lumenReSTIRValidateMain", "LumenReSTIRValidate",
+            validateAbi, hwrtDefines, hwrtCapabilities, validateKernel_); !r) { return r; }
+    if (auto r = compileHwrtStage("lumenReSTIRInitialSampleMain", "LumenReSTIRInitialSample",
+            initialSampleAbi, hwrtDefines, hwrtCapabilities, initialSampleKernel_); !r) { return r; }
+    if (auto r = compilePureComputeStage("lumenReSTIRTemporalResampleMain", "LumenReSTIRTemporalResample",
+            parameterAbi<LumenReSTIRTemporalResampleParams>(kLumenReSTIRTemporalResampleABI), {}, temporalResampleKernel_); !r) { return r; }
+    if (auto r = compilePureComputeStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResampleNoHwrt",
+            parameterAbi<LumenReSTIRSpatialResampleBaseParams>(kLumenReSTIRSpatialResampleNoHwrtABI), {}, spatialResampleNoHwrtKernel_); !r) { return r; }
+    if (spatialVisibilityMode_ == kRestirVisibilityHwrtFinal || spatialVisibilityMode_ == kRestirVisibilityHwrtLazy) {
+        if (auto r = compileHwrtStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResampleHwrt",
+                spatialHwrtAbi, spatialHwrtDefines, spatialHwrtCapabilities, spatialResampleHwrtKernel_); !r) { return r; }
+    }
     if (exportNRDInputs_) {
-        std::vector<SlangMacroDefine> upsampleNrdDefines = hwrtDefines;
-        upsampleNrdDefines.push_back({"METALLIC_LUMEN_RESTIR_EXPORT_NRD", "1"});
-        if (auto r = registry.getComputeKernel(*device_,
-                {.moduleName = kLumenReSTIRShaderModule, .entryPointName = "lumenReSTIRUpsampleIntegrateMain",
-                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-                    .capabilities = hwrtCapabilities,
-                    .macroDefines = upsampleNrdDefines},
-                {.parameters = parameterAbi<LumenReSTIRUpsampleNRDParams>(kLumenReSTIRUpsampleNRDABI),
-                    .debugName = "LumenReSTIRUpsampleIntegrateNRD"},
-                upsampleKernel_, log); !r) {
+        static constexpr std::array nrdDefines{SlangMacroDefine{"METALLIC_LUMEN_RESTIR_EXPORT_NRD", "1"}};
+        if (auto r = compilePureComputeStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrateNRD",
+                parameterAbi<LumenReSTIRUpsampleNRDParams>(kLumenReSTIRUpsampleNRDABI), nrdDefines, upsampleKernel_); !r) {
             return r;
         }
-    } else if (auto r = compileStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrate",
-            parameterAbi<LumenReSTIRUpsampleParams>(kLumenReSTIRUpsampleABI), upsampleKernel_); !r) {
+    } else if (auto r = compilePureComputeStage("lumenReSTIRUpsampleIntegrateMain", "LumenReSTIRUpsampleIntegrate",
+            parameterAbi<LumenReSTIRUpsampleParams>(kLumenReSTIRUpsampleABI), {}, upsampleKernel_); !r) {
         return r;
     }
 
@@ -866,14 +903,12 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     const std::array histNames{
         scope + "reservoirGeom",
         scope + "reservoirRadiance",
-        scope + "downsampledPos",
-        scope + "downsampledNormal",
+        scope + "downsampledGeom",
     };
     const std::array histFormats{
         Format::RGBA32Uint,
         Format::RGBA16Sfloat,
-        Format::RGBA32Sfloat,
-        Format::RGBA16Sfloat,
+        Format::RG32Uint,
     };
 
     history_.beginFrame(context.frameIndex());
@@ -905,18 +940,15 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         }
     }
 
-    const auto currResGeom = history_.texture(histNames[0], HistorySlot::Current);
-    const auto currResRad  = history_.texture(histNames[1], HistorySlot::Current);
-    const auto currDownPos = history_.texture(histNames[2], HistorySlot::Current);
-    const auto currDownNrm = history_.texture(histNames[3], HistorySlot::Current);
+    const auto currResGeom  = history_.texture(histNames[0], HistorySlot::Current);
+    const auto currResRad   = history_.texture(histNames[1], HistorySlot::Current);
+    const auto currDownGeom = history_.texture(histNames[2], HistorySlot::Current);
 
-    const auto prevResGeom = history_.texture(histNames[0], HistorySlot::Previous);
-    const auto prevResRad  = history_.texture(histNames[1], HistorySlot::Previous);
-    const auto prevDownPos = history_.texture(histNames[2], HistorySlot::Previous);
-    const auto prevDownNrm = history_.texture(histNames[3], HistorySlot::Previous);
+    const auto prevResGeom  = history_.texture(histNames[0], HistorySlot::Previous);
+    const auto prevResRad   = history_.texture(histNames[1], HistorySlot::Previous);
+    const auto prevDownGeom = history_.texture(histNames[2], HistorySlot::Previous);
 
-    const bool historyValid = !historyReset && prevResGeom.valid && prevResRad.valid &&
-        prevDownPos.valid && prevDownNrm.valid;
+    const bool historyValid = !historyReset && prevResGeom.valid && prevResRad.valid && prevDownGeom.valid;
 
     auto& commands = context.commandBuffer();
     ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
@@ -963,14 +995,12 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     std::vector<RenderGraphTextureImport> importedTextures{
         importTex("currReservoirGeom", currResGeom),
         importTex("currReservoirRadiance", currResRad),
-        importTex("currDownsampledPos", currDownPos),
-        importTex("currDownsampledNormal", currDownNrm),
+        importTex("currDownsampledGeom", currDownGeom),
     };
     if (historyValid) {
         importedTextures.push_back(importTex("prevReservoirGeom", prevResGeom));
         importedTextures.push_back(importTex("prevReservoirRadiance", prevResRad));
-        importedTextures.push_back(importTex("prevDownsampledPos", prevDownPos));
-        importedTextures.push_back(importTex("prevDownsampledNormal", prevDownNrm));
+        importedTextures.push_back(importTex("prevDownsampledGeom", prevDownGeom));
     }
 
     const auto appendHwrtUses = [&](std::vector<RenderGraphStageUse>& uses) {
@@ -1007,15 +1037,19 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
             .sky = sky,
             .prevReservoirGeom = writer.sampledImageHandle(prevResGeom.view),
             .prevReservoirRadiance = writer.sampledImageHandle(prevResRad.view),
-            .prevDownsampledPos = writer.sampledImageHandle(prevDownPos.view),
-            .prevDownsampledNormal = writer.sampledImageHandle(prevDownNrm.view),
+            .prevDownsampledGeom = writer.sampledImageHandle(prevDownGeom.view),
             .outReservoirGeom = storageOut("reservoirGeomB"),
             .outReservoirRadiance = storageOut("reservoirRadianceB"),
             .cacheIndirection = cacheIndir,
             .cacheClipmaps = cacheClips,
             .cacheRadiance = cacheRad,
+            .view = writer.buffer(viewBuffer),
+            .width = width,
+            .height = height,
             .reservoirWidth = resW,
             .reservoirHeight = resH,
+            .downsampleFactor = downsampleFactor_,
+            .prevTemporalIndex = prevTemporalIndex_,
             .flags = traceFlags,
             .maxTraceDistance = maxTraceDistance_,
             .maxRayIntensity = maxRayIntensity_,
@@ -1032,8 +1066,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         validateUses.insert(validateUses.end(), {
             {"prevReservoirGeom", Access::TextureSampleRead},
             {"prevReservoirRadiance", Access::TextureSampleRead},
-            {"prevDownsampledPos", Access::TextureSampleRead},
-            {"prevDownsampledNormal", Access::TextureSampleRead},
+            {"prevDownsampledGeom", Access::TextureSampleRead},
             {"reservoirGeomB", Access::TextureStorageWrite},
             {"reservoirRadianceB", Access::TextureStorageWrite},
         });
@@ -1051,8 +1084,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         .position = sampledIn("position"),
         .normal = sampledIn("normal"),
         .blueNoiseVec2 = writer.sampledImageHandle(blueNoiseVec2_.get()),
-        .outDownsampledPos = writer.storageImageHandle(currDownPos.view),
-        .outDownsampledNormal = writer.storageImageHandle(currDownNrm.view),
+        .outDownsampledGeom = writer.storageImageHandle(currDownGeom.view),
         .outReservoirGeom = storageOut("reservoirGeomA"),
         .outReservoirRadiance = storageOut("reservoirRadianceA"),
         .cacheIndirection = cacheIndir,
@@ -1065,13 +1097,10 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         .downsampleFactor = downsampleFactor_,
         .temporalIndex = temporalIndex,
         .flags = traceFlags,
-        .padding0 = 0u,
         .maxTraceDistance = maxTraceDistance_,
         .maxRayIntensity = maxRayIntensity_,
         .rayBias = rayBias_,
         .minSurfaceCacheDistance = minSurfaceCacheDistance_,
-        .padding1 = 0u,
-        .padding2 = 0u,
     };
     auto encodedInit = needsMaterials
         ? writer.encode(LumenReSTIRInitialSampleMaterialParams{initParams, hwMaterial}, kLumenReSTIRInitialSampleMaterialABI)
@@ -1080,8 +1109,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     std::vector<RenderGraphStageUse> initUses{
         {"position", Access::TextureSampleRead},
         {"normal", Access::TextureSampleRead},
-        {"currDownsampledPos", Access::TextureStorageWrite},
-        {"currDownsampledNormal", Access::TextureStorageWrite},
+        {"currDownsampledGeom", Access::TextureStorageWrite},
         {"reservoirGeomA", Access::TextureStorageWrite},
         {"reservoirRadianceA", Access::TextureStorageWrite},
     };
@@ -1104,12 +1132,10 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     const LumenReSTIRTemporalResampleParams tempParams{
         .initReservoirGeom = sampledOut("reservoirGeomA"),
         .initReservoirRadiance = sampledOut("reservoirRadianceA"),
-        .downsampledPos = writer.sampledImageHandle(currDownPos.view),
-        .downsampledNormal = writer.sampledImageHandle(currDownNrm.view),
+        .downsampledGeom = writer.sampledImageHandle(currDownGeom.view),
         .prevReservoirGeom = histGeomSampled,
         .prevReservoirRadiance = histRadSampled,
-        .prevDownsampledPos = historyValid ? writer.sampledImageHandle(prevDownPos.view) : writer.sampledImageHandle(currDownPos.view),
-        .prevDownsampledNormal = historyValid ? writer.sampledImageHandle(prevDownNrm.view) : writer.sampledImageHandle(currDownNrm.view),
+        .prevDownsampledGeom = historyValid ? writer.sampledImageHandle(prevDownGeom.view) : writer.sampledImageHandle(currDownGeom.view),
         .previousPosition = prevPosSampled,
         .blueNoiseScalar = writer.sampledImageHandle(blueNoiseScalar_.get()),
         .view = writer.buffer(viewBuffer),
@@ -1123,6 +1149,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         .prevReservoirHeight = resH,
         .downsampleFactor = downsampleFactor_,
         .temporalIndex = temporalIndex,
+        .prevTemporalIndex = prevTemporalIndex_,
         .flags = (historyValid ? kRestirTemporalFlagHistoryValid : 0u) |
             (dynamicReprojection_ ? kRestirTemporalFlagHasPrevPos : 0u) |
             (temporalResampling_ ? kRestirTemporalFlagEnabled : 0u),
@@ -1132,14 +1159,14 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         .globalLightingFastUpdate = globalLightingFastUpdate,
         .padding0 = 0u,
         .padding1 = 0u,
+        .padding2 = 0u,
     };
     auto encodedTemporal = writer.encode(tempParams, kLumenReSTIRTemporalResampleABI);
     if (!encodedTemporal) { return makeError(encodedTemporal.error()); }
     std::vector<RenderGraphStageUse> tempUses{
         {"reservoirGeomA", Access::TextureSampleRead},
         {"reservoirRadianceA", Access::TextureSampleRead},
-        {"currDownsampledPos", Access::TextureSampleRead},
-        {"currDownsampledNormal", Access::TextureSampleRead},
+        {"currDownsampledGeom", Access::TextureSampleRead},
         {"currReservoirGeom", Access::TextureStorageWrite},
         {"currReservoirRadiance", Access::TextureStorageWrite},
     };
@@ -1147,14 +1174,13 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     if (historyValid) {
         tempUses.push_back({runValidation ? "reservoirGeomB" : "prevReservoirGeom", Access::TextureSampleRead});
         tempUses.push_back({runValidation ? "reservoirRadianceB" : "prevReservoirRadiance", Access::TextureSampleRead});
-        tempUses.push_back({"prevDownsampledPos", Access::TextureSampleRead});
-        tempUses.push_back({"prevDownsampledNormal", Access::TextureSampleRead});
+        tempUses.push_back({"prevDownsampledGeom", Access::TextureSampleRead});
     }
     stages.push_back({"Temporal ReSTIR resampling", tempUses,
         [&](CommandBuffer& cmd) { return temporalResampleKernel_.dispatch(cmd, *encodedTemporal, resGroupsX, resGroupsY, 1); }});
 
     // ------------------------------------------------------------------------
-    // Stage 3: Spatial Resampling Ping-Pong (0..4 passes)
+    // Stage 3: Spatial Resampling Ping-Pong (0..4 passes, dual no-HWRT / HWRT PSOs)
     // ------------------------------------------------------------------------
     const char* finalGeomName = "currReservoirGeom";
     const char* finalRadName = "currReservoirRadiance";
@@ -1163,8 +1189,10 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
 
     std::vector<EncodedParameters> encodedSpatial;
     std::vector<std::vector<RenderGraphStageUse>> spatialUsesList;
+    std::vector<bool> spatialUsesHwrt;
     encodedSpatial.reserve(numSpatialPasses_);
     spatialUsesList.reserve(numSpatialPasses_);
+    spatialUsesHwrt.reserve(numSpatialPasses_);
 
     const ShaderBuffer closestHZB = spatialVisibilityMode_ == kRestirVisibilityScreenHZB
         ? writer.buffer(context.inputBuffer("closestHZB").buffer()) : ShaderBuffer{};
@@ -1179,13 +1207,12 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         const bool usesHwrt = spatialVisibilityMode_ == kRestirVisibilityHwrtLazy ||
             (spatialVisibilityMode_ == kRestirVisibilityHwrtFinal && isLastPass);
 
-        const LumenReSTIRSpatialResampleParams spParams{
-            .hwTrace = *hwTrace,
+        const LumenReSTIRSpatialResampleBaseParams spBase{
             .inReservoirGeom = finalGeomHandle,
             .inReservoirRadiance = finalRadHandle,
-            .downsampledPos = writer.sampledImageHandle(currDownPos.view),
-            .downsampledNormal = writer.sampledImageHandle(currDownNrm.view),
+            .downsampledGeom = writer.sampledImageHandle(currDownGeom.view),
             .blueNoiseScalar = writer.sampledImageHandle(blueNoiseScalar_.get()),
+            .view = writer.buffer(viewBuffer),
             .outReservoirGeom = storageOut(outGeomName),
             .outReservoirRadiance = storageOut(outRadName),
             .closestHZB = closestHZB,
@@ -1210,17 +1237,19 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
             .screenOcclusionMaxDistance = screenOcclusionMaxDistance_,
             .padding0 = 0u,
         };
-        auto enc = hardwareAlphaTest_
-            ? writer.encode(LumenReSTIRSpatialResampleMaterialParams{spParams, hwMaterial}, kLumenReSTIRSpatialResampleMaterialABI)
-            : writer.encode(spParams, kLumenReSTIRSpatialResampleABI);
+        auto enc = usesHwrt
+            ? (hardwareAlphaTest_
+                ? writer.encode(LumenReSTIRSpatialResampleMaterialParams{{*hwTrace, spBase}, hwMaterial}, kLumenReSTIRSpatialResampleMaterialABI)
+                : writer.encode(LumenReSTIRSpatialResampleHwrtParams{*hwTrace, spBase}, kLumenReSTIRSpatialResampleHwrtABI))
+            : writer.encode(spBase, kLumenReSTIRSpatialResampleNoHwrtABI);
         if (!enc) { return makeError(enc.error()); }
         encodedSpatial.push_back(*enc);
+        spatialUsesHwrt.push_back(usesHwrt);
 
         std::vector<RenderGraphStageUse> spUses{
             {finalGeomName, Access::TextureSampleRead},
             {finalRadName, Access::TextureSampleRead},
-            {"currDownsampledPos", Access::TextureSampleRead},
-            {"currDownsampledNormal", Access::TextureSampleRead},
+            {"currDownsampledGeom", Access::TextureSampleRead},
             {outGeomName, Access::TextureStorageWrite},
             {outRadName, Access::TextureStorageWrite},
         };
@@ -1232,9 +1261,10 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         spatialUsesList.push_back(std::move(spUses));
 
         const size_t stageSlot = encodedSpatial.size() - 1u;
-        stages.push_back({"Spatial ReSTIR resampling", spatialUsesList.back(),
+        stages.push_back({usesHwrt ? "Spatial ReSTIR resampling (HWRT)" : "Spatial ReSTIR resampling", spatialUsesList.back(),
             [&, stageSlot](CommandBuffer& cmd) {
-                return spatialResampleKernel_.dispatch(cmd, encodedSpatial[stageSlot], resGroupsX, resGroupsY, 1);
+                const ComputeKernel& k = spatialUsesHwrt[stageSlot] ? spatialResampleHwrtKernel_ : spatialResampleNoHwrtKernel_;
+                return k.dispatch(cmd, encodedSpatial[stageSlot], resGroupsX, resGroupsY, 1);
             }});
 
         finalGeomName = outGeomName;
@@ -1250,25 +1280,25 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     const ShaderStorageImage indirectIrradianceOut = exportIndirectIrradiance_
         ? storageOut("indirectIrradiance") : indirectDiffuseOut;
     const ShaderStorageImage roughSpecOut = roughSpecular_ ? storageOut("roughSpecular") : indirectDiffuseOut;
+    const ShaderStorageImage colorOut = exportColor_ ? storageOut("color") : indirectDiffuseOut;
     const ShaderStorageImage varianceOut = exportResolveVariance_ ? storageOut("resolveVariance") : ShaderStorageImage{};
     const ShaderStorageImage debugOut = exportDebug_ ? storageOut("reservoirDebug") : indirectDiffuseOut;
 
     const LumenReSTIRUpsampleParams upParams{
         .reservoirGeom = finalGeomHandle,
         .reservoirRadiance = finalRadHandle,
-        .downsampledPos = writer.sampledImageHandle(currDownPos.view),
-        .downsampledNormal = writer.sampledImageHandle(currDownNrm.view),
+        .downsampledGeom = writer.sampledImageHandle(currDownGeom.view),
         .position = sampledIn("position"),
         .normal = sampledIn("normal"),
         .diffuse = sampledIn("diffuse"),
-        .directColor = sampledIn("directColor"),
+        .directColor = exportColor_ ? sampledIn("directColor") : sampledIn("diffuse"),
         .specular = roughSpecular_ ? sampledIn("specular") : sampledIn("diffuse"),
         .blueNoiseScalar = writer.sampledImageHandle(blueNoiseScalar_.get()),
         .view = writer.buffer(viewBuffer),
         .outIndirectDiffuse = indirectDiffuseOut,
         .outIndirectIrradiance = indirectIrradianceOut,
         .outRoughSpecular = roughSpecOut,
-        .outColor = storageOut("color"),
+        .outColor = colorOut,
         .outResolveVariance = varianceOut,
         .outDebug = debugOut,
         .width = width,
@@ -1285,13 +1315,15 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
             (exportDebug_ ? kRestirUpsampleFlagWriteDebug : 0u) |
             (fastLightingUpdate_ ? kRestirUpsampleFlagFastUpdate : 0u) |
             (dynamicReprojection_ ? kRestirUpsampleFlagHasPrevPos : 0u) |
-            ((historyValid && view->frame[1] != 0u) ? kRestirUpsampleFlagHistoryValid : 0u),
+            ((historyValid && view->frame[1] != 0u) ? kRestirUpsampleFlagHistoryValid : 0u) |
+            (exportColor_ ? kRestirUpsampleFlagWriteColor : 0u),
         .kernelSize = upsampleKernelSize_,
         .depthWeightScale = upsampleDepthWeightScale_,
         .normalWeightPower = upsampleNormalWeightPower_,
         .maxRayIntensity = maxRayIntensity_,
         .padding0 = 0u,
         .padding1 = 0u,
+        .padding2 = 0u,
     };
     auto encodedUpsample = exportNRDInputs_
         ? writer.encode(
@@ -1313,15 +1345,16 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     std::vector<RenderGraphStageUse> upUses{
         {finalGeomName, Access::TextureSampleRead},
         {finalRadName, Access::TextureSampleRead},
-        {"currDownsampledPos", Access::TextureSampleRead},
-        {"currDownsampledNormal", Access::TextureSampleRead},
+        {"currDownsampledGeom", Access::TextureSampleRead},
         {"position", Access::TextureSampleRead},
         {"normal", Access::TextureSampleRead},
         {"diffuse", Access::TextureSampleRead},
-        {"directColor", Access::TextureSampleRead},
         {"indirectDiffuse", Access::TextureStorageWrite},
-        {"color", Access::TextureStorageWrite},
     };
+    if (exportColor_) {
+        upUses.push_back({"directColor", Access::TextureSampleRead});
+        upUses.push_back({"color", Access::TextureStorageWrite});
+    }
     if (roughSpecular_) {
         upUses.push_back({"specular", Access::TextureSampleRead});
         upUses.push_back({"roughSpecular", Access::TextureStorageWrite});
@@ -1350,6 +1383,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     }
     lastContent_ = content;
     lastFrame_ = context.frameIndex();
+    prevTemporalIndex_ = temporalIndex;
     previousSunIrradianceMax_ = sunIrradianceMax;
     return {};
 }
