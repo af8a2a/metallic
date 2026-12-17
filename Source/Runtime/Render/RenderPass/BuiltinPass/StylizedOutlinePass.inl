@@ -25,7 +25,7 @@ public:
                                   .setOptional();
         diffuseAlbedo.format = Format::RGBA16Sfloat;
 
-        auto& outColor = r.addTextureOutput("color", "HDR scene with distance-adaptive chromatic stylized ink outlines")
+        auto& outColor = r.addTextureOutput("color", "HDR scene with distance-adaptive Depth-Offset Blade Rim and chromatic stylized ink outlines")
                              .storageWrite()
                              .transient(RenderGraphInitialization::FullOverwrite);
         outColor.format = Format::RGBA32Sfloat;
@@ -36,7 +36,7 @@ public:
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
     {
         return {
-            runtimeBoolSetting("enabled", "Enable Stylized Toon Outline", true),
+            runtimeBoolSetting("enabled", "Enable Stylized Toon Outline & Blade Rim", true),
             runtimeFloatSetting("outlineWidthPx", "Base Outline Width (px)", 1.48f, 0.4f, 3.0f),
             runtimeFloatSetting("faceWidthScale", "Face Fine-Line Width Scale", 0.56f, 0.25f, 1.0f),
             runtimeFloatSetting("outlineOpacity", "Outline Ink Opacity", 0.90f, 0.0f, 1.0f),
@@ -45,6 +45,14 @@ public:
             runtimeFloatSetting("normalThreshold", "Crease Normal Threshold", 0.54f, 0.15f, 1.4f),
             runtimeFloatSetting("groupEdgeStrength", "OutlineGroup Seam Strength", 0.84f, 0.0f, 1.0f),
             runtimeFloatSetting("colorDarken", "Chromatic Ink Darkness", 0.18f, 0.08f, 0.70f),
+            runtimeBoolSetting("rimEnabled", "Enable Depth-Offset Blade Rim", true),
+            runtimeBoolSetting("useSceneRimLights", "Track Scene Key & Back-Rim Lights", true),
+            runtimeFloatSetting("rimWidthPx", "Blade Rim Width (px)", 3.85f, 0.8f, 6.0f),
+            runtimeFloatSetting("rimStrength", "Blade Rim Intensity", 1.15f, 0.0f, 2.5f),
+            runtimeFloatSetting("rimDepthThreshold", "Blade Rim Depth Threshold", 0.020f, 0.005f, 0.08f),
+            runtimeFloatSetting("rimFaceScale", "Face Blade Rim Scale", 0.48f, 0.0f, 1.0f),
+            runtimeFloatSetting("rimAlbedoMix", "Blade Rim Albedo Tint Mix", 0.52f, 0.0f, 1.0f),
+            runtimeFloatSetting("rimBackLightWeight", "Back-Rim Light Authority", 0.96f, 0.0f, 1.2f),
         };
     }
 
@@ -92,6 +100,7 @@ public:
         const bool hasNormal = sceneNormal.valid() && sceneNormal.view() != nullptr;
         const bool hasAlbedo = diffuseAlbedo.valid() && diffuseAlbedo.view() != nullptr;
         const bool enabled = hasMask && props.value("enabled", true);
+        const bool rimEnabled = enabled && hasNormal && props.value("rimEnabled", true);
 
         const auto norm3 = [](float3 v, float3 fb) -> float3 {
             const float l2 = dot(v, v);
@@ -132,22 +141,59 @@ public:
             isOrtho = view->currentBasis.upHalfFov[3] > 0.5f;
         }
 
+        // Resolve primary key light + strongest camera-opposing back-rim light from RenderWorld.
+        float3 keyLightDir{0.48f, 0.36f, 0.80f};
+        float3 backRimDir{-0.58f, 0.28f, -0.76f};
+        float backRimWeight = 0.0f;
+        const float maxBackRimWeight = std::clamp(props.value("rimBackLightWeight", 0.92f), 0.0f, 1.2f);
+        if (props.value("useSceneRimLights", true)) {
+            if (const RenderWorld* world = context.world()) {
+                std::vector<StrandSceneLight> sceneLights;
+                std::vector<StrandDomLightCandidate> domLights;
+                const float3 bodyApprox{0.0f, 1.25f, 0.0f};
+                collectStrandSceneLights(world, bodyApprox, 4u, sceneLights, &domLights);
+                if (!domLights.empty()) {
+                    keyLightDir = norm3(domLights[0].toLight, keyLightDir);
+                    float bestBackScore = -1.0f;
+                    for (size_t i = 1; i < domLights.size(); ++i) {
+                        const float3 cand = norm3(domLights[i].toLight, backRimDir);
+                        // Prefer lights positioned behind/lateral relative to camera and opposite the key light.
+                        const float behindCam = dot(cand, camFwd);
+                        const float oppKey = 1.0f - std::clamp(dot(cand, keyLightDir), -1.0f, 1.0f);
+                        if (behindCam > 0.05f || oppKey > 1.15f) {
+                            const float s = domLights[i].weight * (0.65f + std::max(behindCam, 0.0f) + 0.55f * oppKey);
+                            if (s > bestBackScore) {
+                                bestBackScore = s;
+                                backRimDir = cand;
+                                // Scale gently by relative light power vs key light so weak fill never fakes a rim.
+                                const float relRatio = std::clamp(domLights[i].weight / std::max(domLights[0].weight, 0.05f), 0.0f, 1.0f);
+                                backRimWeight = maxBackRimWeight * std::clamp(0.45f + 0.85f * relRatio, 0.0f, 1.0f);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            backRimWeight = maxBackRimWeight * 0.75f;
+        }
+
         const auto readTint = [&](const char* key, float3 fallbackRec709) -> std::array<float, 3> {
             float3 rec = fallbackRec709;
             if (props.contains(key) && props[key].is_array() && props[key].size() >= 3) {
                 const auto& arr = props[key];
                 rec = {
-                    std::clamp(arr[0].get<float>(), 0.04f, 1.0f),
-                    std::clamp(arr[1].get<float>(), 0.04f, 1.0f),
-                    std::clamp(arr[2].get<float>(), 0.04f, 1.0f),
+                    std::clamp(arr[0].get<float>(), 0.04f, 1.5f),
+                    std::clamp(arr[1].get<float>(), 0.04f, 1.5f),
+                    std::clamp(arr[2].get<float>(), 0.04f, 1.5f),
                 };
             }
             return color::fromLinearRec709({rec.x, rec.y, rec.z});
         };
 
-        // Warm chestnut-rose skin ink vs cool royal-plum hair/cloth ink (Rec.709 -> WorkingColor)
+        // Warm chestnut-rose skin ink vs cool royal-plum hair/cloth ink + luminous ivory-lavender rim tint.
         const auto skinBiasWorking = readTint("skinInkBias", {0.24f, 0.105f, 0.125f});
         const auto clothBiasWorking = readTint("clothInkBias", {0.135f, 0.085f, 0.245f});
+        const auto rimTintWorking = readTint("rimTint", {1.00f, 0.94f, 1.00f});
 
         StylizedOutlineParams params{};
         params.sourceColor = writer.sampledImageHandle(sourceColor.view());
@@ -161,7 +207,8 @@ public:
         params.flags = (enabled ? kStylizedOutlineFlagEnabled : 0u) |
                        (hasNormal ? kStylizedOutlineFlagHasNormal : 0u) |
                        (hasAlbedo ? kStylizedOutlineFlagHasAlbedo : 0u) |
-                       (isOrtho ? kStylizedOutlineFlagOrtho : 0u);
+                       (isOrtho ? kStylizedOutlineFlagOrtho : 0u) |
+                       (rimEnabled ? kStylizedOutlineFlagRimEnabled : 0u);
 
         params.camRight[0] = camRight.x;
         params.camRight[1] = camRight.y;
@@ -199,6 +246,26 @@ public:
         params.clothInkBias[1] = clothBiasWorking[1];
         params.clothInkBias[2] = clothBiasWorking[2];
         params.clothInkBias[3] = std::clamp(props.value("maxWidthPx", 2.25f), 1.0f, 3.5f);
+
+        params.rimKeyLightDirAndWidth[0] = keyLightDir.x;
+        params.rimKeyLightDirAndWidth[1] = keyLightDir.y;
+        params.rimKeyLightDirAndWidth[2] = keyLightDir.z;
+        params.rimKeyLightDirAndWidth[3] = std::clamp(props.value("rimWidthPx", 3.85f), 0.6f, 6.5f);
+
+        params.rimBackLightDirAndScale[0] = backRimDir.x;
+        params.rimBackLightDirAndScale[1] = backRimDir.y;
+        params.rimBackLightDirAndScale[2] = backRimDir.z;
+        params.rimBackLightDirAndScale[3] = backRimWeight;
+
+        params.rimParams[0] = std::clamp(props.value("rimStrength", 1.15f), 0.0f, 2.5f);
+        params.rimParams[1] = std::clamp(props.value("rimDepthThreshold", 0.020f), 0.004f, 0.10f);
+        params.rimParams[2] = std::clamp(props.value("rimFaceScale", 0.48f), 0.0f, 1.0f);
+        params.rimParams[3] = std::clamp(props.value("rimBackCoolMix", 0.42f), 0.0f, 1.0f);
+
+        params.rimTintAndAlbedoMix[0] = rimTintWorking[0];
+        params.rimTintAndAlbedoMix[1] = rimTintWorking[1];
+        params.rimTintAndAlbedoMix[2] = rimTintWorking[2];
+        params.rimTintAndAlbedoMix[3] = std::clamp(props.value("rimAlbedoMix", 0.52f), 0.0f, 1.0f);
 
         const auto encoded = writer.encode(params, kStylizedOutlineABI);
         if (!encoded) {

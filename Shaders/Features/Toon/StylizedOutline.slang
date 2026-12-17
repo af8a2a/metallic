@@ -33,6 +33,129 @@ float3 computeCameraViewDir(StylizedOutlineParams p, uint2 px)
     return normalize(-rayDir);
 }
 
+// ============================================================================
+// Distance-Adaptive Screen-Space Depth-Offset Anime Blade Rim Light
+// ============================================================================
+// Projects the world shading normal into screen pixel space and tests a
+// 3-tap anti-aliased outward depth discontinuity so true 3D silhouettes and
+// layer breaks receive a crisp, uniform-width cel highlight blade strictly
+// on lit / backlit contours — zero grey haze on flat interior surfaces and
+// zero eye/brow/lash haloing.
+void evaluateDepthOffsetBladeRim(
+    StylizedOutlineParams p,
+    uint2 px,
+    int2 maxCoord,
+    uint centerGroup,
+    uint centerClass,
+    float zC,
+    float3 nC,
+    float mPerPx,
+    float tanGrazing,
+    float distRefM,
+    out float outRimWeight,
+    out float outCoolRatio)
+{
+    outRimWeight = 0.0;
+    outCoolRatio = 0.0;
+
+    float rimStrength = max(p.rimParams.x, 0.0);
+    if (rimStrength <= 1e-4) {
+        return;
+    }
+
+    // Project normal onto screen plane (+X right, +Y down = -camUp).
+    float2 nScreen = float2(dot(nC, p.camRight.xyz), -dot(nC, p.camUp.xyz));
+    float nScreenLen = length(nScreen);
+    // Suppress false depth hits on front-facing planes whose normals barely point sideways.
+    float grazingGate = smoothstep(0.10, 0.34, nScreenLen);
+    if (grazingGate <= 1e-4) {
+        return;
+    }
+
+    // Dual directional gate: primary key light + optional studio back-rim light.
+    float keyDot = dot(nC, p.rimKeyLightDirAndWidth.xyz);
+    float keyGate = smoothstep(-0.22, 0.32, keyDot);
+    float backWeight = saturate(p.rimBackLightDirAndScale.w);
+    float backDot = dot(nC, p.rimBackLightDirAndScale.xyz);
+    float backGate = smoothstep(-0.26, 0.28, backDot) * backWeight;
+    float lightGate = max(keyGate, backGate * 0.96);
+    if (lightGate <= 1e-4) {
+        return;
+    }
+    outCoolRatio = saturate(backGate / max(keyGate + backGate, 1e-4));
+
+    // Semantic class rim scaling: crisp hero blade on hair/cloth/shoulders, delicate rim on face.
+    bool isFaceSkin = (centerClass == kToonSurfaceClassFaceSkin);
+    bool isBodySkin = (centerClass == kToonSurfaceClassBodySkin);
+    float groupRimScale = 1.00;
+    if (isFaceSkin) {
+        groupRimScale = saturate(p.rimParams.z);
+    } else if (isBodySkin) {
+        groupRimScale = 0.88;
+    } else if (centerGroup == kToonOutlineGroupHair) {
+        groupRimScale = 1.15;
+    } else if (centerGroup == kToonOutlineGroupStocking) {
+        groupRimScale = 0.72;
+    } else if (centerGroup == kToonOutlineGroupMetal) {
+        groupRimScale = 0.85;
+    } else if (centerGroup == kToonOutlineGroupVelvet || centerGroup == kToonOutlineGroupBoot) {
+        groupRimScale = 1.18;
+    }
+    if (groupRimScale <= 1e-4) {
+        return;
+    }
+
+    float2 dirPx = nScreen / max(nScreenLen, 1e-4);
+    float2 perpPx = float2(-dirPx.y, dirPx.x);
+
+    float baseRimPx = max(p.rimKeyLightDirAndWidth.w, 0.8);
+    float rimDistScale = clamp(pow(distRefM / max(zC, 0.34), 0.36), 0.74, 1.46);
+    float rimOffsetPx = clamp(baseRimPx * rimDistScale * (isFaceSkin ? 0.66 : 1.0), 1.65, 5.8);
+
+    float rimDepthRel = max(p.rimParams.y, 0.004);
+    float slopeDz = rimOffsetPx * mPerPx * tanGrazing * 1.40;
+    float rThresh = max(rimDepthRel * zC * (isFaceSkin ? 1.50 : 1.0), slopeDz + 0.011);
+
+    // 3-tap anti-aliased fan at the outward normal projection distance.
+    static const float kFanLat[3] = { 0.0, 0.75, -0.75 };
+    static const float kFanW[3]   = { 0.54, 0.23, 0.23 };
+
+    float rimAccum = 0.0;
+    [unroll]
+    for (int t = 0; t < 3; ++t) {
+        float2 samplePos = float2(px) + dirPx * rimOffsetPx + perpPx * kFanLat[t];
+        int2 tPx = clamp(int2(round(samplePos)), int2(0, 0), maxCoord);
+        uint tMask = resolveUniform(p.toonSurfaceMask).Load(int3(tPx, 0));
+        uint tClass = tMask & kToonSurfaceClassMask;
+        // Exempt eyes/brows/lashes never trigger bright rim rings around eyelids.
+        if (isExemptFaceFeature(tClass)) {
+            continue;
+        }
+        float tRevZ = resolveUniform(p.sceneDepth).Load(int3(tPx, 0));
+        float hit = 0.0;
+        if (tRevZ <= 0.0) {
+            hit = 1.0;
+        } else {
+            float zT = outlineRevZToLinearZ(p, tRevZ);
+            float dz = zT - zC;
+            if (dz > rThresh) {
+                hit = smoothstep(rThresh, rThresh * 1.70, dz);
+                // Keep inner bangs strands hovering just in front of the forehead delicate and pastel
+                // instead of harsh white wire edges, while preserving full heroic rim on outer silhouettes.
+                if (centerClass == kToonSurfaceClassHairBangs &&
+                    tClass == kToonSurfaceClassFaceSkin && dz < 0.09) {
+                    hit *= 0.34;
+                }
+            }
+        }
+        rimAccum += hit * kFanW[t];
+    }
+
+    // Crisp anime cel blade step (sharp brushstroke inner edge, anti-aliased by fan + DLSS).
+    float blade = smoothstep(0.22, 0.54, rimAccum);
+    outRimWeight = saturate(blade * grazingGate * lightGate * groupRimScale) * rimStrength;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
@@ -148,6 +271,21 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
 
     int2 maxCoord = int2(int(p.width) - 1, int(p.height) - 1);
 
+    // ------------------------------------------------------------------------
+    // 1. Evaluate Screen-Space Depth-Offset Anime Blade Rim Light (inner edge)
+    // ------------------------------------------------------------------------
+    float rimWeight = 0.0;
+    float rimCoolRatio = 0.0;
+    if ((p.flags & kStylizedOutlineFlagRimEnabled) != 0u && hasNormal && nCValid) {
+        evaluateDepthOffsetBladeRim(
+            p, px, maxCoord, centerGroup, centerClass,
+            zC, nC, mPerPx, tanGrazing, distRefM,
+            rimWeight, rimCoolRatio);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Evaluate Distance-Adaptive Chromatic Ink Outline (outer edge)
+    // ------------------------------------------------------------------------
     // Evaluate ring 0 (1-px inner core) and ring 1 (outer extension) independently so
     // wider target widths NEVER dilute the crisp 1-px core silhouette!
     float bestEdge = 0.0;
@@ -258,18 +396,12 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     float effOpacity = saturate(opacity * groupOpacityScale * lerp(0.88, 1.08, silhouetteBoost));
     float inkAlpha = saturate(crispEdge * subpixelCoverage * effOpacity);
 
-    if (inkAlpha <= 1e-4) {
+    if (inkAlpha <= 1e-4 && rimWeight <= 1e-4) {
         resolveUniform(p.outColor)[px] = float4(color, src.a);
         return;
     }
 
-    // ------------------------------------------------------------------------
-    // Chromatic Darkened Ink Coloring (Scene-Linear HDR Multiplicative)
-    // Calibrated in linear light space (~gamma 2.2) so post-ACES2 tonemapping
-    // yields rich warm rose-cocoa skin ink, deep royal-plum hair/cloth ink,
-    // and burnished bronze metallic ink — never pale washed tint or dead black.
-    // ------------------------------------------------------------------------
-    float colorDarken = clamp(p.edgeParams.w, 0.05, 0.75);
+    // Shared diffuse albedo reference for both chromatic blade rim and darkened ink coloring.
     float3 chromaRef = color;
     if (hasAlbedo) {
         float4 alb = resolveUniform(p.diffuseAlbedo).Load(int3(px, 0));
@@ -279,18 +411,53 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     }
     float refLuma = max(Metallic.WorkingColor::luminance(chromaRef), 1e-4);
     float3 normalizedHue = saturate(chromaRef / refLuma);
-    float3 chromaBoosted = lerp(float3(1.0), normalizedHue, 0.48);
 
-    float3 inkBias = p.clothInkBias.rgb;
-    if (isFaceSkin || isBodySkin) {
-        inkBias = p.skinInkBias.rgb;
-    } else if (centerGroup == kToonOutlineGroupMetal) {
-        inkBias = float3(0.24, 0.16, 0.09);
+    // ------------------------------------------------------------------------
+    // 3. Apply Blade Rim Light FIRST (cleanly hugging INSIDE the ink outline)
+    // ------------------------------------------------------------------------
+    float3 litColor = color;
+    if (rimWeight > 1e-4) {
+        float rimAlbedoMix = saturate(p.rimTintAndAlbedoMix.w);
+        float coolMix = saturate(p.rimParams.w) * rimCoolRatio;
+        float3 baseRimTint = p.rimTintAndAlbedoMix.rgb;
+        // Shift subtly warmer on skin key-lit edges and gently cooler moonlight-lavender on backlit contours.
+        if (isFaceSkin || isBodySkin) {
+            baseRimTint *= float3(1.04, 0.95, 0.92);
+        }
+        float3 coolRimTint = baseRimTint * float3(0.86, 0.92, 1.12);
+        float3 dirRimTint = lerp(baseRimTint, coolRimTint, coolMix);
+        // Albedo-tinted pastel highlight calibrated for Scene-Linear HDR -> ACES2 tonemapping:
+        // clearly separates dark velvet/boots/hair & shoulders with a luminous anime ribbon
+        // while keeping warm peach skin edges natural and never clipping to harsh flat white.
+        float3 albedoLifted = lerp(float3(1.0), normalizedHue, 0.58) * (0.58 + 0.42 * saturate(refLuma * 1.5));
+        float3 rimHighlight = lerp(dirRimTint, dirRimTint * (albedoLifted + float3(0.45)), rimAlbedoMix);
+
+        float srcLuma = max(Metallic.WorkingColor::luminance(color), 0.05);
+        float rimRadianceScale = lerp(0.88, 1.42, saturate(srcLuma * 0.72)) * (1.0 - inkAlpha * 0.85);
+        float rimEnergy = rimWeight * rimRadianceScale;
+        rimEnergy = rimEnergy / (1.0 + 0.30 * rimEnergy);
+        litColor = color + rimHighlight * rimEnergy;
     }
 
-    float3 inkMultiplier = saturate(inkBias * chromaBoosted * (colorDarken / 0.18));
-    float3 inkColor = color * inkMultiplier;
-    float3 finalColor = lerp(color, inkColor, inkAlpha);
+    // ------------------------------------------------------------------------
+    // 4. Apply Chromatic Darkened Ink Outline SECOND (outer contour frame)
+    // ------------------------------------------------------------------------
+    float3 finalColor = litColor;
+    if (inkAlpha > 1e-4) {
+        float colorDarken = clamp(p.edgeParams.w, 0.05, 0.75);
+        float3 chromaBoosted = lerp(float3(1.0), normalizedHue, 0.48);
+
+        float3 inkBias = p.clothInkBias.rgb;
+        if (isFaceSkin || isBodySkin) {
+            inkBias = p.skinInkBias.rgb;
+        } else if (centerGroup == kToonOutlineGroupMetal) {
+            inkBias = float3(0.24, 0.16, 0.09);
+        }
+
+        float3 inkMultiplier = saturate(inkBias * chromaBoosted * (colorDarken / 0.18));
+        float3 inkColor = color * inkMultiplier;
+        finalColor = lerp(litColor, inkColor, inkAlpha);
+    }
 
     resolveUniform(p.outColor)[px] = float4(max(finalColor, float3(0.0)), src.a);
 }

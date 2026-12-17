@@ -8,6 +8,7 @@ inline constexpr uint32_t kStylizedOutlineFlagEnabled    = 1u << 0u;
 inline constexpr uint32_t kStylizedOutlineFlagHasNormal  = 1u << 1u;
 inline constexpr uint32_t kStylizedOutlineFlagHasAlbedo  = 1u << 2u;
 inline constexpr uint32_t kStylizedOutlineFlagOrtho      = 1u << 3u;
+inline constexpr uint32_t kStylizedOutlineFlagRimEnabled = 1u << 4u;
 
 // Semantic outlineGroup IDs packed into toonSurfaceMask bits [7:4] (0 = outline disabled):
 //   0 : Disabled (Eyes, Liner, Eyebrows, Eyelashes, Lace, EarFluff, photoreal surfaces)
@@ -41,7 +42,9 @@ struct alignas(16) StylizedOutlineParams
     StrandUInt height = 0u;
     StrandUInt flags = 0u;
     StrandUInt pad0 = 0u;
-    // Camera basis for exact linear-depth reconstruction & grazing-angle depth slope guard.
+    StrandUInt pad1 = 0u;
+    StrandUInt pad2 = 0u;
+    // Camera basis for exact linear-depth reconstruction & screen-space normal projection.
     // camRight.xyz = right, camRight.w = tanHalfFovX (or ortho halfWidth)
     // camUp.xyz    = up,    camUp.w    = tanHalfFovY (or ortho halfHeight)
     // camFwd.xyz   = fwd,   camFwd.w   = zNear
@@ -58,18 +61,34 @@ struct alignas(16) StylizedOutlineParams
     float skinInkBias[4]{};
     // rgb: working-space cool hair/cloth ink bias; w: maxWidthPx
     float clothInkBias[4]{};
+    // Screen-Space Depth-Offset Anime Blade Rim Light (applied cleanly INSIDE chromatic ink outline):
+    // xyz: unit direction TOWARD primary key light; w: rimWidthPx (equal-width blade width at ref dist)
+    float rimKeyLightDirAndWidth[4]{};
+    // xyz: unit direction TOWARD strongest back-rim light; w: backRimWeight [0..1.2]
+    float rimBackLightDirAndScale[4]{};
+    // x: rimStrength, y: rimDepthThresholdRel, z: rimFaceScale, w: rimBackLightCoolMix
+    float rimParams[4]{};
+    // rgb: working-space warm key rim tint; w: rimAlbedoMix [0..1]
+    float rimTintAndAlbedoMix[4]{};
 };
 
-inline constexpr uint64_t kStylizedOutlineABI = 0x544F4F4E4F555401ull;
+static_assert(sizeof(StylizedOutlineParams) == 240 &&
+              offsetof(StylizedOutlineParams, camRight) == 48 &&
+              offsetof(StylizedOutlineParams, widthParams) == 112 &&
+              offsetof(StylizedOutlineParams, rimKeyLightDirAndWidth) == 176 &&
+              offsetof(StylizedOutlineParams, rimTintAndAlbedoMix) == 224);
+
+inline constexpr uint64_t kStylizedOutlineABI = 0x544F4F4E4F555402ull;
 
 } // namespace metallic::render
 #else
 namespace Metallic {
 
-static const uint kStylizedOutlineFlagEnabled   = 1u << 0u;
-static const uint kStylizedOutlineFlagHasNormal = 1u << 1u;
-static const uint kStylizedOutlineFlagHasAlbedo = 1u << 2u;
-static const uint kStylizedOutlineFlagOrtho     = 1u << 3u;
+static const uint kStylizedOutlineFlagEnabled    = 1u << 0u;
+static const uint kStylizedOutlineFlagHasNormal  = 1u << 1u;
+static const uint kStylizedOutlineFlagHasAlbedo  = 1u << 2u;
+static const uint kStylizedOutlineFlagOrtho      = 1u << 3u;
+static const uint kStylizedOutlineFlagRimEnabled = 1u << 4u;
 
 static const uint kToonOutlineGroupDisabled = 0u;
 static const uint kToonOutlineGroupSkin     = 1u;
@@ -93,6 +112,8 @@ struct StylizedOutlineParams
     StrandUInt height;
     StrandUInt flags;
     StrandUInt pad0;
+    StrandUInt pad1;
+    StrandUInt pad2;
     float4 camRight;
     float4 camUp;
     float4 camFwd;
@@ -101,6 +122,10 @@ struct StylizedOutlineParams
     float4 edgeParams;
     float4 skinInkBias;
     float4 clothInkBias;
+    float4 rimKeyLightDirAndWidth;
+    float4 rimBackLightDirAndScale;
+    float4 rimParams;
+    float4 rimTintAndAlbedoMix;
 };
 
 } // namespace Metallic

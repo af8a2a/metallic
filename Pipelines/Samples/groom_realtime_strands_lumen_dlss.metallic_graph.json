@@ -328,7 +328,16 @@
         "groupEdgeStrength": 0.84,
         "colorDarken": 0.18,
         "skinInkBias": [0.24, 0.105, 0.125],
-        "clothInkBias": [0.135, 0.085, 0.245]
+        "clothInkBias": [0.135, 0.085, 0.245],
+        "rimEnabled": true,
+        "useSceneRimLights": true,
+        "rimWidthPx": 3.85,
+        "rimStrength": 1.15,
+        "rimDepthThreshold": 0.020,
+        "rimFaceScale": 0.48,
+        "rimAlbedoMix": 0.52,
+        "rimBackLightWeight": 0.96,
+        "rimTint": [1.0, 0.94, 1.0]
       }
     },
     {
