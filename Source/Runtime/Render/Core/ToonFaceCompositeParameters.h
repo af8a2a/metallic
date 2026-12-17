@@ -41,9 +41,36 @@ inline constexpr uint32_t kToonCompositeFlagOrtho          = 1u << 4u;
 inline constexpr uint32_t kToonCompositeFlagRayQuery3D     = 1u << 5u;
 inline constexpr uint32_t kToonCompositeFlagHasWorldPos    = 1u << 6u;
 inline constexpr uint32_t kToonCompositeFlagHasWorldNormal = 1u << 7u;
+inline constexpr uint32_t kToonCompositeFlagOrthoShadowMap = 1u << 8u;
 
-inline constexpr uint32_t kToonBangsShadowModeRayQuery3D  = 0u;
-inline constexpr uint32_t kToonBangsShadowModeScreenSpace = 1u;
+inline constexpr uint32_t kToonBangsShadowModeRayQuery3D   = 0u;
+inline constexpr uint32_t kToonBangsShadowModeScreenSpace  = 1u;
+inline constexpr uint32_t kToonBangsShadowModeOrthoHairSM  = 2u;
+
+struct alignas(16) ToonBangsShadowRasterParams
+{
+    ShaderBuffer clusters{};        // uint4: {instanceIndex, pageIndex, clusterIndex, pad}
+    ShaderBuffer streamInstances{}; // StreamInstance[]
+    ShaderBuffer pages{};           // uint[]
+    ShaderBuffer pageTable{};       // uint2[]
+    StrandUInt clusterCount = 0u;
+    StrandUInt maxClusterTriangles = 128u;
+    StrandUInt pageWordCount = 0u;
+    StrandUInt streamInstanceCount = 0u;
+    // World-to-light-ortho clip rows:
+    // clipX in [-1, 1] -> u = clipX*0.5 + 0.5
+    // clipY in [-1, 1] -> v = clipY*0.5 + 0.5
+    // clipZ in [0, 1]  (0 = closest to light)
+    float orthoClipRow0[4]{};
+    float orthoClipRow1[4]{};
+    float orthoClipRow2[4]{};
+};
+
+static_assert(sizeof(ToonBangsShadowRasterParams) == 80 &&
+              offsetof(ToonBangsShadowRasterParams, clusterCount) == 16 &&
+              offsetof(ToonBangsShadowRasterParams, orthoClipRow0) == 32);
+
+inline constexpr uint64_t kToonBangsShadowRasterABI = 0x544F4F4E42534D01ull;
 
 struct alignas(16) ToonFaceCompositeParams
 {
@@ -83,18 +110,32 @@ struct alignas(16) ToonFaceCompositeParams
     float bangsShadowTint[4]{};
     // x: seeThroughMaxDepthDeltaM, y: eyeSeeThrough, z: eyebrowSeeThrough, w: eyelashSeeThrough
     float seeThroughParams[4]{};
-    // x: coneHalfAngleRad (RT soft penumbra), y: minElevation (RT), z: rayOriginBiasM (RT), w: maxRayDistM (RT)
+    // x: coneHalfAngleRad (RT & PCSS soft penumbra), y: minElevation, z: rayOriginBiasM, w: maxRayDistM
     float rayQueryParams[4]{};
+    // Local Head-Focused Orthographic Hair-Bangs-Only Shadow Map + Blocker-Aware PCSS
+    StrandSampled bangsShadowMap{};
+    StrandSampler bangsShadowSampler{};
+    StrandUInt bangsShadowMapRes = 1024u;
+    StrandUInt pcssSamples = 12u;
+    // u = dot(float4(posWS, 1), orthoRightRow), v = dot(float4(posWS, 1), orthoUpRow), z = dot(float4(posWS, 1), orthoDepthRow)
+    float orthoRightRow[4]{};
+    float orthoUpRow[4]{};
+    float orthoDepthRow[4]{};
+    // x: depthSpanM, y: invFullExtentM = 1 / (2 * halfExtentM), z: invMapRes, w: pcssBlockerSearchM
+    float orthoMeta[4]{};
 };
 
-static_assert(sizeof(ToonFaceCompositeParams) == 224 &&
+static_assert(sizeof(ToonFaceCompositeParams) == 304 &&
               offsetof(ToonFaceCompositeParams, tlas) == 32 &&
               offsetof(ToonFaceCompositeParams, streamInstances) == 40 &&
               offsetof(ToonFaceCompositeParams, materials) == 44 &&
               offsetof(ToonFaceCompositeParams, camRight) == 80 &&
-              offsetof(ToonFaceCompositeParams, rayQueryParams) == 208);
+              offsetof(ToonFaceCompositeParams, rayQueryParams) == 208 &&
+              offsetof(ToonFaceCompositeParams, bangsShadowMap) == 224 &&
+              offsetof(ToonFaceCompositeParams, orthoRightRow) == 240 &&
+              offsetof(ToonFaceCompositeParams, orthoMeta) == 288);
 
-inline constexpr uint64_t kToonFaceCompositeABI = 0x544F4F4E46414302ull;
+inline constexpr uint64_t kToonFaceCompositeABI = 0x544F4F4E46414303ull;
 } // namespace metallic::render
 #else
 namespace Metallic {
@@ -121,8 +162,26 @@ static const uint kToonCompositeFlagOrtho          = 1u << 4u;
 static const uint kToonCompositeFlagRayQuery3D     = 1u << 5u;
 static const uint kToonCompositeFlagHasWorldPos    = 1u << 6u;
 static const uint kToonCompositeFlagHasWorldNormal = 1u << 7u;
+static const uint kToonCompositeFlagOrthoShadowMap = 1u << 8u;
 
 static const uint kToonHWRTGroomInstanceIdBit = 0x00800000u;
+
+#if defined(METALLIC_TOON_GPUDRIVEN) && METALLIC_TOON_GPUDRIVEN
+struct ToonBangsShadowRasterParams
+{
+    ResourceHandle<StructuredBuffer<uint4>> clusters;
+    ResourceHandle<StructuredBuffer<Metallic.GPUDriven.StreamInstance>> streamInstances;
+    ResourceHandle<StructuredBuffer<uint>> pages;
+    ResourceHandle<StructuredBuffer<uint2>> pageTable;
+    StrandUInt clusterCount;
+    StrandUInt maxClusterTriangles;
+    StrandUInt pageWordCount;
+    StrandUInt streamInstanceCount;
+    float4 orthoClipRow0;
+    float4 orthoClipRow1;
+    float4 orthoClipRow2;
+};
+#endif
 
 struct ToonFaceCompositeParams
 {
@@ -159,6 +218,14 @@ struct ToonFaceCompositeParams
     float4 bangsShadowTint;
     float4 seeThroughParams;
     float4 rayQueryParams;
+    StrandSampled bangsShadowMap;
+    StrandSampler bangsShadowSampler;
+    StrandUInt bangsShadowMapRes;
+    StrandUInt pcssSamples;
+    float4 orthoRightRow;
+    float4 orthoUpRow;
+    float4 orthoDepthRow;
+    float4 orthoMeta;
 };
 } // namespace Metallic
 #endif

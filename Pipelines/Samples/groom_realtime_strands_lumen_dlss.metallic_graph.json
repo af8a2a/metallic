@@ -19,7 +19,7 @@
           "zfar": 100.0
         },
         "visualization": "none",
-        "enableClusterRtx": true,
+        "enableClusterRtx": false,
         "autoLod": false,
         "lodLevel": 0,
         "temporalJitter": true,
@@ -287,9 +287,13 @@
       "properties": {
         "enabled": true,
         "bangsShadowEnabled": true,
-        "bangsShadowMode": 0,
+        "bangsShadowMode": 2,
         "useSceneKeyLight": true,
         "bangsShadowRaySamples": 8,
+        "bangsShadowMapRes": 1024,
+        "bangsShadowOrthoHalfExtentM": 0.24,
+        "bangsShadowOrthoDepthSpanM": 0.64,
+        "bangsShadowPcssSamples": 12,
         "bangsShadowConeDegrees": 2.6,
         "bangsShadowMinElevation": 0.30,
         "bangsShadowRayBiasM": 0.0018,

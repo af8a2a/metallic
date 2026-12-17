@@ -252,6 +252,8 @@ public:
         uint64_t sceneIdentity, MeshletStreamShadowGeometryView resources);
     const MeshletStreamShadowGeometryView* shadowGeometry(
         GPUSceneViewId view, uint64_t frameIndex, uint64_t sceneIdentity) const;
+    const MeshletStreamShadowGeometryView* latestShadowGeometry(
+        uint64_t frameIndex, uint64_t sceneIdentity) const;
     // TLAS-keyed geometry publication for inline RayQuery consumers (Lumen HWRT), supporting
     // both NV CLAS streams (VisibilityBufferPass/SceneAccelerationStructurePass) and Standard Triangle BLAS.
     void publishRayTracingStream(const RayTracingAccelerationStructure* accelerationStructure,

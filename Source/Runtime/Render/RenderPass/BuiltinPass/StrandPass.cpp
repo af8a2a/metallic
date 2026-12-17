@@ -23,6 +23,7 @@
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/GroomSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Scene/MeshletStreamAsset.h"
 #include "Runtime/Scene/StrandAsset.h"
 #include <fstream>
 #include <limits>

@@ -1561,6 +1561,19 @@ const MeshletStreamShadowGeometryView* GPUSceneSubsystem::shadowGeometry(
         ? &found->second.resources : nullptr;
 }
 
+const MeshletStreamShadowGeometryView* GPUSceneSubsystem::latestShadowGeometry(
+    uint64_t frameIndex, uint64_t sceneIdentity) const
+{
+    for (const auto& [key, entry] : shadowGeometry_) {
+        if (entry.frameIndex == frameIndex &&
+            entry.sceneIdentity == sceneIdentity &&
+            entry.resources.valid()) {
+            return &entry.resources;
+        }
+    }
+    return nullptr;
+}
+
 void GPUSceneSubsystem::publishRayTracingStream(const RayTracingAccelerationStructure* accelerationStructure,
     uint64_t frameIndex, uint64_t sceneIdentity, LumenHardwareRayTracingStreamView resources)
 {

@@ -6,8 +6,65 @@ import GPUDriven;
 using Metallic;
 using Metallic.Material;
 using Metallic.GPUDriven;
+#define METALLIC_TOON_GPUDRIVEN 1
 #include "../../../Source/Runtime/Render/Core/ToonFaceCompositeParameters.h"
 import ParameterRoot;
+
+// ============================================================================
+// High-Performance Local Head-Focused Orthographic Hair-Bangs-Only Depth Raster
+// ============================================================================
+// Renders ONLY terminal LOD-0 clusters belonging to kToonSurfaceClassHairBangs
+// directly from live GPU-skinned MeshletStream pages into a tight head-centered
+// D32Sfloat orthographic shadow map (zero RT hardware, zero TLAS, zero camera
+// frustum clipping).
+[shader("vertex")]
+float4 toonBangsShadowDepthVertexMain(uint vertexId : SV_VertexID) : SV_Position
+{
+    ToonBangsShadowRasterParams p = getParameters<ToonBangsShadowRasterParams>();
+    uint maxTris = max(p.maxClusterTriangles, 1u);
+    uint triSlot = vertexId / 3u;
+    uint corner = vertexId % 3u;
+    uint clusterSlot = triSlot / maxTris;
+    uint triIndex = triSlot % maxTris;
+    if (clusterSlot >= p.clusterCount) {
+        return float4(0.0, 0.0, 2.0, 1.0);
+    }
+
+    StructuredBuffer<uint4> clusters = resolveUniform(p.clusters);
+    uint4 rec = clusters[clusterSlot];
+    uint instanceIndex = rec.x;
+    uint pageIndex = rec.y;
+    uint clusterIndex = rec.z;
+    if (instanceIndex >= p.streamInstanceCount) {
+        return float4(0.0, 0.0, 2.0, 1.0);
+    }
+
+    StructuredBuffer<StreamInstance> instances = resolveUniform(p.streamInstances);
+    StreamInstance inst = instances[instanceIndex];
+    if (inst.visible == 0u) {
+        return float4(0.0, 0.0, 2.0, 1.0);
+    }
+
+    StructuredBuffer<uint> pages = resolveUniform(p.pages);
+    StructuredBuffer<uint2> pageTable = resolveUniform(p.pageTable);
+    float3 a, b, c;
+    if (!decodeStreamTriangleAtPage(pageIndex, clusterIndex, triIndex, pages, pageTable, p.pageWordCount, a, b, c)) {
+        return float4(0.0, 0.0, 2.0, 1.0);
+    }
+
+    float3 localPos = (corner == 0u) ? a : ((corner == 1u) ? b : c);
+    float3 worldPos = inst.world0.xyz * localPos.x
+                    + inst.world1.xyz * localPos.y
+                    + inst.world2.xyz * localPos.z
+                    + inst.world3.xyz;
+    float4 w4 = float4(worldPos, 1.0);
+    return float4(dot(w4, p.orthoClipRow0), dot(w4, p.orthoClipRow1), dot(w4, p.orthoClipRow2), 1.0);
+}
+
+[shader("fragment")]
+void toonBangsShadowDepthFragmentMain()
+{
+}
 
 float toonRevZToLinearZ(ToonFaceCompositeParams p, float revZ)
 {
@@ -140,6 +197,151 @@ float evaluateRayQuery3DBangsShadow(
 }
 #endif
 
+// Vectorized 2x2 hardware GatherRed bilinear PCF lookup on the Hair-Bangs-Only
+// local orthographic depth map, preserving the exact metric distance fade of
+// 3D RayQuery GT while providing smooth sub-texel anti-aliasing at macro zoom.
+float sampleOrthoBangsShadowBilinear(
+    Texture2D<float4> shadowTex,
+    SamplerState shadowSampler,
+    float2 uv,
+    float recvZ,
+    int res,
+    float invRes,
+    float depthSpanM,
+    float maxRayDistM)
+{
+    float2 gf = uv * float(res) - 0.5;
+    int2 c0 = int2(floor(gf));
+    float2 w = frac(gf);
+    if (c0.x < 0 || c0.y < 0 || c0.x + 1 >= res || c0.y + 1 >= res) {
+        return 0.0;
+    }
+    float2 gatherUv = (float2(c0) + 1.0) * invRes;
+    float4 rawD = shadowTex.GatherRed(shadowSampler, gatherUv);
+    float4 dM = (float4(recvZ) - rawD) * depthSpanM;
+    float4 fade = 1.0 - smoothstep(maxRayDistM * 0.72, maxRayDistM, dM);
+    float4 valid = select(rawD < 0.99999 && dM > 0.0004 && dM < maxRayDistM, fade, float4(0.0));
+    return lerp(lerp(valid.w, valid.z, w.x), lerp(valid.x, valid.y, w.x), w.y);
+}
+
+// High-Performance Local Head-Focused Orthographic Hair-Bangs-Only Shadow Map +
+// Contact-Hardening Blocker-Aware PCSS (bangsShadowMode = 2).
+// - Zero RT hardware / CLAS TLAS dependency (runs on any Vulkan GPU)
+// - Zero viewport clipping (rasterizes unculled live GPU-skinned HairBangs clusters)
+// - Exact semantic isolation (only kToonSurfaceClassHairBangs rasterized; zero skin acne)
+// - Physically matched contact-hardening penumbra radius: r_world = avgBlockerDist * tan(coneHalfAngle)
+float evaluateOrthoHairShadowMap(
+    ToonFaceCompositeParams p,
+    uint2 px,
+    float3 posWS,
+    float3 normalWS,
+    bool hasValidNormal)
+{
+    float3 L = p.lightDirAndOffset.xyz;
+    float lLen2 = dot(L, L);
+    L = (lLen2 > 1e-8) ? (L * rsqrt(lLen2)) : float3(0.45, 0.45, 0.77);
+
+    float minElevation = clamp(p.rayQueryParams.y, 0.0, 0.85);
+    if (L.y < minElevation) {
+        L.y = minElevation;
+        L = normalize(L);
+    }
+
+    float ndlGate = 1.0;
+    if (hasValidNormal) {
+        float ndl = dot(normalWS, L);
+        ndlGate = smoothstep(-0.08, 0.14, ndl);
+        if (ndlGate <= 1e-4) {
+            return 0.0;
+        }
+    }
+
+    float coneHalfAngle  = clamp(p.rayQueryParams.x, 0.0, 0.35);
+    float originBiasM    = clamp(p.rayQueryParams.z, 0.0005, 0.015);
+    float maxRayDistM    = max(p.rayQueryParams.w, 0.01);
+    float depthSpanM     = max(p.orthoMeta.x, 0.05);
+    float invFullExtentM = max(p.orthoMeta.y, 0.1);
+    float invRes         = p.orthoMeta.z;
+    int res              = int(max(p.bangsShadowMapRes, 1u));
+
+    float3 offsetDir = hasValidNormal ? normalWS : L;
+    float3 rayOrigin = posWS + offsetDir * originBiasM;
+    float4 o4 = float4(rayOrigin, 1.0);
+    float2 shadowUV = float2(dot(o4, p.orthoRightRow), dot(o4, p.orthoUpRow));
+    float recvZ = dot(o4, p.orthoDepthRow);
+    if (any(shadowUV <= float2(0.002)) || any(shadowUV >= float2(0.998)) || recvZ <= 0.0 || recvZ >= 1.0) {
+        return 0.0;
+    }
+
+    Texture2D<float4> shadowTex = resolveUniform(p.bangsShadowMap);
+    SamplerState shadowSampler = resolveUniform(p.bangsShadowSampler);
+
+    float tanCone = tan(coneHalfAngle);
+    uint sampleCount = clamp(p.pcssSamples, 1u, 16u);
+    if (sampleCount <= 1u || tanCone <= 1e-4) {
+        return sampleOrthoBangsShadowBilinear(
+            shadowTex, shadowSampler, shadowUV, recvZ, res, invRes, depthSpanM, maxRayDistM) * ndlGate;
+    }
+
+    // Stage A: Fast center + 8-tap Vogel blocker search (early-outs unshadowed face pixels).
+    float searchRadiusUV = clamp(max(p.orthoMeta.w, 0.0015) * invFullExtentM, 1.5 * invRes, 0.045);
+    float phi0 = 6.2831853 * toonInterleavedGradientNoise(px, p.frameIndex);
+
+    float blockerDistSum = 0.0;
+    uint blockerCount = 0u;
+    {
+        int2 centerPx = clamp(int2(shadowUV * float(res)), int2(0, 0), int2(res - 1, res - 1));
+        float d0 = shadowTex.Load(int3(centerPx, 0)).r;
+        if (d0 < 0.99999) {
+            float dm = (recvZ - d0) * depthSpanM;
+            if (dm > 0.0004 && dm < maxRayDistM) {
+                blockerDistSum += dm;
+                blockerCount += 1u;
+            }
+        }
+    }
+
+    [unroll]
+    for (uint b = 0u; b < 8u; ++b) {
+        float r = sqrt((float(b) + 0.5) / 8.0);
+        float theta = phi0 + float(b) * 2.39996323;
+        float2 uvB = shadowUV + float2(cos(theta), sin(theta)) * (r * searchRadiusUV);
+        if (all(uvB > float2(0.0)) && all(uvB < float2(1.0))) {
+            int2 bPx = clamp(int2(uvB * float(res)), int2(0, 0), int2(res - 1, res - 1));
+            float db = shadowTex.Load(int3(bPx, 0)).r;
+            if (db < 0.99999) {
+                float dm = (recvZ - db) * depthSpanM;
+                if (dm > 0.0004 && dm < maxRayDistM) {
+                    blockerDistSum += dm;
+                    blockerCount += 1u;
+                }
+            }
+        }
+    }
+
+    if (blockerCount == 0u) {
+        return 0.0;
+    }
+
+    // Stage B: Contact-hardening world penumbra matching RayQuery GT cone half-angle.
+    float avgBlockerDistM = blockerDistSum / float(blockerCount);
+    float penumbraWorldM = avgBlockerDistM * tanCone;
+    float penumbraUV = clamp(penumbraWorldM * invFullExtentM, 0.35 * invRes, searchRadiusUV * 1.35);
+
+    // Stage C: Rotated Vogel-disk hardware GatherRed bilinear PCF.
+    float shadowAccum = 0.0;
+    [loop]
+    for (uint s = 0u; s < sampleCount; ++s) {
+        float r = sqrt((float(s) + 0.5) / float(sampleCount));
+        float theta = phi0 + 1.04719755 + float(s) * 2.39996323;
+        float2 tapUV = shadowUV + float2(cos(theta), sin(theta)) * (r * penumbraUV);
+        shadowAccum += sampleOrthoBangsShadowBilinear(
+            shadowTex, shadowSampler, tapUV, recvZ, res, invRes, depthSpanM, maxRayDistM);
+    }
+
+    return saturate(shadowAccum / float(sampleCount)) * ndlGate;
+}
+
 float evaluateScreenSpaceBangsShadow(ToonFaceCompositeParams p, uint2 px, float pixelLinearZ)
 {
     float offsetM = p.lightDirAndOffset.w;
@@ -249,17 +451,19 @@ void toonFaceCompositeMain(uint3 tid : SV_DispatchThreadID)
         float strength = saturate(p.bangsShadowParams.z);
         if (strength > 1e-4) {
             float shadowWeight = 0.0;
-#if defined(METALLIC_TOON_RAYQUERY) && METALLIC_TOON_RAYQUERY
-            if ((p.flags & kToonCompositeFlagRayQuery3D) != 0u) {
-                float3 posWS = toonReconstructWorldPos(p, px, pixelLinearZ);
+            bool needWorldPosNormal =
+                ((p.flags & (kToonCompositeFlagRayQuery3D | kToonCompositeFlagOrthoShadowMap)) != 0u);
+            float3 posWS = float3(0.0);
+            float3 normalWS = float3(0.0, 0.0, 1.0);
+            bool hasValidNormal = false;
+            if (needWorldPosNormal) {
+                posWS = toonReconstructWorldPos(p, px, pixelLinearZ);
                 if ((p.flags & kToonCompositeFlagHasWorldPos) != 0u) {
                     float4 posSample = resolveUniform(p.scenePosition).Load(int3(px, 0));
                     if (posSample.w > 0.0) {
                         posWS = posSample.xyz;
                     }
                 }
-                float3 normalWS = float3(0.0, 0.0, 1.0);
-                bool hasValidNormal = false;
                 if ((p.flags & kToonCompositeFlagHasWorldNormal) != 0u) {
                     float3 nSample = resolveUniform(p.sceneNormal).Load(int3(px, 0)).xyz;
                     float nLen2 = dot(nSample, nSample);
@@ -268,10 +472,16 @@ void toonFaceCompositeMain(uint3 tid : SV_DispatchThreadID)
                         hasValidNormal = true;
                     }
                 }
+            }
+            if ((p.flags & kToonCompositeFlagOrthoShadowMap) != 0u) {
+                shadowWeight = evaluateOrthoHairShadowMap(p, px, posWS, normalWS, hasValidNormal);
+            }
+#if defined(METALLIC_TOON_RAYQUERY) && METALLIC_TOON_RAYQUERY
+            else if ((p.flags & kToonCompositeFlagRayQuery3D) != 0u) {
                 shadowWeight = evaluateRayQuery3DBangsShadow(p, px, posWS, normalWS, hasValidNormal);
-            } else
+            }
 #endif
-            {
+            else {
                 shadowWeight = evaluateScreenSpaceBangsShadow(p, px, pixelLinearZ);
             }
             float finalShadow = saturate(shadowWeight * strength);

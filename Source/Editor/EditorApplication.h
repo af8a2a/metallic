@@ -700,6 +700,8 @@ private:
     char snapshotDirectoryBuffer_[260] = "Captures";
     std::filesystem::path pendingCleanSnapshotPath_;
     std::filesystem::path smokeCleanSnapshotPath_;
+    std::filesystem::path smokeGpuStatsJsonPath_;
+    std::vector<render::RenderGraphExecutionStats> smokeGpuStatsHistory_;
     std::filesystem::path lastCleanSnapshotPath_;
     std::string lastCleanSnapshotStatus_;
     uint32_t lastCleanSnapshotWidth_ = 0;

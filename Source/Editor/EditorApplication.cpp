@@ -893,6 +893,10 @@ int EditorApplication::run(
             shutdown();
             return passed ? 0 : 1;
         }
+        if (const char* statsJson = std::getenv("METALLIC_SMOKE_GPU_STATS_JSON"); statsJson && *statsJson) {
+            smokeGpuStatsJsonPath_ = statsJson;
+            smokeGpuStatsHistory_.clear();
+        }
         uint32_t smokeFrameCount = 1;
         if (const char* count = std::getenv("METALLIC_SMOKE_TEST_FRAMES")) {
             smokeFrameCount = static_cast<uint32_t>(std::clamp(std::strtoul(count, nullptr, 10), 1ul, 256ul));
@@ -952,6 +956,61 @@ int EditorApplication::run(
             }
             spdlog::info("[Smoke] Captured clean HD viewport PNG to '{}' ({}x{})",
                 smokeCleanSnapshotPath_.string(), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
+        }
+        if (!smokeGpuStatsJsonPath_.empty()) {
+            if (graphExecutor_ != nullptr && device_ != nullptr) {
+                (void)device_->waitIdle();
+                std::vector<render::RenderGraphExecutionStats> tailStats;
+                if (graphExecutor_->collectCompletedGpuExecutionStats().transform([&](auto v) { tailStats = std::move(v); })) {
+                    for (auto& s : tailStats) {
+                        smokeGpuStatsHistory_.push_back(std::move(s));
+                    }
+                }
+            }
+            nlohmann::json out = nlohmann::json::object();
+            out["frameCount"] = smokeGpuStatsHistory_.size();
+            nlohmann::json frames = nlohmann::json::array();
+            for (const auto& st : smokeGpuStatsHistory_) {
+                nlohmann::json fj = nlohmann::json::object();
+                fj["executionId"] = st.executionId;
+                fj["gpuMilliseconds"] = st.gpuMilliseconds;
+                fj["cpuMilliseconds"] = st.cpuMilliseconds;
+                fj["gpuTimingAvailable"] = st.gpuTimingAvailable;
+                nlohmann::json nodes = nlohmann::json::array();
+                for (const auto& n : st.nodes) {
+                    nlohmann::json nj = nlohmann::json::object();
+                    nj["name"] = n.name;
+                    nj["type"] = n.type;
+                    nj["gpuMilliseconds"] = n.gpuMilliseconds;
+                    nj["cpuMilliseconds"] = n.cpuMilliseconds;
+                    nj["gpuTimingAvailable"] = n.gpuTimingAvailable;
+                    nlohmann::json secs = nlohmann::json::array();
+                    for (const auto& sc : n.sections) {
+                        if (!sc.cpuOnly && sc.gpuTimingAvailable) {
+                            secs.push_back({{"name", sc.name}, {"gpuMilliseconds", sc.gpuMilliseconds}});
+                        }
+                    }
+                    if (!secs.empty()) {
+                        nj["sections"] = std::move(secs);
+                    }
+                    nodes.push_back(std::move(nj));
+                }
+                fj["nodes"] = std::move(nodes);
+                frames.push_back(std::move(fj));
+            }
+            out["frames"] = std::move(frames);
+            std::error_code ec;
+            if (smokeGpuStatsJsonPath_.has_parent_path()) {
+                std::filesystem::create_directories(smokeGpuStatsJsonPath_.parent_path(), ec);
+            }
+            std::ofstream ofs(smokeGpuStatsJsonPath_, std::ios::binary | std::ios::trunc);
+            if (ofs.good()) {
+                ofs << out.dump(2);
+                spdlog::info("[Smoke] Exported {} GPU stat frames to '{}'",
+                    smokeGpuStatsHistory_.size(), smokeGpuStatsJsonPath_.string());
+            } else {
+                spdlog::warn("[Smoke] Failed to write GPU stats JSON to '{}'", smokeGpuStatsJsonPath_.string());
+            }
         }
         if (environmentFlagEnabled("METALLIC_SMOKE_TEST_STREAMLINE_DEBUG")) {
             const auto status = render::vulkan::streamlineDebugStatus();
@@ -2140,6 +2199,9 @@ bool EditorApplication::renderFrame()
                 auto profileScope = profiler_.scope("Update GPU Profiler");
                 for (const render::RenderGraphExecutionStats& stats : completedGpuStats) {
                     profiler_.updateRenderGraphGpuStats(stats);
+                    if (!smokeGpuStatsJsonPath_.empty()) {
+                        smokeGpuStatsHistory_.push_back(stats);
+                    }
                 }
             }
         }
