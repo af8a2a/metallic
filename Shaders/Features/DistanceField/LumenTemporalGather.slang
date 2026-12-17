@@ -432,7 +432,7 @@ float3 quantizeHistoryLighting(float3 lighting, float randomScalar)
 #if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP) || defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
 float temporalLuminance(float3 color)
 {
-    return dot(max(color, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+    return Metallic.WorkingColor::luminance(max(color, 0.0f));
 }
 
 float3 temporalKarisTonemap(float3 color)

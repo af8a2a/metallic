@@ -1076,7 +1076,7 @@ public:
     }
 
 private:
-    ComputeProgram program_;
+    render::ComputeProgram program_;
 };
 
 class SceneASPassStandardTrianglesBackendTest final : public RHITest {

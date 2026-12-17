@@ -277,7 +277,7 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
             chromaRef = max(alb.rgb, float3(0.01));
         }
     }
-    float refLuma = max(dot(chromaRef, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+    float refLuma = max(Metallic.WorkingColor::luminance(chromaRef), 1e-4);
     float3 normalizedHue = saturate(chromaRef / refLuma);
     float3 chromaBoosted = lerp(float3(1.0), normalizedHue, 0.48);
 

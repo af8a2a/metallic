@@ -354,7 +354,7 @@ public:
 private:
     static constexpr uint32_t kStagingRingCount = 3u;
 
-    struct PrimitiveBlasEntry {
+    struct PrimitiveBLASEntry {
         uint32_t vertexOffset = 0u;
         uint32_t indexOffset = 0u;
         uint32_t vertexCount = 0u;
@@ -576,7 +576,7 @@ private:
 
         std::vector<LumenHWRTTriangleVertex> packedVertices;
         std::vector<uint32_t> packedIndices;
-        std::vector<PrimitiveBlasEntry> entries(primitiveCount);
+        std::vector<PrimitiveBLASEntry> entries(primitiveCount);
 
         for (size_t p = 0; p < primitiveCount; ++p) {
             const scene::RenderPrimitive& prim = renderPrimitives[p];
@@ -609,7 +609,7 @@ private:
                 return makeError(Error::InvalidArgument);
             }
 
-            PrimitiveBlasEntry& entry = entries[p];
+            PrimitiveBLASEntry& entry = entries[p];
             entry.vertexOffset = static_cast<uint32_t>(packedVertices.size());
             entry.indexOffset = static_cast<uint32_t>(packedIndices.size());
             entry.vertexCount = vertCount;
@@ -738,7 +738,7 @@ private:
                 : RayTracingAccelerationStructureBuildFlags::None);
 
         uint64_t maxScratchSize = 0u;
-        for (PrimitiveBlasEntry& entry : entries) {
+        for (PrimitiveBLASEntry& entry : entries) {
             if (entry.triangleCount == 0u) { continue; }
             const auto sizes = device_->queryRayTracingAccelerationStructureBuildSizes({
                 .type = RayTracingAccelerationStructureType::BottomLevel,
@@ -803,7 +803,7 @@ private:
         bool builtAnyBlas = false;
         {
             auto scope = context.profileScope(commands, "StandardTrianglesBlasBuild");
-            for (const PrimitiveBlasEntry& entry : entries) {
+            for (const PrimitiveBLASEntry& entry : entries) {
                 if (!entry.blas || entry.triangleCount == 0u) { continue; }
                 if (builtAnyBlas) {
                     const MemoryBarrierDesc scratchReuse{
@@ -1093,7 +1093,7 @@ private:
                             : 0u;
                     const bool validPrim = renderNode.renderPrimitiveIndex >= 0 &&
                         static_cast<size_t>(renderNode.renderPrimitiveIndex) < triPrimitives_.size();
-                    const PrimitiveBlasEntry* primEntry = validPrim
+                    const PrimitiveBLASEntry* primEntry = validPrim
                         ? &triPrimitives_[static_cast<size_t>(renderNode.renderPrimitiveIndex)]
                         : nullptr;
                     const uint64_t blasAddr = (primEntry && primEntry->blas && primEntry->triangleCount > 0u)
@@ -1226,7 +1226,7 @@ private:
         if (triIndexBuffer_) {
             if (auto r = commands.retainResource(triIndexBuffer_); !r) { return r; }
         }
-        for (const PrimitiveBlasEntry& entry : triPrimitives_) {
+        for (const PrimitiveBLASEntry& entry : triPrimitives_) {
             if (entry.blas) {
                 if (auto r = commands.retainResource(entry.blas->retainAllocation()); !r) { return r; }
             }
@@ -1510,7 +1510,7 @@ private:
 
     std::shared_ptr<Buffer> triVertexBuffer_;
     std::shared_ptr<Buffer> triIndexBuffer_;
-    std::vector<PrimitiveBlasEntry> triPrimitives_;
+    std::vector<PrimitiveBLASEntry> triPrimitives_;
     bool triGeometryBuilt_ = false;
     uint64_t triSceneIdentity_ = 0u;
     uint64_t triGeometryContentRevision_ = 0u;

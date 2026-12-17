@@ -8984,9 +8984,9 @@ METALLIC_REGISTER_RHI_TEST(LumenHWRTAlphaMaskAndHitLightingTest);
 // LumenSurfaceCachePass, LumenRadiosityPass, LumenRadianceCachePass, LumenReSTIRGatherPass, LumenReflectionPass,
 // and LumenHWRTProbeTestPass (both position_fetch=1 and position_fetch=0 vertex-buffer fallback parity,
 // det<0 mirrored normals, Tier B cutout alpha-mask, Tier 2 unbaked emissive Hit-Lighting Lite, bIsMoving 0->1->0).
-class LumenHWRTStandardTriangleBlasCrossVendorTest final : public RHITest {
+class LumenHWRTStandardTriangleBLASCrossVendorTest final : public RHITest {
 public:
-    LumenHWRTStandardTriangleBlasCrossVendorTest()
+    LumenHWRTStandardTriangleBLASCrossVendorTest()
     {
         name = "lumen_hwrt_standard_triangle_blas_cross_vendor";
         type = RHITestType::Rendering;
@@ -9755,7 +9755,7 @@ public:
     }
 };
 
-METALLIC_REGISTER_RHI_TEST(LumenHWRTStandardTriangleBlasCrossVendorTest);
+METALLIC_REGISTER_RHI_TEST(LumenHWRTStandardTriangleBLASCrossVendorTest);
 
 // HWRT Lumen Phase 4: validates sponza_gi_hwrt_restir_relax_compare.metallic_graph.json and runs an
 // end-to-end multi-frame Vulkan-validated A/B comparison between Side A (LumenReSTIRGatherPass ds=2 spiral ->
