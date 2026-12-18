@@ -72,8 +72,16 @@ struct LumenReflectionParams
     ResourceHandle<RWTexture2D<float4>> outputDedicatedReflectionRays;
     ResourceHandle<Texture2D<float>> sceneDepth;
     uint hasSceneDepth, padding2;
+    float2 currentJitter;
+    uint fastFlags; // bit 0: useSceneDepthForPosition, bit 1: fastHardwarePath
+    uint frameGen;
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_TRACING)
-    ResourceHandle<StructuredBuffer<uint>> activeTiles, clearTiles, workCounts, rayList;
+    ResourceHandle<StructuredBuffer<uint>> activeTiles, clearTiles, workCounts;
+#if defined(METALLIC_LUMEN_REFLECTION_FAST_SCREEN_TRACE)
+    ResourceHandle<RWStructuredBuffer<uint>> rayList;
+#else
+    ResourceHandle<StructuredBuffer<uint>> rayList;
+#endif
     uint maxDispatchX;
     ResourceHandle<RWTexture2D<float4>> outputTemporalReflections;
     ResourceHandle<RWTexture2D<float2>> outputTemporalState;
@@ -81,7 +89,11 @@ struct LumenReflectionParams
     ResourceHandle<RWTexture2D<float>> outputCurrentDepth;
     ResourceHandle<RWTexture2D<float>> outputCurrentAge;
     ResourceHandle<RWTexture2D<float4>> outputBilateralReflections;
-    uint tiledPad0;
+#if defined(METALLIC_LUMEN_REFLECTION_FAST_SCREEN_TRACE)
+    ResourceHandle<RWStructuredBuffer<uint>> fastState;
+#else
+    ResourceHandle<StructuredBuffer<uint>> fastState;
+#endif
 #endif
 };
 
@@ -110,7 +122,30 @@ static const uint kReflectionMeshSDFHit = 9u;
 static const uint kReflectionHardwareHit = 10u;
 static const uint kReflectionCacheSceneMismatch = 4u;
 static const uint kReflectionHitLighting = 5u;
+static const uint kReflectionFlagUseSceneDepth = 1u << 0u;
+static const uint kReflectionFlagFastPath = 1u << 1u;
 static const float4 kEmptyReflectionTrace = float4(-1.0f, float(kGlobalDistanceFieldEmpty), -1.0f, 0.0f);
+
+float4 loadReflectionPositionWithProj(LumenReflectionParams params, ScreenTraceProjection proj, uint2 pixel)
+{
+    if ((params.fastFlags & kReflectionFlagUseSceneDepth) != 0u) {
+        const float deviceZ = resolveUniform(params.sceneDepth).Load(int3(pixel, 0));
+        if (deviceZ <= 0.0f) { return 0.0f; }
+        return lumenReconstructWorldPosition(proj, pixel, deviceZ);
+    }
+    return resolveUniform(params.position).Load(int3(pixel, 0));
+}
+
+float4 loadReflectionPosition(LumenReflectionParams params, uint2 pixel)
+{
+    if ((params.fastFlags & kReflectionFlagUseSceneDepth) != 0u) {
+        const float deviceZ = resolveUniform(params.sceneDepth).Load(int3(pixel, 0));
+        if (deviceZ <= 0.0f) { return 0.0f; }
+        const ScreenTraceProjection proj = makeScreenTraceProjection(params.camera, params.currentJitter);
+        return lumenReconstructWorldPosition(proj, pixel, deviceZ);
+    }
+    return resolveUniform(params.position).Load(int3(pixel, 0));
+}
 
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
 static const uint kReflectionDownsampleFactor = 2u;
@@ -311,7 +346,7 @@ float3 traceReflectionHardwareRay(LumenReflectionHardwareParams hwParams, float4
     rayInput.tMax = max(maxTraceDistance, rayTMin + 0.001f);
     rayInput.surfaceCacheBias = 0.0f; // use scene.defaultSurfaceCacheBias (0.10 m)
     rayInput.minSurfaceCacheDistance = kHardwareMinSurfaceCacheDistance;
-    rayInput.instanceMask = 0xffu;
+    rayInput.instanceMask = kLumenHWRTMaskOpaqueAndMasked;
     rayInput.avoidSelfIntersections = true;
     rayInput.sampleSurfaceCache = true;
 #if defined(METALLIC_LUMEN_HWRT_HIT_LIGHTING) && METALLIC_LUMEN_HWRT_HIT_LIGHTING
@@ -374,7 +409,7 @@ float3 traceHardwareReflection(LumenReflectionHardwareParams hwParams, uint2 pix
 // UE6 LumenVisualize.ush:56-81 (VISUALIZE_MODE_DEDICATED_REFLECTION_RAYS), adapted to Metallic Y-up.
 void writeDedicatedReflectionRays(LumenReflectionParams params, uint2 pixel)
 {
-    const float4 position = resolveUniform(params.position).Load(int3(pixel, 0));
+    const float4 position = loadReflectionPosition(params, pixel);
     if (position.w <= 0.0f) {
         resolveUniform(params.outputDedicatedReflectionRays)[pixel] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         return;
@@ -422,7 +457,7 @@ void lumenReflectionTraceMain(uint3 thread : SV_DispatchThreadID)
     uint2 pixel = thread.xy;
     if (any(pixel >= uint2(params.width, params.height))) { return; }
 
-    const float4 position = resolveUniform(params.position).Load(int3(pixel, 0));
+    const float4 position = loadReflectionPosition(params, pixel);
     const float4 specular = resolveUniform(params.specular).Load(int3(pixel, 0));
     const float fadeAlpha = reflectionRoughnessFade(params.maxRoughness, specular.w);
     float4 reflections = 0.0f;
@@ -448,16 +483,35 @@ void lumenReflectionTraceMain(uint3 thread : SV_DispatchThreadID)
 }
 
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_TRACING)
-bool getReflectionTilePixel(LumenReflectionParams params, uint2 group, uint2 lane, bool clear, uint downsampleFactor,
-    out uint2 pixel)
+bool getReflectionTilePixelAt(LumenReflectionParams params, uint2 group, uint2 lane, bool clear, uint downsampleFactor,
+    uint countOffset, out uint2 pixel)
 {
-    const uint tileCount = resolveUniform(params.workCounts)[clear ? 1u : 0u];
+    const uint tileCount = resolveUniform(params.workCounts)[countOffset];
     const uint tileIndex = group.y * min(tileCount, params.maxDispatchX) + group.x;
     pixel = 0;
     if (tileIndex >= tileCount) { return false; }
     const uint tile = clear ? resolveUniform(params.clearTiles)[tileIndex] : resolveUniform(params.activeTiles)[tileIndex];
     pixel = uint2(tile & 0xfffu, tile >> 12u) * 8u + lane;
     return all(pixel < (uint2(params.width, params.height) + downsampleFactor - 1u) / downsampleFactor);
+}
+
+bool getReflectionTilePixel(LumenReflectionParams params, uint2 group, uint2 lane, bool clear, uint downsampleFactor,
+    out uint2 pixel)
+{
+    return getReflectionTilePixelAt(params, group, lane, clear, downsampleFactor, clear ? 1u : 0u, pixel);
+}
+
+bool isFastTraceCoordActive(LumenReflectionParams params, uint2 traceCoord)
+{
+    const uint tilesX = (params.width + 7u) >> 3u;
+#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
+    const uint traceTilesX = (tilesX + 1u) >> 1u;
+    const uint2 traceTile = traceCoord >> 3u;
+    return resolveUniform(params.fastState)[3u + traceTile.y * traceTilesX + traceTile.x] == params.frameGen;
+#else
+    const uint2 tile = traceCoord >> 3u;
+    return resolveUniform(params.fastState)[tile.y * tilesX + tile.x] != 0u;
+#endif
 }
 
 bool getReflectionCompactedPixel(LumenReflectionParams params, uint2 group, uint lane, uint countIndex, out uint2 pixel)
@@ -498,7 +552,7 @@ void lumenReflectionGenerateTiledRaysMain(uint3 group : SV_GroupID, uint3 lane :
     if (!getReflectionTilePixel(params, group.xy, lane.xy, false, kReflectionDownsampleFactor, pixel)) { return; }
 
     const uint2 receiverPixel = reflectionRayReceiverPixel(params, pixel);
-    const float4 position = resolveUniform(params.position).Load(int3(receiverPixel, 0));
+    const float4 position = loadReflectionPosition(params, receiverPixel);
     const float4 specular = resolveUniform(params.specular).Load(int3(receiverPixel, 0));
     float fadeAlpha = reflectionRoughnessFade(params.maxRoughness, specular.w);
     float4 rayData = 0.0f;
@@ -563,6 +617,96 @@ void lumenReflectionClearResolveTilesMain(uint3 group : SV_GroupID, uint3 lane :
 }
 #endif
 
+#if defined(METALLIC_LUMEN_REFLECTION_SCREEN_TRACES) && defined(METALLIC_LUMEN_REFLECTION_FAST_SCREEN_TRACE)
+#if !defined(METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE)
+#define METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE 0
+#endif
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE == 0
+groupshared uint sharedFastMissCount;
+groupshared uint sharedFastMissBase;
+groupshared uint sharedFastMissPixels[64];
+#endif
+
+// Wave F3: Fused RayGen + ScreenTrace + Inline Miss-Compaction (zero RayQuery registers for 100% occupancy).
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void lumenReflectionTraceScreenFastTiledMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
+{
+    const LumenReflectionParams params = getParameters<LumenReflectionParams>();
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE == 0
+    if (groupIndex == 0u) { sharedFastMissCount = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+#endif
+    uint2 pixel = 0u;
+    const bool inTile = getReflectionTilePixelAt(params, group.xy, lane.xy, false, kReflectionDownsampleFactor, 1u, pixel);
+    bool needsHwrt = false;
+    if (inTile) {
+        const uint2 receiverPixel = reflectionRayReceiverPixel(params, pixel);
+        const float4 specular = resolveUniform(params.specular).Load(int3(receiverPixel, 0));
+        const float fadeAlpha = reflectionRoughnessFade(params.maxRoughness, specular.w);
+        bool validPixel = false;
+        if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f) {
+            const ScreenTraceProjection proj = makeScreenTraceProjection(params.camera, params.currentJitter);
+            const float4 position = loadReflectionPositionWithProj(params, proj, receiverPixel);
+            if (position.w > 0.0f) {
+                validPixel = true;
+                const float3 rawNormal = resolveUniform(params.normal).Load(int3(receiverPixel, 0)).xyz;
+                const float normalLenSq = dot(rawNormal, rawNormal);
+                const float3 normal = normalLenSq > 1e-12f ? rawNormal * rsqrt(normalLenSq) : float3(0.0f, 1.0f, 0.0f);
+                const float4 rayData = generateReflectionRay(params, receiverPixel, position.xyz, normal, specular.w);
+                const float maxTraceDistance = reflectionQuantizedMaxDistance(reflectionTraceDistanceCm(params));
+                float3 screenLighting;
+                float hitDistance;
+                const bool hit = traceReflectionScreen(params, receiverPixel, position.xyz, normal, rayData.xyz,
+                    maxTraceDistance, screenLighting, hitDistance);
+                resolveUniform(params.outputRayData)[pixel] = rayData;
+                const float hitDistanceCm = hitDistance * 100.0f;
+                if (hit) {
+                    screenLighting = applyLumenHeightFog(screenLighting, params.heightFog, position.xyz, rayData.xyz, hitDistance, true);
+                    resolveUniform(params.outputReflections)[pixel] = clampReflectionLighting(screenLighting, fadeAlpha, params.maxRayIntensity);
+                    resolveUniform(params.outputRayHitDistance)[pixel] = -max(hitDistanceCm, 1e-3f);
+                } else {
+                    resolveUniform(params.outputRayHitDistance)[pixel] = quantizeReflectionDistanceCm(hitDistanceCm);
+                    needsHwrt = true;
+                }
+            }
+        }
+        if (!validPixel) {
+            resolveUniform(params.outputReflections)[pixel] = 0.0f;
+            resolveUniform(params.outputRayData)[pixel] = 0.0f;
+            resolveUniform(params.outputRayHitDistance)[pixel] = 0.0f;
+        }
+    }
+    const uint packedPixel = (pixel.x & 0x3fffu) | ((pixel.y & 0x3fffu) << 14u);
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
+    const uint missInWave = WaveActiveCountBits(needsHwrt);
+    const uint missOffset = WavePrefixCountBits(needsHwrt);
+    uint globalBase = 0u;
+    if (WaveIsFirstLane() && missInWave > 0u) {
+        InterlockedAdd(resolveUniform(params.fastState)[2u], missInWave, globalBase);
+    }
+    globalBase = WaveReadLaneFirst(globalBase);
+    if (needsHwrt) {
+        resolveUniform(params.rayList)[globalBase + missOffset] = packedPixel;
+    }
+#else
+    if (needsHwrt) {
+        uint localSlot;
+        InterlockedAdd(sharedFastMissCount, 1u, localSlot);
+        sharedFastMissPixels[localSlot] = packedPixel;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex == 0u && sharedFastMissCount > 0u) {
+        InterlockedAdd(resolveUniform(params.fastState)[2u], sharedFastMissCount, sharedFastMissBase);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < sharedFastMissCount) {
+        resolveUniform(params.rayList)[sharedFastMissBase + groupIndex] = sharedFastMissPixels[groupIndex];
+    }
+#endif
+}
+#endif
+
 #if defined(METALLIC_LUMEN_REFLECTION_SCREEN_TRACES)
 // UE 5.7.4 ReflectionTraceScreenTexturesCS, preserving the miss endpoint in centimeters.
 [shader("compute")]
@@ -576,7 +720,7 @@ void lumenReflectionTraceScreenTiledMain(uint3 group : SV_GroupID, uint3 lane : 
     if (rayData.w <= 0.0f) { return; }
 
     const uint2 receiverPixel = reflectionRayReceiverPixel(params, pixel);
-    const float3 position = resolveUniform(params.position).Load(int3(receiverPixel, 0)).xyz;
+    const float3 position = loadReflectionPosition(params, receiverPixel).xyz;
     const float3 normal = normalize(resolveUniform(params.normal).Load(int3(receiverPixel, 0)).xyz);
     const float maxTraceDistance = reflectionQuantizedMaxDistance(reflectionTraceDistanceCm(params));
     float3 lighting;
@@ -606,7 +750,7 @@ void lumenReflectionTraceDetailTiledMain(uint3 group : SV_GroupID, uint lane : S
     if (!scene.identityMatches || params.detail.grid.w == 0u) { return; }
 
     const uint2 receiverPixel = reflectionRayReceiverPixel(params, pixel);
-    const float4 position = resolveUniform(params.position).Load(int3(receiverPixel, 0));
+    const float4 position = loadReflectionPosition(params, receiverPixel);
     const float3 direction = resolveUniform(params.rayData).Load(int3(pixel, 0)).xyz;
     const float3 samplePosition = position.xyz + kSurfaceBias * direction;
     const float maxTraceDistance = reflectionQuantizedMaxDistance(reflectionTraceDistanceCm(params));
@@ -636,7 +780,7 @@ void lumenReflectionTraceHardwareTiledMain(uint3 group : SV_GroupID, uint lane :
     uint2 pixel;
     if (!getReflectionCompactedPixel(params, group.xy, lane, 3u, pixel)) { return; }
     const uint2 receiverPixel = reflectionRayReceiverPixel(params, pixel);
-    const float4 position = resolveUniform(params.position).Load(int3(receiverPixel, 0));
+    const float4 position = loadReflectionPosition(params, receiverPixel);
     const float3 rawNormal = resolveUniform(params.normal).Load(int3(receiverPixel, 0)).xyz;
     const float normalLenSq = dot(rawNormal, rawNormal);
     const float3 normal = normalLenSq > 1e-12f ? rawNormal * rsqrt(normalLenSq) : float3(0.0f, 1.0f, 0.0f);
@@ -652,6 +796,68 @@ void lumenReflectionTraceHardwareTiledMain(uint3 group : SV_GroupID, uint lane :
     writeTiledReflectionTrace(params, pixel, lighting, debugTrace);
     rayHitDistance[pixel] = hitDistanceCm;
 }
+
+// Wave F3: Compacted HWRT pass for fastHardwarePath + screenTraces (omits debug trace writes).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lumenReflectionTraceHardwareFastCompactedMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const LumenReflectionHardwareParams hwParams = getParameters<LumenReflectionHardwareParams>();
+    const LumenReflectionParams params = hwParams.base;
+    uint2 pixel;
+    if (!getReflectionCompactedPixel(params, group.xy, lane, 2u, pixel)) { return; }
+    const uint2 receiverPixel = reflectionRayReceiverPixel(params, pixel);
+    const float4 position = loadReflectionPosition(params, receiverPixel);
+    const float3 rawNormal = resolveUniform(params.normal).Load(int3(receiverPixel, 0)).xyz;
+    const float normalLenSq = dot(rawNormal, rawNormal);
+    const float3 normal = normalLenSq > 1e-12f ? rawNormal * rsqrt(normalLenSq) : float3(0.0f, 1.0f, 0.0f);
+    const float roughness = resolveUniform(params.specular).Load(int3(receiverPixel, 0)).w;
+    const float4 rayData = resolveUniform(params.rayData).Load(int3(pixel, 0));
+    const float maxTraceDistanceCm = reflectionTraceDistanceCm(params);
+    const float maxTraceDistance = reflectionQuantizedMaxDistance(maxTraceDistanceCm);
+    let rayHitDistance = resolveUniform(params.outputRayHitDistance);
+    float4 unusedDebugTrace;
+    float hitDistanceCm;
+    const float3 lighting = traceReflectionHardwareRay(hwParams, position, normal, roughness,
+        rayData, rayHitDistance[pixel] * 0.01f, maxTraceDistance, maxTraceDistanceCm, unusedDebugTrace, hitDistanceCm);
+    resolveUniform(params.outputReflections)[pixel] = clampReflectionLighting(lighting,
+        reflectionRoughnessFade(params.maxRoughness, roughness), params.maxRayIntensity);
+    rayHitDistance[pixel] = hitDistanceCm;
+}
+
+// Wave F3: Fused Generate + Inline HWRT over active reflection tiles (for pure HWRT without screenTraces).
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void lumenReflectionTraceHardwareFastTiledMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
+{
+    const LumenReflectionHardwareParams hwParams = getParameters<LumenReflectionHardwareParams>();
+    const LumenReflectionParams params = hwParams.base;
+    uint2 pixel;
+    if (!getReflectionTilePixelAt(params, group.xy, lane.xy, false, kReflectionDownsampleFactor, 1u, pixel)) { return; }
+
+    const uint2 receiverPixel = reflectionRayReceiverPixel(params, pixel);
+    const float4 specular = resolveUniform(params.specular).Load(int3(receiverPixel, 0));
+    const float fadeAlpha = reflectionRoughnessFade(params.maxRoughness, specular.w);
+    float4 reflections = 0.0f;
+    float4 rayData = 0.0f;
+    float rayHitDistance = 0.0f;
+    if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f) {
+        const float4 position = loadReflectionPosition(params, receiverPixel);
+        if (position.w > 0.0f) {
+            const float3 rawNormal = resolveUniform(params.normal).Load(int3(receiverPixel, 0)).xyz;
+            const float normalLenSq = dot(rawNormal, rawNormal);
+            const float3 normal = normalLenSq > 1e-12f ? rawNormal * rsqrt(normalLenSq) : float3(0.0f, 1.0f, 0.0f);
+            rayData = generateReflectionRay(params, receiverPixel, position.xyz, normal, specular.w);
+            float4 unusedDebugTrace;
+            const float3 lighting = traceHardwareReflection(hwParams, receiverPixel, position, normal, specular.w,
+                rayData, unusedDebugTrace, rayHitDistance);
+            reflections = clampReflectionLighting(lighting, fadeAlpha, params.maxRayIntensity);
+        }
+    }
+    resolveUniform(params.outputReflections)[pixel] = reflections;
+    resolveUniform(params.outputRayData)[pixel] = rayData;
+    resolveUniform(params.outputRayHitDistance)[pixel] = rayHitDistance;
+}
 #else
 // UE 5.7.4 ReflectionTraceVoxelsCS, using the remaining compacted rays.
 [shader("compute")]
@@ -662,7 +868,7 @@ void lumenReflectionTraceGDFTiledMain(uint3 group : SV_GroupID, uint lane : SV_G
     uint2 pixel;
     if (!getReflectionCompactedPixel(params, group.xy, lane, 3u, pixel)) { return; }
     const uint2 receiverPixel = reflectionRayReceiverPixel(params, pixel);
-    const float3 position = resolveUniform(params.position).Load(int3(receiverPixel, 0)).xyz;
+    const float3 position = loadReflectionPosition(params, receiverPixel).xyz;
     const float4 rayData = resolveUniform(params.rayData).Load(int3(pixel, 0));
     const float3 samplePosition = position + kSurfaceBias * rayData.xyz;
     const LumenGlobalTraceScene scene = resolveLumenGlobalTraceScene(params.scene, params.clipmapCount);
@@ -719,12 +925,27 @@ void upsampleReflection2x2(LumenReflectionParams params, uint2 screenCoord, out 
     // A texel load replaces each UE GatherRed component to avoid a sampler binding
     // and skips invalid coordinates before they reach a Vulkan load.
     const uint2 traceExtent = (uint2(params.width, params.height) + 1u) / 2u;
+    const bool fastPath = (params.fastFlags & kReflectionFlagFastPath) != 0u;
     let depths = resolveUniform(params.traceDepth);
+    let rayDataTex = resolveUniform(params.rayData);
     [unroll]
     for (uint sampleIndex = 0u; sampleIndex < 4u; ++sampleIndex) {
         const uint2 coord = downsampledScreenCoord00 + uint2(sampleOffsets[sampleIndex]);
-        if (any(coord >= traceExtent)) { upsampleWeights[sampleIndex] = 0.0f; }
-        else if (depths.Load(int3(coord, 0)) <= 0.0f) { upsampleWeights[sampleIndex] = 0.0f; }
+        if (any(coord >= traceExtent)) {
+            upsampleWeights[sampleIndex] = 0.0f;
+        } else if (fastPath) {
+#if defined(METALLIC_LUMEN_REFLECTION_TILED_TRACING)
+            if (!isFastTraceCoordActive(params, coord) || rayDataTex.Load(int3(coord, 0)).w <= 0.0f) {
+                upsampleWeights[sampleIndex] = 0.0f;
+            }
+#else
+            if (rayDataTex.Load(int3(coord, 0)).w <= 0.0f) {
+                upsampleWeights[sampleIndex] = 0.0f;
+            }
+#endif
+        } else if (depths.Load(int3(coord, 0)) <= 0.0f) {
+            upsampleWeights[sampleIndex] = 0.0f;
+        }
     }
 
     lighting = 0.0f;
@@ -773,7 +994,7 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
     const float fadeAlpha = reflectionRoughnessFade(params.maxRoughness, specular.w);
     float4 centerPosition = 0.0f;
     if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f) {
-        centerPosition = resolveUniform(params.position).Load(int3(pixel, 0));
+        centerPosition = loadReflectionPosition(params, pixel);
     }
     if (centerPosition.w > 0.0f) {
         float centerWeightSum;
@@ -785,7 +1006,7 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
     const float fadeAlpha = centerReflection.a;
     // Trace writes a positive cone for every emitted ray, including valid black misses.
     if (centerRay.w > 0.0f) {
-        const float4 centerPosition = resolveUniform(params.position).Load(int3(pixel, 0));
+        const float4 centerPosition = loadReflectionPosition(params, pixel);
         let rayHitDistance = resolveUniform(params.rayHitDistance);
         centerLighting = reflectionRGBToDenoiserSpace(centerReflection.rgb);
         float centerWeightSum = 1.0f;
@@ -821,6 +1042,8 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
             float3 neighborLighting = 0.0f;
             float neighborWeightSum = 0.0f;
             const uint2 tracingExtent = (extent + kReflectionDownsampleFactor - 1u) / kReflectionDownsampleFactor;
+            const bool fastPath = (params.fastFlags & kReflectionFlagFastPath) != 0u;
+            const ScreenTraceProjection resolveProj = makeScreenTraceProjection(params.camera, params.currentJitter);
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
             let traceDepthTex = resolveUniform(params.traceDepth);
 #endif
@@ -831,32 +1054,40 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
                 int2 neighborPixel = int2(float2(pixel) + neighborOffset + 0.5f);
                 int2 neighborTracingCoord = neighborPixel / int(kReflectionDownsampleFactor);
                 if (all(neighborTracingCoord >= 0) && all(neighborTracingCoord < int2(tracingExtent))) {
-#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
-                    if (traceDepthTex.Load(int3(neighborTracingCoord, 0)) > 0.0f) {
-                        const float4 neighborRay = rayData.Load(int3(neighborTracingCoord, 0));
-#else
-                    const float4 neighborRay = rayData.Load(int3(neighborTracingCoord, 0));
-                    if (neighborRay.w > 0.0f) {
+                    bool neighborValid = true;
+#if defined(METALLIC_LUMEN_REFLECTION_TILED_TRACING)
+                    if (fastPath && !isFastTraceCoordActive(params, uint2(neighborTracingCoord))) {
+                        neighborValid = false;
+                    }
 #endif
-                        const uint2 receiverPixel = reflectionRayReceiverPixel(params, uint2(neighborTracingCoord));
-                        float3 neighborTranslatedWorldPosition = position.Load(int3(receiverPixel, 0)).xyz - params.camera.eye.xyz;
-                        float traceHitDistance = abs(rayHitDistance.Load(int3(neighborTracingCoord, 0)));
-                        traceHitDistance = min(traceHitDistance, centerRayHitT);
+#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
+                    if (neighborValid && !fastPath && traceDepthTex.Load(int3(neighborTracingCoord, 0)) <= 0.0f) {
+                        neighborValid = false;
+                    }
+#endif
+                    if (neighborValid) {
+                        const float4 neighborRay = rayData.Load(int3(neighborTracingCoord, 0));
+                        if (neighborRay.w > 0.0f) {
+                            const uint2 receiverPixel = reflectionRayReceiverPixel(params, uint2(neighborTracingCoord));
+                            float3 neighborTranslatedWorldPosition = loadReflectionPositionWithProj(params, resolveProj, receiverPixel).xyz - params.camera.eye.xyz;
+                            float traceHitDistance = abs(rayHitDistance.Load(int3(neighborTracingCoord, 0)));
+                            traceHitDistance = min(traceHitDistance, centerRayHitT);
 
-                        float3 neighborHitPosition = neighborTranslatedWorldPosition + neighborRay.xyz * (traceHitDistance * 0.01f);
-                        float3 toNeighborHit = neighborHitPosition - translatedWorldPosition;
-                        float distSq = dot(toNeighborHit, toNeighborHit);
-                        float3 directionToNeighborHit = distSq > 0.0f
-                            ? toNeighborHit * rsqrt(distSq)
-                            : neighborRay.xyz;
+                            float3 neighborHitPosition = neighborTranslatedWorldPosition + neighborRay.xyz * (traceHitDistance * 0.01f);
+                            float3 toNeighborHit = neighborHitPosition - translatedWorldPosition;
+                            float distSq = dot(toNeighborHit, toNeighborHit);
+                            float3 directionToNeighborHit = distSq > 0.0f
+                                ? toNeighborHit * rsqrt(distSq)
+                                : neighborRay.xyz;
 
-                        float sampleWeight = getReflectionSampleWeight(directionToNeighborHit, abs(neighborRay.w),
-                            worldNormal, v, a2, a2OverPi);
-                        if (sampleWeight > 1e-6f) {
-                            float3 sampleRadiance = reflectionRGBToDenoiserSpace(reflections.Load(int3(neighborTracingCoord, 0)).rgb);
-                            neighborLighting += sampleRadiance * sampleWeight;
-                            neighborWeightSum += sampleWeight;
-                            minRayHitT = min(minRayHitT, traceHitDistance);
+                            float sampleWeight = getReflectionSampleWeight(directionToNeighborHit, abs(neighborRay.w),
+                                worldNormal, v, a2, a2OverPi);
+                            if (sampleWeight > 1e-6f) {
+                                float3 sampleRadiance = reflectionRGBToDenoiserSpace(reflections.Load(int3(neighborTracingCoord, 0)).rgb);
+                                neighborLighting += sampleRadiance * sampleWeight;
+                                neighborWeightSum += sampleWeight;
+                                minRayHitT = min(minRayHitT, traceHitDistance);
+                            }
                         }
                     }
                 }
@@ -873,8 +1104,12 @@ void resolveReflectionPixel(LumenReflectionParams params, uint2 pixel)
         centerLighting = reflectionDenoiserSpaceToRGB(centerLighting);
     }
 
-    resolveUniform(params.outputResolvedReflections)[pixel] = float4(centerLighting, fadeAlpha);
-    resolveUniform(params.outputResolvedHitDistance)[pixel] = minRayHitT;
+    if ((params.fastFlags & kReflectionFlagFastPath) != 0u) {
+        resolveUniform(params.outputResolvedReflections)[pixel] = float4(centerLighting, minRayHitT);
+    } else {
+        resolveUniform(params.outputResolvedReflections)[pixel] = float4(centerLighting, fadeAlpha);
+        resolveUniform(params.outputResolvedHitDistance)[pixel] = minRayHitT;
+    }
 #if defined(METALLIC_LUMEN_REFLECTION_EXPORT_DEDICATED_RAYS)
     writeDedicatedReflectionRays(params, pixel);
 #endif
@@ -896,7 +1131,7 @@ void lumenReflectionResolveTiledMain(uint3 group : SV_GroupID, uint3 lane : SV_G
 {
     const LumenReflectionParams params = getParameters<LumenReflectionParams>();
     uint2 pixel;
-    if (!getReflectionTilePixel(params, group.xy, lane.xy, false, 1u, pixel)) { return; }
+    if (!getReflectionTilePixelAt(params, group.xy, lane.xy, false, 1u, 0u, pixel)) { return; }
     resolveReflectionPixel(params, pixel);
 }
 #endif

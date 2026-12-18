@@ -29,18 +29,26 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kLumenReflectionABI = 0x4c554d454e050021ull;
-constexpr uint64_t kLumenReflectionTiledABI = 0x4c554d454e050022ull;
-constexpr uint64_t kLumenReflectionHardwareABI = 0x4c554d454e050023ull;
-constexpr uint64_t kLumenReflectionTiledHardwareABI = 0x4c554d454e050024ull;
-constexpr uint64_t kLumenReflectionHardwareMaterialABI = 0x4c554d454e050025ull;
-constexpr uint64_t kLumenReflectionTiledHardwareMaterialABI = 0x4c554d454e050026ull;
-constexpr uint64_t kLumenReflectionScheduleABI = 0x4c554d454e050008ull;
-constexpr uint64_t kLumenReflectionTemporalABI = 0x4c554d454e060001ull;
-constexpr uint64_t kLumenReflectionTemporalTiledABI = 0x4c554d454e060003ull;
-constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070002ull;
-constexpr uint64_t kLumenReflectionBilateralTiledABI = 0x4c554d454e070003ull;
+constexpr uint64_t kLumenReflectionABI = 0x4c554d454e050031ull;
+constexpr uint64_t kLumenReflectionTiledABI = 0x4c554d454e050032ull;
+constexpr uint64_t kLumenReflectionHardwareABI = 0x4c554d454e050033ull;
+constexpr uint64_t kLumenReflectionTiledHardwareABI = 0x4c554d454e050034ull;
+constexpr uint64_t kLumenReflectionHardwareMaterialABI = 0x4c554d454e050035ull;
+constexpr uint64_t kLumenReflectionTiledHardwareMaterialABI = 0x4c554d454e050036ull;
+constexpr uint64_t kLumenReflectionScheduleABI = 0x4c554d454e050018ull;
+constexpr uint64_t kLumenReflectionTemporalABI = 0x4c554d454e060011ull;
+constexpr uint64_t kLumenReflectionTemporalTiledABI = 0x4c554d454e060013ull;
+constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070012ull;
+constexpr uint64_t kLumenReflectionBilateralTiledABI = 0x4c554d454e070013ull;
 constexpr uint64_t kLumenReflectionCompositeABI = 0x4c554d454e080001ull;
+constexpr uint32_t kFastStateRingSize = 4u;
+constexpr uint32_t kReflectionFlagUseSceneDepth = 1u << 0u;
+constexpr uint32_t kReflectionFlagFastPath = 1u << 1u;
+constexpr uint32_t kReflectionTemporalUseSceneDepth = 1u << 0u;
+constexpr uint32_t kReflectionTemporalUseMotionVectors = 1u << 1u;
+constexpr uint32_t kReflectionTemporalFastPath = 1u << 2u;
+constexpr uint32_t kReflectionBilateralUseSceneDepth = 1u << 0u;
+constexpr uint32_t kReflectionBilateralFastPath = 1u << 1u;
 constexpr char kLumenReflectionShaderModule[] = "Features/DistanceField/LumenReflection";
 constexpr char kScheduleModule[] = "Features/DistanceField/LumenReflectionSchedule";
 constexpr char kTemporalModule[] = "Features/DistanceField/LumenReflectionTemporal";
@@ -96,6 +104,8 @@ struct LumenReflectionParams {
     ShaderStorageImage outputDedicatedReflectionRays;
     ShaderSampledImage sceneDepth;
     uint32_t hasSceneDepth, padding2;
+    float currentJitter[2];
+    uint32_t fastFlags, frameGen;
 };
 static_assert(offsetof(LumenReflectionParams, camera) == 80 && offsetof(LumenReflectionParams, width) == 160 &&
     offsetof(LumenReflectionParams, maxRayIntensity) == 72 && offsetof(LumenReflectionParams, maxTraceDistance) == 176 &&
@@ -104,7 +114,8 @@ static_assert(offsetof(LumenReflectionParams, camera) == 80 && offsetof(LumenRef
     offsetof(LumenReflectionParams, outputTraceDepth) == 296 &&
     offsetof(LumenReflectionParams, heightFog) == 304 &&
     offsetof(LumenReflectionParams, outputDedicatedReflectionRays) == 400 &&
-    sizeof(LumenReflectionParams) == 416);
+    offsetof(LumenReflectionParams, currentJitter) == 416 &&
+    sizeof(LumenReflectionParams) == 432);
 
 struct LumenReflectionTiledParams {
     LumenReflectionParams base;
@@ -116,20 +127,21 @@ struct LumenReflectionTiledParams {
     ShaderStorageImage outputCurrentDepth;
     ShaderStorageImage outputCurrentAge;
     ShaderStorageImage outputBilateralReflections;
-    uint32_t tiledPad0;
+    ShaderBuffer fastState;
 };
-static_assert(offsetof(LumenReflectionTiledParams, activeTiles) == 416 &&
-    offsetof(LumenReflectionTiledParams, maxDispatchX) == 432 &&
-    offsetof(LumenReflectionTiledParams, outputTemporalReflections) == 436 &&
-    offsetof(LumenReflectionTiledParams, outputBilateralReflections) == 456 &&
-    sizeof(LumenReflectionTiledParams) == 464);
+static_assert(offsetof(LumenReflectionTiledParams, activeTiles) == 432 &&
+    offsetof(LumenReflectionTiledParams, maxDispatchX) == 448 &&
+    offsetof(LumenReflectionTiledParams, outputTemporalReflections) == 452 &&
+    offsetof(LumenReflectionTiledParams, outputBilateralReflections) == 472 &&
+    offsetof(LumenReflectionTiledParams, fastState) == 476 &&
+    sizeof(LumenReflectionTiledParams) == 480);
 
 struct alignas(16) LumenReflectionHardwareParams {
     ShaderLumenHardwareTraceBindings hwScene;
     LumenSkyParameters sky;
     LumenReflectionParams base;
 };
-static_assert(sizeof(LumenReflectionHardwareParams) == 496 &&
+static_assert(sizeof(LumenReflectionHardwareParams) == 512 &&
     alignof(LumenReflectionHardwareParams) == 16 &&
     offsetof(LumenReflectionHardwareParams, hwScene) == 0 &&
     offsetof(LumenReflectionHardwareParams, sky) == 64 &&
@@ -140,7 +152,7 @@ struct alignas(16) LumenReflectionTiledHardwareParams {
     LumenSkyParameters sky;
     LumenReflectionTiledParams tiled;
 };
-static_assert(sizeof(LumenReflectionTiledHardwareParams) == 544 &&
+static_assert(sizeof(LumenReflectionTiledHardwareParams) == 560 &&
     alignof(LumenReflectionTiledHardwareParams) == 16 &&
     offsetof(LumenReflectionTiledHardwareParams, hwScene) == 0 &&
     offsetof(LumenReflectionTiledHardwareParams, sky) == 64 &&
@@ -154,7 +166,7 @@ struct alignas(16) LumenReflectionHardwareMaterialParams {
     uint32_t materialPad0, materialPad1, materialPad2;
     LumenReflectionParams base;
 };
-static_assert(sizeof(LumenReflectionHardwareMaterialParams) == 592 &&
+static_assert(sizeof(LumenReflectionHardwareMaterialParams) == 608 &&
     alignof(LumenReflectionHardwareMaterialParams) == 16 &&
     offsetof(LumenReflectionHardwareMaterialParams, hwScene) == 0 &&
     offsetof(LumenReflectionHardwareMaterialParams, sky) == 64 &&
@@ -170,7 +182,7 @@ struct alignas(16) LumenReflectionTiledHardwareMaterialParams {
     uint32_t materialPad0, materialPad1, materialPad2;
     LumenReflectionTiledParams tiled;
 };
-static_assert(sizeof(LumenReflectionTiledHardwareMaterialParams) == 640 &&
+static_assert(sizeof(LumenReflectionTiledHardwareMaterialParams) == 656 &&
     alignof(LumenReflectionTiledHardwareMaterialParams) == 16 &&
     offsetof(LumenReflectionTiledHardwareMaterialParams, hwScene) == 0 &&
     offsetof(LumenReflectionTiledHardwareMaterialParams, sky) == 64 &&
@@ -184,8 +196,15 @@ struct LumenReflectionScheduleParams {
     uint32_t width, height, maxDispatchX;
     float maxRoughness, meshSDFTraceDistance, cardTraceEndDistance, maxTraceDistance;
     ShaderSampledImage traceDepth;
+    ShaderSampledImage sceneDepth;
+    uint32_t useSceneDepth, frameGen, fastStateWords;
+    ShaderBuffer fastState, traceActiveTiles;
+    ShaderStorageImage outputBilateralReflections, outputCurrentLighting, outputCurrentDepth;
 };
-static_assert(offsetof(LumenReflectionScheduleParams, width) == 44 && sizeof(LumenReflectionScheduleParams) == 76);
+static_assert(offsetof(LumenReflectionScheduleParams, width) == 44 &&
+    offsetof(LumenReflectionScheduleParams, sceneDepth) == 76 &&
+    offsetof(LumenReflectionScheduleParams, fastState) == 92 &&
+    sizeof(LumenReflectionScheduleParams) == 112);
 
 struct LumenReflectionTemporalParams {
     ShaderSampledImage position, normal, specular, previousPosition;
@@ -195,6 +214,10 @@ struct LumenReflectionTemporalParams {
     ViewCameraConstants currentCamera, previousCamera;
     uint32_t historyValid, dynamicReprojection, frameIndex;
     float globalLightingFastUpdate;
+    ShaderSampledImage sceneDepth, motionVectors;
+    float currentJitter[2], previousJitter[2];
+    uint32_t fastFlags;
+    ShaderBuffer tileMask;
 };
 static_assert(offsetof(LumenReflectionTemporalParams, temporalReflections) == 36 &&
     offsetof(LumenReflectionTemporalParams, width) == 56 &&
@@ -202,16 +225,18 @@ static_assert(offsetof(LumenReflectionTemporalParams, temporalReflections) == 36
     offsetof(LumenReflectionTemporalParams, previousCamera) == 144 &&
     offsetof(LumenReflectionTemporalParams, historyValid) == 224 &&
     offsetof(LumenReflectionTemporalParams, globalLightingFastUpdate) == 236 &&
-    sizeof(LumenReflectionTemporalParams) == 240);
+    offsetof(LumenReflectionTemporalParams, currentJitter) == 248 &&
+    offsetof(LumenReflectionTemporalParams, tileMask) == 268 &&
+    sizeof(LumenReflectionTemporalParams) == 272);
 
 struct LumenReflectionTemporalTiledParams {
     LumenReflectionTemporalParams base;
     ShaderBuffer activeTiles, workCounts;
-    uint32_t maxDispatchX, tiledPad0;
+    uint32_t maxDispatchX, countOffset;
 };
-static_assert(offsetof(LumenReflectionTemporalTiledParams, activeTiles) == 240 &&
-    offsetof(LumenReflectionTemporalTiledParams, maxDispatchX) == 248 &&
-    sizeof(LumenReflectionTemporalTiledParams) == 256);
+static_assert(offsetof(LumenReflectionTemporalTiledParams, activeTiles) == 272 &&
+    offsetof(LumenReflectionTemporalTiledParams, maxDispatchX) == 280 &&
+    sizeof(LumenReflectionTemporalTiledParams) == 288);
 
 struct LumenReflectionBilateralParams {
     ViewCameraConstants camera;
@@ -220,23 +245,28 @@ struct LumenReflectionBilateralParams {
     uint32_t width, height, frameIndex;
     ShaderSampledImage blueNoise;
     float globalLightingFastUpdate;
+    float currentJitter[2];
+    ShaderSampledImage sceneDepth;
+    float maxRoughness;
+    uint32_t fastFlags, biPad0, biPad1, biPad2;
 };
 static_assert(offsetof(LumenReflectionBilateralParams, position) == 80 &&
     offsetof(LumenReflectionBilateralParams, bilateralReflections) == 104 &&
     offsetof(LumenReflectionBilateralParams, frameIndex) == 116 &&
     offsetof(LumenReflectionBilateralParams, blueNoise) == 120 &&
     offsetof(LumenReflectionBilateralParams, globalLightingFastUpdate) == 124 &&
-    sizeof(LumenReflectionBilateralParams) == 128);
+    offsetof(LumenReflectionBilateralParams, currentJitter) == 128 &&
+    sizeof(LumenReflectionBilateralParams) == 160);
 
 struct LumenReflectionBilateralTiledParams {
     LumenReflectionBilateralParams base;
     ShaderBuffer activeTiles, workCounts;
     uint32_t maxDispatchX;
-    uint32_t tiledPad0;
+    uint32_t countOffset;
 };
-static_assert(offsetof(LumenReflectionBilateralTiledParams, activeTiles) == 128 &&
-    offsetof(LumenReflectionBilateralTiledParams, maxDispatchX) == 136 &&
-    sizeof(LumenReflectionBilateralTiledParams) == 144);
+static_assert(offsetof(LumenReflectionBilateralTiledParams, activeTiles) == 160 &&
+    offsetof(LumenReflectionBilateralTiledParams, maxDispatchX) == 168 &&
+    sizeof(LumenReflectionBilateralTiledParams) == 176);
 
 struct LumenReflectionCompositeParams {
     ShaderSampledImage sceneColor, specular, bilateralReflections, position, roughSpecular;
@@ -432,7 +462,29 @@ private:
         return factor != properties().end() && *factor == 2;
     }
     bool usesHardwareMaterials() const { return hardwareAlphaTest_ || hitLighting_; }
+    bool fastHardwarePath() const { return optionEnabled("fastHardwarePath"); }
     Result<> compileClassifiedTracing(const std::vector<SlangMacroDefine>& traceDefines, std::string& log);
+    Result<> compileFastHardwarePath(const std::vector<SlangMacroDefine>& traceDefines, std::string& log);
+    Result<> ensureFastStateBuffer(uint32_t slot, uint32_t requiredWords)
+    {
+        const uint32_t allocWords = std::max(requiredWords, 64u);
+        if (fastState_[slot] && fastStateWords_[slot] >= allocWords) {
+            return {};
+        }
+        auto buf = device_->createBuffer({
+            .size = uint64_t(allocWords) * sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!buf || !*buf) {
+            return makeError(buf ? Error::Failure : buf.error());
+        }
+        fastState_[slot] = std::shared_ptr<Buffer>(std::move(*buf));
+        fastStateWords_[slot] = allocWords;
+        fastStateZeroed_[slot] = false;
+        return {};
+    }
 
     Device* device_ = nullptr;
     std::unique_ptr<TextureView> blueNoise_;
@@ -442,10 +494,15 @@ private:
     ComputeKernel generateTiledRays_, clearTiles_, traceScreenTiles_;
     ComputeKernel compactDetailRays_, setupDetailArgs_, traceDetailRays_;
     ComputeKernel compactGDFRays_, setupGDFArgs_, traceGDFRays_;
+    ComputeKernel fastInit_, classifyFast_, setupFastArgs_, setupFastHwrtArgs_;
+    ComputeKernel traceFastHardware_, traceFastScreen_, traceFastHwrtCompacted_;
     ComputeKernel resolve_;
     ComputeKernel temporal_;
     ComputeKernel bilateral_;
     ComputeKernel composite_;
+    std::array<std::shared_ptr<Buffer>, kFastStateRingSize> fastState_{};
+    std::array<uint32_t, kFastStateRingSize> fastStateWords_{};
+    std::array<bool, kFastStateRingSize> fastStateZeroed_{};
     MeshDistanceFieldGPU meshFields_;
     LumenMeshSDFGrid meshGrid_;
     float maxTraceDistance_ = 200.0f;
@@ -458,6 +515,7 @@ private:
     bool hardwareRayTracing_ = false;
     bool hardwareAlphaTest_ = false;
     bool hitLighting_ = false;
+    bool fastHardwarePath_ = false;
     bool hardwarePositionFetch_ = true;
     LumenHardwareTraceGeometryBackend hardwareRayTracingBackend_ = LumenHardwareTraceGeometryBackend::Auto;
     LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
@@ -477,17 +535,18 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
     using Initialization = RenderGraphInitialization;
     RenderPassReflection reflection;
     const bool half = halfResolution();
+    const bool fastPath = fastHardwarePath();
     const uint32_t tracingWidth = half ? (context.width + 1u) / 2u : context.width;
     const uint32_t tracingHeight = half ? (context.height + 1u) / 2u : context.height;
     const auto setTraceExtent = [&](RenderGraphField& field) {
         if (half) {
             field.matchOutputExtent = false;
-            field.extentSourceInput = "position";
+            field.extentSourceInput = "normal";
             field.extentDivisor = 2;
         }
     };
     const auto setDerivedBufferExtent = [](RenderGraphField& field, uint32_t divisor) -> RenderGraphField& {
-        field.extentSourceInput = "position";
+        field.extentSourceInput = "normal";
         field.extentDivisor = divisor;
         return field;
     };
@@ -497,21 +556,27 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
     } else {
         reflectLumenGlobalTraceInputs(reflection);
     }
-    reflection.addTextureInput("position", "World receiver position and positive linear depth")
-        .sampledRead().format = Format::RGBA32Sfloat;
+    reflection.addTextureInput("position", "Optional world receiver position and positive linear depth (alternative to sceneDepth)")
+        .sampledRead().setOptional().format = Format::RGBA32Sfloat;
+    reflection.addTextureInput("sceneDepth", "Optional reversed-Z scene depth (reconstructs world position and accelerates screen traces)")
+        .sampledRead().setOptional().format = Format::D32Sfloat;
     reflection.addTextureInput("normal", "World receiver shading normal")
         .sampledRead().format = Format::RGBA16Sfloat;
     reflection.addTextureInput("specular", "Integrated receiver specular response and perceptual roughness")
         .sampledRead().format = Format::RGBA16Sfloat;
     if (optionEnabled("dynamicReprojection")) {
-        reflection.addTextureInput("previousPosition", "Previous world position of the current receiver and validity")
-            .sampledRead().format = Format::RGBA32Sfloat;
+        reflection.addTextureInput("previousPosition", "Optional previous world position of the current receiver and validity")
+            .sampledRead().setOptional().format = Format::RGBA32Sfloat;
+        reflection.addTextureInput("motionVectors", "Optional unjittered current-to-previous UV motion (replaces RGBA32F previousPosition)")
+            .sampledRead().setOptional().format = Format::RG16Sfloat;
     }
     if (optionEnabled("screenTraces")) {
-        auto& hzb = reflection.addTextureInput("closestHZB", "Current closest reversed-Z depth hierarchy (2D R16F mip chain)")
-            .sampledRead();
-        hzb.format = Format::R16Sfloat;
-        hzb.matchOutputExtent = false;
+        {
+            auto& hzb = reflection.addTextureInput("closestHZB", "Current closest reversed-Z depth hierarchy (2D R16F mip chain)")
+                .sampledRead();
+            hzb.format = Format::R16Sfloat;
+            hzb.matchOutputExtent = false;
+        }
         const auto producer = properties().find("screenTraceHistoryProducer");
         const bool zeroCopyProducer = producer != properties().end() && producer->is_string() &&
             !producer->get_ref<const std::string&>().empty();
@@ -528,10 +593,6 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
         }
         reflection.addBufferInput("traceView", "Screen trace view and history validity")
             .buffer(kReflectionScreenTraceViewStride, kReflectionScreenTraceViewStride).storageRead();
-        auto& sceneDepth = reflection.addTextureInput(
-            "sceneDepth", "Optional current reversed-Z scene depth for full-resolution screen traces")
-            .sampledRead().setOptional();
-        sceneDepth.format = Format::D32Sfloat;
     }
     if (!hardwareRayTracing && optionEnabled("detailTracing")) { LumenMeshSDFGrid::reflect(reflection, context); }
     const bool classifiedTracing = optionEnabled("classifiedTracing");
@@ -546,27 +607,46 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
             .transient(Initialization::FullOverwrite), kReflectionTileSize);
         setDerivedBufferExtent(addWorkBuffer("reflectionActiveTiles", "Packed full-resolution reflection tiles", tileCount),
             kReflectionTileSize);
-        setDerivedBufferExtent(addWorkBuffer("reflectionClearTiles", "Packed tiles without reflection rays", tileCount),
-            kReflectionTileSize);
-        addWorkBuffer("reflectionWorkCounts", "Active tiles, clear tiles, Mesh SDF rays and GDF rays", 4)
-            .transient(Initialization::FullOverwrite);
-        setDerivedBufferExtent(addWorkBuffer("reflectionRayList", "Packed pixel coordinates from the latest unfinished-ray compaction", pixelCount),
-            half ? 2u : 1u);
-        const auto addDispatchArgs = [&](const char* name, const char* description) {
-            reflection.addBufferOutput(name, description)
-                .buffer(uint32_t(ReflectionDispatch::Count) * kReflectionDispatchBytes, sizeof(uint32_t)).storageWrite()
-                .stageAccess(Access::BufferIndirectRead).transient(Initialization::FullOverwrite);
-        };
-        addDispatchArgs("reflectionDispatchArgs", "Active tiles, clear tiles, compaction, Mesh SDF and GDF dispatches");
-        if (half) {
-            const uint64_t traceTiles = uint64_t(reflectionTileCount(tracingWidth)) * reflectionTileCount(tracingHeight);
-            setDerivedBufferExtent(addWorkBuffer("reflectionTraceActiveTiles", "Packed half-resolution tracing tiles", traceTiles),
-                kReflectionTileSize * 2u);
-            setDerivedBufferExtent(addWorkBuffer("reflectionTraceClearTiles", "Half-resolution tiles without reflection rays", traceTiles),
-                kReflectionTileSize * 2u);
-            addWorkBuffer("reflectionTraceWorkCounts", "Active and clear tracing tiles, Mesh SDF rays and GDF rays", 4)
+        if (fastPath) {
+            const bool fastScreenSplit = optionEnabled("screenTraces");
+            const uint32_t fastSlots = fastScreenSplit ? 3u : 2u;
+            addWorkBuffer("reflectionWorkCounts", "Active full-resolution, trace tile, and fast HWRT ray counts", fastSlots)
                 .transient(Initialization::FullOverwrite);
-            addDispatchArgs("reflectionTraceDispatchArgs", "Half-resolution tracing, compaction and traversal dispatches");
+            reflection.addBufferOutput("reflectionDispatchArgs", "Fast active full-resolution, trace tile, and HWRT dispatches")
+                .buffer(fastSlots * kReflectionDispatchBytes, sizeof(uint32_t)).storageWrite()
+                .stageAccess(Access::BufferIndirectRead).transient(Initialization::FullOverwrite);
+            if (fastScreenSplit) {
+                setDerivedBufferExtent(addWorkBuffer("reflectionRayList", "Compacted reflection screen-trace misses for HWRT", pixelCount),
+                    half ? 2u : 1u);
+            }
+            if (half) {
+                const uint64_t traceTiles = uint64_t(reflectionTileCount(tracingWidth)) * reflectionTileCount(tracingHeight);
+                setDerivedBufferExtent(addWorkBuffer("reflectionTraceActiveTiles", "Packed half-resolution tracing tiles", traceTiles),
+                    kReflectionTileSize * 2u);
+            }
+        } else {
+            setDerivedBufferExtent(addWorkBuffer("reflectionClearTiles", "Packed tiles without reflection rays", tileCount),
+                kReflectionTileSize);
+            addWorkBuffer("reflectionWorkCounts", "Active tiles, clear tiles, Mesh SDF rays and GDF rays", 4)
+                .transient(Initialization::FullOverwrite);
+            setDerivedBufferExtent(addWorkBuffer("reflectionRayList", "Packed pixel coordinates from the latest unfinished-ray compaction", pixelCount),
+                half ? 2u : 1u);
+            const auto addDispatchArgs = [&](const char* name, const char* description) {
+                reflection.addBufferOutput(name, description)
+                    .buffer(uint32_t(ReflectionDispatch::Count) * kReflectionDispatchBytes, sizeof(uint32_t)).storageWrite()
+                    .stageAccess(Access::BufferIndirectRead).transient(Initialization::FullOverwrite);
+            };
+            addDispatchArgs("reflectionDispatchArgs", "Active tiles, clear tiles, compaction, Mesh SDF and GDF dispatches");
+            if (half) {
+                const uint64_t traceTiles = uint64_t(reflectionTileCount(tracingWidth)) * reflectionTileCount(tracingHeight);
+                setDerivedBufferExtent(addWorkBuffer("reflectionTraceActiveTiles", "Packed half-resolution tracing tiles", traceTiles),
+                    kReflectionTileSize * 2u);
+                setDerivedBufferExtent(addWorkBuffer("reflectionTraceClearTiles", "Half-resolution tiles without reflection rays", traceTiles),
+                    kReflectionTileSize * 2u);
+                addWorkBuffer("reflectionTraceWorkCounts", "Active and clear tracing tiles, Mesh SDF rays and GDF rays", 4)
+                    .transient(Initialization::FullOverwrite);
+                addDispatchArgs("reflectionTraceDispatchArgs", "Half-resolution tracing, compaction and traversal dispatches");
+            }
         }
     }
 
@@ -575,11 +655,13 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
     reflections.format = Format::RGBA16Sfloat;
     reflections.colorEncoding = DisplayColorEncoding::SceneLinear;
     setTraceExtent(reflections);
-    auto& trace = reflection.addTextureOutput("trace",
-        "Hit distance in meters, trace classification (5 Screen, 9 Mesh SDF), GDF clipmap and card cache classification")
-        .storageWrite();
-    trace.format = Format::RGBA32Sfloat;
-    setTraceExtent(trace);
+    if (!fastPath) {
+        auto& trace = reflection.addTextureOutput("trace",
+            "Hit distance in meters, trace classification (5 Screen, 9 Mesh SDF), GDF clipmap and card cache classification")
+            .storageWrite();
+        trace.format = Format::RGBA32Sfloat;
+        setTraceExtent(trace);
+    }
     auto& rayData = reflection.addTextureOutput("rayData", "Reflection ray direction and reciprocal PDF")
         .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
     rayData.format = Format::RGBA16Sfloat;
@@ -587,28 +669,32 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
     auto& rayHitDistance = reflection.addTextureOutput("rayHitDistance", "Encoded reflection ray distance in centimeters")
         .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
     rayHitDistance.format = Format::R16Sfloat;
-    if (classifiedTracing) { rayHitDistance.stageAccess(Access::TextureStorageReadWrite); }
+    if (classifiedTracing && (!fastPath || optionEnabled("screenTraces"))) { rayHitDistance.stageAccess(Access::TextureStorageReadWrite); }
     setTraceExtent(rayHitDistance);
-    if (half) {
+    if (half && !fastPath) {
         auto& traceDepth = reflection.addTextureOutput("traceDepth", "Jittered receiver depth, negative when tracing is skipped")
             .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
         traceDepth.format = Format::R32Sfloat;
         setTraceExtent(traceDepth);
     }
     auto& resolvedReflections = reflection.addTextureOutput("resolvedReflections",
-        "Resolved scene-linear reflection radiance and roughness fade");
+        fastPath
+            ? "Resolved scene-linear reflection radiance and hit distance in centimeters"
+            : "Resolved scene-linear reflection radiance and roughness fade");
     resolvedReflections.storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
     resolvedReflections.format = Format::RGBA16Sfloat;
     resolvedReflections.colorEncoding = DisplayColorEncoding::SceneLinear;
-    reflection.addTextureOutput("resolvedHitDistance", "Resolved reflection hit distance in centimeters")
-        .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite)
-        .format = Format::R16Sfloat;
-    auto& temporalReflections = reflection.addTextureOutput("temporalReflections", "Accumulated scene-linear reflection radiance and roughness fade")
-        .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
-    temporalReflections.format = Format::RGBA16Sfloat;
-    temporalReflections.colorEncoding = DisplayColorEncoding::SceneLinear;
-    reflection.addTextureOutput("temporalState", "Reflection history age and reprojection method")
-        .storageWrite().transient(Initialization::FullOverwrite).format = Format::RG16Sfloat;
+    if (!fastPath) {
+        reflection.addTextureOutput("resolvedHitDistance", "Resolved reflection hit distance in centimeters")
+            .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite)
+            .format = Format::R16Sfloat;
+        auto& temporalReflections = reflection.addTextureOutput("temporalReflections", "Accumulated scene-linear reflection radiance and roughness fade")
+            .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
+        temporalReflections.format = Format::RGBA16Sfloat;
+        temporalReflections.colorEncoding = DisplayColorEncoding::SceneLinear;
+        reflection.addTextureOutput("temporalState", "Reflection history age and reprojection method")
+            .storageWrite().transient(Initialization::FullOverwrite).format = Format::RG16Sfloat;
+    }
     auto& bilateralReflections = reflection.addTextureOutput("bilateralReflections",
         "Bilateral-filtered scene-linear reflection radiance and roughness fade")
         .storageWrite().stageAccess(Access::TextureSampleRead).transient(Initialization::FullOverwrite);
@@ -633,7 +719,7 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     }
     for (std::string_view option : {"dynamicReprojection", "screenTraces", "detailTracing", "classifiedTracing", "roughSpecular",
             "traceOnly", "asyncCompute", "heightFog", "exportDedicatedReflectionRays", "hardwareRayTracing",
-            "hardwareAlphaTest", "hitLighting"}) {
+            "hardwareAlphaTest", "hitLighting", "fastHardwarePath"}) {
         const auto value = properties().find(option);
         if (value != properties().end() && !value->is_boolean()) {
             log = "Lumen Reflection " + std::string(option) + " must be a boolean";
@@ -645,6 +731,15 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     hardwareRayTracing_ = optionEnabled("hardwareRayTracing");
     hardwareAlphaTest_ = optionEnabled("hardwareAlphaTest");
     hitLighting_ = optionEnabled("hitLighting");
+    fastHardwarePath_ = optionEnabled("fastHardwarePath");
+    if (fastHardwarePath_ && (!hardwareRayTracing_ || !optionEnabled("classifiedTracing") ||
+            !optionEnabled("traceOnly") || exportDedicatedReflectionRays_ || optionEnabled("detailTracing"))) {
+        log = "Lumen Reflection fastHardwarePath requires hardwareRayTracing, classifiedTracing, traceOnly, and no detailTracing or dedicated-ray diagnostics";
+        return makeError(Error::InvalidArgument);
+    }
+    fastState_.fill(nullptr);
+    fastStateWords_.fill(0u);
+    fastStateZeroed_.fill(false);
     const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), log);
     if (!hwBackend) { return makeError(hwBackend.error()); }
     const auto hwPosFetch = parseLumenHardwarePositionFetchProperty(properties(), log);
@@ -767,7 +862,9 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     if (!blueNoise) { return makeError(blueNoise.error()); }
     blueNoise_ = std::move(*blueNoise);
     auto& registry = ShaderRegistry::instance();
-    if (optionEnabled("classifiedTracing")) {
+    if (fastHardwarePath_) {
+        if (auto result = compileFastHardwarePath(traceDefines, log); !result) { return result; }
+    } else if (optionEnabled("classifiedTracing")) {
         if (auto result = compileClassifiedTracing(traceDefines, log); !result) { return result; }
     } else {
         if (hardwareRayTracing_) {
@@ -967,6 +1064,84 @@ Result<> LumenReflectionPass::compileClassifiedTracing(const std::vector<SlangMa
     return {};
 }
 
+Result<> LumenReflectionPass::compileFastHardwarePath(const std::vector<SlangMacroDefine>& traceDefines, std::string& log)
+{
+    auto& registry = ShaderRegistry::instance();
+    const auto caps = device_->capabilities();
+    std::vector<SlangMacroDefine> scheduleDefines;
+    if (halfResolution()) { scheduleDefines.push_back(kDownsample2X); }
+    const uint32_t waveOpSize = selectReflectionWaveOpSize(caps);
+    scheduleDefines.push_back({"METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE",
+        waveOpSize == 64u ? "64" : (waveOpSize == 32u ? "32" : "0")});
+    const auto schedule = [&](const char* entry, const char* label, ComputeKernel& kernel) {
+        return registry.getComputeKernel(*device_,
+            {.moduleName = kScheduleModule, .entryPointName = entry,
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = scheduleDefines},
+            {.parameters = parameterAbi<LumenReflectionScheduleParams>(kLumenReflectionScheduleABI), .debugName = label},
+            kernel, log);
+    };
+    if (auto r = schedule("lumenReflectionFastInitMain", "LumenReflectionFastInit", fastInit_); !r) { return r; }
+    if (auto r = schedule("lumenReflectionClassifyFastMain", "LumenReflectionClassifyFast", classifyFast_); !r) { return r; }
+    if (auto r = schedule("lumenReflectionSetupFastArgsMain", "LumenReflectionSetupFastArgs", setupFastArgs_); !r) { return r; }
+
+    const bool fastScreenSplit = optionEnabled("screenTraces");
+    auto tiledDefines = traceDefines;
+    tiledDefines.push_back({"METALLIC_LUMEN_REFLECTION_TILED_TRACING", "1"});
+    auto hwTiledDefines = tiledDefines;
+    hwTiledDefines.push_back(kHardwareRayTracing);
+    const bool hwMaterials = usesHardwareMaterials();
+    if (hwMaterials) { hwTiledDefines.push_back(kHardwareRayTracingMaterial); }
+    std::vector<const char*> hwCapabilities;
+    appendLumenHardwareTraceShaderOptions(*device_, hwTiledDefines, hwCapabilities,
+        hardwarePositionFetch_, hardwareAlphaTest_, hitLighting_, hardwareRayTracingBackend_);
+    const auto hwAbi = hwMaterials
+        ? parameterAbi<LumenReflectionTiledHardwareMaterialParams>(kLumenReflectionTiledHardwareMaterialABI)
+        : parameterAbi<LumenReflectionTiledHardwareParams>(kLumenReflectionTiledHardwareABI);
+    if (fastScreenSplit) {
+        if (auto r = schedule("lumenReflectionSetupFastHWRTArgsMain", "LumenReflectionSetupFastHWRTArgs", setupFastHwrtArgs_); !r) {
+            return r;
+        }
+        auto fastScreenDefines = tiledDefines;
+        fastScreenDefines.push_back({"METALLIC_LUMEN_REFLECTION_FAST_SCREEN_TRACE", "1"});
+        fastScreenDefines.push_back({"METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE",
+            waveOpSize == 64u ? "64" : (waveOpSize == 32u ? "32" : "0")});
+        if (auto r = registry.getComputeKernel(*device_,
+                {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionTraceScreenFastTiledMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .macroDefines = fastScreenDefines},
+                {.parameters = parameterAbi<LumenReflectionTiledParams>(kLumenReflectionTiledABI),
+                    .debugName = "LumenReflectionFastScreenTrace"},
+                traceFastScreen_, log); !r) {
+            return r;
+        }
+        if (auto r = registry.getComputeKernel(*device_,
+                {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionTraceHardwareFastCompactedMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                    .capabilities = hwCapabilities,
+                    .macroDefines = hwTiledDefines},
+                {.parameters = hwAbi,
+                    .debugName = hwMaterials ? "LumenReflectionFastHardwareMaterialCompacted" : "LumenReflectionFastHardwareCompacted"},
+                traceFastHwrtCompacted_, log); !r) {
+            return r;
+        }
+    } else if (auto r = registry.getComputeKernel(*device_,
+            {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionTraceHardwareFastTiledMain",
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                .capabilities = hwCapabilities,
+                .macroDefines = hwTiledDefines},
+            {.parameters = hwAbi,
+                .debugName = hwMaterials ? "LumenReflectionFastHardwareMaterialTrace" : "LumenReflectionFastHardwareTrace"},
+            traceFastHardware_, log); !r) {
+        return r;
+    }
+    return registry.getComputeKernel(*device_,
+        {.moduleName = kLumenReflectionShaderModule, .entryPointName = "lumenReflectionResolveTiledMain",
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = tiledDefines},
+        {.parameters = parameterAbi<LumenReflectionTiledParams>(kLumenReflectionTiledABI),
+            .debugName = "LumenReflectionFastResolveTiles"},
+        resolve_, log);
+}
+
 Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
 {
     const auto* world = context.world();
@@ -1074,14 +1249,42 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             hwMaterial.emplace(*boundMat);
         }
     }
+    const auto posInput = context.inputTexture("position");
+    const auto depthInput = context.inputTexture("sceneDepth");
+    if (!posInput.valid() && !depthInput.valid()) {
+        spdlog::error("LumenReflectionPass requires either position or sceneDepth input");
+        return makeError(Error::InvalidArgument);
+    }
+    const bool useSceneDepth = !posInput.valid();
+    const auto prevPosInput = dynamic ? context.inputTexture("previousPosition") : decltype(posInput){};
+    const auto motionInput = dynamic ? context.inputTexture("motionVectors") : decltype(posInput){};
+    if (dynamic && !prevPosInput.valid() && !motionInput.valid()) {
+        spdlog::error("LumenReflectionPass dynamicReprojection requires either previousPosition or motionVectors input");
+        return makeError(Error::InvalidArgument);
+    }
+    const bool useMotionVectors = dynamic && !prevPosInput.valid();
+    const char* const posResourceName = useSceneDepth ? "sceneDepth" : "position";
+    const char* const prevPosResourceName = useMotionVectors ? "motionVectors" : "previousPosition";
+    const uint32_t fastFrameGen = static_cast<uint32_t>((frameIndex & 0x7fffffffu) + 1u);
+
+    const ShaderSampledImage normalSampled = sampled("normal");
+    const ShaderSampledImage posSampled = useSceneDepth ? normalSampled : writer.sampledImageHandle(posInput.view());
+    const ShaderSampledImage sceneDepthSampled = depthInput.valid()
+        ? writer.sampledImageHandle(depthInput.view()) : ShaderSampledImage{};
+    const ShaderSampledImage motionVectorsSampled = useMotionVectors
+        ? writer.sampledImageHandle(motionInput.view()) : ShaderSampledImage{};
+    const ShaderStorageImage reflectionsStorage = storage("reflections");
+    const ShaderStorageImage resolvedReflectionsStorage = storage("resolvedReflections");
+    const ShaderSampledImage rayHitDistanceSampled = sampledOutput("rayHitDistance");
+
     LumenReflectionParams parameters{
         .scene = hardwareRayTracing_ ? ShaderLumenGlobalTraceBindings{} : bindLumenGlobalTrace(context, writer),
-        .position = sampled("position"),
-        .normal = sampled("normal"),
+        .position = posSampled,
+        .normal = normalSampled,
         .specular = sampled("specular"),
         .blueNoise = writer.sampledImageHandle(blueNoise_.get()),
-        .outputReflections = storage("reflections"),
-        .trace = storage("trace"),
+        .outputReflections = reflectionsStorage,
+        .trace = fastHardwarePath_ ? reflectionsStorage : storage("trace"),
         .maxRayIntensity = maxRayIntensity_,
         .reflections = sampledOutput("reflections"),
         .camera = view->current,
@@ -1093,22 +1296,26 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .maxRoughness = maxRoughness_,
         .outputRayData = storage("rayData"),
         .outputRayHitDistance = storage("rayHitDistance"),
-        .outputResolvedReflections = storage("resolvedReflections"),
-        .outputResolvedHitDistance = storage("resolvedHitDistance"),
+        .outputResolvedReflections = resolvedReflectionsStorage,
+        .outputResolvedHitDistance = fastHardwarePath_ ? ShaderStorageImage{} : storage("resolvedHitDistance"),
         .rayData = sampledOutput("rayData"),
-        .rayHitDistance = sampledOutput("rayHitDistance"),
+        .rayHitDistance = rayHitDistanceSampled,
         .bilateralReflections = sampledOutput("bilateralReflections"),
-        .outputTraceDepth = half ? storage("traceDepth") : ShaderStorageImage{},
-        .traceDepth = half ? sampledOutput("traceDepth") : ShaderSampledImage{},
+        .outputTraceDepth = (half && !fastHardwarePath_) ? storage("traceDepth") : ShaderStorageImage{},
+        .traceDepth = (half && !fastHardwarePath_) ? sampledOutput("traceDepth") : rayHitDistanceSampled,
         .heightFog = heightFogParams,
         .outputDedicatedReflectionRays = exportDedicatedReflectionRays_ ? storage("dedicatedReflectionRays") : ShaderStorageImage{},
-        .sceneDepth = {},
-        .hasSceneDepth = 0,
+        .sceneDepth = sceneDepthSampled,
+        .hasSceneDepth = depthInput.valid() ? 1u : 0u,
         .padding2 = 0,
+        .currentJitter = {view->jitter[0], view->jitter[1]},
+        .fastFlags = (useSceneDepth ? kReflectionFlagUseSceneDepth : 0u) |
+            (fastHardwarePath_ ? kReflectionFlagFastPath : 0u),
+        .frameGen = fastFrameGen,
     };
     bool screenHistoryFromGraph = false;
     bool screenHistoryWired = false;
-    bool screenSceneDepthBound = false;
+    bool screenSceneDepthBound = depthInput.valid();
     HistoryTextureRef graphScreenDepth{}, graphScreenColor{};
     if (screenTraces) {
         const ShaderSampledImage hzbHandle = sampled("closestHZB");
@@ -1137,12 +1344,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         }
         parameters.screen = {hzbHandle, screenPrevDepth, screenPrevColor,
             writer.buffer(context.inputBuffer("traceView").buffer())};
-        const auto sceneDepthInput = context.inputTexture("sceneDepth");
-        if (sceneDepthInput.valid()) {
-            parameters.sceneDepth = writer.sampledImageHandle(sceneDepthInput.view());
-            parameters.hasSceneDepth = 1u;
-            screenSceneDepthBound = true;
-        } else {
+        if (!depthInput.valid()) {
             parameters.sceneDepth = hzbHandle;
         }
     }
@@ -1153,8 +1355,12 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         meshGridFrame.emplace(std::move(*grid));
         parameters.detail = meshGridFrame->bindings;
     }
-    const auto encoded = writer.encode(parameters, kLumenReflectionABI);
-    if (!encoded) { return makeError(encoded.error()); }
+    std::optional<EncodedParameters> encoded;
+    if (!optionEnabled("classifiedTracing")) {
+        const auto enc = writer.encode(parameters, kLumenReflectionABI);
+        if (!enc) { return makeError(enc.error()); }
+        encoded.emplace(*enc);
+    }
     std::optional<EncodedParameters> encodedHardwareTrace;
     if (hardwareRayTracing_ && !optionEnabled("classifiedTracing")) {
         const auto encodedHw = hwMaterial
@@ -1168,19 +1374,22 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     }
 
     const auto resolvedReflections = sampledOutput("resolvedReflections");
-    const auto resolvedHitDistance = sampledOutput("resolvedHitDistance");
+    const auto resolvedHitDistance = fastHardwarePath_ ? rayHitDistanceSampled : sampledOutput("resolvedHitDistance");
+    const ShaderBuffer tileMaskBuf = optionEnabled("classifiedTracing")
+        ? writer.buffer(context.outputBuffer("reflectionTileMask").buffer())
+        : ShaderBuffer{};
     const LumenReflectionTemporalParams temporalParams{
         .position = parameters.position,
         .normal = parameters.normal,
         .specular = parameters.specular,
-        .previousPosition = dynamic ? sampled("previousPosition") : parameters.position,
+        .previousPosition = (dynamic && !useMotionVectors) ? writer.sampledImageHandle(prevPosInput.view()) : parameters.position,
         .resolvedReflections = resolvedReflections,
         .resolvedHitDistance = resolvedHitDistance,
         .previousLighting = historyValid ? writer.sampledImageHandle(previousLighting.view) : resolvedReflections,
         .previousDepth = historyValid ? writer.sampledImageHandle(previousDepth.view) : resolvedHitDistance,
         .previousAge = historyValid ? writer.sampledImageHandle(previousAge.view) : resolvedHitDistance,
-        .temporalReflections = storage("temporalReflections"),
-        .temporalState = storage("temporalState"),
+        .temporalReflections = fastHardwarePath_ ? ShaderStorageImage{} : storage("temporalReflections"),
+        .temporalState = fastHardwarePath_ ? ShaderStorageImage{} : storage("temporalState"),
         .currentLighting = writer.storageImageHandle(currentLighting.view),
         .currentDepth = writer.storageImageHandle(currentDepth.view),
         .currentAge = writer.storageImageHandle(currentAge.view),
@@ -1192,13 +1401,21 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .dynamicReprojection = dynamic,
         .frameIndex = parameters.frameIndex,
         .globalLightingFastUpdate = globalLightingFastUpdate,
+        .sceneDepth = parameters.sceneDepth,
+        .motionVectors = motionVectorsSampled,
+        .currentJitter = {view->jitter[0], view->jitter[1]},
+        .previousJitter = {view->jitter[2], view->jitter[3]},
+        .fastFlags = (useSceneDepth ? kReflectionTemporalUseSceneDepth : 0u) |
+            (useMotionVectors ? kReflectionTemporalUseMotionVectors : 0u) |
+            (fastHardwarePath_ ? kReflectionTemporalFastPath : 0u),
+        .tileMask = tileMaskBuf,
     };
     const LumenReflectionBilateralParams bilateralParams{
         .camera = parameters.camera,
         .position = parameters.position,
         .normal = parameters.normal,
         .specular = parameters.specular,
-        .temporalReflections = sampledOutput("temporalReflections"),
+        .temporalReflections = fastHardwarePath_ ? resolvedReflections : sampledOutput("temporalReflections"),
         .currentLighting = writer.sampledImageHandle(currentLighting.view),
         .currentAge = writer.sampledImageHandle(currentAge.view),
         .bilateralReflections = storage("bilateralReflections"),
@@ -1207,6 +1424,14 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .frameIndex = parameters.frameIndex,
         .blueNoise = parameters.blueNoise,
         .globalLightingFastUpdate = globalLightingFastUpdate,
+        .currentJitter = {view->jitter[0], view->jitter[1]},
+        .sceneDepth = parameters.sceneDepth,
+        .maxRoughness = maxRoughness_,
+        .fastFlags = (useSceneDepth ? kReflectionBilateralUseSceneDepth : 0u) |
+            (fastHardwarePath_ ? kReflectionBilateralFastPath : 0u),
+        .biPad0 = 0u,
+        .biPad1 = 0u,
+        .biPad2 = 0u,
     };
     const bool classified = optionEnabled("classifiedTracing");
     std::optional<EncodedParameters> encodedTemporal;
@@ -1224,20 +1449,23 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     const bool roughSpecular = optionEnabled("roughSpecular");
     std::optional<EncodedParameters> encodedComposite;
     if (!traceOnly) {
-        const auto encoded = encodeComposite(context, writer, parameters.bilateralReflections, roughSpecular, maxRoughness_);
-        if (!encoded) { return makeError(encoded.error()); }
-        encodedComposite.emplace(*encoded);
+        const auto encodedComp = encodeComposite(context, writer, parameters.bilateralReflections, roughSpecular, maxRoughness_);
+        if (!encodedComp) { return makeError(encodedComp.error()); }
+        encodedComposite.emplace(*encodedComp);
     }
 
     using Access = RenderGraphResourceAccess;
     std::vector<RenderGraphStageUse> traceUses{
-        {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
+        {posResourceName, Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"specular", Access::TextureSampleRead},
         {"cards", Access::BufferStorageRead}, {"cardScene", Access::BufferStorageRead},
         {"cardDepth", Access::TextureSampleRead}, {"cardLighting", Access::TextureSampleRead},
-        {"reflections", Access::TextureStorageWrite}, {"trace", Access::TextureStorageWrite},
+        {"reflections", Access::TextureStorageWrite},
         {"rayData", Access::TextureStorageWrite}, {"rayHitDistance", Access::TextureStorageWrite},
     };
+    if (!fastHardwarePath_) {
+        traceUses.push_back({"trace", Access::TextureStorageWrite});
+    }
     if (hardwareRayTracing_) {
         traceUses.push_back({"accelerationStructure", Access::AccelerationStructureShaderRead});
     } else {
@@ -1257,27 +1485,38 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             traceUses.insert(traceUses.end(), {{"historyScreenDepth", Access::TextureSampleRead},
                 {"historyScreenColor", Access::TextureSampleRead}});
         }
-        if (screenSceneDepthBound) {
+        if (screenSceneDepthBound && !useSceneDepth) {
             traceUses.push_back({"sceneDepth", Access::TextureSampleRead});
         }
     }
     std::vector<RenderGraphStageUse> resolveUses{
-        {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
+        {posResourceName, Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"specular", Access::TextureSampleRead}, {"reflections", Access::TextureSampleRead},
         {"rayData", Access::TextureSampleRead}, {"rayHitDistance", Access::TextureSampleRead},
-        {"resolvedReflections", Access::TextureStorageWrite}, {"resolvedHitDistance", Access::TextureStorageWrite},
+        {"resolvedReflections", Access::TextureStorageWrite},
     };
+    if (!fastHardwarePath_) {
+        resolveUses.push_back({"resolvedHitDistance", Access::TextureStorageWrite});
+    }
     if (exportDedicatedReflectionRays_) {
         resolveUses.push_back({"dedicatedReflectionRays", Access::TextureStorageWrite});
     }
     std::vector<RenderGraphStageUse> temporalUses{
-        {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
+        {posResourceName, Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
         {"specular", Access::TextureSampleRead}, {"resolvedReflections", Access::TextureSampleRead},
-        {"resolvedHitDistance", Access::TextureSampleRead}, {"temporalReflections", Access::TextureStorageWrite},
-        {"temporalState", Access::TextureStorageWrite}, {"currentLighting", Access::TextureStorageWrite},
+        {"currentLighting", Access::TextureStorageWrite},
         {"currentDepth", Access::TextureStorageWrite}, {"currentAge", Access::TextureStorageWrite},
     };
-    if (dynamic) { temporalUses.push_back({"previousPosition", Access::TextureSampleRead}); }
+    if (!fastHardwarePath_) {
+        temporalUses.insert(temporalUses.end(), {
+            {"resolvedHitDistance", Access::TextureSampleRead},
+            {"temporalReflections", Access::TextureStorageWrite},
+            {"temporalState", Access::TextureStorageWrite},
+        });
+    } else {
+        temporalUses.push_back({"reflectionTileMask", Access::BufferStorageRead});
+    }
+    if (dynamic) { temporalUses.push_back({prevPosResourceName, Access::TextureSampleRead}); }
     const auto import = [](std::string_view name, const HistoryTextureRef& texture) {
         return RenderGraphTextureImport{name, texture.texture, texture.view, texture.state, ResourceState::ShaderRead};
     };
@@ -1296,12 +1535,15 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             import("historyScreenColor", graphScreenColor),
         });
     }
-    const RenderGraphStageUse bilateralUses[]{
-        {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
-        {"specular", Access::TextureSampleRead}, {"temporalReflections", Access::TextureSampleRead},
+    std::vector<RenderGraphStageUse> bilateralUses{
+        {posResourceName, Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
+        {"specular", Access::TextureSampleRead},
         {"currentLighting", Access::TextureSampleRead}, {"currentAge", Access::TextureSampleRead},
         {"bilateralReflections", Access::TextureStorageWrite},
     };
+    if (!fastHardwarePath_) {
+        bilateralUses.push_back({"temporalReflections", Access::TextureSampleRead});
+    }
     const RenderGraphStageUse compositeUses[]{
         {"sceneColor", Access::TextureSampleRead}, {"bilateralReflections", Access::TextureSampleRead},
         {"specular", Access::TextureSampleRead}, {"color", Access::TextureStorageWrite},
@@ -1327,7 +1569,210 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         return context.executeStages(stages, {}, textures);
     };
     Result<> result;
-    if (optionEnabled("classifiedTracing")) {
+    if (fastHardwarePath_) {
+        const auto work = [&](const char* name) { return writer.buffer(context.outputBuffer(name).buffer()); };
+        const uint32_t fastSlot = static_cast<uint32_t>(frameIndex % kFastStateRingSize);
+        const uint32_t traceTilesX = (groupsX + 1u) / 2u;
+        const uint32_t traceTilesY = (groupsY + 1u) / 2u;
+        const uint32_t requiredFastWords = 3u + (half ? (traceTilesX * traceTilesY) : 0u);
+        if (auto r = ensureFastStateBuffer(fastSlot, requiredFastWords); !r) { return r; }
+        const auto& fastBuf = fastState_[fastSlot];
+        if (auto r = commands.retainResource(fastBuf); !r) { return r; }
+        const bool needFastInit = !fastStateZeroed_[fastSlot] || fastFrameGen == 1u;
+        auto fastSlice = fastBuf->slice();
+        if (!fastSlice) { return makeError(fastSlice.error()); }
+        std::vector<RenderGraphBufferImport> bufferImports{
+            {"reflectionFastState", *fastSlice, Access::BufferStorageReadWrite},
+        };
+        const ShaderBuffer fastStateHandle = writer.buffer(fastBuf.get());
+        const char* traceActiveName = half ? "reflectionTraceActiveTiles" : "reflectionActiveTiles";
+        const ShaderBuffer traceActiveHandle = work(traceActiveName);
+        const ShaderBuffer workCountsHandle = work("reflectionWorkCounts");
+        const ShaderBuffer rayListHandle = screenTraces ? work("reflectionRayList") : ShaderBuffer{};
+
+        const auto fastSchedule = writer.encode(LumenReflectionScheduleParams{
+            .position = parameters.position,
+            .specular = parameters.specular,
+            .rayData = parameters.rayData,
+            .rayHitDistance = parameters.rayHitDistance,
+            .trace = ShaderSampledImage{},
+            .tileMask = tileMaskBuf,
+            .activeTiles = work("reflectionActiveTiles"),
+            .clearTiles = ShaderBuffer{},
+            .workCounts = workCountsHandle,
+            .rayList = rayListHandle,
+            .indirectArgs = work("reflectionDispatchArgs"),
+            .width = parameters.width,
+            .height = parameters.height,
+            .maxDispatchX = kReflectionMaxDispatchX,
+            .maxRoughness = parameters.maxRoughness,
+            .meshSDFTraceDistance = meshSDFTraceDistance_,
+            .cardTraceEndDistance = kLumenCardTraceEndDistance,
+            .maxTraceDistance = parameters.maxTraceDistance,
+            .traceDepth = parameters.traceDepth,
+            .sceneDepth = parameters.sceneDepth,
+            .useSceneDepth = useSceneDepth ? 1u : 0u,
+            .frameGen = fastFrameGen,
+            .fastStateWords = fastStateWords_[fastSlot],
+            .fastState = fastStateHandle,
+            .traceActiveTiles = traceActiveHandle,
+            .outputBilateralReflections = bilateralParams.bilateralReflections,
+            .outputCurrentLighting = temporalParams.currentLighting,
+            .outputCurrentDepth = temporalParams.currentDepth,
+        }, kLumenReflectionScheduleABI);
+        if (!fastSchedule) { return makeError(fastSchedule.error()); }
+
+        const LumenReflectionTiledParams resolveTiledParams{
+            parameters, work("reflectionActiveTiles"), ShaderBuffer{}, workCountsHandle, ShaderBuffer{},
+            kReflectionMaxDispatchX, ShaderStorageImage{}, ShaderStorageImage{},
+            temporalParams.currentLighting, temporalParams.currentDepth, temporalParams.currentAge,
+            bilateralParams.bilateralReflections, half ? fastStateHandle : tileMaskBuf,
+        };
+        const auto encodedResolveTiled = writer.encode(resolveTiledParams, kLumenReflectionTiledABI);
+        if (!encodedResolveTiled) { return makeError(encodedResolveTiled.error()); }
+
+        const LumenReflectionTiledParams traceTiledParams{
+            parameters, traceActiveHandle, ShaderBuffer{}, workCountsHandle, rayListHandle,
+            kReflectionMaxDispatchX, ShaderStorageImage{}, ShaderStorageImage{},
+            temporalParams.currentLighting, temporalParams.currentDepth, temporalParams.currentAge,
+            bilateralParams.bilateralReflections, fastStateHandle,
+        };
+        std::optional<EncodedParameters> encodedFastScreen;
+        if (screenTraces) {
+            const auto encScreen = writer.encode(traceTiledParams, kLumenReflectionTiledABI);
+            if (!encScreen) { return makeError(encScreen.error()); }
+            encodedFastScreen.emplace(*encScreen);
+        }
+        const auto encodedFastHw = hwMaterial
+            ? writer.encode(LumenReflectionTiledHardwareMaterialParams{
+                    *hwScene, sky, *hwMaterial, hitLightingRoughnessThreshold_, 0u, 0u, 0u, traceTiledParams},
+                kLumenReflectionTiledHardwareMaterialABI)
+            : writer.encode(LumenReflectionTiledHardwareParams{*hwScene, sky, traceTiledParams},
+                kLumenReflectionTiledHardwareABI);
+        if (!encodedFastHw) { return makeError(encodedFastHw.error()); }
+
+        const auto encodedTemporalTiled = writer.encode(LumenReflectionTemporalTiledParams{
+            temporalParams, work("reflectionActiveTiles"), workCountsHandle, kReflectionMaxDispatchX, 0u,
+        }, kLumenReflectionTemporalTiledABI);
+        if (!encodedTemporalTiled) { return makeError(encodedTemporalTiled.error()); }
+        const auto encodedBilateralTiled = writer.encode(LumenReflectionBilateralTiledParams{
+            bilateralParams, work("reflectionActiveTiles"), workCountsHandle, kReflectionMaxDispatchX, 0u,
+        }, kLumenReflectionBilateralTiledABI);
+        if (!encodedBilateralTiled) { return makeError(encodedBilateralTiled.error()); }
+
+        const auto indirectFast = [&](ComputeKernel& kernel, const EncodedParameters& args, uint32_t slotIndex,
+                                      CommandBuffer& cmd) -> Result<> {
+            const auto dispatch = context.outputBuffer("reflectionDispatchArgs").buffer()->slice(
+                {slotIndex * kReflectionDispatchBytes, kReflectionDispatchBytes});
+            if (!dispatch) { return makeError(dispatch.error()); }
+            return kernel.dispatchIndirect(cmd, args, *dispatch);
+        };
+
+        constexpr Access read = Access::BufferStorageRead;
+        constexpr Access write = Access::BufferStorageWrite;
+        constexpr Access readWrite = Access::BufferStorageReadWrite;
+        constexpr Access sample = Access::TextureSampleRead;
+        constexpr Access store = Access::TextureStorageWrite;
+        constexpr RenderGraphStageUse dispatchArgsUse{"reflectionDispatchArgs", Access::BufferIndirectRead};
+        constexpr RenderGraphStageUse workCountsUse{"reflectionWorkCounts", read};
+        constexpr RenderGraphStageUse activeTilesUse{"reflectionActiveTiles", read};
+
+        std::vector<RenderGraphStageUse> initFastUses{{"reflectionFastState", write}};
+        if (needFastInit) {
+            const uint32_t initGroups = (fastStateWords_[fastSlot] + 63u) / 64u;
+            stages.push_back({"Initialize fast reflection state", initFastUses,
+                [this, encodedInit = *fastSchedule, initGroups](CommandBuffer& cmd) {
+                    return fastInit_.dispatch(cmd, encodedInit, initGroups, 1u);
+                }});
+        }
+
+        std::vector<RenderGraphStageUse> classifyUses{
+            {posResourceName, sample}, {"specular", sample},
+            {"reflectionTileMask", write}, {"reflectionFastState", readWrite},
+            {"reflectionActiveTiles", write},
+            {"bilateralReflections", store}, {"currentLighting", store}, {"currentDepth", store},
+        };
+        if (half) { classifyUses.push_back({"reflectionTraceActiveTiles", write}); }
+
+        const RenderGraphStageUse setupFastUses[]{
+            {"reflectionFastState", readWrite},
+            {"reflectionWorkCounts", write},
+            {"reflectionDispatchArgs", write},
+        };
+
+        std::vector<RenderGraphStageUse> fastResolveUses(resolveUses.begin(), resolveUses.end());
+        fastResolveUses.insert(fastResolveUses.end(), {
+            dispatchArgsUse, workCountsUse, activeTilesUse,
+            {half ? "reflectionFastState" : "reflectionTileMask", read},
+        });
+
+        std::vector<RenderGraphStageUse> fastTemporalUses(temporalUses.begin(), temporalUses.end());
+        fastTemporalUses.insert(fastTemporalUses.end(), {dispatchArgsUse, workCountsUse, activeTilesUse});
+
+        std::vector<RenderGraphStageUse> fastBilateralUses(bilateralUses.begin(), bilateralUses.end());
+        fastBilateralUses.insert(fastBilateralUses.end(), {dispatchArgsUse, workCountsUse, activeTilesUse});
+
+        stages.insert(stages.end(), {
+            {"Classify reflection tiles and clear inactive outputs", classifyUses,
+                [&](CommandBuffer& cmd) { return classifyFast_.dispatch(cmd, *fastSchedule, groupsX, groupsY); }},
+            {"Set up fast reflection dispatches", setupFastUses,
+                [&](CommandBuffer& cmd) { return setupFastArgs_.dispatch(cmd, *fastSchedule, 1u, 1u); }},
+        });
+        if (screenTraces) {
+            std::vector<RenderGraphStageUse> fastScreenUses{
+                dispatchArgsUse, workCountsUse, {traceActiveName, read},
+                {posResourceName, sample}, {"normal", sample}, {"specular", sample},
+                {"closestHZB", sample}, {"traceView", read},
+                {"reflectionFastState", readWrite}, {"reflectionRayList", write},
+                {"reflections", store}, {"rayData", store}, {"rayHitDistance", store},
+            };
+            if (screenHistoryWired) {
+                fastScreenUses.insert(fastScreenUses.end(), {{"previousDepth", sample}, {"previousColor", sample}});
+            } else if (screenHistoryFromGraph) {
+                fastScreenUses.insert(fastScreenUses.end(), {{"historyScreenDepth", sample}, {"historyScreenColor", sample}});
+            }
+            if (screenSceneDepthBound && !useSceneDepth) {
+                fastScreenUses.push_back({"sceneDepth", sample});
+            }
+            const RenderGraphStageUse setupFastHwrtUses[]{
+                {"reflectionFastState", readWrite},
+                {"reflectionWorkCounts", write},
+                {"reflectionDispatchArgs", write},
+            };
+            const RenderGraphStageUse fastHwrtUses[]{
+                dispatchArgsUse, workCountsUse, {"reflectionRayList", read},
+                {posResourceName, sample}, {"normal", sample}, {"specular", sample}, {"rayData", sample},
+                {"cards", read}, {"cardScene", read}, {"cardDepth", sample}, {"cardLighting", sample},
+                {"accelerationStructure", Access::AccelerationStructureShaderRead},
+                {"reflections", store}, {"rayHitDistance", Access::TextureStorageReadWrite},
+            };
+            stages.insert(stages.end(), {
+                {"Generate and screen-trace active reflection tiles", fastScreenUses,
+                    [&](CommandBuffer& cmd) { return indirectFast(traceFastScreen_, *encodedFastScreen, 1u, cmd); }},
+                {"Set up fast reflection HWRT dispatch", setupFastHwrtUses,
+                    [&](CommandBuffer& cmd) { return setupFastHwrtArgs_.dispatch(cmd, *fastSchedule, 1u, 1u); }},
+                {"Trace compacted reflections through HWRT", fastHwrtUses,
+                    [&](CommandBuffer& cmd) { return indirectFast(traceFastHwrtCompacted_, *encodedFastHw, 2u, cmd); }},
+            });
+        } else {
+            std::vector<RenderGraphStageUse> fastTraceUses(traceUses.begin(), traceUses.end());
+            fastTraceUses.insert(fastTraceUses.end(), {dispatchArgsUse, workCountsUse, {traceActiveName, read}});
+            stages.push_back({"Trace active reflection tiles (HWRT)", fastTraceUses,
+                [&](CommandBuffer& cmd) { return indirectFast(traceFastHardware_, *encodedFastHw, 1u, cmd); }});
+        }
+        stages.insert(stages.end(), {
+            {"Resolve active reflection tiles", fastResolveUses,
+                [&](CommandBuffer& cmd) { return indirectFast(resolve_, *encodedResolveTiled, 0u, cmd); }},
+            {"Reproject and accumulate reflections", fastTemporalUses,
+                [&](CommandBuffer& cmd) { return indirectFast(temporal_, *encodedTemporalTiled, 0u, cmd); }},
+            {"Bilateral filter reflections", fastBilateralUses,
+                [&](CommandBuffer& cmd) { return indirectFast(bilateral_, *encodedBilateralTiled, 0u, cmd); }},
+        });
+        result = context.executeStages(stages, bufferImports, textures);
+        if (result && needFastInit) {
+            fastStateZeroed_[fastSlot] = true;
+        }
+    } else if (optionEnabled("classifiedTracing")) {
         const auto work = [&](const char* name) { return writer.buffer(context.outputBuffer(name).buffer()); };
         const char* traceActiveTiles = half ? "reflectionTraceActiveTiles" : "reflectionActiveTiles";
         const char* traceClearTiles = half ? "reflectionTraceClearTiles" : "reflectionClearTiles";
@@ -1336,7 +1781,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         const LumenReflectionTiledParams tiledParams{parameters, work("reflectionActiveTiles"),
             work("reflectionClearTiles"), work("reflectionWorkCounts"), work("reflectionRayList"), kReflectionMaxDispatchX,
             temporalParams.temporalReflections, temporalParams.temporalState, temporalParams.currentLighting,
-            temporalParams.currentDepth, temporalParams.currentAge, bilateralParams.bilateralReflections, 0u};
+            temporalParams.currentDepth, temporalParams.currentAge, bilateralParams.bilateralReflections, ShaderBuffer{}};
         const auto tiled = writer.encode(tiledParams, kLumenReflectionTiledABI);
         if (!tiled) { return makeError(tiled.error()); }
         const auto makeSchedule = [&](const LumenReflectionTiledParams& tiles, const char* arguments) {
@@ -1345,14 +1790,16 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
                 work("reflectionTileMask"), tiles.activeTiles, tiles.clearTiles, tiles.workCounts,
                 tiles.rayList, work(arguments), parameters.width, parameters.height, kReflectionMaxDispatchX,
                 parameters.maxRoughness, meshSDFTraceDistance_, kLumenCardTraceEndDistance, parameters.maxTraceDistance,
-                parameters.traceDepth}, kLumenReflectionScheduleABI);
+                parameters.traceDepth, parameters.sceneDepth, useSceneDepth ? 1u : 0u, 0u, 0u,
+                ShaderBuffer{}, ShaderBuffer{}, ShaderStorageImage{}, ShaderStorageImage{}, ShaderStorageImage{}},
+                kLumenReflectionScheduleABI);
         };
         const auto schedule = makeSchedule(tiledParams, "reflectionDispatchArgs");
         if (!schedule) { return makeError(schedule.error()); }
         const LumenReflectionTiledParams traceParams = half ? LumenReflectionTiledParams{parameters, work(traceActiveTiles),
             work(traceClearTiles), work(traceWorkCounts), tiledParams.rayList, kReflectionMaxDispatchX,
             temporalParams.temporalReflections, temporalParams.temporalState, temporalParams.currentLighting,
-            temporalParams.currentDepth, temporalParams.currentAge, bilateralParams.bilateralReflections, 0u} : tiledParams;
+            temporalParams.currentDepth, temporalParams.currentAge, bilateralParams.bilateralReflections, ShaderBuffer{}} : tiledParams;
         const auto traceTiled = half ? writer.encode(traceParams, kLumenReflectionTiledABI) : tiled;
         if (!traceTiled) { return makeError(traceTiled.error()); }
         std::optional<EncodedParameters> traceTiledHardware;
@@ -1389,7 +1836,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         const RenderGraphStageUse traceTiles{traceActiveTiles, read};
         const RenderGraphStageUse initUses[]{{"reflectionWorkCounts", write}};
         const RenderGraphStageUse traceInitUses[]{{traceWorkCounts, write}};
-        const RenderGraphStageUse markUses[]{{"position", sample}, {"specular", sample}, {"reflectionTileMask", write}};
+        const RenderGraphStageUse markUses[]{{posResourceName, sample}, {"specular", sample}, {"reflectionTileMask", write}};
         const RenderGraphStageUse listUses[]{{"reflectionTileMask", read}, {"reflectionWorkCounts", readWrite},
             {"reflectionActiveTiles", write}, {"reflectionClearTiles", write}};
         const RenderGraphStageUse traceListBuildUses[]{{"reflectionTileMask", read}, {traceWorkCounts, readWrite},
@@ -1397,7 +1844,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         const RenderGraphStageUse setupUses[]{workCounts, {"reflectionDispatchArgs", write}};
         const RenderGraphStageUse traceSetupUses[]{traceCounts, {traceArguments, write}};
         const RenderGraphStageUse generateUses[]{traceArgs, traceCounts, traceTiles,
-            {"position", sample}, {"normal", sample}, {"specular", sample},
+            {posResourceName, sample}, {"normal", sample}, {"specular", sample},
             {"reflections", store}, {"trace", store}, {"rayData", store}, {"rayHitDistance", store}, {"traceDepth", store}};
         std::vector<RenderGraphStageUse> clearUses{traceArgs, traceCounts, {traceClearTiles, read},
             {"reflections", store}, {"trace", store}, {"rayData", store}, {"rayHitDistance", store}};
@@ -1408,14 +1855,14 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             {"bilateralReflections", store}};
         if (exportDedicatedReflectionRays_) {
             clearResolveUses.insert(clearResolveUses.end(), {
-                {"position", sample}, {"normal", sample}, {"specular", sample},
+                {posResourceName, sample}, {"normal", sample}, {"specular", sample},
                 {"dedicatedReflectionRays", store},
             });
         }
         if (half) { clearUses.push_back({"traceDepth", store}); }
         else { clearUses.insert(clearUses.end(), clearResolveUses.begin() + 3, clearResolveUses.end()); }
         std::vector<RenderGraphStageUse> screenUses{traceArgs, traceCounts, traceTiles,
-            {"position", sample}, {"normal", sample}, {"specular", sample}, {"rayData", sample},
+            {posResourceName, sample}, {"normal", sample}, {"specular", sample}, {"rayData", sample},
             {"closestHZB", sample}, {"traceView", read},
             {"reflections", store}, {"trace", store}, {"rayHitDistance", store}};
         if (screenHistoryWired) {
@@ -1423,14 +1870,14 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         } else if (screenHistoryFromGraph) {
             screenUses.insert(screenUses.end(), {{"historyScreenDepth", sample}, {"historyScreenColor", sample}});
         }
-        if (screenSceneDepthBound) {
+        if (screenSceneDepthBound && !useSceneDepth) {
             screenUses.push_back({"sceneDepth", sample});
         }
         const RenderGraphStageUse compactUses[]{traceArgs, traceTiles, {traceWorkCounts, readWrite},
-            {half ? "traceDepth" : "position", sample}, {"rayData", sample}, {"rayHitDistance", sample},
+            {half ? "traceDepth" : posResourceName, sample}, {"rayData", sample}, {"rayHitDistance", sample},
             {"reflectionRayList", write}};
         std::vector<RenderGraphStageUse> traceListUses{traceArgs, traceCounts, {"reflectionRayList", read},
-            {"position", sample}, {"specular", sample}, {"rayData", sample},
+            {posResourceName, sample}, {"specular", sample}, {"rayData", sample},
             {"reflections", store}, {"trace", store}, {"rayHitDistance", Access::TextureStorageReadWrite},
             {"cards", read}, {"cardScene", read}, {"cardDepth", sample}, {"cardLighting", sample}};
         if (hardwareRayTracing_) {

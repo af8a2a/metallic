@@ -23,11 +23,20 @@ struct LumenReflectionTemporalParams
     ViewCameraConstants currentCamera, previousCamera;
     uint historyValid, dynamicReprojection, frameIndex;
     float globalLightingFastUpdate;
+    ResourceHandle<Texture2D<float>> sceneDepth;
+    ResourceHandle<Texture2D<float2>> motionVectors;
+    float2 currentJitter, previousJitter;
+    uint fastFlags; // bit 0: useSceneDepth, bit 1: useMotionVectors, bit 2: fastPath
+    ResourceHandle<StructuredBuffer<uint>> tileMask;
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
     ResourceHandle<StructuredBuffer<uint>> activeTiles, workCounts;
-    uint maxDispatchX, tiledPad0;
+    uint maxDispatchX, countOffset;
 #endif
 };
+
+static const uint kReflectionTemporalUseSceneDepth    = 1u << 0u;
+static const uint kReflectionTemporalUseMotionVectors = 1u << 1u;
+static const uint kReflectionTemporalFastPath         = 1u << 2u;
 
 static const uint kReflectionTemporalTileSize = 8u;
 static const int kReflectionTemporalTileBorder = 2;
@@ -201,7 +210,7 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
 {
     LumenReflectionTemporalParams params = getParameters<LumenReflectionTemporalParams>();
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
-    const uint tileCount = resolveUniform(params.workCounts)[0u];
+    const uint tileCount = resolveUniform(params.workCounts)[params.countOffset];
     const uint tileIndex = group.y * min(tileCount, params.maxDispatchX) + group.x;
     const bool tileValid = tileIndex < tileCount;
     const uint tile = tileValid ? resolveUniform(params.activeTiles)[tileIndex] : 0u;
@@ -214,6 +223,8 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
 #endif
     uint2 extent = uint2(params.width, params.height);
     let resolved = resolveUniform(params.resolvedReflections);
+    const bool fastPath = (params.fastFlags & kReflectionTemporalFastPath) != 0u;
+    const uint tilesX = (params.width + 7u) >> 3u;
     if (tileValid) {
         for (uint y = local.y; y < kReflectionTemporalSharedSize; y += kReflectionTemporalTileSize) {
             for (uint x = local.x; x < kReflectionTemporalSharedSize; x += kReflectionTemporalTileSize) {
@@ -222,9 +233,22 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
                 bool corner = (x == 0u || x + 1u == kReflectionTemporalSharedSize) &&
                     (y == 0u || y + 1u == kReflectionTemporalSharedSize);
                 if (!corner && all(coord >= 0) && all(coord < int2(extent))) {
-                    float3 sample = resolved.Load(int3(coord, 0)).rgb;
-                    if (isReflectionLightingValid(sample)) {
-                        ycocgAndWeight = float4(reflectionRGBToYCoCg(reflectionRGBToDenoiserSpace(sample)), 1.0f);
+                    bool tileActive = true;
+                    if (fastPath) {
+                        const bool inCenterTile = (x >= uint(kReflectionTemporalTileBorder) &&
+                                                   x < uint(kReflectionTemporalTileBorder) + kReflectionTemporalTileSize &&
+                                                   y >= uint(kReflectionTemporalTileBorder) &&
+                                                   y < uint(kReflectionTemporalTileBorder) + kReflectionTemporalTileSize);
+                        if (!inCenterTile) {
+                            uint2 nTile = uint2(coord) >> 3u;
+                            tileActive = resolveUniform(params.tileMask)[nTile.y * tilesX + nTile.x] != 0u;
+                        }
+                    }
+                    if (tileActive) {
+                        float3 sample = resolved.Load(int3(coord, 0)).rgb;
+                        if (isReflectionLightingValid(sample)) {
+                            ycocgAndWeight = float4(reflectionRGBToYCoCg(reflectionRGBToDenoiserSpace(sample)), 1.0f);
+                        }
                     }
                 }
                 sharedResolvedSpecularYCoCg[x][y] = packReflectionLighting(ycocgAndWeight);
@@ -234,12 +258,28 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
     GroupMemoryBarrierWithGroupSync();
 
     if (!tileValid || any(pixel >= extent)) { return; }
-    float4 position = resolveUniform(params.position).Load(int3(pixel, 0));
+    const bool useSceneDepth = (params.fastFlags & kReflectionTemporalUseSceneDepth) != 0u;
     float4 centerResolved = resolved.Load(int3(pixel, 0));
     float3 specularLighting = centerResolved.rgb;
     float secondMoment = 0.0f;
     float numFramesAccumulated = 0.0f;
     uint historyMethod = 0u;
+    float sceneDepth = 0.0f;
+    float3 jitteredWorldPos = 0.0f;
+    if (useSceneDepth) {
+        float dz = resolveUniform(params.sceneDepth).Load(int3(pixel, 0));
+        if (dz > 0.0f) {
+            float nearP = params.currentCamera.clipOrtho.x;
+            float farP = params.currentCamera.clipOrtho.y;
+            sceneDepth = params.currentCamera.upProjection.w > 0.5f
+                ? lerp(farP, nearP, dz)
+                : (nearP * farP) / (nearP + dz * (farP - nearP));
+        }
+    } else {
+        float4 position = resolveUniform(params.position).Load(int3(pixel, 0));
+        jitteredWorldPos = position.xyz;
+        sceneDepth = position.w;
+    }
 
     if (isReflectionLightingValid(specularLighting)) {
         specularLighting = reflectionRGBToDenoiserSpace(specularLighting);
@@ -251,16 +291,27 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
             ScreenTraceProjection previous = makeScreenTraceProjection(params.previousCamera, 0.0f);
             float2 screenUV = (float2(pixel) + 0.5f) / float2(extent);
             float2 screenPosition = screenTraceScreenPosition(screenUV);
-            float sceneDepth = position.w;
             float3 worldPosition = screenTraceScreenToWorld(current, screenPosition, sceneDepth);
             float3 translatedWorldPosition = worldPosition - params.currentCamera.eye.xyz;
             float3 motionOffset = 0.0f;
             if (params.dynamicReprojection != 0u) {
-                float4 previousPosition = resolveUniform(params.previousPosition).Load(int3(pixel, 0));
-                if (previousPosition.w > 0.0f) {
-                    // Apply only the object-motion part of receiver velocity to the virtual hit projection.
-                    motionOffset = previousReflectionScreenPosition(previous, previousPosition.xyz) -
-                        previousReflectionScreenPosition(previous, position.xyz);
+                if (useSceneDepth) {
+                    float2 jitteredScreen = screenPosition + (params.currentJitter / float2(extent)) * float2(2.0f, -2.0f);
+                    jitteredWorldPos = screenTraceScreenToWorld(current, jitteredScreen, sceneDepth);
+                }
+                if ((params.fastFlags & kReflectionTemporalUseMotionVectors) != 0u) {
+                    float2 mv = resolveUniform(params.motionVectors).Load(int3(pixel, 0));
+                    float2 currJitteredUV = (float2(pixel) + 0.5f + params.currentJitter) / float2(extent);
+                    float2 prevScreenXY = screenTraceScreenPosition(currJitteredUV + mv);
+                    float3 staticPrevScreen = previousReflectionScreenPosition(previous, jitteredWorldPos);
+                    motionOffset = float3(prevScreenXY - staticPrevScreen.xy, 0.0f);
+                } else {
+                    float4 previousPosition = resolveUniform(params.previousPosition).Load(int3(pixel, 0));
+                    if (previousPosition.w > 0.0f) {
+                        // Apply only the object-motion part of receiver velocity to the virtual hit projection.
+                        motionOffset = previousReflectionScreenPosition(previous, previousPosition.xyz) -
+                            previousReflectionScreenPosition(previous, jitteredWorldPos);
+                    }
                 }
             }
 
@@ -272,7 +323,9 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
 
             ReflectionLightingHistory hitHistory = {};
             if (dominantDirectionFactor > 0.5f) {
-                float hitDistance = resolveUniform(params.resolvedHitDistance).Load(int3(pixel, 0)) * 0.01f;
+                float hitDistance = (fastPath
+                    ? centerResolved.a
+                    : resolveUniform(params.resolvedHitDistance).Load(int3(pixel, 0))) * 0.01f;
                 float3 virtualHit = screenTraceScreenToWorld(current, screenPosition, sceneDepth + hitDistance);
                 float3 historyScreen = previousReflectionScreenPosition(previous, virtualHit) + motionOffset;
                 hitHistory = getReflectionLightingHistory(params, previous, historyScreen, true,
@@ -342,10 +395,12 @@ void lumenReflectionTemporalMain(uint3 thread : SV_DispatchThreadID, uint3 local
         specularLighting = reflectionDenoiserSpaceToRGB(specularLighting);
     }
 
-    float fade = centerResolved.a;
-    resolveUniform(params.temporalReflections)[pixel] = float4(specularLighting, fade);
-    resolveUniform(params.temporalState)[pixel] = float2(numFramesAccumulated, float(historyMethod));
+    if (!fastPath) {
+        float fade = centerResolved.a;
+        resolveUniform(params.temporalReflections)[pixel] = float4(specularLighting, fade);
+        resolveUniform(params.temporalState)[pixel] = float2(numFramesAccumulated, float(historyMethod));
+    }
     resolveUniform(params.currentLighting)[pixel] = float4(specularLighting, secondMoment);
-    resolveUniform(params.currentDepth)[pixel] = position.w;
+    resolveUniform(params.currentDepth)[pixel] = sceneDepth;
     resolveUniform(params.currentAge)[pixel] = numFramesAccumulated / 32.0f;
 }

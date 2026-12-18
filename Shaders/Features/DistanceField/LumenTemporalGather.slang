@@ -3,6 +3,7 @@ module LumenTemporalGather;
 import ShaderCore;
 import ParameterRoot;
 import ScenePathMath;
+import LumenScreenTrace;
 #if defined(METALLIC_LUMEN_DITHER_HISTORY) || defined(METALLIC_LUMEN_SHORT_RANGE_AO) || defined(METALLIC_LUMEN_HISTORY_FIX)
 import LumenProbeMath;
 #endif
@@ -16,9 +17,10 @@ import LumenReflectionSampling;
 
 using Metallic;
 using Metallic.ScenePath;
-#if defined(METALLIC_LUMEN_DITHER_HISTORY) || defined(METALLIC_LUMEN_SHORT_RANGE_AO) || defined(METALLIC_LUMEN_HISTORY_FIX) || defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
 using Metallic.Lumen;
-#endif
+
+static const uint kLumenTemporalGeomUseSceneDepth = 1u << 0u;
+static const uint kLumenTemporalGeomUseMotionVectors = 1u << 1u;
 
 typealias DiffuseTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
 typealias FullPrecisionTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 1>;
@@ -82,7 +84,11 @@ struct LumenTemporalGatherParams
     ResourceHandle<Texture2D<float4>> bilateralReflections;
     ResourceHandle<Texture2D<float4>> specular;
     float reflectionMaxRoughness;
-    uint composePad0;
+    ResourceHandle<Texture2D<float2>> motionVectors;
+    uint geometryFlags;
+    uint geomPad0;
+    uint geomPad1;
+    uint geomPad2;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> roughSpecular;
     ResourceHandle<Texture2D<float4>> previousRoughSpecular;
@@ -129,7 +135,11 @@ struct LumenHistoryFixParams
     ResourceHandle<Texture2D<float4>> bilateralReflections;
     ResourceHandle<Texture2D<float4>> specular;
     float reflectionMaxRoughness;
-    uint composePad0;
+    uint useSceneDepth;
+    ViewCameraConstants currentCamera;
+    float2 currentJitter;
+    uint fixPad0;
+    uint fixPad1;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> tempRoughSpecular;
     ResourceHandle<DiffuseTexture> roughSpecularOutput;
@@ -272,7 +282,14 @@ float4 computeShortRangeAOUpsampleWeights(LumenTemporalGatherParams params, uint
         float cornerDepth = -1.0f;
         float3 cornerNormal = 0.0f;
         if (all(sampleScreenCoord < viewSize)) {
-            cornerDepth = position.Load(int3(sampleScreenCoord, 0)).w;
+            if ((params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u) {
+                float dz = resolveUniform(params.sceneDepth).Load(int3(sampleScreenCoord, 0));
+                cornerDepth = dz > 0.0f
+                    ? screenTraceConvertFromDeviceZ(makeScreenTraceProjection(params.currentCamera, params.currentJitter), dz)
+                    : 0.0f;
+            } else {
+                cornerDepth = position.Load(int3(sampleScreenCoord, 0)).w;
+            }
             cornerNormal = normal.Load(int3(sampleScreenCoord, 0)).xyz;
         }
         if (corner == 0u) { cornerDepth00 = cornerDepth; }
@@ -499,7 +516,9 @@ float4 unpackClampHalf4(uint2 packed)
 
 void loadSharedClampTile(LumenTemporalGatherParams params, uint2 group, uint laneIndex, uint2 viewSize)
 {
+    const bool useDepth = (params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u;
     Texture2D<float4> position = resolveUniform(params.position);
+    Texture2D<float> sceneDepthTex = resolveUniform(params.sceneDepth);
     Texture2D<float4> normalTex = resolveUniform(params.normal);
     Texture2D<float4> indirectDiffuse = resolveUniform(params.indirectDiffuse);
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
@@ -512,7 +531,8 @@ void loadSharedClampTile(LumenTemporalGatherParams params, uint2 group, uint lan
         const uint sy = idx / kClampSharedSize;
         const int2 coord = clamp(int2(group * kClampTileSize + uint2(sx, sy)) - kClampBorder, int2(0), maxCoord);
         const int3 nTexel = int3(coord, 0);
-        if (position.Load(nTexel).w > 0.0f) {
+        const bool validSurface = useDepth ? (sceneDepthTex.Load(nTexel) > 0.0f) : (position.Load(nTexel).w > 0.0f);
+        if (validSurface) {
             const float3 nNorm = normalize(normalTex.Load(nTexel).xyz);
             const float3 diffT = temporalKarisTonemap(indirectDiffuse.Load(nTexel).rgb);
             sharedClampDiffuse[sx][sy] = packClampHalf4(diffT, 1.0f);
@@ -596,8 +616,8 @@ void clampHistoryTo3x3NeighborhoodShared(uint2 lane, float3 surfaceNormal, float
 // UE 5.7.4 StochasticLightingTileClassification.usf, the opaque linear-depth branch.
 // With instance motion, the previous world point supplies the same two values
 // as GetHistoryScreenPosition: previous screen UV and previous scene depth.
-void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 worldPosition, float3 previousWorldPosition,
-    float3 normal, float4 newDiffuseLighting, float randomScalar,
+void accumulateLighting(LumenTemporalGatherParams params, uint2 pixel, uint2 lane, float3 worldPosition,
+    float3 previousWorldPosition, float3 normal, float4 newDiffuseLighting, float randomScalar,
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
     inout half4 outShortRangeAO, uint2 shortRangeAOSharedCoord, bool validReconstruction,
 #endif
@@ -614,18 +634,29 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 lane, float3 wor
     newNumFramesAccumulated = 0.0f;
     outHistoryWeight = 0.0f;
     outFastUpdateAmount = 0.0f;
+    uint2 viewSize = uint2(params.width, params.height);
     ViewCameraConstants previousCamera = params.previousCamera;
     float3 previousForward = cameraForwardFrom(previousCamera.eye, previousCamera.center);
-    float reprojectedSceneDepth = dot(previousWorldPosition - previousCamera.eye.xyz, previousForward);
-    float2 historyScreenUV;
-    if (reprojectedSceneDepth < previousCamera.clipOrtho.x || reprojectedSceneDepth > previousCamera.clipOrtho.y
-        || !projectWorldToUv(previousWorldPosition, previousCamera.eye, previousCamera.center,
-            previousCamera.upProjection, previousCamera.viewport, previousCamera.clipOrtho, historyScreenUV)) {
-        return;
+    float reprojectedSceneDepth = 0.0f;
+    float2 historyScreenUV = 0.0f;
+    if ((params.geometryFlags & kLumenTemporalGeomUseMotionVectors) != 0u) {
+        reprojectedSceneDepth = dot(worldPosition - previousCamera.eye.xyz, previousForward);
+        if (reprojectedSceneDepth < previousCamera.clipOrtho.x || reprojectedSceneDepth > previousCamera.clipOrtho.y) {
+            return;
+        }
+        float2 mv = resolveUniform(params.motionVectors).Load(int3(pixel, 0));
+        float2 currJitteredUV = (float2(pixel) + 0.5f + params.currentJitter) / float2(viewSize);
+        historyScreenUV = currJitteredUV + mv - params.previousJitter / float2(viewSize);
+    } else {
+        reprojectedSceneDepth = dot(previousWorldPosition - previousCamera.eye.xyz, previousForward);
+        if (reprojectedSceneDepth < previousCamera.clipOrtho.x || reprojectedSceneDepth > previousCamera.clipOrtho.y
+            || !projectWorldToUv(previousWorldPosition, previousCamera.eye, previousCamera.center,
+                previousCamera.upProjection, previousCamera.viewport, previousCamera.clipOrtho, historyScreenUV)) {
+            return;
+        }
+        // The previous primary ray used pixel center + previousJitter.
+        historyScreenUV -= params.previousJitter / float2(viewSize);
     }
-    uint2 viewSize = uint2(params.width, params.height);
-    // The previous primary ray used pixel center + previousJitter.
-    historyScreenUV -= params.previousJitter / float2(viewSize);
     if (any(historyScreenUV < 0.0f) || any(historyScreenUV > 1.0f)) {
         return;
     }
@@ -783,6 +814,7 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
 #endif
     int3 texel = int3(thread.xy, 0);
     float surfaceDepth = 0.0f;
+    float rawSceneDepth = 0.0f;
     float4 newDiffuseLighting = 0.0f;
     float3 storedDiffuse = 0.0f;
     float packedState = 0.0f;
@@ -796,7 +828,15 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         Texture2D<float4> position = resolveUniform(params.position);
         Texture2D<float4> normal = resolveUniform(params.normal);
         Texture2D<float4> indirectDiffuse = resolveUniform(params.indirectDiffuse);
-        float4 surface = position.Load(texel);
+        float4 surface;
+        if ((params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u) {
+            rawSceneDepth = resolveUniform(params.sceneDepth).Load(texel);
+            surface = rawSceneDepth > 0.0f
+                ? lumenReconstructWorldPosition(makeScreenTraceProjection(params.currentCamera, params.currentJitter), thread.xy, rawSceneDepth)
+                : 0.0f;
+        } else {
+            surface = position.Load(texel);
+        }
         surfaceDepth = surface.w;
         float3 surfaceNormal = surface.w > 0.0f ? normalize(normal.Load(texel).xyz) : 0.0f;
         newDiffuseLighting = indirectDiffuse.Load(texel);
@@ -837,10 +877,12 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         if (params.historyValid != 0u && surface.w > 0.0f) {
             float4 previousSurface = surface;
 #if defined(METALLIC_LUMEN_DYNAMIC_REPROJECTION)
-            previousSurface = resolveUniform(params.previousPosition).Load(texel);
+            if ((params.geometryFlags & kLumenTemporalGeomUseMotionVectors) == 0u) {
+                previousSurface = resolveUniform(params.previousPosition).Load(texel);
+            }
 #endif
             if (previousSurface.w > 0.0f) {
-                accumulateLighting(params, lane.xy, surface.xyz, previousSurface.xyz, surfaceNormal, newDiffuseLighting, randomScalar,
+                accumulateLighting(params, thread.xy, lane.xy, surface.xyz, previousSurface.xyz, surfaceNormal, newDiffuseLighting, randomScalar,
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
                     outShortRangeAO, shortRangeAOSharedCoord, validReconstruction,
 #endif
@@ -939,7 +981,9 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         float4 sceneColor = float4(scene.rgb + sceneIndirect, scene.a);
         // UE 5.7.4 ScreenSpaceRayTracingInput extracts resolved color and depth before specular reflection composite.
         if (params.publishScreenTraceHistory != 0u) {
-            resolveUniform(params.screenHistoryDepth)[thread.xy] = resolveUniform(params.sceneDepth).Load(texel);
+            float depthOut = (params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u
+                ? rawSceneDepth : resolveUniform(params.sceneDepth).Load(texel);
+            resolveUniform(params.screenHistoryDepth)[thread.xy] = depthOut;
             resolveUniform(params.screenHistoryColor)[thread.xy] = float4(min(sceneColor.rgb, 65000.0f), sceneColor.a);
         }
 #if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
@@ -1001,7 +1045,9 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         float4 scene = resolveUniform(params.directColor).Load(texel);
         float4 sceneColor = float4(scene.rgb + sceneIndirect, scene.a);
         if (params.publishScreenTraceHistory != 0u) {
-            resolveUniform(params.screenHistoryDepth)[thread.xy] = resolveUniform(params.sceneDepth).Load(texel);
+            float depthOut = (params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u
+                ? rawSceneDepth : resolveUniform(params.sceneDepth).Load(texel);
+            resolveUniform(params.screenHistoryDepth)[thread.xy] = depthOut;
             resolveUniform(params.screenHistoryColor)[thread.xy] = float4(min(sceneColor.rgb, 65000.0f), sceneColor.a);
         }
 #if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
@@ -1026,8 +1072,9 @@ float historyFixNormalWeight(float3 centerNormal, float3 neighborNormal)
     return 1.0f - saturate(angleBetweenNormals);
 }
 
-void accumulateHistoryFixNeighbor(LumenHistoryFixParams params, uint2 viewSize, float4 centerSurface, float3 centerNormal,
-    float depthWeightScale, Texture2D<float4> tempDiffuse, Texture2D<float4> position, Texture2D<float4> normal,
+void accumulateHistoryFixNeighbor(LumenHistoryFixParams params, uint2 viewSize, ScreenTraceProjection fixProj,
+    float4 centerSurface, float3 centerNormal, float depthWeightScale, Texture2D<float4> tempDiffuse,
+    Texture2D<float4> position, Texture2D<float> sceneDepthTex, Texture2D<float4> normal,
     int2 neighborCoordInt, inout float3 diffuseSum,
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     Texture2D<float4> tempRoughSpecular, inout float3 roughSpecularSum,
@@ -1041,7 +1088,13 @@ void accumulateHistoryFixNeighbor(LumenHistoryFixParams params, uint2 viewSize, 
         return;
     }
     const int3 neighborTexel = int3(neighborCoordInt, 0);
-    const float4 neighborSurface = position.Load(neighborTexel);
+    float4 neighborSurface;
+    if (params.useSceneDepth != 0u) {
+        float dz = sceneDepthTex.Load(neighborTexel);
+        neighborSurface = dz > 0.0f ? lumenReconstructWorldPosition(fixProj, uint2(neighborCoordInt), dz) : 0.0f;
+    } else {
+        neighborSurface = position.Load(neighborTexel);
+    }
     if (neighborSurface.w <= 0.0f) {
         return;
     }
@@ -1118,6 +1171,7 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
     const int3 texel = int3(pixel, 0);
     Texture2D<float4> tempDiffuse = resolveUniform(params.tempDiffuse);
     Texture2D<float4> position = resolveUniform(params.position);
+    Texture2D<float> sceneDepthTex = resolveUniform(params.sceneDepth);
     Texture2D<float4> normal = resolveUniform(params.normal);
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     Texture2D<float4> tempRoughSpecular = resolveUniform(params.tempRoughSpecular);
@@ -1136,7 +1190,14 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
     uint packedShortRangeAO = tempShortRangeAO.Load(texel);
 #endif
 
-    const float4 centerSurface = position.Load(texel);
+    ScreenTraceProjection fixProj = makeScreenTraceProjection(params.currentCamera, params.currentJitter);
+    float4 centerSurface;
+    if (params.useSceneDepth != 0u) {
+        float dz = sceneDepthTex.Load(texel);
+        centerSurface = dz > 0.0f ? lumenReconstructWorldPosition(fixProj, pixel, dz) : 0.0f;
+    } else {
+        centerSurface = position.Load(texel);
+    }
     float disocclusionFactor = 0.0f;
     float numFramesAccumulated = 0.0f;
     if (centerSurface.w > 0.0f) {
@@ -1194,8 +1255,8 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
             float sinPhi, cosPhi;
             sincos(kLumenProbePi * e.y, sinPhi, cosPhi);
             const int2 offset = int2(round(float2(cosPhi, sinPhi) * sampleRadius));
-            accumulateHistoryFixNeighbor(params, viewSize, centerSurface, centerNormal, depthWeightScale,
-                tempDiffuse, position, normal, int2(pixel) + offset, diffuseSum,
+            accumulateHistoryFixNeighbor(params, viewSize, fixProj, centerSurface, centerNormal, depthWeightScale,
+                tempDiffuse, position, sceneDepthTex, normal, int2(pixel) + offset, diffuseSum,
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
                 tempRoughSpecular, roughSpecularSum,
 #endif
@@ -1203,8 +1264,8 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
                 tempShortRangeAO, shortRangeAOSum,
 #endif
                 weightSum);
-            accumulateHistoryFixNeighbor(params, viewSize, centerSurface, centerNormal, depthWeightScale,
-                tempDiffuse, position, normal, int2(pixel) - offset, diffuseSum,
+            accumulateHistoryFixNeighbor(params, viewSize, fixProj, centerSurface, centerNormal, depthWeightScale,
+                tempDiffuse, position, sceneDepthTex, normal, int2(pixel) - offset, diffuseSum,
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
                 tempRoughSpecular, roughSpecularSum,
 #endif

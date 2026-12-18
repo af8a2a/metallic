@@ -71,6 +71,16 @@ const bool kDeferredOpaquePrimary = false;
 #define METALLIC_DEFERRED_TERRAIN_ONLY 0
 #endif
 
+#ifndef METALLIC_DEFERRED_LUMEN_RECEIVERS
+#define METALLIC_DEFERRED_LUMEN_RECEIVERS 0
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_POSITION
+#define METALLIC_DEFERRED_LUMEN_POSITION METALLIC_DEFERRED_LUMEN_RECEIVERS
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_DIFFUSE
+#define METALLIC_DEFERRED_LUMEN_DIFFUSE METALLIC_DEFERRED_LUMEN_RECEIVERS
+#endif
+
 import VisibilityBufferLighting;
 using Metallic.VisibilityLighting;
 
@@ -167,9 +177,13 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
 #endif
     if (kExportLumenReceivers) {
         let resources = getSceneResourceParameters();
+#if METALLIC_DEFERRED_LUMEN_POSITION
         resolveUniform(resources.positionCurrent)[pixel] = receiver.positionAndDepth;
+#endif
         resolveUniform(resources.normalCurrent)[pixel] = float4(receiver.normal, 0.0f);
+#if METALLIC_DEFERRED_LUMEN_DIFFUSE
         resolveUniform(resources.baseColorMetalness)[pixel] = float4(receiver.diffuse, 0.0f);
+#endif
 #if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
         resolveUniform(resources.noisyDiffuse)[pixel] = float4(receiver.diffuseAlbedo, receiver.positionAndDepth.w > 0.0f ? 1.0f : 0.0f);
 #endif

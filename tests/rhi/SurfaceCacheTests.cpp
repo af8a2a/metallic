@@ -10385,10 +10385,15 @@ public:
             }
             const auto* stNode = sampleGraph.findNode("ScreenTrace");
             const auto* reflNode = sampleGraph.findNode("Reflections");
+            const auto* defNode = sampleGraph.findNode("Deferred");
             if (!stNode || !stNode->properties.value("zeroCopyHistory", false) ||
-                !reflNode || reflNode->properties.value("screenTraceHistoryProducer", std::string{}) != "Temporal") {
+                !reflNode || reflNode->properties.value("screenTraceHistoryProducer", std::string{}) != "Temporal" ||
+                !reflNode->properties.value("fastHardwarePath", false) ||
+                !defNode || defNode->properties.value("exportLumenPosition", true) ||
+                defNode->properties.value("exportLumenDiffuse", true) ||
+                defNode->properties.value("exportLumenPreviousPosition", false)) {
                 return RHITestResult::fail(
-                    "sponza_technology_showcase_hwrt must enable ScreenTrace zeroCopyHistory and Reflections screenTraceHistoryProducer");
+                    "sponza_technology_showcase_hwrt must enable Wave E4/F (zeroCopyHistory, fastHardwarePath, and slimmed Deferred Lumen G-Buffer)");
             }
             bool hasAsEdge = false;
             for (const auto& e : sampleGraph.edges()) {
@@ -10472,6 +10477,20 @@ public:
             if (badExecutor.compile(gpu, badGraph, 128, 128, badLog)) {
                 return RHITestResult::fail(
                     "LumenScreenTraceSetupPass unexpectedly accepted zeroCopyHistory=true with historySource=deferred");
+            }
+        }
+        {
+            RenderGraph badGraph;
+            std::string badLog;
+            if (!badGraph.addNode("LumenReflectionPass", "BadFastRefl",
+                    {{"hardwareRayTracing", false}, {"classifiedTracing", true}, {"traceOnly", true}, {"fastHardwarePath", true}}) ||
+                !badGraph.markOutput("BadFastRefl.bilateralReflections")) {
+                return RHITestResult::fail("Could not construct invalid fastHardwarePath test graph");
+            }
+            RenderGraphExecutor badExecutor;
+            if (badExecutor.compile(gpu, badGraph, 128, 128, badLog)) {
+                return RHITestResult::fail(
+                    "LumenReflectionPass unexpectedly accepted fastHardwarePath=true with hardwareRayTracing=false");
             }
         }
 

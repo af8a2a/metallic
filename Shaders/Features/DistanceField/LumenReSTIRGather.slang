@@ -27,12 +27,14 @@ using Metallic.Lumen;
 using Metallic.Interop.NRDEncoding;
 #endif
 
-static const uint kRestirTraceFlagHasWRC      = 1u << 0u;
-static const uint kRestirTraceFlagHeightFog   = 1u << 1u;
+static const uint kRestirTraceFlagHasWRC        = 1u << 0u;
+static const uint kRestirTraceFlagHeightFog     = 1u << 1u;
+static const uint kRestirTraceFlagUseSceneDepth = 1u << 2u;
 
-static const uint kRestirTemporalFlagHistoryValid   = 1u << 0u;
-static const uint kRestirTemporalFlagHasPrevPos     = 1u << 1u;
-static const uint kRestirTemporalFlagEnabled        = 1u << 2u;
+static const uint kRestirTemporalFlagHistoryValid     = 1u << 0u;
+static const uint kRestirTemporalFlagHasPrevPos       = 1u << 1u;
+static const uint kRestirTemporalFlagEnabled          = 1u << 2u;
+static const uint kRestirTemporalFlagUseMotionVectors = 1u << 3u;
 
 static const uint kRestirVisibilityNone       = 0u;
 static const uint kRestirVisibilityScreenHZB  = 1u;
@@ -52,6 +54,8 @@ static const uint kRestirUpsampleFlagHasPrevPos       = 1u << 5u;
 static const uint kRestirUpsampleFlagHistoryValid     = 1u << 6u;
 static const uint kRestirUpsampleFlagWriteColor       = 1u << 7u;
 static const uint kRestirUpsampleFlagWriteDiffuse     = 1u << 8u;
+static const uint kRestirUpsampleFlagUseSceneDepth    = 1u << 9u;
+static const uint kRestirUpsampleFlagUseMotionVectors = 1u << 10u;
 
 static const float kRestirDisocclusionVarianceCap = 0.9f;
 
@@ -223,6 +227,10 @@ struct LumenReSTIRInitialSampleParams
     float maxRayIntensity;
     float rayBias;
     float minSurfaceCacheDistance;
+    ResourceHandle<Texture2D<float>> sceneDepth;
+    ResourceHandle<StructuredBuffer<ViewConstants>> view;
+    uint initPad0;
+    uint initPad1;
 #if defined(METALLIC_LUMEN_RESTIR_HWRT_MATERIAL)
     LumenHardwareMaterialBindings hwMaterial;
 #endif
@@ -287,7 +295,7 @@ struct LumenReSTIRTemporalResampleParams
     float planeErrorThreshold;
     float normalDotThreshold;
     float globalLightingFastUpdate;
-    uint padding0;
+    ResourceHandle<Texture2D<float2>> motionVectors;
     uint padding1;
     uint padding2;
 };
@@ -369,8 +377,8 @@ struct LumenReSTIRUpsampleParams
     float depthWeightScale;
     float normalWeightPower;
     float maxRayIntensity;
-    uint padding0;
-    uint padding1;
+    ResourceHandle<Texture2D<float>> sceneDepth;
+    ResourceHandle<Texture2D<float2>> motionVectors;
     uint padding2;
 #if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
     ResourceHandle<Texture2D<float4>> previousPosition;
@@ -628,7 +636,19 @@ void lumenReSTIRInitialSampleMain(uint3 thread : SV_DispatchThreadID, uint group
         const uint2 screenCoord = restirScreenCoordFromReservoir(
             reservoirCoord, params.temporalIndex, params.downsampleFactor, viewSize);
 
-        float4 receiverPos = resolveUniform(params.position).Load(int3(screenCoord, 0));
+        float4 receiverPos;
+        if ((params.flags & kRestirTraceFlagUseSceneDepth) != 0u) {
+            float deviceZ = resolveUniform(params.sceneDepth).Load(int3(screenCoord, 0));
+            if (deviceZ > 0.0f) {
+                ViewConstants view = resolveUniform(params.view)[0];
+                ScreenTraceProjection proj = makeScreenTraceProjection(view.current, view.jitter.xy);
+                receiverPos = lumenReconstructWorldPosition(proj, screenCoord, deviceZ);
+            } else {
+                receiverPos = 0.0f;
+            }
+        } else {
+            receiverPos = resolveUniform(params.position).Load(int3(screenCoord, 0));
+        }
         RWTexture2D<uint2> outDownGeom = resolveUniform(params.outDownsampledGeom);
         RWTexture2D<uint4> outGeom = resolveUniform(params.outReservoirGeom);
         RWTexture2D<float4> outRad = resolveUniform(params.outReservoirRadiance);
@@ -845,32 +865,40 @@ void lumenReSTIRTemporalResampleMain(uint3 thread : SV_DispatchThreadID)
     const uint2 screenCoord = restirScreenCoordFromReservoir(
         reservoirCoord, params.temporalIndex, params.downsampleFactor, viewSize);
 
-    float3 prevWorldPos = currWorldPos;
-    bool prevPosValid = true;
-    if ((params.flags & kRestirTemporalFlagHasPrevPos) != 0u) {
-        float4 prevSurf = resolveUniform(params.previousPosition).Load(int3(screenCoord, 0));
-        if (prevSurf.w > 0.0f) {
-            prevWorldPos = prevSurf.xyz;
-        } else {
-            prevPosValid = false;
-        }
-    }
-
-    if (!prevPosValid) {
-        storeRestirReservoir(outGeom, outRad, reservoirCoord, initR);
-        return;
-    }
-
     ViewCameraConstants prevCam = view.previous;
     float3 prevForward = ScenePath.cameraForwardFrom(prevCam.eye, prevCam.center);
-    float reprojectedDepth = dot(prevWorldPos - prevCam.eye.xyz, prevForward);
+    float3 prevWorldPos = currWorldPos;
+    float reprojectedDepth = 0.0f;
+    float2 historyUV = 0.0f;
+    bool projected = false;
 
-    float2 historyUV;
-    bool projected = reprojectedDepth >= prevCam.clipOrtho.x && reprojectedDepth <= prevCam.clipOrtho.y &&
-        ScenePath.projectWorldToUv(prevWorldPos, prevCam.eye, prevCam.center,
-            prevCam.upProjection, prevCam.viewport, prevCam.clipOrtho, historyUV);
-    if (projected) {
-        historyUV -= view.jitter.zw / float2(viewSize);
+    if ((params.flags & kRestirTemporalFlagUseMotionVectors) != 0u) {
+        if (view.frame.y != 0u) {
+            float2 mv = resolveUniform(params.motionVectors).Load(int3(screenCoord, 0));
+            float2 currJitteredUV = (float2(screenCoord) + 0.5f + view.jitter.xy) / float2(viewSize);
+            historyUV = currJitteredUV + mv - view.jitter.zw / float2(viewSize);
+            reprojectedDepth = dot(currWorldPos - prevCam.eye.xyz, prevForward);
+            projected = reprojectedDepth >= prevCam.clipOrtho.x && reprojectedDepth <= prevCam.clipOrtho.y;
+        }
+    } else {
+        bool prevPosValid = true;
+        if ((params.flags & kRestirTemporalFlagHasPrevPos) != 0u) {
+            float4 prevSurf = resolveUniform(params.previousPosition).Load(int3(screenCoord, 0));
+            if (prevSurf.w > 0.0f) {
+                prevWorldPos = prevSurf.xyz;
+            } else {
+                prevPosValid = false;
+            }
+        }
+        if (prevPosValid) {
+            reprojectedDepth = dot(prevWorldPos - prevCam.eye.xyz, prevForward);
+            projected = reprojectedDepth >= prevCam.clipOrtho.x && reprojectedDepth <= prevCam.clipOrtho.y &&
+                ScenePath.projectWorldToUv(prevWorldPos, prevCam.eye, prevCam.center,
+                    prevCam.upProjection, prevCam.viewport, prevCam.clipOrtho, historyUV);
+            if (projected) {
+                historyUV -= view.jitter.zw / float2(viewSize);
+            }
+        }
     }
 
     if (!projected || any(historyUV < 0.0f) || any(historyUV > 1.0f)) {
@@ -1507,7 +1535,17 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
     const uint2 resSize = uint2(params.reservoirWidth, params.reservoirHeight);
 
     const int3 texel = int3(pixel, 0);
-    float4 receiverPos = resolveUniform(params.position).Load(texel);
+    const bool useSceneDepth = (params.flags & kRestirUpsampleFlagUseSceneDepth) != 0u;
+    float deviceZ = 0.0f;
+    float4 receiverPos = 0.0f;
+    bool isSky = false;
+    if (useSceneDepth) {
+        deviceZ = resolveUniform(params.sceneDepth).Load(texel);
+        isSky = deviceZ <= 0.0f;
+    } else {
+        receiverPos = resolveUniform(params.position).Load(texel);
+        isSky = receiverPos.w <= 0.0f;
+    }
 
 #if defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_IRRADIANCE)
     const bool writeIrradiance = METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_IRRADIANCE != 0;
@@ -1545,7 +1583,7 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
     const bool writeDiffuse = (params.flags & kRestirUpsampleFlagWriteDiffuse) != 0u;
 #endif
 
-    if (receiverPos.w <= 0.0f) {
+    if (isSky) {
         if (writeDiffuse) {
             resolveUniform(params.outIndirectDiffuse)[pixel] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
@@ -1578,6 +1616,13 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
     ScreenTraceProjection currProj = makeScreenTraceProjection(view.current, view.jitter.xy);
     RestirScreenToWorldBasis currBasis = makeRestirScreenToWorldBasis(
         currProj, view.jitter.xy, view.current.viewport.yz, params.temporalIndex, params.downsampleFactor, viewSize);
+    if (useSceneDepth) {
+        const float depth = screenTraceConvertFromDeviceZ(currProj, deviceZ);
+        const float3 pos = currBasis.orthographic
+            ? (currBasis.orthoOrigin + float(pixel.x) * currBasis.stepX + float(pixel.y) * currBasis.stepY + currBasis.baseDir * depth)
+            : (currBasis.eye + (currBasis.baseDir + float(pixel.x) * currBasis.stepX + float(pixel.y) * currBasis.stepY) * depth);
+        receiverPos = float4(pos, depth);
+    }
 
     Texture2D<uint4> geomTex = resolveUniform(params.reservoirGeom);
     Texture2D<float4> radTex = resolveUniform(params.reservoirRadiance);
@@ -1918,14 +1963,18 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
 
     float2 nrdMv = float2(0.0f, 0.0f);
     if ((params.flags & kRestirUpsampleFlagHistoryValid) != 0u) {
-        float3 motionWorldPos = receiverPos.xyz;
-        if ((params.flags & kRestirUpsampleFlagHasPrevPos) != 0u) {
-            float4 prevSurf = resolveUniform(params.previousPosition).Load(texel);
-            if (prevSurf.w > 0.5f) {
-                motionWorldPos = prevSurf.xyz;
+        if ((params.flags & kRestirUpsampleFlagUseMotionVectors) != 0u) {
+            nrdMv = resolveUniform(params.motionVectors).Load(texel);
+        } else {
+            float3 motionWorldPos = receiverPos.xyz;
+            if ((params.flags & kRestirUpsampleFlagHasPrevPos) != 0u) {
+                float4 prevSurf = resolveUniform(params.previousPosition).Load(texel);
+                if (prevSurf.w > 0.5f) {
+                    motionWorldPos = prevSurf.xyz;
+                }
             }
+            nrdMv = ScenePath.motionVectorToPrevious(motionWorldPos, float2(pixel) + 0.5f, view);
         }
-        nrdMv = ScenePath.motionVectorToPrevious(motionWorldPos, float2(pixel) + 0.5f, view);
         if (!all(isfinite(nrdMv))) {
             nrdMv = float2(0.0f, 0.0f);
         }

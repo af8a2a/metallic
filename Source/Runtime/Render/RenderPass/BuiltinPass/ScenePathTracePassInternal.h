@@ -138,26 +138,27 @@ struct LumenReceiverOutput {
     Format format;
     ComputeResourceMember member;
     const char* optIn = nullptr;
+    bool defaultEnabled = true;
 };
 constexpr LumenReceiverOutput kLumenReceiverOutputs[] = {
     {"lumenPosition", "World position and positive linear view depth", Format::RGBA32Sfloat,
-        METALLIC_RESOURCE_MEMBER(SceneResourceParameters, positionCurrent)},
+        METALLIC_RESOURCE_MEMBER(SceneResourceParameters, positionCurrent), "exportLumenPosition", true},
     {"lumenNormal", "World shading normal", Format::RGBA16Sfloat,
         METALLIC_RESOURCE_MEMBER(SceneResourceParameters, normalCurrent)},
     {"lumenDiffuse", "Diffuse response including material occlusion and view transmittance", Format::RGBA16Sfloat,
-        METALLIC_RESOURCE_MEMBER(SceneResourceParameters, baseColorMetalness)},
+        METALLIC_RESOURCE_MEMBER(SceneResourceParameters, baseColorMetalness), "exportLumenDiffuse", true},
     {"lumenDiffuseAlbedo", "Unoccluded diffuse response and receiver validity", Format::RGBA16Sfloat,
-        METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisyDiffuse), "exportLumenDiffuseAlbedo"},
+        METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisyDiffuse), "exportLumenDiffuseAlbedo", false},
     {"lumenPreviousPosition", "Previous world position of the current receiver and validity",
-        Format::RGBA32Sfloat, METALLIC_RESOURCE_MEMBER(SceneResourceParameters, positionPrevious), "exportLumenPreviousPosition"},
+        Format::RGBA32Sfloat, METALLIC_RESOURCE_MEMBER(SceneResourceParameters, positionPrevious), "exportLumenPreviousPosition", false},
     {"lumenSpecular", "Integrated single-lobe specular response and perceptual roughness",
-        Format::RGBA16Sfloat, METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisySpecular), "exportLumenSpecular"},
+        Format::RGBA16Sfloat, METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisySpecular), "exportLumenSpecular", false},
 };
 
 auto lumenReceiverOutputs(const RenderGraphProperties& properties)
 {
     return std::span{kLumenReceiverOutputs} | std::views::filter([&properties](const LumenReceiverOutput& output) {
-        return output.optIn == nullptr || boolProperty(&properties, output.optIn, false);
+        return output.optIn == nullptr || boolProperty(&properties, output.optIn, output.defaultEnabled);
     });
 }
 constexpr uint32_t kOpenPBRLut2DCount = 6;
@@ -963,6 +964,8 @@ private:
     bool compiledTerrainVirtualTextureCompression_ = false;
     bool compiledExportUpscalerGuides_ = false;
     bool compiledExportLumenReceivers_ = false;
+    bool compiledExportLumenPosition_ = true;
+    bool compiledExportLumenDiffuse_ = true;
     bool compiledExportSubsurfaceBuffers_ = false;
     bool compiledShadeOitAlphaBlend_ = false;
     bool compiledExportToonSurfaceMask_ = false;

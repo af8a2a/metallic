@@ -22,6 +22,12 @@ using Metallic.VisibilityView;
 #ifndef METALLIC_DEFERRED_LUMEN_RECEIVERS
 #define METALLIC_DEFERRED_LUMEN_RECEIVERS 0
 #endif
+#ifndef METALLIC_DEFERRED_LUMEN_POSITION
+#define METALLIC_DEFERRED_LUMEN_POSITION METALLIC_DEFERRED_LUMEN_RECEIVERS
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_DIFFUSE
+#define METALLIC_DEFERRED_LUMEN_DIFFUSE METALLIC_DEFERRED_LUMEN_RECEIVERS
+#endif
 #ifndef METALLIC_DEFERRED_LUMEN_SPECULAR
 #define METALLIC_DEFERRED_LUMEN_SPECULAR 0
 #endif
@@ -56,9 +62,9 @@ void visibilityBufferAerialCompositeMain(uint3 dispatchId : SV_DispatchThreadID)
     if (gAerialVisibility.Load(int3(pixel, 0)) == 0u) { return; }
     float depth = gAerialVisibilityDepth.Load(int3(pixel, 0));
     if (depth <= 0.0f) { return; }
-#if METALLIC_DEFERRED_LUMEN_RECEIVERS
-    let lumenResources = getSceneResourceParameters();
-    if (resolveUniform(lumenResources.positionCurrent)[pixel].w <= 0.0f) { return; }
+#if METALLIC_DEFERRED_LUMEN_RECEIVERS && METALLIC_DEFERRED_LUMEN_POSITION
+    let lumenPosResources = getSceneResourceParameters();
+    if (resolveUniform(lumenPosResources.positionCurrent)[pixel].w <= 0.0f) { return; }
 #endif
 
     let resources = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
@@ -82,10 +88,13 @@ void visibilityBufferAerialCompositeMain(uint3 dispatchId : SV_DispatchThreadID)
         (push.deferredSettings & kSceneDeferredIndependentViewClouds) == 0u);
 #endif
 
-#if METALLIC_DEFERRED_LUMEN_RECEIVERS
+#if METALLIC_DEFERRED_LUMEN_RECEIVERS && (METALLIC_DEFERRED_LUMEN_DIFFUSE || METALLIC_DEFERRED_LUMEN_SPECULAR)
+    let lumenResources = getSceneResourceParameters();
+#if METALLIC_DEFERRED_LUMEN_DIFFUSE
     let diffuseTex = resolveUniform(lumenResources.baseColorMetalness);
     float4 diffuseVal = diffuseTex[pixel];
     diffuseTex[pixel] = float4(diffuseVal.rgb * segment.transmittance, diffuseVal.a);
+#endif
 #if METALLIC_DEFERRED_LUMEN_SPECULAR
     let specTex = resolveUniform(lumenResources.noisySpecular);
     float4 specVal = specTex[pixel];

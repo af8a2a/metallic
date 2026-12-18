@@ -521,6 +521,8 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
             compiledTerrainVirtualTextureCompression_ != usesTerrainVirtualTextureCompression() ||
             compiledExportUpscalerGuides_ != boolProperty(properties(), "exportUpscalerGuides", false) ||
             compiledExportLumenReceivers_ != boolProperty(properties(), "exportLumenReceivers", false) ||
+            compiledExportLumenPosition_ != boolProperty(properties(), "exportLumenPosition", true) ||
+            compiledExportLumenDiffuse_ != boolProperty(properties(), "exportLumenDiffuse", true) ||
             compiledExportSubsurfaceBuffers_ != boolProperty(properties(), "exportSubsurfaceBuffers", false) ||
             compiledShadeOitAlphaBlend_ != boolProperty(properties(), "shadeOitAlphaBlend", false) ||
             compiledExportToonSurfaceMask_ != boolProperty(properties(), "exportToonSurfaceMask", false) ||

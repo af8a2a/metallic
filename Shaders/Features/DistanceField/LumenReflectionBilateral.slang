@@ -4,6 +4,7 @@ import ShaderCore;
 import ParameterRoot;
 import LumenProbeMath;
 import LumenReflectionSampling;
+import LumenScreenTrace;
 
 using Metallic;
 using Metallic.Lumen;
@@ -17,12 +18,20 @@ struct LumenReflectionBilateralParams
     uint width, height, frameIndex;
     ResourceHandle<Texture2D<float2>> blueNoise;
     float globalLightingFastUpdate;
+    float2 currentJitter;
+    ResourceHandle<Texture2D<float>> sceneDepth;
+    float maxRoughness;
+    uint fastFlags; // bit 0: useSceneDepth, bit 1: fastPath
+    uint biPad0, biPad1, biPad2;
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
     ResourceHandle<StructuredBuffer<uint>> activeTiles, workCounts;
     uint maxDispatchX;
-    uint tiledPad0;
+    uint countOffset;
 #endif
 };
+
+static const uint kReflectionBilateralUseSceneDepth = 1u << 0u;
+static const uint kReflectionBilateralFastPath      = 1u << 1u;
 
 static const uint kReflectionBilateralNumSamples = 4u;
 static const float kReflectionBilateralKernelRadius = 8.0f;
@@ -69,7 +78,7 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID, uint3 grou
 {
     LumenReflectionBilateralParams params = getParameters<LumenReflectionBilateralParams>();
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_DENOISE)
-    const uint tileCount = resolveUniform(params.workCounts)[0u];
+    const uint tileCount = resolveUniform(params.workCounts)[params.countOffset];
     const uint tileIndex = group.y * min(tileCount, params.maxDispatchX) + group.x;
     if (tileIndex >= tileCount) { return; }
     const uint tile = resolveUniform(params.activeTiles)[tileIndex];
@@ -83,11 +92,13 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID, uint3 grou
     let lightingAndMoment = resolveUniform(params.currentLighting);
     float4 center = lightingAndMoment.Load(int3(pixel, 0));
     float3 specularLighting = center.rgb;
-    if (isReflectionLightingValid(specularLighting)) {
+    const bool validCenter = isReflectionLightingValid(specularLighting);
+    float roughness = 1.0f;
+    if (validCenter) {
         center.rgb = reflectionRGBToDenoiserSpace(center.rgb);
         float centerLuminance = WorkingColor.luminance(center.rgb);
         float centerStdDev = sqrt(max(center.w - centerLuminance * centerLuminance, 0.0f));
-        float roughness = resolveUniform(params.specular).Load(int3(pixel, 0)).w;
+        roughness = resolveUniform(params.specular).Load(int3(pixel, 0)).w;
 
         float disocclusionFactor = 0.0f;
         float numFramesAccumulated = resolveUniform(params.currentAge).Load(int3(pixel, 0)) * 32.0f;
@@ -112,8 +123,13 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID, uint3 grou
             // center self-duplication or 2x2 grid imprinting.
             float2 blueNoise = lumenProbeBlueNoiseVec2(resolveUniform(params.blueNoise), pixel, params.frameIndex);
             let positions = resolveUniform(params.position);
+            let sceneDepthTex = resolveUniform(params.sceneDepth);
             let normals = resolveUniform(params.normal);
-            float4 position = positions.Load(int3(pixel, 0));
+            const bool useSceneDepth = (params.fastFlags & kReflectionBilateralUseSceneDepth) != 0u;
+            const ScreenTraceProjection biProj = makeScreenTraceProjection(params.camera, params.currentJitter);
+            float4 position = useSceneDepth
+                ? lumenReconstructWorldPosition(biProj, pixel, sceneDepthTex.Load(int3(pixel, 0)))
+                : positions.Load(int3(pixel, 0));
             float3 normal = normalize(normals.Load(int3(pixel, 0)).xyz);
             float3 translatedWorldPosition = position.xyz - params.camera.eye.xyz;
             float4 scenePlane = float4(normal, dot(translatedWorldPosition, normal));
@@ -132,7 +148,10 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID, uint3 grou
                     if (all(neighborPixel >= 0) && all(neighborPixel < int2(extent)) && any(neighborPixel != int2(pixel))) {
                         float3 neighborLighting = lightingAndMoment.Load(int3(neighborPixel, 0)).rgb;
                         if (isReflectionLightingValid(neighborLighting)) {
-                            float3 neighborTranslatedWorldPosition = positions.Load(int3(neighborPixel, 0)).xyz - params.camera.eye.xyz;
+                            float3 neighborPos = useSceneDepth
+                                ? lumenReconstructWorldPosition(biProj, uint2(neighborPixel), sceneDepthTex.Load(int3(neighborPixel, 0))).xyz
+                                : positions.Load(int3(neighborPixel, 0)).xyz;
+                            float3 neighborTranslatedWorldPosition = neighborPos - params.camera.eye.xyz;
                             float planeDistance = abs(dot(float4(neighborTranslatedWorldPosition, -1.0f), scenePlane));
                             float relativeDepthDifference = planeDistance / position.w;
                             float depthWeight = exp2(-kReflectionBilateralDepthWeightScale *
@@ -162,6 +181,8 @@ void lumenReflectionBilateralMain(uint3 thread : SV_DispatchThreadID, uint3 grou
         specularLighting = reflectionDenoiserSpaceToRGB(specularLighting);
     }
 
-    float fade = resolveUniform(params.temporalReflections).Load(int3(pixel, 0)).a;
+    float fade = (params.fastFlags & kReflectionBilateralFastPath) != 0u
+        ? (validCenter ? reflectionRoughnessFade(params.maxRoughness, roughness) : 0.0f)
+        : resolveUniform(params.temporalReflections).Load(int3(pixel, 0)).a;
     resolveUniform(params.bilateralReflections)[pixel] = float4(specularLighting, fade);
 }

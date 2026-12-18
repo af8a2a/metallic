@@ -198,6 +198,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     }
 
     const bool exportLumenReceivers = visibilityDeferred_ && boolProperty(properties(), "exportLumenReceivers", false);
+    const bool exportLumenPosition = exportLumenReceivers && boolProperty(properties(), "exportLumenPosition", true);
+    const bool exportLumenDiffuse = exportLumenReceivers && boolProperty(properties(), "exportLumenDiffuse", true);
     const bool exportSubsurfaceBuffers = visibilityDeferred_ && boolProperty(properties(), "exportSubsurfaceBuffers", false);
     const bool retainEnvironmentDiffuse = visibilityDeferred_ && boolProperty(properties(), "retainEnvironmentDiffuse", false);
     const bool exportLumenPreviousPosition = visibilityDeferred_ && boolProperty(properties(), "exportLumenPreviousPosition", false);
@@ -258,6 +260,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         "|terrainVirtualTextureCompression=" + (usesTerrainVirtualTextureCompression() ? "1" : "0") +
         "|upscalerGuides=" + (boolProperty(properties(), "exportUpscalerGuides", false) ? "1" : "0") +
         (exportLumenReceivers ? "|lumenReceivers=1" : "") +
+        (exportLumenReceivers && !exportLumenPosition ? "|lumenPosition=0" : "") +
+        (exportLumenReceivers && !exportLumenDiffuse ? "|lumenDiffuse=0" : "") +
         (exportSubsurfaceBuffers ? "|subsurfaceBuffers=1" : "") +
         (retainEnvironmentDiffuse ? "|retainEnvironmentDiffuse=1" : "") +
         (exportLumenPreviousPosition ? "|lumenPreviousPosition=1" : "") +
@@ -951,7 +955,11 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                 if (name == "METALLIC_OPENPBR_CUSTOM_LAYERS") { hasOpenPBRCustomLayersDefine = true; }
                 defines.push_back({name.c_str(), value.c_str()});
             }
-            if (exportLumenReceivers) { defines.push_back({"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"}); }
+            if (exportLumenReceivers) {
+                defines.push_back({"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"});
+                if (!exportLumenPosition) { defines.push_back({"METALLIC_DEFERRED_LUMEN_POSITION", "0"}); }
+                if (!exportLumenDiffuse) { defines.push_back({"METALLIC_DEFERRED_LUMEN_DIFFUSE", "0"}); }
+            }
             if (exportSubsurfaceBuffers) { defines.push_back({"METALLIC_DEFERRED_SUBSURFACE_BUFFERS", "1"}); }
             if (retainEnvironmentDiffuse) { defines.push_back({"METALLIC_DEFERRED_RETAIN_ENVIRONMENT_DIFFUSE", "1"}); }
             if (exportLumenPreviousPosition) { defines.push_back({"METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"}); }
@@ -1274,6 +1282,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     compiledProgramBinning_ = boolProperty(properties(), "programBinning", true);
     compiledExportUpscalerGuides_ = visibilityDeferred_ && boolProperty(properties(), "exportUpscalerGuides", false);
     compiledExportLumenReceivers_ = exportLumenReceivers;
+    compiledExportLumenPosition_ = boolProperty(properties(), "exportLumenPosition", true);
+    compiledExportLumenDiffuse_ = boolProperty(properties(), "exportLumenDiffuse", true);
     compiledExportSubsurfaceBuffers_ = exportSubsurfaceBuffers;
     compiledShadeOitAlphaBlend_ = visibilityDeferred_ && boolProperty(properties(), "shadeOitAlphaBlend", false);
     compiledExportToonSurfaceMask_ = visibilityDeferred_ && boolProperty(properties(), "exportToonSurfaceMask", false);
@@ -2181,7 +2191,11 @@ Result<> ScenePathTracePass::ensureDeferredDebugProgram(std::string& log)
     if (compiledStochasticFiltering_) {
         request.defines.emplace_back("METALLIC_DEFERRED_STOCHASTIC_FILTERING", "1");
     }
-    if (compiledExportLumenReceivers_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"); }
+    if (compiledExportLumenReceivers_) {
+        request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_RECEIVERS", "1");
+        if (!compiledExportLumenPosition_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_POSITION", "0"); }
+        if (!compiledExportLumenDiffuse_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_DIFFUSE", "0"); }
+    }
     if (compiledExportSubsurfaceBuffers_) { request.defines.emplace_back("METALLIC_DEFERRED_SUBSURFACE_BUFFERS", "1"); }
     if (compiledExportLumenPreviousPosition_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"); }
     if (compiledExportLumenSpecular_) { request.defines.emplace_back("METALLIC_DEFERRED_LUMEN_SPECULAR", "1"); }

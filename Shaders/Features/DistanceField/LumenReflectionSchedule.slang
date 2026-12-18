@@ -2,8 +2,10 @@ module LumenReflectionSchedule;
 
 import ShaderCore;
 import ParameterRoot;
+import LumenReflectionSampling;
 
 using Metallic;
+using Metallic.Lumen;
 
 struct LumenReflectionScheduleParams
 {
@@ -14,6 +16,11 @@ struct LumenReflectionScheduleParams
     uint width, height, maxDispatchX;
     float maxRoughness, meshSDFTraceDistance, cardTraceEndDistance, maxTraceDistance;
     ResourceHandle<Texture2D<float>> traceDepth;
+    ResourceHandle<Texture2D<float>> sceneDepth;
+    uint useSceneDepth, frameGen, fastStateWords;
+    ResourceHandle<RWStructuredBuffer<uint>> fastState, traceActiveTiles;
+    ResourceHandle<RWTexture2D<float4>> outputBilateralReflections, outputCurrentLighting;
+    ResourceHandle<RWTexture2D<float>> outputCurrentDepth;
 };
 
 static const uint kReflectionTileSize = 8u;
@@ -115,9 +122,13 @@ void lumenReflectionMarkTilesMain(uint3 group : SV_GroupID, uint3 thread : SV_Di
         // Match the existing Metallic full-resolution ray generation material adapter;
         // check specular/roughness before loading the 16-byte RGBA32F world position.
         const float fadeAlpha = saturate((params.maxRoughness - specular.w) * (1.0f / 0.1f));
-        if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f &&
-            resolveUniform(params.position).Load(int3(thread.xy, 0)).w > 0.0f) {
-            reflectionBit = kReflectionTileBit;
+        if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f) {
+            const float depthVal = params.useSceneDepth != 0u
+                ? resolveUniform(params.sceneDepth).Load(int3(thread.xy, 0))
+                : resolveUniform(params.position).Load(int3(thread.xy, 0)).w;
+            if (depthVal > 0.0f) {
+                reflectionBit = kReflectionTileBit;
+            }
         }
     }
 #if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
@@ -316,7 +327,9 @@ void lumenReflectionCompactRaysMain(uint3 group : SV_GroupID, uint index : SV_Gr
 #if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
             const float sceneDepth = resolveUniform(params.traceDepth).Load(int3(pixel, 0));
 #else
-            const float sceneDepth = resolveUniform(params.position).Load(int3(pixel, 0)).w;
+            const float sceneDepth = params.useSceneDepth != 0u
+                ? resolveUniform(params.sceneDepth).Load(int3(pixel, 0))
+                : resolveUniform(params.position).Load(int3(pixel, 0)).w;
 #endif
 #if defined(METALLIC_LUMEN_REFLECTION_COMPACT_DETAIL)
             if (sceneDepth > 0.0f && sceneDepth < params.cardTraceEndDistance) {
@@ -404,4 +417,127 @@ void lumenReflectionSetupGDFArgsMain()
     let params = getParameters<LumenReflectionScheduleParams>();
     const uint rays = resolveUniform(params.workCounts)[kGDFRayCount];
     writeReflectionScheduleArgs(resolveUniform(params.indirectArgs), kGDFRayArgs, (rays + 63u) / 64u, params.maxDispatchX);
+}
+
+// Wave F3: One-time initialization of each 4-slot fastState ring buffer (frames 0..3 only).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lumenReflectionFastInitMain(uint3 thread : SV_DispatchThreadID)
+{
+    let params = getParameters<LumenReflectionScheduleParams>();
+    if (thread.x < params.fastStateWords) {
+        resolveUniform(params.fastState)[thread.x] = 0u;
+    }
+}
+
+// Wave F3: Single-pass tile classification + half-res trace tile claim + in-place inactive clear.
+[shader("compute")]
+[numthreads(kReflectionTileSize, kReflectionTileSize, 1)]
+void lumenReflectionClassifyFastMain(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    let params = getParameters<LumenReflectionScheduleParams>();
+    const uint2 extent = uint2(params.width, params.height);
+    const bool inBounds = all(thread.xy < extent);
+    uint reflectionBit = 0u;
+    if (inBounds) {
+        const float4 specular = resolveUniform(params.specular).Load(int3(thread.xy, 0));
+        const float fadeAlpha = saturate((params.maxRoughness - specular.w) * (1.0f / 0.1f));
+        if (any(specular.xyz > 0.0f) && fadeAlpha > 0.0f) {
+            const float depthVal = params.useSceneDepth != 0u
+                ? resolveUniform(params.sceneDepth).Load(int3(thread.xy, 0))
+                : resolveUniform(params.position).Load(int3(thread.xy, 0)).w;
+            if (depthVal > 0.0f) {
+                reflectionBit = kReflectionTileBit;
+            }
+        }
+    }
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE > 0
+    reflectionBit = WaveActiveBitOr(reflectionBit);
+#if METALLIC_LUMEN_REFLECTION_WAVE_OP_SIZE < 64
+    if (WaveGetLaneCount() < kReflectionTilePixels) {
+        if (index == 0u) { sharedReflectionTileMask = 0u; }
+        GroupMemoryBarrierWithGroupSync();
+        if (WaveIsFirstLane()) { InterlockedOr(sharedReflectionTileMask, reflectionBit); }
+        GroupMemoryBarrierWithGroupSync();
+        reflectionBit = sharedReflectionTileMask;
+    }
+#endif
+#else
+    sharedReflectionTileMask[index] = reflectionBit;
+    [unroll]
+    for (uint offset = kReflectionTilePixels / 2u; offset > 0u; offset >>= 1u) {
+        GroupMemoryBarrierWithGroupSync();
+        if (index < offset) {
+            sharedReflectionTileMask[index] |= sharedReflectionTileMask[index + offset];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    reflectionBit = sharedReflectionTileMask[0];
+#endif
+    const uint tilesX = (params.width + kReflectionTileSize - 1u) / kReflectionTileSize;
+    if (index == 0u) {
+        resolveUniform(params.tileMask)[group.y * tilesX + group.x] = reflectionBit;
+        if (reflectionBit != 0u) {
+            let fastState = resolveUniform(params.fastState);
+            uint fullSlot = 0u;
+            InterlockedAdd(fastState[0u], 1u, fullSlot);
+            resolveUniform(params.activeTiles)[fullSlot] = packReflectionTile(group.xy);
+#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
+            const uint2 traceTile = group.xy >> 1u;
+            const uint traceTilesX = (tilesX + 1u) >> 1u;
+            uint prevGen = 0u;
+            InterlockedExchange(fastState[3u + traceTile.y * traceTilesX + traceTile.x], params.frameGen, prevGen);
+            if (prevGen != params.frameGen) {
+                uint traceSlot = 0u;
+                InterlockedAdd(fastState[1u], 1u, traceSlot);
+                resolveUniform(params.traceActiveTiles)[traceSlot] = packReflectionTile(traceTile);
+            }
+#endif
+        }
+    }
+    if (reflectionBit == 0u && inBounds) {
+        const float4 invalid = float4(kInvalidReflectionLighting, 0.0f);
+        resolveUniform(params.outputBilateralReflections)[thread.xy] = invalid;
+        resolveUniform(params.outputCurrentLighting)[thread.xy] = invalid;
+        resolveUniform(params.outputCurrentDepth)[thread.xy] = 0.0f;
+    }
+}
+
+// Wave F3: Build full-res and trace indirect args + persist counts, and self-reset fastState[0..2].
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void lumenReflectionSetupFastArgsMain()
+{
+    let params = getParameters<LumenReflectionScheduleParams>();
+    let fastState = resolveUniform(params.fastState);
+    let args = resolveUniform(params.indirectArgs);
+    let counts = resolveUniform(params.workCounts);
+    const uint fullCount = fastState[0u];
+#if defined(METALLIC_LUMEN_REFLECTION_DOWNSAMPLE_2X)
+    const uint traceCount = fastState[1u];
+#else
+    const uint traceCount = fullCount;
+#endif
+    writeReflectionScheduleArgs(args, 0u, fullCount, params.maxDispatchX);
+    writeReflectionScheduleArgs(args, 1u, traceCount, params.maxDispatchX);
+    counts[0u] = fullCount;
+    counts[1u] = traceCount;
+    fastState[0u] = 0u;
+    fastState[1u] = 0u;
+    fastState[2u] = 0u;
+}
+
+// Wave F3: Build compacted HWRT indirect args from inline screen-trace miss counter fastState[2].
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void lumenReflectionSetupFastHWRTArgsMain()
+{
+    let params = getParameters<LumenReflectionScheduleParams>();
+    let fastState = resolveUniform(params.fastState);
+    let args = resolveUniform(params.indirectArgs);
+    let counts = resolveUniform(params.workCounts);
+    const uint missRays = fastState[2u];
+    writeReflectionScheduleArgs(args, 2u, (missRays + 63u) / 64u, params.maxDispatchX);
+    counts[2u] = missRays;
+    fastState[2u] = 0u;
 }

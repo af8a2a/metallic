@@ -81,6 +81,17 @@ public float3 screenTraceScreenToWorld(ScreenTraceProjection view, float2 screen
     return view.eye + view.forward * sceneDepth + view.right * offset.x + view.up * offset.y;
 }
 
+public float4 lumenReconstructWorldPosition(ScreenTraceProjection view, uint2 pixel, float deviceZ)
+{
+    if (deviceZ <= 0.0f) {
+        return 0.0f;
+    }
+    float sceneDepth = screenTraceConvertFromDeviceZ(view, deviceZ);
+    float2 screenUV = (float2(pixel) + 0.5f) / view.extent;
+    float3 worldPosition = screenTraceScreenToWorld(view, (screenUV - 0.5f) * float2(2.0f, -2.0f), sceneDepth);
+    return float4(worldPosition, sceneDepth);
+}
+
 public float2 screenTraceScreenUV(float2 screenPosition)
 {
     return screenPosition * float2(0.5f, -0.5f) + 0.5f;

@@ -23,11 +23,13 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e030018ull;
-constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e030019ull;
+constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e030028ull;
+constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e030029ull;
 constexpr uint64_t kLumenTemporalRoughSpecularABIBit = 0x0000000000100000ull;
-constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03001aull;
-constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03001bull;
+constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03002aull;
+constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03002bull;
+constexpr uint32_t kLumenTemporalGeomUseSceneDepth = 1u << 0u;
+constexpr uint32_t kLumenTemporalGeomUseMotionVectors = 1u << 1u;
 constexpr uint32_t kHistoryFixMaxDispatchX = 65535u;
 constexpr float kDefaultReflectionMaxRoughness = 0.4f;
 
@@ -64,9 +66,11 @@ struct LumenTemporalGatherParams {
     uint32_t hasDiffuseAlbedo;
     ShaderSampledImage bilateralReflections, specular;
     float reflectionMaxRoughness;
-    uint32_t composePad0;
+    ShaderSampledImage motionVectors;
+    uint32_t geometryFlags;
+    uint32_t geomPad0, geomPad1, geomPad2;
 };
-static_assert(sizeof(LumenTemporalGatherParams) == 368 &&
+static_assert(sizeof(LumenTemporalGatherParams) == 384 &&
     offsetof(LumenTemporalGatherParams, maxFramesAccumulated) == 240 &&
     offsetof(LumenTemporalGatherParams, previousPosition) == 252 &&
     offsetof(LumenTemporalGatherParams, shortRangeAORaw) == 256 &&
@@ -81,15 +85,17 @@ static_assert(sizeof(LumenTemporalGatherParams) == 368 &&
     offsetof(LumenTemporalGatherParams, historyFixWorkCount) == 332 &&
     offsetof(LumenTemporalGatherParams, hasDiffuseAlbedo) == 348 &&
     offsetof(LumenTemporalGatherParams, bilateralReflections) == 352 &&
-    offsetof(LumenTemporalGatherParams, reflectionMaxRoughness) == 360);
+    offsetof(LumenTemporalGatherParams, reflectionMaxRoughness) == 360 &&
+    offsetof(LumenTemporalGatherParams, motionVectors) == 364 &&
+    offsetof(LumenTemporalGatherParams, geometryFlags) == 368);
 
 struct LumenTemporalRoughSpecularParams {
     LumenTemporalGatherParams base;
     ShaderSampledImage roughSpecular, previousRoughSpecular;
     ShaderStorageImage roughSpecularOutput, currentRoughSpecular;
 };
-static_assert(offsetof(LumenTemporalRoughSpecularParams, roughSpecular) == 368 &&
-    sizeof(LumenTemporalRoughSpecularParams) == 384);
+static_assert(offsetof(LumenTemporalRoughSpecularParams, roughSpecular) == 384 &&
+    sizeof(LumenTemporalRoughSpecularParams) == 400);
 
 struct LumenHistoryFixParams {
     ShaderSampledImage tempDiffuse, position, normal, directColor, indirectDiffuse;
@@ -108,9 +114,12 @@ struct LumenHistoryFixParams {
     uint32_t maxDispatchX;
     ShaderSampledImage bilateralReflections, specular;
     float reflectionMaxRoughness;
-    uint32_t composePad0;
+    uint32_t useSceneDepth;
+    ViewCameraConstants currentCamera;
+    float currentJitter[2];
+    uint32_t fixPad0, fixPad1;
 };
-static_assert(sizeof(LumenHistoryFixParams) == 144 &&
+static_assert(sizeof(LumenHistoryFixParams) == 240 &&
     offsetof(LumenHistoryFixParams, width) == 48 &&
     offsetof(LumenHistoryFixParams, maxFramesAccumulated) == 72 &&
     offsetof(LumenHistoryFixParams, tempShortRangeAO) == 88 &&
@@ -119,7 +128,8 @@ static_assert(sizeof(LumenHistoryFixParams) == 144 &&
     offsetof(LumenHistoryFixParams, historyFixWorkCount) == 112 &&
     offsetof(LumenHistoryFixParams, maxDispatchX) == 124 &&
     offsetof(LumenHistoryFixParams, bilateralReflections) == 128 &&
-    offsetof(LumenHistoryFixParams, reflectionMaxRoughness) == 136);
+    offsetof(LumenHistoryFixParams, reflectionMaxRoughness) == 136 &&
+    offsetof(LumenHistoryFixParams, currentCamera) == 144);
 
 struct LumenHistoryFixRoughSpecularParams {
     LumenHistoryFixParams base;
@@ -127,8 +137,8 @@ struct LumenHistoryFixRoughSpecularParams {
     ShaderStorageImage roughSpecularOutput, currentRoughSpecular;
     uint32_t padding1;
 };
-static_assert(offsetof(LumenHistoryFixRoughSpecularParams, tempRoughSpecular) == 144 &&
-    sizeof(LumenHistoryFixRoughSpecularParams) == 160);
+static_assert(offsetof(LumenHistoryFixRoughSpecularParams, tempRoughSpecular) == 240 &&
+    sizeof(LumenHistoryFixRoughSpecularParams) == 256);
 
 struct TemporalGatherHistoryContent {
     uint64_t reprojectionRevision = 0;
@@ -315,18 +325,25 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
     reflection.addTextureInput("currentIndirectDiffuse", shortRangeAO ? "Current unexposed irradiance over pi before receiver response" :
         "Current unexposed indirect diffuse (or pre-albedo irradiance over pi when diffuseAlbedo is wired)")
         .sampledRead().format = Format::RGBA16Sfloat;
-    reflection.addTextureInput("position", "Receiver world position and positive linear view depth")
-        .sampledRead().format = Format::RGBA32Sfloat;
+    reflection.addTextureInput("position", "Optional receiver world position and linear depth (alternative to sceneDepth)")
+        .sampledRead().setOptional().format = Format::RGBA32Sfloat;
     reflection.addTextureInput("normal", "Receiver shading normal").sampledRead().format = Format::RGBA16Sfloat;
     if (dynamicReprojection()) {
-        reflection.addTextureInput("previousPosition", "Previous world position of the current receiver and validity")
-            .sampledRead().format = Format::RGBA32Sfloat;
+        reflection.addTextureInput("previousPosition", "Optional previous world position of the current receiver and validity")
+            .sampledRead().setOptional().format = Format::RGBA32Sfloat;
+        reflection.addTextureInput("motionVectors", "Optional unjittered current-to-previous UV motion (replaces RGBA32F previousPosition)")
+            .sampledRead().setOptional().format = Format::RG16Sfloat;
     }
     reflection.addTextureInput("directColor", "Unexposed scene color before indirect diffuse")
         .sampledRead().format = Format::RGBA32Sfloat;
-    if (publishesScreenTraceHistory()) {
-        reflection.addTextureInput("sceneDepth", "Reversed-Z depth of the composited frame")
-            .sampledRead().format = Format::D32Sfloat;
+    {
+        auto& depth = reflection.addTextureInput("sceneDepth",
+            publishesScreenTraceHistory()
+                ? "Reversed-Z depth of the composited frame"
+                : "Optional reversed-Z scene depth (reconstructs world position without RGBA32F G-Buffer)")
+            .sampledRead();
+        depth.format = Format::D32Sfloat;
+        if (!publishesScreenTraceHistory()) { depth.setOptional(); }
     }
     if (shortRangeAO) {
         auto& aoRaw = reflection.addTextureInput("shortRangeAORaw", "Current half-resolution packed world-space bent normal")
@@ -386,7 +403,7 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
         auto& activeTiles = reflection.addBufferOutput("historyFixActiveTiles", "Packed coordinates of tiles needing HistoryFix")
             .buffer(tileCount * sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite().bufferLayout("u32")
             .transient(RenderGraphInitialization::FullOverwrite);
-        activeTiles.extentSourceInput = "position";
+        activeTiles.extentSourceInput = "normal";
         activeTiles.extentDivisor = 8u;
         reflection.addBufferOutput("historyFixDispatchArgs", "Indirect compute dispatch arguments for HistoryFix")
             .buffer(3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
@@ -729,10 +746,34 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     if (blueNoiseScalar_) {
         params.blueNoiseScalar = writer.sampledImageHandle(blueNoiseScalar_.get());
     }
+    const auto posInput = context.inputTexture("position");
+    const auto depthInput = context.inputTexture("sceneDepth");
+    if (!posInput.valid() && !depthInput.valid()) {
+        spdlog::error("LumenTemporalGatherPass requires either position or sceneDepth input");
+        return makeError(Error::InvalidArgument);
+    }
+    const bool useSceneDepth = !posInput.valid();
+    if (useSceneDepth && !view) {
+        spdlog::error("LumenTemporalGatherPass sceneDepth position reconstruction requires graph view constants");
+        return makeError(Error::InvalidArgument);
+    }
+    const auto prevPosInput = dynamic ? context.inputTexture("previousPosition") : decltype(posInput){};
+    const auto motionInput = dynamic ? context.inputTexture("motionVectors") : decltype(posInput){};
+    if (dynamic && !prevPosInput.valid() && !motionInput.valid()) {
+        spdlog::error("LumenTemporalGatherPass dynamicReprojection requires either previousPosition or motionVectors input");
+        return makeError(Error::InvalidArgument);
+    }
+    const bool useMotionVectors = dynamic && !prevPosInput.valid();
+
     params.indirectDiffuse = writer.sampledImageHandle(context.inputTexture("currentIndirectDiffuse").view());
-    params.position = writer.sampledImageHandle(context.inputTexture("position").view());
     params.normal = writer.sampledImageHandle(context.inputTexture("normal").view());
+    params.position = useSceneDepth ? params.normal : writer.sampledImageHandle(posInput.view());
+    if (depthInput.valid()) {
+        params.sceneDepth = writer.sampledImageHandle(depthInput.view());
+    }
     params.directColor = writer.sampledImageHandle(context.inputTexture("directColor").view());
+    params.geometryFlags = (useSceneDepth ? kLumenTemporalGeomUseSceneDepth : 0u) |
+        (useMotionVectors ? kLumenTemporalGeomUseMotionVectors : 0u);
     params.previousDiffuse = historyValid ? writer.sampledImageHandle(previousDiffuse.view) : params.indirectDiffuse;
     params.previousGeometry = historyValid ? writer.sampledImageHandle(previousGeometry.view) : ShaderSampledImage{};
     if (compiledExportDiagnostics_) {
@@ -761,7 +802,8 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     }
     using Access = RenderGraphResourceAccess;
     std::vector<RenderGraphStageUse> uses{
-        {"currentIndirectDiffuse", Access::TextureSampleRead}, {"position", Access::TextureSampleRead},
+        {"currentIndirectDiffuse", Access::TextureSampleRead},
+        {useSceneDepth ? "sceneDepth" : "position", Access::TextureSampleRead},
         {"normal", Access::TextureSampleRead}, {"directColor", Access::TextureSampleRead},
         {"color", Access::TextureStorageWrite},
         {"currentDiffuse", Access::TextureStorageWrite},
@@ -797,8 +839,13 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         }
     }
     if (dynamic) {
-        params.previousPosition = writer.sampledImageHandle(context.inputTexture("previousPosition").view());
-        uses.push_back({"previousPosition", Access::TextureSampleRead});
+        if (useMotionVectors) {
+            params.motionVectors = writer.sampledImageHandle(motionInput.view());
+            uses.push_back({"motionVectors", Access::TextureSampleRead});
+        } else {
+            params.previousPosition = writer.sampledImageHandle(prevPosInput.view());
+            uses.push_back({"previousPosition", Access::TextureSampleRead});
+        }
     }
     if (compiledFastLightingUpdate_ && compiledExportDiagnostics_) {
         params.fastUpdateAmount = writer.storageImageHandle(context.outputTexture("fastUpdateAmount").view());
@@ -920,7 +967,10 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         params.screenHistoryDepth = writer.storageImageHandle(screenDepthRef.view);
         params.screenHistoryColor = writer.storageImageHandle(screenColorRef.view);
         params.publishScreenTraceHistory = 1u;
-        uses.insert(uses.end(), {{"sceneDepth", Access::TextureSampleRead},
+        if (!useSceneDepth) {
+            uses.push_back({"sceneDepth", Access::TextureSampleRead});
+        }
+        uses.insert(uses.end(), {
             {"screenHistoryDepth", Access::TextureStorageWrite}, {"screenHistoryColor", Access::TextureStorageWrite}});
         textures.push_back(import("screenHistoryDepth", screenDepthRef));
         textures.push_back(import("screenHistoryColor", screenColorRef));
@@ -970,12 +1020,17 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         fix.historyFixActiveTiles = params.historyFixActiveTiles;
         fix.historyFixDispatchArgs = writer.buffer(context.outputBuffer("historyFixDispatchArgs").buffer());
         fix.maxDispatchX = kHistoryFixMaxDispatchX;
+        fix.sceneDepth = params.sceneDepth;
+        fix.useSceneDepth = useSceneDepth ? 1u : 0u;
+        fix.currentCamera = params.currentCamera;
+        fix.currentJitter[0] = params.currentJitter[0];
+        fix.currentJitter[1] = params.currentJitter[1];
         fixUses = {
             {"historyFixDispatchArgs", Access::BufferIndirectRead},
             {"historyFixWorkCount", Access::BufferStorageRead},
             {"historyFixActiveTiles", Access::BufferStorageRead},
             {directToHistory ? "currentDiffuse" : "historyFixTempDiffuse", Access::TextureSampleRead},
-            {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
+            {useSceneDepth ? "sceneDepth" : "position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
             {"directColor", Access::TextureSampleRead},
             {"color", Access::TextureStorageWrite},
             {directToHistory ? "historyFixTempDiffuse" : "currentDiffuse", Access::TextureStorageWrite},
@@ -1059,7 +1114,10 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             fix.screenHistoryDepth = params.screenHistoryDepth;
             fix.screenHistoryColor = params.screenHistoryColor;
             fix.publishScreenTraceHistory = 1u;
-            fixUses.insert(fixUses.end(), {{"sceneDepth", Access::TextureSampleRead},
+            if (!useSceneDepth) {
+                fixUses.push_back({"sceneDepth", Access::TextureSampleRead});
+            }
+            fixUses.insert(fixUses.end(), {
                 {"screenHistoryDepth", Access::TextureStorageWrite}, {"screenHistoryColor", Access::TextureStorageWrite}});
         }
         const uint64_t fixBaseABI = compiledFastLightingUpdate_ ? kLumenHistoryFixFastUpdateABI : kLumenHistoryFixABI;

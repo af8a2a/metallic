@@ -13,6 +13,12 @@ using Metallic.ScenePath;
 #ifndef METALLIC_DEFERRED_LUMEN_RECEIVERS
 #define METALLIC_DEFERRED_LUMEN_RECEIVERS 0
 #endif
+#ifndef METALLIC_DEFERRED_LUMEN_POSITION
+#define METALLIC_DEFERRED_LUMEN_POSITION METALLIC_DEFERRED_LUMEN_RECEIVERS
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_DIFFUSE
+#define METALLIC_DEFERRED_LUMEN_DIFFUSE METALLIC_DEFERRED_LUMEN_RECEIVERS
+#endif
 #ifndef METALLIC_DEFERRED_LUMEN_AO_ALBEDO
 #define METALLIC_DEFERRED_LUMEN_AO_ALBEDO 0
 #endif
@@ -34,9 +40,13 @@ public void clearDeferredLumenReceivers(uint2 pixel)
 {
 #if METALLIC_DEFERRED_LUMEN_RECEIVERS
     let resources = getSceneResourceParameters();
+#if METALLIC_DEFERRED_LUMEN_POSITION
     resolveUniform(resources.positionCurrent)[pixel] = 0.0f;
+#endif
     resolveUniform(resources.normalCurrent)[pixel] = 0.0f;
+#if METALLIC_DEFERRED_LUMEN_DIFFUSE
     resolveUniform(resources.baseColorMetalness)[pixel] = 0.0f;
+#endif
 #if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
     resolveUniform(resources.noisyDiffuse)[pixel] = 0.0f;
 #endif
