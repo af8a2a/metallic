@@ -1160,6 +1160,22 @@ public struct SceneSlabMaterialProgram<TModel : ISceneSlabModel> : ISceneSurface
         if (values.inputs.firstNormalTS.w > 0.5) {
             frame.normal = resolveSceneSlabNormal(values.inputs.firstNormalTS, frame);
         }
+        // Smooth FaceSkin shading normal toward a gentle front-upward anime dome for Lumen GI
+        // (eliminates 3D clay-doll under-eye / under-cheek / nasolabial GI hollowing without touching photoreal paths).
+        bool isToonFaceSdf = (values.inputs.control.x < 0.5) &&
+            (values.inputs.first.fuzzColor.w >= 1.5 && values.inputs.first.fuzzColor.w <= 2.5) &&
+            (values.inputs.second.diffuseRoughness.z > 1e-4);
+        if (isToonFaceSdf) {
+            float3 headFwdWS, headRightWS;
+            Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headFwdWS, headRightWS);
+            float3 headUpWS = Metallic::safeNormalize(cross(headFwdWS, headRightWS), float3(0.0, 1.0, 0.0));
+            float sideComp = dot(frame.normal, headRightWS);
+            float3 animeFaceNormal = Metallic::safeNormalize(
+                headFwdWS * 0.78 + headUpWS * 0.26 + headRightWS * (sideComp * 0.42),
+                headFwdWS);
+            float smoothWeight = saturate(values.inputs.second.diffuseRoughness.z) * 0.78;
+            frame.normal = Metallic::safeNormalize(lerp(frame.normal, animeFaceNormal, smoothWeight), animeFaceNormal);
+        }
         result.emission = values.emission;
         summary = summarizeSlabSurface(values.inputs);
         return result;

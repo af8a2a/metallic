@@ -546,14 +546,14 @@ public struct PreparedSingleSlab
         if (specWeight > 1e-4 && hLen2 > 1e-12) {
             float3 h = hSum * rsqrt(hLen2);
             if (stylizedMode < 0.0) {
-                // GFL2-inspired matte-velvet anime hair with delicate broken fine-needle brushstroke highlights (auxParam0).
-                // Eliminates glossy plastic cylinder glare while preserving a graceful view-driven silk arch across the crown/bangs.
+                // GFL2-inspired creamy silk anime hair with continuous sweeping broad brushstroke highlight petals (auxParam0).
+                // Glides cleanly across spherized adjacent bangs/crown curves as a soft pastel-white silk ribbon.
                 float angelStrength = saturate(-stylizedMode);
                 float3 hairDir = bitangentWS;
-                float strandShift = auxParam0 - 0.5;
-                float needleBreak = smoothstep(0.32, 0.74, auxParam0);
-                float shift1 = -0.30 + 0.22 * ndv + strandShift * 0.56;
-                float shift2 = -0.02 + 0.14 * ndv + strandShift * 0.34;
+                float petalShift = (auxParam0 - 0.5) * 0.44;
+                float petalMask = smoothstep(0.24, 0.76, auxParam0);
+                float shift1 = -0.24 + 0.18 * ndv + petalShift;
+                float shift2 =  0.04 + 0.12 * ndv + petalShift * 0.65;
                 float3 t1 = normalize(hairDir + normalWS * shift1);
                 float3 t2 = normalize(hairDir + normalWS * shift2);
                 float th1 = dot(t1, h);
@@ -561,26 +561,25 @@ public struct PreparedSingleSlab
                 float sinTH1 = sqrt(max(1.0 - th1 * th1, 0.0));
                 float sinTH2 = sqrt(max(1.0 - th2 * th2, 0.0));
 
-                // Tight slender needle arch even at matte-velvet roughness (0.55..0.72)
-                float exp1 = lerp(220.0, 92.0, roughness);
-                float exp2 = lerp(76.0, 26.0, roughness);
+                // Localized creamy GFL2 brushstroke highlight ribbon hovering cleanly over rich lavender hair
+                float exp1 = lerp(138.0, 52.0, roughness);
+                float exp2 = lerp(42.0, 18.0, roughness);
                 float rawRing1 = pow(sinTH1, exp1);
                 float rawRing2 = pow(sinTH2, exp2);
-                // Delicate broken fine needle strokes (soft GFL2 painted luster, never hard plastic slabs)
-                float fineNeedles = smoothstep(0.42, 0.72, rawRing1) * (0.28 + 0.72 * needleBreak);
-                float needleTip   = smoothstep(0.74, 0.90, rawRing1) * needleBreak * 0.42;
-                float softHalo2   = smoothstep(0.28, 0.72, rawRing2) * 0.26;
-                float litGate = smoothstep(0.06, 0.36, ndl) * smoothstep(0.18, 0.46, ndv);
+                float brushPetal = smoothstep(0.34, 0.64, rawRing1 * (0.70 + 0.48 * petalMask));
+                float brushCore  = smoothstep(0.68, 0.86, rawRing1) * (0.45 + 0.55 * petalMask) * 0.40;
+                float softHalo2  = smoothstep(0.24, 0.64, rawRing2) * 0.24;
+                float litGate = smoothstep(0.04, 0.32, ndl) * smoothstep(0.16, 0.44, ndv);
 
-                float e1 = (fineNeedles * 0.31 + needleTip * 0.20) * specWeight * angelStrength * litGate;
+                float e1 = (brushPetal * 0.34 + brushCore * 0.20) * specWeight * angelStrength * litGate;
                 float e2 = softHalo2 * 0.16 * specWeight * angelStrength * litGate;
-                float3 ring1Tint = lerp(baseAlbedo * 0.44 + float3(0.56), rimCol, 0.55);
-                float3 ring2Tint = lerp(termTint, rimCol, 0.46);
-                float3 ringTotal = ring1Tint * (e1 / (1.0 + 0.65 * e1)) + ring2Tint * (e2 / (1.0 + 0.75 * e2));
+                float3 ring1Tint = lerp(baseAlbedo * 0.28 + float3(0.72), rimCol, 0.52);
+                float3 ring2Tint = lerp(termTint, rimCol, 0.45);
+                float3 ringTotal = ring1Tint * (e1 / (1.0 + 0.62 * e1)) + ring2Tint * (e2 / (1.0 + 0.72 * e2));
 
-                // Subtle airy backlit strand edge glow along flowing back hair
-                float backScatter = smoothstep(-0.75, 0.35, dot(-woWS, wiWS)) * pow(1.0 - ndv, 2.3);
-                float3 tipGlow = lerp(baseAlbedo, termTint, 0.50) * (backScatter * 0.11 * angelStrength);
+                // Subtle airy backlit lavender-pink edge scatter along flowing hair tips
+                float backScatter = smoothstep(-0.72, 0.36, dot(-woWS, wiWS)) * pow(1.0 - ndv, 2.2);
+                float3 tipGlow = lerp(baseAlbedo, termTint, 0.55) * (backScatter * 0.14 * angelStrength);
                 outRadiance += (ringTotal + tipGlow) / kSlabPi;
             } else if (stylizedMode > 0.965 && stylizedMode <= 0.975) {
                 // Holographic Iridescent Prism Gem: internal cyan/pink dispersion + razor white star ridge glint
