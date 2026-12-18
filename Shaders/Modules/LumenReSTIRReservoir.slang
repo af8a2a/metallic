@@ -78,74 +78,116 @@ public float3 unpackRestirOct16(uint packed)
     return restirOctDecode(float2(float(qx), float(qy)) * (1.0f / 32767.0f));
 }
 
-// Packs unit normal (14x14 signed octahedral) + 4 explicit flag bits into 32 bits.
-// Explicit kRestirFlagHit eliminates UE6's diagonal-normal sky-miss false positive.
-public uint packRestirNormalAndFlags(float3 normal, uint flags)
+// Branch-free IEEE shared-exponent RGB9E5 (range [2^-24, 65408], 9-bit mantissa/channel, zero negative values).
+public uint packRestirRGB9E5(float3 rgb)
 {
-    float2 oct = restirOctEncode(normal);
-    int2 q = clamp(int2(round(oct * 8191.0f)), int2(-8191), int2(8191));
-    uint ux = uint(q.x) & 0x3fffu;
-    uint uy = uint(q.y) & 0x3fffu;
-    return (flags & 0xfu) | (ux << 4u) | (uy << 18u);
+    const float3 c = select(isfinite(rgb), clamp(rgb, 0.0f, 65408.0f), 0.0f);
+    const float maxC = max(c.r, max(c.g, c.b));
+    if (maxC <= 0.0f) {
+        return 0u;
+    }
+    // Half-ULP bias (+2^-9 in 23-bit mantissa) prevents 9-bit rounding from overflowing 511 -> 512.
+    const int expShared = clamp(int((asuint(maxC) + 0x00004000u) >> 23u) - 111, 0, 31);
+    const float invScale = asfloat(uint(151 - expShared) << 23u); // 2^(24 - expShared)
+    const uint3 m = min(uint3(round(c * invScale)), uint3(511u));
+    return m.r | (m.g << 9u) | (m.b << 18u) | (uint(expShared) << 27u);
 }
 
-public float3 unpackRestirNormalAndFlags(uint packed, out uint flags)
+public float3 unpackRestirRGB9E5(uint packed)
 {
-    flags = packed & 0xfu;
-    int qx = int(packed << 14u) >> 18;
-    int qy = int(packed) >> 18;
-    return restirOctDecode(float2(float(qx), float(qy)) * (1.0f / 8191.0f));
+    // expShared sits in bits [27..31]; >> 4 places it in FP32 exponent bits [23..27], + (103 << 23) = 2^(expShared - 24).
+    const float scale = asfloat(((packed >> 4u) & 0x0f800000u) + 0x33800000u);
+    return float3(
+        float(packed & 0x1ffu),
+        float((packed >> 9u) & 0x1ffu),
+        float((packed >> 18u) & 0x1ffu)) * scale;
 }
 
-// Compact 2-texture (24 bytes/reservoir) packing:
-//   geom (RGBA32Uint, 16B): .x = oct16(rayDir), .y = asuint(hitDistance),
-//                           .z = oct14(hitNormal) | flags, .w = asuint(W)
-//   radiance (RGBA16Sfloat, 8B): .rgb = outgoingRadiance (unexposed scene-linear), .a = M
-public void packRestirReservoir(LumenReSTIRReservoir r, out uint4 outGeom, out float4 outRadiance)
+// Packs flags (4b) | M e5m5 (10b, exact integers 0..64) | oct9 hitNormal (18b) into 32 bits.
+public uint packRestirMetaZ(float3 normal, uint flags, float M)
 {
-    const float safeW = (isfinite(r.W) && r.W > 0.0f) ? r.W : 0.0f;
-    const float safeM = (isfinite(r.M) && r.M > 0.0f) ? min(r.M, 2048.0f) : 0.0f;
-    const float safeDist = (isfinite(r.sample.hitDistance) && r.sample.hitDistance >= 0.0f) ? r.sample.hitDistance : 0.0f;
-    float3 safeRad = max(r.sample.outgoingRadiance, float3(0.0f));
-    safeRad = select(isfinite(safeRad), min(safeRad, float3(64000.0f)), float3(0.0f));
-
-    outGeom.x = packRestirOct16(r.sample.rayDirection);
-    outGeom.y = asuint(safeDist);
-    outGeom.z = packRestirNormalAndFlags(r.sample.hitNormal, r.sample.flags);
-    outGeom.w = asuint(safeW);
-    outRadiance = float4(safeRad, safeM);
+    const float safeM = (isfinite(M) && M > 0.0f) ? min(M, 2048.0f) : 0.0f;
+    uint m10 = 0u;
+    if (safeM > 0.0f) {
+        const uint hM = min(f32tof16(safeM), 0x7be0u);
+        m10 = clamp((hM + 16u) >> 5u, 1u, 0x3dfu);
+    }
+    const float2 oct = restirOctEncode(normal);
+    const int2 q = clamp(int2(round(oct * 255.0f)), int2(-255), int2(255));
+    const uint ux = uint(q.x) & 0x1ffu;
+    const uint uy = uint(q.y) & 0x1ffu;
+    return (flags & 0xfu) | (m10 << 4u) | (ux << 14u) | (uy << 23u);
 }
 
-public LumenReSTIRReservoir unpackRestirReservoir(uint4 geom, float4 rad)
+public bool restirPackedHasM(uint packedZ)
+{
+    return (packedZ & 0x3ff0u) != 0u;
+}
+
+public float unpackRestirM(uint packedZ)
+{
+    return f16tof32((packedZ & 0x3ff0u) << 1u);
+}
+
+public float3 unpackRestirNormal9(uint packedZ)
+{
+    const int qx = int(packedZ << 9u) >> 23;
+    const int qy = int(packedZ) >> 23;
+    return restirOctDecode(float2(float(qx), float(qy)) * (1.0f / 255.0f));
+}
+
+public uint packRestirWAndHitDist(float W, float hitDistance)
+{
+    const float safeW = (isfinite(W) && W > 0.0f) ? min(W, 65504.0f) : 0.0f;
+    const float safeDist = (isfinite(hitDistance) && hitDistance >= 0.0f) ? min(hitDistance, 65504.0f) : 0.0f;
+    return (f32tof16(safeW) & 0xffffu) | ((f32tof16(safeDist) & 0xffffu) << 16u);
+}
+
+public float unpackRestirW(uint packedW)
+{
+    return f16tof32(packedW & 0xffffu);
+}
+
+public float unpackRestirHitDist(uint packedW)
+{
+    return f16tof32(packedW >> 16u);
+}
+
+// Single-texture 16-byte (RGBA32Uint) reservoir packing (Wave F2):
+//   .x = oct16(rayDirection)
+//   .y = RGB9E5(outgoingRadiance)
+//   .z = flags[0..3] | M_e5m5[4..13] | oct9(hitNormal)[14..31]
+//   .w = f16(W)[0..15] | f16(hitDistance)[16..31]
+public uint4 packRestirReservoir(LumenReSTIRReservoir r)
+{
+    return uint4(
+        packRestirOct16(r.sample.rayDirection),
+        packRestirRGB9E5(r.sample.outgoingRadiance),
+        packRestirMetaZ(r.sample.hitNormal, r.sample.flags, r.M),
+        packRestirWAndHitDist(r.W, r.sample.hitDistance));
+}
+
+public LumenReSTIRReservoir unpackRestirReservoir(uint4 packed)
 {
     LumenReSTIRReservoir r = {};
-    r.sample.rayDirection = unpackRestirOct16(geom.x);
-    r.sample.hitDistance = asfloat(geom.y);
-    uint flags = 0u;
-    r.sample.hitNormal = unpackRestirNormalAndFlags(geom.z, flags);
-    r.sample.flags = flags;
-    r.sample.outgoingRadiance = max(rad.rgb, float3(0.0f));
-    float w = asfloat(geom.w);
-    r.W = (isfinite(w) && w > 0.0f) ? w : 0.0f;
-    r.M = (isfinite(rad.a) && rad.a > 0.0f) ? rad.a : 0.0f;
+    r.sample.rayDirection = unpackRestirOct16(packed.x);
+    r.sample.outgoingRadiance = unpackRestirRGB9E5(packed.y);
+    r.sample.flags = packed.z & 0xfu;
+    r.M = unpackRestirM(packed.z);
+    r.sample.hitNormal = unpackRestirNormal9(packed.z);
+    r.W = unpackRestirW(packed.w);
+    r.sample.hitDistance = unpackRestirHitDist(packed.w);
     return r;
 }
 
-public LumenReSTIRReservoir loadRestirReservoir(
-    Texture2D<uint4> geomTex, Texture2D<float4> radTex, uint2 coord)
+public LumenReSTIRReservoir loadRestirReservoir(Texture2D<uint4> resTex, uint2 coord)
 {
-    int3 p = int3(coord, 0);
-    return unpackRestirReservoir(geomTex.Load(p), radTex.Load(p));
+    return unpackRestirReservoir(resTex.Load(int3(coord, 0)));
 }
 
-public void storeRestirReservoir(
-    RWTexture2D<uint4> geomTex, RWTexture2D<float4> radTex, uint2 coord, LumenReSTIRReservoir r)
+public void storeRestirReservoir(RWTexture2D<uint4> resTex, uint2 coord, LumenReSTIRReservoir r)
 {
-    uint4 g;
-    float4 rad;
-    packRestirReservoir(r, g, rad);
-    geomTex[coord] = g;
-    radTex[coord] = rad;
+    resTex[coord] = packRestirReservoir(r);
 }
 
 // Target PDF shared across diffuse and rough specular domains:
