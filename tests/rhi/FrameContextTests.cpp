@@ -4092,7 +4092,41 @@ public:
                 return RHITestResult::fail("3-slot offset -2 version or backing failed to trace back to Frame N-2");
             }
         }
-        return RHITestResult::pass("Temporal offset bounds (-1 on 2-slot, -2 on 3-slot, reject -2 on 2-slot & INT32_MIN) and write-origin version/backing traceability verified");
+
+        // Part D: Under MinimizeMemory with maxFramesInFlight == 3, a standard offset -1
+        // graph-owned history must stay at 2 physical slots (no 3rd history copy).
+        {
+            TemporalOffsetProbePass::records.clear();
+            TemporalOffsetProbePass::writeBase = 0xB300u;
+            RenderGraph graphMinMem;
+            graphMinMem.setName("MinMemFlight3OffsetNeg1");
+            graphMinMem.addNode("TemporalOffsetProbePass", "Probe", {
+                {"offset", -1}, {"graphOwned", true}, {"key", "g3_minmem_neg1"},
+            });
+            graphMinMem.markOutput("Probe.out");
+            RenderGraphExecutor exec;
+            std::string log;
+            RenderGraphCompileOptions opts;
+            opts.maxFramesInFlight = 3;
+            opts.memoryPolicy = RenderGraphMemoryPolicy::MinimizeMemory;
+            FRAME_REQUIRE(exec.compile(context.device, graphMinMem, 16, 16, opts, log));
+            for (uint32_t f = 0; f < 4; ++f) {
+                FRAME_REQUIRE(exec.execute({.graphicsQueue = graphics}));
+                FRAME_REQUIRE(exec.waitForSubmittedWork(kWaitTimeout));
+                const uint32_t word = readWord(exec, "Probe.out");
+                const uint32_t expected = f == 0 ? 0u : (0xB300u + f - 1u);
+                if (word != expected) {
+                    return RHITestResult::fail("MinimizeMemory flight-3 offset -1 readback mismatch on frame " + std::to_string(f));
+                }
+            }
+            const auto& r = TemporalOffsetProbePass::records;
+            if (r.size() != 4 || r[0].currBackingId == r[1].currBackingId ||
+                r[2].currBackingId != r[0].currBackingId || r[3].currBackingId != r[1].currBackingId ||
+                !r[2].prevValid || r[2].prevBackingId != r[1].currBackingId) {
+                return RHITestResult::fail("MinimizeMemory flight-3 offset -1 did not stay at 2 physical history slots");
+            }
+        }
+        return RHITestResult::pass("Temporal offset bounds (-1 on 2-slot, -2 on 3-slot, MinimizeMemory 2-slot cap at flight=3, reject -2 on 2-slot & INT32_MIN) and write-origin traceability verified");
     }
 };
 METALLIC_REGISTER_RHI_TEST(FrameTemporalOffsetBoundsAndVersionTest);

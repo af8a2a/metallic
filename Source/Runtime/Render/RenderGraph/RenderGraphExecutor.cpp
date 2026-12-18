@@ -172,11 +172,7 @@ Result<> RenderGraphExecutor::compile(
         }
     }
     impl_->peakManagedVramBytes = 0;
-    if (auto result = impl_->graphHistoryResources.initialize(device, std::max(2u, requestedFrameSlots)); !result) {
-        log = resultMessage("RenderGraph history initialization", result);
-        impl_->isCompiled = false;
-        return result;
-    }
+    impl_->graphHistoryResources.reset();
 
     impl_->firstFeatureReservations.clear();
     device.logMemoryBudget("graph load / previous work complete");
@@ -423,6 +419,8 @@ Result<> RenderGraphExecutor::compile(
     std::vector<Impl::SceneBinding> sceneBindings;
     Result<> bindingResult = impl_->resolveSceneBindings(sceneBindings, log);
     if (!bindingResult) { return bindingResult; }
+    const uint32_t maxAllowedHistorySlots = std::max(2u, requestedFrameSlots);
+    uint32_t requiredGraphHistorySlots = 2u;
     for (size_t index = 0; index < impl_->executionList.size(); ++index) {
         auto& node = impl_->executionList[index];
         node.sceneBinding = sceneBindings[index];
@@ -444,15 +442,33 @@ Result<> RenderGraphExecutor::compile(
         node.reflection = node.pass->reflect(nodeContext);
         for (const RenderGraphField& field : node.reflection.fields()) {
             if (!field.isTemporal() || !field.temporal.graphOwnedHistory) { continue; }
-            if (field.temporal.access == RenderGraphTemporalAccess::ReadPrevious &&
-                !impl_->graphHistoryResources.isValidFrameOffset(field.temporal.frameOffset)) {
-                log = "RenderGraph compile failed: temporal field '" +
-                    makeRenderGraphFieldName(node.name, field.name) + "' frameOffset " +
-                    std::to_string(field.temporal.frameOffset) + " is out of range for " +
-                    std::to_string(impl_->graphHistoryResources.slotCount()) + " graph history slots";
-                return makeError(Error::InvalidArgument);
+            if (field.temporal.access == RenderGraphTemporalAccess::ReadPrevious) {
+                const int64_t offset = static_cast<int64_t>(field.temporal.frameOffset);
+                const bool validOffset = offset < 0 &&
+                    static_cast<uint64_t>(-offset) < maxAllowedHistorySlots;
+                if (!validOffset) {
+                    log = "RenderGraph compile failed: temporal field '" +
+                        makeRenderGraphFieldName(node.name, field.name) + "' frameOffset " +
+                        std::to_string(field.temporal.frameOffset) + " is out of range for " +
+                        std::to_string(maxAllowedHistorySlots) + " graph history slots";
+                    return makeError(Error::InvalidArgument);
+                }
+                requiredGraphHistorySlots = std::max<uint32_t>(
+                    requiredGraphHistorySlots,
+                    static_cast<uint32_t>(1ull + static_cast<uint64_t>(-offset)));
             }
         }
+    }
+    // Under MinimizeMemory, only allocate the temporal history depth actually
+    // requested by passes (2 slots for standard -1 ping-pong even when
+    // maxFramesInFlight == 3); MaximizeOverlap retains full flight-depth slots.
+    const uint32_t graphHistorySlots = options.memoryPolicy == RenderGraphMemoryPolicy::MaximizeOverlap
+        ? maxAllowedHistorySlots
+        : requiredGraphHistorySlots;
+    if (auto result = impl_->graphHistoryResources.initialize(device, graphHistorySlots); !result) {
+        log = resultMessage("RenderGraph history initialization", result);
+        impl_->isCompiled = false;
+        return result;
     }
     Impl::BindlessResourcePlan bindlessPlan = impl_->collectBindlessResourcePlan();
     if ((!bindlessPlan.sampledImageResources.empty() || !bindlessPlan.bufferResources.empty()) &&
