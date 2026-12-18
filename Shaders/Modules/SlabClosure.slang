@@ -566,14 +566,16 @@ public struct PreparedSingleSlab
         if (specWeight > 1e-4 && hLen2 > 1e-12) {
             float3 h = hSum * rsqrt(hLen2);
             if (stylizedMode < 0.0) {
-                // GFL2-inspired creamy silk anime hair with continuous sweeping broad brushstroke highlight petals (auxParam0).
-                // Glides cleanly across spherized adjacent bangs/crown curves as a soft pastel-white silk ribbon.
+                // Crisp Cel-Cut Real-Time View-Driven Anime Angel-Ring (Image-2 / Hoyoverse style):
+                // Uses sharp multi-scale zigzag flame-tooth shift contour in auxParam0 (ORM.b) to carve
+                // gleaming ice-white brushstroke flame-petals + thin upper sparkle flecks across bangs,
+                // crown, and braided buns that glide naturally as the camera orbits!
                 float angelStrength = saturate(-stylizedMode);
                 float3 hairDir = bitangentWS;
-                float petalShift = (auxParam0 - 0.5) * 0.44;
-                float petalMask = smoothstep(0.24, 0.76, auxParam0);
-                float shift1 = -0.24 + 0.18 * ndv + petalShift;
-                float shift2 =  0.04 + 0.12 * ndv + petalShift * 0.65;
+                float toothShift = (auxParam0 - 0.5) * 0.26;
+                float flameMask = smoothstep(0.22, 0.84, auxParam0);
+                float shift1 = -0.32 + 0.16 * ndv + toothShift;
+                float shift2 = -0.54 + 0.14 * ndv + toothShift * 0.72;
                 float3 t1 = normalize(hairDir + normalWS * shift1);
                 float3 t2 = normalize(hairDir + normalWS * shift2);
                 float th1 = dot(t1, h);
@@ -581,21 +583,26 @@ public struct PreparedSingleSlab
                 float sinTH1 = sqrt(max(1.0 - th1 * th1, 0.0));
                 float sinTH2 = sqrt(max(1.0 - th2 * th2, 0.0));
 
-                // Localized creamy GFL2 brushstroke highlight ribbon hovering cleanly over rich lavender hair
-                float exp1 = lerp(138.0, 52.0, roughness);
-                float exp2 = lerp(42.0, 18.0, roughness);
+                // Tight compact anime halo band (~12-16% height) preserving rich periwinkle crown & pink tips
+                float exp1 = lerp(240.0, 118.0, roughness);
+                float exp2 = lerp(340.0, 175.0, roughness);
                 float rawRing1 = pow(sinTH1, exp1);
                 float rawRing2 = pow(sinTH2, exp2);
-                float brushPetal = smoothstep(0.34, 0.64, rawRing1 * (0.70 + 0.48 * petalMask));
-                float brushCore  = smoothstep(0.68, 0.86, rawRing1) * (0.45 + 0.55 * petalMask) * 0.40;
-                float softHalo2  = smoothstep(0.24, 0.64, rawRing2) * 0.24;
-                float litGate = smoothstep(0.04, 0.32, ndl) * smoothstep(0.16, 0.44, ndv);
 
-                float e1 = (brushPetal * 0.34 + brushCore * 0.20) * specWeight * angelStrength * litGate;
-                float e2 = softHalo2 * 0.16 * specWeight * angelStrength * litGate;
-                float3 ring1Tint = lerp(baseAlbedo * 0.28 + float3(0.72), rimCol, 0.52);
-                float3 ring2Tint = lerp(termTint, rimCol, 0.45);
-                float3 ringTotal = ring1Tint * (e1 / (1.0 + 0.62 * e1)) + ring2Tint * (e2 / (1.0 + 0.72 * e2));
+                // Crisp cel-shaded flame-petal cutout + soft lavender halo fringe + dainty upper sparkle flecks
+                float ring1Soft  = smoothstep(0.22, 0.44, rawRing1 * (0.76 + 0.36 * flameMask));
+                float ring1Crisp = smoothstep(0.48, 0.60, rawRing1 * (0.72 + 0.52 * flameMask));
+                float ring2Fleck = smoothstep(0.58, 0.70, rawRing2 * (0.62 + 0.68 * flameMask));
+                float litGate = smoothstep(-0.04, 0.26, ndl) * smoothstep(0.18, 0.44, ndv);
+
+                float eCore  = ring1Crisp * 0.46 * specWeight * angelStrength * litGate;
+                float eSoft  = ring1Soft  * 0.16 * specWeight * angelStrength * litGate;
+                float eFleck = ring2Fleck * 0.24 * specWeight * angelStrength * litGate;
+                float3 iceLilac = float3(0.96, 0.93, 1.00);
+                float3 haloTint = lerp(baseAlbedo * 0.45 + float3(0.55, 0.54, 0.98), rimCol, 0.45);
+                float3 ringTotal = iceLilac * (eCore / (1.0 + 0.48 * eCore))
+                                 + haloTint * (eSoft / (1.0 + 0.60 * eSoft))
+                                 + iceLilac * (eFleck / (1.0 + 0.55 * eFleck));
 
                 // Subtle airy backlit lavender-pink edge scatter along flowing hair tips
                 float backScatter = smoothstep(-0.72, 0.36, dot(-woWS, wiWS)) * pow(1.0 - ndv, 2.2);

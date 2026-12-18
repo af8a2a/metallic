@@ -225,58 +225,58 @@
         },
         {
           "meshName": "Gemini_ToonBackHair",
-          "vertexCount": 20934,
+          "vertexCount": 25770,
           "jointsByteOffset": 182880,
-          "jointsByteLength": 167472,
-          "weightsByteOffset": 350352,
-          "weightsByteLength": 334944
+          "jointsByteLength": 206160,
+          "weightsByteOffset": 389040,
+          "weightsByteLength": 412320
         },
         {
           "meshName": "Gemini_ToonEyebrows",
           "vertexCount": 266,
-          "jointsByteOffset": 685296,
+          "jointsByteOffset": 801360,
           "jointsByteLength": 2128,
-          "weightsByteOffset": 687424,
+          "weightsByteOffset": 803488,
           "weightsByteLength": 4256
         },
         {
           "meshName": "Gemini_ToonEyelashes",
-          "vertexCount": 1020,
-          "jointsByteOffset": 691680,
-          "jointsByteLength": 8160,
-          "weightsByteOffset": 699840,
-          "weightsByteLength": 16320
+          "vertexCount": 1386,
+          "jointsByteOffset": 807744,
+          "jointsByteLength": 11088,
+          "weightsByteOffset": 818832,
+          "weightsByteLength": 22176
         },
         {
           "meshName": "Gemini_ToonEarFluff",
           "vertexCount": 1292,
-          "jointsByteOffset": 716160,
+          "jointsByteOffset": 841008,
           "jointsByteLength": 10336,
-          "weightsByteOffset": 726496,
+          "weightsByteOffset": 851344,
           "weightsByteLength": 20672
         },
         {
           "meshName": "Gemini_ToonStarFrame",
           "vertexCount": 412,
-          "jointsByteOffset": 747168,
+          "jointsByteOffset": 872016,
           "jointsByteLength": 3296,
-          "weightsByteOffset": 750464,
+          "weightsByteOffset": 875312,
           "weightsByteLength": 6592
         },
         {
           "meshName": "Gemini_ToonPrismStar",
           "vertexCount": 72,
-          "jointsByteOffset": 757056,
+          "jointsByteOffset": 881904,
           "jointsByteLength": 576,
-          "weightsByteOffset": 757632,
+          "weightsByteOffset": 882480,
           "weightsByteLength": 1152
         },
         {
           "meshName": "Gemini_ToonEyes",
           "vertexCount": 19948,
-          "jointsByteOffset": 758784,
+          "jointsByteOffset": 883632,
           "jointsByteLength": 159584,
-          "weightsByteOffset": 918368,
+          "weightsByteOffset": 1043216,
           "weightsByteLength": 319168
         }
       ]

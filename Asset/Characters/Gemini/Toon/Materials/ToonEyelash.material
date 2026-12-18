@@ -9,13 +9,13 @@
   },
   "parameters": {
     "baseColor": [
-      0.042,
-      0.02,
-      0.058
+      0.095,
+      0.032,
+      0.064
     ],
     "metalness": 0.0,
-    "roughness": 0.7,
-    "specularWeight": 0.1,
+    "roughness": 0.76,
+    "specularWeight": 0.06,
     "ior": 1.44
   }
 }
