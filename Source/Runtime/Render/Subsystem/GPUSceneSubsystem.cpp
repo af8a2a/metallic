@@ -1,3 +1,4 @@
+#include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
@@ -363,21 +364,21 @@ struct GPUSceneSubsystem::GPUResources {
 };
 
 struct GPUSceneSubsystem::ViewGPUResources {
-    struct FrameSlotResources {
-        GPUBufferResource instanceVisibilityStates;
-        GPUBufferResource visibleInstanceIds;
-        GPUBufferResource visibleInstanceCounter;
-        std::array<GPUBufferResource, kGPUSceneCullPhaseCount> visibleMeshletIds;
-        std::array<GPUBufferResource, kGPUSceneCullPhaseCount> indirectArguments;
-        bool initialized = false;
-    };
-
     GPUSceneViewId sourceView;
     GPUSceneViewDesc desc;
-    std::vector<FrameSlotResources> frameSlots;
+    // Device-only culling/worklist buffers are shared across frame slots and
+    // ordered across in-flight frames via addCommandDependency + pre-write barriers.
+    GPUBufferResource instanceVisibilityStates;
+    GPUBufferResource visibleInstanceIds;
+    GPUBufferResource visibleInstanceCounter;
+    std::array<GPUBufferResource, kGPUSceneCullPhaseCount> visibleMeshletIds;
+    std::array<GPUBufferResource, kGPUSceneCullPhaseCount> indirectArguments;
     std::array<GPUBufferResource, 2> hzbHistory;
     uint64_t allocationId = 0;
+    bool cullingBuffersInitialized = false;
     bool hzbInitialized = false;
+    GPUCompletionPoint lastAcceptedCompletion;
+    GPUCompletionPoint activeDependencyCompletion;
 
     GPUSceneViewGPUResourcesView view(
         uint32_t frameSlot,
@@ -385,31 +386,30 @@ struct GPUSceneSubsystem::ViewGPUResources {
         uint64_t revision) const
     {
         GPUSceneViewGPUResourcesView result;
-        if (frameSlot >= frameSlots.size()) {
+        if (frameSlot >= desc.frameSlotCount) {
             return result;
         }
         result.sourceView = sourceView;
         result.desc = desc;
         result.frameSlot = frameSlot;
         result.allocationId = allocationId;
-        result.frameSlotInitialized = frameSlots[frameSlot].initialized;
+        result.frameSlotInitialized = cullingBuffersInitialized;
         result.hzbInitialized = hzbInitialized;
-        const FrameSlotResources& slot = frameSlots[frameSlot];
         result.instanceVisibilityStates =
-            slot.instanceVisibilityStates.sceneView(generation, revision);
+            instanceVisibilityStates.sceneView(generation, revision);
         result.visibleInstanceIds =
-            slot.visibleInstanceIds.sceneView(generation, revision);
+            visibleInstanceIds.sceneView(generation, revision);
         result.visibleInstanceCounter =
-            slot.visibleInstanceCounter.sceneView(generation, revision);
+            visibleInstanceCounter.sceneView(generation, revision);
         uint32_t visibleMeshletOffset = 0;
         for (size_t phaseIndex = 0;
              phaseIndex < kGPUSceneCullPhaseCount;
              ++phaseIndex) {
             GPUSceneCullPhaseGPUView& phase = result.phases[phaseIndex];
             phase.visibleMeshletIds =
-                slot.visibleMeshletIds[phaseIndex].sceneView(generation, revision);
+                visibleMeshletIds[phaseIndex].sceneView(generation, revision);
             const GPUSceneBufferView indirect =
-                slot.indirectArguments[phaseIndex].sceneView(generation, revision);
+                indirectArguments[phaseIndex].sceneView(generation, revision);
             visibleMeshletOffset = 0;
             for (size_t bucketIndex = 0;
                  bucketIndex < kGPUSceneRasterDrawBucketCount;
@@ -466,6 +466,46 @@ void GPUSceneSubsystem::retireViewGpuResources(
     }
 }
 
+Result<> GPUSceneSubsystem::ensureViewGpuDependency(
+    CommandBuffer& commandBuffer,
+    const std::shared_ptr<ViewGPUResources>& owned)
+{
+    RenderFrameContext* frame = RenderFrameContext::from(commandBuffer);
+    if (frame == nullptr || owned == nullptr || host_ == nullptr) {
+        return {};
+    }
+    const GPUCompletionPoint current = frame->completion();
+    if (!current.valid()) {
+        return {};
+    }
+    if (owned->activeDependencyCompletion.valid() &&
+        owned->activeDependencyCompletion.sameSubmission(current)) {
+        return {};
+    }
+    if (owned->lastAcceptedCompletion.valid() &&
+        owned->lastAcceptedCompletion.isSubmitted() &&
+        !owned->lastAcceptedCompletion.isCancelled() &&
+        !owned->lastAcceptedCompletion.isComplete() &&
+        !owned->lastAcceptedCompletion.sameSubmission(current)) {
+        if (auto depResult = addCommandDependency(commandBuffer, owned->lastAcceptedCompletion); !depResult) {
+            return depResult;
+        }
+    }
+    owned->activeDependencyCompletion = current;
+    frame->retain(owned);
+    return host_->deferSubmission(commandBuffer,
+        [owned, current]() {
+            owned->lastAcceptedCompletion = current;
+            if (owned->activeDependencyCompletion.sameSubmission(current)) {
+                owned->activeDependencyCompletion = {};
+            }
+        },
+        [owned, current]() {
+            if (owned->activeDependencyCompletion.sameSubmission(current)) {
+                owned->activeDependencyCompletion = {};
+            }
+        }).transform([](auto) {});
+}
 
 Result<GPUSceneViewId> GPUSceneSubsystem::createView(const GPUSceneViewDesc& desc, std::string& log)
 {
@@ -500,12 +540,10 @@ bool GPUSceneSubsystem::destroyView(GPUSceneViewId view)
     }
     visibilityStreams_.erase(viewResourceKey(view));
     shadowGeometry_.erase(viewResourceKey(view));
-    const auto grids = lightGrids_.find(viewResourceKey(view));
-    if (grids != lightGrids_.end()) {
-        for (auto& grid : grids->second) {
-            if (host_ != nullptr) { host_->retire(std::move(grid)); }
-        }
-        lightGrids_.erase(grids);
+    const auto grid = lightGrids_.find(viewResourceKey(view));
+    if (grid != lightGrids_.end()) {
+        if (host_ != nullptr) { host_->retire(std::move(grid->second)); }
+        lightGrids_.erase(grid);
     }
     const auto resources = viewGpuResources_.find(viewResourceKey(view));
     if (resources != viewGpuResources_.end()) {
@@ -618,7 +656,6 @@ Result<> GPUSceneSubsystem::ensureViewGpuResources(
     auto next = std::make_shared<ViewGPUResources>();
     next->sourceView = view;
     next->desc = desc;
-    next->frameSlots.resize(desc.frameSlotCount);
     next->allocationId = nextViewGpuResourceAllocationId_++;
     if (nextViewGpuResourceAllocationId_ == 0) {
         nextViewGpuResourceAllocationId_ = 1;
@@ -659,50 +696,44 @@ Result<> GPUSceneSubsystem::ensureViewGpuResources(
     constexpr uint64_t kIndirectByteSize =
         kGPUSceneRasterDrawBucketCount * 4u * sizeof(uint32_t);
     const uint64_t hzbByteSize = desc.hzbElementCount * sizeof(float);
-    Result<> result;
-    for (uint32_t frameSlot = 0;
-         frameSlot < desc.frameSlotCount && result;
-         ++frameSlot) {
-        ViewGPUResources::FrameSlotResources& slot = next->frameSlots[frameSlot];
+    Result<> result = createBufferResource(
+        instanceByteSize,
+        sizeof(uint32_t),
+        BufferUsageBits::Storage,
+        next->instanceVisibilityStates,
+        "instance visibility");
+    if (result) {
         result = createBufferResource(
             instanceByteSize,
             sizeof(uint32_t),
             BufferUsageBits::Storage,
-            slot.instanceVisibilityStates,
-            "instance visibility");
+            next->visibleInstanceIds,
+            "visible instance IDs");
+    }
+    if (result) {
+        result = createBufferResource(
+            sizeof(uint32_t),
+            sizeof(uint32_t),
+            BufferUsageBits::Storage,
+            next->visibleInstanceCounter,
+            "visible instance counter");
+    }
+    for (size_t phaseIndex = 0;
+         phaseIndex < kGPUSceneCullPhaseCount && result;
+         ++phaseIndex) {
+        result = createBufferResource(
+            visibleMeshletByteSize,
+            sizeof(uint32_t),
+            BufferUsageBits::Storage,
+            next->visibleMeshletIds[phaseIndex],
+            "visible meshlet worklist");
         if (result) {
             result = createBufferResource(
-                instanceByteSize,
+                kIndirectByteSize,
                 sizeof(uint32_t),
-                BufferUsageBits::Storage,
-                slot.visibleInstanceIds,
-                "visible instance IDs");
-        }
-        if (result) {
-            result = createBufferResource(
-                sizeof(uint32_t),
-                sizeof(uint32_t),
-                BufferUsageBits::Storage,
-                slot.visibleInstanceCounter,
-                "visible instance counter");
-        }
-        for (size_t phaseIndex = 0;
-             phaseIndex < kGPUSceneCullPhaseCount && result;
-             ++phaseIndex) {
-            result = createBufferResource(
-                visibleMeshletByteSize,
-                sizeof(uint32_t),
-                BufferUsageBits::Storage,
-                slot.visibleMeshletIds[phaseIndex],
-                "visible meshlet worklist");
-            if (result) {
-                result = createBufferResource(
-                    kIndirectByteSize,
-                    sizeof(uint32_t),
-                    BufferUsageBits::Storage | BufferUsageBits::Indirect,
-                    slot.indirectArguments[phaseIndex],
-                    "mesh task indirect arguments");
-            }
+                BufferUsageBits::Storage | BufferUsageBits::Indirect,
+                next->indirectArguments[phaseIndex],
+                "mesh task indirect arguments");
         }
     }
     for (size_t historyIndex = 0;
@@ -741,7 +772,7 @@ bool GPUSceneSubsystem::viewGpuResources(
     const auto found = viewGpuResources_.find(viewResourceKey(view));
     if (found == viewGpuResources_.end() || found->second == nullptr ||
         found->second->sourceView != view ||
-        frameSlot >= found->second->frameSlots.size()) {
+        frameSlot >= found->second->desc.frameSlotCount) {
         return false;
     }
     resources = found->second->view(
@@ -760,18 +791,19 @@ Result<> GPUSceneSubsystem::recordInitialize(
     const auto found = viewGpuResources_.find(viewResourceKey(view));
     if (found == viewGpuResources_.end() || found->second == nullptr ||
         found->second->sourceView != view ||
-        frameSlot >= found->second->frameSlots.size()) {
+        frameSlot >= found->second->desc.frameSlotCount) {
         log = "GPUSceneSubsystem recordInitialize requires a live View GPU bundle and frame slot";
         return makeError(Error::InvalidArgument);
     }
     ViewGPUResources& resources = *found->second;
-    ViewGPUResources::FrameSlotResources& slot = resources.frameSlots[frameSlot];
     const auto owned = found->second;
-    const bool initialized = slot.initialized;
+    Result<> depResult = ensureViewGpuDependency(commandBuffer, owned);
+    if (!depResult) { return depResult; }
+    const bool initialized = resources.cullingBuffersInitialized;
     const bool hzbInitialized = resources.hzbInitialized;
     Result<> result = host_->deferSubmission(commandBuffer, {},
-        [this, owned, frameSlot, initialized, hzbInitialized]() {
-            owned->frameSlots[frameSlot].initialized = initialized;
+        [this, owned, initialized, hzbInitialized]() {
+            owned->cullingBuffersInitialized = initialized;
             owned->hzbInitialized = hzbInitialized;
             const auto current = viewGpuResources_.find(viewResourceKey(owned->sourceView));
             if (current != viewGpuResources_.end() && current->second == owned) {
@@ -782,28 +814,29 @@ Result<> GPUSceneSubsystem::recordInitialize(
     host_->retire(std::static_pointer_cast<void>(owned));
     std::vector<BufferBarrierDesc> barriers;
     barriers.reserve(9);
-    auto initializeResource = [&barriers](const GPUBufferResource& resource) {
+    const SyncScope cullingBefore = initialized
+        ? SyncScope{PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}
+        : SyncScope{};
+    auto transitionResource = [&barriers](const GPUBufferResource& resource, const SyncScope& before) {
         barriers.push_back(BufferBarrierDesc{
             .buffer = resource.buffer.get(),
-            .before = {},
+            .before = before,
             .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
             .range = {.offset = 0, .size = resource.byteSize},
         });
     };
-    if (!slot.initialized) {
-        initializeResource(slot.instanceVisibilityStates);
-        initializeResource(slot.visibleInstanceIds);
-        initializeResource(slot.visibleInstanceCounter);
-        for (size_t phaseIndex = 0;
-             phaseIndex < kGPUSceneCullPhaseCount;
-             ++phaseIndex) {
-            initializeResource(slot.visibleMeshletIds[phaseIndex]);
-            initializeResource(slot.indirectArguments[phaseIndex]);
-        }
+    transitionResource(resources.instanceVisibilityStates, cullingBefore);
+    transitionResource(resources.visibleInstanceIds, cullingBefore);
+    transitionResource(resources.visibleInstanceCounter, cullingBefore);
+    for (size_t phaseIndex = 0;
+         phaseIndex < kGPUSceneCullPhaseCount;
+         ++phaseIndex) {
+        transitionResource(resources.visibleMeshletIds[phaseIndex], cullingBefore);
+        transitionResource(resources.indirectArguments[phaseIndex], cullingBefore);
     }
     if (!resources.hzbInitialized) {
         for (const GPUBufferResource& history : resources.hzbHistory) {
-            initializeResource(history);
+            transitionResource(history, {});
         }
     }
     if (!barriers.empty()) {
@@ -811,7 +844,7 @@ Result<> GPUSceneSubsystem::recordInitialize(
             .buffers = {barriers.data(), gpuCount(barriers.size())},
         }); !commandResult) { return commandResult; }
     }
-    slot.initialized = true;
+    resources.cullingBuffersInitialized = true;
     resources.hzbInitialized = true;
     return {};
 }
@@ -1512,20 +1545,18 @@ Result<std::unique_ptr<RenderSubsystemShaderReload>> GPUSceneSubsystem::prepareS
         return makeError(Error::InvalidArgument);
     }
     auto reload = std::make_unique<GPUSceneLightGridShaderReload>();
-    for (const auto& [viewKey, grids] : lightGrids_) {
-        for (const auto& grid : grids) {
-            if (grid == nullptr) { continue; }
-            std::unique_ptr<RenderSubsystemShaderReload> gridReload;
-            Result<> result = grid->prepareShaderReload(context.device, log).transform([&](auto value) { gridReload = std::move(value); });
-            if (!result) { return makeError(result.error()); }
-            if (gridReload != nullptr) {
-                reload->entries.push_back({grid, std::move(gridReload)});
-            }
+    for (const auto& [viewKey, grid] : lightGrids_) {
+        if (grid == nullptr) { continue; }
+        std::unique_ptr<RenderSubsystemShaderReload> gridReload;
+        Result<> result = grid->prepareShaderReload(context.device, log).transform([&](auto value) { gridReload = std::move(value); });
+        if (!result) { return makeError(result.error()); }
+        if (gridReload != nullptr) {
+            reload->entries.push_back({grid, std::move(gridReload)});
         }
     }
     if (!reload->entries.empty()) {
         log = "prepared cluster light-grid shaders for " +
-            std::to_string(reload->entries.size()) + " View/frame-slot grids";
+            std::to_string(reload->entries.size()) + " View grids";
         outReload = std::move(reload);
     }
     return outReload;
@@ -1649,20 +1680,19 @@ Result<> GPUSceneSubsystem::recordLightGrid(CommandBuffer& commandBuffer, GPUSce
         log = "GPUScene light grid requires an initialized subsystem and live View/frame slot";
         return makeError(Error::InvalidArgument);
     }
-    auto& grids = lightGrids_[viewResourceKey(view)];
-    grids.resize(slots);
-    if (grids[frameSlot] == nullptr) { grids[frameSlot] = std::make_shared<ClusterLightGrid>(); }
-    return grids[frameSlot]->record(*device_, commandBuffer, *host_, scene_, view, frameSlot, desc, log, rectLights_);
+    auto& grid = lightGrids_[viewResourceKey(view)];
+    if (grid == nullptr) { grid = std::make_shared<ClusterLightGrid>(); }
+    return grid->record(*device_, commandBuffer, *host_, scene_, view, frameSlot, desc, log, rectLights_);
 }
 
 const ClusterLightGridSnapshot* GPUSceneSubsystem::lightGrid(GPUSceneViewId view, uint32_t frameSlot) const
 {
     const auto found = lightGrids_.find(viewResourceKey(view));
-    if (found == lightGrids_.end() || frameSlot >= found->second.size() ||
-        found->second[frameSlot] == nullptr) {
+    if (found == lightGrids_.end() || found->second == nullptr) {
         return nullptr;
     }
-    return found->second[frameSlot]->snapshot(scene_);
+    const ClusterLightGridSnapshot* snapshot = found->second->snapshot(scene_);
+    return snapshot != nullptr && snapshot->frameSlot == frameSlot ? snapshot : nullptr;
 }
 
 Result<> GPUSceneSubsystem::recordCull(
@@ -1711,6 +1741,38 @@ Result<> GPUSceneSubsystem::recordCull(
             return makeError(Error::InvalidArgument);
         }
     }
+
+    if (const auto owned = viewGpuResources_.find(viewResourceKey(view));
+        owned != viewGpuResources_.end() && owned->second != nullptr) {
+        if (auto depResult = ensureViewGpuDependency(commandBuffer, owned->second); !depResult) {
+            return depResult;
+        }
+    }
+
+    constexpr SyncScope kAllRW{PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite};
+    constexpr SyncScope kComputeRW{PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite};
+    std::array<BufferBarrierDesc, 5> preResetBarriers{};
+    uint32_t preResetCount = 0;
+    preResetBarriers[preResetCount++] = {.buffer = indirectBuffer, .before = kAllRW, .after = kComputeRW};
+    preResetBarriers[preResetCount++] = {.buffer = instanceVisibilityBuffer, .before = kAllRW, .after = kComputeRW};
+    preResetBarriers[preResetCount++] = {.buffer = visibleMeshletBuffer, .before = kAllRW, .after = kComputeRW};
+    if (visible->gpu.visibleInstanceCounter.buffer != nullptr) {
+        preResetBarriers[preResetCount++] = {
+            .buffer = visible->gpu.visibleInstanceCounter.buffer,
+            .before = kAllRW,
+            .after = kComputeRW,
+        };
+    }
+    if (visible->gpu.visibleInstanceIds.buffer != nullptr) {
+        preResetBarriers[preResetCount++] = {
+            .buffer = visible->gpu.visibleInstanceIds.buffer,
+            .before = kAllRW,
+            .after = kComputeRW,
+        };
+    }
+    if (auto commandResult = commandBuffer.synchronize(BarrierDesc{
+        .buffers = {preResetBarriers.data(), preResetCount},
+    }); !commandResult) { return commandResult; }
 
     if (auto commandResult = commandBuffer.bindBindlessHeap(*desc.bindlessHeap); !commandResult) { return commandResult; }
     if (auto commandResult = commandBuffer.pushBindlessData(desc.pushData, desc.pushDataSize); !commandResult) { return commandResult; }
@@ -1838,6 +1900,13 @@ Result<> GPUSceneSubsystem::recordInstanceCull(
         return {};
     }
 
+    if (const auto owned = viewGpuResources_.find(viewResourceKey(view));
+        owned != viewGpuResources_.end() && owned->second != nullptr) {
+        if (auto depResult = ensureViewGpuDependency(commandBuffer, owned->second); !depResult) {
+            return depResult;
+        }
+    }
+
     constexpr SyncScope kComputeWrite{PipelineStageBits::ComputeShader, AccessBits::ShaderWrite};
     constexpr SyncScope kComputeRW{PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite};
     constexpr SyncScope kCullConsumers{
@@ -1846,6 +1915,29 @@ Result<> GPUSceneSubsystem::recordInstanceCull(
 
     if (auto commandResult = commandBuffer.bindBindlessHeap(*desc.bindlessHeap); !commandResult) { return commandResult; }
     if (desc.resetGroupCountX != 0) {
+        std::array<BufferBarrierDesc, 3> preResetBarriers{};
+        uint32_t preResetCount = 0;
+        constexpr SyncScope kAllRW{PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite};
+        preResetBarriers[preResetCount++] = {
+            .buffer = visible->gpu.visibleInstanceCounter.buffer,
+            .before = kAllRW,
+            .after = kComputeWrite,
+        };
+        preResetBarriers[preResetCount++] = {
+            .buffer = visible->gpu.instanceVisibilityStates.buffer,
+            .before = kAllRW,
+            .after = kComputeWrite,
+        };
+        if (visible->gpu.visibleInstanceIds.buffer != nullptr) {
+            preResetBarriers[preResetCount++] = {
+                .buffer = visible->gpu.visibleInstanceIds.buffer,
+                .before = kAllRW,
+                .after = kComputeWrite,
+            };
+        }
+        if (auto commandResult = commandBuffer.synchronize(BarrierDesc{
+            .buffers = {preResetBarriers.data(), preResetCount},
+        }); !commandResult) { return commandResult; }
         if (auto commandResult = commandBuffer.pushBindlessData(desc.pushData, desc.pushDataSize); !commandResult) { return commandResult; }
         if (auto commandResult = commandBuffer.bindExecution((desc.resetPipeline)->execution()); !commandResult) { return commandResult; }
         if (auto commandResult = commandBuffer.dispatch(desc.resetGroupCountX, 1u, 1u); !commandResult) { return commandResult; }
@@ -1945,7 +2037,9 @@ Result<> GPUSceneSubsystem::recordBuildHzb(
 
     const auto owned = viewGpuResources_.find(viewResourceKey(view));
     if (owned == viewGpuResources_.end()) { return makeError(Error::InvalidArgument); }
-    Result<> result = host_->deferSubmission(commandBuffer, {},
+    Result<> result = ensureViewGpuDependency(commandBuffer, owned->second);
+    if (!result) { return result; }
+    result = host_->deferSubmission(commandBuffer, {},
         [this, resources = owned->second, view]() {
             const auto current = viewGpuResources_.find(viewResourceKey(view));
             if (current != viewGpuResources_.end() && current->second == resources) {

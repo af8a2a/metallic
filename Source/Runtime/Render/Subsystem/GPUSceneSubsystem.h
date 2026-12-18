@@ -92,6 +92,7 @@ struct GPUSceneViewGPUResourcesView {
     std::array<GPUSceneCullPhaseGPUView, kGPUSceneCullPhaseCount> phases;
     std::array<GPUSceneBufferView, 2> hzbHistory;
     uint64_t allocationId = 0;
+    // Reflects initialization of the shared per-View Device culling buffers.
     bool frameSlotInitialized = false;
     bool hzbInitialized = false;
 };
@@ -395,6 +396,9 @@ private:
         const std::vector<Record>& records, std::string& log);
     static uint64_t viewResourceKey(GPUSceneViewId view);
     void retireViewGpuResources(std::shared_ptr<ViewGPUResources> resources);
+    Result<> ensureViewGpuDependency(
+        CommandBuffer& commandBuffer,
+        const std::shared_ptr<ViewGPUResources>& owned);
 
     Device* device_ = nullptr;
     RenderSubsystemHost* host_ = nullptr;
@@ -430,7 +434,7 @@ private:
         LumenHardwareRayTracingStreamView resources;
     };
     std::unordered_map<const RayTracingAccelerationStructure*, RayTracingStreamSnapshot> rayTracingStreams_;
-    std::unordered_map<uint64_t, std::vector<std::shared_ptr<ClusterLightGrid>>> lightGrids_;
+    std::unordered_map<uint64_t, std::shared_ptr<ClusterLightGrid>> lightGrids_;
     std::vector<GPURectLight> rectLights_;
     uint64_t nextViewGpuResourceAllocationId_ = 1;
     GPUSceneGPUUploadStats gpuUploadStats_;

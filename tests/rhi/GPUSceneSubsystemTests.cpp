@@ -1569,18 +1569,18 @@ public:
         }
         for (uint32_t lhs = 0; lhs < firstSlots.size(); ++lhs) {
             for (uint32_t rhs = lhs + 1; rhs < firstSlots.size(); ++rhs) {
-                if (firstSlots[lhs].instanceVisibilityStates.buffer ==
+                if (firstSlots[lhs].instanceVisibilityStates.buffer !=
                         firstSlots[rhs].instanceVisibilityStates.buffer ||
-                    firstSlots[lhs].visibleInstanceIds.buffer ==
+                    firstSlots[lhs].visibleInstanceIds.buffer !=
                         firstSlots[rhs].visibleInstanceIds.buffer ||
-                    firstSlots[lhs].visibleInstanceCounter.buffer ==
+                    firstSlots[lhs].visibleInstanceCounter.buffer !=
                         firstSlots[rhs].visibleInstanceCounter.buffer ||
-                    firstSlots[lhs].phases[0].visibleMeshletIds.buffer ==
+                    firstSlots[lhs].phases[0].visibleMeshletIds.buffer !=
                         firstSlots[rhs].phases[0].visibleMeshletIds.buffer ||
-                    firstSlots[lhs].phases[1].buckets[0].indirectArguments.buffer ==
+                    firstSlots[lhs].phases[1].buckets[0].indirectArguments.buffer !=
                         firstSlots[rhs].phases[1].buckets[0].indirectArguments.buffer) {
                     return RHITestResult::fail(
-                        "GPUScene frame-slot GPU resources alias each other");
+                        "GPUScene frame-slot Device resources did not share a single per-View backing");
                 }
             }
         }
