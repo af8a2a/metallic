@@ -36,10 +36,14 @@ constexpr uint64_t kLumenReSTIRInitialSampleMaterialABI         = 0x4c554d454e0a
 constexpr uint64_t kLumenReSTIRInitialSampleMaterialCompactABI  = 0x4c554d454e0a0332ull;
 constexpr uint64_t kLumenReSTIRHitLightingDispatchABI           = 0x4c554d454e0a0140ull;
 constexpr uint64_t kLumenReSTIRHitLightingABI                   = 0x4c554d454e0a0341ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleCompactVisABI     = 0x4c554d454e0a0345ull;
 constexpr uint64_t kLumenReSTIRSpatialResampleMaterialABI       = 0x4c554d454e0a0348ull;
+constexpr uint64_t kLumenReSTIRSpatialVisibilityABI             = 0x4c554d454e0a034aull;
+constexpr uint64_t kLumenReSTIRSpatialVisibilityMaterialABI     = 0x4c554d454e0a034cull;
 constexpr uint64_t kLumenReSTIRUpsampleNRDABI                   = 0x4c554d454e0a0335ull;
 
 constexpr uint32_t kRestirHitLightingItemStride = 24u;
+constexpr uint32_t kRestirSpatialVisItemStride  = 4u;
 
 constexpr uint32_t kRestirTraceFlagHasWRC        = 1u << 0u;
 constexpr uint32_t kRestirTraceFlagHeightFog     = 1u << 1u;
@@ -287,6 +291,16 @@ static_assert(sizeof(LumenReSTIRSpatialResampleBaseParams) == 112 &&
     offsetof(LumenReSTIRSpatialResampleBaseParams, kernelRadiusFraction) == 72 &&
     offsetof(LumenReSTIRSpatialResampleBaseParams, rayBias) == 88);
 
+struct alignas(16) LumenReSTIRSpatialResampleCompactVisParams {
+    LumenReSTIRSpatialResampleBaseParams base;
+    ShaderBuffer visCount;
+    ShaderBuffer visItems;
+    uint32_t maxVisItems;
+    uint32_t visPad0;
+};
+static_assert(sizeof(LumenReSTIRSpatialResampleCompactVisParams) == 128 &&
+    offsetof(LumenReSTIRSpatialResampleCompactVisParams, visCount) == 112);
+
 struct alignas(16) LumenReSTIRSpatialResampleHwrtParams {
     ShaderLumenHardwareTraceBindings hwTrace;
     LumenReSTIRSpatialResampleBaseParams base;
@@ -300,6 +314,33 @@ struct alignas(16) LumenReSTIRSpatialResampleMaterialParams {
 };
 static_assert(sizeof(LumenReSTIRSpatialResampleMaterialParams) == 256 &&
     offsetof(LumenReSTIRSpatialResampleMaterialParams, hwMaterial) == 176);
+
+struct alignas(16) LumenReSTIRSpatialVisibilityParams {
+    ShaderLumenHardwareTraceBindings hwTrace;
+    ShaderBuffer visCount;
+    ShaderBuffer visItems;
+    ShaderSampledImage downsampledGeom;
+    ShaderBuffer view;
+    ShaderStorageImage outReservoir;
+    uint32_t width;
+    uint32_t height;
+    uint32_t downsampleFactor;
+    uint32_t temporalIndex;
+    uint32_t maxItems;
+    float rayBias;
+    uint32_t pad0;
+};
+static_assert(sizeof(LumenReSTIRSpatialVisibilityParams) == 112 &&
+    offsetof(LumenReSTIRSpatialVisibilityParams, visCount) == 64 &&
+    offsetof(LumenReSTIRSpatialVisibilityParams, outReservoir) == 80 &&
+    offsetof(LumenReSTIRSpatialVisibilityParams, rayBias) == 104);
+
+struct alignas(16) LumenReSTIRSpatialVisibilityMaterialParams {
+    LumenReSTIRSpatialVisibilityParams base;
+    ShaderLumenHardwareMaterialBindings hwMaterial;
+};
+static_assert(sizeof(LumenReSTIRSpatialVisibilityMaterialParams) == 192 &&
+    offsetof(LumenReSTIRSpatialVisibilityMaterialParams, hwMaterial) == 112);
 
 struct LumenReSTIRUpsampleParams {
     ShaderSampledImage reservoir;
@@ -387,6 +428,18 @@ uint32_t parseRestirVisibilityMode(const RenderGraphProperties& props)
     if (value == "screenHZB") { return kRestirVisibilityScreenHZB; }
     if (value == "hwrtLazy") { return kRestirVisibilityHwrtLazy; }
     return kRestirVisibilityHwrtFinal;
+}
+
+uint32_t selectRestirWaveOpSize(const DeviceCapabilities& caps)
+{
+    if (!caps.computeSubgroupBallotArithmetic || !caps.computeSubgroupShuffle) { return 0u; }
+    const uint32_t waveSize = (caps.subgroupSize == 32u || caps.subgroupSize == 64u) ? caps.subgroupSize : 0u;
+    if (waveSize == 0u) { return 0u; }
+    const bool boundsValid = (caps.minSubgroupSize == 0u && caps.maxSubgroupSize == 0u) ||
+        (caps.minSubgroupSize <= waveSize && caps.maxSubgroupSize >= waveSize);
+    const uint32_t requiredSubgroups = 64u / waveSize;
+    if (!boundsValid || caps.maxComputeWorkgroupSubgroups < requiredSubgroups) { return 0u; }
+    return waveSize;
 }
 
 uint32_t parseRestirUpsampleMethod(const RenderGraphProperties& props)
@@ -526,7 +579,9 @@ private:
     ComputeKernel hitLightingKernel_;
     ComputeKernel temporalResampleKernel_;
     ComputeKernel spatialResampleNoHwrtKernel_;
+    ComputeKernel spatialResampleCompactVisKernel_;
     ComputeKernel spatialResampleHwrtKernel_;
+    ComputeKernel spatialVisibilityKernel_;
     ComputeKernel upsampleKernel_;
     std::unique_ptr<TextureView> blueNoiseVec2_;
     std::unique_ptr<TextureView> blueNoiseScalar_;
@@ -568,6 +623,7 @@ private:
     bool heightFog_ = true;
     bool hardwareAlphaTest_ = false;
     bool hitLighting_ = false;
+    bool upsampleSharedTile_ = false;
     bool hardwarePositionFetch_ = true;
     LumenHardwareTraceGeometryBackend hardwareRayTracingBackend_ = LumenHardwareTraceGeometryBackend::Auto;
     LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
@@ -638,7 +694,9 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
     }
 
     const uint32_t ds = readDownsampleFactor();
+    const uint32_t numSp = readNumSpatialPasses();
     const bool hitLighting = optionEnabled("hitLighting", false);
+    const bool spatialCompactVis = numSp > 0u && parseRestirVisibilityMode(properties()) == kRestirVisibilityHwrtFinal;
 
     auto addTransientRes = [&](const char* name, const char* desc, Format fmt, bool fullOverwrite, bool allowReadWrite) {
         auto& f = reflection.addTextureOutput(name, desc)
@@ -650,14 +708,16 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
         f.extentDivisor = ds;
         if (fullOverwrite) { f.transient(RenderGraphInitialization::FullOverwrite); }
     };
-    addTransientRes("reservoirA", "Transient 16-byte packed ReSTIR reservoir A", Format::RGBA32Uint, true, hitLighting);
+    const bool resANeedsRW = hitLighting || (spatialCompactVis && (numSp % 2u == 1u));
+    const bool resBNeedsRW = spatialCompactVis && (numSp % 2u == 0u);
+    addTransientRes("reservoirA", "Transient 16-byte packed ReSTIR reservoir A", Format::RGBA32Uint, true, resANeedsRW);
     if (needsPingPongB()) {
-        addTransientRes("reservoirB", "Transient 16-byte packed ReSTIR reservoir B", Format::RGBA32Uint, false, false);
+        addTransientRes("reservoirB", "Transient 16-byte packed ReSTIR reservoir B", Format::RGBA32Uint, false, resBNeedsRW);
     }
+    const uint64_t resW = (uint64_t(context.width) + ds - 1u) / ds;
+    const uint64_t resH = (uint64_t(context.height) + ds - 1u) / ds;
+    const uint64_t maxItems = std::max<uint64_t>(resW * resH, 1u);
     if (hitLighting) {
-        const uint64_t resW = (uint64_t(context.width) + ds - 1u) / ds;
-        const uint64_t resH = (uint64_t(context.height) + ds - 1u) / ds;
-        const uint64_t maxItems = std::max<uint64_t>(resW * resH, 1u);
         reflection.addBufferOutput("hitLightingWorkCount", "Compacted unbaked ReSTIR hit-lighting count")
             .buffer(sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite().bufferLayout("u32")
             .transient(RenderGraphInitialization::FullOverwrite);
@@ -670,6 +730,19 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
             .storageReadWrite().transient(RenderGraphInitialization::FullOverwrite);
         hlItems.extentSourceInput = "normal";
         hlItems.extentDivisor = ds;
+    } else if (spatialCompactVis) {
+        reflection.addBufferOutput("spatialVisWorkCount", "Compacted ReSTIR spatial visibility candidate count")
+            .buffer(sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite().bufferLayout("u32")
+            .transient(RenderGraphInitialization::FullOverwrite);
+        reflection.addBufferOutput("spatialVisDispatchArgs", "Indirect dispatch arguments for compacted ReSTIR spatial visibility")
+            .buffer(3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
+            .stageAccess(Access::BufferIndirectRead).bufferLayout("u32")
+            .transient(RenderGraphInitialization::FullOverwrite);
+        auto& visItems = reflection.addBufferOutput("spatialVisItems", "Compacted 4-byte ReSTIR spatial visibility coords")
+            .buffer(maxItems * kRestirSpatialVisItemStride, kRestirSpatialVisItemStride)
+            .storageReadWrite().transient(RenderGraphInitialization::FullOverwrite);
+        visItems.extentSourceInput = "normal";
+        visItems.extentDivisor = ds;
     }
 
     if (expDiff) {
@@ -750,13 +823,16 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
     const bool hwAlphaTest = optionEnabled("hardwareAlphaTest", false);
     const bool hitLight = optionEnabled("hitLighting", false);
     const bool hwPosFetch = optionEnabled("hardwarePositionFetch", true);
+    const float upKernelSize = properties().value("upsampleKernelSize", 2.5f);
+    const uint32_t effUpMethod = (ds == 1u && upMethod != kRestirUpsampleSpiral) ? kRestirUpsamplePassthrough : upMethod;
+    const bool wantUpsampleSharedTile = ds == 2u && effUpMethod == kRestirUpsampleSpiral && upKernelSize <= 2.55f && !expNrd;
     std::string backendLog;
     const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), backendLog);
     const bool backendChanged = !hwBackend || *hwBackend != hardwareRayTracingBackend_;
 
     if (!initialSampleKernel_.valid() || ds != downsampleFactor_ || passes != numSpatialPasses_ ||
         validateN != validateEveryNFrames_ || visMode != spatialVisibilityMode_ || upMethod != upsampleMethod_ ||
-        upSamples != upsampleNumSamples_ ||
+        upSamples != upsampleNumSamples_ || wantUpsampleSharedTile != upsampleSharedTile_ ||
         tempResample != temporalResampling_ || dynReproj != dynamicReprojection_ || fastUpdate != fastLightingUpdate_ ||
         roughSpec != roughSpecular_ || expDiff != exportIndirectDiffuse_ || expIrr != exportIndirectIrradiance_ ||
         expColor != exportColor_ || expVar != exportResolveVariance_ ||
@@ -785,7 +861,8 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     for (std::string_view key : {"temporalResampling", "spatialResampling", "dynamicReprojection",
              "fastLightingUpdate", "roughSpecular", "exportIndirectDiffuse", "exportIndirectIrradiance",
              "exportColor", "exportResolveVariance",
-             "exportDebug", "exportNRDInputs", "radianceCache", "heightFog", "hardwareAlphaTest", "hitLighting", "asyncOverlap"}) {
+             "exportDebug", "exportNRDInputs", "radianceCache", "heightFog", "hardwareAlphaTest", "hitLighting",
+             "asyncOverlap"}) {
         const auto it = properties().find(key);
         if (it != properties().end() && !it->is_boolean()) {
             log = "LumenReSTIRGatherPass property '" + std::string(key) + "' must be a boolean";
@@ -903,7 +980,12 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
 
     // Initial ReSTIR Pass 1A never inlines Hit-Lighting (only SurfaceCache + optional Tier B Alpha-Mask);
     // when hitLighting_ is enabled, Pass 1A emits compact 24B bookmarks evaluated indirectly in Pass 1B.
-    std::vector<SlangMacroDefine> initialHwrtDefines{{"METALLIC_LUMEN_RESTIR_HWRT", "1"}};
+    const uint32_t restirWaveOpSize = selectRestirWaveOpSize(device_->capabilities());
+    const char* restirWaveOpStr = restirWaveOpSize == 64u ? "64" : (restirWaveOpSize == 32u ? "32" : "0");
+    std::vector<SlangMacroDefine> initialHwrtDefines{
+        {"METALLIC_LUMEN_RESTIR_HWRT", "1"},
+        {"METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE", restirWaveOpStr},
+    };
     std::vector<const char*> initialHwrtCapabilities;
     appendLumenHardwareTraceShaderOptions(
         *device_, initialHwrtDefines, initialHwrtCapabilities,
@@ -919,6 +1001,11 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     appendLumenHardwareTraceShaderOptions(
         *device_, spatialHwrtDefines, spatialHwrtCapabilities,
         hardwarePositionFetch_, hardwareAlphaTest_, false, hardwareRayTracingBackend_);
+
+    const std::vector<SlangMacroDefine> spatialCompactVisDefines{
+        {"METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS", "1"},
+        {"METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE", restirWaveOpStr},
+    };
 
     auto& registry = ShaderRegistry::instance();
     const auto compileHwrtStage = [&](const char* entry, const char* debugName, ParameterABI abi,
@@ -957,18 +1044,24 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     const ParameterABI spatialHwrtAbi = hardwareAlphaTest_
         ? parameterAbi<LumenReSTIRSpatialResampleMaterialParams>(kLumenReSTIRSpatialResampleMaterialABI)
         : parameterAbi<LumenReSTIRSpatialResampleHwrtParams>(kLumenReSTIRSpatialResampleHwrtABI);
+    const ParameterABI spatialVisAbi = hardwareAlphaTest_
+        ? parameterAbi<LumenReSTIRSpatialVisibilityMaterialParams>(kLumenReSTIRSpatialVisibilityMaterialABI)
+        : parameterAbi<LumenReSTIRSpatialVisibilityParams>(kLumenReSTIRSpatialVisibilityABI);
+    const bool spatialCompactVis = numSpatialPasses_ > 0u && spatialVisibilityMode_ == kRestirVisibilityHwrtFinal;
 
     if (auto r = compileHwrtStage("lumenReSTIRValidateMain", "LumenReSTIRValidate",
             validateAbi, validateHwrtDefines, validateHwrtCapabilities, validateKernel_); !r) { return r; }
     if (auto r = compileHwrtStage("lumenReSTIRInitialSampleMain",
             hitLighting_ ? "LumenReSTIRInitialSampleCompact" : "LumenReSTIRInitialSample",
             initialSampleAbi, initialHwrtDefines, initialHwrtCapabilities, initialSampleKernel_); !r) { return r; }
-    if (hitLighting_) {
+    if (hitLighting_ || spatialCompactVis) {
         const auto hlDispatchAbi = parameterAbi<LumenReSTIRHitLightingDispatchParams>(kLumenReSTIRHitLightingDispatchABI);
-        if (auto r = compilePureComputeStage("lumenReSTIRInitHitLightingCountMain", "LumenReSTIRInitHitLightingCount",
+        if (auto r = compilePureComputeStage("lumenReSTIRInitHitLightingCountMain", "LumenReSTIRInitCompactCount",
                 hlDispatchAbi, {}, initHitLightingCountKernel_); !r) { return r; }
-        if (auto r = compilePureComputeStage("lumenReSTIRSetupHitLightingArgsMain", "LumenReSTIRSetupHitLightingArgs",
+        if (auto r = compilePureComputeStage("lumenReSTIRSetupHitLightingArgsMain", "LumenReSTIRSetupCompactArgs",
                 hlDispatchAbi, {}, setupHitLightingArgsKernel_); !r) { return r; }
+    }
+    if (hitLighting_) {
         if (auto r = compileHwrtStage("lumenReSTIRHitLightingMain", "LumenReSTIRHitLighting",
                 parameterAbi<LumenReSTIRHitLightingParams>(kLumenReSTIRHitLightingABI),
                 validateHwrtDefines, validateHwrtCapabilities, hitLightingKernel_); !r) { return r; }
@@ -977,7 +1070,14 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
             parameterAbi<LumenReSTIRTemporalResampleParams>(kLumenReSTIRTemporalResampleABI), {}, temporalResampleKernel_); !r) { return r; }
     if (auto r = compilePureComputeStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResampleNoHwrt",
             parameterAbi<LumenReSTIRSpatialResampleBaseParams>(kLumenReSTIRSpatialResampleNoHwrtABI), {}, spatialResampleNoHwrtKernel_); !r) { return r; }
-    if (spatialVisibilityMode_ == kRestirVisibilityHwrtFinal || spatialVisibilityMode_ == kRestirVisibilityHwrtLazy) {
+    if (spatialCompactVis) {
+        if (auto r = compilePureComputeStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResampleCompactVis",
+                parameterAbi<LumenReSTIRSpatialResampleCompactVisParams>(kLumenReSTIRSpatialResampleCompactVisABI),
+                spatialCompactVisDefines, spatialResampleCompactVisKernel_); !r) { return r; }
+        if (auto r = compileHwrtStage("lumenReSTIRSpatialVisibilityMain", "LumenReSTIRSpatialVisibilityHwrt",
+                spatialVisAbi, spatialHwrtDefines, spatialHwrtCapabilities, spatialVisibilityKernel_); !r) { return r; }
+    }
+    if (spatialVisibilityMode_ == kRestirVisibilityHwrtLazy) {
         if (auto r = compileHwrtStage("lumenReSTIRSpatialResampleMain", "LumenReSTIRSpatialResampleHwrt",
                 spatialHwrtAbi, spatialHwrtDefines, spatialHwrtCapabilities, spatialResampleHwrtKernel_); !r) { return r; }
     }
@@ -985,6 +1085,10 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
         (downsampleFactor_ == 1u && upsampleMethod_ != kRestirUpsampleSpiral) ? kRestirUpsamplePassthrough : upsampleMethod_;
     const char* upsampleMethodStr = effectiveUpsampleMethod == kRestirUpsampleJitteredBilinear ? "0"
         : (effectiveUpsampleMethod == kRestirUpsampleSpiral ? "1" : "2");
+    upsampleSharedTile_ = downsampleFactor_ == 2u &&
+        effectiveUpsampleMethod == kRestirUpsampleSpiral &&
+        upsampleKernelSize_ <= 2.55f &&
+        !exportNRDInputs_;
     const std::string upsampleNumTapsStr = std::to_string(upsampleNumSamples_);
     std::vector<SlangMacroDefine> upsampleDefines{
         {"METALLIC_LUMEN_RESTIR_UPSAMPLE_METHOD", upsampleMethodStr},
@@ -996,6 +1100,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
         {"METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_VARIANCE", exportResolveVariance_ ? "1" : "0"},
         {"METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_DEBUG", exportDebug_ ? "1" : "0"},
         {"METALLIC_LUMEN_RESTIR_UPSAMPLE_FAST_UPDATE", fastLightingUpdate_ ? "1" : "0"},
+        {"METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE", upsampleSharedTile_ ? "1" : "0"},
     };
     if (exportNRDInputs_) {
         upsampleDefines.push_back({"METALLIC_LUMEN_RESTIR_EXPORT_NRD", "1"});
@@ -1245,7 +1350,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
 
     // ------------------------------------------------------------------------
     // Stage 1: Fused Downsample + Initial Sampling via Inline RayQuery
-    //          (Two-Pass Compacted Hit-Lighting when hitLighting_ is enabled)
+    //          (Barrier-Free Wave-Ballot Compacted Hit-Lighting when enabled)
     // ------------------------------------------------------------------------
     const uint32_t maxHitLightingItems = std::max<uint32_t>(resW * resH, 1u);
     EncodedParameters encodedHitLightingDispatch{};
@@ -1270,6 +1375,14 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     const ShaderSampledImage posSampled = useSceneDepth ? sampledIn("normal") : sampledIn("position");
     const ShaderSampledImage sceneDepthSampled = useSceneDepth ? sampledIn("sceneDepth") : ShaderSampledImage{};
     const ShaderSampledImage motionVectorsSampled = useMotionVectors ? sampledIn("motionVectors") : ShaderSampledImage{};
+    const LumenReSTIRInitialHitLightingTail hitLightingTail = hitLighting_
+        ? LumenReSTIRInitialHitLightingTail{
+            .hitLightingCount = writer.buffer(context.outputBuffer("hitLightingWorkCount").buffer()),
+            .hitLightingItems = writer.buffer(context.outputBuffer("hitLightingItems").buffer()),
+            .maxHitLightingItems = maxHitLightingItems,
+            .compactPad0 = 0u,
+        }
+        : LumenReSTIRInitialHitLightingTail{};
 
     const LumenReSTIRInitialSampleParams initParams{
         .hwTrace = *hwTrace,
@@ -1300,14 +1413,6 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         .initPad1 = 0u,
         .initPad2 = 0u,
     };
-    const LumenReSTIRInitialHitLightingTail hitLightingTail = hitLighting_
-        ? LumenReSTIRInitialHitLightingTail{
-            .hitLightingCount = writer.buffer(context.outputBuffer("hitLightingWorkCount").buffer()),
-            .hitLightingItems = writer.buffer(context.outputBuffer("hitLightingItems").buffer()),
-            .maxHitLightingItems = maxHitLightingItems,
-            .compactPad0 = 0u,
-        }
-        : LumenReSTIRInitialHitLightingTail{};
     auto encodedInit = hardwareAlphaTest_
         ? (hitLighting_
             ? writer.encode(LumenReSTIRInitialSampleMaterialCompactParams{{initParams, hwMaterial}, hitLightingTail},
@@ -1438,17 +1543,44 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         [&](CommandBuffer& cmd) { return temporalResampleKernel_.dispatch(cmd, *encodedTemporal, resGroupsX, resGroupsY, 1); }});
 
     // ------------------------------------------------------------------------
-    // Stage 3: Spatial Resampling Ping-Pong (0..4 passes, dual no-HWRT / HWRT PSOs)
+    // Stage 3: Spatial Resampling Ping-Pong (0..4 passes; decoupled Wave-Ballot
+    //          compacted HWRT visibility for hwrtFinal, reusing Hit-Lighting buffers)
     // ------------------------------------------------------------------------
     const char* finalResName = "currReservoir";
     ShaderSampledImage finalResHandle = writer.sampledImageHandle(currRes.view);
 
+    enum class SpatialStageKernel : uint8_t { NoHwrt, CompactVis, HwrtLazy };
     std::vector<EncodedParameters> encodedSpatial;
     std::vector<std::vector<RenderGraphStageUse>> spatialUsesList;
-    std::vector<bool> spatialUsesHwrt;
+    std::vector<SpatialStageKernel> spatialKernelKinds;
     encodedSpatial.reserve(numSpatialPasses_);
     spatialUsesList.reserve(numSpatialPasses_);
-    spatialUsesHwrt.reserve(numSpatialPasses_);
+    spatialKernelKinds.reserve(numSpatialPasses_);
+
+    const bool spatialCompactVis = numSpatialPasses_ > 0u && spatialVisibilityMode_ == kRestirVisibilityHwrtFinal;
+    const char* visCountName = hitLighting_ ? "hitLightingWorkCount" : "spatialVisWorkCount";
+    const char* visArgsName = hitLighting_ ? "hitLightingDispatchArgs" : "spatialVisDispatchArgs";
+    const char* visItemsName = hitLighting_ ? "hitLightingItems" : "spatialVisItems";
+    EncodedParameters encodedSpatialVisDispatch{};
+    EncodedParameters encodedSpatialVisTrace{};
+    std::vector<RenderGraphStageUse> initSpatialVisCountUses;
+    std::vector<RenderGraphStageUse> setupSpatialVisArgsUses;
+    std::vector<RenderGraphStageUse> spatialVisTraceUses;
+    ShaderBuffer visCountBuf{};
+    ShaderBuffer visItemsBuf{};
+    if (spatialCompactVis) {
+        visCountBuf = writer.buffer(context.outputBuffer(visCountName).buffer());
+        visItemsBuf = writer.buffer(context.outputBuffer(visItemsName).buffer());
+        auto encVisDisp = writer.encode(LumenReSTIRHitLightingDispatchParams{
+            .hitLightingCount = visCountBuf,
+            .hitLightingArgs = writer.buffer(context.outputBuffer(visArgsName).buffer()),
+            .maxItems = maxHitLightingItems,
+            .pad0 = 0u,
+        }, kLumenReSTIRHitLightingDispatchABI);
+        if (!encVisDisp) { return makeError(encVisDisp.error()); }
+        encodedSpatialVisDispatch = *encVisDisp;
+        initSpatialVisCountUses.push_back({visCountName, Access::BufferStorageWrite});
+    }
 
     const ShaderSampledImage closestHZB = spatialVisibilityMode_ == kRestirVisibilityScreenHZB
         ? sampledIn("closestHZB") : ShaderSampledImage{};
@@ -1459,8 +1591,13 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         const bool writeA = (passIndex % 2u) == 0u;
         const char* outResName = writeA ? "reservoirA" : "reservoirB";
         const bool isLastPass = (passIndex + 1u) >= numSpatialPasses_;
-        const bool usesHwrt = spatialVisibilityMode_ == kRestirVisibilityHwrtLazy ||
-            (spatialVisibilityMode_ == kRestirVisibilityHwrtFinal && isLastPass);
+        const bool usesCompactVis = spatialCompactVis && isLastPass;
+        const bool usesHwrtLazy = spatialVisibilityMode_ == kRestirVisibilityHwrtLazy;
+
+        if (usesCompactVis) {
+            stages.push_back({"Initialize ReSTIR spatial visibility count", initSpatialVisCountUses,
+                [&](CommandBuffer& cmd) { return initHitLightingCountKernel_.dispatch(cmd, encodedSpatialVisDispatch, 1u, 1u, 1u); }});
+        }
 
         const LumenReSTIRSpatialResampleBaseParams spBase{
             .inReservoir = finalResHandle,
@@ -1492,21 +1629,29 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
             .spPad0 = 0u,
             .spPad1 = 0u,
         };
-        auto enc = usesHwrt
+        auto enc = usesHwrtLazy
             ? (hardwareAlphaTest_
                 ? writer.encode(LumenReSTIRSpatialResampleMaterialParams{{*hwTrace, spBase}, hwMaterial}, kLumenReSTIRSpatialResampleMaterialABI)
                 : writer.encode(LumenReSTIRSpatialResampleHwrtParams{*hwTrace, spBase}, kLumenReSTIRSpatialResampleHwrtABI))
-            : writer.encode(spBase, kLumenReSTIRSpatialResampleNoHwrtABI);
+            : (usesCompactVis
+                ? writer.encode(LumenReSTIRSpatialResampleCompactVisParams{spBase, visCountBuf, visItemsBuf, maxHitLightingItems, 0u},
+                    kLumenReSTIRSpatialResampleCompactVisABI)
+                : writer.encode(spBase, kLumenReSTIRSpatialResampleNoHwrtABI));
         if (!enc) { return makeError(enc.error()); }
         encodedSpatial.push_back(*enc);
-        spatialUsesHwrt.push_back(usesHwrt);
+        spatialKernelKinds.push_back(usesHwrtLazy ? SpatialStageKernel::HwrtLazy
+            : (usesCompactVis ? SpatialStageKernel::CompactVis : SpatialStageKernel::NoHwrt));
 
         std::vector<RenderGraphStageUse> spUses{
             {finalResName, Access::TextureSampleRead},
             {"currDownsampledGeom", Access::TextureSampleRead},
             {outResName, Access::TextureStorageWrite},
         };
-        if (usesHwrt) { appendHwrtUses(spUses); }
+        if (usesHwrtLazy) { appendHwrtUses(spUses); }
+        if (usesCompactVis) {
+            spUses.push_back({visCountName, Access::BufferStorageReadWrite});
+            spUses.push_back({visItemsName, Access::BufferStorageWrite});
+        }
         if (spatialVisibilityMode_ == kRestirVisibilityScreenHZB) {
             spUses.push_back({"closestHZB", Access::TextureSampleRead});
             spUses.push_back({"traceView", Access::BufferStorageRead});
@@ -1514,11 +1659,62 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         spatialUsesList.push_back(std::move(spUses));
 
         const size_t stageSlot = encodedSpatial.size() - 1u;
-        stages.push_back({usesHwrt ? "Spatial ReSTIR resampling (HWRT)" : "Spatial ReSTIR resampling", spatialUsesList.back(),
+        const char* stageLabel = usesHwrtLazy ? "Spatial ReSTIR resampling (HWRT)"
+            : (usesCompactVis ? "Spatial ReSTIR resampling (compact vis)" : "Spatial ReSTIR resampling");
+        stages.push_back({stageLabel, spatialUsesList.back(),
             [&, stageSlot](CommandBuffer& cmd) {
-                const ComputeKernel& k = spatialUsesHwrt[stageSlot] ? spatialResampleHwrtKernel_ : spatialResampleNoHwrtKernel_;
+                const ComputeKernel& k = spatialKernelKinds[stageSlot] == SpatialStageKernel::HwrtLazy
+                    ? spatialResampleHwrtKernel_
+                    : (spatialKernelKinds[stageSlot] == SpatialStageKernel::CompactVis
+                        ? spatialResampleCompactVisKernel_ : spatialResampleNoHwrtKernel_);
                 return k.dispatch(cmd, encodedSpatial[stageSlot], resGroupsX, resGroupsY, 1);
             }});
+
+        if (usesCompactVis) {
+            setupSpatialVisArgsUses = {
+                {visCountName, Access::BufferStorageRead},
+                {visArgsName, Access::BufferStorageWrite},
+            };
+            stages.push_back({"Set up ReSTIR spatial visibility dispatch", setupSpatialVisArgsUses,
+                [&](CommandBuffer& cmd) { return setupHitLightingArgsKernel_.dispatch(cmd, encodedSpatialVisDispatch, 1u, 1u, 1u); }});
+
+            const LumenReSTIRSpatialVisibilityParams visTraceParams{
+                .hwTrace = *hwTrace,
+                .visCount = visCountBuf,
+                .visItems = visItemsBuf,
+                .downsampledGeom = writer.sampledImageHandle(currDownGeom.view),
+                .view = writer.buffer(viewBuffer),
+                .outReservoir = storageOut(outResName),
+                .width = width,
+                .height = height,
+                .downsampleFactor = downsampleFactor_,
+                .temporalIndex = temporalIndex,
+                .maxItems = maxHitLightingItems,
+                .rayBias = rayBias_,
+                .pad0 = 0u,
+            };
+            auto encVisTrace = hardwareAlphaTest_
+                ? writer.encode(LumenReSTIRSpatialVisibilityMaterialParams{visTraceParams, hwMaterial},
+                    kLumenReSTIRSpatialVisibilityMaterialABI)
+                : writer.encode(visTraceParams, kLumenReSTIRSpatialVisibilityABI);
+            if (!encVisTrace) { return makeError(encVisTrace.error()); }
+            encodedSpatialVisTrace = *encVisTrace;
+
+            appendHwrtUses(spatialVisTraceUses);
+            spatialVisTraceUses.insert(spatialVisTraceUses.end(), {
+                {visArgsName, Access::BufferIndirectRead},
+                {visCountName, Access::BufferStorageRead},
+                {visItemsName, Access::BufferStorageRead},
+                {"currDownsampledGeom", Access::TextureSampleRead},
+                {outResName, Access::TextureStorageReadWrite},
+            });
+            stages.push_back({"Spatial ReSTIR visibility (HWRT compacted)", spatialVisTraceUses,
+                [&, visArgsName](CommandBuffer& cmd) -> Result<> {
+                    const auto dispatch = context.outputBuffer(visArgsName).buffer()->slice({0u, 3u * sizeof(uint32_t)});
+                    if (!dispatch) { return makeError(dispatch.error()); }
+                    return spatialVisibilityKernel_.dispatchIndirect(cmd, encodedSpatialVisTrace, *dispatch);
+                }});
+        }
 
         finalResName = outResName;
         finalResHandle = sampledOut(outResName);
@@ -1630,8 +1826,10 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         upUses.push_back({"nrdViewZ", Access::TextureStorageWrite});
     }
 
+    const uint32_t upGroupsX = upsampleSharedTile_ ? ((width + 15u) / 16u) : fullGroupsX;
+    const uint32_t upGroupsY = upsampleSharedTile_ ? ((height + 15u) / 16u) : fullGroupsY;
     stages.push_back({"Upsample and integrate ReSTIR diffuse/rough specular", upUses,
-        [&](CommandBuffer& cmd) { return upsampleKernel_.dispatch(cmd, *encodedUpsample, fullGroupsX, fullGroupsY, 1); }});
+        [&](CommandBuffer& cmd) { return upsampleKernel_.dispatch(cmd, *encodedUpsample, upGroupsX, upGroupsY, 1); }});
 
     if (auto r = context.executeStages(stages, {}, importedTextures); !r) { return r; }
 

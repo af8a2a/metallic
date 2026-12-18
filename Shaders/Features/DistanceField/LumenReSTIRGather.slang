@@ -160,7 +160,7 @@ struct LumenReSTIRHitLightingItem
     float rayHitT;      // exact ray hitT from biased origin
 };
 
-// 16 bytes, 16-byte aligned.
+// 16 bytes, 16-byte aligned (shared by compacted Hit-Lighting and compacted Spatial HWRT Visibility).
 struct LumenReSTIRHitLightingDispatchParams
 {
     ResourceHandle<RWStructuredBuffer<uint>> hitLightingCount;
@@ -329,12 +329,45 @@ struct LumenReSTIRSpatialResampleBaseParams
     uint spPad1;
 };
 
+#if defined(METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS) && METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS
+// 128 bytes, 16-byte aligned (pure compute Spatial pass emitting Wave-Ballot compacted hwrtFinal coords).
+struct LumenReSTIRSpatialResampleCompactVisParams
+{
+    LumenReSTIRSpatialResampleBaseParams base;
+    ResourceHandle<RWStructuredBuffer<uint>> visCount;
+    ResourceHandle<RWStructuredBuffer<uint>> visItems;
+    uint maxVisItems;
+    uint visPad0;
+};
+#endif
+
 #if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
 // 176 bytes (256 bytes with hwMaterial), 16-byte aligned (hwTrace at offset 0).
 struct LumenReSTIRSpatialResampleHwrtParams
 {
     LumenHardwareTraceBindings hwTrace;
     LumenReSTIRSpatialResampleBaseParams base;
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    LumenHardwareMaterialBindings hwMaterial;
+#endif
+};
+
+// 112 bytes (192 bytes with hwMaterial), 16-byte aligned (lean indirect compacted hwrtFinal visibility trace).
+struct LumenReSTIRSpatialVisibilityParams
+{
+    LumenHardwareTraceBindings hwTrace;
+    ResourceHandle<StructuredBuffer<uint>> visCount;
+    ResourceHandle<StructuredBuffer<uint>> visItems;
+    ResourceHandle<Texture2D<uint2>> downsampledGeom;
+    ResourceHandle<StructuredBuffer<ViewConstants>> view;
+    ResourceHandle<RWTexture2D<uint4>> outReservoir;
+    uint width;
+    uint height;
+    uint downsampleFactor;
+    uint temporalIndex;
+    uint maxItems;
+    float rayBias;
+    uint pad0;
 #if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
     LumenHardwareMaterialBindings hwMaterial;
 #endif
@@ -607,9 +640,14 @@ void lumenReSTIRValidateMain(uint3 thread : SV_DispatchThreadID)
 
 // ============================================================================
 // Stage 1: Fused Downsample + Initial Sampling via Inline RayQuery
-//          (Optional Wave/Workgroup-Compacted Two-Pass Hit-Lighting Lite)
+//          (Optional Barrier-Free Wave-Ballot Compacted Two-Pass Hit-Lighting)
 // ============================================================================
-#if defined(METALLIC_LUMEN_RESTIR_COMPACT_HIT_LIGHTING) && METALLIC_LUMEN_RESTIR_COMPACT_HIT_LIGHTING
+#if !defined(METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE)
+#define METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE 0
+#endif
+
+#if defined(METALLIC_LUMEN_RESTIR_COMPACT_HIT_LIGHTING) && METALLIC_LUMEN_RESTIR_COMPACT_HIT_LIGHTING && \
+    (METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE == 0)
 groupshared uint sharedHitLightingGroupCount;
 groupshared uint sharedHitLightingGlobalBase;
 #endif
@@ -621,6 +659,13 @@ void lumenReSTIRInitialSampleMain(uint3 thread : SV_DispatchThreadID, uint group
     LumenReSTIRInitialSampleParams params = getParameters<LumenReSTIRInitialSampleParams>();
     const uint2 reservoirCoord = thread.xy;
     const bool inBounds = all(reservoirCoord < uint2(params.reservoirWidth, params.reservoirHeight));
+    const bool useSceneDepth = (params.flags & kRestirTraceFlagUseSceneDepth) != 0u;
+
+    ScreenTraceProjection currProj = {};
+    if (useSceneDepth) {
+        ViewConstants view = resolveUniform(params.view)[0];
+        currProj = makeScreenTraceProjection(view.current, view.jitter.xy);
+    }
 
     bool needsHitLighting = false;
     LumenReSTIRHitLightingItem hitBookmark = (LumenReSTIRHitLightingItem)0;
@@ -631,15 +676,9 @@ void lumenReSTIRInitialSampleMain(uint3 thread : SV_DispatchThreadID, uint group
             reservoirCoord, params.temporalIndex, params.downsampleFactor, viewSize);
 
         float4 receiverPos;
-        if ((params.flags & kRestirTraceFlagUseSceneDepth) != 0u) {
+        if (useSceneDepth) {
             float deviceZ = resolveUniform(params.sceneDepth).Load(int3(screenCoord, 0));
-            if (deviceZ > 0.0f) {
-                ViewConstants view = resolveUniform(params.view)[0];
-                ScreenTraceProjection proj = makeScreenTraceProjection(view.current, view.jitter.xy);
-                receiverPos = lumenReconstructWorldPosition(proj, screenCoord, deviceZ);
-            } else {
-                receiverPos = 0.0f;
-            }
+            receiverPos = deviceZ > 0.0f ? lumenReconstructWorldPosition(currProj, screenCoord, deviceZ) : 0.0f;
         } else {
             receiverPos = resolveUniform(params.position).Load(int3(screenCoord, 0));
         }
@@ -708,6 +747,21 @@ void lumenReSTIRInitialSampleMain(uint3 thread : SV_DispatchThreadID, uint group
     }
 
 #if defined(METALLIC_LUMEN_RESTIR_COMPACT_HIT_LIGHTING) && METALLIC_LUMEN_RESTIR_COMPACT_HIT_LIGHTING
+#if METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE > 0
+    const uint hlInWave = WaveActiveCountBits(needsHitLighting);
+    const uint hlOffset = WavePrefixCountBits(needsHitLighting);
+    uint hlGlobalBase = 0u;
+    if (WaveIsFirstLane() && hlInWave > 0u) {
+        InterlockedAdd(resolveUniform(params.hitLightingCount)[0], hlInWave, hlGlobalBase);
+    }
+    hlGlobalBase = WaveReadLaneFirst(hlGlobalBase);
+    if (needsHitLighting) {
+        const uint globalSlot = hlGlobalBase + hlOffset;
+        if (globalSlot < params.maxHitLightingItems) {
+            resolveUniform(params.hitLightingItems)[globalSlot] = hitBookmark;
+        }
+    }
+#else
     if (groupIndex == 0u) {
         sharedHitLightingGroupCount = 0u;
     }
@@ -727,6 +781,7 @@ void lumenReSTIRInitialSampleMain(uint3 thread : SV_DispatchThreadID, uint group
             resolveUniform(params.hitLightingItems)[globalSlot] = hitBookmark;
         }
     }
+#endif
 #endif
 }
 
@@ -786,6 +841,10 @@ void lumenReSTIRHitLightingMain(uint3 thread : SV_DispatchThreadID)
 }
 #endif
 #endif // METALLIC_LUMEN_RESTIR_HWRT
+
+#if !defined(METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE)
+#define METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE 0
+#endif
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -1102,186 +1161,326 @@ int2 restirSpatialNeighborOffsetFromDir(float2 rotDir, uint sampleIndex, uint nu
     return int2(round(rotDir * (radiusNorm * kernelRadiusPx)));
 }
 
+#if defined(METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS) && METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS && \
+    (METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE == 0)
+groupshared uint sharedSpatialVisGroupCount;
+groupshared uint sharedSpatialVisGlobalBase;
+#endif
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void lumenReSTIRSpatialResampleMain(uint3 thread : SV_DispatchThreadID)
+void lumenReSTIRSpatialResampleMain(uint3 thread : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
 #if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
     LumenReSTIRSpatialResampleHwrtParams hwParams = getParameters<LumenReSTIRSpatialResampleHwrtParams>();
     LumenReSTIRSpatialResampleBaseParams params = hwParams.base;
+#elif defined(METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS) && METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS
+    LumenReSTIRSpatialResampleCompactVisParams visParams = getParameters<LumenReSTIRSpatialResampleCompactVisParams>();
+    LumenReSTIRSpatialResampleBaseParams params = visParams.base;
 #else
     LumenReSTIRSpatialResampleBaseParams params = getParameters<LumenReSTIRSpatialResampleBaseParams>();
 #endif
     const uint2 reservoirCoord = thread.xy;
     const uint2 resSize = uint2(params.reservoirWidth, params.reservoirHeight);
-    if (any(reservoirCoord >= resSize)) {
+    const uint2 viewSize = uint2(params.width, params.height);
+
+    // Uniform screen-to-world basis outside per-pixel branches so the driver scalarizes into UREGs.
+    ViewConstants view = resolveUniform(params.view)[0];
+    ScreenTraceProjection currProj = makeScreenTraceProjection(view.current, view.jitter.xy);
+    RestirScreenToWorldBasis currBasis = makeRestirScreenToWorldBasis(
+        currProj, view.jitter.xy, view.current.viewport.yz, params.temporalIndex, params.downsampleFactor, viewSize);
+    const bool canUseFoldedResCoord = !currBasis.orthographic &&
+        all((resSize - 1u) * currBasis.downsampleFactor + currBasis.tileJitter <= currBasis.maxScreenCoord);
+
+    bool needsCompactVis = false;
+    uint packedVisCoord = 0u;
+
+    if (all(reservoirCoord < resSize)) {
+        RWTexture2D<uint4> outRes = resolveUniform(params.outReservoir);
+        Texture2D<uint2> downGeomTex = resolveUniform(params.downsampledGeom);
+        float centerDepth = 0.0f;
+        float3 centerNormal = float3(0.0f);
+        if (!unpackRestirDownsampledGeom(downGeomTex.Load(int3(reservoirCoord, 0)), centerDepth, centerNormal)) {
+            storeRestirReservoir(outRes, reservoirCoord, initEmptyRestirReservoir());
+        } else {
+            const float3 centerPos = restirWorldPosFromBasis(currBasis, reservoirCoord, centerDepth);
+            Texture2D<uint4> inResTex = resolveUniform(params.inReservoir);
+
+            const uint numSamples = clamp(params.numSamples, 1u, 8u);
+            const float decay = clamp(params.spatialRadiusDecay, 0.1f, 1.0f);
+            const float passRadiusScale = (params.numPasses > 1u && params.passIndex > 0u)
+                ? pow(decay, float(params.passIndex))
+                : 1.0f;
+            const float kernelRadiusPx = max(params.kernelRadiusFraction * float(resSize.x) * passRadiusScale, 2.5f);
+            Texture2D<float> blueNoise = resolveUniform(params.blueNoiseScalar);
+
+            const uint passFrameSeed = params.temporalIndex * max(params.numPasses, 1u) + params.passIndex;
+            const float baseNoise = lumenProbeBlueNoiseScalar(blueNoise, reservoirCoord, passFrameSeed);
+            float2 initRotDir;
+            sincos((baseNoise + 0.37f * float(params.passIndex)) * kRestirGoldenAngle, initRotDir.y, initRotDir.x);
+
+            const bool isFinalPass = (params.passIndex + 1u) >= params.numPasses;
+#if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
+            const bool useHwrtLazy = params.visibilityMode == kRestirVisibilityHwrtLazy;
+            const bool useHwrtFinal = params.visibilityMode == kRestirVisibilityHwrtFinal && isFinalPass;
+#else
+            const bool useHwrtLazy = false;
+            const bool useHwrtFinal = false;
+#endif
+            const bool useScreenLazy = params.visibilityMode == kRestirVisibilityScreenHZB;
+
+            // Precompute scalar plane-distance coefficients (2 FMAs/neighbor in Pass 1, zero 3D nPos, zero rsqrt).
+            const float nStepX = dot(currBasis.stepX, centerNormal);
+            const float nStepY = dot(currBasis.stepY, centerNormal);
+            const float nBaseDir = dot(currBasis.baseDir, centerNormal);
+            const float nOriginDelta = dot((currBasis.orthographic ? currBasis.orthoOrigin : currBasis.eye) - centerPos, centerNormal);
+            const float dsF = float(currBasis.downsampleFactor);
+            const float nStepXFolded = nStepX * dsF;
+            const float nStepYFolded = nStepY * dsF;
+            const float nBaseDirFolded = nBaseDir + float(currBasis.tileJitter.x) * nStepX + float(currBasis.tileJitter.y) * nStepY;
+            const float normalDotThresh = max(params.normalDotThreshold, 0.0f);
+            const float normalDotThreshSq = normalDotThresh * normalDotThresh;
+
+            // Zero-spill Pass 1: downGeom.x > 0 guarantees M >= 1 across Stages 1-3, eliminating duplicate inResTex loads.
+            const float maxDepthDiff = params.planeErrorThreshold * 4.0f * max(centerDepth, 0.05f);
+            const float maxPlaneDist = params.planeErrorThreshold * max(centerDepth, 0.05f);
+            uint validMask = 0u;
+            uint validCount = 0u;
+            float2 rotDir = initRotDir;
+            for (uint s = 0u; s < numSamples; ++s) {
+                const int2 offset = restirSpatialNeighborOffsetFromDir(rotDir, s, numSamples, kernelRadiusPx);
+                rotDir = float2(
+                    rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
+                    rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
+                if (all(offset == int2(0))) {
+                    continue;
+                }
+                const int2 nCoordInt = int2(reservoirCoord) + offset;
+                if (any(nCoordInt < int2(0)) || any(nCoordInt >= int2(resSize))) {
+                    continue;
+                }
+                const uint2 nCoord = uint2(nCoordInt);
+                const uint2 rawDown = downGeomTex.Load(int3(nCoord, 0));
+                const float nDepth = asfloat(rawDown.x);
+                if (nDepth <= 0.0f || abs(nDepth - centerDepth) > maxDepthDiff) {
+                    continue;
+                }
+                // rsqrt-free octahedral normal angle rejection: uDot^2 >= thresh^2 * dot(uNorm, uNorm).
+                const int qx = int(rawDown.y << 16u) >> 16;
+                const int qy = int(rawDown.y) >> 16;
+                const float2 oct = float2(float(qx), float(qy)) * (1.0f / 32767.0f);
+                float3 uNorm = float3(oct.x, oct.y, 1.0f - abs(oct.x) - abs(oct.y));
+                const float octFold = max(-uNorm.z, 0.0f);
+                uNorm.x += uNorm.x >= 0.0f ? -octFold : octFold;
+                uNorm.y += uNorm.y >= 0.0f ? -octFold : octFold;
+                const float uDot = dot(centerNormal, uNorm);
+                if (uDot <= 0.0f || (uDot * uDot) < normalDotThreshSq * dot(uNorm, uNorm)) {
+                    continue;
+                }
+                float planeDist;
+                if (canUseFoldedResCoord) {
+                    planeDist = abs(nOriginDelta + (nBaseDirFolded + float(nCoord.x) * nStepXFolded + float(nCoord.y) * nStepYFolded) * nDepth);
+                } else {
+                    const uint2 sc = min(nCoord * currBasis.downsampleFactor + currBasis.tileJitter, currBasis.maxScreenCoord);
+                    planeDist = currBasis.orthographic
+                        ? abs(nOriginDelta + float(sc.x) * nStepX + float(sc.y) * nStepY + nBaseDir * nDepth)
+                        : abs(nOriginDelta + (nBaseDir + float(sc.x) * nStepX + float(sc.y) * nStepY) * nDepth);
+                }
+                if (planeDist > maxPlaneDist) {
+                    continue;
+                }
+                validMask |= (1u << s);
+                ++validCount;
+            }
+
+            if (validCount == 0u) {
+                outRes[reservoirCoord] = inResTex.Load(int3(reservoirCoord, 0));
+            } else {
+                LumenReSTIRReservoir canonical = loadRestirReservoir(inResTex, reservoirCoord);
+                const float canonicalPHat = restirTargetPdf(centerNormal, canonical.sample.rayDirection, canonical.sample.outgoingRadiance);
+                RestirPairwiseCombiner combiner = RestirPairwiseCombiner::create();
+                const float invValidCount = 1.0f / float(validCount);
+
+                // Zero-spill Pass 2: stream each accepted neighbor directly (only 1 live reservoir in registers).
+                uint validIdx = 0u;
+                rotDir = initRotDir;
+                for (uint s = 0u; s < numSamples; ++s) {
+                    const float2 curRotDir = rotDir;
+                    rotDir = float2(
+                        rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
+                        rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
+                    if ((validMask & (1u << s)) == 0u) {
+                        continue;
+                    }
+                    const int2 offset = restirSpatialNeighborOffsetFromDir(curRotDir, s, numSamples, kernelRadiusPx);
+                    const uint2 nCoord = uint2(int2(reservoirCoord) + offset);
+                    float nDepth = 0.0f;
+                    float3 nNorm = float3(0.0f);
+                    unpackRestirDownsampledGeom(downGeomTex.Load(int3(nCoord, 0)), nDepth, nNorm);
+                    const float3 nPos = restirWorldPosFromBasis(currBasis, nCoord, nDepth);
+                    LumenReSTIRReservoir nR = loadRestirReservoir(inResTex, nCoord);
+
+                    const float uSwap = lumenProbeBlueNoiseScalar(blueNoise, reservoirCoord, passFrameSeed * 11u + validIdx + 1u);
+                    ++validIdx;
+
+                    if (useHwrtLazy || useScreenLazy) {
+                        LumenReSTIRSample testShift;
+                        const float testJ = restirShiftSample(centerPos, centerNormal, nPos, nR.sample, testShift);
+                        if (testJ > 0.0f && nR.W > 0.0f && any(nR.sample.outgoingRadiance > 1e-6f)) {
+                            const bool vis = restirSampleVisibleFromCenter(
+#if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
+                                hwParams,
+#endif
+                                params, centerPos, centerDepth, centerNormal, testShift, baseNoise);
+                            if (!vis) {
+                                nR.W = 0.0f;
+                                nR.sample.outgoingRadiance = float3(0.0f);
+                            }
+                        }
+                    }
+
+                    LumenReSTIRSample shiftedFromN;
+                    float pHatFromN;
+                    combiner.streamNeighbor(
+                        centerPos, centerNormal, canonical, canonicalPHat,
+                        nPos, nNorm, nR,
+                        invValidCount, uSwap, shiftedFromN, pHatFromN);
+                }
+
+                const float uCanon = lumenProbeBlueNoiseScalar(blueNoise, reservoirCoord, passFrameSeed * 11u + 9u);
+                LumenReSTIRReservoir outR = combiner.finalize(canonical, canonicalPHat, validCount, params.maxSpatialM, uCanon);
+
+#if defined(METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS) && METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS
+                if (combiner.selectedFromNeighbor && outR.W > 0.0f &&
+                    any(outR.sample.outgoingRadiance > 1e-6f) &&
+                    dot(centerNormal, outR.sample.rayDirection) > 1e-4f) {
+                    const float visBias = max(params.rayBias, min(max(centerDepth, 0.0f) * 0.002f, 0.06f));
+                    const float visTMax = restirSampleIsFiniteHit(outR.sample)
+                        ? (outR.sample.hitDistance - max(visBias * 3.0f, outR.sample.hitDistance * 0.04f))
+                        : max(outR.sample.hitDistance - visBias * 2.0f, 0.0f);
+                    if (visTMax > visBias) {
+                        needsCompactVis = true;
+                        packedVisCoord = (reservoirCoord.x & 0xffffu) | ((reservoirCoord.y & 0xffffu) << 16u);
+                    }
+                }
+#else
+                if (useHwrtFinal && combiner.selectedFromNeighbor && outR.W > 0.0f &&
+                    any(outR.sample.outgoingRadiance > 1e-6f) &&
+                    dot(centerNormal, outR.sample.rayDirection) > 1e-4f) {
+                    const bool vis = restirSampleVisibleFromCenter(
+#if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
+                        hwParams,
+#endif
+                        params, centerPos, centerDepth, centerNormal, outR.sample, baseNoise);
+                    if (!vis) {
+                        outR.W = 0.0f;
+                        outR.sample.outgoingRadiance = float3(0.0f);
+                    }
+                }
+#endif
+                storeRestirReservoir(outRes, reservoirCoord, outR);
+            }
+        }
+    }
+
+#if defined(METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS) && METALLIC_LUMEN_RESTIR_SPATIAL_COMPACT_VIS
+#if METALLIC_LUMEN_RESTIR_WAVE_OP_SIZE > 0
+    const uint visInWave = WaveActiveCountBits(needsCompactVis);
+    const uint visOffset = WavePrefixCountBits(needsCompactVis);
+    uint visGlobalBase = 0u;
+    if (WaveIsFirstLane() && visInWave > 0u) {
+        InterlockedAdd(resolveUniform(visParams.visCount)[0], visInWave, visGlobalBase);
+    }
+    visGlobalBase = WaveReadLaneFirst(visGlobalBase);
+    if (needsCompactVis) {
+        const uint globalSlot = visGlobalBase + visOffset;
+        if (globalSlot < visParams.maxVisItems) {
+            resolveUniform(visParams.visItems)[globalSlot] = packedVisCoord;
+        }
+    }
+#else
+    if (groupIndex == 0u) {
+        sharedSpatialVisGroupCount = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint localSlot = 0u;
+    if (needsCompactVis) {
+        InterlockedAdd(sharedSpatialVisGroupCount, 1u, localSlot);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex == 0u && sharedSpatialVisGroupCount > 0u) {
+        InterlockedAdd(resolveUniform(visParams.visCount)[0], sharedSpatialVisGroupCount, sharedSpatialVisGlobalBase);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (needsCompactVis) {
+        const uint globalSlot = sharedSpatialVisGlobalBase + localSlot;
+        if (globalSlot < visParams.maxVisItems) {
+            resolveUniform(visParams.visItems)[globalSlot] = packedVisCoord;
+        }
+    }
+#endif
+#endif
+}
+
+#if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
+// Lean indirect HWRT visibility pass for compacted hwrtFinal candidates (~50% active pixels, 100% SIMD lane util).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lumenReSTIRSpatialVisibilityMain(uint3 thread : SV_DispatchThreadID)
+{
+    LumenReSTIRSpatialVisibilityParams params = getParameters<LumenReSTIRSpatialVisibilityParams>();
+    const uint count = min(resolveUniform(params.visCount)[0], params.maxItems);
+    const uint idx = thread.x;
+    if (idx >= count) {
         return;
     }
 
-    RWTexture2D<uint4> outRes = resolveUniform(params.outReservoir);
+    const uint packedCoord = resolveUniform(params.visItems)[idx];
+    const uint2 coord = uint2(packedCoord & 0xffffu, packedCoord >> 16u);
 
-    Texture2D<uint2> downGeomTex = resolveUniform(params.downsampledGeom);
     float centerDepth = 0.0f;
     float3 centerNormal = float3(0.0f);
-    if (!unpackRestirDownsampledGeom(downGeomTex.Load(int3(reservoirCoord, 0)), centerDepth, centerNormal)) {
-        storeRestirReservoir(outRes, reservoirCoord, initEmptyRestirReservoir());
+    if (!unpackRestirDownsampledGeom(resolveUniform(params.downsampledGeom).Load(int3(coord, 0)), centerDepth, centerNormal)) {
         return;
     }
 
     ViewConstants view = resolveUniform(params.view)[0];
-    const uint2 viewSize = uint2(params.width, params.height);
-    const uint2 maxScreenCoord = viewSize - 1u;
-    const float2 invViewSize = 1.0f / float2(viewSize);
-    const uint2 tileJitter = restirTileJitter(params.temporalIndex, params.downsampleFactor);
     ScreenTraceProjection currProj = makeScreenTraceProjection(view.current, view.jitter.xy);
-    float3 centerPos = restirWorldPosFromDepthFast(
-        currProj, reservoirCoord, tileJitter, params.downsampleFactor, maxScreenCoord, invViewSize, centerDepth);
+    RestirScreenToWorldBasis currBasis = makeRestirScreenToWorldBasis(
+        currProj, view.jitter.xy, view.current.viewport.yz,
+        params.temporalIndex, params.downsampleFactor, uint2(params.width, params.height));
+    const float3 centerPos = restirWorldPosFromBasis(currBasis, coord, centerDepth);
 
-    Texture2D<uint4> inResTex = resolveUniform(params.inReservoir);
-    LumenReSTIRReservoir canonical = loadRestirReservoir(inResTex, reservoirCoord);
+    RWTexture2D<uint4> outRes = resolveUniform(params.outReservoir);
+    const uint4 packed = outRes[coord];
+    const float3 rayDir = unpackRestirOct16(packed.x);
+    const float hitDist = unpackRestirHitDist(packed.w);
+    const uint flags = packed.z & 0xfu;
+    const bool isFiniteHit = ((flags & kRestirFlagHit) != 0u) && ((flags & kRestirFlagWRC) == 0u);
 
-    const uint numSamples = clamp(params.numSamples, 1u, 8u);
-    // Multi-scale progressive spatial radius across passes (coarse global propagation -> fine local refinement).
-    const float decay = clamp(params.spatialRadiusDecay, 0.1f, 1.0f);
-    const float passRadiusScale = (params.numPasses > 1u && params.passIndex > 0u)
-        ? pow(decay, float(params.passIndex))
-        : 1.0f;
-    const float kernelRadiusPx = max(params.kernelRadiusFraction * float(resSize.x) * passRadiusScale, 2.5f);
-    Texture2D<float> blueNoise = resolveUniform(params.blueNoiseScalar);
-
-    // Include passIndex in RNG frame stream so consecutive spatial passes use independent rotations & swaps.
-    const uint passFrameSeed = params.temporalIndex * max(params.numPasses, 1u) + params.passIndex;
-    const float baseNoise = lumenProbeBlueNoiseScalar(blueNoise, reservoirCoord, passFrameSeed);
-    float2 initRotDir;
-    sincos((baseNoise + 0.37f * float(params.passIndex)) * kRestirGoldenAngle, initRotDir.y, initRotDir.x);
-
-    const bool isFinalPass = (params.passIndex + 1u) >= params.numPasses;
-#if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
-    const bool useHwrtLazy = params.visibilityMode == kRestirVisibilityHwrtLazy;
-    const bool useHwrtFinal = params.visibilityMode == kRestirVisibilityHwrtFinal && isFinalPass;
-#else
-    const bool useHwrtLazy = false;
-    const bool useHwrtFinal = false;
-#endif
-    const bool useScreenLazy = params.visibilityMode == kRestirVisibilityScreenHZB;
-
-    // Zero-spill Pass 1: record an 8-bit validMask + exact validCount K (single sincos + incremental rotation).
-    const float maxDepthDiff = params.planeErrorThreshold * 4.0f * max(centerDepth, 0.05f);
-    const float maxPlaneDist = params.planeErrorThreshold * max(centerDepth, 0.05f);
-    uint validMask = 0u;
-    uint validCount = 0u;
-    float2 rotDir = initRotDir;
-    for (uint s = 0u; s < numSamples; ++s) {
-        const int2 offset = restirSpatialNeighborOffsetFromDir(rotDir, s, numSamples, kernelRadiusPx);
-        rotDir = float2(
-            rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
-            rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
-        if (all(offset == int2(0))) {
-            continue;
-        }
-        int2 nCoordInt = int2(reservoirCoord) + offset;
-        if (any(nCoordInt < int2(0)) || any(nCoordInt >= int2(resSize))) {
-            continue;
-        }
-        uint2 nCoord = uint2(nCoordInt);
-        float nDepth = 0.0f;
-        float3 nNorm = float3(0.0f);
-        if (!unpackRestirDownsampledGeom(downGeomTex.Load(int3(nCoord, 0)), nDepth, nNorm)) {
-            continue;
-        }
-        if (dot(centerNormal, nNorm) < params.normalDotThreshold || abs(nDepth - centerDepth) > maxDepthDiff) {
-            continue;
-        }
-        float3 nPos = restirWorldPosFromDepthFast(
-            currProj, nCoord, tileJitter, params.downsampleFactor, maxScreenCoord, invViewSize, nDepth);
-        if (abs(dot(nPos - centerPos, centerNormal)) > maxPlaneDist) {
-            continue;
-        }
-        if (!restirPackedHasM(inResTex.Load(int3(nCoord, 0)).z)) {
-            continue;
-        }
-        validMask |= (1u << s);
-        ++validCount;
-    }
-
-    if (validCount == 0u) {
-        storeRestirReservoir(outRes, reservoirCoord, canonical);
+    const float bias = max(params.rayBias, min(max(centerDepth, 0.0f) * 0.002f, 0.06f));
+    const float tMax = isFiniteHit
+        ? (hitDist - max(bias * 3.0f, hitDist * 0.04f))
+        : max(hitDist - bias * 2.0f, 0.0f);
+    if (tMax <= bias) {
         return;
     }
 
-    float canonicalPHat = restirTargetPdf(centerNormal, canonical.sample.rayDirection, canonical.sample.outgoingRadiance);
-    RestirPairwiseCombiner combiner = RestirPairwiseCombiner::create();
-    const float invValidCount = 1.0f / float(validCount);
-
-    // Zero-spill Pass 2: stream each accepted neighbor directly (only 1 live reservoir in registers).
-    uint validIdx = 0u;
-    rotDir = initRotDir;
-    for (uint s = 0u; s < numSamples; ++s) {
-        const float2 curRotDir = rotDir;
-        rotDir = float2(
-            rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
-            rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
-        if ((validMask & (1u << s)) == 0u) {
-            continue;
-        }
-        const int2 offset = restirSpatialNeighborOffsetFromDir(curRotDir, s, numSamples, kernelRadiusPx);
-        uint2 nCoord = uint2(int2(reservoirCoord) + offset);
-        float nDepth = 0.0f;
-        float3 nNorm = float3(0.0f);
-        unpackRestirDownsampledGeom(downGeomTex.Load(int3(nCoord, 0)), nDepth, nNorm);
-        float3 nPos = restirWorldPosFromDepthFast(
-            currProj, nCoord, tileJitter, params.downsampleFactor, maxScreenCoord, invViewSize, nDepth);
-        LumenReSTIRReservoir nR = loadRestirReservoir(inResTex, nCoord);
-
-        float uSwap = lumenProbeBlueNoiseScalar(blueNoise, reservoirCoord, passFrameSeed * 11u + validIdx + 1u);
-        ++validIdx;
-
-        // If lazy visibility (hwrtLazy or screenHZB) is enabled, check shifted neighbor sample visibility.
-        if (useHwrtLazy || useScreenLazy) {
-            LumenReSTIRSample testShift;
-            float testJ = restirShiftSample(centerPos, centerNormal, nPos, nR.sample, testShift);
-            if (testJ > 0.0f && nR.W > 0.0f && any(nR.sample.outgoingRadiance > 1e-6f)) {
-                bool vis = restirSampleVisibleFromCenter(
-#if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
-                    hwParams,
+    LumenHardwareTraceScene hwScene = resolveLumenHardwareTraceScene(params.hwTrace);
+#if defined(METALLIC_LUMEN_HWRT_ALPHA_MASK) && METALLIC_LUMEN_HWRT_ALPHA_MASK
+    LumenHardwareMaterialScene matScene = resolveLumenHardwareMaterialScene(params.hwMaterial);
+    const bool occluded = traceLumenHardwareVisibilityRay(
+        hwScene, matScene, centerPos + centerNormal * bias, rayDir, bias, tMax);
+#else
+    const bool occluded = traceLumenHardwareVisibilityRay(
+        hwScene, centerPos + centerNormal * bias, rayDir, bias, tMax);
 #endif
-                    params, centerPos, centerDepth, centerNormal, testShift, baseNoise);
-                if (!vis) {
-                    // Occluded neighbor sample: treat neighbor contribution as 0 while keeping its confidence M in MIS!
-                    nR.W = 0.0f;
-                    nR.sample.outgoingRadiance = float3(0.0f);
-                }
-            }
-        }
-
-        LumenReSTIRSample shiftedFromN;
-        float pHatFromN;
-        combiner.streamNeighbor(
-            centerPos, centerNormal, canonical, canonicalPHat,
-            nPos, nNorm, nR,
-            invValidCount, uSwap, shiftedFromN, pHatFromN);
+    if (occluded) {
+        // Clear radiance (y=0) and W (w[0..15]=0) while preserving rayDir, flags, M, hitNormal, and hitDist.
+        outRes[coord] = uint4(packed.x, 0u, packed.z, packed.w & 0xffff0000u);
     }
-
-    float uCanon = lumenProbeBlueNoiseScalar(blueNoise, reservoirCoord, passFrameSeed * 11u + 9u);
-    LumenReSTIRReservoir outR = combiner.finalize(canonical, canonicalPHat, validCount, params.maxSpatialM, uCanon);
-
-    // Default hwrtFinal mode: trace at most 1 short hardware visibility ray only when a live neighbor sample won.
-    if (useHwrtFinal && combiner.selectedFromNeighbor && outR.W > 0.0f &&
-        any(outR.sample.outgoingRadiance > 1e-6f) &&
-        dot(centerNormal, outR.sample.rayDirection) > 1e-4f) {
-        bool vis = restirSampleVisibleFromCenter(
-#if defined(METALLIC_LUMEN_RESTIR_HWRT) && METALLIC_LUMEN_RESTIR_HWRT
-            hwParams,
-#endif
-            params, centerPos, centerDepth, centerNormal, outR.sample, baseNoise);
-        if (!vis) {
-            outR.W = 0.0f;
-            outR.sample.outgoingRadiance = float3(0.0f);
-        }
-    }
-
-    storeRestirReservoir(outRes, reservoirCoord, outR);
 }
+#endif
 
 // ============================================================================
 // Stage 4: Full-Resolution Upsample & Diffuse / RoughSpecular Integration
@@ -1503,6 +1702,122 @@ float evalRestirUpsampleBilateralWeight(
     return exp2(depthExp) * normalW;
 }
 
+#if defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE) && METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE
+// Cooperative 14x14 pre-decoded reservoir tile for [16, 16, 1] downsampleFactor=2 Spiral upsample (kernelSize <= 2.55):
+//   - Core reservoir region is 8x8; +/-1 jitter rounding + +/-2 spiral radius => 14x14 = 196 entries (< 256 threads).
+//   - 196 loads & oct16/RGB9E5/W/luma decodes per 256 pixels (15.7x fewer than 256x12 direct loads), 9.19 KB groupshared.
+static const uint kRestirUpsTileDim = 14u;
+static const uint kRestirUpsTileCount = kRestirUpsTileDim * kRestirUpsTileDim;
+groupshared float4 sharedUpsDownNormDepth[kRestirUpsTileCount]; // .xyz = unit normal, .w = linearDepth (<= 0 invalid)
+groupshared float4 sharedUpsTapRadLuma[kRestirUpsTileCount];    // .rgb = rad * W, .w = baseLuma (0 if empty/dark)
+groupshared float4 sharedUpsTapDirMeta[kRestirUpsTileCount];    // .xyz = unit rayDir, .w = -1 (!hasM) | 0 | 1 (moving)
+
+void accumulateUpsampleSharedTap(
+    uint tileIdx,
+    float weight,
+    float3 worldNormal,
+    float3 viewDir,
+    float NoV,
+    float specA2Minus1,
+    float specA2Over4Pi,
+    bool evalRoughSpec,
+    inout float3 diffuseSum,
+    inout float3 specSum,
+    inout float movingSum,
+    inout float totalWeight,
+    inout float lumaSum,
+    inout float lumaSqSum)
+{
+    const float4 dirMeta = sharedUpsTapDirMeta[tileIdx];
+    if (dirMeta.w < 0.0f) {
+        return;
+    }
+    const float4 radLuma = sharedUpsTapRadLuma[tileIdx];
+    if (radLuma.w > 0.0f) {
+        const float NoL = dot(worldNormal, dirMeta.xyz);
+        if (NoL > 0.0f) {
+            diffuseSum += radLuma.rgb * (NoL * weight);
+#if !defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_ROUGH_SPEC) || METALLIC_LUMEN_RESTIR_UPSAMPLE_ROUGH_SPEC
+            if (evalRoughSpec) {
+                // Exact 1-SFU algebraic GGX PDF + Karis tonemap (no rsqrt, no half-vector H):
+                //   s = 1 + dot(V, L) = 2 * VoH^2, NoH^2 = (NoV + NoL)^2 / (2 * s), NoH / VoH = (NoV + NoL) / s.
+                const float s = max(1.0f + dot(viewDir, dirMeta.xyz), 0.005f);
+                const float noSum = max(NoV + NoL, 0.0f);
+                const float noSumSq = min(noSum * noSum, 2.0f * s);
+                const float dS = 0.5f * specA2Minus1 * noSumSq + s;
+                const float numS = (specA2Over4Pi * noSum) * s;
+                const float denS = max(dS * dS, max(numS * 0.0625f, 1e-6f * s));
+                specSum += radLuma.rgb * ((numS * weight) / (denS + radLuma.w * numS));
+            }
+#endif
+#if !defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_VARIANCE) || METALLIC_LUMEN_RESTIR_UPSAMPLE_WRITE_VARIANCE
+            const float luma = radLuma.w * NoL;
+            lumaSum += weight * luma;
+            lumaSqSum += weight * (luma * luma);
+#endif
+        }
+    }
+#if !defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_FAST_UPDATE) || METALLIC_LUMEN_RESTIR_UPSAMPLE_FAST_UPDATE
+    movingSum += dirMeta.w * weight;
+#endif
+    totalWeight += weight;
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void lumenReSTIRUpsampleIntegrateMain(uint3 groupId : SV_GroupID, uint3 thread : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    LumenReSTIRUpsampleParams params = getParameters<LumenReSTIRUpsampleParams>();
+    const uint2 pixel = thread.xy;
+    const uint2 viewSize = uint2(params.width, params.height);
+    const uint2 resSize = uint2(params.reservoirWidth, params.reservoirHeight);
+    Texture2D<uint4> resTex = resolveUniform(params.reservoir);
+    Texture2D<uint2> downGeomTex = resolveUniform(params.downsampledGeom);
+
+    const int2 tileOrigin = int2(groupId.xy * uint2(8u, 8u)) - int2(3, 3);
+    if (groupIndex < kRestirUpsTileCount) {
+        const uint ty = groupIndex / kRestirUpsTileDim;
+        const uint tx = groupIndex - ty * kRestirUpsTileDim;
+        const int2 rc = tileOrigin + int2(int(tx), int(ty));
+        float4 nd = float4(0.0f, 0.0f, 0.0f, -1.0f);
+        float4 radLuma = float4(0.0f);
+        float4 dirMeta = float4(0.0f, 0.0f, 0.0f, -1.0f);
+        if (all(rc >= int2(0)) && all(rc < int2(resSize))) {
+            float sDepth = 0.0f;
+            float3 sNorm = float3(0.0f);
+            if (unpackRestirDownsampledGeom(downGeomTex.Load(int3(rc, 0)), sDepth, sNorm)) {
+                nd = float4(sNorm, sDepth);
+                const uint4 packed = resTex.Load(int3(rc, 0));
+                if (restirPackedHasM(packed.z)) {
+                    const float moving = (packed.z & kRestirFlagMoving) != 0u ? 1.0f : 0.0f;
+                    const float W = unpackRestirW(packed.w);
+                    if (W > 0.0f && packed.y != 0u) {
+                        const float3 rayDir = unpackRestirOct16(packed.x);
+                        const float radScale = asfloat(((packed.y >> 4u) & 0x0f800000u) + 0x33800000u) * W;
+                        const float3 radMantissa = float3(
+                            float(packed.y & 0x1ffu),
+                            float((packed.y >> 9u) & 0x1ffu),
+                            float((packed.y >> 18u) & 0x1ffu));
+                        const float3 radW = radMantissa * radScale;
+                        const float baseLuma = Metallic.WorkingColor::luminance(radW);
+                        radLuma = float4(radW, baseLuma);
+                        dirMeta = float4(rayDir, moving);
+                    } else {
+                        dirMeta = float4(0.0f, 0.0f, 0.0f, moving);
+                    }
+                }
+            }
+        }
+        sharedUpsDownNormDepth[groupIndex] = nd;
+        sharedUpsTapRadLuma[groupIndex] = radLuma;
+        sharedUpsTapDirMeta[groupIndex] = dirMeta;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (any(pixel >= viewSize)) {
+        return;
+    }
+#else
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
@@ -1514,6 +1829,7 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         return;
     }
     const uint2 resSize = uint2(params.reservoirWidth, params.reservoirHeight);
+#endif
 
     const int3 texel = int3(pixel, 0);
     const bool useSceneDepth = (params.flags & kRestirUpsampleFlagUseSceneDepth) != 0u;
@@ -1605,8 +1921,10 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         receiverPos = float4(pos, depth);
     }
 
+#if !defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE) || !METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE
     Texture2D<uint4> resTex = resolveUniform(params.reservoir);
     Texture2D<uint2> downGeomTex = resolveUniform(params.downsampledGeom);
+#endif
 
     float3 normalRaw = resolveUniform(params.normal).Load(texel).xyz;
     float nLenSq = dot(normalRaw, normalRaw);
@@ -1705,7 +2023,6 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         }
     } else {
         // Default: Golden-angle spiral upsample aligned to the jittered reservoir grid (fixes UE6 B5).
-        // 4-tap batched downGeomTex loads + 2-wide reservoir loads overlap texture latency at 0 B groupshared.
 #if defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_NUM_TAPS)
         const uint numTaps = uint(METALLIC_LUMEN_RESTIR_UPSAMPLE_NUM_TAPS);
 #else
@@ -1718,6 +2035,65 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         sincos(noise * kRestirGoldenAngle, rotDir.y, rotDir.x);
         const float radiusStepScale = params.kernelSize * rsqrt(float(numTaps));
 
+#if defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE) && METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE
+        const float nTileBase = planeEval.nBaseDirFolded
+            + float(tileOrigin.x) * planeEval.nStepXFolded
+            + float(tileOrigin.y) * planeEval.nStepYFolded;
+        const int2 localCenter = centerRes - tileOrigin;
+        const float NoV = dot(worldNormal, viewDir);
+        const float specA2Minus1 = specA2 - 1.0f;
+#if defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_NUM_TAPS)
+        [unroll]
+#endif
+        for (uint s = 0u; s < numTaps; ++s) {
+            int2 lc = localCenter;
+            if (s > 0u) {
+                rotDir = float2(
+                    rotDir.x * kRestirGoldenCos - rotDir.y * kRestirGoldenSin,
+                    rotDir.x * kRestirGoldenSin + rotDir.y * kRestirGoldenCos);
+                lc = localCenter + int2(round(rotDir * (kRestirSqrtLut16[s] * radiusStepScale)));
+            }
+            if (all(uint2(lc) < kRestirUpsTileDim)) {
+                const uint tileIdx = uint(lc.y) * kRestirUpsTileDim + uint(lc.x);
+                const float4 nd = sharedUpsDownNormDepth[tileIdx];
+                if (nd.w > 0.0f) {
+                    float planeDist;
+                    if (planeEval.canUseFoldedResCoord) {
+                        planeDist = abs(planeEval.nOriginDelta + (nTileBase + float(lc.x) * planeEval.nStepXFolded + float(lc.y) * planeEval.nStepYFolded) * nd.w);
+                    } else {
+                        const uint2 rc = uint2(tileOrigin + lc);
+                        const uint2 sc = min(rc * planeEval.downsampleFactor + planeEval.tileJitter, planeEval.maxScreenCoord);
+                        planeDist = planeEval.orthographic
+                            ? abs(planeEval.nOriginDelta + float(sc.x) * planeEval.nStepX + float(sc.y) * planeEval.nStepY + planeEval.nBaseDir * nd.w)
+                            : abs(planeEval.nOriginDelta + (planeEval.nBaseDir + float(sc.x) * planeEval.nStepX + float(sc.y) * planeEval.nStepY) * nd.w);
+                    }
+                    const float depthExp = (planeDist * planeDist) * planeEval.negDepthScaleInvDepthSq;
+                    if (depthExp >= -16.61f) {
+                        const float uDot = dot(worldNormal, nd.xyz);
+                        if (uDot > 0.0f) {
+                            float normalW;
+                            if (planeEval.normalWeightPower == 8.0f) {
+                                const float c2 = min(uDot * uDot, 1.0f);
+                                const float c4 = c2 * c2;
+                                normalW = c4 * c4;
+                            } else {
+                                normalW = pow(saturate(uDot), planeEval.normalWeightPower);
+                            }
+                            if (normalW > 1e-5f) {
+                                const float w = exp2(depthExp) * normalW;
+                                if (w > 1e-5f) {
+                                    accumulateUpsampleSharedTap(tileIdx, w, worldNormal, viewDir,
+                                        NoV, specA2Minus1, specA2Over4Pi, evalRoughSpec,
+                                        diffuseSum, specSum, movingSum, totalWeight, lumaSum, lumaSqSum);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#else
+        // 4-tap batched downGeomTex loads + 2-wide reservoir loads overlap texture latency at 0 B groupshared.
         const int2 resSizeInt = int2(resSize);
 #if defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_NUM_TAPS)
         [unroll]
@@ -1803,6 +2179,7 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
                     diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
             }
         }
+#endif
     }
 
     // Fallback to best geometry-aligned 3x3 reservoir if strict bilateral weights rejected all taps.
@@ -1810,6 +2187,38 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
     if (!lightingValid) {
         int2 baseNearest = clamp(int2(pixel / params.downsampleFactor), int2(0), max(int2(resSize) - 1, int2(0)));
         float bestScore = -1.0f;
+#if defined(METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE) && METALLIC_LUMEN_RESTIR_UPSAMPLE_SHARED_TILE
+        uint bestTileIdx = 0u;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int2 c = clamp(baseNearest + int2(dx, dy), int2(0), int2(resSize) - 1);
+                const int2 lc = c - tileOrigin;
+                if (all(uint2(lc) < kRestirUpsTileDim)) {
+                    const uint tileIdx = uint(lc.y) * kRestirUpsTileDim + uint(lc.x);
+                    const float4 nd = sharedUpsDownNormDepth[tileIdx];
+                    if (nd.w <= 0.0f) {
+                        continue;
+                    }
+                    const float nDot = dot(worldNormal, nd.xyz);
+                    if (nDot <= 0.1f) { continue; }
+                    const float relDepth = abs(nd.w - receiverPos.w) / max(receiverPos.w, 0.05f);
+                    const float score = nDot / (1.0f + relDepth * 10.0f);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestTileIdx = tileIdx;
+                    }
+                }
+            }
+        }
+        if (bestScore > 0.0f) {
+            accumulateUpsampleSharedTap(bestTileIdx, 1.0f, worldNormal, viewDir,
+                dot(worldNormal, viewDir), specA2 - 1.0f, specA2Over4Pi, evalRoughSpec,
+                diffuseSum, specSum, movingSum, totalWeight, lumaSum, lumaSqSum);
+            lightingValid = totalWeight > 1e-4f;
+        }
+#else
         uint2 bestCoord = uint2(baseNearest);
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
@@ -1835,6 +2244,7 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
                 diffuseSum, specSum, hitDistSum, movingSum, totalWeight, lumaSum, lumaSqSum);
             lightingValid = totalWeight > 1e-4f;
         }
+#endif
     }
 
     float3 irradianceOverPi = float3(0.0f);
