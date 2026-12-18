@@ -28,6 +28,11 @@ static const uint kLumenTemporalGeomUseMotionVectors = 1u << 1u;
 
 typealias DiffuseTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
 typealias FullPrecisionTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 1>;
+#if defined(METALLIC_LUMEN_PRE_EXPOSED_HDR)
+typealias OutputColorTexture = DiffuseTexture;
+#else
+typealias OutputColorTexture = FullPrecisionTexture;
+#endif
 typealias ScalarTexture = _Texture<float, __Shape2D, 0, 0, 0, 1, 0, 0, 6>;
 typealias ScreenHistoryColorTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 5>; // R11fG11fB10f
 typealias PackedUint32Texture = _Texture<uint, __Shape2D, 0, 0, 0, 1, 0, 0, 37>; // R32Uint
@@ -41,7 +46,7 @@ struct LumenTemporalGatherParams
     ResourceHandle<Texture2D<float4>> previousDiffuse;
     ResourceHandle<Texture2D<uint>> previousGeometry;
     ResourceHandle<DiffuseTexture> indirectOutput;
-    ResourceHandle<FullPrecisionTexture> color;
+    ResourceHandle<OutputColorTexture> color;
     ResourceHandle<ScalarTexture> historyWeight;
     ResourceHandle<DiffuseTexture> currentDiffuse;
     ResourceHandle<PackedUint32Texture> currentGeometry;
@@ -93,7 +98,7 @@ struct LumenTemporalGatherParams
     uint geometryFlags;
     ResourceHandle<SamplerState> historyLinearSampler;
     ResourceHandle<SamplerState> historyPointSampler;
-    uint geomPad2;
+    float hdrPreExposure;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> roughSpecular;
     ResourceHandle<Texture2D<float4>> previousRoughSpecular;
@@ -113,7 +118,7 @@ struct LumenHistoryFixParams
     ResourceHandle<Texture2D<float4>> diffuseAlbedo;
     ResourceHandle<Texture2D<float>> sceneDepth;
     ResourceHandle<DiffuseTexture> indirectOutput;
-    ResourceHandle<FullPrecisionTexture> color;
+    ResourceHandle<OutputColorTexture> color;
     ResourceHandle<DiffuseTexture> currentDiffuse;
     ResourceHandle<ScalarTexture> screenHistoryDepth;
     ResourceHandle<ScreenHistoryColorTexture> screenHistoryColor;
@@ -144,7 +149,7 @@ struct LumenHistoryFixParams
     ViewCameraConstants currentCamera;
     float2 currentJitter;
     uint directDispatch;
-    uint fixPad1;
+    float hdrPreExposure;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> tempRoughSpecular;
     ResourceHandle<DiffuseTexture> roughSpecularOutput;
@@ -171,10 +176,29 @@ uint2 unpackHistoryFixTile(uint packed)
 static const float kLumenHistoryDistanceThreshold = 0.01f;
 static const float kLumenHistoryNormalCosThreshold = 0.7071067811865476f;
 
+float4 composeSceneColorAndScreenHistory(
+    float4 directColorSample,
+    float3 physicalIndirect,
+    float hdrPreExposure,
+    out float3 physicalScreenHistoryRgb)
+{
+#if defined(METALLIC_LUMEN_PRE_EXPOSED_HDR)
+    const float invPreExposure = rcp(hdrPreExposure);
+    // directColorSample is pre-exposed; keep screenHistoryColor in unexposed physical radiance
+    // so LumenReflectionPass screen traces never double-multiply pre-exposure.
+    physicalScreenHistoryRgb = directColorSample.rgb * invPreExposure + physicalIndirect;
+    return float4(min(directColorSample.rgb + physicalIndirect * hdrPreExposure, float3(65000.0f)), directColorSample.a);
+#else
+    physicalScreenHistoryRgb = directColorSample.rgb + physicalIndirect;
+    return float4(physicalScreenHistoryRgb, directColorSample.a);
+#endif
+}
+
 #if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
 float4 composeLumenReflectionsPreloaded(float4 baseSceneColor, float surfaceDepth, int3 texel, float maxRoughness,
-    float4 specular, ResourceHandle<Texture2D<float4>> bilateralReflectionsHandle, float3 roughSpecularLighting)
+    float4 specular, ResourceHandle<Texture2D<float4>> bilateralReflectionsHandle, float3 roughSpecularLighting,
+    float hdrPreExposure)
 {
     float3 lighting = 0.0f;
     if (surfaceDepth > 0.0f && any(specular.xyz > 0.0f)) {
@@ -188,12 +212,17 @@ float4 composeLumenReflectionsPreloaded(float4 baseSceneColor, float surfaceDept
         }
         lighting *= specular.xyz;
     }
+#if defined(METALLIC_LUMEN_PRE_EXPOSED_HDR)
+    return float4(min(baseSceneColor.rgb - min(-(lighting * hdrPreExposure), 0.0f), float3(65000.0f)), baseSceneColor.a);
+#else
     return float4(baseSceneColor.rgb - min(-lighting, 0.0f), baseSceneColor.a);
+#endif
 }
 #endif
 
 float4 composeLumenReflections(float4 baseSceneColor, float surfaceDepth, uint2 pixel, float maxRoughness,
-    ResourceHandle<Texture2D<float4>> specularHandle, ResourceHandle<Texture2D<float4>> bilateralReflectionsHandle
+    ResourceHandle<Texture2D<float4>> specularHandle, ResourceHandle<Texture2D<float4>> bilateralReflectionsHandle,
+    float hdrPreExposure
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     , float3 roughSpecularLighting
 #endif
@@ -203,7 +232,7 @@ float4 composeLumenReflections(float4 baseSceneColor, float surfaceDepth, uint2 
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     const float4 specular = surfaceDepth > 0.0f ? resolveUniform(specularHandle).Load(texel) : 0.0f;
     return composeLumenReflectionsPreloaded(baseSceneColor, surfaceDepth, texel, maxRoughness, specular,
-        bilateralReflectionsHandle, roughSpecularLighting);
+        bilateralReflectionsHandle, roughSpecularLighting, hdrPreExposure);
 #else
     float3 lighting = 0.0f;
     const float4 reflection = resolveUniform(bilateralReflectionsHandle).Load(texel);
@@ -211,7 +240,11 @@ float4 composeLumenReflections(float4 baseSceneColor, float surfaceDepth, uint2 
         const float3 specular = resolveUniform(specularHandle).Load(texel).xyz;
         lighting = reflection.rgb * reflection.a * specular;
     }
+#if defined(METALLIC_LUMEN_PRE_EXPOSED_HDR)
+    return float4(min(baseSceneColor.rgb - min(-(lighting * hdrPreExposure), 0.0f), float3(65000.0f)), baseSceneColor.a);
+#else
     return float4(baseSceneColor.rgb - min(-lighting, 0.0f), baseSceneColor.a);
+#endif
 #endif
 }
 #endif
@@ -1232,7 +1265,7 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
 #endif
         }
 #else
-        FullPrecisionTexture color = resolveUniform(params.color);
+        OutputColorTexture color = resolveUniform(params.color);
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
         storedRoughSpecular = surfaceDepth > 0.0f
             ? quantizeHistoryLighting(-min(-outRoughSpecular, 0.0f), randomScalar) : 0.0f;
@@ -1267,22 +1300,23 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         resolveUniform(params.indirectOutput)[thread.xy] = float4(storedDiffuse, newDiffuseLighting.w);
 #endif
 #endif
-        float4 sceneColor = float4(scene.rgb + sceneIndirect, scene.a);
+        float3 physicalScreenHistoryRgb = 0.0f;
+        float4 sceneColor = composeSceneColorAndScreenHistory(scene, sceneIndirect, params.hdrPreExposure, physicalScreenHistoryRgb);
         // UE 5.7.4 ScreenSpaceRayTracingInput extracts resolved color and depth before specular reflection composite.
 #if defined(METALLIC_LUMEN_PUBLISH_SCREEN_TRACE_HISTORY)
         if (params.publishScreenTraceHistory != 0u) {
             float depthOut = useSceneDepth ? rawSceneDepth : sceneDepthTex.Load(texel);
             resolveUniform(params.screenHistoryDepth)[thread.xy] = depthOut;
-            resolveUniform(params.screenHistoryColor)[thread.xy] = float4(clamp(sceneColor.rgb, 0.0f, 65000.0f), 0.0f);
+            resolveUniform(params.screenHistoryColor)[thread.xy] = float4(clamp(physicalScreenHistoryRgb, 0.0f, 65000.0f), 0.0f);
         }
 #endif
 #if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
         sceneColor = composeLumenReflectionsPreloaded(sceneColor, surfaceDepth, texel, params.reflectionMaxRoughness,
-            specularSample, params.bilateralReflections, float3(half3(storedRoughSpecular)));
+            specularSample, params.bilateralReflections, float3(half3(storedRoughSpecular)), params.hdrPreExposure);
 #else
         sceneColor = composeLumenReflections(sceneColor, surfaceDepth, thread.xy, params.reflectionMaxRoughness,
-            params.specular, params.bilateralReflections);
+            params.specular, params.bilateralReflections, params.hdrPreExposure);
 #endif
 #endif
         color[thread.xy] = sceneColor;
@@ -1351,21 +1385,22 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
 #endif
         }
 #endif
-        float4 sceneColor = float4(prefetchedScene.rgb + sceneIndirect, prefetchedScene.a);
+        float3 physicalScreenHistoryRgb = 0.0f;
+        float4 sceneColor = composeSceneColorAndScreenHistory(prefetchedScene, sceneIndirect, params.hdrPreExposure, physicalScreenHistoryRgb);
 #if defined(METALLIC_LUMEN_PUBLISH_SCREEN_TRACE_HISTORY)
         if (params.publishScreenTraceHistory != 0u) {
             float depthOut = useSceneDepth ? rawSceneDepth : sceneDepthTex.Load(texel);
             resolveUniform(params.screenHistoryDepth)[thread.xy] = depthOut;
-            resolveUniform(params.screenHistoryColor)[thread.xy] = float4(clamp(sceneColor.rgb, 0.0f, 65000.0f), 0.0f);
+            resolveUniform(params.screenHistoryColor)[thread.xy] = float4(clamp(physicalScreenHistoryRgb, 0.0f, 65000.0f), 0.0f);
         }
 #endif
 #if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
         sceneColor = composeLumenReflectionsPreloaded(sceneColor, surfaceDepth, texel, params.reflectionMaxRoughness,
-            prefetchedSpecular, params.bilateralReflections, float3(half3(storedRoughSpecular)));
+            prefetchedSpecular, params.bilateralReflections, float3(half3(storedRoughSpecular)), params.hdrPreExposure);
 #else
         sceneColor = composeLumenReflections(sceneColor, surfaceDepth, thread.xy, params.reflectionMaxRoughness,
-            params.specular, params.bilateralReflections);
+            params.specular, params.bilateralReflections, params.hdrPreExposure);
 #endif
 #endif
         resolveUniform(params.color)[thread.xy] = sceneColor;
@@ -1659,16 +1694,17 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
     }
 #endif
     float4 scene = resolveUniform(params.directColor).Load(texel);
-    float4 sceneColor = float4(scene.rgb + sceneIndirect, scene.a);
+    float3 physicalScreenHistoryRgb = 0.0f;
+    float4 sceneColor = composeSceneColorAndScreenHistory(scene, sceneIndirect, params.hdrPreExposure, physicalScreenHistoryRgb);
 #if defined(METALLIC_LUMEN_PUBLISH_SCREEN_TRACE_HISTORY)
     if (params.publishScreenTraceHistory != 0u) {
         resolveUniform(params.screenHistoryDepth)[pixel] = params.useSceneDepth != 0u ? rawSceneDepth : sceneDepthTex.Load(texel);
-        resolveUniform(params.screenHistoryColor)[pixel] = float4(clamp(sceneColor.rgb, 0.0f, 65000.0f), 0.0f);
+        resolveUniform(params.screenHistoryColor)[pixel] = float4(clamp(physicalScreenHistoryRgb, 0.0f, 65000.0f), 0.0f);
     }
 #endif
 #if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
     sceneColor = composeLumenReflections(sceneColor, centerSurface.w, pixel, params.reflectionMaxRoughness,
-        params.specular, params.bilateralReflections
+        params.specular, params.bilateralReflections, params.hdrPreExposure
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
         , float3(half3(finalRoughSpecular))
 #endif

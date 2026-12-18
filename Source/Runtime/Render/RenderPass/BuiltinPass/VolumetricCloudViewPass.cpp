@@ -163,8 +163,9 @@ public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {
         RenderPassReflection r;
+        const Format hdrFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
         r.addTextureInput("sceneColor", "Scene-linear HDR with the clear camera sky and aerial perspective")
-            .sampledRead().format = Format::RGBA32Sfloat;
+            .sampledRead().format = hdrFormat;
         r.addTextureInput("depth", "Opaque reversed-Z raster depth").sampledRead().format = Format::D32Sfloat;
         auto& info = r.addBufferInput("rasterInfo", "Camera and jitter that produced the opaque depth")
             .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo)).shaderRead();
@@ -182,11 +183,11 @@ public:
             return field;
         };
         output("scattering", "Premultiplied cloud radiance with aerial perspective, alpha is cloud coverage",
-            Format::RGBA32Sfloat).colorEncoding = DisplayColorEncoding::SceneLinear;
+            hdrFormat).colorEncoding = DisplayColorEncoding::SceneLinear;
         output("transmittance", "Cloud transmittance along the visible segment", Format::R32Sfloat);
         output("cloudDepth", "Representative cloud distance along the camera ray in metres, zero on a miss",
             Format::R32Sfloat);
-        output("color", "Scene-linear HDR after cloud compositing", Format::RGBA32Sfloat).colorEncoding = DisplayColorEncoding::SceneLinear;
+        output("color", "Scene-linear HDR after cloud compositing", hdrFormat).colorEncoding = DisplayColorEncoding::SceneLinear;
         if (temporalEnabled()) {
             for (const auto& channel : kCloudChannels) {
                 auto& field = output(channel.trace, "Interleaved cloud ray samples", channel.format);
@@ -197,6 +198,15 @@ public:
             }
         }
         return r;
+    }
+
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* sceneColor = context.input("sceneColor");
+        const float preExposure = (preExposedHdrEnabled() && sceneColor != nullptr)
+            ? sceneColor->hdrPreExposure : 1.0f;
+        if (auto* color = context.output("color")) { color->hdrPreExposure = preExposure; }
+        if (auto* scattering = context.output("scattering")) { scattering->hdrPreExposure = preExposure; }
     }
 
     Result<> declareResourceRequests(const RenderGraphResourceRequestContext& context,
@@ -257,6 +267,11 @@ public:
         const auto amortizedUpdates = properties().find("farShadowAmortizedUpdates");
         if (amortizedUpdates != properties().end() && !amortizedUpdates->is_boolean()) {
             log = "VolumetricCloudViewPass farShadowAmortizedUpdates must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = "VolumetricCloudViewPass preExposedHdr must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         const auto voxelTraceMode = properties().find("voxelTraceMode");
@@ -353,6 +368,12 @@ public:
         p.scattering = writer.storageImageHandle(context.outputTexture("scattering").view());
         p.transmittance = writer.storageImageHandle(context.outputTexture("transmittance").view());
         p.cloudDepth = writer.storageImageHandle(context.outputTexture("cloudDepth").view());
+        const bool preExposed = preExposedHdrEnabled();
+        const auto* sceneColorResource = context.input("sceneColor");
+        p.preExposedHdr = preExposed ? 1u : 0u;
+        p.hdrPreExposure = (preExposed && sceneColorResource != nullptr &&
+            std::isfinite(sceneColorResource->hdrPreExposure) && sceneColorResource->hdrPreExposure > 0.0f)
+            ? sceneColorResource->hdrPreExposure : 1.0f;
         CloudViewStages work;
         const auto* set = context.resources<EnvironmentResourceSet>();
         const bool voxelCloud = set && set->atmosphereParameters->voxelCloudMinKm[3] != 0.0f;
@@ -471,6 +492,12 @@ private:
     bool farShadowCacheEnabled() const
     {
         const auto it = properties().find("farShadowVoxelCache");
+        return it != properties().end() && *it == true;
+    }
+
+    bool preExposedHdrEnabled() const
+    {
+        const auto it = properties().find("preExposedHdr");
         return it != properties().end() && *it == true;
     }
 

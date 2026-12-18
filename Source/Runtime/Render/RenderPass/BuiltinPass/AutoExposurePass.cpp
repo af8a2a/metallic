@@ -72,6 +72,11 @@ public:
     {
         device_ = context.device;
         if (context.device == nullptr) { return makeError(Error::InvalidArgument); }
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = "AutoExposurePass preExposedHdr must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
         const char* entries[] = {
             "autoExposureHistogramMain", "autoExposureReducePartialMain",
             "autoExposureReduceMain", "autoExposureApplyMain",
@@ -136,6 +141,15 @@ public:
         // A fixed timestep is useful for offline rendering and deterministic GPU tests.
         const float fixedDelta = context.properties().value("adaptationDeltaSeconds", 0.0f);
         const float delta = std::isfinite(fixedDelta) && fixedDelta > 0.0f ? fixedDelta : elapsed;
+        const float baseSourceExposure = finiteProperty(context.properties(), "sourceExposure", 1.0f, 0.000001f, 65536.0f);
+        const float upstreamPreExposure = (sourceResource != nullptr &&
+            std::isfinite(sourceResource->hdrPreExposure) && sourceResource->hdrPreExposure > 0.0f)
+            ? sourceResource->hdrPreExposure : 1.0f;
+        const float effectivePreExposure = (upstreamPreExposure == 1.0f &&
+            boolProperty(&context.properties(), "preExposedHdr", false))
+            ? computeSceneHdrPreExposure(context.world(), context.runtimeScene())
+            : upstreamPreExposure;
+        const float effectiveSourceExposure = std::clamp(baseSourceExposure * effectivePreExposure, 0.000001f, 65536.0f);
         AutoExposurePush push{
             context.width(), context.height(), ((context.width() + 15) / 16) * ((context.height() + 15) / 16),
             reset ? 1u : 0u, settings.minEV100, settings.maxEV100, settings.compensation, lighting.exposureEV100,
@@ -143,7 +157,7 @@ public:
             settings.histogramMinEV100, settings.histogramMaxEV100,
             settings.speedUp, settings.speedDown, settings.transitionDistance, std::clamp(delta, 0.0f, 1.0f),
             settings.enabled ? 1u : 0u,
-            finiteProperty(context.properties(), "sourceExposure", 1.0f, 0.000001f, 65536.0f),
+            effectiveSourceExposure,
             finiteProperty(context.properties(), "artisticExposure", 1.0f, 0.001f, 16.0f),
             bypass ? 1u : 0u,
         };

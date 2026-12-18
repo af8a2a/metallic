@@ -29,7 +29,10 @@ public:
     {
         const auto* source = context.input("source");
         auto* color = context.output("color");
-        if (source && color) { color->colorEncoding = source->colorEncoding; }
+        if (source && color) {
+            color->colorEncoding = source->colorEncoding;
+            color->hdrPreExposure = source->hdrPreExposure;
+        }
     }
 
     Result<> execute(RenderGraphExecutionContext& context) override

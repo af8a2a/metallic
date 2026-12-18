@@ -151,8 +151,14 @@ void cloudComposeSplitMain(uint3 id : SV_DispatchThreadID)
         }
     }
     float4 scene = resolveUniform(p.sceneColor).Load(int3(pixel, 0));
-    resolveUniform(p.scattering)[pixel] = float4(rgbt.rgb, 1.0f - rgbt.a);
+    float3 cloudRadiance = p.preExposedHdr != 0u ? (rgbt.rgb * p.hdrPreExposure) : rgbt.rgb;
+    float3 composed = cloudRadiance + rgbt.a * scene.rgb;
+    if (p.preExposedHdr != 0u) {
+        cloudRadiance = min(max(cloudRadiance, 0.0f), 65000.0f);
+        composed = min(max(composed, 0.0f), 65000.0f);
+    }
+    resolveUniform(p.scattering)[pixel] = float4(cloudRadiance, 1.0f - rgbt.a);
     resolveUniform(p.transmittance)[pixel] = rgbt.a;
     resolveUniform(p.cloudDepth)[pixel] = depthMeters;
-    resolveUniform(p.color)[pixel] = float4(rgbt.rgb + rgbt.a * scene.rgb, scene.a);
+    resolveUniform(p.color)[pixel] = float4(composed, scene.a);
 }

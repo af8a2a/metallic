@@ -163,9 +163,11 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
         (realtime_ ? "Real-time physical lighting and SH GI" : "Path-traced glTF scene"))
         .storageReadWrite();
     color.colorEncoding = DisplayColorEncoding::SceneLinear;
-    // Preserve absolute solar disk radiance before exposure (~1e9 cd/m2),
-    // including when exporting denoiser or upscaler guides.
-    color.format = Format::RGBA32Sfloat;
+    // Preserve absolute solar disk radiance before exposure (~1e9 cd/m2) by
+    // default; opt-in preExposedHdr scales into FP16 using a power-of-two
+    // scene pre-exposure multiplier propagated via RenderGraphResource::hdrPreExposure.
+    color.format = (visibilityDeferred_ && boolProperty(properties(), "preExposedHdr", false))
+        ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
     if (pathDiagnosticsEnabled()) {
         auto& diagnostic = reflection.addTextureOutput("pathDiagnostics", "Selected path samples; uint fields bitcast into RGBA32float")
             .texture2D().storageWrite();
@@ -280,6 +282,9 @@ void ScenePathTracePass::prepareResourceMetadata(RenderGraphExecutionContext& co
         color->colorEncoding = !displayDebug ? DisplayColorEncoding::SceneLinear :
             (debug == kScenePathTraceDebugViewBaseColor || debug == kScenePathTraceDebugViewShadowTransmittance
                 ? DisplayColorEncoding::DisplayLinearRec709 : DisplayColorEncoding::sRGB);
+        color->hdrPreExposure = (visibilityDeferred_ && !displayDebug &&
+            boolProperty(context.properties(), "preExposedHdr", false))
+            ? computeSceneHdrPreExposure(context.world(), context.runtimeScene()) : 1.0f;
     }
 }
 

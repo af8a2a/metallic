@@ -845,6 +845,7 @@ sl::DLSSDOptions makeDlssRrOptions(const StreamlineDLSSRRDesc& desc)
     const SlCameraMatrices currentCamera = makeCameraMatrices(desc.camera, false);
     options.worldToCameraView = currentCamera.worldToCameraView;
     options.cameraViewToWorld = currentCamera.cameraViewToWorld;
+    options.preExposure = (std::isfinite(desc.preExposure) && desc.preExposure > 0.0f) ? desc.preExposure : 1.0f;
     return options;
 }
 
@@ -1694,6 +1695,7 @@ Result<> evaluateStreamlineDlssSr(CommandBuffer& commandBuffer, const Streamline
     }
 
     sl::DLSSOptions options = makeDlssSrBaseOptions(desc.mode, desc.outputWidth, desc.outputHeight, desc.preset);
+    options.preExposure = (std::isfinite(desc.preExposure) && desc.preExposure > 0.0f) ? desc.preExposure : 1.0f;
     result = resultFromSl(slDLSSSetOptions(state.viewport, options), "slDLSSSetOptions", log);
     if (!result) {
         return result;

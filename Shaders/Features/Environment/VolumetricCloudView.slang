@@ -273,8 +273,14 @@ void volumetricCloudViewMain(uint3 id : SV_DispatchThreadID)
             transmittance = cloud.transmittance < kStopTracingTransmittance ? 0.0f : cloud.transmittance;
         }
     }
-    resolveUniform(p.scattering)[pixel] = float4(radiance, 1.0f - transmittance);
+    float3 cloudRadiance = p.preExposedHdr != 0u ? (radiance * p.hdrPreExposure) : radiance;
+    float3 composed = cloudRadiance + transmittance * background.rgb;
+    if (p.preExposedHdr != 0u) {
+        cloudRadiance = min(max(cloudRadiance, 0.0f), 65000.0f);
+        composed = min(max(composed, 0.0f), 65000.0f);
+    }
+    resolveUniform(p.scattering)[pixel] = float4(cloudRadiance, 1.0f - transmittance);
     resolveUniform(p.transmittance)[pixel] = transmittance;
     resolveUniform(p.cloudDepth)[pixel] = cloudDepthMeters;
-    resolveUniform(p.color)[pixel] = float4(radiance + transmittance * background.rgb, background.a);
+    resolveUniform(p.color)[pixel] = float4(composed, background.a);
 }

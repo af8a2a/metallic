@@ -1,4 +1,6 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Scene/SceneLighting.h"
 
 #include <algorithm>
 #include <cstring>
@@ -39,6 +41,39 @@ std::array<float, 2> dlssTemporalJitter(uint64_t frameIndex)
         radicalInverse(sequenceIndex, 2u) - 0.5f,
         radicalInverse(sequenceIndex, 3u) - 0.5f,
     };
+}
+
+int32_t computeSceneHdrPreExposureExponent(const RenderWorld* world, const scene::Scene* runtimeScene)
+{
+    const scene::LightingSettings fallbackLighting{};
+    const scene::LightingSettings& lighting = world != nullptr
+        ? world->lighting()
+        : (runtimeScene != nullptr ? runtimeScene->authoredLighting() : fallbackLighting);
+
+    // Match AutoExposure's physical luminance convention (Lmax = 2^EV100 cd/m^2,
+    // exposure = 2^(compensation - EV100)). Quantizing to an integer power of two
+    // eliminates mantissa rounding loss across FP16/FP32 scaling and stays constant
+    // across small lighting variations so temporal history remains stable.
+    float targetEV100 = lighting.exposureEV100;
+    if (lighting.autoExposure.enabled) {
+        const float sunIrradianceMax = world != nullptr ? world->sunIrradianceMax() : 0.0f;
+        if (std::isfinite(sunIrradianceMax) && sunIrradianceMax > 1e-6f) {
+            constexpr float kInvPi = 0.3183098861837907f;
+            targetEV100 = std::log2(sunIrradianceMax * kInvPi);
+        }
+        targetEV100 = std::clamp(targetEV100, lighting.autoExposure.minEV100, lighting.autoExposure.maxEV100);
+    }
+    const float compensation = std::isfinite(lighting.autoExposure.compensation)
+        ? lighting.autoExposure.compensation : 0.0f;
+    // Clamp exponent to [-19, +16] -> preExposure in [2^-19 (~1.9e-6), 2^16 (65536)],
+    // strictly inside AutoExposure's [1e-6, 65536] sourceExposure bounds.
+    const float rawExponent = std::isfinite(targetEV100) ? (compensation - targetEV100) : 0.0f;
+    return static_cast<int32_t>(std::clamp(std::round(rawExponent), -19.0f, 16.0f));
+}
+
+float computeSceneHdrPreExposure(const RenderWorld* world, const scene::Scene* runtimeScene)
+{
+    return std::exp2(static_cast<float>(computeSceneHdrPreExposureExponent(world, runtimeScene)));
 }
 
 RenderGraphRuntimeSetting runtimeBoolSetting(

@@ -124,10 +124,13 @@ struct VolumetricFogParams {
     FogIndirectLightParameters indirectLight;
     FogWorldShadowFaces worldShadowFaces;
     FogSkyLightParameters skyLight;
+    float hdrPreExposure;
+    FogUInt preExposedHdr;
+    FogUInt hdrPad0, hdrPad1;
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kVolumetricFogABI = 0x56464f4700000006ull;
+inline constexpr uint64_t kVolumetricFogABI = 0x56464f4700000007ull;
 static_assert(offsetof(VolumetricFogParams, scene) == 320);
 static_assert(offsetof(VolumetricFogParams, sampler) == 428);
 static_assert(offsetof(VolumetricFogParams, localFog) == 432);
@@ -136,6 +139,8 @@ static_assert(sizeof(FogIndirectLightParameters) == 36);
 static_assert(offsetof(VolumetricFogParams, worldShadowFaces) == 500);
 static_assert(offsetof(VolumetricFogParams, skyLight) == 504);
 static_assert(sizeof(FogSkyLightParameters) == 40);
-static_assert(sizeof(VolumetricFogParams) == 544);
+static_assert(offsetof(VolumetricFogParams, hdrPreExposure) == 544);
+static_assert(offsetof(VolumetricFogParams, preExposedHdr) == 548);
+static_assert(sizeof(VolumetricFogParams) == 560);
 #endif
 } // namespace metallic::render (C++) / Metallic (Slang)

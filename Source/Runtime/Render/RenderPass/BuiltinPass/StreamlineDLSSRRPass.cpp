@@ -86,10 +86,11 @@ public:
             rayReconstruction ? "DLSS-RR noisy HDR input color" : "DLSS-SR HDR input color")
             .texture2D(renderWidth, renderHeight)
             .storageReadWrite();
-        // Solar disks can exceed FP16's finite range before exposure. NGX's
-        // formatted color reads/writes support FP32; keep the scene HDR domain
-        // intact through SR/RR, including mode-Off and display/debug bypasses.
-        inputColor.format = Format::RGBA32Sfloat;
+        // Solar disks can exceed FP16's finite range before exposure. Keep
+        // FP32 by default, or use pre-exposed FP16 when opt-in preExposedHdr is
+        // enabled on the HDR chain (with options.preExposure forwarded to NGX).
+        const Format hdrColorFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
+        inputColor.format = hdrColorFormat;
         inputColor.usage = inputColor.usage | TextureUsageBits::TransferSource | TextureUsageBits::Sampled;
         inputColor.stageAccess(RenderGraphResourceAccess::TextureTransferRead)
             .stageAccess(RenderGraphResourceAccess::TextureSampleRead);
@@ -139,7 +140,7 @@ public:
             rayReconstruction ? "DLSS-RR denoised HDR output color" : "DLSS-SR upscaled HDR output color")
             .texture2D(context.width, context.height)
             .storageReadWrite();
-        outputColor.format = Format::RGBA32Sfloat;
+        outputColor.format = hdrColorFormat;
         outputColor.colorEncoding = DisplayColorEncoding::SceneLinear;
         outputColor.usage = outputColor.usage | TextureUsageBits::TransferDestination;
         outputColor.stageAccess(RenderGraphResourceAccess::TextureTransferWrite);
@@ -164,7 +165,10 @@ public:
     {
         const auto* source = context.input("inputColor");
         auto* color = context.output("color");
-        if (source && color) { color->colorEncoding = source->colorEncoding; }
+        if (source && color) {
+            color->colorEncoding = source->colorEncoding;
+            color->hdrPreExposure = preExposedHdrEnabled() ? source->hdrPreExposure : 1.0f;
+        }
     }
 
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
@@ -286,6 +290,11 @@ public:
     {
         if (context.device == nullptr || context.graphicsQueue == nullptr) {
             log = std::string(passTypeName()) + " requires a device and graphics queue";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = std::string(passTypeName()) + " preExposedHdr must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         device_ = context.device;
@@ -541,6 +550,10 @@ public:
         }
         camera.previousValid = previousCameraValid;
 
+        const auto* inputColorResource = context.input("inputColor");
+        const float hdrPreExposure = (preExposedHdrEnabled() && inputColorResource != nullptr &&
+            std::isfinite(inputColorResource->hdrPreExposure) && inputColorResource->hdrPreExposure > 0.0f)
+            ? inputColorResource->hdrPreExposure : 1.0f;
         std::string log;
         using Access = RenderGraphResourceAccess;
         std::vector<RenderGraphStageUse> sdkUses{
@@ -578,6 +591,7 @@ public:
                         .outputHeight = outputHeight,
                         .camera = camera,
                         .mode = mode,
+                        .preExposure = hdrPreExposure,
                         .reset = reset || !previousCameraValid,
                     }, log);
             }, RenderGraphPassKind::Unsafe});
@@ -682,6 +696,7 @@ public:
                         .camera = camera,
                         .mode = mode,
                         .preset = preset,
+                        .preExposure = hdrPreExposure,
                         .reset = reset || !previousCameraValid,
                     }, log);
             }, RenderGraphPassKind::Unsafe});
@@ -733,6 +748,11 @@ public:
     }
 
 private:
+    bool preExposedHdrEnabled() const
+    {
+        return boolProperty(&properties(), "preExposedHdr", false);
+    }
+
     Result<> resizeInputToOutput(CommandBuffer& commands, TextureHandle input, TextureHandle output)
     {
         auto registry = ResourceRegistry::forDevice(*device_);

@@ -483,6 +483,14 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         if (visibilityDeferred_ && boolProperty(context.properties(), "halfPrecision", true)) {
             push.deferredSettings |= kScenePathTraceUseFP16Precision;
         }
+        if (visibilityDeferred_ && boolProperty(context.properties(), "preExposedHdr", false) &&
+            push.debugView == kScenePathTraceDebugViewFinal) {
+            const int32_t preExposureExp = computeSceneHdrPreExposureExponent(context.world(), lightScene);
+            const uint32_t biasedExp = static_cast<uint32_t>(preExposureExp + kSceneDeferredPreExposureExpBias) &
+                kSceneDeferredPreExposureExpMask;
+            push.deferredSettings |= kSceneDeferredPreExposedHdr |
+                (biasedExp << kSceneDeferredPreExposureExpShift);
+        }
         visibilityView = visibility.view();
         visibilityDepthView = visibilityDepth.view();
     }

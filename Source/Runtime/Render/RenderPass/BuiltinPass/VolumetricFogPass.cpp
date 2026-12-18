@@ -577,20 +577,34 @@ public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {
         RenderPassReflection r;
+        const Format hdrFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
         r.addTextureInput("sceneColor", "Linear HDR before fog").sampledRead()
-            .stageAccess(Access::TextureTransferRead).format = Format::RGBA32Sfloat;
+            .stageAccess(Access::TextureTransferRead).format = hdrFormat;
         r.addTextureInput("depth", "Main raster reversed-Z depth").sampledRead().format = Format::D32Sfloat;
         r.addTextureInput("integrated", "Integrated in-scattering and transmittance").texture3D(0, 0, 0)
             .sampledRead().format = Format::RGBA16Sfloat;
         reflectMetadata(r.addBufferInput("view", "Mapping of the integrated volume"), sizeof(FogView));
         auto& output = r.addTextureOutput("color").storageWrite().transient(RenderGraphInitialization::FullOverwrite);
         output.stageAccess(Access::TextureTransferWrite);
-        output.format = Format::RGBA32Sfloat;
+        output.format = hdrFormat;
         output.colorEncoding = DisplayColorEncoding::SceneLinear;
         return r;
     }
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* sceneColor = context.input("sceneColor");
+        if (auto* color = context.output("color")) {
+            color->hdrPreExposure = (preExposedHdrEnabled() && sceneColor != nullptr)
+                ? sceneColor->hdrPreExposure : 1.0f;
+        }
+    }
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = "VolumetricFogCompositePass preExposedHdr must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
         device_ = context.device;
         return device_ ? compileFogKernel(*device_, "compositeFog", kernel_, log) : makeError(Error::InvalidArgument);
     }
@@ -627,11 +641,22 @@ public:
         p.integrated = writer.sampledImageHandle(volume.view());
         p.colorOut = writer.storageImageHandle(context.outputTexture("color").view());
         p.sampler = writer.samplerHandle({});
+        const bool preExposed = preExposedHdrEnabled();
+        const auto* sceneColorResource = context.input("sceneColor");
+        p.preExposedHdr = preExposed ? 1u : 0u;
+        p.hdrPreExposure = (preExposed && sceneColorResource != nullptr &&
+            std::isfinite(sceneColorResource->hdrPreExposure) && sceneColorResource->hdrPreExposure > 0.0f)
+            ? sceneColorResource->hdrPreExposure : 1.0f;
         auto packet = writer.encode(p, kVolumetricFogABI);
         if (!packet) { return makeError(packet.error()); }
         return kernel_.dispatch(commands, *packet, (context.width() + 7u) / 8u, (context.height() + 7u) / 8u, 1);
     }
 private:
+    bool preExposedHdrEnabled() const
+    {
+        const auto it = properties().find("preExposedHdr");
+        return it != properties().end() && *it == true;
+    }
     Device* device_ = nullptr;
     ComputeKernel kernel_;
 };

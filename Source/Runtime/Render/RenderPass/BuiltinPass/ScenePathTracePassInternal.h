@@ -414,6 +414,12 @@ struct ScenePathTraceCameraSnapshot {
 
 // Bit 31 is reserved for the Deferred primary ray. PT keeps its cloudy environment.
 constexpr uint32_t kSceneDeferredIndependentViewClouds = 1u << 31u;
+// Bits 16..22 are unused by Deferred (PT stores transmission samples/depth there);
+// Deferred packs pre-exposed RGBA16F HDR mode + biased power-of-two exponent here.
+constexpr uint32_t kSceneDeferredPreExposedHdr = 1u << 16u;
+constexpr uint32_t kSceneDeferredPreExposureExpShift = 17u;
+constexpr uint32_t kSceneDeferredPreExposureExpMask = 0x3fu;
+constexpr int32_t kSceneDeferredPreExposureExpBias = 32;
 
 struct CameraAtmosphereView {
     std::unique_ptr<Buffer> aerial;

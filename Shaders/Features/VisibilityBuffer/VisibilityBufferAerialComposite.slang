@@ -103,5 +103,11 @@ void visibilityBufferAerialCompositeMain(uint3 dispatchId : SV_DispatchThreadID)
 #endif
 
     float4 current = sceneOutput()[pixel];
-    sceneOutput()[pixel] = float4(max(segment.transmittance * current.rgb + segment.radiance, float3(0.0)), 1.0);
+    if ((push.deferredSettings & kSceneDeferredPreExposedHdr) != 0u) {
+        float preExposure = deferredHdrPreExposure(push);
+        float3 composed = max(segment.transmittance * current.rgb + segment.radiance * preExposure, float3(0.0));
+        sceneOutput()[pixel] = float4(min(composed, float3(kPreExposedHdrMaxFp16)), 1.0);
+    } else {
+        sceneOutput()[pixel] = float4(max(segment.transmittance * current.rgb + segment.radiance, float3(0.0)), 1.0);
+    }
 }

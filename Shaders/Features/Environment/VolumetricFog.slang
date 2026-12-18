@@ -385,5 +385,10 @@ void compositeFog(uint3 id : SV_DispatchThreadID)
         float3(min(uv, volumeUVMax(p)), zSlice), 0.0f);
     fog = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), fog, saturate((sceneDepth - p.distances.x) * 100000000.0f));
     float4 source = resolveUniform(p.sceneColor).Load(int3(id.xy, 0));
-    resolveUniform(p.colorOut)[id.xy] = float4(fog.rgb + fog.a * source.rgb, source.a);
+    float3 fogRadiance = p.preExposedHdr != 0u ? (fog.rgb * p.hdrPreExposure) : fog.rgb;
+    float3 composed = fogRadiance + fog.a * source.rgb;
+    if (p.preExposedHdr != 0u) {
+        composed = min(max(composed, 0.0f), 65000.0f);
+    }
+    resolveUniform(p.colorOut)[id.xy] = float4(composed, source.a);
 }

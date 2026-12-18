@@ -383,6 +383,7 @@ struct RenderGraphResource {
     TextureView* view = nullptr;
     TextureDesc desc;
     DisplayColorEncoding colorEncoding = DisplayColorEncoding::sRGB;
+    float hdrPreExposure = 1.0f;
     Buffer* buffer = nullptr;
     BufferView* bufferView = nullptr;
     BufferDesc bufferDesc;

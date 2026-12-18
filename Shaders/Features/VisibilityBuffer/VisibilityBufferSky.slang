@@ -62,7 +62,7 @@ void shadeSkyPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, Cam
     float3 radiance = environmentRadiance(ray.direction, push, true, ray.origin, skyAtmosphereShadow(ray.origin));
 #endif
     clearDeferredLumenReceivers(pixel);
-    sceneOutput()[pixel] = float4(max(radiance, float3(0.0)), 1.0);
+    sceneOutput()[pixel] = float4(encodeDeferredHdrColor(radiance, push), 1.0);
 }
 
 [shader("compute")]

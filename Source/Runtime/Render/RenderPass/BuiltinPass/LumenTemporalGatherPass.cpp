@@ -1,4 +1,5 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
@@ -23,11 +24,11 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e030038ull;
-constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e030039ull;
+constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e03003cull;
+constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e03003dull;
 constexpr uint64_t kLumenTemporalRoughSpecularABIBit = 0x0000000000100000ull;
-constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03003aull;
-constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03003bull;
+constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03003eull;
+constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03003full;
 constexpr uint32_t kLumenTemporalGeomUseSceneDepth = 1u << 0u;
 constexpr uint32_t kLumenTemporalGeomUseMotionVectors = 1u << 1u;
 constexpr uint32_t kHistoryFixMaxDispatchX = 65535u;
@@ -82,7 +83,7 @@ struct LumenTemporalGatherParams {
     uint32_t geometryFlags;
     ShaderSampler historyLinearSampler;
     ShaderSampler historyPointSampler;
-    uint32_t geomPad2;
+    float hdrPreExposure;
 };
 static_assert(sizeof(LumenTemporalGatherParams) == 384 &&
     offsetof(LumenTemporalGatherParams, maxFramesAccumulated) == 240 &&
@@ -133,7 +134,8 @@ struct LumenHistoryFixParams {
     uint32_t useSceneDepth;
     ViewCameraConstants currentCamera;
     float currentJitter[2];
-    uint32_t directDispatch, fixPad1;
+    uint32_t directDispatch;
+    float hdrPreExposure;
 };
 static_assert(sizeof(LumenHistoryFixParams) == 240 &&
     offsetof(LumenHistoryFixParams, width) == 48 &&
@@ -175,6 +177,14 @@ struct TemporalGatherHistoryContent {
 class LumenTemporalGatherPass final : public ComputePass {
 public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override;
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* directColor = context.input("directColor");
+        auto* color = context.output("color");
+        if (directColor != nullptr && color != nullptr) {
+            color->hdrPreExposure = preExposedHdrEnabled() ? directColor->hdrPreExposure : 1.0f;
+        }
+    }
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override;
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
     {
@@ -198,6 +208,7 @@ public:
         const auto exportDiagnostics = properties().value("exportDiagnostics", RenderGraphProperties(true));
         const auto publishScreen = properties().value("publishScreenTraceHistory", RenderGraphProperties(false));
         const auto publishTemporal = properties().value("publishTemporalHistory", RenderGraphProperties(false));
+        const auto preExposedHdr = properties().value("preExposedHdr", RenderGraphProperties(false));
         return !ao.is_boolean() || ao != compiledShortRangeAO_ ||
             !dynamic.is_boolean() || dynamic != compiledDynamicReprojection_ ||
             !fast.is_boolean() || fast != compiledFastLightingUpdate_ ||
@@ -218,7 +229,8 @@ public:
             !exportRoughSpec.is_boolean() || exportRoughSpec != compiledExportRoughSpecular_ ||
             !exportDiagnostics.is_boolean() || exportDiagnostics != compiledExportDiagnostics_ ||
             !publishScreen.is_boolean() || publishScreen != compiledPublishScreenTraceHistory_ ||
-            !publishTemporal.is_boolean() || publishTemporal != compiledPublishTemporalHistory_
+            !publishTemporal.is_boolean() || publishTemporal != compiledPublishTemporalHistory_ ||
+            !preExposedHdr.is_boolean() || preExposedHdr != compiledPreExposedHdr_
             ? compile(context, log) : Result<>{};
     }
     Result<> execute(RenderGraphExecutionContext& context) override;
@@ -301,6 +313,12 @@ private:
         return value == properties().end() || *value == true;
     }
 
+    bool preExposedHdrEnabled() const
+    {
+        const auto value = properties().find("preExposedHdr");
+        return value != properties().end() && *value == true;
+    }
+
     Device* device_ = nullptr;
     ComputeKernel kernel_;
     ComputeKernel historyFixInitWorkKernel_;
@@ -329,6 +347,7 @@ private:
     bool compiledExportDiagnostics_ = true;
     bool compiledPublishScreenTraceHistory_ = false;
     bool compiledPublishTemporalHistory_ = false;
+    bool compiledPreExposedHdr_ = false;
     // The shared manager invalidates its resources during ordinary editor camera
     // motion. Retain this pass's reprojectable history across that event.
     HistoryResourceManager history_;
@@ -356,8 +375,9 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
         reflection.addTextureInput("motionVectors", "Optional unjittered current-to-previous UV motion (replaces RGBA32F previousPosition)")
             .sampledRead().setOptional().format = Format::RG16Sfloat;
     }
-    reflection.addTextureInput("directColor", "Unexposed scene color before indirect diffuse")
-        .sampledRead().format = Format::RGBA32Sfloat;
+    const Format hdrColorFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
+    reflection.addTextureInput("directColor", "Scene color before indirect diffuse")
+        .sampledRead().format = hdrColorFormat;
     {
         auto& depth = reflection.addTextureInput("sceneDepth",
             publishesScreenTraceHistory()
@@ -439,9 +459,9 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
         indirect.format = Format::RGBA16Sfloat;
         indirect.colorEncoding = DisplayColorEncoding::SceneLinear;
     }
-    auto& color = reflection.addTextureOutput("color", "Unexposed scene color with accumulated indirect diffuse")
+    auto& color = reflection.addTextureOutput("color", "Scene color with accumulated indirect diffuse")
         .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-    color.format = Format::RGBA32Sfloat;
+    color.format = hdrColorFormat;
     color.colorEncoding = DisplayColorEncoding::SceneLinear;
     if (exportDiagnostics) {
         reflection.addTextureOutput("historyWeight", "Accumulated history contribution after geometry rejection")
@@ -593,6 +613,11 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
         log = "Lumen Temporal Gather exportDiagnostics must be a boolean";
         return makeError(Error::InvalidArgument);
     }
+    const auto preExposedHdr = properties().find("preExposedHdr");
+    if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+        log = "Lumen Temporal Gather preExposedHdr must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
     compiledShortRangeAO_ = shortRangeAOEnabled();
     compiledDynamicReprojection_ = dynamicReprojection();
     compiledFastLightingUpdate_ = fastLightingUpdateEnabled();
@@ -605,6 +630,7 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     compiledExportDiagnostics_ = exportDiagnosticsEnabled();
     compiledPublishScreenTraceHistory_ = publishesScreenTraceHistory();
     compiledPublishTemporalHistory_ = publishesTemporalHistory();
+    compiledPreExposedHdr_ = preExposedHdrEnabled();
     device_ = context.device;
     const bool ditherHistory = properties().value("stochasticHistoryQuantization", false);
     if (ditherHistory || compiledShortRangeAO_) {
@@ -620,7 +646,7 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     }
     const uint32_t waveOpSize = selectTemporalWaveOpSize(device_->capabilities());
     const char* waveOpStr = waveOpSize == 64u ? "64" : (waveOpSize == 32u ? "32" : "0");
-    std::array<SlangMacroDefine, 16> defines{};
+    std::array<SlangMacroDefine, 20> defines{};
     size_t defineCount = 0;
     defines[defineCount++] = {"METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE", waveOpStr};
     if (ditherHistory) { defines[defineCount++] = {"METALLIC_LUMEN_DITHER_HISTORY", "1"}; }
@@ -644,6 +670,7 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     }
     if (compiledPublishScreenTraceHistory_) { defines[defineCount++] = {"METALLIC_LUMEN_PUBLISH_SCREEN_TRACE_HISTORY", "1"}; }
     if (compiledPublishTemporalHistory_) { defines[defineCount++] = {"METALLIC_LUMEN_PUBLISH_TEMPORAL_HISTORY", "1"}; }
+    if (compiledPreExposedHdr_) { defines[defineCount++] = {"METALLIC_LUMEN_PRE_EXPOSED_HDR", "1"}; }
     lastContent_.reset();
     celestialMotion_.reset();
     if (auto result = history_.initialize(*device_); !result) { return result; }
@@ -805,7 +832,14 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     if (depthInput.valid()) {
         params.sceneDepth = writer.sampledImageHandle(depthInput.view());
     }
+    const auto* directColorResource = context.input("directColor");
+    const float hdrPreExposure = compiledPreExposedHdr_
+        ? ((directColorResource != nullptr && std::isfinite(directColorResource->hdrPreExposure) &&
+            directColorResource->hdrPreExposure > 0.0f)
+              ? directColorResource->hdrPreExposure : 1.0f)
+        : 1.0f;
     params.directColor = writer.sampledImageHandle(context.inputTexture("directColor").view());
+    params.hdrPreExposure = hdrPreExposure;
     params.geometryFlags = (useSceneDepth ? kLumenTemporalGeomUseSceneDepth : 0u) |
         (useMotionVectors ? kLumenTemporalGeomUseMotionVectors : 0u);
     params.historyLinearSampler = writer.samplerHandle(SamplerDesc{});
@@ -1074,6 +1108,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         fix.currentJitter[0] = params.currentJitter[0];
         fix.currentJitter[1] = params.currentJitter[1];
         fix.directDispatch = directHistoryFixDispatch ? 1u : 0u;
+        fix.hdrPreExposure = hdrPreExposure;
         fixUses = {
             {"historyFixDispatchArgs", Access::BufferIndirectRead},
             {"historyFixActiveTiles", Access::BufferStorageRead},

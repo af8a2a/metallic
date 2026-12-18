@@ -30,7 +30,8 @@
                 "directionalAtmosphereShadows": true, "independentViewClouds": true,
                 "exportLumenReceivers": true, "exportLumenPosition": false, "exportLumenDiffuse": false,
                 "exportLumenPreviousPosition": false, "exportLumenSpecular": true,
-                "exportLumenDiffuseAlbedo": true, "exportUpscalerGuides": true, "decalFullScan": false
+                "exportLumenDiffuseAlbedo": true, "exportUpscalerGuides": true, "decalFullScan": false,
+                "preExposedHdr": true
             }},
         {"id": 5, "name": "SurfaceCache", "type": "LumenSurfaceCachePass", "position": {"x": 370, "y": 470},
             "properties": {
@@ -67,7 +68,8 @@
                 "composeReflections": true, "exportRoughSpecular": false, "exportDiagnostics": false,
                 "asyncOverlap": true,
                 "historyFix": true, "neighborhoodClamp": true,
-                "neighborhoodClampGamma": 1.5, "varianceGuidedBilateral": true
+                "neighborhoodClampGamma": 1.5, "varianceGuidedBilateral": true,
+                "preExposedHdr": true
             }},
         {"id": 11, "name": "Reflections", "type": "LumenReflectionPass", "position": {"x": 1310, "y": 470},
             "properties": {
@@ -80,7 +82,7 @@
                 "allowPhysicalAtmosphere": true, "maxRayIntensity": 40000
             }},
         {"id": 18, "name": "CloudView", "type": "VolumetricCloudViewPass", "position": {"x": 1970, "y": 140},
-            "properties": {"distanceToSampleMaxCountKm": 0.6}},
+            "properties": {"distanceToSampleMaxCountKm": 0.6, "preExposedHdr": true}},
         {"id": 15, "name": "TranslucencyVolume", "type": "LumenTranslucencyVolumePass", "position": {"x": 1060, "y": 800},
             "properties": {
                 "gridPixelSize": 32, "endDistanceMeters": 80, "maxTraceDistance": 40,
@@ -92,13 +94,14 @@
                 "gridPixelSize": 16, "gridSizeZ": 64, "rayTracedShadows": false,
                 "temporalReprojection": true, "localFogVolumes": true, "localFogStartDistanceMeters": 1.0
             }},
-        {"id": 17, "name": "FogComposite", "type": "VolumetricFogCompositePass", "position": {"x": 2290, "y": 140}},
+        {"id": 17, "name": "FogComposite", "type": "VolumetricFogCompositePass", "position": {"x": 2290, "y": 140},
+            "properties": {"preExposedHdr": true}},
         {"id": 12, "name": "DLSSSR", "type": "StreamlineDLSSSRPass", "position": {"x": 2650, "y": 140},
             "properties": {
-                "mode": "Quality", "fallbackToInput": true
+                "mode": "Quality", "fallbackToInput": true, "preExposedHdr": true
             }},
         {"id": 13, "name": "AutoExposure", "type": "AutoExposurePass", "position": {"x": 2970, "y": 140},
-            "properties": {}},
+            "properties": {"preExposedHdr": true}},
         {"id": 20, "name": "SunLensFlare", "type": "SunLensFlarePass", "position": {"x": 3290, "y": 140},
             "properties": {"intensity": 0.006, "bokehSizePercent": 6, "threshold": 8,
                 "elements": [[1, 0.8, 0.4, 0.60], [1, 1, 0.6, 0.53], [0.8, 0.8, 1, 0.46], [0.5, 1, 0.4, 0.39],

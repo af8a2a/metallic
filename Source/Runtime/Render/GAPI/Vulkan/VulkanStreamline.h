@@ -158,6 +158,7 @@ struct StreamlineDLSSRRDesc {
     uint32_t outputHeight = 0;
     StreamlineDLSSRRCamera camera;
     StreamlineDLSSRRMode mode = StreamlineDLSSRRMode::Balanced;
+    float preExposure = 1.0f;
     bool reset = false;
 };
 
@@ -187,6 +188,7 @@ struct StreamlineDLSSSRDesc {
     StreamlineDLSSSRCamera camera;
     StreamlineDLSSSRMode mode = StreamlineDLSSSRMode::Balanced;
     StreamlineDLSSSRPreset preset = StreamlineDLSSSRPreset::Default;
+    float preExposure = 1.0f;
     bool reset = false;
 };
 

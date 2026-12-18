@@ -36,10 +36,16 @@
 #define PROJECT_SOURCE_DIR "."
 #endif
 
+namespace metallic::render {
+class RenderWorld;
+}
+
 namespace metallic::render::builtin_pass {
 
 float radicalInverse(uint64_t index, uint32_t base);
 std::array<float, 2> dlssTemporalJitter(uint64_t frameIndex);
+int32_t computeSceneHdrPreExposureExponent(const RenderWorld* world, const scene::Scene* runtimeScene);
+float computeSceneHdrPreExposure(const RenderWorld* world, const scene::Scene* runtimeScene);
 
 inline constexpr const char* kTriangleShaderSearchPath = PROJECT_SOURCE_DIR "/Shaders";
 inline constexpr const char* kTriangleShaderModuleName = "Features/Samples/Triangle";

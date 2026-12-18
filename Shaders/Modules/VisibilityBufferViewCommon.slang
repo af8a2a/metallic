@@ -35,6 +35,33 @@ using Metallic.ScenePath;
 namespace Metallic.VisibilityView
 {
 
+public static const uint kSceneDeferredPreExposedHdr = 1u << 16u;
+public static const uint kSceneDeferredPreExposureExpShift = 17u;
+public static const uint kSceneDeferredPreExposureExpMask = 0x3fu;
+public static const int kSceneDeferredPreExposureExpBias = 32;
+public static const float kPreExposedHdrMaxFp16 = 65000.0f;
+
+[ForceInline]
+public float deferredHdrPreExposure(ScenePathTracePush push)
+{
+    if ((push.deferredSettings & kSceneDeferredPreExposedHdr) == 0u) {
+        return 1.0f;
+    }
+    int expSigned = int((push.deferredSettings >> kSceneDeferredPreExposureExpShift) & kSceneDeferredPreExposureExpMask)
+        - kSceneDeferredPreExposureExpBias;
+    return asfloat(uint(expSigned + 127) << 23u);
+}
+
+[ForceInline]
+public float3 encodeDeferredHdrColor(float3 physicalRadiance, ScenePathTracePush push)
+{
+    float3 c = max(physicalRadiance, float3(0.0));
+    if ((push.deferredSettings & kSceneDeferredPreExposedHdr) != 0u) {
+        c = min(c * deferredHdrPreExposure(push), float3(kPreExposedHdrMaxFp16));
+    }
+    return c;
+}
+
 [ForceInline]
 public void clearDeferredLumenReceivers(uint2 pixel)
 {
