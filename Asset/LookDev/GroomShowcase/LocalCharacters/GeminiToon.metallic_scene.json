@@ -341,7 +341,7 @@
       "sourceName": "Toon_StarFrame",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Toon/Materials/ToonGilt.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonStarGold.material"
       },
       "properties": {
         "toonSurfaceMask": 120
@@ -353,7 +353,7 @@
       "sourceName": "Toon_PrismStar",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Toon/Materials/ToonPrismGem.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonStarCrystal.material"
       },
       "properties": {
         "toonSurfaceMask": 104

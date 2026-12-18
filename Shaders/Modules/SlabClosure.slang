@@ -504,10 +504,10 @@ public struct PreparedSingleSlab
             float3 vOrthoUp = cross(woWS, vRight);
             float fx = dot(normalWS, vRight);
             float fy = dot(normalWS, vOrthoUp);
-            float3 prismCyan   = float3(0.10, 0.76, 1.00);
-            float3 prismPink   = float3(1.00, 0.28, 0.78);
-            float3 prismViolet = float3(0.46, 0.30, 1.00);
-            float3 prismIce    = float3(0.68, 0.94, 1.00);
+            float3 prismCyan   = float3(0.56, 0.85, 1.00);
+            float3 prismPink   = float3(0.98, 0.66, 0.96);
+            float3 prismViolet = float3(0.64, 0.56, 0.99);
+            float3 prismIce    = float3(0.92, 0.97, 1.00);
             float lrMix = smoothstep(-0.22, 0.22, fx);
             float udMix = smoothstep(-0.22, 0.22, fy);
             float3 topCol = lerp(prismCyan, prismPink, lrMix);
@@ -533,6 +533,26 @@ public struct PreparedSingleSlab
         toonDiffuse = lerp(toonDiffuse, toonDiffuse * termBoost, saturate(termBell * termStrength * 0.68));
 
         float3 outRadiance = toonDiffuse * (hemiMask * 0.78 / kSlabPi);
+
+        // 2B. Stylized Anime Skin Chromatic Subsurface Scattering (SSS — Head & Body Skin only):
+        //     Injects living hemoglobin red-coral wrap scatter strictly in the shadow/terminator,
+        //     curved cheek/jaw grazing zones, and backlit translucency — never blowing out the lit front center!
+        bool isToonSkin = (faceSdf.z > 1e-4) || (stylizedMode >= 0.35 && stylizedMode <= 0.50);
+        if (isToonSkin) {
+            // Terminator & shadow-side chromatic hemoglobin wrap (zero flat washout on front-lit nose!)
+            float sssWrap = smoothstep(-0.46, 0.48, ndl) * (1.0 - 0.82 * litBand);
+            // Soft rosy translucent cheek/jawline grazing bloom (peaks gently on curved sides, 0 at dead center)
+            float cheekGrazing = pow(1.0 - ndv, 2.05) * smoothstep(-0.32, 0.48, ndl);
+            float backTrans = smoothstep(-0.65, 0.35, dot(-woWS, wiWS)) * pow(1.0 - ndv, 2.15);
+            // Hemoglobin SSS tint: high-R coral-strawberry glow (matches Image-2 skin shadow [0.94, 0.65, 0.71])
+            float3 sssBlood = lerp(float3(1.00, 0.42, 0.46), termTint, 0.45);
+            float3 sssRosy  = float3(1.00, 0.68, 0.66);
+            float3 sssBounce = baseAlbedo * sssBlood * (sssWrap * 0.28 + cheekGrazing * 0.16)
+                             + baseAlbedo * sssRosy * (backTrans * 0.14);
+            // Subtle warm rosy undertone on lit skin so ACES never drains skin into cool beige
+            float3 rosyLit = float3(1.025, 0.992, 0.988);
+            outRadiance = outRadiance * rosyLit + sssBounce / kSlabPi;
+        }
 
         // 3. Stylized Specular Archetypes:
         //    - stylizedMode < 0.0        : Real-Time View-Driven Zigzag Dual-Band Anime Hair Angel-Ring

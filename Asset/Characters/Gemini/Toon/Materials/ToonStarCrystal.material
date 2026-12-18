@@ -1,0 +1,98 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Materials/StylizedToon.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.0,
+    "occlusionStrength": 0.0,
+    "ior": 1.55
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Toon/Textures/ToonStarCrystal_Albedo.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.86,
+      0.84,
+      0.96,
+      1.0
+    ],
+    "1": [
+      0.98,
+      0.86,
+      1.0,
+      1.0
+    ],
+    "2": [
+      1.0,
+      0.98,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.985,
+      0.985,
+      0.985,
+      0.985
+    ],
+    "4": [
+      0.34,
+      0.34,
+      0.34,
+      0.34
+    ],
+    "5": [
+      0.16,
+      0.16,
+      0.16,
+      0.16
+    ],
+    "6": [
+      0.44,
+      0.44,
+      0.44,
+      0.44
+    ],
+    "7": [
+      0.16,
+      0.16,
+      0.16,
+      0.16
+    ],
+    "8": [
+      0.76,
+      0.76,
+      0.76,
+      0.76
+    ],
+    "9": [
+      0.22,
+      0.22,
+      0.22,
+      0.22
+    ],
+    "10": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "11": [
+      0.90,
+      0.89,
+      0.94,
+      1.0
+    ],
+    "12": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  }
+}
