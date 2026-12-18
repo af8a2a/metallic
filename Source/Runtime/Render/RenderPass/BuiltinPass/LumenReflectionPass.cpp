@@ -7,6 +7,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenHeightFog.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenMeshSDFGrid.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenTraceHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenSky.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/HistoryResources.h"
@@ -28,12 +29,12 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kLumenReflectionABI = 0x4c554d454e05000bull;
-constexpr uint64_t kLumenReflectionTiledABI = 0x4c554d454e05001cull;
-constexpr uint64_t kLumenReflectionHardwareABI = 0x4c554d454e05000dull;
-constexpr uint64_t kLumenReflectionTiledHardwareABI = 0x4c554d454e05001eull;
-constexpr uint64_t kLumenReflectionHardwareMaterialABI = 0x4c554d454e05000full;
-constexpr uint64_t kLumenReflectionTiledHardwareMaterialABI = 0x4c554d454e050020ull;
+constexpr uint64_t kLumenReflectionABI = 0x4c554d454e050021ull;
+constexpr uint64_t kLumenReflectionTiledABI = 0x4c554d454e050022ull;
+constexpr uint64_t kLumenReflectionHardwareABI = 0x4c554d454e050023ull;
+constexpr uint64_t kLumenReflectionTiledHardwareABI = 0x4c554d454e050024ull;
+constexpr uint64_t kLumenReflectionHardwareMaterialABI = 0x4c554d454e050025ull;
+constexpr uint64_t kLumenReflectionTiledHardwareMaterialABI = 0x4c554d454e050026ull;
 constexpr uint64_t kLumenReflectionScheduleABI = 0x4c554d454e050008ull;
 constexpr uint64_t kLumenReflectionTemporalABI = 0x4c554d454e060001ull;
 constexpr uint64_t kLumenReflectionTemporalTiledABI = 0x4c554d454e060003ull;
@@ -71,7 +72,7 @@ uint32_t reflectionTileCount(uint32_t pixels)
 }
 
 struct LumenReflectionScreenBindings {
-    ShaderBuffer closestHZB;
+    ShaderSampledImage closestHZB;
     ShaderSampledImage previousDepth, previousColor;
     ShaderBuffer traceView;
 };
@@ -93,7 +94,8 @@ struct LumenReflectionParams {
     ShaderSampledImage traceDepth;
     ShaderLumenHeightFogParams heightFog;
     ShaderStorageImage outputDedicatedReflectionRays;
-    uint32_t padding0, padding1, padding2;
+    ShaderSampledImage sceneDepth;
+    uint32_t hasSceneDepth, padding2;
 };
 static_assert(offsetof(LumenReflectionParams, camera) == 80 && offsetof(LumenReflectionParams, width) == 160 &&
     offsetof(LumenReflectionParams, maxRayIntensity) == 72 && offsetof(LumenReflectionParams, maxTraceDistance) == 176 &&
@@ -461,6 +463,8 @@ private:
     LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
     // Preserve reprojectable history across ordinary camera motion, as diffuse gather does.
     HistoryResourceManager history_;
+    std::array<std::string, 2> screenTraceHistoryNames_;
+    bool hasScreenTraceHistoryProducer_ = false;
     std::optional<LumenReflectionHistoryContent> lastContent_;
     uint64_t lastFrame_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
@@ -504,13 +508,30 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
             .sampledRead().format = Format::RGBA32Sfloat;
     }
     if (optionEnabled("screenTraces")) {
-        reflection.addBufferInput("closestHZB", "Current closest reversed-Z depth hierarchy")
-            .buffer(0, sizeof(float)).storageRead();
-        reflection.addTextureInput("previousDepth", "Previous device depth").sampledRead().format = Format::R32Sfloat;
-        reflection.addTextureInput("previousColor", "Previous scene-linear color for reflection screen hits")
-            .sampledRead().format = Format::RGBA32Sfloat;
+        auto& hzb = reflection.addTextureInput("closestHZB", "Current closest reversed-Z depth hierarchy (2D R16F mip chain)")
+            .sampledRead();
+        hzb.format = Format::R16Sfloat;
+        hzb.matchOutputExtent = false;
+        const auto producer = properties().find("screenTraceHistoryProducer");
+        const bool zeroCopyProducer = producer != properties().end() && producer->is_string() &&
+            !producer->get_ref<const std::string&>().empty();
+        {
+            auto& prevDepth = reflection.addTextureInput("previousDepth", "Previous device depth").sampledRead();
+            prevDepth.format = Format::R32Sfloat;
+            if (zeroCopyProducer) { prevDepth.setOptional(); }
+        }
+        {
+            auto& prevColor = reflection.addTextureInput("previousColor", "Previous scene-linear color for reflection screen hits")
+                .sampledRead();
+            prevColor.format = Format::RGBA32Sfloat;
+            if (zeroCopyProducer) { prevColor.setOptional(); }
+        }
         reflection.addBufferInput("traceView", "Screen trace view and history validity")
             .buffer(kReflectionScreenTraceViewStride, kReflectionScreenTraceViewStride).storageRead();
+        auto& sceneDepth = reflection.addTextureInput(
+            "sceneDepth", "Optional current reversed-Z scene depth for full-resolution screen traces")
+            .sampledRead().setOptional();
+        sceneDepth.format = Format::D32Sfloat;
     }
     if (!hardwareRayTracing && optionEnabled("detailTracing")) { LumenMeshSDFGrid::reflect(reflection, context); }
     const bool classifiedTracing = optionEnabled("classifiedTracing");
@@ -700,7 +721,19 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     Queue* computeConsumer = optionEnabled("asyncCompute") ? device_->getQueue(QueueType::Compute) : nullptr;
     std::vector<SlangMacroDefine> traceDefines;
     if (halfResolution()) { traceDefines.push_back(kDownsample2X); }
-    if (optionEnabled("screenTraces")) { traceDefines.push_back({"METALLIC_LUMEN_REFLECTION_SCREEN_TRACES", "1"}); }
+    if (optionEnabled("screenTraces")) {
+        traceDefines.push_back({"METALLIC_LUMEN_REFLECTION_SCREEN_TRACES", "1"});
+    }
+    hasScreenTraceHistoryProducer_ = false;
+    screenTraceHistoryNames_ = {};
+    if (const auto producer = properties().find("screenTraceHistoryProducer"); producer != properties().end()) {
+        if (!producer->is_string() || producer->get_ref<const std::string&>().empty()) {
+            log = "Lumen Reflection screenTraceHistoryProducer must be a non-empty pass name string";
+            return makeError(Error::InvalidArgument);
+        }
+        screenTraceHistoryNames_ = lumenScreenTraceHistoryNames(producer->get_ref<const std::string&>());
+        hasScreenTraceHistoryProducer_ = true;
+    }
     if (optionEnabled("detailTracing")) {
         const auto paths = properties().find("detailDistanceFieldPaths");
         if (!context.runtimeScene || paths == properties().end() || !paths->is_array() || paths->empty()) {
@@ -1069,13 +1102,49 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         .traceDepth = half ? sampledOutput("traceDepth") : ShaderSampledImage{},
         .heightFog = heightFogParams,
         .outputDedicatedReflectionRays = exportDedicatedReflectionRays_ ? storage("dedicatedReflectionRays") : ShaderStorageImage{},
-        .padding0 = 0,
-        .padding1 = 0,
+        .sceneDepth = {},
+        .hasSceneDepth = 0,
         .padding2 = 0,
     };
+    bool screenHistoryFromGraph = false;
+    bool screenHistoryWired = false;
+    bool screenSceneDepthBound = false;
+    HistoryTextureRef graphScreenDepth{}, graphScreenColor{};
     if (screenTraces) {
-        parameters.screen = {writer.buffer(context.inputBuffer("closestHZB").buffer()), sampled("previousDepth"),
-            sampled("previousColor"), writer.buffer(context.inputBuffer("traceView").buffer())};
+        const ShaderSampledImage hzbHandle = sampled("closestHZB");
+        const auto wiredPrevDepth = context.inputTexture("previousDepth");
+        const auto wiredPrevColor = context.inputTexture("previousColor");
+        ShaderSampledImage screenPrevDepth = hzbHandle;
+        ShaderSampledImage screenPrevColor = parameters.position;
+        if (wiredPrevDepth.valid() && wiredPrevColor.valid()) {
+            screenPrevDepth = writer.sampledImageHandle(wiredPrevDepth.view());
+            screenPrevColor = writer.sampledImageHandle(wiredPrevColor.view());
+            screenHistoryWired = true;
+        } else if (hasScreenTraceHistoryProducer_) {
+            auto& graphHistory = context.graphHistoryResources();
+            graphScreenDepth = graphHistory.texture(screenTraceHistoryNames_[0], HistorySlot::Previous);
+            graphScreenColor = graphHistory.texture(screenTraceHistoryNames_[1], HistorySlot::Previous);
+            if (graphScreenDepth.valid && graphScreenColor.valid &&
+                graphScreenDepth.desc->width == output.width && graphScreenDepth.desc->height == output.height &&
+                graphScreenColor.desc->width == output.width && graphScreenColor.desc->height == output.height) {
+                screenPrevDepth = writer.sampledImageHandle(graphScreenDepth.view);
+                screenPrevColor = writer.sampledImageHandle(graphScreenColor.view);
+                screenHistoryFromGraph = true;
+            }
+        } else {
+            spdlog::error("LumenReflectionPass screenTraces requires previousDepth/previousColor edges or screenTraceHistoryProducer");
+            return makeError(Error::InvalidArgument);
+        }
+        parameters.screen = {hzbHandle, screenPrevDepth, screenPrevColor,
+            writer.buffer(context.inputBuffer("traceView").buffer())};
+        const auto sceneDepthInput = context.inputTexture("sceneDepth");
+        if (sceneDepthInput.valid()) {
+            parameters.sceneDepth = writer.sampledImageHandle(sceneDepthInput.view());
+            parameters.hasSceneDepth = 1u;
+            screenSceneDepthBound = true;
+        } else {
+            parameters.sceneDepth = hzbHandle;
+        }
     }
     std::optional<LumenMeshSDFGrid::Frame> meshGridFrame;
     if (optionEnabled("detailTracing")) {
@@ -1179,9 +1248,18 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         });
     }
     if (screenTraces) {
-        traceUses.insert(traceUses.end(), {{"closestHZB", Access::BufferStorageRead},
-            {"previousDepth", Access::TextureSampleRead}, {"previousColor", Access::TextureSampleRead},
+        traceUses.insert(traceUses.end(), {{"closestHZB", Access::TextureSampleRead},
             {"traceView", Access::BufferStorageRead}});
+        if (screenHistoryWired) {
+            traceUses.insert(traceUses.end(), {{"previousDepth", Access::TextureSampleRead},
+                {"previousColor", Access::TextureSampleRead}});
+        } else if (screenHistoryFromGraph) {
+            traceUses.insert(traceUses.end(), {{"historyScreenDepth", Access::TextureSampleRead},
+                {"historyScreenColor", Access::TextureSampleRead}});
+        }
+        if (screenSceneDepthBound) {
+            traceUses.push_back({"sceneDepth", Access::TextureSampleRead});
+        }
     }
     std::vector<RenderGraphStageUse> resolveUses{
         {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
@@ -1211,6 +1289,12 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             {"previousReflectionDepth", Access::TextureSampleRead}, {"previousAge", Access::TextureSampleRead}});
         textures.insert(textures.end(), {import("previousLighting", previousLighting), import("previousReflectionDepth", previousDepth),
             import("previousAge", previousAge)});
+    }
+    if (screenHistoryFromGraph) {
+        textures.insert(textures.end(), {
+            import("historyScreenDepth", graphScreenDepth),
+            import("historyScreenColor", graphScreenColor),
+        });
     }
     const RenderGraphStageUse bilateralUses[]{
         {"position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
@@ -1330,10 +1414,18 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         }
         if (half) { clearUses.push_back({"traceDepth", store}); }
         else { clearUses.insert(clearUses.end(), clearResolveUses.begin() + 3, clearResolveUses.end()); }
-        const RenderGraphStageUse screenUses[]{traceArgs, traceCounts, traceTiles,
+        std::vector<RenderGraphStageUse> screenUses{traceArgs, traceCounts, traceTiles,
             {"position", sample}, {"normal", sample}, {"specular", sample}, {"rayData", sample},
-            {"closestHZB", read}, {"previousDepth", sample}, {"previousColor", sample}, {"traceView", read},
+            {"closestHZB", sample}, {"traceView", read},
             {"reflections", store}, {"trace", store}, {"rayHitDistance", store}};
+        if (screenHistoryWired) {
+            screenUses.insert(screenUses.end(), {{"previousDepth", sample}, {"previousColor", sample}});
+        } else if (screenHistoryFromGraph) {
+            screenUses.insert(screenUses.end(), {{"historyScreenDepth", sample}, {"historyScreenColor", sample}});
+        }
+        if (screenSceneDepthBound) {
+            screenUses.push_back({"sceneDepth", sample});
+        }
         const RenderGraphStageUse compactUses[]{traceArgs, traceTiles, {traceWorkCounts, readWrite},
             {half ? "traceDepth" : "position", sample}, {"rayData", sample}, {"rayHitDistance", sample},
             {"reflectionRayList", write}};
@@ -1479,6 +1571,13 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     for (const auto* name : kHistoryNames) {
         result = history_.publishTextureState(commands, name, HistorySlot::Current, ResourceState::ShaderRead, true);
         if (!result) { return result; }
+    }
+    if (screenHistoryFromGraph) {
+        auto& graphHistory = context.graphHistoryResources();
+        for (const auto& name : screenTraceHistoryNames_) {
+            result = graphHistory.publishTextureState(commands, name, HistorySlot::Previous, ResourceState::ShaderRead);
+            if (!result) { return result; }
+        }
     }
     lastContent_ = content;
     lastFrame_ = frameIndex;

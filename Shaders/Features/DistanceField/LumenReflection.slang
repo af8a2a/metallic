@@ -24,7 +24,7 @@ using Metallic.Lumen;
 
 struct LumenReflectionScreenBindings
 {
-    ResourceHandle<StructuredBuffer<float>> closestHZB;
+    ResourceHandle<Texture2D<float>> closestHZB;
     ResourceHandle<Texture2D<float>> previousDepth;
     ResourceHandle<Texture2D<float4>> previousColor;
     ResourceHandle<StructuredBuffer<LumenScreenTraceView>> traceView;
@@ -70,7 +70,8 @@ struct LumenReflectionParams
     ResourceHandle<Texture2D<float>> traceDepth;
     LumenHeightFogParams heightFog;
     ResourceHandle<RWTexture2D<float4>> outputDedicatedReflectionRays;
-    uint padding0, padding1, padding2;
+    ResourceHandle<Texture2D<float>> sceneDepth;
+    uint hasSceneDepth, padding2;
 #if defined(METALLIC_LUMEN_REFLECTION_TILED_TRACING)
     ResourceHandle<StructuredBuffer<uint>> activeTiles, clearTiles, workCounts, rayList;
     uint maxDispatchX;
@@ -180,7 +181,9 @@ bool traceReflectionScreen(LumenReflectionParams params, uint2 pixel, float3 pos
     const LumenScreenTraceInputs screen = {resolveUniform(params.screen.closestHZB),
         resolveUniform(params.screen.previousDepth), resolveUniform(params.screen.previousColor),
         resolveUniform(params.screen.traceView)};
-    return traceLumenReflectionScreenRay(screen, pixel, position, normal, direction, maxTraceDistance,
+    return traceLumenReflectionScreenRay(screen, params.hasSceneDepth != 0u,
+        resolveUniform(params.sceneDepth), resolveUniform(params.position),
+        pixel, position, normal, direction, maxTraceDistance,
         params.frameIndex, lighting, hitDistance);
 }
 #endif

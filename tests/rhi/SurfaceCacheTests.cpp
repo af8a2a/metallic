@@ -10376,9 +10376,19 @@ public:
             const auto* tvNode = sampleGraph.findNode("TranslucencyVolume");
             if (!tvNode || tvNode->type != "LumenTranslucencyVolumePass" ||
                 !tvNode->properties.value("hardwareRayTracing", false) ||
-                !tvNode->properties.value("hardwareAlphaTest", false)) {
+                !tvNode->properties.value("hardwareAlphaTest", false) ||
+                !tvNode->properties.value("temporalReprojection", false) ||
+                tvNode->properties.value("directionAmortization", 1) != 3 ||
+                tvNode->properties.value("maxTraceDistance", 200.0) != 40.0) {
                 return RHITestResult::fail(
-                    "sponza_technology_showcase_hwrt TranslucencyVolume must enable hardwareRayTracing and hardwareAlphaTest");
+                    "sponza_technology_showcase_hwrt TranslucencyVolume must enable HWRT, alphaTest, temporalReprojection, directionAmortization=3, maxTraceDistance=40");
+            }
+            const auto* stNode = sampleGraph.findNode("ScreenTrace");
+            const auto* reflNode = sampleGraph.findNode("Reflections");
+            if (!stNode || !stNode->properties.value("zeroCopyHistory", false) ||
+                !reflNode || reflNode->properties.value("screenTraceHistoryProducer", std::string{}) != "Temporal") {
+                return RHITestResult::fail(
+                    "sponza_technology_showcase_hwrt must enable ScreenTrace zeroCopyHistory and Reflections screenTraceHistoryProducer");
             }
             bool hasAsEdge = false;
             for (const auto& e : sampleGraph.edges()) {
@@ -10421,7 +10431,7 @@ public:
         auto* graphicsQueue = gpu.getQueue(QueueType::Graphics);
         if (!graphicsQueue) { return RHITestResult::fail("Missing graphics queue"); }
 
-        // 2. Reject invalid hardwareAlphaTest=true with hardwareRayTracing=false.
+        // 2. Reject invalid hardwareAlphaTest, directionAmortization without temporalReprojection, and zeroCopyHistory without composited.
         {
             RenderGraph badGraph;
             std::string badLog;
@@ -10434,6 +10444,34 @@ public:
             if (badExecutor.compile(gpu, badGraph, 128, 128, badLog)) {
                 return RHITestResult::fail(
                     "LumenTranslucencyVolumePass unexpectedly accepted hardwareAlphaTest=true with hardwareRayTracing=false");
+            }
+        }
+        {
+            RenderGraph badGraph;
+            std::string badLog;
+            if (!badGraph.addNode("LumenTranslucencyVolumePass", "BadAmortized",
+                    {{"temporalReprojection", false}, {"directionAmortization", 3}}) ||
+                !badGraph.markOutput("BadAmortized.giAmbient")) {
+                return RHITestResult::fail("Could not construct invalid directionAmortization test graph");
+            }
+            RenderGraphExecutor badExecutor;
+            if (badExecutor.compile(gpu, badGraph, 128, 128, badLog)) {
+                return RHITestResult::fail(
+                    "LumenTranslucencyVolumePass unexpectedly accepted directionAmortization=3 with temporalReprojection=false");
+            }
+        }
+        {
+            RenderGraph badGraph;
+            std::string badLog;
+            if (!badGraph.addNode("LumenScreenTraceSetupPass", "BadScreenTrace",
+                    {{"historySource", "deferred"}, {"zeroCopyHistory", true}}) ||
+                !badGraph.markOutput("BadScreenTrace.closestHZB")) {
+                return RHITestResult::fail("Could not construct invalid zeroCopyHistory test graph");
+            }
+            RenderGraphExecutor badExecutor;
+            if (badExecutor.compile(gpu, badGraph, 128, 128, badLog)) {
+                return RHITestResult::fail(
+                    "LumenScreenTraceSetupPass unexpectedly accepted zeroCopyHistory=true with historySource=deferred");
             }
         }
 
@@ -10621,8 +10659,12 @@ public:
                 {"jitter", false}, {"temporalReprojection", false},
                 {"hardwareRayTracing", true}, {"hardwareAlphaTest", false}, {"hardwareRayTracingBackend", "triangles"}}) ||
             !graph.addNode("LumenTranslucencyVolumePass", "VolumeAlpha", {
-                {"gridPixelSize", 16u}, {"endDistanceMeters", 20.0f}, {"spatialFilter", true},
+                {"gridPixelSize", 16u}, {"endDistanceMeters", 20.0f}, {"maxTraceDistance", 20.0f}, {"spatialFilter", true},
                 {"jitter", false}, {"temporalReprojection", true}, {"historyWeight", 0.8f},
+                {"hardwareRayTracing", true}, {"hardwareAlphaTest", true}, {"hardwareRayTracingBackend", "auto"}}) ||
+            !graph.addNode("LumenTranslucencyVolumePass", "VolumeAmortized", {
+                {"gridPixelSize", 16u}, {"endDistanceMeters", 20.0f}, {"maxTraceDistance", 20.0f}, {"spatialFilter", true},
+                {"jitter", true}, {"temporalReprojection", true}, {"historyWeight", 0.8f}, {"directionAmortization", 3},
                 {"hardwareRayTracing", true}, {"hardwareAlphaTest", true}, {"hardwareRayTracingBackend", "auto"}})) {
             return RHITestResult::fail("Could not add TranslucencyVolume HWRT graph nodes");
         }
@@ -10642,10 +10684,13 @@ public:
         if (!edge("SceneAS", "accelerationStructure", "SurfaceCache", "accelerationStructure") ||
             !wireVolume("VolumeNoAlpha") ||
             !wireVolume("VolumeAlpha") ||
+            !wireVolume("VolumeAmortized") ||
             !graph.markOutput("VolumeNoAlpha.giAmbient") ||
             !graph.markOutput("VolumeAlpha.giAmbient") ||
             !graph.markOutput("VolumeAlpha.giDirectional") ||
-            !graph.markOutput("VolumeAlpha.giAmbientUnfiltered")) {
+            !graph.markOutput("VolumeAlpha.giAmbientUnfiltered") ||
+            !graph.markOutput("VolumeAmortized.giAmbient") ||
+            !graph.markOutput("VolumeAmortized.giAmbientUnfiltered")) {
             return RHITestResult::fail("Could not wire zero-GDF TranslucencyVolume HWRT graph");
         }
 
@@ -10793,25 +10838,45 @@ public:
         if (!executor.execute(submit) || !executor.waitForSubmittedWork()) {
             return RHITestResult::fail("TranslucencyVolume HWRT Frame 2 execute failed");
         }
-        double alpha2 = 0.0, unf2 = 0.0;
+        double alpha2 = 0.0, unf2 = 0.0, amort2 = 0.0, amortUnf2 = 0.0;
         if (!readVolumeStats("VolumeAlpha.giAmbient", true, alpha2, log) ||
-            !readVolumeStats("VolumeAlpha.giAmbientUnfiltered", true, unf2, log)) {
+            !readVolumeStats("VolumeAlpha.giAmbientUnfiltered", true, unf2, log) ||
+            !readVolumeStats("VolumeAmortized.giAmbient", true, amort2, log) ||
+            !readVolumeStats("VolumeAmortized.giAmbientUnfiltered", true, amortUnf2, log)) {
             return RHITestResult::fail(log);
         }
-        if (std::abs(alpha2 - unf2) > 0.015 * std::max(unf2, 0.1)) {
+        if (std::abs(alpha2 - unf2) > 0.015 * std::max(unf2, 0.1) ||
+            !(amort2 > 0.15) || std::abs(amort2 - amortUnf2) > 0.015 * std::max(amortUnf2, 0.1)) {
             return RHITestResult::fail(std::format(
-                "HWRT TranslucencyVolume Frame 2 cameraCut did not reset history (alpha2={:.4f}, unf2={:.4f})",
-                alpha2, unf2));
+                "HWRT TranslucencyVolume Frame 2 cameraCut did not reset history (alpha2={:.4f}, unf2={:.4f}, amort2={:.4f}, amortUnf2={:.4f})",
+                alpha2, unf2, amort2, amortUnf2));
+        }
+
+        // Frames 3..5: run 3 full Latin-square amortization phases and confirm steady convergence near full 9-ray VolumeAlpha.
+        for (int f = 0; f < 3; ++f) {
+            if (!executor.execute(submit) || !executor.waitForSubmittedWork()) {
+                return RHITestResult::fail("TranslucencyVolume HWRT amortized frame execute failed");
+            }
+        }
+        double alpha5 = 0.0, amort5 = 0.0;
+        if (!readVolumeStats("VolumeAlpha.giAmbient", true, alpha5, log) ||
+            !readVolumeStats("VolumeAmortized.giAmbient", true, amort5, log)) {
+            return RHITestResult::fail(log);
+        }
+        if (!(amort5 > alpha5 * 0.5 && amort5 < alpha5 * 1.8)) {
+            return RHITestResult::fail(std::format(
+                "HWRT TranslucencyVolume 3-frame amortized luminance diverged from 9-ray baseline (amort5={:.4f}, alpha5={:.4f})",
+                amort5, alpha5));
         }
 
         if (validation.failed()) {
             return RHITestResult::fail("TranslucencyVolume HWRT Vulkan validation: " + validation.snapshot().dump());
         }
         return RHITestResult::pass(std::format(
-            "LumenTranslucencyVolumePass HWRT verified (sponza_technology_showcase_hwrt zero-GDF valid; "
-            "invalid alphaTest rejected; non-CLAS StandardTriangles cutout alpha={:.3f} vs opaque={:.3f}; "
-            "temporal blend {:.3f}->{:.3f} [unf={:.3f}] + cameraCut reset {:.3f}; 0 VUIDs).",
-            alpha0, noAlpha0, alpha0, alpha1, unf1, alpha2));
+            "LumenTranslucencyVolumePass HWRT verified (sponza_technology_showcase_hwrt zero-GDF + E3/E4 valid; "
+            "invalid options rejected; cutout alpha={:.3f} vs opaque={:.3f}; "
+            "temporal {:.3f}->{:.3f} + 3-frame amortized {:.3f} vs full {:.3f}; 0 VUIDs).",
+            alpha0, noAlpha0, alpha0, alpha1, amort5, alpha5));
     }
 };
 

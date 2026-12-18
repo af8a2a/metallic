@@ -302,7 +302,7 @@ struct LumenReSTIRSpatialResampleBaseParams
     ResourceHandle<StructuredBuffer<ViewConstants>> view;
     ResourceHandle<RWTexture2D<uint4>> outReservoirGeom;
     ResourceHandle<RWTexture2D<float4>> outReservoirRadiance;
-    ResourceHandle<StructuredBuffer<float>> closestHZB;
+    ResourceHandle<Texture2D<float>> closestHZB;
     ResourceHandle<StructuredBuffer<LumenScreenTraceView>> traceView;
     uint width;
     uint height;
@@ -964,7 +964,7 @@ void lumenReSTIRTemporalResampleMain(uint3 thread : SV_DispatchThreadID)
 // Stage 3: Spatial Resampling (GRIS Pairwise MIS + Configurable Visibility)
 // ============================================================================
 bool screenSpaceOccluded(
-    StructuredBuffer<float> closestHZB,
+    Texture2D<float> closestHZB,
     LumenScreenTraceView traceView,
     uint2 viewSize,
     float3 rayOrigin,
@@ -987,6 +987,10 @@ bool screenSpaceOccluded(
     float3 startUVz = float3(screenTraceScreenUV(startScreen.xy), startScreen.z);
     float3 endUVz = float3(screenTraceScreenUV(endScreen.xy), endScreen.z);
 
+    uint2 hzbExtent = max(traceView.state.yz, 1u);
+    uint2 activeMip0 = min(max((viewSize + 1u) >> 1u, 1u), hzbExtent);
+    float2 hzbUvScale = float2(viewSize) * 0.5f;
+
     const uint numSteps = 8u;
     const float invSteps = 1.0f / float(numSteps);
     for (uint s = 0u; s < numSteps; ++s) {
@@ -995,8 +999,8 @@ bool screenSpaceOccluded(
         if (any(uvz.xy <= 0.0f) || any(uvz.xy >= 1.0f) || uvz.z <= 0.0f || uvz.z >= 1.0f) {
             break;
         }
-        uint2 px = min(uint2(uvz.xy * float2(viewSize)), viewSize - 1u);
-        float sceneDeviceZ = closestHZB[px.y * viewSize.x + px.x];
+        uint2 px = min(uint2(uvz.xy * hzbUvScale), activeMip0 - 1u);
+        float sceneDeviceZ = closestHZB.Load(int3(px, 0));
         if (sceneDeviceZ <= 0.0f) {
             continue;
         }

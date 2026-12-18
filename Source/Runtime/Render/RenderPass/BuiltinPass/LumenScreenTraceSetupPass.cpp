@@ -1,5 +1,6 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/GAPI/RHI.h"
+#include "Runtime/Render/HZBSPD.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenTraceHistory.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
@@ -11,14 +12,32 @@
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/Scene.h"
 
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <cstring>
+#include <memory>
+#include <vector>
 
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kSetupABI = 0x4c554d454e020004ull;
-constexpr uint64_t kReduceABI = 0x4c554d454e020002ull;
-constexpr uint32_t kUEHZBMipBatchSize = 4u;
+constexpr uint64_t kSnapshotABI = 0x4c554d454e020005ull;
+constexpr uint64_t kSpdABI = 0x4c554d454e020008ull;
+constexpr uint64_t kTailReduceABI = 0x4c554d454e020007ull;
+constexpr uint32_t kMaxClosestHZBMips = 12u;
+constexpr uint32_t kSpdTileMips0Extent = 32u;
+constexpr uint32_t kMaxInlineSpdTilesPerAxis = 64u;
+constexpr uint32_t kSpdScratchRingSize = 4u;
+constexpr uint32_t kScreenTraceExtraDepthBit = 0x10000u;
+constexpr SamplerDesc kPointClampSampler{
+    .minFilter = SamplerFilter::Nearest,
+    .magFilter = SamplerFilter::Nearest,
+    .mipFilter = SamplerFilter::Nearest,
+    .addressU = SamplerAddressMode::ClampToEdge,
+    .addressV = SamplerAddressMode::ClampToEdge,
+    .addressW = SamplerAddressMode::ClampToEdge,
+};
 using Extent = std::array<uint32_t, 2>;
 
 struct LumenScreenTraceView {
@@ -27,43 +46,68 @@ struct LumenScreenTraceView {
 };
 static_assert(sizeof(LumenScreenTraceView) == sizeof(ViewConstants) + 16);
 
-struct LumenScreenTraceSetupParams {
+struct LumenScreenTraceSnapshotParams {
     LumenScreenTraceView traceView;
     ShaderSampledImage depth, extraDepth, color, historyDepth, historyColor;
     ShaderStorageImage previousDepth, previousColor, currentDepth, currentColor;
-    ShaderBuffer closestHZB, view;
-    uint32_t writeCurrentHistory, hasExtraDepth, padding0, padding1, padding2;
+    uint32_t writeCurrentHistory, hasExtraDepth, padding0;
 };
-static_assert(sizeof(LumenScreenTraceSetupParams) == sizeof(LumenScreenTraceView) + 64);
+static_assert(sizeof(LumenScreenTraceSnapshotParams) == sizeof(LumenScreenTraceView) + 48);
 
-struct LumenClosestHZBReduceParams {
-    ShaderBuffer closestHZB;
-    Extent sourceExtent, destinationExtent;
-    uint32_t sourceOffset, destinationOffset;
-    uint32_t roundSource;
+struct LumenClosestHZBSpdParams {
+    LumenScreenTraceView traceView;
+    ShaderSampledImage depth;
+    ShaderSampledImage extraDepth;
+    ShaderSampler pointSampler;
+    uint32_t mipCount;
+    ShaderBuffer spdScratch;
+    ShaderBuffer view;
+    uint32_t flags;
+    uint32_t pad0;
+    std::array<ShaderStorageImage, kMaxClosestHZBMips> hzbMips;
+    Extent depthExtent;
+    Extent activeMip0;
+    Extent tileCount;
+    std::array<float, 2> invDepthExtent;
 };
-static_assert(sizeof(LumenClosestHZBReduceParams) == 32);
+static_assert(sizeof(LumenClosestHZBSpdParams) == sizeof(LumenScreenTraceView) + 112);
+
+struct LumenClosestHZBBufferReduceParams {
+    ShaderBuffer scratch;
+    ShaderStorageImage destination;
+    Extent sourceExtent;
+    Extent destinationExtent;
+    uint32_t sourceOffset;
+    uint32_t destinationOffset;
+    uint32_t writeScratch;
+    uint32_t pad0;
+};
+static_assert(sizeof(LumenClosestHZBBufferReduceParams) == 40);
 
 struct HZBLayout {
     Extent baseExtent;
     uint32_t mipCount;
-    uint32_t texelCount;
 };
 
 HZBLayout hzbLayout(Extent fullExtent)
 {
     // UE 5.7.4 SceneTextureReductions.cpp BuildHZB.
-    const Extent baseExtent{std::max(1u, std::bit_ceil(fullExtent[0]) >> 1),
-        std::max(1u, std::bit_ceil(fullExtent[1]) >> 1)};
-    const uint32_t mipCount = std::max(1u, std::bit_width(std::max(baseExtent[0], baseExtent[1])) - 1u);
-    uint32_t texelCount = fullExtent[0] * fullExtent[1];
-    for (uint32_t mip = 0; mip < mipCount; ++mip) {
-        texelCount += std::max(baseExtent[0] >> mip, 1u) * std::max(baseExtent[1] >> mip, 1u);
-    }
-    return {baseExtent, mipCount, texelCount};
+    const Extent baseExtent{std::max(1u, std::bit_ceil(std::max(fullExtent[0], 1u)) >> 1),
+        std::max(1u, std::bit_ceil(std::max(fullExtent[1], 1u)) >> 1)};
+    const uint32_t mipCount = std::clamp(
+        static_cast<uint32_t>(std::bit_width(std::max(baseExtent[0], baseExtent[1]))) - 1u,
+        1u, kMaxClosestHZBMips);
+    return {baseExtent, mipCount};
 }
 
 using ScreenTraceHistoryContent = std::array<uint64_t, 11>;
+
+struct CachedHzbMipViews {
+    std::weak_ptr<void> allocation;
+    Format format{};
+    uint32_t mipCount = 0;
+    std::vector<std::shared_ptr<TextureView>> views;
+};
 
 class LumenScreenTraceSetupPass final : public ComputePass {
 public:
@@ -88,6 +132,62 @@ private:
         return source != properties().end() && *source == "composited";
     }
 
+    bool zeroCopyHistory() const
+    {
+        const auto prop = properties().find("zeroCopyHistory");
+        return prop != properties().end() && prop->is_boolean() && prop->get<bool>();
+    }
+
+    Result<const std::vector<std::shared_ptr<TextureView>>*> resolveMipViews(Texture& texture, uint32_t requiredMips)
+    {
+        const auto allocation = texture.retainAllocation();
+        const Format fmt = texture.desc().format;
+        std::erase_if(cachedMipViews_, [](const CachedHzbMipViews& entry) { return entry.allocation.expired(); });
+        for (const auto& entry : cachedMipViews_) {
+            if (entry.allocation.lock() == allocation && entry.format == fmt && entry.mipCount >= requiredMips) {
+                return &entry.views;
+            }
+        }
+        CachedHzbMipViews created;
+        created.allocation = allocation;
+        created.format = fmt;
+        created.mipCount = texture.desc().mipCount;
+        created.views.reserve(created.mipCount);
+        for (uint32_t mip = 0; mip < created.mipCount; ++mip) {
+            auto view = device_->createTextureView(texture, TextureViewDesc{
+                .format = fmt,
+                .range = {.baseMip = mip, .mipCount = 1u, .baseLayer = 0u, .layerCount = 1u},
+            });
+            if (!view || !*view) {
+                return makeError(view ? Error::Failure : view.error());
+            }
+            created.views.emplace_back(std::move(*view));
+        }
+        cachedMipViews_.push_back(std::move(created));
+        return &cachedMipViews_.back().views;
+    }
+
+    Result<> ensureSpdScratchBuffers(uint32_t slot, uint64_t requiredBytes)
+    {
+        if (spdScratch_[slot] && spdScratch_[slot]->desc().size >= requiredBytes) {
+            return {};
+        }
+        const uint64_t allocBytes = std::max<uint64_t>(requiredBytes,
+            uint64_t(1u + kMaxInlineSpdTilesPerAxis * kMaxInlineSpdTilesPerAxis) * sizeof(uint32_t));
+        auto buf = device_->createBuffer({
+            .size = allocBytes,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!buf || !*buf) {
+            return makeError(buf ? Error::Failure : buf.error());
+        }
+        spdScratch_[slot] = std::shared_ptr<Buffer>(std::move(*buf));
+        spdScratchZeroed_[slot] = false;
+        return {};
+    }
+
     Device* device_ = nullptr;
     HistoryResourceManager history_;
     std::array<std::string, 2> historyNames_;
@@ -95,33 +195,54 @@ private:
     uint64_t previousFrame_ = 0;
     uint64_t previousGeometryTransformRevision_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
-    ComputeKernel snapshot_, reduce_;
+    ComputeKernel snapshot_, spd_, tailReduce_;
+    std::array<std::shared_ptr<Buffer>, kSpdScratchRingSize> spdScratch_{};
+    std::array<bool, kSpdScratchRingSize> spdScratchZeroed_{};
+    std::shared_ptr<Buffer> spdZeroReset_;
+    std::vector<CachedHzbMipViews> cachedMipViews_;
 };
 
 RenderPassReflection LumenScreenTraceSetupPass::reflect(const RenderGraphCompileContext& context) const
 {
     RenderPassReflection reflection;
-    reflection.addTextureInput("depth", "Current reversed-Z scene depth").sampledRead().format = Format::D32Sfloat;
-    auto& extraDepth = reflection.addTextureInput(
-        "extraDepth", "Optional reversed-Z non-opaque depth (e.g. dense hair strands) merged into closest HZB")
-        .sampledRead().setOptional();
-    extraDepth.format = Format::R32Sfloat;
+    const bool zeroCopy = zeroCopyHistory();
+    {
+        auto& depth = reflection.addTextureInput("depth", "Current reversed-Z scene depth").sampledRead();
+        depth.format = Format::D32Sfloat;
+        if (zeroCopy) { depth.matchOutputExtent = false; }
+    }
+    {
+        auto& extraDepth = reflection.addTextureInput(
+            "extraDepth", "Optional reversed-Z non-opaque depth (e.g. dense hair strands) merged into closest HZB")
+            .sampledRead().setOptional();
+        extraDepth.format = Format::R32Sfloat;
+        if (zeroCopy) { extraDepth.matchOutputExtent = false; }
+    }
     if (!usesCompositedHistory()) {
         reflection.addTextureInput("color", "Scene-linear color before indirect diffuse").sampledRead().format = Format::RGBA32Sfloat;
     }
     const auto layout = hzbLayout({context.width, context.height});
-    reflection.addBufferOutput("closestHZB", "Closest HZB with full-resolution scene depth followed by packed mips")
-        .buffer(uint64_t(layout.texelCount) * sizeof(float), sizeof(float)).storageReadWrite()
+    auto& closestHZB = reflection.addTextureOutput(
+        "closestHZB", "Closest reversed-Z depth hierarchy (2D R16F mip chain)")
+        .texture2D(layout.baseExtent[0], layout.baseExtent[1])
+        .mips(layout.mipCount)
+        .storageWrite()
         .transient(RenderGraphInitialization::FullOverwrite);
+    closestHZB.format = Format::R16Sfloat;
+    closestHZB.matchOutputExtent = false;
+
     reflection.addBufferOutput("traceView", "Camera and screen trace history validity")
         .buffer(sizeof(LumenScreenTraceView), sizeof(LumenScreenTraceView)).storageWrite()
         .transient(RenderGraphInitialization::FullOverwrite);
-    reflection.addTextureOutput("previousDepth", "Previous reversed-Z scene depth")
-        .storageWrite().transient(RenderGraphInitialization::FullOverwrite).format = Format::R32Sfloat;
-    auto& previousColor = reflection.addTextureOutput("previousColor", "Previous scene-linear color for screen trace hits")
-        .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-    previousColor.format = Format::RGBA32Sfloat;
-    previousColor.colorEncoding = DisplayColorEncoding::SceneLinear;
+
+    if (!zeroCopyHistory()) {
+        reflection.addTextureOutput("previousDepth", "Previous reversed-Z scene depth")
+            .storageWrite().transient(RenderGraphInitialization::FullOverwrite).format = Format::R32Sfloat;
+        auto& previousColor = reflection.addTextureOutput("previousColor", "Previous scene-linear color for screen trace hits")
+            .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+        previousColor.format = Format::RGBA32Sfloat;
+        previousColor.colorEncoding = DisplayColorEncoding::SceneLinear;
+    }
     return reflection;
 }
 
@@ -137,9 +258,18 @@ Result<> LumenScreenTraceSetupPass::compile(const RenderGraphCompileContext& con
         log = "Lumen screen trace asyncCompute must be a boolean";
         return makeError(Error::InvalidArgument);
     }
+    const auto zeroCopyProp = properties().find("zeroCopyHistory");
+    if (zeroCopyProp != properties().end() && !zeroCopyProp->is_boolean()) {
+        log = "Lumen screen trace zeroCopyHistory must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
     const auto source = properties().find("historySource");
     if (source != properties().end() && *source != "deferred" && *source != "composited") {
         log = "Lumen screen trace historySource must be deferred or composited";
+        return makeError(Error::InvalidArgument);
+    }
+    if (zeroCopyHistory() && !usesCompositedHistory()) {
+        log = "Lumen screen trace zeroCopyHistory=true requires historySource=composited";
         return makeError(Error::InvalidArgument);
     }
     if (usesCompositedHistory()) {
@@ -159,26 +289,72 @@ Result<> LumenScreenTraceSetupPass::compile(const RenderGraphCompileContext& con
     }
     previousFrame_ = 0;
     previousContent_ = {};
+    cachedMipViews_.clear();
+    spdScratch_.fill(nullptr);
+    spdScratchZeroed_.fill(false);
+
+    auto zeroBuf = device_->createBuffer({
+        .size = sizeof(uint32_t),
+        .usage = BufferUsageBits::TransferSource,
+        .memoryLocation = MemoryLocation::HostUpload,
+        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+    });
+    if (!zeroBuf || !*zeroBuf) {
+        log = "Failed to create LumenScreenTraceSetupPass SPD counter reset buffer";
+        return makeError(zeroBuf ? Error::Failure : zeroBuf.error());
+    }
+    if (auto* mapped = (*zeroBuf)->map()) {
+        const uint32_t zero = 0u;
+        std::memcpy(mapped, &zero, sizeof(zero));
+        (*zeroBuf)->flush({0, sizeof(zero)});
+        (*zeroBuf)->unmap();
+    } else {
+        return makeError(Error::Failure);
+    }
+    spdZeroReset_ = std::shared_ptr<Buffer>(std::move(*zeroBuf));
+
     constexpr char module[] = "Features/DistanceField/LumenScreenTraceSetup";
     constexpr char shaderPath[] = PROJECT_SOURCE_DIR "/Shaders";
+    const std::array waveDefines{SlangMacroDefine{kHZBSPDWaveOpsDefine,
+        supportsHzbSpdWaveOps(device_->capabilities()) ? "1" : "0"}};
     if (auto result = ShaderRegistry::instance().getComputeKernel(*device_,
-        {.moduleName = module, .entryPointName = "lumenScreenTraceSetupMain", .searchPath = shaderPath},
-        {.parameters = parameterAbi<LumenScreenTraceSetupParams>(kSetupABI), .debugName = "LumenScreenTraceSetup"},
-        snapshot_, log); !result) {
+        {.moduleName = module, .entryPointName = "lumenClosestHZBSpdMain", .searchPath = shaderPath,
+            .macroDefines = waveDefines},
+        {.parameters = parameterAbi<LumenClosestHZBSpdParams>(kSpdABI), .debugName = "LumenClosestHZBSpd"},
+        spd_, log); !result) {
         return result;
     }
+    if (!zeroCopyHistory()) {
+        if (auto result = ShaderRegistry::instance().getComputeKernel(*device_,
+            {.moduleName = module, .entryPointName = "lumenScreenTraceSnapshotMain", .searchPath = shaderPath},
+            {.parameters = parameterAbi<LumenScreenTraceSnapshotParams>(kSnapshotABI), .debugName = "LumenScreenTraceSnapshot"},
+            snapshot_, log); !result) {
+            return result;
+        }
+    }
     return ShaderRegistry::instance().getComputeKernel(*device_,
-        {.moduleName = module, .entryPointName = "lumenClosestHZBReduceMain", .searchPath = shaderPath},
-        {.parameters = parameterAbi<LumenClosestHZBReduceParams>(kReduceABI), .debugName = "LumenClosestHZBReduce"},
-        reduce_, log);
+        {.moduleName = module, .entryPointName = "lumenClosestHZBBufferReduceMain", .searchPath = shaderPath},
+        {.parameters = parameterAbi<LumenClosestHZBBufferReduceParams>(kTailReduceABI), .debugName = "LumenClosestHZBBufferReduce"},
+        tailReduce_, log);
 }
 
 Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context)
 {
     const auto* view = context.viewConstants();
     if (!view) { return makeError(Error::InvalidArgument); }
-    const Extent extent{context.width(), context.height()};
+    const auto depthInput = context.inputTexture("depth");
+    const auto hzbOutput = context.outputTexture("closestHZB");
+    const Extent extent{depthInput.desc().width, depthInput.desc().height};
     const auto layout = hzbLayout(extent);
+    if (layout.baseExtent[0] > hzbOutput.desc().width ||
+        layout.baseExtent[1] > hzbOutput.desc().height ||
+        layout.mipCount > hzbOutput.desc().mipCount) {
+        spdlog::error("LumenScreenTraceSetupPass closestHZB texture ({}x{}, {} mips) is smaller than depth {}x{} layout ({}x{}, {} mips)",
+            hzbOutput.desc().width, hzbOutput.desc().height, hzbOutput.desc().mipCount,
+            extent[0], extent[1], layout.baseExtent[0], layout.baseExtent[1], layout.mipCount);
+        return makeError(Error::InvalidArgument);
+    }
+
     const auto* world = context.world();
     const auto* scene = world ? world->scene() : context.runtimeScene();
     const auto* globalHistory = context.historyResources();
@@ -199,6 +375,7 @@ Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context
         extent[0], extent[1],
     };
     const bool compositedHistory = usesCompositedHistory();
+    const bool zeroCopy = zeroCopyHistory();
     auto& history = compositedHistory ? context.graphHistoryResources() : history_;
     // Reject stale scene color on the frame that resets diffuse accumulation.
     const bool previousContentValid = previousContent_ == content && previousFrame_ + 1 == context.frameIndex() &&
@@ -218,91 +395,221 @@ Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context
     };
     const bool historyValid = previousContentValid && matchesFrame(previousDepth) && matchesFrame(previousColor);
 
+    const auto extraDepth = context.inputTexture("extraDepth");
+    const bool hasExtraDepth = extraDepth.valid();
+    const bool requiresHitReprojection = dynamic && previousGeometryTransformRevision_ != geometryTransformRevision;
+    const uint32_t historyMode = historyValid ? (requiresHitReprojection ? 2u : 1u) : 0u;
+    const LumenScreenTraceView traceView{
+        .cameras = *view,
+        .state = {
+            historyMode,
+            layout.baseExtent[0],
+            layout.baseExtent[1],
+            layout.mipCount | (hasExtraDepth ? kScreenTraceExtraDepthBit : 0u),
+        },
+    };
+
+    auto mipViewsResult = resolveMipViews(*hzbOutput.texture(), layout.mipCount);
+    if (!mipViewsResult) { return makeError(mipViewsResult.error()); }
+    const auto& mipViews = **mipViewsResult;
+
     auto registry = ResourceRegistry::forDevice(*device_);
     if (!registry) { return makeError(registry.error()); }
     auto& commands = context.commandBuffer();
-    ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
-    LumenScreenTraceSetupParams params{};
-    params.traceView.cameras = *view;
-    // History across rigid movement is valid only for tracing that reprojects the hit.
-    const bool requiresHitReprojection = dynamic && previousGeometryTransformRevision_ != geometryTransformRevision;
-    const uint32_t historyMode = historyValid ? (requiresHitReprojection ? 2u : 1u) : 0u;
-    params.traceView.state = {historyMode, layout.baseExtent[0], layout.baseExtent[1], layout.mipCount};
-    params.depth = writer.sampledImageHandle(context.inputTexture("depth").view());
-    params.extraDepth = params.depth;
-    if (historyValid) {
-        params.historyDepth = writer.sampledImageHandle(previousDepth.view);
-        params.historyColor = writer.sampledImageHandle(previousColor.view);
-    }
-    params.previousDepth = writer.storageImageHandle(context.outputTexture("previousDepth").view());
-    params.previousColor = writer.storageImageHandle(context.outputTexture("previousColor").view());
-    params.closestHZB = writer.buffer(context.outputBuffer("closestHZB").buffer());
-    params.view = writer.buffer(context.outputBuffer("traceView").buffer());
-    using Access = RenderGraphResourceAccess;
-    std::vector<RenderGraphStageUse> snapshotUses{
-        {"depth", Access::TextureSampleRead},
-        {"closestHZB", Access::BufferStorageWrite}, {"traceView", Access::BufferStorageWrite},
-        {"previousDepth", Access::TextureStorageWrite}, {"previousColor", Access::TextureStorageWrite},
-    };
-    const auto extraDepth = context.inputTexture("extraDepth");
-    if (extraDepth.valid()) {
-        params.extraDepth = writer.sampledImageHandle(extraDepth.view());
-        params.hasExtraDepth = 1u;
-        snapshotUses.push_back({"extraDepth", Access::TextureSampleRead});
-    }
-    std::vector<RenderGraphTextureImport> textures;
-    if (!compositedHistory) {
-        const auto currentDepth = history.texture(historyNames_[0], HistorySlot::Current);
-        const auto currentColor = history.texture(historyNames_[1], HistorySlot::Current);
-        params.color = writer.sampledImageHandle(context.inputTexture("color").view());
-        params.currentDepth = writer.storageImageHandle(currentDepth.view);
-        params.currentColor = writer.storageImageHandle(currentColor.view);
-        params.writeCurrentHistory = 1;
-        snapshotUses.insert(snapshotUses.end(), {{"color", Access::TextureSampleRead},
-            {"historyCurrentDepth", Access::TextureStorageWrite}, {"historyCurrentColor", Access::TextureStorageWrite}});
-        textures.push_back({"historyCurrentDepth", currentDepth.texture, currentDepth.view, currentDepth.state, ResourceState::ShaderRead});
-        textures.push_back({"historyCurrentColor", currentColor.texture, currentColor.view, currentColor.state, ResourceState::ShaderRead});
-    }
-    if (historyValid) {
-        snapshotUses.push_back({"historyPreviousDepth", Access::TextureSampleRead});
-        snapshotUses.push_back({"historyPreviousColor", Access::TextureSampleRead});
-        textures.push_back({"historyPreviousDepth", previousDepth.texture, previousDepth.view, previousDepth.state, ResourceState::ShaderRead});
-        textures.push_back({"historyPreviousColor", previousColor.texture, previousColor.view, previousColor.state, ResourceState::ShaderRead});
-    }
-    const auto encoded = writer.encode(params, kSetupABI);
-    if (!encoded) { return makeError(encoded.error()); }
-    std::vector<RenderGraphStage> stages;
-    stages.reserve(1u + layout.mipCount);
-    stages.push_back({"Snapshot scene history and seed HZB", snapshotUses, [&](CommandBuffer& cmd) {
-        return snapshot_.dispatch(cmd, *encoded, (extent[0] + 7u) / 8u, (extent[1] + 7u) / 8u);
-    }});
-
-    const RenderGraphStageUse reduceUses[] = {{"closestHZB", Access::BufferStorageReadWrite}};
-    LumenClosestHZBReduceParams reduceParams{.closestHZB = params.closestHZB, .sourceExtent = extent,
-        .destinationExtent = layout.baseExtent, .sourceOffset = 0, .destinationOffset = extent[0] * extent[1]};
     for (uint32_t mip = 0; mip < layout.mipCount; ++mip) {
-        reduceParams.roundSource = mip != 0u && mip % kUEHZBMipBatchSize == 0u;
-        const auto reduction = writer.encode(reduceParams, kReduceABI);
-        if (!reduction) { return makeError(reduction.error()); }
-        const auto destination = reduceParams.destinationExtent;
-        stages.push_back({"Reduce closest HZB", reduceUses, [&, reduction, destination](CommandBuffer& cmd) {
-            return reduce_.dispatch(cmd, *reduction, (destination[0] + 7u) / 8u, (destination[1] + 7u) / 8u);
-        }});
-        reduceParams.sourceExtent = destination;
-        reduceParams.sourceOffset = reduceParams.destinationOffset;
-        reduceParams.destinationOffset += destination[0] * destination[1];
-        reduceParams.destinationExtent = {std::max(1u, destination[0] >> 1), std::max(1u, destination[1] >> 1)};
+        if (auto r = commands.retainResource(mipViews[mip]); !r) { return r; }
+    }
+    ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+
+    // Dispatch only the tiles covering active viewport mip-0 texels (saves >50% WGs on non-Po2 viewports).
+    const Extent activeMip0{
+        std::min(std::max(1u, (extent[0] + 1u) / 2u), layout.baseExtent[0]),
+        std::min(std::max(1u, (extent[1] + 1u) / 2u), layout.baseExtent[1]),
+    };
+    const Extent tileCount{
+        std::max(1u, (activeMip0[0] + kSpdTileMips0Extent - 1u) / kSpdTileMips0Extent),
+        std::max(1u, (activeMip0[1] + kSpdTileMips0Extent - 1u) / kSpdTileMips0Extent),
+    };
+    const bool needsTail = layout.mipCount > 6u;
+    const bool runInlineTail = needsTail &&
+        tileCount[0] <= kMaxInlineSpdTilesPerAxis && tileCount[1] <= kMaxInlineSpdTilesPerAxis;
+    const uint32_t scratchSlot = static_cast<uint32_t>(context.frameIndex() % kSpdScratchRingSize);
+    const uint64_t tileElements = uint64_t(tileCount[0]) * tileCount[1];
+    const uint64_t requiredScratchBytes = runInlineTail
+        ? (1ull + tileElements) * sizeof(uint32_t)
+        : (1ull + tileElements * 2ull) * sizeof(uint32_t);
+    if (auto r = ensureSpdScratchBuffers(scratchSlot, requiredScratchBytes); !r) { return r; }
+    const auto& scratchBuf = spdScratch_[scratchSlot];
+    if (auto r = commands.retainResource(scratchBuf); !r) { return r; }
+    if (auto r = commands.retainResource(spdZeroReset_); !r) { return r; }
+
+    using Access = RenderGraphResourceAccess;
+    std::vector<RenderGraphStage> stages;
+    std::vector<RenderGraphBufferImport> bufferImports;
+    std::vector<RenderGraphTextureImport> textures;
+
+    const ShaderSampledImage depthHandle = writer.sampledImageHandle(depthInput.view());
+    const ShaderSampledImage extraDepthHandle = hasExtraDepth
+        ? writer.sampledImageHandle(extraDepth.view()) : depthHandle;
+
+    // Stage 0 (optional, first 4 frames only): zero-initialize the SPD atomic counter slot.
+    const bool initCounter = needsTail && !spdScratchZeroed_[scratchSlot];
+    if (needsTail) {
+        auto scratchSlice = scratchBuf->slice();
+        if (!scratchSlice) { return makeError(scratchSlice.error()); }
+        bufferImports.push_back({"spdScratch", *scratchSlice, Access::BufferStorageReadWrite});
+    }
+    std::vector<RenderGraphStageUse> initCounterUses;
+    if (initCounter) {
+        initCounterUses.push_back({"spdScratch", Access::BufferTransferWrite});
+        stages.push_back({"Initialize closest HZB SPD counter", initCounterUses,
+            [src = spdZeroReset_.get(), dst = scratchBuf.get()](CommandBuffer& cmd) -> Result<> {
+                auto srcSlice = src->slice({0, sizeof(uint32_t)});
+                auto dstSlice = dst->slice({0, sizeof(uint32_t)});
+                if (!srcSlice) { return makeError(srcSlice.error()); }
+                if (!dstSlice) { return makeError(dstSlice.error()); }
+                return cmd.copyBuffer(*srcSlice, *dstSlice);
+            }});
     }
 
-    if (auto result = context.executeStages(stages, {}, textures); !result) { return result; }
-    for (const auto& name : historyNames_) {
+    // Stage 1 (legacy copy mode only): snapshot previous/current history textures.
+    std::vector<RenderGraphStageUse> snapshotUses;
+    EncodedParameters encodedSnapshot{};
+    if (!zeroCopy) {
+        LumenScreenTraceSnapshotParams snap{};
+        snap.traceView = traceView;
+        snap.depth = depthHandle;
+        snap.extraDepth = extraDepthHandle;
+        if (historyValid) {
+            snap.historyDepth = writer.sampledImageHandle(previousDepth.view);
+            snap.historyColor = writer.sampledImageHandle(previousColor.view);
+        }
+        snap.previousDepth = writer.storageImageHandle(context.outputTexture("previousDepth").view());
+        snap.previousColor = writer.storageImageHandle(context.outputTexture("previousColor").view());
+        snap.hasExtraDepth = hasExtraDepth ? 1u : 0u;
+        snapshotUses = {
+            {"previousDepth", Access::TextureStorageWrite},
+            {"previousColor", Access::TextureStorageWrite},
+        };
         if (!compositedHistory) {
-            if (auto result = history.publishTextureState(commands, name,
-                HistorySlot::Current, ResourceState::ShaderRead, true); !result) { return result; }
+            const auto currentDepth = history.texture(historyNames_[0], HistorySlot::Current);
+            const auto currentColor = history.texture(historyNames_[1], HistorySlot::Current);
+            snap.color = writer.sampledImageHandle(context.inputTexture("color").view());
+            snap.currentDepth = writer.storageImageHandle(currentDepth.view);
+            snap.currentColor = writer.storageImageHandle(currentColor.view);
+            snap.writeCurrentHistory = 1u;
+            snapshotUses.insert(snapshotUses.end(), {
+                {"depth", Access::TextureSampleRead},
+                {"color", Access::TextureSampleRead},
+                {"historyCurrentDepth", Access::TextureStorageWrite},
+                {"historyCurrentColor", Access::TextureStorageWrite},
+            });
+            if (hasExtraDepth) {
+                snapshotUses.push_back({"extraDepth", Access::TextureSampleRead});
+            }
+            textures.push_back({"historyCurrentDepth", currentDepth.texture, currentDepth.view, currentDepth.state, ResourceState::ShaderRead});
+            textures.push_back({"historyCurrentColor", currentColor.texture, currentColor.view, currentColor.state, ResourceState::ShaderRead});
         }
         if (historyValid) {
-            if (auto result = history.publishTextureState(commands, name,
-                HistorySlot::Previous, ResourceState::ShaderRead); !result) { return result; }
+            snapshotUses.push_back({"historyPreviousDepth", Access::TextureSampleRead});
+            snapshotUses.push_back({"historyPreviousColor", Access::TextureSampleRead});
+            textures.push_back({"historyPreviousDepth", previousDepth.texture, previousDepth.view, previousDepth.state, ResourceState::ShaderRead});
+            textures.push_back({"historyPreviousColor", previousColor.texture, previousColor.view, previousColor.state, ResourceState::ShaderRead});
+        }
+        const auto encSnap = writer.encode(snap, kSnapshotABI);
+        if (!encSnap) { return makeError(encSnap.error()); }
+        encodedSnapshot = *encSnap;
+        stages.push_back({"Snapshot scene history", snapshotUses, [this, encodedSnapshot, extent](CommandBuffer& cmd) {
+            return snapshot_.dispatch(cmd, encodedSnapshot, (extent[0] + 7u) / 8u, (extent[1] + 7u) / 8u);
+        }});
+    }
+
+    // Stage 2: Single-Pass SPD 2D Mip-Chain Closest HZB + traceView publication.
+    LumenClosestHZBSpdParams spdParams{};
+    spdParams.traceView = traceView;
+    spdParams.depth = depthHandle;
+    spdParams.extraDepth = extraDepthHandle;
+    spdParams.pointSampler = writer.samplerHandle(kPointClampSampler);
+    spdParams.mipCount = layout.mipCount;
+    spdParams.spdScratch = writer.buffer(scratchBuf.get());
+    spdParams.view = writer.buffer(context.outputBuffer("traceView").buffer());
+    spdParams.flags = (hasExtraDepth ? 1u : 0u) | (runInlineTail ? 2u : 0u);
+    const ShaderStorageImage mip0Handle = writer.storageImageHandle(mipViews[0].get());
+    for (uint32_t mip = 0; mip < kMaxClosestHZBMips; ++mip) {
+        spdParams.hzbMips[mip] = mip < layout.mipCount
+            ? writer.storageImageHandle(mipViews[mip].get())
+            : mip0Handle;
+    }
+    spdParams.depthExtent = extent;
+    spdParams.activeMip0 = activeMip0;
+    spdParams.tileCount = tileCount;
+    spdParams.invDepthExtent = {
+        1.0f / static_cast<float>(std::max(extent[0], 1u)),
+        1.0f / static_cast<float>(std::max(extent[1], 1u)),
+    };
+    const auto encSpd = writer.encode(spdParams, kSpdABI);
+    if (!encSpd) { return makeError(encSpd.error()); }
+
+    std::vector<RenderGraphStageUse> spdUses{
+        {"depth", Access::TextureSampleRead},
+        {"closestHZB", Access::TextureStorageWrite},
+        {"traceView", Access::BufferStorageWrite},
+    };
+    if (hasExtraDepth) {
+        spdUses.push_back({"extraDepth", Access::TextureSampleRead});
+    }
+    if (needsTail) {
+        spdUses.push_back({"spdScratch", Access::BufferStorageReadWrite});
+    }
+    stages.push_back({"Build closest HZB (SPD)", spdUses, [this, encoded = *encSpd, tileCount](CommandBuffer& cmd) {
+        return spd_.dispatch(cmd, encoded, tileCount[0], tileCount[1], 1u);
+    }});
+
+    // Fallback (> 4K resolutions with > 64x64 mip-5 tiles): reduce mips 6..mipCount-1 via scratch buffer.
+    const RenderGraphStageUse tailUses[] = {
+        {"spdScratch", Access::BufferStorageReadWrite},
+        {"closestHZB", Access::TextureStorageWrite},
+    };
+    if (needsTail && !runInlineTail) {
+        Extent srcExt = tileCount;
+        uint32_t srcOffset = 1u;
+        uint32_t dstOffset = 1u + static_cast<uint32_t>(tileElements);
+        for (uint32_t mip = 6u; mip < layout.mipCount; ++mip) {
+            const Extent dstExt{std::max(1u, (srcExt[0] + 1u) / 2u), std::max(1u, (srcExt[1] + 1u) / 2u)};
+            const bool moreMips = (mip + 1u) < layout.mipCount;
+            const auto encTail = writer.encode(LumenClosestHZBBufferReduceParams{
+                .scratch = spdParams.spdScratch,
+                .destination = spdParams.hzbMips[mip],
+                .sourceExtent = srcExt,
+                .destinationExtent = dstExt,
+                .sourceOffset = srcOffset,
+                .destinationOffset = dstOffset,
+                .writeScratch = moreMips ? 1u : 0u,
+                .pad0 = 0u,
+            }, kTailReduceABI);
+            if (!encTail) { return makeError(encTail.error()); }
+            stages.push_back({"Reduce closest HZB tail", tailUses, [this, encoded = *encTail, dstExt](CommandBuffer& cmd) {
+                return tailReduce_.dispatch(cmd, encoded, (dstExt[0] + 7u) / 8u, (dstExt[1] + 7u) / 8u);
+            }});
+            srcExt = dstExt;
+            std::swap(srcOffset, dstOffset);
+        }
+    }
+
+    if (auto result = context.executeStages(stages, bufferImports, textures); !result) { return result; }
+    if (initCounter) {
+        spdScratchZeroed_[scratchSlot] = true;
+    }
+    if (!zeroCopy) {
+        for (const auto& name : historyNames_) {
+            if (!compositedHistory) {
+                if (auto result = history.publishTextureState(commands, name,
+                    HistorySlot::Current, ResourceState::ShaderRead, true); !result) { return result; }
+            }
+            if (historyValid) {
+                if (auto result = history.publishTextureState(commands, name,
+                    HistorySlot::Previous, ResourceState::ShaderRead); !result) { return result; }
+            }
         }
     }
     previousContent_ = content;

@@ -52,6 +52,8 @@ struct LumenTranslucencyVolumeParameters {
     float maxRayIntensity;
     VolumeUInt4 wrcConfig; // wrcEnabled, clipmapBias, temporalReprojection, temporalHistoryValid
     VolumeFloat4 lightingTemporal; // skylightLeaking, invFullSkylightLeakingDistance, temporalWeight, previousActiveSlices
+    VolumeUInt4 traceAmortization; // raysPerFroxel (9 or 3), directionPhase (0..2), unused, unused
+    VolumeFloat4 traceBounds; // maxTraceDistance, unused, unused, unused
     LumenSkyParameters sky;
     VolumeTraceBindings scene;
     VolumeNoise blueNoise;
@@ -91,24 +93,26 @@ struct LumenTranslucencyVolumeHardwareMaterialParameters {
 #endif
 
 #ifdef __cplusplus
-constexpr uint64_t kLumenTranslucencyVolumeABI = 0x4c54564f00000003ull;
-constexpr uint64_t kLumenTranslucencyVolumeHardwareABI = 0x4c54564f00000004ull;
-constexpr uint64_t kLumenTranslucencyVolumeHardwareMaterialABI = 0x4c54564f00000005ull;
+constexpr uint64_t kLumenTranslucencyVolumeABI = 0x4c54564f00000006ull;
+constexpr uint64_t kLumenTranslucencyVolumeHardwareABI = 0x4c54564f00000007ull;
+constexpr uint64_t kLumenTranslucencyVolumeHardwareMaterialABI = 0x4c54564f00000008ull;
 static_assert(offsetof(LumenTranslucencyVolumeParameters, previousCamera) == 80);
 static_assert(offsetof(LumenTranslucencyVolumeParameters, maxRayIntensity) == 204);
 static_assert(offsetof(LumenTranslucencyVolumeParameters, wrcConfig) == 208);
 static_assert(offsetof(LumenTranslucencyVolumeParameters, lightingTemporal) == 224);
-static_assert(offsetof(LumenTranslucencyVolumeParameters, scene) == 256);
-static_assert(offsetof(LumenTranslucencyVolumeParameters, cacheIndirection) == 340);
-static_assert(offsetof(LumenTranslucencyVolumeParameters, ambientHistory) == 356);
-static_assert(offsetof(LumenTranslucencyVolumeParameters, directionalUnfilteredOut) == 380);
-static_assert(sizeof(LumenTranslucencyVolumeParameters) == 384);
+static_assert(offsetof(LumenTranslucencyVolumeParameters, traceAmortization) == 240);
+static_assert(offsetof(LumenTranslucencyVolumeParameters, traceBounds) == 256);
+static_assert(offsetof(LumenTranslucencyVolumeParameters, scene) == 288);
+static_assert(offsetof(LumenTranslucencyVolumeParameters, cacheIndirection) == 372);
+static_assert(offsetof(LumenTranslucencyVolumeParameters, ambientHistory) == 388);
+static_assert(offsetof(LumenTranslucencyVolumeParameters, directionalUnfilteredOut) == 412);
+static_assert(sizeof(LumenTranslucencyVolumeParameters) == 416);
 static_assert(offsetof(LumenTranslucencyVolumeHardwareParameters, hwScene) == 0);
 static_assert(offsetof(LumenTranslucencyVolumeHardwareParameters, volume) == 64);
-static_assert(sizeof(LumenTranslucencyVolumeHardwareParameters) == 448);
+static_assert(sizeof(LumenTranslucencyVolumeHardwareParameters) == 480);
 static_assert(offsetof(LumenTranslucencyVolumeHardwareMaterialParameters, hwScene) == 0);
 static_assert(offsetof(LumenTranslucencyVolumeHardwareMaterialParameters, hwMaterial) == 64);
 static_assert(offsetof(LumenTranslucencyVolumeHardwareMaterialParameters, volume) == 144);
-static_assert(sizeof(LumenTranslucencyVolumeHardwareMaterialParameters) == 528);
+static_assert(sizeof(LumenTranslucencyVolumeHardwareMaterialParameters) == 560);
 #endif
 } // namespace metallic::render::builtin_pass (C++) / Metallic.Lumen (Slang)

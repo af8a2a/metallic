@@ -7,6 +7,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenMeshSDFGrid.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenProbePlacement.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/LumenScreenTraceHistory.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/HistoryResources.h"
 #include "Runtime/Render/Core/PostProcessParameters.h"
@@ -29,17 +30,17 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kScreenProbeGatherABI = 0x4c554d454e010031ull;
-constexpr uint64_t kActiveScreenProbeGatherABI = 0x4c554d454e010032ull;
+constexpr uint64_t kScreenProbeGatherABI = 0x4c554d454e010041ull;
+constexpr uint64_t kActiveScreenProbeGatherABI = 0x4c554d454e010042ull;
 constexpr uint64_t kActiveScreenProbeFilterABI = 0x4c554d454e010037ull;
 constexpr uint64_t kScreenProbeScheduleABI = 0x4c554d454e010017ull;
 constexpr uint64_t kScreenProbeClearABI = 0x4c554d454e010018ull;
 constexpr uint64_t kScreenProbeRayScheduleABI = 0x4c554d454e010019ull;
-constexpr uint64_t kScreenProbeFallbackABI = 0x4c554d454e010033ull;
+constexpr uint64_t kScreenProbeFallbackABI = 0x4c554d454e010043ull;
 constexpr uint64_t kCompactScreenProbeScheduleABI = 0x4c554d454e01001bull;
 constexpr uint64_t kCompactScreenProbeRayScheduleABI = 0x4c554d454e01001cull;
-constexpr uint64_t kCompactScreenProbeGatherABI = 0x4c554d454e010034ull;
-constexpr uint64_t kCompactScreenProbeFallbackABI = 0x4c554d454e010035ull;
+constexpr uint64_t kCompactScreenProbeGatherABI = 0x4c554d454e010044ull;
+constexpr uint64_t kCompactScreenProbeFallbackABI = 0x4c554d454e010045ull;
 constexpr uint64_t kCompactScreenProbeFilterABI = 0x4c554d454e010038ull;
 constexpr uint64_t kScreenProbeImportanceABI = 0x4c554d454e01003aull;
 constexpr uint64_t kScreenProbeIntegrationScheduleABI = 0x4c554d454e010039ull;
@@ -99,8 +100,8 @@ struct LumenScreenProbeGatherParams {
     ShaderStorageImage indirectDiffuse, color;
     uint32_t width, height, probeWidth, probeHeight, clipmapCount;
     float maxTraceDistance;
-    ShaderBuffer probePositions, traceDistance, closestHZB;
-    ShaderSampledImage previousDepth, previousColor;
+    ShaderBuffer probePositions, traceDistance;
+    ShaderSampledImage closestHZB, previousDepth, previousColor;
     ShaderBuffer traceView;
     uint32_t frameIndex;
     ShaderBuffer cacheIndirection, cacheClipmaps;
@@ -396,6 +397,8 @@ private:
     bool compiledDisocclusionSpatialFilter_ = false;
     std::string temporalHistoryProducer_;
     std::array<std::string, 2> temporalHistoryNames_;
+    std::string screenTraceHistoryProducer_;
+    std::array<std::string, 2> screenTraceHistoryNames_;
     std::array<uint64_t, 12> previousTemporalContent_{};
     uint64_t previousTemporalFrame_ = 0;
     float previousTemporalSunIrradianceMax_ = 0.0f;
@@ -443,11 +446,24 @@ RenderPassReflection LumenScreenProbeGatherPass::reflect(const RenderGraphCompil
     const bool compareJitter = optionEnabled("probeJitterComparison");
 
     if (optionEnabled("screenTraces")) {
-        reflection.addBufferInput("closestHZB", "Current closest reversed-Z depth hierarchy")
-            .buffer(0, sizeof(float)).storageRead();
-        reflection.addTextureInput("previousDepth", "Previous device depth").sampledRead().format = Format::R32Sfloat;
-        reflection.addTextureInput("previousColor", "Previous scene-linear direct and emissive color")
-            .sampledRead().format = Format::RGBA32Sfloat;
+        auto& hzb = reflection.addTextureInput("closestHZB", "Current closest reversed-Z depth hierarchy (2D R16F mip chain)")
+            .sampledRead();
+        hzb.format = Format::R16Sfloat;
+        hzb.matchOutputExtent = false;
+        const auto producer = properties().find("screenTraceHistoryProducer");
+        const bool zeroCopyProducer = producer != properties().end() && producer->is_string() &&
+            !producer->get_ref<const std::string&>().empty();
+        {
+            auto& prevDepth = reflection.addTextureInput("previousDepth", "Previous device depth").sampledRead();
+            prevDepth.format = Format::R32Sfloat;
+            if (zeroCopyProducer) { prevDepth.setOptional(); }
+        }
+        {
+            auto& prevColor = reflection.addTextureInput("previousColor", "Previous scene-linear direct and emissive color")
+                .sampledRead();
+            prevColor.format = Format::RGBA32Sfloat;
+            if (zeroCopyProducer) { prevColor.setOptional(); }
+        }
         reflection.addBufferInput("traceView", "Screen trace view and history validity")
             .buffer(kScreenProbeGatherViewStride, kScreenProbeGatherViewStride).storageRead();
     }
@@ -776,6 +792,16 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
     if (screenTraces && !finalGather) {
         log += "Lumen screen tracing requires Final Gather";
         return makeError(Error::InvalidArgument);
+    }
+    screenTraceHistoryProducer_.clear();
+    screenTraceHistoryNames_ = {};
+    if (const auto producer = properties().find("screenTraceHistoryProducer"); producer != properties().end()) {
+        if (!producer->is_string() || producer->get_ref<const std::string&>().empty()) {
+            log += "Lumen screenTraceHistoryProducer must be a non-empty pass name string";
+            return makeError(Error::InvalidArgument);
+        }
+        screenTraceHistoryProducer_ = producer->get_ref<const std::string&>();
+        screenTraceHistoryNames_ = lumenScreenTraceHistoryNames(screenTraceHistoryProducer_);
     }
     if (screenGDFContinuation && !screenTraces) {
         log += "Lumen screenGDFContinuation requires screenTraces";
@@ -1243,10 +1269,35 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
             }
         }
     }
+    bool screenHistoryWired = false;
+    bool screenHistoryFromGraph = false;
+    HistoryTextureRef graphScreenDepth{}, graphScreenColor{};
     if (screenTraces) {
-        params.closestHZB = writer.buffer(context.inputBuffer("closestHZB").buffer());
-        params.previousDepth = writer.sampledImageHandle(context.inputTexture("previousDepth").view());
-        params.previousColor = writer.sampledImageHandle(context.inputTexture("previousColor").view());
+        params.closestHZB = writer.sampledImageHandle(context.inputTexture("closestHZB").view());
+        const auto wiredPrevDepth = context.inputTexture("previousDepth");
+        const auto wiredPrevColor = context.inputTexture("previousColor");
+        if (wiredPrevDepth.valid() && wiredPrevColor.valid()) {
+            params.previousDepth = writer.sampledImageHandle(wiredPrevDepth.view());
+            params.previousColor = writer.sampledImageHandle(wiredPrevColor.view());
+            screenHistoryWired = true;
+        } else if (!screenTraceHistoryProducer_.empty()) {
+            auto& graphHistory = context.graphHistoryResources();
+            graphScreenDepth = graphHistory.texture(screenTraceHistoryNames_[0], HistorySlot::Previous);
+            graphScreenColor = graphHistory.texture(screenTraceHistoryNames_[1], HistorySlot::Previous);
+            if (graphScreenDepth.valid && graphScreenColor.valid &&
+                graphScreenDepth.desc->width == params.width && graphScreenDepth.desc->height == params.height &&
+                graphScreenColor.desc->width == params.width && graphScreenColor.desc->height == params.height) {
+                params.previousDepth = writer.sampledImageHandle(graphScreenDepth.view);
+                params.previousColor = writer.sampledImageHandle(graphScreenColor.view);
+                screenHistoryFromGraph = true;
+            } else {
+                params.previousDepth = params.closestHZB;
+                params.previousColor = params.position;
+            }
+        } else {
+            spdlog::error("LumenScreenProbeGatherPass screenTraces requires previousDepth/previousColor edges or screenTraceHistoryProducer");
+            return makeError(Error::InvalidArgument);
+        }
         params.traceView = writer.buffer(context.inputBuffer("traceView").buffer());
     }
     if (radianceCache) {
@@ -1351,6 +1402,12 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
     bool disocclusionUsesExplicitInputs = false;
     bool disocclusionUsesGraphHistory = false;
     std::vector<RenderGraphTextureImport> importedTextures;
+    if (screenHistoryFromGraph) {
+        importedTextures.push_back({"historyScreenDepth", graphScreenDepth.texture, graphScreenDepth.view,
+            graphScreenDepth.state, ResourceState::ShaderRead});
+        importedTextures.push_back({"historyScreenColor", graphScreenColor.texture, graphScreenColor.view,
+            graphScreenColor.state, ResourceState::ShaderRead});
+    }
     if (compiledDisocclusionSpatialFilter_) {
         probeDisocclusion = writer.buffer(context.outputBuffer("probeDisocclusion").buffer());
     }
@@ -1574,9 +1631,15 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
     }
     if (screenTraces) {
         auto& historyUses = splitProbeTracing ? screenUses : traceUses;
-        historyUses.insert(historyUses.end(), {{"closestHZB", Access::BufferStorageRead},
-            {"previousDepth", Access::TextureSampleRead}, {"previousColor", Access::TextureSampleRead},
+        historyUses.insert(historyUses.end(), {{"closestHZB", Access::TextureSampleRead},
             {"traceView", Access::BufferStorageRead}});
+        if (screenHistoryWired) {
+            historyUses.insert(historyUses.end(), {{"previousDepth", Access::TextureSampleRead},
+                {"previousColor", Access::TextureSampleRead}});
+        } else if (screenHistoryFromGraph) {
+            historyUses.insert(historyUses.end(), {{"historyScreenDepth", Access::TextureSampleRead},
+                {"historyScreenColor", Access::TextureSampleRead}});
+        }
     }
     if (radianceCache) {
         const RenderGraphStageUse cacheUses[]{{"cacheIndirection", Access::BufferStorageRead},
@@ -1992,6 +2055,13 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
     if (result && disocclusionUsesGraphHistory) {
         auto& graphHistory = context.graphHistoryResources();
         for (const auto& name : temporalHistoryNames_) {
+            result = graphHistory.publishTextureState(commands, name, HistorySlot::Previous, ResourceState::ShaderRead);
+            if (!result) { return result; }
+        }
+    }
+    if (result && screenHistoryFromGraph) {
+        auto& graphHistory = context.graphHistoryResources();
+        for (const auto& name : screenTraceHistoryNames_) {
             result = graphHistory.publishTextureState(commands, name, HistorySlot::Previous, ResourceState::ShaderRead);
             if (!result) { return result; }
         }

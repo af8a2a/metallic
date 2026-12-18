@@ -40,8 +40,8 @@ constexpr std::array<uint32_t, 2> kJitterWitnessProbePixel{286, 334};
 constexpr std::array<uint32_t, 2> kJitterWitnessLane{3, 7};
 constexpr uint32_t kJitterWitnessFirstProbe =
     (kJitterWitnessProbePixel[1] / kTileSize * (kExtent / kTileSize) + kJitterWitnessProbePixel[0] / kTileSize) * kProbesPerTile;
-// Full depth followed by all eight packed mips from 256x256 to 2x2.
-constexpr uint32_t kHZBElements = kExtent * kExtent + (4u * 256u * 256u - 4u) / 3u;
+// 2D R16F closest HZB mip 0 extent (256x256 for 384x384 viewport).
+constexpr uint32_t kHZBBaseExtent = 256;
 
 struct RayCaptureRegion {
     std::array<uint32_t, 4> tiles;
@@ -158,7 +158,7 @@ void addRayCaptureBatches(DebugValue& batches, const RayCaptureRegion& region)
     })}});
     if (region.captureHZB) {
         batches.push_back({{"pass", "ScreenTrace"}, {"checkpoint", "AfterPass"}, {"resources", DebugValue::array({
-            {{"id", "ScreenTrace.closestHZB"}, {"layout", "u32"}, {"count", kHZBElements}},
+            {{"id", "ScreenTrace.closestHZB"}},
         })}});
     }
 }
@@ -193,7 +193,7 @@ DebugValue saveRayCapture(BaselineCapture& capture, const std::filesystem::path&
     if (region.captureHZB) {
         const auto screen = getCapture(capture, 4);
         checkSameFrame(frame, screen->snapshot.evidence);
-        saveRay("closest_hzb", "closest-hzb", screen->artifacts.at(0), "u32", kHZBElements * 4);
+        saveRay("closest_hzb", "closest-hzb", screen->artifacts.at(0), "R16F", size_t(kHZBBaseExtent) * kHZBBaseExtent * 2u);
         result["evidence"].push_back(screen->snapshot.evidence.value());
     }
     return result;

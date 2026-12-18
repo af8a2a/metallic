@@ -47,7 +47,7 @@
         {"id": 7, "name": "ScreenTrace", "type": "LumenScreenTraceSetupPass", "position": {"x": 680, "y": -140},
             "properties": {
                 "historySource": "composited", "historyProducer": "Temporal", "dynamicReprojection": true,
-                "asyncCompute": true
+                "zeroCopyHistory": true, "asyncCompute": true
             }},
         {"id": 8, "name": "Gather", "type": "LumenReSTIRGatherPass", "position": {"x": 990, "y": 140},
             "properties": {
@@ -73,7 +73,8 @@
                 "hardwareRayTracing": true, "hardwareAlphaTest": true,
                 "hitLighting": true, "hitLightingRoughnessThreshold": 0.2,
                 "maxTraceDistance": 40, "dynamicReprojection": true,
-                "screenTraces": true, "classifiedTracing": true, "traceOnly": true,
+                "screenTraces": true, "screenTraceHistoryProducer": "Temporal",
+                "classifiedTracing": true, "traceOnly": true,
                 "downsampleFactor": 2, "asyncCompute": true, "heightFog": true,
                 "allowPhysicalAtmosphere": true, "maxRayIntensity": 40000
             }},
@@ -81,7 +82,8 @@
             "properties": {"distanceToSampleMaxCountKm": 0.6}},
         {"id": 15, "name": "TranslucencyVolume", "type": "LumenTranslucencyVolumePass", "position": {"x": 1060, "y": 800},
             "properties": {
-                "gridPixelSize": 32, "endDistanceMeters": 80,
+                "gridPixelSize": 32, "endDistanceMeters": 80, "maxTraceDistance": 40,
+                "temporalReprojection": true, "historyWeight": 0.9, "directionAmortization": 3,
                 "hardwareRayTracing": true, "hardwareAlphaTest": true, "asyncCompute": true
             }},
         {"id": 16, "name": "Fog", "type": "VolumetricFogPass", "position": {"x": 1740, "y": 800},
@@ -157,8 +159,7 @@
         {"id": 49, "src": "Deferred.lumenSpecular", "dst": "Reflections.specular"},
         {"id": 50, "src": "Deferred.lumenPreviousPosition", "dst": "Reflections.previousPosition"},
         {"id": 51, "src": "ScreenTrace.closestHZB", "dst": "Reflections.closestHZB"},
-        {"id": 52, "src": "ScreenTrace.previousDepth", "dst": "Reflections.previousDepth"},
-        {"id": 53, "src": "ScreenTrace.previousColor", "dst": "Reflections.previousColor"},
+        {"id": 52, "src": "VBuffer.depth", "dst": "Reflections.sceneDepth"},
         {"id": 54, "src": "ScreenTrace.traceView", "dst": "Reflections.traceView"},
         {"id": 57, "src": "Reflections.bilateralReflections", "dst": "Temporal.bilateralReflections"},
         {"id": 59, "src": "Deferred.lumenSpecular", "dst": "Temporal.specular"},

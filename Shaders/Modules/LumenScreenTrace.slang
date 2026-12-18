@@ -14,7 +14,7 @@ public struct LumenScreenTraceView
 
 public struct LumenScreenTraceInputs
 {
-    public StructuredBuffer<float> closestHZB;
+    public Texture2D<float> closestHZB;
     public Texture2D<float> previousDepth;
     public Texture2D<float4> previousColor;
     public StructuredBuffer<LumenScreenTraceView> view;
@@ -64,6 +64,16 @@ public float screenTraceConvertFromDeviceZ(ScreenTraceProjection view, float dev
         : view.nearPlane * view.farPlane / (view.nearPlane + deviceZ * (view.farPlane - view.nearPlane));
 }
 
+public float screenTraceConvertToDeviceZ(ScreenTraceProjection view, float sceneDepth)
+{
+    if (sceneDepth <= 0.0f) {
+        return 0.0f;
+    }
+    return view.orthographic
+        ? saturate((view.farPlane - sceneDepth) / max(view.farPlane - view.nearPlane, 1e-6f))
+        : saturate((view.nearPlane * view.farPlane / sceneDepth - view.nearPlane) / max(view.farPlane - view.nearPlane, 1e-6f));
+}
+
 public float3 screenTraceScreenToWorld(ScreenTraceProjection view, float2 screen, float sceneDepth)
 {
     float2 unjitteredScreen = screen + view.jitter / view.extent * float2(2.0f, -2.0f);
@@ -110,24 +120,24 @@ public float decodeLumenTraceContinuationDistance(float hitDistanceCm)
     return asfloat(encodedDistance & 0x7ffffffcu) * 0.01f;
 }
 
-float sampleClosestHZB(StructuredBuffer<float> hzb, uint2 fullExtent, uint2 baseExtent,
-    uint mipCount, float2 uv, float mipLevel)
+float sampleClosestHZB(Texture2D<float> hzb, uint2 baseExtent, uint2 fullExtent, uint mipCount, float2 uv, float mipLevel)
 {
     uint level = min(uint(mipLevel), mipCount - 1u);
-    uint address = fullExtent.x * fullExtent.y;
-    for (uint mip = 0u; mip < level; ++mip) {
-        uint2 mipExtent = max(baseExtent >> mip, 1u);
-        address += mipExtent.x * mipExtent.y;
-    }
     uint2 extent = max(baseExtent >> level, 1u);
-    uint2 pixel = pointClampedPixel(uv, extent);
-    return roundUpScreenTraceDepth(hzb[address + pixel.y * extent.x + pixel.x]);
+    uint2 activeMip0 = max((fullExtent + 1u) >> 1u, 1u);
+    uint2 activeExtent = min(max((activeMip0 + ((1u << level) - 1u)) >> level, 1u), extent);
+    uint2 pixel = min(uint2(saturate(uv) * float2(extent)), activeExtent - 1u);
+    return hzb.Load(int3(pixel, int(level)));
 }
 
-float sampleScreenTraceFullDepth(StructuredBuffer<float> hzb, uint2 extent, float2 uv)
+float sampleScreenTraceFullDepth(bool hasSceneDepth, Texture2D<float> sceneDepth,
+    Texture2D<float4> position, ScreenTraceProjection view, uint2 extent, float2 uv)
 {
     uint2 pixel = pointClampedPixel(uv, extent);
-    return hzb[pixel.y * extent.x + pixel.x];
+    if (hasSceneDepth) {
+        return sceneDepth.Load(int3(pixel, 0));
+    }
+    return screenTraceConvertToDeviceZ(view, position.Load(int3(pixel, 0)).w);
 }
 
 // UE 5.7.4 Common.ush LineBoxIntersect, retaining the far intersection used by TraceHZB.
@@ -140,9 +150,10 @@ float screenTraceLineBoxExit(float3 rayOrigin, float3 rayEnd, float3 boxMax)
     return saturate(min(furthestPlaneIntersections.x, min(furthestPlaneIntersections.y, furthestPlaneIntersections.z)));
 }
 
-// UE6 HZBTracing.ush TraceHZB, default hierarchical full-resolution opaque path.
-bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uint2 hzbExtent,
-    uint mipCount, float3 rayOrigin, float3 rayDirection, float maxTraceDistance,
+// UE6 HZBTracing.ush TraceHZB, hierarchical 2D mip-chain closest HZB with full-resolution opaque depth.
+bool traceScreenHZB(Texture2D<float> hzb, bool hasSceneDepth, Texture2D<float> sceneDepth,
+    Texture2D<float4> position, ScreenTraceProjection view, uint2 hzbExtent,
+    uint packedMipInfo, float3 rayOrigin, float3 rayDirection, float maxTraceDistance,
     float relativeDepthThickness, out float3 hitUVz, out bool hasEndpoint,
     out float3 lastVisibleUVz, out float hitTileZ)
 {
@@ -156,6 +167,8 @@ bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uin
     }
     hasEndpoint = true;
 
+    uint mipCount = max(packedMipInfo & 0xffffu, 1u);
+    bool hasExtraDepth = (packedMipInfo & 0x10000u) != 0u;
     float2 hzbBaseTexelSize = 1.0f / float2(hzbExtent);
     float2 hzbUvFactor = view.extent / (2.0f * float2(hzbExtent));
     float2 hzbUvInvFactor = 1.0f / hzbUvFactor;
@@ -163,9 +176,9 @@ bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uin
     float3 rayStartScreenUV = float3(screenTraceScreenUV(rayStartScreenPosition.xy) * hzbUvFactor, rayStartScreenPosition.z);
 
     float viewRayDirectionZ = dot(rayDirection, view.forward);
-    float sceneDepth = dot(rayOrigin - view.eye, view.forward);
+    float sceneDepthAtOrigin = dot(rayOrigin - view.eye, view.forward);
     float rayEndWorldDistance = viewRayDirectionZ < 0.0f
-        ? min(-0.99f * sceneDepth / viewRayDirectionZ, maxTraceDistance) : maxTraceDistance;
+        ? min(-0.99f * sceneDepthAtOrigin / viewRayDirectionZ, maxTraceDistance) : maxTraceDistance;
     float3 rayWorldEnd = rayOrigin + rayDirection * rayEndWorldDistance;
     float4 rayEndClip = screenTraceWorldToClip(view, rayWorldEnd);
     float3 rayEndScreenPosition = rayEndClip.xyz / rayEndClip.w;
@@ -173,7 +186,7 @@ bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uin
     float screenEdgeIntersection = screenTraceLineBoxExit(rayStartScreenUV, rayEndScreenUV, float3(hzbUvFactor, 1.0f));
     rayEndScreenUV = rayStartScreenUV + (rayEndScreenUV - rayStartScreenUV) * screenEdgeIntersection;
 
-    const float baseMipLevel = -1.0f;
+    const float baseMipLevel = (hasExtraDepth && !hasSceneDepth) ? 0.0f : -1.0f;
     const float maxIterations = 50.0f;
     float mipLevel = baseMipLevel;
     float3 rayDirectionScreenUV = rayEndScreenUV - rayStartScreenUV;
@@ -200,8 +213,8 @@ bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uin
         float2 xyPlane = (floor(rayScreenUV.xy * currentMipResolution) + floorOffset) * currentMipTexelSize;
 
         float tileZ = mipLevel < 0.0f
-            ? sampleScreenTraceFullDepth(hzb, uint2(view.extent), rayScreenUV.xy * hzbUvInvFactor)
-            : sampleClosestHZB(hzb, uint2(view.extent), hzbExtent, mipCount, rayScreenUV.xy, mipLevel);
+            ? sampleScreenTraceFullDepth(hasSceneDepth, sceneDepth, position, view, uint2(view.extent), rayScreenUV.xy * hzbUvInvFactor)
+            : sampleClosestHZB(hzb, hzbExtent, uint2(view.extent), mipCount, rayScreenUV.xy, mipLevel);
         float3 boundaryPlanes = float3(xyPlane, tileZ);
         float3 planeIntersectionTimes = (boundaryPlanes - rayStartScreenUV) * invRayDirectionScreenUV;
         planeIntersectionTimes.z = rayDirectionScreenUV.z < 0.0f ? planeIntersectionTimes.z : 1.0f;
@@ -226,7 +239,9 @@ bool traceScreenHZB(StructuredBuffer<float> hzb, ScreenTraceProjection view, uin
     bool hit = false;
     if (mipLevel < baseMipLevel && currentIntersectionTime < 1.0f) {
         float2 sampleUV = rayScreenUV.xy * hzbUvInvFactor;
-        float tileZ = sampleScreenTraceFullDepth(hzb, uint2(view.extent), sampleUV);
+        float tileZ = baseMipLevel < 0.0f
+            ? sampleScreenTraceFullDepth(hasSceneDepth, sceneDepth, position, view, uint2(view.extent), sampleUV)
+            : sampleClosestHZB(hzb, hzbExtent, uint2(view.extent), mipCount, rayScreenUV.xy, 0.0f);
         hitTileZ = tileZ;
         float hitSceneDepth = screenTraceConvertFromDeviceZ(view, tileZ);
         float raySceneDepth = screenTraceConvertFromDeviceZ(view, rayScreenUV.z);
@@ -299,9 +314,9 @@ public bool traceLumenScreenRay(LumenScreenTraceInputs inputs, uint2 receiverPix
     bool hasEndpoint;
     float3 lastVisibleUVz;
     float hitTileZ;
-    bool hit = traceScreenHZB(inputs.closestHZB, current, traceView.state.yz, traceView.state.w, rayOrigin,
-        rayDirection, traceDistance, relativeDepthThickness * depthThicknessScale, hitUVz, hasEndpoint,
-        lastVisibleUVz, hitTileZ);
+    bool hit = traceScreenHZB(inputs.closestHZB, false, inputs.closestHZB, position, current, traceView.state.yz,
+        traceView.state.w, rayOrigin, rayDirection, traceDistance, relativeDepthThickness * depthThicknessScale,
+        hitUVz, hasEndpoint, lastVisibleUVz, hitTileZ);
     if (!hasEndpoint) {
         return false;
     }
@@ -365,7 +380,8 @@ public bool traceLumenScreenRay(LumenScreenTraceInputs inputs, uint2 receiverPix
 }
 
 // UE 5.7.4 LumenReflectionTracing.usf, ReflectionTraceScreenTexturesCS, for static opaque surfaces.
-public bool traceLumenReflectionScreenRay(LumenScreenTraceInputs inputs, uint2 receiverPixel, float3 receiverPosition,
+public bool traceLumenReflectionScreenRay(LumenScreenTraceInputs inputs, bool hasSceneDepth,
+    Texture2D<float> sceneDepth, Texture2D<float4> position, uint2 receiverPixel, float3 receiverPosition,
     float3 receiverNormal, float3 rayDirection, float maxTraceDistance, uint frameIndex,
     out float3 radiance, out float traceDistance)
 {
@@ -382,8 +398,9 @@ public bool traceLumenReflectionScreenRay(LumenScreenTraceInputs inputs, uint2 r
     float3 hitUVz, lastVisibleUVz;
     float hitTileZ;
     bool hasEndpoint;
-    bool hit = traceScreenHZB(inputs.closestHZB, current, traceView.state.yz, traceView.state.w, rayOrigin,
-        rayDirection, maxTraceDistance, depthThickness, hitUVz, hasEndpoint, lastVisibleUVz, hitTileZ);
+    bool hit = traceScreenHZB(inputs.closestHZB, hasSceneDepth, sceneDepth, position, current, traceView.state.yz,
+        traceView.state.w, rayOrigin, rayDirection, maxTraceDistance, depthThickness, hitUVz, hasEndpoint,
+        lastVisibleUVz, hitTileZ);
     if (!hasEndpoint) {
         return false;
     }

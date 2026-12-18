@@ -28,15 +28,15 @@ constexpr uint64_t kLumenReSTIRValidateABI                      = 0x4c554d454e0a
 constexpr uint64_t kLumenReSTIRInitialSampleABI                 = 0x4c554d454e0a0102ull;
 constexpr uint64_t kLumenReSTIRInitialSampleCompactABI          = 0x4c554d454e0a0122ull;
 constexpr uint64_t kLumenReSTIRTemporalResampleABI              = 0x4c554d454e0a0103ull;
-constexpr uint64_t kLumenReSTIRSpatialResampleNoHwrtABI         = 0x4c554d454e0a0124ull;
-constexpr uint64_t kLumenReSTIRSpatialResampleHwrtABI           = 0x4c554d454e0a0126ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleNoHwrtABI         = 0x4c554d454e0a0144ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleHwrtABI           = 0x4c554d454e0a0146ull;
 constexpr uint64_t kLumenReSTIRUpsampleABI                      = 0x4c554d454e0a0125ull;
 constexpr uint64_t kLumenReSTIRValidateMaterialABI              = 0x4c554d454e0a0111ull;
 constexpr uint64_t kLumenReSTIRInitialSampleMaterialABI         = 0x4c554d454e0a0112ull;
 constexpr uint64_t kLumenReSTIRInitialSampleMaterialCompactABI  = 0x4c554d454e0a0132ull;
 constexpr uint64_t kLumenReSTIRHitLightingDispatchABI           = 0x4c554d454e0a0140ull;
 constexpr uint64_t kLumenReSTIRHitLightingABI                   = 0x4c554d454e0a0141ull;
-constexpr uint64_t kLumenReSTIRSpatialResampleMaterialABI       = 0x4c554d454e0a0136ull;
+constexpr uint64_t kLumenReSTIRSpatialResampleMaterialABI       = 0x4c554d454e0a0148ull;
 constexpr uint64_t kLumenReSTIRUpsampleNRDABI                   = 0x4c554d454e0a0135ull;
 
 constexpr uint32_t kRestirHitLightingItemStride = 24u;
@@ -252,7 +252,7 @@ struct alignas(16) LumenReSTIRSpatialResampleBaseParams {
     ShaderBuffer view;
     ShaderStorageImage outReservoirGeom;
     ShaderStorageImage outReservoirRadiance;
-    ShaderBuffer closestHZB;
+    ShaderSampledImage closestHZB;
     ShaderBuffer traceView;
     uint32_t width;
     uint32_t height;
@@ -617,8 +617,10 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
         cacheRad.matchOutputExtent = false;
     }
     if (parseRestirVisibilityMode(properties()) == kRestirVisibilityScreenHZB) {
-        reflection.addBufferInput("closestHZB", "Current closest reversed-Z depth hierarchy")
-            .buffer(0, sizeof(float)).storageRead();
+        auto& hzb = reflection.addTextureInput("closestHZB", "Current closest reversed-Z depth hierarchy (2D R16F mip chain)")
+            .sampledRead();
+        hzb.format = Format::R16Sfloat;
+        hzb.matchOutputExtent = false;
         reflection.addBufferInput("traceView", "Screen trace view constants")
             .buffer(kRestirScreenTraceViewStride, kRestirScreenTraceViewStride).storageRead();
     }
@@ -1433,8 +1435,8 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     spatialUsesList.reserve(numSpatialPasses_);
     spatialUsesHwrt.reserve(numSpatialPasses_);
 
-    const ShaderBuffer closestHZB = spatialVisibilityMode_ == kRestirVisibilityScreenHZB
-        ? writer.buffer(context.inputBuffer("closestHZB").buffer()) : ShaderBuffer{};
+    const ShaderSampledImage closestHZB = spatialVisibilityMode_ == kRestirVisibilityScreenHZB
+        ? sampledIn("closestHZB") : ShaderSampledImage{};
     const ShaderBuffer traceView = spatialVisibilityMode_ == kRestirVisibilityScreenHZB
         ? writer.buffer(context.inputBuffer("traceView").buffer()) : ShaderBuffer{};
 
@@ -1494,7 +1496,7 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
         };
         if (usesHwrt) { appendHwrtUses(spUses); }
         if (spatialVisibilityMode_ == kRestirVisibilityScreenHZB) {
-            spUses.push_back({"closestHZB", Access::BufferStorageRead});
+            spUses.push_back({"closestHZB", Access::TextureSampleRead});
             spUses.push_back({"traceView", Access::BufferStorageRead});
         }
         spatialUsesList.push_back(std::move(spUses));

@@ -143,7 +143,7 @@ struct LumenScreenProbeGatherParams
     float maxTraceDistance;
     ResourceHandle<StructuredBuffer<uint2>> probePositions;
     ResourceHandle<RWStructuredBuffer<float>> traceDistance;
-    ResourceHandle<StructuredBuffer<float>> closestHZB;
+    ResourceHandle<Texture2D<float>> closestHZB;
     ResourceHandle<Texture2D<float>> previousDepth;
     ResourceHandle<Texture2D<float4>> previousColor;
 #if defined(METALLIC_LUMEN_SCREEN_TRACES)

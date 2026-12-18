@@ -56,6 +56,8 @@ public:
     {
         auto temporalSetting = runtimeBoolSetting("temporalReprojection", "Temporal reprojection", false);
         temporalSetting.rebuildGraph = true;
+        auto amortizationSetting = runtimeIntSetting("directionAmortization", "Temporal direction amortization (1 or 3)", 1, 1, 3, true);
+        amortizationSetting.rebuildGraph = true;
         auto hwrtSetting = runtimeBoolSetting("hardwareRayTracing", "Hardware ray tracing", false, true);
         hwrtSetting.rebuildGraph = true;
         auto alphaTestSetting = runtimeBoolSetting("hardwareAlphaTest", "HWRT alpha test", false, true);
@@ -64,6 +66,7 @@ public:
         asyncSetting.rebuildGraph = true;
         return {runtimeIntSetting("gridPixelSize", "Pixels per GI cell", 32, 1, 128),
             runtimeFloatSetting("endDistanceMeters", "GI volume distance (m)", 80.0f, 0.01f, 1000.0f),
+            runtimeFloatSetting("maxTraceDistance", "Maximum trace distance (m)", 200.0f, 0.01f, 1000.0f),
             runtimeFloatSetting("maxRayIntensity", "Maximum ray intensity", 20.0f, 0.0f, 65504.0f),
             runtimeBoolSetting("spatialFilter", "Spatial filter", true),
             runtimeBoolSetting("jitter", "Jitter probe positions and directions", true),
@@ -72,6 +75,7 @@ public:
             runtimeFloatSetting("fullSkylightLeakingDistanceMeters", "Full skylight leaking distance (m)", 20.0f, 0.01f, 1000.0f, true),
             temporalSetting,
             runtimeFloatSetting("historyWeight", "Temporal history weight", 0.9f, 0.0f, 0.99f, true),
+            amortizationSetting,
             hwrtSetting,
             alphaTestSetting,
             asyncSetting};
@@ -86,6 +90,15 @@ private:
     {
         const auto it = properties().find(name);
         return it != properties().end() && it->is_boolean() ? it->get<bool>() : fallback;
+    }
+    uint32_t directionAmortization() const
+    {
+        const auto it = properties().find("directionAmortization");
+        if (it != properties().end() && it->is_number_integer()) {
+            const auto value = it->get<int64_t>();
+            if (value == 3) { return 3u; }
+        }
+        return 1u;
     }
 
     Device* device_ = nullptr;
@@ -127,9 +140,17 @@ Result<> LumenTranslucencyVolumePass::prepare(const RenderGraphCompileContext& c
         return it->is_number() && std::isfinite(it->get<double>()) &&
             it->get<double>() >= minValue && it->get<double>() <= maxValue;
     };
+    const auto validateAmortization = [&]() -> bool {
+        const auto it = properties().find("directionAmortization");
+        if (it == properties().end()) { return true; }
+        if (!it->is_number_integer()) { return false; }
+        const int64_t v = it->get<int64_t>();
+        return v == 1 || v == 3;
+    };
     if (!context.device || !context.graphicsQueue ||
         !validateInt("gridPixelSize", 1, 128) ||
         !validateFloat("endDistanceMeters", 0.01, 1000.0) ||
+        !validateFloat("maxTraceDistance", 0.01, 1000.0) ||
         !validateFloat("maxRayIntensity", 0.0, 65504.0) ||
         !validateBool("spatialFilter") ||
         !validateBool("jitter") ||
@@ -138,13 +159,18 @@ Result<> LumenTranslucencyVolumePass::prepare(const RenderGraphCompileContext& c
         !validateFloat("fullSkylightLeakingDistanceMeters", 0.01, 1000.0) ||
         !validateBool("temporalReprojection") ||
         !validateFloat("historyWeight", 0.0, 0.99) ||
+        !validateAmortization() ||
         !validateBool("hardwareRayTracing") ||
         !validateBool("hardwareAlphaTest") ||
         !validateBool("asyncCompute")) {
         log = "LumenTranslucencyVolumePass requires a device, graphics queue, gridPixelSize in [1,128], "
-            "endDistanceMeters in [0.01,1000], maxRayIntensity in [0,65504], radianceCacheClipmapBias in [0,5], "
+            "endDistanceMeters/maxTraceDistance in [0.01,1000], maxRayIntensity in [0,65504], radianceCacheClipmapBias in [0,5], "
             "skylightLeaking in [0,1], fullSkylightLeakingDistanceMeters in [0.01,1000], historyWeight in [0,0.99], "
-            "and boolean hardwareRayTracing/hardwareAlphaTest/asyncCompute";
+            "directionAmortization in {1,3}, and boolean hardwareRayTracing/hardwareAlphaTest/asyncCompute";
+        return makeError(Error::InvalidArgument);
+    }
+    if (directionAmortization() > 1u && !optionEnabled("temporalReprojection")) {
+        log = "LumenTranslucencyVolumePass directionAmortization > 1 requires temporalReprojection=true";
         return makeError(Error::InvalidArgument);
     }
     const bool hwrt = optionEnabled("hardwareRayTracing");
@@ -202,9 +228,10 @@ RenderPassReflection LumenTranslucencyVolumePass::reflect(const RenderGraphCompi
         field.extentDivisor = tile;
         field.storageWrite().stageAccess(Access::TextureSampleRead).transient(RenderGraphInitialization::FullOverwrite);
     };
+    const uint32_t raysPerFroxel = 9u / directionAmortization();
     output("maxVisibleDepth", Format::R32Sfloat, 0);
-    output("traceRadiance", Format::RGBA16Sfloat, slices * 9u);
-    if (properties().value("spatialFilter", true)) { output("filteredRadiance", Format::RGBA16Sfloat, slices * 9u); }
+    output("traceRadiance", Format::RGBA16Sfloat, slices * raysPerFroxel);
+    if (properties().value("spatialFilter", true)) { output("filteredRadiance", Format::RGBA16Sfloat, slices * raysPerFroxel); }
     output("giAmbient", Format::RGBA16Sfloat, slices);
     output("giDirectional", Format::RGBA16Sfloat, slices);
     if (properties().value("temporalReprojection", RenderGraphProperties(false)) == true) {
@@ -328,7 +355,11 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
     const float skylightLeaking = properties().value("skylightLeaking", 0.0f);
     const float fullSkylightLeakingDistance = properties().value("fullSkylightLeakingDistanceMeters", 20.0f);
     const float historyWeight = properties().value("historyWeight", 0.9f);
+    const float maxTraceDistance = properties().value("maxTraceDistance", 200.0f);
+    const uint32_t amortization = directionAmortization();
+    const uint32_t raysPerFroxel = 9u / amortization;
     const uint32_t frame = uint32_t(context.frameIndex());
+    const uint32_t directionPhase = amortization > 1u ? (frame % amortization) : 0u;
     LumenTranslucencyVolumeParameters p{};
     std::copy_n(raster.eye, 4, p.camera.eye);
     std::copy_n(raster.center, 4, p.camera.center);
@@ -344,6 +375,8 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
     p.maxRayIntensity = properties().value("maxRayIntensity", 20.0f);
     p.wrcConfig = {wrcEnabled ? 1u : 0u, clipmapBias, temporal ? 1u : 0u, 0u};
     p.lightingTemporal = {skylightLeaking, 1.0f / fullSkylightLeakingDistance, 0.0f, static_cast<float>(activeSlices)};
+    p.traceAmortization = {raysPerFroxel, directionPhase, 0u, 0u};
+    p.traceBounds = {maxTraceDistance, 0.0f, 0.0f, 0.0f};
     p.sky = bindLumenSky(context, writer);
 
     ShaderLumenHardwareTraceBindings hwScene{};
@@ -482,7 +515,7 @@ Result<> LumenTranslucencyVolumePass::execute(RenderGraphExecutionContext& conte
             return kernel.dispatch(cmd, encoded, groupsX, groupsY, groupsZ);
         }});
     };
-    const uint32_t traceGroupsZ = (extent.depth * 9u + 3u) / 4u;
+    const uint32_t traceGroupsZ = (extent.depth * raysPerFroxel + 3u) / 4u;
     add("Lumen volume furthest depth", depth_, *packet, depthUses, 8, 1);
     add(hardwareRayTracing_ ? "Trace Lumen volume (HWRT)" : "Trace Lumen volume",
         trace_, tracePacket, traceUses, 4, traceGroupsZ);

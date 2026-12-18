@@ -104,9 +104,17 @@ float3 froxelWorldPosition(uint3 cell, LumenTranslucencyVolumeParameters p)
     return p.camera.eye.xyz + forward * depthM + (right * (ndc.x * p.camera.viewport.x) + up * ndc.y) * halfHeight;
 }
 
-// Store each 3x3 octahedral tile in adjacent Z slices of the same XY froxel.
+// Store each octahedral tile (full 3x3 or 3-frame Latin-square subset) in adjacent Z slices of the same XY froxel.
 static const uint kOctResolution = 3u;
 static const uint kRayCount = kOctResolution * kOctResolution;
+
+uint2 translucencyOctTexel(uint slot, uint raysPerFroxel, uint phase)
+{
+    if (raysPerFroxel < kRayCount) {
+        return uint2((slot + phase) % kOctResolution, slot);
+    }
+    return uint2(slot % kOctResolution, slot / kOctResolution);
+}
 
 [shader("compute")]
 [numthreads(4, 4, 4)]
@@ -122,17 +130,19 @@ void traceVolume(uint3 id : SV_DispatchThreadID)
 #else
     let p = getParameters<LumenTranslucencyVolumeParameters>();
 #endif
-    uint3 cell = uint3(id.xy, id.z / kRayCount);
+    uint raysPerFroxel = max(p.traceAmortization.x, 1u);
+    uint3 cell = uint3(id.xy, id.z / raysPerFroxel);
     if (any(id.xy >= p.grid.xy) || cell.z >= p.tracing.z) { return; }
     float3 radiance = 0.0f;
     if (cell.z < p.grid.z && isFroxelVisible(cell, p)) {
-        uint oct = id.z % kRayCount;
-        uint2 texel = uint2(oct % kOctResolution, oct / kOctResolution);
+        uint slot = id.z % raysPerFroxel;
+        uint2 texel = translucencyOctTexel(slot, raysPerFroxel, p.traceAmortization.y);
+        uint oct = texel.y * kOctResolution + texel.x;
         float2 center = lumenProbeBlueNoiseVec2(resolveUniform(p.blueNoise), cell.xy, p.tracing.y);
         float3 dirUE = lumenEquiAreaSphericalMapping((float2(texel) + center) / float(kOctResolution));
         float3 direction = float3(dirUE.y, dirUE.z, -dirUE.x);
         float3 worldPosition = froxelWorldPosition(cell, p);
-        float traceDistance = 200.0f;
+        float traceDistance = p.traceBounds.x;
         LumenRadianceCacheCoverage coverage = {};
         coverage.valid = false;
         if (p.wrcConfig.x != 0u) {
@@ -158,7 +168,7 @@ void traceVolume(uint3 id : SV_DispatchThreadID)
             rayInput.tMax = traceDistance;
             rayInput.surfaceCacheBias = 0.0f;
             rayInput.minSurfaceCacheDistance = 0.02f;
-            rayInput.instanceMask = 0xffu;
+            rayInput.instanceMask = kLumenHWRTMaskOpaqueAndMasked;
             rayInput.avoidSelfIntersections = true;
             rayInput.sampleSurfaceCache = true;
             rayInput.forceHitLighting = false;
@@ -214,7 +224,7 @@ void traceVolume(uint3 id : SV_DispatchThreadID)
         }
         float maxLighting = max(radiance.r, max(radiance.g, radiance.b));
         if (maxLighting > p.maxRayIntensity) { radiance *= p.maxRayIntensity / maxLighting; }
-        int3 noiseCoord = int3(id.xy, int(id.z * 8u + p.tracing.y));
+        int3 noiseCoord = int3(id.xy, int((cell.z * kRayCount + oct) * 8u + p.tracing.y));
         radiance = lumenQuantizeForFloatRenderTarget(radiance, noiseCoord, kFp16QuantizationError);
     }
     resolveUniform(p.traceOut)[id] = float4(radiance, 0.0f);
@@ -223,14 +233,16 @@ void traceVolume(uint3 id : SV_DispatchThreadID)
 void filterAxis(uint3 id, int3 direction, bool readFirst)
 {
     let p = getParameters<LumenTranslucencyVolumeParameters>();
-    int3 cell = int3(id.xy, id.z / kRayCount);
+    uint raysPerFroxel = max(p.traceAmortization.x, 1u);
+    int3 cell = int3(id.xy, int(id.z / raysPerFroxel));
     if (any(id.xy >= p.grid.xy) || uint(cell.z) >= p.tracing.z) { return; }
     float3 filteredRadiance = 0.0f;
     float totalWeight = 0.0f;
+    int slot = int(id.z % raysPerFroxel);
     for (int offset = -3; offset <= 3; ++offset) {
         int3 neighbor = cell + direction * offset;
         if (all(neighbor >= 0) && all(neighbor < int3(p.grid.xyz))) {
-            int4 coord = int4(neighbor.xy, neighbor.z * int(kRayCount) + int(id.z % kRayCount), 0);
+            int4 coord = int4(neighbor.xy, neighbor.z * int(raysPerFroxel) + slot, 0);
             float3 radiance = readFirst ? resolveUniform(p.trace).Load(coord).rgb : resolveUniform(p.filtered).Load(coord).rgb;
             const float invSigmaSqrt2Pi = 1.0f / (5.0f * sqrt(2.0f * kLumenProbePi));
             float weight = invSigmaSqrt2Pi * exp(-float(offset) * float(offset) * (1.0f / 50.0f));
@@ -263,19 +275,20 @@ void integrateVolume(uint3 id : SV_DispatchThreadID)
     float4 r = 0.0f, g = 0.0f, b = 0.0f;
     bool newLightingValid = false;
     if (id.z < p.grid.z && isFroxelVisible(id, p)) {
-        for (uint y = 0; y < kOctResolution; ++y) {
-            for (uint x = 0; x < kOctResolution; ++x) {
-                int4 coord = int4(id.xy, id.z * kRayCount + y * kOctResolution + x, 0);
-                float3 radiance = p.tracing.w != 0u ? resolveUniform(p.filtered).Load(coord).rgb :
-                    resolveUniform(p.trace).Load(coord).rgb;
-                float2 uv = (float2(x, y) + 0.5f) * (1.0f / float(kOctResolution));
-                float4 basis = shBasisFunction3(lumenEquiAreaSphericalMapping(uv)).v0;
-                r += basis * radiance.r;
-                g += basis * radiance.g;
-                b += basis * radiance.b;
-            }
+        uint raysPerFroxel = max(p.traceAmortization.x, 1u);
+        uint phase = p.traceAmortization.y;
+        for (uint slot = 0u; slot < raysPerFroxel; ++slot) {
+            uint2 texel = translucencyOctTexel(slot, raysPerFroxel, phase);
+            int4 coord = int4(id.xy, int(id.z * raysPerFroxel + slot), 0);
+            float3 radiance = p.tracing.w != 0u ? resolveUniform(p.filtered).Load(coord).rgb :
+                resolveUniform(p.trace).Load(coord).rgb;
+            float2 uv = (float2(texel) + 0.5f) * (1.0f / float(kOctResolution));
+            float4 basis = shBasisFunction3(lumenEquiAreaSphericalMapping(uv)).v0;
+            r += basis * radiance.r;
+            g += basis * radiance.g;
+            b += basis * radiance.b;
         }
-        float normalizeFactor = kLumenProbePi / float(kOctResolution) / float(kOctResolution);
+        float normalizeFactor = kLumenProbePi / float(raysPerFroxel);
         r *= normalizeFactor;
         g *= normalizeFactor;
         b *= normalizeFactor;
