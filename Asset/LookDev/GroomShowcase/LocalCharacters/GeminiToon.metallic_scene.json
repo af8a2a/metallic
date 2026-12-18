@@ -106,10 +106,10 @@
       "sourceName": "Gemini_Iolite",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Toon/Materials/ToonIolite.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonPrismGem.material"
       },
       "properties": {
-        "toonSurfaceMask": 120
+        "toonSurfaceMask": 104
       }
     },
     {
@@ -212,12 +212,16 @@
       "sourceId": "main",
       "materialIndex": 21,
       "sourceName": "Gemini_Eyes",
-      "materialAsset": {
-        "root": "../../..",
-        "uri": "asset://Characters/Gemini/Materials/Eye.material"
-      },
       "properties": {
-        "toonSurfaceMask": 11
+        "alphaMode": "MASK",
+        "alphaCutoff": 1.0,
+        "baseColorFactor": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "toonSurfaceMask": 0
       }
     },
     {
@@ -226,7 +230,7 @@
       "sourceName": "Gemini_Ears",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Materials/Ears.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonEars.material"
       },
       "properties": {
         "toonSurfaceMask": 136
@@ -236,12 +240,16 @@
       "sourceId": "main",
       "materialIndex": 23,
       "sourceName": "Gemini_EarFluff",
-      "materialAsset": {
-        "root": "../../..",
-        "uri": "asset://Characters/Gemini/Materials/EarFluff.material"
-      },
       "properties": {
-        "toonSurfaceMask": 8
+        "alphaMode": "MASK",
+        "alphaCutoff": 1.0,
+        "baseColorFactor": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "toonSurfaceMask": 0
       }
     },
     {
@@ -313,6 +321,54 @@
       },
       "properties": {
         "toonSurfaceMask": 13
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 4,
+      "sourceName": "Toon_EarFluff",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonEarFluff.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 72
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 5,
+      "sourceName": "Toon_StarFrame",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonGilt.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 120
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 6,
+      "sourceName": "Toon_PrismStar",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonPrismGem.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 104
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 7,
+      "sourceName": "Toon_Eyes",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonEyes.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 11
       }
     }
   ],

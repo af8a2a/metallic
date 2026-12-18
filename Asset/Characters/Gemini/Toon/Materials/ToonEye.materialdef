@@ -1,0 +1,130 @@
+{
+  "type": "Metallic.MaterialDefinition",
+  "version": 1,
+  "definitionVersion": 1,
+  "implementation": "OpenPBR.Value",
+  "defaults": {
+    "featurePolicies": {
+      "metalness": "Auto",
+      "transmission": "Auto"
+    },
+    "features": {
+      "alphaMode": "opaque",
+      "doubleSided": false,
+      "unlit": false
+    },
+    "parameters": {
+      "alphaCutoff": 0.5,
+      "attenuationColor": [1.0, 1.0, 1.0],
+      "attenuationDistance": 0.0,
+      "baseColor": [1.0, 1.0, 1.0],
+      "diffuseTransmission": 0.0,
+      "diffuseTransmissionColor": [1.0, 1.0, 1.0],
+      "displacementCenter": 0.5,
+      "displacementMagnitude": 0.0,
+      "emission": [1.0, 1.0, 1.0],
+      "ior": 1.38,
+      "metalness": 0.0,
+      "normalScale": 0.42,
+      "occlusionStrength": 1.0,
+      "opacity": 1.0,
+      "roughness": 0.24,
+      "specularColor": [1.0, 1.0, 1.0],
+      "specularWeight": 0.72,
+      "thickness": 0.0,
+      "transmission": 0.0
+    },
+    "resources": {
+      "baseColorTexture": null,
+      "metallicRoughnessTexture": null,
+      "normalTexture": null,
+      "occlusionTexture": null,
+      "emissiveTexture": null,
+      "specularTexture": null,
+      "specularColorTexture": null,
+      "transmissionTexture": null,
+      "thicknessTexture": null,
+      "diffuseTransmissionTexture": null,
+      "diffuseTransmissionColorTexture": null,
+      "displacementTexture": null,
+      "customTexture0": null,
+      "customTexture1": null,
+      "customTexture2": null,
+      "customTexture3": null,
+      "customTexture4": null,
+      "customTexture5": null,
+      "customTexture6": null,
+      "customTexture7": null
+    },
+    "valueParameters": {}
+  },
+  "surfaceProgram": {
+    "version": 2,
+    "nodes": {
+      "uv": { "op": "uv" },
+      "alb": {
+        "op": "textureSampleLinear",
+        "texture": "baseColor",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uv" }, 0.0]
+      },
+      "glow": {
+        "op": "textureSampleLinear",
+        "texture": "emissive",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uv" }, 0.0]
+      },
+      "eyeN": {
+        "op": "normalMap",
+        "args": [
+          {
+            "op": "textureSampleLinear",
+            "texture": "normal",
+            "footprint": "RayCone",
+            "args": [{ "ref": "uv" }, 0.0]
+          }
+        ]
+      },
+      "gn": { "op": "geometryNormal" },
+      "gnY": {
+        "op": "swizzle",
+        "components": "yyyy",
+        "args": [{ "ref": "gn" }]
+      },
+      "lidShadow": {
+        "op": "mix",
+        "args": [
+          [1.0, 1.0, 1.0, 1.0],
+          [0.76, 0.70, 0.84, 1.0],
+          {
+            "op": "smoothstep",
+            "args": [0.22, 0.64, { "ref": "gnY" }]
+          }
+        ]
+      },
+      "finalAlb": {
+        "op": "mul",
+        "args": [{ "ref": "alb" }, { "ref": "lidShadow" }]
+      },
+      "finalEmit": {
+        "op": "mul",
+        "args": [{ "ref": "glow" }, [0.52, 0.52, 0.52, 1.0]]
+      }
+    },
+    "outputs": {
+      "baseDiffuseRoughness": 0.22,
+      "coatIOR": 1.38,
+      "coatNormalTS": [0.0, 0.0, 1.0, 0.0],
+      "coatRoughness": 0.022,
+      "coatWeight": 0.44,
+      "normalTS": { "ref": "eyeN" },
+      "subsurfaceColor": [1.0, 0.84, 0.90, 1.0],
+      "subsurfaceRadius": 0.18,
+      "subsurfaceWeight": 0.08,
+      "surfaceBaseColor": { "ref": "finalAlb" },
+      "surfaceEmission": { "ref": "finalEmit" },
+      "surfaceMetallic": 0.0,
+      "surfaceRoughness": 0.24
+    }
+  }
+}

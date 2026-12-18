@@ -1,0 +1,20 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Toon/Materials/ToonEye.materialdef",
+  "features": {
+    "doubleSided": false,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.42,
+    "ior": 1.38
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Toon/Textures/ToonEyes_Albedo.png",
+    "emissiveTexture": "asset://Characters/Gemini/Toon/Textures/ToonEyes_Glow.png",
+    "normalTexture": "asset://Characters/Gemini/Toon/Textures/ToonEyes_Normal.png"
+  },
+  "valueParameters": {}
+}

@@ -497,7 +497,26 @@ public struct PreparedSingleSlab
             float chromeStripe = 0.62 + 0.38 * smoothstep(0.14, 0.48, abs(reflDir.y - 0.12));
             shadowCol *= 0.72;
             litCol = baseAlbedo * ((0.88 + 0.42 * horizonBand) * chromeStripe);
-        } else if (stylizedMode > 0.965) {
+        } else if (stylizedMode > 0.965 && stylizedMode <= 0.975) {
+            // Holographic Iridescent Prism Gem (Image-2 cyan-ice / orchid-pink / periwinkle-violet star facets)
+            float3 vUp = abs(woWS.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+            float3 vRight = normalize(cross(vUp, woWS));
+            float3 vOrthoUp = cross(woWS, vRight);
+            float fx = dot(normalWS, vRight);
+            float fy = dot(normalWS, vOrthoUp);
+            float3 prismCyan   = float3(0.10, 0.76, 1.00);
+            float3 prismPink   = float3(1.00, 0.28, 0.78);
+            float3 prismViolet = float3(0.46, 0.30, 1.00);
+            float3 prismIce    = float3(0.68, 0.94, 1.00);
+            float lrMix = smoothstep(-0.22, 0.22, fx);
+            float udMix = smoothstep(-0.22, 0.22, fy);
+            float3 topCol = lerp(prismCyan, prismPink, lrMix);
+            float3 botCol = lerp(prismCyan * 0.76 + prismViolet * 0.34, prismViolet * 0.66 + prismPink * 0.42, lrMix);
+            float3 prismCol = lerp(botCol, topCol, udMix);
+            prismCol = lerp(prismCol, prismIce, smoothstep(0.50, 0.96, 1.0 - ndv) * 0.28);
+            shadowCol = prismCol * shadowTint * 0.98;
+            litCol = prismCol * (0.74 + 0.24 * litGrad);
+        } else if (stylizedMode > 0.975) {
             // Faceted Anime Gem / Pearl: rich jewel-depth shadow + bright top plane
             shadowCol *= 0.80;
             litCol = baseAlbedo * (0.94 + 0.18 * litGrad);
@@ -563,7 +582,25 @@ public struct PreparedSingleSlab
                 float backScatter = smoothstep(-0.75, 0.35, dot(-woWS, wiWS)) * pow(1.0 - ndv, 2.3);
                 float3 tipGlow = lerp(baseAlbedo, termTint, 0.50) * (backScatter * 0.11 * angelStrength);
                 outRadiance += (ringTotal + tipGlow) / kSlabPi;
-            } else if (stylizedMode > 0.965) {
+            } else if (stylizedMode > 0.965 && stylizedMode <= 0.975) {
+                // Holographic Iridescent Prism Gem: internal cyan/pink dispersion + razor white star ridge glint
+                float ndh = saturate(dot(normalWS, h));
+                float oppLight = saturate(dot(normalWS, -wiWS) * 0.55 + 0.45);
+                float3 reflDir = reflect(-woWS, normalWS);
+                float dispPhase = saturate(0.5 + 0.85 * dot(reflDir, normalize(wiWS + float3(0.20, 0.40, 0.0))));
+                float3 dispTint = lerp(float3(0.30, 0.90, 1.00), float3(1.00, 0.52, 0.94), dispPhase);
+                float internalStep = smoothstep(0.18, 0.64, oppLight * (0.55 + 0.45 * (1.0 - ndv)));
+                float specExp = lerp(165.0, 28.0, roughness);
+                float rawSpec = pow(ndh, specExp);
+                float razorFacet = smoothstep(0.48, 0.58, rawSpec) * 0.95;
+                float starPin = smoothstep(0.80, 0.86, pow(ndh, specExp * 2.2)) * 0.88;
+                float litGate = smoothstep(-0.20, 0.16, ndl);
+                float3 prismGlow = dispTint * (internalStep * 0.58 * specWeight);
+                float3 prismSpec = lerp(float3(1.0), rimCol, 0.25) * ((razorFacet + starPin) * specWeight * litGate * 0.82);
+                float3 gemTotal = prismGlow + prismSpec;
+                gemTotal = gemTotal / (float3(1.0) + 0.30 * gemTotal);
+                outRadiance += gemTotal / kSlabPi;
+            } else if (stylizedMode > 0.975) {
                 // Faceted Anime Gem / Pearl: opposite-facet internal caustic glow + diamond-hard specular cutout
                 float ndh = saturate(dot(normalWS, h));
                 float oppLight = saturate(dot(normalWS, -wiWS) * 0.60 + 0.40);
