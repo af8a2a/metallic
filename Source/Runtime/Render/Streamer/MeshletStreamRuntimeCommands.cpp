@@ -1041,7 +1041,10 @@ Result<> MeshletStreamRuntime::clearRequestBuffer(CommandBuffer& commandBuffer)
 Result<> MeshletStreamRuntime::copyRequestBufferForReadback(
     CommandBuffer& commandBuffer, RequestReadbackSubmission* submitReadback)
 {
-    Buffer* readback = requestReadbackBuffer_.get();
+    if (requestReadbacks_.empty() || requestReadbacks_.front().buffer == nullptr) {
+        return makeError(Error::InvalidArgument);
+    }
+    Buffer* readback = requestReadbacks_.front().buffer.get();
     auto* frame = RenderFrameContext::from(commandBuffer);
     RequestReadback* slot = nullptr;
     const bool async = frame && requestCopyQueue_ && submitReadback;

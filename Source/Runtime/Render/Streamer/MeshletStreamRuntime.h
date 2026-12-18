@@ -1069,7 +1069,6 @@ private:
     std::unique_ptr<Buffer> activeHeaderBuffer_;
     std::unique_ptr<Buffer> pageTableBuffer_;
     std::unique_ptr<Buffer> requestBuffer_;
-    std::unique_ptr<Buffer> requestReadbackBuffer_;
     struct RequestReadbackRecording {
         RenderFrameContext frame;
         CommandRecordingContext commands;

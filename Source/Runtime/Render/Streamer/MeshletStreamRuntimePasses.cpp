@@ -829,7 +829,6 @@ void MeshletStreamRuntime::reset()
     activeHeaderBuffer_.reset();
     pageTableBuffer_.reset();
     requestBuffer_.reset();
-    requestReadbackBuffer_.reset();
     requestReadbacks_.clear();
     shadowRequestReadbacks_.clear();
     device_ = nullptr;
@@ -843,6 +842,8 @@ void MeshletStreamRuntime::reset()
     rasterBindingsBuffer_.reset();
     fallbackViewConstantsBuffer_.reset();
     residentPageFrames_.clear();
+    instanceMetaBuffers_.clear();
+    instanceMetaValid_ = false;
     instanceBuffer_.reset();
     rasterInstanceCandidatesBuffer_.reset();
     primitiveBuffer_.reset();
@@ -1202,7 +1203,8 @@ bool MeshletStreamRuntime::ready() const
         activeHeaderBuffer_ != nullptr &&
         pageTableBuffer_ != nullptr &&
         requestBuffer_ != nullptr &&
-        requestReadbackBuffer_ != nullptr &&
+        !requestReadbacks_.empty() &&
+        requestReadbacks_.front().buffer != nullptr &&
         requestClearBuffer_ != nullptr &&
         paramsBuffer_ != nullptr &&
         visibleClusterBuffer_ != nullptr &&

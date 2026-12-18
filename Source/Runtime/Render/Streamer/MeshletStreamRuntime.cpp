@@ -1356,23 +1356,14 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         return result;
     }
     requestBufferState_ = ResourceState::Undefined;
-    result = createNamedBuffer(
-        device,
-        BufferDesc{
-            .size = requestReadbackByteSize + kMeshletStreamDemandStatsWords * sizeof(uint32_t) +
-                sizeof(MeshletStreamGPUBLASHeader) + sizeof(recentBlasAllocatorState_),
-            .usage = BufferUsageBits::TransferDestination,
-            .memoryLocation = MemoryLocation::HostReadback,
-        },
-        requestReadbackBuffer_,
-        log,
-        "MeshletStreamRuntime request readback");
-    if (!result) {
-        return result;
-    }
+    const BufferDesc readbackDesc{
+        .size = requestReadbackByteSize + kMeshletStreamDemandStatsWords * sizeof(uint32_t) +
+            sizeof(MeshletStreamGPUBLASHeader) + sizeof(recentBlasAllocatorState_),
+        .usage = BufferUsageBits::TransferDestination,
+        .memoryLocation = MemoryLocation::HostReadback,
+        .queueAccess = feedbackQueueAccess,
+    };
     requestReadbacks_.resize(std::max(desc.queuedFrameCount, 1u) + 1u);
-    BufferDesc readbackDesc = requestReadbackBuffer_->desc();
-    readbackDesc.queueAccess = feedbackQueueAccess;
     for (auto& readback : requestReadbacks_) {
         result = createNamedBuffer(device, readbackDesc, readback.buffer,
             log, "MeshletStreamRuntime completed feedback");
@@ -1467,22 +1458,10 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         }
     }
 
+    // Lazy per-slot allocation: non-HWRT views allocate 0 buffers and static
+    // HWRT scenes allocate only 1 buffer instead of eagerly creating 3 slots.
     instanceMetaBuffers_.clear();
     instanceMetaBuffers_.resize(std::max(desc.queuedFrameCount, 3u));
-    const uint64_t instanceMetaBytes = std::max<uint64_t>(
-        static_cast<uint64_t>(asset_.instanceCount()) * sizeof(MeshletStreamInstanceMeta),
-        sizeof(MeshletStreamInstanceMeta));
-    for (std::unique_ptr<Buffer>& metaBuffer : instanceMetaBuffers_) {
-        result = createHostStorageBuffer(
-            device,
-            instanceMetaBytes,
-            metaBuffer,
-            log,
-            "MeshletStreamRuntime HWRT instance meta");
-        if (!result) {
-            return result;
-        }
-    }
     instanceMetaSlot_ = 0;
     instanceMetaCount_ = static_cast<uint32_t>(asset_.instanceCount());
     instanceMetaSceneIdentity_ = 0;
@@ -2018,6 +1997,24 @@ Result<> MeshletStreamRuntime::syncInstanceMeta(
     const uint32_t nextSlot = instanceMetaValid_
         ? static_cast<uint32_t>((instanceMetaSlot_ + 1u) % instanceMetaBuffers_.size())
         : 0u;
+    if (instanceMetaBuffers_[nextSlot] == nullptr) {
+        if (device_ == nullptr) {
+            log = "MeshletStreamRuntime HWRT instance metadata allocation requires a live Device.";
+            return makeError(Error::Failure);
+        }
+        const uint64_t instanceMetaBytes = std::max<uint64_t>(
+            static_cast<uint64_t>(asset_.instanceCount()) * sizeof(MeshletStreamInstanceMeta),
+            sizeof(MeshletStreamInstanceMeta));
+        const Result<> allocResult = createHostStorageBuffer(
+            *device_,
+            instanceMetaBytes,
+            instanceMetaBuffers_[nextSlot],
+            log,
+            "MeshletStreamRuntime HWRT instance meta");
+        if (!allocResult) {
+            return allocResult;
+        }
+    }
     Buffer* targetBuffer = instanceMetaBuffers_[nextSlot].get();
     if (targetBuffer == nullptr) {
         log = "MeshletStreamRuntime HWRT instance metadata buffer is null.";

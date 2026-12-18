@@ -330,7 +330,8 @@ void MeshletStreamRuntime::consumeGpuRequestReadback(CPUProfileRecorder* profile
             (!latest || candidate.frame > latest->frame)) { latest = &candidate; }
     }
     Buffer* readback = latest ? latest->buffer.get() :
-        (allowLegacyReadback && requestReadbackValid_ ? requestReadbackBuffer_.get() : nullptr);
+        (allowLegacyReadback && requestReadbackValid_ && !requestReadbacks_.empty()
+            ? requestReadbacks_.front().buffer.get() : nullptr);
     if (!readback) { return; }
     CPUProfileScope profile(profiler, "Map feedback");
     readback->invalidate();
@@ -876,7 +877,8 @@ nlohmann::json MeshletStreamRuntime::debugSnapshot(bool includePages) const
             {"unclassifiedSelectedGroups", recentDemandStats_[27]}, {"unclassifiedSelectedClusters", recentDemandStats_[28]}}},
         {"latency", std::move(latencyJson)},
         {"requestBufferBytes", requestBuffer_ ? requestBuffer_->desc().size : 0},
-        {"requestReadbackBytes", requestReadbackBuffer_ ? requestReadbackBuffer_->desc().size * (requestReadbacks_.size() + 1u) : 0},
+        {"requestReadbackBytes", !requestReadbacks_.empty() && requestReadbacks_.front().buffer
+            ? requestReadbacks_.front().buffer->desc().size * requestReadbacks_.size() : 0},
         {"shadowRequestReadbackBytes", uint64_t(shadowRequestReadbacks_.size()) * asset_.pageCount() * sizeof(uint32_t)},
         {"consumedRequestFrame", consumedRequestFrame_}, {"maintenancePrepared", maintenancePrepared_},
         {"lodTopologyBytes", lodTopologyBuffer_ ? lodTopologyBuffer_->desc().size : 0},
