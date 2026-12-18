@@ -22,10 +22,15 @@ using Metallic.Lumen;
 static const uint kLumenTemporalGeomUseSceneDepth = 1u << 0u;
 static const uint kLumenTemporalGeomUseMotionVectors = 1u << 1u;
 
+#if !defined(METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE)
+#define METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE 0
+#endif
+
 typealias DiffuseTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
 typealias FullPrecisionTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 1>;
 typealias ScalarTexture = _Texture<float, __Shape2D, 0, 0, 0, 1, 0, 0, 6>;
-typealias PackedShortRangeAOTexture = _Texture<uint, __Shape2D, 0, 0, 0, 1, 0, 0, 37>; // R32Uint
+typealias ScreenHistoryColorTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 5>; // R11fG11fB10f
+typealias PackedUint32Texture = _Texture<uint, __Shape2D, 0, 0, 0, 1, 0, 0, 37>; // R32Uint
 
 struct LumenTemporalGatherParams
 {
@@ -34,12 +39,12 @@ struct LumenTemporalGatherParams
     ResourceHandle<Texture2D<float4>> normal;
     ResourceHandle<Texture2D<float4>> directColor;
     ResourceHandle<Texture2D<float4>> previousDiffuse;
-    ResourceHandle<Texture2D<uint2>> previousGeometry;
+    ResourceHandle<Texture2D<uint>> previousGeometry;
     ResourceHandle<DiffuseTexture> indirectOutput;
     ResourceHandle<FullPrecisionTexture> color;
     ResourceHandle<ScalarTexture> historyWeight;
     ResourceHandle<DiffuseTexture> currentDiffuse;
-    ResourceHandle<RWTexture2D<uint2>> currentGeometry;
+    ResourceHandle<PackedUint32Texture> currentGeometry;
     uint historyValid;
     uint width;
     uint height;
@@ -48,7 +53,7 @@ struct LumenTemporalGatherParams
     ViewCameraConstants previousCamera;
     ResourceHandle<Texture2D<float>> sceneDepth;
     ResourceHandle<ScalarTexture> screenHistoryDepth;
-    ResourceHandle<DiffuseTexture> screenHistoryColor;
+    ResourceHandle<ScreenHistoryColorTexture> screenHistoryColor;
     uint publishScreenTraceHistory;
     float maxFramesAccumulated;
     ResourceHandle<Texture2D<float>> blueNoiseScalar;
@@ -56,8 +61,8 @@ struct LumenTemporalGatherParams
     ResourceHandle<Texture2D<float4>> previousPosition;
     ResourceHandle<Texture2D<uint>> shortRangeAORaw;
     ResourceHandle<Texture2D<uint>> previousShortRangeAO;
-    ResourceHandle<PackedShortRangeAOTexture> shortRangeAO;
-    ResourceHandle<PackedShortRangeAOTexture> currentShortRangeAO;
+    ResourceHandle<PackedUint32Texture> shortRangeAO;
+    ResourceHandle<PackedUint32Texture> currentShortRangeAO;
     ResourceHandle<Texture2D<float4>> diffuseAlbedo;
     float2 currentJitter;
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
@@ -74,7 +79,7 @@ struct LumenTemporalGatherParams
     ResourceHandle<Texture2D<float>> previousResolveVariance;
     ResourceHandle<RWTexture2D<float>> currentResolveVariance;
     ResourceHandle<DiffuseTexture> historyFinalDiffuse;
-    ResourceHandle<PackedShortRangeAOTexture> historyFinalShortRangeAO;
+    ResourceHandle<PackedUint32Texture> historyFinalShortRangeAO;
     ResourceHandle<DiffuseTexture> historyFinalRoughSpecular;
     ResourceHandle<RWStructuredBuffer<uint>> historyFixWorkCount;
     ResourceHandle<RWStructuredBuffer<uint>> historyFixActiveTiles;
@@ -86,8 +91,8 @@ struct LumenTemporalGatherParams
     float reflectionMaxRoughness;
     ResourceHandle<Texture2D<float2>> motionVectors;
     uint geometryFlags;
-    uint geomPad0;
-    uint geomPad1;
+    ResourceHandle<SamplerState> historyLinearSampler;
+    ResourceHandle<SamplerState> historyPointSampler;
     uint geomPad2;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> roughSpecular;
@@ -111,7 +116,7 @@ struct LumenHistoryFixParams
     ResourceHandle<FullPrecisionTexture> color;
     ResourceHandle<DiffuseTexture> currentDiffuse;
     ResourceHandle<ScalarTexture> screenHistoryDepth;
-    ResourceHandle<DiffuseTexture> screenHistoryColor;
+    ResourceHandle<ScreenHistoryColorTexture> screenHistoryColor;
     uint width;
     uint height;
     uint frameIndex;
@@ -123,8 +128,8 @@ struct LumenHistoryFixParams
     float historyFixKernelRadius;
     float historyFixDepthWeightScale;
     ResourceHandle<Texture2D<uint>> tempShortRangeAO;
-    ResourceHandle<PackedShortRangeAOTexture> shortRangeAO;
-    ResourceHandle<PackedShortRangeAOTexture> currentShortRangeAO;
+    ResourceHandle<PackedUint32Texture> shortRangeAO;
+    ResourceHandle<PackedUint32Texture> currentShortRangeAO;
     ResourceHandle<Texture2D<float>> resolveVariance;
     float bilateralVarianceThreshold;
     float bilateralStrongVarianceThreshold;
@@ -138,7 +143,7 @@ struct LumenHistoryFixParams
     uint useSceneDepth;
     ViewCameraConstants currentCamera;
     float2 currentJitter;
-    uint fixPad0;
+    uint directDispatch;
     uint fixPad1;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     ResourceHandle<Texture2D<float4>> tempRoughSpecular;
@@ -148,7 +153,9 @@ struct LumenHistoryFixParams
 #endif
 };
 
+#if METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE != 64
 groupshared uint sharedTileNeedsFix;
+#endif
 
 uint packHistoryFixTile(uint2 tile)
 {
@@ -165,6 +172,26 @@ static const float kLumenHistoryDistanceThreshold = 0.01f;
 static const float kLumenHistoryNormalCosThreshold = 0.7071067811865476f;
 
 #if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+float4 composeLumenReflectionsPreloaded(float4 baseSceneColor, float surfaceDepth, int3 texel, float maxRoughness,
+    float4 specular, ResourceHandle<Texture2D<float4>> bilateralReflectionsHandle, float3 roughSpecularLighting)
+{
+    float3 lighting = 0.0f;
+    if (surfaceDepth > 0.0f && any(specular.xyz > 0.0f)) {
+        const float fadeAlpha = reflectionRoughnessFade(maxRoughness, specular.w);
+        if (fadeAlpha < 1.0f) {
+            lighting = roughSpecularLighting * (1.0f - fadeAlpha);
+        }
+        if (fadeAlpha > 0.0f) {
+            const float4 reflection = resolveUniform(bilateralReflectionsHandle).Load(texel);
+            if (reflection.a > 0.0f) { lighting += reflection.rgb * fadeAlpha; }
+        }
+        lighting *= specular.xyz;
+    }
+    return float4(baseSceneColor.rgb - min(-lighting, 0.0f), baseSceneColor.a);
+}
+#endif
+
 float4 composeLumenReflections(float4 baseSceneColor, float surfaceDepth, uint2 pixel, float maxRoughness,
     ResourceHandle<Texture2D<float4>> specularHandle, ResourceHandle<Texture2D<float4>> bilateralReflectionsHandle
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
@@ -173,30 +200,19 @@ float4 composeLumenReflections(float4 baseSceneColor, float surfaceDepth, uint2 
     )
 {
     const int3 texel = int3(pixel, 0);
-    float3 lighting = 0.0f;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-    if (surfaceDepth > 0.0f) {
-        const float4 specular = resolveUniform(specularHandle).Load(texel);
-        if (any(specular.xyz > 0.0f)) {
-            const float fadeAlpha = reflectionRoughnessFade(maxRoughness, specular.w);
-            if (fadeAlpha < 1.0f) {
-                lighting = roughSpecularLighting * (1.0f - fadeAlpha);
-            }
-            if (fadeAlpha > 0.0f) {
-                const float4 reflection = resolveUniform(bilateralReflectionsHandle).Load(texel);
-                if (reflection.a > 0.0f) { lighting += reflection.rgb * fadeAlpha; }
-            }
-            lighting *= specular.xyz;
-        }
-    }
+    const float4 specular = surfaceDepth > 0.0f ? resolveUniform(specularHandle).Load(texel) : 0.0f;
+    return composeLumenReflectionsPreloaded(baseSceneColor, surfaceDepth, texel, maxRoughness, specular,
+        bilateralReflectionsHandle, roughSpecularLighting);
 #else
+    float3 lighting = 0.0f;
     const float4 reflection = resolveUniform(bilateralReflectionsHandle).Load(texel);
     if (reflection.a > 0.0f) {
         const float3 specular = resolveUniform(specularHandle).Load(texel).xyz;
         lighting = reflection.rgb * reflection.a * specular;
     }
-#endif
     return float4(baseSceneColor.rgb - min(-lighting, 0.0f), baseSceneColor.a);
+#endif
 }
 #endif
 
@@ -250,8 +266,9 @@ float shortRangeAONormalWeight(float3 sceneWorldNormal, float3 sampleWorldNormal
 // UE 5.7.4 StochasticLightingTileClassification.usf ComputeUpsampleWeights,
 // opaque 2x2 downsample branch. Read guides through the same 4-rooks sample
 // locations rather than allocating a second copy of the full-resolution guides.
-float4 computeShortRangeAOUpsampleWeights(LumenTemporalGatherParams params, uint2 pixel, uint2 shortRangeAOSize,
-    float4 surface, float3 worldNormal, Texture2D<float4> position, Texture2D<float4> normal)
+float4 computeShortRangeAOUpsampleWeights(LumenTemporalGatherParams params, ScreenTraceProjection currProj,
+    uint2 pixel, uint2 shortRangeAOSize, float4 surface, float3 worldNormal,
+    Texture2D<float4> position, Texture2D<float4> normal)
 {
     const int2 sampleOffsets[4] = {int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1)};
     const uint2 viewSize = uint2(params.width, params.height);
@@ -285,7 +302,7 @@ float4 computeShortRangeAOUpsampleWeights(LumenTemporalGatherParams params, uint
             if ((params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u) {
                 float dz = resolveUniform(params.sceneDepth).Load(int3(sampleScreenCoord, 0));
                 cornerDepth = dz > 0.0f
-                    ? screenTraceConvertFromDeviceZ(makeScreenTraceProjection(params.currentCamera, params.currentJitter), dz)
+                    ? screenTraceConvertFromDeviceZ(currProj, dz)
                     : 0.0f;
             } else {
                 cornerDepth = position.Load(int3(sampleScreenCoord, 0)).w;
@@ -385,21 +402,38 @@ float weightedAverage(float4 values, float4 weights)
 
 // StochasticLighting.cpp GetHistoryScreenCoordCodec and
 // StochasticLightingCommon.ush Encode/DecodeHistoryScreenCoord.
-float4 decodeHistoryFootprint(float2 historyScreenUV, uint2 viewSize)
+struct HistoryFootprintCodec
 {
-    uint2 historyScreenCoordShift = uint2(firstbithigh(65535u / viewSize));
-    float2 subPixelGridSize = float2(1u << historyScreenCoordShift);
-    float2 invSubPixelGridSize = 1.0f / subPixelGridSize;
-    float2 guardBandSize = 0.5f + max(invSubPixelGridSize, 1.0f / 512.0f);
-    float2 historyGatherUVMin = min(guardBandSize / float2(viewSize), 0.5f);
-    historyScreenUV = clamp(historyScreenUV, historyGatherUVMin, 1.0f - historyGatherUVMin);
-    float2 historyScreenCoord = historyScreenUV * float2(viewSize) - 0.5f;
-    float2 encodeCoord = clamp(historyScreenCoord * subPixelGridSize + 0.5f, 0.0f, 65535.0f);
-    uint encoded = (uint(encodeCoord.y) << 16u) | uint(encodeCoord.x);
-    uint2 decodedCoord = uint2(encoded & 0xFFFFu, encoded >> 16u);
-    uint2 decodedScreenCoord = decodedCoord >> historyScreenCoordShift;
-    uint2 subPixelCoord = decodedCoord - (decodedScreenCoord << historyScreenCoordShift);
-    float2 bilinearWeights = float2(subPixelCoord) * invSubPixelGridSize;
+    uint2 shift;
+    uint2 subPixelMask;
+    float2 subPixelGridSize;
+    float2 invSubPixelGridSize;
+    float2 uvMin;
+    float2 uvMax;
+};
+
+HistoryFootprintCodec makeHistoryFootprintCodec(uint2 viewSize, float2 invViewSize)
+{
+    HistoryFootprintCodec codec;
+    codec.shift = uint2(firstbithigh(65535u / viewSize));
+    const uint2 grid = 1u << codec.shift;
+    codec.subPixelMask = grid - 1u;
+    codec.subPixelGridSize = float2(grid);
+    codec.invSubPixelGridSize = 1.0f / codec.subPixelGridSize;
+    const float2 guardBandSize = 0.5f + max(codec.invSubPixelGridSize, 1.0f / 512.0f);
+    codec.uvMin = min(guardBandSize * invViewSize, 0.5f);
+    codec.uvMax = 1.0f - codec.uvMin;
+    return codec;
+}
+
+float4 decodeHistoryFootprint(HistoryFootprintCodec codec, float2 historyScreenUV, float2 viewSizeF)
+{
+    historyScreenUV = clamp(historyScreenUV, codec.uvMin, codec.uvMax);
+    const float2 historyScreenCoord = historyScreenUV * viewSizeF - 0.5f;
+    const uint2 decodedCoord = uint2(clamp(historyScreenCoord * codec.subPixelGridSize + 0.5f, 0.0f, 65535.0f));
+    const uint2 decodedScreenCoord = decodedCoord >> codec.shift;
+    const uint2 subPixelCoord = decodedCoord & codec.subPixelMask;
+    const float2 bilinearWeights = float2(subPixelCoord) * codec.invSubPixelGridSize;
     return float4(decodedScreenCoord, bilinearWeights);
 }
 
@@ -423,7 +457,7 @@ float4 unpackHistoryState(float4 packed, float maxFramesAccumulated, out float4 
 {
     packed = round(packed * 255.0f);
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
-    float4 encodedFastUpdateAmount = floor(packed / 16.0f);
+    float4 encodedFastUpdateAmount = floor(packed * (1.0f / 16.0f));
     float4 encodedNumFramesAccumulated = packed - encodedFastUpdateAmount * 16.0f;
     fastUpdateAmount = encodedFastUpdateAmount / 15.0f;
 #else
@@ -432,6 +466,20 @@ float4 unpackHistoryState(float4 packed, float maxFramesAccumulated, out float4 
 #endif
     return select(encodedNumFramesAccumulated == 15.0f, maxFramesAccumulated,
         encodedNumFramesAccumulated / 15.0f * min(maxFramesAccumulated, 15.0f));
+}
+
+float unpackHistoryFramesScalar(float packed, float maxFramesAccumulated)
+{
+    const float p = round(packed * 255.0f);
+#if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
+    const float encodedFastUpdateAmount = floor(p * (1.0f / 16.0f));
+    const float encodedNumFramesAccumulated = p - encodedFastUpdateAmount * 16.0f;
+#else
+    const float encodedNumFramesAccumulated = p;
+#endif
+    return encodedNumFramesAccumulated == 15.0f
+        ? maxFramesAccumulated
+        : encodedNumFramesAccumulated / 15.0f * min(maxFramesAccumulated, 15.0f);
 }
 
 float3 quantizeHistoryLighting(float3 lighting, float randomScalar)
@@ -465,7 +513,9 @@ float3 temporalKarisInverseTonemap(float3 color)
 }
 #endif
 
-uint packTemporalOct16(float3 n)
+// Pack linear depth (FP16, 0.098% precision vs 1% disocclusion threshold) and Oct8x2 unit normal
+// (<0.5 deg error vs 45 deg rejection threshold) into a single R32Uint (halves history geom BW & VRAM).
+uint packTemporalOct8(float3 n)
 {
     float3 an = abs(n);
     float denom = max(an.x + an.y + an.z, 1e-6f);
@@ -474,115 +524,77 @@ uint packTemporalOct16(float3 n)
         float2 s = float2(p.x >= 0.0f ? 1.0f : -1.0f, p.y >= 0.0f ? 1.0f : -1.0f);
         p = (1.0f - abs(p.yx)) * s;
     }
-    uint2 q = uint2(round(saturate(p * 0.5f + 0.5f) * 65535.0f));
-    return (q.x & 0xffffu) | ((q.y & 0xffffu) << 16u);
+    uint2 q = uint2(round(saturate(p * 0.5f + 0.5f) * 255.0f));
+    return (q.x & 0xffu) | ((q.y & 0xffu) << 8u);
 }
 
-float3 unpackTemporalOct16(uint packed)
+uint packTemporalGeometry32(float linearDepth, float3 unitNormal)
 {
-    float2 p = float2(float(packed & 0xffffu), float(packed >> 16u)) * (2.0f / 65535.0f) - 1.0f;
+    const uint depth16 = f32tof16(min(linearDepth, 65504.0f));
+    const uint oct16 = packTemporalOct8(unitNormal);
+    return (depth16 & 0xffffu) | (oct16 << 16u);
+}
+
+float3 unpackTemporalOct8Unnormalized(uint packedOct16)
+{
+    float2 p = float2(float(packedOct16 & 0xffu), float((packedOct16 >> 8u) & 0xffu)) * (2.0f / 255.0f) - 1.0f;
     float3 n = float3(p.x, p.y, 1.0f - abs(p.x) - abs(p.y));
     float t = max(-n.z, 0.0f);
     n.x += n.x >= 0.0f ? -t : t;
     n.y += n.y >= 0.0f ? -t : t;
-    return n * rsqrt(max(dot(n, n), 1e-12f));
+    return n;
+}
+
+bool temporalNormalAccepted8(uint packedGeom, float3 unitNormal, float cosThresholdSq)
+{
+    const float3 u = unpackTemporalOct8Unnormalized(packedGeom >> 16u);
+    const float d = dot(u, unitNormal);
+    return d > 0.0f && (d * d) >= cosThresholdSq * dot(u, u);
 }
 
 #if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
 static const uint kClampTileSize = 8u;
 static const int kClampBorder = 1;
 static const uint kClampSharedSize = kClampTileSize + 2u * uint(kClampBorder);
-groupshared uint2 sharedClampDiffuse[kClampSharedSize][kClampSharedSize];
-groupshared uint sharedClampNormal[kClampSharedSize][kClampSharedSize];
+// Indexed [sy][sx] so warp-contiguous lane.x hits consecutive 8-byte LDS banks.
+groupshared half4 sharedClampDiffuse[kClampSharedSize][kClampSharedSize];
+groupshared half4 sharedClampNormal[kClampSharedSize][kClampSharedSize];
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-groupshared uint2 sharedClampRoughSpec[kClampSharedSize][kClampSharedSize];
+groupshared half4 sharedClampRoughSpec[kClampSharedSize][kClampSharedSize];
 #endif
-
-uint2 packClampHalf4(float3 rgb, float w)
-{
-    return uint2(
-        f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
-        f32tof16(rgb.z) | (f32tof16(w) << 16u));
-}
-
-float4 unpackClampHalf4(uint2 packed)
-{
-    return float4(
-        f16tof32(packed.x & 0xffffu),
-        f16tof32(packed.x >> 16u),
-        f16tof32(packed.y & 0xffffu),
-        f16tof32(packed.y >> 16u));
-}
-
-void loadSharedClampTile(LumenTemporalGatherParams params, uint2 group, uint laneIndex, uint2 viewSize)
-{
-    const bool useDepth = (params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u;
-    Texture2D<float4> position = resolveUniform(params.position);
-    Texture2D<float> sceneDepthTex = resolveUniform(params.sceneDepth);
-    Texture2D<float4> normalTex = resolveUniform(params.normal);
-    Texture2D<float4> indirectDiffuse = resolveUniform(params.indirectDiffuse);
-#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-    Texture2D<float4> roughSpecTex = resolveUniform(params.roughSpecular);
-#endif
-    const int2 maxCoord = int2(viewSize) - 1;
-    const uint totalEntries = kClampSharedSize * kClampSharedSize;
-    for (uint idx = laneIndex; idx < totalEntries; idx += 64u) {
-        const uint sx = idx % kClampSharedSize;
-        const uint sy = idx / kClampSharedSize;
-        const int2 coord = clamp(int2(group * kClampTileSize + uint2(sx, sy)) - kClampBorder, int2(0), maxCoord);
-        const int3 nTexel = int3(coord, 0);
-        const bool validSurface = useDepth ? (sceneDepthTex.Load(nTexel) > 0.0f) : (position.Load(nTexel).w > 0.0f);
-        if (validSurface) {
-            const float3 nNorm = normalize(normalTex.Load(nTexel).xyz);
-            const float3 diffT = temporalKarisTonemap(indirectDiffuse.Load(nTexel).rgb);
-            sharedClampDiffuse[sx][sy] = packClampHalf4(diffT, 1.0f);
-            sharedClampNormal[sx][sy] = packTemporalOct16(nNorm);
-#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-            const float3 specT = temporalKarisTonemap(roughSpecTex.Load(nTexel).rgb);
-            sharedClampRoughSpec[sx][sy] = packClampHalf4(specT, 0.0f);
-#endif
-        } else {
-            sharedClampDiffuse[sx][sy] = uint2(0u, 0u);
-            sharedClampNormal[sx][sy] = 0u;
-#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-            sharedClampRoughSpec[sx][sy] = uint2(0u, 0u);
-#endif
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-}
 
 void clampHistoryTo3x3NeighborhoodShared(uint2 lane, float3 surfaceNormal, float gamma,
-    float3 centerDiffuse, inout float3 historyDiffuse
+    inout float3 historyDiffuse
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-    , float3 centerRoughSpec, inout float3 historyRoughSpec
+    , inout float3 historyRoughSpec
 #endif
     )
 {
-    float3 centerDiffT = temporalKarisTonemap(centerDiffuse);
+    const int2 sharedCenter = int2(lane) + kClampBorder;
+    const float3 centerDiffT = float3(sharedClampDiffuse[sharedCenter.y][sharedCenter.x].rgb);
     float3 m1Diff = centerDiffT;
     float3 m2Diff = centerDiffT * centerDiffT;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-    float3 centerSpecT = temporalKarisTonemap(centerRoughSpec);
+    const float3 centerSpecT = float3(sharedClampRoughSpec[sharedCenter.y][sharedCenter.x].rgb);
     float3 m1Spec = centerSpecT;
     float3 m2Spec = centerSpecT * centerSpecT;
 #endif
     float count = 1.0f;
-    const int2 sharedCenter = int2(lane) + kClampBorder;
+    const half3 surfaceNormalH = half3(surfaceNormal);
     [unroll]
     for (int oy = -1; oy <= 1; ++oy) {
         [unroll]
         for (int ox = -1; ox <= 1; ++ox) {
             if (ox == 0 && oy == 0) { continue; }
             const int2 sc = sharedCenter + int2(ox, oy);
-            const float4 diffAndValid = unpackClampHalf4(sharedClampDiffuse[sc.x][sc.y]);
-            if (diffAndValid.w <= 0.5f) { continue; }
-            const float3 nNorm = unpackTemporalOct16(sharedClampNormal[sc.x][sc.y]);
-            if (dot(nNorm, surfaceNormal) < 0.5f) { continue; }
-            m1Diff += diffAndValid.rgb;
-            m2Diff += diffAndValid.rgb * diffAndValid.rgb;
+            const half4 normAndValid = sharedClampNormal[sc.y][sc.x];
+            if (normAndValid.w <= half(0.5)) { continue; }
+            if (dot(normAndValid.xyz, surfaceNormalH) < half(0.5)) { continue; }
+            const float3 diffT = float3(sharedClampDiffuse[sc.y][sc.x].rgb);
+            m1Diff += diffT;
+            m2Diff += diffT * diffT;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-            const float3 specT = unpackClampHalf4(sharedClampRoughSpec[sc.x][sc.y]).rgb;
+            const float3 specT = float3(sharedClampRoughSpec[sc.y][sc.x].rgb);
             m1Spec += specT;
             m2Spec += specT * specT;
 #endif
@@ -599,7 +611,12 @@ void clampHistoryTo3x3NeighborhoodShared(uint2 lane, float3 surfaceNormal, float
         const float3 stdDev = sqrt(max(m2Diff * invCount - mean * mean, 0.0f));
         const float3 boxMin = max(mean - g * stdDev, 0.0f);
         const float3 boxMax = min(mean + g * stdDev, 0.9999f);
-        historyDiffuse = temporalKarisInverseTonemap(clamp(temporalKarisTonemap(historyDiffuse), boxMin, boxMax));
+        const float3 histT = temporalKarisTonemap(historyDiffuse);
+        if (any(histT < boxMin) || any(histT > boxMax)) {
+            historyDiffuse = temporalKarisInverseTonemap(clamp(histT, boxMin, boxMax));
+        } else {
+            historyDiffuse = max(historyDiffuse, 0.0f);
+        }
     }
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     {
@@ -607,16 +624,52 @@ void clampHistoryTo3x3NeighborhoodShared(uint2 lane, float3 surfaceNormal, float
         const float3 stdDev = sqrt(max(m2Spec * invCount - mean * mean, 0.0f));
         const float3 boxMin = max(mean - g * stdDev, 0.0f);
         const float3 boxMax = min(mean + g * stdDev, 0.9999f);
-        historyRoughSpec = temporalKarisInverseTonemap(clamp(temporalKarisTonemap(historyRoughSpec), boxMin, boxMax));
+        const float3 histT = temporalKarisTonemap(historyRoughSpec);
+        if (any(histT < boxMin) || any(histT > boxMax)) {
+            historyRoughSpec = temporalKarisInverseTonemap(clamp(histT, boxMin, boxMax));
+        } else {
+            historyRoughSpec = max(historyRoughSpec, 0.0f);
+        }
     }
 #endif
 }
 #endif
 
+void loadHistoryTap(bool valid, int2 coord, float w, Texture2D<float4> previousDiffuse,
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    Texture2D<float4> previousRoughSpecular,
+#endif
+    inout float3 diffAccum, out float packedStateOut
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    , inout float3 specAccum
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+    , inout float varAccum
+#endif
+#endif
+    )
+{
+    packedStateOut = 0.0f;
+    if (valid) {
+        const int3 tapTexel = int3(coord, 0);
+        const float4 h = previousDiffuse.Load(tapTexel);
+        diffAccum += h.rgb * w;
+        packedStateOut = h.w;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        const float4 r = previousRoughSpecular.Load(tapTexel);
+        specAccum += r.rgb * w;
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+        varAccum += max(r.a, 0.0f) * w;
+#endif
+#endif
+    }
+}
+
 // UE 5.7.4 StochasticLightingTileClassification.usf, the opaque linear-depth branch.
 // With instance motion, the previous world point supplies the same two values
 // as GetHistoryScreenPosition: previous screen UV and previous scene depth.
-void accumulateLighting(LumenTemporalGatherParams params, uint2 pixel, uint2 lane, float3 worldPosition,
+void accumulateLighting(LumenTemporalGatherParams params, uint2 viewSize, float2 viewSizeF, float2 invViewSize,
+    float3 previousForward, HistoryFootprintCodec footprintCodec,
+    uint2 pixel, uint2 lane, float3 worldPosition,
     float3 previousWorldPosition, float3 normal, float4 newDiffuseLighting, float randomScalar,
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
     inout half4 outShortRangeAO, uint2 shortRangeAOSharedCoord, bool validReconstruction,
@@ -634,9 +687,7 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 pixel, uint2 lan
     newNumFramesAccumulated = 0.0f;
     outHistoryWeight = 0.0f;
     outFastUpdateAmount = 0.0f;
-    uint2 viewSize = uint2(params.width, params.height);
     ViewCameraConstants previousCamera = params.previousCamera;
-    float3 previousForward = cameraForwardFrom(previousCamera.eye, previousCamera.center);
     float reprojectedSceneDepth = 0.0f;
     float2 historyScreenUV = 0.0f;
     if ((params.geometryFlags & kLumenTemporalGeomUseMotionVectors) != 0u) {
@@ -644,9 +695,8 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 pixel, uint2 lan
         if (reprojectedSceneDepth < previousCamera.clipOrtho.x || reprojectedSceneDepth > previousCamera.clipOrtho.y) {
             return;
         }
-        float2 mv = resolveUniform(params.motionVectors).Load(int3(pixel, 0));
-        float2 currJitteredUV = (float2(pixel) + 0.5f + params.currentJitter) / float2(viewSize);
-        historyScreenUV = currJitteredUV + mv - params.previousJitter / float2(viewSize);
+        const float2 mv = resolveUniform(params.motionVectors).Load(int3(pixel, 0));
+        historyScreenUV = (float2(pixel) + 0.5f + params.currentJitter - params.previousJitter) * invViewSize + mv;
     } else {
         reprojectedSceneDepth = dot(previousWorldPosition - previousCamera.eye.xyz, previousForward);
         if (reprojectedSceneDepth < previousCamera.clipOrtho.x || reprojectedSceneDepth > previousCamera.clipOrtho.y
@@ -655,58 +705,143 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 pixel, uint2 lan
             return;
         }
         // The previous primary ray used pixel center + previousJitter.
-        historyScreenUV -= params.previousJitter / float2(viewSize);
+        historyScreenUV -= params.previousJitter * invViewSize;
     }
     if (any(historyScreenUV < 0.0f) || any(historyScreenUV > 1.0f)) {
         return;
     }
-    float4 historyFootprint = decodeHistoryFootprint(historyScreenUV, viewSize);
-    int2 p00 = int2(historyFootprint.xy);
-    int2 maxCoord = int2(viewSize) - 1;
-    int2 p10 = min(p00 + int2(1, 0), maxCoord);
-    int2 p01 = min(p00 + int2(0, 1), maxCoord);
-    int2 p11 = min(p00 + int2(1, 1), maxCoord);
+    const float4 historyFootprint = decodeHistoryFootprint(footprintCodec, historyScreenUV, viewSizeF);
+    const int2 p00 = int2(historyFootprint.xy);
+    const float2 historyFraction = historyFootprint.zw;
+    const float2 gatherUV = (float2(p00) + 1.0f) * invViewSize;
+    const SamplerState pointSampler = resolveUniform(params.historyPointSampler);
+    const SamplerState linearSampler = resolveUniform(params.historyLinearSampler);
 
-    Texture2D<uint2> previousGeometry = resolveUniform(params.previousGeometry);
-    uint2 geometry00 = previousGeometry.Load(int3(p00, 0));
-    uint2 geometry10 = previousGeometry.Load(int3(p10, 0));
-    uint2 geometry01 = previousGeometry.Load(int3(p01, 0));
-    uint2 geometry11 = previousGeometry.Load(int3(p11, 0));
-    float4 historySampleSceneDepth = float4(
-        asfloat(geometry00.x), asfloat(geometry10.x), asfloat(geometry01.x), asfloat(geometry11.x));
-    float4 distanceToHistoryValue = abs(historySampleSceneDepth - reprojectedSceneDepth);
+    // Single 2x2 GatherRed on R32Uint packed (FP16 depth + Oct8x2 normal).
+    Texture2D<uint> previousGeometry = resolveUniform(params.previousGeometry);
+    const uint4 geomPacked = previousGeometry.GatherRed(pointSampler, gatherUV).wzxy;
+    const float4 historySampleSceneDepth = float4(
+        f16tof32(geomPacked.x & 0xffffu), f16tof32(geomPacked.y & 0xffffu),
+        f16tof32(geomPacked.z & 0xffffu), f16tof32(geomPacked.w & 0xffffu));
+    const float4 distanceToHistoryValue = abs(historySampleSceneDepth - reprojectedSceneDepth);
     float lumenDisocclusionDistanceThreshold = kLumenHistoryDistanceThreshold;
     lumenDisocclusionDistanceThreshold *= lerp(0.5f, 1.5f, randomScalar);
-    float3 v = normalize(params.currentCamera.eye.xyz - worldPosition);
-    lumenDisocclusionDistanceThreshold /= clamp(saturate(dot(v, normal)), 0.1f, 1.0f);
-    float4 lumenDepthWeights = select(distanceToHistoryValue >= reprojectedSceneDepth * lumenDisocclusionDistanceThreshold,
+    const float3 toEye = params.currentCamera.eye.xyz - worldPosition;
+    const float nDotV = dot(toEye, normal) * rsqrt(max(dot(toEye, toEye), 1e-12f));
+    lumenDisocclusionDistanceThreshold /= clamp(saturate(nDotV), 0.1f, 1.0f);
+    const float4 lumenDepthWeights = select(distanceToHistoryValue >= reprojectedSceneDepth * lumenDisocclusionDistanceThreshold,
         0.0f, 1.0f);
-    float4 historyNormalWeights = select(float4(
-        dot(unpackTemporalOct16(geometry00.y), normal),
-        dot(unpackTemporalOct16(geometry10.y), normal),
-        dot(unpackTemporalOct16(geometry01.y), normal),
-        dot(unpackTemporalOct16(geometry11.y), normal)) < kLumenHistoryNormalCosThreshold, 0.0f, 1.0f);
-    float2 historyFraction = historyFootprint.zw;
-    float4 lumenHistoryWeights = getBilinearCustomWeights(historyFraction, lumenDepthWeights);
-    lumenHistoryWeights *= historyNormalWeights;
-    float4 visibilityWeights = select(lumenHistoryWeights > 0.01f, 1.0f, 0.0f);
+    // Exact squared-dot normal rejection for cos >= sqrt(0.5) (zero SFU rsqrt).
+    const float4 historyNormalWeights = float4(
+        temporalNormalAccepted8(geomPacked.x, normal, 0.5f) ? 1.0f : 0.0f,
+        temporalNormalAccepted8(geomPacked.y, normal, 0.5f) ? 1.0f : 0.0f,
+        temporalNormalAccepted8(geomPacked.z, normal, 0.5f) ? 1.0f : 0.0f,
+        temporalNormalAccepted8(geomPacked.w, normal, 0.5f) ? 1.0f : 0.0f);
+    const float4 geomValidWeights = lumenDepthWeights * historyNormalWeights;
+    const float4 lumenHistoryWeights = getBilinearCustomWeights(historyFraction, geomValidWeights);
+    const float4 visibilityWeights = select(lumenHistoryWeights > 0.01f, 1.0f, 0.0f);
     if (!any(visibilityWeights > 0.0f)) {
         return;
     }
 
-    // LumenScreenProbeGatherTemporal.usf full-resolution diffuse history.
-    // Pre-normalize finalWeights once to replace 5 separate divisions across diffuse/age/fastUpdate/spec/variance.
+    // Pre-normalize finalWeights once for age/fastUpdate and disocclusion-edge masked loads.
     const float4 rawFinalWeights = getBilinearCustomWeights(historyFraction, visibilityWeights);
     const float4 normWeights = rawFinalWeights * (1.0f / max(dot(rawFinalWeights, 1.0f), 0.00001f));
+    const bool allGeomValid = all(geomValidWeights > 0.0f);
+    const float2 historyLinearUV = (float2(p00) + 0.5f + historyFraction) * invViewSize;
+
+    // Issue all history texture fetches back-to-back (3 TEX ops on fast path when variance rides in roughSpec.a).
     Texture2D<float4> previousDiffuse = resolveUniform(params.previousDiffuse);
-    float4 history00 = previousDiffuse.Load(int3(p00, 0));
-    float4 history10 = previousDiffuse.Load(int3(p10, 0));
-    float4 history01 = previousDiffuse.Load(int3(p01, 0));
-    float4 history11 = previousDiffuse.Load(int3(p11, 0));
-    float3 historyDiffuseIndirect = history00.rgb * normWeights.x + history10.rgb * normWeights.y +
-        history01.rgb * normWeights.z + history11.rgb * normWeights.w;
+    float3 historyDiffuseIndirect = 0.0f;
+    float4 historyPackedState = 0.0f;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    Texture2D<float4> previousRoughSpecular = resolveUniform(params.previousRoughSpecular);
+    float3 historyRoughSpecular = 0.0f;
+#endif
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+    float historyVariance = 0.0f;
+#if !defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+    Texture2D<float> prevResolveVarTex = resolveUniform(params.previousResolveVariance);
+#endif
+#endif
+    if (allGeomValid) {
+        historyDiffuseIndirect = previousDiffuse.SampleLevel(linearSampler, historyLinearUV, 0.0f).rgb;
+        historyPackedState = previousDiffuse.GatherAlpha(pointSampler, gatherUV).wzxy;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        const float4 histRough = previousRoughSpecular.SampleLevel(linearSampler, historyLinearUV, 0.0f);
+        historyRoughSpecular = histRough.rgb;
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+        historyVariance = max(histRough.a, 0.0f);
+#endif
+#endif
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL) && !defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+        historyVariance = max(prevResolveVarTex.SampleLevel(linearSampler, historyLinearUV, 0.0f), 0.0f);
+#endif
+    } else {
+        // Explicit scalarized masked loads for the ~8% disocclusion/crease edge pixels (zero local-memory spills).
+        const int2 maxCoord = int2(viewSize) - 1;
+        const int2 p10 = min(p00 + int2(1, 0), maxCoord);
+        const int2 p01 = min(p00 + int2(0, 1), maxCoord);
+        const int2 p11 = min(p00 + int2(1, 1), maxCoord);
+        float ps0, ps1, ps2, ps3;
+        loadHistoryTap(visibilityWeights.x > 0.0f, p00, normWeights.x, previousDiffuse,
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            previousRoughSpecular,
+#endif
+            historyDiffuseIndirect, ps0
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            , historyRoughSpecular
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+            , historyVariance
+#endif
+#endif
+            );
+        loadHistoryTap(visibilityWeights.y > 0.0f, p10, normWeights.y, previousDiffuse,
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            previousRoughSpecular,
+#endif
+            historyDiffuseIndirect, ps1
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            , historyRoughSpecular
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+            , historyVariance
+#endif
+#endif
+            );
+        loadHistoryTap(visibilityWeights.z > 0.0f, p01, normWeights.z, previousDiffuse,
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            previousRoughSpecular,
+#endif
+            historyDiffuseIndirect, ps2
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            , historyRoughSpecular
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+            , historyVariance
+#endif
+#endif
+            );
+        loadHistoryTap(visibilityWeights.w > 0.0f, p11, normWeights.w, previousDiffuse,
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            previousRoughSpecular,
+#endif
+            historyDiffuseIndirect, ps3
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            , historyRoughSpecular
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+            , historyVariance
+#endif
+#endif
+            );
+        historyPackedState = float4(ps0, ps1, ps2, ps3);
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL) && !defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+        const float4 prevVar4 = prevResolveVarTex.GatherRed(pointSampler, gatherUV).wzxy;
+        historyVariance = max(dot(select(visibilityWeights > 0.0f, prevVar4, 0.0f), normWeights), 0.0f);
+#endif
+    }
+
+    // Consume historyPackedState + normWeights BEFORE the 3x3 clamp loop so 8+ live VGPRs die early.
     float4 historyFastUpdateAmount;
-    float4 historyNumFramesAccumulated = unpackHistoryState(float4(history00.w, history10.w, history01.w, history11.w),
+    const float4 historyNumFramesAccumulated = unpackHistoryState(historyPackedState,
         params.maxFramesAccumulated, historyFastUpdateAmount);
     const float numFramesAccumulated = min(dot(historyNumFramesAccumulated + 1.0f, normWeights),
         params.maxFramesAccumulated);
@@ -738,32 +873,17 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 pixel, uint2 lan
     if (lightingIsInvalid && newNumFramesAccumulated >= 1.0f) {
         alpha = 1.0f / (1.0f + 4.0f * newNumFramesAccumulated);
     }
-#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-    // UE LumenScreenProbeGatherTemporal.usf reuses the diffuse geometry taps and age.
-    Texture2D<float4> previousRoughSpecular = resolveUniform(params.previousRoughSpecular);
-    float3 historyRoughSpecular = previousRoughSpecular.Load(int3(p00, 0)).rgb * normWeights.x +
-        previousRoughSpecular.Load(int3(p10, 0)).rgb * normWeights.y +
-        previousRoughSpecular.Load(int3(p01, 0)).rgb * normWeights.z +
-        previousRoughSpecular.Load(int3(p11, 0)).rgb * normWeights.w;
-#endif
 #if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
     clampHistoryTo3x3NeighborhoodShared(lane, normal, params.neighborhoodClampGamma,
-        newDiffuseLighting.rgb, historyDiffuseIndirect
+        historyDiffuseIndirect
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-        , outRoughSpecular, historyRoughSpecular
+        , historyRoughSpecular
 #endif
         );
 #endif
     outDiffuseIndirect = lerp(historyDiffuseIndirect, newDiffuseLighting.rgb, alpha);
     outHistoryWeight = 1.0f - alpha;
 #if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
-    Texture2D<float> prevResolveVarTex = resolveUniform(params.previousResolveVariance);
-    float4 prevVar4 = float4(
-        prevResolveVarTex.Load(int3(p00, 0)),
-        prevResolveVarTex.Load(int3(p10, 0)),
-        prevResolveVarTex.Load(int3(p01, 0)),
-        prevResolveVarTex.Load(int3(p11, 0)));
-    float historyVariance = max(dot(prevVar4, normWeights), 0.0f);
     outResolveVariance = lerp(historyVariance, currentVariance, max(alpha, 0.15f));
 #endif
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
@@ -771,10 +891,11 @@ void accumulateLighting(LumenTemporalGatherParams params, uint2 pixel, uint2 lan
 #endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
     Texture2D<uint> previousShortRangeAO = resolveUniform(params.previousShortRangeAO);
-    half4 historyShortRangeAO00 = unpackSharedShortRangeAO(previousShortRangeAO.Load(int3(p00, 0)));
-    half4 historyShortRangeAO10 = unpackSharedShortRangeAO(previousShortRangeAO.Load(int3(p10, 0)));
-    half4 historyShortRangeAO01 = unpackSharedShortRangeAO(previousShortRangeAO.Load(int3(p01, 0)));
-    half4 historyShortRangeAO11 = unpackSharedShortRangeAO(previousShortRangeAO.Load(int3(p11, 0)));
+    const uint4 prevAO = previousShortRangeAO.GatherRed(pointSampler, gatherUV).wzxy;
+    half4 historyShortRangeAO00 = unpackSharedShortRangeAO(prevAO.x);
+    half4 historyShortRangeAO10 = unpackSharedShortRangeAO(prevAO.y);
+    half4 historyShortRangeAO01 = unpackSharedShortRangeAO(prevAO.z);
+    half4 historyShortRangeAO11 = unpackSharedShortRangeAO(prevAO.w);
     half4 historyShortRangeAO = weightedAverageShortRangeAO(historyShortRangeAO00, historyShortRangeAO10,
         historyShortRangeAO01, historyShortRangeAO11, half4(rawFinalWeights));
     ShortRangeAONeighborhood neighborhood = getShortRangeAONeighborhood(shortRangeAOSharedCoord, outShortRangeAO);
@@ -790,70 +911,205 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
     uint3 lane : SV_GroupThreadID, uint laneIndex : SV_GroupIndex)
 {
     LumenTemporalGatherParams params = getParameters<LumenTemporalGatherParams>();
-    uint2 viewSize = uint2(params.width, params.height);
+    const uint2 viewSize = uint2(params.width, params.height);
+    const int2 maxCoord = int2(viewSize) - 1;
+    const float2 viewSizeF = float2(viewSize);
+    const float2 invViewSize = 1.0f / viewSizeF;
+    const bool useSceneDepth = (params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u;
+    const bool historyValid = params.historyValid != 0u;
+
+    // Uniform-hoisted projection, previous camera forward, and history footprint codec (UREG scalarized).
+    ScreenTraceProjection currProj = {};
+    if (useSceneDepth) {
+        currProj = makeScreenTraceProjection(params.currentCamera, params.currentJitter);
+    }
+    const float3 previousForward = historyValid
+        ? cameraForwardFrom(params.previousCamera.eye, params.previousCamera.center)
+        : 0.0f;
+    const HistoryFootprintCodec footprintCodec = makeHistoryFootprintCodec(viewSize, invViewSize);
+
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
-    uint2 shortRangeAOSize = (viewSize + 1u) / 2u;
+    const uint2 shortRangeAOSize = (viewSize + 1u) / 2u;
     loadSharedShortRangeAO(resolveUniform(params.shortRangeAORaw), group.xy, lane.xy, shortRangeAOSize);
 #endif
-#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
-    if (params.historyValid != 0u) {
-        loadSharedClampTile(params, group.xy, laneIndex, viewSize);
-    }
-#endif
-#if defined(METALLIC_LUMEN_HISTORY_FIX)
+#if defined(METALLIC_LUMEN_HISTORY_FIX) && (METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE != 64)
     if (laneIndex == 0u) {
         sharedTileNeedsFix = 0u;
     }
-    GroupMemoryBarrierWithGroupSync();
+#endif
     const bool inBounds = all(thread.xy < viewSize);
-#else
-    if (any(thread.xy >= viewSize)) {
+#if !defined(METALLIC_LUMEN_HISTORY_FIX) && !defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
+    if (!inBounds) {
         return;
     }
-    const bool inBounds = true;
 #endif
-    int3 texel = int3(thread.xy, 0);
-    float surfaceDepth = 0.0f;
+
+    // Single-pass load of center pixel inputs; defer worldPosition reconstruction until after barrier
+    // and let Karis-tonemapped temporaries die into shared memory so live VGPRs stay minimal across barrier.
+    Texture2D<float4> position = resolveUniform(params.position);
+    Texture2D<float> sceneDepthTex = resolveUniform(params.sceneDepth);
+    Texture2D<float4> normal = resolveUniform(params.normal);
+    Texture2D<float4> indirectDiffuse = resolveUniform(params.indirectDiffuse);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    Texture2D<float4> roughSpecTex = resolveUniform(params.roughSpecular);
+#endif
+
+#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
+    const bool needCenterLoad = inBounds || historyValid;
+#else
+    const bool needCenterLoad = inBounds;
+#endif
+    const int3 centerTexel = int3(min(int2(thread.xy), maxCoord), 0);
     float rawSceneDepth = 0.0f;
+    float4 positionSample = 0.0f;
+    float3 rawCenterNormal = 0.0f;
     float4 newDiffuseLighting = 0.0f;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    float3 rawRoughSpecular = 0.0f;
+#endif
+    // Issue all center texture fetches unconditionally back-to-back (eliminates serial depth->attrs DRAM stall).
+    if (needCenterLoad) {
+        if (useSceneDepth) {
+            rawSceneDepth = sceneDepthTex.Load(centerTexel);
+        } else {
+            positionSample = position.Load(centerTexel);
+        }
+        rawCenterNormal = normal.Load(centerTexel).xyz;
+        newDiffuseLighting = indirectDiffuse.Load(centerTexel);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        rawRoughSpecular = roughSpecTex.Load(centerTexel).rgb;
+#endif
+    }
+#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
+    // Issue the 36 border halo fetches in the EXACT same batch before consuming center loads,
+    // collapsing 4 serial pre-barrier DRAM round-trips into 1 overlapped memory batch.
+    uint bSx = 0u;
+    uint bSy = 0u;
+    float bDepthVal = 0.0f;
+    float3 bRawNormal = 0.0f;
+    float3 bRawDiff = 0.0f;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    float3 bRawSpec = 0.0f;
+#endif
+    const bool loadBorder = historyValid && (laneIndex < 36u);
+    if (loadBorder) {
+        if (laneIndex < 10u) {
+            bSx = laneIndex;
+            bSy = 0u;
+        } else if (laneIndex < 20u) {
+            bSx = laneIndex - 10u;
+            bSy = 9u;
+        } else if (laneIndex < 28u) {
+            bSx = 0u;
+            bSy = (laneIndex - 20u) + 1u;
+        } else {
+            bSx = 9u;
+            bSy = (laneIndex - 28u) + 1u;
+        }
+        const int2 bCoord = clamp(int2(group.xy * kClampTileSize + uint2(bSx, bSy)) - kClampBorder, int2(0), maxCoord);
+        const int3 bTexel = int3(bCoord, 0);
+        bDepthVal = useSceneDepth ? sceneDepthTex.Load(bTexel) : position.Load(bTexel).w;
+        bRawNormal = normal.Load(bTexel).xyz;
+        bRawDiff = indirectDiffuse.Load(bTexel).rgb;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        bRawSpec = roughSpecTex.Load(bTexel).rgb;
+#endif
+    }
+#endif
+
+    const bool centerValid = needCenterLoad && (useSceneDepth ? (rawSceneDepth > 0.0f) : (positionSample.w > 0.0f));
+    const float3 surfaceNormal = centerValid ? normalize(rawCenterNormal) : 0.0f;
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    float3 outRoughSpecular = centerValid ? rawRoughSpecular : 0.0f;
+#endif
+
+#if defined(METALLIC_LUMEN_NEIGHBORHOOD_CLAMP)
+    if (historyValid) {
+        const uint ix = lane.x + 1u;
+        const uint iy = lane.y + 1u;
+        if (centerValid) {
+            sharedClampNormal[iy][ix] = half4(half3(surfaceNormal), half(1.0));
+            sharedClampDiffuse[iy][ix] = half4(half3(temporalKarisTonemap(newDiffuseLighting.rgb)), half(0.0));
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            sharedClampRoughSpec[iy][ix] = half4(half3(temporalKarisTonemap(outRoughSpecular)), half(0.0));
+#endif
+        } else {
+            sharedClampNormal[iy][ix] = half4(0.0, 0.0, 0.0, 0.0);
+            sharedClampDiffuse[iy][ix] = half4(0.0, 0.0, 0.0, 0.0);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            sharedClampRoughSpec[iy][ix] = half4(0.0, 0.0, 0.0, 0.0);
+#endif
+        }
+        if (loadBorder) {
+            if (bDepthVal > 0.0f) {
+                const float3 bNorm = normalize(bRawNormal);
+                const float3 bDiffT = temporalKarisTonemap(bRawDiff);
+                sharedClampNormal[bSy][bSx] = half4(half3(bNorm), half(1.0));
+                sharedClampDiffuse[bSy][bSx] = half4(half3(bDiffT), half(0.0));
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+                const float3 bSpecT = temporalKarisTonemap(bRawSpec);
+                sharedClampRoughSpec[bSy][bSx] = half4(half3(bSpecT), half(0.0));
+#endif
+            } else {
+                sharedClampNormal[bSy][bSx] = half4(0.0, 0.0, 0.0, 0.0);
+                sharedClampDiffuse[bSy][bSx] = half4(0.0, 0.0, 0.0, 0.0);
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+                sharedClampRoughSpec[bSy][bSx] = half4(0.0, 0.0, 0.0, 0.0);
+#endif
+            }
+        }
+#if !defined(METALLIC_LUMEN_HISTORY_FIX) || (METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE == 64)
+        GroupMemoryBarrierWithGroupSync();
+#endif
+    }
+#endif
+#if defined(METALLIC_LUMEN_HISTORY_FIX) && (METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE != 64)
+    // Single barrier covers both sharedTileNeedsFix = 0u and sharedClamp* writes.
+    GroupMemoryBarrierWithGroupSync();
+#endif
+
+    const int3 texel = int3(thread.xy, 0);
+    float surfaceDepth = 0.0f;
     float3 storedDiffuse = 0.0f;
     float packedState = 0.0f;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
     float3 storedRoughSpecular = 0.0f;
 #endif
+#if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
+    float storedVariance = 0.0f;
+#endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
     uint packedShortRangeAO = 0u;
 #endif
+#if defined(METALLIC_LUMEN_HISTORY_FIX)
+    bool pixelNeedsFix = false;
+    float4 prefetchedScene = 0.0f;
+    float4 prefetchedAlbedo = float4(1.0f);
+#if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS) && defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+    float4 prefetchedSpecular = 0.0f;
+#endif
+#endif
     if (inBounds) {
-        Texture2D<float4> position = resolveUniform(params.position);
-        Texture2D<float4> normal = resolveUniform(params.normal);
-        Texture2D<float4> indirectDiffuse = resolveUniform(params.indirectDiffuse);
-        float4 surface;
-        if ((params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u) {
-            rawSceneDepth = resolveUniform(params.sceneDepth).Load(texel);
-            surface = rawSceneDepth > 0.0f
-                ? lumenReconstructWorldPosition(makeScreenTraceProjection(params.currentCamera, params.currentJitter), thread.xy, rawSceneDepth)
-                : 0.0f;
-        } else {
-            surface = position.Load(texel);
+        float4 surface = 0.0f;
+        if (centerValid) {
+            surface = useSceneDepth
+                ? lumenReconstructWorldPosition(currProj, thread.xy, rawSceneDepth)
+                : positionSample;
         }
         surfaceDepth = surface.w;
-        float3 surfaceNormal = surface.w > 0.0f ? normalize(normal.Load(texel).xyz) : 0.0f;
-        newDiffuseLighting = indirectDiffuse.Load(texel);
         float3 outDiffuseIndirect = newDiffuseLighting.rgb;
-#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-        float3 outRoughSpecular = surface.w > 0.0f ? resolveUniform(params.roughSpecular).Load(texel).rgb : 0.0f;
-#endif
         float newNumFramesAccumulated = 0.0f;
         float outHistoryWeight = 0.0f;
         float outFastUpdateAmount = 0.0f;
 #if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
-        float currentVariance = surface.w > 0.0f ? max(resolveUniform(params.resolveVariance).Load(texel), 0.0f) : 0.0f;
+        float currentVariance = surfaceDepth > 0.0f ? max(resolveUniform(params.resolveVariance).Load(texel), 0.0f) : 0.0f;
         float outResolveVariance = currentVariance;
 #endif
 #if defined(METALLIC_LUMEN_DITHER_HISTORY) || defined(METALLIC_LUMEN_SHORT_RANGE_AO)
         // UE 5.7.4 BlueNoiseScalar(ScreenCoord, ScreenProbeGatherStateFrameIndex).
-        float randomScalar = lumenProbeBlueNoiseScalar(resolveUniform(params.blueNoiseScalar), thread.xy, params.frameIndex);
+        float randomScalar = (surfaceDepth > 0.0f || any(newDiffuseLighting.rgb != 0.0f))
+            ? lumenProbeBlueNoiseScalar(resolveUniform(params.blueNoiseScalar), thread.xy, params.frameIndex)
+            : 0.0f;
 #else
         const float randomScalar = 0.0f;
 #endif
@@ -862,8 +1118,8 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         half4 outShortRangeAO = half4(0.0, 0.0, 1.0, 1.0);
         uint2 shortRangeAOSharedCoord = 0u;
         bool validReconstruction = false;
-        if (surface.w > 0.0f) {
-            float4 upsampleWeights = computeShortRangeAOUpsampleWeights(params, thread.xy, shortRangeAOSize,
+        if (surfaceDepth > 0.0f) {
+            float4 upsampleWeights = computeShortRangeAOUpsampleWeights(params, currProj, thread.xy, shortRangeAOSize,
                 surface, surfaceNormal, position, normal);
             int2 stochasticBilinearOffset = getShortRangeAOStochasticBilinearOffset(randomScalar, upsampleWeights);
             validReconstruction = dot(upsampleWeights, 1.0f) >= 0.01f;
@@ -874,7 +1130,7 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
             outShortRangeAO = sharedShortRangeAO[shortRangeAOSharedCoord.x][shortRangeAOSharedCoord.y];
         }
 #endif
-        if (params.historyValid != 0u && surface.w > 0.0f) {
+        if (historyValid && surfaceDepth > 0.0f) {
             float4 previousSurface = surface;
 #if defined(METALLIC_LUMEN_DYNAMIC_REPROJECTION)
             if ((params.geometryFlags & kLumenTemporalGeomUseMotionVectors) == 0u) {
@@ -882,7 +1138,8 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
             }
 #endif
             if (previousSurface.w > 0.0f) {
-                accumulateLighting(params, thread.xy, lane.xy, surface.xyz, previousSurface.xyz, surfaceNormal, newDiffuseLighting, randomScalar,
+                accumulateLighting(params, viewSize, viewSizeF, invViewSize, previousForward, footprintCodec,
+                    thread.xy, lane.xy, surface.xyz, previousSurface.xyz, surfaceNormal, newDiffuseLighting, randomScalar,
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
                     outShortRangeAO, shortRangeAOSharedCoord, validReconstruction,
 #endif
@@ -897,9 +1154,17 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         }
 
         DiffuseTexture currentDiffuse = resolveUniform(params.currentDiffuse);
-        RWTexture2D<uint2> currentGeometry = resolveUniform(params.currentGeometry);
-        storedDiffuse = quantizeHistoryLighting(outDiffuseIndirect, randomScalar);
-        packedState = packHistoryState(outFastUpdateAmount, newNumFramesAccumulated, params.maxFramesAccumulated);
+        PackedUint32Texture currentGeometry = resolveUniform(params.currentGeometry);
+        if (surfaceDepth > 0.0f) {
+            storedDiffuse = quantizeHistoryLighting(outDiffuseIndirect, randomScalar);
+            packedState = packHistoryState(outFastUpdateAmount, newNumFramesAccumulated, params.maxFramesAccumulated);
+            currentGeometry[thread.xy] = packTemporalGeometry32(surfaceDepth, surfaceNormal);
+        } else {
+            storedDiffuse = any(outDiffuseIndirect != 0.0f)
+                ? quantizeHistoryLighting(outDiffuseIndirect, randomScalar) : 0.0f;
+            packedState = 0.0f;
+            currentGeometry[thread.xy] = 0u;
+        }
 #if defined(METALLIC_LUMEN_EXPORT_DIAGNOSTICS)
         resolveUniform(params.historyWeight)[thread.xy] = outHistoryWeight;
 #if defined(METALLIC_LUMEN_FAST_LIGHTING_UPDATE)
@@ -907,34 +1172,37 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
 #endif
 #endif
         currentDiffuse[thread.xy] = float4(storedDiffuse, packedState);
-        currentGeometry[thread.xy] = surface.w > 0.0f
-            ? uint2(asuint(surface.w), packTemporalOct16(surfaceNormal))
-            : uint2(0u, 0u);
 #if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
-        const float storedVariance = surface.w > 0.0f ? outResolveVariance : 0.0f;
+        storedVariance = surfaceDepth > 0.0f ? outResolveVariance : 0.0f;
+#if !defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
         resolveUniform(params.currentResolveVariance)[thread.xy] = storedVariance;
 #endif
+#endif
+#if defined(METALLIC_LUMEN_PUBLISH_TEMPORAL_HISTORY)
         if (params.publishTemporalHistory != 0u) {
-            float4 unusedFastUpdate;
-            float storedAge = unpackHistoryState(packedState.xxxx, params.maxFramesAccumulated, unusedFastUpdate).x;
-            resolveUniform(params.temporalHistoryState)[thread.xy] = surface.w > 0.0f ? storedAge : 0.0f;
-            resolveUniform(params.temporalHistoryGeometry)[thread.xy] = float4(surfaceNormal, surface.w);
+            const float storedAge = surfaceDepth > 0.0f
+                ? unpackHistoryFramesScalar(packedState, params.maxFramesAccumulated) : 0.0f;
+            resolveUniform(params.temporalHistoryState)[thread.xy] = storedAge;
+            resolveUniform(params.temporalHistoryGeometry)[thread.xy] = float4(surfaceNormal, surfaceDepth);
         }
+#endif
 #if defined(METALLIC_LUMEN_HISTORY_FIX)
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-        storedRoughSpecular = quantizeHistoryLighting(-min(-outRoughSpecular, 0.0f), randomScalar);
+        storedRoughSpecular = surfaceDepth > 0.0f
+            ? quantizeHistoryLighting(-min(-outRoughSpecular, 0.0f), randomScalar) : 0.0f;
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+        resolveUniform(params.currentRoughSpecular)[thread.xy] = float4(storedRoughSpecular, storedVariance);
+#else
         resolveUniform(params.currentRoughSpecular)[thread.xy] = float4(storedRoughSpecular, 0.0f);
+#endif
 #endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
         packedShortRangeAO = packSharedShortRangeAO(outShortRangeAO);
         resolveUniform(params.currentShortRangeAO)[thread.xy] = packedShortRangeAO;
 #endif
-        bool pixelNeedsFix = false;
-        if (surface.w > 0.0f) {
-            float4 unusedFastUpdate;
+        if (surfaceDepth > 0.0f) {
             const float quantizedPackedState = float(half(packedState));
-            const float quantizedFrames = unpackHistoryState(quantizedPackedState.xxxx,
-                params.maxFramesAccumulated, unusedFastUpdate).x;
+            const float quantizedFrames = unpackHistoryFramesScalar(quantizedPackedState, params.maxFramesAccumulated);
             if (quantizedFrames < params.historyFixNumFrames) {
                 pixelNeedsFix = true;
             }
@@ -947,17 +1215,39 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
             }
 #endif
         }
-        if (pixelNeedsFix) {
-            InterlockedOr(sharedTileNeedsFix, 1u);
+        // Overlap steady-state composite reads (directColor, diffuseAlbedo, specular) across Barrier #2.
+        if (!pixelNeedsFix) {
+            prefetchedScene = resolveUniform(params.directColor).Load(texel);
+#if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
+            prefetchedAlbedo = resolveUniform(params.diffuseAlbedo).Load(texel);
+#else
+            if (params.hasDiffuseAlbedo != 0u && any(storedDiffuse != 0.0f)) {
+                prefetchedAlbedo = resolveUniform(params.diffuseAlbedo).Load(texel);
+            }
+#endif
+#if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS) && defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+            if (surfaceDepth > 0.0f) {
+                prefetchedSpecular = resolveUniform(params.specular).Load(texel);
+            }
+#endif
         }
 #else
         FullPrecisionTexture color = resolveUniform(params.color);
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-        storedRoughSpecular = quantizeHistoryLighting(-min(-outRoughSpecular, 0.0f), randomScalar);
+        storedRoughSpecular = surfaceDepth > 0.0f
+            ? quantizeHistoryLighting(-min(-outRoughSpecular, 0.0f), randomScalar) : 0.0f;
 #if defined(METALLIC_LUMEN_EXPORT_ROUGH_SPECULAR)
         resolveUniform(params.roughSpecularOutput)[thread.xy] = float4(storedRoughSpecular, 0.0f);
 #endif
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+        resolveUniform(params.currentRoughSpecular)[thread.xy] = float4(storedRoughSpecular, storedVariance);
+#else
         resolveUniform(params.currentRoughSpecular)[thread.xy] = float4(storedRoughSpecular, 0.0f);
+#endif
+#endif
+        const float4 scene = resolveUniform(params.directColor).Load(texel);
+#if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS) && defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        const float4 specularSample = surfaceDepth > 0.0f ? resolveUniform(params.specular).Load(texel) : 0.0f;
 #endif
         float3 sceneIndirect = outDiffuseIndirect;
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
@@ -977,29 +1267,45 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         resolveUniform(params.indirectOutput)[thread.xy] = float4(storedDiffuse, newDiffuseLighting.w);
 #endif
 #endif
-        float4 scene = resolveUniform(params.directColor).Load(texel);
         float4 sceneColor = float4(scene.rgb + sceneIndirect, scene.a);
         // UE 5.7.4 ScreenSpaceRayTracingInput extracts resolved color and depth before specular reflection composite.
+#if defined(METALLIC_LUMEN_PUBLISH_SCREEN_TRACE_HISTORY)
         if (params.publishScreenTraceHistory != 0u) {
-            float depthOut = (params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u
-                ? rawSceneDepth : resolveUniform(params.sceneDepth).Load(texel);
+            float depthOut = useSceneDepth ? rawSceneDepth : sceneDepthTex.Load(texel);
             resolveUniform(params.screenHistoryDepth)[thread.xy] = depthOut;
-            resolveUniform(params.screenHistoryColor)[thread.xy] = float4(min(sceneColor.rgb, 65000.0f), sceneColor.a);
+            resolveUniform(params.screenHistoryColor)[thread.xy] = float4(clamp(sceneColor.rgb, 0.0f, 65000.0f), 0.0f);
         }
-#if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
-        sceneColor = composeLumenReflections(sceneColor, surfaceDepth, thread.xy, params.reflectionMaxRoughness,
-            params.specular, params.bilateralReflections
-#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-            , float3(half3(storedRoughSpecular))
 #endif
-        );
+#if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        sceneColor = composeLumenReflectionsPreloaded(sceneColor, surfaceDepth, texel, params.reflectionMaxRoughness,
+            specularSample, params.bilateralReflections, float3(half3(storedRoughSpecular)));
+#else
+        sceneColor = composeLumenReflections(sceneColor, surfaceDepth, thread.xy, params.reflectionMaxRoughness,
+            params.specular, params.bilateralReflections);
+#endif
 #endif
         color[thread.xy] = sceneColor;
 #endif
     }
 #if defined(METALLIC_LUMEN_HISTORY_FIX)
+#if METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE == 64
+    const bool tileNeedsFix = WaveActiveAnyTrue(pixelNeedsFix);
+#elif METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE > 0
+    const bool waveNeedsFix = WaveActiveAnyTrue(pixelNeedsFix);
+    if (waveNeedsFix && WaveIsFirstLane()) {
+        InterlockedOr(sharedTileNeedsFix, 1u);
+    }
     GroupMemoryBarrierWithGroupSync();
-    if (sharedTileNeedsFix != 0u) {
+    const bool tileNeedsFix = sharedTileNeedsFix != 0u;
+#else
+    if (pixelNeedsFix) {
+        InterlockedOr(sharedTileNeedsFix, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const bool tileNeedsFix = sharedTileNeedsFix != 0u;
+#endif
+    if (tileNeedsFix) {
         if (laneIndex == 0u) {
             uint slot = 0u;
             InterlockedAdd(resolveUniform(params.historyFixWorkCount)[0], 1u, slot);
@@ -1015,7 +1321,11 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
         resolveUniform(params.roughSpecularOutput)[thread.xy] = float4(storedRoughSpecular, 0.0f);
 #endif
 #if !defined(METALLIC_LUMEN_DIRECT_TO_HISTORY)
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+        resolveUniform(params.historyFinalRoughSpecular)[thread.xy] = float4(storedRoughSpecular, storedVariance);
+#else
         resolveUniform(params.historyFinalRoughSpecular)[thread.xy] = float4(storedRoughSpecular, 0.0f);
+#endif
 #endif
 #endif
         float3 sceneIndirect = finalDiffuse;
@@ -1024,15 +1334,14 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
 #if !defined(METALLIC_LUMEN_DIRECT_TO_HISTORY)
         resolveUniform(params.historyFinalShortRangeAO)[thread.xy] = packedShortRangeAO;
 #endif
-        float4 diffuseAlbedo = resolveUniform(params.diffuseAlbedo).Load(texel);
-        sceneIndirect = applyLumenShortRangeAO(finalDiffuse, diffuseAlbedo.rgb, packedShortRangeAO) * diffuseAlbedo.a;
+        sceneIndirect = applyLumenShortRangeAO(finalDiffuse, prefetchedAlbedo.rgb, packedShortRangeAO) * prefetchedAlbedo.a;
 #if defined(METALLIC_LUMEN_EXPORT_DIAGNOSTICS)
         resolveUniform(params.indirectOutput)[thread.xy] = float4(sceneIndirect, newDiffuseLighting.w);
 #endif
 #else
         if (params.hasDiffuseAlbedo != 0u) {
-            float4 diffuseAlbedo = resolveUniform(params.diffuseAlbedo).Load(texel);
-            sceneIndirect = finalDiffuse * diffuseAlbedo.rgb * diffuseAlbedo.a;
+            sceneIndirect = any(finalDiffuse != 0.0f)
+                ? (finalDiffuse * prefetchedAlbedo.rgb * prefetchedAlbedo.a) : 0.0f;
 #if defined(METALLIC_LUMEN_EXPORT_DIAGNOSTICS)
             resolveUniform(params.indirectOutput)[thread.xy] = float4(sceneIndirect, newDiffuseLighting.w);
 #endif
@@ -1042,21 +1351,22 @@ void lumenTemporalGatherMain(uint3 thread : SV_DispatchThreadID, uint3 group : S
 #endif
         }
 #endif
-        float4 scene = resolveUniform(params.directColor).Load(texel);
-        float4 sceneColor = float4(scene.rgb + sceneIndirect, scene.a);
+        float4 sceneColor = float4(prefetchedScene.rgb + sceneIndirect, prefetchedScene.a);
+#if defined(METALLIC_LUMEN_PUBLISH_SCREEN_TRACE_HISTORY)
         if (params.publishScreenTraceHistory != 0u) {
-            float depthOut = (params.geometryFlags & kLumenTemporalGeomUseSceneDepth) != 0u
-                ? rawSceneDepth : resolveUniform(params.sceneDepth).Load(texel);
+            float depthOut = useSceneDepth ? rawSceneDepth : sceneDepthTex.Load(texel);
             resolveUniform(params.screenHistoryDepth)[thread.xy] = depthOut;
-            resolveUniform(params.screenHistoryColor)[thread.xy] = float4(min(sceneColor.rgb, 65000.0f), sceneColor.a);
+            resolveUniform(params.screenHistoryColor)[thread.xy] = float4(clamp(sceneColor.rgb, 0.0f, 65000.0f), 0.0f);
         }
-#if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
-        sceneColor = composeLumenReflections(sceneColor, surfaceDepth, thread.xy, params.reflectionMaxRoughness,
-            params.specular, params.bilateralReflections
-#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-            , float3(half3(storedRoughSpecular))
 #endif
-        );
+#if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
+#if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
+        sceneColor = composeLumenReflectionsPreloaded(sceneColor, surfaceDepth, texel, params.reflectionMaxRoughness,
+            prefetchedSpecular, params.bilateralReflections, float3(half3(storedRoughSpecular)));
+#else
+        sceneColor = composeLumenReflections(sceneColor, surfaceDepth, thread.xy, params.reflectionMaxRoughness,
+            params.specular, params.bilateralReflections);
+#endif
 #endif
         resolveUniform(params.color)[thread.xy] = sceneColor;
     }
@@ -1137,6 +1447,10 @@ void lumenHistoryFixInitWorkMain()
 {
     LumenHistoryFixParams params = getParameters<LumenHistoryFixParams>();
     resolveUniform(params.historyFixWorkCount)[0] = 0u;
+    let args = resolveUniform(params.historyFixDispatchArgs);
+    args[0] = 0u;
+    args[1] = 1u;
+    args[2] = 1u;
 }
 
 [shader("compute")]
@@ -1158,9 +1472,13 @@ void lumenHistoryFixSetupArgsMain()
 void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
 {
     LumenHistoryFixParams params = getParameters<LumenHistoryFixParams>();
-    const uint tileIndex = group.y * params.maxDispatchX + group.x;
-    if (tileIndex >= resolveUniform(params.historyFixWorkCount)[0]) {
+    const uint tileIndex = params.directDispatch != 0u ? group.x : (group.y * params.maxDispatchX + group.x);
+    if (params.directDispatch == 0u && tileIndex >= resolveUniform(params.historyFixWorkCount)[0]) {
         return;
+    }
+    ScreenTraceProjection fixProj = {};
+    if (params.useSceneDepth != 0u) {
+        fixProj = makeScreenTraceProjection(params.currentCamera, params.currentJitter);
     }
     const uint2 tileCoord = unpackHistoryFixTile(resolveUniform(params.historyFixActiveTiles)[tileIndex]);
     const uint2 pixel = tileCoord * 8u + lane.xy;
@@ -1184,25 +1502,25 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
     float3 finalDiffuse = centerDiffuseState.rgb;
     const float packedState = centerDiffuseState.a;
 #if defined(METALLIC_LUMEN_ROUGH_SPECULAR)
-    float3 finalRoughSpecular = tempRoughSpecular.Load(texel).rgb;
+    const float4 centerRoughAndVar = tempRoughSpecular.Load(texel);
+    float3 finalRoughSpecular = centerRoughAndVar.rgb;
 #endif
 #if defined(METALLIC_LUMEN_SHORT_RANGE_AO)
     uint packedShortRangeAO = tempShortRangeAO.Load(texel);
 #endif
 
-    ScreenTraceProjection fixProj = makeScreenTraceProjection(params.currentCamera, params.currentJitter);
+    float rawSceneDepth = 0.0f;
     float4 centerSurface;
     if (params.useSceneDepth != 0u) {
-        float dz = sceneDepthTex.Load(texel);
-        centerSurface = dz > 0.0f ? lumenReconstructWorldPosition(fixProj, pixel, dz) : 0.0f;
+        rawSceneDepth = sceneDepthTex.Load(texel);
+        centerSurface = rawSceneDepth > 0.0f ? lumenReconstructWorldPosition(fixProj, pixel, rawSceneDepth) : 0.0f;
     } else {
         centerSurface = position.Load(texel);
     }
     float disocclusionFactor = 0.0f;
     float numFramesAccumulated = 0.0f;
     if (centerSurface.w > 0.0f) {
-        float4 unusedFastUpdate;
-        numFramesAccumulated = unpackHistoryState(packedState.xxxx, params.maxFramesAccumulated, unusedFastUpdate).x;
+        numFramesAccumulated = unpackHistoryFramesScalar(packedState, params.maxFramesAccumulated);
         if (numFramesAccumulated < params.historyFixNumFrames) {
             disocclusionFactor = 1.0f - numFramesAccumulated / params.historyFixNumFrames;
         }
@@ -1210,7 +1528,12 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
 #if defined(METALLIC_LUMEN_VARIANCE_BILATERAL)
     float varianceFactor = 0.0f;
     if (centerSurface.w > 0.0f) {
-        const float resolvedVar = max(resolveUniform(params.resolveVariance).Load(texel), 0.0f) / (1.0f + numFramesAccumulated);
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+        const float rawVar = centerRoughAndVar.a;
+#else
+        const float rawVar = resolveUniform(params.resolveVariance).Load(texel);
+#endif
+        const float resolvedVar = max(rawVar, 0.0f) / (1.0f + numFramesAccumulated);
         const float denom = max(params.bilateralStrongVarianceThreshold - params.bilateralVarianceThreshold, 1e-3f);
         varianceFactor = saturate((resolvedVar - params.bilateralVarianceThreshold) / denom);
     }
@@ -1303,7 +1626,11 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
 #if defined(METALLIC_LUMEN_EXPORT_ROUGH_SPECULAR)
     resolveUniform(params.roughSpecularOutput)[pixel] = float4(finalRoughSpecular, 0.0f);
 #endif
+#if defined(METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE)
+    resolveUniform(params.currentRoughSpecular)[pixel] = float4(finalRoughSpecular, centerRoughAndVar.a);
+#else
     resolveUniform(params.currentRoughSpecular)[pixel] = float4(finalRoughSpecular, 0.0f);
+#endif
 #endif
 #if defined(METALLIC_LUMEN_EXPORT_DIAGNOSTICS)
     const float indirectAlpha = resolveUniform(params.indirectDiffuse).Load(texel).w;
@@ -1333,10 +1660,12 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
 #endif
     float4 scene = resolveUniform(params.directColor).Load(texel);
     float4 sceneColor = float4(scene.rgb + sceneIndirect, scene.a);
+#if defined(METALLIC_LUMEN_PUBLISH_SCREEN_TRACE_HISTORY)
     if (params.publishScreenTraceHistory != 0u) {
-        resolveUniform(params.screenHistoryDepth)[pixel] = resolveUniform(params.sceneDepth).Load(texel);
-        resolveUniform(params.screenHistoryColor)[pixel] = float4(min(sceneColor.rgb, 65000.0f), sceneColor.a);
+        resolveUniform(params.screenHistoryDepth)[pixel] = params.useSceneDepth != 0u ? rawSceneDepth : sceneDepthTex.Load(texel);
+        resolveUniform(params.screenHistoryColor)[pixel] = float4(clamp(sceneColor.rgb, 0.0f, 65000.0f), 0.0f);
     }
+#endif
 #if defined(METALLIC_LUMEN_COMPOSE_REFLECTIONS)
     sceneColor = composeLumenReflections(sceneColor, centerSurface.w, pixel, params.reflectionMaxRoughness,
         params.specular, params.bilateralReflections
@@ -1354,8 +1683,8 @@ void lumenHistoryFixMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID
 void lumenHistoryFixCommitMain(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
 {
     LumenHistoryFixParams params = getParameters<LumenHistoryFixParams>();
-    const uint tileIndex = group.y * params.maxDispatchX + group.x;
-    if (tileIndex >= resolveUniform(params.historyFixWorkCount)[0]) {
+    const uint tileIndex = params.directDispatch != 0u ? group.x : (group.y * params.maxDispatchX + group.x);
+    if (params.directDispatch == 0u && tileIndex >= resolveUniform(params.historyFixWorkCount)[0]) {
         return;
     }
     const uint2 tileCoord = unpackHistoryFixTile(resolveUniform(params.historyFixActiveTiles)[tileIndex]);

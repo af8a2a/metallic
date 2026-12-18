@@ -13,7 +13,7 @@ using Metallic.Lumen;
 
 typealias ScreenTraceDepthImage = _Texture<float, __Shape2D, 0, 0, 0, 1, 0, 0, 6>;
 typealias ScreenTraceColorImage = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 1>;
-typealias ScreenTraceHistoryColorImage = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
+typealias ScreenTraceHistoryColorImage = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 5>;
 
 struct LumenScreenTraceSnapshotParams
 {
@@ -59,7 +59,7 @@ void lumenScreenTraceSnapshotMain(uint3 dispatch : SV_DispatchThreadID)
         }
         resolveUniform(params.currentDepth)[dispatch.xy] = depth;
         const float4 curColor = resolveUniform(params.color).Load(pixel);
-        resolveUniform(params.currentColor)[dispatch.xy] = float4(min(curColor.rgb, 65000.0f), curColor.a);
+        resolveUniform(params.currentColor)[dispatch.xy] = float4(clamp(curColor.rgb, 0.0f, 65000.0f), 0.0f);
     }
 }
 

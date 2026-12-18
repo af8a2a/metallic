@@ -23,15 +23,27 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e030028ull;
-constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e030029ull;
+constexpr uint64_t kLumenTemporalGatherABI = 0x4c554d454e030038ull;
+constexpr uint64_t kLumenTemporalFastUpdateABI = 0x4c554d454e030039ull;
 constexpr uint64_t kLumenTemporalRoughSpecularABIBit = 0x0000000000100000ull;
-constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03002aull;
-constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03002bull;
+constexpr uint64_t kLumenHistoryFixABI = 0x4c554d454e03003aull;
+constexpr uint64_t kLumenHistoryFixFastUpdateABI = 0x4c554d454e03003bull;
 constexpr uint32_t kLumenTemporalGeomUseSceneDepth = 1u << 0u;
 constexpr uint32_t kLumenTemporalGeomUseMotionVectors = 1u << 1u;
 constexpr uint32_t kHistoryFixMaxDispatchX = 65535u;
 constexpr float kDefaultReflectionMaxRoughness = 0.4f;
+
+uint32_t selectTemporalWaveOpSize(const DeviceCapabilities& caps)
+{
+    if (!caps.computeSubgroupBallotArithmetic) { return 0u; }
+    const uint32_t waveSize = (caps.subgroupSize == 32u || caps.subgroupSize == 64u) ? caps.subgroupSize : 0u;
+    if (waveSize == 0u) { return 0u; }
+    const bool boundsValid = (caps.minSubgroupSize == 0u && caps.maxSubgroupSize == 0u) ||
+        (caps.minSubgroupSize <= waveSize && caps.maxSubgroupSize >= waveSize);
+    const uint32_t requiredSubgroups = 64u / waveSize;
+    if (!boundsValid || caps.maxComputeWorkgroupSubgroups < requiredSubgroups) { return 0u; }
+    return waveSize;
+}
 
 struct LumenTemporalGatherParams {
     ShaderSampledImage indirectDiffuse, position, normal, directColor;
@@ -68,7 +80,9 @@ struct LumenTemporalGatherParams {
     float reflectionMaxRoughness;
     ShaderSampledImage motionVectors;
     uint32_t geometryFlags;
-    uint32_t geomPad0, geomPad1, geomPad2;
+    ShaderSampler historyLinearSampler;
+    ShaderSampler historyPointSampler;
+    uint32_t geomPad2;
 };
 static_assert(sizeof(LumenTemporalGatherParams) == 384 &&
     offsetof(LumenTemporalGatherParams, maxFramesAccumulated) == 240 &&
@@ -87,7 +101,9 @@ static_assert(sizeof(LumenTemporalGatherParams) == 384 &&
     offsetof(LumenTemporalGatherParams, bilateralReflections) == 352 &&
     offsetof(LumenTemporalGatherParams, reflectionMaxRoughness) == 360 &&
     offsetof(LumenTemporalGatherParams, motionVectors) == 364 &&
-    offsetof(LumenTemporalGatherParams, geometryFlags) == 368);
+    offsetof(LumenTemporalGatherParams, geometryFlags) == 368 &&
+    offsetof(LumenTemporalGatherParams, historyLinearSampler) == 372 &&
+    offsetof(LumenTemporalGatherParams, historyPointSampler) == 376);
 
 struct LumenTemporalRoughSpecularParams {
     LumenTemporalGatherParams base;
@@ -117,7 +133,7 @@ struct LumenHistoryFixParams {
     uint32_t useSceneDepth;
     ViewCameraConstants currentCamera;
     float currentJitter[2];
-    uint32_t fixPad0, fixPad1;
+    uint32_t directDispatch, fixPad1;
 };
 static_assert(sizeof(LumenHistoryFixParams) == 240 &&
     offsetof(LumenHistoryFixParams, width) == 48 &&
@@ -180,6 +196,8 @@ public:
         const auto reflMaxRough = properties().value("reflectionMaxRoughness", RenderGraphProperties(kDefaultReflectionMaxRoughness));
         const auto exportRoughSpec = properties().value("exportRoughSpecular", RenderGraphProperties(true));
         const auto exportDiagnostics = properties().value("exportDiagnostics", RenderGraphProperties(true));
+        const auto publishScreen = properties().value("publishScreenTraceHistory", RenderGraphProperties(false));
+        const auto publishTemporal = properties().value("publishTemporalHistory", RenderGraphProperties(false));
         return !ao.is_boolean() || ao != compiledShortRangeAO_ ||
             !dynamic.is_boolean() || dynamic != compiledDynamicReprojection_ ||
             !fast.is_boolean() || fast != compiledFastLightingUpdate_ ||
@@ -198,7 +216,9 @@ public:
             !composeReflections.is_boolean() || composeReflections != compiledComposeReflections_ ||
             !reflMaxRough.is_number() || reflMaxRough.get<float>() != reflectionMaxRoughness_ ||
             !exportRoughSpec.is_boolean() || exportRoughSpec != compiledExportRoughSpecular_ ||
-            !exportDiagnostics.is_boolean() || exportDiagnostics != compiledExportDiagnostics_
+            !exportDiagnostics.is_boolean() || exportDiagnostics != compiledExportDiagnostics_ ||
+            !publishScreen.is_boolean() || publishScreen != compiledPublishScreenTraceHistory_ ||
+            !publishTemporal.is_boolean() || publishTemporal != compiledPublishTemporalHistory_
             ? compile(context, log) : Result<>{};
     }
     Result<> execute(RenderGraphExecutionContext& context) override;
@@ -307,6 +327,8 @@ private:
     bool compiledComposeReflections_ = false;
     bool compiledExportRoughSpecular_ = true;
     bool compiledExportDiagnostics_ = true;
+    bool compiledPublishScreenTraceHistory_ = false;
+    bool compiledPublishTemporalHistory_ = false;
     // The shared manager invalidates its resources during ordinary editor camera
     // motion. Retain this pass's reprojectable history across that event.
     HistoryResourceManager history_;
@@ -406,7 +428,7 @@ RenderPassReflection LumenTemporalGatherPass::reflect(const RenderGraphCompileCo
         activeTiles.extentSourceInput = "normal";
         activeTiles.extentDivisor = 8u;
         reflection.addBufferOutput("historyFixDispatchArgs", "Indirect compute dispatch arguments for HistoryFix")
-            .buffer(3u * sizeof(uint32_t), sizeof(uint32_t)).storageWrite()
+            .buffer(3u * sizeof(uint32_t), sizeof(uint32_t)).storageReadWrite()
             .stageAccess(Access::BufferIndirectRead).transient(RenderGraphInitialization::FullOverwrite);
     }
 
@@ -581,6 +603,8 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     compiledComposeReflections_ = composeReflectionsEnabled();
     compiledExportRoughSpecular_ = exportRoughSpecularEnabled();
     compiledExportDiagnostics_ = exportDiagnosticsEnabled();
+    compiledPublishScreenTraceHistory_ = publishesScreenTraceHistory();
+    compiledPublishTemporalHistory_ = publishesTemporalHistory();
     device_ = context.device;
     const bool ditherHistory = properties().value("stochasticHistoryQuantization", false);
     if (ditherHistory || compiledShortRangeAO_) {
@@ -594,8 +618,11 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     } else {
         blueNoiseScalar_.reset();
     }
-    std::array<SlangMacroDefine, 12> defines{};
+    const uint32_t waveOpSize = selectTemporalWaveOpSize(device_->capabilities());
+    const char* waveOpStr = waveOpSize == 64u ? "64" : (waveOpSize == 32u ? "32" : "0");
+    std::array<SlangMacroDefine, 16> defines{};
     size_t defineCount = 0;
+    defines[defineCount++] = {"METALLIC_LUMEN_TEMPORAL_WAVE_OP_SIZE", waveOpStr};
     if (ditherHistory) { defines[defineCount++] = {"METALLIC_LUMEN_DITHER_HISTORY", "1"}; }
     if (compiledDynamicReprojection_) { defines[defineCount++] = {"METALLIC_LUMEN_DYNAMIC_REPROJECTION", "1"}; }
     if (compiledShortRangeAO_) { defines[defineCount++] = {"METALLIC_LUMEN_SHORT_RANGE_AO", "1"}; }
@@ -604,6 +631,9 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     if (compiledHistoryFix_) { defines[defineCount++] = {"METALLIC_LUMEN_HISTORY_FIX", "1"}; }
     if (compiledNeighborhoodClamp_) { defines[defineCount++] = {"METALLIC_LUMEN_NEIGHBORHOOD_CLAMP", "1"}; }
     if (compiledVarianceGuidedBilateral_) { defines[defineCount++] = {"METALLIC_LUMEN_VARIANCE_BILATERAL", "1"}; }
+    if (compiledVarianceGuidedBilateral_ && compiledRoughSpecular_) {
+        defines[defineCount++] = {"METALLIC_LUMEN_PACKED_ROUGH_SPEC_VARIANCE", "1"};
+    }
     if (compiledComposeReflections_) { defines[defineCount++] = {"METALLIC_LUMEN_COMPOSE_REFLECTIONS", "1"}; }
     if (compiledRoughSpecular_ && compiledExportRoughSpecular_) {
         defines[defineCount++] = {"METALLIC_LUMEN_EXPORT_ROUGH_SPECULAR", "1"};
@@ -612,6 +642,8 @@ Result<> LumenTemporalGatherPass::compile(const RenderGraphCompileContext& conte
     if (compiledHistoryFix_ && !compiledExportDiagnostics_) {
         defines[defineCount++] = {"METALLIC_LUMEN_DIRECT_TO_HISTORY", "1"};
     }
+    if (compiledPublishScreenTraceHistory_) { defines[defineCount++] = {"METALLIC_LUMEN_PUBLISH_SCREEN_TRACE_HISTORY", "1"}; }
+    if (compiledPublishTemporalHistory_) { defines[defineCount++] = {"METALLIC_LUMEN_PUBLISH_TEMPORAL_HISTORY", "1"}; }
     lastContent_.reset();
     celestialMotion_.reset();
     if (auto result = history_.initialize(*device_); !result) { return result; }
@@ -690,13 +722,14 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         .cameraCutSerial = view ? view->frame[3] : 0,
     };
 
+    const bool packedRoughSpecVariance = compiledVarianceGuidedBilateral_ && compiledRoughSpecular_;
     const std::string historyScope = "LumenTemporalGather." + context.passName() + ".";
     const std::array names{historyScope + "diffuse", historyScope + "geometry", historyScope + "shortRangeAO",
         historyScope + "roughSpecular", historyScope + "resolveVariance"};
-    const std::array formats{Format::RGBA16Sfloat, Format::RG32Uint, Format::R32Uint, Format::RGBA16Sfloat,
+    const std::array formats{Format::RGBA16Sfloat, Format::R32Uint, Format::R32Uint, Format::RGBA16Sfloat,
         Format::R16Sfloat};
     const std::array enabledHistories{true, true, compiledShortRangeAO_, compiledRoughSpecular_,
-        compiledVarianceGuidedBilateral_};
+        compiledVarianceGuidedBilateral_ && !packedRoughSpecVariance};
     history_.beginFrame(context.frameIndex());
     const bool historyReset = lastContent_ != content || lastFrame_ + 1 != context.frameIndex() || !view || view->frame[1] == 0 ||
         lumenGlobalSunLightingChanged(previousSunIrradianceMax_, sunIrradianceMax);
@@ -731,11 +764,12 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     const auto previousGeometry = history_.texture(names[1], HistorySlot::Previous);
     const auto previousShortRangeAO = compiledShortRangeAO_ ? history_.texture(names[2], HistorySlot::Previous) : HistoryTextureRef{};
     const auto previousRoughSpecular = compiledRoughSpecular_ ? history_.texture(names[3], HistorySlot::Previous) : HistoryTextureRef{};
-    const auto previousResolveVariance = compiledVarianceGuidedBilateral_ ? history_.texture(names[4], HistorySlot::Previous) : HistoryTextureRef{};
+    const auto previousResolveVariance = (compiledVarianceGuidedBilateral_ && !packedRoughSpecVariance)
+        ? history_.texture(names[4], HistorySlot::Previous) : HistoryTextureRef{};
     const bool historyValid = previousDiffuse.valid && previousGeometry.valid &&
         (!compiledShortRangeAO_ || previousShortRangeAO.valid) &&
         (!compiledRoughSpecular_ || previousRoughSpecular.valid) &&
-        (!compiledVarianceGuidedBilateral_ || previousResolveVariance.valid);
+        (!compiledVarianceGuidedBilateral_ || packedRoughSpecVariance || previousResolveVariance.valid);
 
     auto& commands = context.commandBuffer();
     ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
@@ -774,6 +808,12 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     params.directColor = writer.sampledImageHandle(context.inputTexture("directColor").view());
     params.geometryFlags = (useSceneDepth ? kLumenTemporalGeomUseSceneDepth : 0u) |
         (useMotionVectors ? kLumenTemporalGeomUseMotionVectors : 0u);
+    params.historyLinearSampler = writer.samplerHandle(SamplerDesc{});
+    params.historyPointSampler = writer.samplerHandle(SamplerDesc{
+        .minFilter = SamplerFilter::Nearest,
+        .magFilter = SamplerFilter::Nearest,
+        .mipFilter = SamplerFilter::Nearest,
+    });
     params.previousDiffuse = historyValid ? writer.sampledImageHandle(previousDiffuse.view) : params.indirectDiffuse;
     params.previousGeometry = historyValid ? writer.sampledImageHandle(previousGeometry.view) : ShaderSampledImage{};
     if (compiledExportDiagnostics_) {
@@ -824,14 +864,17 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             {"specular", Access::TextureSampleRead},
         });
     }
+    const uint64_t totalTiles = uint64_t((content.width + 7u) / 8u) * uint64_t((content.height + 7u) / 8u);
+    const bool directHistoryFixDispatch = compiledHistoryFix_ && totalTiles <= kHistoryFixMaxDispatchX;
     if (compiledHistoryFix_) {
         params.historyFinalDiffuse = writer.storageImageHandle(currentDiffuse.view);
-        params.historyFixWorkCount = writer.buffer(context.outputBuffer("historyFixWorkCount").buffer());
+        params.historyFixWorkCount = writer.buffer(
+            (directHistoryFixDispatch ? context.outputBuffer("historyFixDispatchArgs") : context.outputBuffer("historyFixWorkCount")).buffer());
         params.historyFixActiveTiles = writer.buffer(context.outputBuffer("historyFixActiveTiles").buffer());
         params.historyFixNumFrames = std::min(historyFixNumFrames_, maxFramesAccumulated_);
         params.bilateralVarianceThreshold = bilateralVarianceThreshold_;
         uses.insert(uses.end(), {
-            {"historyFixWorkCount", Access::BufferStorageReadWrite},
+            {directHistoryFixDispatch ? "historyFixDispatchArgs" : "historyFixWorkCount", Access::BufferStorageReadWrite},
             {"historyFixActiveTiles", Access::BufferStorageWrite},
         });
         if (!directToHistory) {
@@ -922,17 +965,19 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     }
     HistoryTextureRef currentResolveVariance{};
     if (compiledVarianceGuidedBilateral_) {
-        currentResolveVariance = history_.texture(names[4], HistorySlot::Current);
         params.resolveVariance = writer.sampledImageHandle(context.inputTexture("resolveVariance").view());
-        params.previousResolveVariance = historyValid
-            ? writer.sampledImageHandle(previousResolveVariance.view) : params.resolveVariance;
-        params.currentResolveVariance = writer.storageImageHandle(currentResolveVariance.view);
         uses.push_back({"resolveVariance", Access::TextureSampleRead});
-        uses.push_back({"currentResolveVariance", Access::TextureStorageWrite});
-        textures.push_back(import("currentResolveVariance", currentResolveVariance));
-        if (historyValid) {
-            uses.push_back({"previousResolveVariance", Access::TextureSampleRead});
-            textures.push_back(import("previousResolveVariance", previousResolveVariance));
+        if (!packedRoughSpecVariance) {
+            currentResolveVariance = history_.texture(names[4], HistorySlot::Current);
+            params.previousResolveVariance = historyValid
+                ? writer.sampledImageHandle(previousResolveVariance.view) : params.resolveVariance;
+            params.currentResolveVariance = writer.storageImageHandle(currentResolveVariance.view);
+            uses.push_back({"currentResolveVariance", Access::TextureStorageWrite});
+            textures.push_back(import("currentResolveVariance", currentResolveVariance));
+            if (historyValid) {
+                uses.push_back({"previousResolveVariance", Access::TextureSampleRead});
+                textures.push_back(import("previousResolveVariance", previousResolveVariance));
+            }
         }
     }
     const bool publishScreenHistory = publishesScreenTraceHistory();
@@ -985,7 +1030,10 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
     EncodedParameters encodedHistoryFixCommit{};
     std::vector<RenderGraphStageUse> fixUses;
     std::vector<RenderGraphStageUse> commitUses;
-    const RenderGraphStageUse initFixUses[]{{"historyFixWorkCount", Access::BufferStorageWrite}};
+    const RenderGraphStageUse initFixUses[]{
+        {"historyFixWorkCount", Access::BufferStorageWrite},
+        {"historyFixDispatchArgs", Access::BufferStorageWrite},
+    };
     const RenderGraphStageUse setupFixUses[]{
         {"historyFixWorkCount", Access::BufferStorageRead},
         {"historyFixDispatchArgs", Access::BufferStorageWrite},
@@ -1016,7 +1064,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         fix.historyFixDepthWeightScale = std::max(historyFixDepthWeightScale_, 0.0f);
         fix.bilateralVarianceThreshold = bilateralVarianceThreshold_;
         fix.bilateralStrongVarianceThreshold = bilateralStrongVarianceThreshold_;
-        fix.historyFixWorkCount = params.historyFixWorkCount;
+        fix.historyFixWorkCount = writer.buffer(context.outputBuffer("historyFixWorkCount").buffer());
         fix.historyFixActiveTiles = params.historyFixActiveTiles;
         fix.historyFixDispatchArgs = writer.buffer(context.outputBuffer("historyFixDispatchArgs").buffer());
         fix.maxDispatchX = kHistoryFixMaxDispatchX;
@@ -1025,9 +1073,9 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
         fix.currentCamera = params.currentCamera;
         fix.currentJitter[0] = params.currentJitter[0];
         fix.currentJitter[1] = params.currentJitter[1];
+        fix.directDispatch = directHistoryFixDispatch ? 1u : 0u;
         fixUses = {
             {"historyFixDispatchArgs", Access::BufferIndirectRead},
-            {"historyFixWorkCount", Access::BufferStorageRead},
             {"historyFixActiveTiles", Access::BufferStorageRead},
             {directToHistory ? "currentDiffuse" : "historyFixTempDiffuse", Access::TextureSampleRead},
             {useSceneDepth ? "sceneDepth" : "position", Access::TextureSampleRead}, {"normal", Access::TextureSampleRead},
@@ -1035,14 +1083,19 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             {"color", Access::TextureStorageWrite},
             {directToHistory ? "historyFixTempDiffuse" : "currentDiffuse", Access::TextureStorageWrite},
         };
+        if (!directHistoryFixDispatch) {
+            fixUses.push_back({"historyFixWorkCount", Access::BufferStorageRead});
+        }
         if (directToHistory) {
             commitUses = {
                 {"historyFixDispatchArgs", Access::BufferIndirectRead},
-                {"historyFixWorkCount", Access::BufferStorageRead},
                 {"historyFixActiveTiles", Access::BufferStorageRead},
                 {"historyFixTempDiffuse", Access::TextureSampleRead},
                 {"currentDiffuse", Access::TextureStorageWrite},
             };
+            if (!directHistoryFixDispatch) {
+                commitUses.push_back({"historyFixWorkCount", Access::BufferStorageRead});
+            }
         }
         if (compiledExportDiagnostics_) {
             fixUses.insert(fixUses.end(), {
@@ -1059,7 +1112,7 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
                 {"specular", Access::TextureSampleRead},
             });
         }
-        if (compiledVarianceGuidedBilateral_) {
+        if (compiledVarianceGuidedBilateral_ && !packedRoughSpecVariance) {
             fix.resolveVariance = writer.sampledImageHandle(currentResolveVariance.view);
             fixUses.push_back({"currentResolveVariance", Access::TextureSampleRead});
         }
@@ -1156,10 +1209,12 @@ Result<> LumenTemporalGatherPass::execute(RenderGraphExecutionContext& context)
             return kernel_.dispatch(cmd, *encoded, (params.width + 7u) / 8u, (params.height + 7u) / 8u, 1);
         }});
     if (compiledHistoryFix_) {
-        stages.push_back({"Set up history fix dispatch", setupFixUses,
-            [&](CommandBuffer& cmd) {
-                return historyFixSetupArgsKernel_.dispatch(cmd, encodedHistoryFix, 1u, 1u, 1u);
-            }});
+        if (!directHistoryFixDispatch) {
+            stages.push_back({"Set up history fix dispatch", setupFixUses,
+                [&](CommandBuffer& cmd) {
+                    return historyFixSetupArgsKernel_.dispatch(cmd, encodedHistoryFix, 1u, 1u, 1u);
+                }});
+        }
         stages.push_back({"Fix disoccluded lighting history", fixUses,
             [&](CommandBuffer& cmd) -> Result<> {
                 const auto dispatch = context.outputBuffer("historyFixDispatchArgs").buffer()->slice(
