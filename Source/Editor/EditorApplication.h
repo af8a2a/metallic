@@ -452,7 +452,9 @@ private:
         std::unique_ptr<render::TextureView> view;
         render::ResourceState state = render::ResourceState::Undefined;
     };
-    std::vector<DisplayComposition> displayCompositions_;
+    // Single offscreen HDR10_PQ composition texture reused sequentially on the
+    // graphics queue before encoding into the acquired swapchain image.
+    DisplayComposition displayComposition_;
     static constexpr uint32_t kFrameSlotCount = 2;
     struct FrameSlot {
         explicit FrameSlot(uint32_t index) : context(index) {}

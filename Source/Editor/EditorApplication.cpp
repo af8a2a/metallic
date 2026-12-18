@@ -1792,17 +1792,15 @@ bool EditorApplication::createOrResizeSwapchain(uint32_t width, uint32_t height)
     swapchainOutOfDate_ = false;
     displayOutput_.mode = swapchain_->outputMode();
     if (displayOutput_.mode == render::DisplayOutputMode::HDR10_PQ) {
-        displayCompositions_.resize(swapchain_->imageCount());
-        for (auto& composition : displayCompositions_) {
-            result = device_->createTexture({.type = render::TextureType::Texture2D,
-                .usage = render::TextureUsageBits::ColorAttachment | render::TextureUsageBits::Sampled,
-                .format = render::Format::RGBA16Sfloat, .width = swapchainWidth_, .height = swapchainHeight_})
-                .transform([&](auto value) { composition.texture = std::move(value); });
-            if (!result) { return false; }
-            result = device_->createTextureView(*composition.texture, {})
-                .transform([&](auto value) { composition.view = std::move(value); });
-            if (!result) { return false; }
-        }
+        displayComposition_ = {};
+        result = device_->createTexture({.type = render::TextureType::Texture2D,
+            .usage = render::TextureUsageBits::ColorAttachment | render::TextureUsageBits::Sampled,
+            .format = render::Format::RGBA16Sfloat, .width = swapchainWidth_, .height = swapchainHeight_})
+            .transform([&](auto value) { displayComposition_.texture = std::move(value); });
+        if (!result) { return false; }
+        result = device_->createTextureView(*displayComposition_.texture, {})
+            .transform([&](auto value) { displayComposition_.view = std::move(value); });
+        if (!result) { return false; }
     }
     if (displayOutput_ != previousOutput) { renderGraph_.markDirty(); }
 
@@ -1829,7 +1827,7 @@ void EditorApplication::logDisplayOutput() const
 
 void EditorApplication::destroySwapchainResources()
 {
-    displayCompositions_.clear();
+    displayComposition_ = {};
     swapchainImageViews_.clear();
     swapchainImageStates_.clear();
     renderFinishedSemaphores_.clear();
@@ -2789,7 +2787,7 @@ bool EditorApplication::renderVulkanFrame(bool renderMainViewport)
         }
 
         const bool pqOutput = displayOutput_.mode == render::DisplayOutputMode::HDR10_PQ;
-        auto* composition = pqOutput ? &displayCompositions_[imageIndex] : nullptr;
+        auto* composition = pqOutput ? &displayComposition_ : nullptr;
         render::TextureBarrierDesc toColor{
             .texture = composition ? composition->texture.get() : swapchainTexture,
             .oldLayout = metallic::render::textureLayoutForResourceState(composition ? composition->state : swapchainImageStates_[imageIndex]),

@@ -102,14 +102,22 @@ struct MeshletStreamGPUCLASPool::Impl {
     bool initialized = false, sparse = false, allocationPressure = false;
     struct DynamicRingSlot {
         std::unique_ptr<Buffer> storage;
-        std::unique_ptr<Buffer> scratch;
         std::unique_ptr<Buffer> buildInfos;
-        std::unique_ptr<Buffer> dstAddresses;
         uint32_t clusterCapacity = 0;
-        uint64_t scratchOffset = 0;
+    };
+    struct DynamicBuildState {
+        GPUCompletionPoint lastAcceptedCompletion;
+        bool scratchInitialized = false;
     };
     std::array<DynamicRingSlot, 3> dynamicSlots;
     uint32_t dynamicSlotCursor = 0;
+    // Shared single Device scratch and destination-address staging for dynamic
+    // CLAS builds; cross-frame ordering is enforced via addCommandDependency + barriers.
+    std::shared_ptr<Buffer> dynamicScratch;
+    std::shared_ptr<Buffer> dynamicDstAddresses;
+    uint64_t dynamicScratchOffset = 0;
+    uint32_t dynamicScratchCapacity = 0;
+    std::shared_ptr<DynamicBuildState> dynamicBuildState = std::make_shared<DynamicBuildState>();
     uint64_t triangleBuildInfoSize = 0;
     uint64_t scratchAlignment = 256;
     std::string error;
@@ -632,12 +640,26 @@ Result<> MeshletStreamGPUCLASPool::cmdRebuildDynamicPages(
     }
     if (totalClusters == 0) { return {}; }
 
-    // 2. Ensure a 3-frame ring slot has sufficient dynamic CLAS storage & scratch
+    // 2. Ensure per-frame-in-flight dynamic CLAS storage + HostUpload buildInfos
+    //    and a single shared Device scratch + dstAddresses backing.
     auto& slot = p.dynamicSlots[p.dynamicSlotCursor % p.dynamicSlots.size()];
-    ++p.dynamicSlotCursor;
-    if (slot.clusterCapacity < totalClusters || !slot.storage || !slot.scratch || !slot.buildInfos || !slot.dstAddresses) {
+    if (slot.clusterCapacity < totalClusters || !slot.storage || !slot.buildInfos) {
         const uint32_t newCap = std::max(totalClusters, std::max(slot.clusterCapacity * 2u, 256u));
         const uint64_t storageBytes = aligned(uint64_t(newCap) * p.stride, std::max<uint64_t>(p.alignment, 256u));
+        auto createResult = p.buffer(storageBytes, MemoryLocation::Device, slot.storage, kArenaUsage, MemoryBudgetDomain::CLAS);
+        if (createResult) {
+            createResult = p.buffer(uint64_t(newCap) * p.triangleBuildInfoSize, MemoryLocation::HostUpload, slot.buildInfos,
+                BufferUsageBits::AccelerationStructureBuildInput | BufferUsageBits::ShaderDeviceAddress | BufferUsageBits::Storage,
+                MemoryBudgetDomain::CLASScratch);
+        }
+        if (!createResult) {
+            log = "Dynamic CLAS ring buffer allocation failed";
+            return createResult;
+        }
+        slot.clusterCapacity = newCap;
+    }
+    if (p.dynamicScratchCapacity < totalClusters || !p.dynamicScratch || !p.dynamicDstAddresses) {
+        const uint32_t newCap = std::max(totalClusters, std::max(p.dynamicScratchCapacity * 2u, 256u));
         auto sizes = p.device->queryClusterAccelerationStructureTriangleBuildSizes(ClusterAccelerationStructureTriangleBuildSizesDesc{
             .maxClusterTriangleCount = p.asset->maxClusterTriangles(),
             .maxClusterVertexCount = p.asset->maxClusterVertices(),
@@ -654,29 +676,27 @@ Result<> MeshletStreamGPUCLASPool::cmdRebuildDynamicPages(
             return std::unexpected(sizes.error());
         }
         const uint64_t scratchBytes = sizes->buildScratchSize + p.scratchAlignment;
-        auto createResult = p.buffer(storageBytes, MemoryLocation::Device, slot.storage, kArenaUsage, MemoryBudgetDomain::CLAS);
+        std::unique_ptr<Buffer> nextScratch;
+        std::unique_ptr<Buffer> nextDstAddresses;
+        auto createResult = p.buffer(scratchBytes, MemoryLocation::Device, nextScratch,
+            BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress, MemoryBudgetDomain::CLASScratch);
         if (createResult) {
-            createResult = p.buffer(scratchBytes, MemoryLocation::Device, slot.scratch,
-                BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress, MemoryBudgetDomain::CLASScratch);
-        }
-        if (createResult) {
-            createResult = p.buffer(uint64_t(newCap) * p.triangleBuildInfoSize, MemoryLocation::HostUpload, slot.buildInfos,
-                BufferUsageBits::AccelerationStructureBuildInput | BufferUsageBits::ShaderDeviceAddress | BufferUsageBits::Storage,
-                MemoryBudgetDomain::CLASScratch);
-        }
-        if (createResult) {
-            createResult = p.buffer(uint64_t(newCap) * sizeof(uint64_t), MemoryLocation::Device, slot.dstAddresses,
+            createResult = p.buffer(uint64_t(newCap) * sizeof(uint64_t), MemoryLocation::Device, nextDstAddresses,
                 BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress | BufferUsageBits::TransferSource,
                 MemoryBudgetDomain::CLASScratch);
         }
         if (!createResult) {
-            log = "Dynamic CLAS ring buffer allocation failed";
+            log = "Dynamic CLAS shared scratch allocation failed";
             return createResult;
         }
-        const uint64_t rawAddr = slot.scratch->deviceAddress();
-        slot.scratchOffset = aligned(rawAddr, p.scratchAlignment) - rawAddr;
-        slot.clusterCapacity = newCap;
+        const uint64_t rawAddr = nextScratch->deviceAddress();
+        p.dynamicScratchOffset = aligned(rawAddr, p.scratchAlignment) - rawAddr;
+        p.dynamicScratch = std::shared_ptr<Buffer>(std::move(nextScratch));
+        p.dynamicDstAddresses = std::shared_ptr<Buffer>(std::move(nextDstAddresses));
+        p.dynamicScratchCapacity = newCap;
+        p.dynamicBuildState->scratchInitialized = false;
     }
+    ++p.dynamicSlotCursor;
 
     // 3. Build ClusterAccelerationStructureTriangleBuildInfo array pointing into slot.storage
     buildInfos.reserve(totalClusters);
@@ -715,14 +735,45 @@ Result<> MeshletStreamGPUCLASPool::cmdRebuildDynamicPages(
         }
     }
 
-    // 4. Retain resources & record triangle CLAS rebuild directly into slot.storage
+    // 4. Retain resources, enforce cross-frame scratch ordering, & record triangle CLAS rebuild
     if (auto r = p.retain(cmd); !r) { return r; }
-    for (Buffer* buf : {slot.storage.get(), slot.scratch.get(), slot.buildInfos.get(), slot.dstAddresses.get(), &geometry}) {
+    for (Buffer* buf : {slot.storage.get(), slot.buildInfos.get(), &geometry}) {
         if (auto r = cmd.retainResource(buf->retainAllocation()); !r) { return r; }
     }
-    auto scratchSlice = slot.scratch->slice({slot.scratchOffset});
+    if (auto r = cmd.retainResource(p.dynamicScratch); !r) { return r; }
+    if (auto r = cmd.retainResource(p.dynamicDstAddresses); !r) { return r; }
+
+    auto dynamicState = p.dynamicBuildState;
+    const bool previousScratchInitialized = dynamicState->scratchInitialized;
+    RenderFrameContext* frame = RenderFrameContext::from(cmd);
+    const GPUCompletionPoint currentCompletion = frame != nullptr ? frame->completion() : GPUCompletionPoint{};
+    if (currentCompletion.valid() &&
+        dynamicState->lastAcceptedCompletion.valid() &&
+        dynamicState->lastAcceptedCompletion.isSubmitted() &&
+        !dynamicState->lastAcceptedCompletion.isCancelled() &&
+        !dynamicState->lastAcceptedCompletion.isComplete() &&
+        !dynamicState->lastAcceptedCompletion.sameSubmission(currentCompletion)) {
+        if (auto r = addCommandDependency(cmd, dynamicState->lastAcceptedCompletion); !r) { return r; }
+    }
+    auto dynamicTx = std::make_shared<SubmissionTransaction>(
+        [dynamicState, currentCompletion]() {
+            if (currentCompletion.valid()) {
+                dynamicState->lastAcceptedCompletion = currentCompletion;
+            }
+        },
+        [dynamicState, previousScratchInitialized]() {
+            dynamicState->scratchInitialized = previousScratchInitialized;
+        });
+    if (auto r = cmd.addSubmissionTransaction(dynamicTx); !r) { return r; }
+
+    const ResourceState scratchBefore = previousScratchInitialized ? ResourceState::General : ResourceState::Undefined;
+    for (Buffer* buf : {p.dynamicScratch.get(), p.dynamicDstAddresses.get()}) {
+        if (auto r = barrier(cmd, *buf, scratchBefore, ResourceState::General); !r) { return r; }
+    }
+
+    auto scratchSlice = p.dynamicScratch->slice({p.dynamicScratchOffset});
     auto infosSlice = slot.buildInfos->slice();
-    auto dstAddrSlice = slot.dstAddresses->slice();
+    auto dstAddrSlice = p.dynamicDstAddresses->slice();
     if (!scratchSlice || !infosSlice || !dstAddrSlice) { return makeError(Error::InvalidArgument); }
 
     auto result = cmd.buildClusterAccelerationStructureTriangles(ClusterAccelerationStructureTriangleBuildDesc{
@@ -741,6 +792,7 @@ Result<> MeshletStreamGPUCLASPool::cmdRebuildDynamicPages(
         log = std::string("Dynamic CLAS triangle build failed: ") + resultToString(result);
         return result;
     }
+    dynamicState->scratchInitialized = true;
 
     // 5. Publish updated cluster addresses & bumped pageTable generations so BLAS/TLAS refresh this frame
     ++p.counters.publicationRevision;

@@ -41,7 +41,6 @@ constexpr uint64_t kLumenReflectionTemporalTiledABI = 0x4c554d454e060013ull;
 constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070012ull;
 constexpr uint64_t kLumenReflectionBilateralTiledABI = 0x4c554d454e070013ull;
 constexpr uint64_t kLumenReflectionCompositeABI = 0x4c554d454e080002ull;
-constexpr uint32_t kFastStateRingSize = 4u;
 constexpr uint32_t kReflectionFlagUseSceneDepth = 1u << 0u;
 constexpr uint32_t kReflectionFlagFastPath = 1u << 1u;
 constexpr uint32_t kReflectionTemporalUseSceneDepth = 1u << 0u;
@@ -523,10 +522,10 @@ private:
     bool fastHardwarePath() const { return optionEnabled("fastHardwarePath"); }
     Result<> compileClassifiedTracing(const std::vector<SlangMacroDefine>& traceDefines, std::string& log);
     Result<> compileFastHardwarePath(const std::vector<SlangMacroDefine>& traceDefines, std::string& log);
-    Result<> ensureFastStateBuffer(uint32_t slot, uint32_t requiredWords)
+    Result<> ensureFastStateBuffer(uint32_t requiredWords)
     {
         const uint32_t allocWords = std::max(requiredWords, 64u);
-        if (fastState_[slot] && fastStateWords_[slot] >= allocWords) {
+        if (fastState_ && fastStateWords_ >= allocWords) {
             return {};
         }
         auto buf = device_->createBuffer({
@@ -538,11 +537,16 @@ private:
         if (!buf || !*buf) {
             return makeError(buf ? Error::Failure : buf.error());
         }
-        fastState_[slot] = std::shared_ptr<Buffer>(std::move(*buf));
-        fastStateWords_[slot] = allocWords;
-        fastStateZeroed_[slot] = false;
+        fastState_ = std::shared_ptr<Buffer>(std::move(*buf));
+        fastStateWords_ = allocWords;
+        fastStateControl_->zeroed = false;
         return {};
     }
+
+    struct FastStateControl {
+        GPUCompletionPoint lastAcceptedCompletion;
+        bool zeroed = false;
+    };
 
     Device* device_ = nullptr;
     std::unique_ptr<TextureView> blueNoise_;
@@ -558,9 +562,9 @@ private:
     ComputeKernel temporal_;
     ComputeKernel bilateral_;
     ComputeKernel composite_;
-    std::array<std::shared_ptr<Buffer>, kFastStateRingSize> fastState_{};
-    std::array<uint32_t, kFastStateRingSize> fastStateWords_{};
-    std::array<bool, kFastStateRingSize> fastStateZeroed_{};
+    std::shared_ptr<Buffer> fastState_;
+    uint32_t fastStateWords_ = 0u;
+    std::shared_ptr<FastStateControl> fastStateControl_ = std::make_shared<FastStateControl>();
     MeshDistanceFieldGPU meshFields_;
     LumenMeshSDFGrid meshGrid_;
     float maxTraceDistance_ = 200.0f;
@@ -797,9 +801,9 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
         log = "Lumen Reflection fastHardwarePath requires hardwareRayTracing, classifiedTracing, traceOnly, and no detailTracing or dedicated-ray diagnostics";
         return makeError(Error::InvalidArgument);
     }
-    fastState_.fill(nullptr);
-    fastStateWords_.fill(0u);
-    fastStateZeroed_.fill(false);
+    fastState_.reset();
+    fastStateWords_ = 0u;
+    fastStateControl_ = std::make_shared<FastStateControl>();
     const auto hwBackend = parseLumenHardwareTraceBackendProperty(properties(), log);
     if (!hwBackend) { return makeError(hwBackend.error()); }
     const auto hwPosFetch = parseLumenHardwarePositionFetchProperty(properties(), log);
@@ -1631,14 +1635,33 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     Result<> result;
     if (fastHardwarePath_) {
         const auto work = [&](const char* name) { return writer.buffer(context.outputBuffer(name).buffer()); };
-        const uint32_t fastSlot = static_cast<uint32_t>(frameIndex % kFastStateRingSize);
         const uint32_t traceTilesX = (groupsX + 1u) / 2u;
         const uint32_t traceTilesY = (groupsY + 1u) / 2u;
         const uint32_t requiredFastWords = 3u + (half ? (traceTilesX * traceTilesY) : 0u);
-        if (auto r = ensureFastStateBuffer(fastSlot, requiredFastWords); !r) { return r; }
-        const auto& fastBuf = fastState_[fastSlot];
+        if (auto r = ensureFastStateBuffer(requiredFastWords); !r) { return r; }
+        const auto& fastBuf = fastState_;
         if (auto r = commands.retainResource(fastBuf); !r) { return r; }
-        const bool needFastInit = !fastStateZeroed_[fastSlot] || fastFrameGen == 1u;
+        auto fastCtrl = fastStateControl_;
+        const bool previousFastZeroed = fastCtrl->zeroed;
+        RenderFrameContext* fastFrame = RenderFrameContext::from(commands);
+        const GPUCompletionPoint fastCompletion = fastFrame != nullptr ? fastFrame->completion() : GPUCompletionPoint{};
+        if (fastCompletion.valid() &&
+            fastCtrl->lastAcceptedCompletion.valid() &&
+            fastCtrl->lastAcceptedCompletion.isSubmitted() &&
+            !fastCtrl->lastAcceptedCompletion.isCancelled() &&
+            !fastCtrl->lastAcceptedCompletion.isComplete() &&
+            !fastCtrl->lastAcceptedCompletion.sameSubmission(fastCompletion)) {
+            if (auto r = addCommandDependency(commands, fastCtrl->lastAcceptedCompletion); !r) { return r; }
+        }
+        auto fastTx = std::make_shared<SubmissionTransaction>(
+            [fastCtrl, fastCompletion]() {
+                if (fastCompletion.valid()) { fastCtrl->lastAcceptedCompletion = fastCompletion; }
+            },
+            [fastCtrl, previousFastZeroed]() {
+                fastCtrl->zeroed = previousFastZeroed;
+            });
+        if (auto r = commands.addSubmissionTransaction(fastTx); !r) { return r; }
+        const bool needFastInit = !previousFastZeroed || fastFrameGen == 1u;
         auto fastSlice = fastBuf->slice();
         if (!fastSlice) { return makeError(fastSlice.error()); }
         std::vector<RenderGraphBufferImport> bufferImports{
@@ -1673,7 +1696,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             .sceneDepth = parameters.sceneDepth,
             .useSceneDepth = useSceneDepth ? 1u : 0u,
             .frameGen = fastFrameGen,
-            .fastStateWords = fastStateWords_[fastSlot],
+            .fastStateWords = fastStateWords_,
             .fastState = fastStateHandle,
             .traceActiveTiles = traceActiveHandle,
             .outputBilateralReflections = bilateralParams.bilateralReflections,
@@ -1739,7 +1762,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
 
         std::vector<RenderGraphStageUse> initFastUses{{"reflectionFastState", write}};
         if (needFastInit) {
-            const uint32_t initGroups = (fastStateWords_[fastSlot] + 63u) / 64u;
+            const uint32_t initGroups = (fastStateWords_ + 63u) / 64u;
             stages.push_back({"Initialize fast reflection state", initFastUses,
                 [this, encodedInit = *fastSchedule, initGroups](CommandBuffer& cmd) {
                     return fastInit_.dispatch(cmd, encodedInit, initGroups, 1u);
@@ -1830,7 +1853,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         });
         result = context.executeStages(stages, bufferImports, textures);
         if (result && needFastInit) {
-            fastStateZeroed_[fastSlot] = true;
+            fastCtrl->zeroed = true;
         }
     } else if (optionEnabled("classifiedTracing")) {
         const auto work = [&](const char* name) { return writer.buffer(context.outputBuffer(name).buffer()); };

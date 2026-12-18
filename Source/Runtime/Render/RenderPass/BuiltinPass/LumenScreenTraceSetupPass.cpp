@@ -28,7 +28,6 @@ constexpr uint64_t kTailReduceABI = 0x4c554d454e020007ull;
 constexpr uint32_t kMaxClosestHZBMips = 12u;
 constexpr uint32_t kSpdTileMips0Extent = 32u;
 constexpr uint32_t kMaxInlineSpdTilesPerAxis = 64u;
-constexpr uint32_t kSpdScratchRingSize = 4u;
 constexpr uint32_t kScreenTraceExtraDepthBit = 0x10000u;
 constexpr SamplerDesc kPointClampSampler{
     .minFilter = SamplerFilter::Nearest,
@@ -167,9 +166,9 @@ private:
         return &cachedMipViews_.back().views;
     }
 
-    Result<> ensureSpdScratchBuffers(uint32_t slot, uint64_t requiredBytes)
+    Result<> ensureSpdScratchBuffer(uint64_t requiredBytes)
     {
-        if (spdScratch_[slot] && spdScratch_[slot]->desc().size >= requiredBytes) {
+        if (spdScratch_ && spdScratch_->desc().size >= requiredBytes) {
             return {};
         }
         const uint64_t allocBytes = std::max<uint64_t>(requiredBytes,
@@ -183,10 +182,15 @@ private:
         if (!buf || !*buf) {
             return makeError(buf ? Error::Failure : buf.error());
         }
-        spdScratch_[slot] = std::shared_ptr<Buffer>(std::move(*buf));
-        spdScratchZeroed_[slot] = false;
+        spdScratch_ = std::shared_ptr<Buffer>(std::move(*buf));
+        spdScratchControl_->zeroed = false;
         return {};
     }
+
+    struct SpdScratchControl {
+        GPUCompletionPoint lastAcceptedCompletion;
+        bool zeroed = false;
+    };
 
     Device* device_ = nullptr;
     HistoryResourceManager history_;
@@ -196,8 +200,8 @@ private:
     uint64_t previousGeometryTransformRevision_ = 0;
     float previousSunIrradianceMax_ = 0.0f;
     ComputeKernel snapshot_, spd_, tailReduce_;
-    std::array<std::shared_ptr<Buffer>, kSpdScratchRingSize> spdScratch_{};
-    std::array<bool, kSpdScratchRingSize> spdScratchZeroed_{};
+    std::shared_ptr<Buffer> spdScratch_;
+    std::shared_ptr<SpdScratchControl> spdScratchControl_ = std::make_shared<SpdScratchControl>();
     std::shared_ptr<Buffer> spdZeroReset_;
     std::vector<CachedHzbMipViews> cachedMipViews_;
 };
@@ -290,8 +294,8 @@ Result<> LumenScreenTraceSetupPass::compile(const RenderGraphCompileContext& con
     previousFrame_ = 0;
     previousContent_ = {};
     cachedMipViews_.clear();
-    spdScratch_.fill(nullptr);
-    spdScratchZeroed_.fill(false);
+    spdScratch_.reset();
+    spdScratchControl_ = std::make_shared<SpdScratchControl>();
 
     auto zeroBuf = device_->createBuffer({
         .size = sizeof(uint32_t),
@@ -433,15 +437,36 @@ Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context
     const bool needsTail = layout.mipCount > 6u;
     const bool runInlineTail = needsTail &&
         tileCount[0] <= kMaxInlineSpdTilesPerAxis && tileCount[1] <= kMaxInlineSpdTilesPerAxis;
-    const uint32_t scratchSlot = static_cast<uint32_t>(context.frameIndex() % kSpdScratchRingSize);
     const uint64_t tileElements = uint64_t(tileCount[0]) * tileCount[1];
     const uint64_t requiredScratchBytes = runInlineTail
         ? (1ull + tileElements) * sizeof(uint32_t)
         : (1ull + tileElements * 2ull) * sizeof(uint32_t);
-    if (auto r = ensureSpdScratchBuffers(scratchSlot, requiredScratchBytes); !r) { return r; }
-    const auto& scratchBuf = spdScratch_[scratchSlot];
+    if (auto r = ensureSpdScratchBuffer(requiredScratchBytes); !r) { return r; }
+    const auto& scratchBuf = spdScratch_;
     if (auto r = commands.retainResource(scratchBuf); !r) { return r; }
     if (auto r = commands.retainResource(spdZeroReset_); !r) { return r; }
+    auto scratchCtrl = spdScratchControl_;
+    const bool previousScratchZeroed = scratchCtrl->zeroed;
+    if (needsTail) {
+        RenderFrameContext* scratchFrame = RenderFrameContext::from(commands);
+        const GPUCompletionPoint scratchCompletion = scratchFrame != nullptr ? scratchFrame->completion() : GPUCompletionPoint{};
+        if (scratchCompletion.valid() &&
+            scratchCtrl->lastAcceptedCompletion.valid() &&
+            scratchCtrl->lastAcceptedCompletion.isSubmitted() &&
+            !scratchCtrl->lastAcceptedCompletion.isCancelled() &&
+            !scratchCtrl->lastAcceptedCompletion.isComplete() &&
+            !scratchCtrl->lastAcceptedCompletion.sameSubmission(scratchCompletion)) {
+            if (auto r = addCommandDependency(commands, scratchCtrl->lastAcceptedCompletion); !r) { return r; }
+        }
+        auto scratchTx = std::make_shared<SubmissionTransaction>(
+            [scratchCtrl, scratchCompletion]() {
+                if (scratchCompletion.valid()) { scratchCtrl->lastAcceptedCompletion = scratchCompletion; }
+            },
+            [scratchCtrl, previousScratchZeroed]() {
+                scratchCtrl->zeroed = previousScratchZeroed;
+            });
+        if (auto r = commands.addSubmissionTransaction(scratchTx); !r) { return r; }
+    }
 
     using Access = RenderGraphResourceAccess;
     std::vector<RenderGraphStage> stages;
@@ -452,8 +477,8 @@ Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context
     const ShaderSampledImage extraDepthHandle = hasExtraDepth
         ? writer.sampledImageHandle(extraDepth.view()) : depthHandle;
 
-    // Stage 0 (optional, first 4 frames only): zero-initialize the SPD atomic counter slot.
-    const bool initCounter = needsTail && !spdScratchZeroed_[scratchSlot];
+    // Stage 0 (optional, first frame only): zero-initialize the SPD atomic counter slot.
+    const bool initCounter = needsTail && !previousScratchZeroed;
     if (needsTail) {
         auto scratchSlice = scratchBuf->slice();
         if (!scratchSlice) { return makeError(scratchSlice.error()); }
@@ -598,7 +623,7 @@ Result<> LumenScreenTraceSetupPass::execute(RenderGraphExecutionContext& context
 
     if (auto result = context.executeStages(stages, bufferImports, textures); !result) { return result; }
     if (initCounter) {
-        spdScratchZeroed_[scratchSlot] = true;
+        scratchCtrl->zeroed = true;
     }
     if (!zeroCopy) {
         for (const auto& name : historyNames_) {
