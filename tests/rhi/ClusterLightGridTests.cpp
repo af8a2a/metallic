@@ -357,6 +357,128 @@ public:
         return RHITestResult::pass();
     }
 
+    RHITestResult verifyOverlappedDeviceReuse(render::ClusterLightGrid& grid, render::GPUScene& scene,
+        render::GPUSceneViewId view, const render::ClusterLightGridDesc& desc)
+    {
+        std::unique_ptr<render::Semaphore> gate;
+        GRID_CHECK(device_->createSemaphore({.initialValue = 0}).transform([&](auto s) { gate = std::move(s); }));
+        struct GateGuard {
+            render::Semaphore* sem = nullptr;
+            render::Queue* queue = nullptr;
+            ~GateGuard()
+            {
+                if (sem != nullptr && sem->currentValue() < 1) { (void)sem->signal(1); }
+                if (queue != nullptr) { (void)queue->waitIdle(); }
+            }
+        } gateGuard{gate.get(), queue_};
+
+        std::unique_ptr<render::CommandPool> secondPool;
+        std::unique_ptr<render::CommandBuffer> secondCommands;
+        GRID_CHECK(device_->createCommandPool(*queue_).transform([&](auto v) { secondPool = std::move(v); }));
+        GRID_CHECK(secondPool->createCommandBuffer().transform([&](auto v) { secondCommands = std::move(v); }));
+
+        const uint64_t cellBytes = sizeof(render::ClusterLightGridCell);
+        std::unique_ptr<render::Buffer> readback0, readback1;
+        GRID_CHECK(device_->createBuffer({.size = cellBytes,
+            .usage = render::BufferUsageBits::TransferDestination,
+            .memoryLocation = render::MemoryLocation::HostReadback}).transform([&](auto v) { readback0 = std::move(v); }));
+        GRID_CHECK(device_->createBuffer({.size = cellBytes,
+            .usage = render::BufferUsageBits::TransferDestination,
+            .memoryLocation = render::MemoryLocation::HostReadback}).transform([&](auto v) { readback1 = std::move(v); }));
+
+        auto copyCell0 = [&](render::CommandBuffer& cmd, render::Buffer* cells, render::Buffer* dst) -> RHITestResult {
+            const std::array toCopy{
+                render::BufferBarrierDesc{
+                    .buffer = cells,
+                    .before = {render::PipelineStageBits::AllCommands, render::AccessBits::ShaderRead},
+                    .after = {render::PipelineStageBits::Transfer, render::AccessBits::TransferRead},
+                },
+                render::BufferBarrierDesc{
+                    .buffer = dst,
+                    .before = {},
+                    .after = {render::PipelineStageBits::Transfer, render::AccessBits::TransferWrite},
+                },
+            };
+            GRID_CHECK(cmd.synchronize({.buffers = toCopy}));
+            auto srcSlice = cells->slice({0, cellBytes});
+            auto dstSlice = dst->slice({0, cellBytes});
+            GRID_CHECK(srcSlice && dstSlice);
+            GRID_CHECK(cmd.copyBuffer(*srcSlice, *dstSlice));
+            const render::BufferBarrierDesc restore{
+                .buffer = cells,
+                .before = {render::PipelineStageBits::Transfer, render::AccessBits::TransferRead},
+                .after = {render::PipelineStageBits::AllCommands, render::AccessBits::ShaderRead},
+            };
+            GRID_CHECK(cmd.synchronize({.buffers = {&restore, 1}}));
+            return RHITestResult::pass();
+        };
+
+        // Frame 0 (slot 0): 2 lights, held in flight behind `gate`.
+        std::vector<scene::PunctualLight> twoLights(2, makeGridLight("point", float3(0.0f, 0.0f, -5.0f), 1.0));
+        GRID_CHECK(scene.syncLights({}, twoLights));
+        GRID_CHECK(scene.prepareView(view, 0, {.width = desc.width, .height = desc.height}));
+        GRID_CHECK(frames_[0]->begin(nextFrame_++));
+        GRID_CHECK(pool_->reset());
+        GRID_CHECK(commands_->begin(frames_[0]->submissionContext()));
+        GRID_CHECK(host_.beginFrame(nextFrame_ - 1, 0, nullptr, log_, frames_[0].get()));
+        GRID_CHECK(grid.record(*device_, *commands_, host_, scene, view, 0, desc, log_));
+        GRID_CHECK(grid.snapshot(scene) != nullptr && grid.snapshot(scene)->valid());
+        const auto snap0 = *grid.snapshot(scene);
+        if (auto copied = copyCell0(*commands_, snap0.cells, readback0.get()); !copied.passed) { return copied; }
+        GRID_CHECK(commands_->end());
+        host_.endFrame();
+        render::CommandBuffer* sub0[] = {commands_.get()};
+        const render::SemaphoreSubmitDesc waitGate{
+            .semaphore = gate.get(), .value = 1, .stages = render::PipelineStageBits::AllCommands};
+        GRID_CHECK(tracker_.submit({
+            .waitSemaphores = {&waitGate, 1},
+            .commandBuffers = {sub0, 1},
+        }, *frames_[0]));
+        GRID_CHECK(!frames_[0]->completion().isComplete());
+
+        // Frame 1 (slot 1): 5 lights recorded while Frame 0 is still in flight.
+        // Device cells/indices must be shared in-place; HostUpload buffers must stay isolated.
+        std::vector<scene::PunctualLight> fiveLights(5, makeGridLight("point", float3(0.0f, 0.0f, -5.0f), 1.0));
+        GRID_CHECK(scene.syncLights({}, fiveLights));
+        GRID_CHECK(scene.prepareView(view, 1, {.width = desc.width, .height = desc.height}));
+        GRID_CHECK(frames_[1]->begin(nextFrame_++));
+        GRID_CHECK(secondPool->reset());
+        GRID_CHECK(secondCommands->begin(frames_[1]->submissionContext()));
+        GRID_CHECK(host_.beginFrame(nextFrame_ - 1, 1, nullptr, log_, frames_[1].get()));
+        GRID_CHECK(grid.record(*device_, *secondCommands, host_, scene, view, 1, desc, log_));
+        GRID_CHECK(grid.snapshot(scene) != nullptr && grid.snapshot(scene)->valid());
+        const auto snap1 = *grid.snapshot(scene);
+        GRID_CHECK(snap1.cells == snap0.cells);
+        GRID_CHECK(snap1.lightIndices == snap0.lightIndices);
+        GRID_CHECK(snap1.parameters != snap0.parameters);
+        GRID_CHECK(snap1.lights != snap0.lights);
+        GRID_CHECK(snap1.candidates != snap0.candidates);
+        if (auto copied = copyCell0(*secondCommands, snap1.cells, readback1.get()); !copied.passed) { return copied; }
+        GRID_CHECK(secondCommands->end());
+        host_.endFrame();
+        render::CommandBuffer* sub1[] = {secondCommands.get()};
+        GRID_CHECK(tracker_.submit({.commandBuffers = {sub1, 1}}, *frames_[1]));
+
+        GRID_CHECK(gate->signal(1));
+        GRID_CHECK(frames_[0]->wait(10'000'000'000ull));
+        GRID_CHECK(frames_[1]->wait(10'000'000'000ull));
+
+        render::ClusterLightGridCell cell0{}, cell1{};
+        readback0->invalidate();
+        const void* mapped0 = readback0->map();
+        GRID_CHECK(mapped0 != nullptr);
+        std::memcpy(&cell0, mapped0, sizeof(cell0));
+        readback0->unmap();
+        readback1->invalidate();
+        const void* mapped1 = readback1->map();
+        GRID_CHECK(mapped1 != nullptr);
+        std::memcpy(&cell1, mapped1, sizeof(cell1));
+        readback1->unmap();
+        GRID_CHECK(cell0.totalCount == 2u && cell0.count == 2u && cell0.overflow == 0u);
+        GRID_CHECK(cell1.totalCount == 5u && cell1.count == 2u && cell1.overflow == 1u);
+        return RHITestResult::pass();
+    }
+
     RHITestResult reload(render::ClusterLightGrid& grid, const render::GPUScene& scene)
     {
         GRID_CHECK(grid.snapshot(scene) != nullptr);
@@ -688,6 +810,9 @@ public:
         result = harness.run(first, scene, view, 0, desc, firstData);
         if (!result.passed) { return result; }
         GRID_CHECK(firstData.cells[0].totalCount == 5);
+
+        result = harness.verifyOverlappedDeviceReuse(first, scene, view, desc);
+        if (!result.passed) { return result; }
 
         GRID_CHECK(scene.syncLights({}, {}));
         GRID_CHECK(first.snapshot(scene) == nullptr && otherSlot.snapshot(scene) == nullptr && otherView.snapshot(scene) == nullptr);

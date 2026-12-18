@@ -100,14 +100,16 @@ public:
     void clear(RenderSubsystemHost* host = nullptr);
 
 private:
-    struct Resources;
+    struct UploadResources;
+    struct DeviceStorage;
     class Publication;
     class ShaderReload;
     ComputeKernel program_;
     // Canonical committed bytecode; failed/discarded reloads do not change the active kernel.
     std::vector<uint32_t> programSpirv_;
-    std::shared_ptr<Resources> resources_;
-    std::vector<std::shared_ptr<Resources>> resourcePool_;
+    std::shared_ptr<UploadResources> uploadResources_;
+    std::vector<std::shared_ptr<UploadResources>> uploadPool_;
+    std::shared_ptr<DeviceStorage> deviceStorage_;
     std::shared_ptr<SubmissionTransaction> publication_;
     ClusterLightGridSnapshot snapshot_;
     uint64_t nextBuildRevision_ = 1;

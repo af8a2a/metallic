@@ -172,11 +172,20 @@ bool ClusterLightGridSnapshot::valid() const
         buildRevision != 0 && cellCount() != 0;
 }
 
-struct ClusterLightGrid::Resources {
-    std::array<std::shared_ptr<Buffer>, 6> buffers;
+struct ClusterLightGrid::UploadResources {
+    // 0: params, 1: lights, 2: candidates, 3: rectLights (optional)
+    std::array<std::shared_ptr<Buffer>, 4> buffers;
     std::shared_ptr<IESProfilePublication> iesProfiles;
     GPUCompletionPoint completion;
     bool cancelled = false;
+};
+
+struct ClusterLightGrid::DeviceStorage {
+    std::shared_ptr<Buffer> cells;
+    std::shared_ptr<Buffer> lightIndices;
+    GPUCompletionPoint lastAcceptedCompletion;
+    bool tracked = false;
+    bool initialized = false;
     bool emptyGridReady = false;
     uint64_t emptyCellCount = 0;
     uint32_t emptyMaxLightsPerCell = 0;
@@ -184,12 +193,27 @@ struct ClusterLightGrid::Resources {
 
 class ClusterLightGrid::Publication final : public SubmissionTransaction {
 public:
-    explicit Publication(std::shared_ptr<Resources> resources)
-        : SubmissionTransaction([]() {}, [resources]() {
-            resources->cancelled = true;
-            resources->emptyGridReady = false;
-        })
-        , resources_(std::move(resources))
+    Publication(
+        std::shared_ptr<UploadResources> upload,
+        std::shared_ptr<DeviceStorage> device,
+        GPUCompletionPoint completion,
+        bool tracked,
+        bool previousInitialized)
+        : SubmissionTransaction(
+            [device, completion, tracked]() {
+                if (tracked && device && completion.valid()) {
+                    device->lastAcceptedCompletion = completion;
+                }
+            },
+            [upload, device, previousInitialized]() {
+                if (upload) { upload->cancelled = true; }
+                if (device) {
+                    device->initialized = previousInitialized;
+                    device->emptyGridReady = false;
+                }
+            })
+        , upload_(std::move(upload))
+        , device_(std::move(device))
     {
     }
 
@@ -197,7 +221,8 @@ private:
     // Unlike callback captures (released at submit), this ownership survives
     // submission until CommandBuffer resets its submission state. Construct as
     // shared_ptr<Publication> so the control block destroys the derived object.
-    std::shared_ptr<Resources> resources_;
+    std::shared_ptr<UploadResources> upload_;
+    std::shared_ptr<DeviceStorage> device_;
 };
 
 class ClusterLightGrid::ShaderReload final : public RenderSubsystemShaderReload {
@@ -295,71 +320,117 @@ Result<> ClusterLightGrid::record(Device& device, CommandBuffer& commands, Rende
         if (!result) { return result; }
     }
     const uint64_t cellCount = uint64_t(params.grid[0]) * params.grid[1] * params.grid[2];
-    const std::array<uint64_t, 6> sizes{sizeof(params), lightData.size() * sizeof(GPUPunctualLight),
-        candidates.size() * sizeof(uint32_t), cellCount * sizeof(ClusterLightGridCell),
-        cellCount * desc.maxLightsPerCell * sizeof(uint32_t), rectLights.size_bytes()};
-    const std::array<const void*, 6> uploads{&params, lightData.data(), candidates.data(),
-        nullptr, nullptr, rectLights.data()};
-    // In overlapped recording the newest snapshot is normally still in flight.
-    // Reuse an older completed slot instead of allocating a whole grid per frame.
-    const auto reusable = [&](const std::shared_ptr<Resources>& candidate) {
+    const std::array<uint64_t, 4> uploadSizes{
+        sizeof(params),
+        lightData.size() * sizeof(GPUPunctualLight),
+        candidates.size() * sizeof(uint32_t),
+        rectLights.size_bytes(),
+    };
+    const std::array<const void*, 4> uploads{
+        &params,
+        lightData.data(),
+        candidates.data(),
+        rectLights.data(),
+    };
+    const uint64_t cellBytes = cellCount * sizeof(ClusterLightGridCell);
+    const uint64_t indexBytes = cellCount * desc.maxLightsPerCell * sizeof(uint32_t);
+
+    // HostUpload parameter/light/candidate buffers stay isolated per in-flight frame
+    // so CPU writes never race with an active GPU read.
+    const auto uploadReusable = [&](const std::shared_ptr<UploadResources>& candidate) {
         if (!frame || !candidate || candidate->cancelled || !candidate->completion.valid() ||
             !candidate->completion.isComplete()) { return false; }
-        for (size_t index = 0; index < sizes.size(); ++index) {
-            if (sizes[index] != 0 && (!candidate->buffers[index] ||
-                candidate->buffers[index]->desc().size < sizes[index])) { return false; }
+        for (size_t index = 0; index < uploadSizes.size(); ++index) {
+            if (uploadSizes[index] != 0 && (!candidate->buffers[index] ||
+                candidate->buffers[index]->desc().size < uploadSizes[index])) { return false; }
         }
         return true;
     };
-    auto next = reusable(resources_) ? resources_ : std::shared_ptr<Resources>{};
-    if (!next && frame) {
-        const auto slot = std::find_if(resourcePool_.begin(), resourcePool_.end(), reusable);
-        if (slot != resourcePool_.end()) { next = *slot; }
+    auto nextUpload = uploadReusable(uploadResources_) ? uploadResources_ : std::shared_ptr<UploadResources>{};
+    if (!nextUpload && frame) {
+        const auto slot = std::find_if(uploadPool_.begin(), uploadPool_.end(), uploadReusable);
+        if (slot != uploadPool_.end()) { nextUpload = *slot; }
     }
-    const bool reuse = next != nullptr;
-    if (!next) { next = std::make_shared<Resources>(); }
-    for (size_t index = 0; index < sizes.size(); ++index) {
-        if (sizes[index] == 0) { continue; }
-        const void* data = uploads[index];
-        if (!reuse) {
+    const bool reuseUpload = nextUpload != nullptr;
+    if (!nextUpload) { nextUpload = std::make_shared<UploadResources>(); }
+    for (size_t index = 0; index < uploadSizes.size(); ++index) {
+        if (uploadSizes[index] == 0) { continue; }
+        if (!reuseUpload) {
             std::unique_ptr<Buffer> buffer;
-            result = device.createBuffer({.size = sizes[index],
+            result = device.createBuffer({.size = uploadSizes[index],
                 .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
-                .memoryLocation = data != nullptr ? MemoryLocation::HostUpload : MemoryLocation::Device}).transform([&](auto rhiValue) { buffer = std::move(rhiValue); });
-            if (!result) { log = "ClusterLightGrid buffer allocation failed"; return result; }
-            next->buffers[index] = std::move(buffer);
+                .memoryLocation = MemoryLocation::HostUpload}).transform([&](auto rhiValue) { buffer = std::move(rhiValue); });
+            if (!result) { log = "ClusterLightGrid upload buffer allocation failed"; return result; }
+            nextUpload->buffers[index] = std::move(buffer);
         }
-        if (data != nullptr) {
-            void* mapped = next->buffers[index]->map();
-            if (mapped == nullptr) { log = "ClusterLightGrid upload mapping failed"; return makeError(Error::Failure); }
-            std::memcpy(mapped, data, static_cast<size_t>(sizes[index]));
-            next->buffers[index]->flush({0, sizes[index]});
-            next->buffers[index]->unmap();
-        }
+        void* mapped = nextUpload->buffers[index]->map();
+        if (mapped == nullptr) { log = "ClusterLightGrid upload mapping failed"; return makeError(Error::Failure); }
+        std::memcpy(mapped, uploads[index], static_cast<size_t>(uploadSizes[index]));
+        nextUpload->buffers[index]->flush({0, uploadSizes[index]});
+        nextUpload->buffers[index]->unmap();
     }
-    next->iesProfiles = std::move(*profiles);
+    nextUpload->iesProfiles = std::move(*profiles);
+    nextUpload->cancelled = false;
+
+    // Device-only cell and light-index storage uses a single GPU-ordered backing
+    // across tracked frames; cross-frame execution order is enforced via
+    // addCommandDependency + pre-write barriers instead of per-frame duplication.
+    const bool reuseDevice = frame != nullptr && deviceStorage_ != nullptr && deviceStorage_->tracked &&
+        deviceStorage_->cells != nullptr && deviceStorage_->cells->desc().size >= cellBytes &&
+        deviceStorage_->lightIndices != nullptr && deviceStorage_->lightIndices->desc().size >= indexBytes;
+    std::shared_ptr<DeviceStorage> nextDevice = reuseDevice ? deviceStorage_ : std::make_shared<DeviceStorage>();
+    if (!reuseDevice) {
+        nextDevice->tracked = frame != nullptr;
+        std::unique_ptr<Buffer> cellsBuffer;
+        result = device.createBuffer({.size = cellBytes,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::Device}).transform([&](auto rhiValue) { cellsBuffer = std::move(rhiValue); });
+        if (!result) { log = "ClusterLightGrid cell buffer allocation failed"; return result; }
+        std::unique_ptr<Buffer> indicesBuffer;
+        result = device.createBuffer({.size = indexBytes,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::Device}).transform([&](auto rhiValue) { indicesBuffer = std::move(rhiValue); });
+        if (!result) { log = "ClusterLightGrid index buffer allocation failed"; return result; }
+        nextDevice->cells = std::move(cellsBuffer);
+        nextDevice->lightIndices = std::move(indicesBuffer);
+    }
+
+    const GPUCompletionPoint currentCompletion = frame != nullptr ? frame->completion() : GPUCompletionPoint{};
+    if (reuseDevice && nextDevice->lastAcceptedCompletion.valid() &&
+        nextDevice->lastAcceptedCompletion.isSubmitted() &&
+        !nextDevice->lastAcceptedCompletion.isCancelled() &&
+        !nextDevice->lastAcceptedCompletion.isComplete() &&
+        !nextDevice->lastAcceptedCompletion.sameSubmission(currentCompletion)) {
+        result = addCommandDependency(commands, nextDevice->lastAcceptedCompletion);
+        if (!result) { return result; }
+    }
     if (frame != nullptr) {
-        next->completion = frame->completion();
-        frame->retain(next);
+        nextUpload->completion = currentCompletion;
+        frame->retain(nextUpload);
+        frame->retain(nextDevice);
     }
-    next->cancelled = false;
-    auto publication = std::make_shared<Publication>(next);
+    const bool deviceWasInitialized = nextDevice->initialized;
+    auto publication = std::make_shared<Publication>(
+        nextUpload, nextDevice, currentCompletion, frame != nullptr, deviceWasInitialized);
     result = commands.addSubmissionTransaction(publication);
     if (!result) { return result; }
     commands.hostWriteBarrier();
-    const bool skipEmptyDispatch = params.counts[0] == 0 && reuse && next->emptyGridReady &&
-        next->emptyCellCount == cellCount && next->emptyMaxLightsPerCell == desc.maxLightsPerCell;
+    const bool skipEmptyDispatch = frame != nullptr && reuseDevice && deviceWasInitialized &&
+        params.counts[0] == 0 && nextDevice->emptyGridReady &&
+        nextDevice->emptyCellCount == cellCount && nextDevice->emptyMaxLightsPerCell == desc.maxLightsPerCell;
     if (!skipEmptyDispatch) {
-        const ResourceState previousState = reuse ? ResourceState::ShaderRead : ResourceState::Undefined;
+        const SyncScope previousScope = deviceWasInitialized
+            ? SyncScope{PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}
+            : SyncScope{};
         const std::array<BufferBarrierDesc, 2> toWrite{{
             {
-                .buffer = next->buffers[3].get(),
-                .before = resourceSyncScope(previousState, PipelineStageBits::AllCommands),
+                .buffer = nextDevice->cells.get(),
+                .before = previousScope,
                 .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
             },
             {
-                .buffer = next->buffers[4].get(),
-                .before = resourceSyncScope(previousState, PipelineStageBits::AllCommands),
+                .buffer = nextDevice->lightIndices.get(),
+                .before = previousScope,
                 .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
             }}};
         if (auto commandResult = commands.synchronize({.buffers = toWrite}); !commandResult) { return commandResult; }
@@ -367,11 +438,11 @@ Result<> ClusterLightGrid::record(Device& device, CommandBuffer& commands, Rende
         if (!registry) { return makeError(registry.error()); }
         ParameterWriter writer(device, **registry, frame);
         const ClusterLightGridBuildParams arguments{
-            .grid = writer.bufferSpan(next->buffers[0].get(), sizeof(ClusterLightGridParams), alignof(ClusterLightGridParams)),
-            .lights = writer.bufferSpan(next->buffers[1].get(), sizeof(GPUPunctualLight), 16),
-            .candidates = writer.bufferSpan(next->buffers[2].get(), sizeof(uint32_t), alignof(uint32_t)),
-            .cells = writer.bufferSpan(next->buffers[3].get(), sizeof(ClusterLightGridCell), alignof(ClusterLightGridCell)),
-            .indices = writer.bufferSpan(next->buffers[4].get(), sizeof(uint32_t), alignof(uint32_t)),
+            .grid = writer.bufferSpan(nextUpload->buffers[0].get(), sizeof(ClusterLightGridParams), alignof(ClusterLightGridParams)),
+            .lights = writer.bufferSpan(nextUpload->buffers[1].get(), sizeof(GPUPunctualLight), 16),
+            .candidates = writer.bufferSpan(nextUpload->buffers[2].get(), sizeof(uint32_t), alignof(uint32_t)),
+            .cells = writer.bufferSpan(nextDevice->cells.get(), sizeof(ClusterLightGridCell), alignof(ClusterLightGridCell)),
+            .indices = writer.bufferSpan(nextDevice->lightIndices.get(), sizeof(uint32_t), alignof(uint32_t)),
         };
         auto encoded = writer.encode(arguments, kClusterLightGridBuildABI, ParameterTransport::InlinePush);
         if (!encoded) { return makeError(encoded.error()); }
@@ -383,33 +454,41 @@ Result<> ClusterLightGrid::record(Device& device, CommandBuffer& commands, Rende
         }
         const std::array<BufferBarrierDesc, 2> toRead{{
             {
-                .buffer = next->buffers[3].get(),
+                .buffer = nextDevice->cells.get(),
                 .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
                 .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
             },
             {
-                .buffer = next->buffers[4].get(),
+                .buffer = nextDevice->lightIndices.get(),
                 .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
                 .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
             }}};
         if (auto commandResult = commands.synchronize({.buffers = toRead}); !commandResult) { return commandResult; }
-        next->emptyGridReady = params.counts[0] == 0;
-        next->emptyCellCount = cellCount;
-        next->emptyMaxLightsPerCell = desc.maxLightsPerCell;
+        nextDevice->initialized = true;
+        nextDevice->emptyGridReady = params.counts[0] == 0;
+        nextDevice->emptyCellCount = cellCount;
+        nextDevice->emptyMaxLightsPerCell = desc.maxLightsPerCell;
     }
-    if (frame && !reuse) {
-        std::erase_if(resourcePool_, [&](const auto& candidate) {
-            return candidate->completion.isComplete() && !reusable(candidate);
+    if (frame && !reuseUpload) {
+        std::erase_if(uploadPool_, [&](const auto& candidate) {
+            return candidate->completion.isComplete() && !uploadReusable(candidate);
         });
-        resourcePool_.push_back(next);
+        uploadPool_.push_back(nextUpload);
     }
-    if (resources_ != next && (!frame || !resources_ || !resources_->completion.valid())) { host.retire(resources_); }
-    resources_ = std::move(next);
+    if (uploadResources_ != nextUpload && (!frame || !uploadResources_ || !uploadResources_->completion.valid())) {
+        host.retire(uploadResources_);
+    }
+    if (deviceStorage_ != nextDevice && deviceStorage_ != nullptr &&
+        (!frame || !deviceStorage_->tracked || !deviceStorage_->lastAcceptedCompletion.valid())) {
+        host.retire(deviceStorage_);
+    }
+    uploadResources_ = std::move(nextUpload);
+    deviceStorage_ = std::move(nextDevice);
     publication_ = std::move(publication);
-    snapshot_ = {.parameters = resources_->buffers[0].get(), .lights = resources_->buffers[1].get(),
-        .rectLights = rectLights.empty() ? nullptr : resources_->buffers[5].get(),
-        .candidates = resources_->buffers[2].get(), .cells = resources_->buffers[3].get(),
-        .lightIndices = resources_->buffers[4].get(), .iesProfiles = resources_->iesProfiles,
+    snapshot_ = {.parameters = uploadResources_->buffers[0].get(), .lights = uploadResources_->buffers[1].get(),
+        .rectLights = rectLights.empty() ? nullptr : uploadResources_->buffers[3].get(),
+        .candidates = uploadResources_->buffers[2].get(), .cells = deviceStorage_->cells.get(),
+        .lightIndices = deviceStorage_->lightIndices.get(), .iesProfiles = uploadResources_->iesProfiles,
         .params = params, .sourceView = view, .frameSlot = frameSlot,
         .sourceLightGeneration = scene.drawSet().lightGeneration,
         .sourceLightRevision = scene.drawSet().lightRevision,
@@ -420,7 +499,9 @@ Result<> ClusterLightGrid::record(Device& device, CommandBuffer& commands, Rende
 
 const ClusterLightGridSnapshot* ClusterLightGrid::snapshot(const GPUScene& scene) const
 {
-    if (!snapshot_.valid() || resources_ == nullptr || resources_->cancelled) { return nullptr; }
+    if (!snapshot_.valid() || uploadResources_ == nullptr || uploadResources_->cancelled || deviceStorage_ == nullptr) {
+        return nullptr;
+    }
     const auto* visible = scene.visibleDrawSet(snapshot_.sourceView, snapshot_.frameSlot);
     return visible != nullptr && visible->stats.prepareCount == snapshot_.sourcePrepareCount &&
         visible->lights.validFor(snapshot_.sourceLightGeneration, snapshot_.sourceLightRevision) &&
@@ -446,10 +527,12 @@ Result<std::unique_ptr<RenderSubsystemShaderReload>> ClusterLightGrid::prepareSh
 
 void ClusterLightGrid::clear(RenderSubsystemHost* host)
 {
-    if (host != nullptr) { for (auto& resource : resourcePool_) { host->retire(resource); } }
-    resourcePool_.clear();
-    if (host != nullptr) { host->retire(resources_); }
-    resources_.reset();
+    if (host != nullptr) { for (auto& resource : uploadPool_) { host->retire(resource); } }
+    uploadPool_.clear();
+    if (host != nullptr) { host->retire(uploadResources_); }
+    uploadResources_.reset();
+    if (host != nullptr) { host->retire(deviceStorage_); }
+    deviceStorage_.reset();
     publication_.reset();
     snapshot_ = {};
     program_.clear();

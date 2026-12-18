@@ -112,9 +112,7 @@ public:
             const uint32_t slots = std::max(context.subsystems()->frameSlotCount(), 1u);
             gpuScene_.setDefaultFrameSlotCount(slots);
             view_ = gpuScene_.createView();
-            for (uint32_t slot = 0; slot < slots; ++slot) {
-                grids_.push_back(std::make_unique<ClusterLightGrid>());
-            }
+            grid_ = std::make_unique<ClusterLightGrid>();
         }
         if (program_.valid()) { return {}; }
         ShaderCompileResult shader;
@@ -130,15 +128,13 @@ public:
         // Graph shader reload stages a replacement pass. Validate its producer
         // here too, so a broken culling shader cannot replace a working graph
         // and only fail later during execute().
-        for (auto& grid : grids_) {
-            std::unique_ptr<RenderSubsystemShaderReload> reload;
-            result = grid->prepareShaderReload(*device_, log).transform([&](auto value) { reload = std::move(value); });
-            if (!result) {
-                program_.clear();
-                return result;
-            }
-            reload->commit();
+        std::unique_ptr<RenderSubsystemShaderReload> reload;
+        result = grid_->prepareShaderReload(*device_, log).transform([&](auto value) { reload = std::move(value); });
+        if (!result) {
+            program_.clear();
+            return result;
         }
+        reload->commit();
         return {};
     }
 
@@ -195,19 +191,19 @@ public:
         }
         RenderFrameContext* frame = metallic::render::RenderFrameContext::from(context.commandBuffer());
         const uint32_t slot = frame != nullptr ? frame->slotIndex() : 0u;
-        if (slot >= grids_.size() || !gpuScene_.prepareView(view_, slot, {
+        if (!grid_ || !gpuScene_.prepareView(view_, slot, {
             .width = desc.width, .height = desc.height,
             .lightFrustumPlanes = gpuSceneLightFrustumPlanes(desc.eye, desc.center, desc.up,
                 desc.aspect, desc.fovRadians, desc.zNear, desc.zFar, desc.orthoHeight)})) {
             return makeError(Error::InvalidArgument);
         }
-        result = grids_[slot]->record(*device_, context.commandBuffer(), *context.subsystems(),
+        result = grid_->record(*device_, context.commandBuffer(), *context.subsystems(),
             gpuScene_, view_, slot, desc, log, rectLights);
         if (!result) {
             spdlog::error("[LightGridDebugPass] {}", log);
             return result;
         }
-        const auto* grid = grids_[slot]->snapshot(gpuScene_);
+        const auto* grid = grid_->snapshot(gpuScene_);
         if (grid == nullptr) { return makeError(Error::Failure); }
 
         const std::string mode = stringProperty(props, "visualization", "peak");
@@ -283,7 +279,7 @@ private:
     std::vector<uint32_t> spirv_;
     GPUScene gpuScene_;
     GPUSceneViewId view_;
-    std::vector<std::unique_ptr<ClusterLightGrid>> grids_;
+    std::unique_ptr<ClusterLightGrid> grid_;
     std::vector<scene::PunctualLight> benchLights_;
 };
 
