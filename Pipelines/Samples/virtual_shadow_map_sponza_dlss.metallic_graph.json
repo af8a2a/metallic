@@ -76,6 +76,7 @@
                 "path": "Asset/Sponza/SponzaVSM.metallic_scene.json",
                 "materialBinning": true,
                 "outputLinear": true,
+                "preExposedHdr": true,
                 "exportUpscalerGuides": true
             }
         },
@@ -88,7 +89,8 @@
                 "y": 240
             },
             "properties": {
-                "mode": "Quality"
+                "mode": "Quality",
+                "preExposedHdr": true
             }
         },
         {
@@ -99,7 +101,9 @@
                 "x": 1440,
                 "y": 240
             },
-            "properties": {}
+            "properties": {
+                "preExposedHdr": true
+            }
         },
         {
             "id": 5,

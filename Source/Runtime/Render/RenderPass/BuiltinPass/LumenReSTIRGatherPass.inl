@@ -30,7 +30,7 @@ constexpr uint64_t kLumenReSTIRInitialSampleCompactABI          = 0x4c554d454e0a
 constexpr uint64_t kLumenReSTIRTemporalResampleABI              = 0x4c554d454e0a0303ull;
 constexpr uint64_t kLumenReSTIRSpatialResampleNoHwrtABI         = 0x4c554d454e0a0344ull;
 constexpr uint64_t kLumenReSTIRSpatialResampleHwrtABI           = 0x4c554d454e0a0346ull;
-constexpr uint64_t kLumenReSTIRUpsampleABI                      = 0x4c554d454e0a0325ull;
+constexpr uint64_t kLumenReSTIRUpsampleABI                      = 0x4c554d454e0a0326ull;
 constexpr uint64_t kLumenReSTIRValidateMaterialABI              = 0x4c554d454e0a0311ull;
 constexpr uint64_t kLumenReSTIRInitialSampleMaterialABI         = 0x4c554d454e0a0312ull;
 constexpr uint64_t kLumenReSTIRInitialSampleMaterialCompactABI  = 0x4c554d454e0a0332ull;
@@ -40,7 +40,7 @@ constexpr uint64_t kLumenReSTIRSpatialResampleCompactVisABI     = 0x4c554d454e0a
 constexpr uint64_t kLumenReSTIRSpatialResampleMaterialABI       = 0x4c554d454e0a0348ull;
 constexpr uint64_t kLumenReSTIRSpatialVisibilityABI             = 0x4c554d454e0a034aull;
 constexpr uint64_t kLumenReSTIRSpatialVisibilityMaterialABI     = 0x4c554d454e0a034cull;
-constexpr uint64_t kLumenReSTIRUpsampleNRDABI                   = 0x4c554d454e0a0335ull;
+constexpr uint64_t kLumenReSTIRUpsampleNRDABI                   = 0x4c554d454e0a0336ull;
 
 constexpr uint32_t kRestirHitLightingItemStride = 24u;
 constexpr uint32_t kRestirSpatialVisItemStride  = 4u;
@@ -74,6 +74,7 @@ constexpr uint32_t kRestirUpsampleFlagWriteColor       = 1u << 7u;
 constexpr uint32_t kRestirUpsampleFlagWriteDiffuse     = 1u << 8u;
 constexpr uint32_t kRestirUpsampleFlagUseSceneDepth    = 1u << 9u;
 constexpr uint32_t kRestirUpsampleFlagUseMotionVectors = 1u << 10u;
+constexpr uint32_t kRestirUpsampleFlagPreExposedHdr    = 1u << 11u;
 
 constexpr uint32_t kRestirScreenTraceViewStride = sizeof(ViewConstants) + 4u * sizeof(uint32_t);
 constexpr uint32_t kRestirRadianceCacheClipmapStride = 48u;
@@ -373,7 +374,7 @@ struct LumenReSTIRUpsampleParams {
     float maxRayIntensity;
     ShaderSampledImage sceneDepth;
     ShaderSampledImage motionVectors;
-    uint32_t padding1;
+    float hdrPreExposure;
     uint32_t padding2;
 };
 static_assert(sizeof(LumenReSTIRUpsampleParams) == 128 &&
@@ -526,6 +527,16 @@ public:
     }
 
     RenderPassReflection reflect(const RenderGraphCompileContext& context) const override;
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        if (optionEnabled("exportColor", true)) {
+            const auto* directColor = context.input("directColor");
+            auto* color = context.output("color");
+            if (directColor != nullptr && color != nullptr) {
+                color->hdrPreExposure = optionEnabled("preExposedHdr", false) ? directColor->hdrPreExposure : 1.0f;
+            }
+        }
+    }
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override;
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override;
     Result<> execute(RenderGraphExecutionContext& context) override;
@@ -616,6 +627,7 @@ private:
     bool exportIndirectDiffuse_ = true;
     bool exportIndirectIrradiance_ = false;
     bool exportColor_ = true;
+    bool preExposedHdr_ = false;
     bool exportResolveVariance_ = false;
     bool exportDebug_ = false;
     bool exportNRDInputs_ = false;
@@ -644,6 +656,7 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
     reflectLumenHardwareTraceInputs(reflection);
 
     const bool expColor = optionEnabled("exportColor", true);
+    const bool preExposed = optionEnabled("preExposedHdr", false);
     const bool expDiff = optionEnabled("exportIndirectDiffuse", true);
     reflection.addTextureInput("position", "Optional receiver world position and positive linear view depth (alternative to sceneDepth)")
         .sampledRead().setOptional().format = Format::RGBA32Sfloat;
@@ -657,7 +670,7 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
     }
     if (expColor) {
         reflection.addTextureInput("directColor", "Unexposed deferred scene color before indirect diffuse")
-            .sampledRead().format = Format::RGBA32Sfloat;
+            .sampledRead().format = preExposed ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
     }
 
     if (optionEnabled("dynamicReprojection", false)) {
@@ -762,7 +775,7 @@ RenderPassReflection LumenReSTIRGatherPass::reflect(const RenderGraphCompileCont
     if (optionEnabled("exportColor", true)) {
         auto& color = reflection.addTextureOutput("color", "Unexposed scene color with ReSTIR indirect diffuse")
             .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-        color.format = Format::RGBA32Sfloat;
+        color.format = preExposed ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
         color.colorEncoding = DisplayColorEncoding::SceneLinear;
     }
 
@@ -815,6 +828,7 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
     const bool expDiff = optionEnabled("exportIndirectDiffuse", true);
     const bool expIrr = optionEnabled("exportIndirectIrradiance", false);
     const bool expColor = optionEnabled("exportColor", true);
+    const bool preExposed = optionEnabled("preExposedHdr", false);
     const bool expVar = optionEnabled("exportResolveVariance", false);
     const bool expDbg = optionEnabled("exportDebug", false);
     const bool expNrd = optionEnabled("exportNRDInputs", false);
@@ -835,7 +849,7 @@ Result<> LumenReSTIRGatherPass::prepare(const RenderGraphCompileContext& context
         upSamples != upsampleNumSamples_ || wantUpsampleSharedTile != upsampleSharedTile_ ||
         tempResample != temporalResampling_ || dynReproj != dynamicReprojection_ || fastUpdate != fastLightingUpdate_ ||
         roughSpec != roughSpecular_ || expDiff != exportIndirectDiffuse_ || expIrr != exportIndirectIrradiance_ ||
-        expColor != exportColor_ || expVar != exportResolveVariance_ ||
+        expColor != exportColor_ || preExposed != preExposedHdr_ || expVar != exportResolveVariance_ ||
         expDbg != exportDebug_ || expNrd != exportNRDInputs_ || wrc != radianceCache_ || fog != heightFog_ ||
         hwAlphaTest != hardwareAlphaTest_ || hitLight != hitLighting_ ||
         hwPosFetch != hardwarePositionFetch_ || backendChanged) {
@@ -860,7 +874,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
 
     for (std::string_view key : {"temporalResampling", "spatialResampling", "dynamicReprojection",
              "fastLightingUpdate", "roughSpecular", "exportIndirectDiffuse", "exportIndirectIrradiance",
-             "exportColor", "exportResolveVariance",
+             "exportColor", "preExposedHdr", "exportResolveVariance",
              "exportDebug", "exportNRDInputs", "radianceCache", "heightFog", "hardwareAlphaTest", "hitLighting",
              "asyncOverlap"}) {
         const auto it = properties().find(key);
@@ -941,6 +955,7 @@ Result<> LumenReSTIRGatherPass::compile(const RenderGraphCompileContext& context
     exportIndirectDiffuse_ = optionEnabled("exportIndirectDiffuse", true);
     exportIndirectIrradiance_ = optionEnabled("exportIndirectIrradiance", false);
     exportColor_ = optionEnabled("exportColor", true);
+    preExposedHdr_ = optionEnabled("preExposedHdr", false);
     exportResolveVariance_ = optionEnabled("exportResolveVariance", false);
     exportDebug_ = optionEnabled("exportDebug", false);
     exportNRDInputs_ = optionEnabled("exportNRDInputs", false);
@@ -1735,6 +1750,13 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
     const ShaderStorageImage debugOut = exportDebug_ ? storageOut("reservoirDebug") : fallbackOut;
     const ShaderSampledImage diffuseIn = (exportIndirectDiffuse_ || exportColor_) ? sampledIn("diffuse") : sampledIn("normal");
 
+    const auto* directColorResource = exportColor_ ? context.input("directColor") : nullptr;
+    const float hdrPreExposure = (exportColor_ && preExposedHdr_)
+        ? ((directColorResource != nullptr && std::isfinite(directColorResource->hdrPreExposure) &&
+            directColorResource->hdrPreExposure > 0.0f)
+              ? directColorResource->hdrPreExposure : 1.0f)
+        : 1.0f;
+
     const LumenReSTIRUpsampleParams upParams{
         .reservoir = finalResHandle,
         .downsampledGeom = writer.sampledImageHandle(currDownGeom.view),
@@ -1769,14 +1791,15 @@ Result<> LumenReSTIRGatherPass::execute(RenderGraphExecutionContext& context)
             (exportColor_ ? kRestirUpsampleFlagWriteColor : 0u) |
             (exportIndirectDiffuse_ ? kRestirUpsampleFlagWriteDiffuse : 0u) |
             (useSceneDepth ? kRestirUpsampleFlagUseSceneDepth : 0u) |
-            (useMotionVectors ? kRestirUpsampleFlagUseMotionVectors : 0u),
+            (useMotionVectors ? kRestirUpsampleFlagUseMotionVectors : 0u) |
+            (preExposedHdr_ ? kRestirUpsampleFlagPreExposedHdr : 0u),
         .kernelSize = upsampleKernelSize_,
         .depthWeightScale = upsampleDepthWeightScale_,
         .normalWeightPower = upsampleNormalWeightPower_,
         .maxRayIntensity = maxRayIntensity_,
         .sceneDepth = sceneDepthSampled,
         .motionVectors = motionVectorsSampled,
-        .padding1 = 0u,
+        .hdrPreExposure = hdrPreExposure,
         .padding2 = 0u,
     };
     auto encodedUpsample = exportNRDInputs_

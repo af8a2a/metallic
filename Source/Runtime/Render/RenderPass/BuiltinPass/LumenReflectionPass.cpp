@@ -40,7 +40,7 @@ constexpr uint64_t kLumenReflectionTemporalABI = 0x4c554d454e060011ull;
 constexpr uint64_t kLumenReflectionTemporalTiledABI = 0x4c554d454e060013ull;
 constexpr uint64_t kLumenReflectionBilateralABI = 0x4c554d454e070012ull;
 constexpr uint64_t kLumenReflectionBilateralTiledABI = 0x4c554d454e070013ull;
-constexpr uint64_t kLumenReflectionCompositeABI = 0x4c554d454e080001ull;
+constexpr uint64_t kLumenReflectionCompositeABI = 0x4c554d454e080002ull;
 constexpr uint32_t kFastStateRingSize = 4u;
 constexpr uint32_t kReflectionFlagUseSceneDepth = 1u << 0u;
 constexpr uint32_t kReflectionFlagFastPath = 1u << 1u;
@@ -273,8 +273,9 @@ struct LumenReflectionCompositeParams {
     ShaderStorageImage color;
     uint32_t width, height;
     float maxRoughness;
+    float hdrPreExposure;
 };
-static_assert(offsetof(LumenReflectionCompositeParams, width) == 24 && sizeof(LumenReflectionCompositeParams) == 36);
+static_assert(offsetof(LumenReflectionCompositeParams, width) == 24 && sizeof(LumenReflectionCompositeParams) == 40);
 
 bool reflectionOptionEnabled(const RenderGraphProperties& properties, std::string_view name)
 {
@@ -282,24 +283,26 @@ bool reflectionOptionEnabled(const RenderGraphProperties& properties, std::strin
     return value != properties.end() && *value == true;
 }
 
-void reflectComposite(RenderPassReflection& reflection, bool roughSpecular)
+void reflectComposite(RenderPassReflection& reflection, bool roughSpecular, bool preExposedHdr)
 {
+    const Format hdrFormat = preExposedHdr ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
     reflection.addTextureInput("sceneColor", "Scene-linear color before specular reflections")
-        .sampledRead().format = Format::RGBA32Sfloat;
+        .sampledRead().format = hdrFormat;
     if (roughSpecular) {
         reflection.addTextureInput("roughSpecular", "Accumulated probe rough-specular radiance before material response")
             .sampledRead().format = Format::RGBA16Sfloat;
     }
     auto& color = reflection.addTextureOutput("color", "Scene-linear color with the reflection response applied")
         .storageWrite();
-    color.format = Format::RGBA32Sfloat;
+    color.format = hdrFormat;
     color.colorEncoding = DisplayColorEncoding::SceneLinear;
 }
 
-Result<> compileComposite(Device& device, bool roughSpecular, ComputeKernel& kernel, std::string& log)
+Result<> compileComposite(Device& device, bool roughSpecular, bool preExposedHdr, ComputeKernel& kernel, std::string& log)
 {
     std::vector<SlangMacroDefine> defines;
     if (roughSpecular) { defines.push_back({"METALLIC_LUMEN_REFLECTION_ROUGH_SPECULAR", "1"}); }
+    if (preExposedHdr) { defines.push_back({"METALLIC_LUMEN_PRE_EXPOSED_HDR", "1"}); }
     return ShaderRegistry::instance().getComputeKernel(device,
         {.moduleName = kCompositeModule, .entryPointName = "lumenReflectionCompositeMain",
             .searchPath = PROJECT_SOURCE_DIR "/Shaders", .macroDefines = defines},
@@ -308,10 +311,16 @@ Result<> compileComposite(Device& device, bool roughSpecular, ComputeKernel& ker
 }
 
 Result<EncodedParameters> encodeComposite(RenderGraphExecutionContext& context, ParameterWriter& writer,
-    ShaderSampledImage bilateralReflections, bool roughSpecular, float maxRoughness)
+    ShaderSampledImage bilateralReflections, bool roughSpecular, float maxRoughness, bool preExposedHdr)
 {
     const auto sampled = [&](const char* name) { return writer.sampledImageHandle(context.inputTexture(name).view()); };
     const auto& output = context.outputTexture("color");
+    const auto* sceneColorResource = context.input("sceneColor");
+    const float hdrPreExposure = preExposedHdr
+        ? ((sceneColorResource != nullptr && std::isfinite(sceneColorResource->hdrPreExposure) &&
+            sceneColorResource->hdrPreExposure > 0.0f)
+              ? sceneColorResource->hdrPreExposure : 1.0f)
+        : 1.0f;
     return writer.encode(LumenReflectionCompositeParams{
         .sceneColor = sampled("sceneColor"),
         .specular = sampled("specular"),
@@ -322,6 +331,7 @@ Result<EncodedParameters> encodeComposite(RenderGraphExecutionContext& context, 
         .width = output.desc().width,
         .height = output.desc().height,
         .maxRoughness = maxRoughness,
+        .hdrPreExposure = hdrPreExposure,
     }, kLumenReflectionCompositeABI);
 }
 
@@ -335,7 +345,8 @@ public:
     {
         RenderPassReflection reflection;
         const bool roughSpecular = reflectionOptionEnabled(properties(), "roughSpecular");
-        reflectComposite(reflection, roughSpecular);
+        const bool preExposedHdr = reflectionOptionEnabled(properties(), "preExposedHdr");
+        reflectComposite(reflection, roughSpecular, preExposedHdr);
         reflection.addTextureInput("bilateralReflections", "Bilateral-filtered reflection radiance and roughness fade")
             .sampledRead().format = Format::RGBA16Sfloat;
         reflection.addTextureInput("specular", "Integrated receiver specular response and perceptual roughness")
@@ -347,11 +358,38 @@ public:
         return reflection;
     }
 
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* sceneColor = context.input("sceneColor");
+        auto* color = context.output("color");
+        if (sceneColor != nullptr && color != nullptr) {
+            color->hdrPreExposure = reflectionOptionEnabled(properties(), "preExposedHdr") ? sceneColor->hdrPreExposure : 1.0f;
+        }
+    }
+
+    Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        const auto rough = properties().value("roughSpecular", RenderGraphProperties(false));
+        const auto preExposed = properties().value("preExposedHdr", RenderGraphProperties(false));
+        const auto max = properties().find("maxRoughness");
+        const bool maxChanged = max != properties().end() && (!max->is_number() || max->get<float>() != maxRoughness_);
+        if (!kernel_.valid() || !rough.is_boolean() || rough != roughSpecular_ ||
+            !preExposed.is_boolean() || preExposed != preExposedHdr_ || maxChanged) {
+            return compile(context, log);
+        }
+        return {};
+    }
+
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
         const auto rough = properties().find("roughSpecular");
         if (rough != properties().end() && !rough->is_boolean()) {
             log = "Lumen Reflection Composite roughSpecular must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto preExposed = properties().find("preExposedHdr");
+        if (preExposed != properties().end() && !preExposed->is_boolean()) {
+            log = "Lumen Reflection Composite preExposedHdr must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         const auto max = properties().find("maxRoughness");
@@ -365,8 +403,9 @@ public:
             maxRoughness_ = kDefaultMaxRoughness;
         }
         roughSpecular_ = reflectionOptionEnabled(properties(), "roughSpecular");
+        preExposedHdr_ = reflectionOptionEnabled(properties(), "preExposedHdr");
         device_ = context.device;
-        return compileComposite(*device_, roughSpecular_, kernel_, log);
+        return compileComposite(*device_, roughSpecular_, preExposedHdr_, kernel_, log);
     }
 
     Result<> execute(RenderGraphExecutionContext& context) override
@@ -376,7 +415,7 @@ public:
         auto& commands = context.commandBuffer();
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
         const auto bilateral = writer.sampledImageHandle(context.inputTexture("bilateralReflections").view());
-        const auto encoded = encodeComposite(context, writer, bilateral, roughSpecular_, maxRoughness_);
+        const auto encoded = encodeComposite(context, writer, bilateral, roughSpecular_, maxRoughness_, preExposedHdr_);
         if (!encoded) { return makeError(encoded.error()); }
         const auto& output = context.outputTexture("color").desc();
         return kernel_.dispatch(commands, *encoded, reflectionTileCount(output.width), reflectionTileCount(output.height));
@@ -387,6 +426,7 @@ private:
     ComputeKernel kernel_;
     float maxRoughness_ = kDefaultMaxRoughness;
     bool roughSpecular_ = false;
+    bool preExposedHdr_ = false;
 };
 
 struct LumenReflectionHistoryContent {
@@ -436,6 +476,24 @@ public:
         return declareLumenSky(context, builder, log);
     }
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override;
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        if (!optionEnabled("traceOnly")) {
+            const auto* sceneColor = context.input("sceneColor");
+            auto* color = context.output("color");
+            if (sceneColor != nullptr && color != nullptr) {
+                color->hdrPreExposure = optionEnabled("preExposedHdr") ? sceneColor->hdrPreExposure : 1.0f;
+            }
+        }
+    }
+    Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        const auto preExposed = properties().value("preExposedHdr", RenderGraphProperties(false));
+        if (!preExposed.is_boolean() || preExposed != preExposedHdr_) {
+            return compile(context, log);
+        }
+        return {};
+    }
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override;
     Result<> execute(RenderGraphExecutionContext& context) override;
     bool supportsFrameOverlap() const override { return true; }
@@ -516,6 +574,7 @@ private:
     bool hardwareAlphaTest_ = false;
     bool hitLighting_ = false;
     bool fastHardwarePath_ = false;
+    bool preExposedHdr_ = false;
     bool hardwarePositionFetch_ = true;
     LumenHardwareTraceGeometryBackend hardwareRayTracingBackend_ = LumenHardwareTraceGeometryBackend::Auto;
     LumenHardwareTraceBindingMode hardwareBindingMode_ = LumenHardwareTraceBindingMode::Any;
@@ -707,7 +766,7 @@ RenderPassReflection LumenReflectionPass::reflect(const RenderGraphCompileContex
         dedicatedRays.format = Format::RGBA8Unorm;
         dedicatedRays.colorEncoding = DisplayColorEncoding::DisplayLinearRec709;
     }
-    if (!optionEnabled("traceOnly")) { reflectComposite(reflection, optionEnabled("roughSpecular")); }
+    if (!optionEnabled("traceOnly")) { reflectComposite(reflection, optionEnabled("roughSpecular"), optionEnabled("preExposedHdr")); }
     return reflection;
 }
 
@@ -719,7 +778,7 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     }
     for (std::string_view option : {"dynamicReprojection", "screenTraces", "detailTracing", "classifiedTracing", "roughSpecular",
             "traceOnly", "asyncCompute", "heightFog", "exportDedicatedReflectionRays", "hardwareRayTracing",
-            "hardwareAlphaTest", "hitLighting", "fastHardwarePath"}) {
+            "hardwareAlphaTest", "hitLighting", "fastHardwarePath", "preExposedHdr"}) {
         const auto value = properties().find(option);
         if (value != properties().end() && !value->is_boolean()) {
             log = "Lumen Reflection " + std::string(option) + " must be a boolean";
@@ -732,6 +791,7 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
     hardwareAlphaTest_ = optionEnabled("hardwareAlphaTest");
     hitLighting_ = optionEnabled("hitLighting");
     fastHardwarePath_ = optionEnabled("fastHardwarePath");
+    preExposedHdr_ = optionEnabled("preExposedHdr");
     if (fastHardwarePath_ && (!hardwareRayTracing_ || !optionEnabled("classifiedTracing") ||
             !optionEnabled("traceOnly") || exportDedicatedReflectionRays_ || optionEnabled("detailTracing"))) {
         log = "Lumen Reflection fastHardwarePath requires hardwareRayTracing, classifiedTracing, traceOnly, and no detailTracing or dedicated-ray diagnostics";
@@ -928,7 +988,7 @@ Result<> LumenReflectionPass::compile(const RenderGraphCompileContext& context, 
         {.parameters = bilateralAbi,
             .debugName = classified ? "LumenReflectionBilateralTiled" : "LumenReflectionBilateral"}, bilateral_, log);
     if (!result || optionEnabled("traceOnly")) { return result; }
-    return compileComposite(*device_, optionEnabled("roughSpecular"), composite_, log);
+    return compileComposite(*device_, optionEnabled("roughSpecular"), preExposedHdr_, composite_, log);
 }
 
 constexpr uint32_t kReflectionCompactionTilesWaveOps = 4u;
@@ -1449,7 +1509,7 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
     const bool roughSpecular = optionEnabled("roughSpecular");
     std::optional<EncodedParameters> encodedComposite;
     if (!traceOnly) {
-        const auto encodedComp = encodeComposite(context, writer, parameters.bilateralReflections, roughSpecular, maxRoughness_);
+        const auto encodedComp = encodeComposite(context, writer, parameters.bilateralReflections, roughSpecular, maxRoughness_, preExposedHdr_);
         if (!encodedComp) { return makeError(encodedComp.error()); }
         encodedComposite.emplace(*encodedComp);
     }

@@ -26,7 +26,7 @@
             }},
         {"id": 3, "name": "Deferred", "type": "VisibilityBufferDeferredPass", "position": {"x": 680, "y": 140},
             "properties": {
-                "path": "Asset/Sponza/SponzaTechnologyShowcaseAdvanced.metallic_scene.json", "materialBinning": true, "outputLinear": true,
+                "path": "Asset/Sponza/SponzaTechnologyShowcaseAdvanced.metallic_scene.json", "materialBinning": true, "outputLinear": true, "preExposedHdr": true,
                 "materialTextureBudgetMiB": 8192, "directionalAtmosphereShadows": true, "independentViewClouds": true,
                 "exportLumenReceivers": true, "exportLumenPreviousPosition": true, "exportLumenSpecular": true,
                 "exportUpscalerGuides": true, "decalFullScan": false
@@ -59,27 +59,27 @@
                 "screenGDFContinuation": true, "screenTraceRelativeDepthThickness": 0.003, "irradianceFormat": "SH3",
                 "maxRayDirections": 64, "structuredImportanceSampling": true, "fastLightingUpdate": true,
                 "roughSpecular": true, "probeExposureHistory": true,
-                "disocclusionSpatialFilter": true, "temporalHistoryProducer": "Temporal"
+                "disocclusionSpatialFilter": true, "temporalHistoryProducer": "Temporal", "preExposedHdr": true
             }},
         {"id": 9, "name": "Temporal", "type": "LumenTemporalGatherPass", "position": {"x": 1310, "y": 140},
             "properties": {
                 "publishScreenTraceHistory": true, "publishTemporalHistory": true, "dynamicReprojection": true, "fastLightingUpdate": true,
-                "maxFramesAccumulated": 32, "stochasticHistoryQuantization": true, "roughSpecular": true, "historyFix": true
+                "maxFramesAccumulated": 32, "stochasticHistoryQuantization": true, "roughSpecular": true, "historyFix": true, "preExposedHdr": true
             }},
         {"id": 10, "name": "FinalBlit", "type": "FinalBlitPass", "position": {"x": 3610, "y": 140}},
         {"id": 11, "name": "Reflections", "type": "LumenReflectionPass", "position": {"x": 1630, "y": 140},
             "properties": {
                 "maxTraceDistance": 40, "dynamicReprojection": true, "screenTraces": true,
                 "detailTracing": false, "classifiedTracing": true, "roughSpecular": true, "allowPhysicalAtmosphere": true,
-                "maxRayIntensity": 40000
+                "maxRayIntensity": 40000, "preExposedHdr": true
             }},
         {"id": 12, "name": "DLSSSR", "type": "StreamlineDLSSSRPass", "position": {"x": 2650, "y": 140},
             "properties": {
-                "mode": "Quality", "fallbackToInput": true
+                "mode": "Quality", "fallbackToInput": true, "preExposedHdr": true
             }},
         {"id": 13, "name": "AutoExposure", "type": "AutoExposurePass", "position": {"x": 2970, "y": 140},
             "properties": {
-                "publishProbeExposure": true
+                "publishProbeExposure": true, "preExposedHdr": true
             }},
         {"id": 20, "name": "SunLensFlare", "type": "SunLensFlarePass", "position": {"x": 3290, "y": 140},
             "properties": {"intensity": 0.006, "bokehSizePercent": 6, "threshold": 8,
@@ -98,9 +98,10 @@
                 "gridPixelSize": 16, "gridSizeZ": 64, "rayTracedShadows": false,
                 "temporalReprojection": true, "localFogVolumes": true, "localFogStartDistanceMeters": 1.0
             }},
-        {"id": 17, "name": "FogComposite", "type": "VolumetricFogCompositePass", "position": {"x": 2290, "y": 140}},
+        {"id": 17, "name": "FogComposite", "type": "VolumetricFogCompositePass", "position": {"x": 2290, "y": 140},
+            "properties": {"preExposedHdr": true}},
         {"id": 18, "name": "CloudView", "type": "VolumetricCloudViewPass", "position": {"x": 1970, "y": 140},
-            "properties": {"distanceToSampleMaxCountKm": 0.6}}
+            "properties": {"distanceToSampleMaxCountKm": 0.6, "preExposedHdr": true}}
     ],
     "edges": [
         {"id": 1, "src": "VBuffer.visibility", "dst": "Deferred.visibility"},

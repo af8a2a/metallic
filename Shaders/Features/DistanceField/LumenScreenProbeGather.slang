@@ -50,7 +50,11 @@ static const float kInterpolationDepthWeightFallback = -1000.0f;
 static const float kMinInterpolationWeight = 0.01f;
 
 typealias LumenSceneColorTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
+#if defined(METALLIC_LUMEN_PRE_EXPOSED_HDR)
+typealias LumenCompositeTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 2>;
+#else
 typealias LumenCompositeTexture = _Texture<float4, __Shape2D, 0, 0, 0, 1, 0, 0, 1>;
+#endif
 
 #if defined(METALLIC_LUMEN_PROBE_TRACE_READBACK)
 // Matches LumenProbeTraceReadbackRecord and the RenderDebug layout.
@@ -191,6 +195,7 @@ struct LumenScreenProbeGatherParams
     ResourceHandle<Texture2D<float>> blueNoiseScalar;
     ResourceHandle<StructuredBuffer<float4>> previousProbeExposure;
     float probeExposureFallback;
+    float hdrPreExposure;
 #if defined(METALLIC_LUMEN_ACTIVE_PROBES)
     ResourceHandle<StructuredBuffer<uint>> probeWorkList;
     ResourceHandle<StructuredBuffer<uint>> probeWorkState;
@@ -1176,5 +1181,9 @@ void lumenIntegrateScreenProbesMain(uint3 dispatchThread : SV_DispatchThreadID,
         resolveUniform(params.indirectIrradiance)[thread.xy] = float4(rawIndirectIrradiance, encodedAlpha);
     }
 #endif
+#if defined(METALLIC_LUMEN_PRE_EXPOSED_HDR)
+    color[thread.xy] = float4(min(directColor.Load(int3(thread.xy, 0)).rgb + indirect * params.hdrPreExposure, float3(65000.0f)), 1.0f);
+#else
     color[thread.xy] = float4(directColor.Load(int3(thread.xy, 0)).rgb + indirect, 1.0f);
+#endif
 }

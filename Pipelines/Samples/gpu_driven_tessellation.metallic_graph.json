@@ -42,6 +42,7 @@
                 "exportUpscalerGuides": true,
                 "materialBinning": true,
                 "outputLinear": true,
+                "preExposedHdr": true,
                 "debugView": "final"
             }
         },
@@ -70,7 +71,8 @@
             },
             "properties": {
                 "mode": "Quality",
-                "exportOutputGuides": true
+                "exportOutputGuides": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -81,7 +83,9 @@
                 "x": 1440,
                 "y": 250
             },
-            "properties": {}
+            "properties": {
+                "preExposedHdr": true
+            }
         },
         {
             "id": 5,

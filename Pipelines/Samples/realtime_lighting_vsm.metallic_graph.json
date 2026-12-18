@@ -74,7 +74,8 @@
                 "exportLumenSpecular": true,
                 "exportLumenDiffuseAlbedo": true,
                 "materialBinning": true,
-                "outputLinear": true
+                "outputLinear": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -88,7 +89,8 @@
             "properties": {
                 "mode": "Quality",
                 "fallbackToInput": true,
-                "exportOutputGuides": true
+                "exportOutputGuides": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -99,7 +101,7 @@
                 "x": 1440,
                 "y": 250
             },
-            "properties": {"publishProbeExposure": true}
+            "properties": {"publishProbeExposure": true, "preExposedHdr": true}
         },
         {
             "id": 5,
@@ -150,9 +152,9 @@
             "properties": {"historySource": "composited", "historyProducer": "Temporal", "dynamicReprojection": true}},
         {"id": 13, "name": "Gather", "type": "LumenScreenProbeGatherPass", "position": {"x": 480, "y": 810},
             "properties": {"maxTraceDistance": 40, "finalGather": true, "screenTraces": true, "activeProbeDispatch": true, "splitProbeTracing": true, "compactProbeAtlas": true, "screenGDFContinuation": true, "screenTraceRelativeDepthThickness": 0.003, "irradianceFormat": "OCT", "maxRayDirections": 8, "structuredImportanceSampling": true, "fastLightingUpdate": true, "roughSpecular": true,
-                "radianceCache": true, "stochasticInterpolation": true, "fullResolutionJitterWidth": 1, "exportIndirectIrradiance": true, "asyncOverlap": true, "probeExposureHistory": true, "disocclusionSpatialFilter": true, "temporalHistoryProducer": "Temporal"}},
+                "radianceCache": true, "stochasticInterpolation": true, "fullResolutionJitterWidth": 1, "exportIndirectIrradiance": true, "asyncOverlap": true, "probeExposureHistory": true, "disocclusionSpatialFilter": true, "temporalHistoryProducer": "Temporal", "preExposedHdr": true}},
         {"id": 14, "name": "Temporal", "type": "LumenTemporalGatherPass", "position": {"x": 800, "y": 810},
-            "properties": {"publishScreenTraceHistory": true, "publishTemporalHistory": true, "dynamicReprojection": true, "fastLightingUpdate": true, "maxFramesAccumulated": 10, "stochasticHistoryQuantization": true, "roughSpecular": true, "shortRangeAO": true, "historyFix": true, "asyncOverlap": true}},
+            "properties": {"publishScreenTraceHistory": true, "publishTemporalHistory": true, "dynamicReprojection": true, "fastLightingUpdate": true, "maxFramesAccumulated": 10, "stochasticHistoryQuantization": true, "roughSpecular": true, "shortRangeAO": true, "historyFix": true, "asyncOverlap": true, "preExposedHdr": true}},
         {"id": 15, "name": "Reflections", "type": "LumenReflectionPass", "position": {"x": 1120, "y": 810},
             "properties": {"maxTraceDistance": 40, "dynamicReprojection": true, "screenTraces": true, "detailTracing": true, "classifiedTracing": true, "traceOnly": true, "downsampleFactor": 2}},
         {"id": 16, "name": "ScreenProbePlacement", "type": "LumenScreenProbePlacementPass", "position": {"x": 1760, "y": 560}},
@@ -160,7 +162,7 @@
             "properties": {"atlasProbesPerAxis": 32, "maxTraceDistance": 40, "compactProbeAtlas": true, "prepareReflectionInputs": true}},
         {"id": 18, "name": "ShortRangeAO", "type": "LumenShortRangeAOPass", "position": {"x": 1440, "y": 810}},
         {"id": 19, "name": "ReflectionComposite", "type": "LumenReflectionCompositePass", "position": {"x": 1760, "y": 810},
-            "properties": {"roughSpecular": true}}
+            "properties": {"roughSpecular": true, "preExposedHdr": true}}
     ],
     "edges": [
         {

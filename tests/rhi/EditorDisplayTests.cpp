@@ -838,7 +838,7 @@ public:
         };
 
         const auto inspectTexture = [&](const char* outputName, Format expectedFormat, TextureStats& outStats,
-                                        std::string& errOut) -> bool {
+                                        std::string& errOut, float* outPreExposure = nullptr) -> bool {
             const auto* res = executor.outputResource(outputName);
             if (!res || !res->texture) {
                 errOut = std::string("Missing flagship output ") + outputName;
@@ -848,6 +848,10 @@ public:
                 errOut = std::string("Unexpected format on ") + outputName;
                 return false;
             }
+            const float preExposure = (std::isfinite(res->hdrPreExposure) && res->hdrPreExposure > 0.0f)
+                ? res->hdrPreExposure : 1.0f;
+            if (outPreExposure != nullptr) { *outPreExposure = res->hdrPreExposure; }
+            const double invPreExposure = 1.0 / double(preExposure);
             const uint32_t w = res->desc.width;
             const uint32_t h = res->desc.height;
             const uint64_t texels = uint64_t(w) * h;
@@ -901,9 +905,9 @@ public:
                     if (!std::isfinite(rgb[c])) { ++outStats.nonFiniteCount; }
                     else if (rgb[c] < -1e-4f) { ++outStats.negativeCount; }
                 }
-                const double luma = 0.2126 * std::max(double(rgb[0]), 0.0) +
+                const double luma = (0.2126 * std::max(double(rgb[0]), 0.0) +
                     0.7152 * std::max(double(rgb[1]), 0.0) +
-                    0.0722 * std::max(double(rgb[2]), 0.0);
+                    0.0722 * std::max(double(rgb[2]), 0.0)) * invPreExposure;
                 lumaSum += luma;
                 if (luma > 1e-4) { ++outStats.litCount; }
             }
@@ -915,11 +919,18 @@ public:
             return true;
         };
 
+        const bool preExposedComposite = sample.graph.findNode("ReflectionComposite") != nullptr &&
+            sample.graph.findNode("ReflectionComposite")->properties.value("preExposedHdr", false);
+        const Format expectedCompositeFormat = preExposedComposite ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
+        float compositePreExposure = 1.0f;
         TextureStats indirectStats{}, reflStats{}, compStats{};
         if (!inspectTexture("Temporal.indirectDiffuse", Format::RGBA16Sfloat, indirectStats, log) ||
             !inspectTexture("Reflections.bilateralReflections", Format::RGBA16Sfloat, reflStats, log) ||
-            !inspectTexture("ReflectionComposite.color", Format::RGBA32Sfloat, compStats, log)) {
+            !inspectTexture("ReflectionComposite.color", expectedCompositeFormat, compStats, log, &compositePreExposure)) {
             return RHITestResult::fail(log);
+        }
+        if (!(std::isfinite(compositePreExposure) && compositePreExposure > 0.0f)) {
+            return RHITestResult::fail("Flagship HWRT ReflectionComposite.color propagated invalid hdrPreExposure");
         }
 
         if (indirectStats.nonFiniteCount > 0 || indirectStats.negativeCount > 0 ||

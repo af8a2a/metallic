@@ -56,6 +56,7 @@ static const uint kRestirUpsampleFlagWriteColor       = 1u << 7u;
 static const uint kRestirUpsampleFlagWriteDiffuse     = 1u << 8u;
 static const uint kRestirUpsampleFlagUseSceneDepth    = 1u << 9u;
 static const uint kRestirUpsampleFlagUseMotionVectors = 1u << 10u;
+static const uint kRestirUpsampleFlagPreExposedHdr    = 1u << 11u;
 
 static const float kRestirDisocclusionVarianceCap = 0.9f;
 
@@ -407,7 +408,7 @@ struct LumenReSTIRUpsampleParams
     float maxRayIntensity;
     ResourceHandle<Texture2D<float>> sceneDepth;
     ResourceHandle<Texture2D<float2>> motionVectors;
-    uint padding1;
+    float hdrPreExposure;
     uint padding2;
 #if defined(METALLIC_LUMEN_RESTIR_EXPORT_NRD) && METALLIC_LUMEN_RESTIR_EXPORT_NRD
     ResourceHandle<Texture2D<float4>> previousPosition;
@@ -2284,7 +2285,12 @@ void lumenReSTIRUpsampleIntegrateMain(uint3 thread : SV_DispatchThreadID)
         }
         if (writeColor) {
             float4 direct = resolveUniform(params.directColor).Load(texel);
-            resolveUniform(params.outColor)[pixel] = float4(direct.rgb + indirectDiffuse, direct.a);
+            if ((params.flags & kRestirUpsampleFlagPreExposedHdr) != 0u) {
+                resolveUniform(params.outColor)[pixel] = float4(
+                    min(direct.rgb + indirectDiffuse * params.hdrPreExposure, float3(65000.0f)), direct.a);
+            } else {
+                resolveUniform(params.outColor)[pixel] = float4(direct.rgb + indirectDiffuse, direct.a);
+            }
         }
     }
     if (writeIrradiance) {

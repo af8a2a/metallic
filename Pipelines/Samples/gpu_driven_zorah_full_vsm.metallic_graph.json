@@ -110,6 +110,7 @@
                 "exportUpscalerGuides": true,
                 "materialBinning": true,
                 "outputLinear": true,
+                "preExposedHdr": true,
                 "materialTextureMaxDimension": 128,
                 "materialTextureRefineDimension": 512,
                 "materialTextureColdFrames": 180,
@@ -127,7 +128,8 @@
             },
             "properties": {
                 "mode": "Quality",
-                "exportOutputGuides": true
+                "exportOutputGuides": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -138,7 +140,9 @@
                 "x": 1440,
                 "y": 250
             },
-            "properties": {}
+            "properties": {
+                "preExposedHdr": true
+            }
         },
         {
             "id": 5,

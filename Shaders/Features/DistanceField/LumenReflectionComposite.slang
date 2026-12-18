@@ -13,6 +13,7 @@ struct LumenReflectionCompositeParams
     ResourceHandle<RWTexture2D<float4>> color;
     uint width, height;
     float maxRoughness;
+    float hdrPreExposure;
 };
 
 [shader("compute")]
@@ -50,5 +51,11 @@ void lumenReflectionCompositeMain(uint3 thread : SV_DispatchThreadID)
         lighting *= specular;
     }
 #endif
+#if defined(METALLIC_LUMEN_PRE_EXPOSED_HDR)
+    resolveUniform(params.color)[pixel] = float4(
+        min(sceneColor.rgb - min(-(lighting * params.hdrPreExposure), 0.0f), float3(65000.0f)),
+        sceneColor.a);
+#else
     resolveUniform(params.color)[pixel] = float4(sceneColor.rgb - min(-lighting, 0.0f), sceneColor.a);
+#endif
 }

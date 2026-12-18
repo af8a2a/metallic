@@ -30,17 +30,17 @@
 namespace metallic::render::builtin_pass {
 namespace {
 
-constexpr uint64_t kScreenProbeGatherABI = 0x4c554d454e010041ull;
-constexpr uint64_t kActiveScreenProbeGatherABI = 0x4c554d454e010042ull;
+constexpr uint64_t kScreenProbeGatherABI = 0x4c554d454e010046ull;
+constexpr uint64_t kActiveScreenProbeGatherABI = 0x4c554d454e010047ull;
 constexpr uint64_t kActiveScreenProbeFilterABI = 0x4c554d454e010037ull;
 constexpr uint64_t kScreenProbeScheduleABI = 0x4c554d454e010017ull;
 constexpr uint64_t kScreenProbeClearABI = 0x4c554d454e010018ull;
 constexpr uint64_t kScreenProbeRayScheduleABI = 0x4c554d454e010019ull;
-constexpr uint64_t kScreenProbeFallbackABI = 0x4c554d454e010043ull;
+constexpr uint64_t kScreenProbeFallbackABI = 0x4c554d454e010048ull;
 constexpr uint64_t kCompactScreenProbeScheduleABI = 0x4c554d454e01001bull;
 constexpr uint64_t kCompactScreenProbeRayScheduleABI = 0x4c554d454e01001cull;
-constexpr uint64_t kCompactScreenProbeGatherABI = 0x4c554d454e010044ull;
-constexpr uint64_t kCompactScreenProbeFallbackABI = 0x4c554d454e010045ull;
+constexpr uint64_t kCompactScreenProbeGatherABI = 0x4c554d454e010049ull;
+constexpr uint64_t kCompactScreenProbeFallbackABI = 0x4c554d454e01004aull;
 constexpr uint64_t kCompactScreenProbeFilterABI = 0x4c554d454e010038ull;
 constexpr uint64_t kScreenProbeImportanceABI = 0x4c554d454e01003aull;
 constexpr uint64_t kScreenProbeIntegrationScheduleABI = 0x4c554d454e010039ull;
@@ -125,8 +125,9 @@ struct LumenScreenProbeGatherParams {
     ShaderSampledImage blueNoiseScalar;
     ShaderBuffer previousProbeExposure;
     float probeExposureFallback;
+    float hdrPreExposure;
 };
-static_assert(sizeof(LumenScreenProbeGatherParams) == 308 && offsetof(LumenScreenProbeGatherParams, detail) == 140 &&
+static_assert(sizeof(LumenScreenProbeGatherParams) == 312 && offsetof(LumenScreenProbeGatherParams, detail) == 140 &&
     offsetof(LumenScreenProbeGatherParams, traceReadback) == 208 &&
     offsetof(LumenScreenProbeGatherParams, interpolationReadback) == 228 &&
     offsetof(LumenScreenProbeGatherParams, blueNoiseVec2) == 248 &&
@@ -137,7 +138,7 @@ struct LumenActiveScreenProbeParams {
     Params base;
     ShaderBuffer workList, workState;
 };
-static_assert(sizeof(LumenActiveScreenProbeParams<LumenScreenProbeGatherParams>) == 316);
+static_assert(sizeof(LumenActiveScreenProbeParams<LumenScreenProbeGatherParams>) == 320);
 static_assert(sizeof(LumenActiveScreenProbeParams<LumenScreenProbeFilterParams>) == 88);
 
 struct LumenScreenProbeScheduleParams {
@@ -156,7 +157,7 @@ struct LumenScreenProbeFallbackParams {
     LumenActiveScreenProbeParams<LumenScreenProbeGatherParams> gather;
     ShaderBuffer rayWorkList, rayWorkCount;
 };
-static_assert(sizeof(LumenScreenProbeFallbackParams) == 324);
+static_assert(sizeof(LumenScreenProbeFallbackParams) == 328);
 
 template <typename Params>
 struct CompactScreenProbeScheduleParams {
@@ -261,8 +262,8 @@ static_assert(sizeof(LumenScreenProbeImportanceParams) == 128 &&
 using ActiveGatherParams = LumenActiveScreenProbeParams<LumenScreenProbeGatherParams>;
 static_assert(sizeof(CompactScreenProbeScheduleParams<LumenScreenProbeScheduleParams>) == 28);
 static_assert(sizeof(CompactScreenProbeScheduleParams<LumenScreenProbeRayScheduleParams>) == 44);
-static_assert(sizeof(CompactScreenProbeGatherParams<ActiveGatherParams>) == 328);
-static_assert(sizeof(CompactScreenProbeGatherParams<LumenScreenProbeFallbackParams>) == 336);
+static_assert(sizeof(CompactScreenProbeGatherParams<ActiveGatherParams>) == 332);
+static_assert(sizeof(CompactScreenProbeGatherParams<LumenScreenProbeFallbackParams>) == 340);
 static_assert(sizeof(CompactScreenProbeFilterParams) == 92);
 
 struct LumenScreenProbeClearParams {
@@ -283,6 +284,13 @@ public:
     bool supportsAsyncQueue() const override { return optionEnabled("asyncOverlap"); }
     QueueType queueType() const override { return QueueType::Graphics; }
     RenderPassReflection reflect(const RenderGraphCompileContext& context) const override;
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* directColor = context.input("directColor");
+        const float exposure = optionEnabled("preExposedHdr") && directColor != nullptr ? directColor->hdrPreExposure : 1.0f;
+        if (auto* color = context.output("color")) { color->hdrPreExposure = exposure; }
+        if (auto* comparisonColor = context.output("jitterComparisonColor")) { comparisonColor->hdrPreExposure = exposure; }
+    }
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
     {
         // A resource rebuild can reuse this pass while changing its trace topology.
@@ -301,6 +309,7 @@ public:
         const auto classifiedIntegration = properties().value("classifiedIntegration", RenderGraphProperties(false));
         const auto compactFilteredRadiance = properties().value("compactFilteredRadiance", RenderGraphProperties(false));
         const auto disocclusionFilter = properties().value("disocclusionSpatialFilter", RenderGraphProperties(false));
+        const auto preExposedHdr = properties().value("preExposedHdr", RenderGraphProperties(false));
         const auto temporalProducer = properties().value("temporalHistoryProducer", RenderGraphProperties(std::string{}));
         if (compiledTraceResolution_ && (!requested.is_number_integer() || requested != compiledTraceResolution_ ||
                 !active.is_boolean() || active != compiledActiveProbeDispatch_ ||
@@ -316,7 +325,8 @@ public:
                 !roughSpecular.is_boolean() || roughSpecular != compiledRoughSpecular_ || !classifiedIntegration.is_boolean() ||
                 classifiedIntegration != compiledClassifiedIntegration_ || !compactFilteredRadiance.is_boolean() ||
                 compactFilteredRadiance != compiledCompactFilteredRadiance_ || !disocclusionFilter.is_boolean() ||
-                disocclusionFilter != compiledDisocclusionSpatialFilter_ || !temporalProducer.is_string() ||
+                disocclusionFilter != compiledDisocclusionSpatialFilter_ || !preExposedHdr.is_boolean() ||
+                preExposedHdr != compiledPreExposedHdr_ || !temporalProducer.is_string() ||
                 temporalProducer.get_ref<const std::string&>() != temporalHistoryProducer_)) {
             return compile(context, log);
         }
@@ -395,6 +405,7 @@ private:
     bool compiledClassifiedIntegration_ = false;
     bool compiledCompactFilteredRadiance_ = false;
     bool compiledDisocclusionSpatialFilter_ = false;
+    bool compiledPreExposedHdr_ = false;
     std::string temporalHistoryProducer_;
     std::array<std::string, 2> temporalHistoryNames_;
     std::string screenTraceHistoryProducer_;
@@ -436,8 +447,9 @@ RenderPassReflection LumenScreenProbeGatherPass::reflect(const RenderGraphCompil
         rough.format = Format::RGBA16Sfloat;
         rough.colorEncoding = DisplayColorEncoding::SceneLinear;
     }
+    const Format hdrFormat = optionEnabled("preExposedHdr") ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
     reflection.addTextureInput("directColor", "Unexposed deferred scene color before indirect diffuse")
-        .sampledRead().format = Format::RGBA32Sfloat;
+        .sampledRead().format = hdrFormat;
     const auto jitterWidth = properties().find("fullResolutionJitterWidth");
     if (jitterWidth != properties().end() && jitterWidth->is_number() && *jitterWidth > 0.0f) {
         reflection.addTextureInput("jitterDepth", "Current reversed-Z depth for full-resolution probe interpolation")
@@ -650,7 +662,7 @@ RenderPassReflection LumenScreenProbeGatherPass::reflect(const RenderGraphCompil
     }
     auto& color = reflection.addTextureOutput("color", "Unexposed scene color with indirect diffuse")
         .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-    color.format = Format::RGBA32Sfloat;
+    color.format = hdrFormat;
     color.colorEncoding = DisplayColorEncoding::SceneLinear;
     if (compareJitter) {
         auto& comparisonDiffuse = reflection.addTextureOutput("jitterComparisonIndirectDiffuse", "Indirect diffuse with interpolation jitter")
@@ -659,7 +671,7 @@ RenderPassReflection LumenScreenProbeGatherPass::reflect(const RenderGraphCompil
         comparisonDiffuse.colorEncoding = DisplayColorEncoding::SceneLinear;
         auto& comparisonColor = reflection.addTextureOutput("jitterComparisonColor", "Unexposed scene color with interpolation jitter")
             .storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-        comparisonColor.format = Format::RGBA32Sfloat;
+        comparisonColor.format = hdrFormat;
         comparisonColor.colorEncoding = DisplayColorEncoding::SceneLinear;
     }
     return reflection;
@@ -672,7 +684,7 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
             "detailTracing", "screenGDFContinuation", "gdfPrefixValidation", "gdfPrefixRejectReceding",
             "gdfPrefixMeshValidation", "fixedProbeDirections", "activeProbeDispatch", "splitProbeTracing", "compactProbeAtlas",
             "probeJitterComparison", "exportIndirectIrradiance", "fastLightingUpdate", "roughSpecular", "classifiedIntegration",
-            "compactFilteredRadiance", "disocclusionSpatialFilter"}) {
+            "compactFilteredRadiance", "disocclusionSpatialFilter", "preExposedHdr"}) {
         const auto value = properties().find(name);
         if (value != properties().end() && !value->is_boolean()) {
             log += "Lumen Screen Probe Gather requires a boolean " + std::string(name);
@@ -680,6 +692,7 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
         }
     }
     const bool finalGather = optionEnabled("finalGather");
+    compiledPreExposedHdr_ = optionEnabled("preExposedHdr");
     compiledExportIndirectIrradiance_ = optionEnabled("exportIndirectIrradiance");
     if (compiledExportIndirectIrradiance_ && !finalGather) {
         log = "Lumen exportIndirectIrradiance requires Final Gather";
@@ -879,6 +892,7 @@ Result<> LumenScreenProbeGatherPass::compile(const RenderGraphCompileContext& co
     }
 
     std::vector<SlangMacroDefine> defines;
+    if (compiledPreExposedHdr_) { defines.push_back({"METALLIC_LUMEN_PRE_EXPOSED_HDR", "1"}); }
     if (compiledCompactFilteredRadiance_) { defines.push_back({"METALLIC_LUMEN_COMPACT_FILTERED_RADIANCE", "1"}); }
     if (finalGather) { defines.push_back({"METALLIC_LUMEN_FINAL_GATHER", "1"}); }
     if (activeProbeDispatch) { defines.push_back({"METALLIC_LUMEN_ACTIVE_PROBES", "1"}); }
@@ -1214,6 +1228,12 @@ Result<> LumenScreenProbeGatherPass::execute(RenderGraphExecutionContext& contex
     params.position = writer.sampledImageHandle(context.inputTexture("position").view());
     params.normal = writer.sampledImageHandle(context.inputTexture("normal").view());
     params.diffuse = writer.sampledImageHandle(context.inputTexture("diffuse").view());
+    const auto* directColorResource = context.input("directColor");
+    params.hdrPreExposure = compiledPreExposedHdr_
+        ? ((directColorResource != nullptr && std::isfinite(directColorResource->hdrPreExposure) &&
+            directColorResource->hdrPreExposure > 0.0f)
+              ? directColorResource->hdrPreExposure : 1.0f)
+        : 1.0f;
     params.directColor = writer.sampledImageHandle(context.inputTexture("directColor").view());
     params.traceOutput = writer.buffer(context.outputBuffer("probeRadiance").buffer());
     params.traceInput = params.traceOutput;

@@ -43,7 +43,8 @@
                 "exportLumenSpecular": true,
                 "exportLumenDiffuseAlbedo": true,
                 "materialBinning": true,
-                "outputLinear": true
+                "outputLinear": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -54,7 +55,8 @@
             "properties": {
                 "mode": "Quality",
                 "fallbackToInput": true,
-                "exportOutputGuides": true
+                "exportOutputGuides": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -62,7 +64,9 @@
             "name": "AutoExposure",
             "type": "AutoExposurePass",
             "position": {"x": 1440, "y": 250},
-            "properties": {}
+            "properties": {
+                "preExposedHdr": true
+            }
         },
         {
             "id": 5,
@@ -175,7 +179,8 @@
                 "exportResolveVariance": true,
                 "asyncOverlap": true,
                 "hardwareAlphaTest": true,
-                "hitLighting": true
+                "hitLighting": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -201,7 +206,8 @@
                 "neighborhoodClamp": true,
                 "neighborhoodClampGamma": 1.5,
                 "varianceGuidedBilateral": true,
-                "asyncOverlap": true
+                "asyncOverlap": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -230,7 +236,8 @@
             "type": "LumenReflectionCompositePass",
             "position": {"x": 1760, "y": 810},
             "properties": {
-                "roughSpecular": true
+                "roughSpecular": true,
+                "preExposedHdr": true
             }
         }
     ],

@@ -93,7 +93,8 @@
                 "path": "Asset/MiniZorah/zorah_main_public.v2.gltf",
                 "exportUpscalerGuides": true,
                 "materialBinning": true,
-                "outputLinear": true
+                "outputLinear": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -106,7 +107,8 @@
             },
             "properties": {
                 "mode": "Quality",
-                "exportOutputGuides": true
+                "exportOutputGuides": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -117,7 +119,9 @@
                 "x": 1440,
                 "y": 250
             },
-            "properties": {}
+            "properties": {
+                "preExposedHdr": true
+            }
         },
         {
             "id": 5,
