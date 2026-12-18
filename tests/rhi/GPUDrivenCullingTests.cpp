@@ -547,17 +547,30 @@ public:
                 for (int flag = 0; flag < int(flags.size()); ++flag) {
                     graph.setNodeRuntimeProperty(raster, flags[flag], configuration != -2 && configuration != flag);
                 }
-                for (uint32_t frame = 0; frame < 3; ++frame) {
-                    if (!preview.render(graph, 799, 292)) { return RHITestResult::fail(preview.lastLog()); }
-                    if (configuration != -2 && preview.pixels() != reference) { valid = false; }
-                }
-                const auto& pixels = preview.pixels();
                 if (configuration == -2) {
-                    reference = pixels;
-                    const auto covered = std::count_if(pixels.begin(), pixels.end(),
+                    // Wait for streaming LOD pages to converge before recording the unculled oracle.
+                    std::vector<uint32_t> previous;
+                    uint32_t stableFrames = 0;
+                    for (uint32_t frame = 0; frame < 16; ++frame) {
+                        if (!preview.render(graph, 799, 292)) { return RHITestResult::fail(preview.lastLog()); }
+                        if (frame > 0 && preview.pixels() == previous) {
+                            if (++stableFrames >= 2 && frame >= 2) { break; }
+                        } else {
+                            stableFrames = 0;
+                        }
+                        previous = preview.pixels();
+                    }
+                    reference = preview.pixels();
+                    const auto covered = std::count_if(reference.begin(), reference.end(),
                         [](uint32_t pixel) { return (pixel & 255u) >= 64u; });
                     if (covered < 10000) { return RHITestResult::fail("Sponza reference contains too little geometry"); }
+                } else {
+                    for (uint32_t frame = 0; frame < 3; ++frame) {
+                        if (!preview.render(graph, 799, 292)) { return RHITestResult::fail(preview.lastLog()); }
+                        if (preview.pixels() != reference) { valid = false; }
+                    }
                 }
+                const auto& pixels = preview.pixels();
                 size_t changed = 0;
                 for (size_t pixel = 0; pixel < pixels.size(); ++pixel) { changed += pixels[pixel] != reference[pixel]; }
                 spdlog::info("[Sponza culling] camera={} configuration={} changed={}", cameraIndex, configuration, changed);

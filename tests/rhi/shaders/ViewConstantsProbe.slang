@@ -26,4 +26,12 @@ void viewConstantsProbeMain()
     output[0].jitter = input[0].jitter;
     output[0].frame = input[0].frame;
     output[0].outputSize = input[0].outputSize;
+    output[0].currentBasis.forward = input[0].currentBasis.forward;
+    output[0].currentBasis.rightHalfFov = input[0].currentBasis.rightHalfFov;
+    output[0].currentBasis.upHalfFov = input[0].currentBasis.upHalfFov;
+    output[0].currentBasis.projection = input[0].currentBasis.projection;
+    output[0].previousBasis.forward = input[0].previousBasis.forward;
+    output[0].previousBasis.rightHalfFov = input[0].previousBasis.rightHalfFov;
+    output[0].previousBasis.upHalfFov = input[0].previousBasis.upHalfFov;
+    output[0].previousBasis.projection = input[0].previousBasis.projection;
 }

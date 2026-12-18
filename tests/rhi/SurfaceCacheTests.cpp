@@ -5521,7 +5521,7 @@ private:
             return x == expectedX && z == 1u && (y == 1u || (x == 0 && y == 0));
         };
         if (!checkArgs(0, activeTiles) || !checkArgs(1, clearTiles) ||
-            !(checkArgs(2, activeTiles) || checkArgs(2, (activeTiles + 15u) / 16u)) ||
+            !(checkArgs(2, activeTiles) || checkArgs(2, (activeTiles + 3u) / 4u)) ||
             (traceHandoff && !checkArgs(3, (detailRays + 63u) / 64u)) || !checkArgs(4, (gdfRays + 63u) / 64u)) {
             return "Indirect reflection arguments did not match their compacted work counts";
         }
