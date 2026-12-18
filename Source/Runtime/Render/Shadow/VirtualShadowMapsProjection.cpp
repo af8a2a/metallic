@@ -79,7 +79,8 @@ Result<> VirtualShadowMaps::preparePointFaces(CommandBuffer& commands,
         auto* frame = RenderFrameContext::from(commands);
         auto table = state.pool->buffer(10, {.size = sizeof(faces), .structureStride = sizeof(ShadowFace),
             .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload},
-            frame && frame->recording() ? frame->completion() : GPUCompletionPoint{});
+            commands, frame && frame->recording() ? frame->completion() : GPUCompletionPoint{},
+            VirtualShadowMaps::ResourcePool::ReuseMode::HostComplete);
         if (!table) { return std::unexpected(table.error()); }
         state.resources->pointFaces = std::move(*table);
         void* mapped = state.resources->pointFaces->map();
@@ -153,8 +154,10 @@ Result<> VirtualShadowMaps::projectPrepared(CommandBuffer& commands, CPUProfileR
     }
     const TextureBarrierDesc outputBegin[]{
         {.texture = state.resources->textures[1].get(), .oldLayout = TextureLayout::Undefined, .newLayout = TextureLayout::General,
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
             .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
         {.texture = state.resources->textures[2].get(), .oldLayout = TextureLayout::Undefined, .newLayout = TextureLayout::General,
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
             .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}}};
     if (!state.externalOutput) {
         if (auto r = commands.synchronize({.textures = outputBegin}); !r) { return r; }
@@ -411,7 +414,8 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
     auto* frame = RenderFrameContext::from(commands);
     auto table = first.pool->buffer(11, {.size = jobs.size() * sizeof(ShadowProjectionJob),
         .structureStride = sizeof(ShadowProjectionJob), .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload},
-        frame && frame->recording() ? frame->completion() : GPUCompletionPoint{});
+        commands, frame && frame->recording() ? frame->completion() : GPUCompletionPoint{},
+        VirtualShadowMaps::ResourcePool::ReuseMode::HostComplete);
     if (!table) { return std::unexpected(table.error()); }
     first.resources->projectionJobs = std::move(*table);
     void* mapped = first.resources->projectionJobs->map();
@@ -435,7 +439,8 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
         }
         auto context = first.pool->buffer(14, {.size = sizeof(gridData), .structureStride = sizeof(gridData),
             .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload},
-            frame && frame->recording() ? frame->completion() : GPUCompletionPoint{});
+            commands, frame && frame->recording() ? frame->completion() : GPUCompletionPoint{},
+            VirtualShadowMaps::ResourcePool::ReuseMode::HostComplete);
         if (!context) { return std::unexpected(context.error()); }
         first.resources->projectionGrid = std::move(*context);
         void* destination = first.resources->projectionGrid->map();
@@ -470,7 +475,7 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
                 outputBegin.push_back({.texture = texture,
                     .oldLayout = state.externalOutput ? TextureLayout::General : TextureLayout::Undefined,
                     .newLayout = TextureLayout::General,
-                    .before = state.externalOutput ? SyncScope{PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite} : SyncScope{},
+                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
                     .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}, .range = range});
                 if (!state.externalOutput) {
                     outputEnd.push_back({.texture = texture, .oldLayout = TextureLayout::General, .newLayout = TextureLayout::ShaderRead,

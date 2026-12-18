@@ -891,12 +891,21 @@ public:
                 later.begin();
                 next = record(later, *pooled, false);
                 nextReference = record(later, laterReference, true);
-                check(next.resources.pageTable != completed.resources.pageTable && next.resources.pageTable != old.resources.pageTable,
-                    "Pooled page table reused while a completed producer still had an in-flight reader");
-                check(next.resources.projections != old.resources.projections && next.resources.statistics != old.resources.statistics &&
-                    next.resources.texture != old.resources.texture,
-                    "Pooled upload, statistics or output resource reused before GPU completion");
+                // Host uploads must wait for GPU completion before CPU overwrite;
+                // ping-pong page tables keep 2 slots (never aliasing previousPages);
+                // device-only intermediates and output textures reuse 1 backing in GPU order.
+                check(next.resources.pageTable != old.resources.pageTable,
+                    "Pooled page table aliased the previous frame's active page table");
+                check(next.resources.pageTable == completed.resources.pageTable,
+                    "Pooled page table allocated a third backing instead of ping-ponging in GPU order");
+                check(next.resources.projections != old.resources.projections,
+                    "Pooled host upload reused before GPU completion");
+                check(next.resources.statistics == old.resources.statistics &&
+                    next.resources.texture == old.resources.texture,
+                    "Pooled device-only statistics or output texture duplicated while in flight");
                 const auto inFlight = pooled->resourcePoolStats();
+                check(inFlight.retainedTextures == restabilized.retainedTextures,
+                    "In-flight VSM duplicated pooled textures instead of reusing in GPU order");
                 next.resources.resourceOwner.reset();
                 later.submit();
                 pooled.reset();

@@ -184,7 +184,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     uint32_t coarseQueueHandle = UINT32_MAX;
     if (requestPackedCoarseRaster) {
         auto queue = pool_->buffer(ResourcePool::kCoarseRasterQueue, {.size = coarseQueueBytes,
-            .structureStride = sizeof(uint32_t), .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::Device}, completion);
+            .structureStride = sizeof(uint32_t), .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::Device},
+            commands, completion, ResourcePool::ReuseMode::DeviceSequential);
         auto lease = queue.and_then([&](const auto& buffer) { return state->registry->storageBuffer(*buffer); });
         if (lease) {
             state->resources->coarseRasterQueue = std::move(*queue);
@@ -614,10 +615,14 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         const uint64_t uploadBytes = index == 8 ? remapUploadBytes : sizes[index];
         if (data[index]) { hostUploadBytes += uploadBytes; ++hostUploadBuffers; }
         CPUProfileScope bufferPhase(profiler ? &bufferProfile : nullptr, bufferPhases[0]);
+        const auto reuseMode = data[index] ? ResourcePool::ReuseMode::HostComplete :
+            index == 1 ? ResourcePool::ReuseMode::DevicePingPong : ResourcePool::ReuseMode::DeviceSequential;
+        const Buffer* exclude = index == 1 && reuse ? cache_->pages.get() : nullptr;
         auto buffer = pool_->buffer(index, {.size = sizes[index], .structureStride = strides[index],
             .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource |
                 (index == 7 ? BufferUsageBits::Indirect : BufferUsageBits::None),
-            .memoryLocation = data[index] ? MemoryLocation::HostUpload : MemoryLocation::Device}, completion);
+            .memoryLocation = data[index] ? MemoryLocation::HostUpload : MemoryLocation::Device},
+            commands, completion, reuseMode, exclude);
         if (!buffer) { return std::unexpected(buffer.error()); }
         state->resources->buffers[index] = std::move(*buffer);
         bufferPhase.next(bufferPhases[1]);
@@ -666,12 +671,9 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         // Cache hits bypass texture acquisition. Still retire obsolete extents
         // once their GPU work and readers finish, so shrinking a page budget
         // does not retain the previous large atlas indefinitely.
-        std::erase_if(pool_->textures[index], [&](const auto& entry) {
+        pool_->pruneObsoleteTextures(index, [&](const auto& entry) {
             const auto& desc = entry.resource.texture->desc();
-            const bool obsolete = (index != 0 && output) || desc.width != textureWidth || desc.height != textureHeight;
-            if (!obsolete || entry.resource.texture.use_count() != 1 || !entry.completion.isComplete()) { return false; }
-            ++pool_->stats.textureEvictions;
-            return true;
+            return (index != 0 && output) || desc.width != textureWidth || desc.height != textureHeight;
         });
         if (index != 0 && output) {
             auto* target = index == 1 ? output->shadow : output->debug;
@@ -704,7 +706,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         } else {
             auto texture = pool_->texture(index, {.usage = TextureUsageBits::Sampled | TextureUsageBits::TransferSource |
                 (index == 0 ? TextureUsageBits::DepthStencilAttachment : TextureUsageBits::Storage),
-                .format = formats[index], .width = textureWidth, .height = textureHeight}, completion, push.pageSize);
+                .format = formats[index], .width = textureWidth, .height = textureHeight}, commands, completion, push.pageSize);
             if (!texture) { return std::unexpected(texture.error()); }
             state->resources->textures[index] = std::move(texture->texture);
             state->resources->views[index] = std::move(texture->view);
@@ -716,13 +718,10 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     }
     // Static atlases obey the same completion/reader retirement rule as the composite atlas.
     // Run this on cache hits and after disabling layering, not only on pool acquisition.
-    std::erase_if(pool_->textures[3], [&](const auto& entry) {
+    pool_->pruneObsoleteTextures(3, [&](const auto& entry) {
         const auto& desc = entry.resource.texture->desc();
-        const bool obsolete = !layered || desc.width != push.physicalPagesX * push.pageSize ||
+        return !layered || desc.width != push.physicalPagesX * push.pageSize ||
             desc.height != push.physicalPagesY * push.pageSize;
-        if (!obsolete || entry.resource.texture.use_count() != 1 || !entry.completion.isComplete()) { return false; }
-        ++pool_->stats.textureEvictions;
-        return true;
     });
     if (layered) {
         if (sharedPhysicalPool) {
@@ -732,7 +731,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         } else {
             auto atlas = pool_->texture(3, {.usage = TextureUsageBits::Sampled | TextureUsageBits::TransferSource |
                 TextureUsageBits::DepthStencilAttachment, .format = Format::D32Sfloat,
-                .width = push.physicalPagesX * push.pageSize, .height = push.physicalPagesY * push.pageSize}, completion, push.pageSize);
+                .width = push.physicalPagesX * push.pageSize, .height = push.physicalPagesY * push.pageSize}, commands, completion, push.pageSize);
             if (!atlas) { return std::unexpected(atlas.error()); }
             state->resources->staticAtlas = std::make_shared<ShadowAtlas>(std::move(*atlas));
         }
@@ -746,7 +745,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             const size_t firstSlot = ResourcePool::kCasterLayerBufferFirst + group * VirtualShadowMapCasterLayerBindings::kBufferCount;
             const auto acquireUpload = [&](size_t index, const BufferDesc& desc) {
                 const auto before = pool_->stats.bufferCreates;
-                auto buffer = pool_->buffer(firstSlot + index, desc, completion);
+                auto buffer = pool_->buffer(firstSlot + index, desc, commands, completion, ResourcePool::ReuseMode::HostComplete);
                 layerCreates[index != 0] += pool_->stats.bufferCreates - before;
                 ++layerUploads[index != 0];
                 return buffer;
@@ -785,7 +784,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         // Finalize writes the HZB job count/list. Propagate publishes its 2D
         // dispatch, followed by disjoint cluster-visibility indirect arguments.
         auto jobs = pool_->buffer(15, {.size = uint64_t(6u + push.physicalPageCount + visibilityBatches * 3u) * sizeof(uint32_t), .structureStride = 4,
-            .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect, .memoryLocation = MemoryLocation::Device}, completion);
+            .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect, .memoryLocation = MemoryLocation::Device},
+            commands, completion, ResourcePool::ReuseMode::DeviceSequential);
         if (!jobs) { return std::unexpected(jobs.error()); }
         state->resources->staticHZBJobs = *jobs;
         auto pyramidLease = state->registry->storageBuffer(*state->resources->staticHZB);
@@ -797,7 +797,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         cacheDiagnostics[40] = UINT32_MAX;
         if (visibilityBatches) {
             auto masks = pool_->buffer(16, {.size = uint64_t(clusterCapacity) * sizeof(uint32_t), .structureStride = 4,
-                .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::Device}, completion);
+                .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::Device},
+                commands, completion, ResourcePool::ReuseMode::DeviceSequential);
             if (!masks) { return std::unexpected(masks.error()); }
             state->resources->clusterVisibility = *masks;
             auto maskLease = state->registry->storageBuffer(**masks);
@@ -838,10 +839,13 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             state->resources->lodPageCount = cache_->lodPageCount;
         }
         auto acquireLOD = [&](size_t slot, uint64_t words, std::shared_ptr<Buffer>& target,
-            uint32_t& handle, bool upload = false, uint32_t stride = sizeof(uint32_t)) -> Result<> {
+            uint32_t& handle, bool upload = false, uint32_t stride = sizeof(uint32_t), const Buffer* exclude = nullptr) -> Result<> {
+            const auto mode = upload ? ResourcePool::ReuseMode::HostComplete :
+                slot == 19 ? ResourcePool::ReuseMode::DevicePingPong : ResourcePool::ReuseMode::DeviceSequential;
             auto buffer = pool_->buffer(slot, {.size = std::max<uint64_t>(words, 1) * sizeof(uint32_t), .structureStride = stride,
                 .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
-                .memoryLocation = upload ? MemoryLocation::HostUpload : MemoryLocation::Device}, completion);
+                .memoryLocation = upload ? MemoryLocation::HostUpload : MemoryLocation::Device},
+                commands, completion, mode, exclude);
             if (!buffer) { return std::unexpected(buffer.error()); }
             target = *buffer;
             auto lease = state->registry->storageBuffer(*target);
@@ -882,7 +886,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             if (auto r = acquireLOD(18, uint64_t(context.viewCount) * context.groupStateCount,
                 state->resources->lodGroupStates, context.groupStates); !r) { return std::unexpected(r.error()); }
             if (auto r = acquireLOD(19, uint64_t(context.viewCount) * context.clusterCount,
-                state->resources->lodSelection, context.selected); !r) { return std::unexpected(r.error()); }
+                state->resources->lodSelection, context.selected, false, sizeof(uint32_t),
+                context.previousValid ? cache_->lodSelection.get() : nullptr); !r) { return std::unexpected(r.error()); }
             if (auto r = acquireLOD(20, lodChangeTotalWords,
                 state->resources->lodChanges, context.changed, true); !r) { return std::unexpected(r.error()); }
             auto* changeData = static_cast<uint32_t*>(state->resources->lodChanges->map());
@@ -926,7 +931,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             }
             state->resources->hybridDepth = scratch;
         } else {
-            auto scratch = pool_->buffer(22, desc, completion);
+            auto scratch = pool_->buffer(22, desc, commands, completion, ResourcePool::ReuseMode::DeviceSequential);
             if (!scratch) { return std::unexpected(scratch.error()); }
             state->resources->hybridDepth = std::move(*scratch);
         }
@@ -950,7 +955,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             }
             state->resources->rasterHZB = pyramid;
         } else {
-            auto pyramid = pool_->buffer(23, desc, completion);
+            auto pyramid = pool_->buffer(23, desc, commands, completion, ResourcePool::ReuseMode::DeviceSequential);
             if (!pyramid) { return std::unexpected(pyramid.error()); }
             state->resources->rasterHZB = std::move(*pyramid);
         }
@@ -961,7 +966,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     }
     if (hierarchyHZB) {
         auto queue = pool_->buffer(24, {.size = uint64_t(instanceCount) * sizeof(uint32_t),
-            .structureStride = sizeof(uint32_t), .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::Device}, completion);
+            .structureStride = sizeof(uint32_t), .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::Device},
+            commands, completion, ResourcePool::ReuseMode::DeviceSequential);
         if (!queue) { return std::unexpected(queue.error()); }
         state->resources->hierarchyHZBQueue = std::move(*queue);
         auto lease = state->registry->storageBuffer(*state->resources->hierarchyHZBQueue);
@@ -973,7 +979,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     }
     auto diagnostics = pool_->buffer(12, {.size = sizeof(cacheDiagnostics), .structureStride = 4,
         .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
-        .memoryLocation = MemoryLocation::HostUpload}, completion);
+        .memoryLocation = MemoryLocation::HostUpload}, commands, completion, ResourcePool::ReuseMode::HostComplete);
     if (!diagnostics) { return std::unexpected(diagnostics.error()); }
     state->resources->cacheDiagnostics = *diagnostics;
     void* diagnosticData = (*diagnostics)->map();
@@ -1007,7 +1013,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         }
         receiverData.recordCapacity = stream.visibleRecordCapacity;
         auto table = pool_->buffer(13, {.size = sizeof(receiverData), .structureStride = sizeof(receiverData),
-            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload}, completion);
+            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload},
+            commands, completion, ResourcePool::ReuseMode::HostComplete);
         if (!table) { return std::unexpected(table.error()); }
         state->resources->receiverGeometry = std::move(*table);
         void* mapped = state->resources->receiverGeometry->map();
@@ -1586,12 +1593,23 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     auto gpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM reset") : RenderGraphExecutionContext::ProfileScope{};
     auto resetGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM reset prepare") : RenderGraphExecutionContext::ProfileScope{};
     commands.hostWriteBarrier();
-    std::array<BufferBarrierDesc, 5> recycledReady;
+    std::vector<BufferBarrierDesc> recycledReady;
+    recycledReady.reserve(7);
     constexpr std::array<size_t, 5> deviceSlots{1, 3, 4, 7, 9};
-    for (size_t index = 0; index < deviceSlots.size(); ++index) {
-        recycledReady[index] = {.buffer = state->resources->buffers[deviceSlots[index]].get(),
+    for (size_t slot : deviceSlots) {
+        recycledReady.push_back({.buffer = state->resources->buffers[slot].get(),
             .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
-            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+    }
+    if (state->resources->coarseRasterQueue) {
+        recycledReady.push_back({.buffer = state->resources->coarseRasterQueue.get(),
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+    }
+    if (state->resources->hierarchyHZBQueue) {
+        recycledReady.push_back({.buffer = state->resources->hierarchyHZBQueue.get(),
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
     }
     if (auto r = commands.synchronize({.buffers = recycledReady}); !r) { return std::unexpected(r.error()); }
     if (staticPageHZB) {
@@ -1904,7 +1922,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 const bool loadDepth = !mainPass || reuse || sharedPhysicalPool;
                 const TextureBarrierDesc depthBegin{.texture = rasterTexture, .oldLayout = loadDepth ? TextureLayout::ShaderRead : TextureLayout::Undefined,
                     .newLayout = TextureLayout::DepthStencilAttachment,
-                    .before = {PipelineStageBits::AllCommands, loadDepth ? AccessBits::MemoryRead | AccessBits::MemoryWrite : AccessBits::None},
+                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
                     .after = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilRead | AccessBits::DepthStencilWrite},
                     .range = {0, 1, 0, rasterTexture->desc().layerCount}};
                 if (auto r = commands.synchronize({.textures = {&depthBegin, 1}}); !r) { return std::unexpected(r.error()); }

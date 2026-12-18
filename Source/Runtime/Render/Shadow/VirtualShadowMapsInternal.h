@@ -106,6 +106,8 @@ struct SharedShadowPoolStorage
     std::vector<std::shared_ptr<Buffer>> hzbBanks;
     std::shared_ptr<Buffer> hzbTable;
     std::shared_ptr<Buffer> hybridDepth, rasterHZB;
+    std::shared_ptr<Buffer> metadata, batchArguments;
+    std::array<std::shared_ptr<Buffer>, 2> historySlots;
     std::vector<ResourceLease> leases;
 };
 
@@ -394,15 +396,31 @@ struct VirtualShadowMaps::ResourcePool
 {
     static constexpr size_t kCasterLayerBufferFirst = 25;
     static constexpr size_t kCoarseRasterQueue = kCasterLayerBufferFirst + 2 * VirtualShadowMapCasterLayerBindings::kBufferCount;
+    enum class ReuseMode : uint8_t
+    {
+        // Host-visible uploads must wait for GPU completion before CPU overwrite.
+        HostComplete,
+        // Device-only intermediates reuse a single backing in GPU queue order.
+        // Callers that need readback must copy within the producing command buffer
+        // rather than reading a retained Device buffer after a later frame overwrites it.
+        DeviceSequential,
+        // Temporal ping-pong device buffers (pages, lodSelection) keep two slots
+        // so the current frame never aliases the previous-frame cache input.
+        DevicePingPong,
+    };
     struct BufferEntry
     {
         std::shared_ptr<Buffer> buffer;
         GPUCompletionPoint completion;
+        GPUCompletionPoint previousCompletion;
+        std::shared_ptr<SubmissionTransaction> submission;
     };
     struct TextureEntry
     {
         virtual_shadow_map_detail::ShadowAtlas resource;
         GPUCompletionPoint completion;
+        GPUCompletionPoint previousCompletion;
+        std::shared_ptr<SubmissionTransaction> submission;
         uint32_t pageSize = 0;
     };
     Device* device = nullptr;
@@ -411,24 +429,147 @@ struct VirtualShadowMaps::ResourcePool
     std::array<std::shared_ptr<TextureView>, 2> externalViews;
     std::array<VirtualShadowMapCasterLayerCache, 2> casterLayerCaches;
     VirtualShadowMapResourcePoolStats stats;
+    GPUCompletionPoint lastAcceptedCompletion;
+    GPUCompletionPoint activeCompletion;
+    std::shared_ptr<SubmissionTransaction> activeSubmission;
+    bool dependencyAdded = false;
 
-    Result<std::shared_ptr<Buffer>> buffer(size_t slot, const BufferDesc& desc, const GPUCompletionPoint& completion)
+    static bool isIdleForEviction(const GPUCompletionPoint& completion, const std::shared_ptr<SubmissionTransaction>& submission, long useCount)
     {
+        return !submission && useCount == 1 && (!completion.valid() || completion.isComplete());
+    }
+
+    static bool isSubmittedUnfinished(const GPUCompletionPoint& completion, const GPUCompletionPoint& current)
+    {
+        return completion.valid() && completion.isSubmitted() && !completion.isCancelled() && !completion.sameSubmission(current);
+    }
+
+    void resolveActiveSubmission()
+    {
+        if (!activeSubmission) { return; }
+        const bool cancelled = activeSubmission->cancelled() || activeCompletion.isCancelled();
+        const bool submitted = !cancelled && activeSubmission->resolved() && activeCompletion.isSubmitted();
+        if (!cancelled && !submitted) { return; }
+        auto resolve = [&](auto& entry) {
+            if (entry.submission != activeSubmission) { return; }
+            if (cancelled) { entry.completion = entry.previousCompletion; }
+            entry.previousCompletion = {};
+            entry.submission.reset();
+        };
+        for (auto& slot : buffers) {
+            for (auto& entry : slot) { resolve(entry); }
+        }
+        for (auto& slot : textures) {
+            for (auto& entry : slot) { resolve(entry); }
+        }
+        if (submitted) { lastAcceptedCompletion = activeCompletion; }
+        activeSubmission.reset();
+        activeCompletion = {};
+        dependencyAdded = false;
+    }
+
+    Result<> ensureRecording(CommandBuffer& commands, const GPUCompletionPoint& completion)
+    {
+        resolveActiveSubmission();
+        if (!completion.valid()) { return {}; }
+        if (activeSubmission && activeCompletion.sameSubmission(completion)) { return {}; }
+        if (activeSubmission) { return {}; }
+        auto transaction = std::make_shared<SubmissionTransaction>(nullptr, nullptr);
+        if (auto r = commands.addSubmissionTransaction(transaction); !r) { return r; }
+        activeSubmission = std::move(transaction);
+        activeCompletion = completion;
+        dependencyAdded = false;
+        return {};
+    }
+
+    Result<> ensureOrderDependency(CommandBuffer& commands, const GPUCompletionPoint& entryCompletion, const GPUCompletionPoint& current)
+    {
+        if (!dependencyAdded && isSubmittedUnfinished(lastAcceptedCompletion, current)) {
+            if (auto r = addCommandDependency(commands, lastAcceptedCompletion); !r) { return r; }
+            dependencyAdded = true;
+        }
+        if (isSubmittedUnfinished(entryCompletion, current) &&
+            (!lastAcceptedCompletion.valid() || !entryCompletion.sameSubmission(lastAcceptedCompletion))) {
+            if (auto r = addCommandDependency(commands, entryCompletion); !r) { return r; }
+        }
+        return {};
+    }
+
+    template <typename Predicate>
+    void pruneObsoleteTextures(size_t slot, Predicate&& isObsolete)
+    {
+        resolveActiveSubmission();
+        std::erase_if(textures[slot], [&](const TextureEntry& entry) {
+            if (!isObsolete(entry) || !isIdleForEviction(entry.completion, entry.submission, entry.resource.texture.use_count())) {
+                return false;
+            }
+            ++stats.textureEvictions;
+            return true;
+        });
+    }
+
+    Result<std::shared_ptr<Buffer>> buffer(size_t slot, const BufferDesc& desc, CommandBuffer& commands,
+        const GPUCompletionPoint& completion, ReuseMode mode = ReuseMode::HostComplete, const Buffer* exclude = nullptr)
+    {
+        if (auto r = ensureRecording(commands, completion); !r) { return std::unexpected(r.error()); }
+        const bool trackInPool = completion.valid() && activeSubmission && activeCompletion.sameSubmission(completion);
+        const bool deviceReuse = mode != ReuseMode::HostComplete && desc.memoryLocation == MemoryLocation::Device;
         BufferEntry* vacant = nullptr;
-        if (completion.valid()) {
-            for (auto& entry : buffers[slot]) {
-                // Descriptor leases retain allocations, not wrappers. Completion
-                // covers those GPU users; wrapper owners protect cache readers
-                // and deferred projection results independently of that point.
-                if (entry.buffer.use_count() != 1 || !entry.completion.isComplete()) { continue; }
+        if (trackInPool) {
+            size_t chosenIndex = SIZE_MAX;
+            for (size_t index = 0; index < buffers[slot].size(); ++index) {
+                auto& entry = buffers[slot][index];
+                if (entry.submission) { continue; }
                 const auto& existing = entry.buffer->desc();
-                if (existing.size >= desc.size && existing.structureStride == desc.structureStride &&
-                    existing.usage == desc.usage && existing.memoryLocation == desc.memoryLocation) {
-                    entry.completion = completion;
-                    ++stats.bufferReuses;
-                    return entry.buffer;
+                const bool compatible = existing.size >= desc.size && existing.structureStride == desc.structureStride &&
+                    existing.usage == desc.usage && existing.memoryLocation == desc.memoryLocation;
+                if (deviceReuse) {
+                    if (entry.buffer.get() == exclude) { continue; }
+                    if (compatible) {
+                        chosenIndex = index;
+                        break;
+                    }
+                    if (!vacant && isIdleForEviction(entry.completion, entry.submission, entry.buffer.use_count())) {
+                        vacant = &entry;
+                    }
+                } else {
+                    // Host uploads require GPU completion and sole wrapper ownership
+                    // before CPU writes may overwrite the mapped memory.
+                    if (!isIdleForEviction(entry.completion, entry.submission, entry.buffer.use_count())) { continue; }
+                    if (compatible) {
+                        chosenIndex = index;
+                        break;
+                    }
+                    if (!vacant) { vacant = &entry; }
                 }
-                vacant = &entry;
+            }
+            if (chosenIndex != SIZE_MAX) {
+                auto& chosen = buffers[slot][chosenIndex];
+                if (deviceReuse) {
+                    if (auto r = ensureOrderDependency(commands, chosen.completion, completion); !r) {
+                        return std::unexpected(r.error());
+                    }
+                }
+                chosen.previousCompletion = chosen.completion;
+                chosen.completion = completion;
+                chosen.submission = activeSubmission;
+                std::shared_ptr<Buffer> result = chosen.buffer;
+                ++stats.bufferReuses;
+                if (deviceReuse) {
+                    // Evict any obsolete idle buffers left behind by prior capacity changes.
+                    const Buffer* keep = result.get();
+                    std::erase_if(buffers[slot], [&](const BufferEntry& entry) {
+                        if (entry.buffer.get() == keep || entry.buffer.get() == exclude) { return false; }
+                        const bool oversizedDiscard = mode == ReuseMode::DeviceSequential ||
+                            entry.buffer->desc().size < desc.size;
+                        if (!oversizedDiscard || !isIdleForEviction(entry.completion, entry.submission, entry.buffer.use_count())) {
+                            return false;
+                        }
+                        ++stats.bufferEvictions;
+                        return true;
+                    });
+                }
+                return result;
             }
         }
         if (vacant) { vacant->buffer.reset(); ++stats.bufferEvictions; }
@@ -441,28 +582,57 @@ struct VirtualShadowMaps::ResourcePool
         }
         ++stats.bufferCreates;
         std::shared_ptr<Buffer> result = std::move(*created);
-        if (completion.valid()) {
-            if (vacant) { *vacant = {result, completion}; }
-            else { buffers[slot].push_back({result, completion}); }
+        if (trackInPool) {
+            BufferEntry next{result, completion, {}, activeSubmission};
+            if (vacant) { *vacant = std::move(next); }
+            else { buffers[slot].push_back(std::move(next)); }
         }
         return result;
     }
 
-    Result<virtual_shadow_map_detail::ShadowAtlas> texture(size_t slot, const TextureDesc& desc, const GPUCompletionPoint& completion, uint32_t pageSize)
+    Result<virtual_shadow_map_detail::ShadowAtlas> texture(size_t slot, const TextureDesc& desc, CommandBuffer& commands,
+        const GPUCompletionPoint& completion, uint32_t pageSize, const Texture* exclude = nullptr)
     {
+        if (auto r = ensureRecording(commands, completion); !r) { return std::unexpected(r.error()); }
+        const bool trackInPool = completion.valid() && activeSubmission && activeCompletion.sameSubmission(completion);
         TextureEntry* vacant = nullptr;
-        if (completion.valid()) {
-            for (auto& entry : textures[slot]) {
-                if (entry.resource.texture.use_count() != 1 || !entry.completion.isComplete()) { continue; }
+        if (trackInPool) {
+            size_t chosenIndex = SIZE_MAX;
+            for (size_t index = 0; index < textures[slot].size(); ++index) {
+                auto& entry = textures[slot][index];
+                if (entry.submission || entry.resource.texture.get() == exclude) { continue; }
                 const auto& existing = entry.resource.texture->desc();
-                if (existing.width == desc.width && existing.height == desc.height && existing.format == desc.format &&
-                    existing.usage == desc.usage) {
-                    entry.completion = completion;
-                    entry.pageSize = pageSize;
-                    ++stats.textureReuses;
-                    return entry.resource;
+                const bool compatible = existing.width == desc.width && existing.height == desc.height &&
+                    existing.format == desc.format && existing.usage == desc.usage;
+                if (compatible) {
+                    chosenIndex = index;
+                    break;
                 }
-                vacant = &entry;
+                if (!vacant && isIdleForEviction(entry.completion, entry.submission, entry.resource.texture.use_count())) {
+                    vacant = &entry;
+                }
+            }
+            if (chosenIndex != SIZE_MAX) {
+                auto& chosen = textures[slot][chosenIndex];
+                if (auto r = ensureOrderDependency(commands, chosen.completion, completion); !r) {
+                    return std::unexpected(r.error());
+                }
+                chosen.previousCompletion = chosen.completion;
+                chosen.completion = completion;
+                chosen.submission = activeSubmission;
+                chosen.pageSize = pageSize;
+                auto result = chosen.resource;
+                ++stats.textureReuses;
+                const Texture* keep = result.texture.get();
+                std::erase_if(textures[slot], [&](const TextureEntry& entry) {
+                    if (entry.resource.texture.get() == keep || entry.resource.texture.get() == exclude) { return false; }
+                    if (!isIdleForEviction(entry.completion, entry.submission, entry.resource.texture.use_count())) {
+                        return false;
+                    }
+                    ++stats.textureEvictions;
+                    return true;
+                });
+                return result;
             }
         }
         if (vacant) { vacant->resource = {}; ++stats.textureEvictions; }
@@ -483,9 +653,10 @@ struct VirtualShadowMaps::ResourcePool
         }
         ++stats.viewCreates;
         virtual_shadow_map_detail::ShadowAtlas result{std::move(*created), std::move(*view)};
-        if (completion.valid()) {
-            if (vacant) { *vacant = {result, completion, pageSize}; }
-            else { textures[slot].push_back({result, completion, pageSize}); }
+        if (trackInPool) {
+            TextureEntry next{result, completion, {}, activeSubmission, pageSize};
+            if (vacant) { *vacant = std::move(next); }
+            else { textures[slot].push_back(std::move(next)); }
         }
         return result;
     }

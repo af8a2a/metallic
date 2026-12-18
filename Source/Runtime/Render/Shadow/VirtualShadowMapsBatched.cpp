@@ -264,9 +264,17 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     settings.physicalPageCount = capacity;
     const uint32_t metadataQuads = vsmSharedPoolTotalMetadataQuads(uint32_t(faces.size()), capacity) +
         (settings.skipCleanDirectBuild ? 2u : 0u);
-    if (auto r = acquire(recording->metadata, uint64_t(metadataQuads) * 16u,
+    // metadata is device-only and ordered across frames by the committed pool
+    // dependency; history ping-pongs across two slots so the current frame never
+    // aliases committed->history.
+    if (auto r = acquire(storage->metadata, uint64_t(metadataQuads) * 16u,
         16, MemoryLocation::Device, BufferUsageBits::Indirect); !r) { return std::unexpected(r.error()); }
-    if (auto r = acquire(recording->history, uint64_t(capacity) * 16u, 8, MemoryLocation::Device); !r) { return std::unexpected(r.error()); }
+    recording->metadata = storage->metadata;
+    const Buffer* previousHistoryBuffer = reuseStorage ? pool.committed->history.get() : nullptr;
+    auto& historySlot = storage->historySlots[0].get() == previousHistoryBuffer
+        ? storage->historySlots[1] : storage->historySlots[0];
+    if (auto r = acquire(historySlot, uint64_t(capacity) * 16u, 8, MemoryLocation::Device); !r) { return std::unexpected(r.error()); }
+    recording->history = historySlot;
     if (auto r = acquire(recording->jobs, faces.size() * sizeof(ShadowPush), sizeof(ShadowPush), MemoryLocation::HostUpload); !r) { return std::unexpected(r.error()); }
     frameBuffers.work("sharedFrameBufferCreates", sharedFrameBufferCreates);
     frameBuffers.end();
@@ -413,6 +421,16 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
                     .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
                     .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
             }
+            if (state->resources->coarseRasterQueue) {
+                pool.barriers.push_back({.buffer = state->resources->coarseRasterQueue.get(),
+                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+            }
+            if (state->resources->hierarchyHZBQueue) {
+                pool.barriers.push_back({.buffer = state->resources->hierarchyHZBQueue.get(),
+                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+            }
             if (state->pendingReset.staticPageHZB) {
                 pool.barriers.push_back({.buffer = state->resources->staticHZB.get(),
                     .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
@@ -546,6 +564,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
             for (size_t index : {1u, 4u, 9u}) { append(state->resources->buffers[index].get()); }
             if (activeViews) { append(state->resources->cacheDiagnostics.get()); }
             if (state->resources->coarseRasterQueue) { append(state->resources->coarseRasterQueue.get()); }
+            if (state->resources->hierarchyHZBQueue) { append(state->resources->hierarchyHZBQueue.get()); }
         }
     };
     auto publishSubset = [&](bool includeMetadata, bool includeHistory, bool includePages, bool includeStats,
@@ -942,7 +961,8 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
     frame.batchJobs->flush(); frame.batchJobs->unmap();
     phase.work("jobBytes", jobBytes);
     if (argumentWords) {
-        if (auto r = acquire(frame.batchArguments, uint64_t(argumentWords) * 4u, 4, MemoryLocation::Device); !r) { return r; }
+        if (auto r = acquire(frame.storage->batchArguments, uint64_t(argumentWords) * 4u, 4, MemoryLocation::Device); !r) { return r; }
+        frame.batchArguments = frame.storage->batchArguments;
     }
     auto jobLease = first.registry->storageBuffer(*frame.batchJobs);
     if (!jobLease) { return std::unexpected(jobLease.error()); }
@@ -1466,6 +1486,9 @@ VirtualShadowMapMemoryUsage VirtualShadowMapPhysicalPool::memoryUsage() const
             addBuffer(storage.hzbTable);
             addBuffer(storage.hybridDepth);
             addBuffer(storage.rasterHZB);
+            addBuffer(storage.metadata);
+            addBuffer(storage.batchArguments);
+            for (const auto& history : storage.historySlots) { addBuffer(history); }
         }
         addBuffer(frame->metadata); addBuffer(frame->history); addBuffer(frame->jobs); addBuffer(frame->publicationFaces);
         addBuffer(frame->batchJobs); addBuffer(frame->batchArguments); addBuffer(frame->markGrid);
