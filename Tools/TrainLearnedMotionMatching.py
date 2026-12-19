@@ -78,10 +78,20 @@ LATENT_DIM = 32
 STYLE_DIM = 5
 GAIT_DIM = 4
 POSE_DIM = 24 * 6 + 3 * 3 + 3 + 2  # 158
+STATE_DIM = FEATURE_DIM + LATENT_DIM  # 59
 
 MCNN_MAGIC = b"MCNN"
 MCNN_VERSION = 1
 MCNN_PAD_WIDTH = 8  # 8 floats = 32 bytes for aligned AVX2
+MCLB_MAGIC = b"MCLB"
+MCLB_VERSION = 1
+MCLB_HDR_FLAG_HAS_CLIP_META = 1
+MCLB_ANC_FLAG_FORWARD = 1 << 0       # |moveAngleDeg| <= 15 deg
+MCLB_ANC_FLAG_CURVE = 1 << 1         # clip.curveMode
+MCLB_ANC_FLAG_MIRRORED = 1 << 2      # clip.mirrored
+MCLB_ANC_FLAG_TRUE_STRAFE = 1 << 3   # styleId == 0 (authentic 8-way strafe) or forward clip
+MCLB_ANC_FLAG_LOW_SWING = 1 << 4     # near double-support / low foot clearance launch frame
+MCLB_ANC_FLAG_LOOPING = 1 << 5       # closed looping clip ring for piecewise-linear projection
 ACT_LINEAR = 0
 ACT_RELU = 1
 ACT_ELU = 2
@@ -503,6 +513,153 @@ def export_mcnn_v1(
     return total_bytes
 
 
+def export_mclmb_v1(
+    path: Path,
+    states: np.ndarray,
+    style_ids: np.ndarray,
+    gait_ids: np.ndarray,
+    anchor_flags: np.ndarray | None = None,
+    clip_ids: np.ndarray | None = None,
+) -> int:
+    """Export compact on-manifold latent anchor bank (MCLB v1, 32-byte aligned)."""
+    assert states.ndim == 2 and states.shape[1] == STATE_DIM
+    n = int(states.shape[0])
+    header_sz = 32
+    meta_off = align_up(header_sz, 32)
+    meta_bytes = n * 4  # uint8 styleId, uint8 gaitId, uint8 flags, uint8 clipId
+    states_off = align_up(meta_off + meta_bytes, 32)
+    states_f = np.ascontiguousarray(states, dtype=np.float32)
+    states_bytes = states_f.nbytes
+    total_bytes = align_up(states_off + states_bytes, 32)
+
+    has_clip_meta = (anchor_flags is not None and clip_ids is not None)
+    hdr_flags = MCLB_HDR_FLAG_HAS_CLIP_META if has_clip_meta else 0
+    out_buf = bytearray(total_bytes)
+    struct.pack_into(
+        "<4sIIIIIII",
+        out_buf, 0,
+        MCLB_MAGIC, MCLB_VERSION, n, STATE_DIM,
+        meta_off, states_off, total_bytes, hdr_flags,
+    )
+    meta_arr = np.zeros((n, 4), dtype=np.uint8)
+    meta_arr[:, 0] = style_ids.astype(np.uint8)
+    meta_arr[:, 1] = gait_ids.astype(np.uint8)
+    if has_clip_meta:
+        meta_arr[:, 2] = anchor_flags.astype(np.uint8)
+        meta_arr[:, 3] = clip_ids.astype(np.uint8)
+    out_buf[meta_off : meta_off + meta_bytes] = meta_arr.tobytes()
+    out_buf[states_off : states_off + states_bytes] = states_f.tobytes()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(out_buf)
+    return total_bytes
+
+
+def compute_clip_anchor_flags_and_ids(
+    feats_raw_slice: np.ndarray,
+    idxs_local: np.ndarray,
+    style_id: int,
+    clip_index: int,
+    move_angle_deg: float,
+    curve_mode: bool,
+    mirrored: bool,
+    looping: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-anchor semantic flags & clipId for clean mode filtering & phase-locked projection."""
+    is_forward = abs(float(move_angle_deg)) <= 15.0
+    base_flag = 0
+    if is_forward:
+        base_flag |= MCLB_ANC_FLAG_FORWARD
+    if curve_mode:
+        base_flag |= MCLB_ANC_FLAG_CURVE
+    if mirrored:
+        base_flag |= MCLB_ANC_FLAG_MIRRORED
+    if style_id == 0 or is_forward:
+        base_flag |= MCLB_ANC_FLAG_TRUE_STRAFE
+    if looping:
+        base_flag |= MCLB_ANC_FLAG_LOOPING
+
+    # Identify near-double-support / low-swing launch anchors (both feet near lowest clearance in clip)
+    foot_max_y = np.maximum(feats_raw_slice[:, 13], feats_raw_slice[:, 16])
+    min_foot_max_y = float(np.min(foot_max_y))
+    low_thresh = min_foot_max_y + 0.035
+
+    flags = np.full(idxs_local.size, base_flag, dtype=np.uint8)
+    for k, li in enumerate(idxs_local):
+        if float(foot_max_y[li]) <= low_thresh:
+            flags[k] |= MCLB_ANC_FLAG_LOW_SWING
+    cids = np.full(idxs_local.size, clip_index & 0xFF, dtype=np.uint8)
+    return flags, cids
+
+
+def enrich_existing_manifold_bank(db_path: Path, out_dir: Path) -> None:
+    """Attach exact clipId & semantic flags onto existing trained manifold.mclmb.bin without altering latents."""
+    bank_path = out_dir / "manifold.mclmb.bin"
+    raw = bank_path.read_bytes()
+    magic, ver, n_anc, s_dim, meta_off, states_off, _total, _hdr_flags = struct.unpack_from("<4sIIIIIII", raw, 0)
+    assert magic == MCLB_MAGIC and ver == MCLB_VERSION and s_dim == STATE_DIM
+    old_meta = np.frombuffer(raw, dtype=np.uint8, count=n_anc * 4, offset=meta_off).reshape(n_anc, 4).copy()
+    anc_states = np.frombuffer(raw, dtype="<f4", count=n_anc * s_dim, offset=states_off).reshape(n_anc, s_dim).copy()
+
+    db = load_mcdb_v1(db_path)
+    clips_dir = db_path.parent
+    feats_norm = db["featsNorm"]
+    feats_raw = db["featsRaw"]
+
+    sids_list: list[np.ndarray] = []
+    gids_list: list[np.ndarray] = []
+    flags_list: list[np.ndarray] = []
+    cids_list: list[np.ndarray] = []
+    expected_f_indices: list[int] = []
+
+    for cl in db["clips"]:
+        gait_tag = cl["gaitTag"]
+        if gait_tag not in (0, 1, 2, 3):
+            continue
+        if not (clips_dir / f"{cl['stem']}.mcanim.bin").is_file():
+            continue
+        fc = cl["frameCount"]
+        use_cnt = (fc - 1) if (cl["looping"] and fc > 2) else fc
+        if use_cnt < 4:
+            continue
+        f0 = cl["frameStart"]
+        idxs_local = np.arange(0, use_cnt, 6, dtype=np.int64)
+        if idxs_local.size == 0:
+            continue
+        c_flags, c_ids = compute_clip_anchor_flags_and_ids(
+            feats_raw[f0 : f0 + use_cnt],
+            idxs_local,
+            cl["styleId"],
+            cl["index"],
+            cl["moveAngleDeg"],
+            cl["curveMode"],
+            cl["mirrored"],
+            cl["looping"],
+        )
+        sids_list.append(np.full(idxs_local.size, min(cl["styleId"], STYLE_DIM - 1), dtype=np.uint8))
+        gids_list.append(np.full(idxs_local.size, gait_tag, dtype=np.uint8))
+        flags_list.append(c_flags)
+        cids_list.append(c_ids)
+        expected_f_indices.extend((f0 + idxs_local).tolist())
+
+    assert len(expected_f_indices) == n_anc, f"Anchor count mismatch: expected {len(expected_f_indices)} vs {n_anc}"
+    max_diff = float(np.max(np.abs(anc_states[:, :FEATURE_DIM] - feats_norm[expected_f_indices])))
+    assert max_diff < 1e-4, f"Feature mismatch during manifold enrichment: max_diff={max_diff}"
+
+    sids_arr = np.concatenate(sids_list, axis=0)
+    gids_arr = np.concatenate(gids_list, axis=0)
+    flags_arr = np.concatenate(flags_list, axis=0)
+    cids_arr = np.concatenate(cids_list, axis=0)
+    assert np.array_equal(old_meta[:, 0], sids_arr) and np.array_equal(old_meta[:, 1], gids_arr)
+
+    b_bank = export_mclmb_v1(bank_path, anc_states, sids_arr, gids_arr, flags_arr, cids_arr)
+    fwd_walk = int(np.sum((gids_arr == 1) & ((flags_arr & MCLB_ANC_FLAG_FORWARD) != 0) & ((flags_arr & MCLB_ANC_FLAG_CURVE) == 0)))
+    low_walk = int(np.sum((gids_arr == 1) & ((flags_arr & MCLB_ANC_FLAG_FORWARD) != 0) & ((flags_arr & MCLB_ANC_FLAG_LOW_SWING) != 0)))
+    print(
+        f"[MCLB ENRICHED] {bank_path} ({b_bank/1024:.1f} KiB, anchors={n_anc}, maxFeatDiff={max_diff:.7f})\n"
+        f"  Walk forward non-curve anchors={fwd_walk} (low-swing launch={low_walk}) | unique clips={len(np.unique(cids_arr))}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Dataset Assembly from M6.2 AnnieMotionDB
 # ---------------------------------------------------------------------------
@@ -518,7 +675,7 @@ def assemble_training_dataset(db_path: Path, mcchar_path: Path) -> dict[str, Any
     all_poses: list[np.ndarray] = []
     all_styles: list[np.ndarray] = []
     all_gaits: list[np.ndarray] = []
-    clip_ranges: list[tuple[int, int, bool, int, int]] = []  # (start, count, looping, styleId, gaitId)
+    clip_ranges: list[tuple[int, int, bool, int, int, int, float, bool, bool]] = []  # (start, count, looping, styleId, gaitId, clipIdx, moveAng, curve, mir)
 
     kept_clips = 0
     cursor = 0
@@ -565,7 +722,10 @@ def assemble_training_dataset(db_path: Path, mcchar_path: Path) -> dict[str, Any
         all_poses.append(pose_vec)
         all_styles.append(style_oh)
         all_gaits.append(gait_oh)
-        clip_ranges.append((cursor, use_cnt, cl["looping"], cl["styleId"], gait_tag))
+        clip_ranges.append((
+            cursor, use_cnt, cl["looping"], cl["styleId"], gait_tag,
+            cl["index"], float(cl["moveAngleDeg"]), bool(cl["curveMode"]), bool(cl["mirrored"]),
+        ))
         cursor += use_cnt
         kept_clips += 1
 
@@ -577,7 +737,7 @@ def assemble_training_dataset(db_path: Path, mcchar_path: Path) -> dict[str, Any
     # Precompute next-frame index map for every frame (wrapping seamlessly on loops!)
     n_total = feats.shape[0]
     next_idx = np.arange(n_total, dtype=np.int64)
-    for start, cnt, looping, _, _ in clip_ranges:
+    for start, cnt, looping, *_ in clip_ranges:
         for k in range(cnt):
             if k + 1 < cnt:
                 next_idx[start + k] = start + k + 1
@@ -943,7 +1103,44 @@ def train_lmm_suite(
         out_dir / "projector.mcnnet.bin",
         projector, proj_in_mean, proj_in_std, state_mean, state_std,
     )
-    total_bytes = b_decomp + b_step + b_proj
+    # Export 10Hz on-manifold latent anchor bank (stride=6) with clipId & mode flags for symmetry-safe, drift-free projection
+    bank_states_list: list[np.ndarray] = []
+    bank_sids: list[np.ndarray] = []
+    bank_gids: list[np.ndarray] = []
+    bank_flags: list[np.ndarray] = []
+    bank_cids: list[np.ndarray] = []
+    state_np_all = state_t.cpu().numpy().astype(np.float32)
+    feats_raw_all = ds["feats"]
+    for start, cnt, looping, sid, gid, clip_idx, move_ang, curve_mode, mirrored in ds["clipRanges"]:
+        idxs_local = np.arange(0, cnt, 6, dtype=np.int64)
+        if idxs_local.size == 0:
+            continue
+        idxs = start + idxs_local
+        c_flags, c_ids = compute_clip_anchor_flags_and_ids(
+            feats_raw_all[start : start + cnt],
+            idxs_local,
+            sid,
+            clip_idx,
+            move_ang,
+            curve_mode,
+            mirrored,
+            looping,
+        )
+        bank_states_list.append(state_np_all[idxs])
+        bank_sids.append(np.full(idxs_local.size, min(sid, STYLE_DIM - 1), dtype=np.uint8))
+        bank_gids.append(np.full(idxs_local.size, gid, dtype=np.uint8))
+        bank_flags.append(c_flags)
+        bank_cids.append(c_ids)
+    bank_states = np.concatenate(bank_states_list, axis=0)
+    bank_sid_arr = np.concatenate(bank_sids, axis=0)
+    bank_gid_arr = np.concatenate(bank_gids, axis=0)
+    bank_flags_arr = np.concatenate(bank_flags, axis=0)
+    bank_cids_arr = np.concatenate(bank_cids, axis=0)
+    b_bank = export_mclmb_v1(
+        out_dir / "manifold.mclmb.bin",
+        bank_states, bank_sid_arr, bank_gid_arr, bank_flags_arr, bank_cids_arr,
+    )
+    total_bytes = b_decomp + b_step + b_proj + b_bank
 
     # Compute per-(style, gait) canonical seed state (mean idle/walk/run state for clean instant resets!)
     seed_states: dict[str, list[float]] = {}
@@ -969,11 +1166,13 @@ def train_lmm_suite(
             "decompressor": "decompressor.mcnnet.bin",
             "stepper": "stepper.mcnnet.bin",
             "projector": "projector.mcnnet.bin",
+            "manifoldBank": "manifold.mclmb.bin",
         },
         "modelBytes": {
             "decompressor": b_decomp,
             "stepper": b_step,
             "projector": b_proj,
+            "manifoldBank": b_bank,
             "total": total_bytes,
         },
         "featureMean": [float(v) for v in feat_mean],
@@ -1018,7 +1217,13 @@ def main() -> None:
     ap.add_argument("--epochs-proj", type=int, default=80)
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--enrich-manifold-meta", action="store_true",
+                    help="Attach exact clipId & mode flags to existing manifold.mclmb.bin without retraining")
     args = ap.parse_args()
+
+    if args.enrich_manifold_meta:
+        enrich_existing_manifold_bank(args.db, args.out)
+        return
 
     ds = assemble_training_dataset(args.db, args.mcchar)
     train_lmm_suite(
