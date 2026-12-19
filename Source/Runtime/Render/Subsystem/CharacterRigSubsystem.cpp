@@ -12906,6 +12906,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
         const bool freePlayInertial = motionControlActive &&
             controls_.motionControlMode != CharacterMotionControlMode::StrafeLockOn;
+        const bool motionSettlingIdle = motionControlActive &&
+            (smCurrent_.state == CharacterAnimStateId::Idle) &&
+            (std::hypot(simBone_.desiredVelWorld.x, simBone_.desiredVelWorld.z) < 0.12f);
         if (doInertialReset) {
             inertialInitialized_ = true;
             inertialMacroVel_ = freePlayInertial ? simBone_.worldVel : rootWorldVel_;
@@ -12943,13 +12946,17 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             inertialSmoothedAccelW_ = inertialSmoothedAccelW_ + (rawAccelW - inertialSmoothedAccelW_) * alphaA;
             if (freePlayInertial) {
                 // Exact scalar longitudinal acceleration d(|v|)/dt — zero world-frame yaw rotation contamination!
+                // Never feed Stage 3.8's artificial Idle stop-damp (tau=45ms) as physical braking once settled in Idle!
                 const float curSimSpd = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
                 const float prevSimSpd = std::hypot(inertialPrevVel_.x, inertialPrevVel_.z);
-                const float rawScalarFwdA = std::clamp((curSimSpd - prevSimSpd) / dtI, -4.5f, 4.5f);
-                const float alphaFwd = 1.0f - std::exp(-dtI / 0.085f);
+                const float rawScalarFwdA = motionSettlingIdle
+                    ? 0.0f
+                    : std::clamp((curSimSpd - prevSimSpd) / dtI, -4.5f, 4.5f);
+                const float fwdTau = motionSettlingIdle ? 0.040f : 0.085f;
+                const float alphaFwd = 1.0f - std::exp(-dtI / fwdTau);
                 inertialSmoothedFwdAccel_ += (rawScalarFwdA - inertialSmoothedFwdAccel_) * alphaFwd;
             } else {
-                inertialSmoothedFwdAccel_ = dot(inertialSmoothedAccelW_, hFwd);
+                inertialSmoothedFwdAccel_ = motionSettlingIdle ? 0.0f : dot(inertialSmoothedAccelW_, hFwd);
             }
             inertialSmoothedYawRateRad_ += (rawYawRateRad - inertialSmoothedYawRateRad_) * alphaW;
             inertialPrevVel_ = liveVelRef;
@@ -12957,7 +12964,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         }
 
         const float horizSpeed = std::hypot(rootWorldVel_.x, rootWorldVel_.z);
-        const float accelFwd = freePlayInertial ? inertialSmoothedFwdAccel_ : dot(inertialSmoothedAccelW_, hFwd);
+        const float accelFwd = freePlayInertial ? inertialSmoothedFwdAccel_ : (motionSettlingIdle ? 0.0f : dot(inertialSmoothedAccelW_, hFwd));
         const float centripetalLat = horizSpeed * inertialSmoothedYawRateRad_; // + = CCW left turn, - = CW right turn
         inertialLastAccelFwdMps2_ = accelFwd;
         inertialLastCentripetalLatMps2_ = centripetalLat;
@@ -12973,8 +12980,24 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float propGain    = std::clamp(controls_.inertialPropCounterGain, 0.0f, 2.0f);
 
             // (a) Longitudinal accel forward pitch / braking backward brace + subtle athletic run carry
-            const float accelPitchRad = std::atan2(accelFwd * 0.95f, 9.81f) +
+            float accelPitchRad = std::atan2(accelFwd * 0.95f, 9.81f) +
                 (0.042f * smoothstep01(0.85f, 2.40f, horizSpeed));
+            if (motionControlActive) {
+                // Biomechanically calibrated interactive acceleration/braking pitch:
+                // - Casual Walk stop (<= 1.25 m/s): upright graceful halt (<= 1.4 deg while moving, 0 deg in Idle)
+                // - Run/Sprint braking: athletic backward brace ONLY while decelerating at speed (fades to 0 by 0.35 m/s
+                //   so character never leans backward AFTER coming to a stop!)
+                const float refSpd = std::max(horizSpeed, std::hypot(simBone_.worldVel.x, simBone_.worldVel.z));
+                const float runFrac = smoothstep01(1.30f, 2.55f, refSpd);
+                const float sprintFrac = smoothstep01(2.85f, 3.80f, refSpd);
+                const float maxFwdAccelRad = std::min(maxPitchRad, (3.2f + 4.3f * runFrac + 3.5f * sprintFrac) * kDegToRad);
+                const float maxBrakeRad    = std::min(maxPitchRad, (1.4f + 3.4f * runFrac + 2.7f * sprintFrac) * kDegToRad);
+                const float brakeGate = motionSettlingIdle ? 0.0f : smoothstep01(0.35f, 1.35f, refSpd);
+                const float rawPitch = (accelFwd >= 0.0f)
+                    ? std::min(std::atan2(accelFwd * 0.55f, 9.81f), maxFwdAccelRad)
+                    : std::max(std::atan2(accelFwd * 0.45f, 9.81f) * brakeGate, -maxBrakeRad * brakeGate);
+                accelPitchRad = rawPitch + (0.042f * smoothstep01(1.15f, 2.55f, refSpd));
+            }
 
             // (b) Exact centripetal curve banking: tan(phi) = v*omega / g
             // +bank around +hFwd leans Right (-X); -bank leans Left (+X) -> CCW turn (centripetalLat > 0) banks LEFT (-)
