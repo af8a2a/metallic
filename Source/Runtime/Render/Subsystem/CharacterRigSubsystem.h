@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/CharacterAnimationClip.h"
 #include "Runtime/Render/Core/CharacterAnimationStateMachine.h"
 #include "Runtime/Render/Core/CharacterFacialPerformance.h"
+#include "Runtime/Render/Core/CharacterLearnedMotionMatching.h"
 #include "Runtime/Render/Core/CharacterMotionMatching.h"
 #include "Runtime/Render/Core/CharacterMotionSynthesis.h"
 #include "Runtime/Render/Core/CharacterOzzRuntime.h"
@@ -362,6 +363,19 @@ struct CharacterRigStatus {
     float motionLastPrunedPct = 0.0f;
     uint32_t motionClipSwitchCount = 0u;
     uint32_t motionSearchCount = 0u;
+    // M6.3 Neural Learned Motion Matching (SimdMlpRuntime AVX2/FMA) Telemetry
+    bool lmmModelLoaded = false;
+    std::string lmmRuntimeName;
+    uint32_t lmmTotalWeightBytes = 0u;
+    uint32_t lmmTrainingFrames = 0u;
+    float lmmTrainedRotErrDeg = 0.0f;
+    float lmmTrainedFootErrMm = 0.0f;
+    float lmmLastDecompUs = 0.0f;
+    float lmmLastStepperUs = 0.0f;
+    float lmmLastProjectorUs = 0.0f;
+    uint32_t lmmProjectionCount = 0u;
+    uint32_t lmmDeadBlendCutCount = 0u;
+    std::array<float, kLmmStyleDim> lmmActiveStyleWeights = {0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct CharacterEyeAutoFocusResult {
@@ -538,6 +552,10 @@ struct CharacterRigRuntimeControls {
     float motionMatchingContinuationBias = 0.32f;   // Proportional + additive hysteresis favoring current clip [0..0.85]
     float motionMatchingSearchIntervalSec = 0.10f;  // Periodic search cadence in seconds [0.016..0.25]
     bool motionMatchingAllowDodge = false;          // Allow agile 8-way step dodges on extreme bursts
+    // M6.3 Neural Learned Motion Matching (SimdMlpRuntime AVX2/FMA + Continuous 5-Style Morphing)
+    bool lmmStyleMorphEnabled = false;              // True = continuous convex blend across all 5 styles in latent space
+    std::array<float, kLmmStyleDim> lmmStyleWeights = {0.0f, 1.0f, 0.0f, 0.0f, 0.0f}; // SQ, Runway, Goetia, Vanargand, Leviathan
+    float lmmManifoldAnchorRate = 0.14f;            // Gentle non-cut manifold pull [0.02..0.40]
     // M4.5C Parallel Procedural Facial Performance & Co-Articulated Soft-Speech Visemes
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -1049,10 +1067,20 @@ public:
         float smBaselineMaxBoneStepDeg = 0.0f;
         float smBaselineTotalFootSlideMm = 0.0f;
         uint32_t smBaselineUniqueClips = 0u;
+        // Optional M6.3 Neural LMM per-stage SIMD timing breakdown (microseconds)
+        float lmmMeanDecompUs = 0.0f;
+        float lmmMeanStepperUs = 0.0f;
+        float lmmMeanProjectorUs = 0.0f;
+        uint32_t lmmProjectionCount = 0u;
         std::vector<std::string> matchedClipNames;
         std::vector<MotionMatchingAuditFrameSample> frames;
     };
     std::vector<MotionMatchingAuditCaseMetrics> runM62MotionMatchingAudit();
+    // M6.3 Neural Learned Motion Matching (INeuralModelRuntime + SimdMlpRuntime AVX2/FMA) API & 60 Hz A/B Audit
+    bool loadLearnedMotionMatchingModel(const std::filesystem::path& manifestPath, std::string* outError = nullptr);
+    bool hasLearnedMotionMatchingModel() const { return lmmModelSet_ != nullptr && lmmModelSet_->isLoaded(); }
+    LearnedMotionMatchingTelemetry liveLearnedMotionMatchingTelemetry() const;
+    std::vector<MotionMatchingAuditCaseMetrics> runM63LearnedVsClassicAudit();
     bool hasDetectedHandrail() const { return hasSceneHandrail_; }
     bool hasDetectedLanternProp() const { return !propLanternNodes_.empty(); }
     bool hasDetectedStaffProp() const { return !propStaffNodes_.empty(); }
@@ -1840,6 +1868,7 @@ private:
     float motionLastBackendEvalUs_ = 0.0f;
     std::string motionLastBackendName_ = "M6.1 State-Machine Adapter (ozz + Dead Blend)";
     std::array<uint16_t, kMotionCoreBoneCount> motionCoreBoneIndices_{};
+    std::array<AnimDecomposedTrs, kMotionCoreBoneCount> motionCoreRestTrs_{};
     bool motionCoreBonesResolved_ = false;
     // Cached previous-frame root-local foot & hip positions + filtered velocities for 15-D pose feedback
     float3 motionPrevFootLocalL_{0.0f, 0.0f, 0.0f};
@@ -1857,6 +1886,14 @@ private:
     std::vector<const BoundAnimClip*> motionDbBoundClips_;
     CharacterMotionBackendKind activeMotionBackendKind_ = CharacterMotionBackendKind::StateMachineAdapter;
     ClassicMotionMatchingBackend* classicMmBackendPtr_ = nullptr;
+    std::shared_ptr<LearnedMotionMatchingModelSet> lmmModelSet_;
+    LearnedMotionMatchingBackend* learnedMmBackendPtr_ = nullptr;
+    float lmmLastDecompUs_ = 0.0f;
+    float lmmLastStepperUs_ = 0.0f;
+    float lmmLastProjectorUs_ = 0.0f;
+    uint32_t lmmLastProjectionCount_ = 0u;
+    uint32_t lmmLastDeadBlendCutCount_ = 0u;
+    std::array<float, kLmmStyleDim> lmmLastActiveStyleWeights_ = {0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
     std::string motionLastMatchedClipName_;
     float motionLastMatchedClipTimeSec_ = 0.0f;
     float motionLastSearchUs_ = 0.0f;

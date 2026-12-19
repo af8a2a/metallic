@@ -261,6 +261,10 @@ struct CharacterLookDevRigState {
     float motionMatchingContinuationBias = 0.32f;
     float motionMatchingSearchIntervalSec = 0.10f;
     bool motionMatchingAllowDodge = false;
+    // M6.3 Neural Learned Motion Matching
+    bool lmmStyleMorphEnabled = false;
+    std::array<float, kLmmStyleDim> lmmStyleWeights = {0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+    float lmmManifoldAnchorRate = 0.14f;
     // M4.5C Parallel Procedural Facial Performance & Soft-Speech Viseme Timeline
     CharacterFacialPerformancePreset facialPerformancePreset = CharacterFacialPerformancePreset::Off;
     bool facialPerformancePlaying = true;
@@ -1275,6 +1279,9 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.motionMatchingContinuationBias = controls.motionMatchingContinuationBias;
     state.motionMatchingSearchIntervalSec = controls.motionMatchingSearchIntervalSec;
     state.motionMatchingAllowDodge = controls.motionMatchingAllowDodge;
+    state.lmmStyleMorphEnabled = controls.lmmStyleMorphEnabled;
+    state.lmmStyleWeights = controls.lmmStyleWeights;
+    state.lmmManifoldAnchorRate = controls.lmmManifoldAnchorRate;
     state.facialPerformancePreset = controls.facialPerformancePreset;
     state.facialPerformancePlaying = controls.facialPerformancePlaying;
     state.facialPerformanceLoop = controls.facialPerformanceLoop;
@@ -1466,6 +1473,11 @@ inline void applyCharacterRigPresetToControls(
     inOutControls.motionMatchingContinuationBias = detail::finiteOrClamp(state.motionMatchingContinuationBias, 0.22f, 0.0f, 0.85f);
     inOutControls.motionMatchingSearchIntervalSec = detail::finiteOrClamp(state.motionMatchingSearchIntervalSec, 0.08f, 0.016f, 0.25f);
     inOutControls.motionMatchingAllowDodge = state.motionMatchingAllowDodge;
+    inOutControls.lmmStyleMorphEnabled = state.lmmStyleMorphEnabled;
+    for (size_t si = 0u; si < kLmmStyleDim; ++si) {
+        inOutControls.lmmStyleWeights[si] = detail::finiteOrClamp(state.lmmStyleWeights[si], si == 1u ? 1.0f : 0.0f, 0.0f, 1.0f);
+    }
+    inOutControls.lmmManifoldAnchorRate = detail::finiteOrClamp(state.lmmManifoldAnchorRate, 0.14f, 0.02f, 0.40f);
     inOutControls.facialPerformancePreset = state.facialPerformancePreset;
     inOutControls.facialPerformancePlaying = state.facialPerformancePlaying;
     inOutControls.facialPerformanceLoop = state.facialPerformanceLoop;
@@ -1788,6 +1800,15 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             {"motionMatchingContinuationBias", detail::finiteOrClamp(rig.motionMatchingContinuationBias, 0.22f, 0.0f, 0.85f)},
             {"motionMatchingSearchIntervalSec", detail::finiteOrClamp(rig.motionMatchingSearchIntervalSec, 0.08f, 0.016f, 0.25f)},
             {"motionMatchingAllowDodge", rig.motionMatchingAllowDodge},
+            {"lmmStyleMorphEnabled", rig.lmmStyleMorphEnabled},
+            {"lmmStyleWeights", {
+                detail::finiteOrClamp(rig.lmmStyleWeights[0], 0.0f, 0.0f, 1.0f),
+                detail::finiteOrClamp(rig.lmmStyleWeights[1], 1.0f, 0.0f, 1.0f),
+                detail::finiteOrClamp(rig.lmmStyleWeights[2], 0.0f, 0.0f, 1.0f),
+                detail::finiteOrClamp(rig.lmmStyleWeights[3], 0.0f, 0.0f, 1.0f),
+                detail::finiteOrClamp(rig.lmmStyleWeights[4], 0.0f, 0.0f, 1.0f),
+            }},
+            {"lmmManifoldAnchorRate", detail::finiteOrClamp(rig.lmmManifoldAnchorRate, 0.14f, 0.02f, 0.40f)},
             {"facialPerformancePreset", characterFacialPerformanceName(rig.facialPerformancePreset)},
             {"facialPerformancePlaying", rig.facialPerformancePlaying},
             {"facialPerformanceLoop", rig.facialPerformanceLoop},
@@ -2111,6 +2132,8 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloat(r, "motionMatchingContinuationBias", 0.0f, 0.85f, dst.motionMatchingContinuationBias, "rig", outError) ||
             !detail::readOptionalFloat(r, "motionMatchingSearchIntervalSec", 0.016f, 0.25f, dst.motionMatchingSearchIntervalSec, "rig", outError) ||
             !detail::readOptionalBool(r, "motionMatchingAllowDodge", dst.motionMatchingAllowDodge, "rig", outError) ||
+            !detail::readOptionalBool(r, "lmmStyleMorphEnabled", dst.lmmStyleMorphEnabled, "rig", outError) ||
+            !detail::readOptionalFloat(r, "lmmManifoldAnchorRate", 0.02f, 0.40f, dst.lmmManifoldAnchorRate, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformancePlaying", dst.facialPerformancePlaying, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceLoop", dst.facialPerformanceLoop, "rig", outError) ||
             !detail::readOptionalBool(r, "facialPerformanceSyncBodyTimeline", dst.facialPerformanceSyncBodyTimeline, "rig", outError) ||
@@ -2120,6 +2143,24 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
             !detail::readOptionalFloat(r, "facialPerformanceIntensity", 0.0f, 1.5f, dst.facialPerformanceIntensity, "rig", outError) ||
             !detail::readOptionalFloat(r, "facialPerformanceSpeechIntensity", 0.0f, 1.5f, dst.facialPerformanceSpeechIntensity, "rig", outError)) {
             return makeError(Error::InvalidArgument);
+        }
+        if (const auto wIt = r.find("lmmStyleWeights"); wIt != r.end() && !wIt->is_null()) {
+            if (!wIt->is_array() || wIt->size() != kLmmStyleDim) {
+                outError = "Field 'rig.lmmStyleWeights' must be a 5-element number array.";
+                return makeError(Error::InvalidArgument);
+            }
+            for (size_t si = 0u; si < kLmmStyleDim; ++si) {
+                if (!(*wIt)[si].is_number()) {
+                    outError = "Field 'rig.lmmStyleWeights' elements must be numbers.";
+                    return makeError(Error::InvalidArgument);
+                }
+                const double raw = (*wIt)[si].get<double>();
+                if (!std::isfinite(raw)) {
+                    outError = "Field 'rig.lmmStyleWeights' elements must be finite.";
+                    return makeError(Error::InvalidArgument);
+                }
+                dst.lmmStyleWeights[si] = static_cast<float>(std::clamp(raw, 0.0, 1.0));
+            }
         }
         std::string animStateToken;
         std::string animTimelineToken;

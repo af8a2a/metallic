@@ -2688,7 +2688,14 @@ void EditorApplication::drawCharacterMotionTrajectoryOverlay(const ImVec2& min, 
         st.simToRootLagMm,
         ctrl.deadBlendingEnabled ? (st.deadBlendingActive ? "ACTIVE" : "READY") : "OFF",
         st.deadBlendCutCount);
-    if (st.motionBackendKind == render::CharacterMotionBackendKind::ClassicMotionMatching && st.motionDbLoaded) {
+    if (st.motionBackendKind == render::CharacterMotionBackendKind::LearnedMotionMatching && st.lmmModelLoaded) {
+        std::snprintf(line2, sizeof(line2), "LMM (%.2fMiB): Decomp %.0fus Step %.0fus Proj %.0fus | %s",
+            static_cast<double>(st.lmmTotalWeightBytes) / (1024.0 * 1024.0),
+            st.lmmLastDecompUs,
+            st.lmmLastStepperUs,
+            st.lmmLastProjectorUs,
+            characterPlayControlMode_ ? "WASD | Shift Run | C Strafe | Esc Exit" : "F4 Play");
+    } else if (st.motionBackendKind == render::CharacterMotionBackendKind::ClassicMotionMatching && st.motionDbLoaded) {
         std::snprintf(line2, sizeof(line2), "MM: %s @ %.2fs (Prune %.0f%%, %.1fus) | %s",
             st.motionMatchedClipName.empty() ? "-" : st.motionMatchedClipName.c_str(),
             st.motionMatchedClipTimeSec,

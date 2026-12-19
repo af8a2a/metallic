@@ -929,6 +929,14 @@ void CharacterRigSubsystem::clearRigData()
     lastBoneStepPrevDeg_ = 0.0f;
     motionDbBoundClips_.clear();
     classicMmBackendPtr_ = nullptr;
+    learnedMmBackendPtr_ = nullptr;
+    lmmModelSet_.reset();
+    lmmLastDecompUs_ = 0.0f;
+    lmmLastStepperUs_ = 0.0f;
+    lmmLastProjectorUs_ = 0.0f;
+    lmmLastProjectionCount_ = 0u;
+    lmmLastDeadBlendCutCount_ = 0u;
+    lmmLastActiveStyleWeights_ = {0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
     activeMotionBackendKind_ = CharacterMotionBackendKind::StateMachineAdapter;
     motionLastMatchedClipName_.clear();
     motionLastMatchedClipTimeSec_ = 0.0f;
@@ -2911,6 +2919,7 @@ void CharacterRigSubsystem::triggerPropHandTransfer()
 void CharacterRigSubsystem::setMotionSynthesisBackend(std::unique_ptr<IMotionSynthesisBackend> backend)
 {
     classicMmBackendPtr_ = nullptr;
+    learnedMmBackendPtr_ = nullptr;
     if (backend) {
         motionSynthesisBackend_ = std::move(backend);
         motionSynthesisBackend_->reset();
@@ -2919,6 +2928,11 @@ void CharacterRigSubsystem::setMotionSynthesisBackend(std::unique_ptr<IMotionSyn
         motionLastBackendName_ = motionSynthesisBackend_->name();
         if (activeMotionBackendKind_ == CharacterMotionBackendKind::ClassicMotionMatching) {
             classicMmBackendPtr_ = dynamic_cast<ClassicMotionMatchingBackend*>(motionSynthesisBackend_.get());
+        } else if (activeMotionBackendKind_ == CharacterMotionBackendKind::LearnedMotionMatching) {
+            learnedMmBackendPtr_ = dynamic_cast<LearnedMotionMatchingBackend*>(motionSynthesisBackend_.get());
+            if (learnedMmBackendPtr_ != nullptr && motionCoreBonesResolved_) {
+                learnedMmBackendPtr_->setCoreSkeletonBinding(motionCoreBoneIndices_, motionCoreRestTrs_);
+            }
         }
     } else {
         motionSynthesisBackend_ = std::make_unique<StateMachineMotionSynthesisAdapter>();
@@ -2927,6 +2941,58 @@ void CharacterRigSubsystem::setMotionSynthesisBackend(std::unique_ptr<IMotionSyn
         motionLastBackendName_ = motionSynthesisBackend_->name();
     }
     poseDirty_ = true;
+}
+
+bool CharacterRigSubsystem::loadLearnedMotionMatchingModel(const std::filesystem::path& manifestPath, std::string* outError)
+{
+    auto modelSet = std::make_shared<LearnedMotionMatchingModelSet>();
+    std::string err;
+    if (!modelSet->loadFromManifest(manifestPath, &err)) {
+        if (outError != nullptr) { *outError = err; }
+        spdlog::warn("[CharacterRig][NeuralLMM] Failed to load '{}': {}", manifestPath.string(), err);
+        return false;
+    }
+    lmmModelSet_ = std::move(modelSet);
+    if (learnedMmBackendPtr_ != nullptr) {
+        learnedMmBackendPtr_->setModelSet(lmmModelSet_);
+        if (motionCoreBonesResolved_) {
+            learnedMmBackendPtr_->setCoreSkeletonBinding(motionCoreBoneIndices_, motionCoreRestTrs_);
+        }
+    }
+    spdlog::info(
+        "[CharacterRig][NeuralLMM] Loaded '{}' | Runtime='{}' | Weights={:.2f} MiB | TrainedFrames={} | RotErr={:.2f}deg FootErr={:.2f}mm",
+        manifestPath.filename().string(),
+        lmmModelSet_->decompressor() ? lmmModelSet_->decompressor()->runtimeName() : "unknown",
+        static_cast<double>(lmmModelSet_->totalWeightBytes()) / (1024.0 * 1024.0),
+        lmmModelSet_->trainingFrames(),
+        lmmModelSet_->trainedMeanRotErrDeg(),
+        lmmModelSet_->trainedMeanFootErrMm());
+    poseDirty_ = true;
+    return true;
+}
+
+LearnedMotionMatchingTelemetry CharacterRigSubsystem::liveLearnedMotionMatchingTelemetry() const
+{
+    if (learnedMmBackendPtr_ != nullptr) {
+        return learnedMmBackendPtr_->telemetry();
+    }
+    LearnedMotionMatchingTelemetry t{};
+    if (lmmModelSet_ && lmmModelSet_->isLoaded()) {
+        t.loaded = true;
+        t.runtimeName = lmmModelSet_->decompressor() ? lmmModelSet_->decompressor()->runtimeName() : "";
+        t.manifestPath = lmmModelSet_->manifestPath().string();
+        t.totalWeightBytes = lmmModelSet_->totalWeightBytes();
+        t.trainingFrames = lmmModelSet_->trainingFrames();
+        t.trainedMeanRotErrDeg = lmmModelSet_->trainedMeanRotErrDeg();
+        t.trainedMeanFootErrMm = lmmModelSet_->trainedMeanFootErrMm();
+    }
+    t.lastDecompUs = lmmLastDecompUs_;
+    t.lastStepperUs = lmmLastStepperUs_;
+    t.lastProjectorUs = lmmLastProjectorUs_;
+    t.projectionCount = lmmLastProjectionCount_;
+    t.deadBlendCutCount = lmmLastDeadBlendCutCount_;
+    t.activeStyleWeights = lmmLastActiveStyleWeights_;
+    return t;
 }
 
 bool CharacterRigSubsystem::loadMotionMatchingDatabase(const std::filesystem::path& dbPath, std::string* outError)
@@ -3029,8 +3095,21 @@ void CharacterRigSubsystem::syncMotionSynthesisBackendFromControls()
 {
     const CharacterMotionBackendKind desired = controls_.motionBackendKind;
     if (!motionSynthesisBackend_ || activeMotionBackendKind_ != desired) {
-        if (desired == CharacterMotionBackendKind::ClassicMotionMatching && motionDb_ && motionDb_->isLoaded()) {
+        if (desired == CharacterMotionBackendKind::LearnedMotionMatching &&
+            lmmModelSet_ && lmmModelSet_->isLoaded() && motionCoreBonesResolved_) {
+            auto lmm = std::make_unique<LearnedMotionMatchingBackend>(lmmModelSet_);
+            lmm->setCoreSkeletonBinding(motionCoreBoneIndices_, motionCoreRestTrs_);
+            classicMmBackendPtr_ = nullptr;
+            learnedMmBackendPtr_ = lmm.get();
+            motionSynthesisBackend_ = std::move(lmm);
+            activeMotionBackendKind_ = CharacterMotionBackendKind::LearnedMotionMatching;
+            motionLastBackendName_ = motionSynthesisBackend_->name();
+            if (controls_.deadBlendingEnabled && ozzRuntime_.isReady() && poseEvaluated_) {
+                ozzRuntime_.triggerDeadBlend(controls_.deadBlendHalflifeSec, controls_.deadBlendDurationSec);
+            }
+        } else if (desired == CharacterMotionBackendKind::ClassicMotionMatching && motionDb_ && motionDb_->isLoaded()) {
             auto mm = std::make_unique<ClassicMotionMatchingBackend>(motionDb_);
+            learnedMmBackendPtr_ = nullptr;
             classicMmBackendPtr_ = mm.get();
             motionSynthesisBackend_ = std::move(mm);
             activeMotionBackendKind_ = CharacterMotionBackendKind::ClassicMotionMatching;
@@ -3040,6 +3119,7 @@ void CharacterRigSubsystem::syncMotionSynthesisBackendFromControls()
             }
         } else {
             classicMmBackendPtr_ = nullptr;
+            learnedMmBackendPtr_ = nullptr;
             motionSynthesisBackend_ = std::make_unique<StateMachineMotionSynthesisAdapter>();
             activeMotionBackendKind_ = CharacterMotionBackendKind::StateMachineAdapter;
             motionLastBackendName_ = motionSynthesisBackend_->name();
@@ -3053,6 +3133,17 @@ void CharacterRigSubsystem::syncMotionSynthesisBackendFromControls()
         cfg.continuationBias = std::clamp(controls_.motionMatchingContinuationBias, 0.0f, 0.85f);
         cfg.searchIntervalSec = std::clamp(controls_.motionMatchingSearchIntervalSec, 0.016f, 0.25f);
         cfg.allowDodgeMatching = controls_.motionMatchingAllowDodge;
+    }
+    if (learnedMmBackendPtr_ != nullptr) {
+        auto& cfg = learnedMmBackendPtr_->config();
+        cfg.preferredStyle = controls_.motionMatchingStyle;
+        cfg.useContinuousStyleMorph = controls_.lmmStyleMorphEnabled;
+        cfg.styleWeights = controls_.lmmStyleWeights;
+        cfg.trajectoryWeight = std::clamp(controls_.motionMatchingTrajectoryWeight, 0.2f, 3.5f);
+        cfg.poseWeight = std::clamp(controls_.motionMatchingPoseWeight, 0.2f, 3.5f);
+        cfg.continuationBias = std::clamp(controls_.motionMatchingContinuationBias, 0.0f, 0.85f);
+        cfg.searchIntervalSec = std::clamp(controls_.motionMatchingSearchIntervalSec, 0.016f, 0.25f);
+        cfg.manifoldAnchorRate = std::clamp(controls_.lmmManifoldAnchorRate, 0.02f, 0.40f);
     }
 }
 
@@ -3983,6 +4074,20 @@ CharacterRigStatus CharacterRigSubsystem::status() const
     st.motionLastPrunedPct = motionLastPrunedPct_;
     st.motionClipSwitchCount = motionLastClipSwitchCount_;
     st.motionSearchCount = motionLastSearchCount_;
+    st.lmmModelLoaded = (lmmModelSet_ != nullptr && lmmModelSet_->isLoaded());
+    if (st.lmmModelLoaded) {
+        st.lmmRuntimeName = lmmModelSet_->decompressor() ? lmmModelSet_->decompressor()->runtimeName() : "";
+        st.lmmTotalWeightBytes = lmmModelSet_->totalWeightBytes();
+        st.lmmTrainingFrames = lmmModelSet_->trainingFrames();
+        st.lmmTrainedRotErrDeg = lmmModelSet_->trainedMeanRotErrDeg();
+        st.lmmTrainedFootErrMm = lmmModelSet_->trainedMeanFootErrMm();
+    }
+    st.lmmLastDecompUs = lmmLastDecompUs_;
+    st.lmmLastStepperUs = lmmLastStepperUs_;
+    st.lmmLastProjectorUs = lmmLastProjectorUs_;
+    st.lmmProjectionCount = lmmLastProjectionCount_;
+    st.lmmDeadBlendCutCount = lmmLastDeadBlendCutCount_;
+    st.lmmActiveStyleWeights = lmmLastActiveStyleWeights_;
     return st;
 }
 
@@ -7327,6 +7432,402 @@ CharacterRigSubsystem::runM62MotionMatchingAudit()
     return results;
 }
 
+std::vector<CharacterRigSubsystem::MotionMatchingAuditCaseMetrics> CharacterRigSubsystem::runM63LearnedVsClassicAudit()
+{
+    std::vector<MotionMatchingAuditCaseMetrics> results;
+    if (!rigLoaded_ || !ozzRuntime_.isReady() || !hasLearnedMotionMatchingModel() || !motionCoreBonesResolved_) {
+        return results;
+    }
+
+    const CharacterRigRuntimeControls savedControls = controls_;
+    const float savedAnimTime = animTimeSeconds_;
+    const float savedClipTime = clipTimeSeconds_;
+    const float savedSmTimelineTime = smTimelineTimeSec_;
+    const uint32_t savedSmLoopCount = smTimelineLoopCount_;
+    const float savedSmHeading = smHeadingYawDeg_;
+    const StateMachineSlot savedSmCurrent = smCurrent_;
+    const StateMachineSlot savedSmOutgoing = smOutgoing_;
+    const bool savedSmHasOutgoing = smHasOutgoing_;
+    const bool savedSmBlendActive = smBlendActive_;
+    const float savedSmBlendElapsed = smBlendElapsedSec_;
+    const float savedSmBlendDur = smBlendDurationSec_;
+    const float3 savedRootPos = rootWorldPos_;
+    const float3 savedRootVel = rootWorldVel_;
+    const float savedRootYaw = rootWorldYawDeg_;
+    const float savedRootSpeed = rootSmoothedSpeedMps_;
+    const float savedRootDist = rootTotalDistanceMeters_;
+    const auto savedRunwayPhase = runwayPhase_;
+    const float savedRunwayElapsed = runwayPhaseElapsedSec_;
+    const uint32_t savedRunwayLaps = runwayLapCount_;
+    const std::string savedPathLabel = rootPathPhaseLabel_;
+    const bool savedHasGazeCam = hasGazeCameraWorldPos_;
+    const float3 savedGazeCam = gazeCameraWorldPos_;
+    const uint32_t savedTipCount = turnInPlaceTriggerCount_;
+
+    if (motionDb_ && motionDb_->isLoaded()) {
+        for (uint32_t ci = 0u; ci < motionDb_->clipCount(); ++ci) {
+            (void)resolveMotionDbClip(ci);
+        }
+    }
+
+    constexpr float kDt = 1.0f / 60.0f;
+    auto initAuditControls = [&](CharacterMotionBackendKind backendKind) {
+        controls_ = savedControls;
+        controls_.enabled = true;
+        controls_.posePreset = CharacterPosePreset::AnimationStateMachine;
+        controls_.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        controls_.clipPlaying = true;
+        controls_.clipLoop = true;
+        controls_.clipPlaybackSpeed = 1.0f;
+        controls_.clipFloorContactIk = true;
+        controls_.legIkEnabled = true;
+        controls_.animApplyTurnRootYaw = true;
+        controls_.ozzAnimationEnabled = true;
+        controls_.ozzPartialMask = CharacterOzzPartialMask::Off;
+        controls_.ozzAdditiveLayerEnabled = false;
+        controls_.ozzTwoBoneIkEnabled = true;
+        controls_.ozzAimIkEnabled = true;
+        controls_.ozzFootLockEnabled = true;
+        controls_.ozzFootAnkleAlignEnabled = true;
+        controls_.ozzFootLockWeight = 1.0f;
+        controls_.ozzFootAnkleAlignStrength = 0.88f;
+        controls_.rootMotionMode = CharacterRootMotionMode::InPlace;
+        controls_.rootMotionSpeedScale = 1.0f;
+        controls_.terrainAdaptationEnabled = false;
+        controls_.terrainMode = CharacterTerrainMode::FlatFloor;
+        controls_.terrainNormalAlignStrength = 0.92f;
+        controls_.terrainMaxSlopeDeg = 32.0f;
+        controls_.terrainMaxPelvisDropM = 0.16f;
+        controls_.handIkEnabled = true;
+        controls_.handrailContactEnabled = false;
+        controls_.handrailContactWeight = 1.0f;
+        controls_.handheldPropPreset = CharacterHandheldPropPreset::None;
+        controls_.worldReachEnabled = false;
+        controls_.propInteractMode = CharacterPropInteractMode::Off;
+        controls_.inertialPostureEnabled = true;
+        controls_.inertialPostureStrength = 1.0f;
+        controls_.strideWarpingEnabled = true;
+        controls_.orientationWarpingEnabled = true;
+        controls_.turnInPlaceEnabled = false;
+        controls_.deadBlendingEnabled = true;
+        controls_.deadBlendHalflifeSec = 0.11f;
+        controls_.deadBlendDurationSec = 0.24f;
+        controls_.motionBackendKind = backendKind;
+        controls_.motionMatchingStyle = CharacterMotionStyle::Runway;
+        controls_.motionMatchingTrajectoryWeight = 1.35f;
+        controls_.motionMatchingPoseWeight = 1.00f;
+        controls_.motionMatchingContinuationBias = 0.32f;
+        controls_.motionMatchingSearchIntervalSec = 0.10f;
+        controls_.motionMatchingAllowDodge = false;
+        controls_.lmmStyleMorphEnabled = false;
+        controls_.lmmStyleWeights = {0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+        controls_.lmmManifoldAnchorRate = 0.14f;
+        controls_.motionControlPosHalflifeSec = 0.22f;
+        controls_.motionControlRotHalflifeSec = 0.16f;
+        controls_.motionControlRootClampM = 0.14f;
+        controls_.motionControlStageBoundsClamp = false;
+        controls_.smpPhysicsEnabled = false;
+        controls_.softBodyEnabled = false;
+        controls_.fixedTimeSeconds = -1.0f;
+        controls_.fixedStepDeltaSeconds = kDt;
+    };
+    auto sampleLockedFootSlideMm = [&]() -> float {
+        float lockedSlip = 0.0f;
+        for (size_t s = 0u; s < 2u; ++s) {
+            if (footLock_[s].locked && footLock_[s].lockWeight > 0.75f) {
+                lockedSlip = std::max(lockedSlip, footLock_[s].lastSlideMm);
+            }
+        }
+        return lockedSlip;
+    };
+
+    const bool hasClassicDb = (motionDb_ && motionDb_->isLoaded());
+    std::vector<CharacterMotionBackendKind> backendsToRun;
+    if (hasClassicDb) {
+        backendsToRun.push_back(CharacterMotionBackendKind::ClassicMotionMatching);
+    }
+    backendsToRun.push_back(CharacterMotionBackendKind::LearnedMotionMatching);
+
+    enum class AuditScenario : uint8_t {
+        Fig8Turning = 0,
+        Strafe8Way = 1,
+        StyleMorph5Way = 2,
+        RampStairsRail = 3,
+        LiveWasdStress = 4,
+    };
+    struct ScenarioSpec {
+        AuditScenario id;
+        const char* baseName;
+        uint32_t frames;
+    };
+    const std::array<ScenarioSpec, 5> scenarios = {{
+        {AuditScenario::Fig8Turning,    "01_Fig8_ContinuousTurning",  480u},
+        {AuditScenario::Strafe8Way,     "02_Strafe8Way_LockOn",       480u},
+        {AuditScenario::StyleMorph5Way, "03_StyleMorph_5Way",         480u},
+        {AuditScenario::RampStairsRail, "04_RampStairs_Handrail",     480u},
+        {AuditScenario::LiveWasdStress, "05_LiveWASD_TwitchStress",   480u},
+    }};
+
+    for (const auto& sc : scenarios) {
+        for (const auto bk : backendsToRun) {
+            const bool isLmm = (bk == CharacterMotionBackendKind::LearnedMotionMatching);
+            initAuditControls(bk);
+            if (sc.id == AuditScenario::Strafe8Way) {
+                controls_.motionMatchingStyle = CharacterMotionStyle::SQ8Way;
+            } else if (sc.id == AuditScenario::RampStairsRail) {
+                controls_.terrainAdaptationEnabled = true;
+                controls_.terrainMode = CharacterTerrainMode::AutoScene;
+                controls_.handrailContactEnabled = true;
+                controls_.motionControlStageBoundsClamp = true;
+            } else if (sc.id == AuditScenario::LiveWasdStress) {
+                controls_.turnInPlaceEnabled = true;
+                turnInPlaceTriggerCount_ = 0u;
+                turnInPlaceActive_ = false;
+                turnInPlaceDwellSec_ = 0.0f;
+                turnInPlaceCooldownSec_ = 0.0f;
+            }
+
+            (void)selectMotionSynthesisBackendKind(bk, true);
+            const CharacterMotionControlMode initMode =
+                (sc.id == AuditScenario::Fig8Turning)
+                    ? CharacterMotionControlMode::AutoTrajectoryDemo
+                    : (sc.id == AuditScenario::Strafe8Way
+                        ? CharacterMotionControlMode::StrafeLockOn
+                        : CharacterMotionControlMode::ThirdPersonPlay);
+            setMotionControlMode(initMode, true);
+            if (sc.id == AuditScenario::RampStairsRail) {
+                setRootWorldPose(float3(-0.02f, 0.0f, -2.25f), 0.0f, true);
+            } else {
+                setRootWorldPose(float3(0.0f, 0.0f, 0.0f), 0.0f, true);
+            }
+            ozzRuntime_.resetDeadBlend();
+            resetHistoryNextFrame_ = false;
+
+            MotionMatchingAuditCaseMetrics m{};
+            m.label = std::string(sc.baseName) + (isLmm ? "_LMM" : "_ClassicMM");
+            m.backendName = motionSynthesisBackendName();
+            m.frameCount = sc.frames;
+            m.durationSec = static_cast<float>(sc.frames) * kDt;
+            m.frames.resize(sc.frames);
+
+            double evalUsSum = 0.0, searchUsSum = 0.0, pruneSum = 0.0, costSum = 0.0;
+            double decompUsSum = 0.0, stepUsSum = 0.0, projUsSum = 0.0;
+            uint32_t searchSamples = 0u, prevSearchCount = 0u;
+            uint32_t projSamples = 0u, prevProjCount = 0u;
+            uint32_t railFrames = 0u;
+            float prevStep = 0.0f;
+            float2 smoothedKb(0.0f, 0.0f);
+            float simTime = 0.0f;
+
+            for (uint32_t f = 0u; f < sc.frames; ++f) {
+                float stepDt = kDt;
+                if (sc.id == AuditScenario::LiveWasdStress) {
+                    stepDt = kDt * (0.85f + 0.65f * ((f * 37u) % 11u) / 10.0f);
+                }
+                const float ft = simTime;
+                simTime += stepDt;
+
+                if (sc.id == AuditScenario::Strafe8Way) {
+                    const uint32_t dirBucket = std::min<uint32_t>(7u, f / 60u);
+                    const float ang = static_cast<float>(dirBucket) * (0.25f * kPi);
+                    const CharacterMotionGait g = ((dirBucket & 1u) == 0u)
+                        ? CharacterMotionGait::Walk : CharacterMotionGait::Run;
+                    setMotionControlLiveInput(float2(std::sin(ang), std::cos(ang)), 0.0f, true, g, true);
+                } else if (sc.id == AuditScenario::StyleMorph5Way) {
+                    // Continuous 5-style sweep across Runway -> Goetia -> Vanargand -> Leviathan -> SQ!
+                    const float u = std::clamp(ft / 8.0f, 0.0f, 0.9999f);
+                    static constexpr std::array<uint32_t, 5> kOrder = {1u, 2u, 3u, 4u, 0u};
+                    const float segF = u * 4.0f;
+                    const uint32_t s0 = std::min<uint32_t>(3u, static_cast<uint32_t>(segF));
+                    const float frac = segF - static_cast<float>(s0);
+                    if (isLmm) {
+                        controls_.lmmStyleMorphEnabled = true;
+                        controls_.lmmStyleWeights.fill(0.0f);
+                        controls_.lmmStyleWeights[kOrder[s0]] = 1.0f - frac;
+                        controls_.lmmStyleWeights[kOrder[s0 + 1u]] = frac;
+                    } else {
+                        const uint32_t pick = kOrder[frac < 0.5f ? s0 : (s0 + 1u)];
+                        controls_.motionMatchingStyle = static_cast<CharacterMotionStyle>(pick + 1u);
+                    }
+                    const CharacterMotionGait g = (ft > 2.4f && ft < 5.6f)
+                        ? CharacterMotionGait::Run : CharacterMotionGait::Walk;
+                    const float ang = 0.45f * std::sin(ft * 0.9f);
+                    setMotionControlLiveInput(float2(std::sin(ang), std::cos(ang)), 0.0f, false, g, true);
+                } else if (sc.id == AuditScenario::RampStairsRail) {
+                    if (ft < 2.3f) {
+                        setMotionControlLiveInput(float2(0.0f, 1.0f), 0.0f, false, CharacterMotionGait::Walk, true);
+                    } else if (ft < 3.0f) {
+                        setMotionControlLiveInput(float2(0.0f, 0.0f), 0.0f, false, CharacterMotionGait::Idle, true);
+                    } else if (ft < 4.5f) {
+                        setMotionControlLiveInput(float2(0.0f, -1.0f), 180.0f, false, CharacterMotionGait::Run, true);
+                    } else if (ft < 7.8f) {
+                        setMotionControlLiveInput(float2(0.0f, -0.95f), 180.0f, false, CharacterMotionGait::Walk, true);
+                    } else {
+                        setMotionControlLiveInput(float2(0.0f, 0.0f), 180.0f, false, CharacterMotionGait::Idle, true);
+                    }
+                } else if (sc.id == AuditScenario::LiveWasdStress) {
+                    const float yawRad = rootWorldYawDeg_ * kDegToRad;
+                    hasGazeCameraWorldPos_ = true;
+                    gazeCameraWorldPos_ = float3(
+                        rootWorldPos_.x - std::sin(yawRad) * 2.5f,
+                        rootWorldPos_.y + 1.45f,
+                        rootWorldPos_.z - std::cos(yawRad) * 2.5f);
+                    float2 rawKb(0.0f, 0.0f);
+                    bool strafe = false;
+                    CharacterMotionGait g = CharacterMotionGait::Walk;
+                    if (ft < 0.70f) { rawKb = float2(0.0f, 1.0f); }
+                    else if (ft < 1.15f) { rawKb = float2(0.707f, 0.707f); }
+                    else if (ft < 1.65f) { rawKb = float2(1.0f, 0.0f); }
+                    else if (ft < 2.25f) { rawKb = float2(0.0f, -1.0f); }
+                    else if (ft < 3.10f) { rawKb = float2(-0.707f, 0.707f); strafe = true; }
+                    else if (ft < 4.20f) { rawKb = float2(0.0f, 1.0f); g = CharacterMotionGait::Run; }
+                    else if (ft < 5.10f) { rawKb = float2(-1.0f, 0.0f); g = CharacterMotionGait::Run; }
+                    else if (ft < 5.95f) { rawKb = float2(0.0f, 0.0f); g = CharacterMotionGait::Idle; }
+                    else if (ft < 6.03f) { rawKb = float2(0.0f, 1.0f); g = CharacterMotionGait::Walk; }
+                    else if (ft < 6.85f) { rawKb = float2(0.0f, 0.0f); g = CharacterMotionGait::Idle; }
+                    else { rawKb = float2(0.35f, 0.93f); g = CharacterMotionGait::Walk; }
+                    const float rawMag = std::hypot(rawKb.x, rawKb.y);
+                    const float prevMag = std::hypot(smoothedKb.x, smoothedKb.y);
+                    const float kbTau = (rawMag > 0.05f && prevMag > 0.25f) ? 0.065f : 0.025f;
+                    const float kbAlpha = 1.0f - std::exp(-stepDt / kbTau);
+                    smoothedKb = smoothedKb + (rawKb - smoothedKb) * kbAlpha;
+                    controls_.motionControlMode = strafe
+                        ? CharacterMotionControlMode::StrafeLockOn
+                        : CharacterMotionControlMode::ThirdPersonPlay;
+                    setMotionControlLiveInput(smoothedKb, 0.0f, strafe, g, false);
+                }
+
+                bool changed = false;
+                const auto t0 = std::chrono::steady_clock::now();
+                evaluatePose(stepDt, changed);
+                const auto t1 = std::chrono::steady_clock::now();
+                evalUsSum += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+                if (isLmm) {
+                    const LearnedMotionMatchingTelemetry lt = liveLearnedMotionMatchingTelemetry();
+                    decompUsSum += lt.lastDecompUs;
+                    stepUsSum += lt.lastStepperUs;
+                    if (lt.projectionCount > prevProjCount) {
+                        projUsSum += lt.lastProjectorUs;
+                        costSum += motionLastBackendCost_;
+                        ++projSamples;
+                        prevProjCount = lt.projectionCount;
+                    }
+                } else {
+                    const MotionMatchingTelemetry mt = liveMotionMatchingTelemetry();
+                    if (mt.searchCount > prevSearchCount) {
+                        searchUsSum += mt.lastSearchUs;
+                        pruneSum += mt.lastPrunedPct;
+                        costSum += mt.lastMatchCost;
+                        ++searchSamples;
+                        prevSearchCount = mt.searchCount;
+                    }
+                }
+                if (handrailLastActive_) { ++railFrames; }
+
+                const float stepDeg = lastMaxBoneStepDeg_;
+                const float accelDeg = (f > 2u) ? std::abs(stepDeg - prevStep) : 0.0f;
+                prevStep = stepDeg;
+
+                auto& fs = m.frames[f];
+                fs.timeSec = ft;
+                fs.posX = rootWorldPos_.x;
+                fs.posY = rootWorldPos_.y;
+                fs.posZ = rootWorldPos_.z;
+                fs.rootYawDeg = rootWorldYawDeg_;
+                fs.simSpeedMps = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
+                fs.simToRootLagMm = motionLastSimRootLagMm_;
+                fs.matchCost = motionLastBackendCost_;
+                fs.searchUs = motionLastSearchUs_;
+                fs.prunedPct = motionLastPrunedPct_;
+                fs.maxBoneStepDeg = stepDeg;
+                fs.footSlideMm = sampleLockedFootSlideMm();
+                fs.leanPitchDeg = inertialPitchRad_ * kRadToDeg;
+                fs.bankRollDeg = inertialBankRad_ * kRadToDeg;
+                fs.handrailSide = handrailLastActive_ ? handrailLastSide_ : -1;
+                fs.gait = static_cast<uint8_t>(simBone_.activeGait);
+
+                if (f > 1u) {
+                    m.maxBoneStepDeg = std::max(m.maxBoneStepDeg, stepDeg);
+                    m.peakAccelDeg = std::max(m.peakAccelDeg, accelDeg);
+                }
+                m.maxSimToRootLagMm = std::max(m.maxSimToRootLagMm, fs.simToRootLagMm);
+                m.maxSpeedMps = std::max(m.maxSpeedMps, fs.simSpeedMps);
+                m.totalFootSlideMm += fs.footSlideMm;
+                m.maxFootErrMm = std::max(m.maxFootErrMm, terrainLastMaxFootErrMm_);
+            }
+
+            m.durationSec = simTime;
+            m.deadBlendCuts = ozzRuntime_.deadBlendStatus().cutCount;
+            m.totalDistanceM = rootTotalDistanceMeters_;
+            m.handrailActiveDutyPct = 100.0f * static_cast<float>(railFrames) / static_cast<float>(sc.frames);
+            m.meanEvalUs = static_cast<float>(evalUsSum / static_cast<double>(sc.frames));
+            if (isLmm) {
+                const LearnedMotionMatchingTelemetry endLt = liveLearnedMotionMatchingTelemetry();
+                m.clipSwitches = endLt.deadBlendCutCount;
+                m.lmmProjectionCount = endLt.projectionCount;
+                m.lmmMeanDecompUs = static_cast<float>(decompUsSum / static_cast<double>(sc.frames));
+                m.lmmMeanStepperUs = static_cast<float>(stepUsSum / static_cast<double>(sc.frames));
+                m.lmmMeanProjectorUs = projSamples > 0u ? static_cast<float>(projUsSum / projSamples) : 0.0f;
+                m.meanSearchUs = m.lmmMeanProjectorUs;
+                m.meanPrunedPct = 100.0f;
+                m.meanMatchCost = projSamples > 0u ? static_cast<float>(costSum / projSamples) : 0.0f;
+            } else {
+                const MotionMatchingTelemetry endMt = liveMotionMatchingTelemetry();
+                m.clipSwitches = endMt.clipSwitchCount;
+                m.meanMatchCost = searchSamples > 0u ? static_cast<float>(costSum / searchSamples) : 0.0f;
+                m.meanSearchUs = searchSamples > 0u ? static_cast<float>(searchUsSum / searchSamples) : 0.0f;
+                m.meanPrunedPct = searchSamples > 0u ? static_cast<float>(pruneSum / searchSamples) : 0.0f;
+            }
+            if (sc.id == AuditScenario::LiveWasdStress) {
+                m.turnInPlaceTriggers = turnInPlaceTriggerCount_;
+                hasGazeCameraWorldPos_ = savedHasGazeCam;
+                gazeCameraWorldPos_ = savedGazeCam;
+                turnInPlaceTriggerCount_ = savedTipCount;
+            }
+            results.push_back(std::move(m));
+        }
+    }
+
+    // Restore full live state cleanly
+    controls_ = savedControls;
+    syncMotionSynthesisBackendFromControls();
+    animTimeSeconds_ = savedAnimTime;
+    clipTimeSeconds_ = savedClipTime;
+    smTimelineTimeSec_ = savedSmTimelineTime;
+    smTimelineLoopCount_ = savedSmLoopCount;
+    smHeadingYawDeg_ = savedSmHeading;
+    smCurrent_ = savedSmCurrent;
+    smOutgoing_ = savedSmOutgoing;
+    smHasOutgoing_ = savedSmHasOutgoing;
+    smBlendActive_ = savedSmBlendActive;
+    smBlendElapsedSec_ = savedSmBlendElapsed;
+    smBlendDurationSec_ = savedSmBlendDur;
+    rootWorldPos_ = savedRootPos;
+    rootWorldVel_ = savedRootVel;
+    rootWorldYawDeg_ = savedRootYaw;
+    rootSmoothedSpeedMps_ = savedRootSpeed;
+    rootTotalDistanceMeters_ = savedRootDist;
+    runwayPhase_ = savedRunwayPhase;
+    runwayPhaseElapsedSec_ = savedRunwayElapsed;
+    runwayLapCount_ = savedRunwayLaps;
+    rootPathPhaseLabel_ = savedPathLabel;
+    hasGazeCameraWorldPos_ = savedHasGazeCam;
+    gazeCameraWorldPos_ = savedGazeCam;
+    turnInPlaceTriggerCount_ = savedTipCount;
+    clearMotionControlLiveInput();
+    simBone_.reset(rootWorldPos_, rootWorldYawDeg_ * kDegToRad);
+    ozzRuntime_.resetDeadBlend();
+    footLockResetPending_ = true;
+    smpResetPending_ = true;
+    softBodyResetPending_ = true;
+    poseDirty_ = true;
+    resetHistoryNextFrame_ = true;
+    bool dummyChanged = false;
+    evaluatePose(0.0f, dummyChanged);
+    return results;
+}
+
 std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scene& scene)
 {
     auto tryDirStem = [](const std::filesystem::path& dir, const std::string& stem) -> std::filesystem::path {
@@ -7578,14 +8079,17 @@ bool CharacterRigSubsystem::loadRigManifest(
     bRButt_   = findBone("NPC R Butt");
     bBelly_   = findBone("NPC Belly");
 
-    // M6.1 Resolve canonical 24-bone XPMSSE locomotion core indices for IMotionSynthesisBackend
+    // M6.1 Resolve canonical 24-bone XPMSSE locomotion core indices & restLocal TRS for IMotionSynthesisBackend
     motionCoreBonesResolved_ = true;
     for (size_t ci = 0u; ci < kMotionCoreBoneCount; ++ci) {
         const int32_t bi = findBone(kMotionCoreXpmsseBoneNames[ci]);
         motionCoreBoneIndices_[ci] = (bi >= 0 && static_cast<size_t>(bi) < bones_.size())
             ? static_cast<uint16_t>(bi)
             : uint16_t(0u);
-        if (bi < 0) {
+        if (bi >= 0 && static_cast<size_t>(bi) < bones_.size()) {
+            motionCoreRestTrs_[ci] = bones_[bi].restTrs;
+        } else {
+            motionCoreRestTrs_[ci] = AnimDecomposedTrs{};
             motionCoreBonesResolved_ = false;
         }
     }
@@ -8273,6 +8777,23 @@ bool CharacterRigSubsystem::loadRigManifest(
             }
             if (!dbCandidate.empty()) {
                 (void)loadMotionMatchingDatabase(dbCandidate);
+            }
+            // M6.3 Auto-discover Neural Learned Motion Matching manifest (Decompressor / Stepper / Projector)
+            const std::filesystem::path lmmDir = motionDbDir / "NeuralLMM";
+            if (std::filesystem::is_directory(lmmDir, mdbEc)) {
+                std::filesystem::path lmmCandidate = lmmDir / "AnnieLearnedMM.mclmm.json";
+                if (!std::filesystem::is_regular_file(lmmCandidate, mdbEc)) {
+                    lmmCandidate.clear();
+                    for (const auto& ent : std::filesystem::directory_iterator(lmmDir, mdbEc)) {
+                        if (ent.is_regular_file(mdbEc) && ent.path().filename().string().ends_with(".mclmm.json")) {
+                            lmmCandidate = ent.path();
+                            break;
+                        }
+                    }
+                }
+                if (!lmmCandidate.empty()) {
+                    (void)loadLearnedMotionMatchingModel(lmmCandidate);
+                }
             }
         }
     }
@@ -9988,6 +10509,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t deadBlendEnabledKey;
         uint8_t motionControlModeKey;
         uint8_t motionBackendKindKey;
+        uint8_t lmmStyleMorphKey;
         uint64_t clipSerial;
         uint64_t smSerial;
         uint64_t fpSerial;
@@ -10155,6 +10677,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         uint8_t(controls_.deadBlendingEnabled ? 1 : 0),
         static_cast<uint8_t>(controls_.motionControlMode),
         static_cast<uint8_t>(controls_.motionBackendKind),
+        uint8_t(controls_.lmmStyleMorphEnabled ? 1 : 0),
         clipModeActive ? activeClipSerial_ : 0u,
         stateMachineActive ? smStateSerial_ : 0u,
         facialPerfActive ? facialPerfSerial_ : 0u,
@@ -10233,6 +10756,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
     if (ozzAdditiveRequested) {
         sig = fnv1aHashBytes(controls_.ozzAdditiveClipName.data(), controls_.ozzAdditiveClipName.size(), sig);
+    }
+    if (controls_.motionBackendKind == CharacterMotionBackendKind::LearnedMotionMatching) {
+        sig = fnv1aHashBytes(controls_.lmmStyleWeights.data(), sizeof(controls_.lmmStyleWeights), sig);
+        const float anchorKey = std::round(controls_.lmmManifoldAnchorRate * 1000.0f);
+        sig = fnv1aHashBytes(&anchorKey, sizeof(anchorKey), sig);
     }
     const bool lanternPendulumActive = controls_.enabled && controls_.handIkEnabled &&
         controls_.propPendulumEnabled &&
@@ -10493,6 +11021,20 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 motionLastPrunedPct_ = mmt.lastPrunedPct;
                 motionLastClipSwitchCount_ = mmt.clipSwitchCount;
                 motionLastSearchCount_ = mmt.searchCount;
+            } else if (learnedMmBackendPtr_ != nullptr) {
+                const auto& lmt = learnedMmBackendPtr_->telemetry();
+                lmmLastDecompUs_ = lmt.lastDecompUs;
+                lmmLastStepperUs_ = lmt.lastStepperUs;
+                lmmLastProjectorUs_ = lmt.lastProjectorUs;
+                lmmLastProjectionCount_ = lmt.projectionCount;
+                lmmLastDeadBlendCutCount_ = lmt.deadBlendCutCount;
+                lmmLastActiveStyleWeights_ = lmt.activeStyleWeights;
+                motionLastMatchedClipName_ = "NeuralLMM";
+                motionLastMatchedClipTimeSec_ = 0.0f;
+                motionLastSearchUs_ = lmt.lastProjectorUs;
+                motionLastPrunedPct_ = 100.0f;
+                motionLastClipSwitchCount_ = lmt.deadBlendCutCount;
+                motionLastSearchCount_ = lmt.projectionCount;
             }
             if (motionSynthFrame.writesDirectCorePose && !motionSynthFrame.coreBoneIndices.empty()) {
                 hasDirectMotionSynthPose = true;
@@ -10501,6 +11043,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         motionSynthFrame.suggestedBlendHalflifeSec,
                         controls_.deadBlendDurationSec);
                 }
+                // Keep all 236 non-core XPMSSE bones (fingers, twists, face) on clean relaxed Idle base
+                // while Stage 3.55 overwrites the 24 core locomotion bones directly with neural TRS!
+                smCurrent_.state = motionSynthFrame.recommendedState;
+                if (const BoundAnimClip* idleBase = resolveBoundClipForState(CharacterAnimStateId::Idle, {})) {
+                    smCurrent_.bound = idleBase;
+                }
+                smCurrent_.clipTimeSec = 0.0f;
+                smCurrent_.loop = true;
+                smCurrent_.playbackSpeed = 1.0f;
+                smCurrent_.turnYawDeltaDeg = 0.0f;
+                smBlendActive_ = false;
+                smHasOutgoing_ = false;
+                smBlendFromSnapshotActive_ = false;
             } else if (motionSynthFrame.selectedClipId != UINT32_MAX) {
                 // M6.2 Direct DB Clip & Arbitrary Timestamp Dispatch (Single-Sample ozz + SoA Dead Blending!)
                 if (const BoundAnimClip* mmBound = resolveMotionDbClip(motionSynthFrame.selectedClipId)) {
@@ -10715,7 +11270,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
         // When BlendingJob runs (dual blend, partial layer, or additive clip), fold thoracic breathing directly
         // into BlendingJob::additive_layers in the same 4-wide SIMD pass!
-        if (breathingApplied && std::abs(breathPhase) > 1e-6f &&
+        if (!hasDirectMotionSynthPose && breathingApplied && std::abs(breathPhase) > 1e-6f &&
             (hasDualBase || hasPartialLayer || hasAdditiveClipLayer)) {
             ozzRuntime_.resetProceduralAdditive();
             auto addBreathBone = [&](int32_t boneIdx, float3 axisWorld, float angleRad) {
@@ -11341,6 +11896,29 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     };
 
     // ------------------------------------------------------------------------
+    // Stage 2.8: M6.3 Direct Core-Bone Neural Synthesis Write (24 XPMSSE Core Bones)
+    // Writes neural Decompressor local TRS into the 24 core locomotion bones right BEFORE
+    // Stage 3 thoracic breathing, high-heel COM lift & Stage 3.55 SoA Dead Blending!
+    // ------------------------------------------------------------------------
+    if (hasDirectMotionSynthPose && !motionSynthFrame.coreBoneIndices.empty()) {
+        if (ozzPathUsed) {
+            ozzRuntime_.writeCoreBoneLocalTrs(
+                motionSynthFrame.coreBoneIndices,
+                motionSynthFrame.coreBoneLocalTrs);
+        } else {
+            ensureLocalMatsInitialized();
+            const size_t cnt = std::min(motionSynthFrame.coreBoneIndices.size(), motionSynthFrame.coreBoneLocalTrs.size());
+            for (size_t i = 0u; i < cnt; ++i) {
+                const uint16_t bi = motionSynthFrame.coreBoneIndices[i];
+                if (bi < n) {
+                    const auto& trs = motionSynthFrame.coreBoneLocalTrs[i];
+                    localMats[bi] = animMat4FromTrs(trs.pos, trs.rot, trs.scale);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Stage 3: Subtle Live Thoracic Breathing Layer (even in BindAPose / Clip mode if enabled)
     // (Skipped when already folded into ozz BlendingJob::additive_layers above!)
     // ------------------------------------------------------------------------
@@ -11367,16 +11945,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
     }
 
     // ------------------------------------------------------------------------
-    // Stage 3.55: M6.1 Direct Core-Bone Backend Write & Per-Joint SoA Dead Blending
+    // Stage 3.55: M6.1 Per-Joint SoA Dead Blending
     // Runs strictly in CHARACTER-LOCAL skeletal space BEFORE bRoot_ world yaw/translation
     // is applied so world root tracking never lags while all limbs/spine preserve exact momentum!
     // ------------------------------------------------------------------------
     if (ozzPathUsed) {
-        if (hasDirectMotionSynthPose && !motionSynthFrame.coreBoneIndices.empty()) {
-            ozzRuntime_.writeCoreBoneLocalTrs(
-                motionSynthFrame.coreBoneIndices,
-                motionSynthFrame.coreBoneLocalTrs);
-        }
         ozzRuntime_.applyDeadBlendAndTrackVelocity(
             dtSeconds,
             controls_.deadBlendingEnabled,

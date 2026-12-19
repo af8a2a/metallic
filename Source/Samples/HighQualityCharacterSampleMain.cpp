@@ -10710,6 +10710,607 @@ int runM62MotionMatchingShowcaseCapture(
     return 0;
 }
 
+int runM63LearnedMotionMatchingShowcaseCapture(
+    const std::string& sampleId,
+    const std::string& explicitScenePath,
+    const std::string& hdriOverride,
+    const metallic::render::CharacterRigRuntimeControls& baseRigControls,
+    const metallic::render::StudioLightingControls& baseStudioControls,
+    const std::filesystem::path& outDir,
+    const DLSSSROverrides& dlssOverrides)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::string log;
+    RenderSampleLoadResult sample;
+    if (!loadBuiltInRenderSample(sampleId, sample, log)) {
+        spdlog::error("[M63NeuralLMM] Failed to load sample '{}': {}", sampleId, log);
+        return 1;
+    }
+    if (!explicitScenePath.empty() && !setRenderSampleScenePath(sample, explicitScenePath, log)) {
+        spdlog::error("[M63NeuralLMM] Failed to override scene '{}': {}", explicitScenePath, log);
+        return 1;
+    }
+
+    const std::filesystem::path resolvedScene = resolveProjectPath(sample.desc.scenePath);
+    scene::SceneDocument document;
+    if (!document.load(resolvedScene)) {
+        spdlog::error("[M63NeuralLMM] Failed to load scene: {}", resolvedScene.string());
+        return 1;
+    }
+    if (!hdriOverride.empty()) {
+        auto env = document.environment();
+        env.path = resolveProjectPath(hdriOverride);
+        env.enabled = true;
+        document.setEnvironment(env);
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) { return 1; }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return 1; }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    constexpr float kDt = 1.0f / 60.0f;
+    constexpr uint32_t kWarmFrames = 14u;
+
+    CharacterRigRuntimeControls initCtrl = baseRigControls;
+    initCtrl.enabled = true;
+    initCtrl.posePreset = CharacterPosePreset::AnimationStateMachine;
+    initCtrl.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+    initCtrl.clipPlaying = true;
+    initCtrl.clipLoop = true;
+    initCtrl.ozzAnimationEnabled = true;
+    initCtrl.ozzTwoBoneIkEnabled = true;
+    initCtrl.ozzAimIkEnabled = true;
+    initCtrl.ozzFootLockEnabled = true;
+    initCtrl.ozzFootAnkleAlignEnabled = true;
+    initCtrl.terrainAdaptationEnabled = true;
+    initCtrl.terrainMode = CharacterTerrainMode::AutoScene;
+    initCtrl.handIkEnabled = true;
+    initCtrl.handrailContactEnabled = true;
+    initCtrl.inertialPostureEnabled = true;
+    initCtrl.strideWarpingEnabled = true;
+    initCtrl.orientationWarpingEnabled = true;
+    initCtrl.deadBlendingEnabled = true;
+    initCtrl.deadBlendHalflifeSec = 0.11f;
+    initCtrl.deadBlendDurationSec = 0.24f;
+    initCtrl.motionBackendKind = CharacterMotionBackendKind::LearnedMotionMatching;
+    initCtrl.motionControlMode = CharacterMotionControlMode::ThirdPersonPlay;
+    initCtrl.smpPhysicsEnabled = true;
+    initCtrl.softBodyEnabled = true;
+    initCtrl.facialAnimationEnabled = true;
+    initCtrl.rigLogicEnabled = true;
+    initCtrl.dynamicWrinklesEnabled = true;
+    initCtrl.eyeOpticsEnabled = true;
+    initCtrl.tearLineWetnessEnabled = true;
+    initCtrl.cheekBlushEnabled = true;
+    initCtrl.fixedTimeSeconds = -1.0f;
+    initCtrl.fixedStepDeltaSeconds = kDt;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[M63NeuralLMM] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.subsystemHost()->configure<CharacterRigSubsystem>(
+            {.initialControls = initCtrl}, log)) {
+        spdlog::error("[M63NeuralLMM] Configure CharacterRigSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(false, true, false, false, {}, sample.desc.requiresStreamline)) {
+        spdlog::error("[M63NeuralLMM] Preview init failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+
+    float liftY = 0.0f;
+    if (!document.sources().empty()) {
+        const float ty = document.sources().front().mountMatrix.a13;
+        if (std::isfinite(ty) && ty > 0.0f && ty <= 0.35f) {
+            liftY = ty;
+        }
+    }
+
+    auto applyLightingPreset = [&](StudioLightingPreset preset, float azDeg, float exposureEv) {
+        StudioLightingControls sc = baseStudioControls;
+        sc.preset = preset;
+        sc.rigAzimuthOffsetDeg = azDeg;
+        sc.exposureOffsetEV = exposureEv;
+        scene::LightingSettings evalLighting;
+        scene::EnvironmentSettings evalEnv;
+        evaluateStudioLightingPreset(sc, document.lighting(), document.environment(), liftY, evalLighting, evalEnv);
+        preview.setEnvironment(evalEnv);
+        preview.setLighting(evalLighting);
+    };
+    applyLightingPreset(StudioLightingPreset::DramaticSideRim, 20.0f, -0.10f);
+
+    {
+        CharacterCameraControls bootCamCtrl{};
+        bootCamCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+        bootCamCtrl.focalLengthMm = 50.0f;
+        const nlohmann::json bootCam = evaluateCharacterCameraPreset(bootCamCtrl, liftY, true);
+        RenderView bootView;
+        (void)bootView.setCameraProperties(bootCam);
+        (void)bootView.setRenderResolution(kWidth, kHeight);
+        bootView.setAdaptiveResolution(false);
+        preview.bindRenderView(&bootView);
+        RenderGraph bootG = sample.graph;
+        if (auto* vb = bootG.findNode("VBuffer")) { vb->properties["camera"] = bootCam; }
+        if (auto* st = bootG.findNode("Strands")) { st->properties["camera"] = bootCam; }
+        if (auto* as = bootG.findNode("SceneAS")) { as->properties["camera"] = bootCam; }
+        bootG.markDirty();
+        if (!preview.render(bootG, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[M63NeuralLMM] Bootstrap frame failed: {}", preview.lastLog());
+            return 1;
+        }
+    }
+
+    auto* rig = preview.subsystemHost()->get<CharacterRigSubsystem>();
+    if (rig == nullptr || !rig->hasActiveRig() || !rig->hasLearnedMotionMatchingModel()) {
+        spdlog::error("[M63NeuralLMM] Active CharacterRig or NeuralLMM (AnnieLearnedMM.mclmm.json) unavailable.");
+        return 1;
+    }
+    std::filesystem::create_directories(outDir);
+
+    // ========================================================================
+    // Phase 1: 5x2 Head-to-Head 60 Hz Classic MM vs Neural Learned MM Audit
+    // ========================================================================
+    const auto auditCases = rig->runM63LearnedVsClassicAudit();
+    nlohmann::json auditJson = nlohmann::json::array();
+    for (const auto& ac : auditCases) {
+        auditJson.push_back({
+            {"label", ac.label},
+            {"backendName", ac.backendName},
+            {"frameCount", ac.frameCount},
+            {"durationSec", ac.durationSec},
+            {"clipSwitches", ac.clipSwitches},
+            {"deadBlendCuts", ac.deadBlendCuts},
+            {"meanMatchCost", ac.meanMatchCost},
+            {"meanSearchUs", ac.meanSearchUs},
+            {"lmmMeanDecompUs", ac.lmmMeanDecompUs},
+            {"lmmMeanStepperUs", ac.lmmMeanStepperUs},
+            {"lmmMeanProjectorUs", ac.lmmMeanProjectorUs},
+            {"lmmProjectionCount", ac.lmmProjectionCount},
+            {"maxBoneStepDeg", ac.maxBoneStepDeg},
+            {"peakAccelDeg", ac.peakAccelDeg},
+            {"maxSimToRootLagMm", ac.maxSimToRootLagMm},
+            {"maxSpeedMps", ac.maxSpeedMps},
+            {"totalDistanceM", ac.totalDistanceM},
+            {"totalFootSlideMm", ac.totalFootSlideMm},
+            {"maxFootErrMm", ac.maxFootErrMm},
+            {"handrailActiveDutyPct", ac.handrailActiveDutyPct},
+            {"meanEvalUs", ac.meanEvalUs},
+            {"turnInPlaceTriggers", ac.turnInPlaceTriggers},
+        });
+        spdlog::info(
+            "[M63Audit] {:36s} | Cuts:{:2} Projs:{:2} TIP:{} | D:{:5.1f} S:{:5.1f} P:{:5.1f}us | Step:{:5.1f}d Acc:{:5.1f}d Slide:{:5.1f}mm Lag:{:5.1f}mm Dist:{:4.1f}m Rail:{:4.1f}% | Eval:{:6.1f}us/f",
+            ac.label,
+            ac.deadBlendCuts, ac.lmmProjectionCount, ac.turnInPlaceTriggers,
+            ac.lmmMeanDecompUs, ac.lmmMeanStepperUs, ac.meanSearchUs,
+            ac.maxBoneStepDeg, ac.peakAccelDeg, ac.totalFootSlideMm, ac.maxSimToRootLagMm,
+            ac.totalDistanceM, ac.handrailActiveDutyPct, ac.meanEvalUs);
+    }
+
+    // ========================================================================
+    // Phase 2: 8-Shot 1080p RTX 5070 Ti Classic vs Neural LMM & 5-Style Morph Showcase
+    // ========================================================================
+    enum class M63ShotKind : uint8_t {
+        WalkArcClassic,
+        WalkArcLmm,
+        Lmm180ReversalRun,
+        LmmStrafeDiagFL,
+        LmmMorphRunwayVanargand,
+        LmmMorphGoetiaLeviathan,
+        LmmStairs5LeftRail,
+        HeroLmmRampLanternRailDoF,
+    };
+    struct M63Shot {
+        const char* name;
+        const char* desc;
+        M63ShotKind kind;
+        CharacterMotionBackendKind backend;
+        CharacterMotionStyle style;
+        bool morphEnabled;
+        std::array<float, kLmmStyleDim> morphWeights;
+        float simDurationSec;
+        bool handrailOn;
+        CharacterHandheldPropPreset prop;
+        StudioLightingPreset lightingPreset;
+        float lightAzDeg;
+        float exposureEv;
+        float orbitAzimuthDeg;
+        float orbitElevationDeg;
+        float distanceScale;
+        float targetHeightOffsetM;
+        bool followHeading;
+        bool dofEnabled;
+        float dofFstop;
+    };
+
+    const std::array<M63Shot, 8> shots = {{
+        {
+            "01_AB_ClassicMM_WalkArc",
+            "M6.3 A/B Baseline | Classic MM (SIMD AABB) Runway Curved Walk Arc",
+            M63ShotKind::WalkArcClassic, CharacterMotionBackendKind::ClassicMotionMatching, CharacterMotionStyle::Runway,
+            false, {0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, 1.20f, false, CharacterHandheldPropPreset::None,
+            StudioLightingPreset::DualRimWarmCool, 24.0f, -0.06f, -26.0f, 5.0f, 0.96f, 0.02f, true, false, 2.8f,
+        },
+        {
+            "02_AB_NeuralLMM_WalkArc",
+            "M6.3 A/B Neural LMM | SimdMlpRuntime AVX2/FMA Runway Curved Walk Arc (Direct 24-Bone TRS)",
+            M63ShotKind::WalkArcLmm, CharacterMotionBackendKind::LearnedMotionMatching, CharacterMotionStyle::Runway,
+            false, {0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, 1.20f, false, CharacterHandheldPropPreset::None,
+            StudioLightingPreset::DualRimWarmCool, 24.0f, -0.06f, -26.0f, 5.0f, 0.96f, 0.02f, true, false, 2.8f,
+        },
+        {
+            "03_LMM_180Reversal_Run",
+            "M6.3 Neural LMM | Sharp 180 deg Reversal -> Projector Cut + SoA Dead Blend + Run Burst",
+            M63ShotKind::Lmm180ReversalRun, CharacterMotionBackendKind::LearnedMotionMatching, CharacterMotionStyle::Runway,
+            false, {0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, 1.25f, false, CharacterHandheldPropPreset::None,
+            StudioLightingPreset::DualRimWarmCool, -135.0f, 0.02f, 26.0f, 5.0f, 0.96f, 0.02f, true, false, 2.8f,
+        },
+        {
+            "04_LMM_8Way_Strafe_DiagFL",
+            "M6.3 Neural LMM | 8-Way Strafe Lock-On Diagonal Forward-Left (SQ8Way) + Eye-Gaze Lock",
+            M63ShotKind::LmmStrafeDiagFL, CharacterMotionBackendKind::LearnedMotionMatching, CharacterMotionStyle::SQ8Way,
+            false, {1.0f, 0.0f, 0.0f, 0.0f, 0.0f}, 0.95f, false, CharacterHandheldPropPreset::None,
+            StudioLightingPreset::DualRimWarmCool, 18.0f, -0.06f, -24.0f, 4.0f, 0.94f, 0.03f, false, false, 2.8f,
+        },
+        {
+            "05_LMM_StyleMorph_RunwayVanargand_50_50",
+            "M6.3 Neural LMM | Continuous 50/50 Runway + Vanargand Latent Style Morphing Run",
+            M63ShotKind::LmmMorphRunwayVanargand, CharacterMotionBackendKind::LearnedMotionMatching, CharacterMotionStyle::Runway,
+            true, {0.0f, 0.5f, 0.0f, 0.5f, 0.0f}, 0.95f, false, CharacterHandheldPropPreset::None,
+            StudioLightingPreset::DramaticSideRim, 24.0f, -0.08f, -28.0f, 5.0f, 0.96f, 0.03f, true, false, 2.8f,
+        },
+        {
+            "06_LMM_StyleMorph_GoetiaLeviathan_50_50",
+            "M6.3 Neural LMM | Continuous 50/50 Goetia Arcane + Leviathan Heroic Latent Sprint Morph",
+            M63ShotKind::LmmMorphGoetiaLeviathan, CharacterMotionBackendKind::LearnedMotionMatching, CharacterMotionStyle::Goetia,
+            true, {0.0f, 0.0f, 0.5f, 0.0f, 0.5f}, 0.80f, false, CharacterHandheldPropPreset::None,
+            StudioLightingPreset::DualRimWarmCool, 24.0f, -0.06f, -30.0f, 5.0f, 0.96f, 0.03f, true, false, 2.8f,
+        },
+        {
+            "07_LMM_Stairs5_LeftHandrail",
+            "M6.3 Neural LMM | 5-Step Stairs Climb + Left Brass Handrail IK + M6.2.5 Smooth Pelvis",
+            M63ShotKind::LmmStairs5LeftRail, CharacterMotionBackendKind::LearnedMotionMatching, CharacterMotionStyle::Runway,
+            false, {0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, 1.55f, true, CharacterHandheldPropPreset::None,
+            StudioLightingPreset::DualRimWarmCool, -135.0f, 0.02f, -30.0f, 5.0f, 0.94f, 0.04f, true, false, 2.8f,
+        },
+        {
+            "08_Hero_LMM_Ramp14_Lantern_Rail_DoF",
+            "M6.3 Full-Stack Hero | Neural LMM Ramp 14d + Warm Lantern + Right Rail + f/2.8 Eye-AF DoF",
+            M63ShotKind::HeroLmmRampLanternRailDoF, CharacterMotionBackendKind::LearnedMotionMatching, CharacterMotionStyle::Runway,
+            true, {0.0f, 0.65f, 0.0f, 0.35f, 0.0f}, 1.35f, true, CharacterHandheldPropPreset::BrassLanternLeft,
+            StudioLightingPreset::DramaticSideRim, 26.0f, -0.14f, 22.0f, 4.0f, 0.90f, 0.04f, false, true, 2.8f,
+        },
+    }};
+
+    nlohmann::json shotsJson = nlohmann::json::array();
+    RenderGraph g = sample.graph;
+    applyDlssSrOverrides(g, dlssOverrides);
+    bool lastDofEnabled = false;
+    bool graphPrimed = false;
+    for (size_t idx = 0u; idx < shots.size(); ++idx) {
+        const auto& shot = shots[idx];
+        applyLightingPreset(shot.lightingPreset, shot.lightAzDeg, shot.exposureEv);
+
+        CharacterRigRuntimeControls rc = baseRigControls;
+        rc.enabled = true;
+        rc.posePreset = CharacterPosePreset::AnimationStateMachine;
+        rc.animTimelinePreset = CharacterAnimTimelinePreset::Off;
+        rc.animApplyTurnRootYaw = true;
+        rc.ozzAnimationEnabled = true;
+        rc.ozzPartialMask = CharacterOzzPartialMask::Off;
+        rc.ozzAdditiveLayerEnabled = false;
+        rc.ozzTwoBoneIkEnabled = true;
+        rc.ozzLegIkSoften = 0.97f;
+        rc.ozzAimIkEnabled = true;
+        rc.ozzFootLockEnabled = true;
+        rc.ozzFootLockWeight = 1.0f;
+        rc.ozzFootAnkleAlignEnabled = true;
+        rc.ozzFootAnkleAlignStrength = 0.88f;
+        rc.rootMotionMode = CharacterRootMotionMode::InPlace;
+        rc.rootMotionSpeedScale = 1.0f;
+        rc.terrainAdaptationEnabled = true;
+        rc.terrainMode = CharacterTerrainMode::AutoScene;
+        rc.terrainNormalAlignStrength = 0.92f;
+        rc.terrainMaxSlopeDeg = 32.0f;
+        rc.terrainMaxPelvisDropM = 0.16f;
+        rc.handIkEnabled = true;
+        rc.handrailContactEnabled = shot.handrailOn;
+        rc.handrailContactWeight = 1.0f;
+        rc.handheldPropPreset = shot.prop;
+        rc.propPendulumEnabled = true;
+        rc.propPendulumAmplitude = 1.05f;
+        rc.worldReachEnabled = false;
+        rc.propInteractMode = CharacterPropInteractMode::Off;
+        rc.inertialPostureEnabled = true;
+        rc.inertialPostureStrength = 1.05f;
+        rc.strideWarpingEnabled = true;
+        rc.orientationWarpingEnabled = true;
+        rc.turnInPlaceEnabled = false;
+        rc.deadBlendingEnabled = true;
+        rc.deadBlendHalflifeSec = 0.11f;
+        rc.deadBlendDurationSec = 0.24f;
+        rc.motionBackendKind = shot.backend;
+        rc.motionMatchingStyle = shot.style;
+        rc.motionMatchingTrajectoryWeight = 1.35f;
+        rc.motionMatchingPoseWeight = 1.00f;
+        rc.motionMatchingContinuationBias = 0.32f;
+        rc.motionMatchingSearchIntervalSec = 0.10f;
+        rc.motionMatchingAllowDodge = false;
+        rc.lmmStyleMorphEnabled = shot.morphEnabled;
+        rc.lmmStyleWeights = shot.morphWeights;
+        rc.lmmManifoldAnchorRate = 0.14f;
+        rc.motionControlStageBoundsClamp = true;
+        rc.legIkEnabled = true;
+        rc.clipFloorContactIk = true;
+        rc.clipAdditiveBreathing = true;
+        rc.breathingEnabled = true;
+        rc.idleMicroMotionEnabled = false;
+        rc.clipPlaying = true;
+        rc.clipLoop = true;
+        rc.clipPlaybackSpeed = 1.0f;
+        rc.facialAnimationEnabled = true;
+        rc.rigLogicEnabled = true;
+        rc.dynamicWrinklesEnabled = true;
+        rc.eyeOpticsEnabled = true;
+        rc.tearLineWetnessEnabled = true;
+        rc.cheekBlushEnabled = true;
+        rc.autoBlinkEnabled = false;
+        rc.eyeMicroSaccadesEnabled = false;
+        rc.eyeGazeMode = CharacterEyeGazeMode::LookAtCamera;
+        rc.headGazeFollowEnabled = true;
+        rc.headGazeFollowWeight = 0.72f;
+        rc.headGazeSmoothingSec = 0.12f;
+        rc.facialPerformancePreset = CharacterFacialPerformancePreset::Off;
+        rc.smpPhysicsEnabled = true;
+        rc.smpWindStrength = 0.24f;
+        rc.softBodyEnabled = true;
+        rc.fixedTimeSeconds = -1.0f;
+        rc.fixedStepDeltaSeconds = kDt;
+
+        rig->setControls(rc);
+        rig->resetAnimationHistory();
+        rig->resetRootMotionPose();
+        rig->resetFacialMorphWeights();
+        rig->resetRigLogicGuiControls();
+        rig->applyFacialExpressionPreset(CharacterFacialExpressionPreset::SoftSmile);
+        (void)rig->selectMotionSynthesisBackendKind(shot.backend, true);
+
+        if (shot.kind == M63ShotKind::WalkArcClassic || shot.kind == M63ShotKind::WalkArcLmm) {
+            rig->setMotionControlMode(CharacterMotionControlMode::AutoTrajectoryDemo, true);
+            // Wide-open right-side plaza corridor clear of X=0.56 pedestals & X=-0.42 glass rail!
+            rig->setRootWorldPose(float3(1.18f, 0.0f, -1.25f), 0.0f, true);
+        } else if (shot.kind == M63ShotKind::Lmm180ReversalRun) {
+            rig->setMotionControlMode(CharacterMotionControlMode::ThirdPersonPlay, true);
+            rig->setRootWorldPose(float3(1.22f, 0.0f, 1.20f), 0.0f, true);
+        } else if (shot.kind == M63ShotKind::LmmStrafeDiagFL) {
+            rig->setMotionControlMode(CharacterMotionControlMode::StrafeLockOn, true);
+            rig->setRootWorldPose(float3(1.05f, 0.0f, -0.55f), 0.0f, true);
+        } else if (shot.kind == M63ShotKind::LmmMorphRunwayVanargand) {
+            rig->setMotionControlMode(CharacterMotionControlMode::ThirdPersonPlay, true);
+            rig->setRootWorldPose(float3(1.25f, 0.0f, -1.55f), 0.0f, true);
+        } else if (shot.kind == M63ShotKind::LmmMorphGoetiaLeviathan) {
+            rig->setMotionControlMode(CharacterMotionControlMode::ThirdPersonPlay, true);
+            rig->setRootWorldPose(float3(1.25f, 0.0f, -1.85f), 0.0f, true);
+        } else if (shot.kind == M63ShotKind::LmmStairs5LeftRail) {
+            rig->setMotionControlMode(CharacterMotionControlMode::ThirdPersonPlay, true);
+            rig->setRootWorldPose(float3(-0.02f, 0.0f, 0.25f), 180.0f, true);
+        } else if (shot.kind == M63ShotKind::HeroLmmRampLanternRailDoF) {
+            rig->setMotionControlMode(CharacterMotionControlMode::ThirdPersonPlay, true);
+            rig->setRootWorldPose(float3(-0.02f, 0.0f, 0.10f), 0.0f, true);
+        }
+
+        CharacterCameraControls camCtrl{};
+        camCtrl.activePreset = CharacterCameraPreset::FullBodyFront;
+        camCtrl.focalLengthMm = 50.0f;
+        camCtrl.orbitAzimuthOffsetDeg = shot.orbitAzimuthDeg;
+        camCtrl.orbitElevationOffsetDeg = shot.orbitElevationDeg;
+        camCtrl.distanceScale = shot.distanceScale;
+        camCtrl.targetHeightOffsetM = shot.targetHeightOffsetM;
+        camCtrl.followCharacterRoot = true;
+        camCtrl.followCharacterHeading = shot.followHeading;
+        camCtrl.followDampingTauSec = 0.12f;
+
+        float3 smoothedCamRoot(0.0f, 0.0f, 0.0f);
+        float smoothedCamYaw = 0.0f;
+        bool camInit = false;
+        auto updateDampedCameraJson = [&](bool snap) -> nlohmann::json {
+            const float3 liveRoot = rig->liveRootWorldOffset();
+            const float liveYaw = rig->liveRootWorldHeadingYawDeg();
+            if (snap || !camInit || camCtrl.followDampingTauSec <= 1e-4f) {
+                smoothedCamRoot = liveRoot;
+                smoothedCamYaw = liveYaw;
+                camInit = true;
+            } else {
+                const float alpha = 1.0f - std::exp(-kDt / std::clamp(camCtrl.followDampingTauSec, 0.01f, 1.0f));
+                smoothedCamRoot = smoothedCamRoot + (liveRoot - smoothedCamRoot) * alpha;
+                const float err = wrapAngleDeg180(liveYaw - smoothedCamYaw);
+                smoothedCamYaw = wrapAngleDeg180(smoothedCamYaw + err * alpha);
+            }
+            const std::array<double, 3> rootOff{
+                static_cast<double>(smoothedCamRoot.x),
+                static_cast<double>(smoothedCamRoot.y),
+                static_cast<double>(smoothedCamRoot.z),
+            };
+            return evaluateCharacterCameraPreset(camCtrl, liftY, /*isMetricFullBody=*/true, rootOff, static_cast<double>(smoothedCamYaw));
+        };
+
+        auto feedInput = [&](uint32_t frameIdx) {
+            const float ft = static_cast<float>(frameIdx) * kDt;
+            if (shot.kind == M63ShotKind::Lmm180ReversalRun) {
+                if (ft < 0.45f) {
+                    rig->setMotionControlLiveInput(float2(0.0f, 1.0f), 0.0f, false, CharacterMotionGait::Walk, true);
+                } else {
+                    rig->setMotionControlLiveInput(float2(-0.12f, -1.0f), 180.0f, false, CharacterMotionGait::Run, true);
+                }
+            } else if (shot.kind == M63ShotKind::LmmStrafeDiagFL) {
+                rig->setMotionControlLiveInput(float2(0.707f, 0.707f), 0.0f, true, CharacterMotionGait::Walk, true);
+            } else if (shot.kind == M63ShotKind::LmmMorphRunwayVanargand) {
+                rig->setMotionControlLiveInput(float2(0.06f, 0.998f), 0.0f, false, CharacterMotionGait::Run, true);
+            } else if (shot.kind == M63ShotKind::LmmMorphGoetiaLeviathan) {
+                rig->setMotionControlLiveInput(float2(0.0f, 1.0f), 0.0f, false, CharacterMotionGait::Sprint, true);
+            } else if (shot.kind == M63ShotKind::LmmStairs5LeftRail) {
+                rig->setMotionControlLiveInput(float2(0.0f, -1.0f), 180.0f, false, CharacterMotionGait::Walk, true);
+            } else if (shot.kind == M63ShotKind::HeroLmmRampLanternRailDoF) {
+                rig->setMotionControlLiveInput(float2(0.0f, 1.0f), 0.0f, false, CharacterMotionGait::Walk, true);
+            }
+        };
+
+        const uint32_t totalFrames = static_cast<uint32_t>(std::round(shot.simDurationSec / kDt));
+        const uint32_t preFrames = (totalFrames > kWarmFrames) ? (totalFrames - kWarmFrames) : 0u;
+        for (uint32_t pf = 0u; pf < preFrames; ++pf) {
+            feedInput(pf);
+            const nlohmann::json stepCam = updateDampedCameraJson(pf == 0u);
+            if (stepCam.contains("eye") && stepCam["eye"].is_array() && stepCam["eye"].size() == 3u) {
+                rig->setGazeCameraWorldPos(float3(
+                    stepCam["eye"][0].get<float>(),
+                    stepCam["eye"][1].get<float>(),
+                    stepCam["eye"][2].get<float>()));
+            }
+            rig->advanceDeterministicPose(kDt);
+        }
+
+        RenderView view;
+        if (!view.setRenderResolution(kWidth, kHeight)) {
+            spdlog::error("[M63NeuralLMM] Failed to configure RenderView for {}", shot.name);
+            return 1;
+        }
+        view.setAdaptiveResolution(false);
+        preview.bindRenderView(&view);
+
+        const bool needRecompile = (!graphPrimed || shot.dofEnabled != lastDofEnabled);
+        if (auto* dof = g.findNode(kDepthOfFieldGraphNodeName)) {
+            if (needRecompile) {
+                dof->properties["enabled"] = shot.dofEnabled;
+                dof->properties["fStop"] = shot.dofFstop;
+                dof->properties["focalLengthMm"] = 50.0f;
+                dof->properties["maxBlurRadiusPx"] = 28.0f;
+                dof->properties["bokehHighlightBoost"] = 0.35f;
+            } else {
+                (void)g.setNodeRuntimeProperty(dof->id, "enabled", shot.dofEnabled);
+                (void)g.setNodeRuntimeProperty(dof->id, "fStop", shot.dofFstop);
+            }
+        }
+
+        double lastGpuMs = 0.0;
+        for (uint32_t f = 0u; f < kWarmFrames; ++f) {
+            feedInput(preFrames + f);
+            const nlohmann::json cam = updateDampedCameraJson(false);
+            const float3 camEye(cam["eye"][0].get<float>(), cam["eye"][1].get<float>(), cam["eye"][2].get<float>());
+            const float3 camCenter(cam["center"][0].get<float>(), cam["center"][1].get<float>(), cam["center"][2].get<float>());
+            rig->setGazeCameraWorldPos(camEye);
+
+            (void)view.setCameraProperties(cam);
+            if (f == 0u) {
+                view.cameraCut();
+                if (needRecompile) {
+                    if (auto* vb = g.findNode("VBuffer")) { vb->properties["camera"] = cam; vb->properties["temporalJitter"] = true; }
+                    if (auto* st = g.findNode("Strands")) { st->properties["camera"] = cam; st->properties["rasterMode"] = "meshShader"; st->properties["temporalJitter"] = true; }
+                    if (auto* as = g.findNode("SceneAS")) { as->properties["camera"] = cam; }
+                }
+            }
+            if (shot.dofEnabled) {
+                if (auto* dof = g.findNode(kDepthOfFieldGraphNodeName)) {
+                    const float3 delta = camCenter - camEye;
+                    const float cDist = std::max(length(delta), 0.1f);
+                    const float3 fwd = delta * (1.0f / cDist);
+                    float focusM = cDist;
+                    CharacterEyeAutoFocusResult eyeAf{};
+                    if (rig->getLiveEyeAutoFocusWorldPos(&document, camEye, fwd, eyeAf)) {
+                        const float viewZ = dot(eyeAf.anchorWorldPos - camEye, fwd);
+                        if (std::isfinite(viewZ) && viewZ > 0.1f) {
+                            focusM = viewZ;
+                        }
+                    }
+                    if (f == 0u && needRecompile) {
+                        dof->properties["focusDistanceM"] = focusM;
+                    } else {
+                        (void)g.setNodeRuntimeProperty(dof->id, "focusDistanceM", focusM);
+                    }
+                }
+            }
+            if (f == 0u) {
+                const int resetVal = static_cast<int>(idx + 1u);
+                if (needRecompile) {
+                    if (auto* sim = g.findNode("SimGuides")) { sim->properties["resetSerial"] = resetVal; }
+                    if (auto* res = g.findNode("Resolve")) { res->properties["resetSerial"] = resetVal; }
+                    if (auto* fc = g.findNode("FringeComposite")) { fc->properties["resetSerial"] = resetVal; }
+                    g.markDirty();
+                    graphPrimed = true;
+                    lastDofEnabled = shot.dofEnabled;
+                } else {
+                    if (auto* sim = g.findNode("SimGuides")) { (void)g.setNodeRuntimeProperty(sim->id, "resetSerial", resetVal); }
+                    if (auto* res = g.findNode("Resolve")) { (void)g.setNodeRuntimeProperty(res->id, "resetSerial", resetVal); }
+                    if (auto* fc = g.findNode("FringeComposite")) { (void)g.setNodeRuntimeProperty(fc->id, "resetSerial", resetVal); }
+                }
+            }
+            const bool readback = (f == kWarmFrames - 1u);
+            if (!preview.render(g, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[M63NeuralLMM] Render failed on {} frame {}: {}", shot.name, f, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) && !stats.empty()) {
+                lastGpuMs = stats.back().gpuMilliseconds;
+            }
+        }
+
+        writeRgba8Ppm(outDir / (std::string(shot.name) + ".ppm"), preview.pixels(), kWidth, kHeight);
+        const CharacterRigStatus st = rig->status();
+        shotsJson.push_back({
+            {"shot", shot.name},
+            {"desc", shot.desc},
+            {"backend", st.motionSynthesisBackendName},
+            {"morphEnabled", shot.morphEnabled},
+            {"decompUs", st.lmmLastDecompUs},
+            {"stepperUs", st.lmmLastStepperUs},
+            {"projectorUs", st.lmmLastProjectorUs},
+            {"deadBlendCuts", st.deadBlendCutCount},
+            {"gait", characterMotionGaitLabel(st.motionControlGait)},
+            {"simSpeedMps", std::hypot(st.simBoneWorldVel.x, st.simBoneWorldVel.z)},
+            {"simToRootLagMm", st.simToRootLagMm},
+            {"maxBoneStepDeg", st.lastMaxBoneStepDeg},
+            {"handrailActive", st.handrailContactActive},
+            {"handrailSide", st.handrailActiveSide},
+            {"gpuMs", lastGpuMs},
+        });
+        spdlog::info(
+            "[M63NeuralLMM] {:40s} | Backend:{:36s} | D:{:5.1f} S:{:5.1f} P:{:5.1f}us | Spd:{:.2f}m/s Lag:{:.1f}mm Rail:{} | GPU={:.2f}ms",
+            shot.name,
+            st.motionSynthesisBackendName,
+            st.lmmLastDecompUs, st.lmmLastStepperUs, st.lmmLastProjectorUs,
+            std::hypot(st.simBoneWorldVel.x, st.simBoneWorldVel.z),
+            st.simToRootLagMm,
+            st.handrailContactActive ? (st.handrailActiveSide == 0 ? "L" : "R") : "-",
+            lastGpuMs);
+    }
+
+    const CharacterRigStatus finalSt = rig->status();
+    const nlohmann::json fullReport = {
+        {"scene", resolvedScene.filename().string()},
+        {"sampleId", sampleId},
+        {"lmmRuntimeName", finalSt.lmmRuntimeName},
+        {"lmmTotalWeightBytes", finalSt.lmmTotalWeightBytes},
+        {"lmmTrainingFrames", finalSt.lmmTrainingFrames},
+        {"lmmTrainedRotErrDeg", finalSt.lmmTrainedRotErrDeg},
+        {"lmmTrainedFootErrMm", finalSt.lmmTrainedFootErrMm},
+        {"headToHeadAudit", auditJson},
+        {"shots", shotsJson},
+    };
+    std::ofstream repOut(outDir / "m63_learned_mm_report.json", std::ios::trunc);
+    repOut << fullReport.dump(2) << "\n";
+    spdlog::info("[M63NeuralLMM] Completed 5x2 Classic vs Neural LMM audits + 8 RTX 5070 Ti shots -> {}", outDir.string());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -10754,6 +11355,7 @@ int main(int argc, char** argv)
     std::string captureM55BShowcaseOutDir;
     std::string captureM61ShowcaseOutDir;
     std::string captureM62ShowcaseOutDir;
+    std::string captureM63ShowcaseOutDir;
     bool prebakeOzzOnly = false;
     bool prebakeOzzForce = false;
     bool prebakeOzzIncludeAdditive = true;
@@ -11185,6 +11787,7 @@ int main(int argc, char** argv)
             argument == "--prop-interact" || argument == "--capture-m55b-showcase" ||
             argument == "--control-mode" || argument == "--dead-blend-halflife" || argument == "--capture-m61-showcase" ||
             argument == "--motion-backend" || argument == "--motion-style" || argument == "--capture-m62-showcase" ||
+            argument == "--capture-m63-showcase" || argument == "--lmm-style-morph" ||
             argument == "--anim-speed" || argument == "--anim-time" ||
             argument == "--dof-fstop" || argument == "--dof-focus" ||
             argument == "--snapshot-smoke" ||
@@ -11530,6 +12133,24 @@ int main(int argc, char** argv)
                 captureM61ShowcaseOutDir = value;
             } else if (argument == "--capture-m62-showcase") {
                 captureM62ShowcaseOutDir = value;
+            } else if (argument == "--capture-m63-showcase") {
+                captureM63ShowcaseOutDir = value;
+            } else if (argument == "--lmm-style-morph") {
+                float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f, w4 = 0.0f;
+                if (std::sscanf(value.c_str(), "%f,%f,%f,%f,%f", &w0, &w1, &w2, &w3, &w4) != 5 ||
+                    !std::isfinite(w0) || !std::isfinite(w1) || !std::isfinite(w2) || !std::isfinite(w3) || !std::isfinite(w4)) {
+                    spdlog::error("Invalid --lmm-style-morph '{}'; expected 5 comma-separated weights (SQ,Runway,Goetia,Vanargand,Leviathan)", value);
+                    return 1;
+                }
+                rigControls.lmmStyleMorphEnabled = true;
+                rigControls.lmmStyleWeights = {
+                    std::clamp(w0, 0.0f, 1.0f),
+                    std::clamp(w1, 0.0f, 1.0f),
+                    std::clamp(w2, 0.0f, 1.0f),
+                    std::clamp(w3, 0.0f, 1.0f),
+                    std::clamp(w4, 0.0f, 1.0f),
+                };
+                explicitRigCliOverride = true;
             } else if (argument == "--motion-backend") {
                 metallic::render::CharacterMotionBackendKind parsedBk = metallic::render::CharacterMotionBackendKind::StateMachineAdapter;
                 if (!metallic::render::parseCharacterMotionBackendKind(value, parsedBk)) {
@@ -11903,6 +12524,18 @@ int main(int argc, char** argv)
             prebakeOzzIncludeAdditive,
             prebakeOzzForce,
             prebakeOzzReportPath);
+    }
+    if (!captureM63ShowcaseOutDir.empty()) {
+        spdlog::info("[HighQualityCharacter] Capturing M6.3 Neural Learned Motion Matching (SimdMlpRuntime AVX2/FMA) A/B showcase: sample='{}' out='{}'",
+            selectedSampleId, captureM63ShowcaseOutDir);
+        return runM63LearnedMotionMatchingShowcaseCapture(
+            selectedSampleId,
+            useExplicitSceneOverride ? selectedScenePath : std::string(),
+            hdriOverride,
+            rigControls,
+            studioLightingControls,
+            captureM63ShowcaseOutDir,
+            dlssOverrides);
     }
     if (!captureM62ShowcaseOutDir.empty()) {
         spdlog::info("[HighQualityCharacter] Capturing M6.2 Classic Motion Matching (SIMD AABB + 8-Way/Multi-Style DB) showcase: sample='{}' out='{}'",
