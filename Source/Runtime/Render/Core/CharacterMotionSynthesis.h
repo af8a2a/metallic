@@ -337,6 +337,90 @@ inline void motionSpringTrackYawRad(
     yawVelRad = eydt * (yawVelRad - j1 * y * dt);
 }
 
+// M6.2.5 TDM-style gait-scaled high-responsiveness monotonic yaw controller:
+// Crisp gait-scaled turn rate (Walk ~440 deg/s -> ~0.38s/180deg, Run ~580 deg/s -> ~0.33s/180deg,
+// Sprint ~720 deg/s) with C1 ramp-in, smooth ~22 deg arrival ease-out, deterministic +/-pi tie-breaker,
+// and strict mathematical zero-overshoot clamp!
+inline float motionStepResponsiveTurnYawRad(
+    float& yawRad,
+    float& yawVelRad,
+    float desiredYawRad,
+    float speedRefMps,
+    float rotHalflifeSec,
+    float dt)
+{
+    if (dt <= 1e-6f) {
+        return 0.0f;
+    }
+    const float rotScale = std::clamp(0.16f / std::max(rotHalflifeSec, 0.04f), 0.50f, 2.00f);
+    float maxYawRateDeg = 440.0f;
+    if (speedRefMps > 3.10f) {
+        maxYawRateDeg = 720.0f;
+    } else if (speedRefMps > 1.75f) {
+        maxYawRateDeg = 580.0f;
+    } else if (speedRefMps > 1.15f) {
+        const float u = std::clamp((speedRefMps - 1.15f) / 0.60f, 0.0f, 1.0f);
+        maxYawRateDeg = 440.0f + (580.0f - 440.0f) * u;
+    }
+    const float maxYawRateRad = maxYawRateDeg * (kMotionPi / 180.0f) * rotScale;
+
+    float yawErr = motionWrapAngleRad(desiredYawRad - yawRad);
+    // Deterministic +/-pi branch-cut tie-breaker: never oscillate left/right on exact 180 deg U-turns
+    if (std::abs(std::abs(yawErr) - kMotionPi) < 0.06f) {
+        const float turnSign = (std::abs(yawVelRad) > 0.05f) ? ((yawVelRad >= 0.0f) ? 1.0f : -1.0f) : 1.0f;
+        yawErr = turnSign * (kMotionPi - 0.01f);
+    }
+
+    const float desiredYawVel = std::clamp(yawErr / 0.048f, -maxYawRateRad, maxYawRateRad);
+    const float velAlpha = 1.0f - std::exp(-dt / 0.028f);
+    yawVelRad += (desiredYawVel - yawVelRad) * velAlpha;
+
+    float dYaw = yawVelRad * dt;
+    // Strict monotonic zero-overshoot clamp
+    if ((yawErr > 0.0f && dYaw > yawErr) || (yawErr < 0.0f && dYaw < yawErr)) {
+        dYaw = yawErr;
+        yawVelRad = dYaw / dt;
+    }
+    yawRad = motionWrapAngleRad(yawRad + dYaw);
+    return dYaw;
+}
+
+inline float motionComputeTurnSlowdownMult(
+    float remYawErrRad,
+    float turnWindowAccumRad,
+    float curSpeedMps,
+    float desiredSpeedMps)
+{
+    if (desiredSpeedMps <= 0.08f) {
+        return 1.0f;
+    }
+    constexpr float kRadToDegLocal = 180.0f / kMotionPi;
+    // 1. Heading alignment gate (TDM bStopOnDirectionChange + tight pivot-first turning):
+    // <= 30 deg: full cruise; 30..115 deg: smooth slowdown to 0.28x; >115 deg: crisp reversal brake to 0.08x
+    const float errDeg = std::abs(remYawErrRad) * kRadToDegLocal;
+    float alignMult = 1.0f;
+    if (errDeg > 30.0f) {
+        if (errDeg < 115.0f) {
+            const float u = (errDeg - 30.0f) / (115.0f - 30.0f);
+            const float s = u * u * (3.0f - 2.0f * u);
+            alignMult = 1.0f + (0.28f - 1.0f) * s;
+        } else {
+            const float u = std::clamp((errDeg - 115.0f) / 40.0f, 0.0f, 1.0f);
+            const float s = u * u * (3.0f - 2.0f * u);
+            alignMult = 0.28f + (0.08f - 0.28f) * s;
+        }
+    }
+    // 2. InertiaSE 0.15s accumulated turn-angle slowdown window (45..120 deg -> min 0.35x)
+    float winMult = 1.0f;
+    const float winDeg = turnWindowAccumRad * kRadToDegLocal;
+    if (curSpeedMps > 0.25f && winDeg > 45.0f) {
+        const float u = std::clamp((winDeg - 45.0f) / (120.0f - 45.0f), 0.0f, 1.0f);
+        const float s = u * u * (3.0f - 2.0f * u);
+        winMult = 1.0f + (0.35f - 1.0f) * s;
+    }
+    return std::min(alignMult, winMult);
+}
+
 struct MotionStageObstacleCylinder {
     float2 centerXZ{0.0f, 0.0f};
     float radiusM = 0.25f;
@@ -367,6 +451,11 @@ struct CharacterSimulationBone {
     float2 pastPosLocalXZ{0.0f, 0.0f};
     float3 prevDesiredVelWorld{0.0f, 0.0f, 0.0f};
     float sharpChangeCooldownSec = 0.0f;
+    // M6.2.5 TDM + InertiaSE turning & heading-coupling live telemetry
+    float turnSlowdownMult = 1.0f;
+    float turnWindowAccumRad = 0.0f;
+    float instantYawRateRad = 0.0f;
+    float crabSlideAngleDeg = 0.0f;
 
     void reset(const float3& pos, float yawRad)
     {
@@ -378,6 +467,10 @@ struct CharacterSimulationBone {
         desiredVelWorld = float3(0.0f, 0.0f, 0.0f);
         prevDesiredVelWorld = float3(0.0f, 0.0f, 0.0f);
         sharpChangeCooldownSec = 0.0f;
+        turnSlowdownMult = 1.0f;
+        turnWindowAccumRad = 0.0f;
+        instantYawRateRad = 0.0f;
+        crabSlideAngleDeg = 0.0f;
         desiredYawRad = worldYawRad;
         activeGait = CharacterMotionGait::Idle;
         pastPosLocalXZ = float2(0.0f, 0.0f);
@@ -442,7 +535,8 @@ struct CharacterSimulationBone {
         float maxX = 3.0f,
         float minZ = -3.0f,
         float maxZ = 3.0f,
-        std::span<const MotionStageObstacleCylinder> obstacles = {})
+        std::span<const MotionStageObstacleCylinder> obstacles = {},
+        bool headingCoupledFreePlay = true)
     {
         if (!initialized) {
             reset(refRootPos, refRootYawRad);
@@ -480,30 +574,94 @@ struct CharacterSimulationBone {
         desiredVelWorld = targetVelWorld;
         desiredYawRad = motionWrapAngleRad(targetYawRad);
 
-        // 1. Advance live simulation bone with exact critically-damped springs.
-        // During sharp 180 deg reversals while moving briskly, tighten braking halflife slightly so
-        // horizontal velocity decelerates cleanly through the pivot instead of sliding backward!
+        // 1. Advance live simulation bone.
+        // In Free Third-Person Play (headingCoupledFreePlay=true): M6.2.5 TDM + InertiaSE non-holonomic model:
+        //   - Gait-scaled crisp monotonic yaw (Walk ~440 deg/s, Run ~580 deg/s, Sprint ~720 deg/s -> ~0.35s/180deg, 0 overshoot)
+        //   - Heading-aligned forward displacement (0.0 deg crab-sliding while playing Walk_F/Run_F!)
+        //   - 0.15s InertiaSE sharp-turn slowdown window + TDM bStopOnDirectionChange reversal momentum cut
+        // In Strafe Lock-On (headingCoupledFreePlay=false): full 8-way holonomic spring velocity!
         const float curLiveSpd = std::hypot(worldVel.x, worldVel.z);
-        float effPosHalflife = posHalflifeSec;
-        if (curLiveSpd > 0.35f && newDesiredSpd > 0.35f) {
-            const float dotRev = (worldVel.x * desiredVelWorld.x + worldVel.z * desiredVelWorld.z) /
-                (curLiveSpd * newDesiredSpd);
-            if (dotRev < -0.25f) {
-                effPosHalflife = posHalflifeSec * 0.68f;
+        const float prevYawRad = worldYawRad;
+        const float3 prevWorldVel = worldVel;
+        if (headingCoupledFreePlay) {
+            const float dYaw = motionStepResponsiveTurnYawRad(
+                worldYawRad,
+                worldYawVelRad,
+                desiredYawRad,
+                std::max(newDesiredSpd, curLiveSpd),
+                rotHalflifeSec,
+                dtSafe);
+            instantYawRateRad = (dtSafe > 1e-5f) ? (dYaw / dtSafe) : 0.0f;
+            turnWindowAccumRad = turnWindowAccumRad * std::exp(-dtSafe / 0.15f) + std::abs(dYaw);
+
+            const float remYawErrRad = motionWrapAngleRad(desiredYawRad - worldYawRad);
+            turnSlowdownMult = motionComputeTurnSlowdownMult(
+                remYawErrRad,
+                turnWindowAccumRad,
+                curLiveSpd,
+                newDesiredSpd);
+            const float effTargetSpd = newDesiredSpd * turnSlowdownMult;
+            const float absRemDeg = std::abs(remYawErrRad) * (180.0f / kMotionPi);
+
+            float spdTau = std::clamp(posHalflifeSec * 0.62f, 0.060f, 0.26f);
+            if (newDesiredSpd > 0.25f && absRemDeg > 115.0f && curLiveSpd > effTargetSpd) {
+                // TDM bStopOnDirectionChange + InertiaSE bReverseCutAffects crisp reversal brake
+                spdTau = 0.055f;
+            } else if (effTargetSpd < curLiveSpd) {
+                // Deceleration crisper than acceleration (InertiaSE fDecel > fAccel, zero ice-skating)
+                spdTau = std::clamp(posHalflifeSec * 0.44f, 0.045f, 0.18f);
             }
+            const float spdAlpha = (dtSafe > 1e-6f) ? (1.0f - std::exp(-dtSafe / spdTau)) : 0.0f;
+            float newSpd = std::max(0.0f, curLiveSpd + (effTargetSpd - curLiveSpd) * spdAlpha);
+            if (newDesiredSpd < 0.05f && newSpd < 0.02f) {
+                newSpd = 0.0f;
+            }
+
+            worldVel = float3(std::sin(worldYawRad) * newSpd, 0.0f, std::cos(worldYawRad) * newSpd);
+            worldAccel = (dtSafe > 1e-5f)
+                ? ((worldVel - prevWorldVel) * (1.0f / dtSafe))
+                : float3(0.0f, 0.0f, 0.0f);
+            worldPos = worldPos + worldVel * dtSafe;
+        } else {
+            float effPosHalflife = posHalflifeSec;
+            if (curLiveSpd > 0.35f && newDesiredSpd > 0.35f) {
+                const float dotRev = (worldVel.x * desiredVelWorld.x + worldVel.z * desiredVelWorld.z) /
+                    (curLiveSpd * newDesiredSpd);
+                if (dotRev < -0.25f) {
+                    effPosHalflife = posHalflifeSec * 0.68f;
+                }
+            }
+            motionSpringTrackVelocity(worldPos, worldVel, worldAccel, desiredVelWorld, effPosHalflife, dtSafe);
+            motionSpringTrackYawRad(worldYawRad, worldYawVelRad, desiredYawRad, rotHalflifeSec, dtSafe);
+            const float dYaw = motionWrapAngleRad(worldYawRad - prevYawRad);
+            instantYawRateRad = (dtSafe > 1e-5f) ? (dYaw / dtSafe) : 0.0f;
+            turnWindowAccumRad *= std::exp(-dtSafe / 0.15f);
+            turnSlowdownMult = 1.0f;
         }
-        motionSpringTrackVelocity(worldPos, worldVel, worldAccel, desiredVelWorld, effPosHalflife, dt);
-        motionSpringTrackYawRad(worldYawRad, worldYawVelRad, desiredYawRad, rotHalflifeSec, dt);
         clampToStageBounds(worldPos, worldVel, clampBounds, minX, maxX, minZ, maxZ, obstacles);
 
         // Classify active gait from post-clamp simulated speed & active intent:
         // Enter Walk immediately on decisive press (>= 0.25 m/s) so starts never lag in Idle,
+        // preserve Run continuity across brief sharp-turn speed dips (no Run -> Walk -> Run chatter),
         // and yield Idle cleanly when stopped or blocked by a wall/pedestal.
         const float liveSpd = std::hypot(worldVel.x, worldVel.z);
+        if (liveSpd > 0.15f) {
+            const float dotFwd = std::clamp(
+                (worldVel.x * std::sin(worldYawRad) + worldVel.z * std::cos(worldYawRad)) / liveSpd,
+                -1.0f,
+                1.0f);
+            crabSlideAngleDeg = std::acos(dotFwd) * (180.0f / kMotionPi);
+        } else {
+            crabSlideAngleDeg = 0.0f;
+        }
         if (clampBounds && liveSpd < 0.07f && curLiveSpd < 0.09f) {
             activeGait = CharacterMotionGait::Idle;
         } else if (newDesiredSpd >= 0.25f) {
-            if (liveSpd < 1.85f) {
+            if (headingCoupledFreePlay && newDesiredSpd >= 3.30f && (liveSpd >= 1.20f || curLiveSpd >= 2.20f)) {
+                activeGait = CharacterMotionGait::Sprint;
+            } else if (headingCoupledFreePlay && newDesiredSpd >= 2.10f && (liveSpd >= 0.55f || curLiveSpd >= 1.35f)) {
+                activeGait = CharacterMotionGait::Run;
+            } else if (liveSpd < 1.85f) {
                 activeGait = CharacterMotionGait::Walk;
             } else if (liveSpd < 3.45f) {
                 activeGait = CharacterMotionGait::Run;
@@ -520,7 +678,7 @@ struct CharacterSimulationBone {
             activeGait = CharacterMotionGait::Sprint;
         }
 
-        // 2. Roll analytical spring forward to predict +0.20s / +0.40s / +0.60s future trajectory
+        // 2. Roll model forward to predict +0.20s / +0.40s / +0.60s future trajectory
         // Reference frame: Metallic character root (+Z forward, +X left when yaw=0)
         const float cRef = std::cos(refRootYawRad);
         const float sRef = std::sin(refRootYawRad);
@@ -534,13 +692,39 @@ struct CharacterSimulationBone {
         float3 a = worldAccel;
         float y = worldYawRad;
         float yv = worldYawVelRad;
+        float wAcc = turnWindowAccumRad;
         float accumT = 0.0f;
         for (size_t i = 0u; i < kMotionTrajectoryHorizonCount; ++i) {
             const float targetT = kMotionTrajectoryHorizonSec[i];
             const float stepDt = std::max(targetT - accumT, 1e-4f);
-            motionSpringTrackVelocity(p, v, a, desiredVelWorld, posHalflifeSec, stepDt);
-            motionSpringTrackYawRad(y, yv, desiredYawRad, rotHalflifeSec, stepDt);
-            clampToStageBounds(p, v, clampBounds, minX, maxX, minZ, maxZ, obstacles);
+            if (headingCoupledFreePlay) {
+                constexpr int kSubSteps = 4;
+                const float h = stepDt / static_cast<float>(kSubSteps);
+                for (int si = 0; si < kSubSteps; ++si) {
+                    const float sp = std::hypot(v.x, v.z);
+                    const float dy = motionStepResponsiveTurnYawRad(
+                        y, yv, desiredYawRad, std::max(newDesiredSpd, sp), rotHalflifeSec, h);
+                    wAcc = wAcc * std::exp(-h / 0.15f) + std::abs(dy);
+                    const float rErr = motionWrapAngleRad(desiredYawRad - y);
+                    const float slowM = motionComputeTurnSlowdownMult(rErr, wAcc, sp, newDesiredSpd);
+                    const float effTgt = newDesiredSpd * slowM;
+                    const float rDeg = std::abs(rErr) * (180.0f / kMotionPi);
+                    float sTau = std::clamp(posHalflifeSec * 0.62f, 0.060f, 0.26f);
+                    if (newDesiredSpd > 0.25f && rDeg > 115.0f && sp > effTgt) {
+                        sTau = 0.055f;
+                    } else if (effTgt < sp) {
+                        sTau = std::clamp(posHalflifeSec * 0.44f, 0.045f, 0.18f);
+                    }
+                    const float nSp = std::max(0.0f, sp + (effTgt - sp) * (1.0f - std::exp(-h / sTau)));
+                    v = float3(std::sin(y) * nSp, 0.0f, std::cos(y) * nSp);
+                    p = p + v * h;
+                    clampToStageBounds(p, v, clampBounds, minX, maxX, minZ, maxZ, obstacles);
+                }
+            } else {
+                motionSpringTrackVelocity(p, v, a, desiredVelWorld, posHalflifeSec, stepDt);
+                motionSpringTrackYawRad(y, yv, desiredYawRad, rotHalflifeSec, stepDt);
+                clampToStageBounds(p, v, clampBounds, minX, maxX, minZ, maxZ, obstacles);
+            }
             accumT = targetT;
 
             const float relX = p.x - refRootPos.x;

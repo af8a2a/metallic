@@ -1478,6 +1478,9 @@ private:
         // M5.4B Smoothed terrain normal & support state per foot
         float3 smoothedSurfNormal{0.0f, 1.0f, 0.0f};
         float smoothedGroundY = 0.0f;
+        float lockedGroundH = 0.0f;
+        float smoothedTargetY = 0.0f;
+        bool hasSmoothedTargetY = false;
         bool terrainStateValid = false;
     };
     std::array<FootLockState, 2> footLock_{};
@@ -1607,6 +1610,7 @@ private:
     float3 inertialPrevVel_{0.0f, 0.0f, 0.0f};
     float inertialPrevYawDeg_ = 0.0f;
     float3 inertialSmoothedAccelW_{0.0f, 0.0f, 0.0f};
+    float inertialSmoothedFwdAccel_ = 0.0f;
     float inertialSmoothedYawRateRad_ = 0.0f;
     float inertialPitchRad_ = 0.0f;
     float inertialPitchVelRad_ = 0.0f;

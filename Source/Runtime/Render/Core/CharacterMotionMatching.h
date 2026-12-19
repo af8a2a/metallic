@@ -669,7 +669,8 @@ private:
             return 1.0f;
         }
         const float nom = std::max(clip.nominalSpeedMps, 0.35f);
-        return std::clamp(liveSimSpeedMps / nom, 0.72f, 1.38f);
+        // Keep nimble pivot foot cadence (>= 0.78x) during sharp-turn slowdowns while Stride Warping shrinks step length!
+        return std::clamp(liveSimSpeedMps / nom, 0.78f, 1.38f);
     }
 
     uint32_t clipTimeToFrameIndex(const MotionDbClipInfo& clip, float timeSec) const
@@ -965,9 +966,11 @@ private:
         const float activeClipDur = hasActiveClip ? clips[currentClipIndex_].durationSec : 0.0f;
         const bool activeClipLooping = hasActiveClip ? clips[currentClipIndex_].looping : true;
         const float absYawErrDeg = std::abs(query.headingErrorRad) * (180.0f / kMotionPi);
-        // Only allow stationary 2.5s Turn90/180 after genuinely settled in Idle (>= 0.25s) — never on brief key taps!
+        // M6.2.5 DisableTurnAnimation NG parity: in Free Third-Person Play (!strafeMode), never hijack
+        // continuous turning with Skyrim's rigid 2.5s stationary Turn90/180 clips — responsive root rotation
+        // plus compact stride steps handles every turn cleanly. Keep Turn90/180 only for StrafeLockOn settled idle.
         const bool allowStationaryTurn =
-            (idleSettledSec_ >= 0.25f && query.desiredSpeedMps < 0.05f && query.simSpeedMps < 0.05f && absYawErrDeg >= 65.0f);
+            (query.strafeMode && idleSettledSec_ >= 0.25f && query.desiredSpeedMps < 0.05f && query.simSpeedMps < 0.05f && absYawErrDeg >= 65.0f);
 
         // Seed bestCost from current clip's causal 4-frame continuation neighborhood [cur-2 .. cur+1]
         // with proportional + additive hysteresis! Evaluating the tiny causal neighborhood absorbs the

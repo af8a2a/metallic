@@ -3363,7 +3363,8 @@ void EditorApplication::tickCharacterTurntable()
         const bool headingActive = characterCameraControls_.followCharacterHeading &&
             (std::abs(render::wrapAngleDeg180(liveYaw - smoothedFollowHeadingDeg_)) > 0.02f);
 
-        if (wantFollow && (rootMoved || headingActive) && viewportCameraDragButton_ == -1) {
+        const bool allowFollowNow = characterPlayControlMode_ || (viewportCameraDragButton_ == -1);
+        if (wantFollow && (rootMoved || headingActive) && allowFollowNow) {
             if (followCamLastTickSeconds_ <= 0.0 || !followCamInitialized_) {
                 smoothedFollowRootPos_ = liveRoot;
                 smoothedFollowHeadingDeg_ = liveYaw;
@@ -3374,13 +3375,33 @@ void EditorApplication::tickCharacterTurntable()
                 const float dtFollow = static_cast<float>(std::clamp(now - followCamLastTickSeconds_, 0.0, 0.1));
                 followCamLastTickSeconds_ = now;
                 if (dtFollow > 1e-5f) {
-                    const float tau = std::clamp(characterCameraControls_.followDampingTauSec, 0.0f, 1.0f);
-                    const float alpha = (tau <= 1e-4f) ? 1.0f : (1.0f - std::exp(-dtFollow / tau));
+                    const float baseTau = std::clamp(characterCameraControls_.followDampingTauSec, 0.0f, 1.0f);
                     const float3 prevPos = smoothedFollowRootPos_;
                     const float prevYaw = smoothedFollowHeadingDeg_;
-                    smoothedFollowRootPos_ = smoothedFollowRootPos_ + (liveRoot - smoothedFollowRootPos_) * alpha;
+                    // M6.2.5 SmoothCam-style distance-adaptive XZ follow + separate gentle vertical Y interpolation:
+                    // Silky near frame center (1.15x tau) so pivots & curve leans read gracefully in 3D space,
+                    // tightening smoothly (down to 0.45x tau) as lag approaches 0.65m so fast runs stay centered!
+                    const float lagXZ = std::hypot(
+                        liveRoot.x - smoothedFollowRootPos_.x,
+                        liveRoot.z - smoothedFollowRootPos_.z);
+                    const float lagFrac = std::clamp((lagXZ - 0.08f) / (0.65f - 0.08f), 0.0f, 1.0f);
+                    const float lagSmooth = lagFrac * lagFrac * (3.0f - 2.0f * lagFrac);
+                    const float effTauXZ = (baseTau <= 1e-4f)
+                        ? 0.0f
+                        : (characterPlayControlMode_
+                            ? (baseTau * (1.15f + (0.45f - 1.15f) * lagSmooth))
+                            : baseTau);
+                    const float effTauY = (baseTau <= 1e-4f)
+                        ? 0.0f
+                        : (characterPlayControlMode_ ? std::max(baseTau * 0.92f, 0.14f) : baseTau);
+                    const float alphaXZ = (effTauXZ <= 1e-4f) ? 1.0f : (1.0f - std::exp(-dtFollow / effTauXZ));
+                    const float alphaY  = (effTauY  <= 1e-4f) ? 1.0f : (1.0f - std::exp(-dtFollow / effTauY));
+                    const float alphaYaw = (baseTau <= 1e-4f) ? 1.0f : (1.0f - std::exp(-dtFollow / baseTau));
+                    smoothedFollowRootPos_.x += (liveRoot.x - smoothedFollowRootPos_.x) * alphaXZ;
+                    smoothedFollowRootPos_.y += (liveRoot.y - smoothedFollowRootPos_.y) * alphaY;
+                    smoothedFollowRootPos_.z += (liveRoot.z - smoothedFollowRootPos_.z) * alphaXZ;
                     const float yawErr = render::wrapAngleDeg180(liveYaw - smoothedFollowHeadingDeg_);
-                    smoothedFollowHeadingDeg_ = render::wrapAngleDeg180(smoothedFollowHeadingDeg_ + yawErr * alpha);
+                    smoothedFollowHeadingDeg_ = render::wrapAngleDeg180(smoothedFollowHeadingDeg_ + yawErr * alphaYaw);
                     if (length(smoothedFollowRootPos_ - prevPos) > 1e-4f ||
                         std::abs(render::wrapAngleDeg180(smoothedFollowHeadingDeg_ - prevYaw)) > 1e-2f) {
                         cameraUpdated = true;

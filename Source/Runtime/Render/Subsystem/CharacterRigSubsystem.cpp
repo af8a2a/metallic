@@ -10397,7 +10397,8 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             rootWorldYawDeg_ * kDegToRad,
             stageClamp,
             minX, maxX, minZ, maxZ,
-            std::span<const MotionStageObstacleCylinder>(obstacles.data(), obsCount));
+            std::span<const MotionStageObstacleCylinder>(obstacles.data(), obsCount),
+            /*headingCoupledFreePlay=*/!isStrafe);
 
         // Build standardized 27-D MotionControlQuery (shared verbatim by M6.1 Adapter, M6.2 Classic MM & M6.4 LMM!)
         MotionControlQuery mQuery{};
@@ -12175,23 +12176,52 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 rootWorldPos_.z += postHeadingFwd.z * (stepDist * slopeHorizCos);
             }
 
-            // M5.4B Terrain Root Elevation: track blended support ground height smoothly
+            // M5.4B / M6.2.5 Virtual-Slope Terrain Root Elevation:
+            // Symmetric 5-point longitudinal footprint [-0.26, -0.13, 0, +0.13, +0.26]m along heading gives
+            // exact 0mm bias on flat floors & continuous ramps while converting discrete 30cm stair treads into
+            // a glassy-smooth virtual ramp (eliminating pelvis sawtooth & ankle clearance lock chatter!).
             if (terrainActive) {
-                const float dSteerRad = wrapDeg180Local(rootWorldYawDeg_ - preRootStageYawDeg) * kDegToRad;
-                const float cs = std::cos(dSteerRad);
-                const float sn = std::sin(dSteerRad);
-                const float fLx = rootWorldPos_.x + (rawFL.x * cs + rawFL.z * sn);
-                const float fLz = rootWorldPos_.z + (-rawFL.x * sn + rawFL.z * cs);
-                const float fRx = rootWorldPos_.x + (rawFR.x * cs + rawFR.z * sn);
-                const float fRz = rootWorldPos_.z + (-rawFR.x * sn + rawFR.z * cs);
                 const TerrainGroundSample sC = sampleTerrainSurface(rootWorldPos_.x, rootWorldPos_.z, rootWorldPos_.y);
-                const TerrainGroundSample sL = sampleTerrainSurface(fLx, fLz, rootWorldPos_.y);
-                const TerrainGroundSample sR = sampleTerrainSurface(fRx, fRz, rootWorldPos_.y);
                 terrainLastRootGroundY_ = sC.heightY;
-                const float hFeetMid = 0.5f * (sL.heightY + sR.heightY);
-                const float hFeetLow = std::min(sL.heightY, sR.heightY);
-                const float targetY = 0.45f * sC.heightY + 0.35f * hFeetMid + 0.20f * hFeetLow;
-                const float yTau = motionControlActive ? 0.028f : 0.065f;
+                constexpr std::array<float, 5> kProbeOffs = {-0.26f, -0.13f, 0.0f, 0.13f, 0.26f};
+                constexpr std::array<float, 5> kProbeWts  = {0.14f,  0.20f, 0.32f, 0.20f, 0.14f};
+                float hSum = 0.0f;
+                float wSum = 0.0f;
+                bool anyStairStep = sC.isStairEdge;
+                float minProbeH = sC.hit ? sC.heightY : 0.0f;
+                float maxProbeH = sC.hit ? sC.heightY : 0.0f;
+                for (size_t pi = 0u; pi < kProbeOffs.size(); ++pi) {
+                    const float px = rootWorldPos_.x + postHeadingFwd.x * kProbeOffs[pi];
+                    const float pz = rootWorldPos_.z + postHeadingFwd.z * kProbeOffs[pi];
+                    const TerrainGroundSample sp = sampleTerrainSurface(px, pz, rootWorldPos_.y);
+                    if (sp.hit) {
+                        hSum += sp.heightY * kProbeWts[pi];
+                        wSum += kProbeWts[pi];
+                        if (sp.isStairEdge) { anyStairStep = true; }
+                        minProbeH = std::min(minProbeH, sp.heightY);
+                        maxProbeH = std::max(maxProbeH, sp.heightY);
+                    }
+                }
+                const float virtualRampY = (wSum > 1e-4f) ? (hSum / wSum) : sC.heightY;
+                // Detect discrete stairs (flat treads with multi-level height span) vs continuous ramps
+                const bool onDiscreteStairs = anyStairStep ||
+                    ((maxProbeH - minProbeH) > 0.035f && sC.hit && sC.normal.y > 0.96f);
+                float targetY = virtualRampY;
+                if (!onDiscreteStairs) {
+                    const float dSteerRad = wrapDeg180Local(rootWorldYawDeg_ - preRootStageYawDeg) * kDegToRad;
+                    const float cs = std::cos(dSteerRad);
+                    const float sn = std::sin(dSteerRad);
+                    const float fLx = rootWorldPos_.x + (rawFL.x * cs + rawFL.z * sn);
+                    const float fLz = rootWorldPos_.z + (-rawFL.x * sn + rawFL.z * cs);
+                    const float fRx = rootWorldPos_.x + (rawFR.x * cs + rawFR.z * sn);
+                    const float fRz = rootWorldPos_.z + (-rawFR.x * sn + rawFR.z * cs);
+                    const TerrainGroundSample sL = sampleTerrainSurface(fLx, fLz, rootWorldPos_.y);
+                    const TerrainGroundSample sR = sampleTerrainSurface(fRx, fRz, rootWorldPos_.y);
+                    const float hFeetMid = 0.5f * (sL.heightY + sR.heightY);
+                    const float hFeetLow = std::min(sL.heightY, sR.heightY);
+                    targetY = 0.50f * virtualRampY + 0.32f * hFeetMid + 0.18f * hFeetLow;
+                }
+                const float yTau = onDiscreteStairs ? 0.095f : (motionControlActive ? 0.055f : 0.065f);
                 const float yAlpha = doRmReset ? 1.0f : (1.0f - std::exp(-dtRm / yTau));
                 rootWorldPos_.y += (targetY - rootWorldPos_.y) * yAlpha;
             } else {
@@ -12301,12 +12331,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         const float dtI = (dtSeconds > 1e-5f) ? std::clamp(dtSeconds, 1.0f / 240.0f, 1.0f / 15.0f) : 0.0f;
         const bool doInertialReset = !inertialInitialized_ || resetHistoryNextFrame_ || rootMotionResetPending_;
 
+        const bool freePlayInertial = motionControlActive &&
+            controls_.motionControlMode != CharacterMotionControlMode::StrafeLockOn;
         if (doInertialReset) {
             inertialInitialized_ = true;
-            inertialMacroVel_ = rootWorldVel_;
-            inertialPrevVel_ = rootWorldVel_;
+            inertialMacroVel_ = freePlayInertial ? simBone_.worldVel : rootWorldVel_;
+            inertialPrevVel_ = freePlayInertial ? simBone_.worldVel : rootWorldVel_;
             inertialPrevYawDeg_ = activeYawDeg;
             inertialSmoothedAccelW_ = float3(0.0f, 0.0f, 0.0f);
+            inertialSmoothedFwdAccel_ = 0.0f;
             inertialSmoothedYawRateRad_ = 0.0f;
             inertialPitchRad_ = 0.0f;
             inertialPitchVelRad_ = 0.0f;
@@ -12314,11 +12347,13 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             inertialBankVelRad_ = 0.0f;
             inertialOrientYawRad_ = 0.0f;
         } else if (dtI > 1e-5f) {
-            // Two-stage macro-velocity low-pass (tau=0.26s) rejects single-stride footfall speed ripples
-            // while keeping crisp acceleration pitch on genuine starts and braking brace on stops!
-            const float alphaVel = 1.0f - std::exp(-dtI / 0.26f);
+            // M6.2.5 Low-latency TDM-responsive filtering during interactive Motion Control (~110ms accel, ~65ms yaw-rate),
+            // preserving smooth macro filtering (260ms/160ms) for scripted catwalk/prop choreography!
+            const float3 liveVelRef = freePlayInertial ? simBone_.worldVel : rootWorldVel_;
+            const float velTau = motionControlActive ? 0.085f : 0.26f;
+            const float alphaVel = 1.0f - std::exp(-dtI / velTau);
             const float3 prevMacroVel = inertialMacroVel_;
-            inertialMacroVel_ = inertialMacroVel_ + (rootWorldVel_ - inertialMacroVel_) * alphaVel;
+            inertialMacroVel_ = inertialMacroVel_ + (liveVelRef - inertialMacroVel_) * alphaVel;
             float3 rawAccelW = (inertialMacroVel_ - prevMacroVel) * (1.0f / dtI);
             const float aLen = std::hypot(rawAccelW.x, rawAccelW.z);
             if (aLen > 5.5f) {
@@ -12327,19 +12362,29 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                 rawAccelW.z *= s;
             }
             rawAccelW.y = std::clamp(rawAccelW.y, -5.5f, 5.5f);
-            const float rawYawRateRad = std::clamp(
-                wrapDegInertial(activeYawDeg - inertialPrevYawDeg_) * kDegToRad / dtI,
-                -5.5f, 5.5f);
-            const float alphaA = 1.0f - std::exp(-dtI / 0.16f);
-            const float alphaW = 1.0f - std::exp(-dtI / (motionControlActive ? 0.125f : 0.095f));
+            const float rawYawRateRad = motionControlActive
+                ? std::clamp(simBone_.instantYawRateRad, -12.5f, 12.5f)
+                : std::clamp(wrapDegInertial(activeYawDeg - inertialPrevYawDeg_) * kDegToRad / dtI, -5.5f, 5.5f);
+            const float alphaA = 1.0f - std::exp(-dtI / (motionControlActive ? 0.065f : 0.16f));
+            const float alphaW = 1.0f - std::exp(-dtI / (motionControlActive ? 0.065f : 0.095f));
             inertialSmoothedAccelW_ = inertialSmoothedAccelW_ + (rawAccelW - inertialSmoothedAccelW_) * alphaA;
+            if (freePlayInertial) {
+                // Exact scalar longitudinal acceleration d(|v|)/dt — zero world-frame yaw rotation contamination!
+                const float curSimSpd = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
+                const float prevSimSpd = std::hypot(inertialPrevVel_.x, inertialPrevVel_.z);
+                const float rawScalarFwdA = std::clamp((curSimSpd - prevSimSpd) / dtI, -4.5f, 4.5f);
+                const float alphaFwd = 1.0f - std::exp(-dtI / 0.085f);
+                inertialSmoothedFwdAccel_ += (rawScalarFwdA - inertialSmoothedFwdAccel_) * alphaFwd;
+            } else {
+                inertialSmoothedFwdAccel_ = dot(inertialSmoothedAccelW_, hFwd);
+            }
             inertialSmoothedYawRateRad_ += (rawYawRateRad - inertialSmoothedYawRateRad_) * alphaW;
-            inertialPrevVel_ = rootWorldVel_;
+            inertialPrevVel_ = liveVelRef;
             inertialPrevYawDeg_ = activeYawDeg;
         }
 
         const float horizSpeed = std::hypot(rootWorldVel_.x, rootWorldVel_.z);
-        const float accelFwd = dot(inertialSmoothedAccelW_, hFwd);
+        const float accelFwd = freePlayInertial ? inertialSmoothedFwdAccel_ : dot(inertialSmoothedAccelW_, hFwd);
         const float centripetalLat = horizSpeed * inertialSmoothedYawRateRad_; // + = CCW left turn, - = CW right turn
         inertialLastAccelFwdMps2_ = accelFwd;
         inertialLastCentripetalLatMps2_ = centripetalLat;
@@ -12360,7 +12405,19 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
 
             // (b) Exact centripetal curve banking: tan(phi) = v*omega / g
             // +bank around +hFwd leans Right (-X); -bank leans Left (+X) -> CCW turn (centripetalLat > 0) banks LEFT (-)
-            const float bankTurnRad = -std::atan2(centripetalLat, 9.81f);
+            // M6.2.5 Free Play TDM-calibrated leaning: graceful <= 4.5 deg on Walk, athletic <= 11.5 deg on Run, <= 14 deg Sprint!
+            float bankTurnRad = -std::atan2(centripetalLat, 9.81f);
+            if (motionControlActive && controls_.motionControlMode != CharacterMotionControlMode::StrafeLockOn) {
+                const float moveGate = smoothstep01(0.10f, 0.45f, horizSpeed);
+                const float runFrac = smoothstep01(1.15f, 2.55f, horizSpeed);
+                const float sprintFrac = smoothstep01(2.85f, 3.80f, horizSpeed);
+                const float gaitBankCapRad = std::min(
+                    maxBankRad,
+                    (4.5f + 7.0f * runFrac + 2.5f * sprintFrac) * kDegToRad);
+                const float tdmLat = (horizSpeed + 0.35f * runFrac) * inertialSmoothedYawRateRad_ *
+                    (0.55f + 0.55f * runFrac);
+                bankTurnRad = std::clamp(-std::atan2(tdmLat, 9.81f) * 1.15f * moveGate, -gaitBankCapRad, gaitBankCapRad);
+            }
 
             // (c) Terrain slope uphill forward lean / downhill backward braking brace + cross-slope counter-bank
             float slopePitchRad = 0.0f;
@@ -12428,7 +12485,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             inertialBankRad_ = targetBankRad;
             inertialBankVelRad_ = 0.0f;
         } else {
-            constexpr float kOmega = 11.5f;
+            const float kOmega = motionControlActive ? 15.5f : 11.5f;
             constexpr float kZeta  = 0.98f;
             const int subSteps = (dtI > 0.01f) ? 2 : 1;
             const float h = dtI / static_cast<float>(subSteps);
@@ -12451,11 +12508,15 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float maxOrientRad = std::clamp(controls_.orientationWarpMaxDeg, 0.0f, 35.0f) * kDegToRad;
             const float moveMask = smoothstep01(0.15f, 0.75f, horizSpeed);
             if (freePlayOrientMode) {
-                // Anticipate strictly a fraction of the remaining turn angle toward desiredYawRad (<= 14 deg)
-                // so root + spine NEVER twist past desiredYawRad and unwind backward!
+                // Anticipate strictly a fraction of the remaining turn angle toward desiredYawRad (<= 12 deg)
+                // matched to simBone_.worldYawVelRad's exact spin direction across +/-180 deg branch cuts
+                // so root + spine NEVER twist past desiredYawRad or flicker on U-turns!
                 freePlayRemTurnRad = motionWrapAngleRad(simBone_.desiredYawRad - activeYawDeg * kDegToRad);
-                const float leadCapRad = std::min(maxOrientRad, 14.0f * kDegToRad);
-                targetOrientRad = std::clamp(freePlayRemTurnRad * 0.28f * moveMask, -leadCapRad, leadCapRad);
+                if (std::abs(freePlayRemTurnRad) > 165.0f * kDegToRad && std::abs(simBone_.worldYawVelRad) > 0.1f) {
+                    freePlayRemTurnRad = ((simBone_.worldYawVelRad >= 0.0f) ? 1.0f : -1.0f) * std::abs(freePlayRemTurnRad);
+                }
+                const float leadCapRad = std::min(maxOrientRad, 12.0f * kDegToRad);
+                targetOrientRad = std::clamp(freePlayRemTurnRad * 0.24f * moveMask, -leadCapRad, leadCapRad);
             } else {
                 targetOrientRad = std::clamp(inertialSmoothedYawRateRad_ * 0.24f * moveMask, -maxOrientRad, maxOrientRad);
             }
@@ -12464,14 +12525,14 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
         if (doInertialReset || dtI <= 1e-5f) {
             inertialOrientYawRad_ = targetOrientRad;
         } else {
-            const float oTau = freePlayOrientMode ? 0.045f : 0.10f;
+            const float oTau = freePlayOrientMode ? 0.036f : 0.10f;
             const float oAlpha = 1.0f - std::exp(-dtI / oTau);
             inertialOrientYawRad_ += (targetOrientRad - inertialOrientYawRad_) * oAlpha;
             if (freePlayOrientMode) {
                 // Monotonic clamp: torso lead never exceeds remaining turn error (0 deg overshoot guarantee!)
-                const float remAbs = std::abs(freePlayRemTurnRad) * 0.55f;
+                const float remAbs = std::abs(freePlayRemTurnRad) * 0.50f;
                 if (std::abs(inertialOrientYawRad_) > remAbs) {
-                    const float clampAlpha = 1.0f - std::exp(-dtI / 0.025f);
+                    const float clampAlpha = 1.0f - std::exp(-dtI / 0.018f);
                     const float bounded = std::clamp(inertialOrientYawRad_, -remAbs, remAbs);
                     inertialOrientYawRad_ += (bounded - inertialOrientYawRad_) * clampAlpha;
                 }
@@ -12723,10 +12784,30 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
             const float strideWarpStr = controls_.strideWarpingEnabled
                 ? std::clamp(controls_.strideWarpStrength, 0.0f, 1.0f)
                 : 0.0f;
-            const float desiredStrideRatio = std::clamp(controls_.rootMotionSpeedScale, 0.45f, 1.55f);
+            float desiredStrideRatio = std::clamp(controls_.rootMotionSpeedScale, 0.45f, 1.55f);
+            // M6.2.5 Turn-Slowdown Coupled Stride Scaling: shrink fore-aft stride smoothly into compact pivot
+            // steps when InertiaSE sharp-turn slowdown or braking reduces live ground speed below clip nominal!
+            const bool freePlayPivotContext = motionControlActive &&
+                controls_.motionControlMode != CharacterMotionControlMode::StrafeLockOn;
+            if (freePlayPivotContext && isLocoForStrideWarp) {
+                const float nomGaitSpd = (smCurrent_.state == CharacterAnimStateId::Run)
+                    ? std::max(controls_.motionControlRunSpeedMps, 1.80f)
+                    : std::max(controls_.motionControlWalkSpeedMps, 0.90f);
+                const float liveSpdNow = std::hypot(simBone_.worldVel.x, simBone_.worldVel.z);
+                const float speedStrideRatio = std::clamp(liveSpdNow / nomGaitSpd, 0.42f, 1.18f);
+                desiredStrideRatio = std::clamp(desiredStrideRatio * speedStrideRatio, 0.42f, 1.45f);
+            }
             const float effStrideScale = (isLocoForStrideWarp && strideWarpStr > 1e-4f)
                 ? (1.0f + (desiredStrideRatio - 1.0f) * strideWarpStr)
                 : 1.0f;
+            // M6.2.5 Pivot Foot-Lock Clean Release: during high-angular-velocity in-place/tight-arc pivots (>180 deg/s),
+            // cleanly unlock stale pre-turn world-XZ anchors so the stance foot spins gracefully without wrenching
+            // knees OR snapping back to a stale anchor when the spin finishes (vertical floor contact stays 100% enforced!).
+            const float pivotYawRateDeg = freePlayPivotContext
+                ? (std::abs(simBone_.instantYawRateRad) * kRadToDeg)
+                : 0.0f;
+            const float pivotSpinFrac = smoothstep01(140.0f, 340.0f, pivotYawRateDeg);
+            const bool mmPivotSpinning = (pivotSpinFrac > 0.35f);
             const bool applyStrideWarp = isLocoForStrideWarp && std::abs(effStrideScale - 1.0f) > 1e-3f;
             strideWarpLastActive_ = isLocoForStrideWarp && strideWarpStr > 1e-4f;
             strideWarpLastScale_ = effStrideScale;
@@ -12792,6 +12873,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     rawToePos[s].x, rawToePos[s].z,
                     rootWorldPos_.y,
                     hAnkleW, hToeW, rawSurfN, isStairEdge, stairSwingBoost);
+                // Direct heel-only tread height (used to latch planted stance tread & avoid toe-overhang chatter!)
+                const TerrainGroundSample gDirectHeel = terrainActive
+                    ? sampleTerrainSurface(rawFootPos[s].x, rawFootPos[s].z, rootWorldPos_.y)
+                    : TerrainGroundSample{};
+                float hHeelOnlyW = gDirectHeel.hit ? gDirectHeel.heightY : hAnkleW;
 
                 floorAnkleY[s] = restFY + proceduralLift + hAnkleW;
                 floorToeY[s]   = restTY + proceduralLift + hToeW;
@@ -12817,6 +12903,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     fl.stanceLateralValid = false;
                     fl.smoothedSurfNormal = rawSurfN;
                     fl.smoothedGroundY = hAnkleW;
+                    fl.lockedGroundH = hHeelOnlyW;
+                    fl.smoothedTargetY = std::max(rawFootPos[s].y, floorAnkleY[s]);
+                    fl.hasSmoothedTargetY = true;
                     fl.terrainStateValid = true;
                 } else {
                     const float dx = rawFootPos[s].x - fl.prevRawFootPos.x;
@@ -12840,9 +12929,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     ozzRuntime_.deadBlendStatus().active &&
                     (ozzRuntime_.deadBlendStatus().maxResidualDeg > 10.0f);
                 if (lockMasterW > 1e-4f && !isSteadyTreadmill) {
-                    // On Motion Matching clip cuts, smoothly unlock existing stance anchor so the leg
-                    // glides into the new stride via unlockTau instead of yanking against a stale anchor!
-                    if (mmPoseCutJustFired && fl.locked) {
+                    // On Motion Matching clip cuts or rapid in-place pivots (>180 deg/s), cleanly unlock any
+                    // existing stale world-XZ anchor so the leg glides smoothly via unlockTau with zero snap-back!
+                    if ((mmPoseCutJustFired || mmPivotSpinning) && fl.locked) {
                         fl.locked = false;
                     }
                     if (!fl.locked) {
@@ -12854,6 +12943,7 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         const float lockEngageSpd = mmDeadBlendHighResidual ? std::min(effEngageSpeed, 0.35f) : effEngageSpeed;
                         if (!fl.needsLiftBeforeRelock &&
                             !mmPoseCutJustFired &&
+                            !mmPivotSpinning &&
                             soleClearY[s] <= lockEngageH &&
                             (speedXZ <= lockEngageSpd || isTurnOrBlend)) {
                             fl.locked = true;
@@ -12872,26 +12962,41 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                             if (doReset) {
                                 fl.lockWeight = 1.0f;
                             }
+                            // Latch exact planted tread elevation under the locked anchor heel so toe flex near
+                            // a stair nosing can NEVER flip a planted stance foot +/-8 cm between treads!
+                            if (terrainActive) {
+                                const TerrainGroundSample gLockH = sampleTerrainSurface(
+                                    fl.anchorWorldPos.x, fl.anchorWorldPos.z, rootWorldPos_.y);
+                                fl.lockedGroundH = gLockH.hit ? gLockH.heightY : hHeelOnlyW;
+                            } else {
+                                fl.lockedGroundH = 0.0f;
+                            }
                         }
                     } else {
-                        // On active terrain, re-sample exact surface elevation at the locked anchor XZ
+                        // On active terrain, keep locked stance foot rock-solid on its latched tread elevation
+                        // (re-sampling only the anchor heel so stance toe wobble never jumps onto an upper stair!).
                         if (terrainActive) {
-                            const float toeOffX = rawToePos[s].x - rawFootPos[s].x;
-                            const float toeOffZ = rawToePos[s].z - rawFootPos[s].z;
-                            float anchorHAnkle = hAnkleW;
-                            float anchorHToe = hToeW;
-                            float3 anchorSurfN = rawSurfN;
-                            bool anchorStair = isStairEdge;
-                            float anchorSwingBoost = 0.0f;
-                            evaluateFootTerrain(
-                                fl.anchorWorldPos.x, fl.anchorWorldPos.z,
-                                fl.anchorWorldPos.x + toeOffX, fl.anchorWorldPos.z + toeOffZ,
-                                rootWorldPos_.y,
-                                anchorHAnkle, anchorHToe, anchorSurfN, anchorStair, anchorSwingBoost);
-                            hAnkleW = anchorHAnkle;
-                            hToeW = anchorHToe;
-                            rawSurfN = anchorSurfN;
-                            isStairEdge = anchorStair;
+                            const TerrainGroundSample gAnchorH = sampleTerrainSurface(
+                                fl.anchorWorldPos.x, fl.anchorWorldPos.z, rootWorldPos_.y);
+                            const float anchorTreadH = gAnchorH.hit ? gAnchorH.heightY : fl.lockedGroundH;
+                            const bool flatTread = (!gAnchorH.hit || gAnchorH.normal.y > 0.94f);
+                            if (flatTread && std::abs(anchorTreadH - fl.lockedGroundH) > 0.025f) {
+                                // Guard against minor anchor creep across a stair nosing: stay on latched tread!
+                                hAnkleW = fl.lockedGroundH;
+                                hToeW = fl.lockedGroundH;
+                                hHeelOnlyW = fl.lockedGroundH;
+                                rawSurfN = float3(0.0f, 1.0f, 0.0f);
+                                isStairEdge = true;
+                            } else {
+                                fl.lockedGroundH = anchorTreadH;
+                                hAnkleW = anchorTreadH;
+                                hToeW = anchorTreadH;
+                                hHeelOnlyW = anchorTreadH;
+                                if (gAnchorH.hit) {
+                                    rawSurfN = clampNormalToMaxSlope(gAnchorH.normal);
+                                }
+                                isStairEdge = gAnchorH.isStairEdge;
+                            }
                             floorAnkleY[s] = restFY + proceduralLift + hAnkleW;
                             floorToeY[s]   = restTY + proceduralLift + hToeW;
                         }
@@ -12900,7 +13005,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         const float dzDrift = rawFootPos[s].z - fl.anchorWorldPos.z;
                         const float driftXZ = std::hypot(dxDrift, dzDrift);
                         const float hipToAnchor = length(fl.anchorWorldPos - hipPos);
-                        const float maxDrift = isTurnOrBlend ? 0.28f : (rootMotionActive ? 0.24f : 0.16f);
+                        const float maxDrift = isTurnOrBlend
+                            ? 0.28f
+                            : (rootMotionActive ? (0.24f - 0.11f * pivotSpinFrac) : 0.16f);
                         // Gentle anchor creep when approaching maxDrift prevents abrupt multi-cm unlock snaps
                         if (driftXZ > maxDrift * 0.72f && driftXZ > 1e-5f) {
                             const float excess = driftXZ - maxDrift * 0.72f;
@@ -12922,9 +13029,11 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     const float targetLockW = fl.locked ? 1.0f : 0.0f;
                     // Ground-clearance-aware release tau: smooth peel while sole is near floor, crisp release once airborne
                     const float airFrac = smoothstep01(0.020f, releaseH, soleClearY[s]);
-                    const float unlockTau = rootMotionActive
-                        ? (0.095f * (1.0f - airFrac) + 0.028f * airFrac)
-                        : (0.085f * (1.0f - airFrac) + 0.045f * airFrac);
+                    const float unlockTau = mmPivotSpinning
+                        ? 0.048f
+                        : (rootMotionActive
+                            ? (0.095f * (1.0f - airFrac) + 0.028f * airFrac)
+                            : (0.085f * (1.0f - airFrac) + 0.045f * airFrac));
                     const float lTau = fl.locked
                         ? (rootMotionActive ? 0.022f : 0.035f)
                         : unlockTau;
@@ -12939,17 +13048,46 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     if (fl.lockWeight < 1e-3f) { fl.lockWeight = 0.0f; }
                 }
 
-                // Smooth per-foot terrain surface normal & swing support elevation (never lagging below hard floor!)
+                // M6.2.5 Proactive Stair-Climb Anticipation & Smooth Support Elevation:
+                // When swinging forward toward an upcoming stair riser (+0.10m / +0.20m ahead of toe), smoothly
+                // pre-elevate support target & add a natural parabolic knee-lift arc BEFORE the toe crosses the nosing!
+                float targetGroundSupportH = hAnkleW;
+                float proactiveStairArcLift = 0.0f;
+                if (terrainActive && !fl.locked) {
+                    const float moveSpdNow = std::hypot(rootWorldVel_.x, rootWorldVel_.z);
+                    if (moveSpdNow > 0.12f) {
+                        const float3 travelDir(rootWorldVel_.x / moveSpdNow, 0.0f, rootWorldVel_.z / moveSpdNow);
+                        const TerrainGroundSample gLookNear = sampleTerrainSurface(
+                            rawToePos[s].x + travelDir.x * 0.10f,
+                            rawToePos[s].z + travelDir.z * 0.10f,
+                            rootWorldPos_.y);
+                        const TerrainGroundSample gLookFar = sampleTerrainSurface(
+                            rawToePos[s].x + travelDir.x * 0.20f,
+                            rawToePos[s].z + travelDir.z * 0.20f,
+                            rootWorldPos_.y);
+                        const float hNear = (gLookNear.hit && gLookNear.normal.y > 0.94f) ? gLookNear.heightY : hHeelOnlyW;
+                        const float hFar  = (gLookFar.hit  && gLookFar.normal.y  > 0.94f) ? gLookFar.heightY  : hHeelOnlyW;
+                        const float riseNear = std::clamp(hNear - hHeelOnlyW, 0.0f, 0.16f);
+                        const float riseFar  = std::clamp(hFar  - hHeelOnlyW, 0.0f, 0.16f);
+                        const float swingFrac = 1.0f - fl.groundWeight;
+                        if ((riseNear > 0.025f || riseFar > 0.025f) && swingFrac > 0.08f) {
+                            const float preElev = std::max(riseNear * 0.85f, riseFar * 0.45f);
+                            targetGroundSupportH = std::max(targetGroundSupportH, hHeelOnlyW + preElev);
+                            proactiveStairArcLift = std::max(riseNear, riseFar) * 0.28f * swingFrac;
+                        }
+                    }
+                }
                 if (!fl.terrainStateValid || doReset) {
                     fl.smoothedSurfNormal = rawSurfN;
-                    fl.smoothedGroundY = hAnkleW;
+                    fl.smoothedGroundY = targetGroundSupportH;
                     fl.terrainStateValid = true;
                 } else {
-                    const float nAlpha = 1.0f - std::exp(-dtEff / 0.036f);
+                    const float nAlpha = 1.0f - std::exp(-dtEff / 0.040f);
                     fl.smoothedSurfNormal = clampNormalToMaxSlope(
                         fl.smoothedSurfNormal * (1.0f - nAlpha) + rawSurfN * nAlpha);
-                    const float hAlpha = 1.0f - std::exp(-dtEff / 0.030f);
-                    fl.smoothedGroundY += (hAnkleW - fl.smoothedGroundY) * hAlpha;
+                    const float hTau = (targetGroundSupportH >= fl.smoothedGroundY) ? 0.042f : 0.058f;
+                    const float hAlpha = 1.0f - std::exp(-dtEff / hTau);
+                    fl.smoothedGroundY += (targetGroundSupportH - fl.smoothedGroundY) * hAlpha;
                 }
                 footGroundH[s] = hAnkleW;
                 footSurfNormal[s] = terrainActive ? fl.smoothedSurfNormal : float3(0.0f, 1.0f, 0.0f);
@@ -12999,9 +13137,9 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     fl.stanceLateralValid = false;
                 }
 
-                // Vertical terrain/floor placement & hard anti-penetration
+                // Vertical terrain/floor placement & rate-limited stair-smooth anti-penetration
                 if (terrainActive) {
-                    // Re-sample exact surface at final target XZ so blended lock/swing coordinates match terrain 1:1
+                    // Re-sample exact surface at final target XZ when smoothly unlocking from stance
                     if (effXZLockW > 1e-4f && !fl.locked) {
                         const float toeOffX = rawToePos[s].x - rawFootPos[s].x;
                         const float toeOffZ = rawToePos[s].z - rawFootPos[s].z;
@@ -13011,23 +13149,56 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                         evaluateFootTerrain(
                             tgt.x, tgt.z, tgt.x + toeOffX, tgt.z + toeOffZ, rootWorldPos_.y,
                             finalHAnkle, finalHToe, finalSurfN, finalStair, finalSwingBoost);
+                        const TerrainGroundSample gFinalHeel = sampleTerrainSurface(tgt.x, tgt.z, rootWorldPos_.y);
+                        hHeelOnlyW = gFinalHeel.hit ? gFinalHeel.heightY : finalHAnkle;
                         floorAnkleY[s] = restFY + proceduralLift + finalHAnkle;
                         floorToeY[s]   = restTY + proceduralLift + finalHToe;
                         footGroundH[s] = finalHAnkle;
                         terrainLastFootGroundY_[s] = finalHAnkle;
                         stairSwingBoost = finalSwingBoost;
                     }
-                    const float swingArchBoost = (!fl.locked) ? (stairSwingBoost * (1.0f - fl.lockWeight)) : 0.0f;
-                    const float smoothBaseY = restFY + proceduralLift +
-                        (fl.groundWeight * footGroundH[s] + (1.0f - fl.groundWeight) * fl.smoothedGroundY);
+                    const float swingArchBoost = (!fl.locked)
+                        ? (std::max(stairSwingBoost, proactiveStairArcLift) * (1.0f - fl.lockWeight))
+                        : 0.0f;
+                    // On discrete stair edges while swinging, rely on smoothedGroundY (which smoothly includes
+                    // proactive look-ahead) instead of jumping instantaneously +8cm on raw toe-crossing!
+                    const float blendedSupportH = fl.locked
+                        ? fl.lockedGroundH
+                        : ((isStairEdge && fl.groundWeight < 0.85f)
+                            ? fl.smoothedGroundY
+                            : (fl.groundWeight * footGroundH[s] + (1.0f - fl.groundWeight) * fl.smoothedGroundY));
+                    const float smoothBaseY = restFY + proceduralLift + blendedSupportH;
                     float desiredY = smoothBaseY + std::max(0.0f, animAnkleClear) + swingArchBoost;
                     // Gently settle stance micro-hover onto exact terrain height without driving toe below slope
                     if (fl.groundWeight > 0.02f && animAnkleClear > 0.0f && animAnkleClear < engageH) {
                         const float settleW = std::clamp(fl.groundWeight * 0.85f, 0.0f, 0.92f);
                         desiredY -= animAnkleClear * settleW;
                     }
-                    // Hard anti-penetration floor guarantee
-                    tgt.y = std::max(desiredY, floorAnkleY[s]);
+                    // Hard floor guarantee against actual heel tread (continuous ramps & flat treads stay flush,
+                    // while discrete stair toe-overhang rises smoothly via fl.smoothedTargetY without 1-frame teleports!)
+                    const float directHeelFloorY = restFY + proceduralLift + (fl.locked ? fl.lockedGroundH : hHeelOnlyW);
+                    desiredY = std::max(desiredY, isStairEdge ? directHeelFloorY : floorAnkleY[s]);
+
+                    if (!fl.hasSmoothedTargetY || doReset) {
+                        fl.smoothedTargetY = desiredY;
+                        fl.hasSmoothedTargetY = true;
+                    } else {
+                        const float yTrackTau = fl.locked
+                            ? 0.025f
+                            : ((desiredY >= fl.smoothedTargetY) ? 0.036f : 0.052f);
+                        const float yTrackAlpha = 1.0f - std::exp(-dtEff / yTrackTau);
+                        float nextY = fl.smoothedTargetY + (desiredY - fl.smoothedTargetY) * yTrackAlpha;
+                        // Physical vertical slew limiter eliminates all single-frame +8cm stair nosing pops!
+                        const float maxStepUp = 1.65f * dtEff;
+                        const float maxStepDn = 1.35f * dtEff;
+                        nextY = std::clamp(nextY, fl.smoothedTargetY - maxStepDn, fl.smoothedTargetY + maxStepUp);
+                        // Still prevent direct heel sinking below the continuous surface directly under the heel
+                        if (!isStairEdge) {
+                            nextY = std::max(nextY, directHeelFloorY - 0.002f);
+                        }
+                        fl.smoothedTargetY = nextY;
+                    }
+                    tgt.y = fl.smoothedTargetY;
                     if (std::abs(tgt.y - rawFootPos[s].y) > 0.0004f) {
                         legNeedsIk[s] = true;
                     }
@@ -13150,55 +13321,65 @@ void CharacterRigSubsystem::evaluatePose(float dtSeconds, bool& outGeometryChang
                     if (postRiserClimb) {
                         const float riserAnkleY = restFY + proceduralLift + hPT;
                         const float riserToeY   = restTY + proceduralLift + hPT;
-                        floorAnkleY[s] = std::max(floorAnkleY[s], riserAnkleY);
-                        floorToeY[s]   = std::max(floorToeY[s], riserToeY);
-                        footGroundH[s] = std::max(footGroundH[s], hPT);
-                        terrainLastFootGroundY_[s] = footGroundH[s];
                         footSurfNormal[s] = float3(0.0f, 1.0f, 0.0f);
-                        if (liveAnkle.y < floorAnkleY[s] - 0.0005f) {
-                            targetFootPos[s].y = std::max(targetFootPos[s].y, floorAnkleY[s]);
-                            bool reachedRetry = false;
-                            if (ozzRuntime_.solveTwoBoneIk(
-                                    thighIds[s], calfIds[s], fIdx,
-                                    targetFootPos[s],
-                                    midAxes[s],
-                                    computeLegPoleDir(poleBiases[s]),
-                                    controls_.ozzLegIkSoften,
-                                    legIkWeight[s],
-                                    0.0f,
-                                    currentWorldMats_,
-                                    &reachedRetry)) {
-                                liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
-                                liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
-                                    ? matrixTranslation(currentWorldMats_[tIdx])
-                                    : (liveAnkle + float3(0.0f, floorToeY[s] - floorAnkleY[s], ozzFootRestLen_[s]));
-                                clipLegAdjusted = true;
+                        if (!footLock_[s].locked) {
+                            // Never snap a planted stance toe 39 deg up onto the next tread; for swinging feet,
+                            // lift smoothly via rate-limited smoothedTargetY and bound toe pitch softly!
+                            const float maxLift = 1.65f * dtEff;
+                            if (liveAnkle.y < riserAnkleY - 0.0005f) {
+                                const float boundedY = std::min(riserAnkleY, targetFootPos[s].y + maxLift);
+                                if (boundedY > targetFootPos[s].y + 0.0004f) {
+                                    targetFootPos[s].y = boundedY;
+                                    footLock_[s].smoothedTargetY = std::max(footLock_[s].smoothedTargetY, boundedY);
+                                    bool reachedRetry = false;
+                                    if (ozzRuntime_.solveTwoBoneIk(
+                                            thighIds[s], calfIds[s], fIdx,
+                                            targetFootPos[s],
+                                            midAxes[s],
+                                            computeLegPoleDir(poleBiases[s]),
+                                            controls_.ozzLegIkSoften,
+                                            legIkWeight[s],
+                                            0.0f,
+                                            currentWorldMats_,
+                                            &reachedRetry)) {
+                                        liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
+                                        liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
+                                            ? matrixTranslation(currentWorldMats_[tIdx])
+                                            : (liveAnkle + float3(0.0f, floorToeY[s] - floorAnkleY[s], ozzFootRestLen_[s]));
+                                        clipLegAdjusted = true;
+                                    }
+                                }
                             }
+                            floorToeY[s] = std::max(floorToeY[s], std::min(riserToeY, liveToe.y + 0.022f));
                         }
-                    } else if (gPostT.hit && !postRiserDescend) {
+                    } else if (gPostT.hit && !postRiserDescend && !footLock_[s].locked) {
                         floorToeY[s] = std::max(floorToeY[s], restTY + proceduralLift + hPT);
                     }
-                    if (gPostA.hit) {
+                    if (gPostA.hit && !footLock_[s].locked) {
                         const float exactAnkleFloor = restFY + proceduralLift + hPA;
                         if (exactAnkleFloor > floorAnkleY[s] + 0.0005f && liveAnkle.y < exactAnkleFloor - 0.0005f) {
-                            floorAnkleY[s] = exactAnkleFloor;
-                            targetFootPos[s].y = std::max(targetFootPos[s].y, floorAnkleY[s]);
-                            bool reachedRetry = false;
-                            if (ozzRuntime_.solveTwoBoneIk(
-                                    thighIds[s], calfIds[s], fIdx,
-                                    targetFootPos[s],
-                                    midAxes[s],
-                                    computeLegPoleDir(poleBiases[s]),
-                                    controls_.ozzLegIkSoften,
-                                    legIkWeight[s],
-                                    0.0f,
-                                    currentWorldMats_,
-                                    &reachedRetry)) {
-                                liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
-                                liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
-                                    ? matrixTranslation(currentWorldMats_[tIdx])
-                                    : (liveAnkle + float3(0.0f, floorToeY[s] - floorAnkleY[s], ozzFootRestLen_[s]));
-                                clipLegAdjusted = true;
+                            const float maxLift = 1.65f * dtEff;
+                            const float boundedY = std::min(exactAnkleFloor, targetFootPos[s].y + maxLift);
+                            if (boundedY > targetFootPos[s].y + 0.0004f) {
+                                targetFootPos[s].y = boundedY;
+                                footLock_[s].smoothedTargetY = std::max(footLock_[s].smoothedTargetY, boundedY);
+                                bool reachedRetry = false;
+                                if (ozzRuntime_.solveTwoBoneIk(
+                                        thighIds[s], calfIds[s], fIdx,
+                                        targetFootPos[s],
+                                        midAxes[s],
+                                        computeLegPoleDir(poleBiases[s]),
+                                        controls_.ozzLegIkSoften,
+                                        legIkWeight[s],
+                                        0.0f,
+                                        currentWorldMats_,
+                                        &reachedRetry)) {
+                                    liveAnkle = matrixTranslation(currentWorldMats_[fIdx]);
+                                    liveToe = (tIdx >= 0 && static_cast<size_t>(tIdx) < n)
+                                        ? matrixTranslation(currentWorldMats_[tIdx])
+                                        : (liveAnkle + float3(0.0f, floorToeY[s] - floorAnkleY[s], ozzFootRestLen_[s]));
+                                    clipLegAdjusted = true;
+                                }
                             }
                         }
                     }
