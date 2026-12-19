@@ -33,7 +33,7 @@ public static const uint kLumenHWRTFlagHasTessSidecar    = 1u << 1;
 public static const uint kLumenHWRTFlagAllowGroomHits    = 1u << 2;
 public static const uint kLumenHWRTFlagStandardTriangles = 1u << 3;
 
-// Semantic 8-bit TLAS instance visibility masks (matching MeshletStreamTlasMask / LumenHWRTInstanceMask).
+// Semantic 8-bit TLAS instance visibility masks (matching MeshletStreamTLASMask / LumenHWRTInstanceMask).
 public static const uint kLumenHWRTMaskOpaque          = 1u << 0;
 public static const uint kLumenHWRTMaskAlphaMasked     = 1u << 1;
 public static const uint kLumenHWRTMaskAlphaBlend      = 1u << 2;

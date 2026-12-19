@@ -317,7 +317,7 @@ void gpuDrivenStreamAssetBuildTlasInputMain(
     bool addressValid =
         accelerationStructureReference.x != 0u ||
         accelerationStructureReference.y != 0u;
-    // Semantic 8-bit TLAS visibility mask (matches MeshletStreamTlasMask / LumenHWRTInstanceMask):
+    // Semantic 8-bit TLAS visibility mask (matches MeshletStreamTLASMask / LumenHWRTInstanceMask):
     //   0x01 Opaque | 0x02 AlphaMasked | 0x04 AlphaBlend | 0x08 CastShadow | 0x10 Groom | 0x20 DoubleSided.
     // Standalone runtimes without GPUScene metadata keep 0xff + FORCE_NO_OPAQUE for full compatibility.
     uint visibilityMask = 0u;

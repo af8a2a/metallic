@@ -56,12 +56,12 @@ enum LumenHWRTInstanceMask : uint32_t {
     kLumenHWRTMaskDoubleSided     = 1u << 5,
     kLumenHWRTMaskOpaqueAndMasked = kLumenHWRTMaskOpaque | kLumenHWRTMaskAlphaMasked,
 };
-static_assert(kLumenHWRTMaskOpaque == kMeshletStreamTlasMaskOpaque &&
-    kLumenHWRTMaskAlphaMasked == kMeshletStreamTlasMaskAlphaMasked &&
-    kLumenHWRTMaskAlphaBlend == kMeshletStreamTlasMaskAlphaBlend &&
-    kLumenHWRTMaskCastShadow == kMeshletStreamTlasMaskCastShadow &&
-    kLumenHWRTMaskGroom == kMeshletStreamTlasMaskGroom &&
-    kLumenHWRTMaskDoubleSided == kMeshletStreamTlasMaskDoubleSided);
+static_assert(kLumenHWRTMaskOpaque == kMeshletStreamTLASMaskOpaque &&
+    kLumenHWRTMaskAlphaMasked == kMeshletStreamTLASMaskAlphaMasked &&
+    kLumenHWRTMaskAlphaBlend == kMeshletStreamTLASMaskAlphaBlend &&
+    kLumenHWRTMaskCastShadow == kMeshletStreamTLASMaskCastShadow &&
+    kLumenHWRTMaskGroom == kMeshletStreamTLASMaskGroom &&
+    kLumenHWRTMaskDoubleSided == kMeshletStreamTLASMaskDoubleSided);
 
 struct LumenHWRTInstanceMeta {
     uint32_t objectId = UINT32_MAX;

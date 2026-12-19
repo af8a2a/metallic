@@ -400,7 +400,7 @@ private:
         groomInstance.transform[0][0] = 1.0f;
         groomInstance.transform[1][1] = 1.0f;
         groomInstance.transform[2][2] = 1.0f;
-        groomInstance.customIndexAndMask = (kGroomRayInstanceIdBit & 0x00ffffffu) | (kMeshletStreamTlasMaskGroom << 24u);
+        groomInstance.customIndexAndMask = (kGroomRayInstanceIdBit & 0x00ffffffu) | (kMeshletStreamTLASMaskGroom << 24u);
         // VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR (0x1) |
         // (useLss_ ? FORCE_OPAQUE (0x4) : FORCE_NO_OPAQUE (0x8))
         const uint32_t instanceFlags = 0x1u | (useLss_ ? 0x4u : 0x8u);
@@ -1117,14 +1117,14 @@ private:
                     uint32_t visibilityMask = 0u;
                     if (renderNode.visible && blasAddr != 0ull) {
                         if (isBlend) {
-                            visibilityMask = kMeshletStreamTlasMaskAlphaBlend;
+                            visibilityMask = kMeshletStreamTLASMaskAlphaBlend;
                         } else if (isMasked) {
-                            visibilityMask = kMeshletStreamTlasMaskAlphaMasked | kMeshletStreamTlasMaskCastShadow;
+                            visibilityMask = kMeshletStreamTLASMaskAlphaMasked | kMeshletStreamTLASMaskCastShadow;
                         } else {
-                            visibilityMask = kMeshletStreamTlasMaskOpaque | kMeshletStreamTlasMaskCastShadow;
+                            visibilityMask = kMeshletStreamTLASMaskOpaque | kMeshletStreamTLASMaskCastShadow;
                         }
                         if ((flags & kMeshletStreamInstanceDoubleSided) != 0u) {
-                            visibilityMask |= kMeshletStreamTlasMaskDoubleSided;
+                            visibilityMask |= kMeshletStreamTLASMaskDoubleSided;
                         }
                     }
                     tlasInst.customIndexAndMask = (idx & 0x00ffffffu) | (visibilityMask << 24u);

@@ -101,7 +101,7 @@ HZBLayout hzbLayout(Extent fullExtent)
 
 using ScreenTraceHistoryContent = std::array<uint64_t, 11>;
 
-struct CachedHzbMipViews {
+struct CachedHZBMipViews {
     std::weak_ptr<void> allocation;
     Format format{};
     uint32_t mipCount = 0;
@@ -141,13 +141,13 @@ private:
     {
         const auto allocation = texture.retainAllocation();
         const Format fmt = texture.desc().format;
-        std::erase_if(cachedMipViews_, [](const CachedHzbMipViews& entry) { return entry.allocation.expired(); });
+        std::erase_if(cachedMipViews_, [](const CachedHZBMipViews& entry) { return entry.allocation.expired(); });
         for (const auto& entry : cachedMipViews_) {
             if (entry.allocation.lock() == allocation && entry.format == fmt && entry.mipCount >= requiredMips) {
                 return &entry.views;
             }
         }
-        CachedHzbMipViews created;
+        CachedHZBMipViews created;
         created.allocation = allocation;
         created.format = fmt;
         created.mipCount = texture.desc().mipCount;
@@ -203,7 +203,7 @@ private:
     std::shared_ptr<Buffer> spdScratch_;
     std::shared_ptr<SpdScratchControl> spdScratchControl_ = std::make_shared<SpdScratchControl>();
     std::shared_ptr<Buffer> spdZeroReset_;
-    std::vector<CachedHzbMipViews> cachedMipViews_;
+    std::vector<CachedHZBMipViews> cachedMipViews_;
 };
 
 RenderPassReflection LumenScreenTraceSetupPass::reflect(const RenderGraphCompileContext& context) const
