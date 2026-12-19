@@ -226,6 +226,7 @@ set(METALLIC_ANCIENT_RIFT_VALLEY_4X4_DIRECTORY
     "${CMAKE_BINARY_DIR}/Asset/MeshletCache/AncientRiftValley4x4")
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
+include(cmake/StaticAudits.cmake)
 
 add_subdirectory(Source)
 

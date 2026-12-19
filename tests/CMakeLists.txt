@@ -1345,6 +1345,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME MetallicSceneStreamingBoundaryAudit
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/Tools/CheckSceneStreamingBoundary.py")
     set_tests_properties(MetallicSceneStreamingBoundaryAudit PROPERTIES LABELS "render;architecture;tools;cpu" TIMEOUT 30)
+    add_test(NAME MetallicCIStaticAuditsTests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/TestCIStaticAudits.py")
+    set_tests_properties(MetallicCIStaticAuditsTests PROPERTIES LABELS "architecture;build;tools;cpu" TIMEOUT 60)
     add_test(NAME MetallicCompareRenderFramesTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/TestCompareRenderFrames.py")
     set_tests_properties(MetallicCompareRenderFramesTests PROPERTIES LABELS "tools;cpu" TIMEOUT 30)

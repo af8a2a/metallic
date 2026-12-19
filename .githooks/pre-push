@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+
+if command -v python3 >/dev/null 2>&1; then
+    PYTHON_CMD="python3"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON_CMD="python"
+else
+    printf >&2 "ERROR: Python 3 is required to run CI static audits before push.\n"
+    exit 1
+fi
+
+# Redirect stdin from /dev/null so git push ref lines remain intact for git-lfs below.
+"$PYTHON_CMD" -B "$REPO_ROOT/Tools/RunCIStaticAudits.py" --root "$REPO_ROOT" < /dev/null
+
+# Preserve standard Git LFS pre-push hook behavior.
+command -v git-lfs >/dev/null 2>&1 || {
+    printf >&2 "\n%s\n\n" "This repository is configured for Git LFS but 'git-lfs' was not found on your path. If you no longer wish to use Git LFS, remove this hook or update 'core.hooksPath'."
+    exit 2
+}
+exec git lfs pre-push "$@"
