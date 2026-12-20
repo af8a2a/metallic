@@ -1,0 +1,122 @@
+{
+  "version": 3,
+  "source": "OrangeTabby.glb",
+  "sceneIndex": 0,
+  "nodes": [],
+  "world": {
+    "environment": {
+      "enabled": true,
+      "path": "../../LookDev/WhiteStudio02/white_studio_02_4k.exr",
+      "colorSpace": "lin_rec709",
+      "intensity": 0.435,
+      "rotationDegrees": 270.0,
+      "visible": true,
+      "sun": {
+        "enabled": true,
+        "direction": [
+          0.23,
+          -0.5,
+          -0.835
+        ],
+        "color": [
+          1.0,
+          0.96,
+          0.87
+        ],
+        "illuminance": 2.75,
+        "angularRadius": 0.025
+      }
+    },
+    "lighting": {
+      "exposureEV100": 0.0,
+      "autoExposure": {
+        "enabled": false,
+        "compensation": 0.0
+      },
+      "lights": [
+        {
+          "type": "spot",
+          "name": "Warm rim",
+          "position": [
+            0.17,
+            0.46,
+            -0.27
+          ],
+          "direction": [
+            -0.3409,
+            -0.45455,
+            0.8226
+          ],
+          "color": [
+            1.0,
+            0.82,
+            0.64
+          ],
+          "intensity": 0.39,
+          "intensityUnit": "candela",
+          "range": 2.0,
+          "innerConeAngle": 0.55,
+          "outerConeAngle": 0.98,
+          "enabled": true
+        }
+      ],
+      "rectLights": [
+        {
+          "name": "North window",
+          "position": [
+            -0.38,
+            0.64,
+            0.58
+          ],
+          "direction": [
+            0.548,
+            -0.549,
+            -0.633
+          ],
+          "color": [
+            1.0,
+            0.935,
+            0.87
+          ],
+          "width": 0.48,
+          "height": 0.58,
+          "luminance": 4.9,
+          "range": 2.7,
+          "enabled": true
+        },
+        {
+          "name": "Bounce",
+          "position": [
+            0.59,
+            0.43,
+            0.55
+          ],
+          "direction": [
+            -0.736,
+            -0.234,
+            -0.635
+          ],
+          "color": [
+            0.92,
+            0.95,
+            1.0
+          ],
+          "width": 0.56,
+          "height": 0.34,
+          "luminance": 2.65,
+          "range": 2.7,
+          "enabled": true
+        }
+      ]
+    },
+    "grooms": [
+      {
+        "id": 1,
+        "name": "Tabby short coat",
+        "assetPath": "Groom/Coat.strands.json",
+        "attachedRenderNode": 0,
+        "visible": true
+      }
+    ]
+  }
+}

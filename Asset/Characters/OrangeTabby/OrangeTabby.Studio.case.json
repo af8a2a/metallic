@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "sample": "groom-orange-tabby",
+  "scene": "Asset/Characters/OrangeTabby/OrangeTabbyStudio.metallic_scene.json",
+  "resolution": [1920, 1536],
+  "frames": 36,
+  "warmup": 4,
+  "fps": 30,
+  "clock": "fixed",
+  "orbitDegrees": 0,
+  "settings": {
+    "Fiber.sceneLightScale": 1.0,
+    "Fiber.envIntensity": 0.75,
+    "SkinSSS.contactShadowStrength": 0.3
+  },
+  "saveFrames": [11, 23, 35],
+  "cameraKeys": [
+    {
+      "frame": 0,
+      "camera": {
+        "eye": [0.188497, 0.315505, 0.752424],
+        "center": [0.0059, 0.284, 0.094],
+        "up": [0, 1, 0],
+        "fovDegrees": 14.65,
+        "projection": "perspective",
+        "znear": 0.01,
+        "zfar": 20
+      }
+    },
+    {
+      "frame": 12,
+      "cut": true,
+      "camera": {
+        "eye": [0.462, 0.346, 0.393],
+        "center": [0.031, 0.283, 0.105],
+        "fovDegrees": 13.2
+      }
+    },
+    {
+      "frame": 24,
+      "cut": true,
+      "camera": {
+        "eye": [0.3404193, 0.2650897, 1.1848294],
+        "center": [0.0020177, 0.19, 0.0046828],
+        "fovDegrees": 24.55
+      }
+    }
+  ]
+}

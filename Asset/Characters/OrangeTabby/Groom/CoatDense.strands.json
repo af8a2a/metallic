@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "materialRoot": "../../..",
+  "materials": [
+    "asset://Characters/OrangeTabby/Groom/Cinnamon.material",
+    "asset://Characters/OrangeTabby/Groom/Copper.material",
+    "asset://Characters/OrangeTabby/Groom/Ginger.material",
+    "asset://Characters/OrangeTabby/Groom/Honey.material",
+    "asset://Characters/OrangeTabby/Groom/Wheat.material",
+    "asset://Characters/OrangeTabby/Groom/Butter.material",
+    "asset://Characters/OrangeTabby/Groom/Cream.material",
+    "asset://Characters/OrangeTabby/Groom/Ivory.material"
+  ],
+  "binaryData": "CoatDense.mgrm"
+}

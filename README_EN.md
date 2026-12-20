@@ -162,6 +162,10 @@ The helper script `./scripts/RunMetallic.ps1` automatically initializes the x64 
 # Launch 6-archetype Chiang Hair Material Library
 .\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'groom-hair-library')
 
+# Advanced short fur on an orange tabby and a circular Bogu shelf
+python Tools/FetchOrangeTabby.py
+.\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'groom-orange-tabby')
+
 # Launch Sponza real-time GI vs Path Tracing split comparison
 .\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'sponza-gi-compare')
 
@@ -174,6 +178,8 @@ The helper script `./scripts/RunMetallic.ps1` automatically initializes the x64 
 # Launch 4x4 km Ancient Rift Valley PCG Canyon + Moving Clouds (tune wind in Runtime Settings -> CloudView)
 .\scripts\RunMetallic.ps1 -Target MetallicPCGWorld -Preset metallic-relwithdebinfo -ExecutablePath 'Source/LookDev.exe' -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight')
 ```
+
+The [Orange Tabby guide](Asset/Characters/OrangeTabby/README.md) covers five Bogu shelf views, a neutral studio and fur comparisons. The [GitHub release](https://github.com/af8a2a/metallic/releases/tag/orange-tabby-v2) includes runtime assets and the editable Blender project.
 
 Headless 1080p showcase capture and built-in sample discovery:
 

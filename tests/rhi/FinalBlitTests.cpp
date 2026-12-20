@@ -632,11 +632,17 @@ public:
                     desc.id == "sponza-technology-showcase-advanced" &&
                     log.find("Missing manually downloaded Intel SuperSponza") != std::string::npos &&
                     log.find("https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html") != std::string::npos;
+                const bool missingOrangeTabby =
+                    desc.id == "groom-orange-tabby" && log.starts_with("Missing Orange Tabby asset: ") &&
+                    log.find("python Tools/FetchOrangeTabby.py") != std::string::npos &&
+                    (!std::filesystem::exists(PROJECT_SOURCE_DIR "/Asset/Characters/OrangeTabby/OrangeTabby.glb") ||
+                     !std::filesystem::exists(PROJECT_SOURCE_DIR "/Asset/Characters/OrangeTabby/BoguShelf.glb") ||
+                     !std::filesystem::exists(PROJECT_SOURCE_DIR "/Asset/Characters/OrangeTabby/Groom/CoatDense.mgrm"));
                 const bool unbakedGeneratedScene =
                     log.starts_with("Bake ") &&
                     log.find(" to generate ") != std::string::npos &&
                     log.find("Asset/MeshletCache/") != std::string::npos;
-                if ((missingSuperSponza || unbakedGeneratedScene) &&
+                if ((missingSuperSponza || missingOrangeTabby || unbakedGeneratedScene) &&
                     expected != expectedSources.end() && desc.previewOutput == expectedPreview) {
                     continue;
                 }

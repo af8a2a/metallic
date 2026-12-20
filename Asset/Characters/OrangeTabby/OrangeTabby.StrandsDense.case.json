@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "sample": "groom-realtime-strands",
+  "scene": "Asset/Characters/OrangeTabby/OrangeTabbyDense.metallic_scene.json",
+  "resolution": [ 1800, 1440 ],
+  "frames": 12,
+  "warmup": 3,
+  "fps": 30,
+  "clock": "fixed",
+  "orbitDegrees": 0,
+  "settings": {
+    "SimGuides.wind": [ 0, 0, 0 ],
+    "SimGuides.windTurbulence": 0,
+    "SimGuides.gravity": [ 0, 0, 0 ],
+    "SimGuides.autoHeadColliders": false,
+    "InterpStrands.autoHeadColliders": false,
+    "InterpStrands.clumpScale": 0,
+    "SkinSSS.sssStrength": 0,
+    "Strands.temporalJitter": true,
+    "Fiber.envIntensity": 0.81,
+    "Fiber.strandVariation": 0.24,
+    "Fiber.envSpecularScale": 0.72,
+    "Fiber.sceneLightScale": 0.78,
+    "Fiber.envMultiScatterScale": 0.79
+  },
+  "saveFrames": [ 5, 11 ],
+  "camera": {
+    "eye": [ 0.188497, 0.315505, 0.752424 ],
+    "center": [ 0.0059, 0.284, 0.094 ],
+    "up": [ 0, 1, 0 ],
+    "fovDegrees": 14.65,
+    "projection": "perspective",
+    "znear": 0.01,
+    "zfar": 20
+  },
+  "cameraKeys": [
+    {
+      "frame": 0,
+      "camera": {
+        "eye": [ 0.188497, 0.315505, 0.752424 ],
+        "center": [ 0.0059, 0.284, 0.094 ],
+        "up": [ 0, 1, 0 ],
+        "fovDegrees": 14.65,
+        "projection": "perspective",
+        "znear": 0.01,
+        "zfar": 20
+      }
+    },
+    {
+      "frame": 6,
+      "cut": true,
+      "camera": {
+        "eye": [ 0.3589, 0.315712, 1.132548 ],
+        "center": [
+          0.033,
+          0.181,
+          -0.004
+        ],
+        "up": [ 0, 1, 0 ],
+        "fovDegrees": 22
+      }
+    }
+  ]
+}
