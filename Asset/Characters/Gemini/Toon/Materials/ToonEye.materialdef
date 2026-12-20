@@ -25,12 +25,12 @@
       "emission": [1.0, 1.0, 1.0],
       "ior": 1.38,
       "metalness": 0.0,
-      "normalScale": 0.42,
+      "normalScale": 0.12,
       "occlusionStrength": 1.0,
       "opacity": 1.0,
       "roughness": 0.24,
       "specularColor": [1.0, 1.0, 1.0],
-      "specularWeight": 0.72,
+      "specularWeight": 0.30,
       "thickness": 0.0,
       "transmission": 0.0
     },
@@ -108,15 +108,15 @@
       },
       "finalEmit": {
         "op": "mul",
-        "args": [{ "ref": "glow" }, [0.52, 0.52, 0.52, 1.0]]
+        "args": [{ "ref": "glow" }, [0.36, 0.36, 0.36, 1.0]]
       }
     },
     "outputs": {
       "baseDiffuseRoughness": 0.22,
       "coatIOR": 1.38,
       "coatNormalTS": [0.0, 0.0, 1.0, 0.0],
-      "coatRoughness": 0.022,
-      "coatWeight": 0.44,
+      "coatRoughness": 0.08,
+      "coatWeight": 0.15,
       "normalTS": { "ref": "eyeN" },
       "subsurfaceColor": [1.0, 0.84, 0.90, 1.0],
       "subsurfaceRadius": 0.18,

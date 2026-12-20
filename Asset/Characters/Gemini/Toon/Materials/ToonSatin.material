@@ -2,7 +2,7 @@
   "type": "Metallic.MaterialInstance",
   "version": 1,
   "definitionVersion": 1,
-  "definition": "asset://Materials/StylizedToon.materialdef",
+  "definition": "asset://Characters/Gemini/Toon/Materials/ToonVelour.materialdef",
   "features": {
     "doubleSided": true,
     "alphaMode": "opaque"
@@ -19,6 +19,7 @@
     "normalTexture": "asset://Characters/Gemini/Toon/Textures/ToonSilkWeave_Normal.png"
   },
   "valueParameters": {
+    "13": [1.0, 1.0, 1.0, 1.0],
     "0": [
       0.4,
       0.3,

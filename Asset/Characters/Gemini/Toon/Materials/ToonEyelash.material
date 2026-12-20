@@ -9,13 +9,16 @@
   },
   "parameters": {
     "baseColor": [
-      0.095,
-      0.032,
-      0.064
+      1.0,
+      1.0,
+      1.0
     ],
     "metalness": 0.0,
     "roughness": 0.76,
-    "specularWeight": 0.06,
+    "specularWeight": 0.015,
     "ior": 1.44
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Toon/Textures/ToonEyelash_Albedo.png"
   }
 }

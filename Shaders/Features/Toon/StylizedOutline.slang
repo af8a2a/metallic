@@ -33,6 +33,59 @@ float3 computeCameraViewDir(StylizedOutlineParams p, uint2 px)
     return normalize(-rayDir);
 }
 
+// A short occlusion gradient on the *recessed* lock. Only sample actual hair,
+// since ears share the ink group and facial details can sit behind the fringe.
+bool isInkHair(uint mask)
+{
+    uint surface = mask & kToonSurfaceClassMask;
+    return ((mask >> kToonSurfaceOutlineShift) & 0xFu) == kToonOutlineGroupHairInk &&
+           (surface == kToonSurfaceClassHairBangs || surface == kToonSurfaceClassHairMain);
+}
+
+float hairOverlap(StylizedOutlineParams p, int2 px, int2 maxCoord, float zC, float mPerPx, float slope,
+                  bool fringe, out float fineStroke)
+{
+    // Match the width of the shadow to a few millimetres of hair at portrait scale.
+    // Fade sub-pixel contacts out at distance rather than expanding them across a lock.
+    float radius = (fringe ? 0.00165 : 0.0042) / mPerPx;
+    float coverage = saturate(radius);
+    static const int2 axes[4] = { int2(-1,0), int2(1,0), int2(0,-1), int2(0,1) };
+    float shade = 0.0;
+    float4 exposed = float4(0.0);
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        float side = 0.0;
+        [unroll]
+        for (int j = 1; j <= 3; ++j) {
+            int stepPx = max(1, int(round(radius * (float(j) / 3.0))));
+            int2 tap = clamp(px + axes[i] * stepPx, int2(0), maxCoord);
+            uint mask = resolveUniform(p.toonSurfaceMask).Load(int3(tap, 0));
+            bool hairTap = isInkHair(mask);
+            if (hairTap || !fringe) {
+                float depth = resolveUniform(p.sceneDepth).Load(int3(tap, 0));
+                float dz = zC - outlineRevZToLinearZ(p, depth);
+                float rise = mPerPx * float(stepPx) * slope;
+                float weight = (4.0 - float(j)) / 6.0;
+                if (hairTap) {
+                    float contact = smoothstep(0.0015, 0.007, dz - rise) * (1.0 - smoothstep(0.025, 0.045, dz));
+                    side += contact * weight;
+                }
+                // Use the reverse depth step at the same taps to measure how
+                // quickly a foreground lock gives way to the layer behind it.
+                if (!fringe) {
+                    exposed[i] += smoothstep(0.0015, 0.0055, -dz - rise) * weight;
+                }
+            }
+        }
+        shade = max(shade, side);
+    }
+    // Require a drop on opposite sides. A single silhouette keeps its full
+    // contour. Fade out the test when the three taps collapse to one pixel.
+    float paired = max(min(exposed.x, exposed.y), min(exposed.z, exposed.w));
+    fineStroke = smoothstep(0.20, 0.94, paired) * smoothstep(0.9, 2.8, radius);
+    return coverage * shade;
+}
+
 // ============================================================================
 // Distance-Adaptive Screen-Space Depth-Offset Anime Blade Rim Light
 // ============================================================================
@@ -178,6 +231,7 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     uint centerMask = resolveUniform(p.toonSurfaceMask).Load(int3(px, 0));
     uint centerGroup = (centerMask >> kToonSurfaceOutlineShift) & 0xFu;
     uint centerClass = centerMask & kToonSurfaceClassMask;
+    bool isHair = centerGroup == kToonOutlineGroupHair || centerGroup == kToonOutlineGroupHairInk;
 
     // Fast zero-overhead passthrough for photoreal scenes, background sky/studio,
     // and outline-exempt facial features (Eyes, Liner, Eyebrows, Eyelashes, Lace, EarFluff).
@@ -233,9 +287,6 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     } else if (centerGroup == kToonOutlineGroupFur) {
         groupWidthScale = 0.86;
         groupOpacityScale = 0.88;
-    } else if (centerGroup == kToonOutlineGroupHair) {
-        groupWidthScale = 1.00;
-        groupOpacityScale = 1.00;
     }
 
     float targetWidthPx = clamp(baseWidthPx * distScale * groupWidthScale, minWidthPx, maxWidthPx);
@@ -272,12 +323,23 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
 
     int2 maxCoord = int2(int(p.width) - 1, int(p.height) - 1);
 
+    float fineStroke = 0.0;
+    if (isInkHair(centerMask)) {
+        // Thin overlapping bangs transmit more of the underlying pigment.
+        // Keep the deeper, wider contact shadow on the bulk of the hair.
+        bool fringe = centerClass == kToonSurfaceClassHairBangs;
+        float3 contactTint = fringe ? float3(0.77, 0.64, 0.82) : float3(0.46, 0.49, 0.79);
+        float overlap = hairOverlap(p, int2(px), maxCoord, zC, mPerPx, tanGrazing, fringe, fineStroke);
+        color *= lerp(float3(1.0), contactTint, overlap);
+    }
+
     // ------------------------------------------------------------------------
     // 1. Evaluate Screen-Space Depth-Offset Anime Blade Rim Light (inner edge)
     // ------------------------------------------------------------------------
     float rimWeight = 0.0;
     float rimCoolRatio = 0.0;
-    if ((p.flags & kStylizedOutlineFlagRimEnabled) != 0u && hasNormal && nCValid) {
+    if (centerGroup != kToonOutlineGroupHairInk &&
+        (p.flags & kStylizedOutlineFlagRimEnabled) != 0u && hasNormal && nCValid) {
         evaluateDepthOffsetBladeRim(
             p, px, maxCoord, centerGroup, centerClass,
             zC, nC, mPerPx, tanGrazing, distRefM,
@@ -336,7 +398,7 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
                 float dz = zN - zC;
                 float stepDistPx = kDirLen[i] * float(stepMul);
                 float expectedSlopeDz = stepDistPx * mPerPx * tanGrazing * 1.50;
-                float classDepthMul = isFaceSkin ? 1.02 : (centerGroup == kToonOutlineGroupHair ? 0.82 : 0.94);
+                float classDepthMul = isFaceSkin ? 1.02 : (isHair ? 0.82 : 0.94);
                 float dThresh = max(depthThreshRel * zC * classDepthMul, expectedSlopeDz + 0.0065);
                 if (dz > dThresh) {
                     dEdge = smoothstep(dThresh, dThresh * 1.90, dz);
@@ -396,6 +458,8 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     // Give outer character silhouettes slightly fuller ink authority than interior material seams.
     float effOpacity = saturate(opacity * groupOpacityScale * lerp(0.88, 1.08, silhouetteBoost));
     float inkAlpha = saturate(crispEdge * subpixelCoverage * effOpacity);
+    // A tapered wisp becomes one tinted stroke across its entire width.
+    inkAlpha = lerp(inkAlpha, 0.31 * subpixelCoverage * opacity, fineStroke);
 
     if (inkAlpha <= 1e-4 && rimWeight <= 1e-4) {
         resolveUniform(p.outColor)[px] = float4(color, src.a);

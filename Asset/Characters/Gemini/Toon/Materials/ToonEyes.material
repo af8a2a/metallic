@@ -8,7 +8,7 @@
     "alphaMode": "opaque"
   },
   "parameters": {
-    "normalScale": 0.42,
+    "normalScale": 0.12,
     "ior": 1.38
   },
   "resources": {

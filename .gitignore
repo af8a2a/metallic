@@ -120,9 +120,11 @@ Captures/NsightGraphics/
 Captures/*.tracy
 Captures/*.png
 *.bin
-# Gemini's runtime skin and authored walk are source assets. Ozz caches are local.
+# Gemini's skin, fitted outfit and walk are source assets. Ozz caches are local.
 !/Asset/Characters/Gemini/Gemini.mcskin.bin
 !/Asset/Characters/Gemini/Toon/GeminiToonHair.mcskin.bin
+!/Asset/Characters/Gemini/Toon/GeminiToonCollar.bin
+!/Asset/Characters/Gemini/Toon/GeminiToonTrim.bin
 !/Asset/Characters/Gemini/Animations/GeminiWalk.mcanim.bin
 /Asset/Characters/Gemini/*.ozz
 /Asset/Characters/Gemini/Animations/*.ozz

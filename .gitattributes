@@ -6,6 +6,8 @@
 Asset/Characters/**/*.glb filter=lfs diff=lfs merge=lfs -text
 Asset/Characters/**/*.mgrm filter=lfs diff=lfs merge=lfs -text
 Asset/Characters/**/*.mcskin.bin filter=lfs diff=lfs merge=lfs -text
+Asset/Characters/Gemini/Toon/GeminiToonCollar.bin filter=lfs diff=lfs merge=lfs -text
+Asset/Characters/Gemini/Toon/GeminiToonTrim.bin filter=lfs diff=lfs merge=lfs -text
 Asset/Characters/**/*.png filter=lfs diff=lfs merge=lfs -text
 Asset/Characters/**/*.jpg filter=lfs diff=lfs merge=lfs -text
 

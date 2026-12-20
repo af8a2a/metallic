@@ -20,6 +20,7 @@ inline constexpr uint32_t kStylizedOutlineFlagRimEnabled = 1u << 4u;
 //   6 : Boots
 //   7 : Metallic Gilt / Gems / Pearls (fine burnished accent line)
 //   8 : Cat Ears / Tail
+//   9 : Hair with ink contours only (no screen-space rim)
 inline constexpr uint32_t kToonOutlineGroupDisabled = 0u;
 inline constexpr uint32_t kToonOutlineGroupSkin     = 1u;
 inline constexpr uint32_t kToonOutlineGroupHair     = 2u;
@@ -29,6 +30,7 @@ inline constexpr uint32_t kToonOutlineGroupStocking = 5u;
 inline constexpr uint32_t kToonOutlineGroupBoot     = 6u;
 inline constexpr uint32_t kToonOutlineGroupMetal    = 7u;
 inline constexpr uint32_t kToonOutlineGroupFur      = 8u;
+inline constexpr uint32_t kToonOutlineGroupHairInk  = 9u;
 
 struct alignas(16) StylizedOutlineParams
 {
@@ -99,6 +101,7 @@ static const uint kToonOutlineGroupStocking = 5u;
 static const uint kToonOutlineGroupBoot     = 6u;
 static const uint kToonOutlineGroupMetal    = 7u;
 static const uint kToonOutlineGroupFur      = 8u;
+static const uint kToonOutlineGroupHairInk  = 9u;
 
 struct StylizedOutlineParams
 {

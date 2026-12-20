@@ -2,8 +2,12 @@
   "version": 4,
   "sources": [
     {
+      "id": "toonFace",
+      "path": "../../../Characters/Gemini/Toon/GeminiToonFace.glb"
+    },
+    {
       "id": "main",
-      "path": "../../../Characters/Gemini/Gemini.glb"
+      "path": "../../../Characters/Gemini/Toon/GeminiToonBase.gltf"
     },
     {
       "id": "toonHair",
@@ -17,15 +21,39 @@
   "nodes": [],
   "materials": [
     {
-      "sourceId": "main",
+      "sourceId": "toonFace",
       "materialIndex": 0,
-      "sourceName": "Gemini_Skin",
+      "sourceName": "GeminiToon_Skin",
       "materialAsset": {
         "root": "../../..",
         "uri": "asset://Characters/Gemini/Toon/Materials/ToonHeadSkin.material"
       },
       "properties": {
         "toonSurfaceMask": 25
+      }
+    },
+    {
+      "sourceId": "toonFace",
+      "materialIndex": 1,
+      "sourceName": "GeminiToon_Liner",
+      "properties": {
+        "toonSurfaceMask": 11
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 0,
+      "sourceName": "Gemini_Skin",
+      "properties": {
+        "alphaMode": "MASK",
+        "alphaCutoff": 1.0,
+        "baseColorFactor": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "toonSurfaceMask": 0
       }
     },
     {
@@ -228,12 +256,16 @@
       "sourceId": "main",
       "materialIndex": 22,
       "sourceName": "Gemini_Ears",
-      "materialAsset": {
-        "root": "../../..",
-        "uri": "asset://Characters/Gemini/Toon/Materials/ToonEars.material"
-      },
       "properties": {
-        "toonSurfaceMask": 136
+        "alphaMode": "MASK",
+        "alphaCutoff": 1.0,
+        "baseColorFactor": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "toonSurfaceMask": 0
       }
     },
     {
@@ -257,7 +289,31 @@
       "materialIndex": 19,
       "sourceName": "Gemini_Liner",
       "properties": {
-        "toonSurfaceMask": 11
+        "alphaMode": "MASK",
+        "alphaCutoff": 1.0,
+        "baseColorFactor": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "toonSurfaceMask": 0
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 20,
+      "sourceName": "Gemini_Lacrimal",
+      "properties": {
+        "alphaMode": "MASK",
+        "alphaCutoff": 1.0,
+        "baseColorFactor": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "toonSurfaceMask": 0
       }
     },
     {
@@ -272,7 +328,7 @@
           1.0
         ],
         "roughnessFactor": 0.45,
-        "toonSurfaceMask": 47
+        "toonSurfaceMask": 159
       }
     },
     {
@@ -284,7 +340,7 @@
         "uri": "asset://Characters/Gemini/Toon/Materials/ToonBangs.material"
       },
       "properties": {
-        "toonSurfaceMask": 46
+        "toonSurfaceMask": 158
       }
     },
     {
@@ -296,7 +352,7 @@
         "uri": "asset://Characters/Gemini/Toon/Materials/ToonBackHair.material"
       },
       "properties": {
-        "toonSurfaceMask": 47
+        "toonSurfaceMask": 159
       }
     },
     {
@@ -332,7 +388,7 @@
         "uri": "asset://Characters/Gemini/Toon/Materials/ToonEarFluff.material"
       },
       "properties": {
-        "toonSurfaceMask": 72
+        "toonSurfaceMask": 152
       }
     },
     {
@@ -369,6 +425,18 @@
       },
       "properties": {
         "toonSurfaceMask": 11
+      }
+    },
+    {
+      "sourceId": "toonHair",
+      "materialIndex": 8,
+      "sourceName": "Toon_Ears",
+      "materialAsset": {
+        "root": "../../..",
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonEars.material"
+      },
+      "properties": {
+        "toonSurfaceMask": 152
       }
     }
   ],

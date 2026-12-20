@@ -217,67 +217,105 @@
       "meshes": [
         {
           "meshName": "Gemini_ToonBangs",
-          "vertexCount": 7620,
+          "vertexCount": 10776,
           "jointsByteOffset": 0,
-          "jointsByteLength": 60960,
-          "weightsByteOffset": 60960,
-          "weightsByteLength": 121920
+          "jointsByteLength": 86208,
+          "weightsByteOffset": 86208,
+          "weightsByteLength": 172416
         },
         {
           "meshName": "Gemini_ToonBackHair",
-          "vertexCount": 25770,
-          "jointsByteOffset": 182880,
-          "jointsByteLength": 206160,
-          "weightsByteOffset": 389040,
-          "weightsByteLength": 412320
+          "vertexCount": 53415,
+          "jointsByteOffset": 258624,
+          "jointsByteLength": 427320,
+          "weightsByteOffset": 685944,
+          "weightsByteLength": 854640
         },
         {
           "meshName": "Gemini_ToonEyebrows",
           "vertexCount": 266,
-          "jointsByteOffset": 801360,
+          "jointsByteOffset": 1540584,
           "jointsByteLength": 2128,
-          "weightsByteOffset": 803488,
+          "weightsByteOffset": 1542712,
           "weightsByteLength": 4256
         },
         {
           "meshName": "Gemini_ToonEyelashes",
           "vertexCount": 1386,
-          "jointsByteOffset": 807744,
+          "jointsByteOffset": 1546968,
           "jointsByteLength": 11088,
-          "weightsByteOffset": 818832,
+          "weightsByteOffset": 1558056,
           "weightsByteLength": 22176
         },
         {
           "meshName": "Gemini_ToonEarFluff",
-          "vertexCount": 1292,
-          "jointsByteOffset": 841008,
-          "jointsByteLength": 10336,
-          "weightsByteOffset": 851344,
-          "weightsByteLength": 20672
+          "vertexCount": 3444,
+          "jointsByteOffset": 1580232,
+          "jointsByteLength": 27552,
+          "weightsByteOffset": 1607784,
+          "weightsByteLength": 55104
         },
         {
           "meshName": "Gemini_ToonStarFrame",
           "vertexCount": 412,
-          "jointsByteOffset": 872016,
+          "jointsByteOffset": 1662888,
           "jointsByteLength": 3296,
-          "weightsByteOffset": 875312,
+          "weightsByteOffset": 1666184,
           "weightsByteLength": 6592
         },
         {
           "meshName": "Gemini_ToonPrismStar",
           "vertexCount": 72,
-          "jointsByteOffset": 881904,
+          "jointsByteOffset": 1672776,
           "jointsByteLength": 576,
-          "weightsByteOffset": 882480,
+          "weightsByteOffset": 1673352,
           "weightsByteLength": 1152
         },
         {
           "meshName": "Gemini_ToonEyes",
           "vertexCount": 19948,
-          "jointsByteOffset": 883632,
+          "jointsByteOffset": 1674504,
           "jointsByteLength": 159584,
-          "weightsByteOffset": 1043216,
+          "weightsByteOffset": 1834088,
           "weightsByteLength": 319168
+        },
+        {
+          "meshName": "Gemini_ToonEars",
+          "vertexCount": 4624,
+          "jointsByteOffset": 2153256,
+          "jointsByteLength": 36992,
+          "weightsByteOffset": 2190248,
+          "weightsByteLength": 73984
+        }
+      ]
+    },
+    {
+      "sourceId": "toonFace",
+      "skinBinary": "../../../Characters/Gemini/Gemini.mcskin.bin",
+      "meshes": [
+        {
+          "meshName": "GeminiToon_Head",
+          "vertexCount": 20375,
+          "jointsByteOffset": 4992,
+          "jointsByteLength": 163000,
+          "weightsByteOffset": 167992,
+          "weightsByteLength": 326000
+        },
+        {
+          "meshName": "GeminiToon_Liner",
+          "vertexCount": 1314,
+          "jointsByteOffset": 6667296,
+          "jointsByteLength": 10512,
+          "weightsByteOffset": 6677808,
+          "weightsByteLength": 21024
+        },
+        {
+          "meshName": "GeminiToon_Lacrimal",
+          "vertexCount": 780,
+          "jointsByteOffset": 6698832,
+          "jointsByteLength": 6240,
+          "weightsByteOffset": 6705072,
+          "weightsByteLength": 12480
         }
       ]
     }

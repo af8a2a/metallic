@@ -2,7 +2,7 @@
   "type": "Metallic.MaterialInstance",
   "version": 1,
   "definitionVersion": 1,
-  "definition": "asset://Materials/StylizedToon.materialdef",
+  "definition": "asset://Characters/Gemini/Toon/Materials/ToonVelour.materialdef",
   "features": {
     "doubleSided": true,
     "alphaMode": "opaque"

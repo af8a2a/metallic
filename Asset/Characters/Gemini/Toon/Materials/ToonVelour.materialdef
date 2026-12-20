@@ -1,0 +1,266 @@
+{
+  "type": "Metallic.MaterialDefinition",
+  "version": 1,
+  "definitionVersion": 1,
+  "implementation": "Slab.Surface",
+  "defaults": {
+    "featurePolicies": {
+      "metalness": "Auto",
+      "transmission": "Auto"
+    },
+    "features": {
+      "alphaMode": "opaque",
+      "doubleSided": false,
+      "unlit": false
+    },
+    "parameters": {
+      "alphaCutoff": 0.5,
+      "attenuationColor": [1.0, 1.0, 1.0],
+      "attenuationDistance": 0.0,
+      "baseColor": [1.0, 1.0, 1.0],
+      "diffuseTransmission": 0.0,
+      "diffuseTransmissionColor": [1.0, 1.0, 1.0],
+      "displacementCenter": 0.5,
+      "displacementMagnitude": 0.0,
+      "emission": [0.0, 0.0, 0.0],
+      "ior": 1.45,
+      "metalness": 0.0,
+      "normalScale": 0.45,
+      "occlusionStrength": 0.65,
+      "opacity": 1.0,
+      "roughness": 1.0,
+      "specularColor": [1.0, 1.0, 1.0],
+      "specularWeight": 1.0,
+      "thickness": 0.0,
+      "transmission": 0.0
+    },
+    "resources": {
+      "baseColorTexture": null,
+      "metallicRoughnessTexture": null,
+      "normalTexture": null,
+      "occlusionTexture": null,
+      "emissiveTexture": null,
+      "specularTexture": null,
+      "specularColorTexture": null,
+      "transmissionTexture": null,
+      "thicknessTexture": null,
+      "diffuseTransmissionTexture": null,
+      "diffuseTransmissionColorTexture": null,
+      "displacementTexture": null,
+      "customTexture0": null,
+      "customTexture1": null,
+      "customTexture2": null,
+      "customTexture3": null,
+      "customTexture4": null,
+      "customTexture5": null,
+      "customTexture6": null,
+      "customTexture7": null
+    },
+    "valueParameterMetadata": [
+      { "slot": 0,  "name": "Shadow Tint",          "type": "color",  "min": 0.0,  "max": 1.0 },
+      { "slot": 1,  "name": "Terminator Tint",      "type": "color",  "min": 0.0,  "max": 1.0 },
+      { "slot": 2,  "name": "Rim & Highlight Color","type": "color",  "min": 0.0,  "max": 1.0 },
+      { "slot": 3,  "name": "Stylized Mode",        "type": "scalar", "min": -1.0, "max": 1.0 },
+      { "slot": 4,  "name": "Ramp Threshold",       "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 5,  "name": "Ramp Smoothness",      "type": "scalar", "min": 0.02, "max": 0.5 },
+      { "slot": 6,  "name": "Specular Weight",      "type": "scalar", "min": 0.0,  "max": 2.0 },
+      { "slot": 7,  "name": "Rim Strength",         "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 8,  "name": "Rim Power",            "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 9,  "name": "Roughness Scale",      "type": "scalar", "min": 0.1,  "max": 2.0 },
+      { "slot": 10, "name": "AO Strength",          "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 11, "name": "Base Color Tint",      "type": "color",  "min": 0.0,  "max": 1.5 },
+      { "slot": 12, "name": "Face SDF Weight",      "type": "scalar", "min": 0.0,  "max": 1.0 },
+      { "slot": 13, "name": "Satin UV Layout",     "type": "scalar", "min": 0.0,  "max": 1.0 }
+    ],
+    "valueParameters": {
+      "0":  [0.58, 0.48, 0.66, 1.0],
+      "1":  [0.96, 0.52, 0.46, 1.0],
+      "2":  [0.96, 0.90, 1.00, 1.0],
+      "3":  [0.42, 0.42, 0.42, 0.42],
+      "4":  [0.44, 0.44, 0.44, 0.44],
+      "5":  [0.12, 0.12, 0.12, 0.12],
+      "6":  [0.45, 0.45, 0.45, 0.45],
+      "7":  [0.38, 0.38, 0.38, 0.38],
+      "8":  [0.50, 0.50, 0.50, 0.50],
+      "9":  [1.00, 1.00, 1.00, 1.00],
+      "10": [0.50, 0.50, 0.50, 0.50],
+      "11": [1.00, 1.00, 1.00, 1.00],
+      "12": [0.00, 0.00, 0.00, 0.00],
+      "13": [0.00, 0.00, 0.00, 0.00]
+    }
+  },
+  "surfaceProgram": {
+    "version": 3,
+    "nodes": {
+      "uv": { "op": "uv" },
+      "alb": {
+        "op": "textureSampleLinear",
+        "texture": "baseColor",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uv" }, 0.0]
+      },
+      "orm": {
+        "op": "textureSampleLinear",
+        "texture": "metallicRoughness",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uv" }, 0.0]
+      },
+      "ao": {
+        "op": "swizzle",
+        "components": "xxxx",
+        "args": [{ "ref": "orm" }]
+      },
+      "rawRough": {
+        "op": "swizzle",
+        "components": "yyyy",
+        "args": [{ "ref": "orm" }]
+      },
+      "pShadowTint":    { "op": "parameter", "index": 0 },
+      "pTermTint":      { "op": "parameter", "index": 1 },
+      "pRimColor":      { "op": "parameter", "index": 2 },
+      "pMode":          { "op": "parameter", "index": 3 },
+      "pThreshold":     { "op": "parameter", "index": 4 },
+      "pSmoothness":    { "op": "parameter", "index": 5 },
+      "pSpecWeight":    { "op": "parameter", "index": 6 },
+      "pRimStrength":   { "op": "parameter", "index": 7 },
+      "pRimPower":      { "op": "parameter", "index": 8 },
+      "pRoughScale":    { "op": "parameter", "index": 9 },
+      "pAoStrength":    { "op": "parameter", "index": 10 },
+      "pBaseTint":      { "op": "parameter", "index": 11 },
+      "pFaceSdfWeight": { "op": "parameter", "index": 12 },
+      "uvU": {
+        "op": "swizzle",
+        "components": "xxxx",
+        "args": [{ "ref": "uv" }]
+      },
+      "uvV": {
+        "op": "swizzle",
+        "components": "yyyy",
+        "args": [{ "ref": "uv" }]
+      },
+      "uvMirrored": {
+        "op": "vec3",
+        "args": [
+          { "op": "oneMinus", "args": [{ "ref": "uvU" }] },
+          { "ref": "uvV" },
+          0.0
+        ]
+      },
+      "sdfPosSample": {
+        "op": "textureSampleLinear",
+        "texture": "custom0",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uv" }, 0.0]
+      },
+      "sdfNegSample": {
+        "op": "textureSampleLinear",
+        "texture": "custom0",
+        "footprint": "RayCone",
+        "args": [{ "ref": "uvMirrored" }, 0.0]
+      },
+      "sdfPosX": {
+        "op": "swizzle",
+        "components": "xxxx",
+        "args": [{ "ref": "sdfPosSample" }]
+      },
+      "sdfMask": {
+        "op": "swizzle",
+        "components": "yyyy",
+        "args": [{ "ref": "sdfPosSample" }]
+      },
+      "sdfNegX": {
+        "op": "swizzle",
+        "components": "xxxx",
+        "args": [{ "ref": "sdfNegSample" }]
+      },
+      "ormB": {
+        "op": "swizzle",
+        "components": "zzzz",
+        "args": [{ "ref": "orm" }]
+      },
+      "faceSdfEffWeight": {
+        "op": "mul",
+        "args": [{ "ref": "pFaceSdfWeight" }, { "ref": "sdfMask" }]
+      },
+      "faceSdfVec3": {
+        "op": "vec3",
+        "args": [{ "ref": "sdfPosX" }, { "ref": "sdfNegX" }, { "ref": "faceSdfEffWeight" }]
+      },
+      "faceSdfPack": {
+        "op": "append",
+        "args": [{ "ref": "faceSdfVec3" }, { "ref": "ormB" }]
+      },
+      "aoFactor": {
+        "op": "mix",
+        "args": [1.0, { "ref": "ao" }, { "ref": "pAoStrength" }]
+      },
+      "tintedAlb": {
+        "op": "mul",
+        "args": [{ "ref": "alb" }, { "ref": "pBaseTint" }]
+      },
+      "u": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "uv" }] },
+      "v": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "uv" }] },
+      "centerU": { "op": "abs", "args": [{ "op": "sub", "args": [{ "ref": "u" }, 0.16666667] }] },
+      "centerV": { "op": "abs", "args": [{ "op": "sub", "args": [{ "ref": "v" }, 0.3125] }] },
+      "satin": { "op": "parameter", "index": 13 },
+      "collarIsland": { "op": "mul", "args": [{ "op": "step", "args": [{ "ref": "centerU" }, 0.05555] }, { "op": "step", "args": [{ "ref": "centerV" }, 0.0625] }] },
+      "strapIslands": { "op": "mul", "args": [{ "op": "step", "args": [0.66666667, { "ref": "u" }] }, { "op": "step", "args": [{ "ref": "v" }, 0.20] }] },
+      "collar": { "op": "mix", "args": [{ "ref": "collarIsland" }, { "ref": "strapIslands" }, { "ref": "satin" }] },
+      "front": { "op": "smoothstep", "args": [0.026, 0.054, { "ref": "centerU" }] },
+      "turn": { "op": "smoothstep", "args": [0.359, 0.375, { "ref": "v" }] },
+      "bindingU": { "op": "mix", "args": [0.05323, 0.05188, { "ref": "turn" }] },
+      "edgeDistance": { "op": "abs", "args": [{ "op": "sub", "args": [{ "ref": "centerU" }, { "ref": "bindingU" }] }] },
+      "binding": { "op": "smoothstep", "args": [0.00036, 0.00077, { "ref": "edgeDistance" }] },
+      "placket": { "op": "smoothstep", "args": [0.323, 0.325, { "ref": "v" }] },
+      "seam": { "op": "smoothstep", "args": [0.05230, 0.05303, { "ref": "centerU" }] },
+      "indigo": { "op": "mix", "args": [[0.033, 0.041, 0.152, 1.0], [0.069, 0.084, 0.297, 1.0], { "ref": "front" }] },
+      "fold": { "op": "smoothstep", "args": [0.297, 0.321, { "ref": "v" }] },
+      "shoulder": { "op": "mix", "args": [[0.058, 0.074, 0.245, 1.0], [0.022, 0.031, 0.121, 1.0], { "ref": "fold" }] },
+      "band": { "op": "smoothstep", "args": [0.322, 0.326, { "ref": "v" }] },
+      "silk": { "op": "mix", "args": [{ "ref": "shoulder" }, { "ref": "indigo" }, { "ref": "band" }] },
+      "lapel": { "op": "mix", "args": [{ "ref": "silk" }, [0.011, 0.015, 0.071, 1.0], { "ref": "seam" }] },
+      "piping": { "op": "mix", "args": [[0.93, 0.555, 0.285, 1.0], { "ref": "lapel" }, { "ref": "binding" }] },
+      "strapFade": { "op": "smoothstep", "args": [0.037, 0.161, { "ref": "v" }] },
+      "ribbon": { "op": "mix", "args": [{ "ref": "tintedAlb" }, [0.048, 0.062, 0.226, 1.0], { "op": "mul", "args": [{ "ref": "strapFade" }, 0.942] }] },
+      "fabric": { "op": "mix", "args": [{ "ref": "silk" }, { "ref": "ribbon" }, { "ref": "satin" }] },
+      "trimmed": { "op": "mix", "args": [{ "ref": "fabric" }, { "ref": "piping" }, { "ref": "placket" }] },
+      "garment": { "op": "mix", "args": [{ "ref": "tintedAlb" }, { "ref": "trimmed" }, { "ref": "collar" }] },
+      "clothSpec": { "op": "mix", "args": [{ "ref": "pSpecWeight" }, 0.085, { "ref": "collar" }] },
+      "clothRim": { "op": "mix", "args": [{ "ref": "pRimStrength" }, 0.009, { "ref": "collar" }] },
+      "clothShadow": { "op": "mix", "args": [{ "ref": "pShadowTint" }, [0.42, 0.48, 0.77, 1.0], { "ref": "collar" }] },
+      "finalBase": {
+        "op": "saturate",
+        "args": [{ "op": "mul", "args": [{ "ref": "garment" }, { "ref": "aoFactor" }] }]
+      },
+      "finalRough": {
+        "op": "clamp",
+        "args": [
+          { "op": "mul", "args": [{ "ref": "rawRough" }, { "ref": "pRoughScale" }] },
+          0.04,
+          1.0
+        ]
+      }
+    },
+    "outputs": {
+      "emissive": 0.0
+    },
+    "closure": {
+      "op": "customClosure",
+      "name": "StylizedToon",
+      "inputs": {
+        "baseColor":      { "ref": "finalBase" },
+        "shadowTint":     { "ref": "clothShadow" },
+        "terminatorTint": { "ref": "pTermTint" },
+        "rimColor":       { "ref": "pRimColor" },
+        "roughness":      { "ref": "finalRough" },
+        "stylizedMode":   { "ref": "pMode" },
+        "rampThreshold":  { "ref": "pThreshold" },
+        "rampSmoothness": { "ref": "pSmoothness" },
+        "specularWeight": { "ref": "clothSpec" },
+        "rimStrength":    { "ref": "clothRim" },
+        "rimPower":       { "ref": "pRimPower" },
+        "faceSdf":        { "ref": "faceSdfPack" }
+      }
+    }
+  }
+}
