@@ -1,0 +1,104 @@
+{
+  "version": 4,
+  "sources": [
+    {
+      "id": "tabby",
+      "path": "OrangeTabby.glb"
+    },
+    {
+      "id": "bogu",
+      "path": "BoguShelf.glb"
+    }
+  ],
+  "nodes": [
+    {
+      "sourceId": "tabby",
+      "nodeIndex": 5,
+      "sourceName": "Tabby_Portrait",
+      "localMatrix": [0.961261694, 0.0, -0.275637362, 0.0, -0.016827257, 0.998134799, -0.058683618, 0.0, 0.275123243, 0.061048534, 0.959468748, 0.0, 0.3404193, 0.2650897, 1.1848294, 1.0],
+      "camera": {
+        "type": "perspective",
+        "yfov": 0.428478331
+      }
+    }
+  ],
+  "world": {
+    "environment": {
+      "enabled": true,
+      "path": "../../LookDev/WhiteStudio02/white_studio_02_4k.exr",
+      "colorSpace": "lin_rec709",
+      "intensity": 0.36,
+      "rotationDegrees": 270.0,
+      "visible": true,
+      "sun": {
+        "enabled": false
+      }
+    },
+    "lighting": {
+      "exposureEV100": 0.0,
+      "autoExposure": {
+        "enabled": false,
+        "compensation": 0.0
+      },
+      "lights": [
+        {
+          "type": "spot",
+          "name": "Warm rim",
+          "position": [0.17, 0.46, -0.27],
+          "direction": [-0.3409, -0.45455, 0.8226],
+          "color": [1.0, 0.82, 0.64],
+          "intensity": 0.33,
+          "intensityUnit": "candela",
+          "range": 2.0,
+          "innerConeAngle": 0.55,
+          "outerConeAngle": 0.98,
+          "enabled": true
+        }
+      ],
+      "rectLights": [
+        {
+          "name": "North window",
+          "position": [-0.38, 0.64, 0.58],
+          "direction": [0.548, -0.549, -0.633],
+          "color": [1.0, 0.935, 0.87],
+          "width": 0.59,
+          "height": 0.62,
+          "luminance": 7.5,
+          "range": 2.7,
+          "enabled": true
+        },
+        {
+          "name": "Bounce",
+          "position": [0.59, 0.43, 0.55],
+          "direction": [-0.736, -0.234, -0.635],
+          "color": [0.92, 0.95, 1.0],
+          "width": 0.56,
+          "height": 0.34,
+          "luminance": 1.57,
+          "range": 2.7,
+          "enabled": true
+        },
+        {
+          "name": "Study window",
+          "position": [-1.182944, 0.805, 1.442469],
+          "direction": [0.51, -0.49, -0.7071],
+          "color": [1.0, 0.885, 0.766],
+          "width": 0.93,
+          "height": 1.43,
+          "luminance": 3.16,
+          "range": 4.86,
+          "enabled": true
+        }
+      ]
+    },
+    "grooms": [
+      {
+        "id": 1,
+        "name": "Tabby short coat",
+        "assetPath": "Groom/CoatDense.strands.json",
+        "attachedRenderNode": 0,
+        "visible": true
+      }
+    ]
+  }
+}

@@ -162,6 +162,10 @@ cmake --build --preset metallic-full
 # 启动 6 类 Chiang 物理发质库
 .\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'groom-hair-library')
 
+# 橘猫与博古架 · 高阶短毛材质展台（首次拉取模型和毛束）
+python Tools/FetchOrangeTabby.py
+.\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'groom-orange-tabby')
+
 # 启动 Sponza 实时 GI vs 路径追踪对比展台
 .\scripts\RunMetallic.ps1 -Target LookDev -Preset metallic-relwithdebinfo -ProgramArguments @('--sample', 'sponza-gi-compare')
 
@@ -174,6 +178,8 @@ cmake --build --preset metallic-full
 # 启动 4x4 km Ancient Rift Valley PCG 峡谷与动态云影（可在 Runtime Settings -> CloudView 调节风速风向）
 .\scripts\RunMetallic.ps1 -Target MetallicPCGWorld -Preset metallic-relwithdebinfo -ExecutablePath 'Source/LookDev.exe' -ProgramArguments @('--sample', 'gpu-driven-ancient-rift-valley-4x4-daylight')
 ```
+
+[橘猫展台说明](Asset/Characters/OrangeTabby/README.md) 包含博古架五机位、素色棚景和毛发对比用例。[GitHub Release](https://github.com/af8a2a/metallic/releases/tag/orange-tabby-v2) 提供运行包和可编辑的 Blender 工程。
 
 无界面离线复现 1080p Showcase 截图或查询全部内置样例：
 

@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "sample": "shell-fur-blend-lookdev",
+  "scene": "Asset/Characters/OrangeTabby/OrangeTabbyShell.metallic_scene.json",
+  "resolution": [ 1800, 1440 ],
+  "frames": 12,
+  "warmup": 3,
+  "fps": 30,
+  "clock": "fixed",
+  "orbitDegrees": 0,
+  "settings": {
+    "FurBlend.autoAttachPrimaryMesh": false,
+    "FurBlend.overrideParameters": false,
+    "FurBlend.enableAdaptiveLod": false,
+    "FurBlend.alphaScale": 0.6,
+    "FurBlend.envIntensity": 2.35,
+    "FurBlend.enableProxySimplification": false,
+    "FurBlend.enableNormalConeCull": false,
+    "FurBlend.enableHzbCull": false
+  },
+  "saveFrames": [ 5, 11 ],
+  "camera": {
+    "eye": [ 0.188497, 0.315505, 0.752424 ],
+    "center": [ 0.0059, 0.284, 0.094 ],
+    "up": [ 0, 1, 0 ],
+    "fovDegrees": 14.65,
+    "projection": "perspective",
+    "znear": 0.01,
+    "zfar": 20
+  },
+  "cameraKeys": [
+    {
+      "frame": 0,
+      "camera": {
+        "eye": [ 0.188497, 0.315505, 0.752424 ],
+        "center": [ 0.0059, 0.284, 0.094 ],
+        "up": [ 0, 1, 0 ],
+        "fovDegrees": 14.65,
+        "projection": "perspective",
+        "znear": 0.01,
+        "zfar": 20
+      }
+    },
+    {
+      "frame": 6,
+      "cut": true,
+      "camera": {
+        "eye": [ 0.3589, 0.315712, 1.132548 ],
+        "center": [
+          0.033,
+          0.181,
+          -0.004
+        ],
+        "up": [ 0, 1, 0 ],
+        "fovDegrees": 22
+      }
+    }
+  ]
+}
