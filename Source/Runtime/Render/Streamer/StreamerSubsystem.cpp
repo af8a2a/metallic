@@ -460,20 +460,20 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         // A TLAS retains addresses into BLAS and backend dependencies owned by the scene snapshot.
         // External recordings also need that ownership until commands retire.
         const auto result = context.commandBuffer().retainResource(prepared.snapshot->pathTraceResources);
-        if (!result) { return result; }
+        if (!result) { log = "Failed to retain scene path-trace resources"; return result; }
     }
     if (prepared.geometry) {
         const auto result = context.commandBuffer().retainResource(prepared.geometry);
-        if (!result) { return result; }
+        if (!result) { log = "Failed to retain streamed geometry"; return result; }
     }
     if (prepared.image) {
         const auto result = prepared.image->upload(context.commandBuffer());
-        if (!result) { return result; }
+        if (!result) { log = "Failed to upload streamed image"; return result; }
         if (auto* frame = metallic::render::RenderFrameContext::from(context.commandBuffer())) { frame->retain(prepared.image); }
     }
     if (prepared.geometry) {
         auto* gpuScene = context.subsystem<GPUSceneSubsystem>();
-        if (!gpuScene) { return makeError(Error::InvalidArgument); }
+        if (!gpuScene) { log = "Geometry streaming requires GPUSceneSubsystem"; return makeError(Error::InvalidArgument); }
         auto& stream = *prepared.geometry;
         auto& state = *prepared.state;
         const auto& regions = state.regionSelection;
@@ -500,7 +500,7 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         prepared.geometryOwnerMask.assign(std::max<size_t>(gpuScene->instances().size(), 1), 0);
         prepared.mappedInstanceCount = 0;
         {
-            if (!scene) { return makeError(Error::InvalidArgument); }
+            if (!scene) { log = "Geometry streaming requires a source scene"; return makeError(Error::InvalidArgument); }
             for (size_t i = 0; i < renderNodes.size(); ++i) {
                 const auto local = stream.asset().instances()[i].renderNodeIndex;
                 renderNodes[i] = local;
@@ -525,7 +525,7 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         }
         preparePhase.next("Stream GPUScene mapping sync");
         auto result = stream.syncGPUSceneInstanceMapping(mapping, prepareWork);
-        if (!result) { return result; }
+        if (!result) { log = "Failed to sync GPUScene instance mapping"; return result; }
         preparePhase.next("Stream GPUScene binding");
         Buffer* gpuSceneInstances = gpuScene->globalBufferViews().instances.buffer;
         preparePhase.work("descriptorBindings", gpuSceneInstances != nullptr ? 1u : 0u);
@@ -534,7 +534,7 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         // Standalone path-resolved graphs may not publish GPUScene buffers;
         // passing nullptr clears the handle so TLAS generation uses software coverage.
         result = stream.bindGPUSceneInstances(gpuSceneInstances);
-        if (!result) { return result; }
+        if (!result) { log = "Failed to bind GPUScene instances"; return result; }
         preparePhase.end();
         if (!prepareRecorder.sections.empty()) { context.publishCpuProfile(prepareRecorder.sections); }
         auto scope = context.profileScope("Stream Begin");
@@ -543,7 +543,7 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
             return flush(context.commandBuffer(), [&](const char* name) { upload.next(name); });
         });
         context.publishCpuProfile(stream.beginFrameCpuProfile().sections);
-        if (!result) { return result; }
+        if (!result) { if (log.empty()) { log = "MeshletStreamRuntime cmdBeginFrame failed"; } return result; }
         if (context.debugEnabled()) { debugFrameStreams_.insert(prepared.geometry.get()); }
         if (auto* frame = metallic::render::RenderFrameContext::from(context.commandBuffer())) { frame->retain(prepared.geometry); }
     }
@@ -564,13 +564,13 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
                         &entry->second.captureDemand);
                 }
                 context.publishCpuProfile(profiler.sections);
-                if (!result) { textureFrames_.erase(entry); return result; }
+                if (!result) { log = "Failed to begin texture streaming"; textureFrames_.erase(entry); return result; }
             }
             prepared.textureFeedback = entry->second.feedback;
             prepared.textureFeedbackEnabled = entry->second.captureDemand;
         }
         const auto result = resources->uploadMaterialTextures(context.commandBuffer());
-        if (!result) { return result; }
+        if (!result) { log = "Failed to upload scene material textures"; return result; }
         // Scene begin precedes describeSceneView; allocation settings come from
         // the pass properties here, while traversal receives its resolved view.
         if (prepared.geometry && context.properties().value("rtTessellation", false)) {

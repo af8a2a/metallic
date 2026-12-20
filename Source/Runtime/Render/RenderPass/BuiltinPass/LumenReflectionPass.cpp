@@ -1280,7 +1280,11 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             .queueAccess = optionEnabled("asyncCompute") ? QueueAccessBits::Graphics | QueueAccessBits::Compute : QueueAccessBits::Graphics,
         };
         auto result = history_.ensureTexture(kHistoryNames[index], desc, TextureViewDesc{.format = desc.format});
-        if (!result) { return result; }
+        if (!result) {
+            spdlog::error("LumenReflectionPass failed to ensure history texture '{}' ({}x{}): {}",
+                kHistoryNames[index], content.width, content.height, resultToString(result));
+            return result;
+        }
     }
     const auto currentLighting = history_.texture(kHistoryNames[0], HistorySlot::Current);
     const auto currentDepth = history_.texture(kHistoryNames[1], HistorySlot::Current);
@@ -1638,9 +1642,16 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
         const uint32_t traceTilesX = (groupsX + 1u) / 2u;
         const uint32_t traceTilesY = (groupsY + 1u) / 2u;
         const uint32_t requiredFastWords = 3u + (half ? (traceTilesX * traceTilesY) : 0u);
-        if (auto r = ensureFastStateBuffer(requiredFastWords); !r) { return r; }
+        if (auto r = ensureFastStateBuffer(requiredFastWords); !r) {
+            spdlog::error("LumenReflectionPass fastHardwarePath ensureFastStateBuffer({}) failed: {}",
+                requiredFastWords, resultToString(r));
+            return r;
+        }
         const auto& fastBuf = fastState_;
-        if (auto r = commands.retainResource(fastBuf); !r) { return r; }
+        if (auto r = commands.retainResource(fastBuf); !r) {
+            spdlog::error("LumenReflectionPass fastHardwarePath retainResource(fastState) failed: {}", resultToString(r));
+            return r;
+        }
         auto fastCtrl = fastStateControl_;
         const bool previousFastZeroed = fastCtrl->zeroed;
         RenderFrameContext* fastFrame = RenderFrameContext::from(commands);
@@ -1651,7 +1662,10 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             !fastCtrl->lastAcceptedCompletion.isCancelled() &&
             !fastCtrl->lastAcceptedCompletion.isComplete() &&
             !fastCtrl->lastAcceptedCompletion.sameSubmission(fastCompletion)) {
-            if (auto r = addCommandDependency(commands, fastCtrl->lastAcceptedCompletion); !r) { return r; }
+            if (auto r = addCommandDependency(commands, fastCtrl->lastAcceptedCompletion); !r) {
+                spdlog::error("LumenReflectionPass fastHardwarePath addCommandDependency failed: {}", resultToString(r));
+                return r;
+            }
         }
         auto fastTx = std::make_shared<SubmissionTransaction>(
             [fastCtrl, fastCompletion]() {
@@ -1660,10 +1674,16 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             [fastCtrl, previousFastZeroed]() {
                 fastCtrl->zeroed = previousFastZeroed;
             });
-        if (auto r = commands.addSubmissionTransaction(fastTx); !r) { return r; }
+        if (auto r = commands.addSubmissionTransaction(fastTx); !r) {
+            spdlog::error("LumenReflectionPass fastHardwarePath addSubmissionTransaction failed: {}", resultToString(r));
+            return r;
+        }
         const bool needFastInit = !previousFastZeroed || fastFrameGen == 1u;
         auto fastSlice = fastBuf->slice();
-        if (!fastSlice) { return makeError(fastSlice.error()); }
+        if (!fastSlice) {
+            spdlog::error("LumenReflectionPass fastHardwarePath fastState slice failed: {}", resultToString(fastSlice));
+            return makeError(fastSlice.error());
+        }
         std::vector<RenderGraphBufferImport> bufferImports{
             {"reflectionFastState", *fastSlice, Access::BufferStorageReadWrite},
         };
@@ -1703,7 +1723,10 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
             .outputCurrentLighting = temporalParams.currentLighting,
             .outputCurrentDepth = temporalParams.currentDepth,
         }, kLumenReflectionScheduleABI);
-        if (!fastSchedule) { return makeError(fastSchedule.error()); }
+        if (!fastSchedule) {
+            spdlog::error("LumenReflectionPass fastHardwarePath encode(fastSchedule) failed: {}", resultToString(fastSchedule));
+            return makeError(fastSchedule.error());
+        }
 
         const LumenReflectionTiledParams resolveTiledParams{
             parameters, work("reflectionActiveTiles"), ShaderBuffer{}, workCountsHandle, ShaderBuffer{},
@@ -1852,6 +1875,10 @@ Result<> LumenReflectionPass::execute(RenderGraphExecutionContext& context)
                 [&](CommandBuffer& cmd) { return indirectFast(bilateral_, *encodedBilateralTiled, 0u, cmd); }},
         });
         result = context.executeStages(stages, bufferImports, textures);
+        if (!result) {
+            spdlog::error("LumenReflectionPass fastHardwarePath executeStages failed (stages={}, historyValid={}, screenHistoryFromGraph={}, needFastInit={}): {}",
+                stages.size(), historyValid, screenHistoryFromGraph, needFastInit, resultToString(result));
+        }
         if (result && needFastInit) {
             fastCtrl->zeroed = true;
         }

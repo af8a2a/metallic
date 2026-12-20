@@ -1802,8 +1802,15 @@ Result<> RenderGraphExecutor::Impl::executeNode(CommandBuffer& commandBuffer, Co
     const bool firstFeature = featureReservation != firstFeatureReservations.end() && bool(featureReservation->second);
     if (firstFeature) { device->logMemoryBudget("before first external feature"); }
     std::string streamingLog;
+    std::string_view activePhase = "execute";
+    size_t phaseSectionCount = lastExecutionStats.nodes[nodeIndex].sections.size();
+    const auto beginPhase = [&](std::string_view phase) {
+        activePhase = phase;
+        phaseSectionCount = lastExecutionStats.nodes[nodeIndex].sections.size();
+    };
     Result<> result;
     if (upload && node.preparedScene) {
+        beginPhase("Streamer prepare");
         profiling::SchedulingPhase diagnostic(&profiling::SchedulingMetrics::scenePrepareNs);
         auto scope = context.profileScope("Streamer prepare");
         MeshletStreamFrameDesc view;
@@ -1816,6 +1823,7 @@ Result<> RenderGraphExecutor::Impl::executeNode(CommandBuffer& commandBuffer, Co
     }
     const bool sceneReady = !node.preparedScene || node.preparedScene->ready;
     if (result && sceneReady) {
+        beginPhase("prepareExecution");
         profiling::SchedulingPhase diagnostic(&profiling::SchedulingMetrics::prepareNs);
         const auto begin = workerIntervals ? RenderGraphLogClock::now() : RenderGraphLogClock::time_point{};
         result = node.pass->prepareExecution(context);
@@ -1824,6 +1832,7 @@ Result<> RenderGraphExecutor::Impl::executeNode(CommandBuffer& commandBuffer, Co
         }
     }
     if (result && sceneReady && upload && node.preparedScene && node.preparedScene->geometry) {
+        beginPhase("Streamer traversal");
         profiling::SchedulingPhase diagnostic(&profiling::SchedulingMetrics::scenePrepareNs);
         MeshletStreamFrameDesc view;
         node.pass->describeSceneView(context, view);
@@ -1831,6 +1840,7 @@ Result<> RenderGraphExecutor::Impl::executeNode(CommandBuffer& commandBuffer, Co
             [&](std::string_view point) { node.pass->sceneTraversalCheckpoint(context, point); });
     }
     if (result && sceneReady) {
+        beginPhase("execute");
         profiling::SchedulingPhase diagnostic(&profiling::SchedulingMetrics::serialExecuteNs);
         const auto begin = workerIntervals ? RenderGraphLogClock::now() : RenderGraphLogClock::time_point{};
         {
@@ -1838,6 +1848,7 @@ Result<> RenderGraphExecutor::Impl::executeNode(CommandBuffer& commandBuffer, Co
             result = node.pass->execute(context);
         }
         if (result && outTemporalPublications != nullptr) {
+            beginPhase("temporalPublications");
             result = collectTemporalPublications(context.commandBuffer(), context, node, *outTemporalPublications);
         }
         if (workerIntervals) {
@@ -1845,6 +1856,7 @@ Result<> RenderGraphExecutor::Impl::executeNode(CommandBuffer& commandBuffer, Co
         }
     }
     if (result && sceneReady && upload && node.preparedScene) {
+        beginPhase("Streamer end");
         result = upload->recordSceneEnd(*node.preparedScene, context, submitReadback);
     }
     if (firstFeature) {
@@ -1853,8 +1865,10 @@ Result<> RenderGraphExecutor::Impl::executeNode(CommandBuffer& commandBuffer, Co
     }
     if (!result) {
         const auto& sections = lastExecutionStats.nodes[nodeIndex].sections;
+        const std::string_view location = sections.size() > phaseSectionCount
+            ? std::string_view(sections.back().name) : activePhase;
         spdlog::error("[RenderGraph] Pass '{}' ({}) failed in '{}': {}", node.name, node.type,
-            sections.empty() ? std::string_view("execute") : std::string_view(sections.back().name), resultToString(result));
+            location, resultToString(result));
         if (!streamingLog.empty()) { spdlog::error("[Streamer] {}", streamingLog); }
     }
     if (result && upload != nullptr) {
