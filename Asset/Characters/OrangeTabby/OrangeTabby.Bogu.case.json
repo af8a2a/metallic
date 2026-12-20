@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "sample": "groom-realtime-strands",
+  "scene": "Asset/Characters/OrangeTabby/OrangeTabbyBogu.metallic_scene.json",
+  "resolution": [1920, 1536],
+  "frames": 60,
+  "warmup": 4,
+  "fps": 30,
+  "clock": "fixed",
+  "orbitDegrees": 0,
+  "settings": {
+    "SimGuides.wind": [0, 0, 0],
+    "SimGuides.windTurbulence": 0,
+    "SimGuides.gravity": [0, 0, 0],
+    "SimGuides.autoHeadColliders": false,
+    "InterpStrands.autoHeadColliders": false,
+    "InterpStrands.clumpScale": 0,
+    "SkinSSS.sssStrength": 0,
+    "Strands.temporalJitter": true,
+    "Fiber.envIntensity": 0.7,
+    "Fiber.strandVariation": 0.24,
+    "Fiber.envSpecularScale": 0.72,
+    "Fiber.sceneLightScale": 0.98,
+    "Fiber.envMultiScatterScale": 0.79,
+    "SkinSSS.headSelfShadow": 0.0,
+    "SkinSSS.hairOnOpaqueShadow": 0.0,
+    "SkinSSS.contactShadowStrength": 0.26
+  },
+  "saveFrames": [11, 23, 35, 47, 59],
+  "cameraKeys": [
+    {
+      "frame": 0,
+      "camera": {
+        "eye": [-0.0562345, 0.3152036, 3.0881663],
+        "center": [-0.3208938, 0.172, 0.0630964],
+        "up": [0, 1, 0],
+        "fovDegrees": 29.65,
+        "projection": "perspective",
+        "znear": 0.01,
+        "zfar": 20.0
+      }
+    },
+    {
+      "frame": 12,
+      "cut": true,
+      "camera": {
+        "eye": [1.9378069, 0.2692886, 3.4117579],
+        "center": [-0.3208938, -0.141, 0.0630964],
+        "fovDegrees": 32.5
+      }
+    },
+    {
+      "frame": 24,
+      "cut": true,
+      "camera": {
+        "eye": [0.3404193, 0.2650897, 1.1848294],
+        "center": [0.0020177, 0.19, 0.0046828],
+        "fovDegrees": 24.55
+      }
+    },
+    {
+      "frame": 36,
+      "cut": true,
+      "camera": {
+        "eye": [0.188497, 0.315505, 0.752424],
+        "center": [0.0059, 0.284, 0.094],
+        "fovDegrees": 14.65
+      }
+    },
+    {
+      "frame": 48,
+      "cut": true,
+      "camera": {
+        "eye": [0.462, 0.346, 0.393],
+        "center": [0.031, 0.283, 0.105],
+        "fovDegrees": 13.2
+      }
+    }
+  ]
+}

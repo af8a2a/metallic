@@ -98,6 +98,15 @@ Asset/SuperSponza/
 Asset/MiniZorah/
 Asset/Caldera/*
 Asset/ZorahFull/*
+# Orange Tabby v2 binaries are installed by Tools/FetchOrangeTabby.py.
+/Asset/Characters/OrangeTabby/OrangeTabby.glb
+/Asset/Characters/OrangeTabby/BoguShelf.glb
+/Asset/Characters/OrangeTabby/TabbyStudio.glb
+/Asset/Characters/OrangeTabby/Groom/Coat.mgrm
+/Asset/Characters/OrangeTabby/Groom/CoatDense.mgrm
+/Asset/Characters/OrangeTabby/GroomFlow.png
+/Asset/Characters/OrangeTabby/GroomMask.png
+/Asset/Characters/OrangeTabby/GroomTint.jpg
 # Local-only high-quality reconstructed character test assets (excluded from source control and CI)
 Asset/LookDev/GroomShowcase/Candidates/SkyrimAnnie/
 Asset/LookDev/GroomShowcase/LocalCharacters/*
