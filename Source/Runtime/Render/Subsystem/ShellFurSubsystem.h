@@ -121,6 +121,11 @@ public:
     const ShellFurSnapshot& snapshot() const { return snapshot_; }
     const std::string& lastLog() const { return lastLog_; }
     const ShellFurDynamicsState* dynamicsState(uint32_t instanceId) const;
+    float proxyBiasLocal(uint32_t instanceId) const
+    {
+        const auto it = instanceProxyBiasLocal_.find(instanceId);
+        return it != instanceProxyBiasLocal_.end() ? it->second : 0.0f;
+    }
     ShellFurGPUStats readLastGpuStats() const;
 
     void setDeferredOverdrawBuffer(std::shared_ptr<Buffer> buffer, uint32_t width, uint32_t height)

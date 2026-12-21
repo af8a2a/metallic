@@ -645,7 +645,7 @@ public:
                     require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
                 }
                 if (auto* dev = preview.device()) {
-                    dev->waitIdle();
+                    require(bool(dev->waitIdle()), "Device waitIdle failed");
                 }
 
                 const auto* furSub = preview.subsystemHost()->get<ShellFurSubsystem>();
@@ -736,7 +736,7 @@ public:
                             std::string("M2 LOD benchmark render failed: ") + preview.lastLog());
                 }
                 if (auto* dev = preview.device()) {
-                    dev->waitIdle();
+                    require(bool(dev->waitIdle()), "Device waitIdle failed");
                 }
 
                 LodPerfSample out{};
@@ -995,6 +995,7 @@ public:
                     node->properties["proxyMaxError"] = 0.015f;
                     node->properties["enableNormalConeCull"] = enableNormalCone;
                     node->properties["enableHzbCull"] = enableHzb;
+                    node->properties["useIndirectPreCull"] = (enableProxy || enableNormalCone || enableHzb);
                 }
                 // Collect GPU stats on FurVis on the last frame only? Keeping collectGpuStats=false during timed frames
                 // avoids extra readback transfer barriers skewing GPU timing, then run 1 final frame with collectGpuStats=true!
@@ -1031,7 +1032,7 @@ public:
                     }
                 }
                 if (auto* dev = preview.device()) {
-                    dev->waitIdle();
+                    require(bool(dev->waitIdle()), "Device waitIdle failed");
                 }
                 if (auto completed = preview.collectCompletedGpuExecutionStats(); completed) {
                     for (const auto& st : *completed) {
@@ -1077,7 +1078,7 @@ public:
                             std::string("M2.5 stats frame failed: ") + preview.lastLog());
                 }
                 if (auto* dev = preview.device()) {
-                    dev->waitIdle();
+                    require(bool(dev->waitIdle()), "Device waitIdle failed");
                 }
 
                 const auto* furSub = preview.subsystemHost()->get<ShellFurSubsystem>();
@@ -1123,12 +1124,12 @@ public:
                     "Proxy simplification did not reduce 88K mesh to <=18K triangles: got " +
                     std::to_string(opt720.proxyTris));
 
-            // Verify Normal-Cone Backface Culling & Previous-Frame HZB Occlusion Culling actively reject clusters on GPU.
+            // Verify Normal-Cone Backface Culling & Current-Frame OpaqueDepth HZB Occlusion Culling actively reject clusters on GPU.
             require(cull720.stats.normalConeCulledClusters > 50u,
                     "Expected Normal-Cone culling to reject >50 back-facing clusters, got " +
                     std::to_string(cull720.stats.normalConeCulledClusters));
-            require(cull720.stats.hzbCulledClusters > 20u,
-                    "Expected Previous-Frame HZB culling to reject >20 occluded clusters, got " +
+            require(cull720.stats.hzbCulledClusters >= 15u,
+                    "Expected Current-Frame HZB culling to reject >=15 fully occluded clusters, got " +
                     std::to_string(cull720.stats.hzbCulledClusters));
             require(opt720.stats.normalConeCulledClusters > 10u,
                     "Expected Normal-Cone culling active on proxy meshlets");
@@ -1217,11 +1218,220 @@ public:
     }
 };
 
+class ShellFurProxyIndirectAndDeferredRegressionTest final : public RHITest {
+public:
+    ShellFurProxyIndirectAndDeferredRegressionTest()
+    {
+        name = "shell_fur_proxy_indirect_and_deferred_regression";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& msg) {
+                if (!ok) { throw std::runtime_error(msg); }
+            };
+
+            constexpr uint32_t kWidth = 640;
+            constexpr uint32_t kHeight = 480;
+
+            struct RunOutput {
+                uint32_t sourceTris = 0;
+                uint32_t proxyTris = 0;
+                float proxyBiasLocal = 0.0f;
+                ShellFurGPUStats gpuStats{};
+                ShellFurOverdrawStats deferredOverdraw{};
+                ShellFurOverdrawStats blendOverdraw{};
+                double leftMeanLuma = 0.0;
+                double rightMeanLuma = 0.0;
+                std::vector<uint8_t> rgba;
+            };
+
+            auto runVariant = [&](bool enableProxy, float proxyMaxError, bool useIndirect,
+                                  const char* debugView, bool collectOverdraw) -> RunOutput {
+                std::string log;
+                RenderSampleLoadResult sample;
+                require(loadBuiltInRenderSample("shell-fur-compare-lookdev", sample, log),
+                        "Load shell-fur-compare-lookdev failed: " + log);
+                if (auto* vb = sample.graph.findNode("VBuffer")) {
+                    vb->properties["camera"]["eye"] = nlohmann::json::array({0.0f, 1.05f, 2.55f});
+                    vb->properties["camera"]["center"] = nlohmann::json::array({-0.04f, 1.02f, -0.05f});
+                }
+                for (const char* nodeName : {"FurVis", "FurBlend"}) {
+                    auto* node = sample.graph.findNode(nodeName);
+                    require(node != nullptr, std::string("Missing graph node ") + nodeName);
+                    node->properties["shellCount"] = 28;
+                    node->properties["furLength"] = 0.060f;
+                    node->properties["enableAdaptiveLod"] = true;
+                    node->properties["enableFins"] = true;
+                    node->properties["enableProxySimplification"] = enableProxy;
+                    node->properties["proxyTargetTriangles"] = 16000;
+                    node->properties["proxyMaxError"] = proxyMaxError;
+                    node->properties["enableNormalConeCull"] = true;
+                    node->properties["enableHzbCull"] = true;
+                    node->properties["useIndirectPreCull"] = useIndirect;
+                    node->properties["collectOverdrawStats"] = collectOverdraw;
+                    node->properties["debugView"] = debugView;
+                }
+                if (auto* fv = sample.graph.findNode("FurVis")) {
+                    fv->properties["collectGpuStats"] = true;
+                }
+                if (auto* fl = sample.graph.findNode("FurLit")) {
+                    fl->properties["debugView"] = debugView;
+                }
+
+                scene::SceneDocument doc;
+                require(doc.load(sample.desc.scenePath), "Failed to load scene: " + sample.desc.scenePath);
+
+                RenderGraphPreviewRenderer preview;
+                require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                            {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
+                        "Initialize preview failed for proxy/indirect/deferred regression");
+                preview.setRawReadbackEnabled(true);
+                preview.bindRuntimeScene(&doc);
+                preview.setEnvironment(doc.environment());
+                preview.setWorldEnvironment(doc.worldEnvironment());
+                preview.setLighting(doc.lighting());
+
+                for (int f = 0; f < 4; ++f) {
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, sample.desc.previewOutput)),
+                            std::string("Render failed: ") + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                }
+                if (auto* dev = preview.device()) {
+                    require(bool(dev->waitIdle()), "Device waitIdle failed");
+                }
+
+                const auto* furSub = preview.subsystemHost()->get<ShellFurSubsystem>();
+                require(furSub != nullptr && furSub->snapshot().valid(), "ShellFurSubsystem snapshot invalid");
+
+                RunOutput out{};
+                out.sourceTris = furSub->snapshot().sourceTriangleCount;
+                out.proxyTris = furSub->snapshot().proxyTriangleCount;
+                out.proxyBiasLocal = furSub->proxyBiasLocal(1u);
+                out.gpuStats = furSub->readLastGpuStats();
+                out.deferredOverdraw = furSub->lastDeferredOverdrawStats();
+                out.blendOverdraw = furSub->lastBlendOverdrawStats();
+
+                const auto& rawBytes = preview.readbackBytes();
+                require(rawBytes.size() == size_t(kWidth) * kHeight * 4u, "Unexpected RGBA8 readback size");
+                const auto* bytes = reinterpret_cast<const uint8_t*>(rawBytes.data());
+                out.rgba.assign(bytes, bytes + rawBytes.size());
+
+                double leftSum = 0.0;
+                double rightSum = 0.0;
+                const uint32_t halfW = kWidth / 2u;
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    for (uint32_t x = 0; x < kWidth; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        const double l = (0.2126 * bytes[i + 0] + 0.7152 * bytes[i + 1] + 0.0722 * bytes[i + 2]) / 255.0;
+                        if (x < halfW) { leftSum += l; }
+                        else { rightSum += l; }
+                    }
+                }
+                const double halfPixels = double(halfW) * double(kHeight);
+                out.leftMeanLuma = leftSum / halfPixels;
+                out.rightMeanLuma = rightSum / halfPixels;
+                return out;
+            };
+
+            auto halfMeanAbsDiff = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, bool rightHalf) {
+                const uint32_t halfW = kWidth / 2u;
+                const uint32_t xBegin = rightHalf ? halfW : 0u;
+                const uint32_t xEnd = rightHalf ? kWidth : halfW;
+                double sum = 0.0;
+                size_t count = 0u;
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    for (uint32_t x = xBegin; x < xEnd; ++x) {
+                        const size_t i = (size_t(y) * kWidth + x) * 4u;
+                        sum += (std::abs(int(a[i + 0]) - int(b[i + 0])) +
+                                std::abs(int(a[i + 1]) - int(b[i + 1])) +
+                                std::abs(int(a[i + 2]) - int(b[i + 2]))) / (3.0 * 255.0);
+                        ++count;
+                    }
+                }
+                return count > 0u ? sum / double(count) : 1.0;
+            };
+
+            // 1. Full-res Indirect vs 16K Biased Proxy Indirect vs 16K Direct (Task->Mesh)
+            const RunOutput fullIndirect  = runVariant(false, 0.015f, true,  "shaded", false);
+            const RunOutput proxyIndirect = runVariant(true,  0.015f, true,  "shaded", true);
+            const RunOutput proxyDirect   = runVariant(true,  0.015f, false, "shaded", true);
+            const RunOutput overdrawHeat  = runVariant(true,  0.015f, true,  "overdraw", true);
+
+            // A. Verify Proxy anti-penetration normal bias contract & visual parity vs full-res.
+            require(fullIndirect.proxyTris == fullIndirect.sourceTris && fullIndirect.proxyBiasLocal == 0.0f,
+                    "Expected zero proxyBiasLocal when proxy simplification is disabled, got " +
+                    std::to_string(fullIndirect.proxyBiasLocal));
+            require(proxyIndirect.proxyTris <= 18000u && proxyIndirect.proxyTris < fullIndirect.sourceTris / 4u,
+                    "Expected 16K proxy simplification to reduce triangles >4x");
+            require(proxyIndirect.proxyBiasLocal > 1e-5f && proxyIndirect.proxyBiasLocal <= 0.060f * 0.15f + 1e-6f,
+                    "Expected positive bounded proxyBiasLocal on simplified proxy, got " +
+                    std::to_string(proxyIndirect.proxyBiasLocal));
+
+            const double proxyDiffDeferred = halfMeanAbsDiff(fullIndirect.rgba, proxyIndirect.rgba, false);
+            const double proxyDiffBlend    = halfMeanAbsDiff(fullIndirect.rgba, proxyIndirect.rgba, true);
+            require(proxyDiffDeferred < 0.04 && proxyDiffBlend < 0.04,
+                    "Biased 16K proxy diverged from full-res reference: deferredDiff=" +
+                    std::to_string(proxyDiffDeferred) + ", blendDiff=" + std::to_string(proxyDiffBlend));
+
+            // B. Verify Compute Pre-Cull + Indirect Mesh Draw parity vs Direct Task->Mesh on BOTH Deferred & Blend.
+            require(proxyIndirect.gpuStats.emittedShellMeshGroups > 0u,
+                    "Indirect Pre-Cull emitted zero shell mesh groups");
+            require(proxyIndirect.gpuStats.normalConeCulledClusters > 10u,
+                    "Indirect Pre-Cull did not cull back-facing normal-cone clusters");
+            const double indirectDiffDeferred = halfMeanAbsDiff(proxyIndirect.rgba, proxyDirect.rgba, false);
+            const double indirectDiffBlend    = halfMeanAbsDiff(proxyIndirect.rgba, proxyDirect.rgba, true);
+            require(indirectDiffDeferred < 0.03 && indirectDiffBlend < 0.03,
+                    "Indirect Pre-Cull diverged from Direct Task->Mesh: deferredDiff=" +
+                    std::to_string(indirectDiffDeferred) + ", blendDiff=" + std::to_string(indirectDiffBlend));
+
+            // C. Verify Overdraw histogram readback & Deferred global outer-to-inner Early-Z overdraw reduction.
+            require(proxyIndirect.deferredOverdraw.valid && proxyIndirect.deferredOverdraw.coveredPixels > 10000u &&
+                    proxyIndirect.deferredOverdraw.averageOverdraw > 1.0 &&
+                    proxyIndirect.deferredOverdraw.maxOverdraw >= proxyIndirect.deferredOverdraw.p99Overdraw &&
+                    proxyIndirect.deferredOverdraw.p99Overdraw >= proxyIndirect.deferredOverdraw.p50Overdraw,
+                    "Invalid Deferred Overdraw stats on Indirect path");
+            require(proxyIndirect.blendOverdraw.valid && proxyIndirect.blendOverdraw.coveredPixels > 10000u &&
+                    proxyIndirect.blendOverdraw.averageOverdraw > 1.0 &&
+                    proxyIndirect.blendOverdraw.maxOverdraw >= proxyIndirect.blendOverdraw.p99Overdraw &&
+                    proxyIndirect.blendOverdraw.p99Overdraw >= proxyIndirect.blendOverdraw.p50Overdraw,
+                    "Invalid Blend Overdraw stats on Indirect path");
+            require(proxyIndirect.deferredOverdraw.averageOverdraw < proxyIndirect.blendOverdraw.averageOverdraw,
+                    "Expected Deferred outer-to-inner Early-Z overdraw (" +
+                    std::to_string(proxyIndirect.deferredOverdraw.averageOverdraw) +
+                    ") < Blend overdraw (" + std::to_string(proxyIndirect.blendOverdraw.averageOverdraw) + ")");
+            require(overdrawHeat.leftMeanLuma > 0.02 && overdrawHeat.rightMeanLuma > 0.02,
+                    "Overdraw heatmap debugView rendered black on Deferred or Blend half");
+
+            std::string summary =
+                "validated ProxyBias(" + std::to_string(proxyIndirect.proxyBiasLocal * 1000.0f) +
+                "mm, fullVsProxyDiff def=" + std::to_string(proxyDiffDeferred) +
+                "/blend=" + std::to_string(proxyDiffBlend) +
+                "), IndirectVsDirect(def=" + std::to_string(indirectDiffDeferred) +
+                "/blend=" + std::to_string(indirectDiffBlend) +
+                ", emittedMG=" + std::to_string(proxyIndirect.gpuStats.emittedShellMeshGroups) +
+                ", ncCull=" + std::to_string(proxyIndirect.gpuStats.normalConeCulledClusters) +
+                "), Overdraw(Deferred avg=" + std::to_string(proxyIndirect.deferredOverdraw.averageOverdraw) +
+                "/p99=" + std::to_string(proxyIndirect.deferredOverdraw.p99Overdraw) +
+                " < Blend avg=" + std::to_string(proxyIndirect.blendOverdraw.averageOverdraw) +
+                "/p99=" + std::to_string(proxyIndirect.blendOverdraw.p99Overdraw) + ")";
+            spdlog::info("[ShellFurRegression] {}", summary);
+            return RHITestResult::pass(summary);
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+
 METALLIC_REGISTER_RHI_TEST(ShellFurSmoothNormalAndSceneDocumentTest);
 METALLIC_REGISTER_RHI_TEST(ShellFurDeferredAndBlendRenderingTest);
 METALLIC_REGISTER_RHI_TEST(ShellFurTexturedVSMLumenRenderingTest);
 METALLIC_REGISTER_RHI_TEST(ShellFurM2LodFinsDynamicsAndPerfTest);
 METALLIC_REGISTER_RHI_TEST(ShellFurM25CullingProxyBenchmarkTest);
+METALLIC_REGISTER_RHI_TEST(ShellFurProxyIndirectAndDeferredRegressionTest);
 
 } // namespace
 } // namespace metallic::tests
