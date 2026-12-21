@@ -189,6 +189,7 @@ private:
 
     ShellFurOverrideConfig overrideConfig_{};
     std::unordered_map<uint32_t, ShellFurDynamicsState> dynamicsStates_;
+    std::unordered_map<uint32_t, float> instanceProxyBiasLocal_;
     std::unordered_map<std::string, CachedFurTexture> textureCache_;
     std::vector<std::string> activeTextureKeys_;
 

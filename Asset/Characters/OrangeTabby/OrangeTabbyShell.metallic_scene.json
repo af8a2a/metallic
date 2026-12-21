@@ -162,7 +162,9 @@
         "colorMapStrength": 1.0,
         "enableFins": true,
         "finOpacity": 0.42,
-        "enableProxySimplification": false,
+        "enableProxySimplification": true,
+        "proxyTargetTriangles": 32000,
+        "proxyMaxError": 0.015,
         "visible": true
       }
     ]

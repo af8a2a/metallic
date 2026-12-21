@@ -11,12 +11,14 @@
   "settings": {
     "FurBlend.autoAttachPrimaryMesh": false,
     "FurBlend.overrideParameters": false,
-    "FurBlend.enableAdaptiveLod": false,
+    "FurBlend.enableAdaptiveLod": true,
     "FurBlend.alphaScale": 0.6,
     "FurBlend.envIntensity": 2.35,
-    "FurBlend.enableProxySimplification": false,
-    "FurBlend.enableNormalConeCull": false,
-    "FurBlend.enableHzbCull": false
+    "FurBlend.enableProxySimplification": true,
+    "FurBlend.proxyTargetTriangles": 32000,
+    "FurBlend.enableNormalConeCull": true,
+    "FurBlend.enableHzbCull": true,
+    "FurBlend.useIndirectPreCull": true
   },
   "saveFrames": [ 5, 11 ],
   "camera": {

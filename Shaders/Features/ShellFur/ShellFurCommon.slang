@@ -228,10 +228,11 @@ float sfShellLayerBoundingRadius(
     float effectiveFurLen,
     float h,
     float combStrength,
-    float maxDisplacement)
+    float maxDisplacement,
+    float proxyNormalBias = 0.0)
 {
     float h2 = h * h;
-    float normalDisp = effectiveFurLen * h;
+    float normalDisp = effectiveFurLen * h + max(proxyNormalBias, 0.0) * (1.0 - saturate(h));
     float combDisp = effectiveFurLen * max(combStrength, 0.0) * h2;
     float forceDisp = max(maxDisplacement * effectiveFurLen, effectiveFurLen * 0.25) * h2;
     return baseWorldRadius + sqrt(normalDisp * normalDisp + combDisp * combDisp) + forceDisp + 0.002;
@@ -371,7 +372,12 @@ void sfEvaluateShellDisplacement(
 
     float h2 = h * h;
     float combScale = furLen * combStrength;
-    float3 offset = smoothNormalW * (furLen * h) +
+    // Tapered outward normal anti-penetration bias for simplified Proxy meshes:
+    // lifts root/undercoat chords cleanly above full-res opaqueDepth while fading out on bald rims & fur tips.
+    float proxyBias = max(asfloat(inst.ranges.w), 0.0);
+    float furMaskFade = smoothstep(0.12, 0.145, lengthWeight);
+    float rootBias = min(proxyBias, furLen * 0.25) * furMaskFade * (1.0 - saturate(h));
+    float3 offset = smoothNormalW * (furLen * h + rootBias) +
                     combDirW * (combScale * h2) +
                     clampedForce * h2;
     outWorldPos = baseWorldPos + offset;

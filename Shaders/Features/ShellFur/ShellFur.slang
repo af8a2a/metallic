@@ -1283,6 +1283,7 @@ void shellFurPreCullClustersMain(uint3 tid : SV_DispatchThreadID)
     float effectiveFurLen = (p.enableAdaptiveLod != 0u) ? (furLen * max(clusterMaxLen, 0.12)) : furLen;
     float combStrength = inst.shellParams2.y;
     float maxDisp = inst.shadingParams1.w;
+    float proxyBias = max(asfloat(inst.ranges.w), 0.0);
 
     uint maxShells = clamp(inst.modeFlags.x, 1u, kShellFurMaxShellCount);
     uint activeShells = maxShells;
@@ -1295,7 +1296,7 @@ void shellFurPreCullClustersMain(uint3 tid : SV_DispatchThreadID)
 
     // Conservative coarse radius using precomputed clusterMaxLen height.
     float maxClusterH = (p.enableAdaptiveLod != 0u) ? saturate(clusterMaxLen + 0.05) : 1.0;
-    float coarseRadius = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, maxClusterH, combStrength, maxDisp);
+    float coarseRadius = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, maxClusterH, combStrength, maxDisp, proxyBias);
 
     // 1. Frustum cull
     if (viewZ + coarseRadius < zNear || viewZ - coarseRadius > zFar) {
@@ -1387,7 +1388,7 @@ void shellFurPreCullClustersMain(uint3 tid : SV_DispatchThreadID)
     // 4. Current-Frame Reversed-Z HZB Occlusion Culling with exact per-shell-height bounding radius!
     if (p.enableHzbCull != 0u && p.hasHzb != 0u) {
         float topH = sfShellHeight(maxVisibleSlot, activeShells, inst.shellParams0.y);
-        float topRadius = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, topH, combStrength, maxDisp);
+        float topRadius = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, topH, combStrength, maxDisp, proxyBias);
         if (sfIsOccludedByCurrentHzb(p.hzbTexture, p.hzbSizeMipCount, cam, worldCenter, topRadius)) {
             if (p.hasStatsBuffer != 0u) {
                 InterlockedAdd(resolveUniform(p.statsBuffer)[5], 1u);
@@ -1397,13 +1398,13 @@ void shellFurPreCullClustersMain(uint3 tid : SV_DispatchThreadID)
         // Monotonicity test: if base skin (h=0) is visible, all outer layers are visible in O(1);
         // otherwise binary-search for the exact lowest shell layer poking out from behind the occluder!
         if (maxVisibleSlot > 0u &&
-            sfIsOccludedByCurrentHzb(p.hzbTexture, p.hzbSizeMipCount, cam, worldCenter, baseWorldRadius + 0.002)) {
+            sfIsOccludedByCurrentHzb(p.hzbTexture, p.hzbSizeMipCount, cam, worldCenter, baseWorldRadius + proxyBias + 0.002)) {
             uint lo = 0u;
             uint hi = maxVisibleSlot;
             for (uint iter = 0u; iter < 6u && lo < hi; ++iter) {
                 uint mid = (lo + hi) >> 1u;
                 float midH = sfShellHeight(mid, activeShells, inst.shellParams0.y);
-                float midR = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, midH, combStrength, maxDisp);
+                float midR = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, midH, combStrength, maxDisp, proxyBias);
                 if (sfIsOccludedByCurrentHzb(p.hzbTexture, p.hzbSizeMipCount, cam, worldCenter, midR)) {
                     lo = mid + 1u;
                 } else {

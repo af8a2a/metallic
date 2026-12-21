@@ -8,7 +8,10 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -311,6 +314,7 @@ void ShellFurSubsystem::onWorldChanged(RenderWorld* world)
     observedTransformRevision_ = 0;
     hasBuiltGeometry_ = false;
     dynamicsStates_.clear();
+    instanceProxyBiasLocal_.clear();
 }
 
 const ShellFurDynamicsState* ShellFurSubsystem::dynamicsState(uint32_t instanceId) const
@@ -516,6 +520,7 @@ Result<> ShellFurSubsystem::rebuildFromScene(
         pendingClusters_.clear();
         pendingFinEdges_.clear();
         pendingFinClusters_.clear();
+        instanceProxyBiasLocal_.clear();
         pendingSourceTriangles_ = 0u;
         pendingProxyTriangles_ = 0u;
     }
@@ -658,6 +663,8 @@ Result<> ShellFurSubsystem::rebuildFromScene(
 
             // Optional high-density base-mesh proxy simplification using meshoptimizer (preserving UVs & normals).
             std::vector<uint32_t> activeIndices = sourceIndices;
+            float achievedProxyError = 0.0f;
+            bool proxyApplied = false;
             if (inst.enableProxySimplification && sourceTris > inst.proxyTargetTriangles && !sourceIndices.empty()) {
                 const size_t targetIndexCount = size_t(std::max(inst.proxyTargetTriangles, 64u)) * 3u;
                 std::vector<float> attrs(vCount * 5u, 0.0f);
@@ -693,6 +700,7 @@ Result<> ShellFurSubsystem::rebuildFromScene(
                     &resultError);
                 // If attribute seams prevented reaching target, retry with geometric simplifier at gentle error.
                 if (newCount > (targetIndexCount * 3u) / 2u) {
+                    float geomError = 0.0f;
                     const size_t geomCount = meshopt_simplify(
                         simplified.data(),
                         sourceIndices.data(),
@@ -703,16 +711,38 @@ Result<> ShellFurSubsystem::rebuildFromScene(
                         targetIndexCount,
                         std::clamp(inst.proxyMaxError * 2.0f, 1e-4f, 0.5f),
                         0u,
-                        &resultError);
+                        &geomError);
                     if (geomCount >= 12u && geomCount < newCount) {
                         newCount = geomCount;
+                        resultError = geomError;
                     }
                 }
                 if (newCount >= 12u && newCount < sourceIndices.size()) {
                     simplified.resize(newCount);
                     activeIndices = std::move(simplified);
+                    achievedProxyError = std::isfinite(resultError) ? std::max(resultError, 0.0f) : 0.0f;
+                    proxyApplied = true;
                 }
             }
+
+            float proxyBiasLocal = 0.0f;
+            if (proxyApplied) {
+                const float simplifyScale = meshopt_simplifyScale(
+                    reinterpret_cast<const float*>(prim.positions.data()), vCount, sizeof(float3));
+                const float clampedMaxErr = std::clamp(inst.proxyMaxError, 1e-4f, 0.5f);
+                // Outward anti-penetration bias calibrated to achieved geometric chord sag (~1.45x achievedErr)
+                // and bounded/scaled by proxyMaxError so convex chords clear opaqueDepth without eye-rim lift.
+                const float effectiveErr = std::min(
+                    std::max(achievedProxyError * 1.45f, clampedMaxErr * 0.03f),
+                    clampedMaxErr);
+                const float rawBias = effectiveErr * simplifyScale;
+                proxyBiasLocal = std::min(rawBias, std::max(inst.furLength * 0.15f, 1e-5f));
+                spdlog::info(
+                    "[ShellFurProxy] id={} tris={}->{} scale={:.4f} maxErr={:.4f} achievedErr={:.5f} biasLocal={:.4f}m ({:.2f}mm)",
+                    inst.id, sourceTris, activeIndices.size() / 3u, simplifyScale, clampedMaxErr,
+                    achievedProxyError, proxyBiasLocal, proxyBiasLocal * 1000.0f);
+            }
+            instanceProxyBiasLocal_[inst.id] = proxyBiasLocal;
 
             const size_t proxyTris = activeIndices.size() / 3u;
             pendingProxyTriangles_ += static_cast<uint32_t>(proxyTris);
@@ -1198,7 +1228,15 @@ Result<> ShellFurSubsystem::rebuildFromScene(
         gpu.ranges[0] = clusterOffset;
         gpu.ranges[1] = instanceClusterCount;
         gpu.ranges[2] = inst.id;
-        gpu.ranges[3] = 0u;
+        float proxyBiasWorld = 0.0f;
+        if (const auto bit = instanceProxyBiasLocal_.find(inst.id); bit != instanceProxyBiasLocal_.end() && bit->second > 0.0f) {
+            const float sx = length3(float3(worldMat.a00, worldMat.a10, worldMat.a20));
+            const float sy = length3(float3(worldMat.a01, worldMat.a11, worldMat.a21));
+            const float sz = length3(float3(worldMat.a02, worldMat.a12, worldMat.a22));
+            const float worldScale = std::max({sx, sy, sz, 1e-4f});
+            proxyBiasWorld = bit->second * worldScale;
+        }
+        gpu.ranges[3] = std::bit_cast<uint32_t>(proxyBiasWorld);
 
         gpu.textureSlots[0] = lenSlot;
         gpu.textureSlots[1] = combSlot;
@@ -1572,6 +1610,7 @@ void ShellFurSubsystem::shutdown()
     lastBlendOverdrawStats_ = {};
     textureCache_.clear();
     dynamicsStates_.clear();
+    instanceProxyBiasLocal_.clear();
     observedScene_ = nullptr;
     observedSceneIdentity_ = 0;
     observedShellFurRevision_ = 0;

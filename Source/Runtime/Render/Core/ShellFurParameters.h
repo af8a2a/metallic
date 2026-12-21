@@ -106,7 +106,7 @@ struct ShellFurInstanceGPU
     SHELLFUR_FLOAT4(shadingParams0);    // x: roughness, y: azimuthalRoughness, z: aoRoot, w: aoPower
     SHELLFUR_FLOAT4(shadingParams1);    // x: selfShadowDensity, y: backscatterStrength, z: colorMapStrength, w: maxDisplacement
     SHELLFUR_UINT4(modeFlags);          // x: shellCount, y: renderMode (0=Deferred,1=Blend), z: shadingModel (0=KKFuzz,1=RTXCR), w: visible
-    SHELLFUR_UINT4(ranges);             // x: clusterOffset, y: clusterCount, z: instanceId, w: finClusterCount
+    SHELLFUR_UINT4(ranges);             // x: clusterOffset, y: clusterCount, z: instanceId, w: proxyNormalBiasBits (float, world meters)
     SHELLFUR_UINT4(textureSlots);       // x: lengthDensitySlot, y: combFlowSlot, z: colorTintSlot, w: textureFlags
 };
 
@@ -338,7 +338,7 @@ struct ShellFurPreCullParams
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550aull;
+inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550bull;
 inline constexpr uint64_t kShellFurHzbABI = 0x5348454c4c485a01ull;
 inline constexpr uint64_t kShellFurOverdrawABI = 0x5348454c4c4f5602ull;
 inline constexpr uint64_t kShellFurPreCullABI = 0x5348454c4c504301ull;
