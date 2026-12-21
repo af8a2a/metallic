@@ -1,7 +1,7 @@
 #language slang 2026
 module OpenPBRRayQueryPathTrace;
 import OpenPBRPathTracing;
-#if METALLIC_TEXTURE_FEEDBACK_WAVE
+#if defined(METALLIC_TEXTURE_FEEDBACK_WAVE) && METALLIC_TEXTURE_FEEDBACK_WAVE
 [MaximallyReconverges]
 #endif
 [shader("compute")]

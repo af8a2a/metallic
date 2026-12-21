@@ -1033,6 +1033,16 @@ public interface ISceneSlabModel
     public Closure resolve(SlabMaterialInputs inputs, EvaluatedSurfaceFrame frame);
 };
 
+internal void loadSceneCharacterHeadBasisWS(out float3 headForwardWS, out float3 headRightWS)
+{
+#if defined(METALLIC_REALTIME_DEFERRED) && METALLIC_REALTIME_DEFERRED
+    Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headForwardWS, headRightWS);
+#else
+    headForwardWS = float3(0.0, 0.0, 1.0);
+    headRightWS = float3(1.0, 0.0, 0.0);
+#endif
+}
+
 internal float3 resolveSceneSlabNormal(float4 normalTS, EvaluatedSurfaceFrame frame)
 {
     if (normalTS.w <= 0.5) { return frame.normal; }
@@ -1052,7 +1062,7 @@ public struct SceneSingleSlabModel : ISceneSlabModel
         bool isToon = (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5);
         if (isToon && inputs.second.diffuseRoughness.z > 1e-4) {
             float3 headFwdWS, headRightWS;
-            Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headFwdWS, headRightWS);
+            loadSceneCharacterHeadBasisWS(headFwdWS, headRightWS);
             closure.normal.w = packStylizedFaceSdf(
                 inputs.second.diffuseRoughness.x,
                 inputs.second.diffuseRoughness.y,
@@ -1081,7 +1091,7 @@ public struct SceneDualSlabModel : ISceneSlabModel
             (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5);
         if (isToon && inputs.second.diffuseRoughness.z > 1e-4) {
             float3 headFwdWS, headRightWS;
-            Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headFwdWS, headRightWS);
+            loadSceneCharacterHeadBasisWS(headFwdWS, headRightWS);
             closure.firstNormal.w = packStylizedFaceSdf(
                 inputs.second.diffuseRoughness.x,
                 inputs.second.diffuseRoughness.y,
@@ -1167,7 +1177,7 @@ public struct SceneSlabMaterialProgram<TModel : ISceneSlabModel> : ISceneSurface
             (values.inputs.second.diffuseRoughness.z > 1e-4);
         if (isToonFaceSdf) {
             float3 headFwdWS, headRightWS;
-            Metallic.CharacterWrinkles::loadCharacterHeadBasisWS(headFwdWS, headRightWS);
+            loadSceneCharacterHeadBasisWS(headFwdWS, headRightWS);
             float3 headUpWS = Metallic::safeNormalize(cross(headFwdWS, headRightWS), float3(0.0, 1.0, 0.0));
             float sideComp = dot(frame.normal, headRightWS);
             float3 animeFaceNormal = Metallic::safeNormalize(
