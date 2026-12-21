@@ -18,7 +18,8 @@
     "FurBlend.proxyTargetTriangles": 32000,
     "FurBlend.enableNormalConeCull": true,
     "FurBlend.enableHzbCull": true,
-    "FurBlend.useIndirectPreCull": true
+    "FurBlend.useIndirectPreCull": true,
+    "FurBlend.hybridCoreBlend": true
   },
   "saveFrames": [ 5, 11 ],
   "camera": {

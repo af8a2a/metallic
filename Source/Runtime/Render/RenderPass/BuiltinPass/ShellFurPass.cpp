@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -1051,7 +1052,10 @@ public:
         const ShellFurSnapshot& snap,
         Buffer* cameraBuffer,
         const ShellFurHZBHistory& hzb,
-        uint32_t maxShellCount)
+        uint32_t maxShellCount,
+        uint32_t renderModeOverride = 0xFFFFFFFFu,
+        uint32_t hybridSplitMode = 0u,
+        float hybridSplitFrac = 0.62f)
     {
         const uint32_t clusterCount = snap.clusterCount;
         const uint32_t finClusterCount = snap.finClusterCount;
@@ -1088,7 +1092,8 @@ public:
         pc.shellTasksBuffer = preWriter.buffer(shellTasksBuffer_.get());
         pc.visibleFinClustersBuffer = preWriter.buffer(visibleFinClustersBuffer_.get());
         pc.stateBuffer = preWriter.buffer(stateBuffer_.get());
-        if (passParams.hasStatsBuffer != 0u && snap.gpuStatsBuffer) {
+        const bool isCorePrepass = (hybridSplitMode == 1u);
+        if (!isCorePrepass && passParams.hasStatsBuffer != 0u && snap.gpuStatsBuffer) {
             pc.statsBuffer = preWriter.buffer(snap.gpuStatsBuffer.get());
             pc.hasStatsBuffer = 1u;
         }
@@ -1098,13 +1103,17 @@ public:
         pc.finClusterCount = finClusterCount;
         pc.instanceCount = snap.instanceCount;
         pc.maxShellCount = clampedMaxShells;
-        pc.renderMode = passParams.renderMode;
+        pc.renderMode = (renderModeOverride != 0xFFFFFFFFu) ? renderModeOverride : passParams.renderMode;
         pc.enableAdaptiveLod = passParams.enableAdaptiveLod;
-        pc.enableFins = passParams.enableFins;
+        pc.enableFins = isCorePrepass ? 0u : passParams.enableFins;
         pc.enableNormalConeCull = passParams.enableNormalConeCull;
         pc.enableHzbCull = passParams.enableHzbCull;
         pc.debugView = passParams.debugView;
         pc.maxShellTaskCapacity = maxShellTaskCapacity_;
+        pc.hybridSplitMode = hybridSplitMode;
+        if (hybridSplitMode != 0u) {
+            pc.hybridSplitFracBits = std::bit_cast<uint32_t>(std::clamp(hybridSplitFrac, 0.15f, 0.85f));
+        }
 
         auto encoded = preWriter.encode(pc, kShellFurPreCullABI);
         if (!encoded) {
@@ -1125,7 +1134,7 @@ public:
         if (clusterCount > 0u) {
             if (auto r = clusterKernel_.dispatch(cmd, *encoded, (clusterCount + 63u) / 64u, 1u, 1u); !r) { return r; }
         }
-        if (passParams.enableFins != 0u && finClusterCount > 0u) {
+        if (pc.enableFins != 0u && finClusterCount > 0u) {
             if (auto r = finKernel_.dispatch(cmd, *encoded, (finClusterCount + 63u) / 64u, 1u, 1u); !r) { return r; }
         }
 
@@ -2140,6 +2149,9 @@ public:
         s.push_back(runtimeFloatSetting("envIntensity", "Environment IBL Scale", 1.0f, 0.0f, 5.0f));
         s.push_back(runtimeFloatSetting("envSpecularScale", "Environment Specular Scale", 1.0f, 0.0f, 5.0f));
         s.push_back(runtimeFloatSetting("lumenGiIntensity", "Lumen Translucency GI Scale", 1.0f, 0.0f, 5.0f));
+        s.push_back(runtimeBoolSetting("hybridCoreBlend", "Hybrid Deferred-Core + Alpha-Tip", true, true));
+        s.push_back(runtimeFloatSetting("hybridCoreSplitFraction", "Hybrid Core Shell Fraction", 0.62f, 0.15f, 0.85f));
+        s.push_back(runtimeFloatSetting("hybridCoreCoverageThreshold", "Hybrid Core Coverage Threshold", 0.42f, 0.15f, 0.90f));
         return s;
     }
 
@@ -2198,11 +2210,15 @@ public:
         }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurSeedVertMain", false, seedVS_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurColorDepthSeedFragMain", false, seedFS_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurDepthSeedFragMain", false, depthSeedFS_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurTaskMain", true, taskShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshMain", true, meshShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshIndirectMain", true, meshIndirectShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurBlendFragmentMain", false, fragShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurBlendOverdrawFragmentMain", false, fragOverdrawShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurHybridCoreFragmentMain", false, hybridCoreFS_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurHybridCoreOverdrawFragmentMain", false, hybridCoreOdFS_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurHybridCoreLightingFragMain", false, hybridCoreLightingFS_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinTaskMain", true, finTaskShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinMeshMain", true, finMeshShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinBlendFragmentMain", false, finFragShader_, log); !r) { return r; }
@@ -2360,6 +2376,151 @@ public:
             return makeError(overdrawVisPipe.error());
         }
         overdrawVisPipeline_ = std::move(*overdrawVisPipe);
+
+        // Hybrid Deferred-Core + Alpha-Tip pipelines:
+        // 1. Core depth seed (ColorWriteMask::None on coreVis0/1, writes reversed-Z opaqueDepth).
+        ColorBlendState coreSeedBlend{};
+        coreSeedBlend.attachments[0].colorWriteMask = ColorWriteMaskBits::None;
+        coreSeedBlend.attachments[1].colorWriteMask = ColorWriteMaskBits::None;
+        auto coreDepthSeedPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .vertexShader = {seedVS_.get()},
+            .fragmentShader = {depthSeedFS_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always},
+            .colorBlend = coreSeedBlend,
+            .usesBindlessHeap = true,
+        });
+        if (!coreDepthSeedPipe) {
+            log = "ShellFurBlendPass failed to create hybrid core depth seed pipeline";
+            return makeError(coreDepthSeedPipe.error());
+        }
+        coreDepthSeedPipeline_ = std::move(*coreDepthSeedPipe);
+
+        // 2. Hybrid Core V-Buffer capture (outer->inner, depthWrite=true, zero lighting ALU).
+        auto hybridCorePipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .meshShader = {meshIndirectShader_.get()},
+            .fragmentShader = {hybridCoreFS_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!hybridCorePipe) {
+            log = "ShellFurBlendPass failed to create hybrid core V-Buffer pipeline";
+            return makeError(hybridCorePipe.error());
+        }
+        hybridCoreIndirectPipeline_ = std::move(*hybridCorePipe);
+
+        auto hybridCoreOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .meshShader = {meshIndirectShader_.get()},
+            .fragmentShader = {hybridCoreOdFS_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!hybridCoreOdPipe) {
+            log = "ShellFurBlendPass failed to create hybrid core overdraw pipeline";
+            return makeError(hybridCoreOdPipe.error());
+        }
+        hybridCoreIndirectOverdrawPipeline_ = std::move(*hybridCoreOdPipe);
+
+        // 3. Fullscreen O(1) Core Lighting directly into outColor inside RenderPass 2 (saves full-frame color load/store).
+        auto hybridCoreLightPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .vertexShader = {seedVS_.get()},
+            .fragmentShader = {hybridCoreLightingFS_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = false, .depthWriteEnable = false},
+            .usesBindlessHeap = true,
+        });
+        if (!hybridCoreLightPipe) {
+            log = "ShellFurBlendPass failed to create hybrid core lighting pipeline";
+            return makeError(hybridCoreLightPipe.error());
+        }
+        hybridCoreLightingPipeline_ = std::move(*hybridCoreLightPipe);
+
+        // 4. Alpha-Tip Shells & Silhouette Fins with strict CompareOp::Greater against coreDepth (zero double-blending, full Early-Z).
+        auto blendIndTipPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .meshShader = {meshIndirectShader_.get()},
+            .fragmentShader = {fragShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::Greater},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!blendIndTipPipe) {
+            log = "ShellFurBlendPass failed to create hybrid alpha-tip shell pipeline";
+            return makeError(blendIndTipPipe.error());
+        }
+        blendIndirectTipPipeline_ = std::move(*blendIndTipPipe);
+
+        auto blendIndTipOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .meshShader = {meshIndirectShader_.get()},
+            .fragmentShader = {fragOverdrawShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::Greater},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!blendIndTipOdPipe) {
+            log = "ShellFurBlendPass failed to create hybrid alpha-tip overdraw pipeline";
+            return makeError(blendIndTipOdPipe.error());
+        }
+        blendIndirectTipOverdrawPipeline_ = std::move(*blendIndTipOdPipe);
+
+        auto finTipPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {finTaskShader_.get()},
+            .meshShader = {finMeshShader_.get()},
+            .fragmentShader = {finFragShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::Greater},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!finTipPipe) {
+            log = "ShellFurBlendPass failed to create hybrid alpha-tip fin pipeline";
+            return makeError(finTipPipe.error());
+        }
+        finBlendTipPipeline_ = std::move(*finTipPipe);
+
+        auto finTipOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {finTaskShader_.get()},
+            .meshShader = {finMeshShader_.get()},
+            .fragmentShader = {finFragOverdrawShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::Greater},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!finTipOdPipe) {
+            log = "ShellFurBlendPass failed to create hybrid alpha-tip fin overdraw pipeline";
+            return makeError(finTipOdPipe.error());
+        }
+        finBlendTipOverdrawPipeline_ = std::move(*finTipOdPipe);
+
+        if (auto r = coreIndirectCuller_.compile(*device_, log); !r) { return r; }
         if (auto r = indirectCuller_.compile(*device_, log); !r) { return r; }
         if (auto r = overdrawTracker_.compile(*device_, log); !r) { return r; }
         return {};
@@ -2466,12 +2627,14 @@ public:
         const bool useIndirect =
             context.properties().value("useIndirectPreCull", true) &&
             snap != nullptr && snap->valid() && clusterCount > 0u;
-        if (useIndirect) {
-            if (auto r = indirectCuller_.execute(
-                    *device_, cmd, **registry, writer, params, *snap, camBuf->get(), hzbHistory_, maxShellCount); !r) {
-                return r;
-            }
-        }
+        const bool useHybridCore =
+            useIndirect &&
+            context.properties().value("hybridCoreBlend", true) &&
+            (params.debugView <= 3u || params.debugView == 7u);
+        params.hybridCoreBlend = useHybridCore ? 1u : 0u;
+        const float hybridSplitFrac = shellFurFloat(context.properties(), "hybridCoreSplitFraction", 0.62f, 0.15f, 0.85f);
+        params.lumenGiParams[3] = shellFurFloat(context.properties(), "hybridCoreCoverageThreshold", 0.42f, 0.15f, 0.90f);
+
         const bool trackOverdraw =
             (params.debugView == 7u) || context.properties().value("collectOverdrawStats", false);
         if (trackOverdraw) {
@@ -2482,89 +2645,307 @@ public:
             }
         }
 
-        auto encoded = writer.encode(params, kShellFurABI);
-        if (!encoded) {
-            return makeError(encoded.error());
-        }
-        if (auto r = encoded->bindResources(cmd); !r) {
-            return r;
-        }
-        const auto root = encoded->root();
-
         const Rect area{0, 0, context.width(), context.height()};
-        RenderingAttachmentDesc colorAtt{
-            .view = outColor.view(),
-            .layout = TextureLayout::ColorAttachment,
-            .loadOp = LoadOp::Clear,
-            .storeOp = StoreOp::Store,
-            .clearColor = {0.0f, 0.0f, 0.0f, 1.0f},
-        };
-        RenderingAttachmentDesc depthAtt{
-            .view = outDepth.view(),
-            .layout = TextureLayout::DepthStencilAttachment,
-            .loadOp = LoadOp::Clear,
-            .storeOp = StoreOp::Store,
-            .clearDepth = 0.0f,
-        };
-
-        if (auto r = cmd.beginRendering(RenderingDesc{
-                .renderArea = area,
-                .colorAttachments = {&colorAtt, 1},
-                .depthStencilAttachment = &depthAtt,
-            }); !r) {
-            return r;
-        }
-        Result<> drawResult = cmd.setViewport({0.0f, 0.0f, float(context.width()), float(context.height()), 0.0f, 1.0f});
-        if (drawResult) {
-            cmd.setScissor(area);
-        }
-        // Step 1: Seed opaque HDR color & reversed-Z depth.
-        if (drawResult && (params.hasOpaqueColor != 0u || params.hasOpaqueDepth != 0u)) {
-            drawResult = cmd.bindExecution(seedPipeline_->execution(), &root, sizeof(root));
-            if (drawResult) {
-                drawResult = cmd.draw(3u);
+        Result<> drawResult{};
+        if (useHybridCore) {
+            if (auto r = ensureHybridCoreBuffers(context.width(), context.height()); !r) {
+                return r;
             }
-        }
-        // Step 2: Hardware Premultiplied Alpha-Blended Grazing Silhouette Fins (drawn before shells so outer tips blend cleanly over fin roots).
-        if (drawResult && params.enableFins != 0u && finClusterCount > 0u) {
-            const auto& activeFinBlendPipe =
-                (trackOverdraw && finBlendOverdrawPipeline_) ? finBlendOverdrawPipeline_ : finBlendPipeline_;
-            drawResult = cmd.bindExecution(activeFinBlendPipe->execution(), &root, sizeof(root));
+            if (auto r = cmd.retainResource(coreVis0_); !r) { return r; }
+            if (auto r = cmd.retainResource(coreVis0View_); !r) { return r; }
+            if (auto r = cmd.retainResource(coreVis1_); !r) { return r; }
+            if (auto r = cmd.retainResource(coreVis1View_); !r) { return r; }
+
+            // Sub-pass 1: Disjoint Core Pre-Cull (0..splitSlot, outer->inner + 4-quartile front->back) &
+            // Sub-pass 2: Disjoint Alpha-Tip Pre-Cull (splitSlot+1..maxSlot, inner->outer) using single opaqueDepth HZB!
+            ShellFurPassParams coreParams = params;
+            if (auto r = coreIndirectCuller_.execute(
+                    *device_, cmd, **registry, writer, coreParams, *snap, camBuf->get(), hzbHistory_,
+                    maxShellCount, /*renderModeOverride=*/0u, /*hybridSplitMode=*/1u, hybridSplitFrac); !r) {
+                return r;
+            }
+            if (auto r = indirectCuller_.execute(
+                    *device_, cmd, **registry, writer, params, *snap, camBuf->get(), hzbHistory_,
+                    maxShellCount, /*renderModeOverride=*/1u, /*hybridSplitMode=*/2u, hybridSplitFrac); !r) {
+                return r;
+            }
+            auto coreEncoded = writer.encode(coreParams, kShellFurABI);
+            if (!coreEncoded) {
+                return makeError(coreEncoded.error());
+            }
+            if (auto r = coreEncoded->bindResources(cmd); !r) {
+                return r;
+            }
+            const auto coreRoot = coreEncoded->root();
+
+            const SyncScope prevCoreVisScope = (coreVisLayout_ == TextureLayout::ShaderRead)
+                ? SyncScope{PipelineStageBits::FragmentShader, AccessBits::ShaderRead}
+                : SyncScope{};
+            const std::array<TextureBarrierDesc, 2> coreVisToWrite = {
+                TextureBarrierDesc{
+                    .texture = coreVis0_.get(),
+                    .oldLayout = coreVisLayout_,
+                    .newLayout = TextureLayout::ColorAttachment,
+                    .before = prevCoreVisScope,
+                    .after = {PipelineStageBits::ColorAttachment, AccessBits::ColorWrite},
+                },
+                TextureBarrierDesc{
+                    .texture = coreVis1_.get(),
+                    .oldLayout = coreVisLayout_,
+                    .newLayout = TextureLayout::ColorAttachment,
+                    .before = prevCoreVisScope,
+                    .after = {PipelineStageBits::ColorAttachment, AccessBits::ColorWrite},
+                },
+            };
+            if (auto r = cmd.synchronize({.textures = {coreVisToWrite.data(), coreVisToWrite.size()}}); !r) {
+                return r;
+            }
+            coreVisLayout_ = TextureLayout::ColorAttachment;
+
+            std::array<RenderingAttachmentDesc, 2> coreColorAtts = {
+                RenderingAttachmentDesc{
+                    .view = coreVis0View_.get(),
+                    .layout = TextureLayout::ColorAttachment,
+                    .loadOp = LoadOp::Clear,
+                    .storeOp = StoreOp::Store,
+                    .clearColor = {0.0f, 0.0f, 0.0f, 0.0f},
+                },
+                RenderingAttachmentDesc{
+                    .view = coreVis1View_.get(),
+                    .layout = TextureLayout::ColorAttachment,
+                    .loadOp = LoadOp::Clear,
+                    .storeOp = StoreOp::Store,
+                    .clearColor = {0.0f, 0.0f, 0.0f, 0.0f},
+                },
+            };
+            RenderingAttachmentDesc coreDepthAtt{
+                .view = outDepth.view(),
+                .layout = TextureLayout::DepthStencilAttachment,
+                .loadOp = LoadOp::Clear,
+                .storeOp = StoreOp::Store,
+                .clearDepth = 0.0f,
+            };
+            if (auto r = cmd.beginRendering(RenderingDesc{
+                    .renderArea = area,
+                    .colorAttachments = {coreColorAtts.data(), coreColorAtts.size()},
+                    .depthStencilAttachment = &coreDepthAtt,
+                }); !r) {
+                return r;
+            }
+            drawResult = cmd.setViewport({0.0f, 0.0f, float(context.width()), float(context.height()), 0.0f, 1.0f});
             if (drawResult) {
-                if (params.useIndirectPreCull != 0u) {
-                    auto slice = indirectCuller_.finIndirectSlice();
-                    drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
-                } else {
-                    drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
+                cmd.setScissor(area);
+            }
+            // 1a. Seed reversed-Z depth from opaqueDepth.
+            if (drawResult && params.hasOpaqueDepth != 0u) {
+                drawResult = cmd.bindExecution(coreDepthSeedPipeline_->execution(), &coreRoot, sizeof(coreRoot));
+                if (drawResult) {
+                    drawResult = cmd.draw(3u);
                 }
             }
-        }
-        // Step 3: Hardware Premultiplied Alpha-Blended Shells (height-monotonic global inner -> outer).
-        if (drawResult && clusterCount > 0u && maxShellCount > 0u) {
-            if (params.useIndirectPreCull != 0u) {
-                const auto& activePipe = (trackOverdraw && blendIndirectOverdrawPipeline_)
-                    ? blendIndirectOverdrawPipeline_
-                    : blendIndirectPipeline_;
-                drawResult = cmd.bindExecution(activePipe->execution(), &root, sizeof(root));
+            // 1b. Rasterize disjoint inner core shells (0..splitSlot, outer->inner Early-Z, zero lighting ALU).
+            if (drawResult) {
+                const auto& activeCorePipe = (trackOverdraw && hybridCoreIndirectOverdrawPipeline_)
+                    ? hybridCoreIndirectOverdrawPipeline_
+                    : hybridCoreIndirectPipeline_;
+                drawResult = cmd.bindExecution(activeCorePipe->execution(), &coreRoot, sizeof(coreRoot));
+                if (drawResult) {
+                    auto slice = coreIndirectCuller_.shellIndirectSlice();
+                    drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
+                }
+            }
+            cmd.endRendering();
+            if (!drawResult) {
+                return drawResult;
+            }
+
+            // Transition coreVis0/1 for fullscreen O(1) lighting read and synchronize coreDepth for Alpha-Tip Early-Z.
+            const std::array<TextureBarrierDesc, 3> postCoreBarriers = {
+                TextureBarrierDesc{
+                    .texture = coreVis0_.get(),
+                    .oldLayout = TextureLayout::ColorAttachment,
+                    .newLayout = TextureLayout::ShaderRead,
+                    .before = {PipelineStageBits::ColorAttachment, AccessBits::ColorWrite},
+                    .after = {PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+                },
+                TextureBarrierDesc{
+                    .texture = coreVis1_.get(),
+                    .oldLayout = TextureLayout::ColorAttachment,
+                    .newLayout = TextureLayout::ShaderRead,
+                    .before = {PipelineStageBits::ColorAttachment, AccessBits::ColorWrite},
+                    .after = {PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+                },
+                TextureBarrierDesc{
+                    .texture = outDepth.texture(),
+                    .oldLayout = TextureLayout::DepthStencilAttachment,
+                    .newLayout = TextureLayout::DepthStencilAttachment,
+                    .before = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilWrite},
+                    .after = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilRead},
+                },
+            };
+            if (auto r = cmd.synchronize({.textures = {postCoreBarriers.data(), postCoreBarriers.size()}}); !r) {
+                return r;
+            }
+            coreVisLayout_ = TextureLayout::ShaderRead;
+
+            params.furVis0 = writer.sampledImageHandle(coreVis0View_.get());
+            params.furVis1 = writer.sampledImageHandle(coreVis1View_.get());
+            auto encoded = writer.encode(params, kShellFurABI);
+            if (!encoded) {
+                return makeError(encoded.error());
+            }
+            if (auto r = encoded->bindResources(cmd); !r) {
+                return r;
+            }
+            const auto root = encoded->root();
+
+            RenderingAttachmentDesc colorAtt{
+                .view = outColor.view(),
+                .layout = TextureLayout::ColorAttachment,
+                .loadOp = LoadOp::DontCare,
+                .storeOp = StoreOp::Store,
+            };
+            RenderingAttachmentDesc tipDepthAtt{
+                .view = outDepth.view(),
+                .layout = TextureLayout::DepthStencilAttachment,
+                .loadOp = LoadOp::Load,
+                .storeOp = StoreOp::Store,
+            };
+            if (auto r = cmd.beginRendering(RenderingDesc{
+                    .renderArea = area,
+                    .colorAttachments = {&colorAtt, 1},
+                    .depthStencilAttachment = &tipDepthAtt,
+                }); !r) {
+                return r;
+            }
+            drawResult = cmd.setViewport({0.0f, 0.0f, float(context.width()), float(context.height()), 0.0f, 1.0f});
+            if (drawResult) {
+                cmd.setScissor(area);
+            }
+            // 2a. Fullscreen O(1) Core Deferred Lighting directly into outColor (zero extra color attachment load/store).
+            if (drawResult) {
+                drawResult = cmd.bindExecution(hybridCoreLightingPipeline_->execution(), &root, sizeof(root));
+                if (drawResult) {
+                    drawResult = cmd.draw(3u);
+                }
+            }
+            // 2b. Grazing Silhouette Fins strictly in front of coreDepth (CompareOp::Greater).
+            if (drawResult && params.enableFins != 0u && finClusterCount > 0u) {
+                const auto& activeFinPipe = (trackOverdraw && finBlendTipOverdrawPipeline_)
+                    ? finBlendTipOverdrawPipeline_
+                    : finBlendTipPipeline_;
+                drawResult = cmd.bindExecution(activeFinPipe->execution(), &root, sizeof(root));
+                if (drawResult) {
+                    auto slice = indirectCuller_.finIndirectSlice();
+                    drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
+                }
+            }
+            // 2c. Soft Alpha-Blended Outer Tips strictly in front of coreDepth (CompareOp::Greater, hardware Early-Z kills core).
+            if (drawResult && clusterCount > 0u && maxShellCount > 0u) {
+                const auto& activeTipPipe = (trackOverdraw && blendIndirectTipOverdrawPipeline_)
+                    ? blendIndirectTipOverdrawPipeline_
+                    : blendIndirectTipPipeline_;
+                drawResult = cmd.bindExecution(activeTipPipe->execution(), &root, sizeof(root));
                 if (drawResult) {
                     auto slice = indirectCuller_.shellIndirectSlice();
                     drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
                 }
-            } else {
-                const auto& activeBlendPipe =
-                    (trackOverdraw && blendOverdrawPipeline_) ? blendOverdrawPipeline_ : blendPipeline_;
-                drawResult = cmd.bindExecution(activeBlendPipe->execution(), &root, sizeof(root));
-                if (drawResult) {
-                    drawResult = cmd.drawMeshTasks(clusterCount, maxShellCount, 1u);
+            }
+            cmd.endRendering();
+        } else {
+            if (useIndirect) {
+                if (auto r = indirectCuller_.execute(
+                        *device_, cmd, **registry, writer, params, *snap, camBuf->get(), hzbHistory_, maxShellCount); !r) {
+                    return r;
                 }
             }
+            auto encoded = writer.encode(params, kShellFurABI);
+            if (!encoded) {
+                return makeError(encoded.error());
+            }
+            if (auto r = encoded->bindResources(cmd); !r) {
+                return r;
+            }
+            const auto root = encoded->root();
+
+            RenderingAttachmentDesc colorAtt{
+                .view = outColor.view(),
+                .layout = TextureLayout::ColorAttachment,
+                .loadOp = LoadOp::Clear,
+                .storeOp = StoreOp::Store,
+                .clearColor = {0.0f, 0.0f, 0.0f, 1.0f},
+            };
+            RenderingAttachmentDesc depthAtt{
+                .view = outDepth.view(),
+                .layout = TextureLayout::DepthStencilAttachment,
+                .loadOp = LoadOp::Clear,
+                .storeOp = StoreOp::Store,
+                .clearDepth = 0.0f,
+            };
+
+            if (auto r = cmd.beginRendering(RenderingDesc{
+                    .renderArea = area,
+                    .colorAttachments = {&colorAtt, 1},
+                    .depthStencilAttachment = &depthAtt,
+                }); !r) {
+                return r;
+            }
+            drawResult = cmd.setViewport({0.0f, 0.0f, float(context.width()), float(context.height()), 0.0f, 1.0f});
+            if (drawResult) {
+                cmd.setScissor(area);
+            }
+            // Step 1: Seed opaque HDR color & reversed-Z depth.
+            if (drawResult && (params.hasOpaqueColor != 0u || params.hasOpaqueDepth != 0u)) {
+                drawResult = cmd.bindExecution(seedPipeline_->execution(), &root, sizeof(root));
+                if (drawResult) {
+                    drawResult = cmd.draw(3u);
+                }
+            }
+            // Step 2: Hardware Premultiplied Alpha-Blended Grazing Silhouette Fins (drawn before shells so outer tips blend cleanly over fin roots).
+            if (drawResult && params.enableFins != 0u && finClusterCount > 0u) {
+                const auto& activeFinBlendPipe =
+                    (trackOverdraw && finBlendOverdrawPipeline_) ? finBlendOverdrawPipeline_ : finBlendPipeline_;
+                drawResult = cmd.bindExecution(activeFinBlendPipe->execution(), &root, sizeof(root));
+                if (drawResult) {
+                    if (params.useIndirectPreCull != 0u) {
+                        auto slice = indirectCuller_.finIndirectSlice();
+                        drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
+                    } else {
+                        drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
+                    }
+                }
+            }
+            // Step 3: Hardware Premultiplied Alpha-Blended Shells (height-monotonic global inner -> outer).
+            if (drawResult && clusterCount > 0u && maxShellCount > 0u) {
+                if (params.useIndirectPreCull != 0u) {
+                    const auto& activePipe = (trackOverdraw && blendIndirectOverdrawPipeline_)
+                        ? blendIndirectOverdrawPipeline_
+                        : blendIndirectPipeline_;
+                    drawResult = cmd.bindExecution(activePipe->execution(), &root, sizeof(root));
+                    if (drawResult) {
+                        auto slice = indirectCuller_.shellIndirectSlice();
+                        drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
+                    }
+                } else {
+                    const auto& activeBlendPipe =
+                        (trackOverdraw && blendOverdrawPipeline_) ? blendOverdrawPipeline_ : blendPipeline_;
+                    drawResult = cmd.bindExecution(activeBlendPipe->execution(), &root, sizeof(root));
+                    if (drawResult) {
+                        drawResult = cmd.drawMeshTasks(clusterCount, maxShellCount, 1u);
+                    }
+                }
+            }
+            cmd.endRendering();
         }
-        cmd.endRendering();
         if (drawResult && trackOverdraw) {
             drawResult = overdrawTracker_.endFrame(
                 *device_, cmd, **registry, context.width(), context.height(), frameIdx);
         }
         if (drawResult && params.debugView == 7u && overdrawVisPipeline_) {
+            auto visEncoded = writer.encode(params, kShellFurABI);
+            if (!visEncoded) {
+                return makeError(visEncoded.error());
+            }
             const TextureBarrierDesc colorToVis{
                 .texture = outColor.texture(),
                 .oldLayout = TextureLayout::ColorAttachment,
@@ -2574,9 +2955,10 @@ public:
             };
             drawResult = cmd.synchronize({.textures = {&colorToVis, 1}});
             if (drawResult) {
-                drawResult = encoded->bindResources(cmd);
+                drawResult = visEncoded->bindResources(cmd);
             }
             if (drawResult) {
+                const auto visRoot = visEncoded->root();
                 RenderingAttachmentDesc visAtt{
                     .view = outColor.view(),
                     .layout = TextureLayout::ColorAttachment,
@@ -2591,7 +2973,7 @@ public:
                     drawResult = cmd.setViewport({0.0f, 0.0f, float(context.width()), float(context.height()), 0.0f, 1.0f});
                     if (drawResult) {
                         cmd.setScissor(area);
-                        drawResult = cmd.bindExecution(overdrawVisPipeline_->execution(), &root, sizeof(root));
+                        drawResult = cmd.bindExecution(overdrawVisPipeline_->execution(), &visRoot, sizeof(visRoot));
                     }
                     if (drawResult) {
                         drawResult = cmd.draw(3u);
@@ -2607,14 +2989,59 @@ public:
     }
 
 private:
+    Result<> ensureHybridCoreBuffers(uint32_t width, uint32_t height)
+    {
+        if (width == 0u || height == 0u) { return makeError(Error::InvalidArgument); }
+        if (coreVis0_ && coreVis1_ && coreVisWidth_ == width && coreVisHeight_ == height) {
+            return {};
+        }
+        coreVis0View_.reset();
+        coreVis1View_.reset();
+        coreVis0_.reset();
+        coreVis1_.reset();
+        coreVisWidth_ = 0u;
+        coreVisHeight_ = 0u;
+        coreVisLayout_ = TextureLayout::Undefined;
+
+        auto makeTex = [&](Format fmt, std::shared_ptr<Texture>& outTex, std::shared_ptr<TextureView>& outView) -> Result<> {
+            auto t = device_->createTexture(TextureDesc{
+                .type = TextureType::Texture2D,
+                .usage = TextureUsageBits::ColorAttachment | TextureUsageBits::Sampled,
+                .format = fmt,
+                .width = width,
+                .height = height,
+                .depth = 1u,
+                .mipCount = 1u,
+                .layerCount = 1u,
+                .memoryLocation = MemoryLocation::Device,
+            });
+            if (!t || !*t) { return makeError(t ? Error::Failure : t.error()); }
+            outTex = std::shared_ptr<Texture>(std::move(*t));
+            auto v = device_->createTextureView(*outTex, TextureViewDesc{.format = fmt});
+            if (!v || !*v) { return makeError(v ? Error::Failure : v.error()); }
+            outView = std::shared_ptr<TextureView>(std::move(*v));
+            return {};
+        };
+        if (auto r = makeTex(Format::RGBA32Uint, coreVis0_, coreVis0View_); !r) { return r; }
+        if (auto r = makeTex(Format::RGBA32Sfloat, coreVis1_, coreVis1View_); !r) { return r; }
+        coreVisWidth_ = width;
+        coreVisHeight_ = height;
+        coreVisLayout_ = TextureLayout::Undefined;
+        return {};
+    }
+
     Device* device_ = nullptr;
     std::unique_ptr<ShaderModule> seedVS_;
     std::unique_ptr<ShaderModule> seedFS_;
+    std::unique_ptr<ShaderModule> depthSeedFS_;
     std::unique_ptr<ShaderModule> taskShader_;
     std::unique_ptr<ShaderModule> meshShader_;
     std::unique_ptr<ShaderModule> meshIndirectShader_;
     std::unique_ptr<ShaderModule> fragShader_;
     std::unique_ptr<ShaderModule> fragOverdrawShader_;
+    std::unique_ptr<ShaderModule> hybridCoreFS_;
+    std::unique_ptr<ShaderModule> hybridCoreOdFS_;
+    std::unique_ptr<ShaderModule> hybridCoreLightingFS_;
     std::unique_ptr<ShaderModule> finTaskShader_;
     std::unique_ptr<ShaderModule> finMeshShader_;
     std::unique_ptr<ShaderModule> finFragShader_;
@@ -2622,17 +3049,33 @@ private:
     std::unique_ptr<ShaderModule> hzbShader_;
     std::unique_ptr<ShaderModule> overdrawFS_;
     std::unique_ptr<GraphicsPipeline> seedPipeline_;
+    std::unique_ptr<GraphicsPipeline> coreDepthSeedPipeline_;
+    std::unique_ptr<GraphicsPipeline> hybridCoreIndirectPipeline_;
+    std::unique_ptr<GraphicsPipeline> hybridCoreIndirectOverdrawPipeline_;
+    std::unique_ptr<GraphicsPipeline> hybridCoreLightingPipeline_;
     std::unique_ptr<GraphicsPipeline> blendPipeline_;
     std::unique_ptr<GraphicsPipeline> blendOverdrawPipeline_;
     std::unique_ptr<GraphicsPipeline> blendIndirectPipeline_;
     std::unique_ptr<GraphicsPipeline> blendIndirectOverdrawPipeline_;
+    std::unique_ptr<GraphicsPipeline> blendIndirectTipPipeline_;
+    std::unique_ptr<GraphicsPipeline> blendIndirectTipOverdrawPipeline_;
     std::unique_ptr<GraphicsPipeline> finBlendPipeline_;
     std::unique_ptr<GraphicsPipeline> finBlendOverdrawPipeline_;
+    std::unique_ptr<GraphicsPipeline> finBlendTipPipeline_;
+    std::unique_ptr<GraphicsPipeline> finBlendTipOverdrawPipeline_;
     std::unique_ptr<GraphicsPipeline> overdrawVisPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
     ShellFurHZBHistory hzbHistory_;
+    ShellFurIndirectCuller coreIndirectCuller_;
     ShellFurIndirectCuller indirectCuller_;
     ShellFurOverdrawTracker overdrawTracker_;
+    std::shared_ptr<Texture> coreVis0_;
+    std::shared_ptr<TextureView> coreVis0View_;
+    std::shared_ptr<Texture> coreVis1_;
+    std::shared_ptr<TextureView> coreVis1View_;
+    uint32_t coreVisWidth_ = 0u;
+    uint32_t coreVisHeight_ = 0u;
+    TextureLayout coreVisLayout_ = TextureLayout::Undefined;
 };
 
 } // namespace

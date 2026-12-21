@@ -256,14 +256,14 @@ struct ShellFurPassParams
     float hdrPreExposure;
     ShellFurUInt preExposedHdr;
     ShellFurUInt useIndirectPreCull;
-    ShellFurUInt preCullPad0;
+    ShellFurUInt hybridCoreBlend;  // 0 = pure Alpha-Blend, 1 = Hybrid Deferred-Core + Alpha-Tip
     ShellFurUInt preCullPad1;
     ShellFurUInt preCullPad2;
     SHELLFUR_UINT4(hzbSizeMipCount); // x: hzbMip0W, y: hzbMip0H, z: mipCount, w: reserved
     SHELLFUR_FLOAT4(jitter);       // xy: current pixel jitter, zw: previous pixel jitter
     SHELLFUR_FLOAT4(envParams);    // x: envIntensity, y: envRotationRadians, z: specularScale, w: keyLightIntensity
     SHELLFUR_FLOAT4(lumenGiGridZ); // (B, O, S, activeSlices)
-    SHELLFUR_FLOAT4(lumenGiParams);// x: textureDepth, y: lumenGiIntensity, z: alphaScale, w: reserved
+    SHELLFUR_FLOAT4(lumenGiParams);// x: textureDepth, y: lumenGiIntensity, z: alphaScale, w: hybridCoreAlphaThreshold
     SHELLFUR_FLOAT4(keyLightDir);  // xyz: fallback key light dir, w: fallback intensity
     SHELLFUR_FLOAT4(ambientFill);  // rgb: fallback ambient fill, w: historyValid
 };
@@ -331,17 +331,17 @@ struct ShellFurPreCullParams
     ShellFurUInt hasStatsBuffer;
     ShellFurUInt debugView;
     ShellFurUInt maxShellTaskCapacity;
-    ShellFurUInt pad0;
-    ShellFurUInt pad1;
+    ShellFurUInt hybridSplitMode;      // 0 = full range, 1 = Hybrid Core (0..splitSlot), 2 = Hybrid Tip (splitSlot+1..maxSlot)
+    ShellFurUInt hybridSplitFracBits;  // Float bits of hybridCoreSplitFraction [0.2..0.85]
     ShellFurUInt pad2;
     SHELLFUR_UINT4(hzbSizeMipCount);   // x: hzbMip0W, y: hzbMip0H, z: mipCount, w: reserved
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550bull;
+inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550dull;
 inline constexpr uint64_t kShellFurHzbABI = 0x5348454c4c485a01ull;
 inline constexpr uint64_t kShellFurOverdrawABI = 0x5348454c4c4f5602ull;
-inline constexpr uint64_t kShellFurPreCullABI = 0x5348454c4c504301ull;
+inline constexpr uint64_t kShellFurPreCullABI = 0x5348454c4c504303ull;
 static_assert(sizeof(ShellFurVertex) == 64);
 static_assert(sizeof(ShellFurCluster) == 64);
 static_assert(sizeof(ShellFurFinEdge) == 48);

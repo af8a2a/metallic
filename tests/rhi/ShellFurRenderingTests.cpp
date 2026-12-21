@@ -1249,7 +1249,7 @@ public:
             };
 
             auto runVariant = [&](bool enableProxy, float proxyMaxError, bool useIndirect,
-                                  const char* debugView, bool collectOverdraw) -> RunOutput {
+                                  bool hybridCoreBlend, const char* debugView, bool collectOverdraw) -> RunOutput {
                 std::string log;
                 RenderSampleLoadResult sample;
                 require(loadBuiltInRenderSample("shell-fur-compare-lookdev", sample, log),
@@ -1273,6 +1273,9 @@ public:
                     node->properties["useIndirectPreCull"] = useIndirect;
                     node->properties["collectOverdrawStats"] = collectOverdraw;
                     node->properties["debugView"] = debugView;
+                }
+                if (auto* fb = sample.graph.findNode("FurBlend")) {
+                    fb->properties["hybridCoreBlend"] = hybridCoreBlend;
                 }
                 if (auto* fv = sample.graph.findNode("FurVis")) {
                     fv->properties["collectGpuStats"] = true;
@@ -1355,69 +1358,80 @@ public:
                 return count > 0u ? sum / double(count) : 1.0;
             };
 
-            // 1. Full-res Indirect vs 16K Biased Proxy Indirect vs 16K Direct (Task->Mesh)
-            const RunOutput fullIndirect  = runVariant(false, 0.015f, true,  "shaded", false);
-            const RunOutput proxyIndirect = runVariant(true,  0.015f, true,  "shaded", true);
-            const RunOutput proxyDirect   = runVariant(true,  0.015f, false, "shaded", true);
-            const RunOutput overdrawHeat  = runVariant(true,  0.015f, true,  "overdraw", true);
+            // 1. Full-res Indirect vs 16K Biased Proxy (Hybrid Core+Tip vs Pure Indirect vs Direct Task->Mesh)
+            const RunOutput fullIndirect    = runVariant(false, 0.015f, true,  true,  "shaded", false);
+            const RunOutput proxyHybrid     = runVariant(true,  0.015f, true,  true,  "shaded", true);
+            const RunOutput proxyPureInd    = runVariant(true,  0.015f, true,  false, "shaded", true);
+            const RunOutput proxyDirect     = runVariant(true,  0.015f, false, false, "shaded", false);
+            const RunOutput overdrawHeat    = runVariant(true,  0.015f, true,  true,  "overdraw", true);
 
             // A. Verify Proxy anti-penetration normal bias contract & visual parity vs full-res.
             require(fullIndirect.proxyTris == fullIndirect.sourceTris && fullIndirect.proxyBiasLocal == 0.0f,
                     "Expected zero proxyBiasLocal when proxy simplification is disabled, got " +
                     std::to_string(fullIndirect.proxyBiasLocal));
-            require(proxyIndirect.proxyTris <= 18000u && proxyIndirect.proxyTris < fullIndirect.sourceTris / 4u,
+            require(proxyHybrid.proxyTris <= 18000u && proxyHybrid.proxyTris < fullIndirect.sourceTris / 4u,
                     "Expected 16K proxy simplification to reduce triangles >4x");
-            require(proxyIndirect.proxyBiasLocal > 1e-5f && proxyIndirect.proxyBiasLocal <= 0.060f * 0.15f + 1e-6f,
+            require(proxyHybrid.proxyBiasLocal > 1e-5f && proxyHybrid.proxyBiasLocal <= 0.060f * 0.15f + 1e-6f,
                     "Expected positive bounded proxyBiasLocal on simplified proxy, got " +
-                    std::to_string(proxyIndirect.proxyBiasLocal));
+                    std::to_string(proxyHybrid.proxyBiasLocal));
 
-            const double proxyDiffDeferred = halfMeanAbsDiff(fullIndirect.rgba, proxyIndirect.rgba, false);
-            const double proxyDiffBlend    = halfMeanAbsDiff(fullIndirect.rgba, proxyIndirect.rgba, true);
+            const double proxyDiffDeferred = halfMeanAbsDiff(fullIndirect.rgba, proxyHybrid.rgba, false);
+            const double proxyDiffBlend    = halfMeanAbsDiff(fullIndirect.rgba, proxyHybrid.rgba, true);
             require(proxyDiffDeferred < 0.04 && proxyDiffBlend < 0.04,
                     "Biased 16K proxy diverged from full-res reference: deferredDiff=" +
                     std::to_string(proxyDiffDeferred) + ", blendDiff=" + std::to_string(proxyDiffBlend));
 
-            // B. Verify Compute Pre-Cull + Indirect Mesh Draw parity vs Direct Task->Mesh on BOTH Deferred & Blend.
-            require(proxyIndirect.gpuStats.emittedShellMeshGroups > 0u,
+            // B. Verify Compute Pre-Cull + Indirect Mesh Draw parity vs Direct Task->Mesh AND Hybrid Core+Tip parity vs Pure Blend.
+            require(proxyPureInd.gpuStats.emittedShellMeshGroups > 0u,
                     "Indirect Pre-Cull emitted zero shell mesh groups");
-            require(proxyIndirect.gpuStats.normalConeCulledClusters > 10u,
+            require(proxyPureInd.gpuStats.normalConeCulledClusters > 10u,
                     "Indirect Pre-Cull did not cull back-facing normal-cone clusters");
-            const double indirectDiffDeferred = halfMeanAbsDiff(proxyIndirect.rgba, proxyDirect.rgba, false);
-            const double indirectDiffBlend    = halfMeanAbsDiff(proxyIndirect.rgba, proxyDirect.rgba, true);
+            const double indirectDiffDeferred = halfMeanAbsDiff(proxyPureInd.rgba, proxyDirect.rgba, false);
+            const double indirectDiffBlend    = halfMeanAbsDiff(proxyPureInd.rgba, proxyDirect.rgba, true);
             require(indirectDiffDeferred < 0.03 && indirectDiffBlend < 0.03,
                     "Indirect Pre-Cull diverged from Direct Task->Mesh: deferredDiff=" +
                     std::to_string(indirectDiffDeferred) + ", blendDiff=" + std::to_string(indirectDiffBlend));
+            const double hybridVsPureBlendDiff = halfMeanAbsDiff(proxyHybrid.rgba, proxyPureInd.rgba, true);
+            require(hybridVsPureBlendDiff < 0.03,
+                    "Hybrid Deferred-Core + Alpha-Tip diverged from Pure Alpha-Blend: diff=" +
+                    std::to_string(hybridVsPureBlendDiff));
 
-            // C. Verify Overdraw histogram readback & Deferred global outer-to-inner Early-Z overdraw reduction.
-            require(proxyIndirect.deferredOverdraw.valid && proxyIndirect.deferredOverdraw.coveredPixels > 10000u &&
-                    proxyIndirect.deferredOverdraw.averageOverdraw > 1.0 &&
-                    proxyIndirect.deferredOverdraw.maxOverdraw >= proxyIndirect.deferredOverdraw.p99Overdraw &&
-                    proxyIndirect.deferredOverdraw.p99Overdraw >= proxyIndirect.deferredOverdraw.p50Overdraw,
+            // C. Verify Overdraw histogram readback, Hybrid Core+Tip overdraw reduction, and Deferred Early-Z reduction.
+            require(proxyHybrid.deferredOverdraw.valid && proxyHybrid.deferredOverdraw.coveredPixels > 10000u &&
+                    proxyHybrid.deferredOverdraw.averageOverdraw > 1.0 &&
+                    proxyHybrid.deferredOverdraw.maxOverdraw >= proxyHybrid.deferredOverdraw.p99Overdraw &&
+                    proxyHybrid.deferredOverdraw.p99Overdraw >= proxyHybrid.deferredOverdraw.p50Overdraw,
                     "Invalid Deferred Overdraw stats on Indirect path");
-            require(proxyIndirect.blendOverdraw.valid && proxyIndirect.blendOverdraw.coveredPixels > 10000u &&
-                    proxyIndirect.blendOverdraw.averageOverdraw > 1.0 &&
-                    proxyIndirect.blendOverdraw.maxOverdraw >= proxyIndirect.blendOverdraw.p99Overdraw &&
-                    proxyIndirect.blendOverdraw.p99Overdraw >= proxyIndirect.blendOverdraw.p50Overdraw,
-                    "Invalid Blend Overdraw stats on Indirect path");
-            require(proxyIndirect.deferredOverdraw.averageOverdraw < proxyIndirect.blendOverdraw.averageOverdraw,
+            require(proxyHybrid.blendOverdraw.valid && proxyHybrid.blendOverdraw.coveredPixels > 10000u &&
+                    proxyHybrid.blendOverdraw.averageOverdraw > 1.0 &&
+                    proxyHybrid.blendOverdraw.maxOverdraw >= proxyHybrid.blendOverdraw.p99Overdraw &&
+                    proxyHybrid.blendOverdraw.p99Overdraw >= proxyHybrid.blendOverdraw.p50Overdraw,
+                    "Invalid Hybrid Blend Overdraw stats on Indirect path");
+            require(proxyPureInd.blendOverdraw.valid &&
+                    proxyHybrid.blendOverdraw.averageOverdraw < proxyPureInd.blendOverdraw.averageOverdraw,
+                    "Expected Hybrid Deferred-Core + Alpha-Tip overdraw (" +
+                    std::to_string(proxyHybrid.blendOverdraw.averageOverdraw) +
+                    ") < Pure Alpha-Blend overdraw (" +
+                    std::to_string(proxyPureInd.blendOverdraw.averageOverdraw) + ")");
+            require(proxyPureInd.deferredOverdraw.averageOverdraw < proxyPureInd.blendOverdraw.averageOverdraw,
                     "Expected Deferred outer-to-inner Early-Z overdraw (" +
-                    std::to_string(proxyIndirect.deferredOverdraw.averageOverdraw) +
-                    ") < Blend overdraw (" + std::to_string(proxyIndirect.blendOverdraw.averageOverdraw) + ")");
+                    std::to_string(proxyPureInd.deferredOverdraw.averageOverdraw) +
+                    ") < Pure Blend overdraw (" + std::to_string(proxyPureInd.blendOverdraw.averageOverdraw) + ")");
             require(overdrawHeat.leftMeanLuma > 0.02 && overdrawHeat.rightMeanLuma > 0.02,
                     "Overdraw heatmap debugView rendered black on Deferred or Blend half");
 
             std::string summary =
-                "validated ProxyBias(" + std::to_string(proxyIndirect.proxyBiasLocal * 1000.0f) +
+                "validated ProxyBias(" + std::to_string(proxyHybrid.proxyBiasLocal * 1000.0f) +
                 "mm, fullVsProxyDiff def=" + std::to_string(proxyDiffDeferred) +
                 "/blend=" + std::to_string(proxyDiffBlend) +
                 "), IndirectVsDirect(def=" + std::to_string(indirectDiffDeferred) +
                 "/blend=" + std::to_string(indirectDiffBlend) +
-                ", emittedMG=" + std::to_string(proxyIndirect.gpuStats.emittedShellMeshGroups) +
-                ", ncCull=" + std::to_string(proxyIndirect.gpuStats.normalConeCulledClusters) +
-                "), Overdraw(Deferred avg=" + std::to_string(proxyIndirect.deferredOverdraw.averageOverdraw) +
-                "/p99=" + std::to_string(proxyIndirect.deferredOverdraw.p99Overdraw) +
-                " < Blend avg=" + std::to_string(proxyIndirect.blendOverdraw.averageOverdraw) +
-                "/p99=" + std::to_string(proxyIndirect.blendOverdraw.p99Overdraw) + ")";
+                ", emittedMG=" + std::to_string(proxyPureInd.gpuStats.emittedShellMeshGroups) +
+                ", ncCull=" + std::to_string(proxyPureInd.gpuStats.normalConeCulledClusters) +
+                "), HybridCoreTip(diff=" + std::to_string(hybridVsPureBlendDiff) +
+                ", odAvg=" + std::to_string(proxyHybrid.blendOverdraw.averageOverdraw) +
+                " < pureBlend=" + std::to_string(proxyPureInd.blendOverdraw.averageOverdraw) +
+                ", deferred=" + std::to_string(proxyPureInd.deferredOverdraw.averageOverdraw) + ")";
             spdlog::info("[ShellFurRegression] {}", summary);
             return RHITestResult::pass(summary);
         } catch (const std::exception& e) {

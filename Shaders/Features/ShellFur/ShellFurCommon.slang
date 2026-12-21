@@ -667,6 +667,13 @@ ShellFurDensitySample sfSampleFurDensity(ShellFurPassParams p, ShellFurInstanceG
     if (coverageMask <= 0.04 || lenScale <= 0.02 || h > lenScale + 0.02) {
         return s;
     }
+    if (lenScale > 0.08 && h <= lenScale * 0.043 && coverageMask >= 0.95) {
+        s.coverage = coverageMask;
+        s.strandHeight = lenScale;
+        s.variation = 0.5;
+        s.clumpDensity = 1.0;
+        return s;
+    }
 
     float densScale = saturate(ldMask.g);
     float curlScale = lerp(0.25, 1.75, saturate(ldMask.b));
@@ -709,6 +716,15 @@ ShellFurDensitySample sfSampleFurWithMicroParallax(
     float lenScale = saturate(ldMask.r);
     float coverageMask = saturate(ldMask.a);
     if (coverageMask <= 0.04 || lenScale <= 0.02 || h > lenScale + dh * 0.5 + 0.02) {
+        return emptySample;
+    }
+
+    // Fast-path: deep inside solid undercoat (smoothstep == 1.0), skip dual-scale Voronoi & micro-parallax ALU cleanly.
+    if (lenScale > 0.08 && h <= lenScale * 0.043 && coverageMask >= 0.95) {
+        emptySample.coverage = coverageMask;
+        emptySample.strandHeight = lenScale;
+        emptySample.variation = 0.5;
+        emptySample.clumpDensity = 1.0;
         return emptySample;
     }
 
