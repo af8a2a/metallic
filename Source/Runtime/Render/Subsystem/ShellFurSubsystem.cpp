@@ -444,6 +444,14 @@ Result<std::string> ShellFurSubsystem::loadOrCacheTextureKey(
     entry.height = static_cast<uint32_t>(h);
     const size_t byteCount = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
     entry.pendingRgba8.assign(pixels, pixels + byteCount);
+    if (!srgb) {
+        const size_t texelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+        entry.cpuLenCovRG.resize(texelCount * 2u);
+        for (size_t i = 0; i < texelCount; ++i) {
+            entry.cpuLenCovRG[i * 2u + 0u] = pixels[i * 4u + 0u];
+            entry.cpuLenCovRG[i * 2u + 1u] = pixels[i * 4u + 3u];
+        }
+    }
     entry.needsUpload = true;
     stbi_image_free(pixels);
 
@@ -557,6 +565,77 @@ Result<> ShellFurSubsystem::rebuildFromScene(
 
         const uint32_t clusterOffset = runningClusterOffset;
         uint32_t instanceClusterCount = 0u;
+
+        uint32_t lenSlot = kShellFurInvalidTextureSlot;
+        uint32_t combSlot = kShellFurInvalidTextureSlot;
+        uint32_t colorSlot = kShellFurInvalidTextureSlot;
+        if (auto r = registerTexture(inst.lengthDensityMap, false, lenSlot); !r) { return r; }
+        if (auto r = registerTexture(inst.combFlowMap, false, combSlot); !r) { return r; }
+        if (auto r = registerTexture(inst.colorTintMap, true, colorSlot); !r) { return r; }
+
+        const CachedFurTexture* lenTex = nullptr;
+        if (lenSlot != kShellFurInvalidTextureSlot && lenSlot < activeTextureKeys_.size()) {
+            if (const auto it = textureCache_.find(activeTextureKeys_[lenSlot]);
+                it != textureCache_.end() && !it->second.cpuLenCovRG.empty() &&
+                it->second.width > 0u && it->second.height > 0u) {
+                lenTex = &it->second;
+            }
+        }
+
+        auto packLenCov = [](float maxLen, float maxCov) -> uint32_t {
+            const uint32_t l16 = static_cast<uint32_t>(std::lround(std::clamp(maxLen, 0.0f, 1.0f) * 65535.0f)) & 0xFFFFu;
+            const uint32_t c16 = static_cast<uint32_t>(std::lround(std::clamp(maxCov, 0.0f, 1.0f) * 65535.0f)) & 0xFFFFu;
+            return l16 | (c16 << 16u);
+        };
+        auto sampleLenCovTexel = [&](int32_t tx, int32_t ty, float& maxLen, float& maxCov) {
+            const int32_t w = static_cast<int32_t>(lenTex->width);
+            const int32_t h = static_cast<int32_t>(lenTex->height);
+            int32_t wx = tx % w;
+            if (wx < 0) { wx += w; }
+            int32_t wy = ty % h;
+            if (wy < 0) { wy += h; }
+            const size_t base = (static_cast<size_t>(wy) * lenTex->width + static_cast<size_t>(wx)) * 2u;
+            maxLen = std::max(maxLen, static_cast<float>(lenTex->cpuLenCovRG[base + 0u]) / 255.0f);
+            maxCov = std::max(maxCov, static_cast<float>(lenTex->cpuLenCovRG[base + 1u]) / 255.0f);
+        };
+        auto sampleLenCovUV = [&](float2 uv, float& maxLen, float& maxCov) {
+            const float fu = uv.x - std::floor(uv.x);
+            const float fv = uv.y - std::floor(uv.y);
+            const int32_t tx = static_cast<int32_t>(std::floor(fu * static_cast<float>(lenTex->width)));
+            const int32_t ty = static_cast<int32_t>(std::floor(fv * static_cast<float>(lenTex->height)));
+            // 2x2 neighborhood conservatively bounds bilinear filtering footprint.
+            sampleLenCovTexel(tx, ty, maxLen, maxCov);
+            sampleLenCovTexel(tx + 1, ty, maxLen, maxCov);
+            sampleLenCovTexel(tx, ty + 1, maxLen, maxCov);
+            sampleLenCovTexel(tx + 1, ty + 1, maxLen, maxCov);
+        };
+        auto accumulateTriangleLenCov = [&](float2 uv0, float2 uv1, float2 uv2, float& maxLen, float& maxCov) {
+            sampleLenCovUV(uv0, maxLen, maxCov);
+            sampleLenCovUV(uv1, maxLen, maxCov);
+            sampleLenCovUV(uv2, maxLen, maxCov);
+            sampleLenCovUV(float2(0.5f * (uv0.x + uv1.x), 0.5f * (uv0.y + uv1.y)), maxLen, maxCov);
+            sampleLenCovUV(float2(0.5f * (uv1.x + uv2.x), 0.5f * (uv1.y + uv2.y)), maxLen, maxCov);
+            sampleLenCovUV(float2(0.5f * (uv2.x + uv0.x), 0.5f * (uv2.y + uv0.y)), maxLen, maxCov);
+            sampleLenCovUV(float2((uv0.x + uv1.x + uv2.x) / 3.0f, (uv0.y + uv1.y + uv2.y) / 3.0f), maxLen, maxCov);
+
+            const float minU = std::min({uv0.x, uv1.x, uv2.x});
+            const float maxU = std::max({uv0.x, uv1.x, uv2.x});
+            const float minV = std::min({uv0.y, uv1.y, uv2.y});
+            const float maxV = std::max({uv0.y, uv1.y, uv2.y});
+            if ((maxU - minU) < 0.25f && (maxV - minV) < 0.25f) {
+                const int32_t x0 = static_cast<int32_t>(std::floor(minU * static_cast<float>(lenTex->width)));
+                const int32_t x1 = static_cast<int32_t>(std::ceil(maxU * static_cast<float>(lenTex->width)));
+                const int32_t y0 = static_cast<int32_t>(std::floor(minV * static_cast<float>(lenTex->height)));
+                const int32_t y1 = static_cast<int32_t>(std::ceil(maxV * static_cast<float>(lenTex->height)));
+                const int32_t stepX = std::max(1, (x1 - x0) / 8);
+                const int32_t stepY = std::max(1, (y1 - y0) / 8);
+                for (int32_t ty = y0; ty <= y1; ty += stepY) {
+                    for (int32_t tx = x0; tx <= x1; tx += stepX) {
+                        sampleLenCovTexel(tx, ty, maxLen, maxCov);
+                    }
+                }
+            }
+        };
 
         if (needGeometryRebuild) {
             const uint32_t vertexBase = static_cast<uint32_t>(pendingVertices_.size());
@@ -736,6 +815,8 @@ Result<> ShellFurSubsystem::rebuildFromScene(
                 }
 
                 clusterFaceNormals.clear();
+                float clusterMaxLen = (lenTex != nullptr && !prim.texcoords0.empty()) ? 0.0f : 1.0f;
+                float clusterMaxCov = (lenTex != nullptr && !prim.texcoords0.empty()) ? 0.0f : 1.0f;
                 for (uint32_t ti = 0; ti < ml.triangle_count; ++ti) {
                     const uint8_t l0 = tPtr[ti * 3u + 0u];
                     const uint8_t l1 = tPtr[ti * 3u + 1u];
@@ -749,6 +830,13 @@ Result<> ShellFurSubsystem::rebuildFromScene(
                     meshletOrderedTris.push_back(g0);
                     meshletOrderedTris.push_back(g1);
                     meshletOrderedTris.push_back(g2);
+
+                    if (lenTex != nullptr && g0 < prim.texcoords0.size() &&
+                        g1 < prim.texcoords0.size() && g2 < prim.texcoords0.size()) {
+                        accumulateTriangleLenCov(
+                            prim.texcoords0[g0], prim.texcoords0[g1], prim.texcoords0[g2],
+                            clusterMaxLen, clusterMaxCov);
+                    }
 
                     const float3& p0 = prim.positions[g0];
                     const float3& p1 = prim.positions[g1];
@@ -774,6 +862,7 @@ Result<> ShellFurSubsystem::rebuildFromScene(
                 cluster.ranges[2] = firstMeshTri;
                 cluster.ranges[3] = ml.triangle_count;
                 cluster.meta[0] = gpuInstanceIndex;
+                cluster.meta[1] = packLenCov(clusterMaxLen, clusterMaxCov);
                 pendingClusters_.push_back(cluster);
                 ++instanceClusterCount;
             }
@@ -863,6 +952,8 @@ Result<> ShellFurSubsystem::rebuildFromScene(
                 float3 fmin(std::numeric_limits<float>::max());
                 float3 fmax(std::numeric_limits<float>::lowest());
                 finClusterNormals.clear();
+                float finMaxLen = (lenTex != nullptr && !prim.texcoords0.empty()) ? 0.0f : 1.0f;
+                float finMaxCov = (lenTex != nullptr && !prim.texcoords0.empty()) ? 0.0f : 1.0f;
                 for (uint32_t k = 0; k < eCount; ++k) {
                     const auto& fe = pendingFinEdges_[firstEdge + k];
                     const auto& va = pendingVertices_[fe.vertexInstanceFlags[0]];
@@ -875,6 +966,13 @@ Result<> ShellFurSubsystem::rebuildFromScene(
                     fmax.z = std::max({fmax.z, va.positionLength[2], vb.positionLength[2]});
                     finClusterNormals.emplace_back(fe.faceNormal0Length[0], fe.faceNormal0Length[1], fe.faceNormal0Length[2]);
                     finClusterNormals.emplace_back(fe.faceNormal1Coord[0], fe.faceNormal1Coord[1], fe.faceNormal1Coord[2]);
+                    if (lenTex != nullptr) {
+                        const float2 uva(va.shadingNormalU[3], va.smoothNormalV[3]);
+                        const float2 uvb(vb.shadingNormalU[3], vb.smoothNormalV[3]);
+                        sampleLenCovUV(uva, finMaxLen, finMaxCov);
+                        sampleLenCovUV(uvb, finMaxLen, finMaxCov);
+                        sampleLenCovUV(float2(0.5f * (uva.x + uvb.x), 0.5f * (uva.y + uvb.y)), finMaxLen, finMaxCov);
+                    }
                 }
                 const float3 fc(0.5f * (fmin.x + fmax.x), 0.5f * (fmin.y + fmax.y), 0.5f * (fmin.z + fmax.z));
                 float fMaxDistSq = 0.0f;
@@ -897,7 +995,7 @@ Result<> ShellFurSubsystem::rebuildFromScene(
                 fcluster.ranges[0] = firstEdge;
                 fcluster.ranges[1] = eCount;
                 fcluster.ranges[2] = gpuInstanceIndex;
-                fcluster.ranges[3] = 0u;
+                fcluster.ranges[3] = packLenCov(finMaxLen, finMaxCov);
                 pendingFinClusters_.push_back(fcluster);
             }
         } else {
@@ -1086,12 +1184,6 @@ Result<> ShellFurSubsystem::rebuildFromScene(
         gpu.shadingParams1[2] = inst.colorMapStrength;
         gpu.shadingParams1[3] = inst.maxDisplacement;
 
-        uint32_t lenSlot = kShellFurInvalidTextureSlot;
-        uint32_t combSlot = kShellFurInvalidTextureSlot;
-        uint32_t colorSlot = kShellFurInvalidTextureSlot;
-        if (auto r = registerTexture(inst.lengthDensityMap, false, lenSlot); !r) { return r; }
-        if (auto r = registerTexture(inst.combFlowMap, false, combSlot); !r) { return r; }
-        if (auto r = registerTexture(inst.colorTintMap, true, colorSlot); !r) { return r; }
         uint32_t texFlags = 0u;
         if (lenSlot != kShellFurInvalidTextureSlot) { texFlags |= kShellFurTexFlagLengthDensity; }
         if (combSlot != kShellFurInvalidTextureSlot) { texFlags |= kShellFurTexFlagCombFlow; }
@@ -1473,6 +1565,11 @@ Result<> ShellFurSubsystem::recordPreGraph(const RenderSubsystemFrameContext& co
 void ShellFurSubsystem::shutdown()
 {
     clearSnapshot(nullptr);
+    deferredOverdrawBuffer_.reset();
+    deferredOverdrawWidth_ = 0;
+    deferredOverdrawHeight_ = 0;
+    lastDeferredOverdrawStats_ = {};
+    lastBlendOverdrawStats_ = {};
     textureCache_.clear();
     dynamicsStates_.clear();
     observedScene_ = nullptr;

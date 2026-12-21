@@ -13,6 +13,8 @@
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Render/Subsystem/ShellFurSubsystem.h"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -450,6 +452,7 @@ uint32_t parseDebugView(const RenderGraphProperties& props)
     if (mode == "coverage") { return 4u; }
     if (mode == "lodHeatmap") { return 5u; }
     if (mode == "finsOnly") { return 6u; }
+    if (mode == "overdraw") { return 7u; }
     return 0u;
 }
 
@@ -700,6 +703,320 @@ struct ShellFurHZBHistory {
     }
 };
 
+// Zero-overhead-when-disabled per-pixel fragment overdraw counter + 256-bin GPU histogram readback.
+class ShellFurOverdrawTracker {
+public:
+    static constexpr size_t kReadbackSlots = 2u;
+
+    Result<> compile(Device& device, std::string& log)
+    {
+        if (auto r = ShaderRegistry::instance().getComputeKernel(
+                device,
+                {.moduleName = "Features/ShellFur/ShellFur",
+                 .entryPointName = "shellFurOverdrawClearMain",
+                 .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = parameterAbi<ShellFurOverdrawParams>(kShellFurOverdrawABI),
+                 .debugName = "ShellFurOverdrawClear"},
+                clearKernel_,
+                log); !r) {
+            return r;
+        }
+        return ShaderRegistry::instance().getComputeKernel(
+            device,
+            {.moduleName = "Features/ShellFur/ShellFur",
+             .entryPointName = "shellFurOverdrawReduceMain",
+             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = parameterAbi<ShellFurOverdrawParams>(kShellFurOverdrawABI),
+             .debugName = "ShellFurOverdrawReduce"},
+            reduceKernel_,
+            log);
+    }
+
+    std::shared_ptr<Buffer> overdrawBuffer() const { return overdrawBuffer_; }
+
+    Result<> beginFrame(
+        Device& device,
+        CommandBuffer& cmd,
+        ResourceRegistry& registry,
+        ParameterWriter& passWriter,
+        ShellFurPassParams& passParams,
+        ShellFurSubsystem* furSub,
+        bool isBlendPass,
+        uint32_t w,
+        uint32_t h)
+    {
+        if (w == 0u || h == 0u) {
+            return {};
+        }
+        if (auto r = ensureAllocated(device, w, h); !r) {
+            return r;
+        }
+        publishCompletedSlot(furSub, isBlendPass);
+
+        if (auto r = cmd.retainResource(overdrawBuffer_); !r) { return r; }
+        if (auto r = cmd.retainResource(overdrawDepthBuffer_); !r) { return r; }
+        if (auto r = cmd.retainResource(histogramBuffer_); !r) { return r; }
+
+        const uint32_t pixelCount = w * h;
+        ParameterWriter clearWriter(device, registry, RenderFrameContext::from(cmd));
+        ShellFurOverdrawParams op{};
+        op.overdrawBuffer = clearWriter.buffer(overdrawBuffer_.get());
+        op.overdrawDepthBuffer = clearWriter.buffer(overdrawDepthBuffer_.get());
+        op.histogramBuffer = clearWriter.buffer(histogramBuffer_.get());
+        op.pixelCount = pixelCount;
+        op.statsUintCount = kShellFurOverdrawStatsUints;
+        auto encoded = clearWriter.encode(op, kShellFurOverdrawABI);
+        if (!encoded) {
+            return makeError(encoded.error());
+        }
+        const uint32_t clearGroups = (std::max(pixelCount, kShellFurOverdrawStatsUints) + 255u) / 256u;
+        if (auto r = clearKernel_.dispatch(cmd, *encoded, clearGroups, 1u, 1u); !r) {
+            return r;
+        }
+
+        const std::array<BufferBarrierDesc, 3> afterClear = {
+            BufferBarrierDesc{
+                .buffer = overdrawBuffer_.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::FragmentShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+            },
+            BufferBarrierDesc{
+                .buffer = overdrawDepthBuffer_.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::FragmentShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+            },
+            BufferBarrierDesc{
+                .buffer = histogramBuffer_.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+            },
+        };
+        if (auto r = cmd.synchronize({.buffers = {afterClear.data(), afterClear.size()}}); !r) {
+            return r;
+        }
+
+        passParams.overdrawBuffer = passWriter.buffer(overdrawBuffer_.get());
+        passParams.overdrawDepthBuffer = passWriter.buffer(overdrawDepthBuffer_.get());
+        passParams.hasOverdrawBuffer = 1u;
+        return {};
+    }
+
+    Result<> endFrame(
+        Device& device,
+        CommandBuffer& cmd,
+        ResourceRegistry& registry,
+        uint32_t w,
+        uint32_t h,
+        uint64_t frameIndex)
+    {
+        if (!overdrawBuffer_ || !histogramBuffer_ || w == 0u || h == 0u) {
+            return {};
+        }
+
+        const BufferBarrierDesc fragToRead{
+            .buffer = overdrawBuffer_.get(),
+            .before = {PipelineStageBits::FragmentShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+        };
+        if (auto r = cmd.synchronize({.buffers = {&fragToRead, 1}}); !r) {
+            return r;
+        }
+
+        const uint32_t pixelCount = w * h;
+        ParameterWriter reduceWriter(device, registry, RenderFrameContext::from(cmd));
+        ShellFurOverdrawParams op{};
+        op.overdrawBuffer = reduceWriter.buffer(overdrawBuffer_.get());
+        op.overdrawDepthBuffer = reduceWriter.buffer(overdrawDepthBuffer_.get());
+        op.histogramBuffer = reduceWriter.buffer(histogramBuffer_.get());
+        op.pixelCount = pixelCount;
+        op.statsUintCount = kShellFurOverdrawStatsUints;
+        auto encoded = reduceWriter.encode(op, kShellFurOverdrawABI);
+        if (!encoded) {
+            return makeError(encoded.error());
+        }
+        const uint32_t reduceGroups = (pixelCount + 255u) / 256u;
+        if (auto r = reduceKernel_.dispatch(cmd, *encoded, reduceGroups, 1u, 1u); !r) {
+            return r;
+        }
+
+        const BufferBarrierDesc reduceToCopy{
+            .buffer = histogramBuffer_.get(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+        };
+        if (auto r = cmd.synchronize({.buffers = {&reduceToCopy, 1}}); !r) {
+            return r;
+        }
+
+        ReadbackSlot& slot = readbackSlots_[slotCursor_];
+        const uint64_t statsBytes = static_cast<uint64_t>(kShellFurOverdrawStatsUints) * sizeof(uint32_t);
+        auto srcSlice = histogramBuffer_->slice({.offset = 0u, .size = statsBytes});
+        auto dstSlice = slot.buffer->slice({.offset = 0u, .size = statsBytes});
+        if (!srcSlice || !dstSlice) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (auto r = cmd.retainResource(slot.buffer); !r) { return r; }
+        if (auto r = cmd.copyBuffer(*srcSlice, *dstSlice); !r) { return r; }
+
+        slot.width = w;
+        slot.height = h;
+        slot.frameIndex = frameIndex;
+        slot.pending = true;
+        slotCursor_ = (slotCursor_ + 1u) % kReadbackSlots;
+        return {};
+    }
+
+private:
+    struct ReadbackSlot {
+        std::shared_ptr<Buffer> buffer;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint64_t frameIndex = 0;
+        bool pending = false;
+    };
+
+    Result<> ensureAllocated(Device& device, uint32_t w, uint32_t h)
+    {
+        const uint64_t pixelBytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * sizeof(uint32_t);
+        if (!overdrawBuffer_ || !overdrawDepthBuffer_ || width_ != w || height_ != h) {
+            const BufferDesc perPixelDesc{
+                .size = std::max<uint64_t>(pixelBytes, 16u),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::Device,
+            };
+            auto odRes = device.createBuffer(perPixelDesc);
+            if (!odRes || !*odRes) {
+                return makeError(odRes ? Error::Failure : odRes.error());
+            }
+            auto odDepthRes = device.createBuffer(perPixelDesc);
+            if (!odDepthRes || !*odDepthRes) {
+                return makeError(odDepthRes ? Error::Failure : odDepthRes.error());
+            }
+            overdrawBuffer_ = std::shared_ptr<Buffer>(std::move(*odRes));
+            overdrawDepthBuffer_ = std::shared_ptr<Buffer>(std::move(*odDepthRes));
+            width_ = w;
+            height_ = h;
+            for (auto& slot : readbackSlots_) {
+                slot.pending = false;
+            }
+        }
+        const uint64_t statsBytes = static_cast<uint64_t>(kShellFurOverdrawStatsUints) * sizeof(uint32_t);
+        if (!histogramBuffer_) {
+            auto histRes = device.createBuffer(BufferDesc{
+                .size = statsBytes,
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::Device,
+            });
+            if (!histRes || !*histRes) {
+                return makeError(histRes ? Error::Failure : histRes.error());
+            }
+            histogramBuffer_ = std::shared_ptr<Buffer>(std::move(*histRes));
+        }
+        for (auto& slot : readbackSlots_) {
+            if (!slot.buffer) {
+                auto rbRes = device.createBuffer(BufferDesc{
+                    .size = statsBytes,
+                    .usage = BufferUsageBits::TransferDestination,
+                    .memoryLocation = MemoryLocation::HostReadback,
+                });
+                if (!rbRes || !*rbRes) {
+                    return makeError(rbRes ? Error::Failure : rbRes.error());
+                }
+                slot.buffer = std::shared_ptr<Buffer>(std::move(*rbRes));
+                slot.pending = false;
+            }
+        }
+        return {};
+    }
+
+    void publishCompletedSlot(ShellFurSubsystem* furSub, bool isBlendPass)
+    {
+        ReadbackSlot& slot = readbackSlots_[slotCursor_];
+        if (!slot.pending || !slot.buffer || slot.width == 0u || slot.height == 0u) {
+            return;
+        }
+        slot.pending = false;
+
+        std::array<uint32_t, kShellFurOverdrawStatsUints> data{};
+        if (!readHostBuffer(slot.buffer.get(), data.data(), data.size() * sizeof(uint32_t))) {
+            return;
+        }
+
+        ShellFurOverdrawStats stats{};
+        stats.width = slot.width;
+        stats.height = slot.height;
+        stats.totalPixels = data[259] != 0u ? data[259] : (slot.width * slot.height);
+        stats.totalInvocations = data[256];
+        stats.coveredPixels = data[257];
+        stats.maxOverdraw = data[258];
+        stats.averageOverdraw = (stats.coveredPixels > 0u)
+            ? static_cast<float>(double(stats.totalInvocations) / double(stats.coveredPixels))
+            : 0.0f;
+        stats.fullFrameAverageOverdraw = (stats.totalPixels > 0u)
+            ? static_cast<float>(double(stats.totalInvocations) / double(stats.totalPixels))
+            : 0.0f;
+
+        auto percentileOverCovered = [&](double q) -> uint32_t {
+            if (stats.coveredPixels == 0u) {
+                return 0u;
+            }
+            const uint64_t target = std::clamp<uint64_t>(
+                static_cast<uint64_t>(std::ceil(q * double(stats.coveredPixels))),
+                1u,
+                stats.coveredPixels);
+            uint64_t accum = 0u;
+            for (uint32_t bin = 1u; bin < kShellFurOverdrawHistogramBins; ++bin) {
+                accum += data[bin];
+                if (accum >= target) {
+                    return bin;
+                }
+            }
+            return stats.maxOverdraw;
+        };
+
+        stats.p50Overdraw = percentileOverCovered(0.50);
+        stats.p95Overdraw = percentileOverCovered(0.95);
+        stats.p99Overdraw = percentileOverCovered(0.99);
+        stats.valid = true;
+
+        if (furSub != nullptr) {
+            furSub->setLastOverdrawStats(isBlendPass, stats);
+        }
+
+        const double coveredPct = (stats.totalPixels > 0u)
+            ? (100.0 * double(stats.coveredPixels) / double(stats.totalPixels))
+            : 0.0;
+        spdlog::info(
+            "[ShellFurOverdraw] pass={} frame={} {}x{} covered={}/{} ({:.2f}%) invocations={} avg={:.2f} fullAvg={:.2f} p50={} p95={} p99={} max={}",
+            isBlendPass ? "ShellFurBlendPass" : "ShellFurVisibilityPass",
+            slot.frameIndex,
+            stats.width,
+            stats.height,
+            stats.coveredPixels,
+            stats.totalPixels,
+            coveredPct,
+            stats.totalInvocations,
+            stats.averageOverdraw,
+            stats.fullFrameAverageOverdraw,
+            stats.p50Overdraw,
+            stats.p95Overdraw,
+            stats.p99Overdraw,
+            stats.maxOverdraw);
+    }
+
+    ComputeKernel clearKernel_;
+    ComputeKernel reduceKernel_;
+    std::shared_ptr<Buffer> overdrawBuffer_;
+    std::shared_ptr<Buffer> overdrawDepthBuffer_;
+    std::shared_ptr<Buffer> histogramBuffer_;
+    std::array<ReadbackSlot, kReadbackSlots> readbackSlots_{};
+    size_t slotCursor_ = 0u;
+    uint32_t width_ = 0u;
+    uint32_t height_ = 0u;
+};
+
 Result<> compileShellFurShaderStage(
     Device& device,
     const char* entryPoint,
@@ -850,7 +1167,9 @@ void pushCommonSettings(std::vector<RenderGraphRuntimeSetting>& settings)
                                            {"Self-Shadow", "selfShadow"},
                                            {"Coverage", "coverage"},
                                            {"LOD Heatmap", "lodHeatmap"},
-                                           {"Fins Only", "finsOnly"}}));
+                                           {"Fins Only", "finsOnly"},
+                                           {"Overdraw Heatmap", "overdraw"}}));
+    settings.push_back(runtimeBoolSetting("collectOverdrawStats", "Collect Per-Pixel Overdraw Stats", false, false));
 }
 
 // ============================================================================
@@ -916,9 +1235,11 @@ public:
         if (auto r = compileShellFurShaderStage(*device_, "shellFurTaskMain", true, taskShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshMain", true, meshShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurDeferredFragmentMain", false, fragShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurDeferredOverdrawFragmentMain", false, fragOverdrawShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinTaskMain", true, finTaskShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinMeshMain", true, finMeshShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinDeferredFragmentMain", false, finFragShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurFinDeferredOverdrawFragmentMain", false, finFragOverdrawShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurHzbDownsampleMain", false, hzbShader_, log); !r) { return r; }
         auto hzbPipe = ShaderRegistry::instance().getComputePipeline(*device_, ComputePipelineDesc{
             .computeShader = {hzbShader_.get()},
@@ -986,6 +1307,40 @@ public:
             return makeError(finPipe.error());
         }
         finPipeline_ = std::move(*finPipe);
+        auto furOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {taskShader_.get()},
+            .meshShader = {meshShader_.get()},
+            .fragmentShader = {fragOverdrawShader_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!furOdPipe) {
+            log = "ShellFurVisibilityPass failed to create overdraw mesh raster pipeline";
+            return makeError(furOdPipe.error());
+        }
+        furOverdrawPipeline_ = std::move(*furOdPipe);
+
+        auto finOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {finTaskShader_.get()},
+            .meshShader = {finMeshShader_.get()},
+            .fragmentShader = {finFragOverdrawShader_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!finOdPipe) {
+            log = "ShellFurVisibilityPass failed to create overdraw silhouette fin pipeline";
+            return makeError(finOdPipe.error());
+        }
+        finOverdrawPipeline_ = std::move(*finOdPipe);
+        if (auto r = overdrawTracker_.compile(*device_, log); !r) { return r; }
         return {};
     }
 
@@ -1073,6 +1428,20 @@ public:
         if (auto r = prepareGpuStatsBuffer(*device_, cmd, writer, snap, collectStats, params); !r) {
             return r;
         }
+        const bool trackOverdraw =
+            (params.debugView == 7u) || context.properties().value("collectOverdrawStats", false);
+        if (trackOverdraw) {
+            if (auto r = overdrawTracker_.beginFrame(
+                    *device_, cmd, **registry, writer, params, furSub, /*isBlendPass=*/false,
+                    context.width(), context.height()); !r) {
+                return r;
+            }
+            if (furSub != nullptr) {
+                furSub->setDeferredOverdrawBuffer(overdrawTracker_.overdrawBuffer(), context.width(), context.height());
+            }
+        } else if (furSub != nullptr) {
+            furSub->setDeferredOverdrawBuffer(nullptr, 0u, 0u);
+        }
 
         auto encoded = writer.encode(params, kShellFurABI);
         if (!encoded) {
@@ -1129,19 +1498,25 @@ public:
         }
         // Step 2: Emit shell layers via Task/Mesh shaders with stochastic Early-Z cutout.
         if (drawResult && clusterCount > 0u) {
-            drawResult = cmd.bindExecution(furPipeline_->execution(), &root, sizeof(root));
+            const auto& activeFurPipe = (trackOverdraw && furOverdrawPipeline_) ? furOverdrawPipeline_ : furPipeline_;
+            drawResult = cmd.bindExecution(activeFurPipe->execution(), &root, sizeof(root));
             if (drawResult) {
                 drawResult = cmd.drawMeshTasks(clusterCount, 1u, 1u);
             }
         }
         // Step 3: Emit grazing-angle Silhouette Fins into the same Fur V-Buffer.
         if (drawResult && params.enableFins != 0u && finClusterCount > 0u) {
-            drawResult = cmd.bindExecution(finPipeline_->execution(), &root, sizeof(root));
+            const auto& activeFinPipe = (trackOverdraw && finOverdrawPipeline_) ? finOverdrawPipeline_ : finPipeline_;
+            drawResult = cmd.bindExecution(activeFinPipe->execution(), &root, sizeof(root));
             if (drawResult) {
                 drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
             }
         }
         cmd.endRendering();
+        if (drawResult && trackOverdraw) {
+            drawResult = overdrawTracker_.endFrame(
+                *device_, cmd, **registry, context.width(), context.height(), frameIdx);
+        }
         if (drawResult && params.enableHzbCull != 0u && opaqueDepth.valid() && hzbPipeline_) {
             drawResult = hzbHistory_.buildFromOpaqueDepth(
                 *device_, cmd, **registry, *hzbPipeline_, opaqueDepth.view(), context.width(), context.height());
@@ -1159,15 +1534,20 @@ private:
     std::unique_ptr<ShaderModule> taskShader_;
     std::unique_ptr<ShaderModule> meshShader_;
     std::unique_ptr<ShaderModule> fragShader_;
+    std::unique_ptr<ShaderModule> fragOverdrawShader_;
     std::unique_ptr<ShaderModule> finTaskShader_;
     std::unique_ptr<ShaderModule> finMeshShader_;
     std::unique_ptr<ShaderModule> finFragShader_;
+    std::unique_ptr<ShaderModule> finFragOverdrawShader_;
     std::unique_ptr<ShaderModule> hzbShader_;
     std::unique_ptr<GraphicsPipeline> seedPipeline_;
     std::unique_ptr<GraphicsPipeline> furPipeline_;
+    std::unique_ptr<GraphicsPipeline> furOverdrawPipeline_;
     std::unique_ptr<GraphicsPipeline> finPipeline_;
+    std::unique_ptr<GraphicsPipeline> finOverdrawPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
     ShellFurHZBHistory hzbHistory_;
+    ShellFurOverdrawTracker overdrawTracker_;
 };
 
 // ============================================================================
@@ -1199,7 +1579,8 @@ public:
                                         {"Self-Shadow", "selfShadow"},
                                         {"Coverage", "coverage"},
                                         {"LOD Heatmap", "lodHeatmap"},
-                                        {"Fins Only", "finsOnly"}}));
+                                        {"Fins Only", "finsOnly"},
+                                        {"Overdraw Heatmap", "overdraw"}}));
         return s;
     }
 
@@ -1375,6 +1756,15 @@ public:
         }
 
         bindLightingEnvironmentAndShadows(context, *device_, cmd, writer, params);
+        if (params.debugView == 7u) {
+            if (const auto* furSub = context.subsystem<ShellFurSubsystem>(); furSub != nullptr) {
+                if (auto odBuf = furSub->deferredOverdrawBuffer(context.width(), context.height())) {
+                    if (auto r = cmd.retainResource(odBuf); !r) { return r; }
+                    params.overdrawBuffer = writer.buffer(odBuf.get());
+                    params.hasOverdrawBuffer = 1u;
+                }
+            }
+        }
 
         auto encoded = writer.encode(params, kShellFurABI);
         if (!encoded) {
@@ -1480,9 +1870,11 @@ public:
         if (auto r = compileShellFurShaderStage(*device_, "shellFurTaskMain", true, taskShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshMain", true, meshShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurBlendFragmentMain", false, fragShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurBlendOverdrawFragmentMain", false, fragOverdrawShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinTaskMain", true, finTaskShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinMeshMain", true, finMeshShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinBlendFragmentMain", false, finFragShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurFinBlendOverdrawFragmentMain", false, finFragOverdrawShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurHzbDownsampleMain", false, hzbShader_, log); !r) { return r; }
         auto hzbPipe = ShaderRegistry::instance().getComputePipeline(*device_, ComputePipelineDesc{
             .computeShader = {hzbShader_.get()},
@@ -1549,6 +1941,59 @@ public:
             return makeError(finBlendPipe.error());
         }
         finBlendPipeline_ = std::move(*finBlendPipe);
+        auto blendOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {taskShader_.get()},
+            .meshShader = {meshShader_.get()},
+            .fragmentShader = {fragOverdrawShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!blendOdPipe) {
+            log = "ShellFurBlendPass failed to create overdraw alpha-blended shell pipeline";
+            return makeError(blendOdPipe.error());
+        }
+        blendOverdrawPipeline_ = std::move(*blendOdPipe);
+
+        auto finBlendOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .taskShader = {finTaskShader_.get()},
+            .meshShader = {finMeshShader_.get()},
+            .fragmentShader = {finFragOverdrawShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!finBlendOdPipe) {
+            log = "ShellFurBlendPass failed to create overdraw alpha-blended silhouette fin pipeline";
+            return makeError(finBlendOdPipe.error());
+        }
+        finBlendOverdrawPipeline_ = std::move(*finBlendOdPipe);
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurOverdrawBlendFragMain", false, overdrawFS_, log); !r) {
+            return r;
+        }
+        auto overdrawVisPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .vertexShader = {seedVS_.get()},
+            .fragmentShader = {overdrawFS_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = false, .depthWriteEnable = false},
+            .usesBindlessHeap = true,
+        });
+        if (!overdrawVisPipe) {
+            log = "ShellFurBlendPass failed to create overdraw heatmap pipeline";
+            return makeError(overdrawVisPipe.error());
+        }
+        overdrawVisPipeline_ = std::move(*overdrawVisPipe);
+        if (auto r = overdrawTracker_.compile(*device_, log); !r) { return r; }
         return {};
     }
 
@@ -1641,6 +2086,15 @@ public:
         }
 
         bindLightingEnvironmentAndShadows(context, *device_, cmd, writer, params);
+        const bool trackOverdraw =
+            (params.debugView == 7u) || context.properties().value("collectOverdrawStats", false);
+        if (trackOverdraw) {
+            if (auto r = overdrawTracker_.beginFrame(
+                    *device_, cmd, **registry, writer, params, furSub, /*isBlendPass=*/true,
+                    context.width(), context.height()); !r) {
+                return r;
+            }
+        }
 
         auto encoded = writer.encode(params, kShellFurABI);
         if (!encoded) {
@@ -1687,19 +2141,63 @@ public:
         }
         // Step 2: Hardware Premultiplied Alpha-Blended Grazing Silhouette Fins (drawn before shells so outer tips blend cleanly over fin roots).
         if (drawResult && params.enableFins != 0u && finClusterCount > 0u) {
-            drawResult = cmd.bindExecution(finBlendPipeline_->execution(), &root, sizeof(root));
+            const auto& activeFinBlendPipe =
+                (trackOverdraw && finBlendOverdrawPipeline_) ? finBlendOverdrawPipeline_ : finBlendPipeline_;
+            drawResult = cmd.bindExecution(activeFinBlendPipe->execution(), &root, sizeof(root));
             if (drawResult) {
                 drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
             }
         }
         // Step 3: Hardware Premultiplied Alpha-Blended Shells (height-monotonic global inner -> outer via Y = shellLayer).
         if (drawResult && clusterCount > 0u && maxShellCount > 0u) {
-            drawResult = cmd.bindExecution(blendPipeline_->execution(), &root, sizeof(root));
+            const auto& activeBlendPipe =
+                (trackOverdraw && blendOverdrawPipeline_) ? blendOverdrawPipeline_ : blendPipeline_;
+            drawResult = cmd.bindExecution(activeBlendPipe->execution(), &root, sizeof(root));
             if (drawResult) {
                 drawResult = cmd.drawMeshTasks(clusterCount, maxShellCount, 1u);
             }
         }
         cmd.endRendering();
+        if (drawResult && trackOverdraw) {
+            drawResult = overdrawTracker_.endFrame(
+                *device_, cmd, **registry, context.width(), context.height(), frameIdx);
+        }
+        if (drawResult && params.debugView == 7u && overdrawVisPipeline_) {
+            const TextureBarrierDesc colorToVis{
+                .texture = outColor.texture(),
+                .oldLayout = TextureLayout::ColorAttachment,
+                .newLayout = TextureLayout::ColorAttachment,
+                .before = {PipelineStageBits::ColorAttachment, AccessBits::ColorWrite},
+                .after = {PipelineStageBits::ColorAttachment, AccessBits::ColorWrite},
+            };
+            drawResult = cmd.synchronize({.textures = {&colorToVis, 1}});
+            if (drawResult) {
+                drawResult = encoded->bindResources(cmd);
+            }
+            if (drawResult) {
+                RenderingAttachmentDesc visAtt{
+                    .view = outColor.view(),
+                    .layout = TextureLayout::ColorAttachment,
+                    .loadOp = LoadOp::DontCare,
+                    .storeOp = StoreOp::Store,
+                };
+                drawResult = cmd.beginRendering(RenderingDesc{
+                    .renderArea = area,
+                    .colorAttachments = {&visAtt, 1},
+                });
+                if (drawResult) {
+                    drawResult = cmd.setViewport({0.0f, 0.0f, float(context.width()), float(context.height()), 0.0f, 1.0f});
+                    if (drawResult) {
+                        cmd.setScissor(area);
+                        drawResult = cmd.bindExecution(overdrawVisPipeline_->execution(), &root, sizeof(root));
+                    }
+                    if (drawResult) {
+                        drawResult = cmd.draw(3u);
+                    }
+                    cmd.endRendering();
+                }
+            }
+        }
         if (drawResult && params.enableHzbCull != 0u && params.hasOpaqueDepth != 0u && hzbPipeline_) {
             if (auto opaqueDepth = context.inputTexture("opaqueDepth"); opaqueDepth.valid()) {
                 drawResult = hzbHistory_.buildFromOpaqueDepth(
@@ -1719,15 +2217,22 @@ private:
     std::unique_ptr<ShaderModule> taskShader_;
     std::unique_ptr<ShaderModule> meshShader_;
     std::unique_ptr<ShaderModule> fragShader_;
+    std::unique_ptr<ShaderModule> fragOverdrawShader_;
     std::unique_ptr<ShaderModule> finTaskShader_;
     std::unique_ptr<ShaderModule> finMeshShader_;
     std::unique_ptr<ShaderModule> finFragShader_;
+    std::unique_ptr<ShaderModule> finFragOverdrawShader_;
     std::unique_ptr<ShaderModule> hzbShader_;
+    std::unique_ptr<ShaderModule> overdrawFS_;
     std::unique_ptr<GraphicsPipeline> seedPipeline_;
     std::unique_ptr<GraphicsPipeline> blendPipeline_;
+    std::unique_ptr<GraphicsPipeline> blendOverdrawPipeline_;
     std::unique_ptr<GraphicsPipeline> finBlendPipeline_;
+    std::unique_ptr<GraphicsPipeline> finBlendOverdrawPipeline_;
+    std::unique_ptr<GraphicsPipeline> overdrawVisPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
     ShellFurHZBHistory hzbHistory_;
+    ShellFurOverdrawTracker overdrawTracker_;
 };
 
 } // namespace

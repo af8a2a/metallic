@@ -24,6 +24,21 @@ struct ShellFurGPUStats {
     uint32_t reserved = 0;
 };
 
+struct ShellFurOverdrawStats {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t totalPixels = 0;
+    uint32_t coveredPixels = 0;
+    uint64_t totalInvocations = 0;
+    double averageOverdraw = 0.0;
+    double fullFrameAverageOverdraw = 0.0;
+    uint32_t p50Overdraw = 0;
+    uint32_t p95Overdraw = 0;
+    uint32_t p99Overdraw = 0;
+    uint32_t maxOverdraw = 0;
+    bool valid = false;
+};
+
 struct ShellFurDynamicsState {
     bool initialized = false;
     float4x4 prevWorldMatrix = float4x4::Identity();
@@ -108,6 +123,26 @@ public:
     const ShellFurDynamicsState* dynamicsState(uint32_t instanceId) const;
     ShellFurGPUStats readLastGpuStats() const;
 
+    void setDeferredOverdrawBuffer(std::shared_ptr<Buffer> buffer, uint32_t width, uint32_t height)
+    {
+        deferredOverdrawBuffer_ = std::move(buffer);
+        deferredOverdrawWidth_ = width;
+        deferredOverdrawHeight_ = height;
+    }
+    std::shared_ptr<Buffer> deferredOverdrawBuffer(uint32_t width, uint32_t height) const
+    {
+        return (deferredOverdrawWidth_ == width && deferredOverdrawHeight_ == height)
+            ? deferredOverdrawBuffer_
+            : nullptr;
+    }
+    void setLastOverdrawStats(bool isBlendPass, const ShellFurOverdrawStats& stats)
+    {
+        if (isBlendPass) { lastBlendOverdrawStats_ = stats; }
+        else { lastDeferredOverdrawStats_ = stats; }
+    }
+    const ShellFurOverdrawStats& lastDeferredOverdrawStats() const { return lastDeferredOverdrawStats_; }
+    const ShellFurOverdrawStats& lastBlendOverdrawStats() const { return lastBlendOverdrawStats_; }
+
     // Helper exposed for tests and standalone builds: welds normals by spatial position.
     static std::vector<float3> computePositionWeldedSmoothNormals(
         const std::vector<float3>& positions,
@@ -122,6 +157,7 @@ private:
         uint32_t width = 0;
         uint32_t height = 0;
         std::vector<uint8_t> pendingRgba8;
+        std::vector<uint8_t> cpuLenCovRG; // Persistent 2 B/texel (R=lengthScale, A=coverageMask) for cluster bounds
         std::shared_ptr<Texture> texture;
         std::shared_ptr<TextureView> view;
         bool needsUpload = false;
@@ -170,6 +206,11 @@ private:
     bool pendingTextureUpload_ = false;
 
     ShellFurSnapshot snapshot_;
+    std::shared_ptr<Buffer> deferredOverdrawBuffer_;
+    uint32_t deferredOverdrawWidth_ = 0;
+    uint32_t deferredOverdrawHeight_ = 0;
+    ShellFurOverdrawStats lastDeferredOverdrawStats_{};
+    ShellFurOverdrawStats lastBlendOverdrawStats_{};
     std::string lastLog_;
 };
 

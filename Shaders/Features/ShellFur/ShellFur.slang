@@ -101,11 +101,27 @@ void shellFurTaskMain(uint3 gid : SV_GroupID)
     }
 
     ShellFurCamera cam = p.camera.load(0);
+    float clusterMaxLen = 1.0;
+    float clusterMaxCov = 1.0;
+    if (cluster.meta.y != 0u) {
+        clusterMaxLen = float(cluster.meta.y & 0xFFFFu) / 65535.0;
+        clusterMaxCov = float(cluster.meta.y >> 16u) / 65535.0;
+    }
+    // Skip completely bald / zero-length clusters before projection when adaptive LOD is enabled.
+    if (p.enableAdaptiveLod != 0u && (clusterMaxCov <= 0.04 || clusterMaxLen <= 0.02)) {
+        if (p.hasStatsBuffer != 0u && gid.y == 0u) {
+            InterlockedAdd(resolveUniform(p.statsBuffer)[2], 1u);
+        }
+        DispatchMesh(0u, 1u, 1u, gsShellFurPayload);
+        return;
+    }
+
     float3 worldCenter = sfTransformPoint(
         inst.worldRow0, inst.worldRow1, inst.worldRow2, cluster.localBoundingSphere.xyz);
     float worldScale = sfMaxScale3(inst.worldRow0, inst.worldRow1, inst.worldRow2);
     float furLen = inst.shellParams0.x;
-    float worldRadius = cluster.localBoundingSphere.w * worldScale + furLen * 1.65;
+    float effectiveFurLen = (p.enableAdaptiveLod != 0u) ? (furLen * max(clusterMaxLen, 0.12)) : furLen;
+    float worldRadius = cluster.localBoundingSphere.w * worldScale + effectiveFurLen * 1.65;
 
     float3 rel = worldCenter - cam.eyeNear.xyz;
     float viewZ = dot(rel, cam.forwardFar.xyz);
@@ -164,10 +180,10 @@ void shellFurTaskMain(uint3 gid : SV_GroupID)
     uint maxShells = clamp(inst.modeFlags.x, 1u, kShellFurMaxShellCount);
     uint activeShells = maxShells;
     if (p.enableAdaptiveLod != 0u && p.height > 0u) {
-        // Measure projected fur length at the cluster's nearest point to camera so close clusters stay full quality.
+        // Measure projected local fur length at the cluster's nearest point to camera so close clusters stay full quality.
         float viewZNear = max(viewZ - cluster.localBoundingSphere.w * worldScale, zNear);
         float halfHNear = isOrtho ? (-cam.rightTan.w) : (viewZNear * cam.rightTan.w);
-        float projectedFurPixels = (furLen / max(2.0 * halfHNear, 1e-4)) * float(p.height);
+        float projectedFurPixels = (effectiveFurLen / max(2.0 * halfHNear, 1e-4)) * float(p.height);
         float lodFullPx = max(inst.finLodParams.z, 2.0);
         float lodCullPx = max(inst.finLodParams.w, 0.0);
         if (projectedFurPixels < lodCullPx) {
@@ -177,10 +193,37 @@ void shellFurTaskMain(uint3 gid : SV_GroupID)
             DispatchMesh(0u, 1u, 1u, gsShellFurPayload);
             return;
         }
+
+        // View-angle (normalCone . V) adaptive shell thinning: silhouettes (sinTheta->1) keep full maxShells,
+        // while front-facing clusters reduce shell count smoothly while micro-parallax & alpha compensation preserve density.
+        float viewAngleScale = 1.0;
+        if (cluster.normalCone.w < 1.45) {
+            float3 coneAxisW = sfSafeNormalize(
+                sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, cluster.normalCone.xyz),
+                float3(0.0, 1.0, 0.0));
+            float3 toCam = cam.eyeNear.xyz - worldCenter;
+            float camDist = max(length(toCam), 1e-4);
+            float axisCos = dot(coneAxisW, toCam / camDist);
+            if (axisCos > 0.0) {
+                float sphereAngle = asin(min(worldRadius / camDist, 1.0));
+                float axisAngle = acos(clamp(axisCos, -1.0, 1.0));
+                float maxTheta = min(axisAngle + cluster.normalCone.w + sphereAngle, 1.5707963);
+                float maxSinTheta = sin(maxTheta);
+                float frontFloor = (inst.shellParams2.z >= 0.99)
+                    ? lerp(0.46, 0.56, saturate(inst.shellParams2.y * 0.45))
+                    : 0.72;
+                viewAngleScale = lerp(frontFloor, 1.0, smoothstep(0.18, 0.85, maxSinTheta));
+            }
+        }
+
         float lodT = saturate((projectedFurPixels - lodCullPx) / max(lodFullPx - lodCullPx, 1.0));
         uint minShells = (projectedFurPixels < 2.2) ? 1u : 4u;
-        activeShells = clamp(uint(ceil(lerp(float(minShells), float(maxShells), sqrt(lodT)))), minShells, maxShells);
+        float targetShellsF = lerp(float(minShells), float(maxShells) * viewAngleScale, sqrt(lodT));
+        activeShells = clamp(uint(ceil(targetShellsF)), minShells, maxShells);
     }
+
+    float dh = 1.0 / float(max(activeShells, 1u));
+    float maxNeededH = clusterMaxLen + dh * 0.5 + 0.025;
 
     gsShellFurPayload.clusterIndex = clusterIndex;
     gsShellFurPayload.activeShells = activeShells;
@@ -195,6 +238,14 @@ void shellFurTaskMain(uint3 gid : SV_GroupID)
             DispatchMesh(0u, 1u, 1u, gsShellFurPayload);
             return;
         }
+        // Lossless early-cull of empty outer shell layers above the cluster's precomputed local max fur length.
+        if (p.enableAdaptiveLod != 0u) {
+            float slotH = sfShellHeight(slot, activeShells, inst.shellParams0.y);
+            if (slotH > maxNeededH) {
+                DispatchMesh(0u, 1u, 1u, gsShellFurPayload);
+                return;
+            }
+        }
         if (p.hasStatsBuffer != 0u) {
             InterlockedAdd(resolveUniform(p.statsBuffer)[0], 1u);
             if (slot == 0u) {
@@ -204,12 +255,23 @@ void shellFurTaskMain(uint3 gid : SV_GroupID)
         gsShellFurPayload.fixedLayerIndex = slot;
         DispatchMesh(1u, 1u, 1u, gsShellFurPayload);
     } else {
-        if (p.hasStatsBuffer != 0u) {
-            InterlockedAdd(resolveUniform(p.statsBuffer)[0], activeShells);
-            InterlockedAdd(resolveUniform(p.statsBuffer)[1], activeShells);
+        uint emittedShells = activeShells;
+        if (p.enableAdaptiveLod != 0u) {
+            while (emittedShells > 0u &&
+                   sfShellHeight(emittedShells - 1u, activeShells, inst.shellParams0.y) > maxNeededH) {
+                emittedShells -= 1u;
+            }
         }
-        gsShellFurPayload.fixedLayerIndex = 0u;
-        DispatchMesh(activeShells, 1u, 1u, gsShellFurPayload);
+        if (emittedShells == 0u) {
+            DispatchMesh(0u, 1u, 1u, gsShellFurPayload);
+            return;
+        }
+        if (p.hasStatsBuffer != 0u) {
+            InterlockedAdd(resolveUniform(p.statsBuffer)[0], emittedShells);
+            InterlockedAdd(resolveUniform(p.statsBuffer)[1], emittedShells);
+        }
+        gsShellFurPayload.fixedLayerIndex = emittedShells - 1u;
+        DispatchMesh(emittedShells, 1u, 1u, gsShellFurPayload);
     }
 }
 
@@ -239,7 +301,7 @@ void shellFurMeshMain(
         uint activeShells = max(payload.activeShells, 1u);
         uint layerIndex = (p.renderMode == 1u)
             ? payload.fixedLayerIndex               // Hardware Alpha-Blend: height-monotonic inner -> outer
-            : (activeShells - 1u - gid.x);          // Deferred Stochastic: outer -> inner for Early-Z
+            : (payload.fixedLayerIndex - gid.x);    // Deferred Stochastic: outer -> inner from highest non-empty layer
 
         float h = sfShellHeight(layerIndex, activeShells, inst.shellParams0.y);
         float dh = 1.0 / float(activeShells);
@@ -331,11 +393,19 @@ void shellFurFinTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     if (lane == 0u) {
         float finOpacity = inst.finLodParams.x;
         float furLen = inst.shellParams0.x;
-        if (inst.modeFlags.w != 0u && finOpacity > 1e-3 && furLen > 1e-5) {
+        float finMaxLen = 1.0;
+        float finMaxCov = 1.0;
+        if (fcluster.ranges.w != 0u) {
+            finMaxLen = float(fcluster.ranges.w & 0xFFFFu) / 65535.0;
+            finMaxCov = float(fcluster.ranges.w >> 16u) / 65535.0;
+        }
+        bool finHasFur = (p.enableAdaptiveLod == 0u) || (finMaxCov > 0.04 && finMaxLen > 0.02);
+        if (finHasFur && inst.modeFlags.w != 0u && finOpacity > 1e-3 && furLen > 1e-5) {
+            float effectiveFinLen = (p.enableAdaptiveLod != 0u) ? (furLen * max(finMaxLen, 0.12)) : furLen;
             float3 worldCenter = sfTransformPoint(
                 inst.worldRow0, inst.worldRow1, inst.worldRow2, fcluster.localBoundingSphere.xyz);
             float worldScale = sfMaxScale3(inst.worldRow0, inst.worldRow1, inst.worldRow2);
-            float worldRadius = fcluster.localBoundingSphere.w * worldScale + furLen * 1.65;
+            float worldRadius = fcluster.localBoundingSphere.w * worldScale + effectiveFinLen * 1.65;
             float3 rel = worldCenter - cam.eyeNear.xyz;
             float viewZ = dot(rel, cam.forwardFar.xyz);
             float zNear = max(cam.eyeNear.w, 1e-4);
@@ -352,7 +422,9 @@ void shellFurFinTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                         float3 coneAxisW = sfSafeNormalize(
                             sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, fcluster.normalCone.xyz),
                             float3(0.0, 1.0, 0.0));
-                        float finMargin = asin(clamp(inst.finLodParams.y, 0.05, 0.90)) + 0.14;
+                        float rawThresh = clamp(inst.finLodParams.y, 0.05, 0.90);
+                        float effThresh = (p.enableAdaptiveLod != 0u) ? min(rawThresh * 0.50, 0.22) : rawThresh;
+                        float finMargin = asin(effThresh) + 0.12;
                         if (sfIsNormalConeBackfacing(worldCenter, worldRadius, coneAxisW, fcluster.normalCone.w, cam.eyeNear.xyz, finMargin)) {
                             culled = true;
                         }
@@ -371,7 +443,7 @@ void shellFurFinTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                     } else {
                         float viewZNear = max(viewZ - fcluster.localBoundingSphere.w * worldScale, zNear);
                         float halfHNear = isOrtho ? (-cam.rightTan.w) : (viewZNear * cam.rightTan.w);
-                        float projectedFurPx = (p.height > 0u) ? ((furLen / max(2.0 * halfHNear, 1e-4)) * float(p.height)) : 16.0;
+                        float projectedFurPx = (p.height > 0u) ? ((effectiveFinLen / max(2.0 * halfHNear, 1e-4)) * float(p.height)) : 16.0;
                         float lodFade = (p.enableAdaptiveLod != 0u) ? saturate((projectedFurPx - 1.25) / 3.0) : 1.0;
                         if (lodFade > 0.01) {
                             gsFinClusterVisible = 1u;
@@ -403,18 +475,33 @@ void shellFurFinTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
         float d0 = dot(n0W, viewDir);
         float d1 = dot(n1W, viewDir);
         float grazingThresh = clamp(inst.finLodParams.y, 0.05, 0.95);
-        bool isSilhouette = !isBoundary && (d0 * d1 <= 0.02);
+        float effGrazingThresh = (p.enableAdaptiveLod != 0u) ? min(grazingThresh * 0.50, 0.22) : grazingThresh;
         float minAbsNdotV = isBoundary ? abs(d0) : min(abs(d0), abs(d1));
         float maxNdotV = isBoundary ? d0 : max(d0, d1);
-        bool isGrazing = (maxNdotV > -0.18) && (minAbsNdotV < grazingThresh);
+        // True silhouette edges strictly straddle the front/back horizon (opposite-sign N.V).
+        bool isSilhouette = !isBoundary && (d0 * d1 <= 0.0) && (maxNdotV > 0.0);
+        float backLimit = (p.enableAdaptiveLod != 0u) ? -0.04 : -0.18;
+        bool isGrazing = (maxNdotV > backLimit) && (minAbsNdotV < effGrazingThresh);
 
         // Fade out fins viewed nearly edge-on to avoid thin quad slivers.
         float edgeAlign = abs(dot(edgeDir, viewDir));
         float edgeViewFade = 1.0 - smoothstep(0.82, 0.97, edgeAlign);
 
-        if ((isSilhouette || isGrazing) && edgeViewFade > 0.02) {
-            float grazingFade = isSilhouette ? 1.0 : smoothstep(grazingThresh, grazingThresh * 0.22, minAbsNdotV);
-            float fade = saturate(grazingFade * edgeViewFade * gsFinLodFade);
+        // Screen-space projected edge-length filter suppresses dense sub-pixel micro-edge fin stacking.
+        float edgeLenFade = 1.0;
+        if (p.enableAdaptiveLod != 0u && p.height > 0u) {
+            float edgeProjLenW = length(cross(p1W - p0W, viewDir));
+            float edgeViewZ = max(dot(midW - cam.eyeNear.xyz, cam.forwardFar.xyz), max(cam.eyeNear.w, 1e-4));
+            bool isOrtho = cam.rightTan.w < 0.0;
+            float edgeHalfH = isOrtho ? (-cam.rightTan.w) : (edgeViewZ * cam.rightTan.w);
+            float edgeScreenPx = (edgeProjLenW / max(2.0 * edgeHalfH, 1e-4)) * float(p.height);
+            float minEdgePx = isSilhouette ? 1.5 : 3.2;
+            edgeLenFade = smoothstep(minEdgePx, minEdgePx * 2.2, edgeScreenPx);
+        }
+
+        if ((isSilhouette || isGrazing) && edgeViewFade > 0.02 && edgeLenFade > 0.02) {
+            float grazingFade = isSilhouette ? 1.0 : smoothstep(effGrazingThresh, effGrazingThresh * 0.22, minAbsNdotV);
+            float fade = saturate(grazingFade * edgeViewFade * edgeLenFade * gsFinLodFade);
             if (fade > 0.02) {
                 uint outSlot = 0u;
                 InterlockedAdd(gsFinActiveCount, 1u, outSlot);
@@ -522,11 +609,8 @@ void shellFurFinMeshMain(
     outTriangles[baseT + 3u] = uint3(baseV + 3u, baseV + 5u, baseV + 4u);
 }
 
-// Path 1 Fragment Shader: Deferred Stochastic Cutout (Early-Z outer->inner -> compact Fur V-Buffer).
-[shader("fragment")]
-ShellFurDeferredOut shellFurDeferredFragmentMain(ShellFurMeshVertex input)
+ShellFurDeferredOut sfDeferredFragmentCore(ShellFurPassParams p, ShellFurMeshVertex input)
 {
-    ShellFurPassParams p = getParameters<ShellFurPassParams>();
     ShellFurInstanceGPU inst = p.instances.load(input.instanceIndex);
     ShellFurCamera cam = p.camera.load(0);
 
@@ -578,11 +662,30 @@ ShellFurDeferredOut shellFurDeferredFragmentMain(ShellFurMeshVertex input)
     return output;
 }
 
-// Path 1 Fin Fragment Shader: Deferred Stochastic Silhouette Fins writing identical Fur V-Buffer format.
+// Path 1 Fragment Shader: Deferred Stochastic Cutout (zero UAV side-effects -> full hardware Early-Z).
 [shader("fragment")]
-ShellFurDeferredOut shellFurFinDeferredFragmentMain(ShellFurFinVertex input)
+ShellFurDeferredOut shellFurDeferredFragmentMain(ShellFurMeshVertex input)
 {
     ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    return sfDeferredFragmentCore(p, input);
+}
+
+// Path 1 Instrumented Fragment Shader: Deferred Stochastic Overdraw counter with exact Early-Z rejection.
+[shader("fragment")]
+ShellFurDeferredOut shellFurDeferredOverdrawFragmentMain(ShellFurMeshVertex input)
+{
+    ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    if (!sfDeferredOverdrawEarlyZPass(p, input.position)) {
+        discard;
+    }
+    sfRecordOverdraw(p, input.position.xy);
+    ShellFurDeferredOut output = sfDeferredFragmentCore(p, input);
+    sfDeferredOverdrawCommitDepth(p, input.position);
+    return output;
+}
+
+ShellFurDeferredOut sfFinDeferredFragmentCore(ShellFurPassParams p, ShellFurFinVertex input)
+{
     ShellFurInstanceGPU inst = p.instances.load(input.instanceIndex);
 
     float arcFootprint = max(abs(ddx(input.finArcCoord)), abs(ddy(input.finArcCoord)));
@@ -611,11 +714,30 @@ ShellFurDeferredOut shellFurFinDeferredFragmentMain(ShellFurFinVertex input)
     return output;
 }
 
-// Path 2 Fragment Shader: Hardware Premultiplied Alpha-Blended Shells (inner->outer, RHI ColorBlendState).
+// Path 1 Fin Fragment Shader: Deferred Stochastic Silhouette Fins writing identical Fur V-Buffer format.
 [shader("fragment")]
-float4 shellFurBlendFragmentMain(ShellFurMeshVertex input) : SV_Target0
+ShellFurDeferredOut shellFurFinDeferredFragmentMain(ShellFurFinVertex input)
 {
     ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    return sfFinDeferredFragmentCore(p, input);
+}
+
+// Path 1 Instrumented Fin Fragment Shader: Deferred Silhouette Fin Overdraw counter.
+[shader("fragment")]
+ShellFurDeferredOut shellFurFinDeferredOverdrawFragmentMain(ShellFurFinVertex input)
+{
+    ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    if (!sfDeferredOverdrawEarlyZPass(p, input.position)) {
+        discard;
+    }
+    sfRecordOverdraw(p, input.position.xy);
+    ShellFurDeferredOut output = sfFinDeferredFragmentCore(p, input);
+    sfDeferredOverdrawCommitDepth(p, input.position);
+    return output;
+}
+
+float4 sfBlendFragmentCore(ShellFurPassParams p, ShellFurMeshVertex input)
+{
     ShellFurInstanceGPU inst = p.instances.load(input.instanceIndex);
     ShellFurCamera cam = p.camera.load(0);
 
@@ -669,11 +791,27 @@ float4 shellFurBlendFragmentMain(ShellFurMeshVertex input) : SV_Target0
     return float4(radiance * alpha, alpha);
 }
 
-// Path 2 Fin Fragment Shader: Hardware Premultiplied Alpha-Blended Silhouette Fins.
+// Path 2 Fragment Shader: Hardware Premultiplied Alpha-Blended Shells (depthWrite=false -> Early-Z exact).
 [shader("fragment")]
-float4 shellFurFinBlendFragmentMain(ShellFurFinVertex input) : SV_Target0
+[earlydepthstencil]
+float4 shellFurBlendFragmentMain(ShellFurMeshVertex input) : SV_Target0
 {
     ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    return sfBlendFragmentCore(p, input);
+}
+
+// Path 2 Instrumented Fragment Shader: Hardware Early-Z post-opaque-depth overdraw counter.
+[shader("fragment")]
+[earlydepthstencil]
+float4 shellFurBlendOverdrawFragmentMain(ShellFurMeshVertex input) : SV_Target0
+{
+    ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    sfRecordOverdraw(p, input.position.xy);
+    return sfBlendFragmentCore(p, input);
+}
+
+float4 sfFinBlendFragmentCore(ShellFurPassParams p, ShellFurFinVertex input)
+{
     ShellFurInstanceGPU inst = p.instances.load(input.instanceIndex);
     ShellFurCamera cam = p.camera.load(0);
 
@@ -700,6 +838,25 @@ float4 shellFurFinBlendFragmentMain(ShellFurFinVertex input) : SV_Target0
         saturate(input.finHeight), finVar, screenUv, viewDepthM);
 
     return float4(radiance * alpha, alpha);
+}
+
+// Path 2 Fin Fragment Shader: Hardware Premultiplied Alpha-Blended Silhouette Fins.
+[shader("fragment")]
+[earlydepthstencil]
+float4 shellFurFinBlendFragmentMain(ShellFurFinVertex input) : SV_Target0
+{
+    ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    return sfFinBlendFragmentCore(p, input);
+}
+
+// Path 2 Instrumented Fin Fragment Shader: Hardware Early-Z Silhouette Fin Overdraw counter.
+[shader("fragment")]
+[earlydepthstencil]
+float4 shellFurFinBlendOverdrawFragmentMain(ShellFurFinVertex input) : SV_Target0
+{
+    ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    sfRecordOverdraw(p, input.position.xy);
+    return sfFinBlendFragmentCore(p, input);
 }
 
 struct ShellFurSeedVertOut
@@ -770,6 +927,20 @@ void shellFurLightingComputeMain(uint3 tid : SV_DispatchThreadID)
     float2 baseMotion = (p.hasOpaqueMotion != 0u)
         ? resolveUniform(p.opaqueMotion).Load(int3(pixel, 0)).rg
         : float2(0.0, 0.0);
+
+    if (p.debugView == 7u && p.hasOverdrawBuffer != 0u) {
+        uint count = resolveUniform(p.overdrawBuffer)[uint(pixel.y) * p.width + uint(pixel.x)];
+        float3 heat = (count == 0u)
+            ? (baseColor.rgb * 0.16)
+            : sfOverdrawHeatmapColor(count);
+        float3 outHeat = (p.preExposedHdr != 0u && count != 0u)
+            ? min(max(heat * max(p.hdrPreExposure, 1e-6), float3(0.0)), float3(65000.0))
+            : heat;
+        resolveUniform(p.outColor)[pixel] = float4(outHeat, 1.0);
+        resolveUniform(p.outDeviceDepth)[pixel] = baseDepth;
+        resolveUniform(p.outMotionVectors)[pixel] = baseMotion;
+        return;
+    }
 
     uint4 vis0 = resolveUniform(p.furVis0).Load(int3(pixel, 0));
     uint encodedInst = vis0.x & 0xFFFFu;
@@ -864,4 +1035,92 @@ void shellFurHzbDownsampleMain(uint3 tid : SV_DispatchThreadID)
         }
     }
     resolveUniform(p.dstMip)[int2(tid.xy)] = minDepth;
+}
+
+// Clears the W*H per-pixel overdraw buffer, atomic reversed-Z tracker, and 260-uint histogram buffer.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void shellFurOverdrawClearMain(uint3 tid : SV_DispatchThreadID)
+{
+    ShellFurOverdrawParams p = getParameters<ShellFurOverdrawParams>();
+    uint idx = tid.x;
+    if (idx < p.pixelCount) {
+        resolveUniform(p.overdrawBuffer)[idx] = 0u;
+        resolveUniform(p.overdrawDepthBuffer)[idx] = 0u;
+    }
+    if (idx < p.statsUintCount) {
+        resolveUniform(p.histogramBuffer)[idx] = (idx == 259u) ? p.pixelCount : 0u;
+    }
+}
+
+groupshared uint gsOverdrawBins[256];
+groupshared uint gsOverdrawSum;
+groupshared uint gsOverdrawCovered;
+groupshared uint gsOverdrawMax;
+
+// Reduces the W*H per-pixel overdraw buffer into a 256-bin histogram + sum/covered/max aggregates.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void shellFurOverdrawReduceMain(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    ShellFurOverdrawParams p = getParameters<ShellFurOverdrawParams>();
+    gsOverdrawBins[lane] = 0u;
+    if (lane == 0u) {
+        gsOverdrawSum = 0u;
+        gsOverdrawCovered = 0u;
+        gsOverdrawMax = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint idx = tid.x;
+    if (idx < p.pixelCount) {
+        uint count = resolveUniform(p.overdrawBuffer)[idx];
+        uint bin = min(count, 255u);
+        InterlockedAdd(gsOverdrawBins[bin], 1u);
+        if (count > 0u) {
+            InterlockedAdd(gsOverdrawSum, count);
+            InterlockedAdd(gsOverdrawCovered, 1u);
+            InterlockedMax(gsOverdrawMax, count);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint binCount = gsOverdrawBins[lane];
+    if (binCount > 0u) {
+        InterlockedAdd(resolveUniform(p.histogramBuffer)[lane], binCount);
+    }
+    if (lane == 0u) {
+        if (gsOverdrawSum > 0u) {
+            InterlockedAdd(resolveUniform(p.histogramBuffer)[256], gsOverdrawSum);
+        }
+        if (gsOverdrawCovered > 0u) {
+            InterlockedAdd(resolveUniform(p.histogramBuffer)[257], gsOverdrawCovered);
+        }
+        if (gsOverdrawMax > 0u) {
+            InterlockedMax(resolveUniform(p.histogramBuffer)[258], gsOverdrawMax);
+        }
+    }
+}
+
+// Fullscreen fragment visualizer for ShellFurBlendPass Overdraw Heatmap (debugView == 7).
+[shader("fragment")]
+float4 shellFurOverdrawBlendFragMain(ShellFurSeedVertOut input) : SV_Target0
+{
+    ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    uint2 px = uint2(input.position.xy);
+    uint count = 0u;
+    if (p.hasOverdrawBuffer != 0u && px.x < p.width && px.y < p.height) {
+        count = resolveUniform(p.overdrawBuffer)[px.y * p.width + px.x];
+    }
+    if (count == 0u) {
+        float3 base = (p.hasOpaqueColor != 0u)
+            ? resolveUniform(p.opaqueColor).Load(int3(int2(px), 0)).rgb * 0.16
+            : float3(0.02, 0.022, 0.028);
+        return float4(base, 1.0);
+    }
+    float3 heat = sfOverdrawHeatmapColor(count);
+    if (p.preExposedHdr != 0u) {
+        heat = min(max(heat * max(p.hdrPreExposure, 1e-6), float3(0.0)), float3(65000.0));
+    }
+    return float4(heat, 1.0);
 }

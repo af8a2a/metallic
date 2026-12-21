@@ -1007,3 +1007,85 @@ float3 sfEvaluateShading(
 
     return max(directRadiance + indirectRadiance, float3(0.0));
 }
+
+// Records 1 covered-pixel fragment invocation into the per-pixel overdraw buffer (before discard).
+void sfRecordOverdraw(ShellFurPassParams p, float2 fragPos)
+{
+    if (p.hasOverdrawBuffer != 0u && !IsHelperLane()) {
+        uint2 px = uint2(fragPos);
+        if (px.x < p.width && px.y < p.height) {
+            InterlockedAdd(resolveUniform(p.overdrawBuffer)[px.y * p.width + px.x], 1u);
+        }
+    }
+}
+
+// Reproduces hardware GreaterEqual Reversed-Z Early-Z rejection for Deferred Stochastic overdraw instrumentation
+// (checking both opaqueDepth and the atomic winning depth of already-committed outer fur shells).
+bool sfDeferredOverdrawEarlyZPass(ShellFurPassParams p, float4 fragPos)
+{
+    if (IsHelperLane()) {
+        return false;
+    }
+    uint2 px = uint2(fragPos.xy);
+    if (px.x >= p.width || px.y >= p.height) {
+        return false;
+    }
+    if (p.hasOpaqueDepth != 0u) {
+        float opaqueZ = resolveUniform(p.opaqueDepth).Load(int3(int2(px), 0)).r;
+        if (fragPos.z < opaqueZ) {
+            return false;
+        }
+    }
+    if (p.hasOverdrawBuffer != 0u) {
+        uint zBits = asuint(saturate(fragPos.z));
+        uint committedZ = resolveUniform(p.overdrawDepthBuffer)[px.y * p.width + px.x];
+        if (zBits < committedZ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void sfDeferredOverdrawCommitDepth(ShellFurPassParams p, float4 fragPos)
+{
+    if (p.hasOverdrawBuffer == 0u || IsHelperLane()) {
+        return;
+    }
+    uint2 px = uint2(fragPos.xy);
+    if (px.x < p.width && px.y < p.height) {
+        uint zBits = asuint(saturate(fragPos.z));
+        InterlockedMax(resolveUniform(p.overdrawDepthBuffer)[px.y * p.width + px.x], zBits);
+    }
+}
+
+// Perceptually ordered thermal color ramp calibrated for Shell-Fur per-pixel overdraw counts:
+// 0=none, 1..4=indigo->blue, 5..12=blue->cyan, 13..24=cyan->green->yellow, 25..40=yellow->orange->red, 41..64+=red->magenta->white.
+float3 sfOverdrawHeatmapColor(uint count)
+{
+    if (count == 0u) {
+        return float3(0.02, 0.022, 0.028);
+    }
+    float c = float(count);
+    if (c <= 4.0) {
+        return lerp(float3(0.06, 0.08, 0.36), float3(0.08, 0.32, 0.88), saturate((c - 1.0) / 3.0));
+    }
+    if (c <= 12.0) {
+        return lerp(float3(0.08, 0.32, 0.88), float3(0.06, 0.80, 0.85), saturate((c - 4.0) / 8.0));
+    }
+    if (c <= 24.0) {
+        float t = saturate((c - 12.0) / 12.0);
+        return (t < 0.5)
+            ? lerp(float3(0.06, 0.80, 0.85), float3(0.22, 0.88, 0.24), t * 2.0)
+            : lerp(float3(0.22, 0.88, 0.24), float3(0.98, 0.90, 0.12), (t - 0.5) * 2.0);
+    }
+    if (c <= 40.0) {
+        float t = saturate((c - 24.0) / 16.0);
+        return (t < 0.5)
+            ? lerp(float3(0.98, 0.90, 0.12), float3(1.00, 0.44, 0.06), t * 2.0)
+            : lerp(float3(1.00, 0.44, 0.06), float3(0.92, 0.08, 0.14), (t - 0.5) * 2.0);
+    }
+    float t = saturate((c - 40.0) / 28.0);
+    return (t < 0.5)
+        ? lerp(float3(0.92, 0.08, 0.14), float3(0.96, 0.22, 0.88), t * 2.0)
+        : lerp(float3(0.96, 0.22, 0.88), float3(1.00, 0.96, 1.00), (t - 0.5) * 2.0);
+}

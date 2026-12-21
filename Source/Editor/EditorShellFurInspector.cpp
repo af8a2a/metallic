@@ -39,7 +39,7 @@ struct DebugViewOption {
     const char* key;
 };
 
-constexpr std::array<DebugViewOption, 7> kShellFurDebugViews{{
+constexpr std::array<DebugViewOption, 8> kShellFurDebugViews{{
     {"Shaded", "shaded"},
     {"Shell Height", "shellHeight"},
     {"Hair Tangent", "hairTangent"},
@@ -47,6 +47,7 @@ constexpr std::array<DebugViewOption, 7> kShellFurDebugViews{{
     {"Coverage", "coverage"},
     {"LOD Heatmap", "lodHeatmap"},
     {"Fins Only", "finsOnly"},
+    {"Overdraw Heatmap", "overdraw"},
 }};
 
 const render::RenderGraphProperties* effectivePropertyPtr(
@@ -585,6 +586,22 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
                     snap.clusterCount,
                     snap.finClusterCount,
                     snap.textures.size());
+                const auto& od = (fur.renderMode == scene::ShellFurRenderMode::ForwardAlphaBlend)
+                    ? furSub->lastBlendOverdrawStats()
+                    : furSub->lastDeferredOverdrawStats();
+                if (od.valid && currentDebug == "overdraw") {
+                    const float covPct = od.totalPixels > 0u
+                        ? (100.0f * float(od.coveredPixels) / float(od.totalPixels))
+                        : 0.0f;
+                    ImGui::TextDisabled(
+                        "Overdraw: cov %.1f%% | avg %.2fx | P50 %u | P95 %u | P99 %u | max %u",
+                        covPct,
+                        od.averageOverdraw,
+                        od.p50Overdraw,
+                        od.p95Overdraw,
+                        od.p99Overdraw,
+                        od.maxOverdraw);
+                }
             }
         }
         ImGui::Separator();

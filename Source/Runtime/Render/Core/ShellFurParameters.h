@@ -34,6 +34,8 @@ static const ShellFurUInt kShellFurTexFlagLengthDensity = 1u << 0u;
 static const ShellFurUInt kShellFurTexFlagCombFlow = 1u << 1u;
 static const ShellFurUInt kShellFurTexFlagColorTint = 1u << 2u;
 static const ShellFurUInt kShellFurFinEdgeFlagBoundary = 1u << 0u;
+static const ShellFurUInt kShellFurOverdrawHistogramBins = 256u;
+static const ShellFurUInt kShellFurOverdrawStatsUints = 260u; // [0..255]: bins (255 = 255+), [256]: sum, [257]: coveredPx, [258]: max, [259]: totalPx
 
 // 64 B per vertex; smoothNormal is welded across spatial position seams to prevent shell cracks.
 struct ShellFurVertex
@@ -50,7 +52,7 @@ struct ShellFurCluster
     SHELLFUR_FLOAT4(localBoundingSphere); // xyz: local center, w: local radius (before fur length expansion)
     SHELLFUR_FLOAT4(normalCone);          // xyz: local unit cone axis, w: halfAngle radians (>= 1.5 disables backface cull)
     SHELLFUR_UINT4(ranges);               // x: firstMeshletVertex, y: vertexCount (<=64), z: firstMeshletTriangle, w: triangleCount (<=64)
-    SHELLFUR_UINT4(meta);                 // x: instanceIndex, y: reserved, z: reserved, w: reserved
+    SHELLFUR_UINT4(meta);                 // x: instanceIndex, y: maxLenUnorm16 | (maxCovUnorm16 << 16), z: reserved, w: reserved
 };
 
 // 48 B position-welded unique mesh edge for grazing-angle Silhouette Fins.
@@ -66,7 +68,7 @@ struct ShellFurFinCluster
 {
     SHELLFUR_FLOAT4(localBoundingSphere); // xyz: local center, w: local radius
     SHELLFUR_FLOAT4(normalCone);          // xyz: local unit cone axis, w: halfAngle radians (>= 1.5 disables backface cull)
-    SHELLFUR_UINT4(ranges);               // x: firstFinEdge, y: edgeCount (<=16), z: instanceIndex, w: reserved
+    SHELLFUR_UINT4(ranges);               // x: firstFinEdge, y: edgeCount (<=16), z: instanceIndex, w: maxLenUnorm16 | (maxCovUnorm16 << 16)
 };
 
 // 368 B per fur instance GPU record.
@@ -194,6 +196,8 @@ struct ShellFurPassParams
     ShellFurFloat4Buffer envIrradianceSH;  // 9x float4 L2 irradiance SH
     ShellFurWorldShadowBuffer worldShadowFaces;
     ShellFurStatsBuffer statsBuffer;       // Optional 8-uint GPU culling/LOD/Fins stats counters
+    ShellFurStatsBuffer overdrawBuffer;    // Optional W*H per-pixel fragment overdraw counter buffer
+    ShellFurStatsBuffer overdrawDepthBuffer; // Optional W*H reversed-Z atomic depth tracker for Deferred Early-Z overdraw
     ShellFurSampledDepth prevHzb;          // Previous-frame conservative min-depth Reversed-Z HZB pyramid
     ShellFurSampledArray envPrefilteredTex;
     ShellFurSampler envPrefilteredSampler;
@@ -232,10 +236,12 @@ struct ShellFurPassParams
     ShellFurUInt enableHzbCull;
     ShellFurUInt hasPrevHzb;
     ShellFurUInt hasStatsBuffer;
-    ShellFurUInt debugView;        // 0=Shaded, 1=ShellHeight, 2=HairTangent, 3=SelfShadow, 4=Coverage, 5=LodHeatmap, 6=FinsOnly
+    ShellFurUInt hasOverdrawBuffer;
+    ShellFurUInt debugView;        // 0=Shaded, 1=ShellHeight, 2=HairTangent, 3=SelfShadow, 4=Coverage, 5=LodHeatmap, 6=FinsOnly, 7=Overdraw
     ShellFurUInt furTextureCount;
     float hdrPreExposure;
     ShellFurUInt preExposedHdr;
+    ShellFurUInt overdrawPad0;
     SHELLFUR_UINT4(hzbSizeMipCount); // x: hzbMip0W, y: hzbMip0H, z: mipCount, w: reserved
     SHELLFUR_FLOAT4(jitter);       // xy: current pixel jitter, zw: previous pixel jitter
     SHELLFUR_FLOAT4(envParams);    // x: envIntensity, y: envRotationRadians, z: specularScale, w: keyLightIntensity
@@ -260,9 +266,26 @@ struct ShellFurHZBBuildParams
     ShellFurUInt dstHeight;
 };
 
+// Compact parameter block for per-pixel Overdraw counter clear & 256-bin histogram reduction.
 #ifdef __cplusplus
-inline constexpr uint64_t kShellFurABI = 0x5348454c4c465506ull;
+struct alignas(16) ShellFurOverdrawParams
+#else
+struct ShellFurOverdrawParams
+#endif
+{
+    ShellFurStatsBuffer overdrawBuffer;
+    ShellFurStatsBuffer overdrawDepthBuffer;
+    ShellFurStatsBuffer histogramBuffer;
+    ShellFurUInt width;
+    ShellFurUInt height;
+    ShellFurUInt pixelCount;
+    ShellFurUInt statsUintCount;
+};
+
+#ifdef __cplusplus
+inline constexpr uint64_t kShellFurABI = 0x5348454c4c465509ull;
 inline constexpr uint64_t kShellFurHzbABI = 0x5348454c4c485a01ull;
+inline constexpr uint64_t kShellFurOverdrawABI = 0x5348454c4c4f5602ull;
 static_assert(sizeof(ShellFurVertex) == 64);
 static_assert(sizeof(ShellFurCluster) == 64);
 static_assert(sizeof(ShellFurFinEdge) == 48);
