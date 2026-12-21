@@ -164,11 +164,9 @@ void shellFurTaskMain(uint3 gid : SV_GroupID)
         }
     }
 
-    // 3. Conservative Previous-Frame Reversed-Z HZB Occlusion Culling.
+    // 3. Conservative Current-Frame Reversed-Z HZB Occlusion Culling (built from current opaqueDepth).
     if (p.enableHzbCull != 0u && p.hasPrevHzb != 0u) {
-        float3 prevWorldCenter = sfTransformPoint(
-            inst.prevWorldRow0, inst.prevWorldRow1, inst.prevWorldRow2, cluster.localBoundingSphere.xyz);
-        if (sfIsOccludedByPrevHzb(p, cam, prevWorldCenter, worldRadius)) {
+        if (sfIsOccludedByCurrentHzb(p.prevHzb, p.hzbSizeMipCount, cam, worldCenter, worldRadius)) {
             if (p.hasStatsBuffer != 0u && gid.y == 0u) {
                 InterlockedAdd(resolveUniform(p.statsBuffer)[5], 1u);
             }
@@ -275,8 +273,67 @@ void shellFurTaskMain(uint3 gid : SV_GroupID)
     }
 }
 
-// Indexed Meshlet Mesh Shader: 64 lanes process up to 64 unique vertices + 64 triangles per (meshlet, shellLayer).
-// Evaluates Bindless maps and shell displacement ONCE per shared vertex (~3x vertex reduction vs unindexed tris).
+ShellFurMeshVertex sfBuildShellMeshVertex(
+    ShellFurPassParams p,
+    ShellFurCluster cluster,
+    uint lane,
+    uint layerIndex,
+    uint activeShells,
+    uint maxShells)
+{
+    uint instIndex = cluster.meta.x;
+    ShellFurInstanceGPU inst = p.instances.load(instIndex);
+    ShellFurCamera cam = p.camera.load(0);
+
+    float h = sfShellHeight(layerIndex, activeShells, inst.shellParams0.y);
+    float dh = 1.0 / float(activeShells);
+
+    uint vIdx = p.meshletVertices.load(cluster.ranges.x + lane);
+    ShellFurVertex src = p.vertices.load(vIdx);
+
+    float3 baseWorldPos = sfTransformPoint(
+        inst.worldRow0, inst.worldRow1, inst.worldRow2, src.positionLength.xyz);
+    float3 smoothNormalW = sfSafeNormalize(
+        sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, src.smoothNormalV.xyz),
+        float3(0.0, 1.0, 0.0));
+    float3 shadingNormalW = sfSafeNormalize(
+        sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, src.shadingNormalU.xyz),
+        smoothNormalW);
+    float3 tangentW = sfSafeNormalize(
+        sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, src.tangent.xyz),
+        float3(1.0, 0.0, 0.0));
+    tangentW = sfSafeNormalize(tangentW - smoothNormalW * dot(tangentW, smoothNormalW), float3(1.0, 0.0, 0.0));
+    float3 bitangentW = cross(smoothNormalW, tangentW) * (src.tangent.w >= 0.0 ? 1.0 : -1.0);
+
+    float2 vUv = float2(src.shadingNormalU.w, src.smoothNormalV.w);
+    float4 ldVert = sfSampleLengthDensityMap(p, inst, vUv);
+    float vertLenWeight = src.positionLength.w * max(ldVert.r * ldVert.a, 0.12);
+    float3 combDirW;
+    float combScale;
+    float gravScale;
+    sfSampleCombFlow(p, inst, vUv, smoothNormalW, tangentW, bitangentW, combDirW, combScale, gravScale);
+
+    float3 worldPos;
+    float3 hairTangentW;
+    sfEvaluateShellDisplacement(
+        inst, baseWorldPos, smoothNormalW, vertLenWeight, combDirW, combScale, gravScale, h, false, worldPos, hairTangentW);
+
+    ShellFurMeshVertex mv;
+    mv.position = sfProjectClip(worldPos, cam, p.jitter.xy, uint2(p.width, p.height));
+    mv.worldPos = worldPos;
+    mv.macroNormalW = shadingNormalW;
+    mv.hairTangentW = hairTangentW;
+    mv.tangentW = tangentW;
+    mv.bitangentW = bitangentW;
+    mv.uv = vUv;
+    mv.shellHeight = h;
+    mv.instanceIndex = instIndex;
+    mv.shellDh = dh;
+    mv.lodRatio = float(max(maxShells, 1u)) / float(activeShells);
+    return mv;
+}
+
+// Indexed Meshlet Mesh Shader (Task->Mesh fallback path).
 [shader("mesh")]
 [numthreads(64, 1, 1)]
 [outputtopology("triangle")]
@@ -294,63 +351,55 @@ void shellFurMeshMain(
     SetMeshOutputCounts(vertCount, triCount);
 
     if (lane < vertCount) {
-        uint instIndex = cluster.meta.x;
-        ShellFurInstanceGPU inst = p.instances.load(instIndex);
-        ShellFurCamera cam = p.camera.load(0);
-
         uint activeShells = max(payload.activeShells, 1u);
         uint layerIndex = (p.renderMode == 1u)
             ? payload.fixedLayerIndex               // Hardware Alpha-Blend: height-monotonic inner -> outer
             : (payload.fixedLayerIndex - gid.x);    // Deferred Stochastic: outer -> inner from highest non-empty layer
-
-        float h = sfShellHeight(layerIndex, activeShells, inst.shellParams0.y);
-        float dh = 1.0 / float(activeShells);
-
-        uint vIdx = p.meshletVertices.load(cluster.ranges.x + lane);
-        ShellFurVertex src = p.vertices.load(vIdx);
-
-        float3 baseWorldPos = sfTransformPoint(
-            inst.worldRow0, inst.worldRow1, inst.worldRow2, src.positionLength.xyz);
-        float3 smoothNormalW = sfSafeNormalize(
-            sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, src.smoothNormalV.xyz),
-            float3(0.0, 1.0, 0.0));
-        float3 shadingNormalW = sfSafeNormalize(
-            sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, src.shadingNormalU.xyz),
-            smoothNormalW);
-        float3 tangentW = sfSafeNormalize(
-            sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, src.tangent.xyz),
-            float3(1.0, 0.0, 0.0));
-        tangentW = sfSafeNormalize(tangentW - smoothNormalW * dot(tangentW, smoothNormalW), float3(1.0, 0.0, 0.0));
-        float3 bitangentW = cross(smoothNormalW, tangentW) * (src.tangent.w >= 0.0 ? 1.0 : -1.0);
-
-        float2 vUv = float2(src.shadingNormalU.w, src.smoothNormalV.w);
-        float4 ldVert = sfSampleLengthDensityMap(p, inst, vUv);
-        float vertLenWeight = src.positionLength.w * max(ldVert.r * ldVert.a, 0.12);
-        float3 combDirW;
-        float combScale;
-        float gravScale;
-        sfSampleCombFlow(p, inst, vUv, smoothNormalW, tangentW, bitangentW, combDirW, combScale, gravScale);
-
-        float3 worldPos;
-        float3 hairTangentW;
-        sfEvaluateShellDisplacement(
-            inst, baseWorldPos, smoothNormalW, vertLenWeight, combDirW, combScale, gravScale, h, false, worldPos, hairTangentW);
-
-        ShellFurMeshVertex mv;
-        mv.position = sfProjectClip(worldPos, cam, p.jitter.xy, uint2(p.width, p.height));
-        mv.worldPos = worldPos;
-        mv.macroNormalW = shadingNormalW;
-        mv.hairTangentW = hairTangentW;
-        mv.tangentW = tangentW;
-        mv.bitangentW = bitangentW;
-        mv.uv = vUv;
-        mv.shellHeight = h;
-        mv.instanceIndex = instIndex;
-        mv.shellDh = dh;
-        mv.lodRatio = float(max(payload.maxShells, 1u)) / float(activeShells);
-        outVertices[lane] = mv;
+        outVertices[lane] = sfBuildShellMeshVertex(
+            p, cluster, lane, layerIndex, activeShells, payload.maxShells);
     }
 
+    if (lane < triCount) {
+        uint packed = p.meshletTriangles.load(cluster.ranges.z + lane);
+        outTriangles[lane] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+    }
+}
+
+// Direct Mesh-Shader-Only entry point driven by Compute Pre-Cull + drawMeshTasksIndirect (no Task Shader overhead).
+// Workgroups execute in linear API rasterization order: inner->outer for Blend, outer->inner + front->back for Deferred.
+[shader("mesh")]
+[numthreads(64, 1, 1)]
+[outputtopology("triangle")]
+void shellFurMeshIndirectMain(
+    uint3 gid : SV_GroupID,
+    uint lane : SV_GroupIndex,
+    out vertices ShellFurMeshVertex outVertices[64],
+    out indices uint3 outTriangles[64])
+{
+    ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    uint totalTasks = p.indirectMeta.load(0u);
+    uint strideX = max(p.indirectMeta.load(1u), 1u);
+    uint taskIdx = gid.y * strideX + gid.x;
+    if (taskIdx >= totalTasks) {
+        SetMeshOutputCounts(0u, 0u);
+        return;
+    }
+
+    uint clusterIndex = p.indirectShellTasks.load(taskIdx * 2u + 0u);
+    uint packedTask = p.indirectShellTasks.load(taskIdx * 2u + 1u);
+    uint layerIndex = packedTask & 0xFFu;
+    uint activeShells = max((packedTask >> 8u) & 0xFFu, 1u);
+    uint maxShells = max((packedTask >> 16u) & 0xFFu, 1u);
+
+    ShellFurCluster cluster = p.clusters.load(clusterIndex);
+    uint vertCount = min(cluster.ranges.y, kShellFurClusterMaxVertices);
+    uint triCount = min(cluster.ranges.w, kShellFurClusterMaxTriangles);
+    SetMeshOutputCounts(vertCount, triCount);
+
+    if (lane < vertCount) {
+        outVertices[lane] = sfBuildShellMeshVertex(
+            p, cluster, lane, layerIndex, activeShells, maxShells);
+    }
     if (lane < triCount) {
         uint packed = p.meshletTriangles.load(cluster.ranges.z + lane);
         outTriangles[lane] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
@@ -364,22 +413,38 @@ void shellFurMeshMain(
 void shellFurFinTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
     ShellFurPassParams p = getParameters<ShellFurPassParams>();
+    uint finClusterIndex = gid.x;
+    bool validCluster = (p.enableFins != 0u);
+    if (p.useIndirectPreCull != 0u) {
+        uint finCount = p.indirectMeta.load(2u);
+        uint finStrideX = max(p.indirectMeta.load(3u), 1u);
+        uint linearIdx = gid.y * finStrideX + gid.x;
+        if (linearIdx >= finCount) {
+            validCluster = false;
+        } else {
+            finClusterIndex = p.visibleFinClusters.load(linearIdx);
+        }
+    }
+    if (finClusterIndex >= p.finClusterCount) {
+        validCluster = false;
+    }
+
     if (lane == 0u) {
         gsFinActiveCount = 0u;
         gsFinClusterVisible = 0u;
         gsFinLodFade = 0.0;
-        gsShellFurFinPayload.finClusterIndex = gid.x;
+        gsShellFurFinPayload.finClusterIndex = finClusterIndex;
         gsShellFurFinPayload.activeEdgeCount = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (p.enableFins == 0u || gid.x >= p.finClusterCount) {
+    if (!validCluster) {
         GroupMemoryBarrierWithGroupSync();
         DispatchMesh(0u, 1u, 1u, gsShellFurFinPayload);
         return;
     }
 
-    ShellFurFinCluster fcluster = p.finClusters.load(gid.x);
+    ShellFurFinCluster fcluster = p.finClusters.load(finClusterIndex);
     uint instIndex = fcluster.ranges.z;
     if (instIndex >= p.instanceCount) {
         GroupMemoryBarrierWithGroupSync();
@@ -405,49 +470,59 @@ void shellFurFinTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
             float3 worldCenter = sfTransformPoint(
                 inst.worldRow0, inst.worldRow1, inst.worldRow2, fcluster.localBoundingSphere.xyz);
             float worldScale = sfMaxScale3(inst.worldRow0, inst.worldRow1, inst.worldRow2);
-            float worldRadius = fcluster.localBoundingSphere.w * worldScale + effectiveFinLen * 1.65;
-            float3 rel = worldCenter - cam.eyeNear.xyz;
-            float viewZ = dot(rel, cam.forwardFar.xyz);
             float zNear = max(cam.eyeNear.w, 1e-4);
-            float zFar = max(cam.forwardFar.w, zNear + 1e-3);
-            if (viewZ + worldRadius >= zNear && viewZ - worldRadius <= zFar) {
-                bool isOrtho = cam.rightTan.w < 0.0;
-                float halfH = isOrtho ? (-cam.rightTan.w) : (max(viewZ, zNear) * cam.rightTan.w);
-                float halfW = halfH * max(cam.upAspect.w, 1e-3);
-                float viewX = abs(dot(rel, cam.rightTan.xyz));
-                float viewY = abs(dot(rel, cam.upAspect.xyz));
-                if (viewX <= halfW + worldRadius * 1.35 && viewY <= halfH + worldRadius * 1.35) {
-                    bool culled = false;
-                    if (p.enableNormalConeCull != 0u && fcluster.normalCone.w < 1.45) {
-                        float3 coneAxisW = sfSafeNormalize(
-                            sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, fcluster.normalCone.xyz),
-                            float3(0.0, 1.0, 0.0));
-                        float rawThresh = clamp(inst.finLodParams.y, 0.05, 0.90);
-                        float effThresh = (p.enableAdaptiveLod != 0u) ? min(rawThresh * 0.50, 0.22) : rawThresh;
-                        float finMargin = asin(effThresh) + 0.12;
-                        if (sfIsNormalConeBackfacing(worldCenter, worldRadius, coneAxisW, fcluster.normalCone.w, cam.eyeNear.xyz, finMargin)) {
-                            culled = true;
+            float viewZ = dot(worldCenter - cam.eyeNear.xyz, cam.forwardFar.xyz);
+            bool isOrtho = cam.rightTan.w < 0.0;
+            if (p.useIndirectPreCull != 0u) {
+                // Frustum, normal-cone, and current-frame HZB culling already succeeded in shellFurFinPreCullMain.
+                float viewZNear = max(viewZ - fcluster.localBoundingSphere.w * worldScale, zNear);
+                float halfHNear = isOrtho ? (-cam.rightTan.w) : (viewZNear * cam.rightTan.w);
+                float projectedFurPx = (p.height > 0u) ? ((effectiveFinLen / max(2.0 * halfHNear, 1e-4)) * float(p.height)) : 16.0;
+                float lodFade = (p.enableAdaptiveLod != 0u) ? saturate((projectedFurPx - 1.25) / 3.0) : 1.0;
+                if (lodFade > 0.01) {
+                    gsFinClusterVisible = 1u;
+                    gsFinLodFade = lodFade;
+                }
+            } else {
+                float worldRadius = fcluster.localBoundingSphere.w * worldScale + effectiveFinLen * 1.65;
+                float3 rel = worldCenter - cam.eyeNear.xyz;
+                float zFar = max(cam.forwardFar.w, zNear + 1e-3);
+                if (viewZ + worldRadius >= zNear && viewZ - worldRadius <= zFar) {
+                    float halfH = isOrtho ? (-cam.rightTan.w) : (max(viewZ, zNear) * cam.rightTan.w);
+                    float halfW = halfH * max(cam.upAspect.w, 1e-3);
+                    float viewX = abs(dot(rel, cam.rightTan.xyz));
+                    float viewY = abs(dot(rel, cam.upAspect.xyz));
+                    if (viewX <= halfW + worldRadius * 1.35 && viewY <= halfH + worldRadius * 1.35) {
+                        bool culled = false;
+                        if (p.enableNormalConeCull != 0u && fcluster.normalCone.w < 1.45) {
+                            float3 coneAxisW = sfSafeNormalize(
+                                sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, fcluster.normalCone.xyz),
+                                float3(0.0, 1.0, 0.0));
+                            float rawThresh = clamp(inst.finLodParams.y, 0.05, 0.90);
+                            float effThresh = (p.enableAdaptiveLod != 0u) ? min(rawThresh * 0.50, 0.22) : rawThresh;
+                            float finMargin = asin(effThresh) + 0.12;
+                            if (sfIsNormalConeBackfacing(worldCenter, worldRadius, coneAxisW, fcluster.normalCone.w, cam.eyeNear.xyz, finMargin)) {
+                                culled = true;
+                            }
                         }
-                    }
-                    if (!culled && p.enableHzbCull != 0u && p.hasPrevHzb != 0u) {
-                        float3 prevWorldCenter = sfTransformPoint(
-                            inst.prevWorldRow0, inst.prevWorldRow1, inst.prevWorldRow2, fcluster.localBoundingSphere.xyz);
-                        if (sfIsOccludedByPrevHzb(p, cam, prevWorldCenter, worldRadius)) {
-                            culled = true;
+                        if (!culled && p.enableHzbCull != 0u && p.hasPrevHzb != 0u) {
+                            if (sfIsOccludedByCurrentHzb(p.prevHzb, p.hzbSizeMipCount, cam, worldCenter, worldRadius)) {
+                                culled = true;
+                            }
                         }
-                    }
-                    if (culled) {
-                        if (p.hasStatsBuffer != 0u) {
-                            InterlockedAdd(resolveUniform(p.statsBuffer)[6], 1u);
-                        }
-                    } else {
-                        float viewZNear = max(viewZ - fcluster.localBoundingSphere.w * worldScale, zNear);
-                        float halfHNear = isOrtho ? (-cam.rightTan.w) : (viewZNear * cam.rightTan.w);
-                        float projectedFurPx = (p.height > 0u) ? ((effectiveFinLen / max(2.0 * halfHNear, 1e-4)) * float(p.height)) : 16.0;
-                        float lodFade = (p.enableAdaptiveLod != 0u) ? saturate((projectedFurPx - 1.25) / 3.0) : 1.0;
-                        if (lodFade > 0.01) {
-                            gsFinClusterVisible = 1u;
-                            gsFinLodFade = lodFade;
+                        if (culled) {
+                            if (p.hasStatsBuffer != 0u) {
+                                InterlockedAdd(resolveUniform(p.statsBuffer)[6], 1u);
+                            }
+                        } else {
+                            float viewZNear = max(viewZ - fcluster.localBoundingSphere.w * worldScale, zNear);
+                            float halfHNear = isOrtho ? (-cam.rightTan.w) : (viewZNear * cam.rightTan.w);
+                            float projectedFurPx = (p.height > 0u) ? ((effectiveFinLen / max(2.0 * halfHNear, 1e-4)) * float(p.height)) : 16.0;
+                            float lodFade = (p.enableAdaptiveLod != 0u) ? saturate((projectedFurPx - 1.25) / 3.0) : 1.0;
+                            if (lodFade > 0.01) {
+                                gsFinClusterVisible = 1u;
+                                gsFinLodFade = lodFade;
+                            }
                         }
                     }
                 }
@@ -1123,4 +1198,462 @@ float4 shellFurOverdrawBlendFragMain(ShellFurSeedVertOut input) : SV_Target0
         heat = min(max(heat * max(p.hdrPreExposure, 1e-6), float3(0.0)), float3(65000.0));
     }
     return float4(heat, 1.0);
+}
+
+// ============================================================================
+// Compute Pre-Cull + Current-Frame Per-Layer HZB + Indirect Command Generation
+// ============================================================================
+
+uint sfPreCullBucketForLayer(
+    ShellFurPreCullParams p,
+    uint slot,
+    uint activeShells,
+    uint maxShells,
+    uint depthBin)
+{
+    uint globalLayer = (slot * maxShells + activeShells - 1u) / max(activeShells, 1u);
+    globalLayer = min(globalLayer, max(p.maxShellCount, 1u) - 1u);
+    if (p.renderMode == 1u) {
+        // Hardware Alpha-Blend: height-monotonic global inner -> outer ordering.
+        return min(globalLayer, 63u);
+    }
+    // Deferred Stochastic Early-Z: global outer -> inner ordering, with 4-quartile front-to-back depth order per layer.
+    uint invLayer = (max(p.maxShellCount, 1u) - 1u) - globalLayer;
+    return min(invLayer * 4u + min(depthBin, 3u), kShellFurPreCullMaxBuckets - 1u);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void shellFurPreCullClearMain(uint3 tid : SV_DispatchThreadID)
+{
+    ShellFurPreCullParams p = getParameters<ShellFurPreCullParams>();
+    uint idx = tid.x;
+    if (idx >= kShellFurPreCullStateUints) {
+        return;
+    }
+    uint val = 0u;
+    if (idx == kShellFurStateMinViewZ) {
+        val = 0x7F7FFFFFu; // +FLT_MAX
+    } else if (idx == (kShellFurStateScatterCmdOffset + 1u) || idx == (kShellFurStateScatterCmdOffset + 2u)) {
+        val = 1u; // scatterDispatchCmd = {0, 1, 1}
+    }
+    resolveUniform(p.stateBuffer)[idx] = val;
+}
+
+// Pass 1: Per-cluster frustum, normal-cone, bald-area, view-angle LOD, and current-frame per-shell-height HZB culling.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void shellFurPreCullClustersMain(uint3 tid : SV_DispatchThreadID)
+{
+    ShellFurPreCullParams p = getParameters<ShellFurPreCullParams>();
+    uint clusterIndex = tid.x;
+    if (clusterIndex >= p.clusterCount || p.debugView == 6u) {
+        return;
+    }
+
+    ShellFurCluster cluster = p.clusters.load(clusterIndex);
+    uint instIndex = cluster.meta.x;
+    if (instIndex >= p.instanceCount) {
+        return;
+    }
+    ShellFurInstanceGPU inst = p.instances.load(instIndex);
+    if (inst.modeFlags.w == 0u || inst.modeFlags.x == 0u || inst.shellParams0.x <= 1e-5) {
+        return;
+    }
+
+    float clusterMaxLen = 1.0;
+    float clusterMaxCov = 1.0;
+    if (cluster.meta.y != 0u) {
+        clusterMaxLen = float(cluster.meta.y & 0xFFFFu) / 65535.0;
+        clusterMaxCov = float(cluster.meta.y >> 16u) / 65535.0;
+    }
+    if (p.enableAdaptiveLod != 0u && (clusterMaxCov <= 0.04 || clusterMaxLen <= 0.02)) {
+        if (p.hasStatsBuffer != 0u) {
+            InterlockedAdd(resolveUniform(p.statsBuffer)[2], 1u);
+        }
+        return;
+    }
+
+    ShellFurCamera cam = p.camera.load(0);
+    float3 worldCenter = sfTransformPoint(
+        inst.worldRow0, inst.worldRow1, inst.worldRow2, cluster.localBoundingSphere.xyz);
+    float worldScale = sfMaxScale3(inst.worldRow0, inst.worldRow1, inst.worldRow2);
+    float baseWorldRadius = cluster.localBoundingSphere.w * worldScale;
+    float furLen = inst.shellParams0.x;
+    float effectiveFurLen = (p.enableAdaptiveLod != 0u) ? (furLen * max(clusterMaxLen, 0.12)) : furLen;
+    float combStrength = inst.shellParams2.y;
+    float maxDisp = inst.shadingParams1.w;
+
+    uint maxShells = clamp(inst.modeFlags.x, 1u, kShellFurMaxShellCount);
+    uint activeShells = maxShells;
+
+    float3 rel = worldCenter - cam.eyeNear.xyz;
+    float viewZ = dot(rel, cam.forwardFar.xyz);
+    float zNear = max(cam.eyeNear.w, 1e-4);
+    float zFar = max(cam.forwardFar.w, zNear + 1e-3);
+    bool isOrtho = cam.rightTan.w < 0.0;
+
+    // Conservative coarse radius using precomputed clusterMaxLen height.
+    float maxClusterH = (p.enableAdaptiveLod != 0u) ? saturate(clusterMaxLen + 0.05) : 1.0;
+    float coarseRadius = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, maxClusterH, combStrength, maxDisp);
+
+    // 1. Frustum cull
+    if (viewZ + coarseRadius < zNear || viewZ - coarseRadius > zFar) {
+        if (p.hasStatsBuffer != 0u) {
+            InterlockedAdd(resolveUniform(p.statsBuffer)[2], 1u);
+        }
+        return;
+    }
+    float halfH = isOrtho ? (-cam.rightTan.w) : (max(viewZ, zNear) * cam.rightTan.w);
+    float halfW = halfH * max(cam.upAspect.w, 1e-3);
+    float viewX = abs(dot(rel, cam.rightTan.xyz));
+    float viewY = abs(dot(rel, cam.upAspect.xyz));
+    if (viewX > halfW + coarseRadius * 1.25 || viewY > halfH + coarseRadius * 1.25) {
+        if (p.hasStatsBuffer != 0u) {
+            InterlockedAdd(resolveUniform(p.statsBuffer)[2], 1u);
+        }
+        return;
+    }
+
+    // 2. Normal-cone backface cull
+    if (p.enableNormalConeCull != 0u && cluster.normalCone.w < 1.45) {
+        float3 coneAxisW = sfSafeNormalize(
+            sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, cluster.normalCone.xyz),
+            float3(0.0, 1.0, 0.0));
+        if (sfIsNormalConeBackfacing(worldCenter, coarseRadius, coneAxisW, cluster.normalCone.w, cam.eyeNear.xyz, 0.22)) {
+            if (p.hasStatsBuffer != 0u) {
+                InterlockedAdd(resolveUniform(p.statsBuffer)[4], 1u);
+            }
+            return;
+        }
+    }
+
+    // 3. Adaptive shell count (distance + local max length + view-angle normalCone.V)
+    if (p.enableAdaptiveLod != 0u && p.height > 0u) {
+        float viewZNear = max(viewZ - baseWorldRadius, zNear);
+        float halfHNear = isOrtho ? (-cam.rightTan.w) : (viewZNear * cam.rightTan.w);
+        float projectedFurPixels = (effectiveFurLen / max(2.0 * halfHNear, 1e-4)) * float(p.height);
+        float lodFullPx = max(inst.finLodParams.z, 2.0);
+        float lodCullPx = max(inst.finLodParams.w, 0.0);
+        if (projectedFurPixels < lodCullPx) {
+            if (p.hasStatsBuffer != 0u) {
+                InterlockedAdd(resolveUniform(p.statsBuffer)[2], 1u);
+            }
+            return;
+        }
+
+        float viewAngleScale = 1.0;
+        if (cluster.normalCone.w < 1.45) {
+            float3 coneAxisW = sfSafeNormalize(
+                sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, cluster.normalCone.xyz),
+                float3(0.0, 1.0, 0.0));
+            float3 toCam = cam.eyeNear.xyz - worldCenter;
+            float camDist = max(length(toCam), 1e-4);
+            float axisCos = dot(coneAxisW, toCam / camDist);
+            if (axisCos > 0.0) {
+                float sphereAngle = asin(min(coarseRadius / camDist, 1.0));
+                float axisAngle = acos(clamp(axisCos, -1.0, 1.0));
+                float maxTheta = min(axisAngle + cluster.normalCone.w + sphereAngle, 1.5707963);
+                float maxSinTheta = sin(maxTheta);
+                float frontFloor = (inst.shellParams2.z >= 0.99)
+                    ? lerp(0.46, 0.56, saturate(inst.shellParams2.y * 0.45))
+                    : 0.72;
+                viewAngleScale = lerp(frontFloor, 1.0, smoothstep(0.18, 0.85, maxSinTheta));
+            }
+        }
+
+        float lodT = saturate((projectedFurPixels - lodCullPx) / max(lodFullPx - lodCullPx, 1.0));
+        uint minShells = (projectedFurPixels < 2.2) ? 1u : 4u;
+        float targetShellsF = lerp(float(minShells), float(maxShells) * viewAngleScale, sqrt(lodT));
+        activeShells = clamp(uint(ceil(targetShellsF)), minShells, maxShells);
+    }
+
+    // Determine highest non-empty shell slot from precomputed clusterMaxLen.
+    float dh = 1.0 / float(max(activeShells, 1u));
+    float maxNeededH = clusterMaxLen + dh * 0.5 + 0.025;
+    uint emittedTop = activeShells;
+    if (p.enableAdaptiveLod != 0u) {
+        while (emittedTop > 0u &&
+               sfShellHeight(emittedTop - 1u, activeShells, inst.shellParams0.y) > maxNeededH) {
+            emittedTop -= 1u;
+        }
+    }
+    if (emittedTop == 0u) {
+        return;
+    }
+    uint maxVisibleSlot = emittedTop - 1u;
+    uint minVisibleSlot = 0u;
+
+    // 4. Current-Frame Reversed-Z HZB Occlusion Culling with exact per-shell-height bounding radius!
+    if (p.enableHzbCull != 0u && p.hasHzb != 0u) {
+        float topH = sfShellHeight(maxVisibleSlot, activeShells, inst.shellParams0.y);
+        float topRadius = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, topH, combStrength, maxDisp);
+        if (sfIsOccludedByCurrentHzb(p.hzbTexture, p.hzbSizeMipCount, cam, worldCenter, topRadius)) {
+            if (p.hasStatsBuffer != 0u) {
+                InterlockedAdd(resolveUniform(p.statsBuffer)[5], 1u);
+            }
+            return;
+        }
+        // Monotonicity test: if base skin (h=0) is visible, all outer layers are visible in O(1);
+        // otherwise binary-search for the exact lowest shell layer poking out from behind the occluder!
+        if (maxVisibleSlot > 0u &&
+            sfIsOccludedByCurrentHzb(p.hzbTexture, p.hzbSizeMipCount, cam, worldCenter, baseWorldRadius + 0.002)) {
+            uint lo = 0u;
+            uint hi = maxVisibleSlot;
+            for (uint iter = 0u; iter < 6u && lo < hi; ++iter) {
+                uint mid = (lo + hi) >> 1u;
+                float midH = sfShellHeight(mid, activeShells, inst.shellParams0.y);
+                float midR = sfShellLayerBoundingRadius(baseWorldRadius, effectiveFurLen, midH, combStrength, maxDisp);
+                if (sfIsOccludedByCurrentHzb(p.hzbTexture, p.hzbSizeMipCount, cam, worldCenter, midR)) {
+                    lo = mid + 1u;
+                } else {
+                    hi = mid;
+                }
+            }
+            minVisibleSlot = lo;
+        }
+    }
+
+    uint outIdx = 0u;
+    InterlockedAdd(resolveUniform(p.stateBuffer)[kShellFurStateVisibleClusterCount], 1u, outIdx);
+    uint groupsNeeded = (outIdx + 64u) / 64u;
+    InterlockedMax(resolveUniform(p.stateBuffer)[kShellFurStateScatterCmdOffset], groupsNeeded);
+
+    uint viewZBits = asuint(max(viewZ, 0.0));
+    InterlockedMin(resolveUniform(p.stateBuffer)[kShellFurStateMinViewZ], viewZBits);
+    InterlockedMax(resolveUniform(p.stateBuffer)[kShellFurStateMaxViewZ], viewZBits);
+
+    uint packedShells =
+        (activeShells & 0xFFu) |
+        ((maxShells & 0xFFu) << 8u) |
+        ((minVisibleSlot & 0xFFu) << 16u) |
+        ((maxVisibleSlot & 0xFFu) << 24u);
+    resolveUniform(p.visibleClustersBuffer)[outIdx * 4u + 0u] = clusterIndex;
+    resolveUniform(p.visibleClustersBuffer)[outIdx * 4u + 1u] = packedShells;
+    resolveUniform(p.visibleClustersBuffer)[outIdx * 4u + 2u] = viewZBits;
+    resolveUniform(p.visibleClustersBuffer)[outIdx * 4u + 3u] = 0u;
+
+    if (p.hasStatsBuffer != 0u) {
+        uint emitted = (maxVisibleSlot >= minVisibleSlot) ? (maxVisibleSlot - minVisibleSlot + 1u) : 0u;
+        InterlockedAdd(resolveUniform(p.statsBuffer)[0], emitted);
+        InterlockedAdd(resolveUniform(p.statsBuffer)[1], emitted);
+    }
+}
+
+// Pass 1b: Fin cluster pre-culling using current-frame opaqueDepth HZB & tight local fur length.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void shellFurFinPreCullMain(uint3 tid : SV_DispatchThreadID)
+{
+    ShellFurPreCullParams p = getParameters<ShellFurPreCullParams>();
+    uint finClusterIndex = tid.x;
+    if (p.enableFins == 0u || finClusterIndex >= p.finClusterCount) {
+        return;
+    }
+    ShellFurFinCluster fcluster = p.finClusters.load(finClusterIndex);
+    uint instIndex = fcluster.ranges.z;
+    if (instIndex >= p.instanceCount) {
+        return;
+    }
+    ShellFurInstanceGPU inst = p.instances.load(instIndex);
+    float finOpacity = inst.finLodParams.x;
+    float furLen = inst.shellParams0.x;
+    if (inst.modeFlags.w == 0u || finOpacity <= 1e-3 || furLen <= 1e-5) {
+        return;
+    }
+
+    float finMaxLen = 1.0;
+    float finMaxCov = 1.0;
+    if (fcluster.ranges.w != 0u) {
+        finMaxLen = float(fcluster.ranges.w & 0xFFFFu) / 65535.0;
+        finMaxCov = float(fcluster.ranges.w >> 16u) / 65535.0;
+    }
+    if (p.enableAdaptiveLod != 0u && (finMaxCov <= 0.04 || finMaxLen <= 0.02)) {
+        return;
+    }
+
+    ShellFurCamera cam = p.camera.load(0);
+    float effectiveFinLen = (p.enableAdaptiveLod != 0u) ? (furLen * max(finMaxLen, 0.12)) : furLen;
+    float3 worldCenter = sfTransformPoint(
+        inst.worldRow0, inst.worldRow1, inst.worldRow2, fcluster.localBoundingSphere.xyz);
+    float worldScale = sfMaxScale3(inst.worldRow0, inst.worldRow1, inst.worldRow2);
+    float baseRadius = fcluster.localBoundingSphere.w * worldScale;
+    float maxFinH = (p.enableAdaptiveLod != 0u) ? saturate(finMaxLen + 0.05) : 1.0;
+    float worldRadius = sfShellLayerBoundingRadius(
+        baseRadius, effectiveFinLen, maxFinH, inst.shellParams2.y, inst.shadingParams1.w);
+
+    float3 rel = worldCenter - cam.eyeNear.xyz;
+    float viewZ = dot(rel, cam.forwardFar.xyz);
+    float zNear = max(cam.eyeNear.w, 1e-4);
+    float zFar = max(cam.forwardFar.w, zNear + 1e-3);
+    if (viewZ + worldRadius < zNear || viewZ - worldRadius > zFar) {
+        return;
+    }
+    bool isOrtho = cam.rightTan.w < 0.0;
+    float halfH = isOrtho ? (-cam.rightTan.w) : (max(viewZ, zNear) * cam.rightTan.w);
+    float halfW = halfH * max(cam.upAspect.w, 1e-3);
+    float viewX = abs(dot(rel, cam.rightTan.xyz));
+    float viewY = abs(dot(rel, cam.upAspect.xyz));
+    if (viewX > halfW + worldRadius * 1.25 || viewY > halfH + worldRadius * 1.25) {
+        return;
+    }
+
+    if (p.enableNormalConeCull != 0u && fcluster.normalCone.w < 1.45) {
+        float3 coneAxisW = sfSafeNormalize(
+            sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, fcluster.normalCone.xyz),
+            float3(0.0, 1.0, 0.0));
+        float rawThresh = clamp(inst.finLodParams.y, 0.05, 0.90);
+        float effThresh = (p.enableAdaptiveLod != 0u) ? min(rawThresh * 0.50, 0.22) : rawThresh;
+        float finMargin = asin(effThresh) + 0.12;
+        if (sfIsNormalConeBackfacing(worldCenter, worldRadius, coneAxisW, fcluster.normalCone.w, cam.eyeNear.xyz, finMargin)) {
+            if (p.hasStatsBuffer != 0u) {
+                InterlockedAdd(resolveUniform(p.statsBuffer)[6], 1u);
+            }
+            return;
+        }
+    }
+
+    if (p.enableHzbCull != 0u && p.hasHzb != 0u) {
+        if (sfIsOccludedByCurrentHzb(p.hzbTexture, p.hzbSizeMipCount, cam, worldCenter, worldRadius)) {
+            if (p.hasStatsBuffer != 0u) {
+                InterlockedAdd(resolveUniform(p.statsBuffer)[6], 1u);
+            }
+            return;
+        }
+    }
+
+    float viewZNear = max(viewZ - baseRadius, zNear);
+    float halfHNear = isOrtho ? (-cam.rightTan.w) : (viewZNear * cam.rightTan.w);
+    float projectedFurPx = (p.height > 0u) ? ((effectiveFinLen / max(2.0 * halfHNear, 1e-4)) * float(p.height)) : 16.0;
+    float lodFade = (p.enableAdaptiveLod != 0u) ? saturate((projectedFurPx - 1.25) / 3.0) : 1.0;
+    if (lodFade <= 0.01) {
+        return;
+    }
+
+    uint outSlot = 0u;
+    InterlockedAdd(resolveUniform(p.stateBuffer)[kShellFurStateVisibleFinCount], 1u, outSlot);
+    resolveUniform(p.visibleFinClustersBuffer)[outSlot] = finClusterIndex;
+}
+
+// Pass 2: Counts shell tasks per ordered bucket (Blend: inner->outer; Deferred: outer->inner + 4-quartile front->back).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void shellFurPreCullCountBucketsMain(uint3 tid : SV_DispatchThreadID)
+{
+    ShellFurPreCullParams p = getParameters<ShellFurPreCullParams>();
+    uint visCount = resolveUniform(p.stateBuffer)[kShellFurStateVisibleClusterCount];
+    uint idx = tid.x;
+    if (idx >= visCount) {
+        return;
+    }
+
+    uint packedShells = resolveUniform(p.visibleClustersBuffer)[idx * 4u + 1u];
+    uint activeShells = max(packedShells & 0xFFu, 1u);
+    uint maxShells = max((packedShells >> 8u) & 0xFFu, 1u);
+    uint minSlot = (packedShells >> 16u) & 0xFFu;
+    uint maxSlot = (packedShells >> 24u) & 0xFFu;
+    float viewZ = asfloat(resolveUniform(p.visibleClustersBuffer)[idx * 4u + 2u]);
+
+    uint depthBin = 0u;
+    if (p.renderMode == 0u) {
+        float minZ = asfloat(resolveUniform(p.stateBuffer)[kShellFurStateMinViewZ]);
+        float maxZ = asfloat(resolveUniform(p.stateBuffer)[kShellFurStateMaxViewZ]);
+        float span = max(maxZ - minZ, 1e-4);
+        depthBin = min(uint(saturate((viewZ - minZ) / span) * 4.0), 3u);
+    }
+
+    for (uint slot = minSlot; slot <= maxSlot; ++slot) {
+        uint bucket = sfPreCullBucketForLayer(p, slot, activeShells, maxShells, depthBin);
+        InterlockedAdd(resolveUniform(p.stateBuffer)[bucket], 1u);
+    }
+}
+
+groupshared uint gsPreCullScan[256];
+
+// Pass 3: Single-workgroup 256-bucket exclusive prefix sum + Indirect DrawMeshTasks command emission.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void shellFurPreCullBuildOffsetsMain(uint lane : SV_GroupIndex)
+{
+    ShellFurPreCullParams p = getParameters<ShellFurPreCullParams>();
+    uint myCount = resolveUniform(p.stateBuffer)[lane];
+    gsPreCullScan[lane] = myCount;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Hillis-Steele inclusive scan over 256 buckets.
+    [unroll] for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+        uint val = (lane >= stride) ? gsPreCullScan[lane - stride] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        gsPreCullScan[lane] += val;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint inclusive = gsPreCullScan[lane];
+    uint exclusive = inclusive - myCount;
+    resolveUniform(p.stateBuffer)[256u + lane] = exclusive;
+    resolveUniform(p.stateBuffer)[512u + lane] = exclusive;
+
+    if (lane == 255u) {
+        uint totalShellTasks = min(inclusive, p.maxShellTaskCapacity);
+        uint shellStrideX = min(totalShellTasks, kShellFurIndirectRowStride);
+        uint shellGroupsY = (totalShellTasks > 0u) ? ((totalShellTasks + shellStrideX - 1u) / shellStrideX) : 0u;
+        resolveUniform(p.stateBuffer)[kShellFurStateShellCmdOffset + 0u] = (totalShellTasks > 0u) ? shellStrideX : 0u;
+        resolveUniform(p.stateBuffer)[kShellFurStateShellCmdOffset + 1u] = shellGroupsY;
+        resolveUniform(p.stateBuffer)[kShellFurStateShellCmdOffset + 2u] = (totalShellTasks > 0u) ? 1u : 0u;
+
+        uint finCount = min(resolveUniform(p.stateBuffer)[kShellFurStateVisibleFinCount], p.finClusterCount);
+        uint finStrideX = min(finCount, kShellFurIndirectRowStride);
+        uint finGroupsY = (finCount > 0u) ? ((finCount + finStrideX - 1u) / finStrideX) : 0u;
+        resolveUniform(p.stateBuffer)[kShellFurStateFinCmdOffset + 0u] = (finCount > 0u) ? finStrideX : 0u;
+        resolveUniform(p.stateBuffer)[kShellFurStateFinCmdOffset + 1u] = finGroupsY;
+        resolveUniform(p.stateBuffer)[kShellFurStateFinCmdOffset + 2u] = (finCount > 0u) ? 1u : 0u;
+
+        resolveUniform(p.stateBuffer)[kShellFurStateMetaOffset + 0u] = totalShellTasks;
+        resolveUniform(p.stateBuffer)[kShellFurStateMetaOffset + 1u] = max(shellStrideX, 1u);
+        resolveUniform(p.stateBuffer)[kShellFurStateMetaOffset + 2u] = finCount;
+        resolveUniform(p.stateBuffer)[kShellFurStateMetaOffset + 3u] = max(finStrideX, 1u);
+    }
+}
+
+// Pass 4: Scatters surviving (cluster, layer) tasks into globally ordered compacted shellTasksBuffer.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void shellFurPreCullScatterMain(uint3 tid : SV_DispatchThreadID)
+{
+    ShellFurPreCullParams p = getParameters<ShellFurPreCullParams>();
+    uint visCount = resolveUniform(p.stateBuffer)[kShellFurStateVisibleClusterCount];
+    uint idx = tid.x;
+    if (idx >= visCount) {
+        return;
+    }
+
+    uint clusterIndex = resolveUniform(p.visibleClustersBuffer)[idx * 4u + 0u];
+    uint packedShells = resolveUniform(p.visibleClustersBuffer)[idx * 4u + 1u];
+    uint activeShells = max(packedShells & 0xFFu, 1u);
+    uint maxShells = max((packedShells >> 8u) & 0xFFu, 1u);
+    uint minSlot = (packedShells >> 16u) & 0xFFu;
+    uint maxSlot = (packedShells >> 24u) & 0xFFu;
+    float viewZ = asfloat(resolveUniform(p.visibleClustersBuffer)[idx * 4u + 2u]);
+
+    uint depthBin = 0u;
+    if (p.renderMode == 0u) {
+        float minZ = asfloat(resolveUniform(p.stateBuffer)[kShellFurStateMinViewZ]);
+        float maxZ = asfloat(resolveUniform(p.stateBuffer)[kShellFurStateMaxViewZ]);
+        float span = max(maxZ - minZ, 1e-4);
+        depthBin = min(uint(saturate((viewZ - minZ) / span) * 4.0), 3u);
+    }
+
+    for (uint slot = minSlot; slot <= maxSlot; ++slot) {
+        uint bucket = sfPreCullBucketForLayer(p, slot, activeShells, maxShells, depthBin);
+        uint dst = 0u;
+        InterlockedAdd(resolveUniform(p.stateBuffer)[512u + bucket], 1u, dst);
+        if (dst < p.maxShellTaskCapacity) {
+            uint packedTask =
+                (slot & 0xFFu) |
+                ((activeShells & 0xFFu) << 8u) |
+                ((maxShells & 0xFFu) << 16u);
+            resolveUniform(p.shellTasksBuffer)[dst * 2u + 0u] = clusterIndex;
+            resolveUniform(p.shellTasksBuffer)[dst * 2u + 1u] = packedTask;
+        }
+    }
 }

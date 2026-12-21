@@ -482,7 +482,7 @@ Result<> prepareGpuStatsBuffer(
     const BufferBarrierDesc toShader{
         .buffer = snap->gpuStatsBuffer.get(),
         .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
-        .after = {PipelineStageBits::PreRasterization, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+        .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderRead | AccessBits::ShaderWrite},
     };
     if (auto r = cmd.synchronize({.buffers = {&toShader, 1}}); !r) { return r; }
     params.statsBuffer = writer.buffer(snap->gpuStatsBuffer.get());
@@ -500,7 +500,7 @@ Result<> readbackGpuStatsBuffer(
     }
     const BufferBarrierDesc toTransfer{
         .buffer = snap->gpuStatsBuffer.get(),
-        .before = {PipelineStageBits::PreRasterization, AccessBits::ShaderWrite},
+        .before = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderWrite},
         .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
     };
     if (auto r = cmd.synchronize({.buffers = {&toTransfer, 1}}); !r) { return r; }
@@ -1017,6 +1017,269 @@ private:
     uint32_t height_ = 0u;
 };
 
+// GPU-driven Compute Pre-Cull + Current-Frame Per-Layer HZB + Compacted Indirect Draw Mesh Tasks.
+// Eliminates redundant per-layer Task Shader culling (26x on Blend) and provides global outer->inner + front->back order on Deferred.
+class ShellFurIndirectCuller {
+public:
+    Result<> compile(Device& device, std::string& log)
+    {
+        auto compileK = [&](const char* entry, const char* dbg, ComputeKernel& out) -> Result<> {
+            return ShaderRegistry::instance().getComputeKernel(
+                device,
+                {.moduleName = "Features/ShellFur/ShellFur",
+                 .entryPointName = entry,
+                 .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = parameterAbi<ShellFurPreCullParams>(kShellFurPreCullABI),
+                 .debugName = dbg},
+                out,
+                log);
+        };
+        if (auto r = compileK("shellFurPreCullClearMain", "ShellFurPreCullClear", clearKernel_); !r) { return r; }
+        if (auto r = compileK("shellFurPreCullClustersMain", "ShellFurPreCullClusters", clusterKernel_); !r) { return r; }
+        if (auto r = compileK("shellFurFinPreCullMain", "ShellFurFinPreCull", finKernel_); !r) { return r; }
+        if (auto r = compileK("shellFurPreCullCountBucketsMain", "ShellFurPreCullCountBuckets", countKernel_); !r) { return r; }
+        if (auto r = compileK("shellFurPreCullBuildOffsetsMain", "ShellFurPreCullBuildOffsets", offsetsKernel_); !r) { return r; }
+        return compileK("shellFurPreCullScatterMain", "ShellFurPreCullScatter", scatterKernel_);
+    }
+
+    Result<> execute(
+        Device& device,
+        CommandBuffer& cmd,
+        ResourceRegistry& registry,
+        ParameterWriter& passWriter,
+        ShellFurPassParams& passParams,
+        const ShellFurSnapshot& snap,
+        Buffer* cameraBuffer,
+        const ShellFurHZBHistory& hzb,
+        uint32_t maxShellCount)
+    {
+        const uint32_t clusterCount = snap.clusterCount;
+        const uint32_t finClusterCount = snap.finClusterCount;
+        const uint32_t clampedMaxShells = std::clamp(maxShellCount, 1u, kShellFurMaxShellCount);
+        const uint32_t maxShellTasks = std::max<uint32_t>(clusterCount * clampedMaxShells, 1u);
+        if (auto r = ensureAllocated(device, clusterCount, finClusterCount, maxShellTasks); !r) {
+            return r;
+        }
+
+        if (auto r = cmd.retainResource(visibleClustersBuffer_); !r) { return r; }
+        if (auto r = cmd.retainResource(shellTasksBuffer_); !r) { return r; }
+        if (auto r = cmd.retainResource(visibleFinClustersBuffer_); !r) { return r; }
+        if (auto r = cmd.retainResource(stateBuffer_); !r) { return r; }
+
+        ParameterWriter preWriter(device, registry, RenderFrameContext::from(cmd));
+        ShellFurPreCullParams pc{};
+        pc.clusters = preWriter.bufferSpan<ShellFurCluster>(snap.clustersBuffer.get());
+        if (snap.finClustersBuffer && finClusterCount > 0u) {
+            pc.finClusters = preWriter.bufferSpan<ShellFurFinCluster>(snap.finClustersBuffer.get());
+        }
+        pc.instances = preWriter.bufferSpan<ShellFurInstanceGPU>(snap.instancesBuffer.get());
+        pc.camera = preWriter.bufferSpan<ShellFurCamera>(cameraBuffer);
+        if (passParams.enableHzbCull != 0u && hzb.valid && hzb.fullView && hzb.currentLayout == TextureLayout::ShaderRead) {
+            if (auto r = cmd.retainResource(hzb.texture); !r) { return r; }
+            if (auto r = cmd.retainResource(hzb.fullView); !r) { return r; }
+            pc.hzbTexture = preWriter.sampledImageHandle(hzb.fullView.get());
+            pc.hasHzb = 1u;
+            pc.hzbSizeMipCount[0] = hzb.hzbWidth;
+            pc.hzbSizeMipCount[1] = hzb.hzbHeight;
+            pc.hzbSizeMipCount[2] = hzb.mipCount;
+            pc.hzbSizeMipCount[3] = 0u;
+        }
+        pc.visibleClustersBuffer = preWriter.buffer(visibleClustersBuffer_.get());
+        pc.shellTasksBuffer = preWriter.buffer(shellTasksBuffer_.get());
+        pc.visibleFinClustersBuffer = preWriter.buffer(visibleFinClustersBuffer_.get());
+        pc.stateBuffer = preWriter.buffer(stateBuffer_.get());
+        if (passParams.hasStatsBuffer != 0u && snap.gpuStatsBuffer) {
+            pc.statsBuffer = preWriter.buffer(snap.gpuStatsBuffer.get());
+            pc.hasStatsBuffer = 1u;
+        }
+        pc.width = passParams.width;
+        pc.height = passParams.height;
+        pc.clusterCount = clusterCount;
+        pc.finClusterCount = finClusterCount;
+        pc.instanceCount = snap.instanceCount;
+        pc.maxShellCount = clampedMaxShells;
+        pc.renderMode = passParams.renderMode;
+        pc.enableAdaptiveLod = passParams.enableAdaptiveLod;
+        pc.enableFins = passParams.enableFins;
+        pc.enableNormalConeCull = passParams.enableNormalConeCull;
+        pc.enableHzbCull = passParams.enableHzbCull;
+        pc.debugView = passParams.debugView;
+        pc.maxShellTaskCapacity = maxShellTaskCapacity_;
+
+        auto encoded = preWriter.encode(pc, kShellFurPreCullABI);
+        if (!encoded) {
+            return makeError(encoded.error());
+        }
+
+        // Pass 0: Clear state, bucket counters, viewZ extrema, and indirect commands.
+        const uint32_t clearGroups = (kShellFurPreCullStateUints + 255u) / 256u;
+        if (auto r = clearKernel_.dispatch(cmd, *encoded, clearGroups, 1u, 1u); !r) { return r; }
+        const BufferBarrierDesc afterClear{
+            .buffer = stateBuffer_.get(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+        };
+        if (auto r = cmd.synchronize({.buffers = {&afterClear, 1}}); !r) { return r; }
+
+        // Pass 1 + 1b: Per-cluster shell pre-cull (with per-shell-height current-frame HZB) & fin cluster pre-cull.
+        if (clusterCount > 0u) {
+            if (auto r = clusterKernel_.dispatch(cmd, *encoded, (clusterCount + 63u) / 64u, 1u, 1u); !r) { return r; }
+        }
+        if (passParams.enableFins != 0u && finClusterCount > 0u) {
+            if (auto r = finKernel_.dispatch(cmd, *encoded, (finClusterCount + 63u) / 64u, 1u, 1u); !r) { return r; }
+        }
+
+        const std::array<BufferBarrierDesc, 2> afterPass1 = {
+            BufferBarrierDesc{
+                .buffer = stateBuffer_.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect,
+                          AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::IndirectRead},
+            },
+            BufferBarrierDesc{
+                .buffer = visibleClustersBuffer_.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+            },
+        };
+        if (auto r = cmd.synchronize({.buffers = {afterPass1.data(), afterPass1.size()}}); !r) { return r; }
+
+        auto scatterSlice = stateBuffer_->slice({.offset = kShellFurStateScatterCmdOffset * sizeof(uint32_t), .size = 12u});
+        if (!scatterSlice) { return makeError(Error::InvalidArgument); }
+
+        // Pass 2: Count per-bucket tasks (Blend: inner->outer; Deferred: outer->inner + 4-quartile front->back).
+        if (auto r = countKernel_.dispatchIndirect(cmd, *encoded, *scatterSlice); !r) { return r; }
+        const BufferBarrierDesc afterCount{
+            .buffer = stateBuffer_.get(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+        };
+        if (auto r = cmd.synchronize({.buffers = {&afterCount, 1}}); !r) { return r; }
+
+        // Pass 3: Single-workgroup 256-bucket exclusive prefix sum + indirect MeshTask command emission.
+        if (auto r = offsetsKernel_.dispatch(cmd, *encoded, 1u, 1u, 1u); !r) { return r; }
+        const BufferBarrierDesc afterOffsets{
+            .buffer = stateBuffer_.get(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+        };
+        if (auto r = cmd.synchronize({.buffers = {&afterOffsets, 1}}); !r) { return r; }
+
+        // Pass 4: Scatter compacted ordered (cluster, layer) tasks into shellTasksBuffer.
+        if (auto r = scatterKernel_.dispatchIndirect(cmd, *encoded, *scatterSlice); !r) { return r; }
+
+        const std::array<BufferBarrierDesc, 3> readyForDraw = {
+            BufferBarrierDesc{
+                .buffer = stateBuffer_.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::DrawIndirect | PipelineStageBits::PreRasterization,
+                          AccessBits::IndirectRead | AccessBits::ShaderRead},
+            },
+            BufferBarrierDesc{
+                .buffer = shellTasksBuffer_.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::PreRasterization, AccessBits::ShaderRead},
+            },
+            BufferBarrierDesc{
+                .buffer = visibleFinClustersBuffer_.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::PreRasterization, AccessBits::ShaderRead},
+            },
+        };
+        if (auto r = cmd.synchronize({.buffers = {readyForDraw.data(), readyForDraw.size()}}); !r) { return r; }
+
+        passParams.indirectShellTasks = passWriter.bufferSpan<uint32_t>(shellTasksBuffer_.get());
+        passParams.visibleFinClusters = passWriter.bufferSpan<uint32_t>(visibleFinClustersBuffer_.get());
+        passParams.indirectMeta = passWriter.bufferSpan<uint32_t>(
+            stateBuffer_.get(),
+            BufferRange{.offset = kShellFurStateMetaOffset * sizeof(uint32_t), .size = 4u * sizeof(uint32_t)});
+        passParams.useIndirectPreCull = 1u;
+        return {};
+    }
+
+    Result<BufferSlice> shellIndirectSlice() const
+    {
+        if (!stateBuffer_) { return makeError(Error::InvalidArgument); }
+        return stateBuffer_->slice({.offset = kShellFurStateShellCmdOffset * sizeof(uint32_t), .size = 12u});
+    }
+
+    Result<BufferSlice> finIndirectSlice() const
+    {
+        if (!stateBuffer_) { return makeError(Error::InvalidArgument); }
+        return stateBuffer_->slice({.offset = kShellFurStateFinCmdOffset * sizeof(uint32_t), .size = 12u});
+    }
+
+private:
+    Result<> ensureAllocated(Device& device, uint32_t clusterCount, uint32_t finClusterCount, uint32_t maxShellTasks)
+    {
+        const uint32_t reqClusters = std::max(clusterCount, 1u);
+        const uint32_t reqFins = std::max(finClusterCount, 1u);
+        const uint32_t reqTasks = std::max(maxShellTasks, 1u);
+
+        if (!visibleClustersBuffer_ || clusterCapacity_ < reqClusters) {
+            const uint32_t cap = std::max(reqClusters, clusterCapacity_ * 2u);
+            auto res = device.createBuffer(BufferDesc{
+                .size = static_cast<uint64_t>(cap) * 4u * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::Device,
+            });
+            if (!res || !*res) { return makeError(res ? Error::Failure : res.error()); }
+            visibleClustersBuffer_ = std::shared_ptr<Buffer>(std::move(*res));
+            clusterCapacity_ = cap;
+        }
+        if (!shellTasksBuffer_ || maxShellTaskCapacity_ < reqTasks) {
+            const uint32_t cap = std::max(reqTasks, maxShellTaskCapacity_ * 2u);
+            auto res = device.createBuffer(BufferDesc{
+                .size = static_cast<uint64_t>(cap) * 2u * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
+                .memoryLocation = MemoryLocation::Device,
+            });
+            if (!res || !*res) { return makeError(res ? Error::Failure : res.error()); }
+            shellTasksBuffer_ = std::shared_ptr<Buffer>(std::move(*res));
+            maxShellTaskCapacity_ = cap;
+        }
+        if (!visibleFinClustersBuffer_ || finCapacity_ < reqFins) {
+            const uint32_t cap = std::max(reqFins, finCapacity_ * 2u);
+            auto res = device.createBuffer(BufferDesc{
+                .size = static_cast<uint64_t>(cap) * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
+                .memoryLocation = MemoryLocation::Device,
+            });
+            if (!res || !*res) { return makeError(res ? Error::Failure : res.error()); }
+            visibleFinClustersBuffer_ = std::shared_ptr<Buffer>(std::move(*res));
+            finCapacity_ = cap;
+        }
+        if (!stateBuffer_) {
+            auto res = device.createBuffer(BufferDesc{
+                .size = static_cast<uint64_t>(kShellFurPreCullStateUints) * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::ShaderDeviceAddress,
+                .memoryLocation = MemoryLocation::Device,
+            });
+            if (!res || !*res) { return makeError(res ? Error::Failure : res.error()); }
+            stateBuffer_ = std::shared_ptr<Buffer>(std::move(*res));
+        }
+        return {};
+    }
+
+    ComputeKernel clearKernel_;
+    ComputeKernel clusterKernel_;
+    ComputeKernel finKernel_;
+    ComputeKernel countKernel_;
+    ComputeKernel offsetsKernel_;
+    ComputeKernel scatterKernel_;
+    std::shared_ptr<Buffer> visibleClustersBuffer_;
+    std::shared_ptr<Buffer> shellTasksBuffer_;
+    std::shared_ptr<Buffer> visibleFinClustersBuffer_;
+    std::shared_ptr<Buffer> stateBuffer_;
+    uint32_t clusterCapacity_ = 0u;
+    uint32_t finCapacity_ = 0u;
+    uint32_t maxShellTaskCapacity_ = 0u;
+};
+
 Result<> compileShellFurShaderStage(
     Device& device,
     const char* entryPoint,
@@ -1146,7 +1409,8 @@ void pushCommonSettings(std::vector<RenderGraphRuntimeSetting>& settings)
     settings.push_back(runtimeFloatSetting("alphaScale", "Alpha / Coverage Scale", 1.0f, 0.25f, 2.5f));
     settings.push_back(runtimeBoolSetting("enableAdaptiveLod", "Screen-Space Adaptive Shell LOD", true, true));
     settings.push_back(runtimeBoolSetting("enableNormalConeCull", "Cluster Normal-Cone Backface Cull", true, true));
-    settings.push_back(runtimeBoolSetting("enableHzbCull", "Previous-Frame HZB Occlusion Cull", true, true));
+    settings.push_back(runtimeBoolSetting("enableHzbCull", "Current-Frame HZB Occlusion Cull", true, true));
+    settings.push_back(runtimeBoolSetting("useIndirectPreCull", "Compute Pre-Cull + Indirect Draw", true, true));
     settings.push_back(runtimeBoolSetting("enableProxySimplification", "High-Density Proxy Meshlet LOD", true, true));
     settings.push_back(runtimeIntSetting("proxyTargetTriangles", "Proxy Target Triangles", 16000, 1024, 200000));
     settings.push_back(runtimeBoolSetting("enableFins", "Grazing-Angle Silhouette Fins", true, true));
@@ -1234,6 +1498,7 @@ public:
         if (auto r = compileShellFurShaderStage(*device_, "shellFurDepthSeedFragMain", false, seedFS_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurTaskMain", true, taskShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshMain", true, meshShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshIndirectMain", true, meshIndirectShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurDeferredFragmentMain", false, fragShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurDeferredOverdrawFragmentMain", false, fragOverdrawShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinTaskMain", true, finTaskShader_, log); !r) { return r; }
@@ -1340,6 +1605,40 @@ public:
             return makeError(finOdPipe.error());
         }
         finOverdrawPipeline_ = std::move(*finOdPipe);
+        // Mesh-Shader-Only Indirect pipelines (no Task Shader) fed by Compute Pre-Cull.
+        auto furIndPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .meshShader = {meshIndirectShader_.get()},
+            .fragmentShader = {fragShader_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!furIndPipe) {
+            log = "ShellFurVisibilityPass failed to create indirect mesh raster pipeline";
+            return makeError(furIndPipe.error());
+        }
+        furIndirectPipeline_ = std::move(*furIndPipe);
+
+        auto furIndOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .meshShader = {meshIndirectShader_.get()},
+            .fragmentShader = {fragOverdrawShader_.get()},
+            .colorFormats = {Format::RGBA32Uint, Format::RGBA32Sfloat},
+            .colorAttachmentCount = 2u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!furIndOdPipe) {
+            log = "ShellFurVisibilityPass failed to create indirect overdraw mesh raster pipeline";
+            return makeError(furIndOdPipe.error());
+        }
+        furIndirectOverdrawPipeline_ = std::move(*furIndOdPipe);
+
+        if (auto r = indirectCuller_.compile(*device_, log); !r) { return r; }
         if (auto r = overdrawTracker_.compile(*device_, log); !r) { return r; }
         return {};
     }
@@ -1403,6 +1702,7 @@ public:
 
         uint32_t clusterCount = 0u;
         uint32_t finClusterCount = 0u;
+        uint32_t maxShellCount = 1u;
         if (snap != nullptr && snap->valid()) {
             params.vertices = writer.bufferSpan<ShellFurVertex>(snap->verticesBuffer.get());
             params.meshletVertices = writer.bufferSpan<uint32_t>(snap->meshletVerticesBuffer.get());
@@ -1418,15 +1718,32 @@ public:
             params.clusterCount = snap->clusterCount;
             params.instanceCount = snap->instanceCount;
             clusterCount = snap->clusterCount;
+            maxShellCount = std::clamp(snap->maxShellCount, 1u, kShellFurMaxShellCount);
         }
         if (auto r = bindShellFurTextures(*device_, cmd, writer, snap, params); !r) {
             return r;
+        }
+        // Build current-frame Reversed-Z min-depth HZB pyramid directly from opaqueDepth before culling.
+        if (params.enableHzbCull != 0u && opaqueDepth.valid() && hzbPipeline_) {
+            if (auto r = hzbHistory_.buildFromOpaqueDepth(
+                    *device_, cmd, **registry, *hzbPipeline_, opaqueDepth.view(), context.width(), context.height()); !r) {
+                return r;
+            }
         }
         if (auto r = hzbHistory_.bindPreviousForCulling(cmd, writer, params.enableHzbCull != 0u, params); !r) {
             return r;
         }
         if (auto r = prepareGpuStatsBuffer(*device_, cmd, writer, snap, collectStats, params); !r) {
             return r;
+        }
+        const bool useIndirect =
+            context.properties().value("useIndirectPreCull", true) &&
+            snap != nullptr && snap->valid() && clusterCount > 0u;
+        if (useIndirect) {
+            if (auto r = indirectCuller_.execute(
+                    *device_, cmd, **registry, writer, params, *snap, camBuf->get(), hzbHistory_, maxShellCount); !r) {
+                return r;
+            }
         }
         const bool trackOverdraw =
             (params.debugView == 7u) || context.properties().value("collectOverdrawStats", false);
@@ -1496,12 +1813,21 @@ public:
                 drawResult = cmd.draw(3u);
             }
         }
-        // Step 2: Emit shell layers via Task/Mesh shaders with stochastic Early-Z cutout.
+        // Step 2: Emit shell layers (Direct Mesh-Shader-Only Indirect in global outer->inner + front->back order, or Task->Mesh fallback).
         if (drawResult && clusterCount > 0u) {
-            const auto& activeFurPipe = (trackOverdraw && furOverdrawPipeline_) ? furOverdrawPipeline_ : furPipeline_;
-            drawResult = cmd.bindExecution(activeFurPipe->execution(), &root, sizeof(root));
-            if (drawResult) {
-                drawResult = cmd.drawMeshTasks(clusterCount, 1u, 1u);
+            if (params.useIndirectPreCull != 0u) {
+                const auto& activePipe = (trackOverdraw && furIndirectOverdrawPipeline_) ? furIndirectOverdrawPipeline_ : furIndirectPipeline_;
+                drawResult = cmd.bindExecution(activePipe->execution(), &root, sizeof(root));
+                if (drawResult) {
+                    auto slice = indirectCuller_.shellIndirectSlice();
+                    drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
+                }
+            } else {
+                const auto& activeFurPipe = (trackOverdraw && furOverdrawPipeline_) ? furOverdrawPipeline_ : furPipeline_;
+                drawResult = cmd.bindExecution(activeFurPipe->execution(), &root, sizeof(root));
+                if (drawResult) {
+                    drawResult = cmd.drawMeshTasks(clusterCount, 1u, 1u);
+                }
             }
         }
         // Step 3: Emit grazing-angle Silhouette Fins into the same Fur V-Buffer.
@@ -1509,17 +1835,18 @@ public:
             const auto& activeFinPipe = (trackOverdraw && finOverdrawPipeline_) ? finOverdrawPipeline_ : finPipeline_;
             drawResult = cmd.bindExecution(activeFinPipe->execution(), &root, sizeof(root));
             if (drawResult) {
-                drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
+                if (params.useIndirectPreCull != 0u) {
+                    auto slice = indirectCuller_.finIndirectSlice();
+                    drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
+                } else {
+                    drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
+                }
             }
         }
         cmd.endRendering();
         if (drawResult && trackOverdraw) {
             drawResult = overdrawTracker_.endFrame(
                 *device_, cmd, **registry, context.width(), context.height(), frameIdx);
-        }
-        if (drawResult && params.enableHzbCull != 0u && opaqueDepth.valid() && hzbPipeline_) {
-            drawResult = hzbHistory_.buildFromOpaqueDepth(
-                *device_, cmd, **registry, *hzbPipeline_, opaqueDepth.view(), context.width(), context.height());
         }
         if (drawResult) {
             drawResult = readbackGpuStatsBuffer(cmd, snap, collectStats);
@@ -1533,6 +1860,7 @@ private:
     std::unique_ptr<ShaderModule> seedFS_;
     std::unique_ptr<ShaderModule> taskShader_;
     std::unique_ptr<ShaderModule> meshShader_;
+    std::unique_ptr<ShaderModule> meshIndirectShader_;
     std::unique_ptr<ShaderModule> fragShader_;
     std::unique_ptr<ShaderModule> fragOverdrawShader_;
     std::unique_ptr<ShaderModule> finTaskShader_;
@@ -1543,10 +1871,13 @@ private:
     std::unique_ptr<GraphicsPipeline> seedPipeline_;
     std::unique_ptr<GraphicsPipeline> furPipeline_;
     std::unique_ptr<GraphicsPipeline> furOverdrawPipeline_;
+    std::unique_ptr<GraphicsPipeline> furIndirectPipeline_;
+    std::unique_ptr<GraphicsPipeline> furIndirectOverdrawPipeline_;
     std::unique_ptr<GraphicsPipeline> finPipeline_;
     std::unique_ptr<GraphicsPipeline> finOverdrawPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
     ShellFurHZBHistory hzbHistory_;
+    ShellFurIndirectCuller indirectCuller_;
     ShellFurOverdrawTracker overdrawTracker_;
 };
 
@@ -1869,6 +2200,7 @@ public:
         if (auto r = compileShellFurShaderStage(*device_, "shellFurColorDepthSeedFragMain", false, seedFS_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurTaskMain", true, taskShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshMain", true, meshShader_, log); !r) { return r; }
+        if (auto r = compileShellFurShaderStage(*device_, "shellFurMeshIndirectMain", true, meshIndirectShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurBlendFragmentMain", false, fragShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurBlendOverdrawFragmentMain", false, fragOverdrawShader_, log); !r) { return r; }
         if (auto r = compileShellFurShaderStage(*device_, "shellFurFinTaskMain", true, finTaskShader_, log); !r) { return r; }
@@ -1976,6 +2308,41 @@ public:
             return makeError(finBlendOdPipe.error());
         }
         finBlendOverdrawPipeline_ = std::move(*finBlendOdPipe);
+        // Mesh-Shader-Only Indirect pipelines (no Task Shader) fed by Compute Pre-Cull in global inner->outer order.
+        auto blendIndPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .meshShader = {meshIndirectShader_.get()},
+            .fragmentShader = {fragShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!blendIndPipe) {
+            log = "ShellFurBlendPass failed to create indirect alpha-blended shell pipeline";
+            return makeError(blendIndPipe.error());
+        }
+        blendIndirectPipeline_ = std::move(*blendIndPipe);
+
+        auto blendIndOdPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, GraphicsPipelineDesc{
+            .meshShader = {meshIndirectShader_.get()},
+            .fragmentShader = {fragOverdrawShader_.get()},
+            .colorFormats = {Format::RGBA32Sfloat},
+            .colorAttachmentCount = 1u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::Back, .frontFace = FrontFace::CounterClockwise},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
+            .colorBlend = blendState,
+            .usesBindlessHeap = true,
+        });
+        if (!blendIndOdPipe) {
+            log = "ShellFurBlendPass failed to create indirect overdraw alpha-blended shell pipeline";
+            return makeError(blendIndOdPipe.error());
+        }
+        blendIndirectOverdrawPipeline_ = std::move(*blendIndOdPipe);
+
         if (auto r = compileShellFurShaderStage(*device_, "shellFurOverdrawBlendFragMain", false, overdrawFS_, log); !r) {
             return r;
         }
@@ -1993,6 +2360,7 @@ public:
             return makeError(overdrawVisPipe.error());
         }
         overdrawVisPipeline_ = std::move(*overdrawVisPipe);
+        if (auto r = indirectCuller_.compile(*device_, log); !r) { return r; }
         if (auto r = overdrawTracker_.compile(*device_, log); !r) { return r; }
         return {};
     }
@@ -2078,6 +2446,15 @@ public:
         if (auto r = bindShellFurTextures(*device_, cmd, writer, snap, params); !r) {
             return r;
         }
+        // Build current-frame Reversed-Z min-depth HZB pyramid directly from opaqueDepth before culling.
+        if (params.enableHzbCull != 0u && params.hasOpaqueDepth != 0u && hzbPipeline_) {
+            if (auto opaqueDepth = context.inputTexture("opaqueDepth"); opaqueDepth.valid()) {
+                if (auto r = hzbHistory_.buildFromOpaqueDepth(
+                        *device_, cmd, **registry, *hzbPipeline_, opaqueDepth.view(), context.width(), context.height()); !r) {
+                    return r;
+                }
+            }
+        }
         if (auto r = hzbHistory_.bindPreviousForCulling(cmd, writer, params.enableHzbCull != 0u, params); !r) {
             return r;
         }
@@ -2086,6 +2463,15 @@ public:
         }
 
         bindLightingEnvironmentAndShadows(context, *device_, cmd, writer, params);
+        const bool useIndirect =
+            context.properties().value("useIndirectPreCull", true) &&
+            snap != nullptr && snap->valid() && clusterCount > 0u;
+        if (useIndirect) {
+            if (auto r = indirectCuller_.execute(
+                    *device_, cmd, **registry, writer, params, *snap, camBuf->get(), hzbHistory_, maxShellCount); !r) {
+                return r;
+            }
+        }
         const bool trackOverdraw =
             (params.debugView == 7u) || context.properties().value("collectOverdrawStats", false);
         if (trackOverdraw) {
@@ -2145,16 +2531,32 @@ public:
                 (trackOverdraw && finBlendOverdrawPipeline_) ? finBlendOverdrawPipeline_ : finBlendPipeline_;
             drawResult = cmd.bindExecution(activeFinBlendPipe->execution(), &root, sizeof(root));
             if (drawResult) {
-                drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
+                if (params.useIndirectPreCull != 0u) {
+                    auto slice = indirectCuller_.finIndirectSlice();
+                    drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
+                } else {
+                    drawResult = cmd.drawMeshTasks(finClusterCount, 1u, 1u);
+                }
             }
         }
-        // Step 3: Hardware Premultiplied Alpha-Blended Shells (height-monotonic global inner -> outer via Y = shellLayer).
+        // Step 3: Hardware Premultiplied Alpha-Blended Shells (height-monotonic global inner -> outer).
         if (drawResult && clusterCount > 0u && maxShellCount > 0u) {
-            const auto& activeBlendPipe =
-                (trackOverdraw && blendOverdrawPipeline_) ? blendOverdrawPipeline_ : blendPipeline_;
-            drawResult = cmd.bindExecution(activeBlendPipe->execution(), &root, sizeof(root));
-            if (drawResult) {
-                drawResult = cmd.drawMeshTasks(clusterCount, maxShellCount, 1u);
+            if (params.useIndirectPreCull != 0u) {
+                const auto& activePipe = (trackOverdraw && blendIndirectOverdrawPipeline_)
+                    ? blendIndirectOverdrawPipeline_
+                    : blendIndirectPipeline_;
+                drawResult = cmd.bindExecution(activePipe->execution(), &root, sizeof(root));
+                if (drawResult) {
+                    auto slice = indirectCuller_.shellIndirectSlice();
+                    drawResult = slice ? cmd.drawMeshTasksIndirect(*slice) : makeError(slice.error());
+                }
+            } else {
+                const auto& activeBlendPipe =
+                    (trackOverdraw && blendOverdrawPipeline_) ? blendOverdrawPipeline_ : blendPipeline_;
+                drawResult = cmd.bindExecution(activeBlendPipe->execution(), &root, sizeof(root));
+                if (drawResult) {
+                    drawResult = cmd.drawMeshTasks(clusterCount, maxShellCount, 1u);
+                }
             }
         }
         cmd.endRendering();
@@ -2198,12 +2600,6 @@ public:
                 }
             }
         }
-        if (drawResult && params.enableHzbCull != 0u && params.hasOpaqueDepth != 0u && hzbPipeline_) {
-            if (auto opaqueDepth = context.inputTexture("opaqueDepth"); opaqueDepth.valid()) {
-                drawResult = hzbHistory_.buildFromOpaqueDepth(
-                    *device_, cmd, **registry, *hzbPipeline_, opaqueDepth.view(), context.width(), context.height());
-            }
-        }
         if (drawResult) {
             drawResult = readbackGpuStatsBuffer(cmd, snap, collectStats);
         }
@@ -2216,6 +2612,7 @@ private:
     std::unique_ptr<ShaderModule> seedFS_;
     std::unique_ptr<ShaderModule> taskShader_;
     std::unique_ptr<ShaderModule> meshShader_;
+    std::unique_ptr<ShaderModule> meshIndirectShader_;
     std::unique_ptr<ShaderModule> fragShader_;
     std::unique_ptr<ShaderModule> fragOverdrawShader_;
     std::unique_ptr<ShaderModule> finTaskShader_;
@@ -2227,11 +2624,14 @@ private:
     std::unique_ptr<GraphicsPipeline> seedPipeline_;
     std::unique_ptr<GraphicsPipeline> blendPipeline_;
     std::unique_ptr<GraphicsPipeline> blendOverdrawPipeline_;
+    std::unique_ptr<GraphicsPipeline> blendIndirectPipeline_;
+    std::unique_ptr<GraphicsPipeline> blendIndirectOverdrawPipeline_;
     std::unique_ptr<GraphicsPipeline> finBlendPipeline_;
     std::unique_ptr<GraphicsPipeline> finBlendOverdrawPipeline_;
     std::unique_ptr<GraphicsPipeline> overdrawVisPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
     ShellFurHZBHistory hzbHistory_;
+    ShellFurIndirectCuller indirectCuller_;
     ShellFurOverdrawTracker overdrawTracker_;
 };
 

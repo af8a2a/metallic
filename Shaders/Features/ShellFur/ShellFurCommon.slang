@@ -158,6 +158,85 @@ bool sfIsOccludedByPrevHzb(
     return (maxZ + 0.00025) < hzbFarthestZ;
 }
 
+// Conservative current-frame Reversed-Z min-depth HZB occlusion test (built from current-frame opaqueDepth).
+// Projects 8 corners of the shell-height-specific bounding box via current viewProj with 1-texel jitter padding.
+bool sfIsOccludedByCurrentHzb(
+    ShellFurSampledDepth hzbHandle,
+    uint4 hzbSizeMipCount,
+    ShellFurCamera cam,
+    float3 worldCenter,
+    float worldRadius)
+{
+    if (hzbSizeMipCount.z == 0u) {
+        return false;
+    }
+    float zNear = max(cam.eyeNear.w, 1e-4);
+    float2 minUv = float2(1.0, 1.0);
+    float2 maxUv = float2(0.0, 0.0);
+    float maxZ = 0.0; // Reversed-Z: 1.0 = near, 0.0 = far
+
+    [unroll] for (uint c = 0u; c < 8u; ++c) {
+        float3 s = float3(
+            (c & 1u) != 0u ? 1.0 : -1.0,
+            (c & 2u) != 0u ? 1.0 : -1.0,
+            (c & 4u) != 0u ? 1.0 : -1.0);
+        float3 corner = worldCenter + s * worldRadius;
+        float4 clip = sfProjectClip(corner, cam, float2(0.0, 0.0), uint2(0u, 0u));
+        if (clip.w <= zNear) {
+            return false; // Straddles near plane -> conservatively visible
+        }
+        float invW = 1.0 / clip.w;
+        float3 ndc = clip.xyz * invW;
+        float2 uv = ndc.xy * 0.5 + 0.5;
+        minUv = min(minUv, uv);
+        maxUv = max(maxUv, uv);
+        maxZ = max(maxZ, ndc.z);
+    }
+
+    if (maxUv.x < 0.0 || minUv.x > 1.0 || maxUv.y < 0.0 || minUv.y > 1.0) {
+        return false;
+    }
+
+    float2 hzbSize = float2(max(hzbSizeMipCount.x, 1u), max(hzbSizeMipCount.y, 1u));
+    float2 jitterPad = 1.0 / hzbSize;
+    minUv = saturate(minUv - jitterPad);
+    maxUv = saturate(maxUv + jitterPad);
+
+    float2 spanPx = (maxUv - minUv) * hzbSize;
+    float maxSpan = max(spanPx.x, spanPx.y);
+    uint mipCount = hzbSizeMipCount.z;
+    uint mip = clamp(uint(ceil(log2(max(maxSpan, 1.0)))), 0u, mipCount - 1u);
+
+    uint mipW = max(hzbSizeMipCount.x >> mip, 1u);
+    uint mipH = max(hzbSizeMipCount.y >> mip, 1u);
+    int2 tc0 = clamp(int2(floor(minUv * float2(mipW, mipH))), int2(0, 0), int2(int(mipW) - 1, int(mipH) - 1));
+    int2 tc1 = clamp(int2(floor(maxUv * float2(mipW, mipH))), int2(0, 0), int2(int(mipW) - 1, int(mipH) - 1));
+
+    Texture2D<float> hzb = resolveUniform(hzbHandle);
+    float z00 = hzb.Load(int3(tc0.x, tc0.y, int(mip)));
+    float z10 = hzb.Load(int3(tc1.x, tc0.y, int(mip)));
+    float z01 = hzb.Load(int3(tc0.x, tc1.y, int(mip)));
+    float z11 = hzb.Load(int3(tc1.x, tc1.y, int(mip)));
+    float hzbFarthestZ = min(min(z00, z10), min(z01, z11));
+
+    return (maxZ + 0.00025) < hzbFarthestZ;
+}
+
+// Conservative bounding-sphere radius for a cluster extruded to normalized shell height h in [0, 1].
+float sfShellLayerBoundingRadius(
+    float baseWorldRadius,
+    float effectiveFurLen,
+    float h,
+    float combStrength,
+    float maxDisplacement)
+{
+    float h2 = h * h;
+    float normalDisp = effectiveFurLen * h;
+    float combDisp = effectiveFurLen * max(combStrength, 0.0) * h2;
+    float forceDisp = max(maxDisplacement * effectiveFurLen, effectiveFurLen * 0.25) * h2;
+    return baseWorldRadius + sqrt(normalDisp * normalDisp + combDisp * combDisp) + forceDisp + 0.002;
+}
+
 // Compute nonlinear normalized shell height h in (0, 1] for layer index [0..activeShells-1].
 float sfShellHeight(uint layerIdx, uint activeShells, float distPower)
 {

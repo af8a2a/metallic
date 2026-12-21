@@ -36,6 +36,17 @@ static const ShellFurUInt kShellFurTexFlagColorTint = 1u << 2u;
 static const ShellFurUInt kShellFurFinEdgeFlagBoundary = 1u << 0u;
 static const ShellFurUInt kShellFurOverdrawHistogramBins = 256u;
 static const ShellFurUInt kShellFurOverdrawStatsUints = 260u; // [0..255]: bins (255 = 255+), [256]: sum, [257]: coveredPx, [258]: max, [259]: totalPx
+static const ShellFurUInt kShellFurPreCullMaxBuckets = 256u;
+static const ShellFurUInt kShellFurIndirectRowStride = 1024u;
+static const ShellFurUInt kShellFurPreCullStateUints = 788u; // [0..255] counts, [256..511] offsets, [512..767] cursors, [768..771] counters, [772..783] 3x indirect cmds, [784..787] meta
+static const ShellFurUInt kShellFurStateVisibleClusterCount = 768u;
+static const ShellFurUInt kShellFurStateMinViewZ = 769u;
+static const ShellFurUInt kShellFurStateMaxViewZ = 770u;
+static const ShellFurUInt kShellFurStateVisibleFinCount = 771u;
+static const ShellFurUInt kShellFurStateScatterCmdOffset = 772u; // uint[3] VkDispatchIndirectCommand (16 B aligned)
+static const ShellFurUInt kShellFurStateShellCmdOffset = 776u;   // uint[3] VkDrawMeshTasksIndirectCommandEXT (16 B aligned)
+static const ShellFurUInt kShellFurStateFinCmdOffset = 780u;     // uint[3] VkDrawMeshTasksIndirectCommandEXT (16 B aligned)
+static const ShellFurUInt kShellFurStateMetaOffset = 784u;       // [0] totalShellTasks, [1] shellStrideX, [2] finCount, [3] finStrideX
 
 // 64 B per vertex; smoothNormal is welded across spatial position seams to prevent shell cracks.
 struct ShellFurVertex
@@ -192,6 +203,9 @@ struct ShellFurPassParams
     ShellFurCameraBuffer camera;
     ShellFurLightBuffer sceneLights;
     ShellFurIndexBuffer furTextureHandles; // Per-slot bindless Texture2D<float4> descriptor indices
+    ShellFurIndexBuffer indirectShellTasks; // Compacted 2-uint (clusterIndex, packedLayerActiveMax) shell tasks
+    ShellFurIndexBuffer visibleFinClusters; // Compacted visible fin cluster indices
+    ShellFurIndexBuffer indirectMeta;       // 4-uint [totalShellTasks, shellStrideX, visibleFinCount, finStrideX]
     ShellFurSampler furTextureSampler;     // Linear repeat sampler for fur control maps
     ShellFurFloat4Buffer envIrradianceSH;  // 9x float4 L2 irradiance SH
     ShellFurWorldShadowBuffer worldShadowFaces;
@@ -241,7 +255,10 @@ struct ShellFurPassParams
     ShellFurUInt furTextureCount;
     float hdrPreExposure;
     ShellFurUInt preExposedHdr;
-    ShellFurUInt overdrawPad0;
+    ShellFurUInt useIndirectPreCull;
+    ShellFurUInt preCullPad0;
+    ShellFurUInt preCullPad1;
+    ShellFurUInt preCullPad2;
     SHELLFUR_UINT4(hzbSizeMipCount); // x: hzbMip0W, y: hzbMip0H, z: mipCount, w: reserved
     SHELLFUR_FLOAT4(jitter);       // xy: current pixel jitter, zw: previous pixel jitter
     SHELLFUR_FLOAT4(envParams);    // x: envIntensity, y: envRotationRadians, z: specularScale, w: keyLightIntensity
@@ -282,10 +299,49 @@ struct ShellFurOverdrawParams
     ShellFurUInt statsUintCount;
 };
 
+// Parameter block for Compute Pre-Cull + Current-Frame Per-Layer HZB + Indirect Draw command generation.
 #ifdef __cplusplus
-inline constexpr uint64_t kShellFurABI = 0x5348454c4c465509ull;
+struct alignas(16) ShellFurPreCullParams
+#else
+struct ShellFurPreCullParams
+#endif
+{
+    ShellFurClusterBuffer clusters;
+    ShellFurFinClusterBuffer finClusters;
+    ShellFurInstanceBuffer instances;
+    ShellFurCameraBuffer camera;
+    ShellFurSampledDepth hzbTexture;
+    ShellFurStatsBuffer visibleClustersBuffer;    // 4 uints/cluster: [clusterIdx, packedShells, viewZBits, reserved]
+    ShellFurStatsBuffer shellTasksBuffer;         // 2 uints/task: [clusterIdx, packedLayerActiveMax]
+    ShellFurStatsBuffer visibleFinClustersBuffer; // 1 uint/visible fin cluster
+    ShellFurStatsBuffer stateBuffer;              // kShellFurPreCullStateUints
+    ShellFurStatsBuffer statsBuffer;              // Optional 8-uint GPU stats counters
+    ShellFurUInt width;
+    ShellFurUInt height;
+    ShellFurUInt clusterCount;
+    ShellFurUInt finClusterCount;
+    ShellFurUInt instanceCount;
+    ShellFurUInt maxShellCount;
+    ShellFurUInt renderMode;           // 0 = Deferred (outer->inner + front->back), 1 = Blend (inner->outer)
+    ShellFurUInt enableAdaptiveLod;
+    ShellFurUInt enableFins;
+    ShellFurUInt enableNormalConeCull;
+    ShellFurUInt enableHzbCull;
+    ShellFurUInt hasHzb;
+    ShellFurUInt hasStatsBuffer;
+    ShellFurUInt debugView;
+    ShellFurUInt maxShellTaskCapacity;
+    ShellFurUInt pad0;
+    ShellFurUInt pad1;
+    ShellFurUInt pad2;
+    SHELLFUR_UINT4(hzbSizeMipCount);   // x: hzbMip0W, y: hzbMip0H, z: mipCount, w: reserved
+};
+
+#ifdef __cplusplus
+inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550aull;
 inline constexpr uint64_t kShellFurHzbABI = 0x5348454c4c485a01ull;
 inline constexpr uint64_t kShellFurOverdrawABI = 0x5348454c4c4f5602ull;
+inline constexpr uint64_t kShellFurPreCullABI = 0x5348454c4c504301ull;
 static_assert(sizeof(ShellFurVertex) == 64);
 static_assert(sizeof(ShellFurCluster) == 64);
 static_assert(sizeof(ShellFurFinEdge) == 48);
@@ -294,6 +350,7 @@ static_assert(sizeof(ShellFurInstanceGPU) == 368);
 static_assert(sizeof(ShellFurSceneLight) == 80);
 static_assert(sizeof(ShellFurCamera) == 192);
 static_assert(offsetof(ShellFurPassParams, hzbSizeMipCount) % 16 == 0);
+static_assert(offsetof(ShellFurPreCullParams, hzbSizeMipCount) % 16 == 0);
 } // namespace metallic::render
 #else
 } // namespace Metallic
