@@ -24,9 +24,10 @@ public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {
         RenderPassReflection r;
-        auto& sourceColor = r.addTextureInput("sourceColor", "Pre-DLSS HDR scene color (RGBA32F)")
+        const Format hdrFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
+        auto& sourceColor = r.addTextureInput("sourceColor", "Pre-DLSS HDR scene color")
                                 .sampledRead();
-        sourceColor.format = Format::RGBA32Sfloat;
+        sourceColor.format = hdrFormat;
         auto& sceneDepth = r.addTextureInput("sceneDepth", "VBuffer reversed-Z depth (D32Sfloat)")
                                .sampledRead();
         sceneDepth.format = Format::D32Sfloat;
@@ -57,9 +58,18 @@ public:
         auto& outColor = r.addTextureOutput("color", "HDR scene with face-only bangs shadow (RayQuery GT / Ortho Hair SM / SS) and eye/eyebrow/eyelash see-through")
                              .storageWrite()
                              .transient(RenderGraphInitialization::FullOverwrite);
-        outColor.format = Format::RGBA32Sfloat;
+        outColor.format = hdrFormat;
         outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
         return r;
+    }
+
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* sourceColor = context.input("sourceColor");
+        if (auto* color = context.output("color")) {
+            color->hdrPreExposure = (preExposedHdrEnabled() && sourceColor != nullptr)
+                ? sourceColor->hdrPreExposure : 1.0f;
+        }
     }
 
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
@@ -96,6 +106,11 @@ public:
     {
         if (!context.device) {
             log = "ToonFaceCompositePass requires an RHI device";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = "ToonFaceCompositePass preExposedHdr must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         device_ = context.device;
@@ -602,6 +617,11 @@ public:
         params.materials = materialsHandle;
         params.width = width;
         params.height = height;
+        const bool preExposed = preExposedHdrEnabled();
+        const auto* sourceColorResource = context.input("sourceColor");
+        const float hdrPreExposure = (preExposed && sourceColorResource != nullptr &&
+            std::isfinite(sourceColorResource->hdrPreExposure) && sourceColorResource->hdrPreExposure > 0.0f)
+            ? sourceColorResource->hdrPreExposure : 1.0f;
         params.flags = (enabled ? kToonCompositeFlagEnabled : 0u) |
                        (bangsShadowEnabled ? kToonCompositeFlagBangsShadow : 0u) |
                        (seeThroughEnabled ? kToonCompositeFlagSeeThrough : 0u) |
@@ -610,11 +630,13 @@ public:
                        (useRayQuery3D ? kToonCompositeFlagRayQuery3D : 0u) |
                        (hasWorldPos ? kToonCompositeFlagHasWorldPos : 0u) |
                        (hasWorldNormal ? kToonCompositeFlagHasWorldNormal : 0u) |
-                       (useOrthoShadowMap ? kToonCompositeFlagOrthoShadowMap : 0u);
+                       (useOrthoShadowMap ? kToonCompositeFlagOrthoShadowMap : 0u) |
+                       (preExposed ? kToonCompositeFlagPreExposedHdr : 0u);
         params.frameIndex = static_cast<uint32_t>(context.frameIndex());
         params.streamInstanceCount = streamInstanceCount;
         params.materialCount = materialCount;
         params.rayQuerySamples = static_cast<uint32_t>(std::clamp(props.value("bangsShadowRaySamples", 8), 1, 16));
+        params.hdrPreExposure = hdrPreExposure;
 
         params.camRight[0] = camRight.x;
         params.camRight[1] = camRight.y;
@@ -768,6 +790,11 @@ public:
     }
 
 private:
+    bool preExposedHdrEnabled() const
+    {
+        const auto it = properties().find("preExposedHdr");
+        return it != properties().end() && *it == true;
+    }
     Device* device_ = nullptr;
     bool supportsRayQuery_ = false;
     std::unique_ptr<ShaderModule> shadowDepthVS_;

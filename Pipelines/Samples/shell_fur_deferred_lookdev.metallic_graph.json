@@ -32,7 +32,8 @@
                 "path": "Asset/LookDev/OpenPbrDefault/OpenPbrDefault.metallic_scene.json",
                 "bsdf": "openpbr",
                 "exportUpscalerGuides": true,
-                "outputLinear": true
+                "outputLinear": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -79,7 +80,8 @@
                 "useEnvironmentLighting": true,
                 "envIntensity": 1.0,
                 "envSpecularScale": 1.0,
-                "fallbackKeyIntensity": 2.6
+                "fallbackKeyIntensity": 2.6,
+                "preExposedHdr": true
             }
         },
         {
@@ -89,7 +91,8 @@
             "position": { "x": 1060.0, "y": 320.0 },
             "properties": {
                 "mode": "DLAA",
-                "fallbackToInput": true
+                "fallbackToInput": true,
+                "preExposedHdr": true
             }
         },
         {
@@ -97,7 +100,9 @@
             "name": "AutoExposure",
             "type": "AutoExposurePass",
             "position": { "x": 1380.0, "y": 320.0 },
-            "properties": {}
+            "properties": {
+                "preExposedHdr": true
+            }
         },
         {
             "id": 7,

@@ -43,7 +43,8 @@
         "exportUpscalerGuides": true,
         "exportAlphaBlendMask": true,
         "exportSubsurfaceBuffers": true,
-        "shadeOitAlphaBlend": true
+        "shadeOitAlphaBlend": true,
+        "preExposedHdr": true
       }
     },
     {
@@ -70,7 +71,8 @@
         "headSelfShadow": 0.78,
         "headShadowFloor": 0.30,
         "contactShadowStrength": 0.72,
-        "contactShadowDistance": 0.032
+        "contactShadowDistance": 0.032,
+        "preExposedHdr": true
       }
     },
     {
@@ -205,7 +207,8 @@
         "ambientTop": [1.0, 1.0, 1.0],
         "ambientIntensity": 0.0,
         "ambientBottom": [0.0, 0.0, 0.0],
-        "background": [0.032, 0.035, 0.042]
+        "background": [0.032, 0.035, 0.042],
+        "preExposedHdr": true
       }
     },
     {
@@ -221,7 +224,8 @@
         "preset": "PresetK",
         "antiGhostingStrength": 1.0,
         "movingBlendBias": 0.62,
-        "useRasterCamera": true
+        "useRasterCamera": true,
+        "preExposedHdr": true
       }
     },
     {
@@ -234,7 +238,8 @@
       },
       "properties": {
         "temporalAA": false,
-        "fringeStrength": 1.0
+        "fringeStrength": 1.0,
+        "preExposedHdr": true
       }
     },
     {
@@ -245,7 +250,9 @@
         "x": 1720,
         "y": 160
       },
-      "properties": {}
+      "properties": {
+        "preExposedHdr": true
+      }
     },
     {
       "id": 14,

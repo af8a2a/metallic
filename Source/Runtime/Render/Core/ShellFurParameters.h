@@ -234,8 +234,8 @@ struct ShellFurPassParams
     ShellFurUInt hasStatsBuffer;
     ShellFurUInt debugView;        // 0=Shaded, 1=ShellHeight, 2=HairTangent, 3=SelfShadow, 4=Coverage, 5=LodHeatmap, 6=FinsOnly
     ShellFurUInt furTextureCount;
-    ShellFurUInt _pad0;
-    ShellFurUInt _pad1;
+    float hdrPreExposure;
+    ShellFurUInt preExposedHdr;
     SHELLFUR_UINT4(hzbSizeMipCount); // x: hzbMip0W, y: hzbMip0H, z: mipCount, w: reserved
     SHELLFUR_FLOAT4(jitter);       // xy: current pixel jitter, zw: previous pixel jitter
     SHELLFUR_FLOAT4(envParams);    // x: envIntensity, y: envRotationRadians, z: specularScale, w: keyLightIntensity
@@ -261,7 +261,7 @@ struct ShellFurHZBBuildParams
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kShellFurABI = 0x5348454c4c465505ull;
+inline constexpr uint64_t kShellFurABI = 0x5348454c4c465506ull;
 inline constexpr uint64_t kShellFurHzbABI = 0x5348454c4c485a01ull;
 static_assert(sizeof(ShellFurVertex) == 64);
 static_assert(sizeof(ShellFurCluster) == 64);

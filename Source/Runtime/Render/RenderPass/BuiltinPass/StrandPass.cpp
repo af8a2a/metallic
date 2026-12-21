@@ -800,12 +800,15 @@ public:
                     .setOptional();
             cacheRadiance.format = Format::RGBA16Sfloat;
             cacheRadiance.matchOutputExtent = false;
-            for (const char* name : {"color", "motion"}) {
-                auto& output =
-                    r.addTextureOutput(name).storageWrite().transient(RenderGraphInitialization::FullOverwrite);
-                output.format = Format::RGBA32Sfloat;
-                output.colorEncoding = DisplayColorEncoding::SceneLinear;
-            }
+            const Format hdrFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
+            auto& colorOut =
+                r.addTextureOutput("color").storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+            colorOut.format = hdrFormat;
+            colorOut.colorEncoding = DisplayColorEncoding::SceneLinear;
+            auto& motionOut =
+                r.addTextureOutput("motion").storageWrite().transient(RenderGraphInitialization::FullOverwrite);
+            motionOut.format = Format::RGBA32Sfloat;
+            motionOut.colorEncoding = DisplayColorEncoding::SceneLinear;
             r.addTextureOutput("identity", "uint strand ID, segment ID, float bits: root-to-tip, coverage")
                 .storageWrite()
                 .format = Format::RGBA32Uint;
@@ -814,7 +817,7 @@ public:
                                        "baseColor", "Scene-linear HDR core hair + opaque background for TAA/DLSS-SR")
                                       .storageReadWrite()
                                       .transient(RenderGraphInitialization::FullOverwrite);
-                baseColor.format = Format::RGBA32Sfloat;
+                baseColor.format = hdrFormat;
                 baseColor.colorEncoding = DisplayColorEncoding::SceneLinear;
                 baseColor.usage = baseColor.usage | TextureUsageBits::Sampled | TextureUsageBits::TransferSource;
 
@@ -852,6 +855,28 @@ public:
                 .transient(RenderGraphInitialization::FullOverwrite);
         }
         return r;
+    }
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        if (!lighting_) { return; }
+        float preExposure = 1.0f;
+        if (preExposedHdrEnabled()) {
+            if (const auto* opaque = context.input("opaqueColor");
+                opaque != nullptr && std::isfinite(opaque->hdrPreExposure) && opaque->hdrPreExposure > 0.0f) {
+                preExposure = opaque->hdrPreExposure;
+            } else {
+                preExposure = computeSceneHdrPreExposure(context.world(), context.runtimeScene());
+            }
+        }
+        if (auto* color = context.output("color")) {
+            color->hdrPreExposure = preExposure;
+        }
+        if (auto* baseColor = context.output("baseColor")) {
+            baseColor->hdrPreExposure = preExposure;
+        }
+        if (auto* fringeColor = context.output("fringeColor")) {
+            fringeColor->hdrPreExposure = preExposure;
+        }
     }
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
     {
@@ -1084,6 +1109,11 @@ public:
                 out, log);
         };
         if (lighting_) {
+            const auto preExposedHdr = properties().find("preExposedHdr");
+            if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+                log = "StrandLightingPass preExposedHdr must be a boolean";
+                return makeError(Error::InvalidArgument);
+            }
             if (auto r = compileKernel("strandLightingClearArgsMain", "StrandLightingClearArgs", lightingClearArgsProgram_); !r) { return r; }
             if (auto r = compileKernel("strandLightingClassifyMain", "StrandLightingClassify", lightingClassifyProgram_); !r) { return r; }
             if (auto r = compileKernel("strandLightingShadowOnlyMain", "StrandLightingShadowOnly", lightingShadowOnlyProgram_); !r) { return r; }
@@ -2212,6 +2242,18 @@ public:
             p.opaqueColor = writer.sampledImageHandle(opaque.view());
             p.hasOpaqueColor = 1u;
         }
+        const bool preExposedHdr = preExposedHdrEnabled();
+        float hdrPreExposure = 1.0f;
+        if (preExposedHdr) {
+            if (const auto* opaqueRes = context.input("opaqueColor");
+                opaqueRes != nullptr && std::isfinite(opaqueRes->hdrPreExposure) && opaqueRes->hdrPreExposure > 0.0f) {
+                hdrPreExposure = opaqueRes->hdrPreExposure;
+            } else {
+                hdrPreExposure = computeSceneHdrPreExposure(context.world(), context.runtimeScene());
+            }
+        }
+        p.preExposedHdr = preExposedHdr ? 1u : 0u;
+        p.hdrPreExposure = hdrPreExposure;
         auto lightingOpaqueDepth = context.inputTexture("opaqueDepth");
         if (lightingOpaqueDepth.valid()) {
             p.opaqueDepth = writer.sampledImageHandle(lightingOpaqueDepth.view());
@@ -2547,6 +2589,11 @@ public:
     }
 
 private:
+    bool preExposedHdrEnabled() const
+    {
+        const auto it = properties().find("preExposedHdr");
+        return it != properties().end() && *it == true;
+    }
     struct History
     {
         StrandCamera camera{};
@@ -2613,10 +2660,11 @@ public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {
         RenderPassReflection r;
+        const Format hdrFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
         auto& baseColor = r.addTextureInput(
                                "baseColor", "Scene-linear HDR core hair + opaque background (or DLSS-SR output)")
                               .sampledRead();
-        baseColor.format = Format::RGBA32Sfloat;
+        baseColor.format = hdrFormat;
         auto& fringeColor = r.addTextureInput("fringeColor", "Optional premultiplied low-opacity flyaway fringe")
                                 .sampledRead()
                                 .setOptional();
@@ -2656,9 +2704,18 @@ public:
         auto& outColor = r.addTextureOutput("color", "Temporally resolved HDR scene + post-TAA/DLSS hair fringe")
                              .storageWrite()
                              .transient(RenderGraphInitialization::FullOverwrite);
-        outColor.format = Format::RGBA32Sfloat;
+        outColor.format = hdrFormat;
         outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
         return r;
+    }
+
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* baseColor = context.input("baseColor");
+        if (auto* color = context.output("color")) {
+            color->hdrPreExposure = (preExposedHdrEnabled() && baseColor != nullptr)
+                ? baseColor->hdrPreExposure : 1.0f;
+        }
     }
 
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
@@ -2677,6 +2734,11 @@ public:
     {
         if (!context.device) {
             log = "StrandTemporalResolvePass requires an RHI device";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = "StrandTemporalResolvePass preExposedHdr must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         device_ = context.device;
@@ -2789,6 +2851,16 @@ public:
         p.transparentUvParams[1] = jitterY;
         p.transparentUvParams[2] = 1.0f / float(transW);
         p.transparentUvParams[3] = 1.0f / float(transH);
+        const bool preExposed = preExposedHdrEnabled();
+        const auto* baseColorResource = context.input("baseColor");
+        const float hdrPreExposure = (preExposed && baseColorResource != nullptr &&
+            std::isfinite(baseColorResource->hdrPreExposure) && baseColorResource->hdrPreExposure > 0.0f)
+            ? baseColorResource->hdrPreExposure : 1.0f;
+        p.preExposedHdr = preExposed ? 1u : 0u;
+        p.hdrPreExposure = hdrPreExposure;
+        p.prevToCurrExposureScale = (preExposed && hasHistoryState_ && lastPreExposedHdr_ &&
+            std::isfinite(lastHdrPreExposure_) && lastHdrPreExposure_ > 0.0f)
+            ? (hdrPreExposure / lastHdrPreExposure_) : 1.0f;
 
         using Access = RenderGraphResourceAccess;
         std::vector<RenderGraphStageUse> uses{
@@ -2821,13 +2893,14 @@ public:
             history_.beginFrame(context.frameIndex());
             if (!hasHistoryState_ || lastWidth_ != width || lastHeight_ != height ||
                 lastFrame_ + 1 != context.frameIndex() || lastResetSerial_ != resetSerial ||
-                lastCameraCutSerial_ != cameraCutSerial || !lastTemporalAA_ || viewHistoryReset) {
+                lastCameraCutSerial_ != cameraCutSerial || !lastTemporalAA_ || lastPreExposedHdr_ != preExposed ||
+                viewHistoryReset) {
                 history_.invalidateAll();
             }
             const TextureDesc desc{
                 .type = TextureType::Texture2D,
                 .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
-                .format = Format::RGBA32Sfloat,
+                .format = preExposed ? Format::RGBA16Sfloat : Format::RGBA32Sfloat,
                 .width = width,
                 .height = height,
                 .depth = 1,
@@ -2947,15 +3020,24 @@ public:
         lastResetSerial_ = resetSerial;
         lastCameraCutSerial_ = cameraCutSerial;
         lastTemporalAA_ = temporalAA;
+        lastPreExposedHdr_ = preExposed;
+        lastHdrPreExposure_ = hdrPreExposure;
         return {};
     }
 
 private:
+    bool preExposedHdrEnabled() const
+    {
+        const auto it = properties().find("preExposedHdr");
+        return it != properties().end() && *it == true;
+    }
     Device* device_ = nullptr;
     ComputeKernel resolveKernel_;
     HistoryResourceManager history_;
     bool hasHistoryState_ = false;
     bool lastTemporalAA_ = false;
+    bool lastPreExposedHdr_ = false;
+    float lastHdrPreExposure_ = 1.0f;
     uint32_t lastWidth_ = 0;
     uint32_t lastHeight_ = 0;
     uint64_t lastFrame_ = 0;
@@ -2969,10 +3051,11 @@ public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {
         RenderPassReflection r;
+        const Format hdrFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
         auto& opaqueColor = r.addTextureInput(
-                                 "opaqueColor", "Deferred specular + non-SSS HDR scene color (RGBA32F)")
+                                 "opaqueColor", "Deferred specular + non-SSS HDR scene color")
                                 .sampledRead();
-        opaqueColor.format = Format::RGBA32Sfloat;
+        opaqueColor.format = hdrFormat;
         auto& sssDiff = r.addTextureInput(
                              "subsurfaceDiffuse", "Split skin diffuse HDR radiance (RGB) and SSSS radius (A)")
                             .sampledRead();
@@ -3023,9 +3106,18 @@ public:
         auto& outColor = r.addTextureOutput("color", "HDR opaque scene with Separable Burley SSS, hair-shadow bleed, and backlit translucency")
                              .storageReadWrite()
                              .transient(RenderGraphInitialization::FullOverwrite);
-        outColor.format = Format::RGBA32Sfloat;
+        outColor.format = hdrFormat;
         outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
         return r;
+    }
+
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* opaqueColor = context.input("opaqueColor");
+        if (auto* color = context.output("color")) {
+            color->hdrPreExposure = (preExposedHdrEnabled() && opaqueColor != nullptr)
+                ? opaqueColor->hdrPreExposure : 1.0f;
+        }
     }
 
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
@@ -3059,6 +3151,11 @@ public:
     {
         if (!context.device) {
             log = "ScreenSpaceSubsurfacePass requires an RHI device";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = "ScreenSpaceSubsurfacePass preExposedHdr must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         device_ = context.device;
@@ -3189,6 +3286,11 @@ public:
         base.subsurfaceNormalDepth = writer.sampledImageHandle(sssND.view());
         base.width = width;
         base.height = height;
+        const bool preExposed = preExposedHdrEnabled();
+        const auto* opaqueColorResource = context.input("opaqueColor");
+        const float hdrPreExposure = (preExposed && opaqueColorResource != nullptr &&
+            std::isfinite(opaqueColorResource->hdrPreExposure) && opaqueColorResource->hdrPreExposure > 0.0f)
+            ? opaqueColorResource->hdrPreExposure : 1.0f;
         base.flags = (hasHairDom ? kSSSFlagHasHairDom : 0u) |
                      (hasOpaqueDom ? kSSSFlagHasOpaqueDom : 0u) |
                      (hasLumenIndirect ? kSSSFlagHasLumenIndirect : 0u) |
@@ -3196,7 +3298,9 @@ public:
                      (hasSceneDepth ? kSSSFlagHasSceneDepth : 0u) |
                      (hasDiffuseAlbedo ? kSSSFlagHasDiffuseAlbedo : 0u) |
                      (hasStrandDepth ? kSSSFlagHasStrandDepth : 0u) |
-                     (hasToonSurfaceMask ? kSSSFlagHasToonSurfaceMask : 0u);
+                     (hasToonSurfaceMask ? kSSSFlagHasToonSurfaceMask : 0u) |
+                     (preExposed ? kSSSFlagPreExposedHdr : 0u);
+        base.hdrPreExposure = hdrPreExposure;
 
         if (strandFrame.valid()) {
             base.strandFrame = writer.bufferSpan<StrandFrame>(strandFrame.buffer());
@@ -3379,6 +3483,11 @@ public:
     }
 
 private:
+    bool preExposedHdrEnabled() const
+    {
+        const auto it = properties().find("preExposedHdr");
+        return it != properties().end() && *it == true;
+    }
     Device* device_ = nullptr;
     ComputeKernel prepareKernel_;
     ComputeKernel burleyHKernel_;

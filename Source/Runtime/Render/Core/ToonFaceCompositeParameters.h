@@ -42,6 +42,7 @@ inline constexpr uint32_t kToonCompositeFlagRayQuery3D     = 1u << 5u;
 inline constexpr uint32_t kToonCompositeFlagHasWorldPos    = 1u << 6u;
 inline constexpr uint32_t kToonCompositeFlagHasWorldNormal = 1u << 7u;
 inline constexpr uint32_t kToonCompositeFlagOrthoShadowMap = 1u << 8u;
+inline constexpr uint32_t kToonCompositeFlagPreExposedHdr  = 1u << 9u;
 
 inline constexpr uint32_t kToonBangsShadowModeRayQuery3D   = 0u;
 inline constexpr uint32_t kToonBangsShadowModeScreenSpace  = 1u;
@@ -92,7 +93,7 @@ struct alignas(16) ToonFaceCompositeParams
     StrandUInt streamInstanceCount = 0u;
     StrandUInt materialCount = 0u;
     StrandUInt rayQuerySamples = 8u;
-    StrandUInt pad0 = 0u;
+    float hdrPreExposure = 1.0f;
     // Camera basis for exact linear-depth reconstruction & world-to-view light projection.
     // camRight.xyz = right, camRight.w = tanHalfFovX (or ortho halfWidth)
     // camUp.xyz    = up,    camUp.w    = tanHalfFovY (or ortho halfHeight)
@@ -135,7 +136,7 @@ static_assert(sizeof(ToonFaceCompositeParams) == 304 &&
               offsetof(ToonFaceCompositeParams, orthoRightRow) == 240 &&
               offsetof(ToonFaceCompositeParams, orthoMeta) == 288);
 
-inline constexpr uint64_t kToonFaceCompositeABI = 0x544F4F4E46414303ull;
+inline constexpr uint64_t kToonFaceCompositeABI = 0x544F4F4E46414304ull;
 } // namespace metallic::render
 #else
 namespace Metallic {
@@ -163,6 +164,7 @@ static const uint kToonCompositeFlagRayQuery3D     = 1u << 5u;
 static const uint kToonCompositeFlagHasWorldPos    = 1u << 6u;
 static const uint kToonCompositeFlagHasWorldNormal = 1u << 7u;
 static const uint kToonCompositeFlagOrthoShadowMap = 1u << 8u;
+static const uint kToonCompositeFlagPreExposedHdr  = 1u << 9u;
 
 static const uint kToonHWRTGroomInstanceIdBit = 0x00800000u;
 
@@ -208,7 +210,7 @@ struct ToonFaceCompositeParams
     StrandUInt streamInstanceCount;
     StrandUInt materialCount;
     StrandUInt rayQuerySamples;
-    StrandUInt pad0;
+    float hdrPreExposure;
     float4 camRight;
     float4 camUp;
     float4 camFwd;

@@ -774,7 +774,10 @@ void shellFurLightingComputeMain(uint3 tid : SV_DispatchThreadID)
     uint4 vis0 = resolveUniform(p.furVis0).Load(int3(pixel, 0));
     uint encodedInst = vis0.x & 0xFFFFu;
     if (encodedInst == 0u || (encodedInst - 1u) >= p.instanceCount) {
-        resolveUniform(p.outColor)[pixel] = baseColor;
+        float3 outBase = (p.preExposedHdr != 0u)
+            ? min(max(baseColor.rgb, float3(0.0)), float3(65000.0))
+            : baseColor.rgb;
+        resolveUniform(p.outColor)[pixel] = float4(outBase, baseColor.a);
         resolveUniform(p.outDeviceDepth)[pixel] = baseDepth;
         resolveUniform(p.outMotionVectors)[pixel] = baseMotion;
         return;
@@ -828,7 +831,10 @@ void shellFurLightingComputeMain(uint3 tid : SV_DispatchThreadID)
     float furReversedZ = resolveUniform(p.furDepth).Load(int3(pixel, 0)).r;
     float furStdDepth = saturate(1.0 - furReversedZ);
 
-    resolveUniform(p.outColor)[pixel] = float4(furRadiance, 1.0);
+    float3 outFur = (p.preExposedHdr != 0u)
+        ? min(max(furRadiance * max(p.hdrPreExposure, 1e-6), float3(0.0)), float3(65000.0))
+        : furRadiance;
+    resolveUniform(p.outColor)[pixel] = float4(outFur, 1.0);
     resolveUniform(p.outDeviceDepth)[pixel] = furStdDepth;
     resolveUniform(p.outMotionVectors)[pixel] = furMotion;
 }

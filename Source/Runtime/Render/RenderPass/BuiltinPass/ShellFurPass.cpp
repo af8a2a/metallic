@@ -1237,7 +1237,7 @@ public:
         auto& outColor = r.addTextureOutput("color", "Composited HDR scene-linear color")
                              .storageWrite()
                              .transient(RenderGraphInitialization::FullOverwrite);
-        outColor.format = Format::RGBA32Sfloat;
+        outColor.format = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
         outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
         outColor.usage = outColor.usage | TextureUsageBits::Sampled | TextureUsageBits::TransferSource;
 
@@ -1255,10 +1255,31 @@ public:
         return r;
     }
 
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        float preExposure = 1.0f;
+        if (preExposedHdrEnabled()) {
+            if (const auto* opaque = context.input("opaqueColor");
+                opaque != nullptr && std::isfinite(opaque->hdrPreExposure) && opaque->hdrPreExposure > 0.0f) {
+                preExposure = opaque->hdrPreExposure;
+            } else {
+                preExposure = computeSceneHdrPreExposure(context.world(), context.runtimeScene());
+            }
+        }
+        if (auto* color = context.output("color")) {
+            color->hdrPreExposure = preExposure;
+        }
+    }
+
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
         device_ = context.device;
         if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = "ShellFurLightingPass preExposedHdr must be a boolean";
+            return makeError(Error::InvalidArgument);
+        }
         return ShaderRegistry::instance().getComputeKernel(
             *device_,
             {.moduleName = "Features/ShellFur/ShellFur",
@@ -1305,6 +1326,18 @@ public:
             params.opaqueColor = writer.sampledImageHandle(opaqueColor.view());
             params.hasOpaqueColor = 1u;
         }
+        const bool preExposed = preExposedHdrEnabled();
+        float hdrPreExposure = 1.0f;
+        if (preExposed) {
+            if (const auto* opaqueRes = context.input("opaqueColor");
+                opaqueRes != nullptr && std::isfinite(opaqueRes->hdrPreExposure) && opaqueRes->hdrPreExposure > 0.0f) {
+                hdrPreExposure = opaqueRes->hdrPreExposure;
+            } else {
+                hdrPreExposure = computeSceneHdrPreExposure(context.world(), context.runtimeScene());
+            }
+        }
+        params.preExposedHdr = preExposed ? 1u : 0u;
+        params.hdrPreExposure = hdrPreExposure;
         if (auto opaqueDepth = context.inputTexture("opaqueDepth"); opaqueDepth.valid()) {
             params.opaqueDepth = writer.sampledImageHandle(opaqueDepth.view());
             params.hasOpaqueDepth = 1u;
@@ -1353,6 +1386,11 @@ public:
     }
 
 private:
+    bool preExposedHdrEnabled() const
+    {
+        const auto it = properties().find("preExposedHdr");
+        return it != properties().end() && *it == true;
+    }
     Device* device_ = nullptr;
     ComputeKernel lightingKernel_;
 };
@@ -1549,6 +1587,7 @@ public:
             params.opaqueColor = writer.sampledImageHandle(opaqueColor.view());
             params.hasOpaqueColor = 1u;
         }
+        params.hdrPreExposure = 1.0f;
         if (auto opaqueDepth = context.inputTexture("opaqueDepth"); opaqueDepth.valid()) {
             params.opaqueDepth = writer.sampledImageHandle(opaqueDepth.view());
             params.hasOpaqueDepth = 1u;

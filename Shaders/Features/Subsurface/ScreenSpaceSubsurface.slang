@@ -377,6 +377,8 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
 
     uint2 px = tid.xy;
     bool inBounds = (px.x < p.width && px.y < p.height);
+    bool preExposed = (p.flags & kSSSFlagPreExposedHdr) != 0u;
+    float preExposure = preExposed ? max(p.hdrPreExposure, 1e-6) : 1.0;
 
     Texture2D<float4> opaqueTex = resolveUniform(p.opaqueColor);
     Texture2D<float4> normDepthTex = resolveUniform(p.subsurfaceNormalDepth);
@@ -390,7 +392,8 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
         float4 normAndDepth = normDepthTex.Load(int3(px, 0));
         float linearZ = normAndDepth.w;
         if (linearZ <= 0.0) {
-            outColor[px] = opaqueTex.Load(int3(px, 0));
+            float4 sky = opaqueTex.Load(int3(px, 0));
+            outColor[px] = float4(preExposed ? min(max(sky.rgb, float3(0.0)), float3(65000.0)) : sky.rgb, sky.a);
         } else {
             Texture2D<float4> diffTex = resolveUniform(p.subsurfaceDiffuse);
             float4 specOrBase = opaqueTex.Load(int3(px, 0));
@@ -409,10 +412,12 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
             if (!hasDom || f.hasDom == 0u || isStylizedToon) {
                 if (isSubsurface) {
                     float3 postAlbedo = sssSplitAlbedoFactor(p, px);
-                    diffOutVal = float4(max((diffAndRadius.rgb + lumenIndirect) / postAlbedo, float3(0.0)), diffAndRadius.w);
-                    outColor[px] = specOrBase;
+                    float3 preDiff = ((diffAndRadius.rgb + lumenIndirect) * preExposure) / postAlbedo;
+                    diffOutVal = float4(preExposed ? min(max(preDiff, float3(0.0)), float3(65000.0)) : max(preDiff, float3(0.0)), diffAndRadius.w);
+                    outColor[px] = float4(preExposed ? min(max(specOrBase.rgb, float3(0.0)), float3(65000.0)) : specOrBase.rgb, specOrBase.a);
                 } else {
-                    outColor[px] = float4(max(specOrBase.rgb + lumenIndirect, float3(0.0)), specOrBase.a);
+                    float3 composed = specOrBase.rgb + lumenIndirect * preExposure;
+                    outColor[px] = float4(preExposed ? min(max(composed, float3(0.0)), float3(65000.0)) : max(composed, float3(0.0)), specOrBase.a);
                 }
             } else {
                 float3 normalWS = sssSafeNormalize(normAndDepth.xyz, float3(0.0, 0.0, 1.0));
@@ -544,8 +549,10 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                     float hairSpecFactor = lerp(1.0, lerp(0.35, 1.0, hairTrans), hairShadowStrength * specShadowScale);
                     float headSpecFactor = lerp(1.0, lerp(0.30, 1.0, headTrans), specShadowScale);
                     float specFactor = specAO * hairSpecFactor * headSpecFactor * lerp(1.0, hairlineAO, 0.75);
-                    diffOutVal = float4(max((shadowedDiff + backlitGlow) / postAlbedo, float3(0.0)), diffAndRadius.w);
-                    outColor[px] = float4(max(specOrBase.rgb * specFactor, float3(0.0)), specOrBase.a);
+                    float3 preDiff = ((shadowedDiff + backlitGlow) * preExposure) / postAlbedo;
+                    float3 scaledSpec = specOrBase.rgb * specFactor;
+                    diffOutVal = float4(preExposed ? min(max(preDiff, float3(0.0)), float3(65000.0)) : max(preDiff, float3(0.0)), diffAndRadius.w);
+                    outColor[px] = float4(preExposed ? min(max(scaledSpec, float3(0.0)), float3(65000.0)) : max(scaledSpec, float3(0.0)), specOrBase.a);
                 } else {
                     // Non-SSS recessed features (eyes: sclera/iris + cornea catchlight) preserve
                     // soft upper-eyelid shadow without crushing the glossy cornea catchlight or iris lumen.
@@ -553,7 +560,8 @@ void sssPrepareMain(uint3 gid : SV_GroupID, uint3 tid : SV_DispatchThreadID, uin
                         ? lerp(0.34, 1.0, directTrans)
                         : max(directShadowFactor, 0.34);
                     float nonSssDirectFactor = eyeDirectFactor * lerp(1.0, specAO, 0.25);
-                    outColor[px] = float4(max(specOrBase.rgb * nonSssDirectFactor + lumenIndirect, float3(0.0)), specOrBase.a);
+                    float3 composed = specOrBase.rgb * nonSssDirectFactor + lumenIndirect * preExposure;
+                    outColor[px] = float4(preExposed ? min(max(composed, float3(0.0)), float3(65000.0)) : max(composed, float3(0.0)), specOrBase.a);
                 }
             }
         }
@@ -628,6 +636,7 @@ void runSeparableBurley(uint3 gid, uint2 px, ScreenSpaceSubsurfaceParams p, int2
     float sssStrength = saturate(p.meanFreePathAndStrength.w);
 
     // Project physical world-space scatter radius into screen-space pixels (view-distance invariant!)
+    bool preExposed = (p.flags & kSSSFlagPreExposedHdr) != 0u;
     float radiusPx = clamp(worldRadius * centerDiff.a * projScale / max(centerZ, 0.05), 0.0, maxKernelPx);
 
     if (radiusPx < 0.75 || sssStrength <= 1e-4) {
@@ -635,7 +644,8 @@ void runSeparableBurley(uint3 gid, uint2 px, ScreenSpaceSubsurfaceParams p, int2
             RWTexture2D<float4> outColor = resolveUniform(p.outSpecularOrFinal);
             float4 spec = outColor[px];
             float3 postAlbedo = sssSplitAlbedoFactor(p, px);
-            outColor[px] = float4(max(centerDiff.rgb * postAlbedo + spec.rgb, float3(0.0)), spec.a);
+            float3 composed = centerDiff.rgb * postAlbedo + spec.rgb;
+            outColor[px] = float4(preExposed ? min(max(composed, float3(0.0)), float3(65000.0)) : max(composed, float3(0.0)), spec.a);
         } else {
             resolveUniform(p.outDiffuse)[px] = centerDiff;
         }
@@ -690,9 +700,10 @@ void runSeparableBurley(uint3 gid, uint2 px, ScreenSpaceSubsurfaceParams p, int2
         RWTexture2D<float4> outColor = resolveUniform(p.outSpecularOrFinal);
         float4 spec = outColor[px];
         float3 postAlbedo = sssSplitAlbedoFactor(p, px);
-        outColor[px] = float4(max(finalDiff * postAlbedo + spec.rgb, float3(0.0)), spec.a);
+        float3 composed = finalDiff * postAlbedo + spec.rgb;
+        outColor[px] = float4(preExposed ? min(max(composed, float3(0.0)), float3(65000.0)) : max(composed, float3(0.0)), spec.a);
     } else {
-        resolveUniform(p.outDiffuse)[px] = float4(max(finalDiff, float3(0.0)), centerDiff.a);
+        resolveUniform(p.outDiffuse)[px] = float4(preExposed ? min(max(finalDiff, float3(0.0)), float3(65000.0)) : max(finalDiff, float3(0.0)), centerDiff.a);
     }
 }
 

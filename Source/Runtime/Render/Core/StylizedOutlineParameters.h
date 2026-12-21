@@ -7,8 +7,9 @@ namespace metallic::render {
 inline constexpr uint32_t kStylizedOutlineFlagEnabled    = 1u << 0u;
 inline constexpr uint32_t kStylizedOutlineFlagHasNormal  = 1u << 1u;
 inline constexpr uint32_t kStylizedOutlineFlagHasAlbedo  = 1u << 2u;
-inline constexpr uint32_t kStylizedOutlineFlagOrtho      = 1u << 3u;
-inline constexpr uint32_t kStylizedOutlineFlagRimEnabled = 1u << 4u;
+inline constexpr uint32_t kStylizedOutlineFlagOrtho         = 1u << 3u;
+inline constexpr uint32_t kStylizedOutlineFlagRimEnabled    = 1u << 4u;
+inline constexpr uint32_t kStylizedOutlineFlagPreExposedHdr = 1u << 5u;
 
 // Semantic outlineGroup IDs packed into toonSurfaceMask bits [7:4] (0 = outline disabled):
 //   0 : Disabled (Eyes, Liner, Eyebrows, Eyelashes, Lace, EarFluff, photoreal surfaces)
@@ -43,7 +44,7 @@ struct alignas(16) StylizedOutlineParams
     StrandUInt width = 0u;
     StrandUInt height = 0u;
     StrandUInt flags = 0u;
-    StrandUInt pad0 = 0u;
+    float hdrPreExposure = 1.0f;
     StrandUInt pad1 = 0u;
     StrandUInt pad2 = 0u;
     // Camera basis for exact linear-depth reconstruction & screen-space normal projection.
@@ -80,7 +81,7 @@ static_assert(sizeof(StylizedOutlineParams) == 240 &&
               offsetof(StylizedOutlineParams, rimKeyLightDirAndWidth) == 176 &&
               offsetof(StylizedOutlineParams, rimTintAndAlbedoMix) == 224);
 
-inline constexpr uint64_t kStylizedOutlineABI = 0x544F4F4E4F555402ull;
+inline constexpr uint64_t kStylizedOutlineABI = 0x544F4F4E4F555403ull;
 
 } // namespace metallic::render
 #else
@@ -89,8 +90,9 @@ namespace Metallic {
 static const uint kStylizedOutlineFlagEnabled    = 1u << 0u;
 static const uint kStylizedOutlineFlagHasNormal  = 1u << 1u;
 static const uint kStylizedOutlineFlagHasAlbedo  = 1u << 2u;
-static const uint kStylizedOutlineFlagOrtho      = 1u << 3u;
-static const uint kStylizedOutlineFlagRimEnabled = 1u << 4u;
+static const uint kStylizedOutlineFlagOrtho         = 1u << 3u;
+static const uint kStylizedOutlineFlagRimEnabled    = 1u << 4u;
+static const uint kStylizedOutlineFlagPreExposedHdr = 1u << 5u;
 
 static const uint kToonOutlineGroupDisabled = 0u;
 static const uint kToonOutlineGroupSkin     = 1u;
@@ -114,7 +116,7 @@ struct StylizedOutlineParams
     StrandUInt width;
     StrandUInt height;
     StrandUInt flags;
-    StrandUInt pad0;
+    float hdrPreExposure;
     StrandUInt pad1;
     StrandUInt pad2;
     float4 camRight;

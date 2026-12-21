@@ -6,9 +6,10 @@ public:
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {
         RenderPassReflection r;
-        auto& sourceColor = r.addTextureInput("sourceColor", "Pre-DLSS HDR scene color (RGBA32F)")
+        const Format hdrFormat = preExposedHdrEnabled() ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
+        auto& sourceColor = r.addTextureInput("sourceColor", "Pre-DLSS HDR scene color")
                                 .sampledRead();
-        sourceColor.format = Format::RGBA32Sfloat;
+        sourceColor.format = hdrFormat;
         auto& sceneDepth = r.addTextureInput("sceneDepth", "VBuffer reversed-Z depth (D32Sfloat)")
                                .sampledRead();
         sceneDepth.format = Format::D32Sfloat;
@@ -28,9 +29,18 @@ public:
         auto& outColor = r.addTextureOutput("color", "HDR scene with distance-adaptive Depth-Offset Blade Rim and chromatic stylized ink outlines")
                              .storageWrite()
                              .transient(RenderGraphInitialization::FullOverwrite);
-        outColor.format = Format::RGBA32Sfloat;
+        outColor.format = hdrFormat;
         outColor.colorEncoding = DisplayColorEncoding::SceneLinear;
         return r;
+    }
+
+    void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
+    {
+        const auto* sourceColor = context.input("sourceColor");
+        if (auto* color = context.output("color")) {
+            color->hdrPreExposure = (preExposedHdrEnabled() && sourceColor != nullptr)
+                ? sourceColor->hdrPreExposure : 1.0f;
+        }
     }
 
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
@@ -60,6 +70,11 @@ public:
     {
         if (!context.device) {
             log = "StylizedOutlinePass requires an RHI device";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto preExposedHdr = properties().find("preExposedHdr");
+        if (preExposedHdr != properties().end() && !preExposedHdr->is_boolean()) {
+            log = "StylizedOutlinePass preExposedHdr must be a boolean";
             return makeError(Error::InvalidArgument);
         }
         device_ = context.device;
@@ -204,11 +219,18 @@ public:
         params.outColor = writer.storageImageHandle(outColor.view());
         params.width = width;
         params.height = height;
+        const bool preExposed = preExposedHdrEnabled();
+        const auto* sourceColorResource = context.input("sourceColor");
+        const float hdrPreExposure = (preExposed && sourceColorResource != nullptr &&
+            std::isfinite(sourceColorResource->hdrPreExposure) && sourceColorResource->hdrPreExposure > 0.0f)
+            ? sourceColorResource->hdrPreExposure : 1.0f;
         params.flags = (enabled ? kStylizedOutlineFlagEnabled : 0u) |
                        (hasNormal ? kStylizedOutlineFlagHasNormal : 0u) |
                        (hasAlbedo ? kStylizedOutlineFlagHasAlbedo : 0u) |
                        (isOrtho ? kStylizedOutlineFlagOrtho : 0u) |
-                       (rimEnabled ? kStylizedOutlineFlagRimEnabled : 0u);
+                       (rimEnabled ? kStylizedOutlineFlagRimEnabled : 0u) |
+                       (preExposed ? kStylizedOutlineFlagPreExposedHdr : 0u);
+        params.hdrPreExposure = hdrPreExposure;
 
         params.camRight[0] = camRight.x;
         params.camRight[1] = camRight.y;
@@ -302,6 +324,11 @@ public:
     }
 
 private:
+    bool preExposedHdrEnabled() const
+    {
+        const auto it = properties().find("preExposedHdr");
+        return it != properties().end() && *it == true;
+    }
     Device* device_ = nullptr;
     ComputeKernel outlineKernel_;
 };

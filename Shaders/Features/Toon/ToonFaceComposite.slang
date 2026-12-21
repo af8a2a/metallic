@@ -421,9 +421,11 @@ void toonFaceCompositeMain(uint3 tid : SV_DispatchThreadID)
 
     float4 src = resolveUniform(p.sourceColor).Load(int3(px, 0));
     float3 color = src.rgb;
+    bool preExposed = (p.flags & kToonCompositeFlagPreExposedHdr) != 0u;
+    float preExposure = preExposed ? max(p.hdrPreExposure, 1e-6) : 1.0;
 
     if ((p.flags & kToonCompositeFlagEnabled) == 0u) {
-        resolveUniform(p.outColor)[px] = float4(max(color, float3(0.0)), src.a);
+        resolveUniform(p.outColor)[px] = float4(preExposed ? min(max(color, float3(0.0)), float3(65000.0)) : max(color, float3(0.0)), src.a);
         return;
     }
 
@@ -432,13 +434,13 @@ void toonFaceCompositeMain(uint3 tid : SV_DispatchThreadID)
     bool stylized = (surfaceMask & kToonSurfaceStylizedBit) != 0u;
 
     if (!stylized || surfaceClass == kToonSurfaceClassNone) {
-        resolveUniform(p.outColor)[px] = float4(max(color, float3(0.0)), src.a);
+        resolveUniform(p.outColor)[px] = float4(preExposed ? min(max(color, float3(0.0)), float3(65000.0)) : max(color, float3(0.0)), src.a);
         return;
     }
 
     float sceneRevZ = resolveUniform(p.sceneDepth).Load(int3(px, 0));
     if (sceneRevZ <= 0.0) {
-        resolveUniform(p.outColor)[px] = float4(max(color, float3(0.0)), src.a);
+        resolveUniform(p.outColor)[px] = float4(preExposed ? min(max(color, float3(0.0)), float3(65000.0)) : max(color, float3(0.0)), src.a);
         return;
     }
     float pixelLinearZ = toonRevZToLinearZ(p, sceneRevZ);
@@ -509,11 +511,11 @@ void toonFaceCompositeMain(uint3 tid : SV_DispatchThreadID)
                         ? p.seeThroughParams.y
                         : ((overlay.a < 2.5) ? p.seeThroughParams.z : p.seeThroughParams.w);
                     float blend = saturate(featureWeight * distFade);
-                    color = lerp(color, max(overlay.rgb, float3(0.0)), blend);
+                    color = lerp(color, max(overlay.rgb, float3(0.0)) * preExposure, blend);
                 }
             }
         }
     }
 
-    resolveUniform(p.outColor)[px] = float4(max(color, float3(0.0)), src.a);
+    resolveUniform(p.outColor)[px] = float4(preExposed ? min(max(color, float3(0.0)), float3(65000.0)) : max(color, float3(0.0)), src.a);
 }

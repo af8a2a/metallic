@@ -3095,7 +3095,9 @@ void strandLightingShadowOnlyMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
         background *= lerp(float3(1.0), shadowColor, hairOnOpaqueShadowStrength);
     }
 
-    float3 clampedBg = max(background, 0.0);
+    float preExposure = (p.preExposedHdr != 0u) ? max(p.hdrPreExposure, 1e-6) : 1.0;
+    float invPreExposure = (p.preExposedHdr != 0u) ? rcp(preExposure) : 1.0;
+    float3 clampedBg = (p.preExposedHdr != 0u) ? min(max(background, 0.0), 65000.0) : max(background, 0.0);
     resolveUniform(p.color)[px] = float4(clampedBg, 0.0);
     resolveUniform(p.motion)[px] = float4(0.0);
     resolveUniform(p.identity)[px] = uint4(0xffffffffu, 0xffffffffu, 0u, 0u);
@@ -3106,8 +3108,9 @@ void strandLightingShadowOnlyMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
         resolveUniform(p.motionVectors)[px] = strandBackgroundMotionUv(p, f, px, opaqueViewZ, hasOpaqueGeometry);
     }
     if (p.publishScreenTraceHistory != 0u) {
+        float3 physBg = clamp(max(background, 0.0) * invPreExposure, 0.0, 65000.0);
         resolveUniform(p.screenHistoryDepth)[px] = resolveStrandOpaqueReversedZ(p, f, px);
-        resolveUniform(p.screenHistoryColor)[px] = float4(clampedBg, 1.0);
+        resolveUniform(p.screenHistoryColor)[px] = float4(physBg, 1.0);
     }
 }
 
@@ -3125,13 +3128,18 @@ void strandLightingBackgroundMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
     uint2 px = uint2(packedTile & 0xffffu, packedTile >> 16u) * 8u + gtid.xy;
     if (px.x >= f.width || px.y >= f.height) { return; }
 
-    float3 background = p.background.rgb;
+    float preExposure = (p.preExposedHdr != 0u) ? max(p.hdrPreExposure, 1e-6) : 1.0;
+    float invPreExposure = (p.preExposedHdr != 0u) ? rcp(preExposure) : 1.0;
+    float3 preBg = p.background.rgb * preExposure;
+    float3 physBg = p.background.rgb;
     if (p.hasOpaqueColor != 0u) {
-        background = resolveUniform(p.opaqueColor).Load(int3(px, 0)).rgb;
+        preBg = resolveUniform(p.opaqueColor).Load(int3(px, 0)).rgb;
+        physBg = preBg * invPreExposure;
     } else if (p.envBackground != 0u && p.hasEnvRadiance != 0u) {
-        background = sampleStrandEnvRadiance(p, strandCameraRayDirection(f.camera, px, uint2(f.width, f.height)));
+        physBg = sampleStrandEnvRadiance(p, strandCameraRayDirection(f.camera, px, uint2(f.width, f.height)));
+        preBg = physBg * preExposure;
     }
-    float3 clampedBg = max(background, 0.0);
+    float3 clampedBg = (p.preExposedHdr != 0u) ? min(max(preBg, 0.0), 65000.0) : max(preBg, 0.0);
     resolveUniform(p.color)[px] = float4(clampedBg, 0.0);
     resolveUniform(p.motion)[px] = float4(0.0);
     resolveUniform(p.identity)[px] = uint4(0xffffffffu, 0xffffffffu, 0u, 0u);
@@ -3145,7 +3153,7 @@ void strandLightingBackgroundMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
     }
     if (p.publishScreenTraceHistory != 0u) {
         resolveUniform(p.screenHistoryDepth)[px] = resolveStrandOpaqueReversedZ(p, f, px);
-        resolveUniform(p.screenHistoryColor)[px] = float4(clampedBg, 1.0);
+        resolveUniform(p.screenHistoryColor)[px] = float4(clamp(physBg, 0.0, 65000.0), 1.0);
     }
 }
 
@@ -3598,27 +3606,39 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
+    float preExposure = (p.preExposedHdr != 0u) ? max(p.hdrPreExposure, 1e-6) : 1.0;
+    float invPreExposure = (p.preExposedHdr != 0u) ? rcp(preExposure) : 1.0;
     float3 hairAccum = result;
-    float3 background = float3(0.0);
+    float3 preHairAccum = hairAccum * preExposure;
+    float3 preBackground = float3(0.0);
+    float3 physBackground = float3(0.0);
     // Skip opaque background & 9-tap DOM shadow when dense hair layers have extinguished transmission.
     if (transmission > 0.001) {
-        background = p.background.rgb;
+        physBackground = p.background.rgb;
+        preBackground = physBackground * preExposure;
         if (p.hasOpaqueColor != 0u) {
-            background = resolveUniform(p.opaqueColor).Load(int3(tid.xy, 0)).rgb;
+            preBackground = resolveUniform(p.opaqueColor).Load(int3(tid.xy, 0)).rgb;
             if (hasOpaqueGeometry && p.shadows != 0u && p.hasDomInputs != 0u && f.hasDom != 0u && hairOnOpaqueShadowStrength > 0.0) {
                 float3 opaquePosWS = reconstructOpaqueWorldPosition(f.camera, tid.xy, uint2(f.width, f.height), opaqueViewZ);
                 float hairTrans = sampleHairOnOpaqueMultiDomTransShared(
                     p, f, tid.xy, opaqueViewZ, opaquePosWS, shadowDensity);
                 float3 shadowColor = lerp(gsHairShadowFloor, float3(1.0), hairTrans);
-                background *= lerp(float3(1.0), shadowColor, hairOnOpaqueShadowStrength);
+                preBackground *= lerp(float3(1.0), shadowColor, hairOnOpaqueShadowStrength);
             }
+            physBackground = preBackground * invPreExposure;
         } else if (p.envBackground != 0u && p.hasEnvRadiance != 0u) {
-            background = sampleStrandEnvRadiance(p, strandCameraRayDirection(f.camera, tid.xy, uint2(f.width, f.height)));
+            physBackground = sampleStrandEnvRadiance(p, strandCameraRayDirection(f.camera, tid.xy, uint2(f.width, f.height)));
+            preBackground = physBackground * preExposure;
         }
-        result += transmission * background;
     }
-    if (counts.y != 0u && p.overflowPolicy == 0u) { result = float3(1, 0, 1); }
-    resolveUniform(p.color)[tid.xy] = float4(max(result, 0), 1.0 - transmission);
+    float3 preResult = preHairAccum + transmission * preBackground;
+    float3 physResult = hairAccum + transmission * physBackground;
+    if (counts.y != 0u && p.overflowPolicy == 0u) {
+        preResult = float3(1, 0, 1) * preExposure;
+        physResult = float3(1, 0, 1);
+    }
+    float3 outColorRgb = (p.preExposedHdr != 0u) ? min(max(preResult, 0.0), 65000.0) : max(preResult, 0.0);
+    resolveUniform(p.color)[tid.xy] = float4(outColorRgb, 1.0 - transmission);
     resolveUniform(p.motion)[tid.xy] = motion;
     resolveUniform(p.identity)[tid.xy] = identity;
 
@@ -3636,12 +3656,17 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 wCore = hairAlpha >= threshold ? 1.0 : 0.0;
             }
         }
-        // Exact energy-conserving split: fringe.rgb + (1 - fringe.a) * baseRgb == hairAccum + (1 - hairAlpha) * background.
-        float3 baseRgb = max(wCore * hairAccum + (1.0 - wCore * hairAlpha) * background, 0.0);
+        // Exact energy-conserving split: fringe.rgb + (1 - fringe.a) * baseRgb == preHairAccum + (1 - hairAlpha) * preBackground.
+        float3 baseRgb = max(wCore * preHairAccum + (1.0 - wCore * hairAlpha) * preBackground, 0.0);
         float fringeFactor = (1.0 - wCore) / max(1.0 - wCore * hairAlpha, 1e-6);
-        float4 fringeOut = float4(max(hairAccum * fringeFactor, 0.0), saturate(hairAlpha * fringeFactor));
+        float3 fringeRgb = max(preHairAccum * fringeFactor, 0.0);
+        if (p.preExposedHdr != 0u) {
+            baseRgb = min(baseRgb, 65000.0);
+            fringeRgb = min(fringeRgb, 65000.0);
+        }
+        float4 fringeOut = float4(fringeRgb, saturate(hairAlpha * fringeFactor));
         if (counts.y != 0u && p.overflowPolicy == 0u) {
-            baseRgb = float3(1.0, 0.0, 1.0);
+            baseRgb = (p.preExposedHdr != 0u) ? min(float3(1.0, 0.0, 1.0) * preExposure, 65000.0) : float3(1.0, 0.0, 1.0);
             fringeOut = float4(0.0);
         }
         bool useHairGuides = (counts.x > 0u) && (wCore >= 0.5);
@@ -3663,7 +3688,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             ? max(opaqueDevZ, strandReversedZDepth(f.camera, primaryHairDepth))
             : opaqueDevZ;
         resolveUniform(p.screenHistoryDepth)[tid.xy] = historyDevZ;
-        resolveUniform(p.screenHistoryColor)[tid.xy] = float4(max(result, 0.0), 1.0);
+        resolveUniform(p.screenHistoryColor)[tid.xy] = float4(clamp(physResult, 0.0, 65000.0), 1.0);
     }
 }
 
@@ -3887,6 +3912,9 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
                 Texture2D<float4> histTex = resolveUniform(p.historyColor);
                 float3 histRgb = strandSampleHistoryCatmullRom(
                     histTex, resolveUniform(p.linearSampler), prevUv, texSize, invTexSize);
+                if (p.preExposedHdr != 0u) {
+                    histRgb *= max(p.prevToCurrExposureScale, 1e-6);
+                }
                 float3 histYcc = strandRgbToYCoCg(strandTonemap(histRgb));
                 float3 clippedYcc = strandClipHistoryAabb(clipMin, clipMax, histYcc, currTm);
 
@@ -3894,7 +3922,8 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
                 resolvedBase = strandInverseTonemap(strandYCoCgToRgb(blendedYcc));
             }
         }
-        resolveUniform(p.outHistory)[tid.xy] = float4(max(resolvedBase, float3(0.0)), 1.0);
+        float3 histOut = (p.preExposedHdr != 0u) ? min(max(resolvedBase, float3(0.0)), float3(65000.0)) : max(resolvedBase, float3(0.0));
+        resolveUniform(p.outHistory)[tid.xy] = float4(histOut, 1.0);
     }
 
     // 4. Post-TAA / Post-DLSS analytical ALPHA_BLEND OIT composite (unjittered + depth-ordered with dense hair).
@@ -3959,7 +3988,8 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
             float transmittance = saturate(tLayer.a);
             float3 transRgb = max(tLayer.rgb, float3(0.0));
             if (any(isnan(transRgb)) || any(isinf(transRgb))) { transRgb = float3(0.0); }
-            finalRgb = finalRgb * transmittance + transRgb;
+            float transPreExposure = (p.preExposedHdr != 0u) ? max(p.hdrPreExposure, 1e-6) : 1.0;
+            finalRgb = finalRgb * transmittance + transRgb * transPreExposure;
         }
     }
 
@@ -4004,6 +4034,9 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
                     if (fMax.a > 1e-4) {
                         float4 histFringe = strandSampleHistoryCatmullRom4(
                             resolveUniform(p.historyFringe), resolveUniform(p.linearSampler), prevFringeUv, texSize, invTexSize);
+                        if (p.preExposedHdr != 0u) {
+                            histFringe.rgb *= max(p.prevToCurrExposureScale, 1e-6);
+                        }
                         histFringe = clamp(float4(max(histFringe.rgb, float3(0.0)), saturate(histFringe.a)), fMin, fMax);
                         float fringePixelSpeed = length(fringeVel * texSize);
                         float speedFactorF = saturate(max(fringePixelSpeed, relPixelSpeed) * 0.35);
@@ -4053,11 +4086,16 @@ void strandTemporalResolveMain(uint3 tid : SV_DispatchThreadID)
                     }
                 }
             }
-            resolveUniform(p.outHistoryFringe)[tid.xy] = resolvedFringe;
+            float4 histFringeOut = resolvedFringe;
+            if (p.preExposedHdr != 0u) {
+                histFringeOut.rgb = min(max(histFringeOut.rgb, float3(0.0)), float3(65000.0));
+            }
+            resolveUniform(p.outHistoryFringe)[tid.xy] = histFringeOut;
         }
 
         float fAlpha = saturate(resolvedFringe.a * p.params.w);
         finalRgb = max(resolvedFringe.rgb * p.params.w, float3(0.0)) + (1.0 - fAlpha) * finalRgb;
     }
-    resolveUniform(p.outColor)[tid.xy] = float4(max(finalRgb, float3(0.0)), 1.0);
+    float3 outFinalRgb = (p.preExposedHdr != 0u) ? min(max(finalRgb, float3(0.0)), float3(65000.0)) : max(finalRgb, float3(0.0));
+    resolveUniform(p.outColor)[tid.xy] = float4(outFinalRgb, 1.0);
 }

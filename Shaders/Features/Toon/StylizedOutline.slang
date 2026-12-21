@@ -221,7 +221,10 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     }
 
     float4 src = resolveUniform(p.sourceColor).Load(int3(px, 0));
-    float3 color = max(src.rgb, float3(0.0));
+    bool preExposed = (p.flags & kStylizedOutlineFlagPreExposedHdr) != 0u;
+    float preExposure = preExposed ? max(p.hdrPreExposure, 1e-6) : 1.0;
+    float invPreExposure = preExposed ? rcp(preExposure) : 1.0;
+    float3 color = preExposed ? min(max(src.rgb, float3(0.0)), float3(65000.0)) : max(src.rgb, float3(0.0));
 
     if ((p.flags & kStylizedOutlineFlagEnabled) == 0u) {
         resolveUniform(p.outColor)[px] = float4(color, src.a);
@@ -467,7 +470,7 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     }
 
     // Shared diffuse albedo reference for both chromatic blade rim and darkened ink coloring.
-    float3 chromaRef = color;
+    float3 chromaRef = color * invPreExposure;
     if (hasAlbedo) {
         float4 alb = resolveUniform(p.diffuseAlbedo).Load(int3(px, 0));
         if (alb.a > 0.5) {
@@ -497,11 +500,11 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
         float3 albedoLifted = lerp(float3(1.0), normalizedHue, 0.58) * (0.58 + 0.42 * saturate(refLuma * 1.5));
         float3 rimHighlight = lerp(dirRimTint, dirRimTint * (albedoLifted + float3(0.45)), rimAlbedoMix);
 
-        float srcLuma = max(Metallic.WorkingColor::luminance(color), 0.05);
+        float srcLuma = max(Metallic.WorkingColor::luminance(color * invPreExposure), 0.05);
         float rimRadianceScale = lerp(0.88, 1.42, saturate(srcLuma * 0.72)) * (1.0 - inkAlpha * 0.85);
         float rimEnergy = rimWeight * rimRadianceScale;
         rimEnergy = rimEnergy / (1.0 + 0.30 * rimEnergy);
-        litColor = color + rimHighlight * rimEnergy;
+        litColor = color + rimHighlight * (rimEnergy * preExposure);
     }
 
     // ------------------------------------------------------------------------
@@ -524,5 +527,5 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
         finalColor = lerp(litColor, inkColor, inkAlpha);
     }
 
-    resolveUniform(p.outColor)[px] = float4(max(finalColor, float3(0.0)), src.a);
+    resolveUniform(p.outColor)[px] = float4(preExposed ? min(max(finalColor, float3(0.0)), float3(65000.0)) : max(finalColor, float3(0.0)), src.a);
 }

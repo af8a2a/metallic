@@ -40,7 +40,8 @@
         "exportLumenPreviousPosition": true,
         "exportLumenDiffuseAlbedo": true,
         "exportSubsurfaceBuffers": true,
-        "shadeOitAlphaBlend": true
+        "shadeOitAlphaBlend": true,
+        "preExposedHdr": true
       }
     },
     {
@@ -220,7 +221,8 @@
         "fastLightingUpdate": true,
         "exportIndirectIrradiance": true,
         "disocclusionSpatialFilter": true,
-        "temporalHistoryProducer": "Temporal"
+        "temporalHistoryProducer": "Temporal",
+        "preExposedHdr": true
       }
     },
     {
@@ -243,7 +245,8 @@
         "maxFramesAccumulated": 10,
         "stochasticHistoryQuantization": true,
         "shortRangeAO": true,
-        "historyFix": true
+        "historyFix": true,
+        "preExposedHdr": true
       }
     },
     {
@@ -272,7 +275,8 @@
         "splitAlbedoStrength": 0.90,
         "hairlineContactAO": 0.44,
         "hairlineContactDistance": 0.008,
-        "lumenIndirectScale": 0.84
+        "lumenIndirectScale": 0.84,
+        "preExposedHdr": true
       }
     },
     {
@@ -314,7 +318,8 @@
         "ambientTop": [1.0, 1.0, 1.0],
         "ambientIntensity": 0.0,
         "ambientBottom": [0.0, 0.0, 0.0],
-        "background": [0.032, 0.035, 0.042]
+        "background": [0.032, 0.035, 0.042],
+        "preExposedHdr": true
       }
     },
     {
@@ -327,7 +332,8 @@
         "preset": "PresetK",
         "antiGhostingStrength": 1.0,
         "movingBlendBias": 0.62,
-        "useRasterCamera": true
+        "useRasterCamera": true,
+        "preExposedHdr": true
       }
     },
     {
@@ -337,7 +343,8 @@
       "position": { "x": 2120, "y": 180 },
       "properties": {
         "temporalAA": false,
-        "fringeStrength": 1.0
+        "fringeStrength": 1.0,
+        "preExposedHdr": true
       }
     },
     {
@@ -345,7 +352,9 @@
       "name": "AutoExposure",
       "type": "AutoExposurePass",
       "position": { "x": 2440, "y": 180 },
-      "properties": {}
+      "properties": {
+        "preExposedHdr": true
+      }
     },
     {
       "id": 23,

@@ -12,6 +12,7 @@ inline constexpr uint32_t kSSSFlagHasSceneDepth = 1u << 4u;
 inline constexpr uint32_t kSSSFlagHasDiffuseAlbedo = 1u << 5u;
 inline constexpr uint32_t kSSSFlagHasStrandDepth = 1u << 6u;
 inline constexpr uint32_t kSSSFlagHasToonSurfaceMask = 1u << 7u;
+inline constexpr uint32_t kSSSFlagPreExposedHdr = 1u << 8u;
 
 struct alignas(16) ScreenSpaceSubsurfaceParams
 {
@@ -37,7 +38,7 @@ struct alignas(16) ScreenSpaceSubsurfaceParams
     StrandUInt width = 0u;
     StrandUInt height = 0u;
     StrandUInt flags = 0u;
-    StrandUInt pad0 = 0u;
+    float hdrPreExposure = 1.0f;
     float worldRadiusAndProj[4]{};      // x: worldRadius (scene units), y: projScale (px), z: maxKernelPx, w: depthFalloff
     float meanFreePathAndStrength[4]{}; // xyz: Burley RGB mean-free-path ratio (1.0, 0.37, 0.18), w: sssStrength [0..1]
     float hairShadowParams[4]{};        // x: hairOnOpaqueShadow, y: shadowDensity, z: shadowFloor, w: specShadowScale
@@ -47,7 +48,7 @@ struct alignas(16) ScreenSpaceSubsurfaceParams
     float detailParams[4]{};            // x: splitAlbedoStrength, y: hairlineContactAO, z: hairlineContactDist, w: lumenIndirectScale
 };
 
-inline constexpr uint64_t kScreenSpaceSubsurfaceABI = 0x5353535342555205ull;
+inline constexpr uint64_t kScreenSpaceSubsurfaceABI = 0x5353535342555206ull;
 } // namespace metallic::render
 #else
 namespace Metallic {
@@ -60,6 +61,7 @@ static const uint kSSSFlagHasSceneDepth = 1u << 4u;
 static const uint kSSSFlagHasDiffuseAlbedo = 1u << 5u;
 static const uint kSSSFlagHasStrandDepth = 1u << 6u;
 static const uint kSSSFlagHasToonSurfaceMask = 1u << 7u;
+static const uint kSSSFlagPreExposedHdr = 1u << 8u;
 
 struct ScreenSpaceSubsurfaceParams
 {
@@ -85,7 +87,7 @@ struct ScreenSpaceSubsurfaceParams
     StrandUInt width;
     StrandUInt height;
     StrandUInt flags;
-    StrandUInt pad0;
+    float hdrPreExposure;
     float4 worldRadiusAndProj;
     float4 meanFreePathAndStrength;
     float4 hairShadowParams;

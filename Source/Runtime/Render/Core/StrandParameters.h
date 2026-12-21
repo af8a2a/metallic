@@ -177,6 +177,10 @@ struct StrandTemporalResolveParams
     StrandSampledUInt historyIdentity;
     StrandCounts outHistoryIdentity;
     StrandUInt hasStrandIdentity; // bit 0: current identity bound, bit 1: previous identity history valid
+    float hdrPreExposure;
+    float prevToCurrExposureScale;
+    StrandUInt preExposedHdr;
+    StrandUInt preExpPad0;
 };
 #ifdef __cplusplus
 struct alignas(16) StrandOpaqueDepthParams
@@ -243,12 +247,13 @@ struct StrandParameters
     StrandDepthStorage strandDepth;               // Optional reversed-Z dense strand depth for LumenScreenTrace HZB
     StrandDepthStorage screenHistoryDepth;        // Optional LumenScreenTrace composited reversed-Z history depth
     StrandStorage screenHistoryColor;             // Optional LumenScreenTrace composited scene-linear HDR history color
-    StrandUInt exportFrontPosition, exportStrandDepth, publishScreenTraceHistory, rcPad0;
+    StrandUInt exportFrontPosition, exportStrandDepth, publishScreenTraceHistory, preExposedHdr;
     StrandUInt hasOpaqueColor, hasOpaqueDepth, opaqueDepthMode, overflowPolicy;
     StrandUInt shadows, hasDomInputs, shadowMode, hasEnvIBL;
     StrandUInt hasEnvRadiance, envBackground, sceneLightCount, useSceneLights;
     StrandUInt hasOpaqueDom, bcsdfMode, hasOpaqueHiZ, hasOpaqueMotion; // bcsdfMode: 0=adaptive, 1=chiang, 2=farField
-    StrandUInt exportTemporalLayers, temporalPad0;
+    StrandUInt exportTemporalLayers;
+    float hdrPreExposure;
     STRAND_FLOAT4(light);               // xyz: direction toward key light, w: intensity
     STRAND_FLOAT4(rimLight);            // xyz: direction toward rim/back light, w: intensity
     STRAND_FLOAT4(background);          // rgb: fallback clear color, w: unused
@@ -264,9 +269,9 @@ struct StrandParameters
     STRAND_FLOAT4(lumenGiParams);       // x: textureDepth, y: lumenGiIntensity, z: strandDepthOpacityThreshold, w: reserved
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440013ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440014ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
-inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445406ull;
+inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445407ull;
 inline constexpr uint32_t kStrandOctNormalValidBit = 0x80000000u;
 inline uint32_t packStrandOctNormal(float nx, float ny, float nz) noexcept
 {
@@ -292,8 +297,9 @@ static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRec
 static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeof(StrandFrame) == 496);
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
-static_assert(sizeof(StrandTemporalResolveParams) == 160 && offsetof(StrandTemporalResolveParams, params) == 112 &&
-              offsetof(StrandTemporalResolveParams, strandIdentity) == 144);
+static_assert(sizeof(StrandTemporalResolveParams) == 176 && offsetof(StrandTemporalResolveParams, params) == 112 &&
+              offsetof(StrandTemporalResolveParams, strandIdentity) == 144 &&
+              offsetof(StrandTemporalResolveParams, hdrPreExposure) == 160);
 static_assert(sizeof(StrandParameters) == 608 && offsetof(StrandParameters, light) == 400);
 #else
 // A DOM view can shadow only the part of the receiver lit from that direction.
