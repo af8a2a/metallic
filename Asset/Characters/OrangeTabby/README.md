@@ -34,7 +34,10 @@ $lookDev = ".\build-relwithdebinfo\Source\LookDev.exe"
 
 ```powershell
 & $lookDev --case Asset/Characters/OrangeTabby/OrangeTabby.Bogu.case.json --debug-bundle .cache/OrangeTabby/Bogu
+& $lookDev --case Asset/Characters/OrangeTabby/OrangeTabby.BoguShell.case.json --debug-bundle .cache/OrangeTabby/BoguShell
 ```
+
+`BoguShell` 使用 `shell-fur-blend-lookdev` 与轻量 World VSM，在同一套 1920 × 1536 五机位下展示博古架室内布光与毛绒轮廓投影，输出为 `frames/5.ppm`、`11.ppm`、`17.ppm`、`23.ppm`、`29.ppm`。
 
 ## 模型与毛发对比
 
@@ -50,6 +53,7 @@ $lookDev = ".\build-relwithdebinfo\Source\LookDev.exe"
 | `OrangeTabby.Strands.case.json` | 在 Metallic 中测试独立毛束。引用 `OrangeTabby.metallic_scene.json` 和 `Groom/Coat.strands.json`。 |
 | `OrangeTabby.StrandsDense.case.json` | 查看高密度独立毛束。引用 `OrangeTabbyDense.metallic_scene.json` 和 `Groom/CoatDense.strands.json`。 |
 | `OrangeTabby.Shell.case.json` | 在 Metallic 中测试 26 层透明混合壳层毛发。引用 `OrangeTabbyShell.metallic_scene.json` 和三张控制图。 |
+| `OrangeTabby.BoguShell.case.json` | 在博古架室内布光与轻量 World VSM 下测试 26 层壳层毛发与毛绒轮廓投影（五机位 1920 × 1536）。引用 `OrangeTabbyBoguShell.metallic_scene.json`。 |
 
 GLB 使用米制，Y 轴向上，含 5 个网格、555,388 个三角形。眼球、眼睑、鼻头和 38 根锥形胡须与眉须独立于生长面。Blender 高密度毛发与 Alembic 曲线另行提供，GLB 可直接用于测试其他毛发实现。
 

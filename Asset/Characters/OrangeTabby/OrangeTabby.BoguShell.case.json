@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "sample": "shell-fur-blend-lookdev",
+  "scene": "Asset/Characters/OrangeTabby/OrangeTabbyBoguShell.metallic_scene.json",
+  "resolution": [1920, 1536],
+  "frames": 30,
+  "warmup": 4,
+  "fps": 30,
+  "clock": "fixed",
+  "orbitDegrees": 0,
+  "settings": {
+    "FurBlend.autoAttachPrimaryMesh": false,
+    "FurBlend.overrideParameters": false,
+    "FurBlend.enableAdaptiveLod": true,
+    "FurBlend.alphaScale": 0.6,
+    "FurBlend.envIntensity": 2.15,
+    "FurBlend.enableProxySimplification": true,
+    "FurBlend.proxyTargetTriangles": 32000,
+    "FurBlend.enableNormalConeCull": true,
+    "FurBlend.enableHzbCull": true,
+    "FurBlend.useIndirectPreCull": true,
+    "FurBlend.hybridCoreBlend": true,
+    "Shadows.enabled": true,
+    "Shadows.shadowLOD": true,
+    "Shadows.unifiedMark": true,
+    "Shadows.castFurShadows": true,
+    "Shadows.furShadowShellCount": 4,
+    "Shadows.furShadowDensity": 1.25,
+    "Shadows.filter": "pcf",
+    "Shadows.pcfRadius": 1.5
+  },
+  "saveFrames": [5, 11, 17, 23, 29],
+  "camera": {
+    "eye": [-0.0562345, 0.3152036, 3.0881663],
+    "center": [-0.3208938, 0.172, 0.0630964],
+    "up": [0, 1, 0],
+    "fovDegrees": 29.65,
+    "projection": "perspective",
+    "znear": 0.01,
+    "zfar": 20.0
+  },
+  "cameraKeys": [
+    {
+      "frame": 0,
+      "camera": {
+        "eye": [-0.0562345, 0.3152036, 3.0881663],
+        "center": [-0.3208938, 0.172, 0.0630964],
+        "up": [0, 1, 0],
+        "fovDegrees": 29.65,
+        "projection": "perspective",
+        "znear": 0.01,
+        "zfar": 20.0
+      }
+    },
+    {
+      "frame": 6,
+      "cut": true,
+      "camera": {
+        "eye": [1.9378069, 0.2692886, 3.4117579],
+        "center": [-0.3208938, -0.141, 0.0630964],
+        "fovDegrees": 32.5
+      }
+    },
+    {
+      "frame": 12,
+      "cut": true,
+      "camera": {
+        "eye": [0.3404193, 0.2650897, 1.1848294],
+        "center": [0.0020177, 0.19, 0.0046828],
+        "fovDegrees": 24.55
+      }
+    },
+    {
+      "frame": 18,
+      "cut": true,
+      "camera": {
+        "eye": [0.188497, 0.315505, 0.752424],
+        "center": [0.0059, 0.284, 0.094],
+        "fovDegrees": 14.65
+      }
+    },
+    {
+      "frame": 24,
+      "cut": true,
+      "camera": {
+        "eye": [0.462, 0.346, 0.393],
+        "center": [0.031, 0.283, 0.105],
+        "fovDegrees": 13.2
+      }
+    }
+  ]
+}
