@@ -966,6 +966,56 @@ float3 sfSampleLumenTranslucencyGI(ShellFurPassParams p, float2 screenUv, float 
     return irradiance * giIntensity;
 }
 
+// 4-tap rotated world-space PCF (used in O(1) Deferred/Hybrid Core) or 1-tap shell-height-rotated PCF
+// (used in multi-layer Alpha-Tip where 8-10 stacked translucent shells integrate a soft penumbra automatically).
+float sfSampleDirectionalWorldShadowPCF(VirtualShadowMapWorldFace face, float3 shadowPos, float3 wi, float radiusMeters, float h, bool full4Tap)
+{
+    float3 refAxis = (abs(wi.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 uAxis = sfSafeNormalize(cross(refAxis, wi), float3(1.0, 0.0, 0.0));
+    float3 vAxis = cross(wi, uAxis);
+    static const float2 kOffsets[4] = {
+        float2( 0.9238795,  0.3826834),
+        float2(-0.3826834,  0.9238795),
+        float2(-0.9238795, -0.3826834),
+        float2( 0.3826834, -0.9238795),
+    };
+    if (!full4Tap) {
+        uint tap = uint(h * 19.0) & 3u;
+        float3 p = shadowPos + (uAxis * kOffsets[tap].x + vAxis * kOffsets[tap].y) * radiusMeters;
+        return sampleDirectionalVirtualShadowMap(face, p);
+    }
+    float sum = 0.0;
+    [unroll] for (uint i = 0u; i < 4u; ++i) {
+        float3 p = shadowPos + (uAxis * kOffsets[i].x + vAxis * kOffsets[i].y) * radiusMeters;
+        sum += sampleDirectionalVirtualShadowMap(face, p);
+    }
+    return sum * 0.25;
+}
+
+float sfSampleLocalWorldShadowPCF(VirtualShadowMapWorldFace face, float3 shadowPos, float3 wi, float radiusMeters, float h, bool full4Tap)
+{
+    float3 refAxis = (abs(wi.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 uAxis = sfSafeNormalize(cross(refAxis, wi), float3(1.0, 0.0, 0.0));
+    float3 vAxis = cross(wi, uAxis);
+    static const float2 kOffsets[4] = {
+        float2( 0.9238795,  0.3826834),
+        float2(-0.3826834,  0.9238795),
+        float2(-0.9238795, -0.3826834),
+        float2( 0.3826834, -0.9238795),
+    };
+    if (!full4Tap) {
+        uint tap = uint(h * 19.0) & 3u;
+        float3 p = shadowPos + (uAxis * kOffsets[tap].x + vAxis * kOffsets[tap].y) * radiusMeters;
+        return sampleLocalVirtualShadowMap(face, p);
+    }
+    float sum = 0.0;
+    [unroll] for (uint i = 0u; i < 4u; ++i) {
+        float3 p = shadowPos + (uAxis * kOffsets[i].x + vAxis * kOffsets[i].y) * radiusMeters;
+        sum += sampleLocalVirtualShadowMap(face, p);
+    }
+    return sum * 0.25;
+}
+
 // Analytical directional self-shadowing through remaining upper fur thickness (1 - h).
 float sfComputeDirectionalSelfShadow(
     ShellFurInstanceGPU inst,
@@ -1076,7 +1126,8 @@ float3 sfEvaluateShading(
     float strandVariation,
     float2 screenUv,
     float viewDepthM,
-    float guardWeight = 0.0)
+    float guardWeight = 0.0,
+    bool fullShadowPcf = true)
 {
     ShellFurCamera cam = p.camera.load(0);
     float3 wo = sfSafeNormalize(cam.eyeNear.xyz - worldPos, float3(0.0, 0.0, 1.0));
@@ -1139,7 +1190,8 @@ float3 sfEvaluateShading(
                 if (face.pageSize != 0u) {
                     // Bias along normal + toward light so root/inner shells on lit side avoid opaque base-mesh acne.
                     float3 shadowPos = worldPos + N * 0.006 + wi * 0.012;
-                    shadow = sampleDirectionalVirtualShadowMap(face, shadowPos);
+                    float pcfRadiusM = clamp(inst.shellParams0.x * 0.11, 0.0025, 0.008);
+                    shadow = sfSampleDirectionalWorldShadowPCF(face, shadowPos, wi, pcfRadiusM, h, fullShadowPcf);
                 }
             }
         } else {
@@ -1166,7 +1218,8 @@ float3 sfEvaluateShading(
                     p.worldShadowFaces, localSlot, isSpot, worldPos - L.positionRange.xyz);
                 if (face.pageSize != 0u) {
                     float3 shadowPos = worldPos + N * 0.006 + wi * 0.012;
-                    shadow = sampleLocalVirtualShadowMap(face, shadowPos);
+                    float pcfRadiusM = clamp(inst.shellParams0.x * 0.11, 0.0025, 0.008);
+                    shadow = sfSampleLocalWorldShadowPCF(face, shadowPos, wi, pcfRadiusM, h, fullShadowPcf);
                 }
             }
         }

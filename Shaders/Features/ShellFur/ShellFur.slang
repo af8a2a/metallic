@@ -863,7 +863,7 @@ float4 sfBlendFragmentCore(ShellFurPassParams p, ShellFurMeshVertex input)
     float viewDepthM = max(dot(input.worldPos - cam.eyeNear.xyz, cam.forwardFar.xyz), cam.eyeNear.w);
 
     float3 radiance = sfEvaluateShading(
-        p, inst, input.worldPos, input.macroNormalW, hairT, input.uv, hitH, sample.variation, screenUv, viewDepthM, sample.guardWeight);
+        p, inst, input.worldPos, input.macroNormalW, hairT, input.uv, hitH, sample.variation, screenUv, viewDepthM, sample.guardWeight, false);
 
     // Output premultiplied alpha for ColorBlendAttachmentState::premultipliedAlphaBlend().
     return float4(radiance * alpha, alpha);
@@ -1032,7 +1032,7 @@ float4 sfFinBlendFragmentCore(ShellFurPassParams p, ShellFurFinVertex input)
     float viewDepthM = max(dot(input.worldPos - cam.eyeNear.xyz, cam.forwardFar.xyz), cam.eyeNear.w);
     float3 radiance = sfEvaluateShading(
         p, inst, input.worldPos, input.macroNormalW, input.hairTangentW, input.uv,
-        saturate(input.finHeight), finVar, screenUv, viewDepthM);
+        saturate(input.finHeight), finVar, screenUv, viewDepthM, 0.0, false);
 
     return float4(radiance * alpha, alpha);
 }

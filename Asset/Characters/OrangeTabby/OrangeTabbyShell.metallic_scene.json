@@ -24,7 +24,8 @@
           0.87
         ],
         "illuminance": 2.75,
-        "angularRadius": 0.025
+        "angularRadius": 0.025,
+        "castShadowsOnAtmosphere": true
       }
     },
     "lighting": {
@@ -57,6 +58,7 @@
           "range": 2.0,
           "innerConeAngle": 0.55,
           "outerConeAngle": 0.98,
+          "castVolumetricShadow": true,
           "enabled": true
         }
       ],
