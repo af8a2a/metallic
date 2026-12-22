@@ -708,6 +708,234 @@ struct ShellFurHZBHistory {
     }
 };
 
+// Lightweight half-res RGBA16F opaqueColor + linearDepth mip pyramid for SS-FurBounce (wood/alcove bounce + contact AO).
+struct ShellFurBouncePyramid {
+    static constexpr uint32_t kMaxMips = 6u;
+
+    std::shared_ptr<Texture> texture;
+    std::shared_ptr<TextureView> fullView;
+    std::vector<std::shared_ptr<TextureView>> mipViews;
+    ComputeKernel downsampleKernel;
+    uint32_t frameWidth = 0u;
+    uint32_t frameHeight = 0u;
+    uint32_t baseWidth = 0u;
+    uint32_t baseHeight = 0u;
+    uint32_t mipCount = 0u;
+    TextureLayout currentLayout = TextureLayout::Undefined;
+    bool valid = false;
+
+    void reset()
+    {
+        mipViews.clear();
+        fullView.reset();
+        texture.reset();
+        frameWidth = 0u;
+        frameHeight = 0u;
+        baseWidth = 0u;
+        baseHeight = 0u;
+        mipCount = 0u;
+        currentLayout = TextureLayout::Undefined;
+        valid = false;
+    }
+
+    Result<> compile(Device& device, std::string& log)
+    {
+        return ShaderRegistry::instance().getComputeKernel(
+            device,
+            {.moduleName = "Features/ShellFur/ShellFur",
+             .entryPointName = "shellFurBounceDownsampleMain",
+             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = parameterAbi<ShellFurBounceBuildParams>(kShellFurBounceABI),
+             .debugName = "ShellFurBounceDownsample"},
+            downsampleKernel,
+            log);
+    }
+
+    Result<> ensureAllocated(Device& device, uint32_t fw, uint32_t fh)
+    {
+        if (fw == 0u || fh == 0u) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (texture && frameWidth == fw && frameHeight == fh) {
+            return {};
+        }
+        reset();
+        baseWidth = std::max(1u, fw / 2u);
+        baseHeight = std::max(1u, fh / 2u);
+        uint32_t mips = 1u;
+        uint32_t w = baseWidth;
+        uint32_t h = baseHeight;
+        while ((w > 1u || h > 1u) && mips < kMaxMips) {
+            w = std::max(1u, w >> 1u);
+            h = std::max(1u, h >> 1u);
+            ++mips;
+        }
+        mipCount = mips;
+
+        auto texRes = device.createTexture(TextureDesc{
+            .type = TextureType::Texture2D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+            .format = Format::RGBA16Sfloat,
+            .width = baseWidth,
+            .height = baseHeight,
+            .depth = 1u,
+            .mipCount = mipCount,
+            .layerCount = 1u,
+            .memoryLocation = MemoryLocation::Device,
+        });
+        if (!texRes || !*texRes) {
+            reset();
+            return makeError(texRes ? Error::Failure : texRes.error());
+        }
+        texture = std::shared_ptr<Texture>(std::move(*texRes));
+        auto fullRes = device.createTextureView(*texture, TextureViewDesc{
+            .format = Format::RGBA16Sfloat,
+            .range = {.baseMip = 0u, .mipCount = mipCount, .baseLayer = 0u, .layerCount = 1u},
+        });
+        if (!fullRes || !*fullRes) {
+            reset();
+            return makeError(fullRes ? Error::Failure : fullRes.error());
+        }
+        fullView = std::shared_ptr<TextureView>(std::move(*fullRes));
+
+        mipViews.reserve(mipCount);
+        for (uint32_t m = 0u; m < mipCount; ++m) {
+            auto mv = device.createTextureView(*texture, TextureViewDesc{
+                .format = Format::RGBA16Sfloat,
+                .range = {.baseMip = m, .mipCount = 1u, .baseLayer = 0u, .layerCount = 1u},
+            });
+            if (!mv || !*mv) {
+                reset();
+                return makeError(mv ? Error::Failure : mv.error());
+            }
+            mipViews.emplace_back(std::move(*mv));
+        }
+        frameWidth = fw;
+        frameHeight = fh;
+        currentLayout = TextureLayout::Undefined;
+        valid = false;
+        return {};
+    }
+
+    Result<> buildFromOpaque(
+        Device& device,
+        CommandBuffer& cmd,
+        ResourceRegistry& registry,
+        TextureView* opaqueColorView,
+        TextureView* opaqueDepthView,
+        Buffer* cameraBuffer,
+        uint32_t fw,
+        uint32_t fh,
+        float maxRadiance)
+    {
+        if (opaqueColorView == nullptr || opaqueDepthView == nullptr || cameraBuffer == nullptr ||
+            fw == 0u || fh == 0u || !downsampleKernel.valid()) {
+            valid = false;
+            return {};
+        }
+        if (auto r = ensureAllocated(device, fw, fh); !r) {
+            return r;
+        }
+        if (auto r = cmd.retainResource(texture); !r) { return r; }
+        if (auto r = cmd.retainResource(fullView); !r) { return r; }
+        for (const auto& mv : mipViews) {
+            if (auto r = cmd.retainResource(mv); !r) { return r; }
+        }
+
+        const MemoryBarrierDesc inputsToCompute{
+            .before = {PipelineStageBits::AllCommands, AccessBits::ShaderRead | AccessBits::ColorWrite | AccessBits::DepthStencilWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+        };
+        const TextureBarrierDesc toGeneral{
+            .texture = texture.get(),
+            .oldLayout = currentLayout,
+            .newLayout = TextureLayout::General,
+            .before = (currentLayout == TextureLayout::ShaderRead)
+                ? SyncScope{PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader, AccessBits::ShaderRead}
+                : SyncScope{},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .range = {.baseMip = 0u, .mipCount = mipCount, .baseLayer = 0u, .layerCount = 1u},
+        };
+        if (auto r = cmd.synchronize({.textures = {&toGeneral, 1}, .memory = {&inputsToCompute, 1}}); !r) {
+            return r;
+        }
+
+        uint32_t curSrcW = fw;
+        uint32_t curSrcH = fh;
+        TextureView* curSrcColor = opaqueColorView;
+        for (uint32_t m = 0u; m < mipCount; ++m) {
+            const uint32_t dstW = std::max(1u, baseWidth >> m);
+            const uint32_t dstH = std::max(1u, baseHeight >> m);
+
+            ParameterWriter writer(device, registry, RenderFrameContext::from(cmd));
+            ShellFurBounceBuildParams bp{};
+            bp.camera = writer.bufferSpan<ShellFurCamera>(cameraBuffer);
+            bp.srcColor = writer.sampledImageHandle(curSrcColor);
+            bp.srcDepth = writer.sampledImageHandle(opaqueDepthView);
+            bp.dstMip = writer.storageImageHandle(mipViews[m].get());
+            bp.mipLevel = m;
+            bp.srcWidth = curSrcW;
+            bp.srcHeight = curSrcH;
+            bp.dstWidth = dstW;
+            bp.dstHeight = dstH;
+            bp.maxRadiance = maxRadiance;
+
+            auto encoded = writer.encode(bp, kShellFurBounceABI);
+            if (!encoded) { return makeError(encoded.error()); }
+            if (auto r = downsampleKernel.dispatch(cmd, *encoded, (dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u); !r) {
+                return r;
+            }
+
+            const TextureBarrierDesc mipReady{
+                .texture = texture.get(),
+                .oldLayout = TextureLayout::General,
+                .newLayout = TextureLayout::ShaderRead,
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+                .range = {.baseMip = m, .mipCount = 1u, .baseLayer = 0u, .layerCount = 1u},
+            };
+            if (auto r = cmd.synchronize({.textures = {&mipReady, 1}}); !r) {
+                return r;
+            }
+
+            curSrcW = dstW;
+            curSrcH = dstH;
+            curSrcColor = mipViews[m].get();
+        }
+        currentLayout = TextureLayout::ShaderRead;
+        valid = true;
+        return {};
+    }
+
+    Result<> bindForShading(
+        CommandBuffer& cmd,
+        ParameterWriter& writer,
+        float strength,
+        float contactAo,
+        float radiusM,
+        float maxRadiance,
+        ShellFurPassParams& params) const
+    {
+        if (!valid || !texture || !fullView || currentLayout != TextureLayout::ShaderRead) {
+            return {};
+        }
+        if (auto r = cmd.retainResource(texture); !r) { return r; }
+        if (auto r = cmd.retainResource(fullView); !r) { return r; }
+        params.ssBouncePyramid = writer.sampledImageHandle(fullView.get());
+        params.ssBounceSampler = writer.samplerHandle({
+            .addressU = SamplerAddressMode::ClampToEdge,
+            .addressV = SamplerAddressMode::ClampToEdge,
+        });
+        params.hasSsBounce = 1u;
+        params.ssBounceMipCount = mipCount;
+        params.ssBounceParams[0] = strength;
+        params.ssBounceParams[1] = contactAo;
+        params.ssBounceParams[2] = radiusM;
+        params.ssBounceParams[3] = maxRadiance;
+        return {};
+    }
+};
+
 // Zero-overhead-when-disabled per-pixel fragment overdraw counter + 256-bin GPU histogram readback.
 class ShellFurOverdrawTracker {
 public:
@@ -2157,6 +2385,10 @@ public:
         s.push_back(runtimeFloatSetting("envIntensity", "Environment IBL Scale", 1.0f, 0.0f, 5.0f));
         s.push_back(runtimeFloatSetting("envSpecularScale", "Environment Specular Scale", 1.0f, 0.0f, 5.0f));
         s.push_back(runtimeFloatSetting("lumenGiIntensity", "Lumen Translucency GI Scale", 1.0f, 0.0f, 5.0f));
+        s.push_back(runtimeBoolSetting("ssBounceEnabled", "Screen-Space Color Bounce & Contact AO", true, true));
+        s.push_back(runtimeFloatSetting("ssBounceStrength", "SS Color Bounce Strength", 1.0f, 0.0f, 4.0f));
+        s.push_back(runtimeFloatSetting("ssContactAoStrength", "SS Contact AO Strength", 0.45f, 0.0f, 1.0f));
+        s.push_back(runtimeFloatSetting("ssBounceRadius", "SS Bounce World Radius (m)", 0.45f, 0.05f, 2.0f));
         s.push_back(runtimeBoolSetting("hybridCoreBlend", "Hybrid Deferred-Core + Alpha-Tip", true, true));
         s.push_back(runtimeFloatSetting("hybridCoreSplitFraction", "Hybrid Core Shell Fraction", 0.62f, 0.15f, 0.85f));
         s.push_back(runtimeFloatSetting("hybridCoreCoverageThreshold", "Hybrid Core Coverage Threshold", 0.42f, 0.15f, 0.90f));
@@ -2530,6 +2762,7 @@ public:
 
         if (auto r = coreIndirectCuller_.compile(*device_, log); !r) { return r; }
         if (auto r = indirectCuller_.compile(*device_, log); !r) { return r; }
+        if (auto r = bouncePyramid_.compile(*device_, log); !r) { return r; }
         if (auto r = overdrawTracker_.compile(*device_, log); !r) { return r; }
         return {};
     }
@@ -2632,6 +2865,27 @@ public:
         }
 
         bindLightingEnvironmentAndShadows(context, *device_, cmd, writer, params);
+        const bool ssBounceEnabled = context.properties().value("ssBounceEnabled", true);
+        const float ssBounceStrength = shellFurFloat(context.properties(), "ssBounceStrength", 1.0f, 0.0f, 4.0f);
+        const float ssContactAoStrength = shellFurFloat(context.properties(), "ssContactAoStrength", 0.45f, 0.0f, 1.0f);
+        const float ssBounceRadius = shellFurFloat(context.properties(), "ssBounceRadius", 0.45f, 0.05f, 2.0f);
+        const float ssBounceMaxRad = 6.0f;
+        if (ssBounceEnabled && (ssBounceStrength > 0.0f || ssContactAoStrength > 0.0f) &&
+            params.hasLumenGi == 0u && params.hasOpaqueColor != 0u && params.hasOpaqueDepth != 0u) {
+            auto opaqueColor = context.inputTexture("opaqueColor");
+            auto opaqueDepth = context.inputTexture("opaqueDepth");
+            if (opaqueColor.valid() && opaqueDepth.valid()) {
+                if (auto r = bouncePyramid_.buildFromOpaque(
+                        *device_, cmd, **registry, opaqueColor.view(), opaqueDepth.view(),
+                        camBuf->get(), context.width(), context.height(), ssBounceMaxRad); !r) {
+                    return r;
+                }
+                if (auto r = bouncePyramid_.bindForShading(
+                        cmd, writer, ssBounceStrength, ssContactAoStrength, ssBounceRadius, ssBounceMaxRad, params); !r) {
+                    return r;
+                }
+            }
+        }
         const bool useIndirect =
             context.properties().value("useIndirectPreCull", true) &&
             snap != nullptr && snap->valid() && clusterCount > 0u;
@@ -3074,6 +3328,7 @@ private:
     std::unique_ptr<GraphicsPipeline> overdrawVisPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
     ShellFurHZBHistory hzbHistory_;
+    ShellFurBouncePyramid bouncePyramid_;
     ShellFurIndirectCuller coreIndirectCuller_;
     ShellFurIndirectCuller indirectCuller_;
     ShellFurOverdrawTracker overdrawTracker_;

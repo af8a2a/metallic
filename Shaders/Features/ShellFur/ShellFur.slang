@@ -1236,6 +1236,86 @@ void shellFurHzbDownsampleMain(uint3 tid : SV_DispatchThreadID)
     resolveUniform(p.dstMip)[int2(tid.xy)] = minDepth;
 }
 
+// Half-res RGBA16F opaqueColor + linearDepth mip pyramid builder for lightweight SS-FurBounce.
+// Mip 0 packs foreground opaqueColor (firefly-clamped) + exact linear viewDepthM (0 = sky);
+// Mip >0 applies foreground-depth-weighted downsampling so nearby wooden shelves do not smear into distant walls.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void shellFurBounceDownsampleMain(uint3 tid : SV_DispatchThreadID)
+{
+    ShellFurBounceBuildParams p = getParameters<ShellFurBounceBuildParams>();
+    if (tid.x >= p.dstWidth || tid.y >= p.dstHeight || p.srcWidth == 0u || p.srcHeight == 0u) {
+        return;
+    }
+
+    uint x0 = (tid.x * p.srcWidth) / p.dstWidth;
+    uint x1 = min(((tid.x + 1u) * p.srcWidth + p.dstWidth - 1u) / p.dstWidth - 1u, p.srcWidth - 1u);
+    uint y0 = (tid.y * p.srcHeight) / p.dstHeight;
+    uint y1 = min(((tid.y + 1u) * p.srcHeight + p.dstHeight - 1u) / p.dstHeight - 1u, p.srcHeight - 1u);
+
+    Texture2D<float4> srcColor = resolveUniform(p.srcColor);
+    float maxRad = max(p.maxRadiance, 0.5);
+
+    if (p.mipLevel == 0u) {
+        Texture2D<float> srcDepth = resolveUniform(p.srcDepth);
+        ShellFurCamera cam = p.camera.load(0);
+        float3 rgbSum = float3(0.0);
+        float depthSum = 0.0;
+        float wSum = 0.0;
+        for (uint sy = y0; sy <= y1; ++sy) {
+            for (uint sx = x0; sx <= x1; ++sx) {
+                float z = srcDepth.Load(int3(int(sx), int(sy), 0));
+                float linDepth = sfLinearizeReversedZ(cam, z);
+                if (linDepth <= 1e-4) {
+                    continue;
+                }
+                float3 rgb = srcColor.Load(int3(int(sx), int(sy), 0)).rgb;
+                if (!all(isfinite(rgb))) {
+                    continue;
+                }
+                rgbSum += min(max(rgb, float3(0.0)), float3(maxRad));
+                depthSum += linDepth;
+                wSum += 1.0;
+            }
+        }
+        float4 outVal = (wSum > 0.0) ? float4(rgbSum / wSum, depthSum / wSum) : float4(0.0, 0.0, 0.0, 0.0);
+        resolveUniform(p.dstMip)[int2(tid.xy)] = outVal;
+        return;
+    }
+
+    float minDepth = 1e9;
+    for (uint sy = y0; sy <= y1; ++sy) {
+        for (uint sx = x0; sx <= x1; ++sx) {
+            float d = srcColor.Load(int3(int(sx), int(sy), 0)).a;
+            if (d > 1e-4 && isfinite(d)) {
+                minDepth = min(minDepth, d);
+            }
+        }
+    }
+    if (minDepth > 1e8) {
+        resolveUniform(p.dstMip)[int2(tid.xy)] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float3 rgbSum = float3(0.0);
+    float depthSum = 0.0;
+    float wSum = 0.0;
+    for (uint sy = y0; sy <= y1; ++sy) {
+        for (uint sx = x0; sx <= x1; ++sx) {
+            float4 cd = srcColor.Load(int3(int(sx), int(sy), 0));
+            if (cd.a <= 1e-4 || !isfinite(cd.a)) {
+                continue;
+            }
+            float w = 1.0 / (0.18 + max(cd.a - minDepth, 0.0));
+            rgbSum += min(max(cd.rgb, float3(0.0)), float3(maxRad)) * w;
+            depthSum += cd.a * w;
+            wSum += w;
+        }
+    }
+    float4 outVal = (wSum > 0.0) ? float4(rgbSum / wSum, depthSum / wSum) : float4(0.0, 0.0, 0.0, 0.0);
+    resolveUniform(p.dstMip)[int2(tid.xy)] = outVal;
+}
+
 // Clears the W*H per-pixel overdraw buffer, atomic reversed-Z tracker, and 260-uint histogram buffer.
 [shader("compute")]
 [numthreads(256, 1, 1)]

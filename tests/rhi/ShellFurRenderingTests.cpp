@@ -1475,6 +1475,122 @@ public:
             require(overdrawHeat.leftMeanLuma > 0.02 && overdrawHeat.rightMeanLuma > 0.02,
                     "Overdraw heatmap debugView rendered black on Deferred or Blend half");
 
+            // D. Verify SS-FurBounce (half-res RGBA16F mip pyramid + screen-space color bounce & contact AO):
+            //    raw RGBA32Sfloat HDR zero-NaN/Inf contract, active ON vs OFF delta, and Hybrid vs Pure parity.
+            struct SsBounceOutput {
+                std::vector<float> rgba32f;
+                uint32_t nonFiniteCount = 0u;
+                uint32_t negativeCount = 0u;
+                float maxRgb = 0.0f;
+            };
+            auto runSsBounceVariant = [&](bool ssBounceEnabled, bool hybridCoreBlend) -> SsBounceOutput {
+                std::string log;
+                RenderSampleLoadResult sample;
+                require(loadBuiltInRenderSample("shell-fur-blend-lookdev", sample, log),
+                        "Load shell-fur-blend-lookdev failed: " + log);
+                if (auto* vb = sample.graph.findNode("VBuffer")) {
+                    vb->properties["camera"]["eye"] = nlohmann::json::array({0.0f, 1.05f, 2.55f});
+                    vb->properties["camera"]["center"] = nlohmann::json::array({-0.04f, 1.02f, -0.05f});
+                }
+                if (auto* fb = sample.graph.findNode("FurBlend")) {
+                    fb->properties["shellCount"] = 24;
+                    fb->properties["furLength"] = 0.055f;
+                    fb->properties["enableAdaptiveLod"] = true;
+                    fb->properties["enableFins"] = true;
+                    fb->properties["enableProxySimplification"] = true;
+                    fb->properties["proxyTargetTriangles"] = 16000;
+                    fb->properties["useIndirectPreCull"] = true;
+                    fb->properties["hybridCoreBlend"] = hybridCoreBlend;
+                    fb->properties["ssBounceEnabled"] = ssBounceEnabled;
+                    fb->properties["ssBounceStrength"] = 1.0f;
+                    fb->properties["ssContactAoStrength"] = 0.45f;
+                    fb->properties["ssBounceRadius"] = 0.45f;
+                }
+                scene::SceneDocument doc;
+                require(doc.load(sample.desc.scenePath), "Failed to load scene: " + sample.desc.scenePath);
+
+                RenderGraphPreviewRenderer preview;
+                require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                            {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
+                        "Initialize preview failed for SS-FurBounce regression");
+                preview.setRawReadbackEnabled(true);
+                preview.bindRuntimeScene(&doc);
+                preview.setEnvironment(doc.environment());
+                preview.setWorldEnvironment(doc.worldEnvironment());
+                preview.setLighting(doc.lighting());
+
+                for (int f = 0; f < 2; ++f) {
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "FurBlend.color")),
+                            std::string("SS-FurBounce render failed: ") + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                }
+                if (auto* dev = preview.device()) {
+                    require(bool(dev->waitIdle()), "Device waitIdle failed");
+                }
+                require(preview.readbackFormat() == Format::RGBA32Sfloat,
+                        "Expected RGBA32Sfloat HDR readback from FurBlend.color");
+                const auto& raw = preview.readbackBytes();
+                const size_t expectedFloats = size_t(kWidth) * kHeight * 4u;
+                require(raw.size() == expectedFloats * sizeof(float), "Unexpected RGBA32Sfloat readback byte size");
+
+                SsBounceOutput out{};
+                out.rgba32f.resize(expectedFloats);
+                std::memcpy(out.rgba32f.data(), raw.data(), raw.size());
+                for (size_t i = 0; i < expectedFloats; i += 4u) {
+                    for (size_t c = 0; c < 3u; ++c) {
+                        const float v = out.rgba32f[i + c];
+                        if (!std::isfinite(v)) {
+                            ++out.nonFiniteCount;
+                        } else {
+                            if (v < -1e-5f) { ++out.negativeCount; }
+                            out.maxRgb = std::max(out.maxRgb, v);
+                        }
+                    }
+                }
+                return out;
+            };
+
+            const SsBounceOutput ssOffHybrid  = runSsBounceVariant(false, true);
+            const SsBounceOutput ssOnHybrid   = runSsBounceVariant(true,  true);
+            const SsBounceOutput ssOnPure     = runSsBounceVariant(true,  false);
+
+            require(ssOffHybrid.nonFiniteCount == 0u && ssOffHybrid.negativeCount == 0u,
+                    "SS-FurBounce OFF produced non-finite or negative HDR pixels");
+            require(ssOnHybrid.nonFiniteCount == 0u && ssOnHybrid.negativeCount == 0u,
+                    "SS-FurBounce ON (Hybrid) produced non-finite or negative HDR pixels: nonFinite=" +
+                    std::to_string(ssOnHybrid.nonFiniteCount) + ", negative=" + std::to_string(ssOnHybrid.negativeCount));
+            require(ssOnPure.nonFiniteCount == 0u && ssOnPure.negativeCount == 0u,
+                    "SS-FurBounce ON (Pure Blend) produced non-finite or negative HDR pixels: nonFinite=" +
+                    std::to_string(ssOnPure.nonFiniteCount) + ", negative=" + std::to_string(ssOnPure.negativeCount));
+            require(ssOnHybrid.maxRgb < 500.0f && ssOnPure.maxRgb < 500.0f,
+                    "SS-FurBounce HDR radiance exceeded conservative upper bound: maxHybrid=" +
+                    std::to_string(ssOnHybrid.maxRgb) + ", maxPure=" + std::to_string(ssOnPure.maxRgb));
+
+            uint32_t ssBounceChangedPx = 0u;
+            double ssBounceMeanAbsDiff = 0.0;
+            double ssHybridVsPureDiff = 0.0;
+            const size_t pixelCount = size_t(kWidth) * kHeight;
+            for (size_t p = 0; p < pixelCount; ++p) {
+                const size_t i = p * 4u;
+                const double dOnOff = (std::abs(double(ssOnHybrid.rgba32f[i + 0]) - double(ssOffHybrid.rgba32f[i + 0])) +
+                                       std::abs(double(ssOnHybrid.rgba32f[i + 1]) - double(ssOffHybrid.rgba32f[i + 1])) +
+                                       std::abs(double(ssOnHybrid.rgba32f[i + 2]) - double(ssOffHybrid.rgba32f[i + 2]))) / 3.0;
+                if (dOnOff > 0.002) { ++ssBounceChangedPx; }
+                ssBounceMeanAbsDiff += dOnOff;
+                ssHybridVsPureDiff += (std::abs(double(ssOnHybrid.rgba32f[i + 0]) - double(ssOnPure.rgba32f[i + 0])) +
+                                       std::abs(double(ssOnHybrid.rgba32f[i + 1]) - double(ssOnPure.rgba32f[i + 1])) +
+                                       std::abs(double(ssOnHybrid.rgba32f[i + 2]) - double(ssOnPure.rgba32f[i + 2]))) / 3.0;
+            }
+            ssBounceMeanAbsDiff /= double(pixelCount);
+            ssHybridVsPureDiff /= double(pixelCount);
+            require(ssBounceChangedPx > 1500u && ssBounceMeanAbsDiff > 1e-4 && ssBounceMeanAbsDiff < 0.25,
+                    "Expected bounded active SS-FurBounce ON vs OFF delta: changedPx=" +
+                    std::to_string(ssBounceChangedPx) + ", meanAbsDiff=" + std::to_string(ssBounceMeanAbsDiff));
+            require(ssHybridVsPureDiff < 0.04,
+                    "SS-FurBounce Hybrid Core+Tip diverged from Pure Blend: meanAbsDiff=" +
+                    std::to_string(ssHybridVsPureDiff));
+
             std::string summary =
                 "validated ProxyBias(" + std::to_string(proxyHybrid.proxyBiasLocal * 1000.0f) +
                 "mm, fullVsProxyDiff def=" + std::to_string(proxyDiffDeferred) +
@@ -1486,7 +1602,10 @@ public:
                 "), HybridCoreTip(diff=" + std::to_string(hybridVsPureBlendDiff) +
                 ", odAvg=" + std::to_string(proxyHybrid.blendOverdraw.averageOverdraw) +
                 " < pureBlend=" + std::to_string(proxyPureInd.blendOverdraw.averageOverdraw) +
-                ", deferred=" + std::to_string(proxyPureInd.deferredOverdraw.averageOverdraw) + ")";
+                ", deferred=" + std::to_string(proxyPureInd.deferredOverdraw.averageOverdraw) +
+                "), SSFurBounce(zeroNaN=true, changedPx=" + std::to_string(ssBounceChangedPx) +
+                ", onOffDiff=" + std::to_string(ssBounceMeanAbsDiff) +
+                ", hybridVsPure=" + std::to_string(ssHybridVsPureDiff) + ")";
             spdlog::info("[ShellFurRegression] {}", summary);
             return RHITestResult::pass(summary);
         } catch (const std::exception& e) {

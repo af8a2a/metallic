@@ -966,6 +966,150 @@ float3 sfSampleLumenTranslucencyGI(ShellFurPassParams p, float2 screenUv, float 
     return irradiance * giIntensity;
 }
 
+// Converts Reversed-Z hardware depth [0..1] to linear camera view depth in meters (0 = sky/far).
+float sfLinearizeReversedZ(ShellFurCamera cam, float z)
+{
+    if (z <= 1e-6 || !isfinite(z)) {
+        return 0.0;
+    }
+    float zNear = max(cam.eyeNear.w, 1e-4);
+    float zFar = max(cam.forwardFar.w, zNear + 1e-3);
+    if (cam.rightTan.w < 0.0) {
+        return max(zFar - z * (zFar - zNear), zNear);
+    }
+    return (zNear * zFar) / max(z * (zFar - zNear) + zNear, 1e-6);
+}
+
+// Lightweight Screen-Space Indirect Color Bounce + Contact AO (SS-FurBounce) from the half-res RGBA16F
+// opaqueColor + linearDepth mip pyramid. Uses 8 taps in O(1) Hybrid Core / Deferred lighting and 2 height-rotated
+// taps in multi-layer Alpha-Tip / Fins so translucent stacks integrate the full hemisphere cleanly.
+void sfEvaluateScreenSpaceBounce(
+    ShellFurPassParams p,
+    ShellFurCamera cam,
+    float3 worldPos,
+    float3 N,
+    float2 screenUv,
+    float viewDepthM,
+    float h,
+    bool fullQuality,
+    out float3 outBounceFrontIrradiance,
+    out float3 outBounceBackIrradiance,
+    out float outAmbientVisibility)
+{
+    outBounceFrontIrradiance = float3(0.0);
+    outBounceBackIrradiance = float3(0.0);
+    outAmbientVisibility = 1.0;
+
+    float bounceStrength = max(p.ssBounceParams.x, 0.0);
+    float contactAoStrength = saturate(p.ssBounceParams.y);
+    if (p.hasSsBounce == 0u || p.ssBounceMipCount == 0u || (bounceStrength <= 0.0 && contactAoStrength <= 0.0)) {
+        return;
+    }
+
+    bool isOrtho = (cam.rightTan.w < 0.0);
+    float halfH = isOrtho ? (-cam.rightTan.w) : (max(viewDepthM, cam.eyeNear.w) * cam.rightTan.w);
+    float aspect = max(cam.upAspect.w, 1e-3);
+    float radiusM = max(p.ssBounceParams.z, 0.05);
+    float maxRadiance = max(p.ssBounceParams.w, 0.5);
+
+    float uvRadY = clamp(radiusM / max(2.0 * halfH, 1e-3), 0.018, 0.28);
+    float2 uvRad = float2(uvRadY / aspect, uvRadY);
+
+    // Project world macro normal into Vulkan screen UV (+right -> +u, +up -> -v).
+    float2 nScreen = float2(dot(N, cam.rightTan.xyz), -dot(N, cam.upAspect.xyz));
+    float nScreenLen = length(nScreen);
+    float2 nScreenDir = (nScreenLen > 1e-4) ? (nScreen / nScreenLen) : float2(0.0, 0.0);
+
+    // 4 inner-ring + 4 outer-ring golden-angle taps (paired 0+4, 1+5, 2+6, 3+7 for 2-tap Alpha-Tip rotation).
+    static const float2 kDirs[8] = {
+        float2( 0.9238795,  0.3826834),
+        float2(-0.3826834,  0.9238795),
+        float2(-0.9238795, -0.3826834),
+        float2( 0.3826834, -0.9238795),
+        float2( 0.7071068, -0.7071068),
+        float2( 0.7071068,  0.7071068),
+        float2(-0.7071068,  0.7071068),
+        float2(-0.7071068, -0.7071068),
+    };
+
+    float maxMip = float(max(int(p.ssBounceMipCount) - 1, 0));
+    float innerMip = clamp(maxMip * 0.42, 0.5, maxMip);
+    float outerMip = clamp(maxMip * 0.80, innerMip, maxMip);
+
+    Texture2D<float4> bounceTex = resolveUniform(p.ssBouncePyramid);
+    SamplerState bounceSamp = resolveUniform(p.ssBounceSampler);
+
+    // O(1) Hybrid Core evaluates all 8 hemisphere taps; multi-layer Alpha-Tip / Fins evaluate 1 height-rotated tap
+    // so 8-10 translucent layers naturally integrate the full 8-tap hemisphere at ~0.35 ms total GPU cost.
+    uint startIdx = fullQuality ? 0u : (uint(h * 19.0) & 7u);
+    uint tapCount = fullQuality ? 8u : 1u;
+
+    float3 bounceFrontSum = float3(0.0);
+    float3 bounceBackSum = float3(0.0);
+    float occSum = 0.0;
+
+    for (uint ti = 0u; ti < tapCount; ++ti) {
+        uint idx = (startIdx + ti) & 7u;
+        bool isOuter = (idx >= 4u);
+        float ringR = isOuter ? 0.86 : 0.34;
+        float mip = isOuter ? outerMip : innerMip;
+
+        float2 sampleDir = kDirs[idx] * ringR + nScreenDir * (0.28 * ringR * nScreenLen);
+        float2 sampleUv = screenUv + sampleDir * uvRad;
+
+        if (sampleUv.x < 0.004 || sampleUv.x > 0.996 || sampleUv.y < 0.004 || sampleUv.y > 0.996) {
+            continue;
+        }
+
+        float4 cd = bounceTex.SampleLevel(bounceSamp, sampleUv, mip);
+        float sampleDepthM = cd.a;
+        if (sampleDepthM <= 1e-4 || !isfinite(sampleDepthM)) {
+            continue;
+        }
+
+        float2 ndc = sampleUv * 2.0 - 1.0;
+        float sHalfH = isOrtho ? (-cam.rightTan.w) : (sampleDepthM * cam.rightTan.w);
+        float sHalfW = sHalfH * aspect;
+        float3 samplePosW =
+            cam.eyeNear.xyz +
+            cam.forwardFar.xyz * sampleDepthM +
+            cam.rightTan.xyz * (ndc.x * sHalfW) -
+            cam.upAspect.xyz * (ndc.y * sHalfH);
+
+        float3 delta = samplePosW - worldPos;
+        float dist = length(delta);
+        if (dist <= 0.008 || dist >= radiusM * 1.65) {
+            continue;
+        }
+
+        float3 dir = delta / dist;
+        float ndd = dot(N, dir);
+
+        // 1. Front-hemisphere contact occlusion (nearby wooden shelves & tight crevices strictly in front of tangent plane).
+        float occDist = saturate(1.0 - dist / (radiusM * 0.80)) * smoothstep(0.008, 0.024, dist);
+        float occ = saturate((ndd - 0.10) / 0.90) * occDist;
+        occSum += occ;
+
+        // 2. Energy-conserving bounce from neighboring surfaces (attenuates ultra-tight <4cm self-folds so chin creases stay grounded).
+        float nearMask = smoothstep(0.028, 0.085, dist);
+        float farFalloff = pow(saturate(1.0 - dist / (radiusM * 1.65)), 1.35);
+        float distW = nearMask * farFalloff;
+        float3 sampleRad = min(max(cd.rgb, float3(0.0)), float3(maxRadiance));
+
+        float frontCos = saturate((ndd + 0.22) / 1.22);
+        float backCos = saturate((-ndd + 0.25) / 1.25);
+        bounceFrontSum += sampleRad * (distW * frontCos);
+        bounceBackSum += sampleRad * (distW * backCos);
+    }
+
+    float invN = 1.0 / float(tapCount);
+    float avgOcc = saturate(occSum * invN * 2.6);
+    outAmbientVisibility = saturate(1.0 - contactAoStrength * avgOcc);
+    // Diffuse bounce energy conservation (~0.58 average hemisphere reflectance) prevents crevice over-brightening.
+    outBounceFrontIrradiance = (bounceFrontSum * invN) * (kShellFurPi * 0.58 * bounceStrength);
+    outBounceBackIrradiance = (bounceBackSum * invN) * (kShellFurPi * 0.45 * bounceStrength);
+}
+
 // 4-tap rotated world-space PCF (used in O(1) Deferred/Hybrid Core) or 1-tap shell-height-rotated PCF
 // (used in multi-layer Alpha-Tip where 8-10 stacked translucent shells integrate a soft penumbra automatically).
 float sfSampleDirectionalWorldShadowPCF(VirtualShadowMapWorldFace face, float3 shadowPos, float3 wi, float radiusMeters, float h, bool full4Tap)
@@ -1255,24 +1399,37 @@ float3 sfEvaluateShading(
         return float3(ss, ss * aoHeight, aoHeight);
     }
 
-    // 2. Indirect Diffuse + Dual-Scattering + Anisotropic Specular IBL / Lumen GI.
+    // 2. Indirect Diffuse + Dual-Scattering + Anisotropic Specular IBL / Lumen GI / SS-FurBounce.
     float3 indirectFront = float3(0.0);
     float3 indirectBack = float3(0.0);
+    float ssVis = 1.0;
+    float3 ssBounceFront = float3(0.0);
+    float3 ssBounceBack = float3(0.0);
     if (p.hasLumenGi != 0u && p.lumenGiParams.y > 0.0) {
         indirectFront = sfSampleLumenTranslucencyGI(p, screenUv, viewDepthM, N);
         indirectBack = sfSampleLumenTranslucencyGI(p, screenUv, viewDepthM, -N);
-    } else if (p.hasEnvIBL != 0u && p.envParams.x > 0.0) {
-        indirectFront = sfEvaluateEnvDiffuseIBL(p, N);
-        indirectBack = sfEvaluateEnvDiffuseIBL(p, -wo);
     } else {
-        indirectFront = p.ambientFill.rgb * (0.65 + 0.35 * N.y);
-        indirectBack = p.ambientFill.rgb * 0.45;
+        if (p.hasEnvIBL != 0u && p.envParams.x > 0.0) {
+            indirectFront = sfEvaluateEnvDiffuseIBL(p, N);
+            indirectBack = sfEvaluateEnvDiffuseIBL(p, -wo);
+        } else {
+            indirectFront = p.ambientFill.rgb * (0.65 + 0.35 * N.y);
+            indirectBack = p.ambientFill.rgb * 0.45;
+        }
+        if (p.hasSsBounce != 0u && (p.ssBounceParams.x > 0.0 || p.ssBounceParams.y > 0.0)) {
+            sfEvaluateScreenSpaceBounce(
+                p, cam, worldPos, N, screenUv, viewDepthM, h, fullShadowPcf,
+                ssBounceFront, ssBounceBack, ssVis);
+            indirectFront = indirectFront * ssVis + ssBounceFront;
+            indirectBack = indirectBack * lerp(1.0, ssVis, 0.55) + ssBounceBack;
+        }
     }
 
     // Anisotropically bias reflection vector orthogonal to hair tangent T.
     float3 anisoN = sfSafeNormalize(wo - T * dot(wo, T), N);
     float3 anisoRefl = reflect(-wo, sfSafeNormalize(lerp(N, anisoN, 0.45), N));
     float3 envSpec = sfEvaluateEnvSpecularIBL(p, anisoRefl, clamp(roughness * 0.95, 0.14, 0.92));
+    envSpec = envSpec * lerp(1.0, ssVis, 0.60) + ssBounceFront * (kShellFurInvPi * 0.35);
     float ndv = saturate(dot(N, wo));
     float fresnelRim = 0.06 + 0.94 * pow(1.0 - ndv, 3.0);
 

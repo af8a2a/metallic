@@ -224,6 +224,8 @@ struct ShellFurPassParams
     ShellFurSampled3D lumenGiAmbient;
     ShellFurSampled3D lumenGiDirectional;
     ShellFurSampler lumenGiSampler;
+    ShellFurSampledRGBA ssBouncePyramid;   // Half-res RGBA16F mip chain: rgb=opaqueColor, a=linear viewDepthM (0=sky)
+    ShellFurSampler ssBounceSampler;       // Linear clamp sampler for SS-FurBounce pyramid
     // Deferred lighting inputs / outputs:
     ShellFurSampledUInt4 furVis0;     // RGBA32Uint: [packedInstanceCluster, packedTriLayer, packedUvBary, packedVariation]
     ShellFurSampledRGBA furVis1;      // RGBA32Sfloat: [worldPos.xyz, shellHeight]
@@ -263,8 +265,10 @@ struct ShellFurPassParams
     ShellFurUInt preExposedHdr;
     ShellFurUInt useIndirectPreCull;
     ShellFurUInt hybridCoreBlend;  // 0 = pure Alpha-Blend, 1 = Hybrid Deferred-Core + Alpha-Tip
-    ShellFurUInt preCullPad1;
-    ShellFurUInt preCullPad2;
+    ShellFurUInt hasSsBounce;      // 1 when ssBouncePyramid is populated for screen-space color bounce & contact AO
+    ShellFurUInt ssBounceMipCount; // Mip count of ssBouncePyramid
+    ShellFurUInt ssBouncePad0;
+    ShellFurUInt ssBouncePad1;
     SHELLFUR_UINT4(hzbSizeMipCount); // x: hzbMip0W, y: hzbMip0H, z: mipCount, w: reserved
     SHELLFUR_FLOAT4(jitter);       // xy: current pixel jitter, zw: previous pixel jitter
     SHELLFUR_FLOAT4(envParams);    // x: envIntensity, y: envRotationRadians, z: specularScale, w: keyLightIntensity
@@ -272,6 +276,29 @@ struct ShellFurPassParams
     SHELLFUR_FLOAT4(lumenGiParams);// x: textureDepth, y: lumenGiIntensity, z: alphaScale, w: hybridCoreAlphaThreshold
     SHELLFUR_FLOAT4(keyLightDir);  // xyz: fallback key light dir, w: fallback intensity
     SHELLFUR_FLOAT4(ambientFill);  // rgb: fallback ambient fill, w: historyValid
+    SHELLFUR_FLOAT4(ssBounceParams); // x: bounceStrength, y: contactAoStrength, z: worldRadiusM, w: maxRadianceClamp
+};
+
+// Compact parameter block for half-res RGBA16F opaqueColor + linearDepth mip pyramid (SS-FurBounce).
+#ifdef __cplusplus
+struct alignas(16) ShellFurBounceBuildParams
+#else
+struct ShellFurBounceBuildParams
+#endif
+{
+    ShellFurCameraBuffer camera;
+    ShellFurSampledRGBA srcColor;
+    ShellFurSampledDepth srcDepth;
+    ShellFurStorageRGBA dstMip;
+    ShellFurUInt mipLevel;
+    ShellFurUInt srcWidth;
+    ShellFurUInt srcHeight;
+    ShellFurUInt dstWidth;
+    ShellFurUInt dstHeight;
+    float maxRadiance;
+    ShellFurUInt pad0;
+    ShellFurUInt pad1;
+    ShellFurUInt pad2;
 };
 
 // Compact parameter block for previous-frame Reversed-Z min-depth HZB pyramid generation.
@@ -374,8 +401,9 @@ struct ShellFurVSMShadowParams
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550eull;
+inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550full;
 inline constexpr uint64_t kShellFurHzbABI = 0x5348454c4c485a01ull;
+inline constexpr uint64_t kShellFurBounceABI = 0x5348454c4c424e01ull;
 inline constexpr uint64_t kShellFurOverdrawABI = 0x5348454c4c4f5602ull;
 inline constexpr uint64_t kShellFurPreCullABI = 0x5348454c4c504304ull;
 inline constexpr uint64_t kShellFurVsmShadowABI = 0x5348454c4c565301ull;
