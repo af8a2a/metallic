@@ -1,0 +1,70 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+is_working_python3() {
+    [ -n "${1:-}" ] || return 1
+    "$1" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' < /dev/null >/dev/null 2>&1
+}
+
+resolve_python3() {
+    for candidate in \
+        "$REPO_ROOT/.venv/Scripts/python.exe" \
+        "$REPO_ROOT/.venv/bin/python3" \
+        "$REPO_ROOT/.venv/bin/python"
+    do
+        if [ -f "$candidate" ] && is_working_python3 "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+
+    for cmd in python3 python; do
+        old_ifs=$IFS
+        set -f
+        IFS=:
+        for dir in $PATH; do
+            IFS=$old_ifs
+            set +f
+            [ -n "$dir" ] || dir="."
+            for candidate in "$dir/$cmd" "$dir/$cmd.exe"; do
+                if [ -f "$candidate" ] && is_working_python3 "$candidate"; then
+                    printf '%s\n' "$candidate"
+                    return 0
+                fi
+            done
+            set -f
+            IFS=:
+        done
+        IFS=$old_ifs
+        set +f
+    done
+
+    if command -v py >/dev/null 2>&1; then
+        candidate=$(py -3 -c 'import sys; print(sys.executable)' < /dev/null 2>/dev/null | tr -d '\r') || candidate=""
+        if [ -n "$candidate" ] && is_working_python3 "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+
+    if command -v uv >/dev/null 2>&1; then
+        candidate=$(uv python find --no-python-downloads < /dev/null 2>/dev/null | tr -d '\r') || candidate=""
+        if [ -n "$candidate" ] && is_working_python3 "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+if ! PYTHON_CMD=$(resolve_python3); then
+    printf >&2 "ERROR: A working Python 3 interpreter is required.\n"
+    printf >&2 "Hint: ensure python3/python is on PATH (not the Windows Store stub), create .venv, or install Python via uv.\n"
+    exit 1
+fi
+
+exec "$PYTHON_CMD" "$@"

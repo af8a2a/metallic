@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -B ../Tools/RunCIStaticAudits.py --root .. --hook-stdin --hook-format antigravity",
+            "command": "\"../Tools/RunPython3\" -B ../Tools/RunCIStaticAudits.py --root .. --hook-stdin --hook-format antigravity",
             "timeout": 15
           }
         ]

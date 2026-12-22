@@ -5,7 +5,10 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -77,6 +80,123 @@ class CIStaticAuditsTests(unittest.TestCase):
             self.assertNotIn(b"\r\n", raw, f".githooks/{hook_name} must use LF line endings")
             self.assertIn(f'git lfs {hook_name} "$@"', raw.decode("utf-8"))
 
+    def test_pre_push_hook_skips_broken_python_stubs_and_falls_back_cleanly(self):
+        sh_exe = None
+        if os.name == "nt":
+            git_exe = shutil.which("git")
+            if git_exe:
+                git_root = Path(git_exe).resolve().parent.parent
+                for rel in ("bin/sh.exe", "usr/bin/sh.exe"):
+                    candidate = git_root / rel
+                    if candidate.is_file():
+                        sh_exe = str(candidate)
+                        break
+        if sh_exe is None:
+            sh_exe = shutil.which("sh")
+        if sh_exe is None:
+            self.skipTest("POSIX sh not available")
+
+        def write_exec(path: Path, content: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.encode("utf-8"))
+            path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        def run_hook(bin_dir: Path, ref_line: str) -> subprocess.CompletedProcess[str]:
+            wrapper = (
+                'BIN_DIR="$1"; shift; '
+                'if command -v cygpath >/dev/null 2>&1; then BIN_DIR=$(cygpath -u "$BIN_DIR"); fi; '
+                'PATH="$BIN_DIR:$PATH"; export PATH; '
+                'exec sh "$@"'
+            )
+            return subprocess.run(
+                [
+                    sh_exe,
+                    "-c",
+                    wrapper,
+                    "pre-push-test",
+                    str(bin_dir),
+                    (ROOT / ".githooks/pre-push").as_posix(),
+                    "origin",
+                    "https://example.invalid/repo.git",
+                ],
+                input=ref_line,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            repo = tmp_path / "repo"
+            bin_dir = tmp_path / "bin"
+            audit_log = tmp_path / "audit.log"
+            lfs_log = tmp_path / "lfs.log"
+
+            # Simulate broken Windows Store python3/python app execution alias stubs on PATH.
+            stub_script = (
+                "#!/bin/sh\n"
+                'printf >&2 "Python was not found; run without arguments to install from the Microsoft Store.\\n"\n'
+                "exit 9009\n"
+            )
+            write_exec(bin_dir / "python3", stub_script)
+            write_exec(bin_dir / "python", stub_script)
+
+            # Fake git + git-lfs so the hook runs offline without touching any remote.
+            write_exec(
+                bin_dir / "git",
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = "rev-parse" ] && [ "${2:-}" = "--show-toplevel" ]; then\n'
+                f'    printf "%s\\n" "{repo.as_posix()}"\n'
+                "    exit 0\n"
+                "fi\n"
+                'if [ "${1:-}" = "lfs" ] && [ "${2:-}" = "pre-push" ]; then\n'
+                "    shift 2\n"
+                f'    printf "ARGS:%s\\n" "$*" > "{lfs_log.as_posix()}"\n'
+                f'    cat >> "{lfs_log.as_posix()}"\n'
+                "    exit 0\n"
+                "fi\n"
+                "exit 1\n",
+            )
+            write_exec(bin_dir / "git-lfs", "#!/bin/sh\nexit 0\n")
+
+            real_python = Path(sys.executable).resolve().as_posix()
+            venv_python = repo / ".venv/bin/python3"
+            write_exec(venv_python, f'#!/bin/sh\nexec "{real_python}" "$@"\n')
+            (repo / "Tools").mkdir(parents=True, exist_ok=True)
+            (repo / "Tools/RunCIStaticAudits.py").write_text(
+                "import pathlib, sys\n"
+                f"pathlib.Path({audit_log.as_posix()!r}).write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+
+            ref_line = "refs/heads/modernization 1111111 refs/heads/modernization 0000000\n"
+
+            # Case 1: broken python3/python stubs on PATH fall back to repo-local .venv.
+            completed = run_hook(bin_dir, ref_line)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(audit_log.read_text(encoding="utf-8"), f"--root {repo.as_posix()}")
+            lfs_output = lfs_log.read_text(encoding="utf-8")
+            self.assertIn("ARGS:origin https://example.invalid/repo.git", lfs_output)
+            self.assertIn(ref_line.strip(), lfs_output)
+
+            # Case 2: without .venv and with broken stubs, fall back to uv-managed Python.
+            venv_python.unlink()
+            audit_log.unlink()
+            lfs_log.unlink()
+            write_exec(
+                bin_dir / "uv",
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = "python" ] && [ "${2:-}" = "find" ]; then\n'
+                f'    printf "%s\\r\\n" "{real_python}"\n'
+                "    exit 0\n"
+                "fi\n"
+                "exit 1\n",
+            )
+            completed = run_hook(bin_dir, ref_line)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(audit_log.read_text(encoding="utf-8"), f"--root {repo.as_posix()}")
+            self.assertIn(ref_line.strip(), lfs_log.read_text(encoding="utf-8"))
+
     def test_antigravity_hook_and_agents_guideline_contracts(self):
         hooks_doc = json.loads((ROOT / ".agents/hooks.json").read_text(encoding="utf-8"))
         self.assertIn("ci-static-lint", hooks_doc)
@@ -86,12 +206,168 @@ class CIStaticAuditsTests(unittest.TestCase):
         self.assertRegex("edit_file", matcher)
         self.assertRegex("write_file", matcher)
         command = post_tool[0]["hooks"][0]["command"]
+        self.assertIn("../Tools/RunPython3", command)
+        self.assertNotRegex(command, r"^\s*python(?:3)?\b")
         self.assertIn("../Tools/RunCIStaticAudits.py", command)
         self.assertIn("--hook-stdin", command)
         self.assertIn("--hook-format antigravity", command)
 
+        run_python_sh = (ROOT / "Tools/RunPython3").read_bytes()
+        self.assertNotIn(b"\r\n", run_python_sh, "Tools/RunPython3 must use LF line endings")
+        self.assertTrue((ROOT / "Tools/RunPython3.cmd").is_file())
+
         agents_md = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("Tools/RunCIStaticAudits.py --changed", agents_md)
+
+    def test_run_python3_wrapper_skips_broken_python_stubs_and_falls_back_cleanly(self):
+        payload = '{"probe":"stdin-intact"}\n'
+
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp).resolve()
+                repo = tmp_path / "repo"
+                tools_dir = repo / "Tools"
+                agents_dir = repo / ".agents"
+                stub_bin = tmp_path / "stub_bin"
+                uv_bin = tmp_path / "uv_bin"
+                tools_dir.mkdir(parents=True, exist_ok=True)
+                agents_dir.mkdir(parents=True, exist_ok=True)
+                stub_bin.mkdir(parents=True, exist_ok=True)
+                uv_bin.mkdir(parents=True, exist_ok=True)
+
+                shutil.copyfile(ROOT / "Tools/RunPython3.cmd", tools_dir / "RunPython3.cmd")
+                (tools_dir / "EchoHook.py").write_text(
+                    "import json, sys\n"
+                    "data = json.loads(sys.stdin.read())\n"
+                    "print(json.dumps({'argv': sys.argv[1:], 'probe': data['probe']}))\n",
+                    encoding="utf-8",
+                )
+
+                stub_cmd = (
+                    "@echo off\r\n"
+                    ">&2 echo Python was not found; run without arguments to install from the Microsoft Store.\r\n"
+                    "exit /b 9009\r\n"
+                )
+                (stub_bin / "python3.cmd").write_bytes(stub_cmd.encode("utf-8"))
+                (stub_bin / "python.cmd").write_bytes(stub_cmd.encode("utf-8"))
+
+                real_python = Path(sys.executable).resolve()
+                system_root = os.environ.get("SystemRoot", r"C:\Windows")
+                base_sys_path = os.pathsep.join([
+                    str(Path(system_root) / "System32"),
+                    system_root,
+                ])
+
+                # Case 1: broken python3/python stubs first on PATH -> fall back to real python later on PATH.
+                env_path_fallback = os.environ.copy()
+                env_path_fallback["PATH"] = os.pathsep.join([
+                    str(stub_bin),
+                    str(real_python.parent),
+                    base_sys_path,
+                ])
+                cmd = '"../Tools/RunPython3" -B ../Tools/EchoHook.py --ok'
+                completed = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=agents_dir,
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    env=env_path_fallback,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(json.loads(completed.stdout), {"argv": ["--ok"], "probe": "stdin-intact"})
+
+                # Case 2: broken stubs and no real python on PATH -> fall back to uv python find.
+                uv_cmd = (
+                    "@echo off\r\n"
+                    'if "%~1"=="python" if "%~2"=="find" (\r\n'
+                    f"    echo {real_python}\r\n"
+                    "    exit /b 0\r\n"
+                    ")\r\n"
+                    "exit /b 1\r\n"
+                )
+                (uv_bin / "uv.cmd").write_bytes(uv_cmd.encode("utf-8"))
+                env_uv_fallback = os.environ.copy()
+                env_uv_fallback["PATH"] = os.pathsep.join([
+                    str(stub_bin),
+                    str(uv_bin),
+                    base_sys_path,
+                ])
+                completed = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=agents_dir,
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    env=env_uv_fallback,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(json.loads(completed.stdout), {"argv": ["--ok"], "probe": "stdin-intact"})
+
+        sh_exe = None
+        if os.name == "nt":
+            git_exe = shutil.which("git")
+            if git_exe:
+                git_root = Path(git_exe).resolve().parent.parent
+                for rel in ("bin/sh.exe", "usr/bin/sh.exe"):
+                    candidate = git_root / rel
+                    if candidate.is_file():
+                        sh_exe = str(candidate)
+                        break
+        else:
+            sh_exe = shutil.which("sh")
+
+        if sh_exe is not None:
+            def write_exec(path: Path, content: str) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content.encode("utf-8"))
+                path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp).resolve()
+                repo = tmp_path / "repo"
+                agents_dir = repo / ".agents"
+                bin_dir = tmp_path / "bin"
+                agents_dir.mkdir(parents=True, exist_ok=True)
+
+                write_exec(repo / "Tools/RunPython3", (ROOT / "Tools/RunPython3").read_text(encoding="utf-8"))
+                (repo / "Tools/EchoHook.py").write_text(
+                    "import json, sys\n"
+                    "data = json.loads(sys.stdin.read())\n"
+                    "print(json.dumps({'argv': sys.argv[1:], 'probe': data['probe']}))\n",
+                    encoding="utf-8",
+                )
+                stub_sh = (
+                    "#!/bin/sh\n"
+                    'printf >&2 "Python was not found; run without arguments to install from the Microsoft Store.\\n"\n'
+                    "exit 9009\n"
+                )
+                write_exec(bin_dir / "python3", stub_sh)
+                write_exec(bin_dir / "python", stub_sh)
+
+                real_python = Path(sys.executable).resolve().as_posix()
+                write_exec(repo / ".venv/bin/python3", f'#!/bin/sh\nexec "{real_python}" "$@"\n')
+
+                wrapper = (
+                    'BIN_DIR="$1"; shift; '
+                    'if command -v cygpath >/dev/null 2>&1; then BIN_DIR=$(cygpath -u "$BIN_DIR"); fi; '
+                    'PATH="$BIN_DIR:$PATH"; export PATH; '
+                    'exec sh -c "$1"'
+                )
+                completed = subprocess.run(
+                    [sh_exe, "-c", wrapper, "run-python3-test", str(bin_dir), '"../Tools/RunPython3" -B ../Tools/EchoHook.py --ok'],
+                    cwd=agents_dir,
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(json.loads(completed.stdout), {"argv": ["--ok"], "probe": "stdin-intact"})
 
     def test_runner_builds_all_six_ci_audit_commands(self):
         commands = RUNNER.build_audit_commands(ROOT, "cmake", sys.executable)
@@ -241,6 +517,8 @@ class CIStaticAuditsTests(unittest.TestCase):
             self.assertIn("MeshletTlasMask", stderr.getvalue())
 
     def test_cli_hook_command_executes_from_agents_directory(self):
+        hooks_doc = json.loads((ROOT / ".agents/hooks.json").read_text(encoding="utf-8"))
+        hook_command = hooks_doc["ci-static-lint"]["PostToolUse"][0]["hooks"][0]["command"]
         target = ROOT / "Source/Runtime/Render/Streamer/MeshletStreamRuntime.h"
         self.assertTrue(target.is_file())
         payload = json.dumps({
@@ -251,7 +529,8 @@ class CIStaticAuditsTests(unittest.TestCase):
             },
         })
         completed = subprocess.run(
-            [sys.executable, "-B", "../Tools/RunCIStaticAudits.py", "--root", "..", "--hook-stdin", "--hook-format", "antigravity"],
+            hook_command,
+            shell=True,
             cwd=ROOT / ".agents",
             input=payload,
             capture_output=True,
