@@ -131,6 +131,10 @@ public:
             fur.enableProxySimplification = true;
             fur.proxyTargetTriangles = 12000u;
             fur.proxyMaxError = 0.02f;
+            fur.guardHairStrength = 0.68f;
+            fur.guardHairDensityRatio = 0.36f;
+            fur.guardHairTipBoost = 0.48f;
+            fur.uvFilterStrength = 0.85f;
             require(doc.setShellFurInstance(fur), "setShellFurInstance failed");
 
             std::string saveMsg;
@@ -158,6 +162,10 @@ public:
                     rf.enableProxySimplification == fur.enableProxySimplification &&
                     rf.proxyTargetTriangles == fur.proxyTargetTriangles &&
                     std::abs(rf.proxyMaxError - fur.proxyMaxError) < 1e-5f &&
+                    std::abs(rf.guardHairStrength - fur.guardHairStrength) < 1e-5f &&
+                    std::abs(rf.guardHairDensityRatio - fur.guardHairDensityRatio) < 1e-5f &&
+                    std::abs(rf.guardHairTipBoost - fur.guardHairTipBoost) < 1e-5f &&
+                    std::abs(rf.uvFilterStrength - fur.uvFilterStrength) < 1e-5f &&
                     rf.lengthDensityMap.generic_string().ends_with("textures/coat_length_density.png") &&
                     rf.combFlowMap.generic_string().ends_with("textures/coat_comb_flow.png") &&
                     rf.colorTintMap.generic_string().ends_with("textures/coat_tiger_albedo.png"),
@@ -366,7 +374,9 @@ public:
 
             auto renderM1Variant = [&](bool attachTextures, bool enableWorldShadows, float lumenGiIntensity,
                                        const char* pngName, std::vector<uint8_t>& outRgba,
-                                       size_t& outTextureCount, double& outMeanLuma) {
+                                       size_t& outTextureCount, double& outMeanLuma,
+                                       bool castFurShadows = true, float guardHairStrength = 0.55f,
+                                       float uvFilterStrength = 1.0f) {
                 std::string log;
                 RenderSampleLoadResult sample;
                 require(loadBuiltInRenderSample("shell-fur-vsm-lumen-lookdev", sample, log),
@@ -382,6 +392,11 @@ public:
                     auto* node = sample.graph.findNode(litNodeName);
                     require(node != nullptr, std::string("Missing graph node ") + litNodeName);
                     node->properties["lumenGiIntensity"] = lumenGiIntensity;
+                }
+                if (auto* sh = sample.graph.findNode("Shadows")) {
+                    sh->properties["castFurShadows"] = castFurShadows;
+                    sh->properties["furShadowShellCount"] = 4;
+                    sh->properties["furShadowDensity"] = 1.35f;
                 }
 
                 if (attachTextures) {
@@ -408,6 +423,10 @@ public:
                     fur.combFlowMap = combMapPath;
                     fur.colorTintMap = colorMapPath;
                     fur.colorMapStrength = 1.0f;
+                    fur.guardHairStrength = guardHairStrength;
+                    fur.guardHairDensityRatio = 0.42f;
+                    fur.guardHairTipBoost = 0.35f;
+                    fur.uvFilterStrength = uvFilterStrength;
                     require(doc.setShellFurInstance(fur), "setShellFurInstance failed for M1 test");
 
                     for (const char* nodeName : {"FurVis", "FurBlend"}) {
@@ -533,10 +552,46 @@ public:
                     "LumenTranslucencyVolume GI did not meaningfully affect fur indirect lighting (meanAbsDiff=" +
                     std::to_string(lumenDiff) + ")");
 
+            // E. World VSM fuzzy Shell-Fur silhouette shadow casting (castFurShadows=true vs false)
+            //    and dual-frequency Undercoat + Guard Hair (guardHairStrength=0.55 vs 0.0).
+            std::vector<uint8_t> noFurVsmShadowRgba;
+            size_t texCountNoFurVsm = 0;
+            double lumaNoFurVsm = 0.0;
+            renderM1Variant(true, true, 1.0f, nullptr,
+                            noFurVsmShadowRgba, texCountNoFurVsm, lumaNoFurVsm,
+                            false, 0.55f, 1.0f);
+            int maxFurShadowDarken = 0;
+            size_t furShadowDarkenedPx = 0;
+            for (size_t i = 0; i + 3 < texturedShadowedRgba.size(); i += 4u) {
+                const int dR = int(noFurVsmShadowRgba[i + 0]) - int(texturedShadowedRgba[i + 0]);
+                const int dG = int(noFurVsmShadowRgba[i + 1]) - int(texturedShadowedRgba[i + 1]);
+                const int dB = int(noFurVsmShadowRgba[i + 2]) - int(texturedShadowedRgba[i + 2]);
+                const int darken = std::max({dR, dG, dB});
+                maxFurShadowDarken = std::max(maxFurShadowDarken, darken);
+                if (darken >= 6) { ++furShadowDarkenedPx; }
+            }
+            require(maxFurShadowDarken >= 10 && furShadowDarkenedPx >= 120u,
+                    "World VSM fuzzy Shell-Fur silhouette shadow caster did not visibly darken shadowed pixels (maxDarken=" +
+                    std::to_string(maxFurShadowDarken) + ", darkenedPx=" + std::to_string(furShadowDarkenedPx) + ")");
+
+            std::vector<uint8_t> singleFreqRgba;
+            size_t texCountSingleFreq = 0;
+            double lumaSingleFreq = 0.0;
+            renderM1Variant(true, true, 1.0f, nullptr,
+                            singleFreqRgba, texCountSingleFreq, lumaSingleFreq,
+                            true, 0.0f, 1.0f);
+            const double guardDiff = computeMeanAbsRgbDiff(texturedShadowedRgba, singleFreqRgba);
+            require(guardDiff > 0.0005,
+                    "Dual-frequency Undercoat+Guard Hair did not visibly differentiate fur shading (guardDiff=" +
+                    std::to_string(guardDiff) + ")");
+
             return RHITestResult::pass(
                 "validated Shell-Fur M1 Bindless maps (3 textures, mapDiff=" + std::to_string(mapDiff) +
                 "), World VSM shadows (maxDiff=" + std::to_string(maxVsmChanDiff) +
                 ", shadowedPixels=" + std::to_string(vsmChangedPixels) +
+                "), VSM fuzzy fur caster (maxDarken=" + std::to_string(maxFurShadowDarken) +
+                ", darkenedPx=" + std::to_string(furShadowDarkenedPx) +
+                "), GuardHair(diff=" + std::to_string(guardDiff) +
                 "), and Lumen Translucency GI (lumenDiff=" + std::to_string(lumenDiff) +
                 ", luma=" + std::to_string(lumaTextured) + ")");
         } catch (const std::exception& e) {

@@ -15,6 +15,7 @@ namespace metallic::render {
 using ShellFurUInt = uint32_t;
 #else
 import ShaderCore;
+import VirtualShadowMapCommon;
 import VirtualShadowMapWorld;
 using Metallic;
 using Metallic.Shadow;
@@ -82,7 +83,7 @@ struct ShellFurFinCluster
     SHELLFUR_UINT4(ranges);               // x: firstFinEdge, y: edgeCount (<=16), z: instanceIndex, w: maxLenUnorm16 | (maxCovUnorm16 << 16)
 };
 
-// 368 B per fur instance GPU record.
+// 384 B per fur instance GPU record.
 struct ShellFurInstanceGPU
 {
     SHELLFUR_FLOAT4(worldRow0);
@@ -105,6 +106,7 @@ struct ShellFurInstanceGPU
     SHELLFUR_FLOAT4(tipColorVariation); // rgb: tip color (working linear), w: colorVariation
     SHELLFUR_FLOAT4(shadingParams0);    // x: roughness, y: azimuthalRoughness, z: aoRoot, w: aoPower
     SHELLFUR_FLOAT4(shadingParams1);    // x: selfShadowDensity, y: backscatterStrength, z: colorMapStrength, w: maxDisplacement
+    SHELLFUR_FLOAT4(guardFilterParams); // x: guardHairStrength, y: guardHairDensityRatio, z: guardHairTipBoost, w: uvFilterStrength
     SHELLFUR_UINT4(modeFlags);          // x: shellCount, y: renderMode (0=Deferred,1=Blend), z: shadingModel (0=KKFuzz,1=RTXCR), w: visible
     SHELLFUR_UINT4(ranges);             // x: clusterOffset, y: clusterCount, z: instanceId, w: proxyNormalBiasBits (float, world meters)
     SHELLFUR_UINT4(textureSlots);       // x: lengthDensitySlot, y: combFlowSlot, z: colorTintSlot, w: textureFlags
@@ -148,6 +150,8 @@ using ShellFurCameraBuffer = GPUBufferSpan;
 using ShellFurLightBuffer = GPUBufferSpan;
 using ShellFurFloat4Buffer = GPUBufferSpan;
 using ShellFurWorldShadowBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
+using ShellFurVsmPagesBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
+using ShellFurVsmProjectionsBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
 using ShellFurStatsBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
 using ShellFurStorageRGBA = GPUResourceHandle<ResourceViewKind::StorageImage>;
 using ShellFurStorageUInt4 = GPUResourceHandle<ResourceViewKind::StorageImage>;
@@ -171,6 +175,8 @@ typealias ShellFurCameraBuffer = BufferSpan<ShellFurCamera>;
 typealias ShellFurLightBuffer = BufferSpan<ShellFurSceneLight>;
 typealias ShellFurFloat4Buffer = BufferSpan<float4>;
 typealias ShellFurWorldShadowBuffer = ResourceHandle<StructuredBuffer<VirtualShadowMapWorldFace>>;
+typealias ShellFurVsmPagesBuffer = ResourceHandle<StructuredBuffer<uint4>>;
+typealias ShellFurVsmProjectionsBuffer = ResourceHandle<StructuredBuffer<VirtualShadowMapProjection>>;
 typealias ShellFurStatsBuffer = ResourceHandle<RWStructuredBuffer<uint>>;
 typealias ShellFurStorageRGBA = ResourceHandle<RWTexture2D<float4>>;
 typealias ShellFurStorageUInt4 = ResourceHandle<RWTexture2D<uint4>>;
@@ -337,16 +343,47 @@ struct ShellFurPreCullParams
     SHELLFUR_UINT4(hzbSizeMipCount);   // x: hzbMip0W, y: hzbMip0H, z: mipCount, w: reserved
 };
 
+// Parameter block for casting fuzzy alpha-tested Shell-Fur silhouettes directly into World VSM physical page pool.
 #ifdef __cplusplus
-inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550dull;
+struct alignas(16) ShellFurVSMShadowParams
+#else
+struct ShellFurVSMShadowParams
+#endif
+{
+    ShellFurVertexBuffer vertices;
+    ShellFurIndexBuffer meshletVertices;
+    ShellFurIndexBuffer meshletTriangles;
+    ShellFurClusterBuffer clusters;
+    ShellFurInstanceBuffer instances;
+    ShellFurIndexBuffer furTextureHandles;
+    ShellFurSampler furTextureSampler;
+    ShellFurVsmPagesBuffer vsmPages;             // Structured uint4 virtual-to-physical page table for this VSM face
+    ShellFurVsmProjectionsBuffer vsmProjections; // Structured VirtualShadowMapProjection[clipmapCount + 1]
+    ShellFurUInt clusterCount;
+    ShellFurUInt instanceCount;
+    ShellFurUInt furTextureCount;
+    ShellFurUInt physicalPagesX;
+    ShellFurUInt physicalPagesY;
+    ShellFurUInt clipmapCount;
+    ShellFurUInt pageSize;
+    ShellFurUInt isLocalLight;
+    ShellFurUInt shadowShellCount;
+    float shadowDensityScale;
+    ShellFurUInt pad0;
+    ShellFurUInt pad1;
+};
+
+#ifdef __cplusplus
+inline constexpr uint64_t kShellFurABI = 0x5348454c4c46550eull;
 inline constexpr uint64_t kShellFurHzbABI = 0x5348454c4c485a01ull;
 inline constexpr uint64_t kShellFurOverdrawABI = 0x5348454c4c4f5602ull;
-inline constexpr uint64_t kShellFurPreCullABI = 0x5348454c4c504303ull;
+inline constexpr uint64_t kShellFurPreCullABI = 0x5348454c4c504304ull;
+inline constexpr uint64_t kShellFurVsmShadowABI = 0x5348454c4c565301ull;
 static_assert(sizeof(ShellFurVertex) == 64);
 static_assert(sizeof(ShellFurCluster) == 64);
 static_assert(sizeof(ShellFurFinEdge) == 48);
 static_assert(sizeof(ShellFurFinCluster) == 48);
-static_assert(sizeof(ShellFurInstanceGPU) == 368);
+static_assert(sizeof(ShellFurInstanceGPU) == 384);
 static_assert(sizeof(ShellFurSceneLight) == 80);
 static_assert(sizeof(ShellFurCamera) == 192);
 static_assert(offsetof(ShellFurPassParams, hzbSizeMipCount) % 16 == 0);

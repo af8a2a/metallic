@@ -530,10 +530,22 @@ struct ShellFurDensitySample
     float variation;     // [0..1] per-strand + per-clump random variation
     float clumpDensity;  // [0..1] local clump modulation
     float2 curlSlope;    // local tangent-plane curl direction perturbation
+    float guardWeight;   // [0..1] 0 = dense plush undercoat, 1 = sparse protruding glossy guard hair
 };
 
-// Evaluates strand cross-section using mathematically exact 2x2 quadrant Voronoi (jitter in [0.22, 0.78])
-// with pre-evaluated length/density mask and macro-clump offset (reused across micro-parallax sub-steps).
+// Computes isotropic-clamped UV footprint from screen derivatives so grazing silhouette edges do not over-blur.
+float sfComputeUvFootprint(float2 duvdx, float2 duvdy)
+{
+    float lx = length(duvdx);
+    float ly = length(duvdy);
+    float maxAxis = max(lx, ly);
+    float minAxis = min(lx, ly);
+    float area = sqrt(abs(duvdx.x * duvdy.y - duvdx.y * duvdy.x));
+    return min(maxAxis, max(area * 1.45, minAxis * 1.55));
+}
+
+// Evaluates dual-frequency Undercoat + Guard Hair strand cross-section using exact 2x2 quadrant Voronoi
+// with band-limited UV-derivative (ddx/ddy) analytical anti-flicker filtering.
 ShellFurDensitySample sfSampleStrandCrossSection(
     ShellFurInstanceGPU inst,
     float2 uv,
@@ -545,7 +557,8 @@ ShellFurDensitySample sfSampleStrandCrossSection(
     float coverageMask,
     float2 clumpUvOffset,
     float3 clumpRand,
-    float clumpDensity)
+    float clumpDensity,
+    float absNdv = 1.0)
 {
     ShellFurDensitySample s;
     s.coverage = 0.0;
@@ -553,6 +566,7 @@ ShellFurDensitySample sfSampleStrandCrossSection(
     s.variation = 0.5;
     s.clumpDensity = clumpDensity;
     s.curlSlope = float2(0.0, 0.0);
+    s.guardWeight = 0.0;
 
     if (h > lenScale + 0.02) {
         return s;
@@ -562,6 +576,9 @@ ShellFurDensitySample sfSampleStrandCrossSection(
     float taperPower = max(inst.shellParams1.x, 0.15);
     float clumpStrength = saturate(inst.shellParams1.z);
     float curlFreq = inst.shellParams2.x;
+    float guardStr = saturate(inst.guardFilterParams.x);
+    float guardFreqRatio = clamp(inst.guardFilterParams.y, 0.15, 0.85);
+    float uvFilterStr = clamp(inst.guardFilterParams.w, 0.0, 2.0);
 
     // 1. Apply pre-computed macro clump pull + helical micro-curl offset along height.
     float2 clumpedUv = uv + clumpUvOffset * (clumpStrength * (h * h) * 0.24);
@@ -569,51 +586,148 @@ ShellFurDensitySample sfSampleStrandCrossSection(
     float sCurl, cCurl;
     sincos(curlPhase, sCurl, cCurl);
     float2 strandUv = clumpedUv + float2(cCurl, sCurl) * (curlAmp * 1.35 * h);
-    s.curlSlope = float2(-sCurl, cCurl) * (curlAmp * curlFreq);
-
-    // 2. Exact 2x2 quadrant Voronoi strand cross-section (jitter in [0.22, 0.78] guarantees nearest site in 2x2).
-    float2 grid = strandUv * strandDensity;
-    int2 gBase = int2(floor(grid));
-    float2 gFrac = frac(grid);
-    int2 qDir = int2(gFrac.x < 0.5 ? -1 : 1, gFrac.y < 0.5 ? -1 : 1);
-    int2 offsets[4] = { int2(0, 0), int2(qDir.x, 0), int2(0, qDir.y), qDir };
-
-    float minDist2 = 1e9;
-    int2 bestCell = gBase;
-    [unroll] for (uint k = 0u; k < 4u; ++k) {
-        int2 nOff = offsets[k];
-        int2 cell = gBase + nOff;
-        float2 cellPos = sfHash22(cell) * 0.56 + 0.22;
-        float2 dVec = float2(nOff) + cellPos - gFrac;
-        float d2 = dot(dVec, dVec);
-        if (d2 < minDist2) {
-            minDist2 = d2;
-            bestCell = cell;
-        }
-    }
-    float3 bestRand = sfHash23(bestCell);
-
-    float dist = sqrt(minDist2);
-    // Natural length distribution modulated by per-texel lengthDensityMap.r.
-    float clumpLenMod = lerp(1.0, 0.72 + 0.28 * clumpRand.y, clumpStrength);
-    float strandH = clamp(lerp(0.35, 1.0, pow(bestRand.x, 0.68)) * clumpLenMod * lenScale, 0.04, 1.0);
-    s.strandHeight = strandH;
-    s.variation = saturate(lerp(bestRand.y, clumpRand.z, 0.45));
+    float2 rawCurlSlope = float2(-sCurl, cCurl) * (curlAmp * curlFreq);
 
     // Dense undercoat base layer scales with local lenScale & coverageMask so bald spots cleanly expose base skin.
     float undercoatTop = 0.24 * lenScale;
     float undercoatFill = (lenScale > 0.08) ? smoothstep(undercoatTop, undercoatTop * 0.18, h) * coverageMask : 0.0;
-    if (h >= strandH && undercoatFill <= 0.001) {
-        s.coverage = 0.0;
-        return s;
+
+    // 2. High-frequency Undercoat 2x2 quadrant Voronoi + UV-derivative band-limited anti-flicker filter.
+    float ucCellFootprint = uvFootprint * strandDensity * uvFilterStr;
+    float ucFilterT = (uvFilterStr > 1e-4) ? smoothstep(0.38, 1.85, ucCellFootprint) : 0.0;
+    float clumpLenMod = lerp(1.0, 0.72 + 0.28 * clumpRand.y, clumpStrength);
+    float ucHeightCap = lerp(1.0, 0.80, guardStr);
+    float ucBaseRadius = clamp(baseRadius * lerp(1.0, 1.06, guardStr), 0.05, 0.96);
+
+    float ucCov = 0.0;
+    float ucStrandH = 0.0;
+    float ucVar = 0.5;
+    if (ucFilterT < 0.995) {
+        float2 grid = strandUv * strandDensity;
+        int2 gBase = int2(floor(grid));
+        float2 gFrac = frac(grid);
+        int2 qDir = int2(gFrac.x < 0.5 ? -1 : 1, gFrac.y < 0.5 ? -1 : 1);
+        int2 offsets[4] = { int2(0, 0), int2(qDir.x, 0), int2(0, qDir.y), qDir };
+
+        float minDist2 = 1e9;
+        int2 bestCell = gBase;
+        [unroll] for (uint k = 0u; k < 4u; ++k) {
+            int2 nOff = offsets[k];
+            int2 cell = gBase + nOff;
+            float2 cellPos = sfHash22(cell) * 0.56 + 0.22;
+            float2 dVec = float2(nOff) + cellPos - gFrac;
+            float d2 = dot(dVec, dVec);
+            if (d2 < minDist2) {
+                minDist2 = d2;
+                bestCell = cell;
+            }
+        }
+        float3 bestRand = sfHash23(bestCell);
+        float dist = sqrt(minDist2);
+        ucStrandH = clamp(lerp(0.34, ucHeightCap, pow(bestRand.x, 0.68)) * clumpLenMod * lenScale, 0.04, 1.0);
+        ucVar = saturate(lerp(bestRand.y, clumpRand.z, 0.45));
+        if (h < ucStrandH) {
+            float relH = saturate(h / max(ucStrandH, 1e-4));
+            float radius = ucBaseRadius * pow(saturate(1.0 - relH), taperPower);
+            float aaWidth = clamp(uvFootprint * strandDensity * 0.55, 0.04, 0.32);
+            ucCov = smoothstep(radius + aaWidth, max(radius - aaWidth, 0.0), dist) * coverageMask;
+        }
+    }
+    if (ucFilterT > 0.005) {
+        // Energy-conserving analytical area-averaged Voronoi coverage above Nyquist frequency (prevents distant sparkle/moire).
+        // Accounts for grazing cylinder side-profile optical depth (1/N.V) so mid-far silhouettes fill seamlessly to fins.
+        float ucMaxH = clamp(ucHeightCap * clumpLenMod * lenScale, 0.04, 1.0);
+        float ucMinH = clamp(0.34 * clumpLenMod * lenScale, 0.03, ucMaxH);
+        float normAboveMin = saturate((h - ucMinH) / max(ucMaxH - ucMinH, 1e-4));
+        float survFrac = (h < ucMaxH) ? saturate(1.0 - pow(normAboveMin, 1.0 / 0.68)) : 0.0;
+        float relHAvg = saturate(h / max(ucMaxH * 0.90, 1e-4));
+        float avgRad = ucBaseRadius * pow(saturate(1.0 - relHAvg), taperPower);
+        float effRad = avgRad + 0.095 * saturate(1.0 - relHAvg * 0.85);
+        float grazingOpticalBoost = lerp(3.4, 1.0, smoothstep(0.08, 0.58, absNdv));
+        float opticalDepth = 3.14159265 * effRad * effRad * survFrac * grazingOpticalBoost * 1.45;
+        float avgAreaCov = saturate(1.0 - exp(-opticalDepth)) * coverageMask;
+        ucCov = lerp(ucCov, avgAreaCov, ucFilterT);
+        ucVar = lerp(ucVar, 0.5, ucFilterT * 0.85);
+        ucStrandH = max(ucStrandH, ucMaxH * 0.85);
+    }
+    float2 ucCurlSlope = rawCurlSlope * (1.0 - ucFilterT * 0.85);
+
+    // 3. Low-frequency sparse protruding Guard Hairs (longer, sleeker, tighter specular & sunlit rim halo).
+    float gCov = 0.0;
+    float gStrandH = 0.0;
+    float gVar = 0.5;
+    float gFilterWeight = 1.0;
+    float2 gCurlSlope = float2(0.0, 0.0);
+    if (guardStr > 0.001 && h > undercoatTop * 0.25) {
+        float guardDensity = max(strandDensity * guardFreqRatio, 1.0);
+        // Guard hairs are stiffer than undercoat: gentler clump pull & micro-curl, irrational phase offset to avoid alignment.
+        float2 gClumpedUv = uv + clumpUvOffset * (clumpStrength * (h * h) * 0.16);
+        float2 gStrandUv = gClumpedUv + float2(cCurl, sCurl) * (curlAmp * 0.95 * h);
+        float gCellFootprint = uvFootprint * guardDensity * uvFilterStr;
+        float gFilterT = (uvFilterStr > 1e-4) ? smoothstep(0.38, 1.85, gCellFootprint) : 0.0;
+        float spawnProb = lerp(0.22, 0.52, guardStr);
+        float gBaseRadius = clamp(baseRadius * 0.82, 0.04, 0.90);
+
+        if (gFilterT < 0.995) {
+            float2 gGrid = gStrandUv * guardDensity + float2(17.31, 43.87);
+            int2 gb = int2(floor(gGrid));
+            float2 gf = frac(gGrid);
+            int2 gq = int2(gf.x < 0.5 ? -1 : 1, gf.y < 0.5 ? -1 : 1);
+            int2 goff[4] = { int2(0, 0), int2(gq.x, 0), int2(0, gq.y), gq };
+
+            float gMinD2 = 1e9;
+            int2 gBest = gb;
+            [unroll] for (uint k = 0u; k < 4u; ++k) {
+                int2 nOff = goff[k];
+                int2 cell = gb + nOff;
+                float2 cellPos = sfHash22(cell + int2(71, 137)) * 0.56 + 0.22;
+                float2 dVec = float2(nOff) + cellPos - gf;
+                float d2 = dot(dVec, dVec);
+                if (d2 < gMinD2) {
+                    gMinD2 = d2;
+                    gBest = cell;
+                }
+            }
+            float3 gRand = sfHash23(gBest + int2(71, 137));
+            if (gRand.z < spawnProb) {
+                float gDist = sqrt(gMinD2);
+                gStrandH = clamp(lerp(0.68, 1.0, pow(gRand.x, 0.52)) * clumpLenMod * lenScale, 0.10, 1.0);
+                gVar = saturate(lerp(gRand.y, clumpRand.z, 0.35));
+                if (h < gStrandH) {
+                    float gRelH = saturate(h / max(gStrandH, 1e-4));
+                    float gRad = gBaseRadius * pow(saturate(1.0 - gRelH), taperPower * 0.78);
+                    float gAa = clamp(uvFootprint * guardDensity * 0.55, 0.035, 0.30);
+                    gCov = smoothstep(gRad + gAa, max(gRad - gAa, 0.0), gDist) * coverageMask * guardStr;
+                }
+            }
+        }
+        if (gFilterT > 0.005) {
+            float gMaxH = clamp(clumpLenMod * lenScale, 0.10, 1.0);
+            float gMinH = clamp(0.68 * clumpLenMod * lenScale, 0.08, gMaxH);
+            float gNorm = saturate((h - gMinH) / max(gMaxH - gMinH, 1e-4));
+            float gSurv = (h < gMaxH) ? (spawnProb * saturate(1.0 - pow(gNorm, 1.0 / 0.52))) : 0.0;
+            float gRelAvg = saturate(h / max(gMaxH * 0.92, 1e-4));
+            float gAvgRad = gBaseRadius * pow(saturate(1.0 - gRelAvg), taperPower * 0.78);
+            float gEffRad = gAvgRad + 0.075 * saturate(1.0 - gRelAvg * 0.85);
+            float gGrazingBoost = lerp(2.8, 1.0, smoothstep(0.08, 0.58, absNdv));
+            float gOptDepth = 3.14159265 * gEffRad * gEffRad * gSurv * gGrazingBoost * 1.25;
+            float gAvgCov = saturate(1.0 - exp(-gOptDepth)) * coverageMask * guardStr;
+            gCov = lerp(gCov, gAvgCov, gFilterT);
+            gVar = lerp(gVar, 0.55, gFilterT * 0.85);
+            gStrandH = max(gStrandH, gMaxH);
+        }
+        gFilterWeight = lerp(1.0, spawnProb, gFilterT);
+        gCurlSlope = rawCurlSlope * (0.70 * (1.0 - gFilterT * 0.85));
     }
 
-    // Tapered conical hair cross-section with derivative-driven AA band.
-    float relH = saturate(h / max(strandH, 1e-4));
-    float radius = baseRadius * pow(saturate(1.0 - relH), taperPower);
-    float aaWidth = clamp(uvFootprint * strandDensity * 0.55, 0.04, 0.26);
-    float strandCov = (h < strandH) ? smoothstep(radius + aaWidth, max(radius - aaWidth, 0.0), dist) * coverageMask : 0.0;
-    s.coverage = max(strandCov, undercoatFill);
+    float totalStrandCov = max(ucCov, gCov);
+    s.coverage = max(totalStrandCov, undercoatFill);
+    s.strandHeight = max(ucStrandH, gStrandH);
+    s.guardWeight = (totalStrandCov > 1e-4)
+        ? saturate((gCov * gFilterWeight) / max(gCov + ucCov * 0.70, 1e-4))
+        : 0.0;
+    s.variation = lerp(ucVar, gVar, s.guardWeight);
+    s.curlSlope = lerp(ucCurlSlope, gCurlSlope, s.guardWeight);
     return s;
 }
 
@@ -660,6 +774,7 @@ ShellFurDensitySample sfSampleFurDensity(ShellFurPassParams p, ShellFurInstanceG
     s.variation = 0.5;
     s.clumpDensity = 1.0;
     s.curlSlope = float2(0.0, 0.0);
+    s.guardWeight = 0.0;
 
     float4 ldMask = sfSampleLengthDensityMap(p, inst, uv);
     float lenScale = saturate(ldMask.r);
@@ -711,6 +826,7 @@ ShellFurDensitySample sfSampleFurWithMicroParallax(
     emptySample.variation = 0.5;
     emptySample.clumpDensity = 1.0;
     emptySample.curlSlope = float2(0.0, 0.0);
+    emptySample.guardWeight = 0.0;
 
     float4 ldMask = sfSampleLengthDensityMap(p, inst, baseUv);
     float lenScale = saturate(ldMask.r);
@@ -738,12 +854,12 @@ ShellFurDensitySample sfSampleFurWithMicroParallax(
     float clumpDensity;
     sfEvaluateMacroClump(inst, baseUv, clumpUvOffset, clumpRand, clumpDensity);
 
+    float absNdv = abs(dot(normalW, viewDirW));
     ShellFurDensitySample best = sfSampleStrandCrossSection(
         inst, baseUv, h, uvFootprint, lenScale, baseRadius, curlAmp, coverageMask,
-        clumpUvOffset, clumpRand, clumpDensity);
+        clumpUvOffset, clumpRand, clumpDensity, absNdv);
 
     int maxSteps = clamp(int(round(inst.shellParams2.z)), 0, 4);
-    float absNdv = abs(dot(normalW, viewDirW));
     int steps = (absNdv >= 0.72) ? 0 : ((absNdv >= 0.45) ? min(maxSteps, 1) : maxSteps);
     if (steps <= 0 || best.coverage > 0.92) {
         return best;
@@ -761,7 +877,7 @@ ShellFurDensitySample sfSampleFurWithMicroParallax(
         float2 subUv = baseUv - uvPerUnitH * (fracStep * dh);
         ShellFurDensitySample cand = sfSampleStrandCrossSection(
             inst, subUv, subH, uvFootprint, lenScale, baseRadius, curlAmp, coverageMask,
-            clumpUvOffset, clumpRand, clumpDensity);
+            clumpUvOffset, clumpRand, clumpDensity, absNdv);
         if (cand.coverage > best.coverage) {
             best = cand;
             outHitHeight = subH;
@@ -959,7 +1075,8 @@ float3 sfEvaluateShading(
     float h,
     float strandVariation,
     float2 screenUv,
-    float viewDepthM)
+    float viewDepthM,
+    float guardWeight = 0.0)
 {
     ShellFurCamera cam = p.camera.load(0);
     float3 wo = sfSafeNormalize(cam.eyeNear.xyz - worldPos, float3(0.0, 0.0, 1.0));
@@ -978,10 +1095,18 @@ float3 sfEvaluateShading(
     float varScale = 1.0 + (strandVariation * 2.0 - 1.0) * inst.tipColorVariation.w;
     float3 albedo = max(baseAlbedo * varScale, float3(0.005));
 
-    float roughness = clamp(inst.shadingParams0.x, 0.06, 0.95);
-    float azRoughness = clamp(inst.shadingParams0.y, 0.08, 0.95);
+    // Dual-frequency Undercoat vs Guard Hair optical differentiation:
+    // protruding guard hairs catch brighter warm tip sheen, tighter glossy cuticle specular, and stronger backlit halo.
+    float gW = saturate(guardWeight);
+    float guardStr = saturate(inst.guardFilterParams.x);
+    float guardTipSheen = gW * saturate(inst.guardFilterParams.z) * smoothstep(0.22, 0.95, h);
+    albedo = lerp(albedo, min(albedo * 1.18 + float3(0.024, 0.019, 0.012), float3(0.98)), guardTipSheen);
+
+    float baseRough = clamp(inst.shadingParams0.x * lerp(1.0, 1.06, guardStr), 0.06, 0.95);
+    float roughness = clamp(lerp(baseRough, max(inst.shadingParams0.x * 0.65, 0.08), gW), 0.06, 0.95);
+    float azRoughness = clamp(lerp(inst.shadingParams0.y, max(inst.shadingParams0.y * 0.78, 0.08), gW), 0.08, 0.95);
     float aoHeight = lerp(inst.shadingParams0.z, 1.0, pow(saturate(h), max(inst.shadingParams0.w, 0.1)));
-    float backscatter = inst.shadingParams1.y;
+    float backscatter = inst.shadingParams1.y * lerp(0.94, 1.48, gW);
     uint shadingModel = inst.modeFlags.z;
 
     if (p.debugView == 1u) {
@@ -1104,7 +1229,7 @@ float3 sfEvaluateShading(
     float3 indirectRadiance =
         multiScatterAlbedo * kShellFurInvPi * indirectFront * (1.35 * aoHeight) +
         albedo * kShellFurInvPi * indirectBack * (0.45 * backscatter * (0.25 + 0.75 * h) * aoHeight) +
-        envSpec * sheenTint * (0.22 + 0.55 * fresnelRim) * lerp(0.5, 1.0, h) * aoHeight;
+        envSpec * sheenTint * (0.22 + 0.55 * fresnelRim) * lerp(1.0, 1.32, gW) * lerp(0.5, 1.0, h) * aoHeight;
 
     return max(directRadiance + indirectRadiance, float3(0.0));
 }

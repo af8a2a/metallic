@@ -1463,6 +1463,10 @@ bool loadShellFurs(Scene& scene, const nlohmann::json& values, const std::filesy
             !readFloat(value, "lodFullScreenPixels", fur.lodFullScreenPixels) ||
             !readFloat(value, "lodCullScreenPixels", fur.lodCullScreenPixels) ||
             !readFloat(value, "proxyMaxError", fur.proxyMaxError) ||
+            !readFloat(value, "guardHairStrength", fur.guardHairStrength) ||
+            !readFloat(value, "guardHairDensityRatio", fur.guardHairDensityRatio) ||
+            !readFloat(value, "guardHairTipBoost", fur.guardHairTipBoost) ||
+            !readFloat(value, "uvFilterStrength", fur.uvFilterStrength) ||
             !readPath(value, "lengthDensityMap", fur.lengthDensityMap) ||
             !readPath(value, "combFlowMap", fur.combFlowMap) ||
             !readPath(value, "colorTintMap", fur.colorTintMap)) {
@@ -1552,6 +1556,10 @@ nlohmann::json serializeShellFurs(const Scene& scene, const std::filesystem::pat
             {"enableProxySimplification", fur.enableProxySimplification},
             {"proxyTargetTriangles", fur.proxyTargetTriangles},
             {"proxyMaxError", fur.proxyMaxError},
+            {"guardHairStrength", fur.guardHairStrength},
+            {"guardHairDensityRatio", fur.guardHairDensityRatio},
+            {"guardHairTipBoost", fur.guardHairTipBoost},
+            {"uvFilterStrength", fur.uvFilterStrength},
             {"visible", fur.visible},
         };
         if (!fur.name.empty()) { value["name"] = fur.name; }

@@ -739,6 +739,11 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
         edited |= ImGui::SliderFloat("AO Power", &fur.aoPower, 0.2f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Self-Shadow Density", &fur.selfShadowDensity, 0.0f, 8.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Backscatter Strength", &fur.backscatterStrength, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::Separator();
+        edited |= ImGui::SliderFloat("Guard Hair Strength", &fur.guardHairStrength, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("Guard Hair Freq Ratio", &fur.guardHairDensityRatio, 0.15f, 0.85f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("Guard Hair Tip Boost", &fur.guardHairTipBoost, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("UV Derivative AA Filter", &fur.uvFilterStrength, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
     }
 
     // 4. Wind & Inertial Lag Physics

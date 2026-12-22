@@ -17,6 +17,7 @@
 #include "Runtime/Render/Shadow/VirtualShadowMaps.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapTemporal.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
+#include "Runtime/Render/Subsystem/ShellFurSubsystem.h"
 
 #include <bit>
 #include <cassert>
@@ -248,6 +249,9 @@ public:
             runtimeBoolSetting("receiverFootprint", "Match Receiver Footprint", true),
             runtimeIntSetting("tessellationFactor", "Shadow Displacement Subdivisions", 4, 1, 8),
             runtimeIntSetting("tessellationSubdivisionDepth", "Shadow Displacement Split Depth", 0, 0, 2),
+            runtimeBoolSetting("castFurShadows", "Cast Fuzzy Shell-Fur Silhouettes", true),
+            runtimeIntSetting("furShadowShellCount", "Fur Shadow Shell Count", 4, 1, 6),
+            runtimeFloatSetting("furShadowDensity", "Fur Shadow Density", 1.15f, 0.2f, 3.0f),
             runtimeFloatSetting("nearPlane", "Local Near Plane (m)", 0.001f, 0.00001f, 1)};
     }
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
@@ -281,6 +285,8 @@ public:
             physicalPool_ = {};
             resolution_ = {};
             lodStatisticsPipeline_.reset();
+            furShadowCaster_.reset();
+            lastFurShadowKey_ = 0;
             committedClear_ = {};
             pendingClear_ = {};
             lastShadowLODDiagnosticMask_ = kShadowLODDiagnosticNone;
@@ -846,6 +852,32 @@ public:
                         publicationFaces.push_back(index * 6 + face);
                     }
                 }
+                const auto* furSub = context.subsystem<ShellFurSubsystem>();
+                const bool castFurShadows = properties.value("castFurShadows", true);
+                const uint32_t furShadowShellCount = static_cast<uint32_t>(std::clamp(properties.value("furShadowShellCount", 4), 1, 6));
+                const float furShadowDensity = std::clamp(properties.value("furShadowDensity", 1.15f), 0.2f, 3.0f);
+                const bool hasActiveFurShadows = castFurShadows && furSub != nullptr && furSub->snapshot().valid();
+                uint64_t furShadowKey = 0;
+                if (hasActiveFurShadows) {
+                    const auto& snap = furSub->snapshot();
+                    furShadowKey = 14695981039346656037ull;
+                    const auto mixKey = [&furShadowKey](uint64_t v) {
+                        furShadowKey = (furShadowKey ^ v) * 1099511628211ull;
+                    };
+                    mixKey(snap.geometryRevision);
+                    mixKey(snap.clusterCount);
+                    mixKey(snap.instanceCount);
+                    mixKey(snap.textureViews.size());
+                    mixKey(scene->shellFurRevision());
+                    mixKey(scene->geometryTransformRevision());
+                    mixKey(furShadowShellCount);
+                    mixKey(std::bit_cast<uint32_t>(furShadowDensity));
+                }
+                if (furShadowKey != lastFurShadowKey_) {
+                    // Invalidate stale cached VSM pages whenever fur shadow casting is toggled or fur geometry/parameters change.
+                    settings.forceRedraw = true;
+                    lastFurShadowKey_ = furShadowKey;
+                }
                 auto rasterFeedback = resolution_.prepareRaster(*device_, commands, settings.batchBuildRaster ? 1u : admittedFaces);
                 if (!rasterFeedback) { return std::unexpected(rasterFeedback.error()); }
                 auto sharedResults = VirtualShadowMaps::recordShared(physicalPool_, *device_, commands,
@@ -853,6 +885,43 @@ public:
                     budget, demandDriven, log, cpu, gpuProfiler, receiver.stream ? &receiver : nullptr, projectionGrid.grid,
                     *rasterFeedback, coarseRasterProfiler, fineRasterProfiler);
                 if (!sharedResults) { spdlog::error("VirtualShadowMapLightsPass: {}", log); return makeError(sharedResults.error()); }
+                if (hasActiveFurShadows && !sharedResults->empty()) {
+                    cpuPhase.next("Rasterize Shell-Fur VSM silhouettes");
+                    auto furGpuScope = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM Shell-Fur silhouette raster")
+                                                   : RenderGraphExecutionContext::ProfileScope{};
+                    if (!furShadowCaster_) {
+                        furShadowCaster_ = createShellFurVSMShadowCaster();
+                    }
+                    auto registry = ResourceRegistry::forDevice(*device_);
+                    if (!registry) { return makeError(Error::Failure); }
+                    std::vector<ShellFurVSMShadowFaceTarget> furTargets;
+                    furTargets.reserve(sharedResults->size());
+                    for (size_t fi = 0; fi < sharedResults->size() && fi < faceRequests.size(); ++fi) {
+                        const auto& sr = (*sharedResults)[fi];
+                        if (sr.atlas == nullptr || sr.atlasView == nullptr ||
+                            sr.pageTable == nullptr || sr.projections == nullptr || sr.pageSize == 0u) {
+                            continue;
+                        }
+                        furTargets.push_back(ShellFurVSMShadowFaceTarget{
+                            .atlas = sr.atlas,
+                            .atlasView = sr.atlasView,
+                            .pageTable = sr.pageTable,
+                            .projections = sr.projections,
+                            .physicalPagesX = sr.physicalPagesX,
+                            .physicalPagesY = sr.atlas->desc().height / sr.pageSize,
+                            .clipmapCount = sr.clipmapCount,
+                            .pageSize = sr.pageSize,
+                            .isLocalLight = faceRequests[fi].light.type != VirtualShadowMapLightType::Directional,
+                        });
+                    }
+                    if (!furTargets.empty()) {
+                        if (auto r = furShadowCaster_->record(*device_, commands, **registry, furSub->snapshot(),
+                                furTargets, furShadowShellCount, furShadowDensity, log); !r) {
+                            spdlog::error("VirtualShadowMapLightsPass Shell-Fur shadow caster: {}", log);
+                            return r;
+                        }
+                    }
+                }
                 cpuPhase.next("Record VSM resolution feedback");
                 if (auto recorded = resolution_.record(*device_, commands, *sharedResults, budget, &physicalPool_, motionBiased); !recorded) {
                     return recorded;
@@ -1280,6 +1349,8 @@ private:
     uint32_t lastShadowLODDiagnosticMask_ = kShadowLODDiagnosticNone;
     VirtualShadowMapPhysicalPool physicalPool_;
     std::unique_ptr<ComputePipeline> lodStatisticsPipeline_;
+    std::unique_ptr<ShellFurVSMShadowCaster> furShadowCaster_;
+    uint64_t lastFurShadowKey_ = 0;
     VirtualShadowMapResolutionController resolution_;
     struct OutputClearState
     {

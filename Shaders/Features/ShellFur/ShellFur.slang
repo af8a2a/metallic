@@ -2,6 +2,7 @@
 module ShellFur;
 
 import ShaderCore;
+import VirtualShadowMapCommon;
 import VirtualShadowMapWorld;
 import RTXCRHair;
 import ParameterRoot;
@@ -692,7 +693,7 @@ ShellFurDeferredOut sfDeferredFragmentCore(ShellFurPassParams p, ShellFurMeshVer
     float3 viewDirW = sfSafeNormalize(cam.eyeNear.xyz - input.worldPos, float3(0.0, 0.0, 1.0));
     float2 duvdx = ddx(input.uv);
     float2 duvdy = ddy(input.uv);
-    float uvFootprint = max(length(duvdx), length(duvdy));
+    float uvFootprint = sfComputeUvFootprint(duvdx, duvdy);
 
     float hitH = input.shellHeight;
     ShellFurDensitySample sample = sfSampleFurWithMicroParallax(
@@ -722,7 +723,9 @@ ShellFurDeferredOut sfDeferredFragmentCore(ShellFurPassParams p, ShellFurMeshVer
         input.hairTangentW + input.tangentW * sample.curlSlope.x + input.bitangentW * sample.curlSlope.y,
         input.hairTangentW);
 
-    uint varU8 = uint(round(saturate(sample.variation) * 255.0)) & 0xFFu;
+    uint var6 = uint(round(saturate(sample.variation) * 63.0)) & 0x3Fu;
+    uint guard2 = uint(round(saturate(sample.guardWeight) * 3.0)) & 0x3u;
+    uint varU8 = var6 | (guard2 << 6u);
     float covOrLod = (p.debugView == 5u) ? saturate(1.0 / max(input.lodRatio, 1.0)) : effectiveCov;
     uint covU8 = uint(round(saturate(covOrLod) * 255.0)) & 0xFFu;
     uint packedUv = (f32tof16(input.uv.x) & 0xFFFFu) | ((f32tof16(input.uv.y) & 0xFFFFu) << 16u);
@@ -819,7 +822,7 @@ float4 sfBlendFragmentCore(ShellFurPassParams p, ShellFurMeshVertex input)
     float3 viewDirW = sfSafeNormalize(cam.eyeNear.xyz - input.worldPos, float3(0.0, 0.0, 1.0));
     float2 duvdx = ddx(input.uv);
     float2 duvdy = ddy(input.uv);
-    float uvFootprint = max(length(duvdx), length(duvdy));
+    float uvFootprint = sfComputeUvFootprint(duvdx, duvdy);
 
     float hitH = input.shellHeight;
     ShellFurDensitySample sample = sfSampleFurWithMicroParallax(
@@ -860,7 +863,7 @@ float4 sfBlendFragmentCore(ShellFurPassParams p, ShellFurMeshVertex input)
     float viewDepthM = max(dot(input.worldPos - cam.eyeNear.xyz, cam.forwardFar.xyz), cam.eyeNear.w);
 
     float3 radiance = sfEvaluateShading(
-        p, inst, input.worldPos, input.macroNormalW, hairT, input.uv, hitH, sample.variation, screenUv, viewDepthM);
+        p, inst, input.worldPos, input.macroNormalW, hairT, input.uv, hitH, sample.variation, screenUv, viewDepthM, sample.guardWeight);
 
     // Output premultiplied alpha for ColorBlendAttachmentState::premultipliedAlphaBlend().
     return float4(radiance * alpha, alpha);
@@ -896,7 +899,7 @@ ShellFurDeferredOut sfHybridCoreFragmentCore(ShellFurPassParams p, ShellFurMeshV
     float3 viewDirW = sfSafeNormalize(cam.eyeNear.xyz - input.worldPos, float3(0.0, 0.0, 1.0));
     float2 duvdx = ddx(input.uv);
     float2 duvdy = ddy(input.uv);
-    float uvFootprint = max(length(duvdx), length(duvdy));
+    float uvFootprint = sfComputeUvFootprint(duvdx, duvdy);
 
     float3 macroN = sfSafeNormalize(input.macroNormalW, float3(0.0, 1.0, 0.0));
     float hitH = input.shellHeight;
@@ -930,7 +933,9 @@ ShellFurDeferredOut sfHybridCoreFragmentCore(ShellFurPassParams p, ShellFurMeshV
         input.hairTangentW + input.tangentW * sample.curlSlope.x + input.bitangentW * sample.curlSlope.y,
         input.hairTangentW);
 
-    uint varU8 = uint(round(saturate(sample.variation) * 255.0)) & 0xFFu;
+    uint var6 = uint(round(saturate(sample.variation) * 63.0)) & 0x3Fu;
+    uint guard2 = uint(round(saturate(sample.guardWeight) * 3.0)) & 0x3u;
+    uint varU8 = var6 | (guard2 << 6u);
     uint covU8 = uint(round(coreAlpha * 255.0)) & 0xFFu;
     uint packedUv = (f32tof16(input.uv.x) & 0xFFFFu) | ((f32tof16(input.uv.y) & 0xFFFFu) << 16u);
 
@@ -988,7 +993,9 @@ float4 shellFurHybridCoreLightingFragMain(ShellFurSeedVertOut input) : SV_Target
     float hitH = vis1.w;
     float3 macroNormalW = sfUnpackOctUnit(vis0.y);
     float3 hairTangentW = sfUnpackOctUnit(vis0.z);
-    float strandVariation = float((vis0.x >> 16u) & 0xFFu) / 255.0;
+    uint packedVarGuard = (vis0.x >> 16u) & 0xFFu;
+    float strandVariation = float(packedVarGuard & 0x3Fu) / 63.0;
+    float guardWeight = float((packedVarGuard >> 6u) & 0x3u) / 3.0;
     float coreAlpha = float((vis0.x >> 24u) & 0xFFu) / 255.0;
     float2 uv = float2(f16tof32(vis0.w & 0xFFFFu), f16tof32(vis0.w >> 16u));
 
@@ -996,7 +1003,7 @@ float4 shellFurHybridCoreLightingFragMain(ShellFurSeedVertOut input) : SV_Target
     float viewDepthM = max(dot(worldPos - cam.eyeNear.xyz, cam.forwardFar.xyz), cam.eyeNear.w);
 
     float3 radiance = sfEvaluateShading(
-        p, inst, worldPos, macroNormalW, hairTangentW, uv, hitH, strandVariation, screenUv, viewDepthM);
+        p, inst, worldPos, macroNormalW, hairTangentW, uv, hitH, strandVariation, screenUv, viewDepthM, guardWeight);
     return float4(lerp(opaque.rgb, radiance, coreAlpha), 1.0);
 }
 
@@ -1153,7 +1160,9 @@ void shellFurLightingComputeMain(uint3 tid : SV_DispatchThreadID)
     float hitH = vis1.w;
     float3 macroNormalW = sfUnpackOctUnit(vis0.y);
     float3 hairTangentW = sfUnpackOctUnit(vis0.z);
-    float strandVariation = float((vis0.x >> 16u) & 0xFFu) / 255.0;
+    uint packedVarGuard = (vis0.x >> 16u) & 0xFFu;
+    float strandVariation = float(packedVarGuard & 0x3Fu) / 63.0;
+    float guardWeight = float((packedVarGuard >> 6u) & 0x3u) / 3.0;
     float coverage = float((vis0.x >> 24u) & 0xFFu) / 255.0;
     float2 uv = float2(f16tof32(vis0.w & 0xFFFFu), f16tof32(vis0.w >> 16u));
 
@@ -1173,7 +1182,7 @@ void shellFurLightingComputeMain(uint3 tid : SV_DispatchThreadID)
         furRadiance = lerp(float3(0.15, 0.85, 0.95), float3(1.0, 0.65, 0.15), saturate(hitH));
     } else {
         furRadiance = sfEvaluateShading(
-            p, inst, worldPos, macroNormalW, hairTangentW, uv, hitH, strandVariation, screenUv, viewDepthM);
+            p, inst, worldPos, macroNormalW, hairTangentW, uv, hitH, strandVariation, screenUv, viewDepthM, guardWeight);
     }
 
     // Reconstruct previous world position using exact spring lag + spatial wind flutter + rigid transform delta.
@@ -1830,5 +1839,379 @@ void shellFurPreCullScatterMain(uint3 tid : SV_DispatchThreadID)
             break;
         }
         slot = min(slot + slotStep, maxSlot);
+    }
+}
+
+// ============================================================================
+// World Virtual Shadow Map (VSM) Fuzzy Silhouette Shadow Caster
+// Rasterizes alpha-tested fuzzy Shell-Fur silhouettes directly into allocated
+// VSM physical pages (D32Sfloat Texture2DArray) before VSM projection & publish.
+// ============================================================================
+
+static const uint kShellFurVsmMaxPagesPerCluster = 64u;
+
+struct ShellFurVSMTaskPayload
+{
+    uint clusterIndex;
+    uint level;
+    uint pageCount;
+    uint shadowShellCount;
+    uint packedVirtPages[kShellFurVsmMaxPagesPerCluster]; // x | (y << 16)
+    uint physicalPages[kShellFurVsmMaxPagesPerCluster];
+};
+
+struct ShellFurVSMShadowVertex
+{
+    float4 position : SV_Position;
+    [vk::location(0)] float2 uv : TEXCOORD0;
+    [vk::location(1)] float2 pagePos : TEXCOORD1;
+    [vk::location(2)] nointerpolation float shellHeight : TEXCOORD2;
+    [vk::location(3)] nointerpolation uint instanceIndex : TEXCOORD3;
+};
+
+struct ShellFurVSMShadowPrimitive
+{
+    uint layer : SV_RenderTargetArrayIndex;
+};
+
+groupshared ShellFurVSMTaskPayload gsShellFurVsmPayload;
+groupshared uint gsVsmScanActive;
+groupshared uint gsVsmPageBase;
+groupshared uint gsVsmPagesPerAxis;
+groupshared uint2 gsVsmMinPage;
+groupshared uint2 gsVsmSpan;
+groupshared uint gsVsmPageCount;
+groupshared uint gsVsmShadowShells;
+
+uint sfVsmAtlasLayer(uint physicalPage, uint physicalPagesX, uint physicalPagesY)
+{
+    uint layerPages = max(physicalPagesX * physicalPagesY, 1u);
+    return physicalPage < layerPages ? 0u : physicalPage / layerPages;
+}
+
+float2 sfVsmAtlasPosition(float2 pagePosition, uint physicalPage, uint physicalPagesX, uint physicalPagesY)
+{
+    uint px = physicalPage % max(physicalPagesX, 1u);
+    uint py = physicalPage / max(physicalPagesX, 1u);
+    if (physicalPagesY > 0u && py >= physicalPagesY) {
+        py %= physicalPagesY;
+    }
+    return (float2(px, py) + pagePosition) * (2.0 / float2(max(physicalPagesX, 1u), max(physicalPagesY, 1u))) - 1.0;
+}
+
+float4 sfVsmSampleLengthDensityMap(ShellFurVSMShadowParams p, ShellFurInstanceGPU inst, float2 uv)
+{
+    if ((inst.textureSlots.w & kShellFurTexFlagLengthDensity) == 0u ||
+        inst.textureSlots.x >= p.furTextureCount) {
+        return float4(1.0, 1.0, 0.5, 1.0);
+    }
+    uint handleIndex = p.furTextureHandles.load(inst.textureSlots.x);
+    Texture2D<float4> tex = resolveNonUniform(ResourceHandle<Texture2D<float4>>(handleIndex));
+    return tex.SampleLevel(resolveUniform(p.furTextureSampler), uv, 0.0);
+}
+
+void sfVsmSampleCombFlow(
+    ShellFurVSMShadowParams p,
+    ShellFurInstanceGPU inst,
+    float2 uv,
+    float3 normalW,
+    float3 tangentW,
+    float3 bitangentW,
+    out float3 outCombDirW,
+    out float outCombScale,
+    out float outGravityScale)
+{
+    outCombDirW = sfTangentCombDir(normalW, inst.combDirWindFreq.xyz);
+    outCombScale = 1.0;
+    outGravityScale = 1.0;
+    if ((inst.textureSlots.w & kShellFurTexFlagCombFlow) == 0u ||
+        inst.textureSlots.y >= p.furTextureCount) {
+        return;
+    }
+    uint handleIndex = p.furTextureHandles.load(inst.textureSlots.y);
+    Texture2D<float4> tex = resolveNonUniform(ResourceHandle<Texture2D<float4>>(handleIndex));
+    float4 flow = tex.SampleLevel(resolveUniform(p.furTextureSampler), uv, 0.0);
+    float2 dirTS = flow.rg * 2.0 - 1.0;
+    float dirLenSq = dot(dirTS, dirTS);
+    if (dirLenSq > 1e-4) {
+        float3 mappedW = tangentW * dirTS.x + bitangentW * dirTS.y;
+        outCombDirW = sfSafeNormalize(mappedW - normalW * dot(mappedW, normalW), outCombDirW);
+    }
+    outCombScale = saturate(flow.b);
+    outGravityScale = saturate(flow.a);
+}
+
+// Task Shader: 32-lane warp-parallel dirty-page discovery per (cluster, VSM clipmap/mip level).
+// Skips sub-texel distant clipmap levels and warm cached pages, dispatching fuzzy shells only into dirty physical pages.
+[shader("amplification")]
+[numthreads(32, 1, 1)]
+void shellFurVsmShadowTaskMain(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    ShellFurVSMShadowParams p = getParameters<ShellFurVSMShadowParams>();
+    if (lane == 0u) {
+        gsVsmScanActive = 0u;
+        gsVsmPageCount = 0u;
+        gsVsmShadowShells = 0u;
+
+        uint clusterIndex = gid.x;
+        uint level = gid.y;
+        if (clusterIndex < p.clusterCount && level <= p.clipmapCount && p.pageSize > 0u) {
+            ShellFurCluster cluster = p.clusters.load(clusterIndex);
+            uint instIndex = cluster.meta.x;
+            if (instIndex < p.instanceCount) {
+                ShellFurInstanceGPU inst = p.instances.load(instIndex);
+                float clusterMaxLen = 1.0;
+                float clusterMaxCov = 1.0;
+                if (cluster.meta.y != 0u) {
+                    clusterMaxLen = float(cluster.meta.y & 0xFFFFu) / 65535.0;
+                    clusterMaxCov = float(cluster.meta.y >> 16u) / 65535.0;
+                }
+                if (inst.modeFlags.w != 0u && inst.modeFlags.x != 0u && inst.shellParams0.x > 1e-5 &&
+                    clusterMaxCov > 0.04 && clusterMaxLen > 0.02) {
+                    VirtualShadowMapProjection proj = resolveUniform(p.vsmProjections)[level];
+                    uint pagesPerAxis = proj.page.y;
+                    float effectiveFurLen = inst.shellParams0.x * max(clusterMaxLen, 0.12);
+                    // Skip coarse directional clipmaps where fur length is smaller than half a shadow texel.
+                    float texelWorld = (p.isLocalLight == 0u && pagesPerAxis > 0u)
+                        ? ((2.0 * max(proj.metric.x, 1e-4)) / float(pagesPerAxis * p.pageSize))
+                        : 0.0;
+                    if (pagesPerAxis > 0u && effectiveFurLen >= texelWorld * 0.45) {
+                        float3 worldCenter = sfTransformPoint(
+                            inst.worldRow0, inst.worldRow1, inst.worldRow2, cluster.localBoundingSphere.xyz);
+                        float worldScale = sfMaxScale3(inst.worldRow0, inst.worldRow1, inst.worldRow2);
+                        float baseWorldRadius = cluster.localBoundingSphere.w * worldScale;
+                        float proxyBias = asfloat(inst.ranges.w);
+                        float worldRadius = sfShellLayerBoundingRadius(
+                            baseWorldRadius, effectiveFurLen, 1.0, inst.shellParams2.y, inst.shadingParams1.w, proxyBias);
+
+                        float2 minNdc = float2(1e9, 1e9);
+                        float2 maxNdc = float2(-1e9, -1e9);
+                        bool anyInFront = false;
+                        bool anyBehindNear = false;
+                        [unroll] for (uint c = 0u; c < 8u; ++c) {
+                            float3 offset = float3(
+                                (c & 1u) != 0u ? worldRadius : -worldRadius,
+                                (c & 2u) != 0u ? worldRadius : -worldRadius,
+                                (c & 4u) != 0u ? worldRadius : -worldRadius);
+                            float4 clip = virtualShadowMapProjectClip(worldCenter + offset, proj);
+                            if (p.isLocalLight != 0u) {
+                                if (clip.w <= proj.originNear.w) {
+                                    anyBehindNear = true;
+                                    continue;
+                                }
+                                anyInFront = true;
+                                float2 ndc = clip.xy / clip.w;
+                                minNdc = min(minNdc, ndc);
+                                maxNdc = max(maxNdc, ndc);
+                            } else {
+                                anyInFront = true;
+                                minNdc = min(minNdc, clip.xy);
+                                maxNdc = max(maxNdc, clip.xy);
+                            }
+                        }
+                        if (anyInFront) {
+                            if (anyBehindNear) {
+                                minNdc = float2(-1.0, -1.0);
+                                maxNdc = float2(1.0, 1.0);
+                            }
+                            if (!(maxNdc.x < -1.0 || minNdc.x > 1.0 || maxNdc.y < -1.0 || minNdc.y > 1.0)) {
+                                float2 minPageF = floor((saturate(minNdc * 0.5 + 0.5)) * float(pagesPerAxis));
+                                float2 maxPageF = floor((saturate(maxNdc * 0.5 + 0.5)) * float(pagesPerAxis));
+                                uint2 minPage = min(uint2(minPageF), uint2(pagesPerAxis - 1u));
+                                uint2 maxPage = min(uint2(maxPageF), uint2(pagesPerAxis - 1u));
+
+                                uint baseShells = clamp(p.shadowShellCount, 1u, 6u);
+                                uint levelShells = (level == 0u) ? baseShells : ((level == 1u) ? min(baseShells, 3u) : min(baseShells, 2u));
+
+                                gsVsmPageBase = proj.page.x;
+                                gsVsmPagesPerAxis = pagesPerAxis;
+                                gsVsmMinPage = minPage;
+                                gsVsmSpan = (maxPage - minPage) + uint2(1u, 1u);
+                                gsVsmShadowShells = levelShells;
+                                gsShellFurVsmPayload.clusterIndex = clusterIndex;
+                                gsShellFurVsmPayload.level = level;
+                                gsShellFurVsmPayload.shadowShellCount = levelShells;
+                                gsVsmScanActive = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gsVsmScanActive != 0u) {
+        uint spanX = gsVsmSpan.x;
+        uint totalRectPages = spanX * gsVsmSpan.y;
+        uint pageBase = gsVsmPageBase;
+        uint pagesPerAxis = gsVsmPagesPerAxis;
+        uint2 minPage = gsVsmMinPage;
+        for (uint idx = lane; idx < totalRectPages; idx += 32u) {
+            uint px = minPage.x + (idx % spanX);
+            uint py = minPage.y + (idx / spanX);
+            uint4 entry = resolveUniform(p.vsmPages)[pageBase + py * pagesPerAxis + px];
+            // Only rasterize into valid AND dirty pages cleared/re-rendered this frame (bit 0 = valid, bit 1 = dirty).
+            // Warm cached pages keep their exact base+fur depth with zero redundant GPU work or depth-latch drift.
+            if (entry.x != 0xFFFFFFFFu && (entry.w & 3u) == 3u) {
+                uint slot = 0u;
+                InterlockedAdd(gsVsmPageCount, 1u, slot);
+                if (slot < kShellFurVsmMaxPagesPerCluster) {
+                    gsShellFurVsmPayload.packedVirtPages[slot] = px | (py << 16u);
+                    gsShellFurVsmPayload.physicalPages[slot] = entry.x;
+                }
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint pageCount = min(gsVsmPageCount, kShellFurVsmMaxPagesPerCluster);
+    if (lane == 0u) {
+        gsShellFurVsmPayload.pageCount = pageCount;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    DispatchMesh(pageCount * gsVsmShadowShells, 1u, 1u, gsShellFurVsmPayload);
+}
+
+// Mesh Shader: Projects one fur shell cluster into a single resident VSM physical page slot & array layer.
+[shader("mesh")]
+[numthreads(64, 1, 1)]
+[outputtopology("triangle")]
+void shellFurVsmShadowMeshMain(
+    uint3 gid : SV_GroupID,
+    uint lane : SV_GroupIndex,
+    in payload ShellFurVSMTaskPayload payload,
+    out vertices ShellFurVSMShadowVertex outVertices[64],
+    out indices uint3 outTriangles[64],
+    out primitives ShellFurVSMShadowPrimitive outPrimitives[64])
+{
+    ShellFurVSMShadowParams p = getParameters<ShellFurVSMShadowParams>();
+    uint shadowShells = max(payload.shadowShellCount, 1u);
+    uint pageSlot = gid.x / shadowShells;
+    uint shellIdx = gid.x % shadowShells;
+    if (pageSlot >= payload.pageCount) {
+        SetMeshOutputCounts(0u, 0u);
+        return;
+    }
+
+    ShellFurCluster cluster = p.clusters.load(payload.clusterIndex);
+    uint vertCount = min(cluster.ranges.y, kShellFurClusterMaxVertices);
+    uint triCount = min(cluster.ranges.w, kShellFurClusterMaxTriangles);
+    SetMeshOutputCounts(vertCount, triCount);
+
+    uint packedVirt = payload.packedVirtPages[pageSlot];
+    uint vx = packedVirt & 0xFFFFu;
+    uint vy = packedVirt >> 16u;
+    uint physPage = payload.physicalPages[pageSlot];
+    VirtualShadowMapProjection proj = resolveUniform(p.vsmProjections)[payload.level];
+    float h = (shadowShells > 1u)
+        ? lerp(0.28, 0.94, float(shellIdx) / float(shadowShells - 1u))
+        : 0.62;
+
+    if (lane < vertCount) {
+        uint instIndex = cluster.meta.x;
+        ShellFurInstanceGPU inst = p.instances.load(instIndex);
+        uint vIdx = p.meshletVertices.load(cluster.ranges.x + lane);
+        ShellFurVertex src = p.vertices.load(vIdx);
+
+        float3 baseWorldPos = sfTransformPoint(
+            inst.worldRow0, inst.worldRow1, inst.worldRow2, src.positionLength.xyz);
+        float3 smoothNormalW = sfSafeNormalize(
+            sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, src.smoothNormalV.xyz),
+            float3(0.0, 1.0, 0.0));
+        float3 tangentW = sfSafeNormalize(
+            sfTransformVector(inst.worldRow0, inst.worldRow1, inst.worldRow2, src.tangent.xyz),
+            float3(1.0, 0.0, 0.0));
+        tangentW = sfSafeNormalize(tangentW - smoothNormalW * dot(tangentW, smoothNormalW), float3(1.0, 0.0, 0.0));
+        float3 bitangentW = cross(smoothNormalW, tangentW) * (src.tangent.w >= 0.0 ? 1.0 : -1.0);
+
+        float2 vUv = float2(src.shadingNormalU.w, src.smoothNormalV.w);
+        float4 ldVert = sfVsmSampleLengthDensityMap(p, inst, vUv);
+        float vertLenWeight = src.positionLength.w * max(ldVert.r * ldVert.a, 0.12);
+        float3 combDirW;
+        float combScale;
+        float gravScale;
+        sfVsmSampleCombFlow(p, inst, vUv, smoothNormalW, tangentW, bitangentW, combDirW, combScale, gravScale);
+
+        float3 worldPos;
+        float3 hairTangentW;
+        sfEvaluateShellDisplacement(
+            inst, baseWorldPos, smoothNormalW, vertLenWeight, combDirW, combScale, gravScale, h, false, worldPos, hairTangentW);
+
+        // Project out the toward-light extrusion component so front-facing fur shells never cause self-shadow acne
+        // on the character's own sunlit skin/undercoat (which already uses analytical Beer-Lambert self-shadowing),
+        // while preserving 100% of the lateral silhouette expansion perpendicular to the light for fuzzy cast shadows.
+        float3 toLightW = (p.isLocalLight != 0u)
+            ? sfSafeNormalize(proj.originNear.xyz - baseWorldPos, float3(0.0, 1.0, 0.0))
+            : sfSafeNormalize(proj.rowZ.xyz, float3(0.0, 1.0, 0.0));
+        float3 furDisp = worldPos - baseWorldPos;
+        float towardLight = dot(furDisp, toLightW);
+        if (towardLight > 0.0) {
+            worldPos -= toLightW * (towardLight * 0.96);
+        }
+
+        float4 clip = virtualShadowMapProjectClip(worldPos, proj);
+        float wSafe = (p.isLocalLight != 0u) ? max(clip.w, 1e-4) : 1.0;
+        float2 ndc = clip.xy / wSafe;
+        float2 pagePos = (ndc * 0.5 + 0.5) * float(proj.page.y) - float2(vx, vy);
+        float2 atlasNdc = sfVsmAtlasPosition(pagePos, physPage, p.physicalPagesX, p.physicalPagesY);
+
+        ShellFurVSMShadowVertex mv;
+        mv.position = float4(atlasNdc * wSafe, clip.z, wSafe);
+        mv.uv = vUv;
+        mv.pagePos = pagePos;
+        mv.shellHeight = h;
+        mv.instanceIndex = instIndex;
+        outVertices[lane] = mv;
+    }
+
+    if (lane < triCount) {
+        uint packed = p.meshletTriangles.load(cluster.ranges.z + lane);
+        outTriangles[lane] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+        outPrimitives[lane].layer = sfVsmAtlasLayer(physPage, p.physicalPagesX, p.physicalPagesY);
+    }
+}
+
+// Depth-only Fragment Shader: Exact physical-page clipping + spatially deterministic fuzzy fur silhouette alpha test.
+// Produces soft, temporally stable furry silhouette shadows under VSM PCF/SMRT filtering without cross-page bleeding.
+[shader("fragment")]
+void shellFurVsmShadowFragMain(ShellFurVSMShadowVertex input)
+{
+    if (any(input.pagePos < 0.0) || any(input.pagePos >= 1.0)) {
+        discard;
+    }
+
+    ShellFurVSMShadowParams p = getParameters<ShellFurVSMShadowParams>();
+    ShellFurInstanceGPU inst = p.instances.load(input.instanceIndex);
+
+    float4 ldMask = sfVsmSampleLengthDensityMap(p, inst, input.uv);
+    float lenScale = saturate(ldMask.r);
+    float coverageMask = saturate(ldMask.a);
+    float h = input.shellHeight;
+    if (coverageMask <= 0.04 || lenScale <= 0.02 || h > lenScale + 0.02) {
+        discard;
+    }
+
+    // Dual-frequency fuzzy shadow transmittance: dense inner fur casts solid soft core, outer guard tips cast wispy penumbra.
+    float relH = saturate(h / max(lenScale, 0.05));
+    float guardStr = saturate(inst.guardFilterParams.x);
+    float baseShadowCov = lerp(0.92, 0.24 + 0.16 * guardStr, pow(relH, 1.15)) * coverageMask;
+
+    // Modulate by macro clump + coarse strand texture so silhouette edge breaks up into realistic fur tufts.
+    float tuftFreq = max(inst.shellParams1.y * 2.2, 24.0);
+    float2 tuftGrid = input.uv * tuftFreq;
+    int2 tb = int2(floor(tuftGrid));
+    float2 tf = frac(tuftGrid);
+    float2 tCenter = sfHash22(tb) * 0.56 + 0.22;
+    float tuftDist = length(tf - tCenter);
+    float tuftMod = lerp(1.15, 0.55, smoothstep(0.18, 0.58, tuftDist));
+    float shadowCov = saturate(baseShadowCov * tuftMod * max(p.shadowDensityScale, 0.1));
+
+    // Spatially deterministic interleaved gradient noise in VSM virtual page texel space (zero temporal boil under VSM cache!).
+    float2 texelCoord = floor(input.pagePos * float(p.pageSize)) + float2(h * 19.0, h * 37.0);
+    float dither = frac(52.9829189 * frac(dot(texelCoord, float2(0.06711056, 0.00583715))));
+    if (shadowCov <= 0.02 || shadowCov < dither) {
+        discard;
     }
 }

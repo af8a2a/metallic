@@ -5686,7 +5686,11 @@ bool Scene::setShellFurInstance(ShellFurInstance instance)
         !std::isfinite(instance.lodFullScreenPixels) || instance.lodFullScreenPixels <= 0.0f ||
         !std::isfinite(instance.lodCullScreenPixels) || instance.lodCullScreenPixels < 0.0f ||
         instance.proxyTargetTriangles < 64u ||
-        !std::isfinite(instance.proxyMaxError) || instance.proxyMaxError <= 0.0f || instance.proxyMaxError > 1.0f) {
+        !std::isfinite(instance.proxyMaxError) || instance.proxyMaxError <= 0.0f || instance.proxyMaxError > 1.0f ||
+        !std::isfinite(instance.guardHairStrength) || instance.guardHairStrength < 0.0f || instance.guardHairStrength > 1.0f ||
+        !std::isfinite(instance.guardHairDensityRatio) || instance.guardHairDensityRatio < 0.1f || instance.guardHairDensityRatio > 1.0f ||
+        !std::isfinite(instance.guardHairTipBoost) || instance.guardHairTipBoost < 0.0f || instance.guardHairTipBoost > 1.0f ||
+        !std::isfinite(instance.uvFilterStrength) || instance.uvFilterStrength < 0.0f || instance.uvFilterStrength > 2.0f) {
         return false;
     }
     if (instance.attachedRenderNode != kInvalidSceneIndex &&
