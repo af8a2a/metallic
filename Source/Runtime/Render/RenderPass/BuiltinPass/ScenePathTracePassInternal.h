@@ -593,6 +593,7 @@ private:
     }
     Result<> compileTerrainVirtualTextureBake(std::string& log);
     Result<> compileTerrainVirtualTextureFeedback(std::string& log);
+    Result<> materializeMaterialIncludes(const MaterialValueProgramSet& valuePrograms, std::string& log) const;
     Result<> recordTerrainVirtualTextureFeedback(CommandBuffer& commands, TerrainVirtualTextureCache& cache,
         TerrainVirtualTextureCache::FeedbackSlot& slot, const GPUCompletionPoint& completion, uint64_t frame);
     Result<std::shared_ptr<TerrainVirtualTextureCache>> acquireTerrainVirtualTexture(const scene::Scene& scene,

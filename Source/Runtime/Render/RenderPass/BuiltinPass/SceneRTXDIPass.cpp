@@ -200,6 +200,20 @@ public:
         return settings;
     }
 
+    Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        if (context.preparedScene && context.preparedScene->snapshot &&
+            context.preparedScene->snapshot->pathTraceResources) {
+            if (const auto binding = context.preparedScene->snapshot->pathTraceResources->materialBinding()) {
+                SceneShaderOptions coverageOptions;
+                if (!prepareMaterialCoverageShader(binding->values().get(), coverageOptions, log)) {
+                    return makeError(Error::Failure);
+                }
+            }
+        }
+        return {};
+    }
+
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
         if (context.device == nullptr || context.graphicsQueue == nullptr) {

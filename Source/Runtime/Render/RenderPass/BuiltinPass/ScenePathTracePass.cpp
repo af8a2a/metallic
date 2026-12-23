@@ -86,6 +86,14 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     cameraAerialVolume_.reset();
     cameraAerialVolumeView_.reset();
     cameraAerialVolumeInitialized_.reset();
+    if (context.preparedScene && context.preparedScene->snapshot &&
+        context.preparedScene->snapshot->pathTraceResources) {
+        if (const auto binding = context.preparedScene->snapshot->pathTraceResources->materialBinding()) {
+            if (const auto values = binding->values()) {
+                if (auto r = materializeMaterialIncludes(*values, log); !r) { return r; }
+            }
+        }
+    }
     if (usesCameraAtmosphere()) {
         const auto compileShadowKernel = [&](const char* module, const char* entry, ComputeKernel& kernel) {
             return ShaderRegistry::instance().getComputeKernel(*device_,

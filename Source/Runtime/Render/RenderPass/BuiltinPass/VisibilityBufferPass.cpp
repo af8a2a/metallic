@@ -400,6 +400,15 @@ public:
 
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
     {
+        if (context.preparedScene && context.preparedScene->snapshot &&
+            context.preparedScene->snapshot->pathTraceResources) {
+            if (const auto binding = context.preparedScene->snapshot->pathTraceResources->materialBinding()) {
+                SceneShaderOptions coverageOptions;
+                if (!prepareMaterialCoverageShader(binding->values().get(), coverageOptions, log)) {
+                    return makeError(Error::Failure);
+                }
+            }
+        }
         // Resource-only graph rebuilds may hand off a path-resolved fallback
         // scene to the asynchronously loaded editor document. Recheck the source
         // lease, identity and geometry revisions before publishing rasterInfo.

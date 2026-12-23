@@ -2080,6 +2080,120 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(MaterialProgramScaleBenchmarkTest);
 
+class MaterialProgramColdParallelCompileTest final : public RHITest
+{
+public:
+    MaterialProgramColdParallelCompileTest()
+    {
+        name = "material_program_cold_parallel_compile";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kProgramCount = 64u;
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+        const auto envPath = root / "Asset/LookDev/OpenPBRDefault/san_giuseppe_bridge_split.hdr";
+        if (!std::filesystem::exists(envPath)) {
+            return RHITestResult::fail("Missing lookdev environment map: " + envPath.string());
+        }
+
+        const auto materials = makeScaleSweepMaterials(kProgramCount, kProgramCount);
+        std::string diag;
+        const auto programSet = MaterialValueProgramSet::create(materials, diag);
+        if (!programSet || programSet->programCount() != kProgramCount) {
+            return RHITestResult::fail("MaterialValueProgramSet::create failed: " + diag);
+        }
+
+        const auto testDir = context.outputDirectory / "cold_parallel_compile";
+        std::error_code dirErr;
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) {
+            return RHITestResult::fail("Cannot create test directory: " + dirErr.message());
+        }
+        const auto gltfPath = testDir / "ColdP64.gltf";
+        writeScaleSweepGltf(gltfPath, kProgramCount, kProgramCount);
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+        for (uint32_t m = 0; m < kProgramCount; ++m) {
+            auto mat = document.materials()[m];
+            mat.alphaMode = materials[m].alphaMode;
+            mat.unlit = materials[m].unlit;
+            mat.transmissionFactor = materials[m].transmissionFactor;
+            mat.diffuseTransmissionFactor = materials[m].diffuseTransmissionFactor;
+            mat.valueProgram = materials[m].valueProgram;
+            mat.valueParameters = materials[m].valueParameters;
+            if (!document.setMaterialProperties(static_cast<int32_t>(m), mat)) {
+                return RHITestResult::fail("Failed to apply material override " + std::to_string(m));
+            }
+        }
+
+        const auto graphPath = testDir / "ColdP64-Deferred.json";
+        {
+            std::ofstream out(graphPath, std::ios::trunc);
+            out << makeScaleSweepDeferredGraphJson(gltfPath, 1u, true, "auto", "auto").dump(2) << '\n';
+        }
+        RenderGraph graph;
+        std::string graphLog;
+        if (!loadRenderGraphFromFile(graphPath, graph, graphLog)) {
+            return RHITestResult::fail("Failed to load Deferred graph: " + graphLog);
+        }
+
+        const auto cacheRoot = root / ".cache/materials";
+        // Run two consecutive fresh parallel graph compiles, wiping all prog_*
+        // directories before each compile. The second iteration additionally
+        // exercises invalidating a warm pooled Slang source epoch during serial
+        // prepare() right before VBuffer and Deferred compile in parallel.
+        for (uint32_t round = 0; round < 2u; ++round) {
+            for (const auto& manifest : programSet->manifests()) {
+                std::error_code removeErr;
+                std::filesystem::remove_all(cacheRoot / ("prog_" + std::to_string(manifest.programKey)), removeErr);
+                if (removeErr) {
+                    return RHITestResult::fail("Failed to clear prog cache dir: " + removeErr.message());
+                }
+            }
+
+            RenderGraphPreviewRenderer preview;
+            std::string envLog;
+            if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                {.initialDecodeTimeoutMilliseconds = kMaterialInitialDecodeTimeoutMilliseconds}, envLog)) {
+                return RHITestResult::fail("Env config failed: " + envLog);
+            }
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment({.enabled = true, .path = envPath.string(),
+                .intensity = 1.0f, .rotationDegrees = 0.0f, .visible = true});
+            scene::LightingSettings lighting;
+            lighting.autoExposure.enabled = false;
+            lighting.exposureEV100 = 0.0f;
+            (void)preview.setLighting(lighting);
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+                return RHITestResult::fail("Failed to initialize preview renderer (round " + std::to_string(round) + ")");
+            }
+            const auto rendered = preview.render(graph, 256u, 256u, "Deferred.color", false);
+            if (!rendered) {
+                return RHITestResult::fail("Cold parallel VBuffer+Deferred compile failed on round " +
+                    std::to_string(round) + ": " + preview.lastLog());
+            }
+            if (preview.lastLog().find("source epoch notification advanced") != std::string::npos) {
+                return RHITestResult::fail("Unexpected source epoch invalidation during parallel compile (round " +
+                    std::to_string(round) + "): " + preview.lastLog());
+            }
+            for (const auto& manifest : programSet->manifests()) {
+                const auto includePath = cacheRoot / ("prog_" + std::to_string(manifest.programKey)) / "MaterialValueDispatch.slang";
+                if (!std::filesystem::exists(includePath)) {
+                    return RHITestResult::fail("Expected materialized include missing: " + includePath.string());
+                }
+            }
+        }
+        return RHITestResult::pass("Cold parallel VBuffer+Deferred compile succeeded across 2 rounds with 64 freshly materialized prog_* includes");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(MaterialProgramColdParallelCompileTest);
+
 TEST(ShaderArtifactFixture, NoFiberChecksEveryMaterialIncludingUnreferencedEntries)
 {
     std::vector<scene::RenderMaterial> materials(3);

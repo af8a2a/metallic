@@ -601,13 +601,13 @@ bool MaterialValueProgramSet::writeInclude(const std::filesystem::path& root,
     const std::lock_guard lock(mutex);
     try {
         directory = root / std::to_string(key_);
-        std::filesystem::create_directories(directory);
         const auto path = directory / "MaterialValueDispatch.slang";
         if (std::filesystem::exists(path)) {
             std::ifstream file(path, std::ios::binary);
             const std::string existing{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
             require(existing == source_, "Generated program cache collision or corruption");
         } else {
+            std::filesystem::create_directories(directory);
             std::ofstream file(path, std::ios::binary);
             file.write(source_.data(), static_cast<std::streamsize>(source_.size()));
             file.close();
@@ -630,13 +630,13 @@ bool MaterialValueProgramSet::writeProgramInclude(const std::filesystem::path& r
         const auto& manifest = manifests_[programId - 1];
         const auto& standalone = programSources_[programId - 1];
         directory = root / ("prog_" + std::to_string(manifest.programKey));
-        std::filesystem::create_directories(directory);
         const auto path = directory / "MaterialValueDispatch.slang";
         if (std::filesystem::exists(path)) {
             std::ifstream file(path, std::ios::binary);
             const std::string existing{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
             require(existing == standalone, "Generated per-program cache collision or corruption");
         } else {
+            std::filesystem::create_directories(directory);
             std::ofstream file(path, std::ios::binary);
             file.write(standalone.data(), static_cast<std::streamsize>(standalone.size()));
             file.close();
@@ -656,13 +656,13 @@ bool MaterialValueProgramSet::writeCoverageInclude(const std::filesystem::path& 
     const std::lock_guard lock(mutex);
     try {
         directory = root / "coverage" / std::to_string(coverageKey_);
-        std::filesystem::create_directories(directory);
         const auto path = directory / "MaterialCoverageGenerated.slang";
         if (std::filesystem::exists(path)) {
             std::ifstream file(path, std::ios::binary);
             const std::string existing{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
             require(existing == coverageSource_, "Generated Coverage cache collision or corruption");
         } else {
+            std::filesystem::create_directories(directory);
             std::ofstream file(path, std::ios::binary);
             file.write(coverageSource_.data(), static_cast<std::streamsize>(coverageSource_.size()));
             file.close();

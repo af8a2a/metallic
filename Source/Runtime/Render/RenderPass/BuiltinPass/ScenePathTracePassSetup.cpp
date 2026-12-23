@@ -461,6 +461,32 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
     return settings;
 }
 
+Result<> ScenePathTracePass::materializeMaterialIncludes(
+    const MaterialValueProgramSet& valuePrograms, std::string& log) const
+{
+    const bool classified = visibilityDeferred_ && materialBinningEnabled(properties());
+    const bool programBinning = classified && boolProperty(properties(), "programBinning", true);
+    const bool baseUsesCustomMaterials = programBinning ? false : (valuePrograms.programCount() != 0);
+    std::filesystem::path directory;
+    if (baseUsesCustomMaterials && !valuePrograms.writeInclude(
+            PROJECT_SOURCE_DIR "/.cache/materials", directory, log)) {
+        return makeError(Error::Failure);
+    }
+    if (valuePrograms.coverageProgramCount() != 0 && !valuePrograms.writeCoverageInclude(
+            PROJECT_SOURCE_DIR "/.cache/materials", directory, log)) {
+        return makeError(Error::Failure);
+    }
+    if (classified && programBinning) {
+        for (const auto& manifest : valuePrograms.manifests()) {
+            if (!valuePrograms.writeProgramInclude(
+                    PROJECT_SOURCE_DIR "/.cache/materials", manifest.programId, directory, log)) {
+                return makeError(Error::Failure);
+            }
+        }
+    }
+    return {};
+}
+
 Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, std::string& log)
 {
     if (!validateTraversalBackend(properties(), log)) { return makeError(Error::Unsupported); }
@@ -470,6 +496,17 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateRayMaterialQueue(properties(), log)) { return makeError(Error::Unsupported); }
     if (context.preparedScene) { preparedScene_ = context.preparedScene; }
+    // Materialize generated material includes during the serial prepare() phase
+    // before RenderGraphExecutor launches parallel pass compile() tasks, so
+    // writing new .cache/materials files cannot invalidate concurrent Slang
+    // source epoch snapshots (e.g. VisibilityBufferPass).
+    if (preparedScene_ && preparedScene_->snapshot && preparedScene_->snapshot->pathTraceResources) {
+        if (const auto binding = preparedScene_->snapshot->pathTraceResources->materialBinding()) {
+            if (const auto values = binding->values()) {
+                if (auto r = materializeMaterialIncludes(*values, log); !r) { return r; }
+            }
+        }
+    }
     // Brand-new passes have not compiled yet; let RenderGraphExecutor run
     // compile() in its parallel TaskGraph + deferPipelineCacheSaves scope.
     if (compiledShaderKey_.empty()) { return {}; }
