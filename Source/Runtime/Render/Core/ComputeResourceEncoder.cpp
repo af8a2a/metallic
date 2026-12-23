@@ -440,7 +440,8 @@ Result<> initializeResourceKernel(Device& device, const ResourceComputeKernelDes
     result = nextKernel.initialize(device, {.spirv = desc.spirv,
         .parameters = nextEncoder.parameterABI(),
         .debugName = desc.debugName, .pipelineCache = desc.pipelineCache,
-        .specializationConstants = desc.specializationConstants}, log);
+        .specializationConstants = desc.specializationConstants,
+        .indirectBindable = desc.indirectBindable}, log);
     if (!result) { return result; }
     kernel = std::move(nextKernel);
     encoder = std::move(nextEncoder);

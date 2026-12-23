@@ -420,6 +420,7 @@ constexpr uint32_t kSceneDeferredPreExposedHdr = 1u << 16u;
 constexpr uint32_t kSceneDeferredPreExposureExpShift = 17u;
 constexpr uint32_t kSceneDeferredPreExposureExpMask = 0x3fu;
 constexpr int32_t kSceneDeferredPreExposureExpBias = 32;
+constexpr uint32_t kSceneDeferredPixelBinning = 1u << 23u;
 
 struct CameraAtmosphereView {
     std::unique_ptr<Buffer> aerial;
@@ -951,6 +952,8 @@ private:
     uint64_t compiledClosureValueKey_ = 0;
     bool compiledMaterialBinning_ = true;
     bool compiledProgramBinning_ = true;
+    bool compiledCharacterWrinkles_ = false;
+    bool lastDeferredDgcActive_ = false;
     bool compiledSingleSampleGuides_ = false;
     bool compiledInlineComputeRoot_ = false;
     bool compiledTrustedSceneParameters_ = false;

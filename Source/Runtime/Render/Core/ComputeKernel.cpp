@@ -13,11 +13,22 @@ struct ComputeKernel::Impl {
     std::unique_ptr<ShaderModule> shader;
     std::unique_ptr<ComputePipeline> pipeline;
     PreparedExecution execution;
+    bool indirectBindable = false;
 };
 
 ParameterABI ComputeKernel::parameterABI() const
 {
     return impl_ ? impl_->parameters : ParameterABI{};
+}
+
+ComputePipeline* ComputeKernel::pipeline() const
+{
+    return impl_ ? impl_->pipeline.get() : nullptr;
+}
+
+bool ComputeKernel::indirectBindable() const
+{
+    return impl_ != nullptr && impl_->indirectBindable;
 }
 
 Result<> ComputeKernel::initialize(Device& device, const ComputeKernelDesc& desc, std::string& log)
@@ -47,6 +58,7 @@ Result<> ComputeKernel::initialize(Device& device, const ComputeKernelDesc& desc
             .bindlessUserPushDataSize = desc.parameters.transport == ParameterTransport::InlinePush
                 ? desc.parameters.size : uint32_t(sizeof(GPUBufferSpan)),
             .pipelineCache = desc.pipelineCache,
+            .indirectBindable = desc.indirectBindable,
         }).transform([&](auto rhiValue) { impl->pipeline = std::move(rhiValue); });
     }
     if (!result) {
@@ -54,6 +66,7 @@ Result<> ComputeKernel::initialize(Device& device, const ComputeKernelDesc& desc
     }
     impl->execution = impl->pipeline->execution();
     impl->device = device.identity(); impl->parameters = desc.parameters;
+    impl->indirectBindable = desc.indirectBindable;
     impl_ = std::move(impl);
     return {};
 }

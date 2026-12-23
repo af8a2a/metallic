@@ -310,6 +310,10 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
             settings.push_back(binning);
             settings.push_back(runtimeBoolSetting("decalFullScan", "Decals: Full List Reference", false));
             settings.push_back(runtimeBoolSetting("programBinning", "Sparse Material Program Bins", true, true));
+            settings.push_back(runtimeEnumSetting("materialBinningMode", "Material Binning Mode", "auto",
+                {{"Auto (Tile / Pixel)", "auto"}, {"Tile (8x4 Wave)", "tile"}, {"Scalarized Pixel", "pixel"}}));
+            settings.push_back(runtimeEnumSetting("deviceGeneratedCommands", "GPU Device-Generated Dispatch (DGC)", "auto",
+                {{"Auto (>=32 Bins)", "auto"}, {"On", "on"}, {"Off", "off"}}));
             auto halfPrecision = runtimeBoolSetting("halfPrecision", "FP16 Material Weights", true, true);
             halfPrecision.rebuildGraph = true;
             settings.push_back(halfPrecision);
@@ -515,11 +519,15 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
             return compile(context, log);
         }
     }
+    const auto* recompileRigSub = context.subsystem<CharacterRigSubsystem>();
+    const bool currentCharacterWrinkles = visibilityDeferred_ && recompileRigSub != nullptr &&
+        (recompileRigSub->status().loaded || recompileRigSub->dynamicWrinklesBuffer(recompileScene) != nullptr);
     // Resource-only graph rebuilds reuse compiled passes. Deferred compile-time
     // settings must rebuild their matching shader and descriptor variants.
     if (visibilityDeferred_ && programs_[static_cast<size_t>(PathTracePermutation::Base)].valid() &&
         (compiledMaterialBinning_ != boolProperty(properties(), "materialBinning", true) ||
             compiledProgramBinning_ != boolProperty(properties(), "programBinning", true) ||
+            compiledCharacterWrinkles_ != currentCharacterWrinkles ||
             compiledHalfPrecision_ != boolProperty(properties(), "halfPrecision", true) ||
             compiledStochasticFiltering_ != boolProperty(properties(), "stochasticTextureFiltering", false) ||
             compiledTerrainVirtualTexture_ != usesTerrainVirtualTexture() ||
@@ -1036,7 +1044,9 @@ void ScenePathTracePass::updateMaterialProgramBins()
         const auto valueId = values->instances()[index].programId;
         if (valueId != 0) {
             family = values->manifests()[valueId - 1].closureFamily;
-            if (family != MaterialClosureFamily::OpenPBRCompositeClosure) { program = &closurePrograms_[valueId]; }
+            if (valueId < closurePrograms_.size() && closurePrograms_[valueId].valid()) {
+                program = &closurePrograms_[valueId];
+            }
         }
         const auto key = executableKey(program);
         auto found = std::find_if(materialProgramBins_.begin() + 1, materialProgramBins_.end(),

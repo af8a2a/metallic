@@ -30,6 +30,7 @@ struct MaterialExecutableArtifact
     uint32_t resourceParameterSize = 0;
     bool requiresRayQuery = false;
     ParameterTransport rootTransport = ParameterTransport::DescriptorBuffer;
+    bool indirectBindable = false;
 };
 
 struct MaterialProgramCompileOptions

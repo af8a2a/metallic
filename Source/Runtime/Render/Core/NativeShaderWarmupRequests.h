@@ -128,7 +128,8 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
         matches("Features/Samples/RTXCRMaterialSample", {"rtxcrMaterialSampleMain"}) ||
         matches("Features/VisibilityBuffer/VisibilityBufferMaterial", {"visibilityBufferMaterialMain"}) ||
         matches("Features/VisibilityBuffer/VisibilityMaterialBinning", {"materialBinningResetMain", "materialBinningCountMain",
-            "materialBinningAllocateMain", "materialBinningClassifyMain", "materialBinningArgumentsMain"}) ||
+            "materialBinningAllocateMain", "materialBinningClassifyMain", "materialBinningArgumentsMain",
+            "materialBinningBuildDGCMain"}) ||
         matches("Features/Lighting/ScreenSpaceShadows", {"rayTracedShadowsMain"})) { return static_cast<uint32_t>(sizeof(GPUBufferSpan)); }
     for (const auto program : {SceneShaderProgram::PathTrace, SceneShaderProgram::PathTraceGuides,
             SceneShaderProgram::OpenPBRPathTrace, SceneShaderProgram::OpenPBRPathTraceGuides,

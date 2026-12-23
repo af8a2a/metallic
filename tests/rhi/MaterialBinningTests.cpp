@@ -835,5 +835,569 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(TwoBinProgramBinningTest);
 
+class DynamicDualModeBinningProbePass final : public render::UnsafePass {
+public:
+    DynamicDualModeBinningProbePass(uint32_t binCount, render::MaterialBinningMode mode, bool expectPixelMode)
+        : binCount_(binCount), mode_(mode), expectPixelMode_(expectPixelMode) {}
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext& context) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureInput("visibility").sampledRead();
+        for (const char* name : {"records", "groups", "instances", "materials", "shadingMaterials"}) {
+            reflection.addBufferInput(name).shaderRead();
+        }
+        reflection.addBufferOutput("data").buffer(
+            (uint64_t(context.width) * context.height * 3 + binCount_ * 5 + 2) * 4, 4).storageReadWrite();
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        using namespace render;
+        device_ = context.device;
+        const ComputeResourceBindingDesc bindings[] = {
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, bins)},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, tiles)},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, arguments)},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, output)},
+        };
+        const std::string binCountStr = std::to_string(binCount_);
+        const char* entries[] = {"materialReadbackResetMain", "materialIndirectProbeMain"};
+        const SlangMacroDefine defines[] = {
+            {"PROBE_BIN_COUNT", binCountStr.c_str()},
+            {"PROBE_PIXEL_MODE", expectPixelMode_ ? "1" : "0"},
+        };
+        for (uint32_t i = 0; i < 2u; ++i) {
+            ShaderCompileResult shader;
+            auto result = compileSlangShaderToSpirv({
+                .moduleName = "MaterialBinningProbe",
+                .entryPointName = entries[i],
+                .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders",
+                .macroDefines = defines,
+            }, shader.diagnostics).transform([&](auto value) { shader = std::move(value); });
+            if (!result) { log = shader.diagnostics; return result; }
+            result = programs_[i].initialize(*device_, {
+                .spirv = shader.spirv,
+                .pushConstantSize = 16,
+                .bindings = bindings,
+                .requiresRayQuery = false,
+                .resourceParameterSize = sizeof(metallic::tests::MaterialBinningProbeResources),
+            }, log);
+            if (!result) { return result; }
+        }
+        return {};
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        using namespace render;
+        auto& commands = context.commandBuffer();
+        const uint32_t phase = uint32_t(context.frameIndex() % 4);
+        auto* shadingMaterials = context.inputBuffer("shadingMaterials").buffer();
+        const uint32_t matCount = uint32_t(shadingMaterials->desc().size / sizeof(SceneMaterialData));
+        std::vector<uint32_t> mapping(matCount);
+        for (uint32_t i = 0; i < matCount; ++i) {
+            mapping[i] = 1u + (i + phase) % (binCount_ - 1u);
+        }
+        MaterialBinningResult bins;
+        std::string log;
+        {
+            auto timing = context.profileScope("Dual-mode classification");
+            auto result = binning_.record(*device_, commands, {
+                .visibility = context.inputTexture("visibility").view(),
+                .streamRecords = context.inputBuffer("records").buffer(),
+                .streamGroups = context.inputBuffer("groups").buffer(),
+                .instances = context.inputBuffer("instances").buffer(),
+                .materials = context.inputBuffer("materials").buffer(),
+                .shadingMaterials = shadingMaterials,
+                .shadingMaterialCount = matCount,
+                .width = context.width(),
+                .height = context.height(),
+                .materialProgramBins = mapping,
+                .programBinCount = binCount_,
+                .mode = mode_,
+            }, log);
+            if (!result) { return makeError(result.error()); }
+            bins = *result;
+        }
+        if (bins.pixelMode != expectPixelMode_) { return makeError(Error::Failure); }
+        uint32_t push[]{context.width(), context.height(), binCount_, phase};
+        const ComputeDispatchBinding bindings[] = {
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, bins), .buffer = bins.bins},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, tiles), .buffer = bins.tiles},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, arguments), .buffer = bins.arguments},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, output), .buffer = context.outputBuffer("data").buffer()},
+        };
+        BufferBarrierDesc argumentBarrier{
+            .buffer = bins.arguments,
+            .before = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+        };
+        if (auto r = commands.synchronize({.buffers = {&argumentBarrier, 1}}); !r) { return r; }
+        const uint32_t resetGroups = (std::max(push[0] * push[1], binCount_) + 63u) / 64u;
+        if (auto r = programs_[0].dispatch({.commandBuffer = &commands, .bindings = bindings, .pushData = push,
+                .pushDataSize = sizeof(push), .groupCountX = std::min(resetGroups, 65535u),
+                .groupCountY = (resetGroups + 65534u) / 65535u}); !r) { return r; }
+        std::swap(argumentBarrier.before, argumentBarrier.after);
+        if (auto r = commands.synchronize({.buffers = {&argumentBarrier, 1}}); !r) { return r; }
+        const BufferBarrierDesc outputBarrier{
+            .buffer = context.outputBuffer("data").buffer(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+        };
+        if (auto r = commands.synchronize({.buffers = {&outputBarrier, 1}}); !r) { return r; }
+        std::vector<std::array<uint32_t, 4>> constants(binCount_);
+        std::vector<TestComputeIndirectDispatch> dispatches(binCount_);
+        for (uint32_t bin = 0; bin < binCount_; ++bin) {
+            constants[bin] = {push[0], push[1], binCount_, bin};
+            dispatches[bin] = {.pushData = constants[bin].data(), .argumentOffset = uint64_t(bin) * 12, .program = nullptr};
+        }
+        return programs_[1].dispatchIndirectBatch({.commandBuffer = &commands, .bindings = bindings,
+            .pushDataSize = sizeof(push), .indirectArguments = bins.arguments}, dispatches);
+    }
+
+private:
+    uint32_t binCount_;
+    render::MaterialBinningMode mode_;
+    bool expectPixelMode_;
+    render::Device* device_ = nullptr;
+    std::array<render::ComputeProgram, 2> programs_;
+    render::MaterialBinning binning_;
+};
+
+class DynamicDualModeBinningTest final : public RHITest {
+public:
+    DynamicDualModeBinningTest() { type = RHITestType::Rendering; name = "material_program_binning_dynamic_dual_mode"; }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        auto created = bench::createTestDevice(context, {.applicationName = "Dynamic dual-mode binning",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true});
+        if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
+        if (!created) { return RHITestResult::fail("Dynamic dual-mode binning device failed"); }
+        auto device = std::move(*created);
+        if (!device->capabilities().computeSubgroupBallotArithmetic || device->capabilities().subgroupSize != 32) {
+            return RHITestResult::skip("Requires native wave32");
+        }
+
+        struct CaseDesc {
+            uint32_t bins;
+            uint32_t materials;
+            MaterialBinningMode mode;
+            bool expectPixelMode;
+            const char* label;
+        };
+        // Covers <=64 Auto->Tile, >64 Auto->Pixel, explicit Tile/Pixel at 128 bins,
+        // and 520 bins crossing both the 64-bin legacy limit and the 512-bin LDS limit.
+        const CaseDesc cases[] = {
+            {64u, 257u, MaterialBinningMode::Auto, false, "auto_64_tile"},
+            {65u, 257u, MaterialBinningMode::Auto, true, "auto_65_pixel"},
+            {128u, 521u, MaterialBinningMode::Tile, false, "tile_128"},
+            {128u, 521u, MaterialBinningMode::ScalarizedPixel, true, "pixel_128"},
+            {520u, 1031u, MaterialBinningMode::Tile, false, "tile_520_overflow_lds"},
+            {520u, 1031u, MaterialBinningMode::ScalarizedPixel, true, "pixel_520_overflow_lds"},
+        };
+        for (const auto& c : cases) {
+            registerRenderGraphPassType("DualBinFixture", "Dual fixture", [m = c.materials] {
+                return std::make_unique<MaterialBinningProbePass>(true, false, m);
+            });
+            registerRenderGraphPassType("DualBinProbe", "Dual probe", [c] {
+                return std::make_unique<DynamicDualModeBinningProbePass>(c.bins, c.mode, c.expectPixelMode);
+            });
+            registerRenderGraphPassType("DualBinReadback", "Dual readback", [b = c.bins] {
+                return std::make_unique<MaterialBinningReadbackPass>(b);
+            });
+            RenderGraph graph;
+            graph.addNode("DualBinFixture", "Fixture");
+            graph.addNode("DualBinProbe", "Probe");
+            for (const char* field : {"visibility", "records", "groups", "instances", "materials", "shadingMaterials"}) {
+                graph.addEdge(std::string("Fixture.") + field, std::string("Probe.") + field);
+            }
+            graph.addNode("DualBinReadback", "Readback");
+            graph.addEdge("Probe.data", "Readback.source");
+            graph.markOutput("Readback.data");
+
+            for (const auto extent : {std::array<uint32_t, 2>{1, 1}, {8, 4}, {17, 9}, {193, 157}}) {
+                const auto [width, height] = extent;
+                RenderGraphExecutor executor;
+                std::string log;
+                if (!executor.compile(*device, graph, width, height, log)) { return RHITestResult::fail(std::string(c.label) + ": " + log); }
+                const uint32_t header = c.bins * 5u + 2u;
+                const uint32_t columns = (width + 7u) / 8u;
+                const uint32_t rows = (height + 3u) / 4u;
+                for (uint32_t frame = 0; frame < 3u; ++frame) {
+                    auto execResult = executor.execute({.graphicsQueue = device->getQueue(QueueType::Graphics)});
+                    if (!execResult || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                        return RHITestResult::fail(std::string(c.label) + ": execution failed");
+                    }
+                    auto* buffer = executor.outputResource("Readback.data")->buffer;
+                    buffer->invalidate();
+                    const auto* data = static_cast<const uint32_t*>(buffer->map());
+                    if (!data) { return RHITestResult::fail("Readback mapping failed"); }
+                    std::vector<uint32_t> values(data, data + buffer->desc().size / 4);
+                    buffer->unmap();
+                    if (values[header - 1] != 0u) {
+                        return RHITestResult::fail(std::string(c.label) + ": invalid task/pixel bounds detected");
+                    }
+                    const uint32_t phase = values[header - 2];
+                    std::vector<uint32_t> expectedCounts(c.bins, 0u);
+                    for (uint32_t pixel = 0; pixel < width * height; ++pixel) {
+                        const uint32_t kind = pixel % (c.materials + 5u);
+                        const uint32_t source = (((kind * 17u) % c.materials) * 73u) % c.materials;
+                        const uint32_t expected = (kind < c.materials && width != 8u) ? 1u + (source + phase) % (c.bins - 1u) : 0u;
+                        const uint32_t offset = header + pixel * 3u;
+                        if (values[offset] != expected || values[offset + 1u] != 1u || values[offset + 2u] != 32u) {
+                            return RHITestResult::fail(std::string(c.label) + " pixel=" + std::to_string(pixel) +
+                                " expected=" + std::to_string(expected) + " actual=" + std::to_string(values[offset]) +
+                                " writes=" + std::to_string(values[offset + 1u]));
+                        }
+                        if (c.expectPixelMode) {
+                            ++expectedCounts[expected];
+                        }
+                    }
+                    if (!c.expectPixelMode) {
+                        std::vector<std::vector<uint32_t>> tileBins(size_t(columns) * rows);
+                        for (uint32_t pixel = 0; pixel < width * height; ++pixel) {
+                            const uint32_t kind = pixel % (c.materials + 5u);
+                            const uint32_t source = (((kind * 17u) % c.materials) * 73u) % c.materials;
+                            const uint32_t expected = (kind < c.materials && width != 8u) ? 1u + (source + phase) % (c.bins - 1u) : 0u;
+                            const uint32_t tile = (pixel / width / 4u) * columns + (pixel % width / 8u);
+                            auto& list = tileBins[tile];
+                            if (std::find(list.begin(), list.end(), expected) == list.end()) {
+                                list.push_back(expected);
+                                ++expectedCounts[expected];
+                            }
+                        }
+                    }
+                    uint32_t runningOffset = 0u;
+                    for (uint32_t bin = 0; bin < c.bins; ++bin) {
+                        const uint32_t actualOffset = values[bin * 5u];
+                        const uint32_t actualCount = values[bin * 5u + 1u];
+                        const uint32_t expectedGroups = c.expectPixelMode ? (expectedCounts[bin] + 31u) / 32u : expectedCounts[bin];
+                        if (actualOffset != runningOffset || actualCount != expectedCounts[bin] ||
+                            values[bin * 5u + 2u] != std::min(expectedGroups, 65535u) ||
+                            values[bin * 5u + 3u] != (expectedGroups + 65534u) / 65535u ||
+                            values[bin * 5u + 4u] != 1u) {
+                            return RHITestResult::fail(std::string(c.label) + " bin=" + std::to_string(bin) +
+                                " offset/count/args mismatch: actualCount=" + std::to_string(actualCount) +
+                                " expectedCount=" + std::to_string(expectedCounts[bin]));
+                        }
+                        runningOffset += actualCount;
+                    }
+                }
+            }
+        }
+        return RHITestResult::pass("Dynamic 64/65/128/520-bin dual-mode Tile & ScalarizedPixel classification, parallel prefix sum, LDS overflow (>512) and indirect dispatch verified");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(DynamicDualModeBinningTest);
+
+class MaterialBinningDGCProbePass final : public render::UnsafePass {
+public:
+    MaterialBinningDGCProbePass(uint32_t binCount, uint32_t uniquePipelineCount,
+        render::MaterialBinningMode mode, bool useDgc)
+        : binCount_(binCount), uniquePipelineCount_(uniquePipelineCount), mode_(mode), useDgc_(useDgc) {}
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext& context) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addTextureInput("visibility").sampledRead();
+        for (const char* name : {"records", "groups", "instances", "materials", "shadingMaterials"}) {
+            reflection.addBufferInput(name).shaderRead();
+        }
+        reflection.addBufferOutput("data").buffer(
+            (uint64_t(context.width) * context.height * 3 + binCount_ * 5 + 2) * 4, 4).storageReadWrite();
+        return reflection;
+    }
+
+    render::Result<> compile(const render::RenderGraphCompileContext& context, std::string& log) override
+    {
+        using namespace render;
+        device_ = context.device;
+        const ComputeResourceBindingDesc bindings[] = {
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, bins)},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, tiles)},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, arguments)},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, output)},
+        };
+        const std::string binCountStr = std::to_string(binCount_);
+        const bool pixelMode = mode_ == MaterialBinningMode::ScalarizedPixel ||
+            (mode_ == MaterialBinningMode::Auto && binCount_ > kMaterialBinPixelModeAutoThreshold);
+        const SlangMacroDefine resetDefines[] = {
+            {"PROBE_BIN_COUNT", binCountStr.c_str()},
+            {"PROBE_PIXEL_MODE", pixelMode ? "1" : "0"},
+        };
+        ShaderCompileResult resetShader;
+        if (auto r = compileSlangShaderToSpirv({
+                .moduleName = "MaterialBinningProbe",
+                .entryPointName = "materialReadbackResetMain",
+                .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders",
+                .macroDefines = resetDefines,
+            }, resetShader.diagnostics).transform([&](auto v) { resetShader = std::move(v); }); !r) {
+            log = resetShader.diagnostics;
+            return r;
+        }
+        if (auto r = initializeResourceKernel(*device_, {
+                .spirv = resetShader.spirv,
+                .pushConstantSize = 16,
+                .bindings = bindings,
+                .requiresRayQuery = false,
+                .resourceParameterSize = sizeof(metallic::tests::MaterialBinningProbeResources),
+                .rootTransport = ParameterTransport::DescriptorBuffer,
+            }, resetKernel_, resetEncoder_, log); !r) { return r; }
+
+        shadeKernels_.resize(uniquePipelineCount_);
+        shadeEncoders_.resize(uniquePipelineCount_);
+        for (uint32_t p = 0; p < uniquePipelineCount_; ++p) {
+            const SlangMacroDefine shadeDefines[] = {
+                {"PROBE_BIN_COUNT", binCountStr.c_str()},
+                {"PROBE_PIXEL_MODE", pixelMode ? "1" : "0"},
+                {"PROBE_ALTERNATE", (p & 1u) != 0u ? "1" : "0"},
+            };
+            ShaderCompileResult shader;
+            if (auto r = compileSlangShaderToSpirv({
+                    .moduleName = "MaterialBinningProbe",
+                    .entryPointName = "materialIndirectProbeMain",
+                    .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders",
+                    .macroDefines = shadeDefines,
+                }, shader.diagnostics).transform([&](auto v) { shader = std::move(v); }); !r) {
+                log = shader.diagnostics;
+                return r;
+            }
+            if (auto r = initializeResourceKernel(*device_, {
+                    .spirv = shader.spirv,
+                    .pushConstantSize = 16,
+                    .bindings = bindings,
+                    .requiresRayQuery = false,
+                    .resourceParameterSize = sizeof(metallic::tests::MaterialBinningProbeResources),
+                    .rootTransport = ParameterTransport::DescriptorBuffer,
+                    .indirectBindable = useDgc_,
+                }, shadeKernels_[p], shadeEncoders_[p], log); !r) { return r; }
+        }
+        return {};
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        using namespace render;
+        auto& commands = context.commandBuffer();
+        const uint32_t phase = uint32_t(context.frameIndex() % 4);
+        auto* shadingMaterials = context.inputBuffer("shadingMaterials").buffer();
+        const uint32_t matCount = uint32_t(shadingMaterials->desc().size / sizeof(SceneMaterialData));
+        // Leave half the bins intentionally empty to exercise GPU empty-bin compaction.
+        const uint32_t activeBins = std::max<uint32_t>(2u, binCount_ / 2u);
+        std::vector<uint32_t> mapping(matCount);
+        for (uint32_t i = 0; i < matCount; ++i) {
+            mapping[i] = 1u + ((i + phase) % (activeBins - 1u)) * 2u;
+            if (mapping[i] >= binCount_) { mapping[i] = binCount_ - 1u; }
+        }
+        MaterialBinningResult bins;
+        std::string log;
+        auto binRes = binning_.record(*device_, commands, {
+            .visibility = context.inputTexture("visibility").view(),
+            .streamRecords = context.inputBuffer("records").buffer(),
+            .streamGroups = context.inputBuffer("groups").buffer(),
+            .instances = context.inputBuffer("instances").buffer(),
+            .materials = context.inputBuffer("materials").buffer(),
+            .shadingMaterials = shadingMaterials,
+            .shadingMaterialCount = matCount,
+            .width = context.width(),
+            .height = context.height(),
+            .materialProgramBins = mapping,
+            .programBinCount = binCount_,
+            .mode = mode_,
+        }, log);
+        if (!binRes) { return makeError(binRes.error()); }
+        bins = *binRes;
+
+        uint32_t push[]{context.width(), context.height(), binCount_, phase};
+        const ComputeDispatchBinding bindings[] = {
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, bins), .buffer = bins.bins},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, tiles), .buffer = bins.tiles},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, arguments), .buffer = bins.arguments},
+            {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, output), .buffer = context.outputBuffer("data").buffer()},
+        };
+        BufferBarrierDesc argumentBarrier{
+            .buffer = bins.arguments,
+            .before = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+        };
+        if (auto r = commands.synchronize({.buffers = {&argumentBarrier, 1}}); !r) { return r; }
+        const uint32_t resetGroups = (std::max(push[0] * push[1], binCount_) + 63u) / 64u;
+        if (auto r = dispatchResources(resetKernel_, resetEncoder_, {
+                .commandBuffer = &commands, .bindings = bindings, .pushData = push, .pushDataSize = sizeof(push),
+                .groupCountX = std::min(resetGroups, 65535u), .groupCountY = (resetGroups + 65534u) / 65535u}); !r) {
+            return r;
+        }
+        const BufferBarrierDesc outputBarrier{
+            .buffer = context.outputBuffer("data").buffer(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+        };
+        if (auto r = commands.synchronize({.buffers = {&outputBarrier, 1}}); !r) { return r; }
+        if (!useDgc_) {
+            std::swap(argumentBarrier.before, argumentBarrier.after);
+            if (auto r = commands.synchronize({.buffers = {&argumentBarrier, 1}}); !r) { return r; }
+        }
+        std::vector<std::array<uint32_t, 4>> constants(binCount_);
+        std::vector<ComputeIndirectDispatch> dispatches(binCount_);
+        for (uint32_t bin = 0; bin < binCount_; ++bin) {
+            constants[bin] = {push[0], push[1], binCount_, bin};
+            const uint32_t pipeIdx = bin % uniquePipelineCount_;
+            dispatches[bin] = {
+                .pushData = constants[bin].data(),
+                .argumentOffset = uint64_t(bin) * 12,
+                .kernel = &shadeKernels_[pipeIdx],
+                .encoder = &shadeEncoders_[pipeIdx],
+            };
+        }
+        const ComputeDispatchDesc dispatchDesc{
+            .commandBuffer = &commands,
+            .bindings = bindings,
+            .pushDataSize = sizeof(push),
+            .indirectArguments = bins.arguments,
+        };
+        if (useDgc_) {
+            return binning_.dispatchGenerated(*device_, commands, shadeKernels_[0], shadeEncoders_[0],
+                dispatchDesc, dispatches, log);
+        }
+        return dispatchResources(shadeKernels_[0], shadeEncoders_[0], dispatchDesc, dispatches);
+    }
+
+private:
+    uint32_t binCount_;
+    uint32_t uniquePipelineCount_;
+    render::MaterialBinningMode mode_;
+    bool useDgc_;
+    render::Device* device_ = nullptr;
+    render::ComputeKernel resetKernel_;
+    render::ComputeResourceEncoder resetEncoder_;
+    std::vector<render::ComputeKernel> shadeKernels_;
+    std::vector<render::ComputeResourceEncoder> shadeEncoders_;
+    render::MaterialBinning binning_;
+};
+
+class MaterialBinningDGCTest final : public RHITest {
+public:
+    MaterialBinningDGCTest() { type = RHITestType::Rendering; name = "material_program_binning_dgc_dispatch"; }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        auto created = bench::createTestDevice(context, {.applicationName = "Material binning DGC",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
+            .enableDeviceGeneratedCommands = true});
+        if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("Requires bindless descriptors"); }
+        if (!created) { return RHITestResult::fail("DGC binning device failed"); }
+        auto device = std::move(*created);
+        if (!device->capabilities().computeSubgroupBallotArithmetic || device->capabilities().subgroupSize != 32) {
+            return RHITestResult::skip("Requires native wave32");
+        }
+        if (!MaterialBinning::supportsDeviceGeneratedCommands(*device)) {
+            return RHITestResult::skip("Requires VK_EXT_device_generated_commands compute pipeline binding");
+        }
+
+        // Verify Auto / On / Off DGC policy contract across boundary bin counts.
+        static_assert(kMaterialBinDGCAutoThreshold == 32u);
+        if (shouldUseMaterialBinningDGC(128u, MaterialDGCMode::Auto, false) ||
+            shouldUseMaterialBinningDGC(128u, MaterialDGCMode::On, false) ||
+            shouldUseMaterialBinningDGC(1u, MaterialDGCMode::On, true) ||
+            shouldUseMaterialBinningDGC(0u, MaterialDGCMode::Auto, true) ||
+            shouldUseMaterialBinningDGC(2u, MaterialDGCMode::Off, true) ||
+            shouldUseMaterialBinningDGC(32u, MaterialDGCMode::Off, true) ||
+            shouldUseMaterialBinningDGC(128u, MaterialDGCMode::Off, true) ||
+            shouldUseMaterialBinningDGC(2u, MaterialDGCMode::Auto, true) ||
+            shouldUseMaterialBinningDGC(16u, MaterialDGCMode::Auto, true) ||
+            shouldUseMaterialBinningDGC(kMaterialBinDGCAutoThreshold - 1u, MaterialDGCMode::Auto, true) ||
+            !shouldUseMaterialBinningDGC(kMaterialBinDGCAutoThreshold, MaterialDGCMode::Auto, true) ||
+            !shouldUseMaterialBinningDGC(128u, MaterialDGCMode::Auto, true) ||
+            !shouldUseMaterialBinningDGC(2u, MaterialDGCMode::On, true) ||
+            !shouldUseMaterialBinningDGC(3u, MaterialDGCMode::On, true)) {
+            return RHITestResult::fail("MaterialDGCMode Auto/On/Off threshold policy mismatch");
+        }
+
+        constexpr uint32_t kMaterials = 257;
+        struct PolicyCase {
+            uint32_t bins;
+            MaterialBinningMode binMode;
+            MaterialDGCMode dgcMode;
+        };
+        const PolicyCase cases[] = {
+            {5u, MaterialBinningMode::Tile, MaterialDGCMode::On},
+            {kMaterialBinDGCAutoThreshold - 1u, MaterialBinningMode::Tile, MaterialDGCMode::Auto},
+            {kMaterialBinDGCAutoThreshold, MaterialBinningMode::Tile, MaterialDGCMode::Auto},
+            {128u, MaterialBinningMode::Tile, MaterialDGCMode::Auto},
+            {128u, MaterialBinningMode::ScalarizedPixel, MaterialDGCMode::Auto},
+            {64u, MaterialBinningMode::Tile, MaterialDGCMode::Off},
+        };
+        for (const auto& c : cases) {
+            const uint32_t kBins = c.bins;
+            constexpr uint32_t kPipelines = 4;
+            const bool resolvedDgc = shouldUseMaterialBinningDGC(kBins, c.dgcMode, true);
+            std::array<std::vector<uint32_t>, 2> readbacks;
+            for (uint32_t arm = 0; arm < 2u; ++arm) {
+                const bool useDgc = arm == 1u ? resolvedDgc : false;
+                registerRenderGraphPassType("DGCBinFixture", "DGC fixture", [=] {
+                    return std::make_unique<MaterialBinningProbePass>(true, false, kMaterials);
+                });
+                registerRenderGraphPassType("DGCBinProbe", "DGC probe", [=] {
+                    return std::make_unique<MaterialBinningDGCProbePass>(kBins, kPipelines, c.binMode, useDgc);
+                });
+                registerRenderGraphPassType("DGCBinReadback", "DGC readback", [=] {
+                    return std::make_unique<MaterialBinningReadbackPass>(kBins);
+                });
+                RenderGraph graph;
+                graph.addNode("DGCBinFixture", "Fixture");
+                graph.addNode("DGCBinProbe", "Probe");
+                for (const char* field : {"visibility", "records", "groups", "instances", "materials", "shadingMaterials"}) {
+                    graph.addEdge(std::string("Fixture.") + field, std::string("Probe.") + field);
+                }
+                graph.addNode("DGCBinReadback", "Readback");
+                graph.addEdge("Probe.data", "Readback.source");
+                graph.markOutput("Readback.data");
+
+                RenderGraphExecutor executor;
+                std::string log;
+                if (!executor.compile(*device, graph, 193, 157, log)) { return RHITestResult::fail(log); }
+                for (uint32_t frame = 0; frame < 4u; ++frame) {
+                    auto exec = executor.execute({.graphicsQueue = device->getQueue(QueueType::Graphics)});
+                    if (!exec || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                        return RHITestResult::fail(std::string(useDgc ? "DGC" : "Loop") + " execution failed");
+                    }
+                    if (frame == 3u) {
+                        auto* buffer = executor.outputResource("Readback.data")->buffer;
+                        buffer->invalidate();
+                        const auto* data = static_cast<const uint32_t*>(buffer->map());
+                        if (!data) { return RHITestResult::fail("DGC readback map failed"); }
+                        readbacks[arm].assign(data, data + buffer->desc().size / 4);
+                        buffer->unmap();
+                    }
+                }
+            }
+            if (readbacks[0] != readbacks[1]) {
+                return RHITestResult::fail("DGC policy readback differed from indirect dispatch batch for bins=" + std::to_string(kBins));
+            }
+            const uint32_t header = kBins * 5u + 2u;
+            if (readbacks[1][header - 1u] != 0u) {
+                return RHITestResult::fail("DGC dispatch recorded out-of-bounds pixel/tile error");
+            }
+            for (uint32_t pixel = 0; pixel < 193u * 157u; ++pixel) {
+                const uint32_t offset = header + pixel * 3u;
+                const uint32_t bin = readbacks[1][offset];
+                const uint32_t writes = readbacks[1][offset + 1u];
+                const uint32_t tag = readbacks[1][offset + 2u];
+                const uint32_t expectedTag = ((bin % kPipelines) & 1u) != 0u ? 132u : 32u;
+                if (bin >= kBins || writes != 1u || tag != expectedTag) {
+                    return RHITestResult::fail("DGC pipeline switching/shading mismatch at pixel=" + std::to_string(pixel));
+                }
+            }
+        }
+        return RHITestResult::pass("MaterialDGCMode Auto(>=32)/On/Off policy and 5/31/32/64/128-bin DGC ExecutionSet + Preprocess/Execute match indirect loop bit-for-bit in Tile & ScalarizedPixel modes");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(MaterialBinningDGCTest);
+
 } // namespace
 } // namespace metallic::tests

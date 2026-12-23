@@ -86,7 +86,8 @@ using Metallic.VisibilityLighting;
 
 #define gVisibilityDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneVisibilityDepthOffset))
 #define gMaterialBins typedBufferSpan<MaterialBin>(getSceneResourceParameterField<BufferSpan<uint>>(kSceneMaterialBinsOffset))
-#define gMaterialTiles typedBufferSpan<MaterialTile>(getSceneResourceParameterField<BufferSpan<uint>>(kSceneMaterialTilesOffset))
+#define gMaterialTileWords getSceneResourceParameterField<BufferSpan<uint>>(kSceneMaterialTilesOffset)
+#define gMaterialTiles typedBufferSpan<MaterialTile>(gMaterialTileWords)
 #define gUpscalerMotion resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float2>>>(kSceneUpscalerMotionOffset))
 #define gUpscalerDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerDepthOffset))
 
@@ -226,10 +227,20 @@ void visibilityBufferDeferredBinnedMain(uint3 group : SV_GroupID)
     if (!gMaterialBins.contains(binIndex)) { return; }
     MaterialBin bin = gMaterialBins[binIndex];
     uint index = group.y * kMaterialBinMaxGroupsX + group.x;
-    uint tileCount = gMaterialTiles.length();
-    if (index >= bin.count || bin.offset >= tileCount || index >= tileCount - bin.offset) { return; }
-    MaterialTile tile = gMaterialTiles[bin.offset + index];
     uint lane = WaveGetLaneIndex();
-    if ((tile.laneMask & (1u << lane)) == 0u) { return; }
-    shadeVisibilityPixel(materialTilePixel(tile, lane, push.width), push, view, basis);
+    uint2 pixel;
+    if ((push.deferredSettings & kSceneDeferredPixelBinning) != 0u) {
+        uint elemIndex = index * kMaterialBinGroupSize + lane;
+        uint wordCount = gMaterialTileWords.length();
+        if (elemIndex >= bin.count || bin.offset >= wordCount || elemIndex >= wordCount - bin.offset) { return; }
+        uint packedPixel = gMaterialTileWords[bin.offset + elemIndex];
+        pixel = uint2(packedPixel & 0xffffu, packedPixel >> 16u);
+    } else {
+        uint tileCount = gMaterialTiles.length();
+        if (index >= bin.count || bin.offset >= tileCount || index >= tileCount - bin.offset) { return; }
+        MaterialTile tile = gMaterialTiles[bin.offset + index];
+        if ((tile.laneMask & (1u << lane)) == 0u) { return; }
+        pixel = materialTilePixel(tile, lane, push.width);
+    }
+    shadeVisibilityPixel(pixel, push, view, basis);
 }

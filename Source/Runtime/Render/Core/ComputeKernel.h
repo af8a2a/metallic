@@ -16,6 +16,7 @@ struct ComputeKernelDesc {
     // Null automatically selects ShaderRegistry's persistent cache.
     PipelineCache* pipelineCache = nullptr;
     std::span<const ShaderSpecializationConstant> specializationConstants;
+    bool indirectBindable = false;
 };
 
 class ComputeKernel;
@@ -46,6 +47,8 @@ public:
     bool valid() const { return impl_ != nullptr; }
     void clear() { impl_.reset(); }
     ParameterABI parameterABI() const;
+    ComputePipeline* pipeline() const;
+    bool indirectBindable() const;
     [[nodiscard]] Result<PreparedComputeDispatch> prepareDispatch(const EncodedParameters& params,
         uint32_t x, uint32_t y = 1, uint32_t z = 1) const;
     [[nodiscard]] Result<PreparedComputeDispatch> prepareIndirectBatch(

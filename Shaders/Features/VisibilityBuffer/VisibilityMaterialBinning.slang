@@ -52,7 +52,7 @@ uint materialClassFromRecord(uint recordIndex, MaterialBinningParams push)
     // Single active foreground program bin: CPU validation guarantees every
     // valid shading material maps to bin 1.
     return 1u;
-#elif METALLIC_MATERIAL_BINNING_MODE == 1
+#elif METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4
     uint sourceMaterial = push.materials[material].identity.z;
     // Match the deferred reconstruction's fallback material exactly.
     sourceMaterial = sourceMaterial < count ? sourceMaterial : 0u;
@@ -74,14 +74,21 @@ uint materialClassForPixel(uint2 pixel)
     return materialClassFromRecord(recordIndex, push);
 }
 
-static const uint kMaterialBinSmemLimit = 64u;
+static const uint kMaterialBinSmemLimit = 512u;
 groupshared uint gsMaterialBinCounts[kMaterialBinSmemLimit];
 
-uint addMaterialBinCount(RWBufferSpan<MaterialBin> bins, uint bin)
+uint addMaterialBinCount(RWBufferSpan<MaterialBin> bins, uint bin, uint delta = 1u)
 {
     uint slot;
-    resolveUniform(bins.resource).InterlockedAdd(bins.byteOffset + bin * sizeof(MaterialBin) + 4u, 1u, slot);
+    resolveUniform(bins.resource).InterlockedAdd(bins.byteOffset + bin * sizeof(MaterialBin) + 4u, delta, slot);
     return slot;
+}
+
+void storePackedPixelCoord(RWBufferSpan<MaterialTile> tiles, uint index, uint packedPixel)
+{
+    if (index < tiles.count * 2u) {
+        resolveUniform(tiles.resource).Store(tiles.byteOffset + index * 4u, packedPixel);
+    }
 }
 
 void emitAllocatedMaterialBinTile(RWBufferSpan<MaterialBin> bins, RWBufferSpan<uint> binOffsets, RWBufferSpan<MaterialTile> tiles, uint bin, uint mask, MaterialTile tile)
@@ -202,8 +209,9 @@ void materialBinningCountMain(uint3 group : SV_GroupID, uint tid : SV_GroupIndex
     RWBufferSpan<MaterialBin> bins = push.bins;
     RWBufferSpan<uint> tileSummaries = push.tileSummaries;
     RWBufferSpan<uint> tilePixelBins = push.tilePixelBins;
-    if (tid < kMaterialBinSmemLimit) {
-        gsMaterialBinCounts[tid] = 0u;
+    uint smemLimit = min(push.programBinCount, kMaterialBinSmemLimit);
+    for (uint b = tid; b < smemLimit; b += 256u) {
+        gsMaterialBinCounts[b] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -214,20 +222,30 @@ void materialBinningCountMain(uint3 group : SV_GroupID, uint tid : SV_GroupIndex
         uint firstType = WaveReadLaneAt(materialClass, firstbitlow(waveTile.validMask));
         uint firstMask = WaveActiveBallot(waveTile.valid && materialClass == firstType).x;
         if (firstMask == waveTile.validMask) {
+#if METALLIC_MATERIAL_BINNING_MODE == 4
+            uint delta = countbits(firstMask);
+#else
+            uint delta = 1u;
+#endif
             if (WaveIsFirstLane()) {
-                if (firstType < kMaterialBinSmemLimit) {
-                    InterlockedAdd(gsMaterialBinCounts[firstType], 1u);
+                if (firstType < smemLimit) {
+                    InterlockedAdd(gsMaterialBinCounts[firstType], delta);
                 } else {
-                    addMaterialBinCount(bins, firstType);
+                    addMaterialBinCount(bins, firstType, delta);
                 }
                 tileSummaries.store(waveTile.tileIndex, (firstType << 1u) | 1u);
             }
         } else {
+#if METALLIC_MATERIAL_BINNING_MODE == 4
+            uint firstDelta = countbits(firstMask);
+#else
+            uint firstDelta = 1u;
+#endif
             if (WaveIsFirstLane()) {
-                if (firstType < kMaterialBinSmemLimit) {
-                    InterlockedAdd(gsMaterialBinCounts[firstType], 1u);
+                if (firstType < smemLimit) {
+                    InterlockedAdd(gsMaterialBinCounts[firstType], firstDelta);
                 } else {
-                    addMaterialBinCount(bins, firstType);
+                    addMaterialBinCount(bins, firstType, firstDelta);
                 }
                 tileSummaries.store(waveTile.tileIndex, 0u);
             }
@@ -235,11 +253,16 @@ void materialBinningCountMain(uint3 group : SV_GroupID, uint tid : SV_GroupIndex
             while (remaining != 0u) {
                 uint type = WaveReadLaneAt(materialClass, firstbitlow(remaining));
                 uint mask = WaveActiveBallot(waveTile.valid && materialClass == type).x;
+#if METALLIC_MATERIAL_BINNING_MODE == 4
+                uint delta = countbits(mask);
+#else
+                uint delta = 1u;
+#endif
                 if (WaveIsFirstLane()) {
-                    if (type < kMaterialBinSmemLimit) {
-                        InterlockedAdd(gsMaterialBinCounts[type], 1u);
+                    if (type < smemLimit) {
+                        InterlockedAdd(gsMaterialBinCounts[type], delta);
                     } else {
-                        addMaterialBinCount(bins, type);
+                        addMaterialBinCount(bins, type, delta);
                     }
                 }
                 remaining &= ~mask;
@@ -248,31 +271,54 @@ void materialBinningCountMain(uint3 group : SV_GroupID, uint tid : SV_GroupIndex
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (tid < kMaterialBinSmemLimit) {
-        uint count = gsMaterialBinCounts[tid];
+    for (uint b = tid; b < smemLimit; b += 256u) {
+        uint count = gsMaterialBinCounts[b];
         if (count != 0u) {
             uint ignoredSlot;
-            resolveUniform(bins.resource).InterlockedAdd(bins.byteOffset + tid * sizeof(MaterialBin) + 4u, count, ignoredSlot);
+            resolveUniform(bins.resource).InterlockedAdd(bins.byteOffset + b * sizeof(MaterialBin) + 4u, count, ignoredSlot);
         }
     }
 }
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
-void materialBinningAllocateMain()
+[numthreads(256, 1, 1)]
+void materialBinningAllocateMain(uint tid : SV_GroupIndex)
 {
     MaterialBinningParams push = getParameters<MaterialBinningParams>();
     RWBufferSpan<MaterialBin> bins = push.bins;
     RWBufferSpan<uint> arguments = push.arguments;
-    uint offset = 0u;
-    for (uint bin = 0u; bin < push.programBinCount; ++bin) {
-        uint count = bins[bin].count;
-        MaterialBin allocated = {offset, 0u};
-        bins.store(bin, allocated);
-        // Reuse the unused indirect-argument buffer during Classify so bin offset reads
-        // do not contend with InterlockedAdd updates on bins[bin].count.
-        arguments.store(bin, offset);
-        offset += count;
+    uint waveIdx = tid >> 5u;
+    uint lane = WaveGetLaneIndex();
+    uint runningBase = 0u;
+    for (uint base = 0u; base < push.programBinCount; base += 256u) {
+        uint bin = base + tid;
+        uint count = bin < push.programBinCount ? bins[bin].count : 0u;
+        uint wavePrefix = WavePrefixSum(count);
+        if (lane == 31u) {
+            gsMaterialBinCounts[waveIdx] = wavePrefix + count;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (waveIdx == 0u) {
+            uint ws = lane < 8u ? gsMaterialBinCounts[lane] : 0u;
+            uint wp = WavePrefixSum(ws);
+            if (lane < 8u) {
+                gsMaterialBinCounts[lane] = wp;
+            }
+            if (lane == 7u) {
+                gsMaterialBinCounts[8u] = wp + ws;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (bin < push.programBinCount) {
+            uint offset = runningBase + gsMaterialBinCounts[waveIdx] + wavePrefix;
+            MaterialBin allocated = {offset, 0u};
+            bins.store(bin, allocated);
+            // Reuse the unused indirect-argument buffer during Classify so bin offset reads
+            // do not contend with InterlockedAdd updates on bins[bin].count.
+            arguments.store(bin, offset);
+        }
+        runningBase += gsMaterialBinCounts[8u];
+        GroupMemoryBarrierWithGroupSync();
     }
 }
 
@@ -283,15 +329,15 @@ void materialBinningClassifyMain(uint3 group : SV_GroupID, uint tid : SV_GroupIn
     MaterialBinningParams push = getParameters<MaterialBinningParams>();
     RWBufferSpan<MaterialBin> bins = push.bins;
     RWBufferSpan<MaterialTile> tiles = push.tiles;
-#if METALLIC_MATERIAL_BINNING_MODE == 1
-    static const uint kFlushBinCount = kMaterialBinSmemLimit;
+#if METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4
+    uint flushBinCount = min(push.programBinCount, kMaterialBinSmemLimit);
 #elif METALLIC_MATERIAL_BINNING_MODE == 0
-    static const uint kFlushBinCount = kMaterialClassCount;
+    uint flushBinCount = kMaterialClassCount;
 #else
-    static const uint kFlushBinCount = 2u;
+    uint flushBinCount = 2u;
 #endif
-    if (tid < kFlushBinCount) {
-        gsMaterialBinCounts[tid] = 0u;
+    for (uint b = tid; b < flushBinCount; b += 256u) {
+        gsMaterialBinCounts[b] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -301,13 +347,77 @@ void materialBinningClassifyMain(uint3 group : SV_GroupID, uint tid : SV_GroupIn
     uint myBin = 0u;
     uint myMask = 0u;
     uint myLocalSlot = 0u;
-#if METALLIC_MATERIAL_BINNING_MODE == 1
+#if METALLIC_MATERIAL_BINNING_MODE == 4
+    RWBufferSpan<uint> binOffsets = push.arguments;
+    uint packedPixel = (waveTile.pixel.x & 0xffffu) | ((waveTile.pixel.y & 0xffffu) << 16u);
+    if (waveTile.validMask != 0u) {
+        uint summary = WaveReadLaneFirst(WaveIsFirstLane() ? push.tileSummaries.load(waveTile.tileIndex) : 0u);
+        if ((summary & 1u) != 0u) {
+            uint uniformBin = summary >> 1u;
+            uint pixelCount = countbits(waveTile.validMask);
+            uint laneRank = countbits(waveTile.validMask & ((1u << lane) - 1u));
+            if (uniformBin < flushBinCount) {
+                uint waveBase = 0u;
+                if (WaveIsFirstLane()) {
+                    InterlockedAdd(gsMaterialBinCounts[uniformBin], pixelCount, waveBase);
+                }
+                waveBase = WaveReadLaneFirst(waveBase);
+                if (waveTile.valid) {
+                    myEmit = true;
+                    myBin = uniformBin;
+                    myLocalSlot = waveBase + laneRank;
+                }
+            } else {
+                uint globalBase = 0u;
+                if (WaveIsFirstLane()) {
+                    globalBase = binOffsets.load(uniformBin) + addMaterialBinCount(bins, uniformBin, pixelCount);
+                }
+                globalBase = WaveReadLaneFirst(globalBase);
+                if (waveTile.valid) {
+                    storePackedPixelCoord(tiles, globalBase + laneRank, packedPixel);
+                }
+            }
+        } else {
+            uint materialClass = loadPackedTilePixelBin(push.tilePixelBins, push.programBinCount, waveTile.tileIndex, lane);
+            uint remaining = waveTile.validMask;
+            while (remaining != 0u) {
+                uint leaderLane = firstbitlow(remaining);
+                uint type = WaveReadLaneAt(materialClass, leaderLane);
+                uint mask = WaveActiveBallot(waveTile.valid && materialClass == type).x;
+                uint pixelCount = countbits(mask);
+                uint laneRank = countbits(mask & ((1u << lane) - 1u));
+                if (type < flushBinCount) {
+                    uint waveBase = 0u;
+                    if (lane == leaderLane) {
+                        InterlockedAdd(gsMaterialBinCounts[type], pixelCount, waveBase);
+                    }
+                    waveBase = WaveReadLaneAt(waveBase, leaderLane);
+                    if ((mask & (1u << lane)) != 0u) {
+                        myEmit = true;
+                        myBin = type;
+                        myLocalSlot = waveBase + laneRank;
+                    }
+                } else {
+                    uint globalBase = 0u;
+                    if (lane == leaderLane) {
+                        globalBase = binOffsets.load(type) + addMaterialBinCount(bins, type, pixelCount);
+                    }
+                    globalBase = WaveReadLaneAt(globalBase, leaderLane);
+                    if ((mask & (1u << lane)) != 0u) {
+                        storePackedPixelCoord(tiles, globalBase + laneRank, packedPixel);
+                    }
+                }
+                remaining &= ~mask;
+            }
+        }
+    }
+#elif METALLIC_MATERIAL_BINNING_MODE == 1
     RWBufferSpan<uint> binOffsets = push.arguments;
     if (waveTile.validMask != 0u) {
         uint summary = WaveReadLaneFirst(WaveIsFirstLane() ? push.tileSummaries.load(waveTile.tileIndex) : 0u);
         if ((summary & 1u) != 0u) {
             uint uniformBin = summary >> 1u;
-            if (uniformBin < kMaterialBinSmemLimit) {
+            if (uniformBin < flushBinCount) {
                 if (WaveIsFirstLane()) {
                     InterlockedAdd(gsMaterialBinCounts[uniformBin], 1u, myLocalSlot);
                     myEmit = true;
@@ -325,7 +435,7 @@ void materialBinningClassifyMain(uint3 group : SV_GroupID, uint tid : SV_GroupIn
                 uint leaderLane = firstbitlow(remaining);
                 uint type = WaveReadLaneAt(materialClass, leaderLane);
                 uint mask = WaveActiveBallot(waveTile.valid && materialClass == type).x;
-                if (type < kMaterialBinSmemLimit) {
+                if (type < flushBinCount) {
                     if (lane == leaderLane) {
                         InterlockedAdd(gsMaterialBinCounts[type], 1u, myLocalSlot);
                         myEmit = true;
@@ -379,22 +489,26 @@ void materialBinningClassifyMain(uint3 group : SV_GroupID, uint tid : SV_GroupIn
     }
 #endif
     GroupMemoryBarrierWithGroupSync();
-    if (tid < kFlushBinCount) {
-        uint count = gsMaterialBinCounts[tid];
+    for (uint b = tid; b < flushBinCount; b += 256u) {
+        uint count = gsMaterialBinCounts[b];
         if (count != 0u) {
             uint globalSlot;
-            resolveUniform(bins.resource).InterlockedAdd(bins.byteOffset + tid * sizeof(MaterialBin) + 4u, count, globalSlot);
-#if METALLIC_MATERIAL_BINNING_MODE == 1
-            gsMaterialBinCounts[tid] = binOffsets.load(tid) + globalSlot;
+            resolveUniform(bins.resource).InterlockedAdd(bins.byteOffset + b * sizeof(MaterialBin) + 4u, count, globalSlot);
+#if METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4
+            gsMaterialBinCounts[b] = binOffsets.load(b) + globalSlot;
 #else
-            gsMaterialBinCounts[tid] = tid * push.tileCount + globalSlot;
+            gsMaterialBinCounts[b] = b * push.tileCount + globalSlot;
 #endif
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (myEmit) {
+#if METALLIC_MATERIAL_BINNING_MODE == 4
+        storePackedPixelCoord(tiles, gsMaterialBinCounts[myBin] + myLocalSlot, packedPixel);
+#else
         MaterialTile outTile = {waveTile.tileIndex, myMask};
         tiles.store(gsMaterialBinCounts[myBin] + myLocalSlot, outTile);
+#endif
     }
 }
 
@@ -407,11 +521,91 @@ void materialBinningArgumentsMain(uint3 id : SV_DispatchThreadID)
     RWBufferSpan<uint> arguments = push.arguments;
     uint lane = id.x;
     if (bins.contains(lane)) {
-        // The producer allocates three argument words per bin and enough tile
+        // The producer allocates three argument words per bin and enough task
         // slots for every emitted task, including sparse program bins.
         uint count = bins[lane].count;
-        arguments.store(lane * 3u, min(count, kMaterialBinMaxGroupsX));
-        arguments.store(lane * 3u + 1u, count / kMaterialBinMaxGroupsX + uint(count % kMaterialBinMaxGroupsX != 0u));
+#if METALLIC_MATERIAL_BINNING_MODE == 4
+        uint groups = (count + kMaterialBinGroupSize - 1u) / kMaterialBinGroupSize;
+#else
+        uint groups = count;
+#endif
+        arguments.store(lane * 3u, min(groups, kMaterialBinMaxGroupsX));
+        arguments.store(lane * 3u + 1u, groups / kMaterialBinMaxGroupsX + uint(groups % kMaterialBinMaxGroupsX != 0u));
         arguments.store(lane * 3u + 2u, 1u);
+    }
+}
+
+struct MaterialDGCTemplate
+{
+    uint execSetIndex;
+    uint binIndex;
+    uint pushWords[6];
+};
+
+struct MaterialDGCBuildParams
+{
+    BufferSpan<uint> arguments;
+    BufferSpan<MaterialDGCTemplate> templates;
+    RWBufferSpan<uint> outCommands;
+    RWBufferSpan<uint> outCount;
+    uint sequenceCount;
+    uint pushWordCount;
+};
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void materialBinningBuildDGCMain(uint tid : SV_GroupIndex)
+{
+    MaterialDGCBuildParams push = getParameters<MaterialDGCBuildParams>();
+    uint waveIdx = tid >> 5u;
+    uint lane = WaveGetLaneIndex();
+    uint strideWords = 4u + push.pushWordCount;
+    uint runningCount = 0u;
+    for (uint base = 0u; base < push.sequenceCount; base += 256u) {
+        uint slot = base + tid;
+        MaterialDGCTemplate tpl = {};
+        uint gx = 0u, gy = 0u, gz = 0u;
+        bool active = false;
+        if (slot < push.sequenceCount) {
+            tpl = push.templates.load(slot);
+            uint argBase = tpl.binIndex * 3u;
+            gx = push.arguments.load(argBase);
+            gy = push.arguments.load(argBase + 1u);
+            gz = push.arguments.load(argBase + 2u);
+            active = gx != 0u && gy != 0u && gz != 0u;
+        }
+        uint waveMask = WaveActiveBallot(active).x;
+        uint waveRank = countbits(waveMask & ((1u << lane) - 1u));
+        if (lane == 31u) {
+            gsMaterialBinCounts[waveIdx] = countbits(waveMask);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (waveIdx == 0u) {
+            uint ws = lane < 8u ? gsMaterialBinCounts[lane] : 0u;
+            uint wp = WavePrefixSum(ws);
+            if (lane < 8u) {
+                gsMaterialBinCounts[lane] = wp;
+            }
+            if (lane == 7u) {
+                gsMaterialBinCounts[8u] = wp + ws;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (active) {
+            uint outSlot = runningCount + gsMaterialBinCounts[waveIdx] + waveRank;
+            uint dst = outSlot * strideWords;
+            push.outCommands.store(dst++, tpl.execSetIndex);
+            for (uint w = 0u; w < push.pushWordCount && w < 6u; ++w) {
+                push.outCommands.store(dst++, tpl.pushWords[w]);
+            }
+            push.outCommands.store(dst++, gx);
+            push.outCommands.store(dst++, gy);
+            push.outCommands.store(dst++, gz);
+        }
+        runningCount += gsMaterialBinCounts[8u];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0u) {
+        push.outCount.store(0u, runningCount);
     }
 }

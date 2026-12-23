@@ -51,6 +51,48 @@ namespace Metallic.VisibilityLighting
 #define METALLIC_DEFERRED_FAST_PATH 0
 #endif
 
+#ifndef METALLIC_PROGRAM_HAS_COAT
+#if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
+#define METALLIC_PROGRAM_HAS_COAT 1
+#else
+#define METALLIC_PROGRAM_HAS_COAT 0
+#endif
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_FUZZ
+#if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
+#define METALLIC_PROGRAM_HAS_FUZZ 1
+#else
+#define METALLIC_PROGRAM_HAS_FUZZ 0
+#endif
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_SSS
+#define METALLIC_PROGRAM_HAS_SSS METALLIC_CUSTOM_MATERIALS
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_ANISO
+#define METALLIC_PROGRAM_HAS_ANISO METALLIC_CUSTOM_MATERIALS
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
+#if METALLIC_REALTIME_DEFERRED && METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+#define METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES 1
+#else
+#define METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES 0
+#endif
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_NUMERICAL_ENV
+#if !METALLIC_CUSTOM_MATERIALS
+#define METALLIC_PROGRAM_HAS_NUMERICAL_ENV 0
+#elif defined(MATERIAL_CLOSURE_FAMILY) && MATERIAL_CLOSURE_FAMILY == 0
+#define METALLIC_PROGRAM_HAS_NUMERICAL_ENV (METALLIC_PROGRAM_HAS_COAT || METALLIC_PROGRAM_HAS_FUZZ || METALLIC_PROGRAM_HAS_ANISO || METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES)
+#else
+#define METALLIC_PROGRAM_HAS_NUMERICAL_ENV 1
+#endif
+#endif
+
 public static const bool kExportLumenReceivers = METALLIC_DEFERRED_LUMEN_RECEIVERS != 0;
 public static const bool kExportSubsurfaceBuffers = METALLIC_DEFERRED_SUBSURFACE_BUFFERS != 0;
 
@@ -274,12 +316,14 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
     sampling.throughput = float3(1);
     sampling.wavelengths = OpenPBRBaseRGBWavelengthsNm;
     sampling.exteriorIor = OpenPBRVacuumIor;
-#if METALLIC_CUSTOM_MATERIALS
+#if METALLIC_CUSTOM_MATERIALS && (METALLIC_PROGRAM_HAS_SSS || METALLIC_PROGRAM_HAS_NUMERICAL_ENV)
+#if METALLIC_PROGRAM_HAS_SSS
     const bool splitSubsurface = kExportSubsurfaceBuffers && (summary.subsurfaceWeight > 0.0) &&
         (summary.subsurfaceRadius > 0.05) && !summary.numericalEnvironment;
     float3 sssDiffuseAccum = float3(0.0);
+#endif
     float3 radiance = float3(0.0);
-#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && METALLIC_PROGRAM_HAS_SSS && !METALLIC_DEFERRED_FAST_PATH
     if (splitSubsurface) {
         bool preparedReady = false;
         TProgram.Closure.Prepared prepared = {};
@@ -322,7 +366,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
     {
         let shaded = shadeEvaluatedSurface(evaluated, viewDirection, TransportMode.Radiance, sampling, lights);
         radiance = shaded.radiance;
-#if !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_PROGRAM_HAS_SSS && !METALLIC_DEFERRED_FAST_PATH
         if (summary.subsurfaceWeight > 0.0 && (push.debugFlags & kOpenPBRDebugDisableDirectLighting) == 0u) {
             // RectLights already applied skin chromatic wrap inside evaluateRectLightLTC;
             // disable RectLight sampling here so we only loop over punctual/celestial lights.
@@ -344,6 +388,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             }
         }
 #endif
+#if METALLIC_PROGRAM_HAS_NUMERICAL_ENV
         if (summary.numericalEnvironment) {
 #if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
             receiver.subsurfaceDiffuseAndRadius = float4(0.0);
@@ -351,6 +396,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 #endif
             return radiance + sceneSurfaceEnvironment(shaded.prepared, push) * summary.occlusion;
         }
+#endif
     }
 #else
     let prepared = evaluated.closure.prepare(viewDirection, TransportMode.Radiance, sampling);
@@ -389,7 +435,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
         DeferredColor specularWeight = DeferredColor(saturate(approxSpecularIntegralGGX(f0,
             max(roughness * roughness, 0.0001), NoV)));
 
-#if METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_CUSTOM_MATERIALS && METALLIC_PROGRAM_HAS_SSS && !METALLIC_DEFERRED_FAST_PATH
         const bool skinWrapDiffuse = useEnvironmentDiffuse && (summary.subsurfaceWeight > 0.0);
         const bool evalBaseEnvDiffuse = useEnvironmentDiffuse && !skinWrapDiffuse;
         float3 cachedEnvIrrN = float3(0.0);
@@ -426,7 +472,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
                 summary.occlusion, normal, push, replaceDiffuse, evalBaseEnvDiffuse, receiver);
         }
 #endif
-#if METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_CUSTOM_MATERIALS && METALLIC_PROGRAM_HAS_SSS && !METALLIC_DEFERRED_FAST_PATH
         if (skinWrapDiffuse) {
             float3 irrN;
             float3 irrOpp;
@@ -454,7 +500,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
         if (!hasEnvironment) {
 #if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
             receiver.subsurfaceNormalAndDepth = float4(hit.normal, cameraLinearDepth(hit.position, sceneView()));
-#if METALLIC_CUSTOM_MATERIALS
+#if METALLIC_CUSTOM_MATERIALS && METALLIC_PROGRAM_HAS_SSS
             receiver.subsurfaceDiffuseAndRadius = splitSubsurface
                 ? float4(max(sssDiffuseAccum, float3(0.0)), summary.subsurfaceWeight * summary.subsurfaceRadius)
                 : float4(0.0);
@@ -477,7 +523,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             specular = realtimeEnvironmentSpecular(reflect(-viewDirectionWS, normal), roughness, push) * float3(specularWeight);
         }
 #endif
-#if METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_CUSTOM_MATERIALS && (METALLIC_PROGRAM_HAS_COAT || METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES) && !METALLIC_DEFERRED_FAST_PATH
         if (summary.coatWeight > 0.0) {
             float3 coatN = dot(summary.coatNormal, summary.coatNormal) > 0.5 ? summary.coatNormal : normal;
             float NoVc = saturate(dot(coatN, viewDirectionWS));
@@ -490,10 +536,16 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             diffuse *= (float3(1.0) - coatSpecWeight);
             specular = specular * (float3(1.0) - coatSpecWeight) + coatIBL;
         }
+#endif
+#if METALLIC_CUSTOM_MATERIALS && METALLIC_PROGRAM_HAS_FUZZ && !METALLIC_DEFERRED_FAST_PATH
         if (summary.fuzzWeight > 0.0) {
             float fuzzPower = lerp(2.2, 4.0, 1.0 - summary.fuzzRoughness);
             float fuzzRim = pow(1.0 - NoV, fuzzPower);
+#if METALLIC_PROGRAM_HAS_SSS
             float3 fuzzIrr = hasCachedEnvIrrN ? cachedEnvIrrN : environmentDiffuseIrradiance(normal, push);
+#else
+            float3 fuzzIrr = environmentDiffuseIrradiance(normal, push);
+#endif
             float3 fuzzIBL = (fuzzIrr / kPi) *
                 summary.fuzzColor * (summary.fuzzWeight * fuzzRim * 0.42);
             // Keep grazing peach-fuzz sheen in specular so SSSS never blurs silhouette sheen.
@@ -503,7 +555,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 
 #if MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3
         // All opaque classes (Dielectric, Conductor, General Opaque) are compile-time guaranteed zero transmission.
-#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && METALLIC_CUSTOM_MATERIALS
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && METALLIC_CUSTOM_MATERIALS && METALLIC_PROGRAM_HAS_SSS
         if (splitSubsurface) {
             sssDiffuseAccum += max(diffuse * summary.occlusion, float3(0.0));
             radiance += specular * summary.occlusion;
@@ -526,7 +578,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
                     float3(transmissionColor);
             }
         }
-#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && METALLIC_CUSTOM_MATERIALS
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS && METALLIC_CUSTOM_MATERIALS && METALLIC_PROGRAM_HAS_SSS
         if (splitSubsurface) {
             sssDiffuseAccum += max(diffuse * summary.occlusion, float3(0.0));
             radiance += (specular + transmitted) * summary.occlusion;
@@ -541,15 +593,19 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 #if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
     {
         float3 sssOutNormal = hit.normal;
-#if METALLIC_CUSTOM_MATERIALS
+#if METALLIC_CUSTOM_MATERIALS && (METALLIC_PROGRAM_HAS_COAT || METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES)
+#if METALLIC_PROGRAM_HAS_SSS
         if (!splitSubsurface && dot(summary.coatNormal, summary.coatNormal) > 0.5) {
+#else
+        if (dot(summary.coatNormal, summary.coatNormal) > 0.5) {
+#endif
             // Preserve the smooth outer surface normal (e.g. convex eye cornea) for screen-space contact shadow & DOM bias.
             sssOutNormal = summary.coatNormal;
         }
 #endif
         receiver.subsurfaceNormalAndDepth = float4(sssOutNormal, cameraLinearDepth(hit.position, sceneView()));
     }
-#if METALLIC_CUSTOM_MATERIALS
+#if METALLIC_CUSTOM_MATERIALS && METALLIC_PROGRAM_HAS_SSS
     receiver.subsurfaceDiffuseAndRadius = splitSubsurface
         ? float4(max(sssDiffuseAccum, float3(0.0)), summary.subsurfaceWeight * summary.subsurfaceRadius)
         : float4(0.0);
@@ -618,6 +674,23 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
 #elif METALLIC_CUSTOM_MATERIALS && defined(MATERIAL_CLOSURE_FAMILY) && MATERIAL_CLOSURE_FAMILY == 2
     var program = makeSceneSlabMaterialProgram<SceneDualSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, MATERIAL_PROGRAM_ID);
     return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
+#elif METALLIC_CUSTOM_MATERIALS && defined(MATERIAL_CLOSURE_FAMILY) && MATERIAL_CLOSURE_FAMILY == 0
+    Material<OpenPBRMaterialProgram<DeferredOpenPBRMaterialSource>> program = {};
+    program.program.rayConeLodConstant = hit.rayConeLodConstant;
+    program.program.push = push;
+    program.program.rayCone = cone;
+    program.program.rayDirection = ray.direction;
+    program.program.seed = seed;
+    program.program.faceForwardNormal = true;
+    program.program.applyDebugNormalOverrides = false;
+    program.program.fixedMetalness = fixedMetalness;
+    program.program.opaquePrimary = opaquePrimary;
+    program.program.rasterPixel = pixel;
+#if METALLIC_TERRAIN_VT && METALLIC_REALTIME_DEFERRED
+    program.program.terrainVTProjection = terrainVTProjection;
+#endif
+    program.program.rasterSourceMaterial = hit.materialIndex;
+    return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, true);
 #else
 #if METALLIC_CUSTOM_MATERIALS
 #if defined(MATERIAL_PROGRAM_ID)
