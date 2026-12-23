@@ -1345,5 +1345,208 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamSkinningLegacyVsPipelineNativeParityTest);
 
+class StreamSkinningRTCLASAndPathTraceTest final : public RHITest
+{
+public:
+    StreamSkinningRTCLASAndPathTraceTest()
+    {
+        name = "stream_skinning_rt_clas_and_pathtrace";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+
+        const auto testDir = context.outputDirectory / "stream_skinning_rt_clas";
+        std::error_code dirErr;
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "RTClasPillars.gltf";
+        std::filesystem::remove(gltfPath.string() + ".meshlets.bin", dirErr);
+        writeVsmShadowCastersGltf(gltfPath);
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 3.6, 3.2}},
+            {"center", {0.0, 0.1, 0.5}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 45.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("ScenePathTracePass", "PathTrace", {
+                {"path", gltfPath.generic_string()},
+                {"bsdf", "openpbr"},
+                {"accumulate", false},
+                {"samples", 2},
+                {"maxDepth", 2},
+                {"outputLinear", true},
+                {"diagnosticSampleFrame", 0},
+                {"camera", camera}}) ||
+            !graph.markOutput("PathTrace.color")) {
+            return RHITestResult::fail("Failed to construct ScenePathTracePass graph for StreamCLASSkinning test");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {0.42f, -0.58f, 0.70f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 3.5f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize RT CLAS preview renderer");
+        }
+        if (!preview.device() || !preview.device()->capabilities().clusterAccelerationStructure) {
+            return RHITestResult::skip("Device does not support VK_NV_cluster_acceleration_structure");
+        }
+
+        // Frame 0: Rigid baseline via CLAS + Path Tracing
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("RT CLAS rigid baseline render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> rigidPixels = preview.pixels();
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamRuntime) { return RHITestResult::fail("Missing active MeshletStreamRuntime in RT CLAS test"); }
+
+        std::vector<uint32_t> skinPageTable;
+        std::vector<StreamSkinningVertexWeight> skinWeights;
+        std::string skinLog;
+        if (!buildHeightSkinWeightsForAsset(streamRuntime->asset(), skinPageTable, skinWeights, skinLog)) {
+            return RHITestResult::fail("Failed to build page skin weights for RT CLAS test: " + skinLog);
+        }
+
+        StreamSkinningRuntime skinning;
+        if (auto r = skinning.initialize(*preview.device(), 16u, 8u, skinLog); !r) {
+            return RHITestResult::fail("StreamSkinningRuntime::initialize failed: " + skinLog);
+        }
+        if (auto r = skinning.setPageWeights(
+                *preview.device(), streamRuntime->asset().pageCount(), skinPageTable, skinWeights, skinLog); !r) {
+            return RHITestResult::fail("StreamSkinningRuntime::setPageWeights failed: " + skinLog);
+        }
+
+        auto countBandDiff = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+            uint32_t yBegin, uint32_t yEnd) -> size_t {
+            size_t diff = 0u;
+            for (uint32_t y = yBegin; y < yEnd; ++y) {
+                for (uint32_t x = 0u; x < kWidth; ++x) {
+                    const size_t idx = size_t(y) * kWidth + x;
+                    for (uint32_t shift : {0u, 8u, 16u}) {
+                        if (std::abs(int((a[idx] >> shift) & 255u) - int((b[idx] >> shift) & 255u)) > 6) {
+                            ++diff;
+                            break;
+                        }
+                    }
+                }
+            }
+            return diff;
+        };
+
+        // Frame 1: Pose A — LBS + DQS skeletal bend on pillars 1..3 + procedural wind on pillar 4,
+        // keeping ground plane (instance 0) 100% rigid.
+        skinning.beginFrame(true);
+        for (uint32_t inst = 1u; inst <= 3u; ++inst) {
+            const std::array<StreamSkinningBone, 2> bones{
+                makeIdentityStreamSkinningBone(),
+                makeAxisAngleStreamSkinningBone(0.45f, 0.0f, 0.35f, 0.0f, 0.0f, 1.0f, -0.95f),
+            };
+            if (auto r = skinning.setInstanceBones(inst, (inst - 1u) * 2u, bones, (inst & 1u) != 0u, 1.6f); !r) {
+                return RHITestResult::fail("setInstanceBones (pose A) failed in RT CLAS test");
+            }
+        }
+        if (auto r = skinning.setInstanceProceduralWind(4u, 1.2f, 1.2f, 0.55f, 1.2f); !r) {
+            return RHITestResult::fail("setInstanceProceduralWind (pose A) failed in RT CLAS test");
+        }
+        if (auto r = skinning.upload(skinLog); !r) {
+            return RHITestResult::fail("RT CLAS skinning upload (pose A) failed: " + skinLog);
+        }
+        streamer->setSceneStreamSkinningView(&document, skinning.bindingView());
+
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("RT CLAS skinned pose A render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> poseAPixels = preview.pixels();
+        const size_t upperChangedA = countBandDiff(rigidPixels, poseAPixels, 0u, kHeight / 2u);
+        const size_t lowerChangedA = countBandDiff(rigidPixels, poseAPixels, kHeight / 2u, kHeight - 8u);
+        if (upperChangedA < 150u || lowerChangedA < 150u) {
+            return RHITestResult::fail(
+                "RT CLAS + PathTrace geometry/shadows did not deform in pose A: upperChangedA=" +
+                std::to_string(upperChangedA) + " lowerChangedA=" + std::to_string(lowerChangedA));
+        }
+
+        // Frame 2: Pose B — Opposite bend direction + shifted wind phase.
+        skinning.beginFrame(false);
+        for (uint32_t inst = 1u; inst <= 3u; ++inst) {
+            const std::array<StreamSkinningBone, 2> bones{
+                makeIdentityStreamSkinningBone(),
+                makeAxisAngleStreamSkinningBone(-0.45f, 0.0f, -0.25f, 0.0f, 0.0f, 1.0f, 0.95f),
+            };
+            if (auto r = skinning.setInstanceBones(inst, (inst - 1u) * 2u, bones, (inst & 1u) != 0u, 1.6f); !r) {
+                return RHITestResult::fail("setInstanceBones (pose B) failed in RT CLAS test");
+            }
+        }
+        if (auto r = skinning.setInstanceProceduralWind(4u, 4.3f, 1.2f, 0.55f, 1.2f); !r) {
+            return RHITestResult::fail("setInstanceProceduralWind (pose B) failed in RT CLAS test");
+        }
+        if (auto r = skinning.upload(skinLog); !r) {
+            return RHITestResult::fail("RT CLAS skinning upload (pose B) failed: " + skinLog);
+        }
+        streamer->setSceneStreamSkinningView(&document, skinning.bindingView());
+
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("RT CLAS skinned pose B render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> poseBPixels = preview.pixels();
+        const size_t upperChangedAB = countBandDiff(poseAPixels, poseBPixels, 0u, kHeight / 2u);
+        const size_t lowerChangedAB = countBandDiff(poseAPixels, poseBPixels, kHeight / 2u, kHeight - 8u);
+        if (upperChangedAB < 200u || lowerChangedAB < 150u) {
+            return RHITestResult::fail(
+                "RT CLAS + PathTrace did not update between pose A and pose B: upperChangedAB=" +
+                std::to_string(upperChangedAB) + " lowerChangedAB=" + std::to_string(lowerChangedAB));
+        }
+
+        // Frame 3: Clear skinning -> verify BIT-EXACT restore of rigid path-traced output!
+        streamer->clearSceneStreamSkinningView(&document);
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("RT CLAS post-clear restore render failed: " + preview.lastLog());
+        }
+        const size_t restoreDiff = countDifferentPixels(rigidPixels, preview.pixels(), 0);
+        if (restoreDiff != 0u) {
+            return RHITestResult::fail("RT CLAS immutable-page restore failed: restoreDiff=" +
+                std::to_string(restoreDiff));
+        }
+
+        return RHITestResult::pass(
+            "RT CLAS + PathTrace dynamic skinning & wind verified: upperA=" + std::to_string(upperChangedA) +
+            " lowerShadowA=" + std::to_string(lowerChangedA) +
+            " upperAB=" + std::to_string(upperChangedAB) +
+            " lowerShadowAB=" + std::to_string(lowerChangedAB) + " restoreDiff=0");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamSkinningRTCLASAndPathTraceTest);
+
 } // namespace
 } // namespace metallic::tests

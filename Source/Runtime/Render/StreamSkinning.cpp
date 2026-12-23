@@ -173,7 +173,7 @@ Result<> StreamSkinningRuntime::initialize(
         auto buf = device.createBuffer({
             .size = instanceBufferBytes,
             .structureStride = sizeof(StreamSkinningInstanceHeader),
-            .usage = BufferUsageBits::Storage,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
             .memoryLocation = MemoryLocation::HostUpload,
         });
         if (!buf) {
@@ -196,7 +196,7 @@ Result<> StreamSkinningRuntime::initialize(
         auto boneBuf = device.createBuffer({
             .size = boneBufferBytes,
             .structureStride = sizeof(StreamSkinningBone),
-            .usage = BufferUsageBits::Storage,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
             .memoryLocation = MemoryLocation::HostUpload,
         });
         if (!boneBuf) {
@@ -256,7 +256,7 @@ Result<> StreamSkinningRuntime::setPageWeights(
     auto tableBuf = device.createBuffer({
         .size = tableBytes,
         .structureStride = sizeof(uint32_t),
-        .usage = BufferUsageBits::Storage,
+        .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
         .memoryLocation = MemoryLocation::HostUpload,
     });
     if (!tableBuf) {
@@ -269,7 +269,7 @@ Result<> StreamSkinningRuntime::setPageWeights(
     auto weightBuf = device.createBuffer({
         .size = weightBytes,
         .structureStride = sizeof(StreamSkinningVertexWeight),
-        .usage = BufferUsageBits::Storage,
+        .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
         .memoryLocation = MemoryLocation::HostUpload,
     });
     if (!weightBuf) {
@@ -398,6 +398,10 @@ StreamSkinningBindingView StreamSkinningRuntime::bindingView() const
         .bones = bonesBuffer_.get(),
         .weights = weightsBuffer_.get(),
         .pageTable = pageTableBuffer_.get(),
+        .instanceCount = maxInstances_,
+        .boneCount = bonesBuffer_ ? (kRingSlots * bonesPerSlot_) : 0u,
+        .weightCount = weightsBuffer_ ? static_cast<uint32_t>(weightsBuffer_->desc().size / sizeof(StreamSkinningVertexWeight)) : 0u,
+        .pageCount = pageTableBuffer_ ? static_cast<uint32_t>(pageTableBuffer_->desc().size / sizeof(uint32_t)) : 0u,
         .maxBoundsPadding = maxBoundsPadding_,
         .revision = uploadRevision_,
     };

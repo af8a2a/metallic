@@ -64,8 +64,12 @@ struct StreamSkinningBindingView {
     Buffer* bones = nullptr;     // StructuredBuffer<StreamSkinningBone> (optional)
     Buffer* weights = nullptr;   // StructuredBuffer<StreamSkinningVertexWeight> (optional)
     Buffer* pageTable = nullptr; // StructuredBuffer<uint32_t> pageIndex -> weightBaseVertex (optional)
+    uint32_t instanceCount = 0u;
+    uint32_t boneCount = 0u;
+    uint32_t weightCount = 0u;
+    uint32_t pageCount = 0u;
     float maxBoundsPadding = 0.0f; // Conservative instance-level local sphere expansion
-    uint64_t revision = 0u;        // Advances on every upload/pose change for VSM cache invalidation
+    uint64_t revision = 0u;        // Advances on every upload/pose change for VSM/RT cache invalidation
 
     bool valid() const { return instances != nullptr; }
 };

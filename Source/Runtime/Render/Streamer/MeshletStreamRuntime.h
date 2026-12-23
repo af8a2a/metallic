@@ -15,6 +15,7 @@
 #include "Runtime/Render/MeshletLOD.h"
 #include "Runtime/Render/Streamer/MeshletStreamCLAS.h"
 #include "Runtime/Render/Streamer/StreamCLASTessellation.h"
+#include "Runtime/Render/Streamer/StreamCLASSkinning.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/MeshletStreamResidency.h"
 #include "Runtime/Render/Streamer/MeshletStreamPrefetch.h"
@@ -325,6 +326,10 @@ struct MeshletStreamGPUBLASHeader {
     uint32_t tessGeometryAddressHigh = 0;
     uint32_t tessPatchCount = 0;
     uint32_t tessRejectedInstances = 0;
+    uint32_t skinGeometryAddressLow = 0;
+    uint32_t skinGeometryAddressHigh = 0;
+    uint32_t skinClusterCount = 0;
+    uint32_t skinInstanceCount = 0;
 };
 
 struct MeshletStreamGPUInstanceBLAS {
@@ -590,6 +595,7 @@ struct MeshletStreamRayTracingView {
     uint32_t instanceMetaCount = 0;
     bool gpuSceneOpaqueClassified = false;
     bool hasTessellationSidecar = false;
+    bool hasSkinningSidecar = false;
     bool hasGroomInstance = false;
 
     bool valid() const
@@ -649,7 +655,7 @@ static_assert(sizeof(MeshletStreamGPUNode) == 48);
 static_assert(sizeof(MeshletStreamGPUDrawIndirect) == 12);
 static_assert(sizeof(MeshletStreamGPUTraversalHeader) == 32);
 static_assert(sizeof(MeshletStreamGPUTraversalWorkItem) == 16);
-static_assert(sizeof(MeshletStreamGPUBLASHeader) == 144);
+static_assert(sizeof(MeshletStreamGPUBLASHeader) == 160);
 static_assert(offsetof(MeshletStreamGPUBLASHeader, semanticChangeCount) ==
     METALLIC_STREAM_BLAS_SEMANTIC_CHANGE_WORD * sizeof(uint32_t));
 static_assert(sizeof(MeshletStreamGPUInstanceBLAS) == 64);
@@ -1067,6 +1073,7 @@ private:
     Result<> cmdBuildTlas(CommandBuffer& commandBuffer);
     Result<> cmdBuildTessellation(CommandBuffer& commandBuffer, const MeshletStreamFrameDesc& frame,
         const TraversalCheckpoint& checkpoint);
+    Result<> cmdBuildSkinnedClas(CommandBuffer& commandBuffer);
     struct RequestReadback;
     Result<> copyRequestBufferForReadback(CommandBuffer& commandBuffer, RequestReadbackSubmission* submitReadback);
     Result<> recordRequestReadbackCopies(CommandBuffer& commandBuffer, Buffer& readback);
@@ -1193,6 +1200,7 @@ private:
     std::unique_ptr<TLASInputPass> tlasInputPass_;
     std::unique_ptr<MeshletStreamCLASPool> clasPool_;
     std::shared_ptr<StreamCLASTessellation> tessellation_;
+    std::shared_ptr<StreamCLASSkinning> clasSkinning_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> pendingClasPlans_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> dynamicClasPlanCache_;
     std::vector<uint32_t> pendingDynamicClasPages_;

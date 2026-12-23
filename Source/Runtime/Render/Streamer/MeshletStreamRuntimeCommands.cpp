@@ -239,6 +239,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
             if (result && checkpoint) { checkpoint("BeforeBlasBuild"); }
             if (result) { result = cmdBuildBlas(commandBuffer, checkpoint); }
             if (result) { result = cmdBuildTessellation(commandBuffer, frame, checkpoint); }
+            if (result) { result = cmdBuildSkinnedClas(commandBuffer); }
             if (result) {
                 topLevelBuildPending_ = true;
                 return deferTopLevelBuild ? Result<>{} : cmdBuildTopLevelAccelerationStructure(commandBuffer, checkpoint);
@@ -377,6 +378,8 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     }
     result = cmdBuildTessellation(commandBuffer, frame, checkpoint);
     if (!result) { return result; }
+    result = cmdBuildSkinnedClas(commandBuffer);
+    if (!result) { return result; }
     topLevelBuildPending_ = true;
     return deferTopLevelBuild ? Result<>{} : cmdBuildTopLevelAccelerationStructure(commandBuffer, checkpoint);
 }
@@ -447,6 +450,43 @@ Result<> MeshletStreamRuntime::cmdBuildTessellation(CommandBuffer& commands, con
     return result;
 }
 
+Result<> MeshletStreamRuntime::cmdBuildSkinnedClas(CommandBuffer& commands)
+{
+    if (!clusterRtxEnabled_ || (!clasSkinning_ && !streamSkinningView_.valid())) {
+        return {};
+    }
+    if (!clasSkinning_) {
+        std::string initLog;
+        auto skinClas = std::make_shared<StreamCLASSkinning>();
+        if (auto r = skinClas->initialize(*device_, registry_, asset_, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] CLAS skinning initialize failed: {}", initLog);
+            return r;
+        }
+        clasSkinning_ = std::move(skinClas);
+    }
+    if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(clasSkinning_); }
+    std::string log;
+    auto result = clasSkinning_->record(commands, {
+        .pages = pageBuffer_.get(),
+        .pageTable = pageTableBuffer_.get(),
+        .instances = instanceBuffer_.get(),
+        .primitives = primitiveBuffer_.get(),
+        .groups = groupBuffer_.get(),
+        .params = paramsBuffer_.get(),
+        .representations = rtRepresentationBuffer_.get(),
+        .representationGroups = rtRepresentationGroupBuffer_.get(),
+        .representationState = rtRepresentationStateBuffer_.get(),
+        .blasHeader = blasHeaderBuffer_.get(),
+        .tlasInstances = tlasInstanceBuffer_.get(),
+        .pageDescriptor = pageHandle_.shaderIndex(),
+        .pageTableDescriptor = pageTableHandle_.shaderIndex(),
+        .skinning = streamSkinningView_,
+        .skinningRevision = streamSkinningRevision_,
+    }, log);
+    if (!result) { spdlog::error("[MeshletStreamRuntime] CLAS skinning: {}", log); }
+    return result;
+}
+
 Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuffer& commands,
     const TraversalCheckpoint& checkpoint)
 {
@@ -502,6 +542,9 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
         if (checkpoint) { checkpoint("BeforeTessellationPublish"); }
         result = tessellation_->publish(commands);
         if (checkpoint) { checkpoint("AfterTessellationPublish"); }
+    }
+    if (result && clasSkinning_) {
+        result = clasSkinning_->publish(commands);
     }
     if (!result) { return result; }
     if (checkpoint) { checkpoint("BeforeTlasBuild"); }

@@ -337,6 +337,8 @@ public struct GPUDrivenStreamAssetBLASHeader
     public uint representationPadding;
     public uint tessGeometryAddressLow, tessGeometryAddressHigh;
     public uint tessPatchCount, tessRejectedInstances;
+    public uint skinGeometryAddressLow, skinGeometryAddressHigh;
+    public uint skinClusterCount, skinInstanceCount;
 };
 
 public struct GPUDrivenStreamAssetInstanceBLAS
