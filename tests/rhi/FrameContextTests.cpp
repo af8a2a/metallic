@@ -4125,8 +4125,30 @@ public:
                 !r[2].prevValid || r[2].prevBackingId != r[1].currBackingId) {
                 return RHITestResult::fail("MinimizeMemory flight-3 offset -1 did not stay at 2 physical history slots");
             }
+
+            // Recompiling via the reusable-pass resize path must re-initialize graph-owned
+            // history resources rather than leaving HistoryResourceManager reset (device == nullptr).
+            TemporalOffsetProbePass::records.clear();
+            FRAME_REQUIRE(exec.compile(context.device, graphMinMem, 32, 32, opts, log));
+            if (log != "RenderGraph resized") {
+                return RHITestResult::fail("Expected reusable-pass resize path, got compile log: " + log);
+            }
+            for (uint32_t f = 0; f < 3; ++f) {
+                FRAME_REQUIRE(exec.execute({.graphicsQueue = graphics}));
+                FRAME_REQUIRE(exec.waitForSubmittedWork(kWaitTimeout));
+                const uint32_t word = readWord(exec, "Probe.out");
+                const uint32_t expected = f == 0 ? 0u : (0xB300u + static_cast<uint32_t>(r[f].frameIndex - 1ull));
+                if (word != expected) {
+                    return RHITestResult::fail("Post-resize graph-owned history readback mismatch on frame " + std::to_string(f));
+                }
+            }
+            if (r.size() != 3 || r[0].prevValid || !r[1].prevValid || !r[2].prevValid ||
+                r[0].currBackingId == r[1].currBackingId || r[2].currBackingId != r[0].currBackingId ||
+                r[2].prevBackingId != r[1].currBackingId) {
+                return RHITestResult::fail("Post-resize MinimizeMemory flight-3 offset -1 did not preserve 2-slot ping-pong history");
+            }
         }
-        return RHITestResult::pass("Temporal offset bounds (-1 on 2-slot, -2 on 3-slot, MinimizeMemory 2-slot cap at flight=3, reject -2 on 2-slot & INT32_MIN) and write-origin traceability verified");
+        return RHITestResult::pass("Temporal offset bounds (-1 on 2-slot, -2 on 3-slot, MinimizeMemory 2-slot cap at flight=3 including reusable-pass resize, reject -2 on 2-slot & INT32_MIN) and write-origin traceability verified");
     }
 };
 METALLIC_REGISTER_RHI_TEST(FrameTemporalOffsetBoundsAndVersionTest);
