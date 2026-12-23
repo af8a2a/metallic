@@ -577,6 +577,10 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
                 found != sceneSkinningViews_.end()) {
                 prepared.geometry->setStreamSkinningView(found->second);
             }
+            if (const auto found = sceneAssemblyViews_.find(prepared.sourceScene);
+                found != sceneAssemblyViews_.end()) {
+                prepared.geometry->setStreamAssemblyView(found->second);
+            }
         }
         // Scene begin precedes describeSceneView; allocation settings come from
         // the pass properties here, while traversal receives its resolved view.
@@ -1164,6 +1168,38 @@ StreamSkinningBindingView StreamerSubsystem::sceneStreamSkinningView(const scene
 {
     if (scene == nullptr) { return {}; }
     if (const auto found = sceneSkinningViews_.find(scene); found != sceneSkinningViews_.end()) {
+        return found->second;
+    }
+    return {};
+}
+
+void StreamerSubsystem::setSceneStreamAssemblyView(
+    const scene::Scene* scene, const StreamAssemblyBindingView& view)
+{
+    if (scene == nullptr) { return; }
+    sceneAssemblyViews_[scene] = view;
+    if (const auto found = sceneStreams_.find(scene); found != sceneStreams_.end()) {
+        if (auto runtime = found->second.lock()) {
+            runtime->setStreamAssemblyView(view);
+        }
+    }
+}
+
+void StreamerSubsystem::clearSceneStreamAssemblyView(const scene::Scene* scene)
+{
+    if (scene == nullptr) { return; }
+    sceneAssemblyViews_.erase(scene);
+    if (const auto found = sceneStreams_.find(scene); found != sceneStreams_.end()) {
+        if (auto runtime = found->second.lock()) {
+            runtime->setStreamAssemblyView({});
+        }
+    }
+}
+
+StreamAssemblyBindingView StreamerSubsystem::sceneStreamAssemblyView(const scene::Scene* scene) const
+{
+    if (scene == nullptr) { return {}; }
+    if (const auto found = sceneAssemblyViews_.find(scene); found != sceneAssemblyViews_.end()) {
         return found->second;
     }
     return {};

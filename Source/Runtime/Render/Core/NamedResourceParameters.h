@@ -358,6 +358,12 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_BUFFER streamSkinBones;
     DR_PUBLIC DR_BUFFER streamSkinWeights;
     DR_PUBLIC DR_BUFFER streamSkinPageTable;
+    DR_PUBLIC DR_BUFFER streamAssemblyTransforms;
+#ifdef __cplusplus
+    uint32_t reservedStreamAssembly = 0;
+#else
+    public uint reservedStreamAssembly;
+#endif
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -397,7 +403,8 @@ static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinInstances) == 
 static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinBones) == 564);
 static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinWeights) == 568);
 static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinPageTable) == 572);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 576);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamAssemblyTransforms) == 576);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 584);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
@@ -430,6 +437,7 @@ public static const uint kSceneStreamSkinInstancesOffset = 560;
 public static const uint kSceneStreamSkinBonesOffset = 564;
 public static const uint kSceneStreamSkinWeightsOffset = 568;
 public static const uint kSceneStreamSkinPageTableOffset = 572;
+public static const uint kSceneStreamAssemblyTransformsOffset = 576;
 #endif
 
 // Primary-guide split extends the packet without changing the scene ABI used

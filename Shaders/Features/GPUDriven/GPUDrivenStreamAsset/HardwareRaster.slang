@@ -76,8 +76,11 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
     float3 w3 = activeGroups[groupIndex].world3.xyz;
     uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
     uint pageIndex = activeGroups[groupIndex].pageIndex;
+    bool isAssemblyPart = (activeGroups[groupIndex].flags & kStreamAssemblyGroupFlagPart) != 0u;
     StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
-    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
     bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     uint positionStride = c.positionStrideWords;
     bool hasAlphaCoverage = (c.instanceFlags & kInstanceAlphaCoverage) != 0u;
@@ -238,8 +241,11 @@ void gpuDrivenStreamAssetOitMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_
     float3 w3 = activeGroups[groupIndex].world3.xyz;
     uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
     uint pageIndex = activeGroups[groupIndex].pageIndex;
+    bool isAssemblyPart = (activeGroups[groupIndex].flags & kStreamAssemblyGroupFlagPart) != 0u;
     StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
-    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
     bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     uint positionStride = c.positionStrideWords;
     uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
@@ -381,8 +387,11 @@ void gpuDrivenStreamAssetToonOverlayMeshMain(uint3 groupID : SV_GroupID, uint la
     float3 w3 = activeGroups[groupIndex].world3.xyz;
     uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
     uint pageIndex = activeGroups[groupIndex].pageIndex;
+    bool isAssemblyPart = (activeGroups[groupIndex].flags & kStreamAssemblyGroupFlagPart) != 0u;
     StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
-    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
     bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     uint positionStride = c.positionStrideWords;
     bool hasAlphaCoverage = (c.instanceFlags & kInstanceAlphaCoverage) != 0u;

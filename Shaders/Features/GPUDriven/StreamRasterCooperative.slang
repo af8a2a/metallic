@@ -3,6 +3,8 @@ implementing GPUDrivenStreamAsset;
 
 import ShaderCore;
 using Metallic;
+import GPUDriven;
+using Metallic.GPUDriven;
 
 // SW-only descriptor (28 B = 7 uints). Camera comes from ViewConstants;
 // world transform comes from activeGroupBuffer[groupIndex].
@@ -57,9 +59,11 @@ public float4 streamSoftwareClip(uint vertex, GPUDrivenStreamAssetPush push)
     uint word = g_StreamSoftware.positionWord + vertex * positionStride;
     float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
     uint groupIndex = g_StreamSoftware.groupIndex;
+    bool isAssemblyPart = (groups[groupIndex].flags & kStreamAssemblyGroupFlagPart) != 0u;
     StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
-    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(
-        skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
     if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
         local = deformStreamLocalPosition(
             skinHandles, skinHeader, groups[groupIndex].pageIndex, g_StreamSoftware.vertexOffset + vertex, false, local);

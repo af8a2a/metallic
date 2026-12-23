@@ -280,7 +280,19 @@ uint32_t MeshletStreamRuntime::computeMaxActiveGroups(uint32_t capacity) const
             return capacity;
         }
     }
-    return static_cast<uint32_t>(total);
+    if (total == 0) {
+        return 0;
+    }
+    // Reserve active-group headroom for GPU-expanded Nanite Assembly shared-part
+    // instances without exceeding the configured capacity or visibility ID budget.
+    constexpr uint64_t kAssemblyActiveGroupHeadroom = 8192ull;
+    const uint32_t maxClustersPerGroup = std::max(asset_.maxPageClusters(), 1u);
+    const uint64_t maxIdGroups = kVisibilityMaxRecordCount / maxClustersPerGroup;
+    const uint64_t maxSafeCapacity = std::min<uint64_t>(capacity, maxIdGroups);
+    if (total >= maxSafeCapacity) {
+        return static_cast<uint32_t>(std::min<uint64_t>(total, capacity));
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(maxSafeCapacity, total + kAssemblyActiveGroupHeadroom));
 }
 
 uint32_t MeshletStreamRuntime::computeMaxPrimitiveGroups() const

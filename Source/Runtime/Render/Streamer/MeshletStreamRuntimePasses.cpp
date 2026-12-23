@@ -806,6 +806,7 @@ void MeshletStreamRuntime::reset()
     requestCopyQueue_ = nullptr;
     tessellation_.reset();
     clasSkinning_.reset();
+    assemblyExpander_.reset();
     ++shadingStateRevision_;
     sceneReadinessCache_ = std::make_shared<SceneReadinessCache>();
     rasterSnapshotFrozen_ = false;

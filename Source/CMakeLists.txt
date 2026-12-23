@@ -80,6 +80,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/MeshletLOD.cpp
     Runtime/Render/MaterialBinning.cpp
     Runtime/Render/StreamSkinning.cpp
+    Runtime/Render/StreamAssembly.cpp
     Runtime/Render/ClusterLightGrid.cpp
     Runtime/Render/RealtimeDecals.cpp
     Runtime/Render/Core/RenderFrameContext.cpp
@@ -105,6 +106,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Streamer/MeshletStreamCLAS.cpp
     Runtime/Render/Streamer/StreamCLASTessellation.cpp
     Runtime/Render/Streamer/StreamCLASSkinning.cpp
+    Runtime/Render/Streamer/StreamAssemblyExpander.cpp
     Runtime/Render/Streamer/StreamCLASTemplateBounds.cpp
     Runtime/Render/Streamer/MeshletStreamCLASPool.cpp
     Runtime/Render/Streamer/MeshletStreamCompactCLASPool.cpp

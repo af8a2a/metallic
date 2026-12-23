@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/StreamSkinningParameters.h"
+#include "Runtime/Render/Core/StreamAssemblyParameters.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 
@@ -16,6 +17,7 @@
 #include "Runtime/Render/Streamer/MeshletStreamCLAS.h"
 #include "Runtime/Render/Streamer/StreamCLASTessellation.h"
 #include "Runtime/Render/Streamer/StreamCLASSkinning.h"
+#include "Runtime/Render/Streamer/StreamAssemblyExpander.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/MeshletStreamResidency.h"
 #include "Runtime/Render/Streamer/MeshletStreamPrefetch.h"
@@ -549,6 +551,7 @@ struct MeshletStreamDeferredGPUResourcesView {
     RayTracingAccelerationStructure* accelerationStructure = nullptr;
     Buffer* shadingChangeBuffer = nullptr;
     StreamSkinningBindingView skinning{};
+    Buffer* assemblyTransformsBuffer = nullptr;
 
     bool valid() const
     {
@@ -981,6 +984,27 @@ public:
     }
     const StreamSkinningBindingView& streamSkinningView() const { return streamSkinningView_; }
     uint64_t streamSkinningRevision() const { return streamSkinningRevision_; }
+    void setStreamAssemblyView(const StreamAssemblyBindingView& view)
+    {
+        const bool changed =
+            view.assemblies != streamAssemblyView_.assemblies ||
+            view.parts != streamAssemblyView_.parts ||
+            view.boneInfluences != streamAssemblyView_.boneInfluences ||
+            view.instances != streamAssemblyView_.instances ||
+            view.skinBones != streamAssemblyView_.skinBones ||
+            view.instanceCount != streamAssemblyView_.instanceCount ||
+            view.revision != streamAssemblyView_.revision;
+        streamAssemblyView_ = view;
+        if (changed) {
+            ++streamAssemblyRevision_;
+        }
+    }
+    const StreamAssemblyBindingView& streamAssemblyView() const { return streamAssemblyView_; }
+    uint64_t streamAssemblyRevision() const { return streamAssemblyRevision_; }
+    Buffer* assemblyStatsBuffer() const
+    {
+        return assemblyExpander_ ? assemblyExpander_->statsBuffer() : nullptr;
+    }
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1074,6 +1098,7 @@ private:
     Result<> cmdBuildTessellation(CommandBuffer& commandBuffer, const MeshletStreamFrameDesc& frame,
         const TraversalCheckpoint& checkpoint);
     Result<> cmdBuildSkinnedClas(CommandBuffer& commandBuffer);
+    Result<> cmdExpandAssemblies(CommandBuffer& commandBuffer);
     struct RequestReadback;
     Result<> copyRequestBufferForReadback(CommandBuffer& commandBuffer, RequestReadbackSubmission* submitReadback);
     Result<> recordRequestReadbackCopies(CommandBuffer& commandBuffer, Buffer& readback);
@@ -1201,6 +1226,7 @@ private:
     std::unique_ptr<MeshletStreamCLASPool> clasPool_;
     std::shared_ptr<StreamCLASTessellation> tessellation_;
     std::shared_ptr<StreamCLASSkinning> clasSkinning_;
+    std::shared_ptr<StreamAssemblyExpander> assemblyExpander_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> pendingClasPlans_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> dynamicClasPlanCache_;
     std::vector<uint32_t> pendingDynamicClasPages_;
@@ -1310,6 +1336,8 @@ private:
     bool distributedPageDemand_ = false;
     StreamSkinningBindingView streamSkinningView_{};
     uint64_t streamSkinningRevision_ = 0;
+    StreamAssemblyBindingView streamAssemblyView_{};
+    uint64_t streamAssemblyRevision_ = 0;
     struct QuiescentCutState {
         struct Signature {
             std::array<float, 4> eye{};

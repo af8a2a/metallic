@@ -40,7 +40,9 @@ uint materialClassFromRecord(uint recordIndex, MaterialBinningParams push)
     if (recordIndex >= count) { return kMaterialClassBackground; }
     VisibleClusterRecord record = unpackStreamVisibleRecord(push.streamRecords[recordIndex]);
     if (record.dataIndex >= push.streamGroups.length()) { return kMaterialClassBackground; }
-    record.instanceIndex = push.streamGroups[record.dataIndex].gpuSceneInstanceIndex;
+    StreamActiveGroup activeGroup = push.streamGroups[record.dataIndex];
+    bool isAssemblyPart = (activeGroup.flags & kStreamAssemblyGroupFlagPart) != 0u;
+    record.instanceIndex = activeGroup.gpuSceneInstanceIndex;
     count = push.instances.length();
     if (record.instanceIndex >= count) { return kMaterialClassBackground; }
     uint material = push.instances[record.instanceIndex].identity.y;
@@ -53,13 +55,13 @@ uint materialClassFromRecord(uint recordIndex, MaterialBinningParams push)
     // valid shading material maps to bin 1.
     return 1u;
 #elif METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4
-    uint sourceMaterial = push.materials[material].identity.z;
+    uint sourceMaterial = isAssemblyPart ? activeGroup.materialIndex : push.materials[material].identity.z;
     // Match the deferred reconstruction's fallback material exactly.
     sourceMaterial = sourceMaterial < count ? sourceMaterial : 0u;
     // MaterialBinning::record validates every entry before uploading the table.
     return push.materialProgramBins.load(sourceMaterial);
 #else
-    uint sourceMaterial = push.materials[material].identity.z;
+    uint sourceMaterial = isAssemblyPart ? activeGroup.materialIndex : push.materials[material].identity.z;
     // Match the deferred reconstruction's fallback material exactly.
     sourceMaterial = sourceMaterial < count ? sourceMaterial : 0u;
     return classifyDeferredMaterial(push.shadingMaterials[sourceMaterial]);

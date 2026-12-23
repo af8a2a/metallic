@@ -381,8 +381,10 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
         asfloat(pageWords[clusterWord + 13u]),
         asfloat(pageWords[clusterWord + 14u]));
     float rawSphereRadius = asfloat(pageWords[clusterWord + 15u]);
-    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(
-        rasterBindings.skinInstancesBuffer, group.gpuSceneInstanceIndex);
+    bool isAssemblyPart = (group.flags & kStreamAssemblyGroupFlagPart) != 0u;
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(rasterBindings.skinInstancesBuffer, group.gpuSceneInstanceIndex);
     bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     float skinBoundsPad = isSkinned ? max(skinHeader.boundsPadding, 0.0) : 0.0;
     float localSphereRadius = max(rawSphereRadius, 0.0) + skinBoundsPad;
@@ -438,8 +440,11 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
 
     StructuredBuffer<uint> visibilityStates =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(rasterBindings.instanceVisibilityBuffer));
+    uint instanceVisState = isAssemblyPart
+        ? kStreamInstanceVisEarlyVisible
+        : visibilityStates[group.gpuSceneInstanceIndex];
     if (testVisibility && !streamClusterVisibleInOcclusionPhase(worldSphereCenter, worldSphereRadius,
-        visibilityStates[group.gpuSceneInstanceIndex], params, rasterBindings, push, retryLate,
+        instanceVisState, params, rasterBindings, push, retryLate,
         (instanceFlags & kInstanceToonOverlay) != 0u)) {
         return false;
     }
@@ -523,9 +528,11 @@ public float4 streamClusterClipWithView(StreamRasterCluster c, uint vertex, GPUD
     uint word = c.positionWord + vertex * c.positionStrideWords;
     float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
     uint groupIndex = c.groupIndex;
+    bool isAssemblyPart = (groups[groupIndex].flags & kStreamAssemblyGroupFlagPart) != 0u;
     StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
-    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(
-        skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
     if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
         local = deformStreamLocalPosition(
             skinHandles, skinHeader, groups[groupIndex].pageIndex, c.vertexOffset + vertex, false, local);

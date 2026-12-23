@@ -296,6 +296,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         residencySnapshot.frameCompletedUnloadCount == 0;
     const bool canReuseQuiescentCut =
         !clusterRtxEnabled_ &&
+        !streamAssemblyView_.valid() &&
         !lodTransitionTelemetry_ &&
         !frame.benchmarkDemandTraversal &&
         !frame.frontierTailDiagnostics &&
@@ -339,18 +340,24 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         return result;
     }
     if (quiescentCutState_) {
-        const bool signatureChanged = !quiescentCutState_->valid || quiescentCutState_->signature != currentSignature;
-        if (signatureChanged) {
-            const uint64_t builtFrame = frameIndex_;
-            auto state = quiescentCutState_;
-            auto commit = std::make_shared<SubmissionTransaction>(
-                [state, currentSignature, builtFrame]() {
-                    state->signature = currentSignature;
-                    state->builtFrame = builtFrame;
-                    state->valid = true;
-                },
-                [state]() { state->valid = false; });
-            if (auto added = commandBuffer.addSubmissionTransaction(std::move(commit)); !added) { return added; }
+        if (streamAssemblyView_.valid()) {
+            // Active-group buffer now contains GPU-expanded Nanite Assembly parts;
+            // invalidate any prior quiescent cut so clearing assemblies rebuilds cleanly.
+            quiescentCutState_->valid = false;
+        } else {
+            const bool signatureChanged = !quiescentCutState_->valid || quiescentCutState_->signature != currentSignature;
+            if (signatureChanged) {
+                const uint64_t builtFrame = frameIndex_;
+                auto state = quiescentCutState_;
+                auto commit = std::make_shared<SubmissionTransaction>(
+                    [state, currentSignature, builtFrame]() {
+                        state->signature = currentSignature;
+                        state->builtFrame = builtFrame;
+                        state->valid = true;
+                    },
+                    [state]() { state->valid = false; });
+                if (auto added = commandBuffer.addSubmissionTransaction(std::move(commit)); !added) { return added; }
+            }
         }
     }
     result = dispatchTraversal(
@@ -484,6 +491,43 @@ Result<> MeshletStreamRuntime::cmdBuildSkinnedClas(CommandBuffer& commands)
         .skinningRevision = streamSkinningRevision_,
     }, log);
     if (!result) { spdlog::error("[MeshletStreamRuntime] CLAS skinning: {}", log); }
+    return result;
+}
+
+Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
+{
+    if (!streamAssemblyView_.valid()) {
+        return {};
+    }
+    if (!assemblyExpander_) {
+        std::string initLog;
+        auto expander = std::make_shared<StreamAssemblyExpander>();
+        if (auto r = expander->initialize(*device_, registry_, 65536u, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] Assembly expander initialize failed: {}", initLog);
+            return r;
+        }
+        assemblyExpander_ = std::move(expander);
+    }
+    if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(assemblyExpander_); }
+    std::string log;
+    auto result = assemblyExpander_->record(commands, {
+        .activeGroups = activeGroupBuffer_.get(),
+        .activeHeader = activeHeaderBuffer_.get(),
+        .drawIndirect = drawIndirectBuffer_.get(),
+        .primitives = primitiveBuffer_.get(),
+        .groups = groupBuffer_.get(),
+        .pageTable = pageTableBuffer_.get(),
+        .params = paramsBuffer_.get(),
+        .activeGroupsHandle = activeGroupHandle_.shaderIndex(),
+        .activeHeaderHandle = activeHeaderHandle_.shaderIndex(),
+        .drawIndirectHandle = drawIndirectHandle_.shaderIndex(),
+        .primitivesHandle = primitiveHandle_.shaderIndex(),
+        .groupsHandle = groupHandle_.shaderIndex(),
+        .pageTableHandle = pageTableHandle_.shaderIndex(),
+        .paramsHandle = paramsHandle_.shaderIndex(),
+        .assembly = streamAssemblyView_,
+    }, log);
+    if (!result) { spdlog::error("[MeshletStreamRuntime] Assembly expand failed: {}", log); }
     return result;
 }
 
@@ -937,6 +981,9 @@ MeshletStreamDeferredGPUResourcesView MeshletStreamRuntime::deferredGpuResources
         .accelerationStructure = accelerationStructure(),
         .shadingChangeBuffer = shadingChangeBuffer(),
         .skinning = streamSkinningView_,
+        .assemblyTransformsBuffer = (assemblyExpander_ && streamAssemblyView_.valid())
+            ? assemblyExpander_->runtimeTransformsBuffer()
+            : nullptr,
     };
 }
 
@@ -1640,6 +1687,10 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
     if (currentFramePrefetch_) {
         const auto result = dispatchPhase(kMeshletStreamActiveBuildPrefetchPhase, asset_.instanceCount());
         if (!result) { return result; }
+    }
+    if (streamAssemblyView_.valid()) {
+        if (auto asmResult = cmdExpandAssemblies(commandBuffer); !asmResult) { return asmResult; }
+        dispatchedPhase = true;
     }
     if (dispatchedPhase) {
         if (auto commandResult = recordMemoryBarrier(commandBuffer,

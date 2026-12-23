@@ -3,6 +3,8 @@ implementing GPUDrivenStreamAsset;
 
 import ShaderCore;
 using Metallic;
+import GPUDriven;
+using Metallic.GPUDriven;
 
 // Classification consumes only the prevalidated geometry addresses, group index,
 // and frame ViewConstants handle. Camera comes from ViewConstants; world matrix
@@ -82,9 +84,11 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
     float3 w2 = groups[groupIndex].world2.xyz;
     float3 w3 = groups[groupIndex].world3.xyz;
     uint positionWord = g_StreamClassify.positionWord;
+    bool isAssemblyPart = (groups[groupIndex].flags & kStreamAssemblyGroupFlagPart) != 0u;
     StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
-    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(
-        skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
     bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     uint skinPageIndex = 0u;
     uint skinVertexOffset = 0u;

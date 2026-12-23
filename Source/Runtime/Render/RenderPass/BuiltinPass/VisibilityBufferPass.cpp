@@ -4210,6 +4210,10 @@ private:
                 if (skinView.valid()) {
                     streamRuntime_->setStreamSkinningView(skinView);
                 }
+                const auto assemblyView = streamer->sceneStreamAssemblyView(gpuSceneSource_);
+                if (assemblyView.valid()) {
+                    streamRuntime_->setStreamAssemblyView(assemblyView);
+                }
             }
         }
         CameraPreparationInput input;

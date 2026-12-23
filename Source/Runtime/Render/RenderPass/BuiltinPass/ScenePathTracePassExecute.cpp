@@ -970,6 +970,10 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                     .buffer = deferredStream->skinning.pageTable});
             }
         }
+        if (deferredStream->assemblyTransformsBuffer != nullptr) {
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamAssemblyTransforms),
+                .buffer = deferredStream->assemblyTransformsBuffer});
+        }
         if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
             rigSub != nullptr && rigSub->hasActiveRigForScene(lightScene)) {
             if (Buffer* prevPos = rigSub->prevStreamPositionsBuffer(lightScene); prevPos != nullptr) {
