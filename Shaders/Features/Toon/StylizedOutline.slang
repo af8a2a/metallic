@@ -341,7 +341,8 @@ void stylizedOutlineMain(uint3 tid : SV_DispatchThreadID)
     // ------------------------------------------------------------------------
     float rimWeight = 0.0;
     float rimCoolRatio = 0.0;
-    if (centerGroup != kToonOutlineGroupHairInk &&
+    bool inkOnly = centerGroup == kToonOutlineGroupHairInk || centerGroup == kToonOutlineGroupSkinInk;
+    if (!inkOnly &&
         (p.flags & kStylizedOutlineFlagRimEnabled) != 0u && hasNormal && nCValid) {
         evaluateDepthOffsetBladeRim(
             p, px, maxCoord, centerGroup, centerClass,

@@ -562,6 +562,22 @@ class GeminiCharacterTests(unittest.TestCase):
         graph = coo_matrix((np.ones(tri.size), edges), shape=(len(unique), len(unique)))
         self.assertEqual(connected_components(graph, directed=False, return_labels=False), 3)
 
+    def read_toon_skin(self, binary, offset, entry, count):
+        name = entry["meshName"]
+        self.assertEqual(entry["vertexCount"], count, name)
+        streams = []
+        for key, dtype in (("joints", "<u2"), ("weights", "<f4")):
+            self.assertEqual(entry[key + "ByteOffset"], offset, name)
+            values = np.frombuffer(binary, dtype, count * 4, offset).reshape(count, 4)
+            self.assertEqual(entry[key + "ByteLength"], values.nbytes, name)
+            streams.append(values)
+            offset += values.nbytes
+        joints, weights = streams
+        self.assertLess(joints.max(), len(self.bones), name)
+        self.assertTrue((weights >= 0).all(), name)
+        np.testing.assert_allclose(weights.sum(axis=1), 1, atol=2e-7, err_msg=name)
+        return offset, joints, weights
+
     def test_toon_hair_skin(self):
         path, _, rig, paths = self.toon_assets()
         hair = read_glb(paths["toonHair"])
@@ -574,17 +590,472 @@ class GeminiCharacterTests(unittest.TestCase):
         for entry in source["meshes"]:
             name = entry["meshName"]
             count = len(self.array(meshes[name]["attributes"]["POSITION"], hair))
-            self.assertEqual(entry["vertexCount"], count, name)
-            for key, dtype in (("joints", "<u2"), ("weights", "<f4")):
-                self.assertEqual(entry[key + "ByteOffset"], offset, name)
-                values = np.frombuffer(binary, dtype, count * 4, offset).reshape(count, 4)
-                self.assertEqual(entry[key + "ByteLength"], values.nbytes, name)
-                if key == "joints":
-                    self.assertLess(values.max(), len(self.bones), name)
+            offset, _, _ = self.read_toon_skin(binary, offset, entry, count)
+        self.assertEqual(offset, len(binary))
+
+    def fit_assets(self, hem):
+        preset = read_json(GEMINI / f"GeminiToonFit_{hem}.lookdev_preset.json")
+        path = ROOT / preset["wardrobe"]["outfitScenePath"]
+        scene = read_json(path)
+        prefix = f"GeminiToonFit_{hem}" if hem in ("25C", "25D", "25E") else "GeminiToonFit"
+        rig = read_json(path.with_name(prefix + ".mcrig.json"))
+        paths = {s["id"]: (path.parent / s["path"]).resolve(strict=True) for s in scene["sources"]}
+        return preset, scene, rig, paths
+
+    def test_toon_fit_variants(self):
+        _, original, rig, paths = self.toon_assets()
+        a, first, shared, files = self.fit_assets(47)
+        b, second, other, alternate = self.fit_assets(52)
+        self.assertEqual(a["camera"], b["camera"])
+        self.assertEqual(a["rig"], b["rig"])
+        self.assertEqual(a["rig"]["posePreset"], "relaxed")
+        self.assertEqual(a["camera"]["activePreset"], "fullbody")
+        self.assertEqual(shared, other)
+        self.assertEqual(first["materials"], second["materials"])
+        self.assertEqual(first["world"], second["world"])
+        self.assertEqual(files | {"skirt": alternate["skirt"]}, alternate)
+        self.assertNotEqual(files["skirt"], alternate["skirt"])
+        bindings = {s["sourceId"]: s for s in shared["sources"]}
+        baseline = {s["sourceId"]: s for s in rig["sources"]}
+        for source in ("toonFace", "toonHair"):
+            self.assertEqual(files[source], paths[source].resolve())
+            self.assertEqual(bindings[source], baseline[source])
+            self.assertEqual([m for m in first["materials"] if m["sourceId"] == source],
+                             [m for m in original["materials"] if m["sourceId"] == source])
+        # The original masked eyes are required even with toon eyeballs. They
+        # supply the pivots which the runtime maps to the two virtual bones.
+        form = read_json(files["main"])
+        names = [m["name"] for m in form["meshes"]]
+        self.assertCountEqual(names, ["Gemini_Body", "Gemini_Gloves", "Gemini_Eyes", "Gemini_Tail", "Gemini_HairCap"])
+        original_slices = {m["meshName"]: m for m in baseline["main"]["meshes"]}
+        self.assertEqual(bindings["main"]["skinBinary"], baseline["main"]["skinBinary"])
+        self.assertEqual(bindings["main"]["meshes"], [original_slices[name] for name in names])
+        for buf in form["buffers"]:
+            self.assertEqual((files["main"].parent / buf["uri"]).stat().st_size, buf["byteLength"])
+
+    def test_toon_fit_skin_and_proportions(self):
+        _, scene, rig, files = self.fit_assets(47)
+        _, _, _, alternate = self.fit_assets(52)
+        bindings = {s["sourceId"]: s for s in rig["sources"]}
+        self.assertEqual(bindings["outfit"]["skinBinary"], bindings["skirt"]["skinBinary"])
+        binary = (self.scene_path.parent / bindings["outfit"]["skinBinary"]).read_bytes()
+        lining = {}
+        offset = 0
+        for source in ("outfit", "skirt"):
+            glb = read_glb(files[source])
+            meshes = glb[0]["meshes"]
+            overrides = {m["materialIndex"]: m for m in scene["materials"] if m["sourceId"] == source}
+            entries = bindings[source]["meshes"]
+            self.assertEqual([m["name"] for m in meshes], [m["meshName"] for m in entries])
+            colors = ["Ivory", "Navy", "Violet"] + (["Skin"] if source == "outfit" else [])
+            self.assertCountEqual([m["name"].rsplit("_", 1)[1] for m in meshes], colors)
+            if source == "skirt":
+                short = read_glb(alternate[source])
+                self.assertEqual([m["name"] for m in meshes], [m["name"] for m in short[0]["meshes"]])
+            for i, (mesh, entry) in enumerate(zip(meshes, entries)):
+                prim, = mesh["primitives"]
+                name = mesh["name"]
+                color = name.rsplit("_", 1)[1]
+                override = overrides[prim["material"]]
+                self.assertEqual(override["sourceName"], name)
+                path = self.asset_uri(override["materialAsset"]["uri"])
+                self.assertEqual(path, GEMINI / "Toon/Materials" / f"Fit{color}.material")
+                material = read_json(path)
+                self.assertEqual(material["definition"], "asset://Materials/StylizedToon.materialdef")
+                pbr = glb[0]["materials"][prim["material"]]["pbrMetallicRoughness"]
+                self.assertEqual(pbr["baseColorFactor"], material["valueParameters"]["11"])
+                p = self.array(prim["attributes"]["POSITION"], glb)
+                n = self.array(prim["attributes"]["NORMAL"], glb)
+                f = self.array(prim["indices"], glb).reshape(-1, 3)
+                self.assertTrue(np.isfinite(p).all() and f.max() < len(p), name)
+                np.testing.assert_allclose(np.linalg.norm(n, axis=1), 1, atol=1e-6, err_msg=name)
+                offset, joints, weights = self.read_toon_skin(binary, offset, entry, len(p))
+                if source == "skirt":
+                    alternate_prim, = short[0]["meshes"][i]["primitives"]
+                    q = self.array(alternate_prim["attributes"]["POSITION"], short)
+                    np.testing.assert_array_equal(f, self.array(alternate_prim["indices"], short).reshape(-1, 3))
+                    np.testing.assert_array_equal(p[:, [0, 2]], q[:, [0, 2]])
+                    delta = q[:, 1] - p[:, 1]
+                    self.assertGreaterEqual(delta.min(), 0)
+                    self.assertLessEqual(delta.max(), .05 * 1.743 + 1e-6)
+                    if color == "Ivory":
+                        # Measure the front flounce, excluding the long rear panels.
+                        for points, hem in ((p, .47), (q, .52)):
+                            front = points[(abs(points[:, 0]) < .01) & (points[:, 2] > .14)]
+                            self.assertAlmostEqual(front[:, 1].min(), hem * 1.743, delta=.008)
+                elif color == "Violet":
+                    soles = p[:, 1] < .06
+                    self.assertTrue((weights[soles, 0] == 1).all())
+                    self.check_walk_contacts(p[soles], joints[soles, 0])
+                elif color in ("Skin", "Navy"):
+                    lining[color] = (p, joints, weights)
+        self.assertEqual(offset, len(binary))
+        self.check_lining_seams(lining["Navy"], lining["Skin"])
+
+    def check_lining_seams(self, shorts, legs):
+        # Each opening must sit below the fork, with identical vertex weights
+        # on both sides of the material split as the legs move independently.
+        p, joints, weights = shorts
+        q, leg_joints, leg_weights = legs
+        distance, index = cKDTree(q).query(p)
+        seam = (distance < 1e-6) & (p[:, 1] < .9)
+        edge = p[seam]
+        self.assertLess(edge[:, 0].min(), -.15)
+        self.assertGreater(edge[:, 0].max(), .15)
+        self.assertGreater(abs(edge[:, 0]).min(), .01)
+        self.assertLess(edge[:, 1].min(), .815)
+        np.testing.assert_array_equal(joints[seam], leg_joints[index[seam]])
+        np.testing.assert_array_equal(weights[seam], leg_weights[index[seam]])
+
+    def fit_geometry(self, path):
+        if path.suffix == ".glb":
+            glb = read_glb(path)
+        else:
+            doc = read_json(path)
+            buffers = []
+            for entry in doc["buffers"]:
+                file = (path.parent / entry["uri"]).resolve(strict=True)
+                self.assertTrue(file.is_relative_to(GEMINI))
+                data = file.read_bytes()
+                self.assertEqual(len(data), entry["byteLength"])
+                buffers.append(data)
+            glb = doc, tuple(buffers)
+        result = {}
+        for mesh in glb[0]["meshes"]:
+            prim, = mesh["primitives"]
+            streams = prim["attributes"] | {"indices": prim["indices"]}
+            result[mesh["name"]] = {key: self.array(index, glb) for key, index in streams.items()}
+        return result
+
+    def test_toon_shape_preserves_fit(self):
+        a, first, rig, files = self.fit_assets(47)
+        b, second, other, variant = self.fit_assets("25B")
+        self.assertEqual(a["camera"], b["camera"])
+        self.assertEqual(a["rig"], b["rig"])
+        self.assertEqual(rig, other)
+        self.assertEqual(files["skirt"], variant["skirt"])
+        self.assertEqual(files["studio"], variant["studio"])
+        # Only the skin ink group changes. Preserve surface class and all
+        # face, hair, fabric and lighting settings from the shorter study.
+        skin = {"Gemini_SkinBody", "Gemini_Gloves", "GeminiToonOutfit_Skin"}
+        for material in first["materials"]:
+            if material["sourceName"] in skin:
+                material["properties"]["toonSurfaceMask"] = 170
+        self.assertEqual(first | {"sources": second["sources"]}, second)
+        for source in ("main", "toonFace", "toonHair", "outfit"):
+            original = self.fit_geometry(files[source])
+            shaped = self.fit_geometry(variant[source])
+            self.assertEqual(original.keys(), shaped.keys())
+            for name, mesh in shaped.items():
+                before = original[name]
+                self.assertEqual(before.keys(), mesh.keys())
+                for key in mesh:
+                    self.assertTrue(np.isfinite(mesh[key]).all(), name)
+                    if key not in ("POSITION", "NORMAL", "TANGENT") or name == "Gemini_Tail":
+                        np.testing.assert_array_equal(mesh[key], before[key], err_msg=name)
+                for key in ("NORMAL", "TANGENT"):
+                    if key in mesh:
+                        length = np.linalg.norm(mesh[key][:, :3], axis=1)
+                        np.testing.assert_allclose(length, 1., atol=1e-6, err_msg=name)
+                p, q = before["POSITION"], mesh["POSITION"]
+                if source in ("toonFace", "toonHair") or name in ("Gemini_Eyes", "Gemini_HairCap"):
+                    # The portion of the head mesh below the chin joins the neck.
+                    keep = p[:, 1] >= 1.508 if name == "GeminiToon_Head" else slice(None)
+                    pivot = np.array([0., 1.602, .017])
+                    np.testing.assert_allclose(q[keep], pivot + 1.094*(p[keep] - pivot), atol=1e-7, err_msg=name)
+                    for key in ("NORMAL", "TANGENT"):
+                        if key in mesh:
+                            np.testing.assert_array_equal(mesh[key][keep], before[key][keep], err_msg=name)
                 else:
-                    self.assertTrue((values >= 0).all(), name)
-                    np.testing.assert_allclose(values.sum(axis=1), 1, atol=2e-7, err_msg=name)
-                offset += values.nbytes
+                    np.testing.assert_array_equal(p[p[:, 1] < .215], q[p[:, 1] < .215], err_msg=name)
+
+    def test_toon_shape_proportions_and_seams(self):
+        _, _, _, files = self.fit_assets("25B")
+        form = self.fit_geometry(files["main"])
+        head = self.fit_geometry(files["toonFace"])["GeminiToon_Head"]
+        hair = self.fit_geometry(files["toonHair"])["Gemini_ToonBackHair"]
+        body = form["Gemini_Body"]
+        for part, count in ((head, 104), (form["Gemini_Gloves"], 94)):
+            distance, index = cKDTree(body["POSITION"]).query(part["POSITION"])
+            seam = distance < 1e-6
+            self.assertEqual(seam.sum(), count)
+            for key in ("POSITION", "NORMAL"):
+                np.testing.assert_array_equal(part[key][seam], body[key][index[seam]])
+        # Measure from the sole to the ordinary crown, excluding ears and flyaway.
+        crown = hair["POSITION"][np.floor(hair["TEXCOORD_0"][:, 0]) == 11, 1].max()
+        chin = head["POSITION"][head["POSITION"][:, 2] > .097, 1].min()
+        self.assertAlmostEqual(crown / (crown - chin), 6.9, delta=.05)
+        p = self.array(self.meshes["Gemini_Body"]["attributes"]["POSITION"])
+        q = body["POSITION"]
+        shoulder = p[:, 1] > 1.37
+        self.assertLess(np.ptp(q[shoulder, 0]), .95 * np.ptp(p[shoulder, 0]))
+        ankle = (p[:, 0] > 0) & (abs(p[:, 1] - .35) < .015)
+        self.assertLess(np.ptp(q[ankle, 0]), .92 * np.ptp(p[ankle, 0]))
+
+    def test_toon_flow_preserves_shape(self):
+        before, first, previous, files = self.fit_assets("25B")
+        after, second, rig, variant = self.fit_assets("25C")
+        self.assertEqual(before["camera"], after["camera"])
+        self.assertEqual(before["rig"], after["rig"])
+        self.assertEqual(first["world"], second["world"])
+        for source in ("toonFace", "outfit", "studio"):
+            self.assertEqual(files[source], variant[source])
+        for source in ("toonFace", "toonHair", "outfit"):
+            self.assertEqual([m for m in first["materials"] if m["sourceId"] == source],
+                             [m for m in second["materials"] if m["sourceId"] == source])
+        # The old tail is the only removed draw. Do not change the original
+        # body, eye pivots, hands, hair cap or the native slices they use.
+        old = {s["sourceId"]: s for s in previous["sources"]}
+        new = {s["sourceId"]: s for s in rig["sources"]}
+        old["main"]["meshes"] = [m for m in old["main"]["meshes"] if m["meshName"] != "Gemini_Tail"]
+        self.assertEqual(old | {"skirt": new["skirt"]}, new)
+        for source in ("main", "toonHair"):
+            original = self.fit_geometry(files[source])
+            if source == "main":
+                del original["Gemini_Tail"]
+            updated = self.fit_geometry(variant[source])
+            self.assertEqual(original.keys(), updated.keys())
+            for name, mesh in original.items():
+                dst = updated[name]
+                self.assertEqual(mesh.keys(), dst.keys(), name)
+                for key, stream in mesh.items():
+                    if name == "Gemini_ToonBackHair" and key in ("POSITION", "NORMAL", "TANGENT"):
+                        # Only the long locks on tile 9 below the nape can move.
+                        change = (np.floor(mesh["TEXCOORD_0"][:, 0]) == 9) & (mesh["POSITION"][:, 1] < 1.49)
+                        self.assertTrue(np.isfinite(dst[key]).all())
+                        np.testing.assert_array_equal(stream[~change], dst[key][~change], err_msg=name)
+                        if key == "POSITION":
+                            self.assertGreater(np.max(dst[key][change, 1] - stream[change, 1]), .10)
+                        else:
+                            np.testing.assert_allclose(np.linalg.norm(dst[key][:, :3], axis=1), 1, atol=1e-6)
+                    else:
+                        np.testing.assert_array_equal(stream, dst[key], err_msg=name)
+
+    def test_toon_flow_geometry_and_skin(self):
+        _, scene, rig, files = self.fit_assets("25C")
+        source, = (s for s in rig["sources"] if s["sourceId"] == "skirt")
+        meshes = self.fit_geometry(files["skirt"])
+        self.assertEqual(list(meshes), [m["meshName"] for m in source["meshes"]])
+        overrides = {m["materialIndex"]: m for m in scene["materials"] if m["sourceId"] == "skirt"}
+        self.assertEqual(len(overrides), len(meshes))
+        binary = (self.scene_path.parent / source["skinBinary"]).read_bytes()
+        bones = {"Gemini_Tail": set(range(54, 66)), "GeminiToonFlow_Waves": {7, *range(72, 78)}}
+        offset = 0
+        for index, entry in enumerate(source["meshes"]):
+            name = entry["meshName"]
+            mesh = meshes[name]
+            p, n = mesh["POSITION"], mesh["NORMAL"]
+            faces = mesh["indices"].reshape(-1, 3)
+            self.assertTrue(np.isfinite(p).all() and faces.max() < len(p), name)
+            np.testing.assert_allclose(np.linalg.norm(n, axis=1), 1., atol=1e-6, err_msg=name)
+            a, b, c = p[faces].transpose(1, 0, 2)
+            normal = np.cross(b-a, c-a)
+            self.assertTrue((np.linalg.norm(normal, axis=1) > 0).all(), name)
+            offset, joints, weights = self.read_toon_skin(binary, offset, entry, len(p))
+            override = overrides[index]
+            self.assertEqual(override["sourceName"], name)
+            path = self.asset_uri(override["materialAsset"]["uri"])
+            color = name.rsplit("_", 1)[1]
+            if name in bones:
+                self.assertEqual(set(joints[weights > 0]), bones[name])
+                self.assertTrue((np.sum(normal * n[faces].mean(axis=1), axis=1) > 0).all(), name)
+                self.assertEqual(path.name, f"Flow{color}.material")
+                self.assertEqual(read_json(path)["definition"], "asset://Characters/Gemini/Toon/Materials/ToonHair.materialdef")
+                self.assertEqual(override["properties"]["toonSurfaceMask"], 159)
+            else:
+                self.assertEqual(path.name, f"Fit{color}.material")
+        self.assertEqual(offset, len(binary))
+        self.assertLess(meshes["Gemini_Tail"]["POSITION"][:, 1].min(), .30)
+        waves = meshes["GeminiToonFlow_Waves"]["POSITION"]
+        self.assertGreater(np.ptp(waves[abs(waves[:, 1]-1.) < .02, 0]), .8)
+        # Retain the full circumference of the original fitted waist seam
+        # and the nominal 47% front hem, independent of the rear streamers.
+        earlier = self.fit_geometry(self.fit_assets("25B")[-1]["skirt"])
+        ivory = meshes["GeminiToonFlow_Ivory"]["POSITION"]
+        np.testing.assert_array_equal(ivory[:144], earlier["GeminiToonSkirt_Ivory"]["POSITION"][:144])
+        front = ivory[(abs(ivory[:, 0]) < .01) & (ivory[:, 2] > .14)]
+        self.assertAlmostEqual(front[:, 1].min(), .47 * 1.743, delta=.008)
+
+    def test_toon_dress_preserves_silhouette(self):
+        before, first, previous, files = self.fit_assets("25C")
+        after, second, rig, variant = self.fit_assets("25D")
+        self.assertEqual(before | {"name": after["name"], "wardrobe": after["wardrobe"]}, after)
+        self.assertEqual(first["world"], second["world"])
+        for source in ("main", "toonFace", "toonHair", "studio"):
+            self.assertEqual(files[source], variant[source])
+            self.assertEqual([m for m in first["materials"] if m["sourceId"] == source],
+                             [m for m in second["materials"] if m["sourceId"] == source])
+        # The old "skirt" source is now a view of just the two hair draws.
+        # Both must use their original byte offsets in the 25C skin binary.
+        original = self.fit_geometry(files["skirt"])
+        retained = self.fit_geometry(variant["skirt"])
+        self.assertEqual(set(retained), {"Gemini_Tail", "GeminiToonFlow_Waves"})
+        old = {s["sourceId"]: s for s in previous["sources"]}
+        new = {s["sourceId"]: s for s in rig["sources"]}
+        old["skirt"]["meshes"] = [m for m in old["skirt"]["meshes"] if m["meshName"] in retained]
+        self.assertEqual(old | {"outfit": new["outfit"]}, new)
+        for i, (name, mesh) in enumerate(retained.items()):
+            for key, values in original[name].items():
+                np.testing.assert_array_equal(mesh[key], values, err_msg=name)
+            prior, = (m for m in first["materials"] if m["sourceName"] == name)
+            current, = (m for m in second["materials"] if m["sourceName"] == name)
+            self.assertEqual(prior | {"materialIndex": i}, current)
+
+        old = self.fit_geometry(files["outfit"])
+        dress = self.fit_geometry(variant["outfit"])
+        for key in ("POSITION", "NORMAL", "indices"):
+            np.testing.assert_array_equal(old["GeminiToonOutfit_Skin"][key], dress["GeminiToonDress_Skin"][key])
+        def bodice(mesh):
+            p = mesh["POSITION"]
+            return p[(abs(p[:, 0]) < .16) & (p[:, 1] > 1.15)]
+
+        for color in ("Navy", "Ivory", "Violet"):
+            np.testing.assert_array_equal(bodice(old["GeminiToonOutfit_"+color]),
+                                          bodice(dress["GeminiToonDress_"+color]))
+        ivory = dress["GeminiToonDress_Ivory"]["POSITION"]
+        seam = original["GeminiToonFlow_Ivory"]["POSITION"][:144]
+        distance, _ = cKDTree(ivory).query(seam)
+        self.assertEqual(distance.max(), 0)
+        front = ivory[(abs(ivory[:, 0]) < .01) & (ivory[:, 2] > .14)]
+        self.assertAlmostEqual(front[:, 1].min(), .47 * 1.743, delta=.008)
+
+    def test_toon_dress_bindings_and_foot_contacts(self):
+        _, scene, rig, files = self.fit_assets("25D")
+        source, = (s for s in rig["sources"] if s["sourceId"] == "outfit")
+        meshes = self.fit_geometry(files["outfit"])
+        swatches = ("Navy", "Ivory", "Violet", "Skin", "Ink", "Lining", "Filigree", "Iris", "Prism")
+        self.assertEqual(set(meshes), {"GeminiToonDress_" + color for color in swatches})
+        self.assertEqual(list(meshes), [m["meshName"] for m in source["meshes"]])
+        overrides = {m["materialIndex"]: m for m in scene["materials"] if m["sourceId"] == "outfit"}
+        self.assertEqual(len(overrides), len(meshes))
+        binary = (self.scene_path.parent / source["skinBinary"]).read_bytes()
+        sole, feet = [], []
+        offset = 0
+        for i, entry in enumerate(source["meshes"]):
+            name = entry["meshName"]
+            mesh = meshes[name]
+            p, n = mesh["POSITION"], mesh["NORMAL"]
+            f = mesh["indices"].reshape(-1, 3)
+            self.assertTrue(np.isfinite(p).all() and f.max() < len(p), name)
+            np.testing.assert_allclose(np.linalg.norm(n, axis=1), 1, atol=1e-6, err_msg=name)
+            a, b, c = p[f].transpose(1, 0, 2)
+            self.assertTrue((np.sum(np.cross(b-a, c-a) * n[f].mean(axis=1), axis=1) > 0).all(), name)
+            offset, joints, weights = self.read_toon_skin(binary, offset, entry, len(p))
+            self.assertEqual(overrides[i]["sourceName"], name)
+            path = self.asset_uri(overrides[i]["materialAsset"]["uri"])
+            material = read_json(path)
+            self.assertEqual(material["definition"], "asset://Materials/StylizedToon.materialdef")
+            color = name.rsplit("_", 1)[1]
+            if color in ("Iris", "Prism"):
+                lut = self.asset_uri(material["resources"]["baseColorTexture"])
+                self.assertEqual(lut.name, "DressPearl_LUT.png" if color == "Iris" else "ToonStarPrism_LUT.png")
+                uv = mesh["TEXCOORD_0"]
+                self.assertTrue(((uv >= 0) & (uv <= 1)).all() and np.ptp(uv[:, 0]) > .5)
+            if color == "Prism":
+                # Belt, cuffs, calf chains, shoes and rear streamers.
+                self.assertEqual(set(joints[weights > 0]), {2, 4, 9, 10, 13, 14, 17, 18, 21, 22, 67, 70})
+            support = p[:, 1] < .047
+            if support.any():
+                self.assertTrue((weights[support, 0] == 1).all())
+                np.testing.assert_array_equal(joints[support, 0], np.where(p[support, 0] > 0, 18, 22))
+                sole.append(p[support])
+                feet.append(joints[support, 0])
+        self.assertEqual(offset, len(binary))
+        # The new colour boundaries duplicate a few rows but preserve the
+        # original ground contact patch and the foot that each point follows.
+        earlier = self.fit_geometry(self.fit_assets("25C")[-1]["outfit"])
+        p = earlier["GeminiToonOutfit_Violet"]["POSITION"]
+        np.testing.assert_array_equal(np.unique(np.vstack(sole), axis=0), np.unique(p[p[:, 1] < .047], axis=0))
+        self.check_walk_contacts(np.vstack(sole), np.concatenate(feet))
+
+    def test_toon_fabric_preserves_dress_and_rig(self):
+        before, first, previous, files = self.fit_assets("25D")
+        after, second, rig, variant = self.fit_assets("25E")
+        self.assertEqual(before | {"name": after["name"], "wardrobe": after["wardrobe"]}, after)
+        self.assertEqual(previous["sources"], rig["sources"][:-1])
+        self.assertEqual(first["world"], second["world"])
+        self.assertEqual(files | {k: variant[k] for k in ("outfit", "brooch")}, variant)
+        self.assertEqual([m for m in first["materials"] if m["sourceId"] != "outfit"],
+                         [m for m in second["materials"] if m["sourceId"] not in ("outfit", "brooch")])
+        old = self.fit_geometry(files["outfit"])
+        new = self.fit_geometry(variant["outfit"])
+        self.assertEqual(list(new), list(old))
+        overrides = {m["sourceName"]: m for m in second["materials"] if m["sourceId"] == "outfit"}
+        tiles = set()
+        for name, mesh in new.items():
+            color = name.rsplit("_", 1)[1]
+            for key in ("POSITION", "NORMAL"):
+                np.testing.assert_array_equal(mesh[key], old[name][key])
+            if color in ("Ivory", "Violet"):
+                # Only the two flat stars leave the index buffer. The old
+                # vertex offsets remain valid for the unchanged native rig.
+                indices = old[name]["indices"].reshape(-1, 3)
+                removed = np.setdiff1d(indices, mesh["indices"])
+                self.assertEqual(len(removed), 10)
+                points = mesh["POSITION"][removed]
+                self.assertTrue((abs(points[:, 0]) < .028).all() and (points[:, 2] > .07).all())
+                self.assertTrue(((points[:, 1] > 1.19) & (points[:, 1] < 1.39)).all())
+                kept = indices[~np.isin(indices, removed).any(axis=1)]
+                np.testing.assert_array_equal(mesh["indices"].ravel(), kept.ravel())
+            else:
+                np.testing.assert_array_equal(mesh["indices"], old[name]["indices"])
+            if color not in ("Navy", "Violet", "Ivory", "Lining"):
+                np.testing.assert_array_equal(mesh["TEXCOORD_0"], old[name]["TEXCOORD_0"])
+                np.testing.assert_array_equal(mesh["TANGENT"], old[name]["TANGENT"])
+                continue
+            path = self.asset_uri(overrides[name]["materialAsset"]["uri"])
+            mat = read_json(path)
+            self.assertEqual(path.name, "Fabric"+color+".material")
+            self.assertEqual(self.asset_uri(mat["definition"]), GEMINI / "Toon/Materials/ToonFabric.materialdef")
+            self.assertEqual(self.asset_uri(mat["resources"]["customTexture0"]),
+                             GEMINI / "Toon/Textures/ToonFabric_Folds.png")
+            t = mesh["TANGENT"][:, :3]
+            np.testing.assert_allclose(np.linalg.norm(t, axis=1), 1, atol=1e-6)
+            np.testing.assert_allclose(np.sum(t*mesh["NORMAL"], axis=1), 0, atol=1e-6)
+            uv = mesh["TEXCOORD_0"]*4
+            self.assertTrue(((uv >= 0) & (uv < 4)).all())
+            cell = np.floor(uv).astype(int)
+            self.assertFalse(np.ptp(cell[mesh["indices"].reshape(-1, 3)], axis=1).any())
+            tiles.update(cell[:, 0]+4*cell[:, 1])
+        self.assertEqual(tiles, set(range(16)))
+
+    def test_toon_fabric_shading_and_brooch(self):
+        _, scene, rig, files = self.fit_assets("25E")
+        program = read_json(GEMINI / "Toon/Materials/ToonFabric.materialdef")["surfaceProgram"]
+        self.assertEqual(program["closure"]["name"], "StylizedToon")
+        nodes = program["nodes"]
+        self.assertEqual(nodes["folds"]["op"], "textureSampleLinear")
+        self.assertEqual(nodes["folds"]["texture"], "custom0")
+        for name, channel in zip(("valley", "ridge", "fleck"), "xyz"):
+            self.assertEqual(nodes[name]["components"], channel*4)
+            self.assertEqual(nodes[name]["args"], [{"ref": "folds"}])
+        with (GEMINI / "Toon/Textures/ToonFabric_Folds.png").open("rb") as stream:
+            width, height, bits, kind = struct.unpack_from(">IIBB", stream.read(26), 16)
+        self.assertEqual((width, height, bits, kind), (1280, 1280, 8, 2))
+
+        source, = (s for s in rig["sources"] if s["sourceId"] == "brooch")
+        meshes = self.fit_geometry(files["brooch"])
+        self.assertEqual(set(meshes), {"GeminiToonBrooch_"+c for c in ("Prism", "Ink", "Filigree")})
+        materials = {m["materialIndex"]: m for m in scene["materials"] if m["sourceId"] == "brooch"}
+        binary = (self.scene_path.parent / source["skinBinary"]).read_bytes()
+        offset = 0
+        for i, entry in enumerate(source["meshes"]):
+            name = entry["meshName"]
+            self.assertEqual(materials[i]["sourceName"], name)
+            mat = read_json(self.asset_uri(materials[i]["materialAsset"]["uri"]))
+            mesh = meshes[name]
+            p, n, f = mesh["POSITION"], mesh["NORMAL"], mesh["indices"].reshape(-1, 3)
+            a, b, c = p[f].transpose(1, 0, 2)
+            self.assertTrue((np.sum(np.cross(b-a, c-a)*n[f].mean(axis=1), axis=1) > 0).all(), name)
+            offset, joints, weights = self.read_toon_skin(binary, offset, entry, len(p))
+            upper = p[:, 1] > 1.28
+            self.assertEqual(set(joints[upper][weights[upper] > 0]), {5})
+            self.assertEqual(set(joints[~upper][weights[~upper] > 0]), {4, 5})
+            if name.endswith("_Prism"):
+                self.assertEqual(self.asset_uri(mat["resources"]["baseColorTexture"]).name, "DressPearl_LUT.png")
+                uv = mesh["TEXCOORD_0"]
+                self.assertTrue(((uv >= 0) & (uv <= 1)).all() and np.ptp(uv[:, 0]) > .5)
+                self.assertTrue((abs(p[:, 0]) <= .022).all())
         self.assertEqual(offset, len(binary))
 
     def test_embedded_resources(self):
@@ -737,6 +1208,11 @@ class GeminiCharacterTests(unittest.TestCase):
         self.assertEqual(seen, {i for i, _ in tracks})
 
     def test_walk_contacts(self):
+        attrs = self.meshes["Gemini_Onyx"]["attributes"]
+        self.assertTrue((self.array(attrs["WEIGHTS_0"])[:, 0] == 1).all())
+        self.check_walk_contacts(self.array(attrs["POSITION"]), self.array(attrs["JOINTS_0"])[:, 0])
+
+    def check_walk_contacts(self, positions, joints):
         # Reconstruct world transforms from the exported keys, including three
         # subframes per interval. The duplicate last key is excluded on playback.
         tracks = self.animation()
@@ -756,10 +1232,6 @@ class GeminiCharacterTests(unittest.TestCase):
                 world[:, i] = world[:, bone["parent"]] @ world[:, i]
 
         ibm = self.array(self.skin["inverseBindMatrices"]).reshape(-1, 4, 4).transpose(0, 2, 1)
-        attrs = self.meshes["Gemini_Onyx"]["attributes"]
-        self.assertTrue((self.array(attrs["WEIGHTS_0"])[:, 0] == 1).all())
-        positions = self.array(attrs["POSITION"])
-        joints = self.array(attrs["JOINTS_0"])[:, 0]
         heights = []
         for side in "LR":
             joint = self.names.index(f"NPC {side} Foot [{side}ft ]")

@@ -1,0 +1,98 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Materials/StylizedToon.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.0,
+    "occlusionStrength": 0.0,
+    "ior": 1.55
+  },
+  "resources": {
+    "baseColorTexture": "asset://Characters/Gemini/Toon/Textures/DressPearl_LUT.png"
+  },
+  "valueParameters": {
+    "0": [
+      0.61,
+      0.58,
+      0.84,
+      1.0
+    ],
+    "1": [
+      1.0,
+      0.78,
+      0.98,
+      1.0
+    ],
+    "2": [
+      1.0,
+      0.96,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.985,
+      0.985,
+      0.985,
+      0.985
+    ],
+    "4": [
+      0.39,
+      0.39,
+      0.39,
+      0.39
+    ],
+    "5": [
+      0.19,
+      0.19,
+      0.19,
+      0.19
+    ],
+    "6": [
+      0.084,
+      0.084,
+      0.084,
+      0.084
+    ],
+    "7": [
+      0.047,
+      0.047,
+      0.047,
+      0.047
+    ],
+    "8": [
+      0.76,
+      0.76,
+      0.76,
+      0.76
+    ],
+    "9": [
+      0.71,
+      0.71,
+      0.71,
+      0.71
+    ],
+    "10": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "11": [
+      0.78,
+      0.71,
+      0.957,
+      1.0
+    ],
+    "12": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  }
+}

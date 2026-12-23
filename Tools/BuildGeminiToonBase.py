@@ -71,19 +71,25 @@ def simplify_trim(name, triangles):
     return triangles[~remove]
 
 
-def build_outfit(blob, collar=None):
+def external_view(blob, uri):
+    """Address packed GLB streams from a glTF variant without duplicating them."""
     magic, version, size, length, chunk = struct.unpack_from("<4s3I4s", blob)
     if (magic, version, size, chunk) != (b"glTF", 2, len(blob), b"JSON"):
-        raise ValueError("Expected Gemini.glb with a glTF 2 JSON header")
+        raise ValueError(f"Expected a glTF 2 JSON header in {uri}")
     start = 28 + length
     if struct.unpack_from("<I4s", blob, start - 8) != (len(blob) - start, b"BIN\0"):
-        raise ValueError("Invalid Gemini.glb binary chunk")
+        raise ValueError(f"Invalid binary chunk in {uri}")
     doc = json.loads(blob[20:20 + length])
     buffer, = doc["buffers"]
     # The external buffer includes the GLB header and JSON, unlike the embedded BIN.
-    buffer.update(uri="../Gemini.glb", byteLength=len(blob))
+    buffer.update(uri=uri, byteLength=len(blob))
     for view in doc["bufferViews"]:
         view["byteOffset"] = start + view.get("byteOffset", 0)
+    return doc
+
+
+def build_outfit(blob, collar=None):
+    doc = external_view(blob, "../Gemini.glb")
     doc["asset"].update(generator="Metallic / Tools/BuildGeminiToonBase.py",
                         copyright=doc["asset"]["copyright"].replace("README.md", "../README.md"))
 
