@@ -1012,6 +1012,21 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             state->leases.push_back(*lease);
         }
         receiverData.recordCapacity = stream.visibleRecordCapacity;
+        if (stream.skinning.valid()) {
+            const std::array skinBuffers{
+                stream.skinning.instances, stream.skinning.bones,
+                stream.skinning.weights, stream.skinning.pageTable};
+            const std::array skinIndices{
+                &receiverData.skinInstances, &receiverData.skinBones,
+                &receiverData.skinWeights, &receiverData.skinPageTable};
+            for (size_t index = 0; index < skinBuffers.size(); ++index) {
+                if (skinBuffers[index] == nullptr) { continue; }
+                auto lease = state->registry->storageBuffer(*skinBuffers[index]);
+                if (!lease) { return std::unexpected(lease.error()); }
+                *skinIndices[index] = lease->shaderIndex();
+                state->leases.push_back(*lease);
+            }
+        }
         auto table = pool_->buffer(13, {.size = sizeof(receiverData), .structureStride = sizeof(receiverData),
             .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload},
             commands, completion, ResourcePool::ReuseMode::HostComplete);

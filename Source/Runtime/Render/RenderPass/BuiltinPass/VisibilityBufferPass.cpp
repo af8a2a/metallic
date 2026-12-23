@@ -22,6 +22,7 @@
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
+#include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 #include "Runtime/Render/Subsystem/GPUSceneLightFrustum.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 
@@ -4196,6 +4197,14 @@ private:
         auto& slot = activeFrameResources();
         if (!slot.paramsBuffer || !drawBounds_.valid) { return makeError(Error::InvalidArgument); }
         if (streamRuntime_ != nullptr && gpuSceneSource_ != nullptr) {
+            if (auto* rig = context.subsystem<CharacterRigSubsystem>();
+                rig != nullptr && rig->hasActiveRigForScene(gpuSceneSource_) &&
+                rig->controls().usePipelineNativeSkinning) {
+                std::string rigLog;
+                if (auto r = rig->preparePipelineNativeSkinning(*gpuSceneSource_, *streamRuntime_, rigLog); !r) {
+                    spdlog::warn("[VisibilityBufferPass] Pipeline-native character skinning prepare failed: {}", rigLog);
+                }
+            }
             if (const auto* streamer = context.subsystem<StreamerSubsystem>()) {
                 const auto skinView = streamer->sceneStreamSkinningView(gpuSceneSource_);
                 if (skinView.valid()) {

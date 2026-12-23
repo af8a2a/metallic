@@ -809,22 +809,28 @@ public:
                     .instanceBuild = settings.instanceBuild || casterHierarchy, .hierarchyHZB = casterHierarchy,
                     .materialTextureRevisions = textureRevisions};
                 CPUProfileScope casterCPU(cpu, "VSM prepare base casters");
+                const MeshletStreamShadowGeometryView* activeStream = scene->hasStreamGeometry()
+                    ? stream
+                    : ((stream != nullptr && stream->valid() && stream->skinning.valid() &&
+                        stream->owner != nullptr && stream->owner->sceneReady())
+                           ? stream
+                           : nullptr);
                 auto casters = casterCache_.prepare(*device_, commands, *scene,
-                    scene->hasStreamGeometry() ? stream : nullptr, log, casterSettings);
+                    activeStream, log, casterSettings);
                 if (!casters) { spdlog::error("VirtualShadowMapLightsPass casters: {}", log); return makeError(casters.error()); }
                 lodStatistics[5] = casters->triangleCapacity;
                 lodStatistics[10] = casters->triangleCapacity;
                 if (settings.shadowLOD) {
                     casterCPU.next("VSM prepare caster LOD hierarchy");
                     casters = casterCache_.prepareGPUShadowLOD(*device_, commands, *scene,
-                        scene->hasStreamGeometry() ? stream : nullptr, *casters, casterSettings, log, cpu);
+                        activeStream, *casters, casterSettings, log, cpu);
                     if (!casters) { spdlog::error("VirtualShadowMapLightsPass shadow LOD: {}", log); return makeError(casters.error()); }
                 }
-                if (settings.streamCandidateCache && scene->hasStreamGeometry() && stream &&
+                if (settings.streamCandidateCache && activeStream != nullptr &&
                     casters->streamed && !casters->displacedGeometry) {
                     casterCPU.next("VSM prepare stream candidate cache");
                     if (auto prepared = casterCache_.prepareStreamCandidateCache(
-                            *device_, commands, *stream, *casters, log, gpuProfiler); !prepared) {
+                            *device_, commands, *activeStream, *casters, log, gpuProfiler); !prepared) {
                         spdlog::error("VirtualShadowMapLightsPass stream candidate cache: {}", log);
                         return makeError(prepared.error());
                     }

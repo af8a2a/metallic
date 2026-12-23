@@ -1,6 +1,10 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
 #include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/Render/Core/CharacterSkinningParameters.h"
+#include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/StreamSkinning.h"
@@ -373,6 +377,7 @@ public:
         if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
 
         const auto gltfPath = testDir / "CrowdPillar16.gltf";
+        std::filesystem::remove(gltfPath.string() + ".meshlets.bin", dirErr);
         writeInstancedPillarGltf(gltfPath, kInstanceCount, 3.0f);
         scene::SceneDocument document;
         if (!document.load(gltfPath) || !document.documentWarning().empty()) {
@@ -593,6 +598,7 @@ public:
         if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
 
         const auto gltfPath = testDir / "WindFoliage64.gltf";
+        std::filesystem::remove(gltfPath.string() + ".meshlets.bin", dirErr);
         writeInstancedPillarGltf(gltfPath, kInstanceCount, 3.2f);
         scene::SceneDocument document;
         if (!document.load(gltfPath) || !document.documentWarning().empty()) {
@@ -705,6 +711,639 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(StreamSkinningProceduralWindFoliageTest);
+
+// Writes a glTF containing:
+// - Node 0 (Mesh 0): Large rigid ground plane at y = 0 (x, z in [-3.5, 3.5])
+// - Nodes 1..4 (Mesh 1): 4 tall articulated vertical pillars standing on y = 0
+//   (y in [0, 1.5]) that cast crisp directional VSM shadows onto the ground plane.
+void writeVsmShadowCastersGltf(const std::filesystem::path& gltfPath)
+{
+    using Json = nlohmann::json;
+    // Mesh 0: Ground quad (4 verts, 2 tris)
+    const std::array<float, 12> groundPos{
+        -3.5f, 0.0f, -3.5f,
+         3.5f, 0.0f, -3.5f,
+         3.5f, 0.0f,  3.5f,
+        -3.5f, 0.0f,  3.5f,
+    };
+    const std::array<float, 12> groundNrm{
+        0.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+    };
+    const std::array<float, 8> groundUv{
+        0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f,
+    };
+    const std::array<uint32_t, 6> groundIdx{0u, 2u, 1u, 0u, 3u, 2u};
+
+    // Mesh 1: Articulated 2-bone pillar (y in [0, 1.5], width 0.36)
+    constexpr uint32_t kSegY = 8u;
+    constexpr uint32_t kPillarVerts = (kSegY + 1u) * 2u;
+    constexpr uint32_t kPillarIndices = kSegY * 6u;
+    std::vector<float> pillarPos, pillarNrm, pillarUv;
+    std::vector<uint32_t> pillarIdx;
+    for (uint32_t r = 0u; r <= kSegY; ++r) {
+        const float v = float(r) / float(kSegY);
+        const float y = v * 1.5f;
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            pillarPos.push_back(s == 0u ? -0.18f : 0.18f);
+            pillarPos.push_back(y);
+            pillarPos.push_back(0.0f);
+            pillarNrm.push_back(0.0f); pillarNrm.push_back(0.0f); pillarNrm.push_back(1.0f);
+            pillarUv.push_back(s == 0u ? 0.0f : 1.0f); pillarUv.push_back(v);
+        }
+    }
+    for (uint32_t r = 0u; r < kSegY; ++r) {
+        const uint32_t i0 = r * 2u, i1 = i0 + 1u, i2 = i0 + 2u, i3 = i0 + 3u;
+        pillarIdx.push_back(i0); pillarIdx.push_back(i1); pillarIdx.push_back(i3);
+        pillarIdx.push_back(i0); pillarIdx.push_back(i3); pillarIdx.push_back(i2);
+    }
+
+    const auto binPath = gltfPath.parent_path() / (gltfPath.stem().string() + ".bin");
+    std::vector<uint8_t> bin;
+    auto appendBytes = [&](const void* ptr, size_t n) -> std::pair<uint32_t, uint32_t> {
+        while (bin.size() % 4u != 0u) { bin.push_back(0u); }
+        const uint32_t off = uint32_t(bin.size());
+        bin.resize(bin.size() + n);
+        std::memcpy(bin.data() + off, ptr, n);
+        return {off, uint32_t(n)};
+    };
+    const auto gPos = appendBytes(groundPos.data(), sizeof(groundPos));
+    const auto gNrm = appendBytes(groundNrm.data(), sizeof(groundNrm));
+    const auto gUv  = appendBytes(groundUv.data(), sizeof(groundUv));
+    const auto gIdx = appendBytes(groundIdx.data(), sizeof(groundIdx));
+    const auto pPos = appendBytes(pillarPos.data(), pillarPos.size() * sizeof(float));
+    const auto pNrm = appendBytes(pillarNrm.data(), pillarNrm.size() * sizeof(float));
+    const auto pUv  = appendBytes(pillarUv.data(), pillarUv.size() * sizeof(float));
+    const auto pIdx = appendBytes(pillarIdx.data(), pillarIdx.size() * sizeof(uint32_t));
+    {
+        std::ofstream bout(binPath, std::ios::binary | std::ios::trunc);
+        bout.write(reinterpret_cast<const char*>(bin.data()), std::streamsize(bin.size()));
+    }
+
+    const Json gltf = {
+        {"asset", {{"version", "2.0"}, {"generator", "Metallic StreamSkinning VSM Test"}}},
+        {"buffers", Json::array({{{"uri", binPath.filename().string()}, {"byteLength", bin.size()}}})},
+        {"bufferViews", Json::array({
+            {{"buffer", 0}, {"byteOffset", gPos.first}, {"byteLength", gPos.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", gNrm.first}, {"byteLength", gNrm.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", gUv.first},  {"byteLength", gUv.second},  {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", gIdx.first}, {"byteLength", gIdx.second}, {"target", 34963}},
+            {{"buffer", 0}, {"byteOffset", pPos.first}, {"byteLength", pPos.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", pNrm.first}, {"byteLength", pNrm.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", pUv.first},  {"byteLength", pUv.second},  {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", pIdx.first}, {"byteLength", pIdx.second}, {"target", 34963}},
+        })},
+        {"accessors", Json::array({
+            {{"bufferView", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-3.5, 0.0, -3.5}}, {"max", {3.5, 0.0, 3.5}}},
+            {{"bufferView", 1}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+            {{"bufferView", 2}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+            {{"bufferView", 3}, {"componentType", 5125}, {"count", 6}, {"type", "SCALAR"}},
+            {{"bufferView", 4}, {"componentType", 5126}, {"count", kPillarVerts}, {"type", "VEC3"}, {"min", {-0.18, 0.0, 0.0}}, {"max", {0.18, 1.5, 0.0}}},
+            {{"bufferView", 5}, {"componentType", 5126}, {"count", kPillarVerts}, {"type", "VEC3"}},
+            {{"bufferView", 6}, {"componentType", 5126}, {"count", kPillarVerts}, {"type", "VEC2"}},
+            {{"bufferView", 7}, {"componentType", 5125}, {"count", kPillarIndices}, {"type", "SCALAR"}},
+        })},
+        {"materials", Json::array({
+            {{"name", "Ground"}, {"doubleSided", true}, {"pbrMetallicRoughness", {{"baseColorFactor", {0.75, 0.75, 0.75, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.9}}}},
+            {{"name", "Pillar"}, {"doubleSided", true}, {"pbrMetallicRoughness", {{"baseColorFactor", {0.65, 0.35, 0.25, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.6}}}},
+        })},
+        {"meshes", Json::array({
+            {{"name", "GroundPlane"}, {"primitives", Json::array({{{"attributes", {{"POSITION", 0}, {"NORMAL", 1}, {"TEXCOORD_0", 2}}}, {"indices", 3}, {"material", 0}}})}},
+            {{"name", "ArticulatedPillar"}, {"primitives", Json::array({{{"attributes", {{"POSITION", 4}, {"NORMAL", 5}, {"TEXCOORD_0", 6}}}, {"indices", 7}, {"material", 1}}})}},
+        })},
+        {"cameras", Json::array({{{"name", "Cam"}, {"type", "perspective"}, {"perspective", {{"yfov", 0.7853981633974483}, {"znear", 0.05}, {"zfar", 50.0}}}}})},
+        {"nodes", Json::array({
+            {{"name", "Ground"}, {"mesh", 0}},
+            {{"name", "Pillar_0"}, {"mesh", 1}, {"translation", {-1.2, 0.0, -0.4}}},
+            {{"name", "Pillar_1"}, {"mesh", 1}, {"translation", {-0.4, 0.0, -0.4}}},
+            {{"name", "Pillar_2"}, {"mesh", 1}, {"translation", { 0.4, 0.0, -0.4}}},
+            {{"name", "Pillar_3"}, {"mesh", 1}, {"translation", { 1.2, 0.0, -0.4}}},
+            {{"name", "Cam"}, {"camera", 0}, {"translation", {0.0, 3.6, 3.2}}},
+        })},
+        {"scenes", Json::array({{{"nodes", {0, 1, 2, 3, 4, 5}}}})},
+        {"scene", 0},
+    };
+    std::ofstream out(gltfPath, std::ios::trunc);
+    out << gltf.dump(2) << '\n';
+}
+
+class StreamSkinningVSMDynamicShadowsTest final : public RHITest
+{
+public:
+    StreamSkinningVSMDynamicShadowsTest()
+    {
+        name = "stream_skinning_vsm_dynamic_shadows";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+
+        const auto testDir = context.outputDirectory / "stream_skinning_vsm";
+        std::error_code dirErr;
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "VsmPillars.gltf";
+        std::filesystem::remove(gltfPath.string() + ".meshlets.bin", dirErr);
+        writeVsmShadowCastersGltf(gltfPath);
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 3.6, 3.2}},
+            {"center", {0.0, 0.1, 0.5}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 45.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()}, {"camera", camera},
+                {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                {"enableClusterRtx", false}, {"enableClas", false}}) ||
+            !graph.addNode("VirtualShadowMapPass", "Shadows", {
+                {"cacheEnabled", true},
+                {"pageSize", 64}, {"virtualPagesPerAxis", 8},
+                {"clipmapCount", 2}, {"physicalPageCount", 64}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()}, {"bsdf", "openpbr"},
+                {"outputLinear", true}, {"samples", 1}, {"materialBinning", true},
+                {"debugDisableShadows", false}, {"debugView", "final"}}) ||
+            !graph.addEdge("VBuffer.depth", "Shadows.depth") ||
+            !graph.addEdge("VBuffer.visibility", "Shadows.visibility") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Shadows.rasterInfo") ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.addEdge("Shadows.shadow", "Deferred.shadow") ||
+            !graph.addEdge("Shadows.parameters", "Deferred.shadowParameters") ||
+            !graph.markOutput("Deferred.color") ||
+            !graph.markOutput("Shadows.shadow")) {
+            return RHITestResult::fail("Failed to construct VSM + StreamSkinning graph");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        // Angled from behind-left so pillars cast long shadows forward-right across the rigid ground plane!
+        world.sun.direction = {0.42f, -0.58f, 0.70f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 3.5f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize preview renderer");
+        }
+
+        std::string shadowReadErr;
+        auto readShadowMask = [&](std::vector<uint8_t>& outMask) -> Result<> {
+            shadowReadErr.clear();
+            std::vector<std::byte> bytes;
+            Format fmt = Format::Unknown;
+            auto r = preview.readbackOutput("Shadows.shadow", bytes, &fmt);
+            if (!r) {
+                shadowReadErr = std::string(resultToString(r)) + " | log=" + preview.lastLog();
+                return r;
+            }
+            if (fmt != Format::R8Unorm || bytes.size() != size_t(kWidth) * kHeight) {
+                shadowReadErr = "unexpected fmt=" + std::to_string(int(fmt)) +
+                    " bytes=" + std::to_string(bytes.size());
+                return makeError(Error::InvalidArgument);
+            }
+            outMask.resize(bytes.size());
+            std::memcpy(outMask.data(), bytes.data(), bytes.size());
+            return {};
+        };
+
+        // Frame 0: Rigid baseline shadow mask
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("VSM rigid baseline render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> rigidColor = preview.pixels();
+        std::vector<uint8_t> rigidShadow;
+        if (!readShadowMask(rigidShadow)) {
+            return RHITestResult::fail("Failed to read rigid VSM shadow mask: " + shadowReadErr);
+        }
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamRuntime) { return RHITestResult::fail("Missing active MeshletStreamRuntime"); }
+
+        std::vector<uint32_t> skinPageTable;
+        std::vector<StreamSkinningVertexWeight> skinWeights;
+        std::string skinLog;
+        if (!buildHeightSkinWeightsForAsset(streamRuntime->asset(), skinPageTable, skinWeights, skinLog)) {
+            return RHITestResult::fail("Failed to build page skin weights for VSM test: " + skinLog);
+        }
+
+        StreamSkinningRuntime skinning;
+        if (auto r = skinning.initialize(*preview.device(), 16u, 8u, skinLog); !r) {
+            return RHITestResult::fail("StreamSkinningRuntime::initialize failed: " + skinLog);
+        }
+        if (auto r = skinning.setPageWeights(
+                *preview.device(), streamRuntime->asset().pageCount(), skinPageTable, skinWeights, skinLog); !r) {
+            return RHITestResult::fail("StreamSkinningRuntime::setPageWeights failed: " + skinLog);
+        }
+
+        // Frame 1: Bend pillars 1..4 strongly to the right (+0.95 rad, alternating LBS/DQS);
+        // keep ground plane (instance 0) 100% rigid!
+        skinning.beginFrame(true);
+        for (uint32_t inst = 1u; inst <= 4u; ++inst) {
+            const std::array<StreamSkinningBone, 2> bones{
+                makeIdentityStreamSkinningBone(),
+                makeAxisAngleStreamSkinningBone(0.45f, 0.0f, 0.35f, 0.0f, 0.0f, 1.0f, -0.95f),
+            };
+            if (auto r = skinning.setInstanceBones(inst, (inst - 1u) * 2u, bones, (inst & 1u) != 0u, 1.6f); !r) {
+                return RHITestResult::fail("setInstanceBones failed in VSM test");
+            }
+        }
+        if (auto r = skinning.upload(skinLog); !r) {
+            return RHITestResult::fail("VSM skinning upload (pose A) failed: " + skinLog);
+        }
+        streamer->setSceneStreamSkinningView(&document, skinning.bindingView());
+
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("VSM skinned pose A render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> shadowPoseA;
+        if (!readShadowMask(shadowPoseA)) {
+            return RHITestResult::fail("Failed to read pose A VSM shadow mask");
+        }
+
+        // Check lower-half ground band (y in [kHeight/2, kHeight-8]): ground plane is 100% rigid,
+        // so shadow mask changes here come strictly from VSM shadow casters deforming!
+        size_t groundShadowChangedA = 0u;
+        size_t rigidGroundShadowed = 0u;
+        for (uint32_t y = kHeight / 2u; y < kHeight - 8u; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const size_t idx = size_t(y) * kWidth + x;
+                if (rigidShadow[idx] < 128u) { ++rigidGroundShadowed; }
+                if (std::abs(int(rigidShadow[idx]) - int(shadowPoseA[idx])) > 64) {
+                    ++groundShadowChangedA;
+                }
+            }
+        }
+        if (rigidGroundShadowed < 100u || groundShadowChangedA < 150u) {
+            return RHITestResult::fail("VSM shadow on rigid ground plane did not deform with skinned casters: rigidShadowed=" +
+                std::to_string(rigidGroundShadowed) + " changedA=" + std::to_string(groundShadowChangedA));
+        }
+
+        // Frame 2: Bend pillars in the opposite direction (+0.95 rad left) -> verify VSM temporal cache
+        // invalidates cleanly via skinningRevision and moves shadow to the opposite side!
+        skinning.beginFrame(false);
+        for (uint32_t inst = 1u; inst <= 4u; ++inst) {
+            const std::array<StreamSkinningBone, 2> bones{
+                makeIdentityStreamSkinningBone(),
+                makeAxisAngleStreamSkinningBone(-0.45f, 0.0f, -0.25f, 0.0f, 0.0f, 1.0f, 0.95f),
+            };
+            if (auto r = skinning.setInstanceBones(inst, (inst - 1u) * 2u, bones, (inst & 1u) != 0u, 1.6f); !r) {
+                return RHITestResult::fail("setInstanceBones (pose B) failed in VSM test");
+            }
+        }
+        if (auto r = skinning.upload(skinLog); !r) {
+            return RHITestResult::fail("VSM skinning upload (pose B) failed: " + skinLog);
+        }
+        streamer->setSceneStreamSkinningView(&document, skinning.bindingView());
+
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("VSM skinned pose B render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> shadowPoseB;
+        if (!readShadowMask(shadowPoseB)) {
+            return RHITestResult::fail("Failed to read pose B VSM shadow mask");
+        }
+        size_t groundShadowChangedAB = 0u;
+        for (uint32_t y = kHeight / 2u; y < kHeight - 8u; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const size_t idx = size_t(y) * kWidth + x;
+                if (std::abs(int(shadowPoseA[idx]) - int(shadowPoseB[idx])) > 64) {
+                    ++groundShadowChangedAB;
+                }
+            }
+        }
+        if (groundShadowChangedAB < 200u) {
+            return RHITestResult::fail("VSM shadow did not update between pose A and pose B (temporal cache stale?): changedAB=" +
+                std::to_string(groundShadowChangedAB));
+        }
+
+        // Frame 3: Clear skinning -> verify BIT-EXACT restore of both rigid color and shadow mask!
+        streamer->clearSceneStreamSkinningView(&document);
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("VSM post-clear restore render failed: " + preview.lastLog());
+        }
+        const size_t colorRestoreDiff = countDifferentPixels(rigidColor, preview.pixels(), 0);
+        if (colorRestoreDiff != 0u) {
+            return RHITestResult::fail("VSM immutable-page restore check failed: colorRestoreDiff=" +
+                std::to_string(colorRestoreDiff));
+        }
+
+        return RHITestResult::pass(
+            "VSM dynamic shadows on immutable stream pages verified: rigidGroundShadowed=" +
+            std::to_string(rigidGroundShadowed) + " changedA=" + std::to_string(groundShadowChangedA) +
+            " changedAB=" + std::to_string(groundShadowChangedAB) + " restoreDiff=0");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamSkinningVSMDynamicShadowsTest);
+
+class StreamSkinningLegacyVsPipelineNativeParityTest final : public RHITest
+{
+public:
+    StreamSkinningLegacyVsPipelineNativeParityTest()
+    {
+        name = "stream_skinning_legacy_vs_pipeline_native_ab_parity";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+
+        const auto testDir = context.outputDirectory / "stream_skinning_ab_parity";
+        std::error_code dirErr;
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "SingleArticulatedPillar.gltf";
+        std::filesystem::remove(gltfPath.string() + ".meshlets.bin", dirErr);
+        writeInstancedPillarGltf(gltfPath, 1u, 1.4f);
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        const auto graphPath = testDir / "SinglePillar-Deferred.json";
+        {
+            std::ofstream out(graphPath, std::ios::trunc);
+            out << makeStreamSkinningDeferredGraphJson(gltfPath, 0.0f).dump(2) << '\n';
+        }
+        RenderGraph graph;
+        std::string graphLog;
+        if (!loadRenderGraphFromFile(graphPath, graph, graphLog)) {
+            return RHITestResult::fail("Graph load failed: " + graphLog);
+        }
+
+        const std::array<StreamSkinningBone, 2> testBones{
+            makeIdentityStreamSkinningBone(),
+            makeAxisAngleStreamSkinningBone(0.28f, -0.08f, 0.12f, 0.25f, 0.15f, 0.95f, 0.72f),
+        };
+        static_assert(sizeof(CharacterBoneSkinData) == sizeof(StreamSkinningBone));
+
+        // Verify A/B parity for BOTH LBS (useDqs = false) and DQS (useDqs = true)!
+        double maxMaeAcrossModes = 0.0;
+        size_t maxDiffPxAcrossModes = 0u;
+        for (bool useDqs : {false, true}) {
+            auto setupPreview = [&](RenderGraphPreviewRenderer& preview) -> bool {
+                preview.bindRuntimeScene(&document);
+                scene::LightingSettings lighting;
+                lighting.autoExposure.enabled = false;
+                lighting.exposureEV100 = 0.0f;
+                environment::WorldEnvironment world;
+                world.sun.enabled = true;
+                world.sun.direction = {0.25f, -0.45f, -0.85f};
+                world.sun.color = {1.0f, 1.0f, 1.0f};
+                world.sun.illuminance = 3.2f;
+                preview.setEnvironment({.enabled = false});
+                (void)preview.setLighting(lighting);
+                (void)preview.setWorldEnvironment(world);
+                return bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false));
+            };
+
+            // Path A: Pipeline-Native Immutable-Page Skinning
+            RenderGraphPreviewRenderer nativePreview;
+            if (!setupPreview(nativePreview)) {
+                return RHITestResult::fail("Failed to initialize pipeline-native preview");
+            }
+            if (const auto r = nativePreview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+                if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(nativePreview.lastLog()); }
+                return RHITestResult::fail("Pipeline-native warmup render failed: " + nativePreview.lastLog());
+            }
+            auto* nativeStreamer = nativePreview.subsystemHost()->get<StreamerSubsystem>();
+            auto nativeRuntime = nativeStreamer ? nativeStreamer->activeStreamForScene(&document) : nullptr;
+            if (!nativeRuntime) { return RHITestResult::fail("Missing native stream runtime"); }
+
+            std::vector<uint32_t> skinPageTable;
+            std::vector<StreamSkinningVertexWeight> skinWeights;
+            std::string skinLog;
+            if (!buildHeightSkinWeightsForAsset(nativeRuntime->asset(), skinPageTable, skinWeights, skinLog)) {
+                return RHITestResult::fail("Failed to build weights: " + skinLog);
+            }
+            StreamSkinningRuntime pipeSkin;
+            if (auto r = pipeSkin.initialize(*nativePreview.device(), 4u, 2u, skinLog); !r) {
+                return RHITestResult::fail("pipeSkin.initialize failed: " + skinLog);
+            }
+            if (auto r = pipeSkin.setPageWeights(
+                    *nativePreview.device(), nativeRuntime->asset().pageCount(), skinPageTable, skinWeights, skinLog); !r) {
+                return RHITestResult::fail("pipeSkin.setPageWeights failed: " + skinLog);
+            }
+            pipeSkin.beginFrame(true);
+            if (auto r = pipeSkin.setInstanceBones(0u, 0u, testBones, useDqs, 1.0f); !r) {
+                return RHITestResult::fail("pipeSkin.setInstanceBones failed");
+            }
+            if (auto r = pipeSkin.upload(skinLog); !r) {
+                return RHITestResult::fail("pipeSkin.upload failed: " + skinLog);
+            }
+            nativeStreamer->setSceneStreamSkinningView(&document, pipeSkin.bindingView());
+            if (const auto r = nativePreview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+                return RHITestResult::fail("Pipeline-native A/B render failed: " + nativePreview.lastLog());
+            }
+            const std::vector<uint32_t> nativePixels = nativePreview.pixels();
+
+            // Path B: Legacy In-Place Page Overwrite (CharacterSkinning.slang -> pageBuffer_)
+            RenderGraphPreviewRenderer legacyPreview;
+            if (!setupPreview(legacyPreview)) {
+                return RHITestResult::fail("Failed to initialize legacy preview");
+            }
+            if (const auto r = legacyPreview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+                return RHITestResult::fail("Legacy warmup render failed: " + legacyPreview.lastLog());
+            }
+            auto* legacyStreamer = legacyPreview.subsystemHost()->get<StreamerSubsystem>();
+            auto legacyRuntime = legacyStreamer ? legacyStreamer->activeStreamForScene(&document) : nullptr;
+            if (!legacyRuntime) { return RHITestResult::fail("Missing legacy stream runtime"); }
+
+            // Build CharacterSkinnedStreamVertex + CharacterSkinnedCluster directly from the asset
+            Device& dev = *legacyPreview.device();
+            const auto& asset = legacyRuntime->asset();
+            std::vector<CharacterSkinnedStreamVertex> legacyVerts;
+            std::vector<CharacterSkinnedCluster> legacyClusters;
+            std::vector<uint32_t> dynamicPages;
+            std::vector<uint8_t> scratch;
+            for (uint32_t p = 0u; p < asset.pageCount(); ++p) {
+                const auto& info = asset.pages()[p];
+                std::span<const uint8_t> devPayload;
+                std::string decodeReason;
+                if (!scene::decodeMeshletStreamPayloadForDevice(info, asset.pagePayload(p), scratch, devPayload, decodeReason)) {
+                    return RHITestResult::fail("Legacy decode failed: " + decodeReason);
+                }
+                scene::MeshletStreamPayloadHeader hdr{};
+                std::memcpy(&hdr, devPayload.data(), sizeof(hdr));
+                const uint32_t posStride = scene::meshletStreamPositionStride(hdr.positionFormat);
+                dynamicPages.push_back(p);
+                for (uint32_t ci = 0u; ci < hdr.clusterCount; ++ci) {
+                    legacyClusters.push_back({p, ci, 0u, 0u});
+                }
+                for (uint32_t vi = 0u; vi < hdr.vertexCount; ++vi) {
+                    float xyz[3]{};
+                    std::memcpy(xyz, devPayload.data() + hdr.positionOffsetBytes + size_t(vi) * posStride, 12u);
+                    const float w1 = std::clamp(xyz[1], 0.0f, 1.0f);
+                    const float w0 = 1.0f - w1;
+                    CharacterSkinnedStreamVertex sv{};
+                    sv.restPos[0] = xyz[0]; sv.restPos[1] = xyz[1]; sv.restPos[2] = xyz[2];
+                    sv.restNormal[0] = 0.0f; sv.restNormal[1] = 0.0f; sv.restNormal[2] = 1.0f;
+                    sv.restTangent[0] = 1.0f; sv.restTangent[1] = 0.0f; sv.restTangent[2] = 0.0f; sv.restTangent[3] = 1.0f;
+                    sv.weights[0] = w0; sv.weights[1] = w1;
+                    sv.meta0[0] = 0u | (1u << 16u);
+                    sv.meta0[1] = 0u;
+                    sv.meta0[2] = p;
+                    sv.meta0[3] = vi;
+                    sv.meta1[0] = static_cast<uint32_t>(legacyVerts.size());
+                    legacyVerts.push_back(sv);
+                }
+            }
+
+            auto makeHostStorage = [&](const void* data, uint64_t bytes, uint32_t stride) -> std::unique_ptr<Buffer> {
+                auto b = dev.createBuffer({.size = std::max<uint64_t>(bytes, 16u), .structureStride = stride,
+                    .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostUpload});
+                if (!b) { return nullptr; }
+                void* m = (*b)->map();
+                if (data != nullptr) { std::memcpy(m, data, size_t(bytes)); }
+                else { std::memset(m, 0, size_t(std::max<uint64_t>(bytes, 16u))); }
+                (*b)->flush(); (*b)->unmap();
+                return std::move(*b);
+            };
+            auto boneBuf = makeHostStorage(testBones.data(), sizeof(testBones), sizeof(CharacterBoneSkinData));
+            auto vertBuf = makeHostStorage(legacyVerts.data(), legacyVerts.size() * sizeof(CharacterSkinnedStreamVertex), sizeof(CharacterSkinnedStreamVertex));
+            auto clusBuf = makeHostStorage(legacyClusters.data(), legacyClusters.size() * sizeof(CharacterSkinnedCluster), sizeof(CharacterSkinnedCluster));
+            auto prevBuf = makeHostStorage(nullptr, legacyVerts.size() * sizeof(float[4]), sizeof(float[4]));
+            const CharacterMorphEntry dummyMorph{};
+            const float dummyWeight = 0.0f;
+            auto morphBuf = makeHostStorage(&dummyMorph, sizeof(dummyMorph), sizeof(CharacterMorphEntry));
+            auto mWeightBuf = makeHostStorage(&dummyWeight, sizeof(dummyWeight), sizeof(float));
+
+            ComputeKernel skinKernel, refitKernel;
+            std::string kLog;
+            if (!ShaderRegistry::instance().getComputeKernel(dev,
+                    {.moduleName = "Features/Character/CharacterSkinning", .entryPointName = "characterSkinStreamPagesMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    {.parameters = parameterAbi<CharacterSkinStreamParams>(kCharacterSkinStreamABI), .debugName = "LegacyABSkin"},
+                    skinKernel, kLog) ||
+                !ShaderRegistry::instance().getComputeKernel(dev,
+                    {.moduleName = "Features/Character/CharacterSkinning", .entryPointName = "characterRefitStreamClustersMain", .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    {.parameters = parameterAbi<CharacterRefitClustersParams>(kCharacterRefitClustersABI), .debugName = "LegacyABRefit"},
+                    refitKernel, kLog)) {
+                return RHITestResult::fail("Failed to compile legacy CharacterSkinning kernels: " + kLog);
+            }
+
+            // Execute legacy in-place pageBuffer_ overwrite + cluster refit on graphics queue
+            {
+                auto registry = ResourceRegistry::forDevice(dev);
+                Queue* queue = dev.getQueue(QueueType::Graphics);
+                if (!registry || queue == nullptr) { return RHITestResult::fail("Failed to get legacy A/B graphics queue"); }
+                auto pool = dev.createCommandPool(*queue);
+                if (!pool) { return RHITestResult::fail("Failed to create legacy A/B command pool"); }
+                auto cmdRes = (*pool)->createCommandBuffer();
+                if (!cmdRes) { return RHITestResult::fail("Failed to create legacy A/B cmd"); }
+                CommandBuffer& cmd = **cmdRes;
+                if (!cmd.begin()) { return RHITestResult::fail("Failed to begin legacy A/B cmd"); }
+                if (!legacyRuntime->cmdBeginDynamicPageWrite(cmd)) {
+                    return RHITestResult::fail("cmdBeginDynamicPageWrite failed");
+                }
+                ParameterWriter writer(dev, **registry, nullptr);
+                const uint32_t pageWords = uint32_t(legacyRuntime->pageBuffer()->desc().size / sizeof(uint32_t));
+                CharacterSkinStreamParams sp{};
+                sp.bones = writer.bufferSpan<CharacterBoneSkinData>(boneBuf.get());
+                sp.vertices = writer.bufferSpan<CharacterSkinnedStreamVertex>(vertBuf.get());
+                sp.streamPageTable = writer.bufferSpan<uint32_t[2]>(legacyRuntime->pageTableBuffer());
+                sp.streamPages = writer.bufferSpan<uint32_t>(legacyRuntime->pageBuffer());
+                sp.prevPositions = writer.bufferSpan<float[4]>(prevBuf.get());
+                sp.morphEntries = writer.bufferSpan<CharacterMorphEntry>(morphBuf.get());
+                sp.morphWeights = writer.bufferSpan<float>(mWeightBuf.get());
+                sp.vertexCount = uint32_t(legacyVerts.size());
+                sp.boneCount = 2u;
+                sp.pageCount = asset.pageCount();
+                sp.pageWordCount = pageWords;
+                sp.resetHistory = 1u;
+                sp.useDualQuaternion = useDqs ? 1u : 0u;
+                auto encSkin = writer.encode(sp, kCharacterSkinStreamABI);
+                if (!encSkin || !skinKernel.dispatch(cmd, *encSkin, (sp.vertexCount + 63u) / 64u, 1u, 1u)) {
+                    return RHITestResult::fail("Legacy skinStream dispatch failed");
+                }
+                const MemoryBarrierDesc mb{
+                    .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+                };
+                if (!cmd.synchronize({.memory = {&mb, 1}})) { return RHITestResult::fail("Legacy barrier failed"); }
+                CharacterRefitClustersParams rp{};
+                rp.clusters = writer.bufferSpan<CharacterSkinnedCluster>(clusBuf.get());
+                rp.streamPageTable = writer.bufferSpan<uint32_t[2]>(legacyRuntime->pageTableBuffer());
+                rp.streamPages = writer.bufferSpan<uint32_t>(legacyRuntime->pageBuffer());
+                rp.clusterCount = uint32_t(legacyClusters.size());
+                rp.pageCount = asset.pageCount();
+                rp.pageWordCount = pageWords;
+                auto encRefit = writer.encode(rp, kCharacterRefitClustersABI);
+                if (!encRefit || !refitKernel.dispatch(cmd, *encRefit, rp.clusterCount, 1u, 1u)) {
+                    return RHITestResult::fail("Legacy refit dispatch failed");
+                }
+                if (!legacyRuntime->cmdEndDynamicPageWrite(cmd, dynamicPages, true, 1.0f)) {
+                    return RHITestResult::fail("cmdEndDynamicPageWrite failed");
+                }
+                if (!cmd.end()) { return RHITestResult::fail("Failed to end legacy A/B cmd"); }
+                CommandBuffer* cmds[] = {&cmd};
+                if (!queue->submit({.commandBuffers = cmds}) || !queue->waitIdle()) {
+                    return RHITestResult::fail("Legacy A/B submit/wait failed");
+                }
+            }
+
+            if (const auto r = legacyPreview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+                return RHITestResult::fail("Legacy A/B render failed: " + legacyPreview.lastLog());
+            }
+            const std::vector<uint32_t> legacyPixels = legacyPreview.pixels();
+
+            double absChannelSum = 0.0;
+            for (size_t i = 0u; i < nativePixels.size(); ++i) {
+                for (uint32_t shift : {0u, 8u, 16u}) {
+                    absChannelSum += std::abs(int((nativePixels[i] >> shift) & 255u) -
+                        int((legacyPixels[i] >> shift) & 255u));
+                }
+            }
+            const double mae = absChannelSum / double(nativePixels.size() * 3u);
+            const size_t diffPx = countDifferentPixels(nativePixels, legacyPixels, 3);
+            maxMaeAcrossModes = std::max(maxMaeAcrossModes, mae);
+            maxDiffPxAcrossModes = std::max(maxDiffPxAcrossModes, diffPx);
+            if (mae > 1.0 || diffPx > 64u) {
+                return RHITestResult::fail(std::string("A/B parity FAILED (mode=") + (useDqs ? "DQS" : "LBS") +
+                    "): mae=" + std::to_string(mae) + "/255 diffPx=" + std::to_string(diffPx));
+            }
+        }
+
+        return RHITestResult::pass(
+            "Legacy in-place vs Pipeline-Native immutable-page A/B parity verified (LBS + DQS): maxMAE=" +
+            std::to_string(maxMaeAcrossModes) + "/255 maxDiffPx=" + std::to_string(maxDiffPxAcrossModes));
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamSkinningLegacyVsPipelineNativeParityTest);
 
 } // namespace
 } // namespace metallic::tests

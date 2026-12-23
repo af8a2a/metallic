@@ -46,11 +46,13 @@ struct GeometryParameters
     uint32_t pages = 0, pageTable = 0, pageWordCount = 0, triangleCapacity = 0;
     uint32_t normals = UINT32_MAX, tessellation = UINT32_MAX, tessellationFactor = 1, subdivisionDepth = 0;
     uint32_t residentClusterBounds = UINT32_MAX, casterLayerMask = UINT32_MAX, casterLayer = 0, streamTriangleLocators = UINT32_MAX;
+    uint32_t skinInstances = UINT32_MAX, skinBones = UINT32_MAX, skinWeights = UINT32_MAX, skinPageTable = UINT32_MAX;
 };
-static_assert(sizeof(GeometryParameters) == 64);
+static_assert(sizeof(GeometryParameters) == 80);
 static_assert(offsetof(GeometryParameters, subdivisionDepth) == 44);
 static_assert(offsetof(GeometryParameters, residentClusterBounds) == 48);
 static_assert(offsetof(GeometryParameters, streamTriangleLocators) == 60);
+static_assert(offsetof(GeometryParameters, skinInstances) == 64);
 
 struct CasterClusterBounds
 {
@@ -610,6 +612,9 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
                 hash.append(node.worldMatrix.a, sizeof(node.worldMatrix.a));
                 const auto& keys = (*materialKeys)[static_cast<size_t>(std::max(node.materialIndex, 0))];
                 hash.append(keys.material);
+                if (stream->skinning.valid()) {
+                    hash.append(stream->skinningRevision);
+                }
                 const auto& localBounds = asset.primitives()[instance.primitiveIndex].bounds;
                 resources.states.push_back({.id = nodeIndex,
                     .bounds = transformedBounds(localBounds, node.worldMatrix),
@@ -620,10 +625,24 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
                     .displacementMaterialKey = keys.displacementMaterial,
                     .triangleFirst = firstTriangle});
                 expandDisplacedBounds(resources.states.back().bounds, displacement);
+                if (stream->skinning.valid() && stream->skinning.maxBoundsPadding > 0.0f) {
+                    const float sx = length(float3(node.worldMatrix.a[0], node.worldMatrix.a[1], node.worldMatrix.a[2]));
+                    const float sy = length(float3(node.worldMatrix.a[4], node.worldMatrix.a[5], node.worldMatrix.a[6]));
+                    const float sz = length(float3(node.worldMatrix.a[8], node.worldMatrix.a[9], node.worldMatrix.a[10]));
+                    const float worldScale = std::max({sx, sy, sz, 0.0f});
+                    expandDisplacedBounds(resources.states.back().bounds, stream->skinning.maxBoundsPadding * worldScale);
+                }
                 resources.bounds.include(resources.states.back().bounds);
                 if (settings.hierarchyHZB && !resources.displacedGeometry) {
+                    scene::MeshletStreamBounds paddedLocal = localBounds;
+                    if (paddedLocal.valid != 0u && stream->skinning.valid() && stream->skinning.maxBoundsPadding > 0.0f) {
+                        for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                            paddedLocal.min[axis] -= stream->skinning.maxBoundsPadding;
+                            paddedLocal.max[axis] += stream->skinning.maxBoundsPadding;
+                        }
+                    }
                     hierarchyStreamBounds.push_back(streamedCasterHierarchyBounds(resources.states.back().bounds,
-                        localBounds, node.worldMatrix));
+                        paddedLocal, node.worldMatrix));
                 }
             }
             // Each replacement cut is complete, including branches that
@@ -678,10 +697,31 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
             *indices[i] = lease->shaderIndex();
             resources.leases.push_back(*lease);
         }
+        if (stream->skinning.valid()) {
+            Buffer* skinBuffers[] = {
+                stream->skinning.instances, stream->skinning.bones,
+                stream->skinning.weights, stream->skinning.pageTable};
+            uint32_t* skinIndices[] = {
+                &parameters.skinInstances, &parameters.skinBones,
+                &parameters.skinWeights, &parameters.skinPageTable};
+            for (size_t i = 0; i < std::size(skinBuffers); ++i) {
+                if (skinBuffers[i] == nullptr) { continue; }
+                auto lease = (*registry)->storageBuffer(*skinBuffers[i]);
+                if (!lease) { return std::unexpected(lease.error()); }
+                *skinIndices[i] = lease->shaderIndex();
+                resources.leases.push_back(*lease);
+            }
+        }
         // Scene::refreshTransforms maintains complete bounds after node/mount
         // edits, independently of the producer's camera-visible geometry cut.
         resources.streamed = true;
         resources.dependencyKey = stream->geometryRevision;
+        if (stream->skinning.valid()) {
+            ContentHash skinDep;
+            skinDep.append(resources.dependencyKey);
+            skinDep.append(stream->skinningRevision);
+            resources.dependencyKey = skinDep.value;
+        }
         resources.geometryRevision = stream->geometryRevision;
         std::ranges::sort(resources.states, {}, &VirtualShadowMapCasterState::id);
     } else {
@@ -1630,9 +1670,11 @@ struct VirtualShadowMapCasterCache::StreamCandidateCache
         std::shared_ptr<void> sourceOwner;
         uint32_t candidateCount = 0;
         std::array<Buffer*, 3> bindings{};
+        std::array<Buffer*, 4> skinBindings{};
         uint32_t pageBufferBytes = 0;
         uint32_t pageTableMutationSerial = 0;
         uint64_t instanceStateRevision = 0;
+        uint64_t skinningRevision = 0;
 
         bool operator==(const Key&) const = default;
     };
@@ -1707,9 +1749,11 @@ Result<> VirtualShadowMapCasterCache::prepareStreamCandidateCache(
         .sourceOwner = casters.owner,
         .candidateCount = candidateCount,
         .bindings = {stream.instanceBuffer, stream.pageBuffer, stream.pageTableBuffer},
+        .skinBindings = {stream.skinning.instances, stream.skinning.bones, stream.skinning.weights, stream.skinning.pageTable},
         .pageBufferBytes = stream.pageBufferBytes,
         .pageTableMutationSerial = stream.pageTableMutationSerial,
-        .instanceStateRevision = stream.instanceStateRevision};
+        .instanceStateRevision = stream.instanceStateRevision,
+        .skinningRevision = stream.skinningRevision};
 
     for (auto& slot : cache.slots) {
         std::erase_if(slot.completions, [](const GPUCompletionPoint& point) {

@@ -791,7 +791,9 @@ MeshletStreamShadowGeometryView MeshletStreamRuntime::shadowGeometryResources() 
         .pageBufferBytes = static_cast<uint32_t>(residency_.pageBufferSize()),
         .runtimeRenderNodeIndices = runtimeRenderNodeIndices_, .publishedRegionInstances = publishedRegionInstances_,
         .geometryRevision = shadowGeometryRevision_, .pageTableMutationSerial = pageTableMutationSerial_,
-        .instanceStateRevision = shadingStateRevision_};
+        .instanceStateRevision = shadingStateRevision_,
+        .skinning = streamSkinningView_,
+        .skinningRevision = streamSkinningRevision_};
 }
 
 MeshletStreamRuntime::ShadowPageRequests MeshletStreamRuntime::requestShadowPages(

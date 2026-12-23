@@ -94,6 +94,7 @@ private:
     bool hasPreviousFrame_ = false;
     bool bonesDirty_ = false;
     float maxBoundsPadding_ = 0.0f;
+    uint64_t uploadRevision_ = 0u;
 
     std::vector<StreamSkinningInstanceHeader> cpuInstances_;
     std::vector<uint8_t> prevActiveMask_;

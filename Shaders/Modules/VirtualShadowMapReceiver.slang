@@ -21,6 +21,7 @@ struct ReceiverGeometry
 {
     uint visibility, records, groups, pages;
     uint pageTable, params, recordCapacity, flags;
+    uint skinInstances, skinBones, skinWeights, skinPageTable;
 };
 
 public struct VirtualShadowMapReceiverTriangle
@@ -40,6 +41,7 @@ public struct VirtualShadowMapReceiverContext
     public StructuredBuffer<uint> pages;
     public StructuredBuffer<uint2> pageTable;
     public uint recordCount, groupCount, pageTableCount, pageWordCount;
+    public StreamSkinningHandles skinHandles;
 #if VSM_REFINED_ATTRIBUTION_COUNTERS
     public uint diagCounters;
 #endif
@@ -74,6 +76,10 @@ public VirtualShadowMapReceiverContext vsmResolveReceiverContext(uint geometry)
     context.groups.GetDimensions(context.groupCount, stride);
     context.pageTable.GetDimensions(context.pageTableCount, stride);
     context.pageWordCount = streamPageWordCount(parameters);
+    context.skinHandles.instancesBuffer = table.skinInstances;
+    context.skinHandles.bonesBuffer = table.skinBones;
+    context.skinHandles.weightsBuffer = table.skinWeights;
+    context.skinHandles.pageTableBuffer = table.skinPageTable;
 #if VSM_REFINED_ATTRIBUTION_COUNTERS
     context.diagCounters = table.flags;
 #endif
@@ -83,7 +89,7 @@ public VirtualShadowMapReceiverContext vsmResolveReceiverContext(uint geometry)
 struct ReceiverCluster
 {
     StreamActiveGroup group;
-    uint positionBase, positionStrideWords, firstIndexByte, vertexCount, triangleCount;
+    uint positionBase, positionStrideWords, firstIndexByte, vertexOffset, vertexCount, triangleCount;
     float normalSign;
 };
 
@@ -124,6 +130,7 @@ bool vsmDecodeReceiverCluster(CompactStreamVisibleRecord packed, uint visibleTri
     decoded.positionBase = page + positions / 4u + vertexOffset * positionStrideWords;
     decoded.positionStrideWords = positionStrideWords;
     decoded.firstIndexByte = page * 4u + triangles + triangleOffset;
+    decoded.vertexOffset = vertexOffset;
     decoded.vertexCount = vertexCount;
     decoded.triangleCount = triangleCount;
     decoded.normalSign = dot(group.world0.xyz, cross(group.world1.xyz, group.world2.xyz)) < 0.0 ? -1.0 : 1.0;
@@ -144,6 +151,15 @@ bool vsmDecodeReceiverTriangle(VirtualShadowMapReceiverContext context, Receiver
     float3 b = streamPagePosition(context.pages, cluster.positionBase + local.y * cluster.positionStrideWords);
     float3 c = streamPagePosition(context.pages, cluster.positionBase + local.z * cluster.positionStrideWords);
     StreamActiveGroup group = cluster.group;
+    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(
+        context.skinHandles.instancesBuffer, group.gpuSceneInstanceIndex);
+    if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
+        uint pageIndex = group.pageIndex;
+        uint vOff = cluster.vertexOffset;
+        a = deformStreamLocalPosition(context.skinHandles, skinHeader, pageIndex, vOff + local.x, false, a);
+        b = deformStreamLocalPosition(context.skinHandles, skinHeader, pageIndex, vOff + local.y, false, b);
+        c = deformStreamLocalPosition(context.skinHandles, skinHeader, pageIndex, vOff + local.z, false, c);
+    }
     float3 e1 = b - a, e2 = c - a;
     e1 = group.world0.xyz * e1.x + group.world1.xyz * e1.y + group.world2.xyz * e1.z;
     e2 = group.world0.xyz * e2.x + group.world1.xyz * e2.y + group.world2.xyz * e2.z;

@@ -219,6 +219,7 @@ Result<> StreamSkinningRuntime::initialize(
     hasPreviousFrame_ = false;
     bonesDirty_ = false;
     maxBoundsPadding_ = 0.0f;
+    uploadRevision_ = 0u;
 
     // Initialize all ring slots with rigid zero headers so unused slots are clean.
     for (uint32_t slot = 0u; slot < kRingSlots; ++slot) {
@@ -385,6 +386,7 @@ Result<> StreamSkinningRuntime::upload(std::string& log)
             return r;
         }
     }
+    ++uploadRevision_;
     return {};
 }
 
@@ -397,6 +399,7 @@ StreamSkinningBindingView StreamSkinningRuntime::bindingView() const
         .weights = weightsBuffer_.get(),
         .pageTable = pageTableBuffer_.get(),
         .maxBoundsPadding = maxBoundsPadding_,
+        .revision = uploadRevision_,
     };
 }
 
@@ -419,6 +422,7 @@ void StreamSkinningRuntime::clear()
     hasPreviousFrame_ = false;
     bonesDirty_ = false;
     maxBoundsPadding_ = 0.0f;
+    uploadRevision_ = 0u;
 }
 
 } // namespace metallic::render

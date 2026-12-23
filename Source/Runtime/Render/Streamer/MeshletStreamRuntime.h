@@ -518,6 +518,8 @@ struct MeshletStreamShadowGeometryView {
     uint32_t pageTableMutationSerial = 0;
     // Advances whenever instanceBuffer is rewritten (transforms, visibility, materials).
     uint64_t instanceStateRevision = 0;
+    StreamSkinningBindingView skinning{};
+    uint64_t skinningRevision = 0;
     std::shared_ptr<MeshletStreamRuntime> owner;
 
     bool valid() const
@@ -957,8 +959,22 @@ public:
     Result<> cmdEndDynamicPageWrite(CommandBuffer& commandBuffer,
         std::span<const uint32_t> deformedPages, bool geometryChanged,
         float dynamicBoundsMargin = 0.0f);
-    void setStreamSkinningView(const StreamSkinningBindingView& view) { streamSkinningView_ = view; }
+    void setStreamSkinningView(const StreamSkinningBindingView& view)
+    {
+        const bool changed =
+            view.instances != streamSkinningView_.instances ||
+            view.bones != streamSkinningView_.bones ||
+            view.weights != streamSkinningView_.weights ||
+            view.pageTable != streamSkinningView_.pageTable ||
+            view.revision != streamSkinningView_.revision ||
+            view.maxBoundsPadding != streamSkinningView_.maxBoundsPadding;
+        streamSkinningView_ = view;
+        if (changed) {
+            ++streamSkinningRevision_;
+        }
+    }
     const StreamSkinningBindingView& streamSkinningView() const { return streamSkinningView_; }
+    uint64_t streamSkinningRevision() const { return streamSkinningRevision_; }
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1285,6 +1301,7 @@ private:
     bool viewDrivenPageDemand_ = false;
     bool distributedPageDemand_ = false;
     StreamSkinningBindingView streamSkinningView_{};
+    uint64_t streamSkinningRevision_ = 0;
     struct QuiescentCutState {
         struct Signature {
             std::array<float, 4> eye{};
