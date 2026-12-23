@@ -807,6 +807,13 @@ void MeshletStreamRuntime::reset()
     tessellation_.reset();
     clasSkinning_.reset();
     assemblyExpander_.reset();
+    assemblyRayShadow_.reset();
+    tlasInstanceCapacity_ = 0;
+    retiredTlas_.clear();
+    retiredTlasBuffers_.clear();
+    retiredTlasLeases_.clear();
+    instanceMetaAssemblyRevision_ = 0;
+    instanceMetaAssemblySlotCount_ = 0;
     ++shadingStateRevision_;
     sceneReadinessCache_ = std::make_shared<SceneReadinessCache>();
     rasterSnapshotFrozen_ = false;

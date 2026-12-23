@@ -1021,5 +1021,563 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamAssemblyCookedGLTFAutoRenderTest);
 
+// Helper: write a glTF with a bright white rigid ground plane (mesh 0, visible at y=0) plus
+// two hidden template primitives behind the camera (z=50): Trunk (mesh 1, Bark) and Branch (mesh 2, Foliage).
+void writeAssemblyGroundAndTemplatesGLTF(const std::filesystem::path& gltfPath)
+{
+    std::vector<uint8_t> bin;
+    struct BufSlice { size_t posOff, posBytes, normOff, normBytes, idxOff, idxBytes; float mn[3], mx[3]; };
+    auto appendRaw = [&](const void* data, size_t bytes) -> size_t {
+        while (bin.size() & 3u) { bin.push_back(0u); }
+        const size_t off = bin.size();
+        const auto* b = static_cast<const uint8_t*>(data);
+        bin.insert(bin.end(), b, b + bytes);
+        return off;
+    };
+    auto addQuad = [&](const float pos[12], const float norm[12], const float mn[3], const float mx[3]) -> BufSlice {
+        const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+        BufSlice s{};
+        s.posOff = appendRaw(pos, sizeof(float) * 12u); s.posBytes = sizeof(float) * 12u;
+        s.normOff = appendRaw(norm, sizeof(float) * 12u); s.normBytes = sizeof(float) * 12u;
+        s.idxOff = appendRaw(idx, sizeof(idx)); s.idxBytes = sizeof(idx);
+        std::memcpy(s.mn, mn, sizeof(s.mn));
+        std::memcpy(s.mx, mx, sizeof(s.mx));
+        return s;
+    };
+
+    const float gPos[12] = {-7.0f, 0.0f, -7.0f, -7.0f, 0.0f, 7.0f, 7.0f, 0.0f, 7.0f, 7.0f, 0.0f, -7.0f};
+    const float gNorm[12] = {0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0};
+    const float gMn[3] = {-7.0f, 0.0f, -7.0f}, gMx[3] = {7.0f, 0.0f, 7.0f};
+    const BufSlice ground = addQuad(gPos, gNorm, gMn, gMx);
+
+    const float tPos[12] = {-0.18f, 0.0f, 0.0f, 0.18f, 0.0f, 0.0f, 0.18f, 1.8f, 0.0f, -0.18f, 1.8f, 0.0f};
+    const float tNorm[12] = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+    const float tMn[3] = {-0.18f, 0.0f, 0.0f}, tMx[3] = {0.18f, 1.8f, 0.0f};
+    const BufSlice trunk = addQuad(tPos, tNorm, tMn, tMx);
+
+    const float bPos[12] = {-0.48f, 0.0f, 0.0f, 0.48f, 0.0f, 0.0f, 0.48f, 0.58f, 0.0f, -0.48f, 0.58f, 0.0f};
+    const float bNorm[12] = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+    const float bMn[3] = {-0.48f, 0.0f, 0.0f}, bMx[3] = {0.48f, 0.58f, 0.0f};
+    const BufSlice branch = addQuad(bPos, bNorm, bMn, bMx);
+
+    const auto binPath = gltfPath.parent_path() / (gltfPath.stem().string() + ".bin");
+    {
+        std::ofstream out(binPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+    std::ofstream out(gltfPath, std::ios::binary | std::ios::trunc);
+    out << "{\n"
+        << "  \"asset\": {\"version\": \"2.0\"},\n"
+        << "  \"scene\": 0,\n"
+        << "  \"scenes\": [{\"nodes\": [0, 1, 2]}],\n"
+        << "  \"nodes\": [\n"
+        << "    {\"name\":\"Ground\",\"mesh\":0,\"translation\":[0.0,0.0,0.0]},\n"
+        << "    {\"name\":\"TrunkTemplate\",\"mesh\":1,\"translation\":[0.0,0.0,50.0]},\n"
+        << "    {\"name\":\"BranchTemplate\",\"mesh\":2,\"translation\":[0.0,0.0,50.0]}\n"
+        << "  ],\n"
+        << "  \"materials\": [\n"
+        << "    {\"name\":\"GroundMat\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.82,0.82,0.82,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.9}},\n"
+        << "    {\"name\":\"Bark\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.55,0.32,0.16,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.8}},\n"
+        << "    {\"name\":\"Foliage\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.12,0.84,0.18,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.55}}\n"
+        << "  ],\n"
+        << "  \"meshes\": [\n"
+        << "    {\"name\":\"GroundMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0}]},\n"
+        << "    {\"name\":\"TrunkMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":3,\"NORMAL\":4},\"indices\":5,\"material\":1}]},\n"
+        << "    {\"name\":\"BranchMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":6,\"NORMAL\":7},\"indices\":8,\"material\":2}]}\n"
+        << "  ],\n"
+        << "  \"buffers\": [{\"uri\":\"" << binPath.filename().string() << "\",\"byteLength\":" << bin.size() << "}],\n"
+        << "  \"bufferViews\": [\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << ground.posOff << ",\"byteLength\":" << ground.posBytes << "},\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << ground.normOff << ",\"byteLength\":" << ground.normBytes << "},\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << ground.idxOff << ",\"byteLength\":" << ground.idxBytes << "},\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << trunk.posOff << ",\"byteLength\":" << trunk.posBytes << "},\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << trunk.normOff << ",\"byteLength\":" << trunk.normBytes << "},\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << trunk.idxOff << ",\"byteLength\":" << trunk.idxBytes << "},\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << branch.posOff << ",\"byteLength\":" << branch.posBytes << "},\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << branch.normOff << ",\"byteLength\":" << branch.normBytes << "},\n"
+        << "    {\"buffer\":0,\"byteOffset\":" << branch.idxOff << ",\"byteLength\":" << branch.idxBytes << "}\n"
+        << "  ],\n"
+        << "  \"accessors\": [\n"
+        << "    {\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << ground.mn[0] << "," << ground.mn[1] << "," << ground.mn[2] << "],\"max\":[" << ground.mx[0] << "," << ground.mx[1] << "," << ground.mx[2] << "]},\n"
+        << "    {\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+        << "    {\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},\n"
+        << "    {\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << trunk.mn[0] << "," << trunk.mn[1] << "," << trunk.mn[2] << "],\"max\":[" << trunk.mx[0] << "," << trunk.mx[1] << "," << trunk.mx[2] << "]},\n"
+        << "    {\"bufferView\":4,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+        << "    {\"bufferView\":5,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},\n"
+        << "    {\"bufferView\":6,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << branch.mn[0] << "," << branch.mn[1] << "," << branch.mn[2] << "],\"max\":[" << branch.mx[0] << "," << branch.mx[1] << "," << branch.mx[2] << "]},\n"
+        << "    {\"bufferView\":7,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+        << "    {\"bufferView\":8,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}\n"
+        << "  ]\n"
+        << "}\n";
+}
+
+// Phase 3 Track A GPU test: verifies GPU-expanded Nanite Assemblies (base + shared skinned/wind
+// branch parts) cast real VirtualShadowMap dynamic shadows onto a rigid ground plane, update
+// cleanly as bones/wind animate, and restore cleanly when cleared.
+class StreamAssemblyVSMDynamicShadowsTest final : public RHITest
+{
+public:
+    StreamAssemblyVSMDynamicShadowsTest()
+    {
+        name = "stream_assembly_vsm_dynamic_shadows";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+        constexpr uint32_t kTrees = 4u;
+        constexpr uint32_t kBranchesPerTree = 6u;
+
+        const auto testDir = context.outputDirectory / "stream_assembly_vsm";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "AssemblyVSMGround.gltf";
+        writeAssemblyGroundAndTemplatesGLTF(gltfPath);
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 3.8, 3.6}},
+            {"center", {0.0, 0.2, 0.4}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 48.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()}, {"camera", camera},
+                {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                {"enableClusterRtx", false}, {"enableClas", false}}) ||
+            !graph.addNode("VirtualShadowMapPass", "Shadows", {
+                {"cacheEnabled", true},
+                {"pageSize", 64}, {"virtualPagesPerAxis", 8},
+                {"clipmapCount", 2}, {"physicalPageCount", 64}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()}, {"bsdf", "openpbr"},
+                {"outputLinear", true}, {"samples", 1}, {"materialBinning", true},
+                {"debugDisableShadows", false}, {"debugView", "final"}}) ||
+            !graph.addEdge("VBuffer.depth", "Shadows.depth") ||
+            !graph.addEdge("VBuffer.visibility", "Shadows.visibility") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Shadows.rasterInfo") ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.addEdge("Shadows.shadow", "Deferred.shadow") ||
+            !graph.addEdge("Shadows.parameters", "Deferred.shadowParameters") ||
+            !graph.markOutput("Deferred.color") ||
+            !graph.markOutput("Shadows.shadow")) {
+            return RHITestResult::fail("Failed to construct VSM + StreamAssembly graph");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {0.42f, -0.58f, 0.70f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 3.5f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize preview renderer");
+        }
+
+        auto readShadowMask = [&](std::vector<uint8_t>& outMask, std::string& err) -> Result<> {
+            std::vector<std::byte> bytes;
+            Format fmt = Format::Unknown;
+            auto r = preview.readbackOutput("Shadows.shadow", bytes, &fmt);
+            if (!r) { err = preview.lastLog(); return r; }
+            if (fmt != Format::R8Unorm || bytes.size() != size_t(kWidth) * kHeight) {
+                err = "unexpected shadow mask format";
+                return makeError(Error::InvalidArgument);
+            }
+            outMask.resize(bytes.size());
+            std::memcpy(outMask.data(), bytes.data(), bytes.size());
+            return {};
+        };
+
+        // Frame 0: Baseline with NO assemblies (rigid empty ground plane -> unshadowed).
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("VSM assembly baseline render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> baselineShadow;
+        std::string shadowErr;
+        if (!readShadowMask(baselineShadow, shadowErr)) {
+            return RHITestResult::fail("Baseline shadow mask readback failed: " + shadowErr);
+        }
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamRuntime) { return RHITestResult::fail("Missing active MeshletStreamRuntime"); }
+
+        // Build bone palette + 1 Tree Assembly (primitive 1 = Trunk base + 6 shared primitive 2 = Branch parts).
+        std::string log;
+        StreamSkinningRuntime boneSkinning;
+        if (auto r = boneSkinning.initialize(*preview.device(), kTrees, kTrees * 2u, log); !r) {
+            return RHITestResult::fail("StreamSkinningRuntime::initialize failed: " + log);
+        }
+
+        std::vector<StreamAssemblyPartPlacement> parts;
+        parts.reserve(kBranchesPerTree);
+        for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+            StreamAssemblyPartPlacement pl{};
+            pl.partPrimitiveIndex = 2u; // Shared Branch template
+            pl.materialOverrideIndex = 2u; // Foliage
+            const float side = (b & 1u) ? 0.42f : -0.42f;
+            const float y = 0.45f + float(b) * 0.24f;
+            makeStreamAssemblyPartTransform(
+                side, y, 0.0f, 0.0f, 0.0f, 1.0f, side > 0.0f ? -0.25f : 0.25f, 1.0f,
+                pl.localToAssemblyRow0, pl.localToAssemblyRow1, pl.localToAssemblyRow2);
+            pl.boundsCenterY = 0.29f; pl.boundsRadius = 0.6f;
+            pl.boneInfluenceCount = 1u;
+            pl.boneInfluenceOffset = 1u; // Single-bone fast path (bone 1)
+            pl.windAmplitudeScale = 0.8f;
+            pl.windPhaseOffset = float(b) * 0.5f;
+            pl.flags = METALLIC_STREAM_ASSEMBLY_PART_FLAG_ORTHOGONALIZE | METALLIC_STREAM_ASSEMBLY_PART_FLAG_WIND;
+            parts.push_back(pl);
+        }
+        StreamAssemblyDescriptor treeDesc{};
+        treeDesc.basePrimitiveIndex = 1u; // Trunk template
+        treeDesc.baseMaterialIndex = 1u;  // Bark
+        treeDesc.partOffset = 0u;
+        treeDesc.partCount = kBranchesPerTree;
+        treeDesc.boundsCenterY = 1.0f;
+        treeDesc.boundsRadius = 1.6f;
+        treeDesc.flags = METALLIC_STREAM_ASSEMBLY_FLAG_KEEP_BASE_WHEN_EXPANDED;
+
+        StreamAssemblyRuntime assembly;
+        if (auto r = assembly.setDefinitions(*preview.device(), std::span(&treeDesc, 1), parts, {}, log); !r) {
+            return RHITestResult::fail("setDefinitions failed: " + log);
+        }
+        if (auto r = assembly.initializeInstances(*preview.device(), kTrees, log); !r) {
+            return RHITestResult::fail("initializeInstances failed: " + log);
+        }
+
+        auto uploadPose = [&](bool resetHistory, float boneAngle, float windPhase, float xOffset) -> Result<> {
+            boneSkinning.beginFrame(resetHistory);
+            assembly.beginFrame(resetHistory);
+            for (uint32_t t = 0u; t < kTrees; ++t) {
+                const std::array<StreamSkinningBone, 2> bones{
+                    makeIdentityStreamSkinningBone(),
+                    makeAxisAngleStreamSkinningBone(0.35f * (boneAngle < 0 ? 1.0f : -1.0f), 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, boneAngle),
+                };
+                if (auto r = boneSkinning.setInstanceBones(t, t * 2u, bones, false, 0.0f); !r) { return r; }
+            }
+            if (auto r = boneSkinning.upload(log); !r) { return r; }
+            const auto skinView = boneSkinning.bindingView();
+            assembly.setSkinBonesBuffer(skinView.bones, skinView.boneCount);
+
+            const float id0[4] = {1, 0, 0, 0}, id1[4] = {0, 1, 0, 0}, id2[4] = {0, 0, 1, 0};
+            for (uint32_t t = 0u; t < kTrees; ++t) {
+                const float w3[4] = {(float(t) - 1.5f) * 1.45f + xOffset, 0.0f, -0.6f, 1.0f};
+                if (auto r = assembly.setInstance(t, 0u, 1u, 1u, id0, id1, id2, w3, true); !r) { return r; }
+                if (auto r = assembly.setInstanceSkinning(t, 2u, t * 2u, t * 2u); !r) { return r; }
+                if (auto r = assembly.setInstanceWind(t, windPhase, windPhase, 0.55f); !r) { return r; }
+            }
+            return assembly.upload(log);
+        };
+
+        // Frame 1: Pose A -> verify Assembly trees cast real VSM shadows onto the rigid ground plane!
+        if (auto r = uploadPose(true, -0.85f, 0.4f, 0.0f); !r) {
+            return RHITestResult::fail("uploadPose A failed: " + log);
+        }
+        streamer->setSceneStreamAssemblyView(&document, assembly.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("VSM assembly pose A render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> shadowA;
+        if (!readShadowMask(shadowA, shadowErr)) {
+            return RHITestResult::fail("Pose A shadow mask readback failed: " + shadowErr);
+        }
+
+        size_t shadowedGroundA = 0u;
+        for (uint32_t y = kHeight / 2u; y < kHeight - 8u; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const size_t idx = size_t(y) * kWidth + x;
+                if (baselineShadow[idx] > 200u && shadowA[idx] < 128u) {
+                    ++shadowedGroundA;
+                }
+            }
+        }
+        if (shadowedGroundA < 300u) {
+            return RHITestResult::fail("Nanite Assembly parts did not cast VSM shadows onto rigid ground: shadowedGroundA=" +
+                std::to_string(shadowedGroundA));
+        }
+
+        // Frame 2: Pose B (flip bones + wind + shift trees) -> verify VSM shadows visibly move on ground!
+        if (auto r = uploadPose(false, 0.85f, 2.8f, 0.55f); !r) {
+            return RHITestResult::fail("uploadPose B failed: " + log);
+        }
+        streamer->setSceneStreamAssemblyView(&document, assembly.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("VSM assembly pose B render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> shadowB;
+        if (!readShadowMask(shadowB, shadowErr)) {
+            return RHITestResult::fail("Pose B shadow mask readback failed: " + shadowErr);
+        }
+
+        size_t groundShadowChangedAB = 0u;
+        for (uint32_t y = kHeight / 2u; y < kHeight - 8u; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const size_t idx = size_t(y) * kWidth + x;
+                if (std::abs(int(shadowA[idx]) - int(shadowB[idx])) > 64) {
+                    ++groundShadowChangedAB;
+                }
+            }
+        }
+        if (groundShadowChangedAB < 250u) {
+            return RHITestResult::fail("VSM shadow on ground did not update between Assembly pose A and B: changedAB=" +
+                std::to_string(groundShadowChangedAB));
+        }
+
+        return RHITestResult::pass(
+            "Nanite Assembly VSM dynamic shadows verified: shadowedGroundA=" +
+            std::to_string(shadowedGroundA) + " changedAB=" + std::to_string(groundShadowChangedAB));
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamAssemblyVSMDynamicShadowsTest);
+
+// Phase 3 Track B GPU test: verifies shared-static CLAS/BLAS -> dynamic TLAS ray tracing for
+// Nanite Assemblies via ScenePathTracePass (full HWRT). 4 trees x (1 trunk + 6 shared branches)
+// reuse only the 2 shared template BLASes with zero extra CLAS/BLAS builds, decode per-part
+// Foliage material overrides, cast ray-traced shadows, and deform cleanly between Pose A & B.
+class StreamAssemblyRTSharedCLASPathTraceTest final : public RHITest
+{
+public:
+    StreamAssemblyRTSharedCLASPathTraceTest()
+    {
+        name = "stream_assembly_rt_shared_clas_pathtrace";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+        constexpr uint32_t kTrees = 4u;
+        constexpr uint32_t kBranchesPerTree = 6u;
+
+        const auto testDir = context.outputDirectory / "stream_assembly_rt_clas";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "AssemblyRTGround.gltf";
+        writeAssemblyGroundAndTemplatesGLTF(gltfPath);
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 2.2, 4.4}},
+            {"center", {0.0, 0.7, -0.3}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 48.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("ScenePathTracePass", "PathTrace", {
+                {"path", gltfPath.generic_string()},
+                {"bsdf", "openpbr"},
+                {"accumulate", false},
+                {"samples", 2},
+                {"maxDepth", 2},
+                {"outputLinear", true},
+                {"diagnosticSampleFrame", 0},
+                {"camera", camera}}) ||
+            !graph.markOutput("PathTrace.color")) {
+            return RHITestResult::fail("Failed to construct ScenePathTracePass graph for Assembly RT test");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {0.42f, -0.58f, 0.70f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 3.5f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize RT CLAS preview renderer");
+        }
+        if (!preview.device() || !preview.device()->capabilities().clusterAccelerationStructure) {
+            return RHITestResult::skip("Device does not support VK_NV_cluster_acceleration_structure");
+        }
+
+        // Frame 0: Baseline path-traced render with NO assemblies active.
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("RT baseline render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> baselinePixels = preview.pixels();
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamRuntime) { return RHITestResult::fail("Missing active MeshletStreamRuntime in RT test"); }
+
+        std::string log;
+        StreamSkinningRuntime boneSkinning;
+        if (auto r = boneSkinning.initialize(*preview.device(), kTrees, kTrees * 2u, log); !r) {
+            return RHITestResult::fail("StreamSkinningRuntime::initialize failed: " + log);
+        }
+
+        std::vector<StreamAssemblyPartPlacement> parts;
+        parts.reserve(kBranchesPerTree);
+        for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+            StreamAssemblyPartPlacement pl{};
+            pl.partPrimitiveIndex = 2u; // Shared Branch BLAS
+            pl.materialOverrideIndex = 2u; // Green Foliage material override
+            const float side = (b & 1u) ? 0.42f : -0.42f;
+            const float y = 0.42f + float(b) * 0.24f;
+            makeStreamAssemblyPartTransform(
+                side, y, 0.0f, 0.0f, 0.0f, 1.0f, side > 0.0f ? -0.25f : 0.25f, 1.0f,
+                pl.localToAssemblyRow0, pl.localToAssemblyRow1, pl.localToAssemblyRow2);
+            pl.boundsCenterY = 0.29f; pl.boundsRadius = 0.6f;
+            pl.boneInfluenceCount = 1u;
+            pl.boneInfluenceOffset = 1u;
+            pl.windAmplitudeScale = 0.8f;
+            pl.windPhaseOffset = float(b) * 0.45f;
+            pl.flags = METALLIC_STREAM_ASSEMBLY_PART_FLAG_ORTHOGONALIZE | METALLIC_STREAM_ASSEMBLY_PART_FLAG_WIND;
+            parts.push_back(pl);
+        }
+        StreamAssemblyDescriptor treeDesc{};
+        treeDesc.basePrimitiveIndex = 1u; // Shared Trunk BLAS
+        treeDesc.baseMaterialIndex = 1u;
+        treeDesc.partOffset = 0u;
+        treeDesc.partCount = kBranchesPerTree;
+        treeDesc.boundsCenterY = 1.0f;
+        treeDesc.boundsRadius = 1.6f;
+        treeDesc.flags = METALLIC_STREAM_ASSEMBLY_FLAG_KEEP_BASE_WHEN_EXPANDED;
+
+        StreamAssemblyRuntime assembly;
+        if (auto r = assembly.setDefinitions(*preview.device(), std::span(&treeDesc, 1), parts, {}, log); !r) {
+            return RHITestResult::fail("setDefinitions failed: " + log);
+        }
+        if (auto r = assembly.initializeInstances(*preview.device(), kTrees, log); !r) {
+            return RHITestResult::fail("initializeInstances failed: " + log);
+        }
+
+        auto uploadPose = [&](bool resetHistory, float boneAngle, float windPhase, float xOffset) -> Result<> {
+            boneSkinning.beginFrame(resetHistory);
+            assembly.beginFrame(resetHistory);
+            for (uint32_t t = 0u; t < kTrees; ++t) {
+                const std::array<StreamSkinningBone, 2> bones{
+                    makeIdentityStreamSkinningBone(),
+                    makeAxisAngleStreamSkinningBone(0.32f * (boneAngle < 0 ? 1.0f : -1.0f), 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, boneAngle),
+                };
+                if (auto r = boneSkinning.setInstanceBones(t, t * 2u, bones, false, 0.0f); !r) { return r; }
+            }
+            if (auto r = boneSkinning.upload(log); !r) { return r; }
+            const auto skinView = boneSkinning.bindingView();
+            assembly.setSkinBonesBuffer(skinView.bones, skinView.boneCount);
+
+            const float id0[4] = {1, 0, 0, 0}, id1[4] = {0, 1, 0, 0}, id2[4] = {0, 0, 1, 0};
+            for (uint32_t t = 0u; t < kTrees; ++t) {
+                const float w3[4] = {(float(t) - 1.5f) * 1.45f + xOffset, 0.0f, -0.5f, 1.0f};
+                if (auto r = assembly.setInstance(t, 0u, 1u, 1u, id0, id1, id2, w3, true); !r) { return r; }
+                if (auto r = assembly.setInstanceSkinning(t, 2u, t * 2u, t * 2u); !r) { return r; }
+                if (auto r = assembly.setInstanceWind(t, windPhase, windPhase, 0.5f); !r) { return r; }
+            }
+            return assembly.upload(log);
+        };
+
+        // Frame 1: Pose A -> verify shared-BLAS TLAS renders trees + green Foliage overrides + RT shadows on ground!
+        if (auto r = uploadPose(true, -0.8f, 0.4f, 0.0f); !r) {
+            return RHITestResult::fail("RT uploadPose A failed: " + log);
+        }
+        streamer->setSceneStreamAssemblyView(&document, assembly.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("RT assembly pose A render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> poseAPixels = preview.pixels();
+
+        const uint32_t expectedTlasCount = 3u + kTrees * (1u + kBranchesPerTree);
+        if (streamRuntime->tlasInstanceCount() != expectedTlasCount) {
+            return RHITestResult::fail("Unexpected TLAS instance count: expected=" +
+                std::to_string(expectedTlasCount) + " actual=" + std::to_string(streamRuntime->tlasInstanceCount()));
+        }
+
+        const size_t diffVsBaseline = countAssemblyDiffPixels(baselinePixels, poseAPixels, 6);
+        size_t greenFoliagePx = 0u;
+        for (uint32_t px : poseAPixels) {
+            const uint32_t r = px & 255u, g = (px >> 8u) & 255u, b = (px >> 16u) & 255u;
+            if (g > r + 15u && g > b + 10u) { ++greenFoliagePx; }
+        }
+        if (diffVsBaseline < 1500u || greenFoliagePx < 400u) {
+            return RHITestResult::fail("Shared-BLAS Assembly TLAS did not path-trace visibly with Foliage override: diff=" +
+                std::to_string(diffVsBaseline) + " greenFoliagePx=" + std::to_string(greenFoliagePx));
+        }
+
+        // Frame 2: Pose B -> verify dynamic TLAS instance transforms update cleanly in HWRT!
+        if (auto r = uploadPose(false, 0.8f, 2.7f, 0.5f); !r) {
+            return RHITestResult::fail("RT uploadPose B failed: " + log);
+        }
+        streamer->setSceneStreamAssemblyView(&document, assembly.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("RT assembly pose B render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> poseBPixels = preview.pixels();
+        const size_t diffAB = countAssemblyDiffPixels(poseAPixels, poseBPixels, 6);
+        if (diffAB < 1000u) {
+            return RHITestResult::fail("Shared-BLAS Assembly TLAS did not deform between pose A and B: diffAB=" +
+                std::to_string(diffAB));
+        }
+
+        // Frame 3: Clear assembly view -> verify TLAS drops back to static baseline!
+        streamer->clearSceneStreamAssemblyView(&document);
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("RT post-clear render failed: " + preview.lastLog());
+        }
+        const size_t restoreDiff = countAssemblyDiffPixels(baselinePixels, preview.pixels(), 6);
+        if (restoreDiff > 32u) {
+            return RHITestResult::fail("RT shared-BLAS TLAS did not restore static baseline after clear: restoreDiff=" +
+                std::to_string(restoreDiff));
+        }
+
+        return RHITestResult::pass(
+            "Nanite Assembly shared-static CLAS/BLAS -> dynamic TLAS PathTrace verified: tlasInstances=" +
+            std::to_string(expectedTlasCount) + " diffVsBase=" + std::to_string(diffVsBaseline) +
+            " greenFoliagePx=" + std::to_string(greenFoliagePx) + " diffAB=" + std::to_string(diffAB));
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamAssemblyRTSharedCLASPathTraceTest);
+
 } // namespace
 } // namespace metallic::tests

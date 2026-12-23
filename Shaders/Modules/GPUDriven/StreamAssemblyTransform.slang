@@ -13,6 +13,7 @@ public static const uint kStreamAssemblyInstFlagVisible          = METALLIC_STRE
 public static const uint kStreamAssemblyInstFlagSkinned          = METALLIC_STREAM_ASSEMBLY_INST_FLAG_SKINNED;
 public static const uint kStreamAssemblyInstFlagWind             = METALLIC_STREAM_ASSEMBLY_INST_FLAG_WIND;
 public static const uint kStreamAssemblyInvalidIndex             = METALLIC_STREAM_ASSEMBLY_INVALID_INDEX;
+public static const uint kStreamInstanceFlagAssemblyPart         = METALLIC_STREAM_INSTANCE_FLAG_ASSEMBLY_PART;
 
 // ============================================================================
 // Nanite Assembly Part Transform & Rigid-Bone Skinning (UE6 NaniteAssemblyTransform.ush)

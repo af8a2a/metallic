@@ -811,7 +811,8 @@ public:
                 CPUProfileScope casterCPU(cpu, "VSM prepare base casters");
                 const MeshletStreamShadowGeometryView* activeStream = scene->hasStreamGeometry()
                     ? stream
-                    : ((stream != nullptr && stream->valid() && stream->skinning.valid() &&
+                    : ((stream != nullptr && stream->valid() &&
+                        (stream->skinning.valid() || stream->assembly.valid()) &&
                         stream->owner != nullptr && stream->owner->sceneReady())
                            ? stream
                            : nullptr);

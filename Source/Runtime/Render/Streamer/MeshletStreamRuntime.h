@@ -18,6 +18,7 @@
 #include "Runtime/Render/Streamer/StreamCLASTessellation.h"
 #include "Runtime/Render/Streamer/StreamCLASSkinning.h"
 #include "Runtime/Render/Streamer/StreamAssemblyExpander.h"
+#include "Runtime/Render/Streamer/StreamAssemblyRayShadow.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/MeshletStreamResidency.h"
 #include "Runtime/Render/Streamer/MeshletStreamPrefetch.h"
@@ -527,6 +528,8 @@ struct MeshletStreamShadowGeometryView {
     uint64_t instanceStateRevision = 0;
     StreamSkinningBindingView skinning{};
     uint64_t skinningRevision = 0;
+    StreamAssemblyBindingView assembly{};
+    uint64_t assemblyRevision = 0;
     std::shared_ptr<MeshletStreamRuntime> owner;
 
     bool valid() const
@@ -894,7 +897,7 @@ public:
     bool topLevelBuildPending() const { return topLevelBuildPending_; }
     RayTracingAccelerationStructure* accelerationStructure() const;
     Buffer* tlasInstanceBuffer() const { return tlasInstanceBuffer_.get(); }
-    uint32_t tlasInstanceCount() const { return asset_.instanceCount(); }
+    uint32_t tlasInstanceCount() const { return activeTlasInstanceCount(); }
 
     // Frame submissions share persistent CLAS/BLAS/TLAS storage and must be
     // ordered after all consumers of the preceding frame. RenderGraphExecutor
@@ -984,23 +987,10 @@ public:
     }
     const StreamSkinningBindingView& streamSkinningView() const { return streamSkinningView_; }
     uint64_t streamSkinningRevision() const { return streamSkinningRevision_; }
-    void setStreamAssemblyView(const StreamAssemblyBindingView& view)
-    {
-        const bool changed =
-            view.assemblies != streamAssemblyView_.assemblies ||
-            view.parts != streamAssemblyView_.parts ||
-            view.boneInfluences != streamAssemblyView_.boneInfluences ||
-            view.instances != streamAssemblyView_.instances ||
-            view.skinBones != streamAssemblyView_.skinBones ||
-            view.instanceCount != streamAssemblyView_.instanceCount ||
-            view.revision != streamAssemblyView_.revision;
-        streamAssemblyView_ = view;
-        if (changed) {
-            ++streamAssemblyRevision_;
-        }
-    }
+    void setStreamAssemblyView(const StreamAssemblyBindingView& view);
     const StreamAssemblyBindingView& streamAssemblyView() const { return streamAssemblyView_; }
     uint64_t streamAssemblyRevision() const { return streamAssemblyRevision_; }
+    uint32_t activeTlasInstanceCount() const;
     Buffer* assemblyStatsBuffer() const
     {
         return assemblyExpander_ ? assemblyExpander_->statsBuffer() : nullptr;
@@ -1099,6 +1089,9 @@ private:
         const TraversalCheckpoint& checkpoint);
     Result<> cmdBuildSkinnedClas(CommandBuffer& commandBuffer);
     Result<> cmdExpandAssemblies(CommandBuffer& commandBuffer);
+    Result<> ensureTlasCapacity(uint32_t requiredInstances);
+    Result<> cmdBuildAssemblyExpandedInstances(CommandBuffer& commandBuffer);
+    Result<> cmdEmitAssemblyTlasInstances(CommandBuffer& commandBuffer);
     struct RequestReadback;
     Result<> copyRequestBufferForReadback(CommandBuffer& commandBuffer, RequestReadbackSubmission* submitReadback);
     Result<> recordRequestReadbackCopies(CommandBuffer& commandBuffer, Buffer& readback);
@@ -1162,6 +1155,8 @@ private:
     uint64_t instanceMetaTransformRevision_ = 0;
     uint64_t instanceMetaVisibilityRevision_ = 0;
     uint64_t instanceMetaRegionRevision_ = 0;
+    uint64_t instanceMetaAssemblyRevision_ = 0;
+    uint32_t instanceMetaAssemblySlotCount_ = 0;
     uint64_t instanceMetaLastFrameIndex_ = UINT64_MAX;
     bool instanceMetaValid_ = false;
     bool instanceMetaHadMoving_ = false;
@@ -1227,6 +1222,11 @@ private:
     std::shared_ptr<StreamCLASTessellation> tessellation_;
     std::shared_ptr<StreamCLASSkinning> clasSkinning_;
     std::shared_ptr<StreamAssemblyExpander> assemblyExpander_;
+    std::shared_ptr<StreamAssemblyRayShadow> assemblyRayShadow_;
+    uint32_t tlasInstanceCapacity_ = 0;
+    std::vector<std::unique_ptr<Buffer>> retiredTlasBuffers_;
+    std::vector<std::unique_ptr<RayTracingAccelerationStructure>> retiredTlas_;
+    std::vector<ResourceLease> retiredTlasLeases_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> pendingClasPlans_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> dynamicClasPlanCache_;
     std::vector<uint32_t> pendingDynamicClasPages_;

@@ -73,6 +73,8 @@ void streamRaySkinningDeform(
     inout float3 n[3],
     inout float4 tangents[3])
 {
+    // Nanite Assembly parts already carry their bone-skinned / wind-swayed world transform in instance.world0..3.
+    if ((instance.visible & kStreamInstanceFlagAssemblyPart) != 0u) { return; }
     let changes = resolveBuffer<StructuredBuffer<uint>>(
         getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRayStreamChangesOffset));
     uint count, stride;

@@ -1257,10 +1257,12 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
             return makeError(Error::Failure);
         }
 
+        tlasInstanceCapacity_ = std::max<uint32_t>(
+            asset_.instanceCount() + std::max<uint32_t>(asset_.assemblyInstanceCount() * 8u, 256u), 1u);
         result = createNamedBuffer(
             device,
             BufferDesc{
-                .size = static_cast<uint64_t>(asset_.instanceCount()) *
+                .size = static_cast<uint64_t>(tlasInstanceCapacity_) *
                     sizeof(RayTracingGPUInstance),
                 .structureStride = sizeof(RayTracingGPUInstance),
                 .usage = BufferUsageBits::Storage |
@@ -1279,7 +1281,7 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         const RayTracingAccelerationStructureBuildInputs tlasInputs{
             .type = RayTracingAccelerationStructureType::TopLevel,
             .flags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
-            .instanceCount = asset_.instanceCount(),
+            .instanceCount = tlasInstanceCapacity_,
         };
         RayTracingAccelerationStructureBuildSizes tlasSizes;
         result = device.queryRayTracingAccelerationStructureBuildSizes(tlasInputs).transform([&](auto rhiValue) { tlasSizes = std::move(rhiValue); });
@@ -1920,6 +1922,10 @@ Result<> MeshletStreamRuntime::syncInstanceMeta(
     const uint64_t visibilityRevision = scene.visibilityRevision();
     const uint64_t regionRevision = regionPublicationRevision_;
 
+    const uint32_t assemblySlotCount = streamAssemblyView_.valid()
+        ? static_cast<uint32_t>(streamAssemblyView_.cpuShadowSlots.size())
+        : 0u;
+    const uint32_t totalRecordCount = static_cast<uint32_t>(instances.size()) + assemblySlotCount;
     const bool sameInputs = instanceMetaValid_ &&
         instanceMetaSceneIdentity_ == sceneIdentity &&
         instanceMetaStructuralRevision_ == structuralRevision &&
@@ -1927,7 +1933,9 @@ Result<> MeshletStreamRuntime::syncInstanceMeta(
         instanceMetaTransformRevision_ == transformRevision &&
         instanceMetaVisibilityRevision_ == visibilityRevision &&
         instanceMetaRegionRevision_ == regionRevision &&
-        instanceMetaCount_ == static_cast<uint32_t>(instances.size());
+        instanceMetaAssemblyRevision_ == streamAssemblyRevision_ &&
+        instanceMetaAssemblySlotCount_ == assemblySlotCount &&
+        instanceMetaCount_ == totalRecordCount;
 
     if (sameInputs && (frameIndex == instanceMetaLastFrameIndex_ || !instanceMetaHadMoving_)) {
         instanceMetaLastFrameIndex_ = frameIndex;
@@ -1940,7 +1948,7 @@ Result<> MeshletStreamRuntime::syncInstanceMeta(
         instanceMetaTransformRevisions_.size() == instances.size() &&
         frameIndex != instanceMetaLastFrameIndex_;
 
-    std::vector<MeshletStreamInstanceMeta> records(instances.size());
+    std::vector<MeshletStreamInstanceMeta> records(totalRecordCount);
     std::vector<uint64_t> nextTransformRevisions(instances.size(), 0);
     const auto renderNodes = scene.renderNodes();
     const auto renderPrimitives = scene.renderPrimitives();
@@ -1995,26 +2003,75 @@ Result<> MeshletStreamRuntime::syncInstanceMeta(
         };
     }
 
+    // Append HWRT instance metadata for GPU-expanded Nanite Assembly base & part slots
+    // so Lumen HWRT & PathTrace recognize all Assembly TLAS customIndex entries.
+    if (assemblySlotCount > 0u) {
+        const auto slots = streamAssemblyView_.cpuShadowSlots;
+        for (uint32_t s = 0u; s < assemblySlotCount; ++s) {
+            const StreamAssemblyShadowSlot& slot = slots[s];
+            int32_t materialIndex = slot.materialIndex != METALLIC_STREAM_ASSEMBLY_INVALID_INDEX
+                ? static_cast<int32_t>(slot.materialIndex)
+                : (slot.primitiveIndex < asset_.primitives().size()
+                    ? static_cast<int32_t>(asset_.primitives()[slot.primitiveIndex].materialIndex)
+                    : 0);
+            uint32_t flags = 0u;
+            if (slot.visible) {
+                flags |= kMeshletStreamInstanceVisible;
+            }
+            bool isBlend = false;
+            if (materialIndex >= 0 && static_cast<size_t>(materialIndex) < materials.size()) {
+                const scene::RenderMaterial& material = materials[static_cast<size_t>(materialIndex)];
+                if (material.doubleSided) { flags |= kMeshletStreamInstanceDoubleSided; }
+                if (material.alphaMode == "MASK") { flags |= kMeshletStreamInstanceAlphaMasked; }
+                else if (material.alphaMode == "BLEND") { flags |= kMeshletStreamInstanceAlphaBlend; isBlend = true; }
+            }
+            if (slot.visible && !isBlend) {
+                flags |= kMeshletStreamInstanceCastShadow;
+            }
+            if (slot.dynamic) {
+                flags |= kMeshletStreamInstanceMoving;
+                anyMoving = true;
+            }
+            uint32_t objectId = 0u;
+            if (slot.templateInstanceIndex < runtimeRenderNodeIndices.size()) {
+                const uint32_t rni = runtimeRenderNodeIndices[slot.templateInstanceIndex];
+                if (rni < renderNodes.size()) {
+                    objectId = static_cast<uint32_t>(renderNodes[rni].object);
+                }
+            }
+            records[instances.size() + s] = MeshletStreamInstanceMeta{
+                .objectId = objectId,
+                .flags = flags,
+            };
+        }
+    }
+
     const uint32_t nextSlot = instanceMetaValid_
         ? static_cast<uint32_t>((instanceMetaSlot_ + 1u) % instanceMetaBuffers_.size())
         : 0u;
-    if (instanceMetaBuffers_[nextSlot] == nullptr) {
+    const uint64_t requiredMetaBytes = std::max<uint64_t>(
+        static_cast<uint64_t>(records.size()) * sizeof(MeshletStreamInstanceMeta),
+        sizeof(MeshletStreamInstanceMeta));
+    if (instanceMetaBuffers_[nextSlot] == nullptr ||
+        instanceMetaBuffers_[nextSlot]->desc().size < requiredMetaBytes) {
         if (device_ == nullptr) {
             log = "MeshletStreamRuntime HWRT instance metadata allocation requires a live Device.";
             return makeError(Error::Failure);
         }
-        const uint64_t instanceMetaBytes = std::max<uint64_t>(
-            static_cast<uint64_t>(asset_.instanceCount()) * sizeof(MeshletStreamInstanceMeta),
-            sizeof(MeshletStreamInstanceMeta));
+        std::unique_ptr<Buffer> nextMetaBuffer;
         const Result<> allocResult = createHostStorageBuffer(
             *device_,
-            instanceMetaBytes,
-            instanceMetaBuffers_[nextSlot],
+            requiredMetaBytes,
+            nextMetaBuffer,
             log,
             "MeshletStreamRuntime HWRT instance meta");
         if (!allocResult) {
             return allocResult;
         }
+        if (instanceMetaBuffers_[nextSlot] != nullptr) {
+            retiredTlasBuffers_.push_back(std::move(instanceMetaBuffers_[nextSlot]));
+        }
+        instanceMetaBuffers_[nextSlot] = std::move(nextMetaBuffer);
     }
     Buffer* targetBuffer = instanceMetaBuffers_[nextSlot].get();
     if (targetBuffer == nullptr) {
@@ -2040,6 +2097,8 @@ Result<> MeshletStreamRuntime::syncInstanceMeta(
     instanceMetaTransformRevision_ = transformRevision;
     instanceMetaVisibilityRevision_ = visibilityRevision;
     instanceMetaRegionRevision_ = regionRevision;
+    instanceMetaAssemblyRevision_ = streamAssemblyRevision_;
+    instanceMetaAssemblySlotCount_ = assemblySlotCount;
     instanceMetaLastFrameIndex_ = frameIndex;
     instanceMetaValid_ = true;
     instanceMetaHadMoving_ = anyMoving;

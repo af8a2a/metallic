@@ -494,6 +494,191 @@ Result<> MeshletStreamRuntime::cmdBuildSkinnedClas(CommandBuffer& commands)
     return result;
 }
 
+void MeshletStreamRuntime::setStreamAssemblyView(const StreamAssemblyBindingView& view)
+{
+    const bool changed =
+        view.assemblies != streamAssemblyView_.assemblies ||
+        view.parts != streamAssemblyView_.parts ||
+        view.boneInfluences != streamAssemblyView_.boneInfluences ||
+        view.instances != streamAssemblyView_.instances ||
+        view.skinBones != streamAssemblyView_.skinBones ||
+        view.slots != streamAssemblyView_.slots ||
+        view.instanceCount != streamAssemblyView_.instanceCount ||
+        view.slotCount != streamAssemblyView_.slotCount ||
+        view.revision != streamAssemblyView_.revision ||
+        view.topologyRevision != streamAssemblyView_.topologyRevision;
+    streamAssemblyView_ = view;
+    if (changed) {
+        ++streamAssemblyRevision_;
+    }
+    if (view.valid() && view.slotCount > 0u && device_ != nullptr && registry_ != nullptr) {
+        std::string log;
+        if (!assemblyRayShadow_) {
+            auto builder = std::make_shared<StreamAssemblyRayShadow>();
+            if (auto r = builder->initialize(*device_, registry_, log); r) {
+                assemblyRayShadow_ = std::move(builder);
+            } else {
+                spdlog::error("[MeshletStreamRuntime] StreamAssemblyRayShadow initialize failed: {}", log);
+            }
+        }
+        if (assemblyRayShadow_) {
+            if (auto r = assemblyRayShadow_->ensureCapacity(asset_.instanceCount() + view.slotCount, log); !r) {
+                spdlog::error("[MeshletStreamRuntime] StreamAssemblyRayShadow ensureCapacity failed: {}", log);
+            }
+        }
+        if (clusterRtxEnabled_) {
+            if (auto r = ensureTlasCapacity(asset_.instanceCount() + view.slotCount); !r) {
+                spdlog::error("[MeshletStreamRuntime] ensureTlasCapacity failed for {} assembly slots", view.slotCount);
+            }
+        }
+    }
+}
+
+uint32_t MeshletStreamRuntime::activeTlasInstanceCount() const
+{
+    const uint32_t staticCount = asset_.instanceCount();
+    const uint32_t asmSlots = (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr)
+        ? streamAssemblyView_.slotCount
+        : 0u;
+    return staticCount + asmSlots;
+}
+
+Result<> MeshletStreamRuntime::ensureTlasCapacity(uint32_t requiredInstances)
+{
+    if (!clusterRtxEnabled_ || device_ == nullptr || registry_ == nullptr) {
+        return {};
+    }
+    if (requiredInstances <= tlasInstanceCapacity_ &&
+        tlasInstanceBuffer_ != nullptr && tlasScratchBuffer_ != nullptr && tlas_ != nullptr) {
+        return {};
+    }
+    uint32_t nextCap = std::max(tlasInstanceCapacity_, 256u);
+    while (nextCap < requiredInstances) { nextCap *= 2u; }
+
+    std::string log;
+    std::unique_ptr<Buffer> nextInstBuf;
+    Result<> result = createNamedBuffer(
+        *device_,
+        BufferDesc{
+            .size = static_cast<uint64_t>(nextCap) * sizeof(RayTracingGPUInstance),
+            .structureStride = sizeof(RayTracingGPUInstance),
+            .usage = BufferUsageBits::Storage |
+                BufferUsageBits::TransferSource |
+                BufferUsageBits::AccelerationStructureBuildInput |
+                BufferUsageBits::ShaderDeviceAddress,
+            .memoryLocation = MemoryLocation::Device,
+        },
+        nextInstBuf,
+        log,
+        "MeshletStreamRuntime TLAS instances (assembly grown)");
+    if (!result) { return result; }
+
+    const RayTracingAccelerationStructureBuildInputs tlasInputs{
+        .type = RayTracingAccelerationStructureType::TopLevel,
+        .flags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
+        .instanceCount = nextCap,
+    };
+    RayTracingAccelerationStructureBuildSizes tlasSizes;
+    result = device_->queryRayTracingAccelerationStructureBuildSizes(tlasInputs)
+        .transform([&](auto value) { tlasSizes = std::move(value); });
+    if (!result) { return result; }
+
+    RayTracingAccelerationStructureProperties rtasProperties;
+    result = device_->queryRayTracingAccelerationStructureProperties()
+        .transform([&](auto value) { rtasProperties = std::move(value); });
+    if (!result) { return result; }
+
+    std::unique_ptr<Buffer> nextScratch;
+    result = createNamedBuffer(
+        *device_,
+        BufferDesc{
+            .size = tlasSizes.buildScratchSize + rtasProperties.scratchAlignment - 1u,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
+            .memoryLocation = MemoryLocation::Device,
+        },
+        nextScratch,
+        log,
+        "MeshletStreamRuntime TLAS scratch (assembly grown)");
+    if (!result) { return result; }
+
+    std::unique_ptr<RayTracingAccelerationStructure> nextTlas;
+    result = device_->createRayTracingAccelerationStructure(RayTracingAccelerationStructureDesc{
+        .type = RayTracingAccelerationStructureType::TopLevel,
+        .buildFlags = RayTracingAccelerationStructureBuildFlags::PreferFastTrace,
+        .size = tlasSizes.accelerationStructureSize,
+    }).transform([&](auto value) { nextTlas = std::move(value); });
+    if (!result) { return result; }
+
+    ResourceLease nextLease;
+    result = allocateAndWriteBuffer(*registry_, *nextInstBuf, nextLease, log, "meshlet stream TLAS instances");
+    if (!result) { return result; }
+
+    if (tlasInstanceBuffer_) { retiredTlasBuffers_.push_back(std::move(tlasInstanceBuffer_)); }
+    if (tlasScratchBuffer_) { retiredTlasBuffers_.push_back(std::move(tlasScratchBuffer_)); }
+    if (tlas_) { retiredTlas_.push_back(std::move(tlas_)); }
+    if (tlasInstanceHandle_.valid()) { retiredTlasLeases_.push_back(std::move(tlasInstanceHandle_)); }
+
+    tlasInstanceBuffer_ = std::move(nextInstBuf);
+    tlasScratchBuffer_ = std::move(nextScratch);
+    tlas_ = std::move(nextTlas);
+    tlasInstanceHandle_ = std::move(nextLease);
+    tlasInstanceBufferState_ = ResourceState::Undefined;
+    tlasInstanceCapacity_ = nextCap;
+    tlasBuilt_ = false;
+    return {};
+}
+
+Result<> MeshletStreamRuntime::cmdBuildAssemblyExpandedInstances(CommandBuffer& commands)
+{
+    if (!streamAssemblyView_.valid() || streamAssemblyView_.slots == nullptr || streamAssemblyView_.slotCount == 0u) {
+        return {};
+    }
+    if (!assemblyRayShadow_) {
+        std::string initLog;
+        auto builder = std::make_shared<StreamAssemblyRayShadow>();
+        if (auto r = builder->initialize(*device_, registry_, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] StreamAssemblyRayShadow initialize failed: {}", initLog);
+            return r;
+        }
+        assemblyRayShadow_ = std::move(builder);
+    }
+    if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(assemblyRayShadow_); }
+    std::string log;
+    auto result = assemblyRayShadow_->recordBuildExpandedInstances(commands, {
+        .staticInstances = instanceBuffer_.get(),
+        .primitives = primitiveBuffer_.get(),
+        .staticInstancesHandle = instanceHandle_.shaderIndex(),
+        .primitivesHandle = primitiveHandle_.shaderIndex(),
+        .staticInstanceCount = asset_.instanceCount(),
+        .primitiveCount = asset_.primitiveCount(),
+        .assembly = streamAssemblyView_,
+    }, log);
+    if (!result) { spdlog::error("[MeshletStreamRuntime] Build assembly expanded instances failed: {}", log); }
+    return result;
+}
+
+Result<> MeshletStreamRuntime::cmdEmitAssemblyTlasInstances(CommandBuffer& commands)
+{
+    if (!clusterRtxEnabled_ || !assemblyRayShadow_ || !streamAssemblyView_.valid() ||
+        streamAssemblyView_.slots == nullptr || streamAssemblyView_.slotCount == 0u) {
+        return {};
+    }
+    if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(assemblyRayShadow_); }
+    std::string log;
+    auto result = assemblyRayShadow_->recordEmitTLASInstances(commands, {
+        .fallbackBlasAddresses = fallbackBlasAddressBuffer_.get(),
+        .tlasInstances = tlasInstanceBuffer_.get(),
+        .fallbackBlasAddressesHandle = fallbackBlasAddressHandle_.shaderIndex(),
+        .gpuSceneInstancesHandle = gpuSceneInstanceHandle_.valid() ? gpuSceneInstanceHandle_.shaderIndex() : UINT32_MAX,
+        .tlasInstancesHandle = tlasInstanceHandle_.shaderIndex(),
+        .staticInstanceCount = asset_.instanceCount(),
+        .primitiveCount = asset_.primitiveCount(),
+        .slotCount = streamAssemblyView_.slotCount,
+    }, log);
+    if (!result) { spdlog::error("[MeshletStreamRuntime] Emit assembly TLAS instances failed: {}", log); }
+    return result;
+}
+
 Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
 {
     if (!streamAssemblyView_.valid()) {
@@ -535,6 +720,9 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
     const TraversalCheckpoint& checkpoint)
 {
     if (!topLevelBuildPending_) { return {}; }
+    if (streamAssemblyView_.valid() && streamAssemblyView_.slotCount > 0u) {
+        if (auto r = ensureTlasCapacity(activeTlasInstanceCount()); !r) { return r; }
+    }
     if (!instanceBlasBuffer_ || !tlasInstanceBuffer_ || !tlasScratchBuffer_ || !tlas_) {
         return makeError(Error::InvalidArgument);
     }
@@ -589,6 +777,11 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
     }
     if (result && clasSkinning_) {
         result = clasSkinning_->publish(commands);
+    }
+    if (result && streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr &&
+        streamAssemblyView_.slotCount > 0u) {
+        result = cmdBuildAssemblyExpandedInstances(commands);
+        if (result) { result = cmdEmitAssemblyTlasInstances(commands); }
     }
     if (!result) { return result; }
     if (checkpoint) { checkpoint("BeforeTlasBuild"); }
@@ -873,14 +1066,21 @@ Result<> MeshletStreamRuntime::cmdPrepareDeferred(CommandBuffer& commandBuffer)
 
 MeshletStreamShadowGeometryView MeshletStreamRuntime::shadowGeometryResources() const
 {
-    return {.instanceBuffer = instanceBuffer_.get(), .pageBuffer = pageBuffer_.get(),
+    Buffer* effectiveInstances =
+        (assemblyRayShadow_ && streamAssemblyView_.valid() && streamAssemblyView_.slotCount > 0u &&
+         assemblyRayShadow_->expandedInstancesBuffer() != nullptr)
+            ? assemblyRayShadow_->expandedInstancesBuffer()
+            : instanceBuffer_.get();
+    return {.instanceBuffer = effectiveInstances, .pageBuffer = pageBuffer_.get(),
         .pageTableBuffer = pageTableBuffer_.get(), .asset = &asset_,
         .pageBufferBytes = static_cast<uint32_t>(residency_.pageBufferSize()),
         .runtimeRenderNodeIndices = runtimeRenderNodeIndices_, .publishedRegionInstances = publishedRegionInstances_,
         .geometryRevision = shadowGeometryRevision_, .pageTableMutationSerial = pageTableMutationSerial_,
         .instanceStateRevision = shadingStateRevision_,
         .skinning = streamSkinningView_,
-        .skinningRevision = streamSkinningRevision_};
+        .skinningRevision = streamSkinningRevision_,
+        .assembly = streamAssemblyView_,
+        .assemblyRevision = streamAssemblyRevision_};
 }
 
 MeshletStreamRuntime::ShadowPageRequests MeshletStreamRuntime::requestShadowPages(
@@ -964,13 +1164,23 @@ Result<> MeshletStreamRuntime::cmdPrepareShadowGeometry(CommandBuffer& commandBu
     }
     if (auto result = transitionBuffer(commandBuffer, *pageBuffer_, pageBufferState_, ResourceState::ShaderRead);
         !result) { return result; }
-    return transitionBuffer(commandBuffer, *pageTableBuffer_, pageTableState_, ResourceState::ShaderRead);
+    if (auto result = transitionBuffer(commandBuffer, *pageTableBuffer_, pageTableState_, ResourceState::ShaderRead);
+        !result) { return result; }
+    if (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr && streamAssemblyView_.slotCount > 0u) {
+        return cmdBuildAssemblyExpandedInstances(commandBuffer);
+    }
+    return {};
 }
 
 MeshletStreamDeferredGPUResourcesView MeshletStreamRuntime::deferredGpuResources() const
 {
+    Buffer* effectiveInstances =
+        (assemblyRayShadow_ && streamAssemblyView_.valid() && streamAssemblyView_.slotCount > 0u &&
+         assemblyRayShadow_->expandedInstancesBuffer() != nullptr)
+            ? assemblyRayShadow_->expandedInstancesBuffer()
+            : instanceBuffer_.get();
     return MeshletStreamDeferredGPUResourcesView{
-        .instanceBuffer = instanceBuffer_.get(),
+        .instanceBuffer = effectiveInstances,
         .pageBuffer = pageBuffer_.get(),
         .activeGroupBuffer = activeGroupBuffer_.get(),
         .pageTableBuffer = pageTableBuffer_.get(),
@@ -2115,12 +2325,13 @@ Result<> MeshletStreamRuntime::cmdBuildTlas(CommandBuffer& commandBuffer)
     auto instances = tlasInstanceBuffer_->slice();
     auto scratch = tlasScratchBuffer_->slice();
     if (!instances || !scratch) { return makeError(Error::InvalidArgument); }
+    const uint32_t totalInstances = activeTlasInstanceCount();
     const Result<> result = commandBuffer.buildRayTracingAccelerationStructure(
         RayTracingAccelerationStructureBuildDesc{
             .destination = tlas_.get(),
             .mode = RayTracingAccelerationStructureBuildMode::Build,
             .instanceBuffer = *instances,
-            .instanceCount = asset_.instanceCount(),
+            .instanceCount = totalInstances,
             .scratchBuffer = *scratch,
             .graphManagedSynchronization = true,
         });

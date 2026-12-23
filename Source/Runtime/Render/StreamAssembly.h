@@ -106,9 +106,13 @@ public:
     void clear();
 
 private:
+    Result<> rebuildSlotTable(std::string& log);
+
+    Device* device_ = nullptr;
     std::unique_ptr<Buffer> assembliesBuffer_;
     std::unique_ptr<Buffer> partsBuffer_;
     std::unique_ptr<Buffer> boneInfluencesBuffer_;
+    std::unique_ptr<Buffer> slotsBuffer_;
     std::array<std::unique_ptr<Buffer>, kRingSlots> instancesRing_{};
     Buffer* skinBonesBuffer_ = nullptr;
     uint32_t skinBoneCount_ = 0u;
@@ -118,11 +122,18 @@ private:
     uint32_t boneInfluenceCount_ = 0u;
     uint32_t maxInstances_ = 0u;
     uint32_t activeInstanceCount_ = 0u;
+    uint32_t slotCount_ = 0u;
+    uint32_t slotCapacity_ = 0u;
     uint32_t ringSlot_ = 0u;
     bool hasPreviousFrame_ = false;
     uint64_t uploadRevision_ = 0u;
+    uint64_t topologyRevision_ = 0u;
 
+    std::vector<StreamAssemblyDescriptor> cpuAssemblies_;
+    std::vector<StreamAssemblyPartPlacement> cpuParts_;
     std::vector<StreamAssemblyInstance> cpuInstances_;
+    std::vector<StreamAssemblyInstanceSlot> cpuSlots_;
+    std::vector<StreamAssemblyShadowSlot> cpuShadowSlots_;
     std::vector<uint8_t> hadPreviousMask_;
 };
 

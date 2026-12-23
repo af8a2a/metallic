@@ -107,6 +107,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Streamer/StreamCLASTessellation.cpp
     Runtime/Render/Streamer/StreamCLASSkinning.cpp
     Runtime/Render/Streamer/StreamAssemblyExpander.cpp
+    Runtime/Render/Streamer/StreamAssemblyRayShadow.cpp
     Runtime/Render/Streamer/StreamCLASTemplateBounds.cpp
     Runtime/Render/Streamer/MeshletStreamCLASPool.cpp
     Runtime/Render/Streamer/MeshletStreamCompactCLASPool.cpp

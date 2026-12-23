@@ -30,6 +30,12 @@ namespace metallic::render {
 
 #define METALLIC_STREAM_ASSEMBLY_INVALID_INDEX 0xffffffffu
 
+// Bit 1 set on StreamInstance::visible for GPU-expanded Nanite Assembly Part slots
+// in the unified VSM/RT instance table (bit 0 = visible, bit 1 = assembly part).
+// Keeps `instance.visible != 0u` true while telling VSM/RT decoders to skip per-vertex
+// template StreamSkinning because the part transform is already baked into world0..3.
+#define METALLIC_STREAM_INSTANCE_FLAG_ASSEMBLY_PART (1u << 1u)
+
 // 48 B descriptor of one composite Nanite Assembly (e.g. a tree made of trunk + shared branches).
 METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyDescriptor
 {
@@ -153,6 +159,45 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyExpandPush
     METALLIC_STREAM_ASM_PUBLIC uint32_t reserved2;
 };
 
+// 16 B deterministic mapping from a virtual shadow/RT instance slot to (assemblyInstance, part).
+// partIndex == METALLIC_STREAM_ASSEMBLY_INVALID_INDEX selects the Assembly's basePrimitiveIndex.
+METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyInstanceSlot
+{
+    METALLIC_STREAM_ASM_PUBLIC uint32_t assemblyInstanceIndex;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t partIndex;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t primitiveIndex;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t materialIndex;
+};
+
+// 96 B push-constant packet for StreamAssemblyRayShadow.slang (unified VSM/RT instance table + shared-BLAS TLAS emitter).
+METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyRayShadowPush
+{
+    METALLIC_STREAM_ASM_PUBLIC uint32_t assembliesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t partsBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t boneInfluencesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t assemblyInstancesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t skinBonesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t slotsBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t staticInstancesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t expandedInstancesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t primitivesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t fallbackBlasAddressesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t gpuSceneInstancesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t tlasInstancesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t assemblyCount;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t partCount;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t boneInfluenceCount;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t assemblyInstanceCount;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t skinBoneCount;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t staticInstanceCount;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t slotCount;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t primitiveCount;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t phase; // 0 = build expanded StreamInstance[], 1 = emit shared-BLAS TLAS instances
+    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved1;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved2;
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(StreamAssemblyDescriptor) == 48);
 static_assert(sizeof(StreamAssemblyPartPlacement) == 96);
@@ -161,6 +206,8 @@ static_assert(sizeof(StreamAssemblyInstance) == 176);
 static_assert(sizeof(StreamAssemblyRuntimeTransform) == 64);
 static_assert(sizeof(StreamAssemblyExpandStats) == 32);
 static_assert(sizeof(StreamAssemblyExpandPush) == 96);
+static_assert(sizeof(StreamAssemblyInstanceSlot) == 16);
+static_assert(sizeof(StreamAssemblyRayShadowPush) == 96);
 } // namespace metallic::render
 #endif
 #undef METALLIC_STREAM_ASM_PUBLIC

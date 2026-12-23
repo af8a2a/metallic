@@ -527,6 +527,33 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
             preparePhase.next("Stream runtime scene sync");
             auto result = stream.syncRuntimeScene(*scene, renderNodes, log, prepareWork);
             if (!result) { return result; }
+            if (scene != nullptr && stream.asset().hasAssemblies()) {
+                auto& baked = bakedSceneAssemblies_[scene];
+                const MeshletStreamRuntime*& owner = bakedSceneAssemblyOwners_[scene];
+                if (!baked || owner != &stream) {
+                    auto hydrated = std::make_shared<StreamAssemblyRuntime>();
+                    std::string asmLog;
+                    if (auto asmResult = hydrated->loadFromAsset(*device_, stream.asset(), mapping, asmLog); !asmResult) {
+                        log = "Failed to hydrate baked Nanite Assemblies: " + asmLog;
+                        return asmResult;
+                    }
+                    baked = std::move(hydrated);
+                    owner = &stream;
+                } else {
+                    std::string asmLog;
+                    if (auto asmResult = baked->updateTemplateGpuSceneMapping(mapping, asmLog); !asmResult) {
+                        log = "Failed to update baked Nanite Assembly mapping: " + asmLog;
+                        return asmResult;
+                    }
+                }
+                if (sceneAssemblyViews_.find(scene) == sceneAssemblyViews_.end()) {
+                    stream.setStreamAssemblyView(baked->bindingView());
+                }
+            }
+            if (const auto explicitAsm = sceneAssemblyViews_.find(scene);
+                explicitAsm != sceneAssemblyViews_.end()) {
+                stream.setStreamAssemblyView(explicitAsm->second);
+            }
             result = stream.syncInstanceMeta(*scene, renderNodes, context.frameIndex(), log);
             if (!result) { return result; }
 
@@ -534,29 +561,6 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         preparePhase.next("Stream GPUScene mapping sync");
         auto result = stream.syncGPUSceneInstanceMapping(mapping, prepareWork);
         if (!result) { log = "Failed to sync GPUScene instance mapping"; return result; }
-        if (scene != nullptr && stream.asset().hasAssemblies()) {
-            auto& baked = bakedSceneAssemblies_[scene];
-            const MeshletStreamRuntime*& owner = bakedSceneAssemblyOwners_[scene];
-            if (!baked || owner != &stream) {
-                auto hydrated = std::make_shared<StreamAssemblyRuntime>();
-                std::string asmLog;
-                if (auto asmResult = hydrated->loadFromAsset(*device_, stream.asset(), mapping, asmLog); !asmResult) {
-                    log = "Failed to hydrate baked Nanite Assemblies: " + asmLog;
-                    return asmResult;
-                }
-                baked = std::move(hydrated);
-                owner = &stream;
-            } else {
-                std::string asmLog;
-                if (auto asmResult = baked->updateTemplateGpuSceneMapping(mapping, asmLog); !asmResult) {
-                    log = "Failed to update baked Nanite Assembly mapping: " + asmLog;
-                    return asmResult;
-                }
-            }
-            if (sceneAssemblyViews_.find(scene) == sceneAssemblyViews_.end()) {
-                stream.setStreamAssemblyView(baked->bindingView());
-            }
-        }
         preparePhase.next("Stream GPUScene binding");
         Buffer* gpuSceneInstances = gpuScene->globalBufferViews().instances.buffer;
         preparePhase.work("descriptorBindings", gpuSceneInstances != nullptr ? 1u : 0u);

@@ -376,7 +376,8 @@ public:
             .instanceBuild = settings.instanceBuild, .materialTextureRevisions = textureRevisions};
         const MeshletStreamShadowGeometryView* activeStream = scene->hasStreamGeometry()
             ? stream
-            : ((stream != nullptr && stream->valid() && stream->skinning.valid() &&
+            : ((stream != nullptr && stream->valid() &&
+                (stream->skinning.valid() || stream->assembly.valid()) &&
                 stream->owner != nullptr && stream->owner->sceneReady())
                    ? stream
                    : nullptr);
