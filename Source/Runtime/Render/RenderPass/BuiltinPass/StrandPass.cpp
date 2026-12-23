@@ -845,12 +845,12 @@ public:
             const uint64_t tile8Total =
                 uint64_t(std::max(1u, (context.width + 7u) / 8u)) * std::max(1u, (context.height + 7u) / 8u);
             r.addBufferOutput("lightingIndirectArgs")
-                .buffer(9ull * sizeof(uint32_t), sizeof(uint32_t))
+                .buffer(12ull * sizeof(uint32_t), sizeof(uint32_t))
                 .storageWrite()
                 .stageAccess(RenderGraphResourceAccess::BufferIndirectRead)
                 .transient(RenderGraphInitialization::FullOverwrite);
             r.addBufferOutput("lightingTiles")
-                .buffer(tile8Total * 3ull * sizeof(uint32_t), sizeof(uint32_t))
+                .buffer(tile8Total * 4ull * sizeof(uint32_t), sizeof(uint32_t))
                 .storageWrite()
                 .transient(RenderGraphInitialization::FullOverwrite);
         }
@@ -959,6 +959,140 @@ public:
         appendCameraRuntimeSettings(settings, {0, 0, 2.4f}, {0, 0, 0}, 45, true);
         return settings;
     }
+    uint32_t resolveSegmentCapacity(const RenderGraphCompileContext& context) const
+    {
+        if (properties().value("useSceneGrooms", false)) {
+            const scene::Scene* scene =
+                context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+            const uint32_t requested = uint32_t(std::clamp(
+                properties().value("maxSegments", 65536),
+                int(kDefaultSegmentCapacity),
+                int(scene::kMaxStrandSegments)));
+            const uint32_t sceneCount = GroomSubsystem::peekSceneSegmentCount(scene);
+            return std::clamp(std::max(requested, sceneCount), kDefaultSegmentCapacity, scene::kMaxStrandSegments);
+        }
+        return peekStrandSegmentCapacity(properties());
+    }
+    Result<> ensureRasterBackendCompiled(bool meshMode, std::string& log)
+    {
+        if (!device_) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (meshMode) {
+            if (meshBackendCompiled_) {
+                return {};
+            }
+            const DeviceCapabilities& caps = device_->capabilities();
+            if (!caps.taskShader || !caps.meshShader || !caps.bindlessDescriptorHeap) {
+                log = "StrandVisibilityPass(rasterMode=meshShader) requires taskShader, meshShader, and bindlessDescriptorHeap";
+                return makeError(Error::Unsupported);
+            }
+            const auto compileMeshKernel = [&](const char* entry, const char* debugName, ComputeKernel& out) -> Result<> {
+                return ShaderRegistry::instance().getComputeKernel(
+                    *device_,
+                    {.moduleName = "Features/Strands/StrandMeshRaster",
+                     .entryPointName = entry,
+                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    {.parameters = parameterAbi<StrandMeshRasterParams>(kStrandMeshRasterABI), .debugName = debugName},
+                    out, log);
+            };
+            if (auto r = compileMeshKernel("strandMeshClearMain", "StrandMeshClear", meshClearProgram_); !r) { return r; }
+            if (auto r = compileMeshKernel("strandMeshDomDepthMain", "StrandMeshDomDepth", meshDomDepthProgram_); !r) { return r; }
+            if (auto r = compileMeshKernel("strandMeshDomOpacityMain", "StrandMeshDomOpacity", meshDomOpacityProgram_); !r) { return r; }
+            if (auto r = compileMeshKernel("strandMeshResolvePpllMain", "StrandMeshResolvePpll", meshResolvePpllProgram_); !r) { return r; }
+
+            static constexpr const char* kMeshCaps[] = {"spvMeshShadingEXT", "spvGroupNonUniformBallot"};
+            static constexpr const char* kFragCaps[] = {"spvGroupNonUniformBallot"};
+            const auto compileMeshStage = [&](const char* entry, bool meshStage, std::unique_ptr<ShaderModule>& outMod) -> Result<> {
+                SlangShaderDesc sd{
+                    .moduleName = "Features/Strands/StrandMeshRaster",
+                    .entryPointName = entry,
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+                };
+                if (meshStage) {
+                    sd.capabilities = {kMeshCaps, uint32_t(std::size(kMeshCaps))};
+                } else {
+                    sd.capabilities = {kFragCaps, uint32_t(std::size(kFragCaps))};
+                }
+                auto compiled = ShaderRegistry::instance().getShader(sd, log);
+                if (!compiled) {
+                    return makeError(compiled.error());
+                }
+                auto mod = ShaderRegistry::instance().getShaderModule(*device_, {.spirv = compiled->spirv, .debugName = entry});
+                if (!mod) {
+                    return makeError(mod.error());
+                }
+                outMod = std::move(*mod);
+                return {};
+            };
+            if (auto r = compileMeshStage("strandMeshTaskMain", true, meshTaskShader_); !r) { return r; }
+            if (auto r = compileMeshStage("strandMeshMain", true, meshShader_); !r) { return r; }
+            if (auto r = compileMeshStage("strandMeshFragmentMain", false, meshFragmentShader_); !r) { return r; }
+            if (auto r = compileMeshStage("strandMeshDepthSeedVertMain", false, meshDepthSeedVS_); !r) { return r; }
+            if (auto r = compileMeshStage("strandMeshDepthSeedFragMain", false, meshDepthSeedFS_); !r) { return r; }
+
+            auto seedPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, {
+                .vertexShader = {meshDepthSeedVS_.get()},
+                .fragmentShader = {meshDepthSeedFS_.get()},
+                .colorAttachmentCount = 0u,
+                .depthStencilFormat = Format::D32Sfloat,
+                .rasterization = {.cullMode = CullMode::None},
+                .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always},
+                .usesBindlessHeap = true,
+            });
+            if (!seedPipe) {
+                log += resultMessage("createGraphicsPipeline(StrandMeshDepthSeed)", makeError(seedPipe.error()));
+                log += '\n';
+                return makeError(seedPipe.error());
+            }
+            meshDepthSeedPipeline_ = std::move(*seedPipe);
+
+            auto pipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, {
+                .taskShader = {meshTaskShader_.get()},
+                .meshShader = {meshShader_.get()},
+                .fragmentShader = {meshFragmentShader_.get()},
+                .colorAttachmentCount = 0u,
+                .depthStencilFormat = Format::D32Sfloat,
+                .rasterization = {.cullMode = CullMode::None},
+                .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
+                .usesBindlessHeap = true,
+            });
+            if (!pipe) {
+                log += resultMessage("createGraphicsPipeline(StrandMeshRaster)", makeError(pipe.error()));
+                log += '\n';
+                return makeError(pipe.error());
+            }
+            meshRasterPipeline_ = std::move(*pipe);
+            meshBackendCompiled_ = true;
+            return {};
+        }
+
+        if (computeBackendCompiled_) {
+            return {};
+        }
+        const auto compileKernel = [&](const char* entry, const char* debugName, ComputeKernel& out) -> Result<> {
+            return ShaderRegistry::instance().getComputeKernel(
+                *device_,
+                {.moduleName = "Features/Strands/NativeStrands",
+                 .entryPointName = entry,
+                 .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = parameterAbi<StrandParameters>(kStrandABI), .debugName = debugName},
+                out, log);
+        };
+        if (auto r = compileKernel("strandClearMain", "StrandClear", clearProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinCountMain", "StrandBinCount", binCountProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandDomDepthExtraMain", "StrandDomDepthExtra", domDepthExtraProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinPrefixLocalMain", "StrandBinPrefixLocal", binPrefixLocalProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinPrefixBlocksMain", "StrandBinPrefixBlocks", binPrefixBlocksProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinPrefixAddMain", "StrandBinPrefixAdd", binPrefixAddProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandBinScatterMain", "StrandBinScatter", binScatterProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandDomOpacityExtraMain", "StrandDomOpacityExtra", domOpacityExtraProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandTileSortMain", "StrandTileSort", tileSortProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandVisibilityEmptyMain", "StrandVisibilityEmpty", visibilityEmptyProgram_); !r) { return r; }
+        if (auto r = compileKernel("strandVisibilityMain", "StrandVisibility", program_); !r) { return r; }
+        computeBackendCompiled_ = true;
+        return {};
+    }
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
     {
         if (!lighting_) {
@@ -966,6 +1100,12 @@ public:
                 512ull * 1024 * 1024) {
                 log = "Strand record allocation exceeds 512 MiB; reduce capacity or render extent";
                 return makeError(Error::InvalidArgument);
+            }
+            if (device_ != nullptr) {
+                const bool meshMode = shouldUseMeshShaderRaster(properties(), resolveSegmentCapacity(context));
+                if (auto r = ensureRasterBackendCompiled(meshMode, log); !r) {
+                    return r;
+                }
             }
             if (properties().value("useSceneGrooms", false)) {
                 segmentsHot_.clear();
@@ -1095,7 +1235,17 @@ public:
     }
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
-        device_ = context.device;
+        if (device_ != context.device) {
+            device_ = context.device;
+            computeBackendCompiled_ = false;
+            meshBackendCompiled_ = false;
+            lightingVariants_.clear();
+            domDepthTex_.reset();
+            domDepthTexView_.reset();
+            domOpacityTex_.reset();
+            domOpacityTexView_.reset();
+            domTexResolution_ = 0u;
+        }
         if (!device_) {
             return makeError(Error::InvalidArgument);
         }
@@ -1114,13 +1264,22 @@ public:
                 log = "StrandLightingPass preExposedHdr must be a boolean";
                 return makeError(Error::InvalidArgument);
             }
+            if (auto r = ShaderRegistry::instance().getComputeKernel(
+                    *device_,
+                    {.moduleName = "Features/Strands/NativeStrands",
+                     .entryPointName = "strandDomResolveMain",
+                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                    {.parameters = parameterAbi<StrandDomResolveParams>(kStrandDomResolveABI),
+                     .debugName = "StrandDomResolve"},
+                    domResolveProgram_, log);
+                !r) {
+                return r;
+            }
             if (auto r = compileKernel("strandLightingClearArgsMain", "StrandLightingClearArgs", lightingClearArgsProgram_); !r) { return r; }
             if (auto r = compileKernel("strandLightingClassifyMain", "StrandLightingClassify", lightingClassifyProgram_); !r) { return r; }
             if (auto r = compileKernel("strandLightingShadowOnlyMain", "StrandLightingShadowOnly", lightingShadowOnlyProgram_); !r) { return r; }
-            if (auto r = compileKernel("strandLightingBackgroundMain", "StrandLightingBackground", lightingBgProgram_); !r) { return r; }
-            return compileKernel("strandLightingMain", "StrandLighting", program_);
+            return compileKernel("strandLightingBackgroundMain", "StrandLightingBackground", lightingBgProgram_);
         }
-        if (auto r = compileKernel("strandClearMain", "StrandClear", clearProgram_); !r) { return r; }
         {
             const auto compileStage = [&](const char* entry, std::unique_ptr<ShaderModule>& outMod) -> Result<> {
                 auto compiled = ShaderRegistry::instance().getShader(
@@ -1159,113 +1318,9 @@ public:
         }
         if (auto r = compileKernel("strandBuildHiZ0Main", "StrandBuildHiZ0", buildHiZ0Program_); !r) { return r; }
         if (auto r = compileKernel("strandBuildHiZ1Main", "StrandBuildHiZ1", buildHiZ1Program_); !r) { return r; }
-        if (auto r = compileKernel("strandBinCountMain", "StrandBinCount", binCountProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandDomDepthExtraMain", "StrandDomDepthExtra", domDepthExtraProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandBinPrefixLocalMain", "StrandBinPrefixLocal", binPrefixLocalProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandBinPrefixBlocksMain", "StrandBinPrefixBlocks", binPrefixBlocksProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandBinPrefixAddMain", "StrandBinPrefixAdd", binPrefixAddProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandBinScatterMain", "StrandBinScatter", binScatterProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandDomOpacityExtraMain", "StrandDomOpacityExtra", domOpacityExtraProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandTileSortMain", "StrandTileSort", tileSortProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandVisibilityEmptyMain", "StrandVisibilityEmpty", visibilityEmptyProgram_); !r) { return r; }
-        if (auto r = compileKernel("strandVisibilityMain", "StrandVisibility", program_); !r) { return r; }
 
-        uint32_t segCap = 0u;
-        if (properties().value("useSceneGrooms", false)) {
-            const scene::Scene* scene =
-                context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
-            const uint32_t requested = uint32_t(std::clamp(
-                properties().value("maxSegments", 65536), int(kDefaultSegmentCapacity), int(scene::kMaxStrandSegments)));
-            segCap = std::clamp(std::max(requested, GroomSubsystem::peekSceneSegmentCount(scene)),
-                                kDefaultSegmentCapacity, scene::kMaxStrandSegments);
-        }
-        else {
-            segCap = peekStrandSegmentCapacity(properties());
-        }
-        if (shouldUseMeshShaderRaster(properties(), segCap)) {
-            const DeviceCapabilities& caps = device_->capabilities();
-            if (!caps.taskShader || !caps.meshShader || !caps.bindlessDescriptorHeap) {
-                log = "StrandVisibilityPass(rasterMode=meshShader) requires taskShader, meshShader, and bindlessDescriptorHeap";
-                return makeError(Error::Unsupported);
-            }
-            const auto compileMeshKernel = [&](const char* entry, const char* debugName, ComputeKernel& out) -> Result<> {
-                return ShaderRegistry::instance().getComputeKernel(
-                    *device_,
-                    {.moduleName = "Features/Strands/StrandMeshRaster",
-                     .entryPointName = entry,
-                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
-                    {.parameters = parameterAbi<StrandMeshRasterParams>(kStrandMeshRasterABI), .debugName = debugName},
-                    out, log);
-            };
-            if (auto r = compileMeshKernel("strandMeshClearMain", "StrandMeshClear", meshClearProgram_); !r) { return r; }
-            if (auto r = compileMeshKernel("strandMeshDomDepthMain", "StrandMeshDomDepth", meshDomDepthProgram_); !r) { return r; }
-            if (auto r = compileMeshKernel("strandMeshDomOpacityMain", "StrandMeshDomOpacity", meshDomOpacityProgram_); !r) { return r; }
-            if (auto r = compileMeshKernel("strandMeshResolvePpllMain", "StrandMeshResolvePpll", meshResolvePpllProgram_); !r) { return r; }
-
-            static constexpr const char* kMeshCaps[] = {"spvMeshShadingEXT", "spvGroupNonUniformBallot"};
-            static constexpr const char* kFragCaps[] = {"spvGroupNonUniformBallot"};
-            const auto compileMeshStage = [&](const char* entry, bool meshStage, std::unique_ptr<ShaderModule>& outMod) -> Result<> {
-                SlangShaderDesc sd{
-                    .moduleName = "Features/Strands/StrandMeshRaster",
-                    .entryPointName = entry,
-                    .searchPath = PROJECT_SOURCE_DIR "/Shaders",
-                };
-                if (meshStage) {
-                    sd.capabilities = {kMeshCaps, uint32_t(std::size(kMeshCaps))};
-                } else {
-                    sd.capabilities = {kFragCaps, uint32_t(std::size(kFragCaps))};
-                }
-                auto compiled = ShaderRegistry::instance().getShader(sd, log);
-                if (!compiled) {
-                    return makeError(compiled.error());
-                }
-                auto mod = ShaderRegistry::instance().getShaderModule(*device_, {.spirv = compiled->spirv, .debugName = entry});
-                if (!mod) {
-                    return makeError(mod.error());
-                }
-                outMod = std::move(*mod);
-                return {};
-            };
-            if (auto r = compileMeshStage("strandMeshTaskMain", true, meshTaskShader_); !r) { return r; }
-            if (auto r = compileMeshStage("strandMeshMain", true, meshShader_); !r) { return r; }
-            if (auto r = compileMeshStage("strandMeshFragmentMain", false, meshFragmentShader_); !r) { return r; }
-            if (auto r = compileMeshStage("strandMeshDepthSeedVertMain", false, meshDepthSeedVS_); !r) { return r; }
-            if (auto r = compileMeshStage("strandMeshDepthSeedFragMain", false, meshDepthSeedFS_); !r) { return r; }
-
-            auto seedPipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, {
-                .vertexShader = {meshDepthSeedVS_.get()},
-                .fragmentShader = {meshDepthSeedFS_.get()},
-                .colorAttachmentCount = 0u,
-                .depthStencilFormat = Format::D32Sfloat,
-                .rasterization = {.cullMode = CullMode::None},
-                .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::Always},
-                .usesBindlessHeap = true,
-            });
-            if (!seedPipe) {
-                log += resultMessage("createGraphicsPipeline(StrandMeshDepthSeed)", makeError(seedPipe.error()));
-                log += '\n';
-                return makeError(seedPipe.error());
-            }
-            meshDepthSeedPipeline_ = std::move(*seedPipe);
-
-            auto pipe = ShaderRegistry::instance().getGraphicsPipeline(*device_, {
-                .taskShader = {meshTaskShader_.get()},
-                .meshShader = {meshShader_.get()},
-                .fragmentShader = {meshFragmentShader_.get()},
-                .colorAttachmentCount = 0u,
-                .depthStencilFormat = Format::D32Sfloat,
-                .rasterization = {.cullMode = CullMode::None},
-                .depthStencil = {.depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = CompareOp::GreaterEqual},
-                .usesBindlessHeap = true,
-            });
-            if (!pipe) {
-                log += resultMessage("createGraphicsPipeline(StrandMeshRaster)", makeError(pipe.error()));
-                log += '\n';
-                return makeError(pipe.error());
-            }
-            meshRasterPipeline_ = std::move(*pipe);
-        }
-        return {};
+        const bool meshMode = shouldUseMeshShaderRaster(properties(), resolveSegmentCapacity(context));
+        return ensureRasterBackendCompiled(meshMode, log);
     }
     Result<> execute(RenderGraphExecutionContext& context) override
     {
@@ -2471,6 +2526,182 @@ public:
                 strandNumber(context.properties(), "strandDepthOpacityThreshold", 0.35f, 0.05f, 0.95f);
         }
 
+        const bool specHasLumenRc = (p.hasLumenRc != 0u) && (p.lumenGiParams[1] > 0.0f);
+        const bool specHasLumenGi = (p.hasLumenGi != 0u) && (p.lumenGiParams[1] > 0.0f);
+        bool specHasNearField = (p.bcsdfMode != 2u);
+        uint32_t activeMaterialCount = uint32_t(std::min<uint64_t>(
+            materials.desc().size / sizeof(SceneMaterialData), kMaxMaterials));
+        if (hasPublishedFrame) {
+            if (const auto* groomSubsystem = context.subsystem<GroomSubsystem>();
+                groomSubsystem != nullptr && groomSubsystem->snapshot().valid() &&
+                groomSubsystem->snapshot().segmentCount == publishedFrame.segmentCount) {
+                const GroomSnapshot& snap = groomSubsystem->snapshot();
+                if (snap.materialCount > 0u) {
+                    activeMaterialCount = std::min(snap.materialCount, kMaxMaterials);
+                }
+                if (p.bcsdfMode == 0u) {
+                    if (!snap.hasNearFieldMaterial) {
+                        specHasNearField = false;
+                    } else if (publishedFrame.hasDom != 0u && snap.maxRadius > 0.0f) {
+                        const auto& dv0 = publishedFrame.domViews[0];
+                        const float3 center{dv0.originSlab[0], dv0.originSlab[1], dv0.originSlab[2]};
+                        const float halfDiag = length(float3{dv0.rightHalfX[3], dv0.upHalfY[3], dv0.fwdHalfZ[3]});
+                        const float3 camEye{
+                            publishedFrame.camera.eyeNear[0], publishedFrame.camera.eyeNear[1], publishedFrame.camera.eyeNear[2]};
+                        const float3 camFwd{
+                            publishedFrame.camera.forwardFar[0], publishedFrame.camera.forwardFar[1], publishedFrame.camera.forwardFar[2]};
+                        const float minViewZ = std::max(dot(center - camEye, camFwd) - halfDiag,
+                                                        std::max(publishedFrame.camera.eyeNear[3], 1e-4f));
+                        const float rightTan = publishedFrame.camera.rightTan[3];
+                        const float camScaleMin = rightTan > 0.0f ? (minViewZ * rightTan) : std::max(-rightTan, 1e-4f);
+                        const float lodRadiusScale = std::max(publishedFrame.lodParams[0], 1.0f);
+                        const float maxPixelRadiusBound =
+                            (snap.maxRadius * lodRadiusScale) * float(publishedFrame.height) * 0.5f /
+                            std::max(camScaleMin, 1e-8f);
+                        if (maxPixelRadiusBound < 0.84f) {
+                            specHasNearField = false;
+                        }
+                    }
+                }
+            }
+        }
+        p.materialCount = activeMaterialCount;
+        const bool specUseDom = (p.hasDomInputs != 0u) && hasPublishedFrame && (publishedFrame.hasDom != 0u) &&
+            (p.shadowMode == 1u || (p.shadowMode == 0u && publishedFrame.segmentCount > 64u));
+        const bool specHasFixedLights = (p.light[3] > 0.0f) || (p.ambientTop[3] > 0.0f) || (p.rimLight[3] > 0.0f);
+        const bool specHasSceneLights = (p.useSceneLights != 0u) && (p.envScatterParams[1] > 0.0f) && (p.sceneLightCount > 0u);
+
+        // Resolve DOM depth/opacity buffers into hardware-filterable Texture2DArray (R32F + RGBA16F)
+        // for 1-op GatherRed + bilinear SampleLevel sampling in StrandLightingActive & ShadowOnly.
+        if (specUseDom && domResolveProgram_.valid() && publishedFrame.domResolution > 0u) {
+            const uint32_t domRes = publishedFrame.domResolution;
+            const uint32_t domViews = std::clamp(publishedFrame.domViewCount, 1u, kStrandMaxDomViews);
+            if (!domDepthTex_ || !domOpacityTex_ || domTexResolution_ != domRes) {
+                domDepthTex_.reset();
+                domDepthTexView_.reset();
+                domOpacityTex_.reset();
+                domOpacityTexView_.reset();
+                domTexResolution_ = 0u;
+                auto depthTexRes = device_->createTexture(TextureDesc{
+                    .type = TextureType::Texture2D,
+                    .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+                    .format = Format::R32Sfloat,
+                    .width = domRes,
+                    .height = domRes,
+                    .depth = 1u,
+                    .mipCount = 1u,
+                    .layerCount = kStrandMaxDomViews,
+                    .memoryLocation = MemoryLocation::Device,
+                    .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+                });
+                auto opacTexRes = device_->createTexture(TextureDesc{
+                    .type = TextureType::Texture2D,
+                    .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+                    .format = Format::RGBA16Sfloat,
+                    .width = domRes,
+                    .height = domRes,
+                    .depth = 1u,
+                    .mipCount = 1u,
+                    .layerCount = kStrandMaxDomViews,
+                    .memoryLocation = MemoryLocation::Device,
+                    .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+                });
+                if (!depthTexRes || !*depthTexRes || !opacTexRes || !*opacTexRes) {
+                    return makeError(!depthTexRes ? depthTexRes.error()
+                                                  : (!opacTexRes ? opacTexRes.error() : Error::Failure));
+                }
+                auto depthViewRes = device_->createTextureView(**depthTexRes, TextureViewDesc{
+                    .format = Format::R32Sfloat,
+                    .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = kStrandMaxDomViews},
+                    .forceArray = true,
+                });
+                auto opacViewRes = device_->createTextureView(**opacTexRes, TextureViewDesc{
+                    .format = Format::RGBA16Sfloat,
+                    .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = kStrandMaxDomViews},
+                    .forceArray = true,
+                });
+                if (!depthViewRes || !*depthViewRes || !opacViewRes || !*opacViewRes) {
+                    return makeError(!depthViewRes ? depthViewRes.error()
+                                                   : (!opacViewRes ? opacViewRes.error() : Error::Failure));
+                }
+                domDepthTex_ = std::shared_ptr<Texture>(std::move(*depthTexRes));
+                domDepthTexView_ = std::shared_ptr<TextureView>(std::move(*depthViewRes));
+                domOpacityTex_ = std::shared_ptr<Texture>(std::move(*opacTexRes));
+                domOpacityTexView_ = std::shared_ptr<TextureView>(std::move(*opacViewRes));
+                domTexResolution_ = domRes;
+            }
+            if (auto* frameCtx = RenderFrameContext::from(commands)) {
+                frameCtx->retain(domDepthTex_);
+                frameCtx->retain(domDepthTexView_);
+                frameCtx->retain(domOpacityTex_);
+                frameCtx->retain(domOpacityTexView_);
+            }
+            const TextureBarrierDesc toGeneral[2]{
+                {.texture = domDepthTex_.get(),
+                 .oldLayout = TextureLayout::Undefined,
+                 .newLayout = TextureLayout::General,
+                 .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                 .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                 .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = kStrandMaxDomViews}},
+                {.texture = domOpacityTex_.get(),
+                 .oldLayout = TextureLayout::Undefined,
+                 .newLayout = TextureLayout::General,
+                 .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                 .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                 .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = kStrandMaxDomViews}},
+            };
+            if (auto r = commands.synchronize(BarrierDesc{.textures = {toGeneral, 2}}); !r) {
+                return r;
+            }
+            {
+                auto scope = context.profileScope(commands, "StrandDomResolve");
+                ParameterWriter resolveWriter(*device_, **registry, RenderFrameContext::from(commands));
+                StrandDomResolveParams rp{};
+                rp.domDepth = resolveWriter.bufferSpan<uint32_t>(domDepth.buffer());
+                rp.domOpacity = resolveWriter.bufferSpan<uint32_t[4]>(domOpacity.buffer());
+                rp.frame = resolveWriter.bufferSpan<StrandFrame>(frame.buffer());
+                rp.outDomDepthTex = resolveWriter.storageImageHandle(domDepthTexView_.get());
+                rp.outDomOpacityTex = resolveWriter.storageImageHandle(domOpacityTexView_.get());
+                rp.domViewCount = domViews;
+                auto rpEncoded = resolveWriter.encode(rp, kStrandDomResolveABI);
+                if (!rpEncoded) {
+                    return makeError(rpEncoded.error());
+                }
+                const uint32_t domGroups = (domRes + 7u) / 8u;
+                if (auto r = domResolveProgram_.dispatch(commands, *rpEncoded, domGroups, domGroups, domViews); !r) {
+                    return r;
+                }
+            }
+            const TextureBarrierDesc toShaderRead[2]{
+                {.texture = domDepthTex_.get(),
+                 .oldLayout = TextureLayout::General,
+                 .newLayout = TextureLayout::ShaderRead,
+                 .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                 .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                 .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = kStrandMaxDomViews}},
+                {.texture = domOpacityTex_.get(),
+                 .oldLayout = TextureLayout::General,
+                 .newLayout = TextureLayout::ShaderRead,
+                 .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                 .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                 .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = kStrandMaxDomViews}},
+            };
+            if (auto r = commands.synchronize(BarrierDesc{.textures = {toShaderRead, 2}}); !r) {
+                return r;
+            }
+            p.domDepthTex = writer.sampledImageHandle(domDepthTexView_.get());
+            p.domOpacityTex = writer.sampledImageHandle(domOpacityTexView_.get());
+            p.domLinearSampler = writer.samplerHandle({
+                .minFilter = SamplerFilter::Linear,
+                .magFilter = SamplerFilter::Linear,
+                .mipFilter = SamplerFilter::Nearest,
+                .addressU = SamplerAddressMode::ClampToEdge,
+                .addressV = SamplerAddressMode::ClampToEdge,
+                .addressW = SamplerAddressMode::ClampToEdge,
+            });
+            p.hasDomTex = 1u;
+        }
+
         auto encoded = writer.encode(p, kStrandABI);
         if (!encoded) {
             return makeError(encoded.error());
@@ -2478,41 +2709,12 @@ public:
         const auto activeArgsSlice = lightingIndirectArgs.buffer()->slice({0, 3u * sizeof(uint32_t)});
         const auto shadowOnlyArgsSlice = lightingIndirectArgs.buffer()->slice({3u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
         const auto bgArgsSlice = lightingIndirectArgs.buffer()->slice({6u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
-        if (!activeArgsSlice || !shadowOnlyArgsSlice || !bgArgsSlice) {
+        const auto shallowArgsSlice = lightingIndirectArgs.buffer()->slice({9u * sizeof(uint32_t), 3u * sizeof(uint32_t)});
+        if (!activeArgsSlice || !shadowOnlyArgsSlice || !bgArgsSlice || !shallowArgsSlice) {
             return makeError(Error::InvalidArgument);
         }
-        const bool specHasLumenRc = (p.hasLumenRc != 0u) && (p.lumenGiParams[1] > 0.0f);
-        const bool specHasLumenGi = (p.hasLumenGi != 0u) && (p.lumenGiParams[1] > 0.0f);
-        bool specHasNearField = (p.bcsdfMode != 2u);
-        if (p.bcsdfMode == 0u && hasPublishedFrame && publishedFrame.hasDom != 0u) {
-            if (const auto* groomSubsystem = context.subsystem<GroomSubsystem>();
-                groomSubsystem != nullptr && groomSubsystem->snapshot().valid() && groomSubsystem->snapshot().maxRadius > 0.0f) {
-                const auto& dv0 = publishedFrame.domViews[0];
-                const float3 center{dv0.originSlab[0], dv0.originSlab[1], dv0.originSlab[2]};
-                const float halfDiag = length(float3{dv0.rightHalfX[3], dv0.upHalfY[3], dv0.fwdHalfZ[3]});
-                const float3 camEye{
-                    publishedFrame.camera.eyeNear[0], publishedFrame.camera.eyeNear[1], publishedFrame.camera.eyeNear[2]};
-                const float3 camFwd{
-                    publishedFrame.camera.forwardFar[0], publishedFrame.camera.forwardFar[1], publishedFrame.camera.forwardFar[2]};
-                const float minViewZ = std::max(dot(center - camEye, camFwd) - halfDiag,
-                                                std::max(publishedFrame.camera.eyeNear[3], 1e-4f));
-                const float rightTan = publishedFrame.camera.rightTan[3];
-                const float camScaleMin = rightTan > 0.0f ? (minViewZ * rightTan) : std::max(-rightTan, 1e-4f);
-                const float lodRadiusScale = std::max(publishedFrame.lodParams[0], 1.0f);
-                const float maxPixelRadiusBound =
-                    (groomSubsystem->snapshot().maxRadius * lodRadiusScale) * float(publishedFrame.height) * 0.5f /
-                    std::max(camScaleMin, 1e-8f);
-                if (maxPixelRadiusBound < 0.84f) {
-                    specHasNearField = false;
-                }
-            }
-        }
-        const bool specUseDom = (p.hasDomInputs != 0u) && hasPublishedFrame && (publishedFrame.hasDom != 0u) &&
-            (p.shadowMode == 1u || (p.shadowMode == 0u && publishedFrame.segmentCount > 64u));
-        const bool specHasFixedLights = (p.light[3] > 0.0f) || (p.ambientTop[3] > 0.0f) || (p.rimLight[3] > 0.0f);
-        const bool specHasSceneLights = (p.useSceneLights != 0u) && (p.envScatterParams[1] > 0.0f) && (p.sceneLightCount > 0u);
 
-        const uint32_t specMask =
+        const uint32_t baseSpecMask =
             (specHasLumenRc ? 1u : 0u) |
             (specHasLumenGi ? 2u : 0u) |
             (specHasNearField ? 4u : 0u) |
@@ -2520,17 +2722,18 @@ public:
             (specHasFixedLights ? 16u : 0u) |
             (specHasSceneLights ? 32u : 0u);
 
-        ComputeKernel* activeLightingKernel = &program_;
-        {
+        const auto getLightingVariant = [&](bool shallowTile, ComputeKernel*& outKernel) -> Result<> {
+            const uint32_t specMask = baseSpecMask | (shallowTile ? 64u : 0u);
             auto& variant = lightingVariants_[specMask];
             if (!variant.valid()) {
-                const std::array<ShaderSpecializationConstant, 6> specs{
+                const std::array<ShaderSpecializationConstant, 7> specs{
                     ShaderSpecializationConstant{0u, ShaderSpecializationType::Bool32, specHasLumenRc ? 1u : 0u},
                     ShaderSpecializationConstant{1u, ShaderSpecializationType::Bool32, specHasLumenGi ? 1u : 0u},
                     ShaderSpecializationConstant{2u, ShaderSpecializationType::Bool32, specHasNearField ? 1u : 0u},
                     ShaderSpecializationConstant{3u, ShaderSpecializationType::Bool32, specUseDom ? 1u : 0u},
                     ShaderSpecializationConstant{4u, ShaderSpecializationType::Bool32, specHasFixedLights ? 1u : 0u},
                     ShaderSpecializationConstant{5u, ShaderSpecializationType::Bool32, specHasSceneLights ? 1u : 0u},
+                    ShaderSpecializationConstant{6u, ShaderSpecializationType::Bool32, shallowTile ? 1u : 0u},
                 };
                 std::string variantLog;
                 if (auto r = ShaderRegistry::instance().getComputeKernel(
@@ -2539,15 +2742,21 @@ public:
                          .entryPointName = "strandLightingMain",
                          .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
                         {.parameters = parameterAbi<StrandParameters>(kStrandABI),
-                         .debugName = "StrandLightingSpecialized",
+                         .debugName = shallowTile ? "StrandLightingShallow" : "StrandLightingDense",
                          .specializationConstants = specs},
                         variant, variantLog);
                     !r) {
                     return r;
                 }
             }
-            activeLightingKernel = &variant;
-        }
+            outKernel = &variant;
+            return {};
+        };
+
+        ComputeKernel* activeLightingKernel = nullptr;
+        ComputeKernel* shallowLightingKernel = nullptr;
+        if (auto r = getLightingVariant(false, activeLightingKernel); !r) { return r; }
+        if (auto r = getLightingVariant(true, shallowLightingKernel); !r) { return r; }
 
         const uint32_t tile8X = (context.width() + 7u) / 8u;
         const uint32_t tile8Y = (context.height() + 7u) / 8u;
@@ -2561,6 +2770,10 @@ public:
         {
             auto scope = context.profileScope(commands, "StrandLightingActive");
             if (auto r = activeLightingKernel->dispatchIndirect(commands, *encoded, *activeArgsSlice); !r) { return r; }
+        }
+        {
+            auto scope = context.profileScope(commands, "StrandLightingShallow");
+            if (auto r = shallowLightingKernel->dispatchIndirect(commands, *encoded, *shallowArgsSlice); !r) { return r; }
         }
         {
             auto scope = context.profileScope(commands, "StrandLightingShadowOnly");
@@ -2605,6 +2818,8 @@ private:
     bool lighting_;
     std::shared_ptr<History> history_ = std::make_shared<History>();
     Device* device_ = nullptr;
+    bool computeBackendCompiled_ = false;
+    bool meshBackendCompiled_ = false;
     ComputeKernel clearProgram_;
     std::unique_ptr<ShaderModule> opaqueDepthVS_;
     std::unique_ptr<ShaderModule> opaqueDepthFS_;
@@ -2631,12 +2846,18 @@ private:
     ComputeKernel domOpacityExtraProgram_;
     ComputeKernel tileSortProgram_;
     ComputeKernel visibilityEmptyProgram_;
+    ComputeKernel domResolveProgram_;
     ComputeKernel lightingClearArgsProgram_;
     ComputeKernel lightingClassifyProgram_;
     ComputeKernel lightingShadowOnlyProgram_;
     ComputeKernel lightingBgProgram_;
     ComputeKernel program_;
     std::unordered_map<uint32_t, ComputeKernel> lightingVariants_;
+    std::shared_ptr<Texture> domDepthTex_;
+    std::shared_ptr<TextureView> domDepthTexView_;
+    std::shared_ptr<Texture> domOpacityTex_;
+    std::shared_ptr<TextureView> domOpacityTexView_;
+    uint32_t domTexResolution_ = 0u;
     std::vector<StrandSegmentHot> segmentsHot_;
     std::vector<StrandSegmentCold> segmentsCold_;
     float3 boundsMin_{0.0f, 0.0f, 0.0f};

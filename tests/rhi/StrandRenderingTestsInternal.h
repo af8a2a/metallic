@@ -48,7 +48,7 @@ public:
         device_ = &device;
         if (!readback_) {
             auto created = device.createBuffer(BufferDesc{
-                .size = 80 + sizeof(StrandFrame),
+                .size = 96 + sizeof(StrandFrame),
                 .usage = BufferUsageBits::TransferDestination,
                 .memoryLocation = MemoryLocation::HostReadback,
             });
@@ -108,20 +108,20 @@ public:
             if (!sawFrame_ && b.buffer && b.id == "Strands.frame") {
                 if (b.buffer->desc().size >= sizeof(StrandFrame)) {
                     auto src = b.buffer->slice({0, sizeof(StrandFrame)});
-                    auto dst = readback_->slice({80, sizeof(StrandFrame)});
+                    auto dst = readback_->slice({96, sizeof(StrandFrame)});
                     if (src && dst && cmd.copyBuffer(*src, *dst)) {
                         sawFrame_ = true;
                     }
                 }
             }
             if (!sawIndirectArgs_ && b.buffer && b.id == "Fiber.lightingIndirectArgs") {
-                if (b.buffer->desc().size >= 9ull * sizeof(uint32_t)) {
+                if (b.buffer->desc().size >= 12ull * sizeof(uint32_t)) {
                     const MemoryBarrierDesc pre{
                         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
                         .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
                     (void)cmd.synchronize({.memory = {&pre, 1}});
-                    auto src = b.buffer->slice({0, 9ull * sizeof(uint32_t)});
-                    auto dst = readback_->slice({40, 9ull * sizeof(uint32_t)});
+                    auto src = b.buffer->slice({0, 12ull * sizeof(uint32_t)});
+                    auto dst = readback_->slice({40, 12ull * sizeof(uint32_t)});
                     if (src && dst && cmd.copyBuffer(*src, *dst)) {
                         sawIndirectArgs_ = true;
                     }
@@ -135,7 +135,7 @@ public:
         if (!readback_) { return; }
         void* mapped = readback_->map();
         if (!mapped) { return; }
-        readback_->invalidate({0, 80 + sizeof(StrandFrame)});
+        readback_->invalidate({0, 96 + sizeof(StrandFrame)});
         if (sawTileMeta_) {
             std::memcpy(&tileEntriesTotal, mapped, sizeof(uint32_t));
         }
@@ -147,14 +147,14 @@ public:
             emptyVisibilityTiles = visArgs[6];
         }
         if (sawIndirectArgs_) {
-            uint32_t args[9]{};
+            uint32_t args[12]{};
             std::memcpy(args, static_cast<const uint8_t*>(mapped) + 40, sizeof(args));
-            activeLightingTiles = args[0];
+            activeLightingTiles = args[0] + args[9];
             shadowOnlyLightingTiles = args[3];
             backgroundLightingTiles = args[6];
         }
         if (sawFrame_) {
-            std::memcpy(&frame, static_cast<const uint8_t*>(mapped) + 80, sizeof(StrandFrame));
+            std::memcpy(&frame, static_cast<const uint8_t*>(mapped) + 96, sizeof(StrandFrame));
         }
         readback_->unmap();
     }

@@ -109,9 +109,12 @@ using StrandRcClipmapBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
 using StrandStorage = GPUResourceHandle<ResourceViewKind::StorageImage>;
 using StrandCounts = StrandStorage;
 using StrandDepthStorage = StrandStorage;
+using StrandDepthArrayStorage = StrandStorage;
+using StrandArrayStorage = StrandStorage;
 using StrandMotionStorage = StrandStorage;
 using StrandSampled = GPUResourceHandle<ResourceViewKind::SampledImage>;
 using StrandSampledArray = StrandSampled;
+using StrandSampledArrayFloat = StrandSampled;
 using StrandSampled3D = StrandSampled;
 using StrandSampledDepth = StrandSampled;
 using StrandSampledMotion = StrandSampled;
@@ -137,9 +140,12 @@ typealias StrandRcClipmapBuffer = ResourceHandle<StructuredBuffer<Metallic.Lumen
 typealias StrandStorage = ResourceHandle<RWTexture2D<float4>>;
 typealias StrandCounts = ResourceHandle<RWTexture2D<uint4>>;
 typealias StrandDepthStorage = ResourceHandle<RWTexture2D<float>>;
+typealias StrandDepthArrayStorage = ResourceHandle<RWTexture2DArray<float>>;
+typealias StrandArrayStorage = ResourceHandle<RWTexture2DArray<float4>>;
 typealias StrandMotionStorage = ResourceHandle<RWTexture2D<float2>>;
 typealias StrandSampled = ResourceHandle<Texture2D<float4>>;
 typealias StrandSampledArray = ResourceHandle<Texture2DArray<float4>>;
+typealias StrandSampledArrayFloat = ResourceHandle<Texture2DArray<float>>;
 typealias StrandSampled3D = ResourceHandle<Texture3D<float4>>;
 typealias StrandSampledDepth = ResourceHandle<Texture2D<float>>;
 typealias StrandSampledMotion = ResourceHandle<Texture2D<float2>>;
@@ -201,6 +207,19 @@ struct StrandOpaqueDepthParams
     STRAND_FLOAT4(clipRow2);     // Combined (DOM View Ortho * Instance WorldMatrix) row 2 -> NDC Z [0, 1]
 };
 #ifdef __cplusplus
+struct alignas(16) StrandDomResolveParams
+#else
+struct StrandDomResolveParams
+#endif
+{
+    StrandUIntBuffer domDepth;
+    StrandUInt4Buffer domOpacity;
+    StrandFrames frame;
+    StrandDepthArrayStorage outDomDepthTex;
+    StrandArrayStorage outDomOpacityTex;
+    StrandUInt domViewCount;
+};
+#ifdef __cplusplus
 struct alignas(16) StrandParameters
 #else
 struct StrandParameters
@@ -236,6 +255,10 @@ struct StrandParameters
     StrandSampler envPrefilteredSampler;          // linear repeat-U / clamp-V sampler for envPrefilteredTex
     StrandSampler opaqueDomSampler;               // nearest clamp-to-edge sampler for opaqueDomDepth GatherRed PCF
     StrandUInt hasEnvPrefilteredTex;              // 1 when envPrefilteredTex is bound (replaces manual 4-tap buffer loads)
+    StrandSampledArrayFloat domDepthTex;          // Optional hardware-filterable R32F DOM front-depth Texture2DArray
+    StrandSampledArray domOpacityTex;             // Optional hardware-filterable RGBA16F DOM 4-stratum opacity Texture2DArray
+    StrandSampler domLinearSampler;               // linear clamp-to-edge sampler for domDepthTex GatherRed & domOpacityTex SampleLevel
+    StrandUInt hasDomTex;                         // 1 when domDepthTex/domOpacityTex are bound
     StrandSampled3D lumenGiAmbient, lumenGiDirectional; // Optional LumenTranslucencyVolume SH1 3D GI textures
     StrandSampler lumenGiSampler;                 // linear clamp-to-edge sampler for Lumen Volume & RadianceCache
     StrandUInt hasLumenGi;                        // 1 when LumenTranslucencyVolume inputs are bound (replaces global HDRI IBL)
@@ -254,6 +277,7 @@ struct StrandParameters
     StrandUInt hasOpaqueDom, bcsdfMode, hasOpaqueHiZ, hasOpaqueMotion; // bcsdfMode: 0=adaptive, 1=chiang, 2=farField
     StrandUInt exportTemporalLayers;
     float hdrPreExposure;
+    StrandUInt materialCount, domPad0, domPad1, domPad2;
     STRAND_FLOAT4(light);               // xyz: direction toward key light, w: intensity
     STRAND_FLOAT4(rimLight);            // xyz: direction toward rim/back light, w: intensity
     STRAND_FLOAT4(background);          // rgb: fallback clear color, w: unused
@@ -269,7 +293,8 @@ struct StrandParameters
     STRAND_FLOAT4(lumenGiParams);       // x: textureDepth, y: lumenGiIntensity, z: strandDepthOpacityThreshold, w: reserved
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440014ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440015ull;
+inline constexpr uint64_t kStrandDomResolveABI = 0x535452414e445201ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
 inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445407ull;
 inline constexpr uint32_t kStrandOctNormalValidBit = 0x80000000u;
@@ -300,7 +325,8 @@ static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDept
 static_assert(sizeof(StrandTemporalResolveParams) == 176 && offsetof(StrandTemporalResolveParams, params) == 112 &&
               offsetof(StrandTemporalResolveParams, strandIdentity) == 144 &&
               offsetof(StrandTemporalResolveParams, hdrPreExposure) == 160);
-static_assert(sizeof(StrandParameters) == 608 && offsetof(StrandParameters, light) == 400);
+static_assert(sizeof(StrandDomResolveParams) == 48);
+static_assert(sizeof(StrandParameters) == 640 && offsetof(StrandParameters, light) == 432);
 #else
 // A DOM view can shadow only the part of the receiver lit from that direction.
 float strandOpaqueShadowWeight(float lightWeight, float NoL)
