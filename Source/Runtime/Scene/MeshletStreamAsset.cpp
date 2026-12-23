@@ -46,6 +46,9 @@ namespace {
 constexpr std::array<char, 8> kMeshletStreamMagic{'M', 'T', 'L', 'M', 'S', 'T', 'R', 'M'};
 constexpr std::array<char, 8> kMeshletStreamPartialMagic{'M', 'T', 'L', 'M', 'S', 'P', 'R', 'T'};
 constexpr std::array<char, 8> kMeshoptDecodeCacheMagic{'M', 'T', 'L', 'M', 'O', 'P', 'T', 'C'};
+constexpr std::array<char, 8> kMeshletStreamAssemblyFooterMagic{'M', 'T', 'L', 'A', 'S', 'M', '0', '1'};
+constexpr uint32_t kMeshletStreamAssemblyFooterVersion = 1;
+constexpr uint32_t kMeshletStreamAssemblyFooterEndMagic = 0x314d5341u; // "ASM1"
 constexpr uint32_t kMeshletStreamVersion = 9;
 constexpr uint32_t kMeshletStreamLegacyVersion = 8;
 constexpr uint32_t kMeshletStreamPartialVersion = 10;
@@ -153,6 +156,31 @@ struct MeshoptDecodeCacheHeader {
     uint64_t sourceDependencyFingerprint = 0;
     uint64_t bufferViewCount = 0;
 };
+
+// Optional fixed-size trailing footer appended after sourceDependencyPaths only
+// when baked Nanite Assemblies exist; preserves bit-exact V9/V10 files otherwise.
+struct MeshletStreamAssemblyDirectoryFooter {
+    char magic[8] = {};
+    uint32_t version = 0;
+    uint32_t reserved0 = 0;
+    uint64_t sectionStartOffset = 0;
+    uint64_t assemblyOffset = 0;
+    uint32_t assemblyCount = 0;
+    uint32_t partCount = 0;
+    uint64_t partOffset = 0;
+    uint64_t boneInfluenceOffset = 0;
+    uint32_t boneInfluenceCount = 0;
+    uint32_t instanceCount = 0;
+    uint64_t instanceOffset = 0;
+    uint32_t reserved1 = 0;
+    uint32_t endMagic = 0;
+};
+static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyDirectoryFooter>);
+static_assert(sizeof(MeshletStreamAssemblyDirectoryFooter) == 80);
+static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyDescriptor>);
+static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyPartPlacement>);
+static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyBoneInfluence>);
+static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyInstance>);
 
 static_assert(std::is_trivially_copyable_v<MeshletStreamFileHeader>);
 static_assert(sizeof(MeshletStreamFileHeader) == 216);
@@ -1128,6 +1156,10 @@ struct MeshletStreamBuildState {
     std::vector<MeshletStreamPageInfo> pages;
     std::vector<uint64_t> pageOffsets;
     std::vector<char> sourceDependencyPaths;
+    std::vector<MeshletStreamAssemblyDescriptor> assemblies;
+    std::vector<MeshletStreamAssemblyPartPlacement> assemblyParts;
+    std::vector<MeshletStreamAssemblyBoneInfluence> assemblyBoneInfluences;
+    std::vector<MeshletStreamAssemblyInstance> assemblyInstances;
     std::vector<MeshletStreamPartialGeometryEntry> partialGeometryEntries;
     std::vector<uint8_t> payload;
     std::vector<uint8_t> storedPayload;
@@ -1731,6 +1763,401 @@ bool appendStreamPrimitivePages(
     return true;
 }
 
+struct AssemblyCandidateSubtree {
+    float4x4 worldMatrix = float4x4::Identity();
+    bool visible = true;
+    bool hasChildren = false;
+    uint32_t ownInstanceBegin = 0;
+    uint32_t ownInstanceEnd = 0;
+    uint32_t subtreeInstanceBegin = 0;
+    uint32_t subtreeInstanceEnd = 0;
+};
+
+bool invertAffineMatrixForAssembly(const float4x4& m, float4x4& outInv)
+{
+    // Column-major layout: col0 = a[0..3], col1 = a[4..7], col2 = a[8..11], col3 = a[12..15].
+    const float m00 = m.a[0], m10 = m.a[1], m20 = m.a[2];
+    const float m01 = m.a[4], m11 = m.a[5], m21 = m.a[6];
+    const float m02 = m.a[8], m12 = m.a[9], m22 = m.a[10];
+    const float tx = m.a[12], ty = m.a[13], tz = m.a[14];
+
+    const float c00 = m11 * m22 - m12 * m21;
+    const float c01 = -(m10 * m22 - m12 * m20);
+    const float c02 = m10 * m21 - m11 * m20;
+    const float det = m00 * c00 + m01 * c01 + m02 * c02;
+    if (!std::isfinite(det) || std::abs(det) < 1e-10f) {
+        return false;
+    }
+    const float invDet = 1.0f / det;
+    const float r00 = c00 * invDet;
+    const float r01 = (m02 * m21 - m01 * m22) * invDet;
+    const float r02 = (m01 * m12 - m02 * m11) * invDet;
+    const float r10 = c01 * invDet;
+    const float r11 = (m00 * m22 - m02 * m20) * invDet;
+    const float r12 = (m02 * m10 - m00 * m12) * invDet;
+    const float r20 = c02 * invDet;
+    const float r21 = (m01 * m20 - m00 * m21) * invDet;
+    const float r22 = (m00 * m11 - m01 * m10) * invDet;
+
+    outInv = float4x4::Identity();
+    outInv.a[0] = r00; outInv.a[1] = r10; outInv.a[2] = r20; outInv.a[3] = 0.0f;
+    outInv.a[4] = r01; outInv.a[5] = r11; outInv.a[6] = r21; outInv.a[7] = 0.0f;
+    outInv.a[8] = r02; outInv.a[9] = r12; outInv.a[10] = r22; outInv.a[11] = 0.0f;
+    outInv.a[12] = -(r00 * tx + r01 * ty + r02 * tz);
+    outInv.a[13] = -(r10 * tx + r11 * ty + r12 * tz);
+    outInv.a[14] = -(r20 * tx + r21 * ty + r22 * tz);
+    outInv.a[15] = 1.0f;
+    return true;
+}
+
+void computeStreamPrimitiveLocalSphere(
+    const MeshletStreamPrimitiveInfo& primitive,
+    float& outCx, float& outCy, float& outCz, float& outRadius)
+{
+    if (primitive.bounds.valid == 0u) {
+        outCx = outCy = outCz = 0.0f;
+        outRadius = 0.0f;
+        return;
+    }
+    outCx = 0.5f * (primitive.bounds.min[0] + primitive.bounds.max[0]);
+    outCy = 0.5f * (primitive.bounds.min[1] + primitive.bounds.max[1]);
+    outCz = 0.5f * (primitive.bounds.min[2] + primitive.bounds.max[2]);
+    const float ex = 0.5f * (primitive.bounds.max[0] - primitive.bounds.min[0]);
+    const float ey = 0.5f * (primitive.bounds.max[1] - primitive.bounds.min[1]);
+    const float ez = 0.5f * (primitive.bounds.max[2] - primitive.bounds.min[2]);
+    outRadius = std::sqrt(ex * ex + ey * ey + ez * ez);
+}
+
+void storeColumnMatrixToAssemblyInstance(
+    const float4x4& m,
+    MeshletStreamAssemblyInstance& outInst)
+{
+    for (uint32_t row = 0u; row < 4u; ++row) {
+        outInst.currWorld0[row] = outInst.prevWorld0[row] = m.a[0u + row];
+        outInst.currWorld1[row] = outInst.prevWorld1[row] = m.a[4u + row];
+        outInst.currWorld2[row] = outInst.prevWorld2[row] = m.a[8u + row];
+        outInst.currWorld3[row] = outInst.prevWorld3[row] = m.a[12u + row];
+    }
+}
+
+void storeRelativeMatrixToPartRows(
+    const float4x4& rel,
+    MeshletStreamAssemblyPartPlacement& outPart)
+{
+    outPart.localToAssemblyRow0[0] = rel.a[0];
+    outPart.localToAssemblyRow0[1] = rel.a[4];
+    outPart.localToAssemblyRow0[2] = rel.a[8];
+    outPart.localToAssemblyRow0[3] = rel.a[12];
+    outPart.localToAssemblyRow1[0] = rel.a[1];
+    outPart.localToAssemblyRow1[1] = rel.a[5];
+    outPart.localToAssemblyRow1[2] = rel.a[9];
+    outPart.localToAssemblyRow1[3] = rel.a[13];
+    outPart.localToAssemblyRow2[0] = rel.a[2];
+    outPart.localToAssemblyRow2[1] = rel.a[6];
+    outPart.localToAssemblyRow2[2] = rel.a[10];
+    outPart.localToAssemblyRow2[3] = rel.a[14];
+}
+
+bool validateStreamAssemblies(
+    std::span<const MeshletStreamPrimitiveInfo> primitives,
+    std::span<const MeshletStreamInstanceInfo> instances,
+    std::span<const MeshletStreamAssemblyDescriptor> assemblies,
+    std::span<const MeshletStreamAssemblyPartPlacement> parts,
+    std::span<const MeshletStreamAssemblyBoneInfluence> boneInfluences,
+    std::span<const MeshletStreamAssemblyInstance> assemblyInstances,
+    std::string& reason)
+{
+    for (const MeshletStreamAssemblyDescriptor& desc : assemblies) {
+        if (desc.basePrimitiveIndex != kMeshletStreamAssemblyInvalidIndex &&
+            desc.basePrimitiveIndex >= primitives.size()) {
+            reason = "streamasset assembly basePrimitiveIndex is out of range";
+            return false;
+        }
+        if (desc.partOffset > parts.size() || desc.partCount > parts.size() - desc.partOffset) {
+            reason = "streamasset assembly part range exceeds part table";
+            return false;
+        }
+        if (desc.partCount == 0u && desc.basePrimitiveIndex == kMeshletStreamAssemblyInvalidIndex) {
+            reason = "streamasset assembly has neither base primitive nor child parts";
+            return false;
+        }
+    }
+    for (const MeshletStreamAssemblyPartPlacement& part : parts) {
+        if (part.partPrimitiveIndex >= primitives.size()) {
+            reason = "streamasset assembly partPrimitiveIndex is out of range";
+            return false;
+        }
+        if (part.boneInfluenceCount >= 2u &&
+            (part.boneInfluenceOffset > boneInfluences.size() ||
+             part.boneInfluenceCount > boneInfluences.size() - part.boneInfluenceOffset)) {
+            reason = "streamasset assembly bone influence range exceeds table";
+            return false;
+        }
+    }
+    for (const MeshletStreamAssemblyInstance& inst : assemblyInstances) {
+        if (inst.assemblyIndex >= assemblies.size()) {
+            reason = "streamasset assembly instance assemblyIndex is out of range";
+            return false;
+        }
+        if (!instances.empty() && inst.templateInstanceIndex >= instances.size()) {
+            reason = "streamasset assembly instance templateInstanceIndex is out of range";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool applyStreamAssemblyCookOptions(
+    MeshletStreamBuildState& state,
+    std::span<const AssemblyCandidateSubtree> candidates,
+    const MeshletStreamAssemblyCookOptions& options,
+    std::string& reason)
+{
+    state.assemblies.clear();
+    state.assemblyParts.clear();
+    state.assemblyBoneInfluences.clear();
+    state.assemblyInstances.clear();
+
+    if (!options.assemblies.empty()) {
+        state.assemblies = options.assemblies;
+        state.assemblyParts = options.parts;
+        state.assemblyBoneInfluences = options.boneInfluences;
+        state.assemblyInstances = options.instances;
+        return validateStreamAssemblies(
+            state.primitives,
+            state.instances,
+            state.assemblies,
+            state.assemblyParts,
+            state.assemblyBoneInfluences,
+            state.assemblyInstances,
+            reason);
+    }
+
+    if (!options.autoExtract || candidates.empty() || state.instances.empty()) {
+        return true;
+    }
+
+    const uint32_t minInstances = std::max(options.minAssemblyInstances, 2u);
+    const uint32_t minParts = std::max(options.minPartsPerAssembly, 1u);
+    const uint32_t maxParts = std::max(options.maxPartsPerAssembly, minParts);
+
+    auto quantizeScalar = [](float v) -> int32_t {
+        if (!std::isfinite(v) || std::abs(v) < 5e-5f) { return 0; }
+        return static_cast<int32_t>(std::lround(v * 10000.0f));
+    };
+
+    struct CanonicalPartKey {
+        uint32_t primitiveIndex = 0;
+        uint32_t materialIndex = 0;
+        std::array<int32_t, 12> quantizedRows{};
+        auto operator<=>(const CanonicalPartKey&) const = default;
+    };
+    struct CanonicalAssemblyKey {
+        uint32_t basePrimitiveIndex = kMeshletStreamAssemblyInvalidIndex;
+        uint32_t baseMaterialIndex = kMeshletStreamAssemblyInvalidIndex;
+        std::vector<CanonicalPartKey> parts;
+        auto operator<=>(const CanonicalAssemblyKey&) const = default;
+    };
+    struct CandidateOccurrence {
+        uint32_t candidateIndex = 0;
+        uint32_t basePrimitiveIndex = kMeshletStreamAssemblyInvalidIndex;
+        uint32_t baseMaterialIndex = kMeshletStreamAssemblyInvalidIndex;
+        std::vector<MeshletStreamAssemblyPartPlacement> placements;
+        float boundsCenterX = 0.0f;
+        float boundsCenterY = 0.0f;
+        float boundsCenterZ = 0.0f;
+        float boundsRadius = 0.0f;
+    };
+
+    std::map<CanonicalAssemblyKey, std::vector<CandidateOccurrence>> grouped;
+    for (uint32_t candIdx = 0u; candIdx < candidates.size(); ++candIdx) {
+        const AssemblyCandidateSubtree& cand = candidates[candIdx];
+        if (!cand.hasChildren || cand.subtreeInstanceEnd <= cand.subtreeInstanceBegin ||
+            cand.subtreeInstanceEnd > state.instances.size()) {
+            continue;
+        }
+        const uint32_t subCount = cand.subtreeInstanceEnd - cand.subtreeInstanceBegin;
+        const uint32_t ownCount = cand.ownInstanceEnd > cand.ownInstanceBegin
+            ? (cand.ownInstanceEnd - cand.ownInstanceBegin) : 0u;
+        const bool hasSingleOwnBase = (ownCount == 1u) &&
+            (cand.ownInstanceBegin == cand.subtreeInstanceBegin) &&
+            (subCount > 1u);
+        const uint32_t partCount = hasSingleOwnBase ? (subCount - 1u) : subCount;
+        if (partCount < minParts || partCount > maxParts) {
+            continue;
+        }
+        float4x4 invRoot;
+        if (!invertAffineMatrixForAssembly(cand.worldMatrix, invRoot)) {
+            continue;
+        }
+
+        CanonicalAssemblyKey key;
+        CandidateOccurrence occ;
+        occ.candidateIndex = candIdx;
+
+        uint32_t partBegin = cand.subtreeInstanceBegin;
+        Bounds localUnion;
+        if (hasSingleOwnBase) {
+            const MeshletStreamInstanceInfo& baseInst = state.instances[cand.ownInstanceBegin];
+            key.basePrimitiveIndex = baseInst.primitiveIndex;
+            key.baseMaterialIndex = baseInst.materialIndex;
+            occ.basePrimitiveIndex = baseInst.primitiveIndex;
+            occ.baseMaterialIndex = baseInst.materialIndex;
+            partBegin = cand.ownInstanceEnd;
+            if (baseInst.primitiveIndex < state.primitives.size() &&
+                state.primitives[baseInst.primitiveIndex].bounds.valid != 0u) {
+                localUnion.include(makeBounds(state.primitives[baseInst.primitiveIndex].bounds));
+            }
+        }
+
+        struct IndexedPart {
+            CanonicalPartKey key;
+            MeshletStreamAssemblyPartPlacement placement;
+        };
+        std::vector<IndexedPart> sortedParts;
+        sortedParts.reserve(partCount);
+
+        for (uint32_t instIdx = partBegin; instIdx < cand.subtreeInstanceEnd; ++instIdx) {
+            const MeshletStreamInstanceInfo& childInst = state.instances[instIdx];
+            float4x4 childWorld;
+            std::memcpy(childWorld.a, childInst.worldMatrix, sizeof(childWorld.a));
+            const float4x4 rel = invRoot * childWorld;
+
+            MeshletStreamAssemblyPartPlacement pl{};
+            pl.partPrimitiveIndex = childInst.primitiveIndex;
+            pl.materialOverrideIndex = childInst.materialIndex;
+            pl.boneInfluenceOffset = 0u;
+            pl.boneInfluenceCount = 0u;
+            storeRelativeMatrixToPartRows(rel, pl);
+            pl.flags = kMeshletStreamAssemblyPartFlagOrthogonalize;
+            if (childInst.primitiveIndex < state.primitives.size()) {
+                const MeshletStreamPrimitiveInfo& prim = state.primitives[childInst.primitiveIndex];
+                computeStreamPrimitiveLocalSphere(
+                    prim, pl.boundsCenterX, pl.boundsCenterY, pl.boundsCenterZ, pl.boundsRadius);
+                if (prim.bounds.valid != 0u) {
+                    const Bounds b = makeBounds(prim.bounds);
+                    for (uint32_t corner = 0u; corner < 8u; ++corner) {
+                        const float lx = (corner & 1u) ? b.max.x : b.min.x;
+                        const float ly = (corner & 2u) ? b.max.y : b.min.y;
+                        const float lz = (corner & 4u) ? b.max.z : b.min.z;
+                        const float ax = pl.localToAssemblyRow0[0] * lx + pl.localToAssemblyRow0[1] * ly +
+                            pl.localToAssemblyRow0[2] * lz + pl.localToAssemblyRow0[3];
+                        const float ay = pl.localToAssemblyRow1[0] * lx + pl.localToAssemblyRow1[1] * ly +
+                            pl.localToAssemblyRow1[2] * lz + pl.localToAssemblyRow1[3];
+                        const float az = pl.localToAssemblyRow2[0] * lx + pl.localToAssemblyRow2[1] * ly +
+                            pl.localToAssemblyRow2[2] * lz + pl.localToAssemblyRow2[3];
+                        localUnion.include(float3(ax, ay, az));
+                    }
+                }
+            }
+
+            CanonicalPartKey pKey;
+            pKey.primitiveIndex = childInst.primitiveIndex;
+            pKey.materialIndex = childInst.materialIndex;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                pKey.quantizedRows[k] = quantizeScalar(pl.localToAssemblyRow0[k]);
+                pKey.quantizedRows[4u + k] = quantizeScalar(pl.localToAssemblyRow1[k]);
+                pKey.quantizedRows[8u + k] = quantizeScalar(pl.localToAssemblyRow2[k]);
+            }
+            sortedParts.push_back({pKey, pl});
+        }
+
+        std::stable_sort(sortedParts.begin(), sortedParts.end(),
+            [](const IndexedPart& a, const IndexedPart& b) { return a.key < b.key; });
+        key.parts.reserve(sortedParts.size());
+        occ.placements.reserve(sortedParts.size());
+        for (const IndexedPart& ip : sortedParts) {
+            key.parts.push_back(ip.key);
+            occ.placements.push_back(ip.placement);
+        }
+        if (localUnion.valid) {
+            const float3 center = 0.5f * (localUnion.min + localUnion.max);
+            const float3 ext = 0.5f * (localUnion.max - localUnion.min);
+            occ.boundsCenterX = center.x;
+            occ.boundsCenterY = center.y;
+            occ.boundsCenterZ = center.z;
+            occ.boundsRadius = std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z);
+        }
+        grouped[std::move(key)].push_back(std::move(occ));
+    }
+
+    // Rank groups by total saved instance count descending so top-level assemblies claim before nested ones.
+    std::vector<const std::vector<CandidateOccurrence>*> ranked;
+    for (const auto& [_, occs] : grouped) {
+        if (occs.size() >= minInstances) {
+            ranked.push_back(&occs);
+        }
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [&](const auto* a, const auto* b) {
+        const uint64_t scoreA = uint64_t(a->size()) * uint64_t((*a)[0].placements.size() +
+            ((*a)[0].basePrimitiveIndex != kMeshletStreamAssemblyInvalidIndex ? 1u : 0u));
+        const uint64_t scoreB = uint64_t(b->size()) * uint64_t((*b)[0].placements.size() +
+            ((*b)[0].basePrimitiveIndex != kMeshletStreamAssemblyInvalidIndex ? 1u : 0u));
+        return scoreA > scoreB;
+    });
+
+    std::vector<uint8_t> claimedInstances(state.instances.size(), 0u);
+    for (const auto* occs : ranked) {
+        std::vector<const CandidateOccurrence*> available;
+        available.reserve(occs->size());
+        for (const CandidateOccurrence& occ : *occs) {
+            const AssemblyCandidateSubtree& cand = candidates[occ.candidateIndex];
+            bool overlap = false;
+            for (uint32_t i = cand.subtreeInstanceBegin; i < cand.subtreeInstanceEnd; ++i) {
+                if (claimedInstances[i] != 0u) { overlap = true; break; }
+            }
+            if (!overlap) {
+                available.push_back(&occ);
+            }
+        }
+        if (available.size() < minInstances) {
+            continue;
+        }
+
+        const CandidateOccurrence& proto = *available.front();
+        const uint32_t assemblyIndex = static_cast<uint32_t>(state.assemblies.size());
+        MeshletStreamAssemblyDescriptor desc{};
+        desc.basePrimitiveIndex = proto.basePrimitiveIndex;
+        desc.baseMaterialIndex = proto.baseMaterialIndex;
+        desc.partOffset = static_cast<uint32_t>(state.assemblyParts.size());
+        desc.partCount = static_cast<uint32_t>(proto.placements.size());
+        desc.boundsCenterX = proto.boundsCenterX;
+        desc.boundsCenterY = proto.boundsCenterY;
+        desc.boundsCenterZ = proto.boundsCenterZ;
+        desc.boundsRadius = proto.boundsRadius;
+        desc.coarseSwitchError = std::max(options.defaultCoarseSwitchError, 0.0f);
+        if (desc.basePrimitiveIndex != kMeshletStreamAssemblyInvalidIndex) {
+            desc.flags = kMeshletStreamAssemblyFlagKeepBaseWhenExpanded;
+        }
+        state.assemblies.push_back(desc);
+        state.assemblyParts.insert(state.assemblyParts.end(), proto.placements.begin(), proto.placements.end());
+
+        for (const CandidateOccurrence* occ : available) {
+            const AssemblyCandidateSubtree& cand = candidates[occ->candidateIndex];
+            for (uint32_t i = cand.subtreeInstanceBegin; i < cand.subtreeInstanceEnd; ++i) {
+                claimedInstances[i] = 1u;
+                state.instances[i].visible |= kMeshletStreamInstanceAssemblyOwned;
+            }
+            MeshletStreamAssemblyInstance asmInst{};
+            asmInst.assemblyIndex = assemblyIndex;
+            asmInst.templateInstanceIndex = cand.subtreeInstanceBegin;
+            asmInst.templateGpuSceneInstanceIndex = cand.subtreeInstanceBegin;
+            asmInst.flags = cand.visible ? kMeshletStreamAssemblyInstFlagVisible : 0u;
+            storeColumnMatrixToAssemblyInstance(cand.worldMatrix, asmInst);
+            state.assemblyInstances.push_back(asmInst);
+        }
+    }
+
+    return validateStreamAssemblies(
+        state.primitives,
+        state.instances,
+        state.assemblies,
+        state.assemblyParts,
+        state.assemblyBoneInfluences,
+        state.assemblyInstances,
+        reason);
+}
+
 bool finalizeStreamAssetBuild(std::ostream& stream, MeshletStreamBuildState& state, std::string& reason)
 {
     if (state.primitives.empty() || state.pages.empty()) {
@@ -1810,6 +2237,61 @@ bool finalizeStreamAssetBuild(std::ostream& stream, MeshletStreamBuildState& sta
     if (!writeArray(stream, state.sourceDependencyPaths)) {
         reason = "streamasset source dependency directory write failed";
         return false;
+    }
+
+    if (!state.assemblies.empty()) {
+        if (!validateStreamAssemblies(
+                state.primitives,
+                state.instances,
+                state.assemblies,
+                state.assemblyParts,
+                state.assemblyBoneInfluences,
+                state.assemblyInstances,
+                reason)) {
+            return false;
+        }
+        if (!alignStream(stream, kFileAlignment)) {
+            reason = "streamasset assembly directory alignment failed";
+            return false;
+        }
+        MeshletStreamAssemblyDirectoryFooter footer{};
+        std::memcpy(footer.magic, kMeshletStreamAssemblyFooterMagic.data(), kMeshletStreamAssemblyFooterMagic.size());
+        footer.version = kMeshletStreamAssemblyFooterVersion;
+        footer.sectionStartOffset = static_cast<uint64_t>(stream.tellp());
+
+        footer.assemblyOffset = static_cast<uint64_t>(stream.tellp());
+        footer.assemblyCount = static_cast<uint32_t>(state.assemblies.size());
+        if (!writeArray(stream, state.assemblies) || !alignStream(stream, kFileAlignment)) {
+            reason = "streamasset assembly descriptor directory write failed";
+            return false;
+        }
+
+        footer.partOffset = static_cast<uint64_t>(stream.tellp());
+        footer.partCount = static_cast<uint32_t>(state.assemblyParts.size());
+        if (!writeArray(stream, state.assemblyParts) || !alignStream(stream, kFileAlignment)) {
+            reason = "streamasset assembly part directory write failed";
+            return false;
+        }
+
+        footer.boneInfluenceOffset = static_cast<uint64_t>(stream.tellp());
+        footer.boneInfluenceCount = static_cast<uint32_t>(state.assemblyBoneInfluences.size());
+        if (!writeArray(stream, state.assemblyBoneInfluences) || !alignStream(stream, kFileAlignment)) {
+            reason = "streamasset assembly bone influence directory write failed";
+            return false;
+        }
+
+        footer.instanceOffset = static_cast<uint64_t>(stream.tellp());
+        footer.instanceCount = static_cast<uint32_t>(state.assemblyInstances.size());
+        if (!writeArray(stream, state.assemblyInstances) || !alignStream(stream, kFileAlignment)) {
+            reason = "streamasset assembly instance directory write failed";
+            return false;
+        }
+
+        footer.endMagic = kMeshletStreamAssemblyFooterEndMagic;
+        if (!writePod(stream, footer)) {
+            reason = "streamasset assembly directory footer write failed";
+            return false;
+        }
     }
 
     state.header.sourceDependencyCount = state.sourceDependencyCount;
@@ -4113,7 +4595,8 @@ bool appendStreamAssetInstancesFromGltf(
     const StreamglTFSource& source,
     int32_t sceneIndex,
     const std::unordered_map<uint64_t, uint32_t>& primitiveMap,
-    std::string& reason)
+    std::string& reason,
+    std::vector<AssemblyCandidateSubtree>* outAssemblyCandidates = nullptr)
 {
     const tinygltf::Model& model = source.model;
     if (!validGltfIndex(sceneIndex, model.scenes.size())) {
@@ -4135,6 +4618,7 @@ bool appendStreamAssetInstancesFromGltf(
             ? source.nodeVisibility[static_cast<size_t>(nodeIndex)]
             : readNodeVisibilityForStreamBuilder(node);
         const bool visible = parentVisible && nodeVisible;
+        const uint32_t subtreeBegin = static_cast<uint32_t>(state.instances.size());
         if (validGltfIndex(node.mesh, model.meshes.size())) {
             const tinygltf::Mesh& mesh = model.meshes[static_cast<size_t>(node.mesh)];
             for (size_t primitiveIndex = 0; primitiveIndex < mesh.primitives.size(); ++primitiveIndex) {
@@ -4155,16 +4639,29 @@ bool appendStreamAssetInstancesFromGltf(
                 instance.renderNodeIndex = renderNodeIndex++;
                 instance.primitiveIndex = streamPrimitiveIndex;
                 instance.materialIndex = static_cast<uint32_t>(std::max(gltfPrimitive.material, 0));
-                instance.visible = visible ? 1u : 0u;
+                instance.visible = visible ? kMeshletStreamInstanceVisible : 0u;
                 copyMatrix(worldMatrix, instance.worldMatrix);
                 state.instances.push_back(instance);
             }
         }
+        const uint32_t ownEnd = static_cast<uint32_t>(state.instances.size());
 
         for (const int32_t childIndex : node.children) {
             if (!traverseNode(childIndex, worldMatrix, visible)) {
                 return false;
             }
+        }
+        const uint32_t subtreeEnd = static_cast<uint32_t>(state.instances.size());
+        if (outAssemblyCandidates != nullptr && !node.children.empty() && subtreeEnd > subtreeBegin) {
+            outAssemblyCandidates->push_back(AssemblyCandidateSubtree{
+                .worldMatrix = worldMatrix,
+                .visible = visible,
+                .hasChildren = true,
+                .ownInstanceBegin = subtreeBegin,
+                .ownInstanceEnd = ownEnd,
+                .subtreeInstanceBegin = subtreeBegin,
+                .subtreeInstanceEnd = subtreeEnd,
+            });
         }
         return true;
     };
@@ -4493,6 +4990,10 @@ struct MeshletStreamAsset::Impl {
     std::vector<MeshletStreamPageInfo> devicePages;
     std::span<const uint64_t> pageOffsets;
     std::span<const char> sourceDependencyPaths;
+    std::span<const MeshletStreamAssemblyDescriptor> assemblies;
+    std::span<const MeshletStreamAssemblyPartPlacement> assemblyParts;
+    std::span<const MeshletStreamAssemblyBoneInfluence> assemblyBoneInfluences;
+    std::span<const MeshletStreamAssemblyInstance> assemblyInstances;
 };
 
 MeshletStreamAsset::MeshletStreamAsset() = default;
@@ -4665,6 +5166,46 @@ bool MeshletStreamAsset::open(const std::filesystem::path& path, std::string& re
     if (dependencyPathOffset != impl->sourceDependencyPaths.size()) {
         reason = "streamasset source dependency directory size is invalid";
         return false;
+    }
+
+    // Optional trailing Nanite Assembly directory (appended after sourceDependencyPaths).
+    const uint64_t dependencyEndOffset =
+        impl->header.sourceDependencyPathOffset + impl->header.sourceDependencyPathByteCount;
+    if (impl->dataSize >= dependencyEndOffset + sizeof(MeshletStreamAssemblyDirectoryFooter)) {
+        const uint64_t footerOffset = impl->dataSize - sizeof(MeshletStreamAssemblyDirectoryFooter);
+        MeshletStreamAssemblyDirectoryFooter footer{};
+        std::memcpy(&footer, impl->data + footerOffset, sizeof(footer));
+        if (std::memcmp(footer.magic, kMeshletStreamAssemblyFooterMagic.data(), kMeshletStreamAssemblyFooterMagic.size()) == 0 &&
+            footer.endMagic == kMeshletStreamAssemblyFooterEndMagic) {
+            if (footer.version != kMeshletStreamAssemblyFooterVersion ||
+                footer.sectionStartOffset < dependencyEndOffset ||
+                footer.sectionStartOffset > footerOffset ||
+                !rangeWithin<MeshletStreamAssemblyDescriptor>(footerOffset, footer.assemblyOffset, footer.assemblyCount) ||
+                !rangeWithin<MeshletStreamAssemblyPartPlacement>(footerOffset, footer.partOffset, footer.partCount) ||
+                !rangeWithin<MeshletStreamAssemblyBoneInfluence>(footerOffset, footer.boneInfluenceOffset, footer.boneInfluenceCount) ||
+                !rangeWithin<MeshletStreamAssemblyInstance>(footerOffset, footer.instanceOffset, footer.instanceCount) ||
+                footer.assemblyOffset < footer.sectionStartOffset ||
+                footer.partOffset < footer.sectionStartOffset ||
+                footer.boneInfluenceOffset < footer.sectionStartOffset ||
+                footer.instanceOffset < footer.sectionStartOffset) {
+                reason = "streamasset assembly directory footer is invalid or out of bounds";
+                return false;
+            }
+            impl->assemblies = makeSpan<MeshletStreamAssemblyDescriptor>(impl->data, footer.assemblyOffset, footer.assemblyCount);
+            impl->assemblyParts = makeSpan<MeshletStreamAssemblyPartPlacement>(impl->data, footer.partOffset, footer.partCount);
+            impl->assemblyBoneInfluences = makeSpan<MeshletStreamAssemblyBoneInfluence>(impl->data, footer.boneInfluenceOffset, footer.boneInfluenceCount);
+            impl->assemblyInstances = makeSpan<MeshletStreamAssemblyInstance>(impl->data, footer.instanceOffset, footer.instanceCount);
+            if (!validateStreamAssemblies(
+                    impl->primitives,
+                    impl->instances,
+                    impl->assemblies,
+                    impl->assemblyParts,
+                    impl->assemblyBoneInfluences,
+                    impl->assemblyInstances,
+                    reason)) {
+                return false;
+            }
+        }
     }
 
     for (uint32_t primitiveIndex = 0; primitiveIndex < impl->primitives.size(); ++primitiveIndex) {
@@ -4965,6 +5506,31 @@ uint32_t MeshletStreamAsset::pageCount() const
     return valid() ? impl_->header.pageCount : 0;
 }
 
+bool MeshletStreamAsset::hasAssemblies() const
+{
+    return valid() && !impl_->assemblies.empty();
+}
+
+uint32_t MeshletStreamAsset::assemblyCount() const
+{
+    return valid() ? static_cast<uint32_t>(impl_->assemblies.size()) : 0;
+}
+
+uint32_t MeshletStreamAsset::assemblyPartCount() const
+{
+    return valid() ? static_cast<uint32_t>(impl_->assemblyParts.size()) : 0;
+}
+
+uint32_t MeshletStreamAsset::assemblyBoneInfluenceCount() const
+{
+    return valid() ? static_cast<uint32_t>(impl_->assemblyBoneInfluences.size()) : 0;
+}
+
+uint32_t MeshletStreamAsset::assemblyInstanceCount() const
+{
+    return valid() ? static_cast<uint32_t>(impl_->assemblyInstances.size()) : 0;
+}
+
 uint32_t MeshletStreamAsset::maxPagePayloadBytes() const
 {
     return valid() ? impl_->header.maxPagePayloadBytes : 0;
@@ -5075,6 +5641,26 @@ std::span<const uint8_t> MeshletStreamAsset::pagePayload(uint32_t pageIndex) con
     return std::span<const uint8_t>(
         impl_->data + page.payloadOffset,
         static_cast<size_t>(page.payloadSize));
+}
+
+std::span<const MeshletStreamAssemblyDescriptor> MeshletStreamAsset::assemblies() const
+{
+    return valid() ? impl_->assemblies : std::span<const MeshletStreamAssemblyDescriptor>{};
+}
+
+std::span<const MeshletStreamAssemblyPartPlacement> MeshletStreamAsset::assemblyParts() const
+{
+    return valid() ? impl_->assemblyParts : std::span<const MeshletStreamAssemblyPartPlacement>{};
+}
+
+std::span<const MeshletStreamAssemblyBoneInfluence> MeshletStreamAsset::assemblyBoneInfluences() const
+{
+    return valid() ? impl_->assemblyBoneInfluences : std::span<const MeshletStreamAssemblyBoneInfluence>{};
+}
+
+std::span<const MeshletStreamAssemblyInstance> MeshletStreamAsset::assemblyInstances() const
+{
+    return valid() ? impl_->assemblyInstances : std::span<const MeshletStreamAssemblyInstance>{};
 }
 
 bool MeshletStreamAsset::compactShadingForDevice(std::string& reason)
@@ -5439,24 +6025,87 @@ bool buildMeshletStreamAsset(const MeshletStreamAssetBuildDesc& desc, std::strin
     }
 
     const Scene& instanceScene = desc.instanceScene ? *desc.instanceScene : *desc.scene;
-    for (size_t renderNodeIndex = 0; renderNodeIndex < instanceScene.renderNodes().size(); ++renderNodeIndex) {
-        const RenderNode& renderNode = instanceScene.renderNodes()[renderNodeIndex];
-        if (renderNode.renderPrimitiveIndex < 0 ||
-            static_cast<size_t>(renderNode.renderPrimitiveIndex) >= primitiveMap.size()) {
-            continue;
+    std::vector<AssemblyCandidateSubtree> sceneAssemblyCandidates;
+    if (desc.assemblyOptions.autoExtract && desc.assemblyOptions.assemblies.empty() &&
+        !instanceScene.nodes().empty()) {
+        // Group renderNode indices per SceneNode and traverse DFS so each subtree maps
+        // to a contiguous range of state.instances.
+        std::vector<std::vector<uint32_t>> nodeRenderNodes(instanceScene.nodes().size());
+        for (size_t rni = 0; rni < instanceScene.renderNodes().size(); ++rni) {
+            const RenderNode& rn = instanceScene.renderNodes()[rni];
+            if (rn.nodeIndex >= 0 && static_cast<size_t>(rn.nodeIndex) < nodeRenderNodes.size()) {
+                nodeRenderNodes[static_cast<size_t>(rn.nodeIndex)].push_back(static_cast<uint32_t>(rni));
+            }
         }
-        const int32_t primitiveIndex = primitiveMap[static_cast<size_t>(renderNode.renderPrimitiveIndex)];
-        if (primitiveIndex < 0) {
-            continue;
+        std::vector<uint8_t> visitedNodes(instanceScene.nodes().size(), 0u);
+        std::function<void(int32_t)> traverseSceneNode = [&](int32_t nodeIdx) {
+            if (nodeIdx < 0 || static_cast<size_t>(nodeIdx) >= instanceScene.nodes().size() ||
+                visitedNodes[static_cast<size_t>(nodeIdx)] != 0u) {
+                return;
+            }
+            visitedNodes[static_cast<size_t>(nodeIdx)] = 1u;
+            const SceneNode& snode = instanceScene.nodes()[static_cast<size_t>(nodeIdx)];
+            const uint32_t subBegin = static_cast<uint32_t>(state.instances.size());
+            for (uint32_t rni : nodeRenderNodes[static_cast<size_t>(nodeIdx)]) {
+                const RenderNode& renderNode = instanceScene.renderNodes()[rni];
+                if (renderNode.renderPrimitiveIndex < 0 ||
+                    static_cast<size_t>(renderNode.renderPrimitiveIndex) >= primitiveMap.size()) {
+                    continue;
+                }
+                const int32_t primitiveIndex = primitiveMap[static_cast<size_t>(renderNode.renderPrimitiveIndex)];
+                if (primitiveIndex < 0) { continue; }
+                MeshletStreamInstanceInfo instance;
+                instance.renderNodeIndex = rni;
+                instance.primitiveIndex = static_cast<uint32_t>(primitiveIndex);
+                instance.materialIndex = static_cast<uint32_t>(std::max(renderNode.materialIndex, 0));
+                instance.visible = renderNode.visible ? kMeshletStreamInstanceVisible : 0u;
+                copyMatrix(renderNode.worldMatrix, instance.worldMatrix);
+                state.instances.push_back(instance);
+            }
+            const uint32_t ownEnd = static_cast<uint32_t>(state.instances.size());
+            for (int32_t childIdx : snode.children) {
+                traverseSceneNode(childIdx);
+            }
+            const uint32_t subEnd = static_cast<uint32_t>(state.instances.size());
+            if (!snode.children.empty() && subEnd > subBegin) {
+                sceneAssemblyCandidates.push_back(AssemblyCandidateSubtree{
+                    .worldMatrix = snode.worldMatrix,
+                    .visible = true,
+                    .hasChildren = true,
+                    .ownInstanceBegin = subBegin,
+                    .ownInstanceEnd = ownEnd,
+                    .subtreeInstanceBegin = subBegin,
+                    .subtreeInstanceEnd = subEnd,
+                });
+            }
+        };
+        for (int32_t rootIdx : instanceScene.rootNodeIndices()) {
+            traverseSceneNode(rootIdx);
         }
+    } else {
+        for (size_t renderNodeIndex = 0; renderNodeIndex < instanceScene.renderNodes().size(); ++renderNodeIndex) {
+            const RenderNode& renderNode = instanceScene.renderNodes()[renderNodeIndex];
+            if (renderNode.renderPrimitiveIndex < 0 ||
+                static_cast<size_t>(renderNode.renderPrimitiveIndex) >= primitiveMap.size()) {
+                continue;
+            }
+            const int32_t primitiveIndex = primitiveMap[static_cast<size_t>(renderNode.renderPrimitiveIndex)];
+            if (primitiveIndex < 0) {
+                continue;
+            }
 
-        MeshletStreamInstanceInfo instance;
-        instance.renderNodeIndex = static_cast<uint32_t>(renderNodeIndex);
-        instance.primitiveIndex = static_cast<uint32_t>(primitiveIndex);
-        instance.materialIndex = static_cast<uint32_t>(std::max(renderNode.materialIndex, 0));
-        instance.visible = renderNode.visible ? 1u : 0u;
-        copyMatrix(renderNode.worldMatrix, instance.worldMatrix);
-        state.instances.push_back(instance);
+            MeshletStreamInstanceInfo instance;
+            instance.renderNodeIndex = static_cast<uint32_t>(renderNodeIndex);
+            instance.primitiveIndex = static_cast<uint32_t>(primitiveIndex);
+            instance.materialIndex = static_cast<uint32_t>(std::max(renderNode.materialIndex, 0));
+            instance.visible = renderNode.visible ? kMeshletStreamInstanceVisible : 0u;
+            copyMatrix(renderNode.worldMatrix, instance.worldMatrix);
+            state.instances.push_back(instance);
+        }
+    }
+
+    if (!applyStreamAssemblyCookOptions(state, sceneAssemblyCandidates, desc.assemblyOptions, reason)) {
+        return false;
     }
 
     if (sourceDependencyFingerprintFor(desc.sourcePath, externalBufferUris) !=
@@ -5522,8 +6171,12 @@ bool buildMeshletStreamAssetOffline(const MeshletStreamAssetOfflineBuildDesc& de
     {
         MeshletStreamAsset existingAsset;
         std::string existingReason;
+        const bool assembliesRequested =
+            desc.assemblyOptions.autoExtract || !desc.assemblyOptions.assemblies.empty();
         if (existingAsset.open(outputPath, existingReason) &&
-            existingAsset.isCurrentForSource(desc.sourcePath)) {
+            existingAsset.isCurrentForSource(desc.sourcePath) &&
+            (!assembliesRequested || existingAsset.hasAssemblies()) &&
+            (assembliesRequested || !existingAsset.hasAssemblies())) {
             bool compressionMatches = true;
             for (const MeshletStreamPageInfo& page : existingAsset.pages()) {
                 if (page.compressionMode != static_cast<uint32_t>(desc.compressionMode)) {
@@ -5601,7 +6254,17 @@ bool buildMeshletStreamAssetOffline(const MeshletStreamAssetOfflineBuildDesc& de
         reason = "streamasset offline build paused after geometry budget; rerun the same build to resume";
         return false;
     }
-    if (!appendStreamAssetInstancesFromGltf(state, source, sceneIndex, primitiveMap, reason)) {
+    std::vector<AssemblyCandidateSubtree> gltfAssemblyCandidates;
+    if (!appendStreamAssetInstancesFromGltf(
+            state,
+            source,
+            sceneIndex,
+            primitiveMap,
+            reason,
+            desc.assemblyOptions.autoExtract ? &gltfAssemblyCandidates : nullptr)) {
+        return false;
+    }
+    if (!applyStreamAssemblyCookOptions(state, gltfAssemblyCandidates, desc.assemblyOptions, reason)) {
         return false;
     }
 
@@ -5745,6 +6408,36 @@ bool transcodeMeshletStreamAsset(const std::filesystem::path& sourcePath,
     output.write(reinterpret_cast<const char*>(pages.data()), pages.size() * sizeof(pages[0]));
     header.pageOffsetTableOffset = alignOutput();
     output.write(reinterpret_cast<const char*>(offsets.data()), offsets.size() * sizeof(offsets[0]));
+    if (asset.hasAssemblies()) {
+        MeshletStreamAssemblyDirectoryFooter footer{};
+        std::memcpy(footer.magic, kMeshletStreamAssemblyFooterMagic.data(), kMeshletStreamAssemblyFooterMagic.size());
+        footer.version = kMeshletStreamAssemblyFooterVersion;
+        footer.sectionStartOffset = alignOutput();
+
+        const auto assemblies = asset.assemblies();
+        footer.assemblyOffset = footer.sectionStartOffset;
+        footer.assemblyCount = static_cast<uint32_t>(assemblies.size());
+        output.write(reinterpret_cast<const char*>(assemblies.data()), assemblies.size_bytes());
+
+        const auto parts = asset.assemblyParts();
+        footer.partOffset = alignOutput();
+        footer.partCount = static_cast<uint32_t>(parts.size());
+        output.write(reinterpret_cast<const char*>(parts.data()), parts.size_bytes());
+
+        const auto influences = asset.assemblyBoneInfluences();
+        footer.boneInfluenceOffset = alignOutput();
+        footer.boneInfluenceCount = static_cast<uint32_t>(influences.size());
+        output.write(reinterpret_cast<const char*>(influences.data()), influences.size_bytes());
+
+        const auto asmInstances = asset.assemblyInstances();
+        footer.instanceOffset = alignOutput();
+        footer.instanceCount = static_cast<uint32_t>(asmInstances.size());
+        output.write(reinterpret_cast<const char*>(asmInstances.data()), asmInstances.size_bytes());
+
+        (void)alignOutput();
+        footer.endMagic = kMeshletStreamAssemblyFooterEndMagic;
+        output.write(reinterpret_cast<const char*>(&footer), sizeof(footer));
+    }
     header.fileSize = uint64_t(output.tellp());
     output.seekp(0);
     output.write(reinterpret_cast<const char*>(&header), sizeof(header));

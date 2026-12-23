@@ -734,5 +734,292 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamAssemblyCoarseProxyLODSwitchTest);
 
+// Phase 2 end-to-end GPU test: cooks a multi-tree hierarchical glTF via offline
+// automatic Assembly extraction into .meshstream.bin and renders it with ZERO
+// manual StreamAssemblyRuntime setup, verifying StreamerSubsystem auto-hydration,
+// GPU expansion stats, standalone static mesh coexistence, and visual parity vs
+// a standard non-Assembly cook.
+class StreamAssemblyCookedGLTFAutoRenderTest final : public RHITest
+{
+public:
+    StreamAssemblyCookedGLTFAutoRenderTest()
+    {
+        name = "stream_assembly_cooked_gltf_auto_render";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+        constexpr uint32_t kTrees = 6u;
+        constexpr uint32_t kBranchesPerTree = 6u;
+
+        const auto testDir = context.outputDirectory / "stream_assembly_cooked_auto";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        // Write a hierarchical glTF: 6 identical trees (Trunk root + 6 Branch children) + 1 standalone Boulder.
+        std::vector<uint8_t> bin;
+        struct QuadBuf { size_t posOff, posBytes, normOff, normBytes, idxOff, idxBytes; float mn[3], mx[3]; };
+        auto addQuad = [&](float w, float h) -> QuadBuf {
+            const float hw = w * 0.5f;
+            const float pos[12] = {-hw, 0.0f, 0.0f, hw, 0.0f, 0.0f, hw, h, 0.0f, -hw, h, 0.0f};
+            const float norm[12] = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+            const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+            auto append = [&](const void* p, size_t n) {
+                while (bin.size() & 3u) { bin.push_back(0u); }
+                const size_t off = bin.size();
+                const auto* b = static_cast<const uint8_t*>(p);
+                bin.insert(bin.end(), b, b + n);
+                return off;
+            };
+            QuadBuf q{};
+            q.posOff = append(pos, sizeof(pos)); q.posBytes = sizeof(pos);
+            q.normOff = append(norm, sizeof(norm)); q.normBytes = sizeof(norm);
+            q.idxOff = append(idx, sizeof(idx)); q.idxBytes = sizeof(idx);
+            q.mn[0] = -hw; q.mn[1] = 0.0f; q.mn[2] = 0.0f;
+            q.mx[0] = hw; q.mx[1] = h; q.mx[2] = 0.0f;
+            return q;
+        };
+        const QuadBuf trunk = addQuad(0.28f, 1.35f);
+        const QuadBuf branch = addQuad(0.46f, 0.42f);
+        const QuadBuf boulder = addQuad(0.75f, 0.55f);
+
+        const auto binPath = testDir / "CookedForest.bin";
+        {
+            std::ofstream out(binPath, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+        }
+        std::ostringstream nodesJson, rootNodesJson;
+        uint32_t nextNode = 0u;
+        bool firstNode = true;
+        auto pushNode = [&](const std::string& body) -> uint32_t {
+            if (!firstNode) { nodesJson << ",\n"; }
+            firstNode = false;
+            nodesJson << "    " << body;
+            return nextNode++;
+        };
+        for (uint32_t t = 0u; t < kTrees; ++t) {
+            const uint32_t rootIdx = nextNode;
+            if (t > 0u) { rootNodesJson << ", "; }
+            rootNodesJson << rootIdx;
+            std::ostringstream children;
+            for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+                if (b > 0u) { children << ", "; }
+                children << (rootIdx + 1u + b);
+            }
+            const float tx = (float(t % 3u) - 1.0f) * 1.65f;
+            const float ty = -0.55f + float(t / 3u) * 0.35f;
+            const float tz = -float(t / 3u) * 1.25f;
+            pushNode("{\"name\":\"Tree_" + std::to_string(t) + "\",\"mesh\":0,\"translation\":[" +
+                std::to_string(tx) + "," + std::to_string(ty) + "," + std::to_string(tz) +
+                "],\"children\":[" + children.str() + "]}");
+            for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+                const float bx = (b & 1u) ? 0.34f : -0.34f;
+                const float by = 0.25f + float(b) * 0.18f;
+                const float bz = (b & 2u) ? 0.08f : -0.08f;
+                pushNode("{\"name\":\"Branch_" + std::to_string(t) + "_" + std::to_string(b) +
+                    "\",\"mesh\":1,\"translation\":[" + std::to_string(bx) + "," + std::to_string(by) + "," +
+                    std::to_string(bz) + "]}");
+            }
+        }
+        const uint32_t boulderNode = pushNode("{\"name\":\"Boulder_0\",\"mesh\":2,\"translation\":[0.0,-1.05,0.6]}");
+        rootNodesJson << ", " << boulderNode;
+
+        const auto gltfPath = testDir / "CookedForest.gltf";
+        {
+            std::ofstream out(gltfPath, std::ios::binary | std::ios::trunc);
+            out << "{\n"
+                << "  \"asset\": {\"version\": \"2.0\"},\n"
+                << "  \"scene\": 0,\n"
+                << "  \"scenes\": [{\"nodes\": [" << rootNodesJson.str() << "]}],\n"
+                << "  \"nodes\": [\n" << nodesJson.str() << "\n  ],\n"
+                << "  \"materials\": [\n"
+                << "    {\"name\":\"Bark\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.55,0.32,0.18,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.75}},\n"
+                << "    {\"name\":\"Foliage\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.12,0.82,0.18,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.55}},\n"
+                << "    {\"name\":\"Rock\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.25,0.35,0.82,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.7}}\n"
+                << "  ],\n"
+                << "  \"meshes\": [\n"
+                << "    {\"name\":\"Trunk\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0}]},\n"
+                << "    {\"name\":\"Branch\",\"primitives\":[{\"attributes\":{\"POSITION\":3,\"NORMAL\":4},\"indices\":5,\"material\":1}]},\n"
+                << "    {\"name\":\"Boulder\",\"primitives\":[{\"attributes\":{\"POSITION\":6,\"NORMAL\":7},\"indices\":8,\"material\":2}]}\n"
+                << "  ],\n"
+                << "  \"buffers\": [{\"uri\":\"CookedForest.bin\",\"byteLength\":" << bin.size() << "}],\n"
+                << "  \"bufferViews\": [\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << trunk.posOff << ",\"byteLength\":" << trunk.posBytes << "},\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << trunk.normOff << ",\"byteLength\":" << trunk.normBytes << "},\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << trunk.idxOff << ",\"byteLength\":" << trunk.idxBytes << "},\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << branch.posOff << ",\"byteLength\":" << branch.posBytes << "},\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << branch.normOff << ",\"byteLength\":" << branch.normBytes << "},\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << branch.idxOff << ",\"byteLength\":" << branch.idxBytes << "},\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << boulder.posOff << ",\"byteLength\":" << boulder.posBytes << "},\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << boulder.normOff << ",\"byteLength\":" << boulder.normBytes << "},\n"
+                << "    {\"buffer\":0,\"byteOffset\":" << boulder.idxOff << ",\"byteLength\":" << boulder.idxBytes << "}\n"
+                << "  ],\n"
+                << "  \"accessors\": [\n"
+                << "    {\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << trunk.mn[0] << "," << trunk.mn[1] << "," << trunk.mn[2] << "],\"max\":[" << trunk.mx[0] << "," << trunk.mx[1] << "," << trunk.mx[2] << "]},\n"
+                << "    {\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+                << "    {\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},\n"
+                << "    {\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << branch.mn[0] << "," << branch.mn[1] << "," << branch.mn[2] << "],\"max\":[" << branch.mx[0] << "," << branch.mx[1] << "," << branch.mx[2] << "]},\n"
+                << "    {\"bufferView\":4,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+                << "    {\"bufferView\":5,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},\n"
+                << "    {\"bufferView\":6,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << boulder.mn[0] << "," << boulder.mn[1] << "," << boulder.mn[2] << "],\"max\":[" << boulder.mx[0] << "," << boulder.mx[1] << "," << boulder.mx[2] << "]},\n"
+                << "    {\"bufferView\":7,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+                << "    {\"bufferView\":8,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}\n"
+                << "  ]\n"
+                << "}\n";
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 0.6, 5.8}},
+            {"center", {0.0, 0.3, -0.4}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 45.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+        };
+        auto buildGraph = [&]() -> RenderGraph {
+            RenderGraph graph;
+            graph.setViewProperties({
+                {"camera", camera},
+                {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+                {"temporalJitter", false},
+            });
+            (void)graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()}, {"camera", camera},
+                {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                {"enableClusterRtx", false}, {"enableClas", false}});
+            (void)graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()}, {"bsdf", "openpbr"},
+                {"outputLinear", true}, {"samples", 1}, {"materialBinning", true},
+                {"debugDisableShadows", true}, {"debugView", "final"}});
+            (void)graph.addEdge("VBuffer.visibility", "Deferred.visibility");
+            (void)graph.addEdge("VBuffer.depth", "Deferred.depth");
+            (void)graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo");
+            (void)graph.addEdge("VBuffer.domain", "Deferred.domain");
+            (void)graph.markOutput("Deferred.color");
+            return graph;
+        };
+
+        auto configureLighting = [](RenderGraphPreviewRenderer& preview) {
+            scene::LightingSettings lighting;
+            lighting.autoExposure.enabled = false;
+            lighting.exposureEV100 = 0.0f;
+            environment::WorldEnvironment world;
+            world.sun.enabled = true;
+            world.sun.direction = {0.25f, -0.45f, -0.85f};
+            world.sun.color = {1.0f, 1.0f, 1.0f};
+            world.sun.illuminance = 3.5f;
+            preview.setEnvironment({.enabled = false});
+            (void)preview.setLighting(lighting);
+            (void)preview.setWorldEnvironment(world);
+        };
+
+        const auto streamAssetPath = scene::meshletStreamAssetPathFor(gltfPath);
+        std::filesystem::remove(streamAssetPath, dirErr);
+
+        // Pass 1: Standard non-Assembly reference render (static instancing).
+        scene::SceneDocument refDoc;
+        if (!refDoc.load(gltfPath) || !refDoc.documentWarning().empty()) {
+            return RHITestResult::fail("Reference scene load failed: " + refDoc.documentWarning());
+        }
+        std::vector<uint32_t> refPixels;
+        {
+            RenderGraph graph = buildGraph();
+            RenderGraphPreviewRenderer preview;
+            preview.bindRuntimeScene(&refDoc);
+            configureLighting(preview);
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+                return RHITestResult::fail("Failed to initialize reference preview");
+            }
+            if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+                if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+                return RHITestResult::fail("Reference render failed: " + preview.lastLog());
+            }
+            refPixels = preview.pixels();
+        }
+
+        // Pass 2: Cook .meshstream.bin offline with automatic Nanite Assembly extraction.
+        std::filesystem::remove(streamAssetPath, dirErr);
+        std::string cookReason;
+        if (!scene::buildMeshletStreamAssetOffline({
+                .sourcePath = gltfPath,
+                .outputPath = streamAssetPath,
+                .assemblyOptions = {.autoExtract = true, .minAssemblyInstances = 2, .minPartsPerAssembly = 2}},
+                cookReason)) {
+            return RHITestResult::fail("Offline Assembly cook failed: " + cookReason);
+        }
+        {
+            scene::MeshletStreamAsset checkAsset;
+            if (!checkAsset.open(streamAssetPath, cookReason) || !checkAsset.hasAssemblies() ||
+                checkAsset.assemblyCount() != 1u || checkAsset.assemblyPartCount() != kBranchesPerTree ||
+                checkAsset.assemblyInstanceCount() != kTrees) {
+                return RHITestResult::fail("Cooked .meshstream.bin missing expected Assembly directory: " + cookReason);
+            }
+        }
+
+        // Pass 3: Render with ZERO manual StreamAssemblyRuntime calls — load stream metadata and let
+        // StreamerSubsystem auto-hydrate the baked Nanite Assemblies directly from .meshstream.bin!
+        scene::SceneDocument asmDoc;
+        if (!asmDoc.loadStreamMetadata(gltfPath) || !asmDoc.documentWarning().empty()) {
+            return RHITestResult::fail("Assembly stream-metadata load failed: " + asmDoc.lastLoadResult().error);
+        }
+        std::vector<uint32_t> asmPixels;
+        StreamAssemblyExpandStats stats{};
+        {
+            RenderGraph graph = buildGraph();
+            RenderGraphPreviewRenderer preview;
+            preview.bindRuntimeScene(&asmDoc);
+            configureLighting(preview);
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+                return RHITestResult::fail("Failed to initialize auto-hydrated Assembly preview");
+            }
+            if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+                if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+                return RHITestResult::fail("Auto-hydrated Assembly render failed: " + preview.lastLog());
+            }
+            asmPixels = preview.pixels();
+
+            auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+            auto streamRuntime = streamer ? streamer->activeStreamForScene(&asmDoc) : nullptr;
+            if (!streamer || !streamRuntime) {
+                return RHITestResult::fail("Missing StreamerSubsystem or active stream runtime");
+            }
+            if (!streamer->sceneStreamAssemblyView(&asmDoc).valid()) {
+                return RHITestResult::fail("StreamerSubsystem did not auto-hydrate baked Nanite Assemblies");
+            }
+            Buffer* statsBuf = streamRuntime->assemblyStatsBuffer();
+            if (statsBuf == nullptr) { return RHITestResult::fail("Missing assemblyStatsBuffer()"); }
+            if (auto r = readAssemblyExpandStats(*preview.device(), *statsBuf, stats); !r) {
+                return RHITestResult::fail("Failed to read StreamAssemblyExpandStats");
+            }
+        }
+
+        if (stats.visibleAssemblies != kTrees || stats.expandedParts != kTrees * kBranchesPerTree ||
+            stats.overflowGroups != 0u || stats.overflowTransforms != 0u) {
+            return RHITestResult::fail("Unexpected auto-hydrated Assembly GPU stats: visible=" +
+                std::to_string(stats.visibleAssemblies) + " expandedParts=" +
+                std::to_string(stats.expandedParts) + " ovGrp=" + std::to_string(stats.overflowGroups));
+        }
+
+        const size_t diffVsRef = countAssemblyDiffPixels(refPixels, asmPixels, 4);
+        if (diffVsRef > 128u) {
+            return RHITestResult::fail("Auto-hydrated Nanite Assembly render diverged from static reference: diffVsRef=" +
+                std::to_string(diffVsRef));
+        }
+
+        return RHITestResult::pass(
+            "Cooked glTF auto-hydrated Nanite Assemblies matched static reference: visible=" +
+            std::to_string(stats.visibleAssemblies) + " expandedParts=" +
+            std::to_string(stats.expandedParts) + " diffVsRef=" + std::to_string(diffVsRef));
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamAssemblyCookedGLTFAutoRenderTest);
+
 } // namespace
 } // namespace metallic::tests

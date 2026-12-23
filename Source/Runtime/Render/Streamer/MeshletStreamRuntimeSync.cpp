@@ -75,7 +75,8 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
         // The cook owns shared geometry; the runtime node owns the binding.
         // Composed scenes rebase material indices independently of the cache.
         gpuInstance.materialIndex = static_cast<uint32_t>(std::max(renderNode.materialIndex, 0));
-        gpuInstance.visible = renderNode.visible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0) ? 1u : 0u;
+        const bool assemblyOwned = (instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u;
+        gpuInstance.visible = !assemblyOwned && renderNode.visible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0) ? 1u : 0u;
         gpuInstance.gpuSceneInstanceIndex = index < gpuSceneInstanceMapping_.size()
             ? gpuSceneInstanceMapping_[index]
             : kMeshletStreamInvalidClusterIndex;
@@ -161,7 +162,8 @@ Result<> MeshletStreamRuntime::updateDynamicInstanceTransforms(
                 continue;
             }
             MeshletStreamGPUInstance& gpuInst = gpuInstances[idx];
-            const uint32_t newVis = (ov.visible && (regionCount_ == 0 || publishedRegionInstances_[idx] != 0)) ? 1u : 0u;
+            const bool assemblyOwned = (inst.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u;
+            const uint32_t newVis = (!assemblyOwned && ov.visible && (regionCount_ == 0 || publishedRegionInstances_[idx] != 0)) ? 1u : 0u;
             if (gpuInst.visible != newVis) {
                 gpuInst.visible = newVis;
                 visibilityChanged = true;

@@ -4,6 +4,7 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
+#include "Runtime/Render/StreamAssembly.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 
 #include <algorithm>
@@ -271,6 +272,11 @@ void StreamerSubsystem::shutdown()
     completedRequestUploadedBytes_ = 0;
     loadStageTimings_ = {};
     lastInitialLoadProgress_ = {};
+    sceneSkinningViews_.clear();
+    sceneAssemblyViews_.clear();
+    bakedSceneAssemblies_.clear();
+    bakedSceneAssemblyOwners_.clear();
+    sceneStreams_.clear();
     streams_.clear();
     debugStreamIds_.clear();
     debugFrameStreams_.clear();
@@ -397,8 +403,10 @@ Result<> StreamerSubsystem::prepareScene(const SceneStreamingRequirements& requi
                     // not comparable. Source dependencies and the structural
                     // revision above establish that metadata retains source topology.
                     if (compatible && !scene->hasStreamGeometry()) {
-                        compatible = asset.primitives()[instance.primitiveIndex].renderPrimitiveIndex ==
-                            uint32_t(scene->renderNodes()[instance.renderNodeIndex].renderPrimitiveIndex);
+                        const uint32_t assetPrim = asset.primitives()[instance.primitiveIndex].renderPrimitiveIndex;
+                        const uint32_t scenePrim = uint32_t(scene->renderNodes()[instance.renderNodeIndex].renderPrimitiveIndex);
+                        compatible = (assetPrim == scenePrim) ||
+                            (asset.hasAssemblies() && asset.primitiveCount() <= scene->renderPrimitives().size());
                     }
                 }
             }
@@ -526,6 +534,29 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         preparePhase.next("Stream GPUScene mapping sync");
         auto result = stream.syncGPUSceneInstanceMapping(mapping, prepareWork);
         if (!result) { log = "Failed to sync GPUScene instance mapping"; return result; }
+        if (scene != nullptr && stream.asset().hasAssemblies()) {
+            auto& baked = bakedSceneAssemblies_[scene];
+            const MeshletStreamRuntime*& owner = bakedSceneAssemblyOwners_[scene];
+            if (!baked || owner != &stream) {
+                auto hydrated = std::make_shared<StreamAssemblyRuntime>();
+                std::string asmLog;
+                if (auto asmResult = hydrated->loadFromAsset(*device_, stream.asset(), mapping, asmLog); !asmResult) {
+                    log = "Failed to hydrate baked Nanite Assemblies: " + asmLog;
+                    return asmResult;
+                }
+                baked = std::move(hydrated);
+                owner = &stream;
+            } else {
+                std::string asmLog;
+                if (auto asmResult = baked->updateTemplateGpuSceneMapping(mapping, asmLog); !asmResult) {
+                    log = "Failed to update baked Nanite Assembly mapping: " + asmLog;
+                    return asmResult;
+                }
+            }
+            if (sceneAssemblyViews_.find(scene) == sceneAssemblyViews_.end()) {
+                stream.setStreamAssemblyView(baked->bindingView());
+            }
+        }
         preparePhase.next("Stream GPUScene binding");
         Buffer* gpuSceneInstances = gpuScene->globalBufferViews().instances.buffer;
         preparePhase.work("descriptorBindings", gpuSceneInstances != nullptr ? 1u : 0u);
@@ -580,6 +611,9 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
             if (const auto found = sceneAssemblyViews_.find(prepared.sourceScene);
                 found != sceneAssemblyViews_.end()) {
                 prepared.geometry->setStreamAssemblyView(found->second);
+            } else if (const auto baked = bakedSceneAssemblies_.find(prepared.sourceScene);
+                baked != bakedSceneAssemblies_.end() && baked->second) {
+                prepared.geometry->setStreamAssemblyView(baked->second->bindingView());
             }
         }
         // Scene begin precedes describeSceneView; allocation settings come from
@@ -1201,6 +1235,10 @@ StreamAssemblyBindingView StreamerSubsystem::sceneStreamAssemblyView(const scene
     if (scene == nullptr) { return {}; }
     if (const auto found = sceneAssemblyViews_.find(scene); found != sceneAssemblyViews_.end()) {
         return found->second;
+    }
+    if (const auto baked = bakedSceneAssemblies_.find(scene);
+        baked != bakedSceneAssemblies_.end() && baked->second) {
+        return baked->second->bindingView();
     }
     return {};
 }

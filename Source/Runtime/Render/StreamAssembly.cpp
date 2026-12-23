@@ -1,10 +1,21 @@
 #include "Runtime/Render/StreamAssembly.h"
+#include "Runtime/Scene/MeshletStreamAsset.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
 namespace metallic::render {
+
+static_assert(sizeof(scene::MeshletStreamAssemblyDescriptor) == sizeof(StreamAssemblyDescriptor));
+static_assert(sizeof(scene::MeshletStreamAssemblyPartPlacement) == sizeof(StreamAssemblyPartPlacement));
+static_assert(sizeof(scene::MeshletStreamAssemblyBoneInfluence) == sizeof(StreamAssemblyBoneInfluence));
+static_assert(sizeof(scene::MeshletStreamAssemblyInstance) == sizeof(StreamAssemblyInstance));
+static_assert(offsetof(scene::MeshletStreamAssemblyDescriptor, coarseSwitchError) == offsetof(StreamAssemblyDescriptor, coarseSwitchError));
+static_assert(offsetof(scene::MeshletStreamAssemblyPartPlacement, localToAssemblyRow0) == offsetof(StreamAssemblyPartPlacement, localToAssemblyRow0));
+static_assert(offsetof(scene::MeshletStreamAssemblyPartPlacement, boundsRadius) == offsetof(StreamAssemblyPartPlacement, boundsRadius));
+static_assert(offsetof(scene::MeshletStreamAssemblyInstance, currWorld0) == offsetof(StreamAssemblyInstance, currWorld0));
+static_assert(offsetof(scene::MeshletStreamAssemblyInstance, prevWorld0) == offsetof(StreamAssemblyInstance, prevWorld0));
 namespace {
 
 Result<> writeAssemblyHostBuffer(Buffer& buffer, const void* data, uint64_t byteSize, std::string& log)
@@ -275,6 +286,85 @@ Result<> StreamAssemblyRuntime::upload(std::string& log)
     }
     ++uploadRevision_;
     return {};
+}
+
+Result<> StreamAssemblyRuntime::loadFromAsset(
+    Device& device,
+    const scene::MeshletStreamAsset& asset,
+    std::span<const uint32_t> gpuSceneInstanceMapping,
+    std::string& log)
+{
+    if (!asset.hasAssemblies()) {
+        clear();
+        return {};
+    }
+    const auto srcAssemblies = asset.assemblies();
+    const auto srcParts = asset.assemblyParts();
+    const auto srcInfluences = asset.assemblyBoneInfluences();
+    const auto srcInstances = asset.assemblyInstances();
+
+    std::vector<StreamAssemblyDescriptor> dstAssemblies(srcAssemblies.size());
+    std::memcpy(dstAssemblies.data(), srcAssemblies.data(), srcAssemblies.size_bytes());
+    std::vector<StreamAssemblyPartPlacement> dstParts(srcParts.size());
+    if (!srcParts.empty()) {
+        std::memcpy(dstParts.data(), srcParts.data(), srcParts.size_bytes());
+    }
+    std::vector<StreamAssemblyBoneInfluence> dstInfluences(srcInfluences.size());
+    if (!srcInfluences.empty()) {
+        std::memcpy(dstInfluences.data(), srcInfluences.data(), srcInfluences.size_bytes());
+    }
+
+    if (auto r = setDefinitions(device, dstAssemblies, dstParts, dstInfluences, log); !r) {
+        return r;
+    }
+    const uint32_t instanceCount = static_cast<uint32_t>(srcInstances.size());
+    if (instanceCount == 0u) {
+        activeInstanceCount_ = 0u;
+        return {};
+    }
+    if (auto r = initializeInstances(device, instanceCount, log); !r) {
+        return r;
+    }
+    beginFrame(true);
+    std::memcpy(cpuInstances_.data(), srcInstances.data(), srcInstances.size_bytes());
+    for (uint32_t i = 0u; i < instanceCount; ++i) {
+        StreamAssemblyInstance& inst = cpuInstances_[i];
+        if (inst.templateInstanceIndex < gpuSceneInstanceMapping.size() &&
+            gpuSceneInstanceMapping[inst.templateInstanceIndex] != UINT32_MAX) {
+            inst.templateGpuSceneInstanceIndex = gpuSceneInstanceMapping[inst.templateInstanceIndex];
+        } else {
+            inst.templateGpuSceneInstanceIndex = 0u;
+        }
+        hadPreviousMask_[i] = 1u;
+    }
+    activeInstanceCount_ = instanceCount;
+    return upload(log);
+}
+
+Result<> StreamAssemblyRuntime::updateTemplateGpuSceneMapping(
+    std::span<const uint32_t> gpuSceneInstanceMapping,
+    std::string& log)
+{
+    if (activeInstanceCount_ == 0u || instancesRing_[ringSlot_] == nullptr) {
+        return {};
+    }
+    bool changed = false;
+    for (uint32_t i = 0u; i < activeInstanceCount_; ++i) {
+        StreamAssemblyInstance& inst = cpuInstances_[i];
+        const uint32_t mapped =
+            (inst.templateInstanceIndex < gpuSceneInstanceMapping.size() &&
+             gpuSceneInstanceMapping[inst.templateInstanceIndex] != UINT32_MAX)
+                ? gpuSceneInstanceMapping[inst.templateInstanceIndex]
+                : 0u;
+        if (inst.templateGpuSceneInstanceIndex != mapped) {
+            inst.templateGpuSceneInstanceIndex = mapped;
+            changed = true;
+        }
+    }
+    if (!changed) {
+        return {};
+    }
+    return upload(log);
 }
 
 StreamAssemblyBindingView StreamAssemblyRuntime::bindingView() const

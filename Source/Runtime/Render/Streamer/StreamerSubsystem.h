@@ -14,6 +14,8 @@
 
 namespace metallic::render {
 
+class StreamAssemblyRuntime;
+
 // One owner for scene resources, geometry residency, page IO, CLAS pools and
 // upload completion. Raster passes borrow a session; GPUScene owns identities.
 class StreamerSubsystem final : public IRenderSubsystem, public IRenderGraphResourceProvider {
@@ -108,6 +110,8 @@ private:
     std::unordered_map<const ScenePathTraceResources*, TextureFrame> textureFrames_;
     std::unordered_map<const scene::Scene*, StreamSkinningBindingView> sceneSkinningViews_;
     std::unordered_map<const scene::Scene*, StreamAssemblyBindingView> sceneAssemblyViews_;
+    std::unordered_map<const scene::Scene*, std::shared_ptr<StreamAssemblyRuntime>> bakedSceneAssemblies_;
+    std::unordered_map<const scene::Scene*, const MeshletStreamRuntime*> bakedSceneAssemblyOwners_;
     std::unordered_map<const scene::Scene*, std::weak_ptr<MeshletStreamRuntime>> sceneStreams_;
     Device* device_ = nullptr;
     StreamingUploads uploads_;

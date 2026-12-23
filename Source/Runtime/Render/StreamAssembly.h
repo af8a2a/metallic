@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+namespace metallic::scene {
+class MeshletStreamAsset;
+}
+
 namespace metallic::render {
 
 // ============================================================================
@@ -37,6 +41,19 @@ public:
         std::span<const StreamAssemblyDescriptor> assemblies,
         std::span<const StreamAssemblyPartPlacement> parts,
         std::span<const StreamAssemblyBoneInfluence> boneInfluences,
+        std::string& log);
+
+    // One-shot loader that hydrates baked Nanite Assemblies directly from a cooked .meshstream.bin
+    // and maps templateInstanceIndex -> live GPUScene instance index.
+    Result<> loadFromAsset(
+        Device& device,
+        const scene::MeshletStreamAsset& asset,
+        std::span<const uint32_t> gpuSceneInstanceMapping,
+        std::string& log);
+
+    // Refreshes templateGpuSceneInstanceIndex when GPUScene instance mapping changes (no-op if unchanged).
+    Result<> updateTemplateGpuSceneMapping(
+        std::span<const uint32_t> gpuSceneInstanceMapping,
         std::string& log);
 
     // Allocates the 3-slot host-upload ring buffer for top-level Assembly instances.

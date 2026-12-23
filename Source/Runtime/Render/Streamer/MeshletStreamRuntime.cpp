@@ -1963,7 +1963,8 @@ Result<> MeshletStreamRuntime::syncInstanceMeta(
         }
 
         uint32_t flags = 0;
-        const bool visible = renderNode.visible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0);
+        const bool assemblyOwned = (instances[index].visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u;
+        const bool visible = !assemblyOwned && renderNode.visible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0);
         if (visible) {
             flags |= kMeshletStreamInstanceVisible;
         }
