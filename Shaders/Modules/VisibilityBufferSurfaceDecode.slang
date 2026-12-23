@@ -78,6 +78,57 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         streamPages, gVisDecodeStreamPageTable, streamPageWordCount(resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageCountOffset))), record, a, b, c, decodeContext)) { return false; }
     GPUDrivenPreviewInstance instance = gVisDecodeRasterInstances[record.instanceIndex];
     isAlphaBlend = (instance.identity.w & kInstanceAlphaBlend) != 0u;
+    StreamActiveGroup activeGroup = gVisDecodeStreamGroups[record.dataIndex];
+    bool isAssemblyPart = (activeGroup.flags & kStreamAssemblyGroupFlagPart) != 0u;
+    if (isAssemblyPart) {
+        instance.world0 = activeGroup.world0;
+        instance.world1 = activeGroup.world1;
+        instance.world2 = activeGroup.world2;
+        instance.world3 = activeGroup.world3;
+        instance.previousWorld0 = activeGroup.world0;
+        instance.previousWorld1 = activeGroup.world1;
+        instance.previousWorld2 = activeGroup.world2;
+        instance.previousWorld3 = activeGroup.world3;
+#if METALLIC_REALTIME_DEFERRED
+        if (activeGroup.padding1 != kStreamAssemblyInvalidIndex) {
+            let asmTransformsHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamAssemblyTransformsOffset);
+            if (asmTransformsHandle.index != 0xffffffffu) {
+                let asmTransforms = resolveBuffer<StructuredBuffer<StreamAssemblyRuntimeTransform>>(asmTransformsHandle);
+                uint tCount, tStride;
+                asmTransforms.GetDimensions(tCount, tStride);
+                if (activeGroup.padding1 < tCount) {
+                    StreamAssemblyRuntimeTransform rt = asmTransforms[activeGroup.padding1];
+                    instance.previousWorld0 = float4(rt.prevWorld0[0], rt.prevWorld0[1], rt.prevWorld0[2], rt.prevWorld0[3]);
+                    instance.previousWorld1 = float4(rt.prevWorld1[0], rt.prevWorld1[1], rt.prevWorld1[2], rt.prevWorld1[3]);
+                    instance.previousWorld2 = float4(rt.prevWorld2[0], rt.prevWorld2[1], rt.prevWorld2[2], rt.prevWorld2[3]);
+                    instance.previousWorld3 = float4(rt.prevWorld3[0], rt.prevWorld3[1], rt.prevWorld3[2], rt.prevWorld3[3]);
+                }
+            }
+        }
+#endif
+    }
+    float3 restA = a;
+    float3 restB = b;
+    float3 restC = c;
+    uint skinPageIndex = 0u;
+    bool isPipeNativeSkinned = false;
+#if METALLIC_REALTIME_DEFERRED
+    StreamSkinningHandles skinHandles;
+    skinHandles.instancesBuffer = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamSkinInstancesOffset).index;
+    skinHandles.bonesBuffer = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamSkinBonesOffset).index;
+    skinHandles.weightsBuffer = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamSkinWeightsOffset).index;
+    skinHandles.pageTableBuffer = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamSkinPageTableOffset).index;
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, record.instanceIndex);
+    isPipeNativeSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
+    if (isPipeNativeSkinned) {
+        skinPageIndex = activeGroup.pageIndex;
+        a = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.x, false, restA);
+        b = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.y, false, restB);
+        c = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.z, false, restC);
+    }
+#endif
     float3 ab = b - a;
     float3 ac = c - a;
     float3 localNormal = safeTriangleNormal(ab, ac, float3(0, 1, 0));
@@ -128,7 +179,12 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     float3 localPosition = a * bary.x + b * bary.y + c * bary.z;
     float3 prevLocalPosition = localPosition;
 #if METALLIC_REALTIME_DEFERRED
-    {
+    if (isPipeNativeSkinned) {
+        float3 pa = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.x, true, restA);
+        float3 pb = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.y, true, restB);
+        float3 pc = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.z, true, restC);
+        prevLocalPosition = pa * bary.x + pb * bary.y + pc * bary.z;
+    } else {
         let prevTableHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamPrevPageTableOffset);
         let prevPosHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamPrevPositionsOffset);
         if (prevTableHandle.index != 0xffffffffu && prevPosHandle.index != 0xffffffffu) {
@@ -158,6 +214,21 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     previousPosition = hit.position + (prevWorldFromLocal - currWorldFromLocal);
     float3 normals[3]; float2 uv[3]; float4 tangents[3];
     uint attributes = decodeStreamAttributes(streamPages, decodeContext, normals, uv, tangents, !hasDomain);
+#if METALLIC_REALTIME_DEFERRED
+    if (isPipeNativeSkinned && !hasDomain) {
+        float3 ignoredPos;
+        float3 defN, defT;
+        deformStreamLocalVertex(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.x, false,
+            restA, normals[0], tangents[0].xyz, true, ignoredPos, defN, defT);
+        normals[0] = defN; tangents[0].xyz = defT;
+        deformStreamLocalVertex(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.y, false,
+            restB, normals[1], tangents[1].xyz, true, ignoredPos, defN, defT);
+        normals[1] = defN; tangents[1].xyz = defT;
+        deformStreamLocalVertex(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.z, false,
+            restC, normals[2], tangents[2].xyz, true, ignoredPos, defN, defT);
+        normals[2] = defN; tangents[2].xyz = defT;
+    }
+#endif
     if (!hasDomain) {
         hit.normal = rasterWorldNormal(instance,
             Metallic::safeNormalize(normals[0] * bary.x + normals[1] * bary.y + normals[2] * bary.z, localNormal));
@@ -206,9 +277,11 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     hit.tangent = float4(tangent, tangentSign * push.bitangentFlip);
     hit.bitangent = cross(hit.normal, tangent) * tangentSign * push.bitangentFlip;
 
-    hit.materialIndex = gVisDecodeRasterMaterials[instance.identity.y].identity.z;
+    hit.materialIndex = isAssemblyPart
+        ? activeGroup.materialIndex
+        : gVisDecodeRasterMaterials[instance.identity.y].identity.z;
     hit.instanceIndex = instance.identity.z;
-    hit.primitiveIndex = gVisDecodeStreamGroups[record.dataIndex].primitiveIndex;
+    hit.primitiveIndex = activeGroup.primitiveIndex;
     hit.triangleIndex = triangleIndex;
     return true;
 }

@@ -131,6 +131,10 @@ public:
             fur.enableProxySimplification = true;
             fur.proxyTargetTriangles = 12000u;
             fur.proxyMaxError = 0.02f;
+            fur.guardHairStrength = 0.68f;
+            fur.guardHairDensityRatio = 0.36f;
+            fur.guardHairTipBoost = 0.48f;
+            fur.uvFilterStrength = 0.85f;
             require(doc.setShellFurInstance(fur), "setShellFurInstance failed");
 
             std::string saveMsg;
@@ -158,6 +162,10 @@ public:
                     rf.enableProxySimplification == fur.enableProxySimplification &&
                     rf.proxyTargetTriangles == fur.proxyTargetTriangles &&
                     std::abs(rf.proxyMaxError - fur.proxyMaxError) < 1e-5f &&
+                    std::abs(rf.guardHairStrength - fur.guardHairStrength) < 1e-5f &&
+                    std::abs(rf.guardHairDensityRatio - fur.guardHairDensityRatio) < 1e-5f &&
+                    std::abs(rf.guardHairTipBoost - fur.guardHairTipBoost) < 1e-5f &&
+                    std::abs(rf.uvFilterStrength - fur.uvFilterStrength) < 1e-5f &&
                     rf.lengthDensityMap.generic_string().ends_with("textures/coat_length_density.png") &&
                     rf.combFlowMap.generic_string().ends_with("textures/coat_comb_flow.png") &&
                     rf.colorTintMap.generic_string().ends_with("textures/coat_tiger_albedo.png"),
@@ -366,7 +374,9 @@ public:
 
             auto renderM1Variant = [&](bool attachTextures, bool enableWorldShadows, float lumenGiIntensity,
                                        const char* pngName, std::vector<uint8_t>& outRgba,
-                                       size_t& outTextureCount, double& outMeanLuma) {
+                                       size_t& outTextureCount, double& outMeanLuma,
+                                       bool castFurShadows = true, float guardHairStrength = 0.55f,
+                                       float uvFilterStrength = 1.0f) {
                 std::string log;
                 RenderSampleLoadResult sample;
                 require(loadBuiltInRenderSample("shell-fur-vsm-lumen-lookdev", sample, log),
@@ -382,6 +392,11 @@ public:
                     auto* node = sample.graph.findNode(litNodeName);
                     require(node != nullptr, std::string("Missing graph node ") + litNodeName);
                     node->properties["lumenGiIntensity"] = lumenGiIntensity;
+                }
+                if (auto* sh = sample.graph.findNode("Shadows")) {
+                    sh->properties["castFurShadows"] = castFurShadows;
+                    sh->properties["furShadowShellCount"] = 4;
+                    sh->properties["furShadowDensity"] = 1.35f;
                 }
 
                 if (attachTextures) {
@@ -408,6 +423,10 @@ public:
                     fur.combFlowMap = combMapPath;
                     fur.colorTintMap = colorMapPath;
                     fur.colorMapStrength = 1.0f;
+                    fur.guardHairStrength = guardHairStrength;
+                    fur.guardHairDensityRatio = 0.42f;
+                    fur.guardHairTipBoost = 0.35f;
+                    fur.uvFilterStrength = uvFilterStrength;
                     require(doc.setShellFurInstance(fur), "setShellFurInstance failed for M1 test");
 
                     for (const char* nodeName : {"FurVis", "FurBlend"}) {
@@ -533,10 +552,46 @@ public:
                     "LumenTranslucencyVolume GI did not meaningfully affect fur indirect lighting (meanAbsDiff=" +
                     std::to_string(lumenDiff) + ")");
 
+            // E. World VSM fuzzy Shell-Fur silhouette shadow casting (castFurShadows=true vs false)
+            //    and dual-frequency Undercoat + Guard Hair (guardHairStrength=0.55 vs 0.0).
+            std::vector<uint8_t> noFurVsmShadowRgba;
+            size_t texCountNoFurVsm = 0;
+            double lumaNoFurVsm = 0.0;
+            renderM1Variant(true, true, 1.0f, nullptr,
+                            noFurVsmShadowRgba, texCountNoFurVsm, lumaNoFurVsm,
+                            false, 0.55f, 1.0f);
+            int maxFurShadowDarken = 0;
+            size_t furShadowDarkenedPx = 0;
+            for (size_t i = 0; i + 3 < texturedShadowedRgba.size(); i += 4u) {
+                const int dR = int(noFurVsmShadowRgba[i + 0]) - int(texturedShadowedRgba[i + 0]);
+                const int dG = int(noFurVsmShadowRgba[i + 1]) - int(texturedShadowedRgba[i + 1]);
+                const int dB = int(noFurVsmShadowRgba[i + 2]) - int(texturedShadowedRgba[i + 2]);
+                const int darken = std::max({dR, dG, dB});
+                maxFurShadowDarken = std::max(maxFurShadowDarken, darken);
+                if (darken >= 6) { ++furShadowDarkenedPx; }
+            }
+            require(maxFurShadowDarken >= 10 && furShadowDarkenedPx >= 120u,
+                    "World VSM fuzzy Shell-Fur silhouette shadow caster did not visibly darken shadowed pixels (maxDarken=" +
+                    std::to_string(maxFurShadowDarken) + ", darkenedPx=" + std::to_string(furShadowDarkenedPx) + ")");
+
+            std::vector<uint8_t> singleFreqRgba;
+            size_t texCountSingleFreq = 0;
+            double lumaSingleFreq = 0.0;
+            renderM1Variant(true, true, 1.0f, nullptr,
+                            singleFreqRgba, texCountSingleFreq, lumaSingleFreq,
+                            true, 0.0f, 1.0f);
+            const double guardDiff = computeMeanAbsRgbDiff(texturedShadowedRgba, singleFreqRgba);
+            require(guardDiff > 0.0005,
+                    "Dual-frequency Undercoat+Guard Hair did not visibly differentiate fur shading (guardDiff=" +
+                    std::to_string(guardDiff) + ")");
+
             return RHITestResult::pass(
                 "validated Shell-Fur M1 Bindless maps (3 textures, mapDiff=" + std::to_string(mapDiff) +
                 "), World VSM shadows (maxDiff=" + std::to_string(maxVsmChanDiff) +
                 ", shadowedPixels=" + std::to_string(vsmChangedPixels) +
+                "), VSM fuzzy fur caster (maxDarken=" + std::to_string(maxFurShadowDarken) +
+                ", darkenedPx=" + std::to_string(furShadowDarkenedPx) +
+                "), GuardHair(diff=" + std::to_string(guardDiff) +
                 "), and Lumen Translucency GI (lumenDiff=" + std::to_string(lumenDiff) +
                 ", luma=" + std::to_string(lumaTextured) + ")");
         } catch (const std::exception& e) {
@@ -1420,6 +1475,122 @@ public:
             require(overdrawHeat.leftMeanLuma > 0.02 && overdrawHeat.rightMeanLuma > 0.02,
                     "Overdraw heatmap debugView rendered black on Deferred or Blend half");
 
+            // D. Verify SS-FurBounce (half-res RGBA16F mip pyramid + screen-space color bounce & contact AO):
+            //    raw RGBA32Sfloat HDR zero-NaN/Inf contract, active ON vs OFF delta, and Hybrid vs Pure parity.
+            struct SsBounceOutput {
+                std::vector<float> rgba32f;
+                uint32_t nonFiniteCount = 0u;
+                uint32_t negativeCount = 0u;
+                float maxRgb = 0.0f;
+            };
+            auto runSsBounceVariant = [&](bool ssBounceEnabled, bool hybridCoreBlend) -> SsBounceOutput {
+                std::string log;
+                RenderSampleLoadResult sample;
+                require(loadBuiltInRenderSample("shell-fur-blend-lookdev", sample, log),
+                        "Load shell-fur-blend-lookdev failed: " + log);
+                if (auto* vb = sample.graph.findNode("VBuffer")) {
+                    vb->properties["camera"]["eye"] = nlohmann::json::array({0.0f, 1.05f, 2.55f});
+                    vb->properties["camera"]["center"] = nlohmann::json::array({-0.04f, 1.02f, -0.05f});
+                }
+                if (auto* fb = sample.graph.findNode("FurBlend")) {
+                    fb->properties["shellCount"] = 24;
+                    fb->properties["furLength"] = 0.055f;
+                    fb->properties["enableAdaptiveLod"] = true;
+                    fb->properties["enableFins"] = true;
+                    fb->properties["enableProxySimplification"] = true;
+                    fb->properties["proxyTargetTriangles"] = 16000;
+                    fb->properties["useIndirectPreCull"] = true;
+                    fb->properties["hybridCoreBlend"] = hybridCoreBlend;
+                    fb->properties["ssBounceEnabled"] = ssBounceEnabled;
+                    fb->properties["ssBounceStrength"] = 1.0f;
+                    fb->properties["ssContactAoStrength"] = 0.45f;
+                    fb->properties["ssBounceRadius"] = 0.45f;
+                }
+                scene::SceneDocument doc;
+                require(doc.load(sample.desc.scenePath), "Failed to load scene: " + sample.desc.scenePath);
+
+                RenderGraphPreviewRenderer preview;
+                require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                            {.initialDecodeTimeoutMilliseconds = 15000}, log), log);
+                require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
+                        "Initialize preview failed for SS-FurBounce regression");
+                preview.setRawReadbackEnabled(true);
+                preview.bindRuntimeScene(&doc);
+                preview.setEnvironment(doc.environment());
+                preview.setWorldEnvironment(doc.worldEnvironment());
+                preview.setLighting(doc.lighting());
+
+                for (int f = 0; f < 2; ++f) {
+                    require(bool(preview.render(sample.graph, kWidth, kHeight, "FurBlend.color")),
+                            std::string("SS-FurBounce render failed: ") + preview.lastLog());
+                    require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                }
+                if (auto* dev = preview.device()) {
+                    require(bool(dev->waitIdle()), "Device waitIdle failed");
+                }
+                require(preview.readbackFormat() == Format::RGBA32Sfloat,
+                        "Expected RGBA32Sfloat HDR readback from FurBlend.color");
+                const auto& raw = preview.readbackBytes();
+                const size_t expectedFloats = size_t(kWidth) * kHeight * 4u;
+                require(raw.size() == expectedFloats * sizeof(float), "Unexpected RGBA32Sfloat readback byte size");
+
+                SsBounceOutput out{};
+                out.rgba32f.resize(expectedFloats);
+                std::memcpy(out.rgba32f.data(), raw.data(), raw.size());
+                for (size_t i = 0; i < expectedFloats; i += 4u) {
+                    for (size_t c = 0; c < 3u; ++c) {
+                        const float v = out.rgba32f[i + c];
+                        if (!std::isfinite(v)) {
+                            ++out.nonFiniteCount;
+                        } else {
+                            if (v < -1e-5f) { ++out.negativeCount; }
+                            out.maxRgb = std::max(out.maxRgb, v);
+                        }
+                    }
+                }
+                return out;
+            };
+
+            const SsBounceOutput ssOffHybrid  = runSsBounceVariant(false, true);
+            const SsBounceOutput ssOnHybrid   = runSsBounceVariant(true,  true);
+            const SsBounceOutput ssOnPure     = runSsBounceVariant(true,  false);
+
+            require(ssOffHybrid.nonFiniteCount == 0u && ssOffHybrid.negativeCount == 0u,
+                    "SS-FurBounce OFF produced non-finite or negative HDR pixels");
+            require(ssOnHybrid.nonFiniteCount == 0u && ssOnHybrid.negativeCount == 0u,
+                    "SS-FurBounce ON (Hybrid) produced non-finite or negative HDR pixels: nonFinite=" +
+                    std::to_string(ssOnHybrid.nonFiniteCount) + ", negative=" + std::to_string(ssOnHybrid.negativeCount));
+            require(ssOnPure.nonFiniteCount == 0u && ssOnPure.negativeCount == 0u,
+                    "SS-FurBounce ON (Pure Blend) produced non-finite or negative HDR pixels: nonFinite=" +
+                    std::to_string(ssOnPure.nonFiniteCount) + ", negative=" + std::to_string(ssOnPure.negativeCount));
+            require(ssOnHybrid.maxRgb < 500.0f && ssOnPure.maxRgb < 500.0f,
+                    "SS-FurBounce HDR radiance exceeded conservative upper bound: maxHybrid=" +
+                    std::to_string(ssOnHybrid.maxRgb) + ", maxPure=" + std::to_string(ssOnPure.maxRgb));
+
+            uint32_t ssBounceChangedPx = 0u;
+            double ssBounceMeanAbsDiff = 0.0;
+            double ssHybridVsPureDiff = 0.0;
+            const size_t pixelCount = size_t(kWidth) * kHeight;
+            for (size_t p = 0; p < pixelCount; ++p) {
+                const size_t i = p * 4u;
+                const double dOnOff = (std::abs(double(ssOnHybrid.rgba32f[i + 0]) - double(ssOffHybrid.rgba32f[i + 0])) +
+                                       std::abs(double(ssOnHybrid.rgba32f[i + 1]) - double(ssOffHybrid.rgba32f[i + 1])) +
+                                       std::abs(double(ssOnHybrid.rgba32f[i + 2]) - double(ssOffHybrid.rgba32f[i + 2]))) / 3.0;
+                if (dOnOff > 0.002) { ++ssBounceChangedPx; }
+                ssBounceMeanAbsDiff += dOnOff;
+                ssHybridVsPureDiff += (std::abs(double(ssOnHybrid.rgba32f[i + 0]) - double(ssOnPure.rgba32f[i + 0])) +
+                                       std::abs(double(ssOnHybrid.rgba32f[i + 1]) - double(ssOnPure.rgba32f[i + 1])) +
+                                       std::abs(double(ssOnHybrid.rgba32f[i + 2]) - double(ssOnPure.rgba32f[i + 2]))) / 3.0;
+            }
+            ssBounceMeanAbsDiff /= double(pixelCount);
+            ssHybridVsPureDiff /= double(pixelCount);
+            require(ssBounceChangedPx > 1500u && ssBounceMeanAbsDiff > 1e-4 && ssBounceMeanAbsDiff < 0.25,
+                    "Expected bounded active SS-FurBounce ON vs OFF delta: changedPx=" +
+                    std::to_string(ssBounceChangedPx) + ", meanAbsDiff=" + std::to_string(ssBounceMeanAbsDiff));
+            require(ssHybridVsPureDiff < 0.04,
+                    "SS-FurBounce Hybrid Core+Tip diverged from Pure Blend: meanAbsDiff=" +
+                    std::to_string(ssHybridVsPureDiff));
+
             std::string summary =
                 "validated ProxyBias(" + std::to_string(proxyHybrid.proxyBiasLocal * 1000.0f) +
                 "mm, fullVsProxyDiff def=" + std::to_string(proxyDiffDeferred) +
@@ -1431,7 +1602,10 @@ public:
                 "), HybridCoreTip(diff=" + std::to_string(hybridVsPureBlendDiff) +
                 ", odAvg=" + std::to_string(proxyHybrid.blendOverdraw.averageOverdraw) +
                 " < pureBlend=" + std::to_string(proxyPureInd.blendOverdraw.averageOverdraw) +
-                ", deferred=" + std::to_string(proxyPureInd.deferredOverdraw.averageOverdraw) + ")";
+                ", deferred=" + std::to_string(proxyPureInd.deferredOverdraw.averageOverdraw) +
+                "), SSFurBounce(zeroNaN=true, changedPx=" + std::to_string(ssBounceChangedPx) +
+                ", onOffDiff=" + std::to_string(ssBounceMeanAbsDiff) +
+                ", hybridVsPure=" + std::to_string(ssHybridVsPureDiff) + ")";
             spdlog::info("[ShellFurRegression] {}", summary);
             return RHITestResult::pass(summary);
         } catch (const std::exception& e) {

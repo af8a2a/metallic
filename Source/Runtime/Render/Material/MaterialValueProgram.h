@@ -14,8 +14,20 @@ namespace metallic::scene { struct RenderMaterial; }
 
 namespace metallic::render {
 
-inline constexpr uint32_t kMaxMaterialValuePrograms = 64;
+inline constexpr uint32_t kMaxMaterialValuePrograms = 4096;
 inline constexpr size_t kMaxMaterialValueSourceBytes = 16384;
+
+inline constexpr uint32_t kMaterialValueLobeCoat = 1u << 0u;
+inline constexpr uint32_t kMaterialValueLobeFuzz = 1u << 1u;
+inline constexpr uint32_t kMaterialValueLobeSubsurface = 1u << 2u;
+inline constexpr uint32_t kMaterialValueLobeAnisotropy = 1u << 3u;
+inline constexpr uint32_t kMaterialValueLobeDiffuseRoughness = 1u << 4u;
+inline constexpr uint32_t kMaterialValueLobeNormal = 1u << 5u;
+inline constexpr uint32_t kMaterialValueLobeCoatNormal = 1u << 6u;
+inline constexpr uint32_t kMaterialValueLobeVolumeColor = 1u << 7u;
+inline constexpr uint32_t kMaterialValueLobeCustomLayersMask =
+    kMaterialValueLobeCoat | kMaterialValueLobeFuzz | kMaterialValueLobeCoatNormal;
+inline constexpr uint32_t kMaterialValueInputViewDirectionTS = 1u << 7u;
 
 // Separate from scene transport data. Program zero preserves its inputs.
 struct alignas(16) MaterialValueInstance
@@ -45,6 +57,7 @@ struct MaterialValueManifest
     uint32_t outputMask = 0;
     uint32_t expressionNodes = 0;
     uint32_t textureMask = 0, footprintMask = 0, featureMask = 0;
+    uint32_t lobeFeatureMask = 0; // Bitmask of kMaterialValueLobe* outputs written by this program.
     uint64_t irHash = 0;
     uint64_t programKey = 0; // Standalone per-program dispatch hash; invariant to scene programId/other materials.
     MaterialClosureFamily closureFamily = MaterialClosureFamily::OpenPBRCompositeClosure;

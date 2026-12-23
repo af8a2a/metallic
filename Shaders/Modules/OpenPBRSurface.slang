@@ -40,6 +40,42 @@ import SlabClosure;
 #define METALLIC_DEFERRED_TERRAIN_ONLY 0
 #endif
 
+#ifndef METALLIC_PROGRAM_HAS_COAT
+#if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
+#define METALLIC_PROGRAM_HAS_COAT 1
+#else
+#define METALLIC_PROGRAM_HAS_COAT 0
+#endif
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_FUZZ
+#if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
+#define METALLIC_PROGRAM_HAS_FUZZ 1
+#else
+#define METALLIC_PROGRAM_HAS_FUZZ 0
+#endif
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_SSS
+#define METALLIC_PROGRAM_HAS_SSS METALLIC_CUSTOM_MATERIALS
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_ANISO
+#define METALLIC_PROGRAM_HAS_ANISO METALLIC_CUSTOM_MATERIALS
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_VIEW_DIR_TS
+#define METALLIC_PROGRAM_HAS_VIEW_DIR_TS METALLIC_CUSTOM_MATERIALS
+#endif
+
+#ifndef METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
+#if METALLIC_REALTIME_DEFERRED && METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+#define METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES 1
+#else
+#define METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES 0
+#endif
+#endif
+
 namespace Metallic.SceneOpenPBR
 {
 using Metallic;
@@ -504,6 +540,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     MaterialValueTextureContext valueContext;
     valueContext.normalizedRayLod = sampler.lod0();
     valueContext.textureCount = push.materialTextureCount;
+#if METALLIC_PROGRAM_HAS_VIEW_DIR_TS || METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
     {
         float3 smoothN = Metallic::safeNormalize(authoredNormal, context.geometryNormalWS);
         if (faceForwardNormal) { smoothN = faceForwardShadingNormal(smoothN, context.geometryNormalWS, rayDirection); }
@@ -517,16 +554,21 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
             float3(dot(viewWS, orthoT), dot(viewWS, orthoB), dot(viewWS, smoothN)),
             float3(0.0, 0.0, 1.0));
     }
+#else
+    valueContext.viewDirectionTS = float3(0.0, 0.0, 1.0);
+#endif
     MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs();
     float2 materialEvalUv = context.texCoord0;
-#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
     if (!openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures)) {
         materialEvalUv = Metallic.CharacterWrinkles::computeDynamicEyeRefractedUv(
             materialIndex, context.texCoord0, valueContext.viewDirectionTS);
     }
 #endif
     material = evaluateMaterialValue(materialIndex, context.positionWS, context.geometryNormalWS, materialEvalUv, material, valueContext, surface);
+#if METALLIC_PROGRAM_HAS_COAT || METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
     float3 coatNormalWS = frame.normal;
+#endif
     if (surface.hasNormal && !openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap) &&
         !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures) &&
         !openPbrDebugFlag(push, kOpenPBRDebugForceGeometryNormal)) {
@@ -534,8 +576,11 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         frame.normal = applyNormalMap(authoredNormal, context.geometryNormalWS, frame.tangent, frame.bitangent,
             float4(Metallic::safeNormalize(surface.normalTS, float3(0,0,1)) * 0.5 + 0.5, 1), 1.0);
         if (faceForwardNormal) { frame.normal = faceForwardShadingNormal(frame.normal, context.geometryNormalWS, rayDirection); }
+#if METALLIC_PROGRAM_HAS_COAT || METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
         coatNormalWS = frame.normal;
+#endif
     }
+#if METALLIC_PROGRAM_HAS_COAT
     if (surface.hasCoatNormal && !openPbrDebugFlag(push, kOpenPBRDebugDisableNormalMap) &&
         !openPbrDebugFlag(push, kOpenPBRDebugDisableMaterialTextures) &&
         !openPbrDebugFlag(push, kOpenPBRDebugForceGeometryNormal)) {
@@ -543,6 +588,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
             float4(Metallic::safeNormalize(surface.coatNormalTS, float3(0,0,1)) * 0.5 + 0.5, 1), 1.0);
         if (faceForwardNormal) { coatNormalWS = faceForwardShadingNormal(coatNormalWS, context.geometryNormalWS, rayDirection); }
     }
+#endif
 #endif
     bool baseColorSampled = false;
     bool emissiveSampled = false;
@@ -633,7 +679,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     result.realtimeSubsurfaceColor = float3(1.0);
     result.realtimeSubsurfaceRadius = 0.0;
 
-#if METALLIC_REALTIME_DEFERRED && METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
     // M4.3/M4.5A Dynamic Facial Wrinkles, Periocular Tear-Line Meniscus, Cheek Blush & Corneal Eye Optics
     float wrinkleCoatRoughnessDelta = 0.0;
     float periCoatWeightOverride = -1.0;
@@ -793,7 +839,8 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         Metallic::safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
         Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)));
 #if METALLIC_CUSTOM_MATERIALS
-#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_PROGRAM_HAS_COAT || METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
+#if METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
     const bool useCoatBasis = surface.hasCoatNormal || periHasCustomCoatNormal;
 #else
     const bool useCoatBasis = surface.hasCoatNormal;
@@ -804,8 +851,7 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
               Metallic::safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
               Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)))
         : result.inputs.geometry_basis;
-    result.inputs.base_diffuse_roughness = surface.baseDiffuseRoughness;
-#if METALLIC_REALTIME_DEFERRED && METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_FAST_PATH
+#if METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
     result.inputs.coat_weight = (periCoatWeightOverride >= 0.0)
         ? saturate(periCoatWeightOverride)
         : saturate(surface.coatWeight + periCoatWeightAdd);
@@ -817,15 +863,25 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     result.inputs.coat_roughness = surface.coatRoughness;
 #endif
     result.inputs.coat_ior = surface.coatIOR;
+#else
+    result.inputs.geometry_coat_basis = result.inputs.geometry_basis;
+#endif
+    result.inputs.base_diffuse_roughness = surface.baseDiffuseRoughness;
+#if METALLIC_PROGRAM_HAS_FUZZ
     result.inputs.fuzz_weight = surface.fuzzWeight;
     result.inputs.fuzz_color = surface.fuzzColor;
     result.inputs.fuzz_roughness = surface.fuzzRoughness;
+#endif
+#if METALLIC_PROGRAM_HAS_ANISO
     result.inputs.specular_roughness_anisotropy = surface.specularAnisotropy;
     result.inputs.specular_anisotropy_rotation_cos_sin = dot(surface.anisotropyTangent, surface.anisotropyTangent) > 1e-12
         ? normalize(surface.anisotropyTangent) : float2(1, 0);
+#endif
+#if METALLIC_PROGRAM_HAS_SSS
     result.realtimeSubsurfaceWeight = surface.subsurfaceWeight;
     result.realtimeSubsurfaceColor = surface.subsurfaceColor;
     result.realtimeSubsurfaceRadius = surface.subsurfaceRadius;
+#endif
     // Explicit OpenPBR volume color is applied by the interior stack, without
     // the legacy glTF base-color surface tint being applied a second time.
     if (surface.volumeColor) { result.inputs.transmission_color = float3(1); }

@@ -805,6 +805,15 @@ void MeshletStreamRuntime::reset()
     requestCopyCompletion_ = {};
     requestCopyQueue_ = nullptr;
     tessellation_.reset();
+    clasSkinning_.reset();
+    assemblyExpander_.reset();
+    assemblyRayShadow_.reset();
+    tlasInstanceCapacity_ = 0;
+    retiredTlas_.clear();
+    retiredTlasBuffers_.clear();
+    retiredTlasLeases_.clear();
+    instanceMetaAssemblyRevision_ = 0;
+    instanceMetaAssemblySlotCount_ = 0;
     ++shadingStateRevision_;
     sceneReadinessCache_ = std::make_shared<SceneReadinessCache>();
     rasterSnapshotFrozen_ = false;
@@ -1536,7 +1545,10 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
     rasterInstanceCandidates_.clear();
     rasterInstanceCandidates_.reserve(instances.size());
     for (uint32_t index = 0; index < instances.size(); ++index) {
-        if (instances[index].visible != 0u && (regionCount_ == 0 || publishedRegionInstances_[index] != 0)) {
+        const bool staticVisible =
+            (instances[index].visible & scene::kMeshletStreamInstanceAssemblyOwned) == 0u &&
+            (instances[index].visible & scene::kMeshletStreamInstanceVisible) != 0u;
+        if (staticVisible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0)) {
             rasterInstanceCandidates_.push_back(index);
         }
     }
@@ -1555,7 +1567,10 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
             gpuInstance = MeshletStreamGPUInstance{};
             gpuInstance.primitiveIndex = instance.primitiveIndex;
             gpuInstance.materialIndex = instance.materialIndex;
-            gpuInstance.visible = regionCount_ == 0 || publishedRegionInstances_[index] != 0 ? instance.visible : 0u;
+            const bool staticVisible =
+                (instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) == 0u &&
+                (instance.visible & scene::kMeshletStreamInstanceVisible) != 0u;
+            gpuInstance.visible = (staticVisible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0)) ? 1u : 0u;
             gpuInstance.gpuSceneInstanceIndex = gpuSceneInstanceMapping_[index];
             for (uint32_t row = 0; row < 4; ++row) {
                 gpuInstance.world0[row] = instance.worldMatrix[0 + row];

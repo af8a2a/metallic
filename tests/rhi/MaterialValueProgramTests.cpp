@@ -78,7 +78,7 @@ public:
                 return RHITestResult::fail(std::string("Invalid program accepted: ") + invalid);
             }
         }
-        for (uint32_t count : {1u, 16u, 64u, 256u}) {
+        for (uint32_t count : {1u, 16u, 64u, 256u, kMaxMaterialValuePrograms + 1u}) {
             materials.assign(count, {});
             for (uint32_t i = 0; i < count; ++i) {
                 materials[i].name = "BudgetMat_" + std::to_string(i);
@@ -86,11 +86,13 @@ public:
             }
             auto set = MaterialValueProgramSet::create(materials, log);
             if (count <= kMaxMaterialValuePrograms ? (!set || set->programCount() != count) : bool(set)) {
-                return RHITestResult::fail("Program budget did not enforce 64-program limit");
+                return RHITestResult::fail("Program budget did not enforce " + std::to_string(kMaxMaterialValuePrograms) + "-program limit");
             }
+            const std::string overMarker = "Material[" + std::to_string(kMaxMaterialValuePrograms) + "]";
+            const std::string overName = "BudgetMat_" + std::to_string(kMaxMaterialValuePrograms);
             if (count > kMaxMaterialValuePrograms &&
-                (log.find("Material[64]") == std::string::npos || log.find("BudgetMat_64") == std::string::npos)) {
-                return RHITestResult::fail("Over-64 Value program diagnostic did not pinpoint Material[64]: " + log);
+                (log.find(overMarker) == std::string::npos || log.find(overName) == std::string::npos)) {
+                return RHITestResult::fail("Over-budget Value program diagnostic did not pinpoint " + overMarker + ": " + log);
             }
             if (set) {
                 std::reverse(materials.begin(), materials.end());
@@ -99,16 +101,34 @@ public:
             }
         }
         {
-            std::vector<scene::RenderMaterial> coverageMats(65);
-            for (uint32_t i = 0; i < 65u; ++i) {
+            const uint32_t overCov = kMaxMaterialValuePrograms + 1u;
+            std::vector<scene::RenderMaterial> coverageMats(overCov);
+            for (uint32_t i = 0; i < overCov; ++i) {
                 coverageMats[i].name = "CovMat_" + std::to_string(i);
                 coverageMats[i].alphaMode = "MASK";
                 coverageMats[i].valueProgram = "{\"version\":1,\"coverage\":{\"op\":\"add\",\"args\":[{\"op\":\"alpha\"}," +
                     std::to_string(double(i + 1) * 0.001) + "]}}";
             }
             auto covSet = MaterialValueProgramSet::create(coverageMats, log);
-            if (covSet || log.find("Material[64]") == std::string::npos || log.find("CovMat_64") == std::string::npos) {
-                return RHITestResult::fail("Over-64 Coverage program diagnostic did not pinpoint Material[64]: " + log);
+            const std::string overMarker = "Material[" + std::to_string(kMaxMaterialValuePrograms) + "]";
+            const std::string overName = "CovMat_" + std::to_string(kMaxMaterialValuePrograms);
+            if (covSet || log.find(overMarker) == std::string::npos || log.find(overName) == std::string::npos) {
+                return RHITestResult::fail("Over-budget Coverage program diagnostic did not pinpoint " + overMarker + ": " + log);
+            }
+        }
+        {
+            // Verify >64 programs with Slab closures emit multi-word family bitmasks cleanly without UB.
+            std::vector<scene::RenderMaterial> mixed(70);
+            for (uint32_t i = 0; i < 68u; ++i) {
+                mixed[i].valueProgram = "{\"version\":1,\"emissive\":" + std::to_string(i) + "}";
+            }
+            mixed[68].valueProgram = R"({"version":3,"nodes":{},"outputs":{},"closure":{"op":"slab","reflectance":0.4}})";
+            mixed[69].valueProgram = R"({"version":3,"nodes":{},"outputs":{},"closure":{"op":"layer","a":{"op":"slab","reflectance":0.5},"b":{"op":"slab","reflectance":0.2}}})";
+            auto mixedSet = MaterialValueProgramSet::create(mixed, log);
+            if (!mixedSet || mixedSet->programCount() != 70u ||
+                mixedSet->source().find("kSingleSlabWords[3]") == std::string::npos ||
+                mixedSet->source().find("kDualSlabWords[3]") == std::string::npos) {
+                return RHITestResult::fail("Multi-word Slab closure bitmask failed for >64 programs: " + log);
             }
         }
         materials.assign(1, {});
@@ -125,7 +145,40 @@ public:
         materials[0].transmissionFactor = 0;
         materials[0].valueParameters[0] = std::numeric_limits<float>::infinity();
         if (MaterialValueProgramSet::create(materials, log)) { return RHITestResult::fail("Infinite parameter accepted"); }
-        return RHITestResult::pass("Canonical static sets, 1000 instances, 1/16/64 accepted, 256 rejected; unsupported operations rejected");
+        // Verify lobeFeatureMask & scalar ByteAddressBuffer loading emission for OpenPBR pruning.
+        {
+            std::vector<scene::RenderMaterial> lobeMats(5);
+            lobeMats[0].valueProgram = R"({"version":1,"baseColor":{"op":"parameter","index":0},"roughness":0.5})";
+            lobeMats[1].valueProgram = R"({"version":1,"coatWeight":0.7,"coatRoughness":0.1})";
+            lobeMats[2].valueProgram = R"({"version":1,"fuzzWeight":0.5,"fuzzColor":[0.8,0.7,0.6,1]})";
+            lobeMats[3].valueProgram = R"({"version":1,"subsurfaceWeight":0.6,"subsurfaceColor":[0.9,0.2,0.1,1]})";
+            lobeMats[4].valueProgram = R"({"version":1,"specularAnisotropy":0.8})";
+            auto lobeSet = MaterialValueProgramSet::create(lobeMats, log);
+            if (!lobeSet || lobeSet->manifests().size() != 5) {
+                return RHITestResult::fail("Lobe feature mask compilation failed: " + log);
+            }
+            for (const auto& m : lobeSet->manifests()) {
+                if (m.outputMask == (1u << 0) + (1u << 2)) {
+                    if (m.lobeFeatureMask != 0u) { return RHITestResult::fail("Plain baseColor/roughness should have lobeFeatureMask=0"); }
+                }
+            }
+            auto maskFor = [&](size_t idx) -> uint32_t {
+                const uint32_t pid = lobeSet->instances()[idx].programId;
+                return lobeSet->manifests()[pid - 1u].lobeFeatureMask;
+            };
+            if (maskFor(0) != 0u ||
+                (maskFor(1) & kMaterialValueLobeCoat) == 0u || (maskFor(1) & (kMaterialValueLobeFuzz | kMaterialValueLobeSubsurface | kMaterialValueLobeAnisotropy)) != 0u ||
+                (maskFor(2) & kMaterialValueLobeFuzz) == 0u || (maskFor(2) & (kMaterialValueLobeCoat | kMaterialValueLobeSubsurface | kMaterialValueLobeAnisotropy)) != 0u ||
+                (maskFor(3) & kMaterialValueLobeSubsurface) == 0u || (maskFor(3) & (kMaterialValueLobeCoat | kMaterialValueLobeFuzz | kMaterialValueLobeAnisotropy)) != 0u ||
+                (maskFor(4) & kMaterialValueLobeAnisotropy) == 0u || (maskFor(4) & (kMaterialValueLobeCoat | kMaterialValueLobeFuzz | kMaterialValueLobeSubsurface)) != 0u) {
+                return RHITestResult::fail("Unexpected lobeFeatureMask bits across OpenPBR Value programs");
+            }
+            if (lobeSet->source().find("materialValues.Load4(") == std::string::npos ||
+                lobeSet->source().find("StructuredBuffer<MaterialValueInstance>") != std::string::npos) {
+                return RHITestResult::fail("Generated Value program did not use scalar ByteAddressBuffer loading");
+            }
+        }
+        return RHITestResult::pass("Canonical static sets, 1000 instances, 1/16/64 accepted, 256 rejected; lobe masks & scalar loads verified");
     }
 };
 METALLIC_REGISTER_RHI_TEST(MaterialValueCompilerTest);

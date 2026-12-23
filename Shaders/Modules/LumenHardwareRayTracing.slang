@@ -9,6 +9,7 @@ import MaterialTextureDecode;
 #if defined(METALLIC_LUMEN_HWRT_CLUSTER_AS) && METALLIC_LUMEN_HWRT_CLUSTER_AS
 import GPUDriven;
 #include "../Interop/StreamCLASTessellation.h"
+#include "../Interop/StreamCLASSkinning.h"
 #endif
 
 using Metallic;
@@ -32,6 +33,7 @@ public static const uint kLumenHWRTFlagGpuSceneOpaque    = 1u << 0;
 public static const uint kLumenHWRTFlagHasTessSidecar    = 1u << 1;
 public static const uint kLumenHWRTFlagAllowGroomHits    = 1u << 2;
 public static const uint kLumenHWRTFlagStandardTriangles = 1u << 3;
+public static const uint kLumenHWRTFlagHasSkinSidecar    = 1u << 4;
 
 // Semantic 8-bit TLAS instance visibility masks (matching MeshletStreamTLASMask / LumenHWRTInstanceMask).
 public static const uint kLumenHWRTMaskOpaque          = 1u << 0;
@@ -474,6 +476,50 @@ bool decodeLumenHardwareTessellationTriangle(LumenHardwareTraceScene scene, uint
     c = float3(v2.x, v2.y, v2.z);
     return true;
 }
+
+void deformLumenHardwareSkinnedTriangle(
+    LumenHardwareTraceScene scene,
+    uint instanceId,
+    uint pageIndex,
+    uint3 pageVertices,
+    inout float3 a,
+    inout float3 b,
+    inout float3 c)
+{
+    if ((scene.flags & kLumenHWRTFlagHasSkinSidecar) == 0u || scene.streamChanges.index == 0xffffffffu) {
+        return;
+    }
+    StructuredBuffer<uint> changes = resolveUniform(scene.streamChanges);
+    uint count, stride;
+    changes.GetDimensions(count, stride);
+    if (count < METALLIC_STREAM_BLAS_HEADER_WORDS) {
+        return;
+    }
+    uint64_t address = uint64_t(changes[METALLIC_STREAM_BLAS_SKIN_ADDRESS_WORD]) |
+        (uint64_t(changes[METALLIC_STREAM_BLAS_SKIN_ADDRESS_WORD + 1u]) << 32u);
+    if (address == 0u) {
+        return;
+    }
+    StreamCLASSkinningGeometry geometry = *((StreamCLASSkinningGeometry*)address);
+    if (geometry.streamInstances == 0u || instanceId >= geometry.streamInstanceCount) {
+        return;
+    }
+    StreamInstance streamInst = ((StreamInstance*)geometry.streamInstances)[instanceId];
+    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstanceBDA(
+        geometry.skinInstances, geometry.instanceCount, streamInst.gpuSceneInstanceIndex);
+    if ((skinHeader.flags & kStreamSkinFlagEnabled) == 0u) {
+        return;
+    }
+    a = deformStreamLocalPositionBDA(
+        geometry.skinBones, geometry.boneCount, geometry.skinWeights, geometry.weightCount,
+        geometry.skinPageTable, geometry.pageCount, skinHeader, pageIndex, pageVertices.x, false, a);
+    b = deformStreamLocalPositionBDA(
+        geometry.skinBones, geometry.boneCount, geometry.skinWeights, geometry.weightCount,
+        geometry.skinPageTable, geometry.pageCount, skinHeader, pageIndex, pageVertices.y, false, b);
+    c = deformStreamLocalPositionBDA(
+        geometry.skinBones, geometry.boneCount, geometry.skinWeights, geometry.weightCount,
+        geometry.skinPageTable, geometry.pageCount, skinHeader, pageIndex, pageVertices.z, false, c);
+}
 #endif
 
 float3 transformLumenHitNormalToWorld(float3x4 objectToWorld, float3 localNormal, float3 fallback)
@@ -659,6 +705,9 @@ LumenMinimalHardwareHit traceLumenHardwareMinimalRay(
         decoded = decodeStreamCommittedTriangleAtPage(
             pageIndex, localCluster, committedTriangleIndex,
             scene.streamPages, scene.streamPageTable, a, b, c, decodeCtx);
+        if (decoded) {
+            deformLumenHardwareSkinnedTriangle(scene, hit.instanceId, pageIndex, decodeCtx.vertices, a, b, c);
+        }
     }
 #else
     bool decoded = decodeLumenHardwareStandardTrianglePositions(scene, hit.instanceId, committedTriangleIndex, a, b, c);
@@ -912,6 +961,9 @@ LumenMinimalHardwareMaterialHit traceLumenHardwareMinimalRayMaterial(
         decoded = decodeStreamCommittedTriangleAtPage(
             pageIndex, localCluster, triangleIndex,
             scene.streamPages, scene.streamPageTable, a, b, c, decodeCtx);
+        if (decoded) {
+            deformLumenHardwareSkinnedTriangle(scene, outHit.base.instanceId, pageIndex, decodeCtx.vertices, a, b, c);
+        }
     }
 #else
     uint triangleIndex = query.CommittedPrimitiveIndex();

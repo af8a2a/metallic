@@ -39,6 +39,7 @@ public static const uint kSceneDeferredPreExposedHdr = 1u << 16u;
 public static const uint kSceneDeferredPreExposureExpShift = 17u;
 public static const uint kSceneDeferredPreExposureExpMask = 0x3fu;
 public static const int kSceneDeferredPreExposureExpBias = 32;
+public static const uint kSceneDeferredPixelBinning = 1u << 23u;
 public static const float kPreExposedHdrMaxFp16 = 65000.0f;
 
 [ForceInline]

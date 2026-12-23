@@ -2,6 +2,8 @@
 
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/Core/StreamSkinningParameters.h"
+#include "Runtime/Render/Core/StreamAssemblyParameters.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 
@@ -14,6 +16,9 @@
 #include "Runtime/Render/MeshletLOD.h"
 #include "Runtime/Render/Streamer/MeshletStreamCLAS.h"
 #include "Runtime/Render/Streamer/StreamCLASTessellation.h"
+#include "Runtime/Render/Streamer/StreamCLASSkinning.h"
+#include "Runtime/Render/Streamer/StreamAssemblyExpander.h"
+#include "Runtime/Render/Streamer/StreamAssemblyRayShadow.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/MeshletStreamResidency.h"
 #include "Runtime/Render/Streamer/MeshletStreamPrefetch.h"
@@ -324,6 +329,10 @@ struct MeshletStreamGPUBLASHeader {
     uint32_t tessGeometryAddressHigh = 0;
     uint32_t tessPatchCount = 0;
     uint32_t tessRejectedInstances = 0;
+    uint32_t skinGeometryAddressLow = 0;
+    uint32_t skinGeometryAddressHigh = 0;
+    uint32_t skinClusterCount = 0;
+    uint32_t skinInstanceCount = 0;
 };
 
 struct MeshletStreamGPUInstanceBLAS {
@@ -492,6 +501,10 @@ struct MeshletStreamGPURasterBindings {
     uint32_t oitNodeBuffer = UINT32_MAX;
     uint32_t oitNodeCapacity = 0;
     uint32_t oitHeadCapacity = 0;
+    uint32_t skinInstancesBuffer = UINT32_MAX;
+    uint32_t skinBonesBuffer = UINT32_MAX;
+    uint32_t skinWeightsBuffer = UINT32_MAX;
+    uint32_t skinPageTableBuffer = UINT32_MAX;
 };
 
 // Full scene geometry for an independent shadow view. This deliberately omits
@@ -513,6 +526,10 @@ struct MeshletStreamShadowGeometryView {
     uint32_t pageTableMutationSerial = 0;
     // Advances whenever instanceBuffer is rewritten (transforms, visibility, materials).
     uint64_t instanceStateRevision = 0;
+    StreamSkinningBindingView skinning{};
+    uint64_t skinningRevision = 0;
+    StreamAssemblyBindingView assembly{};
+    uint64_t assemblyRevision = 0;
     std::shared_ptr<MeshletStreamRuntime> owner;
 
     bool valid() const
@@ -536,6 +553,8 @@ struct MeshletStreamDeferredGPUResourcesView {
     uint32_t visibleRecordCapacity = 0;
     RayTracingAccelerationStructure* accelerationStructure = nullptr;
     Buffer* shadingChangeBuffer = nullptr;
+    StreamSkinningBindingView skinning{};
+    Buffer* assemblyTransformsBuffer = nullptr;
 
     bool valid() const
     {
@@ -582,6 +601,7 @@ struct MeshletStreamRayTracingView {
     uint32_t instanceMetaCount = 0;
     bool gpuSceneOpaqueClassified = false;
     bool hasTessellationSidecar = false;
+    bool hasSkinningSidecar = false;
     bool hasGroomInstance = false;
 
     bool valid() const
@@ -641,7 +661,7 @@ static_assert(sizeof(MeshletStreamGPUNode) == 48);
 static_assert(sizeof(MeshletStreamGPUDrawIndirect) == 12);
 static_assert(sizeof(MeshletStreamGPUTraversalHeader) == 32);
 static_assert(sizeof(MeshletStreamGPUTraversalWorkItem) == 16);
-static_assert(sizeof(MeshletStreamGPUBLASHeader) == 144);
+static_assert(sizeof(MeshletStreamGPUBLASHeader) == 160);
 static_assert(offsetof(MeshletStreamGPUBLASHeader, semanticChangeCount) ==
     METALLIC_STREAM_BLAS_SEMANTIC_CHANGE_WORD * sizeof(uint32_t));
 static_assert(sizeof(MeshletStreamGPUInstanceBLAS) == 64);
@@ -660,7 +680,7 @@ static_assert(offsetof(MeshletStreamGPUParams, rtRepresentationCacheBuffer) == 4
 static_assert(offsetof(MeshletStreamGPUParams, frontierTailBuffer) == 500);
 static_assert(offsetof(MeshletStreamGPUParams, frontierQueueBuffer) == 504);
 static_assert(offsetof(MeshletStreamGPUParams, frontierQueueCapacity) == 508);
-static_assert(sizeof(MeshletStreamGPURasterBindings) == 128);
+static_assert(sizeof(MeshletStreamGPURasterBindings) == 144);
 static_assert(sizeof(MeshletStreamUserPush) == 140);
 
 struct MeshletStreamRegionRange {
@@ -877,7 +897,7 @@ public:
     bool topLevelBuildPending() const { return topLevelBuildPending_; }
     RayTracingAccelerationStructure* accelerationStructure() const;
     Buffer* tlasInstanceBuffer() const { return tlasInstanceBuffer_.get(); }
-    uint32_t tlasInstanceCount() const { return asset_.instanceCount(); }
+    uint32_t tlasInstanceCount() const { return activeTlasInstanceCount(); }
 
     // Frame submissions share persistent CLAS/BLAS/TLAS storage and must be
     // ordered after all consumers of the preceding frame. RenderGraphExecutor
@@ -951,6 +971,30 @@ public:
     Result<> cmdEndDynamicPageWrite(CommandBuffer& commandBuffer,
         std::span<const uint32_t> deformedPages, bool geometryChanged,
         float dynamicBoundsMargin = 0.0f);
+    void setStreamSkinningView(const StreamSkinningBindingView& view)
+    {
+        const bool changed =
+            view.instances != streamSkinningView_.instances ||
+            view.bones != streamSkinningView_.bones ||
+            view.weights != streamSkinningView_.weights ||
+            view.pageTable != streamSkinningView_.pageTable ||
+            view.revision != streamSkinningView_.revision ||
+            view.maxBoundsPadding != streamSkinningView_.maxBoundsPadding;
+        streamSkinningView_ = view;
+        if (changed) {
+            ++streamSkinningRevision_;
+        }
+    }
+    const StreamSkinningBindingView& streamSkinningView() const { return streamSkinningView_; }
+    uint64_t streamSkinningRevision() const { return streamSkinningRevision_; }
+    void setStreamAssemblyView(const StreamAssemblyBindingView& view);
+    const StreamAssemblyBindingView& streamAssemblyView() const { return streamAssemblyView_; }
+    uint64_t streamAssemblyRevision() const { return streamAssemblyRevision_; }
+    uint32_t activeTlasInstanceCount() const;
+    Buffer* assemblyStatsBuffer() const
+    {
+        return assemblyExpander_ ? assemblyExpander_->statsBuffer() : nullptr;
+    }
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1043,6 +1087,11 @@ private:
     Result<> cmdBuildTlas(CommandBuffer& commandBuffer);
     Result<> cmdBuildTessellation(CommandBuffer& commandBuffer, const MeshletStreamFrameDesc& frame,
         const TraversalCheckpoint& checkpoint);
+    Result<> cmdBuildSkinnedClas(CommandBuffer& commandBuffer);
+    Result<> cmdExpandAssemblies(CommandBuffer& commandBuffer);
+    Result<> ensureTlasCapacity(uint32_t requiredInstances);
+    Result<> cmdBuildAssemblyExpandedInstances(CommandBuffer& commandBuffer);
+    Result<> cmdEmitAssemblyTlasInstances(CommandBuffer& commandBuffer);
     struct RequestReadback;
     Result<> copyRequestBufferForReadback(CommandBuffer& commandBuffer, RequestReadbackSubmission* submitReadback);
     Result<> recordRequestReadbackCopies(CommandBuffer& commandBuffer, Buffer& readback);
@@ -1106,6 +1155,8 @@ private:
     uint64_t instanceMetaTransformRevision_ = 0;
     uint64_t instanceMetaVisibilityRevision_ = 0;
     uint64_t instanceMetaRegionRevision_ = 0;
+    uint64_t instanceMetaAssemblyRevision_ = 0;
+    uint32_t instanceMetaAssemblySlotCount_ = 0;
     uint64_t instanceMetaLastFrameIndex_ = UINT64_MAX;
     bool instanceMetaValid_ = false;
     bool instanceMetaHadMoving_ = false;
@@ -1169,6 +1220,13 @@ private:
     std::unique_ptr<TLASInputPass> tlasInputPass_;
     std::unique_ptr<MeshletStreamCLASPool> clasPool_;
     std::shared_ptr<StreamCLASTessellation> tessellation_;
+    std::shared_ptr<StreamCLASSkinning> clasSkinning_;
+    std::shared_ptr<StreamAssemblyExpander> assemblyExpander_;
+    std::shared_ptr<StreamAssemblyRayShadow> assemblyRayShadow_;
+    uint32_t tlasInstanceCapacity_ = 0;
+    std::vector<std::unique_ptr<Buffer>> retiredTlasBuffers_;
+    std::vector<std::unique_ptr<RayTracingAccelerationStructure>> retiredTlas_;
+    std::vector<ResourceLease> retiredTlasLeases_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> pendingClasPlans_;
     std::unordered_map<uint32_t, MeshletStreamCLASPagePlan> dynamicClasPlanCache_;
     std::vector<uint32_t> pendingDynamicClasPages_;
@@ -1276,6 +1334,10 @@ private:
     bool screenSpacePagePriority_ = false;
     bool viewDrivenPageDemand_ = false;
     bool distributedPageDemand_ = false;
+    StreamSkinningBindingView streamSkinningView_{};
+    uint64_t streamSkinningRevision_ = 0;
+    StreamAssemblyBindingView streamAssemblyView_{};
+    uint64_t streamAssemblyRevision_ = 0;
     struct QuiescentCutState {
         struct Signature {
             std::array<float, 4> eye{};

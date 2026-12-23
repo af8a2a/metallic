@@ -18,6 +18,21 @@ inline constexpr uint32_t kMeshletStreamInvalidNodeIndex = std::numeric_limits<u
 inline constexpr float kMeshletStreamTerminalGroupError = std::numeric_limits<float>::max();
 inline constexpr uint32_t kMeshletStreamGroupTerminal = 1u;
 
+// Bitmask stored in MeshletStreamInstanceInfo::visible.
+// Bit 1 marks static instances promoted into the baked Nanite Assembly directory
+// so runtime suppresses duplicate static rendering while keeping 1:1 render-node mapping.
+inline constexpr uint32_t kMeshletStreamInstanceVisible = 1u << 0u;
+inline constexpr uint32_t kMeshletStreamInstanceAssemblyOwned = 1u << 1u;
+
+// Nanite Assembly directory constants (binary-compatible with Shaders/Interop/StreamAssembly.h).
+inline constexpr uint32_t kMeshletStreamAssemblyInvalidIndex = 0xffffffffu;
+inline constexpr uint32_t kMeshletStreamAssemblyFlagKeepBaseWhenExpanded = 1u << 0u;
+inline constexpr uint32_t kMeshletStreamAssemblyPartFlagOrthogonalize = 1u << 0u;
+inline constexpr uint32_t kMeshletStreamAssemblyPartFlagWind = 1u << 1u;
+inline constexpr uint32_t kMeshletStreamAssemblyInstFlagVisible = 1u << 0u;
+inline constexpr uint32_t kMeshletStreamAssemblyInstFlagSkinned = 1u << 1u;
+inline constexpr uint32_t kMeshletStreamAssemblyInstFlagWind = 1u << 2u;
+
 inline constexpr uint32_t kMeshletStreamPayloadAttributePosition = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamPayloadAttributeNormal = 1u << 1u;
 inline constexpr uint32_t kMeshletStreamPayloadAttributeTexcoord0 = 1u << 2u;
@@ -213,6 +228,74 @@ struct MeshletStreamPayloadCluster {
     float coneAxisLodError[4] = {};
 };
 
+// Persistent Nanite Assembly directory records stored in the optional trailing
+// section of .meshstream.bin (bit-exact mirror of Shaders/Interop/StreamAssembly.h).
+struct MeshletStreamAssemblyDescriptor {
+    uint32_t basePrimitiveIndex = kMeshletStreamAssemblyInvalidIndex;
+    uint32_t baseMaterialIndex = kMeshletStreamAssemblyInvalidIndex;
+    uint32_t partOffset = 0;
+    uint32_t partCount = 0;
+    float boundsCenterX = 0.0f;
+    float boundsCenterY = 0.0f;
+    float boundsCenterZ = 0.0f;
+    float boundsRadius = 0.0f;
+    float coarseSwitchError = 0.0f;
+    uint32_t flags = 0;
+    uint32_t reserved0 = 0;
+    uint32_t reserved1 = 0;
+};
+
+struct MeshletStreamAssemblyPartPlacement {
+    uint32_t partPrimitiveIndex = kMeshletStreamAssemblyInvalidIndex;
+    uint32_t materialOverrideIndex = kMeshletStreamAssemblyInvalidIndex;
+    uint32_t boneInfluenceOffset = 0;
+    uint32_t boneInfluenceCount = 0;
+    float localToAssemblyRow0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float localToAssemblyRow1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    float localToAssemblyRow2[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+    float boundsCenterX = 0.0f;
+    float boundsCenterY = 0.0f;
+    float boundsCenterZ = 0.0f;
+    float boundsRadius = 0.0f;
+    float windAmplitudeScale = 0.0f;
+    float windPhaseOffset = 0.0f;
+    uint32_t flags = 0;
+    uint32_t reserved0 = 0;
+};
+
+struct MeshletStreamAssemblyBoneInfluence {
+    uint32_t boneIndex = 0;
+    float weight = 0.0f;
+};
+
+struct MeshletStreamAssemblyInstance {
+    uint32_t assemblyIndex = 0;
+    uint32_t templateInstanceIndex = 0;
+    uint32_t templateGpuSceneInstanceIndex = 0;
+    uint32_t flags = kMeshletStreamAssemblyInstFlagVisible;
+    uint32_t boneCount = 0;
+    uint32_t currBoneOffset = 0;
+    uint32_t prevBoneOffset = 0;
+    float windStrength = 0.0f;
+    float windPhase = 0.0f;
+    float prevWindPhase = 0.0f;
+    uint32_t reserved0 = 0;
+    uint32_t reserved1 = 0;
+    float currWorld0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float currWorld1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    float currWorld2[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+    float currWorld3[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float prevWorld0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float prevWorld1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    float prevWorld2[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+    float prevWorld3[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+static_assert(sizeof(MeshletStreamAssemblyDescriptor) == 48);
+static_assert(sizeof(MeshletStreamAssemblyPartPlacement) == 96);
+static_assert(sizeof(MeshletStreamAssemblyBoneInfluence) == 8);
+static_assert(sizeof(MeshletStreamAssemblyInstance) == 176);
+
 class MeshletStreamAsset {
 public:
     MeshletStreamAsset();
@@ -245,6 +328,11 @@ public:
     uint32_t groupCount() const;
     uint32_t nodeCount() const;
     uint32_t pageCount() const;
+    bool hasAssemblies() const;
+    uint32_t assemblyCount() const;
+    uint32_t assemblyPartCount() const;
+    uint32_t assemblyBoneInfluenceCount() const;
+    uint32_t assemblyInstanceCount() const;
     uint32_t maxPagePayloadBytes() const;
     uint32_t maxClusterVertices() const;
     uint32_t maxClusterTriangles() const;
@@ -267,6 +355,10 @@ public:
     std::span<const uint64_t> pagePayloadOffsets() const;
     std::span<const uint64_t> geometryPagePayloadOffsets(uint32_t geometryIndex) const;
     std::span<const uint8_t> pagePayload(uint32_t pageIndex) const;
+    std::span<const MeshletStreamAssemblyDescriptor> assemblies() const;
+    std::span<const MeshletStreamAssemblyPartPlacement> assemblyParts() const;
+    std::span<const MeshletStreamAssemblyBoneInfluence> assemblyBoneInfluences() const;
+    std::span<const MeshletStreamAssemblyInstance> assemblyInstances() const;
 
 private:
     struct Impl;
@@ -277,6 +369,19 @@ private:
     Impl* impl_ = nullptr;
 };
 
+struct MeshletStreamAssemblyCookOptions {
+    bool autoExtract = false;
+    uint32_t minAssemblyInstances = 2;
+    uint32_t minPartsPerAssembly = 2;
+    uint32_t maxPartsPerAssembly = 512;
+    float defaultCoarseSwitchError = 0.0f;
+    // Optional explicit Assembly definitions persisted directly into .meshstream.bin.
+    std::vector<MeshletStreamAssemblyDescriptor> assemblies;
+    std::vector<MeshletStreamAssemblyPartPlacement> parts;
+    std::vector<MeshletStreamAssemblyBoneInfluence> boneInfluences;
+    std::vector<MeshletStreamAssemblyInstance> instances;
+};
+
 struct MeshletStreamAssetBuildDesc {
     const Scene* scene = nullptr;
     // Optional current instance metadata when geometry is imported for cooking.
@@ -284,6 +389,7 @@ struct MeshletStreamAssetBuildDesc {
     std::filesystem::path sourcePath;
     std::filesystem::path outputPath;
     MeshletStreamPayloadCompression compressionMode = MeshletStreamPayloadCompression::None;
+    MeshletStreamAssemblyCookOptions assemblyOptions;
 };
 
 struct MeshletStreamAssetOfflineBuildStats {
@@ -319,6 +425,7 @@ struct MeshletStreamAssetOfflineBuildDesc {
     uint32_t partialCheckpointGeometryInterval = 64;
     MeshletStreamAssetOfflineBuildStats* stats = nullptr;
     MeshletBuildOptions meshletOptions;
+    MeshletStreamAssemblyCookOptions assemblyOptions;
     std::function<void(const MeshletStreamCookProgress&)> progress;
 };
 

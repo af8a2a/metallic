@@ -381,7 +381,13 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
         asfloat(pageWords[clusterWord + 13u]),
         asfloat(pageWords[clusterWord + 14u]));
     float rawSphereRadius = asfloat(pageWords[clusterWord + 15u]);
-    float localSphereRadius = max(rawSphereRadius, 0.0);
+    bool isAssemblyPart = (group.flags & kStreamAssemblyGroupFlagPart) != 0u;
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(rasterBindings.skinInstancesBuffer, group.gpuSceneInstanceIndex);
+    bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
+    float skinBoundsPad = isSkinned ? max(skinHeader.boundsPadding, 0.0) : 0.0;
+    float localSphereRadius = max(rawSphereRadius, 0.0) + skinBoundsPad;
     float3 worldSphereCenter =
         group.world0.xyz * localSphereCenter.x +
         group.world1.xyz * localSphereCenter.y +
@@ -400,7 +406,7 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
 
     bool reflected = dot(cross(group.world0.xyz, group.world1.xyz), group.world2.xyz) < 0.0;
     float coneCutoff = asfloat(pageWords[clusterWord + 19u]);
-    if (testVisibility && rasterBindings.displacementBound == 0.0 && (instanceFlags & kInstanceDoubleSided) == 0u &&
+    if (testVisibility && !isSkinned && rasterBindings.displacementBound == 0.0 && (instanceFlags & kInstanceDoubleSided) == 0u &&
         (rasterBindings.cullingFlags & kCullMeshletNormalCone) != 0u && coneCutoff < 0.9999) {
         float3 localConeApex = float3(
             asfloat(pageWords[clusterWord + 16u]),
@@ -434,8 +440,11 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
 
     StructuredBuffer<uint> visibilityStates =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(rasterBindings.instanceVisibilityBuffer));
+    uint instanceVisState = isAssemblyPart
+        ? kStreamInstanceVisEarlyVisible
+        : visibilityStates[group.gpuSceneInstanceIndex];
     if (testVisibility && !streamClusterVisibleInOcclusionPhase(worldSphereCenter, worldSphereRadius,
-        visibilityStates[group.gpuSceneInstanceIndex], params, rasterBindings, push, retryLate,
+        instanceVisState, params, rasterBindings, push, retryLate,
         (instanceFlags & kInstanceToonOverlay) != 0u)) {
         return false;
     }
@@ -497,6 +506,19 @@ public float4 streamProjectWorldToClip(float3 worldPosition, ViewConstants view)
     return clip;
 }
 
+public StreamSkinningHandles loadStreamRasterSkinHandles(GPUDrivenStreamAssetPush push)
+{
+    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rh =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+    GPUDrivenStreamAssetRasterBindings b = rh[0];
+    StreamSkinningHandles h;
+    h.instancesBuffer = b.skinInstancesBuffer;
+    h.bonesBuffer = b.skinBonesBuffer;
+    h.weightsBuffer = b.skinWeightsBuffer;
+    h.pageTableBuffer = b.skinPageTableBuffer;
+    return h;
+}
+
 public float4 streamClusterClipWithView(StreamRasterCluster c, uint vertex, GPUDrivenStreamAssetPush push, ViewConstants view)
 {
     StructuredBuffer<uint> pages =
@@ -506,6 +528,15 @@ public float4 streamClusterClipWithView(StreamRasterCluster c, uint vertex, GPUD
     uint word = c.positionWord + vertex * c.positionStrideWords;
     float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
     uint groupIndex = c.groupIndex;
+    bool isAssemblyPart = (groups[groupIndex].flags & kStreamAssemblyGroupFlagPart) != 0u;
+    StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
+    if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
+        local = deformStreamLocalPosition(
+            skinHandles, skinHeader, groups[groupIndex].pageIndex, c.vertexOffset + vertex, false, local);
+    }
     float3 world = groups[groupIndex].world0.xyz * local.x + groups[groupIndex].world1.xyz * local.y +
         groups[groupIndex].world2.xyz * local.z + groups[groupIndex].world3.xyz;
     return streamProjectWorldToClip(world, view);

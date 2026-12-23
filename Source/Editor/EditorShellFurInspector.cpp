@@ -34,6 +34,11 @@ bool isShellFurGeometryPassType(std::string_view type)
     return type == "ShellFurVisibilityPass" || type == "ShellFurBlendPass";
 }
 
+bool isShellFurBlendPassType(std::string_view type)
+{
+    return type == "ShellFurBlendPass";
+}
+
 struct DebugViewOption {
     const char* label;
     const char* key;
@@ -71,6 +76,15 @@ bool effectiveBoolProperty(const render::RenderGraphNode& node, const char* key,
 {
     if (const auto* val = effectivePropertyPtr(node, key); val != nullptr && val->is_boolean()) {
         return val->get<bool>();
+    }
+    return fallback;
+}
+
+float effectiveFloatProperty(const render::RenderGraphNode& node, const char* key, float fallback)
+{
+    if (const auto* val = effectivePropertyPtr(node, key); val != nullptr && val->is_number()) {
+        const float v = val->get<float>();
+        return std::isfinite(v) ? v : fallback;
     }
     return fallback;
 }
@@ -264,18 +278,30 @@ bool EditorApplication::setShellFurPassProperty(const char* key, render::RenderG
     if (key == nullptr) {
         return false;
     }
+    const std::string_view k(key);
+    const bool blendOnly =
+        k == "hybridCoreBlend" ||
+        k == "hybridCoreSplitFraction" ||
+        k == "hybridCoreCoverageThreshold" ||
+        k == "ssBounceEnabled" ||
+        k == "ssBounceStrength" ||
+        k == "ssContactAoStrength" ||
+        k == "ssBounceRadius";
     const bool geomOnly =
-        std::string_view(key) == "overrideParameters" ||
-        std::string_view(key) == "autoAttachPrimaryMesh" ||
-        std::string_view(key) == "enableAdaptiveLod" ||
-        std::string_view(key) == "enableNormalConeCull" ||
-        std::string_view(key) == "enableHzbCull" ||
-        std::string_view(key) == "enableFins" ||
-        std::string_view(key) == "enableProxySimplification";
+        k == "overrideParameters" ||
+        k == "autoAttachPrimaryMesh" ||
+        k == "enableAdaptiveLod" ||
+        k == "enableNormalConeCull" ||
+        k == "enableHzbCull" ||
+        k == "useIndirectPreCull" ||
+        k == "enableFins" ||
+        k == "enableProxySimplification";
 
     bool updated = false;
     for (const auto& node : renderGraph_.nodes()) {
-        const bool match = geomOnly ? isShellFurGeometryPassType(node.type) : isShellFurPassType(node.type);
+        const bool match = blendOnly
+            ? isShellFurBlendPassType(node.type)
+            : (geomOnly ? isShellFurGeometryPassType(node.type) : isShellFurPassType(node.type));
         if (!match) {
             continue;
         }
@@ -663,15 +689,15 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
         }
         edited |= ImGui::SliderFloat("Fur Length (m)", &fur.furLength, 0.002f, 0.25f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Shell Distribution Power", &fur.shellDistributionPower, 0.25f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-        edited |= ImGui::SliderFloat("Strand Density", &fur.strandDensity, 16.0f, 400.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("Strand Density", &fur.strandDensity, 16.0f, 3000.0f, "%.1f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Strand Radius", &fur.strandRadius, 0.05f, 0.95f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Taper Power", &fur.taperPower, 0.20f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-        edited |= ImGui::SliderFloat("Clump Scale", &fur.clumpScale, 1.0f, 96.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("Clump Scale", &fur.clumpScale, 1.0f, 512.0f, "%.1f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Clump Strength", &fur.clumpStrength, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Curl Amplitude", &fur.curlAmplitude, 0.0f, 0.05f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Curl Frequency", &fur.curlFrequency, 0.0f, 32.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::DragFloat3("Comb Direction", &fur.combDirection.x, 0.02f, -1.0f, 1.0f, "%.2f");
-        edited |= ImGui::SliderFloat("Comb Strength", &fur.combStrength, 0.0f, 1.5f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("Comb Strength", &fur.combStrength, 0.0f, 2.5f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Micro-Parallax Steps", &fur.microParallaxSteps, 0.0f, 4.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
     }
 
@@ -731,7 +757,7 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
     if (ImGui::CollapsingHeader("Color & Shading")) {
         edited |= ImGui::ColorEdit3("Root Color", &fur.rootColor.x, ImGuiColorEditFlags_Float);
         edited |= ImGui::ColorEdit3("Tip Color", &fur.tipColor.x, ImGuiColorEditFlags_Float);
-        edited |= ImGui::SliderFloat("Color Curve", &fur.colorCurve, 0.20f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("Color Curve", &fur.colorCurve, 0.10f, 4.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Color Variation", &fur.colorVariation, 0.0f, 0.8f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Roughness", &fur.roughness, 0.06f, 0.95f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Azimuthal Roughness", &fur.azimuthalRoughness, 0.08f, 0.95f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
@@ -739,6 +765,11 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
         edited |= ImGui::SliderFloat("AO Power", &fur.aoPower, 0.2f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Self-Shadow Density", &fur.selfShadowDensity, 0.0f, 8.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         edited |= ImGui::SliderFloat("Backscatter Strength", &fur.backscatterStrength, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::Separator();
+        edited |= ImGui::SliderFloat("Guard Hair Strength", &fur.guardHairStrength, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("Guard Hair Freq Ratio", &fur.guardHairDensityRatio, 0.15f, 0.85f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("Guard Hair Tip Boost", &fur.guardHairTipBoost, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        edited |= ImGui::SliderFloat("UV Derivative AA Filter", &fur.uvFilterStrength, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
     }
 
     // 4. Wind & Inertial Lag Physics
@@ -791,9 +822,54 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
                 setShellFurPassProperty("enableNormalConeCull", ncCull);
             }
             bool hzbCull = effectiveBoolProperty(node, "enableHzbCull", true);
-            if (ImGui::Checkbox("Previous-Frame HZB Occlusion Cull", &hzbCull)) {
+            if (ImGui::Checkbox("Current-Frame HZB Occlusion Cull", &hzbCull)) {
                 setShellFurPassProperty("enableHzbCull", hzbCull);
             }
+            bool indirectPreCull = effectiveBoolProperty(node, "useIndirectPreCull", true);
+            if (ImGui::Checkbox("Compute Pre-Cull + Indirect Draw", &indirectPreCull)) {
+                setShellFurPassProperty("useIndirectPreCull", indirectPreCull);
+            }
+            break;
+        }
+
+        // Live ShellFurBlendPass Hybrid Core+Tip & SS-FurBounce controls
+        for (const auto& node : renderGraph_.nodes()) {
+            if (!isShellFurBlendPassType(node.type)) { continue; }
+            ImGui::Separator();
+            ImGui::TextDisabled("Live Blend & SS-FurBounce (%s)", node.name.c_str());
+            bool hybridCore = effectiveBoolProperty(node, "hybridCoreBlend", true);
+            if (ImGui::Checkbox("Hybrid Deferred-Core + Alpha-Tip", &hybridCore)) {
+                setShellFurPassProperty("hybridCoreBlend", hybridCore);
+            }
+            ImGui::BeginDisabled(!hybridCore);
+            float splitFrac = effectiveFloatProperty(node, "hybridCoreSplitFraction", 0.62f);
+            if (ImGui::SliderFloat("Core Shell Fraction", &splitFrac, 0.15f, 0.85f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                setShellFurPassProperty("hybridCoreSplitFraction", splitFrac);
+            }
+            float covThresh = effectiveFloatProperty(node, "hybridCoreCoverageThreshold", 0.42f);
+            if (ImGui::SliderFloat("Core Coverage Threshold", &covThresh, 0.15f, 0.90f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                setShellFurPassProperty("hybridCoreCoverageThreshold", covThresh);
+            }
+            ImGui::EndDisabled();
+
+            bool ssBounce = effectiveBoolProperty(node, "ssBounceEnabled", true);
+            if (ImGui::Checkbox("SS-FurBounce (Color Bounce + Contact AO)", &ssBounce)) {
+                setShellFurPassProperty("ssBounceEnabled", ssBounce);
+            }
+            ImGui::BeginDisabled(!ssBounce);
+            float bounceStr = effectiveFloatProperty(node, "ssBounceStrength", 1.0f);
+            if (ImGui::SliderFloat("SS Bounce Strength", &bounceStr, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                setShellFurPassProperty("ssBounceStrength", bounceStr);
+            }
+            float contactAo = effectiveFloatProperty(node, "ssContactAoStrength", 0.45f);
+            if (ImGui::SliderFloat("SS Contact AO Strength", &contactAo, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                setShellFurPassProperty("ssContactAoStrength", contactAo);
+            }
+            float bounceRad = effectiveFloatProperty(node, "ssBounceRadius", 0.45f);
+            if (ImGui::SliderFloat("SS Bounce World Radius (m)", &bounceRad, 0.05f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                setShellFurPassProperty("ssBounceRadius", bounceRad);
+            }
+            ImGui::EndDisabled();
             break;
         }
     }
@@ -956,6 +1032,10 @@ bool EditorApplication::runShellFurInspectorSmokeTest()
     edited.enableProxySimplification = true;
     edited.proxyTargetTriangles = 12000u;
     edited.proxyMaxError = 0.018f;
+    edited.guardHairStrength = 0.65f;
+    edited.guardHairDensityRatio = 0.40f;
+    edited.guardHairTipBoost = 0.42f;
+    edited.uvFilterStrength = 1.0f;
 
     if (!expect(scene_.setShellFurInstance(edited), "Apply full ShellFurInstance edit to SceneDocument")) {
         return false;
@@ -964,8 +1044,16 @@ bool EditorApplication::runShellFurInspectorSmokeTest()
     updateSceneDirtyState();
     notifyShellFurChanged();
 
-    // 5. Real-time Debug View switching across FurVis / FurLit / FurBlend + live GPU frames.
-    for (const char* viewKey : {"lodHeatmap", "finsOnly", "hairTangent", "shaded"}) {
+    // 5. Real-time Debug View switching (including Overdraw) + Live SS-FurBounce / Hybrid Blend pass property sync.
+    if (!expect(setShellFurPassProperty("useIndirectPreCull", true), "Toggle useIndirectPreCull live") ||
+        !expect(setShellFurPassProperty("hybridCoreBlend", true), "Toggle hybridCoreBlend live") ||
+        !expect(setShellFurPassProperty("ssBounceEnabled", true), "Enable ssBounceEnabled live") ||
+        !expect(setShellFurPassProperty("ssBounceStrength", 1.25f), "Tune ssBounceStrength live") ||
+        !expect(setShellFurPassProperty("ssContactAoStrength", 0.50f), "Tune ssContactAoStrength live") ||
+        !expect(setShellFurPassProperty("ssBounceRadius", 0.50f), "Tune ssBounceRadius live")) {
+        return false;
+    }
+    for (const char* viewKey : {"lodHeatmap", "finsOnly", "hairTangent", "overdraw", "shaded"}) {
         setShellFurDebugView(viewKey);
         if (!expect(activeShellFurDebugView() == viewKey, "Debug View switched live on Shell-Fur passes")) {
             return false;
@@ -974,6 +1062,12 @@ bool EditorApplication::runShellFurInspectorSmokeTest()
         if (!renderFrame() || !expect(viewportPreviewValid_, "Viewport rendered cleanly after Debug View switch")) {
             return false;
         }
+    }
+    if (!expect(setShellFurPassProperty("ssBounceEnabled", false), "Disable ssBounceEnabled live") ||
+        !renderFrame() || !expect(viewportPreviewValid_, "Viewport rendered cleanly with SS-FurBounce disabled") ||
+        !expect(setShellFurPassProperty("ssBounceEnabled", true), "Re-enable ssBounceEnabled live") ||
+        !renderFrame() || !expect(viewportPreviewValid_, "Viewport rendered cleanly with SS-FurBounce re-enabled")) {
+        return false;
     }
 
     // 6. Verify GPU ShellFurSubsystem snapshot reflects Proxy simplification & all 3 Bindless control maps.
@@ -1025,7 +1119,11 @@ bool EditorApplication::runShellFurInspectorSmokeTest()
         std::abs(rt.stiffness - 34.0f) < 1e-2f &&
         rt.enableProxySimplification == true &&
         rt.proxyTargetTriangles == 12000u &&
-        std::abs(rt.proxyMaxError - 0.018f) < 1e-4f;
+        std::abs(rt.proxyMaxError - 0.018f) < 1e-4f &&
+        std::abs(rt.guardHairStrength - 0.65f) < 1e-4f &&
+        std::abs(rt.guardHairDensityRatio - 0.40f) < 1e-4f &&
+        std::abs(rt.guardHairTipBoost - 0.42f) < 1e-4f &&
+        std::abs(rt.uvFilterStrength - 1.0f) < 1e-4f;
     if (!expect(roundTripOk, "Reloaded ShellFurInstance matches all saved Inspector edits")) {
         return false;
     }

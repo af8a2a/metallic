@@ -1,12 +1,52 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <span>
+#include <string>
+
+#include "Runtime/Render/GAPI/RHI.h"
 
 namespace metallic::render {
 
+class Buffer;
+class CommandBuffer;
+class Device;
 class RenderGraphPass;
+class ResourceRegistry;
+class Texture;
+class TextureView;
+struct ShellFurSnapshot;
 
 namespace builtin_pass {
+
+struct ShellFurVSMShadowFaceTarget {
+    Texture* atlas = nullptr;
+    TextureView* atlasView = nullptr;
+    Buffer* pageTable = nullptr;
+    Buffer* projections = nullptr;
+    uint32_t physicalPagesX = 0u;
+    uint32_t physicalPagesY = 0u;
+    uint32_t clipmapCount = 0u;
+    uint32_t pageSize = 0u;
+    bool isLocalLight = false;
+};
+
+class ShellFurVSMShadowCaster {
+public:
+    virtual ~ShellFurVSMShadowCaster() = default;
+    virtual Result<> record(
+        Device& device,
+        CommandBuffer& commands,
+        ResourceRegistry& registry,
+        const ShellFurSnapshot& snapshot,
+        std::span<const ShellFurVSMShadowFaceTarget> faces,
+        uint32_t shadowShellCount,
+        float shadowDensityScale,
+        std::string& log) = 0;
+};
+
+std::unique_ptr<ShellFurVSMShadowCaster> createShellFurVSMShadowCaster();
 
 std::unique_ptr<RenderGraphPass> createClearColorPass();
 std::unique_ptr<RenderGraphPass> createLightGridDebugPass();

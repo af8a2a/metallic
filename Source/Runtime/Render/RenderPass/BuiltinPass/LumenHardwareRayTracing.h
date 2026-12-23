@@ -77,6 +77,7 @@ enum LumenHWRTSceneFlags : uint32_t {
     kLumenHWRTFlagHasTessSidecar    = 1u << 1,
     kLumenHWRTFlagAllowGroomHits    = 1u << 2,
     kLumenHWRTFlagStandardTriangles = 1u << 3,
+    kLumenHWRTFlagHasSkinSidecar    = 1u << 4,
 };
 
 // 64-byte, 8-byte-aligned shared bindless parameter block matching
@@ -414,9 +415,15 @@ inline Result<ShaderLumenHardwareTraceBindings> bindLumenHardwareTrace(
     } else {
         bindings.streamPages = writer.buffer(rtView->stream.pageBuffer);
         bindings.streamPageTable = writer.buffer(rtView->stream.pageTableBuffer);
-        if (rtView->hasTessellationSidecar && rtView->stream.shadingChangeBuffer != nullptr) {
+        if ((rtView->hasTessellationSidecar || rtView->hasSkinningSidecar) &&
+            rtView->stream.shadingChangeBuffer != nullptr) {
             bindings.streamChanges = writer.buffer(rtView->stream.shadingChangeBuffer);
-            bindings.flags |= kLumenHWRTFlagHasTessSidecar;
+            if (rtView->hasTessellationSidecar) {
+                bindings.flags |= kLumenHWRTFlagHasTessSidecar;
+            }
+            if (rtView->hasSkinningSidecar) {
+                bindings.flags |= kLumenHWRTFlagHasSkinSidecar;
+            }
         }
         bindings.instanceMetaCount = rtView->instanceMetaCount;
     }

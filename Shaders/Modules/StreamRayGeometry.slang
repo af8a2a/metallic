@@ -6,6 +6,7 @@ import GPUDriven;
 import ScenePathTypes;
 import ScenePathMath;
 #include "../Interop/StreamCLASTessellation.h"
+#include "../Interop/StreamCLASSkinning.h"
 
 namespace Metallic.StreamGeometry
 {
@@ -59,6 +60,53 @@ bool streamRayTessellationTriangle(uint clusterId, uint triangle,
         domains[i] = float3(1.0 - vertex.sourceU - vertex.sourceV, vertex.sourceU, vertex.sourceV);
     }
     return true;
+}
+
+void streamRaySkinningDeform(
+    StreamInstance instance,
+    uint pageIndex,
+    uint3 pageVertices,
+    bool deformFrame,
+    inout float3 a,
+    inout float3 b,
+    inout float3 c,
+    inout float3 n[3],
+    inout float4 tangents[3])
+{
+    // Nanite Assembly parts already carry their bone-skinned / wind-swayed world transform in instance.world0..3.
+    if ((instance.visible & kStreamInstanceFlagAssemblyPart) != 0u) { return; }
+    let changes = resolveBuffer<StructuredBuffer<uint>>(
+        getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRayStreamChangesOffset));
+    uint count, stride;
+    changes.GetDimensions(count, stride);
+    if (count < METALLIC_STREAM_BLAS_HEADER_WORDS) { return; }
+    uint64_t address = uint64_t(changes[METALLIC_STREAM_BLAS_SKIN_ADDRESS_WORD]) |
+        (uint64_t(changes[METALLIC_STREAM_BLAS_SKIN_ADDRESS_WORD + 1u]) << 32u);
+    if (address == 0u) { return; }
+    let geometry = *((StreamCLASSkinningGeometry*)address);
+    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstanceBDA(
+        geometry.skinInstances, geometry.instanceCount, instance.gpuSceneInstanceIndex);
+    if ((skinHeader.flags & kStreamSkinFlagEnabled) == 0u) { return; }
+    float3 positions[3] = {a, b, c};
+    [unroll]
+    for (uint i = 0u; i < 3u; ++i) {
+        float3 outP, outN, outT;
+        deformStreamLocalVertexBDA(
+            geometry.skinBones, geometry.boneCount,
+            geometry.skinWeights, geometry.weightCount,
+            geometry.skinPageTable, geometry.pageCount,
+            skinHeader, pageIndex, pageVertices[i], false,
+            positions[i], n[i], tangents[i].xyz, deformFrame,
+            outP, outN, outT);
+        positions[i] = outP;
+        if (deformFrame) {
+            n[i] = outN;
+            tangents[i].xyz = outT;
+        }
+    }
+    a = positions[0];
+    b = positions[1];
+    c = positions[2];
 }
 
 // Keep resource resolution lazy and preserve the original bounds-check/load order.
@@ -154,6 +202,8 @@ public bool streamRaySurface(uint instanceIndex, uint clusterId, uint triangle, 
         for (uint i = 0u; i < 3u; ++i) {
             uv[i] = sourceUv[0] * microDomains[i].x + sourceUv[1] * microDomains[i].y + sourceUv[2] * microDomains[i].z;
         }
+    } else {
+        streamRaySkinningDeform(instance, address.x, triangleContext.vertices, !shadowOnly, a, b, c, n, tangents);
     }
     float3 localGeometry = streamRayTriangleNormal(b - a, c - a, float3(0, 1, 0));
     hit.geometryNormal = streamRayNormal(instance, localGeometry);

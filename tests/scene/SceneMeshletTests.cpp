@@ -1,4 +1,5 @@
 #include "SceneTestsInternal.h"
+#include "Runtime/Scene/MeshletStreamGPUCodec.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1258,5 +1259,198 @@ TEST(SceneImport, MeshletStreamCookWorkersProgressAndRecovery)
     ASSERT_TRUE(asset.open(resumedPath, reason)) << reason;
     EXPECT_EQ(asset.geometryCount(), 2u);
     EXPECT_EQ(asset.instanceCount(), 2u);
+}
+
+TEST(SceneMeshletTest, StreamAssemblyCookAndTranscodeRoundTrip)
+{
+    namespace fs = std::filesystem;
+    namespace scene = metallic::scene;
+    const fs::path dir = fs::temp_directory_path() / "metallic_stream_assembly_cook_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    ASSERT_FALSE(ec);
+
+    // Build a binary buffer containing 3 simple quad meshes: Trunk (0), Branch (1), Boulder (2).
+    std::vector<uint8_t> bin;
+    struct MeshBuf { size_t posOff, posBytes, normOff, normBytes, idxOff, idxBytes; float mn[3], mx[3]; };
+    auto appendQuad = [&](float w, float h) -> MeshBuf {
+        const float hw = w * 0.5f;
+        const float pos[12] = {-hw, 0.0f, 0.0f, hw, 0.0f, 0.0f, hw, h, 0.0f, -hw, h, 0.0f};
+        const float norm[12] = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+        const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+        auto align4 = [&]() { while (bin.size() & 3u) bin.push_back(0u); };
+        auto append = [&](const void* p, size_t n) {
+            align4();
+            const size_t off = bin.size();
+            const auto* b = static_cast<const uint8_t*>(p);
+            bin.insert(bin.end(), b, b + n);
+            return off;
+        };
+        MeshBuf mb{};
+        mb.posOff = append(pos, sizeof(pos)); mb.posBytes = sizeof(pos);
+        mb.normOff = append(norm, sizeof(norm)); mb.normBytes = sizeof(norm);
+        mb.idxOff = append(idx, sizeof(idx)); mb.idxBytes = sizeof(idx);
+        mb.mn[0] = -hw; mb.mn[1] = 0.0f; mb.mn[2] = 0.0f;
+        mb.mx[0] = hw; mb.mx[1] = h; mb.mx[2] = 0.0f;
+        return mb;
+    };
+    const MeshBuf trunk = appendQuad(0.24f, 1.2f);
+    const MeshBuf branch = appendQuad(0.42f, 0.52f);
+    const MeshBuf boulder = appendQuad(0.6f, 0.5f);
+
+    const fs::path binPath = dir / "ForestAssembly.bin";
+    {
+        std::ofstream out(binPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+
+    constexpr uint32_t kTrees = 8u;
+    constexpr uint32_t kBranchesPerTree = 6u;
+    std::ostringstream nodesJson;
+    std::ostringstream rootNodesJson;
+    uint32_t nextNode = 0u;
+    bool firstNode = true;
+    bool firstRoot = true;
+    auto pushNode = [&](const std::string& body) -> uint32_t {
+        if (!firstNode) { nodesJson << ",\n"; }
+        firstNode = false;
+        nodesJson << "    " << body;
+        return nextNode++;
+    };
+
+    for (uint32_t t = 0u; t < kTrees; ++t) {
+        const uint32_t rootIdx = nextNode;
+        if (!firstRoot) { rootNodesJson << ", "; }
+        firstRoot = false;
+        rootNodesJson << rootIdx;
+
+        std::ostringstream children;
+        for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+            if (b > 0u) { children << ", "; }
+            children << (rootIdx + 1u + b);
+        }
+        const float tx = (float(t % 4u) - 1.5f) * 2.0f;
+        const float tz = -float(t / 4u) * 2.5f;
+        pushNode("{\"name\":\"Tree_" + std::to_string(t) + "\",\"mesh\":0,\"translation\":[" +
+            std::to_string(tx) + ",0.0," + std::to_string(tz) + "],\"children\":[" + children.str() + "]}");
+        for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+            const float bx = (b & 1u) ? 0.35f : -0.35f;
+            const float by = 0.25f + float(b) * 0.16f;
+            pushNode("{\"name\":\"Branch_" + std::to_string(t) + "_" + std::to_string(b) +
+                "\",\"mesh\":1,\"translation\":[" + std::to_string(bx) + "," + std::to_string(by) + ",0.0]}");
+        }
+    }
+    const uint32_t boulderNode = pushNode("{\"name\":\"Boulder_0\",\"mesh\":2,\"translation\":[0.0,0.0,1.5]}");
+    rootNodesJson << ", " << boulderNode;
+
+    const fs::path gltfPath = dir / "ForestAssembly.gltf";
+    {
+        std::ofstream out(gltfPath, std::ios::binary | std::ios::trunc);
+        out << "{\n"
+            << "  \"asset\": {\"version\": \"2.0\"},\n"
+            << "  \"scene\": 0,\n"
+            << "  \"scenes\": [{\"nodes\": [" << rootNodesJson.str() << "]}],\n"
+            << "  \"nodes\": [\n" << nodesJson.str() << "\n  ],\n"
+            << "  \"materials\": [\n"
+            << "    {\"name\":\"Bark\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.45,0.28,0.16,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.8}},\n"
+            << "    {\"name\":\"Foliage\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.14,0.72,0.20,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.6}},\n"
+            << "    {\"name\":\"Rock\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.48,0.48,0.52,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.9}}\n"
+            << "  ],\n"
+            << "  \"meshes\": [\n"
+            << "    {\"name\":\"TrunkMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0}]},\n"
+            << "    {\"name\":\"BranchMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":3,\"NORMAL\":4},\"indices\":5,\"material\":1}]},\n"
+            << "    {\"name\":\"BoulderMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":6,\"NORMAL\":7},\"indices\":8,\"material\":2}]}\n"
+            << "  ],\n"
+            << "  \"buffers\": [{\"uri\":\"ForestAssembly.bin\",\"byteLength\":" << bin.size() << "}],\n"
+            << "  \"bufferViews\": [\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << trunk.posOff << ",\"byteLength\":" << trunk.posBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << trunk.normOff << ",\"byteLength\":" << trunk.normBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << trunk.idxOff << ",\"byteLength\":" << trunk.idxBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << branch.posOff << ",\"byteLength\":" << branch.posBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << branch.normOff << ",\"byteLength\":" << branch.normBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << branch.idxOff << ",\"byteLength\":" << branch.idxBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << boulder.posOff << ",\"byteLength\":" << boulder.posBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << boulder.normOff << ",\"byteLength\":" << boulder.normBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << boulder.idxOff << ",\"byteLength\":" << boulder.idxBytes << "}\n"
+            << "  ],\n"
+            << "  \"accessors\": [\n"
+            << "    {\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << trunk.mn[0] << "," << trunk.mn[1] << "," << trunk.mn[2] << "],\"max\":[" << trunk.mx[0] << "," << trunk.mx[1] << "," << trunk.mx[2] << "]},\n"
+            << "    {\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+            << "    {\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},\n"
+            << "    {\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << branch.mn[0] << "," << branch.mn[1] << "," << branch.mn[2] << "],\"max\":[" << branch.mx[0] << "," << branch.mx[1] << "," << branch.mx[2] << "]},\n"
+            << "    {\"bufferView\":4,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+            << "    {\"bufferView\":5,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},\n"
+            << "    {\"bufferView\":6,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << boulder.mn[0] << "," << boulder.mn[1] << "," << boulder.mn[2] << "],\"max\":[" << boulder.mx[0] << "," << boulder.mx[1] << "," << boulder.mx[2] << "]},\n"
+            << "    {\"bufferView\":7,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+            << "    {\"bufferView\":8,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}\n"
+            << "  ]\n"
+            << "}\n";
+    }
+
+    std::string reason;
+    // 1. Default cook (autoExtract = false) must NOT attach an Assembly directory.
+    const fs::path plainPath = dir / "plain.meshstream.bin";
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline({.sourcePath = gltfPath, .outputPath = plainPath}, reason)) << reason;
+    {
+        scene::MeshletStreamAsset plainAsset;
+        ASSERT_TRUE(plainAsset.open(plainPath, reason)) << reason;
+        EXPECT_FALSE(plainAsset.hasAssemblies());
+        EXPECT_EQ(plainAsset.assemblyCount(), 0u);
+        EXPECT_EQ(plainAsset.instanceCount(), kTrees * (1u + kBranchesPerTree) + 1u);
+    }
+
+    // 2. Auto-extract Assembly cook must cluster all 8 identical trees into 1 Assembly + 6 shared parts + 8 instances.
+    const fs::path asmPath = dir / "assembly.meshstream.bin";
+    scene::MeshletStreamAssetOfflineBuildDesc asmDesc{
+        .sourcePath = gltfPath,
+        .outputPath = asmPath,
+        .assemblyOptions = {.autoExtract = true, .minAssemblyInstances = 2, .minPartsPerAssembly = 2},
+    };
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline(asmDesc, reason)) << reason;
+
+    scene::MeshletStreamAsset asmAsset;
+    ASSERT_TRUE(asmAsset.open(asmPath, reason)) << reason;
+    ASSERT_TRUE(asmAsset.hasAssemblies());
+    EXPECT_EQ(asmAsset.assemblyCount(), 1u);
+    EXPECT_EQ(asmAsset.assemblyPartCount(), kBranchesPerTree);
+    EXPECT_EQ(asmAsset.assemblyInstanceCount(), kTrees);
+    const auto& desc0 = asmAsset.assemblies()[0];
+    EXPECT_NE(desc0.basePrimitiveIndex, scene::kMeshletStreamAssemblyInvalidIndex);
+    EXPECT_EQ(desc0.partCount, kBranchesPerTree);
+    EXPECT_NE(desc0.flags & scene::kMeshletStreamAssemblyFlagKeepBaseWhenExpanded, 0u);
+    EXPECT_GT(desc0.boundsRadius, 0.5f);
+
+    uint32_t assemblyOwnedCount = 0u;
+    uint32_t staticVisibleCount = 0u;
+    for (const auto& inst : asmAsset.instances()) {
+        if ((inst.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u) {
+            ++assemblyOwnedCount;
+        } else if ((inst.visible & scene::kMeshletStreamInstanceVisible) != 0u) {
+            ++staticVisibleCount;
+        }
+    }
+    EXPECT_EQ(assemblyOwnedCount, kTrees * (1u + kBranchesPerTree));
+    EXPECT_EQ(staticVisibleCount, 1u); // Standalone Boulder remains static!
+
+    // 3. Transcode to GPUTiles must preserve the baked Assembly directory bit-for-bit.
+    const fs::path transcodedPath = dir / "assembly_transcoded.meshstream.bin";
+    ASSERT_TRUE(scene::transcodeMeshletStreamAsset(asmPath, transcodedPath, true, reason)) << reason;
+    scene::MeshletStreamAsset transcodedAsset;
+    ASSERT_TRUE(transcodedAsset.open(transcodedPath, reason)) << reason;
+    ASSERT_TRUE(transcodedAsset.hasAssemblies());
+    EXPECT_EQ(transcodedAsset.assemblyCount(), asmAsset.assemblyCount());
+    EXPECT_EQ(transcodedAsset.assemblyPartCount(), asmAsset.assemblyPartCount());
+    EXPECT_EQ(transcodedAsset.assemblyInstanceCount(), asmAsset.assemblyInstanceCount());
+    EXPECT_EQ(std::memcmp(transcodedAsset.assemblies().data(), asmAsset.assemblies().data(),
+        asmAsset.assemblies().size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(transcodedAsset.assemblyParts().data(), asmAsset.assemblyParts().data(),
+        asmAsset.assemblyParts().size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(transcodedAsset.assemblyInstances().data(), asmAsset.assemblyInstances().data(),
+        asmAsset.assemblyInstances().size_bytes()), 0);
+
+    asmAsset.close();
+    transcodedAsset.close();
+    fs::remove_all(dir, ec);
 }
 

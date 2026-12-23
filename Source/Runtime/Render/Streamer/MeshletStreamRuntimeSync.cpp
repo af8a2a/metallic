@@ -75,7 +75,8 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
         // The cook owns shared geometry; the runtime node owns the binding.
         // Composed scenes rebase material indices independently of the cache.
         gpuInstance.materialIndex = static_cast<uint32_t>(std::max(renderNode.materialIndex, 0));
-        gpuInstance.visible = renderNode.visible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0) ? 1u : 0u;
+        const bool assemblyOwned = (instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u;
+        gpuInstance.visible = !assemblyOwned && renderNode.visible && (regionCount_ == 0 || publishedRegionInstances_[index] != 0) ? 1u : 0u;
         gpuInstance.gpuSceneInstanceIndex = index < gpuSceneInstanceMapping_.size()
             ? gpuSceneInstanceMapping_[index]
             : kMeshletStreamInvalidClusterIndex;
@@ -161,7 +162,8 @@ Result<> MeshletStreamRuntime::updateDynamicInstanceTransforms(
                 continue;
             }
             MeshletStreamGPUInstance& gpuInst = gpuInstances[idx];
-            const uint32_t newVis = (ov.visible && (regionCount_ == 0 || publishedRegionInstances_[idx] != 0)) ? 1u : 0u;
+            const bool assemblyOwned = (inst.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u;
+            const uint32_t newVis = (!assemblyOwned && ov.visible && (regionCount_ == 0 || publishedRegionInstances_[idx] != 0)) ? 1u : 0u;
             if (gpuInst.visible != newVis) {
                 gpuInst.visible = newVis;
                 visibilityChanged = true;
@@ -280,7 +282,19 @@ uint32_t MeshletStreamRuntime::computeMaxActiveGroups(uint32_t capacity) const
             return capacity;
         }
     }
-    return static_cast<uint32_t>(total);
+    if (total == 0) {
+        return 0;
+    }
+    // Reserve active-group headroom for GPU-expanded Nanite Assembly shared-part
+    // instances without exceeding the configured capacity or visibility ID budget.
+    constexpr uint64_t kAssemblyActiveGroupHeadroom = 8192ull;
+    const uint32_t maxClustersPerGroup = std::max(asset_.maxPageClusters(), 1u);
+    const uint64_t maxIdGroups = kVisibilityMaxRecordCount / maxClustersPerGroup;
+    const uint64_t maxSafeCapacity = std::min<uint64_t>(capacity, maxIdGroups);
+    if (total >= maxSafeCapacity) {
+        return static_cast<uint32_t>(std::min<uint64_t>(total, capacity));
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(maxSafeCapacity, total + kAssemblyActiveGroupHeadroom));
 }
 
 uint32_t MeshletStreamRuntime::computeMaxPrimitiveGroups() const

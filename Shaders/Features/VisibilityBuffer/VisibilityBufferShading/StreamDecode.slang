@@ -335,7 +335,9 @@ bool decodeStreamDeferredSurface(
         resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(push.instanceBuffer));
     StructuredBuffer<GPUDrivenPreviewInstance> instances = instanceHandle;
     GPUDrivenPreviewInstance instance = instances[record.instanceIndex];
-    surface.materialIndex = instance.identity.y;
+    surface.materialIndex = (group.flags & kStreamAssemblyGroupFlagPart) != 0u
+        ? group.materialIndex
+        : instance.identity.y;
     surface.primitiveIndex = group.primitiveIndex;
     surface.lodLevel = group.lodLevel;
     return true;

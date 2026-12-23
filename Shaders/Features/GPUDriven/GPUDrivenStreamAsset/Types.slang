@@ -180,6 +180,10 @@ public struct GPUDrivenStreamAssetRasterBindings
     public uint oitNodeBuffer;
     public uint oitNodeCapacity;
     public uint oitHeadCapacity;
+    public uint skinInstancesBuffer;
+    public uint skinBonesBuffer;
+    public uint skinWeightsBuffer;
+    public uint skinPageTableBuffer;
 };
 
 public typealias GPUDrivenStreamAssetActiveHeader = StreamActiveHeader;
@@ -333,6 +337,8 @@ public struct GPUDrivenStreamAssetBLASHeader
     public uint representationPadding;
     public uint tessGeometryAddressLow, tessGeometryAddressHigh;
     public uint tessPatchCount, tessRejectedInstances;
+    public uint skinGeometryAddressLow, skinGeometryAddressHigh;
+    public uint skinClusterCount, skinInstanceCount;
 };
 
 public struct GPUDrivenStreamAssetInstanceBLAS

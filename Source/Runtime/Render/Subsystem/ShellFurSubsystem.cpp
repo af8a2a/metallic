@@ -340,6 +340,14 @@ ShellFurGPUStats ShellFurSubsystem::readLastGpuStats() const
 
 void ShellFurSubsystem::setLookDevOverride(const ShellFurOverrideConfig& config)
 {
+    const bool oldActive = overrideConfig_.autoAttachPrimaryMesh || overrideConfig_.overrideParameters;
+    const bool newActive = config.autoAttachPrimaryMesh || config.overrideParameters;
+    if (!oldActive && !newActive) {
+        // Neither old nor new config applies LookDev overrides (authored world.shellFurs are authoritative);
+        // avoid spurious proxy rebuilds / VSM cache invalidation when sibling passes carry distinct default presets.
+        overrideConfig_ = config;
+        return;
+    }
     const bool geomChanged =
         overrideConfig_.autoAttachPrimaryMesh != config.autoAttachPrimaryMesh ||
         overrideConfig_.targetRenderNode != config.targetRenderNode ||
@@ -1213,6 +1221,11 @@ Result<> ShellFurSubsystem::rebuildFromScene(
         gpu.shadingParams1[1] = inst.backscatterStrength;
         gpu.shadingParams1[2] = inst.colorMapStrength;
         gpu.shadingParams1[3] = inst.maxDisplacement;
+
+        gpu.guardFilterParams[0] = std::clamp(inst.guardHairStrength, 0.0f, 1.0f);
+        gpu.guardFilterParams[1] = std::clamp(inst.guardHairDensityRatio, 0.15f, 0.85f);
+        gpu.guardFilterParams[2] = std::clamp(inst.guardHairTipBoost, 0.0f, 1.0f);
+        gpu.guardFilterParams[3] = std::clamp(inst.uvFilterStrength, 0.0f, 2.0f);
 
         uint32_t texFlags = 0u;
         if (lenSlot != kShellFurInvalidTextureSlot) { texFlags |= kShellFurTexFlagLengthDensity; }

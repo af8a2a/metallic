@@ -635,6 +635,8 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsMaterial
     rhi/OpenPBRSharcTests.cpp
     rhi/SliderDebugTests.cpp
     rhi/MaterialBinningTests.cpp
+    rhi/StreamSkinningTests.cpp
+    rhi/StreamAssemblyTests.cpp
     rhi/MaterialRuntimeTests.cpp
     rhi/MaterialProgramTests.cpp
     rhi/RayMaterialTests.cpp

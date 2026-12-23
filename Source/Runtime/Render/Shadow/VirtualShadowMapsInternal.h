@@ -49,8 +49,10 @@ struct ShadowReceiverGeometry
 {
     uint32_t visibility, records, groups, pages;
     uint32_t pageTable, params, recordCapacity, flags;
+    uint32_t skinInstances = UINT32_MAX, skinBones = UINT32_MAX;
+    uint32_t skinWeights = UINT32_MAX, skinPageTable = UINT32_MAX;
 };
-static_assert(sizeof(ShadowReceiverGeometry) == 32);
+static_assert(sizeof(ShadowReceiverGeometry) == 48);
 
 struct ShadowFace
 {

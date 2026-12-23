@@ -266,6 +266,10 @@ ShellFurOverrideConfig parseOverrideConfig(const RenderGraphProperties& props, s
     d.enableProxySimplification = props.value("enableProxySimplification", true);
     d.proxyTargetTriangles = static_cast<uint32_t>(std::clamp(props.value("proxyTargetTriangles", 16000), 64, 500000));
     d.proxyMaxError = shellFurFloat(props, "proxyMaxError", 0.015f, 0.0001f, 0.5f);
+    d.guardHairStrength = shellFurFloat(props, "guardHairStrength", 0.55f, 0.0f, 1.0f);
+    d.guardHairDensityRatio = shellFurFloat(props, "guardHairDensityRatio", 0.42f, 0.15f, 0.85f);
+    d.guardHairTipBoost = shellFurFloat(props, "guardHairTipBoost", 0.35f, 0.0f, 1.0f);
+    d.uvFilterStrength = shellFurFloat(props, "uvFilterStrength", 1.0f, 0.0f, 1.0f);
     if (props.contains("lengthDensityMap") && props["lengthDensityMap"].is_string()) {
         d.lengthDensityMap = props["lengthDensityMap"].get<std::string>();
     }
@@ -700,6 +704,234 @@ struct ShellFurHZBHistory {
         }
         currentLayout = TextureLayout::ShaderRead;
         valid = true;
+        return {};
+    }
+};
+
+// Lightweight half-res RGBA16F opaqueColor + linearDepth mip pyramid for SS-FurBounce (wood/alcove bounce + contact AO).
+struct ShellFurBouncePyramid {
+    static constexpr uint32_t kMaxMips = 6u;
+
+    std::shared_ptr<Texture> texture;
+    std::shared_ptr<TextureView> fullView;
+    std::vector<std::shared_ptr<TextureView>> mipViews;
+    ComputeKernel downsampleKernel;
+    uint32_t frameWidth = 0u;
+    uint32_t frameHeight = 0u;
+    uint32_t baseWidth = 0u;
+    uint32_t baseHeight = 0u;
+    uint32_t mipCount = 0u;
+    TextureLayout currentLayout = TextureLayout::Undefined;
+    bool valid = false;
+
+    void reset()
+    {
+        mipViews.clear();
+        fullView.reset();
+        texture.reset();
+        frameWidth = 0u;
+        frameHeight = 0u;
+        baseWidth = 0u;
+        baseHeight = 0u;
+        mipCount = 0u;
+        currentLayout = TextureLayout::Undefined;
+        valid = false;
+    }
+
+    Result<> compile(Device& device, std::string& log)
+    {
+        return ShaderRegistry::instance().getComputeKernel(
+            device,
+            {.moduleName = "Features/ShellFur/ShellFur",
+             .entryPointName = "shellFurBounceDownsampleMain",
+             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = parameterAbi<ShellFurBounceBuildParams>(kShellFurBounceABI),
+             .debugName = "ShellFurBounceDownsample"},
+            downsampleKernel,
+            log);
+    }
+
+    Result<> ensureAllocated(Device& device, uint32_t fw, uint32_t fh)
+    {
+        if (fw == 0u || fh == 0u) {
+            return makeError(Error::InvalidArgument);
+        }
+        if (texture && frameWidth == fw && frameHeight == fh) {
+            return {};
+        }
+        reset();
+        baseWidth = std::max(1u, fw / 2u);
+        baseHeight = std::max(1u, fh / 2u);
+        uint32_t mips = 1u;
+        uint32_t w = baseWidth;
+        uint32_t h = baseHeight;
+        while ((w > 1u || h > 1u) && mips < kMaxMips) {
+            w = std::max(1u, w >> 1u);
+            h = std::max(1u, h >> 1u);
+            ++mips;
+        }
+        mipCount = mips;
+
+        auto texRes = device.createTexture(TextureDesc{
+            .type = TextureType::Texture2D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+            .format = Format::RGBA16Sfloat,
+            .width = baseWidth,
+            .height = baseHeight,
+            .depth = 1u,
+            .mipCount = mipCount,
+            .layerCount = 1u,
+            .memoryLocation = MemoryLocation::Device,
+        });
+        if (!texRes || !*texRes) {
+            reset();
+            return makeError(texRes ? Error::Failure : texRes.error());
+        }
+        texture = std::shared_ptr<Texture>(std::move(*texRes));
+        auto fullRes = device.createTextureView(*texture, TextureViewDesc{
+            .format = Format::RGBA16Sfloat,
+            .range = {.baseMip = 0u, .mipCount = mipCount, .baseLayer = 0u, .layerCount = 1u},
+        });
+        if (!fullRes || !*fullRes) {
+            reset();
+            return makeError(fullRes ? Error::Failure : fullRes.error());
+        }
+        fullView = std::shared_ptr<TextureView>(std::move(*fullRes));
+
+        mipViews.reserve(mipCount);
+        for (uint32_t m = 0u; m < mipCount; ++m) {
+            auto mv = device.createTextureView(*texture, TextureViewDesc{
+                .format = Format::RGBA16Sfloat,
+                .range = {.baseMip = m, .mipCount = 1u, .baseLayer = 0u, .layerCount = 1u},
+            });
+            if (!mv || !*mv) {
+                reset();
+                return makeError(mv ? Error::Failure : mv.error());
+            }
+            mipViews.emplace_back(std::move(*mv));
+        }
+        frameWidth = fw;
+        frameHeight = fh;
+        currentLayout = TextureLayout::Undefined;
+        valid = false;
+        return {};
+    }
+
+    Result<> buildFromOpaque(
+        Device& device,
+        CommandBuffer& cmd,
+        ResourceRegistry& registry,
+        TextureView* opaqueColorView,
+        TextureView* opaqueDepthView,
+        Buffer* cameraBuffer,
+        uint32_t fw,
+        uint32_t fh,
+        float maxRadiance)
+    {
+        if (opaqueColorView == nullptr || opaqueDepthView == nullptr || cameraBuffer == nullptr ||
+            fw == 0u || fh == 0u || !downsampleKernel.valid()) {
+            valid = false;
+            return {};
+        }
+        if (auto r = ensureAllocated(device, fw, fh); !r) {
+            return r;
+        }
+        if (auto r = cmd.retainResource(texture); !r) { return r; }
+        if (auto r = cmd.retainResource(fullView); !r) { return r; }
+        for (const auto& mv : mipViews) {
+            if (auto r = cmd.retainResource(mv); !r) { return r; }
+        }
+
+        const MemoryBarrierDesc inputsToCompute{
+            .before = {PipelineStageBits::AllCommands, AccessBits::ShaderRead | AccessBits::ColorWrite | AccessBits::DepthStencilWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+        };
+        const TextureBarrierDesc toGeneral{
+            .texture = texture.get(),
+            .oldLayout = currentLayout,
+            .newLayout = TextureLayout::General,
+            .before = (currentLayout == TextureLayout::ShaderRead)
+                ? SyncScope{PipelineStageBits::FragmentShader | PipelineStageBits::ComputeShader, AccessBits::ShaderRead}
+                : SyncScope{},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .range = {.baseMip = 0u, .mipCount = mipCount, .baseLayer = 0u, .layerCount = 1u},
+        };
+        if (auto r = cmd.synchronize({.textures = {&toGeneral, 1}, .memory = {&inputsToCompute, 1}}); !r) {
+            return r;
+        }
+
+        uint32_t curSrcW = fw;
+        uint32_t curSrcH = fh;
+        TextureView* curSrcColor = opaqueColorView;
+        for (uint32_t m = 0u; m < mipCount; ++m) {
+            const uint32_t dstW = std::max(1u, baseWidth >> m);
+            const uint32_t dstH = std::max(1u, baseHeight >> m);
+
+            ParameterWriter writer(device, registry, RenderFrameContext::from(cmd));
+            ShellFurBounceBuildParams bp{};
+            bp.camera = writer.bufferSpan<ShellFurCamera>(cameraBuffer);
+            bp.srcColor = writer.sampledImageHandle(curSrcColor);
+            bp.srcDepth = writer.sampledImageHandle(opaqueDepthView);
+            bp.dstMip = writer.storageImageHandle(mipViews[m].get());
+            bp.mipLevel = m;
+            bp.srcWidth = curSrcW;
+            bp.srcHeight = curSrcH;
+            bp.dstWidth = dstW;
+            bp.dstHeight = dstH;
+            bp.maxRadiance = maxRadiance;
+
+            auto encoded = writer.encode(bp, kShellFurBounceABI);
+            if (!encoded) { return makeError(encoded.error()); }
+            if (auto r = downsampleKernel.dispatch(cmd, *encoded, (dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u); !r) {
+                return r;
+            }
+
+            const TextureBarrierDesc mipReady{
+                .texture = texture.get(),
+                .oldLayout = TextureLayout::General,
+                .newLayout = TextureLayout::ShaderRead,
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+                .range = {.baseMip = m, .mipCount = 1u, .baseLayer = 0u, .layerCount = 1u},
+            };
+            if (auto r = cmd.synchronize({.textures = {&mipReady, 1}}); !r) {
+                return r;
+            }
+
+            curSrcW = dstW;
+            curSrcH = dstH;
+            curSrcColor = mipViews[m].get();
+        }
+        currentLayout = TextureLayout::ShaderRead;
+        valid = true;
+        return {};
+    }
+
+    Result<> bindForShading(
+        CommandBuffer& cmd,
+        ParameterWriter& writer,
+        float strength,
+        float contactAo,
+        float radiusM,
+        float maxRadiance,
+        ShellFurPassParams& params) const
+    {
+        if (!valid || !texture || !fullView || currentLayout != TextureLayout::ShaderRead) {
+            return {};
+        }
+        if (auto r = cmd.retainResource(texture); !r) { return r; }
+        if (auto r = cmd.retainResource(fullView); !r) { return r; }
+        params.ssBouncePyramid = writer.sampledImageHandle(fullView.get());
+        params.ssBounceSampler = writer.samplerHandle({
+            .addressU = SamplerAddressMode::ClampToEdge,
+            .addressV = SamplerAddressMode::ClampToEdge,
+        });
+        params.hasSsBounce = 1u;
+        params.ssBounceMipCount = mipCount;
+        params.ssBounceParams[0] = strength;
+        params.ssBounceParams[1] = contactAo;
+        params.ssBounceParams[2] = radiusM;
+        params.ssBounceParams[3] = maxRadiance;
         return {};
     }
 };
@@ -1414,6 +1646,10 @@ void pushCommonSettings(std::vector<RenderGraphRuntimeSetting>& settings)
     settings.push_back(runtimeFloatSetting("clumpStrength", "Clump Strength", 0.38f, 0.0f, 1.0f));
     settings.push_back(runtimeFloatSetting("combStrength", "Comb Bend Strength", 0.45f, 0.0f, 1.5f));
     settings.push_back(runtimeFloatSetting("microParallaxSteps", "Inter-Shell Micro-Parallax Steps", 2.0f, 0.0f, 4.0f));
+    settings.push_back(runtimeFloatSetting("guardHairStrength", "Guard Hair Strength (Dual-Freq)", 0.55f, 0.0f, 1.0f));
+    settings.push_back(runtimeFloatSetting("guardHairDensityRatio", "Guard Hair Freq Ratio", 0.42f, 0.15f, 0.85f));
+    settings.push_back(runtimeFloatSetting("guardHairTipBoost", "Guard Hair Tip Sheen Boost", 0.35f, 0.0f, 1.0f));
+    settings.push_back(runtimeFloatSetting("uvFilterStrength", "UV Derivative Anti-Flicker Filter", 1.0f, 0.0f, 1.0f));
     settings.push_back(runtimeFloatSetting("colorMapStrength", "Color Tint Map Strength", 1.0f, 0.0f, 1.0f));
     settings.push_back(runtimeFloatSetting("alphaScale", "Alpha / Coverage Scale", 1.0f, 0.25f, 2.5f));
     settings.push_back(runtimeBoolSetting("enableAdaptiveLod", "Screen-Space Adaptive Shell LOD", true, true));
@@ -2149,6 +2385,10 @@ public:
         s.push_back(runtimeFloatSetting("envIntensity", "Environment IBL Scale", 1.0f, 0.0f, 5.0f));
         s.push_back(runtimeFloatSetting("envSpecularScale", "Environment Specular Scale", 1.0f, 0.0f, 5.0f));
         s.push_back(runtimeFloatSetting("lumenGiIntensity", "Lumen Translucency GI Scale", 1.0f, 0.0f, 5.0f));
+        s.push_back(runtimeBoolSetting("ssBounceEnabled", "Screen-Space Color Bounce & Contact AO", true, true));
+        s.push_back(runtimeFloatSetting("ssBounceStrength", "SS Color Bounce Strength", 1.0f, 0.0f, 4.0f));
+        s.push_back(runtimeFloatSetting("ssContactAoStrength", "SS Contact AO Strength", 0.45f, 0.0f, 1.0f));
+        s.push_back(runtimeFloatSetting("ssBounceRadius", "SS Bounce World Radius (m)", 0.45f, 0.05f, 2.0f));
         s.push_back(runtimeBoolSetting("hybridCoreBlend", "Hybrid Deferred-Core + Alpha-Tip", true, true));
         s.push_back(runtimeFloatSetting("hybridCoreSplitFraction", "Hybrid Core Shell Fraction", 0.62f, 0.15f, 0.85f));
         s.push_back(runtimeFloatSetting("hybridCoreCoverageThreshold", "Hybrid Core Coverage Threshold", 0.42f, 0.15f, 0.90f));
@@ -2522,6 +2762,7 @@ public:
 
         if (auto r = coreIndirectCuller_.compile(*device_, log); !r) { return r; }
         if (auto r = indirectCuller_.compile(*device_, log); !r) { return r; }
+        if (auto r = bouncePyramid_.compile(*device_, log); !r) { return r; }
         if (auto r = overdrawTracker_.compile(*device_, log); !r) { return r; }
         return {};
     }
@@ -2624,6 +2865,27 @@ public:
         }
 
         bindLightingEnvironmentAndShadows(context, *device_, cmd, writer, params);
+        const bool ssBounceEnabled = context.properties().value("ssBounceEnabled", true);
+        const float ssBounceStrength = shellFurFloat(context.properties(), "ssBounceStrength", 1.0f, 0.0f, 4.0f);
+        const float ssContactAoStrength = shellFurFloat(context.properties(), "ssContactAoStrength", 0.45f, 0.0f, 1.0f);
+        const float ssBounceRadius = shellFurFloat(context.properties(), "ssBounceRadius", 0.45f, 0.05f, 2.0f);
+        const float ssBounceMaxRad = 6.0f;
+        if (ssBounceEnabled && (ssBounceStrength > 0.0f || ssContactAoStrength > 0.0f) &&
+            params.hasLumenGi == 0u && params.hasOpaqueColor != 0u && params.hasOpaqueDepth != 0u) {
+            auto opaqueColor = context.inputTexture("opaqueColor");
+            auto opaqueDepth = context.inputTexture("opaqueDepth");
+            if (opaqueColor.valid() && opaqueDepth.valid()) {
+                if (auto r = bouncePyramid_.buildFromOpaque(
+                        *device_, cmd, **registry, opaqueColor.view(), opaqueDepth.view(),
+                        camBuf->get(), context.width(), context.height(), ssBounceMaxRad); !r) {
+                    return r;
+                }
+                if (auto r = bouncePyramid_.bindForShading(
+                        cmd, writer, ssBounceStrength, ssContactAoStrength, ssBounceRadius, ssBounceMaxRad, params); !r) {
+                    return r;
+                }
+            }
+        }
         const bool useIndirect =
             context.properties().value("useIndirectPreCull", true) &&
             snap != nullptr && snap->valid() && clusterCount > 0u;
@@ -3066,6 +3328,7 @@ private:
     std::unique_ptr<GraphicsPipeline> overdrawVisPipeline_;
     std::unique_ptr<ComputePipeline> hzbPipeline_;
     ShellFurHZBHistory hzbHistory_;
+    ShellFurBouncePyramid bouncePyramid_;
     ShellFurIndirectCuller coreIndirectCuller_;
     ShellFurIndirectCuller indirectCuller_;
     ShellFurOverdrawTracker overdrawTracker_;
@@ -3078,7 +3341,251 @@ private:
     TextureLayout coreVisLayout_ = TextureLayout::Undefined;
 };
 
+class ShellFurVSMShadowCasterImpl final : public ShellFurVSMShadowCaster {
+public:
+    Result<> record(
+        Device& device,
+        CommandBuffer& cmd,
+        ResourceRegistry& registry,
+        const ShellFurSnapshot& snap,
+        std::span<const ShellFurVSMShadowFaceTarget> faces,
+        uint32_t shadowShellCount,
+        float shadowDensityScale,
+        std::string& log) override
+    {
+        if (faces.empty() || !snap.valid()) {
+            return {};
+        }
+        const auto& caps = device.capabilities();
+        if (!caps.taskShader || !caps.meshShader || !caps.bindlessDescriptorHeap) {
+            return {};
+        }
+        if (auto r = ensurePipeline(device, log); !r) {
+            return r;
+        }
+
+        Texture* atlas = faces[0].atlas;
+        TextureView* atlasView = faces[0].atlasView;
+        if (atlas == nullptr || atlasView == nullptr) {
+            return {};
+        }
+        const uint32_t atlasWidth = atlas->desc().width;
+        const uint32_t atlasHeight = atlas->desc().height;
+        const uint32_t layerCount = std::max(atlas->desc().layerCount, 1u);
+        if (atlasWidth == 0u || atlasHeight == 0u) {
+            return {};
+        }
+
+        if (auto r = cmd.retainResource(snap.verticesBuffer); !r) { return r; }
+        if (auto r = cmd.retainResource(snap.meshletVerticesBuffer); !r) { return r; }
+        if (auto r = cmd.retainResource(snap.meshletTrianglesBuffer); !r) { return r; }
+        if (auto r = cmd.retainResource(snap.clustersBuffer); !r) { return r; }
+        if (auto r = cmd.retainResource(snap.instancesBuffer); !r) { return r; }
+
+        // Upload bindless fur texture handle table once across all VSM faces.
+        std::shared_ptr<Buffer> handleBuf;
+        uint32_t furTextureCount = 0u;
+        {
+            ParameterWriter texWriter(device, registry, RenderFrameContext::from(cmd));
+            if (!snap.textureViews.empty()) {
+                std::vector<uint32_t> handles;
+                handles.reserve(snap.textureViews.size());
+                for (size_t i = 0; i < snap.textureViews.size(); ++i) {
+                    const auto& view = snap.textureViews[i];
+                    if (!view) {
+                        handles.push_back(0xFFFFFFFFu);
+                        continue;
+                    }
+                    if (i < snap.textures.size() && snap.textures[i]) {
+                        if (auto r = cmd.retainResource(snap.textures[i]); !r) { return r; }
+                    }
+                    if (auto r = cmd.retainResource(view); !r) { return r; }
+                    handles.push_back(texWriter.sampledImageHandle(view.get()).index);
+                }
+                auto bufRes = uploadTransientHostBuffer(device, cmd, handles.data(), handles.size() * sizeof(uint32_t));
+                if (!bufRes) {
+                    log = "ShellFurVsmShadowCaster failed to upload fur texture handle buffer";
+                    return makeError(bufRes.error());
+                }
+                handleBuf = std::move(*bufRes);
+                furTextureCount = static_cast<uint32_t>(handles.size());
+            }
+        }
+
+        struct PreparedFaceDraw {
+            EncodedParameters encoded;
+            uint32_t clipmapLevels = 0u;
+        };
+        std::vector<PreparedFaceDraw> draws;
+        draws.reserve(faces.size());
+
+        const uint32_t clampedShells = std::clamp(shadowShellCount, 1u, 6u);
+        const float clampedDensity = std::isfinite(shadowDensityScale) ? std::clamp(shadowDensityScale, 0.2f, 3.0f) : 1.15f;
+
+        for (const auto& face : faces) {
+            if (face.atlas != atlas || face.atlasView != atlasView ||
+                face.pageTable == nullptr || face.projections == nullptr ||
+                face.physicalPagesX == 0u || face.physicalPagesY == 0u ||
+                face.pageSize == 0u || face.clipmapCount == 0u) {
+                continue;
+            }
+            ParameterWriter writer(device, registry, RenderFrameContext::from(cmd));
+            ShellFurVSMShadowParams params{};
+            params.vertices = writer.bufferSpan<ShellFurVertex>(snap.verticesBuffer.get());
+            params.meshletVertices = writer.bufferSpan<uint32_t>(snap.meshletVerticesBuffer.get());
+            params.meshletTriangles = writer.bufferSpan<uint32_t>(snap.meshletTrianglesBuffer.get());
+            params.clusters = writer.bufferSpan<ShellFurCluster>(snap.clustersBuffer.get());
+            params.instances = writer.bufferSpan<ShellFurInstanceGPU>(snap.instancesBuffer.get());
+            params.furTextureSampler = writer.samplerHandle({
+                .addressU = SamplerAddressMode::Repeat,
+                .addressV = SamplerAddressMode::Repeat,
+            });
+            if (handleBuf && furTextureCount > 0u) {
+                params.furTextureHandles = writer.bufferSpan<uint32_t>(handleBuf.get());
+                params.furTextureCount = furTextureCount;
+            }
+            params.vsmPages = writer.buffer(face.pageTable);
+            params.vsmProjections = writer.buffer(face.projections);
+            params.clusterCount = snap.clusterCount;
+            params.instanceCount = snap.instanceCount;
+            params.physicalPagesX = face.physicalPagesX;
+            params.physicalPagesY = face.physicalPagesY;
+            params.clipmapCount = face.clipmapCount;
+            params.pageSize = face.pageSize;
+            params.isLocalLight = face.isLocalLight ? 1u : 0u;
+            params.shadowShellCount = clampedShells;
+            params.shadowDensityScale = clampedDensity;
+
+            auto encoded = writer.encode(params, kShellFurVsmShadowABI);
+            if (!encoded) {
+                log = "ShellFurVsmShadowCaster failed to encode ShellFurVSMShadowParams";
+                return makeError(encoded.error());
+            }
+            draws.push_back(PreparedFaceDraw{
+                .encoded = std::move(*encoded),
+                .clipmapLevels = face.clipmapCount + 1u,
+            });
+        }
+
+        if (draws.empty()) {
+            return {};
+        }
+
+        // Transition VSM shared physical pool atlas from ShaderRead -> DepthStencilAttachment,
+        // rasterize fuzzy fur silhouettes into dirty physical pages, and transition back to ShaderRead.
+        const TextureBarrierDesc beginBarrier{
+            .texture = atlas,
+            .oldLayout = TextureLayout::ShaderRead,
+            .newLayout = TextureLayout::DepthStencilAttachment,
+            .before = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+            .after = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilRead | AccessBits::DepthStencilWrite},
+            .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = layerCount},
+        };
+        if (auto r = cmd.synchronize({.textures = {&beginBarrier, 1}}); !r) {
+            return r;
+        }
+
+        const Rect area{.width = atlasWidth, .height = atlasHeight};
+        const RenderingAttachmentDesc depthAttachment{
+            .view = atlasView,
+            .layout = TextureLayout::DepthStencilAttachment,
+            .loadOp = LoadOp::Load,
+            .storeOp = StoreOp::Store,
+        };
+        if (auto r = cmd.beginRendering({
+                .renderArea = area,
+                .depthStencilAttachment = &depthAttachment,
+                .layerCount = layerCount,
+            }); !r) {
+            return r;
+        }
+        if (auto r = cmd.setViewport({.width = float(atlasWidth), .height = float(atlasHeight), .maxDepth = 1.0f}); !r) {
+            (void)cmd.endRendering();
+            return r;
+        }
+        cmd.setScissor(area);
+
+        for (auto& draw : draws) {
+            if (auto r = draw.encoded.bindResources(cmd); !r) {
+                (void)cmd.endRendering();
+                return r;
+            }
+            const auto root = draw.encoded.root();
+            if (auto r = cmd.bindExecution(pipeline_->execution(), &root, sizeof(root)); !r) {
+                (void)cmd.endRendering();
+                return r;
+            }
+            if (auto r = cmd.drawMeshTasks(snap.clusterCount, draw.clipmapLevels, 1u); !r) {
+                (void)cmd.endRendering();
+                return r;
+            }
+        }
+
+        cmd.endRendering();
+
+        const TextureBarrierDesc endBarrier{
+            .texture = atlas,
+            .oldLayout = TextureLayout::DepthStencilAttachment,
+            .newLayout = TextureLayout::ShaderRead,
+            .before = {PipelineStageBits::DepthStencil, AccessBits::DepthStencilWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+            .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = layerCount},
+        };
+        return cmd.synchronize({.textures = {&endBarrier, 1}});
+    }
+
+private:
+    Result<> ensurePipeline(Device& device, std::string& log)
+    {
+        if (device_ == &device && pipeline_ != nullptr) {
+            return {};
+        }
+        taskShader_.reset();
+        meshShader_.reset();
+        fragShader_.reset();
+        pipeline_.reset();
+        device_ = &device;
+
+        if (auto r = compileShellFurShaderStage(device, "shellFurVsmShadowTaskMain", true, taskShader_, log); !r) {
+            return r;
+        }
+        if (auto r = compileShellFurShaderStage(device, "shellFurVsmShadowMeshMain", true, meshShader_, log); !r) {
+            return r;
+        }
+        if (auto r = compileShellFurShaderStage(device, "shellFurVsmShadowFragMain", false, fragShader_, log); !r) {
+            return r;
+        }
+        auto pipe = ShaderRegistry::instance().getGraphicsPipeline(device, GraphicsPipelineDesc{
+            .taskShader = {taskShader_.get()},
+            .meshShader = {meshShader_.get()},
+            .fragmentShader = {fragShader_.get()},
+            .colorAttachmentCount = 0u,
+            .depthStencilFormat = Format::D32Sfloat,
+            .rasterization = {.cullMode = CullMode::None},
+            .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = CompareOp::GreaterEqual},
+            .usesBindlessHeap = true,
+        });
+        if (!pipe) {
+            log = "ShellFurVsmShadowCaster failed to create depth-only VSM fur shadow pipeline";
+            return makeError(pipe.error());
+        }
+        pipeline_ = std::move(*pipe);
+        return {};
+    }
+
+    Device* device_ = nullptr;
+    std::unique_ptr<ShaderModule> taskShader_;
+    std::unique_ptr<ShaderModule> meshShader_;
+    std::unique_ptr<ShaderModule> fragShader_;
+    std::unique_ptr<GraphicsPipeline> pipeline_;
+};
+
 } // namespace
+
+std::unique_ptr<ShellFurVSMShadowCaster> createShellFurVSMShadowCaster()
+{
+    return std::make_unique<ShellFurVSMShadowCasterImpl>();
+}
 
 std::unique_ptr<RenderGraphPass> createShellFurVisibilityPass()
 {

@@ -356,6 +356,11 @@ struct ShellFurInstance {
     bool enableProxySimplification = true;
     uint32_t proxyTargetTriangles = 16000u;
     float proxyMaxError = 0.015f;
+    // Dual-frequency Undercoat + Guard Hair microstructure & UV-derivative band-limited AA:
+    float guardHairStrength = 0.55f;     // [0..1]: 0 disables guard hair layer; >0 separates plush undercoat from long glossy guard hairs
+    float guardHairDensityRatio = 0.42f; // [0.15..0.85]: spatial frequency ratio of guard hairs relative to undercoat
+    float guardHairTipBoost = 0.35f;     // [0..1]: warm specular/tip sheen boost on protruding guard hairs
+    float uvFilterStrength = 1.0f;       // [0..2]: band-limited UV-derivative Voronoi anti-flicker filter strength
     bool visible = true;
     bool operator==(const ShellFurInstance& rhs) const
     {
@@ -411,6 +416,10 @@ struct ShellFurInstance {
             enableProxySimplification == rhs.enableProxySimplification &&
             proxyTargetTriangles == rhs.proxyTargetTriangles &&
             proxyMaxError == rhs.proxyMaxError &&
+            guardHairStrength == rhs.guardHairStrength &&
+            guardHairDensityRatio == rhs.guardHairDensityRatio &&
+            guardHairTipBoost == rhs.guardHairTipBoost &&
+            uvFilterStrength == rhs.uvFilterStrength &&
             visible == rhs.visible;
     }
 };

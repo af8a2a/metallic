@@ -19,13 +19,15 @@ foreach(name IN ITEMS TESTBRIDGE_TEST_ONLY TESTBRIDGE_TEST_RUNNER_FAIL_FAST
     unset(ENV{${name}})
 endforeach()
 get_filename_component(executable_directory "${RHI_EXECUTABLE}" DIRECTORY)
+# Allow cold-start headroom for freshly linked Debug MetallicRHITests binaries on hosted Windows CI runners.
+set(selection_timeout 30)
 set(case_count 0)
 set(failures "")
 set(failure_details "")
 function(check_selection name expected)
-    execute_process(COMMAND "${RHI_EXECUTABLE}" ${ARGN} --gtest_color=no
+    execute_process(COMMAND "${RHI_EXECUTABLE}" ${ARGN} --gtest_color=no --rhi-no-html-report
         --output-dir "${executable_directory}/rhi-selection-output/${name}"
-        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 10)
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT "${selection_timeout}")
     set(valid TRUE)
     if(expected STREQUAL "strict")
         if(NOT result STREQUAL "1" OR NOT "${output}${error}" MATCHES "No tests ran\\. Check that tests exist")
@@ -84,14 +86,14 @@ check_selection(require-all-opt-out empty-run --rhi-require-all --gtest_fail_if_
 check_selection(require-all-list list --rhi-require-all --filter "${current}" --list)
 # Keep the missing-value option last; no trailing output/color flag may supply it.
 execute_process(COMMAND "${RHI_EXECUTABLE}" --filter RESULT_VARIABLE missing_result
-    OUTPUT_VARIABLE missing_output ERROR_VARIABLE missing_error TIMEOUT 10)
+    OUTPUT_VARIABLE missing_output ERROR_VARIABLE missing_error TIMEOUT "${selection_timeout}")
 math(EXPR case_count "${case_count} + 1")
 if(NOT missing_result STREQUAL "1" OR NOT "${missing_output}${missing_error}" MATCHES "--filter requires a value")
     list(APPEND failures "missing-value")
     string(APPEND failure_details "\nmissing-value: exit=${missing_result}, stdout=${missing_output}, stderr=${missing_error}")
 endif()
 execute_process(COMMAND "${RHI_EXECUTABLE}" --help RESULT_VARIABLE help_result
-    OUTPUT_VARIABLE help_output ERROR_VARIABLE help_error TIMEOUT 10)
+    OUTPUT_VARIABLE help_output ERROR_VARIABLE help_error TIMEOUT "${selection_timeout}")
 math(EXPR case_count "${case_count} + 1")
 if(NOT help_result STREQUAL "0" OR NOT "${help_output}${help_error}" MATCHES "--rhi-require-all")
     list(APPEND failures "require-all-help")

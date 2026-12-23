@@ -220,10 +220,15 @@ Json inspectAsset(const MeshletStreamAsset& asset, bool validatePayloads)
     const uint64_t directoryBytes = asset.primitives().size_bytes() + asset.instances().size_bytes() +
         asset.geometries().size_bytes() + asset.lodLevels().size_bytes() + asset.groups().size_bytes() +
         asset.refinedGroups().size_bytes() + asset.nodes().size_bytes() + asset.pages().size_bytes() +
-        asset.pagePayloadOffsets().size_bytes();
+        asset.pagePayloadOffsets().size_bytes() + asset.assemblies().size_bytes() +
+        asset.assemblyParts().size_bytes() + asset.assemblyBoneInfluences().size_bytes() +
+        asset.assemblyInstances().size_bytes();
     return {{"status", "complete"}, {"formatVersion", 9}, {"asset", std::filesystem::absolute(asset.path()).string()},
         {"fileBytes", std::filesystem::file_size(asset.path())}, {"primitives", asset.primitiveCount()},
         {"instances", asset.instanceCount()}, {"groups", asset.groupCount()}, {"pages", asset.pageCount()},
+        {"assemblies", asset.assemblyCount()}, {"assemblyParts", asset.assemblyPartCount()},
+        {"assemblyBoneInfluences", asset.assemblyBoneInfluenceCount()},
+        {"assemblyInstances", asset.assemblyInstanceCount()},
         {"clustersAllLods", clusters}, {"trianglesAllLods", triangles}, {"levels", levels},
         {"storedPayloadBytes", storedBytes}, {"allPagesDeviceBytesAligned256", deviceBytes},
         {"maxPagePayloadBytes", asset.maxPagePayloadBytes()}, {"directoryBytes", directoryBytes},
@@ -331,12 +336,14 @@ int run(int argc, char** argv)
         if (option == "--inspect") { inspectOnly = true; continue; }
         if (option == "--compact-shading") { compactShading = true; continue; }
         if (option == "--lod-diagnostics") { lodDiagnostics = true; continue; }
+        if (option == "--extract-assemblies") { desc.assemblyOptions.autoExtract = true; continue; }
         if (option == "--validate-payloads") { validatePayloads = true; continue; }
         if (option == "--validate-attributes") { validateAttributes = true; validatePayloads = true; continue; }
         if (option == "--help") {
             std::puts("MetallicMeshletCook --source file.gltf --output file.meshstream.bin\n"
                 "  --report file.json --workers N --memory-mib N\n"
                 "  --max-geometries N --checkpoint-interval N --compression reference|none|byte-rle (default: reference)\n"
+                "  --extract-assemblies [--assembly-min-instances N] [--assembly-min-parts N] [--assembly-coarse-error F]\n"
                 "  --inspect (skip cooking) --validate-payloads (check every page)\n"
                 "  --compact-shading (inspect runtime packed normal/tangent sizes; requires --inspect)\n"
                 "  --validate-attributes (requires --source; LOD0 topology and all-LOD source attributes; reference precision when compressed)\n"
@@ -363,6 +370,15 @@ int run(int argc, char** argv)
             if (option == "--workers") { desc.meshletOptions.maxWorkers = static_cast<uint32_t>(number); }
             else if (option == "--max-geometries") { desc.maxNewGeometriesPerInvocation = static_cast<uint32_t>(number); }
             else { desc.partialCheckpointGeometryInterval = static_cast<uint32_t>(number); }
+        } else if (option == "--assembly-min-instances" || option == "--assembly-min-parts") {
+            const uint64_t number = parseNumber(value);
+            if (number > UINT32_MAX) { throw std::runtime_error("Option exceeds uint32 range"); }
+            desc.assemblyOptions.autoExtract = true;
+            if (option == "--assembly-min-instances") { desc.assemblyOptions.minAssemblyInstances = static_cast<uint32_t>(number); }
+            else { desc.assemblyOptions.minPartsPerAssembly = static_cast<uint32_t>(number); }
+        } else if (option == "--assembly-coarse-error") {
+            desc.assemblyOptions.autoExtract = true;
+            desc.assemblyOptions.defaultCoarseSwitchError = std::stof(std::string(value));
         } else { throw std::runtime_error("Unknown option " + std::string(option)); }
     }
     if (desc.outputPath.empty() || (!inspectOnly && desc.sourcePath.empty())) {

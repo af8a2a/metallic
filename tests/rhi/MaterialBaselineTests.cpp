@@ -1469,7 +1469,12 @@ void writeScaleSweepGltf(const std::filesystem::path& gltfPath, uint32_t materia
     if (!out) { throw std::runtime_error("Cannot write scale-sweep glTF: " + gltfPath.string()); }
 }
 
-nlohmann::json makeScaleSweepDeferredGraphJson(const std::filesystem::path& scenePath, uint32_t samples, bool materialBinning)
+nlohmann::json makeScaleSweepDeferredGraphJson(
+    const std::filesystem::path& scenePath,
+    uint32_t samples,
+    bool materialBinning,
+    const std::string& materialBinningMode = "auto",
+    const std::string& deviceGeneratedCommands = "auto")
 {
     const nlohmann::json camera = {
         {"eye", {0.0, 0.0, 3.0}},
@@ -1499,6 +1504,8 @@ nlohmann::json makeScaleSweepDeferredGraphJson(const std::filesystem::path& scen
                 {"properties", {
                     {"path", pathStr}, {"bsdf", "openpbr"}, {"outputLinear", true},
                     {"samples", samples}, {"materialBinning", materialBinning},
+                    {"materialBinningMode", materialBinningMode},
+                    {"deviceGeneratedCommands", deviceGeneratedCommands},
                     {"halfPrecision", true}, {"exportUpscalerGuides", false},
                     {"stochasticTextureFiltering", false},
                     {"debugDisableShadows", false}, {"debugDisableTransmission", false},
@@ -1563,25 +1570,28 @@ public:
             for (uint32_t instanceCount : {1u, 100u, 1000u}) {
                 const auto materials = makeScaleSweepMaterials(programCount, instanceCount);
                 const auto set = render::MaterialValueProgramSet::create(materials, diag);
-                if (programCount <= render::kMaxMaterialValuePrograms) {
-                    if (!set) {
-                        return RHITestResult::fail("Scale sweep program set unexpectedly failed for P=" +
-                            std::to_string(programCount) + " I=" + std::to_string(instanceCount) + ": " + diag);
-                    }
-                    if (set->programCount() != programCount || set->openPBRValueProgramCount() != programCount ||
-                        set->instances().size() != std::max(programCount, instanceCount)) {
-                        return RHITestResult::fail("Scale sweep counts mismatch for P=" + std::to_string(programCount) +
-                            " I=" + std::to_string(instanceCount) + ": got programs=" + std::to_string(set->programCount()));
-                    }
-                } else {
-                    if (set || diag.find("64") == std::string::npos) {
-                        return RHITestResult::fail("Over-budget P=" + std::to_string(programCount) +
-                            " I=" + std::to_string(instanceCount) + " was not rejected with 64-program budget diagnostic");
-                    }
+                if (!set) {
+                    return RHITestResult::fail("Scale sweep program set unexpectedly failed for P=" +
+                        std::to_string(programCount) + " I=" + std::to_string(instanceCount) + ": " + diag);
+                }
+                if (set->programCount() != programCount || set->openPBRValueProgramCount() != programCount ||
+                    set->instances().size() != std::max(programCount, instanceCount)) {
+                    return RHITestResult::fail("Scale sweep counts mismatch for P=" + std::to_string(programCount) +
+                        " I=" + std::to_string(instanceCount) + ": got programs=" + std::to_string(set->programCount()));
                 }
             }
         }
-        return RHITestResult::pass("1/16/64 distinct Value programs x 1/100/1000 instances verified; 256 rejected at 64-program budget");
+        {
+            const uint32_t overBudget = render::kMaxMaterialValuePrograms + 1u;
+            const auto materials = makeScaleSweepMaterials(overBudget, overBudget);
+            const auto set = render::MaterialValueProgramSet::create(materials, diag);
+            const std::string limitStr = std::to_string(render::kMaxMaterialValuePrograms);
+            if (set || diag.find(limitStr) == std::string::npos) {
+                return RHITestResult::fail("Over-budget P=" + std::to_string(overBudget) +
+                    " was not rejected with " + limitStr + "-program budget diagnostic: " + diag);
+            }
+        }
+        return RHITestResult::pass("1/16/64/256 distinct Value programs x 1/100/1000 instances verified; 4097 rejected at 4096-program budget");
     }
 };
 METALLIC_REGISTER_RHI_TEST(MaterialProgramScaleBudgetTest);
@@ -1613,7 +1623,10 @@ public:
         uint32_t deferredSamples = 64u;
         uint32_t ptSamples = 4u, ptMaxDepth = 12u;
         bool materialBinning = true;
+        std::string materialBinningMode = "auto";
+        std::string deviceGeneratedCommands = "auto";
         bool measureColdSlangCompile = true;
+        bool skipMonolithicCompilerProbe = false;
         bool measurePathTrace = true;
 
         if (const char* configPath = std::getenv("METALLIC_MATERIAL_SCALE_SWEEP_CONFIG"); configPath && *configPath) {
@@ -1632,7 +1645,10 @@ public:
             ptSamples = cfg.value("ptSamples", ptSamples);
             ptMaxDepth = cfg.value("ptMaxDepth", ptMaxDepth);
             materialBinning = cfg.value("materialBinning", materialBinning);
+            materialBinningMode = cfg.value("materialBinningMode", materialBinningMode);
+            deviceGeneratedCommands = cfg.value("deviceGeneratedCommands", deviceGeneratedCommands);
             measureColdSlangCompile = cfg.value("measureColdSlangCompile", measureColdSlangCompile);
+            skipMonolithicCompilerProbe = cfg.value("skipMonolithicCompilerProbe", skipMonolithicCompilerProbe);
             measurePathTrace = cfg.value("measurePathTrace", measurePathTrace);
         }
         if (programCounts.empty() || instanceCounts.empty() || !width || !height || !timingFrames) {
@@ -1669,7 +1685,10 @@ public:
                 {"timingFrames", timingFrames},
                 {"deferredSamples", deferredSamples},
                 {"materialBinning", materialBinning},
+                {"materialBinningMode", materialBinningMode},
+                {"deviceGeneratedCommands", deviceGeneratedCommands},
                 {"measureColdSlangCompile", measureColdSlangCompile},
+                {"skipMonolithicCompilerProbe", skipMonolithicCompilerProbe},
                 {"measurePathTrace", measurePathTrace},
                 {"ptSamples", ptSamples},
                 {"ptMaxDepth", ptMaxDepth},
@@ -1917,8 +1936,9 @@ public:
                         if (programSet) {
                             return fail(cellId + ": over-budget program count unexpectedly succeeded");
                         }
-                        if (frontendDiag.find("64") == std::string::npos) {
-                            return fail(cellId + ": over-budget rejection diagnostic did not report 64-program budget: " + frontendDiag);
+                        const std::string limitStr = std::to_string(kMaxMaterialValuePrograms);
+                        if (frontendDiag.find(limitStr) == std::string::npos) {
+                            return fail(cellId + ": over-budget rejection diagnostic did not report " + limitStr + "-program budget: " + frontendDiag);
                         }
                         // Also verify full renderer path rejects cleanly without fallback.
                         const auto graphPath = captureRoot / "scenes" / (cellId + "-Deferred.json");
@@ -1984,7 +2004,7 @@ public:
                         return fail(cellId + ": writeInclude failed: " + writeDiag);
                     }
 
-                    if (!compilerCacheByP.contains(programCount)) {
+                    if (!skipMonolithicCompilerProbe && !compilerCacheByP.contains(programCount)) {
                         const SlangMacroDefine class3[] = {{"MATERIAL_CLASS", "3"}};
                         const SlangMacroDefine class4[] = {{"MATERIAL_CLASS", "4"}};
                         Json compilerInfo = {
@@ -2004,13 +2024,15 @@ public:
                         }
                         compilerCacheByP[programCount] = compilerInfo;
                         report["compilerByProgramCount"][std::to_string(programCount)] = compilerInfo;
-                    } else if (compilerCacheByP[programCount].at("programSetKey").get<uint64_t>() != programSet->key()) {
+                    } else if (!skipMonolithicCompilerProbe &&
+                        compilerCacheByP[programCount].at("programSetKey").get<uint64_t>() != programSet->key()) {
                         return fail(cellId + ": programSetKey drifted across instance counts for P=" + std::to_string(programCount));
                     }
 
                     Json deferredTiming = runPassTiming(
                         document,
-                        makeScaleSweepDeferredGraphJson(gltfPath, deferredSamples, materialBinning),
+                        makeScaleSweepDeferredGraphJson(
+                            gltfPath, deferredSamples, materialBinning, materialBinningMode, deviceGeneratedCommands),
                         captureRoot / "scenes" / (cellId + "-Deferred.json"),
                         "Deferred.color",
                         "Deferred",
@@ -2040,7 +2062,7 @@ public:
                         {"status", "measured"},
                         {"diagnostic", nullptr},
                         {"frontendBuildMs", frontendMs},
-                        {"compiler", compilerCacheByP[programCount]},
+                        {"compiler", compilerCacheByP.contains(programCount) ? compilerCacheByP[programCount] : Json(nullptr)},
                         {"deferred", std::move(deferredTiming)},
                         {"pathTrace", std::move(ptTiming)},
                     });
@@ -2057,6 +2079,120 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(MaterialProgramScaleBenchmarkTest);
+
+class MaterialProgramColdParallelCompileTest final : public RHITest
+{
+public:
+    MaterialProgramColdParallelCompileTest()
+    {
+        name = "material_program_cold_parallel_compile";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kProgramCount = 64u;
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR);
+        const auto envPath = root / "Asset/LookDev/OpenPBRDefault/san_giuseppe_bridge_split.hdr";
+        if (!std::filesystem::exists(envPath)) {
+            return RHITestResult::fail("Missing lookdev environment map: " + envPath.string());
+        }
+
+        const auto materials = makeScaleSweepMaterials(kProgramCount, kProgramCount);
+        std::string diag;
+        const auto programSet = MaterialValueProgramSet::create(materials, diag);
+        if (!programSet || programSet->programCount() != kProgramCount) {
+            return RHITestResult::fail("MaterialValueProgramSet::create failed: " + diag);
+        }
+
+        const auto testDir = context.outputDirectory / "cold_parallel_compile";
+        std::error_code dirErr;
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) {
+            return RHITestResult::fail("Cannot create test directory: " + dirErr.message());
+        }
+        const auto gltfPath = testDir / "ColdP64.gltf";
+        writeScaleSweepGltf(gltfPath, kProgramCount, kProgramCount);
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+        for (uint32_t m = 0; m < kProgramCount; ++m) {
+            auto mat = document.materials()[m];
+            mat.alphaMode = materials[m].alphaMode;
+            mat.unlit = materials[m].unlit;
+            mat.transmissionFactor = materials[m].transmissionFactor;
+            mat.diffuseTransmissionFactor = materials[m].diffuseTransmissionFactor;
+            mat.valueProgram = materials[m].valueProgram;
+            mat.valueParameters = materials[m].valueParameters;
+            if (!document.setMaterialProperties(static_cast<int32_t>(m), mat)) {
+                return RHITestResult::fail("Failed to apply material override " + std::to_string(m));
+            }
+        }
+
+        const auto graphPath = testDir / "ColdP64-Deferred.json";
+        {
+            std::ofstream out(graphPath, std::ios::trunc);
+            out << makeScaleSweepDeferredGraphJson(gltfPath, 1u, true, "auto", "auto").dump(2) << '\n';
+        }
+        RenderGraph graph;
+        std::string graphLog;
+        if (!loadRenderGraphFromFile(graphPath, graph, graphLog)) {
+            return RHITestResult::fail("Failed to load Deferred graph: " + graphLog);
+        }
+
+        const auto cacheRoot = root / ".cache/materials";
+        // Run two consecutive fresh parallel graph compiles, wiping all prog_*
+        // directories before each compile. The second iteration additionally
+        // exercises invalidating a warm pooled Slang source epoch during serial
+        // prepare() right before VBuffer and Deferred compile in parallel.
+        for (uint32_t round = 0; round < 2u; ++round) {
+            for (const auto& manifest : programSet->manifests()) {
+                std::error_code removeErr;
+                std::filesystem::remove_all(cacheRoot / ("prog_" + std::to_string(manifest.programKey)), removeErr);
+                if (removeErr) {
+                    return RHITestResult::fail("Failed to clear prog cache dir: " + removeErr.message());
+                }
+            }
+
+            RenderGraphPreviewRenderer preview;
+            std::string envLog;
+            if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                {.initialDecodeTimeoutMilliseconds = kMaterialInitialDecodeTimeoutMilliseconds}, envLog)) {
+                return RHITestResult::fail("Env config failed: " + envLog);
+            }
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment({.enabled = true, .path = envPath.string(),
+                .intensity = 1.0f, .rotationDegrees = 0.0f, .visible = true});
+            scene::LightingSettings lighting;
+            lighting.autoExposure.enabled = false;
+            lighting.exposureEV100 = 0.0f;
+            (void)preview.setLighting(lighting);
+            if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+                return RHITestResult::fail("Failed to initialize preview renderer (round " + std::to_string(round) + ")");
+            }
+            const auto rendered = preview.render(graph, 256u, 256u, "Deferred.color", false);
+            if (!rendered) {
+                return RHITestResult::fail("Cold parallel VBuffer+Deferred compile failed on round " +
+                    std::to_string(round) + ": " + preview.lastLog());
+            }
+            if (preview.lastLog().find("source epoch notification advanced") != std::string::npos) {
+                return RHITestResult::fail("Unexpected source epoch invalidation during parallel compile (round " +
+                    std::to_string(round) + "): " + preview.lastLog());
+            }
+            for (const auto& manifest : programSet->manifests()) {
+                const auto includePath = cacheRoot / ("prog_" + std::to_string(manifest.programKey)) / "MaterialValueDispatch.slang";
+                if (!std::filesystem::exists(includePath)) {
+                    return RHITestResult::fail("Expected materialized include missing: " + includePath.string());
+                }
+            }
+        }
+        return RHITestResult::pass("Cold parallel VBuffer+Deferred compile succeeded across 2 rounds with 64 freshly materialized prog_* includes");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(MaterialProgramColdParallelCompileTest);
 
 TEST(ShaderArtifactFixture, NoFiberChecksEveryMaterialIncludingUnreferencedEntries)
 {

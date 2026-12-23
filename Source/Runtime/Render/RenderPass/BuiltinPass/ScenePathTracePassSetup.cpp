@@ -310,6 +310,10 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
             settings.push_back(binning);
             settings.push_back(runtimeBoolSetting("decalFullScan", "Decals: Full List Reference", false));
             settings.push_back(runtimeBoolSetting("programBinning", "Sparse Material Program Bins", true, true));
+            settings.push_back(runtimeEnumSetting("materialBinningMode", "Material Binning Mode", "auto",
+                {{"Auto (Tile / Pixel)", "auto"}, {"Tile (8x4 Wave)", "tile"}, {"Scalarized Pixel", "pixel"}}));
+            settings.push_back(runtimeEnumSetting("deviceGeneratedCommands", "GPU Device-Generated Dispatch (DGC)", "auto",
+                {{"Auto (>=32 Bins)", "auto"}, {"On", "on"}, {"Off", "off"}}));
             auto halfPrecision = runtimeBoolSetting("halfPrecision", "FP16 Material Weights", true, true);
             halfPrecision.rebuildGraph = true;
             settings.push_back(halfPrecision);
@@ -457,6 +461,32 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
     return settings;
 }
 
+Result<> ScenePathTracePass::materializeMaterialIncludes(
+    const MaterialValueProgramSet& valuePrograms, std::string& log) const
+{
+    const bool classified = visibilityDeferred_ && materialBinningEnabled(properties());
+    const bool programBinning = classified && boolProperty(properties(), "programBinning", true);
+    const bool baseUsesCustomMaterials = programBinning ? false : (valuePrograms.programCount() != 0);
+    std::filesystem::path directory;
+    if (baseUsesCustomMaterials && !valuePrograms.writeInclude(
+            PROJECT_SOURCE_DIR "/.cache/materials", directory, log)) {
+        return makeError(Error::Failure);
+    }
+    if (valuePrograms.coverageProgramCount() != 0 && !valuePrograms.writeCoverageInclude(
+            PROJECT_SOURCE_DIR "/.cache/materials", directory, log)) {
+        return makeError(Error::Failure);
+    }
+    if (classified && programBinning) {
+        for (const auto& manifest : valuePrograms.manifests()) {
+            if (!valuePrograms.writeProgramInclude(
+                    PROJECT_SOURCE_DIR "/.cache/materials", manifest.programId, directory, log)) {
+                return makeError(Error::Failure);
+            }
+        }
+    }
+    return {};
+}
+
 Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, std::string& log)
 {
     if (!validateTraversalBackend(properties(), log)) { return makeError(Error::Unsupported); }
@@ -466,6 +496,17 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
     if (!validateRayMaterialQueue(properties(), log)) { return makeError(Error::Unsupported); }
     if (context.preparedScene) { preparedScene_ = context.preparedScene; }
+    // Materialize generated material includes during the serial prepare() phase
+    // before RenderGraphExecutor launches parallel pass compile() tasks, so
+    // writing new .cache/materials files cannot invalidate concurrent Slang
+    // source epoch snapshots (e.g. VisibilityBufferPass).
+    if (preparedScene_ && preparedScene_->snapshot && preparedScene_->snapshot->pathTraceResources) {
+        if (const auto binding = preparedScene_->snapshot->pathTraceResources->materialBinding()) {
+            if (const auto values = binding->values()) {
+                if (auto r = materializeMaterialIncludes(*values, log); !r) { return r; }
+            }
+        }
+    }
     // Brand-new passes have not compiled yet; let RenderGraphExecutor run
     // compile() in its parallel TaskGraph + deferPipelineCacheSaves scope.
     if (compiledShaderKey_.empty()) { return {}; }
@@ -515,11 +556,15 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
             return compile(context, log);
         }
     }
+    const auto* recompileRigSub = context.subsystem<CharacterRigSubsystem>();
+    const bool currentCharacterWrinkles = visibilityDeferred_ && recompileRigSub != nullptr &&
+        (recompileRigSub->status().loaded || recompileRigSub->dynamicWrinklesBuffer(recompileScene) != nullptr);
     // Resource-only graph rebuilds reuse compiled passes. Deferred compile-time
     // settings must rebuild their matching shader and descriptor variants.
     if (visibilityDeferred_ && programs_[static_cast<size_t>(PathTracePermutation::Base)].valid() &&
         (compiledMaterialBinning_ != boolProperty(properties(), "materialBinning", true) ||
             compiledProgramBinning_ != boolProperty(properties(), "programBinning", true) ||
+            compiledCharacterWrinkles_ != currentCharacterWrinkles ||
             compiledHalfPrecision_ != boolProperty(properties(), "halfPrecision", true) ||
             compiledStochasticFiltering_ != boolProperty(properties(), "stochasticTextureFiltering", false) ||
             compiledTerrainVirtualTexture_ != usesTerrainVirtualTexture() ||
@@ -1036,7 +1081,9 @@ void ScenePathTracePass::updateMaterialProgramBins()
         const auto valueId = values->instances()[index].programId;
         if (valueId != 0) {
             family = values->manifests()[valueId - 1].closureFamily;
-            if (family != MaterialClosureFamily::OpenPBRCompositeClosure) { program = &closurePrograms_[valueId]; }
+            if (valueId < closurePrograms_.size() && closurePrograms_[valueId].valid()) {
+                program = &closurePrograms_[valueId];
+            }
         }
         const auto key = executableKey(program);
         auto found = std::find_if(materialProgramBins_.begin() + 1, materialProgramBins_.end(),

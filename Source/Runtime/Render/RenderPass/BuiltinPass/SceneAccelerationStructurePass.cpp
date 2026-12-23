@@ -1256,6 +1256,7 @@ private:
             view.instanceMetaCount = sceneInstCount;
             view.gpuSceneOpaqueClassified = true;
             view.hasTessellationSidecar = false;
+            view.hasSkinningSidecar = false;
             view.hasGroomInstance = hasGroom;
             view.usesStandardTriangles = true;
             view.triangleGeometryTable = triGeometryTableBuffers_[triTableSlot_].get();

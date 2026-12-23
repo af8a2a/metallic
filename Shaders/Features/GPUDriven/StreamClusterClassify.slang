@@ -3,6 +3,8 @@ implementing GPUDrivenStreamAsset;
 
 import ShaderCore;
 using Metallic;
+import GPUDriven;
+using Metallic.GPUDriven;
 
 // Classification consumes only the prevalidated geometry addresses, group index,
 // and frame ViewConstants handle. Camera comes from ViewConstants; world matrix
@@ -82,9 +84,30 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
     float3 w2 = groups[groupIndex].world2.xyz;
     float3 w3 = groups[groupIndex].world3.xyz;
     uint positionWord = g_StreamClassify.positionWord;
+    bool isAssemblyPart = (groups[groupIndex].flags & kStreamAssemblyGroupFlagPart) != 0u;
+    StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
+    StreamSkinningInstanceHeader skinHeader = isAssemblyPart
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
+    bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
+    uint skinPageIndex = 0u;
+    uint skinVertexOffset = 0u;
+    if (isSkinned) {
+        skinPageIndex = groups[groupIndex].pageIndex;
+        StructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
+        uint pageWord = streamPageDeviceOffset(pageTable[skinPageIndex]) / 4u;
+        uint clusterOffsetBytes = pages[pageWord + 9u];
+        uint clusterIndex = record - groupIndex * maxGroupClusters;
+        skinVertexOffset = pages[pageWord + clusterOffsetBytes / 4u + clusterIndex * kPayloadClusterWords];
+    }
     for (uint v = lane; v < vertexCount; v += 32u) {
         uint word = positionWord + v * positionStrideWords;
         float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
+        if (isSkinned) {
+            local = deformStreamLocalPosition(
+                skinHandles, skinHeader, skinPageIndex, skinVertexOffset + v, false, local);
+        }
         float3 world = w0 * local.x + w1 * local.y + w2 * local.z + w3;
         float4 clip = streamProjectWorldToClip(world, view);
         bool valid = all(isfinite(clip)) && clip.w > 0.000001 && clip.z >= 0.0 && (clip.w - clip.z) >= 0.0;

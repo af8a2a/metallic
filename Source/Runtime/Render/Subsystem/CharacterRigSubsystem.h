@@ -11,6 +11,7 @@
 #include "Runtime/Render/Core/CharacterSkinningParameters.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
 #include "Runtime/Render/Core/GroomSimulationParameters.h"
+#include "Runtime/Render/StreamSkinning.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
 #include "Runtime/Scene/scene.h"
 
@@ -404,6 +405,11 @@ struct CharacterRigRuntimeControls {
     float softBodyStiffness = 1.0f;      // Restoring stiffness multiplier [0.35..2.5]
     float softBodyDamping = 1.0f;        // Damping ratio multiplier [0.35..2.0]
     bool useDualQuaternionSkinning = true;
+    // Pipeline-native Nanite/Stream skinning: keeps MeshletStreamRuntime::pageBuffer_
+    // 100% immutable (rest-pose read-only) and evaluates skinning on the fly in
+    // VisibilityBuffer raster, VSM shadows, and Deferred shading. Automatically
+    // falls back to legacy in-place page overwrite when GPU sparse morphs are active.
+    bool usePipelineNativeSkinning = false;
     bool legIkEnabled = true;
     // M2.3 Custom Outfit SMP Secondary Dynamics & Anatomical Body Collision
     bool smpPhysicsEnabled = true;
@@ -1130,6 +1136,12 @@ public:
 
     // Invoked by StreamerSubsystem::recordSceneTraversal right before cmdPreTraversal
     // so deformed streamPages + refitted clusters + dynamic CLAS/BLAS are ready on the same frame!
+    void setUsePipelineNativeSkinning(bool enabled);
+    bool pipelineNativeSkinningActive() const { return pipelineSkinningActive_; }
+    Result<> preparePipelineNativeSkinning(
+        const scene::Scene& scene,
+        MeshletStreamRuntime& streamRuntime,
+        std::string& log);
     Result<> recordGpuDeform(
         CommandBuffer& commandBuffer,
         const scene::Scene& scene,
@@ -1836,6 +1848,16 @@ private:
     uint32_t boundMorphEntryCount_ = 0;
     std::shared_ptr<Buffer> prevStreamPositionsBuffer_;
     std::shared_ptr<Buffer> prevStreamPageTableBuffer_;
+
+    // Pipeline-native Nanite/Stream skinning runtime (immutable pageBuffer_ path)
+    StreamSkinningRuntime pipelineSkinning_;
+    bool pipelineSkinningActive_ = false;
+    uint32_t pipelineSkinBoundPageCount_ = 0u;
+    uint64_t pipelineSkinningUploadedFrame_ = UINT64_MAX;
+    uint64_t pipelineSkinningUploadedPoseVersion_ = UINT64_MAX;
+    std::vector<uint32_t> skinnedRenderNodeIndices_;
+    std::vector<StreamSkinningVertexWeight> pipelineSkinWeightsCpu_;
+    std::vector<uint32_t> pipelineSkinPageTableCpu_;
 
     // GPU Groom Scalp Direct Bridge (Head mesh renderNode 0)
     uint32_t scalpVertexCount_ = 0;

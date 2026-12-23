@@ -29,6 +29,11 @@ std::string materialDiagnosticPrefix(size_t index, const std::string& name)
     return "Material[" + std::to_string(index) + "] '" + (name.empty() ? std::string("<unnamed>") : name) + "': ";
 }
 
+bool programUsesInstanceBuffer(const MaterialValueIR& ir)
+{
+    return ir.usage().parameterMask != 0u || (ir.usage().textureMask & ~0x3fu) != 0u;
+}
+
 std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueManifest& manifest)
 {
     manifest.programId = id;
@@ -37,8 +42,10 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
     manifest.textureMask = ir.usage().textureMask;
     manifest.footprintMask = ir.usage().footprintMask;
     manifest.featureMask = ir.usage().features;
+    manifest.lobeFeatureMask = 0u;
     manifest.irHash = ir.hash();
     manifest.expressionNodes = static_cast<uint32_t>(ir.nodes().size());
+    const bool usesInstance = programUsesInstanceBuffer(ir);
     std::string statements;
     for (size_t index = 0; index < ir.nodes().size(); ++index) {
         const auto& node = ir.nodes()[index];
@@ -50,7 +57,9 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
             value = "float4(";
             for (uint32_t i = 0; i < 4; ++i) { value += (i ? "," : "") + Json(node.constant[i]).dump(); }
             value += ")"; break;
-        case MaterialValueOp::Parameter: value = "instance.parameters[" + std::to_string(node.index) + "]"; break;
+        case MaterialValueOp::Parameter:
+            value = "asfloat(materialValues.Load4(instanceByteOffset+" +
+                std::to_string(offsetof(MaterialValueInstance, parameters) + node.index * 16u) + "u))"; break;
         case MaterialValueOp::Position: value = "float4(position,0.0)"; break;
         case MaterialValueOp::GeometryNormal: value = "float4(geometryNormal,0.0)"; break;
         case MaterialValueOp::ViewDirectionTS: value = "float4(materialValueViewDirectionTS(textureContext),0.0)"; break;
@@ -97,10 +106,23 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         case MaterialValueOp::Select: value = "(" + a + ".x>0.0?" + b + ":" + c + ")"; break;
         case MaterialValueOp::TextureSample:
         case MaterialValueOp::TextureSampleLinear:
-            value = "sampleMaterialValueTexture(instance,materialValueParameters(material)," + std::to_string(node.index) + "u," + a + ".xy," +
+        {
+            std::string texIndexExpr = "0xffffffffu";
+            std::string texFlagsExpr = "0u";
+            if (node.index >= 6u && node.index < 14u) {
+                const uint32_t customSlot = node.index - 6u;
+                texIndexExpr = "materialValues.Load(instanceByteOffset+" +
+                    std::to_string(offsetof(MaterialValueInstance, customTextureIndices) + customSlot * 4u) + "u)";
+                texFlagsExpr = "materialValues.Load(instanceByteOffset+" +
+                    std::to_string(offsetof(MaterialValueInstance, customTextureFlags) + customSlot * 4u) + "u)";
+            }
+            value = "sampleMaterialValueTextureScalar(" + texIndexExpr + "," + texFlagsExpr + ",materialValueParameters(material)," +
+                std::to_string(node.index) + "u," + a + ".xy," +
                 std::to_string(static_cast<uint32_t>(node.footprint)) + "u," + b + "," +
                 (node.operandCount == 3 ? c : "float4(0)") + ",textureContext," +
-                (node.op == MaterialValueOp::TextureSampleLinear ? "true" : "false") + ")"; break;
+                (node.op == MaterialValueOp::TextureSampleLinear ? "true" : "false") + ")";
+            break;
+        }
         default: throw std::runtime_error("Surface IR cannot consume Coverage alpha input");
         }
         // Preserve authored input semantics; bound arithmetic intermediates.
@@ -121,24 +143,33 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         if (key == "normalTS") {
             statements += "    surface.normalTS = " + value + ".xyz; surface.hasNormal = true;\n";
             manifest.outputMask |= 16;
+            manifest.lobeFeatureMask |= kMaterialValueLobeNormal;
         }
         if (key == "coatNormalTS") {
             statements += "    surface.coatNormalTS = " + value + ".xyz; surface.hasCoatNormal = true;\n";
             manifest.outputMask |= 16;
+            manifest.lobeFeatureMask |= kMaterialValueLobeCoat | kMaterialValueLobeCoatNormal;
         }
         if (key == "coatWeight" || key == "coatRoughness" || key == "fuzzWeight" ||
             key == "fuzzRoughness" || key == "specularAnisotropy" ||
             key == "subsurfaceWeight" || key == "baseDiffuseRoughness") {
             statements += "    surface." + key + " = saturate(" + value + ".x);\n";
             manifest.outputMask |= 16;
+            if (key == "coatWeight" || key == "coatRoughness") { manifest.lobeFeatureMask |= kMaterialValueLobeCoat; }
+            else if (key == "fuzzWeight" || key == "fuzzRoughness") { manifest.lobeFeatureMask |= kMaterialValueLobeFuzz; }
+            else if (key == "specularAnisotropy") { manifest.lobeFeatureMask |= kMaterialValueLobeAnisotropy; }
+            else if (key == "subsurfaceWeight") { manifest.lobeFeatureMask |= kMaterialValueLobeSubsurface; }
+            else if (key == "baseDiffuseRoughness") { manifest.lobeFeatureMask |= kMaterialValueLobeDiffuseRoughness; }
         }
         if (key == "coatIOR") {
             statements += "    surface.coatIOR = clamp(" + value + ".x,1.0,3.0);\n";
             manifest.outputMask |= 16;
+            manifest.lobeFeatureMask |= kMaterialValueLobeCoat;
         }
         if (key == "subsurfaceRadius") {
             statements += "    surface.subsurfaceRadius = clamp(" + value + ".x,0.0,4.0);\n";
             manifest.outputMask |= 16;
+            manifest.lobeFeatureMask |= kMaterialValueLobeSubsurface;
         }
         if (key == "fuzzColor" || key == "attenuationColor" || key == "subsurfaceColor") {
             const char* target = key == "fuzzColor" ? "surface.fuzzColor"
@@ -146,11 +177,14 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
             statements += std::string("    ") + target +
                 " = saturate(Metallic.WorkingColor::fromLinearRec709(" + value + ".rgb));\n";
             manifest.outputMask |= 16;
-            if (key == "attenuationColor") { statements += "    surface.volumeColor = true;\n"; }
+            if (key == "fuzzColor") { manifest.lobeFeatureMask |= kMaterialValueLobeFuzz; }
+            else if (key == "subsurfaceColor") { manifest.lobeFeatureMask |= kMaterialValueLobeSubsurface; }
+            else { statements += "    surface.volumeColor = true;\n"; manifest.lobeFeatureMask |= kMaterialValueLobeVolumeColor; }
         }
         if (key == "anisotropyTangent") {
             statements += "    surface.anisotropyTangent = " + value + ".xy * 2.0 - 1.0;\n";
             manifest.outputMask |= 16;
+            manifest.lobeFeatureMask |= kMaterialValueLobeAnisotropy;
         }
     }
     if (ir.closure()) {
@@ -244,12 +278,14 @@ std::string emitProgram(const MaterialValueIR& ir, uint32_t id, MaterialValueMan
         statements += "    result.inputs.control = float4(" + std::to_string(static_cast<uint32_t>(closure.op)) + "," +
             (closure.op == MaterialClosureOp::Mix ? "saturate(" + value(root, "Weight") + ".x)" : "0") + "," +
             std::to_string(lowered.packet.control[2]) + (lowered.packet.control[3] > 0 ? ",coatIOR);\n" : ",0);\n");
+        const std::string instanceParam = usesInstance ? "ByteAddressBuffer materialValues, uint instanceByteOffset, " : "";
         return "SlabMaterialEvaluation materialSlab" + std::to_string(id) +
-            "(MaterialValueInstance instance, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext)\n{\n"
+            "(" + instanceParam + "float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext)\n{\n"
             "    SlabMaterialEvaluation result = (SlabMaterialEvaluation)0;\n" + statements + "    return result;\n}\n";
     }
+    const std::string instanceParam = usesInstance ? "ByteAddressBuffer materialValues, uint instanceByteOffset, " : "";
     return "OpenPBRMaterialParameters materialValue" + std::to_string(id) +
-        "(MaterialValueInstance instance, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface)\n{\n"
+        "(" + instanceParam + "float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface)\n{\n"
         "    OpenPBRMaterialParameters result = material;\n" + statements + "    return result;\n}\n";
 }
 
@@ -279,7 +315,7 @@ std::string dispatchPreamble(bool usesTextures)
         "float materialValueHash2D(int2 p) { uint h = uint(p.x)*374761393u + uint(p.y)*668265263u; h = (h^(h>>13u))*1274126177u; h ^= (h>>16u); return float(h&0x00ffffffu)*(1.0/16777216.0); }\n"
         "float4 materialValueNoise2D(float4 uv, float4 sc) { float2 p = uv.xy*sc.xy; float2 i = floor(p); float2 f = p - i; float2 u = f*f*(3.0-2.0*f); int2 c = int2(i); return float4(lerp(lerp(materialValueHash2D(c),materialValueHash2D(c+int2(1,0)),u.x),lerp(materialValueHash2D(c+int2(0,1)),materialValueHash2D(c+int2(1,1)),u.x),u.y)); }\n";
     if (usesTextures) {
-        text += "internal float4 sampleMaterialValueTexture(MaterialValueInstance instance, MaterialValueParameters material, uint slot, float2 uv, uint policy, float4 dxLod, float4 dy, MaterialValueTextureContext context, bool linearColor);\n";
+        text += "internal float4 sampleMaterialValueTextureScalar(uint customTextureIndex, uint customTextureFlags, MaterialValueParameters material, uint slot, float2 uv, uint policy, float4 dxLod, float4 dy, MaterialValueTextureContext context, bool linearColor);\n";
     }
     return text;
 }
@@ -287,6 +323,7 @@ std::string dispatchPreamble(bool usesTextures)
 std::string emitStandaloneProgramDispatch(const MaterialValueIR& ir, const MaterialValueManifest& manifest)
 {
     MaterialValueManifest canonicalManifest{};
+    const bool usesInstance = programUsesInstanceBuffer(ir);
     std::string text = dispatchPreamble(ir.usage().textureMask != 0);
     text += emitProgram(ir, 1u, canonicalManifest);
     if (ir.closure()) {
@@ -294,14 +331,22 @@ std::string emitStandaloneProgramDispatch(const MaterialValueIR& ir, const Mater
         text += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface) { return material; }\n"
             "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext = (MaterialValueTextureContext)0) { return material; }\n"
             "public uint materialClosureFamily(uint materialIndex, uint specializedProgram = 0u) { return " + std::string(familyLiteral) + "; }\n"
-            "public SlabMaterialEvaluation evaluateMaterialSlab(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext, uint specializedProgram = 0u)\n{\n"
-            "    MaterialValueInstance instance = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex];\n"
-            "    return materialSlab1(instance, position, geometryNormal, uv, material, textureContext);\n}\n";
+            "public SlabMaterialEvaluation evaluateMaterialSlab(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext, uint specializedProgram = 0u)\n{\n";
+        if (usesInstance) {
+            text += "    ByteAddressBuffer materialValues = sceneMaterialValues();\n"
+                "    return materialSlab1(materialValues, materialIndex * " + std::to_string(sizeof(MaterialValueInstance)) + "u, position, geometryNormal, uv, material, textureContext);\n}\n";
+        } else {
+            text += "    return materialSlab1(position, geometryNormal, uv, material, textureContext);\n}\n";
+        }
     } else {
-        text += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface)\n{\n"
-            "    MaterialValueInstance instance = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex];\n"
-            "    return materialValue1(instance, position, geometryNormal, uv, material, textureContext, surface);\n}\n"
-            "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext = (MaterialValueTextureContext)0) { MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs(); return evaluateMaterialValue(materialIndex,position,geometryNormal,uv,material,textureContext,surface); }\n"
+        text += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface)\n{\n";
+        if (usesInstance) {
+            text += "    ByteAddressBuffer materialValues = sceneMaterialValues();\n"
+                "    return materialValue1(materialValues, materialIndex * " + std::to_string(sizeof(MaterialValueInstance)) + "u, position, geometryNormal, uv, material, textureContext, surface);\n}\n";
+        } else {
+            text += "    return materialValue1(position, geometryNormal, uv, material, textureContext, surface);\n}\n";
+        }
+        text += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext = (MaterialValueTextureContext)0) { MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs(); return evaluateMaterialValue(materialIndex,position,geometryNormal,uv,material,textureContext,surface); }\n"
             "public uint materialClosureFamily(uint materialIndex, uint specializedProgram = 0u) { return 0u; }\n"
             "public SlabMaterialEvaluation evaluateMaterialSlab(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext, uint specializedProgram = 0u) { return (SlabMaterialEvaluation)0; }\n";
     }
@@ -366,11 +411,11 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
                 surfaceIR.emplace(source, surface);
             }
             require(programs.size() <= kMaxMaterialValuePrograms,
-                prefix + "Scene exceeds 64 custom Value programs (" + std::to_string(programs.size()) + " > " +
-                std::to_string(kMaxMaterialValuePrograms) + ")");
+                prefix + "Scene exceeds " + std::to_string(kMaxMaterialValuePrograms) + " custom Value programs (" +
+                std::to_string(programs.size()) + " > " + std::to_string(kMaxMaterialValuePrograms) + ")");
             require(coveragePrograms.size() <= kMaxMaterialValuePrograms,
-                prefix + "Scene exceeds 64 Coverage programs (" + std::to_string(coveragePrograms.size()) + " > " +
-                std::to_string(kMaxMaterialValuePrograms) + ")");
+                prefix + "Scene exceeds " + std::to_string(kMaxMaterialValuePrograms) + " Coverage programs (" +
+                std::to_string(coveragePrograms.size()) + " > " + std::to_string(kMaxMaterialValuePrograms) + ")");
             sources.push_back(source);
         }
         const bool usesTextures = std::any_of(surfaceIR.begin(), surfaceIR.end(), [](const auto& item) { return item.second.usage().textureMask != 0; });
@@ -392,49 +437,82 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
         }
         result->openPBRValueKey_ = result->openPBRValueProgramCount_ == 0 ? 0ull : fnv1a64(openPBRValueHashInput);
         result->source_ += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext, inout MaterialValueOpenPBRInputs surface)\n{\n"
-            "    MaterialValueInstance instance = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex];\n"
-            "    switch (instance.programId) {\n";
+            "    ByteAddressBuffer materialValues = sceneMaterialValues();\n"
+            "    uint instanceByteOffset = materialIndex * " + std::to_string(sizeof(MaterialValueInstance)) + "u;\n"
+            "    switch (materialValues.Load(instanceByteOffset)) {\n";
         for (const auto& [source, id] : programs) {
-            if (surfaceIR.at(source).closure()) { continue; }
+            const auto& ir = surfaceIR.at(source);
+            if (ir.closure()) { continue; }
             const auto name = std::to_string(id);
-            result->source_ += "    case " + name + ": return materialValue" + name + "(instance, position, geometryNormal, uv, material, textureContext, surface);\n";
+            const std::string instanceArg = programUsesInstanceBuffer(ir) ? "materialValues, instanceByteOffset, " : "";
+            result->source_ += "    case " + name + ": return materialValue" + name + "(" + instanceArg + "position, geometryNormal, uv, material, textureContext, surface);\n";
         }
         result->source_ += "    default: return material;\n    }\n}\n";
         result->source_ += "public OpenPBRMaterialParameters evaluateMaterialValue(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, OpenPBRMaterialParameters material, MaterialValueTextureContext textureContext = (MaterialValueTextureContext)0) { MaterialValueOpenPBRInputs surface = defaultMaterialValueOpenPBRInputs(); return evaluateMaterialValue(materialIndex,position,geometryNormal,uv,material,textureContext,surface); }\n";
-        uint64_t singleSlabMask = 0;
-        uint64_t dualSlabMask = 0;
+        const uint32_t slabWordCount = (result->programCount_ + 31u) / 32u;
+        std::vector<uint32_t> singleSlabWords(slabWordCount, 0u);
+        std::vector<uint32_t> dualSlabWords(slabWordCount, 0u);
+        bool hasSingleSlab = false;
+        bool hasDualSlab = false;
         for (const auto& manifest : result->manifests_) {
-            if (manifest.programId == 0 || manifest.programId > kMaxMaterialValuePrograms) { continue; }
-            const uint64_t bit = 1ull << (manifest.programId - 1u);
-            if (manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure) { singleSlabMask |= bit; }
-            else if (manifest.closureFamily == MaterialClosureFamily::DualSlabClosure) { dualSlabMask |= bit; }
+            if (manifest.programId == 0 || manifest.programId > result->programCount_) { continue; }
+            const uint32_t idx = manifest.programId - 1u;
+            const uint32_t word = idx >> 5u;
+            const uint32_t bit = 1u << (idx & 31u);
+            if (manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure) {
+                singleSlabWords[word] |= bit;
+                hasSingleSlab = true;
+            } else if (manifest.closureFamily == MaterialClosureFamily::DualSlabClosure) {
+                dualSlabWords[word] |= bit;
+                hasDualSlab = true;
+            }
         }
         result->source_ += "public uint materialClosureFamily(uint materialIndex, uint specializedProgram = 0u)\n{\n";
-        if (singleSlabMask == 0 && dualSlabMask == 0) {
+        if (!hasSingleSlab && !hasDualSlab) {
             result->source_ += "    return 0u;\n}\n";
         } else {
             result->source_ +=
-                "    uint id = specializedProgram != 0u ? specializedProgram : resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex].programId;\n"
+                "    uint id = specializedProgram != 0u ? specializedProgram : sceneMaterialValues().Load(materialIndex * " + std::to_string(sizeof(MaterialValueInstance)) + "u);\n"
                 "    if (id == 0u || id > " + std::to_string(result->programCount_) + "u) { return 0u; }\n"
                 "    uint idx = id - 1u;\n"
                 "    uint bit = 1u << (idx & 31u);\n";
-            if (result->programCount_ <= 32u) {
-                if (singleSlabMask != 0) {
-                    result->source_ += "    if ((" + std::to_string(static_cast<uint32_t>(singleSlabMask)) + "u & bit) != 0u) { return 1u; }\n";
+            if (slabWordCount == 1u) {
+                if (hasSingleSlab) {
+                    result->source_ += "    if ((" + std::to_string(singleSlabWords[0]) + "u & bit) != 0u) { return 1u; }\n";
                 }
-                if (dualSlabMask != 0) {
-                    result->source_ += "    return (" + std::to_string(static_cast<uint32_t>(dualSlabMask)) + "u & bit) != 0u ? 2u : 0u;\n";
+                if (hasDualSlab) {
+                    result->source_ += "    return (" + std::to_string(dualSlabWords[0]) + "u & bit) != 0u ? 2u : 0u;\n";
+                } else {
+                    result->source_ += "    return 0u;\n";
+                }
+            } else if (slabWordCount == 2u) {
+                if (hasSingleSlab) {
+                    result->source_ += "    if (((idx < 32u ? " + std::to_string(singleSlabWords[0]) +
+                        "u : " + std::to_string(singleSlabWords[1]) + "u) & bit) != 0u) { return 1u; }\n";
+                }
+                if (hasDualSlab) {
+                    result->source_ += "    return (((idx < 32u ? " + std::to_string(dualSlabWords[0]) +
+                        "u : " + std::to_string(dualSlabWords[1]) + "u) & bit) != 0u) ? 2u : 0u;\n";
                 } else {
                     result->source_ += "    return 0u;\n";
                 }
             } else {
-                if (singleSlabMask != 0) {
-                    result->source_ += "    if (((idx < 32u ? " + std::to_string(static_cast<uint32_t>(singleSlabMask & 0xffffffffull)) +
-                        "u : " + std::to_string(static_cast<uint32_t>(singleSlabMask >> 32)) + "u) & bit) != 0u) { return 1u; }\n";
+                const auto emitWordArray = [&](const char* name, const std::vector<uint32_t>& words) {
+                    result->source_ += "    static const uint " + std::string(name) + "[" + std::to_string(words.size()) + "] = {";
+                    for (size_t w = 0; w < words.size(); ++w) {
+                        if (w != 0) { result->source_ += ","; }
+                        result->source_ += std::to_string(words[w]) + "u";
+                    }
+                    result->source_ += "};\n";
+                };
+                result->source_ += "    uint wordIdx = idx >> 5u;\n";
+                if (hasSingleSlab) {
+                    emitWordArray("kSingleSlabWords", singleSlabWords);
+                    result->source_ += "    if ((kSingleSlabWords[wordIdx] & bit) != 0u) { return 1u; }\n";
                 }
-                if (dualSlabMask != 0) {
-                    result->source_ += "    return (((idx < 32u ? " + std::to_string(static_cast<uint32_t>(dualSlabMask & 0xffffffffull)) +
-                        "u : " + std::to_string(static_cast<uint32_t>(dualSlabMask >> 32)) + "u) & bit) != 0u) ? 2u : 0u;\n";
+                if (hasDualSlab) {
+                    emitWordArray("kDualSlabWords", dualSlabWords);
+                    result->source_ += "    return (kDualSlabWords[wordIdx] & bit) != 0u ? 2u : 0u;\n";
                 } else {
                     result->source_ += "    return 0u;\n";
                 }
@@ -443,12 +521,15 @@ std::shared_ptr<const MaterialValueProgramSet> MaterialValueProgramSet::create(
         }
         result->source_ +=
             "public SlabMaterialEvaluation evaluateMaterialSlab(uint materialIndex, float3 position, float3 geometryNormal, float2 uv, MaterialValueParameters material, MaterialValueTextureContext textureContext, uint specializedProgram = 0u)\n{\n"
-            "    MaterialValueInstance instance = resolveBuffer<StructuredBuffer<MaterialValueInstance>>(getResourceParameters<SceneResourceParameters>().materialValues)[materialIndex];\n"
-            "    switch (specializedProgram != 0u ? specializedProgram : instance.programId) {\n";
+            "    ByteAddressBuffer materialValues = sceneMaterialValues();\n"
+            "    uint instanceByteOffset = materialIndex * " + std::to_string(sizeof(MaterialValueInstance)) + "u;\n"
+            "    switch (specializedProgram != 0u ? specializedProgram : materialValues.Load(instanceByteOffset)) {\n";
         for (const auto& [source, id] : programs) {
-            if (!surfaceIR.at(source).closure()) { continue; }
+            const auto& ir = surfaceIR.at(source);
+            if (!ir.closure()) { continue; }
+            const std::string instanceArg = programUsesInstanceBuffer(ir) ? "materialValues, instanceByteOffset, " : "";
             result->source_ += "    case " + std::to_string(id) + ": return materialSlab" + std::to_string(id) +
-                "(instance,position,geometryNormal,uv,material,textureContext);\n";
+                "(" + instanceArg + "position,geometryNormal,uv,material,textureContext);\n";
         }
         result->source_ += "    default: return (SlabMaterialEvaluation)0; }\n}\n";
         result->source_ += "} // namespace Metallic.SceneSurface\n";
@@ -520,13 +601,13 @@ bool MaterialValueProgramSet::writeInclude(const std::filesystem::path& root,
     const std::lock_guard lock(mutex);
     try {
         directory = root / std::to_string(key_);
-        std::filesystem::create_directories(directory);
         const auto path = directory / "MaterialValueDispatch.slang";
         if (std::filesystem::exists(path)) {
             std::ifstream file(path, std::ios::binary);
             const std::string existing{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
             require(existing == source_, "Generated program cache collision or corruption");
         } else {
+            std::filesystem::create_directories(directory);
             std::ofstream file(path, std::ios::binary);
             file.write(source_.data(), static_cast<std::streamsize>(source_.size()));
             file.close();
@@ -549,13 +630,13 @@ bool MaterialValueProgramSet::writeProgramInclude(const std::filesystem::path& r
         const auto& manifest = manifests_[programId - 1];
         const auto& standalone = programSources_[programId - 1];
         directory = root / ("prog_" + std::to_string(manifest.programKey));
-        std::filesystem::create_directories(directory);
         const auto path = directory / "MaterialValueDispatch.slang";
         if (std::filesystem::exists(path)) {
             std::ifstream file(path, std::ios::binary);
             const std::string existing{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
             require(existing == standalone, "Generated per-program cache collision or corruption");
         } else {
+            std::filesystem::create_directories(directory);
             std::ofstream file(path, std::ios::binary);
             file.write(standalone.data(), static_cast<std::streamsize>(standalone.size()));
             file.close();
@@ -575,13 +656,13 @@ bool MaterialValueProgramSet::writeCoverageInclude(const std::filesystem::path& 
     const std::lock_guard lock(mutex);
     try {
         directory = root / "coverage" / std::to_string(coverageKey_);
-        std::filesystem::create_directories(directory);
         const auto path = directory / "MaterialCoverageGenerated.slang";
         if (std::filesystem::exists(path)) {
             std::ifstream file(path, std::ios::binary);
             const std::string existing{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
             require(existing == coverageSource_, "Generated Coverage cache collision or corruption");
         } else {
+            std::filesystem::create_directories(directory);
             std::ofstream file(path, std::ios::binary);
             file.write(coverageSource_.data(), static_cast<std::streamsize>(coverageSource_.size()));
             file.close();

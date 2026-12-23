@@ -13,7 +13,11 @@ public groupshared uint g_StreamCandidateWaveTotals[8];
 uint streamPhaseCandidateMask(GPUDrivenStreamAssetActiveGroup group, uint index,
     RWStructuredBuffer<uint> bins, StructuredBuffer<uint> visibility, bool early)
 {
-    uint state = visibility[group.gpuSceneInstanceIndex];
+    // Assembly parts are already Tier-1 & Tier-2 frustum-culled by StreamAssemblyExpand;
+    // their template gpuSceneInstanceIndex may be hidden/offscreen.
+    uint state = (group.flags & kStreamAssemblyGroupFlagPart) != 0u
+        ? kStreamInstanceVisEarlyVisible
+        : visibility[group.gpuSceneInstanceIndex];
     uint capacity = bins[kHybridBinCapacityWord];
     if (early) {
         bins[hybridRetryBase(capacity) + index] = 0u;

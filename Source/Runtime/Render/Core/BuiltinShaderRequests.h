@@ -111,13 +111,18 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
     add("Features/Samples/Triangle", {"triangleVertexMain", "triangleFragmentMain"});
     const std::vector<std::string> binningCapabilities{"spvGroupNonUniformBallot", "spvGroupNonUniformArithmetic"};
     add("Features/VisibilityBuffer/VisibilityMaterialBinning",
-        {"materialBinningResetMain", "materialBinningAllocateMain", "materialBinningArgumentsMain"},
+        {"materialBinningResetMain", "materialBinningAllocateMain", "materialBinningArgumentsMain",
+            "materialBinningBuildDGCMain"},
         binningCapabilities);
     add("Features/VisibilityBuffer/VisibilityMaterialBinning",
         {"materialBinningCountMain"},
         binningCapabilities,
         {{"METALLIC_MATERIAL_BINNING_MODE", "1"}});
-    for (const char* mode : {"0", "1", "2", "3"}) {
+    add("Features/VisibilityBuffer/VisibilityMaterialBinning",
+        {"materialBinningCountMain", "materialBinningArgumentsMain"},
+        binningCapabilities,
+        {{"METALLIC_MATERIAL_BINNING_MODE", "4"}});
+    for (const char* mode : {"0", "1", "2", "3", "4"}) {
         add("Features/VisibilityBuffer/VisibilityMaterialBinning",
             {"materialBinningClassifyMain"},
             binningCapabilities,

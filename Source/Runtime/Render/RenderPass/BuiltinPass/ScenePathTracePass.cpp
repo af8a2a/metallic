@@ -86,6 +86,14 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     cameraAerialVolume_.reset();
     cameraAerialVolumeView_.reset();
     cameraAerialVolumeInitialized_.reset();
+    if (context.preparedScene && context.preparedScene->snapshot &&
+        context.preparedScene->snapshot->pathTraceResources) {
+        if (const auto binding = context.preparedScene->snapshot->pathTraceResources->materialBinding()) {
+            if (const auto values = binding->values()) {
+                if (auto r = materializeMaterialIncludes(*values, log); !r) { return r; }
+            }
+        }
+    }
     if (usesCameraAtmosphere()) {
         const auto compileShadowKernel = [&](const char* module, const char* entry, ComputeKernel& kernel) {
             return ShaderRegistry::instance().getComputeKernel(*device_,
@@ -144,12 +152,11 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     const auto valuePrograms = sceneResources_.materialBinding()->values();
     const bool classified = visibilityDeferred_ && materialBinningEnabled(properties());
     const bool programBinning = classified && boolProperty(properties(), "programBinning", true);
-    const bool baseUsesCustomMaterials = programBinning
-        ? (valuePrograms->openPBRValueProgramCount() > 0)
-        : hasValuePrograms();
-    const uint64_t baseValueKey = programBinning
-        ? valuePrograms->openPBRValueKey()
-        : (hasValuePrograms() ? valuePrograms->key() : 0ull);
+    // In programBinning mode, every custom Value program (both OpenPBR Value and
+    // Slab closures) compiles as its own standalone per-program executable, so the
+    // built-in class shaders stay free of custom-material switch/lobe bloat.
+    const bool baseUsesCustomMaterials = programBinning ? false : hasValuePrograms();
+    const uint64_t baseValueKey = programBinning ? 0ull : (hasValuePrograms() ? valuePrograms->key() : 0ull);
     std::filesystem::path valueDirectory;
     if (baseUsesCustomMaterials && !valuePrograms->writeInclude(
             PROJECT_SOURCE_DIR "/.cache/materials", valueDirectory, log)) {
@@ -211,6 +218,9 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     }
     const scene::Scene* compileScene =
         context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+    const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+    const bool hasCharacterWrinkles = visibilityDeferred_ && rigSub != nullptr &&
+        (rigSub->status().loaded || rigSub->dynamicWrinklesBuffer(compileScene) != nullptr);
     if (pathDiagnosticsEnabled() && !diagnosticUsesVisibilityStream() &&
         GroomSubsystem::peekSceneSegmentCount(compileScene) > 0u) {
         log = "Standalone path diagnostics do not include groom ray tracing";
@@ -234,6 +244,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         "|pathDiagnostics=" + (pathDiagnosticsEnabled() ? properties().at("diagnosticPixels").dump() : "off") +
         "|valuePrograms=" + std::to_string(baseValueKey) +
         "|programBinning=" + (programBinning ? "1" : "0") +
+        "|characterWrinkles=" + (hasCharacterWrinkles ? "1" : "0") +
         "|coveragePrograms=" + std::to_string(materialCoverageShaderKey(valuePrograms.get())) +
         "|hasFiber=" + (sceneHasFiber ? "1" : "0") +
         "|groomRT=" + (groomRayTracing ? "1" : "0") +
@@ -298,11 +309,49 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         log += "Deferred material classification requires native wave32; disable materialBinning on this device\n";
         return makeError(Error::Unsupported);
     }
+    std::vector<bool> openPBRProgramNeedsTransmission(valuePrograms->programCount() + 1, false);
+    if (programBinning && valuePrograms->openPBRValueProgramCount() > 0) {
+        if (const auto generation = sceneResources_.materialGeneration()) {
+            const auto& instances = valuePrograms->instances();
+            const auto& params = generation->parameters();
+            for (size_t i = 0; i < instances.size() && i < params.size(); ++i) {
+                const uint32_t pid = instances[i].programId;
+                if (pid != 0u && pid < openPBRProgramNeedsTransmission.size() &&
+                    (params[i].glassParams[0] > 0.0f || params[i].textureParams[3] > 1.5f)) {
+                    openPBRProgramNeedsTransmission[pid] = true;
+                }
+            }
+        }
+    }
+    const auto standaloneProgramSpecBits = [&](const MaterialValueManifest& manifest) -> uint64_t {
+        if (manifest.closureFamily != MaterialClosureFamily::OpenPBRCompositeClosure) { return 0ull; }
+        const bool needsTransmission = openPBRProgramNeedsTransmission[manifest.programId] ||
+            (manifest.lobeFeatureMask & kMaterialValueLobeVolumeColor) != 0u;
+        const bool hasCoat = (manifest.lobeFeatureMask & (kMaterialValueLobeCoat | kMaterialValueLobeCoatNormal)) != 0u ||
+            hasCharacterWrinkles;
+        const bool hasFuzz = (manifest.lobeFeatureMask & kMaterialValueLobeFuzz) != 0u;
+        const bool hasSss = (manifest.lobeFeatureMask & kMaterialValueLobeSubsurface) != 0u;
+        const bool hasAniso = (manifest.lobeFeatureMask & kMaterialValueLobeAnisotropy) != 0u;
+        const bool hasViewDirTs = (manifest.inputMask & kMaterialValueInputViewDirectionTS) != 0u;
+        return 0x8000000000000000ull |
+            (needsTransmission ? (1ull << 0u) : 0ull) |
+            (hasCoat ? (1ull << 1u) : 0ull) |
+            (hasFuzz ? (1ull << 2u) : 0ull) |
+            (hasSss ? (1ull << 3u) : 0ull) |
+            (hasAniso ? (1ull << 4u) : 0ull) |
+            (hasCharacterWrinkles ? (1ull << 5u) : 0ull) |
+            (hasViewDirTs ? (1ull << 6u) : 0ull);
+    };
+    const auto standaloneProgramCacheKey = [&](const MaterialValueManifest& manifest) -> uint64_t {
+        const uint64_t spec = standaloneProgramSpecBits(manifest);
+        return spec == 0ull ? manifest.programKey
+            : ((manifest.programKey ^ spec) * 1099511628211ull);
+    };
     const bool closureProgramsReady = !classified ||
         (compiledClosureValueKey_ == valuePrograms->key() &&
             std::all_of(valuePrograms->manifests().begin(), valuePrograms->manifests().end(),
                 [&](const MaterialValueManifest& manifest) {
-                    return manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure ||
+                    return (!programBinning && manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) ||
                         (manifest.programId < closurePrograms_.size() && closurePrograms_[manifest.programId].valid());
                 }));
     const size_t wavefrontCacheSlot = cacheMode_ == kScenePathTraceCacheModeSharc ? 1u : 0u;
@@ -497,6 +546,16 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
         baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonOverlayLayer),
             .kind = ComputeResourceBindingKind::StorageImage, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinInstances),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinBones),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinWeights),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinPageTable),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamAssemblyTransforms),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
         if (materialBinningEnabled(properties())) {
             baseBindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialBins), .kind = ComputeResourceBindingKind::DataBuffer, .dataStride = 8, .dataAlignment = 8});
             baseBindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialTiles), .kind = ComputeResourceBindingKind::DataBuffer, .dataStride = 8, .dataAlignment = 8});
@@ -699,8 +758,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         closurePrograms_.assign(valuePrograms->programCount() + 1, ComputeKernel{});
         if (programBinning) {
             for (const auto& manifest : valuePrograms->manifests()) {
-                if (manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) { continue; }
-                if (const auto cached = closureProgramCache_.find(manifest.programKey);
+                const uint64_t cacheKey = standaloneProgramCacheKey(manifest);
+                if (const auto cached = closureProgramCache_.find(cacheKey);
                     cached != closureProgramCache_.end() && cached->second.kernel.valid()) {
                     closurePrograms_[manifest.programId] = cached->second.kernel;
                     registerMaterialExecutable(&closurePrograms_[manifest.programId], cached->second.artifact);
@@ -721,6 +780,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         std::string overrideMaterialInclude;
         uint64_t closureProgramKey = 0;
         bool standaloneDeferredStage = false;
+        bool indirectBindable = false;
         bool isBaseJob = false;
         std::optional<OpenPBRWavefrontStage> wavefrontStage;
         std::optional<OpenPBRRayMaterialStage> rayMaterialStage;
@@ -728,12 +788,14 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         std::string diagnostics;
         std::shared_ptr<const MaterialExecutableArtifact> artifact;
     };
+    const bool deferredDgcIndirectBindable = classified && MaterialBinning::supportsDeviceGeneratedCommands(*context.device);
     std::vector<PendingPermutationJob> pendingJobs;
     if (!wavefrontPathTrace && !rayMaterialQueue && !programs_[static_cast<size_t>(PathTracePermutation::Base)].valid()) {
         PendingPermutationJob baseJob{
             .permutation = PathTracePermutation::Base,
             .bindings = &baseBindings,
             .target = &programs_[static_cast<size_t>(PathTracePermutation::Base)],
+            .indirectBindable = deferredDgcIndirectBindable,
             .isBaseJob = true,
         };
         if (classified) {
@@ -754,6 +816,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                     .overrideModule = "Features/VisibilityBuffer/VisibilityBufferSky",
                     .overrideEntry = "visibilityBufferSkyBinnedMain",
                     .standaloneDeferredStage = true,
+                    .indirectBindable = deferredDgcIndirectBindable,
                 });
             } else {
                 pendingJobs.push_back(PendingPermutationJob{
@@ -761,6 +824,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                     .extraDefines = {{"MATERIAL_CLASS", std::to_string(type)}},
                     .bindings = &baseBindings,
                     .target = &classifiedPrograms_[type],
+                    .indirectBindable = deferredDgcIndirectBindable,
                 });
             }
         }
@@ -804,6 +868,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                 .extraDefines = {{"MATERIAL_CLASS", std::to_string(type)}, {"METALLIC_DEFERRED_FAST_PATH", "1"}},
                 .bindings = &baseBindings,
                 .target = &fastProgram,
+                .indirectBindable = deferredDgcIndirectBindable,
             });
         }
     }
@@ -813,34 +878,64 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             .extraDefines = {{"MATERIAL_CLASS", "1"}, {"METALLIC_DEFERRED_FAST_PATH", "1"}, {"METALLIC_DEFERRED_TERRAIN_ONLY", "1"}},
             .bindings = &baseBindings,
             .target = &terrainFastPathProgram_,
+            .indirectBindable = deferredDgcIndirectBindable,
         });
     }
     if (classified) {
         for (const auto& manifest : valuePrograms->manifests()) {
-            if (manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure) { continue; }
+            const bool isOpenPBR = manifest.closureFamily == MaterialClosureFamily::OpenPBRCompositeClosure;
+            if (isOpenPBR && !programBinning) { continue; }
             auto& program = closurePrograms_[manifest.programId];
             if (program.valid()) { continue; }
             ++closureCacheMisses;
             PendingPermutationJob closureJob{
                 .permutation = PathTracePermutation::Base,
-                .extraDefines = {
+                .bindings = &baseBindings,
+                .target = &program,
+                .indirectBindable = deferredDgcIndirectBindable,
+            };
+            if (isOpenPBR) {
+                const uint64_t spec = standaloneProgramSpecBits(manifest);
+                const bool needsTransmission = (spec & (1ull << 0u)) != 0ull;
+                const bool hasCoat = (spec & (1ull << 1u)) != 0ull;
+                const bool hasFuzz = (spec & (1ull << 2u)) != 0ull;
+                const bool hasSss = (spec & (1ull << 3u)) != 0ull;
+                const bool hasAniso = (spec & (1ull << 4u)) != 0ull;
+                const bool hasWrinkles = (spec & (1ull << 5u)) != 0ull;
+                const bool hasViewDirTs = (spec & (1ull << 6u)) != 0ull;
+                const bool hasCustomLayers = hasCoat || hasFuzz;
+                closureJob.definition = MaterialProgramId::OpenPBRComposite;
+                closureJob.extraDefines = {
+                    {"MATERIAL_CLASS", needsTransmission ? "4" : "3"},
+                    {"MATERIAL_PROGRAM_ID", "1"},
+                    {"MATERIAL_CLOSURE_FAMILY", "0"},
+                    {"METALLIC_OPENPBR_CUSTOM_LAYERS", hasCustomLayers ? "1" : "0"},
+                    {"METALLIC_PROGRAM_HAS_COAT", hasCoat ? "1" : "0"},
+                    {"METALLIC_PROGRAM_HAS_FUZZ", hasFuzz ? "1" : "0"},
+                    {"METALLIC_PROGRAM_HAS_SSS", hasSss ? "1" : "0"},
+                    {"METALLIC_PROGRAM_HAS_ANISO", hasAniso ? "1" : "0"},
+                    {"METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES", hasWrinkles ? "1" : "0"},
+                    {"METALLIC_PROGRAM_HAS_VIEW_DIR_TS", hasViewDirTs ? "1" : "0"},
+                };
+            } else {
+                closureJob.definition = manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure
+                    ? MaterialProgramId::SingleSlab : MaterialProgramId::DualSlab;
+                closureJob.extraDefines = {
                     {"MATERIAL_CLASS", "4"},
                     {"MATERIAL_PROGRAM_ID", programBinning ? "1" : std::to_string(manifest.programId)},
                     {"MATERIAL_CLOSURE_FAMILY", manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure ? "1" : "2"},
                     {"METALLIC_OPENPBR_CUSTOM_LAYERS", "0"},
-                },
-                .bindings = &baseBindings,
-                .target = &program,
-                .definition = manifest.closureFamily == MaterialClosureFamily::SingleSlabClosure
-                    ? MaterialProgramId::SingleSlab : MaterialProgramId::DualSlab,
-            };
+                    {"METALLIC_PROGRAM_HAS_SSS", "0"},
+                    {"METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES", "0"},
+                };
+            }
             if (programBinning) {
                 std::filesystem::path programDir;
                 if (!valuePrograms->writeProgramInclude(PROJECT_SOURCE_DIR "/.cache/materials", manifest.programId, programDir, log)) {
                     return makeError(Error::Failure);
                 }
                 closureJob.overrideMaterialInclude = programDir.string();
-                closureJob.closureProgramKey = manifest.programKey;
+                closureJob.closureProgramKey = standaloneProgramCacheKey(manifest);
             }
             pendingJobs.push_back(std::move(closureJob));
         }
@@ -1109,7 +1204,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                         groomRayTracing ? sizeof(SceneGroomResourceParameters) :
                         realtime_ ? sizeof(SceneRealtimeResourceParameters) : sizeof(SceneResourceParameters),
                     .specializationConstants = specializationConstants,
-                    .rootTransport = sourcePolicy.rootTransport()},
+                    .rootTransport = sourcePolicy.rootTransport(),
+                    .indirectBindable = job.indirectBindable},
                 *job.target, job.artifact, job.diagnostics,
                 {.definitionHash = useOpenPBR ? findMaterialProgram(job.definition)->key.definitionHash : 0,
                     .qualityProfile = visibilityDeferred_ && shaderOptions.deferredFloat16 ? 1u : 0u});
@@ -1280,6 +1376,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     compiledTerrainVirtualTextureCompression_ = usesTerrainVirtualTextureCompression();
     compiledMaterialBinning_ = boolProperty(properties(), "materialBinning", true);
     compiledProgramBinning_ = boolProperty(properties(), "programBinning", true);
+    compiledCharacterWrinkles_ = hasCharacterWrinkles;
     compiledExportUpscalerGuides_ = visibilityDeferred_ && boolProperty(properties(), "exportUpscalerGuides", false);
     compiledExportLumenReceivers_ = exportLumenReceivers;
     compiledExportLumenPosition_ = boolProperty(properties(), "exportLumenPosition", true);
@@ -2146,6 +2243,7 @@ void ScenePathTracePass::clearPrograms()
     toonOverlayShadeProgram_.clear();
     compiledBaseBindings_.clear();
     lastDeferredFastPathMode_ = 0u;
+    lastDeferredDgcActive_ = false;
     closurePrograms_.clear();
     closureProgramCache_.clear();
     compiledClosureValueKey_ = 0;
@@ -2233,6 +2331,8 @@ Result<> ScenePathTracePass::ensureDeferredOitProgram(std::string& log)
 {
     if (oitShadeProgram_.valid()) { return {}; }
     if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+    const auto& values = sceneResources_.materialBinding()->values();
+    const bool customMaterials = values->programCount() != 0;
     ShaderRequest request{
         .module = "Features/VisibilityBuffer/VisibilityBufferOitShade",
         .entry = "visibilityBufferOitShadeMain",
@@ -2240,7 +2340,7 @@ Result<> ScenePathTracePass::ensureDeferredOitProgram(std::string& log)
     };
     const auto flag = [](bool value) { return value ? "1" : "0"; };
     request.defines = {
-        {"METALLIC_CUSTOM_MATERIALS", flag(compiledShaderOptions_.customMaterials)},
+        {"METALLIC_CUSTOM_MATERIALS", flag(customMaterials)},
         {"METALLIC_HAS_RTXCR", "0"},
         {"METALLIC_DEFERRED_LIGHT_GRID", "1"},
         {"METALLIC_REALTIME_DEFERRED", "1"},
@@ -2253,8 +2353,12 @@ Result<> ScenePathTracePass::ensureDeferredOitProgram(std::string& log)
     if (compiledStochasticFiltering_) {
         request.defines.emplace_back("METALLIC_DEFERRED_STOCHASTIC_FILTERING", "1");
     }
-    if (compiledShaderOptions_.customMaterials) {
-        request.searchPaths.push_back(compiledShaderOptions_.materialInclude);
+    if (customMaterials) {
+        std::filesystem::path directory;
+        if (!values->writeInclude(PROJECT_SOURCE_DIR "/.cache/materials", directory, log)) {
+            return makeError(Error::Failure);
+        }
+        request.searchPaths.push_back(directory.string());
     }
     appendMaterialCoverageShaderRequest(request, compiledShaderOptions_);
     const PathTraceShaderPolicy sourcePolicy{
@@ -2282,6 +2386,8 @@ Result<> ScenePathTracePass::ensureDeferredToonOverlayProgram(std::string& log)
 {
     if (toonOverlayShadeProgram_.valid()) { return {}; }
     if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+    const auto& values = sceneResources_.materialBinding()->values();
+    const bool customMaterials = values->programCount() != 0;
     ShaderRequest request{
         .module = "Features/VisibilityBuffer/VisibilityBufferToonOverlayShade",
         .entry = "visibilityBufferToonOverlayShadeMain",
@@ -2289,7 +2395,7 @@ Result<> ScenePathTracePass::ensureDeferredToonOverlayProgram(std::string& log)
     };
     const auto flag = [](bool value) { return value ? "1" : "0"; };
     request.defines = {
-        {"METALLIC_CUSTOM_MATERIALS", flag(compiledShaderOptions_.customMaterials)},
+        {"METALLIC_CUSTOM_MATERIALS", flag(customMaterials)},
         {"METALLIC_HAS_RTXCR", "0"},
         {"METALLIC_DEFERRED_LIGHT_GRID", "1"},
         {"METALLIC_REALTIME_DEFERRED", "1"},
@@ -2302,8 +2408,12 @@ Result<> ScenePathTracePass::ensureDeferredToonOverlayProgram(std::string& log)
     if (compiledStochasticFiltering_) {
         request.defines.emplace_back("METALLIC_DEFERRED_STOCHASTIC_FILTERING", "1");
     }
-    if (compiledShaderOptions_.customMaterials) {
-        request.searchPaths.push_back(compiledShaderOptions_.materialInclude);
+    if (customMaterials) {
+        std::filesystem::path directory;
+        if (!values->writeInclude(PROJECT_SOURCE_DIR "/.cache/materials", directory, log)) {
+            return makeError(Error::Failure);
+        }
+        request.searchPaths.push_back(directory.string());
     }
     appendMaterialCoverageShaderRequest(request, compiledShaderOptions_);
     const PathTraceShaderPolicy sourcePolicy{

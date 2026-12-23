@@ -791,6 +791,14 @@ void CharacterRigSubsystem::clearRigData()
     }
     observedScene_ = nullptr;
     observedSceneIdentity_ = 0;
+    pipelineSkinning_.clear();
+    pipelineSkinningActive_ = false;
+    pipelineSkinBoundPageCount_ = 0u;
+    pipelineSkinningUploadedFrame_ = UINT64_MAX;
+    pipelineSkinningUploadedPoseVersion_ = UINT64_MAX;
+    skinnedRenderNodeIndices_.clear();
+    pipelineSkinWeightsCpu_.clear();
+    pipelineSkinPageTableCpu_.clear();
     rigLoaded_ = false;
     poseEvaluated_ = false;
     loadedRigName_.clear();
@@ -3298,14 +3306,26 @@ float3 CharacterRigSubsystem::effectiveWindVector() const
     return float3(std::cos(az) * mag, 0.0f, std::sin(az) * mag);
 }
 
+void CharacterRigSubsystem::setUsePipelineNativeSkinning(bool enabled)
+{
+    if (controls_.usePipelineNativeSkinning == enabled) { return; }
+    controls_.usePipelineNativeSkinning = enabled;
+    resetHistoryNextFrame_ = true;
+    geometryChangedThisFrame_ = true;
+    pipelineSkinningUploadedFrame_ = UINT64_MAX;
+    pipelineSkinningUploadedPoseVersion_ = UINT64_MAX;
+}
+
 Buffer* CharacterRigSubsystem::prevStreamPositionsBuffer(const scene::Scene* scene) const
 {
-    return hasActiveRigForScene(scene) ? prevStreamPositionsBuffer_.get() : nullptr;
+    if (!hasActiveRigForScene(scene) || pipelineSkinningActive_) { return nullptr; }
+    return prevStreamPositionsBuffer_.get();
 }
 
 Buffer* CharacterRigSubsystem::prevStreamPageTableBuffer(const scene::Scene* scene) const
 {
-    return hasActiveRigForScene(scene) ? prevStreamPageTableBuffer_.get() : nullptr;
+    if (!hasActiveRigForScene(scene) || pipelineSkinningActive_) { return nullptr; }
+    return prevStreamPageTableBuffer_.get();
 }
 
 Buffer* CharacterRigSubsystem::dynamicWrinklesBuffer(const scene::Scene* scene) const
@@ -16587,6 +16607,187 @@ Result<> CharacterRigSubsystem::recordPreGraph(const RenderSubsystemFrameContext
     return {};
 }
 
+Result<> CharacterRigSubsystem::preparePipelineNativeSkinning(
+    const scene::Scene& scene,
+    MeshletStreamRuntime& streamRuntime,
+    std::string& log)
+{
+    if (!device_ || !hasActiveRigForScene(&scene) || !controls_.usePipelineNativeSkinning) {
+        return {};
+    }
+    const bool morphActiveNow = controls_.enabled && boundMorphEntryCount_ > 0u && hasActiveMorphs();
+    if (morphActiveNow || bones_.empty() || cpuBoneSkinData_.size() != bones_.size()) {
+        return {};
+    }
+
+    const auto& asset = streamRuntime.asset();
+    const uint32_t pageCount = asset.pageCount();
+    if (pageCount == 0u) { return {}; }
+
+    if (pipelineSkinBoundPageCount_ != pageCount || !pipelineSkinning_.initialized()) {
+        const auto pages = asset.pages();
+        const auto streamPrims = asset.primitives();
+        std::unordered_map<int32_t, const RigMeshSkin*> skinByRenderPrim;
+        for (const auto& ms : meshSkins_) {
+            skinByRenderPrim.emplace(ms.renderPrimitiveIndex, &ms);
+        }
+        skinnedRenderNodeIndices_.clear();
+        for (uint32_t nodeIdx = 0u; nodeIdx < static_cast<uint32_t>(scene.renderNodes().size()); ++nodeIdx) {
+            if (skinByRenderPrim.contains(scene.renderNodes()[nodeIdx].renderPrimitiveIndex)) {
+                skinnedRenderNodeIndices_.push_back(nodeIdx);
+            }
+        }
+        if (skinnedRenderNodeIndices_.empty()) {
+            pipelineSkinBoundPageCount_ = pageCount;
+            return {};
+        }
+
+        constexpr float kCellSize = 0.004f;
+        struct PrimLookup {
+            const scene::RenderPrimitive* prim = nullptr;
+            const RigMeshSkin* skin = nullptr;
+            std::unordered_map<SpatialKey, std::vector<uint32_t>, SpatialKeyHash> grid;
+        };
+        std::unordered_map<int32_t, PrimLookup> primLookups;
+        for (const auto& [rpIdx, skinPtr] : skinByRenderPrim) {
+            if (rpIdx < 0 || static_cast<size_t>(rpIdx) >= scene.renderPrimitives().size()) { continue; }
+            const auto& rp = scene.renderPrimitives()[rpIdx];
+            if (rp.positions.size() != skinPtr->vertexCount) { continue; }
+            PrimLookup lk;
+            lk.prim = &rp;
+            lk.skin = skinPtr;
+            lk.grid.reserve(rp.positions.size());
+            for (uint32_t vi = 0u; vi < static_cast<uint32_t>(rp.positions.size()); ++vi) {
+                const float3 p = rp.positions[vi];
+                lk.grid[SpatialKey{
+                    static_cast<int32_t>(std::floor(p.x / kCellSize)),
+                    static_cast<int32_t>(std::floor(p.y / kCellSize)),
+                    static_cast<int32_t>(std::floor(p.z / kCellSize)),
+                }].push_back(vi);
+            }
+            primLookups.emplace(rpIdx, std::move(lk));
+        }
+
+        pipelineSkinPageTableCpu_.assign(pageCount, UINT32_MAX);
+        pipelineSkinWeightsCpu_.clear();
+        std::vector<uint8_t> scratchPayload;
+        for (uint32_t pageIdx = 0u; pageIdx < pageCount; ++pageIdx) {
+            const auto& pageInfo = pages[pageIdx];
+            if (pageInfo.primitiveIndex >= streamPrims.size()) { continue; }
+            const int32_t rpIdx = static_cast<int32_t>(streamPrims[pageInfo.primitiveIndex].renderPrimitiveIndex);
+            auto itLk = primLookups.find(rpIdx);
+            if (itLk == primLookups.end()) { continue; }
+            const PrimLookup& lk = itLk->second;
+            std::span<const uint8_t> devPayload;
+            std::string decodeReason;
+            if (!scene::decodeMeshletStreamPayloadForDevice(pageInfo, asset.pagePayload(pageIdx), scratchPayload, devPayload, decodeReason)) {
+                continue;
+            }
+            if (devPayload.size() < sizeof(scene::MeshletStreamPayloadHeader)) { continue; }
+            scene::MeshletStreamPayloadHeader hdr{};
+            std::memcpy(&hdr, devPayload.data(), sizeof(hdr));
+            const uint32_t posStride = scene::meshletStreamPositionStride(hdr.positionFormat);
+            if (hdr.vertexCount == 0u || posStride < 12u ||
+                hdr.positionOffsetBytes + uint64_t(hdr.vertexCount) * posStride > devPayload.size()) {
+                continue;
+            }
+            pipelineSkinPageTableCpu_[pageIdx] = static_cast<uint32_t>(pipelineSkinWeightsCpu_.size());
+            for (uint32_t vi = 0u; vi < hdr.vertexCount; ++vi) {
+                float3 pos;
+                std::memcpy(&pos.x, devPayload.data() + hdr.positionOffsetBytes + size_t(vi) * posStride, 12u);
+                const int32_t cx = static_cast<int32_t>(std::floor(pos.x / kCellSize));
+                const int32_t cy = static_cast<int32_t>(std::floor(pos.y / kCellSize));
+                const int32_t cz = static_cast<int32_t>(std::floor(pos.z / kCellSize));
+                uint32_t bestCanon = 0u;
+                float bestScore = std::numeric_limits<float>::max();
+                bool foundCell = false;
+                for (int32_t dz = -1; dz <= 1; ++dz) {
+                    for (int32_t dy = -1; dy <= 1; ++dy) {
+                        for (int32_t dx = -1; dx <= 1; ++dx) {
+                            auto itCell = lk.grid.find(SpatialKey{cx + dx, cy + dy, cz + dz});
+                            if (itCell == lk.grid.end()) { continue; }
+                            for (uint32_t cand : itCell->second) {
+                                const float3 d = lk.prim->positions[cand] - pos;
+                                const float score = dot(d, d);
+                                if (score < bestScore) {
+                                    bestScore = score;
+                                    bestCanon = cand;
+                                    foundCell = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!foundCell) {
+                    for (uint32_t cand = 0u; cand < static_cast<uint32_t>(lk.prim->positions.size()); ++cand) {
+                        const float3 d = lk.prim->positions[cand] - pos;
+                        const float score = dot(d, d);
+                        if (score < bestScore) { bestScore = score; bestCanon = cand; }
+                    }
+                }
+                const uint16_t* jp = &lk.skin->joints[size_t(bestCanon) * 4u];
+                const float* wp = &lk.skin->weights[size_t(bestCanon) * 4u];
+                const uint16_t packedJoints[4] = {jp[0], jp[1], jp[2], jp[3]};
+                const float packedWeights[4] = {wp[0], wp[1], wp[2], wp[3]};
+                pipelineSkinWeightsCpu_.push_back(packStreamSkinningWeight(packedJoints, packedWeights));
+            }
+        }
+        if (pipelineSkinWeightsCpu_.empty()) {
+            pipelineSkinBoundPageCount_ = pageCount;
+            return {};
+        }
+        const uint32_t maxInst = std::max<uint32_t>(static_cast<uint32_t>(scene.renderNodes().size()) + 16u, 32u);
+        if (auto r = pipelineSkinning_.initialize(*device_, maxInst, static_cast<uint32_t>(bones_.size()), log); !r) {
+            return r;
+        }
+        if (auto r = pipelineSkinning_.setPageWeights(
+                *device_, pageCount, pipelineSkinPageTableCpu_, pipelineSkinWeightsCpu_, log); !r) {
+            return r;
+        }
+        pipelineSkinBoundPageCount_ = pageCount;
+    }
+
+    if (!pipelineSkinning_.initialized() || skinnedRenderNodeIndices_.empty()) {
+        return {};
+    }
+
+    if (pipelineSkinningActive_ &&
+        pipelineSkinningUploadedFrame_ == lastFrameIndex_ &&
+        pipelineSkinningUploadedPoseVersion_ == poseVersion_) {
+        streamRuntime.setStreamSkinningView(pipelineSkinning_.bindingView());
+        return {};
+    }
+
+    static_assert(sizeof(CharacterBoneSkinData) == sizeof(StreamSkinningBone));
+    std::vector<StreamSkinningBone> bonesCopy(cpuBoneSkinData_.size());
+    std::memcpy(bonesCopy.data(), cpuBoneSkinData_.data(), cpuBoneSkinData_.size() * sizeof(StreamSkinningBone));
+
+    float maxBoneTranslation = 0.0f;
+    for (const auto& b : bonesCopy) {
+        const float d = std::sqrt(b.row0[3] * b.row0[3] + b.row1[3] * b.row1[3] + b.row2[3] * b.row2[3]);
+        if (std::isfinite(d)) { maxBoneTranslation = std::max(maxBoneTranslation, d); }
+    }
+    const float boundsPadding = maxBoneTranslation + length(rootWorldPos_) + 0.55f;
+
+    pipelineSkinning_.beginFrame(resetHistoryNextFrame_ || !pipelineSkinningActive_);
+    for (uint32_t nodeIdx : skinnedRenderNodeIndices_) {
+        if (nodeIdx >= pipelineSkinning_.maxInstances()) { continue; }
+        if (auto r = pipelineSkinning_.setInstanceBones(
+                nodeIdx, 0u, bonesCopy, controls_.useDualQuaternionSkinning, boundsPadding); !r) {
+            log = "CharacterRigSubsystem: failed to bind pipeline-native instance bones";
+            return r;
+        }
+    }
+    if (auto r = pipelineSkinning_.upload(log); !r) {
+        return r;
+    }
+    streamRuntime.setStreamSkinningView(pipelineSkinning_.bindingView());
+    pipelineSkinningActive_ = true;
+    pipelineSkinningUploadedFrame_ = lastFrameIndex_;
+    pipelineSkinningUploadedPoseVersion_ = poseVersion_;
+    return {};
+}
+
 Result<> CharacterRigSubsystem::recordGpuDeform(
     CommandBuffer& commandBuffer,
     const scene::Scene& scene,
@@ -16594,6 +16795,32 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
     std::string& log)
 {
     if (!hasActiveRigForScene(&scene) || !device_) {
+        return {};
+    }
+    const bool morphActiveNow = controls_.enabled && hasActiveMorphs();
+    if (controls_.usePipelineNativeSkinning && !morphActiveNow &&
+        !bones_.empty() && !meshSkins_.empty()) {
+        if (auto r = preparePipelineNativeSkinning(scene, streamRuntime, log); !r) { return r; }
+        if (!propLanternNodes_.empty() || !propStaffNodes_.empty()) {
+            std::vector<MeshletStreamRuntime::DynamicInstanceTransformOverride> propOverrides;
+            propOverrides.reserve(propLanternNodes_.size() + propStaffNodes_.size());
+            auto appendProps = [&](const std::vector<DynamicPropNodeRecord>& list) {
+                for (const auto& rec : list) {
+                    propOverrides.push_back(MeshletStreamRuntime::DynamicInstanceTransformOverride{
+                        .renderNodeIndex = rec.renderNodeIndex,
+                        .worldMatrix = rec.currWorldMatrix,
+                        .visible = rec.currVisible,
+                    });
+                }
+            };
+            appendProps(propLanternNodes_);
+            appendProps(propStaffNodes_);
+            if (auto rProp = streamRuntime.updateDynamicInstanceTransforms(propOverrides); !rProp) {
+                return rProp;
+            }
+        }
+        geometryChangedThisFrame_ = false;
+        resetHistoryNextFrame_ = false;
         return {};
     }
     Buffer* pageBuffer = streamRuntime.pageBuffer();
@@ -16665,6 +16892,14 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         std::vector<CharacterSkinnedCluster> cpuClusters;
         std::vector<CharacterMorphEntry> cpuMorphEntries;
         std::vector<uint32_t> prevPageTable(std::max(pageCount, 1u), 0xffffffffu);
+        pipelineSkinPageTableCpu_.assign(std::max(pageCount, 1u), UINT32_MAX);
+        pipelineSkinWeightsCpu_.clear();
+        skinnedRenderNodeIndices_.clear();
+        for (uint32_t nodeIdx = 0u; nodeIdx < static_cast<uint32_t>(scene.renderNodes().size()); ++nodeIdx) {
+            if (skinByRenderPrim.contains(scene.renderNodes()[nodeIdx].renderPrimitiveIndex)) {
+                skinnedRenderNodeIndices_.push_back(nodeIdx);
+            }
+        }
         uint32_t totalPrevSlots = 0u;
         std::vector<uint8_t> scratchPayload;
         uint32_t exactMatches = 0u;
@@ -16697,6 +16932,7 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
 
             const uint32_t pagePrevBase = totalPrevSlots;
             prevPageTable[pageIdx] = pagePrevBase;
+            pipelineSkinPageTableCpu_[pageIdx] = static_cast<uint32_t>(pipelineSkinWeightsCpu_.size());
             totalPrevSlots += hdr.vertexCount;
             dynamicPages_.push_back(pageIdx);
 
@@ -16821,6 +17057,9 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
                     }
                 }
                 cpuVerts.push_back(sv);
+                const uint16_t packedJoints[4] = {jp[0], jp[1], jp[2], jp[3]};
+                const float packedWeights[4] = {wp[0], wp[1], wp[2], wp[3]};
+                pipelineSkinWeightsCpu_.push_back(packStreamSkinningWeight(packedJoints, packedWeights));
             }
         }
 
@@ -16896,6 +17135,17 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         resetHistoryNextFrame_ = true;
         geometryChangedThisFrame_ = true;
 
+        if (!pipelineSkinWeightsCpu_.empty() && !bones_.empty()) {
+            const uint32_t maxInst = std::max<uint32_t>(static_cast<uint32_t>(scene.renderNodes().size()) + 16u, 32u);
+            std::string pipeLog;
+            if (auto rInit = pipelineSkinning_.initialize(*device_, maxInst, static_cast<uint32_t>(bones_.size()), pipeLog); rInit) {
+                if (pipelineSkinning_.setPageWeights(
+                        *device_, pageCount, pipelineSkinPageTableCpu_, pipelineSkinWeightsCpu_, pipeLog)) {
+                    pipelineSkinBoundPageCount_ = pageCount;
+                }
+            }
+        }
+
         spdlog::info(
             "[CharacterRig] Bound {} stream vertices ({} exact / {} coarse-LOD), {} clusters, {} GPU morph entries across {} pages (scalpVerts={})",
             boundSkinnedVertexCount_,
@@ -16939,6 +17189,12 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         } else if (p < rtState.lastResidentPageOffset.size()) {
             rtState.lastResidentPageOffset[p] = UINT64_MAX;
         }
+    }
+
+    if (pipelineSkinningActive_) {
+        streamRuntime.setStreamSkinningView({});
+        pipelineSkinningActive_ = false;
+        rtState.needsInitialSkin = true;
     }
 
     const bool needPoseSkin = rtState.needsInitialSkin ||

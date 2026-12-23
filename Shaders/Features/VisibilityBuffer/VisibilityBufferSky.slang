@@ -21,7 +21,8 @@ using Metallic.VisibilityView;
 #define gSkyVisibility resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<uint>>>(kSceneVisibilityOffset))
 #define gSkyVisibilityDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneVisibilityDepthOffset))
 #define gSkyMaterialBins typedBufferSpan<MaterialBin>(getSceneResourceParameterField<BufferSpan<uint>>(kSceneMaterialBinsOffset))
-#define gSkyMaterialTiles typedBufferSpan<MaterialTile>(getSceneResourceParameterField<BufferSpan<uint>>(kSceneMaterialTilesOffset))
+#define gSkyMaterialTileWords getSceneResourceParameterField<BufferSpan<uint>>(kSceneMaterialTilesOffset)
+#define gSkyMaterialTiles typedBufferSpan<MaterialTile>(gSkyMaterialTileWords)
 #define gSkyUpscalerMotion resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float2>>>(kSceneUpscalerMotionOffset))
 #define gSkyUpscalerDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerDepthOffset))
 
@@ -76,12 +77,22 @@ void visibilityBufferSkyBinnedMain(uint3 group : SV_GroupID)
     if (!gSkyMaterialBins.contains(binIndex)) { return; }
     MaterialBin bin = gSkyMaterialBins[binIndex];
     uint index = group.y * kMaterialBinMaxGroupsX + group.x;
-    uint tileCount = gSkyMaterialTiles.length();
-    if (index >= bin.count || bin.offset >= tileCount || index >= tileCount - bin.offset) { return; }
-    MaterialTile tile = gSkyMaterialTiles[bin.offset + index];
     uint lane = WaveGetLaneIndex();
-    if ((tile.laneMask & (1u << lane)) == 0u) { return; }
-    shadeSkyPixel(materialTilePixel(tile, lane, push.width), push, view, basis);
+    uint2 pixel;
+    if ((push.deferredSettings & kSceneDeferredPixelBinning) != 0u) {
+        uint elemIndex = index * kMaterialBinGroupSize + lane;
+        uint wordCount = gSkyMaterialTileWords.length();
+        if (elemIndex >= bin.count || bin.offset >= wordCount || elemIndex >= wordCount - bin.offset) { return; }
+        uint packedPixel = gSkyMaterialTileWords[bin.offset + elemIndex];
+        pixel = uint2(packedPixel & 0xffffu, packedPixel >> 16u);
+    } else {
+        uint tileCount = gSkyMaterialTiles.length();
+        if (index >= bin.count || bin.offset >= tileCount || index >= tileCount - bin.offset) { return; }
+        MaterialTile tile = gSkyMaterialTiles[bin.offset + index];
+        if ((tile.laneMask & (1u << lane)) == 0u) { return; }
+        pixel = materialTilePixel(tile, lane, push.width);
+    }
+    shadeSkyPixel(pixel, push, view, basis);
 }
 
 [shader("compute")]

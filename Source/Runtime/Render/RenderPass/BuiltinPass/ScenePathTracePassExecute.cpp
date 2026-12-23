@@ -954,6 +954,26 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         for (uint32_t i = 0; i < streamBuffers.size(); ++i) {
             bindings.push_back({.binding = kStreamGeometryMembers[i], .buffer = streamBuffers[i]});
         }
+        if (deferredStream->skinning.valid()) {
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinInstances),
+                .buffer = deferredStream->skinning.instances});
+            if (deferredStream->skinning.bones != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinBones),
+                    .buffer = deferredStream->skinning.bones});
+            }
+            if (deferredStream->skinning.weights != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinWeights),
+                    .buffer = deferredStream->skinning.weights});
+            }
+            if (deferredStream->skinning.pageTable != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinPageTable),
+                    .buffer = deferredStream->skinning.pageTable});
+            }
+        }
+        if (deferredStream->assemblyTransformsBuffer != nullptr) {
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamAssemblyTransforms),
+                .buffer = deferredStream->assemblyTransformsBuffer});
+        }
         if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
             rigSub != nullptr && rigSub->hasActiveRigForScene(lightScene)) {
             if (Buffer* prevPos = rigSub->prevStreamPositionsBuffer(lightScene); prevPos != nullptr) {
@@ -972,6 +992,10 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             std::string binningLog;
             const bool sparsePrograms = boolProperty(context.properties(), "programBinning", true);
             if (sparsePrograms) { updateMaterialProgramBins(); }
+            const std::string binningModeName = stringProperty(context.properties(), "materialBinningMode", "auto");
+            const MaterialBinningMode binningMode = binningModeName == "pixel"
+                ? MaterialBinningMode::ScalarizedPixel
+                : (binningModeName == "tile" ? MaterialBinningMode::Tile : MaterialBinningMode::Auto);
             // The frame/view/scene checks above bind the matching VBuffer and
             // GPUScene publication, whose producer guarantees valid hit records.
             result = materialBinning_.record(*device_, context.commandBuffer(), {
@@ -984,9 +1008,13 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                 .width = push.width, .height = push.height,
                 .materialProgramBins = sparsePrograms ? std::span<const uint32_t>(materialInstanceProgramBins_) : std::span<const uint32_t>{},
                 .programBinCount = sparsePrograms ? uint32_t(materialProgramBins_.size()) : 0u,
-                .trustVisibilityHits = true},
+                .trustVisibilityHits = true,
+                .mode = binningMode},
                 binningLog).transform([&](auto value) { materialBins = std::move(value); });
             if (!result) { spdlog::error("Material binning: {}", binningLog); return result; }
+            if (materialBins.pixelMode) {
+                push.deferredSettings |= kSceneDeferredPixelBinning;
+            }
             bindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialBins), .buffer = materialBins.bins});
             bindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialTiles), .buffer = materialBins.tiles});
         }
@@ -1151,13 +1179,31 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                 resources.uses.push_back({decalNames[i], RenderGraphResourceAccess::BufferShaderRead});
             }
         }
+        MaterialDGCMode dgcMode = MaterialDGCMode::Auto;
+        if (context.properties().is_object()) {
+            if (const auto iter = context.properties().find("deviceGeneratedCommands"); iter != context.properties().end()) {
+                if (iter->is_boolean()) {
+                    dgcMode = iter->get<bool>() ? MaterialDGCMode::On : MaterialDGCMode::Off;
+                } else if (iter->is_string()) {
+                    const std::string modeStr = iter->get<std::string>();
+                    if (modeStr == "on") { dgcMode = MaterialDGCMode::On; }
+                    else if (modeStr == "off") { dgcMode = MaterialDGCMode::Off; }
+                }
+            }
+        }
+        const bool useDeferredDgc = materialBins.arguments != nullptr &&
+            shouldUseMaterialBinningDGC(
+                materialBins.binCount,
+                dgcMode,
+                MaterialBinning::supportsDeviceGeneratedCommands(*device_));
         if (materialBins.arguments != nullptr) {
             const std::array buffers{materialBins.bins, materialBins.tiles, materialBins.arguments};
             const std::array names{"materialBins", "materialTiles", "materialArguments"};
             for (size_t i = 0; i < buffers.size(); ++i) {
                 result = importBuffer(resources, names[i], buffers[i]);
                 if (!result) { return result; }
-                resources.uses.push_back({names[i], i == 2 ? RenderGraphResourceAccess::BufferIndirectRead
+                resources.uses.push_back({names[i], (i == 2 && !useDeferredDgc)
+                    ? RenderGraphResourceAccess::BufferIndirectRead
                     : RenderGraphResourceAccess::BufferShaderRead});
             }
         }
@@ -1505,13 +1551,36 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                             dispatches[slot] = {.pushData = &binPushes[bin], .argumentOffset = uint64_t(bin) * 12,
                                 .kernel = executable, .encoder = &encoderFor(*executable)};
                         }
-                        return dispatchResources(*renderProgram, encoderFor(*renderProgram), {
+                        const ComputeDispatchDesc binnedDesc{
                             .commandBuffer = &commands,
                             .bindings = bindings,
                             .pushDataSize = sizeof(push),
                             .indirectArguments = materialBins.arguments,
                             .profiler = profiler,
-                        }, dispatches);
+                        };
+                        if (useDeferredDgc) {
+                            std::string dgcLog;
+                            auto dgcResult = materialBinning_.dispatchGenerated(
+                                *device_, commands, *renderProgram, encoderFor(*renderProgram),
+                                binnedDesc, dispatches, dgcLog);
+                            if (dgcResult) {
+                                if (!lastDeferredDgcActive_) {
+                                    lastDeferredDgcActive_ = true;
+                                    spdlog::info("[ScenePathTracePass] Deferred DGC active (bins={} pixelMode={})",
+                                        materialBins.binCount, materialBins.pixelMode);
+                                }
+                                return {};
+                            }
+                            if (!hasError(dgcResult, Error::Unsupported)) {
+                                spdlog::error("Deferred DGC dispatch failed: {}", dgcLog);
+                                return dgcResult;
+                            }
+                        }
+                        if (lastDeferredDgcActive_) {
+                            lastDeferredDgcActive_ = false;
+                            spdlog::info("[ScenePathTracePass] Deferred DGC inactive (using indirect dispatch batch)");
+                        }
+                        return dispatchResources(*renderProgram, encoderFor(*renderProgram), binnedDesc, dispatches);
                     }
                     return dispatchResources(*renderProgram, encoderFor(*renderProgram), {
                         .commandBuffer = &commands,

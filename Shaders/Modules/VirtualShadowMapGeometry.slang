@@ -33,7 +33,18 @@ struct VirtualShadowMapGeometryParameters
     uint pages, pageTable, pageWordCount, triangleCapacity;
     uint normals, tessellation, tessellationFactor, subdivisionDepth;
     uint residentClusterBounds, casterLayerMask, casterLayer, streamTriangleLocators;
+    uint skinInstances, skinBones, skinWeights, skinPageTable;
 };
+
+StreamSkinningHandles vsmSkinHandles(VirtualShadowMapGeometryParameters p)
+{
+    StreamSkinningHandles h;
+    h.instancesBuffer = p.skinInstances;
+    h.bonesBuffer = p.skinBones;
+    h.weightsBuffer = p.skinWeights;
+    h.pageTableBuffer = p.skinPageTable;
+    return h;
+}
 
 void displaceVirtualShadowMapTriangle(VirtualShadowMapGeometryParameters parameters,
     uint microTriangle, float3 normals[3], inout VirtualShadowMapTriangle triangle)
@@ -145,6 +156,12 @@ public bool loadVirtualShadowMapClusterBounds(uint geometryResourceIndex, uint f
         // Device compaction only removes position padding, preserving XYZ bits.
         float3 localCenter = asfloat(uint3(pages[cluster + 12u], pages[cluster + 13u], pages[cluster + 14u]));
         float radius = asfloat(pages[cluster + 15u]);
+        StreamSkinningInstanceHeader skinHeader = (instance.visible & kStreamInstanceFlagAssemblyPart) != 0u
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(p.skinInstances, instance.gpuSceneInstanceIndex);
+        if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
+            radius += max(skinHeader.boundsPadding, 0.0);
+        }
         float3 center = instance.world0.xyz * localCenter.x + instance.world1.xyz * localCenter.y +
             instance.world2.xyz * localCenter.z + instance.world3.xyz;
         // Transform the sphere's enclosing cube. Absolute columns retain a
@@ -247,6 +264,20 @@ public bool loadVirtualShadowMapTriangle(uint geometryResourceIndex, uint triang
     // published authored/generated normal stream used by raster tessellation.
     decodeStreamAttributes(pages, context, normals, uvs, tangents, p.tessellation != 0xffffffffu);
     float3 positions[3] = {a, b, c};
+    StreamSkinningInstanceHeader skinHeader = (instance.visible & kStreamInstanceFlagAssemblyPart) != 0u
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(p.skinInstances, instance.gpuSceneInstanceIndex);
+    if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
+        StreamSkinningHandles skinHandles = vsmSkinHandles(p);
+        bool deformNormals = p.tessellation != 0xffffffffu;
+        [unroll]
+        for (uint i = 0u; i < 3u; ++i) {
+            float3 ignoredT;
+            deformStreamLocalVertex(skinHandles, skinHeader, candidate.y, context.vertices[i], false,
+                positions[i], normals[i], float3(1.0, 0.0, 0.0), deformNormals,
+                positions[i], normals[i], ignoredT);
+        }
+    }
     bool reflected = dot(cross(instance.world0.xyz, instance.world1.xyz), instance.world2.xyz) < 0.0;
     for (uint i = 0u; i < 3u; ++i) {
         float3 local = positions[i];
@@ -336,6 +367,12 @@ public void prepareVirtualShadowMapStreamCandidate(uint geometryResourceIndex, u
 
     float3 localCenter = asfloat(uint3(pages[cluster + 12u], pages[cluster + 13u], pages[cluster + 14u]));
     float radius = asfloat(pages[cluster + 15u]);
+    StreamSkinningInstanceHeader skinHeader = (instance.visible & kStreamInstanceFlagAssemblyPart) != 0u
+        ? (StreamSkinningInstanceHeader)0
+        : loadStreamSkinInstance(p.skinInstances, instance.gpuSceneInstanceIndex);
+    if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
+        radius += max(skinHeader.boundsPadding, 0.0);
+    }
     float3 center = instance.world0.xyz * localCenter.x + instance.world1.xyz * localCenter.y +
         instance.world2.xyz * localCenter.z + instance.world3.xyz;
     float3 extent = radius * (abs(instance.world0.xyz) + abs(instance.world1.xyz) + abs(instance.world2.xyz));
@@ -388,8 +425,8 @@ public void prepareVirtualShadowMapStreamCandidate(uint geometryResourceIndex, u
         (identity ? kVSMStreamLocatorIdentityBit : 0u);
     locator.instanceIndex = candidate.x;
     locator.materialIndex = instance.materialIndex;
-    locator.reserved0 = 0u;
-    locator.reserved1 = 0u;
+    locator.reserved0 = candidate.y;
+    locator.reserved1 = vertexOffset;
     outLocators[candidateIndex] = locator;
 }
 
@@ -449,6 +486,23 @@ public bool loadCachedVirtualShadowMapTriangle(uint geometryResourceIndex, uint 
     positions[0] = streamPagePosition(pages, loc.positionWordBase + local.x * stride);
     positions[1] = streamPagePosition(pages, loc.positionWordBase + local.y * stride);
     positions[2] = streamPagePosition(pages, loc.positionWordBase + local.z * stride);
+
+    if (p.skinInstances != 0xffffffffu) {
+        StructuredBuffer<StreamInstance> skinInstancesLookup =
+            resolveUniform(ResourceHandle<StructuredBuffer<StreamInstance>>(p.instances));
+        StreamInstance skinInst = skinInstancesLookup[loc.instanceIndex];
+        StreamSkinningInstanceHeader skinHeader = (skinInst.visible & kStreamInstanceFlagAssemblyPart) != 0u
+            ? (StreamSkinningInstanceHeader)0
+            : loadStreamSkinInstance(p.skinInstances, skinInst.gpuSceneInstanceIndex);
+        if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
+            StreamSkinningHandles skinHandles = vsmSkinHandles(p);
+            uint pageIndex = loc.reserved0;
+            uint vOff = loc.reserved1;
+            positions[0] = deformStreamLocalPosition(skinHandles, skinHeader, pageIndex, vOff + local.x, false, positions[0]);
+            positions[1] = deformStreamLocalPosition(skinHandles, skinHeader, pageIndex, vOff + local.y, false, positions[1]);
+            positions[2] = deformStreamLocalPosition(skinHandles, skinHeader, pageIndex, vOff + local.z, false, positions[2]);
+        }
+    }
 
     float2 uvs[3] = {float2(0.0), float2(0.0), float2(0.0)};
     if (loadUVs && loc.uvWordBase != 0xffffffffu) {

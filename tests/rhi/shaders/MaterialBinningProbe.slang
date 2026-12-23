@@ -74,6 +74,9 @@ ProbePush probePush()
 #ifndef PROBE_VALID_VISIBILITY
 #define PROBE_VALID_VISIBILITY 0
 #endif
+#ifndef PROBE_PIXEL_MODE
+#define PROBE_PIXEL_MODE 0
+#endif
 static const uint kProbeHeader = PROBE_BIN_COUNT * 5u + 2u;
 
 [shader("compute")]
@@ -154,9 +157,16 @@ public void dispatchMaterialIndirectProbe(uint3 group)
     ProbePush push = probePush();
     MaterialBin bin = gBins[push.bin];
     uint index = group.y * kMaterialBinMaxGroupsX + group.x;
+    uint lane = WaveGetLaneIndex();
+#if PROBE_PIXEL_MODE
+    uint elemIndex = index * kMaterialBinGroupSize + lane;
+    if (elemIndex >= bin.count) { return; }
+    uint packedPixel = resolveBuffer<StructuredBuffer<uint>>(getResourceParameters<MaterialBinningProbeResources>().tiles)[bin.offset + elemIndex];
+    uint2 pixel = uint2(packedPixel & 0xffffu, packedPixel >> 16u);
+    if (any(pixel >= uint2(push.width, push.height))) { addResult(kProbeHeader - 1u, 1u); return; }
+#else
     if (index >= bin.count) { return; }
     MaterialTile tile = gTiles[bin.offset + index];
-    uint lane = WaveGetLaneIndex();
     uint columns = (push.width + 7u) / 8u, rows = (push.height + 3u) / 4u;
     if (tile.tileIndex >= columns * rows || tile.laneMask == 0u) {
         if (WaveIsFirstLane()) { addResult(kProbeHeader - 1u, 1u); }
@@ -165,6 +175,7 @@ public void dispatchMaterialIndirectProbe(uint3 group)
     if ((tile.laneMask & (1u << lane)) == 0u) { return; }
     uint2 pixel = materialTilePixel(tile, lane, push.width);
     if (any(pixel >= uint2(push.width, push.height))) { addResult(kProbeHeader - 1u, 1u); return; }
+#endif
     uint result = kProbeHeader + (pixel.y * push.width + pixel.x) * 3u;
 #ifdef PROBE_STATIC_PROGRAM
     storeResult(result, PROBE_STATIC_PROGRAM);

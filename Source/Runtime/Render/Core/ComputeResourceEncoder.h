@@ -69,6 +69,7 @@ struct ResourceComputeKernelDesc {
     std::span<const ShaderSpecializationConstant> specializationConstants;
     // Selects the two-span root transport; resource/constant payloads remain DR buffers.
     ParameterTransport rootTransport = ParameterTransport::DescriptorBuffer;
+    bool indirectBindable = false;
 };
 
 // Uses the same named resource fields and encoded parameter ABI as compute.
