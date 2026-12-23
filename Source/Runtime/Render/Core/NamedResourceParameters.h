@@ -354,6 +354,10 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_SAMPLED(2D<uint>) toonOverlayVisibility;
     DR_PUBLIC DR_SAMPLED(2D<float>) toonOverlayDepth;
     DR_PUBLIC DR_STORAGE(2D<float4>) toonOverlayLayer;
+    DR_PUBLIC DR_BUFFER streamSkinInstances;
+    DR_PUBLIC DR_BUFFER streamSkinBones;
+    DR_PUBLIC DR_BUFFER streamSkinWeights;
+    DR_PUBLIC DR_BUFFER streamSkinPageTable;
 };
 #ifdef __cplusplus
 inline constexpr uint32_t kSceneRectLightsOffset = 416;
@@ -389,7 +393,11 @@ static_assert(offsetof(SceneRealtimeResourceParameters, toonSurfaceMask) == 544)
 static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayVisibility) == 548);
 static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayDepth) == 552);
 static_assert(offsetof(SceneRealtimeResourceParameters, toonOverlayLayer) == 556);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 560);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinInstances) == 560);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinBones) == 564);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinWeights) == 568);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinPageTable) == 572);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 576);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
@@ -418,6 +426,10 @@ public static const uint kSceneToonSurfaceMaskOffset = 544;
 public static const uint kSceneToonOverlayVisibilityOffset = 548;
 public static const uint kSceneToonOverlayDepthOffset = 552;
 public static const uint kSceneToonOverlayLayerOffset = 556;
+public static const uint kSceneStreamSkinInstancesOffset = 560;
+public static const uint kSceneStreamSkinBonesOffset = 564;
+public static const uint kSceneStreamSkinWeightsOffset = 568;
+public static const uint kSceneStreamSkinPageTableOffset = 572;
 #endif
 
 // Primary-guide split extends the packet without changing the scene ABI used

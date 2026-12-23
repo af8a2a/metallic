@@ -2,6 +2,7 @@
 
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/Core/StreamSkinningParameters.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 
@@ -492,6 +493,10 @@ struct MeshletStreamGPURasterBindings {
     uint32_t oitNodeBuffer = UINT32_MAX;
     uint32_t oitNodeCapacity = 0;
     uint32_t oitHeadCapacity = 0;
+    uint32_t skinInstancesBuffer = UINT32_MAX;
+    uint32_t skinBonesBuffer = UINT32_MAX;
+    uint32_t skinWeightsBuffer = UINT32_MAX;
+    uint32_t skinPageTableBuffer = UINT32_MAX;
 };
 
 // Full scene geometry for an independent shadow view. This deliberately omits
@@ -536,6 +541,7 @@ struct MeshletStreamDeferredGPUResourcesView {
     uint32_t visibleRecordCapacity = 0;
     RayTracingAccelerationStructure* accelerationStructure = nullptr;
     Buffer* shadingChangeBuffer = nullptr;
+    StreamSkinningBindingView skinning{};
 
     bool valid() const
     {
@@ -660,7 +666,7 @@ static_assert(offsetof(MeshletStreamGPUParams, rtRepresentationCacheBuffer) == 4
 static_assert(offsetof(MeshletStreamGPUParams, frontierTailBuffer) == 500);
 static_assert(offsetof(MeshletStreamGPUParams, frontierQueueBuffer) == 504);
 static_assert(offsetof(MeshletStreamGPUParams, frontierQueueCapacity) == 508);
-static_assert(sizeof(MeshletStreamGPURasterBindings) == 128);
+static_assert(sizeof(MeshletStreamGPURasterBindings) == 144);
 static_assert(sizeof(MeshletStreamUserPush) == 140);
 
 struct MeshletStreamRegionRange {
@@ -951,6 +957,8 @@ public:
     Result<> cmdEndDynamicPageWrite(CommandBuffer& commandBuffer,
         std::span<const uint32_t> deformedPages, bool geometryChanged,
         float dynamicBoundsMargin = 0.0f);
+    void setStreamSkinningView(const StreamSkinningBindingView& view) { streamSkinningView_ = view; }
+    const StreamSkinningBindingView& streamSkinningView() const { return streamSkinningView_; }
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1276,6 +1284,7 @@ private:
     bool screenSpacePagePriority_ = false;
     bool viewDrivenPageDemand_ = false;
     bool distributedPageDemand_ = false;
+    StreamSkinningBindingView streamSkinningView_{};
     struct QuiescentCutState {
         struct Signature {
             std::array<float, 4> eye{};

@@ -954,6 +954,22 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         for (uint32_t i = 0; i < streamBuffers.size(); ++i) {
             bindings.push_back({.binding = kStreamGeometryMembers[i], .buffer = streamBuffers[i]});
         }
+        if (deferredStream->skinning.valid()) {
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinInstances),
+                .buffer = deferredStream->skinning.instances});
+            if (deferredStream->skinning.bones != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinBones),
+                    .buffer = deferredStream->skinning.bones});
+            }
+            if (deferredStream->skinning.weights != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinWeights),
+                    .buffer = deferredStream->skinning.weights});
+            }
+            if (deferredStream->skinning.pageTable != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinPageTable),
+                    .buffer = deferredStream->skinning.pageTable});
+            }
+        }
         if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
             rigSub != nullptr && rigSub->hasActiveRigForScene(lightScene)) {
             if (Buffer* prevPos = rigSub->prevStreamPositionsBuffer(lightScene); prevPos != nullptr) {

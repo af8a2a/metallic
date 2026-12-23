@@ -75,6 +75,10 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
     float3 w2 = activeGroups[groupIndex].world2.xyz;
     float3 w3 = activeGroups[groupIndex].world3.xyz;
     uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
+    uint pageIndex = activeGroups[groupIndex].pageIndex;
+    StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
+    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
+    bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     uint positionStride = c.positionStrideWords;
     bool hasAlphaCoverage = (c.instanceFlags & kInstanceAlphaCoverage) != 0u;
     bool isAlphaBlend = (c.instanceFlags & kInstanceAlphaBlend) != 0u;
@@ -93,6 +97,13 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
     for (uint vertex = lane; vertex < vertexCount; vertex += 64u) {
         uint word = c.positionWord + vertex * positionStride;
         float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
+        float3 localN = float3(0.0, 0.0, 1.0);
+        bool hasLocalN = isAlphaBlend && streamClusterNormal(c, vertex, push, localN);
+        if (isSkinned) {
+            float3 ignoredT;
+            deformStreamLocalVertex(skinHandles, skinHeader, pageIndex, c.vertexOffset + vertex, false,
+                local, localN, float3(1.0, 0.0, 0.0), hasLocalN, local, localN, ignoredT);
+        }
         float3 world = w0 * local.x + w1 * local.y + w2 * local.z + w3;
         float4 clip = streamProjectWorldToClip(world, view);
         vertices[vertex].position = clip;
@@ -100,18 +111,15 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
         vertices[vertex].texcoord = hasAlphaCoverage ? streamClusterUv(c, vertex, push) : float2(0);
         vertices[vertex].instanceIndex = instanceIndex;
         float viewCos = 1.0;
-        if (isAlphaBlend) {
-            float3 localN;
-            if (streamClusterNormal(c, vertex, push, localN)) {
-                float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
-                float nLenSq = dot(worldN, worldN);
-                if (nLenSq > 1.0e-12) {
-                    worldN *= rsqrt(nLenSq);
-                    float3 viewDir = isOrtho
-                        ? -view.currentBasis.forward.xyz
-                        : normalize(view.current.eye.xyz - world);
-                    viewCos = dot(worldN, viewDir);
-                }
+        if (hasLocalN) {
+            float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
+            float nLenSq = dot(worldN, worldN);
+            if (nLenSq > 1.0e-12) {
+                worldN *= rsqrt(nLenSq);
+                float3 viewDir = isOrtho
+                    ? -view.currentBasis.forward.xyz
+                    : normalize(view.current.eye.xyz - world);
+                viewCos = dot(worldN, viewDir);
             }
         }
         vertices[vertex].viewCos = viewCos;
@@ -229,6 +237,10 @@ void gpuDrivenStreamAssetOitMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_
     float3 w2 = activeGroups[groupIndex].world2.xyz;
     float3 w3 = activeGroups[groupIndex].world3.xyz;
     uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
+    uint pageIndex = activeGroups[groupIndex].pageIndex;
+    StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
+    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
+    bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     uint positionStride = c.positionStrideWords;
     uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
         kStreamVertexFlagAlphaCoverage;
@@ -239,6 +251,13 @@ void gpuDrivenStreamAssetOitMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_
     for (uint vertex = lane; vertex < vertexCount; vertex += 64u) {
         uint word = c.positionWord + vertex * positionStride;
         float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
+        float3 localN = float3(0.0, 0.0, 1.0);
+        bool hasLocalN = streamClusterNormal(c, vertex, push, localN);
+        if (isSkinned) {
+            float3 ignoredT;
+            deformStreamLocalVertex(skinHandles, skinHeader, pageIndex, c.vertexOffset + vertex, false,
+                local, localN, float3(1.0, 0.0, 0.0), hasLocalN, local, localN, ignoredT);
+        }
         float3 world = w0 * local.x + w1 * local.y + w2 * local.z + w3;
         float4 clip = streamProjectWorldToClip(world, view);
         vertices[vertex].position = clip;
@@ -246,8 +265,7 @@ void gpuDrivenStreamAssetOitMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_
         vertices[vertex].texcoord = streamClusterUv(c, vertex, push);
         vertices[vertex].instanceIndex = instanceIndex;
         float viewCos = 1.0;
-        float3 localN;
-        if (streamClusterNormal(c, vertex, push, localN)) {
+        if (hasLocalN) {
             float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
             float nLenSq = dot(worldN, worldN);
             if (nLenSq > 1.0e-12) {
@@ -362,6 +380,10 @@ void gpuDrivenStreamAssetToonOverlayMeshMain(uint3 groupID : SV_GroupID, uint la
     float3 w2 = activeGroups[groupIndex].world2.xyz;
     float3 w3 = activeGroups[groupIndex].world3.xyz;
     uint instanceIndex = activeGroups[groupIndex].gpuSceneInstanceIndex;
+    uint pageIndex = activeGroups[groupIndex].pageIndex;
+    StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
+    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(skinHandles.instancesBuffer, instanceIndex);
+    bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     uint positionStride = c.positionStrideWords;
     bool hasAlphaCoverage = (c.instanceFlags & kInstanceAlphaCoverage) != 0u;
     uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
@@ -373,24 +395,28 @@ void gpuDrivenStreamAssetToonOverlayMeshMain(uint3 groupID : SV_GroupID, uint la
     for (uint vertex = lane; vertex < vertexCount; vertex += 64u) {
         uint word = c.positionWord + vertex * positionStride;
         float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
+        float3 localN = float3(0.0, 0.0, 1.0);
+        bool hasLocalN = hasAlphaCoverage && streamClusterNormal(c, vertex, push, localN);
+        if (isSkinned) {
+            float3 ignoredT;
+            deformStreamLocalVertex(skinHandles, skinHeader, pageIndex, c.vertexOffset + vertex, false,
+                local, localN, float3(1.0, 0.0, 0.0), hasLocalN, local, localN, ignoredT);
+        }
         float3 world = w0 * local.x + w1 * local.y + w2 * local.z + w3;
         vertices[vertex].position = streamProjectWorldToClip(world, view);
         vertices[vertex].doubleSided = vertexFlags;
         vertices[vertex].texcoord = hasAlphaCoverage ? streamClusterUv(c, vertex, push) : float2(0.0);
         vertices[vertex].instanceIndex = instanceIndex;
         float viewCos = 1.0;
-        if (hasAlphaCoverage) {
-            float3 localN;
-            if (streamClusterNormal(c, vertex, push, localN)) {
-                float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
-                float nLenSq = dot(worldN, worldN);
-                if (nLenSq > 1.0e-12) {
-                    worldN *= rsqrt(nLenSq);
-                    float3 viewDir = isOrtho
-                        ? -view.currentBasis.forward.xyz
-                        : normalize(view.current.eye.xyz - world);
-                    viewCos = dot(worldN, viewDir);
-                }
+        if (hasLocalN) {
+            float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
+            float nLenSq = dot(worldN, worldN);
+            if (nLenSq > 1.0e-12) {
+                worldN *= rsqrt(nLenSq);
+                float3 viewDir = isOrtho
+                    ? -view.currentBasis.forward.xyz
+                    : normalize(view.current.eye.xyz - world);
+                viewCos = dot(worldN, viewDir);
             }
         }
         vertices[vertex].viewCos = viewCos;

@@ -11,6 +11,7 @@ public struct StreamSoftwareRasterDesc
 {
     public uint groupIndex;
     public uint positionWord;
+    public uint vertexOffset;
     public uint triangleByte;
     public uint recordIndex;
     public uint instanceFlags;
@@ -33,6 +34,7 @@ public bool loadStreamSoftwareWave(uint record, GPUDrivenStreamAssetPush push)
     if (WaveGetLaneIndex() == 0u) {
         g_StreamSoftware.groupIndex = cluster.groupIndex;
         g_StreamSoftware.positionWord = cluster.positionWord;
+        g_StreamSoftware.vertexOffset = cluster.vertexOffset;
         g_StreamSoftware.triangleByte = cluster.triangleBaseByte;
         g_StreamSoftware.recordIndex = cluster.recordIndex;
         g_StreamSoftware.instanceFlags = cluster.instanceFlags;
@@ -55,6 +57,13 @@ public float4 streamSoftwareClip(uint vertex, GPUDrivenStreamAssetPush push)
     uint word = g_StreamSoftware.positionWord + vertex * positionStride;
     float3 local = float3(asfloat(pages[word]), asfloat(pages[word + 1u]), asfloat(pages[word + 2u]));
     uint groupIndex = g_StreamSoftware.groupIndex;
+    StreamSkinningHandles skinHandles = loadStreamRasterSkinHandles(push);
+    StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(
+        skinHandles.instancesBuffer, groups[groupIndex].gpuSceneInstanceIndex);
+    if ((skinHeader.flags & kStreamSkinFlagEnabled) != 0u) {
+        local = deformStreamLocalPosition(
+            skinHandles, skinHeader, groups[groupIndex].pageIndex, g_StreamSoftware.vertexOffset + vertex, false, local);
+    }
     float3 worldPosition = groups[groupIndex].world0.xyz * local.x + groups[groupIndex].world1.xyz * local.y +
         groups[groupIndex].world2.xyz * local.z + groups[groupIndex].world3.xyz;
     return streamProjectWorldToClip(worldPosition, views[0]);

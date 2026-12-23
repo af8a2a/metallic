@@ -571,6 +571,13 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         }
         const auto result = resources->uploadMaterialTextures(context.commandBuffer());
         if (!result) { log = "Failed to upload scene material textures"; return result; }
+        if (prepared.geometry && prepared.sourceScene != nullptr) {
+            sceneStreams_[prepared.sourceScene] = prepared.geometry;
+            if (const auto found = sceneSkinningViews_.find(prepared.sourceScene);
+                found != sceneSkinningViews_.end()) {
+                prepared.geometry->setStreamSkinningView(found->second);
+            }
+        }
         // Scene begin precedes describeSceneView; allocation settings come from
         // the pass properties here, while traversal receives its resolved view.
         if (prepared.geometry && context.properties().value("rtTessellation", false)) {
@@ -1126,6 +1133,47 @@ Result<> StreamerSubsystem::declarePreparedSceneResources(
         if (auto r = publishBuffer("pageTable", deferred.pageTableBuffer, rev, prepared.geometry); !r) {
             return r;
         }
+    }
+    return {};
+}
+
+void StreamerSubsystem::setSceneStreamSkinningView(
+    const scene::Scene* scene, const StreamSkinningBindingView& view)
+{
+    if (scene == nullptr) { return; }
+    sceneSkinningViews_[scene] = view;
+    if (const auto found = sceneStreams_.find(scene); found != sceneStreams_.end()) {
+        if (auto runtime = found->second.lock()) {
+            runtime->setStreamSkinningView(view);
+        }
+    }
+}
+
+void StreamerSubsystem::clearSceneStreamSkinningView(const scene::Scene* scene)
+{
+    if (scene == nullptr) { return; }
+    sceneSkinningViews_.erase(scene);
+    if (const auto found = sceneStreams_.find(scene); found != sceneStreams_.end()) {
+        if (auto runtime = found->second.lock()) {
+            runtime->setStreamSkinningView({});
+        }
+    }
+}
+
+StreamSkinningBindingView StreamerSubsystem::sceneStreamSkinningView(const scene::Scene* scene) const
+{
+    if (scene == nullptr) { return {}; }
+    if (const auto found = sceneSkinningViews_.find(scene); found != sceneSkinningViews_.end()) {
+        return found->second;
+    }
+    return {};
+}
+
+std::shared_ptr<MeshletStreamRuntime> StreamerSubsystem::activeStreamForScene(const scene::Scene* scene) const
+{
+    if (scene == nullptr) { return {}; }
+    if (const auto found = sceneStreams_.find(scene); found != sceneStreams_.end()) {
+        return found->second.lock();
     }
     return {};
 }

@@ -891,6 +891,7 @@ MeshletStreamDeferredGPUResourcesView MeshletStreamRuntime::deferredGpuResources
         .visibleRecordCapacity = visibleClusterCapacity(),
         .accelerationStructure = accelerationStructure(),
         .shadingChangeBuffer = shadingChangeBuffer(),
+        .skinning = streamSkinningView_,
     };
 }
 

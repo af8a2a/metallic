@@ -79,6 +79,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Shadow/VirtualShadowMapLODStatistics.cpp
     Runtime/Render/MeshletLOD.cpp
     Runtime/Render/MaterialBinning.cpp
+    Runtime/Render/StreamSkinning.cpp
     Runtime/Render/ClusterLightGrid.cpp
     Runtime/Render/RealtimeDecals.cpp
     Runtime/Render/Core/RenderFrameContext.cpp

@@ -546,6 +546,14 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
             .kind = ComputeResourceBindingKind::SampledImage, .optional = true});
         baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, toonOverlayLayer),
             .kind = ComputeResourceBindingKind::StorageImage, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinInstances),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinBones),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinWeights),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
+        baseBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamSkinPageTable),
+            .kind = ComputeResourceBindingKind::StorageBuffer, .optional = true});
         if (materialBinningEnabled(properties())) {
             baseBindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialBins), .kind = ComputeResourceBindingKind::DataBuffer, .dataStride = 8, .dataAlignment = 8});
             baseBindings.push_back({.binding = METALLIC_DATA_MEMBER(SceneResourceParameters, materialTiles), .kind = ComputeResourceBindingKind::DataBuffer, .dataStride = 8, .dataAlignment = 8});

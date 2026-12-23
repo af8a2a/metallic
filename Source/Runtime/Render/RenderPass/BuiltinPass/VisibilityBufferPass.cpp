@@ -916,7 +916,8 @@ public:
              streamGPUSceneInstanceHandle_, streamViewConstantsHandle_, streamMaterialHandle_, streamMaterialTextureRemapHandle_, streamCoverageHandle_,
              streamVisibilityImageHandle_, streamDepthImageHandle_, streamInstanceVisibilityHandle_,
              streamVisibleInstanceIdsHandle_, streamVisibleInstanceCounterHandle_, streamHzbHandles_[0], streamHzbHandles_[1],
-             streamOitHeadHandle_, streamOitNodesHandle_}) {
+             streamOitHeadHandle_, streamOitNodesHandle_,
+             streamSkinInstancesHandle_, streamSkinBonesHandle_, streamSkinWeightsHandle_, streamSkinPageTableHandle_}) {
             if (lease.valid()) {
                 if (!bindings->registry->owns(lease)) { return makeError(Error::InvalidArgument); }
                 bindings->leases.push_back(lease);
@@ -1325,6 +1326,10 @@ private:
         streamToonOverlayPipeline_.reset();
         streamOitHeadHandle_ = {};
         streamOitNodesHandle_ = {};
+        streamSkinInstancesHandle_ = {};
+        streamSkinBonesHandle_ = {};
+        streamSkinWeightsHandle_ = {};
+        streamSkinPageTableHandle_ = {};
         streamCullResetPipeline_.reset();
         streamInstanceCullPipeline_.reset();
         streamHybridQueueHandle_ = {};
@@ -2774,6 +2779,10 @@ private:
         ResourceRegistry& heap = *streamRuntime_->resourceRegistry();
         streamOitHeadHandle_ = {};
         streamOitNodesHandle_ = {};
+        streamSkinInstancesHandle_ = {};
+        streamSkinBonesHandle_ = {};
+        streamSkinWeightsHandle_ = {};
+        streamSkinPageTableHandle_ = {};
         uint32_t oitNodeCap = 0u;
         uint32_t oitHeadCap = 0u;
         if (oitAlphaBlendEnabled() && oitHead.valid() && oitNodes.valid()) {
@@ -2789,6 +2798,20 @@ private:
         if (coverageBinding_ && coverageBinding_->valueBuffer()) {
             auto coverageResult = heap.storageBuffer(*coverageBinding_->valueBuffer()).transform([&](auto value) { streamCoverageHandle_ = std::move(value); });
             if (!coverageResult) { return coverageResult; }
+        }
+        streamSkinInstancesHandle_ = {};
+        streamSkinBonesHandle_ = {};
+        streamSkinWeightsHandle_ = {};
+        streamSkinPageTableHandle_ = {};
+        if (const auto& skinning = streamRuntime_->streamSkinningView(); skinning.valid()) {
+            auto bindSkin = [&](Buffer* buf, ResourceLease& out) -> Result<> {
+                if (buf == nullptr) { return {}; }
+                return heap.storageBuffer(*buf).transform([&](auto value) { out = std::move(value); });
+            };
+            if (auto r = bindSkin(skinning.instances, streamSkinInstancesHandle_); !r) { return r; }
+            if (auto r = bindSkin(skinning.bones, streamSkinBonesHandle_); !r) { return r; }
+            if (auto r = bindSkin(skinning.weights, streamSkinWeightsHandle_); !r) { return r; }
+            if (auto r = bindSkin(skinning.pageTable, streamSkinPageTableHandle_); !r) { return r; }
         }
         streamViewConstantsHandle_ = {};
         if (viewConstantsBuffer != nullptr) {
@@ -2864,7 +2887,7 @@ private:
                     streamVisibleInstanceCounterHandle_.shaderIndex(),
                 .gpuSceneInstanceBuffer = streamGPUSceneInstanceHandle_.shaderIndex(),
                 .tessellationBuffer = tessellationEnabled() ? streamTessellationHandle_.shaderIndex() : UINT32_MAX,
-                .displacementBound = previousParams_.displacementBound,
+                .displacementBound = tessellationDisplacementBound_,
                 .classificationFlags = boolProperty(&properties(), "metadataFastClassification", true) ? 0u : 1u,
                 .materialBuffer = streamMaterialHandle_.shaderIndex(),
                 .materialTextureRemapBuffer = streamMaterialTextureRemapHandle_.shaderIndex(),
@@ -2875,6 +2898,10 @@ private:
                 .oitNodeBuffer = streamOitNodesHandle_.valid() ? streamOitNodesHandle_.shaderIndex() : UINT32_MAX,
                 .oitNodeCapacity = oitNodeCap,
                 .oitHeadCapacity = oitHeadCap,
+                .skinInstancesBuffer = streamSkinInstancesHandle_.valid() ? streamSkinInstancesHandle_.shaderIndex() : UINT32_MAX,
+                .skinBonesBuffer = streamSkinBonesHandle_.valid() ? streamSkinBonesHandle_.shaderIndex() : UINT32_MAX,
+                .skinWeightsBuffer = streamSkinWeightsHandle_.valid() ? streamSkinWeightsHandle_.shaderIndex() : UINT32_MAX,
+                .skinPageTableBuffer = streamSkinPageTableHandle_.valid() ? streamSkinPageTableHandle_.shaderIndex() : UINT32_MAX,
             });
         if (!result || streamOwnerMaskBuffer_ == nullptr) {
             return result ? makeError(Error::InvalidArgument) : result;
@@ -4168,6 +4195,14 @@ private:
     {
         auto& slot = activeFrameResources();
         if (!slot.paramsBuffer || !drawBounds_.valid) { return makeError(Error::InvalidArgument); }
+        if (streamRuntime_ != nullptr && gpuSceneSource_ != nullptr) {
+            if (const auto* streamer = context.subsystem<StreamerSubsystem>()) {
+                const auto skinView = streamer->sceneStreamSkinningView(gpuSceneSource_);
+                if (skinView.valid()) {
+                    streamRuntime_->setStreamSkinningView(skinView);
+                }
+            }
+        }
         CameraPreparationInput input;
         input.properties = context.properties();
         input.hasView = context.viewConstants() != nullptr;
@@ -4183,8 +4218,10 @@ private:
         input.previousValid = previousCameraValid_ && !input.freezeChanged;
         input.frozenValid = frozenCullingCameraValid_ && !(input.freezeChanged && !input.freeze);
 
-        input.displacementBound = tessellationEnabled() && gpuSceneSource_
+        tessellationDisplacementBound_ = tessellationEnabled() && gpuSceneSource_
             ? tessellationDisplacementBound(gpuSceneSource_->materials()) : 0.0f;
+        const float skinInstancePad = streamRuntime_ ? streamRuntime_->streamSkinningView().maxBoundsPadding : 0.0f;
+        input.displacementBound = std::max(tessellationDisplacementBound_, skinInstancePad);
         CameraPreparationOutput camera;
         auto bindings = std::make_shared<PreparedBindings>();
         // Lease sources are frozen until the joined call returns. Jobs read them
@@ -4321,6 +4358,11 @@ private:
     bool hasToonOverlayMaterials_ = false;
     ResourceLease streamOitHeadHandle_;
     ResourceLease streamOitNodesHandle_;
+    ResourceLease streamSkinInstancesHandle_;
+    ResourceLease streamSkinBonesHandle_;
+    ResourceLease streamSkinWeightsHandle_;
+    ResourceLease streamSkinPageTableHandle_;
+    float tessellationDisplacementBound_ = 0.0f;
     std::unique_ptr<ComputePipeline> streamCullResetPipeline_;
     std::unique_ptr<ComputePipeline> streamInstanceCullPipeline_;
     scene::Bounds drawBounds_;
