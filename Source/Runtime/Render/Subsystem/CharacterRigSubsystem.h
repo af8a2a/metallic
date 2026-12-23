@@ -591,6 +591,7 @@ struct CharacterRigRuntimeControls {
 class CharacterRigSubsystem final : public IRenderSubsystem {
 public:
     static constexpr RenderSubsystemId kSubsystemId = "render.character-rig";
+    static std::filesystem::path locateRigManifest(const scene::Scene& scene);
 
     struct Desc {
         CharacterRigRuntimeControls initialControls{};
@@ -1323,7 +1324,6 @@ private:
         bool stateValid = false;
     };
 
-    static std::filesystem::path locateRigManifest(const scene::Scene& scene);
     bool loadRigManifest(const scene::Scene& scene, const std::filesystem::path& rigPath, std::string& error);
     void clearRigData();
     void buildSmpPhysicsSystem(const scene::Scene& scene);
