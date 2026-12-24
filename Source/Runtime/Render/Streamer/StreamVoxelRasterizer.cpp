@@ -64,14 +64,14 @@ Result<> StreamVoxelRasterizer::initialize(
     auto dynBuf = device.createBuffer({
         .size = static_cast<uint64_t>(p.dynamicInstanceCapacity) * sizeof(StreamVoxelInstance),
         .structureStride = sizeof(StreamVoxelInstance),
-        .usage = BufferUsageBits::Storage,
+        .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
         .memoryLocation = MemoryLocation::Device,
         .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
     });
     auto statsBuf = device.createBuffer({
         .size = sizeof(StreamVoxelRasterStats),
         .structureStride = sizeof(StreamVoxelRasterStats),
-        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::ShaderDeviceAddress,
         .memoryLocation = MemoryLocation::Device,
         .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
     });

@@ -541,7 +541,12 @@ uint32_t MeshletStreamRuntime::activeTlasInstanceCount() const
     const uint32_t asmSlots = (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr)
         ? streamAssemblyView_.slotCount
         : 0u;
-    return staticCount + asmSlots;
+    const uint32_t voxelStatic = streamVoxelView_.valid() ? streamVoxelView_.instanceCount : 0u;
+    const uint32_t voxelDynamic = (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() &&
+        voxelRasterizer_ != nullptr)
+        ? std::min(streamAssemblyView_.instanceCount, voxelRasterizer_->dynamicInstanceCapacity())
+        : 0u;
+    return staticCount + asmSlots + voxelStatic + voxelDynamic;
 }
 
 Result<> MeshletStreamRuntime::ensureTlasCapacity(uint32_t requiredInstances)
@@ -691,12 +696,16 @@ void MeshletStreamRuntime::setStreamVoxelView(const StreamVoxelBindingView& view
         view.brickCount != streamVoxelView_.brickCount ||
         view.attributeCount != streamVoxelView_.attributeCount ||
         view.instanceCount != streamVoxelView_.instanceCount ||
-        view.revision != streamVoxelView_.revision;
+        view.revision != streamVoxelView_.revision ||
+        view.definitionsRevision != streamVoxelView_.definitionsRevision;
     streamVoxelView_ = view;
     if (changed) {
         ++streamVoxelRevision_;
         if (quiescentCutState_) {
             quiescentCutState_->valid = false;
+        }
+        if (clusterRtxEnabled_) {
+            topLevelBuildPending_ = true;
         }
     }
 }
@@ -815,7 +824,7 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
     const TraversalCheckpoint& checkpoint)
 {
     if (!topLevelBuildPending_) { return {}; }
-    if (streamAssemblyView_.valid() && streamAssemblyView_.slotCount > 0u) {
+    if (activeTlasInstanceCount() > tlasInstanceCapacity_) {
         if (auto r = ensureTlasCapacity(activeTlasInstanceCount()); !r) { return r; }
     }
     if (!instanceBlasBuffer_ || !tlasInstanceBuffer_ || !tlasScratchBuffer_ || !tlas_) {
@@ -877,6 +886,51 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
         streamAssemblyView_.slotCount > 0u) {
         result = cmdBuildAssemblyExpandedInstances(commands);
         if (result) { result = cmdEmitAssemblyTlasInstances(commands); }
+    }
+    if (result && (voxelRayTracing_ != nullptr || streamVoxelView_.valid() ||
+        (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() && voxelRasterizer_ != nullptr))) {
+        if (!voxelRayTracing_) {
+            std::string voxelRtLog;
+            auto voxelRt = std::make_shared<StreamVoxelRayTracing>();
+            result = voxelRt->initialize(*device_, registry_, voxelRtLog);
+            if (!result) {
+                spdlog::error("[MeshletStreamRuntime] StreamVoxelRayTracing initialize failed: {}", voxelRtLog);
+            } else {
+                voxelRayTracing_ = std::move(voxelRt);
+            }
+        }
+        if (result && voxelRayTracing_) {
+            if (auto* recording = RenderFrameContext::from(commands)) {
+                recording->retain(voxelRayTracing_);
+            }
+            const uint32_t asmSlots = (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr)
+                ? streamAssemblyView_.slotCount
+                : 0u;
+            const uint32_t voxelStaticCount = streamVoxelView_.valid() ? streamVoxelView_.instanceCount : 0u;
+            const uint32_t voxelDynamicSlots = (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() &&
+                voxelRasterizer_ != nullptr)
+                ? std::min(streamAssemblyView_.instanceCount, voxelRasterizer_->dynamicInstanceCapacity())
+                : 0u;
+            std::string voxelRtLog;
+            result = voxelRayTracing_->recordBuildAndPublish(commands, {
+                .voxel = streamVoxelView_,
+                .dynamicInstances = voxelRasterizer_ ? voxelRasterizer_->dynamicInstancesBuffer() : nullptr,
+                .voxelStats = voxelRasterizer_ ? voxelRasterizer_->statsBuffer() : nullptr,
+                .dynamicInstanceCapacity = voxelRasterizer_ ? voxelRasterizer_->dynamicInstanceCapacity() : 0u,
+                .tlasDynamicSlotCount = voxelDynamicSlots,
+                .tlasInstances = tlasInstanceBuffer_.get(),
+                .tlasInstancesHandle = tlasInstanceHandle_.valid() ? tlasInstanceHandle_.shaderIndex() : UINT32_MAX,
+                .tlasStaticBaseOffset = asset_.instanceCount() + asmSlots,
+                .tlasDynamicBaseOffset = asset_.instanceCount() + asmSlots + voxelStaticCount,
+                .tlasInstanceMask = kMeshletStreamTLASMaskOpaque | kMeshletStreamTLASMaskCastShadow,
+                .blasHeader = blasHeaderBuffer_.get(),
+                .blasHeaderHandle = blasHeaderHandle_.valid() ? blasHeaderHandle_.shaderIndex() : UINT32_MAX,
+                .streamVoxelRevision = streamVoxelRevision_,
+            }, voxelRtLog);
+            if (!result) {
+                spdlog::error("[MeshletStreamRuntime] StreamVoxelRayTracing build/publish failed: {}", voxelRtLog);
+            }
+        }
     }
     if (!result) { return result; }
     if (checkpoint) { checkpoint("BeforeTlasBuild"); }

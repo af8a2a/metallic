@@ -90,6 +90,7 @@ private:
     uint32_t ringSlot_ = 0u;
     bool hasPreviousFrame_ = false;
     uint64_t uploadRevision_ = 0u;
+    uint64_t definitionsRevision_ = 0u;
 
     std::vector<StreamVoxelCluster> cpuClusters_;
     std::vector<StreamVoxelInstance> cpuInstances_;

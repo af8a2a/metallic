@@ -20,6 +20,8 @@ struct StreamVoxelBindingView {
     uint32_t attributeCount = 0u;
     uint32_t instanceCount = 0u;
     uint64_t revision = 0u;
+    uint64_t definitionsRevision = 0u;
+    const StreamVoxelCluster* cpuClusters = nullptr;
     float boundsMin[3] = {};
     float boundsMax[3] = {};
     bool boundsValid = false;

@@ -2117,6 +2117,8 @@ MeshletStreamRayTracingView MeshletStreamRuntime::rayTracingStreamView(bool hasG
     view.gpuSceneOpaqueClassified = gpuSceneInstanceHandle_.valid();
     view.hasTessellationSidecar = tessellation_ != nullptr;
     view.hasSkinningSidecar = clasSkinning_ != nullptr && streamSkinningView_.valid();
+    view.hasVoxelSidecar = streamVoxelView_.valid() ||
+        (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid());
     view.hasGroomInstance = hasGroomInstance;
     return view;
 }

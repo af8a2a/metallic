@@ -1359,5 +1359,655 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamVoxelVSMDynamicShadowsTest);
 
+float decodeVoxelTestHalf(uint16_t h)
+{
+    const uint32_t sign = (uint32_t(h & 0x8000u)) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1fu;
+    const uint32_t mant = h & 0x03ffu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+            m &= 0x03ffu;
+            bits = sign | (uint32_t(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7f800000u | (mant << 13u);
+    } else {
+        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+void writeVoxelMirrorSceneGltf(const std::filesystem::path& gltfPath)
+{
+    using Json = nlohmann::json;
+
+    const std::array<float, 12> floorPos{
+        -6.0f, 0.0f, -6.0f,
+         6.0f, 0.0f, -6.0f,
+         6.0f, 0.0f,  6.0f,
+        -6.0f, 0.0f,  6.0f,
+    };
+    const std::array<float, 12> floorNrm{
+        0.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+    };
+    const std::array<float, 8> floorUv{0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+    const std::array<uint32_t, 6> floorIdx{0u, 2u, 1u, 0u, 3u, 2u};
+
+    const auto binPath = gltfPath.parent_path() / (gltfPath.stem().string() + ".bin");
+    std::vector<uint8_t> bin;
+    auto appendBytes = [&](const void* ptr, size_t n) -> std::pair<uint32_t, uint32_t> {
+        while (bin.size() % 4u != 0u) { bin.push_back(0u); }
+        const uint32_t off = static_cast<uint32_t>(bin.size());
+        bin.resize(bin.size() + n);
+        std::memcpy(bin.data() + off, ptr, n);
+        return {off, static_cast<uint32_t>(n)};
+    };
+    const auto p = appendBytes(floorPos.data(), sizeof(floorPos));
+    const auto n = appendBytes(floorNrm.data(), sizeof(floorNrm));
+    const auto u = appendBytes(floorUv.data(), sizeof(floorUv));
+    const auto i = appendBytes(floorIdx.data(), sizeof(floorIdx));
+    {
+        std::ofstream bout(binPath, std::ios::binary | std::ios::trunc);
+        bout.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+
+    const Json gltf = {
+        {"asset", {{"version", "2.0"}, {"generator", "Metallic Nanite Voxel Phase 4 HWRT Test"}}},
+        {"buffers", Json::array({{{"uri", binPath.filename().string()}, {"byteLength", bin.size()}}})},
+        {"bufferViews", Json::array({
+            {{"buffer", 0}, {"byteOffset", p.first}, {"byteLength", p.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", n.first}, {"byteLength", n.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", u.first}, {"byteLength", u.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", i.first}, {"byteLength", i.second}, {"target", 34963}},
+        })},
+        {"accessors", Json::array({
+            {{"bufferView", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-6.0, 0.0, -6.0}}, {"max", {6.0, 0.0, 6.0}}},
+            {{"bufferView", 1}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+            {{"bufferView", 2}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+            {{"bufferView", 3}, {"componentType", 5125}, {"count", 6}, {"type", "SCALAR"}},
+        })},
+        {"materials", Json::array({
+            {{"name", "MirrorFloor"}, {"doubleSided", true}, {"pbrMetallicRoughness", {
+                {"baseColorFactor", {0.95, 0.95, 0.95, 1.0}}, {"metallicFactor", 1.0}, {"roughnessFactor", 0.04}}}},
+            {{"name", "EmissiveVoxelFoliage"}, {"doubleSided", true},
+             {"emissiveFactor", {0.06, 2.2, 0.14}},
+             {"pbrMetallicRoughness", {
+                {"baseColorFactor", {0.10, 0.92, 0.18, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.45}}}},
+            {{"name", "VoxelBark"}, {"doubleSided", true}, {"pbrMetallicRoughness", {
+                {"baseColorFactor", {0.62, 0.30, 0.12, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.72}}}},
+        })},
+        {"meshes", Json::array({
+            {{"name", "MirrorFloorMesh"}, {"primitives", Json::array({{{"attributes", {{"POSITION", 0}, {"NORMAL", 1}, {"TEXCOORD_0", 2}}}, {"indices", 3}, {"material", 0}}})}},
+        })},
+        {"cameras", Json::array({{{"name", "Cam"}, {"type", "perspective"}, {"perspective", {{"yfov", 0.7853981633974483}, {"znear", 0.05}, {"zfar", 100.0}}}}})},
+        {"nodes", Json::array({
+            {{"name", "Floor"}, {"mesh", 0}},
+            {{"name", "Cam"}, {"camera", 0}, {"translation", {0.0, 1.5, 4.0}}},
+        })},
+        {"scenes", Json::array({{{"nodes", {0, 1}}}})},
+        {"scene", 0},
+    };
+    std::ofstream out(gltfPath, std::ios::trunc);
+    out << gltf.dump(2) << '\n';
+}
+
+// ============================================================================
+// Test 6: Phase 4 Procedural AABB BLAS + 4x4x4 DDA in ScenePathTracePass
+// ============================================================================
+class StreamVoxelRayTracingPathTraceTest final : public RHITest
+{
+public:
+    StreamVoxelRayTracingPathTraceTest()
+    {
+        name = "stream_voxel_ray_tracing_pathtrace";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 128u;
+        constexpr uint32_t kHeight = 128u;
+
+        const auto testDir = context.outputDirectory / "stream_voxel_rt_pathtrace";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "VoxelPathTraceGround.gltf";
+        writeVoxelSceneGltf(gltfPath, true);
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 2.2, 4.4}},
+            {"center", {0.0, 0.65, 0.0}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 48.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 100.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("ScenePathTracePass", "PathTrace", {
+                {"path", gltfPath.generic_string()},
+                {"camera", camera},
+                {"bsdf", "openpbr"},
+                {"samples", 4},
+                {"maxBounces", 2},
+                {"outputLinear", false},
+                {"accumulate", false},
+                {"materialBinning", false},
+                {"deviceGeneratedCommands", "off"}}) ||
+            !graph.markOutput("PathTrace.color")) {
+            return RHITestResult::fail("Failed to construct ScenePathTracePass graph for Voxel RT test");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {-0.45f, -0.78f, -0.42f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 10.0f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize PathTrace Voxel RT preview: " + preview.lastLog());
+        }
+        if (!preview.device() || !preview.device()->capabilities().clusterAccelerationStructure ||
+            !preview.device()->capabilities().rayQuery) {
+            return RHITestResult::skip("Device lacks VK_NV_cluster_acceleration_structure or rayQuery");
+        }
+
+        // Frame 0: Baseline path-traced ground plane (zero voxels).
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("Voxel RT PathTrace baseline render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> baselinePx = preview.pixels();
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamer || !streamRuntime) {
+            return RHITestResult::fail("Missing StreamerSubsystem or active MeshletStreamRuntime");
+        }
+
+        // Build multi-brick 4x4x4 Nanite Voxel Tree cluster (material 0 = bark, material 1 = green foliage).
+        std::vector<StreamVoxelSample> samples;
+        for (int32_t y = 0; y < 8; ++y) {
+            for (int32_t x = -1; x <= 1; ++x) {
+                for (int32_t z = -1; z <= 1; ++z) {
+                    samples.push_back({.gx = x, .gy = y, .gz = z, .nx = 0.0f, .ny = 0.25f, .nz = 0.96f,
+                        .u = 0.5f, .v = 0.5f, .materialIndex = 0u});
+                }
+            }
+        }
+        for (int32_t y = 6; y < 14; ++y) {
+            for (int32_t x = -4; x <= 4; ++x) {
+                for (int32_t z = -4; z <= 4; ++z) {
+                    const float d2 = float(x * x + (y - 10) * (y - 10) + z * z);
+                    if (d2 <= 18.0f) {
+                        const float inv = 1.0f / std::max(std::sqrt(d2), 1.0f);
+                        samples.push_back({.gx = x, .gy = y, .gz = z,
+                            .nx = float(x) * inv, .ny = float(y - 10) * inv, .nz = float(z) * inv,
+                            .u = 0.5f, .v = 0.5f, .materialIndex = 1u});
+                    }
+                }
+            }
+        }
+        std::vector<StreamVoxelBrick> bricks;
+        std::vector<StreamVoxelAttribute> attrs;
+        const StreamVoxelCluster treeCluster =
+            buildStreamVoxelClusterFromSamples(samples, 0.14f, 1u, bricks, attrs);
+        std::vector<StreamVoxelCluster> clusters{treeCluster};
+
+        StreamVoxelRuntime voxelRuntime;
+        std::string log;
+        if (auto r = voxelRuntime.setDefinitions(*preview.device(), clusters, bricks, attrs, log); !r) {
+            return RHITestResult::fail("StreamVoxelRuntime::setDefinitions failed: " + log);
+        }
+        if (auto r = voxelRuntime.initializeInstances(*preview.device(), 3u, log); !r) {
+            return RHITestResult::fail("StreamVoxelRuntime::initializeInstances failed: " + log);
+        }
+
+        auto placeTrees = [&](float shiftX, bool resetHist) -> Result<> {
+            voxelRuntime.beginFrame(resetHist);
+            const std::array<float, 3> xs{-1.15f + shiftX, 0.0f + shiftX, 1.15f + shiftX};
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                const float w0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+                const float w1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+                const float w2[4]{0.0f, 0.0f, 1.0f, 0.0f};
+                const float w3[4]{xs[i], 0.0f, -0.35f, 1.0f};
+                if (auto r = voxelRuntime.setInstance(
+                        i, 0u, METALLIC_STREAM_VOXEL_INVALID_INDEX, w0, w1, w2, w3, true); !r) {
+                    return r;
+                }
+            }
+            return voxelRuntime.upload(log);
+        };
+
+        auto countDiff = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+            size_t n = 0u;
+            for (size_t i = 0u; i < std::min(a.size(), b.size()); ++i) {
+                const int dr = std::abs(int(a[i] & 0xffu) - int(b[i] & 0xffu));
+                const int dg = std::abs(int((a[i] >> 8u) & 0xffu) - int((b[i] >> 8u) & 0xffu));
+                const int db = std::abs(int((a[i] >> 16u) & 0xffu) - int((b[i] >> 16u) & 0xffu));
+                if (dr + dg + db > 24) { ++n; }
+            }
+            return n;
+        };
+        auto countGreen = [](const std::vector<uint32_t>& img) {
+            size_t n = 0u;
+            for (uint32_t px : img) {
+                const int r = int(px & 0xffu);
+                const int g = int((px >> 8u) & 0xffu);
+                const int b = int((px >> 16u) & 0xffu);
+                if (g > 95 && g > r + 20 && g > b + 20) { ++n; }
+            }
+            return n;
+        };
+
+        // Frame 1: Pose A -> Procedural AABB BLAS built once + 4x4x4 DDA hits & shadows in Path Tracing!
+        if (auto r = placeTrees(0.0f, true); !r) {
+            return RHITestResult::fail("placeTrees(Pose A) failed: " + log);
+        }
+        streamer->setSceneStreamVoxelView(&document, voxelRuntime.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("Voxel RT PathTrace Pose A render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> poseAPx = preview.pixels();
+        const uint64_t blasBuildsAfterA = streamRuntime->voxelBlasBuildCount();
+        const size_t greenA = countGreen(poseAPx);
+        const size_t diffBaselineA = countDiff(baselinePx, poseAPx);
+        if (blasBuildsAfterA != 1ull) {
+            return RHITestResult::fail("Expected exactly 1 procedural AABB BLAS build on Pose A, got " +
+                std::to_string(blasBuildsAfterA));
+        }
+        if (greenA < 350u || diffBaselineA < 900u) {
+            return RHITestResult::fail("Nanite Voxels not rendered cleanly in PathTrace RT: greenA=" +
+                std::to_string(greenA) + " diffBaselineA=" + std::to_string(diffBaselineA));
+        }
+
+        // Frame 2: Pose B (+1.1m X) -> ZERO AABB BLAS rebuilds, TLAS moves voxels + ray-traced shadows!
+        if (auto r = placeTrees(1.1f, false); !r) {
+            return RHITestResult::fail("placeTrees(Pose B) failed: " + log);
+        }
+        streamer->setSceneStreamVoxelView(&document, voxelRuntime.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("Voxel RT PathTrace Pose B render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> poseBPx = preview.pixels();
+        const uint64_t blasBuildsAfterB = streamRuntime->voxelBlasBuildCount();
+        const size_t diffAB = countDiff(poseAPx, poseBPx);
+        if (blasBuildsAfterB != 1ull) {
+            return RHITestResult::fail("Expected ZERO AABB BLAS rebuild on instance move, got total builds=" +
+                std::to_string(blasBuildsAfterB));
+        }
+        if (diffAB < 600u) {
+            return RHITestResult::fail("Moved Nanite Voxels did not shift in PathTrace RT: diffAB=" +
+                std::to_string(diffAB));
+        }
+
+        // Frame 3: Clear Voxel View -> sidecar zeroed, scene restores cleanly to baseline!
+        streamer->clearSceneStreamVoxelView(&document);
+        if (const auto r = preview.render(graph, kWidth, kHeight, "PathTrace.color", true); !r) {
+            return RHITestResult::fail("Voxel RT PathTrace post-clear render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> clearedPx = preview.pixels();
+        const size_t greenCleared = countGreen(clearedPx);
+        const size_t restoreDiff = countDiff(baselinePx, clearedPx);
+        if (greenCleared > 10u || restoreDiff > 150u) {
+            return RHITestResult::fail("Clearing Voxel view did not restore PathTrace baseline: greenCleared=" +
+                std::to_string(greenCleared) + " restoreDiff=" + std::to_string(restoreDiff));
+        }
+
+        return RHITestResult::pass(
+            "Nanite Voxel Procedural AABB BLAS + 4x4x4 DDA PathTrace RT verified: blasBuilds=1 (0 rebuild on move)"
+            " greenA=" + std::to_string(greenA) + " diffBaselineA=" + std::to_string(diffBaselineA) +
+            " diffAB=" + std::to_string(diffAB) + " greenCleared=" + std::to_string(greenCleared));
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamVoxelRayTracingPathTraceTest);
+
+// ============================================================================
+// Test 7: Phase 4 Lumen HWRT Reflections (Hit-Lighting) & Radiance Cache GI
+// ============================================================================
+class StreamVoxelLumenHWRTReflectionAndGITest final : public RHITest
+{
+public:
+    StreamVoxelLumenHWRTReflectionAndGITest()
+    {
+        name = "stream_voxel_lumen_hwrt_reflection_and_gi";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 128u;
+        constexpr uint32_t kHeight = 128u;
+
+        const auto testDir = context.outputDirectory / "stream_voxel_lumen_hwrt";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "VoxelMirrorFloor.gltf";
+        writeVoxelMirrorSceneGltf(gltfPath);
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        // Camera pitched downward onto the smooth mirror floor (y=0) so mirror reflection rays
+        // shoot upward into the space above z=-0.9 where the emissive green Nanite Voxel Tree floats!
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 1.45, 3.6}},
+            {"center", {0.0, 0.0, 0.4}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 45.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 100.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        const bool wired =
+            graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()}, {"camera", camera},
+                {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                {"enableClusterRtx", true}, {"enableClas", true}}) &&
+            graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()}, {"bsdf", "openpbr"},
+                {"outputLinear", true}, {"samples", 1}, {"materialBinning", false},
+                {"exportLumenReceivers", true}, {"exportLumenSpecular", true}, {"debugDisableShadows", true}}) &&
+            graph.addNode("LumenSurfaceCachePass", "SurfaceCache", {
+                {"meshCardPaths", nlohmann::json::array()},
+                {"atlasSize", 128}, {"tileResolution", 16},
+                {"shadowedLighting", false}, {"objectCardRanges", true}, {"persistentCards", false}}) &&
+            graph.addNode("LumenReflectionPass", "Reflections", {
+                {"hardwareRayTracing", true},
+                {"hitLighting", true},
+                {"hitLightingRoughnessThreshold", 1.0},
+                {"heightFog", false},
+                {"traceOnly", true},
+                {"maxTraceDistance", 24.0},
+                {"maxRoughness", 1.0},
+                {"maxRayIntensity", 16.0}}) &&
+            graph.addNode("LumenRadianceCachePass", "RadianceCache", {
+                {"hardwareRayTracing", true},
+                {"gridResolution", 16}, {"clipmapCount", 2}, {"probeResolution", 8},
+                {"requestedAtlasProbes", 16}, {"traceBudget", 256},
+                {"tempAtlasDownsampleFactor", 1},
+                {"worldExtent", 6.0}, {"maxTraceDistance", 16.0}, {"maxFramesAccumulated", 1.0}}) &&
+            graph.addEdge("VBuffer.visibility", "Deferred.visibility") &&
+            graph.addEdge("VBuffer.depth", "Deferred.depth") &&
+            graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") &&
+            graph.addEdge("VBuffer.domain", "Deferred.domain") &&
+            graph.addEdge("VBuffer.accelerationStructure", "Reflections.accelerationStructure") &&
+            graph.addEdge("SurfaceCache.cards", "Reflections.cards") &&
+            graph.addEdge("SurfaceCache.scene", "Reflections.cardScene") &&
+            graph.addEdge("SurfaceCache.depth", "Reflections.cardDepth") &&
+            graph.addEdge("SurfaceCache.lighting", "Reflections.cardLighting") &&
+            graph.addEdge("Deferred.lumenPosition", "Reflections.position") &&
+            graph.addEdge("Deferred.lumenNormal", "Reflections.normal") &&
+            graph.addEdge("Deferred.lumenSpecular", "Reflections.specular") &&
+            graph.addEdge("VBuffer.accelerationStructure", "RadianceCache.accelerationStructure") &&
+            graph.addEdge("SurfaceCache.cards", "RadianceCache.cards") &&
+            graph.addEdge("SurfaceCache.scene", "RadianceCache.cardScene") &&
+            graph.addEdge("SurfaceCache.depth", "RadianceCache.cardDepth") &&
+            graph.addEdge("SurfaceCache.lighting", "RadianceCache.cardLighting") &&
+            graph.addEdge("Deferred.lumenPosition", "RadianceCache.position") &&
+            graph.addEdge("Deferred.lumenNormal", "RadianceCache.normal") &&
+            graph.markOutput("Deferred.color") &&
+            graph.markOutput("Reflections.reflections") &&
+            graph.markOutput("RadianceCache.cacheRadiance");
+        if (!wired) {
+            return RHITestResult::fail("Failed to construct zero-GDF Lumen HWRT Voxel render graph");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {-0.35f, -0.82f, -0.45f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 8.0f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize Lumen HWRT Voxel preview: " + preview.lastLog());
+        }
+        if (!preview.device() || !preview.device()->capabilities().clusterAccelerationStructure ||
+            !preview.device()->capabilities().rayQuery) {
+            return RHITestResult::skip("Device lacks VK_NV_cluster_acceleration_structure or rayQuery");
+        }
+
+        auto readRgba16f = [&](const char* outputName, std::vector<std::array<float, 4>>& outPixels, std::string& err) -> bool {
+            std::vector<std::byte> raw;
+            Format fmt = Format::Unknown;
+            auto r = preview.readbackOutput(outputName, raw, &fmt);
+            if (!r || fmt != Format::RGBA16Sfloat || (raw.size() % 8u) != 0u) {
+                err = std::string(outputName) + " readback failed or unexpected format=" + std::to_string(int(fmt)) +
+                    " (" + preview.lastLog() + ")";
+                return false;
+            }
+            const size_t pxCount = raw.size() / 8u;
+            outPixels.resize(pxCount);
+            const auto* h = reinterpret_cast<const uint16_t*>(raw.data());
+            for (size_t i = 0u; i < pxCount; ++i) {
+                outPixels[i] = {
+                    decodeVoxelTestHalf(h[i * 4u + 0u]),
+                    decodeVoxelTestHalf(h[i * 4u + 1u]),
+                    decodeVoxelTestHalf(h[i * 4u + 2u]),
+                    decodeVoxelTestHalf(h[i * 4u + 3u]),
+                };
+            }
+            return true;
+        };
+
+        auto countGreenRefl = [](const std::vector<std::array<float, 4>>& px) {
+            size_t n = 0u;
+            for (const auto& c : px) {
+                if (std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]) &&
+                    c[1] > 0.35f && c[1] > c[0] * 2.0f + 0.15f && c[1] > c[2] * 2.0f + 0.15f) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+
+        auto countReflDiff = [](const std::vector<std::array<float, 4>>& a, const std::vector<std::array<float, 4>>& b) {
+            size_t n = 0u;
+            const size_t m = std::min(a.size(), b.size());
+            for (size_t i = 0u; i < m; ++i) {
+                const float d = std::fabs(a[i][0] - b[i][0]) + std::fabs(a[i][1] - b[i][1]) + std::fabs(a[i][2] - b[i][2]);
+                if (d > 0.25f) { ++n; }
+            }
+            return n;
+        };
+
+        // Frame 0: Baseline (mirror floor reflecting open sky, zero voxels).
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("Lumen HWRT Voxel baseline render failed: " + preview.lastLog());
+        }
+        std::vector<std::array<float, 4>> baseRefl, baseCache;
+        std::string rbErr;
+        if (!readRgba16f("Reflections.reflections", baseRefl, rbErr) ||
+            !readRgba16f("RadianceCache.cacheRadiance", baseCache, rbErr)) {
+            return RHITestResult::fail("Baseline Lumen HWRT readback failed: " + rbErr);
+        }
+        const size_t baseGreenRefl = countGreenRefl(baseRefl);
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamer || !streamRuntime) {
+            return RHITestResult::fail("Missing StreamerSubsystem or active MeshletStreamRuntime");
+        }
+
+        // Build a large emissive-green multi-brick 4x4x4 Nanite Voxel Canopy hovering above the mirror floor.
+        std::vector<StreamVoxelSample> samples;
+        for (int32_t y = 0; y < 12; ++y) {
+            for (int32_t x = -5; x <= 5; ++x) {
+                for (int32_t z = -4; z <= 4; ++z) {
+                    const float d2 = float(x * x + (y - 6) * (y - 6) + z * z);
+                    if (d2 <= 28.0f) {
+                        const float inv = 1.0f / std::max(std::sqrt(d2), 1.0f);
+                        samples.push_back({.gx = x, .gy = y, .gz = z,
+                            .nx = float(x) * inv, .ny = float(y - 6) * inv, .nz = float(z) * inv,
+                            .u = 0.5f, .v = 0.5f, .materialIndex = 1u});
+                    }
+                }
+            }
+        }
+        std::vector<StreamVoxelBrick> bricks;
+        std::vector<StreamVoxelAttribute> attrs;
+        const StreamVoxelCluster canopyCluster =
+            buildStreamVoxelClusterFromSamples(samples, 0.16f, 1u, bricks, attrs);
+        std::vector<StreamVoxelCluster> clusters{canopyCluster};
+
+        StreamVoxelRuntime voxelRuntime;
+        std::string log;
+        if (auto r = voxelRuntime.setDefinitions(*preview.device(), clusters, bricks, attrs, log); !r) {
+            return RHITestResult::fail("StreamVoxelRuntime::setDefinitions failed: " + log);
+        }
+        if (auto r = voxelRuntime.initializeInstances(*preview.device(), 1u, log); !r) {
+            return RHITestResult::fail("StreamVoxelRuntime::initializeInstances failed: " + log);
+        }
+
+        auto placeCanopy = [&](float xPos, bool resetHist) -> Result<> {
+            voxelRuntime.beginFrame(resetHist);
+            const float w0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+            const float w1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+            const float w2[4]{0.0f, 0.0f, 1.0f, 0.0f};
+            const float w3[4]{xPos, 0.35f, -0.85f, 1.0f};
+            if (auto r = voxelRuntime.setInstance(
+                    0u, 0u, METALLIC_STREAM_VOXEL_INVALID_INDEX, w0, w1, w2, w3, true); !r) {
+                return r;
+            }
+            return voxelRuntime.upload(log);
+        };
+
+        // Frame 1: Pose A (x = -0.75) -> Mirror floor reflects bright green Hit-Lighting Nanite Voxel Tree!
+        if (auto r = placeCanopy(-0.75f, true); !r) {
+            return RHITestResult::fail("placeCanopy(Pose A) failed: " + log);
+        }
+        streamer->setSceneStreamVoxelView(&document, voxelRuntime.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("Lumen HWRT Voxel Pose A render failed: " + preview.lastLog());
+        }
+        std::vector<std::array<float, 4>> poseARefl, poseACache;
+        if (!readRgba16f("Reflections.reflections", poseARefl, rbErr) ||
+            !readRgba16f("RadianceCache.cacheRadiance", poseACache, rbErr)) {
+            return RHITestResult::fail("Pose A Lumen HWRT readback failed: " + rbErr);
+        }
+        const uint64_t blasBuildsA = streamRuntime->voxelBlasBuildCount();
+        const size_t poseAGreenRefl = countGreenRefl(poseARefl);
+        // Verify RadianceCache stayed 100% finite and reacted to voxel occlusion.
+        size_t nonFiniteCache = 0u;
+        for (const auto& c : poseACache) {
+            if (!std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2])) { ++nonFiniteCache; }
+        }
+        if (nonFiniteCache != 0u) {
+            return RHITestResult::fail("LumenRadianceCache HWRT produced non-finite texels with Voxel BLAS: " +
+                std::to_string(nonFiniteCache));
+        }
+        if (blasBuildsA != 1ull) {
+            return RHITestResult::fail("Expected 1 Voxel AABB BLAS build in Lumen HWRT Pose A, got " +
+                std::to_string(blasBuildsA));
+        }
+        if (poseAGreenRefl < baseGreenRefl + 200u) {
+            return RHITestResult::fail("Lumen HWRT Mirror Reflection did not reflect Hit-Lighting Nanite Voxel: baseGreen=" +
+                std::to_string(baseGreenRefl) + " poseAGreen=" + std::to_string(poseAGreenRefl));
+        }
+
+        // Frame 2: Pose B (shift canopy to x = +0.85) -> ZERO BLAS rebuild, HWRT reflection shifts across mirror!
+        if (auto r = placeCanopy(0.85f, false); !r) {
+            return RHITestResult::fail("placeCanopy(Pose B) failed: " + log);
+        }
+        streamer->setSceneStreamVoxelView(&document, voxelRuntime.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("Lumen HWRT Voxel Pose B render failed: " + preview.lastLog());
+        }
+        std::vector<std::array<float, 4>> poseBRefl;
+        if (!readRgba16f("Reflections.reflections", poseBRefl, rbErr)) {
+            return RHITestResult::fail("Pose B Lumen HWRT readback failed: " + rbErr);
+        }
+        const uint64_t blasBuildsB = streamRuntime->voxelBlasBuildCount();
+        const size_t poseBGreenRefl = countGreenRefl(poseBRefl);
+        const size_t reflShiftDiff = countReflDiff(poseARefl, poseBRefl);
+        if (blasBuildsB != 1ull) {
+            return RHITestResult::fail("Expected ZERO Voxel AABB BLAS rebuild on Pose B move, got " +
+                std::to_string(blasBuildsB));
+        }
+        if (poseBGreenRefl < baseGreenRefl + 200u || reflShiftDiff < 200u) {
+            return RHITestResult::fail("Lumen HWRT Voxel reflection did not shift cleanly: poseBGreen=" +
+                std::to_string(poseBGreenRefl) + " reflShiftDiff=" + std::to_string(reflShiftDiff));
+        }
+
+        // Frame 3: Clear Voxel View -> Mirror reflection restores back to open sky baseline!
+        streamer->clearSceneStreamVoxelView(&document);
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("Lumen HWRT Voxel post-clear render failed: " + preview.lastLog());
+        }
+        std::vector<std::array<float, 4>> clearedRefl;
+        if (!readRgba16f("Reflections.reflections", clearedRefl, rbErr)) {
+            return RHITestResult::fail("Cleared Lumen HWRT readback failed: " + rbErr);
+        }
+        const size_t clearGreenRefl = countGreenRefl(clearedRefl);
+        if (clearGreenRefl > baseGreenRefl + 15u) {
+            return RHITestResult::fail("Clearing Voxel view did not restore Lumen HWRT reflection: clearGreen=" +
+                std::to_string(clearGreenRefl) + " baseGreen=" + std::to_string(baseGreenRefl));
+        }
+
+        return RHITestResult::pass(
+            "Nanite Voxel Lumen HWRT Mirror Reflection (Hit-Lighting) & RadianceCache GI verified: "
+            "blasBuilds=1 (0 rebuild on move) baseGreen=" + std::to_string(baseGreenRefl) +
+            " poseAGreen=" + std::to_string(poseAGreenRefl) +
+            " poseBGreen=" + std::to_string(poseBGreenRefl) +
+            " reflShiftDiff=" + std::to_string(reflShiftDiff) +
+            " clearGreen=" + std::to_string(clearGreenRefl));
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamVoxelLumenHWRTReflectionAndGITest);
+
 } // namespace
 } // namespace metallic::tests

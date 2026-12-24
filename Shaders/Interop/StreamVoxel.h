@@ -29,6 +29,15 @@ namespace metallic::render {
 // instead of the static/explicit StreamVoxelRuntime instance buffer.
 #define METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT 0x80000000u
 
+// TLAS 24-bit instanceCustomIndex encoding for Nanite Voxel Procedural AABB BLAS instances:
+//   Bit 23 (0x00800000u): reserved for Groom Curve BLAS (kGroomRayInstanceIdBit)
+//   Bit 22 (0x00400000u): Nanite Voxel Procedural AABB BLAS instance
+//   Bit 21 (0x00200000u): 0 = static StreamVoxelInstance[], 1 = dynamic Assembly proxy StreamVoxelInstance[]
+//   Bits [0..20]:         voxelInstanceIndex (up to 2,097,151 instances per bank)
+#define METALLIC_STREAM_VOXEL_RAY_INSTANCE_BIT 0x00400000u
+#define METALLIC_STREAM_VOXEL_RAY_DYNAMIC_BIT  0x00200000u
+#define METALLIC_STREAM_VOXEL_RAY_INDEX_MASK   0x001fffffu
+
 // 20 B UE6-aligned 4x4x4 64-bit Occupancy Brick (mirrors NaniteDataDecode.ush::FBrick).
 // Bit index within 4x4x4: bit = x + y * 4 + z * 16 (0..63).
 // reverseBrickBits stores bit (63 - bit) so UE6 MSB single-shift test works identically.
@@ -189,6 +198,59 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVSMShadowPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved3;
 };
 
+// 80 B BDA sidecar published into blasHeader[METALLIC_STREAM_BLAS_VOXEL_ADDRESS_WORD..+1].
+// Consumed by LumenHardwareRayTracing.slang and StreamSceneRayQuery.slang during
+// CANDIDATE_PROCEDURAL_PRIMITIVE 4x4x4 DDA intersection & voxel attribute decoding.
+METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRayGeometry
+{
+    METALLIC_STREAM_VOXEL_PUBLIC uint64_t clusters;
+    METALLIC_STREAM_VOXEL_PUBLIC uint64_t bricks;
+    METALLIC_STREAM_VOXEL_PUBLIC uint64_t attributes;
+    METALLIC_STREAM_VOXEL_PUBLIC uint64_t staticInstances;
+    METALLIC_STREAM_VOXEL_PUBLIC uint64_t dynamicInstances;
+    METALLIC_STREAM_VOXEL_PUBLIC uint64_t voxelStats;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t clusterCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t brickCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t attributeCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t staticInstanceCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t dynamicInstanceCapacity;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t revisionLow;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t revisionHigh;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t flags; // bit 0 = enabled
+};
+
+// 112 B push-constant packet for StreamVoxelRayTracing.slang (AABB build, TLAS emit, sidecar publish).
+METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRayBuildPush
+{
+    METALLIC_STREAM_VOXEL_PUBLIC uint64_t sidecarAddress;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t clustersBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t bricksBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t instancesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t dynamicInstancesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t voxelStatsBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t clusterBlasAddressesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t aabbsOutBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t tlasInstancesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t blasHeaderBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t clusterCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t brickCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t staticInstanceCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t dynamicInstanceCapacity;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t tlasStaticBaseOffset;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t tlasDynamicBaseOffset;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t tlasDynamicSlotCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t tlasInstanceMask;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t phase; // 0 = build AABBs, 1 = emit static TLAS, 2 = emit dynamic TLAS, 3 = publish sidecar
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t enabled;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t bumpSemanticChange;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved1;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved2;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved3;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved4;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved5;
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(StreamVoxelBrick) == 20);
 static_assert(sizeof(StreamVoxelCluster) == 48);
@@ -199,6 +261,8 @@ static_assert(sizeof(StreamVoxelRasterStats) == 32);
 static_assert(sizeof(StreamVoxelRasterPush) == 112);
 static_assert(sizeof(StreamVoxelVSMQuad) == 48);
 static_assert(sizeof(StreamVoxelVSMShadowPush) == 112);
+static_assert(sizeof(StreamVoxelRayGeometry) == 80);
+static_assert(sizeof(StreamVoxelRayBuildPush) == 112);
 } // namespace metallic::render
 #endif
 #undef METALLIC_STREAM_VOXEL_PUBLIC

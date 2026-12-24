@@ -258,6 +258,7 @@ Result<> StreamVoxelRuntime::setDefinitions(
     clusterCount_ = static_cast<uint32_t>(clusters.size());
     brickCount_ = static_cast<uint32_t>(bricks.size());
     attributeCount_ = static_cast<uint32_t>(attributes.size());
+    ++definitionsRevision_;
     ++uploadRevision_;
     return {};
 }
@@ -446,6 +447,8 @@ StreamVoxelBindingView StreamVoxelRuntime::bindingView() const
         .attributeCount = attributeCount_,
         .instanceCount = activeInstanceCount_,
         .revision = uploadRevision_,
+        .definitionsRevision = definitionsRevision_,
+        .cpuClusters = cpuClusters_.empty() ? nullptr : cpuClusters_.data(),
         .boundsMin = {boundsMin_[0], boundsMin_[1], boundsMin_[2]},
         .boundsMax = {boundsMax_[0], boundsMax_[1], boundsMax_[2]},
         .boundsValid = boundsValid_,
@@ -466,6 +469,7 @@ void StreamVoxelRuntime::clear()
     ringSlot_ = 0u;
     hasPreviousFrame_ = false;
     uploadRevision_ = 0u;
+    definitionsRevision_ = 0u;
     cpuClusters_.clear();
     cpuInstances_.clear();
     hadPreviousMask_.clear();

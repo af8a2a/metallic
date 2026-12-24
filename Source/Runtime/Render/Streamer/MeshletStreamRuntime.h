@@ -21,6 +21,7 @@
 #include "Runtime/Render/Streamer/StreamAssemblyExpander.h"
 #include "Runtime/Render/Streamer/StreamAssemblyRayShadow.h"
 #include "Runtime/Render/Streamer/StreamVoxelRasterizer.h"
+#include "Runtime/Render/Streamer/StreamVoxelRayTracing.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/MeshletStreamResidency.h"
 #include "Runtime/Render/Streamer/MeshletStreamPrefetch.h"
@@ -335,6 +336,10 @@ struct MeshletStreamGPUBLASHeader {
     uint32_t skinGeometryAddressHigh = 0;
     uint32_t skinClusterCount = 0;
     uint32_t skinInstanceCount = 0;
+    uint32_t voxelGeometryAddressLow = 0;
+    uint32_t voxelGeometryAddressHigh = 0;
+    uint32_t voxelInstanceCount = 0;
+    uint32_t voxelBrickCount = 0;
 };
 
 struct MeshletStreamGPUInstanceBLAS {
@@ -611,6 +616,7 @@ struct MeshletStreamRayTracingView {
     bool gpuSceneOpaqueClassified = false;
     bool hasTessellationSidecar = false;
     bool hasSkinningSidecar = false;
+    bool hasVoxelSidecar = false;
     bool hasGroomInstance = false;
 
     bool valid() const
@@ -670,7 +676,7 @@ static_assert(sizeof(MeshletStreamGPUNode) == 48);
 static_assert(sizeof(MeshletStreamGPUDrawIndirect) == 12);
 static_assert(sizeof(MeshletStreamGPUTraversalHeader) == 32);
 static_assert(sizeof(MeshletStreamGPUTraversalWorkItem) == 16);
-static_assert(sizeof(MeshletStreamGPUBLASHeader) == 160);
+static_assert(sizeof(MeshletStreamGPUBLASHeader) == 176);
 static_assert(offsetof(MeshletStreamGPUBLASHeader, semanticChangeCount) ==
     METALLIC_STREAM_BLAS_SEMANTIC_CHANGE_WORD * sizeof(uint32_t));
 static_assert(sizeof(MeshletStreamGPUInstanceBLAS) == 64);
@@ -1011,6 +1017,10 @@ public:
     {
         return voxelRasterizer_ ? voxelRasterizer_->statsBuffer() : nullptr;
     }
+    uint64_t voxelBlasBuildCount() const
+    {
+        return voxelRayTracing_ ? voxelRayTracing_->blasBuildCount() : 0ull;
+    }
     Result<> cmdRasterizeVoxels(
         CommandBuffer& commandBuffer,
         Buffer& pixelBuffer,
@@ -1247,6 +1257,7 @@ private:
     std::shared_ptr<StreamAssemblyExpander> assemblyExpander_;
     std::shared_ptr<StreamAssemblyRayShadow> assemblyRayShadow_;
     std::shared_ptr<StreamVoxelRasterizer> voxelRasterizer_;
+    std::shared_ptr<StreamVoxelRayTracing> voxelRayTracing_;
     uint32_t tlasInstanceCapacity_ = 0;
     std::vector<std::unique_ptr<Buffer>> retiredTlasBuffers_;
     std::vector<std::unique_ptr<RayTracingAccelerationStructure>> retiredTlas_;

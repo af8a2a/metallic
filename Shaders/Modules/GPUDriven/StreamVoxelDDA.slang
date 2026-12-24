@@ -12,6 +12,9 @@ public static const uint kStreamVoxelInvalidIndex  = METALLIC_STREAM_VOXEL_INVAL
 public static const uint kStreamVoxelInstFlagVisible = METALLIC_STREAM_VOXEL_INST_FLAG_VISIBLE;
 public static const uint kStreamVoxelInstFlagAssemblyProxy = METALLIC_STREAM_VOXEL_INST_FLAG_ASSEMBLY_PROXY;
 public static const uint kStreamVoxelDynamicInstBit = METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT;
+public static const uint kStreamVoxelRayInstanceIdBit = METALLIC_STREAM_VOXEL_RAY_INSTANCE_BIT;
+public static const uint kStreamVoxelRayDynamicBit    = METALLIC_STREAM_VOXEL_RAY_DYNAMIC_BIT;
+public static const uint kStreamVoxelRayIndexMask     = METALLIC_STREAM_VOXEL_RAY_INDEX_MASK;
 
 // ============================================================================
 // UE6 Nanite Voxels: 4x4x4 64-bit Brick Decode & Branchless DDA (Voxel.ush)
@@ -205,6 +208,207 @@ public bool streamVoxelTraceBrickDDA(
         tNext.z += bZ ? tDelta.z : 0.0;
     }
     return false;
+}
+
+// RayQuery-bounded 4x4x4 Brick DDA in Brick-local voxel coordinates [0, brickMax].
+// Clamps traversal strictly to [rayTMin, rayTMax) so procedural RayQuery hits never
+// self-intersect below TMin or overwrite a closer committed hit above rayTMax.
+public bool streamVoxelTraceBrickDDARange(
+    float3 rayOrigin,
+    float3 rayDir,
+    uint2 reverseBrickBits,
+    uint3 brickMax,
+    float rayTMin,
+    float rayTMax,
+    out uint outVoxelIndex,
+    out float outHitT)
+{
+    outVoxelIndex = 0u;
+    outHitT = rayTMax;
+    if (!(rayTMax > rayTMin)) {
+        return false;
+    }
+
+    const float eps = 1e-7;
+    float3 safeDir = float3(
+        abs(rayDir.x) < eps ? (rayDir.x >= 0.0 ? eps : -eps) : rayDir.x,
+        abs(rayDir.y) < eps ? (rayDir.y >= 0.0 ? eps : -eps) : rayDir.y,
+        abs(rayDir.z) < eps ? (rayDir.z >= 0.0 ? eps : -eps) : rayDir.z);
+    float3 invDir = 1.0 / safeDir;
+
+    float2 boxInterval = streamVoxelIntersectBox(rayOrigin, invDir, float3(0.0), float3(brickMax));
+    float tEnter = max(boxInterval.x, rayTMin);
+    float tExit = min(boxInterval.y, rayTMax);
+    if (tEnter >= tExit) {
+        return false;
+    }
+
+    // Small inward nudge inside brick bounds avoids boundary floor() snap out-of-range.
+    float stepEps = min(1e-4 / max(length(safeDir), 1e-4), 0.25 * (tExit - tEnter));
+    float tCurr = tEnter + stepEps;
+    float3 pos = rayOrigin + safeDir * tCurr;
+    int3 voxel = clamp(int3(floor(pos)), int3(0, 0, 0), int3(brickMax) - int3(1, 1, 1));
+    int3 stepDir = int3(
+        safeDir.x >= 0.0 ? 1 : -1,
+        safeDir.y >= 0.0 ? 1 : -1,
+        safeDir.z >= 0.0 ? 1 : -1);
+    int3 indexStep = int3(stepDir.x, stepDir.y * 4, stepDir.z * 16);
+    uint voxelIdx = uint(voxel.x + voxel.y * 4 + voxel.z * 16);
+
+    float3 nextBound = float3(voxel) + float3(
+        safeDir.x >= 0.0 ? 1.0 : 0.0,
+        safeDir.y >= 0.0 ? 1.0 : 0.0,
+        safeDir.z >= 0.0 ? 1.0 : 0.0);
+    float3 tNext = (nextBound - rayOrigin) * invDir;
+    float3 tDelta = abs(invDir);
+
+    [unroll]
+    for (uint iter = 0u; iter < 10u; ++iter) {
+        uint word = voxelIdx < 32u ? reverseBrickBits.y : reverseBrickBits.x;
+        int hitSign = int(word << (voxelIdx & 31u));
+        if (hitSign < 0) {
+            float tNextMin = min(tNext.x, min(tNext.y, tNext.z));
+            float hitT = iter == 0u ? tEnter : tCurr;
+            hitT = clamp(hitT, rayTMin, min(tNextMin, tExit));
+            if (hitT < rayTMax) {
+                outVoxelIndex = voxelIdx;
+                outHitT = hitT;
+                return true;
+            }
+            return false;
+        }
+
+        float tStep = min(tNext.x, min(tNext.y, tNext.z));
+        bool bX = tNext.x <= min(tNext.y, tNext.z);
+        bool bY = !bX && (tNext.y <= tNext.z);
+        bool bZ = !bX && !bY;
+
+        tCurr = tStep;
+        if (tCurr >= tExit) {
+            break;
+        }
+        voxel.x += bX ? stepDir.x : 0;
+        voxel.y += bY ? stepDir.y : 0;
+        voxel.z += bZ ? stepDir.z : 0;
+        if (voxel.x < 0 || voxel.y < 0 || voxel.z < 0 ||
+            voxel.x >= int(brickMax.x) || voxel.y >= int(brickMax.y) || voxel.z >= int(brickMax.z)) {
+            break;
+        }
+        voxelIdx = uint(int(voxelIdx) + (bX ? indexStep.x : (bY ? indexStep.y : indexStep.z)));
+        tNext.x += bX ? tDelta.x : 0.0;
+        tNext.y += bY ? tDelta.y : 0.0;
+        tNext.z += bZ ? tDelta.z : 0.0;
+    }
+    return false;
+}
+
+// Loads a static or dynamic StreamVoxelInstance from a StreamVoxelRayGeometry BDA sidecar.
+public bool streamVoxelLoadRayInstanceBDA(
+    StreamVoxelRayGeometry geom,
+    uint rayInstanceId,
+    out StreamVoxelInstance outInst)
+{
+    outInst = (StreamVoxelInstance)0;
+    if ((geom.flags & 1u) == 0u || geom.clusters == 0u || geom.bricks == 0u) {
+        return false;
+    }
+    bool isDynamic = (rayInstanceId & kStreamVoxelRayDynamicBit) != 0u;
+    uint instIdx = rayInstanceId & kStreamVoxelRayIndexMask;
+    if (isDynamic) {
+        if (geom.dynamicInstances == 0u || instIdx >= geom.dynamicInstanceCapacity) {
+            return false;
+        }
+        outInst = ((StreamVoxelInstance*)geom.dynamicInstances)[instIdx];
+    } else {
+        if (geom.staticInstances == 0u || instIdx >= geom.staticInstanceCount) {
+            return false;
+        }
+        outInst = ((StreamVoxelInstance*)geom.staticInstances)[instIdx];
+    }
+    return (outInst.flags & kStreamVoxelInstFlagVisible) != 0u && outInst.clusterIndex < geom.clusterCount;
+}
+
+// Evaluates exact 4x4x4 Brick DDA for a CANDIDATE_PROCEDURAL_PRIMITIVE RayQuery hit
+// using the hardware object-space ray (CandidateObjectRayOrigin/Direction).
+public bool streamVoxelIntersectCandidateBDA(
+    StreamVoxelRayGeometry geom,
+    uint candidateInstanceId,
+    uint localBrickIndex,
+    float3 objRayOrigin,
+    float3 objRayDir,
+    float tMin,
+    float tMax,
+    out uint outVoxelLocalIndex,
+    out float outHitT)
+{
+    outVoxelLocalIndex = 0u;
+    outHitT = tMax;
+    StreamVoxelInstance inst;
+    if (!streamVoxelLoadRayInstanceBDA(geom, candidateInstanceId, inst)) {
+        return false;
+    }
+    StreamVoxelCluster cluster = ((StreamVoxelCluster*)geom.clusters)[inst.clusterIndex];
+    if (localBrickIndex >= cluster.brickCount || cluster.voxelSize <= 0.0) {
+        return false;
+    }
+    uint brickIdx = cluster.brickOffset + localBrickIndex;
+    if (brickIdx >= geom.brickCount) {
+        return false;
+    }
+    StreamVoxelBrick rawBrick = ((StreamVoxelBrick*)geom.bricks)[brickIdx];
+    if ((rawBrick.reverseBrickBitsLo | rawBrick.reverseBrickBitsHi) == 0u) {
+        return false;
+    }
+    DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(rawBrick);
+    float rcpVoxelSize = 1.0 / max(cluster.voxelSize, 1e-6);
+    float3 roLocal = objRayOrigin * rcpVoxelSize - float3(brick.startPos);
+    float3 rdLocal = objRayDir * rcpVoxelSize;
+    return streamVoxelTraceBrickDDARange(
+        roLocal, rdLocal, brick.reverseBrickBits, brick.brickMax, tMin, tMax, outVoxelLocalIndex, outHitT);
+}
+
+// Decodes object-space normal, UV, and resolved materialIndex for a committed procedural voxel hit.
+public bool streamVoxelDecodeRayHitBDA(
+    StreamVoxelRayGeometry geom,
+    uint committedInstanceId,
+    uint localBrickIndex,
+    uint voxelLocalIndex,
+    out float3 outLocalNormal,
+    out float2 outUV,
+    out uint outMaterialIndex)
+{
+    outLocalNormal = float3(0.0, 1.0, 0.0);
+    outUV = float2(0.0, 0.0);
+    outMaterialIndex = 0u;
+    StreamVoxelInstance inst;
+    if (!streamVoxelLoadRayInstanceBDA(geom, committedInstanceId, inst)) {
+        return false;
+    }
+    StreamVoxelCluster cluster = ((StreamVoxelCluster*)geom.clusters)[inst.clusterIndex];
+    if (localBrickIndex >= cluster.brickCount) {
+        return false;
+    }
+    uint brickIdx = cluster.brickOffset + localBrickIndex;
+    if (brickIdx >= geom.brickCount) {
+        return false;
+    }
+    DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(((StreamVoxelBrick*)geom.bricks)[brickIdx]);
+    uint attrIdx = cluster.attrBaseOffset + brick.vertOffset +
+        streamVoxelPrefixSum64(brick.reverseBrickBits, voxelLocalIndex & 63u);
+    uint resolvedMat = inst.materialOverrideIndex != kStreamVoxelInvalidIndex
+        ? inst.materialOverrideIndex
+        : cluster.materialIndex;
+    if (geom.attributes != 0u && attrIdx < geom.attributeCount) {
+        StreamVoxelAttribute attr = ((StreamVoxelAttribute*)geom.attributes)[attrIdx];
+        outLocalNormal = streamVoxelUnpackNormal(attr.packedNormal);
+        outUV = streamVoxelUnpackUV(attr.packedUV);
+        if (attr.materialIndex != kStreamVoxelInvalidIndex &&
+            inst.materialOverrideIndex == kStreamVoxelInvalidIndex) {
+            resolvedMat = attr.materialIndex;
+        }
+    }
+    outMaterialIndex = resolvedMat;
+    return true;
 }
 
 } // namespace Metallic.GPUDriven
