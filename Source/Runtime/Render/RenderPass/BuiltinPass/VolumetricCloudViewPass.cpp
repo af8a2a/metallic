@@ -315,7 +315,8 @@ public:
             observer = std::array<double, 3>{view->current.eye[0], view->current.eye[1], view->current.eye[2]};
         }
         auto result = context.subsystem<EnvironmentLightingSubsystem>()->declareEnvironmentRequest(context, builder,
-            {.environment = world, .observerWorldMetres = *observer, .viewId = context.viewKey(), .needCelestial = false}, log);
+            {.environment = world, .observerWorldMetres = *observer, .viewId = context.viewKey(),
+                .needCelestial = false, .needAerialBuffer = false}, log);
         return result ? Result<>{} : makeError(result.error());
     }
 

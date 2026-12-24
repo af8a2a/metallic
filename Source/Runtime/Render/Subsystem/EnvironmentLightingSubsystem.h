@@ -84,6 +84,7 @@ struct EnvironmentRequest {
     std::array<double, 3> observerWorldMetres{0.0, 0.0, 0.0};
     uint64_t viewId = 0;
     bool needCelestial = true;
+    bool needAerialBuffer = true;
 };
 
 // Immutable per-execution environment resource bundle resolved by
@@ -97,6 +98,7 @@ struct EnvironmentResourceSet {
     bool mediumShared = false;
     bool producedThisFrame = false;
     bool celestialNeedsHostBarrier = false;
+    bool parametersNeedsHostBarrier = false;
     EnvironmentLightingSnapshot lighting;
     // The physical publication retained by lighting owns this immutable CPU copy.
     const GPUAtmosphereParameters* atmosphereParameters = nullptr;
@@ -168,18 +170,40 @@ public:
     uint64_t physicalProducerCount() const { return physicalProducerCount_; }
     uint64_t physicalCacheHitCount() const { return physicalCacheHitCount_; }
     uint64_t mediumShareCount() const { return mediumShareCount_; }
+    uint64_t cloudShadowProducerCount() const { return cloudShadowProducerCount_; }
+    uint64_t iblProducerCount() const { return iblProducerCount_; }
+    uint64_t windParameterHitCount() const { return windParameterHitCount_; }
     uint64_t physicalAllocationGeneration() const { return nextPhysicalAllocationGeneration_; }
     uint64_t mediumAllocationGeneration() const { return nextMediumAllocationGeneration_; }
+    size_t committedIblCacheSize() const;
+    size_t committedCloudShadowCacheSize() const;
 
 private:
     struct DecodedEnvironment;
     struct DecodeJob;
     struct GPUPrecompute;
     struct Resources;
-    struct PhysicalPublication;
+    struct IblBacking;
+    struct IblPublication;
+    struct IblCacheEntry;
+    struct CloudShadowPublication;
+    struct CloudLightingPublication;
+    struct ParameterBufferSlot;
+    struct ResolvedPhysicalBundle;
+    struct PendingCloudShadowJob;
+    struct PendingIblJob;
+    struct PooledCloudShadowBacking;
+    struct PooledIblBacking;
     struct MediumPublication;
     class ShaderReload;
 
+    Result<std::shared_ptr<const EnvironmentResourceSet>> prepareEnvironmentResourceSetImpl(
+        Device& device,
+        RenderSubsystemHost& host,
+        const EnvironmentRequest& request,
+        bool allowTimeSlicing,
+        std::optional<RenderGraphProviderProducerWork>& outProducerWork,
+        std::string& log);
     Result<CelestialLightingResources> prepareCelestialResources(
         Device& device,
         RenderSubsystemHost& host,
@@ -203,19 +227,34 @@ private:
     std::unique_ptr<GPUPrecompute> gpuPrecompute_;
     std::shared_ptr<const AtmospherePrecomputeKernels> atmosphereKernels_;
     std::shared_ptr<Resources> resources_;
-    std::vector<std::shared_ptr<PhysicalPublication>> physicalPublications_;
-    std::vector<std::shared_ptr<PhysicalPublication>> pendingFramePublications_;
+    std::vector<IblCacheEntry> iblPublications_;
+    std::vector<std::shared_ptr<IblPublication>> pendingIblPublications_;
+    std::vector<std::shared_ptr<CloudShadowPublication>> cloudShadowPublications_;
+    std::vector<std::shared_ptr<CloudShadowPublication>> pendingCloudShadowPublications_;
+    std::vector<std::shared_ptr<CloudLightingPublication>> cloudLightingPublications_;
+    std::vector<std::shared_ptr<CloudLightingPublication>> pendingCloudLightingPublications_;
     std::vector<MediumPublication> mediumPublications_;
-    std::mutex physicalMutex_;
+    std::vector<std::shared_ptr<PendingCloudShadowJob>> pendingCloudShadowJobs_;
+    std::vector<std::shared_ptr<PendingIblJob>> pendingIblJobs_;
+    std::vector<PooledCloudShadowBacking> cloudShadowBackingPool_;
+    std::vector<PooledIblBacking> iblBackingPool_;
+    std::vector<std::shared_ptr<ParameterBufferSlot>> parameterBufferPool_;
+    std::vector<std::shared_ptr<ResolvedPhysicalBundle>> frameResolvedBundles_;
+    uint64_t frameResolvedBundleSerial_ = 0;
+    mutable std::mutex physicalMutex_;
     uint64_t nextPhysicalAllocationGeneration_ = 0;
     uint64_t nextMediumAllocationGeneration_ = 0;
     uint64_t nextContentRevision_ = 0;
     uint64_t nextMediumContentRevision_ = 0;
+    uint64_t nextProducerDedupNonce_ = 0;
     std::unordered_map<uint64_t, uint64_t> contentRevisionByKey_;
     std::unordered_map<uint64_t, uint64_t> mediumContentRevisionByKey_;
     uint64_t physicalProducerCount_ = 0;
     uint64_t physicalCacheHitCount_ = 0;
     uint64_t mediumShareCount_ = 0;
+    uint64_t cloudShadowProducerCount_ = 0;
+    uint64_t iblProducerCount_ = 0;
+    uint64_t windParameterHitCount_ = 0;
     std::shared_ptr<Buffer> celestialLightsBuffer_;
     struct CelestialPublication {
         GPUCelestialLightRecords records;

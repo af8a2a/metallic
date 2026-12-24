@@ -35,6 +35,8 @@ Result<> ScenePathTracePass::declareResourceRequests(
             observer = {camera.eye[0], camera.eye[1], camera.eye[2]};
         }
     }
+    const bool needAerialBuffer =
+        !(visibilityDeferred_ && boolProperty(context.properties(), "independentViewClouds", false));
     auto declared = environmentSubsystem->declareEnvironmentRequest(
         context,
         builder,
@@ -43,6 +45,7 @@ Result<> ScenePathTracePass::declareResourceRequests(
             .observerWorldMetres = observer,
             .viewId = context.viewKey(),
             .needCelestial = true,
+            .needAerialBuffer = needAerialBuffer,
         },
         log);
     if (!declared) {

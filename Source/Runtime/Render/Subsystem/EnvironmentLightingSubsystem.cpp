@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -207,6 +208,8 @@ struct EnvironmentLightingSubsystem::DecodeJob {
 struct EnvironmentLightingSubsystem::GPUPrecompute {
     ComputeKernel program;
     Device* device = nullptr;
+    ResourceLease linearSamplerLease;
+    uint32_t linearSamplerHandle = kEnvironmentPrecomputeInvalidSampler;
 
     Result<> initialize(Device& device, std::string& log)
     {
@@ -225,6 +228,31 @@ struct EnvironmentLightingSubsystem::GPUPrecompute {
             return result;
         }
         this->device = &device;
+        linearSamplerLease = {};
+        linearSamplerHandle = kEnvironmentPrecomputeInvalidSampler;
+        const auto native = vulkan::nativeDevice(device);
+        VkFormatProperties properties{};
+        native.instanceFunctions->vkGetPhysicalDeviceFormatProperties(
+            native.physicalDevice, VK_FORMAT_R32G32B32A32_SFLOAT, &properties);
+        constexpr VkFormatFeatureFlags required =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((properties.optimalTilingFeatures & required) == required) {
+            auto registry = metallic::render::ResourceRegistry::forDevice(device);
+            if (!registry) { return makeError(registry.error()); }
+            auto samplerLease = (*registry)->sampler({
+                .minFilter = SamplerFilter::Linear,
+                .magFilter = SamplerFilter::Linear,
+                .mipFilter = SamplerFilter::Linear,
+                .addressU = SamplerAddressMode::Repeat,
+                .addressV = SamplerAddressMode::ClampToEdge,
+                .addressW = SamplerAddressMode::ClampToEdge,
+                .minLod = 0.0f,
+                .maxLod = 1000.0f,
+            });
+            if (!samplerLease) { return makeError(samplerLease.error()); }
+            linearSamplerLease = std::move(*samplerLease);
+            linearSamplerHandle = linearSamplerLease.shaderIndex();
+        }
         return program.initialize(
             device,
             ComputeKernelDesc{
@@ -236,7 +264,7 @@ struct EnvironmentLightingSubsystem::GPUPrecompute {
             log);
     }
 
-    Result<> build(
+    Result<> buildSH(
         CommandBuffer& commandBuffer,
         TextureView& radianceView,
         Buffer& partials,
@@ -262,11 +290,14 @@ struct EnvironmentLightingSubsystem::GPUPrecompute {
             .specular = writer.bufferSpan(&specular, 16, 16),
         };
         EnvironmentLightingPrecomputePush push{
+            .mode = 0u,
             .width = width,
             .height = height,
             .partialCount = partialCount,
             .dispatchWidth = dispatchWidth,
             .procedural = procedural ? 1u : 0u,
+            .linearSamplerHandle = kEnvironmentPrecomputeInvalidSampler,
+            .specularLayerRange = 0u,
         };
         auto dispatch = [&](uint32_t x, uint32_t y = 1) -> Result<> {
             params.settings = push;
@@ -285,11 +316,66 @@ struct EnvironmentLightingSubsystem::GPUPrecompute {
             .range = {.offset = 0, .size = partials.desc().size},
         };
         if (auto commandResult = commandBuffer.synchronize(BarrierDesc{.buffers = {&partialsBarrier, 1}}); !commandResult) { return commandResult; }
-        push.mode = 1;
-        result = dispatch(kEnvironmentSHCoefficientCount);
-        if (!result) { return result; }
-        push.mode = 2;
-        return dispatch(256 * 128 * 8 / kEnvironmentSHThreadCount);
+        push.mode = 1u;
+        return dispatch(kEnvironmentSHCoefficientCount);
+    }
+
+    Result<> buildSpecular(
+        CommandBuffer& commandBuffer,
+        TextureView& radianceView,
+        Buffer& partials,
+        Buffer& coefficients,
+        Buffer& specular,
+        uint32_t width,
+        uint32_t height,
+        bool procedural,
+        uint32_t startLayer = 0u,
+        uint32_t layerCount = 0u)
+    {
+        auto registry = metallic::render::ResourceRegistry::forDevice(*device);
+        if (!registry) { return makeError(registry.error()); }
+        ParameterWriter writer(*device, **registry, metallic::render::RenderFrameContext::from(commandBuffer));
+        uint32_t samplerHandle = kEnvironmentPrecomputeInvalidSampler;
+        if (!procedural && linearSamplerLease.valid()) {
+            if (auto useResult = writer.use(linearSamplerLease); !useResult) { return useResult; }
+            samplerHandle = linearSamplerHandle;
+        }
+        EnvironmentLightingPrecomputeParams params{
+            .radiance = writer.sampledImage(&radianceView),
+            .partials = writer.bufferSpan(&partials, 16, 16),
+            .coefficients = writer.bufferSpan(&coefficients, 16, 16),
+            .specular = writer.bufferSpan(&specular, 16, 16),
+            .settings = EnvironmentLightingPrecomputePush{
+                .mode = 2u,
+                .width = width,
+                .height = height,
+                .partialCount = 0u,
+                .dispatchWidth = 0u,
+                .procedural = procedural ? 1u : 0u,
+                .linearSamplerHandle = samplerHandle,
+                .specularLayerRange = layerCount == 0u ? 0u : packEnvironmentSpecularLayerRange(startLayer, layerCount),
+            },
+        };
+        auto encoded = writer.encode(params, kEnvironmentLightingPrecomputeABI, ParameterTransport::InlinePush);
+        if (!encoded) { return makeError(encoded.error()); }
+        const uint32_t activeLayers = layerCount == 0u ? 8u : layerCount;
+        return program.dispatch(commandBuffer, *encoded, 256u * 128u * activeLayers / kEnvironmentSHThreadCount, 1u);
+    }
+
+    Result<> build(
+        CommandBuffer& commandBuffer,
+        TextureView& radianceView,
+        Buffer& partials,
+        Buffer& coefficients,
+        Buffer& specular,
+        uint32_t width,
+        uint32_t height,
+        bool procedural)
+    {
+        if (auto result = buildSH(commandBuffer, radianceView, partials, coefficients, specular, width, height, procedural); !result) {
+            return result;
+        }
+        return buildSpecular(commandBuffer, radianceView, partials, coefficients, specular, width, height, procedural, 0u, 0u);
     }
 };
 
@@ -305,16 +391,38 @@ struct EnvironmentLightingSubsystem::Resources {
     bool mapAvailable = false;
 };
 
-struct EnvironmentLightingSubsystem::PhysicalPublication {
-    GPUAtmosphereParameters parameters{};
+namespace {
+
+struct AtmosphereWindSnapshot {
+    bool activeClouds = false;
+    bool voxelCloud = false;
+    bool neuralEnabled = false;
+    float windSpeed = 0.0f;
+    std::array<float, 2> windDirection{0.0f, 0.0f};
+    double cloudElapsedSeconds = 0.0;
+    std::array<double, 2> voxelOffsetMetres{0.0, 0.0};
+    std::array<float, 4> voxelAuthoredXZ{0.0f, 0.0f, 0.0f, 0.0f};
+};
+
+} // namespace
+
+struct EnvironmentLightingSubsystem::IblBacking {
     AtmosphereResourcesGPU atmosphere;
     ImportancePdfTexture pdf;
     std::unique_ptr<Buffer> sphericalHarmonicsBuffer;
     std::unique_ptr<Buffer> prefilteredSpecularBuffer;
     FilteredEnvironmentSpecular filteredSpecular;
     std::unique_ptr<Buffer> partials;
+    bool hasAerial = true;
+};
+
+struct EnvironmentLightingSubsystem::IblPublication {
+    std::shared_ptr<IblBacking> backing;
+    GPUAtmosphereParameters parameters{};
+    AtmosphereWindSnapshot wind{};
     uint64_t revision = 0;
     uint64_t contentKey = 0;
+    uint64_t nonWindKey = 0;
     uint64_t mediumKey = 0;
     uint64_t mediumContentRevision = 0;
     uint64_t allocationGeneration = 0;
@@ -326,7 +434,110 @@ struct EnvironmentLightingSubsystem::PhysicalPublication {
     bool committed = false;
     bool cancelled = false;
     bool mediumShared = false;
+    bool hasAerial = true;
     uint64_t lastUsedFrame = 0;
+};
+
+struct EnvironmentLightingSubsystem::CloudShadowPublication {
+    AtmosphereResourcesGPU::SharedCloudShadowHandle handle;
+    GPUAtmosphereParameters parameters{};
+    AtmosphereWindSnapshot wind{};
+    uint64_t revision = 0;
+    uint64_t contentKey = 0;
+    uint64_t nonWindKey = 0;
+    uint64_t allocationGeneration = 0;
+    uint64_t producerDedupKey = 0;
+    uint64_t preparedFrameSerial = 0;
+    GPUCompletionPoint completion;
+    bool committed = false;
+    bool cancelled = false;
+    uint64_t lastUsedFrame = 0;
+};
+
+struct EnvironmentLightingSubsystem::CloudLightingPublication {
+    AtmosphereResourcesGPU::SharedCloudLightingHandle handle;
+    GPUAtmosphereParameters parameters{};
+    AtmosphereWindSnapshot wind{};
+    uint64_t nonWindKey = 0;
+    uint64_t allocationGeneration = 0;
+    uint64_t producerDedupKey = 0;
+    uint64_t preparedFrameSerial = 0;
+    GPUCompletionPoint completion;
+    bool committed = false;
+    bool cancelled = false;
+    uint64_t lastUsedFrame = 0;
+};
+
+struct EnvironmentLightingSubsystem::ParameterBufferSlot {
+    std::unique_ptr<Buffer> buffer;
+    GPUAtmosphereParameters unpatchedParameters{};
+    GPUAtmosphereParameters patchedParameters{};
+    uint32_t cloudLightingIndex = UINT32_MAX;
+    uint32_t cloudShadowIndex = UINT32_MAX;
+    uint64_t preparedFrameSerial = 0;
+};
+
+struct EnvironmentLightingSubsystem::ResolvedPhysicalBundle {
+    std::shared_ptr<IblPublication> ibl;
+    std::shared_ptr<CloudShadowPublication> cloudShadow;
+    std::shared_ptr<CloudLightingPublication> cloudLighting;
+    std::shared_ptr<ParameterBufferSlot> parameters;
+    uint64_t combinedRevision = 0;
+    uint64_t combinedAllocationGeneration = 0;
+    uint64_t producerDedupKey = 0;
+    bool producedThisFrame = false;
+    bool iblProducedThisFrame = false;
+    bool cloudShadowProducedThisFrame = false;
+    bool cloudLightingProducedThisFrame = false;
+    bool mediumProducedThisFrame = false;
+    bool parametersNeedsHostBarrier = false;
+    bool wasCacheHit = false;
+};
+
+struct EnvironmentLightingSubsystem::IblCacheEntry {
+    std::shared_ptr<IblPublication> ibl;
+    std::shared_ptr<ResolvedPhysicalBundle> exactBundle;
+};
+
+struct EnvironmentLightingSubsystem::PendingCloudShadowJob {
+    uint64_t nonWindKey = 0;
+    std::shared_ptr<CloudShadowPublication> target;
+    std::shared_ptr<ParameterBufferSlot> frozenParams;
+    AtmosphereResourcesGPU::SharedMediumHandle medium;
+    std::shared_ptr<CloudLightingPublication> cloudLighting;
+    uint32_t nextPhase = 0;
+    uint64_t lastScheduledFrame = 0;
+    uint64_t activePhaseDedupKey = 0;
+    GPUCompletionPoint lastPhaseCompletion;
+    bool phaseInFlight = false;
+};
+
+struct EnvironmentLightingSubsystem::PendingIblJob {
+    uint64_t nonWindKey = 0;
+    std::shared_ptr<IblPublication> target;
+    std::shared_ptr<CloudShadowPublication> shadow;
+    std::shared_ptr<CloudLightingPublication> cloudLighting;
+    std::shared_ptr<ParameterBufferSlot> frozenParams;
+    AtmosphereResourcesGPU::SharedMediumHandle medium;
+    environment::EnvironmentSnapshot envCopy;
+    std::array<double, 3> observerCopy{0.0, 0.0, 0.0};
+    uint32_t nextPhase = 0;
+    uint64_t lastScheduledFrame = 0;
+    uint64_t activePhaseDedupKey = 0;
+    GPUCompletionPoint lastPhaseCompletion;
+    bool phaseInFlight = false;
+};
+
+struct EnvironmentLightingSubsystem::PooledCloudShadowBacking {
+    AtmosphereResourcesGPU::SharedCloudShadowHandle handle;
+    GPUCompletionPoint completion;
+    uint64_t retiredFrame = 0;
+};
+
+struct EnvironmentLightingSubsystem::PooledIblBacking {
+    std::shared_ptr<IblBacking> backing;
+    GPUCompletionPoint completion;
+    uint64_t retiredFrame = 0;
 };
 
 struct EnvironmentLightingSubsystem::MediumPublication {
@@ -361,15 +572,38 @@ public:
         std::scoped_lock lock(owner_.physicalMutex_);
         owner_.atmosphereKernels_ = std::move(atmosphereKernels_);
         if (owner_.host_ != nullptr) {
-            for (const auto& publication : owner_.physicalPublications_) { owner_.host_->retire(publication); }
-            for (const auto& publication : owner_.pendingFramePublications_) { owner_.host_->retire(publication); }
+            for (const auto& entry : owner_.iblPublications_) {
+                owner_.host_->retire(entry.ibl);
+                owner_.host_->retire(entry.exactBundle);
+            }
+            for (const auto& publication : owner_.pendingIblPublications_) { owner_.host_->retire(publication); }
+            for (const auto& shadow : owner_.cloudShadowPublications_) { owner_.host_->retire(shadow); }
+            for (const auto& shadow : owner_.pendingCloudShadowPublications_) { owner_.host_->retire(shadow); }
+            for (const auto& lighting : owner_.cloudLightingPublications_) { owner_.host_->retire(lighting); }
+            for (const auto& lighting : owner_.pendingCloudLightingPublications_) { owner_.host_->retire(lighting); }
+            for (const auto& job : owner_.pendingCloudShadowJobs_) { owner_.host_->retire(job); }
+            for (const auto& job : owner_.pendingIblJobs_) { owner_.host_->retire(job); }
+            for (const auto& pooled : owner_.cloudShadowBackingPool_) { owner_.host_->retire(pooled.handle.owner); }
+            for (const auto& pooled : owner_.iblBackingPool_) { owner_.host_->retire(pooled.backing); }
+            for (const auto& slot : owner_.parameterBufferPool_) { owner_.host_->retire(slot); }
+            for (const auto& bundle : owner_.frameResolvedBundles_) { owner_.host_->retire(bundle); }
             for (const auto& medium : owner_.mediumPublications_) {
                 owner_.host_->retire(medium.medium.transmittanceOwner);
                 owner_.host_->retire(medium.medium.multiScatteringOwner);
             }
         }
-        owner_.physicalPublications_.clear();
-        owner_.pendingFramePublications_.clear();
+        owner_.iblPublications_.clear();
+        owner_.pendingIblPublications_.clear();
+        owner_.cloudShadowPublications_.clear();
+        owner_.pendingCloudShadowPublications_.clear();
+        owner_.cloudLightingPublications_.clear();
+        owner_.pendingCloudLightingPublications_.clear();
+        owner_.pendingCloudShadowJobs_.clear();
+        owner_.pendingIblJobs_.clear();
+        owner_.cloudShadowBackingPool_.clear();
+        owner_.iblBackingPool_.clear();
+        owner_.parameterBufferPool_.clear();
+        owner_.frameResolvedBundles_.clear();
         owner_.mediumPublications_.clear();
     }
 
@@ -1010,39 +1244,55 @@ Result<> EnvironmentLightingSubsystem::publishDecoded(
 
 namespace {
 
+constexpr size_t kPhysicalCacheCapacity = 8;
+constexpr size_t kBackingPoolCapacity = 2;
+constexpr size_t kParameterRingMaxSlots = 16;
+constexpr uint32_t kCloudShadowSlicePhases = 4u;
+constexpr uint32_t kIblSlicePhases = 5u;
+constexpr double kSmoothWindMaxJumpMetres = 500.0;
+
+uint64_t fnv1aBytes(uint64_t hash, std::span<const std::byte> bytes)
+{
+    for (const auto byte : bytes) {
+        hash = (hash ^ std::to_integer<uint8_t>(byte)) * 1099511628211ull;
+    }
+    return hash;
+}
+
+uint64_t fnv1aFloat(uint64_t hash, float value)
+{
+    const float normalized = value == 0.0f ? 0.0f : value;
+    return fnv1aBytes(hash, std::as_bytes(std::span{&normalized, size_t{1}}));
+}
+
+uint64_t fnv1aFloat4(uint64_t hash, const std::array<float, 4>& values)
+{
+    for (float value : values) { hash = fnv1aFloat(hash, value); }
+    return hash;
+}
+
+uint64_t fnv1aUInt32(uint64_t hash, uint32_t value)
+{
+    return fnv1aBytes(hash, std::as_bytes(std::span{&value, size_t{1}}));
+}
+
 uint64_t hashAtmosphereParameters(const GPUAtmosphereParameters& parameters)
 {
     uint64_t contentHash = 14695981039346656037ull;
-    for (const auto byte : std::as_bytes(std::span{&parameters, size_t{1}})) {
-        contentHash = (contentHash ^ std::to_integer<uint8_t>(byte)) * 1099511628211ull;
-    }
+    contentHash = fnv1aBytes(contentHash, std::as_bytes(std::span{&parameters, size_t{1}}));
     return contentHash | (1ull << 63);
 }
 
 uint64_t hashAtmosphereMedium(const GPUAtmosphereParameters& parameters)
 {
-    struct MediumKeyFields {
-        float bottomRadiusKm;
-        float topRadiusKm;
-        std::array<float, 4> rayleighScaleHeight;
-        std::array<float, 4> mieScatteringScaleHeight;
-        std::array<float, 4> mieExtinctionAnisotropy;
-        std::array<float, 4> ozoneCenter;
-        std::array<float, 4> groundOzoneWidth;
-    };
-    const MediumKeyFields fields{
-        .bottomRadiusKm = parameters.observerPlanetBottom[3],
-        .topRadiusKm = parameters.observerWorldTop[3],
-        .rayleighScaleHeight = parameters.rayleighScaleHeight,
-        .mieScatteringScaleHeight = parameters.mieScatteringScaleHeight,
-        .mieExtinctionAnisotropy = parameters.mieExtinctionAnisotropy,
-        .ozoneCenter = parameters.ozoneCenter,
-        .groundOzoneWidth = parameters.groundOzoneWidth,
-    };
     uint64_t hash = 14695981039346656037ull;
-    for (const auto byte : std::as_bytes(std::span{&fields, size_t{1}})) {
-        hash = (hash ^ std::to_integer<uint8_t>(byte)) * 1099511628211ull;
-    }
+    hash = fnv1aFloat(hash, parameters.observerPlanetBottom[3]);
+    hash = fnv1aFloat(hash, parameters.observerWorldTop[3]);
+    hash = fnv1aFloat4(hash, parameters.rayleighScaleHeight);
+    hash = fnv1aFloat4(hash, parameters.mieScatteringScaleHeight);
+    hash = fnv1aFloat4(hash, parameters.mieExtinctionAnisotropy);
+    hash = fnv1aFloat4(hash, parameters.ozoneCenter);
+    hash = fnv1aFloat4(hash, parameters.groundOzoneWidth);
     return hash == 0 ? 1ull : hash;
 }
 
@@ -1055,6 +1305,155 @@ bool sameAtmosphereMedium(const GPUAtmosphereParameters& lhs, const GPUAtmospher
         lhs.mieExtinctionAnisotropy == rhs.mieExtinctionAnisotropy &&
         lhs.ozoneCenter == rhs.ozoneCenter &&
         lhs.groundOzoneWidth == rhs.groundOzoneWidth;
+}
+
+AtmosphereWindSnapshot extractWindSnapshot(
+    const environment::EnvironmentSnapshot& environment,
+    const GPUAtmosphereParameters& parameters)
+{
+    const auto& weather = environment.weather;
+    const bool activeClouds = weather.cloudEnabled && parameters.cloudLayer[2] > 0.0f &&
+        parameters.cloudLayer[3] > 0.0f && parameters.cloudOptics[0] > 0.0f;
+    const auto windDir = environment::normalizedWeatherWindDirection(weather);
+    AtmosphereWindSnapshot snapshot{};
+    snapshot.activeClouds = activeClouds;
+    snapshot.voxelCloud = weather.voxelCloud.has_value();
+    snapshot.neuralEnabled = activeClouds && atmosphereCloudNeuralEnabled(parameters);
+    snapshot.windSpeed = weather.windSpeed;
+    snapshot.windDirection = {windDir.x, windDir.y};
+    snapshot.cloudElapsedSeconds = (activeClouds && weather.windSpeed > 0.0f) ? environment.elapsedSeconds : 0.0;
+    snapshot.voxelOffsetMetres = environment.voxelCloudWindOffsetMetres;
+    if (weather.voxelCloud) {
+        snapshot.voxelAuthoredXZ = {
+            weather.voxelCloud->minimumMetres.x,
+            weather.voxelCloud->minimumMetres.z,
+            weather.voxelCloud->maximumMetres.x,
+            weather.voxelCloud->maximumMetres.z,
+        };
+    }
+    return snapshot;
+}
+
+// Excludes ONLY wind-driven fields: cloudAdvection.{x,z}, cloudDetailSampling.{z,w}
+// (when separate detail mode is active), weatherComposition[3], voxelCloudMinKm.{x,z},
+// voxelCloudMaxKm.{x,z}, cloudShadowNearExtensionKm, and patched bindless indices
+// settings[3] / cloudShadowMoonAnchor[3].
+uint64_t hashNonWindAtmosphereParameters(
+    const GPUAtmosphereParameters& p,
+    const AtmosphereWindSnapshot& wind)
+{
+    uint64_t hash = 14695981039346656037ull;
+    hash = fnv1aFloat4(hash, p.observerPlanetBottom);
+    hash = fnv1aFloat4(hash, p.observerWorldTop);
+    hash = fnv1aFloat4(hash, p.rayleighScaleHeight);
+    hash = fnv1aFloat4(hash, p.mieScatteringScaleHeight);
+    hash = fnv1aFloat4(hash, p.mieExtinctionAnisotropy);
+    hash = fnv1aFloat4(hash, p.ozoneCenter);
+    hash = fnv1aFloat4(hash, p.groundOzoneWidth);
+    hash = fnv1aFloat4(hash, p.sunDirectionRadius);
+    hash = fnv1aFloat4(hash, p.sunIrradianceEnabled);
+    hash = fnv1aFloat4(hash, p.moonDirectionRadius);
+    hash = fnv1aFloat4(hash, p.moonIrradianceEnabled);
+    for (size_t i = 0; i < 3; ++i) { hash = fnv1aFloat(hash, p.settings[i]); }
+    hash = fnv1aFloat4(hash, p.cloudLayer);
+    hash = fnv1aFloat4(hash, p.cloudOptics);
+    hash = fnv1aFloat(hash, p.cloudAdvection[1]);
+    hash = fnv1aUInt32(hash, std::bit_cast<uint32_t>(p.cloudAdvection[3]));
+    hash = fnv1aFloat4(hash, p.cloudShadowCentre);
+    hash = fnv1aFloat4(hash, p.cloudShadowBudget);
+    for (size_t i = 0; i < 3; ++i) { hash = fnv1aFloat(hash, p.weatherComposition[i]); }
+    hash = fnv1aFloat4(hash, p.moonToSun);
+    hash = fnv1aFloat4(hash, p.moonPhase);
+    for (size_t i = 0; i < 3; ++i) { hash = fnv1aFloat(hash, p.cloudShadowMoonAnchor[i]); }
+    hash = fnv1aFloat4(hash, p.cloudShapeTransform);
+    hash = fnv1aFloat(hash, p.cloudDetailSampling[0]);
+    hash = fnv1aFloat(hash, p.cloudDetailSampling[1]);
+    hash = fnv1aFloat(hash, p.cloudDetailSampling[0] == 0.0f ? p.cloudDetailSampling[2] : 0.0f);
+    hash = fnv1aFloat(hash, p.voxelCloudMinKm[1]);
+    hash = fnv1aFloat(hash, p.voxelCloudMinKm[3]);
+    hash = fnv1aFloat(hash, p.voxelCloudMaxKm[1]);
+    hash = fnv1aUInt32(hash, std::bit_cast<uint32_t>(p.voxelCloudMaxKm[3]));
+    hash = fnv1aUInt32(hash, (wind.activeClouds ? 1u : 0u) | (wind.voxelCloud ? 2u : 0u));
+    hash = fnv1aFloat4(hash, wind.voxelAuthoredXZ);
+    return hash == 0 ? 1ull : hash;
+}
+
+bool sameNonWindAtmosphereParameters(
+    const GPUAtmosphereParameters& a,
+    const AtmosphereWindSnapshot& windA,
+    const GPUAtmosphereParameters& b,
+    const AtmosphereWindSnapshot& windB)
+{
+    const float warpA = a.cloudDetailSampling[0] == 0.0f ? a.cloudDetailSampling[2] : 0.0f;
+    const float warpB = b.cloudDetailSampling[0] == 0.0f ? b.cloudDetailSampling[2] : 0.0f;
+    return a.observerPlanetBottom == b.observerPlanetBottom &&
+        a.observerWorldTop == b.observerWorldTop &&
+        a.rayleighScaleHeight == b.rayleighScaleHeight &&
+        a.mieScatteringScaleHeight == b.mieScatteringScaleHeight &&
+        a.mieExtinctionAnisotropy == b.mieExtinctionAnisotropy &&
+        a.ozoneCenter == b.ozoneCenter &&
+        a.groundOzoneWidth == b.groundOzoneWidth &&
+        a.sunDirectionRadius == b.sunDirectionRadius &&
+        a.sunIrradianceEnabled == b.sunIrradianceEnabled &&
+        a.moonDirectionRadius == b.moonDirectionRadius &&
+        a.moonIrradianceEnabled == b.moonIrradianceEnabled &&
+        a.settings[0] == b.settings[0] && a.settings[1] == b.settings[1] && a.settings[2] == b.settings[2] &&
+        a.cloudLayer == b.cloudLayer &&
+        a.cloudOptics == b.cloudOptics &&
+        a.cloudAdvection[1] == b.cloudAdvection[1] &&
+        std::bit_cast<uint32_t>(a.cloudAdvection[3]) == std::bit_cast<uint32_t>(b.cloudAdvection[3]) &&
+        a.cloudShadowCentre == b.cloudShadowCentre &&
+        a.cloudShadowBudget == b.cloudShadowBudget &&
+        a.weatherComposition[0] == b.weatherComposition[0] &&
+        a.weatherComposition[1] == b.weatherComposition[1] &&
+        a.weatherComposition[2] == b.weatherComposition[2] &&
+        a.moonToSun == b.moonToSun &&
+        a.moonPhase == b.moonPhase &&
+        a.cloudShadowMoonAnchor[0] == b.cloudShadowMoonAnchor[0] &&
+        a.cloudShadowMoonAnchor[1] == b.cloudShadowMoonAnchor[1] &&
+        a.cloudShadowMoonAnchor[2] == b.cloudShadowMoonAnchor[2] &&
+        a.cloudShapeTransform == b.cloudShapeTransform &&
+        a.cloudDetailSampling[0] == b.cloudDetailSampling[0] &&
+        a.cloudDetailSampling[1] == b.cloudDetailSampling[1] &&
+        warpA == warpB &&
+        a.voxelCloudMinKm[1] == b.voxelCloudMinKm[1] &&
+        a.voxelCloudMinKm[3] == b.voxelCloudMinKm[3] &&
+        a.voxelCloudMaxKm[1] == b.voxelCloudMaxKm[1] &&
+        std::bit_cast<uint32_t>(a.voxelCloudMaxKm[3]) == std::bit_cast<uint32_t>(b.voxelCloudMaxKm[3]) &&
+        windA.activeClouds == windB.activeClouds &&
+        windA.voxelCloud == windB.voxelCloud &&
+        windA.voxelAuthoredXZ == windB.voxelAuthoredXZ;
+}
+
+struct WindDriftEvaluation {
+    double driftMetres = 0.0;
+    bool discontinuity = false;
+};
+
+WindDriftEvaluation evaluateWindDrift(
+    const AtmosphereWindSnapshot& published,
+    const AtmosphereWindSnapshot& current)
+{
+    if (!current.activeClouds) { return {}; }
+    if (current.voxelCloud) {
+        return {
+            .driftMetres = std::hypot(
+                current.voxelOffsetMetres[0] - published.voxelOffsetMetres[0],
+                current.voxelOffsetMetres[1] - published.voxelOffsetMetres[1]),
+            .discontinuity = false,
+        };
+    }
+    const bool rewind = current.cloudElapsedSeconds < published.cloudElapsedSeconds;
+    const bool dirChanged = current.windDirection != published.windDirection &&
+        (current.cloudElapsedSeconds > 0.0 || published.cloudElapsedSeconds > 0.0);
+    const double curX = current.cloudElapsedSeconds * double(current.windSpeed) * double(current.windDirection[0]);
+    const double curZ = current.cloudElapsedSeconds * double(current.windSpeed) * double(current.windDirection[1]);
+    const double pubX = published.cloudElapsedSeconds * double(published.windSpeed) * double(published.windDirection[0]);
+    const double pubZ = published.cloudElapsedSeconds * double(published.windSpeed) * double(published.windDirection[1]);
+    return {
+        .driftMetres = std::hypot(curX - pubX, curZ - pubZ),
+        .discontinuity = rewind || dirChanged,
+    };
 }
 
 ExternalResourcePublication makePublishedTexture(
@@ -1132,6 +1531,18 @@ ExternalResourcePublication makePublishedBuffer(
 }
 
 } // namespace
+
+size_t EnvironmentLightingSubsystem::committedIblCacheSize() const
+{
+    std::scoped_lock lock(physicalMutex_);
+    return iblPublications_.size();
+}
+
+size_t EnvironmentLightingSubsystem::committedCloudShadowCacheSize() const
+{
+    std::scoped_lock lock(physicalMutex_);
+    return cloudShadowPublications_.size();
+}
 
 std::optional<RenderGraphExternalDomainContract> EnvironmentLightingSubsystem::externalDomainContract() const
 {
@@ -1213,6 +1624,17 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
     std::optional<RenderGraphProviderProducerWork>& outProducerWork,
     std::string& log)
 {
+    return prepareEnvironmentResourceSetImpl(device, host, request, true, outProducerWork, log);
+}
+
+Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsystem::prepareEnvironmentResourceSetImpl(
+    Device& device,
+    RenderSubsystemHost& host,
+    const EnvironmentRequest& request,
+    bool allowTimeSlicing,
+    std::optional<RenderGraphProviderProducerWork>& outProducerWork,
+    std::string& log)
+{
     outProducerWork.reset();
     auto set = std::make_shared<EnvironmentResourceSet>();
     if (request.needCelestial) {
@@ -1283,380 +1705,1326 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
     }
 
     const auto parameters = buildGPUAtmosphereParameters(request.environment, request.observerWorldMetres);
+    const auto wind = extractWindSnapshot(request.environment, parameters);
     const uint64_t contentKey = hashAtmosphereParameters(parameters);
     const uint64_t mediumKey = hashAtmosphereMedium(parameters);
+    const uint64_t nonWindKey = hashNonWindAtmosphereParameters(parameters, wind);
+    const double shadowTexelMetres =
+        (2000.0 * double(request.environment.weather.cloudShadowExtentKm)) /
+        double(AtmosphereResourcesGPU::kCloudShadowSize);
+    const double shadowThresholdMetres = wind.voxelCloud
+        ? 0.0
+        : std::clamp(0.125 * shadowTexelMetres, 4.0, 25.0);
+    const double iblThresholdMetres = std::clamp(0.5 * shadowTexelMetres, 25.0, 125.0);
 
-    std::shared_ptr<PhysicalPublication> publication;
-    bool cacheHit = false;
-    bool sameFramePendingHit = false;
-    bool mediumShared = false;
-    GPUCompletionPoint mediumWaitCompletion;
-    uint64_t prerequisiteMediumDedupKey = 0;
+    const auto makeDedupKey = [&](uint64_t seed) -> uint64_t {
+        uint64_t key = seed ^ ((++nextProducerDedupNonce_) * 0x9E3779B97F4A7C15ull);
+        return key == 0 ? 1ull : key;
+    };
 
-    {
-        std::scoped_lock lock(physicalMutex_);
-        auto& contentRevision = contentRevisionByKey_[contentKey];
-        if (contentRevision == 0) { contentRevision = ++nextContentRevision_; }
-        auto& mediumContentRevision = mediumContentRevisionByKey_[mediumKey];
-        if (mediumContentRevision == 0) { mediumContentRevision = ++nextMediumContentRevision_; }
+    const auto computeCombinedVersion = [](const IblPublication& ibl, const CloudShadowPublication& shadow,
+        uint64_t& outRevision, uint64_t& outAllocGen) {
+        if (shadow.allocationGeneration > ibl.allocationGeneration) {
+            outRevision = shadow.revision;
+            outAllocGen = shadow.allocationGeneration;
+        } else {
+            outRevision = ibl.revision;
+            outAllocGen = ibl.allocationGeneration;
+        }
+    };
 
-        auto committedFound = std::find_if(physicalPublications_.begin(), physicalPublications_.end(),
-            [&](const auto& candidate) {
-                return candidate->committed && !candidate->cancelled &&
-                    std::memcmp(&candidate->parameters, &parameters, sizeof(parameters)) == 0;
-            });
-        if (committedFound != physicalPublications_.end()) {
-            publication = *committedFound;
-            physicalPublications_.erase(committedFound);
-            physicalPublications_.push_back(publication);
-            publication->lastUsedFrame = frameSerial_;
-            if (publication->mediumShared && !publication->mediumCompletion.valid()) {
-                auto mediumIter = std::find_if(mediumPublications_.begin(), mediumPublications_.end(),
-                    [&](const MediumPublication& candidate) {
-                        return candidate.allocationGeneration == publication->mediumAllocationGeneration &&
-                            candidate.completion.valid();
-                    });
-                if (mediumIter != mediumPublications_.end()) {
-                    publication->mediumCompletion = mediumIter->completion;
+    const auto hydrateMediumCompletion = [&](IblPublication& ibl) {
+        if (ibl.mediumShared && !ibl.mediumCompletion.valid()) {
+            auto mediumIter = std::find_if(mediumPublications_.begin(), mediumPublications_.end(),
+                [&](const MediumPublication& candidate) {
+                    return candidate.allocationGeneration == ibl.mediumAllocationGeneration &&
+                        candidate.completion.valid();
+                });
+            if (mediumIter != mediumPublications_.end()) {
+                ibl.mediumCompletion = mediumIter->completion;
+            }
+        }
+    };
+
+    const auto writeParameterSlot = [&](const GPUAtmosphereParameters& unpatched,
+        uint32_t cloudLightingIndex, uint32_t cloudShadowIndex) -> Result<std::shared_ptr<ParameterBufferSlot>> {
+        GPUAtmosphereParameters patched = unpatched;
+        if (auto patchResult = AtmosphereResourcesGPU::patchCloudParameterResources(
+                device, request.environment, patched, cloudLightingIndex, cloudShadowIndex, log);
+            !patchResult) {
+            return makeError(patchResult.error());
+        }
+        std::shared_ptr<ParameterBufferSlot> slot;
+        for (const auto& candidate : parameterBufferPool_) {
+            if (candidate.use_count() == 1 && (frameSerial_ == 0 || candidate->preparedFrameSerial < frameSerial_)) {
+                slot = candidate;
+                break;
+            }
+        }
+        if (!slot) {
+            slot = std::make_shared<ParameterBufferSlot>();
+            auto created = device.createBuffer(BufferDesc{
+                .size = sizeof(GPUAtmosphereParameters),
+                .structureStride = 16,
+                .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::HostUpload,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+            }).transform([&](auto value) { slot->buffer = std::move(value); });
+            if (!created) { return makeError(created.error()); }
+            if (parameterBufferPool_.size() < kParameterRingMaxSlots) {
+                parameterBufferPool_.push_back(slot);
+            }
+        }
+        void* mapped = slot->buffer->map();
+        if (mapped == nullptr) { return makeError(Error::Failure); }
+        std::memcpy(mapped, &patched, sizeof(patched));
+        slot->buffer->flush({0, sizeof(patched)});
+        slot->buffer->unmap();
+        slot->unpatchedParameters = unpatched;
+        slot->patchedParameters = patched;
+        slot->cloudLightingIndex = cloudLightingIndex;
+        slot->cloudShadowIndex = cloudShadowIndex;
+        slot->preparedFrameSerial = frameSerial_;
+        return slot;
+    };
+
+    const auto acquireCloudShadowHandle = [&](bool allowRecycle) -> Result<AtmosphereResourcesGPU::SharedCloudShadowHandle> {
+        if (allowRecycle) {
+            for (auto it = cloudShadowBackingPool_.begin(); it != cloudShadowBackingPool_.end(); ++it) {
+                if (it->handle.valid() && it->handle.owner.use_count() == 1 &&
+                    (!it->completion.valid() || it->completion.isComplete()) &&
+                    (frameSerial_ == 0 || it->retiredFrame < frameSerial_)) {
+                    auto recycled = std::move(it->handle);
+                    cloudShadowBackingPool_.erase(it);
+                    return recycled;
                 }
             }
-            cacheHit = true;
-            mediumShared = publication->mediumShared;
-            ++physicalCacheHitCount_;
-        } else {
-            auto pendingFound = std::find_if(pendingFramePublications_.begin(), pendingFramePublications_.end(),
-                [&](const auto& candidate) {
-                    return !candidate->cancelled && candidate->preparedFrameSerial == frameSerial_ &&
-                        std::memcmp(&candidate->parameters, &parameters, sizeof(parameters)) == 0;
-                });
-            if (pendingFound != pendingFramePublications_.end()) {
-                publication = *pendingFound;
-                publication->lastUsedFrame = frameSerial_;
-                cacheHit = true;
-                sameFramePendingHit = true;
-                mediumShared = publication->mediumShared;
-                ++physicalCacheHitCount_;
+        }
+        return AtmosphereResourcesGPU::createCloudShadow(device, log);
+    };
+
+    const auto acquireIblBacking = [&](bool allowRecycle,
+        const AtmosphereResourcesGPU::SharedMediumHandle& mediumHandle,
+        const AtmosphereResourcesGPU* pendingMediumAtmosphere,
+        const GPUAtmosphereParameters* expectedMediumParams,
+        const AtmosphereResourcesGPU::SharedCloudLightingHandle& cloudLightingHandle,
+        const AtmosphereResourcesGPU::SharedCloudShadowHandle& cloudShadowHandle,
+        bool needAerial) -> Result<std::shared_ptr<IblBacking>> {
+        if (allowRecycle && mediumHandle.valid()) {
+            for (auto it = iblBackingPool_.begin(); it != iblBackingPool_.end(); ++it) {
+                if (it->backing && it->backing.use_count() == 1 &&
+                    (!it->completion.valid() || it->completion.isComplete()) &&
+                    (frameSerial_ == 0 || it->retiredFrame < frameSerial_)) {
+                    auto recycled = std::move(it->backing);
+                    iblBackingPool_.erase(it);
+                    recycled->atmosphere.resetForReuse();
+                    recycled->atmosphere.setSharedMedium(mediumHandle);
+                    recycled->atmosphere.setSharedCloudLighting(cloudLightingHandle);
+                    recycled->atmosphere.setSharedCloudShadow(cloudShadowHandle);
+                    if (needAerial && !recycled->atmosphere.hasAerialBuffer()) {
+                        if (auto r = recycled->atmosphere.ensureAerialBuffer(log); !r) { return makeError(r.error()); }
+                    }
+                    recycled->hasAerial = needAerial && recycled->atmosphere.hasAerialBuffer();
+                    return recycled;
+                }
+            }
+        }
+        auto backing = std::make_shared<IblBacking>();
+        AtmosphereResourcesGPU::InitDesc initDesc{
+            .sharedMediumPublication = pendingMediumAtmosphere,
+            .expectedMediumParameters = expectedMediumParams,
+            .sharedMedium = mediumHandle,
+            .sharedCloudLighting = cloudLightingHandle,
+            .sharedCloudShadow = cloudShadowHandle,
+            .preparedKernels = atmosphereKernels_,
+            .allocateCloudNeuralEnvLut = false,
+            .allocateAerialBuffer = needAerial,
+            .allocateParameterBuffer = false,
+        };
+        if (auto r = backing->atmosphere.initialize(device, initDesc, log); !r) { return makeError(r.error()); }
+        constexpr uint32_t width = AtmosphereResourcesGPU::kRadianceWidth;
+        constexpr uint32_t height = AtmosphereResourcesGPU::kRadianceHeight;
+        constexpr uint64_t coefficientBytes = kEnvironmentSHCoefficientCount * sizeof(std::array<float, 4>);
+        constexpr uint64_t partialBytes = ((uint64_t(width) * height + kEnvironmentSHThreadCount - 1) /
+            kEnvironmentSHThreadCount) * coefficientBytes;
+        auto allocate = [&](std::unique_ptr<Buffer>& buffer, uint64_t size) {
+            return device.createBuffer({.size = size, .structureStride = 16,
+                .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy})
+                .transform([&](auto value) { buffer = std::move(value); });
+        };
+        if (auto r = allocate(backing->sphericalHarmonicsBuffer, coefficientBytes); !r) { return makeError(r.error()); }
+        if (auto r = allocate(backing->prefilteredSpecularBuffer, kEnvironmentSpecularBytes); !r) { return makeError(r.error()); }
+        if (auto r = backing->filteredSpecular.initialize(device, log); !r) { return makeError(r.error()); }
+        if (auto r = allocate(backing->partials, partialBytes); !r) { return makeError(r.error()); }
+        if (auto r = backing->pdf.initialize(device, width, height, "Physical atmosphere PDF", log); !r) { return makeError(r.error()); }
+        backing->hasAerial = needAerial;
+        return backing;
+    };
+
+    const auto offerCloudShadowBackingToPool = [this](RenderSubsystemHost* hostPtr,
+        const AtmosphereResourcesGPU::SharedCloudShadowHandle& handle,
+        const GPUCompletionPoint& completion) {
+        if (!handle.valid()) { return; }
+        if (cloudShadowBackingPool_.size() >= kBackingPoolCapacity) {
+            if (hostPtr != nullptr) { hostPtr->retire(cloudShadowBackingPool_.front().handle.owner); }
+            cloudShadowBackingPool_.erase(cloudShadowBackingPool_.begin());
+        }
+        cloudShadowBackingPool_.push_back(PooledCloudShadowBacking{
+            .handle = handle,
+            .completion = completion,
+            .retiredFrame = frameSerial_,
+        });
+    };
+
+    const auto offerIblBackingToPool = [this](RenderSubsystemHost* hostPtr,
+        const std::shared_ptr<IblBacking>& backing,
+        const GPUCompletionPoint& completion) {
+        if (!backing) { return; }
+        if (iblBackingPool_.size() >= kBackingPoolCapacity) {
+            if (hostPtr != nullptr) { hostPtr->retire(iblBackingPool_.front().backing); }
+            iblBackingPool_.erase(iblBackingPool_.begin());
+        }
+        iblBackingPool_.push_back(PooledIblBacking{
+            .backing = backing,
+            .completion = completion,
+            .retiredFrame = frameSerial_,
+        });
+    };
+
+    const auto populateSetFromBundle = [&](const std::shared_ptr<ResolvedPhysicalBundle>& bundle,
+        bool sameFrameRepeat, bool cacheHit) {
+        const auto& ibl = *bundle->ibl;
+        const auto& shadow = *bundle->cloudShadow;
+        const auto& backing = *ibl.backing;
+        const auto& paramSlot = *bundle->parameters;
+        const auto& cl = bundle->cloudLighting;
+
+        EnvironmentLightingSnapshot resolved = snapshot_;
+        resolved.source = environment::EnvironmentSource::PhysicalAtmosphere;
+        resolved.settings.enabled = true;
+        resolved.settings.path.clear();
+        resolved.settings.intensity = 1.0f;
+        resolved.settings.rotationDegrees = 0.0f;
+        resolved.settings.sourceColorSpace = kACEScg;
+        resolved.settings.sourceColorSpaceExplicit = true;
+        resolved.status = EnvironmentLightingStatus::Ready;
+        resolved.error.clear();
+        resolved.radianceView = backing.atmosphere.radianceView();
+        resolved.pdfView = backing.pdf.view();
+        resolved.sphericalHarmonicsBuffer = backing.sphericalHarmonicsBuffer.get();
+        resolved.prefilteredSpecularBuffer = backing.prefilteredSpecularBuffer.get();
+        resolved.prefilteredSpecularView = backing.filteredSpecular.view.get();
+        resolved.prefilteredSpecularSampler = resolved.prefilteredSpecularView ? &backing.filteredSpecular.sampler : nullptr;
+        resolved.atmosphereParametersBuffer = paramSlot.buffer.get();
+        resolved.transmittanceView = backing.atmosphere.transmittanceView();
+        resolved.multiScatteringView = backing.atmosphere.multiScatteringView();
+        resolved.skyView = backing.atmosphere.skyView();
+        resolved.aerialPerspectiveBuffer = backing.atmosphere.aerialBuffer();
+        resolved.cloudShadowView = shadow.handle.view;
+        resolved.cloudNeuralEnvLutView = (cl && cl->handle.hasNeuralEnvLut)
+            ? cl->handle.cloudNeuralEnvLutView : backing.atmosphere.cloudNeuralEnvLutView();
+        resolved.cloudNeuralProfile = atmosphereCloudNeuralProfile(paramSlot.patchedParameters);
+        if (request.needCelestial && set->celestial.buffer != nullptr) {
+            resolved.celestialLightsBuffer = set->celestial.buffer.get();
+            resolved.celestialResourceRevision = set->celestial.revision;
+        }
+        resolved.width = AtmosphereResourcesGPU::kRadianceWidth;
+        resolved.height = AtmosphereResourcesGPU::kRadianceHeight;
+        resolved.resourceRevision = bundle->combinedRevision;
+        resolved.mapAvailable = true;
+        resolved.retainedResources = bundle;
+
+        set->logicalId = makeLogicalResourceId("render.environment", "physical", request.viewId, 0);
+        set->version = ResourceVersionId{
+            .logicalId = set->logicalId,
+            .version = bundle->combinedAllocationGeneration,
+            .contentRevision = bundle->combinedRevision,
+            .allocationGeneration = bundle->combinedAllocationGeneration,
+        };
+        set->contentKey = contentKey;
+        set->mediumKey = mediumKey;
+        set->cacheHit = cacheHit;
+        set->mediumShared = ibl.mediumShared;
+        set->producedThisFrame = bundle->producedThisFrame;
+        set->parametersNeedsHostBarrier = bundle->parametersNeedsHostBarrier;
+        set->lighting = std::move(resolved);
+        set->atmosphereParameters = &paramSlot.patchedParameters;
+        set->sunDirectionRadius = paramSlot.patchedParameters.sunDirectionRadius;
+        const GPUCompletionPoint iblCompletion = ibl.committed ? ibl.completion : GPUCompletionPoint{};
+        const GPUCompletionPoint shadowCompletion = shadow.committed ? shadow.completion : GPUCompletionPoint{};
+        const GPUCompletionPoint clCompletion = (cl && cl->committed) ? cl->completion : GPUCompletionPoint{};
+        set->producerCompletion = (shadow.allocationGeneration > ibl.allocationGeneration && shadowCompletion.valid())
+            ? shadowCompletion
+            : (iblCompletion.valid() ? iblCompletion : shadowCompletion);
+        set->producerDedupKey = bundle->producedThisFrame ? bundle->producerDedupKey : 0;
+
+        const auto mediumHandle = backing.atmosphere.sharedMediumHandle(&ibl.parameters);
+        const GPUCompletionPoint mediumCompletion = ibl.mediumCompletion.valid()
+            ? ibl.mediumCompletion : iblCompletion;
+        const bool mediumWrittenHere = bundle->mediumProducedThisFrame && !sameFrameRepeat;
+        const bool iblWrittenHere = bundle->iblProducedThisFrame && !sameFrameRepeat;
+        const bool shadowWrittenHere = bundle->cloudShadowProducedThisFrame && !sameFrameRepeat;
+        const bool clWrittenHere = bundle->cloudLightingProducedThisFrame && !sameFrameRepeat;
+
+        set->publications.push_back(makePublishedTexture("atmosphere.transmittance", 0,
+            ibl.mediumContentRevision, ibl.mediumAllocationGeneration,
+            backing.atmosphere.transmittanceTexture(), backing.atmosphere.transmittanceView(),
+            mediumHandle.transmittanceOwner ? mediumHandle.transmittanceOwner : std::static_pointer_cast<void>(bundle),
+            mediumCompletion, mediumWrittenHere));
+        set->publications.push_back(makePublishedTexture("atmosphere.multiScattering", 0,
+            ibl.mediumContentRevision, ibl.mediumAllocationGeneration,
+            backing.atmosphere.multiScatteringTexture(), backing.atmosphere.multiScatteringView(),
+            mediumHandle.multiScatteringOwner ? mediumHandle.multiScatteringOwner : std::static_pointer_cast<void>(bundle),
+            mediumCompletion, mediumWrittenHere));
+        set->publications.push_back(makePublishedTexture("atmosphere.skyView", request.viewId,
+            ibl.revision, ibl.allocationGeneration, backing.atmosphere.skyViewTexture(),
+            backing.atmosphere.skyView(), bundle, iblCompletion, iblWrittenHere));
+        set->publications.push_back(makePublishedTexture("atmosphere.radiance", request.viewId,
+            ibl.revision, ibl.allocationGeneration, backing.atmosphere.radianceTexture(),
+            backing.atmosphere.radianceView(), bundle, iblCompletion, iblWrittenHere));
+        set->publications.push_back(makePublishedTexture("atmosphere.cloudShadow", request.viewId,
+            shadow.revision, shadow.allocationGeneration, shadow.handle.texture,
+            shadow.handle.view, bundle->cloudShadow, shadowCompletion, shadowWrittenHere));
+        if (cl && cl->handle.hasNeuralEnvLut && cl->handle.cloudNeuralEnvLutTexture != nullptr &&
+            cl->handle.cloudNeuralEnvLutView != nullptr) {
+            set->publications.push_back(makePublishedTexture("atmosphere.cloudNeuralEnvLut", request.viewId,
+                ibl.revision, cl->allocationGeneration, cl->handle.cloudNeuralEnvLutTexture,
+                cl->handle.cloudNeuralEnvLutView, cl->handle.cloudNeuralEnvLutOwner, clCompletion, clWrittenHere));
+        }
+        if (backing.atmosphere.aerialBuffer() != nullptr) {
+            set->publications.push_back(makePublishedBuffer("atmosphere.aerialPerspective", request.viewId,
+                ibl.revision, ibl.allocationGeneration, backing.atmosphere.aerialBuffer(),
+                bundle, iblCompletion, false, iblWrittenHere));
+        }
+        set->publications.push_back(makePublishedBuffer("atmosphere.parameters", request.viewId,
+            bundle->combinedRevision, bundle->combinedAllocationGeneration, paramSlot.buffer.get(),
+            bundle->parameters, {}, bundle->parametersNeedsHostBarrier, false));
+        if (backing.pdf.valid() && backing.pdf.texture() != nullptr) {
+            set->publications.push_back(makePublishedTexture("atmosphere.pdf", request.viewId,
+                ibl.revision, ibl.allocationGeneration, backing.pdf.texture(),
+                backing.pdf.view(), bundle, iblCompletion, iblWrittenHere));
+        }
+        set->publications.push_back(makePublishedBuffer("atmosphere.sphericalHarmonics", request.viewId,
+            ibl.revision, ibl.allocationGeneration, backing.sphericalHarmonicsBuffer.get(),
+            bundle, iblCompletion, false, iblWrittenHere));
+        set->publications.push_back(makePublishedBuffer("atmosphere.prefilteredSpecular", request.viewId,
+            ibl.revision, ibl.allocationGeneration, backing.prefilteredSpecularBuffer.get(),
+            bundle, iblCompletion, false, iblWrittenHere));
+        if (backing.filteredSpecular.texture != nullptr) {
+            set->publications.push_back(makePublishedTexture("atmosphere.filteredSpecular", request.viewId,
+                ibl.revision, ibl.allocationGeneration, backing.filteredSpecular.texture.get(),
+                backing.filteredSpecular.view.get(), bundle, iblCompletion, iblWrittenHere));
+        }
+        if (request.needCelestial && set->celestial.buffer != nullptr) {
+            set->publications.push_back(makePublishedBuffer("celestialLights", 0,
+                set->celestial.revision, set->celestial.revision, set->celestial.buffer.get(),
+                set->celestial.buffer, {}, set->celestialNeedsHostBarrier, false));
+        }
+    };
+
+    RenderSubsystemHost* hostPtr = &host;
+    std::scoped_lock lock(physicalMutex_);
+
+    if (frameResolvedBundleSerial_ != frameSerial_) {
+        frameResolvedBundles_.clear();
+        frameResolvedBundleSerial_ = frameSerial_;
+    }
+    // Prune abandoned slicing jobs if their nonWindKey disappeared for many frames.
+    std::erase_if(pendingCloudShadowJobs_, [&](const std::shared_ptr<PendingCloudShadowJob>& job) {
+        if (!job || (frameSerial_ > job->lastScheduledFrame + 16)) {
+            if (job) { host.retire(job); }
+            return true;
+        }
+        return false;
+    });
+    std::erase_if(pendingIblJobs_, [&](const std::shared_ptr<PendingIblJob>& job) {
+        if (!job || (frameSerial_ > job->lastScheduledFrame + 16)) {
+            if (job) { host.retire(job); }
+            return true;
+        }
+        return false;
+    });
+
+    auto& contentRevision = contentRevisionByKey_[contentKey];
+    if (contentRevision == 0) { contentRevision = ++nextContentRevision_; }
+    auto& mediumContentRevision = mediumContentRevisionByKey_[mediumKey];
+    if (mediumContentRevision == 0) { mediumContentRevision = ++nextMediumContentRevision_; }
+
+    // -------------------------------------------------------------------------
+    // Step 1: Same-frame exact reuse (e.g., Deferred + VolumetricCloudViewPass)
+    // -------------------------------------------------------------------------
+    for (const auto& bundle : frameResolvedBundles_) {
+        if (!bundle || !bundle->ibl || !bundle->cloudShadow || !bundle->parameters) { continue; }
+        if (bundle->ibl->cancelled || bundle->cloudShadow->cancelled) { continue; }
+        if (std::memcmp(&bundle->parameters->unpatchedParameters, &parameters, sizeof(parameters)) != 0) { continue; }
+        if (request.needAerialBuffer && !bundle->ibl->hasAerial) {
+            if (!bundle->ibl->committed && bundle->ibl->preparedFrameSerial == frameSerial_) {
+                if (auto r = bundle->ibl->backing->atmosphere.ensureAerialBuffer(log); !r) {
+                    return makeError(r.error());
+                }
+                bundle->ibl->hasAerial = true;
+                bundle->ibl->backing->hasAerial = true;
             } else {
+                continue;
+            }
+        }
+        bundle->ibl->lastUsedFrame = frameSerial_;
+        bundle->cloudShadow->lastUsedFrame = frameSerial_;
+        ++physicalCacheHitCount_;
+        populateSetFromBundle(bundle, true, true);
+        return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 2: Cross-frame exact-match fast path (zero buffer writes, exact
+    //         retainedResources pointer reuse for static frames / repeated).
+    // -------------------------------------------------------------------------
+    auto exactIblIt = std::find_if(iblPublications_.begin(), iblPublications_.end(),
+        [&](const IblCacheEntry& entry) {
+            return entry.ibl && entry.ibl->committed && !entry.ibl->cancelled &&
+                entry.exactBundle && entry.exactBundle->cloudShadow &&
+                entry.exactBundle->cloudShadow->committed && !entry.exactBundle->cloudShadow->cancelled &&
+                (!request.needAerialBuffer || entry.ibl->hasAerial) &&
+                std::memcmp(&entry.ibl->parameters, &parameters, sizeof(parameters)) == 0 &&
+                std::memcmp(&entry.exactBundle->cloudShadow->parameters, &parameters, sizeof(parameters)) == 0;
+        });
+    if (exactIblIt != iblPublications_.end()) {
+        IblCacheEntry entry = std::move(*exactIblIt);
+        iblPublications_.erase(exactIblIt);
+        iblPublications_.push_back(entry);
+        entry.ibl->lastUsedFrame = frameSerial_;
+        entry.exactBundle->cloudShadow->lastUsedFrame = frameSerial_;
+        if (entry.exactBundle->cloudLighting) { entry.exactBundle->cloudLighting->lastUsedFrame = frameSerial_; }
+        hydrateMediumCompletion(*entry.ibl);
+        // Touch LRU for matching shadow & cloud lighting entries too.
+        auto shadowIt = std::find(cloudShadowPublications_.begin(), cloudShadowPublications_.end(),
+            entry.exactBundle->cloudShadow);
+        if (shadowIt != cloudShadowPublications_.end()) {
+            auto s = std::move(*shadowIt);
+            cloudShadowPublications_.erase(shadowIt);
+            cloudShadowPublications_.push_back(std::move(s));
+        }
+        if (entry.exactBundle->cloudLighting) {
+            auto clIt = std::find(cloudLightingPublications_.begin(), cloudLightingPublications_.end(),
+                entry.exactBundle->cloudLighting);
+            if (clIt != cloudLightingPublications_.end()) {
+                auto cl = std::move(*clIt);
+                cloudLightingPublications_.erase(clIt);
+                cloudLightingPublications_.push_back(std::move(cl));
+            }
+        }
+        ++physicalCacheHitCount_;
+        auto exactBundle = entry.exactBundle;
+        exactBundle->producedThisFrame = false;
+        exactBundle->iblProducedThisFrame = false;
+        exactBundle->cloudShadowProducedThisFrame = false;
+        exactBundle->cloudLightingProducedThisFrame = false;
+        exactBundle->mediumProducedThisFrame = false;
+        exactBundle->parametersNeedsHostBarrier = false;
+        exactBundle->wasCacheHit = true;
+        frameResolvedBundles_.push_back(exactBundle);
+        populateSetFromBundle(exactBundle, false, true);
+        return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
+    }
+
+    // Helper lambdas for committing superseded wind publications.
+    const auto commitCloudShadow = [this, offerCloudShadowBackingToPool](RenderSubsystemHost* hostCallbackPtr,
+        const std::shared_ptr<CloudShadowPublication>& shadowPub,
+        const GPUCompletionPoint& acceptedCompletion) {
+        std::erase(pendingCloudShadowPublications_, shadowPub);
+        if (shadowPub->cancelled) { return; }
+        shadowPub->committed = true;
+        shadowPub->completion = acceptedCompletion;
+        auto sameNonWind = std::find_if(cloudShadowPublications_.begin(), cloudShadowPublications_.end(),
+            [&](const auto& candidate) {
+                return candidate == shadowPub ||
+                    (candidate->committed && !candidate->cancelled &&
+                        sameNonWindAtmosphereParameters(candidate->parameters, candidate->wind,
+                            shadowPub->parameters, shadowPub->wind));
+            });
+        if (sameNonWind != cloudShadowPublications_.end()) {
+            if (*sameNonWind != shadowPub) {
+                if (shadowPub->wind.activeClouds) {
+                    offerCloudShadowBackingToPool(hostCallbackPtr, (*sameNonWind)->handle, (*sameNonWind)->completion);
+                }
+                hostCallbackPtr->retire(*sameNonWind);
+            }
+            cloudShadowPublications_.erase(sameNonWind);
+        } else if (cloudShadowPublications_.size() >= kPhysicalCacheCapacity) {
+            hostCallbackPtr->retire(cloudShadowPublications_.front());
+            cloudShadowPublications_.erase(cloudShadowPublications_.begin());
+        }
+        cloudShadowPublications_.push_back(shadowPub);
+    };
+
+    const auto commitIbl = [this, offerIblBackingToPool](RenderSubsystemHost* hostCallbackPtr,
+        const std::shared_ptr<IblPublication>& iblPub,
+        const std::shared_ptr<ResolvedPhysicalBundle>& exactBundle,
+        const GPUCompletionPoint& acceptedCompletion) {
+        std::erase(pendingIblPublications_, iblPub);
+        if (iblPub->cancelled) { return; }
+        iblPub->committed = true;
+        iblPub->completion = acceptedCompletion;
+        auto sameNonWind = std::find_if(iblPublications_.begin(), iblPublications_.end(),
+            [&](const IblCacheEntry& candidate) {
+                return candidate.ibl == iblPub ||
+                    (candidate.ibl && candidate.ibl->committed && !candidate.ibl->cancelled &&
+                        sameNonWindAtmosphereParameters(candidate.ibl->parameters, candidate.ibl->wind,
+                            iblPub->parameters, iblPub->wind));
+            });
+        if (sameNonWind != iblPublications_.end()) {
+            if (sameNonWind->ibl != iblPub) {
+                if (iblPub->wind.activeClouds) {
+                    offerIblBackingToPool(hostCallbackPtr, sameNonWind->ibl->backing, sameNonWind->ibl->completion);
+                }
+                hostCallbackPtr->retire(sameNonWind->exactBundle);
+                hostCallbackPtr->retire(sameNonWind->ibl);
+            }
+            iblPublications_.erase(sameNonWind);
+        } else if (iblPublications_.size() >= kPhysicalCacheCapacity) {
+            hostCallbackPtr->retire(iblPublications_.front().exactBundle);
+            hostCallbackPtr->retire(iblPublications_.front().ibl);
+            iblPublications_.erase(iblPublications_.begin());
+        }
+        iblPublications_.push_back(IblCacheEntry{.ibl = iblPub, .exactBundle = exactBundle});
+    };
+
+    // -------------------------------------------------------------------------
+    // Step 3: Non-wind match -> Tier 1 (0 GPU), Tier 2 (CloudShadow 4-phase or
+    //         sync), Tier 3 (IBL 5-phase), or fallthrough to full sync rebuild.
+    // -------------------------------------------------------------------------
+    if (wind.activeClouds) {
+        auto iblIt = std::find_if(iblPublications_.begin(), iblPublications_.end(),
+            [&](const IblCacheEntry& entry) {
+                return entry.ibl && entry.ibl->committed && !entry.ibl->cancelled &&
+                    (!request.needAerialBuffer || entry.ibl->hasAerial) &&
+                    sameNonWindAtmosphereParameters(entry.ibl->parameters, entry.ibl->wind, parameters, wind);
+            });
+        auto shadowIt = std::find_if(cloudShadowPublications_.begin(), cloudShadowPublications_.end(),
+            [&](const std::shared_ptr<CloudShadowPublication>& candidate) {
+                return candidate && candidate->committed && !candidate->cancelled &&
+                    sameNonWindAtmosphereParameters(candidate->parameters, candidate->wind, parameters, wind);
+            });
+        auto clIt = std::find_if(cloudLightingPublications_.begin(), cloudLightingPublications_.end(),
+            [&](const std::shared_ptr<CloudLightingPublication>& candidate) {
+                return candidate && candidate->committed && !candidate->cancelled &&
+                    sameNonWindAtmosphereParameters(candidate->parameters, candidate->wind, parameters, wind);
+            });
+
+        if (iblIt != iblPublications_.end() && shadowIt != cloudShadowPublications_.end() &&
+            clIt != cloudLightingPublications_.end()) {
+            IblCacheEntry iblEntry = std::move(*iblIt);
+            iblPublications_.erase(iblIt);
+            iblPublications_.push_back(iblEntry);
+            auto committedIbl = iblEntry.ibl;
+
+            auto committedShadow = std::move(*shadowIt);
+            cloudShadowPublications_.erase(shadowIt);
+            cloudShadowPublications_.push_back(committedShadow);
+
+            auto committedCl = std::move(*clIt);
+            cloudLightingPublications_.erase(clIt);
+            cloudLightingPublications_.push_back(committedCl);
+
+            committedIbl->lastUsedFrame = frameSerial_;
+            committedShadow->lastUsedFrame = frameSerial_;
+            committedCl->lastUsedFrame = frameSerial_;
+            hydrateMediumCompletion(*committedIbl);
+
+            const auto shadowEval = evaluateWindDrift(committedShadow->wind, wind);
+            const auto iblEval = evaluateWindDrift(committedIbl->wind, wind);
+            const bool shadowWithin = !shadowEval.discontinuity &&
+                (wind.voxelCloud ? (shadowEval.driftMetres == 0.0) : (shadowEval.driftMetres < shadowThresholdMetres));
+            const bool iblWithin = !iblEval.discontinuity && (iblEval.driftMetres < iblThresholdMetres);
+            const bool smoothWindEligible = allowTimeSlicing && !wind.voxelCloud &&
+                !shadowEval.discontinuity && !iblEval.discontinuity &&
+                shadowEval.driftMetres < kSmoothWindMaxJumpMetres &&
+                iblEval.driftMetres < kSmoothWindMaxJumpMetres;
+
+            auto shadowJobIt = std::find_if(pendingCloudShadowJobs_.begin(), pendingCloudShadowJobs_.end(),
+                [&](const auto& job) { return job && job->nonWindKey == nonWindKey; });
+            auto iblJobIt = std::find_if(pendingIblJobs_.begin(), pendingIblJobs_.end(),
+                [&](const auto& job) { return job && job->nonWindKey == nonWindKey; });
+
+            // Abort stale/invalidated slicing jobs if wind jumped, rewound, or switched to sync resolveRadiance.
+            if (!smoothWindEligible) {
+                if (shadowJobIt != pendingCloudShadowJobs_.end()) {
+                    host.retire(*shadowJobIt);
+                    pendingCloudShadowJobs_.erase(shadowJobIt);
+                    shadowJobIt = pendingCloudShadowJobs_.end();
+                }
+                if (iblJobIt != pendingIblJobs_.end()) {
+                    host.retire(*iblJobIt);
+                    pendingIblJobs_.erase(iblJobIt);
+                    iblJobIt = pendingIblJobs_.end();
+                }
+            } else {
+                if (shadowJobIt != pendingCloudShadowJobs_.end() &&
+                    (*shadowJobIt)->phaseInFlight && (*shadowJobIt)->lastScheduledFrame != frameSerial_) {
+                    host.retire(*shadowJobIt);
+                    pendingCloudShadowJobs_.erase(shadowJobIt);
+                    shadowJobIt = pendingCloudShadowJobs_.end();
+                }
+                if (iblJobIt != pendingIblJobs_.end() &&
+                    (*iblJobIt)->phaseInFlight && (*iblJobIt)->lastScheduledFrame != frameSerial_) {
+                    host.retire(*iblJobIt);
+                    pendingIblJobs_.erase(iblJobIt);
+                    iblJobIt = pendingIblJobs_.end();
+                }
+            }
+
+            // Helper to build a live Tier 1 bundle serving committed (or newly promoted) IBL + CloudShadow.
+            const auto makeServedBundle = [&](
+                const std::shared_ptr<IblPublication>& servedIbl,
+                const std::shared_ptr<CloudShadowPublication>& servedShadow,
+                bool producedThisFrame,
+                bool iblProduced,
+                bool shadowProduced,
+                uint64_t dedupKey,
+                bool wasCacheHit) -> Result<std::shared_ptr<ResolvedPhysicalBundle>> {
+                auto slotResult = writeParameterSlot(parameters,
+                    committedCl->handle.cloudLightingShaderIndex, servedShadow->handle.shaderIndex);
+                if (!slotResult) { return makeError(slotResult.error()); }
+                auto bundle = std::make_shared<ResolvedPhysicalBundle>();
+                bundle->ibl = servedIbl;
+                bundle->cloudShadow = servedShadow;
+                bundle->cloudLighting = committedCl;
+                bundle->parameters = std::move(*slotResult);
+                computeCombinedVersion(*servedIbl, *servedShadow,
+                    bundle->combinedRevision, bundle->combinedAllocationGeneration);
+                bundle->producerDedupKey = dedupKey;
+                bundle->producedThisFrame = producedThisFrame;
+                bundle->iblProducedThisFrame = iblProduced;
+                bundle->cloudShadowProducedThisFrame = shadowProduced;
+                bundle->parametersNeedsHostBarrier = true;
+                bundle->wasCacheHit = wasCacheHit;
+                return bundle;
+            };
+
+            const auto scheduleCloudShadowSlice = [&](const std::shared_ptr<PendingCloudShadowJob>& job)
+                -> Result<std::shared_ptr<const EnvironmentResourceSet>> {
+                const uint32_t phase = job->nextPhase;
+                const bool finalPhase = (phase + 1u == kCloudShadowSlicePhases);
+                const uint32_t rowsPerPhase = AtmosphereResourcesGPU::kCloudShadowSize / kCloudShadowSlicePhases;
+                const uint32_t rowOffset = phase * rowsPerPhase;
+                const uint64_t dedupKey = makeDedupKey(nonWindKey ^ (uint64_t(phase + 1u) << 56));
+                job->phaseInFlight = true;
+                job->lastScheduledFrame = frameSerial_;
+                job->activePhaseDedupKey = dedupKey;
+
+                auto bundleResult = makeServedBundle(
+                    committedIbl,
+                    finalPhase ? job->target : committedShadow,
+                    finalPhase,
+                    false,
+                    finalPhase,
+                    finalPhase ? dedupKey : 0ull,
+                    !finalPhase);
+                if (!bundleResult) { return makeError(bundleResult.error()); }
+                auto bundle = std::move(*bundleResult);
+                frameResolvedBundles_.push_back(bundle);
+                populateSetFromBundle(bundle, false, !finalPhase);
+                if (!finalPhase) {
+                    ++physicalCacheHitCount_;
+                    ++windParameterHitCount_;
+                }
+
+                RenderGraphProviderProducerWork work;
+                work.debugName = finalPhase ? "EnvironmentProvider.CloudShadow" : "EnvironmentProvider.CloudShadowSlice";
+                work.providerId = kSubsystemId;
+                work.dedupKey = dedupKey;
+                work.preferredQueue = QueueType::Graphics;
+                if (finalPhase) {
+                    for (const auto& pub : set->publications) {
+                        if (pub.writtenByProducer) {
+                            work.producedResources.push_back(pub.logicalId);
+                            work.publications.push_back(pub);
+                        }
+                    }
+                }
+                const GPUCompletionPoint waitComp = phase == 0u ? committedIbl->mediumCompletion : job->lastPhaseCompletion;
+                if (waitComp.valid() && waitComp.isSubmitted() && !waitComp.isCancelled()) {
+                    work.waitCompletions.push_back(waitComp);
+                }
+                const auto kernelsCopy = atmosphereKernels_;
+                work.record = [this, job, kernelsCopy, phase, rowOffset, rowsPerPhase, finalPhase](
+                    CommandBuffer& commands, std::string& recordLog) -> Result<> {
+                    if (auto r = commands.retainResource(job->target); !r) { return r; }
+                    if (auto r = commands.retainResource(job->frozenParams); !r) { return r; }
+                    if (auto* frame = RenderFrameContext::from(commands)) {
+                        frame->retain(job->target);
+                        frame->retain(job->frozenParams);
+                    }
+                    if (phase == 0u) { commands.hostWriteBarrier(); }
+                    auto result = AtmosphereResourcesGPU::recordCloudShadow(
+                        commands, *kernelsCopy, job->medium, job->target->handle,
+                        *job->frozenParams->buffer, rowOffset, rowsPerPhase, phase > 0u, recordLog);
+                    if (!result) { return result; }
+                    if (finalPhase) {
+                        ++cloudShadowProducerCount_;
+                        ++physicalProducerCount_;
+                    }
+                    return {};
+                };
+                work.onAccepted = [this, hostPtr, job, finalPhase, commitCloudShadow](
+                    const GPUCompletionPoint& acceptedCompletion) {
+                    std::scoped_lock acceptLock(physicalMutex_);
+                    if (job->target->cancelled) { return; }
+                    job->lastPhaseCompletion = acceptedCompletion;
+                    job->phaseInFlight = false;
+                    ++job->nextPhase;
+                    if (finalPhase) {
+                        commitCloudShadow(hostPtr, job->target, acceptedCompletion);
+                        std::erase(pendingCloudShadowJobs_, job);
+                    }
+                };
+                work.onCancelled = [this, hostPtr, job, bundle]() {
+                    std::scoped_lock cancelLock(physicalMutex_);
+                    job->target->cancelled = true;
+                    job->phaseInFlight = false;
+                    std::erase(pendingCloudShadowJobs_, job);
+                    std::erase(frameResolvedBundles_, bundle);
+                    hostPtr->retire(job->target);
+                    hostPtr->retire(job->frozenParams);
+                };
+                outProducerWork = std::move(work);
+                return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
+            };
+
+            const auto scheduleIblSlice = [&](const std::shared_ptr<PendingIblJob>& job)
+                -> Result<std::shared_ptr<const EnvironmentResourceSet>> {
+                const uint32_t phase = job->nextPhase;
+                const bool finalPhase = (phase + 1u == kIblSlicePhases);
+                const uint64_t dedupKey = makeDedupKey(nonWindKey ^ (uint64_t(phase + 16u) << 56));
+                job->phaseInFlight = true;
+                job->lastScheduledFrame = frameSerial_;
+                job->activePhaseDedupKey = dedupKey;
+
+                auto bundleResult = makeServedBundle(
+                    finalPhase ? job->target : committedIbl,
+                    committedShadow,
+                    finalPhase,
+                    finalPhase,
+                    false,
+                    finalPhase ? dedupKey : 0ull,
+                    !finalPhase);
+                if (!bundleResult) { return makeError(bundleResult.error()); }
+                auto bundle = std::move(*bundleResult);
+                frameResolvedBundles_.push_back(bundle);
+                populateSetFromBundle(bundle, false, !finalPhase);
+                if (!finalPhase) {
+                    ++physicalCacheHitCount_;
+                    ++windParameterHitCount_;
+                }
+
+                RenderGraphProviderProducerWork work;
+                work.debugName = finalPhase ? "EnvironmentProvider.PhysicalIBL" : "EnvironmentProvider.IblSlice";
+                work.providerId = kSubsystemId;
+                work.dedupKey = dedupKey;
+                work.preferredQueue = QueueType::Graphics;
+                if (finalPhase) {
+                    for (const auto& pub : set->publications) {
+                        if (pub.writtenByProducer) {
+                            work.producedResources.push_back(pub.logicalId);
+                            work.publications.push_back(pub);
+                        }
+                    }
+                }
+                if (phase == 0u) {
+                    for (const auto& waitComp : {committedIbl->mediumCompletion, committedCl->completion, committedShadow->completion}) {
+                        if (waitComp.valid() && waitComp.isSubmitted() && !waitComp.isCancelled()) {
+                            work.waitCompletions.push_back(waitComp);
+                        }
+                    }
+                } else if (job->lastPhaseCompletion.valid() && job->lastPhaseCompletion.isSubmitted() &&
+                    !job->lastPhaseCompletion.isCancelled()) {
+                    work.waitCompletions.push_back(job->lastPhaseCompletion);
+                }
+                work.record = [this, job, phase, finalPhase](CommandBuffer& commands, std::string& recordLog) -> Result<> {
+                    if (auto r = commands.retainResource(job->target); !r) { return r; }
+                    if (auto r = commands.retainResource(job->shadow); !r) { return r; }
+                    if (auto r = commands.retainResource(job->cloudLighting); !r) { return r; }
+                    if (auto r = commands.retainResource(job->frozenParams); !r) { return r; }
+                    if (auto* frame = RenderFrameContext::from(commands)) {
+                        frame->retain(job->target);
+                        frame->retain(job->shadow);
+                        frame->retain(job->cloudLighting);
+                        frame->retain(job->frozenParams);
+                    }
+                    auto& backing = *job->target->backing;
+                    constexpr uint32_t width = AtmosphereResourcesGPU::kRadianceWidth;
+                    constexpr uint32_t height = AtmosphereResourcesGPU::kRadianceHeight;
+                    if (phase == 0u) {
+                        AtmosphereResourcesGPU::RecordOptions recOpts{
+                            .externalParametersBuffer = job->frozenParams->buffer.get(),
+                            .prebuiltPatchedParameters = &job->frozenParams->patchedParameters,
+                            .skipMedium = true,
+                            .skipCloudLighting = true,
+                            .skipCloudShadow = true,
+                            .skipAerial = !job->target->hasAerial,
+                            .needHostWriteBarrier = true,
+                            .allowRerecord = true,
+                        };
+                        auto r = backing.atmosphere.record(commands, job->envCopy, job->observerCopy, recordLog, recOpts);
+                        if (!r) { return r; }
+                        r = pdfCompute_.buildEnvironment(commands, *backing.atmosphere.radianceView(), backing.pdf);
+                        if (!r) { recordLog = "Physical atmosphere PDF precompute failed"; return r; }
+                        r = gpuPrecompute_->buildSH(commands, *backing.atmosphere.radianceView(), *backing.partials,
+                            *backing.sphericalHarmonicsBuffer, *backing.prefilteredSpecularBuffer, width, height, false);
+                        if (!r) { recordLog = "Physical atmosphere SH precompute failed"; return r; }
+                        BufferBarrierDesc shBarrier{
+                            .buffer = backing.sphericalHarmonicsBuffer.get(),
+                            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+                            .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+                        };
+                        return commands.synchronize({.buffers = {&shBarrier, 1}});
+                    }
+                    const uint32_t startLayer = (phase - 1u) * 2u;
+                    auto r = gpuPrecompute_->buildSpecular(commands, *backing.atmosphere.radianceView(), *backing.partials,
+                        *backing.sphericalHarmonicsBuffer, *backing.prefilteredSpecularBuffer,
+                        width, height, false, startLayer, 2u);
+                    if (!r) { recordLog = "Physical atmosphere GGX precompute slice failed"; return r; }
+                    if (finalPhase) {
+                        r = backing.filteredSpecular.copyFrom(commands, *backing.prefilteredSpecularBuffer);
+                        if (!r) { recordLog = "Physical environment filterable specular copy failed"; return r; }
+                        BufferBarrierDesc specBarrier{
+                            .buffer = backing.prefilteredSpecularBuffer.get(),
+                            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+                            .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+                        };
+                        r = commands.synchronize({.buffers = {&specBarrier, 1}});
+                        if (!r) { return r; }
+                        ++iblProducerCount_;
+                        ++physicalProducerCount_;
+                    }
+                    return {};
+                };
+                work.onAccepted = [this, hostPtr, job, finalPhase, commitIbl](
+                    const GPUCompletionPoint& acceptedCompletion) {
+                    std::scoped_lock acceptLock(physicalMutex_);
+                    if (job->target->cancelled) { return; }
+                    job->lastPhaseCompletion = acceptedCompletion;
+                    job->phaseInFlight = false;
+                    ++job->nextPhase;
+                    if (finalPhase) {
+                        commitIbl(hostPtr, job->target, nullptr, acceptedCompletion);
+                        std::erase(pendingIblJobs_, job);
+                    }
+                };
+                work.onCancelled = [this, hostPtr, job, bundle]() {
+                    std::scoped_lock cancelLock(physicalMutex_);
+                    job->target->cancelled = true;
+                    job->phaseInFlight = false;
+                    std::erase(pendingIblJobs_, job);
+                    std::erase(frameResolvedBundles_, bundle);
+                    hostPtr->retire(job->target);
+                    hostPtr->retire(job->frozenParams);
+                };
+                outProducerWork = std::move(work);
+                return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
+            };
+
+            // 3A: Continue an active 4-phase CloudShadow slice job.
+            if (shadowJobIt != pendingCloudShadowJobs_.end()) {
+                return scheduleCloudShadowSlice(*shadowJobIt);
+            }
+            // 3B: Continue an active 5-phase IBL slice job.
+            if (iblJobIt != pendingIblJobs_.end()) {
+                return scheduleIblSlice(*iblJobIt);
+            }
+            // 3C: Tier 1 — both CloudShadow and IBL within hysteresis! ZERO GPU work!
+            if (shadowWithin && iblWithin) {
+                auto bundleResult = makeServedBundle(committedIbl, committedShadow, false, false, false, 0ull, true);
+                if (!bundleResult) { return makeError(bundleResult.error()); }
+                auto bundle = std::move(*bundleResult);
+                frameResolvedBundles_.push_back(bundle);
+                ++physicalCacheHitCount_;
+                ++windParameterHitCount_;
+                populateSetFromBundle(bundle, false, true);
+                return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
+            }
+            // 3D: Smooth-wind 4-phase CloudShadow start (prioritized before IBL so SkyView reads fresh shadow).
+            if (!shadowWithin && smoothWindEligible) {
                 if (!atmosphereKernels_) {
                     auto prepared = AtmosphereResourcesGPU::prepareKernels(device, log);
                     if (!prepared) { return makeError(prepared.error()); }
                     atmosphereKernels_ = std::move(*prepared);
                 }
-                publication = std::make_shared<PhysicalPublication>();
-                publication->parameters = parameters;
-                publication->revision = contentRevision;
-                publication->contentKey = contentKey;
-                publication->mediumKey = mediumKey;
-                publication->mediumContentRevision = mediumContentRevision;
-                publication->allocationGeneration = ++nextPhysicalAllocationGeneration_;
-                publication->preparedFrameSerial = frameSerial_;
-                publication->lastUsedFrame = frameSerial_;
-                publication->producerDedupKey = contentKey ^ ((frameSerial_ + 1) * 0x9E3779B97F4A7C15ull);
-                if (publication->producerDedupKey == 0) {
-                    publication->producerDedupKey = contentKey;
+                auto handleResult = acquireCloudShadowHandle(true);
+                if (!handleResult) { return makeError(handleResult.error()); }
+                auto target = std::make_shared<CloudShadowPublication>();
+                target->handle = std::move(*handleResult);
+                target->parameters = parameters;
+                target->wind = wind;
+                target->revision = contentRevision;
+                target->contentKey = contentKey;
+                target->nonWindKey = nonWindKey;
+                target->allocationGeneration = ++nextPhysicalAllocationGeneration_;
+                target->preparedFrameSerial = frameSerial_;
+                target->lastUsedFrame = frameSerial_;
+                auto frozenResult = writeParameterSlot(parameters,
+                    committedCl->handle.cloudLightingShaderIndex, target->handle.shaderIndex);
+                if (!frozenResult) { return makeError(frozenResult.error()); }
+                auto job = std::make_shared<PendingCloudShadowJob>();
+                job->nonWindKey = nonWindKey;
+                job->target = std::move(target);
+                job->frozenParams = std::move(*frozenResult);
+                job->medium = committedIbl->backing->atmosphere.sharedMediumHandle(&committedIbl->parameters);
+                job->cloudLighting = committedCl;
+                pendingCloudShadowJobs_.push_back(job);
+                return scheduleCloudShadowSlice(job);
+            }
+            // 3E: Smooth-wind 5-phase IBL start (CloudShadow is already fresh!).
+            if (shadowWithin && !iblWithin && smoothWindEligible) {
+                if (!atmosphereKernels_) {
+                    auto prepared = AtmosphereResourcesGPU::prepareKernels(device, log);
+                    if (!prepared) { return makeError(prepared.error()); }
+                    atmosphereKernels_ = std::move(*prepared);
                 }
+                const auto mediumHandle = committedIbl->backing->atmosphere.sharedMediumHandle(&committedIbl->parameters);
+                const bool targetAerial = request.needAerialBuffer || committedIbl->hasAerial;
+                auto backingResult = acquireIblBacking(true, mediumHandle, nullptr, nullptr,
+                    committedCl->handle, committedShadow->handle, targetAerial);
+                if (!backingResult) { return makeError(backingResult.error()); }
+                auto target = std::make_shared<IblPublication>();
+                target->backing = std::move(*backingResult);
+                target->parameters = parameters;
+                target->wind = wind;
+                target->revision = contentRevision;
+                target->contentKey = contentKey;
+                target->nonWindKey = nonWindKey;
+                target->mediumKey = mediumKey;
+                target->mediumContentRevision = committedIbl->mediumContentRevision;
+                target->allocationGeneration = ++nextPhysicalAllocationGeneration_;
+                target->mediumAllocationGeneration = committedIbl->mediumAllocationGeneration;
+                target->mediumCompletion = committedIbl->mediumCompletion;
+                target->mediumShared = true;
+                target->hasAerial = targetAerial;
+                target->preparedFrameSerial = frameSerial_;
+                target->lastUsedFrame = frameSerial_;
+                auto frozenResult = writeParameterSlot(parameters,
+                    committedCl->handle.cloudLightingShaderIndex, committedShadow->handle.shaderIndex);
+                if (!frozenResult) { return makeError(frozenResult.error()); }
+                auto job = std::make_shared<PendingIblJob>();
+                job->nonWindKey = nonWindKey;
+                job->target = std::move(target);
+                job->shadow = committedShadow;
+                job->cloudLighting = committedCl;
+                job->frozenParams = std::move(*frozenResult);
+                job->medium = mediumHandle;
+                job->envCopy = request.environment;
+                job->observerCopy = request.observerWorldMetres;
+                pendingIblJobs_.push_back(job);
+                return scheduleIblSlice(job);
+            }
+            // 3F: Synchronous CloudShadow-only rebuild (e.g. voxel cloud move or sync resolveRadiance within IBL threshold).
+            if (!shadowWithin && iblWithin) {
+                if (!atmosphereKernels_) {
+                    auto prepared = AtmosphereResourcesGPU::prepareKernels(device, log);
+                    if (!prepared) { return makeError(prepared.error()); }
+                    atmosphereKernels_ = std::move(*prepared);
+                }
+                auto handleResult = acquireCloudShadowHandle(true);
+                if (!handleResult) { return makeError(handleResult.error()); }
+                auto newShadow = std::make_shared<CloudShadowPublication>();
+                newShadow->handle = std::move(*handleResult);
+                newShadow->parameters = parameters;
+                newShadow->wind = wind;
+                newShadow->revision = contentRevision;
+                newShadow->contentKey = contentKey;
+                newShadow->nonWindKey = nonWindKey;
+                newShadow->allocationGeneration = ++nextPhysicalAllocationGeneration_;
+                newShadow->preparedFrameSerial = frameSerial_;
+                newShadow->lastUsedFrame = frameSerial_;
+                newShadow->producerDedupKey = makeDedupKey(contentKey ^ 0x5A5A5A5Aull);
+                pendingCloudShadowPublications_.push_back(newShadow);
 
-                // Prefer committed cross-frame static medium cache first (retains
-                // only the two medium LUT image owners, independent of evicted
-                // sky/radiance/SH/specular publications).
-                AtmosphereResourcesGPU::SharedMediumHandle committedMediumHandle;
-                const AtmosphereResourcesGPU* pendingMediumAtmosphere = nullptr;
-                const GPUAtmosphereParameters* expectedMediumParams = nullptr;
-                auto mediumIter = std::find_if(mediumPublications_.begin(), mediumPublications_.end(),
-                    [&](const MediumPublication& candidate) {
-                        return candidate.medium.valid() && sameAtmosphereMedium(candidate.parameters, parameters);
-                    });
-                if (mediumIter != mediumPublications_.end()) {
-                    committedMediumHandle = mediumIter->medium;
-                    mediumWaitCompletion = mediumIter->completion;
-                    publication->mediumAllocationGeneration = mediumIter->allocationGeneration;
-                    publication->mediumCompletion = mediumIter->completion;
-                    mediumShared = true;
-                    auto promoted = std::move(*mediumIter);
-                    promoted.lastUsedFrame = frameSerial_;
-                    mediumPublications_.erase(mediumIter);
-                    mediumPublications_.push_back(std::move(promoted));
-                    ++mediumShareCount_;
-                } else {
-                    // Check same-frame pending medium producer so multiple views in
-                    // the first frame still share Transmittance + MultiScattering.
-                    auto pendingMedium = std::find_if(pendingFramePublications_.begin(), pendingFramePublications_.end(),
-                        [&](const auto& candidate) {
-                            return !candidate->cancelled && candidate->preparedFrameSerial == frameSerial_ &&
-                                !candidate->mediumShared && sameAtmosphereMedium(candidate->parameters, parameters);
-                        });
-                    if (pendingMedium != pendingFramePublications_.end()) {
-                        pendingMediumAtmosphere = &(*pendingMedium)->atmosphere;
-                        expectedMediumParams = &(*pendingMedium)->parameters;
-                        prerequisiteMediumDedupKey = (*pendingMedium)->producerDedupKey;
-                        publication->mediumAllocationGeneration = (*pendingMedium)->mediumAllocationGeneration;
-                        mediumShared = true;
-                        ++mediumShareCount_;
-                    } else {
-                        publication->mediumAllocationGeneration = ++nextMediumAllocationGeneration_;
+                auto bundleResult = makeServedBundle(committedIbl, newShadow, true, false, true,
+                    newShadow->producerDedupKey, false);
+                if (!bundleResult) {
+                    std::erase(pendingCloudShadowPublications_, newShadow);
+                    return makeError(bundleResult.error());
+                }
+                auto bundle = std::move(*bundleResult);
+                frameResolvedBundles_.push_back(bundle);
+                populateSetFromBundle(bundle, false, false);
+
+                RenderGraphProviderProducerWork work;
+                work.debugName = "EnvironmentProvider.CloudShadow";
+                work.providerId = kSubsystemId;
+                work.dedupKey = newShadow->producerDedupKey;
+                work.preferredQueue = QueueType::Graphics;
+                for (const auto& pub : set->publications) {
+                    if (pub.writtenByProducer) {
+                        work.producedResources.push_back(pub.logicalId);
+                        work.publications.push_back(pub);
                     }
                 }
-
-                publication->mediumShared = mediumShared;
-                const bool wantsCloudNeuralEnvLut = atmosphereCloudNeuralEnabled(parameters);
-                Result<> result = committedMediumHandle.valid()
-                    ? publication->atmosphere.initialize(device, log, committedMediumHandle, atmosphereKernels_, wantsCloudNeuralEnvLut)
-                    : publication->atmosphere.initialize(device, log, pendingMediumAtmosphere, expectedMediumParams, atmosphereKernels_, wantsCloudNeuralEnvLut);
-                if (!result) { return makeError(result.error()); }
-
-                constexpr uint32_t width = AtmosphereResourcesGPU::kRadianceWidth;
-                constexpr uint32_t height = AtmosphereResourcesGPU::kRadianceHeight;
-                constexpr uint64_t coefficientBytes = kEnvironmentSHCoefficientCount * sizeof(std::array<float, 4>);
-                constexpr uint64_t partialBytes = ((uint64_t(width) * height + kEnvironmentSHThreadCount - 1) /
-                    kEnvironmentSHThreadCount) * coefficientBytes;
-                auto allocate = [&](std::unique_ptr<Buffer>& buffer, uint64_t size) {
-                    return device.createBuffer({.size = size, .structureStride = 16,
-                        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
-                        .memoryLocation = MemoryLocation::Device,
-                        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy})
-                        .transform([&](auto value) { buffer = std::move(value); });
+                if (committedIbl->mediumCompletion.valid() && committedIbl->mediumCompletion.isSubmitted() &&
+                    !committedIbl->mediumCompletion.isCancelled()) {
+                    work.waitCompletions.push_back(committedIbl->mediumCompletion);
+                }
+                const auto kernelsCopy = atmosphereKernels_;
+                const auto mediumHandle = committedIbl->backing->atmosphere.sharedMediumHandle(&committedIbl->parameters);
+                work.record = [this, bundle, kernelsCopy, mediumHandle](
+                    CommandBuffer& commands, std::string& recordLog) -> Result<> {
+                    if (auto r = commands.retainResource(bundle); !r) { return r; }
+                    if (auto* frame = RenderFrameContext::from(commands)) { frame->retain(bundle); }
+                    commands.hostWriteBarrier();
+                    auto r = AtmosphereResourcesGPU::recordCloudShadow(
+                        commands, *kernelsCopy, mediumHandle, bundle->cloudShadow->handle,
+                        *bundle->parameters->buffer, 0u, 0u, false, recordLog);
+                    if (!r) { return r; }
+                    ++cloudShadowProducerCount_;
+                    ++physicalProducerCount_;
+                    return {};
                 };
-                if (!(result = allocate(publication->sphericalHarmonicsBuffer, coefficientBytes))) { return makeError(result.error()); }
-                if (!(result = allocate(publication->prefilteredSpecularBuffer, kEnvironmentSpecularBytes))) { return makeError(result.error()); }
-                if (!(result = publication->filteredSpecular.initialize(device, log))) { return makeError(result.error()); }
-                if (!(result = allocate(publication->partials, partialBytes))) { return makeError(result.error()); }
-                if (!(result = publication->pdf.initialize(device, width, height, "Physical atmosphere PDF", log))) { return makeError(result.error()); }
-                pendingFramePublications_.push_back(publication);
+                work.onAccepted = [this, hostPtr, newShadow, commitCloudShadow](
+                    const GPUCompletionPoint& acceptedCompletion) {
+                    std::scoped_lock acceptLock(physicalMutex_);
+                    commitCloudShadow(hostPtr, newShadow, acceptedCompletion);
+                };
+                work.onCancelled = [this, hostPtr, newShadow, bundle]() {
+                    std::scoped_lock cancelLock(physicalMutex_);
+                    newShadow->cancelled = true;
+                    std::erase(pendingCloudShadowPublications_, newShadow);
+                    std::erase(frameResolvedBundles_, bundle);
+                    hostPtr->retire(newShadow);
+                };
+                outProducerWork = std::move(work);
+                return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
             }
         }
     }
 
-    EnvironmentLightingSnapshot resolved = snapshot_;
-    resolved.source = environment::EnvironmentSource::PhysicalAtmosphere;
-    resolved.settings.enabled = true;
-    resolved.settings.path.clear();
-    resolved.settings.intensity = 1.0f;
-    resolved.settings.rotationDegrees = 0.0f;
-    resolved.settings.sourceColorSpace = kACEScg;
-    resolved.settings.sourceColorSpaceExplicit = true;
-    resolved.status = EnvironmentLightingStatus::Ready;
-    resolved.error.clear();
-    resolved.radianceView = publication->atmosphere.radianceView();
-    resolved.pdfView = publication->pdf.view();
-    resolved.sphericalHarmonicsBuffer = publication->sphericalHarmonicsBuffer.get();
-    resolved.prefilteredSpecularBuffer = publication->prefilteredSpecularBuffer.get();
-    resolved.prefilteredSpecularView = publication->filteredSpecular.view.get();
-    resolved.prefilteredSpecularSampler = resolved.prefilteredSpecularView ? &publication->filteredSpecular.sampler : nullptr;
-    resolved.atmosphereParametersBuffer = publication->atmosphere.parametersBuffer();
-    resolved.transmittanceView = publication->atmosphere.transmittanceView();
-    resolved.multiScatteringView = publication->atmosphere.multiScatteringView();
-    resolved.skyView = publication->atmosphere.skyView();
-    resolved.aerialPerspectiveBuffer = publication->atmosphere.aerialBuffer();
-    resolved.cloudShadowView = publication->atmosphere.cloudShadowView();
-    resolved.cloudNeuralEnvLutView = publication->atmosphere.cloudNeuralEnvLutView();
-    resolved.cloudNeuralProfile = atmosphereCloudNeuralProfile(publication->parameters);
-    if (request.needCelestial && set->celestial.buffer != nullptr) {
-        resolved.celestialLightsBuffer = set->celestial.buffer.get();
-        resolved.celestialResourceRevision = set->celestial.revision;
+    // -------------------------------------------------------------------------
+    // Step 4: Synchronous Full Rebuild (cold start, non-wind edit, post-eviction,
+    //         large wind jump >= 500 m, wind rewind/dir change, or aerial upgrade).
+    // -------------------------------------------------------------------------
+    if (!atmosphereKernels_) {
+        auto prepared = AtmosphereResourcesGPU::prepareKernels(device, log);
+        if (!prepared) { return makeError(prepared.error()); }
+        atmosphereKernels_ = std::move(*prepared);
     }
-    resolved.width = AtmosphereResourcesGPU::kRadianceWidth;
-    resolved.height = AtmosphereResourcesGPU::kRadianceHeight;
-    resolved.resourceRevision = publication->revision;
-    resolved.mapAvailable = true;
-    resolved.retainedResources = publication;
 
-    set->logicalId = makeLogicalResourceId("render.environment", "physical", request.viewId, 0);
-    set->version = ResourceVersionId{
-        .logicalId = set->logicalId,
-        .version = publication->allocationGeneration,
-        .contentRevision = publication->revision,
-        .allocationGeneration = publication->allocationGeneration,
+    const bool hasPriorSameNonWind = wind.activeClouds &&
+        std::any_of(iblPublications_.begin(), iblPublications_.end(), [&](const IblCacheEntry& entry) {
+            return entry.ibl && entry.ibl->committed && !entry.ibl->cancelled &&
+                sameNonWindAtmosphereParameters(entry.ibl->parameters, entry.ibl->wind, parameters, wind);
+        });
+
+    // 4a. Resolve static medium (committed or same-frame pending).
+    bool mediumShared = false;
+    GPUCompletionPoint mediumWaitCompletion;
+    uint64_t prerequisiteMediumDedupKey = 0;
+    uint64_t mediumAllocationGeneration = 0;
+    AtmosphereResourcesGPU::SharedMediumHandle committedMediumHandle;
+    const AtmosphereResourcesGPU* pendingMediumAtmosphere = nullptr;
+    const GPUAtmosphereParameters* expectedMediumParams = nullptr;
+
+    auto mediumIter = std::find_if(mediumPublications_.begin(), mediumPublications_.end(),
+        [&](const MediumPublication& candidate) {
+            return candidate.medium.valid() && sameAtmosphereMedium(candidate.parameters, parameters);
+        });
+    if (mediumIter != mediumPublications_.end()) {
+        committedMediumHandle = mediumIter->medium;
+        mediumWaitCompletion = mediumIter->completion;
+        mediumAllocationGeneration = mediumIter->allocationGeneration;
+        mediumShared = true;
+        auto promoted = std::move(*mediumIter);
+        promoted.lastUsedFrame = frameSerial_;
+        mediumPublications_.erase(mediumIter);
+        mediumPublications_.push_back(std::move(promoted));
+        ++mediumShareCount_;
+    } else {
+        auto pendingMedium = std::find_if(pendingIblPublications_.begin(), pendingIblPublications_.end(),
+            [&](const std::shared_ptr<IblPublication>& candidate) {
+                return candidate && !candidate->cancelled && candidate->preparedFrameSerial == frameSerial_ &&
+                    !candidate->mediumShared && sameAtmosphereMedium(candidate->parameters, parameters);
+            });
+        if (pendingMedium != pendingIblPublications_.end()) {
+            pendingMediumAtmosphere = &(*pendingMedium)->backing->atmosphere;
+            expectedMediumParams = &(*pendingMedium)->parameters;
+            prerequisiteMediumDedupKey = (*pendingMedium)->producerDedupKey;
+            mediumAllocationGeneration = (*pendingMedium)->mediumAllocationGeneration;
+            mediumShared = true;
+            ++mediumShareCount_;
+        } else {
+            mediumAllocationGeneration = ++nextMediumAllocationGeneration_;
+        }
+    }
+
+    // 4b. Resolve Tier 0b wind-invariant CloudLightingLut + CloudNeuralEnvironmentLut.
+    std::shared_ptr<CloudLightingPublication> cloudLightingPub;
+    bool cloudLightingShared = false;
+    GPUCompletionPoint cloudLightingWaitCompletion;
+    uint64_t prerequisiteClDedupKey = 0;
+    if (wind.activeClouds) {
+        auto clCommitted = std::find_if(cloudLightingPublications_.begin(), cloudLightingPublications_.end(),
+            [&](const std::shared_ptr<CloudLightingPublication>& candidate) {
+                return candidate && candidate->committed && !candidate->cancelled &&
+                    sameNonWindAtmosphereParameters(candidate->parameters, candidate->wind, parameters, wind);
+            });
+        if (clCommitted != cloudLightingPublications_.end()) {
+            cloudLightingPub = std::move(*clCommitted);
+            cloudLightingPublications_.erase(clCommitted);
+            cloudLightingPublications_.push_back(cloudLightingPub);
+            cloudLightingPub->lastUsedFrame = frameSerial_;
+            cloudLightingWaitCompletion = cloudLightingPub->completion;
+            cloudLightingShared = true;
+        } else {
+            auto clPending = std::find_if(pendingCloudLightingPublications_.begin(), pendingCloudLightingPublications_.end(),
+                [&](const std::shared_ptr<CloudLightingPublication>& candidate) {
+                    return candidate && !candidate->cancelled && candidate->preparedFrameSerial == frameSerial_ &&
+                        sameNonWindAtmosphereParameters(candidate->parameters, candidate->wind, parameters, wind);
+                });
+            if (clPending != pendingCloudLightingPublications_.end()) {
+                cloudLightingPub = *clPending;
+                prerequisiteClDedupKey = cloudLightingPub->producerDedupKey;
+                cloudLightingShared = true;
+            } else {
+                auto handleResult = AtmosphereResourcesGPU::createCloudLighting(device, wind.neuralEnabled, log);
+                if (!handleResult) { return makeError(handleResult.error()); }
+                cloudLightingPub = std::make_shared<CloudLightingPublication>();
+                cloudLightingPub->handle = std::move(*handleResult);
+                cloudLightingPub->parameters = parameters;
+                cloudLightingPub->wind = wind;
+                cloudLightingPub->nonWindKey = nonWindKey;
+                cloudLightingPub->allocationGeneration = ++nextPhysicalAllocationGeneration_;
+                cloudLightingPub->preparedFrameSerial = frameSerial_;
+                cloudLightingPub->lastUsedFrame = frameSerial_;
+            }
+        }
+    }
+
+    // 4c. Acquire CloudShadow & IBL backings.
+    auto shadowHandleResult = acquireCloudShadowHandle(hasPriorSameNonWind);
+    if (!shadowHandleResult) { return makeError(shadowHandleResult.error()); }
+    auto newShadow = std::make_shared<CloudShadowPublication>();
+    newShadow->handle = std::move(*shadowHandleResult);
+    newShadow->parameters = parameters;
+    newShadow->wind = wind;
+    newShadow->revision = contentRevision;
+    newShadow->contentKey = contentKey;
+    newShadow->nonWindKey = nonWindKey;
+
+    auto iblBackingResult = acquireIblBacking(hasPriorSameNonWind, committedMediumHandle,
+        pendingMediumAtmosphere, expectedMediumParams,
+        cloudLightingPub ? cloudLightingPub->handle : AtmosphereResourcesGPU::SharedCloudLightingHandle{},
+        newShadow->handle, request.needAerialBuffer);
+    if (!iblBackingResult) { return makeError(iblBackingResult.error()); }
+
+    const uint64_t allocGen = ++nextPhysicalAllocationGeneration_;
+    const uint64_t dedupKey = makeDedupKey(contentKey);
+
+    newShadow->allocationGeneration = allocGen;
+    newShadow->preparedFrameSerial = frameSerial_;
+    newShadow->lastUsedFrame = frameSerial_;
+    newShadow->producerDedupKey = dedupKey;
+
+    auto newIbl = std::make_shared<IblPublication>();
+    newIbl->backing = std::move(*iblBackingResult);
+    newIbl->parameters = parameters;
+    newIbl->wind = wind;
+    newIbl->revision = contentRevision;
+    newIbl->contentKey = contentKey;
+    newIbl->nonWindKey = nonWindKey;
+    newIbl->mediumKey = mediumKey;
+    newIbl->mediumContentRevision = mediumContentRevision;
+    newIbl->allocationGeneration = allocGen;
+    newIbl->mediumAllocationGeneration = mediumAllocationGeneration;
+    newIbl->mediumCompletion = mediumWaitCompletion;
+    newIbl->mediumShared = mediumShared;
+    newIbl->hasAerial = request.needAerialBuffer;
+    newIbl->preparedFrameSerial = frameSerial_;
+    newIbl->lastUsedFrame = frameSerial_;
+    newIbl->producerDedupKey = dedupKey;
+
+    if (cloudLightingPub && !cloudLightingShared) {
+        cloudLightingPub->allocationGeneration = allocGen;
+        cloudLightingPub->producerDedupKey = dedupKey;
+    }
+
+    auto paramSlotResult = writeParameterSlot(parameters,
+        cloudLightingPub ? cloudLightingPub->handle.cloudLightingShaderIndex : UINT32_MAX,
+        newShadow->handle.shaderIndex);
+    if (!paramSlotResult) { return makeError(paramSlotResult.error()); }
+
+    auto bundle = std::make_shared<ResolvedPhysicalBundle>();
+    bundle->ibl = newIbl;
+    bundle->cloudShadow = newShadow;
+    bundle->cloudLighting = cloudLightingPub;
+    bundle->parameters = std::move(*paramSlotResult);
+    bundle->combinedRevision = contentRevision;
+    bundle->combinedAllocationGeneration = allocGen;
+    bundle->producerDedupKey = dedupKey;
+    bundle->producedThisFrame = true;
+    bundle->iblProducedThisFrame = true;
+    bundle->cloudShadowProducedThisFrame = true;
+    bundle->cloudLightingProducedThisFrame = cloudLightingPub && !cloudLightingShared;
+    bundle->mediumProducedThisFrame = !mediumShared;
+    bundle->parametersNeedsHostBarrier = true;
+    bundle->wasCacheHit = false;
+
+    pendingIblPublications_.push_back(newIbl);
+    pendingCloudShadowPublications_.push_back(newShadow);
+    if (cloudLightingPub && !cloudLightingShared) {
+        pendingCloudLightingPublications_.push_back(cloudLightingPub);
+    }
+    frameResolvedBundles_.push_back(bundle);
+
+    populateSetFromBundle(bundle, false, false);
+
+    RenderGraphProviderProducerWork work;
+    work.debugName = "EnvironmentProvider.PhysicalAtmosphere";
+    work.providerId = kSubsystemId;
+    work.dedupKey = dedupKey;
+    work.preferredQueue = QueueType::Graphics;
+    for (const auto& pub : set->publications) {
+        if (pub.writtenByProducer) {
+            work.producedResources.push_back(pub.logicalId);
+        }
+        work.publications.push_back(pub);
+    }
+    if (mediumWaitCompletion.valid() && mediumWaitCompletion.isSubmitted() && !mediumWaitCompletion.isCancelled()) {
+        work.waitCompletions.push_back(mediumWaitCompletion);
+    }
+    if (cloudLightingWaitCompletion.valid() && cloudLightingWaitCompletion.isSubmitted() &&
+        !cloudLightingWaitCompletion.isCancelled()) {
+        work.waitCompletions.push_back(cloudLightingWaitCompletion);
+    }
+    if (prerequisiteMediumDedupKey != 0) {
+        work.prerequisiteDedupKeys.push_back(prerequisiteMediumDedupKey);
+    }
+    if (prerequisiteClDedupKey != 0 && prerequisiteClDedupKey != prerequisiteMediumDedupKey) {
+        work.prerequisiteDedupKeys.push_back(prerequisiteClDedupKey);
+    }
+    const environment::EnvironmentSnapshot envCopy = request.environment;
+    const std::array<double, 3> observerCopy = request.observerWorldMetres;
+    work.record = [this, bundle, envCopy, observerCopy, mediumShared, cloudLightingShared](
+        CommandBuffer& commands, std::string& recordLog) -> Result<> {
+        if (auto retained = commands.retainResource(bundle); !retained) { return retained; }
+        if (auto* frame = RenderFrameContext::from(commands)) {
+            frame->retain(bundle);
+        }
+        auto& backing = *bundle->ibl->backing;
+        AtmosphereResourcesGPU::RecordOptions recOpts{
+            .externalParametersBuffer = bundle->parameters->buffer.get(),
+            .prebuiltPatchedParameters = &bundle->parameters->patchedParameters,
+            .skipMedium = mediumShared,
+            .skipCloudLighting = cloudLightingShared,
+            .skipCloudShadow = false,
+            .skipAerial = !bundle->ibl->hasAerial,
+            .needHostWriteBarrier = true,
+            .allowRerecord = true,
+        };
+        Result<> result = backing.atmosphere.record(commands, envCopy, observerCopy, recordLog, recOpts);
+        if (!result) { return result; }
+        constexpr uint32_t width = AtmosphereResourcesGPU::kRadianceWidth;
+        constexpr uint32_t height = AtmosphereResourcesGPU::kRadianceHeight;
+        result = pdfCompute_.buildEnvironment(commands, *backing.atmosphere.radianceView(), backing.pdf);
+        if (!result) { recordLog = "Physical atmosphere PDF precompute failed"; return result; }
+        result = gpuPrecompute_->build(commands, *backing.atmosphere.radianceView(), *backing.partials,
+            *backing.sphericalHarmonicsBuffer, *backing.prefilteredSpecularBuffer, width, height, false);
+        if (!result) { recordLog = "Physical atmosphere SH/specular precompute failed"; return result; }
+        result = backing.filteredSpecular.copyFrom(commands, *backing.prefilteredSpecularBuffer);
+        if (!result) { recordLog = "Physical environment filterable specular copy failed"; return result; }
+        std::array barriers{
+            BufferBarrierDesc{.buffer = backing.sphericalHarmonicsBuffer.get(),
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead}},
+            BufferBarrierDesc{.buffer = backing.prefilteredSpecularBuffer.get(),
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead}},
+        };
+        result = commands.synchronize({.buffers = barriers});
+        if (!result) { return result; }
+        ++physicalProducerCount_;
+        ++iblProducerCount_;
+        ++cloudShadowProducerCount_;
+        return {};
     };
-    set->contentKey = contentKey;
-    set->mediumKey = mediumKey;
-    set->cacheHit = cacheHit;
-    set->mediumShared = mediumShared;
-    set->producedThisFrame = !cacheHit || sameFramePendingHit;
-    set->lighting = std::move(resolved);
-    set->atmosphereParameters = &publication->parameters;
-    set->sunDirectionRadius = publication->parameters.sunDirectionRadius;
-    set->producerCompletion = publication->committed ? publication->completion : GPUCompletionPoint{};
-    set->producerDedupKey = (!cacheHit || sameFramePendingHit) ? publication->producerDedupKey : 0;
+    work.onAccepted = [this, hostPtr, bundle, newIbl, newShadow, cloudLightingPub, cloudLightingShared,
+        commitIbl, commitCloudShadow](const GPUCompletionPoint& acceptedCompletion) {
+        std::scoped_lock acceptLock(physicalMutex_);
+        if (newIbl->cancelled) { return; }
+        commitIbl(hostPtr, newIbl, bundle, acceptedCompletion);
+        commitCloudShadow(hostPtr, newShadow, acceptedCompletion);
 
-    // Publish logical/physical resource metadata for GraphAccessPlan, cross-frame
-    // synchronization, and Viewer inspection. Cover every resource actually sampled
-    // by consumers, including PDF, filterable specular texture, and atmosphere parameters.
-    const auto& completion = set->producerCompletion;
-    const auto mediumHandle = publication->atmosphere.sharedMediumHandle(&publication->parameters);
-    const GPUCompletionPoint mediumCompletion = publication->mediumCompletion.valid()
-        ? publication->mediumCompletion : completion;
-    const bool mediumWrittenHere = !cacheHit && !publication->mediumShared;
-    const bool viewWrittenHere = !cacheHit;
-    set->publications.push_back(makePublishedTexture("atmosphere.transmittance", 0,
-        publication->mediumContentRevision, publication->mediumAllocationGeneration,
-        publication->atmosphere.transmittanceTexture(), publication->atmosphere.transmittanceView(),
-        mediumHandle.transmittanceOwner ? mediumHandle.transmittanceOwner : std::static_pointer_cast<void>(publication),
-        mediumCompletion, mediumWrittenHere));
-    set->publications.push_back(makePublishedTexture("atmosphere.multiScattering", 0,
-        publication->mediumContentRevision, publication->mediumAllocationGeneration,
-        publication->atmosphere.multiScatteringTexture(), publication->atmosphere.multiScatteringView(),
-        mediumHandle.multiScatteringOwner ? mediumHandle.multiScatteringOwner : std::static_pointer_cast<void>(publication),
-        mediumCompletion, mediumWrittenHere));
-    set->publications.push_back(makePublishedTexture("atmosphere.skyView", request.viewId,
-        publication->revision, publication->allocationGeneration, publication->atmosphere.skyViewTexture(),
-        publication->atmosphere.skyView(), publication, completion, viewWrittenHere));
-    set->publications.push_back(makePublishedTexture("atmosphere.radiance", request.viewId,
-        publication->revision, publication->allocationGeneration, publication->atmosphere.radianceTexture(),
-        publication->atmosphere.radianceView(), publication, completion, viewWrittenHere));
-    set->publications.push_back(makePublishedTexture("atmosphere.cloudShadow", request.viewId,
-        publication->revision, publication->allocationGeneration, publication->atmosphere.cloudShadowTexture(),
-        publication->atmosphere.cloudShadowView(), publication, completion, viewWrittenHere));
-    if (publication->atmosphere.cloudNeuralEnvLutTexture() != nullptr &&
-        publication->atmosphere.cloudNeuralEnvLutView() != nullptr) {
-        set->publications.push_back(makePublishedTexture("atmosphere.cloudNeuralEnvLut", request.viewId,
-            publication->revision, publication->allocationGeneration,
-            publication->atmosphere.cloudNeuralEnvLutTexture(),
-            publication->atmosphere.cloudNeuralEnvLutView(), publication, completion, viewWrittenHere));
-    }
-    set->publications.push_back(makePublishedBuffer("atmosphere.aerialPerspective", request.viewId,
-        publication->revision, publication->allocationGeneration, publication->atmosphere.aerialBuffer(),
-        publication, completion, false, viewWrittenHere));
-    if (publication->atmosphere.parametersBuffer() != nullptr) {
-        set->publications.push_back(makePublishedBuffer("atmosphere.parameters", request.viewId,
-            publication->revision, publication->allocationGeneration, publication->atmosphere.parametersBuffer(),
-            publication, completion, false, viewWrittenHere));
-    }
-    if (publication->pdf.valid() && publication->pdf.texture() != nullptr) {
-        set->publications.push_back(makePublishedTexture("atmosphere.pdf", request.viewId,
-            publication->revision, publication->allocationGeneration, publication->pdf.texture(),
-            publication->pdf.view(), publication, completion, viewWrittenHere));
-    }
-    set->publications.push_back(makePublishedBuffer("atmosphere.sphericalHarmonics", request.viewId,
-        publication->revision, publication->allocationGeneration, publication->sphericalHarmonicsBuffer.get(),
-        publication, completion, false, viewWrittenHere));
-    set->publications.push_back(makePublishedBuffer("atmosphere.prefilteredSpecular", request.viewId,
-        publication->revision, publication->allocationGeneration, publication->prefilteredSpecularBuffer.get(),
-        publication, completion, false, viewWrittenHere));
-    if (publication->filteredSpecular.texture != nullptr) {
-        set->publications.push_back(makePublishedTexture("atmosphere.filteredSpecular", request.viewId,
-            publication->revision, publication->allocationGeneration, publication->filteredSpecular.texture.get(),
-            publication->filteredSpecular.view.get(), publication, completion, viewWrittenHere));
-    }
-    if (request.needCelestial && set->celestial.buffer != nullptr) {
-        set->publications.push_back(makePublishedBuffer("celestialLights", 0,
-            set->celestial.revision, set->celestial.revision, set->celestial.buffer.get(),
-            set->celestial.buffer, {}, set->celestialNeedsHostBarrier, false));
-    }
-
-    if (!cacheHit) {
-        RenderGraphProviderProducerWork work;
-        work.debugName = "EnvironmentProvider.PhysicalAtmosphere";
-        work.providerId = kSubsystemId;
-        work.dedupKey = publication->producerDedupKey;
-        work.preferredQueue = QueueType::Graphics;
-        for (const auto& pub : set->publications) {
-            if (pub.writtenByProducer) {
-                work.producedResources.push_back(pub.logicalId);
-            }
-            work.publications.push_back(pub);
-        }
-        if (mediumWaitCompletion.valid() && mediumWaitCompletion.isSubmitted() && !mediumWaitCompletion.isCancelled()) {
-            work.waitCompletions.push_back(mediumWaitCompletion);
-        }
-        if (prerequisiteMediumDedupKey != 0) {
-            work.prerequisiteDedupKeys.push_back(prerequisiteMediumDedupKey);
-        }
-        const environment::EnvironmentSnapshot envCopy = request.environment;
-        const std::array<double, 3> observerCopy = request.observerWorldMetres;
-        work.record = [this, publication, envCopy, observerCopy](CommandBuffer& commands, std::string& recordLog) -> Result<> {
-            if (auto retained = commands.retainResource(publication); !retained) { return retained; }
-            if (auto* frame = RenderFrameContext::from(commands)) {
-                frame->retain(publication);
-            }
-            Result<> result = publication->atmosphere.record(commands, envCopy, observerCopy, recordLog);
-            if (!result) { return result; }
-            constexpr uint32_t width = AtmosphereResourcesGPU::kRadianceWidth;
-            constexpr uint32_t height = AtmosphereResourcesGPU::kRadianceHeight;
-            result = pdfCompute_.buildEnvironment(commands, *publication->atmosphere.radianceView(), publication->pdf);
-            if (!result) { recordLog = "Physical atmosphere PDF precompute failed"; return result; }
-            result = gpuPrecompute_->build(commands, *publication->atmosphere.radianceView(), *publication->partials,
-                *publication->sphericalHarmonicsBuffer, *publication->prefilteredSpecularBuffer, width, height, false);
-            if (!result) { recordLog = "Physical atmosphere SH/specular precompute failed"; return result; }
-            result = publication->filteredSpecular.copyFrom(commands, *publication->prefilteredSpecularBuffer);
-            if (!result) { recordLog = "Physical environment filterable specular copy failed"; return result; }
-            std::array barriers{
-                BufferBarrierDesc{.buffer = publication->sphericalHarmonicsBuffer.get(),
-                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
-                    .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead}},
-                BufferBarrierDesc{.buffer = publication->prefilteredSpecularBuffer.get(),
-                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
-                    .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead}},
-            };
-            result = commands.synchronize({.buffers = barriers});
-            if (!result) { return result; }
-            ++physicalProducerCount_;
-            return {};
-        };
-        RenderSubsystemHost* hostPtr = &host;
-        work.onAccepted = [this, hostPtr, publication](const GPUCompletionPoint& acceptedCompletion) {
-            std::scoped_lock lock(physicalMutex_);
-            std::erase(pendingFramePublications_, publication);
-            if (publication->cancelled) { return; }
-            publication->committed = true;
-            publication->completion = acceptedCompletion;
-            auto existing = std::find_if(physicalPublications_.begin(), physicalPublications_.end(),
-                [&](const auto& candidate) {
-                    return candidate == publication ||
-                        (candidate->committed && !candidate->cancelled &&
-                            std::memcmp(&candidate->parameters, &publication->parameters, sizeof(publication->parameters)) == 0);
-                });
-            if (existing != physicalPublications_.end()) {
-                if (*existing != publication) { hostPtr->retire(*existing); }
-                physicalPublications_.erase(existing);
-            } else if (physicalPublications_.size() >= 8) {
-                hostPtr->retire(physicalPublications_.front());
-                physicalPublications_.erase(physicalPublications_.begin());
-            }
-            physicalPublications_.push_back(publication);
-
-            if (!publication->mediumShared) {
-                publication->mediumCompletion = acceptedCompletion;
-                auto mediumExisting = std::find_if(mediumPublications_.begin(), mediumPublications_.end(),
-                    [&](const MediumPublication& candidate) {
-                        return sameAtmosphereMedium(candidate.parameters, publication->parameters);
+        if (cloudLightingPub && !cloudLightingShared) {
+            std::erase(pendingCloudLightingPublications_, cloudLightingPub);
+            if (!cloudLightingPub->cancelled) {
+                cloudLightingPub->committed = true;
+                cloudLightingPub->completion = acceptedCompletion;
+                auto clExisting = std::find_if(cloudLightingPublications_.begin(), cloudLightingPublications_.end(),
+                    [&](const auto& candidate) {
+                        return candidate == cloudLightingPub ||
+                            sameNonWindAtmosphereParameters(candidate->parameters, candidate->wind,
+                                cloudLightingPub->parameters, cloudLightingPub->wind);
                     });
-                if (mediumExisting != mediumPublications_.end()) {
-                    hostPtr->retire(mediumExisting->medium.transmittanceOwner);
-                    hostPtr->retire(mediumExisting->medium.multiScatteringOwner);
-                    mediumPublications_.erase(mediumExisting);
-                } else if (mediumPublications_.size() >= 8) {
-                    hostPtr->retire(mediumPublications_.front().medium.transmittanceOwner);
-                    hostPtr->retire(mediumPublications_.front().medium.multiScatteringOwner);
-                    mediumPublications_.erase(mediumPublications_.begin());
+                if (clExisting != cloudLightingPublications_.end()) {
+                    if (*clExisting != cloudLightingPub) { hostPtr->retire(*clExisting); }
+                    cloudLightingPublications_.erase(clExisting);
+                } else if (cloudLightingPublications_.size() >= kPhysicalCacheCapacity) {
+                    hostPtr->retire(cloudLightingPublications_.front());
+                    cloudLightingPublications_.erase(cloudLightingPublications_.begin());
                 }
-                mediumPublications_.push_back(MediumPublication{
-                    .parameters = publication->parameters,
-                    .mediumKey = publication->mediumKey,
-                    .contentRevision = publication->mediumContentRevision,
-                    .allocationGeneration = publication->mediumAllocationGeneration,
-                    .medium = publication->atmosphere.sharedMediumHandle(&publication->parameters),
-                    .completion = acceptedCompletion,
-                    .lastUsedFrame = publication->lastUsedFrame,
-                });
-            } else if (!publication->mediumCompletion.valid()) {
-                auto mediumIter = std::find_if(mediumPublications_.begin(), mediumPublications_.end(),
-                    [&](const MediumPublication& candidate) {
-                        return candidate.allocationGeneration == publication->mediumAllocationGeneration &&
-                            candidate.completion.valid();
-                    });
-                if (mediumIter != mediumPublications_.end()) {
-                    publication->mediumCompletion = mediumIter->completion;
-                }
+                cloudLightingPublications_.push_back(cloudLightingPub);
             }
-        };
-        work.onCancelled = [this, hostPtr, publication]() {
-            std::scoped_lock lock(physicalMutex_);
-            publication->cancelled = true;
-            std::erase(pendingFramePublications_, publication);
-            hostPtr->retire(publication);
-        };
-        outProducerWork = std::move(work);
-    }
+        }
+
+        if (!newIbl->mediumShared) {
+            newIbl->mediumCompletion = acceptedCompletion;
+            auto mediumExisting = std::find_if(mediumPublications_.begin(), mediumPublications_.end(),
+                [&](const MediumPublication& candidate) {
+                    return sameAtmosphereMedium(candidate.parameters, newIbl->parameters);
+                });
+            if (mediumExisting != mediumPublications_.end()) {
+                hostPtr->retire(mediumExisting->medium.transmittanceOwner);
+                hostPtr->retire(mediumExisting->medium.multiScatteringOwner);
+                mediumPublications_.erase(mediumExisting);
+            } else if (mediumPublications_.size() >= kPhysicalCacheCapacity) {
+                hostPtr->retire(mediumPublications_.front().medium.transmittanceOwner);
+                hostPtr->retire(mediumPublications_.front().medium.multiScatteringOwner);
+                mediumPublications_.erase(mediumPublications_.begin());
+            }
+            mediumPublications_.push_back(MediumPublication{
+                .parameters = newIbl->parameters,
+                .mediumKey = newIbl->mediumKey,
+                .contentRevision = newIbl->mediumContentRevision,
+                .allocationGeneration = newIbl->mediumAllocationGeneration,
+                .medium = newIbl->backing->atmosphere.sharedMediumHandle(&newIbl->parameters),
+                .completion = acceptedCompletion,
+                .lastUsedFrame = newIbl->lastUsedFrame,
+            });
+        } else if (!newIbl->mediumCompletion.valid()) {
+            auto mediumIt = std::find_if(mediumPublications_.begin(), mediumPublications_.end(),
+                [&](const MediumPublication& candidate) {
+                    return candidate.allocationGeneration == newIbl->mediumAllocationGeneration &&
+                        candidate.completion.valid();
+                });
+            if (mediumIt != mediumPublications_.end()) {
+                newIbl->mediumCompletion = mediumIt->completion;
+            }
+        }
+    };
+    work.onCancelled = [this, hostPtr, bundle, newIbl, newShadow, cloudLightingPub, cloudLightingShared]() {
+        std::scoped_lock cancelLock(physicalMutex_);
+        newIbl->cancelled = true;
+        newShadow->cancelled = true;
+        std::erase(pendingIblPublications_, newIbl);
+        std::erase(pendingCloudShadowPublications_, newShadow);
+        if (cloudLightingPub && !cloudLightingShared) {
+            cloudLightingPub->cancelled = true;
+            std::erase(pendingCloudLightingPublications_, cloudLightingPub);
+            hostPtr->retire(cloudLightingPub);
+        }
+        std::erase(frameResolvedBundles_, bundle);
+        hostPtr->retire(bundle);
+    };
+    outProducerWork = std::move(work);
 
     return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
 }
@@ -1692,16 +3060,21 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
         const uint64_t dedupKey = producerWork->dedupKey;
         bindResult = builder.registerProducerWork(std::move(*producerWork));
         if (!bindResult) { return makeError(bindResult.error()); }
-        bindResult = builder.requireProducer(dedupKey);
-        if (!bindResult) { return makeError(bindResult.error()); }
+        if (set->producedThisFrame) {
+            bindResult = builder.requireProducer(dedupKey);
+            if (!bindResult) { return makeError(bindResult.error()); }
+        }
     } else if (set->producerDedupKey != 0) {
         bindResult = builder.requireProducer(set->producerDedupKey);
         if (!bindResult) { return makeError(bindResult.error()); }
-    } else if (set->producerCompletion.valid() && set->producerCompletion.isSubmitted() &&
-        !set->producerCompletion.isCancelled()) {
-        bindResult = builder.addExternalDependency(set->producerCompletion,
-            "EnvironmentProvider cached physical atmosphere");
-        if (!bindResult) { return makeError(bindResult.error()); }
+    }
+    for (const auto& publication : set->publications) {
+        if (!publication.writtenByProducer && publication.producerCompletion.valid() &&
+            publication.producerCompletion.isSubmitted() && !publication.producerCompletion.isCancelled()) {
+            bindResult = builder.addExternalDependency(publication.producerCompletion,
+                "EnvironmentProvider cached physical atmosphere");
+            if (!bindResult) { return makeError(bindResult.error()); }
+        }
     }
     return set;
 }
@@ -1712,9 +3085,9 @@ Result<EnvironmentLightingSnapshot> EnvironmentLightingSubsystem::resolveRadianc
 {
     if (environment.source == environment::EnvironmentSource::HDRI) { return snapshot_; }
     std::optional<RenderGraphProviderProducerWork> producerWork;
-    auto prepared = prepareEnvironmentResourceSet(device, host,
+    auto prepared = prepareEnvironmentResourceSetImpl(device, host,
         {.environment = environment, .observerWorldMetres = observerWorldMetres, .viewId = 0, .needCelestial = false},
-        producerWork, log);
+        false, producerWork, log);
     if (!prepared) { return makeError(prepared.error()); }
     const auto& set = *prepared;
     if (set->lighting.retainedResources != nullptr) {
@@ -1750,10 +3123,17 @@ Result<EnvironmentLightingSnapshot> EnvironmentLightingSubsystem::resolveRadianc
         }
         result = producerWork->record(commands, log);
         if (!result) { return makeError(result.error()); }
-    } else if (set->producerCompletion.valid() && set->producerCompletion.isSubmitted() &&
-        !set->producerCompletion.isCancelled()) {
-        Result<> depResult = addCommandDependency(commands, set->producerCompletion);
-        if (!depResult) { return makeError(depResult.error()); }
+    } else {
+        if (set->parametersNeedsHostBarrier) {
+            commands.hostWriteBarrier();
+        }
+        for (const auto& publication : set->publications) {
+            if (publication.producerCompletion.valid() && publication.producerCompletion.isSubmitted() &&
+                !publication.producerCompletion.isCancelled()) {
+                Result<> depResult = addCommandDependency(commands, publication.producerCompletion);
+                if (!depResult) { return makeError(depResult.error()); }
+            }
+        }
     }
     return set->lighting;
 }
@@ -1785,16 +3165,17 @@ void EnvironmentLightingSubsystem::appendDebugBindings(const RenderSubsystemFram
     }
     addBuffer("celestialLights", celestialLightsBuffer_.get(), celestialResourceRevision_, "raw");
     std::scoped_lock lock(physicalMutex_);
-    auto appendPublicationBindings = [&](const std::shared_ptr<PhysicalPublication>& publication) {
-        if (!publication || publication->cancelled || publication->lastUsedFrame != frameSerial_) { return; }
+    auto appendPublicationBindings = [&](const std::shared_ptr<IblPublication>& publication) {
+        if (!publication || publication->cancelled || !publication->backing || publication->lastUsedFrame != frameSerial_) { return; }
+        const auto& backing = *publication->backing;
         const auto prefix = "atmosphere." + std::to_string(publication->revision) + ".";
         const size_t begin = bindings.size();
-        publication->atmosphere.appendDebugBindings(bindings, prefix);
-        publication->pdf.appendDebugBindings(bindings, prefix + "pdf");
-        addBuffer(prefix + "sphericalHarmonics", publication->sphericalHarmonicsBuffer.get(), publication->revision, "float4", true);
-        addBuffer(prefix + "prefilteredSpecular", publication->prefilteredSpecularBuffer.get(), publication->revision);
-        if (publication->filteredSpecular.texture) {
-            bindings.push_back({.id = prefix + "prefilteredSpecularTexture", .texture = publication->filteredSpecular.texture.get(),
+        backing.atmosphere.appendDebugBindings(bindings, prefix);
+        backing.pdf.appendDebugBindings(bindings, prefix + "pdf");
+        addBuffer(prefix + "sphericalHarmonics", backing.sphericalHarmonicsBuffer.get(), publication->revision, "float4", true);
+        addBuffer(prefix + "prefilteredSpecular", backing.prefilteredSpecularBuffer.get(), publication->revision);
+        if (backing.filteredSpecular.texture) {
+            bindings.push_back({.id = prefix + "prefilteredSpecularTexture", .texture = backing.filteredSpecular.texture.get(),
                 .state = ResourceState::ShaderRead});
         }
         for (size_t i = begin; i < bindings.size(); ++i) {
@@ -1804,8 +3185,8 @@ void EnvironmentLightingSubsystem::appendDebugBindings(const RenderSubsystemFram
             bindings[i].metadata["validity"] = "Immutable cached publication; revision identifies its atmosphere and observer parameters";
         }
     };
-    for (const auto& publication : physicalPublications_) { appendPublicationBindings(publication); }
-    for (const auto& publication : pendingFramePublications_) { appendPublicationBindings(publication); }
+    for (const auto& entry : iblPublications_) { appendPublicationBindings(entry.ibl); }
+    for (const auto& publication : pendingIblPublications_) { appendPublicationBindings(publication); }
 }
 
 void EnvironmentLightingSubsystem::refreshSnapshot()
@@ -1852,19 +3233,34 @@ void EnvironmentLightingSubsystem::shutdown()
     pendingDecodeGeneration_ = 0;
     readyDecode_.reset();
     resources_.reset();
-    physicalPublications_.clear();
-    pendingFramePublications_.clear();
+    iblPublications_.clear();
+    pendingIblPublications_.clear();
+    cloudShadowPublications_.clear();
+    pendingCloudShadowPublications_.clear();
+    cloudLightingPublications_.clear();
+    pendingCloudLightingPublications_.clear();
+    pendingCloudShadowJobs_.clear();
+    pendingIblJobs_.clear();
+    cloudShadowBackingPool_.clear();
+    iblBackingPool_.clear();
+    parameterBufferPool_.clear();
+    frameResolvedBundles_.clear();
+    frameResolvedBundleSerial_ = 0;
     mediumPublications_.clear();
     atmosphereKernels_.reset();
     nextPhysicalAllocationGeneration_ = 0;
     nextMediumAllocationGeneration_ = 0;
     nextContentRevision_ = 0;
     nextMediumContentRevision_ = 0;
+    nextProducerDedupNonce_ = 0;
     contentRevisionByKey_.clear();
     mediumContentRevisionByKey_.clear();
     physicalProducerCount_ = 0;
     physicalCacheHitCount_ = 0;
     mediumShareCount_ = 0;
+    cloudShadowProducerCount_ = 0;
+    iblProducerCount_ = 0;
+    windParameterHitCount_ = 0;
     celestialLightsBuffer_.reset();
     celestialPublications_.clear();
     nextCelestialResourceRevision_ = 0;
