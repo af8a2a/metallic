@@ -536,6 +536,7 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
     if (!materialKeys) { return std::unexpected(materialKeys.error()); }
     GeometryParameters parameters;
     uint32_t patchTriangleCount = 1;
+    Buffer* tessellationBufferPtr = nullptr;
     std::vector<uint32_t> textureDescriptors;
     for (size_t materialIndex = 0; materialIndex < scene.materials().size(); ++materialIndex) {
         const auto& material = scene.materials()[materialIndex];
@@ -566,12 +567,18 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
         auto tessellationIndex = upload(device, **registry, *owner, resources.leases,
             data.data(), data.size() * sizeof(uint32_t), sizeof(uint32_t));
         if (!tessellationIndex) { return std::unexpected(tessellationIndex.error()); }
+        tessellationBufferPtr = owner->buffers.back().get();
         parameters.tessellation = *tessellationIndex;
         parameters.tessellationFactor = settings.tessellationFactor;
-        parameters.subdivisionDepth = settings.subdivisionDepth;
-        patchTriangleCount = static_cast<uint32_t>(makeTessellationPattern(
-            {settings.tessellationFactor, settings.tessellationFactor, settings.tessellationFactor}).triangles.size()) *
-            (1u << (settings.subdivisionDepth * 2));
+        if (settings.adaptivePatchShadows && stream != nullptr) {
+            parameters.subdivisionDepth = METALLIC_VSM_SKIP_DISPLACED_STREAM_FLAG;
+            patchTriangleCount = 1u;
+        } else {
+            parameters.subdivisionDepth = settings.subdivisionDepth;
+            patchTriangleCount = static_cast<uint32_t>(makeTessellationPattern(
+                {settings.tessellationFactor, settings.tessellationFactor, settings.tessellationFactor}).triangles.size()) *
+                (1u << (settings.subdivisionDepth * 2));
+        }
     }
     if (stream) {
         if (!stream->valid()) { return makeError(Error::InvalidArgument); }
@@ -766,7 +773,24 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
         auto candidateIndex = upload(device, **registry, *owner, resources.leases,
             candidates.data(), candidates.size() * sizeof(candidates[0]), sizeof(candidates[0]));
         if (!candidateIndex) { return std::unexpected(candidateIndex.error()); }
+        Buffer* candidateBufferPtr = owner->buffers.back().get();
         parameters.candidates = *candidateIndex;
+        if (settings.adaptivePatchShadows && resources.displacedGeometry &&
+            tessellationBufferPtr != nullptr && !candidates.empty()) {
+            resources.adaptivePatchCasters = VirtualShadowMapAdaptivePatchCasters{
+                .candidates = candidateBufferPtr,
+                .instances = stream->instanceBuffer,
+                .pages = stream->pageBuffer,
+                .pageTable = stream->pageTableBuffer,
+                .tessellation = tessellationBufferPtr,
+                .skinning = stream->skinning,
+                .candidateCount = static_cast<uint32_t>(candidates.size()),
+                .pageWordCount = parameters.pageWordCount,
+                .maxSplitDepth = std::clamp(settings.adaptiveShadowMaxSplitDepth, 0u, 5u),
+                .maxFactor = settings.tessellationFactor,
+                .targetShadowTexels = std::clamp(settings.adaptiveShadowTexels, 1.0f, 64.0f),
+            };
+        }
         Buffer* buffers[] = {stream->instanceBuffer, stream->pageBuffer, stream->pageTableBuffer};
         uint32_t* indices[] = {&parameters.instances, &parameters.pages, &parameters.pageTable};
         for (size_t i = 0; i < std::size(buffers); ++i) {
@@ -806,6 +830,68 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
             asmDep.append(stream->assemblyRevision);
             asmDep.append(stream->assembly.slotCount);
             resources.dependencyKey = asmDep.value;
+        }
+        if (stream->voxel.hasDefinitions()) {
+            const bool hasStaticVoxels = stream->voxel.valid();
+            const bool hasDynamicVoxels = stream->assembly.valid() &&
+                stream->voxelDynamicInstancesBuffer != nullptr &&
+                stream->voxelStatsBuffer != nullptr;
+            if (hasStaticVoxels || hasDynamicVoxels) {
+                resources.voxelCasters = VirtualShadowMapVoxelCasters{
+                    .clusters = stream->voxel.clusters,
+                    .bricks = stream->voxel.bricks,
+                    .instances = hasStaticVoxels ? stream->voxel.instances : nullptr,
+                    .dynamicInstances = hasDynamicVoxels ? stream->voxelDynamicInstancesBuffer : nullptr,
+                    .stats = hasDynamicVoxels ? stream->voxelStatsBuffer : nullptr,
+                    .clusterCount = stream->voxel.clusterCount,
+                    .brickCount = stream->voxel.brickCount,
+                    .staticInstanceCount = hasStaticVoxels ? stream->voxel.instanceCount : 0u,
+                    .dynamicInstanceCapacity = hasDynamicVoxels
+                        ? static_cast<uint32_t>(stream->voxelDynamicInstancesBuffer->desc().size / sizeof(StreamVoxelInstance))
+                        : 0u,
+                    .hasAssemblyProxies = hasDynamicVoxels,
+                    .revision = stream->voxelRevision,
+                };
+                for (Buffer* vBuf : {resources.voxelCasters.clusters, resources.voxelCasters.bricks,
+                         resources.voxelCasters.instances, resources.voxelCasters.dynamicInstances,
+                         resources.voxelCasters.stats}) {
+                    if (vBuf != nullptr) {
+                        if (auto r = commands.retainResource(vBuf->retainAllocation()); !r) {
+                            return std::unexpected(r.error());
+                        }
+                    }
+                }
+                ContentHash voxDep;
+                voxDep.append(resources.dependencyKey);
+                voxDep.append(stream->voxelRevision);
+                voxDep.append(stream->voxel.instanceCount);
+                voxDep.append(stream->voxel.brickCount);
+                resources.dependencyKey = voxDep.value;
+                if (stream->voxel.boundsValid) {
+                    scene::Bounds voxBounds;
+                    voxBounds.min = float3(stream->voxel.boundsMin[0], stream->voxel.boundsMin[1], stream->voxel.boundsMin[2]);
+                    voxBounds.max = float3(stream->voxel.boundsMax[0], stream->voxel.boundsMax[1], stream->voxel.boundsMax[2]);
+                    voxBounds.valid = true;
+                    resources.bounds.include(voxBounds);
+                    ContentHash voxStateHash;
+                    voxStateHash.append(stream->voxelRevision);
+                    voxStateHash.append(voxBounds.min);
+                    voxStateHash.append(voxBounds.max);
+                    constexpr uint32_t kVSMVoxelCasterId = 0x60000000u;
+                    resources.states.push_back({
+                        .id = kVSMVoxelCasterId,
+                        .bounds = voxBounds,
+                        .contentKey = voxStateHash.value,
+                        .transformKey = voxStateHash.value,
+                        .materialKey = 0u,
+                        .textureKey = 0u,
+                        .tessellationKey = 0u,
+                        .displacementMaterialKey = 0u,
+                        .triangleFirst = 0u,
+                        .triangleCount = 0u,
+                    });
+                }
+            }
         }
         resources.geometryRevision = stream->geometryRevision;
         std::ranges::sort(resources.states, {}, &VirtualShadowMapCasterState::id);
@@ -854,6 +940,11 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
     if (resources.displacedGeometry) {
         tessellation.append(settings.tessellationFactor);
         tessellation.append(settings.subdivisionDepth);
+        tessellation.append(settings.adaptivePatchShadows);
+        if (settings.adaptivePatchShadows) {
+            tessellation.append(settings.adaptiveShadowMaxSplitDepth);
+            tessellation.append(settings.adaptiveShadowTexels);
+        }
     }
     resources.tessellationKey = scoped ? 0 : tessellation.value;
     if (!scoped && (settings.texturePublicationRevision != 0 || resources.displacedGeometry)) {
@@ -864,6 +955,11 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
         if (resources.displacedGeometry) {
             dependency.append(settings.tessellationFactor);
             dependency.append(settings.subdivisionDepth);
+            dependency.append(settings.adaptivePatchShadows);
+            if (settings.adaptivePatchShadows) {
+                dependency.append(settings.adaptiveShadowMaxSplitDepth);
+                dependency.append(settings.adaptiveShadowTexels);
+            }
         }
         resources.dependencyKey = dependency.value;
     }
@@ -1145,6 +1241,7 @@ static Result<VirtualShadowMapCasterResources> selectShadowLOD(
     result->geometryRevision = base.geometryRevision;
     result->texturePublicationRevision = base.texturePublicationRevision;
     result->tessellationKey = base.tessellationKey;
+    result->adaptivePatchCasters = base.adaptivePatchCasters;
     for (auto& state : result->states) {
         const auto source = std::ranges::lower_bound(base.states, state.id, {}, &VirtualShadowMapCasterState::id);
         const uint32_t first = state.triangleFirst, count = state.triangleCount;
@@ -1277,6 +1374,7 @@ static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
     result->geometryRevision = base.geometryRevision;
     result->texturePublicationRevision = base.texturePublicationRevision;
     result->tessellationKey = base.tessellationKey;
+    result->adaptivePatchCasters = base.adaptivePatchCasters;
     phase.next("VSM LOD flatten hierarchy");
     auto owner = std::make_shared<CasterUploads>();
     owner->sourceOwner = result->owner;
@@ -1553,16 +1651,21 @@ struct VirtualShadowMapCasterCache::Resident
         uint64_t materialRevision = 0;
         uint64_t texturePublicationRevision = 0;
         bool tessellationEnabled = false;
+        bool adaptivePatchShadows = false;
         bool instanceBuild = false;
         bool hierarchyHZB = false;
         uint32_t tessellationFactor = 0;
         uint32_t subdivisionDepth = 0;
+        uint32_t adaptiveShadowMaxSplitDepth = 0;
+        uint32_t adaptiveShadowTexelsBits = 0;
 
         bool operator==(const Key&) const = default;
     };
 
     static Key makeKey(const Device& device, const scene::Scene& scene, const VirtualShadowMapCasterSettings& settings)
     {
+        uint32_t texelBits = 0u;
+        std::memcpy(&texelBits, &settings.adaptiveShadowTexels, sizeof(texelBits));
         return {
             .device = &device,
             .sceneIdentity = scene.resourceIdentity(),
@@ -1573,10 +1676,13 @@ struct VirtualShadowMapCasterCache::Resident
             .texturePublicationRevision = settings.materialTextureRevisions.empty() ? settings.texturePublicationRevision :
                 uint64_t(settings.texturePublicationRevision != 0),
             .tessellationEnabled = settings.tessellationEnabled,
+            .adaptivePatchShadows = settings.adaptivePatchShadows,
             .instanceBuild = settings.instanceBuild,
             .hierarchyHZB = settings.hierarchyHZB,
             .tessellationFactor = settings.tessellationFactor,
-            .subdivisionDepth = settings.subdivisionDepth};
+            .subdivisionDepth = settings.subdivisionDepth,
+            .adaptiveShadowMaxSplitDepth = settings.adaptiveShadowMaxSplitDepth,
+            .adaptiveShadowTexelsBits = texelBits};
     }
 
     Key key;
@@ -1609,6 +1715,7 @@ struct VirtualShadowMapCasterCache::StreamedHierarchy
     std::vector<VirtualShadowMapMaterialTextureRevisions> materialTextureRevisions;
     uint64_t assemblyRevision = 0;
     uint32_t assemblySlotCount = 0;
+    uint64_t voxelRevision = 0;
     VirtualShadowMapCasterResources geometry;
 };
 
@@ -1628,6 +1735,7 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepareGPUS
             cached->bindings == bindings && cached->pageBufferBytes == stream->pageBufferBytes &&
             cached->assemblyRevision == stream->assemblyRevision &&
             cached->assemblySlotCount == stream->assembly.slotCount &&
+            cached->voxelRevision == stream->voxelRevision &&
             cached->geometry.gpuLOD->stream == stream->owner && cached->geometry.lodMetadata == base.lodMetadata &&
             std::ranges::equal(cached->renderNodes, stream->runtimeRenderNodeIndices) &&
             std::ranges::equal(cached->materialTextureRevisions, settings.materialTextureRevisions) &&
@@ -1657,6 +1765,7 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepareGPUS
             .materialTextureRevisions = {settings.materialTextureRevisions.begin(), settings.materialTextureRevisions.end()},
             .assemblyRevision = stream->assemblyRevision,
             .assemblySlotCount = stream->assembly.slotCount,
+            .voxelRevision = stream->voxelRevision,
             .geometry = std::move(*geometry)});
         return recorded;
     }
@@ -1786,6 +1895,7 @@ struct VirtualShadowMapCasterCache::StreamCandidateCache
         uint64_t skinningRevision = 0;
         uint64_t assemblyRevision = 0;
         uint32_t assemblySlotCount = 0;
+        uint64_t voxelRevision = 0;
 
         bool operator==(const Key&) const = default;
     };
@@ -1866,7 +1976,8 @@ Result<> VirtualShadowMapCasterCache::prepareStreamCandidateCache(
         .instanceStateRevision = stream.instanceStateRevision,
         .skinningRevision = stream.skinningRevision,
         .assemblyRevision = stream.assemblyRevision,
-        .assemblySlotCount = stream.assembly.slotCount};
+        .assemblySlotCount = stream.assembly.slotCount,
+        .voxelRevision = stream.voxelRevision};
 
     for (auto& slot : cache.slots) {
         std::erase_if(slot.completions, [](const GPUCompletionPoint& point) {

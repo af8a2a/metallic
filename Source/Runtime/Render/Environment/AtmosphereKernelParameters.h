@@ -60,7 +60,7 @@ public struct GPUAtmosphereParameters {
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudShadowNearExtensionKm; // Sun/Moon extension beyond the original light-side plane.
     ATMOSPHERE_PUBLIC AtmosphereFloat4 cloudDetailSampling; // Separate: period km, erosion, wind UV. Original: 0, warp attenuation, frequency offset from 1, 0.
     ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMinKm;       // World-space minimum km; W selects the voxel density field.
-    ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMaxKm;       // World-space maximum km.
+    ATMOSPHERE_PUBLIC AtmosphereFloat4 voxelCloudMaxKm;       // World-space maximum km; W carries neural cloud shading flags (asuint; 0=Analytical).
     ATMOSPHERE_PUBLIC AtmosphereUInt4 voxelCloudResources;   // Density texture 3D, linear clamp sampler, conservative traversal grid, reserved.
 };
 
@@ -79,8 +79,8 @@ public struct AtmospherePrecomputeParams {
     ATMOSPHERE_PUBLIC AtmosphereUInt worldShadowFaces; // Directional VSM face table for shadowed view kernels.
     ATMOSPHERE_PUBLIC AtmosphereUInt4 dimensions; // x,y,z; mode (capture=0,mip=1).
     ATMOSPHERE_PUBLIC AtmosphereStorageImage3D aerialVolume; // Optional 32x32x64 RGBA16F volume (radiance + transmittance).
-    ATMOSPHERE_PUBLIC AtmosphereUInt aerialVolumePadding0;
-    ATMOSPHERE_PUBLIC AtmosphereUInt aerialVolumePadding1;
+    ATMOSPHERE_PUBLIC AtmosphereSampledImage cloudNeuralEnvLut; // Optional 9x1 RGBA32F spectral EVNCS environment LUT.
+    ATMOSPHERE_PUBLIC AtmosphereUInt cloudNeuralBindings; // Optional GPUCloudNeuralBindings ByteAddressBuffer handle.
     ATMOSPHERE_PUBLIC AtmosphereUInt aerialVolumePadding2;
 };
 
@@ -117,7 +117,7 @@ public static const uint kAtmosphereSeparateViewClouds = 4u;
 #endif
 
 #ifdef __cplusplus
-inline constexpr uint64_t kAtmospherePrecomputeABI = 0x41544d4f53500004ull;
+inline constexpr uint64_t kAtmospherePrecomputeABI = 0x41544d4f53500005ull;
 inline constexpr uint64_t kAerialPerspectiveCacheABI = 0x41544d4f53500002ull;
 inline constexpr uint64_t kSkyViewDispatchABI = 0x41544d4f53500003ull;
 inline constexpr uint32_t kAerialPerspectiveCacheStateBytes = 48;
@@ -130,7 +130,9 @@ static_assert(offsetof(GPUAtmosphereParameters, cloudDetailSampling) == 384);
 static_assert(offsetof(GPUAtmosphereParameters, voxelCloudMinKm) == 400);
 static_assert(offsetof(GPUAtmosphereParameters, voxelCloudResources) == 432);
 static_assert(sizeof(AtmospherePrecomputeParams) == 80 && offsetof(AtmospherePrecomputeParams, dimensions) == 48 &&
-    offsetof(AtmospherePrecomputeParams, aerialVolume) == 64);
+    offsetof(AtmospherePrecomputeParams, aerialVolume) == 64 &&
+    offsetof(AtmospherePrecomputeParams, cloudNeuralEnvLut) == 68 &&
+    offsetof(AtmospherePrecomputeParams, cloudNeuralBindings) == 72);
 static_assert(sizeof(AerialPerspectiveCacheParams) == 48 && offsetof(AerialPerspectiveCacheParams, environmentAndOutput) == 32);
 static_assert(sizeof(SkyViewDispatchParams) == 32 && offsetof(SkyViewDispatchParams, groups) == 16);
 #endif

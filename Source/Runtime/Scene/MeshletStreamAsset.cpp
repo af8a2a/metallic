@@ -49,6 +49,9 @@ constexpr std::array<char, 8> kMeshoptDecodeCacheMagic{'M', 'T', 'L', 'M', 'O', 
 constexpr std::array<char, 8> kMeshletStreamAssemblyFooterMagic{'M', 'T', 'L', 'A', 'S', 'M', '0', '1'};
 constexpr uint32_t kMeshletStreamAssemblyFooterVersion = 1;
 constexpr uint32_t kMeshletStreamAssemblyFooterEndMagic = 0x314d5341u; // "ASM1"
+constexpr std::array<char, 8> kMeshletStreamVoxelFooterMagic{'M', 'T', 'L', 'V', 'O', 'X', '0', '1'};
+constexpr uint32_t kMeshletStreamVoxelFooterVersion = 1;
+constexpr uint32_t kMeshletStreamVoxelFooterEndMagic = 0x31584f56u; // "VOX1"
 constexpr uint32_t kMeshletStreamVersion = 9;
 constexpr uint32_t kMeshletStreamLegacyVersion = 8;
 constexpr uint32_t kMeshletStreamPartialVersion = 10;
@@ -181,6 +184,32 @@ static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyDescriptor>);
 static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyPartPlacement>);
 static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyBoneInfluence>);
 static_assert(std::is_trivially_copyable_v<MeshletStreamAssemblyInstance>);
+
+// Optional fixed-size trailing footer appended after sourceDependencyPaths (or
+// after MeshletStreamAssemblyDirectoryFooter when Assemblies are also present)
+// only when baked Nanite Voxels exist; preserves bit-exact V9/V10 files otherwise.
+struct MeshletStreamVoxelDirectoryFooter {
+    char magic[8] = {};
+    uint32_t version = 0;
+    uint32_t reserved0 = 0;
+    uint64_t sectionStartOffset = 0;
+    uint64_t clusterOffset = 0;
+    uint32_t clusterCount = 0;
+    uint32_t brickCount = 0;
+    uint64_t brickOffset = 0;
+    uint64_t attributeOffset = 0;
+    uint32_t attributeCount = 0;
+    uint32_t instanceCount = 0;
+    uint64_t instanceOffset = 0;
+    uint32_t reserved1 = 0;
+    uint32_t endMagic = 0;
+};
+static_assert(std::is_trivially_copyable_v<MeshletStreamVoxelDirectoryFooter>);
+static_assert(sizeof(MeshletStreamVoxelDirectoryFooter) == 80);
+static_assert(std::is_trivially_copyable_v<MeshletStreamVoxelBrick>);
+static_assert(std::is_trivially_copyable_v<MeshletStreamVoxelCluster>);
+static_assert(std::is_trivially_copyable_v<MeshletStreamVoxelAttribute>);
+static_assert(std::is_trivially_copyable_v<MeshletStreamVoxelInstance>);
 
 static_assert(std::is_trivially_copyable_v<MeshletStreamFileHeader>);
 static_assert(sizeof(MeshletStreamFileHeader) == 216);
@@ -1160,6 +1189,10 @@ struct MeshletStreamBuildState {
     std::vector<MeshletStreamAssemblyPartPlacement> assemblyParts;
     std::vector<MeshletStreamAssemblyBoneInfluence> assemblyBoneInfluences;
     std::vector<MeshletStreamAssemblyInstance> assemblyInstances;
+    std::vector<MeshletStreamVoxelCluster> voxelClusters;
+    std::vector<MeshletStreamVoxelBrick> voxelBricks;
+    std::vector<MeshletStreamVoxelAttribute> voxelAttributes;
+    std::vector<MeshletStreamVoxelInstance> voxelInstances;
     std::vector<MeshletStreamPartialGeometryEntry> partialGeometryEntries;
     std::vector<uint8_t> payload;
     std::vector<uint8_t> storedPayload;
@@ -1765,6 +1798,8 @@ bool appendStreamPrimitivePages(
 
 struct AssemblyCandidateSubtree {
     float4x4 worldMatrix = float4x4::Identity();
+    std::array<double, 16> worldMatrixDouble{};
+    bool hasWorldMatrixDouble = false;
     bool visible = true;
     bool hasChildren = false;
     uint32_t ownInstanceBegin = 0;
@@ -1773,41 +1808,114 @@ struct AssemblyCandidateSubtree {
     uint32_t subtreeInstanceEnd = 0;
 };
 
-bool invertAffineMatrixForAssembly(const float4x4& m, float4x4& outInv)
-{
-    // Column-major layout: col0 = a[0..3], col1 = a[4..7], col2 = a[8..11], col3 = a[12..15].
-    const float m00 = m.a[0], m10 = m.a[1], m20 = m.a[2];
-    const float m01 = m.a[4], m11 = m.a[5], m21 = m.a[6];
-    const float m02 = m.a[8], m12 = m.a[9], m22 = m.a[10];
-    const float tx = m.a[12], ty = m.a[13], tz = m.a[14];
+using AssemblyDouble4x4 = std::array<double, 16>;
 
-    const float c00 = m11 * m22 - m12 * m21;
-    const float c01 = -(m10 * m22 - m12 * m20);
-    const float c02 = m10 * m21 - m11 * m20;
-    const float det = m00 * c00 + m01 * c01 + m02 * c02;
-    if (!std::isfinite(det) || std::abs(det) < 1e-10f) {
+AssemblyDouble4x4 makeIdentityAssemblyDouble4x4()
+{
+    return {
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    };
+}
+
+AssemblyDouble4x4 assemblyDouble4x4FromFloat4x4(const float4x4& m)
+{
+    AssemblyDouble4x4 d{};
+    for (size_t i = 0; i < 16; ++i) {
+        d[i] = static_cast<double>(m.a[i]);
+    }
+    return d;
+}
+
+AssemblyDouble4x4 assemblyDouble4x4FromFloatArray(const float m[16])
+{
+    AssemblyDouble4x4 d{};
+    for (size_t i = 0; i < 16; ++i) {
+        d[i] = static_cast<double>(m[i]);
+    }
+    return d;
+}
+
+float4x4 float4x4FromAssemblyDouble4x4(const AssemblyDouble4x4& d)
+{
+    float4x4 m;
+    for (size_t i = 0; i < 16; ++i) {
+        m.a[i] = static_cast<float>(d[i]);
+    }
+    return m;
+}
+
+AssemblyDouble4x4 multiplyAssemblyDouble4x4(const AssemblyDouble4x4& a, const AssemblyDouble4x4& b)
+{
+    // Column-major layout: element (row, col) = m[col * 4 + row].
+    AssemblyDouble4x4 out{};
+    for (uint32_t col = 0u; col < 4u; ++col) {
+        for (uint32_t row = 0u; row < 4u; ++row) {
+            double sum = 0.0;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                sum += a[k * 4u + row] * b[col * 4u + k];
+            }
+            out[col * 4u + row] = sum;
+        }
+    }
+    return out;
+}
+
+bool invertAffineDoubleMatrixForAssembly(const AssemblyDouble4x4& m, AssemblyDouble4x4& outInv)
+{
+    // Column-major layout: col0 = m[0..3], col1 = m[4..7], col2 = m[8..11], col3 = m[12..15].
+    const double m00 = m[0], m10 = m[1], m20 = m[2];
+    const double m01 = m[4], m11 = m[5], m21 = m[6];
+    const double m02 = m[8], m12 = m[9], m22 = m[10];
+    const double tx = m[12], ty = m[13], tz = m[14];
+
+    const double c00 = m11 * m22 - m12 * m21;
+    const double c01 = -(m10 * m22 - m12 * m20);
+    const double c02 = m10 * m21 - m11 * m20;
+    const double det = m00 * c00 + m01 * c01 + m02 * c02;
+    if (!std::isfinite(det) || std::abs(det) < 1e-12) {
         return false;
     }
-    const float invDet = 1.0f / det;
-    const float r00 = c00 * invDet;
-    const float r01 = (m02 * m21 - m01 * m22) * invDet;
-    const float r02 = (m01 * m12 - m02 * m11) * invDet;
-    const float r10 = c01 * invDet;
-    const float r11 = (m00 * m22 - m02 * m20) * invDet;
-    const float r12 = (m02 * m10 - m00 * m12) * invDet;
-    const float r20 = c02 * invDet;
-    const float r21 = (m01 * m20 - m00 * m21) * invDet;
-    const float r22 = (m00 * m11 - m01 * m10) * invDet;
+    const double invDet = 1.0 / det;
+    const double r00 = c00 * invDet;
+    const double r01 = (m02 * m21 - m01 * m22) * invDet;
+    const double r02 = (m01 * m12 - m02 * m11) * invDet;
+    const double r10 = c01 * invDet;
+    const double r11 = (m00 * m22 - m02 * m20) * invDet;
+    const double r12 = (m02 * m10 - m00 * m12) * invDet;
+    const double r20 = c02 * invDet;
+    const double r21 = (m01 * m20 - m00 * m21) * invDet;
+    const double r22 = (m00 * m11 - m01 * m10) * invDet;
 
-    outInv = float4x4::Identity();
-    outInv.a[0] = r00; outInv.a[1] = r10; outInv.a[2] = r20; outInv.a[3] = 0.0f;
-    outInv.a[4] = r01; outInv.a[5] = r11; outInv.a[6] = r21; outInv.a[7] = 0.0f;
-    outInv.a[8] = r02; outInv.a[9] = r12; outInv.a[10] = r22; outInv.a[11] = 0.0f;
-    outInv.a[12] = -(r00 * tx + r01 * ty + r02 * tz);
-    outInv.a[13] = -(r10 * tx + r11 * ty + r12 * tz);
-    outInv.a[14] = -(r20 * tx + r21 * ty + r22 * tz);
-    outInv.a[15] = 1.0f;
+    outInv = makeIdentityAssemblyDouble4x4();
+    outInv[0] = r00; outInv[1] = r10; outInv[2] = r20; outInv[3] = 0.0;
+    outInv[4] = r01; outInv[5] = r11; outInv[6] = r21; outInv[7] = 0.0;
+    outInv[8] = r02; outInv[9] = r12; outInv[10] = r22; outInv[11] = 0.0;
+    outInv[12] = -(r00 * tx + r01 * ty + r02 * tz);
+    outInv[13] = -(r10 * tx + r11 * ty + r12 * tz);
+    outInv[14] = -(r20 * tx + r21 * ty + r22 * tz);
+    outInv[15] = 1.0;
     return true;
+}
+
+void storeRelativeDoubleMatrixToPartRows(
+    const AssemblyDouble4x4& rel,
+    MeshletStreamAssemblyPartPlacement& outPart)
+{
+    outPart.localToAssemblyRow0[0] = static_cast<float>(rel[0]);
+    outPart.localToAssemblyRow0[1] = static_cast<float>(rel[4]);
+    outPart.localToAssemblyRow0[2] = static_cast<float>(rel[8]);
+    outPart.localToAssemblyRow0[3] = static_cast<float>(rel[12]);
+    outPart.localToAssemblyRow1[0] = static_cast<float>(rel[1]);
+    outPart.localToAssemblyRow1[1] = static_cast<float>(rel[5]);
+    outPart.localToAssemblyRow1[2] = static_cast<float>(rel[9]);
+    outPart.localToAssemblyRow1[3] = static_cast<float>(rel[13]);
+    outPart.localToAssemblyRow2[0] = static_cast<float>(rel[2]);
+    outPart.localToAssemblyRow2[1] = static_cast<float>(rel[6]);
+    outPart.localToAssemblyRow2[2] = static_cast<float>(rel[10]);
+    outPart.localToAssemblyRow2[3] = static_cast<float>(rel[14]);
 }
 
 void computeStreamPrimitiveLocalSphere(
@@ -1838,24 +1946,6 @@ void storeColumnMatrixToAssemblyInstance(
         outInst.currWorld2[row] = outInst.prevWorld2[row] = m.a[8u + row];
         outInst.currWorld3[row] = outInst.prevWorld3[row] = m.a[12u + row];
     }
-}
-
-void storeRelativeMatrixToPartRows(
-    const float4x4& rel,
-    MeshletStreamAssemblyPartPlacement& outPart)
-{
-    outPart.localToAssemblyRow0[0] = rel.a[0];
-    outPart.localToAssemblyRow0[1] = rel.a[4];
-    outPart.localToAssemblyRow0[2] = rel.a[8];
-    outPart.localToAssemblyRow0[3] = rel.a[12];
-    outPart.localToAssemblyRow1[0] = rel.a[1];
-    outPart.localToAssemblyRow1[1] = rel.a[5];
-    outPart.localToAssemblyRow1[2] = rel.a[9];
-    outPart.localToAssemblyRow1[3] = rel.a[13];
-    outPart.localToAssemblyRow2[0] = rel.a[2];
-    outPart.localToAssemblyRow2[1] = rel.a[6];
-    outPart.localToAssemblyRow2[2] = rel.a[10];
-    outPart.localToAssemblyRow2[3] = rel.a[14];
 }
 
 bool validateStreamAssemblies(
@@ -1911,7 +2001,8 @@ bool applyStreamAssemblyCookOptions(
     MeshletStreamBuildState& state,
     std::span<const AssemblyCandidateSubtree> candidates,
     const MeshletStreamAssemblyCookOptions& options,
-    std::string& reason)
+    std::string& reason,
+    std::span<const AssemblyDouble4x4> instanceWorldMatricesDouble = {})
 {
     state.assemblies.clear();
     state.assemblyParts.clear();
@@ -1941,35 +2032,79 @@ bool applyStreamAssemblyCookOptions(
     const uint32_t minParts = std::max(options.minPartsPerAssembly, 1u);
     const uint32_t maxParts = std::max(options.maxPartsPerAssembly, minParts);
 
-    auto quantizeScalar = [](float v) -> int32_t {
-        if (!std::isfinite(v) || std::abs(v) < 5e-5f) { return 0; }
-        return static_cast<int32_t>(std::lround(v * 10000.0f));
-    };
-
-    struct CanonicalPartKey {
+    // Exact integer topology signature (immune to floating-point quantization bin edges).
+    struct TopologyPartKey {
         uint32_t primitiveIndex = 0;
         uint32_t materialIndex = 0;
-        std::array<int32_t, 12> quantizedRows{};
-        auto operator<=>(const CanonicalPartKey&) const = default;
+        auto operator<=>(const TopologyPartKey&) const = default;
     };
-    struct CanonicalAssemblyKey {
+    struct TopologySignature {
         uint32_t basePrimitiveIndex = kMeshletStreamAssemblyInvalidIndex;
         uint32_t baseMaterialIndex = kMeshletStreamAssemblyInvalidIndex;
-        std::vector<CanonicalPartKey> parts;
-        auto operator<=>(const CanonicalAssemblyKey&) const = default;
+        std::vector<TopologyPartKey> partTypes;
+        auto operator<=>(const TopologySignature&) const = default;
     };
     struct CandidateOccurrence {
         uint32_t candidateIndex = 0;
         uint32_t basePrimitiveIndex = kMeshletStreamAssemblyInvalidIndex;
         uint32_t baseMaterialIndex = kMeshletStreamAssemblyInvalidIndex;
         std::vector<MeshletStreamAssemblyPartPlacement> placements;
+        std::vector<MeshletStreamAssemblyPartPlacement> sortedPlacements;
         float boundsCenterX = 0.0f;
         float boundsCenterY = 0.0f;
         float boundsCenterZ = 0.0f;
         float boundsRadius = 0.0f;
     };
 
-    std::map<CanonicalAssemblyKey, std::vector<CandidateOccurrence>> grouped;
+    auto partLess = [](const MeshletStreamAssemblyPartPlacement& a, const MeshletStreamAssemblyPartPlacement& b) {
+        if (a.partPrimitiveIndex != b.partPrimitiveIndex) {
+            return a.partPrimitiveIndex < b.partPrimitiveIndex;
+        }
+        if (a.materialOverrideIndex != b.materialOverrideIndex) {
+            return a.materialOverrideIndex < b.materialOverrideIndex;
+        }
+        constexpr float kOrderEps = 5e-3f;
+        auto cmpRow = [&](const float ra[4], const float rb[4]) -> int {
+            for (int k : {3, 0, 1, 2}) {
+                const float diff = ra[k] - rb[k];
+                if (std::abs(diff) > kOrderEps) { return diff < 0.0f ? -1 : 1; }
+            }
+            return 0;
+        };
+        if (const int c0 = cmpRow(a.localToAssemblyRow0, b.localToAssemblyRow0); c0 != 0) { return c0 < 0; }
+        if (const int c1 = cmpRow(a.localToAssemblyRow1, b.localToAssemblyRow1); c1 != 0) { return c1 < 0; }
+        if (const int c2 = cmpRow(a.localToAssemblyRow2, b.localToAssemblyRow2); c2 != 0) { return c2 < 0; }
+        return false;
+    };
+
+    auto partsMatchWithinTolerance = [](
+        std::span<const MeshletStreamAssemblyPartPlacement> a,
+        std::span<const MeshletStreamAssemblyPartPlacement> b) -> bool {
+        if (a.size() != b.size()) { return false; }
+        constexpr float kRotScaleTol = 1e-3f;
+        constexpr float kTransTol = 2e-3f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].partPrimitiveIndex != b[i].partPrimitiveIndex ||
+                a[i].materialOverrideIndex != b[i].materialOverrideIndex) {
+                return false;
+            }
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                if (std::abs(a[i].localToAssemblyRow0[k] - b[i].localToAssemblyRow0[k]) > kRotScaleTol ||
+                    std::abs(a[i].localToAssemblyRow1[k] - b[i].localToAssemblyRow1[k]) > kRotScaleTol ||
+                    std::abs(a[i].localToAssemblyRow2[k] - b[i].localToAssemblyRow2[k]) > kRotScaleTol) {
+                    return false;
+                }
+            }
+            if (std::abs(a[i].localToAssemblyRow0[3] - b[i].localToAssemblyRow0[3]) > kTransTol ||
+                std::abs(a[i].localToAssemblyRow1[3] - b[i].localToAssemblyRow1[3]) > kTransTol ||
+                std::abs(a[i].localToAssemblyRow2[3] - b[i].localToAssemblyRow2[3]) > kTransTol) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::map<TopologySignature, std::vector<std::vector<CandidateOccurrence>>> groupedByTopology;
     for (uint32_t candIdx = 0u; candIdx < candidates.size(); ++candIdx) {
         const AssemblyCandidateSubtree& cand = candidates[candIdx];
         if (!cand.hasChildren || cand.subtreeInstanceEnd <= cand.subtreeInstanceBegin ||
@@ -1986,12 +2121,15 @@ bool applyStreamAssemblyCookOptions(
         if (partCount < minParts || partCount > maxParts) {
             continue;
         }
-        float4x4 invRoot;
-        if (!invertAffineMatrixForAssembly(cand.worldMatrix, invRoot)) {
+        const AssemblyDouble4x4 rootDouble = cand.hasWorldMatrixDouble
+            ? cand.worldMatrixDouble
+            : assemblyDouble4x4FromFloat4x4(cand.worldMatrix);
+        AssemblyDouble4x4 invRootDouble;
+        if (!invertAffineDoubleMatrixForAssembly(rootDouble, invRootDouble)) {
             continue;
         }
 
-        CanonicalAssemblyKey key;
+        TopologySignature topoKey;
         CandidateOccurrence occ;
         occ.candidateIndex = candIdx;
 
@@ -1999,8 +2137,8 @@ bool applyStreamAssemblyCookOptions(
         Bounds localUnion;
         if (hasSingleOwnBase) {
             const MeshletStreamInstanceInfo& baseInst = state.instances[cand.ownInstanceBegin];
-            key.basePrimitiveIndex = baseInst.primitiveIndex;
-            key.baseMaterialIndex = baseInst.materialIndex;
+            topoKey.basePrimitiveIndex = baseInst.primitiveIndex;
+            topoKey.baseMaterialIndex = baseInst.materialIndex;
             occ.basePrimitiveIndex = baseInst.primitiveIndex;
             occ.baseMaterialIndex = baseInst.materialIndex;
             partBegin = cand.ownInstanceEnd;
@@ -2010,25 +2148,23 @@ bool applyStreamAssemblyCookOptions(
             }
         }
 
-        struct IndexedPart {
-            CanonicalPartKey key;
-            MeshletStreamAssemblyPartPlacement placement;
-        };
-        std::vector<IndexedPart> sortedParts;
-        sortedParts.reserve(partCount);
+        topoKey.partTypes.reserve(partCount);
+        occ.placements.reserve(partCount);
 
         for (uint32_t instIdx = partBegin; instIdx < cand.subtreeInstanceEnd; ++instIdx) {
             const MeshletStreamInstanceInfo& childInst = state.instances[instIdx];
-            float4x4 childWorld;
-            std::memcpy(childWorld.a, childInst.worldMatrix, sizeof(childWorld.a));
-            const float4x4 rel = invRoot * childWorld;
+            const AssemblyDouble4x4 childWorldDouble =
+                instIdx < instanceWorldMatricesDouble.size()
+                    ? instanceWorldMatricesDouble[instIdx]
+                    : assemblyDouble4x4FromFloatArray(childInst.worldMatrix);
+            const AssemblyDouble4x4 relDouble = multiplyAssemblyDouble4x4(invRootDouble, childWorldDouble);
 
             MeshletStreamAssemblyPartPlacement pl{};
             pl.partPrimitiveIndex = childInst.primitiveIndex;
             pl.materialOverrideIndex = childInst.materialIndex;
             pl.boneInfluenceOffset = 0u;
             pl.boneInfluenceCount = 0u;
-            storeRelativeMatrixToPartRows(rel, pl);
+            storeRelativeDoubleMatrixToPartRows(relDouble, pl);
             pl.flags = kMeshletStreamAssemblyPartFlagOrthogonalize;
             if (childInst.primitiveIndex < state.primitives.size()) {
                 const MeshletStreamPrimitiveInfo& prim = state.primitives[childInst.primitiveIndex];
@@ -2051,25 +2187,14 @@ bool applyStreamAssemblyCookOptions(
                 }
             }
 
-            CanonicalPartKey pKey;
-            pKey.primitiveIndex = childInst.primitiveIndex;
-            pKey.materialIndex = childInst.materialIndex;
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                pKey.quantizedRows[k] = quantizeScalar(pl.localToAssemblyRow0[k]);
-                pKey.quantizedRows[4u + k] = quantizeScalar(pl.localToAssemblyRow1[k]);
-                pKey.quantizedRows[8u + k] = quantizeScalar(pl.localToAssemblyRow2[k]);
-            }
-            sortedParts.push_back({pKey, pl});
+            topoKey.partTypes.push_back({childInst.primitiveIndex, childInst.materialIndex});
+            occ.placements.push_back(pl);
         }
 
-        std::stable_sort(sortedParts.begin(), sortedParts.end(),
-            [](const IndexedPart& a, const IndexedPart& b) { return a.key < b.key; });
-        key.parts.reserve(sortedParts.size());
-        occ.placements.reserve(sortedParts.size());
-        for (const IndexedPart& ip : sortedParts) {
-            key.parts.push_back(ip.key);
-            occ.placements.push_back(ip.placement);
-        }
+        std::sort(topoKey.partTypes.begin(), topoKey.partTypes.end());
+        occ.sortedPlacements = occ.placements;
+        std::stable_sort(occ.sortedPlacements.begin(), occ.sortedPlacements.end(), partLess);
+
         if (localUnion.valid) {
             const float3 center = 0.5f * (localUnion.min + localUnion.max);
             const float3 ext = 0.5f * (localUnion.max - localUnion.min);
@@ -2078,14 +2203,31 @@ bool applyStreamAssemblyCookOptions(
             occ.boundsCenterZ = center.z;
             occ.boundsRadius = std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z);
         }
-        grouped[std::move(key)].push_back(std::move(occ));
+
+        auto& clusters = groupedByTopology[std::move(topoKey)];
+        bool matched = false;
+        for (auto& cluster : clusters) {
+            const CandidateOccurrence& proto = cluster.front();
+            if (partsMatchWithinTolerance(proto.placements, occ.placements) ||
+                partsMatchWithinTolerance(proto.sortedPlacements, occ.sortedPlacements)) {
+                cluster.push_back(std::move(occ));
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            clusters.emplace_back();
+            clusters.back().push_back(std::move(occ));
+        }
     }
 
     // Rank groups by total saved instance count descending so top-level assemblies claim before nested ones.
     std::vector<const std::vector<CandidateOccurrence>*> ranked;
-    for (const auto& [_, occs] : grouped) {
-        if (occs.size() >= minInstances) {
-            ranked.push_back(&occs);
+    for (const auto& [_, clusters] : groupedByTopology) {
+        for (const auto& occs : clusters) {
+            if (occs.size() >= minInstances) {
+                ranked.push_back(&occs);
+            }
         }
     }
     std::stable_sort(ranked.begin(), ranked.end(), [&](const auto* a, const auto* b) {
@@ -2156,6 +2298,773 @@ bool applyStreamAssemblyCookOptions(
         state.assemblyBoneInfluences,
         state.assemblyInstances,
         reason);
+}
+
+uint32_t packCookVoxelNormalOct16(float nx, float ny, float nz)
+{
+    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (len > 1e-6f) {
+        nx /= len; ny /= len; nz /= len;
+    } else {
+        nx = 0.0f; ny = 1.0f; nz = 0.0f;
+    }
+    const float invL1 = 1.0f / (std::abs(nx) + std::abs(ny) + std::abs(nz) + 1e-12f);
+    float ox = nx * invL1;
+    float oy = ny * invL1;
+    if (nz < 0.0f) {
+        const float oldX = ox, oldY = oy;
+        ox = (1.0f - std::abs(oldY)) * (oldX >= 0.0f ? 1.0f : -1.0f);
+        oy = (1.0f - std::abs(oldX)) * (oldY >= 0.0f ? 1.0f : -1.0f);
+    }
+    const int16_t qx = static_cast<int16_t>(std::clamp(std::lround(ox * 32767.0f), -32767l, 32767l));
+    const int16_t qy = static_cast<int16_t>(std::clamp(std::lround(oy * 32767.0f), -32767l, 32767l));
+    return static_cast<uint32_t>(static_cast<uint16_t>(qx)) |
+        (static_cast<uint32_t>(static_cast<uint16_t>(qy)) << 16u);
+}
+
+uint16_t floatToCookHalfBits(float value)
+{
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16u) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xffu) - 127 + 15;
+    uint32_t mant = bits & 0x007fffffu;
+    if (exp <= 0) {
+        if (exp < -10) { return static_cast<uint16_t>(sign); }
+        mant |= 0x00800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - exp);
+        return static_cast<uint16_t>(sign | (mant >> shift));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7c00u);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+}
+
+uint32_t packCookVoxelUVHalf16(float u, float v)
+{
+    return static_cast<uint32_t>(floatToCookHalfBits(u)) |
+        (static_cast<uint32_t>(floatToCookHalfBits(v)) << 16u);
+}
+
+uint64_t reverseCookBits64(uint64_t mask)
+{
+    uint64_t rev = 0ull;
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        if (((mask >> i) & 1ull) != 0ull) {
+            rev |= (1ull << (63u - i));
+        }
+    }
+    return rev;
+}
+
+int32_t floorDiv4Cook(int32_t v)
+{
+    return v >= 0 ? (v / 4) : -(((-v) + 3) / 4);
+}
+
+MeshletStreamVoxelBrick packCookVoxelBrick(
+    uint64_t forwardOccupancyMask,
+    int32_t startX, int32_t startY, int32_t startZ,
+    uint32_t maxX, uint32_t maxY, uint32_t maxZ,
+    uint32_t vertOffset)
+{
+    const uint64_t rev = reverseCookBits64(forwardOccupancyMask);
+    const uint32_t mx = std::clamp(maxX, 1u, 4u) - 1u;
+    const uint32_t my = std::clamp(maxY, 1u, 4u) - 1u;
+    const uint32_t mz = std::clamp(maxZ, 1u, 4u) - 1u;
+    const uint32_t sx = static_cast<uint32_t>(std::clamp(startX, -262144, 262143)) & 0x7ffffu;
+    const uint32_t sy = static_cast<uint32_t>(std::clamp(startY, -262144, 262143)) & 0x7ffffu;
+    const uint32_t sz = static_cast<uint32_t>(std::clamp(startZ, -262144, 262143)) & 0x7ffffu;
+
+    MeshletStreamVoxelBrick brick{};
+    brick.reverseBrickBitsLo = static_cast<uint32_t>(rev & 0xffffffffull);
+    brick.reverseBrickBitsHi = static_cast<uint32_t>(rev >> 32u);
+    brick.packedBrickMaxStartPos0 =
+        mx | (my << 2u) | (mz << 4u) | (sx << 6u) | ((sy & 0x7fu) << 25u);
+    brick.packedStartPos1 = ((sy >> 7u) & 0xfffu) | (sz << 12u);
+    brick.packedVertOffsetBone = vertOffset & 0xffffu;
+    return brick;
+}
+
+bool validateStreamVoxels(
+    std::span<const MeshletStreamVoxelCluster> clusters,
+    std::span<const MeshletStreamVoxelBrick> bricks,
+    std::span<const MeshletStreamVoxelAttribute> attributes,
+    std::span<const MeshletStreamVoxelInstance> instances,
+    std::span<const MeshletStreamAssemblyDescriptor> assemblies,
+    std::string& reason,
+    std::span<const MeshletStreamAssemblyPartPlacement> assemblyParts = {})
+{
+    for (const MeshletStreamVoxelCluster& cluster : clusters) {
+        if (cluster.brickCount == 0u ||
+            cluster.brickOffset > bricks.size() ||
+            cluster.brickCount > bricks.size() - cluster.brickOffset ||
+            cluster.attrBaseOffset > attributes.size() ||
+            !std::isfinite(cluster.voxelSize) || cluster.voxelSize <= 0.0f) {
+            reason = "streamasset voxel cluster has invalid brick/attribute range or voxelSize";
+            return false;
+        }
+        const uint64_t availAttrs = static_cast<uint64_t>(attributes.size() - cluster.attrBaseOffset);
+        for (uint32_t b = 0u; b < cluster.brickCount; ++b) {
+            const MeshletStreamVoxelBrick& brick = bricks[cluster.brickOffset + b];
+            const uint64_t revBits = uint64_t(brick.reverseBrickBitsLo) | (uint64_t(brick.reverseBrickBitsHi) << 32u);
+            const uint32_t occCount = static_cast<uint32_t>(std::popcount(revBits));
+            const uint32_t vertOffset = brick.packedVertOffsetBone & 0xffffu;
+            if (static_cast<uint64_t>(vertOffset) + occCount > availAttrs) {
+                reason = "streamasset voxel brick attribute range exceeds attribute table";
+                return false;
+            }
+        }
+    }
+    for (const MeshletStreamVoxelInstance& inst : instances) {
+        if (inst.clusterIndex >= clusters.size()) {
+            reason = "streamasset voxel instance clusterIndex is out of range";
+            return false;
+        }
+    }
+    for (const MeshletStreamAssemblyDescriptor& desc : assemblies) {
+        if ((desc.flags & kMeshletStreamAssemblyFlagVoxelCoarseProxy) != 0u) {
+            if (desc.voxelClusterIndex >= clusters.size()) {
+                reason = "streamasset assembly voxelClusterIndex is out of range";
+                return false;
+            }
+        }
+        if ((desc.flags & kMeshletStreamAssemblyFlagVoxelUltraFarProxy) != 0u) {
+            if (desc.ultraFarVoxelClusterIndex >= clusters.size()) {
+                reason = "streamasset assembly ultraFarVoxelClusterIndex is out of range";
+                return false;
+            }
+        }
+    }
+    for (const MeshletStreamAssemblyPartPlacement& part : assemblyParts) {
+        if ((part.flags & kMeshletStreamAssemblyPartFlagVoxelProxy) != 0u) {
+            if (part.voxelClusterIndex >= clusters.size()) {
+                reason = "streamasset assembly part voxelClusterIndex is out of range";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct CookVoxelTriangle {
+    float p0[3], p1[3], p2[3];
+    float n0[3], n1[3], n2[3];
+    float uv0[2], uv1[2], uv2[2];
+    uint32_t materialIndex = 0u;
+};
+
+bool readPrimitiveTrianglesFromBuiltStream(
+    std::ifstream& reader,
+    const MeshletStreamBuildState& state,
+    uint32_t primitiveIndex,
+    std::vector<CookVoxelTriangle>& outTriangles,
+    std::string& reason)
+{
+    outTriangles.clear();
+    if (primitiveIndex >= state.primitives.size()) {
+        reason = "voxelizer primitive index out of range";
+        return false;
+    }
+    const MeshletStreamPrimitiveInfo& prim = state.primitives[primitiveIndex];
+    std::vector<uint8_t> rawPage;
+    std::vector<uint8_t> scratch;
+
+    for (uint32_t p = prim.pageOffset; p < prim.pageOffset + prim.pageCount; ++p) {
+        const MeshletStreamPageInfo& page = state.pages[p];
+        if (page.lodLevel != 0u) { continue; }
+        rawPage.resize(static_cast<size_t>(page.payloadSize));
+        reader.clear();
+        reader.seekg(static_cast<std::streamoff>(page.payloadOffset), std::ios::beg);
+        if (!reader.read(reinterpret_cast<char*>(rawPage.data()), static_cast<std::streamsize>(rawPage.size()))) {
+            reason = "voxelizer failed to read LOD0 page payload";
+            return false;
+        }
+        std::span<const uint8_t> bytes;
+        if (!decodeMeshletStreamPayloadForDevice(page, rawPage, scratch, bytes, reason)) {
+            return false;
+        }
+        MeshletStreamPayloadHeader header{};
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        const uint32_t posStride = header.positionFormat == static_cast<uint32_t>(MeshletStreamPayloadFormat::Float32x3) ? 12u : 16u;
+        const bool hasNormal = (header.attributeFlags & kMeshletStreamPayloadAttributeNormal) != 0u;
+        const bool hasUv = (header.attributeFlags & kMeshletStreamPayloadAttributeTexcoord0) != 0u;
+
+        auto readPos = [&](uint32_t v, float (&dst)[3]) {
+            std::memcpy(dst, bytes.data() + header.positionOffsetBytes + static_cast<size_t>(v) * posStride, 12u);
+        };
+        auto readNormal = [&](uint32_t v, float (&dst)[3]) {
+            if (hasNormal) {
+                std::memcpy(dst, bytes.data() + header.normalOffsetBytes + static_cast<size_t>(v) * 16u, 12u);
+            } else {
+                dst[0] = 0.0f; dst[1] = 1.0f; dst[2] = 0.0f;
+            }
+        };
+        auto readUv = [&](uint32_t v, float (&dst)[2]) {
+            if (hasUv) {
+                std::memcpy(dst, bytes.data() + header.texcoord0OffsetBytes + static_cast<size_t>(v) * 8u, 8u);
+            } else {
+                dst[0] = 0.5f; dst[1] = 0.5f;
+            }
+        };
+
+        for (uint32_t c = 0u; c < header.clusterCount; ++c) {
+            MeshletStreamPayloadCluster cluster{};
+            std::memcpy(&cluster, bytes.data() + header.clusterOffsetBytes + static_cast<size_t>(c) * sizeof(cluster), sizeof(cluster));
+            const uint8_t* indices = bytes.data() + header.triangleOffsetBytes + cluster.triangleOffset;
+            for (uint32_t t = 0u; t < cluster.triangleCount; ++t) {
+                const uint32_t i0 = cluster.vertexOffset + indices[t * 3u + 0u];
+                const uint32_t i1 = cluster.vertexOffset + indices[t * 3u + 1u];
+                const uint32_t i2 = cluster.vertexOffset + indices[t * 3u + 2u];
+                if (i0 >= header.vertexCount || i1 >= header.vertexCount || i2 >= header.vertexCount) { continue; }
+                CookVoxelTriangle tri{};
+                readPos(i0, tri.p0); readPos(i1, tri.p1); readPos(i2, tri.p2);
+                readNormal(i0, tri.n0); readNormal(i1, tri.n1); readNormal(i2, tri.n2);
+                readUv(i0, tri.uv0); readUv(i1, tri.uv1); readUv(i2, tri.uv2);
+                tri.materialIndex = prim.materialIndex;
+                outTriangles.push_back(tri);
+            }
+        }
+    }
+    return true;
+}
+
+bool voxelizeTrianglesTo4x4x4Bricks(
+    std::span<const CookVoxelTriangle> triangles,
+    uint32_t targetResolution,
+    uint32_t defaultMaterialIndex,
+    std::vector<MeshletStreamVoxelBrick>& ioBricks,
+    std::vector<MeshletStreamVoxelAttribute>& ioAttributes,
+    MeshletStreamVoxelCluster& outCluster)
+{
+    if (triangles.empty()) { return false; }
+
+    float minP[3]{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+    float maxP[3]{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+    for (const CookVoxelTriangle& tri : triangles) {
+        for (const float* pt : {tri.p0, tri.p1, tri.p2}) {
+            for (int a = 0; a < 3; ++a) {
+                minP[a] = std::min(minP[a], pt[a]);
+                maxP[a] = std::max(maxP[a], pt[a]);
+            }
+        }
+    }
+    const float extentX = std::max(maxP[0] - minP[0], 0.0f);
+    const float extentY = std::max(maxP[1] - minP[1], 0.0f);
+    const float extentZ = std::max(maxP[2] - minP[2], 0.0f);
+    const float maxExtent = std::max({extentX, extentY, extentZ, 1e-4f});
+    const float crownCenterX = 0.5f * (minP[0] + maxP[0]);
+    const float crownCenterY = minP[1] + 0.55f * extentY;
+    const float crownCenterZ = 0.5f * (minP[2] + maxP[2]);
+    uint32_t res = std::clamp(targetResolution, 8u, 64u);
+
+    constexpr uint32_t kMaxMaterials = 4u;
+    struct VoxelAccum {
+        float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+        float weight = 0.0f;
+        // Per-material accumulated area weighting (up to 4 distinct materials per voxel cell)
+        // prevents one large twig/bark triangle from overriding dozens of smaller foliage leaf triangles.
+        uint32_t matCount = 0u;
+        uint32_t matIds[kMaxMaterials] = {
+            kMeshletStreamVoxelInvalidIndex, kMeshletStreamVoxelInvalidIndex,
+            kMeshletStreamVoxelInvalidIndex, kMeshletStreamVoxelInvalidIndex};
+        float matWeights[kMaxMaterials] = {};
+        float matBestSampleW[kMaxMaterials] = {-1.0f, -1.0f, -1.0f, -1.0f};
+        float matBestU[kMaxMaterials] = {0.5f, 0.5f, 0.5f, 0.5f};
+        float matBestV[kMaxMaterials] = {0.5f, 0.5f, 0.5f, 0.5f};
+
+        void addMaterialSample(uint32_t matId, float sampleW, float u, float v)
+        {
+            uint32_t slot = matCount;
+            for (uint32_t i = 0u; i < matCount; ++i) {
+                if (matIds[i] == matId) { slot = i; break; }
+            }
+            if (slot == matCount) {
+                if (matCount < kMaxMaterials) {
+                    matIds[matCount] = matId;
+                    matWeights[matCount] = 0.0f;
+                    matBestSampleW[matCount] = -1.0f;
+                    ++matCount;
+                } else {
+                    // Replace weakest bucket only if incoming sample exceeds it.
+                    uint32_t minSlot = 0u;
+                    for (uint32_t i = 1u; i < kMaxMaterials; ++i) {
+                        if (matWeights[i] < matWeights[minSlot]) { minSlot = i; }
+                    }
+                    if (sampleW <= matWeights[minSlot]) { return; }
+                    slot = minSlot;
+                    matIds[slot] = matId;
+                    matWeights[slot] = 0.0f;
+                    matBestSampleW[slot] = -1.0f;
+                }
+            }
+            matWeights[slot] += sampleW;
+            if (sampleW >= matBestSampleW[slot]) {
+                matBestSampleW[slot] = sampleW;
+                matBestU[slot] = u;
+                matBestV[slot] = v;
+            }
+        }
+    };
+
+    using GridKey = std::tuple<int32_t, int32_t, int32_t>;
+    std::map<GridKey, VoxelAccum> cells;
+    float voxelSize = std::max(maxExtent / static_cast<float>(res), 1e-4f);
+
+    // Retry with coarser voxel size if total voxels would overflow 16-bit local vertOffset.
+    for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+        cells.clear();
+        const float invVoxel = 1.0f / voxelSize;
+        for (const CookVoxelTriangle& tri : triangles) {
+            const float e0x = tri.p1[0] - tri.p0[0], e0y = tri.p1[1] - tri.p0[1], e0z = tri.p1[2] - tri.p0[2];
+            const float e1x = tri.p2[0] - tri.p0[0], e1y = tri.p2[1] - tri.p0[1], e1z = tri.p2[2] - tri.p0[2];
+            const float e2x = tri.p2[0] - tri.p1[0], e2y = tri.p2[1] - tri.p1[1], e2z = tri.p2[2] - tri.p1[2];
+            const float l0 = std::sqrt(e0x * e0x + e0y * e0y + e0z * e0z);
+            const float l1 = std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
+            const float l2 = std::sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
+            const float maxEdge = std::max({l0, l1, l2});
+            const float cx = e0y * e1z - e0z * e1y;
+            const float cy = e0z * e1x - e0x * e1z;
+            const float cz = e0x * e1y - e0y * e1x;
+            const float triArea = std::max(0.5f * std::sqrt(cx * cx + cy * cy + cz * cz), 1e-6f);
+            const int steps = std::clamp(static_cast<int>(std::ceil(maxEdge * invVoxel * 2.0f)), 1, 64);
+            const float invSteps = 1.0f / static_cast<float>(steps);
+            const float sampleWeight = triArea / static_cast<float>((steps + 1) * (steps + 2) / 2);
+            // Small foliage leaf cards use triangle-centroid UV so the representative sample
+            // stays squarely inside the opaque leaf blade rather than transparent cutout corners.
+            const bool useCentroidUV = maxEdge < (voxelSize * 1.5f);
+            const float triCenterU = (tri.uv0[0] + tri.uv1[0] + tri.uv2[0]) * (1.0f / 3.0f);
+            const float triCenterV = (tri.uv0[1] + tri.uv1[1] + tri.uv2[1]) * (1.0f / 3.0f);
+
+            for (int iu = 0; iu <= steps; ++iu) {
+                const float u = static_cast<float>(iu) * invSteps;
+                for (int iv = 0; iv <= steps - iu; ++iv) {
+                    const float v = static_cast<float>(iv) * invSteps;
+                    const float w = 1.0f - u - v;
+                    const float px = w * tri.p0[0] + u * tri.p1[0] + v * tri.p2[0];
+                    const float py = w * tri.p0[1] + u * tri.p1[1] + v * tri.p2[1];
+                    const float pz = w * tri.p0[2] + u * tri.p1[2] + v * tri.p2[2];
+                    const int32_t gx = static_cast<int32_t>(std::floor(px * invVoxel));
+                    const int32_t gy = static_cast<int32_t>(std::floor(py * invVoxel));
+                    const int32_t gz = static_cast<int32_t>(std::floor(pz * invVoxel));
+
+                    float nx = w * tri.n0[0] + u * tri.n1[0] + v * tri.n2[0];
+                    float ny = w * tri.n0[1] + u * tri.n1[1] + v * tri.n2[1];
+                    float nz = w * tri.n0[2] + u * tri.n1[2] + v * tri.n2[2];
+                    const float nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (nLen > 1e-6f) {
+                        const float invN = 1.0f / nLen;
+                        nx *= invN; ny *= invN; nz *= invN;
+                    }
+                    const float tu = useCentroidUV ? triCenterU : (w * tri.uv0[0] + u * tri.uv1[0] + v * tri.uv2[0]);
+                    const float tv = useCentroidUV ? triCenterV : (w * tri.uv0[1] + u * tri.uv1[1] + v * tri.uv2[1]);
+
+                    auto& acc = cells[{gx, gy, gz}];
+                    acc.nx += nx * sampleWeight;
+                    acc.ny += ny * sampleWeight;
+                    acc.nz += nz * sampleWeight;
+                    acc.weight += sampleWeight;
+                    acc.addMaterialSample(tri.materialIndex, sampleWeight, tu, tv);
+                }
+            }
+        }
+        if (cells.size() <= 65535u) { break; }
+        voxelSize *= 1.5f;
+    }
+    if (cells.empty() || cells.size() > 65535u) { return false; }
+
+    struct BrickBuild {
+        uint64_t mask = 0ull;
+        uint32_t maxX = 1u, maxY = 1u, maxZ = 1u;
+        std::array<MeshletStreamVoxelAttribute, 64> attrs{};
+    };
+    using BrickKey = std::tuple<int32_t, int32_t, int32_t>; // (bz, by, bx)
+    std::map<BrickKey, BrickBuild> brickMap;
+
+    int32_t minGx = std::numeric_limits<int32_t>::max();
+    int32_t minGy = minGx, minGz = minGx;
+    int32_t maxGx = std::numeric_limits<int32_t>::min();
+    int32_t maxGy = maxGx, maxGz = maxGx;
+    const float voxelAreaRef = std::max(voxelSize * voxelSize, 1e-6f);
+
+    for (const auto& [key, acc] : cells) {
+        const auto [gx, gy, gz] = key;
+        minGx = std::min(minGx, gx); maxGx = std::max(maxGx, gx);
+        minGy = std::min(minGy, gy); maxGy = std::max(maxGy, gy);
+        minGz = std::min(minGz, gz); maxGz = std::max(maxGz, gz);
+
+        const int32_t bx = floorDiv4Cook(gx);
+        const int32_t by = floorDiv4Cook(gy);
+        const int32_t bz = floorDiv4Cook(gz);
+        const uint32_t lx = static_cast<uint32_t>(gx - bx * 4);
+        const uint32_t ly = static_cast<uint32_t>(gy - by * 4);
+        const uint32_t lz = static_cast<uint32_t>(gz - bz * 4);
+        const uint32_t localIdx = lx + ly * 4u + lz * 16u;
+
+        auto& bb = brickMap[{bz, by, bx}];
+        bb.mask |= (1ull << localIdx);
+        bb.maxX = std::max(bb.maxX, lx + 1u);
+        bb.maxY = std::max(bb.maxY, ly + 1u);
+        bb.maxZ = std::max(bb.maxZ, lz + 1u);
+
+        // Normal coherence ratio detects chaotic double-sided foliage (low coherence) vs solid
+        // surfaces (high coherence). Blend low-coherence foliage normals with a smooth radial crown
+        // puff normal so opposing leaf cards do not cancel into checkerboard shading noise.
+        const float sumLen = std::sqrt(acc.nx * acc.nx + acc.ny * acc.ny + acc.nz * acc.nz);
+        const float coherence = acc.weight > 1e-12f ? std::clamp(sumLen / acc.weight, 0.0f, 1.0f) : 1.0f;
+        float fnx = sumLen > 1e-6f ? (acc.nx / sumLen) : 0.0f;
+        float fny = sumLen > 1e-6f ? (acc.ny / sumLen) : 1.0f;
+        float fnz = sumLen > 1e-6f ? (acc.nz / sumLen) : 0.0f;
+
+        const float radialWeight = std::clamp((0.80f - coherence) / 0.60f, 0.0f, 0.85f);
+        if (radialWeight > 1e-3f) {
+            const float vcx = (static_cast<float>(gx) + 0.5f) * voxelSize;
+            const float vcy = (static_cast<float>(gy) + 0.5f) * voxelSize;
+            const float vcz = (static_cast<float>(gz) + 0.5f) * voxelSize;
+            float rx = vcx - crownCenterX;
+            float ry = (vcy - crownCenterY) + 0.25f * extentY;
+            float rz = vcz - crownCenterZ;
+            const float rLen = std::sqrt(rx * rx + ry * ry + rz * rz);
+            if (rLen > 1e-5f) {
+                rx /= rLen; ry /= rLen; rz /= rLen;
+            } else {
+                rx = 0.0f; ry = 1.0f; rz = 0.0f;
+            }
+            const float geoW = 1.0f - radialWeight;
+            fnx = fnx * geoW + rx * radialWeight;
+            fny = fny * geoW + ry * radialWeight;
+            fnz = fnz * geoW + rz * radialWeight;
+        }
+
+        const float coverage = std::clamp(acc.weight / (0.65f * voxelAreaRef), 0.35f, 1.0f);
+        const uint32_t coverageU16 = static_cast<uint32_t>(std::lround(coverage * 65535.0f));
+        const uint32_t coherenceU8 = static_cast<uint32_t>(std::lround(coherence * 255.0f));
+
+        uint32_t winMat = kMeshletStreamVoxelInvalidIndex;
+        float winU = 0.5f, winV = 0.5f;
+        float winTotalW = -1.0f;
+        for (uint32_t m = 0u; m < acc.matCount; ++m) {
+            if (acc.matWeights[m] > winTotalW) {
+                winTotalW = acc.matWeights[m];
+                winMat = acc.matIds[m];
+                winU = acc.matBestU[m];
+                winV = acc.matBestV[m];
+            }
+        }
+
+        MeshletStreamVoxelAttribute attr{};
+        attr.packedNormal = packCookVoxelNormalOct16(fnx, fny, fnz);
+        attr.packedUV = packCookVoxelUVHalf16(winU, winV);
+        attr.materialIndex = winMat;
+        attr.packedMeta = (coverageU16 & 0xffffu) | ((coherenceU8 & 0xffu) << 24u);
+        bb.attrs[localIdx] = attr;
+    }
+
+    const uint32_t brickOffset = static_cast<uint32_t>(ioBricks.size());
+    const uint32_t attrBaseOffset = static_cast<uint32_t>(ioAttributes.size());
+    uint32_t localVertOffset = 0u;
+    uint32_t totalOccupied = 0u;
+
+    for (const auto& [bkey, bb] : brickMap) {
+        const auto [bz, by, bx] = bkey;
+        ioBricks.push_back(packCookVoxelBrick(
+            bb.mask, bx * 4, by * 4, bz * 4, bb.maxX, bb.maxY, bb.maxZ, localVertOffset));
+        for (uint32_t bit = 0u; bit < 64u; ++bit) {
+            if (((bb.mask >> bit) & 1ull) != 0ull) {
+                ioAttributes.push_back(bb.attrs[bit]);
+                ++localVertOffset;
+                ++totalOccupied;
+            }
+        }
+    }
+
+    const float bxMin = static_cast<float>(minGx) * voxelSize;
+    const float byMin = static_cast<float>(minGy) * voxelSize;
+    const float bzMin = static_cast<float>(minGz) * voxelSize;
+    const float bxMax = static_cast<float>(maxGx + 1) * voxelSize;
+    const float byMax = static_cast<float>(maxGy + 1) * voxelSize;
+    const float bzMax = static_cast<float>(maxGz + 1) * voxelSize;
+    const float cx = 0.5f * (bxMin + bxMax);
+    const float cy = 0.5f * (byMin + byMax);
+    const float cz = 0.5f * (bzMin + bzMax);
+    const float ex = 0.5f * (bxMax - bxMin);
+    const float ey = 0.5f * (byMax - byMin);
+    const float ez = 0.5f * (bzMax - bzMin);
+
+    outCluster = {};
+    outCluster.brickOffset = brickOffset;
+    outCluster.brickCount = static_cast<uint32_t>(ioBricks.size()) - brickOffset;
+    outCluster.attrBaseOffset = attrBaseOffset;
+    outCluster.materialIndex = defaultMaterialIndex;
+    outCluster.boundsCenterX = cx;
+    outCluster.boundsCenterY = cy;
+    outCluster.boundsCenterZ = cz;
+    outCluster.boundsRadius = std::sqrt(ex * ex + ey * ey + ez * ez);
+    outCluster.voxelSize = voxelSize;
+    outCluster.occupancy = std::clamp(
+        static_cast<float>(totalOccupied) / static_cast<float>(std::max(outCluster.brickCount * 64u, 1u)),
+        0.05f, 1.0f);
+    return true;
+}
+
+bool applyStreamVoxelCookOptions(
+    const std::filesystem::path& outputPath,
+    MeshletStreamBuildState& state,
+    const MeshletStreamVoxelCookOptions& options,
+    std::string& reason)
+{
+    state.voxelClusters.clear();
+    state.voxelBricks.clear();
+    state.voxelAttributes.clear();
+    state.voxelInstances.clear();
+
+    if (!options.clusters.empty()) {
+        state.voxelClusters = options.clusters;
+        state.voxelBricks = options.bricks;
+        state.voxelAttributes = options.attributes;
+        state.voxelInstances = options.instances;
+        return validateStreamVoxels(
+            state.voxelClusters,
+            state.voxelBricks,
+            state.voxelAttributes,
+            state.voxelInstances,
+            state.assemblies,
+            reason);
+    }
+
+    const bool wantAssemblyVoxels = options.autoBakeForAssemblies && !state.assemblies.empty();
+    const bool wantStandaloneVoxels = options.autoBakeStandalonePrimitives && !state.primitives.empty();
+    if (!wantAssemblyVoxels && !wantStandaloneVoxels) {
+        return true;
+    }
+
+    std::ifstream reader(outputPath, std::ios::binary);
+    if (!reader) {
+        reason = "streamasset voxelizer failed to reopen output file for LOD0 page reads";
+        return false;
+    }
+
+    std::unordered_map<uint32_t, std::vector<CookVoxelTriangle>> primitiveTriangleCache;
+    auto getPrimitiveTriangles = [&](uint32_t primIdx) -> const std::vector<CookVoxelTriangle>* {
+        auto it = primitiveTriangleCache.find(primIdx);
+        if (it != primitiveTriangleCache.end()) { return &it->second; }
+        std::vector<CookVoxelTriangle> tris;
+        if (!readPrimitiveTrianglesFromBuiltStream(reader, state, primIdx, tris, reason)) {
+            return nullptr;
+        }
+        auto [inserted, _] = primitiveTriangleCache.emplace(primIdx, std::move(tris));
+        return &inserted->second;
+    };
+
+    if (wantAssemblyVoxels) {
+        std::unordered_map<uint32_t, uint32_t> partPrimToFineCluster;
+        for (MeshletStreamAssemblyDescriptor& asmDesc : state.assemblies) {
+            std::vector<CookVoxelTriangle> combined;
+            uint32_t defaultMat = asmDesc.baseMaterialIndex != kMeshletStreamAssemblyInvalidIndex
+                ? asmDesc.baseMaterialIndex : 0u;
+
+            if (asmDesc.basePrimitiveIndex != kMeshletStreamAssemblyInvalidIndex) {
+                const auto* baseTris = getPrimitiveTriangles(asmDesc.basePrimitiveIndex);
+                if (baseTris == nullptr) { return false; }
+                const uint32_t baseMat = asmDesc.baseMaterialIndex != kMeshletStreamAssemblyInvalidIndex
+                    ? asmDesc.baseMaterialIndex
+                    : state.primitives[asmDesc.basePrimitiveIndex].materialIndex;
+                defaultMat = baseMat;
+                for (CookVoxelTriangle t : *baseTris) {
+                    t.materialIndex = baseMat;
+                    combined.push_back(t);
+                }
+            }
+
+            for (uint32_t p = 0u; p < asmDesc.partCount; ++p) {
+                const MeshletStreamAssemblyPartPlacement& part = state.assemblyParts[asmDesc.partOffset + p];
+                const auto* partTris = getPrimitiveTriangles(part.partPrimitiveIndex);
+                if (partTris == nullptr) { return false; }
+                const uint32_t partMat = part.materialOverrideIndex != kMeshletStreamAssemblyInvalidIndex
+                    ? part.materialOverrideIndex
+                    : state.primitives[part.partPrimitiveIndex].materialIndex;
+                if (asmDesc.basePrimitiveIndex == kMeshletStreamAssemblyInvalidIndex && p == 0u) {
+                    defaultMat = partMat;
+                }
+                const float (&r0)[4] = part.localToAssemblyRow0;
+                const float (&r1)[4] = part.localToAssemblyRow1;
+                const float (&r2)[4] = part.localToAssemblyRow2;
+                // Cofactor matrix of upper 3x3 for exact normal transform under scale/rotation.
+                const float c00 = r1[1] * r2[2] - r1[2] * r2[1];
+                const float c01 = r1[2] * r2[0] - r1[0] * r2[2];
+                const float c02 = r1[0] * r2[1] - r1[1] * r2[0];
+                const float c10 = r2[1] * r0[2] - r2[2] * r0[1];
+                const float c11 = r2[2] * r0[0] - r2[0] * r0[2];
+                const float c12 = r2[0] * r0[1] - r2[1] * r0[0];
+                const float c20 = r0[1] * r1[2] - r0[2] * r1[1];
+                const float c21 = r0[2] * r1[0] - r0[0] * r1[2];
+                const float c22 = r0[0] * r1[1] - r0[1] * r1[0];
+                const float det = r0[0] * c00 + r0[1] * c01 + r0[2] * c02;
+                const float sign = det < 0.0f ? -1.0f : 1.0f;
+
+                auto xformPos = [&](const float src[3], float dst[3]) {
+                    dst[0] = r0[0] * src[0] + r0[1] * src[1] + r0[2] * src[2] + r0[3];
+                    dst[1] = r1[0] * src[0] + r1[1] * src[1] + r1[2] * src[2] + r1[3];
+                    dst[2] = r2[0] * src[0] + r2[1] * src[1] + r2[2] * src[2] + r2[3];
+                };
+                auto xformNrm = [&](const float src[3], float dst[3]) {
+                    const float nx = (c00 * src[0] + c01 * src[1] + c02 * src[2]) * sign;
+                    const float ny = (c10 * src[0] + c11 * src[1] + c12 * src[2]) * sign;
+                    const float nz = (c20 * src[0] + c21 * src[1] + c22 * src[2]) * sign;
+                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (len > 1e-6f) { dst[0] = nx / len; dst[1] = ny / len; dst[2] = nz / len; }
+                    else { dst[0] = 0.0f; dst[1] = 1.0f; dst[2] = 0.0f; }
+                };
+
+                for (const CookVoxelTriangle& src : *partTris) {
+                    CookVoxelTriangle dst = src;
+                    xformPos(src.p0, dst.p0); xformPos(src.p1, dst.p1); xformPos(src.p2, dst.p2);
+                    xformNrm(src.n0, dst.n0); xformNrm(src.n1, dst.n1); xformNrm(src.n2, dst.n2);
+                    dst.materialIndex = partMat;
+                    combined.push_back(dst);
+                }
+            }
+
+            MeshletStreamVoxelCluster cluster{};
+            if (voxelizeTrianglesTo4x4x4Bricks(
+                    combined, options.targetResolution, defaultMat,
+                    state.voxelBricks, state.voxelAttributes, cluster)) {
+                const uint32_t clusterIdx = static_cast<uint32_t>(state.voxelClusters.size());
+                state.voxelClusters.push_back(cluster);
+                asmDesc.voxelClusterIndex = clusterIdx;
+                asmDesc.flags |= kMeshletStreamAssemblyFlagVoxelCoarseProxy;
+                const float minVoxelSwitchError =
+                    std::max(cluster.voxelSize * std::max(options.coarseSwitchVoxelSizeMultiplier, 1.0f), 1e-4f);
+                if (options.defaultCoarseSwitchError > 0.0f) {
+                    if (asmDesc.coarseSwitchError <= 0.0f) {
+                        asmDesc.coarseSwitchError = options.defaultCoarseSwitchError;
+                    }
+                } else {
+                    // UE6 Nanite Voxels: never switch to voxels before single-voxel error reaches voxelSize.
+                    asmDesc.coarseSwitchError = std::max(asmDesc.coarseSwitchError, minVoxelSwitchError);
+                }
+
+                // Optional Tier-4 ultra-far 24^3 coarse voxel cluster (~9x fewer bricks beyond 550 m
+                // while remaining subpixel on distant mountain ridges).
+                if (options.ultraFarTargetResolution >= 8u &&
+                    options.targetResolution >= options.ultraFarTargetResolution + 16u) {
+                    MeshletStreamVoxelCluster ultraCluster{};
+                    if (voxelizeTrianglesTo4x4x4Bricks(
+                            combined, options.ultraFarTargetResolution, defaultMat,
+                            state.voxelBricks, state.voxelAttributes, ultraCluster) &&
+                        ultraCluster.brickCount < cluster.brickCount) {
+                        const uint32_t ultraIdx = static_cast<uint32_t>(state.voxelClusters.size());
+                        state.voxelClusters.push_back(ultraCluster);
+                        asmDesc.ultraFarVoxelClusterIndex = ultraIdx;
+                        asmDesc.flags |= kMeshletStreamAssemblyFlagVoxelUltraFarProxy;
+                    }
+                }
+
+                // P2 Two-Level Voxel Pyramid: bake fine ~12 cm Part-level voxels for dense sub-parts
+                // (e.g. canopy boughs >= 128 tris) so mid-distance trees switch seamlessly from
+                // triangles -> fine Part voxels -> whole-tree coarse voxels while keeping every voxel subpixel.
+                if (options.autoBakeAssemblyParts && options.partTargetResolution >= 8u) {
+                    for (uint32_t p = 0u; p < asmDesc.partCount; ++p) {
+                        MeshletStreamAssemblyPartPlacement& part = state.assemblyParts[asmDesc.partOffset + p];
+                        const uint32_t partPrimIdx = part.partPrimitiveIndex;
+                        const auto* partTris = getPrimitiveTriangles(partPrimIdx);
+                        if (partTris == nullptr || partTris->size() < 128u) { continue; }
+
+                        const float s0 = std::sqrt(
+                            part.localToAssemblyRow0[0] * part.localToAssemblyRow0[0] +
+                            part.localToAssemblyRow1[0] * part.localToAssemblyRow1[0] +
+                            part.localToAssemblyRow2[0] * part.localToAssemblyRow2[0]);
+                        const float s1 = std::sqrt(
+                            part.localToAssemblyRow0[1] * part.localToAssemblyRow0[1] +
+                            part.localToAssemblyRow1[1] * part.localToAssemblyRow1[1] +
+                            part.localToAssemblyRow2[1] * part.localToAssemblyRow2[1]);
+                        const float s2 = std::sqrt(
+                            part.localToAssemblyRow0[2] * part.localToAssemblyRow0[2] +
+                            part.localToAssemblyRow1[2] * part.localToAssemblyRow1[2] +
+                            part.localToAssemblyRow2[2] * part.localToAssemblyRow2[2]);
+                        const float partLocalScale = std::max({s0, s1, s2, 1e-4f});
+
+                        auto cached = partPrimToFineCluster.find(partPrimIdx);
+                        uint32_t partClusterIdx = kMeshletStreamVoxelInvalidIndex;
+                        if (cached != partPrimToFineCluster.end()) {
+                            partClusterIdx = cached->second;
+                        } else {
+                            const uint32_t primDefaultMat = state.primitives[partPrimIdx].materialIndex;
+                            MeshletStreamVoxelCluster partCluster{};
+                            if (voxelizeTrianglesTo4x4x4Bricks(
+                                    *partTris, options.partTargetResolution, primDefaultMat,
+                                    state.voxelBricks, state.voxelAttributes, partCluster)) {
+                                partClusterIdx = static_cast<uint32_t>(state.voxelClusters.size());
+                                state.voxelClusters.push_back(partCluster);
+                            }
+                            partPrimToFineCluster.emplace(partPrimIdx, partClusterIdx);
+                        }
+                        if (partClusterIdx != kMeshletStreamVoxelInvalidIndex) {
+                            const float partEffectiveVoxelSize =
+                                state.voxelClusters[partClusterIdx].voxelSize * partLocalScale;
+                            if (partEffectiveVoxelSize < cluster.voxelSize * 0.72f) {
+                                part.voxelClusterIndex = partClusterIdx;
+                                part.flags |= kMeshletStreamAssemblyPartFlagVoxelProxy;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (wantStandaloneVoxels) {
+        std::unordered_map<uint32_t, uint32_t> primToCluster;
+        for (const MeshletStreamInstanceInfo& inst : state.instances) {
+            if ((inst.visible & kMeshletStreamInstanceVisible) == 0u ||
+                (inst.visible & kMeshletStreamInstanceAssemblyOwned) != 0u) {
+                continue;
+            }
+            auto it = primToCluster.find(inst.primitiveIndex);
+            uint32_t clusterIdx = kMeshletStreamVoxelInvalidIndex;
+            if (it != primToCluster.end()) {
+                clusterIdx = it->second;
+            } else {
+                const auto* primTris = getPrimitiveTriangles(inst.primitiveIndex);
+                if (primTris == nullptr) { return false; }
+                MeshletStreamVoxelCluster cluster{};
+                if (voxelizeTrianglesTo4x4x4Bricks(
+                        *primTris, options.targetResolution,
+                        state.primitives[inst.primitiveIndex].materialIndex,
+                        state.voxelBricks, state.voxelAttributes, cluster)) {
+                    clusterIdx = static_cast<uint32_t>(state.voxelClusters.size());
+                    state.voxelClusters.push_back(cluster);
+                }
+                primToCluster.emplace(inst.primitiveIndex, clusterIdx);
+            }
+            if (clusterIdx == kMeshletStreamVoxelInvalidIndex) { continue; }
+            MeshletStreamVoxelInstance vInst{};
+            vInst.clusterIndex = clusterIdx;
+            vInst.materialOverrideIndex = inst.materialIndex;
+            vInst.flags = kMeshletStreamVoxelInstFlagVisible;
+            for (int row = 0; row < 4; ++row) {
+                vInst.currWorld0[row] = inst.worldMatrix[0 * 4 + row];
+                vInst.currWorld1[row] = inst.worldMatrix[1 * 4 + row];
+                vInst.currWorld2[row] = inst.worldMatrix[2 * 4 + row];
+                vInst.currWorld3[row] = inst.worldMatrix[3 * 4 + row];
+                vInst.prevWorld0[row] = vInst.currWorld0[row];
+                vInst.prevWorld1[row] = vInst.currWorld1[row];
+                vInst.prevWorld2[row] = vInst.currWorld2[row];
+                vInst.prevWorld3[row] = vInst.currWorld3[row];
+            }
+            state.voxelInstances.push_back(vInst);
+        }
+    }
+
+    return validateStreamVoxels(
+        state.voxelClusters,
+        state.voxelBricks,
+        state.voxelAttributes,
+        state.voxelInstances,
+        state.assemblies,
+        reason,
+        state.assemblyParts);
 }
 
 bool finalizeStreamAssetBuild(std::ostream& stream, MeshletStreamBuildState& state, std::string& reason)
@@ -2294,6 +3203,60 @@ bool finalizeStreamAssetBuild(std::ostream& stream, MeshletStreamBuildState& sta
         }
     }
 
+    if (!state.voxelClusters.empty()) {
+        if (!validateStreamVoxels(
+                state.voxelClusters,
+                state.voxelBricks,
+                state.voxelAttributes,
+                state.voxelInstances,
+                state.assemblies,
+                reason)) {
+            return false;
+        }
+        if (!alignStream(stream, kFileAlignment)) {
+            reason = "streamasset voxel directory alignment failed";
+            return false;
+        }
+        MeshletStreamVoxelDirectoryFooter vFooter{};
+        std::memcpy(vFooter.magic, kMeshletStreamVoxelFooterMagic.data(), kMeshletStreamVoxelFooterMagic.size());
+        vFooter.version = kMeshletStreamVoxelFooterVersion;
+        vFooter.sectionStartOffset = static_cast<uint64_t>(stream.tellp());
+
+        vFooter.clusterOffset = static_cast<uint64_t>(stream.tellp());
+        vFooter.clusterCount = static_cast<uint32_t>(state.voxelClusters.size());
+        if (!writeArray(stream, state.voxelClusters) || !alignStream(stream, kFileAlignment)) {
+            reason = "streamasset voxel cluster directory write failed";
+            return false;
+        }
+
+        vFooter.brickOffset = static_cast<uint64_t>(stream.tellp());
+        vFooter.brickCount = static_cast<uint32_t>(state.voxelBricks.size());
+        if (!writeArray(stream, state.voxelBricks) || !alignStream(stream, kFileAlignment)) {
+            reason = "streamasset voxel brick directory write failed";
+            return false;
+        }
+
+        vFooter.attributeOffset = static_cast<uint64_t>(stream.tellp());
+        vFooter.attributeCount = static_cast<uint32_t>(state.voxelAttributes.size());
+        if (!writeArray(stream, state.voxelAttributes) || !alignStream(stream, kFileAlignment)) {
+            reason = "streamasset voxel attribute directory write failed";
+            return false;
+        }
+
+        vFooter.instanceOffset = static_cast<uint64_t>(stream.tellp());
+        vFooter.instanceCount = static_cast<uint32_t>(state.voxelInstances.size());
+        if (!writeArray(stream, state.voxelInstances) || !alignStream(stream, kFileAlignment)) {
+            reason = "streamasset voxel instance directory write failed";
+            return false;
+        }
+
+        vFooter.endMagic = kMeshletStreamVoxelFooterEndMagic;
+        if (!writePod(stream, vFooter)) {
+            reason = "streamasset voxel directory footer write failed";
+            return false;
+        }
+    }
+
     state.header.sourceDependencyCount = state.sourceDependencyCount;
     state.header.sourceDependencyPathByteCount =
         static_cast<uint32_t>(state.sourceDependencyPaths.size());
@@ -2376,24 +3339,6 @@ float4x4 makeMatrixFromGltfForStreamBuilder(const std::vector<double>& values)
         matrix.a[index] = static_cast<float>(values[index]);
     }
     return matrix;
-}
-
-float4x4 makeNodeLocalMatrixForStreamBuilder(const tinygltf::Node& node)
-{
-    if (node.matrix.size() == 16) {
-        return makeMatrixFromGltfForStreamBuilder(node.matrix);
-    }
-
-    float4x4 translation;
-    translation.SetupByTranslation(makeFloat3ForStreamBuilder(node.translation, float3(0.0f, 0.0f, 0.0f)));
-
-    float4x4 rotation;
-    rotation.SetupByQuaternion(makeQuaternionForStreamBuilder(node.rotation));
-
-    float4x4 scale;
-    scale.SetupByScale(makeFloat3ForStreamBuilder(node.scale, float3(1.0f, 1.0f, 1.0f)));
-
-    return translation * rotation * scale;
 }
 
 bool readNodeVisibilityForStreamBuilder(const tinygltf::Node& node)
@@ -4590,13 +5535,63 @@ bool buildStreamAssetGeometryPayloadsFromGltf(
     return true;
 }
 
+AssemblyDouble4x4 makeNodeLocalDouble4x4ForStreamBuilder(const tinygltf::Node& node)
+{
+    if (node.matrix.size() == 16) {
+        AssemblyDouble4x4 m{};
+        for (size_t i = 0; i < 16; ++i) {
+            m[i] = node.matrix[i];
+        }
+        return m;
+    }
+
+    const double tx = node.translation.size() == 3 ? node.translation[0] : 0.0;
+    const double ty = node.translation.size() == 3 ? node.translation[1] : 0.0;
+    const double tz = node.translation.size() == 3 ? node.translation[2] : 0.0;
+
+    double qx = 0.0, qy = 0.0, qz = 0.0, qw = 1.0;
+    if (node.rotation.size() == 4) {
+        qx = node.rotation[0];
+        qy = node.rotation[1];
+        qz = node.rotation[2];
+        qw = node.rotation[3];
+        const double len = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (len > 1e-12) {
+            qx /= len; qy /= len; qz /= len; qw /= len;
+        }
+    }
+
+    const double sx = node.scale.size() == 3 ? node.scale[0] : 1.0;
+    const double sy = node.scale.size() == 3 ? node.scale[1] : 1.0;
+    const double sz = node.scale.size() == 3 ? node.scale[2] : 1.0;
+
+    // Column-major T * R * S in double precision.
+    const double r00 = 1.0 - 2.0 * (qy * qy + qz * qz);
+    const double r01 = 2.0 * (qx * qy - qz * qw);
+    const double r02 = 2.0 * (qx * qz + qy * qw);
+    const double r10 = 2.0 * (qx * qy + qz * qw);
+    const double r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+    const double r12 = 2.0 * (qy * qz - qx * qw);
+    const double r20 = 2.0 * (qx * qz - qy * qw);
+    const double r21 = 2.0 * (qy * qz + qx * qw);
+    const double r22 = 1.0 - 2.0 * (qx * qx + qy * qy);
+
+    return {
+        r00 * sx, r10 * sx, r20 * sx, 0.0,
+        r01 * sy, r11 * sy, r21 * sy, 0.0,
+        r02 * sz, r12 * sz, r22 * sz, 0.0,
+        tx,       ty,       tz,       1.0,
+    };
+}
+
 bool appendStreamAssetInstancesFromGltf(
     MeshletStreamBuildState& state,
     const StreamglTFSource& source,
     int32_t sceneIndex,
     const std::unordered_map<uint64_t, uint32_t>& primitiveMap,
     std::string& reason,
-    std::vector<AssemblyCandidateSubtree>* outAssemblyCandidates = nullptr)
+    std::vector<AssemblyCandidateSubtree>* outAssemblyCandidates = nullptr,
+    std::vector<AssemblyDouble4x4>* outInstanceWorldMatricesDouble = nullptr)
 {
     const tinygltf::Model& model = source.model;
     if (!validGltfIndex(sceneIndex, model.scenes.size())) {
@@ -4605,15 +5600,17 @@ bool appendStreamAssetInstancesFromGltf(
     }
 
     uint32_t renderNodeIndex = 0;
-    std::function<bool(int32_t, const float4x4&, bool)> traverseNode;
-    traverseNode = [&](int32_t nodeIndex, const float4x4& parentWorld, bool parentVisible) -> bool {
+    std::function<bool(int32_t, const AssemblyDouble4x4&, bool)> traverseNode;
+    traverseNode = [&](int32_t nodeIndex, const AssemblyDouble4x4& parentWorldDouble, bool parentVisible) -> bool {
         if (!validGltfIndex(nodeIndex, model.nodes.size())) {
             reason = "streamasset builder scene references an out-of-range node";
             return false;
         }
 
         const tinygltf::Node& node = model.nodes[static_cast<size_t>(nodeIndex)];
-        const float4x4 worldMatrix = parentWorld * makeNodeLocalMatrixForStreamBuilder(node);
+        const AssemblyDouble4x4 worldDouble =
+            multiplyAssemblyDouble4x4(parentWorldDouble, makeNodeLocalDouble4x4ForStreamBuilder(node));
+        const float4x4 worldMatrix = float4x4FromAssemblyDouble4x4(worldDouble);
         const bool nodeVisible = static_cast<size_t>(nodeIndex) < source.nodeVisibility.size()
             ? source.nodeVisibility[static_cast<size_t>(nodeIndex)]
             : readNodeVisibilityForStreamBuilder(node);
@@ -4642,12 +5639,15 @@ bool appendStreamAssetInstancesFromGltf(
                 instance.visible = visible ? kMeshletStreamInstanceVisible : 0u;
                 copyMatrix(worldMatrix, instance.worldMatrix);
                 state.instances.push_back(instance);
+                if (outInstanceWorldMatricesDouble != nullptr) {
+                    outInstanceWorldMatricesDouble->push_back(worldDouble);
+                }
             }
         }
         const uint32_t ownEnd = static_cast<uint32_t>(state.instances.size());
 
         for (const int32_t childIndex : node.children) {
-            if (!traverseNode(childIndex, worldMatrix, visible)) {
+            if (!traverseNode(childIndex, worldDouble, visible)) {
                 return false;
             }
         }
@@ -4655,6 +5655,8 @@ bool appendStreamAssetInstancesFromGltf(
         if (outAssemblyCandidates != nullptr && !node.children.empty() && subtreeEnd > subtreeBegin) {
             outAssemblyCandidates->push_back(AssemblyCandidateSubtree{
                 .worldMatrix = worldMatrix,
+                .worldMatrixDouble = worldDouble,
+                .hasWorldMatrixDouble = true,
                 .visible = visible,
                 .hasChildren = true,
                 .ownInstanceBegin = subtreeBegin,
@@ -4667,8 +5669,9 @@ bool appendStreamAssetInstancesFromGltf(
     };
 
     const tinygltf::Scene& scene = model.scenes[static_cast<size_t>(sceneIndex)];
+    const AssemblyDouble4x4 identityDouble = makeIdentityAssemblyDouble4x4();
     for (const int32_t rootNodeIndex : scene.nodes) {
-        if (!traverseNode(rootNodeIndex, float4x4::Identity(), true)) {
+        if (!traverseNode(rootNodeIndex, identityDouble, true)) {
             return false;
         }
     }
@@ -4994,6 +5997,10 @@ struct MeshletStreamAsset::Impl {
     std::span<const MeshletStreamAssemblyPartPlacement> assemblyParts;
     std::span<const MeshletStreamAssemblyBoneInfluence> assemblyBoneInfluences;
     std::span<const MeshletStreamAssemblyInstance> assemblyInstances;
+    std::span<const MeshletStreamVoxelCluster> voxelClusters;
+    std::span<const MeshletStreamVoxelBrick> voxelBricks;
+    std::span<const MeshletStreamVoxelAttribute> voxelAttributes;
+    std::span<const MeshletStreamVoxelInstance> voxelInstances;
 };
 
 MeshletStreamAsset::MeshletStreamAsset() = default;
@@ -5168,11 +6175,41 @@ bool MeshletStreamAsset::open(const std::filesystem::path& path, std::string& re
         return false;
     }
 
-    // Optional trailing Nanite Assembly directory (appended after sourceDependencyPaths).
+    // Optional trailing directories (chaining from EOF backwards: Voxels -> Assemblies).
     const uint64_t dependencyEndOffset =
         impl->header.sourceDependencyPathOffset + impl->header.sourceDependencyPathByteCount;
-    if (impl->dataSize >= dependencyEndOffset + sizeof(MeshletStreamAssemblyDirectoryFooter)) {
-        const uint64_t footerOffset = impl->dataSize - sizeof(MeshletStreamAssemblyDirectoryFooter);
+    uint64_t trailingEndOffset = impl->dataSize;
+
+    if (trailingEndOffset >= dependencyEndOffset + sizeof(MeshletStreamVoxelDirectoryFooter)) {
+        const uint64_t vFooterOffset = trailingEndOffset - sizeof(MeshletStreamVoxelDirectoryFooter);
+        MeshletStreamVoxelDirectoryFooter vFooter{};
+        std::memcpy(&vFooter, impl->data + vFooterOffset, sizeof(vFooter));
+        if (std::memcmp(vFooter.magic, kMeshletStreamVoxelFooterMagic.data(), kMeshletStreamVoxelFooterMagic.size()) == 0 &&
+            vFooter.endMagic == kMeshletStreamVoxelFooterEndMagic) {
+            if (vFooter.version != kMeshletStreamVoxelFooterVersion ||
+                vFooter.sectionStartOffset < dependencyEndOffset ||
+                vFooter.sectionStartOffset > vFooterOffset ||
+                !rangeWithin<MeshletStreamVoxelCluster>(vFooterOffset, vFooter.clusterOffset, vFooter.clusterCount) ||
+                !rangeWithin<MeshletStreamVoxelBrick>(vFooterOffset, vFooter.brickOffset, vFooter.brickCount) ||
+                !rangeWithin<MeshletStreamVoxelAttribute>(vFooterOffset, vFooter.attributeOffset, vFooter.attributeCount) ||
+                !rangeWithin<MeshletStreamVoxelInstance>(vFooterOffset, vFooter.instanceOffset, vFooter.instanceCount) ||
+                vFooter.clusterOffset < vFooter.sectionStartOffset ||
+                vFooter.brickOffset < vFooter.sectionStartOffset ||
+                vFooter.attributeOffset < vFooter.sectionStartOffset ||
+                vFooter.instanceOffset < vFooter.sectionStartOffset) {
+                reason = "streamasset voxel directory footer is invalid or out of bounds";
+                return false;
+            }
+            impl->voxelClusters = makeSpan<MeshletStreamVoxelCluster>(impl->data, vFooter.clusterOffset, vFooter.clusterCount);
+            impl->voxelBricks = makeSpan<MeshletStreamVoxelBrick>(impl->data, vFooter.brickOffset, vFooter.brickCount);
+            impl->voxelAttributes = makeSpan<MeshletStreamVoxelAttribute>(impl->data, vFooter.attributeOffset, vFooter.attributeCount);
+            impl->voxelInstances = makeSpan<MeshletStreamVoxelInstance>(impl->data, vFooter.instanceOffset, vFooter.instanceCount);
+            trailingEndOffset = vFooter.sectionStartOffset;
+        }
+    }
+
+    if (trailingEndOffset >= dependencyEndOffset + sizeof(MeshletStreamAssemblyDirectoryFooter)) {
+        const uint64_t footerOffset = trailingEndOffset - sizeof(MeshletStreamAssemblyDirectoryFooter);
         MeshletStreamAssemblyDirectoryFooter footer{};
         std::memcpy(&footer, impl->data + footerOffset, sizeof(footer));
         if (std::memcmp(footer.magic, kMeshletStreamAssemblyFooterMagic.data(), kMeshletStreamAssemblyFooterMagic.size()) == 0 &&
@@ -5205,6 +6242,19 @@ bool MeshletStreamAsset::open(const std::filesystem::path& path, std::string& re
                     reason)) {
                 return false;
             }
+        }
+    }
+
+    if (!impl->voxelClusters.empty() || !impl->assemblies.empty()) {
+        if (!validateStreamVoxels(
+                impl->voxelClusters,
+                impl->voxelBricks,
+                impl->voxelAttributes,
+                impl->voxelInstances,
+                impl->assemblies,
+                reason,
+                impl->assemblyParts)) {
+            return false;
         }
     }
 
@@ -5531,6 +6581,31 @@ uint32_t MeshletStreamAsset::assemblyInstanceCount() const
     return valid() ? static_cast<uint32_t>(impl_->assemblyInstances.size()) : 0;
 }
 
+bool MeshletStreamAsset::hasVoxels() const
+{
+    return valid() && !impl_->voxelClusters.empty() && !impl_->voxelBricks.empty();
+}
+
+uint32_t MeshletStreamAsset::voxelClusterCount() const
+{
+    return valid() ? static_cast<uint32_t>(impl_->voxelClusters.size()) : 0;
+}
+
+uint32_t MeshletStreamAsset::voxelBrickCount() const
+{
+    return valid() ? static_cast<uint32_t>(impl_->voxelBricks.size()) : 0;
+}
+
+uint32_t MeshletStreamAsset::voxelAttributeCount() const
+{
+    return valid() ? static_cast<uint32_t>(impl_->voxelAttributes.size()) : 0;
+}
+
+uint32_t MeshletStreamAsset::voxelInstanceCount() const
+{
+    return valid() ? static_cast<uint32_t>(impl_->voxelInstances.size()) : 0;
+}
+
 uint32_t MeshletStreamAsset::maxPagePayloadBytes() const
 {
     return valid() ? impl_->header.maxPagePayloadBytes : 0;
@@ -5661,6 +6736,26 @@ std::span<const MeshletStreamAssemblyBoneInfluence> MeshletStreamAsset::assembly
 std::span<const MeshletStreamAssemblyInstance> MeshletStreamAsset::assemblyInstances() const
 {
     return valid() ? impl_->assemblyInstances : std::span<const MeshletStreamAssemblyInstance>{};
+}
+
+std::span<const MeshletStreamVoxelCluster> MeshletStreamAsset::voxelClusters() const
+{
+    return valid() ? impl_->voxelClusters : std::span<const MeshletStreamVoxelCluster>{};
+}
+
+std::span<const MeshletStreamVoxelBrick> MeshletStreamAsset::voxelBricks() const
+{
+    return valid() ? impl_->voxelBricks : std::span<const MeshletStreamVoxelBrick>{};
+}
+
+std::span<const MeshletStreamVoxelAttribute> MeshletStreamAsset::voxelAttributes() const
+{
+    return valid() ? impl_->voxelAttributes : std::span<const MeshletStreamVoxelAttribute>{};
+}
+
+std::span<const MeshletStreamVoxelInstance> MeshletStreamAsset::voxelInstances() const
+{
+    return valid() ? impl_->voxelInstances : std::span<const MeshletStreamVoxelInstance>{};
 }
 
 bool MeshletStreamAsset::compactShadingForDevice(std::string& reason)
@@ -6107,6 +7202,10 @@ bool buildMeshletStreamAsset(const MeshletStreamAssetBuildDesc& desc, std::strin
     if (!applyStreamAssemblyCookOptions(state, sceneAssemblyCandidates, desc.assemblyOptions, reason)) {
         return false;
     }
+    stream.flush();
+    if (!applyStreamVoxelCookOptions(outputPath, state, desc.voxelOptions, reason)) {
+        return false;
+    }
 
     if (sourceDependencyFingerprintFor(desc.sourcePath, externalBufferUris) !=
         sourceDependencyFingerprint) {
@@ -6173,10 +7272,16 @@ bool buildMeshletStreamAssetOffline(const MeshletStreamAssetOfflineBuildDesc& de
         std::string existingReason;
         const bool assembliesRequested =
             desc.assemblyOptions.autoExtract || !desc.assemblyOptions.assemblies.empty();
+        const bool voxelsRequested =
+            desc.voxelOptions.autoBakeForAssemblies ||
+            desc.voxelOptions.autoBakeStandalonePrimitives ||
+            !desc.voxelOptions.clusters.empty();
         if (existingAsset.open(outputPath, existingReason) &&
             existingAsset.isCurrentForSource(desc.sourcePath) &&
             (!assembliesRequested || existingAsset.hasAssemblies()) &&
-            (assembliesRequested || !existingAsset.hasAssemblies())) {
+            (assembliesRequested || !existingAsset.hasAssemblies()) &&
+            (!voxelsRequested || existingAsset.hasVoxels()) &&
+            (voxelsRequested || !existingAsset.hasVoxels())) {
             bool compressionMatches = true;
             for (const MeshletStreamPageInfo& page : existingAsset.pages()) {
                 if (page.compressionMode != static_cast<uint32_t>(desc.compressionMode)) {
@@ -6255,16 +7360,23 @@ bool buildMeshletStreamAssetOffline(const MeshletStreamAssetOfflineBuildDesc& de
         return false;
     }
     std::vector<AssemblyCandidateSubtree> gltfAssemblyCandidates;
+    std::vector<AssemblyDouble4x4> gltfInstanceWorldMatricesDouble;
     if (!appendStreamAssetInstancesFromGltf(
             state,
             source,
             sceneIndex,
             primitiveMap,
             reason,
-            desc.assemblyOptions.autoExtract ? &gltfAssemblyCandidates : nullptr)) {
+            desc.assemblyOptions.autoExtract ? &gltfAssemblyCandidates : nullptr,
+            desc.assemblyOptions.autoExtract ? &gltfInstanceWorldMatricesDouble : nullptr)) {
         return false;
     }
-    if (!applyStreamAssemblyCookOptions(state, gltfAssemblyCandidates, desc.assemblyOptions, reason)) {
+    if (!applyStreamAssemblyCookOptions(
+            state, gltfAssemblyCandidates, desc.assemblyOptions, reason, gltfInstanceWorldMatricesDouble)) {
+        return false;
+    }
+    stream.flush();
+    if (!applyStreamVoxelCookOptions(outputPath, state, desc.voxelOptions, reason)) {
         return false;
     }
 
@@ -6437,6 +7549,36 @@ bool transcodeMeshletStreamAsset(const std::filesystem::path& sourcePath,
         (void)alignOutput();
         footer.endMagic = kMeshletStreamAssemblyFooterEndMagic;
         output.write(reinterpret_cast<const char*>(&footer), sizeof(footer));
+    }
+    if (asset.hasVoxels()) {
+        MeshletStreamVoxelDirectoryFooter vFooter{};
+        std::memcpy(vFooter.magic, kMeshletStreamVoxelFooterMagic.data(), kMeshletStreamVoxelFooterMagic.size());
+        vFooter.version = kMeshletStreamVoxelFooterVersion;
+        vFooter.sectionStartOffset = alignOutput();
+
+        const auto clusters = asset.voxelClusters();
+        vFooter.clusterOffset = vFooter.sectionStartOffset;
+        vFooter.clusterCount = static_cast<uint32_t>(clusters.size());
+        output.write(reinterpret_cast<const char*>(clusters.data()), clusters.size_bytes());
+
+        const auto bricks = asset.voxelBricks();
+        vFooter.brickOffset = alignOutput();
+        vFooter.brickCount = static_cast<uint32_t>(bricks.size());
+        output.write(reinterpret_cast<const char*>(bricks.data()), bricks.size_bytes());
+
+        const auto attrs = asset.voxelAttributes();
+        vFooter.attributeOffset = alignOutput();
+        vFooter.attributeCount = static_cast<uint32_t>(attrs.size());
+        output.write(reinterpret_cast<const char*>(attrs.data()), attrs.size_bytes());
+
+        const auto vInsts = asset.voxelInstances();
+        vFooter.instanceOffset = alignOutput();
+        vFooter.instanceCount = static_cast<uint32_t>(vInsts.size());
+        output.write(reinterpret_cast<const char*>(vInsts.data()), vInsts.size_bytes());
+
+        (void)alignOutput();
+        vFooter.endMagic = kMeshletStreamVoxelFooterEndMagic;
+        output.write(reinterpret_cast<const char*>(&vFooter), sizeof(vFooter));
     }
     header.fileSize = uint64_t(output.tellp());
     output.seekp(0);

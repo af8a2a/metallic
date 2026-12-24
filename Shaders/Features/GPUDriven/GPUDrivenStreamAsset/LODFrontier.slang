@@ -313,6 +313,9 @@ void buildStreamLodFrontier(
         }
     }
     uint telemetryBase = topology[params.lodInstanceOffsetsOffset + instanceIndex];
+    if (telemetryBase == 0xffffffffu) {
+        return;
+    }
     prepareStreamRayLodHistory(state, telemetryBase, primitive.groupCount, instance.visible != 0u, params);
     bool telemetryContinuous = beginStreamLodTelemetry(state, telemetryBase, primitive.groupCount,
         instance.visible != 0u, params);

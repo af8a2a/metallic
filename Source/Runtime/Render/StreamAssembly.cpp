@@ -14,6 +14,7 @@ static_assert(sizeof(scene::MeshletStreamAssemblyInstance) == sizeof(StreamAssem
 static_assert(offsetof(scene::MeshletStreamAssemblyDescriptor, coarseSwitchError) == offsetof(StreamAssemblyDescriptor, coarseSwitchError));
 static_assert(offsetof(scene::MeshletStreamAssemblyPartPlacement, localToAssemblyRow0) == offsetof(StreamAssemblyPartPlacement, localToAssemblyRow0));
 static_assert(offsetof(scene::MeshletStreamAssemblyPartPlacement, boundsRadius) == offsetof(StreamAssemblyPartPlacement, boundsRadius));
+static_assert(offsetof(scene::MeshletStreamAssemblyPartPlacement, voxelClusterIndex) == offsetof(StreamAssemblyPartPlacement, voxelClusterIndex));
 static_assert(offsetof(scene::MeshletStreamAssemblyInstance, currWorld0) == offsetof(StreamAssemblyInstance, currWorld0));
 static_assert(offsetof(scene::MeshletStreamAssemblyInstance, prevWorld0) == offsetof(StreamAssemblyInstance, prevWorld0));
 namespace {

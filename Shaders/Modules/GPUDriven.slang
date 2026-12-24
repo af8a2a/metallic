@@ -18,5 +18,8 @@ __include "GPUDriven/MeshletLOD.slang";
 __include "GPUDriven/MeshletLODMetric.slang";
 __include "GPUDriven/StreamAssemblyTransform.slang";
 __include "GPUDriven/StreamAttributeDecode.slang";
+__include "GPUDriven/StreamPatchSplitCommon.slang";
+__include "GPUDriven/StreamRecomputeTangentsCommon.slang";
 __include "GPUDriven/StreamSkinningCommon.slang";
+__include "GPUDriven/StreamVoxelDDA.slang";
 __include "GPUDriven/VisibilityStreamDecode.slang";

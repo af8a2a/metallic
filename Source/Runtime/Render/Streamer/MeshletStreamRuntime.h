@@ -4,6 +4,7 @@
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/StreamSkinningParameters.h"
 #include "Runtime/Render/Core/StreamAssemblyParameters.h"
+#include "Runtime/Render/Core/StreamVoxelParameters.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 
@@ -19,6 +20,11 @@
 #include "Runtime/Render/Streamer/StreamCLASSkinning.h"
 #include "Runtime/Render/Streamer/StreamAssemblyExpander.h"
 #include "Runtime/Render/Streamer/StreamAssemblyRayShadow.h"
+#include "Runtime/Render/Streamer/StreamRecomputeTangents.h"
+#include "Runtime/Render/Streamer/StreamPatchSplitter.h"
+#include "Runtime/Render/Streamer/StreamPatchDiceRasterizer.h"
+#include "Runtime/Render/Streamer/StreamVoxelRasterizer.h"
+#include "Runtime/Render/Streamer/StreamVoxelRayTracing.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/MeshletStreamResidency.h"
 #include "Runtime/Render/Streamer/MeshletStreamPrefetch.h"
@@ -333,6 +339,10 @@ struct MeshletStreamGPUBLASHeader {
     uint32_t skinGeometryAddressHigh = 0;
     uint32_t skinClusterCount = 0;
     uint32_t skinInstanceCount = 0;
+    uint32_t voxelGeometryAddressLow = 0;
+    uint32_t voxelGeometryAddressHigh = 0;
+    uint32_t voxelInstanceCount = 0;
+    uint32_t voxelBrickCount = 0;
 };
 
 struct MeshletStreamGPUInstanceBLAS {
@@ -530,6 +540,10 @@ struct MeshletStreamShadowGeometryView {
     uint64_t skinningRevision = 0;
     StreamAssemblyBindingView assembly{};
     uint64_t assemblyRevision = 0;
+    StreamVoxelBindingView voxel{};
+    Buffer* voxelDynamicInstancesBuffer = nullptr;
+    Buffer* voxelStatsBuffer = nullptr;
+    uint64_t voxelRevision = 0;
     std::shared_ptr<MeshletStreamRuntime> owner;
 
     bool valid() const
@@ -555,6 +569,11 @@ struct MeshletStreamDeferredGPUResourcesView {
     Buffer* shadingChangeBuffer = nullptr;
     StreamSkinningBindingView skinning{};
     Buffer* assemblyTransformsBuffer = nullptr;
+    StreamVoxelBindingView voxel{};
+    Buffer* voxelVisibleBricksBuffer = nullptr;
+    Buffer* voxelDynamicInstancesBuffer = nullptr;
+    Buffer* recomputeClusterOffsetsBuffer = nullptr;
+    Buffer* recomputeNormalsBuffer = nullptr;
 
     bool valid() const
     {
@@ -602,6 +621,7 @@ struct MeshletStreamRayTracingView {
     bool gpuSceneOpaqueClassified = false;
     bool hasTessellationSidecar = false;
     bool hasSkinningSidecar = false;
+    bool hasVoxelSidecar = false;
     bool hasGroomInstance = false;
 
     bool valid() const
@@ -661,7 +681,7 @@ static_assert(sizeof(MeshletStreamGPUNode) == 48);
 static_assert(sizeof(MeshletStreamGPUDrawIndirect) == 12);
 static_assert(sizeof(MeshletStreamGPUTraversalHeader) == 32);
 static_assert(sizeof(MeshletStreamGPUTraversalWorkItem) == 16);
-static_assert(sizeof(MeshletStreamGPUBLASHeader) == 160);
+static_assert(sizeof(MeshletStreamGPUBLASHeader) == 176);
 static_assert(offsetof(MeshletStreamGPUBLASHeader, semanticChangeCount) ==
     METALLIC_STREAM_BLAS_SEMANTIC_CHANGE_WORD * sizeof(uint32_t));
 static_assert(sizeof(MeshletStreamGPUInstanceBLAS) == 64);
@@ -995,6 +1015,52 @@ public:
     {
         return assemblyExpander_ ? assemblyExpander_->statsBuffer() : nullptr;
     }
+    void setStreamVoxelView(const StreamVoxelBindingView& view);
+    const StreamVoxelBindingView& streamVoxelView() const { return streamVoxelView_; }
+    uint64_t streamVoxelRevision() const { return streamVoxelRevision_; }
+    Buffer* voxelStatsBuffer() const
+    {
+        return voxelRasterizer_ ? voxelRasterizer_->statsBuffer() : nullptr;
+    }
+    uint64_t voxelBlasBuildCount() const
+    {
+        return voxelRayTracing_ ? voxelRayTracing_->blasBuildCount() : 0ull;
+    }
+    Result<> cmdRasterizeVoxels(
+        CommandBuffer& commandBuffer,
+        Buffer& pixelBuffer,
+        Buffer* viewConstantsBuffer,
+        uint32_t width,
+        uint32_t height,
+        Buffer* hzbBuffer = nullptr,
+        uint32_t hzbMipCount = 0u);
+    Result<> cmdRecomputeTangents(CommandBuffer& commandBuffer);
+    Buffer* recomputeTangentsStateBuffer() const
+    {
+        return recomputeTangents_ ? recomputeTangents_->stateBuffer() : nullptr;
+    }
+    Result<> cmdSplitAdaptivePatches(
+        CommandBuffer& commandBuffer,
+        const StreamPatchSplitInputs& overrides);
+    Buffer* patchSplitStatsBuffer() const
+    {
+        return patchSplitter_ ? patchSplitter_->statsBuffer() : nullptr;
+    }
+    Buffer* patchSplitVisibleLeavesBuffer() const
+    {
+        return patchSplitter_ ? patchSplitter_->visibleLeavesBuffer() : nullptr;
+    }
+    Buffer* patchSplitOccludedBuffer() const
+    {
+        return patchSplitter_ ? patchSplitter_->occludedPatchesBuffer() : nullptr;
+    }
+    Result<> cmdRasterizeAdaptivePatches(
+        CommandBuffer& commandBuffer,
+        const StreamPatchDiceInputs& overrides);
+    Buffer* patchDiceStatsBuffer() const
+    {
+        return patchDiceRasterizer_ ? patchDiceRasterizer_->statsBuffer() : nullptr;
+    }
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1089,6 +1155,7 @@ private:
         const TraversalCheckpoint& checkpoint);
     Result<> cmdBuildSkinnedClas(CommandBuffer& commandBuffer);
     Result<> cmdExpandAssemblies(CommandBuffer& commandBuffer);
+    Result<> ensureVoxelRasterizer();
     Result<> ensureTlasCapacity(uint32_t requiredInstances);
     Result<> cmdBuildAssemblyExpandedInstances(CommandBuffer& commandBuffer);
     Result<> cmdEmitAssemblyTlasInstances(CommandBuffer& commandBuffer);
@@ -1223,6 +1290,11 @@ private:
     std::shared_ptr<StreamCLASSkinning> clasSkinning_;
     std::shared_ptr<StreamAssemblyExpander> assemblyExpander_;
     std::shared_ptr<StreamAssemblyRayShadow> assemblyRayShadow_;
+    std::shared_ptr<StreamVoxelRasterizer> voxelRasterizer_;
+    std::shared_ptr<StreamVoxelRayTracing> voxelRayTracing_;
+    std::shared_ptr<StreamRecomputeTangents> recomputeTangents_;
+    std::shared_ptr<StreamPatchSplitter> patchSplitter_;
+    std::shared_ptr<StreamPatchDiceRasterizer> patchDiceRasterizer_;
     uint32_t tlasInstanceCapacity_ = 0;
     std::vector<std::unique_ptr<Buffer>> retiredTlasBuffers_;
     std::vector<std::unique_ptr<RayTracingAccelerationStructure>> retiredTlas_;
@@ -1338,6 +1410,8 @@ private:
     uint64_t streamSkinningRevision_ = 0;
     StreamAssemblyBindingView streamAssemblyView_{};
     uint64_t streamAssemblyRevision_ = 0;
+    StreamVoxelBindingView streamVoxelView_{};
+    uint64_t streamVoxelRevision_ = 0;
     struct QuiescentCutState {
         struct Signature {
             std::array<float, 4> eye{};

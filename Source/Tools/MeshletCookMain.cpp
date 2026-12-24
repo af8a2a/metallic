@@ -222,13 +222,17 @@ Json inspectAsset(const MeshletStreamAsset& asset, bool validatePayloads)
         asset.refinedGroups().size_bytes() + asset.nodes().size_bytes() + asset.pages().size_bytes() +
         asset.pagePayloadOffsets().size_bytes() + asset.assemblies().size_bytes() +
         asset.assemblyParts().size_bytes() + asset.assemblyBoneInfluences().size_bytes() +
-        asset.assemblyInstances().size_bytes();
+        asset.assemblyInstances().size_bytes() + asset.voxelClusters().size_bytes() +
+        asset.voxelBricks().size_bytes() + asset.voxelAttributes().size_bytes() +
+        asset.voxelInstances().size_bytes();
     return {{"status", "complete"}, {"formatVersion", 9}, {"asset", std::filesystem::absolute(asset.path()).string()},
         {"fileBytes", std::filesystem::file_size(asset.path())}, {"primitives", asset.primitiveCount()},
         {"instances", asset.instanceCount()}, {"groups", asset.groupCount()}, {"pages", asset.pageCount()},
         {"assemblies", asset.assemblyCount()}, {"assemblyParts", asset.assemblyPartCount()},
         {"assemblyBoneInfluences", asset.assemblyBoneInfluenceCount()},
         {"assemblyInstances", asset.assemblyInstanceCount()},
+        {"voxelClusters", asset.voxelClusterCount()}, {"voxelBricks", asset.voxelBrickCount()},
+        {"voxelAttributes", asset.voxelAttributeCount()}, {"voxelInstances", asset.voxelInstanceCount()},
         {"clustersAllLods", clusters}, {"trianglesAllLods", triangles}, {"levels", levels},
         {"storedPayloadBytes", storedBytes}, {"allPagesDeviceBytesAligned256", deviceBytes},
         {"maxPagePayloadBytes", asset.maxPagePayloadBytes()}, {"directoryBytes", directoryBytes},
@@ -337,6 +341,8 @@ int run(int argc, char** argv)
         if (option == "--compact-shading") { compactShading = true; continue; }
         if (option == "--lod-diagnostics") { lodDiagnostics = true; continue; }
         if (option == "--extract-assemblies") { desc.assemblyOptions.autoExtract = true; continue; }
+        if (option == "--bake-voxels") { desc.voxelOptions.autoBakeForAssemblies = true; continue; }
+        if (option == "--bake-standalone-voxels") { desc.voxelOptions.autoBakeStandalonePrimitives = true; continue; }
         if (option == "--validate-payloads") { validatePayloads = true; continue; }
         if (option == "--validate-attributes") { validateAttributes = true; validatePayloads = true; continue; }
         if (option == "--help") {
@@ -344,6 +350,7 @@ int run(int argc, char** argv)
                 "  --report file.json --workers N --memory-mib N\n"
                 "  --max-geometries N --checkpoint-interval N --compression reference|none|byte-rle (default: reference)\n"
                 "  --extract-assemblies [--assembly-min-instances N] [--assembly-min-parts N] [--assembly-coarse-error F]\n"
+                "  --bake-voxels [--bake-standalone-voxels] [--voxel-resolution N] [--voxel-coarse-error F]\n"
                 "  --inspect (skip cooking) --validate-payloads (check every page)\n"
                 "  --compact-shading (inspect runtime packed normal/tangent sizes; requires --inspect)\n"
                 "  --validate-attributes (requires --source; LOD0 topology and all-LOD source attributes; reference precision when compressed)\n"
@@ -379,6 +386,14 @@ int run(int argc, char** argv)
         } else if (option == "--assembly-coarse-error") {
             desc.assemblyOptions.autoExtract = true;
             desc.assemblyOptions.defaultCoarseSwitchError = std::stof(std::string(value));
+        } else if (option == "--voxel-resolution") {
+            const uint64_t number = parseNumber(value);
+            if (number == 0 || number > 64) { throw std::runtime_error("--voxel-resolution must be in [1, 64]"); }
+            desc.voxelOptions.autoBakeForAssemblies = true;
+            desc.voxelOptions.targetResolution = static_cast<uint32_t>(number);
+        } else if (option == "--voxel-coarse-error") {
+            desc.voxelOptions.autoBakeForAssemblies = true;
+            desc.voxelOptions.defaultCoarseSwitchError = std::stof(std::string(value));
         } else { throw std::runtime_error("Unknown option " + std::string(option)); }
     }
     if (desc.outputPath.empty() || (!inspectOnly && desc.sourcePath.empty())) {

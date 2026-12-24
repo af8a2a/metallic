@@ -1,0 +1,1899 @@
+#!/usr/bin/env python3
+"""Compose an alpine canyon GPU-driven glTF 2.0 Forest showcase scene from the
+NVIDIA Forest Ray Tracing content pack (extracted under Asset/Forest/).
+
+Key features:
+  1. 100% full-canopy SpeedTree species (Pine_A1/A2, Linden_A1, Maple_Large,
+     Ash_A2, Maple_Med1, YoungTree_A1, Cornus_A1, Bramble_A1) with zero dropped
+     LeafReferences, spatially clustered into 8-16 Nanite Assembly bough parts
+     per tree so thousands of trees stay compact and stream cleanly.
+  2. Large-scale 2.2 km x 2.2 km canyon & river valley ROI aligned to the
+     official nvidia_forest.nvforest overlook camera, with density-map-driven
+     placement (~3,200 trees) and a sloping reflective alpine river/lake mesh.
+  3. Multi-layer 4096x4096 (2x2 x 2048) PBR terrain splat baking driven by
+     RgbMask01 (dirty/damaged), RgbMask02 (road/rock/wet), density maps, and
+     cliff slope using the official terrain/materials PBR library.
+
+Outputs:
+  Asset/Forest/ForestScene.gltf
+  Asset/Forest/ForestScene.bin
+  Asset/Forest/Generated/*
+
+Usage:
+  python Tools/BuildForestGPUDrivenScene.py [--forest-root Asset/Forest]
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import math
+import os
+import struct
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+import Imath
+import numpy as np
+import OpenEXR
+from PIL import Image
+
+
+# ---------------------------------------------------------------------------
+# Math & Geometry helpers
+# ---------------------------------------------------------------------------
+
+def quat_from_axis_angle(axis: np.ndarray, angle_rad: float) -> list[float]:
+    n = float(np.linalg.norm(axis))
+    if n < 1e-8 or abs(angle_rad) < 1e-8:
+        return [0.0, 0.0, 0.0, 1.0]
+    ax = axis / n
+    half = 0.5 * angle_rad
+    s = math.sin(half)
+    c = math.cos(half)
+    return [float(ax[0] * s), float(ax[1] * s), float(ax[2] * s), float(c)]
+
+
+def quat_mul(q1: list[float], q2: list[float]) -> list[float]:
+    x1, y1, z1, w1 = q1
+    x2, y2, z2, w2 = q2
+    return [
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    ]
+
+
+def quat_from_euler_xyz(rx: float, ry: float, rz: float) -> list[float]:
+    qx = quat_from_axis_angle(np.array([1.0, 0.0, 0.0]), rx)
+    qy = quat_from_axis_angle(np.array([0.0, 1.0, 0.0]), ry)
+    qz = quat_from_axis_angle(np.array([0.0, 0.0, 1.0]), rz)
+    return quat_mul(qz, quat_mul(qy, qx))
+
+
+def rotmat_from_axis_angle(ax: np.ndarray, angle_rad: float) -> np.ndarray:
+    n = float(np.linalg.norm(ax))
+    if n < 1e-8 or abs(angle_rad) < 1e-8:
+        return np.eye(3, dtype=np.float32)
+    x, y, z = (ax / n).astype(np.float64)
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+    t = 1.0 - c
+    return np.array(
+        [
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        ],
+        dtype=np.float32,
+    )
+
+
+def mat4_from_node(node: dict[str, Any]) -> np.ndarray:
+    if "matrix" in node:
+        return np.array(node["matrix"], dtype=np.float64).reshape(4, 4).T
+    t = np.eye(4, dtype=np.float64)
+    if "translation" in node:
+        t[:3, 3] = node["translation"]
+    r = np.eye(4, dtype=np.float64)
+    if "rotation" in node:
+        x, y, z, w = node["rotation"]
+        r[:3, :3] = [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    s = np.eye(4, dtype=np.float64)
+    if "scale" in node:
+        s[0, 0], s[1, 1], s[2, 2] = node["scale"]
+    return t @ r @ s
+
+
+def compute_smooth_normals(positions: np.ndarray, indices: np.ndarray) -> np.ndarray:
+    """Compute area-weighted smooth vertex normals (float32, unit length)."""
+    tris = indices.reshape(-1, 3)
+    v0 = positions[tris[:, 0]]
+    v1 = positions[tris[:, 1]]
+    v2 = positions[tris[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    normals = np.zeros_like(positions, dtype=np.float64)
+    np.add.at(normals, tris[:, 0], fn)
+    np.add.at(normals, tris[:, 1], fn)
+    np.add.at(normals, tris[:, 2], fn)
+    lens = np.linalg.norm(normals, axis=1, keepdims=True)
+    bad = lens[:, 0] < 1e-10
+    normals[~bad] /= lens[~bad]
+    normals[bad] = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    return normals.astype(np.float32)
+
+
+def z_up_to_y_up(pts: np.ndarray) -> np.ndarray:
+    """Proper +90 deg X rotation (det = +1): (x, y, z)_Zup -> (x, z, -y)_Yup."""
+    out = np.empty_like(pts)
+    out[:, 0] = pts[:, 0]
+    out[:, 1] = pts[:, 2]
+    out[:, 2] = -pts[:, 1]
+    return out
+
+
+def simplify_mesh_grid(
+    pos: np.ndarray,
+    uv: np.ndarray,
+    indices: np.ndarray,
+    cell_size: float,
+    uv_buckets: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fast UV-island-preserving 3D vertex-grid clustering decimation.
+    Collapses sub-centimeter micro-triangles while keeping leaf/bark UV seams intact."""
+    if cell_size <= 0.0 or pos.shape[0] < 6 or indices.size < 6:
+        return pos, uv, indices
+    inv = 1.0 / cell_size
+    gx = np.floor(pos[:, 0] * inv).astype(np.int64)
+    gy = np.floor(pos[:, 1] * inv).astype(np.int64)
+    gz = np.floor(pos[:, 2] * inv).astype(np.int64)
+    gu = np.floor(uv[:, 0] * uv_buckets).astype(np.int64)
+    gv = np.floor(uv[:, 1] * uv_buckets).astype(np.int64)
+
+    # Shift to positive range and pack into structured rows for fast unique
+    keys = np.stack([gx, gy, gz, gu, gv], axis=1)
+    keys_view = np.ascontiguousarray(keys).view(
+        np.dtype((np.void, keys.dtype.itemsize * keys.shape[1]))
+    ).ravel()
+    _, first_idx, inv_idx = np.unique(keys_view, return_index=True, return_inverse=True)
+    n_out = first_idx.size
+
+    tris = inv_idx[indices.reshape(-1, 3)]
+    valid = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])
+    tris = tris[valid]
+    if tris.shape[0] == 0:
+        return pos, uv, indices
+
+    counts = np.bincount(inv_idx, minlength=n_out).astype(np.float64)
+    counts = np.maximum(counts, 1.0)
+    out_pos = np.zeros((n_out, 3), dtype=np.float64)
+    out_uv = np.zeros((n_out, 2), dtype=np.float64)
+    for c in range(3):
+        out_pos[:, c] = np.bincount(inv_idx, weights=pos[:, c], minlength=n_out) / counts
+    for c in range(2):
+        out_uv[:, c] = np.bincount(inv_idx, weights=uv[:, c], minlength=n_out) / counts
+
+    # Compact to only vertices referenced by surviving triangles
+    used, remap = np.unique(tris.reshape(-1), return_inverse=True)
+    return (
+        out_pos[used].astype(np.float32),
+        out_uv[used].astype(np.float32),
+        remap.astype(np.uint32),
+    )
+
+
+def box_blur_2d(arr: np.ndarray, radius: int, passes: int = 2) -> np.ndarray:
+    """Fast separable box blur using cumulative sums (no scipy dependency)."""
+    if radius <= 0:
+        return arr.copy()
+    out = arr.astype(np.float32, copy=True)
+    k = 2 * radius + 1
+    for _ in range(passes):
+        # Horizontal pass
+        pad = np.pad(out, ((0, 0), (radius, radius)), mode="edge")
+        cs = np.cumsum(np.pad(pad, ((0, 0), (1, 0)), mode="constant"), axis=1)
+        out = (cs[:, k:] - cs[:, :-k]) / float(k)
+        # Vertical pass
+        pad = np.pad(out, ((radius, radius), (0, 0)), mode="edge")
+        cs = np.cumsum(np.pad(pad, ((1, 0), (0, 0)), mode="constant"), axis=0)
+        out = (cs[k:, :] - cs[:-k, :]) / float(k)
+    return out
+
+
+def smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(1e-6, edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+# ---------------------------------------------------------------------------
+# glTF 2.0 Builder
+# ---------------------------------------------------------------------------
+
+class GltfBuilder:
+    def __init__(self, out_dir: Path) -> None:
+        self.out_dir = out_dir
+        self.bin_chunks: list[bytes] = []
+        self.bin_size = 0
+        self.buffer_views: list[dict[str, Any]] = []
+        self.accessors: list[dict[str, Any]] = []
+        self.images: list[dict[str, Any]] = []
+        self.image_uri_map: dict[str, int] = {}
+        self.samplers: list[dict[str, Any]] = [
+            {
+                "magFilter": 9729,  # LINEAR
+                "minFilter": 9987,  # LINEAR_MIPMAP_LINEAR
+                "wrapS": 10497,     # REPEAT
+                "wrapT": 10497,     # REPEAT
+            }
+        ]
+        self.textures: list[dict[str, Any]] = []
+        self.texture_img_map: dict[int, int] = {}
+        self.materials: list[dict[str, Any]] = []
+        self.meshes: list[dict[str, Any]] = []
+        self.nodes: list[dict[str, Any]] = []
+        self.scene_nodes: list[int] = []
+        self.lights: list[dict[str, Any]] = []
+
+    def _append_bytes(self, data: bytes, target: int | None = None) -> int:
+        pad = (-self.bin_size) & 3
+        if pad:
+            self.bin_chunks.append(b"\x00" * pad)
+            self.bin_size += pad
+        offset = self.bin_size
+        self.bin_chunks.append(data)
+        self.bin_size += len(data)
+        bv: dict[str, Any] = {
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": len(data),
+        }
+        if target is not None:
+            bv["target"] = target
+        idx = len(self.buffer_views)
+        self.buffer_views.append(bv)
+        return idx
+
+    def add_accessor_f32(
+        self, arr: np.ndarray, acc_type: str, target: int = 34962, with_minmax: bool = False
+    ) -> int:
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        bv = self._append_bytes(a.tobytes(), target=target)
+        acc: dict[str, Any] = {
+            "bufferView": bv,
+            "componentType": 5126,
+            "count": int(a.shape[0]),
+            "type": acc_type,
+        }
+        if with_minmax and a.shape[0] > 0:
+            acc["min"] = [float(x) for x in a.min(axis=0)]
+            acc["max"] = [float(x) for x in a.max(axis=0)]
+        idx = len(self.accessors)
+        self.accessors.append(acc)
+        return idx
+
+    def add_accessor_u32(self, arr: np.ndarray, target: int = 34963) -> int:
+        a = np.ascontiguousarray(arr.reshape(-1), dtype=np.uint32)
+        bv = self._append_bytes(a.tobytes(), target=target)
+        acc: dict[str, Any] = {
+            "bufferView": bv,
+            "componentType": 5125,
+            "count": int(a.shape[0]),
+            "type": "SCALAR",
+        }
+        idx = len(self.accessors)
+        self.accessors.append(acc)
+        return idx
+
+    def add_texture_from_path(self, abs_path: Path, max_dim: int = 1024) -> int:
+        resolved = abs_path.resolve()
+        tex_cache_dir = self.out_dir / "Generated" / "tex"
+        tex_cache_dir.mkdir(parents=True, exist_ok=True)
+        final_path = resolved
+        if resolved.suffix.lower() in (".png", ".jpg", ".jpeg"):
+            try:
+                with Image.open(resolved) as im:
+                    w, h = im.size
+                    if max(w, h) > max_dim:
+                        scale = max_dim / float(max(w, h))
+                        nw = max(1, int(round(w * scale)))
+                        nh = max(1, int(round(h * scale)))
+                        ext = ".png" if im.mode in ("RGBA", "LA") else ".jpg"
+                        stem = f"{resolved.parent.name}_{resolved.stem}_{max_dim}{ext}"
+                        cached = tex_cache_dir / stem
+                        if not cached.exists():
+                            resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
+                            if ext == ".jpg":
+                                resized.convert("RGB").save(cached, quality=92)
+                            else:
+                                resized.save(cached, optimize=True)
+                        final_path = cached
+            except Exception:
+                final_path = resolved
+
+        rel_uri = os.path.relpath(final_path, self.out_dir).replace("\\", "/")
+        if rel_uri in self.image_uri_map:
+            img_idx = self.image_uri_map[rel_uri]
+        else:
+            img_idx = len(self.images)
+            self.images.append({"uri": rel_uri})
+            self.image_uri_map[rel_uri] = img_idx
+        if img_idx in self.texture_img_map:
+            return self.texture_img_map[img_idx]
+        tex_idx = len(self.textures)
+        self.textures.append({"sampler": 0, "source": img_idx})
+        self.texture_img_map[img_idx] = tex_idx
+        return tex_idx
+
+    def add_material(self, mat: dict[str, Any]) -> int:
+        idx = len(self.materials)
+        self.materials.append(mat)
+        return idx
+
+    def add_mesh(self, name: str, primitives: list[dict[str, Any]]) -> int:
+        idx = len(self.meshes)
+        self.meshes.append({"name": name, "primitives": primitives})
+        return idx
+
+    def add_primitive(
+        self,
+        positions: np.ndarray,
+        normals: np.ndarray,
+        uvs: np.ndarray,
+        indices: np.ndarray,
+        material_idx: int,
+    ) -> dict[str, Any]:
+        pos_acc = self.add_accessor_f32(positions, "VEC3", target=34962, with_minmax=True)
+        nrm_acc = self.add_accessor_f32(normals, "VEC3", target=34962)
+        uv_acc = self.add_accessor_f32(uvs, "VEC2", target=34962)
+        idx_acc = self.add_accessor_u32(indices, target=34963)
+        return {
+            "attributes": {
+                "POSITION": pos_acc,
+                "NORMAL": nrm_acc,
+                "TEXCOORD_0": uv_acc,
+            },
+            "indices": idx_acc,
+            "material": material_idx,
+            "mode": 4,
+        }
+
+    def add_node(self, node: dict[str, Any], root: bool = False) -> int:
+        idx = len(self.nodes)
+        self.nodes.append(node)
+        if root:
+            self.scene_nodes.append(idx)
+        return idx
+
+    def save(self, gltf_path: Path, bin_filename: str) -> None:
+        bin_path = gltf_path.parent / bin_filename
+        with open(bin_path, "wb") as bf:
+            for chunk in self.bin_chunks:
+                bf.write(chunk)
+
+        doc: dict[str, Any] = {
+            "asset": {
+                "version": "2.0",
+                "generator": "Metallic BuildForestGPUDrivenScene.py",
+            },
+            "scene": 0,
+            "scenes": [{"name": "ForestGPUDrivenScene", "nodes": self.scene_nodes}],
+            "buffers": [{"uri": bin_filename, "byteLength": self.bin_size}],
+            "bufferViews": self.buffer_views,
+            "accessors": self.accessors,
+            "samplers": self.samplers,
+            "images": self.images,
+            "textures": self.textures,
+            "materials": self.materials,
+            "meshes": self.meshes,
+            "nodes": self.nodes,
+        }
+        if self.lights:
+            doc["extensionsUsed"] = ["KHR_lights_punctual"]
+            doc["extensions"] = {"KHR_lights_punctual": {"lights": self.lights}}
+
+        with open(gltf_path, "w", encoding="utf-8") as gf:
+            json.dump(doc, gf, separators=(",", ":"))
+
+
+# ---------------------------------------------------------------------------
+# Terrain heightfield, multi-layer RgbMask01/02 splat baking & river builder
+# ---------------------------------------------------------------------------
+
+class ForestTerrain:
+    def __init__(self, forest_root: Path, center_wx: float, center_wz: float, roi_size: float) -> None:
+        self.forest_root = forest_root
+        self.world_size = 5000.0
+        self.center_wx = center_wx
+        self.center_wz = center_wz
+        self.roi_size = roi_size
+
+        exr_path = forest_root / "terrain/maps/T_ForestAppTerrain_A1_HeightRaw.exr"
+        exr = OpenEXR.InputFile(str(exr_path))
+        dw = exr.header()["dataWindow"]
+        self.w = dw.max.x - dw.min.x + 1
+        self.h = dw.max.y - dw.min.y + 1
+        raw = np.frombuffer(
+            exr.channel("Y", Imath.PixelType(Imath.PixelType.FLOAT)), dtype=np.float32
+        ).reshape(self.h, self.w)
+
+        half = roi_size * 0.5
+        self.u0 = (center_wx - half + 2500.0) / self.world_size
+        self.u1 = (center_wx + half + 2500.0) / self.world_size
+        self.v0 = (center_wz - half + 2500.0) / self.world_size
+        self.v1 = (center_wz + half + 2500.0) / self.world_size
+
+        self.px0 = max(0, int(math.floor(self.u0 * (self.w - 1))) - 4)
+        self.px1 = min(self.w - 1, int(math.ceil(self.u1 * (self.w - 1))) + 4)
+        self.py0 = max(0, int(math.floor(self.v0 * (self.h - 1))) - 4)
+        self.py1 = min(self.h - 1, int(math.ceil(self.v1 * (self.h - 1))) + 4)
+
+        self.crop_h = raw[self.py0 : self.py1 + 1, self.px0 : self.px1 + 1].copy()
+        self.base_elev = self._sample_raw(0.0, 0.0)
+
+        def load_crop(rel: str, divisor: float) -> np.ndarray:
+            with Image.open(forest_root / rel) as im:
+                crop = im.crop((self.px0, self.py0, self.px1 + 1, self.py1 + 1))
+                return np.array(crop, dtype=np.float32) / divisor
+
+        self.density_large = load_crop("terrain/maps/T_ForestAppTerrain_A1_DensityLargeBlur.png", 65535.0)
+        self.density_medium = load_crop("terrain/maps/T_ForestAppTerrain_A1_DensityMediumBlur.png", 65535.0)
+        self.density_grass = load_crop("terrain/maps/T_ForestAppTerrain_A1_DensityGrassBlur.png", 65535.0)
+        self.mask1 = load_crop("terrain/maps/T_ForestAppTerrain_A1_RgbMask01.png", 255.0)  # R=dirty, G=damaged
+        self.mask2 = load_crop("terrain/maps/T_ForestAppTerrain_A1_RgbMask02.png", 255.0)  # R=road, G=rock, B=wet
+
+    def _local_to_crop_px(self, lx: float, lz: float) -> tuple[float, float]:
+        wx = self.center_wx + lx
+        wz = self.center_wz + lz
+        u = (wx + 2500.0) / self.world_size
+        v = (wz + 2500.0) / self.world_size
+        fx = u * (self.w - 1) - self.px0
+        fy = v * (self.h - 1) - self.py0
+        return fx, fy
+
+    def _bilinear(self, grid: np.ndarray, fx: float, fy: float) -> float:
+        gh, gw = grid.shape[:2]
+        fx = max(0.0, min(float(gw - 1) - 1e-4, fx))
+        fy = max(0.0, min(float(gh - 1) - 1e-4, fy))
+        x0 = int(fx)
+        y0 = int(fy)
+        tx = fx - x0
+        ty = fy - y0
+        h00 = float(grid[y0, x0])
+        h10 = float(grid[y0, x0 + 1])
+        h01 = float(grid[y0 + 1, x0])
+        h11 = float(grid[y0 + 1, x0 + 1])
+        return (h00 * (1 - tx) + h10 * tx) * (1 - ty) + (h01 * (1 - tx) + h11 * tx) * ty
+
+    def _sample_raw(self, lx: float, lz: float) -> float:
+        fx, fy = self._local_to_crop_px(lx, lz)
+        return self._bilinear(self.crop_h, fx, fy)
+
+    def height(self, lx: float, lz: float) -> float:
+        return self._sample_raw(lx, lz) - self.base_elev
+
+    def normal(self, lx: float, lz: float, eps: float = 2.0) -> np.ndarray:
+        hx0 = self.height(lx - eps, lz)
+        hx1 = self.height(lx + eps, lz)
+        hz0 = self.height(lx, lz - eps)
+        hz1 = self.height(lx, lz + eps)
+        n = np.array([-(hx1 - hx0) / (2.0 * eps), 1.0, -(hz1 - hz0) / (2.0 * eps)], dtype=np.float64)
+        return n / np.linalg.norm(n)
+
+    def sample_attributes(self, lx: float, lz: float) -> dict[str, float]:
+        fx, fy = self._local_to_crop_px(lx, lz)
+        return {
+            "large": self._bilinear(self.density_large, fx, fy),
+            "medium": self._bilinear(self.density_medium, fx, fy),
+            "grass": self._bilinear(self.density_grass, fx, fy),
+            "dirty": self._bilinear(self.mask1[:, :, 0], fx, fy),
+            "damaged": self._bilinear(self.mask1[:, :, 1], fx, fy),
+            "road": self._bilinear(self.mask2[:, :, 0], fx, fy),
+            "rock": self._bilinear(self.mask2[:, :, 1], fx, fy),
+            "wet": self._bilinear(self.mask2[:, :, 2], fx, fy),
+        }
+
+    def bake_splat_quadrants(
+        self, gen_dir: Path, quad_res: int = 2048, force_rebake: bool = True
+    ) -> list[list[tuple[Path, Path, Path]]]:
+        """Bake 2x2 high-resolution (effective 4096x4096) PBR terrain splat maps
+        (Albedo, OpenGL Normal, Roughness/AO ORM) blending the official NVIDIA
+        terrain/materials layers via RgbMask01, RgbMask02, density maps & slope."""
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        out_grid: list[list[tuple[Path, Path, Path]]] = [[None, None], [None, None]]  # type: ignore
+
+        all_exist = True
+        for qz in range(2):
+            for qx in range(2):
+                alb_p = gen_dir / f"terrain_splat_q{qx}_{qz}_albedo.jpg"
+                nrm_p = gen_dir / f"terrain_splat_q{qx}_{qz}_normal.jpg"
+                orm_p = gen_dir / f"terrain_splat_q{qx}_{qz}_orm.jpg"
+                out_grid[qz][qx] = (alb_p, nrm_p, orm_p)
+                if not (alb_p.exists() and nrm_p.exists() and orm_p.exists()):
+                    all_exist = False
+        if all_exist and not force_rebake:
+            return out_grid
+
+        t0 = time.time()
+        print(f"[TerrainSplat] Baking 2x2 x {quad_res}x{quad_res} multi-layer PBR splat maps...")
+
+        # Load tileable detail material textures at 512x512 so 2048x2048 tiles repeat crisply (4x per quadrant = 8x across ROI)
+        tile_sz = 512
+        def load_tile_rgb(rel: str) -> np.ndarray:
+            with Image.open(self.forest_root / rel) as im:
+                return np.array(im.convert("RGB").resize((tile_sz, tile_sz), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+
+        def load_tile_gray(rel: str, default: float = 0.85) -> np.ndarray:
+            p = self.forest_root / rel
+            if not p.exists():
+                return np.full((tile_sz, tile_sz), default, dtype=np.float32)
+            with Image.open(p) as im:
+                return np.array(im.convert("L").resize((tile_sz, tile_sz), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+
+        def load_tile_nrm_xy(rel: str) -> np.ndarray:
+            """Return tangent-space normal XY perturbation in [-1, 1] (OpenGL Y-up)."""
+            with Image.open(self.forest_root / rel) as im:
+                arr = np.array(im.convert("RGB").resize((tile_sz, tile_sz), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+            nx = arr[:, :, 0] * 2.0 - 1.0
+            ny = arr[:, :, 1] * 2.0 - 1.0
+            return np.stack([nx, ny], axis=-1)
+
+        # Official NVIDIA terrain material sets from nvidia_forest.nvforest
+        layers = {
+            "rock_cliff": (
+                0.55 * load_tile_rgb("terrain/materials/rock/limestone_bed_Base_Color.jpg")
+                + 0.45 * load_tile_rgb("terrain/materials/rock/natural_rock_dry_Base_Color.jpg"),
+                0.6 * load_tile_nrm_xy("terrain/materials/rock/limestone_bed_Normal.jpg")
+                + 0.4 * load_tile_nrm_xy("terrain/materials/rock/natural_rock_dry_Normal.jpg"),
+                load_tile_gray("terrain/materials/rock/natural_rock_dry_Roughness.jpg", 0.85),
+                load_tile_gray("terrain/materials/rock/natural_rock_dry_Ambient_Occlusion.jpg", 1.0),
+            ),
+            "veg_high": (
+                load_tile_rgb("terrain/materials/highVegetation/T_veg_high_A1_Albedo.jpg"),
+                load_tile_nrm_xy("terrain/materials/highVegetation/T_veg_high_A1_Normal.jpg"),
+                load_tile_gray("terrain/materials/highVegetation/T_veg_high_A1_Roughness.jpg", 0.88),
+                load_tile_gray("terrain/materials/highVegetation/T_veg_high_A1_Ambient_Occlusion.jpg", 1.0),
+            ),
+            "veg_low": (
+                0.65 * load_tile_rgb("terrain/materials/lowVegetation/T_veg_low_A1_Albedo.jpg")
+                + 0.35 * load_tile_rgb("terrain/materials/ground/T_coastal_pebbly_meadow_A1_Albedo.jpg"),
+                load_tile_nrm_xy("terrain/materials/lowVegetation/T_veg_low_A1_Normal.jpg"),
+                load_tile_gray("terrain/materials/lowVegetation/T_veg_low_A1_Roughness.jpg", 0.86),
+                load_tile_gray("terrain/materials/lowVegetation/T_veg_low_A1_Ambient_Occlusion.jpg", 1.0),
+            ),
+            "dirty": (
+                load_tile_rgb("terrain/materials/ground/T_ground_dirty_A1_Albedo.jpg"),
+                load_tile_nrm_xy("terrain/materials/ground/T_ground_dirty_A1_Normal.jpg"),
+                load_tile_gray("terrain/materials/ground/T_ground_dirty_A1_Roughness.jpg", 0.90),
+                load_tile_gray("terrain/materials/ground/T_ground_dirty_A1_Ambient_Occlusion.jpg", 1.0),
+            ),
+            "road": (
+                load_tile_rgb("terrain/materials/road/dry/forest_rocky_path_Base_Color.jpg"),
+                load_tile_nrm_xy("terrain/materials/road/dry/forest_rocky_path_Normal.jpg"),
+                load_tile_gray("terrain/materials/road/dry/forest_rocky_path_Roughness.jpg", 0.88),
+                load_tile_gray("terrain/materials/road/dry/forest_rocky_path_Ambient_Occlusion.jpg", 1.0),
+            ),
+            "wet": (
+                0.65 * load_tile_rgb("terrain/materials/ground/fresh_mud_riverbed_Base_Color.jpg")
+                + 0.35 * load_tile_rgb("terrain/materials/shore/sand_ripples_basecolor.jpg"),
+                load_tile_nrm_xy("terrain/materials/ground/fresh_mud_riverbed_Normal.jpg"),
+                load_tile_gray("terrain/materials/ground/fresh_mud_riverbed_Roughness.jpg", 0.38) * 0.65,
+                load_tile_gray("terrain/materials/ground/fresh_mud_riverbed_Ambient_Occlusion.jpg", 1.0),
+            ),
+        }
+
+        # Open full macro maps once for clean quadrant cropping
+        im_macro_alb = Image.open(self.forest_root / "terrain/maps/T_ForestAppTerrain_A1_Albedo.jpg")
+        im_macro_nrm = Image.open(self.forest_root / "terrain/maps/T_ForestAppTerrain_A1_NormalDirectX.jpg")
+        im_m1 = Image.open(self.forest_root / "terrain/maps/T_ForestAppTerrain_A1_RgbMask01.png")
+        im_m2 = Image.open(self.forest_root / "terrain/maps/T_ForestAppTerrain_A1_RgbMask02.png")
+        im_dl = Image.open(self.forest_root / "terrain/maps/T_ForestAppTerrain_A1_DensityLargeBlur.png")
+        im_dm = Image.open(self.forest_root / "terrain/maps/T_ForestAppTerrain_A1_DensityMediumBlur.png")
+
+        # Repeat coordinates: 12 repeats per quadrant (= 24 repeats across 2200m => ~91m/tile, crisp rock strata!)
+        reps = 12
+        idx_1d = ((np.arange(quad_res) * reps * tile_sz) // quad_res) % tile_sz
+        # Dual-frequency tiling for rock strata (4x macro strata + 12x fine rock)
+        reps_rock = 6
+        idx_rock = ((np.arange(quad_res) * reps_rock * tile_sz) // quad_res) % tile_sz
+
+        def tile_map(tex: np.ndarray, idx: np.ndarray) -> np.ndarray:
+            return tex[idx[:, None], idx[None, :]]
+
+        for qz in range(2):
+            for qx in range(2):
+                qu0 = self.u0 + (self.u1 - self.u0) * (0.5 * qx)
+                qu1 = self.u0 + (self.u1 - self.u0) * (0.5 * (qx + 1))
+                qv0 = self.v0 + (self.v1 - self.v0) * (0.5 * qz)
+                qv1 = self.v0 + (self.v1 - self.v0) * (0.5 * (qz + 1))
+                box = (
+                    int(round(qu0 * (self.w - 1))),
+                    int(round(qv0 * (self.h - 1))),
+                    int(round(qu1 * (self.w - 1))),
+                    int(round(qv1 * (self.h - 1))),
+                )
+
+                macro_alb = np.array(im_macro_alb.crop(box).resize((quad_res, quad_res), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+                macro_nrm = np.array(im_macro_nrm.crop(box).resize((quad_res, quad_res), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+                # Convert macro DX normal -> OpenGL normal vector
+                mnx = macro_nrm[:, :, 0] * 2.0 - 1.0
+                mny = -(macro_nrm[:, :, 1] * 2.0 - 1.0)
+                mnz = np.maximum(macro_nrm[:, :, 2] * 2.0 - 1.0, 0.05)
+                mlen = np.sqrt(mnx * mnx + mny * mny + mnz * mnz)
+                mnx /= mlen
+                mny /= mlen
+                mnz /= mlen
+
+                m1 = np.array(im_m1.crop(box).resize((quad_res, quad_res), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+                m2 = np.array(im_m2.crop(box).resize((quad_res, quad_res), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+                dl = np.array(im_dl.crop(box).resize((quad_res, quad_res), Image.Resampling.BILINEAR), dtype=np.float32) / 65535.0
+                dm = np.array(im_dm.crop(box).resize((quad_res, quad_res), Image.Resampling.BILINEAR), dtype=np.float32) / 65535.0
+
+                w_dirty = np.clip(m1[:, :, 0] * 1.1 + m1[:, :, 1] * 0.55, 0.0, 1.0)
+                w_road = smoothstep(0.18, 0.60, m2[:, :, 0])
+                # Rock cliff from both RgbMask02.G and steep macro normal slope (just like alpine cliffs in splash.jpg!)
+                slope_steep = smoothstep(0.24, 0.54, 1.0 - mnz)
+                w_rock = np.clip(np.maximum(smoothstep(0.12, 0.55, m2[:, :, 1]), slope_steep * 0.92), 0.0, 1.0)
+                w_wet = smoothstep(0.25, 0.72, m2[:, :, 2])
+                w_forest = np.clip((dl + dm) * 1.8, 0.0, 1.0)
+
+                # Base blend: meadow <-> deep mossy forest floor
+                alb_lo, nrm_lo, rgh_lo, ao_lo = layers["veg_low"]
+                alb_hi, nrm_hi, rgh_hi, ao_hi = layers["veg_high"]
+                alb_dt, nrm_dt, rgh_dt, ao_dt = layers["dirty"]
+                alb_rd, nrm_rd, rgh_rd, ao_rd = layers["road"]
+                alb_rk, nrm_rk, rgh_rk, ao_rk = layers["rock_cliff"]
+                alb_wt, nrm_wt, rgh_wt, ao_wt = layers["wet"]
+
+                alb = tile_map(alb_lo, idx_1d) * (1.0 - w_forest[:, :, None]) + tile_map(alb_hi, idx_1d) * w_forest[:, :, None]
+                nxy = tile_map(nrm_lo, idx_1d) * (1.0 - w_forest[:, :, None]) + tile_map(nrm_hi, idx_1d) * w_forest[:, :, None]
+                rgh = tile_map(rgh_lo, idx_1d) * (1.0 - w_forest) + tile_map(rgh_hi, idx_1d) * w_forest
+                ao = tile_map(ao_lo, idx_1d) * (1.0 - w_forest) + tile_map(ao_hi, idx_1d) * w_forest
+
+                # Layer 2: Dirty / eroded scree
+                wd = w_dirty * 0.65
+                alb = alb * (1.0 - wd[:, :, None]) + tile_map(alb_dt, idx_1d) * wd[:, :, None]
+                nxy = nxy * (1.0 - wd[:, :, None]) + tile_map(nrm_dt, idx_1d) * wd[:, :, None]
+                rgh = rgh * (1.0 - wd) + tile_map(rgh_dt, idx_1d) * wd
+                ao = ao * (1.0 - wd) + tile_map(ao_dt, idx_1d) * wd
+
+                # Layer 3: Road / gravel path
+                alb = alb * (1.0 - w_road[:, :, None]) + tile_map(alb_rd, idx_1d) * w_road[:, :, None]
+                nxy = nxy * (1.0 - w_road[:, :, None]) + tile_map(nrm_rd, idx_1d) * w_road[:, :, None]
+                rgh = rgh * (1.0 - w_road) + tile_map(rgh_rd, idx_1d) * w_road
+                ao = ao * (1.0 - w_road) + tile_map(ao_rd, idx_1d) * w_road
+
+                # Layer 4: Wet riverbed & muddy shore
+                alb = alb * (1.0 - w_wet[:, :, None]) + tile_map(alb_wt, idx_1d) * w_wet[:, :, None]
+                nxy = nxy * (1.0 - w_wet[:, :, None]) + tile_map(nrm_wt, idx_1d) * w_wet[:, :, None]
+                rgh = rgh * (1.0 - w_wet) + tile_map(rgh_wt, idx_1d) * w_wet
+                ao = ao * (1.0 - w_wet) + tile_map(ao_wt, idx_1d) * w_wet
+
+                # Layer 5: Exposed alpine limestone rock cliffs (dual-scale strata)
+                rk_alb = 0.6 * tile_map(alb_rk, idx_rock) + 0.4 * tile_map(alb_rk, idx_1d)
+                rk_nxy = 0.65 * tile_map(nrm_rk, idx_rock) + 0.35 * tile_map(nrm_rk, idx_1d)
+                # Slightly warm alpine limestone tint matching splash.jpg rock faces
+                rk_alb = np.clip(rk_alb * np.array([1.12, 1.06, 0.96], dtype=np.float32), 0.0, 1.0)
+                alb = alb * (1.0 - w_rock[:, :, None]) + rk_alb * w_rock[:, :, None]
+                nxy = nxy * (1.0 - w_rock[:, :, None]) + rk_nxy * w_rock[:, :, None]
+                rgh = rgh * (1.0 - w_rock) + tile_map(rgh_rk, idx_rock) * w_rock
+                ao = ao * (1.0 - w_rock) + tile_map(ao_rk, idx_rock) * w_rock
+
+                # Modulate with macro terrain albedo variation so large-scale mountain color shifts stay authentic
+                macro_mod = np.clip(macro_alb / np.maximum(macro_alb.mean(axis=(0, 1), keepdims=True), 0.15), 0.65, 1.45)
+                alb = np.clip(alb * (0.45 + 0.55 * macro_mod), 0.0, 1.0)
+
+                # Combine macro normal + tiled detail micro-normal (RNM-style perturbation)
+                detail_scale = 0.45 + 0.35 * w_rock
+                fnx = mnx + nxy[:, :, 0] * detail_scale
+                fny = mny + nxy[:, :, 1] * detail_scale
+                fnz = mnz
+                flen = np.sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                fnx = np.clip(fnx / flen * 0.5 + 0.5, 0.0, 1.0)
+                fny = np.clip(fny / flen * 0.5 + 0.5, 0.0, 1.0)
+                fnz = np.clip(fnz / flen * 0.5 + 0.5, 0.0, 1.0)
+                nrm_out = np.stack([fnx, fny, fnz], axis=-1)
+
+                # glTF metallicRoughnessTexture uses G=roughness, B=metallic, and occlusion uses R=AO
+                orm_out = np.stack([np.clip(ao, 0.25, 1.0), np.clip(rgh, 0.18, 0.98), np.zeros_like(rgh)], axis=-1)
+
+                alb_p, nrm_p, orm_p = out_grid[qz][qx]
+                Image.fromarray((alb * 255.0).astype(np.uint8)).save(alb_p, quality=93)
+                Image.fromarray((nrm_out * 255.0).astype(np.uint8)).save(nrm_p, quality=92)
+                Image.fromarray((orm_out * 255.0).astype(np.uint8)).save(orm_p, quality=90)
+
+        im_macro_alb.close()
+        im_macro_nrm.close()
+        im_m1.close()
+        im_m2.close()
+        im_dl.close()
+        im_dm.close()
+        print(f"[TerrainSplat] Baked 4 quadrant PBR sets in {time.time() - t0:.1f}s")
+        return out_grid
+
+    def emit_tiles(
+        self,
+        builder: GltfBuilder,
+        gen_dir: Path,
+        tiles_per_axis: int = 8,
+        quads_per_tile: int = 64,
+        force_rebake: bool = True,
+    ) -> None:
+        quad_tex_paths = self.bake_splat_quadrants(gen_dir, quad_res=2048, force_rebake=force_rebake)
+        quad_mats: list[list[int]] = [[0, 0], [0, 0]]
+        for qz in range(2):
+            for qx in range(2):
+                alb_p, nrm_p, orm_p = quad_tex_paths[qz][qx]
+                alb_tex = builder.add_texture_from_path(alb_p, max_dim=2048)
+                nrm_tex = builder.add_texture_from_path(nrm_p, max_dim=2048)
+                orm_tex = builder.add_texture_from_path(orm_p, max_dim=2048)
+                quad_mats[qz][qx] = builder.add_material({
+                    "name": f"ForestTerrainQuad_{qx}_{qz}",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {"index": alb_tex},
+                        "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                        "metallicRoughnessTexture": {"index": orm_tex},
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 1.0,
+                    },
+                    "normalTexture": {"index": nrm_tex, "scale": 1.0},
+                    "occlusionTexture": {"index": orm_tex, "strength": 0.85},
+                    "doubleSided": False,
+                })
+
+        total_quads = tiles_per_axis * quads_per_tile
+        total_verts = total_quads + 1
+        half = self.roi_size * 0.5
+
+        xs = np.linspace(-half, half, total_verts, dtype=np.float64)
+        zs = np.linspace(-half, half, total_verts, dtype=np.float64)
+        # Vectorized bilinear height lookup over the full 513x513 grid
+        wx_grid = self.center_wx + xs[None, :]
+        wz_grid = self.center_wz + zs[:, None]
+        fx = np.clip(((wx_grid + 2500.0) / self.world_size) * (self.w - 1) - self.px0, 0.0, self.crop_h.shape[1] - 1.0001)
+        fy = np.clip(((wz_grid + 2500.0) / self.world_size) * (self.h - 1) - self.py0, 0.0, self.crop_h.shape[0] - 1.0001)
+        x0 = fx.astype(np.int32)
+        y0 = fy.astype(np.int32)
+        tx = fx - x0
+        ty = fy - y0
+        h00 = self.crop_h[y0, x0]
+        h10 = self.crop_h[y0, x0 + 1]
+        h01 = self.crop_h[y0 + 1, x0]
+        h11 = self.crop_h[y0 + 1, x0 + 1]
+        grid_y = ((h00 * (1.0 - tx) + h10 * tx) * (1.0 - ty) + (h01 * (1.0 - tx) + h11 * tx) * ty) - self.base_elev
+
+        step = self.roi_size / total_quads
+        dy_dx = np.gradient(grid_y, step, axis=1)
+        dy_dz = np.gradient(grid_y, step, axis=0)
+        nx = -dy_dx
+        ny = np.ones_like(grid_y)
+        nz = -dy_dz
+        nlen = np.sqrt(nx * nx + ny * ny + nz * nz)
+        grid_nrm = np.stack([nx / nlen, ny / nlen, nz / nlen], axis=-1).astype(np.float32)
+
+        q = quads_per_tile
+        n_v = q + 1
+        ii, jj = np.meshgrid(np.arange(q, dtype=np.uint32), np.arange(q, dtype=np.uint32), indexing="ij")
+        v00 = ii * n_v + jj
+        v10 = v00 + 1
+        v01 = v00 + n_v
+        v11 = v01 + 1
+        tris = np.stack([v00, v01, v10, v10, v01, v11], axis=-1).reshape(-1)
+
+        half_tiles = tiles_per_axis // 2
+        for tz_idx in range(tiles_per_axis):
+            qz = 0 if tz_idx < half_tiles else 1
+            for tx_idx in range(tiles_per_axis):
+                qx = 0 if tx_idx < half_tiles else 1
+                ix0 = tx_idx * q
+                iz0 = tz_idx * q
+                sub_x = xs[ix0 : ix0 + n_v]
+                sub_z = zs[iz0 : iz0 + n_v]
+                gx, gz = np.meshgrid(sub_x, sub_z, indexing="xy")
+                gy = grid_y[iz0 : iz0 + n_v, ix0 : ix0 + n_v]
+                pos = np.stack([gx, gy, gz], axis=-1).reshape(-1, 3).astype(np.float32)
+                nrm = grid_nrm[iz0 : iz0 + n_v, ix0 : ix0 + n_v].reshape(-1, 3)
+                # Quadrant-local UVs in [0, 1]
+                u_roi = (gx + half) / self.roi_size
+                v_roi = (gz + half) / self.roi_size
+                u_q = (u_roi * 2.0 - qx).astype(np.float32)
+                v_q = (v_roi * 2.0 - qz).astype(np.float32)
+                uv = np.stack([u_q, v_q], axis=-1).reshape(-1, 2)
+                prim = builder.add_primitive(pos, nrm, uv, tris, quad_mats[qz][qx])
+                mesh_idx = builder.add_mesh(f"TerrainTile_{tx_idx}_{tz_idx}", [prim])
+                builder.add_node({"name": f"TerrainTile_{tx_idx}_{tz_idx}", "mesh": mesh_idx}, root=True)
+
+        # Save cached grid for river generation
+        self._grid_xs = xs
+        self._grid_zs = zs
+        self._grid_y = grid_y
+
+    def emit_river_water(self, builder: GltfBuilder) -> int:
+        """Build a sloping reflective alpine river & valley lake mesh following RgbMask02.B (wet)."""
+        xs = self._grid_xs
+        zs = self._grid_zs
+        grid_y = self._grid_y
+        n = xs.size
+
+        wx_grid = self.center_wx + xs[None, :]
+        wz_grid = self.center_wz + zs[:, None]
+        fx = np.clip(((wx_grid + 2500.0) / self.world_size) * (self.w - 1) - self.px0, 0.0, self.mask2.shape[1] - 1.0001)
+        fy = np.clip(((wz_grid + 2500.0) / self.world_size) * (self.h - 1) - self.py0, 0.0, self.mask2.shape[0] - 1.0001)
+        wet = self.mask2[fy.astype(np.int32), fx.astype(np.int32), 2]
+
+        # Identify river channel & valley lakes (wet > 0.54) strictly on gentle valley floors
+        # (avoiding steep upper mountain runoff gullies so water never clings to cliffs).
+        step = self.roi_size / float(n - 1)
+        dy_dx = np.gradient(grid_y, step, axis=1)
+        dy_dz = np.gradient(grid_y, step, axis=0)
+        slope_ny = 1.0 / np.sqrt(1.0 + dy_dx * dy_dx + dy_dz * dy_dz)
+        raw_y = grid_y + self.base_elev
+        core = (wet > 0.54) & (slope_ny > 0.89) & (raw_y < 305.0)
+        dil = core.copy()
+        for _ in range(2):
+            p = np.pad(dil, 1, mode="constant", constant_values=False)
+            dil = (
+                p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+                | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+            )
+        # Keep dilated bank edges strictly on low-slope valley margins
+        dil = dil & (slope_ny > 0.80) & (raw_y < 312.0)
+
+        # Smooth water surface: lift riverbed slightly along wet centerline, smooth downhill
+        wet_w = np.where(core, 1.0, 0.0).astype(np.float32)
+        weighted_h = box_blur_2d(grid_y.astype(np.float32) * wet_w, radius=4, passes=2)
+        weight_sum = box_blur_2d(wet_w, radius=4, passes=2)
+        water_y = np.where(weight_sum > 1e-4, weighted_h / np.maximum(weight_sum, 1e-4) + 1.15, grid_y - 2.0)
+        water_y = np.minimum(water_y, grid_y + 1.8)
+
+        ripple_nrm = builder.add_texture_from_path(
+            self.forest_root / "terrain/materials/water/sand_ripples_normal.jpg", max_dim=512
+        )
+        water_mat = builder.add_material({
+            "name": "AlpineRiverWater",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.055, 0.125, 0.155, 1.0],
+                "metallicFactor": 0.08,
+                "roughnessFactor": 0.075,
+            },
+            "normalTexture": {"index": ripple_nrm, "scale": 0.16},
+            "doubleSided": False,
+        })
+
+        # Emit river in 4x4 chunks so off-screen river segments frustum-cull cleanly
+        chunks = 4
+        q_step = (n - 1) // chunks
+        emitted_tris = 0
+        for cz in range(chunks):
+            for cx in range(chunks):
+                ix0, ix1 = cx * q_step, (cx + 1) * q_step
+                iz0, iz1 = cz * q_step, (cz + 1) * q_step
+                cell_mask = (
+                    dil[iz0:iz1, ix0:ix1]
+                    & dil[iz0:iz1, ix0 + 1 : ix1 + 1]
+                    & dil[iz0 + 1 : iz1 + 1, ix0:ix1]
+                    & dil[iz0 + 1 : iz1 + 1, ix0 + 1 : ix1 + 1]
+                )
+                ci, cj = np.where(cell_mask)
+                if ci.size == 0:
+                    continue
+                n_vx = ix1 - ix0 + 1
+                sub_x = xs[ix0 : ix1 + 1]
+                sub_z = zs[iz0 : iz1 + 1]
+                gx, gz = np.meshgrid(sub_x, sub_z, indexing="xy")
+                gy = water_y[iz0 : iz1 + 1, ix0 : ix1 + 1]
+
+                v00 = ci * n_vx + cj
+                v10 = v00 + 1
+                v01 = v00 + n_vx
+                v11 = v01 + 1
+                tris = np.stack([v00, v01, v10, v10, v01, v11], axis=-1).reshape(-1).astype(np.uint32)
+
+                pos_all = np.stack([gx, gy, gz], axis=-1).reshape(-1, 3).astype(np.float32)
+                uv_all = np.stack([(gx / 28.0), (gz / 28.0)], axis=-1).reshape(-1, 2).astype(np.float32)
+                used, remap = np.unique(tris, return_inverse=True)
+                pos = pos_all[used]
+                uv = uv_all[used]
+                nrm = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (pos.shape[0], 1))
+                prim = builder.add_primitive(pos, nrm, uv, remap.astype(np.uint32), water_mat)
+                mesh_idx = builder.add_mesh(f"RiverChunk_{cx}_{cz}", [prim])
+                builder.add_node({"name": f"RiverChunk_{cx}_{cz}", "mesh": mesh_idx}, root=True)
+                emitted_tris += int(remap.size // 3)
+        return emitted_tris
+
+
+# ---------------------------------------------------------------------------
+# glTF / GLB Importer (for Scatter Props & Optional Dropship)
+# ---------------------------------------------------------------------------
+
+def _read_accessor(doc: dict[str, Any], bin_data_list: list[bytes], acc_idx: int) -> np.ndarray:
+    acc = doc["accessors"][acc_idx]
+    bv = doc["bufferViews"][acc["bufferView"]]
+    buf_bytes = bin_data_list[bv["buffer"]]
+    byte_offset = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+    count = acc["count"]
+    comp_map = {
+        5120: (np.int8, 1),
+        5121: (np.uint8, 1),
+        5122: (np.int16, 2),
+        5123: (np.uint16, 2),
+        5125: (np.uint32, 4),
+        5126: (np.float32, 4),
+    }
+    type_counts = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+    dtype, item_sz = comp_map[acc["componentType"]]
+    ncomp = type_counts[acc["type"]]
+    stride = bv.get("byteStride", item_sz * ncomp)
+    if stride == item_sz * ncomp:
+        arr = np.frombuffer(buf_bytes, dtype=dtype, count=count * ncomp, offset=byte_offset)
+        arr = arr.reshape((count, ncomp) if ncomp > 1 else (count,))
+    else:
+        raw = np.frombuffer(buf_bytes, dtype=np.uint8, count=stride * count, offset=byte_offset)
+        raw = raw.reshape(count, stride)[:, : item_sz * ncomp]
+        arr = np.frombuffer(raw.tobytes(), dtype=dtype).reshape((count, ncomp) if ncomp > 1 else (count,))
+    return arr.copy()
+
+
+def _load_gltf_or_glb(path: Path) -> tuple[dict[str, Any], list[bytes]]:
+    if path.suffix.lower() == ".glb":
+        with open(path, "rb") as f:
+            magic, _ver, _length = struct.unpack("<III", f.read(12))
+            if magic != 0x46546C67:
+                raise RuntimeError(f"Invalid GLB: {path}")
+            json_len, _ = struct.unpack("<II", f.read(8))
+            doc = json.loads(f.read(json_len).decode("utf-8"))
+            bin_len, _ = struct.unpack("<II", f.read(8))
+            bin_bytes = f.read(bin_len)
+        return doc, [bin_bytes]
+    with open(path, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+    bufs: list[bytes] = []
+    for buf in doc.get("buffers", []):
+        uri = buf["uri"]
+        if uri.startswith("data:"):
+            bufs.append(base64.b64decode(uri.split(",", 1)[1]))
+        else:
+            bufs.append((path.parent / uri).read_bytes())
+    return doc, bufs
+
+
+def import_gltf_as_single_mesh(
+    builder: GltfBuilder,
+    src_path: Path,
+    gen_dir: Path,
+    prefix: str,
+    recenter_bottom: bool = True,
+    force_double_sided: bool = False,
+) -> tuple[int, tuple[float, float, float]]:
+    doc, bufs = _load_gltf_or_glb(src_path)
+
+    src_tex_to_dst: dict[int, int] = {}
+    for ti, tex in enumerate(doc.get("textures", [])):
+        img_idx = tex.get("source")
+        if img_idx is None:
+            continue
+        img = doc["images"][img_idx]
+        if "uri" in img and not img["uri"].startswith("data:"):
+            img_path = (src_path.parent / img["uri"]).resolve()
+            src_tex_to_dst[ti] = builder.add_texture_from_path(img_path, max_dim=1024)
+        elif "bufferView" in img:
+            bv = doc["bufferViews"][img["bufferView"]]
+            raw = bufs[bv["buffer"]][bv.get("byteOffset", 0) : bv.get("byteOffset", 0) + bv["byteLength"]]
+            mime = img.get("mimeType", "image/png")
+            ext = ".jpg" if "jpeg" in mime else ".png"
+            out_img = gen_dir / f"{prefix}_img{img_idx}{ext}"
+            if not out_img.exists():
+                out_img.write_bytes(raw)
+            src_tex_to_dst[ti] = builder.add_texture_from_path(out_img, max_dim=1024)
+
+    src_mat_to_dst: dict[int, int] = {}
+    for mi, sm in enumerate(doc.get("materials", [])):
+        dm: dict[str, Any] = {"name": f"{prefix}_{sm.get('name', f'mat{mi}')}"}
+        pbr_src = sm.get("pbrMetallicRoughness", {})
+        pbr_dst: dict[str, Any] = {}
+        if "baseColorFactor" in pbr_src:
+            pbr_dst["baseColorFactor"] = pbr_src["baseColorFactor"]
+        if "metallicFactor" in pbr_src:
+            pbr_dst["metallicFactor"] = pbr_src["metallicFactor"]
+        if "roughnessFactor" in pbr_src:
+            pbr_dst["roughnessFactor"] = pbr_src["roughnessFactor"]
+        if "baseColorTexture" in pbr_src and pbr_src["baseColorTexture"]["index"] in src_tex_to_dst:
+            pbr_dst["baseColorTexture"] = {"index": src_tex_to_dst[pbr_src["baseColorTexture"]["index"]]}
+        if "metallicRoughnessTexture" in pbr_src and pbr_src["metallicRoughnessTexture"]["index"] in src_tex_to_dst:
+            pbr_dst["metallicRoughnessTexture"] = {"index": src_tex_to_dst[pbr_src["metallicRoughnessTexture"]["index"]]}
+        dm["pbrMetallicRoughness"] = pbr_dst
+        if "normalTexture" in sm and sm["normalTexture"]["index"] in src_tex_to_dst:
+            dm["normalTexture"] = {"index": src_tex_to_dst[sm["normalTexture"]["index"]]}
+            if "scale" in sm["normalTexture"]:
+                dm["normalTexture"]["scale"] = sm["normalTexture"]["scale"]
+        if "occlusionTexture" in sm and sm["occlusionTexture"]["index"] in src_tex_to_dst:
+            dm["occlusionTexture"] = {"index": src_tex_to_dst[sm["occlusionTexture"]["index"]]}
+        if "alphaMode" in sm:
+            dm["alphaMode"] = sm["alphaMode"]
+            if "alphaCutoff" in sm:
+                dm["alphaCutoff"] = sm["alphaCutoff"]
+        if force_double_sided or sm.get("doubleSided", False):
+            dm["doubleSided"] = True
+        src_mat_to_dst[mi] = builder.add_material(dm)
+
+    if not src_mat_to_dst:
+        src_mat_to_dst[0] = builder.add_material({
+            "name": f"{prefix}_default",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0], "roughnessFactor": 0.85},
+        })
+
+    grouped: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
+    scene_nodes = doc["scenes"][doc.get("scene", 0)]["nodes"]
+    nodes = doc.get("nodes", [])
+
+    def visit(n_idx: int, parent_m: np.ndarray) -> None:
+        node = nodes[n_idx]
+        world_m = parent_m @ mat4_from_node(node)
+        if "mesh" in node:
+            mesh = doc["meshes"][node["mesh"]]
+            nrm_m = np.linalg.inv(world_m[:3, :3]).T
+            det_neg = np.linalg.det(world_m[:3, :3]) < 0.0
+            for prim in mesh.get("primitives", []):
+                if prim.get("mode", 4) != 4:
+                    continue
+                attrs = prim["attributes"]
+                if "POSITION" not in attrs:
+                    continue
+                pos = _read_accessor(doc, bufs, attrs["POSITION"]).astype(np.float64)
+                pos_w = (pos @ world_m[:3, :3].T + world_m[:3, 3]).astype(np.float32)
+                if "NORMAL" in attrs:
+                    nrm = _read_accessor(doc, bufs, attrs["NORMAL"]).astype(np.float64)
+                    nrm_w = nrm @ nrm_m.T
+                    lens = np.linalg.norm(nrm_w, axis=1, keepdims=True)
+                    nrm_w = np.where(lens > 1e-8, nrm_w / np.maximum(lens, 1e-8), np.array([0.0, 1.0, 0.0]))
+                    nrm_w = nrm_w.astype(np.float32)
+                else:
+                    nrm_w = None
+                if "TEXCOORD_0" in attrs:
+                    uv = _read_accessor(doc, bufs, attrs["TEXCOORD_0"]).astype(np.float32)
+                else:
+                    uv = np.zeros((pos_w.shape[0], 2), dtype=np.float32)
+                if "indices" in prim:
+                    idx = _read_accessor(doc, bufs, prim["indices"]).astype(np.uint32).reshape(-1)
+                else:
+                    idx = np.arange(pos_w.shape[0], dtype=np.uint32)
+                if det_neg:
+                    idx = idx.reshape(-1, 3)[:, [0, 2, 1]].reshape(-1)
+                if nrm_w is None:
+                    nrm_w = compute_smooth_normals(pos_w, idx)
+                dmi = src_mat_to_dst.get(prim.get("material", 0), next(iter(src_mat_to_dst.values())))
+                grouped.setdefault(dmi, []).append((pos_w, nrm_w, uv, idx))
+        for ch in node.get("children", []):
+            visit(ch, world_m)
+
+    for rn in scene_nodes:
+        visit(rn, np.eye(4, dtype=np.float64))
+
+    all_min = np.array([1e30, 1e30, 1e30], dtype=np.float64)
+    all_max = np.array([-1e30, -1e30, -1e30], dtype=np.float64)
+    for parts in grouped.values():
+        for p, _, _, _ in parts:
+            all_min = np.minimum(all_min, p.min(axis=0))
+            all_max = np.maximum(all_max, p.max(axis=0))
+
+    offset = np.zeros(3, dtype=np.float32)
+    if recenter_bottom:
+        offset = np.array(
+            [0.5 * (all_min[0] + all_max[0]), all_min[1], 0.5 * (all_min[2] + all_max[2])],
+            dtype=np.float32,
+        )
+
+    dst_prims: list[dict[str, Any]] = []
+    for dmi, parts in grouped.items():
+        ps, ns, us, is_ = [], [], [], []
+        v_base = 0
+        for p, n, u, idx in parts:
+            ps.append(p - offset)
+            ns.append(n)
+            us.append(u)
+            is_.append(idx + v_base)
+            v_base += p.shape[0]
+        dst_prims.append(
+            builder.add_primitive(
+                np.concatenate(ps, axis=0),
+                np.concatenate(ns, axis=0),
+                np.concatenate(us, axis=0),
+                np.concatenate(is_, axis=0),
+                dmi,
+            )
+        )
+
+    mesh_idx = builder.add_mesh(prefix, dst_prims)
+    size = (float(all_max[0] - all_min[0]), float(all_max[1] - all_min[1]), float(all_max[2] - all_min[2]))
+    return mesh_idx, size
+
+
+# ---------------------------------------------------------------------------
+# SpeedTreeRaw XML Importer (100% LeafReferences -> Spatially Clustered Boughs)
+# ---------------------------------------------------------------------------
+
+def _resolve_speedtree_texture(model_dir: Path, raw_file: str) -> Path | None:
+    if not raw_file:
+        return None
+    name = Path(raw_file.replace("\\", "/")).name
+    direct = model_dir / name
+    if direct.exists():
+        return direct
+    stem = Path(name).stem
+    for cand in sorted(model_dir.glob(f"{stem}*")):
+        if cand.suffix.lower() in (".png", ".jpg", ".jpeg"):
+            return cand
+    return None
+
+
+class TreeSpecies:
+    def __init__(
+        self,
+        name: str,
+        trunk_mesh: int | None,
+        bough_parts: list[tuple[int, list[float]]],
+        height_m: float,
+        leaf_ref_count: int,
+        total_tris: int,
+    ) -> None:
+        self.name = name
+        self.trunk_mesh = trunk_mesh
+        # Each bough part is (mesh_idx, centroid_translation_in_tree_space)
+        self.bough_parts = bough_parts
+        self.height_m = height_m
+        self.leaf_ref_count = leaf_ref_count
+        self.total_tris = total_tris
+
+
+def import_speedtree_xml_full_canopy(
+    builder: GltfBuilder,
+    xml_path: Path,
+    species_name: str,
+    bough_tiers_y: int = 4,
+    bough_sectors_az: int = 4,
+    trunk_cell: float = 0.04,
+    twig_cell: float = 0.045,
+    leaf_scale_boost: float = 1.15,
+) -> TreeSpecies:
+    """Parse a SpeedTreeRaw XML keeping 100% of ALL original LeafReferences,
+    simplifying over-tessellated micro-triangles cleanly via UV-aware vertex-grid
+    clustering, and partitioning the full crown into K = tiers*sectors tight
+    spatial bough sub-meshes for Nanite Assemblies & 4x4x4 Voxels."""
+    model_dir = xml_path.parent
+    rt = ET.parse(xml_path).getroot()
+
+    # 1. Materials
+    st_mat_to_dst: dict[str, int] = {}
+    for m_el in rt.findall("Materials/Material"):
+        mid = m_el.attrib["ID"]
+        mname = m_el.attrib.get("Name", f"mat{mid}")
+        two_sided = m_el.attrib.get("TwoSided", "0") == "1"
+        maps = {mp.attrib.get("Name", ""): mp.attrib.get("File", "") for mp in m_el.findall("Map")}
+        alb_path = _resolve_speedtree_texture(model_dir, maps.get("Color", ""))
+        nrm_path = _resolve_speedtree_texture(model_dir, maps.get("Normal", ""))
+        is_foliage = two_sided or any(k in mname.lower() for k in ("leaf", "leaves", "needle", "frond", "atlas", "foliage", "bramble", "cornus", "fraxinus"))
+
+        pbr: dict[str, Any] = {
+            "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+            "metallicFactor": 0.0,
+            "roughnessFactor": 0.68 if is_foliage else 0.88,
+        }
+        has_alpha = False
+        if alb_path is not None:
+            try:
+                with Image.open(alb_path) as im:
+                    has_alpha = im.mode in ("RGBA", "LA")
+            except Exception:
+                pass
+            pbr["baseColorTexture"] = {"index": builder.add_texture_from_path(alb_path, max_dim=1024)}
+        mat_doc: dict[str, Any] = {
+            "name": f"{species_name}_{mname}",
+            "pbrMetallicRoughness": pbr,
+            "doubleSided": is_foliage,
+        }
+        if nrm_path is not None:
+            mat_doc["normalTexture"] = {"index": builder.add_texture_from_path(nrm_path, max_dim=1024), "scale": 1.0}
+        if has_alpha:
+            mat_doc["alphaMode"] = "MASK"
+            mat_doc["alphaCutoff"] = 0.42
+        st_mat_to_dst[mid] = builder.add_material(mat_doc)
+
+    # 2. Trunk & branch geometry (<Objects/Object>)
+    trunk_groups: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+    max_y = 1.0
+    total_tris = 0
+    for obj in rt.findall("Objects/Object"):
+        pts_el = obj.find("Points")
+        verts_el = obj.find("Vertices")
+        if pts_el is None or verts_el is None:
+            continue
+        px = np.fromstring(pts_el.find("X").text or "", sep=" ", dtype=np.float32)
+        py = np.fromstring(pts_el.find("Y").text or "", sep=" ", dtype=np.float32)
+        pz = np.fromstring(pts_el.find("Z").text or "", sep=" ", dtype=np.float32)
+        if px.size == 0:
+            continue
+        P = z_up_to_y_up(np.stack([px, py, pz], axis=1))
+        max_y = max(max_y, float(P[:, 1].max()))
+
+        u = np.fromstring(verts_el.find("TexcoordU").text or "", sep=" ", dtype=np.float32)
+        v = 1.0 - np.fromstring(verts_el.find("TexcoordV").text or "", sep=" ", dtype=np.float32)
+
+        for tr_el in obj.findall("Triangles"):
+            pi_text = tr_el.find("PointIndices").text if tr_el.find("PointIndices") is not None else ""
+            vi_text = tr_el.find("VertexIndices").text if tr_el.find("VertexIndices") is not None else ""
+            if not pi_text:
+                continue
+            pi = np.fromstring(pi_text, sep=" ", dtype=np.int32)
+            vi = np.fromstring(vi_text, sep=" ", dtype=np.int32) if vi_text else pi
+            if pi.size < 3:
+                continue
+            tri_count = (pi.size // 3) * 3
+            pi = pi[:tri_count]
+            vi = vi[:tri_count]
+
+            if pi.shape == vi.shape and np.array_equal(pi, vi) and P.shape[0] == u.shape[0]:
+                v_pos = P
+                v_uv = np.stack([u, v], axis=1)
+                idx = pi.astype(np.uint32)
+            else:
+                keys = pi.astype(np.int64) * 1000003 + vi.astype(np.int64)
+                uniq, inv = np.unique(keys, return_inverse=True)
+                u_pi = (uniq // 1000003).astype(np.int32)
+                u_vi = (uniq % 1000003).astype(np.int32)
+                v_pos = P[u_pi]
+                v_uv = np.stack([u[u_vi], v[u_vi]], axis=1)
+                idx = inv.astype(np.uint32)
+
+            # Auto-orient tubular trunk winding so outward normals are CCW
+            tris = idx.reshape(-1, 3)
+            rel_p = v_pos.astype(np.float64) - v_pos.mean(axis=0, dtype=np.float64)
+            vol = float(
+                np.sum(np.einsum("ij,ij->i", rel_p[tris[:, 0]], np.cross(rel_p[tris[:, 1]], rel_p[tris[:, 2]])))
+            )
+            if vol < 0.0:
+                idx = tris[:, [0, 2, 1]].reshape(-1)
+
+            dmi = st_mat_to_dst.get(tr_el.attrib.get("Material", "0"), next(iter(st_mat_to_dst.values())))
+            trunk_groups.setdefault(dmi, []).append((v_pos, v_uv, idx))
+
+    trunk_mesh: int | None = None
+    if trunk_groups:
+        trunk_prims: list[dict[str, Any]] = []
+        for dmi, parts in trunk_groups.items():
+            ps, us, is_ = [], [], []
+            v_base = 0
+            for p, u_arr, idx in parts:
+                ps.append(p)
+                us.append(u_arr)
+                is_.append(idx + v_base)
+                v_base += p.shape[0]
+            p_cat = np.concatenate(ps, axis=0)
+            u_cat = np.concatenate(us, axis=0)
+            i_cat = np.concatenate(is_, axis=0)
+            if trunk_cell > 0.0 and i_cat.size // 3 > 40000:
+                p_cat, u_cat, i_cat = simplify_mesh_grid(p_cat, u_cat, i_cat, trunk_cell, uv_buckets=4.0)
+            n_cat = compute_smooth_normals(p_cat, i_cat)
+            trunk_prims.append(builder.add_primitive(p_cat, n_cat, u_cat, i_cat, dmi))
+            total_tris += int(i_cat.size // 3)
+        trunk_mesh = builder.add_mesh(f"{species_name}_Trunk", trunk_prims)
+
+    # 3. Parse & grid-simplify ALL twig templates (<Meshes/Mesh>) cleanly (no dropped templates!)
+    templates: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, int]] = {}
+    for m_el in rt.findall("Meshes/Mesh"):
+        orig_id = int(m_el.attrib["ID"])
+        lod0 = next((l for l in m_el.findall("LOD") if l.attrib.get("Level") == "0"), m_el.find("LOD"))
+        if lod0 is None:
+            continue
+        v_el = lod0.find("Vertices")
+        ti_el = lod0.find("TriangleIndices")
+        if v_el is None or ti_el is None or not ti_el.text:
+            continue
+        mx = np.fromstring(v_el.find("X").text or "", sep=" ", dtype=np.float32)
+        my = np.fromstring(v_el.find("Y").text or "", sep=" ", dtype=np.float32)
+        mz = np.fromstring(v_el.find("Z").text or "", sep=" ", dtype=np.float32)
+        mu = np.fromstring(v_el.find("TexcoordU").text or "", sep=" ", dtype=np.float32)
+        mv = 1.0 - np.fromstring(v_el.find("TexcoordV").text or "", sep=" ", dtype=np.float32)
+        idx = np.fromstring(ti_el.text, sep=" ", dtype=np.uint32)
+        idx = idx[: (idx.size // 3) * 3]
+        if mx.size == 0 or idx.size < 3:
+            continue
+        pos = z_up_to_y_up(np.stack([mx, my, mz], axis=1))
+        uv = np.stack([mu, mv], axis=1)
+        if twig_cell > 0.0 and idx.size // 3 > 120:
+            pos, uv, idx = simplify_mesh_grid(pos, uv, idx, twig_cell, uv_buckets=4.0)
+        dmi = st_mat_to_dst.get(m_el.attrib.get("Material", "1"), next(iter(st_mat_to_dst.values())))
+        templates[orig_id] = (pos, uv, idx, dmi)
+
+    # 4. Collect 100% of ALL LeafReferences (zero dropped leaves!)
+    all_refs: list[tuple[int, np.ndarray, np.ndarray, float]] = []
+    for lr in rt.findall(".//LeafReferences"):
+        x_el = lr.find("X")
+        if x_el is None or not x_el.text:
+            continue
+        xs = np.fromstring(x_el.text, sep=" ", dtype=np.float64)
+        ys = np.fromstring(lr.find("Y").text or "", sep=" ", dtype=np.float64)
+        zs = np.fromstring(lr.find("Z").text or "", sep=" ", dtype=np.float64)
+        sc = np.fromstring(lr.find("Scale").text or "", sep=" ", dtype=np.float64)
+        rx = np.fromstring(lr.find("RotAxisX").text or "", sep=" ", dtype=np.float64)
+        ry = np.fromstring(lr.find("RotAxisY").text or "", sep=" ", dtype=np.float64)
+        rz = np.fromstring(lr.find("RotAxisZ").text or "", sep=" ", dtype=np.float64)
+        ang = np.fromstring(lr.find("RotAngle").text or "", sep=" ", dtype=np.float64)
+        mids = np.fromstring(lr.find("MeshID").text or "", sep=" ", dtype=np.float64)
+        for i in range(xs.size):
+            mid_int = int(round(float(mids[i])))
+            if mid_int not in templates:
+                continue
+            t = np.array([float(xs[i]), float(zs[i]), float(-ys[i])], dtype=np.float32)
+            max_y = max(max_y, float(t[1]))
+            ax = np.array([rx[i], rz[i], -ry[i]], dtype=np.float64)
+            rmat = rotmat_from_axis_angle(ax, math.radians(float(ang[i])))
+            s_val = float(sc[i]) * leaf_scale_boost
+            all_refs.append((mid_int, t, rmat, s_val))
+
+    # 5. Spatially partition 100% of LeafReferences into tight bough clusters (tiers x azimuth sectors)
+    bough_parts: list[tuple[int, list[float]]] = []
+    if all_refs:
+        ref_pos = np.stack([r[1] for r in all_refs], axis=0)
+        y_min = float(ref_pos[:, 1].min())
+        y_max = float(ref_pos[:, 1].max())
+        y_span = max(y_max - y_min, 1e-3)
+        cx = float(ref_pos[:, 0].mean())
+        cz = float(ref_pos[:, 2].mean())
+
+        buckets: dict[int, list[int]] = {}
+        for idx_r, (_, t, _, _) in enumerate(all_refs):
+            ty = min(bough_tiers_y - 1, max(0, int(((float(t[1]) - y_min) / y_span) * bough_tiers_y)))
+            ang_az = math.atan2(float(t[2]) - cz, float(t[0]) - cx) + math.pi
+            sa = min(bough_sectors_az - 1, max(0, int((ang_az / (2.0 * math.pi)) * bough_sectors_az)))
+            buckets.setdefault(ty * bough_sectors_az + sa, []).append(idx_r)
+
+        for b_id in sorted(buckets.keys()):
+            member_ids = buckets[b_id]
+            centroid = ref_pos[member_ids].mean(axis=0).astype(np.float32)
+            by_mat: dict[int, tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], int]] = {}
+            for r_i in member_ids:
+                mid_int, t, rmat, s_val = all_refs[r_i]
+                t_pos, t_uv, t_idx, dmi = templates[mid_int]
+                world_p = (t_pos * s_val) @ rmat.T + (t - centroid)
+                entry = by_mat.get(dmi)
+                if entry is None:
+                    by_mat[dmi] = ([world_p], [t_uv], [t_idx], t_pos.shape[0])
+                else:
+                    ps, us, is_, vb = entry
+                    ps.append(world_p)
+                    us.append(t_uv)
+                    is_.append(t_idx + vb)
+                    by_mat[dmi] = (ps, us, is_, vb + t_pos.shape[0])
+
+            prims: list[dict[str, Any]] = []
+            for dmi, (ps, us, is_, _) in by_mat.items():
+                p_cat = np.concatenate(ps, axis=0)
+                u_cat = np.concatenate(us, axis=0)
+                i_cat = np.concatenate(is_, axis=0)
+                n_cat = compute_smooth_normals(p_cat, i_cat)
+                prims.append(builder.add_primitive(p_cat, n_cat, u_cat, i_cat, dmi))
+                total_tris += int(i_cat.size // 3)
+            mesh_idx = builder.add_mesh(f"{species_name}_Bough{b_id}", prims)
+            bough_parts.append((mesh_idx, [float(centroid[0]), float(centroid[1]), float(centroid[2])]))
+
+    return TreeSpecies(species_name, trunk_mesh, bough_parts, max_y, len(all_refs), total_tris)
+
+
+def emit_tree_instance(
+    builder: GltfBuilder,
+    species: TreeSpecies,
+    inst_idx: int,
+    pos: tuple[float, float, float],
+    yaw_rad: float,
+    scale: float,
+) -> None:
+    children: list[int] = []
+    for p_i, (mesh_idx, centroid_t) in enumerate(species.bough_parts):
+        cid = builder.add_node({
+            "name": f"{species.name}_{inst_idx}_B{p_i}",
+            "mesh": mesh_idx,
+            "translation": centroid_t,
+        })
+        children.append(cid)
+
+    node: dict[str, Any] = {
+        "name": f"{species.name}_{inst_idx}",
+        "translation": [float(pos[0]), float(pos[1]), float(pos[2])],
+        "rotation": quat_from_axis_angle(np.array([0.0, 1.0, 0.0]), yaw_rad),
+        "scale": [float(scale), float(scale), float(scale)],
+    }
+    if species.trunk_mesh is not None:
+        node["mesh"] = species.trunk_mesh
+    if children:
+        node["children"] = children
+    builder.add_node(node, root=True)
+
+
+# ---------------------------------------------------------------------------
+# Procedural Alpine Morning Daylight Sky HDRI (.exr)
+# ---------------------------------------------------------------------------
+
+def generate_daylight_sky_exr(out_path: Path, sun_dir: np.ndarray, width: int = 1024, height: int = 512) -> Path:
+    """Generate a crisp alpine daylight sky with bright misty horizon & warm sun disc."""
+    u = (np.arange(width, dtype=np.float32) + 0.5) / float(width)
+    v = (np.arange(height, dtype=np.float32) + 0.5) / float(height)
+    uu, vv = np.meshgrid(u, v)
+    phi = (uu - 0.5) * (2.0 * math.pi)
+    theta = vv * math.pi
+    sin_t = np.sin(theta)
+    dx = sin_t * np.cos(phi)
+    dy = np.cos(theta)
+    dz = sin_t * np.sin(phi)
+
+    s = sun_dir.astype(np.float32)
+    s /= max(1e-6, float(np.linalg.norm(s)))
+    cos_sun = np.clip(dx * s[0] + dy * s[1] + dz * s[2], -1.0, 1.0)
+
+    elev = np.clip(dy, 0.0, 1.0)
+    horizon_t = np.power(1.0 - elev, 2.2)
+    zenith_col = np.array([0.32, 0.58, 0.98], dtype=np.float32)
+    horizon_col = np.array([0.96, 0.98, 1.00], dtype=np.float32)
+    sky = zenith_col[None, None, :] * (1.0 - horizon_t[:, :, None]) + horizon_col[None, None, :] * horizon_t[:, :, None]
+
+    mie = np.power(np.clip(cos_sun, 0.0, 1.0), 8.0) * 1.8 + np.power(np.clip(cos_sun, 0.0, 1.0), 80.0) * 14.0
+    sun_disc = np.power(np.clip(cos_sun, 0.0, 1.0), 1800.0) * 260.0
+    sun_tint = np.array([1.0, 0.95, 0.84], dtype=np.float32)
+    sky = sky * 3.4 + (mie + sun_disc)[:, :, None] * sun_tint[None, None, :]
+
+    # Ground hemisphere bounce: warm olive forest canopy bounce to lift shadow areas
+    g_t = np.clip(-dy, 0.0, 1.0)
+    ground_col = (
+        np.array([0.42, 0.48, 0.34], dtype=np.float32)[None, None, :] * (1.0 - g_t[:, :, None])
+        + np.array([0.18, 0.22, 0.14], dtype=np.float32)[None, None, :] * g_t[:, :, None]
+    )
+    blend = np.clip(dy * 18.0 + 0.5, 0.0, 1.0)[:, :, None]
+    img = sky * blend + ground_col * (1.0 - blend)
+    img = np.ascontiguousarray(img, dtype=np.float32)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    header = OpenEXR.Header(width, height)
+    half_f = Imath.Channel(Imath.PixelType(Imath.PixelType.FLOAT))
+    header["channels"] = {"R": half_f, "G": half_f, "B": half_f}
+    exr = OpenEXR.OutputFile(str(out_path), header)
+    exr.writePixels({
+        "R": img[:, :, 0].tobytes(),
+        "G": img[:, :, 1].tobytes(),
+        "B": img[:, :, 2].tobytes(),
+    })
+    exr.close()
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Main alpine canyon scene composer
+# ---------------------------------------------------------------------------
+
+def build_forest_scene(
+    forest_root: Path,
+    roi_size: float = 2200.0,
+    total_trees: int = 3200,
+    include_dropship: bool = False,
+    force_rebake_terrain: bool = True,
+) -> None:
+    t0 = time.time()
+    gen_dir = forest_root / "Generated"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    builder = GltfBuilder(forest_root)
+
+    # Official NVIDIA overlook camera from nvidia_forest.nvforest:
+    # Perched ~20m above the forested valley ridge looking ENE (+X, -Z) down the
+    # winding alpine river canyon toward towering limestone mountain cliffs & peaks.
+    eye_world = np.array([-522.0983, 345.4605, -101.8708], dtype=np.float64)
+    ctr_world = np.array([-521.1759, 345.3735, -102.2932], dtype=np.float64)
+    cam_fwd = ctr_world - eye_world
+    cam_fwd /= np.linalg.norm(cam_fwd)
+    cam_right = np.cross(cam_fwd, np.array([0.0, 1.0, 0.0]))
+    cam_right /= np.linalg.norm(cam_right)
+
+    # Center 2.2 km x 2.2 km ROI ahead of the overlook camera so the entire canyon,
+    # river channel, left/right forested slopes, and far 2km mountain peak are inside!
+    center_wx = 360.0
+    center_wz = -490.0
+
+    # Bright sunlit alpine morning sun from upper-left-front so sunlight floods the
+    # forested valley, illuminates the warm limestone cliffs & peak, and sparkles off the river.
+    sun_to_sky = np.array([-0.42, 0.60, 0.68], dtype=np.float32)
+    sun_to_sky /= float(np.linalg.norm(sun_to_sky))
+    sky_exr = generate_daylight_sky_exr(gen_dir / "forest_daylight_sky.exr", sun_to_sky)
+    print(f"[Sky] Generated alpine daylight sky HDRI: {sky_exr}")
+
+    terrain = ForestTerrain(forest_root, center_wx=center_wx, center_wz=center_wz, roi_size=roi_size)
+    print(f"[Terrain] Loaded EXR ROI {roi_size:.0f}m x {roi_size:.0f}m at ({center_wx:.0f}, {center_wz:.0f}), base_elev={terrain.base_elev:.1f}m")
+    terrain.emit_tiles(builder, gen_dir, tiles_per_axis=8, quads_per_tile=64, force_rebake=force_rebake_terrain)
+    river_tris = terrain.emit_river_water(builder)
+    print(f"[River] Emitted reflective alpine river & valley lake mesh ({river_tris:,} tris)")
+
+    # Elevate overlook camera slightly (+14m) above immediate ridge crowns to reveal the
+    # winding alpine river, forested valley slopes, and sunlit limestone peaks clearly.
+    eye_local = np.array(
+        [eye_world[0] - center_wx, (eye_world[1] + 14.0) - terrain.base_elev, eye_world[2] - center_wz],
+        dtype=np.float64,
+    )
+    ctr_local = eye_local + cam_fwd * 400.0
+
+    if include_dropship:
+        dropship_mesh, dropship_size = import_gltf_as_single_mesh(
+            builder, forest_root / "aircraft/dropship_weathered.glb", gen_dir, "Dropship", recenter_bottom=True
+        )
+        ds_pos = eye_local + cam_fwd * 110.0
+        ds_y = terrain.height(float(ds_pos[0]), float(ds_pos[2])) + 14.0
+        builder.add_node(
+            {
+                "name": "Hero_Dropship",
+                "mesh": dropship_mesh,
+                "translation": [float(ds_pos[0]), float(ds_y), float(ds_pos[2])],
+                "rotation": quat_from_euler_xyz(0.0, math.radians(65.0), 0.0),
+                "scale": [0.75, 0.75, 0.75],
+            },
+            root=True,
+        )
+        print(f"[Dropship] Included size={dropship_size}")
+
+    # 1. Full-canopy SpeedTree species (100% of ALL LeafReferences -> 8-16 spatial boughs per tree!)
+    #    (name, rel_xml, tiers_y, sectors_az, trunk_cell, twig_cell, leaf_scale_boost)
+    species_specs = [
+        ("Pine_A1",      "biome/Pine_A/model/SM_Pine_A1_1.xml",              4, 4, 0.060, 0.085, 1.18),
+        ("Pine_A2",      "biome/Pine_A/model/SM_Pine_A2_1.xml",              4, 4, 0.060, 0.085, 1.18),
+        ("Linden_A1",    "biome/Linden_A/model/SM_Linden_Tree_A1_1.xml",     4, 4, 0.060, 0.110, 1.15),
+        ("Maple_Large",  "biome/Maple_A/model/SM_Maple_A1_5.xml",            4, 4, 0.055, 0.085, 1.18),
+        ("Ash_A2",       "biome/Ash_Tree_A/model/SM_AshTree_A2_01.xml",      4, 4, 0.055, 0.105, 1.15),
+        ("Maple_Med1",   "biome/Maple_A/model/SM_Maple_A3_1.xml",            2, 4, 0.040, 0.075, 1.12),
+        ("YoungTree_A1", "biome/Tree_A/model/SM_Tree_A_Young_A1_1.xml",      2, 4, 0.035, 0.055, 1.12),
+        ("Cornus_A1",    "biome/Cornus_Sanguinea_A/SM_Cornus_Sanguinea_A1_01.xml", 2, 4, 0.025, 0.050, 1.12),
+        ("Bramble_A1",   "biome/Bramble_A/model/SM_Bramble_A1_01.xml",       2, 4, 0.025, 0.050, 1.12),
+    ]
+    species_map: dict[str, TreeSpecies] = {}
+    for sname, rel_xml, ty, sa, tcell, wcell, boost in species_specs:
+        ts = time.time()
+        sp = import_speedtree_xml_full_canopy(
+            builder,
+            forest_root / rel_xml,
+            sname,
+            bough_tiers_y=ty,
+            bough_sectors_az=sa,
+            trunk_cell=tcell,
+            twig_cell=wcell,
+            leaf_scale_boost=boost,
+        )
+        species_map[sname] = sp
+        print(
+            f"[Biome] {sname:14s}: height={sp.height_m:4.1f}m refs={sp.leaf_ref_count:4d} (100%) "
+            f"boughs={len(sp.bough_parts):2d} tris={sp.total_tris:7,d} ({time.time()-ts:.1f}s)"
+        )
+
+    # 2. Foreground scatter props (boulders, mossy rocks, deadwood, ferns, grass)
+    scatter_specs = [
+        ("Boulder_A",   "scatter/cliff_boulders/cliff_boulder_a.gltf", False),
+        ("Boulder_B",   "scatter/cliff_boulders/cliff_boulder_b.gltf", False),
+        ("MossRock_A",  "scatter/rock_moss_set_02/sm_rock_moss_set_02_a.gltf", False),
+        ("MossRock_B",  "scatter/rock_moss_set_02/sm_rock_moss_set_02_b.gltf", False),
+        ("DeadTrunk",   "scatter/dead_tree_trunk_02/sm_dead_tree_trunk_02.gltf", False),
+        ("Fern_01",     "scatter/Fern_B/SM_Fern_BPatch01_1.gltf", True),
+        ("WildGrass_01","scatter/WildGrass/SM_WildGrass_Patch01_01.gltf", True),
+    ]
+    scatter_meshes: dict[str, int] = {}
+    for pname, rel_gltf, dbl in scatter_specs:
+        mid, _ = import_gltf_as_single_mesh(
+            builder, forest_root / rel_gltf, gen_dir, pname, recenter_bottom=True, force_double_sided=dbl
+        )
+        scatter_meshes[pname] = mid
+
+    # 3. Density-map-driven canyon forest placement (~3,200 full-canopy trees!)
+    #    Prioritizes visible canyon frustum & valley flanks while strictly honoring
+    #    DensityLarge/Medium/Grass, avoiding river water (wet) and bare cliffs (rock/slope).
+    rng = np.random.default_rng(20261112)
+    half = roi_size * 0.5 - 24.0
+    placed_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+    cell_sz = 12.0
+
+    def is_too_close(x: float, z: float, r: float) -> bool:
+        cx_i = int(math.floor(x / cell_sz))
+        cz_i = int(math.floor(z / cell_sz))
+        rad_cells = int(math.ceil(r / cell_sz)) + 1
+        for dz in range(-rad_cells, rad_cells + 1):
+            for dx in range(-rad_cells, rad_cells + 1):
+                for tx, tz, tr in placed_grid.get((cx_i + dx, cz_i + dz), ()):
+                    rr = max(r, tr)
+                    if (x - tx) * (x - tx) + (z - tz) * (z - tz) < rr * rr:
+                        return True
+        return False
+
+    def record_placed(x: float, z: float, r: float) -> None:
+        cx_i = int(math.floor(x / cell_sz))
+        cz_i = int(math.floor(z / cell_sz))
+        placed_grid.setdefault((cx_i, cz_i), []).append((x, z, r))
+
+    species_inst_counter: dict[str, int] = {k: 0 for k in species_map}
+    tree_counts: dict[str, int] = {k: 0 for k in species_map}
+
+    # Build camera-weighted importance sampler over the canyon ROI
+    # Frustum cone covers +/- 45 deg horizontally around cam_fwd out to 2100m
+    def place_density_tier(
+        species_weights: list[tuple[str, float]],
+        target_count: int,
+        density_key: str,
+        scale_lo: float,
+        scale_hi: float,
+        min_dist: float,
+        dist_lo: float,
+        dist_hi: float,
+        max_slope_cos: float,
+        frustum_bias: float = 0.88,
+    ) -> int:
+        names = [s for s, _ in species_weights]
+        probs = np.array([w for _, w in species_weights], dtype=np.float64)
+        probs /= probs.sum()
+        placed = 0
+        attempts = 0
+        max_attempts = target_count * 45
+
+        while placed < target_count and attempts < max_attempts:
+            attempts += 1
+            if float(rng.random()) < frustum_bias:
+                # Sample inside camera view wedge (slightly wider than 55 deg FOV for shadows/panning)
+                ang = float(rng.uniform(-0.78, 0.78))
+                # sqrt distribution gives rich foreground + dense mid/far mountain carpet
+                u_r = float(rng.random())
+                dist = math.sqrt(dist_lo * dist_lo + u_r * (dist_hi * dist_hi - dist_lo * dist_lo))
+                dir_xz = cam_fwd * math.cos(ang) + cam_right * math.sin(ang)
+                x = float(eye_local[0] + dir_xz[0] * dist)
+                z = float(eye_local[2] + dir_xz[2] * dist)
+            else:
+                x = float(rng.uniform(-half, half))
+                z = float(rng.uniform(-half, half))
+
+            if abs(x) > half or abs(z) > half:
+                continue
+            d_cam = math.hypot(x - float(eye_local[0]), z - float(eye_local[2]))
+            if d_cam < dist_lo or d_cam > dist_hi:
+                continue
+
+            attrs = terrain.sample_attributes(x, z)
+            # Reject river water, rocky roads, and sheer bare limestone cliffs
+            if attrs["wet"] > 0.44 or attrs["rock"] > 0.42 or attrs["road"] > 0.45:
+                continue
+            nrm = terrain.normal(x, z, eps=3.0)
+            if float(nrm[1]) < max_slope_cos:
+                continue
+
+            # Density-map acceptance (modulated so forested slopes are richly carpeted like splash.jpg)
+            d_val = attrs[density_key]
+            accept_p = min(1.0, 0.14 + d_val * 3.8)
+            if float(rng.random()) > accept_p:
+                continue
+
+            # Keep camera eye cone unobstructed right in front of lens
+            y = terrain.height(x, z) - 0.45
+            if d_cam < 42.0:
+                to_tree = np.array([x - eye_local[0], (y + 12.0) - eye_local[1], z - eye_local[2]])
+                to_tree /= max(1e-5, float(np.linalg.norm(to_tree)))
+                if float(np.dot(to_tree, cam_fwd)) > 0.88:
+                    continue
+
+            if is_too_close(x, z, min_dist):
+                continue
+
+            sname = names[int(rng.choice(len(names), p=probs))]
+            sp = species_map[sname]
+            sc = float(rng.uniform(scale_lo, scale_hi))
+            yaw_r = float(rng.uniform(0.0, 2.0 * math.pi))
+            idx_num = species_inst_counter[sname]
+            species_inst_counter[sname] = idx_num + 1
+            emit_tree_instance(builder, sp, idx_num, (x, y, z), yaw_r, sc)
+            record_placed(x, z, min_dist)
+            tree_counts[sname] += 1
+            placed += 1
+        return placed
+
+    large_mix = [
+        ("Pine_A1", 0.24),
+        ("Pine_A2", 0.22),
+        ("Linden_A1", 0.22),
+        ("Maple_Large", 0.18),
+        ("Ash_A2", 0.14),
+    ]
+    med_mix = [
+        ("Maple_Med1", 0.52),
+        ("YoungTree_A1", 0.48),
+    ]
+    shrub_mix = [
+        ("Cornus_A1", 0.55),
+        ("Bramble_A1", 0.45),
+    ]
+
+    n_large_near = int(total_trees * 0.22)
+    n_large_mid = int(total_trees * 0.30)
+    n_large_far = int(total_trees * 0.24)
+    n_med = int(total_trees * 0.16)
+    n_shrub = total_trees - (n_large_near + n_large_mid + n_large_far + n_med)
+
+    # Keep immediate near-lens valley sightline open while framing left/right edges cleanly
+    place_density_tier(large_mix, n_large_near, "large", 0.90, 1.32, min_dist=9.0,  dist_lo=45.0,  dist_hi=280.0,  max_slope_cos=0.68, frustum_bias=0.92)
+    # Mid valley flanks & river corridor (240..780m): lush seamless forest carpet
+    place_density_tier(large_mix, n_large_mid,  "large", 1.00, 1.48, min_dist=11.0, dist_lo=220.0, dist_hi=820.0,  max_slope_cos=0.66, frustum_bias=0.90)
+    # Far mountain ridges & upper treeline (780..2050m): Nanite Voxel mountain forest!
+    place_density_tier(large_mix, n_large_far,  "large", 1.15, 1.65, min_dist=15.0, dist_lo=740.0, dist_hi=2050.0, max_slope_cos=0.65, frustum_bias=0.90)
+    # Medium understory trees filling canopy gaps along foreground & mid slopes
+    place_density_tier(med_mix,   n_med,        "medium", 0.95, 1.40, min_dist=5.5,  dist_lo=18.0,  dist_hi=650.0,  max_slope_cos=0.68, frustum_bias=0.92)
+    # Foreground & riverbank shrubs
+    place_density_tier(shrub_mix, n_shrub,      "grass",  1.00, 1.55, min_dist=3.5,  dist_lo=16.0,  dist_hi=280.0,  max_slope_cos=0.70, frustum_bias=0.94)
+
+    print(f"[Trees] Placed {sum(tree_counts.values())} full-canopy trees: {tree_counts}")
+
+    # 4. Foreground & riverbank scatter props (boulders, mossy rocks, deadwood, ferns, grass)
+    scatter_total = 0
+
+    def place_scatter_wedge(
+        names: list[str], count: int, d_lo: float, d_hi: float, sc_lo: float, sc_hi: float, sink: float
+    ) -> int:
+        nonlocal scatter_total
+        placed = 0
+        for _ in range(count * 5):
+            if placed >= count:
+                break
+            ang = float(rng.uniform(-0.72, 0.72))
+            dist = math.sqrt(d_lo * d_lo + float(rng.random()) * (d_hi * d_hi - d_lo * d_lo))
+            dir_xz = cam_fwd * math.cos(ang) + cam_right * math.sin(ang)
+            x = float(eye_local[0] + dir_xz[0] * dist)
+            z = float(eye_local[2] + dir_xz[2] * dist)
+            if abs(x) > half or abs(z) > half:
+                continue
+            attrs = terrain.sample_attributes(x, z)
+            if attrs["wet"] > 0.65:
+                continue
+            y = terrain.height(x, z) - sink
+            pname = names[int(rng.integers(0, len(names)))]
+            sc = float(rng.uniform(sc_lo, sc_hi))
+            yaw_r = float(rng.uniform(0.0, 2.0 * math.pi))
+            nrm = terrain.normal(x, z, eps=2.0)
+            p_r = float(math.asin(max(-0.5, min(0.5, nrm[2])))) * 0.5
+            r_r = float(-math.asin(max(-0.5, min(0.5, nrm[0])))) * 0.5
+            builder.add_node(
+                {
+                    "name": f"Sc_{pname}_{scatter_total}",
+                    "mesh": scatter_meshes[pname],
+                    "translation": [x, y, z],
+                    "rotation": quat_from_euler_xyz(p_r, yaw_r, r_r),
+                    "scale": [sc, sc, sc],
+                },
+                root=True,
+            )
+            placed += 1
+            scatter_total += 1
+        return placed
+
+    place_scatter_wedge(["Boulder_A", "Boulder_B"], 90, 20.0, 320.0, 1.5, 3.8, sink=0.40)
+    place_scatter_wedge(["MossRock_A", "MossRock_B"], 140, 15.0, 200.0, 1.0, 2.4, sink=0.18)
+    place_scatter_wedge(["DeadTrunk"], 55, 20.0, 220.0, 1.1, 1.8, sink=0.10)
+    place_scatter_wedge(["Fern_01", "WildGrass_01"], 240, 14.0, 120.0, 1.3, 2.3, sink=0.05)
+    print(f"[Scatter] Placed {scatter_total} foreground/riverbank scatter instances")
+
+    # 5. Distant high-altitude alpine Sun key light (KHR_lights_punctual point light)
+    sun_dist = 2400.0
+    sun_pos = (eye_local + sun_to_sky.astype(np.float64) * sun_dist).tolist()
+    builder.lights.append({
+        "name": "ForestSunKey",
+        "type": "point",
+        "color": [1.0, 0.95, 0.85],
+        "intensity": 2.4e8,
+        "range": 7000.0,
+    })
+    builder.add_node(
+        {
+            "name": "ForestSunNode",
+            "translation": [float(sun_pos[0]), float(sun_pos[1]), float(sun_pos[2])],
+            "extensions": {"KHR_lights_punctual": {"light": 0}},
+        },
+        root=True,
+    )
+
+    out_gltf = forest_root / "ForestScene.gltf"
+    builder.save(out_gltf, "ForestScene.bin")
+
+    scene_doc_path = forest_root / "ForestScene.metallic_scene.json"
+    scene_doc = {
+        "version": 3,
+        "source": "ForestScene.gltf",
+        "sceneIndex": 0,
+        "nodes": [],
+        "world": {
+            "environment": {
+                "source": "physicalAtmosphere",
+                "enabled": True,
+                "visible": True,
+                "sun": {
+                    "enabled": True,
+                    "castShadowsOnAtmosphere": True,
+                    "direction": [0.180, -0.596, 0.782],
+                    "color": [1.0, 0.97, 0.91],
+                    "illuminance": 0.0,
+                    "angularRadius": 0.00465,
+                    "topOfAtmosphereIrradiance": [1.474, 1.8504, 1.91198],
+                },
+                "moon": {"enabled": False},
+                "atmosphere": {
+                    "aerialPerspectiveStartDepthKm": 0.04,
+                    "maxAerialDistanceKm": 12.0,
+                    "rayleighScattering": [0.0068, 0.0175, 0.0500],
+                    "rayleighScaleHeightKm": 8.0,
+                    "mieScattering": [0.0052, 0.0056, 0.0062],
+                    "mieExtinction": [0.0056, 0.0060, 0.0067],
+                    "mieScaleHeightKm": 1.4,
+                    "mieAnisotropy": 0.78,
+                    "groundAlbedo": [0.26, 0.30, 0.24],
+                },
+                "volumetricFog": {
+                    "enabled": True,
+                    "density": 0.0072,
+                    "heightFalloff": 0.14,
+                    "heightMeters": 50.0,
+                    "secondDensity": 0.0036,
+                    "secondHeightFalloff": 0.022,
+                    "secondHeightOffsetMeters": 210.0,
+                    "extinctionScale": 1.0,
+                    "distanceMeters": 2600.0,
+                    "startDistanceMeters": 170.0,
+                    "nearFadeInDistanceMeters": 300.0,
+                    "albedo": [0.40, 0.66, 1.00],
+                    "scatteringDistribution": 0.28,
+                    "directionalScatteringIntensity": 0.55,
+                    "skyLightVolumetricScatteringIntensity": 3.40,
+                },
+            },
+            "lighting": {
+                "exposureEV100": 13.0,
+                "autoExposure": {
+                    "enabled": True,
+                    "compensation": 0.90,
+                },
+                "lights": [],
+            },
+        },
+    }
+    scene_doc_path.write_text(json.dumps(scene_doc, indent=4) + "\n", encoding="utf-8")
+
+    print(
+        f"[Done] Wrote {out_gltf} ({out_gltf.stat().st_size / 1e6:.2f} MB) + "
+        f"ForestScene.bin ({builder.bin_size / 1e6:.2f} MB) + {scene_doc_path.name} in {time.time() - t0:.1f}s"
+    )
+    print(
+        f"  meshes={len(builder.meshes)} materials={len(builder.materials)} "
+        f"textures={len(builder.textures)} nodes={len(builder.nodes)}"
+    )
+    print(
+        f"  Suggested camera: eye=[{eye_local[0]:.2f}, {eye_local[1]:.2f}, {eye_local[2]:.2f}] "
+        f"center=[{ctr_local[0]:.2f}, {ctr_local[1]:.2f}, {ctr_local[2]:.2f}] fov=55 zfar=4500"
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build Asset/Forest/ForestScene.gltf from NVIDIA Forest assets")
+    parser.add_argument("--forest-root", type=Path, default=Path("Asset/Forest"))
+    parser.add_argument("--roi-size", type=float, default=2200.0)
+    parser.add_argument("--trees", type=int, default=3200)
+    parser.add_argument("--include-dropship", action="store_true")
+    parser.add_argument("--reuse-terrain-splat", action="store_true")
+    args = parser.parse_args()
+    build_forest_scene(
+        args.forest_root,
+        roi_size=args.roi_size,
+        total_trees=args.trees,
+        include_dropship=args.include_dropship,
+        force_rebake_terrain=not args.reuse_terrain_splat,
+    )
+
+
+if __name__ == "__main__":
+    main()

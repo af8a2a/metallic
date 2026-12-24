@@ -198,6 +198,7 @@ void streamCooperativeMaskInstance(uint instanceIndex, uint lane, uint cooperati
     GPUDrivenStreamAssetPrimitive primitive = primitives[instance.primitiveIndex];
     if (primitive.lodTileOffset == 0xffffffffu) { return; }
     uint base = topology[params.lodInstanceOffsetsOffset + instanceIndex];
+    if (base == 0xffffffffu) { return; }
     uint sparse = base + primitive.groupCount * 2u;
     uint count = state[sparse];
     bool ready = state[header + 3u] != 0u;
@@ -260,6 +261,7 @@ void streamCooperativeEmitInstance(uint instanceIndex, uint lane, uint cooperati
     }
     if (state[header + 3u] == 0u || activeHeader[0].padding1 != 0u) { return; }
     uint base = topology[params.lodInstanceOffsetsOffset + instanceIndex];
+    if (base == 0xffffffffu) { return; }
     uint sparse = base + primitive.groupCount * 2u;
     uint count = state[sparse];
     uint outputStart = state[header + 1u];
@@ -338,6 +340,10 @@ void streamCooperativeFrontierInstance(uint instanceIndex, uint lane, uint coope
         return;
     }
     uint base = topology[params.lodInstanceOffsetsOffset + instanceIndex];
+    if (base == 0xffffffffu) {
+        if (lane < 4u) { state[header + lane] = 0u; }
+        return;
+    }
     uint sparse = base + primitive.groupCount * 2u;
     if (!streamSplitFrontierEnabled(params)) {
         uint previousCount = state[sparse];
@@ -626,6 +632,7 @@ void streamPersistentFrontierTiles(uint lane, uint cooperativeWidth,
         GPUDrivenStreamAssetPrimitive primitive = primitives[instance.primitiveIndex];
         uint header = instanceIndex * 4u;
         uint base = topology[params.lodInstanceOffsetsOffset + instanceIndex];
+        if (base == 0xffffffffu) { continue; }
         uint offset = primitive.lodTileOffset + 1u + tileNode * kStreamLodBvhNodeWords;
         uint tileCount = topology[offset + 9u];
         uint localRoots = 0u;
@@ -700,6 +707,10 @@ void streamPersistentFrontierCompact(uint lane, uint cooperativeWidth,
         GPUDrivenStreamAssetPrimitive primitive = primitives[instance.primitiveIndex];
         uint header = instanceIndex * 4u;
         uint base = topology[params.lodInstanceOffsetsOffset + instanceIndex];
+        if (base == 0xffffffffu) {
+            if (lane < 4u) { state[header + lane] = 0u; }
+            continue;
+        }
         uint sparse = base + primitive.groupCount * 2u;
         uint count = state[sparse];
         uint firstL0Tile = state[header + 1u];
@@ -922,6 +933,10 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
             return;
         }
         uint base = topology[params.lodInstanceOffsetsOffset + instanceIndex];
+        if (base == 0xffffffffu) {
+            if (lane < 4u) { state[header + lane] = 0u; }
+            return;
+        }
         uint sparse = base + primitive.groupCount * 2u;
         uint previousCount = state[sparse];
         GroupMemoryBarrierWithGroupSync();

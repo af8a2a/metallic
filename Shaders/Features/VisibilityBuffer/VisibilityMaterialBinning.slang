@@ -32,10 +32,28 @@ struct MaterialBinningParams
     uint programBinCount;
     RWBufferSpan<uint> tileSummaries;
     RWBufferSpan<uint> tilePixelBins;
+    RWBufferSpan<StreamVoxelVisibleBrick> voxelVisibleBricks;
 };
 
 uint materialClassFromRecord(uint recordIndex, MaterialBinningParams push)
 {
+    if (isStreamVoxelRecord(recordIndex)) {
+        uint vbIdx = streamVoxelVisibleBrickIndex(recordIndex);
+        if (vbIdx >= push.voxelVisibleBricks.length()) { return kMaterialClassBackground; }
+        uint shadingCount = push.shadingMaterials.length();
+        if (shadingCount == 0u) { return kMaterialClassBackground; }
+#if METALLIC_MATERIAL_BINNING_MODE == 2
+        return 1u;
+#elif METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4
+        uint sourceMaterial = push.voxelVisibleBricks[vbIdx].materialIndex;
+        sourceMaterial = sourceMaterial < shadingCount ? sourceMaterial : 0u;
+        return push.materialProgramBins.load(sourceMaterial);
+#else
+        uint sourceMaterial = push.voxelVisibleBricks[vbIdx].materialIndex;
+        sourceMaterial = sourceMaterial < shadingCount ? sourceMaterial : 0u;
+        return classifyDeferredMaterial(push.shadingMaterials[sourceMaterial]);
+#endif
+    }
     uint count = push.streamRecords.length();
     if (recordIndex >= count) { return kMaterialClassBackground; }
     VisibleClusterRecord record = unpackStreamVisibleRecord(push.streamRecords[recordIndex]);

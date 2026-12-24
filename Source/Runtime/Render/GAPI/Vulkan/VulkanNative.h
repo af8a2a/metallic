@@ -23,6 +23,8 @@ struct NativeDevice {
     bool shaderFloat64Enabled = false;
     bool shaderInt16Enabled = false;
     bool shaderInt64Enabled = false;
+    bool vulkanMemoryModelEnabled = false;
+    bool vulkanMemoryModelDeviceScopeEnabled = false;
     bool validationEnabled = false;
     bool synchronizationValidationEnabled = false;
     bool validationMessengerActive = false;

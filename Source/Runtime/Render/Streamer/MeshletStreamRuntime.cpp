@@ -500,7 +500,9 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         if (instance.primitiveIndex >= asset_.primitiveCount()) {
             continue;
         }
-        terminalInstanceCount += asset_.primitiveTerminalGroups(instance.primitiveIndex).size();
+        if ((instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) == 0u) {
+            terminalInstanceCount += asset_.primitiveTerminalGroups(instance.primitiveIndex).size();
+        }
         if (!consideredFallbackPrimitives.insert(instance.primitiveIndex).second) {
             continue;
         }
@@ -2117,6 +2119,8 @@ MeshletStreamRayTracingView MeshletStreamRuntime::rayTracingStreamView(bool hasG
     view.gpuSceneOpaqueClassified = gpuSceneInstanceHandle_.valid();
     view.hasTessellationSidecar = tessellation_ != nullptr;
     view.hasSkinningSidecar = clasSkinning_ != nullptr && streamSkinningView_.valid();
+    view.hasVoxelSidecar = streamVoxelView_.valid() ||
+        (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid());
     view.hasGroomInstance = hasGroomInstance;
     return view;
 }

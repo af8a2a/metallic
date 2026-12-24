@@ -1548,5 +1548,429 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamSkinningRTCLASAndPathTraceTest);
 
+float decodeSkinTestHalf(uint16_t h)
+{
+    const uint32_t sign = (uint32_t(h & 0x8000u)) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1fu;
+    const uint32_t mant = h & 0x03ffu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+            m &= 0x03ffu;
+            bits = sign | (uint32_t(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7f800000u | (mant << 13u);
+    } else {
+        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+void writeSubdividedShearSheetGltf(const std::filesystem::path& gltfPath, uint32_t gridN)
+{
+    using Json = nlohmann::json;
+    const uint32_t vCount = (gridN + 1u) * (gridN + 1u);
+    std::vector<float> pos; pos.reserve(vCount * 3u);
+    std::vector<float> nrm; nrm.reserve(vCount * 3u);
+    std::vector<float> tan; tan.reserve(vCount * 4u);
+    std::vector<float> uv;  uv.reserve(vCount * 2u);
+    for (uint32_t y = 0u; y <= gridN; ++y) {
+        const float fy = float(y) / float(gridN);
+        for (uint32_t x = 0u; x <= gridN; ++x) {
+            const float fx = float(x) / float(gridN);
+            pos.push_back((fx - 0.5f) * 2.4f);
+            pos.push_back((fy - 0.5f) * 2.4f);
+            pos.push_back(0.0f);
+            nrm.push_back(0.0f); nrm.push_back(0.0f); nrm.push_back(1.0f);
+            tan.push_back(1.0f); tan.push_back(0.0f); tan.push_back(0.0f); tan.push_back(1.0f);
+            uv.push_back(fx); uv.push_back(fy);
+        }
+    }
+    std::vector<uint32_t> idx; idx.reserve(size_t(gridN) * gridN * 6u);
+    for (uint32_t y = 0u; y < gridN; ++y) {
+        for (uint32_t x = 0u; x < gridN; ++x) {
+            const uint32_t i0 = y * (gridN + 1u) + x;
+            const uint32_t i1 = i0 + 1u;
+            const uint32_t i2 = i0 + (gridN + 1u);
+            const uint32_t i3 = i2 + 1u;
+            idx.push_back(i0); idx.push_back(i1); idx.push_back(i3);
+            idx.push_back(i0); idx.push_back(i3); idx.push_back(i2);
+        }
+    }
+
+    const auto binPath = gltfPath.parent_path() / (gltfPath.stem().string() + ".bin");
+    std::vector<uint8_t> bin;
+    auto append = [&](const void* ptr, size_t bytes) -> std::pair<uint32_t, uint32_t> {
+        while (bin.size() % 4u != 0u) { bin.push_back(0u); }
+        const uint32_t off = static_cast<uint32_t>(bin.size());
+        bin.resize(bin.size() + bytes);
+        std::memcpy(bin.data() + off, ptr, bytes);
+        return {off, static_cast<uint32_t>(bytes)};
+    };
+    const auto p = append(pos.data(), pos.size() * sizeof(float));
+    const auto n = append(nrm.data(), nrm.size() * sizeof(float));
+    const auto t = append(tan.data(), tan.size() * sizeof(float));
+    const auto u = append(uv.data(), uv.size() * sizeof(float));
+    const auto i = append(idx.data(), idx.size() * sizeof(uint32_t));
+    {
+        std::ofstream bout(binPath, std::ios::binary | std::ios::trunc);
+        bout.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+
+    const Json gltf = {
+        {"asset", {{"version", "2.0"}, {"generator", "Metallic Nanite Recompute Tangents Test"}}},
+        {"buffers", Json::array({{{"uri", binPath.filename().string()}, {"byteLength", bin.size()}}})},
+        {"bufferViews", Json::array({
+            {{"buffer", 0}, {"byteOffset", p.first}, {"byteLength", p.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", n.first}, {"byteLength", n.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", t.first}, {"byteLength", t.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", u.first}, {"byteLength", u.second}, {"target", 34962}},
+            {{"buffer", 0}, {"byteOffset", i.first}, {"byteLength", i.second}, {"target", 34963}},
+        })},
+        {"accessors", Json::array({
+            {{"bufferView", 0}, {"componentType", 5126}, {"count", vCount}, {"type", "VEC3"}, {"min", {-1.2, -1.2, 0.0}}, {"max", {1.2, 1.2, 0.0}}},
+            {{"bufferView", 1}, {"componentType", 5126}, {"count", vCount}, {"type", "VEC3"}},
+            {{"bufferView", 2}, {"componentType", 5126}, {"count", vCount}, {"type", "VEC4"}},
+            {{"bufferView", 3}, {"componentType", 5126}, {"count", vCount}, {"type", "VEC2"}},
+            {{"bufferView", 4}, {"componentType", 5125}, {"count", idx.size()}, {"type", "SCALAR"}},
+        })},
+        {"materials", Json::array({
+            {{"name", "GlossyDeformCloth"}, {"doubleSided", true}, {"pbrMetallicRoughness", {
+                {"baseColorFactor", {0.75, 0.72, 0.70, 1.0}}, {"metallicFactor", 0.15}, {"roughnessFactor", 0.25}}}},
+        })},
+        {"meshes", Json::array({
+            {{"name", "ShearSheet"}, {"primitives", Json::array({{{"attributes", {
+                {"POSITION", 0}, {"NORMAL", 1}, {"TANGENT", 2}, {"TEXCOORD_0", 3}}}, {"indices", 4}, {"material", 0}}})}},
+        })},
+        {"cameras", Json::array({{{"name", "Cam"}, {"type", "perspective"}, {"perspective", {{"yfov", 0.7853981633974483}, {"znear", 0.05}, {"zfar", 100.0}}}}})},
+        {"nodes", Json::array({
+            {{"name", "Sheet"}, {"mesh", 0}},
+            {{"name", "Cam"}, {"camera", 0}, {"translation", {0.0, 0.0, 3.8}}},
+        })},
+        {"scenes", Json::array({{{"nodes", {0, 1}}}})},
+        {"scene", 0},
+    };
+    std::ofstream out(gltfPath, std::ios::trunc);
+    out << gltf.dump(2) << '\n';
+}
+
+// ============================================================================
+// Option 5: UE6 Nanite Recompute Tangents (64-bit Atomic Weld Hash + Relative/Absolute)
+// ============================================================================
+// Verifies visible-only cluster allocation, closed-fan local LDS finalization,
+// 64-bit atomic Weld Hash cross-cluster boundary welding, Relative Rodrigues A->B
+// normal recovery under severe non-uniform shear (42 deg tilt where linear skinning
+// leaves normal frozen at (0,0,1)), Absolute mode parity, and clean disable restore.
+class StreamSkinningRecomputeTangentsWeldedTest final : public RHITest
+{
+public:
+    StreamSkinningRecomputeTangentsWeldedTest()
+    {
+        name = "stream_skinning_recompute_tangents_welded";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 192u;
+        constexpr uint32_t kHeight = 192u;
+        constexpr uint32_t kGridN = 24u; // 1152 triangles across multiple meshlet clusters
+
+        const auto testDir = context.outputDirectory / "stream_skinning_recompute_tangents";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "ShearSheet24.gltf";
+        writeSubdividedShearSheetGltf(gltfPath, kGridN);
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 0.0, 3.8}},
+            {"center", {0.0, 0.0, 0.0}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 45.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 100.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()}, {"camera", camera},
+                {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                {"enableClusterRtx", false}, {"enableClas", false}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()}, {"bsdf", "openpbr"},
+                {"outputLinear", true}, {"samples", 1}, {"materialBinning", true},
+                {"exportLumenReceivers", true}, {"debugDisableShadows", true}, {"debugView", "final"}}) ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.markOutput("Deferred.color") ||
+            !graph.markOutput("Deferred.lumenNormal")) {
+            return RHITestResult::fail("Failed to construct Recompute Tangents render graph");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {0.25f, -0.70f, -0.66f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 6.0f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize preview renderer");
+        }
+
+        // Prime runtime & load meshlet stream asset.
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("Recompute Tangents prime render failed: " + preview.lastLog());
+        }
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamer || !streamRuntime) {
+            return RHITestResult::fail("Missing StreamerSubsystem or active MeshletStreamRuntime");
+        }
+
+        // Assign 100% weight to Bone 0 across all vertices of all resident pages.
+        const auto& asset = streamRuntime->asset();
+        std::vector<uint32_t> skinPageTable(asset.pageCount(), UINT32_MAX);
+        std::vector<StreamSkinningVertexWeight> skinWeights;
+        for (uint32_t p = 0u; p < asset.pageCount(); ++p) {
+            const uint32_t vCount = asset.pages()[p].vertexCount;
+            if (vCount == 0u) { continue; }
+            skinPageTable[p] = static_cast<uint32_t>(skinWeights.size());
+            const uint16_t joints[4]{0u, 0u, 0u, 0u};
+            const float weights[4]{1.0f, 0.0f, 0.0f, 0.0f};
+            const StreamSkinningVertexWeight w = packStreamSkinningWeight(joints, weights);
+            skinWeights.insert(skinWeights.end(), vCount, w);
+        }
+
+        StreamSkinningRuntime skinning;
+        std::string skinLog;
+        if (auto r = skinning.initialize(*preview.device(), 4u, 8u, skinLog); !r) {
+            return RHITestResult::fail("StreamSkinningRuntime::initialize failed: " + skinLog);
+        }
+        if (auto r = skinning.setPageWeights(*preview.device(), asset.pageCount(), skinPageTable, skinWeights, skinLog); !r) {
+            return RHITestResult::fail("StreamSkinningRuntime::setPageWeights failed: " + skinLog);
+        }
+
+        // Pure shear matrix: x'=x, y'=y, z'=z + 0.90*y.
+        // Geometrically tilts the Z-facing sheet so its true normal becomes normalize(0, -0.90, 1.0) = (0, -0.669, 0.743),
+        // while linear LBS normal multiply M*(0,0,1) stays stuck at (0,0,1) (42 deg error!).
+        const float r0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+        const float r1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+        const float r2[4]{0.0f, 0.90f, 1.0f, 0.0f};
+        const std::array<StreamSkinningBone, 1> shearBones{packStreamSkinningBone(r0, r1, r2)};
+
+        auto readAvgNormal = [&](float& outAvgY, float& outAvgZ, size_t& outCount, std::string& err) -> bool {
+            std::vector<std::byte> raw;
+            Format fmt = Format::Unknown;
+            auto r = preview.readbackOutput("Deferred.lumenNormal", raw, &fmt);
+            if (!r || fmt != Format::RGBA16Sfloat || (raw.size() % 8u) != 0u) {
+                err = "Deferred.lumenNormal readback failed";
+                return false;
+            }
+            const auto* h = reinterpret_cast<const uint16_t*>(raw.data());
+            const size_t pxCount = raw.size() / 8u;
+            double sumY = 0.0, sumZ = 0.0;
+            size_t cnt = 0u;
+            // Sample interior region covering multiple meshlet clusters and seams.
+            for (uint32_t y = kHeight / 4u; y < (3u * kHeight) / 4u; ++y) {
+                for (uint32_t x = kWidth / 4u; x < (3u * kWidth) / 4u; ++x) {
+                    const size_t idx = size_t(y) * kWidth + x;
+                    if (idx >= pxCount) { continue; }
+                    const float nx = decodeSkinTestHalf(h[idx * 4u + 0u]);
+                    const float ny = decodeSkinTestHalf(h[idx * 4u + 1u]);
+                    const float nz = decodeSkinTestHalf(h[idx * 4u + 2u]);
+                    const float len2 = nx * nx + ny * ny + nz * nz;
+                    if (std::isfinite(len2) && len2 > 0.25f) {
+                        sumY += double(ny);
+                        sumZ += double(nz);
+                        ++cnt;
+                    }
+                }
+            }
+            outCount = cnt;
+            outAvgY = cnt > 0u ? float(sumY / double(cnt)) : 0.0f;
+            outAvgZ = cnt > 0u ? float(sumZ / double(cnt)) : 0.0f;
+            return cnt > 200u;
+        };
+
+        auto readRecomputeState = [&](std::array<uint32_t, METALLIC_STREAM_RECOMPUTE_STATE_WORDS>& outState) -> bool {
+            Buffer* stateBuf = streamRuntime->recomputeTangentsStateBuffer();
+            if (stateBuf == nullptr) { return false; }
+            auto* device = preview.device();
+            Queue* q = device ? device->getQueue(QueueType::Graphics) : nullptr;
+            if (!device || !q) { return false; }
+            auto rb = device->createBuffer({
+                .size = sizeof(outState),
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback,
+            });
+            auto pool = device->createCommandPool(*q);
+            if (!pool) { return false; }
+            auto cmdRes = (*pool)->createCommandBuffer();
+            if (!rb || !cmdRes) { return false; }
+            CommandBuffer& cmd = **cmdRes;
+            if (!cmd.begin()) { return false; }
+            auto src = stateBuf->slice({0u, sizeof(outState)});
+            auto dst = (*rb)->slice({0u, sizeof(outState)});
+            if (!src || !dst) { return false; }
+            if (!cmd.copyBuffer(*src, *dst)) { return false; }
+            if (!cmd.end()) { return false; }
+            CommandBuffer* cmds[] = {&cmd};
+            if (!q->submit({.commandBuffers = cmds})) { return false; }
+            if (!q->waitIdle()) { return false; }
+            (*rb)->invalidate();
+            void* mapped = (*rb)->map();
+            if (!mapped) { return false; }
+            std::memcpy(outState.data(), mapped, sizeof(outState));
+            (*rb)->unmap();
+            return true;
+        };
+
+        // Frame 0: Shear skinning WITH Recompute Tangents OFF -> LBS normal stays frozen near (0, 0, 1).
+        skinning.beginFrame(true);
+        if (!skinning.setInstanceBones(0u, 0u, shearBones, false, 1.8f) ||
+            !skinning.setInstanceRecomputeTangents(0u, false, false) ||
+            !skinning.upload(skinLog)) {
+            return RHITestResult::fail("Skinning upload (Recompute OFF) failed: " + skinLog);
+        }
+        streamer->setSceneStreamSkinningView(&document, skinning.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("Recompute OFF render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> offColor = preview.pixels();
+        float offY = 0.0f, offZ = 0.0f;
+        size_t offCnt = 0u;
+        std::string nErr;
+        if (!readAvgNormal(offY, offZ, offCnt, nErr)) {
+            return RHITestResult::fail("Off normal readback failed: " + nErr);
+        }
+        if (std::fabs(offY) > 0.08f || offZ < 0.92f) {
+            return RHITestResult::fail("Expected linearly-skinned shear normal near (0,0,1), got avgY=" +
+                std::to_string(offY) + " avgZ=" + std::to_string(offZ));
+        }
+
+        // Frame 1: UE6 Recompute Tangents ON (Relative Mode) -> welds clusters via 64-bit Weld Hash & fixes 42 deg normal!
+        skinning.beginFrame(false);
+        if (!skinning.setInstanceBones(0u, 0u, shearBones, false, 1.8f) ||
+            !skinning.setInstanceRecomputeTangents(0u, true, false) ||
+            !skinning.upload(skinLog)) {
+            return RHITestResult::fail("Skinning upload (Recompute Relative) failed: " + skinLog);
+        }
+        streamer->setSceneStreamSkinningView(&document, skinning.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("Recompute Relative render failed: " + preview.lastLog());
+        }
+        float relY = 0.0f, relZ = 0.0f;
+        size_t relCnt = 0u;
+        if (!readAvgNormal(relY, relZ, relCnt, nErr)) {
+            return RHITestResult::fail("Relative normal readback failed: " + nErr);
+        }
+        std::array<uint32_t, METALLIC_STREAM_RECOMPUTE_STATE_WORDS> relState{};
+        if (!readRecomputeState(relState)) {
+            return RHITestResult::fail("Failed to readback StreamRecomputeTangents state buffer");
+        }
+        const uint32_t clusters = relState[METALLIC_STREAM_RECOMPUTE_STATE_CLUSTER_COUNTER];
+        const uint32_t finalLocal = relState[METALLIC_STREAM_RECOMPUTE_STATE_FINAL_LOCAL];
+        const uint32_t weldPending = relState[METALLIC_STREAM_RECOMPUTE_STATE_WELD_PENDING];
+        const uint32_t weldResolved = relState[METALLIC_STREAM_RECOMPUTE_STATE_WELD_RESOLVED];
+        const uint32_t weldFailed = relState[METALLIC_STREAM_RECOMPUTE_STATE_WELD_INSERT_FAILED];
+        const uint32_t failed = relState[METALLIC_STREAM_RECOMPUTE_STATE_FAILED];
+        const uint32_t overflow = relState[METALLIC_STREAM_RECOMPUTE_STATE_OVERFLOW_COUNTER];
+
+        // True geometric normal of z' = z + 0.90*y is (0, -0.669, 0.743).
+        if (clusters < 4u || finalLocal == 0u || weldPending == 0u ||
+            weldResolved != weldPending || weldFailed != 0u || failed != 0u || overflow != 0u) {
+            return RHITestResult::fail("Unexpected Recompute Tangents GPU weld stats: clusters=" +
+                std::to_string(clusters) + " finalLocal=" + std::to_string(finalLocal) +
+                " weldPending=" + std::to_string(weldPending) + " weldResolved=" + std::to_string(weldResolved) +
+                " weldFailed=" + std::to_string(weldFailed) + " failed=" + std::to_string(failed) +
+                " overflow=" + std::to_string(overflow));
+        }
+        if (std::fabs(relY - (-0.669f)) > 0.06f || std::fabs(relZ - 0.743f) > 0.06f) {
+            return RHITestResult::fail("Recompute Tangents (Relative) normal mismatch vs true sheared normal (0,-0.669,0.743): got avgY=" +
+                std::to_string(relY) + " avgZ=" + std::to_string(relZ));
+        }
+
+        // Frame 2: UE6 Recompute Tangents ON (Absolute Mode) -> matches true sheared normal cleanly!
+        skinning.beginFrame(false);
+        if (!skinning.setInstanceBones(0u, 0u, shearBones, false, 1.8f) ||
+            !skinning.setInstanceRecomputeTangents(0u, true, true) ||
+            !skinning.upload(skinLog)) {
+            return RHITestResult::fail("Skinning upload (Recompute Absolute) failed: " + skinLog);
+        }
+        streamer->setSceneStreamSkinningView(&document, skinning.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("Recompute Absolute render failed: " + preview.lastLog());
+        }
+        float absY = 0.0f, absZ = 0.0f;
+        size_t absCnt = 0u;
+        if (!readAvgNormal(absY, absZ, absCnt, nErr)) {
+            return RHITestResult::fail("Absolute normal readback failed: " + nErr);
+        }
+        if (std::fabs(absY - (-0.669f)) > 0.06f || std::fabs(absZ - 0.743f) > 0.06f) {
+            return RHITestResult::fail("Recompute Tangents (Absolute) normal mismatch vs true sheared normal (0,-0.669,0.743): got avgY=" +
+                std::to_string(absY) + " avgZ=" + std::to_string(absZ));
+        }
+
+        // Frame 3: Disable Recompute Tangents -> bit-exact restore to Frame 0 output!
+        skinning.beginFrame(false);
+        if (!skinning.setInstanceBones(0u, 0u, shearBones, false, 1.8f) ||
+            !skinning.setInstanceRecomputeTangents(0u, false, false) ||
+            !skinning.upload(skinLog)) {
+            return RHITestResult::fail("Skinning upload (Recompute Disable) failed: " + skinLog);
+        }
+        streamer->setSceneStreamSkinningView(&document, skinning.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("Recompute post-disable render failed: " + preview.lastLog());
+        }
+        const size_t restoreDiff = countDifferentPixels(offColor, preview.pixels(), 0);
+        if (restoreDiff != 0u) {
+            return RHITestResult::fail("Disabling Recompute Tangents did not restore Frame 0 output cleanly: restoreDiff=" +
+                std::to_string(restoreDiff));
+        }
+
+        return RHITestResult::pass(
+            "UE6 Nanite Recompute Tangents verified (64-bit Weld Hash + Relative/Absolute): clusters=" +
+            std::to_string(clusters) + " closedLocal=" + std::to_string(finalLocal) +
+            " welded=" + std::to_string(weldResolved) + "/" + std::to_string(weldPending) +
+            " offN=(0," + std::to_string(offY) + "," + std::to_string(offZ) + ")" +
+            " relN=(0," + std::to_string(relY) + "," + std::to_string(relZ) + ")" +
+            " absN=(0," + std::to_string(absY) + "," + std::to_string(absZ) + ") restoreDiff=0");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamSkinningRecomputeTangentsWeldedTest);
+
 } // namespace
 } // namespace metallic::tests

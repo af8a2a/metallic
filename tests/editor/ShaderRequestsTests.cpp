@@ -2304,7 +2304,7 @@ TEST(TerrainVirtualTextureJobs, WorkerPartitionsMatchSerialEviction)
 
 TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderRequests)
 {
-    static_assert(sizeof(SceneRealtimeResourceParameters) == 576);
+    static_assert(sizeof(SceneRealtimeResourceParameters) == 624);
     static_assert(offsetof(SceneRealtimeResourceParameters, atmosphereWorldShadowFaces) == 452);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTTable) == 456);
     static_assert(offsetof(SceneRealtimeResourceParameters, terrainVTHeightfield) == 460);
@@ -2324,6 +2324,15 @@ TEST(ShaderRequests, TerrainVirtualTextureUsesOnlyDeterministicDeferredShaderReq
     static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinBones) == 564);
     static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinWeights) == 568);
     static_assert(offsetof(SceneRealtimeResourceParameters, streamSkinPageTable) == 572);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamAssemblyTransforms) == 576);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelVisibleBricks) == 580);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelClusters) == 584);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelBricks) == 588);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelAttributes) == 592);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelInstances) == 596);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelDynamicInstances) == 600);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamRecomputeClusterOffsets) == 604);
+    static_assert(offsetof(SceneRealtimeResourceParameters, streamRecomputeNormals) == 608);
 
     const SceneShaderOptions base;
     auto vt = base;

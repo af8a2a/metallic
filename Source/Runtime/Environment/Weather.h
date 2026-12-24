@@ -17,6 +17,11 @@ namespace metallic::environment {
 inline constexpr float kMinCloudLayoutKm = 0.01f;
 inline constexpr float kMaxCloudLayoutKm = 1e5f;
 
+enum class CloudShadingModel : uint32_t {
+    Analytical = 0u,
+    Neural = 1u,
+};
+
 struct VoxelCloudBounds {
     float3 minimumMetres;
     float3 maximumMetres;
@@ -51,6 +56,8 @@ struct WeatherState {
     float2 windDirection{1.0f, 0.0f}; // Horizontal ENU X/Z; normalized on evaluation.
     uint32_t noiseSeed = 0;
     std::optional<VoxelCloudBounds> voxelCloud; // Local density volume in world metres.
+    CloudShadingModel cloudShadingModel = CloudShadingModel::Analytical;
+    uint32_t cloudNeuralProfile = 1u; // 0=Performance, 1=Balanced, 2=Quality.
 
     bool operator==(const WeatherState& other) const
     {
@@ -65,7 +72,9 @@ struct WeatherState {
             aerosolDensity == other.aerosolDensity && humidity == other.humidity &&
             precipitation == other.precipitation && windSpeed == other.windSpeed &&
             windDirection.x == other.windDirection.x && windDirection.y == other.windDirection.y &&
-            noiseSeed == other.noiseSeed && voxelCloud == other.voxelCloud;
+            noiseSeed == other.noiseSeed && voxelCloud == other.voxelCloud &&
+            cloudShadingModel == other.cloudShadingModel &&
+            cloudNeuralProfile == other.cloudNeuralProfile;
     }
 };
 
@@ -84,7 +93,10 @@ inline bool validWeatherState(const WeatherState& weather)
     const auto range = [](float value, float low, float high) {
         return std::isfinite(value) && value >= low && value <= high;
     };
-    return range(weather.cloudCoverage, 0.0f, 1.0f) && range(weather.cloudDensity, 0.0f, 100.0f) &&
+    return (weather.cloudShadingModel == CloudShadingModel::Analytical ||
+            weather.cloudShadingModel == CloudShadingModel::Neural) &&
+        weather.cloudNeuralProfile <= 2u &&
+        range(weather.cloudCoverage, 0.0f, 1.0f) && range(weather.cloudDensity, 0.0f, 100.0f) &&
         range(weather.cloudBaseAltitudeKm, 0.0f, 1e5f) && range(weather.cloudTopAltitudeKm, 0.0f, 1e5f) &&
         weather.cloudTopAltitudeKm > weather.cloudBaseAltitudeKm &&
         range(weather.cloudPatternWorldSizeKm, kMinCloudLayoutKm, kMaxCloudLayoutKm) &&

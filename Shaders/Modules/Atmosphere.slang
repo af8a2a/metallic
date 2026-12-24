@@ -232,10 +232,51 @@ public struct UnshadowedAtmosphere : IAtmosphereLightShadow
     [mutating] public void selectLight(uint slot, float3 direction, float startDepthKm) {}
     public float visibility(float rayDistanceKm) { return 1.0; }
 };
-public SpectralSegment integrateSpectral<TShadow : IAtmosphereLightShadow>(GPUAtmosphereParameters p, Texture2D<float4> transmittance,
+public interface IAtmosphereCloudShading
+{
+    public static const bool kUsesCustomCloudIntegrator;
+    [mutating] public void beginRay(GPUAtmosphereParameters p, float3 direction, float4 cloudRanges, uint sourceSlot);
+    public void shadeCloudStep(
+        GPUAtmosphereParameters p,
+        float3 pointKm,
+        float3 direction,
+        float3 sourceDirection,
+        float3 sourceIrradiance,
+        float visibility,
+        float cloudExtinctionPerMeter,
+        float stepMeters,
+        float cloudRegionSpanKm,
+        float3 gasExtinctionPerKm,
+        float3 gasSourcePerKm,
+        uint sourceSlot,
+        inout float3 radiance,
+        inout float3 transmittance);
+};
+public struct AnalyticalAtmosphereCloudShading : IAtmosphereCloudShading
+{
+    public static const bool kUsesCustomCloudIntegrator = false;
+    [mutating] public void beginRay(GPUAtmosphereParameters p, float3 direction, float4 cloudRanges, uint sourceSlot) {}
+    public void shadeCloudStep(
+        GPUAtmosphereParameters p,
+        float3 pointKm,
+        float3 direction,
+        float3 sourceDirection,
+        float3 sourceIrradiance,
+        float visibility,
+        float cloudExtinctionPerMeter,
+        float stepMeters,
+        float cloudRegionSpanKm,
+        float3 gasExtinctionPerKm,
+        float3 gasSourcePerKm,
+        uint sourceSlot,
+        inout float3 radiance,
+        inout float3 transmittance) {}
+};
+public SpectralSegment integrateSpectral<TShadow : IAtmosphereLightShadow, TCloudShading : IAtmosphereCloudShading>(
+    GPUAtmosphereParameters p, Texture2D<float4> transmittance,
     Texture2D<float4> multiScattering, float3 position, float3 direction, float distance,
     float3 sourceDirection, float3 sourceIrradiance, bool isotropic, bool useMultiple, bool groundBounce, TShadow shadow,
-    bool includeViewCloudMedium = true, uint sourceSlot = 0u)
+    TCloudShading cloudShading, bool includeViewCloudMedium = true, uint sourceSlot = 0u)
 {
     SpectralSegment result;
     result.radiance = float3(0.0); result.transmittance = float3(1.0); result.scatteringResponse = float3(0.0);
@@ -248,10 +289,14 @@ public SpectralSegment integrateSpectral<TShadow : IAtmosphereLightShadow>(GPUAt
     float4 cloudRanges = cloud && includeViewCloudMedium ? Metallic.Clouds::intervals(p, position, direction, end) : float4(-1.0);
     float3 cloudPhase = 0.0, cloudIlluminance = 0.0, cloudAmbient = 0.0;
     if (cloudRanges.x >= 0.0) {
-        cloudPhase = Metallic.Clouds::cloudPhaseOrders(dot(direction, sourceDirection), p.cloudOptics.z);
-        cloudIlluminance = cloudAtmosphereLightIlluminanceOnGround(p, sourceSlot);
-        // Solar and lunar radiance are integrated separately. The distant sky illuminates order zero once per ray.
-        if (sourceSlot == 0u) { cloudAmbient = cloudDistantSkyLuminance(p) * Metallic.Clouds::kCloudMaterialAmbientOcclusion; }
+        if (TCloudShading.kUsesCustomCloudIntegrator) {
+            cloudShading.beginRay(p, direction, cloudRanges, sourceSlot);
+        } else {
+            cloudPhase = Metallic.Clouds::cloudPhaseOrders(dot(direction, sourceDirection), p.cloudOptics.z);
+            cloudIlluminance = cloudAtmosphereLightIlluminanceOnGround(p, sourceSlot);
+            // Solar and lunar radiance are integrated separately. The distant sky illuminates order zero once per ray.
+            if (sourceSlot == 0u) { cloudAmbient = cloudDistantSkyLuminance(p) * Metallic.Clouds::kCloudMaterialAmbientOcclusion; }
+        }
     }
     float boundaries[6] = {begin, end, end, end, end, end};
     uint regions = 1u;
@@ -298,24 +343,32 @@ public SpectralSegment integrateSpectral<TShadow : IAtmosphereLightShadow>(GPUAt
             if (useMultiple) { source += sampleMulti(p, multiScattering, point, sourceDirection) * scattered; }
             result.scatteringResponse += result.transmittance * integral * (scattered + cloudScattering);
             if (cloudExtinctionPerMeter > 0.0) {
-                float3 cloudDirect = cloudIlluminance * visibility;
-                float3 shadowT = cloudScattering > 0.0 && any(cloudDirect > 0.0) ?
-                    Metallic.Clouds::cloudShadowTransmittanceOrders(p, point, sourceDirection, Metallic.Clouds::kCloudShadowSampleCount) : 0.0;
-                float3 extinctionOrders = Metallic.Clouds::cloudExtinctionOrders(cloudExtinctionPerMeter);
-                float3 scatteringOrders = Metallic.Clouds::cloudScatteringOrders(p.cloudOptics.y, cloudExtinctionPerMeter);
-                // Both media occupy this segment. Integrate each cloud order through gas plus its own
-                // extinction. Order zero also carries the gas source and advances view transmittance.
-                [unroll]
-                for (int ms = 2; ms >= 0; --ms) {
-                    float3 incident = shadowT[ms] * cloudDirect * cloudPhase[ms];
-                    if (ms == 0) { incident += cloudAmbient; }
-                    float3 inScattering = incident * scatteringOrders[ms];
-                    if (ms == 0) { inScattering += source * sourceIrradiance * 0.001; }
-                    float3 stepT;
-                    float3 luminance = Metallic.Clouds::integrateCloudScattering(medium.extinction * 0.001 + extinctionOrders[ms],
-                        inScattering, (t1 - t0) * 1000.0, stepT);
-                    result.radiance += result.transmittance * luminance;
-                    if (ms == 0) { result.transmittance *= stepT; }
+                if (TCloudShading.kUsesCustomCloudIntegrator) {
+                    cloudShading.shadeCloudStep(
+                        p, point, direction, sourceDirection, sourceIrradiance, visibility,
+                        cloudExtinctionPerMeter, (t1 - t0) * 1000.0, regionEnd - regionBegin,
+                        medium.extinction, source * sourceIrradiance, sourceSlot,
+                        result.radiance, result.transmittance);
+                } else {
+                    float3 cloudDirect = cloudIlluminance * visibility;
+                    float3 shadowT = cloudScattering > 0.0 && any(cloudDirect > 0.0) ?
+                        Metallic.Clouds::cloudShadowTransmittanceOrders(p, point, sourceDirection, Metallic.Clouds::kCloudShadowSampleCount) : 0.0;
+                    float3 extinctionOrders = Metallic.Clouds::cloudExtinctionOrders(cloudExtinctionPerMeter);
+                    float3 scatteringOrders = Metallic.Clouds::cloudScatteringOrders(p.cloudOptics.y, cloudExtinctionPerMeter);
+                    // Both media occupy this segment. Integrate each cloud order through gas plus its own
+                    // extinction. Order zero also carries the gas source and advances view transmittance.
+                    [unroll]
+                    for (int ms = 2; ms >= 0; --ms) {
+                        float3 incident = shadowT[ms] * cloudDirect * cloudPhase[ms];
+                        if (ms == 0) { incident += cloudAmbient; }
+                        float3 inScattering = incident * scatteringOrders[ms];
+                        if (ms == 0) { inScattering += source * sourceIrradiance * 0.001; }
+                        float3 stepT;
+                        float3 luminance = Metallic.Clouds::integrateCloudScattering(medium.extinction * 0.001 + extinctionOrders[ms],
+                            inScattering, (t1 - t0) * 1000.0, stepT);
+                        result.radiance += result.transmittance * luminance;
+                        if (ms == 0) { result.transmittance *= stepT; }
+                    }
                 }
             } else {
                 result.radiance += result.transmittance * integral * source * sourceIrradiance;
@@ -337,9 +390,19 @@ public SpectralSegment integrateSpectral<TShadow : IAtmosphereLightShadow>(GPUAt
     }
     return result;
 }
-public SpectralSegment integrateEnvironment<TShadow : IAtmosphereLightShadow>(GPUAtmosphereParameters p, Texture2D<float4> transmittance,
+public SpectralSegment integrateSpectral<TShadow : IAtmosphereLightShadow>(GPUAtmosphereParameters p, Texture2D<float4> transmittance,
+    Texture2D<float4> multiScattering, float3 position, float3 direction, float distance,
+    float3 sourceDirection, float3 sourceIrradiance, bool isotropic, bool useMultiple, bool groundBounce, TShadow shadow,
+    bool includeViewCloudMedium = true, uint sourceSlot = 0u)
+{
+    return integrateSpectral(p, transmittance, multiScattering, position, direction, distance,
+        sourceDirection, sourceIrradiance, isotropic, useMultiple, groundBounce, shadow,
+        AnalyticalAtmosphereCloudShading(), includeViewCloudMedium, sourceSlot);
+}
+public SpectralSegment integrateEnvironment<TShadow : IAtmosphereLightShadow, TCloudShading : IAtmosphereCloudShading>(
+    GPUAtmosphereParameters p, Texture2D<float4> transmittance,
     Texture2D<float4> multiScattering, float3 position, float3 direction, float distance, bool groundBounce, TShadow shadow,
-    float startDepthKm, bool includeViewCloudMedium = true)
+    TCloudShading cloudShading, float startDepthKm, bool includeViewCloudMedium = true)
 {
     SpectralSegment result;
     result.radiance = float3(0.0);
@@ -352,11 +415,18 @@ public SpectralSegment integrateEnvironment<TShadow : IAtmosphereLightShadow>(GP
         if (slot == 1u && (irr.w <= 0.0 || all(irr.xyz <= 0.0))) { break; }
         shadow.selectLight(slot, direction, startDepthKm);
         SpectralSegment seg = integrateSpectral(p, transmittance, multiScattering, position, direction, distance,
-            dir.xyz, irr.xyz * irr.w, false, true, groundBounce, shadow, includeViewCloudMedium, slot);
+            dir.xyz, irr.xyz * irr.w, false, true, groundBounce, shadow, cloudShading, includeViewCloudMedium, slot);
         if (slot == 0u) { result = seg; }
         else { result.radiance += seg.radiance; }
     }
     return result;
+}
+public SpectralSegment integrateEnvironment<TShadow : IAtmosphereLightShadow>(GPUAtmosphereParameters p, Texture2D<float4> transmittance,
+    Texture2D<float4> multiScattering, float3 position, float3 direction, float distance, bool groundBounce, TShadow shadow,
+    float startDepthKm, bool includeViewCloudMedium = true)
+{
+    return integrateEnvironment(p, transmittance, multiScattering, position, direction, distance, groundBounce, shadow,
+        AnalyticalAtmosphereCloudShading(), startDepthKm, includeViewCloudMedium);
 }
 public SpectralSegment integrateEnvironment(GPUAtmosphereParameters p, Texture2D<float4> transmittance,
     Texture2D<float4> multiScattering, float3 position, float3 direction, float distance, bool groundBounce)

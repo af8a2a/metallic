@@ -7,6 +7,8 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/StaticTextureUpload.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
+#include "Runtime/Render/Environment/CloudNeuralResources.h"
+#include "Runtime/Render/Environment/VolumetricCloudViewParameters.h"
 #include "Runtime/Render/GAPI/TextureFormat.h"
 
 #include <algorithm>
@@ -16,6 +18,8 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #ifndef PROJECT_SOURCE_DIR
@@ -326,6 +330,11 @@ GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::Environm
         p.voxelCloudMinKm = movingCornerKm(bounds.minimumMetres, 1.0f);
         p.voxelCloudMaxKm = movingCornerKm(bounds.maximumMetres, 0.0f);
     }
+    const bool activeClouds = weather.cloudEnabled && weather.cloudCoverage > 0.0f &&
+        weather.cloudDensity > 0.0f && weather.cloudExtinctionPerKm > 0.0f;
+    const uint32_t neuralFlags = (activeClouds && weather.cloudShadingModel == environment::CloudShadingModel::Neural)
+        ? (1u | ((weather.cloudNeuralProfile & 3u) << 1u)) : 0u;
+    p.voxelCloudMaxKm[3] = std::bit_cast<float>(neuralFlags);
     const auto wind = environment::normalizedWeatherWindDirection(weather);
     // The two material noise layers move by integer UV periods when the wind
     // displacement wraps by eight layouts. Reduce before narrowing.
@@ -432,10 +441,145 @@ std::array<float, 3> atmosphereSpectrumToWorkingColor(std::array<float, 3> spect
     return {result.x, result.y, result.z};
 }
 
+uint64_t neuralSkyViewKernelKey(bool shadowed, uint32_t hiddenDim, uint32_t hiddenLayerCount, bool coopVec)
+{
+    return (uint64_t(shadowed ? 1u : 0u) << 24u) |
+        (uint64_t(coopVec ? 1u : 0u) << 16u) |
+        (uint64_t(hiddenLayerCount & 0xFFu) << 8u) |
+        uint64_t(hiddenDim & 0xFFu);
+}
+
+Result<ComputeKernel> compileNeuralSkyViewKernel(
+    Device& device,
+    bool shadowed,
+    uint32_t hiddenDim,
+    uint32_t hiddenLayerCount,
+    bool coopVec,
+    std::string& log)
+{
+    const std::string hiddenDimStr = std::to_string(hiddenDim);
+    const std::string hiddenLayersStr = std::to_string(hiddenLayerCount);
+    const std::array<SlangMacroDefine, 4> defines{{
+        {"METALLIC_SKYVIEW_CLOUD_NEURAL", "1"},
+        {"METALLIC_CLOUD_NEURAL_COOPVEC", coopVec ? "1" : "0"},
+        {"METALLIC_CLOUD_NEURAL_HIDDEN_DIM", hiddenDimStr.c_str()},
+        {"METALLIC_CLOUD_NEURAL_HIDDEN_LAYERS", hiddenLayersStr.c_str()},
+    }};
+    static constexpr std::array<const char*, 1> kCoopVecCapabilities{"spvCooperativeVectorNV"};
+    const std::span<const char* const> capabilities = coopVec
+        ? std::span<const char* const>(kCoopVecCapabilities)
+        : std::span<const char* const>{};
+    const char* entry = shadowed ? "shadowedSkyViewMain" : "skyViewMain";
+    const char* debugName = shadowed
+        ? (coopVec ? "SkyViewShadowedNeuralCoopVec" : "SkyViewShadowedNeuralPortable")
+        : (coopVec ? "SkyViewNeuralCoopVec" : "SkyViewNeuralPortable");
+    ComputeKernel kernel;
+    auto result = ShaderRegistry::instance().getComputeKernel(
+        device,
+        SlangShaderDesc{
+            .moduleName = "Features/Environment/SkyView",
+            .entryPointName = entry,
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+            .capabilities = capabilities,
+            .macroDefines = defines,
+        },
+        ComputeKernelDesc{
+            .parameters = parameterAbi<AtmospherePrecomputeParams>(kAtmospherePrecomputeABI, ParameterTransport::InlinePush),
+            .debugName = debugName,
+        },
+        kernel,
+        log);
+    if (!result) { return makeError(result.error()); }
+    return kernel;
+}
+
+struct NeuralSkyViewKernelDeviceCache {
+    std::mutex mutex;
+    std::unordered_map<uint64_t, ComputeKernel> kernels;
+};
+
+Result<ComputeKernel> atmosphereNeuralSkyViewKernel(
+    Device& device,
+    bool shadowed,
+    uint32_t hiddenDim,
+    uint32_t hiddenLayerCount,
+    bool coopVec,
+    std::string& log)
+{
+    static const char kCacheKey = 0;
+    auto state = device.sharedState(&kCacheKey, []() -> Result<std::shared_ptr<void>> {
+        return std::make_shared<NeuralSkyViewKernelDeviceCache>();
+    });
+    if (!state) { return makeError(state.error()); }
+    auto cache = std::static_pointer_cast<NeuralSkyViewKernelDeviceCache>(*state);
+    const uint64_t key = neuralSkyViewKernelKey(shadowed, hiddenDim, hiddenLayerCount, coopVec);
+    {
+        std::scoped_lock lock(cache->mutex);
+        if (const auto it = cache->kernels.find(key); it != cache->kernels.end() && it->second.valid()) {
+            return it->second;
+        }
+    }
+    auto compiled = compileNeuralSkyViewKernel(device, shadowed, hiddenDim, hiddenLayerCount, coopVec, log);
+    if (!compiled) { return makeError(compiled.error()); }
+    std::scoped_lock lock(cache->mutex);
+    auto [it, inserted] = cache->kernels.emplace(key, std::move(*compiled));
+    return it->second;
+}
+
 class AtmospherePrecomputeKernels {
     friend class AtmosphereResourcesGPU;
     const Device* device_ = nullptr;
     std::array<ComputeKernel, 7> kernels_;
+    mutable std::mutex neuralMutex_;
+    mutable ComputeKernel cloudNeuralEnvLutKernel_;
+    mutable std::unordered_map<uint64_t, ComputeKernel> neuralSkyViewKernels_;
+
+    Result<ComputeKernel> getCloudNeuralEnvLutKernel(Device& device, std::string& log) const
+    {
+        {
+            std::scoped_lock lock(neuralMutex_);
+            if (cloudNeuralEnvLutKernel_.valid()) { return cloudNeuralEnvLutKernel_; }
+        }
+        ComputeKernel compiled;
+        auto result = ShaderRegistry::instance().getComputeKernel(
+            device,
+            SlangShaderDesc{
+                .moduleName = "Features/Environment/CloudNeuralEnvironmentLut",
+                .entryPointName = "cloudNeuralEnvironmentLutMain",
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+            },
+            ComputeKernelDesc{
+                .parameters = parameterAbi<CloudNeuralEnvironmentLutParams>(kCloudNeuralEnvironmentLutABI),
+                .debugName = "cloudNeuralEnvironmentLutMain",
+            },
+            compiled,
+            log);
+        if (!result) { return makeError(result.error()); }
+        std::scoped_lock lock(neuralMutex_);
+        if (!cloudNeuralEnvLutKernel_.valid()) { cloudNeuralEnvLutKernel_ = std::move(compiled); }
+        return cloudNeuralEnvLutKernel_;
+    }
+
+    Result<ComputeKernel> getNeuralSkyViewKernel(
+        Device& device,
+        uint32_t hiddenDim,
+        uint32_t hiddenLayerCount,
+        bool coopVec,
+        std::string& log) const
+    {
+        const uint64_t key = neuralSkyViewKernelKey(false, hiddenDim, hiddenLayerCount, coopVec);
+        {
+            std::scoped_lock lock(neuralMutex_);
+            if (const auto it = neuralSkyViewKernels_.find(key); it != neuralSkyViewKernels_.end() && it->second.valid()) {
+                return it->second;
+            }
+        }
+        auto compiled = compileNeuralSkyViewKernel(device, false, hiddenDim, hiddenLayerCount, coopVec, log);
+        if (!compiled) { return makeError(compiled.error()); }
+        std::scoped_lock lock(neuralMutex_);
+        auto [it, inserted] = neuralSkyViewKernels_.emplace(key, std::move(*compiled));
+        return it->second;
+    }
 };
 
 struct AtmosphereResourcesGPU::Impl {
@@ -443,25 +587,29 @@ struct AtmosphereResourcesGPU::Impl {
         std::unique_ptr<Texture> texture;
         std::unique_ptr<TextureView> view;
         std::vector<std::unique_ptr<TextureView>> mips;
+        ResourceLease sampledLease;
     };
     Device* device = nullptr;
     std::shared_ptr<const AtmospherePrecomputeKernels> kernels;
     std::shared_ptr<Image> transmittance = std::make_shared<Image>();
     std::shared_ptr<Image> multiScattering = std::make_shared<Image>();
-    Image skyView, radiance, cloudShadow;
-    Image cloudLighting;
-    ResourceLease cloudLightingSampled, cloudShadowSampled;
+    Image skyView, radiance;
+    std::shared_ptr<Image> cloudShadow = std::make_shared<Image>();
+    std::shared_ptr<Image> cloudLighting;
+    std::shared_ptr<Image> cloudNeuralEnvLut;
     std::unique_ptr<Buffer> aerial;
     std::unique_ptr<Buffer> parameterBuffer;
     GPUAtmosphereParameters parameters{};
     bool recorded = false;
     bool sharedMedium = false;
+    bool sharedCloudShadow = false;
+    bool sharedCloudLighting = false;
     GPUAtmosphereParameters mediumParameters{};
 
-    Result<> createImage(Image& image, uint32_t width, uint32_t height, uint32_t mipCount,
-        Format format = Format::RGBA16Sfloat)
+    static Result<> createImageOnDevice(Device& targetDevice, Image& image, uint32_t width, uint32_t height,
+        uint32_t mipCount, Format format = Format::RGBA16Sfloat)
     {
-        auto result = device->createTexture(TextureDesc{
+        auto result = targetDevice.createTexture(TextureDesc{
             .type = TextureType::Texture2D,
             .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage | TextureUsageBits::TransferSource,
             .format = format, .width = width, .height = height, .depth = 1,
@@ -469,13 +617,13 @@ struct AtmosphereResourcesGPU::Impl {
             .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
         }).transform([&](auto value) { image.texture = std::move(value); });
         if (!result) { return result; }
-        result = device->createTextureView(*image.texture, TextureViewDesc{.format = format,
+        result = targetDevice.createTextureView(*image.texture, TextureViewDesc{.format = format,
             .range = {.baseMip = 0, .mipCount = mipCount, .baseLayer = 0, .layerCount = 1}})
             .transform([&](auto value) { image.view = std::move(value); });
         if (!result) { return result; }
         image.mips.resize(mipCount);
         for (uint32_t mip = 0; mip < mipCount; ++mip) {
-            result = device->createTextureView(*image.texture, TextureViewDesc{.format = format,
+            result = targetDevice.createTextureView(*image.texture, TextureViewDesc{.format = format,
                 .range = {.baseMip = mip, .mipCount = 1, .baseLayer = 0, .layerCount = 1}})
                 .transform([&](auto value) { image.mips[mip] = std::move(value); });
             if (!result) { return result; }
@@ -483,7 +631,13 @@ struct AtmosphereResourcesGPU::Impl {
         return {};
     }
 
-    Result<> imageBarrier(CommandBuffer& commands, Image& image, uint32_t mip, TextureLayout before, TextureLayout after)
+    Result<> createImage(Image& image, uint32_t width, uint32_t height, uint32_t mipCount,
+        Format format = Format::RGBA16Sfloat)
+    {
+        return createImageOnDevice(*device, image, width, height, mipCount, format);
+    }
+
+    static Result<> imageBarrier(CommandBuffer& commands, Image& image, uint32_t mip, TextureLayout before, TextureLayout after)
     {
         TextureBarrierDesc barrier{.texture = image.texture.get(), .oldLayout = before, .newLayout = after,
             .before = {before == TextureLayout::Undefined ? PipelineStageBits::None : PipelineStageBits::AllCommands,
@@ -497,19 +651,370 @@ struct AtmosphereResourcesGPU::Impl {
 AtmosphereResourcesGPU::AtmosphereResourcesGPU() : impl_(std::make_unique<Impl>()) {}
 AtmosphereResourcesGPU::~AtmosphereResourcesGPU() = default;
 
-Result<> AtmosphereResourcesGPU::initialize(Device& device, std::string& log, const SharedMediumHandle& sharedMedium,
-    std::shared_ptr<const AtmospherePrecomputeKernels> preparedKernels)
+Result<> AtmosphereResourcesGPU::patchCloudParameterResources(
+    Device& device,
+    const environment::EnvironmentSnapshot& environment,
+    GPUAtmosphereParameters& parameters,
+    uint32_t cloudLightingShaderIndex,
+    uint32_t cloudShadowShaderIndex,
+    std::string& log)
+{
+    if (!environment.weather.cloudEnabled || parameters.cloudLayer[2] <= 0.0f ||
+        parameters.cloudLayer[3] <= 0.0f || parameters.cloudOptics[0] <= 0.0f) {
+        return {};
+    }
+    auto registry = ResourceRegistry::forDevice(device);
+    if (!registry) { return makeError(registry.error()); }
+    auto shapes = cloudShapeResources(device, **registry, log);
+    if (!shapes) { return makeError(shapes.error()); }
+    parameters.cloudShapeResources = *shapes;
+    if (environment.weather.voxelCloud) {
+        auto voxel = voxelCloudResources(device, **registry, log);
+        if (!voxel) { return makeError(voxel.error()); }
+        parameters.voxelCloudResources = *voxel;
+    }
+    if (cloudLightingShaderIndex != UINT32_MAX) {
+        parameters.settings[3] = std::bit_cast<float>(cloudLightingShaderIndex);
+    }
+    if (cloudShadowShaderIndex != UINT32_MAX) {
+        parameters.cloudShadowMoonAnchor[3] = std::bit_cast<float>(cloudShadowShaderIndex);
+    }
+    return {};
+}
+
+Result<AtmosphereResourcesGPU::SharedCloudLightingHandle> AtmosphereResourcesGPU::createCloudLighting(
+    Device& device,
+    bool allocateNeuralEnvLut,
+    std::string& log)
+{
+    auto registry = ResourceRegistry::forDevice(device);
+    if (!registry) { return makeError(registry.error()); }
+    auto cloudLighting = std::make_shared<Impl::Image>();
+    if (auto result = Impl::createImageOnDevice(device, *cloudLighting, 3, 1, 1, Format::RGBA32Sfloat); !result) {
+        log = "Failed to allocate cloud lighting LUT image";
+        return makeError(result.error());
+    }
+    auto sampled = (*registry)->sampledImage(*cloudLighting->view);
+    if (!sampled) {
+        log = "Failed to register cloud lighting LUT bindless view";
+        return makeError(sampled.error());
+    }
+    cloudLighting->sampledLease = std::move(*sampled);
+
+    std::shared_ptr<Impl::Image> neuralEnvLut;
+    if (allocateNeuralEnvLut) {
+        neuralEnvLut = std::make_shared<Impl::Image>();
+        if (auto result = Impl::createImageOnDevice(device, *neuralEnvLut, kCloudNeuralEnvLutWidth, 1, 1, Format::RGBA32Sfloat); !result) {
+            log = "Failed to allocate cloud neural environment LUT image";
+            return makeError(result.error());
+        }
+    }
+    return SharedCloudLightingHandle{
+        .cloudLightingOwner = cloudLighting,
+        .cloudNeuralEnvLutOwner = neuralEnvLut,
+        .cloudLightingTexture = cloudLighting->texture.get(),
+        .cloudLightingView = cloudLighting->view.get(),
+        .cloudLightingShaderIndex = cloudLighting->sampledLease.shaderIndex(),
+        .cloudNeuralEnvLutTexture = neuralEnvLut ? neuralEnvLut->texture.get() : nullptr,
+        .cloudNeuralEnvLutView = neuralEnvLut ? neuralEnvLut->view.get() : nullptr,
+        .device = &device,
+        .hasNeuralEnvLut = allocateNeuralEnvLut,
+    };
+}
+
+Result<> AtmosphereResourcesGPU::recordCloudLighting(
+    CommandBuffer& commands,
+    const AtmospherePrecomputeKernels& kernels,
+    const SharedMediumHandle& medium,
+    const SharedCloudLightingHandle& cloudLighting,
+    Buffer& parametersBuffer,
+    const GPUAtmosphereParameters& parameters,
+    std::string& log)
+{
+    if (!medium.valid() || !cloudLighting.valid() ||
+        kernels.device_ != medium.device || cloudLighting.device != medium.device) {
+        log = "Invalid cloud lighting LUT precompute resources";
+        return makeError(Error::InvalidArgument);
+    }
+    auto registry = ResourceRegistry::forDevice(*cloudLighting.device);
+    if (!registry) { return makeError(registry.error()); }
+    auto* lightingImage = static_cast<Impl::Image*>(cloudLighting.cloudLightingOwner.get());
+    ParameterWriter writer(*cloudLighting.device, **registry, RenderFrameContext::from(commands));
+    AtmospherePrecomputeParams params{};
+    params.parameters = writer.bufferSpan(&parametersBuffer, 16, 16);
+    params.transmittance = writer.sampledImage(medium.transmittanceView);
+    params.multiScattering = writer.sampledImage(medium.multiScatteringView);
+    if (auto result = Impl::imageBarrier(commands, *lightingImage, 0, TextureLayout::Undefined, TextureLayout::General); !result) {
+        return result;
+    }
+    params.output = writer.storageImage(lightingImage->mips[0].get());
+    params.dimensions = {3u, 1u, 1u, 0u};
+    auto encoded = writer.encode(params, kAtmospherePrecomputeABI, ParameterTransport::InlinePush);
+    if (!encoded) { return makeError(encoded.error()); }
+    if (auto result = kernels.kernels_[6].dispatch(commands, *encoded, 1u, 1u, 1u); !result) { return result; }
+    if (auto result = Impl::imageBarrier(commands, *lightingImage, 0, TextureLayout::General, TextureLayout::ShaderRead); !result) {
+        return result;
+    }
+
+    if (cloudLighting.hasNeuralEnvLut && atmosphereCloudNeuralEnabled(parameters)) {
+        auto envKernelResult = kernels.getCloudNeuralEnvLutKernel(*cloudLighting.device, log);
+        if (!envKernelResult) { return makeError(envKernelResult.error()); }
+        auto* neuralImage = static_cast<Impl::Image*>(cloudLighting.cloudNeuralEnvLutOwner.get());
+        if (auto result = Impl::imageBarrier(commands, *neuralImage, 0, TextureLayout::Undefined, TextureLayout::General); !result) {
+            return result;
+        }
+        CloudNeuralEnvironmentLutParams envParams{};
+        envParams.atmosphereParameters = writer.buffer(&parametersBuffer);
+        envParams.transmittanceLut = writer.sampledImageHandle(medium.transmittanceView);
+        envParams.multiScatteringLut = writer.sampledImageHandle(medium.multiScatteringView);
+        envParams.outputLut = writer.storageImageHandle(neuralImage->mips[0].get());
+        auto envEncoded = writer.encode(envParams, kCloudNeuralEnvironmentLutABI);
+        if (!envEncoded) { return makeError(envEncoded.error()); }
+        if (auto result = envKernelResult->dispatch(commands, *envEncoded, 1u, 1u, 1u); !result) { return result; }
+        if (auto result = Impl::imageBarrier(commands, *neuralImage, 0, TextureLayout::General, TextureLayout::ShaderRead); !result) {
+            return result;
+        }
+    }
+    return {};
+}
+
+Result<AtmosphereResourcesGPU::SharedCloudShadowHandle> AtmosphereResourcesGPU::createCloudShadow(
+    Device& device,
+    std::string& log)
+{
+    auto registry = ResourceRegistry::forDevice(device);
+    if (!registry) { return makeError(registry.error()); }
+    auto shadow = std::make_shared<Impl::Image>();
+    if (auto result = Impl::createImageOnDevice(device, *shadow, 2 * kCloudShadowSize, kCloudShadowSize, 1, Format::RGBA32Sfloat); !result) {
+        log = "Failed to allocate cloud shadow atlas image";
+        return makeError(result.error());
+    }
+    auto sampled = (*registry)->sampledImage(*shadow->view);
+    if (!sampled) {
+        log = "Failed to register cloud shadow bindless view";
+        return makeError(sampled.error());
+    }
+    shadow->sampledLease = std::move(*sampled);
+    return SharedCloudShadowHandle{
+        .owner = shadow,
+        .texture = shadow->texture.get(),
+        .view = shadow->view.get(),
+        .shaderIndex = shadow->sampledLease.shaderIndex(),
+        .device = &device,
+    };
+}
+
+Result<> AtmosphereResourcesGPU::recordCloudShadow(
+    CommandBuffer& commands,
+    const AtmospherePrecomputeKernels& kernels,
+    const SharedMediumHandle& medium,
+    const SharedCloudShadowHandle& cloudShadow,
+    Buffer& parametersBuffer,
+    uint32_t rowOffset,
+    uint32_t rowCount,
+    bool preservePriorRows,
+    std::string& log)
+{
+    if (!medium.valid() || !cloudShadow.valid() ||
+        kernels.device_ != medium.device || cloudShadow.device != medium.device) {
+        log = "Invalid cloud shadow precompute resources";
+        return makeError(Error::InvalidArgument);
+    }
+    if (rowCount > 0u && (rowOffset >= kCloudShadowSize || rowOffset + rowCount > kCloudShadowSize)) {
+        log = "Cloud shadow row-band slice out of bounds";
+        return makeError(Error::InvalidArgument);
+    }
+    auto registry = ResourceRegistry::forDevice(*cloudShadow.device);
+    if (!registry) { return makeError(registry.error()); }
+    auto* shadowImage = static_cast<Impl::Image*>(cloudShadow.owner.get());
+    const TextureLayout initialLayout = preservePriorRows ? TextureLayout::ShaderRead : TextureLayout::Undefined;
+    if (auto result = Impl::imageBarrier(commands, *shadowImage, 0, initialLayout, TextureLayout::General); !result) {
+        return result;
+    }
+    ParameterWriter writer(*cloudShadow.device, **registry, RenderFrameContext::from(commands));
+    AtmospherePrecomputeParams params{};
+    params.parameters = writer.bufferSpan(&parametersBuffer, 16, 16);
+    params.transmittance = writer.sampledImage(medium.transmittanceView);
+    params.multiScattering = writer.sampledImage(medium.multiScatteringView);
+    params.output = writer.storageImage(shadowImage->mips[0].get());
+    params.dimensions = {2u * kCloudShadowSize, kCloudShadowSize, 1u, 0u};
+    params.aerialVolumePadding2 = rowCount > 0u
+        ? ((rowOffset & 0xFFFFu) | ((rowCount & 0xFFFFu) << 16u))
+        : 0u;
+    auto encoded = writer.encode(params, kAtmospherePrecomputeABI, ParameterTransport::InlinePush);
+    if (!encoded) { return makeError(encoded.error()); }
+    const uint32_t dispatchWidth = 2u * kCloudShadowSize;
+    const uint32_t dispatchHeight = rowCount > 0u ? rowCount : kCloudShadowSize;
+    if (auto result = kernels.kernels_[5].dispatch(commands, *encoded,
+            (dispatchWidth + 7u) / 8u, (dispatchHeight + 7u) / 8u, 1u); !result) {
+        return result;
+    }
+    return Impl::imageBarrier(commands, *shadowImage, 0, TextureLayout::General, TextureLayout::ShaderRead);
+}
+
+Result<> AtmosphereResourcesGPU::initialize(Device& device, const InitDesc& desc, std::string& log)
 {
     if (impl_->device != nullptr) { return makeError(Error::InvalidArgument); }
+    impl_->device = &device;
+    if (desc.sharedMedium.valid()) {
+        if (desc.sharedMedium.device != &device) {
+            log = "Shared atmosphere medium handle belongs to another device";
+            return makeError(Error::InvalidArgument);
+        }
+        impl_->transmittance = std::static_pointer_cast<Impl::Image>(desc.sharedMedium.transmittanceOwner);
+        impl_->multiScattering = std::static_pointer_cast<Impl::Image>(desc.sharedMedium.multiScatteringOwner);
+        impl_->mediumParameters = desc.sharedMedium.parameters;
+        impl_->sharedMedium = true;
+    } else if (desc.sharedMediumPublication != nullptr) {
+        const auto* sharedMedium = desc.sharedMediumPublication;
+        if (sharedMedium->impl_->device != &device ||
+            (!sharedMedium->impl_->recorded && desc.expectedMediumParameters == nullptr) ||
+            sharedMedium->impl_->transmittance == nullptr ||
+            sharedMedium->impl_->transmittance->texture == nullptr ||
+            sharedMedium->impl_->multiScattering == nullptr ||
+            sharedMedium->impl_->multiScattering->texture == nullptr) {
+            log = "Shared atmosphere medium must be a recorded or same-frame initialized publication on the same device";
+            return makeError(Error::InvalidArgument);
+        }
+        impl_->transmittance = sharedMedium->impl_->transmittance;
+        impl_->multiScattering = sharedMedium->impl_->multiScattering;
+        impl_->mediumParameters = desc.expectedMediumParameters != nullptr
+            ? *desc.expectedMediumParameters : sharedMedium->impl_->parameters;
+        impl_->sharedMedium = true;
+    }
+    if (desc.sharedCloudShadow.valid()) {
+        if (desc.sharedCloudShadow.device != &device) {
+            log = "Shared cloud shadow handle belongs to another device";
+            return makeError(Error::InvalidArgument);
+        }
+        impl_->cloudShadow = std::static_pointer_cast<Impl::Image>(desc.sharedCloudShadow.owner);
+        impl_->sharedCloudShadow = true;
+    }
+    if (desc.sharedCloudLighting.valid()) {
+        if (desc.sharedCloudLighting.device != &device) {
+            log = "Shared cloud lighting handle belongs to another device";
+            return makeError(Error::InvalidArgument);
+        }
+        impl_->cloudLighting = std::static_pointer_cast<Impl::Image>(desc.sharedCloudLighting.cloudLightingOwner);
+        impl_->cloudNeuralEnvLut = std::static_pointer_cast<Impl::Image>(desc.sharedCloudLighting.cloudNeuralEnvLutOwner);
+        impl_->sharedCloudLighting = true;
+    }
+
+    auto preparedKernels = desc.preparedKernels;
+    if (!preparedKernels) {
+        auto prepared = prepareKernels(device, log);
+        if (!prepared) { return makeError(prepared.error()); }
+        preparedKernels = std::move(*prepared);
+    }
+    if (preparedKernels->device_ != &device) {
+        log = "Atmosphere precompute kernels belong to another device";
+        return makeError(Error::InvalidArgument);
+    }
+    impl_->kernels = std::move(preparedKernels);
+    for (auto request : {std::array<uint32_t, 4>{0, kTransmittanceWidth, kTransmittanceHeight, 1},
+        {1, kMultiScatteringSize, kMultiScatteringSize, 1}, {2, kSkyViewWidth, kSkyViewHeight, 1},
+        {3, kRadianceWidth, kRadianceHeight, kRadianceMipCount}, {4, 2 * kCloudShadowSize, kCloudShadowSize, 1}}) {
+        if (impl_->sharedMedium && request[0] < 2) { continue; }
+        if (impl_->sharedCloudShadow && request[0] == 4) { continue; }
+        auto* image = request[0] == 0 ? impl_->transmittance.get() : request[0] == 1 ? impl_->multiScattering.get() :
+            request[0] == 2 ? &impl_->skyView : request[0] == 3 ? &impl_->radiance : impl_->cloudShadow.get();
+        // Sky radiance and shadow-column optical depth can exceed FP16 for valid authored media.
+        const auto format = request[0] >= 2 ? Format::RGBA32Sfloat : Format::RGBA16Sfloat;
+        if (auto result = impl_->createImage(*image, request[1], request[2], request[3], format); !result) { return result; }
+    }
+    if (desc.allocateCloudNeuralEnvLut && (!impl_->cloudNeuralEnvLut || !impl_->cloudNeuralEnvLut->texture)) {
+        impl_->cloudNeuralEnvLut = std::make_shared<Impl::Image>();
+        if (auto result = impl_->createImage(*impl_->cloudNeuralEnvLut, kCloudNeuralEnvLutWidth, 1, 1, Format::RGBA32Sfloat); !result) {
+            return result;
+        }
+    }
+    if (desc.allocateAerialBuffer) {
+        if (auto result = ensureAerialBuffer(log); !result) { return result; }
+    }
+    if (desc.allocateParameterBuffer) {
+        auto result = device.createBuffer(BufferDesc{.size = sizeof(GPUAtmosphereParameters), .structureStride = 16,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute})
+            .transform([&](auto value) { impl_->parameterBuffer = std::move(value); });
+        if (!result) { return result; }
+    }
+    return {};
+}
+
+Result<> AtmosphereResourcesGPU::initialize(Device& device, std::string& log, const SharedMediumHandle& sharedMedium,
+    std::shared_ptr<const AtmospherePrecomputeKernels> preparedKernels, bool allocateCloudNeuralEnvLut)
+{
     if (!sharedMedium.valid() || sharedMedium.device != &device) {
         log = "Shared atmosphere medium handle is invalid or belongs to another device";
         return makeError(Error::InvalidArgument);
     }
+    return initialize(device, InitDesc{
+        .sharedMedium = sharedMedium,
+        .preparedKernels = std::move(preparedKernels),
+        .allocateCloudNeuralEnvLut = allocateCloudNeuralEnvLut,
+    }, log);
+}
+
+Result<> AtmosphereResourcesGPU::initialize(Device& device, std::string& log, const AtmosphereResourcesGPU* sharedMedium,
+    const GPUAtmosphereParameters* expectedMediumParameters, std::shared_ptr<const AtmospherePrecomputeKernels> preparedKernels,
+    bool allocateCloudNeuralEnvLut)
+{
+    return initialize(device, InitDesc{
+        .sharedMediumPublication = sharedMedium,
+        .expectedMediumParameters = expectedMediumParameters,
+        .preparedKernels = std::move(preparedKernels),
+        .allocateCloudNeuralEnvLut = allocateCloudNeuralEnvLut,
+    }, log);
+}
+
+Result<> AtmosphereResourcesGPU::ensureAerialBuffer(std::string& log)
+{
+    if (impl_->device == nullptr) {
+        log = "AtmosphereResourcesGPU must be initialized before allocating aerial buffer";
+        return makeError(Error::InvalidArgument);
+    }
+    if (impl_->aerial != nullptr) { return {}; }
+    return impl_->device->createBuffer(BufferDesc{
+        .size = uint64_t(kAerialSize) * kAerialSize * kAerialSize * 2 * 16,
+        .structureStride = 16,
+        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+        .memoryLocation = MemoryLocation::Device,
+        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
+    }).transform([&](auto value) { impl_->aerial = std::move(value); });
+}
+
+void AtmosphereResourcesGPU::setSharedMedium(const SharedMediumHandle& sharedMedium)
+{
+    if (!sharedMedium.valid() || sharedMedium.device != impl_->device) { return; }
     impl_->transmittance = std::static_pointer_cast<Impl::Image>(sharedMedium.transmittanceOwner);
     impl_->multiScattering = std::static_pointer_cast<Impl::Image>(sharedMedium.multiScatteringOwner);
     impl_->mediumParameters = sharedMedium.parameters;
     impl_->sharedMedium = true;
-    return initialize(device, log, nullptr, nullptr, std::move(preparedKernels));
+}
+
+void AtmosphereResourcesGPU::setSharedCloudLighting(const SharedCloudLightingHandle& sharedCloudLighting)
+{
+    if (sharedCloudLighting.valid() && sharedCloudLighting.device == impl_->device) {
+        impl_->cloudLighting = std::static_pointer_cast<Impl::Image>(sharedCloudLighting.cloudLightingOwner);
+        impl_->cloudNeuralEnvLut = std::static_pointer_cast<Impl::Image>(sharedCloudLighting.cloudNeuralEnvLutOwner);
+        impl_->sharedCloudLighting = true;
+    } else {
+        impl_->cloudLighting.reset();
+        impl_->cloudNeuralEnvLut.reset();
+        impl_->sharedCloudLighting = false;
+    }
+}
+
+void AtmosphereResourcesGPU::setSharedCloudShadow(const SharedCloudShadowHandle& sharedCloudShadow)
+{
+    if (!sharedCloudShadow.valid() || sharedCloudShadow.device != impl_->device) { return; }
+    impl_->cloudShadow = std::static_pointer_cast<Impl::Image>(sharedCloudShadow.owner);
+    impl_->sharedCloudShadow = true;
+}
+
+void AtmosphereResourcesGPU::resetForReuse()
+{
+    impl_->recorded = false;
 }
 
 AtmosphereResourcesGPU::SharedMediumHandle AtmosphereResourcesGPU::sharedMediumHandle(
@@ -533,6 +1038,41 @@ AtmosphereResourcesGPU::SharedMediumHandle AtmosphereResourcesGPU::sharedMediumH
     };
 }
 
+AtmosphereResourcesGPU::SharedCloudLightingHandle AtmosphereResourcesGPU::sharedCloudLightingHandle() const
+{
+    if (!impl_ || !impl_->device || !impl_->cloudLighting || !impl_->cloudLighting->texture ||
+        !impl_->cloudLighting->view || !impl_->cloudLighting->sampledLease.valid()) {
+        return {};
+    }
+    const bool hasNeural = impl_->cloudNeuralEnvLut && impl_->cloudNeuralEnvLut->texture && impl_->cloudNeuralEnvLut->view;
+    return SharedCloudLightingHandle{
+        .cloudLightingOwner = impl_->cloudLighting,
+        .cloudNeuralEnvLutOwner = hasNeural ? impl_->cloudNeuralEnvLut : nullptr,
+        .cloudLightingTexture = impl_->cloudLighting->texture.get(),
+        .cloudLightingView = impl_->cloudLighting->view.get(),
+        .cloudLightingShaderIndex = impl_->cloudLighting->sampledLease.shaderIndex(),
+        .cloudNeuralEnvLutTexture = hasNeural ? impl_->cloudNeuralEnvLut->texture.get() : nullptr,
+        .cloudNeuralEnvLutView = hasNeural ? impl_->cloudNeuralEnvLut->view.get() : nullptr,
+        .device = impl_->device,
+        .hasNeuralEnvLut = hasNeural,
+    };
+}
+
+AtmosphereResourcesGPU::SharedCloudShadowHandle AtmosphereResourcesGPU::sharedCloudShadowHandle() const
+{
+    if (!impl_ || !impl_->device || !impl_->cloudShadow || !impl_->cloudShadow->texture ||
+        !impl_->cloudShadow->view || !impl_->cloudShadow->sampledLease.valid()) {
+        return {};
+    }
+    return SharedCloudShadowHandle{
+        .owner = impl_->cloudShadow,
+        .texture = impl_->cloudShadow->texture.get(),
+        .view = impl_->cloudShadow->view.get(),
+        .shaderIndex = impl_->cloudShadow->sampledLease.shaderIndex(),
+        .device = impl_->device,
+    };
+}
+
 Result<std::shared_ptr<const AtmospherePrecomputeKernels>> AtmosphereResourcesGPU::prepareKernels(
     Device& device, std::string& log)
 {
@@ -551,62 +1091,11 @@ Result<std::shared_ptr<const AtmospherePrecomputeKernels>> AtmosphereResourcesGP
     return std::shared_ptr<const AtmospherePrecomputeKernels>(std::move(prepared));
 }
 
-Result<> AtmosphereResourcesGPU::initialize(Device& device, std::string& log, const AtmosphereResourcesGPU* sharedMedium,
-    const GPUAtmosphereParameters* expectedMediumParameters, std::shared_ptr<const AtmospherePrecomputeKernels> preparedKernels)
-{
-    if (impl_->device != nullptr) { return makeError(Error::InvalidArgument); }
-    impl_->device = &device;
-    if (sharedMedium != nullptr) {
-        if (sharedMedium->impl_->device != &device ||
-            (!sharedMedium->impl_->recorded && expectedMediumParameters == nullptr) ||
-            sharedMedium->impl_->transmittance == nullptr ||
-            sharedMedium->impl_->transmittance->texture == nullptr ||
-            sharedMedium->impl_->multiScattering == nullptr ||
-            sharedMedium->impl_->multiScattering->texture == nullptr) {
-            log = "Shared atmosphere medium must be a recorded or same-frame initialized publication on the same device";
-            return makeError(Error::InvalidArgument);
-        }
-        impl_->transmittance = sharedMedium->impl_->transmittance;
-        impl_->multiScattering = sharedMedium->impl_->multiScattering;
-        impl_->mediumParameters = expectedMediumParameters != nullptr ? *expectedMediumParameters : sharedMedium->impl_->parameters;
-        impl_->sharedMedium = true;
-    }
-    if (!preparedKernels) {
-        auto prepared = prepareKernels(device, log);
-        if (!prepared) { return makeError(prepared.error()); }
-        preparedKernels = std::move(*prepared);
-    }
-    if (preparedKernels->device_ != &device) {
-        log = "Atmosphere precompute kernels belong to another device";
-        return makeError(Error::InvalidArgument);
-    }
-    impl_->kernels = std::move(preparedKernels);
-    for (auto request : {std::array<uint32_t, 4>{0, kTransmittanceWidth, kTransmittanceHeight, 1},
-        {1, kMultiScatteringSize, kMultiScatteringSize, 1}, {2, kSkyViewWidth, kSkyViewHeight, 1},
-        {3, kRadianceWidth, kRadianceHeight, kRadianceMipCount}, {4, 2 * kCloudShadowSize, kCloudShadowSize, 1}}) {
-        if (impl_->sharedMedium && request[0] < 2) { continue; }
-        auto* image = request[0] == 0 ? impl_->transmittance.get() : request[0] == 1 ? impl_->multiScattering.get() :
-            request[0] == 2 ? &impl_->skyView : request[0] == 3 ? &impl_->radiance : &impl_->cloudShadow;
-        // Sky radiance and shadow-column optical depth can exceed FP16 for valid authored media.
-        const auto format = request[0] >= 2 ? Format::RGBA32Sfloat : Format::RGBA16Sfloat;
-        if (auto result = impl_->createImage(*image, request[1], request[2], request[3], format); !result) { return result; }
-    }
-    auto result = device.createBuffer(BufferDesc{.size = uint64_t(kAerialSize) * kAerialSize * kAerialSize * 2 * 16,
-        .structureStride = 16, .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
-        .memoryLocation = MemoryLocation::Device,
-        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy})
-        .transform([&](auto value) { impl_->aerial = std::move(value); });
-    if (!result) { return result; }
-    return device.createBuffer(BufferDesc{.size = sizeof(GPUAtmosphereParameters), .structureStride = 16,
-        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload,
-        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute})
-        .transform([&](auto value) { impl_->parameterBuffer = std::move(value); });
-}
-
 Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environment::EnvironmentSnapshot& environment,
-    const std::array<double, 3>& observerWorldMetres, std::string& log)
+    const std::array<double, 3>& observerWorldMetres, std::string& log, const RecordOptions& options)
 {
-    if (impl_->device == nullptr || impl_->recorded || !environment::validAtmosphereState(environment.atmosphere) ||
+    if (impl_->device == nullptr || (impl_->recorded && !options.allowRerecord) ||
+        !environment::validAtmosphereState(environment.atmosphere) ||
         !environment::validCelestialLight(environment.celestial[0]) || !environment::validCelestialLight(environment.celestial[1]) ||
         !environment::validWeatherState(environment.weather) || !std::isfinite(environment.elapsedSeconds) ||
         !environment::cloudRegionFitsAtmosphere(environment.source, environment.atmosphere, environment.weather) ||
@@ -614,7 +1103,18 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
         log = "Invalid or already recorded immutable atmosphere publication";
         return makeError(Error::InvalidArgument);
     }
-    impl_->parameters = buildGPUAtmosphereParameters(environment, observerWorldMetres);
+    const bool useExternalParams = options.externalParametersBuffer != nullptr;
+    Buffer* activeParamBuffer = useExternalParams ? options.externalParametersBuffer : impl_->parameterBuffer.get();
+    if (activeParamBuffer == nullptr) {
+        log = "AtmosphereResourcesGPU requires an internal or external parameters buffer";
+        return makeError(Error::InvalidArgument);
+    }
+
+    if (options.prebuiltPatchedParameters != nullptr) {
+        impl_->parameters = *options.prebuiltPatchedParameters;
+    } else {
+        impl_->parameters = buildGPUAtmosphereParameters(environment, observerWorldMetres);
+    }
     if (impl_->sharedMedium) {
         const auto& p = impl_->parameters;
         const auto& cached = impl_->mediumParameters;
@@ -628,60 +1128,149 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
     }
     auto registry = ResourceRegistry::forDevice(*impl_->device);
     if (!registry) { return makeError(registry.error()); }
-    if (environment.weather.cloudEnabled && impl_->parameters.cloudLayer[2] > 0.0f &&
-        impl_->parameters.cloudLayer[3] > 0.0f && impl_->parameters.cloudOptics[0] > 0.0f) {
-        auto shapes = cloudShapeResources(*impl_->device, **registry, log);
-        if (!shapes) { return makeError(shapes.error()); }
-        impl_->parameters.cloudShapeResources = *shapes;
-        if (environment.weather.voxelCloud) {
-            auto voxel = voxelCloudResources(*impl_->device, **registry, log);
-            if (!voxel) { return makeError(voxel.error()); }
-            impl_->parameters.voxelCloudResources = *voxel;
+    const bool activeClouds = environment.weather.cloudEnabled && impl_->parameters.cloudLayer[2] > 0.0f &&
+        impl_->parameters.cloudLayer[3] > 0.0f && impl_->parameters.cloudOptics[0] > 0.0f;
+    const bool neuralClouds = activeClouds && atmosphereCloudNeuralEnabled(impl_->parameters);
+    std::shared_ptr<const CloudNeuralResources> neuralResources;
+    const CloudNeuralBackendResources* neuralBackend = nullptr;
+    const ResourceLease* neuralBindingsLease = nullptr;
+    ComputeKernel neuralEnvLutKernel;
+    ComputeKernel neuralSkyViewKernel;
+    if (activeClouds) {
+        if (!useExternalParams || options.prebuiltPatchedParameters == nullptr) {
+            if (!impl_->cloudLighting || !impl_->cloudLighting->texture) {
+                impl_->cloudLighting = std::make_shared<Impl::Image>();
+                if (auto result = impl_->createImage(*impl_->cloudLighting, 3, 1, 1, Format::RGBA32Sfloat); !result) { return result; }
+            }
+            if (!impl_->cloudLighting->sampledLease.valid()) {
+                auto sampled = (*registry)->sampledImage(*impl_->cloudLighting->view);
+                if (!sampled) { return makeError(sampled.error()); }
+                impl_->cloudLighting->sampledLease = std::move(*sampled);
+            }
+            if (!impl_->cloudShadow->sampledLease.valid()) {
+                auto shadow = (*registry)->sampledImage(*impl_->cloudShadow->view);
+                if (!shadow) { return makeError(shadow.error()); }
+                impl_->cloudShadow->sampledLease = std::move(*shadow);
+            }
+            if (auto result = patchCloudParameterResources(*impl_->device, environment, impl_->parameters,
+                    impl_->cloudLighting->sampledLease.shaderIndex(),
+                    impl_->cloudShadow->sampledLease.shaderIndex(), log); !result) {
+                return result;
+            }
         }
-        if (auto result = impl_->createImage(impl_->cloudLighting, 3, 1, 1, Format::RGBA32Sfloat); !result) { return result; }
-        auto sampled = (*registry)->sampledImage(*impl_->cloudLighting.view);
-        if (!sampled) { return makeError(sampled.error()); }
-        impl_->cloudLightingSampled = std::move(*sampled);
-        impl_->parameters.settings[3] = std::bit_cast<float>(impl_->cloudLightingSampled.shaderIndex());
-        auto shadow = (*registry)->sampledImage(*impl_->cloudShadow.view);
-        if (!shadow) { return makeError(shadow.error()); }
-        impl_->cloudShadowSampled = std::move(*shadow);
-        impl_->parameters.cloudShadowMoonAnchor[3] = std::bit_cast<float>(impl_->cloudShadowSampled.shaderIndex());
+        if (neuralClouds) {
+            if (!impl_->cloudNeuralEnvLut || !impl_->cloudNeuralEnvLut->texture) {
+                impl_->cloudNeuralEnvLut = std::make_shared<Impl::Image>();
+                if (auto result = impl_->createImage(*impl_->cloudNeuralEnvLut, kCloudNeuralEnvLutWidth, 1, 1, Format::RGBA32Sfloat); !result) {
+                    return result;
+                }
+            }
+            const auto profile = static_cast<CloudNeuralProfile>(std::min(atmosphereCloudNeuralProfile(impl_->parameters), 2u));
+            auto neural = cloudNeuralResources(*impl_->device, **registry, profile, log);
+            if (!neural) { return makeError(neural.error()); }
+            neuralResources = std::move(*neural);
+            const bool useCoopVec = impl_->device->capabilities().cooperativeVector &&
+                neuralResources->coopVec.valid() && neuralResources->coopVecBindingsBuffer != nullptr &&
+                neuralResources->coopVecBindingsLease.valid();
+            neuralBackend = useCoopVec ? &neuralResources->coopVec : &neuralResources->portable;
+            neuralBindingsLease = useCoopVec ? &neuralResources->coopVecBindingsLease : &neuralResources->portableBindingsLease;
+            if (!neuralBackend->valid() || !neuralBindingsLease->valid()) {
+                log = "Cloud neural backend resources are unavailable for SkyView";
+                return makeError(Error::Failure);
+            }
+            if (!options.skipCloudLighting) {
+                auto envKernelResult = impl_->kernels->getCloudNeuralEnvLutKernel(*impl_->device, log);
+                if (!envKernelResult) { return makeError(envKernelResult.error()); }
+                neuralEnvLutKernel = std::move(*envKernelResult);
+            }
+            auto skyKernelResult = impl_->kernels->getNeuralSkyViewKernel(*impl_->device,
+                neuralResources->spec.hiddenDim, neuralResources->spec.hiddenLayerCount, useCoopVec, log);
+            if (!skyKernelResult) { return makeError(skyKernelResult.error()); }
+            neuralSkyViewKernel = std::move(*skyKernelResult);
+        }
     }
-    void* mapped = impl_->parameterBuffer->map();
-    if (mapped == nullptr) { return makeError(Error::Failure); }
-    std::memcpy(mapped, &impl_->parameters, sizeof(impl_->parameters));
-    impl_->parameterBuffer->flush({0, sizeof(impl_->parameters)});
-    impl_->parameterBuffer->unmap();
-    commands.hostWriteBarrier();
+    if (!useExternalParams) {
+        void* mapped = activeParamBuffer->map();
+        if (mapped == nullptr) { return makeError(Error::Failure); }
+        std::memcpy(mapped, &impl_->parameters, sizeof(impl_->parameters));
+        activeParamBuffer->flush({0, sizeof(impl_->parameters)});
+        activeParamBuffer->unmap();
+    }
+    if (options.needHostWriteBarrier) {
+        commands.hostWriteBarrier();
+    }
     ParameterWriter writer(*impl_->device, **registry, RenderFrameContext::from(commands));
     AtmospherePrecomputeParams params{};
-    params.parameters = writer.bufferSpan(impl_->parameterBuffer.get(), 16, 16);
+    params.parameters = writer.bufferSpan(activeParamBuffer, 16, 16);
     auto dispatch = [&](uint32_t kernel, uint32_t width, uint32_t height, uint32_t depth = 1) -> Result<> {
         auto encoded = writer.encode(params, kAtmospherePrecomputeABI, ParameterTransport::InlinePush);
         if (!encoded) { return makeError(encoded.error()); }
         return impl_->kernels->kernels_[kernel].dispatch(commands, *encoded, (width + 7) / 8, (height + 7) / 8, depth);
     };
     auto imageDispatch = [&](uint32_t kernel, Impl::Image& image, uint32_t width, uint32_t height, uint32_t mip = 0) -> Result<> {
-        if (auto result = impl_->imageBarrier(commands, image, mip, TextureLayout::Undefined, TextureLayout::General); !result) { return result; }
+        if (auto result = Impl::imageBarrier(commands, image, mip, TextureLayout::Undefined, TextureLayout::General); !result) { return result; }
         params.output = writer.storageImage(image.mips[mip].get());
         params.dimensions = {width, height, 1, mip == 0 ? 0u : 1u};
         if (auto result = dispatch(kernel, width, height); !result) { return result; }
-        return impl_->imageBarrier(commands, image, mip, TextureLayout::General, TextureLayout::ShaderRead);
+        return Impl::imageBarrier(commands, image, mip, TextureLayout::General, TextureLayout::ShaderRead);
     };
-    if (!impl_->sharedMedium) {
+    const bool skipMedium = impl_->sharedMedium || options.skipMedium;
+    if (!skipMedium) {
         if (auto result = imageDispatch(0, *impl_->transmittance, kTransmittanceWidth, kTransmittanceHeight); !result) { return result; }
     }
     params.transmittance = writer.sampledImage(impl_->transmittance->view.get());
-    if (!impl_->sharedMedium) {
+    if (!skipMedium) {
         if (auto result = imageDispatch(1, *impl_->multiScattering, kMultiScatteringSize, kMultiScatteringSize); !result) { return result; }
     }
     params.multiScattering = writer.sampledImage(impl_->multiScattering->view.get());
-    if (impl_->cloudLighting.texture) {
-        if (auto result = imageDispatch(6, impl_->cloudLighting, 3, 1); !result) { return result; }
+    if (!options.skipCloudLighting) {
+        if (impl_->cloudLighting && impl_->cloudLighting->texture) {
+            if (auto result = imageDispatch(6, *impl_->cloudLighting, 3, 1); !result) { return result; }
+        }
+        if (neuralClouds && impl_->cloudNeuralEnvLut && impl_->cloudNeuralEnvLut->texture) {
+            if (auto result = Impl::imageBarrier(commands, *impl_->cloudNeuralEnvLut, 0, TextureLayout::Undefined, TextureLayout::General); !result) {
+                return result;
+            }
+            CloudNeuralEnvironmentLutParams envParams{};
+            envParams.atmosphereParameters = writer.buffer(activeParamBuffer);
+            envParams.transmittanceLut = writer.sampledImageHandle(impl_->transmittance->view.get());
+            envParams.multiScatteringLut = writer.sampledImageHandle(impl_->multiScattering->view.get());
+            envParams.outputLut = writer.storageImageHandle(impl_->cloudNeuralEnvLut->mips[0].get());
+            auto envEncoded = writer.encode(envParams, kCloudNeuralEnvironmentLutABI);
+            if (!envEncoded) { return makeError(envEncoded.error()); }
+            if (auto result = neuralEnvLutKernel.dispatch(commands, *envEncoded, 1u, 1u, 1u); !result) { return result; }
+            if (auto result = Impl::imageBarrier(commands, *impl_->cloudNeuralEnvLut, 0, TextureLayout::General, TextureLayout::ShaderRead); !result) {
+                return result;
+            }
+        }
     }
-    if (auto result = imageDispatch(5, impl_->cloudShadow, 2 * kCloudShadowSize, kCloudShadowSize); !result) { return result; }
-    if (auto result = imageDispatch(2, impl_->skyView, kSkyViewWidth, kSkyViewHeight); !result) { return result; }
+    if (!options.skipCloudShadow) {
+        if (auto result = imageDispatch(5, *impl_->cloudShadow, 2 * kCloudShadowSize, kCloudShadowSize); !result) { return result; }
+    }
+    if (neuralClouds && neuralSkyViewKernel.valid()) {
+        if (auto result = Impl::imageBarrier(commands, impl_->skyView, 0, TextureLayout::Undefined, TextureLayout::General); !result) {
+            return result;
+        }
+        writer.retain(std::const_pointer_cast<CloudNeuralResources>(neuralResources));
+        if (auto result = writer.use(neuralBackend->lease); !result) { return result; }
+        if (auto result = writer.use(*neuralBindingsLease); !result) { return result; }
+        params.output = writer.storageImage(impl_->skyView.mips[0].get());
+        params.dimensions = {kSkyViewWidth, kSkyViewHeight, 1, 0u};
+        params.cloudNeuralEnvLut = writer.sampledImage(impl_->cloudNeuralEnvLut->view.get());
+        params.cloudNeuralBindings = neuralBindingsLease->shaderIndex();
+        auto encoded = writer.encode(params, kAtmospherePrecomputeABI, ParameterTransport::InlinePush);
+        if (!encoded) { return makeError(encoded.error()); }
+        if (auto result = neuralSkyViewKernel.dispatch(commands, *encoded, (kSkyViewWidth + 7) / 8, (kSkyViewHeight + 7) / 8, 1); !result) {
+            return result;
+        }
+        if (auto result = Impl::imageBarrier(commands, impl_->skyView, 0, TextureLayout::General, TextureLayout::ShaderRead); !result) {
+            return result;
+        }
+        params.cloudNeuralEnvLut = {};
+        params.cloudNeuralBindings = 0u;
+    } else {
+        if (auto result = imageDispatch(2, impl_->skyView, kSkyViewWidth, kSkyViewHeight); !result) { return result; }
+    }
     params.skyView = writer.sampledImage(impl_->skyView.view.get());
     if (auto result = imageDispatch(3, impl_->radiance, kRadianceWidth, kRadianceHeight); !result) { return result; }
     for (uint32_t mip = 1; mip < kRadianceMipCount; ++mip) {
@@ -689,14 +1278,16 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
         if (auto result = imageDispatch(3, impl_->radiance, std::max(kRadianceWidth >> mip, 1u),
             std::max(kRadianceHeight >> mip, 1u), mip); !result) { return result; }
     }
-    params.aerial = writer.bufferSpan(impl_->aerial.get(), 16, 16);
-    params.dimensions = {kAerialSize, kAerialSize, kAerialSize, 0};
-    if (auto result = dispatch(4, kAerialSize, kAerialSize, kAerialSize); !result) { return result; }
-    BufferBarrierDesc barrier{.buffer = impl_->aerial.get(),
-        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
-        .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead},
-        .range = {.offset = 0, .size = impl_->aerial->desc().size}};
-    if (auto result = commands.synchronize(BarrierDesc{.buffers = {&barrier, 1}}); !result) { return result; }
+    if (!options.skipAerial && impl_->aerial != nullptr) {
+        params.aerial = writer.bufferSpan(impl_->aerial.get(), 16, 16);
+        params.dimensions = {kAerialSize, kAerialSize, kAerialSize, 0};
+        if (auto result = dispatch(4, kAerialSize, kAerialSize, kAerialSize); !result) { return result; }
+        BufferBarrierDesc barrier{.buffer = impl_->aerial.get(),
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead},
+            .range = {.offset = 0, .size = impl_->aerial->desc().size}};
+        if (auto result = commands.synchronize(BarrierDesc{.buffers = {&barrier, 1}}); !result) { return result; }
+    }
     impl_->recorded = true;
     return {};
 }
@@ -705,32 +1296,44 @@ void AtmosphereResourcesGPU::appendDebugBindings(std::vector<DebugResourceBindin
 {
     if (!impl_->recorded) { return; }
     const auto add = [&](const char* name, Texture* texture) {
-        bindings.push_back({.id = prefix + name, .texture = texture, .state = ResourceState::ShaderRead});
+        if (texture != nullptr) {
+            bindings.push_back({.id = prefix + name, .texture = texture, .state = ResourceState::ShaderRead});
+        }
     };
     add("radiance", impl_->radiance.texture.get());
-    add("transmittance", impl_->transmittance->texture.get());
-    add("multiScattering", impl_->multiScattering->texture.get());
+    add("transmittance", impl_->transmittance ? impl_->transmittance->texture.get() : nullptr);
+    add("multiScattering", impl_->multiScattering ? impl_->multiScattering->texture.get() : nullptr);
     add("skyView", impl_->skyView.texture.get());
-    add("cloudShadow", impl_->cloudShadow.texture.get());
-    if (impl_->cloudLighting.texture) { add("cloudLighting", impl_->cloudLighting.texture.get()); }
-    bindings.push_back({.id = prefix + "aerialPerspective", .buffer = impl_->aerial.get(), .state = ResourceState::ShaderRead, .layout = "float4"});
-    bindings.push_back({.id = prefix + "parameters", .buffer = impl_->parameterBuffer.get(), .state = ResourceState::ShaderRead, .layout = "raw"});
+    add("cloudShadow", impl_->cloudShadow ? impl_->cloudShadow->texture.get() : nullptr);
+    if (impl_->cloudLighting && impl_->cloudLighting->texture) { add("cloudLighting", impl_->cloudLighting->texture.get()); }
+    if (impl_->cloudNeuralEnvLut && impl_->cloudNeuralEnvLut->texture) { add("cloudNeuralEnvLut", impl_->cloudNeuralEnvLut->texture.get()); }
+    if (impl_->aerial) {
+        bindings.push_back({.id = prefix + "aerialPerspective", .buffer = impl_->aerial.get(), .state = ResourceState::ShaderRead, .layout = "float4"});
+    }
+    if (impl_->parameterBuffer) {
+        bindings.push_back({.id = prefix + "parameters", .buffer = impl_->parameterBuffer.get(), .state = ResourceState::ShaderRead, .layout = "raw"});
+    }
 }
 
 Texture* AtmosphereResourcesGPU::radianceTexture() const { return impl_->radiance.texture.get(); }
 Texture* AtmosphereResourcesGPU::transmittanceTexture() const { return impl_->transmittance ? impl_->transmittance->texture.get() : nullptr; }
 Texture* AtmosphereResourcesGPU::multiScatteringTexture() const { return impl_->multiScattering ? impl_->multiScattering->texture.get() : nullptr; }
 Texture* AtmosphereResourcesGPU::skyViewTexture() const { return impl_->skyView.texture.get(); }
-Texture* AtmosphereResourcesGPU::cloudShadowTexture() const { return impl_->cloudShadow.texture.get(); }
+Texture* AtmosphereResourcesGPU::cloudShadowTexture() const { return impl_->cloudShadow ? impl_->cloudShadow->texture.get() : nullptr; }
+Texture* AtmosphereResourcesGPU::cloudLightingTexture() const { return impl_->cloudLighting ? impl_->cloudLighting->texture.get() : nullptr; }
+Texture* AtmosphereResourcesGPU::cloudNeuralEnvLutTexture() const { return impl_->cloudNeuralEnvLut ? impl_->cloudNeuralEnvLut->texture.get() : nullptr; }
 TextureView* AtmosphereResourcesGPU::radianceView() const { return impl_->radiance.view.get(); }
-TextureView* AtmosphereResourcesGPU::transmittanceView() const { return impl_->transmittance->view.get(); }
-TextureView* AtmosphereResourcesGPU::multiScatteringView() const { return impl_->multiScattering->view.get(); }
+TextureView* AtmosphereResourcesGPU::transmittanceView() const { return impl_->transmittance ? impl_->transmittance->view.get() : nullptr; }
+TextureView* AtmosphereResourcesGPU::multiScatteringView() const { return impl_->multiScattering ? impl_->multiScattering->view.get() : nullptr; }
 TextureView* AtmosphereResourcesGPU::skyView() const { return impl_->skyView.view.get(); }
-TextureView* AtmosphereResourcesGPU::cloudShadowView() const { return impl_->cloudShadow.view.get(); }
+TextureView* AtmosphereResourcesGPU::cloudShadowView() const { return impl_->cloudShadow ? impl_->cloudShadow->view.get() : nullptr; }
+TextureView* AtmosphereResourcesGPU::cloudLightingView() const { return impl_->cloudLighting ? impl_->cloudLighting->view.get() : nullptr; }
+TextureView* AtmosphereResourcesGPU::cloudNeuralEnvLutView() const { return impl_->cloudNeuralEnvLut ? impl_->cloudNeuralEnvLut->view.get() : nullptr; }
 Buffer* AtmosphereResourcesGPU::aerialBuffer() const { return impl_->aerial.get(); }
 Buffer* AtmosphereResourcesGPU::parametersBuffer() const { return impl_->parameterBuffer.get(); }
 const GPUAtmosphereParameters& AtmosphereResourcesGPU::parameters() const { return impl_->parameters; }
 bool AtmosphereResourcesGPU::sharesMedium() const { return impl_->sharedMedium; }
+bool AtmosphereResourcesGPU::hasAerialBuffer() const { return impl_->aerial != nullptr; }
 bool AtmosphereResourcesGPU::recorded() const { return impl_->recorded; }
 
 } // namespace metallic::render

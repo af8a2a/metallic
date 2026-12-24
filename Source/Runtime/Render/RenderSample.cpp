@@ -952,6 +952,35 @@ public:
     std::string graphPath() const override { return "Pipelines/Samples/gpu_driven_zorah_full.metallic_graph.json"; }
 };
 
+class GPUDrivenForestSample final : public RealtimeLightingSample {
+public:
+    std::string_view id() const override { return kGPUDrivenForestSampleId; }
+    std::string_view name() const override { return "GPUDriven / Forest"; }
+    std::string_view category() const override { return "GPUDriven"; }
+    std::string_view description() const override
+    {
+        return "2.2 km NVIDIA alpine canyon Forest with full-canopy SpeedTree Nanite Assemblies, 4x4x4 Nanite Voxels, physical morning atmosphere, aerial perspective, volumetric height fog, RT shadows, auto exposure and DLSS-SR.";
+    }
+    std::string scenePath() const override { return "Asset/Forest/ForestScene.metallic_scene.json"; }
+    bool loadSceneInEditor() const override { return false; }
+    std::string graphPath() const override { return "Pipelines/Samples/gpu_driven_forest.metallic_graph.json"; }
+};
+
+class GPUDrivenForestVSMSample final : public RealtimeLightingSample {
+public:
+    std::string_view id() const override { return "gpu-driven-forest-vsm"; }
+    std::string_view name() const override { return "GPUDriven / Forest (VSM)"; }
+    std::string_view category() const override { return "GPUDriven"; }
+    std::string_view description() const override
+    {
+        return "2.2 km NVIDIA alpine canyon Forest with Nanite Assemblies, 4x4x4 Voxels, Virtual Shadow Maps, physical atmosphere, volumetric height fog and auto exposure (no Streamline required).";
+    }
+    std::string scenePath() const override { return "Asset/Forest/ForestScene.metallic_scene.json"; }
+    bool loadSceneInEditor() const override { return false; }
+    std::string graphPath() const override { return "Pipelines/Samples/gpu_driven_forest_vsm.metallic_graph.json"; }
+    bool requiresStreamline() const override { return false; }
+};
+
 class GPUDrivenVisibilitySample final : public RenderSample {
 public:
     std::string_view id() const override { return kGPUDrivenVisibilitySampleId; }
@@ -2250,6 +2279,8 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const PathTracingDLSSNRSample pathTracingDlssNr;
     static const GPUDrivenVisibilitySample gpuDrivenVisibility;
     static const GPUDrivenZorahFullSample gpuDrivenZorahFull;
+    static const GPUDrivenForestSample gpuDrivenForest;
+    static const GPUDrivenForestVSMSample gpuDrivenForestVSM;
     static const GPUDrivenMiniZorahSample gpuDrivenMiniZorah;
     static const GPUDrivenMiniZorahVBufferSample gpuDrivenMiniZorahVBuffer;
     std::vector<const RenderSample*> samples{
@@ -2317,6 +2348,8 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &materialVisualizationABeautifulGameSample(),
         &gpuDrivenSample(),
         &gpuDrivenZorahFull,
+        &gpuDrivenForest,
+        &gpuDrivenForestVSM,
         &gpuDrivenVisibility,
         &gpuDrivenUsdSample(),
         &gpuDrivenStreamAssetSample(),
@@ -2539,7 +2572,13 @@ std::vector<RenderSampleDesc> listGPUDrivenSceneSamples()
     auto samples = listBuiltInRenderSamples();
     std::erase_if(samples, [](const auto& sample) { return !isGPUDrivenSceneSample(sample.id); });
     for (auto& sample : samples) {
-        sample.name = sample.id == kDefaultGPUDrivenSampleId ? "MiniZorah" : "ZorahFull";
+        if (sample.id == kDefaultGPUDrivenSampleId) {
+            sample.name = "MiniZorah";
+        } else if (sample.id == kGPUDrivenZorahFullSampleId) {
+            sample.name = "ZorahFull";
+        } else if (sample.id == kGPUDrivenForestSampleId) {
+            sample.name = "Forest";
+        }
     }
     return samples;
 }
@@ -2552,7 +2591,9 @@ const char* gpuDrivenSceneSampleIdForPath(const std::filesystem::path& path)
         std::error_code error;
         const auto source = normalizedScenePath(sample.scenePath);
         if (normalized == source || std::filesystem::equivalent(normalized, source, error)) {
-            return sample.id == kDefaultGPUDrivenSampleId ? kDefaultGPUDrivenSampleId : kGPUDrivenZorahFullSampleId;
+            if (sample.id == kDefaultGPUDrivenSampleId) { return kDefaultGPUDrivenSampleId; }
+            if (sample.id == kGPUDrivenZorahFullSampleId) { return kGPUDrivenZorahFullSampleId; }
+            if (sample.id == kGPUDrivenForestSampleId) { return kGPUDrivenForestSampleId; }
         }
     }
     return nullptr;

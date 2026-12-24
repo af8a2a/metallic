@@ -76,6 +76,14 @@ public:
     // Mark an instance rigid (unskinned).
     Result<> clearInstance(uint32_t gpuSceneInstanceIndex);
 
+    // Enable or disable UE6-style Nanite Recompute Tangents for one gpuSceneInstanceIndex.
+    // Relative mode (absoluteMode=false) rotates imported normals by the rest->skinned face
+    // normal delta; Absolute mode uses the recomputed skinned geometric normal directly.
+    Result<> setInstanceRecomputeTangents(
+        uint32_t gpuSceneInstanceIndex,
+        bool enable,
+        bool absoluteMode = false);
+
     // Flush current frame's headers and bone slice to GPU host-upload storage buffers.
     Result<> upload(std::string& log);
 
@@ -93,6 +101,7 @@ private:
     uint32_t prevRingSlot_ = 0u;
     bool hasPreviousFrame_ = false;
     bool bonesDirty_ = false;
+    bool hasRecomputeTangents_ = false;
     float maxBoundsPadding_ = 0.0f;
     uint64_t uploadRevision_ = 0u;
 

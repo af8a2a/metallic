@@ -176,7 +176,10 @@ public bool loadVirtualShadowMapClusterBounds(uint geometryResourceIndex, uint f
         if (p.tessellation != 0xffffffffu) {
             StructuredBuffer<uint> data = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(p.tessellation));
             TessMaterial material = tessMaterial(data, instance.materialIndex);
-            if (material.enabled != 0u) { extent += abs(material.magnitude) * max(abs(material.centre), abs(1.0 - material.centre)); }
+            if (material.enabled != 0u) {
+                if ((p.subdivisionDepth & kVsmSkipDisplacedStreamFlag) != 0u) { return false; }
+                extent += abs(material.magnitude) * max(abs(material.centre), abs(1.0 - material.centre));
+            }
         }
         minimum = center - extent;
         maximum = center + extent;
@@ -251,6 +254,10 @@ public bool loadVirtualShadowMapTriangle(uint geometryResourceIndex, uint triang
         resolveUniform(ResourceHandle<StructuredBuffer<StreamInstance>>(p.instances));
     StreamInstance instance = instances[candidate.x];
     if (instance.visible == 0u) { return false; }
+    if (p.tessellation != 0xffffffffu && (p.subdivisionDepth & kVsmSkipDisplacedStreamFlag) != 0u) {
+        StructuredBuffer<uint> data = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(p.tessellation));
+        if (tessMaterial(data, instance.materialIndex).enabled != 0u) { return false; }
+    }
     StructuredBuffer<uint> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(p.pages));
     StructuredBuffer<uint2> pageTable = resolveUniform(ResourceHandle<StructuredBuffer<uint2>>(p.pageTable));
     float3 a, b, c;

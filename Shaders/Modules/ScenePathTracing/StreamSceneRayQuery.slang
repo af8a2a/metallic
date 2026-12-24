@@ -1,12 +1,14 @@
 implementing SceneRayTraversal;
 
 import Core;
+import GPUDriven;
 import Material;
 import MaterialProgram;
 import ScenePathTypes;
 import ScenePathMath;
 import SceneSurface;
 using Metallic;
+using Metallic.GPUDriven;
 using Metallic.Material;
 using Metallic.SceneSurface;
 using Metallic.ScenePath;
@@ -70,6 +72,79 @@ public bool streamRayAlphaAccepts(uint instanceIndex, uint clusterId, uint trian
     return evaluateSceneCoverage(materialIndex, material, texcoord, push).accepted;
 }
 
+public bool streamRayLoadVoxelSidecar(out StreamVoxelRayGeometry outGeom)
+{
+    outGeom = (StreamVoxelRayGeometry)0;
+#if SHARC_UPDATE
+    StructuredBuffer<uint> changes = resolveBuffer<StructuredBuffer<uint>>(getSceneResourceParameters().rayStreamChanges);
+#else
+    StructuredBuffer<uint> changes = resolveBuffer<StructuredBuffer<uint>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRayStreamChangesOffset));
+#endif
+    uint count, stride;
+    changes.GetDimensions(count, stride);
+    if (count < METALLIC_STREAM_BLAS_HEADER_WORDS) { return false; }
+    uint64_t address = uint64_t(changes[METALLIC_STREAM_BLAS_VOXEL_ADDRESS_WORD]) |
+        (uint64_t(changes[METALLIC_STREAM_BLAS_VOXEL_ADDRESS_WORD + 1u]) << 32u);
+    if (address == 0u) { return false; }
+    outGeom = *((StreamVoxelRayGeometry*)address);
+    return (outGeom.flags & 1u) != 0u;
+}
+
+float3 transformStreamVoxelNormalToWorld(float3x4 objectToWorld, float3 localNormal, float3 fallback)
+{
+    float3 w0 = mul(objectToWorld, float4(1.0, 0.0, 0.0, 0.0));
+    float3 w1 = mul(objectToWorld, float4(0.0, 1.0, 0.0, 0.0));
+    float3 w2 = mul(objectToWorld, float4(0.0, 0.0, 1.0, 0.0));
+    float3 c0 = cross(w1, w2);
+    float3 c1 = cross(w2, w0);
+    float3 c2 = cross(w0, w1);
+    float detSign = dot(w0, c0) < 0.0 ? -1.0 : 1.0;
+    float3 worldN = (c0 * localNormal.x + c1 * localNormal.y + c2 * localNormal.z) * detSign;
+    float len2 = dot(worldN, worldN);
+    return len2 > 1e-24 ? worldN * rsqrt(len2) : fallback;
+}
+
+public bool decodeStreamVoxelRayHit(
+    StreamVoxelRayGeometry geom,
+    uint committedInstanceId,
+    uint localBrickIndex,
+    uint voxelLocalIndex,
+    float3x4 objectToWorld,
+    Ray ray,
+    float hitT,
+    out HitInfo hit)
+{
+    hit = (HitInfo)0;
+    float3 localN;
+    float2 uv;
+    uint matIdx;
+    if (!streamVoxelDecodeRayHitBDA(geom, committedInstanceId, localBrickIndex, voxelLocalIndex, localN, uv, matIdx)) {
+        return false;
+    }
+    float3 worldN = transformStreamVoxelNormalToWorld(objectToWorld, localN, -ray.direction);
+    if (dot(worldN, ray.direction) > 0.0) {
+        worldN = -worldN;
+    }
+    float3 refAxis = abs(worldN.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tangent = normalize(cross(refAxis, worldN));
+    float3 bitangent = cross(worldN, tangent);
+
+    hit.t = hitT;
+    hit.position = ray.origin + ray.direction * hitT;
+    hit.geometryNormal = worldN;
+    hit.normal = worldN;
+    hit.tangent = float4(tangent, 1.0);
+    hit.bitangent = bitangent;
+    hit.texcoord = uv;
+    hit.materialIndex = matIdx;
+    hit.instanceIndex = committedInstanceId;
+    hit.primitiveIndex = localBrickIndex;
+    hit.triangleIndex = voxelLocalIndex;
+    hit.rayConeLodConstant = 0.0;
+    hit.frontFace = true;
+    return true;
+}
+
 #if !METALLIC_PT_RAY_PIPELINE
 // The host flag belongs to the same immutable material publication as the
 // bound material buffer. All materials use builtin opaque, nontransmitting
@@ -85,6 +160,37 @@ public bool traceStrictOpaqueShadow(Ray ray, float nearDistance, float farDistan
     desc.Direction = ray.direction;
     desc.TMin = nearDistance;
     desc.TMax = farDistance;
+
+    StreamVoxelRayGeometry voxelGeom;
+    if (streamRayLoadVoxelSidecar(voxelGeom)) {
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+        query.TraceRayInline(sceneAccelerationStructure(),
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xff, desc);
+        while (query.Proceed()) {
+            uint candType = query.CandidateType();
+            if (candType == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                query.CommitNonOpaqueTriangleHit();
+            } else if (candType == CANDIDATE_PROCEDURAL_PRIMITIVE &&
+                (query.CandidateInstanceID() & kStreamVoxelRayInstanceIdBit) != 0u) {
+                uint candVoxelIdx = 0u;
+                float candT = query.CommittedRayT();
+                if (streamVoxelIntersectCandidateBDA(
+                        voxelGeom,
+                        query.CandidateInstanceID(),
+                        query.CandidatePrimitiveIndex(),
+                        query.CandidateObjectRayOrigin(),
+                        query.CandidateObjectRayDirection(),
+                        desc.TMin,
+                        query.CommittedRayT(),
+                        candVoxelIdx,
+                        candT)) {
+                    query.CommitProceduralPrimitiveHit(candT);
+                }
+            }
+        }
+        return query.CommittedStatus() != COMMITTED_NOTHING && query.CommittedRayT() < farDistance;
+    }
+
     {
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
         query.TraceRayInline(sceneAccelerationStructure(),
@@ -282,18 +388,88 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
     bary = payload.barycentrics;
     hitT = payload.t;
 #elif (defined(METALLIC_SCENE_STRICT_OPAQUE_SHADOWS) && METALLIC_SCENE_STRICT_OPAQUE_SHADOWS) || (defined(METALLIC_SCENE_NO_ALPHA_COVERAGE) && METALLIC_SCENE_NO_ALPHA_COVERAGE)
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
-    query.TraceRayInline(sceneAccelerationStructure(), RAY_FLAG_FORCE_OPAQUE, 0xff, desc);
-    while (query.Proceed()) {}
-    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) { return false; }
-    // Coverage is already accepted; shadow callers need no committed surface.
-    if (occlusionOnly) { return true; }
-    instanceIndex = query.CommittedInstanceID();
-    clusterId = uint(query.CommittedClusterID());
-    triangle = query.CommittedPrimitiveIndex();
-    bary = query.CommittedTriangleBarycentrics();
-    hitT = query.CommittedRayT();
+    StreamVoxelRayGeometry voxelGeom;
+    bool hasVoxel = streamRayLoadVoxelSidecar(voxelGeom);
+    if (!hasVoxel) {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+        query.TraceRayInline(sceneAccelerationStructure(), RAY_FLAG_FORCE_OPAQUE, 0xff, desc);
+        while (query.Proceed()) {}
+        if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) { return false; }
+        // Coverage is already accepted; shadow callers need no committed surface.
+        if (occlusionOnly) { return true; }
+        instanceIndex = query.CommittedInstanceID();
+        clusterId = uint(query.CommittedClusterID());
+        triangle = query.CommittedPrimitiveIndex();
+        bary = query.CommittedTriangleBarycentrics();
+        hitT = query.CommittedRayT();
+    } else {
+        uint bestVoxelLocalIdx = 0u;
+        float bestVoxelT = desc.TMax;
+        RayQuery<RAY_FLAG_NONE> query;
+        query.TraceRayInline(sceneAccelerationStructure(), RAY_FLAG_NONE, 0xff, desc);
+        while (query.Proceed()) {
+            uint candType = query.CandidateType();
+            if (candType == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                query.CommitNonOpaqueTriangleHit();
+            } else if (candType == CANDIDATE_PROCEDURAL_PRIMITIVE &&
+                (query.CandidateInstanceID() & kStreamVoxelRayInstanceIdBit) != 0u) {
+                uint candVoxelIdx = 0u;
+                float candT = query.CommittedRayT();
+                if (streamVoxelIntersectCandidateBDA(
+                        voxelGeom,
+                        query.CandidateInstanceID(),
+                        query.CandidatePrimitiveIndex(),
+                        query.CandidateObjectRayOrigin(),
+                        query.CandidateObjectRayDirection(),
+                        desc.TMin,
+                        query.CommittedRayT(),
+                        candVoxelIdx,
+                        candT)) {
+                    if (candT < bestVoxelT) {
+                        bestVoxelT = candT;
+                        bestVoxelLocalIdx = candVoxelIdx;
+                    }
+                    query.CommitProceduralPrimitiveHit(candT);
+                }
+            }
+        }
+        uint committedStatus = query.CommittedStatus();
+        if (committedStatus == COMMITTED_NOTHING) { return false; }
+        if (committedStatus == COMMITTED_PROCEDURAL_PRIMITIVE_HIT &&
+            (query.CommittedInstanceID() & kStreamVoxelRayInstanceIdBit) != 0u) {
+            hitT = query.CommittedRayT();
+            if (occlusionOnly) { return true; }
+            uint voxelInstId = query.CommittedInstanceID();
+            uint localBrickIdx = query.CommittedPrimitiveIndex();
+            rawHit.instanceId = voxelInstId;
+            rawHit.clusterId = 0u;
+            rawHit.primitiveId = localBrickIdx;
+            rawHit.barycentrics = float2(0.0);
+            rawHit.t = hitT;
+            if (!decodeStreamVoxelRayHit(voxelGeom, voxelInstId, localBrickIdx, bestVoxelLocalIdx,
+                    query.CommittedObjectToWorld3x4(), ray, hitT, hit)) {
+                return false;
+            }
+            if (classifyShadow) {
+                SceneMaterialData material = loadSceneMaterial(hit.materialIndex);
+                opaqueShadow = material.textureParams.w <= 1.5 && material.glassParams.x == 0.0;
+            }
+            return true;
+        }
+        if (committedStatus != COMMITTED_TRIANGLE_HIT) { return false; }
+        if (occlusionOnly) { return true; }
+        instanceIndex = query.CommittedInstanceID();
+        clusterId = uint(query.CommittedClusterID());
+        triangle = query.CommittedPrimitiveIndex();
+        bary = query.CommittedTriangleBarycentrics();
+        hitT = query.CommittedRayT();
+    }
 #else
+    StreamVoxelRayGeometry voxelGeom;
+    bool hasVoxel = streamRayLoadVoxelSidecar(voxelGeom);
+    uint bestVoxelLocalIdx = 0u;
+    float bestVoxelT = desc.TMax;
+
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(sceneAccelerationStructure(), RAY_FLAG_NONE, 0xff, desc);
     while (query.Proceed()) {
@@ -312,6 +488,27 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
             }
         }
 #endif
+        else if (hasVoxel && candType == CANDIDATE_PROCEDURAL_PRIMITIVE &&
+            (query.CandidateInstanceID() & kStreamVoxelRayInstanceIdBit) != 0u) {
+            uint candVoxelIdx = 0u;
+            float candT = query.CommittedRayT();
+            if (streamVoxelIntersectCandidateBDA(
+                    voxelGeom,
+                    query.CandidateInstanceID(),
+                    query.CandidatePrimitiveIndex(),
+                    query.CandidateObjectRayOrigin(),
+                    query.CandidateObjectRayDirection(),
+                    desc.TMin,
+                    query.CommittedRayT(),
+                    candVoxelIdx,
+                    candT)) {
+                if (candT < bestVoxelT) {
+                    bestVoxelT = candT;
+                    bestVoxelLocalIdx = candVoxelIdx;
+                }
+                query.CommitProceduralPrimitiveHit(candT);
+            }
+        }
     }
     uint committedStatus = query.CommittedStatus();
     if (committedStatus == COMMITTED_NOTHING) { return false; }
@@ -334,6 +531,27 @@ public bool traceStreamClosest(Ray ray, float nearDistance, float farDistance, S
         return decodeGroomRayHit(segIdx, ray, hitT, hit);
     }
 #endif
+    if (committedStatus == COMMITTED_PROCEDURAL_PRIMITIVE_HIT && hasVoxel &&
+        (query.CommittedInstanceID() & kStreamVoxelRayInstanceIdBit) != 0u) {
+        hitT = query.CommittedRayT();
+        if (occlusionOnly) { return true; }
+        uint voxelInstId = query.CommittedInstanceID();
+        uint localBrickIdx = query.CommittedPrimitiveIndex();
+        rawHit.instanceId = voxelInstId;
+        rawHit.clusterId = 0u;
+        rawHit.primitiveId = localBrickIdx;
+        rawHit.barycentrics = float2(0.0);
+        rawHit.t = hitT;
+        if (!decodeStreamVoxelRayHit(voxelGeom, voxelInstId, localBrickIdx, bestVoxelLocalIdx,
+                query.CommittedObjectToWorld3x4(), ray, hitT, hit)) {
+            return false;
+        }
+        if (classifyShadow) {
+            SceneMaterialData material = loadSceneMaterial(hit.materialIndex);
+            opaqueShadow = material.textureParams.w <= 1.5 && material.glassParams.x == 0.0;
+        }
+        return true;
+    }
     if (committedStatus != COMMITTED_TRIANGLE_HIT) { return false; }
     // Coverage is already accepted; shadow callers need no committed surface.
     if (occlusionOnly) { return true; }

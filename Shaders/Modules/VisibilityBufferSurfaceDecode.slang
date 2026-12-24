@@ -64,12 +64,149 @@ float rasterHandedness(GPUDrivenPreviewInstance instance)
     return dot(instance.world0.xyz, cross(instance.world1.xyz, instance.world2.xyz)) < 0.0 ? -1.0 : 1.0;
 }
 
+#if METALLIC_REALTIME_DEFERRED
+bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
+    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend)
+{
+    hit = (HitInfo)0;
+    previousPosition = 0.0f;
+    isAlphaBlend = false;
+
+    let vbHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelVisibleBricksOffset);
+    let clustersHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelClustersOffset);
+    let bricksHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelBricksOffset);
+    let attrsHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelAttributesOffset);
+    if (vbHandle.index == 0xffffffffu || clustersHandle.index == 0xffffffffu ||
+        bricksHandle.index == 0xffffffffu || attrsHandle.index == 0xffffffffu) {
+        return false;
+    }
+
+    uint vbIdx = streamVoxelVisibleBrickIndex(recordIndex);
+    uint voxelLocalIndex = triangleIndex & 63u;
+    let visibleBricks = resolveBuffer<StructuredBuffer<StreamVoxelVisibleBrick>>(vbHandle);
+    uint vbCount, vbStride;
+    visibleBricks.GetDimensions(vbCount, vbStride);
+    if (vbIdx >= vbCount) { return false; }
+    StreamVoxelVisibleBrick vb = visibleBricks[vbIdx];
+
+    let clusters = resolveBuffer<StructuredBuffer<StreamVoxelCluster>>(clustersHandle);
+    uint clusterCount, clusterStride;
+    clusters.GetDimensions(clusterCount, clusterStride);
+    if (vb.clusterIndex >= clusterCount) { return false; }
+    StreamVoxelCluster cluster = clusters[vb.clusterIndex];
+
+    let bricks = resolveBuffer<StructuredBuffer<StreamVoxelBrick>>(bricksHandle);
+    uint brickCount, brickStride;
+    bricks.GetDimensions(brickCount, brickStride);
+    if (vb.brickIndex >= brickCount) { return false; }
+    DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[vb.brickIndex]);
+
+    bool isDynamicProxy = (vb.voxelInstanceIndex & kStreamVoxelDynamicInstBit) != 0u;
+    uint rawInstIdx = vb.voxelInstanceIndex & ~kStreamVoxelDynamicInstBit;
+    let instHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(
+        isDynamicProxy ? kSceneStreamVoxelDynamicInstancesOffset : kSceneStreamVoxelInstancesOffset);
+    if (instHandle.index == 0xffffffffu) { return false; }
+    let instances = resolveBuffer<StructuredBuffer<StreamVoxelInstance>>(instHandle);
+    uint instCount, instStride;
+    instances.GetDimensions(instCount, instStride);
+    if (rawInstIdx >= instCount) { return false; }
+    StreamVoxelInstance inst = instances[rawInstIdx];
+
+    uint vx = voxelLocalIndex & 3u;
+    uint vy = (voxelLocalIndex >> 2u) & 3u;
+    uint vz = (voxelLocalIndex >> 4u) & 3u;
+    float3 localPos = (float3(brick.startPos) + float3(float(vx) + 0.5, float(vy) + 0.5, float(vz) + 0.5)) * cluster.voxelSize;
+
+    float3 cw0 = float3(inst.currWorld0[0], inst.currWorld0[1], inst.currWorld0[2]);
+    float3 cw1 = float3(inst.currWorld1[0], inst.currWorld1[1], inst.currWorld1[2]);
+    float3 cw2 = float3(inst.currWorld2[0], inst.currWorld2[1], inst.currWorld2[2]);
+    float3 cw3 = float3(inst.currWorld3[0], inst.currWorld3[1], inst.currWorld3[2]);
+    float3 pw0 = float3(inst.prevWorld0[0], inst.prevWorld0[1], inst.prevWorld0[2]);
+    float3 pw1 = float3(inst.prevWorld1[0], inst.prevWorld1[1], inst.prevWorld1[2]);
+    float3 pw2 = float3(inst.prevWorld2[0], inst.prevWorld2[1], inst.prevWorld2[2]);
+    float3 pw3 = float3(inst.prevWorld3[0], inst.prevWorld3[1], inst.prevWorld3[2]);
+
+    float3 currWorldCenter = cw0 * localPos.x + cw1 * localPos.y + cw2 * localPos.z + cw3;
+    float3 prevWorldCenter = pw0 * localPos.x + pw1 * localPos.y + pw2 * localPos.z + pw3;
+
+    hit.t = max(rasterRayDistance(pixel, ray, sceneView()), 0.0);
+    hit.position = ray.origin + ray.direction * hit.t;
+    previousPosition = hit.position + (prevWorldCenter - currWorldCenter);
+
+    float3 localNormal = float3(0.0, 1.0, 0.0);
+    float2 voxelUV = float2(0.5, 0.5);
+    uint attrMat = kStreamVoxelInvalidIndex;
+    uint attrMeta = 0xffffu;
+    let attributes = resolveBuffer<StructuredBuffer<StreamVoxelAttribute>>(attrsHandle);
+    uint attrCount, attrStride;
+    attributes.GetDimensions(attrCount, attrStride);
+    uint attrIdx = cluster.attrBaseOffset + brick.vertOffset + streamVoxelPrefixSum64(brick.reverseBrickBits, voxelLocalIndex);
+    if (attrIdx < attrCount) {
+        StreamVoxelAttribute attr = attributes[attrIdx];
+        localNormal = streamVoxelUnpackNormal(attr.packedNormal);
+        voxelUV = streamVoxelUnpackUV(attr.packedUV);
+        attrMat = attr.materialIndex;
+        attrMeta = attr.packedMeta;
+    }
+
+    // Subtle deterministic normal micro-variation for low-coherence foliage voxels to break flat facets.
+    uint coherenceU8 = (attrMeta >> 24u) & 0xffu;
+    if (coherenceU8 > 0u && coherenceU8 < 180u) {
+        int3 gCoord = brick.startPos + int3(int(vx), int(vy), int(vz));
+        uint h = uint(gCoord.x * 73856093) ^ uint(gCoord.y * 19349663) ^ uint(gCoord.z * 83492791);
+        h = (h ^ (h >> 13u)) * 1274126177u;
+        float3 jitterN = float3(
+            float(h & 255u) * (1.0 / 127.5) - 1.0,
+            float((h >> 8u) & 255u) * (1.0 / 127.5) - 1.0,
+            float((h >> 16u) & 255u) * (1.0 / 127.5) - 1.0);
+        localNormal = Metallic::safeNormalize(localNormal + jitterN * 0.14, localNormal);
+    }
+
+    float3 c0 = cross(cw1, cw2);
+    float3 c1 = cross(cw2, cw0);
+    float3 c2 = cross(cw0, cw1);
+    float det = dot(cw0, c0);
+    float3 worldNormal = Metallic::safeNormalize(
+        (c0 * localNormal.x + c1 * localNormal.y + c2 * localNormal.z) * (det < 0.0 ? -1.0 : 1.0),
+        float3(0.0, 1.0, 0.0));
+    hit.geometryNormal = worldNormal;
+    hit.normal = worldNormal;
+    hit.frontFace = dot(worldNormal, -ray.direction) >= 0.0;
+    hit.texcoord = voxelUV;
+    // Scale texture MIP bias monotonically with world-space voxel size: finer ~12 cm Part voxels
+    // sample sharper leaf-cluster mips (avoiding muddy 1x1 atlas bleed), while far ~40 cm tree voxels
+    // sample smoother pre-filtered canopy mips.
+    float instScale = max(length(cw0), max(length(cw1), length(cw2)));
+    float worldVoxelSize = max(cluster.voxelSize * instScale, 1e-4);
+    hit.rayConeLodConstant = clamp(0.5 + 0.5 * log2(max(worldVoxelSize, 0.05)), -1.0, 1.5);
+
+    float3 refAxis = abs(worldNormal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+    float3 tangent = Metallic::safeNormalize(cross(refAxis, worldNormal), float3(1.0, 0.0, 0.0));
+    hit.tangent = float4(tangent, push.bitangentFlip);
+    hit.bitangent = cross(worldNormal, tangent) * push.bitangentFlip;
+
+    uint matIdx = inst.materialOverrideIndex != kStreamVoxelInvalidIndex
+        ? inst.materialOverrideIndex
+        : (attrMat != kStreamVoxelInvalidIndex ? attrMat : vb.materialIndex);
+    hit.materialIndex = matIdx != kStreamVoxelInvalidIndex ? matIdx : 0u;
+    hit.instanceIndex = 0u;
+    hit.primitiveIndex = vb.clusterIndex;
+    hit.triangleIndex = voxelLocalIndex;
+    return true;
+}
+#endif
+
 public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
     out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, bool allowDomain = true, bool clampBarycentrics = false)
 {
     hit = (HitInfo)0;
     previousPosition = 0.0f;
     isAlphaBlend = false;
+#if METALLIC_REALTIME_DEFERRED
+    if (isStreamVoxelRecord(recordIndex)) {
+        return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend);
+    }
+#endif
     VisibleClusterRecord record;
     float3 a, b, c;
     StreamTriangleDecodeContext decodeContext;
@@ -227,6 +364,38 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         deformStreamLocalVertex(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.z, false,
             restC, normals[2], tangents[2].xyz, true, ignoredPos, defN, defT);
         normals[2] = defN; tangents[2].xyz = defT;
+
+        if ((skinHeader.flags & kStreamSkinFlagRecomputeTangents) != 0u) {
+            let offsetsHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamRecomputeClusterOffsetsOffset);
+            let recomputedHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamRecomputeNormalsOffset);
+            if (offsetsHandle.index != 0xffffffffu && recomputedHandle.index != 0xffffffffu) {
+                let clusterOffsets = resolveBuffer<StructuredBuffer<uint>>(offsetsHandle);
+                uint offCount, offStride;
+                clusterOffsets.GetDimensions(offCount, offStride);
+                if (recordIndex < offCount) {
+                    uint normalBase = clusterOffsets[recordIndex];
+                    if (normalBase != kStreamRecomputeInvalidOffset) {
+                        let recomputedNormals = resolveBuffer<StructuredBuffer<uint2>>(recomputedHandle);
+                        uint normCount, normStride;
+                        recomputedNormals.GetDimensions(normCount, normStride);
+                        [unroll]
+                        for (uint k = 0u; k < 3u; ++k) {
+                            uint slotIdx = normalBase + decodeContext.localVertices[k];
+                            if (slotIdx < normCount) {
+                                uint2 entry = recomputedNormals[slotIdx];
+                                if ((entry.y & kStreamRecomputeNormalStateMask) == kStreamRecomputeNormalStateFinal) {
+                                    float3 rn = unpackRecomputedNormal16x2(entry.x);
+                                    normals[k] = rn;
+                                    tangents[k].xyz = Metallic::safeNormalize(
+                                        tangents[k].xyz - rn * dot(rn, tangents[k].xyz),
+                                        tangents[k].xyz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 #endif
     if (!hasDomain) {

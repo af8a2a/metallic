@@ -297,6 +297,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     const bool canReuseQuiescentCut =
         !clusterRtxEnabled_ &&
         !streamAssemblyView_.valid() &&
+        !streamVoxelView_.hasDefinitions() &&
         !lodTransitionTelemetry_ &&
         !frame.benchmarkDemandTraversal &&
         !frame.frontierTailDiagnostics &&
@@ -540,7 +541,12 @@ uint32_t MeshletStreamRuntime::activeTlasInstanceCount() const
     const uint32_t asmSlots = (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr)
         ? streamAssemblyView_.slotCount
         : 0u;
-    return staticCount + asmSlots;
+    const uint32_t voxelStatic = streamVoxelView_.valid() ? streamVoxelView_.instanceCount : 0u;
+    const uint32_t voxelDynamic = (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() &&
+        voxelRasterizer_ != nullptr)
+        ? std::min(streamAssemblyView_.instanceCount, voxelRasterizer_->dynamicInstanceCapacity())
+        : 0u;
+    return staticCount + asmSlots + voxelStatic + voxelDynamic;
 }
 
 Result<> MeshletStreamRuntime::ensureTlasCapacity(uint32_t requiredInstances)
@@ -679,6 +685,224 @@ Result<> MeshletStreamRuntime::cmdEmitAssemblyTlasInstances(CommandBuffer& comma
     return result;
 }
 
+void MeshletStreamRuntime::setStreamVoxelView(const StreamVoxelBindingView& view)
+{
+    const bool changed =
+        view.clusters != streamVoxelView_.clusters ||
+        view.bricks != streamVoxelView_.bricks ||
+        view.attributes != streamVoxelView_.attributes ||
+        view.instances != streamVoxelView_.instances ||
+        view.clusterCount != streamVoxelView_.clusterCount ||
+        view.brickCount != streamVoxelView_.brickCount ||
+        view.attributeCount != streamVoxelView_.attributeCount ||
+        view.instanceCount != streamVoxelView_.instanceCount ||
+        view.revision != streamVoxelView_.revision ||
+        view.definitionsRevision != streamVoxelView_.definitionsRevision;
+    streamVoxelView_ = view;
+    if (changed) {
+        ++streamVoxelRevision_;
+        if (quiescentCutState_) {
+            quiescentCutState_->valid = false;
+        }
+        if (clusterRtxEnabled_) {
+            topLevelBuildPending_ = true;
+        }
+    }
+}
+
+Result<> MeshletStreamRuntime::ensureVoxelRasterizer()
+{
+    if (voxelRasterizer_) { return {}; }
+    if (device_ == nullptr || registry_ == nullptr) {
+        return makeError(Error::InvalidArgument);
+    }
+    std::string initLog;
+    auto rasterizer = std::make_shared<StreamVoxelRasterizer>();
+    if (auto r = rasterizer->initialize(*device_, registry_, 1048576u, 32768u, initLog); !r) {
+        spdlog::error("[MeshletStreamRuntime] StreamVoxelRasterizer initialize failed: {}", initLog);
+        return r;
+    }
+    voxelRasterizer_ = std::move(rasterizer);
+    return {};
+}
+
+Result<> MeshletStreamRuntime::cmdRasterizeVoxels(
+    CommandBuffer& commandBuffer,
+    Buffer& pixelBuffer,
+    Buffer* viewConstantsBuffer,
+    uint32_t width,
+    uint32_t height,
+    Buffer* hzbBuffer,
+    uint32_t hzbMipCount)
+{
+    if (!ready() || !streamVoxelView_.hasDefinitions()) {
+        return {};
+    }
+    const bool hasAssemblyProxies = streamAssemblyView_.valid();
+    if (!streamVoxelView_.valid() && !hasAssemblyProxies) {
+        return {};
+    }
+    if (auto r = ensureVoxelRasterizer(); !r) { return r; }
+    if (auto* recording = RenderFrameContext::from(commandBuffer)) {
+        recording->retain(voxelRasterizer_);
+    }
+    Buffer* effectiveView = viewConstantsBuffer != nullptr
+        ? viewConstantsBuffer
+        : fallbackViewConstantsBuffer_.get();
+    if (effectiveView == nullptr) {
+        return makeError(Error::InvalidArgument);
+    }
+    std::string log;
+    auto result = voxelRasterizer_->recordRasterize(commandBuffer, {
+        .pixelBuffer = &pixelBuffer,
+        .viewConstantsBuffer = effectiveView,
+        .hzbBuffer = hzbBuffer,
+        .width = width,
+        .height = height,
+        .hzbMipCount = hzbMipCount,
+        .voxel = streamVoxelView_,
+        .hasAssemblyVoxelProxies = hasAssemblyProxies,
+    }, log);
+    if (!result) {
+        spdlog::error("[MeshletStreamRuntime] StreamVoxelRasterizer failed: {}", log);
+    }
+    return result;
+}
+
+Result<> MeshletStreamRuntime::cmdRecomputeTangents(CommandBuffer& commandBuffer)
+{
+    if (!ready() || !streamSkinningView_.valid() || !streamSkinningView_.hasRecomputeTangents) {
+        return {};
+    }
+    const uint32_t recordCap = visibleClusterCapacity();
+    if (recordCap == 0u || visibleClusterBuffer_ == nullptr || activeHeaderBuffer_ == nullptr ||
+        activeGroupBuffer_ == nullptr || pageBuffer_ == nullptr || pageTableBuffer_ == nullptr ||
+        paramsBuffer_ == nullptr) {
+        return {};
+    }
+    if (!recomputeTangents_) {
+        std::string initLog;
+        auto recompute = std::make_shared<StreamRecomputeTangents>();
+        if (auto r = recompute->initialize(*device_, registry_, 16384u, 1048576u, 262144u, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] StreamRecomputeTangents initialize failed: {}", initLog);
+            return r;
+        }
+        recomputeTangents_ = std::move(recompute);
+    }
+    if (auto* recording = RenderFrameContext::from(commandBuffer)) {
+        recording->retain(recomputeTangents_);
+    }
+    std::string log;
+    auto result = recomputeTangents_->recordRecompute(commandBuffer, {
+        .visibleRecords = visibleClusterBuffer_.get(),
+        .activeHeader = activeHeaderBuffer_.get(),
+        .activeGroups = activeGroupBuffer_.get(),
+        .pageBuffer = pageBuffer_.get(),
+        .pageTable = pageTableBuffer_.get(),
+        .streamParams = paramsBuffer_.get(),
+        .skinning = streamSkinningView_,
+        .visibleRecordCapacity = recordCap,
+        .collectStats = true,
+    }, log);
+    if (!result) {
+        spdlog::error("[MeshletStreamRuntime] StreamRecomputeTangents record failed: {}", log);
+    }
+    return result;
+}
+
+Result<> MeshletStreamRuntime::cmdSplitAdaptivePatches(
+    CommandBuffer& commandBuffer,
+    const StreamPatchSplitInputs& overrides)
+{
+    Buffer* effectiveView = overrides.viewConstants != nullptr
+        ? overrides.viewConstants
+        : fallbackViewConstantsBuffer_.get();
+    if (!ready() || overrides.tessellationBuffer == nullptr || effectiveView == nullptr) {
+        return {};
+    }
+    const uint32_t recordCap = visibleClusterCapacity();
+    if (recordCap == 0u || visibleClusterBuffer_ == nullptr || activeHeaderBuffer_ == nullptr ||
+        activeGroupBuffer_ == nullptr || pageBuffer_ == nullptr || pageTableBuffer_ == nullptr ||
+        paramsBuffer_ == nullptr) {
+        return {};
+    }
+    if (!patchSplitter_) {
+        std::string initLog;
+        auto splitter = std::make_shared<StreamPatchSplitter>();
+        if (auto r = splitter->initialize(*device_, registry_, 131072u, 262144u, 131072u, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] StreamPatchSplitter initialize failed: {}", initLog);
+            return r;
+        }
+        patchSplitter_ = std::move(splitter);
+    }
+    if (auto* recording = RenderFrameContext::from(commandBuffer)) {
+        recording->retain(patchSplitter_);
+    }
+    StreamPatchSplitInputs inputs = overrides;
+    inputs.visibleRecords = visibleClusterBuffer_.get();
+    inputs.activeHeader = activeHeaderBuffer_.get();
+    inputs.activeGroups = activeGroupBuffer_.get();
+    inputs.pageBuffer = pageBuffer_.get();
+    inputs.pageTable = pageTableBuffer_.get();
+    inputs.streamParams = paramsBuffer_.get();
+    inputs.viewConstants = effectiveView;
+    inputs.skinning = streamSkinningView_;
+    inputs.visibleRecordCapacity = recordCap;
+    std::string log;
+    auto result = patchSplitter_->recordSplit(commandBuffer, inputs, log);
+    if (!result) {
+        spdlog::error("[MeshletStreamRuntime] StreamPatchSplitter record failed: {}", log);
+    }
+    return result;
+}
+
+Result<> MeshletStreamRuntime::cmdRasterizeAdaptivePatches(
+    CommandBuffer& commandBuffer,
+    const StreamPatchDiceInputs& overrides)
+{
+    Buffer* effectiveView = overrides.viewConstants != nullptr
+        ? overrides.viewConstants
+        : fallbackViewConstantsBuffer_.get();
+    if (!ready() || !patchSplitter_ || overrides.tessellationBuffer == nullptr || effectiveView == nullptr) {
+        return {};
+    }
+    if (visibleClusterBuffer_ == nullptr || activeGroupBuffer_ == nullptr ||
+        pageBuffer_ == nullptr || pageTableBuffer_ == nullptr || paramsBuffer_ == nullptr) {
+        return {};
+    }
+    if (!patchDiceRasterizer_) {
+        std::string initLog;
+        auto rasterizer = std::make_shared<StreamPatchDiceRasterizer>();
+        if (auto r = rasterizer->initialize(*device_, registry_, 262144u, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] StreamPatchDiceRasterizer initialize failed: {}", initLog);
+            return r;
+        }
+        patchDiceRasterizer_ = std::move(rasterizer);
+    }
+    if (auto* recording = RenderFrameContext::from(commandBuffer)) {
+        recording->retain(patchDiceRasterizer_);
+    }
+    StreamPatchDiceInputs inputs = overrides;
+    inputs.visibleRecords = visibleClusterBuffer_.get();
+    inputs.activeGroups = activeGroupBuffer_.get();
+    inputs.pageBuffer = pageBuffer_.get();
+    inputs.pageTable = pageTableBuffer_.get();
+    inputs.streamParams = paramsBuffer_.get();
+    inputs.viewConstants = effectiveView;
+    inputs.visibleLeaves = patchSplitter_->visibleLeavesBuffer();
+    inputs.splitStats = patchSplitter_->statsBuffer();
+    inputs.skinning = streamSkinningView_;
+    if (inputs.leafCapacity == 0u) {
+        inputs.leafCapacity = 262144u;
+    }
+    std::string log;
+    auto result = patchDiceRasterizer_->recordRasterize(commandBuffer, inputs, log);
+    if (!result) {
+        spdlog::error("[MeshletStreamRuntime] StreamPatchDiceRasterizer record failed: {}", log);
+    }
+    return result;
+}
+
 Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
 {
     if (!streamAssemblyView_.valid()) {
@@ -687,13 +911,28 @@ Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
     if (!assemblyExpander_) {
         std::string initLog;
         auto expander = std::make_shared<StreamAssemblyExpander>();
-        if (auto r = expander->initialize(*device_, registry_, 65536u, initLog); !r) {
+        if (auto r = expander->initialize(*device_, registry_, 131072u, initLog); !r) {
             spdlog::error("[MeshletStreamRuntime] Assembly expander initialize failed: {}", initLog);
             return r;
         }
         assemblyExpander_ = std::move(expander);
     }
     if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(assemblyExpander_); }
+    uint32_t voxelDynamicInstancesHandle = UINT32_MAX;
+    uint32_t voxelStatsHandle = UINT32_MAX;
+    uint32_t voxelDynamicInstanceCapacity = 0u;
+    if (streamVoxelView_.hasDefinitions()) {
+        if (auto r = ensureVoxelRasterizer(); !r) { return r; }
+        if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(voxelRasterizer_); }
+        std::string resetLog;
+        if (auto r = voxelRasterizer_->recordResetAssemblyProxies(commands, resetLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] Voxel proxy counter reset failed: {}", resetLog);
+            return r;
+        }
+        voxelDynamicInstancesHandle = voxelRasterizer_->dynamicInstancesHandle();
+        voxelStatsHandle = voxelRasterizer_->statsHandle();
+        voxelDynamicInstanceCapacity = voxelRasterizer_->dynamicInstanceCapacity();
+    }
     std::string log;
     auto result = assemblyExpander_->record(commands, {
         .activeGroups = activeGroupBuffer_.get(),
@@ -710,6 +949,12 @@ Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
         .groupsHandle = groupHandle_.shaderIndex(),
         .pageTableHandle = pageTableHandle_.shaderIndex(),
         .paramsHandle = paramsHandle_.shaderIndex(),
+        .pageRequestsHandle = requestHandle_.valid() ? requestHandle_.shaderIndex() : UINT32_MAX,
+        .voxelDynamicInstancesHandle = voxelDynamicInstancesHandle,
+        .voxelStatsHandle = voxelStatsHandle,
+        .voxelDynamicInstanceCapacity = voxelDynamicInstanceCapacity,
+        .voxelClusters = streamVoxelView_.hasDefinitions() ? streamVoxelView_.clusters : nullptr,
+        .voxelClusterCount = streamVoxelView_.hasDefinitions() ? streamVoxelView_.clusterCount : 0u,
         .assembly = streamAssemblyView_,
     }, log);
     if (!result) { spdlog::error("[MeshletStreamRuntime] Assembly expand failed: {}", log); }
@@ -720,7 +965,7 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
     const TraversalCheckpoint& checkpoint)
 {
     if (!topLevelBuildPending_) { return {}; }
-    if (streamAssemblyView_.valid() && streamAssemblyView_.slotCount > 0u) {
+    if (activeTlasInstanceCount() > tlasInstanceCapacity_) {
         if (auto r = ensureTlasCapacity(activeTlasInstanceCount()); !r) { return r; }
     }
     if (!instanceBlasBuffer_ || !tlasInstanceBuffer_ || !tlasScratchBuffer_ || !tlas_) {
@@ -782,6 +1027,51 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
         streamAssemblyView_.slotCount > 0u) {
         result = cmdBuildAssemblyExpandedInstances(commands);
         if (result) { result = cmdEmitAssemblyTlasInstances(commands); }
+    }
+    if (result && (voxelRayTracing_ != nullptr || streamVoxelView_.valid() ||
+        (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() && voxelRasterizer_ != nullptr))) {
+        if (!voxelRayTracing_) {
+            std::string voxelRtLog;
+            auto voxelRt = std::make_shared<StreamVoxelRayTracing>();
+            result = voxelRt->initialize(*device_, registry_, voxelRtLog);
+            if (!result) {
+                spdlog::error("[MeshletStreamRuntime] StreamVoxelRayTracing initialize failed: {}", voxelRtLog);
+            } else {
+                voxelRayTracing_ = std::move(voxelRt);
+            }
+        }
+        if (result && voxelRayTracing_) {
+            if (auto* recording = RenderFrameContext::from(commands)) {
+                recording->retain(voxelRayTracing_);
+            }
+            const uint32_t asmSlots = (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr)
+                ? streamAssemblyView_.slotCount
+                : 0u;
+            const uint32_t voxelStaticCount = streamVoxelView_.valid() ? streamVoxelView_.instanceCount : 0u;
+            const uint32_t voxelDynamicSlots = (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() &&
+                voxelRasterizer_ != nullptr)
+                ? std::min(streamAssemblyView_.instanceCount, voxelRasterizer_->dynamicInstanceCapacity())
+                : 0u;
+            std::string voxelRtLog;
+            result = voxelRayTracing_->recordBuildAndPublish(commands, {
+                .voxel = streamVoxelView_,
+                .dynamicInstances = voxelRasterizer_ ? voxelRasterizer_->dynamicInstancesBuffer() : nullptr,
+                .voxelStats = voxelRasterizer_ ? voxelRasterizer_->statsBuffer() : nullptr,
+                .dynamicInstanceCapacity = voxelRasterizer_ ? voxelRasterizer_->dynamicInstanceCapacity() : 0u,
+                .tlasDynamicSlotCount = voxelDynamicSlots,
+                .tlasInstances = tlasInstanceBuffer_.get(),
+                .tlasInstancesHandle = tlasInstanceHandle_.valid() ? tlasInstanceHandle_.shaderIndex() : UINT32_MAX,
+                .tlasStaticBaseOffset = asset_.instanceCount() + asmSlots,
+                .tlasDynamicBaseOffset = asset_.instanceCount() + asmSlots + voxelStaticCount,
+                .tlasInstanceMask = kMeshletStreamTLASMaskOpaque | kMeshletStreamTLASMaskCastShadow,
+                .blasHeader = blasHeaderBuffer_.get(),
+                .blasHeaderHandle = blasHeaderHandle_.valid() ? blasHeaderHandle_.shaderIndex() : UINT32_MAX,
+                .streamVoxelRevision = streamVoxelRevision_,
+            }, voxelRtLog);
+            if (!result) {
+                spdlog::error("[MeshletStreamRuntime] StreamVoxelRayTracing build/publish failed: {}", voxelRtLog);
+            }
+        }
     }
     if (!result) { return result; }
     if (checkpoint) { checkpoint("BeforeTlasBuild"); }
@@ -1080,7 +1370,15 @@ MeshletStreamShadowGeometryView MeshletStreamRuntime::shadowGeometryResources() 
         .skinning = streamSkinningView_,
         .skinningRevision = streamSkinningRevision_,
         .assembly = streamAssemblyView_,
-        .assemblyRevision = streamAssemblyRevision_};
+        .assemblyRevision = streamAssemblyRevision_,
+        .voxel = streamVoxelView_,
+        .voxelDynamicInstancesBuffer = (voxelRasterizer_ && streamVoxelView_.hasDefinitions())
+            ? voxelRasterizer_->dynamicInstancesBuffer()
+            : nullptr,
+        .voxelStatsBuffer = (voxelRasterizer_ && streamVoxelView_.hasDefinitions())
+            ? voxelRasterizer_->statsBuffer()
+            : nullptr,
+        .voxelRevision = streamVoxelRevision_};
 }
 
 MeshletStreamRuntime::ShadowPageRequests MeshletStreamRuntime::requestShadowPages(
@@ -1193,6 +1491,19 @@ MeshletStreamDeferredGPUResourcesView MeshletStreamRuntime::deferredGpuResources
         .skinning = streamSkinningView_,
         .assemblyTransformsBuffer = (assemblyExpander_ && streamAssemblyView_.valid())
             ? assemblyExpander_->runtimeTransformsBuffer()
+            : nullptr,
+        .voxel = streamVoxelView_,
+        .voxelVisibleBricksBuffer = (voxelRasterizer_ && streamVoxelView_.hasDefinitions())
+            ? voxelRasterizer_->visibleBricksBuffer()
+            : nullptr,
+        .voxelDynamicInstancesBuffer = (voxelRasterizer_ && streamVoxelView_.hasDefinitions())
+            ? voxelRasterizer_->dynamicInstancesBuffer()
+            : nullptr,
+        .recomputeClusterOffsetsBuffer = (recomputeTangents_ && streamSkinningView_.valid() && streamSkinningView_.hasRecomputeTangents)
+            ? recomputeTangents_->recordOffsetsBuffer()
+            : nullptr,
+        .recomputeNormalsBuffer = (recomputeTangents_ && streamSkinningView_.valid() && streamSkinningView_.hasRecomputeTangents)
+            ? recomputeTangents_->recomputedNormalsBuffer()
             : nullptr,
     };
 }

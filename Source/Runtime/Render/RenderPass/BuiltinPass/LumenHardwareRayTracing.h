@@ -31,6 +31,7 @@ namespace metallic::render::builtin_pass {
 constexpr uint32_t kLumenHWRTCardStride = kLumenGlobalTraceCardStride;
 constexpr uint32_t kLumenHWRTInstanceMetaStride = sizeof(MeshletStreamInstanceMeta);
 constexpr uint32_t kLumenHWRTGroomInstanceIdBit = 0x00800000u;
+constexpr uint32_t kLumenHWRTVoxelInstanceIdBit = 0x00400000u;
 
 enum LumenHWRTInstanceFlags : uint32_t {
     kLumenHWRTInstanceDoubleSided = 1u << 0,
@@ -78,6 +79,7 @@ enum LumenHWRTSceneFlags : uint32_t {
     kLumenHWRTFlagAllowGroomHits    = 1u << 2,
     kLumenHWRTFlagStandardTriangles = 1u << 3,
     kLumenHWRTFlagHasSkinSidecar    = 1u << 4,
+    kLumenHWRTFlagHasVoxelSidecar   = 1u << 5,
 };
 
 // 64-byte, 8-byte-aligned shared bindless parameter block matching
@@ -415,7 +417,7 @@ inline Result<ShaderLumenHardwareTraceBindings> bindLumenHardwareTrace(
     } else {
         bindings.streamPages = writer.buffer(rtView->stream.pageBuffer);
         bindings.streamPageTable = writer.buffer(rtView->stream.pageTableBuffer);
-        if ((rtView->hasTessellationSidecar || rtView->hasSkinningSidecar) &&
+        if ((rtView->hasTessellationSidecar || rtView->hasSkinningSidecar || rtView->hasVoxelSidecar) &&
             rtView->stream.shadingChangeBuffer != nullptr) {
             bindings.streamChanges = writer.buffer(rtView->stream.shadingChangeBuffer);
             if (rtView->hasTessellationSidecar) {
@@ -423,6 +425,9 @@ inline Result<ShaderLumenHardwareTraceBindings> bindLumenHardwareTrace(
             }
             if (rtView->hasSkinningSidecar) {
                 bindings.flags |= kLumenHWRTFlagHasSkinSidecar;
+            }
+            if (rtView->hasVoxelSidecar) {
+                bindings.flags |= kLumenHWRTFlagHasVoxelSidecar;
             }
         }
         bindings.instanceMetaCount = rtView->instanceMetaCount;

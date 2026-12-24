@@ -74,6 +74,8 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp
     Runtime/Render/Shadow/VirtualShadowMapsProjection.cpp
     Runtime/Render/Shadow/VirtualShadowMapTemporal.cpp
+    Runtime/Render/Shadow/StreamVoxelVSMRasterizer.cpp
+    Runtime/Render/Shadow/StreamPatchVSMRasterizer.cpp
     Runtime/Render/Shadow/VirtualShadowMapCasters.cpp
     Runtime/Render/Shadow/VirtualShadowMapLOD.cpp
     Runtime/Render/Shadow/VirtualShadowMapLODStatistics.cpp
@@ -81,6 +83,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/MaterialBinning.cpp
     Runtime/Render/StreamSkinning.cpp
     Runtime/Render/StreamAssembly.cpp
+    Runtime/Render/StreamVoxel.cpp
     Runtime/Render/ClusterLightGrid.cpp
     Runtime/Render/RealtimeDecals.cpp
     Runtime/Render/Core/RenderFrameContext.cpp
@@ -92,6 +95,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Streamer/SceneResourceManager.cpp
     Runtime/Render/SceneLightResources.cpp
     Runtime/Render/Environment/AtmosphereResources.cpp
+    Runtime/Render/Environment/CloudNeuralResources.cpp
     Runtime/Render/Subsystem/BuiltinRenderSubsystems.cpp
     Runtime/Render/Subsystem/EnvironmentLightingSubsystem.cpp
     Runtime/Render/Subsystem/GPUScene.cpp
@@ -108,6 +112,11 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Streamer/StreamCLASSkinning.cpp
     Runtime/Render/Streamer/StreamAssemblyExpander.cpp
     Runtime/Render/Streamer/StreamAssemblyRayShadow.cpp
+    Runtime/Render/Streamer/StreamPatchSplitter.cpp
+    Runtime/Render/Streamer/StreamPatchDiceRasterizer.cpp
+    Runtime/Render/Streamer/StreamRecomputeTangents.cpp
+    Runtime/Render/Streamer/StreamVoxelRasterizer.cpp
+    Runtime/Render/Streamer/StreamVoxelRayTracing.cpp
     Runtime/Render/Streamer/StreamCLASTemplateBounds.cpp
     Runtime/Render/Streamer/MeshletStreamCLASPool.cpp
     Runtime/Render/Streamer/MeshletStreamCompactCLASPool.cpp

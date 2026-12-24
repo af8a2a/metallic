@@ -1451,6 +1451,224 @@ TEST(SceneMeshletTest, StreamAssemblyCookAndTranscodeRoundTrip)
 
     asmAsset.close();
     transcodedAsset.close();
+
+    // 4. Combined Assembly + Voxel auto-bake cook must persist BOTH trailing footers and link Assembly -> VoxelCluster 0.
+    const fs::path asmVoxPath = dir / "assembly_voxel.meshstream.bin";
+    scene::MeshletStreamAssetOfflineBuildDesc asmVoxDesc{
+        .sourcePath = gltfPath,
+        .outputPath = asmVoxPath,
+        .assemblyOptions = {.autoExtract = true, .minAssemblyInstances = 2, .minPartsPerAssembly = 2},
+        .voxelOptions = {.autoBakeForAssemblies = true, .targetResolution = 20, .defaultCoarseSwitchError = 0.01f},
+    };
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline(asmVoxDesc, reason)) << reason;
+    scene::MeshletStreamAsset asmVoxAsset;
+    ASSERT_TRUE(asmVoxAsset.open(asmVoxPath, reason)) << reason;
+    ASSERT_TRUE(asmVoxAsset.hasAssemblies());
+    ASSERT_TRUE(asmVoxAsset.hasVoxels());
+    EXPECT_EQ(asmVoxAsset.assemblyCount(), 1u);
+    EXPECT_EQ(asmVoxAsset.assemblyInstanceCount(), kTrees);
+    EXPECT_EQ(asmVoxAsset.voxelClusterCount(), 1u);
+    EXPECT_GE(asmVoxAsset.voxelBrickCount(), 4u);
+    EXPECT_GE(asmVoxAsset.voxelAttributeCount(), 16u);
+    EXPECT_EQ(asmVoxAsset.voxelInstanceCount(), 0u);
+    EXPECT_EQ(asmVoxAsset.assemblies()[0].voxelClusterIndex, 0u);
+    EXPECT_NE(asmVoxAsset.assemblies()[0].flags & scene::kMeshletStreamAssemblyFlagVoxelCoarseProxy, 0u);
+    EXPECT_NEAR(asmVoxAsset.assemblies()[0].coarseSwitchError, 0.01f, 1e-5f);
+
+    // 4b. Default auto-bake (without explicit defaultCoarseSwitchError) must clamp coarseSwitchError >= voxelSize
+    // even if assemblyOptions requested a tiny sub-voxel switch error (UE6 subpixel voxel transition invariant).
+    const fs::path autoSubpixelPath = dir / "assembly_voxel_subpixel.meshstream.bin";
+    scene::MeshletStreamAssetOfflineBuildDesc autoSubpixelDesc{
+        .sourcePath = gltfPath,
+        .outputPath = autoSubpixelPath,
+        .assemblyOptions = {.autoExtract = true, .minAssemblyInstances = 2, .minPartsPerAssembly = 2, .defaultCoarseSwitchError = 0.005f},
+        .voxelOptions = {.autoBakeForAssemblies = true, .targetResolution = 20},
+    };
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline(autoSubpixelDesc, reason)) << reason;
+    scene::MeshletStreamAsset autoSubpixelAsset;
+    ASSERT_TRUE(autoSubpixelAsset.open(autoSubpixelPath, reason)) << reason;
+    ASSERT_TRUE(autoSubpixelAsset.hasAssemblies() && autoSubpixelAsset.hasVoxels());
+    EXPECT_GE(autoSubpixelAsset.assemblies()[0].coarseSwitchError,
+        autoSubpixelAsset.voxelClusters()[0].voxelSize * 0.999f);
+    autoSubpixelAsset.close();
+
+    // 5. Transcode must preserve BOTH Assembly and Voxel trailing directories bit-for-bit.
+    const fs::path asmVoxTransPath = dir / "assembly_voxel_transcoded.meshstream.bin";
+    ASSERT_TRUE(scene::transcodeMeshletStreamAsset(asmVoxPath, asmVoxTransPath, true, reason)) << reason;
+    scene::MeshletStreamAsset asmVoxTransAsset;
+    ASSERT_TRUE(asmVoxTransAsset.open(asmVoxTransPath, reason)) << reason;
+    ASSERT_TRUE(asmVoxTransAsset.hasAssemblies());
+    ASSERT_TRUE(asmVoxTransAsset.hasVoxels());
+    EXPECT_EQ(asmVoxTransAsset.voxelClusterCount(), asmVoxAsset.voxelClusterCount());
+    EXPECT_EQ(asmVoxTransAsset.voxelBrickCount(), asmVoxAsset.voxelBrickCount());
+    EXPECT_EQ(asmVoxTransAsset.voxelAttributeCount(), asmVoxAsset.voxelAttributeCount());
+    EXPECT_EQ(std::memcmp(asmVoxTransAsset.voxelClusters().data(), asmVoxAsset.voxelClusters().data(),
+        asmVoxAsset.voxelClusters().size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(asmVoxTransAsset.voxelBricks().data(), asmVoxAsset.voxelBricks().data(),
+        asmVoxAsset.voxelBricks().size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(asmVoxTransAsset.voxelAttributes().data(), asmVoxAsset.voxelAttributes().data(),
+        asmVoxAsset.voxelAttributes().size_bytes()), 0);
+    asmVoxAsset.close();
+    asmVoxTransAsset.close();
+
+    // 6. Voxels-only standalone cook (no Assemblies) must persist Voxel footer & standalone instances.
+    const fs::path voxOnlyPath = dir / "voxel_only.meshstream.bin";
+    scene::MeshletStreamAssetOfflineBuildDesc voxOnlyDesc{
+        .sourcePath = gltfPath,
+        .outputPath = voxOnlyPath,
+        .voxelOptions = {.autoBakeForAssemblies = false, .autoBakeStandalonePrimitives = true, .targetResolution = 16},
+    };
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline(voxOnlyDesc, reason)) << reason;
+    scene::MeshletStreamAsset voxOnlyAsset;
+    ASSERT_TRUE(voxOnlyAsset.open(voxOnlyPath, reason)) << reason;
+    EXPECT_FALSE(voxOnlyAsset.hasAssemblies());
+    ASSERT_TRUE(voxOnlyAsset.hasVoxels());
+    EXPECT_EQ(voxOnlyAsset.voxelClusterCount(), 3u);
+    EXPECT_EQ(voxOnlyAsset.voxelInstanceCount(), voxOnlyAsset.instanceCount());
+    voxOnlyAsset.close();
+
+    fs::remove_all(dir, ec);
+}
+
+TEST(SceneMeshletTests, AutoExtractAssembliesFarFromOriginRotatedScaled)
+{
+    namespace fs = std::filesystem;
+    namespace scene = metallic::scene;
+    const fs::path dir = fs::temp_directory_path() / "metallic_assembly_far_origin_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    std::vector<uint8_t> bin;
+    auto appendBytes = [&](const void* data, size_t bytes) -> size_t {
+        while ((bin.size() & 3u) != 0u) { bin.push_back(0u); }
+        const size_t off = bin.size();
+        const auto* ptr = static_cast<const uint8_t*>(data);
+        bin.insert(bin.end(), ptr, ptr + bytes);
+        return off;
+    };
+
+    struct PrimBuf { size_t posOff, posBytes, normOff, normBytes, idxOff, idxBytes; float mn[3], mx[3]; };
+    auto writeQuad = [&](float w, float h) -> PrimBuf {
+        const float pos[12] = { -w, 0.0f, 0.0f, w, 0.0f, 0.0f, w, h, 0.0f, -w, h, 0.0f };
+        const float nrm[12] = { 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1 };
+        const uint16_t idx[6] = { 0, 1, 2, 0, 2, 3 };
+        return PrimBuf{
+            appendBytes(pos, sizeof(pos)), sizeof(pos),
+            appendBytes(nrm, sizeof(nrm)), sizeof(nrm),
+            appendBytes(idx, sizeof(idx)), sizeof(idx),
+            {-w, 0.0f, 0.0f}, {w, h, 0.0f},
+        };
+    };
+
+    const PrimBuf trunk = writeQuad(0.25f, 3.0f);
+    const PrimBuf branch = writeQuad(0.45f, 0.45f);
+    {
+        std::ofstream out(dir / "FarForest.bin", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+
+    // Place 8 identical trees ~150m from the origin with varied yaw rotations and uniform scales
+    // so float32 parent*child + invRoot*child would otherwise suffer quantization bin splits.
+    constexpr uint32_t kTrees = 8u;
+    constexpr uint32_t kBranchesPerTree = 6u;
+    std::ostringstream nodesJson;
+    std::ostringstream rootNodesJson;
+    uint32_t nextNode = 0u;
+    bool firstNode = true;
+    auto pushNode = [&](const std::string& body) -> uint32_t {
+        if (!firstNode) { nodesJson << ",\n"; }
+        firstNode = false;
+        nodesJson << "    " << body;
+        return nextNode++;
+    };
+
+    for (uint32_t t = 0u; t < kTrees; ++t) {
+        const uint32_t rootIdx = nextNode;
+        if (t > 0u) { rootNodesJson << ", "; }
+        rootNodesJson << rootIdx;
+
+        std::ostringstream children;
+        for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+            if (b > 0u) { children << ", "; }
+            children << (rootIdx + 1u + b);
+        }
+        const double tx = 142.37 + double(t) * 13.81;
+        const double tz = -158.91 + double(t % 3u) * 21.47;
+        const double yaw = 0.41 + double(t) * 0.79;
+        const double qy = std::sin(yaw * 0.5);
+        const double qw = std::cos(yaw * 0.5);
+        const double sc = 0.83 + double(t) * 0.06;
+        pushNode("{\"name\":\"FarTree_" + std::to_string(t) + "\",\"mesh\":0,"
+            "\"translation\":[" + std::to_string(tx) + ",1.75," + std::to_string(tz) + "],"
+            "\"rotation\":[0.0," + std::to_string(qy) + ",0.0," + std::to_string(qw) + "],"
+            "\"scale\":[" + std::to_string(sc) + "," + std::to_string(sc) + "," + std::to_string(sc) + "],"
+            "\"children\":[" + children.str() + "]}");
+        for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+            const double bx = (b & 1u) ? 0.62 : -0.58;
+            const double by = 0.85 + double(b) * 0.31;
+            const double bz = (b % 3u == 0u) ? 0.27 : -0.19;
+            const double byaw = 0.23 + double(b) * 0.52;
+            pushNode("{\"name\":\"FarBranch_" + std::to_string(t) + "_" + std::to_string(b) + "\",\"mesh\":1,"
+                "\"translation\":[" + std::to_string(bx) + "," + std::to_string(by) + "," + std::to_string(bz) + "],"
+                "\"rotation\":[0.0," + std::to_string(std::sin(byaw * 0.5)) + ",0.0," +
+                std::to_string(std::cos(byaw * 0.5)) + "]}");
+        }
+    }
+
+    const fs::path gltfPath = dir / "FarForest.gltf";
+    {
+        std::ofstream out(gltfPath, std::ios::binary | std::ios::trunc);
+        out << "{\n"
+            << "  \"asset\": {\"version\": \"2.0\"},\n"
+            << "  \"scene\": 0,\n"
+            << "  \"scenes\": [{\"nodes\": [" << rootNodesJson.str() << "]}],\n"
+            << "  \"nodes\": [\n" << nodesJson.str() << "\n  ],\n"
+            << "  \"materials\": [\n"
+            << "    {\"name\":\"Bark\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.45,0.28,0.16,1.0]}},\n"
+            << "    {\"name\":\"Foliage\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.14,0.72,0.20,1.0]}}\n"
+            << "  ],\n"
+            << "  \"meshes\": [\n"
+            << "    {\"name\":\"TrunkMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0}]},\n"
+            << "    {\"name\":\"BranchMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":3,\"NORMAL\":4},\"indices\":5,\"material\":1}]}\n"
+            << "  ],\n"
+            << "  \"buffers\": [{\"uri\":\"FarForest.bin\",\"byteLength\":" << bin.size() << "}],\n"
+            << "  \"bufferViews\": [\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << trunk.posOff << ",\"byteLength\":" << trunk.posBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << trunk.normOff << ",\"byteLength\":" << trunk.normBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << trunk.idxOff << ",\"byteLength\":" << trunk.idxBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << branch.posOff << ",\"byteLength\":" << branch.posBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << branch.normOff << ",\"byteLength\":" << branch.normBytes << "},\n"
+            << "    {\"buffer\":0,\"byteOffset\":" << branch.idxOff << ",\"byteLength\":" << branch.idxBytes << "}\n"
+            << "  ],\n"
+            << "  \"accessors\": [\n"
+            << "    {\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << trunk.mn[0] << "," << trunk.mn[1] << "," << trunk.mn[2] << "],\"max\":[" << trunk.mx[0] << "," << trunk.mx[1] << "," << trunk.mx[2] << "]},\n"
+            << "    {\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+            << "    {\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},\n"
+            << "    {\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[" << branch.mn[0] << "," << branch.mn[1] << "," << branch.mn[2] << "],\"max\":[" << branch.mx[0] << "," << branch.mx[1] << "," << branch.mx[2] << "]},\n"
+            << "    {\"bufferView\":4,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\n"
+            << "    {\"bufferView\":5,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}\n"
+            << "  ]\n"
+            << "}\n";
+    }
+
+    std::string reason;
+    const fs::path asmPath = dir / "far_assembly.meshstream.bin";
+    scene::MeshletStreamAssetOfflineBuildDesc asmDesc{
+        .sourcePath = gltfPath,
+        .outputPath = asmPath,
+        .assemblyOptions = {.autoExtract = true, .minAssemblyInstances = 2, .minPartsPerAssembly = 2},
+    };
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline(asmDesc, reason)) << reason;
+
+    scene::MeshletStreamAsset asmAsset;
+    ASSERT_TRUE(asmAsset.open(asmPath, reason)) << reason;
+    ASSERT_TRUE(asmAsset.hasAssemblies());
+    EXPECT_EQ(asmAsset.assemblyCount(), 1u);
+    EXPECT_EQ(asmAsset.assemblyPartCount(), kBranchesPerTree);
+    EXPECT_EQ(asmAsset.assemblyInstanceCount(), kTrees);
+    asmAsset.close();
+
     fs::remove_all(dir, ec);
 }
 

@@ -808,6 +808,11 @@ void MeshletStreamRuntime::reset()
     clasSkinning_.reset();
     assemblyExpander_.reset();
     assemblyRayShadow_.reset();
+    voxelRasterizer_.reset();
+    voxelRayTracing_.reset();
+    recomputeTangents_.reset();
+    patchSplitter_.reset();
+    patchDiceRasterizer_.reset();
     tlasInstanceCapacity_ = 0;
     retiredTlas_.clear();
     retiredTlasBuffers_.clear();
@@ -1741,6 +1746,11 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
     lodTransitionHistoryBytes_ = 0;
     rtLodHistoryBytes_ = 0;
     for (const auto& instance : instances) {
+        const bool assemblyOwned = (instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u;
+        if (assemblyOwned) {
+            topology.push_back(UINT32_MAX);
+            continue;
+        }
         topology.push_back(static_cast<uint32_t>(stateWords));
         if (instance.primitiveIndex < primitives.size()) {
             // Active/mask pairs, sparse header and the previous/current active
@@ -1768,6 +1778,14 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
     demandInstanceOffsetsOffset_ = static_cast<uint32_t>(topology.size());
     uint64_t demandBits = 0, demandTasks = 0;
     for (const auto& instance : instances) {
+        const bool assemblyOwned = (instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u;
+        if (assemblyOwned) {
+            topology.push_back(0u);
+            topology.push_back(0u);
+            topology.push_back(0u);
+            topology.push_back(0u);
+            continue;
+        }
         topology.push_back(static_cast<uint32_t>(demandBits));
         if (instance.primitiveIndex < primitives.size()) { demandBits += primitives[instance.primitiveIndex].groupCount; }
         topology.push_back(static_cast<uint32_t>(demandBits));
@@ -1791,6 +1809,7 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
     demandTaskOffset_ = static_cast<uint32_t>(topology.size());
     if (distributedPageDemand_) {
         for (uint32_t instance = 0; instance < instances.size(); ++instance) {
+            if ((instances[instance].visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u) { continue; }
             if (instances[instance].primitiveIndex >= demandRoots.size()) { continue; }
             for (uint32_t root : demandRoots[instances[instance].primitiveIndex]) {
                 topology.push_back(root);

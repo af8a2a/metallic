@@ -2833,6 +2833,9 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
     deviceImpl->shaderFloat16Enabled = selectedFeatures.shaderFloat16;
     deviceImpl->shaderInt16Enabled = selectedFeatures.shaderInt16;
     deviceImpl->shaderInt64Enabled = selectedFeatures.shaderInt64;
+    deviceImpl->vulkanMemoryModelEnabled = enabledFeatureChain.vulkan12Features.vulkanMemoryModel == VK_TRUE;
+    deviceImpl->vulkanMemoryModelDeviceScopeEnabled =
+        enabledFeatureChain.vulkan12Features.vulkanMemoryModelDeviceScope == VK_TRUE;
     deviceImpl->rayTracingPipelineEnabled = selectedFeatures.rayTracingPipeline;
     deviceImpl->capabilities.subPixelPrecisionBits = selectedProperties.limits.subPixelPrecisionBits;
     deviceImpl->bufferDeviceAddressEnabled = selectedFeatures.usesBufferDeviceAddress();
@@ -3022,6 +3025,8 @@ struct VulkanNativeAccess {
             .shaderFloat64Enabled = false,
             .shaderInt16Enabled = device.impl_->shaderInt16Enabled,
             .shaderInt64Enabled = device.impl_->shaderInt64Enabled,
+            .vulkanMemoryModelEnabled = device.impl_->vulkanMemoryModelEnabled,
+            .vulkanMemoryModelDeviceScopeEnabled = device.impl_->vulkanMemoryModelDeviceScopeEnabled,
             .validationEnabled = device.impl_->validationEnabled,
             .synchronizationValidationEnabled = device.impl_->synchronizationValidationEnabled,
             .validationMessengerActive = device.impl_->debugMessenger != VK_NULL_HANDLE,

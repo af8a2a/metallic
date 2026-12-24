@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Shadow/StreamPatchVSMRasterizer.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapLOD.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapLODInterop.h"
 #include "Runtime/Scene/Scene.h"
@@ -49,6 +50,9 @@ struct VirtualShadowMapCasterSettings
     // Uniform dyadic patch splits, independent of the primary camera. Depth 2
     // emits sixteen times as many microtriangles as depth 0 at the same factor.
     uint32_t subdivisionDepth = 0;
+    bool adaptivePatchShadows = false;
+    uint32_t adaptiveShadowMaxSplitDepth = 4;
+    float adaptiveShadowTexels = 4.0f;
     // Empty or one published height view per material, already in ShaderRead.
     std::span<TextureView* const> displacementTextures;
     // Immutable physical image/mip publication, including alpha and height.
@@ -106,6 +110,29 @@ struct VirtualShadowMapShadowLODDiagnostics
     std::vector<std::array<uint32_t, 3>> selectedClusterIDs;
 };
 
+struct VirtualShadowMapVoxelCasters
+{
+    Buffer* clusters = nullptr;
+    Buffer* bricks = nullptr;
+    Buffer* instances = nullptr;
+    Buffer* dynamicInstances = nullptr;
+    Buffer* stats = nullptr;
+    uint32_t clusterCount = 0;
+    uint32_t brickCount = 0;
+    uint32_t staticInstanceCount = 0;
+    uint32_t dynamicInstanceCapacity = 0;
+    bool hasAssemblyProxies = false;
+    uint64_t revision = 0;
+
+    bool valid() const
+    {
+        return clusters != nullptr && bricks != nullptr &&
+            clusterCount > 0u && brickCount > 0u &&
+            ((instances != nullptr && staticInstanceCount > 0u) ||
+             (hasAssemblyProxies && dynamicInstances != nullptr && stats != nullptr && dynamicInstanceCapacity > 0u));
+    }
+};
+
 struct VirtualShadowMapCasterResources
 {
     Buffer* parameters = nullptr;
@@ -131,6 +158,8 @@ struct VirtualShadowMapCasterResources
     // CPU-only immutable primitive topology, shared across base upload snapshots.
     std::shared_ptr<VirtualShadowMapLODMetadataCache> lodMetadata;
     std::shared_ptr<VirtualShadowMapGPUHierarchy> gpuLOD;
+    VirtualShadowMapVoxelCasters voxelCasters;
+    VirtualShadowMapAdaptivePatchCasters adaptivePatchCasters;
     // Sorted by id. Hidden/deleted casters are absent so the cache can invalidate
     // their previous bounds when comparing committed snapshots.
     std::vector<VirtualShadowMapCasterState> states;

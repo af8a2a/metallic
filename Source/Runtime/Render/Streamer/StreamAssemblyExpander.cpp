@@ -143,16 +143,23 @@ Result<> StreamAssemblyExpander::record(
     push.assemblyInstanceCount = inputs.assembly.instanceCount;
     push.skinBoneCount = inputs.assembly.skinBoneCount;
     push.runtimeTransformCapacity = p.transformCapacity;
+    push.voxelDynamicInstancesBuffer = inputs.voxelDynamicInstancesHandle;
+    push.voxelStatsBuffer = inputs.voxelStatsHandle;
+    push.voxelDynamicInstanceCapacity = inputs.voxelDynamicInstanceCapacity;
+    push.pageRequestsBuffer = inputs.pageRequestsHandle;
+    push.voxelClusterCount = inputs.voxelClusterCount;
 
     if (auto r = registerOpt(inputs.assembly.assemblies, push.assembliesBuffer); !r) { return r; }
     if (auto r = registerOpt(inputs.assembly.parts, push.partsBuffer); !r) { return r; }
     if (auto r = registerOpt(inputs.assembly.boneInfluences, push.boneInfluencesBuffer); !r) { return r; }
     if (auto r = registerOpt(inputs.assembly.instances, push.assemblyInstancesBuffer); !r) { return r; }
     if (auto r = registerOpt(inputs.assembly.skinBones, push.skinBonesBuffer); !r) { return r; }
+    if (auto r = registerOpt(inputs.voxelClusters, push.voxelClustersBuffer); !r) { return r; }
 
     auto* frameCtx = RenderFrameContext::from(commands);
     for (Buffer* buf : {inputs.assembly.assemblies, inputs.assembly.parts, inputs.assembly.boneInfluences,
-            inputs.assembly.instances, inputs.assembly.skinBones, p.runtimeTransforms.get(), p.stats.get()}) {
+            inputs.assembly.instances, inputs.assembly.skinBones, inputs.voxelClusters,
+            p.runtimeTransforms.get(), p.stats.get()}) {
         if (buf == nullptr) { continue; }
         auto alloc = buf->retainAllocation();
         if (frameCtx != nullptr) { frameCtx->retain(alloc); }

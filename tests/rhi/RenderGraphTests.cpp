@@ -2112,8 +2112,9 @@ public:
     RHITestResult run(RHITestContext&) override
     {
         const auto scenes = render::listGPUDrivenSceneSamples();
-        if (scenes.size() != 2 || scenes[0].name != "MiniZorah" || scenes[1].name != "ZorahFull") {
-            return RHITestResult::fail("GPUDriven scene selector must expose MiniZorah and ZorahFull only");
+        if (scenes.size() != 3 || scenes[0].name != "MiniZorah" || scenes[1].name != "ZorahFull" ||
+            scenes[2].name != "Forest") {
+            return RHITestResult::fail("GPUDriven scene selector must expose MiniZorah, ZorahFull and Forest only");
         }
         for (const auto& scene : scenes) {
             for (const auto& path : {std::filesystem::path(scene.scenePath),
@@ -2144,14 +2145,17 @@ public:
                 return RHITestResult::fail("Scene preset must select metadata streaming, its own source and camera");
             }
             const bool full = scene.id == render::kGPUDrivenZorahFullSampleId;
+            const char* expectedStream = full
+                ? "Asset/ZorahFull/zorah_textured_public.v1.gltf.meshstream.bin"
+                : (scene.id == render::kGPUDrivenForestSampleId
+                    ? "Asset/MeshletCache/ForestCook/Forest.meshstream.bin"
+                    : "Asset/MeshletCache/MiniZorahCook/MiniZorah.meshstream.bin");
             if (vbuffer->properties.value("maxResidentBytes", uint64_t(0)) !=
                     (full ? 3758096384ull : 536870912ull) ||
                 vbuffer->properties.value("maxClasBytes", uint64_t(0)) !=
                     (full ? 2147483648ull : 268435456ull) ||
                 vbuffer->properties.value("compactShadingAttributes", false) != full ||
-                vbuffer->properties.value("streamAssetPath", "") !=
-                    (full ? "Asset/ZorahFull/zorah_textured_public.v1.gltf.meshstream.bin" :
-                            "Asset/MeshletCache/MiniZorahCook/MiniZorah.meshstream.bin")) {
+                vbuffer->properties.value("streamAssetPath", "") != expectedStream) {
                 return RHITestResult::fail("Scene switch must load the matching cook, attribute layout and budgets");
             }
         }
