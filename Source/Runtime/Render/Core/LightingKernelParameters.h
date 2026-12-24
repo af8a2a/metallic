@@ -97,9 +97,25 @@ struct BuildReGIRParams {
     LightRectData rectLights;
 };
 
+// linearSamplerHandle: kEnvironmentPrecomputeInvalidSampler (0xFFFFFFFFu) selects the software
+//   filter fallback; any valid bindless sampler index enables hardware trilinear SampleLevel when
+//   procedural == 0u (requires Linear/Linear/Linear, Repeat-U, ClampToEdge-V, minLod=0, maxLod>=mipCount).
+// specularLayerRange: 0u processes all specular layers (0..kEnvironmentFilterLayers-1); otherwise
+//   packs (startLayer & 0xFFFFu) | ((layerCount & 0xFFFFu) << 16u) for time-sliced GGX updates.
 struct EnvironmentLightingPrecomputePush {
+#ifdef __cplusplus
+    LightUInt mode = 0u;
+    LightUInt width = 0u;
+    LightUInt height = 0u;
+    LightUInt partialCount = 0u;
+    LightUInt dispatchWidth = 0u;
+    LightUInt procedural = 0u;
+    LightUInt linearSamplerHandle = 0xFFFFFFFFu;
+    LightUInt specularLayerRange = 0u;
+#else
     LightUInt mode, width, height, partialCount;
-    LightUInt dispatchWidth, procedural, padding1, padding2;
+    LightUInt dispatchWidth, procedural, linearSamplerHandle, specularLayerRange;
+#endif
 };
 struct EnvironmentLightingPrecomputeParams {
     LightSampledImage radiance;
@@ -108,6 +124,11 @@ struct EnvironmentLightingPrecomputeParams {
 };
 
 #ifdef __cplusplus
+inline constexpr uint32_t kEnvironmentPrecomputeInvalidSampler = 0xFFFFFFFFu;
+inline constexpr uint32_t packEnvironmentSpecularLayerRange(uint32_t startLayer, uint32_t layerCount) noexcept
+{
+    return (startLayer & 0xFFFFu) | ((layerCount & 0xFFFFu) << 16u);
+}
 inline constexpr uint64_t kClusterLightGridBuildABI = 0x4347524944000002ull;
 inline constexpr uint64_t kLightGridDebugABI = 0x4c47444247000002ull;
 inline constexpr uint64_t kPrepareLightsPdfABI = 0x4c50444600000003ull;
@@ -119,6 +140,7 @@ static_assert(sizeof(PrepareLightsPdfParams) == 68 && offsetof(PrepareLightsPdfP
     offsetof(PrepareLightsPdfParams, rectLights) == 56);
 static_assert(sizeof(BuildReGIRParams) == 112 && offsetof(BuildReGIRParams, settings) == 32 &&
     offsetof(BuildReGIRParams, rectLights) == 96);
+static_assert(sizeof(EnvironmentLightingPrecomputePush) == 32);
 static_assert(sizeof(EnvironmentLightingPrecomputeParams) == 72 && offsetof(EnvironmentLightingPrecomputeParams, settings) == 40);
 #endif
 } // namespace metallic::render (C++) / Metallic (Slang)

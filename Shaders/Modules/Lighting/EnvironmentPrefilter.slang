@@ -34,12 +34,48 @@ internal int2 environmentFilterTexel(int2 pixel, int2 size)
     return int2((pixel.x % size.x + size.x) % size.x, clamp(pixel.y, 0, size.y - 1));
 }
 
-public float3 environmentFilterSourceMip(Texture2D<float4> source, float3 direction, uint mip)
+public struct EnvironmentFilterSourceInfo
 {
-    uint width, height, levels;
-    source.GetDimensions(mip, width, height, levels);
-    float2 texel = environmentFilterUv(direction) * float2(width, height) - 0.5;
-    int2 p = int2(floor(texel)), size = int2(width, height);
+    public uint width;
+    public uint height;
+    public uint levels;
+    public float fHeight;
+    public float latitudeStep;
+    public float constSolidAngle;
+    public float maxMip;
+};
+
+public EnvironmentFilterSourceInfo environmentFilterSourceInfo(Texture2D<float4> source)
+{
+    EnvironmentFilterSourceInfo info;
+    source.GetDimensions(0, info.width, info.height, info.levels);
+    info.fHeight = float(info.height);
+    info.latitudeStep = 3.14159265359 / info.fHeight;
+    info.constSolidAngle = (6.28318530718 / float(info.width)) * 2.0 * sin(0.5 * info.latitudeStep);
+    info.maxMip = float(max(info.levels, 1u) - 1u);
+    return info;
+}
+
+public float environmentFilterSourceMipLevel(EnvironmentFilterSourceInfo info, float uvY, float sampleSolidAngle)
+{
+    // A lat-long texel covers less solid angle near the poles. Using the local
+    // row area avoids undersampling bright polar texels and keeps wrap continuity.
+    float row = min(floor(uvY * info.fHeight), info.fHeight - 1.0);
+    float texelSolidAngle = info.constSolidAngle * sin((row + 0.5) * info.latitudeStep);
+    // Overlap adjacent quadrature footprints by one mip to suppress residual
+    // aliasing from sub-texel HDR emitters at this finite sample count.
+    return clamp(0.5 * log2(max(4.0 * sampleSolidAngle / max(texelSolidAngle, 1e-12), 1.0)), 0.0, info.maxMip);
+}
+
+public float3 environmentFilterSourceMipUv(
+    Texture2D<float4> source,
+    float2 uv,
+    uint mipWidth,
+    uint mipHeight,
+    uint mip)
+{
+    float2 texel = uv * float2(mipWidth, mipHeight) - 0.5;
+    int2 p = int2(floor(texel)), size = int2(mipWidth, mipHeight);
     float2 f = frac(texel);
     return lerp(lerp(source.Load(int3(environmentFilterTexel(p, size), mip)).rgb,
                      source.Load(int3(environmentFilterTexel(p + int2(1, 0), size), mip)).rgb, f.x),
@@ -47,22 +83,46 @@ public float3 environmentFilterSourceMip(Texture2D<float4> source, float3 direct
                      source.Load(int3(environmentFilterTexel(p + int2(1, 1), size), mip)).rgb, f.x), f.y);
 }
 
-public float3 environmentFilterSource(Texture2D<float4> source, float3 direction, float sampleSolidAngle)
+public float3 environmentFilterSourceMip(Texture2D<float4> source, float3 direction, uint mip)
 {
     uint width, height, levels;
-    source.GetDimensions(0, width, height, levels);
-    // A lat-long texel covers less solid angle near the poles. Using the local
-    // row area avoids undersampling bright polar texels and keeps wrap continuity.
-    float row = min(floor(environmentFilterUv(direction).y * height), float(height - 1));
-    float latitudeStep = 3.14159265359 / float(height);
-    float texelSolidAngle = (6.28318530718 / float(width)) *
-        2.0 * sin((row + 0.5) * latitudeStep) * sin(0.5 * latitudeStep);
-    // Overlap adjacent quadrature footprints by one mip to suppress residual
-    // aliasing from sub-texel HDR emitters at this finite sample count.
-    float mip = clamp(0.5 * log2(max(4.0 * sampleSolidAngle / max(texelSolidAngle, 1e-12), 1.0)), 0.0, float(levels - 1));
-    uint lo = uint(floor(mip)), hi = min(lo + 1u, levels - 1u);
-    return lerp(environmentFilterSourceMip(source, direction, lo),
-        environmentFilterSourceMip(source, direction, hi), frac(mip));
+    source.GetDimensions(mip, width, height, levels);
+    return environmentFilterSourceMipUv(source, environmentFilterUv(direction), width, height, mip);
+}
+
+public float3 environmentFilterSource(
+    Texture2D<float4> source,
+    EnvironmentFilterSourceInfo info,
+    float3 direction,
+    float sampleSolidAngle)
+{
+    float2 uv = environmentFilterUv(direction);
+    float mip = environmentFilterSourceMipLevel(info, uv.y, sampleSolidAngle);
+    uint lo = uint(floor(mip));
+    uint hi = min(lo + 1u, max(info.levels, 1u) - 1u);
+    float3 loValue = environmentFilterSourceMipUv(
+        source, uv, max(info.width >> lo, 1u), max(info.height >> lo, 1u), lo);
+    if (hi == lo) { return loValue; }
+    float3 hiValue = environmentFilterSourceMipUv(
+        source, uv, max(info.width >> hi, 1u), max(info.height >> hi, 1u), hi);
+    return lerp(loValue, hiValue, frac(mip));
+}
+
+public float3 environmentFilterSource(Texture2D<float4> source, float3 direction, float sampleSolidAngle)
+{
+    return environmentFilterSource(source, environmentFilterSourceInfo(source), direction, sampleSolidAngle);
+}
+
+public float3 environmentFilterSourceHardware(
+    Texture2D<float4> source,
+    SamplerState linearSampler,
+    EnvironmentFilterSourceInfo info,
+    float3 direction,
+    float sampleSolidAngle)
+{
+    float2 uv = environmentFilterUv(direction);
+    float mip = environmentFilterSourceMipLevel(info, uv.y, sampleSolidAngle);
+    return source.SampleLevel(linearSampler, uv, mip).rgb;
 }
 
 public float3 environmentFilterLayer(StructuredBuffer<float4> source, float3 direction, uint layer)
