@@ -718,7 +718,7 @@ Result<> MeshletStreamRuntime::ensureVoxelRasterizer()
     }
     std::string initLog;
     auto rasterizer = std::make_shared<StreamVoxelRasterizer>();
-    if (auto r = rasterizer->initialize(*device_, registry_, 65536u, 4096u, initLog); !r) {
+    if (auto r = rasterizer->initialize(*device_, registry_, 1048576u, 16384u, initLog); !r) {
         spdlog::error("[MeshletStreamRuntime] StreamVoxelRasterizer initialize failed: {}", initLog);
         return r;
     }
@@ -907,7 +907,7 @@ Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
     if (!assemblyExpander_) {
         std::string initLog;
         auto expander = std::make_shared<StreamAssemblyExpander>();
-        if (auto r = expander->initialize(*device_, registry_, 65536u, initLog); !r) {
+        if (auto r = expander->initialize(*device_, registry_, 131072u, initLog); !r) {
             spdlog::error("[MeshletStreamRuntime] Assembly expander initialize failed: {}", initLog);
             return r;
         }
@@ -945,10 +945,11 @@ Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
         .groupsHandle = groupHandle_.shaderIndex(),
         .pageTableHandle = pageTableHandle_.shaderIndex(),
         .paramsHandle = paramsHandle_.shaderIndex(),
-        .assembly = streamAssemblyView_,
+        .pageRequestsHandle = requestHandle_.valid() ? requestHandle_.shaderIndex() : UINT32_MAX,
         .voxelDynamicInstancesHandle = voxelDynamicInstancesHandle,
         .voxelStatsHandle = voxelStatsHandle,
         .voxelDynamicInstanceCapacity = voxelDynamicInstanceCapacity,
+        .assembly = streamAssemblyView_,
     }, log);
     if (!result) { spdlog::error("[MeshletStreamRuntime] Assembly expand failed: {}", log); }
     return result;

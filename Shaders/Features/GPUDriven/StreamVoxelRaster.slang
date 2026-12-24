@@ -85,12 +85,14 @@ void rasterizeVoxelInstance(
         if ((rawBrick.reverseBrickBitsLo | rawBrick.reverseBrickBitsHi) == 0u) { continue; }
         DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(rawBrick);
 
-        // Project 8 corners of Brick's local AABB to screen pixels.
+        // Project 8 corners of Brick's local AABB to screen pixels and track conservative near depth (reverse-Z).
         float3 bMinLocal = float3(brick.startPos) * voxelSize;
         float3 bMaxLocal = float3(brick.startPos + int3(brick.brickMax)) * voxelSize;
         float2 minScreen = float2(1e9, 1e9);
         float2 maxScreen = float2(-1e9, -1e9);
+        float maxCornerDepth = 0.0;
         bool anyInFront = false;
+        bool anyBehind = false;
         [unroll]
         for (uint corner = 0u; corner < 8u; ++corner) {
             float3 lp = float3(
@@ -104,9 +106,14 @@ void rasterizeVoxelInstance(
                 float2 s = (clip.xy / clip.w * 0.5 + 0.5) * viewport;
                 minScreen = min(minScreen, s);
                 maxScreen = max(maxScreen, s);
+                maxCornerDepth = max(maxCornerDepth, saturate(clip.z / clip.w));
+            } else {
+                anyBehind = true;
             }
         }
         if (!anyInFront) { continue; }
+        if (anyBehind) { maxCornerDepth = 1.0; }
+        uint maxCornerKey = asuint(min(maxCornerDepth + 1e-4, 1.0));
 
         // Expand slightly to preserve subpixel voxel coverage (UE6 micro-brick guard).
         int2 minPx = max(int2(floor(minScreen)), int2(0, 0));
@@ -117,38 +124,20 @@ void rasterizeVoxelInstance(
         if ((maxPx.x - minPx.x) > 128) { maxPx.x = minPx.x + 128; }
         if ((maxPx.y - minPx.y) > 128) { maxPx.y = minPx.y + 128; }
 
-        // Resolve brick's representative material for MaterialBinning (first occupied voxel or override).
-        uint brickMat = effectiveClusterMat;
-        if (inst.materialOverrideIndex == kStreamVoxelInvalidIndex && gPush.attributeCount > 0u) {
-            uint firstAttrIdx = cluster.attrBaseOffset + brick.vertOffset;
-            if (firstAttrIdx < gPush.attributeCount) {
-                uint attrMat = attributes[firstAttrIdx].materialIndex;
-                if (attrMat != kStreamVoxelInvalidIndex) {
-                    brickMat = attrMat;
-                }
-            }
-        }
-        if (brickMat == kStreamVoxelInvalidIndex) { brickMat = 0u; }
-
-        // Allocate one visible brick slot shared across all hit pixels of this brick.
-        uint vbIdx = 0u;
-        InterlockedAdd(stats[0].visibleBricks, 1u, vbIdx);
-        if (vbIdx >= gPush.visibleBrickCapacity) {
-            InterlockedAdd(stats[0].overflowBricks, 1u);
-            continue;
-        }
-        StreamVoxelVisibleBrick vb;
-        vb.voxelInstanceIndex = isDynamicProxy ? (instIdx | kStreamVoxelDynamicInstBit) : instIdx;
-        vb.brickIndex = brickIdx;
-        vb.clusterIndex = inst.clusterIndex;
-        vb.materialIndex = brickMat;
-        visibleBricks[vbIdx] = vb;
-
+        // Lazily allocate a visible brick slot ONLY on the first pixel that actually hits
+        // and passes depth test, avoiding wasted slots and non-deterministic overflow flickering.
+        uint vbIdx = 0xffffffffu;
+        bool brickOverflowed = false;
         uint pixelsTested = 0u;
         uint hitsHere = 0u;
         float2 jitter = view.frame.z != 0u ? view.jitter.xy : float2(0.0, 0.0);
-        for (int py = minPx.y; py <= maxPx.y; ++py) {
+        for (int py = minPx.y; py <= maxPx.y && !brickOverflowed; ++py) {
+            uint rowBase = uint(py) * gPush.width;
             for (int px = minPx.x; px <= maxPx.x; ++px) {
+                uint pixelAddr = rowBase + uint(px);
+                uint existingKey = uint(pixelBuffer[pixelAddr] >> 32u);
+                if (maxCornerKey <= existingKey) { continue; }
+
                 ++pixelsTested;
                 float2 pixelCenter = float2(float(px) + 0.5, float(py) + 0.5) + jitter;
                 float3 roWorld = rayOriginFromPixel(pixelCenter, view);
@@ -168,8 +157,38 @@ void rasterizeVoxelInstance(
                     if (hitClip.w > 1e-5) {
                         float depth = saturate(hitClip.z / hitClip.w);
                         uint key = asuint(depth);
+                        if (key <= existingKey) { continue; }
+
+                        if (vbIdx == 0xffffffffu) {
+                            uint allocated = 0u;
+                            InterlockedAdd(stats[0].visibleBricks, 1u, allocated);
+                            if (allocated >= gPush.visibleBrickCapacity) {
+                                InterlockedAdd(stats[0].overflowBricks, 1u);
+                                brickOverflowed = true;
+                                break;
+                            }
+                            uint brickMat = effectiveClusterMat;
+                            if (inst.materialOverrideIndex == kStreamVoxelInvalidIndex && gPush.attributeCount > 0u) {
+                                uint firstAttrIdx = cluster.attrBaseOffset + brick.vertOffset;
+                                if (firstAttrIdx < gPush.attributeCount) {
+                                    uint attrMat = attributes[firstAttrIdx].materialIndex;
+                                    if (attrMat != kStreamVoxelInvalidIndex) {
+                                        brickMat = attrMat;
+                                    }
+                                }
+                            }
+                            if (brickMat == kStreamVoxelInvalidIndex) { brickMat = 0u; }
+                            StreamVoxelVisibleBrick vb;
+                            vb.voxelInstanceIndex = isDynamicProxy ? (instIdx | kStreamVoxelDynamicInstBit) : instIdx;
+                            vb.brickIndex = brickIdx;
+                            vb.clusterIndex = inst.clusterIndex;
+                            vb.materialIndex = brickMat;
+                            visibleBricks[allocated] = vb;
+                            vbIdx = allocated;
+                        }
+
                         uint visId = packStreamVoxelVisibilityId(vbIdx, hitVoxel);
-                        InterlockedMax(pixelBuffer[uint(py) * gPush.width + uint(px)],
+                        InterlockedMax(pixelBuffer[pixelAddr],
                             (uint64_t(key) << 32u) | uint64_t(visId));
                         ++hitsHere;
                     }

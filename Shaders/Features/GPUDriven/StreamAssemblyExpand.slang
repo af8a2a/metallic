@@ -11,6 +11,11 @@ using Metallic.GPUDriven;
 
 groupshared uint gAssemblyVisible;
 groupshared uint gUseCoarseProxy;
+groupshared uint gBaseTransformSlot;
+groupshared uint gBaseEmitted;
+groupshared uint gBaseMissing;
+groupshared uint gBaseSelected;
+groupshared uint gBaseCutBits[32];
 
 // Conservative view-frustum sphere test matching GPUDrivenStreamAsset camera parameters.
 bool assemblySphereVisible(float3 centerWorld, float radiusWorld, GPUDrivenStreamAssetParams params)
@@ -80,8 +85,147 @@ void transformSphereByBasis(
     worldRadius = max(localRadius, 0.0) * max(s0, max(s1, s2));
 }
 
-// Emits resident groups for a primitive (either finest LOD0 or coarse fallback roots)
-// directly into the shared StreamActiveGroup buffer with composed partToWorld + prevWorld slot.
+void requestAssemblyPageLoad(
+    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable,
+    GPUDrivenStreamAssetParams params,
+    uint pageIndex)
+{
+    if (pageIndex >= params.scenePageCount) { return; }
+    uint oldRequestFrame = 0u;
+    InterlockedMax(pageTable[pageIndex].lastRequestFrame, params.frameIndex, oldRequestFrame);
+    if (oldRequestFrame == params.frameIndex || gPush.pageRequestsBuffer == 0xffffffffu) {
+        return;
+    }
+    RWStructuredBuffer<uint> requests =
+        resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.pageRequestsBuffer));
+    uint maxLoads = requests[kStreamRequestMaxLoadsWord];
+    uint requestOffset = 0u;
+    InterlockedAdd(requests[kStreamRequestLoadCounterWord], 1u, requestOffset);
+    if (requestOffset < maxLoads) {
+        requests[kStreamRequestHeaderWords + requestOffset] = pageIndex;
+    } else {
+        InterlockedAdd(requests[kStreamRequestLoadOverflowCounterWord], 1u);
+        InterlockedMax(requests[kStreamRequestLastLoadOverflowFrameWord], params.frameIndex);
+    }
+    uint priorityTable = requests[kStreamRequestPriorityTableOffsetWord];
+    if (priorityTable != 0u) {
+        InterlockedMax(requests[priorityTable + pageIndex], 0x3fffffffu);
+    }
+}
+
+void markAssemblyPageUsed(
+    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable,
+    GPUDrivenStreamAssetParams params,
+    uint pageIndex)
+{
+    if (pageIndex < params.scenePageCount) {
+        uint ignored = 0u;
+        InterlockedMax(pageTable[pageIndex].lastRequestFrame, params.frameIndex, ignored);
+    }
+}
+
+// Evaluates whether a single group lies on the exact Nanite DAG LOD cut for the current camera.
+bool isGroupOnAssemblyDagCut(
+    GPUDrivenStreamAssetGroup src,
+    float4 currW0, float4 currW1, float4 currW2, float4 currW3,
+    float partScale, float lodThreshold,
+    StructuredBuffer<GPUDrivenStreamAssetGroup> groups,
+    StructuredBuffer<uint> topology,
+    GPUDrivenStreamAssetParams params)
+{
+    bool selfOk = (src.lodLevel == 0u);
+    if (!selfOk) {
+        float3 gc; float gr;
+        transformSphereByBasis(currW0, currW1, currW2, currW3,
+            float3(src.boundsCenterX, src.boundsCenterY, src.boundsCenterZ), src.boundsRadius, gc, gr);
+        selfOk = projectAssemblyErrorPixels(gc, gr, src.maxQuadricError * partScale, params) <= lodThreshold;
+    }
+    if (!selfOk) { return false; }
+
+    bool parentTooCoarse = ((src.flags & kStreamGroupFlagTerminal) != 0u) || (src.parentCount == 0u);
+    if (!parentTooCoarse) {
+        for (uint p = 0u; p < src.parentCount; ++p) {
+            uint pIdx = topology[src.parentOffset + p];
+            if (pIdx >= params.sceneGroupCount) { continue; }
+            GPUDrivenStreamAssetGroup pg = groups[pIdx];
+            float3 pc; float pr;
+            transformSphereByBasis(currW0, currW1, currW2, currW3,
+                float3(pg.boundsCenterX, pg.boundsCenterY, pg.boundsCenterZ), pg.boundsRadius, pc, pr);
+            if (projectAssemblyErrorPixels(pc, pr, pg.maxQuadricError * partScale, params) > lodThreshold) {
+                parentTooCoarse = true;
+                break;
+            }
+        }
+    }
+    return parentTooCoarse;
+}
+
+uint allocateAssemblyTransformSlot(
+    float4 prevW0, float4 prevW1, float4 prevW2, float4 prevW3,
+    RWStructuredBuffer<StreamAssemblyRuntimeTransform> runtimeTransforms,
+    RWStructuredBuffer<StreamAssemblyExpandStats> stats)
+{
+    if (gPush.runtimeTransformsBuffer == 0xffffffffu || gPush.runtimeTransformCapacity == 0u) {
+        return kStreamAssemblyInvalidIndex;
+    }
+    uint allocated = 0u;
+    InterlockedAdd(stats[0].transformCount, 1u, allocated);
+    if (allocated < gPush.runtimeTransformCapacity) {
+        StreamAssemblyRuntimeTransform rt;
+        rt.prevWorld0 = float[4](prevW0.x, prevW0.y, prevW0.z, prevW0.w);
+        rt.prevWorld1 = float[4](prevW1.x, prevW1.y, prevW1.z, prevW1.w);
+        rt.prevWorld2 = float[4](prevW2.x, prevW2.y, prevW2.z, prevW2.w);
+        rt.prevWorld3 = float[4](prevW3.x, prevW3.y, prevW3.z, prevW3.w);
+        runtimeTransforms[allocated] = rt;
+        return allocated;
+    }
+    InterlockedAdd(stats[0].overflowTransforms, 1u);
+    return kStreamAssemblyInvalidIndex;
+}
+
+bool emitSingleAssemblyActiveGroup(
+    GPUDrivenStreamAssetGroup src,
+    GPUDrivenStreamAssetPageTableEntry pte,
+    uint primitiveIndex,
+    uint effectiveMat,
+    uint templateInstanceIndex,
+    uint templateGpuSceneInstanceIndex,
+    uint tSlot,
+    float4 currW0, float4 currW1, float4 currW2, float4 currW3,
+    RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups,
+    RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader,
+    RWStructuredBuffer<StreamAssemblyExpandStats> stats)
+{
+    uint agSlot = 0u;
+    InterlockedAdd(activeHeader[0].activeGroupCount, 1u, agSlot);
+    if (agSlot >= activeHeader[0].activeGroupCapacity) {
+        InterlockedAdd(stats[0].overflowGroups, 1u);
+        return false;
+    }
+    GPUDrivenStreamAssetActiveGroup ag;
+    ag.pageDeviceOffsetBytes = streamPageDeviceOffset(pte);
+    ag.pageIndex = src.pageIndex;
+    ag.clusterCount = src.clusterCount;
+    ag.primitiveIndex = primitiveIndex;
+    ag.lodLevel = src.lodLevel;
+    ag.materialIndex = effectiveMat;
+    ag.clusterSelectionMask = src.clusterCount >= 32u ? 0xffffffffu : ((1u << src.clusterCount) - 1u);
+    ag.flags = kActiveGroupResident | kStreamAssemblyGroupFlagPart;
+    ag.instanceIndex = templateInstanceIndex;
+    ag.gpuSceneInstanceIndex = templateGpuSceneInstanceIndex;
+    ag.padding1 = tSlot;
+    ag.padding2 = 0u;
+    ag.world0 = currW0;
+    ag.world1 = currW1;
+    ag.world2 = currW2;
+    ag.world3 = currW3;
+    activeGroups[agSlot] = ag;
+    InterlockedMax(activeHeader[0].maxActiveGroupClusters, src.clusterCount);
+    return true;
+}
+
+// Single-pass per-part emission with O(1) DAG detection, automatic page-load demand,
+// and complete terminal-cut fallback when coarseProxy is requested or pages are still streaming in.
 void emitPrimitiveGroupsForAssembly(
     uint primitiveIndex,
     bool coarseFallbackOnly,
@@ -92,7 +236,7 @@ void emitPrimitiveGroupsForAssembly(
     float4 prevW0, float4 prevW1, float4 prevW2, float4 prevW3,
     StructuredBuffer<GPUDrivenStreamAssetPrimitive> primitives,
     StructuredBuffer<GPUDrivenStreamAssetGroup> groups,
-    StructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable,
+    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable,
     RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups,
     RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader,
     RWStructuredBuffer<StreamAssemblyRuntimeTransform> runtimeTransforms,
@@ -101,70 +245,140 @@ void emitPrimitiveGroupsForAssembly(
 {
     if (primitiveIndex >= params.scenePrimitiveCount) { return; }
     GPUDrivenStreamAssetPrimitive prim = primitives[primitiveIndex];
+    if (prim.groupCount == 0u || prim.groupOffset >= params.sceneGroupCount) { return; }
     uint effectiveMat = materialOverride != kStreamAssemblyInvalidIndex
         ? materialOverride
         : prim.materialIndex;
 
-    // Allocate one prevWorld transform slot shared across all active groups of this part.
-    uint tSlot = kStreamAssemblyInvalidIndex;
-    if (gPush.runtimeTransformsBuffer != 0xffffffffu && gPush.runtimeTransformCapacity > 0u) {
-        uint allocated = 0u;
-        InterlockedAdd(stats[0].transformCount, 1u, allocated);
-        if (allocated < gPush.runtimeTransformCapacity) {
-            tSlot = allocated;
-            StreamAssemblyRuntimeTransform rt;
-            rt.prevWorld0 = float[4](prevW0.x, prevW0.y, prevW0.z, prevW0.w);
-            rt.prevWorld1 = float[4](prevW1.x, prevW1.y, prevW1.z, prevW1.w);
-            rt.prevWorld2 = float[4](prevW2.x, prevW2.y, prevW2.z, prevW2.w);
-            rt.prevWorld3 = float[4](prevW3.x, prevW3.y, prevW3.z, prevW3.w);
-            runtimeTransforms[tSlot] = rt;
+    uint tSlot = allocateAssemblyTransformSlot(prevW0, prevW1, prevW2, prevW3, runtimeTransforms, stats);
+    uint emittedHere = 0u;
+
+    if (!coarseFallbackOnly) {
+        float partScale = max(length(currW0.xyz), max(length(currW1.xyz), length(currW2.xyz)));
+        float lodThreshold = max(params.lodPixelError, 0.25);
+        bool useDagCut = params.lodTopologyBuffer != 0xffffffffu &&
+                         prim.lodLevelCount > 1u &&
+                         groups[prim.groupOffset].parentCount > 0u;
+
+        // Evaluate DAG cut once and cache selection for the first 128 groups in registers;
+        // emit the fine cut atomically ONLY when all cut pages are resident (zero partial-cut holes!).
+        uint cutMask[4] = { 0u, 0u, 0u, 0u };
+        uint selectedTotal = 0u;
+        uint selectedMissing = 0u;
+        if (useDagCut) {
+            StructuredBuffer<uint> topology =
+                resolveUniform(ResourceHandle<StructuredBuffer<uint>>(params.lodTopologyBuffer));
+            for (uint i = 0u; i < prim.groupCount; ++i) {
+                uint gIdx = prim.groupOffset + i;
+                if (gIdx >= params.sceneGroupCount) { break; }
+                GPUDrivenStreamAssetGroup src = groups[gIdx];
+                if (src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
+                if (!isGroupOnAssemblyDagCut(src, currW0, currW1, currW2, currW3,
+                        partScale, lodThreshold, groups, topology, params)) {
+                    continue;
+                }
+                ++selectedTotal;
+                if (i < 128u) { cutMask[i >> 5u] |= (1u << (i & 31u)); }
+                uint state = pageTable[src.pageIndex].deviceOffsetAndState & kStreamPageTableStateMask;
+                if (state == kStreamPageTableStateResident || state == kStreamPageTableStateLockedFallback) {
+                    markAssemblyPageUsed(pageTable, params, src.pageIndex);
+                } else {
+                    ++selectedMissing;
+                    requestAssemblyPageLoad(pageTable, params, src.pageIndex);
+                }
+            }
+            if (selectedTotal > 0u && selectedMissing == 0u) {
+                uint cachedLimit = min(prim.groupCount, 128u);
+                for (uint w = 0u; w < 4u; ++w) {
+                    uint bits = cutMask[w];
+                    while (bits != 0u) {
+                        uint bit = firstbitlow(bits);
+                        bits &= (bits - 1u);
+                        uint i = (w << 5u) + bit;
+                        if (i >= cachedLimit) { break; }
+                        uint gIdx = prim.groupOffset + i;
+                        if (gIdx >= params.sceneGroupCount) { break; }
+                        GPUDrivenStreamAssetGroup src = groups[gIdx];
+                        GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
+                        if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
+                                templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                                currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
+                            ++emittedHere;
+                        }
+                    }
+                }
+                for (uint i = 128u; i < prim.groupCount; ++i) {
+                    uint gIdx = prim.groupOffset + i;
+                    if (gIdx >= params.sceneGroupCount) { break; }
+                    GPUDrivenStreamAssetGroup src = groups[gIdx];
+                    if (src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
+                    if (!isGroupOnAssemblyDagCut(src, currW0, currW1, currW2, currW3,
+                            partScale, lodThreshold, groups, topology, params)) {
+                        continue;
+                    }
+                    GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
+                    if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
+                            templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                            currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
+                        ++emittedHere;
+                    }
+                }
+            }
         } else {
-            InterlockedAdd(stats[0].overflowTransforms, 1u);
+            for (uint i = 0u; i < prim.groupCount; ++i) {
+                uint gIdx = prim.groupOffset + i;
+                if (gIdx >= params.sceneGroupCount) { break; }
+                GPUDrivenStreamAssetGroup src = groups[gIdx];
+                if (src.lodLevel != 0u || src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
+                ++selectedTotal;
+                uint state = pageTable[src.pageIndex].deviceOffsetAndState & kStreamPageTableStateMask;
+                if (state == kStreamPageTableStateResident || state == kStreamPageTableStateLockedFallback) {
+                    markAssemblyPageUsed(pageTable, params, src.pageIndex);
+                } else {
+                    ++selectedMissing;
+                    requestAssemblyPageLoad(pageTable, params, src.pageIndex);
+                }
+            }
+            if (selectedTotal > 0u && selectedMissing == 0u) {
+                for (uint i = 0u; i < prim.groupCount; ++i) {
+                    uint gIdx = prim.groupOffset + i;
+                    if (gIdx >= params.sceneGroupCount) { break; }
+                    GPUDrivenStreamAssetGroup src = groups[gIdx];
+                    if (src.lodLevel != 0u || src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
+                    GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
+                    if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
+                            templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                            currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
+                        ++emittedHere;
+                    }
+                }
+            }
         }
     }
 
-    uint emittedHere = 0u;
-    if (!coarseFallbackOnly) {
-        // Prefer finest LOD0 groups of the shared Part primitive when resident.
+    // Complete terminal-cut fallback when coarseProxy is requested or cut pages are still streaming in.
+    if (emittedHere == 0u) {
         for (uint i = 0u; i < prim.groupCount; ++i) {
             uint gIdx = prim.groupOffset + i;
             if (gIdx >= params.sceneGroupCount) { break; }
             GPUDrivenStreamAssetGroup src = groups[gIdx];
-            if (src.lodLevel != 0u || src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
+            if ((src.flags & kStreamGroupFlagTerminal) == 0u ||
+                src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) {
+                continue;
+            }
             GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
             uint state = pte.deviceOffsetAndState & kStreamPageTableStateMask;
             if (state != kStreamPageTableStateResident && state != kStreamPageTableStateLockedFallback) { continue; }
-
-            uint agSlot = 0u;
-            InterlockedAdd(activeHeader[0].activeGroupCount, 1u, agSlot);
-            if (agSlot >= activeHeader[0].activeGroupCapacity) {
-                InterlockedAdd(stats[0].overflowGroups, 1u);
-                continue;
+            markAssemblyPageUsed(pageTable, params, src.pageIndex);
+            if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
+                ++emittedHere;
             }
-            GPUDrivenStreamAssetActiveGroup ag;
-            ag.pageDeviceOffsetBytes = streamPageDeviceOffset(pte);
-            ag.pageIndex = src.pageIndex;
-            ag.clusterCount = src.clusterCount;
-            ag.primitiveIndex = primitiveIndex;
-            ag.lodLevel = src.lodLevel;
-            ag.materialIndex = effectiveMat;
-            ag.clusterSelectionMask = src.clusterCount >= 32u ? 0xffffffffu : ((1u << src.clusterCount) - 1u);
-            ag.flags = kActiveGroupResident | kStreamAssemblyGroupFlagPart;
-            ag.instanceIndex = templateInstanceIndex;
-            ag.gpuSceneInstanceIndex = templateGpuSceneInstanceIndex;
-            ag.padding1 = tSlot;
-            ag.padding2 = 0u;
-            ag.world0 = currW0;
-            ag.world1 = currW1;
-            ag.world2 = currW2;
-            ag.world3 = currW3;
-            activeGroups[agSlot] = ag;
-            InterlockedMax(activeHeader[0].maxActiveGroupClusters, src.clusterCount);
-            ++emittedHere;
         }
     }
 
-    // Fallback to coarsest root groups when coarseProxy is requested or LOD0 pages are not yet resident.
+    // Legacy fallback for synthetic primitives without kStreamGroupFlagTerminal annotations.
     if (emittedHere == 0u) {
         for (uint i = 0u; i < prim.fallbackGroupCount; ++i) {
             uint gIdx = prim.fallbackGroupOffset + i;
@@ -174,38 +388,183 @@ void emitPrimitiveGroupsForAssembly(
             GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
             uint state = pte.deviceOffsetAndState & kStreamPageTableStateMask;
             if (state != kStreamPageTableStateResident && state != kStreamPageTableStateLockedFallback) { continue; }
-
-            uint agSlot = 0u;
-            InterlockedAdd(activeHeader[0].activeGroupCount, 1u, agSlot);
-            if (agSlot >= activeHeader[0].activeGroupCapacity) {
-                InterlockedAdd(stats[0].overflowGroups, 1u);
-                continue;
+            if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
+                ++emittedHere;
             }
-            GPUDrivenStreamAssetActiveGroup ag;
-            ag.pageDeviceOffsetBytes = streamPageDeviceOffset(pte);
-            ag.pageIndex = src.pageIndex;
-            ag.clusterCount = src.clusterCount;
-            ag.primitiveIndex = primitiveIndex;
-            ag.lodLevel = src.lodLevel;
-            ag.materialIndex = effectiveMat;
-            ag.clusterSelectionMask = src.clusterCount >= 32u ? 0xffffffffu : ((1u << src.clusterCount) - 1u);
-            ag.flags = kActiveGroupResident | kStreamAssemblyGroupFlagPart;
-            ag.instanceIndex = templateInstanceIndex;
-            ag.gpuSceneInstanceIndex = templateGpuSceneInstanceIndex;
-            ag.padding1 = tSlot;
-            ag.padding2 = 0u;
-            ag.world0 = currW0;
-            ag.world1 = currW1;
-            ag.world2 = currW2;
-            ag.world3 = currW3;
-            activeGroups[agSlot] = ag;
-            InterlockedMax(activeHeader[0].maxActiveGroupClusters, src.clusterCount);
-            ++emittedHere;
         }
     }
 
     if (emittedHere > 0u) {
         InterlockedAdd(stats[0].emittedGroups, emittedHere);
+    }
+}
+
+// 64-lane cooperative expansion for large base meshes (e.g. high-poly tree trunks with 500+ groups).
+void emitBasePrimitiveCooperativeForAssembly(
+    uint lane,
+    uint primitiveIndex,
+    uint materialOverride,
+    uint templateInstanceIndex,
+    uint templateGpuSceneInstanceIndex,
+    float4 currW0, float4 currW1, float4 currW2, float4 currW3,
+    float4 prevW0, float4 prevW1, float4 prevW2, float4 prevW3,
+    StructuredBuffer<GPUDrivenStreamAssetPrimitive> primitives,
+    StructuredBuffer<GPUDrivenStreamAssetGroup> groups,
+    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable,
+    RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups,
+    RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader,
+    RWStructuredBuffer<StreamAssemblyRuntimeTransform> runtimeTransforms,
+    RWStructuredBuffer<StreamAssemblyExpandStats> stats,
+    GPUDrivenStreamAssetParams params)
+{
+    if (primitiveIndex >= params.scenePrimitiveCount) { return; }
+    GPUDrivenStreamAssetPrimitive prim = primitives[primitiveIndex];
+    if (prim.groupCount == 0u || prim.groupOffset >= params.sceneGroupCount) { return; }
+    uint effectiveMat = materialOverride != kStreamAssemblyInvalidIndex
+        ? materialOverride
+        : prim.materialIndex;
+
+    if (lane == 0u) {
+        gBaseTransformSlot = allocateAssemblyTransformSlot(prevW0, prevW1, prevW2, prevW3, runtimeTransforms, stats);
+        gBaseEmitted = 0u;
+        gBaseMissing = 0u;
+        gBaseSelected = 0u;
+    }
+    if (lane < 32u) { gBaseCutBits[lane] = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+    uint tSlot = gBaseTransformSlot;
+
+    float partScale = max(length(currW0.xyz), max(length(currW1.xyz), length(currW2.xyz)));
+    float lodThreshold = max(params.lodPixelError, 0.25);
+    bool useDagCut = params.lodTopologyBuffer != 0xffffffffu &&
+                     prim.lodLevelCount > 1u &&
+                     groups[prim.groupOffset].parentCount > 0u;
+
+    uint laneSelected = 0u;
+    uint laneMissing = 0u;
+    if (useDagCut) {
+        StructuredBuffer<uint> topology =
+            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(params.lodTopologyBuffer));
+        for (uint i = lane; i < prim.groupCount; i += 64u) {
+            uint gIdx = prim.groupOffset + i;
+            if (gIdx >= params.sceneGroupCount) { break; }
+            GPUDrivenStreamAssetGroup src = groups[gIdx];
+            if (src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
+            if (!isGroupOnAssemblyDagCut(src, currW0, currW1, currW2, currW3,
+                    partScale, lodThreshold, groups, topology, params)) {
+                continue;
+            }
+            ++laneSelected;
+            if (i < 1024u) { InterlockedOr(gBaseCutBits[i >> 5u], 1u << (i & 31u)); }
+            uint state = pageTable[src.pageIndex].deviceOffsetAndState & kStreamPageTableStateMask;
+            if (state == kStreamPageTableStateResident || state == kStreamPageTableStateLockedFallback) {
+                markAssemblyPageUsed(pageTable, params, src.pageIndex);
+            } else {
+                ++laneMissing;
+                requestAssemblyPageLoad(pageTable, params, src.pageIndex);
+            }
+        }
+    } else {
+        for (uint i = lane; i < prim.groupCount; i += 64u) {
+            uint gIdx = prim.groupOffset + i;
+            if (gIdx >= params.sceneGroupCount) { break; }
+            GPUDrivenStreamAssetGroup src = groups[gIdx];
+            if (src.lodLevel != 0u || src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
+            ++laneSelected;
+            if (i < 1024u) { InterlockedOr(gBaseCutBits[i >> 5u], 1u << (i & 31u)); }
+            uint state = pageTable[src.pageIndex].deviceOffsetAndState & kStreamPageTableStateMask;
+            if (state == kStreamPageTableStateResident || state == kStreamPageTableStateLockedFallback) {
+                markAssemblyPageUsed(pageTable, params, src.pageIndex);
+            } else {
+                ++laneMissing;
+                requestAssemblyPageLoad(pageTable, params, src.pageIndex);
+            }
+        }
+    }
+    if (laneSelected > 0u) { InterlockedAdd(gBaseSelected, laneSelected); }
+    if (laneMissing > 0u) { InterlockedAdd(gBaseMissing, laneMissing); }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint laneEmitted = 0u;
+    if (gBaseSelected > 0u && gBaseMissing == 0u) {
+        StructuredBuffer<uint> topology =
+            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(params.lodTopologyBuffer));
+        for (uint i = lane; i < prim.groupCount; i += 64u) {
+            uint gIdx = prim.groupOffset + i;
+            if (gIdx >= params.sceneGroupCount) { break; }
+            bool onCut = false;
+            if (i < 1024u) {
+                onCut = (gBaseCutBits[i >> 5u] & (1u << (i & 31u))) != 0u;
+            } else {
+                GPUDrivenStreamAssetGroup chk = groups[gIdx];
+                if (chk.clusterCount != 0u && chk.pageIndex < params.scenePageCount) {
+                    onCut = useDagCut
+                        ? isGroupOnAssemblyDagCut(chk, currW0, currW1, currW2, currW3,
+                            partScale, lodThreshold, groups, topology, params)
+                        : (chk.lodLevel == 0u);
+                }
+            }
+            if (!onCut) { continue; }
+            GPUDrivenStreamAssetGroup src = groups[gIdx];
+            GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
+            if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
+                ++laneEmitted;
+            }
+        }
+    }
+    if (laneEmitted > 0u) { InterlockedAdd(gBaseEmitted, laneEmitted); }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gBaseEmitted == 0u) {
+        laneEmitted = 0u;
+        for (uint i = lane; i < prim.groupCount; i += 64u) {
+            uint gIdx = prim.groupOffset + i;
+            if (gIdx >= params.sceneGroupCount) { break; }
+            GPUDrivenStreamAssetGroup src = groups[gIdx];
+            if ((src.flags & kStreamGroupFlagTerminal) == 0u ||
+                src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) {
+                continue;
+            }
+            GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
+            uint state = pte.deviceOffsetAndState & kStreamPageTableStateMask;
+            if (state != kStreamPageTableStateResident && state != kStreamPageTableStateLockedFallback) { continue; }
+            markAssemblyPageUsed(pageTable, params, src.pageIndex);
+            if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
+                ++laneEmitted;
+            }
+        }
+        if (laneEmitted > 0u) { InterlockedAdd(gBaseEmitted, laneEmitted); }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (gBaseEmitted == 0u && lane == 0u) {
+        uint legacyEmitted = 0u;
+        for (uint i = 0u; i < prim.fallbackGroupCount; ++i) {
+            uint gIdx = prim.fallbackGroupOffset + i;
+            if (gIdx >= params.sceneGroupCount) { break; }
+            GPUDrivenStreamAssetGroup src = groups[gIdx];
+            if (src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
+            GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
+            uint state = pte.deviceOffsetAndState & kStreamPageTableStateMask;
+            if (state != kStreamPageTableStateResident && state != kStreamPageTableStateLockedFallback) { continue; }
+            if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
+                ++legacyEmitted;
+            }
+        }
+        gBaseEmitted = legacyEmitted;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0u && gBaseEmitted > 0u) {
+        InterlockedAdd(stats[0].emittedGroups, gBaseEmitted);
     }
 }
 
@@ -298,7 +657,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
     StreamAssemblyDescriptor desc = assemblies[inst.assemblyIndex];
     let primitives = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPrimitive>>(gPush.primitivesBuffer));
     let groups = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetGroup>>(gPush.groupsBuffer));
-    let pageTable = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(gPush.pageTableBuffer));
+    let pageTable = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(gPush.pageTableBuffer));
     let activeGroups = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(gPush.activeGroupsBuffer));
     let runtimeTransforms = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamAssemblyRuntimeTransform>>(gPush.runtimeTransformsBuffer));
 
@@ -353,12 +712,11 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         return;
     }
 
-    // Optional persistent base mesh (e.g. tree trunk) emitted alongside expanded parts.
-    if (lane == 0u &&
-        desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex &&
+    // Optional persistent base mesh (e.g. tree trunk) emitted cooperatively across all 64 lanes.
+    if (desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex &&
         (desc.flags & kStreamAssemblyFlagKeepBaseWhenExpanded) != 0u) {
-        emitPrimitiveGroupsForAssembly(
-            desc.basePrimitiveIndex, false, desc.baseMaterialIndex,
+        emitBasePrimitiveCooperativeForAssembly(
+            lane, desc.basePrimitiveIndex, desc.baseMaterialIndex,
             inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex,
             instCurrW0, instCurrW1, instCurrW2, instCurrW3,
             instPrevW0, instPrevW1, instPrevW2, instPrevW3,

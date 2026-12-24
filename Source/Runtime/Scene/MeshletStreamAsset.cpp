@@ -1798,6 +1798,8 @@ bool appendStreamPrimitivePages(
 
 struct AssemblyCandidateSubtree {
     float4x4 worldMatrix = float4x4::Identity();
+    std::array<double, 16> worldMatrixDouble{};
+    bool hasWorldMatrixDouble = false;
     bool visible = true;
     bool hasChildren = false;
     uint32_t ownInstanceBegin = 0;
@@ -1806,41 +1808,114 @@ struct AssemblyCandidateSubtree {
     uint32_t subtreeInstanceEnd = 0;
 };
 
-bool invertAffineMatrixForAssembly(const float4x4& m, float4x4& outInv)
-{
-    // Column-major layout: col0 = a[0..3], col1 = a[4..7], col2 = a[8..11], col3 = a[12..15].
-    const float m00 = m.a[0], m10 = m.a[1], m20 = m.a[2];
-    const float m01 = m.a[4], m11 = m.a[5], m21 = m.a[6];
-    const float m02 = m.a[8], m12 = m.a[9], m22 = m.a[10];
-    const float tx = m.a[12], ty = m.a[13], tz = m.a[14];
+using AssemblyDouble4x4 = std::array<double, 16>;
 
-    const float c00 = m11 * m22 - m12 * m21;
-    const float c01 = -(m10 * m22 - m12 * m20);
-    const float c02 = m10 * m21 - m11 * m20;
-    const float det = m00 * c00 + m01 * c01 + m02 * c02;
-    if (!std::isfinite(det) || std::abs(det) < 1e-10f) {
+AssemblyDouble4x4 makeIdentityAssemblyDouble4x4()
+{
+    return {
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    };
+}
+
+AssemblyDouble4x4 assemblyDouble4x4FromFloat4x4(const float4x4& m)
+{
+    AssemblyDouble4x4 d{};
+    for (size_t i = 0; i < 16; ++i) {
+        d[i] = static_cast<double>(m.a[i]);
+    }
+    return d;
+}
+
+AssemblyDouble4x4 assemblyDouble4x4FromFloatArray(const float m[16])
+{
+    AssemblyDouble4x4 d{};
+    for (size_t i = 0; i < 16; ++i) {
+        d[i] = static_cast<double>(m[i]);
+    }
+    return d;
+}
+
+float4x4 float4x4FromAssemblyDouble4x4(const AssemblyDouble4x4& d)
+{
+    float4x4 m;
+    for (size_t i = 0; i < 16; ++i) {
+        m.a[i] = static_cast<float>(d[i]);
+    }
+    return m;
+}
+
+AssemblyDouble4x4 multiplyAssemblyDouble4x4(const AssemblyDouble4x4& a, const AssemblyDouble4x4& b)
+{
+    // Column-major layout: element (row, col) = m[col * 4 + row].
+    AssemblyDouble4x4 out{};
+    for (uint32_t col = 0u; col < 4u; ++col) {
+        for (uint32_t row = 0u; row < 4u; ++row) {
+            double sum = 0.0;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                sum += a[k * 4u + row] * b[col * 4u + k];
+            }
+            out[col * 4u + row] = sum;
+        }
+    }
+    return out;
+}
+
+bool invertAffineDoubleMatrixForAssembly(const AssemblyDouble4x4& m, AssemblyDouble4x4& outInv)
+{
+    // Column-major layout: col0 = m[0..3], col1 = m[4..7], col2 = m[8..11], col3 = m[12..15].
+    const double m00 = m[0], m10 = m[1], m20 = m[2];
+    const double m01 = m[4], m11 = m[5], m21 = m[6];
+    const double m02 = m[8], m12 = m[9], m22 = m[10];
+    const double tx = m[12], ty = m[13], tz = m[14];
+
+    const double c00 = m11 * m22 - m12 * m21;
+    const double c01 = -(m10 * m22 - m12 * m20);
+    const double c02 = m10 * m21 - m11 * m20;
+    const double det = m00 * c00 + m01 * c01 + m02 * c02;
+    if (!std::isfinite(det) || std::abs(det) < 1e-12) {
         return false;
     }
-    const float invDet = 1.0f / det;
-    const float r00 = c00 * invDet;
-    const float r01 = (m02 * m21 - m01 * m22) * invDet;
-    const float r02 = (m01 * m12 - m02 * m11) * invDet;
-    const float r10 = c01 * invDet;
-    const float r11 = (m00 * m22 - m02 * m20) * invDet;
-    const float r12 = (m02 * m10 - m00 * m12) * invDet;
-    const float r20 = c02 * invDet;
-    const float r21 = (m01 * m20 - m00 * m21) * invDet;
-    const float r22 = (m00 * m11 - m01 * m10) * invDet;
+    const double invDet = 1.0 / det;
+    const double r00 = c00 * invDet;
+    const double r01 = (m02 * m21 - m01 * m22) * invDet;
+    const double r02 = (m01 * m12 - m02 * m11) * invDet;
+    const double r10 = c01 * invDet;
+    const double r11 = (m00 * m22 - m02 * m20) * invDet;
+    const double r12 = (m02 * m10 - m00 * m12) * invDet;
+    const double r20 = c02 * invDet;
+    const double r21 = (m01 * m20 - m00 * m21) * invDet;
+    const double r22 = (m00 * m11 - m01 * m10) * invDet;
 
-    outInv = float4x4::Identity();
-    outInv.a[0] = r00; outInv.a[1] = r10; outInv.a[2] = r20; outInv.a[3] = 0.0f;
-    outInv.a[4] = r01; outInv.a[5] = r11; outInv.a[6] = r21; outInv.a[7] = 0.0f;
-    outInv.a[8] = r02; outInv.a[9] = r12; outInv.a[10] = r22; outInv.a[11] = 0.0f;
-    outInv.a[12] = -(r00 * tx + r01 * ty + r02 * tz);
-    outInv.a[13] = -(r10 * tx + r11 * ty + r12 * tz);
-    outInv.a[14] = -(r20 * tx + r21 * ty + r22 * tz);
-    outInv.a[15] = 1.0f;
+    outInv = makeIdentityAssemblyDouble4x4();
+    outInv[0] = r00; outInv[1] = r10; outInv[2] = r20; outInv[3] = 0.0;
+    outInv[4] = r01; outInv[5] = r11; outInv[6] = r21; outInv[7] = 0.0;
+    outInv[8] = r02; outInv[9] = r12; outInv[10] = r22; outInv[11] = 0.0;
+    outInv[12] = -(r00 * tx + r01 * ty + r02 * tz);
+    outInv[13] = -(r10 * tx + r11 * ty + r12 * tz);
+    outInv[14] = -(r20 * tx + r21 * ty + r22 * tz);
+    outInv[15] = 1.0;
     return true;
+}
+
+void storeRelativeDoubleMatrixToPartRows(
+    const AssemblyDouble4x4& rel,
+    MeshletStreamAssemblyPartPlacement& outPart)
+{
+    outPart.localToAssemblyRow0[0] = static_cast<float>(rel[0]);
+    outPart.localToAssemblyRow0[1] = static_cast<float>(rel[4]);
+    outPart.localToAssemblyRow0[2] = static_cast<float>(rel[8]);
+    outPart.localToAssemblyRow0[3] = static_cast<float>(rel[12]);
+    outPart.localToAssemblyRow1[0] = static_cast<float>(rel[1]);
+    outPart.localToAssemblyRow1[1] = static_cast<float>(rel[5]);
+    outPart.localToAssemblyRow1[2] = static_cast<float>(rel[9]);
+    outPart.localToAssemblyRow1[3] = static_cast<float>(rel[13]);
+    outPart.localToAssemblyRow2[0] = static_cast<float>(rel[2]);
+    outPart.localToAssemblyRow2[1] = static_cast<float>(rel[6]);
+    outPart.localToAssemblyRow2[2] = static_cast<float>(rel[10]);
+    outPart.localToAssemblyRow2[3] = static_cast<float>(rel[14]);
 }
 
 void computeStreamPrimitiveLocalSphere(
@@ -1871,24 +1946,6 @@ void storeColumnMatrixToAssemblyInstance(
         outInst.currWorld2[row] = outInst.prevWorld2[row] = m.a[8u + row];
         outInst.currWorld3[row] = outInst.prevWorld3[row] = m.a[12u + row];
     }
-}
-
-void storeRelativeMatrixToPartRows(
-    const float4x4& rel,
-    MeshletStreamAssemblyPartPlacement& outPart)
-{
-    outPart.localToAssemblyRow0[0] = rel.a[0];
-    outPart.localToAssemblyRow0[1] = rel.a[4];
-    outPart.localToAssemblyRow0[2] = rel.a[8];
-    outPart.localToAssemblyRow0[3] = rel.a[12];
-    outPart.localToAssemblyRow1[0] = rel.a[1];
-    outPart.localToAssemblyRow1[1] = rel.a[5];
-    outPart.localToAssemblyRow1[2] = rel.a[9];
-    outPart.localToAssemblyRow1[3] = rel.a[13];
-    outPart.localToAssemblyRow2[0] = rel.a[2];
-    outPart.localToAssemblyRow2[1] = rel.a[6];
-    outPart.localToAssemblyRow2[2] = rel.a[10];
-    outPart.localToAssemblyRow2[3] = rel.a[14];
 }
 
 bool validateStreamAssemblies(
@@ -1944,7 +2001,8 @@ bool applyStreamAssemblyCookOptions(
     MeshletStreamBuildState& state,
     std::span<const AssemblyCandidateSubtree> candidates,
     const MeshletStreamAssemblyCookOptions& options,
-    std::string& reason)
+    std::string& reason,
+    std::span<const AssemblyDouble4x4> instanceWorldMatricesDouble = {})
 {
     state.assemblies.clear();
     state.assemblyParts.clear();
@@ -1974,35 +2032,79 @@ bool applyStreamAssemblyCookOptions(
     const uint32_t minParts = std::max(options.minPartsPerAssembly, 1u);
     const uint32_t maxParts = std::max(options.maxPartsPerAssembly, minParts);
 
-    auto quantizeScalar = [](float v) -> int32_t {
-        if (!std::isfinite(v) || std::abs(v) < 5e-5f) { return 0; }
-        return static_cast<int32_t>(std::lround(v * 10000.0f));
-    };
-
-    struct CanonicalPartKey {
+    // Exact integer topology signature (immune to floating-point quantization bin edges).
+    struct TopologyPartKey {
         uint32_t primitiveIndex = 0;
         uint32_t materialIndex = 0;
-        std::array<int32_t, 12> quantizedRows{};
-        auto operator<=>(const CanonicalPartKey&) const = default;
+        auto operator<=>(const TopologyPartKey&) const = default;
     };
-    struct CanonicalAssemblyKey {
+    struct TopologySignature {
         uint32_t basePrimitiveIndex = kMeshletStreamAssemblyInvalidIndex;
         uint32_t baseMaterialIndex = kMeshletStreamAssemblyInvalidIndex;
-        std::vector<CanonicalPartKey> parts;
-        auto operator<=>(const CanonicalAssemblyKey&) const = default;
+        std::vector<TopologyPartKey> partTypes;
+        auto operator<=>(const TopologySignature&) const = default;
     };
     struct CandidateOccurrence {
         uint32_t candidateIndex = 0;
         uint32_t basePrimitiveIndex = kMeshletStreamAssemblyInvalidIndex;
         uint32_t baseMaterialIndex = kMeshletStreamAssemblyInvalidIndex;
         std::vector<MeshletStreamAssemblyPartPlacement> placements;
+        std::vector<MeshletStreamAssemblyPartPlacement> sortedPlacements;
         float boundsCenterX = 0.0f;
         float boundsCenterY = 0.0f;
         float boundsCenterZ = 0.0f;
         float boundsRadius = 0.0f;
     };
 
-    std::map<CanonicalAssemblyKey, std::vector<CandidateOccurrence>> grouped;
+    auto partLess = [](const MeshletStreamAssemblyPartPlacement& a, const MeshletStreamAssemblyPartPlacement& b) {
+        if (a.partPrimitiveIndex != b.partPrimitiveIndex) {
+            return a.partPrimitiveIndex < b.partPrimitiveIndex;
+        }
+        if (a.materialOverrideIndex != b.materialOverrideIndex) {
+            return a.materialOverrideIndex < b.materialOverrideIndex;
+        }
+        constexpr float kOrderEps = 5e-3f;
+        auto cmpRow = [&](const float ra[4], const float rb[4]) -> int {
+            for (int k : {3, 0, 1, 2}) {
+                const float diff = ra[k] - rb[k];
+                if (std::abs(diff) > kOrderEps) { return diff < 0.0f ? -1 : 1; }
+            }
+            return 0;
+        };
+        if (const int c0 = cmpRow(a.localToAssemblyRow0, b.localToAssemblyRow0); c0 != 0) { return c0 < 0; }
+        if (const int c1 = cmpRow(a.localToAssemblyRow1, b.localToAssemblyRow1); c1 != 0) { return c1 < 0; }
+        if (const int c2 = cmpRow(a.localToAssemblyRow2, b.localToAssemblyRow2); c2 != 0) { return c2 < 0; }
+        return false;
+    };
+
+    auto partsMatchWithinTolerance = [](
+        std::span<const MeshletStreamAssemblyPartPlacement> a,
+        std::span<const MeshletStreamAssemblyPartPlacement> b) -> bool {
+        if (a.size() != b.size()) { return false; }
+        constexpr float kRotScaleTol = 1e-3f;
+        constexpr float kTransTol = 2e-3f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].partPrimitiveIndex != b[i].partPrimitiveIndex ||
+                a[i].materialOverrideIndex != b[i].materialOverrideIndex) {
+                return false;
+            }
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                if (std::abs(a[i].localToAssemblyRow0[k] - b[i].localToAssemblyRow0[k]) > kRotScaleTol ||
+                    std::abs(a[i].localToAssemblyRow1[k] - b[i].localToAssemblyRow1[k]) > kRotScaleTol ||
+                    std::abs(a[i].localToAssemblyRow2[k] - b[i].localToAssemblyRow2[k]) > kRotScaleTol) {
+                    return false;
+                }
+            }
+            if (std::abs(a[i].localToAssemblyRow0[3] - b[i].localToAssemblyRow0[3]) > kTransTol ||
+                std::abs(a[i].localToAssemblyRow1[3] - b[i].localToAssemblyRow1[3]) > kTransTol ||
+                std::abs(a[i].localToAssemblyRow2[3] - b[i].localToAssemblyRow2[3]) > kTransTol) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::map<TopologySignature, std::vector<std::vector<CandidateOccurrence>>> groupedByTopology;
     for (uint32_t candIdx = 0u; candIdx < candidates.size(); ++candIdx) {
         const AssemblyCandidateSubtree& cand = candidates[candIdx];
         if (!cand.hasChildren || cand.subtreeInstanceEnd <= cand.subtreeInstanceBegin ||
@@ -2019,12 +2121,15 @@ bool applyStreamAssemblyCookOptions(
         if (partCount < minParts || partCount > maxParts) {
             continue;
         }
-        float4x4 invRoot;
-        if (!invertAffineMatrixForAssembly(cand.worldMatrix, invRoot)) {
+        const AssemblyDouble4x4 rootDouble = cand.hasWorldMatrixDouble
+            ? cand.worldMatrixDouble
+            : assemblyDouble4x4FromFloat4x4(cand.worldMatrix);
+        AssemblyDouble4x4 invRootDouble;
+        if (!invertAffineDoubleMatrixForAssembly(rootDouble, invRootDouble)) {
             continue;
         }
 
-        CanonicalAssemblyKey key;
+        TopologySignature topoKey;
         CandidateOccurrence occ;
         occ.candidateIndex = candIdx;
 
@@ -2032,8 +2137,8 @@ bool applyStreamAssemblyCookOptions(
         Bounds localUnion;
         if (hasSingleOwnBase) {
             const MeshletStreamInstanceInfo& baseInst = state.instances[cand.ownInstanceBegin];
-            key.basePrimitiveIndex = baseInst.primitiveIndex;
-            key.baseMaterialIndex = baseInst.materialIndex;
+            topoKey.basePrimitiveIndex = baseInst.primitiveIndex;
+            topoKey.baseMaterialIndex = baseInst.materialIndex;
             occ.basePrimitiveIndex = baseInst.primitiveIndex;
             occ.baseMaterialIndex = baseInst.materialIndex;
             partBegin = cand.ownInstanceEnd;
@@ -2043,25 +2148,23 @@ bool applyStreamAssemblyCookOptions(
             }
         }
 
-        struct IndexedPart {
-            CanonicalPartKey key;
-            MeshletStreamAssemblyPartPlacement placement;
-        };
-        std::vector<IndexedPart> sortedParts;
-        sortedParts.reserve(partCount);
+        topoKey.partTypes.reserve(partCount);
+        occ.placements.reserve(partCount);
 
         for (uint32_t instIdx = partBegin; instIdx < cand.subtreeInstanceEnd; ++instIdx) {
             const MeshletStreamInstanceInfo& childInst = state.instances[instIdx];
-            float4x4 childWorld;
-            std::memcpy(childWorld.a, childInst.worldMatrix, sizeof(childWorld.a));
-            const float4x4 rel = invRoot * childWorld;
+            const AssemblyDouble4x4 childWorldDouble =
+                instIdx < instanceWorldMatricesDouble.size()
+                    ? instanceWorldMatricesDouble[instIdx]
+                    : assemblyDouble4x4FromFloatArray(childInst.worldMatrix);
+            const AssemblyDouble4x4 relDouble = multiplyAssemblyDouble4x4(invRootDouble, childWorldDouble);
 
             MeshletStreamAssemblyPartPlacement pl{};
             pl.partPrimitiveIndex = childInst.primitiveIndex;
             pl.materialOverrideIndex = childInst.materialIndex;
             pl.boneInfluenceOffset = 0u;
             pl.boneInfluenceCount = 0u;
-            storeRelativeMatrixToPartRows(rel, pl);
+            storeRelativeDoubleMatrixToPartRows(relDouble, pl);
             pl.flags = kMeshletStreamAssemblyPartFlagOrthogonalize;
             if (childInst.primitiveIndex < state.primitives.size()) {
                 const MeshletStreamPrimitiveInfo& prim = state.primitives[childInst.primitiveIndex];
@@ -2084,25 +2187,14 @@ bool applyStreamAssemblyCookOptions(
                 }
             }
 
-            CanonicalPartKey pKey;
-            pKey.primitiveIndex = childInst.primitiveIndex;
-            pKey.materialIndex = childInst.materialIndex;
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                pKey.quantizedRows[k] = quantizeScalar(pl.localToAssemblyRow0[k]);
-                pKey.quantizedRows[4u + k] = quantizeScalar(pl.localToAssemblyRow1[k]);
-                pKey.quantizedRows[8u + k] = quantizeScalar(pl.localToAssemblyRow2[k]);
-            }
-            sortedParts.push_back({pKey, pl});
+            topoKey.partTypes.push_back({childInst.primitiveIndex, childInst.materialIndex});
+            occ.placements.push_back(pl);
         }
 
-        std::stable_sort(sortedParts.begin(), sortedParts.end(),
-            [](const IndexedPart& a, const IndexedPart& b) { return a.key < b.key; });
-        key.parts.reserve(sortedParts.size());
-        occ.placements.reserve(sortedParts.size());
-        for (const IndexedPart& ip : sortedParts) {
-            key.parts.push_back(ip.key);
-            occ.placements.push_back(ip.placement);
-        }
+        std::sort(topoKey.partTypes.begin(), topoKey.partTypes.end());
+        occ.sortedPlacements = occ.placements;
+        std::stable_sort(occ.sortedPlacements.begin(), occ.sortedPlacements.end(), partLess);
+
         if (localUnion.valid) {
             const float3 center = 0.5f * (localUnion.min + localUnion.max);
             const float3 ext = 0.5f * (localUnion.max - localUnion.min);
@@ -2111,14 +2203,31 @@ bool applyStreamAssemblyCookOptions(
             occ.boundsCenterZ = center.z;
             occ.boundsRadius = std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z);
         }
-        grouped[std::move(key)].push_back(std::move(occ));
+
+        auto& clusters = groupedByTopology[std::move(topoKey)];
+        bool matched = false;
+        for (auto& cluster : clusters) {
+            const CandidateOccurrence& proto = cluster.front();
+            if (partsMatchWithinTolerance(proto.placements, occ.placements) ||
+                partsMatchWithinTolerance(proto.sortedPlacements, occ.sortedPlacements)) {
+                cluster.push_back(std::move(occ));
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            clusters.emplace_back();
+            clusters.back().push_back(std::move(occ));
+        }
     }
 
     // Rank groups by total saved instance count descending so top-level assemblies claim before nested ones.
     std::vector<const std::vector<CandidateOccurrence>*> ranked;
-    for (const auto& [_, occs] : grouped) {
-        if (occs.size() >= minInstances) {
-            ranked.push_back(&occs);
+    for (const auto& [_, clusters] : groupedByTopology) {
+        for (const auto& occs : clusters) {
+            if (occs.size() >= minInstances) {
+                ranked.push_back(&occs);
+            }
         }
     }
     std::stable_sort(ranked.begin(), ranked.end(), [&](const auto* a, const auto* b) {
@@ -3048,24 +3157,6 @@ float4x4 makeMatrixFromGltfForStreamBuilder(const std::vector<double>& values)
         matrix.a[index] = static_cast<float>(values[index]);
     }
     return matrix;
-}
-
-float4x4 makeNodeLocalMatrixForStreamBuilder(const tinygltf::Node& node)
-{
-    if (node.matrix.size() == 16) {
-        return makeMatrixFromGltfForStreamBuilder(node.matrix);
-    }
-
-    float4x4 translation;
-    translation.SetupByTranslation(makeFloat3ForStreamBuilder(node.translation, float3(0.0f, 0.0f, 0.0f)));
-
-    float4x4 rotation;
-    rotation.SetupByQuaternion(makeQuaternionForStreamBuilder(node.rotation));
-
-    float4x4 scale;
-    scale.SetupByScale(makeFloat3ForStreamBuilder(node.scale, float3(1.0f, 1.0f, 1.0f)));
-
-    return translation * rotation * scale;
 }
 
 bool readNodeVisibilityForStreamBuilder(const tinygltf::Node& node)
@@ -5262,13 +5353,63 @@ bool buildStreamAssetGeometryPayloadsFromGltf(
     return true;
 }
 
+AssemblyDouble4x4 makeNodeLocalDouble4x4ForStreamBuilder(const tinygltf::Node& node)
+{
+    if (node.matrix.size() == 16) {
+        AssemblyDouble4x4 m{};
+        for (size_t i = 0; i < 16; ++i) {
+            m[i] = node.matrix[i];
+        }
+        return m;
+    }
+
+    const double tx = node.translation.size() == 3 ? node.translation[0] : 0.0;
+    const double ty = node.translation.size() == 3 ? node.translation[1] : 0.0;
+    const double tz = node.translation.size() == 3 ? node.translation[2] : 0.0;
+
+    double qx = 0.0, qy = 0.0, qz = 0.0, qw = 1.0;
+    if (node.rotation.size() == 4) {
+        qx = node.rotation[0];
+        qy = node.rotation[1];
+        qz = node.rotation[2];
+        qw = node.rotation[3];
+        const double len = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (len > 1e-12) {
+            qx /= len; qy /= len; qz /= len; qw /= len;
+        }
+    }
+
+    const double sx = node.scale.size() == 3 ? node.scale[0] : 1.0;
+    const double sy = node.scale.size() == 3 ? node.scale[1] : 1.0;
+    const double sz = node.scale.size() == 3 ? node.scale[2] : 1.0;
+
+    // Column-major T * R * S in double precision.
+    const double r00 = 1.0 - 2.0 * (qy * qy + qz * qz);
+    const double r01 = 2.0 * (qx * qy - qz * qw);
+    const double r02 = 2.0 * (qx * qz + qy * qw);
+    const double r10 = 2.0 * (qx * qy + qz * qw);
+    const double r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+    const double r12 = 2.0 * (qy * qz - qx * qw);
+    const double r20 = 2.0 * (qx * qz - qy * qw);
+    const double r21 = 2.0 * (qy * qz + qx * qw);
+    const double r22 = 1.0 - 2.0 * (qx * qx + qy * qy);
+
+    return {
+        r00 * sx, r10 * sx, r20 * sx, 0.0,
+        r01 * sy, r11 * sy, r21 * sy, 0.0,
+        r02 * sz, r12 * sz, r22 * sz, 0.0,
+        tx,       ty,       tz,       1.0,
+    };
+}
+
 bool appendStreamAssetInstancesFromGltf(
     MeshletStreamBuildState& state,
     const StreamglTFSource& source,
     int32_t sceneIndex,
     const std::unordered_map<uint64_t, uint32_t>& primitiveMap,
     std::string& reason,
-    std::vector<AssemblyCandidateSubtree>* outAssemblyCandidates = nullptr)
+    std::vector<AssemblyCandidateSubtree>* outAssemblyCandidates = nullptr,
+    std::vector<AssemblyDouble4x4>* outInstanceWorldMatricesDouble = nullptr)
 {
     const tinygltf::Model& model = source.model;
     if (!validGltfIndex(sceneIndex, model.scenes.size())) {
@@ -5277,15 +5418,17 @@ bool appendStreamAssetInstancesFromGltf(
     }
 
     uint32_t renderNodeIndex = 0;
-    std::function<bool(int32_t, const float4x4&, bool)> traverseNode;
-    traverseNode = [&](int32_t nodeIndex, const float4x4& parentWorld, bool parentVisible) -> bool {
+    std::function<bool(int32_t, const AssemblyDouble4x4&, bool)> traverseNode;
+    traverseNode = [&](int32_t nodeIndex, const AssemblyDouble4x4& parentWorldDouble, bool parentVisible) -> bool {
         if (!validGltfIndex(nodeIndex, model.nodes.size())) {
             reason = "streamasset builder scene references an out-of-range node";
             return false;
         }
 
         const tinygltf::Node& node = model.nodes[static_cast<size_t>(nodeIndex)];
-        const float4x4 worldMatrix = parentWorld * makeNodeLocalMatrixForStreamBuilder(node);
+        const AssemblyDouble4x4 worldDouble =
+            multiplyAssemblyDouble4x4(parentWorldDouble, makeNodeLocalDouble4x4ForStreamBuilder(node));
+        const float4x4 worldMatrix = float4x4FromAssemblyDouble4x4(worldDouble);
         const bool nodeVisible = static_cast<size_t>(nodeIndex) < source.nodeVisibility.size()
             ? source.nodeVisibility[static_cast<size_t>(nodeIndex)]
             : readNodeVisibilityForStreamBuilder(node);
@@ -5314,12 +5457,15 @@ bool appendStreamAssetInstancesFromGltf(
                 instance.visible = visible ? kMeshletStreamInstanceVisible : 0u;
                 copyMatrix(worldMatrix, instance.worldMatrix);
                 state.instances.push_back(instance);
+                if (outInstanceWorldMatricesDouble != nullptr) {
+                    outInstanceWorldMatricesDouble->push_back(worldDouble);
+                }
             }
         }
         const uint32_t ownEnd = static_cast<uint32_t>(state.instances.size());
 
         for (const int32_t childIndex : node.children) {
-            if (!traverseNode(childIndex, worldMatrix, visible)) {
+            if (!traverseNode(childIndex, worldDouble, visible)) {
                 return false;
             }
         }
@@ -5327,6 +5473,8 @@ bool appendStreamAssetInstancesFromGltf(
         if (outAssemblyCandidates != nullptr && !node.children.empty() && subtreeEnd > subtreeBegin) {
             outAssemblyCandidates->push_back(AssemblyCandidateSubtree{
                 .worldMatrix = worldMatrix,
+                .worldMatrixDouble = worldDouble,
+                .hasWorldMatrixDouble = true,
                 .visible = visible,
                 .hasChildren = true,
                 .ownInstanceBegin = subtreeBegin,
@@ -5339,8 +5487,9 @@ bool appendStreamAssetInstancesFromGltf(
     };
 
     const tinygltf::Scene& scene = model.scenes[static_cast<size_t>(sceneIndex)];
+    const AssemblyDouble4x4 identityDouble = makeIdentityAssemblyDouble4x4();
     for (const int32_t rootNodeIndex : scene.nodes) {
-        if (!traverseNode(rootNodeIndex, float4x4::Identity(), true)) {
+        if (!traverseNode(rootNodeIndex, identityDouble, true)) {
             return false;
         }
     }
@@ -7028,16 +7177,19 @@ bool buildMeshletStreamAssetOffline(const MeshletStreamAssetOfflineBuildDesc& de
         return false;
     }
     std::vector<AssemblyCandidateSubtree> gltfAssemblyCandidates;
+    std::vector<AssemblyDouble4x4> gltfInstanceWorldMatricesDouble;
     if (!appendStreamAssetInstancesFromGltf(
             state,
             source,
             sceneIndex,
             primitiveMap,
             reason,
-            desc.assemblyOptions.autoExtract ? &gltfAssemblyCandidates : nullptr)) {
+            desc.assemblyOptions.autoExtract ? &gltfAssemblyCandidates : nullptr,
+            desc.assemblyOptions.autoExtract ? &gltfInstanceWorldMatricesDouble : nullptr)) {
         return false;
     }
-    if (!applyStreamAssemblyCookOptions(state, gltfAssemblyCandidates, desc.assemblyOptions, reason)) {
+    if (!applyStreamAssemblyCookOptions(
+            state, gltfAssemblyCandidates, desc.assemblyOptions, reason, gltfInstanceWorldMatricesDouble)) {
         return false;
     }
     stream.flush();

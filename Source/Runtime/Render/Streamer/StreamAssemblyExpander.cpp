@@ -146,6 +146,7 @@ Result<> StreamAssemblyExpander::record(
     push.voxelDynamicInstancesBuffer = inputs.voxelDynamicInstancesHandle;
     push.voxelStatsBuffer = inputs.voxelStatsHandle;
     push.voxelDynamicInstanceCapacity = inputs.voxelDynamicInstanceCapacity;
+    push.pageRequestsBuffer = inputs.pageRequestsHandle;
 
     if (auto r = registerOpt(inputs.assembly.assemblies, push.assembliesBuffer); !r) { return r; }
     if (auto r = registerOpt(inputs.assembly.parts, push.partsBuffer); !r) { return r; }

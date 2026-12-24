@@ -218,7 +218,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
     if (inputs.hasAssemblyVoxelProxies) {
         push.phase = 2u;
         // Upper bound dispatch; shader early-exits when instIdx >= stats[0].assemblyVoxelProxies.
-        const uint32_t dispatchCount = std::min(p.dynamicInstanceCapacity, 4096u);
+        const uint32_t dispatchCount = std::min(p.dynamicInstanceCapacity, 65535u);
         if (auto r = commands.bindExecution(p.pipeline->execution(), &push, sizeof(push)); !r) { return r; }
         if (auto r = commands.dispatch(dispatchCount, 1u, 1u); !r) { return r; }
         if (auto r = synchronizeVoxelCompute(commands); !r) { return r; }

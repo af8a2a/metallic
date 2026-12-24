@@ -158,6 +158,7 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyExpandPush
     METALLIC_STREAM_ASM_PUBLIC uint32_t voxelDynamicInstancesBuffer;
     METALLIC_STREAM_ASM_PUBLIC uint32_t voxelStatsBuffer;
     METALLIC_STREAM_ASM_PUBLIC uint32_t voxelDynamicInstanceCapacity;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t pageRequestsBuffer;
 };
 
 // 16 B deterministic mapping from a virtual shadow/RT instance slot to (assemblyInstance, part).
@@ -206,7 +207,7 @@ static_assert(sizeof(StreamAssemblyBoneInfluence) == 8);
 static_assert(sizeof(StreamAssemblyInstance) == 176);
 static_assert(sizeof(StreamAssemblyRuntimeTransform) == 64);
 static_assert(sizeof(StreamAssemblyExpandStats) == 32);
-static_assert(sizeof(StreamAssemblyExpandPush) == 96);
+static_assert(sizeof(StreamAssemblyExpandPush) == 100);
 static_assert(sizeof(StreamAssemblyInstanceSlot) == 16);
 static_assert(sizeof(StreamAssemblyRayShadowPush) == 96);
 } // namespace metallic::render

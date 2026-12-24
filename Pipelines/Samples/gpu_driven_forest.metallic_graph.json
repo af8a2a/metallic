@@ -22,12 +22,12 @@
                 "coldPageRetentionFrames": 120,
                 "maxClasBytes": 268435456,
                 "maxClasBuildClusters": 8192,
-                "maxResidentBytes": 536870912,
+                "maxResidentBytes": 1073741824,
                 "maxResidentPages": 0,
                 "maxLockedFallbackPages": 4096,
-                "maxActiveGroups": 131072,
-                "maxPageUploadsPerFrame": 256,
-                "maxUploadBytesPerFrame": 8388608,
+                "maxActiveGroups": 524288,
+                "maxPageUploadsPerFrame": 1024,
+                "maxUploadBytesPerFrame": 33554432,
                 "maxPageLoadsInFlight": 1024,
                 "pageLoadConcurrency": 4,
                 "maxGpuPageRequests": 65536,
@@ -63,7 +63,7 @@
                 "sigmaHistoryLength": 5,
                 "shadowLightRadius": 0.03,
                 "rayTracedShadows": true,
-                "shadowRayLength": 2000.0
+                "shadowRayLength": 4000.0
             }
         },
         {
@@ -244,23 +244,23 @@
     "view": {
         "camera": {
             "eye": [
-                24.0,
-                6.2,
-                28.0
+                -882.10,
+                140.03,
+                388.13
             ],
             "center": [
-                -4.0,
-                3.8,
-                -6.0
+                -519.75,
+                105.85,
+                222.20
             ],
             "up": [
                 0,
                 1,
                 0
             ],
-            "fovDegrees": 50,
-            "znear": 0.1,
-            "zfar": 2000.0
+            "fovDegrees": 55,
+            "znear": 0.25,
+            "zfar": 4500.0
         },
         "temporalJitter": true
     }

@@ -500,7 +500,9 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
         if (instance.primitiveIndex >= asset_.primitiveCount()) {
             continue;
         }
-        terminalInstanceCount += asset_.primitiveTerminalGroups(instance.primitiveIndex).size();
+        if ((instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) == 0u) {
+            terminalInstanceCount += asset_.primitiveTerminalGroups(instance.primitiveIndex).size();
+        }
         if (!consideredFallbackPrimitives.insert(instance.primitiveIndex).second) {
             continue;
         }
