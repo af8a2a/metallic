@@ -365,10 +365,14 @@ DR_PUBLIC struct SceneRealtimeResourceParameters
     DR_PUBLIC DR_BUFFER streamVoxelAttributes;
     DR_PUBLIC DR_BUFFER streamVoxelInstances;
     DR_PUBLIC DR_BUFFER streamVoxelDynamicInstances;
+    DR_PUBLIC DR_BUFFER streamRecomputeClusterOffsets;
+    DR_PUBLIC DR_BUFFER streamRecomputeNormals;
 #ifdef __cplusplus
-    uint32_t reservedStreamVoxel = 0;
+    uint32_t reservedStreamRecompute[3] = {0, 0, 0};
 #else
-    public uint reservedStreamVoxel;
+    public uint reservedStreamRecompute0;
+    public uint reservedStreamRecompute1;
+    public uint reservedStreamRecompute2;
 #endif
 };
 #ifdef __cplusplus
@@ -416,7 +420,9 @@ static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelBricks) == 58
 static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelAttributes) == 592);
 static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelInstances) == 596);
 static_assert(offsetof(SceneRealtimeResourceParameters, streamVoxelDynamicInstances) == 600);
-static_assert(sizeof(SceneRealtimeResourceParameters) == 608);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamRecomputeClusterOffsets) == 604);
+static_assert(offsetof(SceneRealtimeResourceParameters, streamRecomputeNormals) == 608);
+static_assert(sizeof(SceneRealtimeResourceParameters) == 624);
 #else
 public static const uint kSceneRectLightsOffset = 416;
 public static const uint kSceneDecalsOffset = 428;
@@ -456,6 +462,8 @@ public static const uint kSceneStreamVoxelBricksOffset = 588;
 public static const uint kSceneStreamVoxelAttributesOffset = 592;
 public static const uint kSceneStreamVoxelInstancesOffset = 596;
 public static const uint kSceneStreamVoxelDynamicInstancesOffset = 600;
+public static const uint kSceneStreamRecomputeClusterOffsetsOffset = 604;
+public static const uint kSceneStreamRecomputeNormalsOffset = 608;
 #endif
 
 // Primary-guide split extends the packet without changing the scene ABI used

@@ -1149,6 +1149,13 @@ public:
         }
         result = context.executeStages(stages, {}, imports);
         if (!result) { return result; }
+        if (streamEnabled_ && streamRuntime_->streamSkinningView().valid() &&
+            streamRuntime_->streamSkinningView().hasRecomputeTangents) {
+            auto recomputeProfile = context.profileScope("Nanite Recompute Tangents");
+            if (auto r = streamRuntime_->cmdRecomputeTangents(context.commandBuffer()); !r) {
+                return r;
+            }
+        }
         if (cullingTransaction) {
             result = context.commandBuffer().addSubmissionTransaction(cullingTransaction);
             if (!result) { return result; }

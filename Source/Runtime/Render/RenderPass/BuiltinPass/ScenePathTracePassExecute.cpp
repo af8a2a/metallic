@@ -992,6 +992,13 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                     .buffer = deferredStream->voxelDynamicInstancesBuffer});
             }
         }
+        if (deferredStream->recomputeClusterOffsetsBuffer != nullptr &&
+            deferredStream->recomputeNormalsBuffer != nullptr) {
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamRecomputeClusterOffsets),
+                .buffer = deferredStream->recomputeClusterOffsetsBuffer});
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamRecomputeNormals),
+                .buffer = deferredStream->recomputeNormalsBuffer});
+        }
         if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
             rigSub != nullptr && rigSub->hasActiveRigForScene(lightScene)) {
             if (Buffer* prevPos = rigSub->prevStreamPositionsBuffer(lightScene); prevPos != nullptr) {

@@ -86,6 +86,7 @@ public struct StreamTriangleDecodeContext
 {
     public uint page, bytes, flags, requiredVertices;
     public uint3 vertices;
+    public uint3 localVertices;
 };
 
 public bool decodeStreamTriangleAtPage(uint pageIndex, uint clusterIndex, uint triangle,
@@ -138,6 +139,7 @@ public bool decodeStreamTriangleAtPage(uint pageIndex, uint clusterIndex, uint t
     context.flags = flags;
     context.requiredVertices = vertexOffset + vertexCount;
     context.vertices = vertexOffset + local;
+    context.localVertices = local;
     return true;
 }
 
@@ -194,6 +196,7 @@ public bool decodeStreamCommittedTriangleAtPage(uint pageIndex, uint clusterInde
     context.flags = flags;
     context.requiredVertices = vertexOffset + vertexCount;
     context.vertices = vertexOffset + local;
+    context.localVertices = local;
     return true;
 }
 

@@ -21,9 +21,11 @@ class Buffer;
 // motion vectors without per-vertex prevPositions storage) and/or procedural
 // wind foliage deformation parameters.
 
-inline constexpr uint32_t kStreamSkinFlagEnabled        = 1u << 0u;
-inline constexpr uint32_t kStreamSkinFlagDualQuaternion = 1u << 1u;
-inline constexpr uint32_t kStreamSkinFlagProceduralWind = 1u << 2u;
+inline constexpr uint32_t kStreamSkinFlagEnabled           = 1u << 0u;
+inline constexpr uint32_t kStreamSkinFlagDualQuaternion    = 1u << 1u;
+inline constexpr uint32_t kStreamSkinFlagProceduralWind    = 1u << 2u;
+inline constexpr uint32_t kStreamSkinFlagRecomputeTangents = 1u << 3u;
+inline constexpr uint32_t kStreamSkinFlagRecomputeAbsolute = 1u << 4u;
 
 // 80 B bone transform: matches CharacterBoneSkinData bit-for-bit so
 // CharacterRigSubsystem palettes can bind directly without conversion.
@@ -70,6 +72,7 @@ struct StreamSkinningBindingView {
     uint32_t pageCount = 0u;
     float maxBoundsPadding = 0.0f; // Conservative instance-level local sphere expansion
     uint64_t revision = 0u;        // Advances on every upload/pose change for VSM/RT cache invalidation
+    bool hasRecomputeTangents = false;
 
     bool valid() const { return instances != nullptr; }
 };

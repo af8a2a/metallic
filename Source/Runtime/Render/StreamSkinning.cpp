@@ -218,6 +218,7 @@ Result<> StreamSkinningRuntime::initialize(
     prevRingSlot_ = 0u;
     hasPreviousFrame_ = false;
     bonesDirty_ = false;
+    hasRecomputeTangents_ = false;
     maxBoundsPadding_ = 0.0f;
     uploadRevision_ = 0u;
 
@@ -370,6 +371,28 @@ Result<> StreamSkinningRuntime::clearInstance(uint32_t gpuSceneInstanceIndex)
     return {};
 }
 
+Result<> StreamSkinningRuntime::setInstanceRecomputeTangents(
+    uint32_t gpuSceneInstanceIndex,
+    bool enable,
+    bool absoluteMode)
+{
+    if (gpuSceneInstanceIndex >= maxInstances_) {
+        return makeError(Error::InvalidArgument);
+    }
+    auto& h = cpuInstances_[gpuSceneInstanceIndex];
+    if (enable) {
+        h.flags |= kStreamSkinFlagRecomputeTangents;
+        if (absoluteMode) {
+            h.flags |= kStreamSkinFlagRecomputeAbsolute;
+        } else {
+            h.flags &= ~kStreamSkinFlagRecomputeAbsolute;
+        }
+    } else {
+        h.flags &= ~(kStreamSkinFlagRecomputeTangents | kStreamSkinFlagRecomputeAbsolute);
+    }
+    return {};
+}
+
 Result<> StreamSkinningRuntime::upload(std::string& log)
 {
     if (maxInstances_ == 0u || instancesRing_[ringSlot_] == nullptr) {
@@ -384,6 +407,14 @@ Result<> StreamSkinningRuntime::upload(std::string& log)
         const uint64_t sliceBytes = static_cast<uint64_t>(bonesPerSlot_) * sizeof(StreamSkinningBone);
         if (auto r = writeHostBuffer(*bonesBuffer_, ringSlot_ * sliceBytes, cpuBones_.data(), sliceBytes, log); !r) {
             return r;
+        }
+    }
+    hasRecomputeTangents_ = false;
+    for (const auto& h : cpuInstances_) {
+        if ((h.flags & (kStreamSkinFlagEnabled | kStreamSkinFlagRecomputeTangents)) ==
+            (kStreamSkinFlagEnabled | kStreamSkinFlagRecomputeTangents)) {
+            hasRecomputeTangents_ = true;
+            break;
         }
     }
     ++uploadRevision_;
@@ -404,6 +435,7 @@ StreamSkinningBindingView StreamSkinningRuntime::bindingView() const
         .pageCount = pageTableBuffer_ ? static_cast<uint32_t>(pageTableBuffer_->desc().size / sizeof(uint32_t)) : 0u,
         .maxBoundsPadding = maxBoundsPadding_,
         .revision = uploadRevision_,
+        .hasRecomputeTangents = hasRecomputeTangents_,
     };
 }
 
@@ -425,6 +457,7 @@ void StreamSkinningRuntime::clear()
     prevRingSlot_ = 0u;
     hasPreviousFrame_ = false;
     bonesDirty_ = false;
+    hasRecomputeTangents_ = false;
     maxBoundsPadding_ = 0.0f;
     uploadRevision_ = 0u;
 }

@@ -765,6 +765,47 @@ Result<> MeshletStreamRuntime::cmdRasterizeVoxels(
     return result;
 }
 
+Result<> MeshletStreamRuntime::cmdRecomputeTangents(CommandBuffer& commandBuffer)
+{
+    if (!ready() || !streamSkinningView_.valid() || !streamSkinningView_.hasRecomputeTangents) {
+        return {};
+    }
+    const uint32_t recordCap = visibleClusterCapacity();
+    if (recordCap == 0u || visibleClusterBuffer_ == nullptr || activeHeaderBuffer_ == nullptr ||
+        activeGroupBuffer_ == nullptr || pageBuffer_ == nullptr || pageTableBuffer_ == nullptr ||
+        paramsBuffer_ == nullptr) {
+        return {};
+    }
+    if (!recomputeTangents_) {
+        std::string initLog;
+        auto recompute = std::make_shared<StreamRecomputeTangents>();
+        if (auto r = recompute->initialize(*device_, registry_, 16384u, 1048576u, 262144u, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] StreamRecomputeTangents initialize failed: {}", initLog);
+            return r;
+        }
+        recomputeTangents_ = std::move(recompute);
+    }
+    if (auto* recording = RenderFrameContext::from(commandBuffer)) {
+        recording->retain(recomputeTangents_);
+    }
+    std::string log;
+    auto result = recomputeTangents_->recordRecompute(commandBuffer, {
+        .visibleRecords = visibleClusterBuffer_.get(),
+        .activeHeader = activeHeaderBuffer_.get(),
+        .activeGroups = activeGroupBuffer_.get(),
+        .pageBuffer = pageBuffer_.get(),
+        .pageTable = pageTableBuffer_.get(),
+        .streamParams = paramsBuffer_.get(),
+        .skinning = streamSkinningView_,
+        .visibleRecordCapacity = recordCap,
+        .collectStats = true,
+    }, log);
+    if (!result) {
+        spdlog::error("[MeshletStreamRuntime] StreamRecomputeTangents record failed: {}", log);
+    }
+    return result;
+}
+
 Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
 {
     if (!streamAssemblyView_.valid()) {
@@ -1357,6 +1398,12 @@ MeshletStreamDeferredGPUResourcesView MeshletStreamRuntime::deferredGpuResources
             : nullptr,
         .voxelDynamicInstancesBuffer = (voxelRasterizer_ && streamVoxelView_.hasDefinitions())
             ? voxelRasterizer_->dynamicInstancesBuffer()
+            : nullptr,
+        .recomputeClusterOffsetsBuffer = (recomputeTangents_ && streamSkinningView_.valid() && streamSkinningView_.hasRecomputeTangents)
+            ? recomputeTangents_->recordOffsetsBuffer()
+            : nullptr,
+        .recomputeNormalsBuffer = (recomputeTangents_ && streamSkinningView_.valid() && streamSkinningView_.hasRecomputeTangents)
+            ? recomputeTangents_->recomputedNormalsBuffer()
             : nullptr,
     };
 }

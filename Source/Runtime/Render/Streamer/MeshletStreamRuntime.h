@@ -20,6 +20,7 @@
 #include "Runtime/Render/Streamer/StreamCLASSkinning.h"
 #include "Runtime/Render/Streamer/StreamAssemblyExpander.h"
 #include "Runtime/Render/Streamer/StreamAssemblyRayShadow.h"
+#include "Runtime/Render/Streamer/StreamRecomputeTangents.h"
 #include "Runtime/Render/Streamer/StreamVoxelRasterizer.h"
 #include "Runtime/Render/Streamer/StreamVoxelRayTracing.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
@@ -569,6 +570,8 @@ struct MeshletStreamDeferredGPUResourcesView {
     StreamVoxelBindingView voxel{};
     Buffer* voxelVisibleBricksBuffer = nullptr;
     Buffer* voxelDynamicInstancesBuffer = nullptr;
+    Buffer* recomputeClusterOffsetsBuffer = nullptr;
+    Buffer* recomputeNormalsBuffer = nullptr;
 
     bool valid() const
     {
@@ -1027,6 +1030,11 @@ public:
         Buffer* viewConstantsBuffer,
         uint32_t width,
         uint32_t height);
+    Result<> cmdRecomputeTangents(CommandBuffer& commandBuffer);
+    Buffer* recomputeTangentsStateBuffer() const
+    {
+        return recomputeTangents_ ? recomputeTangents_->stateBuffer() : nullptr;
+    }
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1258,6 +1266,7 @@ private:
     std::shared_ptr<StreamAssemblyRayShadow> assemblyRayShadow_;
     std::shared_ptr<StreamVoxelRasterizer> voxelRasterizer_;
     std::shared_ptr<StreamVoxelRayTracing> voxelRayTracing_;
+    std::shared_ptr<StreamRecomputeTangents> recomputeTangents_;
     uint32_t tlasInstanceCapacity_ = 0;
     std::vector<std::unique_ptr<Buffer>> retiredTlasBuffers_;
     std::vector<std::unique_ptr<RayTracingAccelerationStructure>> retiredTlas_;

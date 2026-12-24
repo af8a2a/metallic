@@ -11,9 +11,11 @@ namespace Metallic.GPUDriven
 // Cooperative SW Raster, Exact Cluster Classification, and Visibility Deferred
 // Surface Decode so HW/SW silhouettes and temporal motion vectors are bit-exact.
 
-public static const uint kStreamSkinFlagEnabled        = 1u << 0u;
-public static const uint kStreamSkinFlagDualQuaternion = 1u << 1u;
-public static const uint kStreamSkinFlagProceduralWind = 1u << 2u;
+public static const uint kStreamSkinFlagEnabled           = 1u << 0u;
+public static const uint kStreamSkinFlagDualQuaternion    = 1u << 1u;
+public static const uint kStreamSkinFlagProceduralWind    = 1u << 2u;
+public static const uint kStreamSkinFlagRecomputeTangents = 1u << 3u;
+public static const uint kStreamSkinFlagRecomputeAbsolute = 1u << 4u;
 
 public struct StreamSkinningBone
 {

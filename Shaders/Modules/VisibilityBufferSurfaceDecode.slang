@@ -344,6 +344,38 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         deformStreamLocalVertex(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.z, false,
             restC, normals[2], tangents[2].xyz, true, ignoredPos, defN, defT);
         normals[2] = defN; tangents[2].xyz = defT;
+
+        if ((skinHeader.flags & kStreamSkinFlagRecomputeTangents) != 0u) {
+            let offsetsHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamRecomputeClusterOffsetsOffset);
+            let recomputedHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamRecomputeNormalsOffset);
+            if (offsetsHandle.index != 0xffffffffu && recomputedHandle.index != 0xffffffffu) {
+                let clusterOffsets = resolveBuffer<StructuredBuffer<uint>>(offsetsHandle);
+                uint offCount, offStride;
+                clusterOffsets.GetDimensions(offCount, offStride);
+                if (recordIndex < offCount) {
+                    uint normalBase = clusterOffsets[recordIndex];
+                    if (normalBase != kStreamRecomputeInvalidOffset) {
+                        let recomputedNormals = resolveBuffer<StructuredBuffer<uint2>>(recomputedHandle);
+                        uint normCount, normStride;
+                        recomputedNormals.GetDimensions(normCount, normStride);
+                        [unroll]
+                        for (uint k = 0u; k < 3u; ++k) {
+                            uint slotIdx = normalBase + decodeContext.localVertices[k];
+                            if (slotIdx < normCount) {
+                                uint2 entry = recomputedNormals[slotIdx];
+                                if ((entry.y & kStreamRecomputeNormalStateMask) == kStreamRecomputeNormalStateFinal) {
+                                    float3 rn = unpackRecomputedNormal16x2(entry.x);
+                                    normals[k] = rn;
+                                    tangents[k].xyz = Metallic::safeNormalize(
+                                        tangents[k].xyz - rn * dot(rn, tangents[k].xyz),
+                                        tangents[k].xyz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 #endif
     if (!hasDomain) {
