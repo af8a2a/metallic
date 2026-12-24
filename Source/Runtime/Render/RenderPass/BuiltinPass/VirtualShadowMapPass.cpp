@@ -217,6 +217,9 @@ public:
             runtimeBoolSetting("receiverFootprint", "Match Receiver Footprint", true),
             runtimeIntSetting("tessellationFactor", "Shadow Displacement Subdivisions", 4, 1, 8),
             runtimeIntSetting("tessellationSubdivisionDepth", "Shadow Displacement Split Depth", 0, 0, 2),
+            runtimeBoolSetting("adaptivePatchShadows", "Adaptive Displaced Patch Shadows", false),
+            runtimeFloatSetting("adaptiveShadowTexels", "Adaptive Shadow Edge (texels)", 4.0f, 1.0f, 64.0f),
+            runtimeIntSetting("adaptiveShadowMaxSplitDepth", "Adaptive Shadow Split Depth", 4, 0, 5),
         };
     }
 
@@ -371,7 +374,11 @@ public:
         const VirtualShadowMapCasterSettings casterSettings{
             .tessellationEnabled = (info.reserved & 1u) != 0,
             .tessellationFactor = context.properties().value("tessellationFactor", 4u),
-            .subdivisionDepth = context.properties().value("tessellationSubdivisionDepth", 0u), .displacementTextures = displacementTextures,
+            .subdivisionDepth = context.properties().value("tessellationSubdivisionDepth", 0u),
+            .adaptivePatchShadows = boolProperty(&context.properties(), "adaptivePatchShadows", false),
+            .adaptiveShadowMaxSplitDepth = uint32_t(std::clamp(context.properties().value("adaptiveShadowMaxSplitDepth", 4), 0, 5)),
+            .adaptiveShadowTexels = std::clamp(context.properties().value("adaptiveShadowTexels", 4.0f), 1.0f, 64.0f),
+            .displacementTextures = displacementTextures,
             .texturePublicationRevision = textureDependent ? materialResources.materialTexturePublicationRevision() : 0,
             .instanceBuild = settings.instanceBuild, .materialTextureRevisions = textureRevisions};
         const MeshletStreamShadowGeometryView* activeStream = scene->hasStreamGeometry()

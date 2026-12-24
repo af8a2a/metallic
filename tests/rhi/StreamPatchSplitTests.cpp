@@ -1,5 +1,6 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
+#include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
@@ -179,8 +180,11 @@ public:
             sizeof(StreamPatchSplitStats) != 64u ||
             sizeof(StreamPatchSplitPush) != 112u ||
             sizeof(StreamPatchDiceStats) != 32u ||
-            sizeof(StreamPatchDicePush) != 96u) {
-            return RHITestResult::fail("Unexpected StreamPatchSplit/Dice ABI struct sizes");
+            sizeof(StreamPatchDicePush) != 96u ||
+            sizeof(StreamPatchVSMWorkItem) != 48u ||
+            sizeof(StreamPatchVSMStats) != 32u ||
+            sizeof(StreamPatchVSMPush) != 128u) {
+            return RHITestResult::fail("Unexpected StreamPatchSplit/Dice/VSM ABI struct sizes");
         }
 
         // Case A: Degenerate flat normal cone (coneCos = 1.0 along +Z) -> zero X/Y bloat!
@@ -903,9 +907,550 @@ public:
     }
 };
 
+// ============================================================================
+// Test 4: Phase 3 2-Pass Early/Late Per-Patch HZB Occlusion Recovery
+// ============================================================================
+class StreamPatchTwoPassLateHZBRecoveryTest final : public RHITest {
+public:
+    StreamPatchTwoPassLateHZBRecoveryTest()
+    {
+        type = RHITestType::Rendering;
+        name = "stream_patch_two_pass_late_hzb_recovery";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        std::error_code ec;
+        const auto root = std::filesystem::absolute(context.outputDirectory / name, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+        std::filesystem::create_directories(root, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+
+        std::string log;
+        constexpr uint32_t kHeightSize = 65u;
+        const auto heightPixels = makeHeightmapRgba8(kHeightSize);
+        if (!saveRgba8Png(root / "Height.png", heightPixels.data(), kHeightSize, kHeightSize, log)) {
+            return RHITestResult::fail("Failed to save Height.png: " + log);
+        }
+        const auto gltfPath = root / "AdaptivePatchTwoPass.gltf";
+        if (!writeAdaptivePatchSplitFixture(gltfPath)) {
+            return RHITestResult::fail("Failed to write fixture");
+        }
+        if (!scene::buildMeshletStreamAssetOffline({.sourcePath = gltfPath}, log)) {
+            return RHITestResult::fail("Failed to build stream asset: " + log);
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load scene document: " + document.lastLoadResult().error);
+        }
+
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+        const nlohmann::json camera = {
+            {"eye", {0.0, 0.0, 2.2}},
+            {"center", {0.0, 0.0, 0.0}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 60.0},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+            {"temporalJitter", false},
+        };
+
+        RenderGraph graph;
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()},
+                {"camera", camera},
+                {"visualization", "coverage"},
+                {"autoLod", false},
+                {"lodLevel", 0},
+                {"temporalJitter", false},
+                {"hybridRaster", false},
+                {"tessellation", true},
+                {"tessellationEdgePixels", 4.0},
+                {"tessellationMaxFactor", 4},
+                {"tessellationMaxSplitDepth", 3},
+                {"adaptivePatchRaster", true},
+                {"adaptivePatchTwoPassHzb", false},
+                {"adaptivePatchMaxSplitDepth", 4},
+                {"adaptivePatchEnableFrustumCull", true},
+                {"adaptivePatchEnableHzbCull", true},
+                {"adaptivePatchApplyConeBounds", true},
+                {"adaptivePatchSoftwareMaxPixels", 48.0},
+                {"enableClusterRtx", false},
+                {"enableClas", false},
+            }) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()},
+                {"lightingMode", "realtime"},
+                {"debugView", "baseColor"},
+                {"materialBinning", true},
+                {"accumulate", false},
+            }) ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.markOutput("Deferred.color")) {
+            return RHITestResult::fail("Failed to build 2-Pass Late HZB render graph");
+        }
+        const uint32_t vbufferId = graph.findNode("VBuffer")->id;
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        preview.setEnvironment({.enabled = false});
+        const auto initResult = metallic::tests::initializeSharedPreview(
+            preview, context.enableValidation, true, false, false);
+        if (hasError(initResult, Error::Unsupported)) {
+            return RHITestResult::skip("Requires mesh shaders and bindless");
+        }
+        if (!initResult) {
+            return RHITestResult::fail("Preview init failed: " + preview.lastLog());
+        }
+
+        auto readStruct = [&]<typename T>(Buffer* buf, T& outVal) -> bool {
+            if (buf == nullptr) { return false; }
+            Device* device = preview.device();
+            Queue* q = device ? device->getQueue(QueueType::Graphics) : nullptr;
+            if (!device || !q) { return false; }
+            auto rb = device->createBuffer({
+                .size = sizeof(T),
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback,
+            });
+            auto pool = device->createCommandPool(*q);
+            if (!rb || !pool) { return false; }
+            auto cmdRes = (*pool)->createCommandBuffer();
+            if (!cmdRes) { return false; }
+            CommandBuffer& cmd = **cmdRes;
+            if (!cmd.begin()) { return false; }
+            auto src = buf->slice({0u, sizeof(T)});
+            auto dst = (*rb)->slice({0u, sizeof(T)});
+            if (!src || !dst || !cmd.copyBuffer(*src, *dst) || !cmd.end()) { return false; }
+            CommandBuffer* cmds[] = {&cmd};
+            if (!q->submit({.commandBuffers = cmds}) || !q->waitIdle()) { return false; }
+            (*rb)->invalidate();
+            void* mapped = (*rb)->map();
+            if (!mapped) { return false; }
+            std::memcpy(&outVal, mapped, sizeof(T));
+            (*rb)->unmap();
+            return true;
+        };
+
+        // Step A: Unoccluded ground truth (occluder parked behind camera at z = 50.0).
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (!preview.render(graph, kWidth, kHeight, "Deferred.color", true)) {
+                return RHITestResult::fail("Unoccluded reference render failed: " + preview.lastLog());
+            }
+        }
+        const std::vector<uint32_t> unoccludedRef = preview.pixels();
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamer || !streamRuntime) {
+            return RHITestResult::fail("Missing active MeshletStreamRuntime");
+        }
+
+        // Step B: Move occluder wall in front of the center (z = 0.85) & enable 2-Pass Late HZB.
+        // Keep resetFrame=false so frameIndex advances and HZB history stays valid across frames.
+        if (!graph.setNodeRuntimeProperty(vbufferId, "adaptivePatchTwoPassHzb", true)) {
+            return RHITestResult::fail("Failed to enable adaptivePatchTwoPassHzb");
+        }
+        float4x4 wallInFront = float4x4::Identity();
+        wallInFront.SetupByTranslation(float3(0.0f, 0.0f, 0.85f));
+        if (!document.setNodeLocalMatrix(1u, wallInFront)) {
+            return RHITestResult::fail("Failed to position occluder wall");
+        }
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (!preview.render(graph, kWidth, kHeight, "Deferred.color", true)) {
+                return RHITestResult::fail("Occluded priming render failed: " + preview.lastLog());
+            }
+        }
+
+        // Step C: Sudden Disocclusion Frame! Teleport occluder wall away and render EXACTLY 1 frame.
+        // Pass 1 tests against prevHzb (wall still present -> culls center patches into occludedPatches).
+        // Pass 2 re-seeds occludedPatches against currHzb (wall gone -> recovers center in SAME frame!).
+        float4x4 wallGone = float4x4::Identity();
+        wallGone.SetupByTranslation(float3(0.0f, 0.0f, 50.0f));
+        if (!document.setNodeLocalMatrix(1u, wallGone)) {
+            return RHITestResult::fail("Failed to remove occluder wall");
+        }
+        if (!preview.render(graph, kWidth, kHeight, "Deferred.color", true)) {
+            return RHITestResult::fail("Disocclusion 2-pass render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> recoveredFrame = preview.pixels();
+
+        StreamPatchSplitStats splitStats{};
+        StreamPatchDiceStats diceStats{};
+        if (!readStruct(streamRuntime->patchSplitStatsBuffer(), splitStats) ||
+            !readStruct(streamRuntime->patchDiceStatsBuffer(), diceStats)) {
+            return RHITestResult::fail("Failed to read back 2-pass Late HZB stats");
+        }
+        if (splitStats.hzbOccludedPatches == 0u ||
+            splitStats.lateSeededOccluded == 0u ||
+            splitStats.lateRecoveredLeaves == 0u ||
+            (diceStats.lateSwLeafCount + diceStats.lateHwLeafCount) == 0u) {
+            return RHITestResult::fail(
+                "2-Pass Late HZB recovery telemetry failed: hzbOccluded=" +
+                std::to_string(splitStats.hzbOccludedPatches) +
+                " lateSeeded=" + std::to_string(splitStats.lateSeededOccluded) +
+                " lateRecoveredLeaves=" + std::to_string(splitStats.lateRecoveredLeaves) +
+                " lateSw=" + std::to_string(diceStats.lateSwLeafCount) +
+                " lateHw=" + std::to_string(diceStats.lateHwLeafCount));
+        }
+
+        // Verify ZERO 1-frame pop-in / black hole in the disoccluded center region [64..192] x [64..192].
+        uint64_t centerDiffSum = 0u;
+        size_t centerPixels = 0u;
+        size_t centerOutliers = 0u;
+        for (uint32_t y = 64u; y < 192u; ++y) {
+            for (uint32_t x = 64u; x < 192u; ++x) {
+                const size_t idx = size_t(y) * kWidth + x;
+                int maxCh = 0;
+                for (uint32_t shift : {0u, 8u, 16u}) {
+                    const int d = std::abs(int((unoccludedRef[idx] >> shift) & 255u) -
+                        int((recoveredFrame[idx] >> shift) & 255u));
+                    centerDiffSum += uint64_t(d);
+                    maxCh = std::max(maxCh, d);
+                }
+                centerOutliers += (maxCh > 8);
+                ++centerPixels;
+            }
+        }
+        const double meanCenterDiff = double(centerDiffSum) / double(centerPixels * 3u);
+        if (meanCenterDiff > 2.5 || centerOutliers > centerPixels / 50u) {
+            return RHITestResult::fail(
+                "Disoccluded center had pop-in/missing pixels: meanCenterDiff=" +
+                std::to_string(meanCenterDiff) + " outliers=" + std::to_string(centerOutliers));
+        }
+
+        return RHITestResult::pass(
+            "2-Pass Late HZB Recovery verified with zero pop-in: pass1Occluded=" +
+            std::to_string(splitStats.hzbOccludedPatches) +
+            " lateSeeded=" + std::to_string(splitStats.lateSeededOccluded) +
+            " lateRecoveredLeaves=" + std::to_string(splitStats.lateRecoveredLeaves) +
+            " lateDice(sw=" + std::to_string(diceStats.lateSwLeafCount) +
+            ",hw=" + std::to_string(diceStats.lateHwLeafCount) +
+            ") meanCenterDiff=" + std::to_string(meanCenterDiff));
+    }
+};
+
+// ============================================================================
+// Test 5: Phase 3 VirtualShadowMap Adaptive Displaced Shadow Casting
+// ============================================================================
+class StreamPatchVSMAdaptiveDisplacedShadowsTest final : public RHITest {
+public:
+    StreamPatchVSMAdaptiveDisplacedShadowsTest()
+    {
+        type = RHITestType::Rendering;
+        name = "stream_patch_vsm_adaptive_displaced_shadows";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        std::error_code ec;
+        const auto root = std::filesystem::absolute(context.outputDirectory / name, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+        std::filesystem::create_directories(root, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+
+        std::string log;
+        // Uniform full-white (1.0) heightmap -> displaces the vertical caster wall by +0.85 along +X,
+        // creating an unambiguous, measurable shadow silhouette shift on the ground plane!
+        constexpr uint32_t kHeightSize = 32u;
+        std::vector<uint8_t> whiteHeight(kHeightSize * kHeightSize * 4u, 255u);
+        if (!saveRgba8Png(root / "HeightWhite.png", whiteHeight.data(), kHeightSize, kHeightSize, log)) {
+            return RHITestResult::fail("Failed to save HeightWhite.png: " + log);
+        }
+
+        const auto gltfPath = root / "AdaptivePatchVSM.gltf";
+        {
+            using Json = nlohmann::json;
+            // Mesh 0: Vertical displaced caster wall at x = 0, y in [0.15..1.65], z in [-1.2..1.2], normal +X.
+            // Mesh 1: Large horizontal non-displaced ground plane at y = 0, x/z in [-4..4], normal +Y.
+            const std::vector<PatchSplitVertex> vertices = {
+                // Mesh 0 (caster wall, normal = +X)
+                {0.0f, 0.15f, -1.2f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+                {0.0f, 0.15f,  1.2f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f},
+                {0.0f, 1.65f,  1.2f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f},
+                {0.0f, 1.65f, -1.2f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+                // Mesh 1 (ground receiver, normal = +Y)
+                {-4.0f, 0.0f,  4.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                { 4.0f, 0.0f,  4.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                { 4.0f, 0.0f, -4.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                {-4.0f, 0.0f, -4.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+            };
+            const std::vector<uint32_t> indices = {0u, 1u, 2u, 0u, 2u, 3u};
+            auto binPath = gltfPath;
+            binPath.replace_extension(".bin");
+            std::ofstream bin(binPath, std::ios::binary);
+            if (!bin) { return RHITestResult::fail("Failed to open VSM binary fixture"); }
+            bin.write(reinterpret_cast<const char*>(vertices.data()),
+                static_cast<std::streamsize>(vertices.size() * sizeof(PatchSplitVertex)));
+            bin.write(reinterpret_cast<const char*>(indices.data()),
+                static_cast<std::streamsize>(indices.size() * sizeof(uint32_t)));
+            bin.close();
+
+            const size_t meshBytes = 4u * sizeof(PatchSplitVertex);
+            const size_t indexOffset = 2u * meshBytes;
+            const size_t indexBytes = indices.size() * sizeof(uint32_t);
+
+            Json casterMat = {
+                {"name", "DisplacedCaster"},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {
+                    {"baseColorFactor", {0.7, 0.5, 0.3, 1.0}},
+                    {"metallicFactor", 0.0},
+                    {"roughnessFactor", 0.9},
+                }},
+                {"extras", {
+                    {"METALLIC_displacement", {
+                        {"magnitude", 0.85},
+                        {"center", 0.0},
+                        {"texture", {{"index", 0}}},
+                    }},
+                }},
+            };
+            Json groundMat = {
+                {"name", "GroundReceiver"},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {
+                    {"baseColorFactor", {0.9, 0.9, 0.9, 1.0}},
+                    {"metallicFactor", 0.0},
+                    {"roughnessFactor", 0.9},
+                }},
+            };
+            Json doc = {
+                {"asset", {{"version", "2.0"}}},
+                {"scene", 0},
+                {"scenes", Json::array({{{"nodes", {0, 1}}}})},
+                {"nodes", Json::array({
+                    {{"name", "DisplacedWall"}, {"mesh", 0}},
+                    {{"name", "GroundPlane"}, {"mesh", 1}},
+                })},
+                {"meshes", Json::array({
+                    {{"primitives", Json::array({{
+                        {"attributes", {{"POSITION", 0}, {"NORMAL", 1}, {"TEXCOORD_0", 2}}},
+                        {"indices", 6}, {"material", 0},
+                    }})}},
+                    {{"primitives", Json::array({{
+                        {"attributes", {{"POSITION", 3}, {"NORMAL", 4}, {"TEXCOORD_0", 5}}},
+                        {"indices", 6}, {"material", 1},
+                    }})}},
+                })},
+                {"buffers", Json::array({{{"uri", binPath.filename().string()}, {"byteLength", indexOffset + indexBytes}}})},
+                {"bufferViews", Json::array({
+                    {{"buffer", 0}, {"byteOffset", 0}, {"byteLength", meshBytes}, {"byteStride", sizeof(PatchSplitVertex)}},
+                    {{"buffer", 0}, {"byteOffset", meshBytes}, {"byteLength", meshBytes}, {"byteStride", sizeof(PatchSplitVertex)}},
+                    {{"buffer", 0}, {"byteOffset", indexOffset}, {"byteLength", indexBytes}},
+                })},
+                {"accessors", Json::array({
+                    {{"bufferView", 0}, {"byteOffset", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-0.1, 0.15, -1.2}}, {"max", {0.1, 1.65, 1.2}}},
+                    {{"bufferView", 0}, {"byteOffset", 12}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+                    {{"bufferView", 0}, {"byteOffset", 24}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+                    {{"bufferView", 1}, {"byteOffset", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-4.0, -0.05, -4.0}}, {"max", {4.0, 0.05, 4.0}}},
+                    {{"bufferView", 1}, {"byteOffset", 12}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+                    {{"bufferView", 1}, {"byteOffset", 24}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+                    {{"bufferView", 2}, {"byteOffset", 0}, {"componentType", 5125}, {"count", 6}, {"type", "SCALAR"}},
+                })},
+                {"images", Json::array({{{"uri", "HeightWhite.png"}}})},
+                {"textures", Json::array({{{"source", 0}}})},
+                {"materials", Json::array({casterMat, groundMat})},
+            };
+            std::ofstream gltf(gltfPath);
+            gltf << doc.dump(2);
+            gltf.close();
+            if (!gltf.good()) { return RHITestResult::fail("Failed to write AdaptivePatchVSM.gltf"); }
+        }
+        if (!scene::buildMeshletStreamAssetOffline({.sourcePath = gltfPath}, log)) {
+            return RHITestResult::fail("Failed to build VSM stream asset: " + log);
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load VSM scene document: " + document.lastLoadResult().error);
+        }
+
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+        const nlohmann::json camera = {
+            {"eye", {1.2, 4.2, 4.0}},
+            {"center", {1.0, 0.0, 0.0}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 52.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+        };
+
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()},
+                {"camera", camera},
+                {"visualization", "none"},
+                {"autoLod", false},
+                {"lodLevel", 0},
+                {"temporalJitter", false},
+                {"hybridRaster", false},
+                {"tessellation", true},
+                {"tessellationEdgePixels", 4.0},
+                {"tessellationMaxFactor", 4},
+                {"tessellationMaxSplitDepth", 3},
+                {"adaptivePatchRaster", true},
+                {"adaptivePatchMaxSplitDepth", 3},
+                {"enableClusterRtx", false},
+                {"enableClas", false},
+            }) ||
+            !graph.addNode("VirtualShadowMapPass", "Shadows", {
+                {"cacheEnabled", false},
+                {"pageSize", 64},
+                {"virtualPagesPerAxis", 8},
+                {"clipmapCount", 2},
+                {"physicalPageCount", 64},
+                {"tessellationFactor", 4},
+                {"tessellationSubdivisionDepth", 1},
+                {"adaptivePatchShadows", true},
+                {"adaptiveShadowTexels", 4.0},
+                {"adaptiveShadowMaxSplitDepth", 3},
+            }) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()},
+                {"bsdf", "openpbr"},
+                {"outputLinear", true},
+                {"samples", 1},
+                {"materialBinning", true},
+                {"debugDisableShadows", false},
+                {"debugView", "final"},
+            }) ||
+            !graph.addEdge("VBuffer.depth", "Shadows.depth") ||
+            !graph.addEdge("VBuffer.visibility", "Shadows.visibility") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Shadows.rasterInfo") ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.addEdge("Shadows.shadow", "Deferred.shadow") ||
+            !graph.addEdge("Shadows.parameters", "Deferred.shadowParameters") ||
+            !graph.markOutput("Deferred.color") ||
+            !graph.markOutput("Shadows.shadow")) {
+            return RHITestResult::fail("Failed to construct Adaptive Patch VSM render graph");
+        }
+        const uint32_t vbufferId = graph.findNode("VBuffer")->id;
+        const uint32_t shadowsId = graph.findNode("Shadows")->id;
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {0.55f, -0.83f, 0.0f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 4.0f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        const auto initResult = metallic::tests::initializeSharedPreview(
+            preview, context.enableValidation, true, false, false);
+        if (hasError(initResult, Error::Unsupported)) {
+            return RHITestResult::skip("Requires mesh shaders and bindless");
+        }
+        if (!initResult) {
+            return RHITestResult::fail("Preview init failed: " + preview.lastLog());
+        }
+
+        auto captureShadowMask = [&](std::vector<uint8_t>& outMask) -> bool {
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                if (!preview.render(graph, kWidth, kHeight, "Deferred.color", true)) { return false; }
+            }
+            std::vector<std::byte> bytes;
+            Format fmt = Format::Unknown;
+            if (!preview.readbackOutput("Shadows.shadow", bytes, &fmt)) { return false; }
+            if (fmt != Format::R8Unorm || bytes.size() != size_t(kWidth) * kHeight) { return false; }
+            outMask.resize(bytes.size());
+            std::memcpy(outMask.data(), bytes.data(), bytes.size());
+            return true;
+        };
+
+        // 1. Capture Phase 3 Adaptive Displaced VSM Shadow mask.
+        std::vector<uint8_t> adaptiveMask;
+        if (!captureShadowMask(adaptiveMask)) {
+            return RHITestResult::fail("Adaptive Patch VSM shadow render failed: " + preview.lastLog());
+        }
+        size_t adaptiveDark = 0u, adaptiveLit = 0u;
+        for (uint8_t v : adaptiveMask) {
+            adaptiveDark += (v < 40u);
+            adaptiveLit += (v > 220u);
+        }
+        if (adaptiveDark < 800u || adaptiveLit < 4000u) {
+            return RHITestResult::fail(
+                "Adaptive Patch VSM did not cast expected displaced shadow: dark=" +
+                std::to_string(adaptiveDark) + " lit=" + std::to_string(adaptiveLit));
+        }
+
+        // 2. Capture Legacy Uniform Displaced VSM Shadow mask (ground truth for displaced shadow).
+        if (!graph.setNodeRuntimeProperty(shadowsId, "adaptivePatchShadows", false)) {
+            return RHITestResult::fail("Failed to disable adaptivePatchShadows for reference");
+        }
+        std::vector<uint8_t> legacyDisplacedMask;
+        if (!captureShadowMask(legacyDisplacedMask)) {
+            return RHITestResult::fail("Legacy displaced VSM render failed: " + preview.lastLog());
+        }
+        uint64_t parityDiffSum = 0u;
+        for (size_t i = 0u; i < adaptiveMask.size(); ++i) {
+            parityDiffSum += uint64_t(std::abs(int(adaptiveMask[i]) - int(legacyDisplacedMask[i])));
+        }
+        const double meanParityDiff = double(parityDiffSum) / double(adaptiveMask.size());
+        if (meanParityDiff > 10.0) {
+            return RHITestResult::fail(
+                "Adaptive VSM shadow diverged from legacy displaced VSM: meanDiff=" +
+                std::to_string(meanParityDiff));
+        }
+
+        // 3. Capture Flat Un-displaced Shadow mask -> verify displaced shadow actually shifted!
+        if (!graph.setNodeRuntimeProperty(vbufferId, "tessellation", false)) {
+            return RHITestResult::fail("Failed to disable tessellation for flat shadow comparison");
+        }
+        graph.markDirty();
+        std::vector<uint8_t> flatMask;
+        if (!captureShadowMask(flatMask)) {
+            return RHITestResult::fail("Flat VSM shadow render failed: " + preview.lastLog());
+        }
+        size_t shiftedPixels = 0u;
+        for (size_t i = 0u; i < adaptiveMask.size(); ++i) {
+            const bool aDark = adaptiveMask[i] < 40u;
+            const bool fDark = flatMask[i] < 40u;
+            const bool aLit = adaptiveMask[i] > 220u;
+            const bool fLit = flatMask[i] > 220u;
+            if ((aDark && fLit) || (aLit && fDark)) {
+                ++shiftedPixels;
+            }
+        }
+        if (shiftedPixels < 600u) {
+            return RHITestResult::fail(
+                "Adaptive VSM shadow did not shift relative to flat un-displaced wall: shiftedPixels=" +
+                std::to_string(shiftedPixels));
+        }
+
+        return RHITestResult::pass(
+            "Adaptive Displaced VSM Shadows verified: darkPx=" + std::to_string(adaptiveDark) +
+            " litPx=" + std::to_string(adaptiveLit) +
+            " parityDiffVsLegacy=" + std::to_string(meanParityDiff) +
+            " shiftedVsFlatPx=" + std::to_string(shiftedPixels));
+    }
+};
+
 METALLIC_REGISTER_RHI_TEST(StreamPatchSplitABIAndConeBoundsTest);
 METALLIC_REGISTER_RHI_TEST(StreamPatchSplitGPUTest);
 METALLIC_REGISTER_RHI_TEST(StreamPatchDiceSWHWVisualParityTest);
+METALLIC_REGISTER_RHI_TEST(StreamPatchTwoPassLateHZBRecoveryTest);
+METALLIC_REGISTER_RHI_TEST(StreamPatchVSMAdaptiveDisplacedShadowsTest);
 
 } // namespace
 } // namespace metallic::tests

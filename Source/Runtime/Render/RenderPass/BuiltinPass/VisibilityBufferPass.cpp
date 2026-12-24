@@ -383,6 +383,7 @@ public:
         auto splitDepth = runtimeIntSetting("tessellationMaxSplitDepth", "Tessellation Split Depth", 2, 0, 3, true);
         auto adaptiveSplit = runtimeBoolSetting("adaptivePatchSplit", "GPU Recursive Patch Split Queue", false, true);
         auto adaptiveRaster = runtimeBoolSetting("adaptivePatchRaster", "GPU Adaptive Micropoly SW/HW Raster", false, true);
+        auto adaptiveTwoPass = runtimeBoolSetting("adaptivePatchTwoPassHzb", "Adaptive Patch 2-Pass Late HZB Recovery", false, true);
         auto adaptiveDepth = runtimeIntSetting("adaptivePatchMaxSplitDepth", "Adaptive Patch Split Depth", 5, 0, 8, true);
         auto adaptiveFrustum = runtimeBoolSetting("adaptivePatchEnableFrustumCull", "Adaptive Patch Frustum Cull", true, true);
         auto adaptiveHzb = runtimeBoolSetting("adaptivePatchEnableHzbCull", "Adaptive Patch HZB Cull", true, true);
@@ -390,7 +391,7 @@ public:
         auto adaptiveSwPx = runtimeFloatSetting("adaptivePatchSoftwareMaxPixels", "Adaptive Patch SW Dice Max (px)", 32.0f, 1.0f, 1024.0f, true);
         tessellation.rebuildGraph = true;
         for (const auto* setting : {&tessellation, &edgePixels, &factor, &splitDepth,
-             &adaptiveSplit, &adaptiveRaster, &adaptiveDepth, &adaptiveFrustum, &adaptiveHzb, &adaptiveCone, &adaptiveSwPx}) {
+             &adaptiveSplit, &adaptiveRaster, &adaptiveTwoPass, &adaptiveDepth, &adaptiveFrustum, &adaptiveHzb, &adaptiveCone, &adaptiveSwPx}) {
             settings.push_back(*setting);
         }
         for (auto setting : {
@@ -619,6 +620,7 @@ public:
         hzbElementCount_ = computeHzbElementCount(frameWidth_, frameHeight_, hzbMipCount_);
         frameIndex_ = 0;
         invalidateHzbHistory();
+        adaptivePatchPrevHzbPopulated_ = false;
         previousCameraValid_ = false;
         cullingTargetsInitialized_ = std::make_shared<bool>(false);
         freezeCullingCamera_ = false;
@@ -1139,52 +1141,81 @@ public:
                 [&, domain](CommandBuffer& commands) -> Result<> {
                     auto splitProfile = context.profileScope(commands, "Nanite Adaptive Patch Split + Dice");
                     Buffer* currentHzb = hzbBuffers_[frameIndex_ & 1u];
+                    Buffer* previousHzb = hzbBuffers_[(frameIndex_ ^ 1u) & 1u];
                     Buffer* gpuInstances = gpuSceneSubsystem != nullptr
                         ? gpuSceneSubsystem->globalBufferViews().instances.buffer
                         : nullptr;
-                    if (auto r = streamRuntime_->cmdSplitAdaptivePatches(commands, {
-                        .gpuSceneInstances = gpuInstances,
-                        .tessellationBuffer = tessellationBuffer_.get(),
-                        .viewConstants = context.viewConstantsBuffer(),
-                        .hzbBuffer = currentHzb,
-                        .width = frameWidth_,
-                        .height = frameHeight_,
-                        .hzbMipCount = currentHzb != nullptr ? hzbMipCount_ : 0u,
-                        .maxSplitDepth = adaptivePatchMaxSplitDepth(),
-                        .maxTessFactor = tessellationMaxFactor(),
-                        .targetEdgePixels = tessellationEdgePixels(),
-                        .softwareDiceMaxPatchPixels = adaptivePatchSoftwareMaxPixels(),
-                        .enableFrustumCull = adaptivePatchEnableFrustumCull(),
-                        .enableHzbCull = adaptivePatchEnableHzbCull() && currentHzb != nullptr,
-                        .recordOccluded = true,
-                        .applyConeBounds = adaptivePatchApplyConeBounds(),
-                        .seedFromOccluded = false,
-                    }); !r) {
-                        return r;
-                    }
-                    const MemoryBarrierDesc splitToDice{
-                        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
-                        .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader,
-                                  AccessBits::ShaderRead | AccessBits::ShaderWrite},
+                    const bool twoPassActive = adaptivePatchTwoPassHzbEnabled() &&
+                        adaptivePatchEnableHzbCull() && adaptivePatchPrevHzbPopulated_ &&
+                        previousHzb != nullptr && currentHzb != nullptr;
+                    Buffer* pass1Hzb = twoPassActive ? previousHzb : currentHzb;
+
+                    const auto runSplitAndDice = [&](Buffer* hzbBuf, bool seedOccluded, bool recordOcc, bool isLate) -> Result<> {
+                        if (auto r = streamRuntime_->cmdSplitAdaptivePatches(commands, {
+                            .gpuSceneInstances = gpuInstances,
+                            .tessellationBuffer = tessellationBuffer_.get(),
+                            .viewConstants = context.viewConstantsBuffer(),
+                            .hzbBuffer = hzbBuf,
+                            .width = frameWidth_,
+                            .height = frameHeight_,
+                            .hzbMipCount = hzbBuf != nullptr ? hzbMipCount_ : 0u,
+                            .maxSplitDepth = adaptivePatchMaxSplitDepth(),
+                            .maxTessFactor = tessellationMaxFactor(),
+                            .targetEdgePixels = tessellationEdgePixels(),
+                            .softwareDiceMaxPatchPixels = adaptivePatchSoftwareMaxPixels(),
+                            .enableFrustumCull = adaptivePatchEnableFrustumCull(),
+                            .enableHzbCull = adaptivePatchEnableHzbCull() && hzbBuf != nullptr,
+                            .recordOccluded = recordOcc,
+                            .applyConeBounds = adaptivePatchApplyConeBounds(),
+                            .seedFromOccluded = seedOccluded,
+                        }); !r) {
+                            return r;
+                        }
+                        const MemoryBarrierDesc splitToDice{
+                            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader,
+                                      AccessBits::ShaderRead | AccessBits::ShaderWrite},
+                        };
+                        if (auto r = commands.synchronize({.memory = {&splitToDice, 1}}); !r) {
+                            return r;
+                        }
+                        return streamRuntime_->cmdRasterizeAdaptivePatches(commands, {
+                            .gpuSceneInstances = gpuInstances,
+                            .tessellationBuffer = tessellationBuffer_.get(),
+                            .viewConstants = context.viewConstantsBuffer(),
+                            .visibilityTexture = visibility.texture(),
+                            .visibilityView = visibility.view(),
+                            .domainTexture = domain.texture(),
+                            .domainView = domain.view(),
+                            .colorTexture = color.texture(),
+                            .colorView = color.view(),
+                            .depthTexture = depth.texture(),
+                            .depthView = depth.view(),
+                            .width = frameWidth_,
+                            .height = frameHeight_,
+                            .latePass = isLate,
+                        });
                     };
-                    if (auto r = commands.synchronize({.memory = {&splitToDice, 1}}); !r) {
+
+                    // Pass 1 (Main): against previous-frame HZB in 2-pass mode, or current HZB in 1-pass mode.
+                    if (auto r = runSplitAndDice(pass1Hzb, false, true, false); !r) {
                         return r;
                     }
-                    return streamRuntime_->cmdRasterizeAdaptivePatches(commands, {
-                        .gpuSceneInstances = gpuInstances,
-                        .tessellationBuffer = tessellationBuffer_.get(),
-                        .viewConstants = context.viewConstantsBuffer(),
-                        .visibilityTexture = visibility.texture(),
-                        .visibilityView = visibility.view(),
-                        .domainTexture = domain.texture(),
-                        .domainView = domain.view(),
-                        .colorTexture = color.texture(),
-                        .colorView = color.view(),
-                        .depthTexture = depth.texture(),
-                        .depthView = depth.view(),
-                        .width = frameWidth_,
-                        .height = frameHeight_,
-                    });
+                    // Pass 2 (Late Recovery): re-seed occludedPatches against current-frame HZB for zero-pop-in disocclusion.
+                    if (twoPassActive) {
+                        const MemoryBarrierDesc earlyToLate{
+                            .before = {PipelineStageBits::ComputeShader | PipelineStageBits::FragmentShader | PipelineStageBits::DepthStencil | PipelineStageBits::ColorAttachment,
+                                       AccessBits::ShaderWrite | AccessBits::DepthStencilWrite | AccessBits::ColorWrite},
+                            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+                        };
+                        if (auto r = commands.synchronize({.memory = {&earlyToLate, 1}}); !r) {
+                            return r;
+                        }
+                        if (auto r = runSplitAndDice(currentHzb, true, false, true); !r) {
+                            return r;
+                        }
+                    }
+                    return {};
                 }, RenderGraphPassKind::Unsafe, true});
             addHzb("Adaptive patch HZB", true);
         }
@@ -1255,6 +1286,9 @@ public:
             *cullingTargetsInitialized_ = true;
         }
         hzbValid_ = true;
+        if (streamEnabled_ && adaptivePatchRasterEnabled() && tessellationBuffer_ != nullptr) {
+            adaptivePatchPrevHzbPopulated_ = true;
+        }
         if (!gpuSceneSubsystem->markViewHzbValid(
                 gpuSceneView_,
                 activeFrameSlot_,
@@ -1284,6 +1318,10 @@ private:
     bool adaptivePatchRasterEnabled() const
     {
         return tessellationEnabled() && boolProperty(&properties(), "adaptivePatchRaster", false);
+    }
+    bool adaptivePatchTwoPassHzbEnabled() const
+    {
+        return boolProperty(&properties(), "adaptivePatchTwoPassHzb", false);
     }
     bool adaptivePatchSplitEnabled() const
     {
@@ -4035,6 +4073,7 @@ private:
         frameHeight_ = height;
         frameIndex_ = 0;
         invalidateHzbHistory();
+        adaptivePatchPrevHzbPopulated_ = false;
         previousCameraValid_ = false;
         // Recapture a frozen camera at the new viewport dimensions so raster
         // and streamed LOD use the same aspect ratio and pixel-error scale.
@@ -4565,6 +4604,7 @@ private:
     uint32_t frameSlotCount_ = 0;
     uint32_t activeFrameSlot_ = 0;
     bool hzbValid_ = false;
+    bool adaptivePatchPrevHzbPopulated_ = false;
     bool previousCameraValid_ = false;
     std::shared_ptr<bool> cullingTargetsInitialized_ = std::make_shared<bool>(false);
     bool freezeCullingCamera_ = false;

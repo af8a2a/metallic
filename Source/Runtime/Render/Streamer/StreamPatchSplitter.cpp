@@ -271,33 +271,35 @@ Result<> StreamPatchSplitter::recordSplit(
         return r;
     }
 
-    // Phase 0: Reset stats & counters (skip resetting occludedQueueCount if seeding from occluded).
-    if (!inputs.seedFromOccluded) {
-        push.queueInBuffer = p.queueALease.shaderIndex();
-        push.queueOutBuffer = p.queueALease.shaderIndex();
-        push.flagsAndSlots = baseFlags | (0u << 16u);
-        if (auto r = commands.bindExecution(p.resetPipeline->execution(), &push, sizeof(push)); !r) { return r; }
-        if (auto r = commands.dispatch(1u, 1u, 1u); !r) { return r; }
+    auto indirectSlice = p.indirectArgs->slice({0u, 12u});
+    if (!indirectSlice) { return makeError(Error::InvalidArgument); }
+
+    // Phase 0: Reset stats & counters (when seedFromOccluded is true, preserves Pass 1 totals
+    // and occludedQueueCount while writing indirect Seed dispatch args).
+    push.queueInBuffer = p.queueALease.shaderIndex();
+    push.queueOutBuffer = p.queueALease.shaderIndex();
+    push.flagsAndSlots = baseFlags | (0u << 16u);
+    if (auto r = commands.bindExecution(p.resetPipeline->execution(), &push, sizeof(push)); !r) { return r; }
+    if (auto r = commands.dispatch(1u, 1u, 1u); !r) { return r; }
+    if (inputs.seedFromOccluded) {
+        if (auto r = syncComputeToIndirectAndCompute(commands); !r) { return r; }
+    } else {
         if (auto r = syncComputeToCompute(commands); !r) { return r; }
     }
 
-    // Phase 1: Seed root patches into queueA (ping-pong slot 0).
+    // Phase 1: Seed root patches into queueA (or re-seed occludedPatches via indirect dispatch).
     push.queueInBuffer = p.queueALease.shaderIndex();
     push.queueOutBuffer = p.queueALease.shaderIndex();
     push.flagsAndSlots = baseFlags | (1u << 16u);
     if (auto r = commands.bindExecution(p.seedPipeline->execution(), &push, sizeof(push)); !r) { return r; }
     if (inputs.seedFromOccluded) {
-        const uint32_t groups = (p.occludedCapacity + 63u) / 64u;
-        if (auto r = commands.dispatch(std::min(groups, 65535u), 1u, 1u); !r) { return r; }
+        if (auto r = commands.dispatchIndirect(*indirectSlice); !r) { return r; }
     } else {
         const uint32_t gx = std::min(inputs.visibleRecordCapacity, 65535u);
         const uint32_t gy = (inputs.visibleRecordCapacity + gx - 1u) / gx;
         if (auto r = commands.dispatch(gx, gy, 1u); !r) { return r; }
     }
     if (auto r = syncComputeToCompute(commands); !r) { return r; }
-
-    auto indirectSlice = p.indirectArgs->slice({0u, 12u});
-    if (!indirectSlice) { return makeError(Error::InvalidArgument); }
 
     // Phases 2 & 3: Ping-Pong recursive split levels 0..maxSplitDepth.
     for (uint32_t level = 0u; level <= maxSplitDepth; ++level) {

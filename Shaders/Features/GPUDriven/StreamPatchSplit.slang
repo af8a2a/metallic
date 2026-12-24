@@ -59,27 +59,44 @@ float3 transformPatchNormalToWorld(StreamActiveGroup group, float3 localN)
 [numthreads(1, 1, 1)]
 void streamPatchSplitResetMain()
 {
+    uint flags = gPush.flagsAndSlots & 0xffu;
     let stats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamPatchSplitStats>>(gPush.statsBuffer));
-    StreamPatchSplitStats zeroed;
-    zeroed.seededRootPatches = 0u;
-    zeroed.candidatePatches = 0u;
-    zeroed.frustumCulledPatches = 0u;
-    zeroed.hzbOccludedPatches = 0u;
-    zeroed.splitInteriorPatches = 0u;
-    zeroed.visibleLeafPatches = 0u;
-    zeroed.softwareDiceLeaves = 0u;
-    zeroed.hardwareMeshLeaves = 0u;
-    zeroed.totalDicedTriangles = 0u;
-    zeroed.maxDepthReached = 0u;
-    zeroed.queueOverflowCount = 0u;
-    zeroed.occludedQueueCount = 0u;
-    zeroed.pingPongCount0 = 0u;
-    zeroed.pingPongCount1 = 0u;
-    zeroed.reserved0 = 0u;
-    zeroed.reserved1 = 0u;
-    stats[0] = zeroed;
-
     let args = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.indirectArgsBuffer));
+
+    if ((flags & kStreamPatchFlagSeedOccluded) != 0u) {
+        // 2-Pass Late HZB Recovery: preserve Pass 1 totals & occludedPatches queue count,
+        // reset ping-pong / leaf output counters for the Late pass, and prepare indirect Seed args.
+        uint occCount = min(stats[0].occludedQueueCount, gPush.occludedCapacity);
+        stats[0].lateSeededOccluded = occCount;
+        stats[0].lateRecoveredLeaves = 0u;
+        stats[0].visibleLeafPatches = 0u;
+        stats[0].softwareDiceLeaves = 0u;
+        stats[0].hardwareMeshLeaves = 0u;
+        stats[0].pingPongCount0 = 0u;
+        stats[0].pingPongCount1 = 0u;
+        args[0] = (occCount + 63u) / 64u;
+        args[1] = 1u;
+        args[2] = 1u;
+        return;
+    }
+
+    stats[0].seededRootPatches = 0u;
+    stats[0].candidatePatches = 0u;
+    stats[0].frustumCulledPatches = 0u;
+    stats[0].hzbOccludedPatches = 0u;
+    stats[0].splitInteriorPatches = 0u;
+    stats[0].visibleLeafPatches = 0u;
+    stats[0].softwareDiceLeaves = 0u;
+    stats[0].hardwareMeshLeaves = 0u;
+    stats[0].totalDicedTriangles = 0u;
+    stats[0].maxDepthReached = 0u;
+    stats[0].queueOverflowCount = 0u;
+    stats[0].occludedQueueCount = 0u;
+    stats[0].pingPongCount0 = 0u;
+    stats[0].pingPongCount1 = 0u;
+    stats[0].lateSeededOccluded = 0u;
+    stats[0].lateRecoveredLeaves = 0u;
+
     args[0] = 0u;
     args[1] = 1u;
     args[2] = 1u;
@@ -439,6 +456,9 @@ void streamPatchSplitStepMain(uint3 dispatchID : SV_DispatchThreadID)
     InterlockedAdd(stats[0].visibleLeafPatches, 1u, leafSlot);
     InterlockedAdd(stats[0].totalDicedTriangles, dicedTris);
     InterlockedMax(stats[0].maxDepthReached, level);
+    if ((flags & kStreamPatchFlagSeedOccluded) != 0u) {
+        InterlockedAdd(stats[0].lateRecoveredLeaves, 1u);
+    }
     if (routeSwDice) {
         InterlockedAdd(stats[0].softwareDiceLeaves, 1u);
     } else {

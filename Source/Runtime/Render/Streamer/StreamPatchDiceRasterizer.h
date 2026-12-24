@@ -40,6 +40,7 @@ struct StreamPatchDiceInputs {
     uint32_t leafCapacity = 0u;
     uint32_t width = 0u;
     uint32_t height = 0u;
+    bool latePass = false;
 };
 
 // Phase 2 Hybrid Micropoly Dice Rasterizer:

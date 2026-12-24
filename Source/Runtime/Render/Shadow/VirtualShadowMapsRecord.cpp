@@ -4,6 +4,7 @@
 #include "Runtime/Render/Shadow/VirtualShadowMapPhysicalPoolInterop.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapProfiling.h"
 #include "Runtime/Render/Shadow/StreamVoxelVSMRasterizer.h"
+#include "Runtime/Render/Shadow/StreamPatchVSMRasterizer.h"
 #include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/ShaderRequests.h"
@@ -1722,6 +1723,24 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             frameCtx->retain(voxelRasterizer);
         }
     }
+    const VirtualShadowMapAdaptivePatchCasters adaptivePatchCasters = casters.adaptivePatchCasters;
+    std::shared_ptr<StreamPatchVSMRasterizer> patchShadowRasterizer;
+    if (enabled && adaptivePatchCasters.valid()) {
+        if (!patchShadowRasterizer_ || patchShadowRasterizerSharedPool_ != sharedPhysicalPool) {
+            auto created = std::make_shared<StreamPatchVSMRasterizer>();
+            std::string patchInitLog;
+            if (auto r = created->initialize(device, state->registry, sharedPhysicalPool, 65535u, patchInitLog); !r) {
+                log = "VSM Adaptive Patch shadow rasterizer initialize failed: " + patchInitLog;
+                return std::unexpected(r.error());
+            }
+            patchShadowRasterizer_ = std::move(created);
+            patchShadowRasterizerSharedPool_ = sharedPhysicalPool;
+        }
+        patchShadowRasterizer = patchShadowRasterizer_;
+        if (auto* frameCtx = RenderFrameContext::from(commands)) {
+            frameCtx->retain(patchShadowRasterizer);
+        }
+    }
     state->finish = [=, state = state.get(), &commands]() -> Result<> {
         auto& push = state->push;
         CPUProfileScope totals(profiler, "Record VSM build and raster");
@@ -1980,6 +1999,33 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 }
                 ++computeDispatches;
             }
+            StreamPatchVSMInputs patchVsmInputs{};
+            const bool renderVsmPatches = enabled && !staticPass && patchShadowRasterizer && adaptivePatchCasters.valid();
+            if (renderVsmPatches) {
+                patchVsmInputs = StreamPatchVSMInputs{
+                    .patches = adaptivePatchCasters,
+                    .projections = state->resources->buffers[5].get(),
+                    .pages = state->resources->buffers[1].get(),
+                    .clipmapCount = push.clipmapCount,
+                    .physicalPagesX = push.physicalPagesX,
+                    .physicalPagesY = push.physicalPagesY,
+                    .physicalPageCount = push.physicalPageCount,
+                    .pageSize = push.pageSize,
+                    .totalPages = push.totalPages,
+                    .dirtyBitMask = 2u | 8u,
+                    .sharedPhysicalPool = sharedPhysicalPool,
+                };
+                rasterGpu.next("VSM build Adaptive Patch shadows");
+                std::string patchBuildLog;
+                if (auto r = patchShadowRasterizer->recordBuildWork(commands, patchVsmInputs, patchBuildLog); !r) {
+                    spdlog::error("[VirtualShadowMaps] VSM Adaptive Patch build work failed: {}", patchBuildLog);
+                    return std::unexpected(r.error());
+                }
+                if (auto r = state->registry->bind(commands, state->leases); !r) {
+                    return std::unexpected(r.error());
+                }
+                ++computeDispatches;
+            }
             const auto draw = [&](bool mainPass) -> Result<> {
                 const bool loadDepth = !mainPass || reuse || sharedPhysicalPool;
                 const TextureBarrierDesc depthBegin{.texture = rasterTexture, .oldLayout = loadDepth ? TextureLayout::ShaderRead : TextureLayout::Undefined,
@@ -2046,6 +2092,15 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                     std::string voxDrawLog;
                     if (auto r = voxelRasterizer->recordDraw(commands, voxelVsmInputs, voxDrawLog); !r) {
                         spdlog::error("[VirtualShadowMaps] VSM Voxel draw failed: {}", voxDrawLog);
+                        return std::unexpected(r.error());
+                    }
+                    ++meshDraws;
+                }
+                if (mainPass && renderVsmPatches) {
+                    rasterGpu.next("VSM raster Adaptive Displaced Patches");
+                    std::string patchDrawLog;
+                    if (auto r = patchShadowRasterizer->recordDraw(commands, patchVsmInputs, patchDrawLog); !r) {
+                        spdlog::error("[VirtualShadowMaps] VSM Adaptive Patch draw failed: {}", patchDrawLog);
                         return std::unexpected(r.error());
                     }
                     ++meshDraws;

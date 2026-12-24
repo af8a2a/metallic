@@ -158,15 +158,17 @@ void streamPatchDiceClearMain(uint3 dispatchID : SV_DispatchThreadID)
 {
     uint idx = dispatchID.x;
     if (idx == 0u) {
-        let stats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamPatchDiceStats>>(gPush.diceStatsBuffer));
-        stats[0].swLeafCount = 0u;
-        stats[0].hwLeafCount = 0u;
-        stats[0].swDicedTriangles = 0u;
-        stats[0].hwDicedTriangles = 0u;
-        stats[0].swRasterizedTriangles = 0u;
-        stats[0].swResolvedPixels = 0u;
-        stats[0].reserved0 = 0u;
-        stats[0].reserved1 = 0u;
+        if ((gPush.flags & kStreamPatchDiceFlagLatePass) == 0u) {
+            let stats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamPatchDiceStats>>(gPush.diceStatsBuffer));
+            stats[0].swLeafCount = 0u;
+            stats[0].hwLeafCount = 0u;
+            stats[0].swDicedTriangles = 0u;
+            stats[0].hwDicedTriangles = 0u;
+            stats[0].swRasterizedTriangles = 0u;
+            stats[0].swResolvedPixels = 0u;
+            stats[0].lateSwLeafCount = 0u;
+            stats[0].lateHwLeafCount = 0u;
+        }
 
         let args = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.diceIndirectBuffer));
         // [0..2]: SW Compute Dice VkDispatchIndirectCommand
@@ -201,20 +203,23 @@ void streamPatchDicePrepareMain(uint3 dispatchID : SV_DispatchThreadID)
 
     let stats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamPatchDiceStats>>(gPush.diceStatsBuffer));
     let args = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.diceIndirectBuffer));
+    bool isLate = (gPush.flags & kStreamPatchDiceFlagLatePass) != 0u;
     if (isSw) {
         uint slot = 0u;
-        InterlockedAdd(stats[0].swLeafCount, 1u, slot);
+        InterlockedAdd(args[0], 1u, slot);
+        InterlockedAdd(stats[0].swLeafCount, 1u);
         InterlockedAdd(stats[0].swDicedTriangles, dicedTris);
-        InterlockedAdd(args[0], 1u);
+        if (isLate) { InterlockedAdd(stats[0].lateSwLeafCount, 1u); }
         if (slot < gPush.leafCapacity) {
             let swList = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.swLeafIndicesBuffer));
             swList[slot] = leafIdx;
         }
     } else {
         uint slot = 0u;
-        InterlockedAdd(stats[0].hwLeafCount, 1u, slot);
+        InterlockedAdd(args[3], 1u, slot);
+        InterlockedAdd(stats[0].hwLeafCount, 1u);
         InterlockedAdd(stats[0].hwDicedTriangles, dicedTris);
-        InterlockedAdd(args[3], 1u);
+        if (isLate) { InterlockedAdd(stats[0].lateHwLeafCount, 1u); }
         if (slot < gPush.leafCapacity) {
             let hwList = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.hwLeafIndicesBuffer));
             hwList[slot] = leafIdx;
@@ -247,8 +252,8 @@ void streamPatchDiceSwMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex
     let tessData = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.tessellationBuffer));
     if (lane == 0u) {
         g_DiceValid = 0u;
-        let stats = resolveUniform(ResourceHandle<StructuredBuffer<StreamPatchDiceStats>>(gPush.diceStatsBuffer));
-        uint swCount = min(stats[0].swLeafCount, gPush.leafCapacity);
+        let args = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.diceIndirectBuffer));
+        uint swCount = min(args[0], gPush.leafCapacity);
         if (groupID.x < swCount) {
             let swList = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.swLeafIndicesBuffer));
             uint leafIdx = swList[groupID.x];
@@ -354,8 +359,8 @@ void streamPatchDiceHwMeshMain(
     let tessData = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.tessellationBuffer));
     if (lane == 0u) {
         g_DiceValid = 0u;
-        let stats = resolveUniform(ResourceHandle<StructuredBuffer<StreamPatchDiceStats>>(gPush.diceStatsBuffer));
-        uint hwCount = min(stats[0].hwLeafCount, gPush.leafCapacity);
+        let args = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.diceIndirectBuffer));
+        uint hwCount = min(args[3], gPush.leafCapacity);
         if (groupID.x < hwCount) {
             let hwList = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.hwLeafIndicesBuffer));
             uint leafIdx = hwList[groupID.x];

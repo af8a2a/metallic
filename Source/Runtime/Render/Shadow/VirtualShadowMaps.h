@@ -26,6 +26,7 @@ class RenderFrameContext;
 class VirtualShadowMaps;
 class VirtualShadowMapPhysicalPool;
 class StreamVoxelVSMRasterizer;
+class StreamPatchVSMRasterizer;
 
 enum class VirtualShadowMapLightType : uint32_t { Directional, Spot, PointFace };
 enum class VirtualShadowMapFilter : uint32_t { Hard, PCF, SMRT };
@@ -405,6 +406,8 @@ private:
     std::shared_ptr<Cache> pending_;
     std::shared_ptr<StreamVoxelVSMRasterizer> voxelRasterizer_;
     bool voxelRasterizerSharedPool_ = false;
+    std::shared_ptr<StreamPatchVSMRasterizer> patchShadowRasterizer_;
+    bool patchShadowRasterizerSharedPool_ = false;
 };
 
 // Bitmask returned by diagnoseVirtualShadowMapLODSettings() to surface

@@ -72,8 +72,8 @@ METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchSplitStats
     METALLIC_STREAM_PATCH_PUBLIC uint32_t occludedQueueCount;
     METALLIC_STREAM_PATCH_PUBLIC uint32_t pingPongCount0;
     METALLIC_STREAM_PATCH_PUBLIC uint32_t pingPongCount1;
-    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved0;
-    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved1;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t lateSeededOccluded;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t lateRecoveredLeaves;
 };
 
 // 112 B push-constant packet for StreamPatchSplit.slang (fits within 128 B limit).
@@ -114,7 +114,10 @@ METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchSplitPush
 // displaced geometry draws to the Phase 2 Adaptive Patch Dice pipeline.
 #define METALLIC_STREAM_PATCH_DEFER_LEGACY_FLAG (1u << 31u)
 
-// 32 B Phase 2 GPU telemetry for SW Micropoly Dice + HW Mesh Hybrid rasterization.
+// StreamPatchDicePush::flags bit layout:
+#define METALLIC_STREAM_PATCH_DICE_FLAG_LATE_PASS (1u << 0u)
+
+// 32 B Phase 2/3 GPU telemetry for SW Micropoly Dice + HW Mesh Hybrid rasterization.
 METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchDiceStats
 {
     METALLIC_STREAM_PATCH_PUBLIC uint32_t swLeafCount;
@@ -123,8 +126,8 @@ METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchDiceStats
     METALLIC_STREAM_PATCH_PUBLIC uint32_t hwDicedTriangles;
     METALLIC_STREAM_PATCH_PUBLIC uint32_t swRasterizedTriangles;
     METALLIC_STREAM_PATCH_PUBLIC uint32_t swResolvedPixels;
-    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved0;
-    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved1;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t lateSwLeafCount;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t lateHwLeafCount;
 };
 
 // 96 B push-constant packet for StreamPatchDice.slang (Compute + Mesh + Resolve).
@@ -156,6 +159,82 @@ METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchDicePush
     METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved0;
 };
 
+// ============================================================================
+// Phase 3: VirtualShadowMap Adaptive Displaced Shadow Casting ABI
+// ============================================================================
+
+// Flag bit in VirtualShadowMapGeometryParameters::subdivisionDepth signalling
+// standard VSM geometry decode to skip displaced stream triangles when
+// StreamPatchVSMRasterizer handles them adaptively.
+#define METALLIC_VSM_SKIP_DISPLACED_STREAM_FLAG (1u << 31u)
+
+// 48 B per-dirty-page adaptive displaced shadow work item (1 Mesh workgroup = 1 item).
+METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchVSMWorkItem
+{
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t candidateIndex;     // index into VSM stream candidates (uint4)
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t triIndex;           // source triangle within cluster (0..127)
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t bary0;              // 15-bit dyadic corner 0 (u | (v << 16))
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t bary1;              // 15-bit dyadic corner 1
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t bary2;              // 15-bit dyadic corner 2
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t projectionIndex;    // VSM projection level (0..clipmapCount)
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t virtualPage;        // VSM virtual page index
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t physicalPage;       // VSM physical atlas page index
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t packedRatesAndMat;  // [3..0] r0, [7..4] r1, [11..8] r2, [31..16] materialIndex
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved1;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved2;
+};
+
+// 32 B VSM adaptive displaced shadow telemetry.
+METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchVSMStats
+{
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t evaluatedClusters;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t evaluatedRootTriangles;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t emittedWorkItems;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t dicedShadowTriangles;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t dirtyPagesHit;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t overflowItems;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t maxSplitDepthReached;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved0;
+};
+
+// 128 B push-constant packet for StreamPatchVSM.slang (BuildWork Compute + Shadow Mesh/Frag).
+METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchVSMPush
+{
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t candidatesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t instancesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t pageBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t pageTableBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t tessellationBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t skinInstancesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t skinBonesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t skinWeightsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t skinPageTableBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t projectionsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t pagesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t workItemsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t drawIndirectBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t statsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t candidateCount;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t pageWordCount;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t workItemCapacity;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t clipmapCount;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t physicalPagesX;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t physicalPagesY;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t physicalPageCount;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t pageSize;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t totalPages;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t dirtyBitMask;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t packedParams; // [15..0] targetTexels*256, [23..16] maxSplitDepth, [31..24] maxFactor
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t phase;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved1;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved2;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved3;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved4;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved5;
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(StreamSplitPatch) == 16);
 static_assert(sizeof(StreamVisibleLeafPatch) == 24);
@@ -163,6 +242,9 @@ static_assert(sizeof(StreamPatchSplitStats) == 64);
 static_assert(sizeof(StreamPatchSplitPush) == 112);
 static_assert(sizeof(StreamPatchDiceStats) == 32);
 static_assert(sizeof(StreamPatchDicePush) == 96);
+static_assert(sizeof(StreamPatchVSMWorkItem) == 48);
+static_assert(sizeof(StreamPatchVSMStats) == 32);
+static_assert(sizeof(StreamPatchVSMPush) == 128);
 } // namespace metallic::render
 #endif
 #undef METALLIC_STREAM_PATCH_PUBLIC

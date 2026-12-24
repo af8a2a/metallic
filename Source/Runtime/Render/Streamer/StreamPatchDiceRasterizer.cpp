@@ -290,7 +290,7 @@ Result<> StreamPatchDiceRasterizer::recordRasterize(
     push.leafCapacity = inputs.leafCapacity > 0u ? std::min(inputs.leafCapacity, p.leafCapacity) : p.leafCapacity;
     push.width = inputs.width;
     push.height = inputs.height;
-    push.flags = 0u;
+    push.flags = inputs.latePass ? METALLIC_STREAM_PATCH_DICE_FLAG_LATE_PASS : 0u;
     push.reserved0 = 0u;
 
     if (auto* frameCtx = RenderFrameContext::from(commands)) {

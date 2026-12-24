@@ -18,6 +18,8 @@ public static const uint kStreamPatchFlagRecordOccluded = METALLIC_STREAM_PATCH_
 public static const uint kStreamPatchFlagSeedOccluded   = METALLIC_STREAM_PATCH_FLAG_SEED_FROM_OCCLUDED;
 public static const uint kStreamPatchFlagConeBounds     = METALLIC_STREAM_PATCH_FLAG_APPLY_CONE_BOUNDS;
 public static const uint kStreamPatchDeferLegacyFlag    = METALLIC_STREAM_PATCH_DEFER_LEGACY_FLAG;
+public static const uint kStreamPatchDiceFlagLatePass   = METALLIC_STREAM_PATCH_DICE_FLAG_LATE_PASS;
+public static const uint kVsmSkipDisplacedStreamFlag    = METALLIC_VSM_SKIP_DISPLACED_STREAM_FLAG;
 
 public uint packStreamPatchRecordTri(uint recordIndex, uint triIndex)
 {
