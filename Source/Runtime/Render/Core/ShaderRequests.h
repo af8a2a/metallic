@@ -841,4 +841,78 @@ inline ShaderRequest makeVirtualShadowMapTemporalRequest()
             .entry = "vsmTemporalMain"};
 }
 
+enum class VolumetricCloudShaderEntry : uint32_t {
+    FullResolution, // volumetricCloudViewMain
+    TemporalTrace,  // cloudTraceTemporalMain
+    SplitTrace,     // cloudTraceSplitMain
+    SplitCompose,   // cloudComposeSplitMain
+};
+
+struct VolumetricCloudShaderOptions {
+    VolumetricCloudShaderEntry entry = VolumetricCloudShaderEntry::TemporalTrace;
+    bool neural = false;        // METALLIC_CLOUD_SHADING_MODE: 0=Analytical, 1=Neural PerSample, 2=Neural Froxel
+    bool coopVec = false;       // METALLIC_CLOUD_NEURAL_COOPVEC (ignored when !neural || froxel)
+    uint32_t hiddenDim = 32u;   // METALLIC_CLOUD_NEURAL_HIDDEN_DIM (ignored when !neural || froxel)
+    uint32_t hiddenLayers = 2u; // METALLIC_CLOUD_NEURAL_HIDDEN_LAYERS (ignored when !neural || froxel)
+    bool shellOnly = true;      // METALLIC_CLOUD_SHELL_ONLY (FullResolution only; Temporal/Split/Froxel are shell-only)
+    bool froxel = false;        // true => METALLIC_CLOUD_SHADING_MODE=2 (ultra-light Froxel trace, zero MLP/CoopVec)
+};
+
+inline ShaderRequest makeVolumetricCloudShaderRequest(const VolumetricCloudShaderOptions& options)
+{
+    if (options.froxel && (!options.neural || options.entry == VolumetricCloudShaderEntry::SplitCompose)) {
+        throw std::invalid_argument("Volumetric cloud Froxel trace requires neural shading and a trace entry");
+    }
+    ShaderRequest request;
+    request.module = "Features/Environment/VolumetricCloudView";
+    switch (options.entry) {
+    case VolumetricCloudShaderEntry::FullResolution: request.entry = "volumetricCloudViewMain"; break;
+    case VolumetricCloudShaderEntry::TemporalTrace: request.entry = "cloudTraceTemporalMain"; break;
+    case VolumetricCloudShaderEntry::SplitTrace: request.entry = "cloudTraceSplitMain"; break;
+    case VolumetricCloudShaderEntry::SplitCompose: request.entry = "cloudComposeSplitMain"; break;
+    default: throw std::invalid_argument("Unknown volumetric cloud shader entry");
+    }
+    if (options.froxel) {
+        request.defines.emplace_back("METALLIC_CLOUD_SHADING_MODE", "2");
+        if (options.entry == VolumetricCloudShaderEntry::FullResolution) {
+            request.defines.emplace_back("METALLIC_CLOUD_SHELL_ONLY", "1");
+        }
+        return request;
+    }
+    request.defines.emplace_back("METALLIC_CLOUD_SHADING_MODE", options.neural ? "1" : "0");
+    if (options.entry == VolumetricCloudShaderEntry::FullResolution) {
+        request.defines.emplace_back("METALLIC_CLOUD_SHELL_ONLY", options.shellOnly ? "1" : "0");
+    }
+    if (options.neural) {
+        request.defines.emplace_back("METALLIC_CLOUD_NEURAL_COOPVEC", options.coopVec ? "1" : "0");
+        request.defines.emplace_back("METALLIC_CLOUD_NEURAL_HIDDEN_DIM", std::to_string(options.hiddenDim));
+        request.defines.emplace_back("METALLIC_CLOUD_NEURAL_HIDDEN_LAYERS", std::to_string(options.hiddenLayers));
+        if (options.coopVec) {
+            request.capabilities.emplace_back("spvCooperativeVectorNV");
+        }
+    }
+    return request;
+}
+
+struct VolumetricCloudFroxelShadeShaderOptions {
+    bool coopVec = false;       // METALLIC_CLOUD_NEURAL_COOPVEC
+    uint32_t hiddenDim = 64u;   // METALLIC_CLOUD_NEURAL_HIDDEN_DIM (16|32|48|64)
+    uint32_t hiddenLayers = 4u; // METALLIC_CLOUD_NEURAL_HIDDEN_LAYERS (2|3|4)
+};
+
+inline ShaderRequest makeVolumetricCloudFroxelShadeShaderRequest(
+    const VolumetricCloudFroxelShadeShaderOptions& options)
+{
+    ShaderRequest request;
+    request.module = "Features/Environment/VolumetricCloudFroxelShade";
+    request.entry = "cloudFroxelShadeMain";
+    request.defines.emplace_back("METALLIC_CLOUD_NEURAL_COOPVEC", options.coopVec ? "1" : "0");
+    request.defines.emplace_back("METALLIC_CLOUD_NEURAL_HIDDEN_DIM", std::to_string(options.hiddenDim));
+    request.defines.emplace_back("METALLIC_CLOUD_NEURAL_HIDDEN_LAYERS", std::to_string(options.hiddenLayers));
+    if (options.coopVec) {
+        request.capabilities.emplace_back("spvCooperativeVectorNV");
+    }
+    return request;
+}
+
 } // namespace metallic::render

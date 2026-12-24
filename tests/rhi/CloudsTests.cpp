@@ -686,5 +686,299 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(CloudIBLPublicationTest);
 
+class CloudNeuralSkyViewIBLParityTest final : public RHITest {
+public:
+    CloudNeuralSkyViewIBLParityTest() { name = "cloud_provider_neural_skyview_ibl_parity"; type = RHITestType::Resource; }
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::gpuMetadata({"environment.clouds.neural.skyview", "environment.clouds.neural.ibl",
+            "environment.clouds.static.medium.reuse"}, bench::Layer::Core, "binding", "binding",
+            {"cloud-neural-ibl-analytical.tsv", "cloud-neural-ibl-balanced.tsv", "cloud-neural-ibl-perf.tsv"});
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        std::unique_ptr<Device> device;
+        auto result = createDevice({.applicationName = "Cloud neural SkyView and IBL parity",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
+            .transform([&](auto value) { device = std::move(value); });
+        if (!result) { return RHITestResult::fail("Neural SkyView device setup: " + std::string(toString(result))); }
+        ComputeKernel kernel;
+        std::string log;
+        result = ShaderRegistry::instance().getComputeKernel(*device,
+            SlangShaderDesc{.moduleName = "CloudIBLProbe", .entryPointName = "cloudIBLProbeMain",
+                .searchPath = PROJECT_SOURCE_DIR "/tests/rhi/shaders"},
+            ComputeKernelDesc{.parameters = parameterAbi<CloudIBLProbeParams>(kCloudIBLProbeABI, ParameterTransport::InlinePush),
+                .debugName = "Cloud neural IBL publication probe"}, kernel, log);
+        if (!result) { return RHITestResult::fail(log); }
+        std::unique_ptr<Buffer> output;
+        result = device->createBuffer({.size = sizeof(CloudIBLReadback), .structureStride = 16,
+            .usage = BufferUsageBits::Storage, .memoryLocation = MemoryLocation::HostReadback,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute})
+            .transform([&](auto value) { output = std::move(value); });
+        if (!result) { return RHITestResult::fail("Neural SkyView readback allocation failed"); }
+        CloudProviderRecording recording(*device);
+        if (!recording.initialize(log)) { return RHITestResult::fail(log); }
+
+        // Sunset/twilight geometry: Sun at -1.15 deg below horizon is occluded at 500 m
+        // (Analytical CloudLightingLut) while still illuminating clouds at 2..5 km altitude.
+        environment::WorldEnvironment world;
+        world.source = environment::EnvironmentSource::PhysicalAtmosphere;
+        world.sun.enabled = true;
+        const float sunLen = std::hypot(1.0f, 0.02f);
+        world.sun.direction = {-1.0f / sunLen, 0.02f / sunLen, 0.0f};
+        world.moon.enabled = false;
+        world.weather.cloudEnabled = true;
+        world.weather.cloudCoverage = 0.85f;
+        world.weather.cloudDensity = 0.75f;
+        world.weather.cloudBaseAltitudeKm = 2.0f;
+        world.weather.cloudTopAltitudeKm = 5.0f;
+        world.weather.noiseSeed = 27;
+
+        EnvironmentLightingSnapshot analytical, neuralBalanced, neuralRepeated, neuralPerf;
+        CloudIBLReadback analyticalValues, neuralBalancedValues, neuralRepeatedValues, neuralPerfValues;
+        auto readPublication = [&](const char* label, EnvironmentLightingSnapshot& publication, CloudIBLReadback& values) {
+            if (!recording.begin(log)) { return false; }
+            auto resolved = recording.host.get<EnvironmentLightingSubsystem>()->resolveRadiance(*device, *recording.commands,
+                recording.host, world.snapshot(1, 1, 1, 1, 1, 0.0), {0.0, 2.0, 0.0}, log);
+            if (!resolved) { return false; }
+            publication = std::move(*resolved);
+            if (!publication.valid() || !publication.prefilteredSpecularBuffer || !publication.cloudShadowView ||
+                !publication.skyView) { return false; }
+            auto registry = ResourceRegistry::forDevice(*device);
+            if (!registry) { return false; }
+            ParameterWriter writer(*device, **registry, &recording.frame);
+            CloudIBLProbeParams probe{};
+            probe.radiance = writer.sampledImage(publication.radianceView);
+            probe.pdf = writer.sampledImage(publication.pdfView);
+            probe.harmonics = writer.bufferSpan(publication.sphericalHarmonicsBuffer, 16, 16);
+            probe.specular = writer.bufferSpan(publication.prefilteredSpecularBuffer, 16, 16);
+            probe.output = writer.bufferSpan(output.get(), 16, 16);
+            auto encoded = writer.encode(probe, kCloudIBLProbeABI, ParameterTransport::InlinePush);
+            if (!encoded || !kernel.dispatch(*recording.commands, *encoded, 1)) { return false; }
+            BufferBarrierDesc barrier{.buffer = output.get(), .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead}, .range = {.offset = 0, .size = sizeof(values)}};
+            if (!recording.commands->synchronize({.buffers = {&barrier, 1}}) || !recording.submit()) { return false; }
+            output->invalidate();
+            const void* mapped = output->map();
+            if (!mapped) { return false; }
+            std::memcpy(values.data(), mapped, sizeof(values));
+            output->unmap();
+            for (const auto& value : values) {
+                for (float channel : value) { if (!std::isfinite(channel)) { return false; } }
+                if (value[3] != 1.0f) { return false; }
+            }
+            return saveCloudProbe(context, label, values);
+        };
+
+        world.weather.cloudShadingModel = environment::CloudShadingModel::Analytical;
+        if (!readPublication("cloud-neural-ibl-analytical", analytical, analyticalValues)) {
+            return RHITestResult::fail("Analytical sunset IBL publication failed: " + log);
+        }
+        if (analytical.cloudNeuralEnvLutView != nullptr) {
+            return RHITestResult::fail("Analytical publication unexpectedly allocated cloudNeuralEnvLutView");
+        }
+
+        world.weather.cloudShadingModel = environment::CloudShadingModel::Neural;
+        world.weather.cloudNeuralProfile = 1u; // Balanced (2x32)
+        if (!readPublication("cloud-neural-ibl-balanced", neuralBalanced, neuralBalancedValues) ||
+            !readPublication("cloud-neural-ibl-balanced-repeat", neuralRepeated, neuralRepeatedValues)) {
+            return RHITestResult::fail("Neural Balanced SkyView/IBL publication failed: " + log);
+        }
+        if (neuralBalanced.cloudNeuralEnvLutView == nullptr) {
+            return RHITestResult::fail("Neural publication did not expose cloudNeuralEnvLutView");
+        }
+        if (neuralBalanced.resourceRevision == analytical.resourceRevision ||
+            neuralBalanced.skyView == analytical.skyView ||
+            neuralBalanced.radianceView == analytical.radianceView ||
+            neuralBalanced.sphericalHarmonicsBuffer == analytical.sphericalHarmonicsBuffer ||
+            neuralBalanced.prefilteredSpecularBuffer == analytical.prefilteredSpecularBuffer ||
+            neuralBalanced.pdfView == analytical.pdfView) {
+            return RHITestResult::fail("Enabling Neural cloud shading did not invalidate SkyView/IBL publication");
+        }
+        if (neuralBalanced.transmittanceView != analytical.transmittanceView ||
+            neuralBalanced.multiScatteringView != analytical.multiScatteringView) {
+            return RHITestResult::fail("Neural cloud shading rebuilt static Transmittance/MultiScattering medium LUTs instead of sharing them");
+        }
+        if (neuralRepeated.retainedResources != neuralBalanced.retainedResources ||
+            neuralRepeated.resourceRevision != neuralBalanced.resourceRevision ||
+            neuralRepeated.cloudNeuralEnvLutView != neuralBalanced.cloudNeuralEnvLutView ||
+            neuralRepeatedValues != neuralBalancedValues) {
+            return RHITestResult::fail("Identical Neural cloud state did not hit the cached publication");
+        }
+
+        world.weather.cloudNeuralProfile = 0u; // Performance (2x16)
+        if (!readPublication("cloud-neural-ibl-perf", neuralPerf, neuralPerfValues)) {
+            return RHITestResult::fail("Neural Performance SkyView/IBL publication failed: " + log);
+        }
+        if (neuralPerf.cloudNeuralEnvLutView == nullptr ||
+            neuralPerf.resourceRevision == neuralBalanced.resourceRevision ||
+            neuralPerf.transmittanceView != analytical.transmittanceView ||
+            neuralPerf.multiScatteringView != analytical.multiScatteringView) {
+            return RHITestResult::fail("Switching cloudNeuralProfile failed cache invalidation or static medium LUT sharing");
+        }
+
+        const auto rgbSum = [](const std::array<float, 4>& v) { return v[0] + v[1] + v[2]; };
+        for (const auto* values : {&neuralBalancedValues, &neuralPerfValues}) {
+            if (rgbSum((*values)[0]) <= 0.0f || rgbSum((*values)[1]) <= 0.0f || rgbSum((*values)[2]) <= 0.0f ||
+                rgbSum((*values)[3]) <= 0.0f || (*values)[12][0] <= 0.0f || (*values)[13][0] <= 0.0f ||
+                !cloudClose((*values)[1], (*values)[0], 0.15f, 1.0f)) {
+                return RHITestResult::fail("Neural SkyView/IBL capture, GGX specular, SH or PDF is empty or inconsistent");
+            }
+            const float shMeanFactor = 11.1366559937f;
+            const std::array<float, 4> expectedSH{(*values)[0][0] * shMeanFactor, (*values)[0][1] * shMeanFactor,
+                (*values)[0][2] * shMeanFactor, 1.0f};
+            if (!cloudClose((*values)[3], expectedSH, 0.15f, 1.0f)) {
+                return RHITestResult::fail("Neural SkyView cosine-convolved SH DC disagrees with captured sky quadrature");
+            }
+        }
+
+        const float analyticalCaptureSum = rgbSum(analyticalValues[0]);
+        const float neuralCaptureSum = rgbSum(neuralBalancedValues[0]);
+        const float analyticalSHSum = rgbSum(analyticalValues[3]);
+        const float neuralSHSum = rgbSum(neuralBalancedValues[3]);
+        const float analyticalSpecSum = rgbSum(analyticalValues[1]);
+        const float neuralSpecSum = rgbSum(neuralBalancedValues[1]);
+        if (!(neuralCaptureSum > analyticalCaptureSum * 1.15f) ||
+            !(neuralSHSum > analyticalSHSum * 1.15f) ||
+            !(neuralSpecSum > analyticalSpecSum * 1.15f)) {
+            return RHITestResult::fail("Neural twilight SkyView/IBL did not produce distinctly brighter sunlit clouds than Analytical 500 m sun (capture " +
+                std::to_string(neuralCaptureSum) + " vs " + std::to_string(analyticalCaptureSum) +
+                ", SH " + std::to_string(neuralSHSum) + " vs " + std::to_string(analyticalSHSum) +
+                ", spec " + std::to_string(neuralSpecSum) + " vs " + std::to_string(analyticalSpecSum) + ")");
+        }
+
+        const bench::Json evidence{
+            {"analyticalRevision", analytical.resourceRevision},
+            {"neuralBalancedRevision", neuralBalanced.resourceRevision},
+            {"neuralPerfRevision", neuralPerf.resourceRevision},
+            {"staticMediumShared", true},
+            {"analyticalCaptureSum", analyticalCaptureSum},
+            {"neuralCaptureSum", neuralCaptureSum},
+            {"analyticalSHSum", analyticalSHSum},
+            {"neuralSHSum", neuralSHSum},
+            {"analyticalSpecularSum", analyticalSpecSum},
+            {"neuralSpecularSum", neuralSpecSum},
+        };
+        if (context.evidence) { context.evidence->json("cloud-neural-skyview-ibl-parity.json", evidence); }
+        else { bench::writeJson(context.outputDirectory / "cloud-neural-skyview-ibl-parity.json", evidence); }
+        return RHITestResult::pass("Verified EVNCS SkyView/EnvironmentCapture/L2 SH/GGX specular/PDF parity, shared static medium LUTs, profile cache keys, and twilight sunlit cloud brightness");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(CloudNeuralSkyViewIBLParityTest);
+
+class CloudWindHysteresisSyncTest final : public RHITest {
+public:
+    CloudWindHysteresisSyncTest()
+    {
+        name = "cloud_provider_wind_hysteresis_and_large_jump";
+        type = RHITestType::Resource;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        std::unique_ptr<Device> device;
+        auto result = createDevice({.applicationName = "Cloud wind hysteresis sync readback",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
+            .transform([&](auto value) { device = std::move(value); });
+        if (!result) { return RHITestResult::fail("Cloud wind hysteresis device setup: " + std::string(toString(result))); }
+        std::string log;
+        CloudProviderRecording recording(*device);
+        if (!recording.initialize(log)) { return RHITestResult::fail(log); }
+        std::unique_ptr<Buffer> paramReadback;
+        if (!device->createBuffer({.size = sizeof(GPUAtmosphereParameters), .structureStride = 16,
+                .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback})
+                .transform([&](auto b) { paramReadback = std::move(b); })) {
+            return RHITestResult::fail("Param readback alloc failed");
+        }
+
+        environment::WorldEnvironment world;
+        world.source = environment::EnvironmentSource::PhysicalAtmosphere;
+        world.sun.enabled = true;
+        world.sun.direction = {0.0f, -1.0f, 0.0f};
+        world.weather.cloudEnabled = true;
+        world.weather.cloudCoverage = 0.75f;
+        world.weather.cloudDensity = 0.75f;
+        world.weather.cloudShadowExtentKm = 32.0f; // 25 m shadow threshold, 125 m IBL threshold
+        world.weather.windSpeed = 30.0f;
+        world.weather.noiseSeed = 27;
+
+        auto resolveAndReadParams = [&](double elapsed, EnvironmentLightingSnapshot& snap, GPUAtmosphereParameters& gpuParams) {
+            if (!recording.begin(log)) { return false; }
+            auto resolved = recording.host.get<EnvironmentLightingSubsystem>()->resolveRadiance(
+                *device, *recording.commands, recording.host,
+                world.snapshot(1, 1, 1, 1, 1, elapsed), {0.0, 2.0, 0.0}, log);
+            if (!resolved || !resolved->atmosphereParametersBuffer) { return false; }
+            snap = std::move(*resolved);
+            BufferBarrierDesc before{.buffer = snap.atmosphereParametersBuffer,
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                .range = {.offset = 0, .size = sizeof(GPUAtmosphereParameters)}};
+            auto src = snap.atmosphereParametersBuffer->slice({0, sizeof(GPUAtmosphereParameters)});
+            auto dst = paramReadback->slice({0, sizeof(GPUAtmosphereParameters)});
+            if (!recording.commands->synchronize({.buffers = {&before, 1}}) || !src || !dst ||
+                !recording.commands->copyBuffer(*src, *dst)) {
+                return false;
+            }
+            BufferBarrierDesc after{.buffer = paramReadback.get(),
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead},
+                .range = {.offset = 0, .size = sizeof(GPUAtmosphereParameters)}};
+            if (!recording.commands->synchronize({.buffers = {&after, 1}}) || !recording.submit()) {
+                return false;
+            }
+            paramReadback->invalidate();
+            const void* mapped = paramReadback->map();
+            if (!mapped) { return false; }
+            std::memcpy(&gpuParams, mapped, sizeof(gpuParams));
+            paramReadback->unmap();
+            return true;
+        };
+
+        auto* envSub = recording.host.get<EnvironmentLightingSubsystem>();
+        EnvironmentLightingSnapshot t0, tSub, tShadow, tJump;
+        GPUAtmosphereParameters p0{}, pSub{}, pShadow{}, pJump{};
+        if (!resolveAndReadParams(0.0, t0, p0)) { return RHITestResult::fail("t=0 failed: " + log); }
+        const uint64_t producersAfter0 = envSub->physicalProducerCount();
+
+        // t = 0.5 s -> 15 m drift (< 25 m): Tier 1 hit (0 GPU precompute), live cloudAdvection updated!
+        if (!resolveAndReadParams(0.5, tSub, pSub)) { return RHITestResult::fail("t=0.5 failed: " + log); }
+        const auto expectedSub = buildGPUAtmosphereParameters(world.snapshot(1, 1, 1, 1, 1, 0.5), {0.0, 2.0, 0.0});
+        if (envSub->physicalProducerCount() != producersAfter0 ||
+            tSub.resourceRevision != t0.resourceRevision ||
+            tSub.cloudShadowView != t0.cloudShadowView ||
+            tSub.radianceView != t0.radianceView ||
+            std::abs(pSub.cloudAdvection[0] - expectedSub.cloudAdvection[0]) > 1e-6f) {
+            return RHITestResult::fail("Sub-threshold sync resolveRadiance rebuilt GPU LUTs or failed to update live cloudAdvection");
+        }
+
+        // t = 1.5 s -> 45 m drift (>= 25 m shadow, < 125 m IBL): CloudShadow-only sync rebuild!
+        const uint64_t iblBeforeShadow = envSub->iblProducerCount();
+        if (!resolveAndReadParams(1.5, tShadow, pShadow)) { return RHITestResult::fail("t=1.5 failed: " + log); }
+        if (tShadow.cloudShadowView == t0.cloudShadowView ||
+            tShadow.radianceView != t0.radianceView ||
+            tShadow.sphericalHarmonicsBuffer != t0.sphericalHarmonicsBuffer ||
+            tShadow.resourceRevision == t0.resourceRevision ||
+            envSub->iblProducerCount() != iblBeforeShadow) {
+            return RHITestResult::fail("Mid-threshold sync resolveRadiance failed CloudShadow-only update or unexpectedly rebuilt IBL");
+        }
+
+        // t = 25.0 s -> 750 m jump (>= 500 m): full synchronous 1-frame rebuild with distinct immutable resources!
+        if (!resolveAndReadParams(25.0, tJump, pJump)) { return RHITestResult::fail("t=25.0 failed: " + log); }
+        if (tJump.cloudShadowView == tShadow.cloudShadowView ||
+            tJump.radianceView == t0.radianceView ||
+            tJump.sphericalHarmonicsBuffer == t0.sphericalHarmonicsBuffer ||
+            tJump.prefilteredSpecularBuffer == t0.prefilteredSpecularBuffer ||
+            tJump.resourceRevision == tShadow.resourceRevision ||
+            tJump.transmittanceView != t0.transmittanceView ||
+            tJump.multiScatteringView != t0.multiScatteringView) {
+            return RHITestResult::fail("Large jump sync resolveRadiance failed full distinct rebuild or lost static medium sharing");
+        }
+        return RHITestResult::pass("Verified synchronous resolveRadiance Tier 1 live parameter update, CloudShadow-only mid-drift rebuild, and full distinct large-jump rebuild");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(CloudWindHysteresisSyncTest);
+
 } // namespace
 } // namespace metallic::tests

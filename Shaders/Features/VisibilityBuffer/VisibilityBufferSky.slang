@@ -28,7 +28,8 @@ using Metallic.VisibilityView;
 
 Metallic.Atmosphere::DirectionalAtmosphereShadow skyAtmosphereShadow(float3 rayOriginMeters)
 {
-    let faces = getSceneResourceParameterField<Metallic.Shadow::WorldShadowFaces>(kSceneAtmosphereWorldShadowFacesOffset);
+    let faces = getResourceParameterField<SceneRealtimeResourceParameters, Metallic.Shadow::WorldShadowFaces>(
+        kSceneAtmosphereWorldShadowFacesOffset);
     return Metallic.Atmosphere::DirectionalAtmosphereShadow::forRay(faces.index, 3u, rayOriginMeters);
 }
 

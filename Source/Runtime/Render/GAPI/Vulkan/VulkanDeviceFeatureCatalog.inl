@@ -74,11 +74,20 @@ MT_VK_FEATURE(pipelineCreationCacheControl, true, false,
     probe.vulkan13Features.pipelineCreationCacheControl == VK_TRUE, 0,
     vulkan13Features.pipelineCreationCacheControl = selection.pipelineCreationCacheControl;, caps.pipelineCreationCacheControl = pipelineCreationCacheControl;)
 
+MT_VK_FEATURE(vulkanMemoryModel, true, false,
+    probe.vulkan12Features.vulkanMemoryModel == VK_TRUE, 0,
+    vulkan12Features.vulkanMemoryModel = selection.vulkanMemoryModel;, )
+
+MT_VK_FEATURE(vulkanMemoryModelDeviceScope, true, false,
+    result.vulkanMemoryModel && probe.vulkan12Features.vulkanMemoryModelDeviceScope == VK_TRUE, 0,
+    vulkan12Features.vulkanMemoryModelDeviceScope = selection.vulkanMemoryModelDeviceScope;, )
+
 #ifdef VK_NV_cooperative_vector
 MT_VK_SIMPLE(cooperativeVector, VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME,
     VkPhysicalDeviceCooperativeVectorFeaturesNV, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
     cooperativeVector, true, false,
-    probe.vulkan12Features.bufferDeviceAddress == VK_TRUE, 16, caps.cooperativeVector = cooperativeVector;)
+    probe.vulkan12Features.bufferDeviceAddress == VK_TRUE && result.vulkanMemoryModel, 16,
+    caps.cooperativeVector = cooperativeVector;)
 #else
 MT_VK_FEATURE(cooperativeVector, true, false, false, 16, , caps.cooperativeVector = cooperativeVector;)
 #endif

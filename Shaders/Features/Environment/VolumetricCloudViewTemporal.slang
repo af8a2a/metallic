@@ -10,9 +10,10 @@ float4 cloudViewRGBT(VolumetricCloudViewParams p, GPUAtmosphereParameters a, Clo
     if (cloud.depthWeightsSum == 0.0f) { return float4(0, 0, 0, 1); }
     AtmosphereSegment aerial = cloudAerialPerspective(p, a, originMeters, originKm, direction,
         cloud.representativeDepthMeters(), shadow);
+    float stopTransmittance = cloudStopTracingTransmittance(p);
     return float4(aerial.radiance * (1.0f - cloud.transmittance) +
         aerial.transmittance * spectralToWorking(cloud.luminance),
-        cloud.transmittance < kStopTracingTransmittance ? 0.0f : cloud.transmittance);
+        cloud.transmittance < stopTransmittance ? 0.0f : cloud.transmittance);
 }
 
 void gatherCloudDepth2x2(Texture2D<float> depth, uint2 start, uint2 last, inout float nearZ, inout float farZ)
@@ -33,12 +34,15 @@ void cloudTraceTemporal<let traceFarSegment : bool>(uint3 id)
     uint2 historySize = cloudHistorySize(p);
     uint2 traceSize = (historySize + 1u) / 2u;
     if (any(id.xy >= traceSize)) { return; }
+    ScreenTraceProjection camera = makeScreenTraceProjection(p.camera, 0.0f);
+    // Horizon-first dispatch ordering (bit-exact): when looking upward/level, invert
+    // dispatch Y so expensive horizon warps launch first on SMs and overlap behind bulk sky.
+    uint2 traceCoord = uint2(id.x, (camera.forward.y >= -0.25f) ? (traceSize.y - 1u - id.y) : id.y);
     // UE removes the scene TAA jitter from the tracing camera, then jitters it
     // to the scheduled half-resolution pixel. Use the actual rounded extents.
-    uint2 scheduledPixel = min(id.xy * 2u + p.tracingPixelOffset, historySize - 1u);
+    uint2 scheduledPixel = min(traceCoord * 2u + p.tracingPixelOffset, historySize - 1u);
     float2 uv = p.historyDivisor == 1u ? (float2(scheduledPixel) + 0.5f) / float2(fullSize) :
-        (float2(id.xy) + 0.5f) / float2(traceSize) + (float2(p.tracingPixelOffset) - 0.5f) / float2(historySize);
-    ScreenTraceProjection camera = makeScreenTraceProjection(p.camera, 0.0f);
+        (float2(traceCoord) + 0.5f) / float2(traceSize) + (float2(p.tracingPixelOffset) - 0.5f) / float2(historySize);
     float2 offset = screenTraceScreenPosition(uv) * camera.halfExtent;
     float3 rayOffset = camera.right * offset.x + camera.up * offset.y;
     float3 direction = camera.orthographic ? camera.forward : normalize(camera.forward + rayOffset);
@@ -48,7 +52,7 @@ void cloudTraceTemporal<let traceFarSegment : bool>(uint3 id)
     // Each ray carries the reversed-Z range of its actual screen footprint.
     float nearZ = 0.0f, farZ = 1.0f;
     uint tileSize = 2u * p.historyDivisor;
-    uint2 firstPixel = id.xy * tileSize, lastPixel = fullSize - 1u;
+    uint2 firstPixel = traceCoord * tileSize, lastPixel = fullSize - 1u;
     let depth = resolveUniform(p.depth);
     gatherCloudDepth2x2(depth, firstPixel, lastPixel, nearZ, farZ);
     if (tileSize == 4u) {
@@ -63,12 +67,12 @@ void cloudTraceTemporal<let traceFarSegment : bool>(uint3 id)
     let shadow = DirectionalAtmosphereShadow::forRay(p.worldShadowFaces.index, p.shadowMask, originMeters);
     // A checkerboard refresh replaces the previous sample. Repeat the ray
     // jitter every four frames so a subpixel keeps the same offset on refresh.
-    float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), id.xy * tileSize + p.historyDivisor, p.noiseFrameIndex % 4u);
+    float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), traceCoord * tileSize + p.historyDivisor, p.noiseFrameIndex % 4u);
     if (p.staticSamplePhase != 0xffffffffu && nearZ == 0.0f) {
         // Interleave the low and high strata over successive checkerboard cycles.
         uint phase = p.staticSamplePhase % kCloudStaticBaseStrata;
         uint stratum = ((phase & 1u) << 1u) | (phase >> 1u);
-        float pixelNoise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), id.xy * 2u + p.tracingPixelOffset, 0u);
+        float pixelNoise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), traceCoord * 2u + p.tracingPixelOffset, 0u);
         noise = (float(stratum) + pixelNoise) / float(kCloudStaticBaseStrata);
         // The warped material fills the gaps between the original four depth samples.
         if (p.staticSamplePhase >= kCloudStaticBaseStrata) {
@@ -78,16 +82,20 @@ void cloudTraceTemporal<let traceFarSegment : bool>(uint3 id)
     CloudViewIntegral nearCloud;
     float noCloudDepthKm;
     // These targets bracket opaque scene depth; both integrate the far suffix in split mode.
-    CloudViewIntegral farCloud = traceViewCloud<false, traceFarSegment, false>(p, a, camera, originKm, direction, farKm, noise, shadow,
-        nearKm * 1000.0f, nearCloud, noCloudDepthKm);
+    // Temporal and split tracing are spherical-shell only (voxel clouds use full-res tracing).
+    CloudViewIntegral farCloud = traceViewCloud<false, traceFarSegment, false, false>(
+        p, a, camera, originKm, direction, farKm, noise, shadow, nearKm * 1000.0f, uv, nearCloud, noCloudDepthKm);
+
+    // Deduplicate cloudViewRGBT when near and far scene depths match (~99% of sky pixels).
     CloudTargetSample s;
+    bool sameNearFar = (nearZ == farZ) && (nearCloud.transmittance == farCloud.transmittance);
     s.farRGBT = cloudViewRGBT(p, a, farCloud, originMeters, originKm, direction, shadow);
-    s.nearRGBT = cloudViewRGBT(p, a, nearCloud, originMeters, originKm, direction, shadow);
+    s.nearRGBT = sameNearFar ? s.farRGBT : cloudViewRGBT(p, a, nearCloud, originMeters, originKm, direction, shadow);
     float farCloudDepth = farCloud.representativeDepthMeters();
+    float nearCloudDepth = sameNearFar ? farCloudDepth : nearCloud.representativeDepthMeters();
     s.depthKm = float4(s.farRGBT.a > kCloudTraceEndTransmittance ? noCloudDepthKm : farCloudDepth * 0.001f, farKm, nearKm, farKm);
-    s.weightedDepthMeters = float2(farCloudDepth, nearCloud.representativeDepthMeters()) *
-        (1.0f - float2(s.farRGBT.a, s.nearRGBT.a));
-    uint2 outputPixel = id.xy * p.traceStorageStride;
+    s.weightedDepthMeters = float2(farCloudDepth, nearCloudDepth) * (1.0f - float2(s.farRGBT.a, s.nearRGBT.a));
+    uint2 outputPixel = traceCoord * p.traceStorageStride;
     writeCloudTargets(p, outputPixel, s);
     if (p.traceStorageStride == 2u) {
         // Fill the public half-resolution trace with the coarse ray that covers each texel.
@@ -124,7 +132,8 @@ void cloudComposeSplitMain(uint3 id : SV_DispatchThreadID)
     float z = resolveUniform(p.depth).Load(int3(pixel, 0));
     if (z > 0.0f || p.skyVisible != 0u) {
         ScreenTraceProjection camera = makeScreenTraceProjection(p.camera, p.jitter);
-        float2 screen = screenTraceScreenPosition((float2(pixel) + 0.5f + p.jitter) / float2(fullSize));
+        float2 screenUV = (float2(pixel) + 0.5f + p.jitter) / float2(fullSize);
+        float2 screen = screenTraceScreenPosition(screenUV);
         float cosView = camera.orthographic ? 1.0f : rsqrt(1.0f + dot(screen * camera.halfExtent, screen * camera.halfExtent));
         float sceneKm = cloudSceneDepthKm(camera, z, cosView);
         if (sceneKm > kCloudSplitDistanceMeters * 0.001f) {
@@ -138,8 +147,8 @@ void cloudComposeSplitMain(uint3 id : SV_DispatchThreadID)
         float noise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), pixel, 0u);
         CloudViewIntegral closest;
         float noCloudDepthKm;
-        CloudViewIntegral foreground = traceViewCloud<true, false, false>(p, a, camera, originKm, direction, sceneKm, noise,
-            shadow, -1.0f, closest, noCloudDepthKm);
+        CloudViewIntegral foreground = traceViewCloud<true, false, false, false>(
+            p, a, camera, originKm, direction, sceneKm, noise, shadow, -1.0f, screenUV, closest, noCloudDepthKm);
         if (foreground.depthWeightsSum > 0.0f) {
             float4 frontRGBT = cloudViewRGBT(p, a, foreground, camera.eye, originKm, direction, shadow);
             float transmittance = frontRGBT.a * rgbt.a;

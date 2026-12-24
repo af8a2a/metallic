@@ -7,6 +7,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutionSnapshot.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
+#include "Runtime/Render/Environment/AtmosphereResources.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 
 #include <algorithm>
@@ -1288,6 +1289,343 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(PhysicalEnvironmentFullLifecycleAndCloudsTest);
+
+struct SmoothWindProbeControl {
+    environment::WorldEnvironment world = providerPhysicalWorld();
+    double elapsedSeconds = 0.0;
+    std::array<double, 3> observer{0.0, 2.0, 0.0};
+    uint64_t viewId = 901;
+    render::EnvironmentResourceSet observedSet{};
+    render::Buffer* shReadback = nullptr;
+    render::Buffer* paramsReadback = nullptr;
+};
+
+class SmoothWindProbePass final : public render::ComputePass {
+public:
+    static inline std::unordered_map<std::string, SmoothWindProbeControl*> controls;
+
+    std::span<const render::RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array ids{render::EnvironmentLightingSubsystem::kSubsystemId};
+        return ids;
+    }
+
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferOutput("dummy").buffer(16, 16).storageWrite();
+        return reflection;
+    }
+
+    render::Result<> declareResourceRequests(
+        const render::RenderGraphResourceRequestContext& context,
+        render::RenderGraphResourceRequestBuilder& builder,
+        std::string& log) override
+    {
+        auto* env = context.subsystem<render::EnvironmentLightingSubsystem>();
+        auto iter = controls.find(context.passName());
+        if (env == nullptr || iter == controls.end() || iter->second == nullptr) {
+            log = "Missing smooth wind probe control";
+            return render::makeError(render::Error::InvalidArgument);
+        }
+        const auto& ctrl = *iter->second;
+        auto declared = env->declareEnvironmentRequest(
+            context,
+            builder,
+            render::EnvironmentRequest{
+                .environment = ctrl.world.snapshot(1, 1, 1, 1, 1, ctrl.elapsedSeconds),
+                .observerWorldMetres = ctrl.observer,
+                .viewId = ctrl.viewId,
+                .needCelestial = true,
+            },
+            log);
+        return declared ? render::Result<>{} : render::makeError(declared.error());
+    }
+
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        using namespace render;
+        auto iter = controls.find(context.passName());
+        if (iter == controls.end() || iter->second == nullptr) {
+            return makeError(Error::InvalidArgument);
+        }
+        auto& ctrl = *iter->second;
+        const auto* resources = context.resources<EnvironmentResourceSet>();
+        if (resources == nullptr || !resources->valid()) {
+            return makeError(Error::InvalidArgument);
+        }
+        ctrl.observedSet = *resources;
+        auto& cmd = context.commandBuffer();
+        if (ctrl.shReadback != nullptr && resources->lighting.sphericalHarmonicsBuffer != nullptr) {
+            BufferBarrierDesc before{.buffer = resources->lighting.sphericalHarmonicsBuffer,
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                .range = {.offset = 0, .size = sizeof(SHReadback)}};
+            auto result = cmd.synchronize({.buffers = {&before, 1}});
+            auto src = resources->lighting.sphericalHarmonicsBuffer->slice({0, sizeof(SHReadback)});
+            auto dst = ctrl.shReadback->slice({0, sizeof(SHReadback)});
+            if (!result || !src || !dst) { return makeError(Error::Failure); }
+            if (!(result = cmd.copyBuffer(*src, *dst))) { return result; }
+            BufferBarrierDesc after{.buffer = ctrl.shReadback,
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead},
+                .range = {.offset = 0, .size = sizeof(SHReadback)}};
+            if (!(result = cmd.synchronize({.buffers = {&after, 1}}))) { return result; }
+        }
+        if (ctrl.paramsReadback != nullptr && resources->lighting.atmosphereParametersBuffer != nullptr) {
+            constexpr uint64_t kParamBytes = sizeof(GPUAtmosphereParameters);
+            BufferBarrierDesc before{.buffer = resources->lighting.atmosphereParametersBuffer,
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                .range = {.offset = 0, .size = kParamBytes}};
+            auto result = cmd.synchronize({.buffers = {&before, 1}});
+            auto src = resources->lighting.atmosphereParametersBuffer->slice({0, kParamBytes});
+            auto dst = ctrl.paramsReadback->slice({0, kParamBytes});
+            if (!result || !src || !dst) { return makeError(Error::Failure); }
+            if (!(result = cmd.copyBuffer(*src, *dst))) { return result; }
+            BufferBarrierDesc after{.buffer = ctrl.paramsReadback,
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::Host, AccessBits::HostRead},
+                .range = {.offset = 0, .size = kParamBytes}};
+            if (!(result = cmd.synchronize({.buffers = {&after, 1}}))) { return result; }
+        }
+        return {};
+    }
+};
+
+class PhysicalEnvironmentSmoothWindHysteresisTest final : public RHITest {
+public:
+    PhysicalEnvironmentSmoothWindHysteresisTest()
+    {
+        name = "physical_environment_smooth_wind_hysteresis_and_slicing";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        static const bool registered = registerRenderGraphPassType("SmoothWindProbePass",
+            "Smooth wind environment hysteresis and time-slicing probe",
+            [] { return std::make_unique<SmoothWindProbePass>(); });
+        (void)registered;
+
+        std::unique_ptr<Device> device;
+        auto created = createDevice({.applicationName = "Smooth Wind Environment Hysteresis",
+            .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true})
+            .transform([&](auto value) { device = std::move(value); });
+        if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("requires bindless descriptor heap"); }
+        if (!created) { return RHITestResult::fail("Device creation failed"); }
+        Queue* graphics = device->getQueue(QueueType::Graphics);
+        if (!graphics) { return RHITestResult::fail("Missing graphics queue"); }
+
+        std::unique_ptr<Buffer> shReadback, paramsReadback;
+        if (!createSHReadback(*device, shReadback)) { return RHITestResult::fail("SH readback alloc failed"); }
+        if (!device->createBuffer({.size = sizeof(GPUAtmosphereParameters), .structureStride = 16,
+                .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback})
+                .transform([&](auto b) { paramsReadback = std::move(b); })) {
+            return RHITestResult::fail("Params readback alloc failed");
+        }
+
+        SmoothWindProbeControl ctrl{};
+        ctrl.world = providerPhysicalWorld();
+        ctrl.world.weather.cloudEnabled = true;
+        ctrl.world.weather.cloudCoverage = 0.62f;
+        ctrl.world.weather.cloudDensity = 1.0f;
+        ctrl.world.weather.cloudExtinctionPerKm = 10.0f;
+        ctrl.world.weather.cloudBaseAltitudeKm = 1.5f;
+        ctrl.world.weather.cloudTopAltitudeKm = 4.8f;
+        ctrl.world.weather.cloudShadowExtentKm = 32.0f; // 250 m/texel -> 25 m shadow, 125 m IBL
+        ctrl.world.weather.windSpeed = 10.0f;
+        ctrl.world.weather.windDirection = {1.0f, 0.0f};
+        ctrl.shReadback = shReadback.get();
+        ctrl.paramsReadback = paramsReadback.get();
+
+        struct Cleanup { ~Cleanup() { SmoothWindProbePass::controls.clear(); } } cleanup;
+        SmoothWindProbePass::controls["WindView"] = &ctrl;
+
+        RenderGraph graph;
+        graph.setName("SmoothWindHysteresis");
+        graph.addNode("SmoothWindProbePass", "WindView");
+        graph.markOutput("WindView.dummy");
+
+        RenderGraphExecutor executor;
+        executor.setExecutionCaptureEnabled(true);
+        std::string log;
+        if (!executor.compile(*device, graph, 64, 64, log)) {
+            return RHITestResult::fail("compile failed: " + log);
+        }
+        auto* envSub = executor.subsystemHost()->get<EnvironmentLightingSubsystem>();
+        if (!envSub) { return RHITestResult::fail("Missing EnvironmentLightingSubsystem"); }
+
+        const auto readParams = [&](GPUAtmosphereParameters& out) -> bool {
+            paramsReadback->invalidate();
+            const void* mapped = paramsReadback->map();
+            if (!mapped) { return false; }
+            std::memcpy(&out, mapped, sizeof(out));
+            paramsReadback->unmap();
+            return true;
+        };
+
+        const auto runFrame = [&](double elapsed, std::vector<std::string>& outProducerNames) -> bool {
+            ctrl.elapsedSeconds = elapsed;
+            if (!executor.execute({.graphicsQueue = graphics}) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                return false;
+            }
+            outProducerNames.clear();
+            if (const auto snap = executor.executionSnapshot()) {
+                for (const auto& seg : snap->segments) {
+                    if (seg.role == RenderGraphSegmentRole::ProviderProducer) {
+                        outProducerNames.push_back(seg.debugName);
+                    }
+                }
+            }
+            return true;
+        };
+
+        // 1. Cold start at t = 0 s -> 1 full synchronous PhysicalAtmosphere build.
+        std::vector<std::string> producers;
+        if (!runFrame(0.0, producers) || producers.size() != 1 ||
+            producers[0] != "EnvironmentProvider.PhysicalAtmosphere") {
+            return RHITestResult::fail("Cold start did not execute 1 PhysicalAtmosphere producer");
+        }
+        SHReadback sh0{};
+        GPUAtmosphereParameters gpuParams0{};
+        if (!readSH(*shReadback, sh0) || !readParams(gpuParams0)) {
+            return RHITestResult::fail("Cold start readback invalid");
+        }
+        const uint64_t initialAllocGen = ctrl.observedSet.version.allocationGeneration;
+        const uint64_t initialContentRev = ctrl.observedSet.lighting.resourceRevision;
+        const auto* initialShadowView = ctrl.observedSet.lighting.cloudShadowView;
+        const auto* initialRadianceView = ctrl.observedSet.lighting.radianceView;
+        const uint64_t iblCountAfterCold = envSub->iblProducerCount();
+        const uint64_t shadowCountAfterCold = envSub->cloudShadowProducerCount();
+
+        // 2. Sub-threshold smooth shell wind (10 m/s, 30 fps ticks + up to 24 m drift):
+        //    ZERO ProviderProducer GPU work, stable resourceRevision & allocationGeneration,
+        //    while GPU atmosphereParametersBuffer carries exact live cloudAdvection every frame!
+        for (double t : {1.0 / 30.0, 2.0 / 30.0, 3.0 / 30.0, 1.0, 2.0, 2.4}) {
+            if (!runFrame(t, producers) || !producers.empty()) {
+                return RHITestResult::fail("Sub-threshold wind tick at t=" + std::to_string(t) +
+                    " unexpectedly scheduled " + std::to_string(producers.size()) + " ProviderProducer segment(s)");
+            }
+            if (!ctrl.observedSet.cacheHit || ctrl.observedSet.producedThisFrame ||
+                ctrl.observedSet.version.allocationGeneration != initialAllocGen ||
+                ctrl.observedSet.lighting.resourceRevision != initialContentRev ||
+                ctrl.observedSet.lighting.cloudShadowView != initialShadowView ||
+                ctrl.observedSet.lighting.radianceView != initialRadianceView) {
+                return RHITestResult::fail("Sub-threshold wind tick altered allocationGeneration, resourceRevision, or views");
+            }
+            GPUAtmosphereParameters gpuParams{};
+            if (!readParams(gpuParams)) { return RHITestResult::fail("Failed reading live GPU atmosphere parameters"); }
+            const auto expectedParams = buildGPUAtmosphereParameters(
+                ctrl.world.snapshot(1, 1, 1, 1, 1, t), ctrl.observer);
+            if (std::abs(gpuParams.cloudAdvection[0] - expectedParams.cloudAdvection[0]) > 1e-6f ||
+                std::abs(gpuParams.cloudAdvection[2] - expectedParams.cloudAdvection[2]) > 1e-6f ||
+                std::abs(gpuParams.cloudDetailSampling[2] - expectedParams.cloudDetailSampling[2]) > 1e-6f) {
+                return RHITestResult::fail("Tier 1 wind hit did not update live cloudAdvection in GPU atmosphereParametersBuffer");
+            }
+        }
+        if (envSub->windParameterHitCount() < 6) {
+            return RHITestResult::fail("Expected >= 6 Tier 1 wind parameter hits");
+        }
+
+        // 3. Cross 25 m CloudShadow threshold (t = 2.50..2.60 s): 4-phase CloudShadow-only refresh!
+        for (uint32_t phase = 0; phase < 4; ++phase) {
+            const double t = 2.50 + double(phase) / 30.0;
+            if (!runFrame(t, producers) || producers.size() != 1) {
+                return RHITestResult::fail("4-phase CloudShadow refresh did not schedule exactly 1 producer at phase " + std::to_string(phase));
+            }
+            const bool finalPhase = (phase == 3);
+            const std::string expectedName = finalPhase ? "EnvironmentProvider.CloudShadow" : "EnvironmentProvider.CloudShadowSlice";
+            if (producers[0] != expectedName) {
+                return RHITestResult::fail("Expected producer '" + expectedName + "', got '" + producers[0] + "'");
+            }
+            if (!finalPhase) {
+                if (ctrl.observedSet.lighting.cloudShadowView != initialShadowView ||
+                    ctrl.observedSet.version.allocationGeneration != initialAllocGen) {
+                    return RHITestResult::fail("Intermediate CloudShadow slice prematurely swapped shadow view or generation");
+                }
+            } else {
+                if (ctrl.observedSet.lighting.cloudShadowView == initialShadowView ||
+                    ctrl.observedSet.version.allocationGeneration <= initialAllocGen ||
+                    ctrl.observedSet.lighting.radianceView != initialRadianceView) {
+                    return RHITestResult::fail("Final CloudShadow phase did not promote shadow view/generation or unexpectedly rebuilt IBL");
+                }
+            }
+        }
+        if (envSub->cloudShadowProducerCount() != shadowCountAfterCold + 1 ||
+            envSub->iblProducerCount() != iblCountAfterCold ||
+            envSub->committedCloudShadowCacheSize() != 1) {
+            return RHITestResult::fail("4-phase CloudShadow refresh counters or supersession cache size mismatch");
+        }
+        // Immediately after shadow promotion, next sub-threshold tick returns to 0 producers.
+        if (!runFrame(2.65, producers) || !producers.empty()) {
+            return RHITestResult::fail("Post-CloudShadow-promotion sub-threshold tick emitted unexpected producer");
+        }
+
+        // 4. Advance smoothly to 124 m (4-phase shadow refresh), then cross 125 m IBL threshold -> 5-phase IBL refresh!
+        for (uint32_t phase = 0; phase < 4; ++phase) {
+            if (!runFrame(12.40 + double(phase) / 30.0, producers) || producers.size() != 1) {
+                return RHITestResult::fail("Pre-IBL 4-phase CloudShadow refresh failed at phase " + std::to_string(phase));
+            }
+        }
+        const uint64_t allocGenBeforeIbl = ctrl.observedSet.version.allocationGeneration;
+        const auto* radianceBeforeIbl = ctrl.observedSet.lighting.radianceView;
+        for (uint32_t phase = 0; phase < 5; ++phase) {
+            const double t = 12.55 + double(phase) / 30.0;
+            if (!runFrame(t, producers) || producers.size() != 1) {
+                return RHITestResult::fail("5-phase IBL refresh did not schedule exactly 1 producer at phase " + std::to_string(phase));
+            }
+            const bool finalPhase = (phase == 4);
+            const std::string expectedName = finalPhase ? "EnvironmentProvider.PhysicalIBL" : "EnvironmentProvider.IblSlice";
+            if (producers[0] != expectedName) {
+                return RHITestResult::fail("Expected producer '" + expectedName + "', got '" + producers[0] + "'");
+            }
+            if (!finalPhase) {
+                if (ctrl.observedSet.lighting.radianceView != radianceBeforeIbl ||
+                    ctrl.observedSet.version.allocationGeneration != allocGenBeforeIbl) {
+                    return RHITestResult::fail("Intermediate IBL slice prematurely swapped radiance view or generation");
+                }
+            } else {
+                if (ctrl.observedSet.version.allocationGeneration <= allocGenBeforeIbl) {
+                    return RHITestResult::fail("Final IBL phase did not advance allocationGeneration");
+                }
+            }
+        }
+        SHReadback shAfterIbl{};
+        if (!readSH(*shReadback, shAfterIbl) ||
+            envSub->iblProducerCount() != iblCountAfterCold + 1 ||
+            envSub->committedIblCacheSize() != 1 ||
+            envSub->committedCloudShadowCacheSize() != 1) {
+            return RHITestResult::fail("5-phase IBL refresh SH readback, producer count, or supersession LRU bound failed");
+        }
+        if (!runFrame(12.75, producers) || !producers.empty()) {
+            return RHITestResult::fail("Post-IBL-promotion sub-threshold tick emitted unexpected producer");
+        }
+
+        // 5. Large wind jump (>= 500 m, e.g., +875 m) rebuilds synchronously in 1 frame with distinct immutable views!
+        const EnvironmentLightingSnapshot retainedBeforeJump = ctrl.observedSet.lighting;
+        if (!runFrame(100.0, producers) || producers.size() != 1 ||
+            producers[0] != "EnvironmentProvider.PhysicalAtmosphere") {
+            return RHITestResult::fail("Large wind jump (>= 500 m) did not rebuild synchronously in 1 frame");
+        }
+        if (ctrl.observedSet.cacheHit || !ctrl.observedSet.producedThisFrame ||
+            ctrl.observedSet.lighting.radianceView == retainedBeforeJump.radianceView ||
+            ctrl.observedSet.lighting.cloudShadowView == retainedBeforeJump.cloudShadowView ||
+            ctrl.observedSet.lighting.sphericalHarmonicsBuffer == retainedBeforeJump.sphericalHarmonicsBuffer ||
+            ctrl.observedSet.lighting.prefilteredSpecularBuffer == retainedBeforeJump.prefilteredSpecularBuffer ||
+            ctrl.observedSet.lighting.resourceRevision == retainedBeforeJump.resourceRevision ||
+            envSub->committedIblCacheSize() != 1 || envSub->committedCloudShadowCacheSize() != 1) {
+            return RHITestResult::fail("Large wind jump did not produce distinct immutable views/buffers or broke supersession");
+        }
+        SHReadback shAfterJump{};
+        if (!readSH(*shReadback, shAfterJump)) {
+            return RHITestResult::fail("Large wind jump produced invalid GPU SH");
+        }
+        return RHITestResult::pass("Verified smooth shell wind Tier 1 zero-producer live parameter updates, 4-phase CloudShadow slicing, 5-phase IBL slicing, wind-slot supersession, and 1-frame synchronous large-jump rebuild");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(PhysicalEnvironmentSmoothWindHysteresisTest);
 
 } // namespace
 } // namespace metallic::tests

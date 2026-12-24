@@ -111,6 +111,47 @@ TEST_F(DeviceFeatures, PipelineCreationCacheControlIsOptionalAndEnabledWhenSuppo
     EXPECT_TRUE(caps.pipelineCreationCacheControl);
 }
 
+TEST_F(DeviceFeatures, VulkanMemoryModelIsOptionalAndGatesDeviceScopeAndCooperativeVector)
+{
+    const auto requested = request();
+    EXPECT_TRUE(requested.vulkanMemoryModel);
+    EXPECT_TRUE(requested.vulkanMemoryModelDeviceScope);
+    EXPECT_FALSE(select().vulkanMemoryModel);
+    EXPECT_FALSE(select().vulkanMemoryModelDeviceScope);
+    EXPECT_TRUE(select().matches(requested));
+
+    // Device scope must not be enabled without vulkanMemoryModel.
+    probe.vulkan12Features.vulkanMemoryModelDeviceScope = VK_TRUE;
+    EXPECT_FALSE(select().vulkanMemoryModel);
+    EXPECT_FALSE(select().vulkanMemoryModelDeviceScope);
+    EXPECT_EQ(VulkanEnabledFeatureChain(select()).vulkan12Features.vulkanMemoryModelDeviceScope, VK_FALSE);
+
+#ifdef VK_NV_cooperative_vector
+    extensions.cooperativeVector = true;
+    probe.cooperativeVectorFeatures.cooperativeVector = VK_TRUE;
+    probe.vulkan12Features.bufferDeviceAddress = VK_TRUE;
+    EXPECT_FALSE(select().cooperativeVector);
+    EXPECT_FALSE(extensionNames(select()).contains(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME));
+#endif
+
+    probe.vulkan12Features.vulkanMemoryModel = VK_TRUE;
+    const auto selected = select();
+    EXPECT_TRUE(selected.vulkanMemoryModel);
+    EXPECT_TRUE(selected.vulkanMemoryModelDeviceScope);
+    VulkanEnabledFeatureChain enabled(selected);
+    EXPECT_EQ(enabled.vulkan12Features.vulkanMemoryModel, VK_TRUE);
+    EXPECT_EQ(enabled.vulkan12Features.vulkanMemoryModelDeviceScope, VK_TRUE);
+#ifdef VK_NV_cooperative_vector
+    EXPECT_TRUE(selected.cooperativeVector);
+    EXPECT_TRUE(extensionNames(selected).contains(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME));
+    EXPECT_EQ(enabled.cooperativeVectorFeatures.cooperativeVector, VK_TRUE);
+    DeviceCapabilities caps;
+    VulkanDeviceCapabilities backend;
+    selected.publish(caps, backend);
+    EXPECT_TRUE(caps.cooperativeVector);
+#endif
+}
+
 TEST_F(DeviceFeatures, MaximalReconvergenceIsOptionalAndRequiresExtensionAndFeature)
 {
     const auto requested = request();
