@@ -74,6 +74,26 @@ HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/G
 
 已有 25D 资产时，在仓库根目录依次运行 `python -B Tools/BuildGeminiToonFabric.py` 和 `python -B tests/tools/TestGeminiCharacter.py -v`。要调整折痕与反光位置，修改生成器中的 `fold_masks()`。若上游裁片变化，先重建 25D，再核对 `CUTS` 中各裁片的顺序和列数。
 
+## Stage 25F 袖口与后腰飘带
+
+[25F 预设](GeminiToonFit_25F.lookdev_preset.json) 沿用 [25E](GeminiToonFit_25E.lookdev_preset.json) 的面部、头发、身体、原有胸饰、前摆和相机。后腰结翼向内翻折，短侧摆与长飘带分层展开。长带的窄滚边和四角星纹直接嵌入网格。袖角由上臂和前臂共同驱动，腕侧保留原有开口。单侧腿环按腿部截面拟合。各处星坠跟随悬挂点的骨骼权重，没有独立的摆动模拟。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25F.lookdev_preset.json --watch-assets
+```
+
+已有 25E 资源时，在仓库根目录运行 `python -B Tools/BuildGeminiToonRibbon.py`，再运行 `python -B tests/tools/TestGeminiCharacter.py -v`。保留窗口即可刷新模型。`GeminiToonRibbonBase.gltf` 复用原服装的顶点与蒙皮，只移除被替换裁片的三角形。`GeminiToonRibbon.gltf` 使用独立的原生蒙皮和 [深蓝缎面材质](Toon/Materials/RibbonSatin.material)，与底层服装共用 25E 的折痕图集。调整上游版型后，先重建 25D 和 25E，再核对生成器里的 `CUFF` 和 `REPLACED`。
+
+## Stage 25G 肩带、菱形裁片、蕾丝与厚底鞋
+
+[25G 预设](GeminiToonFit_25G.lookdev_preset.json) 沿用 [25F](GeminiToonFit_25F.lookdev_preset.json) 的面部、头身比例、47% 腰裙版型和相机。深蓝肩带与象牙白菱形裁片共用接缝，保留原来的领口、星扣和垂链。裙边由带 48 个镂空花孔的外层、窄包边和浅紫衬层组成，沿用裙摆骨骼权重。鞋头单独起伏，鞋底分出前掌、足弓与后跟。前掌与后跟保留原来的着地高度。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25G.lookdev_preset.json --watch-assets
+```
+
+已有 25F 资源时，运行 `python -B Tools/BuildGeminiToonCouture.py` 重建 25G，再用 `python -B tests/tools/TestGeminiCharacter.py -v` 检查蒙皮、接缝和花孔。生成器按 25D 的裁片编号合并 `REPLACED` 和 `RECUT`，由 `GeminiToonCoutureBase.gltf` 保留原顶点与蒙皮偏移。新裁片使用 `GeminiToonCouture.gltf` 和独立的 [折痕图集](Toon/Textures/Couture_Folds.png)，肩带下缘的纹理接回 25E 上衣。修改上游裁片顺序时需同步核对两份编号表。
+
 ## 角色资源热重载
 
 在仓库根目录启动预览。已有窗口可以在角色面板的 `LookDev Presets` 下勾选 `Watch character assets`。

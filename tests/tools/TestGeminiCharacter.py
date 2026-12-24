@@ -597,7 +597,7 @@ class GeminiCharacterTests(unittest.TestCase):
         preset = read_json(GEMINI / f"GeminiToonFit_{hem}.lookdev_preset.json")
         path = ROOT / preset["wardrobe"]["outfitScenePath"]
         scene = read_json(path)
-        prefix = f"GeminiToonFit_{hem}" if hem in ("25C", "25D", "25E") else "GeminiToonFit"
+        prefix = f"GeminiToonFit_{hem}" if hem in ("25C", "25D", "25E", "25F", "25G") else "GeminiToonFit"
         rig = read_json(path.with_name(prefix + ".mcrig.json"))
         paths = {s["id"]: (path.parent / s["path"]).resolve(strict=True) for s in scene["sources"]}
         return preset, scene, rig, paths
@@ -1057,6 +1057,147 @@ class GeminiCharacterTests(unittest.TestCase):
                 self.assertTrue(((uv >= 0) & (uv <= 1)).all() and np.ptp(uv[:, 0]) > .5)
                 self.assertTrue((abs(p[:, 0]) <= .022).all())
         self.assertEqual(offset, len(binary))
+
+    def check_panel_replacement(self, previous, stage, layer):
+        before, first, original, files = self.fit_assets(previous)
+        after, second, rig, variant = self.fit_assets(stage)
+        self.assertEqual(before | {"name": after["name"], "wardrobe": after["wardrobe"]}, after)
+        self.assertEqual(files | {k: variant[k] for k in ("outfit", layer)}, variant)
+        self.assertEqual(first["world"], second["world"])
+        self.assertEqual(first["materials"], [m for m in second["materials"] if m["sourceId"] != layer])
+        self.assertEqual(original, rig | {"sources": rig["sources"][:-1]})
+        self.assertEqual(rig["sources"][-1]["sourceId"], layer)
+        # The retained wardrobe is a view of the original. Replacing a whole panel
+        # changes only its index stream, never the existing skin offsets.
+        old = self.fit_geometry(files["outfit"])
+        new = self.fit_geometry(variant["outfit"])
+        self.assertEqual(list(old), list(new))
+        replaced = {}
+        for name, mesh in new.items():
+            for key in ("POSITION", "NORMAL", "TANGENT", "TEXCOORD_0"):
+                np.testing.assert_array_equal(mesh[key], old[name][key])
+            faces = old[name]["indices"].reshape(-1, 3)
+            removed = np.setdiff1d(faces, mesh["indices"])
+            drop = np.isin(faces, removed)
+            self.assertTrue(np.array_equal(drop.all(1), drop.any(1)), name)
+            np.testing.assert_array_equal(faces[~drop.any(1)].ravel(), mesh["indices"].ravel())
+            replaced[name] = mesh["POSITION"][removed]
+        return replaced
+
+    def test_toon_ribbon_keeps_fitting(self):
+        for name, gone in self.check_panel_replacement("25E", "25F", "ribbon").items():
+            # Only below the elbow or on the rear of the skirt. Preserve
+            # the front wrap, chest, back clasp, shoes and hair.
+            self.assertTrue(((abs(gone[:, 0]) > .235) | (gone[:, 2] < .05)).all(), name)
+            self.assertTrue(((gone[:, 1] > .34) & (gone[:, 1] < 1.27)).all(), name)
+
+    def check_sewn_layer(self, stage, layer):
+        _, scene, rig, files = self.fit_assets(stage)
+        source, = (s for s in rig["sources"] if s["sourceId"] == layer)
+        meshes = self.fit_geometry(files[layer])
+        binary = (self.scene_path.parent / source["skinBinary"]).read_bytes()
+        materials = {m["materialIndex"]: m for m in scene["materials"] if m["sourceId"] == layer}
+        self.assertEqual(list(meshes), [s["meshName"] for s in source["meshes"]])
+        offset = 0
+        bindings = {}
+        for i, entry in enumerate(source["meshes"]):
+            name = entry["meshName"]
+            color = name.rsplit("_", 1)[1]
+            self.assertEqual(materials[i]["sourceName"], name)
+            mat = read_json(self.asset_uri(materials[i]["materialAsset"]["uri"]))
+            mesh = meshes[name]
+            p, n, f = mesh["POSITION"], mesh["NORMAL"], mesh["indices"].reshape(-1, 3)
+            self.assertEqual(len(np.unique(f)), len(p), name)
+            a, b, c = p[f].transpose(1, 0, 2)
+            self.assertTrue((np.sum(np.cross(b-a, c-a)*n[f].mean(1), axis=1) > 0).all(), name)
+            offset, j, w = self.read_toon_skin(binary, offset, entry, len(p))
+            bindings[color] = p, j, w
+            if color in ("Navy", "Ivory", "Violet", "Lining"):
+                self.assertEqual(self.asset_uri(mat["definition"]).name, "ToonFabric.materialdef")
+                texture = self.asset_uri(mat["resources"]["customTexture0"])
+                packed = layer == "couture" and color in ("Navy", "Ivory")
+                self.assertEqual(texture.name, "Couture_Folds.png" if packed else "ToonFabric_Folds.png")
+                self.assertTrue(texture.is_file())
+                tiles = 2 if packed else 4
+                uv = mesh["TEXCOORD_0"] * tiles
+                self.assertTrue(((uv >= 0) & (uv < tiles)).all())
+                self.assertFalse(np.ptp(np.floor(uv[f]), axis=1).any(), name)
+        self.assertEqual(offset, len(binary))
+        return meshes, bindings
+
+    def test_toon_ribbon_panels_and_mounts(self):
+        _, bindings = self.check_sewn_layer("25F", "ribbon")
+
+        # The lower points of the long ribbons and short side trains carry
+        # four independent drops. A pendant must follow its own corner.
+        gems, joints, weights = bindings["Prism"]
+        for sign, bone in ((1, 67), (-1, 70)):
+            for color in ("Navy", "Violet"):
+                p, j, w = bindings[color]
+                # The violet edging of the long ribbon is behind the
+                # shorter train and should not supply its attachment.
+                rear = p[:, 2] < -.26
+                candidates = np.flatnonzero((rear == (color == "Navy")) & ((j == bone) & (w > 0)).any(1))
+                tip = candidates[p[candidates, 1].argmin()]
+                self.assertGreater(sign*p[tip, 0], .16)
+                mounted = ((joints == j[tip]) & (weights == w[tip])).all(1)
+                self.assertTrue(mounted.any(), color)
+                self.assertLess(gems[mounted, 1].min(), p[tip, 1]-.07)
+                self.assertLess(abs(gems[mounted, 0]-p[tip, 0]).max(), .04)
+        p, j, w = bindings["Navy"]
+        band = p[((j == 20) & (w > 0)).any(1)]
+        self.assertTrue((band[:, 0] < 0).all() and np.ptp(band[:, 1]) > .025)
+
+    def test_toon_couture_keeps_fitting(self):
+        recut = self.check_panel_replacement("25F", "25G", "couture")
+        for name, gone in recut.items():
+            x, y, z = gone.T
+            halter = (abs(x) < .143) & (z > .038) & (y > 1.25) & (y <= 1.4261)
+            hem = (y > .777) & (y < .865)
+            boots = (y >= 0) & (y < .196)
+            self.assertTrue((halter | hem | boots).all(), name)
+
+    def test_toon_couture_seams_and_openwork(self):
+        meshes, bindings = self.check_sewn_layer("25G", "couture")
+        # Weld only coincident positions with the same four influences.
+        # A loose seam in the skin would open when the outfit moves.
+        def boundaries(low, high):
+            parts = []
+            for name, mesh in meshes.items():
+                p, joints, weights = bindings[name.rsplit("_", 1)[1]]
+                f = mesh["indices"].reshape(-1, 3)
+                region = (p[:, 1] >= low) & (p[:, 1] < high)
+                ids = f[region[f].all(1)]
+                parts.append(np.column_stack((p, joints, weights))[ids])
+            triangles = np.vstack(parts)
+            keys = triangles.reshape(-1, triangles.shape[2]).round(7)
+            points, ids = np.unique(keys, axis=0, return_inverse=True)
+            faces = ids.reshape(-1, 3)
+            edges = faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+            pairs, count = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+            border = pairs[count == 1]
+            self.assertTrue((np.bincount(border.ravel())[np.unique(border)] == 2).all())
+            return points[:, :3], border
+
+        # The linked straps and bib share one perimeter. The skirt has
+        # its upper seam, two turned hems and 48 open eight-edge eyelets.
+        for low, high, loops in ((1.2, 1.5, [112]), (.7, .9, [8]*48+[144, 288, 288])):
+            p, border = boundaries(low, high)
+            graph = coo_matrix((np.ones(len(border)), border.T), shape=(len(p), len(p)))
+            _, component = connected_components(graph, directed=False)
+            size = np.bincount(component)
+            self.assertCountEqual(size[size > 1], loops)
+
+        # Only the two ankle openings are free. In particular the 64 to
+        # 96 stitch between shoe and welt must leave no lower boundary.
+        p, border = boundaries(0., .2)
+        self.assertTrue((p[border, 1] > .19).all())
+        for side in (-1., 1.):
+            foot = p[p[:, 0]*side > 0]
+            sole = foot[foot[:, 1] == 0, 2]
+            self.assertLess(sole.min(), -.04)
+            self.assertGreater(sole.max(), .16)
+            self.assertGreater(foot[(foot[:, 2] > .014) & (foot[:, 2] < .040), 1].min(), .018)
 
     def test_embedded_resources(self):
         signatures = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}

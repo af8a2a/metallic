@@ -125,6 +125,10 @@ Asset/LookDev/GroomShowcase/LocalCharacters/*
 !/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit_25D.mcrig.json
 !/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit_25E.metallic_scene.json
 !/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit_25E.mcrig.json
+!/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit_25F.metallic_scene.json
+!/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit_25F.mcrig.json
+!/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit_25G.metallic_scene.json
+!/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit_25G.mcrig.json
 !/Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit.mcrig.json
 Asset/LookDev/GroomShowcase/GroomLookDev_Annie*.metallic_scene.json
 Captures/NsightGraphics/
@@ -144,6 +148,10 @@ Captures/*.png
 !/Asset/Characters/Gemini/Toon/GeminiToonDress.mcskin.bin
 !/Asset/Characters/Gemini/Toon/GeminiToonFabric.bin
 !/Asset/Characters/Gemini/Toon/GeminiToonBrooch.mcskin.bin
+!/Asset/Characters/Gemini/Toon/GeminiToonRibbon.bin
+!/Asset/Characters/Gemini/Toon/GeminiToonRibbon.mcskin.bin
+!/Asset/Characters/Gemini/Toon/GeminiToonCouture.bin
+!/Asset/Characters/Gemini/Toon/GeminiToonCouture.mcskin.bin
 !/Asset/Characters/Gemini/Animations/GeminiWalk.mcanim.bin
 !/Asset/Atmosphere/CloudNeural/*.mcncloud.bin
 /Asset/Characters/Gemini/*.ozz

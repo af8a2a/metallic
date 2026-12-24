@@ -16,6 +16,8 @@ Asset/Characters/Gemini/Toon/GeminiToonShape.bin filter=lfs diff=lfs merge=lfs -
 Asset/Characters/Gemini/Toon/GeminiToonFlow.bin filter=lfs diff=lfs merge=lfs -text
 Asset/Characters/Gemini/Toon/GeminiToonDress.bin filter=lfs diff=lfs merge=lfs -text
 Asset/Characters/Gemini/Toon/GeminiToonFabric.bin filter=lfs diff=lfs merge=lfs -text
+Asset/Characters/Gemini/Toon/GeminiToonRibbon.bin filter=lfs diff=lfs merge=lfs -text
+Asset/Characters/Gemini/Toon/GeminiToonCouture.bin filter=lfs diff=lfs merge=lfs -text
 Asset/Characters/**/*.png filter=lfs diff=lfs merge=lfs -text
 Asset/Characters/**/*.jpg filter=lfs diff=lfs merge=lfs -text
 
