@@ -532,6 +532,10 @@ struct MeshletStreamShadowGeometryView {
     uint64_t skinningRevision = 0;
     StreamAssemblyBindingView assembly{};
     uint64_t assemblyRevision = 0;
+    StreamVoxelBindingView voxel{};
+    Buffer* voxelDynamicInstancesBuffer = nullptr;
+    Buffer* voxelStatsBuffer = nullptr;
+    uint64_t voxelRevision = 0;
     std::shared_ptr<MeshletStreamRuntime> owner;
 
     bool valid() const

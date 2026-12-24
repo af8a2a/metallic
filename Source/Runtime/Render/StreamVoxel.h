@@ -91,8 +91,12 @@ private:
     bool hasPreviousFrame_ = false;
     uint64_t uploadRevision_ = 0u;
 
+    std::vector<StreamVoxelCluster> cpuClusters_;
     std::vector<StreamVoxelInstance> cpuInstances_;
     std::vector<uint8_t> hadPreviousMask_;
+    float boundsMin_[3] = {};
+    float boundsMax_[3] = {};
+    bool boundsValid_ = false;
 };
 
 // CPU packing utilities matching StreamVoxelDDA.slang & UE6 NaniteDataDecode.ush.

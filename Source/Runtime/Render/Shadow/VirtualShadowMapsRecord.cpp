@@ -3,6 +3,7 @@
 #include "Runtime/Render/Shadow/VirtualShadowMapLODInterop.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapPhysicalPoolInterop.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapProfiling.h"
+#include "Runtime/Render/Shadow/StreamVoxelVSMRasterizer.h"
 #include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/ShaderRequests.h"
@@ -1703,6 +1704,24 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         .hybridDrawOffset = hybridDrawOffset,
         .staticGeometry = cacheDiagnostics[33], .dynamicGeometry = cacheDiagnostics[34], .hzbJobs = cacheDiagnostics[38],
         .mergeStatic = mergeStatic};
+    const VirtualShadowMapVoxelCasters voxelCasters = casters.voxelCasters;
+    std::shared_ptr<StreamVoxelVSMRasterizer> voxelRasterizer;
+    if (enabled && voxelCasters.valid()) {
+        if (!voxelRasterizer_ || voxelRasterizerSharedPool_ != sharedPhysicalPool) {
+            auto created = std::make_shared<StreamVoxelVSMRasterizer>();
+            std::string voxInitLog;
+            if (auto r = created->initialize(device, state->registry, sharedPhysicalPool, 65535u, voxInitLog); !r) {
+                log = "VSM Nanite Voxel rasterizer initialize failed: " + voxInitLog;
+                return std::unexpected(r.error());
+            }
+            voxelRasterizer_ = std::move(created);
+            voxelRasterizerSharedPool_ = sharedPhysicalPool;
+        }
+        voxelRasterizer = voxelRasterizer_;
+        if (auto* frameCtx = RenderFrameContext::from(commands)) {
+            frameCtx->retain(voxelRasterizer);
+        }
+    }
     state->finish = [=, state = state.get(), &commands]() -> Result<> {
         auto& push = state->push;
         CPUProfileScope totals(profiler, "Record VSM build and raster");
@@ -1933,6 +1952,34 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 }
                 if (auto r = syncTicketBuffers(); !r) { return r; }
             }
+            StreamVoxelVSMInputs voxelVsmInputs{};
+            const bool renderVsmVoxels = enabled && !staticPass && voxelRasterizer && voxelCasters.valid();
+            if (renderVsmVoxels) {
+                voxelVsmInputs = StreamVoxelVSMInputs{
+                    .voxels = voxelCasters,
+                    .projections = state->resources->buffers[5].get(),
+                    .pages = state->resources->buffers[1].get(),
+                    .clipmapCount = push.clipmapCount,
+                    .virtualPagesPerAxis = push.virtualPagesPerAxis,
+                    .physicalPagesX = push.physicalPagesX,
+                    .physicalPagesY = push.physicalPagesY,
+                    .physicalPageCount = push.physicalPageCount,
+                    .pageSize = push.pageSize,
+                    .totalPages = push.totalPages,
+                    .dirtyBitMask = staticPass ? 8u : 2u,
+                    .sharedPhysicalPool = sharedPhysicalPool,
+                };
+                rasterGpu.next("VSM build Nanite Voxel quads");
+                std::string voxBuildLog;
+                if (auto r = voxelRasterizer->recordBuildWork(commands, voxelVsmInputs, voxBuildLog); !r) {
+                    spdlog::error("[VirtualShadowMaps] VSM Voxel build work failed: {}", voxBuildLog);
+                    return std::unexpected(r.error());
+                }
+                if (auto r = state->registry->bind(commands, state->leases); !r) {
+                    return std::unexpected(r.error());
+                }
+                ++computeDispatches;
+            }
             const auto draw = [&](bool mainPass) -> Result<> {
                 const bool loadDepth = !mainPass || reuse || sharedPhysicalPool;
                 const TextureBarrierDesc depthBegin{.texture = rasterTexture, .oldLayout = loadDepth ? TextureLayout::ShaderRead : TextureLayout::Undefined,
@@ -1993,6 +2040,15 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                         if (auto r = commands.drawMeshTasksIndirect(*args); !r) { return std::unexpected(r.error()); }
                         ++meshDraws;
                     }
+                }
+                if (mainPass && renderVsmVoxels) {
+                    rasterGpu.next("VSM raster Nanite Voxels");
+                    std::string voxDrawLog;
+                    if (auto r = voxelRasterizer->recordDraw(commands, voxelVsmInputs, voxDrawLog); !r) {
+                        spdlog::error("[VirtualShadowMaps] VSM Voxel draw failed: {}", voxDrawLog);
+                        return std::unexpected(r.error());
+                    }
+                    ++meshDraws;
                 }
                 rasterGpu.next("VSM raster publish");
                 commands.endRendering();

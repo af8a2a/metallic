@@ -1127,5 +1127,237 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamVoxelCookedGLTFAutoHydrateTest);
 
+// ============================================================================
+// Test 5: Phase 3 VirtualShadowMap 4x4x4 Voxel Brick Dynamic Shadow Casting
+// ============================================================================
+class StreamVoxelVSMDynamicShadowsTest final : public RHITest
+{
+public:
+    StreamVoxelVSMDynamicShadowsTest()
+    {
+        name = "stream_voxel_vsm_dynamic_shadows";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+        constexpr uint32_t kTrees = 4u;
+
+        const auto testDir = context.outputDirectory / "stream_voxel_vsm";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        const auto gltfPath = testDir / "VoxelVSMGround.gltf";
+        writeVoxelSceneGltf(gltfPath, true);
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("Scene load failed: " + document.documentWarning());
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 4.2, 4.6}},
+            {"center", {0.0, 0.2, 0.2}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 48.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()}, {"camera", camera},
+                {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                {"enableClusterRtx", false}, {"enableClas", false}}) ||
+            !graph.addNode("VirtualShadowMapPass", "Shadows", {
+                {"cacheEnabled", true},
+                {"pageSize", 64}, {"virtualPagesPerAxis", 8},
+                {"clipmapCount", 2}, {"physicalPageCount", 64}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()}, {"bsdf", "openpbr"},
+                {"outputLinear", true}, {"samples", 1}, {"materialBinning", true},
+                {"debugDisableShadows", false}, {"debugView", "final"}}) ||
+            !graph.addEdge("VBuffer.depth", "Shadows.depth") ||
+            !graph.addEdge("VBuffer.visibility", "Shadows.visibility") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Shadows.rasterInfo") ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.addEdge("Shadows.shadow", "Deferred.shadow") ||
+            !graph.addEdge("Shadows.parameters", "Deferred.shadowParameters") ||
+            !graph.markOutput("Deferred.color") ||
+            !graph.markOutput("Shadows.shadow")) {
+            return RHITestResult::fail("Failed to construct VSM + StreamVoxel render graph");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {0.42f, -0.58f, 0.70f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 3.5f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize preview renderer");
+        }
+
+        auto readShadowMask = [&](std::vector<uint8_t>& outMask, std::string& err) -> Result<> {
+            std::vector<std::byte> bytes;
+            Format fmt = Format::Unknown;
+            auto r = preview.readbackOutput("Shadows.shadow", bytes, &fmt);
+            if (!r) { err = preview.lastLog(); return r; }
+            if (fmt != Format::R8Unorm || bytes.size() != size_t(kWidth) * kHeight) {
+                err = "unexpected shadow mask format";
+                return makeError(Error::InvalidArgument);
+            }
+            outMask.resize(bytes.size());
+            std::memcpy(outMask.data(), bytes.data(), bytes.size());
+            return {};
+        };
+
+        auto countDarkShadow = [](const std::vector<uint8_t>& mask) -> size_t {
+            size_t dark = 0u;
+            for (uint8_t v : mask) {
+                if (v < 128u) { ++dark; }
+            }
+            return dark;
+        };
+
+        auto countShadowDiff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> size_t {
+            if (a.size() != b.size()) { return std::max(a.size(), b.size()); }
+            size_t diff = 0u;
+            for (size_t i = 0u; i < a.size(); ++i) {
+                if (std::abs(int(a[i]) - int(b[i])) > 16) { ++diff; }
+            }
+            return diff;
+        };
+
+        // Frame 0: Baseline with NO voxels -> triangle ground plane is unshadowed.
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("VSM voxel baseline render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> baselineShadow;
+        std::string shadowErr;
+        if (!readShadowMask(baselineShadow, shadowErr)) {
+            return RHITestResult::fail("Baseline shadow mask readback failed: " + shadowErr);
+        }
+        const size_t baselineDark = countDarkShadow(baselineShadow);
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamRuntime) { return RHITestResult::fail("Missing active MeshletStreamRuntime"); }
+
+        // Build multi-brick 4x4x4 Voxel Tree Cluster (no triangle geometry at all!).
+        const auto treeSamples = makeVoxelTreeSamples();
+        std::vector<StreamVoxelBrick> bricks;
+        std::vector<StreamVoxelAttribute> attrs;
+        const StreamVoxelCluster treeCluster = buildStreamVoxelClusterFromSamples(
+            treeSamples, 0.09f, 1u, bricks, attrs);
+        std::vector<StreamVoxelCluster> clusters{treeCluster};
+
+        std::string log;
+        StreamVoxelRuntime voxelRuntime;
+        if (auto r = voxelRuntime.setDefinitions(*preview.device(), clusters, bricks, attrs, log); !r) {
+            return RHITestResult::fail("StreamVoxelRuntime::setDefinitions failed: " + log);
+        }
+        if (auto r = voxelRuntime.initializeInstances(*preview.device(), kTrees, log); !r) {
+            return RHITestResult::fail("StreamVoxelRuntime::initializeInstances failed: " + log);
+        }
+
+        auto placeTrees = [&](float shiftX, bool resetPrev) -> Result<> {
+            voxelRuntime.beginFrame(resetPrev);
+            for (uint32_t i = 0u; i < kTrees; ++i) {
+                const float x = (float(i) - 1.5f) * 1.45f + shiftX;
+                const float z = (i % 2u == 0u) ? -0.35f : -1.15f;
+                const float w0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+                const float w1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+                const float w2[4]{0.0f, 0.0f, 1.0f, 0.0f};
+                const float w3[4]{x, 0.0f, z, 1.0f};
+                if (auto r = voxelRuntime.setInstance(
+                        i, 0u, METALLIC_STREAM_VOXEL_INVALID_INDEX, w0, w1, w2, w3, true); !r) {
+                    return r;
+                }
+            }
+            return voxelRuntime.upload(log);
+        };
+
+        // Frame 1: Pose A -> 4 multi-brick Voxel Trees cast shadows onto the sunlit triangle ground plane!
+        if (auto r = placeTrees(0.0f, true); !r) {
+            return RHITestResult::fail("placeTrees(Pose A) failed: " + log);
+        }
+        streamer->setSceneStreamVoxelView(&document, voxelRuntime.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("VSM voxel Pose A render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> poseAShadow;
+        if (!readShadowMask(poseAShadow, shadowErr)) {
+            return RHITestResult::fail("Pose A shadow mask readback failed: " + shadowErr);
+        }
+        const size_t poseADark = countDarkShadow(poseAShadow);
+        if (poseADark < baselineDark + 800u) {
+            return RHITestResult::fail("Nanite Voxels did not cast VSM shadows onto ground: baselineDark=" +
+                std::to_string(baselineDark) + " poseADark=" + std::to_string(poseADark));
+        }
+
+        // Frame 2: Pose B (shift +1.4m X) -> VSM cache invalidates and voxel shadows move across the ground!
+        if (auto r = placeTrees(1.4f, false); !r) {
+            return RHITestResult::fail("placeTrees(Pose B) failed: " + log);
+        }
+        streamer->setSceneStreamVoxelView(&document, voxelRuntime.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("VSM voxel Pose B render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> poseBShadow;
+        if (!readShadowMask(poseBShadow, shadowErr)) {
+            return RHITestResult::fail("Pose B shadow mask readback failed: " + shadowErr);
+        }
+        const size_t poseBDark = countDarkShadow(poseBShadow);
+        const size_t shadowDiffMove = countShadowDiff(poseAShadow, poseBShadow);
+        if (poseBDark < baselineDark + 800u || shadowDiffMove < 600u) {
+            return RHITestResult::fail("VSM voxel shadows did not dynamically move: poseBDark=" +
+                std::to_string(poseBDark) + " shadowDiffMove=" + std::to_string(shadowDiffMove));
+        }
+
+        // Frame 3: Clear Voxel View -> VSM shadow map cleanly restores to unshadowed baseline!
+        streamer->clearSceneStreamVoxelView(&document);
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("VSM voxel post-clear render failed: " + preview.lastLog());
+        }
+        std::vector<uint8_t> clearedShadow;
+        if (!readShadowMask(clearedShadow, shadowErr)) {
+            return RHITestResult::fail("Cleared shadow mask readback failed: " + shadowErr);
+        }
+        const size_t restoreDiff = countShadowDiff(baselineShadow, clearedShadow);
+        if (restoreDiff != 0u) {
+            return RHITestResult::fail("Clearing voxels did not restore VSM shadows cleanly: restoreDiff=" +
+                std::to_string(restoreDiff));
+        }
+
+        return RHITestResult::pass(
+            "Nanite Voxel VSM dynamic shadows verified (4x4x4 DDA -> VSM D32 atlas): baselineDark=" +
+            std::to_string(baselineDark) + " poseADark=" + std::to_string(poseADark) +
+            " poseBDark=" + std::to_string(poseBDark) + " shadowDiffMove=" + std::to_string(shadowDiffMove) +
+            " restoreDiff=0");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamVoxelVSMDynamicShadowsTest);
+
 } // namespace
 } // namespace metallic::tests

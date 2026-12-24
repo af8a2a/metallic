@@ -20,6 +20,9 @@ struct StreamVoxelBindingView {
     uint32_t attributeCount = 0u;
     uint32_t instanceCount = 0u;
     uint64_t revision = 0u;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    bool boundsValid = false;
 
     // Valid as long as voxel brick definitions exist (even when instanceCount == 0
     // and only dynamic Assembly far-LOD proxies reference the clusters!).

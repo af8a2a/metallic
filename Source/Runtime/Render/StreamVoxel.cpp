@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <tuple>
 
@@ -253,6 +254,7 @@ Result<> StreamVoxelRuntime::setDefinitions(
     clustersBuffer_ = std::move(cBuf);
     bricksBuffer_ = std::move(bBuf);
     attributesBuffer_ = std::move(aBuf);
+    cpuClusters_.assign(clusters.begin(), clusters.end());
     clusterCount_ = static_cast<uint32_t>(clusters.size());
     brickCount_ = static_cast<uint32_t>(bricks.size());
     attributeCount_ = static_cast<uint32_t>(attributes.size());
@@ -358,6 +360,35 @@ Result<> StreamVoxelRuntime::upload(std::string& log)
     if (auto r = writeVoxelHostBuffer(*instancesRing_[ringSlot_], cpuInstances_.data(), bytes, log); !r) {
         return r;
     }
+    boundsValid_ = false;
+    float mn[3]{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+    float mx[3]{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+    for (uint32_t i = 0u; i < activeInstanceCount_; ++i) {
+        const StreamVoxelInstance& inst = cpuInstances_[i];
+        if ((inst.flags & METALLIC_STREAM_VOXEL_INST_FLAG_VISIBLE) == 0u ||
+            inst.clusterIndex >= cpuClusters_.size()) {
+            continue;
+        }
+        const StreamVoxelCluster& c = cpuClusters_[inst.clusterIndex];
+        const float cx = inst.currWorld0[0] * c.boundsCenterX + inst.currWorld1[0] * c.boundsCenterY +
+            inst.currWorld2[0] * c.boundsCenterZ + inst.currWorld3[0];
+        const float cy = inst.currWorld0[1] * c.boundsCenterX + inst.currWorld1[1] * c.boundsCenterY +
+            inst.currWorld2[1] * c.boundsCenterZ + inst.currWorld3[1];
+        const float cz = inst.currWorld0[2] * c.boundsCenterX + inst.currWorld1[2] * c.boundsCenterY +
+            inst.currWorld2[2] * c.boundsCenterZ + inst.currWorld3[2];
+        const float s0 = std::sqrt(inst.currWorld0[0] * inst.currWorld0[0] + inst.currWorld0[1] * inst.currWorld0[1] + inst.currWorld0[2] * inst.currWorld0[2]);
+        const float s1 = std::sqrt(inst.currWorld1[0] * inst.currWorld1[0] + inst.currWorld1[1] * inst.currWorld1[1] + inst.currWorld1[2] * inst.currWorld1[2]);
+        const float s2 = std::sqrt(inst.currWorld2[0] * inst.currWorld2[0] + inst.currWorld2[1] * inst.currWorld2[1] + inst.currWorld2[2] * inst.currWorld2[2]);
+        const float r = std::max(c.boundsRadius, c.voxelSize) * std::max({s0, s1, s2, 1.0f});
+        mn[0] = std::min(mn[0], cx - r); mx[0] = std::max(mx[0], cx + r);
+        mn[1] = std::min(mn[1], cy - r); mx[1] = std::max(mx[1], cy + r);
+        mn[2] = std::min(mn[2], cz - r); mx[2] = std::max(mx[2], cz + r);
+        boundsValid_ = true;
+    }
+    if (boundsValid_) {
+        std::memcpy(boundsMin_, mn, sizeof(mn));
+        std::memcpy(boundsMax_, mx, sizeof(mx));
+    }
     ++uploadRevision_;
     return {};
 }
@@ -415,6 +446,9 @@ StreamVoxelBindingView StreamVoxelRuntime::bindingView() const
         .attributeCount = attributeCount_,
         .instanceCount = activeInstanceCount_,
         .revision = uploadRevision_,
+        .boundsMin = {boundsMin_[0], boundsMin_[1], boundsMin_[2]},
+        .boundsMax = {boundsMax_[0], boundsMax_[1], boundsMax_[2]},
+        .boundsValid = boundsValid_,
     };
 }
 
@@ -432,8 +466,10 @@ void StreamVoxelRuntime::clear()
     ringSlot_ = 0u;
     hasPreviousFrame_ = false;
     uploadRevision_ = 0u;
+    cpuClusters_.clear();
     cpuInstances_.clear();
     hadPreviousMask_.clear();
+    boundsValid_ = false;
 }
 
 } // namespace metallic::render

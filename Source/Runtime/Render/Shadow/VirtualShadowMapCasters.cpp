@@ -807,6 +807,68 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
             asmDep.append(stream->assembly.slotCount);
             resources.dependencyKey = asmDep.value;
         }
+        if (stream->voxel.hasDefinitions()) {
+            const bool hasStaticVoxels = stream->voxel.valid();
+            const bool hasDynamicVoxels = stream->assembly.valid() &&
+                stream->voxelDynamicInstancesBuffer != nullptr &&
+                stream->voxelStatsBuffer != nullptr;
+            if (hasStaticVoxels || hasDynamicVoxels) {
+                resources.voxelCasters = VirtualShadowMapVoxelCasters{
+                    .clusters = stream->voxel.clusters,
+                    .bricks = stream->voxel.bricks,
+                    .instances = hasStaticVoxels ? stream->voxel.instances : nullptr,
+                    .dynamicInstances = hasDynamicVoxels ? stream->voxelDynamicInstancesBuffer : nullptr,
+                    .stats = hasDynamicVoxels ? stream->voxelStatsBuffer : nullptr,
+                    .clusterCount = stream->voxel.clusterCount,
+                    .brickCount = stream->voxel.brickCount,
+                    .staticInstanceCount = hasStaticVoxels ? stream->voxel.instanceCount : 0u,
+                    .dynamicInstanceCapacity = hasDynamicVoxels
+                        ? static_cast<uint32_t>(stream->voxelDynamicInstancesBuffer->desc().size / sizeof(StreamVoxelInstance))
+                        : 0u,
+                    .hasAssemblyProxies = hasDynamicVoxels,
+                    .revision = stream->voxelRevision,
+                };
+                for (Buffer* vBuf : {resources.voxelCasters.clusters, resources.voxelCasters.bricks,
+                         resources.voxelCasters.instances, resources.voxelCasters.dynamicInstances,
+                         resources.voxelCasters.stats}) {
+                    if (vBuf != nullptr) {
+                        if (auto r = commands.retainResource(vBuf->retainAllocation()); !r) {
+                            return std::unexpected(r.error());
+                        }
+                    }
+                }
+                ContentHash voxDep;
+                voxDep.append(resources.dependencyKey);
+                voxDep.append(stream->voxelRevision);
+                voxDep.append(stream->voxel.instanceCount);
+                voxDep.append(stream->voxel.brickCount);
+                resources.dependencyKey = voxDep.value;
+                if (stream->voxel.boundsValid) {
+                    scene::Bounds voxBounds;
+                    voxBounds.min = float3(stream->voxel.boundsMin[0], stream->voxel.boundsMin[1], stream->voxel.boundsMin[2]);
+                    voxBounds.max = float3(stream->voxel.boundsMax[0], stream->voxel.boundsMax[1], stream->voxel.boundsMax[2]);
+                    voxBounds.valid = true;
+                    resources.bounds.include(voxBounds);
+                    ContentHash voxStateHash;
+                    voxStateHash.append(stream->voxelRevision);
+                    voxStateHash.append(voxBounds.min);
+                    voxStateHash.append(voxBounds.max);
+                    constexpr uint32_t kVSMVoxelCasterId = 0x60000000u;
+                    resources.states.push_back({
+                        .id = kVSMVoxelCasterId,
+                        .bounds = voxBounds,
+                        .contentKey = voxStateHash.value,
+                        .transformKey = voxStateHash.value,
+                        .materialKey = 0u,
+                        .textureKey = 0u,
+                        .tessellationKey = 0u,
+                        .displacementMaterialKey = 0u,
+                        .triangleFirst = 0u,
+                        .triangleCount = 0u,
+                    });
+                }
+            }
+        }
         resources.geometryRevision = stream->geometryRevision;
         std::ranges::sort(resources.states, {}, &VirtualShadowMapCasterState::id);
     } else {
@@ -1609,6 +1671,7 @@ struct VirtualShadowMapCasterCache::StreamedHierarchy
     std::vector<VirtualShadowMapMaterialTextureRevisions> materialTextureRevisions;
     uint64_t assemblyRevision = 0;
     uint32_t assemblySlotCount = 0;
+    uint64_t voxelRevision = 0;
     VirtualShadowMapCasterResources geometry;
 };
 
@@ -1628,6 +1691,7 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepareGPUS
             cached->bindings == bindings && cached->pageBufferBytes == stream->pageBufferBytes &&
             cached->assemblyRevision == stream->assemblyRevision &&
             cached->assemblySlotCount == stream->assembly.slotCount &&
+            cached->voxelRevision == stream->voxelRevision &&
             cached->geometry.gpuLOD->stream == stream->owner && cached->geometry.lodMetadata == base.lodMetadata &&
             std::ranges::equal(cached->renderNodes, stream->runtimeRenderNodeIndices) &&
             std::ranges::equal(cached->materialTextureRevisions, settings.materialTextureRevisions) &&
@@ -1657,6 +1721,7 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepareGPUS
             .materialTextureRevisions = {settings.materialTextureRevisions.begin(), settings.materialTextureRevisions.end()},
             .assemblyRevision = stream->assemblyRevision,
             .assemblySlotCount = stream->assembly.slotCount,
+            .voxelRevision = stream->voxelRevision,
             .geometry = std::move(*geometry)});
         return recorded;
     }
@@ -1786,6 +1851,7 @@ struct VirtualShadowMapCasterCache::StreamCandidateCache
         uint64_t skinningRevision = 0;
         uint64_t assemblyRevision = 0;
         uint32_t assemblySlotCount = 0;
+        uint64_t voxelRevision = 0;
 
         bool operator==(const Key&) const = default;
     };
@@ -1866,7 +1932,8 @@ Result<> VirtualShadowMapCasterCache::prepareStreamCandidateCache(
         .instanceStateRevision = stream.instanceStateRevision,
         .skinningRevision = stream.skinningRevision,
         .assemblyRevision = stream.assemblyRevision,
-        .assemblySlotCount = stream.assembly.slotCount};
+        .assemblySlotCount = stream.assembly.slotCount,
+        .voxelRevision = stream.voxelRevision};
 
     for (auto& slot : cache.slots) {
         std::erase_if(slot.completions, [](const GPUCompletionPoint& point) {

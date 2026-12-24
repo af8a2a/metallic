@@ -1175,7 +1175,15 @@ MeshletStreamShadowGeometryView MeshletStreamRuntime::shadowGeometryResources() 
         .skinning = streamSkinningView_,
         .skinningRevision = streamSkinningRevision_,
         .assembly = streamAssemblyView_,
-        .assemblyRevision = streamAssemblyRevision_};
+        .assemblyRevision = streamAssemblyRevision_,
+        .voxel = streamVoxelView_,
+        .voxelDynamicInstancesBuffer = (voxelRasterizer_ && streamVoxelView_.hasDefinitions())
+            ? voxelRasterizer_->dynamicInstancesBuffer()
+            : nullptr,
+        .voxelStatsBuffer = (voxelRasterizer_ && streamVoxelView_.hasDefinitions())
+            ? voxelRasterizer_->statsBuffer()
+            : nullptr,
+        .voxelRevision = streamVoxelRevision_};
 }
 
 MeshletStreamRuntime::ShadowPageRequests MeshletStreamRuntime::requestShadowPages(

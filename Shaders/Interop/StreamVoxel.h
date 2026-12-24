@@ -139,6 +139,56 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved9;
 };
 
+// 48 B VSM shadow work quad for one (VoxelInstance, 4x4x4 Brick, VSM Physical Page).
+METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVSMQuad
+{
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t voxelInstanceIndex; // Bit 31 set => dynamic Assembly voxel proxy
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t brickIndex;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t clusterIndex;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t projectionIndex;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t physicalPage;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t virtualPage;
+    METALLIC_STREAM_VOXEL_PUBLIC float ndcMinX;
+    METALLIC_STREAM_VOXEL_PUBLIC float ndcMinY;
+    METALLIC_STREAM_VOXEL_PUBLIC float ndcMaxX;
+    METALLIC_STREAM_VOXEL_PUBLIC float ndcMaxY;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved1;
+};
+
+// 112 B push-constant packet for StreamVoxelVSM.slang (fits within 128 B limit).
+METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVSMShadowPush
+{
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t clustersBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t bricksBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t instancesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t dynamicInstancesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t voxelStatsBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t projectionsBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t pagesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t workQuadsBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t drawIndirectBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t clusterCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t brickCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t staticInstanceCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t dynamicInstanceCapacity;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t workQuadCapacity;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t clipmapCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t virtualPagesPerAxis;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t physicalPagesX;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t physicalPagesY;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t physicalPageCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t pageSize;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t totalPages;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t dirtyBitMask;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t phase; // 0 = reset, 1 = build static, 2 = build dynamic, 3 = clamp indirect
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t sharedPhysicalPool;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved1;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved2;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved3;
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(StreamVoxelBrick) == 20);
 static_assert(sizeof(StreamVoxelCluster) == 48);
@@ -147,6 +197,8 @@ static_assert(sizeof(StreamVoxelInstance) == 144);
 static_assert(sizeof(StreamVoxelVisibleBrick) == 16);
 static_assert(sizeof(StreamVoxelRasterStats) == 32);
 static_assert(sizeof(StreamVoxelRasterPush) == 112);
+static_assert(sizeof(StreamVoxelVSMQuad) == 48);
+static_assert(sizeof(StreamVoxelVSMShadowPush) == 112);
 } // namespace metallic::render
 #endif
 #undef METALLIC_STREAM_VOXEL_PUBLIC

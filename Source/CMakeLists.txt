@@ -74,6 +74,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Shadow/VirtualShadowMapsRecord.cpp
     Runtime/Render/Shadow/VirtualShadowMapsProjection.cpp
     Runtime/Render/Shadow/VirtualShadowMapTemporal.cpp
+    Runtime/Render/Shadow/StreamVoxelVSMRasterizer.cpp
     Runtime/Render/Shadow/VirtualShadowMapCasters.cpp
     Runtime/Render/Shadow/VirtualShadowMapLOD.cpp
     Runtime/Render/Shadow/VirtualShadowMapLODStatistics.cpp
