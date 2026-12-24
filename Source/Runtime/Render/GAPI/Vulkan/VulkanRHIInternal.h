@@ -1334,6 +1334,8 @@ struct DeviceImpl {
     bool shaderFloat16Enabled = false;
     bool shaderInt16Enabled = false;
     bool shaderInt64Enabled = false;
+    bool vulkanMemoryModelEnabled = false;
+    bool vulkanMemoryModelDeviceScopeEnabled = false;
     bool pipelineExecutableStatistics = false;
     std::string pipelineExecutableDirectory;
     bool logPipelineKeys = false;

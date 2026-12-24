@@ -71,6 +71,8 @@ struct ShaderRequirements
     bool float64 = false;
     bool int16 = false;
     bool int64 = false;
+    bool vulkanMemoryModel = false;
+    bool vulkanMemoryModelDeviceScope = false;
     bool rayQuery = false;
     bool clusterAccelerationStructure = false;
     bool subgroupBallotArithmetic = false;
@@ -105,6 +107,9 @@ Result<ShaderRequirements> inspectShader(std::span<const uint32_t> words)
             if (count < 3u) { return makeError(Error::InvalidArgument); }
             requirements.maximalReconvergence |= words[offset + 2] == 6023u; // MaximallyReconvergesKHR
         }
+        if (opcode == 14u && count >= 3u) { // OpMemoryModel
+            requirements.vulkanMemoryModel |= words[offset + 2] == 3u; // Vulkan
+        }
         if (opcode == 17u && count == 2u) { // Actual SPIR-V OpCapability
             const uint32_t capability = words[offset + 1];
             // These are requirements in the emitted module, not the broader
@@ -114,6 +119,9 @@ Result<ShaderRequirements> inspectShader(std::span<const uint32_t> words)
             requirements.float64 |= capability == 10u;
             requirements.int64 |= capability == 11u;
             requirements.int16 |= capability == 22u;
+            requirements.vulkanMemoryModel |= capability == 5345u; // VulkanMemoryModel
+            requirements.vulkanMemoryModelDeviceScope |= capability == 5346u; // VulkanMemoryModelDeviceScope
+            requirements.cooperativeVector |= capability == 5394u; // CooperativeVectorNV
         }
         requirements.rayQuery |= (opcode >= 4473u && opcode <= 4479u) ||
             (opcode >= 6016u && opcode <= 6032u);
@@ -146,6 +154,12 @@ const char* unsupportedReason(const ShaderRequirements& shader, const DeviceCapa
     if (shader.float64 && !nativeDevice.shaderFloat64Enabled) { return "emitted Float64 capability is unavailable"; }
     if (shader.int16 && !nativeDevice.shaderInt16Enabled) { return "emitted Int16 capability is unavailable"; }
     if (shader.int64 && !nativeDevice.shaderInt64Enabled) { return "emitted Int64 capability is unavailable"; }
+    if (shader.vulkanMemoryModel && !nativeDevice.vulkanMemoryModelEnabled) {
+        return "emitted Vulkan memory model capability is unavailable";
+    }
+    if (shader.vulkanMemoryModelDeviceScope && !nativeDevice.vulkanMemoryModelDeviceScopeEnabled) {
+        return "emitted Vulkan memory model device scope capability is unavailable";
+    }
     if (shader.rayQuery && (!caps.rayQuery || !caps.rayTracingAccelerationStructure)) {
         return "emitted ray-query operations require ray query and acceleration structures";
     }
