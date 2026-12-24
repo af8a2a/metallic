@@ -255,7 +255,7 @@ bool EditorApplication::runZorahFullRasterComparison(const Json& config, const s
         drain();
         graphExecutor_->setDebugObserver(&observer);
         const std::string sampleId = config.value("sampleId", std::string(kGPUDrivenZorahFullSampleId));
-        checkRaster(sampleId == kGPUDrivenZorahFullSampleId || sampleId == kDefaultGPUDrivenSampleId,
+        checkRaster(render::isGPUDrivenSceneSample(sampleId),
             "Unregistered workload sample");
         loadBuiltInSample(sampleId.c_str());
         auto view = viewportCameraProperties();

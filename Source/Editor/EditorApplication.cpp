@@ -651,7 +651,7 @@ int EditorApplication::run(
     if (gpuDrivenScenesOnly_) {
         if (!startupSampleId) { startupSampleId = render::kDefaultGPUDrivenSampleId; }
         if (!render::isGPUDrivenSceneSample(startupSampleId) || startupScenePath) {
-            spdlog::error("GPUDrivenSample supports only MiniZorah and ZorahFull without scene path overrides");
+            spdlog::error("GPUDrivenSample supports only MiniZorah, ZorahFull and Forest without scene path overrides");
             return 1;
         }
     }

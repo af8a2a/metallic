@@ -1657,7 +1657,7 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
 {
     pendingLookDevPreset_.reset();
     if (gpuDrivenScenesOnly_ && (!sampleId || !render::isGPUDrivenSceneSample(sampleId))) {
-        renderGraphStatus_ = "GPUDrivenSample supports only MiniZorah and ZorahFull.";
+        renderGraphStatus_ = "GPUDrivenSample supports only MiniZorah, ZorahFull and Forest.";
         return;
     }
     if (scene_.dirty()) {
@@ -1766,7 +1766,7 @@ void EditorApplication::saveRenderGraph()
 void EditorApplication::loadRenderGraph()
 {
     if (gpuDrivenScenesOnly_) {
-        renderGraphStatus_ = "Select MiniZorah or ZorahFull to load its render graph.";
+        renderGraphStatus_ = "Select MiniZorah, ZorahFull or Forest to load its render graph.";
         return;
     }
     if (scene_.dirty()) {
@@ -2175,7 +2175,7 @@ void EditorApplication::loadScene(bool fromSample)
     if (gpuDrivenScenesOnly_) {
         const char* id = render::gpuDrivenSceneSampleIdForPath(resolveSceneAssetPath(sceneFilePath_));
         if (!id) {
-            sceneStatus_ = "GPUDrivenSample supports only the MiniZorah and ZorahFull scene files.";
+            sceneStatus_ = "GPUDrivenSample supports only the MiniZorah, ZorahFull and Forest scene files.";
             return;
         }
         // Switch the entire preset so Full receives its own camera, compact

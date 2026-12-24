@@ -19,13 +19,15 @@ void printUsage()
         "MetallicGPUDrivenSample options:\n"
         "  Default: streamed MiniZorah with realtime deferred lighting, auto exposure and DLSS-SR\n"
         "  --smoke-test                 Render one frame and exit\n"
+        "  --smoke-snapshot <file.png>  Capture a clean 1920x1080 PNG during --smoke-test\n"
         "  --debug-control              Enable local Agent debug control\n"
         "  --wait-for-graphics-debugger Wait before Vulkan initialization\n"
-        "  --minizorah                 Load MiniZorah (default)\n"
+        "  --minizorah                  Load MiniZorah (default)\n"
         "  --zorah-full                 Load the full textured Zorah scene\n"
-        "  --list-scenes               List the two supported scenes and exit\n"
+        "  --forest                     Load the lightweight NVIDIA Forest clearing scene\n"
+        "  --list-scenes                List supported scenes and exit\n"
         "  --streamasset-path <file>    Use a matching cook for the selected startup scene\n"
-        "  --sample <id>                Compatibility: gpu-driven-sample or gpu-driven-zorah-full");
+        "  --sample <id>                Compatibility: gpu-driven-sample, gpu-driven-zorah-full, or gpu-driven-forest");
 }
 
 } // namespace
@@ -40,6 +42,7 @@ int main(int argc, char** argv)
     bool debugControl = false;
     const char* sampleId = metallic::render::kDefaultGPUDrivenSampleId;
     std::string streamAssetPath;
+    std::string smokeSnapshotPath;
     for (int index = 1; index < argc; ++index) {
         if (warmupOptions.consume(argv[index])) { continue; }
         const int nsightArgument = nsightOptions.consume(argc, argv, index);
@@ -52,6 +55,14 @@ int main(int argc, char** argv)
         }
         if (argument == "--smoke-test") {
             smokeTest = true;
+            continue;
+        }
+        if (argument == "--smoke-snapshot") {
+            if (index + 1 >= argc) {
+                spdlog::error("{} requires an output PNG path", argument);
+                return 1;
+            }
+            smokeSnapshotPath = argv[++index];
             continue;
         }
         if (argument == "--wait-for-graphics-debugger") {
@@ -77,6 +88,10 @@ int main(int argc, char** argv)
             sampleId = metallic::render::kGPUDrivenZorahFullSampleId;
             continue;
         }
+        if (argument == "--forest") {
+            sampleId = metallic::render::kGPUDrivenForestSampleId;
+            continue;
+        }
         if (argument == "--debug-control") {
             debugControl = true;
             continue;
@@ -96,11 +111,14 @@ int main(int argc, char** argv)
     }
 
     if (!metallic::render::isGPUDrivenSceneSample(sampleId)) {
-        spdlog::error("GPUDrivenSample supports only MiniZorah and ZorahFull; use --list-scenes");
+        spdlog::error("GPUDrivenSample supports only MiniZorah, ZorahFull and Forest; use --list-scenes");
         return 1;
     }
 
     metallic::EditorApplication app;
+    if (!smokeSnapshotPath.empty()) {
+        app.setSmokeCleanSnapshotPath(smokeSnapshotPath);
+    }
     return app.run(
         smokeTest,
         waitForGraphicsDebugger,

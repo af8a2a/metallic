@@ -18,9 +18,12 @@ inline constexpr const char* kDefaultEditorSampleId = "sponza-gi-atmosphere";
 // The standalone GPUDriven executable defaults to streamed MiniZorah with realtime lighting.
 inline constexpr const char* kDefaultGPUDrivenSampleId = "gpu-driven-sample";
 inline constexpr const char* kGPUDrivenZorahFullSampleId = "gpu-driven-zorah-full";
+inline constexpr const char* kGPUDrivenForestSampleId = "gpu-driven-forest";
 inline constexpr bool isGPUDrivenSceneSample(std::string_view id)
 {
-    return id == kDefaultGPUDrivenSampleId || id == kGPUDrivenZorahFullSampleId;
+    return id == kDefaultGPUDrivenSampleId ||
+        id == kGPUDrivenZorahFullSampleId ||
+        id == kGPUDrivenForestSampleId;
 }
 inline constexpr const char* kGPUDrivenVisibilitySampleId = "gpu-driven-visibility-buffer";
 inline constexpr const char* kVSMSponzaSampleId = "virtual-shadow-map-sponza";
@@ -94,7 +97,7 @@ bool loadRenderSample(
 std::vector<RenderSampleDesc> listBuiltInRenderSamples();
 // Local-only reconstructed character scenes discovered on disk (empty when absent, e.g. CI).
 std::vector<RenderSampleDesc> listLocalHighQualityCharacterSamples();
-// The standalone GPUDriven application exposes only these two production scenes.
+// The standalone GPUDriven application exposes these production scenes.
 std::vector<RenderSampleDesc> listGPUDrivenSceneSamples();
 const char* gpuDrivenSceneSampleIdForPath(const std::filesystem::path& path);
 bool loadBuiltInRenderSample(

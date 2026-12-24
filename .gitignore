@@ -96,6 +96,7 @@ Asset/MeshletCache/
 cache/
 Asset/SuperSponza/
 Asset/MiniZorah/
+Asset/Forest/
 Asset/Caldera/*
 Asset/ZorahFull/*
 # Orange Tabby v2 binaries are installed by Tools/FetchOrangeTabby.py.
