@@ -84,7 +84,7 @@ void cloudTraceTemporal<let traceFarSegment : bool>(uint3 id)
     // These targets bracket opaque scene depth; both integrate the far suffix in split mode.
     // Temporal and split tracing are spherical-shell only (voxel clouds use full-res tracing).
     CloudViewIntegral farCloud = traceViewCloud<false, traceFarSegment, false, false>(
-        p, a, camera, originKm, direction, farKm, noise, shadow, nearKm * 1000.0f, nearCloud, noCloudDepthKm);
+        p, a, camera, originKm, direction, farKm, noise, shadow, nearKm * 1000.0f, uv, nearCloud, noCloudDepthKm);
 
     // Deduplicate cloudViewRGBT when near and far scene depths match (~99% of sky pixels).
     CloudTargetSample s;
@@ -132,7 +132,8 @@ void cloudComposeSplitMain(uint3 id : SV_DispatchThreadID)
     float z = resolveUniform(p.depth).Load(int3(pixel, 0));
     if (z > 0.0f || p.skyVisible != 0u) {
         ScreenTraceProjection camera = makeScreenTraceProjection(p.camera, p.jitter);
-        float2 screen = screenTraceScreenPosition((float2(pixel) + 0.5f + p.jitter) / float2(fullSize));
+        float2 screenUV = (float2(pixel) + 0.5f + p.jitter) / float2(fullSize);
+        float2 screen = screenTraceScreenPosition(screenUV);
         float cosView = camera.orthographic ? 1.0f : rsqrt(1.0f + dot(screen * camera.halfExtent, screen * camera.halfExtent));
         float sceneKm = cloudSceneDepthKm(camera, z, cosView);
         if (sceneKm > kCloudSplitDistanceMeters * 0.001f) {
@@ -147,7 +148,7 @@ void cloudComposeSplitMain(uint3 id : SV_DispatchThreadID)
         CloudViewIntegral closest;
         float noCloudDepthKm;
         CloudViewIntegral foreground = traceViewCloud<true, false, false, false>(
-            p, a, camera, originKm, direction, sceneKm, noise, shadow, -1.0f, closest, noCloudDepthKm);
+            p, a, camera, originKm, direction, sceneKm, noise, shadow, -1.0f, screenUV, closest, noCloudDepthKm);
         if (foreground.depthWeightsSum > 0.0f) {
             float4 frontRGBT = cloudViewRGBT(p, a, foreground, camera.eye, originKm, direction, shadow);
             float transmittance = frontRGBT.a * rgbt.a;

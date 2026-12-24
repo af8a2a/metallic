@@ -97,6 +97,29 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
         .hiddenDim = 16u,
         .hiddenLayers = 2u,
     }));
+    add("Features/Environment/VolumetricCloudFroxel", {
+        "cloudFroxelRangeAndOccMain", "cloudFroxelCompactMain", "cloudFroxelTemporalMain"});
+    requests.push_back(makeVolumetricCloudFroxelShadeShaderRequest({
+        .coopVec = false,
+        .hiddenDim = 64u,
+        .hiddenLayers = 4u,
+    }));
+    requests.push_back(makeVolumetricCloudFroxelShadeShaderRequest({
+        .coopVec = false,
+        .hiddenDim = 32u,
+        .hiddenLayers = 2u,
+    }));
+    requests.push_back(makeVolumetricCloudShaderRequest({
+        .entry = VolumetricCloudShaderEntry::TemporalTrace,
+        .neural = true,
+        .froxel = true,
+    }));
+    requests.push_back(makeVolumetricCloudShaderRequest({
+        .entry = VolumetricCloudShaderEntry::FullResolution,
+        .neural = true,
+        .shellOnly = true,
+        .froxel = true,
+    }));
     add("Features/Environment/VolumetricCloudComposite", {"clearCloudViewMain", "cloudReconstructMain", "cloudComposeMain"});
     add("Features/GPUDriven/GPUDrivenCulling", {"gpuDrivenPreviewResetMain", "gpuDrivenPreviewInstanceCullMain", "gpuDrivenPreviewHzbMain"});
     add("Features/GPUDriven/GPUDrivenStreamWorkload", {"streamWorkloadResetMain", "streamWorkloadMain"});

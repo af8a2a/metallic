@@ -13,7 +13,10 @@
 #include "Runtime/Render/Shadow/VirtualShadowMapWorld.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 
+#include <algorithm>
 #include <bit>
+#include <cmath>
+#include <deque>
 #include <unordered_map>
 
 namespace metallic::render::builtin_pass {
@@ -26,8 +29,19 @@ constexpr char kPreviousStaticCount[] = "previousCloudStaticSampleCount";
 constexpr char kFarShadowVoxels[] = "farShadowVoxels";
 constexpr char kFarShadowUpdate[] = "farShadowUpdate";
 constexpr char kNeuralEnvLut[] = "neuralEnvLut";
+constexpr char kFroxelHistory[] = "froxelHistory";
+constexpr char kPrevFroxelHistory[] = "prevFroxelHistory";
+constexpr char kFroxelRange[] = "froxelRange";
+constexpr char kPrevFroxelRange[] = "prevFroxelRange";
+constexpr char kFroxelDilatedOcc[] = "froxelDilatedOcc";
+constexpr char kPrevFroxelDilatedOcc[] = "prevFroxelDilatedOcc";
+constexpr char kFroxelRaw[] = "froxelRaw";
+constexpr char kFroxelRawOcc[] = "froxelRawOcc";
+constexpr char kFroxelActiveBuffer[] = "activeFroxels";
+constexpr char kFroxelIndirectArgs[] = "froxelIndirectArgs";
 constexpr char kDefaultVoxelTraceMode[] = "Fixed";
 constexpr char kDefaultShadingMode[] = "FollowWorld";
+constexpr char kDefaultNeuralEvalMode[] = "PerSample";
 constexpr char kDefaultNeuralProfile[] = "Balanced";
 constexpr char kDefaultNeuralBackend[] = "Auto";
 constexpr char kDefaultFarShadowCacheMode[] = "Auto";
@@ -36,8 +50,53 @@ constexpr float kMinNeuralScale = 0.0f;
 constexpr float kMaxNeuralScale = 4.0f;
 constexpr uint32_t kFarShadowUpdatePhases = 4;
 constexpr double kMaxFarShadowWindDriftMeters = 25.0;
+constexpr uint64_t kFroxelActiveBufferBytes = 3'686'416ull;
+constexpr uint64_t kFroxelIndirectArgsBytes = 16ull;
 static_assert(kCloudFarShadowWidth % (8u * kFarShadowUpdatePhases) == 0);
 static_assert(kCloudFarShadowHeight == 32u);
+static_assert(kFroxelActiveBufferBytes >= (uint64_t(kCloudFroxelMaxCount) + 1ull) * sizeof(uint32_t));
+
+float computeFroxelRadianceScale(const GPUAtmosphereParameters& a)
+{
+    const double ox = a.observerPlanetBottom[0];
+    const double oy = a.observerPlanetBottom[1];
+    const double oz = a.observerPlanetBottom[2];
+    const double r = std::hypot(ox, oy, oz);
+    const double ux = (r > 1e-6) ? (ox / r) : 0.0;
+    const double uy = (r > 1e-6) ? (oy / r) : 1.0;
+    const double uz = (r > 1e-6) ? (oz / r) : 0.0;
+
+    const auto lightEffectivePeak = [&](const AtmosphereFloat4& dirRad, const AtmosphereFloat4& irrEn) -> float {
+        if (irrEn[3] <= 0.0f) { return 0.0f; }
+        const float peak = std::max({irrEn[0], irrEn[1], irrEn[2], 0.0f}) * irrEn[3];
+        if (peak <= 0.0f) { return 0.0f; }
+        const double sinElev = double(dirRad[0]) * ux + double(dirRad[1]) * uy + double(dirRad[2]) * uz;
+        if (sinElev >= -0.05) { return peak; }
+        if (sinElev <= -0.26) { return 0.0f; }
+        const double t = (-0.05 - sinElev) / (-0.05 - (-0.26));
+        return static_cast<float>(double(peak) * std::pow(10.0, -5.0 * t));
+    };
+
+    const float sunRef = lightEffectivePeak(a.sunDirectionRadius, a.sunIrradianceEnabled);
+    const float moonRef = lightEffectivePeak(a.moonDirectionRadius, a.moonIrradianceEnabled);
+    const float refPeak = std::max(sunRef, moonRef);
+    if (!std::isfinite(refPeak) || refPeak <= 1e-18f) {
+        return 1.0f;
+    }
+    return 1.0f / refPeak;
+}
+
+float haltonSequence(uint32_t index, uint32_t base)
+{
+    float f = 1.0f;
+    float r = 0.0f;
+    while (index > 0u) {
+        f /= float(base);
+        r += f * float(index % base);
+        index /= base;
+    }
+    return r;
+}
 
 CloudNeuralProfile cloudNeuralProfileFromIndex(uint32_t index)
 {
@@ -68,6 +127,7 @@ struct CloudKernelKey {
     uint32_t hiddenDim = 0u;
     uint32_t hiddenLayers = 0u;
     bool shellOnly = false;
+    bool froxel = false;
 
     bool operator==(const CloudKernelKey&) const = default;
 };
@@ -79,6 +139,25 @@ struct CloudKernelKeyHash {
         h = (h << 1) | uint64_t(key.neural);
         h = (h << 1) | uint64_t(key.coopVec);
         h = (h << 1) | uint64_t(key.shellOnly);
+        h = (h << 1) | uint64_t(key.froxel);
+        h = (h << 8) | uint64_t(key.hiddenDim & 0xFFu);
+        h = (h << 8) | uint64_t(key.hiddenLayers & 0xFFu);
+        return std::hash<uint64_t>{}(h);
+    }
+};
+
+struct CloudFroxelShadeKey {
+    bool coopVec = false;
+    uint32_t hiddenDim = 64u;
+    uint32_t hiddenLayers = 4u;
+
+    bool operator==(const CloudFroxelShadeKey&) const = default;
+};
+
+struct CloudFroxelShadeKeyHash {
+    size_t operator()(const CloudFroxelShadeKey& key) const noexcept
+    {
+        uint64_t h = uint64_t(key.coopVec);
         h = (h << 8) | uint64_t(key.hiddenDim & 0xFFu);
         h = (h << 8) | uint64_t(key.hiddenLayers & 0xFFu);
         return std::hash<uint64_t>{}(h);
@@ -118,7 +197,7 @@ struct CloudHistoryContent {
     float invDistanceToSampleCountMax;
     uint32_t viewRaySampleMaxCount, shadowViewRaySampleMaxCount;
     uint32_t historyDivisor;
-    uint32_t shadingMode, neuralBackend, neuralProfile, neuralEvalFlags;
+    uint32_t shadingMode, neuralEvaluationMode, neuralBackend, neuralProfile, neuralEvalFlags;
     float neuralMultiScatterScale, neuralAmbientScale, neuralGroundBounceScale;
     bool cachedFarShadow, splitNearFarIntegration;
     environment::WeatherState weather;
@@ -126,6 +205,27 @@ struct CloudHistoryContent {
     environment::EnvironmentTimeState authoredTime;
     environment::AstronomyState astronomy;
     bool operator==(const CloudHistoryContent&) const = default;
+};
+
+struct CloudFroxelHistoryContent {
+    uint64_t scene, discontinuity, atmosphereRevision;
+    uint32_t cutSerial, viewRaySampleMaxCount, shadowViewRaySampleMaxCount;
+    uint32_t shadowMask, neuralBackend, neuralProfile;
+    float neuralMultiScatterScale, neuralAmbientScale, neuralGroundBounceScale;
+    bool cachedFarShadow;
+    environment::WeatherState weather;
+    std::array<environment::CelestialLight, environment::kCelestialLightCount> authoredLights;
+    environment::EnvironmentTimeState authoredTime;
+    environment::AstronomyState astronomy;
+    bool operator==(const CloudFroxelHistoryContent&) const = default;
+};
+
+struct CloudFroxelWrite {
+    CloudFroxelHistoryContent content;
+    ViewCameraConstants camera;
+    float radianceScale = 1.0f;
+    double elapsedSeconds = 0.0;
+    uint32_t nextFrameId = 0u;
 };
 
 struct CloudFarShadowKey {
@@ -171,8 +271,11 @@ struct CloudFarShadowWrite {
 
 struct CloudViewStages {
     std::vector<RenderGraphStage> stages;
+    std::vector<RenderGraphBufferImport> bufferImports;
     std::vector<RenderGraphTextureImport> imports;
+    std::deque<std::vector<StageUse>> dynamicStageUses;
     std::optional<CloudFarShadowWrite> farShadowWrite;
+    std::optional<CloudFroxelWrite> froxelWrite;
 };
 
 class VolumetricCloudViewPass final : public ComputePass {
@@ -197,6 +300,10 @@ public:
         auto shadingMode = runtimeEnumSetting("shadingMode", "Cloud shading model", kDefaultShadingMode,
             {{"Follow world weather", "FollowWorld"}, {"Analytical (3-octave)", "Analytical"}, {"Neural (EVNCS)", "Neural"}},
             true, true);
+        auto neuralEvalMode = runtimeEnumSetting("neuralEvaluationMode", "Neural cloud evaluation mode",
+            kDefaultNeuralEvalMode,
+            {{"Per-sample (Reference)", "PerSample"}, {"Froxel volume (160x90x64)", "Froxel"}},
+            true, true);
         auto neuralProfile = runtimeEnumSetting("neuralProfile", "Neural shading profile", kDefaultNeuralProfile,
             {{"Performance (2x16)", "Performance"}, {"Balanced (2x32)", "Balanced"}, {"Quality (4x64)", "Quality"}},
             true, false);
@@ -207,6 +314,7 @@ public:
             std::move(shadowCacheMode),
             std::move(splitIntegration),
             std::move(shadingMode),
+            std::move(neuralEvalMode),
             std::move(neuralProfile),
             std::move(neuralBackend),
             runtimeFloatSetting("neuralMultiScatterScale", "Neural multi-scattering scale",
@@ -380,6 +488,11 @@ public:
 
         device_ = context.device;
         cloudKernels_.clear();
+        froxelShadeKernels_.clear();
+        froxelRangeOccKernel_ = {};
+        froxelCompactKernel_ = {};
+        froxelTemporalKernel_ = {};
+        releaseFroxelResources();
         neuralProfileCache_ = {};
         farShadowKernel_ = {};
         neuralEnvLutKernel_ = {};
@@ -406,6 +519,17 @@ public:
             auto neural = acquireNeuralResources(**registry, profile, log);
             if (!neural) { return makeError(neural.error()); }
             const bool useCoopVec = resolveNeuralCoopVec(**neural);
+            const bool froxelMode = froxelEvaluationEnabled();
+            if (froxelMode) {
+                if (!(result = ensureFroxelKernels(log))) { return result; }
+                if (auto k = acquireFroxelShadeKernel({
+                        .coopVec = useCoopVec,
+                        .hiddenDim = (*neural)->spec.hiddenDim,
+                        .hiddenLayers = (*neural)->spec.hiddenLayerCount,
+                    }, log); !k) {
+                    return makeError(k.error());
+                }
+            }
             const VolumetricCloudShaderOptions baseOptions{
                 .entry = temporalEnabled() ? VolumetricCloudShaderEntry::TemporalTrace : VolumetricCloudShaderEntry::FullResolution,
                 .neural = true,
@@ -413,6 +537,7 @@ public:
                 .hiddenDim = (*neural)->spec.hiddenDim,
                 .hiddenLayers = (*neural)->spec.hiddenLayerCount,
                 .shellOnly = true,
+                .froxel = froxelMode,
             };
             if (auto kernel = acquireCloudKernel(baseOptions, log); !kernel) { return makeError(kernel.error()); }
             if (temporalEnabled() && splitNearFarEnabled()) {
@@ -421,6 +546,7 @@ public:
                 if (auto k = acquireCloudKernel(splitTrace, log); !k) { return makeError(k.error()); }
                 auto splitCompose = baseOptions;
                 splitCompose.entry = VolumetricCloudShaderEntry::SplitCompose;
+                splitCompose.froxel = false;
                 if (auto k = acquireCloudKernel(splitCompose, log); !k) { return makeError(k.error()); }
             }
         } else {
@@ -461,6 +587,9 @@ public:
             farShadowBackGrid_ = {};
             farShadowElapsedSeconds_ = 0.0;
         }
+        if (!froxelEvaluationEnabled() || explicitAnalyticalShading()) {
+            releaseFroxelResources();
+        }
         const bool missingComposite = temporalEnabled() && (!reconstruct_.valid() || !compose_.valid());
         const bool missingEnvLut = explicitNeuralShading() && !neuralEnvLutKernel_.valid();
         if (clearKernel_.valid() && (missingComposite || missingEnvLut)) {
@@ -473,6 +602,17 @@ public:
             auto neural = acquireNeuralResources(**registry, profile, log);
             if (!neural) { return makeError(neural.error()); }
             const bool useCoopVec = resolveNeuralCoopVec(**neural);
+            const bool froxelMode = froxelEvaluationEnabled();
+            if (froxelMode) {
+                if (auto r = ensureFroxelKernels(log); !r) { return r; }
+                if (auto k = acquireFroxelShadeKernel({
+                        .coopVec = useCoopVec,
+                        .hiddenDim = (*neural)->spec.hiddenDim,
+                        .hiddenLayers = (*neural)->spec.hiddenLayerCount,
+                    }, log); !k) {
+                    return makeError(k.error());
+                }
+            }
             const VolumetricCloudShaderOptions opts{
                 .entry = temporalEnabled() ? VolumetricCloudShaderEntry::TemporalTrace : VolumetricCloudShaderEntry::FullResolution,
                 .neural = true,
@@ -480,6 +620,7 @@ public:
                 .hiddenDim = (*neural)->spec.hiddenDim,
                 .hiddenLayers = (*neural)->spec.hiddenLayerCount,
                 .shellOnly = true,
+                .froxel = froxelMode,
             };
             if (auto k = acquireCloudKernel(opts, log); !k) { return makeError(k.error()); }
         }
@@ -655,6 +796,19 @@ public:
                 }
             }
         }
+        const bool useFroxel = set != nullptr && neural && !voxelCloud &&
+            froxelEvaluationEnabled() && (p.camera.upProjection[3] == 0.0f);
+        if (!useFroxel && (froxelHistoryInitialized_ || froxelRawTexture_ != nullptr ||
+            froxelRawOccTexture_ != nullptr || froxelActiveBuffer_ != nullptr ||
+            froxelIndirectArgsBuffer_ != nullptr)) {
+            releaseFroxelResources();
+        }
+        if (useFroxel) {
+            if (auto r = prepareFroxel(context, *set->atmosphereParameters, *worldEnv, raster, p, writer, work,
+                    useCoopVec, activeProfile, *activeNeuralResources, usesLocalEnvLut); !r) {
+                return r;
+            }
+        }
         if (set && !voxelCloud && temporalEnabled() && p.camera.upProjection[3] == 0.0f) {
             return executeTemporal(context, raster, p, writer, work, useCoopVec, activeProfile,
                 activeNeuralResources.get(), usesLocalEnvLut);
@@ -671,7 +825,8 @@ public:
                 .coopVec = useCoopVec,
                 .hiddenDim = activeNeuralResources ? activeNeuralResources->spec.hiddenDim : 32u,
                 .hiddenLayers = activeNeuralResources ? activeNeuralResources->spec.hiddenLayerCount : 2u,
-                .shellOnly = !voxelCloud,
+                .shellOnly = !voxelCloud || useFroxel,
+                .froxel = useFroxel,
             };
             auto acquiredKernel = acquireCloudKernel(fullOptions, kernelLog);
             if (!acquiredKernel) {
@@ -680,16 +835,23 @@ public:
             }
             kernelPtr = *acquiredKernel;
         }
-        const auto trace = [kernelPtr, &packet, &raster](CommandBuffer& cmd) {
-            return kernelPtr->dispatch(cmd, *packet, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
+        const uint32_t fullGroupsX = (raster.width + 7u) / 8u;
+        const uint32_t fullGroupsY = (raster.height + 7u) / 8u;
+        const auto trace = [kernelPtr, packetValue = *packet, fullGroupsX, fullGroupsY](CommandBuffer& cmd) {
+            return kernelPtr->dispatch(cmd, packetValue, fullGroupsX, fullGroupsY, 1u);
         };
         std::vector<StageUse> fullUses;
-        if (set && (usesLocalEnvLut || voxelCloud || p.farShadowCache.index != UINT32_MAX)) {
+        if (set && (usesLocalEnvLut || voxelCloud || useFroxel || p.farShadowCache.index != UINT32_MAX)) {
             fullUses = {{"sceneColor", Access::TextureSampleRead}, {"depth", Access::TextureSampleRead},
                 {"color", Access::TextureStorageWrite}, {"scattering", Access::TextureStorageWrite},
                 {"transmittance", Access::TextureStorageWrite}, {"cloudDepth", Access::TextureStorageWrite}};
             if (usesLocalEnvLut) { fullUses.push_back({kNeuralEnvLut, Access::TextureSampleRead}); }
-            if (p.farShadowCache.index != UINT32_MAX) { fullUses.push_back({kFarShadowVoxels, Access::TextureSampleRead}); }
+            if (useFroxel) {
+                fullUses.push_back({kFroxelHistory, Access::TextureSampleRead});
+                fullUses.push_back({kFroxelRange, Access::TextureSampleRead});
+            } else if (p.farShadowCache.index != UINT32_MAX) {
+                fullUses.push_back({kFarShadowVoxels, Access::TextureSampleRead});
+            }
             if (context.inputBuffer("cameraAerial").valid()) { fullUses.push_back({"cameraAerial", Access::BufferStorageRead}); }
             if (context.inputBuffer("worldShadowFaces").valid()) { fullUses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
             work.stages.push_back({"Cloud full-resolution trace", fullUses, trace});
@@ -809,6 +971,11 @@ private:
             log = "VolumetricCloudViewPass shadingMode must be FollowWorld, Analytical, or Neural";
             return false;
         }
+        const auto evalMode = properties().find("neuralEvaluationMode");
+        if (evalMode != properties().end() && *evalMode != "PerSample" && *evalMode != "Froxel") {
+            log = "VolumetricCloudViewPass neuralEvaluationMode must be PerSample or Froxel";
+            return false;
+        }
         const auto profile = properties().find("neuralProfile");
         if (profile != properties().end() &&
             *profile != "Performance" && *profile != "Balanced" && *profile != "Quality") {
@@ -842,6 +1009,12 @@ private:
     {
         const auto it = properties().find("shadingMode");
         return it != properties().end() && *it == "Analytical";
+    }
+
+    bool froxelEvaluationEnabled() const
+    {
+        const auto it = properties().find("neuralEvaluationMode");
+        return it != properties().end() && *it == "Froxel";
     }
 
     bool effectiveNeuralShading(const environment::EnvironmentSnapshot* env) const
@@ -909,17 +1082,17 @@ private:
     Result<ComputeKernel*> acquireCloudKernel(const VolumetricCloudShaderOptions& rawOptions, std::string& log)
     {
         VolumetricCloudShaderOptions canonical = rawOptions;
-        if (canonical.entry != VolumetricCloudShaderEntry::FullResolution) {
+        if (canonical.entry != VolumetricCloudShaderEntry::FullResolution || canonical.froxel) {
             canonical.shellOnly = true;
         }
-        if (!canonical.neural) {
+        if (!canonical.neural || canonical.froxel) {
             canonical.coopVec = false;
             canonical.hiddenDim = 0u;
             canonical.hiddenLayers = 0u;
         }
         const CloudKernelKey key{
             canonical.entry, canonical.neural, canonical.coopVec,
-            canonical.hiddenDim, canonical.hiddenLayers, canonical.shellOnly};
+            canonical.hiddenDim, canonical.hiddenLayers, canonical.shellOnly, canonical.froxel};
         if (const auto it = cloudKernels_.find(key); it != cloudKernels_.end() && it->second.valid()) {
             return &it->second;
         }
@@ -933,6 +1106,60 @@ private:
         if (!result) { return makeError(result.error()); }
         auto [inserted, _] = cloudKernels_.insert_or_assign(key, std::move(compiled));
         return &inserted->second;
+    }
+
+    Result<> ensureFroxelKernels(std::string& log)
+    {
+        const auto compileEntry = [&](const char* entry, ComputeKernel& kernel) -> Result<> {
+            if (kernel.valid()) { return {}; }
+            return ShaderRegistry::instance().getComputeKernel(*device_,
+                {.moduleName = "Features/Environment/VolumetricCloudFroxel",
+                    .entryPointName = entry,
+                    .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                {.parameters = parameterAbi<CloudFroxelParams>(kCloudFroxelABI), .debugName = entry},
+                kernel, log);
+        };
+        if (auto r = compileEntry("cloudFroxelRangeAndOccMain", froxelRangeOccKernel_); !r) { return r; }
+        if (auto r = compileEntry("cloudFroxelCompactMain", froxelCompactKernel_); !r) { return r; }
+        return compileEntry("cloudFroxelTemporalMain", froxelTemporalKernel_);
+    }
+
+    Result<ComputeKernel*> acquireFroxelShadeKernel(
+        const VolumetricCloudFroxelShadeShaderOptions& options, std::string& log)
+    {
+        const CloudFroxelShadeKey key{options.coopVec, options.hiddenDim, options.hiddenLayers};
+        if (const auto it = froxelShadeKernels_.find(key); it != froxelShadeKernels_.end() && it->second.valid()) {
+            return &it->second;
+        }
+        const ShaderRequest request = makeVolumetricCloudFroxelShadeShaderRequest(options);
+        const ShaderRequestView view(request);
+        ComputeKernel compiled;
+        auto result = ShaderRegistry::instance().getComputeKernel(*device_, view.desc(),
+            {.parameters = parameterAbi<CloudFroxelParams>(kCloudFroxelABI),
+                .debugName = request.entry.c_str()},
+            compiled, log);
+        if (!result) { return makeError(result.error()); }
+        auto [inserted, _] = froxelShadeKernels_.insert_or_assign(key, std::move(compiled));
+        return &inserted->second;
+    }
+
+    void releaseFroxelResources()
+    {
+        if (froxelHistoryInitialized_) {
+            froxelHistory_.reset();
+            froxelHistoryInitialized_ = false;
+        }
+        froxelRawView_.reset();
+        froxelRawTexture_.reset();
+        froxelRawOccView_.reset();
+        froxelRawOccTexture_.reset();
+        froxelActiveBuffer_.reset();
+        froxelIndirectArgsBuffer_.reset();
+        froxelLastContent_.reset();
+        froxelPreviousCamera_ = {};
+        froxelPreviousRadianceScale_ = 1.0f;
+        froxelPreviousElapsedSeconds_ = 0.0;
+        froxelFrameId_ = 0u;
     }
 
     Result<> ensureFarShadowKernel(std::string& log)
@@ -959,6 +1186,10 @@ private:
     Result<> executeTemporal(RenderGraphExecutionContext& context, const VisibilityBufferFrameInfo& raster,
         CloudParams& p, ParameterWriter& writer, CloudViewStages& work, bool useCoopVec,
         CloudNeuralProfile activeProfile, const CloudNeuralResources* activeNeuralResources, bool usesLocalEnvLut);
+    Result<> prepareFroxel(RenderGraphExecutionContext& context, const GPUAtmosphereParameters& atmosphere,
+        const environment::EnvironmentSnapshot& environment, const VisibilityBufferFrameInfo& raster,
+        CloudParams& p, ParameterWriter& writer, CloudViewStages& work, bool useCoopVec,
+        CloudNeuralProfile activeProfile, const CloudNeuralResources& activeNeuralResources, bool usesLocalEnvLut);
     Result<> prepareFarShadow(RenderGraphExecutionContext& context, const GPUAtmosphereParameters& atmosphere,
         const VisibilityBufferFrameInfo& raster, CloudParams& p, ParameterWriter& writer, CloudViewStages& work);
     Result<> scheduleFarShadow(CloudFarShadowGrid& grid, const CloudFarShadowSnapshot& snapshot,
@@ -967,7 +1198,9 @@ private:
 
     Device* device_ = nullptr;
     std::unordered_map<CloudKernelKey, ComputeKernel, CloudKernelKeyHash> cloudKernels_;
+    std::unordered_map<CloudFroxelShadeKey, ComputeKernel, CloudFroxelShadeKeyHash> froxelShadeKernels_;
     ComputeKernel clearKernel_, reconstruct_, compose_;
+    ComputeKernel froxelRangeOccKernel_, froxelCompactKernel_, froxelTemporalKernel_;
     ComputeKernel farShadowKernel_;
     ComputeKernel neuralEnvLutKernel_;
     std::array<std::shared_ptr<const CloudNeuralResources>, 3> neuralProfileCache_{};
@@ -981,7 +1214,334 @@ private:
     uint64_t previousCelestialRevision_ = 0;
     uint32_t frameId_ = 0;
     uint32_t staticFrameId_ = 0;
+    HistoryResourceManager froxelHistory_;
+    bool froxelHistoryInitialized_ = false;
+    std::unique_ptr<Texture> froxelRawTexture_;
+    std::unique_ptr<TextureView> froxelRawView_;
+    std::unique_ptr<Texture> froxelRawOccTexture_;
+    std::unique_ptr<TextureView> froxelRawOccView_;
+    std::unique_ptr<Buffer> froxelActiveBuffer_;
+    std::unique_ptr<Buffer> froxelIndirectArgsBuffer_;
+    std::optional<CloudFroxelHistoryContent> froxelLastContent_;
+    ViewCameraConstants froxelPreviousCamera_{};
+    float froxelPreviousRadianceScale_ = 1.0f;
+    double froxelPreviousElapsedSeconds_ = 0.0;
+    uint32_t froxelFrameId_ = 0u;
 };
+
+Result<> VolumetricCloudViewPass::prepareFroxel(RenderGraphExecutionContext& context,
+    const GPUAtmosphereParameters& atmosphere, const environment::EnvironmentSnapshot& environment,
+    const VisibilityBufferFrameInfo& raster, CloudParams& p, ParameterWriter& writer, CloudViewStages& work,
+    bool useCoopVec, CloudNeuralProfile activeProfile, const CloudNeuralResources& activeNeuralResources,
+    bool usesLocalEnvLut)
+{
+    std::string log;
+    if (auto r = ensureFroxelKernels(log); !r) {
+        spdlog::error("{}", log);
+        return r;
+    }
+    auto shadeKernelResult = acquireFroxelShadeKernel({
+        .coopVec = useCoopVec,
+        .hiddenDim = activeNeuralResources.spec.hiddenDim,
+        .hiddenLayers = activeNeuralResources.spec.hiddenLayerCount,
+    }, log);
+    if (!shadeKernelResult) {
+        spdlog::error("{}", log);
+        return makeError(shadeKernelResult.error());
+    }
+    ComputeKernel* shadeKernelPtr = *shadeKernelResult;
+
+    if (!froxelHistoryInitialized_) {
+        if (auto r = froxelHistory_.initialize(*device_); !r) { return r; }
+        froxelHistoryInitialized_ = true;
+    }
+    if (!froxelRawTexture_) {
+        auto tex = device_->createTexture({
+            .type = TextureType::Texture3D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+            .format = Format::RGBA16Sfloat,
+            .width = kCloudFroxelWidth,
+            .height = kCloudFroxelHeight,
+            .depth = kCloudFroxelDepth,
+        });
+        if (!tex) { return makeError(tex.error()); }
+        auto view = device_->createTextureView(**tex, {});
+        if (!view) { return makeError(view.error()); }
+        froxelRawTexture_ = std::move(*tex);
+        froxelRawView_ = std::move(*view);
+    }
+    if (!froxelRawOccTexture_) {
+        auto tex = device_->createTexture({
+            .type = TextureType::Texture2D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+            .format = Format::RG32Uint,
+            .width = kCloudFroxelWidth,
+            .height = kCloudFroxelHeight,
+        });
+        if (!tex) { return makeError(tex.error()); }
+        auto view = device_->createTextureView(**tex, {});
+        if (!view) { return makeError(view.error()); }
+        froxelRawOccTexture_ = std::move(*tex);
+        froxelRawOccView_ = std::move(*view);
+    }
+    if (!froxelActiveBuffer_) {
+        auto buf = device_->createBuffer({
+            .size = kFroxelActiveBufferBytes,
+            .structureStride = sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage,
+            .memoryLocation = MemoryLocation::Device,
+        });
+        if (!buf) { return makeError(buf.error()); }
+        froxelActiveBuffer_ = std::move(*buf);
+    }
+    if (!froxelIndirectArgsBuffer_) {
+        auto buf = device_->createBuffer({
+            .size = kFroxelIndirectArgsBytes,
+            .structureStride = sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect,
+            .memoryLocation = MemoryLocation::Device,
+        });
+        if (!buf) { return makeError(buf.error()); }
+        froxelIndirectArgsBuffer_ = std::move(*buf);
+    }
+
+    auto activeSlice = froxelActiveBuffer_->slice({0, kFroxelActiveBufferBytes});
+    if (!activeSlice) { return makeError(activeSlice.error()); }
+    auto indirectFullSlice = froxelIndirectArgsBuffer_->slice({0, kFroxelIndirectArgsBytes});
+    if (!indirectFullSlice) { return makeError(indirectFullSlice.error()); }
+    auto indirectDispatchSlice = froxelIndirectArgsBuffer_->slice({0, 12});
+    if (!indirectDispatchSlice) { return makeError(indirectDispatchSlice.error()); }
+
+    froxelHistory_.beginFrame(context.frameIndex());
+    const TextureDesc histDesc{
+        .type = TextureType::Texture3D,
+        .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+        .format = Format::RGBA16Sfloat,
+        .width = kCloudFroxelWidth,
+        .height = kCloudFroxelHeight,
+        .depth = kCloudFroxelDepth,
+    };
+    const TextureDesc rangeDesc{
+        .type = TextureType::Texture2D,
+        .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+        .format = Format::RG32Sfloat,
+        .width = kCloudFroxelWidth,
+        .height = kCloudFroxelHeight,
+    };
+    const TextureDesc occDesc{
+        .type = TextureType::Texture2D,
+        .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+        .format = Format::RG32Uint,
+        .width = kCloudFroxelWidth,
+        .height = kCloudFroxelHeight,
+    };
+    if (auto r = froxelHistory_.ensureTexture(kFroxelHistory, histDesc, {.format = histDesc.format}); !r) { return r; }
+    if (auto r = froxelHistory_.ensureTexture(kFroxelRange, rangeDesc, {.format = rangeDesc.format}); !r) { return r; }
+    if (auto r = froxelHistory_.ensureTexture(kFroxelDilatedOcc, occDesc, {.format = occDesc.format}); !r) { return r; }
+
+    const auto currHist = froxelHistory_.texture(kFroxelHistory, HistorySlot::Current);
+    const auto prevHist = froxelHistory_.texture(kFroxelHistory, HistorySlot::Previous);
+    const auto currRange = froxelHistory_.texture(kFroxelRange, HistorySlot::Current);
+    const auto prevRange = froxelHistory_.texture(kFroxelRange, HistorySlot::Previous);
+    const auto currOcc = froxelHistory_.texture(kFroxelDilatedOcc, HistorySlot::Current);
+    const auto prevOcc = froxelHistory_.texture(kFroxelDilatedOcc, HistorySlot::Previous);
+
+    const auto* view = context.viewConstants();
+    const auto* shared = context.historyResources();
+    const CloudFroxelHistoryContent content{
+        raster.sceneIdentity,
+        (shared ? *shared : context.graphHistoryResources()).geometryReprojectionInvalidationRevision(),
+        environment.atmosphereRevision,
+        view ? view->frame[3] : 0u,
+        p.viewRaySampleMaxCount,
+        p.shadowViewRaySampleMaxCount,
+        p.shadowMask,
+        useCoopVec ? 1u : 2u,
+        static_cast<uint32_t>(activeProfile),
+        p.neuralShadingScales[0],
+        p.neuralShadingScales[1],
+        p.neuralShadingScales[2],
+        p.farShadowCache.index != UINT32_MAX,
+        environment.weather,
+        environment.authoredCelestial,
+        environment.time,
+        environment.astronomy,
+    };
+    const bool elapsedRewind = environment.elapsedSeconds < froxelPreviousElapsedSeconds_;
+    bool reuseFroxelHistory = froxelLastContent_ == content &&
+        !elapsedRewind &&
+        (!view || view->frame[1] != 0u) &&
+        !properties().value("benchmarkDisableHistory", false) &&
+        prevHist.valid && prevHist.writtenFrameIndex + 1 == context.frameIndex() &&
+        prevRange.valid && prevRange.writtenFrameIndex + 1 == context.frameIndex() &&
+        prevOcc.valid && prevOcc.writtenFrameIndex + 1 == context.frameIndex();
+
+    const float currScale = computeFroxelRadianceScale(atmosphere);
+    const float invCurrScale = (currScale > 0.0f && std::isfinite(currScale)) ? (1.0f / currScale) : 1.0f;
+    float historyRescale = 1.0f;
+    if (reuseFroxelHistory) {
+        if (froxelPreviousRadianceScale_ > 0.0f && std::isfinite(froxelPreviousRadianceScale_)) {
+            historyRescale = currScale / froxelPreviousRadianceScale_;
+            if (!std::isfinite(historyRescale) || historyRescale < 1e-4f || historyRescale > 1e4f) {
+                reuseFroxelHistory = false;
+                historyRescale = 1.0f;
+            }
+        } else {
+            reuseFroxelHistory = false;
+            historyRescale = 1.0f;
+        }
+    }
+
+    const uint32_t sampleIdx = (froxelFrameId_ % 16u) + 1u;
+    const CloudViewFloat4 jitterAndAlpha = reuseFroxelHistory
+        ? CloudViewFloat4{haltonSequence(sampleIdx, 2u), haltonSequence(sampleIdx, 3u),
+            haltonSequence(sampleIdx, 5u), 0.20f}
+        : CloudViewFloat4{0.5f, 0.5f, 0.5f, 1.0f};
+    CloudViewFloat4 windDeltaMeters{0.0f, 0.0f, 0.0f, 0.0f};
+    if (reuseFroxelHistory && environment.weather.windSpeed > 0.0f) {
+        const double dt = environment.elapsedSeconds - froxelPreviousElapsedSeconds_;
+        const auto wind = environment::normalizedWeatherWindDirection(environment.weather);
+        const double distMeters = dt * double(environment.weather.windSpeed);
+        windDeltaMeters = {
+            static_cast<float>(distMeters * double(wind.x)),
+            0.0f,
+            static_cast<float>(distMeters * double(wind.y)),
+            0.0f,
+        };
+    }
+
+    const GPUSamplerHandle linearClamp = writer.samplerHandle({});
+    CloudFroxelParams fp{};
+    fp.camera = p.camera;
+    fp.previousCamera = reuseFroxelHistory ? froxelPreviousCamera_ : p.camera;
+    fp.gridDimsAndSteps = {kCloudFroxelWidth, kCloudFroxelHeight, kCloudFroxelDepth, p.viewRaySampleMaxCount};
+    fp.jitterAndAlpha = jitterAndAlpha;
+    fp.windDeltaMeters = windDeltaMeters;
+    fp.radianceScales = {currScale, invCurrScale, historyRescale, 0.0f};
+    fp.farShadowGridMinKm = p.farShadowGridMinKm;
+    fp.farShadowGridInvExtentKm = p.farShadowGridInvExtentKm;
+    fp.neuralWeightOffsets0 = p.neuralWeightOffsets0;
+    fp.neuralWeightOffsets1 = p.neuralWeightOffsets1;
+    fp.neuralBiasOffsets0 = p.neuralBiasOffsets0;
+    fp.neuralBiasOffsets1 = p.neuralBiasOffsets1;
+    fp.neuralPhaseWeightsAlbedo = p.neuralPhaseWeightsAlbedo;
+    fp.neuralPhaseGAndCap = p.neuralPhaseGAndCap;
+    fp.neuralShadingScales = p.neuralShadingScales;
+    fp.atmosphereParameters = p.atmosphereParameters;
+    fp.worldShadowFaces = p.worldShadowFaces;
+    fp.shadowMask = p.shadowMask;
+    fp.shadowViewRaySampleMaxCount = p.shadowViewRaySampleMaxCount;
+    fp.neuralWeightBuffer = p.neuralWeightBuffer;
+    fp.neuralEnvLutTexture = p.neuralEnvLutTexture;
+    fp.farShadowCache = p.farShadowCache;
+    fp.linearClampSampler = linearClamp;
+    fp.froxelRange = writer.sampledImageHandle(currRange.view);
+    fp.writeFroxelRange = writer.storageImageHandle(currRange.view);
+    fp.prevFroxelRange = reuseFroxelHistory ? writer.sampledImageHandle(prevRange.view) : CloudViewDepthPairIn{};
+    fp.froxelRawOcc = writer.sampledImageHandle(froxelRawOccView_.get());
+    fp.writeFroxelRawOcc = writer.storageImageHandle(froxelRawOccView_.get());
+    fp.froxelDilatedOcc = writer.sampledImageHandle(currOcc.view);
+    fp.writeFroxelDilatedOcc = writer.storageImageHandle(currOcc.view);
+    fp.prevFroxelDilatedOcc = reuseFroxelHistory ? writer.sampledImageHandle(prevOcc.view) : CloudViewOccIn{};
+    fp.activeFroxels = writer.buffer(froxelActiveBuffer_.get());
+    fp.froxelIndirectArgs = writer.buffer(froxelIndirectArgsBuffer_.get());
+    fp.froxelRaw = writer.sampledImageHandle(froxelRawView_.get());
+    fp.writeFroxelRaw = writer.storageImageHandle(froxelRawView_.get());
+    fp.prevFroxelHistory = reuseFroxelHistory ? writer.sampledImageHandle(prevHist.view) : CloudViewVoxelIn{};
+    fp.writeFroxelHistory = writer.storageImageHandle(currHist.view);
+    fp.froxelHistoryValid = reuseFroxelHistory ? 1u : 0u;
+    fp.froxelFlags = 0u;
+
+    auto froxelPacket = writer.encode(fp, kCloudFroxelABI);
+    if (!froxelPacket) { return makeError(froxelPacket.error()); }
+
+    work.imports.push_back({kFroxelHistory, currHist.texture, currHist.view, currHist.state, ResourceState::ShaderRead});
+    work.imports.push_back({kFroxelRange, currRange.texture, currRange.view, currRange.state, ResourceState::ShaderRead});
+    work.imports.push_back({kFroxelDilatedOcc, currOcc.texture, currOcc.view, currOcc.state, ResourceState::ShaderRead});
+    if (reuseFroxelHistory) {
+        work.imports.push_back({kPrevFroxelHistory, prevHist.texture, prevHist.view, prevHist.state, ResourceState::ShaderRead});
+        work.imports.push_back({kPrevFroxelRange, prevRange.texture, prevRange.view, prevRange.state, ResourceState::ShaderRead});
+        work.imports.push_back({kPrevFroxelDilatedOcc, prevOcc.texture, prevOcc.view, prevOcc.state, ResourceState::ShaderRead});
+    }
+    work.imports.push_back({kFroxelRaw, froxelRawTexture_.get(), froxelRawView_.get(),
+        ResourceState::Undefined, ResourceState::Undefined});
+    work.imports.push_back({kFroxelRawOcc, froxelRawOccTexture_.get(), froxelRawOccView_.get(),
+        ResourceState::Undefined, ResourceState::Undefined});
+    work.bufferImports.push_back({kFroxelActiveBuffer, *activeSlice, Access::BufferStorageReadWrite});
+    work.bufferImports.push_back({kFroxelIndirectArgs, *indirectFullSlice, Access::BufferStorageReadWrite});
+
+    static constexpr StageUse f0aUses[]{
+        {kFroxelRange, Access::TextureStorageWrite},
+        {kFroxelRawOcc, Access::TextureStorageWrite},
+        {kFroxelActiveBuffer, Access::BufferStorageWrite},
+        {kFroxelIndirectArgs, Access::BufferStorageWrite},
+    };
+    static constexpr StageUse f0bUses[]{
+        {kFroxelRange, Access::TextureSampleRead},
+        {kFroxelRawOcc, Access::TextureSampleRead},
+        {kFroxelDilatedOcc, Access::TextureStorageWrite},
+        {kFroxelActiveBuffer, Access::BufferStorageReadWrite},
+        {kFroxelIndirectArgs, Access::BufferStorageReadWrite},
+    };
+    auto& f1Uses = work.dynamicStageUses.emplace_back(std::vector<StageUse>{
+        {kFroxelIndirectArgs, Access::BufferIndirectRead},
+        {kFroxelActiveBuffer, Access::BufferStorageRead},
+        {kFroxelRange, Access::TextureSampleRead},
+        {kFroxelRaw, Access::TextureStorageWrite},
+    });
+    if (usesLocalEnvLut) { f1Uses.push_back({kNeuralEnvLut, Access::TextureSampleRead}); }
+    if (p.farShadowCache.index != UINT32_MAX) { f1Uses.push_back({kFarShadowVoxels, Access::TextureSampleRead}); }
+    if (context.inputBuffer("worldShadowFaces").valid()) { f1Uses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
+
+    auto& f2Uses = work.dynamicStageUses.emplace_back(std::vector<StageUse>{
+        {kFroxelRaw, Access::TextureSampleRead},
+        {kFroxelRange, Access::TextureSampleRead},
+        {kFroxelDilatedOcc, Access::TextureSampleRead},
+        {kFroxelHistory, Access::TextureStorageWrite},
+    });
+    if (reuseFroxelHistory) {
+        f2Uses.push_back({kPrevFroxelHistory, Access::TextureSampleRead});
+        f2Uses.push_back({kPrevFroxelRange, Access::TextureSampleRead});
+        f2Uses.push_back({kPrevFroxelDilatedOcc, Access::TextureSampleRead});
+    }
+
+    const EncodedParameters packetValue = *froxelPacket;
+    const BufferSlice indirectSliceValue = *indirectDispatchSlice;
+    work.stages.push_back({"Cloud froxel range and occupancy", f0aUses,
+        [this, packetValue](CommandBuffer& cmd) {
+            return froxelRangeOccKernel_.dispatch(cmd, packetValue, kCloudFroxelWidth, kCloudFroxelHeight, 1u);
+        }});
+    work.stages.push_back({"Cloud froxel dilate and compact", f0bUses,
+        [this, packetValue](CommandBuffer& cmd) {
+            return froxelCompactKernel_.dispatch(cmd, packetValue,
+                (kCloudFroxelWidth + 7u) / 8u, (kCloudFroxelHeight + 7u) / 8u, 1u);
+        }});
+    work.stages.push_back({"Cloud froxel neural shading", f1Uses,
+        [shadeKernelPtr, packetValue, indirectSliceValue](CommandBuffer& cmd) {
+            return shadeKernelPtr->dispatchIndirect(cmd, packetValue, indirectSliceValue);
+        }});
+    work.stages.push_back({"Cloud froxel temporal filter", f2Uses,
+        [this, packetValue](CommandBuffer& cmd) {
+            return froxelTemporalKernel_.dispatch(cmd, packetValue,
+                (kCloudFroxelWidth + 3u) / 4u, (kCloudFroxelHeight + 3u) / 4u, (kCloudFroxelDepth + 3u) / 4u);
+        }});
+
+    p.shadingMode = kCloudShadingFroxel;
+    p.froxelHistory = writer.sampledImageHandle(currHist.view);
+    p.froxelRange = writer.sampledImageHandle(currRange.view);
+    p.froxelSampler = linearClamp;
+    p.froxelInvRadianceScale = invCurrScale;
+    p.froxelGridDims = {kCloudFroxelWidth, kCloudFroxelHeight, kCloudFroxelDepth, 0u};
+
+    work.froxelWrite = CloudFroxelWrite{
+        .content = content,
+        .camera = p.camera,
+        .radianceScale = currScale,
+        .elapsedSeconds = environment.elapsedSeconds,
+        .nextFrameId = reuseFroxelHistory ? (froxelFrameId_ + 1u) : 0u,
+    };
+    return {};
+}
 
 Result<> VolumetricCloudViewPass::prepareFarShadow(RenderGraphExecutionContext& context,
     const GPUAtmosphereParameters& a, const VisibilityBufferFrameInfo& raster, CloudParams& p, ParameterWriter& writer,
@@ -1112,7 +1672,7 @@ Result<> VolumetricCloudViewPass::scheduleFarShadow(CloudFarShadowGrid& grid, co
 
 Result<> VolumetricCloudViewPass::recordStages(RenderGraphExecutionContext& context, const CloudViewStages& work)
 {
-    if (auto r = context.executeStages(work.stages, {}, work.imports); !r) { return r; }
+    if (auto r = context.executeStages(work.stages, work.bufferImports, work.imports); !r) { return r; }
     if (work.farShadowWrite) {
         auto submission = std::make_shared<SubmissionTransaction>([] {}, [] {});
         if (auto r = context.commandBuffer().addSubmissionTransaction(submission); !r) { return r; }
@@ -1121,6 +1681,18 @@ Result<> VolumetricCloudViewPass::recordStages(RenderGraphExecutionContext& cont
         write.grid->nextPhase = write.nextPhase;
         write.grid->lastWriteFrame = context.frameIndex();
         write.grid->build = std::move(submission);
+    }
+    if (work.froxelWrite) {
+        for (const char* name : {kFroxelHistory, kFroxelRange, kFroxelDilatedOcc}) {
+            if (auto r = froxelHistory_.publishTextureState(context.commandBuffer(), name,
+                HistorySlot::Current, ResourceState::ShaderRead, true); !r) { return r; }
+        }
+        const auto& write = *work.froxelWrite;
+        froxelLastContent_ = write.content;
+        froxelPreviousCamera_ = write.camera;
+        froxelPreviousRadianceScale_ = write.radianceScale;
+        froxelPreviousElapsedSeconds_ = write.elapsedSeconds;
+        froxelFrameId_ = write.nextFrameId;
     }
     return {};
 }
@@ -1154,7 +1726,9 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     p.traceStorageStride = adaptiveResolution ? p.historyDivisor : 1u;
     // Weather revision advances with wind and celestial revision advances with time of day.
     // Compare the authored controls so ordinary playback can reuse the last cloud image.
-    const bool neural = p.shadingMode == kCloudShadingNeural;
+    const bool useFroxel = p.shadingMode == kCloudShadingFroxel;
+    const bool neural = p.shadingMode == kCloudShadingNeural || useFroxel;
+    const uint32_t neuralEvalModeValue = useFroxel ? kCloudNeuralEvalFroxel : kCloudNeuralEvalPerSample;
     const uint32_t effectiveNeuralBackend = neural ? (useCoopVec ? 1u : 2u) : 0u;
     const uint32_t effectiveProfileValue = neural ? static_cast<uint32_t>(activeProfile) : 0u;
     const CloudHistoryContent content{raster.sceneIdentity,
@@ -1162,7 +1736,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         environment.atmosphereRevision, raster.rasterSettingsRevision, raster.lightGridViewIndex, raster.lightGridViewGeneration,
         view ? view->frame[3] : 0u, raster.width, raster.height, p.skyVisible, p.invDistanceToSampleCountMax,
         p.viewRaySampleMaxCount, p.shadowViewRaySampleMaxCount, p.historyDivisor,
-        p.shadingMode, effectiveNeuralBackend, effectiveProfileValue, p.neuralEvalFlags,
+        p.shadingMode, neuralEvalModeValue, effectiveNeuralBackend, effectiveProfileValue, p.neuralEvalFlags,
         p.neuralShadingScales[0], p.neuralShadingScales[1], p.neuralShadingScales[2],
         p.farShadowCache.index != UINT32_MAX, splitNearFar,
         environment.weather, environment.authoredCelestial,
@@ -1208,6 +1782,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     p.staticSampleCount = environment.weather.cloudDetailWorldSizeKm == 0.0f ? 2u * kCloudStaticBaseStrata : kCloudStaticBaseStrata;
     p.previousCamera = reuseHistory ? previousCamera_ : p.camera;
     auto reconstruction = p, composite = p;
+    if (splitNearFar && useFroxel) { composite.shadingMode = kCloudShadingNeural; }
     composite.skySpatialFilter = properties().value("skySpatialFilter", false);
     const auto import = [&](const char* name, const HistoryTextureRef& h) {
         work.imports.push_back({name, h.texture, h.view, h.state, ResourceState::ShaderRead});
@@ -1215,7 +1790,12 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     };
     std::vector<StageUse> traceUses{{"depth", Access::TextureSampleRead}};
     if (usesLocalEnvLut) { traceUses.push_back({kNeuralEnvLut, Access::TextureSampleRead}); }
-    if (p.farShadowCache.index != UINT32_MAX) { traceUses.push_back({kFarShadowVoxels, Access::TextureSampleRead}); }
+    if (useFroxel) {
+        traceUses.push_back({kFroxelHistory, Access::TextureSampleRead});
+        traceUses.push_back({kFroxelRange, Access::TextureSampleRead});
+    } else if (p.farShadowCache.index != UINT32_MAX) {
+        traceUses.push_back({kFarShadowVoxels, Access::TextureSampleRead});
+    }
     if (context.inputBuffer("cameraAerial").valid()) { traceUses.push_back({"cameraAerial", Access::BufferStorageRead}); }
     if (context.inputBuffer("worldShadowFaces").valid()) { traceUses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
     std::vector<StageUse> reconstructUses;
@@ -1269,6 +1849,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         .hiddenDim = activeNeuralResources ? activeNeuralResources->spec.hiddenDim : 32u,
         .hiddenLayers = activeNeuralResources ? activeNeuralResources->spec.hiddenLayerCount : 2u,
         .shellOnly = true,
+        .froxel = useFroxel,
     };
     auto traceKernelResult = acquireCloudKernel(traceOptions, kernelLog);
     if (!traceKernelResult) {
@@ -1280,6 +1861,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     if (splitNearFar) {
         auto composeOptions = traceOptions;
         composeOptions.entry = VolumetricCloudShaderEntry::SplitCompose;
+        composeOptions.froxel = false;
         auto composeKernelResult = acquireCloudKernel(composeOptions, kernelLog);
         if (!composeKernelResult) {
             spdlog::error("{}", kernelLog);
@@ -1288,18 +1870,23 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         composeKernelPtr = *composeKernelResult;
     }
 
+    const EncodedParameters tracePacketValue = *tracePacket;
+    const EncodedParameters reconstructionPacketValue = *reconstructionPacket;
+    const EncodedParameters composePacketValue = *composePacket;
+    const uint32_t composeGroupsX = (raster.width + 7u) / 8u;
+    const uint32_t composeGroupsY = (raster.height + 7u) / 8u;
     work.stages.insert(work.stages.end(), {
         {p.historyDivisor == 1u ? "Cloud half-resolution trace" : "Cloud quarter-resolution trace", traceUses,
-            [traceKernelPtr, &tracePacket, traceWidth, traceHeight](CommandBuffer& cmd) {
-                return traceKernelPtr->dispatch(cmd, *tracePacket, (traceWidth + 7u) / 8u, (traceHeight + 7u) / 8u, 1u);
+            [traceKernelPtr, tracePacketValue, traceWidth, traceHeight](CommandBuffer& cmd) {
+                return traceKernelPtr->dispatch(cmd, tracePacketValue, (traceWidth + 7u) / 8u, (traceHeight + 7u) / 8u, 1u);
             }},
         {stationary ? "Cloud static accumulation" : reuseHistory ? "Cloud temporal reconstruction" : "Cloud spatial reconstruction",
-            reconstructUses, [&](CommandBuffer& cmd) {
-                return reconstruct_.dispatch(cmd, *reconstructionPacket, (historyWidth + 7u) / 8u, (historyHeight + 7u) / 8u, 1u);
+            reconstructUses, [this, reconstructionPacketValue, historyWidth, historyHeight](CommandBuffer& cmd) {
+                return reconstruct_.dispatch(cmd, reconstructionPacketValue, (historyWidth + 7u) / 8u, (historyHeight + 7u) / 8u, 1u);
             }},
         {splitNearFar ? "Cloud near integration and composite" : "Cloud full-resolution composite", composeUses,
-            [composeKernelPtr, &composePacket, &raster](CommandBuffer& cmd) {
-                return composeKernelPtr->dispatch(cmd, *composePacket, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
+            [composeKernelPtr, composePacketValue, composeGroupsX, composeGroupsY](CommandBuffer& cmd) {
+                return composeKernelPtr->dispatch(cmd, composePacketValue, composeGroupsX, composeGroupsY, 1u);
             }},
     });
     if (auto r = recordStages(context, work); !r) { return r; }

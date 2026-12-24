@@ -1445,5 +1445,557 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(VolumetricCloudNeuralShadingTest);
 
+std::vector<float> readbackCloudDepthFrame(RHITestContext& context, RenderGraphExecutor& executor, Buffer& readback)
+{
+    const uint32_t width = executor.width();
+    const uint32_t height = executor.height();
+    const uint64_t pixelCount = uint64_t(width) * height;
+    const uint64_t bytes = pixelCount * sizeof(float);
+    auto* output = executor.outputResource("Cloud.cloudDepth");
+    if (!output || output->desc.width != width || output->desc.height != height ||
+        output->desc.format != Format::R32Sfloat) {
+        throw std::runtime_error("Unexpected Cloud.cloudDepth resource descriptor");
+    }
+    bench::GPUCommands copy(context.graphicsQueue);
+    checked(copy.initialize(context.device), "begin cloud depth readback");
+    checked(executor.transitionOutput(*copy.commands, "Cloud.cloudDepth", ResourceState::TransferSource),
+        "transition cloud depth readback");
+    checked(copy.commands->copyTextureToBuffer({
+        .texture = output->texture,
+        .buffer = checked(readback.slice({0, bytes}), "cloud depth readback slice"),
+        .width = width,
+        .height = height}), "copy cloud depth");
+    const BufferBarrierDesc host{
+        .buffer = &readback,
+        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+        .after = {PipelineStageBits::Host, AccessBits::HostRead},
+        .range = {.offset = 0, .size = bytes}};
+    checked(copy.commands->synchronize({.buffers = {&host, 1}}), "sync cloud depth readback");
+    checked(copy.submitAndWait(), "submit cloud depth readback");
+    readback.invalidate();
+    const void* data = readback.map();
+    if (!data) { throw std::runtime_error("Cannot map cloud depth readback"); }
+    std::vector<float> depth(static_cast<size_t>(pixelCount));
+    std::memcpy(depth.data(), data, static_cast<size_t>(bytes));
+    readback.unmap();
+    return depth;
+}
+
+class VolumetricCloudFroxelNeuralShadingTest final : public RHITest {
+public:
+    VolumetricCloudFroxelNeuralShadingTest()
+    {
+        name = "volumetric_cloud_froxel_neural_shading";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto& caps = context.device.capabilities();
+        if (!caps.bindlessDescriptorHeap || !caps.meshShader || !caps.taskShader || !caps.geometryShader) {
+            return RHITestResult::skip("Volumetric cloud froxel neural shading test requires --rhi-realtime");
+        }
+        try {
+            scene::SceneDocument scene;
+            if (!scene.load(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Lumen/CornellBox.metallic_scene.json")) {
+                return RHITestResult::fail(scene.lastLoadResult().error);
+            }
+            for (int node : {1, 5, 6, 7}) {
+                scene.setObjectVisible(scene.objectForNode(node).entity(), false);
+            }
+            RenderWorld world;
+            world.setScene(&scene);
+            world.setEnvironment({.enabled = true, .visible = true});
+            environment::WorldEnvironment env;
+            env.source = environment::EnvironmentSource::PhysicalAtmosphere;
+            env.sun.enabled = true;
+            env.sun.direction = float3(-0.6f, -0.8f, 0.0f);
+            env.moon.enabled = false;
+            env.weather.cloudEnabled = true;
+            env.weather.cloudCoverage = 0.85f;
+            env.weather.cloudDensity = 0.6f;
+            env.weather.cloudBaseAltitudeKm = 1.5f;
+            env.weather.cloudTopAltitudeKm = 6.0f;
+            env.weather.noiseSeed = 27;
+            if (!world.setWorldEnvironment(env)) { return RHITestResult::fail("Invalid physical cloud fixture"); }
+
+            constexpr float kDegToRad = 0.017453292519943295f;
+            RenderView view;
+            view.setRenderResolution(kWidth, kHeight);
+            ViewCamera wideSkyCamera{};
+            wideSkyCamera.orthographic = false;
+            wideSkyCamera.fovDegrees = 60.0f;
+            wideSkyCamera.farPlane = 10000.0f;
+            wideSkyCamera.eye = {0.0f, 1.0f, 0.0f};
+            wideSkyCamera.center = {0.0f, 1.0f + std::sin(30.0f * kDegToRad), -std::cos(30.0f * kDegToRad)};
+            wideSkyCamera.up = {0.0f, 1.0f, 0.0f};
+            if (!view.setCamera(wideSkyCamera)) { return RHITestResult::fail("Invalid wide-sky froxel camera"); }
+
+            RenderGraph graph;
+            graph.addNode("VisibilityBufferPass", "VBuffer", {{"initialLoad", true}, {"autoLod", false},
+                {"enableClusterRtx", false}, {"meshletNormalConeCull", false}, {"visualization", "none"}});
+            graph.addNode("VisibilityBufferDeferredPass", "Deferred", {{"outputLinear", true}, {"independentViewClouds", true}});
+            graph.addNode("VolumetricCloudViewPass", "Cloud", {
+                {"temporalReconstruction", false},
+                {"shadingMode", "Neural"},
+                {"neuralProfile", "Quality"},
+                {"neuralBackend", "Portable"},
+                {"farShadowCacheMode", "Auto"},
+                {"viewRaySampleMaxCount", 48},
+                {"staticAccumulation", false},
+                {"skySpatialFilter", false}});
+            for (const std::string pin : {"visibility", "depth", "domain", "rasterInfo"}) {
+                graph.addEdge("VBuffer." + pin, "Deferred." + pin);
+            }
+            graph.addEdge("VBuffer.depth", "Cloud.depth");
+            graph.addEdge("VBuffer.rasterInfo", "Cloud.rasterInfo");
+            graph.addEdge("Deferred.color", "Cloud.sceneColor");
+            graph.addEdge("Deferred.cameraAerial", "Cloud.cameraAerial");
+            for (auto output : kOutputs) { graph.markOutput(std::string(output)); }
+
+            HistoryResourceManager history;
+            checked(history.initialize(context.device), "initialize cloud froxel history");
+            RenderGraphExecutor executor;
+            executor.bindRenderWorld(&world);
+            executor.bindRenderView(&view);
+            executor.subsystemHost()->setFixedEnvironmentStepSeconds(0.0);
+
+            const RenderGraphCompileOptions analyticalCompileOptions{.enableDebugReadback = true};
+            const RenderGraphCompileOptions neuralCompileOptions{
+                .extraOutputs = {"Cloud.neuralEnvLut"},
+                .enableDebugReadback = true,
+            };
+            std::string log;
+            if (!executor.compile(context.device, graph, kWidth, kHeight, neuralCompileOptions, log)) {
+                return RHITestResult::fail("compile default PerSample baseline: " + log);
+            }
+
+            constexpr uint64_t kFramePixels = uint64_t(kWidth) * kHeight;
+            constexpr uint64_t kFrameReadbackBytes =
+                3u * kFramePixels * sizeof(float) * 4u + kFramePixels * sizeof(float);
+            auto frameReadback = checked(context.device.createBuffer({
+                .size = kFrameReadbackBytes,
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback}), "froxel cloud frame readback");
+            auto depthReadback = checked(context.device.createBuffer({
+                .size = kFramePixels * sizeof(float),
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback}), "froxel cloud depth readback");
+
+            constexpr std::string_view kEnvLutStage = "Build cloud neural environment LUT";
+            constexpr std::string_view kFroxelRangeOccStage = "Cloud froxel range and occupancy";
+            constexpr std::string_view kFroxelCompactStage = "Cloud froxel dilate and compact";
+            constexpr std::string_view kFroxelShadeStage = "Cloud froxel neural shading";
+            constexpr std::string_view kFroxelTemporalStage = "Cloud froxel temporal filter";
+            constexpr std::string_view kNearCompositeStage = "Cloud near integration and composite";
+            constexpr std::string_view kSpatialStage = "Cloud spatial reconstruction";
+
+            const uint32_t cloudId = graph.findNode("Cloud")->id;
+            std::vector<std::string> cloudStages;
+            const auto collectStages = [&]() {
+                auto frames = checked(executor.collectCompletedGpuExecutionStats(), "read cloud froxel stages");
+                cloudStages.clear();
+                for (const auto& frame : frames) {
+                    for (const auto& node : frame.nodes) {
+                        if (node.name != "Cloud") { continue; }
+                        for (const auto& section : node.sections) { cloudStages.emplace_back(section.name); }
+                    }
+                }
+            };
+            const auto hasStage = [&](std::string_view stage) {
+                return std::ranges::find(cloudStages, stage) != cloudStages.end();
+            };
+            const auto hasAllFroxelStages = [&]() {
+                return hasStage(kFroxelRangeOccStage) && hasStage(kFroxelCompactStage) &&
+                    hasStage(kFroxelShadeStage) && hasStage(kFroxelTemporalStage);
+            };
+            const auto hasAnyFroxelStage = [&]() {
+                return hasStage(kFroxelRangeOccStage) || hasStage(kFroxelCompactStage) ||
+                    hasStage(kFroxelShadeStage) || hasStage(kFroxelTemporalStage);
+            };
+            const auto rec709Lum = [](const std::array<float, 4>& rgb) -> double {
+                return 0.2126 * double(rgb[0]) + 0.7152 * double(rgb[1]) + 0.0722 * double(rgb[2]);
+            };
+            const auto validateFrameAndDepth = [&](const CloudFrame& frame, const std::vector<float>& depth,
+                                                   std::string_view label, uint64_t& outCloudyPixels,
+                                                   double& outMeanCloudLum, double& outMeanColorLum) {
+                outCloudyPixels = 0;
+                double sumCloudLum = 0.0;
+                double sumColorLum = 0.0;
+                for (size_t i = 0; i < frame.transmittance.size(); ++i) {
+                    const float t = frame.transmittance[i];
+                    const float d = depth[i];
+                    if (!std::isfinite(t) || t < 0.0f || t > 1.0f) {
+                        throw std::runtime_error(std::string(label) + ": invalid transmittance at pixel " +
+                            std::to_string(i));
+                    }
+                    if (!std::isfinite(d) || d < 0.0f) {
+                        throw std::runtime_error(std::string(label) + ": invalid cloudDepth at pixel " +
+                            std::to_string(i));
+                    }
+                    if (!std::isfinite(frame.scattering[i][3]) ||
+                        std::abs(frame.scattering[i][3] - (1.0f - t)) > 1e-4f) {
+                        throw std::runtime_error(std::string(label) + ": coverage mismatch at pixel " +
+                            std::to_string(i));
+                    }
+                    if (t < 0.99f && d <= 0.0f) {
+                        throw std::runtime_error(std::string(label) + ": cloudy pixel missing positive cloudDepth at " +
+                            std::to_string(i));
+                    }
+                    for (uint32_t c = 0; c < 3u; ++c) {
+                        const float s = frame.scattering[i][c];
+                        const float col = frame.color[i][c];
+                        const float bg = frame.background[i][c];
+                        const float expected = s + t * bg;
+                        if (!std::isfinite(s) || s < 0.0f || !std::isfinite(col) || col < 0.0f ||
+                            !std::isfinite(expected) ||
+                            std::abs(col - expected) > 1e-4f * std::max(std::abs(expected), 1.0f)) {
+                            throw std::runtime_error(std::string(label) + ": non-finite or composite mismatch at pixel " +
+                                std::to_string(i));
+                        }
+                    }
+                    sumColorLum += rec709Lum(frame.color[i]);
+                    if (t < 0.99f) {
+                        sumCloudLum += rec709Lum(frame.scattering[i]);
+                        ++outCloudyPixels;
+                    }
+                }
+                outMeanColorLum = sumColorLum / double(frame.transmittance.size());
+                outMeanCloudLum = outCloudyPixels > 0 ? (sumCloudLum / double(outCloudyPixels)) : 0.0;
+            };
+
+            // 1. Default neuralEvaluationMode ("PerSample") must produce zero Froxel stages.
+            const auto perSampleDay = captureCloudFrame(context, executor, history, *frameReadback, "persample-day-quality");
+            const auto perSampleDayDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (hasAnyFroxelStage() || !hasStage(kEnvLutStage)) {
+                return RHITestResult::fail("Default PerSample neural mode unexpectedly dispatched Froxel stages");
+            }
+            uint64_t perSampleCloudy = 0;
+            double perSampleCloudLum = 0.0, perSampleColorLum = 0.0;
+            validateFrameAndDepth(perSampleDay, perSampleDayDepth, "persample-day-quality",
+                perSampleCloudy, perSampleCloudLum, perSampleColorLum);
+            if (perSampleCloudy < kFramePixels / 4u || !(perSampleCloudLum > 0.0)) {
+                return RHITestResult::fail("PerSample daylight baseline had insufficient cloud coverage or zero luminance");
+            }
+
+            // 2. Neural + Froxel + Quality (4x64) on Portable and CoopVec (if supported) + parity vs PerSample.
+            if (!graph.setNodeRuntimeProperty(cloudId, "neuralEvaluationMode", "Froxel")) {
+                return RHITestResult::fail("Could not set neuralEvaluationMode=Froxel");
+            }
+            if (!executor.compile(context.device, graph, kWidth, kHeight, neuralCompileOptions, log)) {
+                return RHITestResult::fail("compile Froxel Quality Portable: " + log);
+            }
+            view.cameraCut();
+            const auto froxelPortableDay = captureCloudFrame(context, executor, history, *frameReadback, "froxel-day-portable");
+            const auto froxelPortableDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (!hasAllFroxelStages()) {
+                return RHITestResult::fail("Froxel Quality Portable did not execute all 4 Froxel stages");
+            }
+            uint64_t froxelPortableCloudy = 0;
+            double froxelPortableCloudLum = 0.0, froxelPortableColorLum = 0.0;
+            validateFrameAndDepth(froxelPortableDay, froxelPortableDepth, "froxel-day-portable",
+                froxelPortableCloudy, froxelPortableCloudLum, froxelPortableColorLum);
+            if (froxelPortableCloudy < kFramePixels / 4u || !(froxelPortableCloudLum > 0.0)) {
+                return RHITestResult::fail("Froxel Quality Portable produced insufficient clouds or zero luminance");
+            }
+            {
+                float maxTDiff = 0.0f;
+                double sumAbsColorDiff = 0.0, sumAbsCloudDiff = 0.0;
+                for (size_t i = 0; i < static_cast<size_t>(kFramePixels); ++i) {
+                    maxTDiff = std::max(maxTDiff, std::abs(froxelPortableDay.transmittance[i] - perSampleDay.transmittance[i]));
+                    sumAbsColorDiff += std::abs(rec709Lum(froxelPortableDay.color[i]) - rec709Lum(perSampleDay.color[i]));
+                    if (perSampleDay.transmittance[i] < 0.99f) {
+                        sumAbsCloudDiff += std::abs(rec709Lum(froxelPortableDay.scattering[i]) - rec709Lum(perSampleDay.scattering[i]));
+                    }
+                }
+                const double meanAbsColorDiff = sumAbsColorDiff / double(kFramePixels);
+                const double meanAbsCloudDiff = sumAbsCloudDiff / double(perSampleCloudy);
+                if (maxTDiff > 1e-4f ||
+                    std::abs(froxelPortableColorLum - perSampleColorLum) > 0.15 * perSampleColorLum ||
+                    std::abs(froxelPortableCloudLum - perSampleCloudLum) > 0.20 * perSampleCloudLum ||
+                    meanAbsColorDiff > 0.18 * perSampleColorLum ||
+                    meanAbsCloudDiff > 0.25 * perSampleCloudLum) {
+                    return RHITestResult::fail("Froxel Quality Portable diverged from PerSample 4x64: maxTDiff=" +
+                        std::to_string(maxTDiff) + " meanCloudP=" + std::to_string(perSampleCloudLum) +
+                        " meanCloudF=" + std::to_string(froxelPortableCloudLum) +
+                        " meanAbsCloudDiff=" + std::to_string(meanAbsCloudDiff));
+                }
+            }
+
+            if (caps.cooperativeVector) {
+                if (!graph.setNodeRuntimeProperty(cloudId, "neuralBackend", "CoopVec") ||
+                    !executor.syncRuntimeProperties(graph)) {
+                    return RHITestResult::fail("Could not live-switch Froxel Quality to CoopVec");
+                }
+                view.cameraCut();
+                const auto froxelCoopDay = captureCloudFrame(context, executor, history, *frameReadback, "froxel-day-coopvec");
+                const auto froxelCoopDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+                collectStages();
+                if (!hasAllFroxelStages()) {
+                    return RHITestResult::fail("Froxel Quality CoopVec did not execute all 4 Froxel stages");
+                }
+                uint64_t froxelCoopCloudy = 0;
+                double froxelCoopCloudLum = 0.0, froxelCoopColorLum = 0.0;
+                validateFrameAndDepth(froxelCoopDay, froxelCoopDepth, "froxel-day-coopvec",
+                    froxelCoopCloudy, froxelCoopCloudLum, froxelCoopColorLum);
+                for (size_t i = 0; i < static_cast<size_t>(kFramePixels); ++i) {
+                    if (std::abs(froxelCoopDay.transmittance[i] - froxelPortableDay.transmittance[i]) > 1e-5f) {
+                        return RHITestResult::fail("Froxel CoopVec vs Portable transmittance mismatch at pixel " +
+                            std::to_string(i));
+                    }
+                    for (uint32_t c = 0; c < 3u; ++c) {
+                        const float a = froxelCoopDay.scattering[i][c];
+                        const float b = froxelPortableDay.scattering[i][c];
+                        const float tol = 1e-3f + 0.03f * std::max(std::abs(a), std::abs(b));
+                        if (std::abs(a - b) > tol) {
+                            return RHITestResult::fail("Froxel CoopVec vs Portable scattering parity exceeded tolerance at pixel " +
+                                std::to_string(i) + " channel " + std::to_string(c) + ": coop=" +
+                                std::to_string(a) + " portable=" + std::to_string(b));
+                        }
+                    }
+                }
+            }
+
+            // 3. Moon-only night (0.26 lux, Sun -35 deg): froxelRadianceScale must prevent FP16 night underflow.
+            if (!graph.setNodeRuntimeProperty(cloudId, "neuralBackend", "Auto") ||
+                !executor.syncRuntimeProperties(graph)) {
+                return RHITestResult::fail("Could not switch Froxel backend to Auto");
+            }
+            auto nightEnv = env;
+            nightEnv.sun.enabled = true;
+            nightEnv.sun.direction = float3(-std::cos(35.0f * kDegToRad), std::sin(35.0f * kDegToRad), 0.0f);
+            nightEnv.moon.enabled = true;
+            nightEnv.moon.direction = float3(0.0f, -1.0f, 0.0f);
+            if (!world.setWorldEnvironment(nightEnv)) { return RHITestResult::fail("Invalid night cloud fixture"); }
+            view.cameraCut();
+            const auto froxelNight = captureCloudFrame(context, executor, history, *frameReadback, "froxel-night-moon");
+            const auto froxelNightDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (!hasAllFroxelStages()) {
+                return RHITestResult::fail("Froxel moonlit night did not execute all 4 Froxel stages");
+            }
+            uint64_t froxelNightCloudy = 0;
+            double froxelNightCloudLum = 0.0, froxelNightColorLum = 0.0;
+            validateFrameAndDepth(froxelNight, froxelNightDepth, "froxel-night-moon",
+                froxelNightCloudy, froxelNightCloudLum, froxelNightColorLum);
+            if (froxelNightCloudy < kFramePixels / 4u || !(froxelNightCloudLum > 1e-10)) {
+                return RHITestResult::fail("Froxel moonlit night underflowed to zero or lacked cloud luminance: lum=" +
+                    std::to_string(froxelNightCloudLum));
+            }
+            if (!graph.setNodeRuntimeProperty(cloudId, "neuralEvaluationMode", "PerSample") ||
+                !executor.compile(context.device, graph, kWidth, kHeight, neuralCompileOptions, log)) {
+                return RHITestResult::fail("compile PerSample night comparison: " + log);
+            }
+            const auto perSampleNight = captureCloudFrame(context, executor, history, *frameReadback, "persample-night-moon");
+            const auto perSampleNightDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (hasAnyFroxelStage()) {
+                return RHITestResult::fail("PerSample night comparison unexpectedly executed Froxel stages");
+            }
+            uint64_t perSampleNightCloudy = 0;
+            double perSampleNightCloudLum = 0.0, perSampleNightColorLum = 0.0;
+            validateFrameAndDepth(perSampleNight, perSampleNightDepth, "persample-night-moon",
+                perSampleNightCloudy, perSampleNightCloudLum, perSampleNightColorLum);
+            if (!(perSampleNightCloudLum > 1e-10) ||
+                std::abs(froxelNightCloudLum - perSampleNightCloudLum) > 0.25 * perSampleNightCloudLum) {
+                return RHITestResult::fail("Froxel moonlit night cloud radiance diverged from PerSample: froxel=" +
+                    std::to_string(froxelNightCloudLum) + " perSample=" + std::to_string(perSampleNightCloudLum));
+            }
+
+            // 4. Extreme neuralMultiScatterScale = 4.0 in bright daylight: zero Inf/NaN, monotonic gain.
+            world.setWorldEnvironment(env);
+            if (!graph.setNodeRuntimeProperty(cloudId, "neuralEvaluationMode", "Froxel") ||
+                !executor.compile(context.device, graph, kWidth, kHeight, neuralCompileOptions, log)) {
+                return RHITestResult::fail("recompile Froxel for extreme scale test: " + log);
+            }
+            view.cameraCut();
+            const auto froxelScale1 = captureCloudFrame(context, executor, history, *frameReadback, "froxel-scale-1");
+            const auto froxelScale1Depth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            uint64_t scale1Cloudy = 0;
+            double scale1CloudLum = 0.0, scale1ColorLum = 0.0;
+            validateFrameAndDepth(froxelScale1, froxelScale1Depth, "froxel-scale-1",
+                scale1Cloudy, scale1CloudLum, scale1ColorLum);
+            if (!graph.setNodeRuntimeProperty(cloudId, "neuralMultiScatterScale", 4.0f) ||
+                !executor.syncRuntimeProperties(graph)) {
+                return RHITestResult::fail("Could not set neuralMultiScatterScale=4.0");
+            }
+            const auto froxelScale4 = captureCloudFrame(context, executor, history, *frameReadback, "froxel-scale-4");
+            const auto froxelScale4Depth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (!hasAllFroxelStages()) {
+                return RHITestResult::fail("Froxel scale=4.0 did not execute all 4 Froxel stages");
+            }
+            uint64_t scale4Cloudy = 0;
+            double scale4CloudLum = 0.0, scale4ColorLum = 0.0;
+            validateFrameAndDepth(froxelScale4, froxelScale4Depth, "froxel-scale-4",
+                scale4Cloudy, scale4CloudLum, scale4ColorLum);
+            if (!(scale4CloudLum > scale1CloudLum * 1.15)) {
+                return RHITestResult::fail("Froxel neuralMultiScatterScale=4.0 did not increase cloud radiance cleanly");
+            }
+            if (!graph.setNodeRuntimeProperty(cloudId, "neuralMultiScatterScale", 1.0f) ||
+                !executor.syncRuntimeProperties(graph)) {
+                return RHITestResult::fail("Could not restore neuralMultiScatterScale=1.0");
+            }
+
+            // 5. VoxelCloud + neuralEvaluationMode="Froxel" seamlessly falls back to PerSample without Froxel stages.
+            auto voxelEnv = env;
+            voxelEnv.weather.voxelCloud = environment::VoxelCloudBounds{
+                {-1200.0f, 1550.0f, -1200.0f}, {1200.0f, 2650.0f, 1200.0f}};
+            if (!world.setWorldEnvironment(voxelEnv)) { return RHITestResult::fail("Invalid VoxelCloud fixture"); }
+            const auto voxelFallback = captureCloudFrame(context, executor, history, *frameReadback, "froxel-voxel-fallback");
+            const auto voxelFallbackDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (hasAnyFroxelStage()) {
+                return RHITestResult::fail("VoxelCloud with neuralEvaluationMode=Froxel unexpectedly ran Froxel stages");
+            }
+            uint64_t voxelCloudy = 0;
+            double voxelCloudLum = 0.0, voxelColorLum = 0.0;
+            validateFrameAndDepth(voxelFallback, voxelFallbackDepth, "froxel-voxel-fallback",
+                voxelCloudy, voxelCloudLum, voxelColorLum);
+            world.setWorldEnvironment(env);
+
+            // 6. splitNearFarIntegration = true + Froxel runs cleanly (Froxel far >= 500 m + PerSample near < 500 m).
+            if (!graph.setNodeRuntimeProperties(cloudId, RenderGraphProperties{
+                    {"temporalReconstruction", true},
+                    {"splitNearFarIntegration", true},
+                    {"shadingMode", "Neural"},
+                    {"neuralEvaluationMode", "Froxel"},
+                    {"neuralProfile", "Quality"},
+                    {"neuralBackend", "Auto"},
+                    {"farShadowCacheMode", "Auto"},
+                    {"viewRaySampleMaxCount", 48},
+                    {"staticAccumulation", false},
+                    {"skySpatialFilter", false}})) {
+                return RHITestResult::fail("Could not configure splitNearFarIntegration + Froxel");
+            }
+            if (!executor.compile(context.device, graph, kWidth, kHeight, neuralCompileOptions, log)) {
+                return RHITestResult::fail("compile splitNearFarIntegration + Froxel: " + log);
+            }
+            ViewCamera insideCloudCam = wideSkyCamera;
+            insideCloudCam.eye = {0.0f, 1800.0f, 0.0f};
+            insideCloudCam.center = {0.0f, 1801.0f, -1.0f};
+            if (!view.setCamera(insideCloudCam)) { return RHITestResult::fail("Invalid inside-cloud split camera"); }
+            view.cameraCut();
+            for (uint32_t frame = 0; frame < 2u; ++frame) {
+                const auto splitFrame = captureCloudFrame(context, executor, history, *frameReadback,
+                    "froxel-split-" + std::to_string(frame));
+                const auto splitDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+                collectStages();
+                if (!hasAllFroxelStages() || !hasStage(kNearCompositeStage)) {
+                    return RHITestResult::fail("splitNearFarIntegration + Froxel missing Froxel or near-composite stages");
+                }
+                uint64_t splitCloudy = 0;
+                double splitCloudLum = 0.0, splitColorLum = 0.0;
+                validateFrameAndDepth(splitFrame, splitDepth, "froxel-split",
+                    splitCloudy, splitCloudLum, splitColorLum);
+                if (splitCloudy == 0 || !(splitCloudLum > 0.0)) {
+                    return RHITestResult::fail("splitNearFarIntegration + Froxel produced empty or zero-luminance cloud");
+                }
+            }
+
+            // 7. Multi-frame dynamic wind (10 m/s) + camera pan exercises Stage F2 temporal reprojection,
+            // followed by live toggling Froxel -> PerSample -> Analytical -> Froxel.
+            if (!graph.setNodeRuntimeProperty(cloudId, "splitNearFarIntegration", false) ||
+                !executor.compile(context.device, graph, kWidth, kHeight, neuralCompileOptions, log)) {
+                return RHITestResult::fail("recompile Froxel temporal wind+pan: " + log);
+            }
+            auto windyEnv = env;
+            windyEnv.weather.windSpeed = 10.0f;
+            world.setWorldEnvironment(windyEnv);
+            world.setEnvironmentElapsedSeconds(0.0);
+            if (!view.setCamera(wideSkyCamera)) { return RHITestResult::fail("Restore wide-sky camera"); }
+            view.cameraCut();
+
+            double firstPanLum = 0.0;
+            for (uint32_t frame = 0; frame < 6u; ++frame) {
+                world.setEnvironmentElapsedSeconds(0.1 * double(frame));
+                const float yawRad = float(frame) * 1.5f * kDegToRad;
+                ViewCamera panCam = wideSkyCamera;
+                const float horiz = std::cos(30.0f * kDegToRad);
+                panCam.center = {
+                    std::sin(yawRad) * horiz,
+                    1.0f + std::sin(30.0f * kDegToRad),
+                    -std::cos(yawRad) * horiz,
+                };
+                if (!view.setCamera(panCam)) { return RHITestResult::fail("Invalid camera pan step"); }
+                const auto panFrame = captureCloudFrame(context, executor, history, *frameReadback,
+                    "froxel-wind-pan-" + std::to_string(frame));
+                const auto panDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+                collectStages();
+                if (!hasAllFroxelStages()) {
+                    return RHITestResult::fail("Froxel dynamic wind+pan frame " + std::to_string(frame) +
+                        " missing Froxel stages");
+                }
+                uint64_t panCloudy = 0;
+                double panCloudLum = 0.0, panColorLum = 0.0;
+                validateFrameAndDepth(panFrame, panDepth, "froxel-wind-pan",
+                    panCloudy, panCloudLum, panColorLum);
+                if (panCloudy < kFramePixels / 4u || !(panCloudLum > 0.0)) {
+                    return RHITestResult::fail("Froxel dynamic wind+pan frame " + std::to_string(frame) +
+                        " lost cloud coverage or luminance");
+                }
+                if (frame == 0u) {
+                    firstPanLum = panCloudLum;
+                } else if (panCloudLum < 0.4 * firstPanLum || panCloudLum > 2.5 * firstPanLum) {
+                    return RHITestResult::fail("Froxel dynamic wind+pan luminance instability at frame " +
+                        std::to_string(frame) + ": lum=" + std::to_string(panCloudLum) +
+                        " first=" + std::to_string(firstPanLum));
+                }
+            }
+
+            // Live toggle Froxel -> PerSample -> Analytical -> Froxel.
+            if (!graph.setNodeRuntimeProperty(cloudId, "neuralEvaluationMode", "PerSample") ||
+                !executor.compile(context.device, graph, kWidth, kHeight, neuralCompileOptions, log)) {
+                return RHITestResult::fail("toggle Froxel -> PerSample: " + log);
+            }
+            const auto backPerSample = captureCloudFrame(context, executor, history, *frameReadback, "toggle-persample");
+            const auto backPerSampleDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (hasAnyFroxelStage() || !hasStage(kSpatialStage)) {
+                return RHITestResult::fail("Froxel -> PerSample toggle retained Froxel stages or skipped history reset");
+            }
+            uint64_t toggleCloudy = 0;
+            double toggleCloudLum = 0.0, toggleColorLum = 0.0;
+            validateFrameAndDepth(backPerSample, backPerSampleDepth, "toggle-persample",
+                toggleCloudy, toggleCloudLum, toggleColorLum);
+
+            if (!graph.setNodeRuntimeProperty(cloudId, "shadingMode", "Analytical") ||
+                !executor.compile(context.device, graph, kWidth, kHeight, analyticalCompileOptions, log)) {
+                return RHITestResult::fail("toggle PerSample -> Analytical: " + log);
+            }
+            const auto backAnalytical = captureCloudFrame(context, executor, history, *frameReadback, "toggle-analytical");
+            const auto backAnalyticalDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (hasAnyFroxelStage() || hasStage(kEnvLutStage)) {
+                return RHITestResult::fail("PerSample -> Analytical toggle retained Froxel or neural env LUT stages");
+            }
+            validateFrameAndDepth(backAnalytical, backAnalyticalDepth, "toggle-analytical",
+                toggleCloudy, toggleCloudLum, toggleColorLum);
+
+            if (!graph.setNodeRuntimeProperty(cloudId, "shadingMode", "Neural") ||
+                !graph.setNodeRuntimeProperty(cloudId, "neuralEvaluationMode", "Froxel") ||
+                !executor.compile(context.device, graph, kWidth, kHeight, neuralCompileOptions, log)) {
+                return RHITestResult::fail("toggle Analytical -> Froxel: " + log);
+            }
+            const auto backFroxel = captureCloudFrame(context, executor, history, *frameReadback, "toggle-back-froxel");
+            const auto backFroxelDepth = readbackCloudDepthFrame(context, executor, *depthReadback);
+            collectStages();
+            if (!hasAllFroxelStages()) {
+                return RHITestResult::fail("Analytical -> Froxel re-enable did not run all 4 Froxel stages");
+            }
+            validateFrameAndDepth(backFroxel, backFroxelDepth, "toggle-back-froxel",
+                toggleCloudy, toggleCloudLum, toggleColorLum);
+
+            return RHITestResult::pass(caps.cooperativeVector
+                ? "Verified Froxel EVNCS 4-stage indirect pipeline (4x64 Portable & CoopVec parity vs PerSample), moonlit night scaling, scale=4.0 stability, VoxelCloud fallback, split near/far, dynamic wind+pan temporal reprojection, and Froxel/PerSample/Analytical resource lifecycle"
+                : "Verified Froxel EVNCS 4-stage indirect pipeline (4x64 Portable parity vs PerSample), moonlit night scaling, scale=4.0 stability, VoxelCloud fallback, split near/far, dynamic wind+pan temporal reprojection, and Froxel/PerSample/Analytical resource lifecycle (CoopVec unsupported)");
+        } catch (const std::exception& error) { return RHITestResult::fail(error.what()); }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VolumetricCloudFroxelNeuralShadingTest);
+
 } // namespace
 } // namespace metallic::tests

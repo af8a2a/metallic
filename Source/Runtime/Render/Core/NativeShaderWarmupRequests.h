@@ -53,7 +53,10 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
             "volumetricCloudViewMain", "cloudTraceTemporalMain", "cloudTraceSplitMain",
             "cloudComposeSplitMain", "cloudFarShadowCacheMain"}) ||
         matches("Features/Environment/VolumetricCloudComposite", {"clearCloudViewMain", "cloudReconstructMain", "cloudComposeMain"}) ||
-        matches("Features/Environment/CloudNeuralEnvironmentLut", {"cloudNeuralEnvironmentLutMain"})) {
+        matches("Features/Environment/CloudNeuralEnvironmentLut", {"cloudNeuralEnvironmentLutMain"}) ||
+        matches("Features/Environment/VolumetricCloudFroxel", {
+            "cloudFroxelRangeAndOccMain", "cloudFroxelCompactMain", "cloudFroxelTemporalMain"}) ||
+        matches("Features/Environment/VolumetricCloudFroxelShade", {"cloudFroxelShadeMain"})) {
         return static_cast<uint32_t>(sizeof(GPUBufferSpan));
     }
     if (matches("Features/Environment/Transmittance", {"transmittanceMain"}) ||
