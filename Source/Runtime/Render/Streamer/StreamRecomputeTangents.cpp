@@ -12,14 +12,14 @@
 namespace metallic::render {
 namespace {
 
-uint32_t roundUpPow2(uint32_t v)
+uint32_t recomputeTangentsRoundUpPow2(uint32_t v)
 {
     uint32_t p = 1024u;
     while (p < v && p < (1u << 24u)) { p <<= 1u; }
     return p;
 }
 
-Result<> syncComputeToCompute(CommandBuffer& commands)
+Result<> recomputeTangentsSyncComputeToCompute(CommandBuffer& commands)
 {
     const MemoryBarrierDesc barrier{
         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
@@ -28,7 +28,7 @@ Result<> syncComputeToCompute(CommandBuffer& commands)
     return commands.synchronize({.memory = {&barrier, 1}});
 }
 
-Result<> syncComputeToIndirectAndCompute(CommandBuffer& commands)
+Result<> recomputeTangentsSyncComputeToIndirectAndCompute(CommandBuffer& commands)
 {
     const MemoryBarrierDesc barrier{
         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
@@ -38,7 +38,7 @@ Result<> syncComputeToIndirectAndCompute(CommandBuffer& commands)
     return commands.synchronize({.memory = {&barrier, 1}});
 }
 
-Result<> syncComputeToDeferredReaders(CommandBuffer& commands)
+Result<> recomputeTangentsSyncComputeToDeferredReaders(CommandBuffer& commands)
 {
     const MemoryBarrierDesc barrier{
         .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
@@ -104,7 +104,7 @@ Result<> StreamRecomputeTangents::initialize(
     p.registry = std::move(registry);
     p.maxClusters = std::clamp(maxClusters, 256u, 131072u);
     p.maxVertices = std::clamp(maxVertices, 16384u, 8388608u);
-    p.maxWeldHashSlots = roundUpPow2(std::clamp(maxWeldHashSlots, 4096u, 4194304u));
+    p.maxWeldHashSlots = recomputeTangentsRoundUpPow2(std::clamp(maxWeldHashSlots, 4096u, 4194304u));
 
     auto createDevBuf = [&](uint64_t bytes, uint32_t stride, BufferUsageBits extraUsage,
                             std::unique_ptr<Buffer>& outBuf, ResourceLease& outLease, const char* label) -> Result<> {
@@ -296,20 +296,20 @@ Result<> StreamRecomputeTangents::recordRecompute(
     const uint32_t resetGroups = (std::max(inputs.visibleRecordCapacity, METALLIC_STREAM_RECOMPUTE_STATE_WORDS) + 63u) / 64u;
     if (auto r = commands.bindExecution(p.resetPipeline->execution(), &push, sizeof(push)); !r) { return r; }
     if (auto r = commands.dispatch(resetGroups, 1u, 1u); !r) { return r; }
-    if (auto r = syncComputeToCompute(commands); !r) { return r; }
+    if (auto r = recomputeTangentsSyncComputeToCompute(commands); !r) { return r; }
 
     // Phase 1: Allocate normal ranges for visible skinned clusters.
     push.phase = 1u;
     const uint32_t allocGroups = (inputs.visibleRecordCapacity + 63u) / 64u;
     if (auto r = commands.bindExecution(p.allocatePipeline->execution(), &push, sizeof(push)); !r) { return r; }
     if (auto r = commands.dispatch(allocGroups, 1u, 1u); !r) { return r; }
-    if (auto r = syncComputeToCompute(commands); !r) { return r; }
+    if (auto r = recomputeTangentsSyncComputeToCompute(commands); !r) { return r; }
 
     // Phase 2: Finalize dynamic weld hash size & indirect dispatch arguments.
     push.phase = 2u;
     if (auto r = commands.bindExecution(p.finalizeArgsPipeline->execution(), &push, sizeof(push)); !r) { return r; }
     if (auto r = commands.dispatch(1u, 1u, 1u); !r) { return r; }
-    if (auto r = syncComputeToIndirectAndCompute(commands); !r) { return r; }
+    if (auto r = recomputeTangentsSyncComputeToIndirectAndCompute(commands); !r) { return r; }
 
     auto clearArgs = p.indirectArgsBuffer->slice({0u, 12u});
     auto recomputeArgs = p.indirectArgsBuffer->slice({12u, 12u});
@@ -322,19 +322,19 @@ Result<> StreamRecomputeTangents::recordRecompute(
     push.phase = 3u;
     if (auto r = commands.bindExecution(p.clearWeldHashPipeline->execution(), &push, sizeof(push)); !r) { return r; }
     if (auto r = commands.dispatchIndirect(*clearArgs); !r) { return r; }
-    if (auto r = syncComputeToCompute(commands); !r) { return r; }
+    if (auto r = recomputeTangentsSyncComputeToCompute(commands); !r) { return r; }
 
     // Phase 4: Recompute per-cluster angle-weighted face normals & insert boundary welds (Indirect).
     push.phase = 4u;
     if (auto r = commands.bindExecution(p.recomputeClusterPipeline->execution(), &push, sizeof(push)); !r) { return r; }
     if (auto r = commands.dispatchIndirect(*recomputeArgs); !r) { return r; }
-    if (auto r = syncComputeToCompute(commands); !r) { return r; }
+    if (auto r = recomputeTangentsSyncComputeToCompute(commands); !r) { return r; }
 
     // Phase 5: Resolve pending welded boundary vertices (Indirect).
     push.phase = 5u;
     if (auto r = commands.bindExecution(p.resolvePipeline->execution(), &push, sizeof(push)); !r) { return r; }
     if (auto r = commands.dispatchIndirect(*resolveArgs); !r) { return r; }
-    if (auto r = syncComputeToDeferredReaders(commands); !r) { return r; }
+    if (auto r = recomputeTangentsSyncComputeToDeferredReaders(commands); !r) { return r; }
 
     return {};
 }
