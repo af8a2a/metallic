@@ -63,7 +63,40 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
     add("Features/Environment/AerialPerspectiveCache", {"aerialPerspectiveCacheMain"});
     add("Features/Environment/CloudShadow", {"cloudShadowMain"});
     add("Features/Environment/CloudLightingLut", {"cloudLightingLutMain"});
-    add("Features/Environment/VolumetricCloudView", {"volumetricCloudViewMain", "cloudTraceTemporalMain"});
+    add("Features/Environment/CloudNeuralEnvironmentLut", {"cloudNeuralEnvironmentLutMain"});
+    // Warm portable volumetric cloud specializations only (Analytical + Balanced 2x32 + Performance 2x16).
+    // CoopVec (spvCooperativeVectorNV) and Quality (4x64) compile on demand so builtin warmup stays portable.
+    requests.push_back(makeVolumetricCloudShaderRequest({
+        .entry = VolumetricCloudShaderEntry::FullResolution,
+        .neural = false,
+        .shellOnly = false,
+    }));
+    requests.push_back(makeVolumetricCloudShaderRequest({
+        .entry = VolumetricCloudShaderEntry::TemporalTrace,
+        .neural = false,
+    }));
+    requests.push_back(makeVolumetricCloudShaderRequest({
+        .entry = VolumetricCloudShaderEntry::FullResolution,
+        .neural = true,
+        .coopVec = false,
+        .hiddenDim = 32u,
+        .hiddenLayers = 2u,
+        .shellOnly = false,
+    }));
+    requests.push_back(makeVolumetricCloudShaderRequest({
+        .entry = VolumetricCloudShaderEntry::TemporalTrace,
+        .neural = true,
+        .coopVec = false,
+        .hiddenDim = 32u,
+        .hiddenLayers = 2u,
+    }));
+    requests.push_back(makeVolumetricCloudShaderRequest({
+        .entry = VolumetricCloudShaderEntry::TemporalTrace,
+        .neural = true,
+        .coopVec = false,
+        .hiddenDim = 16u,
+        .hiddenLayers = 2u,
+    }));
     add("Features/Environment/VolumetricCloudComposite", {"clearCloudViewMain", "cloudReconstructMain", "cloudComposeMain"});
     add("Features/GPUDriven/GPUDrivenCulling", {"gpuDrivenPreviewResetMain", "gpuDrivenPreviewInstanceCullMain", "gpuDrivenPreviewHzbMain"});
     add("Features/GPUDriven/GPUDrivenStreamWorkload", {"streamWorkloadResetMain", "streamWorkloadMain"});

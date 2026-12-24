@@ -1,4 +1,5 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassInternal.h"
+#include "Runtime/Render/Environment/CloudNeuralResources.h"
 #include "Runtime/Render/Material/RectLightLTCData.h"
 
 namespace metallic::render::builtin_pass {
@@ -1771,9 +1772,42 @@ Result<> ScenePathTracePass::dispatchCameraAtmosphere(CommandBuffer& commands, c
     p.worldShadowFaces = faces ? writer.buffer(faces).index : UINT32_MAX;
     const uint32_t flags = mask | (separateViewClouds ? kAtmosphereSeparateViewClouds : 0u);
     using Atmosphere = AtmosphereResourcesGPU;
+    ComputeKernel neuralSkyKernel;
+    const ComputeKernel* activeSkyKernel = &shadowedSkyKernel_;
     if (sky) {
         p.dimensions = {Atmosphere::kSkyViewWidth, Atmosphere::kSkyViewHeight, 1u, flags};
         p.output = writer.storageImage(sky);
+        if (!separateViewClouds && environment.cloudNeuralEnvLutView != nullptr) {
+            std::string neuralLog;
+            const auto profile = static_cast<CloudNeuralProfile>(std::min(environment.cloudNeuralProfile, 2u));
+            auto neural = cloudNeuralResources(*device_, **registry, profile, neuralLog);
+            if (!neural) {
+                spdlog::error("[ScenePathTracePass] Cloud neural resources for shadowed SkyView: {}", neuralLog);
+                return makeError(neural.error());
+            }
+            const bool useCoopVec = device_->capabilities().cooperativeVector &&
+                (*neural)->coopVec.valid() && (*neural)->coopVecBindingsBuffer != nullptr &&
+                (*neural)->coopVecBindingsLease.valid();
+            const auto& backend = useCoopVec ? (*neural)->coopVec : (*neural)->portable;
+            const auto& bindingsLease = useCoopVec ? (*neural)->coopVecBindingsLease : (*neural)->portableBindingsLease;
+            if (!backend.valid() || !bindingsLease.valid()) {
+                spdlog::error("[ScenePathTracePass] Cloud neural bindings unavailable for shadowed SkyView");
+                return makeError(Error::Failure);
+            }
+            auto kernelResult = atmosphereNeuralSkyViewKernel(*device_, true,
+                (*neural)->spec.hiddenDim, (*neural)->spec.hiddenLayerCount, useCoopVec, neuralLog);
+            if (!kernelResult) {
+                spdlog::error("[ScenePathTracePass] Neural shadowed SkyView kernel: {}", neuralLog);
+                return makeError(kernelResult.error());
+            }
+            neuralSkyKernel = std::move(*kernelResult);
+            activeSkyKernel = &neuralSkyKernel;
+            writer.retain(std::const_pointer_cast<CloudNeuralResources>(*neural));
+            if (auto r = writer.use(backend.lease); !r) { return r; }
+            if (auto r = writer.use(bindingsLease); !r) { return r; }
+            p.cloudNeuralEnvLut = writer.sampledImage(environment.cloudNeuralEnvLutView);
+            p.cloudNeuralBindings = bindingsLease.shaderIndex();
+        }
     } else {
         p.dimensions = {Atmosphere::kAerialSize, Atmosphere::kAerialSize, Atmosphere::kAerialSize, flags};
         p.aerial = writer.bufferSpan(aerial, 16, 16);
@@ -1781,8 +1815,9 @@ Result<> ScenePathTracePass::dispatchCameraAtmosphere(CommandBuffer& commands, c
     }
     auto packet = writer.encode(p, kAtmospherePrecomputeABI, ParameterTransport::InlinePush);
     if (!packet) { return makeError(packet.error()); }
-    if (indirect.valid()) { return (sky ? shadowedSkyKernel_ : shadowedAerialKernel_).dispatchIndirect(commands, *packet, indirect); }
-    return (sky ? shadowedSkyKernel_ : shadowedAerialKernel_).dispatch(commands, *packet,
+    const ComputeKernel& kernel = sky ? *activeSkyKernel : shadowedAerialKernel_;
+    if (indirect.valid()) { return kernel.dispatchIndirect(commands, *packet, indirect); }
+    return kernel.dispatch(commands, *packet,
         (p.dimensions[0] + 7u) / 8u, (p.dimensions[1] + 7u) / 8u, p.dimensions[2]);
 }
 

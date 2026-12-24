@@ -4,6 +4,7 @@
 #include "Runtime/Render/Environment/AtmosphereKernelParameters.h"
 
 #include <array>
+#include <bit>
 #include <memory>
 #include <string>
 #include <vector>
@@ -11,9 +12,25 @@
 namespace metallic::render {
 struct DebugResourceBinding;
 class AtmospherePrecomputeKernels;
+class ComputeKernel;
 
 GPUAtmosphereParameters buildGPUAtmosphereParameters(const environment::EnvironmentSnapshot& environment,
     const std::array<double, 3>& observerWorldMetres);
+inline bool atmosphereCloudNeuralEnabled(const GPUAtmosphereParameters& parameters)
+{
+    return (std::bit_cast<uint32_t>(parameters.voxelCloudMaxKm[3]) & 1u) != 0u;
+}
+inline uint32_t atmosphereCloudNeuralProfile(const GPUAtmosphereParameters& parameters)
+{
+    return (std::bit_cast<uint32_t>(parameters.voxelCloudMaxKm[3]) >> 1u) & 3u;
+}
+[[nodiscard]] Result<ComputeKernel> atmosphereNeuralSkyViewKernel(
+    Device& device,
+    bool shadowed,
+    uint32_t hiddenDim,
+    uint32_t hiddenLayerCount,
+    bool coopVec,
+    std::string& log);
 // Piecewise-linear spectral reconstruction, CIE XYZ integration, then AP1.
 // The 683 lm/W factor preserves the renderer's photometric irradiance units.
 float3 atmosphereSpectrumToWorking(const float3& spectrum);
@@ -33,6 +50,7 @@ public:
     static constexpr uint32_t kAerialSize = 32;
     static constexpr uint32_t kRadianceMipCount = 10;
     static constexpr uint32_t kCloudShadowSize = 256;
+    static constexpr uint32_t kCloudNeuralEnvLutWidth = 9;
 
     // Independent ownership handle for the two static atmosphere medium LUTs
     // (Transmittance + MultiScattering), allowing callers to retain only those
@@ -68,9 +86,11 @@ public:
     // medium LUTs. Their image owners remain retained independently of it.
     Result<> initialize(Device& device, std::string& log, const AtmosphereResourcesGPU* sharedMedium = nullptr,
         const GPUAtmosphereParameters* expectedMediumParameters = nullptr,
-        std::shared_ptr<const AtmospherePrecomputeKernels> preparedKernels = {});
+        std::shared_ptr<const AtmospherePrecomputeKernels> preparedKernels = {},
+        bool allocateCloudNeuralEnvLut = false);
     Result<> initialize(Device& device, std::string& log, const SharedMediumHandle& sharedMedium,
-        std::shared_ptr<const AtmospherePrecomputeKernels> preparedKernels = {});
+        std::shared_ptr<const AtmospherePrecomputeKernels> preparedKernels = {},
+        bool allocateCloudNeuralEnvLut = false);
     SharedMediumHandle sharedMediumHandle(const GPUAtmosphereParameters* overrideParameters = nullptr) const;
     Result<> record(CommandBuffer& commands, const environment::EnvironmentSnapshot& environment,
         const std::array<double, 3>& observerWorldMetres, std::string& log);
@@ -79,11 +99,13 @@ public:
     Texture* multiScatteringTexture() const;
     Texture* skyViewTexture() const;
     Texture* cloudShadowTexture() const;
+    Texture* cloudNeuralEnvLutTexture() const;
     TextureView* radianceView() const;
     TextureView* transmittanceView() const;
     TextureView* multiScatteringView() const;
     TextureView* skyView() const;
     TextureView* cloudShadowView() const;
+    TextureView* cloudNeuralEnvLutView() const;
     Buffer* aerialBuffer() const;
     Buffer* parametersBuffer() const;
     const GPUAtmosphereParameters& parameters() const;

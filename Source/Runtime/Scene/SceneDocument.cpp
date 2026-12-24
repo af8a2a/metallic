@@ -879,6 +879,10 @@ nlohmann::json serializeWeather(const environment::WeatherState& weather)
         value["voxelCloud"] = {{"minimumMetres", {minimum.x, minimum.y, minimum.z}},
             {"maximumMetres", {maximum.x, maximum.y, maximum.z}}};
     }
+    if (weather.cloudShadingModel != environment::CloudShadingModel::Analytical) {
+        value["cloudShadingModel"] = "Neural";
+        value["cloudNeuralProfile"] = weather.cloudNeuralProfile;
+    }
     return value;
 }
 
@@ -924,6 +928,29 @@ bool parseWeather(const nlohmann::json& value, environment::WeatherState& weathe
             return false;
         }
         weather.noiseSeed = seed.get<uint32_t>();
+    }
+    if (value.contains("cloudShadingModel")) {
+        if (!value["cloudShadingModel"].is_string()) {
+            reason = "cloudShadingModel must be a string";
+            return false;
+        }
+        const auto model = value["cloudShadingModel"].get<std::string>();
+        if (model == "Analytical") {
+            weather.cloudShadingModel = environment::CloudShadingModel::Analytical;
+        } else if (model == "Neural") {
+            weather.cloudShadingModel = environment::CloudShadingModel::Neural;
+        } else {
+            reason = "cloudShadingModel must be Analytical or Neural";
+            return false;
+        }
+    }
+    if (value.contains("cloudNeuralProfile")) {
+        const auto& profile = value["cloudNeuralProfile"];
+        if (!profile.is_number_integer() || profile.get<double>() < 0.0 || profile.get<double>() > 2.0) {
+            reason = "cloudNeuralProfile must be an integer in [0, 2]";
+            return false;
+        }
+        weather.cloudNeuralProfile = profile.get<uint32_t>();
     }
     if (const auto voxelCloud = value.find("voxelCloud"); voxelCloud != value.end()) {
         if (!voxelCloud->is_object() || !voxelCloud->contains("minimumMetres") ||

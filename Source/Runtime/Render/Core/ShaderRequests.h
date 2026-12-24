@@ -841,4 +841,46 @@ inline ShaderRequest makeVirtualShadowMapTemporalRequest()
             .entry = "vsmTemporalMain"};
 }
 
+enum class VolumetricCloudShaderEntry : uint32_t {
+    FullResolution, // volumetricCloudViewMain
+    TemporalTrace,  // cloudTraceTemporalMain
+    SplitTrace,     // cloudTraceSplitMain
+    SplitCompose,   // cloudComposeSplitMain
+};
+
+struct VolumetricCloudShaderOptions {
+    VolumetricCloudShaderEntry entry = VolumetricCloudShaderEntry::TemporalTrace;
+    bool neural = false;        // METALLIC_CLOUD_SHADING_MODE: 0=Analytical-only, 1=Neural-only
+    bool coopVec = false;       // METALLIC_CLOUD_NEURAL_COOPVEC (ignored when !neural)
+    uint32_t hiddenDim = 32u;   // METALLIC_CLOUD_NEURAL_HIDDEN_DIM (ignored when !neural)
+    uint32_t hiddenLayers = 2u; // METALLIC_CLOUD_NEURAL_HIDDEN_LAYERS (ignored when !neural)
+    bool shellOnly = true;      // METALLIC_CLOUD_SHELL_ONLY (FullResolution only; Temporal/Split are always shell-only)
+};
+
+inline ShaderRequest makeVolumetricCloudShaderRequest(const VolumetricCloudShaderOptions& options)
+{
+    ShaderRequest request;
+    request.module = "Features/Environment/VolumetricCloudView";
+    switch (options.entry) {
+    case VolumetricCloudShaderEntry::FullResolution: request.entry = "volumetricCloudViewMain"; break;
+    case VolumetricCloudShaderEntry::TemporalTrace: request.entry = "cloudTraceTemporalMain"; break;
+    case VolumetricCloudShaderEntry::SplitTrace: request.entry = "cloudTraceSplitMain"; break;
+    case VolumetricCloudShaderEntry::SplitCompose: request.entry = "cloudComposeSplitMain"; break;
+    default: throw std::invalid_argument("Unknown volumetric cloud shader entry");
+    }
+    request.defines.emplace_back("METALLIC_CLOUD_SHADING_MODE", options.neural ? "1" : "0");
+    if (options.entry == VolumetricCloudShaderEntry::FullResolution) {
+        request.defines.emplace_back("METALLIC_CLOUD_SHELL_ONLY", options.shellOnly ? "1" : "0");
+    }
+    if (options.neural) {
+        request.defines.emplace_back("METALLIC_CLOUD_NEURAL_COOPVEC", options.coopVec ? "1" : "0");
+        request.defines.emplace_back("METALLIC_CLOUD_NEURAL_HIDDEN_DIM", std::to_string(options.hiddenDim));
+        request.defines.emplace_back("METALLIC_CLOUD_NEURAL_HIDDEN_LAYERS", std::to_string(options.hiddenLayers));
+        if (options.coopVec) {
+            request.capabilities.emplace_back("spvCooperativeVectorNV");
+        }
+    }
+    return request;
+}
+
 } // namespace metallic::render

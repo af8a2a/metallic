@@ -52,6 +52,8 @@ struct EnvironmentLightingSnapshot {
     TextureView* skyView = nullptr;
     Buffer* aerialPerspectiveBuffer = nullptr;
     TextureView* cloudShadowView = nullptr;
+    TextureView* cloudNeuralEnvLutView = nullptr;
+    uint32_t cloudNeuralProfile = 1u;
     environment::EnvironmentSource source = environment::EnvironmentSource::HDRI;
     // A resolved provider snapshot owns its immutable publication, independently
     // of later source switches and cache eviction.

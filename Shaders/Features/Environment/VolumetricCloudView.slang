@@ -1,5 +1,17 @@
 module VolumetricCloudView;
 
+// METALLIC_CLOUD_SHADING_MODE:
+//   -1 (default): compile both Analytical and Neural paths (selected via p.shadingMode)
+//    0: Analytical-only (dead-strips NeuralCloudShading / MLP / vertical optical depth)
+//    1: Neural-only (dead-strips Analytical 3-octave shading)
+#ifndef METALLIC_CLOUD_SHADING_MODE
+#define METALLIC_CLOUD_SHADING_MODE -1
+#endif
+
+#ifndef METALLIC_CLOUD_SHELL_ONLY
+#define METALLIC_CLOUD_SHELL_ONLY 0
+#endif
+
 import ShaderCore;
 import ParameterRoot;
 import Atmosphere;
@@ -8,6 +20,9 @@ import Clouds;
 import SimpleVolumetricCloud;
 import CloudLightEnvironment;
 import VolumetricCloudLighting;
+#if METALLIC_CLOUD_SHADING_MODE != 0
+import NeuralCloudShading;
+#endif
 import VolumetricCloudViewTrace;
 import LumenProbeMath;
 import LumenScreenTrace;
@@ -22,7 +37,26 @@ __include "VolumetricCloudViewTemporal.slang";
 
 // Reference: UE 5.7.4 NvRTX VolumetricCloud.usf, DistanceFromCloudLayerEntryPoint.
 static const float kStopTracingTransmittance = 0.005f;
+static const float kStopTracingTransmittanceFast = 0.015f;
+static const float kCloudNeuralSkipTinyMsWeight = 0.003f;
 static const float kVoxelCloudViewStepMeters = 16.0f;
+
+float cloudStopTracingTransmittance(VolumetricCloudViewParams p)
+{
+#if METALLIC_CLOUD_SHADING_MODE == 0
+    return kStopTracingTransmittance;
+#else
+    bool isNeural =
+#if METALLIC_CLOUD_SHADING_MODE == 1
+        true;
+#else
+        p.shadingMode == kCloudShadingNeural;
+#endif
+    return (isNeural && (p.neuralEvalFlags & kCloudNeuralFlagEarlyOutT015) != 0u)
+        ? kStopTracingTransmittanceFast
+        : kStopTracingTransmittance;
+#endif
+}
 
 uint voxelCloudWholeSteps(float distanceMeters, uint remainingSteps)
 {
@@ -50,16 +84,83 @@ uint voxelCloudCellMergeLimit(GPUAtmosphereParameters a, float2 bodyBounds)
     return stepFraction * 3.0f <= 1.0f ? 3u : (stepFraction * 2.0f <= 1.0f ? 2u : 1u);
 }
 
-float3 cloudDirectTransmittance(VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 positionKm,
-    float3 lightDir, uint lightIndex, float3 illuminance, DirectionalAtmosphereShadow shadow, float tKm)
+#if METALLIC_CLOUD_SHADING_MODE != 1
+float3 cloudDirectTransmittance<let allowVoxelCloud : bool>(VolumetricCloudViewParams p,
+    GPUAtmosphereParameters a, float3 positionKm, float3 lightDir, uint lightIndex,
+    float3 illuminance, DirectionalAtmosphereShadow shadow, float tKm)
 {
     if (all(illuminance <= 0.0f)) { return 0.0f; }
     float opaqueShadow = shadow.visibility(tKm);
     if (opaqueShadow == 0.0f) { return 0.0f; }
-    return opaqueShadow * cloudViewShadowTransmittance(p, a, positionKm, lightDir, lightIndex);
+    return opaqueShadow * cloudViewShadowTransmittance<allowVoxelCloud>(p, a, positionKm, lightDir, lightIndex);
 }
+#endif
 
-CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegment : bool, let integratePixelArea : bool>(
+#if METALLIC_CLOUD_SHADING_MODE != 0
+// Single-loop (tauNear, tauSun) optical depths for neural shading:
+// reuses RGBA16F farShadowCache inside +-32 km (outside 500 m camera fade) and
+// optionally caches the smooth far shadow tail in registers every 4th hit outside +-32 km.
+float2 cloudViewShadowOpticalDepths<let allowVoxelCloud : bool>(
+    VolumetricCloudViewParams p, GPUAtmosphereParameters a, float3 positionKm,
+    float3 lightDir, uint lightIndex, CloudFarShadowSample farSample, bool voxelCloud,
+    bool refreshInRayFar, inout float inRayFarTau, inout bool hasInRayFarTau)
+{
+    uint sampleCount = p.shadowViewRaySampleMaxCount;
+    if (allowVoxelCloud && voxelCloud) {
+        return cloudShadowNearAndTotalOpticalDepth<true>(a, positionKm, lightDir, sampleCount);
+    }
+
+    bool canUseFsc = farSample.blend > 0.0f;
+    if (canUseFsc) {
+        float split = float(kCloudNearShadowTaps) / float(max(sampleCount, 1u));
+        float nearestT = clamp(-dot(farSample.relativeKm, lightDir),
+            kCloudShadowLengthKm * split * split, kCloudShadowLengthKm);
+        float3 nearest = farSample.relativeKm + nearestT * lightDir;
+        if (dot(nearest, nearest) < kCloudCameraFadeKm * kCloudCameraFadeKm) {
+            canUseFsc = false;
+        }
+    }
+
+    float fscFarTau = lightIndex == 0u ? farSample.sunFarTau : farSample.moonFarTau;
+    bool fullFsc = canUseFsc && (farSample.blend >= 0.999f);
+    bool useInRayCached = !fullFsc && !refreshInRayFar && hasInRayFarTau;
+    bool needFullTail = !fullFsc && !useInRayCached;
+
+    uint clampedSamples = max(sampleCount, 1u);
+    uint nearTaps = min(kCloudNearShadowTaps, clampedSamples);
+    uint endTap = needFullTail ? clampedSamples : nearTaps;
+    bool leftNearLayer = false;
+    float2 nearAndTotal = cloudShadowOpticalDepthRangeSplit(
+        a, positionKm, lightDir, clampedSamples, 0u, endTap, false, leftNearLayer);
+
+    float nearTau = nearAndTotal.x;
+    float farTau;
+    if (fullFsc) {
+        farTau = fscFarTau;
+        if (!leftNearLayer) {
+            inRayFarTau = fscFarTau;
+            hasInRayFarTau = true;
+        }
+    } else if (needFullTail) {
+        float exactFarTau = max(nearAndTotal.y - nearTau, 0.0f);
+        farTau = canUseFsc ? lerp(exactFarTau, fscFarTau, farSample.blend) : exactFarTau;
+        if (!leftNearLayer) {
+            inRayFarTau = farTau;
+            hasInRayFarTau = true;
+        }
+    } else {
+        farTau = canUseFsc ? lerp(inRayFarTau, fscFarTau, farSample.blend) : inRayFarTau;
+    }
+    float totalTau = nearTau + (leftNearLayer ? 0.0f : farTau);
+    return float2(nearTau, totalTau);
+}
+#endif
+
+CloudViewIntegral traceViewCloud<
+    let traceNearSegment : bool,
+    let traceFarSegment : bool,
+    let integratePixelArea : bool,
+    let allowVoxelCloud : bool>(
     VolumetricCloudViewParams p, GPUAtmosphereParameters a, ScreenTraceProjection camera, float3 originKm,
     float3 direction, float maximumDistanceKm, float stepNoise, DirectionalAtmosphereShadow shadow,
     float closestDepthMeters, out CloudViewIntegral closest, out float noCloudDepthKm)
@@ -75,11 +176,12 @@ CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegmen
 
     float tMin = range.x * 1000.0f;
     float tMax = tMin + min(50000.0f, (range.y - range.x) * 1000.0f);
+    float neuralChordKm = clamp((tMax - tMin) * 0.001f, 0.0f, 50.0f);
     if (traceNearSegment) { tMax = min(tMax, kCloudSplitDistanceMeters); }
     if (traceFarSegment) { tMin = max(tMin, kCloudSplitDistanceMeters); }
     noCloudDepthKm = tMax * 0.001f;
     if ((traceNearSegment || traceFarSegment) && tMax <= tMin) { return result; }
-    bool voxelCloud = !traceNearSegment && !traceFarSegment && voxelCloudEnabled(a);
+    bool voxelCloud = allowVoxelCloud && !traceNearSegment && !traceFarSegment && voxelCloudEnabled(a);
     float lengthMeters = tMax - tMin;
     uint stepCount = voxelCloud ? uint(ceil(lengthMeters / kVoxelCloudViewStepMeters)) :
         uint(max(2.0f, float(p.viewRaySampleMaxCount) * saturate(lengthMeters * p.invDistanceToSampleCountMax)));
@@ -95,7 +197,7 @@ CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegmen
     // Orthographic half extents are metres. Perspective half extents are slopes.
     float texelsPerDepth = 0.0f;
     float3 diagonalA = 0.0f, diagonalB = 0.0f;
-    if (integratePixelArea && !voxelCloudEnabled(a) && a.cloudDetailSampling.x == 0.0f) {
+    if (integratePixelArea && !(allowVoxelCloud && voxelCloudEnabled(a)) && a.cloudDetailSampling.x == 0.0f) {
         float2 pixelSize = 2.0f * camera.halfExtent / p.camera.viewport.yz;
         float3 periodKm = float3(a.cloudAdvection.yy, a.cloudShapeTransform.z);
         float3 pixelX = camera.right.xzy * pixelSize.x / periodKm;
@@ -106,42 +208,108 @@ CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegmen
         diagonalB = pixelX - pixelY;
     }
     float cosView = dot(direction, camera.forward);
-    float3 localEntryKm = voxelCloud ? voxelCloudLocalPositionKm(a, originKm) + direction * (tMin * 0.001f) : 0.0f;
-    bool accelerated = voxelCloud && p.voxelTraceMode != kVoxelCloudTraceFixed;
-    let gridHandle = ResourceHandle<Texture3D<float2>>(a.voxelCloudResources.z);
+    float3 localEntryKm = 0.0f;
+    bool accelerated = false;
     uint3 gridSize = 0u;
     float3 cellSizeKm = 0.0f;
     float3 inverseDirection = 0.0f;
     float3 forwardFace = 0.0f;
     float minCellSizeKm = 0.0f;
-    if (accelerated) {
-        resolveUniform(gridHandle).GetDimensions(gridSize.x, gridSize.y, gridSize.z);
-        cellSizeKm = (a.voxelCloudMaxKm.xyz - a.voxelCloudMinKm.xyz) / float3(gridSize);
-        inverseDirection = 1.0f / select(direction == 0.0f, float3(1.0f), direction);
-        forwardFace = select(direction > 0.0f, float3(1.0f), float3(0.0f));
-        minCellSizeKm = min(cellSizeKm.x, min(cellSizeKm.y, cellSizeKm.z));
-    }
     uint cellEndStep = 0u;
     uint cellMergeLimit = 1u;
-    float3 sunIlluminance = cloudAtmosphereLightIlluminanceOnGround(a, 0u);
-    float3 moonIlluminance = cloudAtmosphereLightIlluminanceOnGround(a, 1u);
-    float3 sunPhase = cloudPhaseOrders(dot(a.sunDirectionRadius.xyz, direction), a.cloudOptics.z);
-    float3 moonPhase = cloudPhaseOrders(dot(a.moonDirectionRadius.xyz, direction), a.cloudOptics.z);
-    float3 distantSky = cloudDistantSkyLuminance(a) * kCloudMaterialAmbientOcclusion;
+    if (allowVoxelCloud) {
+        localEntryKm = voxelCloud ? voxelCloudLocalPositionKm(a, originKm) + direction * (tMin * 0.001f) : 0.0f;
+        accelerated = voxelCloud && p.voxelTraceMode != kVoxelCloudTraceFixed;
+        if (accelerated) {
+            let gridHandle = ResourceHandle<Texture3D<float2>>(a.voxelCloudResources.z);
+            resolveUniform(gridHandle).GetDimensions(gridSize.x, gridSize.y, gridSize.z);
+            cellSizeKm = (a.voxelCloudMaxKm.xyz - a.voxelCloudMinKm.xyz) / float3(gridSize);
+            inverseDirection = 1.0f / select(direction == 0.0f, float3(1.0f), direction);
+            forwardFace = select(direction > 0.0f, float3(1.0f), float3(0.0f));
+            minCellSizeKm = min(cellSizeKm.x, min(cellSizeKm.y, cellSizeKm.z));
+        }
+    }
+
+#if METALLIC_CLOUD_SHADING_MODE == 0
+    bool neuralShading = false;
+#elif METALLIC_CLOUD_SHADING_MODE == 1
+    bool neuralShading = true;
+#else
+    bool neuralShading = p.shadingMode == kCloudShadingNeural;
+#endif
+    float stopTransmittance = cloudStopTracingTransmittance(p);
+
+#if METALLIC_CLOUD_SHADING_MODE != 1
+    float3 sunIlluminance = 0.0f;
+    float3 moonIlluminance = 0.0f;
+    float3 sunPhase = 0.0f;
+    float3 moonPhase = 0.0f;
+    float3 distantSky = 0.0f;
+    if (!neuralShading) {
+        sunIlluminance = cloudAtmosphereLightIlluminanceOnGround(a, 0u);
+        moonIlluminance = cloudAtmosphereLightIlluminanceOnGround(a, 1u);
+        sunPhase = cloudPhaseOrders(dot(a.sunDirectionRadius.xyz, direction), a.cloudOptics.z);
+        moonPhase = cloudPhaseOrders(dot(a.moonDirectionRadius.xyz, direction), a.cloudOptics.z);
+        distantSky = cloudDistantSkyLuminance(a) * kCloudMaterialAmbientOcclusion;
+    }
+#endif
+
+#if METALLIC_CLOUD_SHADING_MODE != 0
+    float3 neuralSunBase = 0.0f, neuralSunMid = 0.0f, neuralSunTop = 0.0f;
+    float3 neuralMoonBase = 0.0f, neuralMoonMid = 0.0f, neuralMoonTop = 0.0f;
+    CloudNeuralEnvRadiance neuralEnv = {};
+    bool neuralSunActive = false;
+    bool neuralMoonActive = false;
+    float neuralCloudThicknessMeters = 1.0f;
+    CloudNeuralOptics neuralOptics = makeCloudNeuralOptics(
+        p.neuralPhaseWeightsAlbedo, p.neuralPhaseGAndCap, p.neuralShadingScales);
+    bool useMsStride2 = (p.neuralEvalFlags & kCloudNeuralFlagMultiScatterStride2) != 0u;
+    bool useFarShadowStride4 = (p.neuralEvalFlags & kCloudNeuralFlagFarShadowStride4) != 0u;
+    uint neuralHitCount = 0u;
+    bool hasCachedMs = false;
+    bool hasCachedMsSecondary = false;
+    bool cachedMsPrimaryWasSun = false;
+    bool cachedMsPrimaryHadCelestial = false;
+    CloudNeuralMlpOutput cachedMsPrimary = {};
+    CloudNeuralMlpOutput cachedMsSecondary = {};
+    bool hasCachedFarTau0 = false;
+    bool hasCachedFarTau1 = false;
+    float cachedFarTau0 = 0.0f;
+    float cachedFarTau1 = 0.0f;
+    if (neuralShading) {
+        let envLut = resolveUniform(p.neuralEnvLutTexture);
+        neuralSunBase = envLut.Load(int3(0, 0, 0)).rgb;
+        neuralSunMid = envLut.Load(int3(1, 0, 0)).rgb;
+        neuralSunTop = envLut.Load(int3(2, 0, 0)).rgb;
+        neuralMoonBase = envLut.Load(int3(3, 0, 0)).rgb;
+        neuralMoonMid = envLut.Load(int3(4, 0, 0)).rgb;
+        neuralMoonTop = envLut.Load(int3(5, 0, 0)).rgb;
+        neuralEnv.zenith = envLut.Load(int3(6, 0, 0)).rgb;
+        neuralEnv.horizon = envLut.Load(int3(7, 0, 0)).rgb;
+        neuralEnv.ground = envLut.Load(int3(8, 0, 0)).rgb;
+        neuralSunActive = any(max(max(neuralSunBase, neuralSunMid), neuralSunTop) > 1e-6f);
+        neuralMoonActive = any(max(max(neuralMoonBase, neuralMoonMid), neuralMoonTop) > 1e-6f);
+        neuralCloudThicknessMeters = voxelCloud
+            ? max((a.voxelCloudMaxKm.y - a.voxelCloudMinKm.y) * 1000.0f, 1.0f)
+            : max((a.cloudLayer.y - a.cloudLayer.x) * 1000.0f, 1.0f);
+    }
+#endif
+
     var sunShadow = shadow;
     var moonShadow = shadow;
     sunShadow.selectLight(0u, direction, 0.0f);
     moonShadow.selectLight(1u, direction, 0.0f);
     [loop]
-    for (uint step = 0; step < stepCount;) {
+    for (uint step = 0; step < stepCount && result.transmittance >= stopTransmittance;) {
         uint advance = 1u;
         float segmentMeters = stepMeters;
         float sampleMeters = t;
         float sampleFromEntryMeters = 0.0f;
-        if (voxelCloud) {
+        if (allowVoxelCloud && voxelCloud) {
             float segmentStart = float(step) * stepMeters;
             if (accelerated && step < fullStepCount) {
                 if (step >= cellEndStep) {
+                    let gridHandle = ResourceHandle<Texture3D<float2>>(a.voxelCloudResources.z);
                     float3 localKm = localEntryKm + direction * (segmentStart * 0.001f);
                     int3 cell = clamp(int3(floor(localKm / cellSizeKm)), int3(0), int3(gridSize) - 1);
                     float2 bodyBounds = resolveUniform(gridHandle).Load(int4(cell, 0));
@@ -174,39 +342,187 @@ CloudViewIntegral traceViewCloud<let traceNearSegment : bool, let traceFarSegmen
         float tKm = sampleMeters * 0.001f;
         float3 positionKm = originKm + direction * tKm;
         float extinction;
-        float pixelDepth = camera.orthographic ? 0.001f : tKm * cosView;
-        float warpTexels = pixelDepth * texelsPerDepth;
-        if (voxelCloud) {
+        if (allowVoxelCloud && voxelCloud) {
             extinction = voxelCloudExtinctionLocal(a, localEntryKm + direction * (sampleFromEntryMeters * 0.001f),
                 min(segmentMeters, stepMeters) * 0.001f);
-        } else if (integratePixelArea && warpTexels > 1.0f) {
-            // Two-point Gauss quadrature on each pixel axis: +/- 1 / (2 sqrt(3)).
-            float radius = 0.288675135f * pixelDepth * smoothstep(1.0f, 2.0f, warpTexels);
-            extinction = cloudPixelExtinctionPerMeter(a, positionKm, diagonalA * radius, diagonalB * radius);
+        } else if (integratePixelArea) {
+            float pixelDepth = camera.orthographic ? 0.001f : tKm * cosView;
+            float warpTexels = pixelDepth * texelsPerDepth;
+            if (warpTexels > 1.0f) {
+                // Two-point Gauss quadrature on each pixel axis: +/- 1 / (2 sqrt(3)).
+                float radius = 0.288675135f * pixelDepth * smoothstep(1.0f, 2.0f, warpTexels);
+                extinction = cloudPixelExtinctionPerMeter(a, positionKm, diagonalA * radius, diagonalB * radius);
+            } else {
+                extinction = cloudShellExtinctionPerMeter(a, positionKm, stepMeters * 0.001f);
+            }
         } else {
-            extinction = density(a, positionKm, stepMeters * 0.001f) * a.cloudOptics.x * 0.001f;
+            extinction = cloudShellExtinctionPerMeter(a, positionKm, stepMeters * 0.001f);
         }
         if (extinction > 0.0f) {
-            float3 sunT = cloudDirectTransmittance(p, a, positionKm, a.sunDirectionRadius.xyz, 0u, sunIlluminance, sunShadow, tKm);
-            float3 moonT = cloudDirectTransmittance(p, a, positionKm, a.moonDirectionRadius.xyz, 1u, moonIlluminance, moonShadow, tKm);
-            float3 scatteringOrders = cloudScatteringOrders(a.cloudOptics.y, extinction);
-            float3 extinctionOrders = cloudExtinctionOrders(extinction);
-            float depthWeightScale = voxelCloud ? segmentMeters * (1.0f / kVoxelCloudViewStepMeters) : 1.0f;
-            [unroll]
-            for (int ms = 2; ms >= 0; --ms) {
-                float3 incident = sunT[ms] * sunIlluminance * sunPhase[ms];
-                incident += moonT[ms] * moonIlluminance * moonPhase[ms];
-                if (ms == 0) { incident += distantSky; }
-                result.integrateOrder(sampleMeters, segmentMeters, extinctionOrders[ms], incident * scatteringOrders[ms],
-                    uint(ms), depthWeightScale);
+#if METALLIC_CLOUD_SHADING_MODE != 1
+            if (!neuralShading) {
+                float3 sunT = 0.0f;
+                float3 moonT = 0.0f;
+                [loop]
+                for (uint lightIndex = 0u; lightIndex < 2u; ++lightIndex) {
+                    float3 lightDir = lightIndex == 0u ? a.sunDirectionRadius.xyz : a.moonDirectionRadius.xyz;
+                    float3 illum = lightIndex == 0u ? sunIlluminance : moonIlluminance;
+                    DirectionalAtmosphereShadow lightShadow = lightIndex == 0u ? sunShadow : moonShadow;
+                    float3 directT = cloudDirectTransmittance<allowVoxelCloud>(
+                        p, a, positionKm, lightDir, lightIndex, illum, lightShadow, tKm);
+                    if (lightIndex == 0u) { sunT = directT; } else { moonT = directT; }
+                }
+                float3 scatteringOrders = cloudScatteringOrders(a.cloudOptics.y, extinction);
+                float3 extinctionOrders = cloudExtinctionOrders(extinction);
+                float depthWeightScale = (allowVoxelCloud && voxelCloud) ? segmentMeters * (1.0f / kVoxelCloudViewStepMeters) : 1.0f;
+                [unroll]
+                for (int ms = 2; ms >= 0; --ms) {
+                    float3 incident = sunT[ms] * sunIlluminance * sunPhase[ms];
+                    incident += moonT[ms] * moonIlluminance * moonPhase[ms];
+                    if (ms == 0) { incident += distantSky; }
+                    result.integrateOrder(sampleMeters, segmentMeters, extinctionOrders[ms], incident * scatteringOrders[ms],
+                        uint(ms), depthWeightScale);
+                }
             }
+#endif
+#if METALLIC_CLOUD_SHADING_MODE != 0
+            if (neuralShading) {
+                float3 upDir = (allowVoxelCloud && voxelCloud) ? float3(0.0f, 1.0f, 0.0f) : normalize(positionKm);
+                float h = (allowVoxelCloud && voxelCloud)
+                    ? saturate((localEntryKm.y + direction.y * (sampleFromEntryMeters * 0.001f)) /
+                        max(a.voxelCloudMaxKm.y - a.voxelCloudMinKm.y, 0.001f))
+                    : saturate(cloudNormalizedHeight(a, positionKm));
+                float3 sampleSunIllum = neuralSunActive
+                    ? interpolateCloudNeuralIlluminance(neuralSunBase, neuralSunMid, neuralSunTop, h) : 0.0f;
+                float3 sampleMoonIllum = neuralMoonActive
+                    ? interpolateCloudNeuralIlluminance(neuralMoonBase, neuralMoonMid, neuralMoonTop, h) : 0.0f;
+                float sunVis = any(sampleSunIllum > 1e-6f) ? sunShadow.visibility(tKm) : 0.0f;
+                float moonVis = any(sampleMoonIllum > 1e-6f) ? moonShadow.visibility(tKm) : 0.0f;
+                bool sunContrib = sunVis > 0.0f && any(sampleSunIllum > 1e-6f);
+                bool moonContrib = moonVis > 0.0f && any(sampleMoonIllum > 1e-6f);
+                bool hasCelestial = sunContrib || moonContrib;
+                bool evaluateSecondary = sunContrib && moonContrib;
+
+                // Always compute exact primary step transmittance and weight on every occupied step.
+                float stepTransmittance = cloudNeuralTransmittance(extinction * segmentMeters);
+                float stepOpacity = 1.0f - stepTransmittance;
+                float stepWeight = result.transmittance * stepOpacity;
+
+                CloudFarShadowSample farSample = {};
+                bool outsideFadeSphere = false;
+                if (!voxelCloud && p.farShadowCache.index != 0xffffffffu) {
+                    farSample = sampleCloudFarShadowAndVerticalOpticalDepths(p, a, positionKm);
+                    outsideFadeSphere = dot(farSample.relativeKm, farSample.relativeKm) >=
+                        kCloudCameraFadeKm * kCloudCameraFadeKm;
+                }
+
+                bool primaryChanged = !hasCachedMs ||
+                    (cachedMsPrimaryWasSun != sunContrib) ||
+                    (cachedMsPrimaryHadCelestial != hasCelestial) ||
+                    (evaluateSecondary && !hasCachedMsSecondary);
+                bool refreshMs = !useMsStride2 || primaryChanged ||
+                    (((neuralHitCount & 1u) == 0u) && (stepWeight >= kCloudNeuralSkipTinyMsWeight));
+
+                // Skip uncached 4-tap vertical optical depths when reusing cached multi-scattering.
+                float2 verticalTau = 0.0f;
+                if (refreshMs) {
+                    if (farSample.blend >= 0.999f && outsideFadeSphere) {
+                        verticalTau = float2(farSample.tauUp, farSample.tauDown);
+                    } else {
+                        float2 exactVerticalTau = cloudVerticalOpticalDepths<allowVoxelCloud>(a, positionKm, upDir);
+                        verticalTau = (farSample.blend > 0.0f && outsideFadeSphere)
+                            ? lerp(exactVerticalTau, float2(farSample.tauUp, farSample.tauDown), farSample.blend)
+                            : exactVerticalTau;
+                    }
+                }
+                let weightBuffer = resolveUniform(p.neuralWeightBuffer);
+
+                // Keep a single call site for BOTH cloudViewShadowOpticalDepths and evaluateCloudNeuralMlp
+                // to minimize register pressure and SPIR-V code size across CoopVec and Portable backends.
+                uint lightPassCount = evaluateSecondary ? 2u : 1u;
+                float3 sourceRadiance = 0.0f;
+                [loop]
+                for (uint lightPass = 0u; lightPass < lightPassCount; ++lightPass) {
+                    bool isSunPass = (lightPass == 0u) ? sunContrib : false;
+                    bool isMoonPass = (lightPass == 0u) ? (!sunContrib && moonContrib) : true;
+                    bool hasLight = isSunPass || isMoonPass;
+                    uint lightIndex = isSunPass ? 0u : 1u;
+                    float3 passIllum = isSunPass ? sampleSunIllum : (isMoonPass ? sampleMoonIllum : float3(0.0f));
+                    float passVis = isSunPass ? sunVis : (isMoonPass ? moonVis : 0.0f);
+                    float3 passDir = isMoonPass ? a.moonDirectionRadius.xyz : a.sunDirectionRadius.xyz;
+
+                    float2 passTau = float2(0.0f, verticalTau.x);
+                    if (hasLight) {
+                        bool hasCachedFar = (lightIndex == 0u) ? hasCachedFarTau0 : hasCachedFarTau1;
+                        float cachedFar = (lightIndex == 0u) ? cachedFarTau0 : cachedFarTau1;
+                        bool refreshFar = !useFarShadowStride4 || !hasCachedFar || ((neuralHitCount & 3u) == 0u);
+                        passTau = cloudViewShadowOpticalDepths<allowVoxelCloud>(
+                            p, a, positionKm, passDir, lightIndex, farSample, voxelCloud,
+                            refreshFar, cachedFar, hasCachedFar);
+                        if (lightIndex == 0u) {
+                            cachedFarTau0 = cachedFar;
+                            hasCachedFarTau0 = hasCachedFar;
+                        } else {
+                            cachedFarTau1 = cachedFar;
+                            hasCachedFarTau1 = hasCachedFar;
+                        }
+                    }
+
+                    CloudNeuralMlpOutput mlpOut;
+                    float vSun;
+                    float vNear;
+                    float mu;
+                    if (refreshMs) {
+                        float features[16];
+                        float unusedStepT;
+                        buildCloudNeuralFeatures(h, passTau.y, passTau.x, verticalTau.x, verticalTau.y,
+                            neuralChordKm, neuralCloudThicknessMeters, extinction, segmentMeters,
+                            direction, passDir, upDir, features, vSun, vNear, unusedStepT);
+                        mu = features[10];
+                        mlpOut = evaluateCloudNeuralMlp(features, weightBuffer,
+                            p.neuralWeightOffsets0, p.neuralWeightOffsets1,
+                            p.neuralBiasOffsets0, p.neuralBiasOffsets1,
+                            neuralOptics);
+                        if (lightPass == 0u) {
+                            cachedMsPrimary = mlpOut;
+                            hasCachedMs = true;
+                            cachedMsPrimaryWasSun = sunContrib;
+                            cachedMsPrimaryHadCelestial = hasCelestial;
+                        } else {
+                            cachedMsSecondary = mlpOut;
+                            hasCachedMsSecondary = true;
+                        }
+                    } else {
+                        vSun = cloudNeuralTransmittance(passTau.y);
+                        vNear = cloudNeuralTransmittance(passTau.x);
+                        mu = clamp(dot(direction, passDir), -1.0f, 1.0f);
+                        mlpOut = (lightPass == 0u) ? cachedMsPrimary : cachedMsSecondary;
+                    }
+
+                    // Analytic single-scattering uses exact current-step vSun, albedo, phase, and illuminance;
+                    // multi-scattering uses current-step vNear interpolation over cached/fresh dual-head outputs.
+                    sourceRadiance += evaluateNeuralCloudCelestialInScatteringFromTransmittance(
+                        passIllum, passVis, vSun, vNear, mu,
+                        mlpOut.phiDirectMs, mlpOut.phiIndirectMs, neuralOptics);
+                    if (lightPass == 0u) {
+                        sourceRadiance += evaluateNeuralCloudEnvInScattering(
+                            neuralEnv, mlpOut.psiZenith, mlpOut.psiHorizon, mlpOut.psiGround, neuralOptics);
+                    }
+                }
+
+                result.luminance += stepWeight * sourceRadiance;
+                result.depthWeightedSum += sampleMeters * stepWeight;
+                result.depthWeightsSum += stepWeight;
+                result.transmittance *= stepTransmittance;
+                ++neuralHitCount;
+            }
+#endif
             // The near integral is the prefix of the same march, including its sample jitter.
             if (sampleMeters <= closestDepthMeters) {
                 float previousT = closest.transmittance;
                 closest = result;
                 if (sampleMeters == closestDepthMeters) { closest.transmittance = previousT; }
             }
-            if (result.transmittance < kStopTracingTransmittance) { break; }
         }
         step += advance;
         t += stepMeters;
@@ -262,15 +578,21 @@ void volumetricCloudViewMain(uint3 id : SV_DispatchThreadID)
         float stepNoise = lumenProbeBlueNoiseScalar(resolveUniform(p.blueNoise), pixel, 0u);
         CloudViewIntegral closest;
         float noCloudDepthKm;
-        CloudViewIntegral cloud = traceViewCloud<false, false, true>(p, a, camera, originKm, direction, distanceKm, stepNoise, shadow,
-            -1.0f, closest, noCloudDepthKm);
+#if METALLIC_CLOUD_SHELL_ONLY
+        static const bool kAllowFullResVoxelCloud = false;
+#else
+        static const bool kAllowFullResVoxelCloud = true;
+#endif
+        CloudViewIntegral cloud = traceViewCloud<false, false, true, kAllowFullResVoxelCloud>(
+            p, a, camera, originKm, direction, distanceKm, stepNoise, shadow, -1.0f, closest, noCloudDepthKm);
         if (cloud.depthWeightsSum > 0.0f) {
             cloudDepthMeters = cloud.representativeDepthMeters();
             AtmosphereSegment aerial = cloudAerialPerspective(p, a, originMeters, originKm, direction, cloudDepthMeters, shadow);
             // UE VolumetricCloud.usf applies AP over cloud coverage at the representative depth.
             radiance = aerial.radiance * (1.0f - cloud.transmittance) +
                 aerial.transmittance * spectralToWorking(cloud.luminance);
-            transmittance = cloud.transmittance < kStopTracingTransmittance ? 0.0f : cloud.transmittance;
+            float stopTransmittance = cloudStopTracingTransmittance(p);
+            transmittance = cloud.transmittance < stopTransmittance ? 0.0f : cloud.transmittance;
         }
     }
     float3 cloudRadiance = p.preExposedHdr != 0u ? (radiance * p.hdrPreExposure) : radiance;

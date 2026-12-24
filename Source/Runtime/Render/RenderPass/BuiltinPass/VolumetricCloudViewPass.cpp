@@ -1,5 +1,7 @@
+#include "Runtime/Render/Core/ShaderRequests.h"
 #include "Runtime/Render/Environment/AtmosphereResources.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
+#include "Runtime/Render/Environment/CloudNeuralResources.h"
 #include "Runtime/Render/Environment/VolumetricCloudViewParameters.h"
 #include "Runtime/Render/GAPI/CommandSubmission.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
@@ -12,6 +14,7 @@
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 
 #include <bit>
+#include <unordered_map>
 
 namespace metallic::render::builtin_pass {
 namespace {
@@ -22,10 +25,65 @@ constexpr char kStaticCount[] = "cloudStaticSampleCount";
 constexpr char kPreviousStaticCount[] = "previousCloudStaticSampleCount";
 constexpr char kFarShadowVoxels[] = "farShadowVoxels";
 constexpr char kFarShadowUpdate[] = "farShadowUpdate";
+constexpr char kNeuralEnvLut[] = "neuralEnvLut";
 constexpr char kDefaultVoxelTraceMode[] = "Fixed";
+constexpr char kDefaultShadingMode[] = "FollowWorld";
+constexpr char kDefaultNeuralProfile[] = "Balanced";
+constexpr char kDefaultNeuralBackend[] = "Auto";
+constexpr char kDefaultFarShadowCacheMode[] = "Auto";
+constexpr float kDefaultNeuralScale = 1.0f;
+constexpr float kMinNeuralScale = 0.0f;
+constexpr float kMaxNeuralScale = 4.0f;
 constexpr uint32_t kFarShadowUpdatePhases = 4;
 constexpr double kMaxFarShadowWindDriftMeters = 25.0;
 static_assert(kCloudFarShadowWidth % (8u * kFarShadowUpdatePhases) == 0);
+static_assert(kCloudFarShadowHeight == 32u);
+
+CloudNeuralProfile cloudNeuralProfileFromIndex(uint32_t index)
+{
+    switch (index) {
+    case 0u: return CloudNeuralProfile::Performance;
+    case 2u: return CloudNeuralProfile::Quality;
+    default: return CloudNeuralProfile::Balanced;
+    }
+}
+
+uint32_t neuralEvalFlagsForProfile(CloudNeuralProfile profile)
+{
+    switch (profile) {
+    case CloudNeuralProfile::Performance:
+        return kCloudNeuralFlagMultiScatterStride2 | kCloudNeuralFlagFarShadowStride4 | kCloudNeuralFlagEarlyOutT015;
+    case CloudNeuralProfile::Balanced:
+        return kCloudNeuralFlagMultiScatterStride2 | kCloudNeuralFlagFarShadowStride4;
+    case CloudNeuralProfile::Quality:
+        return 0u;
+    }
+    return kCloudNeuralFlagMultiScatterStride2 | kCloudNeuralFlagFarShadowStride4;
+}
+
+struct CloudKernelKey {
+    VolumetricCloudShaderEntry entry = VolumetricCloudShaderEntry::FullResolution;
+    bool neural = false;
+    bool coopVec = false;
+    uint32_t hiddenDim = 0u;
+    uint32_t hiddenLayers = 0u;
+    bool shellOnly = false;
+
+    bool operator==(const CloudKernelKey&) const = default;
+};
+
+struct CloudKernelKeyHash {
+    size_t operator()(const CloudKernelKey& key) const noexcept
+    {
+        uint64_t h = static_cast<uint64_t>(key.entry);
+        h = (h << 1) | uint64_t(key.neural);
+        h = (h << 1) | uint64_t(key.coopVec);
+        h = (h << 1) | uint64_t(key.shellOnly);
+        h = (h << 8) | uint64_t(key.hiddenDim & 0xFFu);
+        h = (h << 8) | uint64_t(key.hiddenLayers & 0xFFu);
+        return std::hash<uint64_t>{}(h);
+    }
+};
 
 // Each frame traces one of four interleaved locations in the reconstruction grid.
 struct CloudChannel {
@@ -60,6 +118,8 @@ struct CloudHistoryContent {
     float invDistanceToSampleCountMax;
     uint32_t viewRaySampleMaxCount, shadowViewRaySampleMaxCount;
     uint32_t historyDivisor;
+    uint32_t shadingMode, neuralBackend, neuralProfile, neuralEvalFlags;
+    float neuralMultiScatterScale, neuralAmbientScale, neuralGroundBounceScale;
     bool cachedFarShadow, splitNearFarIntegration;
     environment::WeatherState weather;
     std::array<environment::CelestialLight, environment::kCelestialLightCount> authoredLights;
@@ -129,14 +189,32 @@ public:
         setting.rebuildGraph = true;
         auto farResolution = runtimeBoolSetting("highResolutionFarClouds", "High-resolution distant clouds", false, true);
         farResolution.rebuildGraph = true;
-        auto shadowCache = runtimeBoolSetting("farShadowVoxelCache", "Cache distant cloud self-shadow", false, true);
-        shadowCache.rebuildGraph = true;
+        auto shadowCacheMode = runtimeEnumSetting("farShadowCacheMode", "Distant cloud self-shadow cache",
+            kDefaultFarShadowCacheMode,
+            {{"Auto (Neural only)", "Auto"}, {"Off", "Off"}, {"On", "On"}}, true, false);
         auto splitIntegration = runtimeBoolSetting("splitNearFarIntegration", "Split near and far cloud integration", false, true);
         splitIntegration.rebuildGraph = true;
+        auto shadingMode = runtimeEnumSetting("shadingMode", "Cloud shading model", kDefaultShadingMode,
+            {{"Follow world weather", "FollowWorld"}, {"Analytical (3-octave)", "Analytical"}, {"Neural (EVNCS)", "Neural"}},
+            true, true);
+        auto neuralProfile = runtimeEnumSetting("neuralProfile", "Neural shading profile", kDefaultNeuralProfile,
+            {{"Performance (2x16)", "Performance"}, {"Balanced (2x32)", "Balanced"}, {"Quality (4x64)", "Quality"}},
+            true, false);
+        auto neuralBackend = runtimeEnumSetting("neuralBackend", "Neural shading backend", kDefaultNeuralBackend,
+            {{"Auto", "Auto"}, {"Cooperative Vector (FP16)", "CoopVec"}, {"Portable (FP16)", "Portable"}}, true, false);
         return {std::move(setting),
             std::move(farResolution),
-            std::move(shadowCache),
+            std::move(shadowCacheMode),
             std::move(splitIntegration),
+            std::move(shadingMode),
+            std::move(neuralProfile),
+            std::move(neuralBackend),
+            runtimeFloatSetting("neuralMultiScatterScale", "Neural multi-scattering scale",
+                kDefaultNeuralScale, kMinNeuralScale, kMaxNeuralScale, true),
+            runtimeFloatSetting("neuralAmbientScale", "Neural sky ambient scale",
+                kDefaultNeuralScale, kMinNeuralScale, kMaxNeuralScale, true),
+            runtimeFloatSetting("neuralGroundBounceScale", "Neural ground bounce scale",
+                kDefaultNeuralScale, kMinNeuralScale, kMaxNeuralScale, true),
             runtimeBoolSetting("farShadowAmortizedUpdates", "Spread wind-driven cloud shadow updates", false, true),
             runtimeEnumSetting("voxelTraceMode", "Voxel cloud tracing", kDefaultVoxelTraceMode,
                 {{"Fixed step", "Fixed"}, {"Skip empty space", "SkipEmpty"}, {"Adaptive step", "Adaptive"}}),
@@ -196,6 +274,15 @@ public:
                 field.extentDivisor = highResolutionFarClouds() ? 2 : 4;
                 field.stageAccess(Access::TextureSampleRead).stageAccess(Access::TextureTransferWrite);
             }
+        }
+        if (explicitNeuralShading()) {
+            auto& envLut = output(kNeuralEnvLut,
+                "Altitude-resolved Sun/Moon illuminance and directional sky/ground radiance for neural cloud shading",
+                Format::RGBA32Sfloat);
+            envLut.matchOutputExtent = false;
+            envLut.width = kCloudNeuralEnvLutWidth;
+            envLut.height = 1;
+            envLut.stageAccess(Access::TextureSampleRead).stageAccess(Access::TextureTransferWrite);
         }
         return r;
     }
@@ -280,6 +367,7 @@ public:
             log = "VolumetricCloudViewPass voxelTraceMode must be Fixed, SkipEmpty, or Adaptive";
             return makeError(Error::InvalidArgument);
         }
+        if (!validateNeuralSettings(log)) { return makeError(Error::InvalidArgument); }
         const auto distance = properties().find("distanceToSampleMaxCountKm");
         if (distance != properties().end() && (!distance->is_number() || !std::isfinite(distance->get<float>()) ||
             distance->get<float>() < 0.0f)) {
@@ -288,35 +376,71 @@ public:
         }
         CloudParams sampling{};
         if (!readSampleCounts(sampling, log)) { return makeError(Error::InvalidArgument); }
+
         device_ = context.device;
-        const auto compileKernel = [&](const char* module, const char* entry, ComputeKernel& kernel) {
+        cloudKernels_.clear();
+        neuralProfileCache_ = {};
+        farShadowKernel_ = {};
+        neuralEnvLutKernel_ = {};
+
+        const auto compileComposite = [&](const char* entry, ComputeKernel& kernel) {
             return ShaderRegistry::instance().getComputeKernel(*device_,
-                {.moduleName = module, .entryPointName = entry,
+                {.moduleName = "Features/Environment/VolumetricCloudComposite", .entryPointName = entry,
                     .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
-                {.parameters = parameterAbi<VolumetricCloudViewParams>(kVolumetricCloudViewABI), .debugName = entry}, kernel, log);
+                {.parameters = parameterAbi<VolumetricCloudViewParams>(kVolumetricCloudViewABI), .debugName = entry},
+                kernel, log);
         };
-        constexpr char kCloudTraceModule[] = "Features/Environment/VolumetricCloudView";
-        constexpr char kCloudCompositeModule[] = "Features/Environment/VolumetricCloudComposite";
-        auto result = compileKernel(kCloudTraceModule, "volumetricCloudViewMain", kernel_);
-        if (!result) { return result; }
-        result = compileKernel(kCloudCompositeModule, "clearCloudViewMain", clearKernel_);
+        auto result = compileComposite("clearCloudViewMain", clearKernel_);
         if (!result) { return result; }
         if (temporalEnabled()) {
-            if (!(result = compileKernel(kCloudTraceModule, "cloudTraceTemporalMain", trace_))) { return result; }
-            if (!(result = compileKernel(kCloudCompositeModule, "cloudReconstructMain", reconstruct_))) { return result; }
-            if (!(result = compileKernel(kCloudCompositeModule, "cloudComposeMain", compose_))) { return result; }
-            if (splitNearFarEnabled()) {
-                if (!(result = compileKernel(kCloudTraceModule, "cloudTraceSplitMain", traceSplit_))) { return result; }
-                if (!(result = compileKernel(kCloudTraceModule, "cloudComposeSplitMain", composeSplit_))) { return result; }
+            if (!(result = compileComposite("cloudReconstructMain", reconstruct_))) { return result; }
+            if (!(result = compileComposite("cloudComposeMain", compose_))) { return result; }
+        }
+
+        if (explicitNeuralShading()) {
+            if (!(result = ensureNeuralEnvLutKernel(log))) { return result; }
+            auto registry = ResourceRegistry::forDevice(*device_);
+            if (!registry) { return makeError(registry.error()); }
+            const CloudNeuralProfile profile = effectiveNeuralProfile(nullptr);
+            auto neural = acquireNeuralResources(**registry, profile, log);
+            if (!neural) { return makeError(neural.error()); }
+            const bool useCoopVec = resolveNeuralCoopVec(**neural);
+            const VolumetricCloudShaderOptions baseOptions{
+                .entry = temporalEnabled() ? VolumetricCloudShaderEntry::TemporalTrace : VolumetricCloudShaderEntry::FullResolution,
+                .neural = true,
+                .coopVec = useCoopVec,
+                .hiddenDim = (*neural)->spec.hiddenDim,
+                .hiddenLayers = (*neural)->spec.hiddenLayerCount,
+                .shellOnly = true,
+            };
+            if (auto kernel = acquireCloudKernel(baseOptions, log); !kernel) { return makeError(kernel.error()); }
+            if (temporalEnabled() && splitNearFarEnabled()) {
+                auto splitTrace = baseOptions;
+                splitTrace.entry = VolumetricCloudShaderEntry::SplitTrace;
+                if (auto k = acquireCloudKernel(splitTrace, log); !k) { return makeError(k.error()); }
+                auto splitCompose = baseOptions;
+                splitCompose.entry = VolumetricCloudShaderEntry::SplitCompose;
+                if (auto k = acquireCloudKernel(splitCompose, log); !k) { return makeError(k.error()); }
+            }
+        } else {
+            const VolumetricCloudShaderOptions analyticalOptions{
+                .entry = temporalEnabled() ? VolumetricCloudShaderEntry::TemporalTrace : VolumetricCloudShaderEntry::FullResolution,
+                .neural = false,
+                .shellOnly = false,
+            };
+            if (auto kernel = acquireCloudKernel(analyticalOptions, log); !kernel) { return makeError(kernel.error()); }
+            if (temporalEnabled() && splitNearFarEnabled()) {
+                if (auto k = acquireCloudKernel({.entry = VolumetricCloudShaderEntry::SplitTrace, .neural = false}, log); !k) {
+                    return makeError(k.error());
+                }
+                if (auto k = acquireCloudKernel({.entry = VolumetricCloudShaderEntry::SplitCompose, .neural = false}, log); !k) {
+                    return makeError(k.error());
+                }
             }
         }
-        if (farShadowCacheEnabled()) {
-            result = ShaderRegistry::instance().getComputeKernel(*device_,
-                {.moduleName = "Features/Environment/VolumetricCloudView", .entryPointName = "cloudFarShadowCacheMain",
-                    .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
-                {.parameters = parameterAbi<VolumetricCloudFarShadowParams>(kVolumetricCloudFarShadowABI),
-                    .debugName = "cloudFarShadowCacheMain"}, farShadowKernel_, log);
-            if (!result) { return result; }
+
+        if (farShadowCacheEnabled(explicitNeuralShading())) {
+            if (!(result = ensureFarShadowKernel(log))) { return result; }
         }
         farShadowGrid_ = {};
         farShadowBackGrid_ = {};
@@ -330,10 +454,38 @@ public:
 
     Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
     {
-        const bool missingTrace = temporalEnabled() && (!trace_.valid() ||
-            (splitNearFarEnabled() && (!traceSplit_.valid() || !composeSplit_.valid())));
-        const bool missingCache = farShadowCacheEnabled() && !farShadowKernel_.valid();
-        return kernel_.valid() && (missingTrace || missingCache) ? compile(context, log) : Result<>{};
+        if (!validateNeuralSettings(log)) { return makeError(Error::InvalidArgument); }
+        if (!farShadowCacheEnabled(true)) {
+            farShadowGrid_ = {};
+            farShadowBackGrid_ = {};
+            farShadowElapsedSeconds_ = 0.0;
+        }
+        const bool missingComposite = temporalEnabled() && (!reconstruct_.valid() || !compose_.valid());
+        const bool missingEnvLut = explicitNeuralShading() && !neuralEnvLutKernel_.valid();
+        if (clearKernel_.valid() && (missingComposite || missingEnvLut)) {
+            return compile(context, log);
+        }
+        if (explicitNeuralShading() && device_ != nullptr) {
+            auto registry = ResourceRegistry::forDevice(*device_);
+            if (!registry) { return makeError(registry.error()); }
+            const CloudNeuralProfile profile = effectiveNeuralProfile(nullptr);
+            auto neural = acquireNeuralResources(**registry, profile, log);
+            if (!neural) { return makeError(neural.error()); }
+            const bool useCoopVec = resolveNeuralCoopVec(**neural);
+            const VolumetricCloudShaderOptions opts{
+                .entry = temporalEnabled() ? VolumetricCloudShaderEntry::TemporalTrace : VolumetricCloudShaderEntry::FullResolution,
+                .neural = true,
+                .coopVec = useCoopVec,
+                .hiddenDim = (*neural)->spec.hiddenDim,
+                .hiddenLayers = (*neural)->spec.hiddenLayerCount,
+                .shellOnly = true,
+            };
+            if (auto k = acquireCloudKernel(opts, log); !k) { return makeError(k.error()); }
+        }
+        if (farShadowCacheEnabled(explicitNeuralShading()) && device_ != nullptr) {
+            if (auto r = ensureFarShadowKernel(log); !r) { return r; }
+        }
+        return {};
     }
 
     Result<> execute(RenderGraphExecutionContext& context) override
@@ -374,9 +526,40 @@ public:
         p.hdrPreExposure = (preExposed && sceneColorResource != nullptr &&
             std::isfinite(sceneColorResource->hdrPreExposure) && sceneColorResource->hdrPreExposure > 0.0f)
             ? sceneColorResource->hdrPreExposure : 1.0f;
+
         CloudViewStages work;
         const auto* set = context.resources<EnvironmentResourceSet>();
         const bool voxelCloud = set && set->atmosphereParameters->voxelCloudMinKm[3] != 0.0f;
+        std::optional<environment::EnvironmentSnapshot> worldEnv;
+        if (set) {
+            worldEnv = resolveWorldEnvironment(context.runtimeScene(), context.world());
+        }
+        const bool neural = set != nullptr && effectiveNeuralShading(worldEnv ? &*worldEnv : nullptr);
+        const CloudNeuralProfile activeProfile = effectiveNeuralProfile(worldEnv ? &*worldEnv : nullptr);
+        bool useCoopVec = false;
+        bool usesLocalEnvLut = false;
+        std::shared_ptr<const CloudNeuralResources> activeNeuralResources;
+        float multiScatterScale = kDefaultNeuralScale;
+        float ambientScale = kDefaultNeuralScale;
+        float groundBounceScale = kDefaultNeuralScale;
+
+        if (neural) {
+            std::string neuralLog;
+            if (!validateNeuralSettings(neuralLog) ||
+                !readNeuralScale("neuralMultiScatterScale", multiScatterScale, neuralLog) ||
+                !readNeuralScale("neuralAmbientScale", ambientScale, neuralLog) ||
+                !readNeuralScale("neuralGroundBounceScale", groundBounceScale, neuralLog)) {
+                spdlog::error("{}", neuralLog);
+                return makeError(Error::InvalidArgument);
+            }
+            auto acquired = acquireNeuralResources(**registry, activeProfile, neuralLog);
+            if (!acquired) {
+                spdlog::error("{}", neuralLog);
+                return makeError(acquired.error());
+            }
+            activeNeuralResources = std::move(*acquired);
+            useCoopVec = resolveNeuralCoopVec(*activeNeuralResources);
+        }
         if (voxelCloud) {
             const auto mode = properties().value("voxelTraceMode", std::string(kDefaultVoxelTraceMode));
             if (mode == "SkipEmpty") { p.voxelTraceMode = kVoxelCloudTraceSkipEmpty; }
@@ -394,7 +577,11 @@ public:
             p.depth = writer.sampledImageHandle(context.inputTexture("depth").view());
             const auto& lighting = set->lighting;
             p.atmosphereParameters = writer.buffer(lighting.atmosphereParametersBuffer);
-            if (!voxelCloud && farShadowCacheEnabled() && p.shadowViewRaySampleMaxCount > 2u) {
+            if (!voxelCloud && farShadowCacheEnabled(neural) && p.shadowViewRaySampleMaxCount > 2u) {
+                if (auto r = ensureFarShadowKernel(log); !r) {
+                    spdlog::error("{}", log);
+                    return r;
+                }
                 if (auto r = prepareFarShadow(context, *set->atmosphereParameters, raster, p, writer, work); !r) { return r; }
             }
             p.transmittanceLut = writer.sampledImageHandle(lighting.transmittanceView);
@@ -405,30 +592,102 @@ public:
                 p.aerialPerspective = writer.buffer(aerial.buffer());
             }
             if (auto faces = context.inputBuffer("worldShadowFaces"); faces.valid()) {
-                const auto world = resolveWorldEnvironment(context.runtimeScene(), context.world());
-                for (uint32_t slot = 0; slot < world.celestial.size(); ++slot) {
-                    if (world.celestial[slot].enabled && world.celestial[slot].castShadowsOnAtmosphere) {
+                for (uint32_t slot = 0; slot < worldEnv->celestial.size(); ++slot) {
+                    if (worldEnv->celestial[slot].enabled && worldEnv->celestial[slot].castShadowsOnAtmosphere) {
                         p.shadowMask |= 1u << slot;
                     }
                 }
                 p.worldShadowFaces = writer.buffer(faces.buffer());
             }
+            if (neural) {
+                const auto& weights = useCoopVec ? activeNeuralResources->coopVec : activeNeuralResources->portable;
+                const auto& meta = activeNeuralResources->metadata;
+                p.shadingMode = kCloudShadingNeural;
+                p.neuralWeightBuffer = writer.buffer(weights.buffer.get());
+                p.neuralEvalFlags = neuralEvalFlagsForProfile(activeProfile);
+                p.neuralWeightOffsets0 = weights.weightOffsets0;
+                p.neuralWeightOffsets1 = weights.weightOffsets1;
+                p.neuralBiasOffsets0 = weights.biasOffsets0;
+                p.neuralBiasOffsets1 = weights.biasOffsets1;
+                p.neuralPhaseWeightsAlbedo = {
+                    meta.phaseWeights[0], meta.phaseWeights[1], meta.phaseWeights[2],
+                    meta.singleScatteringAlbedo,
+                };
+                p.neuralPhaseGAndCap = {
+                    meta.phaseG[0], meta.phaseG[1], meta.phaseG[2],
+                    meta.whiteFurnaceCap,
+                };
+                p.neuralShadingScales = {
+                    multiScatterScale, ambientScale, groundBounceScale,
+                    meta.expShift,
+                };
+
+                if (lighting.cloudNeuralEnvLutView != nullptr) {
+                    // Reuse EnvironmentLightingSubsystem's shared 9x1 LUT directly without per-frame dispatch.
+                    p.neuralEnvLutTexture = writer.sampledImageHandle(lighting.cloudNeuralEnvLutView);
+                    usesLocalEnvLut = false;
+                } else {
+                    if (!explicitNeuralShading()) {
+                        spdlog::error("VolumetricCloudViewPass FollowWorld neural shading requires EnvironmentLightingSnapshot::cloudNeuralEnvLutView");
+                        return makeError(Error::InvalidArgument);
+                    }
+                    if (auto r = ensureNeuralEnvLutKernel(log); !r) {
+                        spdlog::error("{}", log);
+                        return r;
+                    }
+                    const auto envLut = context.outputTexture(kNeuralEnvLut);
+                    p.neuralEnvLutTexture = writer.sampledImageHandle(envLut.view());
+                    usesLocalEnvLut = true;
+
+                    CloudNeuralEnvironmentLutParams envParams{};
+                    envParams.atmosphereParameters = p.atmosphereParameters;
+                    envParams.transmittanceLut = p.transmittanceLut;
+                    envParams.multiScatteringLut = p.multiScatteringLut;
+                    envParams.outputLut = writer.storageImageHandle(envLut.view());
+                    auto envPacket = writer.encode(envParams, kCloudNeuralEnvironmentLutABI);
+                    if (!envPacket) { return makeError(envPacket.error()); }
+                    static constexpr StageUse envLutUses[]{{kNeuralEnvLut, Access::TextureStorageWrite}};
+                    work.stages.push_back({"Build cloud neural environment LUT", envLutUses,
+                        [this, packet = std::move(*envPacket)](CommandBuffer& cmd) {
+                            return neuralEnvLutKernel_.dispatch(cmd, packet, 1u, 1u, 1u);
+                        }});
+                }
+            }
         }
         if (set && !voxelCloud && temporalEnabled() && p.camera.upProjection[3] == 0.0f) {
-            return executeTemporal(context, raster, p, writer, work);
+            return executeTemporal(context, raster, p, writer, work, useCoopVec, activeProfile,
+                activeNeuralResources.get(), usesLocalEnvLut);
         }
         lastContent_.reset();
         auto packet = writer.encode(p, kVolumetricCloudViewABI);
         if (!packet) { return makeError(packet.error()); }
-        auto& kernel = set ? kernel_ : clearKernel_;
-        const auto trace = [&](CommandBuffer& cmd) {
-            return kernel.dispatch(cmd, *packet, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
+        ComputeKernel* kernelPtr = &clearKernel_;
+        if (set) {
+            std::string kernelLog;
+            const VolumetricCloudShaderOptions fullOptions{
+                .entry = VolumetricCloudShaderEntry::FullResolution,
+                .neural = neural,
+                .coopVec = useCoopVec,
+                .hiddenDim = activeNeuralResources ? activeNeuralResources->spec.hiddenDim : 32u,
+                .hiddenLayers = activeNeuralResources ? activeNeuralResources->spec.hiddenLayerCount : 2u,
+                .shellOnly = !voxelCloud,
+            };
+            auto acquiredKernel = acquireCloudKernel(fullOptions, kernelLog);
+            if (!acquiredKernel) {
+                spdlog::error("{}", kernelLog);
+                return makeError(acquiredKernel.error());
+            }
+            kernelPtr = *acquiredKernel;
+        }
+        const auto trace = [kernelPtr, &packet, &raster](CommandBuffer& cmd) {
+            return kernelPtr->dispatch(cmd, *packet, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
         };
         std::vector<StageUse> fullUses;
-        if (voxelCloud || p.farShadowCache.index != UINT32_MAX) {
+        if (set && (usesLocalEnvLut || voxelCloud || p.farShadowCache.index != UINT32_MAX)) {
             fullUses = {{"sceneColor", Access::TextureSampleRead}, {"depth", Access::TextureSampleRead},
                 {"color", Access::TextureStorageWrite}, {"scattering", Access::TextureStorageWrite},
                 {"transmittance", Access::TextureStorageWrite}, {"cloudDepth", Access::TextureStorageWrite}};
+            if (usesLocalEnvLut) { fullUses.push_back({kNeuralEnvLut, Access::TextureSampleRead}); }
             if (p.farShadowCache.index != UINT32_MAX) { fullUses.push_back({kFarShadowVoxels, Access::TextureSampleRead}); }
             if (context.inputBuffer("cameraAerial").valid()) { fullUses.push_back({"cameraAerial", Access::BufferStorageRead}); }
             if (context.inputBuffer("worldShadowFaces").valid()) { fullUses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
@@ -436,14 +695,25 @@ public:
         } else if (auto r = trace(commands); !r) {
             return r;
         }
-        std::array<StageUse, kCloudChannels.size()> clearUses;
+        std::vector<StageUse> clearUses;
         if (temporalEnabled()) {
             // The diagnostic trace outputs are public even for an empty or orthographic view.
-            for (size_t i = 0; i < kCloudChannels.size(); ++i) { clearUses[i] = {kCloudChannels[i].trace, Access::TextureTransferWrite}; }
+            for (const auto& channel : kCloudChannels) { clearUses.push_back({channel.trace, Access::TextureTransferWrite}); }
+        }
+        if (!set && explicitNeuralShading()) {
+            clearUses.push_back({kNeuralEnvLut, Access::TextureTransferWrite});
+        }
+        if (!clearUses.empty()) {
             work.stages.push_back({"Clear cloud trace", clearUses, [&](CommandBuffer& cmd) -> Result<> {
-                for (const auto& channel : kCloudChannels) {
-                    if (auto r = cmd.clearColorTexture(*context.outputTexture(channel.trace).texture(),
-                        TextureLayout::TransferDestination, channel.clear); !r) { return r; }
+                if (temporalEnabled()) {
+                    for (const auto& channel : kCloudChannels) {
+                        if (auto r = cmd.clearColorTexture(*context.outputTexture(channel.trace).texture(),
+                            TextureLayout::TransferDestination, channel.clear); !r) { return r; }
+                    }
+                }
+                if (!set && explicitNeuralShading()) {
+                    if (auto r = cmd.clearColorTexture(*context.outputTexture(kNeuralEnvLut).texture(),
+                        TextureLayout::TransferDestination, ColorValue{0, 0, 0, 1}); !r) { return r; }
                 }
                 return {};
             }});
@@ -471,6 +741,28 @@ private:
             read("shadowViewRaySampleMaxCount", kDefaultShadowViewRaySamples, kMaxShadowViewRaySamples, p.shadowViewRaySampleMaxCount);
     }
 
+    bool readNeuralScale(const char* key, float& outValue, std::string& log) const
+    {
+        const auto it = properties().find(key);
+        if (it == properties().end()) {
+            outValue = kDefaultNeuralScale;
+            return true;
+        }
+        if (!it->is_number()) {
+            log = fmt::format("VolumetricCloudViewPass {} must be a finite number in [{}, {}]",
+                key, kMinNeuralScale, kMaxNeuralScale);
+            return false;
+        }
+        const float value = it->get<float>();
+        if (!std::isfinite(value) || value < kMinNeuralScale || value > kMaxNeuralScale) {
+            log = fmt::format("VolumetricCloudViewPass {} must be a finite number in [{}, {}]",
+                key, kMinNeuralScale, kMaxNeuralScale);
+            return false;
+        }
+        outValue = value;
+        return true;
+    }
+
     bool temporalEnabled() const
     {
         const auto value = properties().find("temporalReconstruction");
@@ -489,10 +781,17 @@ private:
         return it != properties().end() && *it == true;
     }
 
-    bool farShadowCacheEnabled() const
+    bool farShadowCacheEnabled(bool effectiveNeural) const
     {
-        const auto it = properties().find("farShadowVoxelCache");
-        return it != properties().end() && *it == true;
+        if (const auto mode = properties().find("farShadowCacheMode"); mode != properties().end()) {
+            if (*mode == "On") { return true; }
+            if (*mode == "Off") { return false; }
+            return effectiveNeural; // "Auto"
+        }
+        if (const auto legacy = properties().find("farShadowVoxelCache"); legacy != properties().end()) {
+            return legacy->get<bool>();
+        }
+        return effectiveNeural; // Default "Auto"
     }
 
     bool preExposedHdrEnabled() const
@@ -501,8 +800,164 @@ private:
         return it != properties().end() && *it == true;
     }
 
+    bool validateNeuralSettings(std::string& log) const
+    {
+        const auto shading = properties().find("shadingMode");
+        if (shading != properties().end() &&
+            *shading != "FollowWorld" && *shading != "Analytical" && *shading != "Neural") {
+            log = "VolumetricCloudViewPass shadingMode must be FollowWorld, Analytical, or Neural";
+            return false;
+        }
+        const auto profile = properties().find("neuralProfile");
+        if (profile != properties().end() &&
+            *profile != "Performance" && *profile != "Balanced" && *profile != "Quality") {
+            log = "VolumetricCloudViewPass neuralProfile must be Performance, Balanced, or Quality";
+            return false;
+        }
+        const auto backend = properties().find("neuralBackend");
+        if (backend != properties().end() && *backend != "Auto" && *backend != "CoopVec" && *backend != "Portable") {
+            log = "VolumetricCloudViewPass neuralBackend must be Auto, CoopVec, or Portable";
+            return false;
+        }
+        const auto cacheMode = properties().find("farShadowCacheMode");
+        if (cacheMode != properties().end() &&
+            *cacheMode != "Auto" && *cacheMode != "Off" && *cacheMode != "On") {
+            log = "VolumetricCloudViewPass farShadowCacheMode must be Auto, Off, or On";
+            return false;
+        }
+        float scale = 0.0f;
+        return readNeuralScale("neuralMultiScatterScale", scale, log) &&
+            readNeuralScale("neuralAmbientScale", scale, log) &&
+            readNeuralScale("neuralGroundBounceScale", scale, log);
+    }
+
+    bool explicitNeuralShading() const
+    {
+        const auto it = properties().find("shadingMode");
+        return it != properties().end() && *it == "Neural";
+    }
+
+    bool explicitAnalyticalShading() const
+    {
+        const auto it = properties().find("shadingMode");
+        return it != properties().end() && *it == "Analytical";
+    }
+
+    bool effectiveNeuralShading(const environment::EnvironmentSnapshot* env) const
+    {
+        if (explicitNeuralShading()) { return true; }
+        if (explicitAnalyticalShading()) { return false; }
+        return env != nullptr && env->weather.cloudShadingModel == environment::CloudShadingModel::Neural;
+    }
+
+    CloudNeuralProfile effectiveNeuralProfile(const environment::EnvironmentSnapshot* env) const
+    {
+        if (const auto it = properties().find("neuralProfile"); it != properties().end()) {
+            if (*it == "Performance") { return CloudNeuralProfile::Performance; }
+            if (*it == "Quality") { return CloudNeuralProfile::Quality; }
+            return CloudNeuralProfile::Balanced;
+        }
+        if (!explicitNeuralShading() && env != nullptr) {
+            return cloudNeuralProfileFromIndex(env->weather.cloudNeuralProfile);
+        }
+        return CloudNeuralProfile::Balanced;
+    }
+
+    uint32_t requestedNeuralBackend() const
+    {
+        const auto it = properties().find("neuralBackend");
+        if (it == properties().end() || *it == "Auto") { return 0u; }
+        if (*it == "CoopVec") { return 1u; }
+        return 2u;
+    }
+
+    bool resolveNeuralCoopVec(const CloudNeuralResources& resources)
+    {
+        const uint32_t requestedBackend = requestedNeuralBackend();
+        const bool coopAvailable = device_ != nullptr &&
+            device_->capabilities().cooperativeVector && resources.coopVec.valid();
+        if (requestedBackend == 0u) {
+            return coopAvailable;
+        }
+        if (requestedBackend == 1u) {
+            if (coopAvailable) { return true; }
+            if (!warnedCoopVecFallback_) {
+                spdlog::warn("VolumetricCloudViewPass neuralBackend=CoopVec requested without cooperative vector support; falling back to Portable FP16");
+                warnedCoopVecFallback_ = true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    Result<std::shared_ptr<const CloudNeuralResources>> acquireNeuralResources(
+        ResourceRegistry& registry, CloudNeuralProfile profile, std::string& log)
+    {
+        const size_t slot = static_cast<size_t>(profile);
+        if (slot < neuralProfileCache_.size() && neuralProfileCache_[slot] != nullptr) {
+            return neuralProfileCache_[slot];
+        }
+        auto loaded = cloudNeuralResources(*device_, registry, profile, log);
+        if (!loaded) { return makeError(loaded.error()); }
+        if (slot < neuralProfileCache_.size()) {
+            neuralProfileCache_[slot] = *loaded;
+        }
+        return loaded;
+    }
+
+    Result<ComputeKernel*> acquireCloudKernel(const VolumetricCloudShaderOptions& rawOptions, std::string& log)
+    {
+        VolumetricCloudShaderOptions canonical = rawOptions;
+        if (canonical.entry != VolumetricCloudShaderEntry::FullResolution) {
+            canonical.shellOnly = true;
+        }
+        if (!canonical.neural) {
+            canonical.coopVec = false;
+            canonical.hiddenDim = 0u;
+            canonical.hiddenLayers = 0u;
+        }
+        const CloudKernelKey key{
+            canonical.entry, canonical.neural, canonical.coopVec,
+            canonical.hiddenDim, canonical.hiddenLayers, canonical.shellOnly};
+        if (const auto it = cloudKernels_.find(key); it != cloudKernels_.end() && it->second.valid()) {
+            return &it->second;
+        }
+        const ShaderRequest request = makeVolumetricCloudShaderRequest(canonical);
+        const ShaderRequestView view(request);
+        ComputeKernel compiled;
+        auto result = ShaderRegistry::instance().getComputeKernel(*device_, view.desc(),
+            {.parameters = parameterAbi<VolumetricCloudViewParams>(kVolumetricCloudViewABI),
+                .debugName = request.entry.c_str()},
+            compiled, log);
+        if (!result) { return makeError(result.error()); }
+        auto [inserted, _] = cloudKernels_.insert_or_assign(key, std::move(compiled));
+        return &inserted->second;
+    }
+
+    Result<> ensureFarShadowKernel(std::string& log)
+    {
+        if (farShadowKernel_.valid()) { return {}; }
+        return ShaderRegistry::instance().getComputeKernel(*device_,
+            {.moduleName = "Features/Environment/VolumetricCloudView", .entryPointName = "cloudFarShadowCacheMain",
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = parameterAbi<VolumetricCloudFarShadowParams>(kVolumetricCloudFarShadowABI),
+                .debugName = "cloudFarShadowCacheMain"}, farShadowKernel_, log);
+    }
+
+    Result<> ensureNeuralEnvLutKernel(std::string& log)
+    {
+        if (neuralEnvLutKernel_.valid()) { return {}; }
+        return ShaderRegistry::instance().getComputeKernel(*device_,
+            {.moduleName = "Features/Environment/CloudNeuralEnvironmentLut",
+                .entryPointName = "cloudNeuralEnvironmentLutMain",
+                .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+            {.parameters = parameterAbi<CloudNeuralEnvironmentLutParams>(kCloudNeuralEnvironmentLutABI),
+                .debugName = "cloudNeuralEnvironmentLutMain"}, neuralEnvLutKernel_, log);
+    }
+
     Result<> executeTemporal(RenderGraphExecutionContext& context, const VisibilityBufferFrameInfo& raster,
-        CloudParams& p, ParameterWriter& writer, CloudViewStages& work);
+        CloudParams& p, ParameterWriter& writer, CloudViewStages& work, bool useCoopVec,
+        CloudNeuralProfile activeProfile, const CloudNeuralResources* activeNeuralResources, bool usesLocalEnvLut);
     Result<> prepareFarShadow(RenderGraphExecutionContext& context, const GPUAtmosphereParameters& atmosphere,
         const VisibilityBufferFrameInfo& raster, CloudParams& p, ParameterWriter& writer, CloudViewStages& work);
     Result<> scheduleFarShadow(CloudFarShadowGrid& grid, const CloudFarShadowSnapshot& snapshot,
@@ -510,10 +965,12 @@ private:
     Result<> recordStages(RenderGraphExecutionContext& context, const CloudViewStages& work);
 
     Device* device_ = nullptr;
-    ComputeKernel kernel_, clearKernel_;
-    ComputeKernel trace_, reconstruct_, compose_;
-    ComputeKernel traceSplit_, composeSplit_;
+    std::unordered_map<CloudKernelKey, ComputeKernel, CloudKernelKeyHash> cloudKernels_;
+    ComputeKernel clearKernel_, reconstruct_, compose_;
     ComputeKernel farShadowKernel_;
+    ComputeKernel neuralEnvLutKernel_;
+    std::array<std::shared_ptr<const CloudNeuralResources>, 3> neuralProfileCache_{};
+    bool warnedCoopVecFallback_ = false;
     CloudFarShadowGrid farShadowGrid_, farShadowBackGrid_;
     double farShadowElapsedSeconds_ = 0.0;
     std::unique_ptr<TextureView> blueNoise_;
@@ -572,15 +1029,18 @@ Result<> VolumetricCloudViewPass::prepareFarShadow(RenderGraphExecutionContext& 
     const bool rewind = snapshot.elapsedSeconds < farShadowElapsedSeconds_;
     farShadowElapsedSeconds_ = snapshot.elapsedSeconds;
     const bool amortize = properties().value("farShadowAmortizedUpdates", false);
-    const auto usableSnapshot = [&](const CloudFarShadowSnapshot& prior) {
+    const auto windDriftMeters = [&](const CloudFarShadowSnapshot& prior) -> double {
+        if (prior.sameWindPhase(snapshot)) { return 0.0; }
+        return std::abs(snapshot.elapsedSeconds - prior.elapsedSeconds) * double(snapshot.key.windSpeed);
+    };
+    const auto backSnapshotUsable = [&](const CloudFarShadowSnapshot& prior) {
         return prior.key == snapshot.key && !rewind &&
-            (prior.sameWindPhase(snapshot) ||
-                (snapshot.elapsedSeconds - prior.elapsedSeconds) * snapshot.key.windSpeed <= kMaxFarShadowWindDriftMeters);
+            windDriftMeters(prior) <= kMaxFarShadowWindDriftMeters;
     };
     // Both slots return to ShaderRead at the graph boundary. A fully accepted
     // back grid can become the front when this recording starts.
     if (!amortize || (farShadowBackGrid_.nextPhase != 0 &&
-        (farShadowBackGrid_.lastWriteFrame + 1 != context.frameIndex() || !usableSnapshot(farShadowBackGrid_.snapshot)))) {
+        (farShadowBackGrid_.lastWriteFrame + 1 != context.frameIndex() || !backSnapshotUsable(farShadowBackGrid_.snapshot)))) {
         farShadowBackGrid_.nextPhase = 0;
     }
     if (farShadowBackGrid_.nextPhase == kFarShadowUpdatePhases) {
@@ -588,15 +1048,22 @@ Result<> VolumetricCloudViewPass::prepareFarShadow(RenderGraphExecutionContext& 
         farShadowBackGrid_.nextPhase = 0;
     }
 
-    const bool exact = farShadowGrid_.build && farShadowGrid_.snapshot.key == snapshot.key &&
-        farShadowGrid_.snapshot.sameWindPhase(snapshot);
-    if (!exact && (!amortize || !farShadowGrid_.build || !usableSnapshot(farShadowGrid_.snapshot))) {
+    // Gate wind-driven FarShadow rebuilds on horizontal drift >= kMaxFarShadowWindDriftMeters (25 m)
+    // rather than rebuilding every frame on sub-metre wind ticks.
+    const bool frontKeyValid = farShadowGrid_.build && farShadowGrid_.snapshot.key == snapshot.key && !rewind;
+    const double frontDriftMeters = frontKeyValid ? windDriftMeters(farShadowGrid_.snapshot) : 0.0;
+    const bool frontWithinHysteresis = frontKeyValid &&
+        (farShadowGrid_.snapshot.sameWindPhase(snapshot) || frontDriftMeters < kMaxFarShadowWindDriftMeters);
+    const bool frontUsableForAmortized = frontKeyValid &&
+        (farShadowGrid_.snapshot.sameWindPhase(snapshot) || frontDriftMeters <= 2.0 * kMaxFarShadowWindDriftMeters);
+
+    if (!frontWithinHysteresis && (!amortize || !frontUsableForAmortized)) {
         farShadowBackGrid_.nextPhase = 0;
         if (auto r = scheduleFarShadow(farShadowGrid_, snapshot, 0, 1, p.atmosphereParameters, writer, work); !r) { return r; }
     } else {
         work.imports.push_back({kFarShadowVoxels, farShadowGrid_.texture.get(), farShadowGrid_.view.get(),
             ResourceState::ShaderRead, ResourceState::ShaderRead});
-        if (!exact || farShadowBackGrid_.nextPhase != 0) {
+        if (amortize && (!frontWithinHysteresis || farShadowBackGrid_.nextPhase != 0)) {
             const uint32_t phase = farShadowBackGrid_.nextPhase;
             const auto& frozen = phase == 0 ? snapshot : farShadowBackGrid_.snapshot;
             if (auto r = scheduleFarShadow(farShadowBackGrid_, frozen, phase, kFarShadowUpdatePhases,
@@ -613,7 +1080,7 @@ Result<> VolumetricCloudViewPass::scheduleFarShadow(CloudFarShadowGrid& grid, co
 {
     if (!grid.texture) {
         auto texture = device_->createTexture({.type = TextureType::Texture3D,
-            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage, .format = Format::RG16Sfloat,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage, .format = Format::RGBA16Sfloat,
             .width = kCloudFarShadowWidth, .height = kCloudFarShadowHeight, .depth = kCloudFarShadowWidth});
         if (!texture) { return makeError(texture.error()); }
         auto view = device_->createTextureView(**texture, {});
@@ -635,8 +1102,8 @@ Result<> VolumetricCloudViewPass::scheduleFarShadow(CloudFarShadowGrid& grid, co
     work.stages.push_back({partial ? "Update cloud far-shadow slice" : "Build cloud far-shadow voxels",
         partial ? std::span<const StageUse>(partialWrite) : std::span<const StageUse>(fullWrite),
         [this, packet = std::move(*packet), phaseCount](CommandBuffer& commands) {
-            return farShadowKernel_.dispatch(commands, packet, kCloudFarShadowWidth / 8u,
-                kCloudFarShadowHeight / 4u, kCloudFarShadowWidth / (8u * phaseCount));
+            const uint32_t sliceCount = kCloudFarShadowWidth / phaseCount;
+            return farShadowKernel_.dispatch(commands, packet, (kCloudFarShadowWidth + 7u) / 8u, 1u, sliceCount);
         }});
     work.farShadowWrite = CloudFarShadowWrite{&grid, snapshot, phase + 1};
     return {};
@@ -658,7 +1125,8 @@ Result<> VolumetricCloudViewPass::recordStages(RenderGraphExecutionContext& cont
 }
 
 Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& context, const VisibilityBufferFrameInfo& raster,
-    CloudParams& p, ParameterWriter& writer, CloudViewStages& work)
+    CloudParams& p, ParameterWriter& writer, CloudViewStages& work, bool useCoopVec,
+    CloudNeuralProfile activeProfile, const CloudNeuralResources* activeNeuralResources, bool usesLocalEnvLut)
 {
     const auto environment = resolveWorldEnvironment(context.runtimeScene(), context.world());
     const auto* view = context.viewConstants();
@@ -685,11 +1153,16 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     p.traceStorageStride = adaptiveResolution ? p.historyDivisor : 1u;
     // Weather revision advances with wind and celestial revision advances with time of day.
     // Compare the authored controls so ordinary playback can reuse the last cloud image.
+    const bool neural = p.shadingMode == kCloudShadingNeural;
+    const uint32_t effectiveNeuralBackend = neural ? (useCoopVec ? 1u : 2u) : 0u;
+    const uint32_t effectiveProfileValue = neural ? static_cast<uint32_t>(activeProfile) : 0u;
     const CloudHistoryContent content{raster.sceneIdentity,
         (shared ? *shared : context.graphHistoryResources()).geometryReprojectionInvalidationRevision(),
         environment.atmosphereRevision, raster.rasterSettingsRevision, raster.lightGridViewIndex, raster.lightGridViewGeneration,
         view ? view->frame[3] : 0u, raster.width, raster.height, p.skyVisible, p.invDistanceToSampleCountMax,
         p.viewRaySampleMaxCount, p.shadowViewRaySampleMaxCount, p.historyDivisor,
+        p.shadingMode, effectiveNeuralBackend, effectiveProfileValue, p.neuralEvalFlags,
+        p.neuralShadingScales[0], p.neuralShadingScales[1], p.neuralShadingScales[2],
         p.farShadowCache.index != UINT32_MAX, splitNearFar,
         environment.weather, environment.authoredCelestial,
         environment.time, environment.astronomy};
@@ -740,6 +1213,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         return h.view;
     };
     std::vector<StageUse> traceUses{{"depth", Access::TextureSampleRead}};
+    if (usesLocalEnvLut) { traceUses.push_back({kNeuralEnvLut, Access::TextureSampleRead}); }
     if (p.farShadowCache.index != UINT32_MAX) { traceUses.push_back({kFarShadowVoxels, Access::TextureSampleRead}); }
     if (context.inputBuffer("cameraAerial").valid()) { traceUses.push_back({"cameraAerial", Access::BufferStorageRead}); }
     if (context.inputBuffer("worldShadowFaces").valid()) { traceUses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
@@ -748,6 +1222,7 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
         {"color", Access::TextureStorageWrite}, {"scattering", Access::TextureStorageWrite},
         {"transmittance", Access::TextureStorageWrite}, {"cloudDepth", Access::TextureStorageWrite}};
     if (splitNearFar) {
+        if (usesLocalEnvLut) { composeUses.push_back({kNeuralEnvLut, Access::TextureSampleRead}); }
         if (p.farShadowCache.index != UINT32_MAX) { composeUses.push_back({kFarShadowVoxels, Access::TextureSampleRead}); }
         if (context.inputBuffer("cameraAerial").valid()) { composeUses.push_back({"cameraAerial", Access::BufferStorageRead}); }
         if (context.inputBuffer("worldShadowFaces").valid()) { composeUses.push_back({"worldShadowFaces", Access::BufferStorageRead}); }
@@ -784,20 +1259,47 @@ Result<> VolumetricCloudViewPass::executeTemporal(RenderGraphExecutionContext& c
     auto composePacket = writer.encode(composite, kVolumetricCloudViewABI);
     if (!composePacket) { return makeError(composePacket.error()); }
     const uint32_t traceWidth = (historyWidth + 1u) / 2u, traceHeight = (historyHeight + 1u) / 2u;
-    auto& traceKernel = splitNearFar ? traceSplit_ : trace_;
-    auto& composeKernel = splitNearFar ? composeSplit_ : compose_;
+
+    std::string kernelLog;
+    const VolumetricCloudShaderOptions traceOptions{
+        .entry = splitNearFar ? VolumetricCloudShaderEntry::SplitTrace : VolumetricCloudShaderEntry::TemporalTrace,
+        .neural = neural,
+        .coopVec = useCoopVec,
+        .hiddenDim = activeNeuralResources ? activeNeuralResources->spec.hiddenDim : 32u,
+        .hiddenLayers = activeNeuralResources ? activeNeuralResources->spec.hiddenLayerCount : 2u,
+        .shellOnly = true,
+    };
+    auto traceKernelResult = acquireCloudKernel(traceOptions, kernelLog);
+    if (!traceKernelResult) {
+        spdlog::error("{}", kernelLog);
+        return makeError(traceKernelResult.error());
+    }
+    ComputeKernel* traceKernelPtr = *traceKernelResult;
+    ComputeKernel* composeKernelPtr = &compose_;
+    if (splitNearFar) {
+        auto composeOptions = traceOptions;
+        composeOptions.entry = VolumetricCloudShaderEntry::SplitCompose;
+        auto composeKernelResult = acquireCloudKernel(composeOptions, kernelLog);
+        if (!composeKernelResult) {
+            spdlog::error("{}", kernelLog);
+            return makeError(composeKernelResult.error());
+        }
+        composeKernelPtr = *composeKernelResult;
+    }
+
     work.stages.insert(work.stages.end(), {
-        {p.historyDivisor == 1u ? "Cloud half-resolution trace" : "Cloud quarter-resolution trace", traceUses, [&](CommandBuffer& cmd) {
-            return traceKernel.dispatch(cmd, *tracePacket, (traceWidth + 7u) / 8u, (traceHeight + 7u) / 8u, 1u);
-        }},
+        {p.historyDivisor == 1u ? "Cloud half-resolution trace" : "Cloud quarter-resolution trace", traceUses,
+            [traceKernelPtr, &tracePacket, traceWidth, traceHeight](CommandBuffer& cmd) {
+                return traceKernelPtr->dispatch(cmd, *tracePacket, (traceWidth + 7u) / 8u, (traceHeight + 7u) / 8u, 1u);
+            }},
         {stationary ? "Cloud static accumulation" : reuseHistory ? "Cloud temporal reconstruction" : "Cloud spatial reconstruction",
             reconstructUses, [&](CommandBuffer& cmd) {
-            return reconstruct_.dispatch(cmd, *reconstructionPacket, (historyWidth + 7u) / 8u, (historyHeight + 7u) / 8u, 1u);
-        }},
+                return reconstruct_.dispatch(cmd, *reconstructionPacket, (historyWidth + 7u) / 8u, (historyHeight + 7u) / 8u, 1u);
+            }},
         {splitNearFar ? "Cloud near integration and composite" : "Cloud full-resolution composite", composeUses,
-            [&](CommandBuffer& cmd) {
-                return composeKernel.dispatch(cmd, *composePacket, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
-        }},
+            [composeKernelPtr, &composePacket, &raster](CommandBuffer& cmd) {
+                return composeKernelPtr->dispatch(cmd, *composePacket, (raster.width + 7u) / 8u, (raster.height + 7u) / 8u, 1u);
+            }},
     });
     if (auto r = recordStages(context, work); !r) { return r; }
     for (const auto& channel : kCloudChannels) {

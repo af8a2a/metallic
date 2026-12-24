@@ -91,6 +91,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Streamer/SceneResourceManager.cpp
     Runtime/Render/SceneLightResources.cpp
     Runtime/Render/Environment/AtmosphereResources.cpp
+    Runtime/Render/Environment/CloudNeuralResources.cpp
     Runtime/Render/Subsystem/BuiltinRenderSubsystems.cpp
     Runtime/Render/Subsystem/EnvironmentLightingSubsystem.cpp
     Runtime/Render/Subsystem/GPUScene.cpp

@@ -1398,9 +1398,10 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
                 }
 
                 publication->mediumShared = mediumShared;
+                const bool wantsCloudNeuralEnvLut = atmosphereCloudNeuralEnabled(parameters);
                 Result<> result = committedMediumHandle.valid()
-                    ? publication->atmosphere.initialize(device, log, committedMediumHandle, atmosphereKernels_)
-                    : publication->atmosphere.initialize(device, log, pendingMediumAtmosphere, expectedMediumParams, atmosphereKernels_);
+                    ? publication->atmosphere.initialize(device, log, committedMediumHandle, atmosphereKernels_, wantsCloudNeuralEnvLut)
+                    : publication->atmosphere.initialize(device, log, pendingMediumAtmosphere, expectedMediumParams, atmosphereKernels_, wantsCloudNeuralEnvLut);
                 if (!result) { return makeError(result.error()); }
 
                 constexpr uint32_t width = AtmosphereResourcesGPU::kRadianceWidth;
@@ -1447,6 +1448,8 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
     resolved.skyView = publication->atmosphere.skyView();
     resolved.aerialPerspectiveBuffer = publication->atmosphere.aerialBuffer();
     resolved.cloudShadowView = publication->atmosphere.cloudShadowView();
+    resolved.cloudNeuralEnvLutView = publication->atmosphere.cloudNeuralEnvLutView();
+    resolved.cloudNeuralProfile = atmosphereCloudNeuralProfile(publication->parameters);
     if (request.needCelestial && set->celestial.buffer != nullptr) {
         resolved.celestialLightsBuffer = set->celestial.buffer.get();
         resolved.celestialResourceRevision = set->celestial.revision;
@@ -1503,6 +1506,13 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
     set->publications.push_back(makePublishedTexture("atmosphere.cloudShadow", request.viewId,
         publication->revision, publication->allocationGeneration, publication->atmosphere.cloudShadowTexture(),
         publication->atmosphere.cloudShadowView(), publication, completion, viewWrittenHere));
+    if (publication->atmosphere.cloudNeuralEnvLutTexture() != nullptr &&
+        publication->atmosphere.cloudNeuralEnvLutView() != nullptr) {
+        set->publications.push_back(makePublishedTexture("atmosphere.cloudNeuralEnvLut", request.viewId,
+            publication->revision, publication->allocationGeneration,
+            publication->atmosphere.cloudNeuralEnvLutTexture(),
+            publication->atmosphere.cloudNeuralEnvLutView(), publication, completion, viewWrittenHere));
+    }
     set->publications.push_back(makePublishedBuffer("atmosphere.aerialPerspective", request.viewId,
         publication->revision, publication->allocationGeneration, publication->atmosphere.aerialBuffer(),
         publication, completion, false, viewWrittenHere));
