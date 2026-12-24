@@ -806,6 +806,52 @@ Result<> MeshletStreamRuntime::cmdRecomputeTangents(CommandBuffer& commandBuffer
     return result;
 }
 
+Result<> MeshletStreamRuntime::cmdSplitAdaptivePatches(
+    CommandBuffer& commandBuffer,
+    const StreamPatchSplitInputs& overrides)
+{
+    Buffer* effectiveView = overrides.viewConstants != nullptr
+        ? overrides.viewConstants
+        : fallbackViewConstantsBuffer_.get();
+    if (!ready() || overrides.tessellationBuffer == nullptr || effectiveView == nullptr) {
+        return {};
+    }
+    const uint32_t recordCap = visibleClusterCapacity();
+    if (recordCap == 0u || visibleClusterBuffer_ == nullptr || activeHeaderBuffer_ == nullptr ||
+        activeGroupBuffer_ == nullptr || pageBuffer_ == nullptr || pageTableBuffer_ == nullptr ||
+        paramsBuffer_ == nullptr) {
+        return {};
+    }
+    if (!patchSplitter_) {
+        std::string initLog;
+        auto splitter = std::make_shared<StreamPatchSplitter>();
+        if (auto r = splitter->initialize(*device_, registry_, 131072u, 262144u, 131072u, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] StreamPatchSplitter initialize failed: {}", initLog);
+            return r;
+        }
+        patchSplitter_ = std::move(splitter);
+    }
+    if (auto* recording = RenderFrameContext::from(commandBuffer)) {
+        recording->retain(patchSplitter_);
+    }
+    StreamPatchSplitInputs inputs = overrides;
+    inputs.visibleRecords = visibleClusterBuffer_.get();
+    inputs.activeHeader = activeHeaderBuffer_.get();
+    inputs.activeGroups = activeGroupBuffer_.get();
+    inputs.pageBuffer = pageBuffer_.get();
+    inputs.pageTable = pageTableBuffer_.get();
+    inputs.streamParams = paramsBuffer_.get();
+    inputs.viewConstants = effectiveView;
+    inputs.skinning = streamSkinningView_;
+    inputs.visibleRecordCapacity = recordCap;
+    std::string log;
+    auto result = patchSplitter_->recordSplit(commandBuffer, inputs, log);
+    if (!result) {
+        spdlog::error("[MeshletStreamRuntime] StreamPatchSplitter record failed: {}", log);
+    }
+    return result;
+}
+
 Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
 {
     if (!streamAssemblyView_.valid()) {

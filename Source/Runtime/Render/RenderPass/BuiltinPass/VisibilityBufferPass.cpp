@@ -381,8 +381,17 @@ public:
         auto edgePixels = runtimeFloatSetting("tessellationEdgePixels", "Tessellation Edge (render px)", 8.0f, 1.0f, 256.0f, true);
         auto factor = runtimeIntSetting("tessellationMaxFactor", "Tessellation Leaf Edge Factor", 4, 1, 8, true);
         auto splitDepth = runtimeIntSetting("tessellationMaxSplitDepth", "Tessellation Split Depth", 2, 0, 3, true);
+        auto adaptiveSplit = runtimeBoolSetting("adaptivePatchSplit", "GPU Recursive Patch Split Queue", false, true);
+        auto adaptiveDepth = runtimeIntSetting("adaptivePatchMaxSplitDepth", "Adaptive Patch Split Depth", 5, 0, 8, true);
+        auto adaptiveFrustum = runtimeBoolSetting("adaptivePatchEnableFrustumCull", "Adaptive Patch Frustum Cull", true, true);
+        auto adaptiveHzb = runtimeBoolSetting("adaptivePatchEnableHzbCull", "Adaptive Patch HZB Cull", true, true);
+        auto adaptiveCone = runtimeBoolSetting("adaptivePatchApplyConeBounds", "Adaptive Patch Cone Bounds", true, true);
+        auto adaptiveSwPx = runtimeFloatSetting("adaptivePatchSoftwareMaxPixels", "Adaptive Patch SW Dice Max (px)", 32.0f, 1.0f, 1024.0f, true);
         tessellation.rebuildGraph = true;
-        for (const auto* setting : {&tessellation, &edgePixels, &factor, &splitDepth}) { settings.push_back(*setting); }
+        for (const auto* setting : {&tessellation, &edgePixels, &factor, &splitDepth,
+             &adaptiveSplit, &adaptiveDepth, &adaptiveFrustum, &adaptiveHzb, &adaptiveCone, &adaptiveSwPx}) {
+            settings.push_back(*setting);
+        }
         for (auto setting : {
                  runtimeBoolSetting("predictivePrefetch", "Predictive Geometry Prefetch", true),
                  runtimeBoolSetting("adaptivePageRetention", "Adaptive Page Retention", true),
@@ -1156,6 +1165,33 @@ public:
                 return r;
             }
         }
+        if (streamEnabled_ && adaptivePatchSplitEnabled() && tessellationBuffer_ != nullptr) {
+            auto splitProfile = context.profileScope("Nanite Adaptive Patch Split");
+            Buffer* currentHzb = hzbBuffers_[frameIndex_ & 1u];
+            Buffer* gpuInstances = gpuSceneSubsystem != nullptr
+                ? gpuSceneSubsystem->globalBufferViews().instances.buffer
+                : nullptr;
+            if (auto r = streamRuntime_->cmdSplitAdaptivePatches(context.commandBuffer(), {
+                .gpuSceneInstances = gpuInstances,
+                .tessellationBuffer = tessellationBuffer_.get(),
+                .viewConstants = context.viewConstantsBuffer(),
+                .hzbBuffer = currentHzb,
+                .width = frameWidth_,
+                .height = frameHeight_,
+                .hzbMipCount = currentHzb != nullptr ? hzbMipCount_ : 0u,
+                .maxSplitDepth = adaptivePatchMaxSplitDepth(),
+                .maxTessFactor = tessellationMaxFactor(),
+                .targetEdgePixels = tessellationEdgePixels(),
+                .softwareDiceMaxPatchPixels = adaptivePatchSoftwareMaxPixels(),
+                .enableFrustumCull = adaptivePatchEnableFrustumCull(),
+                .enableHzbCull = adaptivePatchEnableHzbCull() && currentHzb != nullptr,
+                .recordOccluded = true,
+                .applyConeBounds = adaptivePatchApplyConeBounds(),
+                .seedFromOccluded = false,
+            }); !r) {
+                return r;
+            }
+        }
         if (cullingTransaction) {
             result = context.commandBuffer().addSubmissionTransaction(cullingTransaction);
             if (!result) { return result; }
@@ -1188,6 +1224,30 @@ public:
 
 private:
     bool tessellationEnabled() const { return boolProperty(&properties(), "tessellation", false); }
+    bool adaptivePatchSplitEnabled() const
+    {
+        return tessellationEnabled() && boolProperty(&properties(), "adaptivePatchSplit", false);
+    }
+    uint32_t adaptivePatchMaxSplitDepth() const
+    {
+        return uint32_t(std::clamp(properties().value("adaptivePatchMaxSplitDepth", 5), 0, 8));
+    }
+    bool adaptivePatchEnableFrustumCull() const
+    {
+        return boolProperty(&properties(), "adaptivePatchEnableFrustumCull", true);
+    }
+    bool adaptivePatchEnableHzbCull() const
+    {
+        return boolProperty(&properties(), "adaptivePatchEnableHzbCull", true);
+    }
+    bool adaptivePatchApplyConeBounds() const
+    {
+        return boolProperty(&properties(), "adaptivePatchApplyConeBounds", true);
+    }
+    float adaptivePatchSoftwareMaxPixels() const
+    {
+        return std::clamp(finiteOr(properties().value("adaptivePatchSoftwareMaxPixels", 32.0f), 32.0f), 1.0f, 1024.0f);
+    }
     bool oitAlphaBlendEnabled() const { return boolProperty(&properties(), "oitAlphaBlend", false); }
     bool toonFeatureOverlayEnabled() const { return boolProperty(&properties(), "toonFeatureOverlay", false); }
     uint32_t oitNodeBudget() const

@@ -638,6 +638,7 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsMaterial
     rhi/StreamSkinningTests.cpp
     rhi/StreamAssemblyTests.cpp
     rhi/StreamVoxelTests.cpp
+    rhi/StreamPatchSplitTests.cpp
     rhi/MaterialRuntimeTests.cpp
     rhi/MaterialProgramTests.cpp
     rhi/RayMaterialTests.cpp

@@ -1,0 +1,499 @@
+#include "RHITest.h"
+#include "SharedPreviewDevice.h"
+#include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
+#include "Runtime/Render/Streamer/StreamerSubsystem.h"
+#include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
+#include "Runtime/Render/Streamer/StreamPatchSplitter.h"
+#include "Runtime/Scene/MeshletStreamAsset.h"
+#include "Runtime/Scene/SceneDocument.h"
+#include "../../Shaders/Interop/StreamPatchSplit.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace metallic::tests {
+namespace {
+
+using namespace metallic::render;
+
+struct PatchSplitVertex {
+    float x, y, z;
+    float nx, ny, nz;
+    float u, v;
+};
+
+std::vector<uint8_t> makeHeightmapRgba8(uint32_t size)
+{
+    std::vector<uint8_t> pixels(size * size * 4u, 255u);
+    for (uint32_t y = 0u; y < size; ++y) {
+        for (uint32_t x = 0u; x < size; ++x) {
+            const size_t i = (size_t(y) * size + x) * 4u;
+            const double fx = double(x) * 6.283185307179586 / double(size);
+            const double fy = double(y) * 6.283185307179586 / double(size);
+            const uint8_t h = static_cast<uint8_t>(std::lround(127.5 + 110.0 * std::sin(fx) * std::sin(fy)));
+            pixels[i + 0u] = h;
+            pixels[i + 1u] = h;
+            pixels[i + 2u] = h;
+            pixels[i + 3u] = 255u;
+        }
+    }
+    return pixels;
+}
+
+bool writeAdaptivePatchSplitFixture(const std::filesystem::path& gltfPath)
+{
+    using Json = nlohmann::json;
+
+    // Mesh 0: Large 2-triangle displaced quad [-3..3] x [-3..3] at z = 0.
+    // Mesh 1: Opaque non-displaced occluder quad [-1.1..1.1] x [-1.1..1.1] at z = 0 (moved per frame).
+    const std::vector<PatchSplitVertex> vertices = {
+        // Mesh 0 (vertices 0..3)
+        {-3.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+        { 3.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+        { 3.0f,  3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+        {-3.0f,  3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        // Mesh 1 (vertices 4..7)
+        {-1.1f, -1.1f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+        { 1.1f, -1.1f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+        { 1.1f,  1.1f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+        {-1.1f,  1.1f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+    };
+    const std::vector<uint32_t> indices = {0u, 1u, 2u, 0u, 2u, 3u};
+
+    auto binPath = gltfPath;
+    binPath.replace_extension(".bin");
+    std::ofstream bin(binPath, std::ios::binary);
+    if (!bin) { return false; }
+    bin.write(reinterpret_cast<const char*>(vertices.data()),
+        static_cast<std::streamsize>(vertices.size() * sizeof(PatchSplitVertex)));
+    bin.write(reinterpret_cast<const char*>(indices.data()),
+        static_cast<std::streamsize>(indices.size() * sizeof(uint32_t)));
+    bin.close();
+
+    const size_t mesh0Bytes = 4u * sizeof(PatchSplitVertex);
+    const size_t mesh1Offset = mesh0Bytes;
+    const size_t mesh1Bytes = 4u * sizeof(PatchSplitVertex);
+    const size_t indexOffset = mesh0Bytes + mesh1Bytes;
+    const size_t indexBytes = indices.size() * sizeof(uint32_t);
+
+    Json displacedMat = {
+        {"name", "DisplacedMat"},
+        {"doubleSided", true},
+        {"pbrMetallicRoughness", {
+            {"baseColorFactor", {0.75, 0.75, 0.75, 1.0}},
+            {"metallicFactor", 0.0},
+            {"roughnessFactor", 0.9},
+        }},
+        {"extras", {
+            {"METALLIC_displacement", {
+                {"magnitude", 0.30},
+                {"center", 0.5},
+                {"texture", {{"index", 0}}},
+            }},
+        }},
+    };
+    Json occluderMat = {
+        {"name", "OccluderMat"},
+        {"doubleSided", true},
+        {"pbrMetallicRoughness", {
+            {"baseColorFactor", {0.2, 0.4, 0.8, 1.0}},
+            {"metallicFactor", 0.0},
+            {"roughnessFactor", 0.8},
+        }},
+    };
+
+    Json doc = {
+        {"asset", {{"version", "2.0"}}},
+        {"scene", 0},
+        {"scenes", Json::array({{{"nodes", {0, 1}}}})},
+        {"nodes", Json::array({
+            {{"name", "DisplacedQuad"}, {"mesh", 0}},
+            {{"name", "OccluderWall"}, {"mesh", 1}, {"translation", {0.0, 0.0, 50.0}}},
+        })},
+        {"meshes", Json::array({
+            {{"primitives", Json::array({{
+                {"attributes", {{"POSITION", 0}, {"NORMAL", 1}, {"TEXCOORD_0", 2}}},
+                {"indices", 6},
+                {"material", 0},
+            }})}},
+            {{"primitives", Json::array({{
+                {"attributes", {{"POSITION", 3}, {"NORMAL", 4}, {"TEXCOORD_0", 5}}},
+                {"indices", 6},
+                {"material", 1},
+            }})}},
+        })},
+        {"buffers", Json::array({{
+            {"uri", binPath.filename().string()},
+            {"byteLength", indexOffset + indexBytes},
+        }})},
+        {"bufferViews", Json::array({
+            {{"buffer", 0}, {"byteOffset", 0}, {"byteLength", mesh0Bytes}, {"byteStride", sizeof(PatchSplitVertex)}},
+            {{"buffer", 0}, {"byteOffset", mesh1Offset}, {"byteLength", mesh1Bytes}, {"byteStride", sizeof(PatchSplitVertex)}},
+            {{"buffer", 0}, {"byteOffset", indexOffset}, {"byteLength", indexBytes}},
+        })},
+        {"accessors", Json::array({
+            // Mesh 0
+            {{"bufferView", 0}, {"byteOffset", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-3.0, -3.0, -0.2}}, {"max", {3.0, 3.0, 0.2}}},
+            {{"bufferView", 0}, {"byteOffset", 12}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+            {{"bufferView", 0}, {"byteOffset", 24}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+            // Mesh 1
+            {{"bufferView", 1}, {"byteOffset", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-1.1, -1.1, -0.05}}, {"max", {1.1, 1.1, 0.05}}},
+            {{"bufferView", 1}, {"byteOffset", 12}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+            {{"bufferView", 1}, {"byteOffset", 24}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+            // Shared quad indices
+            {{"bufferView", 2}, {"byteOffset", 0}, {"componentType", 5125}, {"count", 6}, {"type", "SCALAR"}},
+        })},
+        {"images", Json::array({{{"uri", "Height.png"}}})},
+        {"textures", Json::array({{{"source", 0}}})},
+        {"materials", Json::array({displacedMat, occluderMat})},
+    };
+
+    std::ofstream gltf(gltfPath);
+    if (!gltf) { return false; }
+    gltf << doc.dump(2);
+    gltf.close();
+    return bin.good() && gltf.good();
+}
+
+// ============================================================================
+// Test 1: CPU ABI Layout & Niessner-Loop 2021 Cone Displacement Bounds
+// ============================================================================
+class StreamPatchSplitABIAndConeBoundsTest final : public RHITest {
+public:
+    StreamPatchSplitABIAndConeBoundsTest()
+    {
+        type = RHITestType::Resource;
+        name = "stream_patch_split_abi_and_cone_bounds";
+    }
+
+    RHITestResult run(RHITestContext&) override
+    {
+        if (sizeof(StreamSplitPatch) != 16u ||
+            sizeof(StreamVisibleLeafPatch) != 24u ||
+            sizeof(StreamPatchSplitStats) != 64u ||
+            sizeof(StreamPatchSplitPush) != 112u) {
+            return RHITestResult::fail("Unexpected StreamPatchSplit ABI struct sizes");
+        }
+
+        // Case A: Degenerate flat normal cone (coneCos = 1.0 along +Z) -> zero X/Y bloat!
+        {
+            const float coneCenter[3] = {0.0f, 0.0f, 1.0f};
+            float bMin[3] = {-1.0f, -1.0f, 0.0f};
+            float bMax[3] = { 1.0f,  1.0f, 0.0f};
+            cpuStreamPatchDisplaceBounds(coneCenter, 1.0f, -0.2f, 0.5f, bMin, bMax);
+            if (std::fabs(bMin[0] - (-1.0f)) > 1e-5f || std::fabs(bMax[0] - 1.0f) > 1e-5f ||
+                std::fabs(bMin[1] - (-1.0f)) > 1e-5f || std::fabs(bMax[1] - 1.0f) > 1e-5f ||
+                std::fabs(bMin[2] - (-0.2f)) > 1e-5f || std::fabs(bMax[2] - 0.5f) > 1e-5f) {
+                return RHITestResult::fail("Flat cone displacement bounds bloated X/Y or missed Z");
+            }
+        }
+
+        // Case B: 45-degree normal cone along +Z -> strictly tighter than naive +-0.5 cube in X/Y,
+        // yet conservatively encloses 100% of sampled unit vectors in the cone.
+        auto verifyConservativeEnclosure = [](const float (&axis)[3], float halfAngleRad, float dMin, float dMax,
+            float (&outMin)[3], float (&outMax)[3], std::string& err) -> bool {
+            const float len = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+            const float c[3] = {axis[0] / len, axis[1] / len, axis[2] / len};
+            const float coneCos = std::cos(halfAngleRad);
+            outMin[0] = outMin[1] = outMin[2] = 0.0f;
+            outMax[0] = outMax[1] = outMax[2] = 0.0f;
+            cpuStreamPatchDisplaceBounds(c, coneCos, dMin, dMax, outMin, outMax);
+
+            // Fibonacci sphere sampling to verify 100% enclosure over the cone cap.
+            constexpr int kSamples = 4096;
+            constexpr float kGolden = 2.399963229728653f;
+            for (int i = 0; i < kSamples; ++i) {
+                const float z = 1.0f - (2.0f * (float(i) + 0.5f)) / float(kSamples);
+                const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+                const float phi = float(i) * kGolden;
+                const float n[3] = {r * std::cos(phi), r * std::sin(phi), z};
+                const float dotVal = n[0] * c[0] + n[1] * c[1] + n[2] * c[2];
+                if (dotVal < coneCos + 1e-5f) { continue; }
+                for (float d : {dMin, dMax}) {
+                    for (int a = 0; a < 3; ++a) {
+                        const float p = n[a] * d;
+                        if (p < outMin[a] - 1e-4f || p > outMax[a] + 1e-4f) {
+                            err = "Sampled displaced point escaped cone bounds on axis " + std::to_string(a);
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+
+        std::string err;
+        float bMin[3]{}, bMax[3]{};
+        const float axisZ[3] = {0.0f, 0.0f, 1.0f};
+        if (!verifyConservativeEnclosure(axisZ, 0.78539816f, -0.2f, 0.5f, bMin, bMax, err)) {
+            return RHITestResult::fail("45-deg +Z cone failed: " + err);
+        }
+        // Tightness check: sin(45 deg) * 0.5 ~= 0.35355 < 0.45 (strictly tighter than naive 0.5 cube).
+        if (bMax[0] >= 0.40f || bMax[1] >= 0.40f || bMin[0] <= -0.40f || bMin[1] <= -0.40f) {
+            return RHITestResult::fail("45-deg cone bounds were not tighter than naive cube");
+        }
+
+        const float axisTilted[3] = {-0.4f, -0.7f, 0.5f};
+        if (!verifyConservativeEnclosure(axisTilted, 0.52359878f, -0.35f, 0.25f, bMin, bMax, err)) {
+            return RHITestResult::fail("30-deg tilted cone failed: " + err);
+        }
+
+        return RHITestResult::pass(
+            "ABI verified (16/24/64/112 B) and Niessner-Loop cone displacement bounds are both tight and 100% conservative");
+    }
+};
+
+// ============================================================================
+// Test 2: End-to-End GPU Recursive Ping-Pong Patch Split, Frustum & HZB Culling
+// ============================================================================
+class StreamPatchSplitGPUTest final : public RHITest {
+public:
+    StreamPatchSplitGPUTest()
+    {
+        type = RHITestType::Rendering;
+        name = "stream_patch_split_recursive_frustum_and_hzb";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        std::error_code ec;
+        const auto root = std::filesystem::absolute(context.outputDirectory / name, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+        std::filesystem::create_directories(root, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+
+        std::string log;
+        constexpr uint32_t kHeightSize = 65u;
+        const auto heightPixels = makeHeightmapRgba8(kHeightSize);
+        if (!saveRgba8Png(root / "Height.png", heightPixels.data(), kHeightSize, kHeightSize, log)) {
+            return RHITestResult::fail("Failed to save Height.png: " + log);
+        }
+
+        const auto gltfPath = root / "AdaptivePatchSplit.gltf";
+        if (!writeAdaptivePatchSplitFixture(gltfPath)) {
+            return RHITestResult::fail("Failed to write AdaptivePatchSplit.gltf fixture");
+        }
+        if (!scene::buildMeshletStreamAssetOffline({.sourcePath = gltfPath}, log)) {
+            return RHITestResult::fail("Failed to build meshlet stream asset: " + log);
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load scene document: " + document.lastLoadResult().error);
+        }
+
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+
+        RenderGraph graph;
+        const nlohmann::json camera = {
+            {"eye", {0.0, 0.0, 2.2}},
+            {"center", {0.0, 0.0, 0.0}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 60.0},
+            {"znear", 0.05},
+            {"zfar", 50.0},
+            {"temporalJitter", false},
+        };
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()},
+                {"camera", camera},
+                {"visualization", "coverage"},
+                {"autoLod", false},
+                {"lodLevel", 0},
+                {"temporalJitter", false},
+                {"hybridRaster", false},
+                {"tessellation", true},
+                {"tessellationEdgePixels", 4.0},
+                {"tessellationMaxFactor", 4},
+                {"tessellationMaxSplitDepth", 3},
+                {"adaptivePatchSplit", true},
+                {"adaptivePatchMaxSplitDepth", 5},
+                {"adaptivePatchEnableFrustumCull", true},
+                {"adaptivePatchEnableHzbCull", true},
+                {"adaptivePatchApplyConeBounds", true},
+                {"adaptivePatchSoftwareMaxPixels", 32.0},
+                {"enableClusterRtx", false},
+                {"enableClas", false},
+            }) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()},
+                {"lightingMode", "realtime"},
+                {"debugView", "baseColor"},
+                {"materialBinning", true},
+                {"accumulate", false},
+            }) ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.markOutput("Deferred.color")) {
+            return RHITestResult::fail("Failed to build Adaptive Patch Split render graph");
+        }
+        const uint32_t vbufferId = graph.findNode("VBuffer")->id;
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        preview.setEnvironment({.enabled = false});
+        const auto initResult = metallic::tests::initializeSharedPreview(
+            preview, context.enableValidation, true, false, false);
+        if (hasError(initResult, Error::Unsupported)) {
+            return RHITestResult::skip("Requires mesh shaders and bindless");
+        }
+        if (!initResult) {
+            return RHITestResult::fail("Preview init failed: " + preview.lastLog());
+        }
+
+        auto readStats = [&](MeshletStreamRuntime& runtime, StreamPatchSplitStats& outStats) -> bool {
+            Buffer* statsBuf = runtime.patchSplitStatsBuffer();
+            if (statsBuf == nullptr) { return false; }
+            Device* device = preview.device();
+            Queue* q = device ? device->getQueue(QueueType::Graphics) : nullptr;
+            if (!device || !q) { return false; }
+            auto rb = device->createBuffer({
+                .size = sizeof(StreamPatchSplitStats),
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback,
+            });
+            auto pool = device->createCommandPool(*q);
+            if (!rb || !pool) { return false; }
+            auto cmdRes = (*pool)->createCommandBuffer();
+            if (!cmdRes) { return false; }
+            CommandBuffer& cmd = **cmdRes;
+            if (!cmd.begin()) { return false; }
+            auto src = statsBuf->slice({0u, sizeof(StreamPatchSplitStats)});
+            auto dst = (*rb)->slice({0u, sizeof(StreamPatchSplitStats)});
+            if (!src || !dst) { return false; }
+            if (!cmd.copyBuffer(*src, *dst)) { return false; }
+            if (!cmd.end()) { return false; }
+            CommandBuffer* cmds[] = {&cmd};
+            if (!q->submit({.commandBuffers = cmds}) || !q->waitIdle()) { return false; }
+            (*rb)->invalidate();
+            void* mapped = (*rb)->map();
+            if (!mapped) { return false; }
+            std::memcpy(&outStats, mapped, sizeof(StreamPatchSplitStats));
+            (*rb)->unmap();
+            return true;
+        };
+
+        // Phase A: Unoccluded displaced quad (occluder parked behind camera at z = 50.0).
+        // Prime 2 frames so stream residency and HZB are ready.
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+                if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+                return RHITestResult::fail("Phase A render failed: " + preview.lastLog());
+            }
+        }
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamer || !streamRuntime) {
+            return RHITestResult::fail("Missing StreamerSubsystem or active MeshletStreamRuntime");
+        }
+
+        StreamPatchSplitStats unoccludedStats{};
+        if (!readStats(*streamRuntime, unoccludedStats)) {
+            return RHITestResult::fail("Failed to read back Phase A StreamPatchSplitStats");
+        }
+
+        if (unoccludedStats.seededRootPatches != 2u) {
+            return RHITestResult::fail(
+                "Expected 2 seeded root patches for displaced quad, got " +
+                std::to_string(unoccludedStats.seededRootPatches));
+        }
+        if (unoccludedStats.maxDepthReached < 4u) {
+            return RHITestResult::fail(
+                "Expected GPU Ping-Pong split depth >= 4 (exceeding legacy cap 3), got " +
+                std::to_string(unoccludedStats.maxDepthReached));
+        }
+        if (unoccludedStats.splitInteriorPatches == 0u ||
+            unoccludedStats.frustumCulledPatches == 0u ||
+            unoccludedStats.visibleLeafPatches < 20u ||
+            unoccludedStats.softwareDiceLeaves == 0u ||
+            (unoccludedStats.softwareDiceLeaves + unoccludedStats.hardwareMeshLeaves) != unoccludedStats.visibleLeafPatches ||
+            unoccludedStats.totalDicedTriangles < 200u ||
+            unoccludedStats.queueOverflowCount != 0u) {
+            return RHITestResult::fail(
+                "Phase A stats invariant failed: seeded=" + std::to_string(unoccludedStats.seededRootPatches) +
+                " candidates=" + std::to_string(unoccludedStats.candidatePatches) +
+                " frustumCulled=" + std::to_string(unoccludedStats.frustumCulledPatches) +
+                " interior=" + std::to_string(unoccludedStats.splitInteriorPatches) +
+                " leaves=" + std::to_string(unoccludedStats.visibleLeafPatches) +
+                " swDice=" + std::to_string(unoccludedStats.softwareDiceLeaves) +
+                " hwMesh=" + std::to_string(unoccludedStats.hardwareMeshLeaves) +
+                " dicedTris=" + std::to_string(unoccludedStats.totalDicedTriangles) +
+                " maxDepth=" + std::to_string(unoccludedStats.maxDepthReached) +
+                " overflow=" + std::to_string(unoccludedStats.queueOverflowCount));
+        }
+
+        // Phase B: Move opaque foreground occluder wall to z = 0.85 (in front of the displaced quad center).
+        float4x4 occluderTransform = float4x4::Identity();
+        occluderTransform.SetupByTranslation(float3(0.0f, 0.0f, 0.85f));
+        if (!document.setNodeLocalMatrix(1u, occluderTransform)) {
+            return RHITestResult::fail("Failed to move occluder wall in front of displaced quad");
+        }
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+                return RHITestResult::fail("Phase B occluded render failed: " + preview.lastLog());
+            }
+        }
+        StreamPatchSplitStats occludedStats{};
+        if (!readStats(*streamRuntime, occludedStats)) {
+            return RHITestResult::fail("Failed to read back Phase B StreamPatchSplitStats");
+        }
+        if (occludedStats.seededRootPatches != 2u ||
+            occludedStats.hzbOccludedPatches == 0u ||
+            occludedStats.occludedQueueCount != occludedStats.hzbOccludedPatches ||
+            occludedStats.visibleLeafPatches >= unoccludedStats.visibleLeafPatches ||
+            occludedStats.queueOverflowCount != 0u) {
+            return RHITestResult::fail(
+                "Phase B HZB occlusion check failed: seeded=" + std::to_string(occludedStats.seededRootPatches) +
+                " hzbOccluded=" + std::to_string(occludedStats.hzbOccludedPatches) +
+                " occludedQueue=" + std::to_string(occludedStats.occludedQueueCount) +
+                " leavesOccluded=" + std::to_string(occludedStats.visibleLeafPatches) +
+                " leavesUnoccluded=" + std::to_string(unoccludedStats.visibleLeafPatches) +
+                " overflow=" + std::to_string(occludedStats.queueOverflowCount));
+        }
+
+        // Phase C: Disable per-patch HZB culling with the same foreground occluder -> leaves must recover.
+        if (!graph.setNodeRuntimeProperty(vbufferId, "adaptivePatchEnableHzbCull", false)) {
+            return RHITestResult::fail("Failed to toggle adaptivePatchEnableHzbCull=false");
+        }
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            return RHITestResult::fail("Phase C HZB-off render failed: " + preview.lastLog());
+        }
+        StreamPatchSplitStats noHzbStats{};
+        if (!readStats(*streamRuntime, noHzbStats)) {
+            return RHITestResult::fail("Failed to read back Phase C StreamPatchSplitStats");
+        }
+        if (noHzbStats.hzbOccludedPatches != 0u ||
+            noHzbStats.visibleLeafPatches <= occludedStats.visibleLeafPatches) {
+            return RHITestResult::fail(
+                "Phase C HZB-off recovery check failed: hzbOccluded=" + std::to_string(noHzbStats.hzbOccludedPatches) +
+                " leavesNoHzb=" + std::to_string(noHzbStats.visibleLeafPatches) +
+                " leavesOccluded=" + std::to_string(occludedStats.visibleLeafPatches));
+        }
+
+        return RHITestResult::pass(
+            "GPU Ping-Pong Patch Split verified: maxDepth=" + std::to_string(unoccludedStats.maxDepthReached) +
+            " frustumCulled=" + std::to_string(unoccludedStats.frustumCulledPatches) +
+            " leaves(unoccluded=" + std::to_string(unoccludedStats.visibleLeafPatches) +
+            " [sw=" + std::to_string(unoccludedStats.softwareDiceLeaves) +
+            ",hw=" + std::to_string(unoccludedStats.hardwareMeshLeaves) +
+            "], occluded=" + std::to_string(occludedStats.visibleLeafPatches) +
+            ", hzbCulled=" + std::to_string(occludedStats.hzbOccludedPatches) +
+            ", noHzb=" + std::to_string(noHzbStats.visibleLeafPatches) +
+            ") dicedTris=" + std::to_string(unoccludedStats.totalDicedTriangles));
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(StreamPatchSplitABIAndConeBoundsTest);
+METALLIC_REGISTER_RHI_TEST(StreamPatchSplitGPUTest);
+
+} // namespace
+} // namespace metallic::tests
