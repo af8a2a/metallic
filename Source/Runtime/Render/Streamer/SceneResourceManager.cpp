@@ -112,13 +112,20 @@ Result<const scene::Scene*> SceneResourceManager::resolveScene(
     }
 
     auto loadedScene = std::make_shared<scene::SceneDocument>();
+    const auto streamSource = scene::SceneDocument::streamGeometrySource(resolvedPath);
+    const std::filesystem::path geometrySourcePath =
+        streamSource.path.empty() ? resolvedPath : streamSource.path;
     auto assetPath = propertyPath(properties, "streamAssetPath");
-    assetPath = assetPath.empty() ? scene::meshletStreamAssetPathFor(resolvedPath) : normalizedScenePath(assetPath);
+    assetPath = assetPath.empty() ? scene::meshletStreamAssetPathFor(geometrySourcePath) : normalizedScenePath(assetPath);
     scene::MeshletStreamAsset asset;
     std::string cacheReason;
+    const bool isStreamableGltf =
+        geometrySourcePath.extension() == ".gltf" || geometrySourcePath.extension() == ".glb";
     const bool metadataImport = !requireCpuGeometry &&
-        (resolvedPath.extension() == ".gltf" || resolvedPath.extension() == ".glb") &&
-        asset.open(assetPath, cacheReason) && asset.isRuntimeCompatibleForSource(resolvedPath, cacheReason);
+        !streamSource.path.empty() &&
+        (!streamSource.requiresSourceTriangles || geometrySourcePath.extension() == ".glb") &&
+        isStreamableGltf &&
+        asset.open(assetPath, cacheReason) && asset.isRuntimeCompatibleForSource(geometrySourcePath, cacheReason);
     bool loaded = false;
     if (metadataImport) {
         loaded = loadedScene->loadStreamMetadata(resolvedPath);

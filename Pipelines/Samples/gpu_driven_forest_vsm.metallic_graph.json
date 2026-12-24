@@ -11,7 +11,7 @@
                 "y": 250
             },
             "properties": {
-                "path": "Asset/Forest/ForestScene.gltf",
+                "path": "Asset/Forest/ForestScene.metallic_scene.json",
                 "streamAssetPath": "Asset/MeshletCache/ForestCook/Forest.meshstream.bin",
                 "sceneBinding": "asset",
                 "viewBinding": "global",
@@ -90,9 +90,37 @@
                 "y": 250
             },
             "properties": {
-                "path": "Asset/Forest/ForestScene.gltf",
+                "path": "Asset/Forest/ForestScene.metallic_scene.json",
                 "materialBinning": true,
                 "outputLinear": true,
+                "preExposedHdr": true
+            }
+        },
+        {
+            "id": 9,
+            "name": "Fog",
+            "type": "VolumetricFogPass",
+            "position": {
+                "x": 760,
+                "y": 510
+            },
+            "properties": {
+                "gridPixelSize": 16,
+                "gridSizeZ": 64,
+                "rayTracedShadows": false,
+                "temporalReprojection": true,
+                "localFogVolumes": false
+            }
+        },
+        {
+            "id": 10,
+            "name": "FogComposite",
+            "type": "VolumetricFogCompositePass",
+            "position": {
+                "x": 960,
+                "y": 250
+            },
+            "properties": {
                 "preExposedHdr": true
             }
         },
@@ -105,7 +133,8 @@
                 "y": 250
             },
             "properties": {
-                "preExposedHdr": true
+                "preExposedHdr": true,
+                "artisticExposure": 1.85
             }
         },
         {
@@ -150,6 +179,36 @@
         {
             "id": 4,
             "src": "Deferred.color",
+            "dst": "FogComposite.sceneColor"
+        },
+        {
+            "id": 22,
+            "src": "VBuffer.depth",
+            "dst": "Fog.depth"
+        },
+        {
+            "id": 23,
+            "src": "VBuffer.rasterInfo",
+            "dst": "Fog.rasterInfo"
+        },
+        {
+            "id": 24,
+            "src": "VBuffer.depth",
+            "dst": "FogComposite.depth"
+        },
+        {
+            "id": 25,
+            "src": "Fog.integrated",
+            "dst": "FogComposite.integrated"
+        },
+        {
+            "id": 26,
+            "src": "Fog.view",
+            "dst": "FogComposite.view"
+        },
+        {
+            "id": 27,
+            "src": "FogComposite.color",
             "dst": "AutoExposure.source"
         },
         {

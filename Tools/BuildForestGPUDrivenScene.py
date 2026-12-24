@@ -1802,9 +1802,71 @@ def build_forest_scene(
     out_gltf = forest_root / "ForestScene.gltf"
     builder.save(out_gltf, "ForestScene.bin")
 
+    scene_doc_path = forest_root / "ForestScene.metallic_scene.json"
+    scene_doc = {
+        "version": 3,
+        "source": "ForestScene.gltf",
+        "sceneIndex": 0,
+        "nodes": [],
+        "world": {
+            "environment": {
+                "source": "physicalAtmosphere",
+                "enabled": True,
+                "visible": True,
+                "sun": {
+                    "enabled": True,
+                    "castShadowsOnAtmosphere": True,
+                    "direction": [0.180, -0.596, 0.782],
+                    "color": [1.0, 0.97, 0.91],
+                    "illuminance": 0.0,
+                    "angularRadius": 0.00465,
+                    "topOfAtmosphereIrradiance": [1.474, 1.8504, 1.91198],
+                },
+                "moon": {"enabled": False},
+                "atmosphere": {
+                    "aerialPerspectiveStartDepthKm": 0.04,
+                    "maxAerialDistanceKm": 12.0,
+                    "rayleighScattering": [0.0068, 0.0175, 0.0500],
+                    "rayleighScaleHeightKm": 8.0,
+                    "mieScattering": [0.0052, 0.0056, 0.0062],
+                    "mieExtinction": [0.0056, 0.0060, 0.0067],
+                    "mieScaleHeightKm": 1.4,
+                    "mieAnisotropy": 0.78,
+                    "groundAlbedo": [0.26, 0.30, 0.24],
+                },
+                "volumetricFog": {
+                    "enabled": True,
+                    "density": 0.0072,
+                    "heightFalloff": 0.14,
+                    "heightMeters": 50.0,
+                    "secondDensity": 0.0036,
+                    "secondHeightFalloff": 0.022,
+                    "secondHeightOffsetMeters": 210.0,
+                    "extinctionScale": 1.0,
+                    "distanceMeters": 2600.0,
+                    "startDistanceMeters": 170.0,
+                    "nearFadeInDistanceMeters": 300.0,
+                    "albedo": [0.40, 0.66, 1.00],
+                    "scatteringDistribution": 0.28,
+                    "directionalScatteringIntensity": 0.55,
+                    "skyLightVolumetricScatteringIntensity": 3.40,
+                },
+            },
+            "lighting": {
+                "exposureEV100": 13.0,
+                "autoExposure": {
+                    "enabled": True,
+                    "compensation": 0.90,
+                },
+                "lights": [],
+            },
+        },
+    }
+    scene_doc_path.write_text(json.dumps(scene_doc, indent=4) + "\n", encoding="utf-8")
+
     print(
         f"[Done] Wrote {out_gltf} ({out_gltf.stat().st_size / 1e6:.2f} MB) + "
-        f"ForestScene.bin ({builder.bin_size / 1e6:.2f} MB) in {time.time() - t0:.1f}s"
+        f"ForestScene.bin ({builder.bin_size / 1e6:.2f} MB) + {scene_doc_path.name} in {time.time() - t0:.1f}s"
     )
     print(
         f"  meshes={len(builder.meshes)} materials={len(builder.materials)} "

@@ -959,21 +959,11 @@ public:
     std::string_view category() const override { return "GPUDriven"; }
     std::string_view description() const override
     {
-        return "Lightweight NVIDIA Forest clearing with SpeedTree assemblies, scatter foliage, weathered dropship, streamed visibility, realtime OpenPBR, RT shadows, auto exposure and DLSS-SR.";
+        return "2.2 km NVIDIA alpine canyon Forest with full-canopy SpeedTree Nanite Assemblies, 4x4x4 Nanite Voxels, physical morning atmosphere, aerial perspective, volumetric height fog, RT shadows, auto exposure and DLSS-SR.";
     }
-    std::string scenePath() const override { return "Asset/Forest/ForestScene.gltf"; }
+    std::string scenePath() const override { return "Asset/Forest/ForestScene.metallic_scene.json"; }
     bool loadSceneInEditor() const override { return false; }
     std::string graphPath() const override { return "Pipelines/Samples/gpu_driven_forest.metallic_graph.json"; }
-    std::optional<RenderSampleEnvironmentDesc> environment() const override
-    {
-        return RenderSampleEnvironmentDesc{
-            .enabled = true,
-            .path = "Asset/Forest/Generated/forest_daylight_sky.exr",
-            .intensity = 1.0f,
-            .rotationDegrees = 0.0f,
-            .visible = true,
-        };
-    }
 };
 
 class GPUDrivenForestVSMSample final : public RealtimeLightingSample {
@@ -983,22 +973,12 @@ public:
     std::string_view category() const override { return "GPUDriven"; }
     std::string_view description() const override
     {
-        return "Lightweight NVIDIA Forest clearing with streamed visibility, Virtual Shadow Maps, realtime OpenPBR and auto exposure (no Streamline required).";
+        return "2.2 km NVIDIA alpine canyon Forest with Nanite Assemblies, 4x4x4 Voxels, Virtual Shadow Maps, physical atmosphere, volumetric height fog and auto exposure (no Streamline required).";
     }
-    std::string scenePath() const override { return "Asset/Forest/ForestScene.gltf"; }
+    std::string scenePath() const override { return "Asset/Forest/ForestScene.metallic_scene.json"; }
     bool loadSceneInEditor() const override { return false; }
     std::string graphPath() const override { return "Pipelines/Samples/gpu_driven_forest_vsm.metallic_graph.json"; }
     bool requiresStreamline() const override { return false; }
-    std::optional<RenderSampleEnvironmentDesc> environment() const override
-    {
-        return RenderSampleEnvironmentDesc{
-            .enabled = true,
-            .path = "Asset/Forest/Generated/forest_daylight_sky.exr",
-            .intensity = 1.0f,
-            .rotationDegrees = 0.0f,
-            .visible = true,
-        };
-    }
 };
 
 class GPUDrivenVisibilitySample final : public RenderSample {
