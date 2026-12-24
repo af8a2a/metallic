@@ -812,6 +812,7 @@ void MeshletStreamRuntime::reset()
     voxelRayTracing_.reset();
     recomputeTangents_.reset();
     patchSplitter_.reset();
+    patchDiceRasterizer_.reset();
     tlasInstanceCapacity_ = 0;
     retiredTlas_.clear();
     retiredTlasBuffers_.clear();

@@ -17,6 +17,7 @@ public static const uint kStreamPatchFlagHzbCull        = METALLIC_STREAM_PATCH_
 public static const uint kStreamPatchFlagRecordOccluded = METALLIC_STREAM_PATCH_FLAG_RECORD_OCCLUDED;
 public static const uint kStreamPatchFlagSeedOccluded   = METALLIC_STREAM_PATCH_FLAG_SEED_FROM_OCCLUDED;
 public static const uint kStreamPatchFlagConeBounds     = METALLIC_STREAM_PATCH_FLAG_APPLY_CONE_BOUNDS;
+public static const uint kStreamPatchDeferLegacyFlag    = METALLIC_STREAM_PATCH_DEFER_LEGACY_FLAG;
 
 public uint packStreamPatchRecordTri(uint recordIndex, uint triIndex)
 {
@@ -62,6 +63,51 @@ public float3 evalStreamPatchCorner(uint encodedBary, float3 p[3])
         return lerp(p[a], p[c], b[c]);
     }
     return p[0] * b.x + p[1] * b.y + p[2] * b.z;
+}
+
+// Boundary-snapped 15-bit dyadic domain mapping (matches VisibilityTessellation::tessPatchDomain
+// at BarycentricMax = 32768) so SW Micropoly Dice, HW Mesh Hybrid, and SW Resolve agree
+// bit-for-bit on shared edges across adjacent patches of different depths.
+public float3 streamPatchLeafDomain(float3 local, uint3 rates, uint3 patch, float3 source[3])
+{
+    float3 corners[3];
+    corners[0] = unpackStreamPatchBary(patch.x);
+    corners[1] = unpackStreamPatchBary(patch.y);
+    corners[2] = unpackStreamPatchBary(patch.z);
+    uint zero = local.z < 1e-7 ? 2u : (local.x < 1e-7 ? 0u : (local.y < 1e-7 ? 1u : 3u));
+    if (zero < 3u) {
+        uint a = (zero + 1u) % 3u;
+        uint b = (zero + 2u) % 3u;
+        uint rate = max(rates[a], 1u);
+        uint step = uint(round(local[b] * float(rate)));
+        if (streamPatchPointAfter(evalStreamPatchCorner(patch[a], source), evalStreamPatchCorner(patch[b], source))) {
+            uint t = a; a = b; b = t;
+            step = rate - step;
+        }
+        return lerp(corners[a], corners[b], float(step) / float(rate));
+    }
+    return corners[0] * local.x + corners[1] * local.y + corners[2] * local.z;
+}
+
+// Single unified clip projection from ViewConstants.currentBasis (bit-exact with
+// RasterCluster.slang::streamProjectWorldToClip for HW/SW seam parity).
+public float4 streamPatchWorldToClip(float3 worldPosition, ViewConstants view)
+{
+    float3 delta = worldPosition - view.current.eye.xyz;
+    float viewZ = dot(delta, view.currentBasis.forward.xyz);
+    bool ortho = view.currentBasis.upHalfFov.w > 0.5;
+    float nearZ = max(view.current.clipOrtho.x, 0.0001);
+    float farZ = max(view.current.clipOrtho.y, nearZ + 0.0001);
+    float depth = conservativeProjectDepth(viewZ, nearZ, farZ, ortho);
+    float clipX = dot(delta, view.currentBasis.rightHalfFov.xyz) * view.currentBasis.projection.x;
+    float clipY = dot(delta, view.currentBasis.upHalfFov.xyz) * view.currentBasis.projection.y;
+    float4 clip = ortho ? float4(clipX, clipY, depth, 1.0) : float4(clipX, clipY, depth * viewZ, viewZ);
+    if (view.frame.z != 0u) {
+        clip.xy -= 2.0 * float2(view.jitter.x * view.currentBasis.forward.w,
+            -view.jitter.y * view.currentBasis.rightHalfFov.w) * clip.w;
+    }
+    clip.y = -clip.y;
+    return clip;
 }
 
 // Crack-free red/green dyadic split (1 marked edge -> 2, 2 marked -> 3, 3 marked -> 4).

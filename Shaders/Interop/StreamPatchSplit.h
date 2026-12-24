@@ -109,11 +109,60 @@ METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchSplitPush
     METALLIC_STREAM_PATCH_PUBLIC uint32_t flagsAndSlots;    // [7..0] flags, [8] inSlot, [15..9] reserved, [31..16] phase
 };
 
+// High bit in GPUDrivenStreamAssetPush::tessellationMaxSplitDepth signals
+// streamTessellationTask to publish visible cluster records while deferring
+// displaced geometry draws to the Phase 2 Adaptive Patch Dice pipeline.
+#define METALLIC_STREAM_PATCH_DEFER_LEGACY_FLAG (1u << 31u)
+
+// 32 B Phase 2 GPU telemetry for SW Micropoly Dice + HW Mesh Hybrid rasterization.
+METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchDiceStats
+{
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t swLeafCount;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t hwLeafCount;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t swDicedTriangles;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t hwDicedTriangles;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t swRasterizedTriangles;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t swResolvedPixels;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved1;
+};
+
+// 96 B push-constant packet for StreamPatchDice.slang (Compute + Mesh + Resolve).
+METALLIC_STREAM_PATCH_PUBLIC struct StreamPatchDicePush
+{
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t visibleRecordsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t activeGroupsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t pageBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t pageTableBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t streamParamsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t gpuSceneInstancesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t tessellationBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t viewConstantsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t skinInstancesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t skinBonesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t skinWeightsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t skinPageTableBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t visibleLeavesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t splitStatsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t swLeafIndicesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t hwLeafIndicesBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t diceIndirectBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t diceStatsBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t swPixelBuffer;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t leafCapacity;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t width;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t height;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t flags;
+    METALLIC_STREAM_PATCH_PUBLIC uint32_t reserved0;
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(StreamSplitPatch) == 16);
 static_assert(sizeof(StreamVisibleLeafPatch) == 24);
 static_assert(sizeof(StreamPatchSplitStats) == 64);
 static_assert(sizeof(StreamPatchSplitPush) == 112);
+static_assert(sizeof(StreamPatchDiceStats) == 32);
+static_assert(sizeof(StreamPatchDicePush) == 96);
 } // namespace metallic::render
 #endif
 #undef METALLIC_STREAM_PATCH_PUBLIC

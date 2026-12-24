@@ -852,6 +852,53 @@ Result<> MeshletStreamRuntime::cmdSplitAdaptivePatches(
     return result;
 }
 
+Result<> MeshletStreamRuntime::cmdRasterizeAdaptivePatches(
+    CommandBuffer& commandBuffer,
+    const StreamPatchDiceInputs& overrides)
+{
+    Buffer* effectiveView = overrides.viewConstants != nullptr
+        ? overrides.viewConstants
+        : fallbackViewConstantsBuffer_.get();
+    if (!ready() || !patchSplitter_ || overrides.tessellationBuffer == nullptr || effectiveView == nullptr) {
+        return {};
+    }
+    if (visibleClusterBuffer_ == nullptr || activeGroupBuffer_ == nullptr ||
+        pageBuffer_ == nullptr || pageTableBuffer_ == nullptr || paramsBuffer_ == nullptr) {
+        return {};
+    }
+    if (!patchDiceRasterizer_) {
+        std::string initLog;
+        auto rasterizer = std::make_shared<StreamPatchDiceRasterizer>();
+        if (auto r = rasterizer->initialize(*device_, registry_, 262144u, initLog); !r) {
+            spdlog::error("[MeshletStreamRuntime] StreamPatchDiceRasterizer initialize failed: {}", initLog);
+            return r;
+        }
+        patchDiceRasterizer_ = std::move(rasterizer);
+    }
+    if (auto* recording = RenderFrameContext::from(commandBuffer)) {
+        recording->retain(patchDiceRasterizer_);
+    }
+    StreamPatchDiceInputs inputs = overrides;
+    inputs.visibleRecords = visibleClusterBuffer_.get();
+    inputs.activeGroups = activeGroupBuffer_.get();
+    inputs.pageBuffer = pageBuffer_.get();
+    inputs.pageTable = pageTableBuffer_.get();
+    inputs.streamParams = paramsBuffer_.get();
+    inputs.viewConstants = effectiveView;
+    inputs.visibleLeaves = patchSplitter_->visibleLeavesBuffer();
+    inputs.splitStats = patchSplitter_->statsBuffer();
+    inputs.skinning = streamSkinningView_;
+    if (inputs.leafCapacity == 0u) {
+        inputs.leafCapacity = 262144u;
+    }
+    std::string log;
+    auto result = patchDiceRasterizer_->recordRasterize(commandBuffer, inputs, log);
+    if (!result) {
+        spdlog::error("[MeshletStreamRuntime] StreamPatchDiceRasterizer record failed: {}", log);
+    }
+    return result;
+}
+
 Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
 {
     if (!streamAssemblyView_.valid()) {

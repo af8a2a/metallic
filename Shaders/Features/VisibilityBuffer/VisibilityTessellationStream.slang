@@ -89,6 +89,7 @@ void streamTessellationTask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
             g_TessPatches.enabled = enabled ? 1u : 0u;
         }
         if (!enabled) { count = first == 0u && lane == 0u ? 1u : 0u; }
+        else if ((push.tessellationMaxSplitDepth & kStreamPatchDeferLegacyFlag) != 0u) { count = 0u; }
         else if (lane < kTessRootsPerTask && first + lane < triangleCount) {
             uint address = c.triangleBaseByte + (first + lane) * 3u;
             uint3 tri = uint3(readPageByte(pages, address), readPageByte(pages, address + 1u), readPageByte(pages, address + 2u));
@@ -108,7 +109,7 @@ void streamTessellationTask(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
                 view.orthographic = vc.currentBasis.upHalfFov.w > 0.5;
                 view.pixelScale = vc.current.viewport.z / max(2.0 * length(vc.currentBasis.upHalfFov.xyz), 0.0001);
                 view.nearPlane = vc.current.clipOrtho.x;
-                count = tessBuildLeaves(lane, source, view, push.tessellationEdgePixels, push.tessellationMaxFactor, push.tessellationMaxSplitDepth);
+                count = tessBuildLeaves(lane, source, view, push.tessellationEdgePixels, push.tessellationMaxFactor, push.tessellationMaxSplitDepth & 0xffu);
             }
         }
     }

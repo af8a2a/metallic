@@ -22,6 +22,7 @@
 #include "Runtime/Render/Streamer/StreamAssemblyRayShadow.h"
 #include "Runtime/Render/Streamer/StreamRecomputeTangents.h"
 #include "Runtime/Render/Streamer/StreamPatchSplitter.h"
+#include "Runtime/Render/Streamer/StreamPatchDiceRasterizer.h"
 #include "Runtime/Render/Streamer/StreamVoxelRasterizer.h"
 #include "Runtime/Render/Streamer/StreamVoxelRayTracing.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
@@ -1051,6 +1052,13 @@ public:
     {
         return patchSplitter_ ? patchSplitter_->occludedPatchesBuffer() : nullptr;
     }
+    Result<> cmdRasterizeAdaptivePatches(
+        CommandBuffer& commandBuffer,
+        const StreamPatchDiceInputs& overrides);
+    Buffer* patchDiceStatsBuffer() const
+    {
+        return patchDiceRasterizer_ ? patchDiceRasterizer_->statsBuffer() : nullptr;
+    }
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1284,6 +1292,7 @@ private:
     std::shared_ptr<StreamVoxelRayTracing> voxelRayTracing_;
     std::shared_ptr<StreamRecomputeTangents> recomputeTangents_;
     std::shared_ptr<StreamPatchSplitter> patchSplitter_;
+    std::shared_ptr<StreamPatchDiceRasterizer> patchDiceRasterizer_;
     uint32_t tlasInstanceCapacity_ = 0;
     std::vector<std::unique_ptr<Buffer>> retiredTlasBuffers_;
     std::vector<std::unique_ptr<RayTracingAccelerationStructure>> retiredTlas_;

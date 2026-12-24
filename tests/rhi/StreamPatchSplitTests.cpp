@@ -177,8 +177,10 @@ public:
         if (sizeof(StreamSplitPatch) != 16u ||
             sizeof(StreamVisibleLeafPatch) != 24u ||
             sizeof(StreamPatchSplitStats) != 64u ||
-            sizeof(StreamPatchSplitPush) != 112u) {
-            return RHITestResult::fail("Unexpected StreamPatchSplit ABI struct sizes");
+            sizeof(StreamPatchSplitPush) != 112u ||
+            sizeof(StreamPatchDiceStats) != 32u ||
+            sizeof(StreamPatchDicePush) != 96u) {
+            return RHITestResult::fail("Unexpected StreamPatchSplit/Dice ABI struct sizes");
         }
 
         // Case A: Degenerate flat normal cone (coneCos = 1.0 along +Z) -> zero X/Y bloat!
@@ -492,8 +494,418 @@ public:
     }
 };
 
+// ============================================================================
+// Test 3: Phase 2 SW Micropoly Compute Dice + HW Mesh Hybrid Visual Parity
+// ============================================================================
+class StreamPatchDiceSWHWVisualParityTest final : public RHITest {
+public:
+    StreamPatchDiceSWHWVisualParityTest()
+    {
+        type = RHITestType::Rendering;
+        name = "stream_patch_dice_sw_hw_visual_parity";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        std::error_code ec;
+        const auto root = std::filesystem::absolute(context.outputDirectory / name, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+        std::filesystem::create_directories(root, ec);
+        if (ec) { return RHITestResult::fail(ec.message()); }
+
+        std::string log;
+        constexpr uint32_t kHeightSize = 65u;
+        std::vector<uint8_t> heightPixels(kHeightSize * kHeightSize * 4u, 255u);
+        for (uint32_t y = 0u; y < kHeightSize; ++y) {
+            for (uint32_t x = 0u; x < kHeightSize; ++x) {
+                const size_t i = (size_t(y) * kHeightSize + x) * 4u;
+                const double fx = double(x) * 6.283185307179586 / double(kHeightSize);
+                const double fy = double(y) * 6.283185307179586 / double(kHeightSize);
+                heightPixels[i + 0u] = static_cast<uint8_t>(std::lround(127.5 + 100.0 * std::sin(fx) * std::sin(fy)));
+                heightPixels[i + 1u] = static_cast<uint8_t>((x * 255u) / (kHeightSize - 1u));
+                heightPixels[i + 2u] = static_cast<uint8_t>((y * 255u) / (kHeightSize - 1u));
+                heightPixels[i + 3u] = 255u;
+            }
+        }
+        if (!saveRgba8Png(root / "Height.png", heightPixels.data(), kHeightSize, kHeightSize, log)) {
+            return RHITestResult::fail("Failed to save Height.png: " + log);
+        }
+
+        // Build displaced undulating surface + movable foreground non-displaced occluder.
+        const auto gltfPath = root / "AdaptivePatchDice.gltf";
+        {
+            using Json = nlohmann::json;
+            const std::vector<PatchSplitVertex> vertices = {
+                {-1.5f, -1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+                { 1.5f, -1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+                { 1.5f,  1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+                {-1.5f,  1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+                {-0.85f, -0.85f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+                { 0.85f, -0.85f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+                { 0.85f,  0.85f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+                {-0.85f,  0.85f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+            };
+            const std::vector<uint32_t> indices = {0u, 1u, 2u, 0u, 2u, 3u};
+            auto binPath = gltfPath;
+            binPath.replace_extension(".bin");
+            std::ofstream bin(binPath, std::ios::binary);
+            if (!bin) { return RHITestResult::fail("Failed to open binary fixture"); }
+            bin.write(reinterpret_cast<const char*>(vertices.data()),
+                static_cast<std::streamsize>(vertices.size() * sizeof(PatchSplitVertex)));
+            bin.write(reinterpret_cast<const char*>(indices.data()),
+                static_cast<std::streamsize>(indices.size() * sizeof(uint32_t)));
+            bin.close();
+
+            const size_t meshBytes = 4u * sizeof(PatchSplitVertex);
+            const size_t indexOffset = 2u * meshBytes;
+            const size_t indexBytes = indices.size() * sizeof(uint32_t);
+
+            Json displacedMat = {
+                {"name", "DisplacedSurface"},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {
+                    {"baseColorTexture", {{"index", 0}}},
+                    {"metallicFactor", 0.0},
+                    {"roughnessFactor", 1.0},
+                }},
+                {"extras", {
+                    {"METALLIC_displacement", {
+                        {"magnitude", 0.40},
+                        {"center", 0.5},
+                        {"texture", {{"index", 0}}},
+                    }},
+                }},
+            };
+            Json occluderMat = {
+                {"name", "BlueOccluder"},
+                {"doubleSided", true},
+                {"pbrMetallicRoughness", {
+                    {"baseColorFactor", {0.05, 0.25, 0.95, 1.0}},
+                    {"metallicFactor", 0.0},
+                    {"roughnessFactor", 0.9},
+                }},
+            };
+            Json doc = {
+                {"asset", {{"version", "2.0"}}},
+                {"scene", 0},
+                {"scenes", Json::array({{{"nodes", {0, 1}}}})},
+                {"nodes", Json::array({
+                    {{"name", "DisplacedSurface"}, {"mesh", 0}},
+                    {{"name", "BlueOccluder"}, {"mesh", 1}, {"translation", {0.0, 0.0, 50.0}}},
+                })},
+                {"meshes", Json::array({
+                    {{"primitives", Json::array({{
+                        {"attributes", {{"POSITION", 0}, {"NORMAL", 1}, {"TEXCOORD_0", 2}}},
+                        {"indices", 6}, {"material", 0},
+                    }})}},
+                    {{"primitives", Json::array({{
+                        {"attributes", {{"POSITION", 3}, {"NORMAL", 4}, {"TEXCOORD_0", 5}}},
+                        {"indices", 6}, {"material", 1},
+                    }})}},
+                })},
+                {"buffers", Json::array({{{"uri", binPath.filename().string()}, {"byteLength", indexOffset + indexBytes}}})},
+                {"bufferViews", Json::array({
+                    {{"buffer", 0}, {"byteOffset", 0}, {"byteLength", meshBytes}, {"byteStride", sizeof(PatchSplitVertex)}},
+                    {{"buffer", 0}, {"byteOffset", meshBytes}, {"byteLength", meshBytes}, {"byteStride", sizeof(PatchSplitVertex)}},
+                    {{"buffer", 0}, {"byteOffset", indexOffset}, {"byteLength", indexBytes}},
+                })},
+                {"accessors", Json::array({
+                    {{"bufferView", 0}, {"byteOffset", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-1.5, -1.5, -0.3}}, {"max", {1.5, 1.5, 0.3}}},
+                    {{"bufferView", 0}, {"byteOffset", 12}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+                    {{"bufferView", 0}, {"byteOffset", 24}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+                    {{"bufferView", 1}, {"byteOffset", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-0.85, -0.85, -0.05}}, {"max", {0.85, 0.85, 0.05}}},
+                    {{"bufferView", 1}, {"byteOffset", 12}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+                    {{"bufferView", 1}, {"byteOffset", 24}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+                    {{"bufferView", 2}, {"byteOffset", 0}, {"componentType", 5125}, {"count", 6}, {"type", "SCALAR"}},
+                })},
+                {"images", Json::array({{{"uri", "Height.png"}}})},
+                {"textures", Json::array({{{"source", 0}}})},
+                {"materials", Json::array({displacedMat, occluderMat})},
+            };
+            std::ofstream gltf(gltfPath);
+            gltf << doc.dump(2);
+            gltf.close();
+            if (!gltf.good()) { return RHITestResult::fail("Failed to write AdaptivePatchDice.gltf"); }
+        }
+        if (!scene::buildMeshletStreamAssetOffline({.sourcePath = gltfPath}, log)) {
+            return RHITestResult::fail("Failed to build stream asset: " + log);
+        }
+
+        scene::SceneDocument document;
+        if (!document.load(gltfPath)) {
+            return RHITestResult::fail("Failed to load scene document: " + document.lastLoadResult().error);
+        }
+
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+
+        // Angled camera so near patches are larger (HW Mesh) and far patches are smaller (SW Dice),
+        // and height displacement strongly alters silhouettes & shading normals.
+        const nlohmann::json camera = {
+            {"eye", {0.0, -1.65, 2.55}},
+            {"center", {0.0, 0.0, 0.0}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 55.0},
+            {"znear", 0.05},
+            {"zfar", 40.0},
+            {"temporalJitter", false},
+        };
+
+        RenderGraph graph;
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()},
+                {"camera", camera},
+                {"visualization", "coverage"},
+                {"autoLod", false},
+                {"lodLevel", 0},
+                {"temporalJitter", false},
+                {"hybridRaster", false},
+                {"tessellation", true},
+                {"tessellationEdgePixels", 4.0},
+                {"tessellationMaxFactor", 4},
+                {"tessellationMaxSplitDepth", 3},
+                {"adaptivePatchSplit", false},
+                {"adaptivePatchRaster", false},
+                {"adaptivePatchMaxSplitDepth", 3},
+                {"adaptivePatchEnableFrustumCull", true},
+                {"adaptivePatchEnableHzbCull", true},
+                {"adaptivePatchApplyConeBounds", true},
+                {"adaptivePatchSoftwareMaxPixels", 1024.0},
+                {"enableClusterRtx", false},
+                {"enableClas", false},
+            }) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()},
+                {"lightingMode", "realtime"},
+                {"debugView", "baseColor"},
+                {"materialBinning", true},
+                {"accumulate", false},
+            }) ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.markOutput("Deferred.color")) {
+            return RHITestResult::fail("Failed to build Phase 2 render graph");
+        }
+        const uint32_t vbufferId = graph.findNode("VBuffer")->id;
+        const uint32_t deferredId = graph.findNode("Deferred")->id;
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        preview.setEnvironment({.enabled = false});
+        const auto initResult = metallic::tests::initializeSharedPreview(
+            preview, context.enableValidation, true, false, false);
+        if (hasError(initResult, Error::Unsupported)) {
+            return RHITestResult::skip("Requires mesh shaders and bindless");
+        }
+        if (!initResult) {
+            return RHITestResult::fail("Preview init failed: " + preview.lastLog());
+        }
+
+        auto readBufferStruct = [&]<typename T>(Buffer* buf, T& outVal) -> bool {
+            if (buf == nullptr) { return false; }
+            Device* device = preview.device();
+            Queue* q = device ? device->getQueue(QueueType::Graphics) : nullptr;
+            if (!device || !q) { return false; }
+            auto rb = device->createBuffer({
+                .size = sizeof(T),
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback,
+            });
+            auto pool = device->createCommandPool(*q);
+            if (!rb || !pool) { return false; }
+            auto cmdRes = (*pool)->createCommandBuffer();
+            if (!cmdRes) { return false; }
+            CommandBuffer& cmd = **cmdRes;
+            if (!cmd.begin()) { return false; }
+            auto src = buf->slice({0u, sizeof(T)});
+            auto dst = (*rb)->slice({0u, sizeof(T)});
+            if (!src || !dst || !cmd.copyBuffer(*src, *dst) || !cmd.end()) { return false; }
+            CommandBuffer* cmds[] = {&cmd};
+            if (!q->submit({.commandBuffers = cmds}) || !q->waitIdle()) { return false; }
+            (*rb)->invalidate();
+            void* mapped = (*rb)->map();
+            if (!mapped) { return false; }
+            std::memcpy(&outVal, mapped, sizeof(T));
+            (*rb)->unmap();
+            return true;
+        };
+
+        auto renderView = [&](const char* debugView, std::vector<uint32_t>& outPixels) -> bool {
+            if (!graph.setNodeRuntimeProperty(deferredId, "debugView", debugView)) { return false; }
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                if (!preview.render(graph, kWidth, kHeight, "Deferred.color", true)) { return false; }
+            }
+            outPixels = preview.pixels();
+            return outPixels.size() == size_t(kWidth) * kHeight;
+        };
+
+        auto compareFrames = [&](const std::vector<uint32_t>& ref, const std::vector<uint32_t>& actual,
+                                 const char* label, std::string& err) -> bool {
+            size_t covered = 0u, outliers = 0u;
+            uint64_t absDiffSum = 0u;
+            for (size_t i = 0u; i < ref.size(); ++i) {
+                covered += (ref[i] & 0xffffffu) != 0u;
+                int maxCh = 0;
+                for (uint32_t shift : {0u, 8u, 16u}) {
+                    const int d = std::abs(int((ref[i] >> shift) & 255u) - int((actual[i] >> shift) & 255u));
+                    absDiffSum += uint64_t(d);
+                    maxCh = std::max(maxCh, d);
+                }
+                outliers += (maxCh > 12);
+            }
+            const double meanDiff = double(absDiffSum) / double(ref.size() * 3u);
+            if (covered < 10000u || meanDiff > 2.5 || outliers > ref.size() / 40u) {
+                err = std::string(label) + " mismatch vs legacy reference: covered=" + std::to_string(covered) +
+                    " meanDiff=" + std::to_string(meanDiff) + " outliers=" + std::to_string(outliers);
+                return false;
+            }
+            return true;
+        };
+
+        // 1. Capture Legacy Tessellation reference (baseColor + shadingNormal).
+        std::vector<uint32_t> refBaseColor, refNormal;
+        if (!renderView("baseColor", refBaseColor) || !renderView("shadingNormal", refNormal)) {
+            return RHITestResult::fail("Legacy tessellation reference render failed: " + preview.lastLog());
+        }
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamer || !streamRuntime) {
+            return RHITestResult::fail("Missing StreamerSubsystem or active MeshletStreamRuntime");
+        }
+
+        // Enable Phase 2 Adaptive Patch Rasterization (bypasses legacy displaced Task/Mesh!).
+        if (!graph.setNodeRuntimeProperty(vbufferId, "adaptivePatchRaster", true)) {
+            return RHITestResult::fail("Failed to enable adaptivePatchRaster");
+        }
+
+        // 2. Mode A: Pure SW Micropoly Compute Dice (swMaxPx = 1024 -> all leaves SW).
+        if (!graph.setNodeRuntimeProperty(vbufferId, "adaptivePatchSoftwareMaxPixels", 1024.0f)) {
+            return RHITestResult::fail("Failed to set swMaxPx=1024");
+        }
+        std::vector<uint32_t> swBaseColor, swNormal;
+        if (!renderView("baseColor", swBaseColor) || !renderView("shadingNormal", swNormal)) {
+            return RHITestResult::fail("Pure SW Dice render failed: " + preview.lastLog());
+        }
+        StreamPatchDiceStats swStats{};
+        if (!readBufferStruct(streamRuntime->patchDiceStatsBuffer(), swStats)) {
+            return RHITestResult::fail("Failed to read SW Dice stats");
+        }
+        if (swStats.swLeafCount == 0u || swStats.hwLeafCount != 0u ||
+            swStats.swDicedTriangles == 0u || swStats.swRasterizedTriangles == 0u ||
+            swStats.swResolvedPixels < 5000u) {
+            return RHITestResult::fail(
+                "Pure SW Dice routing check failed: swLeaves=" + std::to_string(swStats.swLeafCount) +
+                " hwLeaves=" + std::to_string(swStats.hwLeafCount) +
+                " swDicedTris=" + std::to_string(swStats.swDicedTriangles) +
+                " swRasterTris=" + std::to_string(swStats.swRasterizedTriangles) +
+                " swResolvedPx=" + std::to_string(swStats.swResolvedPixels));
+        }
+        std::string cmpErr;
+        if (!compareFrames(refBaseColor, swBaseColor, "PureSW/baseColor", cmpErr) ||
+            !compareFrames(refNormal, swNormal, "PureSW/shadingNormal", cmpErr)) {
+            return RHITestResult::fail(cmpErr);
+        }
+
+        // 3. Mode B: Pure HW Mesh Hybrid (swMaxPx = 1 -> all leaves HW Mesh).
+        if (!graph.setNodeRuntimeProperty(vbufferId, "adaptivePatchSoftwareMaxPixels", 1.0f)) {
+            return RHITestResult::fail("Failed to set swMaxPx=1");
+        }
+        std::vector<uint32_t> hwBaseColor, hwNormal;
+        if (!renderView("baseColor", hwBaseColor) || !renderView("shadingNormal", hwNormal)) {
+            return RHITestResult::fail("Pure HW Mesh Hybrid render failed: " + preview.lastLog());
+        }
+        StreamPatchDiceStats hwStats{};
+        if (!readBufferStruct(streamRuntime->patchDiceStatsBuffer(), hwStats)) {
+            return RHITestResult::fail("Failed to read HW Mesh stats");
+        }
+        if (hwStats.hwLeafCount == 0u || hwStats.swLeafCount != 0u ||
+            hwStats.hwDicedTriangles == 0u || hwStats.swResolvedPixels != 0u) {
+            return RHITestResult::fail(
+                "Pure HW Mesh routing check failed: swLeaves=" + std::to_string(hwStats.swLeafCount) +
+                " hwLeaves=" + std::to_string(hwStats.hwLeafCount) +
+                " hwDicedTris=" + std::to_string(hwStats.hwDicedTriangles) +
+                " swResolvedPx=" + std::to_string(hwStats.swResolvedPixels));
+        }
+        if (!compareFrames(refBaseColor, hwBaseColor, "PureHW/baseColor", cmpErr) ||
+            !compareFrames(refNormal, hwNormal, "PureHW/shadingNormal", cmpErr)) {
+            return RHITestResult::fail(cmpErr);
+        }
+
+        // 4. Mode C: Simultaneous Mixed SW Micropoly Dice + HW Mesh Hybrid (seam parity check!).
+        // Pick a threshold splitting near/large patches to HW and far/small patches to SW.
+        StreamPatchDiceStats mixedStats{};
+        bool foundSplit = false;
+        for (float thresh : {24.0f, 32.0f, 40.0f, 48.0f, 64.0f, 96.0f}) {
+            if (!graph.setNodeRuntimeProperty(vbufferId, "adaptivePatchSoftwareMaxPixels", thresh)) {
+                return RHITestResult::fail("Failed to set mixed swMaxPx");
+            }
+            std::vector<uint32_t> probe;
+            if (!renderView("baseColor", probe)) {
+                return RHITestResult::fail("Mixed SW/HW probe render failed: " + preview.lastLog());
+            }
+            if (!readBufferStruct(streamRuntime->patchDiceStatsBuffer(), mixedStats)) {
+                return RHITestResult::fail("Failed to read mixed stats");
+            }
+            if (mixedStats.swLeafCount > 0u && mixedStats.hwLeafCount > 0u && mixedStats.swResolvedPixels > 500u) {
+                foundSplit = true;
+                break;
+            }
+        }
+        if (!foundSplit) {
+            return RHITestResult::fail(
+                "Could not trigger simultaneous SW + HW leaf split: sw=" + std::to_string(mixedStats.swLeafCount) +
+                " hw=" + std::to_string(mixedStats.hwLeafCount));
+        }
+        std::vector<uint32_t> mixedBaseColor, mixedNormal;
+        if (!renderView("baseColor", mixedBaseColor) || !renderView("shadingNormal", mixedNormal)) {
+            return RHITestResult::fail("Mixed SW+HW render failed: " + preview.lastLog());
+        }
+        if (!compareFrames(refBaseColor, mixedBaseColor, "MixedSWHW/baseColor", cmpErr) ||
+            !compareFrames(refNormal, mixedNormal, "MixedSWHW/shadingNormal", cmpErr)) {
+            return RHITestResult::fail(cmpErr);
+        }
+
+        // 5. Mode D: Mixed SW + HW merged with foreground non-displaced blue occluder wall (z = 0.85).
+        float4x4 occluderTx = float4x4::Identity();
+        occluderTx.SetupByTranslation(float3(0.0f, 0.0f, 0.85f));
+        if (!document.setNodeLocalMatrix(1u, occluderTx)) {
+            return RHITestResult::fail("Failed to move blue occluder wall");
+        }
+        std::vector<uint32_t> occludedColor;
+        if (!renderView("baseColor", occludedColor)) {
+            return RHITestResult::fail("Occluded SW+HW render failed: " + preview.lastLog());
+        }
+        StreamPatchSplitStats occludedSplitStats{};
+        if (!readBufferStruct(streamRuntime->patchSplitStatsBuffer(), occludedSplitStats)) {
+            return RHITestResult::fail("Failed to read occluded split stats");
+        }
+        // Center pixel should be the foreground blue occluder (B >> R), winning reverse-Z over displaced SW/HW.
+        const uint32_t centerPx = occludedColor[(kHeight / 2u) * kWidth + (kWidth / 2u)];
+        const uint32_t cR = (centerPx >> 0u) & 255u;
+        const uint32_t cB = (centerPx >> 16u) & 255u;
+        if (cB <= cR + 80u || occludedSplitStats.hzbOccludedPatches == 0u) {
+            return RHITestResult::fail(
+                "Foreground occluder depth/HZB check failed: centerRGB=(" + std::to_string(cR) + "," +
+                std::to_string((centerPx >> 8u) & 255u) + "," + std::to_string(cB) + ") hzbOccluded=" +
+                std::to_string(occludedSplitStats.hzbOccludedPatches));
+        }
+
+        return RHITestResult::pass(
+            "Phase 2 SW Micropoly Dice + HW Mesh Hybrid parity verified: pureSW(leaves=" +
+            std::to_string(swStats.swLeafCount) + ", resolvedPx=" + std::to_string(swStats.swResolvedPixels) +
+            ") pureHW(leaves=" + std::to_string(hwStats.hwLeafCount) + ") mixed(sw=" +
+            std::to_string(mixedStats.swLeafCount) + ", hw=" + std::to_string(mixedStats.hwLeafCount) +
+            ", resolvedPx=" + std::to_string(mixedStats.swResolvedPixels) + ") hzbOccluded=" +
+            std::to_string(occludedSplitStats.hzbOccludedPatches));
+    }
+};
+
 METALLIC_REGISTER_RHI_TEST(StreamPatchSplitABIAndConeBoundsTest);
 METALLIC_REGISTER_RHI_TEST(StreamPatchSplitGPUTest);
+METALLIC_REGISTER_RHI_TEST(StreamPatchDiceSWHWVisualParityTest);
 
 } // namespace
 } // namespace metallic::tests

@@ -382,6 +382,7 @@ public:
         auto factor = runtimeIntSetting("tessellationMaxFactor", "Tessellation Leaf Edge Factor", 4, 1, 8, true);
         auto splitDepth = runtimeIntSetting("tessellationMaxSplitDepth", "Tessellation Split Depth", 2, 0, 3, true);
         auto adaptiveSplit = runtimeBoolSetting("adaptivePatchSplit", "GPU Recursive Patch Split Queue", false, true);
+        auto adaptiveRaster = runtimeBoolSetting("adaptivePatchRaster", "GPU Adaptive Micropoly SW/HW Raster", false, true);
         auto adaptiveDepth = runtimeIntSetting("adaptivePatchMaxSplitDepth", "Adaptive Patch Split Depth", 5, 0, 8, true);
         auto adaptiveFrustum = runtimeBoolSetting("adaptivePatchEnableFrustumCull", "Adaptive Patch Frustum Cull", true, true);
         auto adaptiveHzb = runtimeBoolSetting("adaptivePatchEnableHzbCull", "Adaptive Patch HZB Cull", true, true);
@@ -389,7 +390,7 @@ public:
         auto adaptiveSwPx = runtimeFloatSetting("adaptivePatchSoftwareMaxPixels", "Adaptive Patch SW Dice Max (px)", 32.0f, 1.0f, 1024.0f, true);
         tessellation.rebuildGraph = true;
         for (const auto* setting : {&tessellation, &edgePixels, &factor, &splitDepth,
-             &adaptiveSplit, &adaptiveDepth, &adaptiveFrustum, &adaptiveHzb, &adaptiveCone, &adaptiveSwPx}) {
+             &adaptiveSplit, &adaptiveRaster, &adaptiveDepth, &adaptiveFrustum, &adaptiveHzb, &adaptiveCone, &adaptiveSwPx}) {
             settings.push_back(*setting);
         }
         for (auto setting : {
@@ -1132,6 +1133,61 @@ public:
         // The early HZB remains immutable through both late raster views. Only
         // their completed visibility/depth becomes next frame's HZB history.
         addHzb("Late HZB", true);
+        if (streamEnabled_ && adaptivePatchRasterEnabled() && tessellationBuffer_ != nullptr) {
+            const auto domain = context.outputTexture("domain");
+            stages.push_back({"Adaptive patch split & dice", rasterUses,
+                [&, domain](CommandBuffer& commands) -> Result<> {
+                    auto splitProfile = context.profileScope(commands, "Nanite Adaptive Patch Split + Dice");
+                    Buffer* currentHzb = hzbBuffers_[frameIndex_ & 1u];
+                    Buffer* gpuInstances = gpuSceneSubsystem != nullptr
+                        ? gpuSceneSubsystem->globalBufferViews().instances.buffer
+                        : nullptr;
+                    if (auto r = streamRuntime_->cmdSplitAdaptivePatches(commands, {
+                        .gpuSceneInstances = gpuInstances,
+                        .tessellationBuffer = tessellationBuffer_.get(),
+                        .viewConstants = context.viewConstantsBuffer(),
+                        .hzbBuffer = currentHzb,
+                        .width = frameWidth_,
+                        .height = frameHeight_,
+                        .hzbMipCount = currentHzb != nullptr ? hzbMipCount_ : 0u,
+                        .maxSplitDepth = adaptivePatchMaxSplitDepth(),
+                        .maxTessFactor = tessellationMaxFactor(),
+                        .targetEdgePixels = tessellationEdgePixels(),
+                        .softwareDiceMaxPatchPixels = adaptivePatchSoftwareMaxPixels(),
+                        .enableFrustumCull = adaptivePatchEnableFrustumCull(),
+                        .enableHzbCull = adaptivePatchEnableHzbCull() && currentHzb != nullptr,
+                        .recordOccluded = true,
+                        .applyConeBounds = adaptivePatchApplyConeBounds(),
+                        .seedFromOccluded = false,
+                    }); !r) {
+                        return r;
+                    }
+                    const MemoryBarrierDesc splitToDice{
+                        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                        .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader,
+                                  AccessBits::ShaderRead | AccessBits::ShaderWrite},
+                    };
+                    if (auto r = commands.synchronize({.memory = {&splitToDice, 1}}); !r) {
+                        return r;
+                    }
+                    return streamRuntime_->cmdRasterizeAdaptivePatches(commands, {
+                        .gpuSceneInstances = gpuInstances,
+                        .tessellationBuffer = tessellationBuffer_.get(),
+                        .viewConstants = context.viewConstantsBuffer(),
+                        .visibilityTexture = visibility.texture(),
+                        .visibilityView = visibility.view(),
+                        .domainTexture = domain.texture(),
+                        .domainView = domain.view(),
+                        .colorTexture = color.texture(),
+                        .colorView = color.view(),
+                        .depthTexture = depth.texture(),
+                        .depthView = depth.view(),
+                        .width = frameWidth_,
+                        .height = frameHeight_,
+                    });
+                }, RenderGraphPassKind::Unsafe, true});
+            addHzb("Adaptive patch HZB", true);
+        }
         stages.push_back({"Debug composite", compositeUses, [&](CommandBuffer& commands) -> Result<> {
             if (streamEnabled_) {
                 auto deferredResult = streamRuntime_->cmdPrepareDeferred(commands);
@@ -1165,7 +1221,8 @@ public:
                 return r;
             }
         }
-        if (streamEnabled_ && adaptivePatchSplitEnabled() && tessellationBuffer_ != nullptr) {
+        if (streamEnabled_ && adaptivePatchSplitEnabled() && !adaptivePatchRasterEnabled() &&
+            tessellationBuffer_ != nullptr) {
             auto splitProfile = context.profileScope("Nanite Adaptive Patch Split");
             Buffer* currentHzb = hzbBuffers_[frameIndex_ & 1u];
             Buffer* gpuInstances = gpuSceneSubsystem != nullptr
@@ -1224,9 +1281,15 @@ public:
 
 private:
     bool tessellationEnabled() const { return boolProperty(&properties(), "tessellation", false); }
+    bool adaptivePatchRasterEnabled() const
+    {
+        return tessellationEnabled() && boolProperty(&properties(), "adaptivePatchRaster", false);
+    }
     bool adaptivePatchSplitEnabled() const
     {
-        return tessellationEnabled() && boolProperty(&properties(), "adaptivePatchSplit", false);
+        return tessellationEnabled() &&
+            (boolProperty(&properties(), "adaptivePatchSplit", false) ||
+             boolProperty(&properties(), "adaptivePatchRaster", false));
     }
     uint32_t adaptivePatchMaxSplitDepth() const
     {
@@ -3130,7 +3193,8 @@ private:
         push.traversalPhase = phase == GPUSceneCullPhase::Early ? 0u : 1u;
         push.tessellationEdgePixels = tessellationEdgePixels();
         push.tessellationMaxFactor = tessellationMaxFactor();
-        push.tessellationMaxSplitDepth = tessellationMaxSplitDepth();
+        push.tessellationMaxSplitDepth = tessellationMaxSplitDepth() |
+            (adaptivePatchRasterEnabled() ? METALLIC_STREAM_PATCH_DEFER_LEGACY_FLAG : 0u);
         if (prebin) {
             auto binProfile = context.profileScope("Candidates");
             const uint32_t count = streamRuntime_->visibleClusterCapacity();

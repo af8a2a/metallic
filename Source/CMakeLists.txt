@@ -111,6 +111,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/Streamer/StreamAssemblyExpander.cpp
     Runtime/Render/Streamer/StreamAssemblyRayShadow.cpp
     Runtime/Render/Streamer/StreamPatchSplitter.cpp
+    Runtime/Render/Streamer/StreamPatchDiceRasterizer.cpp
     Runtime/Render/Streamer/StreamRecomputeTangents.cpp
     Runtime/Render/Streamer/StreamVoxelRasterizer.cpp
     Runtime/Render/Streamer/StreamVoxelRayTracing.cpp
