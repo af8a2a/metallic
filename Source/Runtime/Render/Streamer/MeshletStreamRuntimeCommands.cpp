@@ -731,7 +731,9 @@ Result<> MeshletStreamRuntime::cmdRasterizeVoxels(
     Buffer& pixelBuffer,
     Buffer* viewConstantsBuffer,
     uint32_t width,
-    uint32_t height)
+    uint32_t height,
+    Buffer* hzbBuffer,
+    uint32_t hzbMipCount)
 {
     if (!ready() || !streamVoxelView_.hasDefinitions()) {
         return {};
@@ -752,11 +754,13 @@ Result<> MeshletStreamRuntime::cmdRasterizeVoxels(
     }
     std::string log;
     auto result = voxelRasterizer_->recordRasterize(commandBuffer, {
-        .voxel = streamVoxelView_,
         .pixelBuffer = &pixelBuffer,
         .viewConstantsBuffer = effectiveView,
+        .hzbBuffer = hzbBuffer,
         .width = width,
         .height = height,
+        .hzbMipCount = hzbMipCount,
+        .voxel = streamVoxelView_,
         .hasAssemblyVoxelProxies = hasAssemblyProxies,
     }, log);
     if (!result) {

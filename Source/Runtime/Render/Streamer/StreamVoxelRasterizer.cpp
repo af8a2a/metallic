@@ -31,9 +31,11 @@ struct StreamVoxelRasterizer::Impl {
     std::unique_ptr<Buffer> visibleBricks;
     std::unique_ptr<Buffer> dynamicInstances;
     std::unique_ptr<Buffer> stats;
+    std::unique_ptr<Buffer> indirectArgs;
     ResourceLease visibleBricksLease;
     ResourceLease dynamicInstancesLease;
     ResourceLease statsLease;
+    ResourceLease indirectArgsLease;
     uint32_t visibleBrickCapacity = 0u;
     uint32_t dynamicInstanceCapacity = 0u;
 };
@@ -75,24 +77,36 @@ Result<> StreamVoxelRasterizer::initialize(
         .memoryLocation = MemoryLocation::Device,
         .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
     });
-    if (!vbBuf || !dynBuf || !statsBuf) {
+    auto indirectBuf = device.createBuffer({
+        .size = 16u,
+        .structureStride = sizeof(uint32_t),
+        .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect,
+        .memoryLocation = MemoryLocation::Device,
+        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+    });
+    if (!vbBuf || !dynBuf || !statsBuf || !indirectBuf) {
         log = "StreamVoxelRasterizer: failed to allocate device buffers";
-        return makeError(!vbBuf ? vbBuf.error() : (!dynBuf ? dynBuf.error() : statsBuf.error()));
+        return makeError(!vbBuf ? vbBuf.error()
+            : (!dynBuf ? dynBuf.error() : (!statsBuf ? statsBuf.error() : indirectBuf.error())));
     }
     p.visibleBricks = std::move(*vbBuf);
     p.dynamicInstances = std::move(*dynBuf);
     p.stats = std::move(*statsBuf);
+    p.indirectArgs = std::move(*indirectBuf);
 
     auto vbLease = p.registry->storageBuffer(*p.visibleBricks);
     auto dynLease = p.registry->storageBuffer(*p.dynamicInstances);
     auto statsLease = p.registry->storageBuffer(*p.stats);
-    if (!vbLease || !dynLease || !statsLease) {
+    auto indirectLease = p.registry->storageBuffer(*p.indirectArgs);
+    if (!vbLease || !dynLease || !statsLease || !indirectLease) {
         log = "StreamVoxelRasterizer: failed to register storage buffer leases";
-        return makeError(!vbLease ? vbLease.error() : (!dynLease ? dynLease.error() : statsLease.error()));
+        return makeError(!vbLease ? vbLease.error()
+            : (!dynLease ? dynLease.error() : (!statsLease ? statsLease.error() : indirectLease.error())));
     }
     p.visibleBricksLease = std::move(*vbLease);
     p.dynamicInstancesLease = std::move(*dynLease);
     p.statsLease = std::move(*statsLease);
+    p.indirectArgsLease = std::move(*indirectLease);
 
     ShaderCompileResult compiled;
     auto result = ShaderRegistry::instance().getShader({
@@ -154,7 +168,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
         return {};
     }
 
-    std::vector<ResourceLease> leases{p.visibleBricksLease, p.dynamicInstancesLease, p.statsLease};
+    std::vector<ResourceLease> leases{p.visibleBricksLease, p.dynamicInstancesLease, p.statsLease, p.indirectArgsLease};
     auto bindBuf = [&](Buffer* buf, uint32_t& outHandle) -> Result<> {
         if (buf == nullptr) { outHandle = UINT32_MAX; return {}; }
         auto lease = p.registry->storageBuffer(*buf);
@@ -171,9 +185,12 @@ Result<> StreamVoxelRasterizer::recordRasterize(
     if (auto r = bindBuf(inputs.voxel.instances, push.instancesBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.pixelBuffer, push.pixelBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.viewConstantsBuffer, push.viewConstantsBuffer); !r) { return r; }
+    if (auto r = bindBuf(inputs.hzbBuffer, push.hzbBuffer); !r) { return r; }
     push.dynamicInstancesBuffer = p.dynamicInstancesLease.shaderIndex();
     push.visibleBricksBuffer = p.visibleBricksLease.shaderIndex();
     push.statsBuffer = p.statsLease.shaderIndex();
+    push.indirectArgsBuffer = p.indirectArgsLease.shaderIndex();
+    push.hzbMipCount = inputs.hzbBuffer != nullptr ? inputs.hzbMipCount : 0u;
     push.clusterCount = inputs.voxel.clusterCount;
     push.brickCount = inputs.voxel.brickCount;
     push.attributeCount = inputs.voxel.attributeCount;
@@ -185,7 +202,8 @@ Result<> StreamVoxelRasterizer::recordRasterize(
 
     auto* frameCtx = RenderFrameContext::from(commands);
     for (Buffer* buf : {inputs.voxel.clusters, inputs.voxel.bricks, inputs.voxel.attributes,
-            inputs.voxel.instances, p.visibleBricks.get(), p.dynamicInstances.get(), p.stats.get()}) {
+            inputs.voxel.instances, inputs.hzbBuffer, p.visibleBricks.get(),
+            p.dynamicInstances.get(), p.stats.get(), p.indirectArgs.get()}) {
         if (buf == nullptr) { continue; }
         auto alloc = buf->retainAllocation();
         if (frameCtx != nullptr) { frameCtx->retain(alloc); }
@@ -214,13 +232,20 @@ Result<> StreamVoxelRasterizer::recordRasterize(
         if (auto r = synchronizeVoxelCompute(commands); !r) { return r; }
     }
 
-    // Phase 2: Rasterize dynamic far-LOD Assembly Voxel Proxy instances.
+    // Phase 2: Rasterize dynamic far-LOD Assembly Voxel Proxy instances via GPU Indirect Dispatch
+    // (dispatches exact min(assemblyVoxelProxies, dynamicInstanceCapacity) workgroups instead of 32K blind).
     if (inputs.hasAssemblyVoxelProxies) {
+        const BufferBarrierDesc indirectBarrier{
+            .buffer = p.indirectArgs.get(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead},
+        };
+        if (auto r = commands.synchronize({.buffers = {&indirectBarrier, 1}}); !r) { return r; }
         push.phase = 2u;
-        // Upper bound dispatch; shader early-exits when instIdx >= stats[0].assemblyVoxelProxies.
-        const uint32_t dispatchCount = std::min(p.dynamicInstanceCapacity, 65535u);
         if (auto r = commands.bindExecution(p.pipeline->execution(), &push, sizeof(push)); !r) { return r; }
-        if (auto r = commands.dispatch(dispatchCount, 1u, 1u); !r) { return r; }
+        auto slice = p.indirectArgs->slice({0u, 12u});
+        if (!slice) { return makeError(slice.error()); }
+        if (auto r = commands.dispatchIndirect(*slice); !r) { return r; }
         if (auto r = synchronizeVoxelCompute(commands); !r) { return r; }
     }
     return {};

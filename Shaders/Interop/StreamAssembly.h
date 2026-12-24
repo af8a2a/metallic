@@ -19,6 +19,7 @@ namespace metallic::render {
 // StreamAssemblyDescriptor::flags
 #define METALLIC_STREAM_ASSEMBLY_FLAG_KEEP_BASE_WHEN_EXPANDED (1u << 0u)
 #define METALLIC_STREAM_ASSEMBLY_FLAG_VOXEL_COARSE_PROXY      (1u << 1u)
+#define METALLIC_STREAM_ASSEMBLY_FLAG_VOXEL_ULTRA_FAR_PROXY   (1u << 2u)
 
 // StreamAssemblyPartPlacement::flags
 #define METALLIC_STREAM_ASSEMBLY_PART_FLAG_ORTHOGONALIZE (1u << 0u)
@@ -51,8 +52,8 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyDescriptor
     METALLIC_STREAM_ASM_PUBLIC float boundsRadius;
     METALLIC_STREAM_ASM_PUBLIC float coarseSwitchError;     // World-space error threshold; <= 0 disables coarse proxy
     METALLIC_STREAM_ASM_PUBLIC uint32_t flags;
-    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelClusterIndex;  // Optional UE6 Nanite Voxel cluster for far-LOD coarse proxy
-    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved1;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelClusterIndex;          // Optional UE6 Nanite Voxel cluster for far-LOD coarse proxy
+    METALLIC_STREAM_ASM_PUBLIC uint32_t ultraFarVoxelClusterIndex;  // Optional ultra-far 24^3 coarse voxel cluster (UINT32_MAX if none)
 };
 
 // 96 B placement of a shared Part primitive inside an Assembly.

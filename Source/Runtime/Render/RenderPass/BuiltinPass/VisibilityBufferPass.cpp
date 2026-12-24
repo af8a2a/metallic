@@ -3415,12 +3415,18 @@ private:
                     .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
                 };
                 if (auto r = context.commandBuffer().synchronize({.buffers = {&swToVoxel, 1}}); !r) { return r; }
+                // Use previous frame's completed Late HZB (which includes both triangles AND front-layer voxels)
+                // so Early Voxel DDA culls occluded back-layer trees/bricks AND populates Early HZB cleanly.
+                Buffer* prevHzb = hzbValid_ ? hzbBuffers_[(frameIndex_ ^ 1u) & 1u] : nullptr;
+                const uint32_t prevHzbMips = prevHzb != nullptr ? hzbMipCount_ : 0u;
                 if (auto r = streamRuntime_->cmdRasterizeVoxels(
                         context.commandBuffer(),
                         hybridRasterizer_->pixelBuffer(),
                         context.viewConstantsBuffer(),
                         frameWidth_,
-                        frameHeight_); !r) {
+                        frameHeight_,
+                        prevHzb,
+                        prevHzbMips); !r) {
                     return r;
                 }
             }

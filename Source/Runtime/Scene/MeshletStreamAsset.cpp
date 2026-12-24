@@ -2430,6 +2430,12 @@ bool validateStreamVoxels(
                 return false;
             }
         }
+        if ((desc.flags & kMeshletStreamAssemblyFlagVoxelUltraFarProxy) != 0u) {
+            if (desc.ultraFarVoxelClusterIndex >= clusters.size()) {
+                reason = "streamasset assembly ultraFarVoxelClusterIndex is out of range";
+                return false;
+            }
+        }
     }
     for (const MeshletStreamAssemblyPartPlacement& part : assemblyParts) {
         if ((part.flags & kMeshletStreamAssemblyPartFlagVoxelProxy) != 0u) {
@@ -2937,6 +2943,22 @@ bool applyStreamVoxelCookOptions(
                 } else {
                     // UE6 Nanite Voxels: never switch to voxels before single-voxel error reaches voxelSize.
                     asmDesc.coarseSwitchError = std::max(asmDesc.coarseSwitchError, minVoxelSwitchError);
+                }
+
+                // Optional Tier-4 ultra-far 24^3 coarse voxel cluster (~9x fewer bricks beyond 550 m
+                // while remaining subpixel on distant mountain ridges).
+                if (options.ultraFarTargetResolution >= 8u &&
+                    options.targetResolution >= options.ultraFarTargetResolution + 16u) {
+                    MeshletStreamVoxelCluster ultraCluster{};
+                    if (voxelizeTrianglesTo4x4x4Bricks(
+                            combined, options.ultraFarTargetResolution, defaultMat,
+                            state.voxelBricks, state.voxelAttributes, ultraCluster) &&
+                        ultraCluster.brickCount < cluster.brickCount) {
+                        const uint32_t ultraIdx = static_cast<uint32_t>(state.voxelClusters.size());
+                        state.voxelClusters.push_back(ultraCluster);
+                        asmDesc.ultraFarVoxelClusterIndex = ultraIdx;
+                        asmDesc.flags |= kMeshletStreamAssemblyFlagVoxelUltraFarProxy;
+                    }
                 }
 
                 // P2 Two-Level Voxel Pyramid: bake fine ~12 cm Part-level voxels for dense sub-parts

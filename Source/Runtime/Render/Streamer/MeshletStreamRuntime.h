@@ -1031,7 +1031,9 @@ public:
         Buffer& pixelBuffer,
         Buffer* viewConstantsBuffer,
         uint32_t width,
-        uint32_t height);
+        uint32_t height,
+        Buffer* hzbBuffer = nullptr,
+        uint32_t hzbMipCount = 0u);
     Result<> cmdRecomputeTangents(CommandBuffer& commandBuffer);
     Buffer* recomputeTangentsStateBuffer() const
     {

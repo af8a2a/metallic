@@ -683,9 +683,26 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                 uint vSlot = 0u;
                 InterlockedAdd(voxelStats[0].assemblyVoxelProxies, 1u, vSlot);
                 if (vSlot < gPush.voxelDynamicInstanceCapacity) {
+                    uint chosenCluster = desc.voxelClusterIndex;
+                    if ((desc.flags & kStreamAssemblyFlagVoxelUltraFarProxy) != 0u &&
+                        desc.ultraFarVoxelClusterIndex < gPush.voxelClusterCount &&
+                        gPush.voxelClustersBuffer != 0xffffffffu) {
+                        let vClusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.voxelClustersBuffer));
+                        float ultraVoxelSize = vClusters[desc.ultraFarVoxelClusterIndex].voxelSize;
+                        float3 asmWorldC;
+                        float asmWorldR;
+                        transformSphereByBasis(instCurrW0, instCurrW1, instCurrW2, instCurrW3,
+                            float3(desc.boundsCenterX, desc.boundsCenterY, desc.boundsCenterZ), desc.boundsRadius,
+                            asmWorldC, asmWorldR);
+                        float scale = max(length(instCurrW0.xyz), max(length(instCurrW1.xyz), length(instCurrW2.xyz)));
+                        float ultraProjPx = projectAssemblyErrorPixels(asmWorldC, asmWorldR, ultraVoxelSize * scale, params);
+                        if (ultraProjPx <= max(params.lodPixelError, 0.25)) {
+                            chosenCluster = desc.ultraFarVoxelClusterIndex;
+                        }
+                    }
                     let voxelDyn = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelInstance>>(gPush.voxelDynamicInstancesBuffer));
                     StreamVoxelInstance vi = {};
-                    vi.clusterIndex = desc.voxelClusterIndex;
+                    vi.clusterIndex = chosenCluster;
                     // Preserve per-voxel baked materials (e.g. Bark trunk + Foliage crown) instead of overriding with baseMaterialIndex.
                     vi.materialOverrideIndex = kStreamVoxelInvalidIndex;
                     vi.flags = kStreamVoxelInstFlagVisible | kStreamVoxelInstFlagAssemblyProxy;

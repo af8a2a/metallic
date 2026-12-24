@@ -135,10 +135,10 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t visibleBrickCapacity;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t width;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t height;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t phase; // 0 = reset stats (non-assembly), 1 = raster static instances, 2 = raster dynamic assembly proxies
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved0;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved1;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved2;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t phase; // 0 = reset stats & publish indirectArgs, 1 = raster static instances, 2 = raster dynamic assembly proxies
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t hzbBuffer;          // Optional reverse-Z Early HZB StructuredBuffer<float> (UINT32_MAX disables)
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t hzbMipCount;        // HZB mip count (0 disables HZB occlusion culling)
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t indirectArgsBuffer; // RWStructuredBuffer<uint> [3] for Phase 2 DispatchIndirect
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved3;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved4;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved5;

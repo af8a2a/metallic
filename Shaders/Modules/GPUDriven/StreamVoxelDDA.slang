@@ -176,7 +176,7 @@ public bool streamVoxelTraceBrickDDASoft(
     float invDirLenSq = 1.0 / max(dot(safeDir, safeDir), 1e-12);
 
     // At most 3 + 3 + 3 + 1 = 10 voxel traversals inside a 4x4x4 brick.
-    [unroll]
+    // Keep rolled (no [unroll]) to minimize register pressure and I-cache footprint.
     for (uint iter = 0u; iter < 10u; ++iter) {
         // UE6 single-shift MSB occupancy test on reverseBrickBits:
         // voxelIdx in [0..31] tests reverseBrickBits.y (MSB = bit 0), [32..63] tests reverseBrickBits.x.
@@ -188,10 +188,10 @@ public bool streamVoxelTraceBrickDDASoft(
                 float3 vCenter = float3(voxel) + float3(0.5, 0.5, 0.5);
                 float3 toCenter = vCenter - rayOrigin;
                 float tProj = dot(toCenter, safeDir) * invDirLenSq;
-                float3 closest = rayOrigin + safeDir * tProj;
-                float rDist = length(closest - vCenter);
-                if (rDist > 0.44) {
-                    float edgeCoverage = saturate((0.74 - rDist) * (1.0 / 0.30));
+                float3 diff = (rayOrigin + safeDir * tProj) - vCenter;
+                float rDistSq = dot(diff, diff);
+                if (rDistSq > 0.1936) {
+                    float edgeCoverage = saturate((0.74 - sqrt(rDistSq)) * (1.0 / 0.30));
                     accepted = softEdgeNoise <= (edgeCoverage * edgeCoverage);
                 }
             }
@@ -204,8 +204,9 @@ public bool streamVoxelTraceBrickDDASoft(
         }
 
         // Branchless UE6 NANITE_PLATFORM_RASTER_VOXEL_BRANCHLESS_DDA_STEP
-        float tStep = min(tNext.x, min(tNext.y, tNext.z));
-        bool bX = tNext.x <= min(tNext.y, tNext.z);
+        float tYZ = min(tNext.y, tNext.z);
+        float tStep = min(tNext.x, tYZ);
+        bool bX = tNext.x <= tYZ;
         bool bY = !bX && (tNext.y <= tNext.z);
         bool bZ = !bX && !bY;
 
@@ -216,8 +217,7 @@ public bool streamVoxelTraceBrickDDASoft(
         voxel.x += bX ? stepDir.x : 0;
         voxel.y += bY ? stepDir.y : 0;
         voxel.z += bZ ? stepDir.z : 0;
-        if (voxel.x < 0 || voxel.y < 0 || voxel.z < 0 ||
-            voxel.x >= int(brickMax.x) || voxel.y >= int(brickMax.y) || voxel.z >= int(brickMax.z)) {
+        if (any(uint3(voxel) >= brickMax)) {
             break;
         }
         voxelIdx = uint(int(voxelIdx) + (bX ? indexStep.x : (bY ? indexStep.y : indexStep.z)));

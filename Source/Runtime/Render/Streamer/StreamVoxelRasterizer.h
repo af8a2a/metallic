@@ -14,8 +14,10 @@ class ResourceRegistry;
 struct StreamVoxelRasterInputs {
     Buffer* pixelBuffer = nullptr;
     Buffer* viewConstantsBuffer = nullptr;
+    Buffer* hzbBuffer = nullptr;
     uint32_t width = 0u;
     uint32_t height = 0u;
+    uint32_t hzbMipCount = 0u;
     StreamVoxelBindingView voxel{};
     bool hasAssemblyVoxelProxies = false;
 };
