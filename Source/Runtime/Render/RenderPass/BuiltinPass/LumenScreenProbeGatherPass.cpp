@@ -60,7 +60,7 @@ constexpr uint32_t kProbeIntegrationMaxDispatchX = 65535;
 constexpr uint32_t kGatherSamplesPerProbe = 8 * 8;
 constexpr uint32_t kTraceStride = 4 * sizeof(float);
 constexpr uint32_t kScreenProbeGatherViewStride = 224;
-constexpr uint32_t kRadianceCacheClipmapStride = 48;
+constexpr uint32_t kScreenProbeGatherRadianceCacheClipmapStride = 48;
 constexpr uint32_t kSpatialPassCount = 3;
 constexpr float kScreenTraceRelativeDepthThickness = 0.02f; // UE 5.7.4 HZBTraversal.RelativeDepthThickness.
 constexpr uint32_t kIrradianceProbeWithBorderRes = 8;
@@ -500,7 +500,7 @@ RenderPassReflection LumenScreenProbeGatherPass::reflect(const RenderGraphCompil
         reflection.addBufferInput("cacheIndirection", "World Radiance Cache clipmap cell-to-probe indices")
             .buffer(0, sizeof(uint32_t)).storageRead();
         reflection.addBufferInput("cacheClipmaps", "World Radiance Cache clipmap geometry and atlas layout")
-            .buffer(0, kRadianceCacheClipmapStride).storageRead();
+            .buffer(0, kScreenProbeGatherRadianceCacheClipmapStride).storageRead();
         auto& cacheRadiance = reflection.addTextureInput("cacheRadiance", "Bordered directional World Radiance Cache atlas")
             .sampledRead();
         cacheRadiance.format = Format::RGBA16Sfloat;
