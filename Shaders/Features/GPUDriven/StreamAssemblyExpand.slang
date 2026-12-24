@@ -327,7 +327,8 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                     let voxelDyn = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelInstance>>(gPush.voxelDynamicInstancesBuffer));
                     StreamVoxelInstance vi = {};
                     vi.clusterIndex = desc.voxelClusterIndex;
-                    vi.materialOverrideIndex = desc.baseMaterialIndex;
+                    // Preserve per-voxel baked materials (e.g. Bark trunk + Foliage crown) instead of overriding with baseMaterialIndex.
+                    vi.materialOverrideIndex = kStreamVoxelInvalidIndex;
                     vi.flags = kStreamVoxelInstFlagVisible | kStreamVoxelInstFlagAssemblyProxy;
                     vi.currWorld0 = inst.currWorld0;
                     vi.currWorld1 = inst.currWorld1;

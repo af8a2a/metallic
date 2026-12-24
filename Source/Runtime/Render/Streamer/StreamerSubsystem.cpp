@@ -5,6 +5,7 @@
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
 #include "Runtime/Render/StreamAssembly.h"
+#include "Runtime/Render/StreamVoxel.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 
 #include <algorithm>
@@ -277,6 +278,8 @@ void StreamerSubsystem::shutdown()
     sceneVoxelViews_.clear();
     bakedSceneAssemblies_.clear();
     bakedSceneAssemblyOwners_.clear();
+    bakedSceneVoxels_.clear();
+    bakedSceneVoxelOwners_.clear();
     sceneStreams_.clear();
     streams_.clear();
     debugStreamIds_.clear();
@@ -555,6 +558,23 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
                 explicitAsm != sceneAssemblyViews_.end()) {
                 stream.setStreamAssemblyView(explicitAsm->second);
             }
+            if (scene != nullptr && stream.asset().hasVoxels()) {
+                auto& bakedVox = bakedSceneVoxels_[scene];
+                const MeshletStreamRuntime*& voxOwner = bakedSceneVoxelOwners_[scene];
+                if (!bakedVox || voxOwner != &stream) {
+                    auto hydrated = std::make_shared<StreamVoxelRuntime>();
+                    std::string voxLog;
+                    if (auto voxResult = hydrated->loadFromAsset(*device_, stream.asset(), voxLog); !voxResult) {
+                        log = "Failed to hydrate baked Nanite Voxels: " + voxLog;
+                        return voxResult;
+                    }
+                    bakedVox = std::move(hydrated);
+                    voxOwner = &stream;
+                }
+                if (sceneVoxelViews_.find(scene) == sceneVoxelViews_.end()) {
+                    stream.setStreamVoxelView(bakedVox->bindingView());
+                }
+            }
             if (const auto explicitVoxel = sceneVoxelViews_.find(scene);
                 explicitVoxel != sceneVoxelViews_.end()) {
                 stream.setStreamVoxelView(explicitVoxel->second);
@@ -627,6 +647,9 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
             if (const auto found = sceneVoxelViews_.find(prepared.sourceScene);
                 found != sceneVoxelViews_.end()) {
                 prepared.geometry->setStreamVoxelView(found->second);
+            } else if (const auto baked = bakedSceneVoxels_.find(prepared.sourceScene);
+                baked != bakedSceneVoxels_.end() && baked->second) {
+                prepared.geometry->setStreamVoxelView(baked->second->bindingView());
             }
         }
         // Scene begin precedes describeSceneView; allocation settings come from
@@ -1284,6 +1307,10 @@ StreamVoxelBindingView StreamerSubsystem::sceneStreamVoxelView(const scene::Scen
     if (scene == nullptr) { return {}; }
     if (const auto found = sceneVoxelViews_.find(scene); found != sceneVoxelViews_.end()) {
         return found->second;
+    }
+    if (const auto baked = bakedSceneVoxels_.find(scene);
+        baked != bakedSceneVoxels_.end() && baked->second) {
+        return baked->second->bindingView();
     }
     return {};
 }

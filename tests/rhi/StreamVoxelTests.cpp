@@ -836,5 +836,296 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(StreamVoxelAssemblyFarLodSwitchTest);
 
+// ============================================================================
+// Test 4: Phase 2 Offline 4x4x4 Voxel Baking in .meshstream.bin + Auto-Hydration
+// ============================================================================
+class StreamVoxelCookedGLTFAutoHydrateTest final : public RHITest
+{
+public:
+    StreamVoxelCookedGLTFAutoHydrateTest()
+    {
+        name = "stream_voxel_cooked_gltf_auto_hydrate";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using Json = nlohmann::json;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+        constexpr uint32_t kTrees = 6u;
+        constexpr uint32_t kBranchesPerTree = 8u;
+
+        const auto testDir = context.outputDirectory / "stream_voxel_cooked_auto_hydrate";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        // Build a hierarchical 6-tree glTF (each tree = 1 Bark trunk + 8 Green foliage branch quads).
+        const std::array<float, 12> trunkPos{
+            -0.14f, 0.0f, 0.0f,
+             0.14f, 0.0f, 0.0f,
+             0.14f, 1.1f, 0.0f,
+            -0.14f, 1.1f, 0.0f,
+        };
+        const std::array<float, 12> branchPos{
+            -0.36f, 0.0f, 0.0f,
+             0.36f, 0.0f, 0.0f,
+             0.36f, 0.52f, 0.0f,
+            -0.36f, 0.52f, 0.0f,
+        };
+        const std::array<float, 12> quadNrm{
+            0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 1.0f,
+        };
+        const std::array<float, 8> quadUv{0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+        const std::array<uint32_t, 6> quadIdx{0u, 1u, 2u, 0u, 2u, 3u};
+
+        const auto binPath = testDir / "BakedVoxelForest.bin";
+        std::vector<uint8_t> bin;
+        auto appendBytes = [&](const void* ptr, size_t n) -> std::pair<uint32_t, uint32_t> {
+            while (bin.size() % 4u != 0u) { bin.push_back(0u); }
+            const uint32_t off = static_cast<uint32_t>(bin.size());
+            bin.resize(bin.size() + n);
+            std::memcpy(bin.data() + off, ptr, n);
+            return {off, static_cast<uint32_t>(n)};
+        };
+        const auto tPos = appendBytes(trunkPos.data(), sizeof(trunkPos));
+        const auto bPos = appendBytes(branchPos.data(), sizeof(branchPos));
+        const auto qNrm = appendBytes(quadNrm.data(), sizeof(quadNrm));
+        const auto qUv  = appendBytes(quadUv.data(), sizeof(quadUv));
+        const auto qIdx = appendBytes(quadIdx.data(), sizeof(quadIdx));
+        {
+            std::ofstream bout(binPath, std::ios::binary | std::ios::trunc);
+            bout.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+        }
+
+        Json nodes = Json::array();
+        Json roots = Json::array();
+        for (uint32_t t = 0u; t < kTrees; ++t) {
+            const uint32_t rootNodeIdx = static_cast<uint32_t>(nodes.size());
+            roots.push_back(rootNodeIdx);
+            Json children = Json::array();
+            for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+                children.push_back(rootNodeIdx + 1u + b);
+            }
+            const float tx = (float(t) - 2.5f) * 1.15f;
+            const float tz = (t % 2u == 0u) ? 0.25f : -0.55f;
+            nodes.push_back({
+                {"name", "Tree_" + std::to_string(t)},
+                {"mesh", 0},
+                {"translation", {tx, 0.0, tz}},
+                {"children", children},
+            });
+            for (uint32_t b = 0u; b < kBranchesPerTree; ++b) {
+                const float frac = float(b) / float(kBranchesPerTree);
+                const float angle = frac * 6.2831853f;
+                const float bx = std::cos(angle) * 0.34f;
+                const float by = 0.65f + float(b % 4u) * 0.24f;
+                const float bz = std::sin(angle) * 0.26f;
+                nodes.push_back({
+                    {"name", "Branch_" + std::to_string(t) + "_" + std::to_string(b)},
+                    {"mesh", 1},
+                    {"translation", {bx, by, bz}},
+                });
+            }
+        }
+        const uint32_t camNodeIdx = static_cast<uint32_t>(nodes.size());
+        roots.push_back(camNodeIdx);
+        nodes.push_back({{"name", "Cam"}, {"camera", 0}, {"translation", {0.0, 1.1, 6.6}}});
+
+        const auto gltfPath = testDir / "BakedVoxelForest.gltf";
+        const Json gltf = {
+            {"asset", {{"version", "2.0"}, {"generator", "Metallic Nanite Voxel Phase 2 Test"}}},
+            {"buffers", Json::array({{{"uri", binPath.filename().string()}, {"byteLength", bin.size()}}})},
+            {"bufferViews", Json::array({
+                {{"buffer", 0}, {"byteOffset", tPos.first}, {"byteLength", tPos.second}, {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", bPos.first}, {"byteLength", bPos.second}, {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", qNrm.first}, {"byteLength", qNrm.second}, {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", qUv.first},  {"byteLength", qUv.second},  {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", qIdx.first}, {"byteLength", qIdx.second}, {"target", 34963}},
+            })},
+            {"accessors", Json::array({
+                {{"bufferView", 0}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-0.14, 0.0, 0.0}}, {"max", {0.14, 1.1, 0.0}}},
+                {{"bufferView", 1}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}, {"min", {-0.36, 0.0, 0.0}}, {"max", {0.36, 0.52, 0.0}}},
+                {{"bufferView", 2}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+                {{"bufferView", 3}, {"componentType", 5126}, {"count", 4}, {"type", "VEC2"}},
+                {{"bufferView", 4}, {"componentType", 5125}, {"count", 6}, {"type", "SCALAR"}},
+            })},
+            {"materials", Json::array({
+                {{"name", "Bark"}, {"doubleSided", true}, {"pbrMetallicRoughness", {{"baseColorFactor", {0.62, 0.30, 0.12, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.78}}}},
+                {{"name", "Foliage"}, {"doubleSided", true}, {"pbrMetallicRoughness", {{"baseColorFactor", {0.14, 0.82, 0.22, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.52}}}},
+            })},
+            {"meshes", Json::array({
+                {{"name", "Trunk"}, {"primitives", Json::array({{{"attributes", {{"POSITION", 0}, {"NORMAL", 2}, {"TEXCOORD_0", 3}}}, {"indices", 4}, {"material", 0}}})}},
+                {{"name", "Branch"}, {"primitives", Json::array({{{"attributes", {{"POSITION", 1}, {"NORMAL", 2}, {"TEXCOORD_0", 3}}}, {"indices", 4}, {"material", 1}}})}},
+            })},
+            {"cameras", Json::array({{{"name", "Cam"}, {"type", "perspective"}, {"perspective", {{"yfov", 0.7853981633974483}, {"znear", 0.05}, {"zfar", 100.0}}}}})},
+            {"nodes", nodes},
+            {"scenes", Json::array({{{"nodes", roots}}})},
+            {"scene", 0},
+        };
+        {
+            std::ofstream out(gltfPath, std::ios::trunc);
+            out << gltf.dump(2) << '\n';
+        }
+
+        // Offline cook with BOTH --extract-assemblies AND --bake-voxels -> writes to default .meshstream.bin path!
+        const auto streamPath = scene::meshletStreamAssetPathFor(gltfPath);
+        std::string cookReason;
+        scene::MeshletStreamAssetOfflineBuildDesc cookDesc{
+            .sourcePath = gltfPath,
+            .outputPath = streamPath,
+            .assemblyOptions = {
+                .autoExtract = true,
+                .minAssemblyInstances = 2,
+                .minPartsPerAssembly = 2,
+            },
+            .voxelOptions = {
+                .autoBakeForAssemblies = true,
+                .targetResolution = 22,
+                .defaultCoarseSwitchError = 0.002f, // Triggers automatic far-LOD Voxel switch at camera distance!
+            },
+        };
+        if (!scene::buildMeshletStreamAssetOffline(cookDesc, cookReason)) {
+            return RHITestResult::fail("Offline Assembly+Voxel cook failed: " + cookReason);
+        }
+
+        scene::MeshletStreamAsset cookedCheck;
+        if (!cookedCheck.open(streamPath, cookReason)) {
+            return RHITestResult::fail("Cannot open cooked Assembly+Voxel asset: " + cookReason);
+        }
+        if (!cookedCheck.hasAssemblies() || !cookedCheck.hasVoxels() ||
+            cookedCheck.assemblyCount() != 1u || cookedCheck.assemblyInstanceCount() != kTrees ||
+            cookedCheck.voxelClusterCount() != 1u || cookedCheck.voxelBrickCount() < 8u ||
+            cookedCheck.assemblies()[0].voxelClusterIndex != 0u ||
+            (cookedCheck.assemblies()[0].flags & scene::kMeshletStreamAssemblyFlagVoxelCoarseProxy) == 0u) {
+            return RHITestResult::fail("Cooked Assembly+Voxel metadata mismatch: asm=" +
+                std::to_string(cookedCheck.assemblyCount()) + " voxClusters=" +
+                std::to_string(cookedCheck.voxelClusterCount()) + " voxBricks=" +
+                std::to_string(cookedCheck.voxelBrickCount()));
+        }
+        const uint32_t bakedBricks = cookedCheck.voxelBrickCount();
+        const uint32_t bakedAttrs = cookedCheck.voxelAttributeCount();
+        cookedCheck.close();
+
+        // Load scene & render WITHOUT manually creating StreamAssemblyRuntime or StreamVoxelRuntime!
+        // StreamerSubsystem must auto-hydrate BOTH from .meshstream.bin!
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("SceneDocument load failed: " + document.documentWarning());
+        }
+
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 1.1, 6.6}},
+            {"center", {0.0, 0.9, 0.0}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 45.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 100.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()}, {"camera", camera},
+                {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                {"enableClusterRtx", false}, {"enableClas", false}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()}, {"bsdf", "openpbr"},
+                {"outputLinear", true}, {"samples", 1}, {"materialBinning", true},
+                {"debugDisableShadows", true}, {"debugView", "final"}}) ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.markOutput("Deferred.color")) {
+            return RHITestResult::fail("Failed to construct auto-hydrate Voxel render graph");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {0.25f, -0.55f, -0.80f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 3.8f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize preview renderer");
+        }
+
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("Auto-hydrated Voxel render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> renderedPixels = preview.pixels();
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamRuntime || !streamRuntime->asset().hasVoxels() || !streamRuntime->asset().hasAssemblies()) {
+            return RHITestResult::fail("StreamerSubsystem did not load cooked Assembly+Voxel .meshstream.bin");
+        }
+        if (streamRuntime->assemblyStatsBuffer() == nullptr || streamRuntime->voxelStatsBuffer() == nullptr) {
+            return RHITestResult::fail("Missing auto-hydrated Assembly/Voxel GPU stats buffers");
+        }
+
+        StreamAssemblyExpandStats asmStats{};
+        StreamVoxelRasterStats voxStats{};
+        if (auto r = readbackPodBuffer(*preview.device(), *streamRuntime->assemblyStatsBuffer(), asmStats); !r) {
+            return RHITestResult::fail("Failed to read auto-hydrated Assembly stats");
+        }
+        if (auto r = readbackPodBuffer(*preview.device(), *streamRuntime->voxelStatsBuffer(), voxStats); !r) {
+            return RHITestResult::fail("Failed to read auto-hydrated Voxel stats");
+        }
+        if (asmStats.visibleAssemblies != kTrees || asmStats.coarseProxyAssemblies != kTrees ||
+            asmStats.expandedParts != 0u || asmStats.emittedGroups != 0u ||
+            voxStats.assemblyVoxelProxies != kTrees || voxStats.visibleInstances != kTrees ||
+            voxStats.ddaHits < 300u || voxStats.overflowBricks != 0u) {
+            return RHITestResult::fail("Auto-hydrated Assembly->Voxel GPU stats unexpected: asmVis=" +
+                std::to_string(asmStats.visibleAssemblies) + " coarse=" + std::to_string(asmStats.coarseProxyAssemblies) +
+                " parts=" + std::to_string(asmStats.expandedParts) + " emitted=" + std::to_string(asmStats.emittedGroups) +
+                " voxProxies=" + std::to_string(voxStats.assemblyVoxelProxies) +
+                " voxInsts=" + std::to_string(voxStats.visibleInstances) +
+                " ddaHits=" + std::to_string(voxStats.ddaHits) + " overflow=" + std::to_string(voxStats.overflowBricks));
+        }
+
+        size_t greenFoliagePx = 0u;
+        size_t barkBrownPx = 0u;
+        for (uint32_t px : renderedPixels) {
+            const uint32_t r = px & 255u;
+            const uint32_t g = (px >> 8u) & 255u;
+            const uint32_t b = (px >> 16u) & 255u;
+            if (g > r + 15u && g > b + 10u) { ++greenFoliagePx; }
+            if (r > b + 10u && r > g + 4u) { ++barkBrownPx; }
+        }
+        if (greenFoliagePx < 200u || barkBrownPx < 20u) {
+            return RHITestResult::fail("Auto-hydrated baked voxel shading missing: green=" +
+                std::to_string(greenFoliagePx) + " bark=" + std::to_string(barkBrownPx));
+        }
+
+        return RHITestResult::pass(
+            "Cooked .meshstream.bin Assembly+Voxel auto-hydration verified (zero manual setup): bakedBricks=" +
+            std::to_string(bakedBricks) + " bakedAttrs=" + std::to_string(bakedAttrs) +
+            " voxProxies=" + std::to_string(voxStats.assemblyVoxelProxies) +
+            " ddaHits=" + std::to_string(voxStats.ddaHits) +
+            " greenPx=" + std::to_string(greenFoliagePx) + " barkPx=" + std::to_string(barkBrownPx));
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamVoxelCookedGLTFAutoHydrateTest);
+
 } // namespace
 } // namespace metallic::tests

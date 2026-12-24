@@ -1451,6 +1451,65 @@ TEST(SceneMeshletTest, StreamAssemblyCookAndTranscodeRoundTrip)
 
     asmAsset.close();
     transcodedAsset.close();
+
+    // 4. Combined Assembly + Voxel auto-bake cook must persist BOTH trailing footers and link Assembly -> VoxelCluster 0.
+    const fs::path asmVoxPath = dir / "assembly_voxel.meshstream.bin";
+    scene::MeshletStreamAssetOfflineBuildDesc asmVoxDesc{
+        .sourcePath = gltfPath,
+        .outputPath = asmVoxPath,
+        .assemblyOptions = {.autoExtract = true, .minAssemblyInstances = 2, .minPartsPerAssembly = 2},
+        .voxelOptions = {.autoBakeForAssemblies = true, .targetResolution = 20, .defaultCoarseSwitchError = 0.01f},
+    };
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline(asmVoxDesc, reason)) << reason;
+    scene::MeshletStreamAsset asmVoxAsset;
+    ASSERT_TRUE(asmVoxAsset.open(asmVoxPath, reason)) << reason;
+    ASSERT_TRUE(asmVoxAsset.hasAssemblies());
+    ASSERT_TRUE(asmVoxAsset.hasVoxels());
+    EXPECT_EQ(asmVoxAsset.assemblyCount(), 1u);
+    EXPECT_EQ(asmVoxAsset.assemblyInstanceCount(), kTrees);
+    EXPECT_EQ(asmVoxAsset.voxelClusterCount(), 1u);
+    EXPECT_GE(asmVoxAsset.voxelBrickCount(), 4u);
+    EXPECT_GE(asmVoxAsset.voxelAttributeCount(), 16u);
+    EXPECT_EQ(asmVoxAsset.voxelInstanceCount(), 0u);
+    EXPECT_EQ(asmVoxAsset.assemblies()[0].voxelClusterIndex, 0u);
+    EXPECT_NE(asmVoxAsset.assemblies()[0].flags & scene::kMeshletStreamAssemblyFlagVoxelCoarseProxy, 0u);
+    EXPECT_NEAR(asmVoxAsset.assemblies()[0].coarseSwitchError, 0.01f, 1e-5f);
+
+    // 5. Transcode must preserve BOTH Assembly and Voxel trailing directories bit-for-bit.
+    const fs::path asmVoxTransPath = dir / "assembly_voxel_transcoded.meshstream.bin";
+    ASSERT_TRUE(scene::transcodeMeshletStreamAsset(asmVoxPath, asmVoxTransPath, true, reason)) << reason;
+    scene::MeshletStreamAsset asmVoxTransAsset;
+    ASSERT_TRUE(asmVoxTransAsset.open(asmVoxTransPath, reason)) << reason;
+    ASSERT_TRUE(asmVoxTransAsset.hasAssemblies());
+    ASSERT_TRUE(asmVoxTransAsset.hasVoxels());
+    EXPECT_EQ(asmVoxTransAsset.voxelClusterCount(), asmVoxAsset.voxelClusterCount());
+    EXPECT_EQ(asmVoxTransAsset.voxelBrickCount(), asmVoxAsset.voxelBrickCount());
+    EXPECT_EQ(asmVoxTransAsset.voxelAttributeCount(), asmVoxAsset.voxelAttributeCount());
+    EXPECT_EQ(std::memcmp(asmVoxTransAsset.voxelClusters().data(), asmVoxAsset.voxelClusters().data(),
+        asmVoxAsset.voxelClusters().size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(asmVoxTransAsset.voxelBricks().data(), asmVoxAsset.voxelBricks().data(),
+        asmVoxAsset.voxelBricks().size_bytes()), 0);
+    EXPECT_EQ(std::memcmp(asmVoxTransAsset.voxelAttributes().data(), asmVoxAsset.voxelAttributes().data(),
+        asmVoxAsset.voxelAttributes().size_bytes()), 0);
+    asmVoxAsset.close();
+    asmVoxTransAsset.close();
+
+    // 6. Voxels-only standalone cook (no Assemblies) must persist Voxel footer & standalone instances.
+    const fs::path voxOnlyPath = dir / "voxel_only.meshstream.bin";
+    scene::MeshletStreamAssetOfflineBuildDesc voxOnlyDesc{
+        .sourcePath = gltfPath,
+        .outputPath = voxOnlyPath,
+        .voxelOptions = {.autoBakeForAssemblies = false, .autoBakeStandalonePrimitives = true, .targetResolution = 16},
+    };
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline(voxOnlyDesc, reason)) << reason;
+    scene::MeshletStreamAsset voxOnlyAsset;
+    ASSERT_TRUE(voxOnlyAsset.open(voxOnlyPath, reason)) << reason;
+    EXPECT_FALSE(voxOnlyAsset.hasAssemblies());
+    ASSERT_TRUE(voxOnlyAsset.hasVoxels());
+    EXPECT_EQ(voxOnlyAsset.voxelClusterCount(), 3u);
+    EXPECT_EQ(voxOnlyAsset.voxelInstanceCount(), voxOnlyAsset.instanceCount());
+    voxOnlyAsset.close();
+
     fs::remove_all(dir, ec);
 }
 

@@ -27,11 +27,17 @@ inline constexpr uint32_t kMeshletStreamInstanceAssemblyOwned = 1u << 1u;
 // Nanite Assembly directory constants (binary-compatible with Shaders/Interop/StreamAssembly.h).
 inline constexpr uint32_t kMeshletStreamAssemblyInvalidIndex = 0xffffffffu;
 inline constexpr uint32_t kMeshletStreamAssemblyFlagKeepBaseWhenExpanded = 1u << 0u;
+inline constexpr uint32_t kMeshletStreamAssemblyFlagVoxelCoarseProxy = 1u << 1u;
 inline constexpr uint32_t kMeshletStreamAssemblyPartFlagOrthogonalize = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamAssemblyPartFlagWind = 1u << 1u;
 inline constexpr uint32_t kMeshletStreamAssemblyInstFlagVisible = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamAssemblyInstFlagSkinned = 1u << 1u;
 inline constexpr uint32_t kMeshletStreamAssemblyInstFlagWind = 1u << 2u;
+
+// Nanite Voxel directory constants (binary-compatible with Shaders/Interop/StreamVoxel.h).
+inline constexpr uint32_t kMeshletStreamVoxelInvalidIndex = 0xffffffffu;
+inline constexpr uint32_t kMeshletStreamVoxelInstFlagVisible = 1u << 0u;
+inline constexpr uint32_t kMeshletStreamVoxelInstFlagAssemblyProxy = 1u << 1u;
 
 inline constexpr uint32_t kMeshletStreamPayloadAttributePosition = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamPayloadAttributeNormal = 1u << 1u;
@@ -241,7 +247,7 @@ struct MeshletStreamAssemblyDescriptor {
     float boundsRadius = 0.0f;
     float coarseSwitchError = 0.0f;
     uint32_t flags = 0;
-    uint32_t reserved0 = 0;
+    uint32_t voxelClusterIndex = kMeshletStreamAssemblyInvalidIndex;
     uint32_t reserved1 = 0;
 };
 
@@ -296,6 +302,58 @@ static_assert(sizeof(MeshletStreamAssemblyPartPlacement) == 96);
 static_assert(sizeof(MeshletStreamAssemblyBoneInfluence) == 8);
 static_assert(sizeof(MeshletStreamAssemblyInstance) == 176);
 
+// Persistent Nanite Voxel directory records stored in the optional trailing
+// section of .meshstream.bin (bit-exact mirror of Shaders/Interop/StreamVoxel.h).
+struct MeshletStreamVoxelBrick {
+    uint32_t reverseBrickBitsLo = 0;
+    uint32_t reverseBrickBitsHi = 0;
+    uint32_t packedBrickMaxStartPos0 = 0;
+    uint32_t packedStartPos1 = 0;
+    uint32_t packedVertOffsetBone = 0;
+};
+
+struct MeshletStreamVoxelCluster {
+    uint32_t brickOffset = 0;
+    uint32_t brickCount = 0;
+    uint32_t attrBaseOffset = 0;
+    uint32_t materialIndex = 0;
+    float boundsCenterX = 0.0f;
+    float boundsCenterY = 0.0f;
+    float boundsCenterZ = 0.0f;
+    float boundsRadius = 0.0f;
+    float voxelSize = 0.0f;
+    float occupancy = 1.0f;
+    uint32_t flags = 0;
+    uint32_t reserved0 = 0;
+};
+
+struct MeshletStreamVoxelAttribute {
+    uint32_t packedNormal = 0;
+    uint32_t packedUV = 0;
+    uint32_t materialIndex = kMeshletStreamVoxelInvalidIndex;
+    uint32_t packedMeta = 0xffffu;
+};
+
+struct MeshletStreamVoxelInstance {
+    uint32_t clusterIndex = 0;
+    uint32_t materialOverrideIndex = kMeshletStreamVoxelInvalidIndex;
+    uint32_t flags = kMeshletStreamVoxelInstFlagVisible;
+    uint32_t reserved0 = 0;
+    float currWorld0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float currWorld1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    float currWorld2[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+    float currWorld3[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float prevWorld0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float prevWorld1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    float prevWorld2[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+    float prevWorld3[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+static_assert(sizeof(MeshletStreamVoxelBrick) == 20);
+static_assert(sizeof(MeshletStreamVoxelCluster) == 48);
+static_assert(sizeof(MeshletStreamVoxelAttribute) == 16);
+static_assert(sizeof(MeshletStreamVoxelInstance) == 144);
+
 class MeshletStreamAsset {
 public:
     MeshletStreamAsset();
@@ -333,6 +391,11 @@ public:
     uint32_t assemblyPartCount() const;
     uint32_t assemblyBoneInfluenceCount() const;
     uint32_t assemblyInstanceCount() const;
+    bool hasVoxels() const;
+    uint32_t voxelClusterCount() const;
+    uint32_t voxelBrickCount() const;
+    uint32_t voxelAttributeCount() const;
+    uint32_t voxelInstanceCount() const;
     uint32_t maxPagePayloadBytes() const;
     uint32_t maxClusterVertices() const;
     uint32_t maxClusterTriangles() const;
@@ -359,6 +422,10 @@ public:
     std::span<const MeshletStreamAssemblyPartPlacement> assemblyParts() const;
     std::span<const MeshletStreamAssemblyBoneInfluence> assemblyBoneInfluences() const;
     std::span<const MeshletStreamAssemblyInstance> assemblyInstances() const;
+    std::span<const MeshletStreamVoxelCluster> voxelClusters() const;
+    std::span<const MeshletStreamVoxelBrick> voxelBricks() const;
+    std::span<const MeshletStreamVoxelAttribute> voxelAttributes() const;
+    std::span<const MeshletStreamVoxelInstance> voxelInstances() const;
 
 private:
     struct Impl;
@@ -382,6 +449,18 @@ struct MeshletStreamAssemblyCookOptions {
     std::vector<MeshletStreamAssemblyInstance> instances;
 };
 
+struct MeshletStreamVoxelCookOptions {
+    bool autoBakeForAssemblies = false;
+    bool autoBakeStandalonePrimitives = false;
+    uint32_t targetResolution = 24;
+    float defaultCoarseSwitchError = 0.0f;
+    // Optional explicit Voxel definitions persisted directly into .meshstream.bin.
+    std::vector<MeshletStreamVoxelCluster> clusters;
+    std::vector<MeshletStreamVoxelBrick> bricks;
+    std::vector<MeshletStreamVoxelAttribute> attributes;
+    std::vector<MeshletStreamVoxelInstance> instances;
+};
+
 struct MeshletStreamAssetBuildDesc {
     const Scene* scene = nullptr;
     // Optional current instance metadata when geometry is imported for cooking.
@@ -390,6 +469,7 @@ struct MeshletStreamAssetBuildDesc {
     std::filesystem::path outputPath;
     MeshletStreamPayloadCompression compressionMode = MeshletStreamPayloadCompression::None;
     MeshletStreamAssemblyCookOptions assemblyOptions;
+    MeshletStreamVoxelCookOptions voxelOptions;
 };
 
 struct MeshletStreamAssetOfflineBuildStats {
@@ -426,6 +506,7 @@ struct MeshletStreamAssetOfflineBuildDesc {
     MeshletStreamAssetOfflineBuildStats* stats = nullptr;
     MeshletBuildOptions meshletOptions;
     MeshletStreamAssemblyCookOptions assemblyOptions;
+    MeshletStreamVoxelCookOptions voxelOptions;
     std::function<void(const MeshletStreamCookProgress&)> progress;
 };
 

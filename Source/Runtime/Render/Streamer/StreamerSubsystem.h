@@ -15,6 +15,7 @@
 namespace metallic::render {
 
 class StreamAssemblyRuntime;
+class StreamVoxelRuntime;
 
 // One owner for scene resources, geometry residency, page IO, CLAS pools and
 // upload completion. Raster passes borrow a session; GPUScene owns identities.
@@ -116,6 +117,8 @@ private:
     std::unordered_map<const scene::Scene*, StreamVoxelBindingView> sceneVoxelViews_;
     std::unordered_map<const scene::Scene*, std::shared_ptr<StreamAssemblyRuntime>> bakedSceneAssemblies_;
     std::unordered_map<const scene::Scene*, const MeshletStreamRuntime*> bakedSceneAssemblyOwners_;
+    std::unordered_map<const scene::Scene*, std::shared_ptr<StreamVoxelRuntime>> bakedSceneVoxels_;
+    std::unordered_map<const scene::Scene*, const MeshletStreamRuntime*> bakedSceneVoxelOwners_;
     std::unordered_map<const scene::Scene*, std::weak_ptr<MeshletStreamRuntime>> sceneStreams_;
     Device* device_ = nullptr;
     StreamingUploads uploads_;

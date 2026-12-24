@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+namespace metallic::scene {
+class MeshletStreamAsset;
+}
+
 namespace metallic::render {
 
 // ============================================================================
@@ -34,6 +38,12 @@ public:
         std::span<const StreamVoxelCluster> clusters,
         std::span<const StreamVoxelBrick> bricks,
         std::span<const StreamVoxelAttribute> attributes,
+        std::string& log);
+
+    // One-shot loader that hydrates baked Nanite Voxels directly from a cooked .meshstream.bin.
+    Result<> loadFromAsset(
+        Device& device,
+        const scene::MeshletStreamAsset& asset,
         std::string& log);
 
     // Allocates the 3-slot host-upload ring buffer for placed StreamVoxelInstance records.

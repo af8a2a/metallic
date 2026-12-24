@@ -1,4 +1,5 @@
 #include "Runtime/Render/StreamVoxel.h"
+#include "Runtime/Scene/MeshletStreamAsset.h"
 
 #include <algorithm>
 #include <bit>
@@ -8,6 +9,14 @@
 #include <tuple>
 
 namespace metallic::render {
+
+static_assert(sizeof(scene::MeshletStreamVoxelBrick) == sizeof(StreamVoxelBrick));
+static_assert(sizeof(scene::MeshletStreamVoxelCluster) == sizeof(StreamVoxelCluster));
+static_assert(sizeof(scene::MeshletStreamVoxelAttribute) == sizeof(StreamVoxelAttribute));
+static_assert(sizeof(scene::MeshletStreamVoxelInstance) == sizeof(StreamVoxelInstance));
+static_assert(offsetof(scene::MeshletStreamVoxelCluster, voxelSize) == offsetof(StreamVoxelCluster, voxelSize));
+static_assert(offsetof(scene::MeshletStreamVoxelInstance, currWorld0) == offsetof(StreamVoxelInstance, currWorld0));
+static_assert(offsetof(scene::MeshletStreamVoxelInstance, prevWorld0) == offsetof(StreamVoxelInstance, prevWorld0));
 namespace {
 
 Result<> writeVoxelHostBuffer(Buffer& buffer, const void* data, uint64_t byteSize, std::string& log)
@@ -350,6 +359,46 @@ Result<> StreamVoxelRuntime::upload(std::string& log)
         return r;
     }
     ++uploadRevision_;
+    return {};
+}
+
+Result<> StreamVoxelRuntime::loadFromAsset(
+    Device& device,
+    const scene::MeshletStreamAsset& asset,
+    std::string& log)
+{
+    if (!asset.hasVoxels()) {
+        log = "StreamVoxelRuntime::loadFromAsset: asset contains no baked Nanite Voxels";
+        return makeError(Error::InvalidArgument);
+    }
+
+    const auto srcClusters = asset.voxelClusters();
+    const auto srcBricks = asset.voxelBricks();
+    const auto srcAttrs = asset.voxelAttributes();
+    const auto srcInsts = asset.voxelInstances();
+
+    std::vector<StreamVoxelCluster> clusters(srcClusters.size());
+    std::memcpy(clusters.data(), srcClusters.data(), srcClusters.size_bytes());
+    std::vector<StreamVoxelBrick> bricks(srcBricks.size());
+    std::memcpy(bricks.data(), srcBricks.data(), srcBricks.size_bytes());
+    std::vector<StreamVoxelAttribute> attrs(srcAttrs.size());
+    std::memcpy(attrs.data(), srcAttrs.data(), srcAttrs.size_bytes());
+
+    if (auto r = setDefinitions(device, clusters, bricks, attrs, log); !r) {
+        return r;
+    }
+
+    if (!srcInsts.empty()) {
+        if (auto r = initializeInstances(device, static_cast<uint32_t>(srcInsts.size()), log); !r) {
+            return r;
+        }
+        beginFrame(true);
+        std::memcpy(cpuInstances_.data(), srcInsts.data(), srcInsts.size_bytes());
+        activeInstanceCount_ = static_cast<uint32_t>(srcInsts.size());
+        if (auto r = upload(log); !r) {
+            return r;
+        }
+    }
     return {};
 }
 
