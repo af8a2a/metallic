@@ -757,6 +757,45 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             instPrevW0, instPrevW1, instPrevW2, instPrevW3, prevLocal,
             partPrevW0, partPrevW1, partPrevW2, partPrevW3);
 
+        // Tier-2 Mid-LOD Part Fine Voxel Switch (UE6 Two-Level Voxel Pyramid):
+        // When a canopy Part's fine ~12 cm voxel projects <= lodPixelError, emit a
+        // dynamic StreamVoxelInstance instead of expanding high-triangle foliage meshlets.
+        if ((part.flags & kStreamAssemblyPartFlagVoxelProxy) != 0u &&
+            part.voxelClusterIndex < gPush.voxelClusterCount &&
+            gPush.voxelClustersBuffer != 0xffffffffu &&
+            gPush.voxelDynamicInstancesBuffer != 0xffffffffu &&
+            gPush.voxelStatsBuffer != 0xffffffffu &&
+            gPush.voxelDynamicInstanceCapacity > 0u) {
+            let vClusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.voxelClustersBuffer));
+            float partVoxelSize = vClusters[part.voxelClusterIndex].voxelSize;
+            float partScale = max(length(partCurrW0.xyz), max(length(partCurrW1.xyz), length(partCurrW2.xyz)));
+            float partProjPx = projectAssemblyErrorPixels(
+                partWorldCenter, partWorldRadius, partVoxelSize * partScale, params);
+            if (partProjPx <= max(params.lodPixelError, 0.25)) {
+                let voxelStats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.voxelStatsBuffer));
+                uint vSlot = 0u;
+                InterlockedAdd(voxelStats[0].assemblyVoxelProxies, 1u, vSlot);
+                if (vSlot < gPush.voxelDynamicInstanceCapacity) {
+                    let voxelDyn = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelInstance>>(gPush.voxelDynamicInstancesBuffer));
+                    StreamVoxelInstance vi = {};
+                    vi.clusterIndex = part.voxelClusterIndex;
+                    vi.materialOverrideIndex = part.materialOverrideIndex;
+                    vi.flags = kStreamVoxelInstFlagVisible | kStreamVoxelInstFlagAssemblyProxy;
+                    vi.currWorld0 = float[4](partCurrW0.x, partCurrW0.y, partCurrW0.z, partCurrW0.w);
+                    vi.currWorld1 = float[4](partCurrW1.x, partCurrW1.y, partCurrW1.z, partCurrW1.w);
+                    vi.currWorld2 = float[4](partCurrW2.x, partCurrW2.y, partCurrW2.z, partCurrW2.w);
+                    vi.currWorld3 = float[4](partCurrW3.x, partCurrW3.y, partCurrW3.z, partCurrW3.w);
+                    vi.prevWorld0 = float[4](partPrevW0.x, partPrevW0.y, partPrevW0.z, partPrevW0.w);
+                    vi.prevWorld1 = float[4](partPrevW1.x, partPrevW1.y, partPrevW1.z, partPrevW1.w);
+                    vi.prevWorld2 = float[4](partPrevW2.x, partPrevW2.y, partPrevW2.z, partPrevW2.w);
+                    vi.prevWorld3 = float[4](partPrevW3.x, partPrevW3.y, partPrevW3.z, partPrevW3.w);
+                    voxelDyn[vSlot] = vi;
+                    InterlockedAdd(stats[0].expandedParts, 1u);
+                    continue;
+                }
+            }
+        }
+
         InterlockedAdd(stats[0].expandedParts, 1u);
         emitPrimitiveGroupsForAssembly(
             part.partPrimitiveIndex, false, part.materialOverrideIndex,

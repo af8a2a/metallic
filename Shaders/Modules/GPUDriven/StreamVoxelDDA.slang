@@ -124,12 +124,15 @@ public float2 streamVoxelIntersectBox(float3 ro, float3 invDir, float3 bMin, flo
 
 // Branchless 4x4x4 64-bit Occupancy Brick DDA (UE6 Voxel.ush::StepDDA + NaniteRasterizer.usf::ProcessBrickPixel).
 // Ray is expressed in Brick-local voxel coordinates [0, brickMax] (each voxel is a unit cube [0,1]^3).
-public bool streamVoxelTraceBrickDDA(
+// When softEdgeNoise in [0, 1] is provided (temporal far-LOD foliage proxies), grazing rays through the
+// outer cube corners stochastically continue through the brick to soften square silhouettes under TAA/DLSS.
+public bool streamVoxelTraceBrickDDASoft(
     float3 rayOrigin,
     float3 rayDir,
     uint2 reverseBrickBits,
     uint3 brickMax,
     float bias,
+    float softEdgeNoise,
     out uint outVoxelIndex,
     out float outHitT)
 {
@@ -170,6 +173,7 @@ public bool streamVoxelTraceBrickDDA(
         safeDir.z >= 0.0 ? 1.0 : 0.0);
     float3 tNext = (nextBound - rayOrigin) * invDir;
     float3 tDelta = abs(invDir);
+    float invDirLenSq = 1.0 / max(dot(safeDir, safeDir), 1e-12);
 
     // At most 3 + 3 + 3 + 1 = 10 voxel traversals inside a 4x4x4 brick.
     [unroll]
@@ -179,10 +183,24 @@ public bool streamVoxelTraceBrickDDA(
         uint word = voxelIdx < 32u ? reverseBrickBits.y : reverseBrickBits.x;
         int hitSign = int(word << (voxelIdx & 31u));
         if (hitSign < 0) {
-            float tNextMin = min(tNext.x, min(tNext.y, tNext.z));
-            outVoxelIndex = voxelIdx;
-            outHitT = 0.5 * (tCurr + min(tNextMin, hitInterval.y));
-            return true;
+            bool accepted = true;
+            if (softEdgeNoise >= 0.0) {
+                float3 vCenter = float3(voxel) + float3(0.5, 0.5, 0.5);
+                float3 toCenter = vCenter - rayOrigin;
+                float tProj = dot(toCenter, safeDir) * invDirLenSq;
+                float3 closest = rayOrigin + safeDir * tProj;
+                float rDist = length(closest - vCenter);
+                if (rDist > 0.44) {
+                    float edgeCoverage = saturate((0.74 - rDist) * (1.0 / 0.30));
+                    accepted = softEdgeNoise <= (edgeCoverage * edgeCoverage);
+                }
+            }
+            if (accepted) {
+                float tNextMin = min(tNext.x, min(tNext.y, tNext.z));
+                outVoxelIndex = voxelIdx;
+                outHitT = 0.5 * (tCurr + min(tNextMin, hitInterval.y));
+                return true;
+            }
         }
 
         // Branchless UE6 NANITE_PLATFORM_RASTER_VOXEL_BRANCHLESS_DDA_STEP
@@ -208,6 +226,19 @@ public bool streamVoxelTraceBrickDDA(
         tNext.z += bZ ? tDelta.z : 0.0;
     }
     return false;
+}
+
+public bool streamVoxelTraceBrickDDA(
+    float3 rayOrigin,
+    float3 rayDir,
+    uint2 reverseBrickBits,
+    uint3 brickMax,
+    float bias,
+    out uint outVoxelIndex,
+    out float outHitT)
+{
+    return streamVoxelTraceBrickDDASoft(
+        rayOrigin, rayDir, reverseBrickBits, brickMax, bias, -1.0, outVoxelIndex, outHitT);
 }
 
 // RayQuery-bounded 4x4x4 Brick DDA in Brick-local voxel coordinates [0, brickMax].

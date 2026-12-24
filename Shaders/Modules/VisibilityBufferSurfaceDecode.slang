@@ -136,6 +136,7 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
     float3 localNormal = float3(0.0, 1.0, 0.0);
     float2 voxelUV = float2(0.5, 0.5);
     uint attrMat = kStreamVoxelInvalidIndex;
+    uint attrMeta = 0xffffu;
     let attributes = resolveBuffer<StructuredBuffer<StreamVoxelAttribute>>(attrsHandle);
     uint attrCount, attrStride;
     attributes.GetDimensions(attrCount, attrStride);
@@ -145,6 +146,20 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
         localNormal = streamVoxelUnpackNormal(attr.packedNormal);
         voxelUV = streamVoxelUnpackUV(attr.packedUV);
         attrMat = attr.materialIndex;
+        attrMeta = attr.packedMeta;
+    }
+
+    // Subtle deterministic normal micro-variation for low-coherence foliage voxels to break flat facets.
+    uint coherenceU8 = (attrMeta >> 24u) & 0xffu;
+    if (coherenceU8 > 0u && coherenceU8 < 180u) {
+        int3 gCoord = brick.startPos + int3(int(vx), int(vy), int(vz));
+        uint h = uint(gCoord.x * 73856093) ^ uint(gCoord.y * 19349663) ^ uint(gCoord.z * 83492791);
+        h = (h ^ (h >> 13u)) * 1274126177u;
+        float3 jitterN = float3(
+            float(h & 255u) * (1.0 / 127.5) - 1.0,
+            float((h >> 8u) & 255u) * (1.0 / 127.5) - 1.0,
+            float((h >> 16u) & 255u) * (1.0 / 127.5) - 1.0);
+        localNormal = Metallic::safeNormalize(localNormal + jitterN * 0.14, localNormal);
     }
 
     float3 c0 = cross(cw1, cw2);
@@ -158,7 +173,12 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
     hit.normal = worldNormal;
     hit.frontFace = dot(worldNormal, -ray.direction) >= 0.0;
     hit.texcoord = voxelUV;
-    hit.rayConeLodConstant = 0.0;
+    // Scale texture MIP bias monotonically with world-space voxel size: finer ~12 cm Part voxels
+    // sample sharper leaf-cluster mips (avoiding muddy 1x1 atlas bleed), while far ~40 cm tree voxels
+    // sample smoother pre-filtered canopy mips.
+    float instScale = max(length(cw0), max(length(cw1), length(cw2)));
+    float worldVoxelSize = max(cluster.voxelSize * instScale, 1e-4);
+    hit.rayConeLodConstant = clamp(0.5 + 0.5 * log2(max(worldVoxelSize, 0.05)), -1.0, 1.5);
 
     float3 refAxis = abs(worldNormal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
     float3 tangent = Metallic::safeNormalize(cross(refAxis, worldNormal), float3(1.0, 0.0, 0.0));

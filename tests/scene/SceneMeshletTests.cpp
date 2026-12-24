@@ -1475,6 +1475,23 @@ TEST(SceneMeshletTest, StreamAssemblyCookAndTranscodeRoundTrip)
     EXPECT_NE(asmVoxAsset.assemblies()[0].flags & scene::kMeshletStreamAssemblyFlagVoxelCoarseProxy, 0u);
     EXPECT_NEAR(asmVoxAsset.assemblies()[0].coarseSwitchError, 0.01f, 1e-5f);
 
+    // 4b. Default auto-bake (without explicit defaultCoarseSwitchError) must clamp coarseSwitchError >= voxelSize
+    // even if assemblyOptions requested a tiny sub-voxel switch error (UE6 subpixel voxel transition invariant).
+    const fs::path autoSubpixelPath = dir / "assembly_voxel_subpixel.meshstream.bin";
+    scene::MeshletStreamAssetOfflineBuildDesc autoSubpixelDesc{
+        .sourcePath = gltfPath,
+        .outputPath = autoSubpixelPath,
+        .assemblyOptions = {.autoExtract = true, .minAssemblyInstances = 2, .minPartsPerAssembly = 2, .defaultCoarseSwitchError = 0.005f},
+        .voxelOptions = {.autoBakeForAssemblies = true, .targetResolution = 20},
+    };
+    ASSERT_TRUE(scene::buildMeshletStreamAssetOffline(autoSubpixelDesc, reason)) << reason;
+    scene::MeshletStreamAsset autoSubpixelAsset;
+    ASSERT_TRUE(autoSubpixelAsset.open(autoSubpixelPath, reason)) << reason;
+    ASSERT_TRUE(autoSubpixelAsset.hasAssemblies() && autoSubpixelAsset.hasVoxels());
+    EXPECT_GE(autoSubpixelAsset.assemblies()[0].coarseSwitchError,
+        autoSubpixelAsset.voxelClusters()[0].voxelSize * 0.999f);
+    autoSubpixelAsset.close();
+
     // 5. Transcode must preserve BOTH Assembly and Voxel trailing directories bit-for-bit.
     const fs::path asmVoxTransPath = dir / "assembly_voxel_transcoded.meshstream.bin";
     ASSERT_TRUE(scene::transcodeMeshletStreamAsset(asmVoxPath, asmVoxTransPath, true, reason)) << reason;

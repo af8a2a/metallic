@@ -23,6 +23,7 @@ namespace metallic::render {
 // StreamAssemblyPartPlacement::flags
 #define METALLIC_STREAM_ASSEMBLY_PART_FLAG_ORTHOGONALIZE (1u << 0u)
 #define METALLIC_STREAM_ASSEMBLY_PART_FLAG_WIND          (1u << 1u)
+#define METALLIC_STREAM_ASSEMBLY_PART_FLAG_VOXEL_PROXY   (1u << 2u)
 
 // StreamAssemblyInstance::flags
 #define METALLIC_STREAM_ASSEMBLY_INST_FLAG_VISIBLE (1u << 0u)
@@ -73,7 +74,7 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyPartPlacement
     METALLIC_STREAM_ASM_PUBLIC float windAmplitudeScale;
     METALLIC_STREAM_ASM_PUBLIC float windPhaseOffset;
     METALLIC_STREAM_ASM_PUBLIC uint32_t flags;
-    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelClusterIndex; // Optional UE6 mid-LOD Part fine voxel cluster (UINT32_MAX if none)
 };
 
 // 8 B bone influence for multi-bone rigid assembly part skinning (UE6 FBoneInfluence).
@@ -131,7 +132,7 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyExpandStats
     METALLIC_STREAM_ASM_PUBLIC uint32_t overflowTransforms;
 };
 
-// 96 B push-constant packet for StreamAssemblyExpand.slang (fits well inside 128 B limit).
+// 108 B push-constant packet for StreamAssemblyExpand.slang (fits well inside 128 B limit).
 METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyExpandPush
 {
     METALLIC_STREAM_ASM_PUBLIC uint32_t assembliesBuffer;
@@ -159,6 +160,8 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyExpandPush
     METALLIC_STREAM_ASM_PUBLIC uint32_t voxelStatsBuffer;
     METALLIC_STREAM_ASM_PUBLIC uint32_t voxelDynamicInstanceCapacity;
     METALLIC_STREAM_ASM_PUBLIC uint32_t pageRequestsBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelClustersBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelClusterCount;
 };
 
 // 16 B deterministic mapping from a virtual shadow/RT instance slot to (assemblyInstance, part).
@@ -207,7 +210,7 @@ static_assert(sizeof(StreamAssemblyBoneInfluence) == 8);
 static_assert(sizeof(StreamAssemblyInstance) == 176);
 static_assert(sizeof(StreamAssemblyRuntimeTransform) == 64);
 static_assert(sizeof(StreamAssemblyExpandStats) == 32);
-static_assert(sizeof(StreamAssemblyExpandPush) == 100);
+static_assert(sizeof(StreamAssemblyExpandPush) == 108);
 static_assert(sizeof(StreamAssemblyInstanceSlot) == 16);
 static_assert(sizeof(StreamAssemblyRayShadowPush) == 96);
 } // namespace metallic::render

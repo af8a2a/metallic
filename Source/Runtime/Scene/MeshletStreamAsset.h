@@ -28,6 +28,7 @@ inline constexpr uint32_t kMeshletStreamInstanceAssemblyOwned = 1u << 1u;
 inline constexpr uint32_t kMeshletStreamAssemblyInvalidIndex = 0xffffffffu;
 inline constexpr uint32_t kMeshletStreamAssemblyFlagKeepBaseWhenExpanded = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamAssemblyFlagVoxelCoarseProxy = 1u << 1u;
+inline constexpr uint32_t kMeshletStreamAssemblyPartFlagVoxelProxy = 1u << 2u;
 inline constexpr uint32_t kMeshletStreamAssemblyPartFlagOrthogonalize = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamAssemblyPartFlagWind = 1u << 1u;
 inline constexpr uint32_t kMeshletStreamAssemblyInstFlagVisible = 1u << 0u;
@@ -266,7 +267,7 @@ struct MeshletStreamAssemblyPartPlacement {
     float windAmplitudeScale = 0.0f;
     float windPhaseOffset = 0.0f;
     uint32_t flags = 0;
-    uint32_t reserved0 = 0;
+    uint32_t voxelClusterIndex = kMeshletStreamAssemblyInvalidIndex;
 };
 
 struct MeshletStreamAssemblyBoneInfluence {
@@ -451,8 +452,13 @@ struct MeshletStreamAssemblyCookOptions {
 
 struct MeshletStreamVoxelCookOptions {
     bool autoBakeForAssemblies = false;
+    bool autoBakeAssemblyParts = true;
     bool autoBakeStandalonePrimitives = false;
     uint32_t targetResolution = 24;
+    uint32_t partTargetResolution = 40;
+    // Automatic coarse-switch error multiplier relative to baked voxelSize when defaultCoarseSwitchError <= 0.
+    // Guarantees subpixel voxel transition (UE6 Cluster.LODError >= VoxelSize) by default.
+    float coarseSwitchVoxelSizeMultiplier = 1.0f;
     float defaultCoarseSwitchError = 0.0f;
     // Optional explicit Voxel definitions persisted directly into .meshstream.bin.
     std::vector<MeshletStreamVoxelCluster> clusters;

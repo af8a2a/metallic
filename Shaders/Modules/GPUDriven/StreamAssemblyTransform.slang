@@ -10,6 +10,7 @@ public static const uint kStreamAssemblyFlagKeepBaseWhenExpanded = METALLIC_STRE
 public static const uint kStreamAssemblyFlagVoxelCoarseProxy     = METALLIC_STREAM_ASSEMBLY_FLAG_VOXEL_COARSE_PROXY;
 public static const uint kStreamAssemblyPartFlagOrthogonalize    = METALLIC_STREAM_ASSEMBLY_PART_FLAG_ORTHOGONALIZE;
 public static const uint kStreamAssemblyPartFlagWind             = METALLIC_STREAM_ASSEMBLY_PART_FLAG_WIND;
+public static const uint kStreamAssemblyPartFlagVoxelProxy       = METALLIC_STREAM_ASSEMBLY_PART_FLAG_VOXEL_PROXY;
 public static const uint kStreamAssemblyInstFlagVisible          = METALLIC_STREAM_ASSEMBLY_INST_FLAG_VISIBLE;
 public static const uint kStreamAssemblyInstFlagSkinned          = METALLIC_STREAM_ASSEMBLY_INST_FLAG_SKINNED;
 public static const uint kStreamAssemblyInstFlagWind             = METALLIC_STREAM_ASSEMBLY_INST_FLAG_WIND;

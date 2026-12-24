@@ -149,9 +149,17 @@ void rasterizeVoxelInstance(
                 float3 rdLocal = float3(dot(invR0, rdWorld), dot(invR1, rdWorld), dot(invR2, rdWorld)) * rcpVoxelSize;
 
                 float bias = 0.02 / max(length(rdLocal), 1e-4);
+                float softEdgeNoise = -1.0;
+                if (isDynamicProxy && view.frame.z != 0u) {
+                    // Spatio-temporal interleaved gradient noise for organic sub-voxel edge softening under TAA/DLSS.
+                    float2 ignCoord = float2(float(px), float(py)) +
+                        float2(float(view.frame.x & 63u) * 5.588238, float(view.frame.x & 63u) * 5.588238);
+                    softEdgeNoise = frac(52.9829189 * frac(dot(ignCoord, float2(0.06711056, 0.00583715))));
+                }
                 uint hitVoxel = 0u;
                 float hitT = 0.0;
-                if (streamVoxelTraceBrickDDA(roLocal, rdLocal, brick.reverseBrickBits, brick.brickMax, bias, hitVoxel, hitT)) {
+                if (streamVoxelTraceBrickDDASoft(
+                        roLocal, rdLocal, brick.reverseBrickBits, brick.brickMax, bias, softEdgeNoise, hitVoxel, hitT)) {
                     float3 hitWorld = roWorld + rdWorld * hitT;
                     float4 hitClip = streamProjectWorldToClip(hitWorld, view);
                     if (hitClip.w > 1e-5) {
