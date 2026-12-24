@@ -974,6 +974,24 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamAssemblyTransforms),
                 .buffer = deferredStream->assemblyTransformsBuffer});
         }
+        if (deferredStream->voxelVisibleBricksBuffer != nullptr && deferredStream->voxel.hasDefinitions()) {
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamVoxelVisibleBricks),
+                .buffer = deferredStream->voxelVisibleBricksBuffer});
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamVoxelClusters),
+                .buffer = deferredStream->voxel.clusters});
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamVoxelBricks),
+                .buffer = deferredStream->voxel.bricks});
+            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamVoxelAttributes),
+                .buffer = deferredStream->voxel.attributes});
+            if (deferredStream->voxel.instances != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamVoxelInstances),
+                    .buffer = deferredStream->voxel.instances});
+            }
+            if (deferredStream->voxelDynamicInstancesBuffer != nullptr) {
+                bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamVoxelDynamicInstances),
+                    .buffer = deferredStream->voxelDynamicInstancesBuffer});
+            }
+        }
         if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
             rigSub != nullptr && rigSub->hasActiveRigForScene(lightScene)) {
             if (Buffer* prevPos = rigSub->prevStreamPositionsBuffer(lightScene); prevPos != nullptr) {
@@ -1002,6 +1020,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                 .visibility = visibilityView,
                 .streamRecords = deferredStream->visibleClusterBuffer,
                 .streamGroups = deferredStream->activeGroupBuffer,
+                .voxelVisibleBricks = deferredStream->voxelVisibleBricksBuffer,
                 .instances = deferredViews->instances.buffer, .materials = deferredViews->materials.buffer,
                 .shadingMaterials = sceneResources_.materialBuffer(),
                 .shadingMaterialCount = static_cast<uint32_t>(sceneResources_.materialGeneration()->parameters().size()),

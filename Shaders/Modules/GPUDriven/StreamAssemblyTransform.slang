@@ -7,6 +7,7 @@ namespace Metallic.GPUDriven
 {
 public static const uint kStreamAssemblyGroupFlagPart            = METALLIC_STREAM_ASSEMBLY_GROUP_FLAG_PART;
 public static const uint kStreamAssemblyFlagKeepBaseWhenExpanded = METALLIC_STREAM_ASSEMBLY_FLAG_KEEP_BASE_WHEN_EXPANDED;
+public static const uint kStreamAssemblyFlagVoxelCoarseProxy     = METALLIC_STREAM_ASSEMBLY_FLAG_VOXEL_COARSE_PROXY;
 public static const uint kStreamAssemblyPartFlagOrthogonalize    = METALLIC_STREAM_ASSEMBLY_PART_FLAG_ORTHOGONALIZE;
 public static const uint kStreamAssemblyPartFlagWind             = METALLIC_STREAM_ASSEMBLY_PART_FLAG_WIND;
 public static const uint kStreamAssemblyInstFlagVisible          = METALLIC_STREAM_ASSEMBLY_INST_FLAG_VISIBLE;

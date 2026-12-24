@@ -94,6 +94,9 @@ public:
     void setSceneStreamAssemblyView(const scene::Scene* scene, const StreamAssemblyBindingView& view);
     void clearSceneStreamAssemblyView(const scene::Scene* scene);
     StreamAssemblyBindingView sceneStreamAssemblyView(const scene::Scene* scene) const;
+    void setSceneStreamVoxelView(const scene::Scene* scene, const StreamVoxelBindingView& view);
+    void clearSceneStreamVoxelView(const scene::Scene* scene);
+    StreamVoxelBindingView sceneStreamVoxelView(const scene::Scene* scene) const;
     std::shared_ptr<MeshletStreamRuntime> activeStreamForScene(const scene::Scene* scene) const;
 
 private:
@@ -110,6 +113,7 @@ private:
     std::unordered_map<const ScenePathTraceResources*, TextureFrame> textureFrames_;
     std::unordered_map<const scene::Scene*, StreamSkinningBindingView> sceneSkinningViews_;
     std::unordered_map<const scene::Scene*, StreamAssemblyBindingView> sceneAssemblyViews_;
+    std::unordered_map<const scene::Scene*, StreamVoxelBindingView> sceneVoxelViews_;
     std::unordered_map<const scene::Scene*, std::shared_ptr<StreamAssemblyRuntime>> bakedSceneAssemblies_;
     std::unordered_map<const scene::Scene*, const MeshletStreamRuntime*> bakedSceneAssemblyOwners_;
     std::unordered_map<const scene::Scene*, std::weak_ptr<MeshletStreamRuntime>> sceneStreams_;

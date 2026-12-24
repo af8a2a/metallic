@@ -328,6 +328,7 @@ Result<MaterialBinningResult> MaterialBinning::record(
         .programBinCount = desc.programBinCount,
         .tileSummaries = twoPass ? writer.bufferSpan(buffers[3].get(), 4, 4) : GPUBufferSpan{},
         .tilePixelBins = twoPass ? writer.bufferSpan(buffers[4].get(), 4, 4) : GPUBufferSpan{},
+        .voxelVisibleBricks = desc.voxelVisibleBricks ? writer.bufferSpan(desc.voxelVisibleBricks, 16, 4) : GPUBufferSpan{},
     };
     EncodedParameters encoded;
     result = writer.encode(params, kMaterialBinningABI).transform([&](auto value) { encoded = std::move(value); });

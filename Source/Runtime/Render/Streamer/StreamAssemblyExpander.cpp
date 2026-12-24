@@ -143,6 +143,9 @@ Result<> StreamAssemblyExpander::record(
     push.assemblyInstanceCount = inputs.assembly.instanceCount;
     push.skinBoneCount = inputs.assembly.skinBoneCount;
     push.runtimeTransformCapacity = p.transformCapacity;
+    push.voxelDynamicInstancesBuffer = inputs.voxelDynamicInstancesHandle;
+    push.voxelStatsBuffer = inputs.voxelStatsHandle;
+    push.voxelDynamicInstanceCapacity = inputs.voxelDynamicInstanceCapacity;
 
     if (auto r = registerOpt(inputs.assembly.assemblies, push.assembliesBuffer); !r) { return r; }
     if (auto r = registerOpt(inputs.assembly.parts, push.partsBuffer); !r) { return r; }

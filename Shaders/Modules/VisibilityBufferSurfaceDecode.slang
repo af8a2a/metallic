@@ -64,12 +64,129 @@ float rasterHandedness(GPUDrivenPreviewInstance instance)
     return dot(instance.world0.xyz, cross(instance.world1.xyz, instance.world2.xyz)) < 0.0 ? -1.0 : 1.0;
 }
 
+#if METALLIC_REALTIME_DEFERRED
+bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
+    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend)
+{
+    hit = (HitInfo)0;
+    previousPosition = 0.0f;
+    isAlphaBlend = false;
+
+    let vbHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelVisibleBricksOffset);
+    let clustersHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelClustersOffset);
+    let bricksHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelBricksOffset);
+    let attrsHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelAttributesOffset);
+    if (vbHandle.index == 0xffffffffu || clustersHandle.index == 0xffffffffu ||
+        bricksHandle.index == 0xffffffffu || attrsHandle.index == 0xffffffffu) {
+        return false;
+    }
+
+    uint vbIdx = streamVoxelVisibleBrickIndex(recordIndex);
+    uint voxelLocalIndex = triangleIndex & 63u;
+    let visibleBricks = resolveBuffer<StructuredBuffer<StreamVoxelVisibleBrick>>(vbHandle);
+    uint vbCount, vbStride;
+    visibleBricks.GetDimensions(vbCount, vbStride);
+    if (vbIdx >= vbCount) { return false; }
+    StreamVoxelVisibleBrick vb = visibleBricks[vbIdx];
+
+    let clusters = resolveBuffer<StructuredBuffer<StreamVoxelCluster>>(clustersHandle);
+    uint clusterCount, clusterStride;
+    clusters.GetDimensions(clusterCount, clusterStride);
+    if (vb.clusterIndex >= clusterCount) { return false; }
+    StreamVoxelCluster cluster = clusters[vb.clusterIndex];
+
+    let bricks = resolveBuffer<StructuredBuffer<StreamVoxelBrick>>(bricksHandle);
+    uint brickCount, brickStride;
+    bricks.GetDimensions(brickCount, brickStride);
+    if (vb.brickIndex >= brickCount) { return false; }
+    DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[vb.brickIndex]);
+
+    bool isDynamicProxy = (vb.voxelInstanceIndex & kStreamVoxelDynamicInstBit) != 0u;
+    uint rawInstIdx = vb.voxelInstanceIndex & ~kStreamVoxelDynamicInstBit;
+    let instHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(
+        isDynamicProxy ? kSceneStreamVoxelDynamicInstancesOffset : kSceneStreamVoxelInstancesOffset);
+    if (instHandle.index == 0xffffffffu) { return false; }
+    let instances = resolveBuffer<StructuredBuffer<StreamVoxelInstance>>(instHandle);
+    uint instCount, instStride;
+    instances.GetDimensions(instCount, instStride);
+    if (rawInstIdx >= instCount) { return false; }
+    StreamVoxelInstance inst = instances[rawInstIdx];
+
+    uint vx = voxelLocalIndex & 3u;
+    uint vy = (voxelLocalIndex >> 2u) & 3u;
+    uint vz = (voxelLocalIndex >> 4u) & 3u;
+    float3 localPos = (float3(brick.startPos) + float3(float(vx) + 0.5, float(vy) + 0.5, float(vz) + 0.5)) * cluster.voxelSize;
+
+    float3 cw0 = float3(inst.currWorld0[0], inst.currWorld0[1], inst.currWorld0[2]);
+    float3 cw1 = float3(inst.currWorld1[0], inst.currWorld1[1], inst.currWorld1[2]);
+    float3 cw2 = float3(inst.currWorld2[0], inst.currWorld2[1], inst.currWorld2[2]);
+    float3 cw3 = float3(inst.currWorld3[0], inst.currWorld3[1], inst.currWorld3[2]);
+    float3 pw0 = float3(inst.prevWorld0[0], inst.prevWorld0[1], inst.prevWorld0[2]);
+    float3 pw1 = float3(inst.prevWorld1[0], inst.prevWorld1[1], inst.prevWorld1[2]);
+    float3 pw2 = float3(inst.prevWorld2[0], inst.prevWorld2[1], inst.prevWorld2[2]);
+    float3 pw3 = float3(inst.prevWorld3[0], inst.prevWorld3[1], inst.prevWorld3[2]);
+
+    float3 currWorldCenter = cw0 * localPos.x + cw1 * localPos.y + cw2 * localPos.z + cw3;
+    float3 prevWorldCenter = pw0 * localPos.x + pw1 * localPos.y + pw2 * localPos.z + pw3;
+
+    hit.t = max(rasterRayDistance(pixel, ray, sceneView()), 0.0);
+    hit.position = ray.origin + ray.direction * hit.t;
+    previousPosition = hit.position + (prevWorldCenter - currWorldCenter);
+
+    float3 localNormal = float3(0.0, 1.0, 0.0);
+    float2 voxelUV = float2(0.5, 0.5);
+    uint attrMat = kStreamVoxelInvalidIndex;
+    let attributes = resolveBuffer<StructuredBuffer<StreamVoxelAttribute>>(attrsHandle);
+    uint attrCount, attrStride;
+    attributes.GetDimensions(attrCount, attrStride);
+    uint attrIdx = cluster.attrBaseOffset + brick.vertOffset + streamVoxelPrefixSum64(brick.reverseBrickBits, voxelLocalIndex);
+    if (attrIdx < attrCount) {
+        StreamVoxelAttribute attr = attributes[attrIdx];
+        localNormal = streamVoxelUnpackNormal(attr.packedNormal);
+        voxelUV = streamVoxelUnpackUV(attr.packedUV);
+        attrMat = attr.materialIndex;
+    }
+
+    float3 c0 = cross(cw1, cw2);
+    float3 c1 = cross(cw2, cw0);
+    float3 c2 = cross(cw0, cw1);
+    float det = dot(cw0, c0);
+    float3 worldNormal = Metallic::safeNormalize(
+        (c0 * localNormal.x + c1 * localNormal.y + c2 * localNormal.z) * (det < 0.0 ? -1.0 : 1.0),
+        float3(0.0, 1.0, 0.0));
+    hit.geometryNormal = worldNormal;
+    hit.normal = worldNormal;
+    hit.frontFace = dot(worldNormal, -ray.direction) >= 0.0;
+    hit.texcoord = voxelUV;
+    hit.rayConeLodConstant = 0.0;
+
+    float3 refAxis = abs(worldNormal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+    float3 tangent = Metallic::safeNormalize(cross(refAxis, worldNormal), float3(1.0, 0.0, 0.0));
+    hit.tangent = float4(tangent, push.bitangentFlip);
+    hit.bitangent = cross(worldNormal, tangent) * push.bitangentFlip;
+
+    uint matIdx = inst.materialOverrideIndex != kStreamVoxelInvalidIndex
+        ? inst.materialOverrideIndex
+        : (attrMat != kStreamVoxelInvalidIndex ? attrMat : vb.materialIndex);
+    hit.materialIndex = matIdx != kStreamVoxelInvalidIndex ? matIdx : 0u;
+    hit.instanceIndex = 0u;
+    hit.primitiveIndex = vb.clusterIndex;
+    hit.triangleIndex = voxelLocalIndex;
+    return true;
+}
+#endif
+
 public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
     out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, bool allowDomain = true, bool clampBarycentrics = false)
 {
     hit = (HitInfo)0;
     previousPosition = 0.0f;
     isAlphaBlend = false;
+#if METALLIC_REALTIME_DEFERRED
+    if (isStreamVoxelRecord(recordIndex)) {
+        return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend);
+    }
+#endif
     VisibleClusterRecord record;
     float3 a, b, c;
     StreamTriangleDecodeContext decodeContext;

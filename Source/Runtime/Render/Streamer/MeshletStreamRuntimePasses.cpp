@@ -808,6 +808,7 @@ void MeshletStreamRuntime::reset()
     clasSkinning_.reset();
     assemblyExpander_.reset();
     assemblyRayShadow_.reset();
+    voxelRasterizer_.reset();
     tlasInstanceCapacity_ = 0;
     retiredTlas_.clear();
     retiredTlasBuffers_.clear();

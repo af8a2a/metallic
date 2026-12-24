@@ -32,7 +32,16 @@ void streamAssemblyRayShadowMain(uint3 dispatchThreadID : SV_DispatchThreadID)
         let expandedInstances = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamInstance>>(gPush.expandedInstancesBuffer));
 
         if (idx < gPush.staticInstanceCount) {
-            expandedInstances[idx] = staticInstances[idx];
+            StreamInstance srcInst = staticInstances[idx];
+            expandedInstances[idx].primitiveIndex = srcInst.primitiveIndex;
+            expandedInstances[idx].materialIndex = srcInst.materialIndex;
+            expandedInstances[idx].visible = srcInst.visible;
+            expandedInstances[idx].gpuSceneInstanceIndex = srcInst.gpuSceneInstanceIndex;
+            expandedInstances[idx].world0 = srcInst.world0;
+            expandedInstances[idx].world1 = srcInst.world1;
+            expandedInstances[idx].world2 = srcInst.world2;
+            expandedInstances[idx].world3 = srcInst.world3;
+            expandedInstances[idx].boundsCenterRadius = srcInst.boundsCenterRadius;
             return;
         }
 

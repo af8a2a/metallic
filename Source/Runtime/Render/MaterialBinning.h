@@ -42,6 +42,7 @@ struct MaterialBinningDesc {
     TextureView* visibility = nullptr;
     Buffer* streamRecords = nullptr;
     Buffer* streamGroups = nullptr;
+    Buffer* voxelVisibleBricks = nullptr;
     Buffer* instances = nullptr;
     Buffer* materials = nullptr;
     Buffer* shadingMaterials = nullptr;

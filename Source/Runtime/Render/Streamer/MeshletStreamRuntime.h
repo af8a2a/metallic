@@ -4,6 +4,7 @@
 #include "Runtime/Render/Core/RenderView.h"
 #include "Runtime/Render/Core/StreamSkinningParameters.h"
 #include "Runtime/Render/Core/StreamAssemblyParameters.h"
+#include "Runtime/Render/Core/StreamVoxelParameters.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 
@@ -19,6 +20,7 @@
 #include "Runtime/Render/Streamer/StreamCLASSkinning.h"
 #include "Runtime/Render/Streamer/StreamAssemblyExpander.h"
 #include "Runtime/Render/Streamer/StreamAssemblyRayShadow.h"
+#include "Runtime/Render/Streamer/StreamVoxelRasterizer.h"
 #include "Runtime/Render/Streamer/MeshletStreamBLASAllocator.h"
 #include "Runtime/Render/Streamer/MeshletStreamResidency.h"
 #include "Runtime/Render/Streamer/MeshletStreamPrefetch.h"
@@ -555,6 +557,9 @@ struct MeshletStreamDeferredGPUResourcesView {
     Buffer* shadingChangeBuffer = nullptr;
     StreamSkinningBindingView skinning{};
     Buffer* assemblyTransformsBuffer = nullptr;
+    StreamVoxelBindingView voxel{};
+    Buffer* voxelVisibleBricksBuffer = nullptr;
+    Buffer* voxelDynamicInstancesBuffer = nullptr;
 
     bool valid() const
     {
@@ -995,6 +1000,19 @@ public:
     {
         return assemblyExpander_ ? assemblyExpander_->statsBuffer() : nullptr;
     }
+    void setStreamVoxelView(const StreamVoxelBindingView& view);
+    const StreamVoxelBindingView& streamVoxelView() const { return streamVoxelView_; }
+    uint64_t streamVoxelRevision() const { return streamVoxelRevision_; }
+    Buffer* voxelStatsBuffer() const
+    {
+        return voxelRasterizer_ ? voxelRasterizer_->statsBuffer() : nullptr;
+    }
+    Result<> cmdRasterizeVoxels(
+        CommandBuffer& commandBuffer,
+        Buffer& pixelBuffer,
+        Buffer* viewConstantsBuffer,
+        uint32_t width,
+        uint32_t height);
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
@@ -1089,6 +1107,7 @@ private:
         const TraversalCheckpoint& checkpoint);
     Result<> cmdBuildSkinnedClas(CommandBuffer& commandBuffer);
     Result<> cmdExpandAssemblies(CommandBuffer& commandBuffer);
+    Result<> ensureVoxelRasterizer();
     Result<> ensureTlasCapacity(uint32_t requiredInstances);
     Result<> cmdBuildAssemblyExpandedInstances(CommandBuffer& commandBuffer);
     Result<> cmdEmitAssemblyTlasInstances(CommandBuffer& commandBuffer);
@@ -1223,6 +1242,7 @@ private:
     std::shared_ptr<StreamCLASSkinning> clasSkinning_;
     std::shared_ptr<StreamAssemblyExpander> assemblyExpander_;
     std::shared_ptr<StreamAssemblyRayShadow> assemblyRayShadow_;
+    std::shared_ptr<StreamVoxelRasterizer> voxelRasterizer_;
     uint32_t tlasInstanceCapacity_ = 0;
     std::vector<std::unique_ptr<Buffer>> retiredTlasBuffers_;
     std::vector<std::unique_ptr<RayTracingAccelerationStructure>> retiredTlas_;
@@ -1338,6 +1358,8 @@ private:
     uint64_t streamSkinningRevision_ = 0;
     StreamAssemblyBindingView streamAssemblyView_{};
     uint64_t streamAssemblyRevision_ = 0;
+    StreamVoxelBindingView streamVoxelView_{};
+    uint64_t streamVoxelRevision_ = 0;
     struct QuiescentCutState {
         struct Signature {
             std::array<float, 4> eye{};

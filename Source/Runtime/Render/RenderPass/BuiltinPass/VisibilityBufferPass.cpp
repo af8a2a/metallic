@@ -3237,6 +3237,24 @@ private:
         }
         if (!rasterResult) { return rasterResult; }
         if (!forceHardware) {
+            if (phase == GPUSceneCullPhase::Early && hybridRasterEnabled() &&
+                streamRuntime_->streamVoxelView().hasDefinitions()) {
+                auto voxelProfile = context.profileScope("Nanite Voxel DDA raster");
+                const BufferBarrierDesc swToVoxel{
+                    .buffer = &hybridRasterizer_->pixelBuffer(),
+                    .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+                };
+                if (auto r = context.commandBuffer().synchronize({.buffers = {&swToVoxel, 1}}); !r) { return r; }
+                if (auto r = streamRuntime_->cmdRasterizeVoxels(
+                        context.commandBuffer(),
+                        hybridRasterizer_->pixelBuffer(),
+                        context.viewConstantsBuffer(),
+                        frameWidth_,
+                        frameHeight_); !r) {
+                    return r;
+                }
+            }
             auto mergeProfile = context.profileScope("Raster merge");
             context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyRaster" : "AfterStreamLateRaster");
             result = hybridRasterEnabled() ? hybridRasterizer_->resolve(context.commandBuffer(), visibilityTexture, visibility, depthTexture, depth, prebin) : Result<>{};
@@ -4214,6 +4232,8 @@ private:
                 if (assemblyView.valid()) {
                     streamRuntime_->setStreamAssemblyView(assemblyView);
                 }
+                const auto voxelView = streamer->sceneStreamVoxelView(gpuSceneSource_);
+                streamRuntime_->setStreamVoxelView(voxelView);
             }
         }
         CameraPreparationInput input;

@@ -18,6 +18,7 @@ namespace metallic::render {
 
 // StreamAssemblyDescriptor::flags
 #define METALLIC_STREAM_ASSEMBLY_FLAG_KEEP_BASE_WHEN_EXPANDED (1u << 0u)
+#define METALLIC_STREAM_ASSEMBLY_FLAG_VOXEL_COARSE_PROXY      (1u << 1u)
 
 // StreamAssemblyPartPlacement::flags
 #define METALLIC_STREAM_ASSEMBLY_PART_FLAG_ORTHOGONALIZE (1u << 0u)
@@ -49,7 +50,7 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyDescriptor
     METALLIC_STREAM_ASM_PUBLIC float boundsRadius;
     METALLIC_STREAM_ASM_PUBLIC float coarseSwitchError;     // World-space error threshold; <= 0 disables coarse proxy
     METALLIC_STREAM_ASM_PUBLIC uint32_t flags;
-    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelClusterIndex;  // Optional UE6 Nanite Voxel cluster for far-LOD coarse proxy
     METALLIC_STREAM_ASM_PUBLIC uint32_t reserved1;
 };
 
@@ -154,9 +155,9 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyExpandPush
     METALLIC_STREAM_ASM_PUBLIC uint32_t skinBoneCount;
     METALLIC_STREAM_ASM_PUBLIC uint32_t runtimeTransformCapacity;
     METALLIC_STREAM_ASM_PUBLIC uint32_t phase; // 0 = reset stats, 1 = expand assemblies, 2 = publish drawIndirect
-    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved0;
-    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved1;
-    METALLIC_STREAM_ASM_PUBLIC uint32_t reserved2;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelDynamicInstancesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelStatsBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t voxelDynamicInstanceCapacity;
 };
 
 // 16 B deterministic mapping from a virtual shadow/RT instance slot to (assemblyInstance, part).

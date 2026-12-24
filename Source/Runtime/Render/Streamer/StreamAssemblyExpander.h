@@ -26,6 +26,9 @@ struct StreamAssemblyExpandInputs {
     uint32_t groupsHandle = UINT32_MAX;
     uint32_t pageTableHandle = UINT32_MAX;
     uint32_t paramsHandle = UINT32_MAX;
+    uint32_t voxelDynamicInstancesHandle = UINT32_MAX;
+    uint32_t voxelStatsHandle = UINT32_MAX;
+    uint32_t voxelDynamicInstanceCapacity = 0u;
     StreamAssemblyBindingView assembly{};
 };
 

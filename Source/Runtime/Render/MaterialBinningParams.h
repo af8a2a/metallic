@@ -4,7 +4,7 @@
 
 namespace metallic::render {
 
-inline constexpr uint64_t kMaterialBinningABI = 0x4d42494e00000008ull;
+inline constexpr uint64_t kMaterialBinningABI = 0x4d42494e00000009ull;
 
 struct MaterialBinningParams {
     ShaderSampledImage visibility;
@@ -23,8 +23,9 @@ struct MaterialBinningParams {
     uint32_t programBinCount = 0;
     GPUBufferSpan tileSummaries;
     GPUBufferSpan tilePixelBins;
+    GPUBufferSpan voxelVisibleBricks;
 };
-static_assert(sizeof(MaterialBinningParams) == 152);
+static_assert(sizeof(MaterialBinningParams) == 164);
 static_assert(offsetof(MaterialBinningParams, width) == 100);
 
 inline constexpr uint64_t kMaterialDGCBuildABI = 0x4d44474300000001ull;

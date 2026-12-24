@@ -276,8 +276,11 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             if (assemblySphereVisible(asmWorldCenter, asmWorldRadius, params)) {
                 gAssemblyVisible = 1u;
                 InterlockedAdd(stats[0].visibleAssemblies, 1u);
-                if (desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex &&
-                    desc.coarseSwitchError > 0.0) {
+                bool hasCoarseFallback =
+                    desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex ||
+                    ((desc.flags & kStreamAssemblyFlagVoxelCoarseProxy) != 0u &&
+                     desc.voxelClusterIndex != kStreamAssemblyInvalidIndex);
+                if (hasCoarseFallback && desc.coarseSwitchError > 0.0) {
                     float scale = max(length(cw0.xyz), max(length(cw1.xyz), length(cw2.xyz)));
                     float projPx = projectAssemblyErrorPixels(
                         asmWorldCenter, asmWorldRadius, desc.coarseSwitchError * scale, params);
@@ -310,13 +313,41 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
 
     if (gUseCoarseProxy != 0u) {
         if (lane == 0u) {
-            emitPrimitiveGroupsForAssembly(
-                desc.basePrimitiveIndex, true, desc.baseMaterialIndex,
-                inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex,
-                instCurrW0, instCurrW1, instCurrW2, instCurrW3,
-                instPrevW0, instPrevW1, instPrevW2, instPrevW3,
-                primitives, groups, pageTable, activeGroups, activeHeader,
-                runtimeTransforms, stats, params);
+            bool useVoxelProxy =
+                (desc.flags & kStreamAssemblyFlagVoxelCoarseProxy) != 0u &&
+                desc.voxelClusterIndex != kStreamAssemblyInvalidIndex &&
+                gPush.voxelDynamicInstancesBuffer != 0xffffffffu &&
+                gPush.voxelStatsBuffer != 0xffffffffu &&
+                gPush.voxelDynamicInstanceCapacity > 0u;
+            if (useVoxelProxy) {
+                let voxelStats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.voxelStatsBuffer));
+                uint vSlot = 0u;
+                InterlockedAdd(voxelStats[0].assemblyVoxelProxies, 1u, vSlot);
+                if (vSlot < gPush.voxelDynamicInstanceCapacity) {
+                    let voxelDyn = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelInstance>>(gPush.voxelDynamicInstancesBuffer));
+                    StreamVoxelInstance vi = {};
+                    vi.clusterIndex = desc.voxelClusterIndex;
+                    vi.materialOverrideIndex = desc.baseMaterialIndex;
+                    vi.flags = kStreamVoxelInstFlagVisible | kStreamVoxelInstFlagAssemblyProxy;
+                    vi.currWorld0 = inst.currWorld0;
+                    vi.currWorld1 = inst.currWorld1;
+                    vi.currWorld2 = inst.currWorld2;
+                    vi.currWorld3 = inst.currWorld3;
+                    vi.prevWorld0 = inst.prevWorld0;
+                    vi.prevWorld1 = inst.prevWorld1;
+                    vi.prevWorld2 = inst.prevWorld2;
+                    vi.prevWorld3 = inst.prevWorld3;
+                    voxelDyn[vSlot] = vi;
+                }
+            } else if (desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex) {
+                emitPrimitiveGroupsForAssembly(
+                    desc.basePrimitiveIndex, true, desc.baseMaterialIndex,
+                    inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex,
+                    instCurrW0, instCurrW1, instCurrW2, instCurrW3,
+                    instPrevW0, instPrevW1, instPrevW2, instPrevW3,
+                    primitives, groups, pageTable, activeGroups, activeHeader,
+                    runtimeTransforms, stats, params);
+            }
         }
         return;
     }
