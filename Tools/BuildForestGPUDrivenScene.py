@@ -1936,6 +1936,9 @@ def build_forest_scene(
                 },
                 "moon": {"enabled": False},
                 "atmosphere": {
+                    # Keep planet surface (Y=-200 m) well below the lowest canyon riverbed (min Y ~ -107 m)
+                    # so Atmosphere::groundDistance() never occludes valley floor or lake sunlight.
+                    "planetCenter": [0.0, -6360200.0, 0.0],
                     "aerialPerspectiveStartDepthKm": 0.04,
                     "maxAerialDistanceKm": 12.0,
                     "rayleighScattering": [0.0068, 0.0175, 0.0500],
