@@ -1,0 +1,140 @@
+{
+  "type": "Metallic.MaterialDefinition",
+  "version": 1,
+  "definitionVersion": 1,
+  "implementation": "Slab.Surface",
+  "defaults": {
+    "featurePolicies": {
+      "metalness": "Auto",
+      "transmission": "Auto"
+    },
+    "features": {
+      "alphaMode": "opaque",
+      "doubleSided": true,
+      "unlit": false
+    },
+    "parameters": {
+      "alphaCutoff": 0.5,
+      "attenuationColor": [1.0, 1.0, 1.0],
+      "attenuationDistance": 0.0,
+      "baseColor": [1.0, 1.0, 1.0],
+      "diffuseTransmission": 0.0,
+      "diffuseTransmissionColor": [1.0, 1.0, 1.0],
+      "displacementCenter": 0.5,
+      "displacementMagnitude": 0.0,
+      "emission": [0.0, 0.0, 0.0],
+      "ior": 1.45,
+      "metalness": 0.0,
+      "normalScale": 0.45,
+      "occlusionStrength": 0.65,
+      "opacity": 1.0,
+      "roughness": 1.0,
+      "specularColor": [1.0, 1.0, 1.0],
+      "specularWeight": 1.0,
+      "thickness": 0.0,
+      "transmission": 0.0
+    },
+    "resources": {
+      "baseColorTexture": null,
+      "metallicRoughnessTexture": null,
+      "normalTexture": null,
+      "occlusionTexture": null,
+      "emissiveTexture": null,
+      "specularTexture": null,
+      "specularColorTexture": null,
+      "transmissionTexture": null,
+      "thicknessTexture": null,
+      "diffuseTransmissionTexture": null,
+      "diffuseTransmissionColorTexture": null,
+      "displacementTexture": null,
+      "customTexture0": null,
+      "customTexture1": null,
+      "customTexture2": null,
+      "customTexture3": null,
+      "customTexture4": null,
+      "customTexture5": null,
+      "customTexture6": null,
+      "customTexture7": null
+    },
+    "valueParameterMetadata": [
+      { "slot": 0,  "name": "Fold Shadow",       "type": "color",  "min": 0.0, "max": 1.0 },
+      { "slot": 1,  "name": "Terminator Tint",   "type": "color",  "min": 0.0, "max": 1.0 },
+      { "slot": 2,  "name": "Thread Highlight",  "type": "color",  "min": 0.0, "max": 1.0 },
+      { "slot": 3,  "name": "Cloth Mode",        "type": "scalar", "min": 0.51, "max": 0.92 },
+      { "slot": 4,  "name": "Ramp Threshold",    "type": "scalar", "min": 0.0, "max": 1.0 },
+      { "slot": 5,  "name": "Ramp Smoothness",   "type": "scalar", "min": 0.02, "max": 0.5 },
+      { "slot": 6,  "name": "Specular Weight",   "type": "scalar", "min": 0.0, "max": 2.0 },
+      { "slot": 7,  "name": "Grazing Rim",       "type": "scalar", "min": 0.0, "max": 1.0 },
+      { "slot": 8,  "name": "Rim Power",         "type": "scalar", "min": 0.0, "max": 1.0 },
+      { "slot": 9,  "name": "Cloth Roughness",   "type": "scalar", "min": 0.1, "max": 1.0 },
+      { "slot": 10, "name": "Fold Depth",        "type": "scalar", "min": 0.0, "max": 1.0 },
+      { "slot": 11, "name": "Dyed Cloth",        "type": "color",  "min": 0.0, "max": 1.0 },
+      { "slot": 12, "name": "Reflected Light",   "type": "color",  "min": 0.0, "max": 1.0 },
+      { "slot": 13, "name": "Broad Sheen",       "type": "scalar", "min": 0.0, "max": 1.0 },
+      { "slot": 14, "name": "Broken Highlights", "type": "scalar", "min": 0.0, "max": 1.0 }
+    ],
+    "valueParameters": {
+      "0":  [0.39, 0.37, 0.65, 1.0],
+      "1":  [0.58, 0.52, 0.88, 1.0],
+      "2":  [0.74, 0.74, 1.0, 1.0],
+      "3":  [0.71, 0.71, 0.71, 0.71],
+      "4":  [0.50, 0.50, 0.50, 0.50],
+      "5":  [0.06, 0.06, 0.06, 0.06],
+      "6":  [0.17, 0.17, 0.17, 0.17],
+      "7":  [0.06, 0.06, 0.06, 0.06],
+      "8":  [0.57, 0.57, 0.57, 0.57],
+      "9":  [0.66, 0.66, 0.66, 0.66],
+      "10": [0.84, 0.84, 0.84, 0.84],
+      "11": [0.073, 0.072, 0.213, 1.0],
+      "12": [0.207, 0.211, 0.507, 1.0],
+      "13": [0.55, 0.55, 0.55, 0.55],
+      "14": [0.17, 0.17, 0.17, 0.17]
+    }
+  },
+  "surfaceProgram": {
+    "version": 3,
+    "nodes": {
+      "folds": { "op": "textureSampleLinear", "texture": "custom0", "footprint": "RayCone", "args": [{ "op": "uv" }, 0.0] },
+      "valley": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "folds" }] },
+      "ridge":  { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "folds" }] },
+      "fleck":  { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "folds" }] },
+
+      "shadow": { "op": "parameter", "index": 0 },
+      "ice":    { "op": "parameter", "index": 2 },
+      "cloth":  { "op": "parameter", "index": 11 },
+      "shade":  { "op": "mul", "args": [{ "ref": "valley" }, { "op": "parameter", "index": 10 }] },
+      "dye":    { "op": "mix", "args": [{ "ref": "cloth" }, { "op": "mul", "args": [{ "ref": "cloth" }, { "ref": "shadow" }] }, { "ref": "shade" }] },
+      "grazing": { "op": "oneMinus", "args": [{ "op": "abs", "args": [{ "op": "swizzle", "components": "zzzz", "args": [{ "op": "viewDirectionTS" }] }] }] },
+      "sweep": { "op": "mix", "args": [0.64, 1.0, { "op": "smoothstep", "args": [0.03, 0.66, { "ref": "grazing" }] }] },
+      "spread": { "op": "mul", "args": [{ "ref": "ridge" }, { "op": "parameter", "index": 13 }] },
+      "bounce": { "op": "mix", "args": [{ "ref": "dye" }, { "op": "parameter", "index": 12 }, { "op": "mul", "args": [{ "ref": "sweep" }, { "ref": "spread" }] }] },
+      "threads": { "op": "mul", "args": [{ "ref": "fleck" }, { "op": "parameter", "index": 14 }] },
+      "paint": { "op": "mix", "args": [{ "ref": "bounce" }, { "ref": "ice" }, { "op": "mul", "args": [{ "ref": "threads" }, { "ref": "sweep" }] }] },
+
+      "sheen": { "op": "saturate", "args": [{ "op": "add", "args": [{ "ref": "ridge" }, { "ref": "fleck" }] }] },
+      "exposure": { "op": "mul", "args": [{ "op": "oneMinus", "args": [{ "ref": "shade" }] }, { "op": "mix", "args": [0.15, 1.0, { "ref": "sheen" }] }] },
+      "specular": { "op": "mul", "args": [{ "op": "parameter", "index": 6 }, { "ref": "exposure" }] },
+      "roughness": { "op": "mix", "args": [{ "op": "parameter", "index": 9 }, 0.29, { "ref": "fleck" }] },
+      "rim": { "op": "mul", "args": [{ "op": "parameter", "index": 7 }, { "op": "mix", "args": [0.25, 1.0, { "ref": "exposure" }] }] }
+    },
+    "outputs": { "emissive": 0.0 },
+    "closure": {
+      "op": "customClosure",
+      "name": "StylizedToon",
+      "inputs": {
+        "baseColor":      { "ref": "paint" },
+        "shadowTint":     { "ref": "shadow" },
+        "terminatorTint": { "op": "parameter", "index": 1 },
+        "rimColor":       { "ref": "ice" },
+        "roughness":      { "ref": "roughness" },
+        "stylizedMode":   { "op": "parameter", "index": 3 },
+        "rampThreshold":  { "op": "parameter", "index": 4 },
+        "rampSmoothness": { "op": "parameter", "index": 5 },
+        "specularWeight": { "ref": "specular" },
+        "rimStrength":    { "ref": "rim" },
+        "rimPower":       { "op": "parameter", "index": 8 },
+        "faceSdf":        [0.0, 0.0, 0.0, 0.0]
+      }
+    }
+  }
+}

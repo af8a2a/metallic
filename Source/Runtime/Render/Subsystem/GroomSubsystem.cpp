@@ -753,6 +753,7 @@ void GroomSubsystem::clearSnapshotData(RenderSubsystemHost* host)
     snapshot_.scalpIndexCount = 0;
     snapshot_.materialCount = 0;
     snapshot_.visibleInstanceCount = 0;
+    snapshot_.hasNearFieldMaterial = false;
     snapshot_.autoColliders.fill({});
     snapshot_.autoColliderCount = 0;
     snapshot_.boundsMin = float3(0.0f, 0.0f, 0.0f);
@@ -816,6 +817,7 @@ Result<> GroomSubsystem::rebuildMaterialsOnly(const scene::Scene& scene, std::st
 
     if (payloads.empty()) {
         snapshot_.materialCount = 0;
+        snapshot_.hasNearFieldMaterial = false;
         snapshot_.materialGeneration.reset();
         pendingMaterials_.clear();
         pendingMaterialUpload_ = false;
@@ -830,6 +832,10 @@ Result<> GroomSubsystem::rebuildMaterialsOnly(const scene::Scene& scene, std::st
     pendingMaterials_.assign(generation->parameters().begin(), generation->parameters().end());
     lastBuiltMaterials_ = pendingMaterials_;
     snapshot_.materialCount = uint32_t(pendingMaterials_.size());
+    snapshot_.hasNearFieldMaterial = std::any_of(
+        pendingMaterials_.begin(),
+        pendingMaterials_.end(),
+        [](const SceneMaterialData& mat) { return mat.rtxcrHairBaseColor[3] <= 1.5f; });
     snapshot_.materialGeneration = std::move(generation);
     pendingMaterialUpload_ = true;
     ++snapshot_.materialRevision;
@@ -1186,6 +1192,7 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
         snapshot_.guidePointCount = 0;
         snapshot_.materialCount = 0;
         snapshot_.visibleInstanceCount = 0;
+        snapshot_.hasNearFieldMaterial = false;
         snapshot_.boundsMin = float3(0.0f, 0.0f, 0.0f);
         snapshot_.boundsMax = float3(0.0f, 0.0f, 0.0f);
         snapshot_.maxRadius = 0.001f;
@@ -1297,6 +1304,10 @@ Result<> GroomSubsystem::rebuildGeometryAndMaterials(
     snapshot_.segmentCount = uint32_t(pendingHot_.size());
     snapshot_.materialCount = uint32_t(genParams.size());
     snapshot_.visibleInstanceCount = visibleCount;
+    snapshot_.hasNearFieldMaterial = std::any_of(
+        genParams.begin(),
+        genParams.end(),
+        [](const SceneMaterialData& mat) { return mat.rtxcrHairBaseColor[3] <= 1.5f; });
     snapshot_.boundsMin = boundsMin;
     snapshot_.boundsMax = boundsMax;
     snapshot_.maxRadius = maxRadius;

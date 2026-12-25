@@ -1,6 +1,7 @@
 #include "Editor/EditorApplicationInternal.h"
 #include "Editor/StreamSceneOpen.h"
 #include "Editor/WorldItemBounds.h"
+#include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
 #include "Runtime/Render/RenderSample.h"
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <stdexcept>
 #include <system_error>
 
 namespace metallic {
@@ -2170,6 +2172,232 @@ void EditorApplication::setEnvironmentPath(const std::filesystem::path& path)
     renderGraphStatus_ = "Loaded environment: " + displayPathForProperty(resolvedPath);
 }
 
+namespace {
+
+// Resolve the same material inheritance and rig variants as the scene loader.
+// Only collect at scene load time. The frame loop just checks file stamps.
+render::Result<editor::CharacterAssetWatch> characterInputs(
+    const scene::SceneDocument& scene, const std::filesystem::path& preset, std::string& error)
+{
+    namespace fs = std::filesystem;
+    using Json = nlohmann::json;
+    editor::CharacterAssetWatch inputs;
+    inputs.setPreset(preset);
+    const auto read = [&](const fs::path& file) {
+        std::ifstream stream(file, std::ios::binary);
+        if (!stream) { throw std::runtime_error("Cannot read " + file.string()); }
+        inputs.add(file);
+        return Json::parse(stream);
+    };
+    const auto addRelative = [&](const Json& obj, const char* key, const fs::path& dir) {
+        const auto name = obj.value(key, std::string{});
+        if (!name.empty() && !name.starts_with("data:")) { inputs.add(dir / name); }
+    };
+    try {
+        inputs.sceneFile = scene.sourcePath();
+        inputs.add(scene.sourcePath());
+        for (const auto& source : scene.sources()) {
+            inputs.add(source.path);
+            if (source.path.extension() == ".gltf") {
+                const auto gltf = read(source.path);
+                for (auto key : {"buffers", "images"}) {
+                    if (gltf.contains(key)) {
+                        for (const auto& item : gltf.at(key)) {
+                            addRelative(item, "uri", source.path.parent_path());
+                        }
+                    }
+                }
+            }
+        }
+        for (const auto& groom : scene.groomInstances()) {
+            if (!groom.assetPath.empty()) { inputs.add(groom.assetPath); }
+        }
+        const auto& doc = scene.documentPath();
+        if (!doc.empty() && doc.extension() == ".json") {
+            inputs.add(doc);
+            if (fs::is_regular_file(doc)) {
+                inputs.sceneFile = doc;
+                const auto contents = read(doc);
+                if (contents.contains("materials")) {
+                    for (const auto& item : contents.at("materials")) {
+                        if (!item.contains("materialAsset")) { continue; }
+                        const auto& binding = item.at("materialAsset");
+                        material::MaterialAssetLibrary library(doc.parent_path() / binding.at("root").get<std::string>());
+                        material::ResolvedMaterialInstance instance;
+                        if (!library.resolve(binding.at("uri").get<std::string>(), instance, error)) {
+                            return render::makeError(render::Error::InvalidArgument);
+                        }
+                        for (const auto& uri : instance.dependencies) { inputs.add(library.pathFor(uri)); }
+                        for (const auto& resource : instance.resources) {
+                            // MaterialAssetLibrary normalizes string and object bindings
+                            // to the same texture descriptor, including inherited maps.
+                            if (resource.is_null()) { continue; }
+                            const auto& uri = resource.at("uri").get_ref<const std::string&>();
+                            if (uri.starts_with("asset://")) { inputs.add(library.pathFor(uri)); }
+                        }
+                    }
+                }
+            }
+        }
+        const auto manifest = render::CharacterRigSubsystem::locateRigManifest(scene);
+        inputs.rigFile = manifest;
+        if (!manifest.empty()) {
+            const auto rig = read(manifest);
+            if (rig.value("schema", std::string{}) != "Metallic.CharacterRig") {
+                throw std::runtime_error("Unexpected rig manifest schema in " + manifest.string());
+            }
+            const auto package = manifest.parent_path() / rig.at("mcchar").get<std::string>();
+            const auto character = read(package);
+            const auto baseSkin = package.parent_path() / character.at("skinBinaryFile").get<std::string>();
+            inputs.add(baseSkin);
+            if (!fs::file_size(baseSkin)) {
+                throw std::runtime_error("Empty character skin " + baseSkin.string());
+            }
+            addRelative(character, "morphBinaryFile", package.parent_path());
+            if (rig.contains("sources")) {
+                for (const auto& source : rig.at("sources")) {
+                    addRelative(source, "morphBinary", manifest.parent_path());
+                    const auto skin = source.value("skinBinary", std::string{});
+                    if (skin.empty()) { continue; }
+                    const auto path = manifest.parent_path() / skin;
+                    inputs.add(path);
+                    // The runtime can omit incomplete skin slices. Do not
+                    // commit an export in that state over a working rig.
+                    const auto bytes = fs::file_size(path);
+                    if (!source.contains("meshes")) { continue; }
+                    for (const auto& mesh : source.at("meshes")) {
+                        const auto fits = [&](const char* start, const char* length) {
+                            const auto offset = mesh.at(start).get<uintmax_t>();
+                            return offset <= bytes && mesh.at(length).get<uintmax_t>() <= bytes - offset;
+                        };
+                        if (!fits("jointsByteOffset", "jointsByteLength") ||
+                            !fits("weightsByteOffset", "weightsByteLength")) {
+                            throw std::runtime_error("Incomplete skin buffer " + path.string());
+                        }
+                    }
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        error = e.what();
+        return render::makeError(render::Error::Failure);
+    }
+    return inputs;
+}
+
+} // namespace
+
+void EditorApplication::drawCharacterAssetWatch()
+{
+    const bool busy = !scene_.valid() || pendingSceneLoad_.valid() ||
+        pendingSceneResourcePreparation_ || pendingSceneAction_ != PendingSceneAction::None;
+    ImGui::BeginDisabled(busy);
+    bool active = characterWatch_.has_value();
+    if (ImGui::Checkbox("Watch character assets", &active)) {
+        if (active) {
+            std::string error;
+            auto inputs = characterInputs(scene_, lookDevFile_, error);
+            if (inputs) {
+                characterWatch_ = std::move(*inputs);
+                if (auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>();
+                    !lookDevFile_.empty() && rig && rig->activeAnimationClip()) {
+                    characterWatch_->setClip(rig->activeAnimationClip()->filePath);
+                }
+            } else {
+                lookDevPresetStatus_ = "Cannot watch character assets: " + error;
+            }
+        } else {
+            characterWatch_.reset();
+        }
+    }
+    if (characterWatch_) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu files / F5 reload", characterWatch_->size());
+        if (scene_.dirty()) {
+            ImGui::TextDisabled("Paused while the scene has unsaved changes.");
+        } else if (!busy && characterWatch_->awaitingRetry()) {
+            ImGui::TextWrapped("%s", sceneStatus_.c_str());
+            ImGui::TextDisabled("Save the corrected file or press F5 to retry.");
+        }
+    }
+    ImGui::EndDisabled();
+}
+
+void EditorApplication::pollCharacterAssets()
+{
+    const bool manual = ImGui::IsKeyPressed(ImGuiKey_F5, false) && !ImGui::GetIO().WantTextInput;
+    if (!scene_.valid() || pendingSceneLoad_.valid() || pendingSceneResourcePreparation_ ||
+        pendingSceneAction_ != PendingSceneAction::None) {
+        return;
+    }
+    if (scene_.dirty() || inspectorTransformEditing_ || inspectorPropertyEditing_ ||
+        gizmoWasUsing_ || ImGuizmo::IsUsingAny()) {
+        if (manual) { sceneStatus_ = "Save or discard scene edits before reloading character assets."; }
+        return;
+    }
+    auto changes = characterWatch_->poll(manual);
+    changes.assets |= manual;
+    if (!changes) { return; }
+    std::string error;
+    if (!refreshCharacterAssets(characterWatch_->preset(), changes, error)) {
+        sceneStatus_ = "Character reload failed: " + error;
+        spdlog::warn("[CharacterWatch] {}", sceneStatus_);
+    }
+}
+
+render::Result<> EditorApplication::refreshCharacterAssets(
+    const std::filesystem::path& presetPath, editor::CharacterAssetWatch::Changes changes, std::string& error)
+{
+    std::optional<render::CharacterLookDevPreset> preset;
+    characterWatch_->beginRefresh({changes.assets, changes.preset && presetPath == characterWatch_->preset()});
+    std::error_code ec;
+    std::filesystem::path target = characterWatch_->sceneFile;
+    if (changes.preset) {
+        auto parsed = render::loadCharacterLookDevPresetFile(presetPath, error);
+        if (!parsed) { return render::makeError(parsed.error()); }
+        preset = std::move(*parsed);
+        if (!preset->outfitScenePath.empty()) {
+            target = render::resolveLookDevPresetAssetPath(preset->outfitScenePath);
+            if (!std::filesystem::is_regular_file(target, ec)) {
+                error = "Missing outfit scene " + target.string();
+                return render::makeError(render::Error::InvalidArgument);
+            }
+            const auto& current = scene_.documentPath().empty() ? scene_.sourcePath() : scene_.documentPath();
+            changes.assets |= !std::filesystem::equivalent(target, current, ec);
+        }
+        if (!changes.assets) {
+            lookDevFile_ = presetPath;
+            characterWatch_->setPreset(lookDevFile_);
+            applyLookDevPresetToCurrentScene(*preset);
+            spdlog::info("[CharacterWatch] Applied '{}' without reloading geometry", preset->name);
+            return {};
+        }
+    }
+
+    // Use the same staged CPU load and GPU upload as an editor scene switch.
+    // Preserve the actual viewport, including free orbit, for asset-only edits.
+    const auto previous = scene_.resourceIdentity();
+    pendingLookDevPreset_ = std::move(preset);
+    spdlog::info("[CharacterWatch] Reloading '{}'", target.string());
+    beginSceneLoad(target, /*fromSample=*/true);
+    if (!pendingSceneLoad_.valid()) {
+        pendingLookDevPreset_.reset();
+        error = sceneStatus_;
+        return render::makeError(render::Error::Failure);
+    }
+    reloadingPresetPath_ = presetPath;
+    if (characterCaptureSession_ &&
+        (!waitForPendingSceneLoad(30000) || scene_.resourceIdentity() == previous)) {
+        // A failed replacement can leave a perfectly valid old scene. Never
+        // acknowledge a capture of the old revision as the requested shot.
+        error = sceneStatus_;
+        cancelSceneLoad();
+        pendingLookDevPreset_.reset();
+        return render::makeError(render::Error::Failure);
+    }
+    return {};
+}
+
 void EditorApplication::loadScene(bool fromSample)
 {
     if (gpuDrivenScenesOnly_) {
@@ -2202,6 +2430,11 @@ void EditorApplication::loadScene(bool fromSample)
         return;
     }
 
+    beginSceneLoad(path, fromSample);
+}
+
+void EditorApplication::beginSceneLoad(const std::filesystem::path& path, bool fromSample)
+{
     cancelSceneLoad();
     if (!fromSample) { samplePipelineCache_.reset(); }
     ++sceneLoadGeneration_;
@@ -2300,6 +2533,31 @@ void EditorApplication::pollSceneLoad()
     }
     pendingSceneLoad_ = {};
 
+    if (characterWatch_) {
+        std::string error;
+        const auto& presetPath = reloadingPresetPath_ ? *reloadingPresetPath_ : characterWatch_->preset();
+        auto inputs = characterInputs(*readySceneLoad_, presetPath, error);
+        const auto& warning = readySceneLoad_->documentWarning();
+        // Imported geometry can legitimately invalidate the meshlet cache.
+        // Reject newly skipped document bindings, not a successful re-import.
+        const bool partialDocument = !warning.empty() && warning != readySceneLoad_->lastLoadResult().warning;
+        if (inputs && reloadingPresetPath_ && characterWatch_->sceneFile == inputs->sceneFile &&
+            !characterWatch_->rigFile.empty() && inputs->rigFile != characterWatch_->rigFile) {
+            error = "Missing active rig manifest " + characterWatch_->rigFile.string();
+        } else if (inputs && scene_.valid() && partialDocument && warning != scene_.documentWarning()) {
+            error = warning;
+        }
+        if (!inputs || !error.empty()) {
+            sceneStatus_ = "Rejected character assets: " + error;
+            spdlog::warn("[CharacterWatch] {}", sceneStatus_);
+            pendingLookDevPreset_.reset();
+            preserveCameraForNextSceneLoad_ = false;
+            cancelSceneLoad();
+            return;
+        }
+        if (reloadingPresetPath_) { inputs->retainInputStamps(*characterWatch_); }
+        pendingCharacterWatch_ = std::move(*inputs);
+    }
     if (device_ != nullptr && graphExecutor_ != nullptr) {
         render::RenderGraphProperties properties = render::RenderGraphProperties::object();
         properties["path"] = displayPathForProperty(readySceneLoad_->sourcePath());
@@ -2337,6 +2595,8 @@ void EditorApplication::pollSceneLoad()
 
 void EditorApplication::cancelSceneLoad()
 {
+    reloadingPresetPath_.reset();
+    pendingCharacterWatch_.reset();
     if (pendingSceneLoad_.valid() && !pendingSceneLoad_.complete()) {
         (void)pendingSceneLoad_.cancel();
     }
@@ -2384,6 +2644,14 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     }
     historyResources_.invalidateAll();
     scene_ = std::move(*loadedScene);
+    const bool characterRefresh = reloadingPresetPath_.has_value();
+    reloadingPresetPath_.reset();
+    if (pendingCharacterWatch_) {
+        characterWatch_ = std::move(pendingCharacterWatch_);
+        pendingCharacterWatch_.reset();
+        lookDevFile_ = characterWatch_->preset();
+        spdlog::info("[CharacterWatch] Tracking {} character inputs", characterWatch_->size());
+    }
     std::optional<render::CharacterLookDevPreset> deferredPreset;
     if (pendingLookDevPreset_.has_value()) {
         deferredPreset = std::move(pendingLookDevPreset_);
@@ -2509,7 +2777,7 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
         preserveCameraForNextSceneLoad_ = false;
         applyLookDevPresetToCurrentScene(*deferredPreset);
         lookDevPresetStatus_ = "Loaded preset '" + deferredPreset->name + "'.";
-    } else if (preserveCameraForNextSceneLoad_) {
+    } else if (characterRefresh || preserveCameraForNextSceneLoad_) {
         preserveCameraForNextSceneLoad_ = false;
     } else {
         applyLoadedSceneCamera();
@@ -3174,6 +3442,8 @@ bool EditorApplication::loadLookDevPresetFromFile(const std::filesystem::path& f
     }
     copyToBuffer(loaded->name, lookDevPresetNameBuffer_, sizeof(lookDevPresetNameBuffer_));
     copyToBuffer(loaded->notes, lookDevPresetNotesBuffer_, sizeof(lookDevPresetNotesBuffer_));
+    lookDevFile_ = filePath;
+    if (characterWatch_) { characterWatch_->setPreset(lookDevFile_); }
     applyLookDevPreset(*loaded, /*allowSceneSwitch=*/true);
     return true;
 }
@@ -3301,6 +3571,10 @@ void EditorApplication::applyLookDevPresetToCurrentScene(const render::Character
 
     // 4. Character Rig controls, pose, facial expression, gaze & GPU body/facial morph weights
     {
+        if (characterWatch_ && !characterWatch_->preset().empty()) {
+            characterWatch_->setClip(preset.rig.animationClipPath.empty() ? std::filesystem::path{}
+                : render::resolveLookDevPresetAssetPath(preset.rig.animationClipPath));
+        }
         std::string rigActLog;
         (void)subsystemHost_.activate(render::CharacterRigSubsystem::kSubsystemId, rigActLog);
         if (auto* rig = subsystemHost_.get<render::CharacterRigSubsystem>()) {

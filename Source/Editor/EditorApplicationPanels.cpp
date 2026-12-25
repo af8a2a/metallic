@@ -852,6 +852,7 @@ void EditorApplication::drawCharacterRigPanel()
     if (ImGui::CollapsingHeader("LookDev Presets (Save / Load JSON)", ImGuiTreeNodeFlags_DefaultOpen)) {
         ensureDiscoveredLookDevPresets();
         const bool isLoadingScene = pendingSceneLoad_.valid() || pendingSceneResourcePreparation_;
+        if (!smokeTest_) { drawCharacterAssetWatch(); }
 
         ImGui::InputTextWithHint("Preset Name##LookDevPreset", "e.g. Dremorn_Sakura_f20",
             lookDevPresetNameBuffer_, sizeof(lookDevPresetNameBuffer_));

@@ -73,6 +73,7 @@ struct GroomSnapshot {
     uint32_t scalpIndexCount = 0;
     uint32_t materialCount = 0;
     uint32_t visibleInstanceCount = 0;
+    bool hasNearFieldMaterial = false;
     std::array<GroomSimColliderCapsule, kGroomMaxColliders> autoColliders{};
     uint32_t autoColliderCount = 0;
     float3 boundsMin{0.0f, 0.0f, 0.0f};
