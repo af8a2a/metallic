@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,79 @@ constexpr uint32_t kDefaultGuidePointCapacity = 16384u;
 constexpr uint32_t kDefaultSimSegmentCapacity = 65536u;
 constexpr uint32_t kDefaultScalpVertexCapacity = 32768u;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+
+struct GroomPassRestEntry
+{
+    const Buffer* buffer = nullptr;
+    const Device* device = nullptr;
+    uint64_t frameIndex = 0;
+    uint64_t geometryRevision = 0;
+    uint64_t guideTopologyRevision = 0;
+    bool atRest = false;
+};
+
+std::mutex& groomPassRestMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::vector<GroomPassRestEntry>& groomPassRestEntries()
+{
+    static std::vector<GroomPassRestEntry> entries;
+    return entries;
+}
+
+void publishGroomBufferRestState(
+    const Buffer* buffer,
+    const Device* device,
+    uint64_t frameIndex,
+    uint64_t geometryRevision,
+    uint64_t guideTopologyRevision,
+    bool atRest)
+{
+    if (buffer == nullptr || device == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(groomPassRestMutex());
+    auto& entries = groomPassRestEntries();
+    for (auto& entry : entries) {
+        if (entry.buffer == buffer && entry.device == device) {
+            entry.frameIndex = frameIndex;
+            entry.geometryRevision = geometryRevision;
+            entry.guideTopologyRevision = guideTopologyRevision;
+            entry.atRest = atRest;
+            return;
+        }
+    }
+    if (entries.size() >= 64u) {
+        entries.erase(entries.begin());
+    }
+    entries.push_back({buffer, device, frameIndex, geometryRevision, guideTopologyRevision, atRest});
+}
+
+bool queryGroomBufferAtRest(
+    const Buffer* buffer,
+    const Device* device,
+    uint64_t frameIndex,
+    uint64_t geometryRevision,
+    uint64_t guideTopologyRevision)
+{
+    if (buffer == nullptr || device == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(groomPassRestMutex());
+    for (const auto& entry : groomPassRestEntries()) {
+        if (entry.buffer == buffer &&
+            entry.device == device &&
+            entry.frameIndex == frameIndex &&
+            entry.geometryRevision == geometryRevision &&
+            entry.guideTopologyRevision == guideTopologyRevision) {
+            return entry.atRest;
+        }
+    }
+    return false;
+}
 
 float simClampFloat(const RenderGraphProperties& p, const char* key, float fallback, float lo, float hi)
 {
@@ -194,7 +268,11 @@ public:
 
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
-        device_ = context.device;
+        if (device_ != context.device) {
+            device_ = context.device;
+            scalpAtRest_ = false;
+            lastCopiedOutScalp_ = nullptr;
+        }
         if (!device_) {
             return makeError(Error::InvalidArgument);
         }
@@ -261,6 +339,10 @@ public:
                     if (auto r = commands.copyBuffer(*srcCurr, *dstCurr); !r) { return r; }
                     if (auto r = commands.copyBuffer(*srcPrev, *dstPrev); !r) { return r; }
                 }
+                scalpAtRest_ = false;
+                lastCopiedOutScalp_ = nullptr;
+                publishGroomBufferRestState(
+                    outScalp.buffer(), device_, context.frameIndex(), snap.geometryRevision, 0u, false);
                 return {};
             }
         }
@@ -303,6 +385,24 @@ public:
         }
 
         const bool deformEnabled = context.properties().value("deformEnabled", false);
+        const bool scalpActiveThisFrame = deformEnabled || (!needReset && wasDeformedPrevFrame_);
+        if (!needReset && !scalpActiveThisFrame && scalpAtRest_) {
+            if (outScalp.buffer() != lastCopiedOutScalp_) {
+                const auto srcSlice = persistentScalp_->slice({0u, requiredBytes});
+                const auto dstSlice = outScalp.buffer()->slice({0u, requiredBytes});
+                if (!srcSlice || !dstSlice) {
+                    return makeError(Error::InvalidArgument);
+                }
+                if (auto r = commands.copyBuffer(*srcSlice, *dstSlice); !r) {
+                    return r;
+                }
+                lastCopiedOutScalp_ = outScalp.buffer();
+            }
+            publishGroomBufferRestState(
+                outScalp.buffer(), device_, context.frameIndex(), snap.geometryRevision, 0u, true);
+            return {};
+        }
+
         const float dt = simClampFloat(context.properties(), "deltaTime", 1.0f / 60.0f, 0.001f, 0.05f);
         float pivot[3]{0.0f, 0.12f, 0.0f};
         readSimFloat3(context.properties(), "pivot", {0.0f, 0.12f, 0.0f}, pivot);
@@ -314,7 +414,6 @@ public:
         p.vertexCount = snap.scalpVertexCount;
         p.deformEnabled = deformEnabled ? 1u : 0u;
         p.resetState = needReset ? 1u : 0u;
-        const bool scalpActiveThisFrame = deformEnabled || (!needReset && wasDeformedPrevFrame_);
         p.pad0 = scalpActiveThisFrame ? 1u : 0u;
         p.pivotYaw[0] = pivot[0];
         p.pivotYaw[1] = pivot[1];
@@ -361,8 +460,12 @@ public:
             simTime_ += dt;
         }
         wasDeformedPrevFrame_ = deformEnabled;
+        scalpAtRest_ = !scalpActiveThisFrame;
+        lastCopiedOutScalp_ = outScalp.buffer();
         lastGeometryRevision_ = snap.geometryRevision;
         lastResetSerial_ = resetSerial;
+        publishGroomBufferRestState(
+            outScalp.buffer(), device_, context.frameIndex(), snap.geometryRevision, 0u, scalpAtRest_);
         return {};
     }
 
@@ -375,6 +478,8 @@ private:
     int lastResetSerial_ = 0;
     float simTime_ = 0.0f;
     bool wasDeformedPrevFrame_ = false;
+    bool scalpAtRest_ = false;
+    const Buffer* lastCopiedOutScalp_ = nullptr;
 };
 
 class GroomSimulateGuidesPass final : public RenderGraphPass
@@ -436,7 +541,11 @@ public:
 
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
-        device_ = context.device;
+        if (device_ != context.device) {
+            device_ = context.device;
+            guidesAtRest_ = false;
+            lastCopiedOutGuideState_ = nullptr;
+        }
         if (!device_) {
             return makeError(Error::InvalidArgument);
         }
@@ -516,15 +625,51 @@ public:
         readSimFloat3(context.properties(), "gravity", {0.0f, -9.81f, 0.0f}, gravity);
         readSimFloat3(context.properties(), "wind", {0.0f, 0.0f, 0.0f}, wind);
 
-        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
+        auto inScalpVerts = context.inputBuffer("scalpVertices");
+        const bool hasScalpDeformInput = inScalpVerts.valid() && snap.hasScalpDeformData() &&
+            snap.guideScalpBindingsBuffer != nullptr &&
+            inScalpVerts.desc().size >= uint64_t(snap.scalpVertexCount) * sizeof(float[4]);
+        const scene::Scene* scene =
+            context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
+        const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+
         GroomSimulateGuidesParams p{};
+        p.colliderCount = parseColliders(context.properties(), snap, rigSub, scene, p.colliders);
+
+        const bool geomChanged = lastGeometryRevision_ != snap.geometryRevision;
+        if (geomChanged) {
+            guidesAtRest_ = false;
+        }
+        const bool scalpAtRest = !hasScalpDeformInput ||
+            queryGroomBufferAtRest(inScalpVerts.buffer(), device_, context.frameIndex(), snap.geometryRevision, 0u);
+        const bool zeroGravity =
+            (gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]) <= 1e-12f;
+        const bool zeroWind = (wind[0] * wind[0] + wind[1] * wind[1] + wind[2] * wind[2]) <= 1e-12f;
+        const bool noExternalForces = scalpAtRest && zeroGravity && zeroWind && p.colliderCount == 0u;
+        if (!needReset && !geomChanged && guidesAtRest_ && noExternalForces) {
+            if (outGuideState.buffer() != lastCopiedOutGuideState_) {
+                const auto srcSlice = persistentState_->slice({0u, requiredBytes});
+                const auto dstSlice = outGuideState.buffer()->slice({0u, requiredBytes});
+                if (!srcSlice || !dstSlice) {
+                    return makeError(Error::InvalidArgument);
+                }
+                if (auto r = commands.copyBuffer(*srcSlice, *dstSlice); !r) {
+                    return r;
+                }
+                lastCopiedOutGuideState_ = outGuideState.buffer();
+            }
+            simTime_ += dt;
+            publishGroomBufferRestState(
+                outGuideState.buffer(), device_, context.frameIndex(), snap.geometryRevision, snap.guideTopologyRevision,
+                true);
+            return {};
+        }
+
+        ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
         p.guideCurves = writer.bufferSpan<GroomSimGuideCurve>(snap.guideCurvesBuffer.get());
         p.guideRestPoints = writer.bufferSpan<GroomSimGuidePoint>(snap.guideRestPointsBuffer.get());
         p.guideState = writer.bufferSpan<GroomSimGuideState>(persistentState_.get());
-        auto inScalpVerts = context.inputBuffer("scalpVertices");
-        if (inScalpVerts.valid() && snap.hasScalpDeformData() &&
-            snap.guideScalpBindingsBuffer != nullptr &&
-            inScalpVerts.desc().size >= uint64_t(snap.scalpVertexCount) * sizeof(float[4])) {
+        if (hasScalpDeformInput) {
             if (auto r = commands.retainResource(snap.guideScalpBindingsBuffer); !r) { return r; }
             if (auto r = commands.retainResource(snap.scalpIndicesBuffer); !r) { return r; }
             p.guideScalpBindings = writer.bufferSpan<GroomSimScalpBinding>(snap.guideScalpBindingsBuffer.get());
@@ -537,10 +682,6 @@ public:
         p.substeps = uint32_t(std::clamp(context.properties().value("substeps", 4), 1, 16));
         p.constraintIters = uint32_t(std::clamp(context.properties().value("constraintIters", 2), 1, 8));
         p.resetState = needReset ? 1u : 0u;
-        const scene::Scene* scene =
-            context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
-        const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
-        p.colliderCount = parseColliders(context.properties(), snap, rigSub, scene, p.colliders);
         p.gravityDt[0] = gravity[0];
         p.gravityDt[1] = gravity[1];
         p.gravityDt[2] = gravity[2];
@@ -602,8 +743,14 @@ public:
         if (!needReset) {
             simTime_ += dt;
         }
+        guidesAtRest_ = needReset && scalpAtRest;
+        lastGeometryRevision_ = snap.geometryRevision;
         lastTopologyRevision_ = snap.guideTopologyRevision;
         lastResetSerial_ = resetSerial;
+        lastCopiedOutGuideState_ = outGuideState.buffer();
+        publishGroomBufferRestState(
+            outGuideState.buffer(), device_, context.frameIndex(), snap.geometryRevision, snap.guideTopologyRevision,
+            guidesAtRest_);
         return {};
     }
 
@@ -612,9 +759,12 @@ private:
     ComputeKernel simKernel_;
     std::shared_ptr<Buffer> persistentState_;
     uint32_t persistentPointCapacity_ = 0;
+    uint64_t lastGeometryRevision_ = 0;
     uint64_t lastTopologyRevision_ = 0;
     int lastResetSerial_ = 0;
     float simTime_ = 0.0f;
+    bool guidesAtRest_ = false;
+    const Buffer* lastCopiedOutGuideState_ = nullptr;
 };
 
 class GroomInterpolateStrandsPass final : public ComputePass
@@ -647,8 +797,7 @@ public:
             .setOptional();
         r.addBufferOutput("segments", "Deformed Hot+Cold strand segments with true previousA/previousB motion")
             .buffer(uint64_t(segCap) * kStrandSegmentTotalStride, 16u)
-            .storageWrite()
-            .transient(RenderGraphInitialization::FullOverwrite);
+            .storageWrite();
         return r;
     }
 
@@ -663,7 +812,11 @@ public:
 
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
-        device_ = context.device;
+        if (device_ != context.device) {
+            device_ = context.device;
+            lastWasStaticRest_ = false;
+            lastOutSegmentsBuffer_ = nullptr;
+        }
         if (!device_) {
             return makeError(Error::InvalidArgument);
         }
@@ -734,6 +887,30 @@ public:
         const bool useScalpDeform = inScalpVerts.valid() && snap.hasScalpDeformData() &&
             inScalpVerts.desc().size >= uint64_t(snap.scalpVertexCount) * 2ull * sizeof(float[4]);
         const bool useGuideScalpDeform = useScalpDeform && hasSim && snap.guideScalpBindingsBuffer != nullptr;
+        const float clumpScale = simClampFloat(context.properties(), "clumpScale", 1.0f, 0.0f, 1.0f);
+        const float collisionMargin = simClampFloat(context.properties(), "collisionMargin", 0.006f, 0.0f, 0.05f);
+        const scene::Scene* scene =
+            context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
+        const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+
+        GroomInterpolateStrandsParams p{};
+        p.colliderCount = parseColliders(context.properties(), snap, rigSub, scene, p.colliders);
+
+        const bool scalpAtRest = !useScalpDeform ||
+            queryGroomBufferAtRest(inScalpVerts.buffer(), device_, context.frameIndex(), snap.geometryRevision, 0u);
+        const bool guidesAtRest = !hasSim ||
+            queryGroomBufferAtRest(
+                inGuideState.buffer(), device_, context.frameIndex(), snap.geometryRevision, snap.guideTopologyRevision);
+        const bool isStaticRest = scalpAtRest && guidesAtRest && p.colliderCount == 0u;
+        if (isStaticRest &&
+            lastWasStaticRest_ &&
+            outSegments.buffer() == lastOutSegmentsBuffer_ &&
+            lastGeometryRevision_ == snap.geometryRevision &&
+            lastGuideTopologyRevision_ == snap.guideTopologyRevision &&
+            std::abs(clumpScale - lastClumpScale_) <= 1e-6f) {
+            return {};
+        }
+
         if (useScalpDeform) {
             if (useGuideScalpDeform) {
                 if (auto r = commands.retainResource(snap.guideScalpBindingsBuffer); !r) { return r; }
@@ -788,7 +965,6 @@ public:
         }
 
         ParameterWriter writer(*device_, **registry, RenderFrameContext::from(commands));
-        GroomInterpolateStrandsParams p{};
         p.restHot = writer.bufferSpan<StrandSegmentHot>(snap.segmentsBuffer.get(), BufferRange{0u, snap.hotRegionBytes});
         p.restCold = writer.bufferSpan<StrandSegmentCold>(
             snap.segmentsBuffer.get(), BufferRange{snap.hotRegionBytes, snap.coldRegionBytes});
@@ -810,13 +986,9 @@ public:
             p.hasScalpDeform = 1u;
             p.scalpVertexCount = snap.scalpVertexCount;
         }
-        p.interpParams[0] = simClampFloat(context.properties(), "clumpScale", 1.0f, 0.0f, 1.0f);
+        p.interpParams[0] = clumpScale;
         p.interpParams[1] = 1.0f;
-        p.interpParams[2] = simClampFloat(context.properties(), "collisionMargin", 0.006f, 0.0f, 0.05f);
-        const scene::Scene* scene =
-            context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
-        const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
-        p.colliderCount = parseColliders(context.properties(), snap, rigSub, scene, p.colliders);
+        p.interpParams[2] = collisionMargin;
         p.guidePointCount = hasSim ? snap.guidePointCount : 0u;
 
         auto encoded = writer.encode(p, kGroomInterpolateStrandsABI);
@@ -853,7 +1025,15 @@ public:
                  return interpKernel_.dispatch(cmd, *encoded, groups, 1u, 1u);
              }},
         };
-        return context.executeComputeStages(stages);
+        if (auto r = context.executeComputeStages(stages); !r) {
+            return r;
+        }
+        lastOutSegmentsBuffer_ = outSegments.buffer();
+        lastGeometryRevision_ = snap.geometryRevision;
+        lastGuideTopologyRevision_ = snap.guideTopologyRevision;
+        lastClumpScale_ = clumpScale;
+        lastWasStaticRest_ = isStaticRest;
+        return {};
     }
 
 private:
@@ -862,6 +1042,11 @@ private:
     ComputeKernel interpKernel_;
     std::shared_ptr<Buffer> guideDispBuffer_;
     uint32_t guideDispCapacity_ = 0;
+    const Buffer* lastOutSegmentsBuffer_ = nullptr;
+    uint64_t lastGeometryRevision_ = 0;
+    uint64_t lastGuideTopologyRevision_ = 0;
+    float lastClumpScale_ = 0.0f;
+    bool lastWasStaticRest_ = false;
 };
 
 } // namespace

@@ -161,11 +161,52 @@ public:
         return reflection;
     }
 
+    std::vector<RenderGraphPassThrough> passThroughOutputs(
+        const RenderGraphCompileContext& context) const override
+    {
+        if (modeForDevice(properties(), context.device) != vulkan::StreamlineDLSSRRMode::Off) {
+            return {};
+        }
+        std::vector<RenderGraphPassThrough> aliases{{"inputColor", "color"}};
+        if (boolProperty(&properties(), "exportOutputGuides", false)) {
+            const bool rayReconstruction = variant_ == DLSSVariant::RayReconstruction;
+            aliases.push_back({"motionVectors", "motionVectors"});
+            aliases.push_back({rayReconstruction ? "linearDepth" : "depth", "depth"});
+        }
+        return aliases;
+    }
+
+    std::vector<std::string> unusedInputs(
+        const RenderGraphCompileContext& context) const override
+    {
+        if (modeForDevice(properties(), context.device) != vulkan::StreamlineDLSSRRMode::Off) {
+            return {};
+        }
+        const bool rayReconstruction = variant_ == DLSSVariant::RayReconstruction;
+        std::vector<std::string> unused;
+        if (rayReconstruction) {
+            unused.push_back("albedo");
+            unused.push_back("specularAlbedo");
+            unused.push_back("normalRoughness");
+            unused.push_back("specularHitDistance");
+        } else {
+            unused.push_back("alphaBlendMask");
+        }
+        if (boolProperty(&properties(), "useRasterCamera", false)) {
+            unused.push_back("rasterInfo");
+        }
+        if (!boolProperty(&properties(), "exportOutputGuides", false)) {
+            unused.push_back("motionVectors");
+            unused.push_back(rayReconstruction ? "linearDepth" : "depth");
+        }
+        return unused;
+    }
+
     void prepareResourceMetadata(RenderGraphExecutionContext& context) const override
     {
         const auto* source = context.input("inputColor");
         auto* color = context.output("color");
-        if (source && color) {
+        if (source && color && source != color) {
             color->colorEncoding = source->colorEncoding;
             color->hdrPreExposure = preExposedHdrEnabled() ? source->hdrPreExposure : 1.0f;
         }
@@ -404,12 +445,19 @@ public:
                 preparedOutputHeight_);
             return makeError(Error::InvalidArgument);
         }
+        const bool exportGuides = boolProperty(&properties(), "exportOutputGuides", false);
+        const bool colorPassThrough = context.isOutputPassThrough("color");
+        const bool guidesPassThrough = exportGuides &&
+            context.isOutputPassThrough("motionVectors") &&
+            context.isOutputPassThrough("depth");
+        const bool needOutputGuides = exportGuides && !guidesPassThrough &&
+            (context.isOutputConsumed("motionVectors") || context.isOutputConsumed("depth"));
         const auto encoding = context.input("inputColor")->colorEncoding;
         const bool sceneColor = encoding == DisplayColorEncoding::SceneLinear ||
             encoding == DisplayColorEncoding::ExposedLinear;
         if (!sceneColor) {
             const bool sameExtent = renderWidth == outputWidth && renderHeight == outputHeight;
-            if (!sameExtent && !colorResize_.valid()) {
+            if (!colorPassThrough && !sameExtent && !colorResize_.valid()) {
                 spdlog::error("[Streamline] {} display/debug resize requires DeviceCapabilities::bindlessDescriptorHeap", featureName());
                 return makeError(Error::Unsupported);
             }
@@ -421,16 +469,22 @@ public:
                 RenderGraphStageUse{rayReconstruction ? "linearDepth" : "input.depth", RenderGraphResourceAccess::TextureSampleRead},
                 RenderGraphStageUse{"output.motionVectors", RenderGraphResourceAccess::TextureStorageWrite},
                 RenderGraphStageUse{"output.depth", RenderGraphResourceAccess::TextureStorageWrite}};
-            std::vector<RenderGraphStage> stages{{"DLSS display/data bypass", colorUses,
-                [&](CommandBuffer& command) {
-                    return sameExtent ? copyInputToOutput(command, inputColor, outputColor) :
-                        resizeInputToOutput(command, inputColor, outputColor);
-                }}};
-            if (boolProperty(&properties(), "exportOutputGuides", false)) {
+            std::vector<RenderGraphStage> stages;
+            if (!colorPassThrough) {
+                stages.push_back({"DLSS display/data bypass", colorUses,
+                    [&](CommandBuffer& command) {
+                        return sameExtent ? copyInputToOutput(command, inputColor, outputColor) :
+                            resizeInputToOutput(command, inputColor, outputColor);
+                    }});
+            }
+            if (needOutputGuides) {
                 stages.push_back({"DLSS output guides", guideUses,
                     [&](CommandBuffer&) { return resolveOutputGuides(context, motionVectors, depth, {}); }});
             }
-            auto result = context.executeStages(stages);
+            Result<> result;
+            if (!stages.empty()) {
+                result = context.executeStages(stages);
+            }
             // Display/debug pixels must not enter or preserve scene HDR history.
             // Returning to scene shading starts a fresh SDK history sequence.
             forceReset_ = true;
@@ -450,14 +504,19 @@ public:
                 RenderGraphStageUse{rayReconstruction ? "linearDepth" : "input.depth", RenderGraphResourceAccess::TextureSampleRead},
                 RenderGraphStageUse{"output.motionVectors", RenderGraphResourceAccess::TextureStorageWrite},
                 RenderGraphStageUse{"output.depth", RenderGraphResourceAccess::TextureStorageWrite}};
-            std::vector<RenderGraphStage> stages{{"DLSS pass through", copyUses,
-                [&](CommandBuffer& command) -> Result<> { return copyInputToOutput(command, inputColor, outputColor); }}};
-            if (boolProperty(&properties(), "exportOutputGuides", false)) {
+            std::vector<RenderGraphStage> stages;
+            if (!colorPassThrough) {
+                stages.push_back({"DLSS pass through", copyUses,
+                    [&](CommandBuffer& command) -> Result<> { return copyInputToOutput(command, inputColor, outputColor); }});
+            }
+            if (needOutputGuides) {
                 stages.push_back({"DLSS output guides", guideUses,
                     [&](CommandBuffer&) { return resolveOutputGuides(context, motionVectors, depth, {}); }});
             }
-            auto result = context.executeStages(stages);
-            if (!result) { return result; }
+            if (!stages.empty()) {
+                auto result = context.executeStages(stages);
+                if (!result) { return result; }
+            }
             lastMode_ = vulkan::StreamlineDLSSRRMode::Off;
             lastRenderWidth_ = renderWidth;
             lastRenderHeight_ = renderHeight;
@@ -706,7 +765,7 @@ public:
                 return result;
             }});
         }
-        if (boolProperty(&properties(), "exportOutputGuides", false)) {
+        if (needOutputGuides) {
             stages.push_back({"DLSS output guides", guideUses,
                 [&](CommandBuffer&) { return resolveOutputGuides(context, motionVectors, depth, jitter); }});
         }

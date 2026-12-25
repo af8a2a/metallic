@@ -222,7 +222,8 @@ uint64_t estimatedImageWorkingBytes(const SceneDocument& scene, const RenderImag
 std::vector<uint8_t> buildNextMip(
     const uint8_t* source,
     uint32_t sourceWidth,
-    uint32_t sourceHeight)
+    uint32_t sourceHeight,
+    bool alphaWeightedRgb = false)
 {
     const uint32_t width = std::max(sourceWidth / 2u, 1u);
     const uint32_t height = std::max(sourceHeight / 2u, 1u);
@@ -237,10 +238,22 @@ std::vector<uint8_t> buildNextMip(
                 const uint8_t* p0 = row0 + static_cast<size_t>(x) * 8u;
                 const uint8_t* p1 = row1 + static_cast<size_t>(x) * 8u;
                 uint8_t* out = dst + static_cast<size_t>(x) * 4u;
-                out[0] = static_cast<uint8_t>((uint32_t(p0[0]) + p0[4] + p1[0] + p1[4] + 2u) >> 2u);
-                out[1] = static_cast<uint8_t>((uint32_t(p0[1]) + p0[5] + p1[1] + p1[5] + 2u) >> 2u);
-                out[2] = static_cast<uint8_t>((uint32_t(p0[2]) + p0[6] + p1[2] + p1[6] + 2u) >> 2u);
-                out[3] = static_cast<uint8_t>((uint32_t(p0[3]) + p0[7] + p1[3] + p1[7] + 2u) >> 2u);
+                const uint32_t a0 = p0[3];
+                const uint32_t a1 = p0[7];
+                const uint32_t a2 = p1[3];
+                const uint32_t a3 = p1[7];
+                const uint32_t aSum = a0 + a1 + a2 + a3;
+                if (alphaWeightedRgb && aSum > 0u && (a0 != a1 || a0 != a2 || a0 != a3)) {
+                    const uint32_t halfA = aSum >> 1u;
+                    out[0] = static_cast<uint8_t>((uint32_t(p0[0]) * a0 + uint32_t(p0[4]) * a1 + uint32_t(p1[0]) * a2 + uint32_t(p1[4]) * a3 + halfA) / aSum);
+                    out[1] = static_cast<uint8_t>((uint32_t(p0[1]) * a0 + uint32_t(p0[5]) * a1 + uint32_t(p1[1]) * a2 + uint32_t(p1[5]) * a3 + halfA) / aSum);
+                    out[2] = static_cast<uint8_t>((uint32_t(p0[2]) * a0 + uint32_t(p0[6]) * a1 + uint32_t(p1[2]) * a2 + uint32_t(p1[6]) * a3 + halfA) / aSum);
+                } else {
+                    out[0] = static_cast<uint8_t>((uint32_t(p0[0]) + p0[4] + p1[0] + p1[4] + 2u) >> 2u);
+                    out[1] = static_cast<uint8_t>((uint32_t(p0[1]) + p0[5] + p1[1] + p1[5] + 2u) >> 2u);
+                    out[2] = static_cast<uint8_t>((uint32_t(p0[2]) + p0[6] + p1[2] + p1[6] + 2u) >> 2u);
+                }
+                out[3] = static_cast<uint8_t>((aSum + 2u) >> 2u);
             }
         }
         return pixels;
@@ -248,23 +261,37 @@ std::vector<uint8_t> buildNextMip(
     for (uint32_t y = 0; y < height; ++y) {
         for (uint32_t x = 0; x < width; ++x) {
             uint32_t sums[4]{};
+            uint32_t weightedRgb[3]{};
             uint32_t sampleCount = 0;
             for (uint32_t offsetY = 0; offsetY < 2; ++offsetY) {
                 const uint32_t sourceY = std::min(y * 2u + offsetY, sourceHeight - 1u);
                 for (uint32_t offsetX = 0; offsetX < 2; ++offsetX) {
                     const uint32_t sourceX = std::min(x * 2u + offsetX, sourceWidth - 1u);
                     const size_t sourceOffset = static_cast<size_t>(sourceY * sourceWidth + sourceX) * 4u;
-                    for (uint32_t component = 0; component < 4; ++component) {
+                    const uint32_t alpha = source[sourceOffset + 3u];
+                    for (uint32_t component = 0; component < 3; ++component) {
                         sums[component] += source[sourceOffset + component];
+                        weightedRgb[component] += source[sourceOffset + component] * alpha;
                     }
+                    sums[3] += alpha;
                     ++sampleCount;
                 }
             }
             const size_t targetOffset = static_cast<size_t>(y * width + x) * 4u;
-            for (uint32_t component = 0; component < 4; ++component) {
-                pixels[targetOffset + component] =
-                    static_cast<uint8_t>((sums[component] + sampleCount / 2u) / sampleCount);
+            if (alphaWeightedRgb && sums[3] > 0u) {
+                const uint32_t halfA = sums[3] >> 1u;
+                for (uint32_t component = 0; component < 3; ++component) {
+                    pixels[targetOffset + component] =
+                        static_cast<uint8_t>((weightedRgb[component] + halfA) / sums[3]);
+                }
+            } else {
+                for (uint32_t component = 0; component < 3; ++component) {
+                    pixels[targetOffset + component] =
+                        static_cast<uint8_t>((sums[component] + sampleCount / 2u) / sampleCount);
+                }
             }
+            pixels[targetOffset + 3u] =
+                static_cast<uint8_t>((sums[3] + sampleCount / 2u) / sampleCount);
         }
     }
     return pixels;
@@ -465,7 +492,8 @@ LoadedImageSource loadImageSource(
 void appendMipChain(
     DecodedImageResult& result,
     const std::atomic_bool& cancelled,
-    task::TaskContext& context)
+    task::TaskContext& context,
+    bool alphaWeightedRgb = false)
 {
     while (!result.mips.empty() &&
         (result.mips.back().width > 1 || result.mips.back().height > 1) &&
@@ -476,7 +504,7 @@ void appendMipChain(
         mip.height = std::max(source.height / 2u, 1u);
         mip.pixels = result.format == RenderImage::PixelFormat::RGBA32Sfloat
             ? buildNextFloatMip(source.pixels.data(), source.width, source.height)
-            : buildNextMip(source.pixels.data(), source.width, source.height);
+            : buildNextMip(source.pixels.data(), source.width, source.height, alphaWeightedRgb);
         result.mips.push_back(std::move(mip));
     }
 }
@@ -1150,6 +1178,45 @@ SceneLoadHandle SceneLoader::request(
                 }
             };
 
+            // Alpha-weight RGB mipmaps only for images exclusively used as MASK/BLEND baseColor
+            // textures so transparent black texels never darken foliage mips while leaving normal,
+            // roughness, and packed data textures bit-exact.
+            std::vector<uint8_t> alphaWeightedImage(candidate->images().size(), 0u);
+            std::vector<uint8_t> nonBaseColorImage(candidate->images().size(), 0u);
+            const auto markImage = [&](int32_t textureIndex, std::vector<uint8_t>& mask) {
+                if (textureIndex < 0 || static_cast<size_t>(textureIndex) >= candidate->textures().size()) {
+                    return;
+                }
+                const int32_t imgIdx = candidate->textures()[static_cast<size_t>(textureIndex)].imageIndex;
+                if (imgIdx >= 0 && static_cast<size_t>(imgIdx) < mask.size()) {
+                    mask[static_cast<size_t>(imgIdx)] = 1u;
+                }
+            };
+            for (const RenderMaterial& material : candidate->materials()) {
+                if (material.alphaMode == "MASK" || material.alphaMode == "BLEND") {
+                    markImage(material.baseColorTexture.textureIndex, alphaWeightedImage);
+                } else {
+                    markImage(material.baseColorTexture.textureIndex, nonBaseColorImage);
+                }
+                markImage(material.metallicRoughnessTexture.textureIndex, nonBaseColorImage);
+                markImage(material.normalTexture.textureIndex, nonBaseColorImage);
+                markImage(material.displacementTexture.textureIndex, nonBaseColorImage);
+                markImage(material.occlusionTexture.textureIndex, nonBaseColorImage);
+                markImage(material.emissiveTexture.textureIndex, nonBaseColorImage);
+                markImage(material.transmissionTexture.textureIndex, nonBaseColorImage);
+                markImage(material.thicknessTexture.textureIndex, nonBaseColorImage);
+                markImage(material.diffuseTransmissionTexture.textureIndex, nonBaseColorImage);
+                markImage(material.diffuseTransmissionColorTexture.textureIndex, nonBaseColorImage);
+                markImage(material.specularTexture.textureIndex, nonBaseColorImage);
+                markImage(material.specularColorTexture.textureIndex, nonBaseColorImage);
+                for (const RenderTextureInfo& customTex : material.customTextures) {
+                    markImage(customTex.textureIndex, nonBaseColorImage);
+                }
+            }
+            for (size_t i = 0; i < alphaWeightedImage.size(); ++i) {
+                if (nonBaseColorImage[i] != 0u) { alphaWeightedImage[i] = 0u; }
+            }
+
             ImageTaskBudget budget{.byteLimit = options.maxDecodedBytesInFlight};
             std::vector<task::TaskNodeHandle> decodeTasks;
             std::vector<task::TaskNodeHandle> mipTasks;
@@ -1159,6 +1226,7 @@ SceneLoadHandle SceneLoader::request(
                 if (predecodeStream && isKtx2ImageSource(candidate->images()[imageIndex])) {
                     continue;
                 }
+                const bool useAlphaWeightedMips = alphaWeightedImage[imageIndex] != 0u;
                 const uint64_t estimatedBytes = estimatedImageWorkingBytes(*candidate, candidate->images()[imageIndex]);
                 auto decoded = std::make_shared<DecodedImageResult>();
                 const auto decodeTask = decodeGraph.addTask(
@@ -1175,13 +1243,13 @@ SceneLoadHandle SceneLoader::request(
                     });
                 const auto mipTask = decodeGraph.addTask(
                     {.name = "BuildImageMips", .category = "SceneLoad", .userTag = imageIndex},
-                    [state, candidate, decoded, metrics, completeImageStage, imageIndex](task::TaskContext& context) {
+                    [state, candidate, decoded, metrics, completeImageStage, imageIndex, useAlphaWeightedMips](task::TaskContext& context) {
                         if (state->cancelRequested.load(std::memory_order_acquire) || context.stopRequested()) {
                             return;
                         }
                         {
                             ImageStageScope scope(metrics->mips);
-                            appendMipChain(*decoded, state->cancelRequested, context);
+                            appendMipChain(*decoded, state->cancelRequested, context, useAlphaWeightedMips);
                         }
                         if (state->cancelRequested.load(std::memory_order_acquire) || context.stopRequested()) {
                             return;

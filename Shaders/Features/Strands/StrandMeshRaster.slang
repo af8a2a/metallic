@@ -1148,7 +1148,7 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    uint baseOut = pixelIdx * p.capacity;
+    uint pixelTotal = p.width * p.height;
     [unroll] for (uint i = 0u; i < 8u; ++i) {
         if (i < retained) {
             uint w0 = layerW0[i];
@@ -1158,7 +1158,7 @@ void strandMeshResolvePpllMain(uint3 tid : SV_DispatchThreadID)
             rec.uCoverage = meshPackUCoverageFromCompact(u7h & 0x7Fu, w0 >> 21u);
             rec.hRange = meshPackHRangeFromCompact((u7h >> 8u) & 0xFFu, (u7h >> 16u) & 0xFFu);
             rec.depth = asfloat(layerDepth24[i] << 8u);
-            p.records.store(baseOut + i, rec);
+            p.records.store(i * pixelTotal + pixelIdx, rec);
         }
     }
     resolveUniform(p.counts)[px] = uint4(retained, overflow, candidateCount, p.historyValid);

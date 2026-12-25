@@ -90,6 +90,13 @@ bool allMaterialsTerrainOnly(std::span<const SceneMaterialData> materials)
     });
 }
 
+bool anyMaterialsHaveTerrainLayers(std::span<const SceneMaterialData> materials)
+{
+    return std::ranges::any_of(materials, [](const SceneMaterialData& material) {
+        return material.terrainLayerBinding[0] != 0u;
+    });
+}
+
 } // namespace scene_path_trace_detail
 
 RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext&) const

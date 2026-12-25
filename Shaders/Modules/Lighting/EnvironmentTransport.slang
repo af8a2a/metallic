@@ -154,9 +154,7 @@ public PunctualLightSample sampleCelestialLightAtPosition(StructuredBuffer<GPUCe
 #if METALLIC_DEFERRED_FAST_PATH
     if (resources.transmittance.index != 0xffffffffu && resources.atmosphereParameters.index != 0xffffffffu) {
         let atmosBuffer = resolveBuffer<StructuredBuffer<GPUAtmosphereParameters>>(resources.atmosphereParameters);
-        uint count, stride;
-        atmosBuffer.GetDimensions(count, stride);
-        if (count != 0u && atmosBuffer[0].settings.y > 0.5) {
+        if (atmosBuffer[0].settings.y > 0.5) {
             result.illuminance = physicalCelestialIrradianceSampled(atmosBuffer, resolveUniform(resources.transmittance),
                 linearClamp, resources.cloudShadow, slot, worldPosition);
         }
@@ -277,19 +275,13 @@ public Metallic.Atmosphere::AtmosphereSegment physicalAerialSegment<TShadow : Me
 #elif METALLIC_DEFERRED_FAST_PATH
     if (resources.atmosphereParameters.index == 0xffffffffu) { return result; }
     let atmosBuffer = resolveBuffer<StructuredBuffer<GPUAtmosphereParameters>>(resources.atmosphereParameters);
-    uint atmosCount, atmosStride;
-    atmosBuffer.GetDimensions(atmosCount, atmosStride);
-    if (atmosCount == 0u) { return result; }
     float4 settings = atmosBuffer[0].settings;
     if (settings.y <= 0.5) { return result; }
-    float4 observerWorldTop = atmosBuffer[0].observerWorldTop;
-    float3 deltaKm = (worldEndpoint - primaryWorldOrigin) * 0.001;
-    float distanceKm = length(deltaKm);
-    if (distanceKm < 1e-7 || distanceKm <= settings.z) { return result; }
-    float4 observerPlanetBottom = atmosBuffer[0].observerPlanetBottom;
     // Fast-path contract: perspective camera matching observerWorldTop, scene bounds strictly inside
     // maxAerialDistanceKm, and 3D aerialPerspective volume + sampler bound.
-    return Metallic.Atmosphere::aerialPerspectiveVolume(observerPlanetBottom, observerWorldTop, settings,
+    // aerialPerspectiveVolume already early-outs for distance < 1e-7 or distance <= settings.z.
+    return Metallic.Atmosphere::aerialPerspectiveVolume(
+        atmosBuffer[0].observerPlanetBottom, atmosBuffer[0].observerWorldTop, settings,
         resolveUniform(aerialVolume), resolveUniform(aerialSampler), worldEndpoint);
 #else
     // Load atmosphere parameters once inside loadPhysicalAtmosphere so the

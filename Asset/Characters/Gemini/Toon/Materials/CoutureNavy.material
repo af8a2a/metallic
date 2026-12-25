@@ -1,0 +1,110 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Toon/Materials/ToonFabric.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.0,
+    "occlusionStrength": 0.0,
+    "ior": 1.45
+  },
+  "valueParameters": {
+    "0": [
+      0.39,
+      0.37,
+      0.65,
+      1.0
+    ],
+    "1": [
+      0.58,
+      0.52,
+      0.88,
+      1.0
+    ],
+    "2": [
+      0.74,
+      0.74,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.71,
+      0.71,
+      0.71,
+      0.71
+    ],
+    "4": [
+      0.5,
+      0.5,
+      0.5,
+      0.5
+    ],
+    "5": [
+      0.06,
+      0.06,
+      0.06,
+      0.06
+    ],
+    "6": [
+      0.17,
+      0.17,
+      0.17,
+      0.17
+    ],
+    "7": [
+      0.06,
+      0.06,
+      0.06,
+      0.06
+    ],
+    "8": [
+      0.57,
+      0.57,
+      0.57,
+      0.57
+    ],
+    "9": [
+      0.66,
+      0.66,
+      0.66,
+      0.66
+    ],
+    "10": [
+      0.84,
+      0.84,
+      0.84,
+      0.84
+    ],
+    "11": [
+      0.073,
+      0.072,
+      0.213,
+      1.0
+    ],
+    "12": [
+      0.207,
+      0.211,
+      0.507,
+      1.0
+    ],
+    "13": [
+      0.64,
+      0.64,
+      0.64,
+      0.64
+    ],
+    "14": [
+      0.64,
+      0.64,
+      0.64,
+      0.64
+    ]
+  },
+  "resources": {
+    "customTexture0": "asset://Characters/Gemini/Toon/Textures/Couture_Folds.png"
+  }
+}

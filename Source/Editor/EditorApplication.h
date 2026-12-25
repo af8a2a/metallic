@@ -4,6 +4,7 @@
 #include "Runtime/Render/Core/SamplePipelineCache.h"
 #include "Runtime/Render/Core/ShaderHotReloadCapture.h"
 #include "Editor/EditorProfiler.h"
+#include "Editor/CharacterAssetWatch.h"
 #include "Editor/EditorRenderGraphViewer.h"
 #include "Editor/EditorResourceInspector.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanImGuiBackend.h"
@@ -88,9 +89,10 @@ public:
     {
         initialStudioLightingControls_ = controls;
     }
-    void setInitialLookDevPreset(render::CharacterLookDevPreset preset)
+    void setInitialLookDevPreset(render::CharacterLookDevPreset preset, std::filesystem::path path = {})
     {
         initialLookDevPreset_ = std::move(preset);
+        lookDevFile_ = std::move(path);
     }
     void setInitialCharacterRigControls(const render::CharacterRigRuntimeControls& controls)
     {
@@ -99,6 +101,11 @@ public:
     void setSmokeCleanSnapshotPath(std::filesystem::path path)
     {
         smokeCleanSnapshotPath_ = std::move(path);
+    }
+    void enableCharacterAssetWatch(bool captureSession)
+    {
+        characterWatch_.emplace().setPreset(lookDevFile_);
+        characterCaptureSession_ = captureSession;
     }
 
 private:
@@ -109,6 +116,13 @@ private:
     void shutdown();
     void pollEvents();
     void pollShaderHotReload();
+    void pollCharacterAssets();
+    void drawCharacterAssetWatch();
+    void beginSceneLoad(const std::filesystem::path& path, bool fromSample);
+    render::Result<> refreshCharacterAssets(const std::filesystem::path& preset,
+        editor::CharacterAssetWatch::Changes changes, std::string& error);
+    bool runCharacterCaptureSession();
+    bool renderSmokeSequence();
     void waitForPendingShaderHotReload();
     bool waitForFrameSlotBeforeInput();
     bool renderFrame();
@@ -702,6 +716,11 @@ private:
     char snapshotDirectoryBuffer_[260] = "Captures";
     std::filesystem::path pendingCleanSnapshotPath_;
     std::filesystem::path smokeCleanSnapshotPath_;
+    std::optional<editor::CharacterAssetWatch> characterWatch_;
+    std::filesystem::path lookDevFile_;
+    std::optional<editor::CharacterAssetWatch> pendingCharacterWatch_;
+    bool characterCaptureSession_ = false;
+    std::optional<std::filesystem::path> reloadingPresetPath_;
     std::filesystem::path smokeGpuStatsJsonPath_;
     std::vector<render::RenderGraphExecutionStats> smokeGpuStatsHistory_;
     std::filesystem::path lastCleanSnapshotPath_;

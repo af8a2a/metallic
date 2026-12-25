@@ -152,7 +152,33 @@ void streamAssemblyRayShadowMain(uint3 dispatchThreadID : SV_DispatchThreadID)
             if (gPush.gpuSceneInstancesBuffer != 0xffffffffu &&
                 partInst.gpuSceneInstanceIndex != kInvalidClusterIndex) {
                 let gpuInstances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(gPush.gpuSceneInstancesBuffer));
-                uint coverageFlags = gpuInstances[partInst.gpuSceneInstanceIndex].identity.w;
+                uint gpuInstCount, gpuInstStride;
+                gpuInstances.GetDimensions(gpuInstCount, gpuInstStride);
+                uint tmplIdx = partInst.gpuSceneInstanceIndex;
+                GPUDrivenPreviewInstance tmplInst = tmplIdx < gpuInstCount
+                    ? gpuInstances[tmplIdx]
+                    : (GPUDrivenPreviewInstance)0;
+                uint coverageFlags = tmplInst.identity.w;
+                if (partInst.materialIndex != tmplInst.identity.y) {
+                    // Assembly foliage parts often differ in material from the trunk template
+                    // (e.g. doubleSided / alphaMode=MASK). Probe the local subtree slice in
+                    // GPUScene to fetch exact part flags; fall back conservatively if not adjacent.
+                    bool matched = false;
+                    [unroll]
+                    for (uint probe = 1u; probe <= 4u; ++probe) {
+                        uint candIdx = tmplIdx + probe;
+                        if (candIdx >= gpuInstCount) { break; }
+                        GPUDrivenPreviewInstance cand = gpuInstances[candIdx];
+                        if (cand.identity.y == partInst.materialIndex) {
+                            coverageFlags = cand.identity.w;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) {
+                        coverageFlags = kInstanceAlphaMasked | kInstanceDoubleSided;
+                    }
+                }
                 bool isBlend = (coverageFlags & kInstanceAlphaBlend) != 0u;
                 bool isMasked = (coverageFlags & kInstanceAlphaMasked) != 0u;
                 if (isBlend) {

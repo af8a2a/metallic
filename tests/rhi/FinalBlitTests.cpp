@@ -524,6 +524,8 @@ public:
             {"gpu_driven_realtime_vsm.metallic_graph.json", "DLSSSR.color"},
             {"gpu_driven_tessellation_vsm.metallic_graph.json", "DLSSSR.color"},
             {"gpu_driven_zorah_full_vsm.metallic_graph.json", "DLSSSR.color"},
+            {"gpu_driven_forest.metallic_graph.json", "DLSSSR.color"},
+            {"gpu_driven_forest_vsm.metallic_graph.json", "FogComposite.color"},
             {"gpu_driven_minizorah.metallic_graph.json", "GPUDriven.color"},
             {"gpu_driven_minizorah_vbuffer.metallic_graph.json", "MaterialResolve.color"},
             {"gpu_driven_sponza_rtas_visualization.metallic_graph.json", "GPUDriven.color"},

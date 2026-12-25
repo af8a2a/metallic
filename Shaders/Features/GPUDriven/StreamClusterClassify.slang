@@ -50,7 +50,9 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
         if (raster[0].gpuSceneInstanceBuffer != 0xffffffffu) {
             StructuredBuffer<GPUDrivenStreamAssetActiveGroup> groups = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
             StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(raster[0].gpuSceneInstanceBuffer));
-            needsCoverage = (instances[groups[record / maxGroupClusters].gpuSceneInstanceIndex].identity.w & kInstanceAlphaCoverage) != 0u;
+            GPUDrivenStreamAssetActiveGroup activeGrp = groups[record / maxGroupClusters];
+            uint resolvedFlags = resolveStreamGroupInstanceFlags(activeGrp.flags, instances[activeGrp.gpuSceneInstanceIndex].identity.w);
+            needsCoverage = (resolvedFlags & kInstanceAlphaCoverage) != 0u;
         }
         if (raster[0].tessellationBuffer != 0xffffffffu || needsCoverage) {
             if (lane == 0u) { hybridClassifyCluster(bins, kHybridHardwareBin, record, candidate); }

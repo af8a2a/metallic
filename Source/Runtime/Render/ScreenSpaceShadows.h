@@ -33,7 +33,7 @@ struct ScreenSpaceShadowParameters {
     GPUPunctualLight light;
     float trace[4]{}; // ray length, reserved, normal bias, tan(angular radius)
     uint32_t control[4]{}; // enabled, celestial domain, tagged source identity, debug
-    float shape[4]{}; // local light radius, denoise enabled, reserved, reserved
+    float shape[4]{}; // local light radius, NRD SIGMA enabled, fallback spatial denoise enabled, reserved
 };
 static_assert(sizeof(ScreenSpaceShadowParameters) == sizeof(ViewConstants) + 128);
 
@@ -44,6 +44,7 @@ struct ScreenSpaceShadowResult {
     Buffer* rayCapture = nullptr;
     std::string captureShaderSha256;
     std::string ordinaryShaderSha256;
+    bool wroteDirectOutput = false;
 };
 
 struct ScreenSpaceShadowLightRecord {
@@ -83,7 +84,9 @@ public:
         const MeshletStreamDeferredGPUResourcesView* streamGeometry = nullptr,
         CPUProfileRecorder* profiler = nullptr,
         RayTracingAccelerationStructure* accelerationStructure = nullptr, // Optional identity check for a graph publication.
-        const std::function<void(std::string_view)>& checkpoint = {});
+        const std::function<void(std::string_view)>& checkpoint = {},
+        Texture* directOutputTexture = nullptr,
+        TextureView* directOutputView = nullptr);
     void clear();
 
 private:
@@ -91,7 +94,10 @@ private:
     std::shared_ptr<State> state_;
     ComputeResourceEncoder traceEncoder_;
     ComputeKernel trace_;
+    ComputeResourceEncoder filterEncoder_;
+    ComputeKernel filter_;
     uint32_t traceTextureCount_ = 0;
+    uint32_t traceVariantFlags_ = 0;
     bool traceCaptureRays_ = false;
     std::string traceShaderSha256_;
     std::string ordinaryShaderSha256_;

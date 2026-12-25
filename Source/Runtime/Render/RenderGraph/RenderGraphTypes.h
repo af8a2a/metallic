@@ -650,6 +650,9 @@ public:
     RenderGraphResource* resource(std::string_view fieldName) const;
     RenderGraphResource* input(std::string_view fieldName) const;
     RenderGraphResource* output(std::string_view fieldName) const;
+    // Compile-time liveness and zero-copy forwarding queries for reflected outputs.
+    bool isOutputConsumed(std::string_view fieldName) const;
+    bool isOutputPassThrough(std::string_view fieldName) const;
     TextureHandle texture(std::string_view fieldName) const;
     TextureHandle inputTexture(std::string_view fieldName) const;
     TextureHandle outputTexture(std::string_view fieldName) const;
@@ -737,6 +740,8 @@ private:
         RenderGraphBindlessAccess bindlessAccess = RenderGraphBindlessAccess::None;
         SyncScope scope;
         bool internalLayouts = false;
+        bool outputConsumed = true;
+        bool passThrough = false;
         BindlessHandle bindlessHandle;
         BindlessHandle sampledImageBindlessHandle;
         LogicalResourceId logicalId;
@@ -827,6 +832,12 @@ struct RenderGraphSceneDependency {
 
 enum class CPURecordingPolicy { Serial, ParallelJoined };
 
+struct RenderGraphPassThrough {
+    std::string inputField;
+    std::string outputField;
+    bool operator==(const RenderGraphPassThrough&) const = default;
+};
+
 class RenderGraphPass {
 public:
     virtual ~RenderGraphPass() = default;
@@ -866,6 +877,23 @@ public:
     virtual void sceneTraversalCheckpoint(RenderGraphExecutionContext&, std::string_view) const {}
 
     virtual RenderPassReflection reflect(const RenderGraphCompileContext& context) const = 0;
+    // Compile-time zero-copy output forwarding: declares outputs that are exact
+    // aliases of a connected input (same type, format, and extent) for the
+    // current prepared/compiled state. Must only depend on static properties,
+    // rebuildGraph=true runtime settings, or compile-time device capabilities.
+    virtual std::vector<RenderGraphPassThrough> passThroughOutputs(
+        const RenderGraphCompileContext& /*context*/) const
+    {
+        return {};
+    }
+    // Compile-time hint declaring inputs that this pass will not access on the
+    // GPU in the current prepared/compiled state. Omitted from the pass access
+    // plan and producer output liveness queries.
+    virtual std::vector<std::string> unusedInputs(
+        const RenderGraphCompileContext& /*context*/) const
+    {
+        return {};
+    }
     virtual RenderGraphPassKind kind() const;
     virtual QueueType queueType() const;
     virtual std::span<const RenderSubsystemId> requiredSubsystems() const;

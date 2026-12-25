@@ -137,7 +137,7 @@ public float calculateAzimuthallyDistance(const HairInteractionSurface hairInter
 // Mapping from color to absorption coefficient.
 public float3 absorptionCoefficientFromColor(const float3 color, const float betaN)
 {
-    const float tmp = 5.969f - 0.215f * betaN + 2.532f * betaN * betaN - 10.73f * pow(betaN, 3.0f) + 5.574f * pow(betaN, 4.0f) + 0.245f * pow(betaN, 5.0f);
+    const float tmp = 5.969f + betaN * (-0.215f + betaN * (2.532f + betaN * (-10.73f + betaN * (5.574f + 0.245f * betaN))));
     const float3 sqrtAbsorptionCoefficient = log(max(color, 1e-4f)) / tmp;
     return sqrtAbsorptionCoefficient * sqrtAbsorptionCoefficient;
 }

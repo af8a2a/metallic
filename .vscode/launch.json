@@ -1,0 +1,276 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run Metallic",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/Metallic.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build Metallic"
+    },
+    {
+      "name": "MetallicPCGWorld",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "gpu-driven-ancient-rift-valley-4x4-daylight"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicPCGWorld"
+    },
+    {
+      "name": "Cornell Box - Path Tracing",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "cornell-box-path-tracing"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Cornell Box - Realtime GI",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "lumen-cornell-box"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Cornell Box - GI Comparison",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "cornell-box-compare"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Sponza with GI - Realtime GI + VSM",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "sponza-gi-realtime"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Sponza with GI - Path Tracing",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "sponza-gi-path-tracing"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Sponza with GI - GI Comparison",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "sponza-gi-compare"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Sponza - Technology Showcase",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "sponza-technology-showcase"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Run LookDev",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Run Material Visualization",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/MetallicMaterialVisualizationSample.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicMaterialVisualizationSample"
+    },
+    {
+      "name": "Run Path Tracing",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/MetallicPathTracingSample.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicPathTracingSample"
+    },
+    {
+      "name": "Run RTXDI",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/MetallicRTXDISample.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicRTXDISample"
+    },
+    {
+      "name": "Run GPU-Driven",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/MetallicGPUDrivenSample.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicGPUDrivenSample"
+    },
+    {
+      "name": "Run VSM",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/MetallicVSMSample.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicVSMSample"
+    },
+    {
+      "name": "Run RTXCR",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/MetallicRTXCRSample.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicRTXCRSample"
+    },
+    {
+      "name": "Run Groom Hair",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/MetallicGroomSample.exe",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicGroomSample"
+    },
+    {
+      "name": "Groom Hair - 6 Archetype Library",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/LookDev.exe",
+      "args": [
+        "--sample",
+        "groom-hair-library"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build LookDev"
+    },
+    {
+      "name": "Metallic Smoke Test",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/Metallic.exe",
+      "args": [
+        "--smoke-test"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build Metallic"
+    },
+    {
+      "name": "metallicctl Help",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-relwithdebinfo/Source/metallicctl.exe",
+      "args": [
+        "--help"
+      ],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build MetallicCtl"
+    }
+  ]
+}

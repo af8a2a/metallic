@@ -77,6 +77,7 @@ public float openPBREFONApprox(const float mu, const float roughness)
 public float3 openPBRFEONApprox(const float3 rho, const float roughness, const float mu_i, const float mu_o,
                                 const float wi_dot_wo)
 {
+    if (roughness == 0.0f) { return rho * OpenPBRRcpPi; }
     const float s = wi_dot_wo - mu_i * mu_o;                                      // QON s term
     const float sovertF = s > 0.0f ? s / max(mu_i, mu_o) : s;                     // FON s/t
     const float AF = 1.0f / (1.0f + OpenPBRFONConstantA * roughness);             // FON A coeff.

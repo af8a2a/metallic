@@ -36,6 +36,13 @@ Metallic.Atmosphere::DirectionalAtmosphereShadow skyAtmosphereShadow(float3 rayO
 void shadeSkyPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, CameraRayBasis basis)
 {
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
+    if (resolveBuffer<StructuredBuffer<ShadowParameters>>(
+            getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneShadowParametersOffset))[0].control.w != 0u) {
+        float encoded = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneShadowVisibilityOffset)).Load(int3(pixel, 0));
+        sceneOutput()[pixel] = float4(float3(encoded * encoded), 1.0);
+        clearDeferredLumenReceivers(pixel);
+        return;
+    }
     float2 samplePixel = float2(pixel) + 0.5;
     float2 rayPixel = samplePixel + view.jitter.xy;
     Ray ray = cameraRayFromPixel(basis, rayPixel);

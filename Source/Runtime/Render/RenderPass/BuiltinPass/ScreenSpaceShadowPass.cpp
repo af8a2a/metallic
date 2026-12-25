@@ -49,7 +49,8 @@ public:
             .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo)).shaderRead();
         info.memoryLocation = MemoryLocation::HostUpload;
         reflection.addTextureOutput("shadow", "SIGMA-encoded visibility for deferred direct lighting")
-            .transferWrite().transient(RenderGraphInitialization::FullOverwrite).format = Format::R8Unorm;
+            .storageWrite().stageAccess(RenderGraphResourceAccess::TextureTransferWrite)
+            .transient(RenderGraphInitialization::FullOverwrite).format = Format::R8Unorm;
         reflection.addBufferOutput("parameters", "Selected light and shadow settings")
             .buffer(sizeof(ScreenSpaceShadowParameters), sizeof(ScreenSpaceShadowParameters)).transferWrite();
         return reflection;
@@ -177,7 +178,7 @@ public:
         auto settings = screenSpaceShadowSettings(context.properties());
         settings.diagnosticCaptureRays = context.properties().value("diagnosticCaptureRays", false);
         result = shadows_.record(*device_, commands, *context.streamer(), *depth.view(), view, lights, scene->contentRevision(), scene->transformRevision(), settings, log, *context.preparedScene()->textureFeedback.samplingMetadata,
-            &geometry_, stream, &profiler, accelerationStructure, checkpoint).transform([&](auto value) { shadow = std::move(value); });
+            &geometry_, stream, &profiler, accelerationStructure, checkpoint, output.texture(), output.view()).transform([&](auto value) { shadow = std::move(value); });
         shadowProfile.end();
         if (!result) {
             spdlog::error("RayTracedShadowPass: {} ({})", log, resultToString(result));
@@ -196,19 +197,21 @@ public:
         }
 
         profile.next("Publish shadow image");
-        // Keep SIGMA's private output for the next history copy; publish a graph-owned snapshot.
-        const std::array imports{RenderGraphTextureImport{"privateShadow", shadow.texture, shadow.shadow,
-            ResourceState::ShaderRead, ResourceState::ShaderRead}};
-        const std::array uses{
-            RenderGraphStageUse{"privateShadow", RenderGraphResourceAccess::TextureTransferRead},
-            RenderGraphStageUse{"shadow", RenderGraphResourceAccess::TextureTransferWrite}};
-        const std::array stages{RenderGraphStage{"Publish shadow", uses, [&](CommandBuffer& stageCommands) -> Result<> {
-            if (auto commandResult = stageCommands.copyTexture({.source = shadow.texture, .destination = output.texture(),
-                .width = context.width(), .height = context.height(), .depth = 1}); !commandResult) { return commandResult; }
-            return {};
-        }}};
-        result = context.executeStages(stages, {}, imports);
-        if (!result) { return result; }
+        if (!shadow.wroteDirectOutput) {
+            // Keep SIGMA's private output for the next history copy; publish a graph-owned snapshot.
+            const std::array imports{RenderGraphTextureImport{"privateShadow", shadow.texture, shadow.shadow,
+                ResourceState::ShaderRead, ResourceState::ShaderRead}};
+            const std::array uses{
+                RenderGraphStageUse{"privateShadow", RenderGraphResourceAccess::TextureTransferRead},
+                RenderGraphStageUse{"shadow", RenderGraphResourceAccess::TextureTransferWrite}};
+            const std::array stages{RenderGraphStage{"Publish shadow", uses, [&](CommandBuffer& stageCommands) -> Result<> {
+                if (auto commandResult = stageCommands.copyTexture({.source = shadow.texture, .destination = output.texture(),
+                    .width = context.width(), .height = context.height(), .depth = 1}); !commandResult) { return commandResult; }
+                return {};
+            }}};
+            result = context.executeStages(stages, {}, imports);
+            if (!result) { return result; }
+        }
         profile.next("Publish shadow parameters");
         auto copyBatch = context.streamer()->beginCopyBatch();
         if (!copyBatch) { return std::unexpected(copyBatch.error()); }

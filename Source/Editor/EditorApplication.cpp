@@ -28,6 +28,7 @@
 #include <cstring>
 #include <format>
 #include <future>
+#include <iostream>
 #include <limits>
 #include <system_error>
 #include <unordered_map>
@@ -629,6 +630,200 @@ void applyNvproImNodesStyle()
 
 } // namespace editor_app_detail
 
+bool EditorApplication::renderSmokeSequence()
+{
+    smokeGpuStatsHistory_.clear();
+    uint32_t smokeFrameCount = 1;
+    if (const char* count = std::getenv("METALLIC_SMOKE_TEST_FRAMES")) {
+        smokeFrameCount = static_cast<uint32_t>(std::clamp(std::strtoul(count, nullptr, 10), 1ul, 256ul));
+    } else if (!smokeCleanSnapshotPath_.empty()) {
+        smokeFrameCount = 16u;
+    }
+    spdlog::info("[Smoke] Starting editor frame sequence");
+    for (uint32_t index = 0; index < smokeFrameCount; ++index) {
+        if (characterCaptureSession_) { viewportView_.setCaptureJitterSample(index); }
+        if (environmentFlagEnabled("METALLIC_SMOKE_TEST_OUTPUT_PROFILES") && index % 4 == 0) {
+            constexpr render::DisplayOutputMode profiles[] = {render::DisplayOutputMode::HDR_scRGB,
+                render::DisplayOutputMode::HDR10_PQ, render::DisplayOutputMode::SDR_sRGB};
+            requestedOutput_ = profiles[(index / 4) % 3];
+            swapchainOutOfDate_ = true;
+        }
+        METALLIC_TRACY_CPU_SCOPE("Editor Frame");
+        auto profileFrame = profiler_.beginFrame();
+        if (!waitForFrameSlotBeforeInput()) {
+            return false;
+        }
+        render::vulkan::StreamlineFrameBeginProfile frameBegin;
+        const render::vulkan::StreamlineFrameScope streamlineFrame(
+            ImGui::GetPlatformIO().Viewports.Size <= 1, &frameBegin);
+        if (frameBegin.sleepCalled) {
+            profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs, frameBegin.sleepBegin);
+        }
+        const render::profiling::NsightProfileRange frameMarker(
+            render::profiling::NsightDomain::Editor,
+            "Frame",
+            render::profiling::NsightCategory::Frame,
+            index);
+        {
+            auto profileScope = profiler_.scope("Poll Events");
+            pollEvents();
+        }
+        {
+            auto profileScope = profiler_.scope("Render Frame");
+            if (!renderFrame()) {
+                return false;
+            }
+        }
+    }
+    if (const char* capture = std::getenv("METALLIC_SMOKE_TEST_CAPTURE"); capture && *capture) {
+        if (!viewportPreviewValid_ || !exportSmokeMainViewport(capture)) {
+            spdlog::error("Smoke test could not capture the viewport to {}", capture);
+            return false;
+        }
+    }
+    if (!smokeCleanSnapshotPath_.empty()) {
+        std::string snapErr;
+        if (!viewportPreviewValid_ || !captureCleanViewportSnapshot(smokeCleanSnapshotPath_, snapErr)) {
+            spdlog::error("Smoke clean HD snapshot failed ({}): {}", smokeCleanSnapshotPath_.string(), snapErr);
+            return false;
+        }
+        spdlog::info("[Smoke] Captured clean HD viewport PNG to '{}' ({}x{})",
+            smokeCleanSnapshotPath_.string(), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
+    }
+    // Drain the previous shot even if it did not request a stats file. Otherwise
+    // its last in-flight queries would be attributed to the next request.
+    if (characterCaptureSession_ || !smokeGpuStatsJsonPath_.empty()) {
+        if (graphExecutor_ != nullptr && device_ != nullptr) {
+            if (auto idle = device_->waitIdle(); !idle) {
+                spdlog::error("[Smoke] GPU wait failed: {}", render::resultToString(idle));
+                return false;
+            }
+            auto tail = graphExecutor_->collectCompletedGpuExecutionStats();
+            if (!tail) {
+                spdlog::error("[Smoke] Failed to collect final GPU timestamps");
+                return false;
+            }
+            for (auto& stats : *tail) { smokeGpuStatsHistory_.push_back(std::move(stats)); }
+        }
+    }
+    if (!smokeGpuStatsJsonPath_.empty()) {
+        nlohmann::json out = nlohmann::json::object();
+        out["frameCount"] = smokeGpuStatsHistory_.size();
+        nlohmann::json frames = nlohmann::json::array();
+        for (const auto& st : smokeGpuStatsHistory_) {
+            nlohmann::json fj = nlohmann::json::object();
+            fj["executionId"] = st.executionId;
+            fj["gpuMilliseconds"] = st.gpuMilliseconds;
+            fj["cpuMilliseconds"] = st.cpuMilliseconds;
+            fj["gpuTimingAvailable"] = st.gpuTimingAvailable;
+            nlohmann::json nodes = nlohmann::json::array();
+            for (const auto& n : st.nodes) {
+                nlohmann::json nj = nlohmann::json::object();
+                nj["name"] = n.name;
+                nj["type"] = n.type;
+                nj["gpuMilliseconds"] = n.gpuMilliseconds;
+                nj["cpuMilliseconds"] = n.cpuMilliseconds;
+                nj["gpuTimingAvailable"] = n.gpuTimingAvailable;
+                nlohmann::json secs = nlohmann::json::array();
+                for (const auto& sc : n.sections) {
+                    if (!sc.cpuOnly && sc.gpuTimingAvailable) {
+                        secs.push_back({{"name", sc.name}, {"gpuMilliseconds", sc.gpuMilliseconds}});
+                    }
+                }
+                if (!secs.empty()) {
+                    nj["sections"] = std::move(secs);
+                }
+                nodes.push_back(std::move(nj));
+            }
+            fj["nodes"] = std::move(nodes);
+            frames.push_back(std::move(fj));
+        }
+        out["frames"] = std::move(frames);
+        std::error_code ec;
+        if (smokeGpuStatsJsonPath_.has_parent_path()) {
+            std::filesystem::create_directories(smokeGpuStatsJsonPath_.parent_path(), ec);
+        }
+        if (ec) {
+            spdlog::error("[Smoke] Cannot create stats directory: {}", ec.message());
+            return false;
+        }
+        std::ofstream ofs(smokeGpuStatsJsonPath_, std::ios::binary | std::ios::trunc);
+        if (!(ofs << out.dump(2)).flush()) {
+            spdlog::error("[Smoke] Failed to write GPU stats JSON to '{}'", smokeGpuStatsJsonPath_.string());
+            return false;
+        }
+        spdlog::info("[Smoke] Exported {} GPU stat frames to '{}'",
+            smokeGpuStatsHistory_.size(), smokeGpuStatsJsonPath_.string());
+    }
+    return true;
+}
+
+bool EditorApplication::runCharacterCaptureSession()
+{
+    // One local stdin writer owns the capture boundary. No network listener,
+    // directory scan or rendering while the producer is idle.
+    uint64_t sequence = 0;
+    bool passed = true;
+    spdlog::info("[LookDevSession] Ready for requests on stdin");
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        ++sequence;
+        const auto request = nlohmann::json::parse(line, nullptr, false);
+        const auto respond = [sequence](bool success, const std::string& error) {
+            const nlohmann::json reply{{"shot", sequence}, {"ok", success}, {"error", error}};
+            std::cout << "METALLIC_LOOKDEV " << reply.dump() << std::endl;
+        };
+        const auto pathField = [&](const char* key) {
+            return request.contains(key) && request.at(key).is_string() &&
+                !request.at(key).get_ref<const std::string&>().empty() &&
+                !request.at(key).get_ref<const std::string&>().contains('\0');
+        };
+        if (!request.is_object() || !pathField("snapshot") ||
+            (request.contains("gpuStats") && !pathField("gpuStats")) ||
+            (request.contains("preset") && !pathField("preset")) ||
+            (request.contains("reload") && !request.at("reload").is_boolean())) {
+            respond(false, "Expected snapshot, optional preset and gpuStats paths, and optional reload boolean");
+            passed = false;
+            continue;
+        }
+        smokeCleanSnapshotPath_ = request.at("snapshot").get<std::string>();
+        smokeGpuStatsJsonPath_ = request.value("gpuStats", std::string{});
+        if (smokeCleanSnapshotPath_.extension() != ".png" ||
+            (!smokeGpuStatsJsonPath_.empty() && !smokeGpuStatsJsonPath_.string().ends_with(".stats.json"))) {
+            respond(false, "Expected a .png snapshot and optional .stats.json report");
+            passed = false;
+            continue;
+        }
+
+        spdlog::info("[LookDevSession] Begin shot {} '{}'", sequence, smokeCleanSnapshotPath_.string());
+        auto changes = characterWatch_->poll(true);
+        auto preset = characterWatch_->preset();
+        if (request.contains("preset")) {
+            preset = request.at("preset").get<std::string>();
+            changes.preset = true;
+        }
+        changes.assets |= request.value("reload", false);
+        std::string error;
+        if (changes && !refreshCharacterAssets(preset, changes, error)) {
+            respond(false, error);
+            passed = false;
+            continue;
+        }
+
+        // Independent photos must never inherit the previous camera's history.
+        viewportView_.cameraCut();
+        historyResources_.invalidateAll();
+        viewportPreviewValid_ = false;
+        viewportPreviewNeedsRender_ = true;
+        if (!renderSmokeSequence()) {
+            respond(false, "Rendering or readback failed");
+            return false;
+        }
+        respond(true, {});
+    }
+    return passed && std::cin.eof();
+}
+
 int EditorApplication::run(
     bool smokeTest,
     bool waitForGraphicsDebugger,
@@ -893,124 +1088,17 @@ int EditorApplication::run(
             shutdown();
             return passed ? 0 : 1;
         }
+        if (characterCaptureSession_) {
+            const bool passed = runCharacterCaptureSession();
+            shutdown();
+            return passed ? 0 : 1;
+        }
         if (const char* statsJson = std::getenv("METALLIC_SMOKE_GPU_STATS_JSON"); statsJson && *statsJson) {
             smokeGpuStatsJsonPath_ = statsJson;
-            smokeGpuStatsHistory_.clear();
         }
-        uint32_t smokeFrameCount = 1;
-        if (const char* count = std::getenv("METALLIC_SMOKE_TEST_FRAMES")) {
-            smokeFrameCount = static_cast<uint32_t>(std::clamp(std::strtoul(count, nullptr, 10), 1ul, 256ul));
-        } else if (!smokeCleanSnapshotPath_.empty()) {
-            smokeFrameCount = 16u;
-        }
-        spdlog::info("[Smoke] Starting editor frame sequence");
-        for (uint32_t index = 0; index < smokeFrameCount; ++index) {
-            if (environmentFlagEnabled("METALLIC_SMOKE_TEST_OUTPUT_PROFILES") && index % 4 == 0) {
-                constexpr render::DisplayOutputMode profiles[] = {render::DisplayOutputMode::HDR_scRGB,
-                    render::DisplayOutputMode::HDR10_PQ, render::DisplayOutputMode::SDR_sRGB};
-                requestedOutput_ = profiles[(index / 4) % 3];
-                swapchainOutOfDate_ = true;
-            }
-            METALLIC_TRACY_CPU_SCOPE("Editor Frame");
-            auto profileFrame = profiler_.beginFrame();
-            if (!waitForFrameSlotBeforeInput()) {
-                shutdown();
-                return 1;
-            }
-            render::vulkan::StreamlineFrameBeginProfile frameBegin;
-            const render::vulkan::StreamlineFrameScope streamlineFrame(
-                ImGui::GetPlatformIO().Viewports.Size <= 1, &frameBegin);
-            if (frameBegin.sleepCalled) {
-                profiler_.addIdleSample("Reflex Frame Pacing", frameBegin.sleepMs, frameBegin.sleepBegin);
-            }
-            const render::profiling::NsightProfileRange frameMarker(
-                render::profiling::NsightDomain::Editor,
-                "Frame",
-                render::profiling::NsightCategory::Frame,
-                index);
-            {
-                auto profileScope = profiler_.scope("Poll Events");
-                pollEvents();
-            }
-            {
-                auto profileScope = profiler_.scope("Render Frame");
-                if (!renderFrame()) {
-                    shutdown();
-                    return 1;
-                }
-            }
-        }
-        if (const char* capture = std::getenv("METALLIC_SMOKE_TEST_CAPTURE"); capture && *capture) {
-            if (!viewportPreviewValid_ || !exportSmokeMainViewport(capture)) {
-                spdlog::error("Smoke test could not capture the viewport to {}", capture);
-                shutdown();
-                return 1;
-            }
-        }
-        if (!smokeCleanSnapshotPath_.empty()) {
-            std::string snapErr;
-            if (!viewportPreviewValid_ || !captureCleanViewportSnapshot(smokeCleanSnapshotPath_, snapErr)) {
-                spdlog::error("Smoke clean HD snapshot failed ({}): {}", smokeCleanSnapshotPath_.string(), snapErr);
-                shutdown();
-                return 1;
-            }
-            spdlog::info("[Smoke] Captured clean HD viewport PNG to '{}' ({}x{})",
-                smokeCleanSnapshotPath_.string(), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
-        }
-        if (!smokeGpuStatsJsonPath_.empty()) {
-            if (graphExecutor_ != nullptr && device_ != nullptr) {
-                (void)device_->waitIdle();
-                std::vector<render::RenderGraphExecutionStats> tailStats;
-                if (graphExecutor_->collectCompletedGpuExecutionStats().transform([&](auto v) { tailStats = std::move(v); })) {
-                    for (auto& s : tailStats) {
-                        smokeGpuStatsHistory_.push_back(std::move(s));
-                    }
-                }
-            }
-            nlohmann::json out = nlohmann::json::object();
-            out["frameCount"] = smokeGpuStatsHistory_.size();
-            nlohmann::json frames = nlohmann::json::array();
-            for (const auto& st : smokeGpuStatsHistory_) {
-                nlohmann::json fj = nlohmann::json::object();
-                fj["executionId"] = st.executionId;
-                fj["gpuMilliseconds"] = st.gpuMilliseconds;
-                fj["cpuMilliseconds"] = st.cpuMilliseconds;
-                fj["gpuTimingAvailable"] = st.gpuTimingAvailable;
-                nlohmann::json nodes = nlohmann::json::array();
-                for (const auto& n : st.nodes) {
-                    nlohmann::json nj = nlohmann::json::object();
-                    nj["name"] = n.name;
-                    nj["type"] = n.type;
-                    nj["gpuMilliseconds"] = n.gpuMilliseconds;
-                    nj["cpuMilliseconds"] = n.cpuMilliseconds;
-                    nj["gpuTimingAvailable"] = n.gpuTimingAvailable;
-                    nlohmann::json secs = nlohmann::json::array();
-                    for (const auto& sc : n.sections) {
-                        if (!sc.cpuOnly && sc.gpuTimingAvailable) {
-                            secs.push_back({{"name", sc.name}, {"gpuMilliseconds", sc.gpuMilliseconds}});
-                        }
-                    }
-                    if (!secs.empty()) {
-                        nj["sections"] = std::move(secs);
-                    }
-                    nodes.push_back(std::move(nj));
-                }
-                fj["nodes"] = std::move(nodes);
-                frames.push_back(std::move(fj));
-            }
-            out["frames"] = std::move(frames);
-            std::error_code ec;
-            if (smokeGpuStatsJsonPath_.has_parent_path()) {
-                std::filesystem::create_directories(smokeGpuStatsJsonPath_.parent_path(), ec);
-            }
-            std::ofstream ofs(smokeGpuStatsJsonPath_, std::ios::binary | std::ios::trunc);
-            if (ofs.good()) {
-                ofs << out.dump(2);
-                spdlog::info("[Smoke] Exported {} GPU stat frames to '{}'",
-                    smokeGpuStatsHistory_.size(), smokeGpuStatsJsonPath_.string());
-            } else {
-                spdlog::warn("[Smoke] Failed to write GPU stats JSON to '{}'", smokeGpuStatsJsonPath_.string());
-            }
+        if (!renderSmokeSequence()) {
+            shutdown();
+            return 1;
         }
         if (environmentFlagEnabled("METALLIC_SMOKE_TEST_STREAMLINE_DEBUG")) {
             const auto status = render::vulkan::streamlineDebugStatus();
@@ -1414,7 +1502,7 @@ bool EditorApplication::initialize()
     }
 
     SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-    const bool hiddenSmokeTest = gizmoSmokeInput_ ||
+    const bool hiddenSmokeTest = gizmoSmokeInput_ || characterCaptureSession_ ||
         (smokeTest_ && environmentFlagEnabled("METALLIC_SMOKE_TEST_HIDDEN"));
     if (!hiddenSmokeTest &&
         !environmentFlagEnabled("METALLIC_FULL_ROAM_HIDDEN") &&
@@ -2383,6 +2471,7 @@ void EditorApplication::drawDockspace()
     }
 
     pollSceneLoad();
+    if (characterWatch_ && !smokeTest_) { pollCharacterAssets(); }
 
     if (ImGui::BeginMenuBar()) {
         if (ImGui::BeginMenu("File")) {

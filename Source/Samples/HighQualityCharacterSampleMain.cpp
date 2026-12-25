@@ -130,6 +130,9 @@ void printUsage()
         "  --turntable                  Start M3.4 360-degree smooth turntable orbit on launch\n"
         "  --capture-camera-showcase <dir> Capture 3x3 M3.4 camera presets, lens compression & 360 turntable to <dir>\n"
         "  --lookdev-preset <path>      Load M3.5 LookDev JSON preset (.lookdev_preset.json) on launch or capture\n"
+        "  --watch-assets               Watch the preset and character assets. F5 also reloads the active scene\n"
+        "  --lookdev-session            Keep one hidden renderer for JSON lines on stdin until EOF. Each request\n"
+        "                               takes snapshot (*.png), optional preset, gpuStats (*.stats.json), reload (bool)\n"
         "  --dof-fstop <val>            Enable M3.5 Cinematic DoF at f-stop [1.0..22.0] (e.g. 1.4, 1.8, 2.8)\n"
         "  --dof-focus <m>              Enable M3.5 Cinematic DoF with manual focus distance in meters [0.05..50.0]\n"
         "  --capture-m35-showcase <dir> Capture M3.5 Cinematic DoF sweep, focus-pull & LookDev JSON round-trip to <dir>\n"
@@ -11361,6 +11364,8 @@ int main(int argc, char** argv)
     bool prebakeOzzIncludeAdditive = true;
     std::string prebakeOzzReportPath;
     std::string lookDevPresetPath;
+    bool watchAssets = false;
+    bool lookDevSession = false;
     bool explicitRigCliOverride = false;
     std::string snapshotSmokePath;
     std::string hairstyleOverride;
@@ -11427,6 +11432,14 @@ int main(int argc, char** argv)
         }
         if (argument == "--smoke-test") {
             smokeTest = true;
+            continue;
+        }
+        if (argument == "--watch-assets") {
+            watchAssets = true;
+            continue;
+        }
+        if (argument == "--lookdev-session") {
+            lookDevSession = true;
             continue;
         }
         if (argument == "--turntable") {
@@ -12447,6 +12460,11 @@ int main(int argc, char** argv)
     }
 
     std::optional<metallic::render::CharacterLookDevPreset> loadedLookDevPreset;
+    if (smokeTest && (lookDevSession || watchAssets)) {
+        spdlog::error("Use --lookdev-session for repeated captures, or --watch-assets for interactive preview. "
+                      "Single-shot smoke tests exit after rendering.");
+        return 1;
+    }
     if (!lookDevPresetPath.empty()) {
         std::string presetError;
         const std::filesystem::path resolvedPresetPath = resolveProjectPath(lookDevPresetPath);
@@ -12918,7 +12936,7 @@ int main(int argc, char** argv)
                 loadedLookDevPreset->dof.focusDistanceM = *dofFocusOverride;
             }
         }
-        app.setInitialLookDevPreset(std::move(*loadedLookDevPreset));
+        app.setInitialLookDevPreset(std::move(*loadedLookDevPreset), resolveProjectPath(lookDevPresetPath));
     } else {
         if (!hairstyleOverride.empty()) {
             const bool isMetricScene =
@@ -12957,11 +12975,12 @@ int main(int argc, char** argv)
             app.setInitialCharacterRigControls(rigControls);
         }
     }
+    if (watchAssets || lookDevSession) { app.enableCharacterAssetWatch(lookDevSession); }
     if (!snapshotSmokePath.empty()) {
         app.setSmokeCleanSnapshotPath(snapshotSmokePath);
     }
     return app.run(
-        smokeTest,
+        smokeTest || lookDevSession,
         waitForGraphicsDebugger,
         selectedSampleId.c_str(),
         useExplicitSceneOverride ? selectedScenePath.c_str() : nullptr,

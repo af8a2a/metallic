@@ -1,0 +1,56 @@
+{
+  "schema": "Metallic.CharacterLookDevPreset",
+  "schemaVersion": 1,
+  "name": "Gemini / Stage 25A / 52%",
+  "wardrobe": {
+    "outfitScenePath": "Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToonFit_52.metallic_scene.json"
+  },
+  "groom": {
+    "hairAppearance": {
+      "enabled": false,
+      "melanin": 0.42,
+      "melaninRedness": 0.02,
+      "dyeWeight": 1.0,
+      "dyeTint": [
+        0.135,
+        0.072,
+        0.335
+      ],
+      "longitudinalRoughness": 0.24,
+      "azimuthalRoughness": 0.28,
+      "cuticleAngleDegrees": 3.0,
+      "diffuseReflectionWeight": 0.032
+    }
+  },
+  "rig": {
+    "enabled": true,
+    "posePreset": "relaxed",
+    "animationClipPath": "Asset/Characters/Gemini/Animations/GeminiWalk.mcanim.bin",
+    "clipPlaying": false,
+    "clipLoop": true,
+    "clipAdditiveBreathing": false,
+    "clipFloorContactIk": false,
+    "legIkEnabled": false,
+    "breathingEnabled": false,
+    "idleMicroMotionEnabled": false,
+    "smpPhysicsEnabled": false,
+    "softBodyEnabled": false,
+    "autoBlinkEnabled": false,
+    "facialAnimationEnabled": false,
+    "headGazeFollowEnabled": false,
+    "dynamicWrinklesEnabled": false,
+    "eyeOpticsEnabled": true,
+    "eyeOpticsStrength": 0.62,
+    "tearLineWetnessEnabled": false,
+    "ozzFootLockEnabled": false,
+    "ozzFootAnkleAlignEnabled": false
+  },
+  "camera": {
+    "activePreset": "fullbody",
+    "orbitAzimuthOffsetDeg": -10,
+    "distanceScale": 1.033,
+    "targetHeightOffsetM": -0.003,
+    "focalLengthMm": 160,
+    "orbitElevationOffsetDeg": -2.5
+  }
+}

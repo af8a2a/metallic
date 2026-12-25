@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <json_fwd.hpp>
+#include <optional>
 
 namespace metallic::render {
 
@@ -93,6 +94,9 @@ public:
     // Raw previews have no temporal reconstruction to remove sample jitter.
     // Keep the user's temporal setting separate from this presentation policy.
     void setTemporalJitterSuppressed(bool suppressed) { temporalJitterSuppressed_ = suppressed; }
+    // Match subpixel samples across independent captures without rewinding
+    // frame IDs used by temporal resources, submissions and GPU profiling.
+    void setCaptureJitterSample(std::optional<uint32_t> sample) { captureJitterSample_ = sample; }
     void cameraCut() { ++cutSerial_; }
     uint32_t cutSerial() const { return cutSerial_; }
     uint64_t revision() const { return revision_; }
@@ -106,6 +110,7 @@ private:
     ViewCamera camera_;
     bool temporalJitter_ = false;
     bool temporalJitterSuppressed_ = false;
+    std::optional<uint32_t> captureJitterSample_;
     uint32_t cutSerial_ = 1;
     uint64_t revision_ = 1;
 };

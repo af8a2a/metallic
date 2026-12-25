@@ -928,6 +928,30 @@ RenderGraphResource* RenderGraphExecutionContext::output(std::string_view fieldN
     return iter == bindings_.end() ? nullptr : iter->resource;
 }
 
+bool RenderGraphExecutionContext::isOutputConsumed(std::string_view fieldName) const
+{
+    const auto iter = std::find_if(
+        bindings_.begin(),
+        bindings_.end(),
+        [fieldName](const Binding& binding) {
+            return binding.visibility == RenderGraphFieldVisibility::Output &&
+                binding.fieldName == fieldName;
+        });
+    return iter != bindings_.end() && iter->outputConsumed;
+}
+
+bool RenderGraphExecutionContext::isOutputPassThrough(std::string_view fieldName) const
+{
+    const auto iter = std::find_if(
+        bindings_.begin(),
+        bindings_.end(),
+        [fieldName](const Binding& binding) {
+            return binding.visibility == RenderGraphFieldVisibility::Output &&
+                binding.fieldName == fieldName;
+        });
+    return iter != bindings_.end() && iter->passThrough;
+}
+
 TextureHandle RenderGraphExecutionContext::texture(std::string_view fieldName) const
 {
     RenderGraphResource* found = resource(fieldName);

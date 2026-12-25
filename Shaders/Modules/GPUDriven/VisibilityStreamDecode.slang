@@ -203,23 +203,43 @@ public bool decodeStreamCommittedTriangleAtPage(uint pageIndex, uint clusterInde
 public bool decodeStreamTriangle(uint index, uint triangle, StructuredBuffer<CompactStreamVisibleRecord> records,
     StructuredBuffer<StreamActiveGroup> groups, StructuredBuffer<uint> pages,
     StructuredBuffer<uint2> pageTable, uint pageWordCount, out VisibleClusterRecord record,
+    out StreamActiveGroup activeGroup, out float3 a, out float3 b, out float3 c,
+    out StreamTriangleDecodeContext context, bool trusted = false)
+{
+    record = (VisibleClusterRecord)0; activeGroup = (StreamActiveGroup)0; a = b = c = float3(0);
+    context = (StreamTriangleDecodeContext)0;
+    if (!trusted) {
+        uint recordCount, recordStride;
+        records.GetDimensions(recordCount, recordStride);
+        if (index >= recordCount) { return false; }
+    }
+    record = unpackStreamVisibleRecord(records[index]);
+    if (!trusted) {
+        uint count, stride;
+        groups.GetDimensions(count, stride);
+        // Cleared packed records decode to dataIndex == 0xffffffffu.
+        if (record.dataIndex >= count) { return false; }
+    } else if (record.dataIndex == 0xffffffffu) {
+        return false;
+    }
+    activeGroup = groups[record.dataIndex];
+    record.instanceIndex = activeGroup.gpuSceneInstanceIndex;
+    if (record.clusterIndex >= activeGroup.clusterCount ||
+        record.instanceIndex == 0xffffffffu) { return false; }
+    if (trusted) {
+        return decodeStreamCommittedTriangleAtPage(activeGroup.pageIndex, record.clusterIndex, triangle, pages, pageTable, a, b, c, context);
+    }
+    return decodeStreamTriangleAtPage(activeGroup.pageIndex, record.clusterIndex, triangle, pages, pageTable, pageWordCount, a, b, c, context);
+}
+
+public bool decodeStreamTriangle(uint index, uint triangle, StructuredBuffer<CompactStreamVisibleRecord> records,
+    StructuredBuffer<StreamActiveGroup> groups, StructuredBuffer<uint> pages,
+    StructuredBuffer<uint2> pageTable, uint pageWordCount, out VisibleClusterRecord record,
     out float3 a, out float3 b, out float3 c, out StreamTriangleDecodeContext context)
 {
-    record = (VisibleClusterRecord)0; a = b = c = float3(0);
-    context = (StreamTriangleDecodeContext)0;
-    uint recordCount, recordStride;
-    records.GetDimensions(recordCount, recordStride);
-    if (index >= recordCount) { return false; }
-    record = unpackStreamVisibleRecord(records[index]);
-    uint count, stride;
-    groups.GetDimensions(count, stride);
-    // Cleared packed records decode to dataIndex == 0xffffffffu.
-    if (record.dataIndex >= count) { return false; }
-    StreamActiveGroup group = groups[record.dataIndex];
-    record.instanceIndex = group.gpuSceneInstanceIndex;
-    if (record.clusterIndex >= group.clusterCount ||
-        record.instanceIndex == 0xffffffffu) { return false; }
-    return decodeStreamTriangleAtPage(group.pageIndex, record.clusterIndex, triangle, pages, pageTable, pageWordCount, a, b, c, context);
+    StreamActiveGroup activeGroup;
+    return decodeStreamTriangle(index, triangle, records, groups, pages, pageTable, pageWordCount,
+        record, activeGroup, a, b, c, context, false);
 }
 
 public bool decodeStreamTriangle(uint index, uint triangle, StructuredBuffer<CompactStreamVisibleRecord> records,

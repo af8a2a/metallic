@@ -78,6 +78,22 @@ public void recordTextureDemand(RWStructuredBuffer<uint> demandMip, RWStructured
         }
     }
 #endif
+#elif defined(METALLIC_REALTIME_DEFERRED) && METALLIC_REALTIME_DEFERRED && defined(METALLIC_DEFERRED_FAST_PATH) && METALLIC_DEFERRED_FAST_PATH
+    uint firstTex = WaveReadLaneFirst(textureIndex);
+    uint activeMask = WaveActiveBallot(true).x;
+    if (WaveActiveBallot(textureIndex == firstTex).x == activeMask) {
+        uint minMip = WaveActiveMin(wantedMip);
+        uint hits = countbits(activeMask);
+        if (WaveIsFirstLane()) {
+            uint ignored;
+            InterlockedMin(demandMip[firstTex], minMip, ignored);
+            InterlockedAdd(demandHits[firstTex], hits, ignored);
+        }
+        return;
+    }
+    uint ignored;
+    InterlockedMin(demandMip[textureIndex], wantedMip, ignored);
+    InterlockedAdd(demandHits[textureIndex], 1u, ignored);
 #else
     uint ignored;
     InterlockedMin(demandMip[textureIndex], wantedMip, ignored);

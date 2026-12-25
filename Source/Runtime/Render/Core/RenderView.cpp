@@ -223,8 +223,9 @@ ViewConstants RenderView::constants(uint64_t frameIndex, uint32_t renderWidth, u
             while (index != 0) { value += float(index % base) * scale; index /= base; scale /= float(base); }
             return value;
         };
-        view.jitter[0] = radicalInverse(frameIndex % 1024u + 1u, 2) - 0.5f;
-        view.jitter[1] = radicalInverse(frameIndex % 1024u + 1u, 3) - 0.5f;
+        const uint32_t sample = captureJitterSample_.value_or(static_cast<uint32_t>(frameIndex)) % 1024u + 1u;
+        view.jitter[0] = radicalInverse(sample, 2) - 0.5f;
+        view.jitter[1] = radicalInverse(sample, 3) - 0.5f;
     }
     view.frame[1] = previous != nullptr && previous->frame[0] + 1 == view.frame[0] &&
         previous->frame[2] == view.frame[2] && previous->frame[3] == cutSerial_ &&
