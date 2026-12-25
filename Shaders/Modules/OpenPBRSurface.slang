@@ -40,6 +40,10 @@ import SlabClosure;
 #define METALLIC_DEFERRED_TERRAIN_ONLY 0
 #endif
 
+#ifndef METALLIC_DEFERRED_NO_TERRAIN_LAYERS
+#define METALLIC_DEFERRED_NO_TERRAIN_LAYERS 0
+#endif
+
 #ifndef METALLIC_PROGRAM_HAS_COAT
 #if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
 #define METALLIC_PROGRAM_HAS_COAT 1
@@ -602,17 +606,26 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     float4 specularColorSample = float4(1.0);
 #if !METALLIC_DEFERRED_TERRAIN_ONLY
     if (source.hasTextures(sampler)) {
+        bool mrSampled = false;
 #if METALLIC_DEFERRED_FAST_PATH && METALLIC_TERRAIN_VT
         if (!terrain.enabled) {
             baseColorSampled = source.trySampleTexture(material.baseColorTexture, context.texCoord0, sampler, baseColorSample);
-            source.trySampleTexture(material.metallicRoughnessTexture, context.texCoord0, sampler, metallicRoughnessSample);
+            mrSampled = source.trySampleTexture(material.metallicRoughnessTexture, context.texCoord0, sampler, metallicRoughnessSample);
         }
 #else
         baseColorSampled = source.trySampleTexture(material.baseColorTexture, context.texCoord0, sampler, baseColorSample);
-        source.trySampleTexture(material.metallicRoughnessTexture, context.texCoord0, sampler, metallicRoughnessSample);
+        mrSampled = source.trySampleTexture(material.metallicRoughnessTexture, context.texCoord0, sampler, metallicRoughnessSample);
 #endif
         emissiveSampled = source.trySampleTexture(material.emissiveTexture, context.texCoord0, sampler, emissiveSample);
-        source.trySampleTexture(material.occlusionTexture, context.texCoord0, sampler, occlusionSample);
+        bool reuseOcclusionFromMR = mrSampled &&
+            (material.occlusionTexture.textureIndex == material.metallicRoughnessTexture.textureIndex) &&
+            all(material.occlusionTexture.transform0 == material.metallicRoughnessTexture.transform0) &&
+            all(material.occlusionTexture.transform1 == material.metallicRoughnessTexture.transform1);
+        if (reuseOcclusionFromMR) {
+            occlusionSample = metallicRoughnessSample;
+        } else {
+            source.trySampleTexture(material.occlusionTexture, context.texCoord0, sampler, occlusionSample);
+        }
         if (!opaquePrimary) {
             source.trySampleTexture(material.transmissionTexture, context.texCoord0, sampler, transmissionSample);
         }
@@ -985,6 +998,11 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
 #endif
         const bool terrainLayersEnabled = true;
 #else
+#if METALLIC_DEFERRED_NO_TERRAIN_LAYERS
+        const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(sampler), deterministicMip0);
+        const bool terrainLayersEnabled = false;
+        const bool terrainVTEnabled = false;
+#else
         const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(sampler), deterministicMip0);
         const bool terrainLayersEnabled = material.terrainLayerOffset != 0u
 #if !METALLIC_DEFERRED_FAST_PATH
@@ -999,6 +1017,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
             ;
 #else
         const bool terrainVTEnabled = false;
+#endif
 #endif
 #endif
 #endif

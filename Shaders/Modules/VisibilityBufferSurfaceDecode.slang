@@ -14,11 +14,21 @@ using Metallic.VisibilityView;
 #ifndef METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
 #define METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION 0
 #endif
+#ifndef METALLIC_DEFERRED_FAST_PATH
+#define METALLIC_DEFERRED_FAST_PATH 0
+#endif
+#ifndef METALLIC_DEFERRED_VOXEL_ONLY
+#define METALLIC_DEFERRED_VOXEL_ONLY 0
+#endif
+#ifndef METALLIC_DEFERRED_TRIANGLE_ONLY
+#define METALLIC_DEFERRED_TRIANGLE_ONLY 0
+#endif
 
 namespace Metallic.VisibilitySurface
 {
 
 #define gVisDecodeVisibility resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<uint>>>(kSceneVisibilityOffset))
+#define gVisDecodeVisibilityDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneVisibilityDepthOffset))
 #define gVisDecodeRasterInstances resolveBuffer<StructuredBuffer<GPUDrivenPreviewInstance>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRasterInstancesOffset))
 #define gVisDecodeRasterMaterials resolveBuffer<StructuredBuffer<GPUDrivenPreviewMaterial>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneRasterMaterialsOffset))
 #define gVisDecodeStreamRecords resolveBuffer<StructuredBuffer<CompactStreamVisibleRecord>>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamRecordsOffset))
@@ -64,84 +74,107 @@ float rasterHandedness(GPUDrivenPreviewInstance instance)
     return dot(instance.world0.xyz, cross(instance.world1.xyz, instance.world2.xyz)) < 0.0 ? -1.0 : 1.0;
 }
 
-#if METALLIC_REALTIME_DEFERRED
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_TRIANGLE_ONLY
 bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
-    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend)
+    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth)
 {
     hit = (HitInfo)0;
     previousPosition = 0.0f;
     isAlphaBlend = false;
+    outDeviceDepth = -1.0f;
 
     let vbHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelVisibleBricksOffset);
     let clustersHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelClustersOffset);
     let bricksHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelBricksOffset);
     let attrsHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamVoxelAttributesOffset);
+#if !METALLIC_DEFERRED_FAST_PATH
     if (vbHandle.index == 0xffffffffu || clustersHandle.index == 0xffffffffu ||
         bricksHandle.index == 0xffffffffu || attrsHandle.index == 0xffffffffu) {
         return false;
     }
+#endif
 
     uint vbIdx = streamVoxelVisibleBrickIndex(recordIndex);
     uint voxelLocalIndex = triangleIndex & 63u;
     let visibleBricks = resolveBuffer<StructuredBuffer<StreamVoxelVisibleBrick>>(vbHandle);
+#if !METALLIC_DEFERRED_FAST_PATH
     uint vbCount, vbStride;
     visibleBricks.GetDimensions(vbCount, vbStride);
     if (vbIdx >= vbCount) { return false; }
+#endif
     StreamVoxelVisibleBrick vb = visibleBricks[vbIdx];
 
     let clusters = resolveBuffer<StructuredBuffer<StreamVoxelCluster>>(clustersHandle);
+#if !METALLIC_DEFERRED_FAST_PATH
     uint clusterCount, clusterStride;
     clusters.GetDimensions(clusterCount, clusterStride);
     if (vb.clusterIndex >= clusterCount) { return false; }
+#endif
     StreamVoxelCluster cluster = clusters[vb.clusterIndex];
 
     let bricks = resolveBuffer<StructuredBuffer<StreamVoxelBrick>>(bricksHandle);
+#if !METALLIC_DEFERRED_FAST_PATH
     uint brickCount, brickStride;
     bricks.GetDimensions(brickCount, brickStride);
     if (vb.brickIndex >= brickCount) { return false; }
+#endif
     DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[vb.brickIndex]);
 
     bool isDynamicProxy = (vb.voxelInstanceIndex & kStreamVoxelDynamicInstBit) != 0u;
     uint rawInstIdx = vb.voxelInstanceIndex & ~kStreamVoxelDynamicInstBit;
     let instHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(
         isDynamicProxy ? kSceneStreamVoxelDynamicInstancesOffset : kSceneStreamVoxelInstancesOffset);
+#if !METALLIC_DEFERRED_FAST_PATH
     if (instHandle.index == 0xffffffffu) { return false; }
+#endif
     let instances = resolveBuffer<StructuredBuffer<StreamVoxelInstance>>(instHandle);
+#if !METALLIC_DEFERRED_FAST_PATH
     uint instCount, instStride;
     instances.GetDimensions(instCount, instStride);
     if (rawInstIdx >= instCount) { return false; }
+#endif
     StreamVoxelInstance inst = instances[rawInstIdx];
-
-    uint vx = voxelLocalIndex & 3u;
-    uint vy = (voxelLocalIndex >> 2u) & 3u;
-    uint vz = (voxelLocalIndex >> 4u) & 3u;
-    float3 localPos = (float3(brick.startPos) + float3(float(vx) + 0.5, float(vy) + 0.5, float(vz) + 0.5)) * cluster.voxelSize;
 
     float3 cw0 = float3(inst.currWorld0[0], inst.currWorld0[1], inst.currWorld0[2]);
     float3 cw1 = float3(inst.currWorld1[0], inst.currWorld1[1], inst.currWorld1[2]);
     float3 cw2 = float3(inst.currWorld2[0], inst.currWorld2[1], inst.currWorld2[2]);
     float3 cw3 = float3(inst.currWorld3[0], inst.currWorld3[1], inst.currWorld3[2]);
-    float3 pw0 = float3(inst.prevWorld0[0], inst.prevWorld0[1], inst.prevWorld0[2]);
-    float3 pw1 = float3(inst.prevWorld1[0], inst.prevWorld1[1], inst.prevWorld1[2]);
-    float3 pw2 = float3(inst.prevWorld2[0], inst.prevWorld2[1], inst.prevWorld2[2]);
-    float3 pw3 = float3(inst.prevWorld3[0], inst.prevWorld3[1], inst.prevWorld3[2]);
 
-    float3 currWorldCenter = cw0 * localPos.x + cw1 * localPos.y + cw2 * localPos.z + cw3;
-    float3 prevWorldCenter = pw0 * localPos.x + pw1 * localPos.y + pw2 * localPos.z + pw3;
-
-    hit.t = max(rasterRayDistance(pixel, ray, sceneView()), 0.0);
+    outDeviceDepth = gVisDecodeVisibilityDepth.Load(int3(pixel, 0));
+    hit.t = max(rasterRayDistanceFromDepth(outDeviceDepth, ray, sceneView()), 0.0);
     hit.position = ray.origin + ray.direction * hit.t;
-    previousPosition = hit.position + (prevWorldCenter - currWorldCenter);
+    previousPosition = hit.position;
+
+    uint vx = voxelLocalIndex & 3u;
+    uint vy = (voxelLocalIndex >> 2u) & 3u;
+    uint vz = (voxelLocalIndex >> 4u) & 3u;
+    const bool needPreviousPosition = ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) ||
+        (METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION != 0);
+    if (needPreviousPosition) {
+        float3 pw0 = float3(inst.prevWorld0[0], inst.prevWorld0[1], inst.prevWorld0[2]);
+        float3 pw1 = float3(inst.prevWorld1[0], inst.prevWorld1[1], inst.prevWorld1[2]);
+        float3 pw2 = float3(inst.prevWorld2[0], inst.prevWorld2[1], inst.prevWorld2[2]);
+        float3 pw3 = float3(inst.prevWorld3[0], inst.prevWorld3[1], inst.prevWorld3[2]);
+        if (any(pw0 != cw0) || any(pw1 != cw1) || any(pw2 != cw2) || any(pw3 != cw3)) {
+            float3 localPos = (float3(brick.startPos) + float3(float(vx) + 0.5, float(vy) + 0.5, float(vz) + 0.5)) * cluster.voxelSize;
+            float3 currWorldCenter = cw0 * localPos.x + cw1 * localPos.y + cw2 * localPos.z + cw3;
+            float3 prevWorldCenter = pw0 * localPos.x + pw1 * localPos.y + pw2 * localPos.z + pw3;
+            previousPosition = hit.position + (prevWorldCenter - currWorldCenter);
+        }
+    }
 
     float3 localNormal = float3(0.0, 1.0, 0.0);
     float2 voxelUV = float2(0.5, 0.5);
     uint attrMat = kStreamVoxelInvalidIndex;
     uint attrMeta = 0xffffu;
     let attributes = resolveBuffer<StructuredBuffer<StreamVoxelAttribute>>(attrsHandle);
+    uint attrIdx = cluster.attrBaseOffset + brick.vertOffset + streamVoxelPrefixSum64(brick.reverseBrickBits, voxelLocalIndex);
+#if !METALLIC_DEFERRED_FAST_PATH
     uint attrCount, attrStride;
     attributes.GetDimensions(attrCount, attrStride);
-    uint attrIdx = cluster.attrBaseOffset + brick.vertOffset + streamVoxelPrefixSum64(brick.reverseBrickBits, voxelLocalIndex);
-    if (attrIdx < attrCount) {
+    if (attrIdx < attrCount)
+#endif
+    {
         StreamVoxelAttribute attr = attributes[attrIdx];
         localNormal = streamVoxelUnpackNormal(attr.packedNormal);
         voxelUV = streamVoxelUnpackUV(attr.packedUV);
@@ -197,27 +230,39 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
 #endif
 
 public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
-    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, bool allowDomain = true, bool clampBarycentrics = false)
+    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth,
+    bool allowDomain = true, bool clampBarycentrics = false)
 {
     hit = (HitInfo)0;
     previousPosition = 0.0f;
     isAlphaBlend = false;
-#if METALLIC_REALTIME_DEFERRED
+    outDeviceDepth = -1.0f;
+#if METALLIC_REALTIME_DEFERRED && METALLIC_DEFERRED_VOXEL_ONLY
+    return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, outDeviceDepth);
+#else
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_TRIANGLE_ONLY
     if (isStreamVoxelRecord(recordIndex)) {
-        return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend);
+        return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, outDeviceDepth);
     }
 #endif
     VisibleClusterRecord record;
+    StreamActiveGroup activeGroup;
     float3 a, b, c;
     StreamTriangleDecodeContext decodeContext;
     let streamPages = gVisDecodeStreamPages;
+#if METALLIC_DEFERRED_FAST_PATH
     if (!decodeStreamTriangle(recordIndex, triangleIndex, gVisDecodeStreamRecords, gVisDecodeStreamGroups,
-        streamPages, gVisDecodeStreamPageTable, streamPageWordCount(resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageCountOffset))), record, a, b, c, decodeContext)) { return false; }
-    GPUDrivenPreviewInstance instance = gVisDecodeRasterInstances[record.instanceIndex];
-    isAlphaBlend = (instance.identity.w & kInstanceAlphaBlend) != 0u;
-    StreamActiveGroup activeGroup = gVisDecodeStreamGroups[record.dataIndex];
+        streamPages, gVisDecodeStreamPageTable, 0u, record, activeGroup, a, b, c, decodeContext, true)) { return false; }
+#else
+    if (!decodeStreamTriangle(recordIndex, triangleIndex, gVisDecodeStreamRecords, gVisDecodeStreamGroups,
+        streamPages, gVisDecodeStreamPageTable, streamPageWordCount(resolveBuffer<ByteAddressBuffer>(getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneStreamPageCountOffset))), record, activeGroup, a, b, c, decodeContext, false)) { return false; }
+#endif
     bool isAssemblyPart = (activeGroup.flags & kStreamAssemblyGroupFlagPart) != 0u;
+    const bool needPreviousPosition = ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) ||
+        (METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION != 0);
+    GPUDrivenPreviewInstance instance = (GPUDrivenPreviewInstance)0;
     if (isAssemblyPart) {
+        instance.identity = gVisDecodeRasterInstances[record.instanceIndex].identity;
         instance.world0 = activeGroup.world0;
         instance.world1 = activeGroup.world1;
         instance.world2 = activeGroup.world2;
@@ -227,7 +272,7 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         instance.previousWorld2 = activeGroup.world2;
         instance.previousWorld3 = activeGroup.world3;
 #if METALLIC_REALTIME_DEFERRED
-        if (activeGroup.padding1 != kStreamAssemblyInvalidIndex) {
+        if (needPreviousPosition && activeGroup.padding1 != kStreamAssemblyInvalidIndex) {
             let asmTransformsHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamAssemblyTransformsOffset);
             if (asmTransformsHandle.index != 0xffffffffu) {
                 let asmTransforms = resolveBuffer<StructuredBuffer<StreamAssemblyRuntimeTransform>>(asmTransformsHandle);
@@ -243,13 +288,16 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
             }
         }
 #endif
+    } else {
+        instance = gVisDecodeRasterInstances[record.instanceIndex];
     }
+    isAlphaBlend = (instance.identity.w & kInstanceAlphaBlend) != 0u;
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
     float3 restA = a;
     float3 restB = b;
     float3 restC = c;
     uint skinPageIndex = 0u;
     bool isPipeNativeSkinned = false;
-#if METALLIC_REALTIME_DEFERRED
     StreamSkinningHandles skinHandles;
     skinHandles.instancesBuffer = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamSkinInstancesOffset).index;
     skinHandles.bonesBuffer = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamSkinBonesOffset).index;
@@ -270,7 +318,12 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     float3 ac = c - a;
     float3 localNormal = safeTriangleNormal(ab, ac, float3(0, 1, 0));
     float3 p = rasterWorldPosition(instance, a);
-    hit.geometryNormal = rasterWorldNormal(instance, localNormal);
+    float3 cofactor0 = cross(instance.world1.xyz, instance.world2.xyz);
+    float3 cofactor1 = cross(instance.world2.xyz, instance.world0.xyz);
+    float3 cofactor2 = cross(instance.world0.xyz, instance.world1.xyz);
+    float worldDetSign = dot(instance.world0.xyz, cofactor0) < 0.0 ? -1.0 : 1.0;
+    hit.geometryNormal = Metallic::safeNormalize(
+        (cofactor0 * localNormal.x + cofactor1 * localNormal.y + cofactor2 * localNormal.z) * worldDetSign, localNormal);
 
     float3 e0 = rasterWorldVector(instance, ab);
     float3 e1 = rasterWorldVector(instance, ac);
@@ -278,12 +331,25 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     float area = dot(crossEdges, crossEdges);
     if (area < 1e-20) { return false; }
 
+#if METALLIC_DEFERRED_FAST_PATH
+    const bool hasDomain = false;
+    float3 bary;
+    {
+        float denominator = dot(ray.direction, hit.geometryNormal);
+        if (abs(denominator) < 1e-8) { return false; }
+        hit.t = dot(p - ray.origin, hit.geometryNormal) / denominator;
+        hit.position = ray.origin + ray.direction * hit.t;
+        float2 yz = float2(dot(cross(hit.position - p, e1), crossEdges), dot(cross(e0, hit.position - p), crossEdges)) / area;
+        bary = float3(1.0 - yz.x - yz.y, yz);
+    }
+#else
     bool hasDomain = allowDomain && ((gVisDecodeRasterFrameInfo.Load(96) & 1u) != 0u);
     float3 bary;
     float4 domain = float4(-1, -1, 0, 0);
     if (hasDomain) {
         domain = gVisDecodeRasterDomain.Load(int3(pixel, 0));
-        hit.t = rasterRayDistance(pixel, ray, sceneView());
+        outDeviceDepth = gVisDecodeVisibilityDepth.Load(int3(pixel, 0));
+        hit.t = rasterRayDistanceFromDepth(outDeviceDepth, ray, sceneView());
         hit.position = ray.origin + ray.direction * hit.t;
         hit.geometryNormal = domainNormal(domain.w);
         // The displaced triangle supplies the shading frame in place of base-mesh normals.
@@ -310,48 +376,75 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
             }
         }
     }
+#endif
 
     // Compute accurate previous-frame world position for both rigid-transform motion
     // and GPU-skinned per-vertex deformation, preserving raster depth/jitter when static.
-    float3 localPosition = a * bary.x + b * bary.y + c * bary.z;
-    float3 prevLocalPosition = localPosition;
-#if METALLIC_REALTIME_DEFERRED
-    if (isPipeNativeSkinned) {
-        float3 pa = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.x, true, restA);
-        float3 pb = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.y, true, restB);
-        float3 pc = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.z, true, restC);
-        prevLocalPosition = pa * bary.x + pb * bary.y + pc * bary.z;
-    } else {
-        let prevTableHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamPrevPageTableOffset);
-        let prevPosHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamPrevPositionsOffset);
-        if (prevTableHandle.index != 0xffffffffu && prevPosHandle.index != 0xffffffffu) {
-            uint pageIndex = gVisDecodeStreamGroups[record.dataIndex].pageIndex;
-            let prevPageTable = resolveBuffer<StructuredBuffer<uint>>(prevTableHandle);
-            uint prevTableCount, prevTableStride;
-            prevPageTable.GetDimensions(prevTableCount, prevTableStride);
-            if (pageIndex < prevTableCount) {
-                uint prevBase = prevPageTable[pageIndex];
-                if (prevBase != 0xffffffffu) {
-                    let prevPositions = resolveBuffer<StructuredBuffer<float4>>(prevPosHandle);
-                    float3 pa = prevPositions[prevBase + decodeContext.vertices.x].xyz;
-                    float3 pb = prevPositions[prevBase + decodeContext.vertices.y].xyz;
-                    float3 pc = prevPositions[prevBase + decodeContext.vertices.z].xyz;
-                    prevLocalPosition = pa * bary.x + pb * bary.y + pc * bary.z;
+    previousPosition = hit.position;
+    if (needPreviousPosition) {
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
+        float3 localPosition = a * bary.x + b * bary.y + c * bary.z;
+        float3 prevLocalPosition = localPosition;
+        bool hasLocalMotion = false;
+        if (isPipeNativeSkinned) {
+            float3 pa = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.x, true, restA);
+            float3 pb = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.y, true, restB);
+            float3 pc = deformStreamLocalPosition(skinHandles, skinHeader, skinPageIndex, decodeContext.vertices.z, true, restC);
+            prevLocalPosition = pa * bary.x + pb * bary.y + pc * bary.z;
+            hasLocalMotion = true;
+        } else {
+            let prevTableHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamPrevPageTableOffset);
+            let prevPosHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<ByteAddressBuffer>>(kSceneStreamPrevPositionsOffset);
+            if (prevTableHandle.index != 0xffffffffu && prevPosHandle.index != 0xffffffffu) {
+                uint pageIndex = activeGroup.pageIndex;
+                let prevPageTable = resolveBuffer<StructuredBuffer<uint>>(prevTableHandle);
+                uint prevTableCount, prevTableStride;
+                prevPageTable.GetDimensions(prevTableCount, prevTableStride);
+                if (pageIndex < prevTableCount) {
+                    uint prevBase = prevPageTable[pageIndex];
+                    if (prevBase != 0xffffffffu) {
+                        let prevPositions = resolveBuffer<StructuredBuffer<float4>>(prevPosHandle);
+                        float3 pa = prevPositions[prevBase + decodeContext.vertices.x].xyz;
+                        float3 pb = prevPositions[prevBase + decodeContext.vertices.y].xyz;
+                        float3 pc = prevPositions[prevBase + decodeContext.vertices.z].xyz;
+                        prevLocalPosition = pa * bary.x + pb * bary.y + pc * bary.z;
+                        hasLocalMotion = true;
+                    }
                 }
             }
         }
-    }
+        bool hasWorldMotion = any(instance.previousWorld0.xyz != instance.world0.xyz) ||
+            any(instance.previousWorld1.xyz != instance.world1.xyz) ||
+            any(instance.previousWorld2.xyz != instance.world2.xyz) ||
+            any(instance.previousWorld3.xyz != instance.world3.xyz);
+        if (hasLocalMotion || hasWorldMotion) {
+            float3 currWorldFromLocal = rasterWorldPosition(instance, localPosition);
+            float3 prevWorldFromLocal =
+                instance.previousWorld0.xyz * prevLocalPosition.x +
+                instance.previousWorld1.xyz * prevLocalPosition.y +
+                instance.previousWorld2.xyz * prevLocalPosition.z +
+                instance.previousWorld3.xyz;
+            previousPosition = hit.position + (prevWorldFromLocal - currWorldFromLocal);
+        }
+#else
+        if (any(instance.previousWorld0.xyz != instance.world0.xyz) ||
+            any(instance.previousWorld1.xyz != instance.world1.xyz) ||
+            any(instance.previousWorld2.xyz != instance.world2.xyz) ||
+            any(instance.previousWorld3.xyz != instance.world3.xyz)) {
+            float3 localPosition = a * bary.x + b * bary.y + c * bary.z;
+            float3 currWorldFromLocal = rasterWorldPosition(instance, localPosition);
+            float3 prevWorldFromLocal =
+                instance.previousWorld0.xyz * localPosition.x +
+                instance.previousWorld1.xyz * localPosition.y +
+                instance.previousWorld2.xyz * localPosition.z +
+                instance.previousWorld3.xyz;
+            previousPosition = hit.position + (prevWorldFromLocal - currWorldFromLocal);
+        }
 #endif
-    float3 currWorldFromLocal = rasterWorldPosition(instance, localPosition);
-    float3 prevWorldFromLocal =
-        instance.previousWorld0.xyz * prevLocalPosition.x +
-        instance.previousWorld1.xyz * prevLocalPosition.y +
-        instance.previousWorld2.xyz * prevLocalPosition.z +
-        instance.previousWorld3.xyz;
-    previousPosition = hit.position + (prevWorldFromLocal - currWorldFromLocal);
+    }
     float3 normals[3]; float2 uv[3]; float4 tangents[3];
     uint attributes = decodeStreamAttributes(streamPages, decodeContext, normals, uv, tangents, !hasDomain);
-#if METALLIC_REALTIME_DEFERRED
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
     if (isPipeNativeSkinned && !hasDomain) {
         float3 ignoredPos;
         float3 defN, defT;
@@ -399,14 +492,19 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     }
 #endif
     if (!hasDomain) {
-        hit.normal = rasterWorldNormal(instance,
-            Metallic::safeNormalize(normals[0] * bary.x + normals[1] * bary.y + normals[2] * bary.z, localNormal));
+        float3 interpNormal = Metallic::safeNormalize(normals[0] * bary.x + normals[1] * bary.y + normals[2] * bary.z, localNormal);
+        hit.normal = Metallic::safeNormalize(
+            (cofactor0 * interpNormal.x + cofactor1 * interpNormal.y + cofactor2 * interpNormal.z) * worldDetSign, interpNormal);
     }
     hit.texcoord = uv[0] * bary.x + uv[1] * bary.y + uv[2] * bary.z;
     float2 du = uv[1] - uv[0], dv = uv[2] - uv[0];
     float det = du.x * dv.y - du.y * dv.x;
     float uvArea = abs(det);
+#if METALLIC_DEFERRED_FAST_PATH
+    hit.rayConeLodConstant = uvArea > 1e-7 ? 0.5 * log2(uvArea / sqrt(area)) : 0.0;
+#else
     hit.rayConeLodConstant = hasDomain ? domain.z : (uvArea > 1e-7 ? 0.5 * log2(uvArea / sqrt(area)) : 0.0);
+#endif
 
     hit.frontFace = dot(hit.geometryNormal, -ray.direction) >= 0.0;
     // Keep the authored geometric normal stable until normal map evaluation.
@@ -419,7 +517,7 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         float3 worldTangent = rasterWorldVector(instance, authored.xyz);
         float3 projectedTangent = worldTangent - hit.normal * dot(hit.normal, worldTangent);
         float projectedLenSq = dot(projectedTangent, projectedTangent);
-        tangentSign = (authored.w < 0.0 ? -1.0 : 1.0) * rasterHandedness(instance);
+        tangentSign = (authored.w < 0.0 ? -1.0 : 1.0) * worldDetSign;
         if (projectedLenSq > 0.00000001) {
             tangent = projectedTangent * rsqrt(projectedLenSq);
             needFallbackTangent = false;
@@ -453,24 +551,41 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     hit.primitiveIndex = activeGroup.primitiveIndex;
     hit.triangleIndex = triangleIndex;
     return true;
+#endif
+}
+
+public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
+    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, bool allowDomain = true, bool clampBarycentrics = false)
+{
+    float ignoredDepth;
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, ignoredDepth, allowDomain, clampBarycentrics);
 }
 
 public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
     out HitInfo hit, out float3 previousPosition)
 {
     bool isAlphaBlend;
-    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend);
+    float ignoredDepth;
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, ignoredDepth);
+}
+
+public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,
+    out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth)
+{
+    hit = (HitInfo)0;
+    previousPosition = 0.0f;
+    isAlphaBlend = false;
+    outDeviceDepth = -1.0f;
+    uint recordIndex, triangleIndex;
+    if (!unpackVisibilityId(gVisDecodeVisibility.Load(int3(pixel, 0)), recordIndex, triangleIndex)) { return false; }
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, outDeviceDepth);
 }
 
 public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,
     out float3 previousPosition, out bool isAlphaBlend)
 {
-    hit = (HitInfo)0;
-    previousPosition = 0.0f;
-    isAlphaBlend = false;
-    uint recordIndex, triangleIndex;
-    if (!unpackVisibilityId(gVisDecodeVisibility.Load(int3(pixel, 0)), recordIndex, triangleIndex)) { return false; }
-    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend);
+    float ignoredDepth;
+    return reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition, isAlphaBlend, ignoredDepth);
 }
 
 public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,

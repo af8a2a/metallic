@@ -109,11 +109,22 @@ Result<MaterialBinningResult> MaterialBinning::record(
         log = "Material classification requires a recording frame, valid scene materials and bounded non-empty tile dimensions";
         return makeError(Error::InvalidArgument);
     }
-    const bool twoPass = sparse && binCount > 2u;
+    if (desc.splitVoxelBins && (!sparse || binCount < 3u || (binCount & 1u) == 0u ||
+        binCount > kMaterialBinSinglePassMaxBins || desc.mode == MaterialBinningMode::ScalarizedPixel)) {
+        log = "Voxel-split material binning requires an odd sparse program bin count in [3, 8] in tile mode";
+        return makeError(Error::InvalidArgument);
+    }
+    const bool needProgramBins = sparse && binCount > 2u;
+    const bool singlePassSparse = needProgramBins && binCount <= kMaterialBinSinglePassMaxBins &&
+        desc.mode != MaterialBinningMode::ScalarizedPixel;
+    const bool twoPass = needProgramBins && !singlePassSparse;
     const bool pixelMode = twoPass && desc.width <= 65535u && desc.height <= 65535u &&
         (desc.mode == MaterialBinningMode::ScalarizedPixel ||
             (desc.mode == MaterialBinningMode::Auto && binCount > kMaterialBinPixelModeAutoThreshold));
-    const size_t classifyMode = !sparse ? 0u : (pixelMode ? 4u : (twoPass ? 1u : (desc.trustVisibilityHits ? 3u : 2u)));
+    const size_t classifyMode = !sparse ? 0u
+        : (pixelMode ? 4u
+            : (singlePassSparse ? (desc.splitVoxelBins ? 6u : 5u)
+                : (twoPass ? 1u : (desc.trustVisibilityHits ? 3u : 2u))));
     const size_t pixelVariant = pixelMode ? 1u : 0u;
     const char* capabilities[] = {"spvGroupNonUniformBallot", "spvGroupNonUniformArithmetic"};
     const SlangMacroDefine modeOneDefines[] = {{"METALLIC_MATERIAL_BINNING_MODE", "1"}};
@@ -124,6 +135,8 @@ Result<MaterialBinningResult> MaterialBinning::record(
         {{"METALLIC_MATERIAL_BINNING_MODE", "2"}},
         {{"METALLIC_MATERIAL_BINNING_MODE", "3"}},
         {{"METALLIC_MATERIAL_BINNING_MODE", "4"}},
+        {{"METALLIC_MATERIAL_BINNING_MODE", "5"}},
+        {{"METALLIC_MATERIAL_BINNING_MODE", "6"}},
     };
     const char* classifyDebugNames[] = {
         "materialBinningClassifyFixedMain",
@@ -131,6 +144,8 @@ Result<MaterialBinningResult> MaterialBinning::record(
         "materialBinningClassifySingleForegroundMain",
         "materialBinningClassifySingleForegroundTrustedMain",
         "materialBinningClassifyPixelMain",
+        "materialBinningClassifySinglePassSparseMain",
+        "materialBinningClassifySinglePassVoxelSplitMain",
     };
     struct PendingKernel {
         ComputeKernel* kernel = nullptr;
@@ -243,7 +258,7 @@ Result<MaterialBinningResult> MaterialBinning::record(
         allocation->twoPass = twoPass;
         allocation->pixelMode = pixelMode;
     }
-    if (twoPass) {
+    if (needProgramBins) {
         const auto bytes = desc.materialProgramBins.size_bytes();
         if (!allocation->programBins || allocation->programBins->desc().size != bytes) {
             auto created = device.createBuffer({.size = bytes, .structureStride = 4,
@@ -324,7 +339,7 @@ Result<MaterialBinningResult> MaterialBinning::record(
         .streamRecords = desc.streamRecords ? writer.bufferSpan(desc.streamRecords, 4, 4) : GPUBufferSpan{},
         .streamGroups = desc.streamGroups ? writer.bufferSpan(desc.streamGroups, 112, 16) : GPUBufferSpan{},
         .width = desc.width, .height = desc.height, .tileCount = static_cast<uint32_t>(tileCount),
-        .materialProgramBins = twoPass ? writer.bufferSpan(allocation->programBins.get(), 4, 4) : GPUBufferSpan{},
+        .materialProgramBins = needProgramBins ? writer.bufferSpan(allocation->programBins.get(), 4, 4) : GPUBufferSpan{},
         .programBinCount = desc.programBinCount,
         .tileSummaries = twoPass ? writer.bufferSpan(buffers[3].get(), 4, 4) : GPUBufferSpan{},
         .tilePixelBins = twoPass ? writer.bufferSpan(buffers[4].get(), 4, 4) : GPUBufferSpan{},

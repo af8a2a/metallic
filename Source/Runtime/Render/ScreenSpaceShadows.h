@@ -44,6 +44,7 @@ struct ScreenSpaceShadowResult {
     Buffer* rayCapture = nullptr;
     std::string captureShaderSha256;
     std::string ordinaryShaderSha256;
+    bool wroteDirectOutput = false;
 };
 
 struct ScreenSpaceShadowLightRecord {
@@ -83,7 +84,9 @@ public:
         const MeshletStreamDeferredGPUResourcesView* streamGeometry = nullptr,
         CPUProfileRecorder* profiler = nullptr,
         RayTracingAccelerationStructure* accelerationStructure = nullptr, // Optional identity check for a graph publication.
-        const std::function<void(std::string_view)>& checkpoint = {});
+        const std::function<void(std::string_view)>& checkpoint = {},
+        Texture* directOutputTexture = nullptr,
+        TextureView* directOutputView = nullptr);
     void clear();
 
 private:
@@ -92,6 +95,7 @@ private:
     ComputeResourceEncoder traceEncoder_;
     ComputeKernel trace_;
     uint32_t traceTextureCount_ = 0;
+    uint32_t traceVariantFlags_ = 0;
     bool traceCaptureRays_ = false;
     std::string traceShaderSha256_;
     std::string ordinaryShaderSha256_;

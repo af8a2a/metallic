@@ -137,10 +137,9 @@ public Ray cameraRayFromPixel(CameraRayBasis basis, float2 pixel)
     return ray;
 }
 
-public float rasterRayDistance(uint2 pixel, Ray ray, ViewConstants view)
+public float rasterRayDistanceFromDepth(float depth, Ray ray, ViewConstants view)
 {
     ViewCameraConstants camera = view.current;
-    float depth = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneVisibilityDepthOffset)).Load(int3(pixel, 0));
 #if METALLIC_DEFERRED_FAST_PATH
     float viewDepth = camera.clipOrtho.x * camera.clipOrtho.y / max(camera.clipOrtho.x + depth * (camera.clipOrtho.y - camera.clipOrtho.x), 1e-6);
 #else
@@ -149,6 +148,12 @@ public float rasterRayDistance(uint2 pixel, Ray ray, ViewConstants view)
 #endif
     float3 forward = view.currentBasis.forward.xyz;
     return (viewDepth - dot(ray.origin - camera.eye.xyz, forward)) / max(dot(ray.direction, forward), 1e-6);
+}
+
+public float rasterRayDistance(uint2 pixel, Ray ray, ViewConstants view)
+{
+    float depth = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneVisibilityDepthOffset)).Load(int3(pixel, 0));
+    return rasterRayDistanceFromDepth(depth, ray, view);
 }
 
 } // namespace Metallic.VisibilityView

@@ -483,6 +483,7 @@ bool deferredAtmosphereFastPathCoversScene(
     bool hasCloudShadowView);
 
 bool allMaterialsTerrainOnly(std::span<const SceneMaterialData> materials);
+bool anyMaterialsHaveTerrainLayers(std::span<const SceneMaterialData> materials);
 
 } // namespace scene_path_trace_detail
 
@@ -934,6 +935,8 @@ private:
     Result<> ensureDeferredToonOverlayProgram(std::string& log);
     std::array<ComputeKernel, kMaterialClassCount - 1> classifiedPrograms_;
     std::array<ComputeKernel, kMaterialClassCount - 2> fastPathClassifiedPrograms_;
+    std::array<ComputeKernel, kMaterialClassCount - 2> fastPathTriPrograms_;
+    std::array<ComputeKernel, kMaterialClassCount - 2> fastPathVoxelPrograms_;
     ComputeKernel terrainFastPathProgram_;
     ComputeKernel skyFlatProgram_;
     ComputeKernel aerialCompositeProgram_;
@@ -944,6 +947,7 @@ private:
     SceneShaderOptions compiledShaderOptions_;
     std::vector<ComputeResourceBindingDesc> compiledBaseBindings_;
     uint32_t lastDeferredFastPathMode_ = 0u;
+    bool loggedDeferredFastPathDiagnostic_ = false;
     struct CachedClosureProgram {
         ComputeKernel kernel;
         std::shared_ptr<const MaterialExecutableArtifact> artifact;
@@ -972,6 +976,7 @@ private:
     bool compiledStochasticFiltering_ = false;
     bool compiledTerrainVirtualTexture_ = false;
     bool compiledTerrainVirtualTextureCompression_ = false;
+    bool compiledFastPathNoTerrainLayers_ = false;
     bool compiledExportUpscalerGuides_ = false;
     bool compiledExportLumenReceivers_ = false;
     bool compiledExportLumenPosition_ = true;

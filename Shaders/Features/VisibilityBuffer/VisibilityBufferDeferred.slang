@@ -94,6 +94,15 @@ using Metallic.VisibilityLighting;
 void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, CameraRayBasis basis)
 {
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
+#if METALLIC_DEFERRED_FAST_PATH && !METALLIC_DEFERRED_LUMEN_RECEIVERS
+    if (resolveBuffer<StructuredBuffer<ShadowParameters>>(
+            getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneShadowParametersOffset))[0].control.w != 0u) {
+        float encoded = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneShadowVisibilityOffset)).Load(int3(pixel, 0));
+        sceneOutput()[pixel] = float4(float3(encoded * encoded), 1.0);
+        clearDeferredLumenReceivers(pixel);
+        return;
+    }
+#endif
     float2 samplePixel = float2(pixel) + 0.5;
     float2 rayPixel = samplePixel + view.jitter.xy;
     Ray ray = cameraRayFromPixel(basis, rayPixel);
@@ -124,16 +133,17 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
     radiance = environmentRadiance(ray.direction, push, true, ray.origin);
 #else
     bool isAlphaBlend = false;
-    bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition, isAlphaBlend);
+    float decodedDepth = -1.0f;
+    bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition, isAlphaBlend, decodedDepth);
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
-        float deviceDepth = gVisibilityDepth.Load(int3(pixel, 0));
+        float deviceDepth = decodedDepth >= 0.0f ? decodedDepth : gVisibilityDepth.Load(int3(pixel, 0));
         // Upscaler guides retain the standard-depth contract and use previousPosition
         // so both rigid-moving and GPU-skinned meshes emit accurate temporal motion vectors.
         gUpscalerDepth[pixel] = 1.0 - deviceDepth;
         gUpscalerMotion[pixel] = hasSurface ? motionVectorToPrevious(previousPosition, samplePixel, view)
             : skyMotionVectorToPrevious(ray.direction, samplePixel, view);
     }
-#if METALLIC_REALTIME_DEFERRED
+#if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
     {
         let alphaBlendMaskHandle = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerAlphaBlendMaskOffset);
         if (alphaBlendMaskHandle.index != 0xffffffffu) {
@@ -173,6 +183,17 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
 #else
             MATERIAL_CLASS == 1 ? 0 : (MATERIAL_CLASS == 2 ? 1 : -1),
             MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3);
+#endif
+#if METALLIC_DEFERRED_FAST_PATH && !METALLIC_DEFERRED_LUMEN_RECEIVERS
+        {
+            let envRes = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
+            let aerialVol = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<Texture3D<float4>>>(
+                kSceneCameraAerialVolumeOffset);
+            let aerialSamp = getResourceParameterField<SceneRealtimeResourceParameters, SamplerHandle>(
+                kSceneCameraAerialSamplerOffset);
+            let segment = physicalAerialSegment(envRes, aerialVol, aerialSamp, hit.position, view.current.eye.xyz);
+            radiance = max(segment.transmittance * radiance + segment.radiance, float3(0.0));
+        }
 #endif
     }
 #endif
@@ -221,8 +242,6 @@ void visibilityBufferDeferredMain(uint3 dispatchId : SV_DispatchThreadID)
 void visibilityBufferDeferredBinnedMain(uint3 group : SV_GroupID)
 {
     ScenePathTracePush push = getConstants<ScenePathTracePush>();
-    ViewConstants view = sceneView();
-    CameraRayBasis basis = makeCameraRayBasis(view);
     uint binIndex = push.deferredSettings & 0xffffu;
     if (!gMaterialBins.contains(binIndex)) { return; }
     MaterialBin bin = gMaterialBins[binIndex];
@@ -242,5 +261,7 @@ void visibilityBufferDeferredBinnedMain(uint3 group : SV_GroupID)
         if ((tile.laneMask & (1u << lane)) == 0u) { return; }
         pixel = materialTilePixel(tile, lane, push.width);
     }
+    ViewConstants view = sceneView();
+    CameraRayBasis basis = makeCameraRayBasis(view);
     shadeVisibilityPixel(pixel, push, view, basis);
 }

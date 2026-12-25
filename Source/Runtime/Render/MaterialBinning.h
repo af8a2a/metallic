@@ -11,6 +11,7 @@ namespace metallic::render {
 
 inline constexpr uint32_t kMaterialClassCount = 5;
 inline constexpr uint32_t kMaxMaterialProgramBins = 8192;
+inline constexpr uint32_t kMaterialBinSinglePassMaxBins = 8;
 inline constexpr uint32_t kMaterialBinPixelModeAutoThreshold = 64;
 inline constexpr uint32_t kMaterialBinDGCAutoThreshold = 32;
 inline constexpr uint32_t kMaterialTileWidth = 8;
@@ -55,6 +56,7 @@ struct MaterialBinningDesc {
     std::span<const uint32_t> materialProgramBins;
     uint32_t programBinCount = 0;
     bool trustVisibilityHits = false;
+    bool splitVoxelBins = false;
     MaterialBinningMode mode = MaterialBinningMode::Auto;
 };
 
@@ -101,9 +103,10 @@ private:
     // 0: tile count (mode 1), 1: scalarized pixel count (mode 4).
     std::array<ComputeKernel, 2> countPrograms_;
     ComputeKernel allocateProgram_;
-    // 0: fixed 5-class, 1: two-pass sparse tile (>2 bins), 2: single foreground validated (2 bins),
-    // 3: single foreground trusted (2 bins), 4: two-pass scalarized pixel (>2 bins).
-    std::array<ComputeKernel, 5> classifyPrograms_;
+    // 0: fixed 5-class, 1: two-pass sparse tile (>8 bins), 2: single foreground validated (2 bins),
+    // 3: single foreground trusted (2 bins), 4: two-pass scalarized pixel (>64 bins),
+    // 5: single-pass sparse tile (3..8 bins), 6: single-pass sparse tile + voxel/triangle split (3..7 odd bins).
+    std::array<ComputeKernel, 7> classifyPrograms_;
     // 0: tile arguments (1 group/tile), 1: scalarized pixel arguments (ceil(pixels/32) groups).
     std::array<ComputeKernel, 2> argumentsPrograms_;
     ComputeKernel dgcBuildProgram_;

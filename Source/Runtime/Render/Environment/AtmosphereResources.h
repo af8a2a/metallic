@@ -202,6 +202,7 @@ public:
     Texture* cloudShadowTexture() const;
     Texture* cloudLightingTexture() const;
     Texture* cloudNeuralEnvLutTexture() const;
+    Texture* aerialVolumeTexture() const;
     TextureView* radianceView() const;
     TextureView* transmittanceView() const;
     TextureView* multiScatteringView() const;
@@ -209,6 +210,7 @@ public:
     TextureView* cloudShadowView() const;
     TextureView* cloudLightingView() const;
     TextureView* cloudNeuralEnvLutView() const;
+    TextureView* aerialVolumeView() const;
     Buffer* aerialBuffer() const;
     Buffer* parametersBuffer() const;
     const GPUAtmosphereParameters& parameters() const;

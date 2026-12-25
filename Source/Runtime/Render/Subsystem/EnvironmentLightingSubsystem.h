@@ -51,6 +51,7 @@ struct EnvironmentLightingSnapshot {
     TextureView* multiScatteringView = nullptr;
     TextureView* skyView = nullptr;
     Buffer* aerialPerspectiveBuffer = nullptr;
+    TextureView* aerialPerspectiveVolumeView = nullptr;
     TextureView* cloudShadowView = nullptr;
     TextureView* cloudNeuralEnvLutView = nullptr;
     uint32_t cloudNeuralProfile = 1u;

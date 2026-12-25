@@ -236,6 +236,9 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     const bool sceneHasFiber = sceneResources_.materialBinding()->hasFiberMaterials() || groomRayTracing;
     const bool sceneStrictlyOpaque = sceneResources_.materialBinding()->strictlyOpaqueSurface() && !groomRayTracing;
     const bool sceneHasAlphaCoverage = sceneResources_.materialBinding()->hasAlphaCoverage();
+    const bool fastPathNoTerrainLayers = !usesTerrainVirtualTexture() &&
+        sceneResources_.materialGeneration() != nullptr &&
+        !anyMaterialsHaveTerrainLayers(sceneResources_.materialGeneration()->parameters());
     const bool physicalAtmosphere =
         (context.runtimeScene == nullptr && context.world() == nullptr) ||
         resolveWorldEnvironment(context.runtimeScene, context.world()).source ==
@@ -269,6 +272,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         "|stochasticTextureFiltering=" + (visibilityDeferred_ && boolProperty(properties(), "stochasticTextureFiltering", false) ? "1" : "0") +
         "|terrainVirtualTexture=" + (usesTerrainVirtualTexture() ? "1" : "0") +
         "|terrainVirtualTextureCompression=" + (usesTerrainVirtualTextureCompression() ? "1" : "0") +
+        "|fastPathNoTerrainLayers=" + (fastPathNoTerrainLayers ? "1" : "0") +
         "|upscalerGuides=" + (boolProperty(properties(), "exportUpscalerGuides", false) ? "1" : "0") +
         (exportLumenReceivers ? "|lumenReceivers=1" : "") +
         (exportLumenReceivers && !exportLumenPosition ? "|lumenPosition=0" : "") +
@@ -301,6 +305,8 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     const bool compileTerrainFastPath = compileFastPath;
     if (context.shaderReload) {
         for (auto& program : fastPathClassifiedPrograms_) { program.clear(); }
+        for (auto& program : fastPathTriPrograms_) { program.clear(); }
+        for (auto& program : fastPathVoxelPrograms_) { program.clear(); }
         terrainFastPathProgram_.clear();
         aerialCompositeFastProgram_.clear();
     }
@@ -878,14 +884,22 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     if (compileFastPath) {
         for (uint32_t type = 1; type < classifiedPrograms_.size(); ++type) {
             auto& fastProgram = fastPathClassifiedPrograms_[type - 1];
-            if (fastProgram.valid()) { continue; }
-            pendingJobs.push_back(PendingPermutationJob{
-                .permutation = PathTracePermutation::Base,
-                .extraDefines = {{"MATERIAL_CLASS", std::to_string(type)}, {"METALLIC_DEFERRED_FAST_PATH", "1"}},
-                .bindings = &baseBindings,
-                .target = &fastProgram,
-                .indirectBindable = deferredDgcIndirectBindable,
-            });
+            if (!fastProgram.valid()) {
+                std::vector<std::pair<std::string, std::string>> fastDefines{
+                    {"MATERIAL_CLASS", std::to_string(type)},
+                    {"METALLIC_DEFERRED_FAST_PATH", "1"},
+                };
+                if (fastPathNoTerrainLayers) {
+                    fastDefines.emplace_back("METALLIC_DEFERRED_NO_TERRAIN_LAYERS", "1");
+                }
+                pendingJobs.push_back(PendingPermutationJob{
+                    .permutation = PathTracePermutation::Base,
+                    .extraDefines = std::move(fastDefines),
+                    .bindings = &baseBindings,
+                    .target = &fastProgram,
+                    .indirectBindable = deferredDgcIndirectBindable,
+                });
+            }
         }
     }
     if (compileTerrainFastPath && !terrainFastPathProgram_.valid()) {
@@ -1184,6 +1198,13 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
                 if (!physicalAtmosphere && !hasDefine("METALLIC_PHYSICAL_ATMOSPHERE")) {
                     request.defines.emplace_back("METALLIC_PHYSICAL_ATMOSPHERE", "0");
                 }
+                if (std::any_of(request.defines.begin(), request.defines.end(), [](const auto& entry) {
+                        return entry.first == "METALLIC_DEFERRED_FAST_PATH" && entry.second == "1";
+                    }) &&
+                    std::find(request.capabilities.begin(), request.capabilities.end(), "spvGroupNonUniformArithmetic") ==
+                        request.capabilities.end()) {
+                    request.capabilities.emplace_back("spvGroupNonUniformArithmetic");
+                }
             }
             const ShaderRequestView source(request);
             std::string debugName;
@@ -1390,6 +1411,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
     compiledStochasticFiltering_ = boolProperty(properties(), "stochasticTextureFiltering", false);
     compiledTerrainVirtualTexture_ = usesTerrainVirtualTexture();
     compiledTerrainVirtualTextureCompression_ = usesTerrainVirtualTextureCompression();
+    compiledFastPathNoTerrainLayers_ = fastPathNoTerrainLayers;
     compiledMaterialBinning_ = boolProperty(properties(), "materialBinning", true);
     compiledProgramBinning_ = boolProperty(properties(), "programBinning", true);
     compiledCharacterWrinkles_ = hasCharacterWrinkles;
@@ -2250,6 +2272,8 @@ void ScenePathTracePass::clearPrograms()
     errorEncoder_.clear();
     for (ComputeKernel& program : classifiedPrograms_) { program.clear(); }
     for (ComputeKernel& program : fastPathClassifiedPrograms_) { program.clear(); }
+    for (ComputeKernel& program : fastPathTriPrograms_) { program.clear(); }
+    for (ComputeKernel& program : fastPathVoxelPrograms_) { program.clear(); }
     terrainFastPathProgram_.clear();
     skyFlatProgram_.clear();
     aerialCompositeProgram_.clear();
@@ -2259,6 +2283,7 @@ void ScenePathTracePass::clearPrograms()
     toonOverlayShadeProgram_.clear();
     compiledBaseBindings_.clear();
     lastDeferredFastPathMode_ = 0u;
+    loggedDeferredFastPathDiagnostic_ = false;
     lastDeferredDgcActive_ = false;
     closurePrograms_.clear();
     closureProgramCache_.clear();

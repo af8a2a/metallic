@@ -598,6 +598,8 @@ struct AtmosphereResourcesGPU::Impl {
     std::shared_ptr<Image> cloudLighting;
     std::shared_ptr<Image> cloudNeuralEnvLut;
     std::unique_ptr<Buffer> aerial;
+    std::unique_ptr<Texture> aerialVolume;
+    std::unique_ptr<TextureView> aerialVolumeView;
     std::unique_ptr<Buffer> parameterBuffer;
     GPUAtmosphereParameters parameters{};
     bool recorded = false;
@@ -973,14 +975,37 @@ Result<> AtmosphereResourcesGPU::ensureAerialBuffer(std::string& log)
         log = "AtmosphereResourcesGPU must be initialized before allocating aerial buffer";
         return makeError(Error::InvalidArgument);
     }
-    if (impl_->aerial != nullptr) { return {}; }
-    return impl_->device->createBuffer(BufferDesc{
-        .size = uint64_t(kAerialSize) * kAerialSize * kAerialSize * 2 * 16,
-        .structureStride = 16,
-        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
-        .memoryLocation = MemoryLocation::Device,
-        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
-    }).transform([&](auto value) { impl_->aerial = std::move(value); });
+    if (impl_->aerial == nullptr) {
+        auto result = impl_->device->createBuffer(BufferDesc{
+            .size = uint64_t(kAerialSize) * kAerialSize * kAerialSize * 2 * 16,
+            .structureStride = 16,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
+        }).transform([&](auto value) { impl_->aerial = std::move(value); });
+        if (!result) { return result; }
+    }
+    if (impl_->aerialVolume == nullptr) {
+        auto volResult = impl_->device->createTexture(TextureDesc{
+            .type = TextureType::Texture3D,
+            .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage | TextureUsageBits::TransferSource,
+            .format = Format::RGBA16Sfloat,
+            .width = kAerialSize,
+            .height = kAerialSize,
+            .depth = kAerialSize * 2u,
+            .mipCount = 1u,
+            .layerCount = 1u,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute | QueueAccessBits::Copy,
+        }).transform([&](auto value) { impl_->aerialVolume = std::move(value); });
+        if (!volResult) { return volResult; }
+        auto viewResult = impl_->device->createTextureView(*impl_->aerialVolume, TextureViewDesc{
+            .format = Format::RGBA16Sfloat,
+            .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1},
+        }).transform([&](auto value) { impl_->aerialVolumeView = std::move(value); });
+        if (!viewResult) { return viewResult; }
+    }
+    return {};
 }
 
 void AtmosphereResourcesGPU::setSharedMedium(const SharedMediumHandle& sharedMedium)
@@ -1279,6 +1304,18 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
             std::max(kRadianceHeight >> mip, 1u), mip); !result) { return result; }
     }
     if (!options.skipAerial && impl_->aerial != nullptr) {
+        if (impl_->aerialVolume != nullptr && impl_->aerialVolumeView != nullptr) {
+            TextureBarrierDesc volPreBarrier{
+                .texture = impl_->aerialVolume.get(),
+                .oldLayout = TextureLayout::Undefined,
+                .newLayout = TextureLayout::General,
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1},
+            };
+            if (auto result = commands.synchronize(BarrierDesc{.textures = {&volPreBarrier, 1}}); !result) { return result; }
+            params.aerialVolume = writer.storageImage(impl_->aerialVolumeView.get());
+        }
         params.aerial = writer.bufferSpan(impl_->aerial.get(), 16, 16);
         params.dimensions = {kAerialSize, kAerialSize, kAerialSize, 0};
         if (auto result = dispatch(4, kAerialSize, kAerialSize, kAerialSize); !result) { return result; }
@@ -1286,7 +1323,19 @@ Result<> AtmosphereResourcesGPU::record(CommandBuffer& commands, const environme
             .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
             .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead},
             .range = {.offset = 0, .size = impl_->aerial->desc().size}};
-        if (auto result = commands.synchronize(BarrierDesc{.buffers = {&barrier, 1}}); !result) { return result; }
+        if (impl_->aerialVolume != nullptr) {
+            TextureBarrierDesc volPostBarrier{
+                .texture = impl_->aerialVolume.get(),
+                .oldLayout = TextureLayout::General,
+                .newLayout = TextureLayout::ShaderRead,
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead},
+                .range = {.baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = 1},
+            };
+            if (auto result = commands.synchronize(BarrierDesc{.textures = {&volPostBarrier, 1}, .buffers = {&barrier, 1}}); !result) { return result; }
+        } else {
+            if (auto result = commands.synchronize(BarrierDesc{.buffers = {&barrier, 1}}); !result) { return result; }
+        }
     }
     impl_->recorded = true;
     return {};
@@ -1322,6 +1371,7 @@ Texture* AtmosphereResourcesGPU::skyViewTexture() const { return impl_->skyView.
 Texture* AtmosphereResourcesGPU::cloudShadowTexture() const { return impl_->cloudShadow ? impl_->cloudShadow->texture.get() : nullptr; }
 Texture* AtmosphereResourcesGPU::cloudLightingTexture() const { return impl_->cloudLighting ? impl_->cloudLighting->texture.get() : nullptr; }
 Texture* AtmosphereResourcesGPU::cloudNeuralEnvLutTexture() const { return impl_->cloudNeuralEnvLut ? impl_->cloudNeuralEnvLut->texture.get() : nullptr; }
+Texture* AtmosphereResourcesGPU::aerialVolumeTexture() const { return impl_->aerialVolume.get(); }
 TextureView* AtmosphereResourcesGPU::radianceView() const { return impl_->radiance.view.get(); }
 TextureView* AtmosphereResourcesGPU::transmittanceView() const { return impl_->transmittance ? impl_->transmittance->view.get() : nullptr; }
 TextureView* AtmosphereResourcesGPU::multiScatteringView() const { return impl_->multiScattering ? impl_->multiScattering->view.get() : nullptr; }
@@ -1329,6 +1379,7 @@ TextureView* AtmosphereResourcesGPU::skyView() const { return impl_->skyView.vie
 TextureView* AtmosphereResourcesGPU::cloudShadowView() const { return impl_->cloudShadow ? impl_->cloudShadow->view.get() : nullptr; }
 TextureView* AtmosphereResourcesGPU::cloudLightingView() const { return impl_->cloudLighting ? impl_->cloudLighting->view.get() : nullptr; }
 TextureView* AtmosphereResourcesGPU::cloudNeuralEnvLutView() const { return impl_->cloudNeuralEnvLut ? impl_->cloudNeuralEnvLut->view.get() : nullptr; }
+TextureView* AtmosphereResourcesGPU::aerialVolumeView() const { return impl_->aerialVolumeView.get(); }
 Buffer* AtmosphereResourcesGPU::aerialBuffer() const { return impl_->aerial.get(); }
 Buffer* AtmosphereResourcesGPU::parametersBuffer() const { return impl_->parameterBuffer.get(); }
 const GPUAtmosphereParameters& AtmosphereResourcesGPU::parameters() const { return impl_->parameters; }

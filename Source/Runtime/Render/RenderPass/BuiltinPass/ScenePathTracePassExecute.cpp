@@ -690,6 +690,8 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             cameraAerialVolumeView = cameraView->aerialVolumeView.get();
         }
     }
+    TextureView* effectiveAerialVolumeView = (cameraAerial && cameraAerialVolumeView)
+        ? cameraAerialVolumeView : environment.aerialPerspectiveVolumeView;
     if (environment.atmosphereParametersBuffer != nullptr) {
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.atmosphereParameters), .buffer = environment.atmosphereParametersBuffer});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.transmittance), .textureViews = {atmosphereTransmittanceViews, 1}});
@@ -697,9 +699,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.skyView), .textureViews = {atmosphereSkyViews, 1}});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, environment.aerialPerspective),
             .buffer = cameraView ? cameraAerial : environment.aerialPerspectiveBuffer});
-        if (cameraAerial && cameraAerialVolumeView) {
+        if (effectiveAerialVolumeView != nullptr) {
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, cameraAerialVolume),
-                .textureView = cameraAerialVolumeView});
+                .textureView = effectiveAerialVolumeView});
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, cameraAerialSampler),
                 .sampler = &aerialSampler_});
         }
@@ -772,6 +774,8 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     std::array<ScreenSpaceShadowResult, 2> shadows;
     bool virtualShadowsBound = false;
     bool legacyShadowParametersZero = false;
+    bool fastPathEligiblePreBinning = false;
+    bool splitVoxelMaterialBins = false;
     if (visibilityDeferred_) {
         const auto virtualShadows = context.inputTexture("virtualShadows");
         const auto virtualLights = context.inputBuffer("virtualShadowLights");
@@ -1003,8 +1007,10 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamRecomputeNormals),
                 .buffer = deferredStream->recomputeNormalsBuffer});
         }
+        bool hasActiveCharacterRig = false;
         if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
             rigSub != nullptr && rigSub->hasActiveRigForScene(lightScene)) {
+            hasActiveCharacterRig = true;
             if (Buffer* prevPos = rigSub->prevStreamPositionsBuffer(lightScene); prevPos != nullptr) {
                 if (Buffer* prevPageTbl = rigSub->prevStreamPageTableBuffer(lightScene); prevPageTbl != nullptr) {
                     bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, streamPrevPositions), .buffer = prevPos});
@@ -1014,6 +1020,51 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             if (Buffer* wrinkleBuf = rigSub->dynamicWrinklesBuffer(lightScene); wrinkleBuf != nullptr) {
                 bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneRealtimeResourceParameters, characterWrinkles), .buffer = wrinkleBuf});
             }
+        }
+        const bool hasFastPathPrograms = terrainFastPathProgram_.valid() ||
+            std::any_of(fastPathClassifiedPrograms_.begin(), fastPathClassifiedPrograms_.end(),
+                [](const ComputeKernel& program) { return program.valid(); });
+        const bool lightGridFastPathCompatible = lightGrid != nullptr &&
+            (virtualShadowsBound
+                ? (lightGrid->params.counts[3] == 0u)
+                : (lightGrid->params.counts[3] <= 4u && lightGrid->rectLightCount() == 0u &&
+                    lightGrid->iesProfiles == nullptr));
+        bool fastPathAtmosphereCovers = false;
+        if (hasFastPathPrograms && materialBinningEnabled(context.properties()) && !hasValuePrograms() &&
+            !pathDiagnosticsEnabled() &&
+            push.debugView == kScenePathTraceDebugViewFinal && push.debugFlags == 0u &&
+            decalBuffers_[0] == nullptr &&
+            !boolProperty(context.properties(), "exportAlphaBlendMask", false) &&
+            !compiledExportToonSurfaceMask_ &&
+            !compiledExportSubsurfaceBuffers_ &&
+            (info.reserved & 1u) == 0u &&
+            !deferredStream->skinning.valid() &&
+            !hasActiveCharacterRig &&
+            lightGridFastPathCompatible &&
+            (!virtualShadowsBound || legacyShadowParametersZero) &&
+            viewConstants.current.upProjection[3] <= 0.5f &&
+            environment.atmosphereParametersBuffer != nullptr &&
+            environment.source == environment::EnvironmentSource::PhysicalAtmosphere &&
+            effectiveAerialVolumeView != nullptr) {
+            const auto worldEnv = resolveWorldEnvironment(lightScene, context.world());
+            const std::array<double, 3> observer{viewConstants.current.eye[0], viewConstants.current.eye[1], viewConstants.current.eye[2]};
+            const GPUAtmosphereParameters atmos = buildGPUAtmosphereParameters(worldEnv, observer);
+            fastPathAtmosphereCovers = deferredAtmosphereFastPathCoversScene(atmos, sceneResources_.bounds(),
+                environment.cloudShadowView != nullptr);
+            fastPathEligiblePreBinning = fastPathAtmosphereCovers;
+        }
+        if (materialBinningEnabled(context.properties()) && !fastPathEligiblePreBinning && !loggedDeferredFastPathDiagnostic_) {
+            loggedDeferredFastPathDiagnostic_ = true;
+            spdlog::info("[ScenePathTracePass] Deferred fast-path inactive: progs={} custom={} debug={}/{} decals={} domain={} skin={} rig={} lights={}/{}/ies={} vsm={}/zero={} ortho={} atmos={} aerialVol={} covers={}",
+                hasFastPathPrograms, hasValuePrograms(), push.debugView, push.debugFlags,
+                decalBuffers_[0] != nullptr, (info.reserved & 1u) != 0u,
+                deferredStream->skinning.valid(), hasActiveCharacterRig,
+                lightGrid ? lightGrid->params.counts[3] : 999u, lightGrid ? lightGrid->rectLightCount() : 999u,
+                lightGrid && lightGrid->iesProfiles != nullptr,
+                virtualShadowsBound, legacyShadowParametersZero,
+                viewConstants.current.upProjection[3] > 0.5f,
+                environment.source == environment::EnvironmentSource::PhysicalAtmosphere,
+                effectiveAerialVolumeView != nullptr, fastPathAtmosphereCovers);
         }
         if (materialBinningEnabled(context.properties())) {
             CPUProfileScope binningProfile(profiler, "Record material binning");
@@ -1025,6 +1076,12 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             const MaterialBinningMode binningMode = binningModeName == "pixel"
                 ? MaterialBinningMode::ScalarizedPixel
                 : (binningModeName == "tile" ? MaterialBinningMode::Tile : MaterialBinningMode::Auto);
+            // Keep splitVoxelMaterialBins disabled in Tile mode: mixed triangle+voxel
+            // canopy tiles would otherwise be emitted and dispatched twice with half-empty laneMasks.
+            splitVoxelMaterialBins = false;
+            const uint32_t requestedBinCount = sparsePrograms
+                ? uint32_t(materialProgramBins_.size())
+                : 0u;
             // The frame/view/scene checks above bind the matching VBuffer and
             // GPUScene publication, whose producer guarantees valid hit records.
             result = materialBinning_.record(*device_, context.commandBuffer(), {
@@ -1037,8 +1094,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                 .shadingMaterialCount = static_cast<uint32_t>(sceneResources_.materialGeneration()->parameters().size()),
                 .width = push.width, .height = push.height,
                 .materialProgramBins = sparsePrograms ? std::span<const uint32_t>(materialInstanceProgramBins_) : std::span<const uint32_t>{},
-                .programBinCount = sparsePrograms ? uint32_t(materialProgramBins_.size()) : 0u,
+                .programBinCount = requestedBinCount,
                 .trustVisibilityHits = true,
+                .splitVoxelBins = splitVoxelMaterialBins,
                 .mode = binningMode},
                 binningLog).transform([&](auto value) { materialBins = std::move(value); });
             if (!result) { spdlog::error("Material binning: {}", binningLog); return result; }
@@ -1490,36 +1548,24 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         }
         bool useFastPath = false;
         bool useTerrainOnlyFastPath = false;
-        const bool hasFastPathPrograms = terrainFastPathProgram_.valid() ||
-            std::any_of(fastPathClassifiedPrograms_.begin(), fastPathClassifiedPrograms_.end(),
-                [](const ComputeKernel& program) { return program.valid(); });
-        if (visibilityDeferred_ && hasFastPathPrograms && materialBins.arguments != nullptr && !hasValuePrograms() &&
-            !pathDiagnosticsEnabled() &&
-            push.debugView == kScenePathTraceDebugViewFinal && push.debugFlags == 0u &&
-            decalBuffers_[0] == nullptr &&
-            lightGrid != nullptr && lightGrid->params.counts[3] == 0u &&
-            virtualShadowsBound && legacyShadowParametersZero &&
-            viewConstants.current.upProjection[3] <= 0.5f &&
-            environment.atmosphereParametersBuffer != nullptr &&
-            environment.source == environment::EnvironmentSource::PhysicalAtmosphere &&
-            cameraAerial != nullptr && cameraAerialVolumeView != nullptr &&
+        const auto materialGen = sceneResources_.materialGeneration();
+        const bool fastPathTerrainLayersCompatible = !compiledFastPathNoTerrainLayers_ ||
+            (materialGen != nullptr && !anyMaterialsHaveTerrainLayers(materialGen->parameters()));
+        if (visibilityDeferred_ && fastPathEligiblePreBinning && fastPathTerrainLayersCompatible &&
+            materialBins.arguments != nullptr &&
             (!compiledTerrainVirtualTexture_ || (terrainVT != nullptr && (terrainVT->initialized || terrainUpdate.has_value())))) {
-            const auto worldEnv = resolveWorldEnvironment(lightScene, context.world());
-            const std::array<double, 3> observer{viewConstants.current.eye[0], viewConstants.current.eye[1], viewConstants.current.eye[2]};
-            const GPUAtmosphereParameters atmos = buildGPUAtmosphereParameters(worldEnv, observer);
-            useFastPath = deferredAtmosphereFastPathCoversScene(atmos, sceneResources_.bounds(),
-                environment.cloudShadowView != nullptr);
-            if (useFastPath && terrainFastPathProgram_.valid()) {
-                const auto generation = sceneResources_.materialGeneration();
-                useTerrainOnlyFastPath = generation != nullptr &&
-                    allMaterialsTerrainOnly(generation->parameters());
+            useFastPath = true;
+            if (terrainFastPathProgram_.valid() && !splitVoxelMaterialBins) {
+                useTerrainOnlyFastPath = materialGen != nullptr &&
+                    allMaterialsTerrainOnly(materialGen->parameters());
             }
         }
-        const uint32_t fastPathMode = useTerrainOnlyFastPath ? 2u : (useFastPath ? 1u : 0u);
+        const bool fuseAerialInDeferred = useFastPath && !compiledExportLumenReceivers_;
+        const uint32_t fastPathMode = useTerrainOnlyFastPath ? 2u : (useFastPath ? (splitVoxelMaterialBins ? 3u : 1u) : 0u);
         if (fastPathMode != lastDeferredFastPathMode_) {
             lastDeferredFastPathMode_ = fastPathMode;
-            spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainOnly={}",
-                useFastPath, useTerrainOnlyFastPath);
+            spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainOnly={} voxelSplit={} fusedAerial={} bins={}",
+                useFastPath, useTerrainOnlyFastPath, splitVoxelMaterialBins, fuseAerialInDeferred, materialBins.binCount);
         }
         const bool useDeferredDebugView = visibilityDeferred_ && push.debugView != kScenePathTraceDebugViewFinal;
         if (useDeferredDebugView) {
@@ -1558,21 +1604,33 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                         std::vector<ScenePathTracePush> binPushes(materialBins.binCount);
                         std::vector<ComputeIndirectDispatch> dispatches(materialBins.binCount);
                         const bool sparsePrograms = boolProperty(context.properties(), "programBinning", true);
+                        const uint32_t baseBinCount = static_cast<uint32_t>(materialProgramBins_.size());
+                        const uint32_t fgCount = baseBinCount > 1u ? baseBinCount - 1u : 0u;
                         for (uint32_t slot = 0; slot < materialBins.binCount; ++slot) {
-                            const uint32_t bin = sparsePrograms ? materialClosureClassification_.programOrder[slot] : slot;
+                            const uint32_t bin = (sparsePrograms && !splitVoxelMaterialBins)
+                                ? materialClosureClassification_.programOrder[slot] : slot;
                             binPushes[bin] = push;
                             binPushes[bin].deferredSettings = (push.deferredSettings & 0xffff0000u) | bin;
+                            const bool isVoxelSplitBin = splitVoxelMaterialBins && bin >= baseBinCount;
+                            const uint32_t sourceBin = isVoxelSplitBin ? (bin - fgCount) : bin;
                             ComputeKernel* executable = sparsePrograms
-                                ? materialProgramBins_[bin].program
-                                : bin < classifiedPrograms_.size() ? &classifiedPrograms_[bin] : renderProgram;
+                                ? materialProgramBins_[sourceBin].program
+                                : sourceBin < classifiedPrograms_.size() ? &classifiedPrograms_[sourceBin] : renderProgram;
                             if (useFastPath) {
                                 if (useTerrainOnlyFastPath && executable == &classifiedPrograms_[1] &&
                                     terrainFastPathProgram_.valid()) {
                                     executable = &terrainFastPathProgram_;
                                 } else {
                                     for (uint32_t cls = 1; cls < classifiedPrograms_.size(); ++cls) {
-                                        if (executable == &classifiedPrograms_[cls] && fastPathClassifiedPrograms_[cls - 1].valid()) {
-                                            executable = &fastPathClassifiedPrograms_[cls - 1];
+                                        if (executable == &classifiedPrograms_[cls]) {
+                                            if (splitVoxelMaterialBins) {
+                                                auto& splitKernel = isVoxelSplitBin
+                                                    ? fastPathVoxelPrograms_[cls - 1]
+                                                    : fastPathTriPrograms_[cls - 1];
+                                                if (splitKernel.valid()) { executable = &splitKernel; }
+                                            } else if (fastPathClassifiedPrograms_[cls - 1].valid()) {
+                                                executable = &fastPathClassifiedPrograms_[cls - 1];
+                                            }
                                             break;
                                         }
                                     }
@@ -1638,7 +1696,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                         });
                     }, RenderGraphPassKind::Compute};
             }
-            if (visibilityDeferred_ && aerialCompositeProgram_.valid() &&
+            if (visibilityDeferred_ && aerialCompositeProgram_.valid() && !fuseAerialInDeferred &&
                 (environment.source == environment::EnvironmentSource::PhysicalAtmosphere || !legacyShadowParametersZero)) {
                 ComputeKernel* aerialKernel = (useFastPath && aerialCompositeFastProgram_.valid())
                     ? &aerialCompositeFastProgram_ : &aerialCompositeProgram_;

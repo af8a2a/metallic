@@ -44,10 +44,14 @@ uint materialClassFromRecord(uint recordIndex, MaterialBinningParams push)
         if (shadingCount == 0u) { return kMaterialClassBackground; }
 #if METALLIC_MATERIAL_BINNING_MODE == 2
         return 1u;
-#elif METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4
+#elif METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6
         uint sourceMaterial = push.voxelVisibleBricks[vbIdx].materialIndex;
         sourceMaterial = sourceMaterial < shadingCount ? sourceMaterial : 0u;
-        return push.materialProgramBins.load(sourceMaterial);
+        uint bin = push.materialProgramBins.load(sourceMaterial);
+#if METALLIC_MATERIAL_BINNING_MODE == 6
+        bin += (push.programBinCount - 1u) >> 1u;
+#endif
+        return bin;
 #else
         uint sourceMaterial = push.voxelVisibleBricks[vbIdx].materialIndex;
         sourceMaterial = sourceMaterial < shadingCount ? sourceMaterial : 0u;
@@ -60,29 +64,37 @@ uint materialClassFromRecord(uint recordIndex, MaterialBinningParams push)
     if (record.dataIndex >= push.streamGroups.length()) { return kMaterialClassBackground; }
     StreamActiveGroup activeGroup = push.streamGroups[record.dataIndex];
     bool isAssemblyPart = (activeGroup.flags & kStreamAssemblyGroupFlagPart) != 0u;
-    record.instanceIndex = activeGroup.gpuSceneInstanceIndex;
-    count = push.instances.length();
-    if (record.instanceIndex >= count) { return kMaterialClassBackground; }
-    uint material = push.instances[record.instanceIndex].identity.y;
-    count = push.materials.length();
-    if (material >= count) { return kMaterialClassBackground; }
     count = push.shadingMaterials.length();
     if (count == 0u) { return kMaterialClassBackground; }
 #if METALLIC_MATERIAL_BINNING_MODE == 2
     // Single active foreground program bin: CPU validation guarantees every
     // valid shading material maps to bin 1.
+    if (!isAssemblyPart) {
+        uint instIdx = activeGroup.gpuSceneInstanceIndex;
+        if (instIdx >= push.instances.length()) { return kMaterialClassBackground; }
+        uint material = push.instances[instIdx].identity.y;
+        if (material >= push.materials.length()) { return kMaterialClassBackground; }
+    }
     return 1u;
-#elif METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4
-    uint sourceMaterial = isAssemblyPart ? activeGroup.materialIndex : push.materials[material].identity.z;
+#else
+    uint sourceMaterial;
+    if (isAssemblyPart) {
+        sourceMaterial = activeGroup.materialIndex;
+    } else {
+        uint instIdx = activeGroup.gpuSceneInstanceIndex;
+        if (instIdx >= push.instances.length()) { return kMaterialClassBackground; }
+        uint material = push.instances[instIdx].identity.y;
+        if (material >= push.materials.length()) { return kMaterialClassBackground; }
+        sourceMaterial = push.materials[material].identity.z;
+    }
     // Match the deferred reconstruction's fallback material exactly.
     sourceMaterial = sourceMaterial < count ? sourceMaterial : 0u;
+#if METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6
     // MaterialBinning::record validates every entry before uploading the table.
     return push.materialProgramBins.load(sourceMaterial);
 #else
-    uint sourceMaterial = isAssemblyPart ? activeGroup.materialIndex : push.materials[material].identity.z;
-    // Match the deferred reconstruction's fallback material exactly.
-    sourceMaterial = sourceMaterial < count ? sourceMaterial : 0u;
     return classifyDeferredMaterial(push.shadingMaterials[sourceMaterial]);
+#endif
 #endif
 }
 
@@ -191,20 +203,15 @@ uint resolveWaveMaterialClass(uint2 pixel, bool valid, uint lane, MaterialBinnin
     uint recordIndex = 0u;
     uint triangleIndex = 0u;
     bool hasSurface = valid && unpackVisibilityId(resolveUniform(push.visibility).Load(int3(pixel, 0)), recordIndex, triangleIndex);
-    uint remaining = WaveActiveBallot(hasSurface).x;
+    uint surfaceMask = WaveActiveBallot(hasSurface).x;
+    if (surfaceMask == 0u) { return kMaterialClassBackground; }
 
-    uint materialClass = kMaterialClassBackground;
-    while (remaining != 0u) {
-        uint sampleLane = firstbitlow(remaining);
-        uint rec = WaveReadLaneAt(recordIndex, sampleLane);
-        uint classForRec = materialClassFromRecord(rec, push);
-        uint matchMask = WaveActiveBallot(hasSurface && recordIndex == rec).x;
-        if ((matchMask & (1u << lane)) != 0u) {
-            materialClass = classForRec;
-        }
-        remaining &= ~matchMask;
+    uint firstRec = WaveReadLaneAt(recordIndex, firstbitlow(surfaceMask));
+    if (WaveActiveBallot(hasSurface && recordIndex == firstRec).x == surfaceMask) {
+        uint uniformClass = materialClassFromRecord(firstRec, push);
+        return hasSurface ? uniformClass : kMaterialClassBackground;
     }
-    return materialClass;
+    return hasSurface ? materialClassFromRecord(recordIndex, push) : kMaterialClassBackground;
 }
 
 [shader("compute")]
@@ -215,7 +222,7 @@ void materialBinningResetMain(uint3 id : SV_DispatchThreadID)
     RWBufferSpan<MaterialBin> bins = push.bins;
     uint lane = id.x;
     if (bins.contains(lane)) {
-        bool directOffsets = push.programBinCount == 0u || push.programBinCount == 2u;
+        bool directOffsets = push.tileSummaries.length() == 0u;
         MaterialBin bin = {directOffsets ? lane * push.tileCount : 0u, 0u};
         bins.store(lane, bin);
     }
@@ -349,7 +356,7 @@ void materialBinningClassifyMain(uint3 group : SV_GroupID, uint tid : SV_GroupIn
     MaterialBinningParams push = getParameters<MaterialBinningParams>();
     RWBufferSpan<MaterialBin> bins = push.bins;
     RWBufferSpan<MaterialTile> tiles = push.tiles;
-#if METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4
+#if METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6
     uint flushBinCount = min(push.programBinCount, kMaterialBinSmemLimit);
 #elif METALLIC_MATERIAL_BINNING_MODE == 0
     uint flushBinCount = kMaterialClassCount;
@@ -468,6 +475,23 @@ void materialBinningClassifyMain(uint3 group : SV_GroupID, uint tid : SV_GroupIn
                 }
                 remaining &= ~mask;
             }
+        }
+    }
+#elif METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6
+    if (waveTile.validMask != 0u) {
+        uint materialClass = resolveWaveMaterialClass(waveTile.pixel, waveTile.valid, lane, push);
+        uint remaining = waveTile.validMask;
+        while (remaining != 0u) {
+            uint leaderLane = firstbitlow(remaining);
+            uint type = WaveReadLaneAt(materialClass, leaderLane);
+            uint mask = WaveActiveBallot(waveTile.valid && materialClass == type).x;
+            if (lane == leaderLane) {
+                InterlockedAdd(gsMaterialBinCounts[type], 1u, myLocalSlot);
+                myEmit = true;
+                myBin = type;
+                myMask = mask;
+            }
+            remaining &= ~mask;
         }
     }
 #elif METALLIC_MATERIAL_BINNING_MODE == 0

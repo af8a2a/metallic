@@ -1922,6 +1922,7 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
         resolved.multiScatteringView = backing.atmosphere.multiScatteringView();
         resolved.skyView = backing.atmosphere.skyView();
         resolved.aerialPerspectiveBuffer = backing.atmosphere.aerialBuffer();
+        resolved.aerialPerspectiveVolumeView = backing.atmosphere.aerialVolumeView();
         resolved.cloudShadowView = shadow.handle.view;
         resolved.cloudNeuralEnvLutView = (cl && cl->handle.hasNeuralEnvLut)
             ? cl->handle.cloudNeuralEnvLutView : backing.atmosphere.cloudNeuralEnvLutView();
@@ -1997,6 +1998,11 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
             set->publications.push_back(makePublishedBuffer("atmosphere.aerialPerspective", request.viewId,
                 ibl.revision, ibl.allocationGeneration, backing.atmosphere.aerialBuffer(),
                 bundle, iblCompletion, false, iblWrittenHere));
+        }
+        if (backing.atmosphere.aerialVolumeTexture() != nullptr && backing.atmosphere.aerialVolumeView() != nullptr) {
+            set->publications.push_back(makePublishedTexture("atmosphere.aerialVolume", request.viewId,
+                ibl.revision, ibl.allocationGeneration, backing.atmosphere.aerialVolumeTexture(),
+                backing.atmosphere.aerialVolumeView(), bundle, iblCompletion, iblWrittenHere));
         }
         set->publications.push_back(makePublishedBuffer("atmosphere.parameters", request.viewId,
             bundle->combinedRevision, bundle->combinedAllocationGeneration, paramSlot.buffer.get(),
