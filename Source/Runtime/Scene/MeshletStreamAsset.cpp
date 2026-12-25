@@ -3087,7 +3087,18 @@ bool voxelizeTrianglesTo4x4x4Bricks(
             fnz = fnz * geoW + rz * radialWeight;
         }
 
-        const float coverage = std::clamp(acc.weight / (0.65f * voxelAreaRef), 0.35f, 1.0f);
+        float coverage = 1.0f;
+        uint32_t attrMetaFlags = 0u;
+        if (winDoubleSided) {
+            // Beer-Lambert projected leaf-area coverage (UE6 Nanite voxel occupancy):
+            // sparse outer twig tips stay porous [0.35..0.55] while dense canopy cores snap
+            // to 1.0 (hitting the DDA fast-path with zero interior holes). Single-sided solid
+            // geometry (bark, rocks, boxes) stays at 1.0 and is never stochastically thinned.
+            const float areaRatio = acc.weight / voxelAreaRef;
+            coverage = std::clamp(1.0f - std::exp(-3.0f * areaRatio), 0.35f, 1.0f);
+            if (coverage >= 0.95f) { coverage = 1.0f; }
+            attrMetaFlags |= kMeshletStreamVoxelAttrFlagDoubleSided;
+        }
         const uint32_t coverageU16 = static_cast<uint32_t>(std::lround(coverage * 65535.0f));
         const uint32_t coherenceU8 = static_cast<uint32_t>(std::lround(coherence * 255.0f));
 
@@ -3095,7 +3106,7 @@ bool voxelizeTrianglesTo4x4x4Bricks(
         attr.packedNormal = packCookVoxelNormalOct16(fnx, fny, fnz);
         attr.packedUV = packCookVoxelUVHalf16(winU, winV);
         attr.materialIndex = winMat;
-        attr.packedMeta = (coverageU16 & 0xffffu) | ((coherenceU8 & 0xffu) << 24u);
+        attr.packedMeta = (coverageU16 & 0xffffu) | attrMetaFlags | ((coherenceU8 & 0xffu) << 24u);
         bb.attrs[localIdx] = attr;
     }
 

@@ -28,6 +28,9 @@ namespace metallic::render {
 // StreamVoxelCluster::flags
 #define METALLIC_STREAM_VOXEL_CLUSTER_FLAG_HAS_UV_DENSITY (1u << 0u)
 
+// StreamVoxelAttribute::packedMeta flags (bits [0..15]=coverage u16, [16..23]=flags, [24..31]=coherence u8)
+#define METALLIC_STREAM_VOXEL_ATTR_FLAG_DOUBLE_SIDED (1u << 16u)
+
 // StreamVoxelVisibleBrick::voxelInstanceIndex bit 31 selects dynamic Assembly proxy array
 // instead of the static/explicit StreamVoxelRuntime instance buffer.
 #define METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT 0x80000000u
@@ -76,7 +79,7 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelAttribute
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedNormal;   // Octahedral snorm16x2
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedUV;       // f16x2
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t materialIndex;  // METALLIC_STREAM_VOXEL_INVALID_INDEX = inherit
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedMeta;     // [0..15] coverage u16, [16..31] reserved
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedMeta;     // [0..15] coverage u16, [16] doubleSided flag, [24..31] coherence u8
 };
 
 // 144 B placed Nanite Voxel instance (curr/prev column-basis world matrices for exact MV).

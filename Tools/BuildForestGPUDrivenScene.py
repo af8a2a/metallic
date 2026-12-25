@@ -213,6 +213,89 @@ def smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     return t * t * (3.0 - 2.0 * t)
 
 
+def dilate_transparent_rgb(
+    im: Image.Image, alpha_cutoff: float = 0.25, edge_passes: int = 12
+) -> Image.Image:
+    """Propagate opaque leaf RGB outward into transparent pixels (alpha < cutoff)
+    so bilinear filtering and mipmap chains never bleed dark halos into MASK foliage.
+    Preserves 100% of opaque RGB (alpha >= cutoff) and 100% of the alpha channel bit-exact."""
+    if im.mode not in ("RGBA", "LA"):
+        return im
+    rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+    alpha_u8 = rgba[:, :, 3]
+    cutoff_u8 = max(1, int(round(alpha_cutoff * 255.0)))
+    orig_valid = alpha_u8 >= cutoff_u8
+    if orig_valid.all() or not orig_valid.any():
+        return im
+
+    rgb = rgba[:, :, :3].astype(np.float32)
+    valid = orig_valid.copy()
+
+    # Phase 1: 8-neighbor morphological edge propagation from opaque leaf silhouettes.
+    offsets = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    for _ in range(edge_passes):
+        if valid.all():
+            break
+        v_pad = np.pad(valid, ((1, 1), (1, 1)), mode="edge")
+        c_pad = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        h, w = valid.shape
+        acc = np.zeros_like(rgb)
+        cnt = np.zeros((h, w), dtype=np.float32)
+        for dy, dx in offsets:
+            nv = v_pad[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            nc = c_pad[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            nv_f = nv.astype(np.float32)
+            acc += nc * nv_f[:, :, None]
+            cnt += nv_f
+        fill = (~valid) & (cnt > 0.0)
+        if not fill.any():
+            break
+        rgb[fill] = acc[fill] / cnt[fill, None]
+        valid |= fill
+
+    # Phase 2: Push-pull hierarchical fill for any remaining deep-background transparent texels.
+    if not valid.all():
+        pyr_rgb: list[np.ndarray] = [rgb]
+        pyr_val: list[np.ndarray] = [valid]
+        cur_rgb = rgb
+        cur_val = valid
+        while not cur_val.all() and (cur_val.shape[0] > 1 or cur_val.shape[1] > 1):
+            h, w = cur_val.shape
+            nh = max(1, (h + 1) // 2)
+            nw = max(1, (w + 1) // 2)
+            # Pad odd edges by repeating last row/col
+            r_pad = np.pad(cur_rgb, ((0, nh * 2 - h), (0, nw * 2 - w), (0, 0)), mode="edge")
+            v_pad = np.pad(cur_val, ((0, nh * 2 - h), (0, nw * 2 - w)), mode="edge").astype(np.float32)
+            r_blk = r_pad.reshape(nh, 2, nw, 2, 3)
+            v_blk = v_pad.reshape(nh, 2, nw, 2)
+            w_sum = v_blk.sum(axis=(1, 3))
+            c_sum = (r_blk * v_blk[:, :, :, :, None]).sum(axis=(1, 3))
+            nxt_val = w_sum > 0.0
+            nxt_rgb = np.zeros((nh, nw, 3), dtype=np.float32)
+            nxt_rgb[nxt_val] = c_sum[nxt_val] / w_sum[nxt_val, None]
+            pyr_rgb.append(nxt_rgb)
+            pyr_val.append(nxt_val)
+            cur_rgb = nxt_rgb
+            cur_val = nxt_val
+
+        for lvl in range(len(pyr_rgb) - 2, -1, -1):
+            child_rgb = pyr_rgb[lvl]
+            child_val = pyr_val[lvl]
+            if child_val.all():
+                continue
+            parent_rgb = pyr_rgb[lvl + 1]
+            ch, cw = child_val.shape
+            up = np.repeat(np.repeat(parent_rgb, 2, axis=0), 2, axis=1)[:ch, :cw]
+            miss = ~child_val
+            child_rgb[miss] = up[miss]
+            child_val[miss] = True
+
+    out = rgba.copy()
+    filled = np.clip(np.rint(rgb), 0.0, 255.0).astype(np.uint8)
+    out[~orig_valid, :3] = filled[~orig_valid]
+    return Image.fromarray(out, mode="RGBA")
+
+
 # ---------------------------------------------------------------------------
 # glTF 2.0 Builder
 # ---------------------------------------------------------------------------
@@ -292,7 +375,13 @@ class GltfBuilder:
         self.accessors.append(acc)
         return idx
 
-    def add_texture_from_path(self, abs_path: Path, max_dim: int = 1024) -> int:
+    def add_texture_from_path(
+        self,
+        abs_path: Path,
+        max_dim: int = 1024,
+        dilate_alpha: bool = False,
+        alpha_cutoff: float = 0.25,
+    ) -> int:
         resolved = abs_path.resolve()
         tex_cache_dir = self.out_dir / "Generated" / "tex"
         tex_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -301,19 +390,25 @@ class GltfBuilder:
             try:
                 with Image.open(resolved) as im:
                     w, h = im.size
-                    if max(w, h) > max_dim:
-                        scale = max_dim / float(max(w, h))
-                        nw = max(1, int(round(w * scale)))
-                        nh = max(1, int(round(h * scale)))
+                    need_resize = max(w, h) > max_dim
+                    need_dilate = dilate_alpha and im.mode in ("RGBA", "LA")
+                    if need_resize or need_dilate:
                         ext = ".png" if im.mode in ("RGBA", "LA") else ".jpg"
                         stem = f"{resolved.parent.name}_{resolved.stem}_{max_dim}{ext}"
                         cached = tex_cache_dir / stem
                         if not cached.exists():
-                            resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
+                            work = dilate_transparent_rgb(im, alpha_cutoff=alpha_cutoff) if need_dilate else im
+                            if need_resize:
+                                scale = max_dim / float(max(w, h))
+                                nw = max(1, int(round(w * scale)))
+                                nh = max(1, int(round(h * scale)))
+                                work = work.resize((nw, nh), Image.Resampling.LANCZOS)
+                                if need_dilate:
+                                    work = dilate_transparent_rgb(work, alpha_cutoff=alpha_cutoff)
                             if ext == ".jpg":
-                                resized.convert("RGB").save(cached, quality=92)
+                                work.convert("RGB").save(cached, quality=92)
                             else:
-                                resized.save(cached, optimize=True)
+                                work.save(cached, optimize=True)
                         final_path = cached
             except Exception:
                 final_path = resolved
@@ -974,15 +1069,26 @@ def import_gltf_as_single_mesh(
 ) -> tuple[int, tuple[float, float, float]]:
     doc, bufs = _load_gltf_or_glb(src_path)
 
+    mask_base_tex_cutoffs: dict[int, float] = {}
+    for sm in doc.get("materials", []):
+        if sm.get("alphaMode") == "MASK":
+            bct = sm.get("pbrMetallicRoughness", {}).get("baseColorTexture")
+            if isinstance(bct, dict) and "index" in bct:
+                mask_base_tex_cutoffs[bct["index"]] = float(sm.get("alphaCutoff", 0.5))
+
     src_tex_to_dst: dict[int, int] = {}
     for ti, tex in enumerate(doc.get("textures", [])):
         img_idx = tex.get("source")
         if img_idx is None:
             continue
         img = doc["images"][img_idx]
+        dilate_tex = ti in mask_base_tex_cutoffs
+        tex_cutoff = mask_base_tex_cutoffs.get(ti, 0.25)
         if "uri" in img and not img["uri"].startswith("data:"):
             img_path = (src_path.parent / img["uri"]).resolve()
-            src_tex_to_dst[ti] = builder.add_texture_from_path(img_path, max_dim=1024)
+            src_tex_to_dst[ti] = builder.add_texture_from_path(
+                img_path, max_dim=1024, dilate_alpha=dilate_tex, alpha_cutoff=tex_cutoff
+            )
         elif "bufferView" in img:
             bv = doc["bufferViews"][img["bufferView"]]
             raw = bufs[bv["buffer"]][bv.get("byteOffset", 0) : bv.get("byteOffset", 0) + bv["byteLength"]]
@@ -991,7 +1097,9 @@ def import_gltf_as_single_mesh(
             out_img = gen_dir / f"{prefix}_img{img_idx}{ext}"
             if not out_img.exists():
                 out_img.write_bytes(raw)
-            src_tex_to_dst[ti] = builder.add_texture_from_path(out_img, max_dim=1024)
+            src_tex_to_dst[ti] = builder.add_texture_from_path(
+                out_img, max_dim=1024, dilate_alpha=dilate_tex, alpha_cutoff=tex_cutoff
+            )
 
     src_mat_to_dst: dict[int, int] = {}
     for mi, sm in enumerate(doc.get("materials", [])):
@@ -1192,7 +1300,11 @@ def import_speedtree_xml_full_canopy(
                     has_alpha = im.mode in ("RGBA", "LA")
             except Exception:
                 pass
-            pbr["baseColorTexture"] = {"index": builder.add_texture_from_path(alb_path, max_dim=1024)}
+            pbr["baseColorTexture"] = {
+                "index": builder.add_texture_from_path(
+                    alb_path, max_dim=1024, dilate_alpha=has_alpha, alpha_cutoff=0.42
+                )
+            }
         mat_doc: dict[str, Any] = {
             "name": f"{species_name}_{mname}",
             "pbrMetallicRoughness": pbr,

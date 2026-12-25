@@ -41,6 +41,7 @@ inline constexpr uint32_t kMeshletStreamVoxelInvalidIndex = 0xffffffffu;
 inline constexpr uint32_t kMeshletStreamVoxelInstFlagVisible = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamVoxelInstFlagAssemblyProxy = 1u << 1u;
 inline constexpr uint32_t kMeshletStreamVoxelClusterFlagHasUvDensity = 1u << 0u;
+inline constexpr uint32_t kMeshletStreamVoxelAttrFlagDoubleSided = 1u << 16u;
 
 inline constexpr uint32_t kMeshletStreamPayloadAttributePosition = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamPayloadAttributeNormal = 1u << 1u;

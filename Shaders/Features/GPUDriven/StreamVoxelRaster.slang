@@ -19,6 +19,8 @@ static const uint kVoxelCounterBin1x1Word        = 21u;
 static const uint kVoxelCounterBinMultiWord      = 22u;
 static const uint kVoxelFrameIgnOffsetWord       = 23u;
 static const uint kVoxelFrameIsOrthoWord         = 24u;
+static const uint kVoxelBinFlagSoftEdge          = 0x80000000u;
+static const uint kVoxelBinFlagCoverage          = 0x40000000u;
 
 // Pass 1 (CullCompact, 128 threads/instance) shared state (eliminates 128x redundant instance setup).
 groupshared uint   gVisInstSlot;
@@ -616,7 +618,7 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
             uint slot1x1 = wave1x1Base + prefix1x1;
             if (slot1x1 < gPush.bin1x1Capacity) {
                 StreamVoxelBin1x1Item item;
-                item.vbIndexAndFlags = vbSlot & 0x00ffffffu;
+                item.vbIndexAndFlags = (vbSlot & 0x00ffffffu) | (useSoftEdge ? kVoxelBinFlagCoverage : 0u);
                 item.visInstIndex = visInstSlot;
                 item.packedPixel = (uint(minPx.x) & 0xffffu) | (uint(minPx.y) << 16u);
                 item.maxCornerKey = maxCornerKey;
@@ -654,9 +656,10 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
         uint myMultiBase = waveMultiBase + WavePrefixSum(multiItems);
         if (multiItems == 1u) {
             if (myMultiBase < gPush.binMultiCapacity) {
-                bool soft = useSoftEdge && (max(rectW, rectH) > 5u);
+                uint binFlags = (useSoftEdge ? kVoxelBinFlagCoverage : 0u) |
+                                ((useSoftEdge && (max(rectW, rectH) > 5u)) ? kVoxelBinFlagSoftEdge : 0u);
                 StreamVoxelBinMultiItem item;
-                item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((rectW - 1u) << 24u) | (soft ? 0x80000000u : 0u);
+                item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((rectW - 1u) << 24u) | binFlags;
                 item.visInstRectH = (visInstSlot & 0x00ffffffu) | ((rectH - 1u) << 24u);
                 item.packedMinPixel = (uint(minPx.x) & 0xffffu) | (uint(minPx.y) << 16u);
                 item.maxCornerKey = maxCornerKey;
@@ -664,7 +667,7 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
             }
         } else if (multiItems > 1u) {
             uint cursor = myMultiBase;
-            uint softBit = useSoftEdge ? 0x80000000u : 0u;
+            uint binFlags = useSoftEdge ? (kVoxelBinFlagCoverage | kVoxelBinFlagSoftEdge) : 0u;
             for (uint ty = 0u; ty < tilesY; ++ty) {
                 int tMinY = minPx.y + int(ty << 4u);
                 int tMaxY = min(tMinY + 15, maxPx.y);
@@ -675,7 +678,7 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
                     uint tW = uint(tMaxX - tMinX + 1);
                     if (cursor < gPush.binMultiCapacity) {
                         StreamVoxelBinMultiItem item;
-                        item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((tW - 1u) << 24u) | softBit;
+                        item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((tW - 1u) << 24u) | binFlags;
                         item.visInstRectH = (visInstSlot & 0x00ffffffu) | ((tH - 1u) << 24u);
                         item.packedMinPixel = (uint(tMinX) & 0xffffu) | (uint(tMinY) << 16u);
                         item.maxCornerKey = maxCornerKey;
@@ -718,13 +721,26 @@ void rasterize1x1Bricks<let bOrtho : bool>(uint3 groupID, uint lane)
             let bricks = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelBrick>>(gPush.bricksBuffer));
             let visibleInstances = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelVisibleInstance>>(gPush.visibleInstancesBuffer));
 
-            uint brickIdx = visibleBricks[vbIdx].brickIndex;
-            DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[brickIdx]);
+            StreamVoxelVisibleBrick vb = visibleBricks[vbIdx];
+            DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[vb.brickIndex]);
             StreamVoxelVisibleInstance inst = visibleInstances[item.visInstIndex];
 
-            float3 sp = float3(brick.startPos);
+            uint attrBase = 0xffffffffu;
+            float baseIgn = 0.0;
+            bool useCoverage = ((item.vbIndexAndFlags & kVoxelBinFlagCoverage) != 0u) &&
+                               (gPush.attributesBuffer != 0xffffffffu) &&
+                               (gPush.attributeCount > 0u);
             float fpx = float(px);
             float fpy = float(py);
+            if (useCoverage) {
+                let clusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.clustersBuffer));
+                attrBase = clusters[vb.clusterIndex].attrBaseOffset + brick.vertOffset;
+                float ignFrameOffset = asfloat(indirectArgs[kVoxelFrameIgnOffsetWord]);
+                float2 ignCoord = float2(fpx + ignFrameOffset, fpy + ignFrameOffset);
+                baseIgn = frac(52.9829189 * frac(dot(ignCoord, float2(0.06711056, 0.00583715))));
+            }
+
+            float3 sp = float3(brick.startPos);
             float3 roLocal;
             float3 rdLocal;
             if (!bOrtho) {
@@ -750,13 +766,25 @@ void rasterize1x1Bricks<let bOrtho : bool>(uint3 groupID, uint lane)
                 float3 safeDir = asfloat(asuint(max(abs(rdLocal), float3(eps, eps, eps))) | (asuint(rdLocal) & 0x80000000u));
                 float2 hitInterval = streamVoxelIntersectBox(roLocal, 1.0 / safeDir, float3(0.0), float3(1.0, 1.0, 1.0));
                 if (hitInterval.x < hitInterval.y) {
-                    hitVoxel = 0u;
-                    hitT = lerp(hitInterval.x, hitInterval.y, 0.15);
-                    didHit = true;
+                    bool accepted = true;
+                    if (attrBase != 0xffffffffu && attrBase < gPush.attributeCount) {
+                        let attributes = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelAttribute>>(gPush.attributesBuffer));
+                        uint covU16 = attributes[attrBase].packedMeta & 0xffffu;
+                        if (covU16 < 65000u) {
+                            accepted = baseIgn <= (float(covU16) * (1.0 / 65535.0));
+                        }
+                    }
+                    if (accepted) {
+                        hitVoxel = 0u;
+                        hitT = lerp(hitInterval.x, hitInterval.y, 0.15);
+                        didHit = true;
+                    }
                 }
             } else {
-                didHit = streamVoxelTraceBrickDDASoft(
-                    roLocal, rdLocal, brick.reverseBrickBits, brick.brickMax, inst.baseVec0[3], -1.0, hitVoxel, hitT);
+                didHit = streamVoxelTraceBrickDDACoverage(
+                    roLocal, rdLocal, brick.reverseBrickBits, brick.brickMax, inst.baseVec0[3],
+                    baseIgn, false, attrBase, gPush.attributeCount, gPush.attributesBuffer,
+                    hitVoxel, hitT);
             }
 
             if (didHit) {
@@ -821,6 +849,7 @@ void drainMultiBrickBatch<let bOrtho : bool>(
     uint2 laneRevBits,
     float3 laneStartPos,
     uint laneBrickMaxFlags,
+    uint laneAttrBase,
     StructuredBuffer<StreamVoxelVisibleInstance> visibleInstances,
     RWStructuredBuffer<uint64_t> pixelBuffer,
     inout uint laneTested,
@@ -839,6 +868,7 @@ void drainMultiBrickBatch<let bOrtho : bool>(
         WaveReadLaneAt(laneStartPos.y, srcLane),
         WaveReadLaneAt(laneStartPos.z, srcLane));
     uint srcBrickMaxFlags = WaveReadLaneAt(laneBrickMaxFlags, srcLane);
+    uint srcAttrBase = WaveReadLaneAt(laneAttrBase, srcLane);
 
     if (lane < batchCount) {
         uint px = (packed >> 5u) & 0x3fffu;
@@ -868,16 +898,18 @@ void drainMultiBrickBatch<let bOrtho : bool>(
             (srcBrickMaxFlags >> 3u) & 7u,
             (srcBrickMaxFlags >> 6u) & 7u);
         bool useSoftEdge = (srcBrickMaxFlags & 0x200u) != 0u;
-        float softEdgeNoise = -1.0;
-        if (useSoftEdge) {
+        float baseIgn = 0.0;
+        if (useSoftEdge || srcAttrBase != 0xffffffffu) {
             float2 ignCoord = float2(fpx + ignFrameOffset, fpy + ignFrameOffset);
-            softEdgeNoise = frac(52.9829189 * frac(dot(ignCoord, float2(0.06711056, 0.00583715))));
+            baseIgn = frac(52.9829189 * frac(dot(ignCoord, float2(0.06711056, 0.00583715))));
         }
 
         uint hitVoxel = 0u;
         float hitT = 0.0;
-        if (streamVoxelTraceBrickDDASoft(
-                roLocal, rdLocal, srcRevBits, srcBrickMax, inst.baseVec0[3], softEdgeNoise, hitVoxel, hitT)) {
+        if (streamVoxelTraceBrickDDACoverage(
+                roLocal, rdLocal, srcRevBits, srcBrickMax, inst.baseVec0[3],
+                baseIgn, useSoftEdge, srcAttrBase, gPush.attributeCount, gPush.attributesBuffer,
+                hitVoxel, hitT)) {
             float depth = 0.0;
             bool validHit = false;
             if (!bOrtho) {
@@ -918,6 +950,7 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
     uint2 laneRevBits = uint2(0u, 0u);
     float3 laneStartPos = float3(0.0);
     uint laneBrickMaxFlags = 0u;
+    uint laneAttrBase = 0xffffffffu;
 
     let visibleBricks = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelVisibleBrick>>(gPush.visibleBricksBuffer));
     let bricks = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelBrick>>(gPush.bricksBuffer));
@@ -929,21 +962,28 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
         StreamVoxelBinMultiItem item = binMulti[itemIdx];
         laneVbIdx = item.vbIndexRectWFlags & 0x00ffffffu;
         rectW = ((item.vbIndexRectWFlags >> 24u) & 31u) + 1u;
-        bool useSoftEdge = (item.vbIndexRectWFlags & 0x80000000u) != 0u;
+        bool useSoftEdge = (item.vbIndexRectWFlags & kVoxelBinFlagSoftEdge) != 0u;
+        bool useCoverage = ((item.vbIndexRectWFlags & kVoxelBinFlagCoverage) != 0u) &&
+                           (gPush.attributesBuffer != 0xffffffffu) &&
+                           (gPush.attributeCount > 0u);
         laneVisInstIdx = item.visInstRectH & 0x00ffffffu;
         uint rectH = ((item.visInstRectH >> 24u) & 31u) + 1u;
         minPx = int2(int(item.packedMinPixel & 0xffffu), int(item.packedMinPixel >> 16u));
         maxCornerKey = item.maxCornerKey;
         numPixels = rectW * rectH;
 
-        uint brickIdx = visibleBricks[laneVbIdx].brickIndex;
-        DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[brickIdx]);
+        StreamVoxelVisibleBrick vb = visibleBricks[laneVbIdx];
+        DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[vb.brickIndex]);
         laneRevBits = brick.reverseBrickBits;
         laneStartPos = float3(brick.startPos);
         laneBrickMaxFlags = (brick.brickMax.x & 7u) |
                             ((brick.brickMax.y & 7u) << 3u) |
                             ((brick.brickMax.z & 7u) << 6u) |
                             (useSoftEdge ? 0x200u : 0u);
+        if (useCoverage) {
+            let clusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.clustersBuffer));
+            laneAttrBase = clusters[vb.clusterIndex].attrBaseOffset + brick.vertOffset;
+        }
     }
 
     uint pixelPrefix = WavePrefixSum(numPixels);
@@ -1048,7 +1088,7 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
             drainMultiBrickBatch<bOrtho>(
                 batchCount, queueReadOffset, lane, ignFrameOffset,
                 waveUniformInst, waveInst,
-                laneVisInstIdx, laneVbIdx, laneRevBits, laneStartPos, laneBrickMaxFlags,
+                laneVisInstIdx, laneVbIdx, laneRevBits, laneStartPos, laneBrickMaxFlags, laneAttrBase,
                 visibleInstances, pixelBuffer, laneTested, laneHits);
             GroupMemoryBarrierWithGroupSync();
             queueNumElements -= batchCount;

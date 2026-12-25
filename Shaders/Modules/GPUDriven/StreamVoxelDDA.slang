@@ -127,13 +127,17 @@ public float2 streamVoxelIntersectBox(float3 ro, float3 invDir, float3 bMin, flo
 // Ray is expressed in Brick-local voxel coordinates [0, brickMax] (each voxel is a unit cube [0,1]^3).
 // When softEdgeNoise in [0, 1] is provided (temporal far-LOD foliage proxies), grazing rays through the
 // outer cube corners stochastically continue through the brick to soften square silhouettes under TAA/DLSS.
-public bool streamVoxelTraceBrickDDASoft(
+public bool streamVoxelTraceBrickDDACoverage(
     float3 rayOrigin,
     float3 rayDir,
     uint2 reverseBrickBits,
     uint3 brickMax,
     float bias,
-    float softEdgeNoise,
+    float baseIgn,
+    bool useSoftEdge,
+    uint attrBase,
+    uint attrCount,
+    uint attributesBufferHandle,
     out uint outVoxelIndex,
     out float outHitT)
 {
@@ -176,20 +180,42 @@ public bool streamVoxelTraceBrickDDASoft(
         uint word = voxelIdx < 32u ? reverseBrickBits.y : reverseBrickBits.x;
         if (int(word << (voxelIdx & 31u)) < 0) {
             bool accepted = true;
-            if (softEdgeNoise >= 0.0) {
-                float3 vCenter = float3(
-                    float(voxelIdx & 3u),
-                    float((voxelIdx >> 2u) & 3u),
-                    float(voxelIdx >> 4u)) + 0.5;
-                float3 toCenter = vCenter - rayOrigin;
-                float invDirLenSq = 1.0 / max(dot(safeDir, safeDir), 1e-12);
-                float tProj = dot(toCenter, safeDir) * invDirLenSq;
-                float3 diff = (rayOrigin + safeDir * tProj) - vCenter;
-                float rDistSq = dot(diff, diff);
-                if (rDistSq > 0.1936) {
-                    // sqrt-free quadratic rDistSq falloff matching ((0.74 - sqrt(rDistSq)) / 0.30)^2.
-                    float edgeProb = saturate((0.5476 - rDistSq) * 2.8248588);
-                    accepted = softEdgeNoise <= (edgeProb * edgeProb);
+            if (useSoftEdge || attrBase != 0xffffffffu) {
+                float acceptProb = 1.0;
+                if (attrBase != 0xffffffffu && attributesBufferHandle != 0xffffffffu) {
+                    uint attrIdx = attrBase + streamVoxelPrefixSum64(reverseBrickBits, voxelIdx);
+                    if (attrIdx < attrCount) {
+                        let attributes = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelAttribute>>(attributesBufferHandle));
+                        uint covU16 = attributes[attrIdx].packedMeta & 0xffffu;
+                        // Fast-path: solid bark trunks, rocks, and dense interior cores (cov >= 0.992) stay opaque.
+                        if (covU16 < 65000u) {
+                            acceptProb = float(covU16) * (1.0 / 65535.0);
+                        }
+                    }
+                }
+                if (useSoftEdge) {
+                    float3 vCenter = float3(
+                        float(voxelIdx & 3u),
+                        float((voxelIdx >> 2u) & 3u),
+                        float(voxelIdx >> 4u)) + 0.5;
+                    float3 toCenter = vCenter - rayOrigin;
+                    float invDirLenSq = 1.0 / max(dot(safeDir, safeDir), 1e-12);
+                    float tProj = dot(toCenter, safeDir) * invDirLenSq;
+                    float3 diff = (rayOrigin + safeDir * tProj) - vCenter;
+                    float rDistSq = dot(diff, diff);
+                    if (rDistSq > 0.1936) {
+                        // sqrt-free quadratic rDistSq falloff matching ((0.74 - sqrt(rDistSq)) / 0.30)^2.
+                        // Combine via min() rather than multiply so sparse foliage voxels (cov < 1.0)
+                        // are not double-thinned at grazing cube corners.
+                        float edgeProb = saturate((0.5476 - rDistSq) * 2.8248588);
+                        acceptProb = min(acceptProb, edgeProb * edgeProb);
+                    }
+                }
+                if (acceptProb < 0.999) {
+                    // Cranley-Patterson golden-ratio shift of IGN preserves blue-noise spatial
+                    // stratification per voxel while decorrelating consecutive DDA steps along a ray.
+                    float stepNoise = frac(baseIgn + float(voxelIdx) * 0.61803398875 + float(iter) * 0.38196601125);
+                    accepted = stepNoise <= acceptProb;
                 }
             }
             if (accepted) {
@@ -222,6 +248,24 @@ public bool streamVoxelTraceBrickDDASoft(
         tNext.z += bZ ? tDelta.z : 0.0;
     }
     return false;
+}
+
+public bool streamVoxelTraceBrickDDASoft(
+    float3 rayOrigin,
+    float3 rayDir,
+    uint2 reverseBrickBits,
+    uint3 brickMax,
+    float bias,
+    float softEdgeNoise,
+    out uint outVoxelIndex,
+    out float outHitT)
+{
+    return streamVoxelTraceBrickDDACoverage(
+        rayOrigin, rayDir, reverseBrickBits, brickMax, bias,
+        softEdgeNoise >= 0.0 ? softEdgeNoise : 0.0,
+        softEdgeNoise >= 0.0,
+        0xffffffffu, 0u, 0xffffffffu,
+        outVoxelIndex, outHitT);
 }
 
 public bool streamVoxelTraceBrickDDA(
