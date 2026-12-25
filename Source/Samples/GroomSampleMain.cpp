@@ -1827,6 +1827,7 @@ int runNeuralHairBenchmark(const std::filesystem::path& outDir, bool enableValid
         {"blonde_debug_diff", "neural", "quality", hasCoopVec ? "coopVec" : "portable", "diffHeatmap", GroomHairDyePreset::HoneyBlonde},
         {"silver_split_quality", "splitCompare", "quality", hasCoopVec ? "coopVec" : "portable", "none", GroomHairDyePreset::PlatinumSilver},
         {"sakura_split_quality", "splitCompare", "quality", hasCoopVec ? "coopVec" : "portable", "none", GroomHairDyePreset::SakuraRose},
+        {"midnight_split_quality", "splitCompare", "quality", hasCoopVec ? "coopVec" : "portable", "none", GroomHairDyePreset::MidnightBlue},
     };
     if (!hasCoopVec) {
         std::erase_if(runs, [](const RunSpec& r) { return std::string_view(r.backend) == "coopVec"; });

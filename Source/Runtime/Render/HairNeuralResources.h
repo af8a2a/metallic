@@ -24,6 +24,7 @@ inline constexpr uint32_t kHairNeuralMlpMaxHiddenLayers = 4u;
 inline constexpr uint32_t kHairNeuralMlpMaxLayers = 8u; // Fits weightOffsets0 + weightOffsets1.
 inline constexpr uint32_t kHairNeuralFeatureSchemaV2 = 2u;
 inline constexpr uint32_t kHairNeuralOutputModeExp3 = 2u; // HairMultiScatterExp3
+inline constexpr uint32_t kHairNeuralFlagFullGamut = 1u;  // Trained across full RGB dyed + achromatic + white-furnace gamut
 
 enum class HairNeuralProfile : uint32_t {
     Performance = 0u, // 2x16 (680 params, ~2.9 KiB)

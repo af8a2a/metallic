@@ -49,8 +49,8 @@ bool validateHairMetadata(const HairNeuralMlpMetadata& meta, const std::filesyst
     if (meta.featureSchemaVersion != kHairNeuralFeatureSchemaV2 ||
         meta.outputMode != kHairNeuralOutputModeExp3 ||
         meta.activationType != 0u ||
-        meta.flags != 0u) {
-        log = "Hair neural MLP metadata schema/outputMode/activation unsupported at " + path.string();
+        (meta.flags & ~kHairNeuralFlagFullGamut) != 0u) {
+        log = "Hair neural MLP metadata schema/outputMode/activation/flags unsupported at " + path.string();
         return false;
     }
     if (!std::isfinite(meta.outputScale) || meta.outputScale < 0.5f || meta.outputScale > 2.0f ||

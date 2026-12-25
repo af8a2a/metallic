@@ -278,7 +278,7 @@ struct StrandParameters
     StrandUInt neuralMode;              // 0: DualScattering, 1: NeuralMS, 2: SplitCompare (Dual | Neural)
     StrandUInt neuralLayerStrategy;     // 0: Cached (8mm/tangent), 1: AllLayers, 2: FrontLayerOnly
     StrandUInt neuralDebugView;         // 0: None, 1: TauLight, 2: TauNear, 3: TauAvg, 4: PhiMs, 5: PsiEnv, 6: DiffHeatmap
-    StrandUInt neuralFlags;             // bit 0: neural weights valid, bit 1: coopVec active
+    StrandUInt neuralFlags;             // bit 0: neural weights valid, bit 1: coopVec active, bit 2: full-gamut weights (1-pass dyed/silver)
     STRAND_UINT4(neuralWeightOffsets0); // layers 0..3 weight byte offsets
     STRAND_UINT4(neuralWeightOffsets1); // layers 4..7 weight byte offsets
     STRAND_UINT4(neuralBiasOffsets0);   // layers 0..3 bias byte offsets

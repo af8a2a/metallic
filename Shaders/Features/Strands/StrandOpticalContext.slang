@@ -200,13 +200,14 @@ void strandOpticalContextIntegrateMain(uint3 tid : SV_DispatchThreadID)
     float3 gx0 = float3(tid) + 0.5f;
     float3 worldPos = boundsMin + gx0 * voxelSize;
 
-    // Solid head collider handling: deep interior saturates at 12.0; thin scalp-adjacent layer
-    // projects just outside the collider surface so GPU trilinear filtering at roots has zero black bleed.
+    // Solid head/shoulder collider handling: empty deep interior saturates at 12.0; thin scalp-adjacent
+    // layer AND any voxel containing splatted hair segments (e.g. resting tips grazing a shoulder capsule)
+    // project just outside the collider surface so GPU trilinear filtering has zero black/OOD bleed.
     bool hasColliders = p.colliderCount > 0u;
     int3 startCell = int3(tid);
     if (hasColliders && (selfRaw & kOptColliderSolidBit) != 0u) {
         float sdf = evalHeadCollidersSdf(p, worldPos);
-        if (sdf < -0.055f * charD) {
+        if (sdf < -0.055f * charD && localSigmaT <= 1e-4f) {
             resolveUniform(p.outOpticalContextLut)[tid] = float4(kOptTauMax, kOptTauMax, kOptTauMax, 0.0f);
             return;
         }

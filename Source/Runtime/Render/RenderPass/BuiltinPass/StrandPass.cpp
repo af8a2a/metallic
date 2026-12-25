@@ -2612,7 +2612,8 @@ public:
             p.neuralDecodeParams[1] = res.metadata.logitMax;
             p.neuralDecodeParams[2] = res.metadata.outputBias;
             p.neuralDecodeParams[3] = res.metadata.outputScale;
-            p.neuralFlags = 1u | (neuralUseCoopVec ? 2u : 0u);
+            const bool neuralFullGamut = (res.metadata.flags & kHairNeuralFlagFullGamut) != 0u;
+            p.neuralFlags = 1u | (neuralUseCoopVec ? 2u : 0u) | (neuralFullGamut ? 4u : 0u);
 
             auto externalOptLut = context.inputTexture("opticalContextLut");
             if (externalOptLut.valid()) {

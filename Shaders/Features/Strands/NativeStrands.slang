@@ -3753,9 +3753,10 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float features[16];
             float3 transRgb = float3(0.0);
             bool isOffManifold = false;
+            bool isFullGamutWeights = (p.neuralFlags & 4u) != 0u;
             if (needNeuralEval) {
                 transRgb = exp2(-2.0 * max(sigmaA, float3(0.0)) * 1.44269504);
-                isOffManifold = !Metallic.Hair.isHairTransOnMelaninManifold(transRgb);
+                isOffManifold = !isFullGamutWeights && !Metallic.Hair.isHairTransOnMelaninManifold(transRgb);
                 float3 queryTrans0 = isOffManifold
                     ? Metallic.Hair.projectScalarTransToEumelanin(transRgb.x)
                     : transRgb;
