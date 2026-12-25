@@ -11,6 +11,7 @@ public static const uint kStreamVoxelRecordMask    = METALLIC_STREAM_VOXEL_RECOR
 public static const uint kStreamVoxelInvalidIndex  = METALLIC_STREAM_VOXEL_INVALID_INDEX;
 public static const uint kStreamVoxelInstFlagVisible = METALLIC_STREAM_VOXEL_INST_FLAG_VISIBLE;
 public static const uint kStreamVoxelInstFlagAssemblyProxy = METALLIC_STREAM_VOXEL_INST_FLAG_ASSEMBLY_PROXY;
+public static const uint kStreamVoxelClusterFlagHasUvDensity = METALLIC_STREAM_VOXEL_CLUSTER_FLAG_HAS_UV_DENSITY;
 public static const uint kStreamVoxelDynamicInstBit = METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT;
 public static const uint kStreamVoxelRayInstanceIdBit = METALLIC_STREAM_VOXEL_RAY_INSTANCE_BIT;
 public static const uint kStreamVoxelRayDynamicBit    = METALLIC_STREAM_VOXEL_RAY_DYNAMIC_BIT;
@@ -194,7 +195,9 @@ public bool streamVoxelTraceBrickDDASoft(
             if (accepted) {
                 float tNextMin = min(tNext.x, min(tNext.y, tNext.z));
                 outVoxelIndex = voxelIdx;
-                outHitT = 0.5 * (tCurr + min(tNextMin, hitInterval.y));
+                // Bias written voxel depth near the entry face rather than deep cell midpoint
+                // so 10-40 cm mid/far voxels do not recess behind fallback triangle shadow shells.
+                outHitT = lerp(tCurr, min(tNextMin, hitInterval.y), 0.15);
                 return true;
             }
         }

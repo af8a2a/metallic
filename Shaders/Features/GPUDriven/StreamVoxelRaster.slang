@@ -751,7 +751,7 @@ void rasterize1x1Bricks<let bOrtho : bool>(uint3 groupID, uint lane)
                 float2 hitInterval = streamVoxelIntersectBox(roLocal, 1.0 / safeDir, float3(0.0), float3(1.0, 1.0, 1.0));
                 if (hitInterval.x < hitInterval.y) {
                     hitVoxel = 0u;
-                    hitT = 0.5 * (hitInterval.x + hitInterval.y);
+                    hitT = lerp(hitInterval.x, hitInterval.y, 0.15);
                     didHit = true;
                 }
             } else {

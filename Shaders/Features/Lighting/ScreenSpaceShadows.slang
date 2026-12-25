@@ -149,6 +149,22 @@ float shadowRandom(inout uint seed)
     return float(seed >> 8) * (1.0 / 16777216.0);
 }
 
+// Preserves exact baseBias for close-up geometry (viewZ <= 20 m) while scaling
+// bias gently with distance to clear LOD/voxel-to-fallback-BLAS depth offsets.
+float3 shadowRayOriginWithBias(float3 position, float3 normal, float3 lightDir, float baseBias, float viewZ,
+    bool isCelestial, float maxLightDist)
+{
+#if METALLIC_SHADOW_RAY_CAPTURE
+    return position + normal * baseBias;
+#else
+    float distBias = min(max(viewZ - 20.0, 0.0) * 0.0022, 0.45);
+    if (!isCelestial) {
+        distBias = min(distBias, max(maxLightDist * 0.15 - baseBias, 0.0));
+    }
+    return position + normal * (baseBias + distBias) + lightDir * (distBias * 0.6);
+#endif
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
@@ -219,7 +235,7 @@ void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
         float3 tangent = normalize(cross(abs(lightDir.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0), lightDir));
         float3 bitangent = cross(lightDir, tangent);
         float3 disk = radius * (cos(angle) * tangent + sin(angle) * bitangent);
-        float3 origin = position + normal * p.trace.z;
+        float3 origin = shadowRayOriginWithBias(position, normal, lightDir, p.trace.z, viewZ, true, p.trace.x);
         float3 direction = normalize(lightDir + p.trace.w * disk);
         float rayLength = p.trace.x;
         if (rayLength > 0.001) {
@@ -255,7 +271,7 @@ void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
         float3 bitangent = cross(light.direction, tangent);
         float angularRadius = celestialSource ? p.trace.w : p.shape.x / max(light.distance, 1e-4);
         float3 disk = radius * (cos(angle) * tangent + sin(angle) * bitangent);
-        float3 origin = position + normal * p.trace.z;
+        float3 origin = shadowRayOriginWithBias(position, normal, light.direction, p.trace.z, viewZ, celestialSource, light.distance);
         float3 direction;
         float rayLength = p.trace.x;
         if (celestialSource) {
@@ -309,7 +325,7 @@ void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
             // NRD-Sample/TraceOpaque.cs.hlsl: sample the source disk, query the
             // scene TLAS, then pack the blocker distance and tan(angular radius).
             float3 disk = radius * (cos(angle) * tangent + sin(angle) * bitangent);
-            float3 origin = position + normal * p.trace.z;
+            float3 origin = shadowRayOriginWithBias(position, normal, light.direction, p.trace.z, viewZ, celestialSource, light.distance);
             float3 direction;
             float rayLength = p.trace.x;
             if (celestialSource) {

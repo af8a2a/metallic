@@ -40,6 +40,7 @@ inline constexpr uint32_t kMeshletStreamAssemblyInstFlagWind = 1u << 2u;
 inline constexpr uint32_t kMeshletStreamVoxelInvalidIndex = 0xffffffffu;
 inline constexpr uint32_t kMeshletStreamVoxelInstFlagVisible = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamVoxelInstFlagAssemblyProxy = 1u << 1u;
+inline constexpr uint32_t kMeshletStreamVoxelClusterFlagHasUvDensity = 1u << 0u;
 
 inline constexpr uint32_t kMeshletStreamPayloadAttributePosition = 1u << 0u;
 inline constexpr uint32_t kMeshletStreamPayloadAttributeNormal = 1u << 1u;
@@ -326,7 +327,7 @@ struct MeshletStreamVoxelCluster {
     float voxelSize = 0.0f;
     float occupancy = 1.0f;
     uint32_t flags = 0;
-    uint32_t reserved0 = 0;
+    float uvDensityLodConstant = 0.0f;
 };
 
 struct MeshletStreamVoxelAttribute {

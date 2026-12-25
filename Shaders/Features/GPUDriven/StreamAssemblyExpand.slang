@@ -10,14 +10,37 @@ using Metallic.GPUDriven;
 [[vk::push_constant]] ConstantBuffer<StreamAssemblyExpandPush> gPush;
 
 static const uint kAssemblyExpandFlagLateRecovered = 1u << 9u;
+static const uint kAssemblyGroupFlagHasMatFlags    = 1u << 10u;
+static const uint kAssemblyGroupFlagDoubleSided    = 1u << 11u;
+static const uint kAssemblyGroupFlagAlphaMasked    = 1u << 12u;
+static const uint kAssemblyGroupFlagAlphaBlend     = 1u << 13u;
 
 groupshared uint gAssemblyVisible;
 groupshared uint gUseCoarseProxy;
+groupshared uint gMaterialBufferHandle;
 groupshared uint gBaseTransformSlot;
+groupshared uint gBaseMatFlags;
 groupshared uint gBaseEmitted;
 groupshared uint gBaseMissing;
 groupshared uint gBaseSelected;
 groupshared uint gBaseCutBits[32];
+
+uint resolveAssemblyMaterialFlags(uint effectiveMat, uint matBufHandle)
+{
+    if (matBufHandle == 0xffffffffu || effectiveMat == kStreamAssemblyInvalidIndex) {
+        return 0u;
+    }
+    StructuredBuffer<GPUDrivenPreviewMaterial> materials =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewMaterial>>(matBufHandle));
+    uint matCount, matStride;
+    materials.GetDimensions(matCount, matStride);
+    if (effectiveMat >= matCount) { return 0u; }
+    uint mFlags = materials[effectiveMat].identity.w;
+    return kAssemblyGroupFlagHasMatFlags |
+        ((mFlags & kInstanceDoubleSided) != 0u ? kAssemblyGroupFlagDoubleSided : 0u) |
+        ((mFlags & kInstanceAlphaMasked) != 0u ? kAssemblyGroupFlagAlphaMasked : 0u) |
+        ((mFlags & kInstanceAlphaBlend) != 0u ? kAssemblyGroupFlagAlphaBlend : 0u);
+}
 
 struct AssemblyCameraCache
 {
@@ -369,6 +392,7 @@ void emitPrimitiveGroupsForAssembly(
     uint effectiveMat = materialOverride != kStreamAssemblyInvalidIndex
         ? materialOverride
         : prim.materialIndex;
+    extraGroupFlags |= resolveAssemblyMaterialFlags(effectiveMat, gMaterialBufferHandle);
 
     uint tSlot = allocateAssemblyTransformSlot(prevW0, prevW1, prevW2, prevW3, runtimeTransforms, stats);
     uint emittedHere = 0u;
@@ -550,6 +574,7 @@ void emitBasePrimitiveCooperativeForAssembly(
 
     if (lane == 0u) {
         gBaseTransformSlot = allocateAssemblyTransformSlot(prevW0, prevW1, prevW2, prevW3, runtimeTransforms, stats);
+        gBaseMatFlags = resolveAssemblyMaterialFlags(effectiveMat, gMaterialBufferHandle);
         gBaseEmitted = 0u;
         gBaseMissing = 0u;
         gBaseSelected = 0u;
@@ -557,6 +582,7 @@ void emitBasePrimitiveCooperativeForAssembly(
     if (lane < 32u) { gBaseCutBits[lane] = 0u; }
     GroupMemoryBarrierWithGroupSync();
     uint tSlot = gBaseTransformSlot;
+    extraGroupFlags |= gBaseMatFlags;
 
     float partScale = max(length(currW0.xyz), max(length(currW1.xyz), length(currW2.xyz)));
     float lodThreshold = max(params.lodPixelError, 0.25);
@@ -774,6 +800,11 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         gCamCache = camCache0;
         gAssemblyVisible = 0u;
         gUseCoarseProxy = 0u;
+        gMaterialBufferHandle = 0xffffffffu;
+        if (gPush.rasterBindingsBuffer != 0xffffffffu) {
+            let rbInit = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(gPush.rasterBindingsBuffer));
+            gMaterialBufferHandle = rbInit[0].materialBuffer;
+        }
         if ((inst.flags & kStreamAssemblyInstFlagVisible) != 0u &&
             inst.assemblyIndex < gPush.assemblyCount) {
             StreamAssemblyDescriptor desc = assemblies[inst.assemblyIndex];

@@ -10,6 +10,9 @@
 #include "json.hpp"
 #include "meshoptimizer.h"
 #include "tiny_gltf.h"
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 
 #include <algorithm>
 #include <array>
@@ -2405,6 +2408,11 @@ bool validateStreamVoxels(
             reason = "streamasset voxel cluster has invalid brick/attribute range or voxelSize";
             return false;
         }
+        if ((cluster.flags & kMeshletStreamVoxelClusterFlagHasUvDensity) != 0u &&
+            !std::isfinite(cluster.uvDensityLodConstant)) {
+            reason = "streamasset voxel cluster has non-finite uvDensityLodConstant";
+            return false;
+        }
         const uint64_t availAttrs = static_cast<uint64_t>(attributes.size() - cluster.attrBaseOffset);
         for (uint32_t b = 0u; b < cluster.brickCount; ++b) {
             const MeshletStreamVoxelBrick& brick = bricks[cluster.brickOffset + b];
@@ -2530,18 +2538,175 @@ bool readPrimitiveTrianglesFromBuiltStream(
     return true;
 }
 
+struct CookVoxelTextureImage {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    std::vector<uint8_t> rgba0;
+    uint32_t mipWidth = 0u;
+    uint32_t mipHeight = 0u;
+    std::vector<float> mipLinearRgba;
+};
+
+struct CookVoxelMaterialInfo {
+    bool doubleSided = false;
+    bool alphaMasked = false;
+    float alphaCutoff = 0.5f;
+    bool wrapRepeatU = true;
+    bool wrapRepeatV = true;
+    bool identityUvTransform = true;
+    std::array<float, 6> uvTransform{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    int32_t imageIndex = -1;
+};
+
+const std::array<float, 256>& cookVoxelSrgbToLinearTable()
+{
+    static const std::array<float, 256> kTable = [] {
+        std::array<float, 256> table{};
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            const float s = static_cast<float>(i) / 255.0f;
+            table[i] = (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
+        }
+        return table;
+    }();
+    return kTable;
+}
+
+void buildCookVoxelTextureMip(CookVoxelTextureImage& image)
+{
+    image.mipWidth = 0u;
+    image.mipHeight = 0u;
+    image.mipLinearRgba.clear();
+    if (image.width == 0u || image.height == 0u ||
+        image.rgba0.size() < static_cast<size_t>(image.width) * image.height * 4u) {
+        return;
+    }
+
+    const auto& srgbLut = cookVoxelSrgbToLinearTable();
+    uint32_t curW = image.width;
+    uint32_t curH = image.height;
+    std::vector<float> cur(static_cast<size_t>(curW) * curH * 4u);
+    for (size_t p = 0u, count = static_cast<size_t>(curW) * curH; p < count; ++p) {
+        cur[p * 4u + 0u] = srgbLut[image.rgba0[p * 4u + 0u]];
+        cur[p * 4u + 1u] = srgbLut[image.rgba0[p * 4u + 1u]];
+        cur[p * 4u + 2u] = srgbLut[image.rgba0[p * 4u + 2u]];
+        cur[p * 4u + 3u] = static_cast<float>(image.rgba0[p * 4u + 3u]) * (1.0f / 255.0f);
+    }
+
+    // Downsample up to 3 levels (~mip 3) in linear space so MASK candidate scoring can prefer
+    // interior leaf texels that stay opaque and unpolluted by transparent background at mid/far mips.
+    for (uint32_t level = 0u; level < 3u; ++level) {
+        if (curW <= 8u || curH <= 8u) { break; }
+        const uint32_t nextW = std::max(curW / 2u, 1u);
+        const uint32_t nextH = std::max(curH / 2u, 1u);
+        std::vector<float> next(static_cast<size_t>(nextW) * nextH * 4u);
+        for (uint32_t y = 0u; y < nextH; ++y) {
+            const uint32_t sy0 = std::min(y * 2u, curH - 1u);
+            const uint32_t sy1 = std::min(sy0 + 1u, curH - 1u);
+            for (uint32_t x = 0u; x < nextW; ++x) {
+                const uint32_t sx0 = std::min(x * 2u, curW - 1u);
+                const uint32_t sx1 = std::min(sx0 + 1u, curW - 1u);
+                const size_t i00 = (static_cast<size_t>(sy0) * curW + sx0) * 4u;
+                const size_t i10 = (static_cast<size_t>(sy0) * curW + sx1) * 4u;
+                const size_t i01 = (static_cast<size_t>(sy1) * curW + sx0) * 4u;
+                const size_t i11 = (static_cast<size_t>(sy1) * curW + sx1) * 4u;
+                const size_t dst = (static_cast<size_t>(y) * nextW + x) * 4u;
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    next[dst + c] = 0.25f * (cur[i00 + c] + cur[i10 + c] + cur[i01 + c] + cur[i11 + c]);
+                }
+            }
+        }
+        cur = std::move(next);
+        curW = nextW;
+        curH = nextH;
+    }
+
+    image.mipWidth = curW;
+    image.mipHeight = curH;
+    image.mipLinearRgba = std::move(cur);
+}
+
+struct CookVoxelMaterialContext {
+    std::vector<CookVoxelMaterialInfo> materials;
+    std::vector<CookVoxelTextureImage> images;
+
+    const CookVoxelMaterialInfo* materialFor(uint32_t materialIndex) const
+    {
+        return materialIndex < materials.size() ? &materials[materialIndex] : nullptr;
+    }
+
+    const CookVoxelTextureImage* imageFor(const CookVoxelMaterialInfo* mat) const
+    {
+        if (mat == nullptr || mat->imageIndex < 0 ||
+            static_cast<size_t>(mat->imageIndex) >= images.size()) {
+            return nullptr;
+        }
+        const CookVoxelTextureImage& img = images[static_cast<size_t>(mat->imageIndex)];
+        return (img.width > 0u && img.height > 0u && !img.rgba0.empty()) ? &img : nullptr;
+    }
+
+    static void sampleTexture(
+        const CookVoxelMaterialInfo& mat,
+        const CookVoxelTextureImage& img,
+        float u,
+        float v,
+        float& outR0,
+        float& outG0,
+        float& outB0,
+        float& outA0,
+        float& outRMip,
+        float& outGMip,
+        float& outBMip,
+        float& outAMip)
+    {
+        const auto& xf = mat.uvTransform;
+        float tu = xf[0] * u + xf[1] * v + xf[2];
+        float tv = xf[3] * u + xf[4] * v + xf[5];
+        if (!std::isfinite(tu)) { tu = 0.5f; }
+        if (!std::isfinite(tv)) { tv = 0.5f; }
+        tu = mat.wrapRepeatU ? (tu - std::floor(tu)) : std::clamp(tu, 0.0f, 1.0f);
+        tv = mat.wrapRepeatV ? (tv - std::floor(tv)) : std::clamp(tv, 0.0f, 1.0f);
+
+        const uint32_t x0 = std::min(static_cast<uint32_t>(tu * static_cast<float>(img.width)), img.width - 1u);
+        const uint32_t y0 = std::min(static_cast<uint32_t>(tv * static_cast<float>(img.height)), img.height - 1u);
+        const size_t idx0 = (static_cast<size_t>(y0) * img.width + x0) * 4u;
+        const auto& srgbLut = cookVoxelSrgbToLinearTable();
+        outR0 = srgbLut[img.rgba0[idx0 + 0u]];
+        outG0 = srgbLut[img.rgba0[idx0 + 1u]];
+        outB0 = srgbLut[img.rgba0[idx0 + 2u]];
+        outA0 = static_cast<float>(img.rgba0[idx0 + 3u]) * (1.0f / 255.0f);
+
+        if (img.mipWidth > 0u && img.mipHeight > 0u && !img.mipLinearRgba.empty()) {
+            const uint32_t xm = std::min(static_cast<uint32_t>(tu * static_cast<float>(img.mipWidth)), img.mipWidth - 1u);
+            const uint32_t ym = std::min(static_cast<uint32_t>(tv * static_cast<float>(img.mipHeight)), img.mipHeight - 1u);
+            const size_t idxM = (static_cast<size_t>(ym) * img.mipWidth + xm) * 4u;
+            outRMip = img.mipLinearRgba[idxM + 0u];
+            outGMip = img.mipLinearRgba[idxM + 1u];
+            outBMip = img.mipLinearRgba[idxM + 2u];
+            outAMip = img.mipLinearRgba[idxM + 3u];
+        } else {
+            outRMip = outR0;
+            outGMip = outG0;
+            outBMip = outB0;
+            outAMip = outA0;
+        }
+    }
+};
+
 bool voxelizeTrianglesTo4x4x4Bricks(
     std::span<const CookVoxelTriangle> triangles,
     uint32_t targetResolution,
     uint32_t defaultMaterialIndex,
     std::vector<MeshletStreamVoxelBrick>& ioBricks,
     std::vector<MeshletStreamVoxelAttribute>& ioAttributes,
-    MeshletStreamVoxelCluster& outCluster)
+    MeshletStreamVoxelCluster& outCluster,
+    const CookVoxelMaterialContext* materialContext = nullptr)
 {
     if (triangles.empty()) { return false; }
 
     float minP[3]{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
     float maxP[3]{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+    double sumLogUvDensity = 0.0;
+    double sumUvDensityWeight = 0.0;
     for (const CookVoxelTriangle& tri : triangles) {
         for (const float* pt : {tri.p0, tri.p1, tri.p2}) {
             for (int a = 0; a < 3; ++a) {
@@ -2549,61 +2714,130 @@ bool voxelizeTrianglesTo4x4x4Bricks(
                 maxP[a] = std::max(maxP[a], pt[a]);
             }
         }
+        const float e0x = tri.p1[0] - tri.p0[0], e0y = tri.p1[1] - tri.p0[1], e0z = tri.p1[2] - tri.p0[2];
+        const float e1x = tri.p2[0] - tri.p0[0], e1y = tri.p2[1] - tri.p0[1], e1z = tri.p2[2] - tri.p0[2];
+        const float cx = e0y * e1z - e0z * e1y;
+        const float cy = e0z * e1x - e0x * e1z;
+        const float cz = e0x * e1y - e0y * e1x;
+        const float localArea2x = std::sqrt(cx * cx + cy * cy + cz * cz);
+        const float duX = tri.uv1[0] - tri.uv0[0], duY = tri.uv1[1] - tri.uv0[1];
+        const float dvX = tri.uv2[0] - tri.uv0[0], dvY = tri.uv2[1] - tri.uv0[1];
+        const float uvArea2x = std::abs(duX * dvY - duY * dvX);
+        if (uvArea2x > 1e-7f && localArea2x > 1e-10f) {
+            const float triLodConst = std::clamp(0.5f * std::log2(uvArea2x / localArea2x), -8.0f, 8.0f);
+            const double w = 0.5 * static_cast<double>(localArea2x);
+            sumLogUvDensity += static_cast<double>(triLodConst) * w;
+            sumUvDensityWeight += w;
+        }
     }
     const float extentX = std::max(maxP[0] - minP[0], 0.0f);
     const float extentY = std::max(maxP[1] - minP[1], 0.0f);
     const float extentZ = std::max(maxP[2] - minP[2], 0.0f);
     const float maxExtent = std::max({extentX, extentY, extentZ, 1e-4f});
     const float crownCenterX = 0.5f * (minP[0] + maxP[0]);
-    const float crownCenterY = minP[1] + 0.55f * extentY;
+    const float crownCenterY = minP[1] + 0.50f * extentY;
     const float crownCenterZ = 0.5f * (minP[2] + maxP[2]);
+    const float crownUpBiasY = std::max(0.25f * extentY, 0.15f * maxExtent);
     uint32_t res = std::clamp(targetResolution, 8u, 64u);
 
     constexpr uint32_t kMaxMaterials = 4u;
+    constexpr uint32_t kMaxUVCandidates = 8u;
+    struct CookVoxelUVCandidate {
+        float u = 0.5f;
+        float v = 0.5f;
+        float r0 = 0.0f;
+        float g0 = 0.0f;
+        float b0 = 0.0f;
+        float rMip = 0.0f;
+        float gMip = 0.0f;
+        float bMip = 0.0f;
+        float aMip = 1.0f;
+    };
+    struct CookVoxelMaterialBucket {
+        uint32_t matId = kMeshletStreamVoxelInvalidIndex;
+        float weight = 0.0f;
+        float bestSampleW = -1.0f;
+        float bestU = 0.5f;
+        float bestV = 0.5f;
+        float colorSumR = 0.0f;
+        float colorSumG = 0.0f;
+        float colorSumB = 0.0f;
+        float colorWeight = 0.0f;
+        uint32_t sampleCount = 0u;
+        uint32_t candCount = 0u;
+        CookVoxelUVCandidate cands[kMaxUVCandidates]{};
+    };
     struct VoxelAccum {
         float nx = 0.0f, ny = 0.0f, nz = 0.0f;
         float weight = 0.0f;
         // Per-material accumulated area weighting (up to 4 distinct materials per voxel cell)
         // prevents one large twig/bark triangle from overriding dozens of smaller foliage leaf triangles.
         uint32_t matCount = 0u;
-        uint32_t matIds[kMaxMaterials] = {
-            kMeshletStreamVoxelInvalidIndex, kMeshletStreamVoxelInvalidIndex,
-            kMeshletStreamVoxelInvalidIndex, kMeshletStreamVoxelInvalidIndex};
-        float matWeights[kMaxMaterials] = {};
-        float matBestSampleW[kMaxMaterials] = {-1.0f, -1.0f, -1.0f, -1.0f};
-        float matBestU[kMaxMaterials] = {0.5f, 0.5f, 0.5f, 0.5f};
-        float matBestV[kMaxMaterials] = {0.5f, 0.5f, 0.5f, 0.5f};
+        CookVoxelMaterialBucket buckets[kMaxMaterials]{};
 
-        void addMaterialSample(uint32_t matId, float sampleW, float u, float v)
+        void addMaterialSample(
+            uint32_t matId,
+            float sampleW,
+            float u,
+            float v,
+            bool hasColor,
+            float r0,
+            float g0,
+            float b0,
+            float rMip,
+            float gMip,
+            float bMip,
+            float aMip)
         {
             uint32_t slot = matCount;
             for (uint32_t i = 0u; i < matCount; ++i) {
-                if (matIds[i] == matId) { slot = i; break; }
+                if (buckets[i].matId == matId) { slot = i; break; }
             }
             if (slot == matCount) {
                 if (matCount < kMaxMaterials) {
-                    matIds[matCount] = matId;
-                    matWeights[matCount] = 0.0f;
-                    matBestSampleW[matCount] = -1.0f;
+                    buckets[matCount] = {};
+                    buckets[matCount].matId = matId;
                     ++matCount;
                 } else {
                     // Replace weakest bucket only if incoming sample exceeds it.
                     uint32_t minSlot = 0u;
                     for (uint32_t i = 1u; i < kMaxMaterials; ++i) {
-                        if (matWeights[i] < matWeights[minSlot]) { minSlot = i; }
+                        if (buckets[i].weight < buckets[minSlot].weight) { minSlot = i; }
                     }
-                    if (sampleW <= matWeights[minSlot]) { return; }
+                    if (sampleW <= buckets[minSlot].weight) { return; }
                     slot = minSlot;
-                    matIds[slot] = matId;
-                    matWeights[slot] = 0.0f;
-                    matBestSampleW[slot] = -1.0f;
+                    buckets[slot] = {};
+                    buckets[slot].matId = matId;
                 }
             }
-            matWeights[slot] += sampleW;
-            if (sampleW >= matBestSampleW[slot]) {
-                matBestSampleW[slot] = sampleW;
-                matBestU[slot] = u;
-                matBestV[slot] = v;
+            CookVoxelMaterialBucket& bucket = buckets[slot];
+            bucket.weight += sampleW;
+            if (sampleW >= bucket.bestSampleW) {
+                bucket.bestSampleW = sampleW;
+                bucket.bestU = u;
+                bucket.bestV = v;
+            }
+            if (hasColor) {
+                bucket.colorSumR += r0 * sampleW;
+                bucket.colorSumG += g0 * sampleW;
+                bucket.colorSumB += b0 * sampleW;
+                bucket.colorWeight += sampleW;
+                const CookVoxelUVCandidate cand{u, v, r0, g0, b0, rMip, gMip, bMip, aMip};
+                const uint32_t idx = bucket.sampleCount++;
+                if (bucket.candCount < kMaxUVCandidates) {
+                    bucket.cands[bucket.candCount++] = cand;
+                } else {
+                    // Deterministic Knuth-hash reservoir sampling keeps an unbiased set of real
+                    // triangle UVs without ever averaging UVs across disjoint atlas islands.
+                    uint32_t h = (idx * 2654435761u) ^ (matId * 2246822519u);
+                    h ^= (h >> 13u);
+                    h *= 1274126177u;
+                    h ^= (h >> 16u);
+                    const uint32_t rSlot = h % (idx + 1u);
+                    if (rSlot < kMaxUVCandidates) {
+                        bucket.cands[rSlot] = cand;
+                    }
+                }
             }
         }
     };
@@ -2612,39 +2846,59 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     std::map<GridKey, VoxelAccum> cells;
     float voxelSize = std::max(maxExtent / static_cast<float>(res), 1e-4f);
 
+    constexpr float kSmallTriBary[4][3] = {
+        {1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f},
+        {0.70f, 0.15f, 0.15f},
+        {0.15f, 0.70f, 0.15f},
+        {0.15f, 0.15f, 0.70f},
+    };
+
     // Retry with coarser voxel size if total voxels would overflow 16-bit local vertOffset.
     for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
-        cells.clear();
         const float invVoxel = 1.0f / voxelSize;
-        for (const CookVoxelTriangle& tri : triangles) {
-            const float e0x = tri.p1[0] - tri.p0[0], e0y = tri.p1[1] - tri.p0[1], e0z = tri.p1[2] - tri.p0[2];
-            const float e1x = tri.p2[0] - tri.p0[0], e1y = tri.p2[1] - tri.p0[1], e1z = tri.p2[2] - tri.p0[2];
-            const float e2x = tri.p2[0] - tri.p1[0], e2y = tri.p2[1] - tri.p1[1], e2z = tri.p2[2] - tri.p1[2];
-            const float l0 = std::sqrt(e0x * e0x + e0y * e0y + e0z * e0z);
-            const float l1 = std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
-            const float l2 = std::sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
-            const float maxEdge = std::max({l0, l1, l2});
-            const float cx = e0y * e1z - e0z * e1y;
-            const float cy = e0z * e1x - e0x * e1z;
-            const float cz = e0x * e1y - e0y * e1x;
-            const float triArea = std::max(0.5f * std::sqrt(cx * cx + cy * cy + cz * cz), 1e-6f);
-            const int steps = std::clamp(static_cast<int>(std::ceil(maxEdge * invVoxel * 2.0f)), 1, 64);
-            const float invSteps = 1.0f / static_cast<float>(steps);
-            const float sampleWeight = triArea / static_cast<float>((steps + 1) * (steps + 2) / 2);
-            // Small foliage leaf cards use triangle-centroid UV so the representative sample
-            // stays squarely inside the opaque leaf blade rather than transparent cutout corners.
-            const bool useCentroidUV = maxEdge < (voxelSize * 1.5f);
-            const float triCenterU = (tri.uv0[0] + tri.uv1[0] + tri.uv2[0]) * (1.0f / 3.0f);
-            const float triCenterV = (tri.uv0[1] + tri.uv1[1] + tri.uv2[1]) * (1.0f / 3.0f);
+        for (int alphaPass = 0; alphaPass < 2; ++alphaPass) {
+            const bool enforceAlphaCutoff = (alphaPass == 0);
+            cells.clear();
+            for (const CookVoxelTriangle& tri : triangles) {
+                const float e0x = tri.p1[0] - tri.p0[0], e0y = tri.p1[1] - tri.p0[1], e0z = tri.p1[2] - tri.p0[2];
+                const float e1x = tri.p2[0] - tri.p0[0], e1y = tri.p2[1] - tri.p0[1], e1z = tri.p2[2] - tri.p0[2];
+                const float e2x = tri.p2[0] - tri.p1[0], e2y = tri.p2[1] - tri.p1[1], e2z = tri.p2[2] - tri.p1[2];
+                const float l0 = std::sqrt(e0x * e0x + e0y * e0y + e0z * e0z);
+                const float l1 = std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
+                const float l2 = std::sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
+                const float maxEdge = std::max({l0, l1, l2});
+                const float cx = e0y * e1z - e0z * e1y;
+                const float cy = e0z * e1x - e0x * e1z;
+                const float cz = e0x * e1y - e0y * e1x;
+                const float triArea = std::max(0.5f * std::sqrt(cx * cx + cy * cy + cz * cz), 1e-6f);
+                const int steps = std::clamp(static_cast<int>(std::ceil(maxEdge * invVoxel * 2.0f)), 1, 64);
 
-            for (int iu = 0; iu <= steps; ++iu) {
-                const float u = static_cast<float>(iu) * invSteps;
-                for (int iv = 0; iv <= steps - iu; ++iv) {
-                    const float v = static_cast<float>(iv) * invSteps;
-                    const float w = 1.0f - u - v;
+                const CookVoxelMaterialInfo* matInfo =
+                    materialContext != nullptr ? materialContext->materialFor(tri.materialIndex) : nullptr;
+                const CookVoxelTextureImage* img =
+                    materialContext != nullptr ? materialContext->imageFor(matInfo) : nullptr;
+                const bool isDoubleSided = (matInfo != nullptr && matInfo->doubleSided);
+                const bool isAlphaMasked = (enforceAlphaCutoff && matInfo != nullptr && matInfo->alphaMasked && img != nullptr);
+                const float alphaCutoff = matInfo != nullptr ? matInfo->alphaCutoff : 0.5f;
+
+                auto emitSample = [&](float w, float u, float v, float sampleWeight) {
                     const float px = w * tri.p0[0] + u * tri.p1[0] + v * tri.p2[0];
                     const float py = w * tri.p0[1] + u * tri.p1[1] + v * tri.p2[1];
                     const float pz = w * tri.p0[2] + u * tri.p1[2] + v * tri.p2[2];
+                    const float tu = w * tri.uv0[0] + u * tri.uv1[0] + v * tri.uv2[0];
+                    const float tv = w * tri.uv0[1] + u * tri.uv1[1] + v * tri.uv2[1];
+
+                    float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f, a0 = 1.0f;
+                    float rMip = 0.0f, gMip = 0.0f, bMip = 0.0f, aMip = 1.0f;
+                    const bool hasColor = (img != nullptr && matInfo != nullptr);
+                    if (hasColor) {
+                        CookVoxelMaterialContext::sampleTexture(
+                            *matInfo, *img, tu, tv, r0, g0, b0, a0, rMip, gMip, bMip, aMip);
+                        if (isAlphaMasked && a0 < alphaCutoff) {
+                            return;
+                        }
+                    }
+
                     const int32_t gx = static_cast<int32_t>(std::floor(px * invVoxel));
                     const int32_t gy = static_cast<int32_t>(std::floor(py * invVoxel));
                     const int32_t gz = static_cast<int32_t>(std::floor(pz * invVoxel));
@@ -2657,17 +2911,51 @@ bool voxelizeTrianglesTo4x4x4Bricks(
                         const float invN = 1.0f / nLen;
                         nx *= invN; ny *= invN; nz *= invN;
                     }
-                    const float tu = useCentroidUV ? triCenterU : (w * tri.uv0[0] + u * tri.uv1[0] + v * tri.uv2[0]);
-                    const float tv = useCentroidUV ? triCenterV : (w * tri.uv0[1] + u * tri.uv1[1] + v * tri.uv2[1]);
+                    if (isDoubleSided) {
+                        // Flip downward/inward authored foliage normals into the outward crown hemisphere
+                        // before accumulation so double-sided canopies do not bake inverted -Y normals.
+                        const float rx = px - crownCenterX;
+                        const float ry = (py - crownCenterY) + crownUpBiasY;
+                        const float rz = pz - crownCenterZ;
+                        if (nx * rx + ny * ry + nz * rz < 0.0f) {
+                            nx = -nx; ny = -ny; nz = -nz;
+                        }
+                    }
 
                     auto& acc = cells[{gx, gy, gz}];
                     acc.nx += nx * sampleWeight;
                     acc.ny += ny * sampleWeight;
                     acc.nz += nz * sampleWeight;
                     acc.weight += sampleWeight;
-                    acc.addMaterialSample(tri.materialIndex, sampleWeight, tu, tv);
+                    acc.addMaterialSample(
+                        tri.materialIndex, sampleWeight, tu, tv,
+                        hasColor, r0, g0, b0, rMip, gMip, bMip, aMip);
+                };
+
+                if (steps == 1) {
+                    const float sampleWeight = triArea * 0.25f;
+                    for (int s = 0; s < 4; ++s) {
+                        emitSample(kSmallTriBary[s][0], kSmallTriBary[s][1], kSmallTriBary[s][2], sampleWeight);
+                    }
+                } else {
+                    const float invSteps = 1.0f / static_cast<float>(steps);
+                    const bool addMaskCenter = (isAlphaMasked && steps == 2);
+                    const int gridSamples = (steps + 1) * (steps + 2) / 2 + (addMaskCenter ? 1 : 0);
+                    const float sampleWeight = triArea / static_cast<float>(gridSamples);
+                    for (int iu = 0; iu <= steps; ++iu) {
+                        const float u = static_cast<float>(iu) * invSteps;
+                        for (int iv = 0; iv <= steps - iu; ++iv) {
+                            const float v = static_cast<float>(iv) * invSteps;
+                            const float w = 1.0f - u - v;
+                            emitSample(w, u, v, sampleWeight);
+                        }
+                    }
+                    if (addMaskCenter) {
+                        emitSample(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f, sampleWeight);
+                    }
                 }
             }
+            if (!cells.empty()) { break; }
         }
         if (cells.size() <= 65535u) { break; }
         voxelSize *= 1.5f;
@@ -2708,22 +2996,84 @@ bool voxelizeTrianglesTo4x4x4Bricks(
         bb.maxY = std::max(bb.maxY, ly + 1u);
         bb.maxZ = std::max(bb.maxZ, lz + 1u);
 
+        uint32_t winSlot = kMaxMaterials;
+        float winTotalW = -1.0f;
+        for (uint32_t m = 0u; m < acc.matCount; ++m) {
+            if (acc.buckets[m].weight > winTotalW) {
+                winTotalW = acc.buckets[m].weight;
+                winSlot = m;
+            }
+        }
+        uint32_t winMat = kMeshletStreamVoxelInvalidIndex;
+        float winU = 0.5f, winV = 0.5f;
+        const CookVoxelMaterialInfo* winMatInfo = nullptr;
+        if (winSlot < acc.matCount) {
+            const CookVoxelMaterialBucket& wb = acc.buckets[winSlot];
+            winMat = wb.matId;
+            winU = wb.bestU;
+            winV = wb.bestV;
+            winMatInfo = materialContext != nullptr ? materialContext->materialFor(winMat) : nullptr;
+            if (wb.candCount > 0u && wb.colorWeight > 1e-12f) {
+                const float invCW = 1.0f / wb.colorWeight;
+                const float targetR = wb.colorSumR * invCW;
+                const float targetG = wb.colorSumG * invCW;
+                const float targetB = wb.colorSumB * invCW;
+                const bool winMasked = (winMatInfo != nullptr && winMatInfo->alphaMasked);
+                const float winCutoff = winMatInfo != nullptr ? winMatInfo->alphaCutoff : 0.5f;
+                float bestScore = std::numeric_limits<float>::max();
+                for (uint32_t c = 0u; c < wb.candCount; ++c) {
+                    const CookVoxelUVCandidate& cand = wb.cands[c];
+                    const float d0r = cand.r0 - targetR;
+                    const float d0g = cand.g0 - targetG;
+                    const float d0b = cand.b0 - targetB;
+                    const float dist0 = d0r * d0r + d0g * d0g + d0b * d0b;
+                    float score = dist0;
+                    if (winMasked) {
+                        const float dmr = cand.rMip - targetR;
+                        const float dmg = cand.gMip - targetG;
+                        const float dmb = cand.bMip - targetB;
+                        const float distMip = dmr * dmr + dmg * dmg + dmb * dmb;
+                        score = 0.35f * dist0 + 0.65f * distMip;
+                        if (cand.aMip < winCutoff) {
+                            score += 1.0f + (winCutoff - cand.aMip);
+                        } else {
+                            score += 0.02f * (1.0f - cand.aMip);
+                        }
+                    }
+                    if (score < bestScore) {
+                        bestScore = score;
+                        winU = cand.u;
+                        winV = cand.v;
+                    }
+                }
+            }
+            if (winMatInfo != nullptr && materialContext->imageFor(winMatInfo) != nullptr &&
+                winMatInfo->identityUvTransform) {
+                if (winMatInfo->wrapRepeatU && std::isfinite(winU)) { winU -= std::floor(winU); }
+                if (winMatInfo->wrapRepeatV && std::isfinite(winV)) { winV -= std::floor(winV); }
+            }
+        }
+
         // Normal coherence ratio detects chaotic double-sided foliage (low coherence) vs solid
-        // surfaces (high coherence). Blend low-coherence foliage normals with a smooth radial crown
-        // puff normal so opposing leaf cards do not cancel into checkerboard shading noise.
+        // surfaces (high coherence). Blend low-coherence and double-sided foliage normals with a
+        // smooth outward/upward crown puff normal while leaving single-sided solid surfaces untouched.
         const float sumLen = std::sqrt(acc.nx * acc.nx + acc.ny * acc.ny + acc.nz * acc.nz);
         const float coherence = acc.weight > 1e-12f ? std::clamp(sumLen / acc.weight, 0.0f, 1.0f) : 1.0f;
         float fnx = sumLen > 1e-6f ? (acc.nx / sumLen) : 0.0f;
         float fny = sumLen > 1e-6f ? (acc.ny / sumLen) : 1.0f;
         float fnz = sumLen > 1e-6f ? (acc.nz / sumLen) : 0.0f;
 
-        const float radialWeight = std::clamp((0.80f - coherence) / 0.60f, 0.0f, 0.85f);
+        const bool winDoubleSided = (winMatInfo != nullptr && winMatInfo->doubleSided);
+        float radialWeight = std::clamp((0.80f - coherence) / 0.60f, 0.0f, 0.85f);
+        if (winDoubleSided) {
+            radialWeight = std::clamp(std::max(radialWeight, 0.35f), 0.0f, 0.85f);
+        }
         if (radialWeight > 1e-3f) {
             const float vcx = (static_cast<float>(gx) + 0.5f) * voxelSize;
             const float vcy = (static_cast<float>(gy) + 0.5f) * voxelSize;
             const float vcz = (static_cast<float>(gz) + 0.5f) * voxelSize;
             float rx = vcx - crownCenterX;
-            float ry = (vcy - crownCenterY) + 0.25f * extentY;
+            float ry = (vcy - crownCenterY) + crownUpBiasY;
             float rz = vcz - crownCenterZ;
             const float rLen = std::sqrt(rx * rx + ry * ry + rz * rz);
             if (rLen > 1e-5f) {
@@ -2740,18 +3090,6 @@ bool voxelizeTrianglesTo4x4x4Bricks(
         const float coverage = std::clamp(acc.weight / (0.65f * voxelAreaRef), 0.35f, 1.0f);
         const uint32_t coverageU16 = static_cast<uint32_t>(std::lround(coverage * 65535.0f));
         const uint32_t coherenceU8 = static_cast<uint32_t>(std::lround(coherence * 255.0f));
-
-        uint32_t winMat = kMeshletStreamVoxelInvalidIndex;
-        float winU = 0.5f, winV = 0.5f;
-        float winTotalW = -1.0f;
-        for (uint32_t m = 0u; m < acc.matCount; ++m) {
-            if (acc.matWeights[m] > winTotalW) {
-                winTotalW = acc.matWeights[m];
-                winMat = acc.matIds[m];
-                winU = acc.matBestU[m];
-                winV = acc.matBestV[m];
-            }
-        }
 
         MeshletStreamVoxelAttribute attr{};
         attr.packedNormal = packCookVoxelNormalOct16(fnx, fny, fnz);
@@ -2805,6 +3143,13 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     outCluster.occupancy = std::clamp(
         static_cast<float>(totalOccupied) / static_cast<float>(std::max(outCluster.brickCount * 64u, 1u)),
         0.05f, 1.0f);
+    if (sumUvDensityWeight > 1e-12) {
+        outCluster.flags |= kMeshletStreamVoxelClusterFlagHasUvDensity;
+        outCluster.uvDensityLodConstant = static_cast<float>(sumLogUvDensity / sumUvDensityWeight);
+    } else {
+        outCluster.flags &= ~kMeshletStreamVoxelClusterFlagHasUvDensity;
+        outCluster.uvDensityLodConstant = 0.0f;
+    }
     return true;
 }
 
@@ -2812,7 +3157,8 @@ bool applyStreamVoxelCookOptions(
     const std::filesystem::path& outputPath,
     MeshletStreamBuildState& state,
     const MeshletStreamVoxelCookOptions& options,
-    std::string& reason)
+    std::string& reason,
+    const CookVoxelMaterialContext* materialContext = nullptr)
 {
     state.voxelClusters.clear();
     state.voxelBricks.clear();
@@ -2929,7 +3275,7 @@ bool applyStreamVoxelCookOptions(
             MeshletStreamVoxelCluster cluster{};
             if (voxelizeTrianglesTo4x4x4Bricks(
                     combined, options.targetResolution, defaultMat,
-                    state.voxelBricks, state.voxelAttributes, cluster)) {
+                    state.voxelBricks, state.voxelAttributes, cluster, materialContext)) {
                 const uint32_t clusterIdx = static_cast<uint32_t>(state.voxelClusters.size());
                 state.voxelClusters.push_back(cluster);
                 asmDesc.voxelClusterIndex = clusterIdx;
@@ -2952,7 +3298,7 @@ bool applyStreamVoxelCookOptions(
                     MeshletStreamVoxelCluster ultraCluster{};
                     if (voxelizeTrianglesTo4x4x4Bricks(
                             combined, options.ultraFarTargetResolution, defaultMat,
-                            state.voxelBricks, state.voxelAttributes, ultraCluster) &&
+                            state.voxelBricks, state.voxelAttributes, ultraCluster, materialContext) &&
                         ultraCluster.brickCount < cluster.brickCount) {
                         const uint32_t ultraIdx = static_cast<uint32_t>(state.voxelClusters.size());
                         state.voxelClusters.push_back(ultraCluster);
@@ -2994,7 +3340,7 @@ bool applyStreamVoxelCookOptions(
                             MeshletStreamVoxelCluster partCluster{};
                             if (voxelizeTrianglesTo4x4x4Bricks(
                                     *partTris, options.partTargetResolution, primDefaultMat,
-                                    state.voxelBricks, state.voxelAttributes, partCluster)) {
+                                    state.voxelBricks, state.voxelAttributes, partCluster, materialContext)) {
                                 partClusterIdx = static_cast<uint32_t>(state.voxelClusters.size());
                                 state.voxelClusters.push_back(partCluster);
                             }
@@ -3032,7 +3378,7 @@ bool applyStreamVoxelCookOptions(
                 if (voxelizeTrianglesTo4x4x4Bricks(
                         *primTris, options.targetResolution,
                         state.primitives[inst.primitiveIndex].materialIndex,
-                        state.voxelBricks, state.voxelAttributes, cluster)) {
+                        state.voxelBricks, state.voxelAttributes, cluster, materialContext)) {
                     clusterIdx = static_cast<uint32_t>(state.voxelClusters.size());
                     state.voxelClusters.push_back(cluster);
                 }
@@ -4661,6 +5007,96 @@ bool loadExternalGltfMetadataForStreamAssetBuilder(
                 sceneJson.value("nodes", nlohmann::json::array()));
             model.scenes.push_back(std::move(scene));
         }
+
+        const nlohmann::json samplers = root.value("samplers", nlohmann::json::array());
+        if (samplers.is_array()) {
+            model.samplers.reserve(samplers.size());
+            for (const nlohmann::json& samplerJson : samplers) {
+                tinygltf::Sampler sampler;
+                if (samplerJson.is_object()) {
+                    sampler.wrapS = samplerJson.value("wrapS", TINYGLTF_TEXTURE_WRAP_REPEAT);
+                    sampler.wrapT = samplerJson.value("wrapT", TINYGLTF_TEXTURE_WRAP_REPEAT);
+                }
+                model.samplers.push_back(std::move(sampler));
+            }
+        }
+
+        const nlohmann::json images = root.value("images", nlohmann::json::array());
+        if (images.is_array()) {
+            model.images.reserve(images.size());
+            for (const nlohmann::json& imageJson : images) {
+                tinygltf::Image image;
+                if (imageJson.is_object()) {
+                    image.name = imageJson.value("name", std::string{});
+                    image.uri = imageJson.value("uri", std::string{});
+                    image.mimeType = imageJson.value("mimeType", std::string{});
+                    image.bufferView = imageJson.value("bufferView", -1);
+                }
+                model.images.push_back(std::move(image));
+            }
+        }
+
+        const nlohmann::json textures = root.value("textures", nlohmann::json::array());
+        if (textures.is_array()) {
+            model.textures.reserve(textures.size());
+            for (const nlohmann::json& texJson : textures) {
+                tinygltf::Texture tex;
+                if (texJson.is_object()) {
+                    tex.name = texJson.value("name", std::string{});
+                    tex.source = texJson.value("source", -1);
+                    tex.sampler = texJson.value("sampler", -1);
+                }
+                model.textures.push_back(std::move(tex));
+            }
+        }
+
+        const nlohmann::json materials = root.value("materials", nlohmann::json::array());
+        if (materials.is_array()) {
+            model.materials.reserve(materials.size());
+            for (const nlohmann::json& matJson : materials) {
+                tinygltf::Material mat;
+                if (matJson.is_object()) {
+                    mat.name = matJson.value("name", std::string{});
+                    mat.doubleSided = matJson.value("doubleSided", false);
+                    mat.alphaMode = matJson.value("alphaMode", std::string{"OPAQUE"});
+                    mat.alphaCutoff = matJson.value("alphaCutoff", 0.5);
+                    const auto pbrIt = matJson.find("pbrMetallicRoughness");
+                    if (pbrIt != matJson.end() && pbrIt->is_object()) {
+                        const auto bctIt = pbrIt->find("baseColorTexture");
+                        if (bctIt != pbrIt->end() && bctIt->is_object()) {
+                            mat.pbrMetallicRoughness.baseColorTexture.index = bctIt->value("index", -1);
+                            mat.pbrMetallicRoughness.baseColorTexture.texCoord = bctIt->value("texCoord", 0);
+                            const auto extIt = bctIt->find("extensions");
+                            if (extIt != bctIt->end() && extIt->is_object()) {
+                                const auto xfIt = extIt->find("KHR_texture_transform");
+                                if (xfIt != extIt->end() && xfIt->is_object()) {
+                                    tinygltf::Value::Object xfObj;
+                                    auto copyVec2 = [&](const char* key) {
+                                        const auto it = xfIt->find(key);
+                                        if (it != xfIt->end() && it->is_array() && it->size() >= 2u &&
+                                            (*it)[0].is_number() && (*it)[1].is_number()) {
+                                            xfObj[key] = tinygltf::Value(tinygltf::Value::Array{
+                                                tinygltf::Value((*it)[0].get<double>()),
+                                                tinygltf::Value((*it)[1].get<double>()),
+                                            });
+                                        }
+                                    };
+                                    copyVec2("offset");
+                                    copyVec2("scale");
+                                    if (const auto rotIt = xfIt->find("rotation");
+                                        rotIt != xfIt->end() && rotIt->is_number()) {
+                                        xfObj["rotation"] = tinygltf::Value(rotIt->get<double>());
+                                    }
+                                    mat.pbrMetallicRoughness.baseColorTexture.extensions["KHR_texture_transform"] =
+                                        tinygltf::Value(std::move(xfObj));
+                                }
+                            }
+                        }
+                    }
+                }
+                model.materials.push_back(std::move(mat));
+            }
+        }
     } catch (const std::exception& exception) {
         reason = "streamasset builder failed to parse glTF metadata: ";
         reason += exception.what();
@@ -4755,6 +5191,195 @@ bool loadGltfModelForStreamAssetBuilder(
         }
     }
     return true;
+}
+
+bool cookVoxelIsIdentityUVTransform(const std::array<float, 6>& xf)
+{
+    return std::abs(xf[0] - 1.0f) < 1e-5f &&
+        std::abs(xf[1]) < 1e-5f &&
+        std::abs(xf[2]) < 1e-5f &&
+        std::abs(xf[3]) < 1e-5f &&
+        std::abs(xf[4] - 1.0f) < 1e-5f &&
+        std::abs(xf[5]) < 1e-5f;
+}
+
+bool decodeCookVoxelImageFromFile(const std::filesystem::path& path, CookVoxelTextureImage& outImage)
+{
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    stbi_uc* decoded = stbi_load(path.string().c_str(), &width, &height, &channels, 4);
+    if (decoded == nullptr || width <= 0 || height <= 0) {
+        if (decoded != nullptr) { stbi_image_free(decoded); }
+        return false;
+    }
+    outImage.width = static_cast<uint32_t>(width);
+    outImage.height = static_cast<uint32_t>(height);
+    const size_t byteSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    outImage.rgba0.assign(decoded, decoded + byteSize);
+    stbi_image_free(decoded);
+    buildCookVoxelTextureMip(outImage);
+    return true;
+}
+
+bool decodeCookVoxelImageFromMemory(std::span<const uint8_t> encoded, CookVoxelTextureImage& outImage)
+{
+    if (encoded.empty() || encoded.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    stbi_uc* decoded = stbi_load_from_memory(
+        encoded.data(), static_cast<int>(encoded.size()), &width, &height, &channels, 4);
+    if (decoded == nullptr || width <= 0 || height <= 0) {
+        if (decoded != nullptr) { stbi_image_free(decoded); }
+        return false;
+    }
+    outImage.width = static_cast<uint32_t>(width);
+    outImage.height = static_cast<uint32_t>(height);
+    const size_t byteSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    outImage.rgba0.assign(decoded, decoded + byteSize);
+    stbi_image_free(decoded);
+    buildCookVoxelTextureMip(outImage);
+    return true;
+}
+
+CookVoxelMaterialContext buildCookVoxelMaterialContextFromScene(
+    const Scene& scene,
+    const std::filesystem::path& sourcePath)
+{
+    CookVoxelMaterialContext ctx;
+    const auto& mats = scene.materials();
+    const auto& textures = scene.textures();
+    const auto& images = scene.images();
+    const std::filesystem::path baseDir = sourcePath.parent_path();
+
+    ctx.materials.resize(mats.size());
+    ctx.images.resize(images.size());
+    std::vector<uint8_t> imageDecoded(images.size(), 0u);
+
+    for (size_t i = 0u; i < mats.size(); ++i) {
+        const RenderMaterial& srcMat = mats[i];
+        CookVoxelMaterialInfo& dst = ctx.materials[i];
+        dst.doubleSided = srcMat.doubleSided;
+        dst.alphaMasked = (srcMat.alphaMode == "MASK");
+        dst.alphaCutoff = srcMat.alphaCutoff;
+        dst.uvTransform = srcMat.baseColorTexture.uvTransform;
+        dst.identityUvTransform = cookVoxelIsIdentityUVTransform(dst.uvTransform);
+
+        const int32_t texIdx = srcMat.baseColorTexture.textureIndex;
+        if (texIdx < 0 || static_cast<size_t>(texIdx) >= textures.size()) { continue; }
+        const int32_t imgIdx = textures[static_cast<size_t>(texIdx)].imageIndex;
+        if (imgIdx < 0 || static_cast<size_t>(imgIdx) >= images.size()) { continue; }
+        dst.imageIndex = imgIdx;
+
+        if (imageDecoded[static_cast<size_t>(imgIdx)] != 0u) { continue; }
+        imageDecoded[static_cast<size_t>(imgIdx)] = 1u;
+
+        const RenderImage& srcImg = images[static_cast<size_t>(imgIdx)];
+        CookVoxelTextureImage& dstImg = ctx.images[static_cast<size_t>(imgIdx)];
+        if (!srcImg.decodedMips.empty() &&
+            srcImg.decodedFormat == RenderImage::PixelFormat::RGBA8Unorm &&
+            srcImg.decodedMips[0].width > 0u && srcImg.decodedMips[0].height > 0u &&
+            srcImg.decodedMips[0].pixels.size() >=
+                static_cast<size_t>(srcImg.decodedMips[0].width) * srcImg.decodedMips[0].height * 4u) {
+            dstImg.width = srcImg.decodedMips[0].width;
+            dstImg.height = srcImg.decodedMips[0].height;
+            dstImg.rgba0 = srcImg.decodedMips[0].pixels;
+            buildCookVoxelTextureMip(dstImg);
+        } else if (!srcImg.encodedData.empty()) {
+            decodeCookVoxelImageFromMemory(srcImg.encodedData, dstImg);
+        } else if (!srcImg.uri.empty() && !isDataUriForStreamBuilder(srcImg.uri)) {
+            std::string decodedUri;
+            if (tinygltf::URIDecode(srcImg.uri, &decodedUri, nullptr) && !decodedUri.empty()) {
+                decodeCookVoxelImageFromFile(baseDir / pathFromUtf8ForStreamBuilder(decodedUri), dstImg);
+            }
+        }
+    }
+    return ctx;
+}
+
+CookVoxelMaterialContext buildCookVoxelMaterialContextFromGltf(const StreamglTFSource& source)
+{
+    CookVoxelMaterialContext ctx;
+    const tinygltf::Model& model = source.model;
+    ctx.materials.resize(model.materials.size());
+    ctx.images.resize(model.images.size());
+    std::vector<uint8_t> imageDecoded(model.images.size(), 0u);
+
+    for (size_t i = 0u; i < model.materials.size(); ++i) {
+        const tinygltf::Material& srcMat = model.materials[i];
+        CookVoxelMaterialInfo& dst = ctx.materials[i];
+        dst.doubleSided = srcMat.doubleSided;
+        dst.alphaMasked = (srcMat.alphaMode == "MASK");
+        dst.alphaCutoff = static_cast<float>(srcMat.alphaCutoff);
+
+        const auto& bct = srcMat.pbrMetallicRoughness.baseColorTexture;
+        const auto extIt = bct.extensions.find("KHR_texture_transform");
+        if (extIt != bct.extensions.end() && extIt->second.IsObject()) {
+            float offset[2]{0.0f, 0.0f};
+            float scale[2]{1.0f, 1.0f};
+            float rotation = 0.0f;
+            if (extIt->second.Has("offset")) {
+                const auto& v = extIt->second.Get("offset");
+                if (v.IsArray() && v.ArrayLen() >= 2u && v.Get(0).IsNumber() && v.Get(1).IsNumber()) {
+                    offset[0] = static_cast<float>(v.Get(0).GetNumberAsDouble());
+                    offset[1] = static_cast<float>(v.Get(1).GetNumberAsDouble());
+                }
+            }
+            if (extIt->second.Has("scale")) {
+                const auto& v = extIt->second.Get("scale");
+                if (v.IsArray() && v.ArrayLen() >= 2u && v.Get(0).IsNumber() && v.Get(1).IsNumber()) {
+                    scale[0] = static_cast<float>(v.Get(0).GetNumberAsDouble());
+                    scale[1] = static_cast<float>(v.Get(1).GetNumberAsDouble());
+                }
+            }
+            if (extIt->second.Has("rotation")) {
+                const auto& v = extIt->second.Get("rotation");
+                if (v.IsNumber()) {
+                    rotation = static_cast<float>(v.GetNumberAsDouble());
+                }
+            }
+            const float c = std::cos(rotation);
+            const float s = std::sin(rotation);
+            dst.uvTransform = {c * scale[0], -s * scale[1], offset[0], s * scale[0], c * scale[1], offset[1]};
+            dst.identityUvTransform = cookVoxelIsIdentityUVTransform(dst.uvTransform);
+        }
+
+        if (bct.index < 0 || static_cast<size_t>(bct.index) >= model.textures.size()) { continue; }
+        const tinygltf::Texture& tex = model.textures[static_cast<size_t>(bct.index)];
+        if (tex.sampler >= 0 && static_cast<size_t>(tex.sampler) < model.samplers.size()) {
+            const tinygltf::Sampler& samp = model.samplers[static_cast<size_t>(tex.sampler)];
+            dst.wrapRepeatU = (samp.wrapS == TINYGLTF_TEXTURE_WRAP_REPEAT || samp.wrapS == 0);
+            dst.wrapRepeatV = (samp.wrapT == TINYGLTF_TEXTURE_WRAP_REPEAT || samp.wrapT == 0);
+        }
+        if (tex.source < 0 || static_cast<size_t>(tex.source) >= model.images.size()) { continue; }
+        dst.imageIndex = tex.source;
+
+        if (imageDecoded[static_cast<size_t>(tex.source)] != 0u) { continue; }
+        imageDecoded[static_cast<size_t>(tex.source)] = 1u;
+
+        const tinygltf::Image& srcImg = model.images[static_cast<size_t>(tex.source)];
+        CookVoxelTextureImage& dstImg = ctx.images[static_cast<size_t>(tex.source)];
+        if (!srcImg.uri.empty() && !isDataUriForStreamBuilder(srcImg.uri)) {
+            std::string decodedUri;
+            if (tinygltf::URIDecode(srcImg.uri, &decodedUri, nullptr) && !decodedUri.empty()) {
+                decodeCookVoxelImageFromFile(source.directory / pathFromUtf8ForStreamBuilder(decodedUri), dstImg);
+            }
+        } else if (srcImg.bufferView >= 0 &&
+                   static_cast<size_t>(srcImg.bufferView) < model.bufferViews.size()) {
+            const tinygltf::BufferView& bv = model.bufferViews[static_cast<size_t>(srcImg.bufferView)];
+            if (bv.buffer >= 0 && static_cast<size_t>(bv.buffer) < model.buffers.size()) {
+                const auto& buf = model.buffers[static_cast<size_t>(bv.buffer)].data;
+                if (bv.byteOffset <= buf.size() && bv.byteLength <= buf.size() - bv.byteOffset) {
+                    decodeCookVoxelImageFromMemory(
+                        std::span<const uint8_t>(buf.data() + bv.byteOffset, bv.byteLength), dstImg);
+                }
+            }
+        }
+    }
+    return ctx;
 }
 
 bool loadRenderPrimitiveForStreamAssetBuilder(
@@ -7203,7 +7828,18 @@ bool buildMeshletStreamAsset(const MeshletStreamAssetBuildDesc& desc, std::strin
         return false;
     }
     stream.flush();
-    if (!applyStreamVoxelCookOptions(outputPath, state, desc.voxelOptions, reason)) {
+    CookVoxelMaterialContext voxelMaterialContext;
+    const bool needVoxelMaterials =
+        desc.voxelOptions.clusters.empty() &&
+        ((desc.voxelOptions.autoBakeForAssemblies && !state.assemblies.empty()) ||
+         (desc.voxelOptions.autoBakeStandalonePrimitives && !state.primitives.empty()));
+    if (needVoxelMaterials) {
+        const Scene& matScene = !instanceScene.materials().empty() ? instanceScene : *desc.scene;
+        voxelMaterialContext = buildCookVoxelMaterialContextFromScene(matScene, desc.sourcePath);
+    }
+    if (!applyStreamVoxelCookOptions(
+            outputPath, state, desc.voxelOptions, reason,
+            needVoxelMaterials ? &voxelMaterialContext : nullptr)) {
         return false;
     }
 
@@ -7376,7 +8012,17 @@ bool buildMeshletStreamAssetOffline(const MeshletStreamAssetOfflineBuildDesc& de
         return false;
     }
     stream.flush();
-    if (!applyStreamVoxelCookOptions(outputPath, state, desc.voxelOptions, reason)) {
+    CookVoxelMaterialContext voxelMaterialContext;
+    const bool needVoxelMaterials =
+        desc.voxelOptions.clusters.empty() &&
+        ((desc.voxelOptions.autoBakeForAssemblies && !state.assemblies.empty()) ||
+         (desc.voxelOptions.autoBakeStandalonePrimitives && !state.primitives.empty()));
+    if (needVoxelMaterials) {
+        voxelMaterialContext = buildCookVoxelMaterialContextFromGltf(source);
+    }
+    if (!applyStreamVoxelCookOptions(
+            outputPath, state, desc.voxelOptions, reason,
+            needVoxelMaterials ? &voxelMaterialContext : nullptr)) {
         return false;
     }
 

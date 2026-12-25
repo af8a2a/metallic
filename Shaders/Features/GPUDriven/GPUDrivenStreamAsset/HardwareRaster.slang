@@ -87,7 +87,9 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
     bool isAlphaBlend = (c.instanceFlags & kInstanceAlphaBlend) != 0u;
     bool queueTriangles = !prebinned && push.hybridQueueBuffer != 0xffffffffu && !hasAlphaCoverage;
     uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
-        (hasAlphaCoverage ? kStreamVertexFlagAlphaCoverage : 0u);
+        (hasAlphaCoverage ? kStreamVertexFlagAlphaCoverage : 0u) |
+        (isAssemblyPart ? kStreamVertexFlagAssemblyPart : 0u);
+    uint alphaRefIndex = isAssemblyPart ? activeGroups[groupIndex].materialIndex : instanceIndex;
     bool isOrtho = view.currentBasis.upHalfFov.w > 0.5;
     float3 n0 = float3(1.0, 0.0, 0.0);
     float3 n1 = float3(0.0, 1.0, 0.0);
@@ -112,7 +114,7 @@ void gpuDrivenStreamAssetMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_Gro
         vertices[vertex].position = clip;
         vertices[vertex].doubleSided = vertexFlags;
         vertices[vertex].texcoord = hasAlphaCoverage ? streamClusterUv(c, vertex, push) : float2(0);
-        vertices[vertex].instanceIndex = instanceIndex;
+        vertices[vertex].instanceIndex = alphaRefIndex;
         float viewCos = 1.0;
         if (hasLocalN) {
             float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
@@ -155,7 +157,8 @@ uint gpuDrivenStreamAssetFragmentMain(GPUDrivenStreamAssetVertexOutput input, ui
 {
     if (!frontFace && (input.doubleSided & kStreamVertexFlagDoubleSided) == 0u) { discard; }
     if ((input.doubleSided & kStreamVertexFlagAlphaCoverage) != 0u &&
-        !streamAlphaAccepts(input.instanceIndex, input.texcoord, uint2(input.position.xy), frontFace, abs(input.viewCos), push)) { discard; }
+        !streamAlphaAccepts(input.instanceIndex, input.texcoord, uint2(input.position.xy), frontFace, abs(input.viewCos),
+            push, (input.doubleSided & kStreamVertexFlagAssemblyPart) != 0u)) { discard; }
     return visibilityId;
 }
 
@@ -249,7 +252,9 @@ void gpuDrivenStreamAssetOitMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_
     bool isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
     uint positionStride = c.positionStrideWords;
     uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
-        kStreamVertexFlagAlphaCoverage;
+        kStreamVertexFlagAlphaCoverage |
+        (isAssemblyPart ? kStreamVertexFlagAssemblyPart : 0u);
+    uint alphaRefIndex = isAssemblyPart ? activeGroups[groupIndex].materialIndex : instanceIndex;
     bool isOrtho = view.currentBasis.upHalfFov.w > 0.5;
     float3 n0 = cross(w1, w2);
     float3 n1 = cross(w2, w0);
@@ -269,7 +274,7 @@ void gpuDrivenStreamAssetOitMeshMain(uint3 groupID : SV_GroupID, uint lane : SV_
         vertices[vertex].position = clip;
         vertices[vertex].doubleSided = vertexFlags;
         vertices[vertex].texcoord = streamClusterUv(c, vertex, push);
-        vertices[vertex].instanceIndex = instanceIndex;
+        vertices[vertex].instanceIndex = alphaRefIndex;
         float viewCos = 1.0;
         if (hasLocalN) {
             float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;
@@ -303,7 +308,8 @@ void gpuDrivenStreamAssetOitFragmentMain(GPUDrivenStreamAssetVertexOutput input,
     uniform GPUDrivenStreamAssetPush push)
 {
     if (!frontFace && (input.doubleSided & kStreamVertexFlagDoubleSided) == 0u) { return; }
-    float opacity = streamAlphaOpacity(input.instanceIndex, input.texcoord, abs(input.viewCos), frontFace, push);
+    float opacity = streamAlphaOpacity(input.instanceIndex, input.texcoord, abs(input.viewCos), frontFace,
+        push, (input.doubleSided & kStreamVertexFlagAssemblyPart) != 0u);
     if (opacity <= 0.004) { return; }
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rh =
         resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
@@ -396,7 +402,9 @@ void gpuDrivenStreamAssetToonOverlayMeshMain(uint3 groupID : SV_GroupID, uint la
     uint positionStride = c.positionStrideWords;
     bool hasAlphaCoverage = (c.instanceFlags & kInstanceAlphaCoverage) != 0u;
     uint vertexFlags = ((c.instanceFlags & kInstanceDoubleSided) != 0u ? kStreamVertexFlagDoubleSided : 0u) |
-        (hasAlphaCoverage ? kStreamVertexFlagAlphaCoverage : 0u);
+        (hasAlphaCoverage ? kStreamVertexFlagAlphaCoverage : 0u) |
+        (isAssemblyPart ? kStreamVertexFlagAssemblyPart : 0u);
+    uint alphaRefIndex = isAssemblyPart ? activeGroups[groupIndex].materialIndex : instanceIndex;
     bool isOrtho = view.currentBasis.upHalfFov.w > 0.5;
     float3 n0 = cross(w1, w2);
     float3 n1 = cross(w2, w0);
@@ -415,7 +423,7 @@ void gpuDrivenStreamAssetToonOverlayMeshMain(uint3 groupID : SV_GroupID, uint la
         vertices[vertex].position = streamProjectWorldToClip(world, view);
         vertices[vertex].doubleSided = vertexFlags;
         vertices[vertex].texcoord = hasAlphaCoverage ? streamClusterUv(c, vertex, push) : float2(0.0);
-        vertices[vertex].instanceIndex = instanceIndex;
+        vertices[vertex].instanceIndex = alphaRefIndex;
         float viewCos = 1.0;
         if (hasLocalN) {
             float3 worldN = n0 * localN.x + n1 * localN.y + n2 * localN.z;

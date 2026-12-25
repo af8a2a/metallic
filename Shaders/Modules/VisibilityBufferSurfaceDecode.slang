@@ -206,16 +206,25 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
     hit.normal = worldNormal;
     hit.frontFace = dot(worldNormal, -ray.direction) >= 0.0;
     hit.texcoord = voxelUV;
-    // Scale texture MIP bias monotonically with world-space voxel size: finer ~12 cm Part voxels
-    // sample sharper leaf-cluster mips (avoiding muddy 1x1 atlas bleed), while far ~40 cm tree voxels
-    // sample smoother pre-filtered canopy mips.
+    // Match triangle ray-cone texture MIP footprint using the baked per-cluster local
+    // UV-to-world density (0.5 * log2(uvArea / localTriArea)) minus log2(instScale).
+    // Legacy/synthetic clusters without baked UV density fall back to voxelSize heuristic.
     float instScale = max(length(cw0), max(length(cw1), length(cw2)));
     float worldVoxelSize = max(cluster.voxelSize * instScale, 1e-4);
-    hit.rayConeLodConstant = clamp(0.5 + 0.5 * log2(max(worldVoxelSize, 0.05)), -1.0, 1.5);
+    if ((cluster.flags & kStreamVoxelClusterFlagHasUvDensity) != 0u) {
+        hit.rayConeLodConstant = cluster.uvDensityLodConstant - log2(max(instScale, 1e-4));
+    } else {
+        hit.rayConeLodConstant = clamp(0.5 + 0.5 * log2(max(worldVoxelSize, 0.05)), -1.0, 1.5);
+    }
 
+    // Encode voxel marker + sub-voxel normal spread in hit.tangent.w in [0.0, 0.49]
+    // (triangle hits always use +/-1.0) so OpenPBRSurface bypasses tangent-space normal
+    // maps on voxels and widens macro GGX roughness consistently with normal-mapped leaves.
     float3 refAxis = abs(worldNormal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
     float3 tangent = Metallic::safeNormalize(cross(refAxis, worldNormal), float3(1.0, 0.0, 0.0));
-    hit.tangent = float4(tangent, push.bitangentFlip);
+    float voxelCoherence = coherenceU8 > 0u ? (float(coherenceU8) * (1.0 / 255.0)) : 1.0;
+    float voxelTangentTag = 0.49 * saturate(1.0 - voxelCoherence);
+    hit.tangent = float4(tangent, voxelTangentTag);
     hit.bitangent = cross(worldNormal, tangent) * push.bitangentFlip;
 
     uint matIdx = inst.materialOverrideIndex != kStreamVoxelInvalidIndex

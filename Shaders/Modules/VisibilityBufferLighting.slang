@@ -685,7 +685,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
         float3 normal = hit.normal;
         float roughness = saturate(summary.roughness);
         float3 viewDirectionWS = viewDirection;
-        float NoV = saturate(dot(normal, viewDirectionWS));
+        float NoV = max(dot(normal, viewDirectionWS), 0.06);
 
         const bool isDielectric = (MATERIAL_CLASS == 1) || (fixedMetalness == 0);
         const bool isConductor = (MATERIAL_CLASS == 2) || (fixedMetalness == 1);
@@ -965,7 +965,7 @@ float3 shadeFastOpaqueOpenPBRVisibilitySurface(
     if (hasEnvironment || replaceDiffuse) {
         float3 normal = hit.normal;
         float roughness = saturate(summary.roughness);
-        float NoV = saturate(dot(normal, viewDirection));
+        float NoV = max(dot(normal, viewDirection), 0.06);
 #if MATERIAL_CLASS == 1
         float3 f0 = summary.dielectricReflectance;
 #elif MATERIAL_CLASS == 2

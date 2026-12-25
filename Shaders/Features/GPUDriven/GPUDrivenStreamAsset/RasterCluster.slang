@@ -20,6 +20,24 @@ public static const uint kStreamClusterFlagPositionStride3 = 1u << 29u;
 public static const uint kStreamClusterFlagReflected = 1u << 30u;
 public static const uint kStreamClassificationFusedHeuristic = 1u << 1u;
 public static const uint kStreamAssemblyGroupFlagLateRecovered = 1u << 9u;
+public static const uint kStreamAssemblyGroupFlagHasMatFlags   = 1u << 10u;
+public static const uint kStreamAssemblyGroupFlagDoubleSided   = 1u << 11u;
+public static const uint kStreamAssemblyGroupFlagAlphaMasked   = 1u << 12u;
+public static const uint kStreamAssemblyGroupFlagAlphaBlend    = 1u << 13u;
+public static const uint kStreamVertexFlagAssemblyPart         = 1u << 2u;
+
+public uint resolveStreamGroupInstanceFlags(uint groupFlags, uint baseInstanceFlags)
+{
+    if ((groupFlags & kStreamAssemblyGroupFlagHasMatFlags) != 0u) {
+        uint cleared = baseInstanceFlags & ~(kInstanceDoubleSided | kInstanceAlphaMasked | kInstanceAlphaBlend);
+        uint matFlags =
+            ((groupFlags & kStreamAssemblyGroupFlagDoubleSided) != 0u ? kInstanceDoubleSided : 0u) |
+            ((groupFlags & kStreamAssemblyGroupFlagAlphaMasked) != 0u ? kInstanceAlphaMasked : 0u) |
+            ((groupFlags & kStreamAssemblyGroupFlagAlphaBlend) != 0u ? kInstanceAlphaBlend : 0u);
+        return cleared | matFlags;
+    }
+    return baseInstanceFlags;
+}
 
 public uint packStreamClusterMeta(uint vertexCount, uint triangleCount, uint clusterIndex, bool positionStride3, bool reflected)
 {
@@ -227,6 +245,7 @@ public bool loadStreamRasterCluster(uint localRecordIndex, GPUDrivenStreamAssetP
         if (instanceIndex >= count) { return false; }
         instanceFlags = instances[instanceIndex].identity.w;
     }
+    instanceFlags = resolveStreamGroupInstanceFlags(activeGroups[activeGroupIndex].flags, instanceFlags);
 
     GPUDrivenStreamAssetPageTableEntry pageEntry = pageTable[pageIndex];
     uint pageState = streamPageState(pageEntry);
@@ -354,6 +373,7 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
         if (group.gpuSceneInstanceIndex >= count) { return false; }
         instanceFlags = instances[group.gpuSceneInstanceIndex].identity.w;
     }
+    instanceFlags = resolveStreamGroupInstanceFlags(group.flags, instanceFlags);
     if (group.pageIndex >= params.scenePageCount ||
         group.gpuSceneInstanceIndex == kInvalidClusterIndex ||
         clusterIndex >= group.clusterCount ||
@@ -583,6 +603,7 @@ public bool loadStreamRasterClusterForCullFast(uint localRecordIndex, StreamCull
             resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(cache.gpuSceneInstanceBuffer));
         instanceFlags = instances[group.gpuSceneInstanceIndex].identity.w;
     }
+    instanceFlags = resolveStreamGroupInstanceFlags(group.flags, instanceFlags);
     if (group.pageIndex >= cache.scenePageCount ||
         group.gpuSceneInstanceIndex == kInvalidClusterIndex ||
         clusterIndex >= group.clusterCount ||
@@ -898,11 +919,11 @@ bool streamClusterNormal(StreamRasterCluster c, uint vertex, GPUDrivenStreamAsse
 
 // OIT and stochastic coverage share the working-space factor, texture view
 // encoding and coverage program. Their grazing strengths remain independent.
-CoverageResult streamMaterialCoverage(GPUDrivenStreamAssetRasterBindings bindings, GPUDrivenPreviewInstance instance,
+CoverageResult streamMaterialCoverage(GPUDrivenStreamAssetRasterBindings bindings, uint coverageFlags,
     GPUDrivenPreviewMaterial material, float2 uv, out CoverageContext context, out float linearLuma)
 {
     context.uv = uv; context.baseAlpha = 1.0;
-    context.alphaMode = (instance.identity.w & kInstanceAlphaMasked) != 0u ? 1.0 : 2.0;
+    context.alphaMode = (coverageFlags & kInstanceAlphaMasked) != 0u ? 1.0 : 2.0;
     context.cutoff = material.params.z;
     MaterialInstanceRef reference = coverageInstanceRef(material.identity.z == 0xffffffffu ? 0u : material.identity.z);
     bool needsAlpha = true;
@@ -945,19 +966,32 @@ CoverageResult streamMaterialCoverage(GPUDrivenStreamAssetRasterBindings binding
 // (used by OIT PPLL capture). Moderates grazing optical-depth thickening relative
 // to single-layer stochastic dither so multi-layer double-sided sleeves and curved
 // veil folds retain velvety silhouettes without turning into solid black outlines.
-float streamAlphaOpacity(uint instanceIndex, float2 uv, float absNoV, bool frontFace, GPUDrivenStreamAssetPush push)
+float streamAlphaOpacity(uint instanceOrMatIndex, float2 uv, float absNoV, bool frontFace,
+    GPUDrivenStreamAssetPush push, bool isAssemblyPart = false)
 {
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rh = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
     GPUDrivenStreamAssetRasterBindings bindings = rh[0];
-    if (bindings.gpuSceneInstanceBuffer == 0xffffffffu || bindings.materialBuffer == 0xffffffffu) { return 1.0; }
-    StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(bindings.gpuSceneInstanceBuffer));
-    GPUDrivenPreviewInstance instance = instances[instanceIndex];
-    if ((instance.identity.w & kInstanceAlphaCoverage) == 0u) { return 1.0; }
+    if (bindings.materialBuffer == 0xffffffffu) { return 1.0; }
     StructuredBuffer<GPUDrivenPreviewMaterial> materials = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewMaterial>>(bindings.materialBuffer));
-    GPUDrivenPreviewMaterial material = materials[instance.identity.y];
+    uint coverageFlags = 0u;
+    uint matIndex = instanceOrMatIndex;
+    if (isAssemblyPart) {
+        uint matCount, matStride;
+        materials.GetDimensions(matCount, matStride);
+        if (matIndex >= matCount) { return 1.0; }
+        coverageFlags = materials[matIndex].identity.w;
+    } else {
+        if (bindings.gpuSceneInstanceBuffer == 0xffffffffu) { return 1.0; }
+        StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(bindings.gpuSceneInstanceBuffer));
+        GPUDrivenPreviewInstance instance = instances[instanceOrMatIndex];
+        coverageFlags = instance.identity.w;
+        matIndex = instance.identity.y;
+    }
+    if ((coverageFlags & kInstanceAlphaCoverage) == 0u) { return 1.0; }
+    GPUDrivenPreviewMaterial material = materials[matIndex];
     CoverageContext context;
     float linearLuma;
-    CoverageResult coverage = streamMaterialCoverage(bindings, instance, material, uv, context, linearLuma);
+    CoverageResult coverage = streamMaterialCoverage(bindings, coverageFlags, material, uv, context, linearLuma);
     float oitGrazingStrength = material.textureParams.z * (frontFace ? 0.45 : 0.22);
     return grazingThinFabricOpacity(
         coverage.opacity, absNoV, linearLuma, oitGrazingStrength, material.textureParams.w);
@@ -965,26 +999,39 @@ float streamAlphaOpacity(uint instanceIndex, float2 uv, float absNoV, bool front
 
 // Alpha is evaluated before depth/visibility writes. Masked and blended
 // clusters bypass the software queue, which has no material coverage stage.
-bool streamAlphaAccepts(uint instanceIndex, float2 uv, uint2 pixel, bool frontFace, float absNoV, GPUDrivenStreamAssetPush push)
+bool streamAlphaAccepts(uint instanceOrMatIndex, float2 uv, uint2 pixel, bool frontFace, float absNoV,
+    GPUDrivenStreamAssetPush push, bool isAssemblyPart = false)
 {
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rh = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
     GPUDrivenStreamAssetRasterBindings bindings = rh[0];
-    if (bindings.gpuSceneInstanceBuffer == 0xffffffffu || bindings.materialBuffer == 0xffffffffu) { return true; }
-    StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(bindings.gpuSceneInstanceBuffer));
-    GPUDrivenPreviewInstance instance = instances[instanceIndex];
-    if ((instance.identity.w & kInstanceAlphaCoverage) == 0u) { return true; }
+    if (bindings.materialBuffer == 0xffffffffu) { return true; }
     StructuredBuffer<GPUDrivenPreviewMaterial> materials = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewMaterial>>(bindings.materialBuffer));
-    GPUDrivenPreviewMaterial material = materials[instance.identity.y];
+    uint coverageFlags = 0u;
+    uint matIndex = instanceOrMatIndex;
+    if (isAssemblyPart) {
+        uint matCount, matStride;
+        materials.GetDimensions(matCount, matStride);
+        if (matIndex >= matCount) { return true; }
+        coverageFlags = materials[matIndex].identity.w;
+    } else {
+        if (bindings.gpuSceneInstanceBuffer == 0xffffffffu) { return true; }
+        StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(bindings.gpuSceneInstanceBuffer));
+        GPUDrivenPreviewInstance instance = instances[instanceOrMatIndex];
+        coverageFlags = instance.identity.w;
+        matIndex = instance.identity.y;
+    }
+    if ((coverageFlags & kInstanceAlphaCoverage) == 0u) { return true; }
+    GPUDrivenPreviewMaterial material = materials[matIndex];
     CoverageContext context;
     float linearLuma;
-    CoverageResult coverage = streamMaterialCoverage(bindings, instance, material, uv, context, linearLuma);
+    CoverageResult coverage = streamMaterialCoverage(bindings, coverageFlags, material, uv, context, linearLuma);
     if (context.alphaMode > 1.5) {
         float effectiveOpacity = grazingThinFabricOpacity(
             coverage.opacity, absNoV, linearLuma, material.textureParams.z, material.textureParams.w);
         StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuf =
             resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
         uint frameIndex = paramsBuf[0].frameIndex;
-        uint layerSeed = (instanceIndex << 1u) | (frontFace ? 1u : 0u);
+        uint layerSeed = (instanceOrMatIndex << 1u) | (frontFace ? 1u : 0u);
         return coverageFromOpacityStochastic(context, effectiveOpacity, pixel, frameIndex, layerSeed).accepted;
     }
     return coverage.accepted;

@@ -25,6 +25,9 @@ namespace metallic::render {
 #define METALLIC_STREAM_VOXEL_INST_FLAG_VISIBLE       (1u << 0u)
 #define METALLIC_STREAM_VOXEL_INST_FLAG_ASSEMBLY_PROXY (1u << 1u)
 
+// StreamVoxelCluster::flags
+#define METALLIC_STREAM_VOXEL_CLUSTER_FLAG_HAS_UV_DENSITY (1u << 0u)
+
 // StreamVoxelVisibleBrick::voxelInstanceIndex bit 31 selects dynamic Assembly proxy array
 // instead of the static/explicit StreamVoxelRuntime instance buffer.
 #define METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT 0x80000000u
@@ -63,8 +66,8 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelCluster
     METALLIC_STREAM_VOXEL_PUBLIC float boundsRadius;
     METALLIC_STREAM_VOXEL_PUBLIC float voxelSize;
     METALLIC_STREAM_VOXEL_PUBLIC float occupancy; // [0..1] for UE6 coverage preservation
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t flags;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved0;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t flags;  // bit 0 = METALLIC_STREAM_VOXEL_CLUSTER_FLAG_HAS_UV_DENSITY
+    METALLIC_STREAM_VOXEL_PUBLIC float uvDensityLodConstant; // Local-space area-weighted 0.5 * log2(uvArea / localTriArea)
 };
 
 // 16 B compact per-occupied-voxel shading attribute (indexed via PrefixSum64).

@@ -288,6 +288,9 @@ internal void applySceneSurfaceNormalSample(inout EvaluatedSurfaceFrame frame, f
     // Apply the per-pass face-forward policy only after authored TBN mapping.
     if (faceForwardNormal) {
         frame.normal = faceForwardShadingNormal(frame.normal, geometryNormal, rayDirection);
+#if METALLIC_REALTIME_DEFERRED
+        frame.normal = ensureShadingNormalVisible(frame.normal, -rayDirection, 0.06);
+#endif
     }
 }
 
@@ -538,7 +541,8 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
     inout TSource.Sampler sampler, TSource source, float3 authoredNormal, bool faceForwardNormal,
     int fixedMetalness = -1, bool opaquePrimary = false, uint2 rasterPixel = uint2(0),
     uint rasterSourceMaterial = 0xffffffffu,
-    TerrainLayerSurfaceValues terrain = {})
+    TerrainLayerSurfaceValues terrain = {},
+    float specularAaVariance = 0.0)
 {
 #if METALLIC_CUSTOM_MATERIALS
     MaterialValueTextureContext valueContext;
@@ -674,6 +678,13 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
         baseColor = saturate(terrain.baseColor);
         roughness = clamp(terrain.roughness, 0.001, 1.0);
     }
+#if METALLIC_REALTIME_DEFERRED
+    if (specularAaVariance > 0.0) {
+        float alpha = roughness * roughness;
+        float alphaAA = sqrt(clamp(alpha * alpha + specularAaVariance, alpha * alpha, 1.0));
+        roughness = clamp(sqrt(alphaAA), 0.001, 1.0);
+    }
+#endif
     if (fixedMetalness >= 0) { metallic = float(fixedMetalness); }
     if (opaquePrimary) { transmission = 0.0; }
 #if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_FAST_PATH
@@ -1030,6 +1041,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
             }
         }
         TerrainLayerSurfaceValues terrain = {};
+        float specularAaVariance = 0.0;
 #if !METALLIC_PT_OPAQUE_ONLY
         if (terrainLayersEnabled) {
             terrain.normalTS = float3(0.0f, 0.0f, 1.0f);
@@ -1064,9 +1076,44 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
         }
 #if !(METALLIC_DEFERRED_TERRAIN_ONLY && METALLIC_REALTIME_DEFERRED)
         else {
+#if METALLIC_REALTIME_DEFERRED
+            // Voxel surface decode encodes abs(tangent.w) < 0.5 (triangles always use +/-1.0).
+            // Bypass tangent-space normal maps on voxels (no UV-aligned tangent frame) and map
+            // encoded sub-voxel normal spread to matching macro GGX variance.
+            const bool isVoxelHit = abs(context.tangentWS.w) < 0.5;
+            if (isVoxelHit) {
+                normalSample = float4(0.5, 0.5, 1.0, 1.0);
+                frame.normal = Metallic::safeNormalize(frame.normal, context.geometryNormalWS);
+                if (faceForwardNormal) {
+                    frame.normal = faceForwardShadingNormal(frame.normal, context.geometryNormalWS, rayDirection);
+                    frame.normal = ensureShadingNormalVisible(frame.normal, -rayDirection, 0.06);
+                }
+                float voxelSpread = saturate(abs(context.tangentWS.w) * (1.0 / 0.49));
+                specularAaVariance = voxelSpread * 0.25;
+            } else {
+                bool normalSampled = false;
+                normalSample = float4(0.5, 0.5, 1.0, 1.0);
+                if (source.hasTextures(sampler)) {
+                    normalSampled = source.trySampleTexture(material.normalTexture, context.texCoord0, sampler, normalSample);
+                }
+                applySceneSurfaceNormalSample(frame, context.geometryNormalWS, normalSample, material.textureParams.x,
+                    push, rayDirection, faceForwardNormal, applyDebugNormalOverrides);
+                if (normalSampled && material.textureParams.x > 0.0) {
+                    // Toksvig MIP normal-length variance + normal-map slope deviation widens GGX roughness
+                    // smoothly as normal-mapped foliage shrinks toward voxel scale (eliminating silvery sparkles).
+                    float3 rawTS = float3(normalSample.xy * 2.0 - 1.0, normalSample.z * 2.0 - 1.0);
+                    rawTS.xy *= max(material.textureParams.x, 0.0);
+                    float rawLen = clamp(length(rawTS), 0.15, 1.0);
+                    float toksvigVar = (1.0 - rawLen) / rawLen;
+                    float normalDev = 1.0 - saturate(abs(dot(frame.normal, context.geometryNormalWS)));
+                    specularAaVariance = min(toksvigVar * 1.5 + normalDev * 0.25, 0.5);
+                }
+            }
+#else
             resolveSceneSurfaceNormalFrame(frame, context.geometryNormalWS, context.texCoord0,
                 material.normalTexture, material.textureParams.x, push,
                 rayDirection, faceForwardNormal, applyDebugNormalOverrides, source, sampler, normalSample);
+#endif
         }
 #endif
 #else
@@ -1077,7 +1124,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
         SurfaceMaterialResult<Closure> result = (SurfaceMaterialResult<Closure>)0;
         result.closure = resolveOpenPBRInputsResolved(context, materialIndex, frame, material, push, rayCone, rayDirection, sampler, source,
             context.shadingNormalWS, faceForwardNormal, fixedMetalness, effectiveOpaquePrimary,
-            rasterPixel, rasterSourceMaterial, terrain);
+            rasterPixel, rasterSourceMaterial, terrain, specularAaVariance);
         sampler.writeBackSeed(seed);
         result.emission = result.closure.inputs.emission_luminance * result.closure.inputs.emission_color;
         result.flags = 0u;

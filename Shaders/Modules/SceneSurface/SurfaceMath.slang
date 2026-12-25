@@ -39,6 +39,19 @@ public float3 faceForwardShadingNormal(float3 normal, float3 geometryNormal, flo
     return safeNormalize(normal, facingGeometryNormal);
 }
 
+// Projects a mapped shading normal gently into the visible hemisphere above a
+// small grazing horizon so strong normal maps on thin/curved surfaces do not
+// produce negative dot(N, V) clamping to 0 (which spikes dielectric grazing IBL
+// Fresnel and sends reflected rays behind the surface).
+public float3 ensureShadingNormalVisible(float3 normal, float3 viewDirection, float minNoV = 0.06)
+{
+    float ndotv = dot(normal, viewDirection);
+    if (ndotv < minNoV) {
+        normal = safeNormalize(normal + viewDirection * (minNoV - ndotv), viewDirection);
+    }
+    return normal;
+}
+
 public float luminanceMax(float3 value)
 {
     return max(value.x, max(value.y, value.z));
