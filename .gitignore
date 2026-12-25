@@ -128,6 +128,7 @@ Captures/*.png
 !/Asset/Characters/Gemini/Toon/GeminiToonTrim.bin
 !/Asset/Characters/Gemini/Animations/GeminiWalk.mcanim.bin
 !/Asset/Atmosphere/CloudNeural/*.mcncloud.bin
+!/Asset/Strands/HairNeural/*.nmmlp.bin
 /Asset/Characters/Gemini/*.ozz
 /Asset/Characters/Gemini/Animations/*.ozz
 
