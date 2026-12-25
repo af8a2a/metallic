@@ -160,23 +160,6 @@ public bool traceGeometryShadowOccludedStrictOpaque(float3 origin, float3 direct
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
-public bool traceGeometryShadowOccludedFarOpaque(float3 origin, float3 direction, float maxDistance)
-{
-    RayDesc ray;
-    ray.Origin = origin;
-    ray.Direction = direction;
-    ray.TMin = 0.001;
-    ray.TMax = max(maxDistance, ray.TMin);
-
-    // Hardware-cull FORCE_NO_OPAQUE TLAS instances (procedural voxel AABB proxies
-    // and distant masked leaf cards) at the TLAS instance node for maximum RT throughput.
-    const uint kFlags = RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
-    RayQuery<kFlags> query;
-    query.TraceRayInline(sceneAccelerationStructure(), kFlags, kShadowRayInstanceMask, ray);
-    while (query.Proceed()) {}
-    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-}
-
 public bool traceGeometryShadowOccluded(float3 origin, float3 direction, float maxDistance)
 {
 #if METALLIC_SHADOW_STRICT_OPAQUE

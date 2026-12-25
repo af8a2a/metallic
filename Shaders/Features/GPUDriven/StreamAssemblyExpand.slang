@@ -96,6 +96,17 @@ AssemblyCameraCache buildAssemblyCameraCache(ViewCameraConstants cam)
     return c;
 }
 
+// Deterministic +/-8% per-instance / per-part stagger factor to break up synchronized
+// concentric LOD transition bands across forest canopies while zooming.
+float assemblyStaggerScale(uint seed)
+{
+    uint h = seed * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h ^= h >> 22u;
+    float u = float(h & 0xffffu) * (1.0 / 65535.0);
+    return 0.92 + 0.16 * u;
+}
+
 // Conservative view-frustum sphere test using hoisted camera cache.
 bool assemblySphereVisible(float3 centerWorld, float radiusWorld, AssemblyCameraCache cam)
 {
@@ -819,15 +830,21 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                 asmWorldCenter, asmWorldRadius);
             if (isLateRecovery || assemblySphereVisible(asmWorldCenter, asmWorldRadius, camCache0)) {
                 bool useCoarse = false;
+                bool hasVoxelCoarseProxy =
+                    (desc.flags & kStreamAssemblyFlagVoxelCoarseProxy) != 0u &&
+                    desc.voxelClusterIndex != kStreamAssemblyInvalidIndex;
                 bool hasCoarseFallback =
                     desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex ||
-                    ((desc.flags & kStreamAssemblyFlagVoxelCoarseProxy) != 0u &&
-                     desc.voxelClusterIndex != kStreamAssemblyInvalidIndex);
+                    hasVoxelCoarseProxy;
                 if (hasCoarseFallback && desc.coarseSwitchError > 0.0) {
                     float scale = max(length(cw0.xyz), max(length(cw1.xyz), length(cw2.xyz)));
                     float projPx = projectAssemblyErrorPixels(
                         asmWorldCenter, asmWorldRadius, desc.coarseSwitchError * scale, camCache0);
-                    if (projPx <= max(params.lodPixelError, 0.25)) {
+                    float baseLodErr = max(params.lodPixelError, 0.25);
+                    float coarseThreshold = hasVoxelCoarseProxy
+                        ? (min(baseLodErr * 0.72, 1.45) * assemblyStaggerScale(instIdx))
+                        : baseLodErr;
+                    if (projPx <= coarseThreshold) {
                         useCoarse = true;
                     }
                 }
@@ -932,7 +949,9 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                             asmWorldC, asmWorldR);
                         float scale = max(length(instCurrW0.xyz), max(length(instCurrW1.xyz), length(instCurrW2.xyz)));
                         float ultraProjPx = projectAssemblyErrorPixels(asmWorldC, asmWorldR, ultraVoxelSize * scale, camCache);
-                        if (ultraProjPx <= max(params.lodPixelError, 0.25)) {
+                        float ultraThreshold = min(max(params.lodPixelError, 0.25) * 0.70, 1.40) *
+                            assemblyStaggerScale(instIdx ^ 0x9e3779b9u);
+                        if (ultraProjPx <= ultraThreshold) {
                             chosenCluster = desc.ultraFarVoxelClusterIndex;
                         }
                     }
@@ -1025,7 +1044,9 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             float partScale = max(length(partCurrW0.xyz), max(length(partCurrW1.xyz), length(partCurrW2.xyz)));
             float partProjPx = projectAssemblyErrorPixels(
                 partWorldCenter, partWorldRadius, partVoxelSize * partScale, camCache);
-            if (partProjPx <= max(params.lodPixelError, 0.25)) {
+            float partThreshold = min(max(params.lodPixelError, 0.25) * 0.78, 1.55) *
+                assemblyStaggerScale(instIdx * 131u + localPart);
+            if (partProjPx <= partThreshold) {
                 let voxelStats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.voxelStatsBuffer));
                 uint vSlot = 0u;
                 InterlockedAdd(voxelStats[0].assemblyVoxelProxies, 1u, vSlot);

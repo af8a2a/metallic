@@ -95,10 +95,16 @@ uint32_t selectScreenSpaceShadowLight(std::span<const ScreenSpaceShadowLightReco
 }
 
 struct ScreenSpaceShadows::State {
+    struct RawShadowTarget {
+        std::unique_ptr<Texture> texture;
+        std::unique_ptr<TextureView> view;
+        TextureLayout layout = TextureLayout::Undefined;
+    };
     std::array<std::unique_ptr<Texture>, 5> textures; // penumbra, normal, viewZ, MV, shadow
     std::array<std::unique_ptr<TextureView>, 5> views;
     std::shared_ptr<Buffer> parameters;
     std::vector<std::shared_ptr<Buffer>> parameterPool;
+    std::vector<std::shared_ptr<RawShadowTarget>> rawShadowPool;
     std::unique_ptr<Buffer> rayCapture;
     uint32_t width = 0, height = 0;
     uint64_t sceneRevision = 0;
@@ -120,6 +126,8 @@ void ScreenSpaceShadows::clear()
     state_.reset();
     trace_.clear();
     traceEncoder_.clear();
+    filter_.clear();
+    filterEncoder_.clear();
 }
 
 Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
@@ -173,6 +181,7 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
     const uint32_t selected = selectScreenSpaceShadowLight(lights, settings.lightIndex);
     const bool traceEnabled = settings.enabled && selected != UINT32_MAX;
     const bool denoise = METALLIC_HAS_NRD && settings.denoise && traceEnabled;
+    const bool fallbackDenoise = !METALLIC_HAS_NRD && settings.denoise && traceEnabled && !settings.diagnosticCaptureRays;
     const bool binaryVisibility = !denoise && !settings.diagnosticCaptureRays;
     const bool celestialOnly = binaryVisibility && selected != UINT32_MAX && lights[selected].isCelestial;
     const auto materialBinding = geometry->materialBinding();
@@ -207,7 +216,6 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
         if (settings.diagnosticCaptureRays) { request.defines.emplace_back("METALLIC_SHADOW_RAY_CAPTURE", "1"); }
         if (binaryVisibility) {
             request.defines.emplace_back("METALLIC_SHADOW_BINARY_VISIBILITY", "1");
-            request.capabilities.emplace_back("spvGroupNonUniformVote");
         }
         if (celestialOnly) { request.defines.emplace_back("METALLIC_SHADOW_CELESTIAL_ONLY", "1"); }
         if (noCustomCoverage) { request.defines.emplace_back("METALLIC_SHADOW_NO_CUSTOM_COVERAGE", "1"); }
@@ -252,6 +260,31 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
         }, trace, traceEncoder_, log);
         if (!result) { return makeError(result.error()); }
     }
+    if (fallbackDenoise && !filter_.valid()) {
+        const ShaderRequest filterRequest{
+            .module = "Features/Lighting/ScreenSpaceShadows",
+            .entry = "rayTracedShadowSpatialFilterMain",
+        };
+        const ShaderRequestView filterSource(filterRequest);
+        ShaderCompileResult filterShader;
+        auto filterResult = ShaderRegistry::instance().getShader(filterSource.desc(), filterShader.diagnostics)
+            .transform([&](auto value) { filterShader = std::move(value); });
+        if (!filterResult) { log = filterShader.diagnostics; return filterResult.transform([&] { return std::move(output); }); }
+        const std::vector<ComputeResourceBindingDesc> filterLayout = {
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowParameters)},
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowDepth), .kind = ComputeResourceBindingKind::SampledImage},
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowVisibility), .kind = ComputeResourceBindingKind::SampledImage},
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowOutput), .kind = ComputeResourceBindingKind::StorageImage},
+        };
+        filterResult = initializeResourceKernel(device, {
+            .spirv = filterShader.spirv,
+            .pushConstantSize = 0u,
+            .bindings = filterLayout,
+            .debugName = "Ray-traced shadows (spatial filter)",
+            .resourceParameterSize = sizeof(SceneResourceParameters),
+        }, filter_, filterEncoder_, log);
+        if (!filterResult) { return makeError(filterResult.error()); }
+    }
     profile.next("Prepare shadow images");
     if (!state_ || state_->cancelled || state_->width != width || state_->height != height) {
         auto next = std::make_shared<State>();
@@ -274,6 +307,28 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
         state->initialized = false;
     }
     if (auto* frame = metallic::render::RenderFrameContext::from(commands)) { frame->retain(state); }
+    std::shared_ptr<State::RawShadowTarget> rawShadow;
+    if (fallbackDenoise) {
+        for (auto& candidate : state->rawShadowPool) {
+            if (candidate.use_count() == 1) { rawShadow = candidate; break; }
+        }
+        if (!rawShadow) {
+            auto created = std::make_shared<State::RawShadowTarget>();
+            auto texResult = device.createTexture({
+                .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+                .format = Format::R8Unorm,
+                .width = width,
+                .height = height,
+            }).transform([&](auto rhiValue) { created->texture = std::move(rhiValue); });
+            if (!texResult) { return makeError(texResult.error()); }
+            texResult = device.createTextureView(*created->texture, {.format = Format::R8Unorm})
+                .transform([&](auto rhiValue) { created->view = std::move(rhiValue); });
+            if (!texResult) { return makeError(texResult.error()); }
+            state->rawShadowPool.push_back(created);
+            rawShadow = std::move(created);
+        }
+        if (auto* frame = metallic::render::RenderFrameContext::from(commands)) { frame->retain(rawShadow); }
+    }
     state->rayCapture.reset();
     if (settings.diagnosticCaptureRays) {
         auto capture = device.createBuffer({.size = uint64_t(width) * height * sizeof(ShadowRayCaptureRecord),
@@ -332,6 +387,7 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
     parameters.control[3] = settings.debug;
     parameters.shape[0] = settings.lightRadius;
     parameters.shape[1] = denoise ? 1.0f : 0.0f;
+    parameters.shape[2] = fallbackDenoise ? 1.0f : 0.0f;
     void* mapped = state->parameters->map();
     if (!mapped) { return makeError(Error::Failure); }
     std::memcpy(mapped, &parameters, sizeof(parameters));
@@ -395,8 +451,11 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
         {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowDepth), .textureViews = {&depthView, 1}},
     };
     if (binaryVisibility) {
+        TextureView* traceTargetView = fallbackDenoise
+            ? rawShadow->view.get()
+            : (useDirectOutput ? directOutputView : state->views[4].get());
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowOutput),
-            .textureView = useDirectOutput ? directOutputView : state->views[4].get()});
+            .textureView = traceTargetView});
     } else {
         for (uint32_t i = 0; i < 5; ++i) {
             bindings.push_back({.binding = shadowOutputs[i], .textureView = state->views[i].get()});
@@ -429,6 +488,20 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
     }
     result = enterStage(1);
     if (!result) { return makeError(result.error()); }
+    if (fallbackDenoise) {
+        const bool firstUse = rawShadow->layout == TextureLayout::Undefined;
+        const TextureBarrierDesc toTrace{
+            .texture = rawShadow->texture.get(),
+            .oldLayout = rawShadow->layout,
+            .newLayout = TextureLayout::General,
+            .before = firstUse
+                ? SyncScope{PipelineStageBits::None, AccessBits::None}
+                : SyncScope{PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+        };
+        result = commands.synchronize({.textures = {&toTrace, 1}});
+        if (!result) { return makeError(result.error()); }
+    }
     // The trace interval starts after the access barrier so it measures the
     // actual dispatch separately from setup and final output transitions.
     if (checkpoint) { checkpoint("BeforeShadowTrace"); }
@@ -446,6 +519,41 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
     if (checkpoint) { checkpoint("AfterShadowTrace"); }
     if (!result) { return makeError(result.error()); }
     profile.next("Record denoising");
+    if (fallbackDenoise) {
+        if (checkpoint) { checkpoint("BeforeShadowDenoise"); }
+        const TextureBarrierDesc toFilter{
+            .texture = rawShadow->texture.get(),
+            .oldLayout = TextureLayout::General,
+            .newLayout = TextureLayout::ShaderRead,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+        };
+        result = commands.synchronize({.textures = {&toFilter, 1}});
+        if (!result) { return makeError(result.error()); }
+        TextureView* rawShadowView = rawShadow->view.get();
+        TextureView* filterOutputView = useDirectOutput ? directOutputView : state->views[4].get();
+        const std::array<ComputeDispatchBinding, 4> filterBindings{{
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowParameters), .buffer = state->parameters.get()},
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowDepth), .textureViews = {&depthView, 1}},
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowVisibility), .textureViews = {&rawShadowView, 1}},
+            {.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, shadowOutput), .textureView = filterOutputView},
+        }};
+        commands.beginDebugLabel({.name = "Ray-traced shadows (spatial filter)"});
+        result = dispatchResources(filter_, filterEncoder_, {
+            .commandBuffer = &commands,
+            .bindings = filterBindings,
+            .groupCountX = (width + 7) / 8,
+            .groupCountY = (height + 7) / 8,
+            .profiler = profiler,
+        });
+        commands.endDebugLabel();
+        if (checkpoint) { checkpoint("AfterShadowDenoise"); }
+        if (!result) { return makeError(result.error()); }
+        result = commands.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+            [rawShadow] { rawShadow->layout = TextureLayout::ShaderRead; },
+            [rawShadow] { rawShadow->layout = TextureLayout::Undefined; }));
+        if (!result) { return makeError(result.error()); }
+    }
 #if METALLIC_HAS_NRD
     if (denoise) {
         if (checkpoint) { checkpoint("BeforeShadowDenoise"); }

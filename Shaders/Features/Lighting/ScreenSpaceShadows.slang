@@ -35,9 +35,10 @@ using Metallic.Interop.NRDEncoding;
 #define METALLIC_SHADOW_STRICT_OPAQUE 0
 #endif
 
-// Distant geometry beyond this view depth uses wave-uniform pure-HW opaque
-// shadow traversal (culls FORCE_NO_OPAQUE voxel AABBs & distant leaf cards at TLAS).
-static const float kShadowFarOpaqueViewZ = 220.0;
+// Distant geometry beyond this view depth uses per-pixel pure-HW opaque
+// shadow traversal (FORCE_OPAQUE retains foliage canopy shadows while skipping
+// alpha-texture decode and procedural voxel AABBs, with zero wave-block pops).
+static const float kShadowFarOpaqueViewZ = 240.0;
 
 #define gShadowParameters resolveBuffer<StructuredBuffer<ShadowParameters>>(getResourceParameters<SceneResourceParameters>().shadowParameters)
 #define gDepth resolveUniform(getResourceParameters<SceneResourceParameters>().shadowDepth)
@@ -45,6 +46,7 @@ static const float kShadowFarOpaqueViewZ = 220.0;
 #define gNormal resolveUniform(getResourceParameters<SceneResourceParameters>().shadowNormal)
 #define gViewZ resolveUniform(getResourceParameters<SceneResourceParameters>().shadowViewZ)
 #define gMotion resolveUniform(getResourceParameters<SceneResourceParameters>().shadowMotion)
+#define gRawShadow resolveUniform(getResourceParameters<SceneResourceParameters>().shadowVisibility)
 #define gShadow resolveUniform(getResourceParameters<SceneResourceParameters>().shadowOutput)
 
 import SceneShadowQueries;
@@ -134,6 +136,7 @@ float3 shadowDepthNormalFast(int2 pixel, float centerZ, float3 position, ViewCam
         : normalize(camera.eye.xyz - camera.center.xyz);
 }
 
+#if !METALLIC_SHADOW_BINARY_VISIBILITY || METALLIC_SHADOW_RAY_CAPTURE
 uint shadowHash(uint seed)
 {
     seed ^= seed >> 16;
@@ -148,6 +151,25 @@ float shadowRandom(inout uint seed)
     seed = shadowHash(seed);
     return float(seed >> 8) * (1.0 / 16777216.0);
 }
+#else
+// Temporally-static 4x4 Bayer-ordered Vogel spiral disk sample.
+// Every 4x4 tile covers all 16 stratified disk points once with zero frame RNG,
+// so pairing with the 5x5 partition-of-unity spatial filter yields smooth,
+// shift-invariant 16-spp-equivalent soft penumbras with 0% static-camera jitter.
+float2 shadowStratifiedDiskSample(uint2 pixel)
+{
+    static const uint kBayer4x4[16] = {
+         0u,  8u,  2u, 10u,
+        12u,  4u, 14u,  6u,
+         3u, 11u,  1u,  9u,
+        15u,  7u, 13u,  5u
+    };
+    uint idx = kBayer4x4[((pixel.y & 3u) << 2u) | (pixel.x & 3u)];
+    float radius = sqrt((float(idx) + 0.5) * (1.0 / 16.0));
+    float angle = (float(idx) + 0.5) * 2.399963229728653;
+    return radius * float2(cos(angle), sin(angle));
+}
+#endif
 
 // Preserves exact baseBias for close-up geometry (viewZ <= 20 m) while scaling
 // bias gently with distance to clear LOD/voxel-to-fallback-BLAS depth offsets.
@@ -228,22 +250,21 @@ void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
     float3 irradiance = p.light.colorIntensity.xyz * p.light.colorIntensity.w;
     if (any(irradiance > 0.0)) {
         float3 lightDir = normalize(-p.light.directionType.xyz);
-        uint seed = shadowHash(pixel.x + pixel.y * size.x + shadowHash(p.view.frame.x));
-        float2 random = float2(shadowRandom(seed), shadowRandom(seed));
-        float angle = random.x * 6.28318530718;
-        float radius = sqrt(random.y);
-        float3 tangent = normalize(cross(abs(lightDir.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0), lightDir));
-        float3 bitangent = cross(lightDir, tangent);
-        float3 disk = radius * (cos(angle) * tangent + sin(angle) * bitangent);
         float3 origin = shadowRayOriginWithBias(position, normal, lightDir, p.trace.z, viewZ, true, p.trace.x);
-        float3 direction = normalize(lightDir + p.trace.w * disk);
+        float3 direction = lightDir;
+        if (p.shape.z > 0.0 && p.trace.w > 1e-6) {
+            float2 disk2 = shadowStratifiedDiskSample(pixel);
+            float3 tangent = normalize(cross(abs(lightDir.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0), lightDir));
+            float3 bitangent = cross(lightDir, tangent);
+            direction = normalize(lightDir + p.trace.w * (disk2.x * tangent + disk2.y * bitangent));
+        }
         float rayLength = p.trace.x;
         if (rayLength > 0.001) {
 #if METALLIC_SHADOW_STRICT_OPAQUE
             occluded = traceGeometryShadowOccludedStrictOpaque(origin, direction, rayLength);
 #else
-            if (WaveActiveAllTrue(viewZ > kShadowFarOpaqueViewZ)) {
-                occluded = traceGeometryShadowOccludedFarOpaque(origin, direction, rayLength);
+            if (viewZ > kShadowFarOpaqueViewZ) {
+                occluded = traceGeometryShadowOccludedStrictOpaque(origin, direction, rayLength);
             } else {
                 occluded = traceGeometryShadowOccluded(origin, direction, rayLength);
             }
@@ -263,22 +284,28 @@ void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
         light = samplePunctualLightData(p.light, position);
     }
     if (any(light.illuminance > 0.0)) {
-        uint seed = shadowHash(pixel.x + pixel.y * size.x + shadowHash(p.view.frame.x));
-        float2 random = float2(shadowRandom(seed), shadowRandom(seed));
-        float angle = random.x * 6.28318530718;
-        float radius = sqrt(random.y);
-        float3 tangent = normalize(cross(abs(light.direction.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0), light.direction));
-        float3 bitangent = cross(light.direction, tangent);
-        float angularRadius = celestialSource ? p.trace.w : p.shape.x / max(light.distance, 1e-4);
-        float3 disk = radius * (cos(angle) * tangent + sin(angle) * bitangent);
         float3 origin = shadowRayOriginWithBias(position, normal, light.direction, p.trace.z, viewZ, celestialSource, light.distance);
         float3 direction;
         float rayLength = p.trace.x;
-        if (celestialSource) {
-            direction = normalize(light.direction + angularRadius * disk);
+        float effectiveRadius = celestialSource ? p.trace.w : p.shape.x;
+        if (p.shape.z > 0.0 && effectiveRadius > 1e-6) {
+            float2 disk2 = shadowStratifiedDiskSample(pixel);
+            float3 tangent = normalize(cross(abs(light.direction.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0), light.direction));
+            float3 bitangent = cross(light.direction, tangent);
+            float3 disk = disk2.x * tangent + disk2.y * bitangent;
+            if (celestialSource) {
+                direction = normalize(light.direction + p.trace.w * disk);
+            } else {
+                float3 target = p.light.positionRange.xyz + p.shape.x * disk;
+                float3 delta = target - origin;
+                float targetDistance = length(delta);
+                direction = delta / max(targetDistance, 1e-6);
+                rayLength = min(rayLength, targetDistance - 0.001);
+            }
+        } else if (celestialSource) {
+            direction = normalize(light.direction);
         } else {
-            float3 target = p.light.positionRange.xyz + p.shape.x * disk;
-            float3 delta = target - origin;
+            float3 delta = p.light.positionRange.xyz - origin;
             float targetDistance = length(delta);
             direction = delta / max(targetDistance, 1e-6);
             rayLength = min(rayLength, targetDistance - 0.001);
@@ -287,8 +314,8 @@ void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
 #if METALLIC_SHADOW_STRICT_OPAQUE
             occluded = traceGeometryShadowOccludedStrictOpaque(origin, direction, rayLength);
 #else
-            if (WaveActiveAllTrue(viewZ > kShadowFarOpaqueViewZ)) {
-                occluded = traceGeometryShadowOccludedFarOpaque(origin, direction, rayLength);
+            if (viewZ > kShadowFarOpaqueViewZ) {
+                occluded = traceGeometryShadowOccludedStrictOpaque(origin, direction, rayLength);
             } else {
                 occluded = traceGeometryShadowOccluded(origin, direction, rayLength);
             }
@@ -315,25 +342,34 @@ void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
             light = samplePunctualLightData(p.light, position);
         }
         if (any(light.illuminance > 0.0)) {
-            uint seed = shadowHash(pixel.x + pixel.y * size.x + shadowHash(p.view.frame.x));
-            float2 random = float2(shadowRandom(seed), shadowRandom(seed));
-            float angle = random.x * 6.28318530718;
-            float radius = sqrt(random.y);
-            float3 tangent = normalize(cross(abs(light.direction.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0), light.direction));
-            float3 bitangent = cross(light.direction, tangent);
-            float angularRadius = celestialSource ? p.trace.w : p.shape.x / max(light.distance, 1e-4);
-            // NRD-Sample/TraceOpaque.cs.hlsl: sample the source disk, query the
-            // scene TLAS, then pack the blocker distance and tan(angular radius).
-            float3 disk = radius * (cos(angle) * tangent + sin(angle) * bitangent);
             float3 origin = shadowRayOriginWithBias(position, normal, light.direction, p.trace.z, viewZ, celestialSource, light.distance);
             float3 direction;
             float rayLength = p.trace.x;
-            if (celestialSource) {
-                direction = normalize(light.direction + angularRadius * disk);
+            if (p.shape.y > 0.0) {
+                uint seed = shadowHash(pixel.x + pixel.y * size.x + shadowHash(p.view.frame.x));
+                float2 random = float2(shadowRandom(seed), shadowRandom(seed));
+                float angle = random.x * 6.28318530718;
+                float radius = sqrt(random.y);
+                float3 tangent = normalize(cross(abs(light.direction.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0), light.direction));
+                float3 bitangent = cross(light.direction, tangent);
+                float angularRadius = celestialSource ? p.trace.w : p.shape.x / max(light.distance, 1e-4);
+                // NRD-Sample/TraceOpaque.cs.hlsl: sample the source disk, query the
+                // scene TLAS, then pack the blocker distance and tan(angular radius).
+                float3 disk = radius * (cos(angle) * tangent + sin(angle) * bitangent);
+                if (celestialSource) {
+                    direction = normalize(light.direction + angularRadius * disk);
+                } else {
+                    // End at the sampled local emitter, accounting for the origin offset.
+                    float3 target = p.light.positionRange.xyz + p.shape.x * disk;
+                    float3 delta = target - origin;
+                    float targetDistance = length(delta);
+                    direction = delta / max(targetDistance, 1e-6);
+                    rayLength = min(rayLength, targetDistance - 0.001);
+                }
+            } else if (celestialSource) {
+                direction = normalize(light.direction);
             } else {
-                // End at the sampled local emitter, accounting for the origin offset.
-                float3 target = p.light.positionRange.xyz + p.shape.x * disk;
-                float3 delta = target - origin;
+                float3 delta = p.light.positionRange.xyz - origin;
                 float targetDistance = length(delta);
                 direction = delta / max(targetDistance, 1e-6);
                 rayLength = min(rayLength, targetDistance - 0.001);
@@ -357,4 +393,84 @@ void rayTracedShadowsMain(uint3 dispatchId : SV_DispatchThreadID)
     ((ShadowRayCaptureRecord*)getConstants<ShadowGeometryPush>().outputAddress)[pixel.y * size.x + pixel.x] = capture;
 #endif
 #endif
+}
+
+groupshared float sFilterShadow[12][12];
+groupshared float sFilterDepth[12][12];
+
+// Lightweight plane-aware 5x5 partition-of-unity spatial filter for non-NRD
+// builds when sigmaDenoise is enabled. Averages all 16 stratified disk strata
+// with exact uniform 1/16 weight on smooth surfaces while stopping at depth
+// discontinuities, outputting SIGMA's sqrt(visibility) encoding.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void rayTracedShadowSpatialFilterMain(
+    uint3 dispatchId : SV_DispatchThreadID,
+    uint3 groupId : SV_GroupID,
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint groupIndex : SV_GroupIndex)
+{
+    ShadowParameters p = gShadowParameters[0];
+    uint2 size = uint2(p.view.current.viewport.yz);
+    int2 maxPixel = max(int2(size) - 1, int2(0));
+    int2 tileOrigin = int2(groupId.xy) * 8 - 2;
+
+    for (uint idx = groupIndex; idx < 144u; idx += 64u) {
+        uint lx = idx % 12u;
+        uint ly = idx / 12u;
+        int2 samplePx = clamp(tileOrigin + int2(lx, ly), int2(0), maxPixel);
+        sFilterShadow[ly][lx] = gRawShadow.Load(int3(samplePx, 0));
+        sFilterDepth[ly][lx] = shadowLinearDepth(samplePx, p.view.current);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 pixel = dispatchId.xy;
+    if (any(pixel >= size)) { return; }
+
+    uint cx = groupThreadId.x + 2u;
+    uint cy = groupThreadId.y + 2u;
+    float centerZ = sFilterDepth[cy][cx];
+    if (centerZ >= p.view.current.clipOrtho.y * 0.9999) {
+        gShadow[pixel] = 1.0;
+        return;
+    }
+
+    float centerVis = sFilterShadow[cy][cx];
+    bool celestialSource = p.control.y != 0u;
+    float effectiveRadius = celestialSource ? p.trace.w : p.shape.x;
+    if (p.control.x == 0u || effectiveRadius <= 1e-6) {
+        gShadow[pixel] = centerVis;
+        return;
+    }
+
+    float zL = sFilterDepth[cy][cx - 1u];
+    float zR = sFilterDepth[cy][cx + 1u];
+    float zU = sFilterDepth[cy - 1u][cx];
+    float zD = sFilterDepth[cy + 1u][cx];
+    float maxSlope = centerZ * 0.08;
+    float dzdx = abs(zL - centerZ) < abs(zR - centerZ) ? (centerZ - zL) : (zR - centerZ);
+    float dzdy = abs(zU - centerZ) < abs(zD - centerZ) ? (centerZ - zU) : (zD - centerZ);
+    if (abs(dzdx) > maxSlope) { dzdx = 0.0; }
+    if (abs(dzdy) > maxSlope) { dzdy = 0.0; }
+    float invCenterZ = rcp(max(centerZ, 0.25));
+
+    float sumVis = 0.0;
+    float sumWeight = 0.0;
+    [unroll]
+    for (int dy = -2; dy <= 2; ++dy) {
+        float wy = (dy == -2 || dy == 2) ? 0.5 : 1.0;
+        [unroll]
+        for (int dx = -2; dx <= 2; ++dx) {
+            float wx = (dx == -2 || dx == 2) ? 0.5 : 1.0;
+            float sampleZ = sFilterDepth[int(cy) + dy][int(cx) + dx];
+            float expectedZ = centerZ + dzdx * float(dx) + dzdy * float(dy);
+            float planeErr = abs(sampleZ - expectedZ) * invCenterZ;
+            float wZ = exp2(-planeErr * planeErr * 16000.0);
+            float w = wx * wy * wZ;
+            sumVis += sFilterShadow[int(cy) + dy][int(cx) + dx] * w;
+            sumWeight += w;
+        }
+    }
+    float vis = sumWeight > 1e-6 ? saturate(sumVis / sumWeight) : centerVis;
+    gShadow[pixel] = sqrt(vis);
 }

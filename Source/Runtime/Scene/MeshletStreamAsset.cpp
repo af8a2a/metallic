@@ -2705,15 +2705,26 @@ bool voxelizeTrianglesTo4x4x4Bricks(
 
     float minP[3]{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
     float maxP[3]{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+    float foliageMinP[3]{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+    float foliageMaxP[3]{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+    bool hasDoubleSidedBounds = false;
     double sumLogUvDensity = 0.0;
     double sumUvDensityWeight = 0.0;
     for (const CookVoxelTriangle& tri : triangles) {
+        const CookVoxelMaterialInfo* triMatInfo =
+            materialContext != nullptr ? materialContext->materialFor(tri.materialIndex) : nullptr;
+        const bool triDoubleSided = (triMatInfo != nullptr && triMatInfo->doubleSided);
         for (const float* pt : {tri.p0, tri.p1, tri.p2}) {
             for (int a = 0; a < 3; ++a) {
                 minP[a] = std::min(minP[a], pt[a]);
                 maxP[a] = std::max(maxP[a], pt[a]);
+                if (triDoubleSided) {
+                    foliageMinP[a] = std::min(foliageMinP[a], pt[a]);
+                    foliageMaxP[a] = std::max(foliageMaxP[a], pt[a]);
+                }
             }
         }
+        if (triDoubleSided) { hasDoubleSidedBounds = true; }
         const float e0x = tri.p1[0] - tri.p0[0], e0y = tri.p1[1] - tri.p0[1], e0z = tri.p1[2] - tri.p0[2];
         const float e1x = tri.p2[0] - tri.p0[0], e1y = tri.p2[1] - tri.p0[1], e1z = tri.p2[2] - tri.p0[2];
         const float cx = e0y * e1z - e0z * e1y;
@@ -2734,11 +2745,19 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     const float extentY = std::max(maxP[1] - minP[1], 0.0f);
     const float extentZ = std::max(maxP[2] - minP[2], 0.0f);
     const float maxExtent = std::max({extentX, extentY, extentZ, 1e-4f});
-    const float crownCenterX = 0.5f * (minP[0] + maxP[0]);
-    const float crownCenterY = minP[1] + 0.50f * extentY;
-    const float crownCenterZ = 0.5f * (minP[2] + maxP[2]);
-    const float crownUpBiasY = std::max(0.25f * extentY, 0.15f * maxExtent);
-    uint32_t res = std::clamp(targetResolution, 8u, 64u);
+    // Compute crown normal reference center exclusively from double-sided foliage bounds
+    // so whole-tree (Tier-3) trunk bases do not skew canopy normals upward relative to Tier-2 parts.
+    const float* crownMin = hasDoubleSidedBounds ? foliageMinP : minP;
+    const float* crownMax = hasDoubleSidedBounds ? foliageMaxP : maxP;
+    const float crownExtentX = std::max(crownMax[0] - crownMin[0], 0.0f);
+    const float crownExtentY = std::max(crownMax[1] - crownMin[1], 0.0f);
+    const float crownExtentZ = std::max(crownMax[2] - crownMin[2], 0.0f);
+    const float crownMaxExtent = std::max({crownExtentX, crownExtentY, crownExtentZ, 1e-4f});
+    const float crownCenterX = 0.5f * (crownMin[0] + crownMax[0]);
+    const float crownCenterY = crownMin[1] + 0.50f * crownExtentY;
+    const float crownCenterZ = 0.5f * (crownMin[2] + crownMax[2]);
+    const float crownUpBiasY = std::max(0.12f * crownExtentY, 0.08f * crownMaxExtent);
+    uint32_t res = std::clamp(targetResolution, 8u, 96u);
 
     constexpr uint32_t kMaxMaterials = 4u;
     constexpr uint32_t kMaxUVCandidates = 8u;
@@ -2958,7 +2977,7 @@ bool voxelizeTrianglesTo4x4x4Bricks(
             if (!cells.empty()) { break; }
         }
         if (cells.size() <= 65535u) { break; }
-        voxelSize *= 1.5f;
+        voxelSize *= 1.25f;
     }
     if (cells.empty() || cells.size() > 65535u) { return false; }
 
@@ -3064,9 +3083,9 @@ bool voxelizeTrianglesTo4x4x4Bricks(
         float fnz = sumLen > 1e-6f ? (acc.nz / sumLen) : 0.0f;
 
         const bool winDoubleSided = (winMatInfo != nullptr && winMatInfo->doubleSided);
-        float radialWeight = std::clamp((0.80f - coherence) / 0.60f, 0.0f, 0.85f);
+        float radialWeight = std::clamp((0.80f - coherence) / 0.60f, 0.0f, 0.65f);
         if (winDoubleSided) {
-            radialWeight = std::clamp(std::max(radialWeight, 0.35f), 0.0f, 0.85f);
+            radialWeight = std::clamp(std::max(radialWeight, 0.35f), 0.0f, 0.65f);
         }
         if (radialWeight > 1e-3f) {
             const float vcx = (static_cast<float>(gx) + 0.5f) * voxelSize;

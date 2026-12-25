@@ -388,7 +388,7 @@ int run(int argc, char** argv)
             desc.assemblyOptions.defaultCoarseSwitchError = std::stof(std::string(value));
         } else if (option == "--voxel-resolution") {
             const uint64_t number = parseNumber(value);
-            if (number == 0 || number > 64) { throw std::runtime_error("--voxel-resolution must be in [1, 64]"); }
+            if (number == 0 || number > 96) { throw std::runtime_error("--voxel-resolution must be in [1, 96]"); }
             desc.voxelOptions.autoBakeForAssemblies = true;
             desc.voxelOptions.targetResolution = static_cast<uint32_t>(number);
         } else if (option == "--voxel-coarse-error") {

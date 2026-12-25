@@ -795,7 +795,7 @@ Result<> MeshletStreamRuntime::ensureVoxelRasterizer()
     }
     std::string initLog;
     auto rasterizer = std::make_shared<StreamVoxelRasterizer>();
-    if (auto r = rasterizer->initialize(*device_, registry_, 2097152u, 32768u, initLog); !r) {
+    if (auto r = rasterizer->initialize(*device_, registry_, 3145728u, 32768u, initLog); !r) {
         spdlog::error("[MeshletStreamRuntime] StreamVoxelRasterizer initialize failed: {}", initLog);
         return r;
     }

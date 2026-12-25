@@ -238,7 +238,10 @@ void streamVoxelResetFinalizeMain()
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMultiPerspOffset, isOrtho ? 0u : groupsMulti);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirect1x1OrthoOffset, isOrtho ? groups1x1 : 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMultiOrthoOffset, isOrtho ? groupsMulti : 0u);
-        indirectArgs[kVoxelFrameIgnOffsetWord] = asuint(float(view.frame.x & 63u) * 5.588238);
+        // Only temporally rotate IGN when TAA/DLSS-SR jitter is active (view.frame.z != 0u);
+        // in native non-TAA mode keep a deterministic static ordered IGN pattern (zero flicker).
+        indirectArgs[kVoxelFrameIgnOffsetWord] = asuint(
+            view.frame.z != 0u ? (float(view.frame.x & 63u) * 5.588238) : 0.0);
         indirectArgs[kVoxelFrameIsOrthoWord] = isOrtho ? 1u : 0u;
     }
 }
@@ -408,7 +411,9 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
                 gEffectiveClusterMat = inst.materialOverrideIndex != kStreamVoxelInvalidIndex
                     ? inst.materialOverrideIndex
                     : cluster.materialIndex;
-                gInstanceUseSoftEdge = (isDynamicProxy && view.frame.z != 0u) ? 1u : 0u;
+                // Enable Beer-Lambert coverage + soft-edge silhouette rounding for dynamic assembly proxies
+                // in both TAA/DLSS and native non-TAA rendering (static ordered IGN when view.frame.z == 0u).
+                gInstanceUseSoftEdge = isDynamicProxy ? 1u : 0u;
                 gInstanceIsOrtho = isOrtho ? 1u : 0u;
                 gInstanceZNear = zNear;
                 gVisInstSlot = visSlot;
@@ -618,7 +623,8 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
             uint slot1x1 = wave1x1Base + prefix1x1;
             if (slot1x1 < gPush.bin1x1Capacity) {
                 StreamVoxelBin1x1Item item;
-                item.vbIndexAndFlags = (vbSlot & 0x00ffffffu) | (useSoftEdge ? kVoxelBinFlagCoverage : 0u);
+                // Sub-2px distant 1x1 bricks skip coverage/attribute lookup for peak Far-Canyon DDA throughput.
+                item.vbIndexAndFlags = vbSlot & 0x00ffffffu;
                 item.visInstIndex = visInstSlot;
                 item.packedPixel = (uint(minPx.x) & 0xffffu) | (uint(minPx.y) << 16u);
                 item.maxCornerKey = maxCornerKey;
@@ -656,8 +662,11 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
         uint myMultiBase = waveMultiBase + WavePrefixSum(multiItems);
         if (multiItems == 1u) {
             if (myMultiBase < gPush.binMultiCapacity) {
-                uint binFlags = (useSoftEdge ? kVoxelBinFlagCoverage : 0u) |
-                                ((useSoftEdge && (max(rectW, rectH) > 5u)) ? kVoxelBinFlagSoftEdge : 0u);
+                // Gate Beer-Lambert coverage to >= 3px transition bricks where feathery outer twigs are visible;
+                // 2x2 distant bricks take the zero-attribute-load DDA fast path.
+                uint maxDim = max(rectW, rectH);
+                uint binFlags = ((useSoftEdge && (maxDim > 2u)) ? kVoxelBinFlagCoverage : 0u) |
+                                ((useSoftEdge && (maxDim > 5u)) ? kVoxelBinFlagSoftEdge : 0u);
                 StreamVoxelBinMultiItem item;
                 item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((rectW - 1u) << 24u) | binFlags;
                 item.visInstRectH = (visInstSlot & 0x00ffffffu) | ((rectH - 1u) << 24u);
@@ -725,21 +734,8 @@ void rasterize1x1Bricks<let bOrtho : bool>(uint3 groupID, uint lane)
             DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[vb.brickIndex]);
             StreamVoxelVisibleInstance inst = visibleInstances[item.visInstIndex];
 
-            uint attrBase = 0xffffffffu;
-            float baseIgn = 0.0;
-            bool useCoverage = ((item.vbIndexAndFlags & kVoxelBinFlagCoverage) != 0u) &&
-                               (gPush.attributesBuffer != 0xffffffffu) &&
-                               (gPush.attributeCount > 0u);
             float fpx = float(px);
             float fpy = float(py);
-            if (useCoverage) {
-                let clusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.clustersBuffer));
-                attrBase = clusters[vb.clusterIndex].attrBaseOffset + brick.vertOffset;
-                float ignFrameOffset = asfloat(indirectArgs[kVoxelFrameIgnOffsetWord]);
-                float2 ignCoord = float2(fpx + ignFrameOffset, fpy + ignFrameOffset);
-                baseIgn = frac(52.9829189 * frac(dot(ignCoord, float2(0.06711056, 0.00583715))));
-            }
-
             float3 sp = float3(brick.startPos);
             float3 roLocal;
             float3 rdLocal;
@@ -766,24 +762,13 @@ void rasterize1x1Bricks<let bOrtho : bool>(uint3 groupID, uint lane)
                 float3 safeDir = asfloat(asuint(max(abs(rdLocal), float3(eps, eps, eps))) | (asuint(rdLocal) & 0x80000000u));
                 float2 hitInterval = streamVoxelIntersectBox(roLocal, 1.0 / safeDir, float3(0.0), float3(1.0, 1.0, 1.0));
                 if (hitInterval.x < hitInterval.y) {
-                    bool accepted = true;
-                    if (attrBase != 0xffffffffu && attrBase < gPush.attributeCount) {
-                        let attributes = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelAttribute>>(gPush.attributesBuffer));
-                        uint covU16 = attributes[attrBase].packedMeta & 0xffffu;
-                        if (covU16 < 65000u) {
-                            accepted = baseIgn <= (float(covU16) * (1.0 / 65535.0));
-                        }
-                    }
-                    if (accepted) {
-                        hitVoxel = 0u;
-                        hitT = lerp(hitInterval.x, hitInterval.y, 0.15);
-                        didHit = true;
-                    }
+                    hitVoxel = 0u;
+                    hitT = lerp(hitInterval.x, hitInterval.y, 0.15);
+                    didHit = true;
                 }
             } else {
-                didHit = streamVoxelTraceBrickDDACoverage(
+                didHit = streamVoxelTraceBrickDDA(
                     roLocal, rdLocal, brick.reverseBrickBits, brick.brickMax, inst.baseVec0[3],
-                    baseIgn, false, attrBase, gPush.attributeCount, gPush.attributesBuffer,
                     hitVoxel, hitT);
             }
 
