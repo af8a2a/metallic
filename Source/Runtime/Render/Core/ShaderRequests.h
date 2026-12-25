@@ -915,4 +915,31 @@ inline ShaderRequest makeVolumetricCloudFroxelShadeShaderRequest(
     return request;
 }
 
+struct StrandLightingShaderOptions {
+    bool neural = false;        // METALLIC_HAIR_NEURAL_ENABLED
+    bool coopVec = false;       // METALLIC_HAIR_NEURAL_COOPVEC (ignored when !neural)
+    uint32_t hiddenDim = 32u;   // METALLIC_HAIR_NEURAL_HIDDEN_DIM (16|32|48|64)
+    uint32_t hiddenLayers = 2u; // METALLIC_HAIR_NEURAL_HIDDEN_LAYERS (2|3|4)
+};
+
+inline ShaderRequest makeStrandLightingShaderRequest(const StrandLightingShaderOptions& options)
+{
+    ShaderRequest request;
+    request.module = "Features/Strands/NativeStrands";
+    request.entry = "strandLightingMain";
+    if (!options.neural) {
+        return request;
+    }
+    request.defines.emplace_back("METALLIC_HAIR_NEURAL_ENABLED", "1");
+    request.defines.emplace_back("METALLIC_HAIR_NEURAL_COOPVEC", options.coopVec ? "1" : "0");
+    request.defines.emplace_back("METALLIC_HAIR_NEURAL_HIDDEN_DIM", std::to_string(options.hiddenDim));
+    request.defines.emplace_back("METALLIC_HAIR_NEURAL_HIDDEN_LAYERS", std::to_string(options.hiddenLayers));
+    request.capabilities.emplace_back("spvGroupNonUniformVote");
+    request.capabilities.emplace_back("spvGroupNonUniformArithmetic");
+    if (options.coopVec) {
+        request.capabilities.emplace_back("spvCooperativeVectorNV");
+    }
+    return request;
+}
+
 } // namespace metallic::render

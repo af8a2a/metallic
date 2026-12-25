@@ -3160,3 +3160,52 @@ TEST_F(ShaderRequestCompileTest, CoverageOnlyWarmupTracksCodeButNotInstanceParam
         previous = requests;
     }
 }
+
+TEST_F(ShaderRequestCompileTest, StrandLightingShaderRequestCompilesPortableAndCoopVec)
+{
+    const auto baseline = makeStrandLightingShaderRequest({.neural = false});
+    EXPECT_EQ(baseline.module, "Features/Strands/NativeStrands");
+    EXPECT_EQ(baseline.entry, "strandLightingMain");
+    EXPECT_TRUE(baseline.defines.empty());
+    EXPECT_TRUE(baseline.capabilities.empty());
+
+    const auto portable = makeStrandLightingShaderRequest({
+        .neural = true, .coopVec = false, .hiddenDim = 32u, .hiddenLayers = 2u});
+    EXPECT_EQ(portable.capabilities, (std::vector<std::string>{"spvGroupNonUniformVote", "spvGroupNonUniformArithmetic"}));
+    const auto coopVec = makeStrandLightingShaderRequest({
+        .neural = true, .coopVec = true, .hiddenDim = 64u, .hiddenLayers = 4u});
+    EXPECT_EQ(coopVec.capabilities, (std::vector<std::string>{
+        "spvGroupNonUniformVote", "spvGroupNonUniformArithmetic", "spvCooperativeVectorNV"}));
+
+    const std::string directory = uniqueShaderCacheDirectory("strand-neural-lighting");
+    const SlangShaderCacheOptions cache{.cacheDirectory = directory.c_str()};
+    std::string diagnostics;
+
+    for (const StrandLightingShaderOptions& opts : {
+             StrandLightingShaderOptions{.neural = false},
+             StrandLightingShaderOptions{.neural = true, .coopVec = false, .hiddenDim = 16u, .hiddenLayers = 2u},
+             StrandLightingShaderOptions{.neural = true, .coopVec = false, .hiddenDim = 32u, .hiddenLayers = 2u},
+             StrandLightingShaderOptions{.neural = true, .coopVec = false, .hiddenDim = 64u, .hiddenLayers = 4u},
+             StrandLightingShaderOptions{.neural = true, .coopVec = true, .hiddenDim = 16u, .hiddenLayers = 2u},
+             StrandLightingShaderOptions{.neural = true, .coopVec = true, .hiddenDim = 32u, .hiddenLayers = 2u},
+             StrandLightingShaderOptions{.neural = true, .coopVec = true, .hiddenDim = 64u, .hiddenLayers = 4u},
+         }) {
+        const auto req = makeStrandLightingShaderRequest(opts);
+        const ShaderRequestView view(req);
+        const auto compiled = compileSlangShaderToSpirv(view.desc(), cache, diagnostics);
+        ASSERT_TRUE(compiled) << diagnostics;
+        EXPECT_FALSE(compiled->spirv.empty());
+    }
+
+    for (const char* entry : {
+             "strandOpticalContextClearMain",
+             "strandOpticalContextSplatMain",
+             "strandOpticalContextIntegrateMain",
+         }) {
+        ShaderRequest optReq{.module = "Features/Strands/StrandOpticalContext", .entry = entry};
+        const ShaderRequestView view(optReq);
+        const auto compiled = compileSlangShaderToSpirv(view.desc(), cache, diagnostics);
+        ASSERT_TRUE(compiled) << diagnostics;
+        EXPECT_FALSE(compiled->spirv.empty());
+    }
+}

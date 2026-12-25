@@ -55,6 +55,7 @@ void printUsage()
         "  --benchmark-p2 <dir>         Run 1080p P2 anatomical head/cheek/neck collider stress test (Wind + Deform)\n"
         "  --capture-portrait <dir>     Capture 1080p Front, 3/4, and Face Close-up portrait skin/eye lookdev views\n"
         "  --compare-flagship <dir>     Run 1080p Strands-DLAA / Lumen-TAA / Lumen-DLAA vs LSS Path Tracing portrait benchmark\n"
+        "  --benchmark-neural <dir>     Run 1080p Dual-Scattering vs Neural Hair MS (Perf/Balanced/Quality, CoopVec/Portable) benchmark\n"
         "  --test-dlss-nr <dir>         Run 1080p Groom Flagship DLSS-NR OFF vs ON verification & save captures\n"
         "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1 / --benchmark-p2\n"
         "  --smoke-test                 Render one frame and exit\n"
@@ -1696,6 +1697,221 @@ int runDlssNrVerification(const std::filesystem::path& outDir, bool enableValida
     return 0;
 }
 
+int runNeuralHairBenchmark(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::filesystem::create_directories(outDir);
+    std::string log;
+    RenderSampleLoadResult loaded;
+    if (!loadBuiltInRenderSample(kDefaultGroomSampleId, loaded, log)) {
+        spdlog::error("[NeuralHairBench] Failed to load sample: {}", log);
+        return 1;
+    }
+    scene::SceneDocument document;
+    if (!document.load(loaded.desc.scenePath)) {
+        spdlog::error("[NeuralHairBench] Failed to load scene: {}", loaded.desc.scenePath);
+        return 1;
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) {
+        spdlog::error("[NeuralHairBench] TaskSystem init failed: {}", taskInit.error().message);
+        return 1;
+    }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        spdlog::error("[NeuralHairBench] SDL_Init failed: {}", SDL_GetError());
+        return 1;
+    }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[NeuralHairBench] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(enableValidation, false, false)) {
+        spdlog::error("[NeuralHairBench] Initialize preview failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    // Freeze simulation, camera Halton jitter, and TAA for deterministic A/B parity & timing comparison across modes.
+    if (auto* vb = loaded.graph.findNode("VBuffer")) {
+        vb->properties["temporalJitter"] = false;
+    }
+    if (auto* st = loaded.graph.findNode("Strands")) {
+        st->properties["temporalJitter"] = false;
+    }
+    if (auto* sim = loaded.graph.findNode("SimGuides")) {
+        sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+        sim->properties["windTurbulence"] = 0.0;
+        sim->properties["gravity"] = nlohmann::json::array({0.0, 0.0, 0.0});
+    }
+    if (auto* res = loaded.graph.findNode("Resolve")) {
+        res->properties["temporalAA"] = false;
+    }
+
+    auto* fiber = loaded.graph.findNode("Fiber");
+    if (!fiber) {
+        spdlog::error("[NeuralHairBench] Fiber node missing in graph");
+        return 1;
+    }
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    const uint32_t kWarmup = enableValidation ? 3u : 12u;
+    const uint32_t kSamples = enableValidation ? 3u : 24u;
+
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    auto computePsnr8 = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, int& outMaxDiff) -> double {
+        const size_t n = std::min(a.size(), b.size());
+        if (n == 0u) { return 0.0; }
+        const auto* pa = reinterpret_cast<const uint8_t*>(a.data());
+        const auto* pb = reinterpret_cast<const uint8_t*>(b.data());
+        double mse = 0.0;
+        outMaxDiff = 0;
+        for (size_t i = 0; i < n; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const int d = std::abs(int(pa[i * 4u + c]) - int(pb[i * 4u + c]));
+                outMaxDiff = std::max(outMaxDiff, d);
+                mse += double(d * d);
+            }
+        }
+        mse /= double(n * 3u);
+        if (mse <= 1e-12) { return 99.99; }
+        return 10.0 * std::log10((255.0 * 255.0) / mse);
+    };
+
+    const bool hasCoopVec = preview.device() != nullptr && preview.device()->capabilities().cooperativeVector;
+    nlohmann::json report{
+        {"width", kWidth},
+        {"height", kHeight},
+        {"validation", enableValidation},
+        {"cooperativeVectorSupported", hasCoopVec},
+        {"runs", nlohmann::json::array()},
+        {"parity", nlohmann::json::array()},
+    };
+
+    struct RunSpec {
+        const char* tag;
+        const char* mode;
+        const char* profile;
+        const char* backend;
+        const char* debugView;
+        GroomHairDyePreset dyePreset;
+    };
+    std::vector<RunSpec> runs{
+        {"blonde_dual", "dualScattering", "balanced", "portable", "none", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_split_quality", "splitCompare", "quality", hasCoopVec ? "coopVec" : "portable", "none", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_perf_portable", "neural", "perf", "portable", "none", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_perf_coopvec", "neural", "perf", "coopVec", "none", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_balanced_portable", "neural", "balanced", "portable", "none", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_balanced_coopvec", "neural", "balanced", "coopVec", "none", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_quality_portable", "neural", "quality", "portable", "none", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_quality_coopvec", "neural", "quality", "coopVec", "none", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_debug_tauLight", "neural", "balanced", "portable", "tauLight", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_debug_tauAvg", "neural", "balanced", "portable", "tauAvg", GroomHairDyePreset::HoneyBlonde},
+        {"blonde_debug_diff", "neural", "quality", hasCoopVec ? "coopVec" : "portable", "diffHeatmap", GroomHairDyePreset::HoneyBlonde},
+        {"silver_split_quality", "splitCompare", "quality", hasCoopVec ? "coopVec" : "portable", "none", GroomHairDyePreset::PlatinumSilver},
+        {"sakura_split_quality", "splitCompare", "quality", hasCoopVec ? "coopVec" : "portable", "none", GroomHairDyePreset::SakuraRose},
+    };
+    if (!hasCoopVec) {
+        std::erase_if(runs, [](const RunSpec& r) { return std::string_view(r.backend) == "coopVec"; });
+    }
+
+    // Compile the graph once up-front so GroomSubsystem is registered before applying hair dye overrides.
+    if (!preview.render(loaded.graph, kWidth, kHeight, "FinalBlit.color", false)) {
+        spdlog::error("[NeuralHairBench] Initial graph compile failed: {}", preview.lastLog());
+        return 1;
+    }
+
+    std::map<std::string, std::vector<uint32_t>> captures;
+    auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+    if (!groomSub) {
+        spdlog::error("[NeuralHairBench] GroomSubsystem was not registered after graph compile");
+        return 1;
+    }
+
+    for (const RunSpec& run : runs) {
+        groomSub->setHairAppearanceOverride(makeGroomHairDyeOverride(run.dyePreset));
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "multiScatterMode", run.mode);
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralProfile", run.profile);
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralBackend", run.backend);
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralDebugView", run.debugView);
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralLayerStrategy", "cached");
+
+        std::vector<double> fiberMsV, optBakeMsV, activeLightMsV, totalMsV;
+        for (uint32_t i = 0; i < kWarmup + kSamples; ++i) {
+            const bool readback = (i + 1u == kWarmup + kSamples);
+            if (!preview.render(loaded.graph, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[NeuralHairBench] '{}' render failed: {}", run.tag, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> completed;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { completed = std::move(v); }) &&
+                !completed.empty() && i >= kWarmup) {
+                const auto& st = completed.back();
+                totalMsV.push_back(st.gpuMilliseconds);
+                for (const auto& n : st.nodes) {
+                    if (n.name == "Fiber") {
+                        fiberMsV.push_back(n.gpuMilliseconds);
+                        for (const auto& s : n.sections) {
+                            if (s.name == "StrandOpticalContextBake") { optBakeMsV.push_back(s.gpuMilliseconds); }
+                            else if (s.name == "StrandLightingActive") { activeLightMsV.push_back(s.gpuMilliseconds); }
+                        }
+                    }
+                }
+            }
+        }
+        captures[run.tag] = preview.pixels();
+        writeRgba8Ppm(outDir / (std::string(run.tag) + ".ppm"), captures[run.tag], kWidth, kHeight);
+        report["runs"].push_back({
+            {"tag", run.tag},
+            {"mode", run.mode},
+            {"profile", run.profile},
+            {"backend", run.backend},
+            {"debugView", run.debugView},
+            {"fiberMs", medianOf(fiberMsV)},
+            {"opticalContextBakeMs", medianOf(optBakeMsV)},
+            {"strandLightingActiveMs", medianOf(activeLightMsV)},
+            {"totalMs", medianOf(totalMsV)},
+        });
+    }
+
+    if (hasCoopVec) {
+        for (const auto& [name, aKey, bKey] : std::vector<std::tuple<const char*, const char*, const char*>>{
+                 {"Perf (2x16)", "blonde_perf_coopvec", "blonde_perf_portable"},
+                 {"Balanced (2x32)", "blonde_balanced_coopvec", "blonde_balanced_portable"},
+                 {"Quality (4x64)", "blonde_quality_coopvec", "blonde_quality_portable"},
+             }) {
+            int maxDiff = 0;
+            const double psnr = computePsnr8(captures[aKey], captures[bKey], maxDiff);
+            report["parity"].push_back({
+                {"profile", name},
+                {"psnrDb", psnr},
+                {"maxChannelDiff8", maxDiff},
+            });
+        }
+    }
+
+    std::ofstream(outDir / "NeuralHairBenchmarkReport.json") << report.dump(2);
+    spdlog::info("[NeuralHairBench] Complete:\n{}", report.dump(2));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1712,6 +1928,7 @@ int main(int argc, char** argv)
     std::filesystem::path testCloseupOutDir;
     std::filesystem::path capturePortraitOutDir;
     std::filesystem::path compareFlagshipOutDir;
+    std::filesystem::path benchmarkNeuralOutDir;
     std::filesystem::path testDlssNrOutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
@@ -1808,6 +2025,15 @@ int main(int argc, char** argv)
             compareFlagshipOutDir = argv[++index];
             continue;
         }
+        if (argument == "--benchmark-neural") {
+            if (index + 1 >= argc) {
+                spdlog::error("Missing output directory after --benchmark-neural");
+                printUsage();
+                return 1;
+            }
+            benchmarkNeuralOutDir = argv[++index];
+            continue;
+        }
         if (argument == "--test-dlss-nr") {
             if (index + 1 >= argc) { return 1; }
             testDlssNrOutDir = argv[++index];
@@ -1852,6 +2078,9 @@ int main(int argc, char** argv)
     }
     if (!compareFlagshipOutDir.empty()) {
         return runFlagshipLumenVsPtCompare(compareFlagshipOutDir, benchmarkValidation);
+    }
+    if (!benchmarkNeuralOutDir.empty()) {
+        return runNeuralHairBenchmark(benchmarkNeuralOutDir, benchmarkValidation);
     }
     if (!testDlssNrOutDir.empty()) {
         return runDlssNrVerification(testDlssNrOutDir, benchmarkValidation);

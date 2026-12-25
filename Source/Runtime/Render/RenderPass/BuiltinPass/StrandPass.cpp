@@ -8,8 +8,11 @@
 #include "Runtime/Render/Core/ToonFaceCompositeParameters.h"
 #include "Runtime/Render/Core/StylizedOutlineParameters.h"
 #include "Runtime/Render/Core/StrandMeshRasterParameters.h"
+#include "Runtime/Render/Core/StrandOpticalContextParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
+#include "Runtime/Render/Core/ShaderRequests.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
+#include "Runtime/Render/HairNeuralResources.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Material/SceneMaterialData.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
@@ -765,6 +768,14 @@ public:
             r.addBufferInput("domDepth").storageRead().setOptional();
             r.addBufferInput("domOpacity").storageRead().setOptional();
             r.addTextureInput("opaqueDomDepth").sampledRead().setOptional().matchOutputExtent = false;
+            auto& optContextIn = r.addTextureInput(
+                                      "opticalContextLut",
+                                      "Optional external 48^3 RGBA16F Lebedev-14 optical context LUT")
+                                     .texture3D(0, 0, 0)
+                                     .sampledRead()
+                                     .setOptional();
+            optContextIn.format = Format::RGBA16Sfloat;
+            optContextIn.matchOutputExtent = false;
             r.addTextureInput("counts").storageRead().format = Format::RGBA32Uint;
             r.addTextureInput("opaqueColor", "Scene-linear opaque background").sampledRead().setOptional();
             r.addTextureInput("opaqueDepth", "Optional opaque depth for Hair->Opaque contact shadow")
@@ -920,7 +931,37 @@ public:
                     runtimeBoolSetting("publishScreenTraceHistory", "Publish Lumen ScreenTrace History", false, true),
                     runtimeFloatSetting("strandDepthOpacityThreshold", "ScreenTrace Hair Opacity Threshold", 0.35f, 0.05f, 0.95f),
                     runtimeFloatSetting("coreOpacityThreshold", "Core Hair Opacity Threshold", 0.50f, 0.0f, 0.95f),
-                    runtimeFloatSetting("coreTransitionBand", "Core/Fringe Transition Band", 0.08f, 0.0f, 0.25f)};
+                    runtimeFloatSetting("coreTransitionBand", "Core/Fringe Transition Band", 0.08f, 0.0f, 0.25f),
+                    runtimeEnumSetting("multiScatterMode", "Multiple Scattering Mode", "dualScattering",
+                                       {{"Dual-Scattering (Zinke 2008)", "dualScattering"},
+                                        {"Neural Hair MS (64-Bounce MC MLP)", "neural"},
+                                        {"Split Compare (Dual | Neural)", "splitCompare"}}),
+                    runtimeEnumSetting("neuralProfile", "Neural Hair MLP Profile", "balanced",
+                                       {{"Perf (2x16)", "perf"},
+                                        {"Balanced (2x32)", "balanced"},
+                                        {"Quality (4x64)", "quality"}}),
+                    runtimeEnumSetting("neuralBackend", "Neural Hair Backend", "auto",
+                                       {{"Auto (CoopVec if supported)", "auto"},
+                                        {"CoopVec (VK_NV_cooperative_vector)", "coopVec"},
+                                        {"Portable (Packed FP16 HFMA2)", "portable"}}),
+                    runtimeEnumSetting("neuralLayerStrategy", "Neural Multi-Layer Strategy", "cached",
+                                       {{"Cached (8mm / Tangent Coherent)", "cached"},
+                                        {"All Layers (Reference)", "allLayers"},
+                                        {"Front Layer Only (Fastest)", "frontOnly"}}),
+                    runtimeEnumSetting("neuralDebugView", "Neural Hair Debug View", "none",
+                                       {{"None", "none"},
+                                        {"DOM Tau Light", "tauLight"},
+                                        {"DOM Tau Near", "tauNear"},
+                                        {"3D LUT Tau Avg", "tauAvg"},
+                                        {"Neural Phi MS (RGB)", "phiMs"},
+                                        {"Neural Psi Env (RGB)", "psiEnv"},
+                                        {"Diff Heatmap (Neural vs Dual)", "diffHeatmap"}}),
+                    runtimeFloatSetting("neuralSplitPos", "Neural Split Position", 0.50f, 0.0f, 1.0f),
+                    runtimeFloatSetting("neuralDomTauScale", "Neural DOM Tau Scale", 1.0f, 0.1f, 4.0f),
+                    runtimeFloatSetting("neuralContextDensityScale", "Neural 3D Context Scale", 1.0f, 0.1f, 4.0f),
+                    runtimeFloatSetting("neuralMsScale", "Neural Direct MS Scale", 1.0f, 0.0f, 3.0f),
+                    runtimeFloatSetting("neuralEnvScale", "Neural Env Scatter Scale", 1.0f, 0.0f, 3.0f),
+                    runtimeFloatSetting("neuralDiffGain", "Neural Diff Heatmap Gain", 4.0f, 0.5f, 32.0f)};
         }
         auto cap = runtimeIntSetting("capacity", "Layers per Pixel", 4, 1, 8, true);
         cap.rebuildGraph = true;
@@ -1613,6 +1654,30 @@ public:
                     }
                     uploadedMaterialsBuffer_ = materials.buffer();
                 }
+            }
+            {
+                const float3 rawBoundsSpan = boundsMax_ - boundsMin_;
+                const float3 optSpan{
+                    std::max(rawBoundsSpan.x, 0.05f),
+                    std::max(rawBoundsSpan.y, 0.05f),
+                    std::max(rawBoundsSpan.z, 0.05f),
+                };
+                const float3 optMargin{
+                    std::max(optSpan.x * 0.04f, 0.015f),
+                    std::max(optSpan.y * 0.04f, 0.015f),
+                    std::max(optSpan.z * 0.04f, 0.015f),
+                };
+                const float3 optMin = boundsMin_ - optMargin;
+                const float3 optMax = boundsMax_ + optMargin;
+                const float charD = std::max(length(optSpan) * 0.577350269f, 0.05f);
+                f.optBoundsMinCharD[0] = optMin.x;
+                f.optBoundsMinCharD[1] = optMin.y;
+                f.optBoundsMinCharD[2] = optMin.z;
+                f.optBoundsMinCharD[3] = charD;
+                f.optBoundsInvExtentFlag[0] = 1.0f / std::max(optMax.x - optMin.x, 1e-4f);
+                f.optBoundsInvExtentFlag[1] = 1.0f / std::max(optMax.y - optMin.y, 1e-4f);
+                f.optBoundsInvExtentFlag[2] = 1.0f / std::max(optMax.z - optMin.z, 1e-4f);
+                f.optBoundsInvExtentFlag[3] = activeSegmentCount > 0u ? 1.0f : 0.0f;
             }
             if (!upload(frame.buffer(), &f, sizeof(f))) {
                 return makeError(Error::InvalidArgument);
@@ -2314,6 +2379,8 @@ public:
         p.envParams[3] = strandNumber(context.properties(), "envTransmissionScale", 1.0f, 0.0f, 5.0f);
         p.envScatterParams[0] = strandNumber(context.properties(), "envMultiScatterScale", 1.0f, 0.0f, 5.0f);
         p.envScatterParams[1] = strandNumber(context.properties(), "sceneLightScale", 1.0f, 0.0f, 10.0f);
+        p.envScatterParams[2] = strandNumber(context.properties(), "neuralMsScale", 1.0f, 0.0f, 3.0f);
+        p.envScatterParams[3] = strandNumber(context.properties(), "neuralEnvScale", 1.0f, 0.0f, 3.0f);
 
         const auto giAmbient = context.inputTexture("giAmbient");
         const auto giDirectional = context.inputTexture("giDirectional");
@@ -2471,6 +2538,287 @@ public:
                 strandNumber(context.properties(), "strandDepthOpacityThreshold", 0.35f, 0.05f, 0.95f);
         }
 
+        const std::string msModeStr = context.properties().value("multiScatterMode", std::string("dualScattering"));
+        uint32_t neuralModeVal = 0u;
+        if (msModeStr == "neural") { neuralModeVal = 1u; }
+        else if (msModeStr == "splitCompare") { neuralModeVal = 2u; }
+
+        const std::string debugViewStr = context.properties().value("neuralDebugView", std::string("none"));
+        uint32_t neuralDebugViewVal = 0u;
+        if (debugViewStr == "tauLight") { neuralDebugViewVal = 1u; }
+        else if (debugViewStr == "tauNear") { neuralDebugViewVal = 2u; }
+        else if (debugViewStr == "tauAvg") { neuralDebugViewVal = 3u; }
+        else if (debugViewStr == "phiMs") { neuralDebugViewVal = 4u; }
+        else if (debugViewStr == "psiEnv") { neuralDebugViewVal = 5u; }
+        else if (debugViewStr == "diffHeatmap") { neuralDebugViewVal = 6u; }
+
+        const std::string layerStrategyStr = context.properties().value("neuralLayerStrategy", std::string("cached"));
+        uint32_t neuralLayerStrategyVal = 0u;
+        if (layerStrategyStr == "allLayers") { neuralLayerStrategyVal = 1u; }
+        else if (layerStrategyStr == "frontOnly") { neuralLayerStrategyVal = 2u; }
+
+        const bool neuralEnabled = (neuralModeVal != 0u) || (neuralDebugViewVal != 0u);
+        bool neuralUseCoopVec = false;
+        uint32_t neuralHiddenDim = 32u;
+        uint32_t neuralHiddenLayers = 2u;
+        p.neuralMode = neuralModeVal;
+        p.neuralLayerStrategy = neuralLayerStrategyVal;
+        p.neuralDebugView = neuralDebugViewVal;
+        p.neuralParams[0] = strandNumber(context.properties(), "neuralSplitPos", 0.50f, 0.0f, 1.0f);
+        p.neuralParams[1] = strandNumber(context.properties(), "neuralDomTauScale", 1.0f, 0.1f, 4.0f);
+        p.neuralParams[2] = strandNumber(context.properties(), "neuralContextDensityScale", 1.0f, 0.1f, 4.0f);
+        p.neuralParams[3] = strandNumber(context.properties(), "neuralDiffGain", 4.0f, 0.5f, 32.0f);
+
+        if (neuralEnabled) {
+            const std::string profileStr = context.properties().value("neuralProfile", std::string("balanced"));
+            HairNeuralProfile profile = HairNeuralProfile::Balanced;
+            if (profileStr == "perf") { profile = HairNeuralProfile::Performance; }
+            else if (profileStr == "quality") { profile = HairNeuralProfile::Quality; }
+
+            std::string neuralLog;
+            auto neuralRes = hairNeuralResources(*device_, **registry, profile, neuralLog);
+            if (!neuralRes) {
+                spdlog::error("[StrandLightingPass] {}", neuralLog);
+                return makeError(neuralRes.error());
+            }
+            const auto& res = **neuralRes;
+            const std::string backendStr = context.properties().value("neuralBackend", std::string("auto"));
+            if (backendStr == "coopVec") {
+                if (!device_->capabilities().cooperativeVector || !res.coopVec.valid()) {
+                    spdlog::error("[StrandLightingPass] Requested neuralBackend=coopVec but device lacks VK_NV_cooperative_vector");
+                    return makeError(Error::Unsupported);
+                }
+                neuralUseCoopVec = true;
+            } else if (backendStr == "portable") {
+                neuralUseCoopVec = false;
+            } else {
+                neuralUseCoopVec = device_->capabilities().cooperativeVector && res.coopVec.valid();
+            }
+
+            const HairNeuralBackendResources& activeWeights = neuralUseCoopVec ? res.coopVec : res.portable;
+            if (!activeWeights.valid()) {
+                return makeError(Error::Failure);
+            }
+            neuralHiddenDim = res.spec.hiddenDim;
+            neuralHiddenLayers = res.spec.hiddenLayerCount;
+            p.neuralWeightBuffer = writer.buffer(activeWeights.buffer.get());
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                p.neuralWeightOffsets0[i] = activeWeights.weightOffsets0[i];
+                p.neuralWeightOffsets1[i] = activeWeights.weightOffsets1[i];
+                p.neuralBiasOffsets0[i] = activeWeights.biasOffsets0[i];
+                p.neuralBiasOffsets1[i] = activeWeights.biasOffsets1[i];
+            }
+            p.neuralDecodeParams[0] = res.metadata.logitMin;
+            p.neuralDecodeParams[1] = res.metadata.logitMax;
+            p.neuralDecodeParams[2] = res.metadata.outputBias;
+            p.neuralDecodeParams[3] = res.metadata.outputScale;
+            p.neuralFlags = 1u | (neuralUseCoopVec ? 2u : 0u);
+
+            auto externalOptLut = context.inputTexture("opticalContextLut");
+            if (externalOptLut.valid()) {
+                p.opticalContextLut = writer.sampledImageHandle(externalOptLut.view());
+                p.opticalContextSampler = writer.samplerHandle({});
+                p.hasOpticalContext = 1u;
+            } else if (hasPublishedFrame && publishedFrame.segmentCount > 0u &&
+                       publishedFrame.optBoundsInvExtentFlag[3] > 0.5f) {
+                if (!optContextClearProgram_.valid() || !optContextSplatProgram_.valid() ||
+                    !optContextIntegrateProgram_.valid()) {
+                    const auto compileOptKernel = [&](const char* entry, const char* dbg, ComputeKernel& out) -> Result<> {
+                        std::string optLog;
+                        return ShaderRegistry::instance().getComputeKernel(
+                            *device_,
+                            {.moduleName = "Features/Strands/StrandOpticalContext",
+                             .entryPointName = entry,
+                             .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                            {.parameters = parameterAbi<StrandOpticalContextParams>(kStrandOpticalContextABI),
+                             .debugName = dbg},
+                            out, optLog);
+                    };
+                    if (auto r = compileOptKernel("strandOpticalContextClearMain", "StrandOptContextClear", optContextClearProgram_); !r) { return r; }
+                    if (auto r = compileOptKernel("strandOpticalContextSplatMain", "StrandOptContextSplat", optContextSplatProgram_); !r) { return r; }
+                    if (auto r = compileOptKernel("strandOpticalContextIntegrateMain", "StrandOptContextIntegrate", optContextIntegrateProgram_); !r) { return r; }
+                }
+                if (!opticalDensityBuffer_) {
+                    auto created = device_->createBuffer(BufferDesc{
+                        .size = uint64_t(kStrandOpticalContextVoxels) * sizeof(uint32_t),
+                        .usage = BufferUsageBits::Storage,
+                        .memoryLocation = MemoryLocation::Device,
+                    });
+                    if (!created || !*created) {
+                        return makeError(created ? Error::Failure : created.error());
+                    }
+                    opticalDensityBuffer_ = std::move(*created);
+                }
+                if (!opticalContextTexture_ || !opticalContextView_) {
+                    auto createdTex = device_->createTexture(TextureDesc{
+                        .type = TextureType::Texture3D,
+                        .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+                        .format = Format::RGBA16Sfloat,
+                        .width = kStrandOpticalContextDim,
+                        .height = kStrandOpticalContextDim,
+                        .depth = kStrandOpticalContextDim,
+                    });
+                    if (!createdTex || !*createdTex) {
+                        return makeError(createdTex ? Error::Failure : createdTex.error());
+                    }
+                    auto createdView = device_->createTextureView(**createdTex, {});
+                    if (!createdView || !*createdView) {
+                        return makeError(createdView ? Error::Failure : createdView.error());
+                    }
+                    opticalContextTexture_ = std::move(*createdTex);
+                    opticalContextView_ = std::move(*createdView);
+                    opticalContextLayout_ = TextureLayout::Undefined;
+                    opticalContextBaked_ = false;
+                }
+                if (auto* frameCtx = RenderFrameContext::from(commands)) {
+                    frameCtx->retain(opticalDensityBuffer_);
+                    frameCtx->retain(opticalContextTexture_);
+                    frameCtx->retain(opticalContextView_);
+                }
+
+                const auto* groomSub = context.subsystem<GroomSubsystem>();
+                const bool hasDynamicSim = (groomSub != nullptr) &&
+                    (groomSub->snapshot().hasSimulationData() || groomSub->snapshot().hasScalpDeformData());
+                const uint64_t groomGeomRev = (groomSub != nullptr) ? groomSub->snapshot().geometryRevision : 0u;
+                const bool boundsChanged =
+                    std::memcmp(lastOptBoundsMin_, publishedFrame.optBoundsMinCharD, sizeof(lastOptBoundsMin_)) != 0 ||
+                    std::memcmp(lastOptInvExtent_, publishedFrame.optBoundsInvExtentFlag, sizeof(lastOptInvExtent_)) != 0;
+                const bool needsBake = !opticalContextBaked_ || hasDynamicSim || boundsChanged ||
+                    lastOptSegmentsBuffer_ != segments.buffer() ||
+                    lastOptSegmentCount_ != publishedFrame.segmentCount ||
+                    lastOptGroomRevision_ != groomGeomRev ||
+                    lastOptPhase_ != publishedFrame.phase ||
+                    lastOptAmplitude_ != publishedFrame.amplitude ||
+                    lastOptDensity_ != publishedFrame.density;
+
+                if (needsBake) {
+                    ParameterWriter optWriter(*device_, **registry, RenderFrameContext::from(commands));
+                    StrandOpticalContextParams op{};
+                    op.segmentsHot = optWriter.bufferSpan<StrandSegmentHot>(segments.buffer(), BufferRange{0, hotRegionBytes});
+                    op.frame = optWriter.bufferSpan<StrandFrame>(frame.buffer());
+                    op.densityGrid = optWriter.bufferSpan<uint32_t>(opticalDensityBuffer_.get());
+                    op.outOpticalContextLut = optWriter.storageImageHandle(opticalContextView_.get());
+                    op.segmentCount = publishedFrame.segmentCount;
+
+                    const float3 optMin{
+                        publishedFrame.optBoundsMinCharD[0],
+                        publishedFrame.optBoundsMinCharD[1],
+                        publishedFrame.optBoundsMinCharD[2],
+                    };
+                    const float3 optInvExt{
+                        publishedFrame.optBoundsInvExtentFlag[0],
+                        publishedFrame.optBoundsInvExtentFlag[1],
+                        publishedFrame.optBoundsInvExtentFlag[2],
+                    };
+                    const float3 optExtent{
+                        1.0f / std::max(optInvExt.x, 1e-5f),
+                        1.0f / std::max(optInvExt.y, 1e-5f),
+                        1.0f / std::max(optInvExt.z, 1e-5f),
+                    };
+                    const float dimF = float(kStrandOpticalContextDim);
+                    const float dx = optExtent.x / dimF;
+                    const float dy = optExtent.y / dimF;
+                    const float dz = optExtent.z / dimF;
+                    op.boundsMinScale[0] = optMin.x;
+                    op.boundsMinScale[1] = optMin.y;
+                    op.boundsMinScale[2] = optMin.z;
+                    op.boundsMinScale[3] = 1.0f;
+                    op.invExtentCharD[0] = optInvExt.x;
+                    op.invExtentCharD[1] = optInvExt.y;
+                    op.invExtentCharD[2] = optInvExt.z;
+                    op.invExtentCharD[3] = publishedFrame.optBoundsMinCharD[3];
+                    op.voxelSizeAndInvVol[0] = dx;
+                    op.voxelSizeAndInvVol[1] = dy;
+                    op.voxelSizeAndInvVol[2] = dz;
+                    op.voxelSizeAndInvVol[3] = 1.0f / std::max(dx * dy * dz, 1e-12f);
+
+                    uint32_t colliderCount = 0u;
+                    if (groomSub != nullptr && groomSub->snapshot().autoColliderCount > 0u) {
+                        float3 rootShift{0.0f, 0.0f, 0.0f};
+                        const scene::Scene* activeScene =
+                            context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
+                        if (const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
+                            rigSub != nullptr && rigSub->hasActiveRigForScene(activeScene)) {
+                            rootShift = rigSub->liveRootWorldOffset();
+                        }
+                        colliderCount = std::min(groomSub->snapshot().autoColliderCount, kGroomMaxColliders);
+                        for (uint32_t ci = 0u; ci < colliderCount; ++ci) {
+                            op.colliders[ci] = groomSub->snapshot().autoColliders[ci];
+                            op.colliders[ci].p0Radius[0] += rootShift.x;
+                            op.colliders[ci].p0Radius[1] += rootShift.y;
+                            op.colliders[ci].p0Radius[2] += rootShift.z;
+                            if (op.colliders[ci].p0Radius[3] >= 0.0f) {
+                                op.colliders[ci].p1Radius[0] += rootShift.x;
+                                op.colliders[ci].p1Radius[1] += rootShift.y;
+                                op.colliders[ci].p1Radius[2] += rootShift.z;
+                            }
+                        }
+                    }
+                    op.colliderCount = colliderCount;
+
+                    auto opEncoded = optWriter.encode(op, kStrandOpticalContextABI);
+                    if (!opEncoded) {
+                        return makeError(opEncoded.error());
+                    }
+
+                    auto scope = context.profileScope(commands, "StrandOpticalContextBake");
+                    if (auto r = optContextClearProgram_.dispatch(
+                            commands, *opEncoded, (kStrandOpticalContextVoxels + 255u) / 256u, 1u);
+                        !r) {
+                        return r;
+                    }
+                    if (auto r = computeBarrier(commands); !r) { return r; }
+                    if (auto r = optContextSplatProgram_.dispatch(
+                            commands, *opEncoded, (publishedFrame.segmentCount + 127u) / 128u, 1u);
+                        !r) {
+                        return r;
+                    }
+                    if (auto r = computeBarrier(commands); !r) { return r; }
+
+                    TextureBarrierDesc toGeneral{
+                        .texture = opticalContextTexture_.get(),
+                        .oldLayout = opticalContextLayout_,
+                        .newLayout = TextureLayout::General,
+                        .before = {PipelineStageBits::ComputeShader,
+                                   opticalContextLayout_ == TextureLayout::Undefined
+                                       ? AccessBits::None : AccessBits::ShaderRead},
+                        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                    };
+                    if (auto r = commands.synchronize(BarrierDesc{.textures = {&toGeneral, 1}}); !r) { return r; }
+
+                    const uint32_t lutGroups = (kStrandOpticalContextDim + 7u) / 8u;
+                    if (auto r = optContextIntegrateProgram_.dispatch(
+                            commands, *opEncoded, lutGroups, lutGroups, lutGroups);
+                        !r) {
+                        return r;
+                    }
+
+                    TextureBarrierDesc toRead{
+                        .texture = opticalContextTexture_.get(),
+                        .oldLayout = TextureLayout::General,
+                        .newLayout = TextureLayout::ShaderRead,
+                        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                    };
+                    if (auto r = commands.synchronize(BarrierDesc{.textures = {&toRead, 1}}); !r) { return r; }
+                    opticalContextLayout_ = TextureLayout::ShaderRead;
+                    opticalContextBaked_ = true;
+                    lastOptSegmentsBuffer_ = segments.buffer();
+                    lastOptSegmentCount_ = publishedFrame.segmentCount;
+                    lastOptGroomRevision_ = groomGeomRev;
+                    lastOptPhase_ = publishedFrame.phase;
+                    lastOptAmplitude_ = publishedFrame.amplitude;
+                    lastOptDensity_ = publishedFrame.density;
+                    std::memcpy(lastOptBoundsMin_, publishedFrame.optBoundsMinCharD, sizeof(lastOptBoundsMin_));
+                    std::memcpy(lastOptInvExtent_, publishedFrame.optBoundsInvExtentFlag, sizeof(lastOptInvExtent_));
+                }
+
+                p.opticalContextLut = writer.sampledImageHandle(opticalContextView_.get());
+                p.opticalContextSampler = writer.samplerHandle({});
+                p.hasOpticalContext = 1u;
+            }
+        }
+
         auto encoded = writer.encode(p, kStrandABI);
         if (!encoded) {
             return makeError(encoded.error());
@@ -2520,9 +2868,14 @@ public:
             (specHasFixedLights ? 16u : 0u) |
             (specHasSceneLights ? 32u : 0u);
 
+        const uint32_t neuralKeyBits = neuralEnabled
+            ? (1u | (neuralUseCoopVec ? 2u : 0u) | ((neuralHiddenDim & 0xFFu) << 2u) | ((neuralHiddenLayers & 0xFu) << 10u))
+            : 0u;
+        const uint32_t variantKey = specMask | (neuralKeyBits << 8u);
+
         ComputeKernel* activeLightingKernel = &program_;
         {
-            auto& variant = lightingVariants_[specMask];
+            auto& variant = lightingVariants_[variantKey];
             if (!variant.valid()) {
                 const std::array<ShaderSpecializationConstant, 6> specs{
                     ShaderSpecializationConstant{0u, ShaderSpecializationType::Bool32, specHasLumenRc ? 1u : 0u},
@@ -2532,17 +2885,23 @@ public:
                     ShaderSpecializationConstant{4u, ShaderSpecializationType::Bool32, specHasFixedLights ? 1u : 0u},
                     ShaderSpecializationConstant{5u, ShaderSpecializationType::Bool32, specHasSceneLights ? 1u : 0u},
                 };
+                const ShaderRequest req = makeStrandLightingShaderRequest({
+                    .neural = neuralEnabled,
+                    .coopVec = neuralUseCoopVec,
+                    .hiddenDim = neuralHiddenDim,
+                    .hiddenLayers = neuralHiddenLayers,
+                });
+                ShaderRequestView reqView(req);
                 std::string variantLog;
                 if (auto r = ShaderRegistry::instance().getComputeKernel(
                         *device_,
-                        {.moduleName = "Features/Strands/NativeStrands",
-                         .entryPointName = "strandLightingMain",
-                         .searchPath = PROJECT_SOURCE_DIR "/Shaders"},
+                        reqView.desc(),
                         {.parameters = parameterAbi<StrandParameters>(kStrandABI),
-                         .debugName = "StrandLightingSpecialized",
+                         .debugName = neuralEnabled ? "StrandLightingNeural" : "StrandLightingSpecialized",
                          .specializationConstants = specs},
                         variant, variantLog);
                     !r) {
+                    spdlog::error("[StrandLightingPass] Failed to compile lighting variant: {}", variantLog);
                     return r;
                 }
             }
@@ -2635,8 +2994,24 @@ private:
     ComputeKernel lightingClassifyProgram_;
     ComputeKernel lightingShadowOnlyProgram_;
     ComputeKernel lightingBgProgram_;
+    ComputeKernel optContextClearProgram_;
+    ComputeKernel optContextSplatProgram_;
+    ComputeKernel optContextIntegrateProgram_;
     ComputeKernel program_;
     std::unordered_map<uint32_t, ComputeKernel> lightingVariants_;
+    std::shared_ptr<Buffer> opticalDensityBuffer_;
+    std::shared_ptr<Texture> opticalContextTexture_;
+    std::shared_ptr<TextureView> opticalContextView_;
+    TextureLayout opticalContextLayout_ = TextureLayout::Undefined;
+    bool opticalContextBaked_ = false;
+    Buffer* lastOptSegmentsBuffer_ = nullptr;
+    uint32_t lastOptSegmentCount_ = 0;
+    uint64_t lastOptGroomRevision_ = 0;
+    float lastOptPhase_ = 0.0f;
+    float lastOptAmplitude_ = 0.0f;
+    float lastOptDensity_ = 1.0f;
+    float lastOptBoundsMin_[4]{};
+    float lastOptInvExtent_[4]{};
     std::vector<StrandSegmentHot> segmentsHot_;
     std::vector<StrandSegmentCold> segmentsCold_;
     float3 boundsMin_{0.0f, 0.0f, 0.0f};

@@ -1,4 +1,5 @@
 #include "StrandRenderingTestsInternal.h"
+#include "Runtime/Render/HairNeuralResources.h"
 
 namespace metallic::tests {
 namespace {
@@ -2398,6 +2399,229 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(GroomTemporalMotionIdentityReprojectionTest);
+
+class StrandNeuralMultipleScatteringTest final : public RHITest
+{
+public:
+    StrandNeuralMultipleScatteringTest()
+    {
+        name = "native_strand_neural_multiple_scattering";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+
+            // 1. Validate all 3 shipped .nmmlp.bin assets load cleanly with exact metadata & FP16 bounds.
+            for (const auto& [profile, expectedDim, expectedLayers] : std::array<std::tuple<HairNeuralProfile, uint32_t, uint32_t>, 3>{
+                     std::tuple{HairNeuralProfile::Performance, 16u, 2u},
+                     std::tuple{HairNeuralProfile::Balanced, 32u, 2u},
+                     std::tuple{HairNeuralProfile::Quality, 64u, 4u},
+                 }) {
+                const auto path = defaultHairNeuralMlpPath(profile);
+                auto loaded = loadHairNeuralMlpFile(path, log);
+                require(bool(loaded), "Failed to load hair neural MLP at " + path.string() + ": " + log);
+                require(loaded->spec.inputDim == 16u && loaded->spec.outputDim == 8u &&
+                        loaded->spec.hiddenDim == expectedDim &&
+                        loaded->spec.hiddenLayerCount == expectedLayers &&
+                        loaded->metadata.featureSchemaVersion == kHairNeuralFeatureSchemaV2 &&
+                        loaded->metadata.outputMode == kHairNeuralOutputModeExp3,
+                        "Hair neural MLP spec/metadata mismatch for " + path.string());
+            }
+
+            // 2. Build a dense 128-strand multi-layer hair curtain fixture with DOM + 48^3 optical context.
+            const auto fixture = std::filesystem::absolute(context.outputDirectory / "NeuralHairCurtain.strands.json");
+            nlohmann::json asset{
+                {"version", 1},
+                {"materialRoot", PROJECT_SOURCE_DIR "/Asset"},
+                {"materials", {"asset://Materials/Examples/ChestnutFiber.material"}},
+                {"strands", nlohmann::json::array()},
+            };
+            constexpr uint32_t kCols = 32u;
+            constexpr uint32_t kLayers = 4u;
+            uint32_t strandId = 1u;
+            for (uint32_t lz = 0u; lz < kLayers; ++lz) {
+                const float z = -0.06f + 0.04f * float(lz);
+                for (uint32_t ix = 0u; ix < kCols; ++ix) {
+                    const float x = -0.35f + 0.70f * float(ix) / float(kCols - 1u);
+                    nlohmann::json pts = nlohmann::json::array();
+                    for (uint32_t k = 0u; k < 6u; ++k) {
+                        const float t = float(k) / 5.0f;
+                        const float y = 0.40f - 0.80f * t;
+                        const float wave = 0.02f * std::sin(t * 6.283185f + float(lz) * 0.7f);
+                        pts.push_back({{"position", {x + wave, y, z}}, {"radius", 0.010f}});
+                    }
+                    asset["strands"].push_back({
+                        {"id", strandId++},
+                        {"material", 0},
+                        {"opacity", 0.9f},
+                        {"points", std::move(pts)},
+                    });
+                }
+            }
+            std::ofstream(fixture) << asset.dump();
+
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("native-strands", sample, log), log);
+            auto* strandsNode = sample.graph.findNode("Strands");
+            auto* fiberNode = sample.graph.findNode("Fiber");
+            require(strandsNode != nullptr && fiberNode != nullptr, "native-strands missing Strands/Fiber nodes");
+            strandsNode->properties["path"] = fixture.string();
+            strandsNode->properties["capacity"] = 8;
+            fiberNode->properties["shadows"] = true;
+            fiberNode->properties["shadowMode"] = "deepOpacityMap";
+            fiberNode->properties["lightDirection"] = nlohmann::json::array({0.45, 0.55, 0.70});
+            fiberNode->properties["lightIntensity"] = 4.0;
+            fiberNode->properties["multiScatter"] = 1.0;
+            fiberNode->properties["shadowDensity"] = 1.5;
+            fiberNode->properties["overflowPolicy"] = "nearest";
+            sample.graph.markDirty();
+
+            RenderGraphPreviewRenderer preview;
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, false, false)),
+                    "Initialize preview for StrandNeuralMultipleScatteringTest");
+            preview.setRawReadbackEnabled(true);
+
+            constexpr uint32_t kW = 160u;
+            constexpr uint32_t kH = 120u;
+            auto renderFloats = [&]() {
+                require(bool(preview.render(sample.graph, kW, kH, "Fiber.color")), preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                const auto& bytes = preview.readbackBytes();
+                require(bytes.size() == size_t(kW) * kH * 16u, "Unexpected Fiber.color readback size");
+                std::vector<float> out(bytes.size() / 4u);
+                std::memcpy(out.data(), bytes.data(), bytes.size());
+                for (float v : out) {
+                    require(std::isfinite(v) && v >= -1e-5f, "Non-finite or negative neural hair radiance");
+                }
+                return out;
+            };
+
+            const auto setFiber = [&](const char* key, nlohmann::json val) {
+                require(sample.graph.setNodeRuntimeProperty(fiberNode->id, key, std::move(val)),
+                        std::string("Set Fiber runtime property ") + key);
+            };
+
+            // Dual-Scattering baseline
+            setFiber("multiScatterMode", "dualScattering");
+            setFiber("neuralDebugView", "none");
+            const auto dualImg = renderFloats();
+
+            // Verify GPU 48^3 optical context LUT produces non-zero tauAvg on hair pixels
+            setFiber("multiScatterMode", "neural");
+            setFiber("neuralProfile", "balanced");
+            setFiber("neuralBackend", "portable");
+            setFiber("neuralDebugView", "tauAvg");
+            const auto tauAvgImg = renderFloats();
+            double tauAvgHairSum = 0.0;
+            uint32_t hairPixels = 0u;
+            for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                if (dualImg[i * 4u + 3u] > 0.25f) {
+                    ++hairPixels;
+                    tauAvgHairSum += double(tauAvgImg[i * 4u + 0u] + tauAvgImg[i * 4u + 1u] + tauAvgImg[i * 4u + 2u]);
+                }
+            }
+            require(hairPixels > 1000u && tauAvgHairSum > 50.0,
+                    "48^3 optical context LUT produced zero tauAvg on hair curtain");
+
+            // Render Neural MS Portable across all 3 profiles + SplitCompare + DiffHeatmap
+            setFiber("neuralDebugView", "none");
+            setFiber("neuralProfile", "perf");
+            const auto perfPortable = renderFloats();
+            setFiber("neuralProfile", "balanced");
+            const auto balPortable = renderFloats();
+            setFiber("neuralProfile", "quality");
+            const auto qualPortable = renderFloats();
+
+            // Verify SplitCompare matches Dual on left half and Neural on right half (excluding 2-px divider).
+            setFiber("multiScatterMode", "splitCompare");
+            setFiber("neuralSplitPos", 0.5);
+            const auto splitImg = renderFloats();
+            double splitLeftMaxErr = 0.0;
+            double splitRightMaxErr = 0.0;
+            for (uint32_t y = 0u; y < kH; ++y) {
+                for (uint32_t x = 0u; x < kW; ++x) {
+                    if (std::abs(int(x) - int(kW / 2u)) <= 2) { continue; }
+                    const size_t idx = (size_t(y) * kW + x) * 4u;
+                    for (int c = 0; c < 3; ++c) {
+                        if (x < kW / 2u) {
+                            splitLeftMaxErr = std::max(splitLeftMaxErr, double(std::abs(splitImg[idx + c] - dualImg[idx + c])));
+                        } else {
+                            splitRightMaxErr = std::max(splitRightMaxErr, double(std::abs(splitImg[idx + c] - qualPortable[idx + c])));
+                        }
+                    }
+                }
+            }
+            require(splitLeftMaxErr < 1e-4 && splitRightMaxErr < 1e-4,
+                    "SplitCompare mismatch (left=" + std::to_string(splitLeftMaxErr) +
+                    ", right=" + std::to_string(splitRightMaxErr) + ")");
+
+            // Verify DiffHeatmap produces finite non-zero difference between Neural and Dual
+            setFiber("multiScatterMode", "neural");
+            setFiber("neuralDebugView", "diffHeatmap");
+            const auto diffImg = renderFloats();
+            double diffSum = 0.0;
+            for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                if (dualImg[i * 4u + 3u] > 0.25f) {
+                    diffSum += double(diffImg[i * 4u + 0u] + diffImg[i * 4u + 1u] + diffImg[i * 4u + 2u]);
+                }
+            }
+            require(diffSum > 10.0, "DiffHeatmap unexpectedly zero");
+
+            // CoopVec vs Portable parity check (> 65 dB) when hardware VK_NV_cooperative_vector is supported.
+            std::string paritySummary = "coopVec=unsupported";
+            if (preview.device() != nullptr && preview.device()->capabilities().cooperativeVector) {
+                setFiber("neuralDebugView", "none");
+                setFiber("neuralBackend", "coopVec");
+                auto computeHdrPsnr = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+                    double mse = 0.0;
+                    double peak = 1e-4;
+                    const size_t pxCount = a.size() / 4u;
+                    for (size_t i = 0; i < pxCount; ++i) {
+                        for (int c = 0; c < 3; ++c) {
+                            const double va = std::min(double(a[i * 4u + c]), 4.0);
+                            const double vb = std::min(double(b[i * 4u + c]), 4.0);
+                            peak = std::max(peak, std::max(va, vb));
+                            const double d = va - vb;
+                            mse += d * d;
+                        }
+                    }
+                    mse /= double(pxCount * 3u);
+                    return mse <= 1e-16 ? 120.0 : (10.0 * std::log10((peak * peak) / mse));
+                };
+
+                setFiber("neuralProfile", "perf");
+                const double psnrPerf = computeHdrPsnr(renderFloats(), perfPortable);
+                setFiber("neuralProfile", "balanced");
+                const double psnrBal = computeHdrPsnr(renderFloats(), balPortable);
+                setFiber("neuralProfile", "quality");
+                const double psnrQual = computeHdrPsnr(renderFloats(), qualPortable);
+
+                require(psnrPerf > 65.0 && psnrBal > 65.0 && psnrQual > 65.0,
+                        "CoopVec vs Portable parity below 65 dB (perf=" + std::to_string(psnrPerf) +
+                        ", balanced=" + std::to_string(psnrBal) + ", quality=" + std::to_string(psnrQual) + ")");
+                paritySummary = "coopVecParityDb(perf=" + std::to_string(psnrPerf) +
+                    ",bal=" + std::to_string(psnrBal) + ",qual=" + std::to_string(psnrQual) + ")";
+            }
+
+            const std::string passMsg =
+                "Neural Hair MS verified (hairPx=" + std::to_string(hairPixels) +
+                ", splitErr=" + std::to_string(std::max(splitLeftMaxErr, splitRightMaxErr)) +
+                ", " + paritySummary + ")";
+            spdlog::info("[StrandNeuralTest] {}", passMsg);
+            return RHITestResult::pass(passMsg);
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StrandNeuralMultipleScatteringTest);
 
 } // namespace strand_rendering_core_tests
 } // namespace
