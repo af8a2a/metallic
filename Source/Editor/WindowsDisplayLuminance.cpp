@@ -1,10 +1,15 @@
 #include "Editor/WindowsDisplayLuminance.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
 #include <SDL3/SDL.h>
 #include <Windows.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <spdlog/spdlog.h>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -20,10 +25,12 @@ using render::Result;
 // not to the adapter, the primary display or the SDL window at creation.
 Result<uint32_t> querySDRWhiteLevel(std::wstring_view deviceName)
 {
+    constexpr int kMaxDisplayConfigRetries = 8;
     UINT32 pathCount = 0, modeCount = 0;
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-    for (;;) {
+    bool queried = false;
+    for (int attempt = 0; attempt < kMaxDisplayConfigRetries; ++attempt) {
         if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
             return makeError(Error::Failure);
         }
@@ -34,15 +41,21 @@ Result<uint32_t> querySDRWhiteLevel(std::wstring_view deviceName)
         if (status == ERROR_INSUFFICIENT_BUFFER) { continue; } // Topology changed between queries.
         if (status != ERROR_SUCCESS) { return makeError(Error::Failure); }
         paths.resize(pathCount);
+        queried = true;
         break;
     }
+    if (!queried) { return makeError(Error::OutOfDate); }
 
     std::optional<uint32_t> level;
+    bool hadSourceNameError = false;
     for (const auto& path : paths) {
         DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
         source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
             path.sourceInfo.adapterId, path.sourceInfo.id};
-        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) { return makeError(Error::Failure); }
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) {
+            hadSourceNameError = true;
+            continue;
+        }
         if (deviceName != source.viewGdiDeviceName) { continue; }
         DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
         white.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white),
@@ -54,7 +67,7 @@ Result<uint32_t> querySDRWhiteLevel(std::wstring_view deviceName)
         if (level && *level != white.SDRWhiteLevel) { return makeError(Error::Unsupported); }
         level = white.SDRWhiteLevel;
     }
-    if (!level) { return makeError(Error::OutOfDate); }
+    if (!level) { return makeError(hadSourceNameError ? Error::Failure : Error::OutOfDate); }
     return *level;
 }
 

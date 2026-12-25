@@ -16,7 +16,7 @@
 | `HDR_scRGB` → `HDR_scRGB` | 97 | 1000104002 | 4/4 |
 | `HDR10_PQ` → `HDR10_PQ` | 64 | 1000104008 | 4/4 |
 
-A fourth process started with SDR requested. The [smoke loop](../Source/Editor/EditorApplication.cpp#L902) switched **before** the first rendered frame, then every four frames: scRGB → HDR10/PQ → SDR → scRGB. Each group had four successful presents with the same format and color-space pair as above. Initialization alone was not counted. All four processes exited zero, with no SDR fallback on an HDR request.
+A fourth process started with SDR requested. The [smoke loop](../Source/Editor/EditorApplication.cpp#L646) switched **before** the first rendered frame, then every four frames: scRGB → HDR10/PQ → SDR → scRGB. Each group had four successful presents with the same format and color-space pair as above. Initialization alone was not counted. All four processes exited zero, with no SDR fallback on an HDR request.
 
 In all three 2400 × 1350 PPM captures, the four upper neutral patch centers read **168, 255, 255, 255** in each RGB channel. This matches the **SDR preview** for 203-nit paper white. [The capture path](../Source/Editor/EditorResourceInspectorSmoke.cpp#L234) converts FP16 to SDR and clips it; in PQ mode it reads the composition before PQ encoding. Equal preview bytes do not show that the panel clipped the highlights or that the HDR signals matched. The [GPU patch test](../tests/rhi/DisplayOutputTests.cpp#L341) checked linear values separately in the [patched run](#gpu-signal-checks).
 
