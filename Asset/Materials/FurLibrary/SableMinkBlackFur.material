@@ -1,0 +1,23 @@
+{
+    "type": "Metallic.MaterialInstance",
+    "version": 1,
+    "definitionVersion": 1,
+    "definition": "asset://Materials/RTXCRFarField.materialdef",
+    "parameters": {
+        "melanin": 0.72,
+        "melaninRedness": 0.18,
+        "diffuseReflectionTint": [
+            0.09,
+            0.065,
+            0.052
+        ],
+        "diffuseReflectionWeight": 0.07,
+        "longitudinalRoughness": 0.19,
+        "azimuthalRoughness": 0.26,
+        "hairIor": 1.55,
+        "cuticleAngle": 2.2
+    },
+    "features": {
+        "absorptionModel": "normalizedMelanin"
+    }
+}

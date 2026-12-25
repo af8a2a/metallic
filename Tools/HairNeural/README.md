@@ -206,3 +206,25 @@ photometrically matched studio lighting, fixed `EV100 = 0.0` + `ACES2`, against 
 | **`SakuraRose`** | `[0.523, 0.250, 0.377]` | `15.14 dB` / `0.1352` / `-2.54` / `+1.59` | **`15.61 dB` (`+0.47`)** / `0.1274` / **`+0.24`** / `-3.08` | `15.35 dB` (`+0.21`) / `0.1290` / **`-0.95`** / `+4.15` | `3.53 / 5.13 / 6.18 ms` |
 | **`MidnightBlue`** | `[0.041, 0.163, 0.339]` | `17.22 dB` / `0.0862` / `-0.73` / `-2.50` | **`17.73 dB` (`+0.51`)** / `0.0790` / **`-0.19`** / `+2.72` | `17.50 dB` (`+0.28`) / `0.0803` / `-1.40` / **`-0.84`** | `3.43 / 5.13 / 6.05 ms` |
 | **4-Color Average** | — | `16.24 dB` / `0.1135` | **`16.69 dB` (`+0.45`)** / **`0.1063` (`-6.3%`)** | **`16.44 dB` (`+0.20`)** / `0.1083` (`-4.6%`) | `3.50 / 5.13 / 6.12 ms` |
+
+#### 3. Animal Fur Showcases (`groom-fur-library` & `groom-orange-tabby-neural`)
+
+Two built-in `"Material LookDev"` fur showcases exercise the same single-pass $S_3$-equivariant
+Neural MS backend on dense `RTXCRFarField` animal fur coats, using generic multi-view opaque-DOM
+visual-hull solid-body carving in `StrandOpticalContext.slang` (when human head colliders are
+absent) and exact single-bounce diffuse-lobe albedo equivalence (`diffuseReflectionWeight`):
+
+- **`groom-fur-library`** (*zero external assets*, regenerated via `python Tools/BuildGroomFurLibrary.py`):
+  3x2 studio gallery of 6 procedural native-strand fur spheres (`84,000` strands / `252,000`
+  segments, 8 `RTXCRFarField` materials: `ArcticFoxWhite`, `RedFoxCopper` + ivory ruff,
+  `GoldenRetriever`, `SableMinkBlack`, `SnowLeopardRosette` 2-material coat, `SakuraPlushPink`).
+  Launch interactively with `MetallicGroomSample --fur-gallery`.
+- **`groom-orange-tabby-neural`** (*requires optional `Tools/FetchOrangeTabby.py` asset*):
+  `327,680`-strand (`983,040`-segment) short-coat tabby cat across 8 `RTXCRFarField` coats on the
+  walnut Bogu shelf with `SplitCompare` support. Launch interactively with `MetallicGroomSample --fur-tabby`.
+- Headless 1080p capture & timing (`MetallicGroomSample --capture-fur <dir>` [--fur-debug]):
+
+| Showcase (`1920x1080`, RTX 5060 CoopVec FP16) | Strands / Segments | `DualScattering` (`Total / Fiber`) | **`Neural Balanced`** (`Total / Fiber / Active`) | **`Neural Quality`** (`Total / Fiber / Active`) |
+|---|---:|---:|---:|---:|
+| **`groom-fur-library`** *(static cached LUT)* | `84,000` / `252,000` | `7.60 / 4.43 ms` | **`9.65 / 5.75 / 5.12 ms`** (`>103 FPS`) | `10.29 / 6.88 / 6.37 ms` |
+| **`groom-orange-tabby-neural`** *(live `0.45 ms` LUT)* | `327,680` / `983,040` | `16.43 / 4.76 ms` | **`17.95 / 6.66 / 5.32 ms`** (`+1.52 ms`) | `18.85 / 7.73 / 6.47 ms` |

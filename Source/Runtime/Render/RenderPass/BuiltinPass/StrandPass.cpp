@@ -2734,7 +2734,8 @@ public:
                     op.voxelSizeAndInvVol[3] = 1.0f / std::max(dx * dy * dz, 1e-12f);
 
                     uint32_t colliderCount = 0u;
-                    if (groomSub != nullptr && groomSub->snapshot().autoColliderCount > 0u) {
+                    const bool useAutoHeadColliders = context.properties().value("useAutoHeadColliders", true);
+                    if (useAutoHeadColliders && groomSub != nullptr && groomSub->snapshot().autoColliderCount > 0u) {
                         float3 rootShift{0.0f, 0.0f, 0.0f};
                         const scene::Scene* activeScene =
                             context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
@@ -2756,6 +2757,27 @@ public:
                         }
                     }
                     op.colliderCount = colliderCount;
+
+                    // Generic multi-view opaque-DOM visual-hull solid body carving when analytical
+                    // head colliders are absent (animal fur bodies, multi-sphere/bust libraries, props).
+                    uint32_t useOpaqueDomHull = 0u;
+                    if (colliderCount == 0u && opaqueDomDepth.valid() && publishedFrame.hasDom != 0u &&
+                        publishedFrame.domViewCount >= 2u && publishedFrame.domResolution > 0u) {
+                        const uint32_t views = std::min(publishedFrame.domViewCount, kStrandMaxDomViews);
+                        float minFwdDot = 1.0f;
+                        for (uint32_t a = 0u; a < views; ++a) {
+                            const float* fa = publishedFrame.domViews[a].fwdHalfZ;
+                            for (uint32_t b = a + 1u; b < views; ++b) {
+                                const float* fb = publishedFrame.domViews[b].fwdHalfZ;
+                                minFwdDot = std::min(minFwdDot, fa[0] * fb[0] + fa[1] * fb[1] + fa[2] * fb[2]);
+                            }
+                        }
+                        if (minFwdDot <= 0.25f) {
+                            op.opaqueDomDepth = optWriter.sampledImageHandle(opaqueDomDepth.view());
+                            useOpaqueDomHull = 1u;
+                        }
+                    }
+                    op.useOpaqueDomHull = useOpaqueDomHull;
 
                     auto opEncoded = optWriter.encode(op, kStrandOpticalContextABI);
                     if (!opEncoded) {

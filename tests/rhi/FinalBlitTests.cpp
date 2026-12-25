@@ -540,6 +540,7 @@ public:
             {"material_visualization_abeautiful_game.metallic_graph.json", "MaterialViz.color"},
             {"native_strands.metallic_graph.json", "Fiber.color"},
             {"character_metric_lumen_dlss.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency, true}},
+            {"groom_fur_library.metallic_graph.json", "Fiber.color"},
             {"groom_hair_library.metallic_graph.json", "Fiber.color"},
             {"groom_pathtracing_lss.metallic_graph.json", "PathTrace.color"},
             {"groom_pathtracing_lss_dlss_rr.metallic_graph.json", "DLSSRR.color"},
@@ -633,7 +634,8 @@ public:
                     log.find("Missing manually downloaded Intel SuperSponza") != std::string::npos &&
                     log.find("https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html") != std::string::npos;
                 const bool missingOrangeTabby =
-                    desc.id == "groom-orange-tabby" && log.starts_with("Missing Orange Tabby asset: ") &&
+                    (desc.id == "groom-orange-tabby" || desc.id == "groom-orange-tabby-neural") &&
+                    log.starts_with("Missing Orange Tabby asset: ") &&
                     log.find("python Tools/FetchOrangeTabby.py") != std::string::npos &&
                     (!std::filesystem::exists(PROJECT_SOURCE_DIR "/Asset/Characters/OrangeTabby/OrangeTabby.glb") ||
                      !std::filesystem::exists(PROJECT_SOURCE_DIR "/Asset/Characters/OrangeTabby/BoguShelf.glb") ||

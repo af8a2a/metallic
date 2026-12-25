@@ -14,6 +14,7 @@ using StrandOptHotROBuf = GPUBufferSpan;
 using StrandOptFrameROBuf = GPUBufferSpan;
 using StrandOptDensityRWBuf = GPUBufferSpan;
 using StrandOptLutRWTex3D = GPUResourceHandle<ResourceViewKind::StorageImage>;
+using StrandOptSampled2D = GPUResourceHandle<ResourceViewKind::SampledImage>;
 #else
 namespace Metallic {
 #define STRAND_OPT_FLOAT4(name) float4 name
@@ -22,6 +23,7 @@ typealias StrandOptHotROBuf = BufferSpan<StrandSegmentHot>;
 typealias StrandOptFrameROBuf = BufferSpan<StrandFrame>;
 typealias StrandOptDensityRWBuf = RWBufferSpan<uint>;
 typealias StrandOptLutRWTex3D = ResourceHandle<RWTexture3D<float4>>;
+typealias StrandOptSampled2D = ResourceHandle<Texture2D<float4>>;
 #endif
 
 static const StrandOptUInt kStrandOpticalContextDim = 48u;
@@ -44,14 +46,19 @@ struct StrandOpticalContextParams
     STRAND_OPT_FLOAT4(boundsMinScale);          // xyz: boundsMin, w: optical calibration multiplier
     STRAND_OPT_FLOAT4(invExtentCharD);          // xyz: 1 / (boundsMax - boundsMin), w: charDiameter D_groom
     STRAND_OPT_FLOAT4(voxelSizeAndInvVol);      // xyz: (dx, dy, dz), w: 1 / (dx * dy * dz)
+    StrandOptSampled2D opaqueDomDepth;          // Optional 2x2 hardware opaque DOM depth atlas for generic visual-hull carving
+    StrandOptUInt useOpaqueDomHull;             // 1 when carving solid body interior from multi-view opaqueDomDepth
+    StrandOptUInt pad0;
+    StrandOptUInt pad1;
     GroomSimColliderCapsule colliders[kGroomMaxColliders];
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandOpticalContextABI = 0x5354524f50544331ull; // "STROPTC1"
-static_assert(sizeof(StrandOpticalContextParams) == 352 &&
+inline constexpr uint64_t kStrandOpticalContextABI = 0x5354524f50544332ull; // "STROPTC2"
+static_assert(sizeof(StrandOpticalContextParams) == 368 &&
               offsetof(StrandOpticalContextParams, boundsMinScale) == 48 &&
-              offsetof(StrandOpticalContextParams, colliders) == 96);
+              offsetof(StrandOpticalContextParams, opaqueDomDepth) == 96 &&
+              offsetof(StrandOpticalContextParams, colliders) == 112);
 #endif
 
 #undef STRAND_OPT_FLOAT4

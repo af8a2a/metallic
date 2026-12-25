@@ -1728,6 +1728,72 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+bool configureOrangeTabbyGraph(RenderGraph& graph, bool enableNeural, std::string& outMessage)
+{
+    constexpr std::array assets{
+        "Asset/Characters/OrangeTabby/OrangeTabby.glb",
+        "Asset/Characters/OrangeTabby/BoguShelf.glb",
+        "Asset/Characters/OrangeTabby/Groom/CoatDense.mgrm",
+    };
+    for (const auto* asset : assets) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(projectPath(asset), error)) {
+            if (error && error != std::errc::no_such_file_or_directory) {
+                outMessage = std::string("Cannot access ") + asset + ": " + error.message();
+            } else {
+                outMessage = std::string("Missing Orange Tabby asset: ") + asset + ". Run python Tools/FetchOrangeTabby.py.";
+            }
+            return false;
+        }
+    }
+
+    // Keep the authored short coat at rest, without the portrait graph's human head colliders.
+    constexpr int segments = 327680 * 3;
+    const RenderGraphProperties perch = {
+        {"eye", {0.3404193, 0.2650897, 1.1848294}}, {"center", {0.0020177, 0.19, 0.0046828}},
+        {"up", {0.0, 1.0, 0.0}}, {"fovDegrees", 24.55}, {"projection", "perspective"}, {"znear", 0.01}, {"zfar", 20.0},
+    };
+    RenderGraphProperties fiberProps = {
+        {"envIntensity", 0.70}, {"strandVariation", 0.24}, {"envSpecularScale", 0.72},
+        {"sceneLightScale", 0.98}, {"envMultiScatterScale", 0.79},
+    };
+    if (enableNeural) {
+        fiberProps["multiScatterMode"] = "neural";
+        fiberProps["neuralProfile"] = "balanced";
+        fiberProps["neuralBackend"] = "auto";
+        fiberProps["neuralLayerStrategy"] = "cached";
+        fiberProps["neuralSplitPos"] = 0.50;
+        fiberProps["useAutoHeadColliders"] = false;
+    }
+    const RenderGraphProperties overrides = {
+        {"VBuffer", {{"camera", perch}}},
+        {"SkinSSS", {{"sssStrength", 0.0}, {"headSelfShadow", 0.0}, {"hairOnOpaqueShadow", 0.0},
+                     {"contactShadowStrength", 0.26}}},
+        {"SimGuides", {{"wind", {0.0, 0.0, 0.0}}, {"windTurbulence", 0.0}, {"gravity", {0.0, 0.0, 0.0}},
+                       {"autoHeadColliders", false}}},
+        {"InterpStrands", {{"autoHeadColliders", false}, {"clumpScale", 0.0}, {"maxSegments", segments}}},
+        {"Strands", {{"path", "Asset/Characters/OrangeTabby/Groom/CoatDense.strands.json"},
+                     {"camera", perch}, {"maxSegments", segments}, {"temporalJitter", true}}},
+        {"Fiber", std::move(fiberProps)},
+    };
+    graph.setName(enableNeural ? "Orange Tabby / Neural Multiple Scattering (327K Fur)"
+                               : "Orange Tabby / Advanced Short Coat");
+    for (const auto& [pass, settings] : overrides.items()) {
+        const auto* node = graph.findNode(pass);
+        if (!node) {
+            outMessage = "Orange Tabby requires the groom pass: " + pass;
+            return false;
+        }
+        auto properties = node->properties;
+        properties.update(settings);
+        if (!graph.setNodeProperties(node->id, std::move(properties))) {
+            outMessage = "Orange Tabby failed to configure pass: " + pass;
+            return false;
+        }
+    }
+    return true;
+}
+
 class GroomOrangeTabbySample final : public RenderSample
 {
 public:
@@ -1746,56 +1812,31 @@ public:
 
     bool configureGraph(RenderGraph& graph, std::string& outMessage) const override
     {
-        constexpr std::array assets{
-            "Asset/Characters/OrangeTabby/OrangeTabby.glb",
-            "Asset/Characters/OrangeTabby/BoguShelf.glb",
-            "Asset/Characters/OrangeTabby/Groom/CoatDense.mgrm",
-        };
-        for (const auto* asset : assets) {
-            std::error_code error;
-            if (!std::filesystem::is_regular_file(projectPath(asset), error)) {
-                if (error && error != std::errc::no_such_file_or_directory) {
-                    outMessage = std::string("Cannot access ") + asset + ": " + error.message();
-                } else {
-                    outMessage = std::string("Missing Orange Tabby asset: ") + asset + ". Run python Tools/FetchOrangeTabby.py.";
-                }
-                return false;
-            }
-        }
+        return configureOrangeTabbyGraph(graph, false, outMessage);
+    }
+};
 
-        // Keep the authored short coat at rest, without the portrait graph's human head colliders.
-        constexpr int segments = 327680 * 3;
-        const RenderGraphProperties perch = {
-            {"eye", {0.3404193, 0.2650897, 1.1848294}}, {"center", {0.0020177, 0.19, 0.0046828}},
-            {"up", {0.0, 1.0, 0.0}}, {"fovDegrees", 24.55}, {"projection", "perspective"}, {"znear", 0.01}, {"zfar", 20.0},
-        };
-        const RenderGraphProperties overrides = {
-            {"VBuffer", {{"camera", perch}}},
-            {"SkinSSS", {{"sssStrength", 0.0}, {"headSelfShadow", 0.0}, {"hairOnOpaqueShadow", 0.0},
-                         {"contactShadowStrength", 0.26}}},
-            {"SimGuides", {{"wind", {0.0, 0.0, 0.0}}, {"windTurbulence", 0.0}, {"gravity", {0.0, 0.0, 0.0}},
-                           {"autoHeadColliders", false}}},
-            {"InterpStrands", {{"autoHeadColliders", false}, {"clumpScale", 0.0}, {"maxSegments", segments}}},
-            {"Strands", {{"path", "Asset/Characters/OrangeTabby/Groom/CoatDense.strands.json"},
-                         {"camera", perch}, {"maxSegments", segments}, {"temporalJitter", true}}},
-            {"Fiber", {{"envIntensity", 0.70}, {"strandVariation", 0.24}, {"envSpecularScale", 0.72},
-                       {"sceneLightScale", 0.98}, {"envMultiScatterScale", 0.79}}},
-        };
-        graph.setName("Orange Tabby / Advanced Short Coat");
-        for (const auto& [pass, settings] : overrides.items()) {
-            const auto* node = graph.findNode(pass);
-            if (!node) {
-                outMessage = "Orange Tabby requires the groom pass: " + pass;
-                return false;
-            }
-            auto properties = node->properties;
-            properties.update(settings);
-            if (!graph.setNodeProperties(node->id, std::move(properties))) {
-                outMessage = "Orange Tabby failed to configure pass: " + pass;
-                return false;
-            }
-        }
-        return true;
+class GroomOrangeTabbyNeuralSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-orange-tabby-neural"; }
+    std::string_view name() const override { return "Fur / Orange Tabby Neural Multiple Scattering (327K Strands)"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "327,680-strand Orange Tabby short fur on the walnut Bogu shelf rendered with single-pass S3-equivariant "
+            "Neural Hair/Fur Multiple Scattering (48^3 Lebedev-14 optical context LUT, CoopVec FP16 / Portable HFMA2). "
+            "Switch Fiber multiScatterMode to splitCompare to inspect Dual-Scattering vs Neural MS live. "
+            "Install with python Tools/FetchOrangeTabby.py.";
+    }
+    std::string scenePath() const override { return "Asset/Characters/OrangeTabby/OrangeTabbyBogu.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+
+    bool configureGraph(RenderGraph& graph, std::string& outMessage) const override
+    {
+        return configureOrangeTabbyGraph(graph, true, outMessage);
     }
 };
 
@@ -1999,6 +2040,26 @@ public:
     }
     std::string scenePath() const override { return "Asset/LookDev/GroomHairLibrary/GroomHairLibrary.metallic_scene.json"; }
     std::string graphPath() const override { return "Pipelines/Samples/groom_hair_library.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+};
+
+class GroomFurLibrarySample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-fur-library"; }
+    std::string_view name() const override { return "Fur / Groom Animal Fur Library (6 Coats, Neural MS)"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Self-contained 3x2 LookDev Animal Fur Material Library comparing 6 dense native-strand fur coats "
+            "(Arctic Fox White, Red Fox Copper, Golden Retriever, Sable Mink Black, Snow Leopard Rosette, and "
+            "Sakura Plush Pink) across 84,000 strands (252,000 segments, 8 RTXCRFarField fiber materials) with "
+            "single-pass S3-equivariant Neural Multiple Scattering, 48^3 Lebedev-14 optical context LUT, DOM "
+            "self-shadowing, and shared WhiteStudio02 HDRI/Rect/Spot lighting.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/GroomFurLibrary/GroomFurLibrary.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_fur_library.metallic_graph.json"; }
     std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
@@ -2253,6 +2314,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const NativeStrandSample nativeStrands;
     static const GroomRealtimeStrandSample groomRealtimeStrands;
     static const GroomOrangeTabbySample groomOrangeTabby;
+    static const GroomOrangeTabbyNeuralSample groomOrangeTabbyNeural;
     static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
     static const GroomRealtimeStrandLumenSample groomRealtimeStrandsLumen;
     static const ShellFurDeferredLookDevSample shellFurDeferredLookDev;
@@ -2264,6 +2326,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const GroomPathTracingLssSample groomPathTracingLss;
     static const GroomPathTracingLssDLSSRRSample groomPathTracingLssDlssRr;
     static const GroomHairLibrarySample groomHairLibrary;
+    static const GroomFurLibrarySample groomFurLibrary;
     static const GPUDrivenTessellationSample gpuDrivenTessellation;
     static const LightGridDebugSample lightGridDebug;
     static const HDRCalibrationSample hdrCalibration;
@@ -2314,6 +2377,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &nativeStrands,
         &groomRealtimeStrands,
         &groomOrangeTabby,
+        &groomOrangeTabbyNeural,
         &groomRealtimeStrandsDlss,
         &groomRealtimeStrandsLumen,
         &shellFurDeferredLookDev,
@@ -2325,6 +2389,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &groomPathTracingLss,
         &groomPathTracingLssDlssRr,
         &groomHairLibrary,
+        &groomFurLibrary,
         &gpuDrivenTessellation,
         &lightGridDebug,
         &hdrCalibration,

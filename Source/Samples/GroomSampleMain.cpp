@@ -35,6 +35,8 @@ constexpr const char* kLumenDlssNrGroomSampleId = "groom-realtime-strands-lumen-
 constexpr const char* kPathTracingLssSampleId = "groom-pathtracing-lss";
 constexpr const char* kPathTracingLssDlssRrSampleId = "groom-pathtracing-lss-dlss-rr";
 constexpr const char* kGalleryGroomSampleId = "groom-hair-library";
+constexpr const char* kFurLibrarySampleId = "groom-fur-library";
+constexpr const char* kOrangeTabbyNeuralSampleId = "groom-orange-tabby-neural";
 
 void printUsage()
 {
@@ -48,6 +50,10 @@ void printUsage()
         "  --lumen-dlss                 Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + Post-Fringe pipeline\n"
         "  --lumen-dlss-nr              Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + DLSS-NR pipeline\n"
         "  --gallery                    Launch the 3x2 6-archetype Chiang Hair Library showcase\n"
+        "  --fur-gallery                Launch the 3x2 6-coat Animal Fur Library showcase (Neural MS)\n"
+        "  --fur-tabby                  Launch the 327K-strand Orange Tabby Neural Fur showcase\n"
+        "  --capture-fur <dir>          Capture 1080p Dual vs Neural Fur showcase images (Fur Library + Orange Tabby if installed)\n"
+        "  --fur-debug                  Also dump neural optical-context/radiance debug views during --capture-fur\n"
         "  --scene <path>               Override the lookdev scene (.metallic_scene.json or .glb)\n"
         "  --hdri <path>                Override the studio HDRI environment (.exr or .hdr)\n"
         "  --benchmark <dir>            Run 1080p Compute vs Mesh+PPLL + 1.25M crowd benchmark & save captures\n"
@@ -2274,6 +2280,169 @@ int runNeuralHairVsLssPtCompare(const std::filesystem::path& outDir, bool enable
     return 0;
 }
 
+int runFurShowcaseCapture(const std::filesystem::path& outDir, bool enableValidation, bool captureDebugViews = false)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::filesystem::create_directories(outDir);
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) {
+        spdlog::error("[FurShowcase] TaskSystem init failed: {}", taskInit.error().message);
+        return 1;
+    }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        spdlog::error("[FurShowcase] SDL_Init failed: {}", SDL_GetError());
+        return 1;
+    }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    std::string log;
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[FurShowcase] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(enableValidation, false, false)) {
+        spdlog::error("[FurShowcase] Initialize preview failed: {}", preview.lastLog());
+        return 1;
+    }
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    const uint32_t kWarmup = enableValidation ? 2u : 6u;
+    const uint32_t kTimed = enableValidation ? 2u : 12u;
+    const bool hasCoopVec = preview.device() != nullptr && preview.device()->capabilities().cooperativeVector;
+    const char* backend = hasCoopVec ? "coopVec" : "portable";
+
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    nlohmann::json report{
+        {"width", kWidth},
+        {"height", kHeight},
+        {"neuralBackend", backend},
+        {"showcases", nlohmann::json::object()},
+    };
+
+    auto captureSample = [&](const char* sampleKey, const char* id, bool required) -> bool {
+        RenderSampleLoadResult loaded;
+        if (!loadBuiltInRenderSample(id, loaded, log)) {
+            if (!required) {
+                spdlog::info("[FurShowcase] Skipping optional '{}': {}", id, log);
+                report["showcases"][sampleKey] = {{"skipped", true}, {"reason", log}};
+                return true;
+            }
+            spdlog::error("[FurShowcase] Failed to load '{}': {}", id, log);
+            return false;
+        }
+        scene::SceneDocument doc;
+        if (!doc.load(loaded.desc.scenePath)) {
+            spdlog::error("[FurShowcase] Failed to load scene: {}", loaded.desc.scenePath);
+            return false;
+        }
+        preview.bindRuntimeScene(&doc);
+        preview.setEnvironment(doc.environment());
+        preview.setLighting(doc.lighting());
+
+        auto* fiberNode = loaded.graph.findNode("Fiber");
+        if (!fiberNode) {
+            spdlog::error("[FurShowcase] Missing Fiber node in '{}'", id);
+            return false;
+        }
+        if (auto* vb = loaded.graph.findNode("VBuffer")) { vb->properties["temporalJitter"] = false; }
+        if (auto* st = loaded.graph.findNode("Strands")) { st->properties["temporalJitter"] = false; }
+        if (auto* res = loaded.graph.findNode("Resolve")) { res->properties["temporalAA"] = false; }
+        loaded.graph.markDirty();
+
+        struct ModeSpec { const char* tag; const char* mode; const char* profile; };
+        const std::array<ModeSpec, 4> modes{{
+            {"dual", "dualScattering", "balanced"},
+            {"neural_balanced", "neural", "balanced"},
+            {"neural_quality", "neural", "quality"},
+            {"split_balanced", "splitCompare", "balanced"},
+        }};
+
+        nlohmann::json sampleReport = nlohmann::json::object();
+        for (const ModeSpec& m : modes) {
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "multiScatterMode", m.mode);
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralProfile", m.profile);
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralBackend", backend);
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralLayerStrategy", "cached");
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralSplitPos", 0.50);
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralDebugView", "none");
+
+            std::vector<double> totalV, fiberV, activeV, lutV;
+            for (uint32_t f = 0u; f < kWarmup + kTimed; ++f) {
+                const bool readback = (f + 1u == kWarmup + kTimed);
+                if (!preview.render(loaded.graph, kWidth, kHeight, loaded.desc.previewOutput, readback)) {
+                    spdlog::error("[FurShowcase] {}_{} render failed: {}", sampleKey, m.tag, preview.lastLog());
+                    return false;
+                }
+                std::vector<RenderGraphExecutionStats> stats;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) &&
+                    !stats.empty() && f >= kWarmup) {
+                    const auto& st = stats.back();
+                    totalV.push_back(st.gpuMilliseconds);
+                    for (const auto& n : st.nodes) {
+                        if (n.name == "Fiber") {
+                            fiberV.push_back(n.gpuMilliseconds);
+                            for (const auto& sc : n.sections) {
+                                if (sc.name == "StrandLightingActive") { activeV.push_back(sc.gpuMilliseconds); }
+                                else if (sc.name == "StrandOpticalContextBake") { lutV.push_back(sc.gpuMilliseconds); }
+                            }
+                        }
+                    }
+                }
+            }
+            const std::string outName = std::string(sampleKey) + "_" + m.tag + ".ppm";
+            writeRgba8Ppm(outDir / outName, preview.pixels(), kWidth, kHeight);
+            sampleReport[m.tag] = {
+                {"totalMs", medianOf(totalV)},
+                {"fiberMs", medianOf(fiberV)},
+                {"strandLightingActiveMs", medianOf(activeV)},
+                {"opticalContextBakeMs", medianOf(lutV)},
+            };
+        }
+        if (captureDebugViews) {
+            constexpr std::array<const char*, 6> kDebugViews{{
+                "tauLight", "tauNear", "tauAvg", "phiMs", "psiEnv", "diffHeatmap"
+            }};
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "multiScatterMode", "neural");
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralProfile", "balanced");
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralBackend", backend);
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralLayerStrategy", "cached");
+            for (const char* dbg : kDebugViews) {
+                loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralDebugView", dbg);
+                if (!preview.render(loaded.graph, kWidth, kHeight, loaded.desc.previewOutput, false) ||
+                    !preview.render(loaded.graph, kWidth, kHeight, loaded.desc.previewOutput, true)) {
+                    spdlog::error("[FurShowcase] {}_{} debug render failed: {}", sampleKey, dbg, preview.lastLog());
+                    return false;
+                }
+                writeRgba8Ppm(outDir / (std::string(sampleKey) + "_debug_" + dbg + ".ppm"),
+                              preview.pixels(), kWidth, kHeight);
+            }
+            loaded.graph.setNodeRuntimeProperty(fiberNode->id, "neuralDebugView", "none");
+        }
+        report["showcases"][sampleKey] = std::move(sampleReport);
+        return true;
+    };
+
+    if (!captureSample("fur_library", kFurLibrarySampleId, true)) { return 1; }
+    if (!captureSample("orange_tabby", kOrangeTabbyNeuralSampleId, false)) { return 1; }
+
+    std::ofstream(outDir / "FurShowcaseReport.json") << report.dump(2);
+    spdlog::info("[FurShowcase] Complete:\n{}", report.dump(2));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2292,6 +2461,8 @@ int main(int argc, char** argv)
     std::filesystem::path compareFlagshipOutDir;
     std::filesystem::path benchmarkNeuralOutDir;
     std::filesystem::path compareNeuralPtOutDir;
+    std::filesystem::path captureFurOutDir;
+    bool captureFurDebug = false;
     std::filesystem::path testDlssNrOutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
@@ -2326,6 +2497,14 @@ int main(int argc, char** argv)
         }
         if (argument == "--gallery") {
             sampleId = kGalleryGroomSampleId;
+            continue;
+        }
+        if (argument == "--fur-gallery") {
+            sampleId = kFurLibrarySampleId;
+            continue;
+        }
+        if (argument == "--fur-tabby") {
+            sampleId = kOrangeTabbyNeuralSampleId;
             continue;
         }
         if (argument == "--scene") {
@@ -2406,6 +2585,19 @@ int main(int argc, char** argv)
             compareNeuralPtOutDir = argv[++index];
             continue;
         }
+        if (argument == "--capture-fur") {
+            if (index + 1 >= argc) {
+                spdlog::error("Missing output directory after --capture-fur");
+                printUsage();
+                return 1;
+            }
+            captureFurOutDir = argv[++index];
+            continue;
+        }
+        if (argument == "--fur-debug") {
+            captureFurDebug = true;
+            continue;
+        }
         if (argument == "--test-dlss-nr") {
             if (index + 1 >= argc) { return 1; }
             testDlssNrOutDir = argv[++index];
@@ -2456,6 +2648,9 @@ int main(int argc, char** argv)
     }
     if (!compareNeuralPtOutDir.empty()) {
         return runNeuralHairVsLssPtCompare(compareNeuralPtOutDir, benchmarkValidation);
+    }
+    if (!captureFurOutDir.empty()) {
+        return runFurShowcaseCapture(captureFurOutDir, benchmarkValidation, captureFurDebug);
     }
     if (!testDlssNrOutDir.empty()) {
         return runDlssNrVerification(testDlssNrOutDir, benchmarkValidation);

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "materialRoot": "..",
+  "materials": [
+    "asset://Materials/FurLibrary/ArcticFoxWhiteFur.material",
+    "asset://Materials/FurLibrary/RedFoxCopperFur.material",
+    "asset://Materials/FurLibrary/GoldenRetrieverFur.material",
+    "asset://Materials/FurLibrary/SableMinkBlackFur.material",
+    "asset://Materials/FurLibrary/SnowLeopardCreamFur.material",
+    "asset://Materials/FurLibrary/SakuraPlushPinkFur.material",
+    "asset://Materials/FurLibrary/SnowLeopardSpotFur.material",
+    "asset://Materials/FurLibrary/RedFoxIvoryFur.material"
+  ],
+  "binaryData": "GroomFurLibrary.mgrm"
+}

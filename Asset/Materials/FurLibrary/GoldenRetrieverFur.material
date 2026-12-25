@@ -1,0 +1,26 @@
+{
+    "type": "Metallic.MaterialInstance",
+    "version": 1,
+    "definitionVersion": 1,
+    "definition": "asset://Materials/RTXCRFarField.materialdef",
+    "parameters": {
+        "hairBaseColor": [
+            0.82,
+            0.48,
+            0.13
+        ],
+        "diffuseReflectionTint": [
+            0.82,
+            0.48,
+            0.13
+        ],
+        "diffuseReflectionWeight": 0.12,
+        "longitudinalRoughness": 0.26,
+        "azimuthalRoughness": 0.32,
+        "hairIor": 1.54,
+        "cuticleAngle": 2.4
+    },
+    "features": {
+        "absorptionModel": "color"
+    }
+}

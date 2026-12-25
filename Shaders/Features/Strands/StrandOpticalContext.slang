@@ -87,7 +87,48 @@ float3 evalHeadCollidersGrad(StrandOpticalContextParams p, float3 worldPos, floa
     return len2 > 1e-12f ? (g * rsqrt(len2)) : float3(0.0f, 1.0f, 0.0f);
 }
 
-// Pass 0: Clear 48^3 fixed-point extinction grid and pre-bake solid head-collider bit once per voxel.
+float3 optProjectToDomView(float3 pWS, StrandDomView v)
+{
+    float3 rel = pWS - v.originSlab.xyz;
+    float x = dot(rel, v.rightHalfX.xyz) / max(v.rightHalfX.w, 1e-6f);
+    float y = dot(rel, v.upHalfY.xyz) / max(v.upHalfY.w, 1e-6f);
+    float z = dot(rel, v.fwdHalfZ.xyz);
+    return float3(x * 0.5f + 0.5f, y * 0.5f + 0.5f, z);
+}
+
+// Generic multi-view visual-hull solid body classifier using the hardware opaque DOM depth atlas.
+// Any voxel strictly behind the opaque front surface in ALL active DOM views lies inside the solid
+// body mesh (spheres, animal bodies, garment bases, multi-bust galleries) without manual colliders.
+bool isInsideOpaqueDomVisualHull(StrandOpticalContextParams p, StrandFrame f, float3 worldPos, float marginWorld)
+{
+    uint views = min(f.domViewCount, kStrandMaxDomViews);
+    if (p.useOpaqueDomHull == 0u || f.hasDom == 0u || views < 2u || f.domResolution == 0u) {
+        return false;
+    }
+    int res = int(f.domResolution);
+    Texture2D<float4> opaqueTex = resolveUniform(p.opaqueDomDepth);
+    for (uint v = 0u; v < views; ++v) {
+        StrandDomView dv = f.domViews[v];
+        float3 dc = optProjectToDomView(worldPos, dv);
+        if (dc.x <= 0.0f || dc.y <= 0.0f || dc.x >= 1.0f || dc.y >= 1.0f) {
+            return false;
+        }
+        int2 tileOrigin = int2(int((v & 1u) * f.domResolution), int((v >> 1u) * f.domResolution));
+        int2 cell = clamp(int2(floor(dc.xy * float(res))), int2(0), int2(res - 1));
+        float rawDepth = opaqueTex.Load(int3(tileOrigin + cell, 0)).x;
+        if (rawDepth >= 0.999999f) {
+            return false;
+        }
+        float zSpan = max(dv.fwdHalfZ.w * kStrandOpaqueDomZSpanScale, kStrandOpaqueDomZSpanMin);
+        float zOpaque = (rawDepth * 2.0f - 1.0f) * zSpan;
+        if ((dc.z - zOpaque) <= marginWorld) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Pass 0: Clear 48^3 fixed-point extinction grid and pre-bake solid body/head bit once per voxel.
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void strandOpticalContextClearMain(uint3 tid : SV_DispatchThreadID)
@@ -97,14 +138,23 @@ void strandOpticalContextClearMain(uint3 tid : SV_DispatchThreadID)
         return;
     }
     uint initVal = 0u;
-    if (p.colliderCount > 0u) {
+    if (p.colliderCount > 0u || p.useOpaqueDomHull != 0u) {
         uint dimU = kStrandOpticalContextDim;
         uint ix = tid.x % dimU;
         uint tmp = tid.x / dimU;
         uint iy = tmp % dimU;
         uint iz = tmp / dimU;
         float3 worldPos = p.boundsMinScale.xyz + (float3(float(ix), float(iy), float(iz)) + 0.5f) * p.voxelSizeAndInvVol.xyz;
-        if (evalHeadCollidersSdf(p, worldPos) < 0.0f) {
+        bool isSolid = false;
+        if (p.colliderCount > 0u) {
+            isSolid = evalHeadCollidersSdf(p, worldPos) < 0.0f;
+        } else {
+            StrandFrame f = p.frame.load(0);
+            float minVox = min(p.voxelSizeAndInvVol.x, min(p.voxelSizeAndInvVol.y, p.voxelSizeAndInvVol.z));
+            float marginWorld = max(0.55f * minVox, 0.008f);
+            isSolid = isInsideOpaqueDomVisualHull(p, f, worldPos, marginWorld);
+        }
+        if (isSolid) {
             initVal = kOptColliderSolidBit;
         }
     }
@@ -200,21 +250,61 @@ void strandOpticalContextIntegrateMain(uint3 tid : SV_DispatchThreadID)
     float3 gx0 = float3(tid) + 0.5f;
     float3 worldPos = boundsMin + gx0 * voxelSize;
 
-    // Solid head/shoulder collider handling: empty deep interior saturates at 12.0; thin scalp-adjacent
-    // layer AND any voxel containing splatted hair segments (e.g. resting tips grazing a shoulder capsule)
-    // project just outside the collider surface so GPU trilinear filtering has zero black/OOD bleed.
-    bool hasColliders = p.colliderCount > 0u;
+    // Solid head/body collider handling: empty deep interior saturates at 12.0; thin skin-adjacent
+    // layer AND any voxel containing splatted hair/fur segments project just outside the solid body
+    // surface so GPU trilinear filtering has zero black/OOD bleed.
+    // For generic opaque-DOM visual hulls, any voxel containing splatted fur (localSigmaT > 0) is
+    // strictly open fur space (preventing concave eye-socket/cheek pockets from falsely triggering
+    // deep-interior tau=12 saturation).
+    bool hasAnalyticColliders = p.colliderCount > 0u;
+    bool hasColliders = hasAnalyticColliders || (p.useOpaqueDomHull != 0u);
     int3 startCell = int3(tid);
-    if (hasColliders && (selfRaw & kOptColliderSolidBit) != 0u) {
-        float sdf = evalHeadCollidersSdf(p, worldPos);
-        if (sdf < -0.055f * charD && localSigmaT <= 1e-4f) {
-            resolveUniform(p.outOpticalContextLut)[tid] = float4(kOptTauMax, kOptTauMax, kOptTauMax, 0.0f);
-            return;
+    bool selfIsSolid = hasAnalyticColliders
+        ? ((selfRaw & kOptColliderSolidBit) != 0u)
+        : (((selfRaw & kOptColliderSolidBit) != 0u) && ((selfRaw & kOptDensityMask) == 0u));
+    if (hasColliders && selfIsSolid) {
+        if (hasAnalyticColliders) {
+            float sdf = evalHeadCollidersSdf(p, worldPos);
+            if (sdf < -0.055f * charD && localSigmaT <= 1e-4f) {
+                resolveUniform(p.outOpticalContextLut)[tid] = float4(kOptTauMax, kOptTauMax, kOptTauMax, 0.0f);
+                return;
+            }
+            float3 grad = evalHeadCollidersGrad(p, worldPos, max(0.003f * charD, 0.001f));
+            worldPos = worldPos + grad * (0.004f * charD - sdf);
+            gx0 = (worldPos - boundsMin) * toGrid;
+            startCell = int3(floor(gx0));
+        } else {
+            // Discrete 6-neighbor solid-hull boundary test & outward normal projection.
+            int3 tc = int3(tid);
+            float3 outDir = float3(0.0f);
+            bool allSolidNeighbors = true;
+            static const int3 kFaceOffsets[6] = {
+                int3(1, 0, 0), int3(-1, 0, 0),
+                int3(0, 1, 0), int3(0, -1, 0),
+                int3(0, 0, 1), int3(0, 0, -1),
+            };
+            [unroll] for (uint ni = 0u; ni < 6u; ++ni) {
+                int3 nc = tc + kFaceOffsets[ni];
+                bool nSolid = false;
+                if (nc.x >= 0 && nc.x < dimI && nc.y >= 0 && nc.y < dimI && nc.z >= 0 && nc.z < dimI) {
+                    uint nIdx = (uint(nc.z) * dimU + uint(nc.y)) * dimU + uint(nc.x);
+                    uint nRaw = p.densityGrid.load(nIdx);
+                    nSolid = ((nRaw & kOptColliderSolidBit) != 0u) && ((nRaw & kOptDensityMask) == 0u);
+                }
+                if (!nSolid) {
+                    allSolidNeighbors = false;
+                    outDir += float3(kFaceOffsets[ni]);
+                }
+            }
+            if (allSolidNeighbors) {
+                resolveUniform(p.outOpticalContextLut)[tid] = float4(kOptTauMax, kOptTauMax, kOptTauMax, 0.0f);
+                return;
+            }
+            float len2 = dot(outDir, outDir);
+            float3 grad = len2 > 1e-6f ? (outDir * rsqrt(len2)) : float3(0.0f, 1.0f, 0.0f);
+            gx0 = gx0 + grad * 0.75f;
+            startCell = clamp(int3(floor(gx0)), int3(0), int3(dimI - 1));
         }
-        float3 grad = evalHeadCollidersGrad(p, worldPos, max(0.003f * charD, 0.001f));
-        worldPos = worldPos + grad * (0.004f * charD - sdf);
-        gx0 = (worldPos - boundsMin) * toGrid;
-        startCell = int3(floor(gx0));
     }
 
     static const float kInvSqrt3 = 0.5773502691896258f;
@@ -261,7 +351,10 @@ void strandOpticalContextIntegrateMain(uint3 tid : SV_DispatchThreadID)
             }
             uint idx = (uint(ic.z) * dimU + uint(ic.y)) * dimU + uint(ic.x);
             uint raw = p.densityGrid.load(idx);
-            if (hasColliders && st >= 1 && (raw & kOptColliderSolidBit) != 0u &&
+            bool hitSolid = hasAnalyticColliders
+                ? ((raw & kOptColliderSolidBit) != 0u)
+                : (((raw & kOptColliderSolidBit) != 0u) && ((raw & kOptDensityMask) == 0u));
+            if (hasColliders && st >= 1 && hitSolid &&
                 any(ic != int3(tid)) && any(ic != startCell)) {
                 tau = kOptTauMax;
                 break;

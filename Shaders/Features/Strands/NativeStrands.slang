@@ -3760,6 +3760,18 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             bool isFullGamutWeights = (p.neuralFlags & 4u) != 0u;
             if (needNeuralEval) {
                 transRgb = exp2(-2.0 * max(sigmaA, float3(0.0)) * 1.44269504);
+                // RTXCRFarField fur/plush fibers blend (1 - w_d) Chiang dielectric scattering with
+                // w_d Kajiya-Kay diffuse reflection (exact hemispherical albedo = diffuseTint).
+                // Match the exact single-bounce albedo F_cyl + (1 - F_cyl) * T_eff =
+                // (1 - w_d) * (F_cyl + (1 - F_cyl) * T0) + w_d * diffuseTint so multi-bounce fur
+                // scattering reflects diffuse-lobe absorption (identity when w_d == 0 or T0=diff=1).
+                float ffDiffuseWeight = saturate(fiberParams.melanin.z);
+                if (ffDiffuseWeight > 1e-4) {
+                    float fCyl = lerp(dualPre.f0, 0.16, 0.35);
+                    float3 diffTint = saturate(fiberParams.diffuseTint.rgb);
+                    float3 diffEquivTrans = (diffTint - float3(fCyl)) / max(1.0 - fCyl, 1e-4);
+                    transRgb = saturate((1.0 - ffDiffuseWeight) * transRgb + ffDiffuseWeight * diffEquivTrans);
+                }
                 isOffManifold = !isFullGamutWeights && !Metallic.Hair.isHairTransOnMelaninManifold(transRgb);
                 float3 queryTrans0 = isOffManifold
                     ? Metallic.Hair.projectScalarTransToEumelanin(transRgb.x)
@@ -4031,19 +4043,21 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         if (isPrimaryNeuralLight) {
                             slMs = slScaledIllum * cachedNeuralOut.phiMs * neuralMsScale;
                         } else if (isSecondaryNeuralLight) {
-                            // Energy-conserving hemi-normalized 2nd-order Beer-Lambert multiple-scattering
-                            // transfer for secondary lights (zero extra MLP evals):
-                            // g(tau) = (1 + 0.60*tau) * exp(-0.28*tau) normalized by the 2-hemisphere
-                            // optical-context mean preserves exact White-Furnace reciprocity (secWeight == 1
-                            // in uniform media) and matches 64-bounce MC directional energy (~0.98 ratio).
+                            // Energy-conserving spherical-mean normalized 2nd-order Beer-Lambert
+                            // multiple-scattering transfer for secondary lights (zero extra MLP evals):
+                            // g(tau) = (1 + 0.60*tau) * exp(-0.28*tau) normalized by the 3-point
+                            // spherical mean (0.5*tauAvg + 0.25*tauUp + 0.25*tauDown) preserves exact
+                            // White-Furnace reciprocity (secWeight == 1 in uniform media) without
+                            // collapsing under simultaneous ceiling/shelf + body occlusion.
                             float slHeadTau = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0 && slHeadVis < 0.999)
                                 ? (-log(max(slHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength)
                                 : 0.0;
                             float slTauPhys = min(max(slTau / max(shadowDensity, 0.01), 0.0) * domTauScale + slHeadTau, 24.0);
                             float gSl = (1.0 + 0.60 * slTauPhys) * exp(-0.28 * slTauPhys);
                             float gMean = max(
-                                0.5 * ((1.0 + 0.60 * neuralTauUp) * exp(-0.28 * neuralTauUp) +
-                                       (1.0 + 0.60 * neuralTauDown) * exp(-0.28 * neuralTauDown)),
+                                0.50 * ((1.0 + 0.60 * neuralTauAvg) * exp(-0.28 * neuralTauAvg)) +
+                                0.25 * ((1.0 + 0.60 * neuralTauUp) * exp(-0.28 * neuralTauUp)) +
+                                0.25 * ((1.0 + 0.60 * neuralTauDown) * exp(-0.28 * neuralTauDown)),
                                 0.25);
                             float secWeight = clamp(gSl / gMean, 0.15, 2.5);
                             float3 secPhiMs = cachedNeuralOut.psiEnv * ((1.0 - cachedNeuralOut.rEnvSs) * (0.25 / kStrandPi));
