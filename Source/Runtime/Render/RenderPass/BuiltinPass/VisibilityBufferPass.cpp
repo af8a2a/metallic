@@ -734,6 +734,10 @@ public:
         compiledScene_ = runtimeScene;
         observedReprojectionInvalidationRevision_ = 0;
         previousParams_ = params;
+        debugColorCleared_ = false;
+        clearedDebugColorTexture_ = nullptr;
+        clearedDebugColorWidth_ = 0;
+        clearedDebugColorHeight_ = 0;
         return {};
     }
 
@@ -1091,22 +1095,44 @@ public:
                             passIndex == 0 ? LoadOp::Clear : LoadOp::Load);
                 }, RenderGraphPassKind::Unsafe, true});
         };
-        for (uint32_t passIndex = 0; passIndex < 2; ++passIndex) {
+        const bool prebin = clusterPrebinEnabled();
+        const bool earlyForceHardware = prebin && !tessellationEnabled() &&
+            boolProperty(&properties(), "benchmarkForceHardwareRaster", false);
+        const bool earlyAsyncSw = !earlyForceHardware && !tessellationEnabled() && prebin &&
+            boolProperty(&properties(), "asyncSoftwareRaster", true) &&
+            context.supportsParallelCompute();
+        const bool earlySinglePassMergeHw = streamEnabled_ && prebin && !tessellationEnabled() &&
+            !earlyForceHardware && !earlyAsyncSw && !freezeCullingCamera_ && !context.debugEnabled();
+        const bool deferTlasToEarlyStream = earlySinglePassMergeHw &&
+            context.supportsParallelCompute() &&
+            streamRuntime_->topLevelBuildPending();
+        const bool skipQuiescentLate = earlySinglePassMergeHw &&
+            streamRuntime_->quiescentCutReused() &&
+            hzbValid_ &&
+            previousCullingCameraUnchanged_ &&
+            !materialChangedThisFrame_ &&
+            !adaptivePatchRasterEnabled() &&
+            !oitActive &&
+            !toonOverlayActive;
+        const uint32_t passCount = skipQuiescentLate ? 1u : 2u;
+        for (uint32_t passIndex = 0; passIndex < passCount; ++passIndex) {
             stages.push_back({passIndex == 0 ? "Early instance cull" : "Late instance cull", {},
-                [&, passIndex](CommandBuffer& commands) -> Result<> {
+                [&, passIndex, deferTlasToEarlyStream, prebin](CommandBuffer& commands) -> Result<> {
                     const auto cull = [&](CommandBuffer& cullCommands) {
                         auto cullResult = dispatchCulling(cullCommands, passIndex);
                         if (cullResult && streamEnabled_) {
                             cullResult = dispatchStreamCulling(cullCommands,
                                 passIndex == 0 ? GPUSceneCullPhase::Early : GPUSceneCullPhase::Late);
                         }
+                        if (cullResult && passIndex == 1 && streamEnabled_) {
+                            cullResult = streamRuntime_->cmdExpandAssembliesLate(cullCommands, !prebin);
+                        }
                         return cullResult;
                     };
-                    // Traversal/BLAS is the fork producer. TLAS input, scratch
-                    // and AS storage are disjoint from early instance culling.
-                    // Join here so the later software/hardware raster forks
-                    // retain their own compute overlap and ray consumers wait.
-                    auto cullResult = passIndex == 0 && streamEnabled_ && streamRuntime_->topLevelBuildPending()
+                    // Overlap Async TLAS build against Early Merge + HW raster (after SW & Voxel)
+                    // when earlySinglePassMergeHw is active so TLAS does not contend with SW raster SMs.
+                    auto cullResult = passIndex == 0 && streamEnabled_ &&
+                        streamRuntime_->topLevelBuildPending() && !deferTlasToEarlyStream
                         ? context.parallelCompute([&](CommandBuffer& buildCommands) {
                             auto profile = context.profileScope(buildCommands, "Async TLAS build");
                             return streamRuntime_->cmdBuildTopLevelAccelerationStructure(buildCommands);
@@ -1121,7 +1147,9 @@ public:
                 addClearRaster(passIndex, true);
                 if (passIndex == 0) { addHzb("Early HZB", false); }
             }
-            addClearRaster(passIndex, false);
+            if (!(passIndex == 0 && earlySinglePassMergeHw)) {
+                addClearRaster(passIndex, false);
+            }
             if (streamEnabled_) {
                 stages.push_back({passIndex == 0 ? "Stream early" : "Stream late", rasterUses,
                     [&, passIndex](CommandBuffer&) {
@@ -1134,7 +1162,10 @@ public:
         }
         // The early HZB remains immutable through both late raster views. Only
         // their completed visibility/depth becomes next frame's HZB history.
-        addHzb("Late HZB", true);
+        // When Late is skipped on a quiescent frame, Early HZB is already final.
+        if (!skipQuiescentLate) {
+            addHzb("Late HZB", true);
+        }
         if (streamEnabled_ && adaptivePatchRasterEnabled() && tessellationBuffer_ != nullptr) {
             const auto domain = context.outputTexture("domain");
             stages.push_back({"Adaptive patch split & dice", rasterUses,
@@ -1219,13 +1250,45 @@ public:
                 }, RenderGraphPassKind::Unsafe, true});
             addHzb("Adaptive patch HZB", true);
         }
-        stages.push_back({"Debug composite", compositeUses, [&](CommandBuffer& commands) -> Result<> {
-            if (streamEnabled_) {
-                auto deferredResult = streamRuntime_->cmdPrepareDeferred(commands);
-                if (!deferredResult) { return deferredResult; }
-            }
-            return drawComposite(commands, color);
-        }, RenderGraphPassKind::Raster});
+        const RenderGraphStageUse colorOnlyUses[] = {
+            {"color", Access::TextureColorWrite}};
+        const bool debugColorAlreadyClear =
+            previousParams_.mode == kVisibilityModeNone &&
+            !tessellationEnabled() &&
+            debugColorCleared_ &&
+            clearedDebugColorTexture_ == color.texture() &&
+            clearedDebugColorWidth_ == frameWidth_ &&
+            clearedDebugColorHeight_ == frameHeight_;
+        if (previousParams_.mode != kVisibilityModeNone || tessellationEnabled()) {
+            debugColorCleared_ = false;
+            clearedDebugColorTexture_ = nullptr;
+            stages.push_back({"Debug composite", compositeUses, [&](CommandBuffer& commands) -> Result<> {
+                if (streamEnabled_) {
+                    auto deferredResult = streamRuntime_->cmdPrepareDeferred(commands);
+                    if (!deferredResult) { return deferredResult; }
+                }
+                return drawComposite(commands, color);
+            }, RenderGraphPassKind::Raster});
+        } else if (!debugColorAlreadyClear) {
+            stages.push_back({"Debug composite", colorOnlyUses, [&, color](CommandBuffer& commands) -> Result<> {
+                if (streamEnabled_) {
+                    auto deferredResult = streamRuntime_->cmdPrepareDeferred(commands);
+                    if (!deferredResult) { return deferredResult; }
+                }
+                auto cleared = drawComposite(commands, color);
+                if (cleared) {
+                    debugColorCleared_ = true;
+                    clearedDebugColorTexture_ = color.texture();
+                    clearedDebugColorWidth_ = frameWidth_;
+                    clearedDebugColorHeight_ = frameHeight_;
+                }
+                return cleared;
+            }, RenderGraphPassKind::Raster});
+        } else if (streamEnabled_) {
+            stages.push_back({"Prepare deferred", {}, [&](CommandBuffer& commands) -> Result<> {
+                return streamRuntime_->cmdPrepareDeferred(commands);
+            }, RenderGraphPassKind::Compute});
+        }
         std::vector<RenderGraphTextureImport> imports;
         std::shared_ptr<SubmissionTransaction> cullingTransaction;
         if (freezeCullingCamera_) {
@@ -1379,6 +1442,12 @@ private:
     bool clusterPrebinEnabled() const
     {
         return hybridRasterizer_ && (hybridRasterEnabled() || tessellationEnabled()) && boolProperty(&properties(), "clusterPrebin", true);
+    }
+
+    bool fusedClusterClassificationEnabled() const
+    {
+        return boolProperty(&properties(), "metadataFastClassification", true) &&
+            boolProperty(&properties(), "fusedClusterClassification", true);
     }
 
     std::optional<uint32_t> requestedSoftwareRasterFastPath() const
@@ -2710,32 +2779,30 @@ private:
             .renderArea = renderArea,
             .colorAttachments = {&attachment, 1},
         }); !rendering) { return rendering; }
-        if (auto commandResult = commandBuffer.setViewport(Viewport{
-            .x = 0.0f,
-            .y = 0.0f,
-            .width = static_cast<float>(frameWidth_),
-            .height = static_cast<float>(frameHeight_),
-            .minDepth = 0.0f,
-            .maxDepth = 1.0f,
-        }); !commandResult) { return commandResult; }
-        commandBuffer.setScissor(renderArea);
-        // Stream rasterization binds its own heap; the frozen-camera path does
-        // not run a final viewport HZB dispatch to restore this pass's heap.
-        if (auto commandResult = commandBuffer.bindBindlessHeap(*registry_->heap()); !commandResult) { return commandResult; }
-        if (auto commandResult = commandBuffer.bindExecution((compositePipeline_)->execution()); !commandResult) { return commandResult; }
-        const VisibilityBufferCompositeUserPush push{
-            .paramsBuffer = activeFrameResources().paramsHandle.shaderIndex(),
-            .visibilityImage = visibilityImageHandle_.shaderIndex(),
-            // Frozen HZB depth belongs to the culling camera, not the debug viewport.
-            .depthImage = depthImageHandle_.shaderIndex(),
-
-
-            .streamRecords = streamEnabled_ ? streamDebugRecordsHandle_.shaderIndex() : kGPUDrivenInvalidBindlessIndex,
-            .streamGroups = streamEnabled_ ? streamDebugGroupsHandle_.shaderIndex() : kGPUDrivenInvalidBindlessIndex,
-            .shadedColors = boolProperty(&properties(), "shadedDebugColors", true) ? 1u : 0u,
-        };
-        if (auto commandResult = commandBuffer.pushBindlessData(&push, sizeof(push)); !commandResult) { return commandResult; }
         if (previousParams_.mode != kVisibilityModeNone) {
+            if (auto commandResult = commandBuffer.setViewport(Viewport{
+                .x = 0.0f,
+                .y = 0.0f,
+                .width = static_cast<float>(frameWidth_),
+                .height = static_cast<float>(frameHeight_),
+                .minDepth = 0.0f,
+                .maxDepth = 1.0f,
+            }); !commandResult) { return commandResult; }
+            commandBuffer.setScissor(renderArea);
+            // Stream rasterization binds its own heap; the frozen-camera path does
+            // not run a final viewport HZB dispatch to restore this pass's heap.
+            if (auto commandResult = commandBuffer.bindBindlessHeap(*registry_->heap()); !commandResult) { return commandResult; }
+            if (auto commandResult = commandBuffer.bindExecution((compositePipeline_)->execution()); !commandResult) { return commandResult; }
+            const VisibilityBufferCompositeUserPush push{
+                .paramsBuffer = activeFrameResources().paramsHandle.shaderIndex(),
+                .visibilityImage = visibilityImageHandle_.shaderIndex(),
+                // Frozen HZB depth belongs to the culling camera, not the debug viewport.
+                .depthImage = depthImageHandle_.shaderIndex(),
+                .streamRecords = streamEnabled_ ? streamDebugRecordsHandle_.shaderIndex() : kGPUDrivenInvalidBindlessIndex,
+                .streamGroups = streamEnabled_ ? streamDebugGroupsHandle_.shaderIndex() : kGPUDrivenInvalidBindlessIndex,
+                .shadedColors = boolProperty(&properties(), "shadedDebugColors", true) ? 1u : 0u,
+            };
+            if (auto commandResult = commandBuffer.pushBindlessData(&push, sizeof(push)); !commandResult) { return commandResult; }
             if (auto commandResult = commandBuffer.draw(3); !commandResult) { return commandResult; }
         }
         commandBuffer.endRendering();
@@ -2847,6 +2914,7 @@ private:
         CPUProfileScope revisionProfile(profiler, "Visibility geometry revisions");
         const bool refreshMaterial = runtimeScene.materialRevision() != sceneMaterialRevision_ ||
             (sharedTextureResources_ && sharedTextureResources_->materialTextureSnapshot() != materialSnapshot_);
+        materialChangedThisFrame_ = refreshMaterial;
         revisionProfile.work("materialRefresh", refreshMaterial);
         revisionProfile.work("transformRevision", runtimeScene.transformRevision());
         revisionProfile.work("visibilityRevision", runtimeScene.visibilityRevision());
@@ -3035,6 +3103,8 @@ private:
                 streamRecordCapacity)) {
             return makeError(Error::InvalidArgument);
         }
+        const bool metadataFast = boolProperty(&properties(), "metadataFastClassification", true);
+        const bool fusedClassify = metadataFast && boolProperty(&properties(), "fusedClusterClassification", true);
         result = streamRuntime_->updateRasterBindings(
             MeshletStreamGPURasterBindings{
                 .instanceVisibilityBuffer =
@@ -3057,7 +3127,7 @@ private:
                 .gpuSceneInstanceBuffer = streamGPUSceneInstanceHandle_.shaderIndex(),
                 .tessellationBuffer = tessellationEnabled() ? streamTessellationHandle_.shaderIndex() : UINT32_MAX,
                 .displacementBound = tessellationDisplacementBound_,
-                .classificationFlags = boolProperty(&properties(), "metadataFastClassification", true) ? 0u : 1u,
+                .classificationFlags = (!metadataFast ? 1u : 0u) | (fusedClassify ? 2u : 0u),
                 .materialBuffer = streamMaterialHandle_.shaderIndex(),
                 .materialTextureRemapBuffer = streamMaterialTextureRemapHandle_.shaderIndex(),
                 .materialTextureCount = materialTextureCount_,
@@ -3226,6 +3296,9 @@ private:
         MeshletStreamUserPush push = streamRuntime_->userPush();
         const bool forceHardware = prebin && !tessellationEnabled() &&
             boolProperty(&properties(), "benchmarkForceHardwareRaster", false);
+        const bool fusedClassify = prebin && !forceHardware && fusedClusterClassificationEnabled();
+        const bool divertHardware = fusedClassify || boolProperty(&properties(), "cullHardwareClassification", false);
+        const bool skipCullFinalize = fusedClassify && phase == GPUSceneCullPhase::Early;
         push.hybridQueueBuffer = hybridRasterEnabled() && !prebin ? streamHybridQueueHandle_.shaderIndex() : UINT32_MAX;
         push.hybridClusterBuffer = prebin ? streamHybridClusterHandle_.shaderIndex() : UINT32_MAX;
         push.traversalPhase = phase == GPUSceneCullPhase::Early ? 0u : 1u;
@@ -3233,66 +3306,75 @@ private:
         push.tessellationMaxFactor = tessellationMaxFactor();
         push.tessellationMaxSplitDepth = tessellationMaxSplitDepth() |
             (adaptivePatchRasterEnabled() ? METALLIC_STREAM_PATCH_DEFER_LEGACY_FLAG : 0u);
-        if (prebin) {
-            auto binProfile = context.profileScope("Candidates");
+        const bool async = !forceHardware && !tessellationEnabled() && prebin && boolProperty(&properties(), "asyncSoftwareRaster", true) &&
+            (phase == GPUSceneCullPhase::Early || boolProperty(&properties(), "asyncLateRaster", false)) &&
+            context.supportsParallelCompute();
+        const bool singlePassMergeHw = (phase == GPUSceneCullPhase::Early) && prebin &&
+            !tessellationEnabled() && !forceHardware && !async &&
+            !freezeCullingCamera_ && !context.debugEnabled();
+        const bool overlapTlas = singlePassMergeHw &&
+            context.supportsParallelCompute() &&
+            streamRuntime_->topLevelBuildPending();
+
+        const auto runPrebin = [&](CommandBuffer& prepCommands) -> Result<> {
+            auto binProfile = context.profileScope(prepCommands, "Candidates");
             const uint32_t count = streamRuntime_->visibleClusterCapacity();
-            result = hybridRasterizer_->beginClusters(commandBuffer,
+            auto prepResult = hybridRasterizer_->beginClusters(prepCommands,
                 forceHardware ? 0.0f : softwareRasterMaxPixels(), streamHybridPixelHandle_.shaderIndex(), count, true, true, tessellationEnabled(),
                 phase == GPUSceneCullPhase::Late && !tessellationEnabled() && !forceHardware);
-            if (!result) { return result; }
-            if (auto commandResult = commandBuffer.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !commandResult) { return commandResult; }
-            commandBuffer.beginDebugLabel({.name = "Hybrid raster: compact stream candidates"});
+            if (!prepResult) { return prepResult; }
+            if (auto commandResult = prepCommands.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !commandResult) { return commandResult; }
+            prepCommands.beginDebugLabel({.name = "Hybrid raster: compact stream candidates"});
             // The prepare entry uses this otherwise unused handle for its
             // indirect dispatches; raster entries retain the queue contract.
-            push.hybridQueueBuffer = streamCandidateArgumentsHandle_.shaderIndex();
-            result = hybridRasterizer_->prepareStreamClusterCandidates(commandBuffer, *streamClusterPreparePipeline_, push,
+            MeshletStreamUserPush prepPush = push;
+            prepPush.hybridQueueBuffer = streamCandidateArgumentsHandle_.shaderIndex();
+            prepResult = hybridRasterizer_->prepareStreamClusterCandidates(prepCommands, *streamClusterPreparePipeline_, prepPush,
                 streamRuntime_->activeGroupCapacity());
-            commandBuffer.endDebugLabel();
-            if (!result) { return result; }
+            prepCommands.endDebugLabel();
+            if (!prepResult) { return prepResult; }
             context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyCandidates" : "AfterStreamLateCandidates");
             binProfile.next("Cluster cull");
-            commandBuffer.beginDebugLabel({.name = "Hybrid raster: cull stream clusters"});
+            prepCommands.beginDebugLabel({.name = "Hybrid raster: cull stream clusters"});
             // Always select the matching producer and consumer; P1's classifier
             // depends on the cull stage removing all semantically forced HW.
-            // Experimental until full-pass gains are established in scene profiles.
-            const bool divertHardware = boolProperty(&properties(), "cullHardwareClassification", false);
-            result = hybridRasterizer_->cullStreamClusters(commandBuffer,
-                divertHardware ? *streamClusterCullPipeline_ : *streamClusterCullP0Pipeline_, push);
-            push.hybridQueueBuffer = UINT32_MAX;
-            commandBuffer.endDebugLabel();
-            if (!result) { return result; }
+            prepResult = hybridRasterizer_->cullStreamClusters(prepCommands,
+                divertHardware ? *streamClusterCullPipeline_ : *streamClusterCullP0Pipeline_, prepPush, skipCullFinalize);
+            prepPush.hybridQueueBuffer = UINT32_MAX;
+            prepCommands.endDebugLabel();
+            if (!prepResult) { return prepResult; }
             debugClusterBins(context, phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyClusterCull" : "AfterStreamLateClusterCull", ResourceState::General);
-            if (!forceHardware) {
+            if (!forceHardware && !fusedClassify) {
                 binProfile.next("Soft/hard classification");
-                commandBuffer.beginDebugLabel({.name = "Hybrid raster: classify stream clusters"});
-                if (auto commandResult = commandBuffer.bindExecution((divertHardware ? *streamClusterBinPipeline_ : *streamClusterBinP0Pipeline_).execution(), &push, sizeof(push)); !commandResult) { return commandResult; }
-                result = (hybridRasterizer_->candidateArguments()).slice({0, 12}).and_then([&](const auto& bufferSlice) { return commandBuffer.dispatchIndirect(bufferSlice); });
-                commandBuffer.endDebugLabel();
-                if (!result) { return result; }
+                prepCommands.beginDebugLabel({.name = "Hybrid raster: classify stream clusters"});
+                if (auto commandResult = prepCommands.bindExecution((divertHardware ? *streamClusterBinPipeline_ : *streamClusterBinP0Pipeline_).execution(), &prepPush, sizeof(prepPush)); !commandResult) { return commandResult; }
+                prepResult = (hybridRasterizer_->candidateArguments()).slice({0, 12}).and_then([&](const auto& bufferSlice) { return prepCommands.dispatchIndirect(bufferSlice); });
+                prepCommands.endDebugLabel();
+                if (!prepResult) { return prepResult; }
                 context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyClassify" : "AfterStreamLateClassify");
             }
             binProfile.next("Stable bins");
-            result = hybridRasterizer_->finishClusterBins(commandBuffer);
-            if (!result) { return result; }
+            prepResult = hybridRasterizer_->finishClusterBins(prepCommands);
+            if (!prepResult) { return prepResult; }
             debugClusterBins(context, phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyBins" : "AfterStreamLateBins");
             if (context.debugEnabled() && boolProperty(&properties(), "softwareRasterWorkload", false)) {
-                auto diagnostic = context.profileScope("SW workload replay (diagnostic)");
-                if (auto commandResult = commandBuffer.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !commandResult) { return commandResult; }
+                auto diagnostic = context.profileScope(prepCommands, "SW workload replay (diagnostic)");
+                if (auto commandResult = prepCommands.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !commandResult) { return commandResult; }
                 auto counterPush = push;
                 counterPush.hybridQueueBuffer = streamWorkloadHandle_.shaderIndex();
                 const PrivateBufferComputeStage workload[] = {
                     {RenderGraphResourceAccess::BufferStorageWrite, [&]() -> Result<> {
-                        if (auto commandResult = commandBuffer.bindExecution((streamWorkloadPipelines_[0])->execution(), &counterPush, sizeof(counterPush)); !commandResult) { return commandResult; }
-                        if (auto commandResult = commandBuffer.dispatch(1, 1, 1); !commandResult) { return commandResult; }
+                        if (auto commandResult = prepCommands.bindExecution((streamWorkloadPipelines_[0])->execution(), &counterPush, sizeof(counterPush)); !commandResult) { return commandResult; }
+                        if (auto commandResult = prepCommands.dispatch(1, 1, 1); !commandResult) { return commandResult; }
                         return {};
                     }},
                     {RenderGraphResourceAccess::BufferStorageReadWrite, [&]() {
-                        if (auto commandResult = commandBuffer.bindExecution((streamWorkloadPipelines_[1])->execution()); !commandResult) { return commandResult; }
-                        return (hybridRasterizer_->clusterArguments()).slice({VisibilityHybridRasterizer::kSoftwareBin * 3u * sizeof(uint32_t), 12}).and_then([&](const auto& bufferSlice) { return commandBuffer.dispatchIndirect(bufferSlice); });
+                        if (auto commandResult = prepCommands.bindExecution((streamWorkloadPipelines_[1])->execution()); !commandResult) { return commandResult; }
+                        return (hybridRasterizer_->clusterArguments()).slice({VisibilityHybridRasterizer::kSoftwareBin * 3u * sizeof(uint32_t), 12}).and_then([&](const auto& bufferSlice) { return prepCommands.dispatchIndirect(bufferSlice); });
                     }},
                 };
-                result = recordPrivateBufferComputeStages(commandBuffer, hybridRasterizer_->workloadBuffer(), workload);
-                if (!result) { return result; }
+                prepResult = recordPrivateBufferComputeStages(prepCommands, hybridRasterizer_->workloadBuffer(), workload);
+                if (!prepResult) { return prepResult; }
                 const DebugResourceBinding resource{.id = "hybrid." + context.passName() + ".workload",
                     .buffer = &hybridRasterizer_->workloadBuffer(), .state = ResourceState::General,
                     .size = VisibilityHybridRasterizer::kWorkloadBufferBytes};
@@ -3302,13 +3384,9 @@ private:
                 context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "StreamEarlyWorkload" : "StreamLateWorkload",
                     std::span<const DebugResourceBinding>(&resource, 1), identity);
             }
+            return {};
+        };
 
-        } else if (hybridRasterEnabled()) {
-            if (auto commandResult = beginHybridRaster(commandBuffer); !commandResult) { return commandResult; }
-        }
-        const bool async = !forceHardware && !tessellationEnabled() && prebin && boolProperty(&properties(), "asyncSoftwareRaster", true) &&
-            (phase == GPUSceneCullPhase::Early || boolProperty(&properties(), "asyncLateRaster", false)) &&
-            context.supportsParallelCompute();
         const auto software = [&](CommandBuffer& commands) -> Result<> {
             if (!prebin || tessellationEnabled() || forceHardware) { return {}; }
             auto profile = context.profileScope(commands, "Software raster");
@@ -3398,29 +3476,40 @@ private:
             commands.endDebugLabel();
             return {};
         };
+
         Result<> rasterResult;
-        if (async) { rasterResult = context.parallelCompute(software, hardware); }
-        else {
+        if (prebin) {
+            result = runPrebin(commandBuffer);
+            if (!result) { return result; }
+        } else if (hybridRasterEnabled()) {
+            if (auto commandResult = beginHybridRaster(commandBuffer); !commandResult) { return commandResult; }
+        }
+        if (async) {
+            rasterResult = context.parallelCompute(software, hardware);
+        } else {
             rasterResult = software(commandBuffer);
-            if (rasterResult) { rasterResult = hardware(commandBuffer); }
+            if (rasterResult && !singlePassMergeHw) {
+                rasterResult = hardware(commandBuffer);
+            }
         }
         if (!rasterResult) { return rasterResult; }
         if (!forceHardware) {
+            CommandBuffer& postCommands = context.commandBuffer();
             if (phase == GPUSceneCullPhase::Early && hybridRasterEnabled() &&
                 streamRuntime_->streamVoxelView().hasDefinitions()) {
-                auto voxelProfile = context.profileScope("Nanite Voxel DDA raster");
+                auto voxelProfile = context.profileScope(postCommands, "Nanite Voxel DDA raster");
                 const BufferBarrierDesc swToVoxel{
                     .buffer = &hybridRasterizer_->pixelBuffer(),
                     .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
                     .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
                 };
-                if (auto r = context.commandBuffer().synchronize({.buffers = {&swToVoxel, 1}}); !r) { return r; }
+                if (auto r = postCommands.synchronize({.buffers = {&swToVoxel, 1}}); !r) { return r; }
                 // Use previous frame's completed Late HZB (which includes both triangles AND front-layer voxels)
                 // so Early Voxel DDA culls occluded back-layer trees/bricks AND populates Early HZB cleanly.
                 Buffer* prevHzb = hzbValid_ ? hzbBuffers_[(frameIndex_ ^ 1u) & 1u] : nullptr;
                 const uint32_t prevHzbMips = prevHzb != nullptr ? hzbMipCount_ : 0u;
                 if (auto r = streamRuntime_->cmdRasterizeVoxels(
-                        context.commandBuffer(),
+                        postCommands,
                         hybridRasterizer_->pixelBuffer(),
                         context.viewConstantsBuffer(),
                         frameWidth_,
@@ -3430,11 +3519,70 @@ private:
                     return r;
                 }
             }
-            auto mergeProfile = context.profileScope("Raster merge");
-            context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyRaster" : "AfterStreamLateRaster");
-            result = hybridRasterEnabled() ? hybridRasterizer_->resolve(context.commandBuffer(), visibilityTexture, visibility, depthTexture, depth, prebin) : Result<>{};
-            context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyResolve" : "AfterStreamLateResolve");
-            if (!result) { return result; }
+            if (singlePassMergeHw) {
+                const auto recordSinglePassMergeHw = [&](CommandBuffer& gfxCommands) -> Result<> {
+                    const RenderingAttachmentDesc dontCareVis{
+                        .view = &visibility,
+                        .layout = TextureLayout::ColorAttachment,
+                        .loadOp = LoadOp::DontCare,
+                        .storeOp = StoreOp::Store,
+                    };
+                    const RenderingAttachmentDesc dontCareDepth{
+                        .view = &depth,
+                        .layout = TextureLayout::DepthStencilAttachment,
+                        .loadOp = LoadOp::DontCare,
+                        .storeOp = StoreOp::Store,
+                    };
+                    {
+                        auto mergeProfile = context.profileScope(gfxCommands, "Raster merge");
+                        if (auto r = hybridRasterizer_->prepareUnconditionalResolve(gfxCommands); !r) { return r; }
+                        if (auto rendering = gfxCommands.beginRendering(RenderingDesc{
+                            .renderArea = renderArea,
+                            .colorAttachments = {&dontCareVis, 1u},
+                            .depthStencilAttachment = &dontCareDepth,
+                        }); !rendering) { return rendering; }
+                        if (auto r = gfxCommands.setViewport(Viewport{
+                            .x = 0.0f,
+                            .y = 0.0f,
+                            .width = static_cast<float>(frameWidth_),
+                            .height = static_cast<float>(frameHeight_),
+                            .minDepth = 0.0f,
+                            .maxDepth = 1.0f,
+                        }); !r) { return r; }
+                        gfxCommands.setScissor(renderArea);
+                        if (auto r = hybridRasterizer_->drawUnconditionalResolve(gfxCommands); !r) { return r; }
+                    }
+                    {
+                        auto hwProfile = context.profileScope(gfxCommands, "Hardware raster");
+                        gfxCommands.beginDebugLabel({.name = "Hybrid raster: stream hardware clusters"});
+                        if (auto r = gfxCommands.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !r) { return r; }
+                        if (auto r = gfxCommands.bindExecution(streamVisibilityPipeline_->execution(), &push, sizeof(push)); !r) { return r; }
+                        if (auto r = (hybridRasterizer_->clusterArguments()).slice({0, 12}).and_then([&](const auto& bufferSlice) { return gfxCommands.drawMeshTasksIndirect(bufferSlice); }); !r) { return r; }
+                        gfxCommands.endDebugLabel();
+                        gfxCommands.endRendering();
+                    }
+                    return {};
+                };
+                if (overlapTlas) {
+                    // Overlap Async TLAS build against ROP/mesh-shader Merge + HW raster
+                    // (after SW raster & Voxel DDA complete) to avoid SM contention on SW raster.
+                    result = context.parallelCompute(
+                        [&](CommandBuffer& buildCommands) {
+                            auto profile = context.profileScope(buildCommands, "Async TLAS build");
+                            return streamRuntime_->cmdBuildTopLevelAccelerationStructure(buildCommands);
+                        },
+                        recordSinglePassMergeHw);
+                    if (!result) { return result; }
+                } else {
+                    if (auto r = recordSinglePassMergeHw(postCommands); !r) { return r; }
+                }
+            } else {
+                auto mergeProfile = context.profileScope(postCommands, "Raster merge");
+                context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyRaster" : "AfterStreamLateRaster");
+                result = hybridRasterEnabled() ? hybridRasterizer_->resolve(postCommands, visibilityTexture, visibility, depthTexture, depth, prebin) : Result<>{};
+                context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyResolve" : "AfterStreamLateResolve");
+                if (!result) { return result; }
+            }
         }
         if (oitAlphaBlendEnabled() && streamOitPipeline_ != nullptr && streamOitHeadHandle_.valid() && streamOitNodesHandle_.valid()) {
             CommandBuffer& oitCommands = context.commandBuffer();
@@ -4447,6 +4595,17 @@ private:
         if (!result) { return result; }
         if (input.freezeChanged) { invalidateHzbHistory(); }
         if (input.hasView && input.view.frame[1] == 0) { invalidateHzbHistory(); }
+        const auto sameCameraPose = [](const ViewCameraConstants& a, const ViewCameraConstants& b) {
+            return std::memcmp(a.eye, b.eye, 3u * sizeof(float)) == 0 &&
+                std::memcmp(a.center, b.center, 3u * sizeof(float)) == 0 &&
+                std::memcmp(a.upProjection, b.upProjection, sizeof(a.upProjection)) == 0 &&
+                std::memcmp(a.viewport, b.viewport, sizeof(a.viewport)) == 0 &&
+                std::memcmp(a.clipOrtho, b.clipOrtho, sizeof(a.clipOrtho)) == 0;
+        };
+        previousCullingCameraUnchanged_ = previousCameraValid_ && !input.freezeChanged &&
+            !(input.hasView && input.view.frame[1] == 0) &&
+            sameCameraPose(previousParams_.culling, camera.params.culling) &&
+            sameCameraPose(previousParams_.render, camera.params.render);
         previousParams_ = camera.params;
         previousCameraValid_ = true;
         frozenCullingCamera_ = camera.frozen;
@@ -4612,6 +4771,12 @@ private:
     bool hzbValid_ = false;
     bool adaptivePatchPrevHzbPopulated_ = false;
     bool previousCameraValid_ = false;
+    bool previousCullingCameraUnchanged_ = false;
+    bool materialChangedThisFrame_ = false;
+    bool debugColorCleared_ = false;
+    const Texture* clearedDebugColorTexture_ = nullptr;
+    uint32_t clearedDebugColorWidth_ = 0;
+    uint32_t clearedDebugColorHeight_ = 0;
     std::shared_ptr<bool> cullingTargetsInitialized_ = std::make_shared<bool>(false);
     bool freezeCullingCamera_ = false;
     bool frozenCullingCameraValid_ = false;

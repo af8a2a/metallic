@@ -48,7 +48,8 @@ Result<> MeshletStreamRuntime::beginUploadBatch(
         clasPageTableHandle_, blasHeaderHandle_, instanceBlasHandle_, blasBuildInfoHandle_,
         rtRepresentationHandle_, rtRepresentationGroupHandle_, rtRepresentationHeaderHandle_,
         rtRepresentationStateHandle_, rtRepresentationMetadataHandle_, rtRepresentationCacheHandle_,
-        blasClusterReferenceHandle_, fallbackBlasAddressHandle_, dynamicBlasAddressHandle_, tlasInstanceHandle_}) {
+        blasClusterReferenceHandle_, fallbackBlasAddressHandle_, dynamicBlasAddressHandle_, tlasInstanceHandle_,
+        rtIndirectArgsHandle_}) {
         if (lease.valid()) {
             auto retained = registry_->retain(commandBuffer, lease);
             if (!retained) { return retained; }
@@ -115,6 +116,34 @@ Result<> MeshletStreamRuntime::beginUploadBatch(
         swapUpload(frameUploads_[currentUploadSlot_]);
         swapUpload(nextUpload);
         currentUploadSlot_ = uploadSlot;
+    }
+    currentSlotRasterBindingsValid_ = false;
+    if (hasValidRasterBindings_ && rasterBindingsBuffer_ != nullptr && rasterInstanceCandidatesBuffer_ != nullptr) {
+        MeshletStreamGPURasterBindings carried = lastValidRasterBindings_;
+        if (frame.width != 0u && frame.height != 0u &&
+            (frame.width != lastRasterWidth_ || frame.height != lastRasterHeight_)) {
+            carried.hzbValid = 0u;
+            carried.hzbMipCount = 0u;
+            carried.hzbBuffer0 = UINT32_MAX;
+            carried.hzbBuffer1 = UINT32_MAX;
+        }
+        carried.visibleClusterBuffer = visibleClusterHandle_.shaderIndex();
+        carried.candidateInstanceIdsBuffer = rasterInstanceCandidatesHandle_.shaderIndex();
+        carried.candidateInstanceCount = rasterInstanceCandidateCount();
+        if (carried.viewConstantsBuffer == UINT32_MAX && fallbackViewConstantsHandle_.valid()) {
+            carried.viewConstantsBuffer = fallbackViewConstantsHandle_.shaderIndex();
+        }
+        if (!rasterInstanceCandidates_.empty()) {
+            if (auto candResult = updateHostBuffer(*rasterInstanceCandidatesBuffer_,
+                    rasterInstanceCandidates_.data(),
+                    rasterInstanceCandidates_.size() * sizeof(uint32_t)); !candResult) {
+                return candResult;
+            }
+        }
+        if (auto rbResult = updateHostBuffer(*rasterBindingsBuffer_, &carried, sizeof(carried)); !rbResult) {
+            return rbResult;
+        }
+        currentSlotRasterBindingsValid_ = true;
     }
     nextUpload.completion = metallic::render::RenderFrameContext::from(commandBuffer) ? metallic::render::RenderFrameContext::from(commandBuffer)->completion() : GPUCompletionPoint{};
     residency_.trackGeometryUse(nextUpload.completion);
@@ -261,6 +290,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     const bool pageTablePatched = pageTableMutationSerial_ != mutationBeforePatches;
     if (pageTablePatched && quiescentCutState_) {
         quiescentCutState_->valid = false;
+        quiescentCutState_->stableFrames = 0;
     }
 
     result = updateParamsBuffer(frame);
@@ -279,9 +309,23 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         (previousFrameParams_.flags & kMeshletStreamParamEnableGpuLodSelection) != 0u ? 1u : 0u;
     currentSignature.selectedLodLevel = previousFrameParams_.selectedLodLevel;
     currentSignature.cullingFlags = lastRasterCullingFlags_;
+    currentSignature.hzbValid = lastRasterHzbValid_;
+    currentSignature.rtLodPolicyRevision = rtLodPolicyRevision_;
     currentSignature.sceneTransformRevision = sceneTransformRevision_;
     currentSignature.sceneVisibilityRevision = sceneVisibilityRevision_;
     currentSignature.pageTableMutationSerial = pageTableMutationSerial_;
+    const MeshletStreamCLASPoolStats clasStats = clasPool_ ? clasPool_->stats() : MeshletStreamCLASPoolStats{};
+    currentSignature.clasPublicationRevision = clasStats.publicationRevision;
+    currentSignature.clasBuiltPageCount = clasStats.builtPageCount;
+    currentSignature.clasRetiringPageCount = clasStats.retiringPageCount;
+    currentSignature.clasTrackedPageCount = clasStats.trackedPageCount;
+    currentSignature.streamAssemblyRevision = streamAssemblyRevision_;
+    currentSignature.streamVoxelRevision = streamVoxelRevision_;
+    currentSignature.shadingStateRevision = shadingStateRevision_;
+    currentSignature.sceneMaterialRevision = sceneMaterialRevision_;
+    currentSignature.instanceMetaContentRevision = instanceMetaContentRevision_;
+    currentSignature.gpuSceneInstanceHandle =
+        gpuSceneInstanceHandle_.valid() ? gpuSceneInstanceHandle_.shaderIndex() : UINT32_MAX;
 
     const auto residencySnapshot = residency_.stats(false);
     const bool residencyQuiescent =
@@ -294,10 +338,29 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         residencySnapshot.pendingPatchCount == 0 &&
         residencySnapshot.frameScheduledUnloadCount == 0 &&
         residencySnapshot.frameCompletedUnloadCount == 0;
+    const bool hasAnimatedAssemblies = streamAssemblyView_.valid() && streamAssemblyView_.skinBoneCount != 0u;
+    const bool fallbacksReady = !clusterRtxEnabled_ ||
+        std::all_of(fallbackBlasPrimitives_.begin(), fallbackBlasPrimitives_.end(),
+            [](const auto& fallback) { return fallback.recorded(); });
+    const bool rtConverged = !clusterRtxEnabled_ ||
+        (tlasBuilt_ &&
+         *blasCacheInitialized_ &&
+         fallbacksReady &&
+         clasStats.retiringPageCount == 0u &&
+         !tessellation_ &&
+         !clasSkinning_ &&
+         !hasDynamicGeometry_ &&
+         !pendingDynamicBlasRebuild_ &&
+         !pendingDynamicFallbackBlasRebuild_ &&
+         recentBlasHeader_.blasBuildCount == 0u &&
+         recentBlasHeader_.dirtyInstances == 0u &&
+         recentBlasHeader_.semanticChangeCount == 0u &&
+         recentBlasHeader_.missingClasInstances == 0u &&
+         recentBlasHeader_.storageRejected == 0u &&
+         quiescentCutState_ &&
+         quiescentCutState_->stableFrames >= 2u);
     const bool canReuseQuiescentCut =
-        !clusterRtxEnabled_ &&
-        !streamAssemblyView_.valid() &&
-        !streamVoxelView_.hasDefinitions() &&
+        !hasAnimatedAssemblies &&
         !lodTransitionTelemetry_ &&
         !frame.benchmarkDemandTraversal &&
         !frame.frontierTailDiagnostics &&
@@ -309,7 +372,9 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         currentFrameUploadCount_ == 0 &&
         currentFrameOrderedUploadCount_ == 0 &&
         pendingClasPages_.empty() &&
+        pendingDynamicClasPages_.empty() &&
         residencyQuiescent &&
+        rtConverged &&
         quiescentCutState_ &&
         quiescentCutState_->valid &&
         quiescentCutState_->signature == currentSignature &&
@@ -321,6 +386,12 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     if (canReuseQuiescentCut) {
         currentFrameQuiescentCutReused_ = true;
         residency_.refreshQuiescentDemand(frameIndex_);
+        if (auto* recording = RenderFrameContext::from(commandBuffer)) {
+            if (assemblyExpander_) { recording->retain(assemblyExpander_); }
+            if (assemblyRayShadow_) { recording->retain(assemblyRayShadow_); }
+            if (voxelRasterizer_) { recording->retain(voxelRasterizer_); }
+            if (voxelRayTracing_) { recording->retain(voxelRayTracing_); }
+        }
         return transitionPageBufferForTraversal(commandBuffer);
     }
 
@@ -341,22 +412,23 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         return result;
     }
     if (quiescentCutState_) {
-        if (streamAssemblyView_.valid()) {
-            // Active-group buffer now contains GPU-expanded Nanite Assembly parts;
-            // invalidate any prior quiescent cut so clearing assemblies rebuilds cleanly.
+        if (hasAnimatedAssemblies) {
             quiescentCutState_->valid = false;
+            quiescentCutState_->stableFrames = 0;
         } else {
             const bool signatureChanged = !quiescentCutState_->valid || quiescentCutState_->signature != currentSignature;
-            if (signatureChanged) {
+            const uint32_t nextStableFrames = signatureChanged ? 1u : std::min(quiescentCutState_->stableFrames + 1u, 4u);
+            if (signatureChanged || quiescentCutState_->stableFrames < 2u) {
                 const uint64_t builtFrame = frameIndex_;
                 auto state = quiescentCutState_;
                 auto commit = std::make_shared<SubmissionTransaction>(
-                    [state, currentSignature, builtFrame]() {
+                    [state, currentSignature, builtFrame, nextStableFrames]() {
                         state->signature = currentSignature;
                         state->builtFrame = builtFrame;
+                        state->stableFrames = nextStableFrames;
                         state->valid = true;
                     },
-                    [state]() { state->valid = false; });
+                    [state]() { state->valid = false; state->stableFrames = 0; });
                 if (auto added = commandBuffer.addSubmissionTransaction(std::move(commit)); !added) { return added; }
             }
         }
@@ -511,6 +583,8 @@ void MeshletStreamRuntime::setStreamAssemblyView(const StreamAssemblyBindingView
     streamAssemblyView_ = view;
     if (changed) {
         ++streamAssemblyRevision_;
+        if (quiescentCutState_) { quiescentCutState_->valid = false; quiescentCutState_->stableFrames = 0; }
+        if (assemblyRayShadowCache_) { assemblyRayShadowCache_->expandedValid = false; assemblyRayShadowCache_->tlasValid = false; }
     }
     if (view.valid() && view.slotCount > 0u && device_ != nullptr && registry_ != nullptr) {
         std::string log;
@@ -631,6 +705,8 @@ Result<> MeshletStreamRuntime::ensureTlasCapacity(uint32_t requiredInstances)
     tlasInstanceBufferState_ = ResourceState::Undefined;
     tlasInstanceCapacity_ = nextCap;
     tlasBuilt_ = false;
+    if (assemblyRayShadowCache_) { assemblyRayShadowCache_->tlasValid = false; }
+    *compactTlasVisRevision_ = UINT64_MAX;
     return {};
 }
 
@@ -703,6 +779,7 @@ void MeshletStreamRuntime::setStreamVoxelView(const StreamVoxelBindingView& view
         ++streamVoxelRevision_;
         if (quiescentCutState_) {
             quiescentCutState_->valid = false;
+            quiescentCutState_->stableFrames = 0;
         }
         if (clusterRtxEnabled_) {
             topLevelBuildPending_ = true;
@@ -718,7 +795,7 @@ Result<> MeshletStreamRuntime::ensureVoxelRasterizer()
     }
     std::string initLog;
     auto rasterizer = std::make_shared<StreamVoxelRasterizer>();
-    if (auto r = rasterizer->initialize(*device_, registry_, 1048576u, 32768u, initLog); !r) {
+    if (auto r = rasterizer->initialize(*device_, registry_, 2097152u, 32768u, initLog); !r) {
         spdlog::error("[MeshletStreamRuntime] StreamVoxelRasterizer initialize failed: {}", initLog);
         return r;
     }
@@ -924,11 +1001,6 @@ Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
     if (streamVoxelView_.hasDefinitions()) {
         if (auto r = ensureVoxelRasterizer(); !r) { return r; }
         if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(voxelRasterizer_); }
-        std::string resetLog;
-        if (auto r = voxelRasterizer_->recordResetAssemblyProxies(commands, resetLog); !r) {
-            spdlog::error("[MeshletStreamRuntime] Voxel proxy counter reset failed: {}", resetLog);
-            return r;
-        }
         voxelDynamicInstancesHandle = voxelRasterizer_->dynamicInstancesHandle();
         voxelStatsHandle = voxelRasterizer_->statsHandle();
         voxelDynamicInstanceCapacity = voxelRasterizer_->dynamicInstanceCapacity();
@@ -955,9 +1027,51 @@ Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
         .voxelDynamicInstanceCapacity = voxelDynamicInstanceCapacity,
         .voxelClusters = streamVoxelView_.hasDefinitions() ? streamVoxelView_.clusters : nullptr,
         .voxelClusterCount = streamVoxelView_.hasDefinitions() ? streamVoxelView_.clusterCount : 0u,
+        .rasterBindingsHandle = (currentSlotRasterBindingsValid_ && lastValidRasterBindings_.hzbMipCount > 0u)
+            ? rasterBindingsHandle_.shaderIndex()
+            : UINT32_MAX,
         .assembly = streamAssemblyView_,
     }, log);
     if (!result) { spdlog::error("[MeshletStreamRuntime] Assembly expand failed: {}", log); }
+    return result;
+}
+
+Result<> MeshletStreamRuntime::cmdExpandAssembliesLate(CommandBuffer& commands, bool publishDrawIndirect)
+{
+    if (!ready() || !streamAssemblyView_.valid() || !assemblyExpander_ ||
+        !currentSlotRasterBindingsValid_ || currentFrameQuiescentCutReused_) {
+        return {};
+    }
+    if (auto* recording = RenderFrameContext::from(commands)) {
+        recording->retain(assemblyExpander_);
+        if (voxelRasterizer_) { recording->retain(voxelRasterizer_); }
+    }
+    std::string log;
+    auto result = assemblyExpander_->recordLateRecovery(commands, {
+        .activeGroups = activeGroupBuffer_.get(),
+        .activeHeader = activeHeaderBuffer_.get(),
+        .drawIndirect = drawIndirectBuffer_.get(),
+        .primitives = primitiveBuffer_.get(),
+        .groups = groupBuffer_.get(),
+        .pageTable = pageTableBuffer_.get(),
+        .params = paramsBuffer_.get(),
+        .activeGroupsHandle = activeGroupHandle_.shaderIndex(),
+        .activeHeaderHandle = activeHeaderHandle_.shaderIndex(),
+        .drawIndirectHandle = drawIndirectHandle_.shaderIndex(),
+        .primitivesHandle = primitiveHandle_.shaderIndex(),
+        .groupsHandle = groupHandle_.shaderIndex(),
+        .pageTableHandle = pageTableHandle_.shaderIndex(),
+        .paramsHandle = paramsHandle_.shaderIndex(),
+        .pageRequestsHandle = requestHandle_.valid() ? requestHandle_.shaderIndex() : UINT32_MAX,
+        .voxelDynamicInstancesHandle = voxelRasterizer_ ? voxelRasterizer_->dynamicInstancesHandle() : UINT32_MAX,
+        .voxelStatsHandle = voxelRasterizer_ ? voxelRasterizer_->statsHandle() : UINT32_MAX,
+        .voxelDynamicInstanceCapacity = voxelRasterizer_ ? voxelRasterizer_->dynamicInstanceCapacity() : 0u,
+        .voxelClusters = streamVoxelView_.hasDefinitions() ? streamVoxelView_.clusters : nullptr,
+        .voxelClusterCount = streamVoxelView_.hasDefinitions() ? streamVoxelView_.clusterCount : 0u,
+        .rasterBindingsHandle = rasterBindingsHandle_.shaderIndex(),
+        .assembly = streamAssemblyView_,
+    }, publishDrawIndirect, log);
+    if (!result) { spdlog::error("[MeshletStreamRuntime] Assembly late recovery failed: {}", log); }
     return result;
 }
 
@@ -1025,8 +1139,54 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
     }
     if (result && streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr &&
         streamAssemblyView_.slotCount > 0u) {
-        result = cmdBuildAssemblyExpandedInstances(commands);
-        if (result) { result = cmdEmitAssemblyTlasInstances(commands); }
+        const uint32_t gpuSceneHandle = gpuSceneInstanceHandle_.valid() ? gpuSceneInstanceHandle_.shaderIndex() : UINT32_MAX;
+        const bool animatedAsm = streamAssemblyView_.skinBoneCount != 0u;
+        const bool expandedHit = !animatedAsm && assemblyRayShadow_ && assemblyRayShadowCache_ &&
+            assemblyRayShadowCache_->expandedValid &&
+            assemblyRayShadowCache_->assemblyRevision == streamAssemblyRevision_ &&
+            assemblyRayShadowCache_->shadingRevision == shadingStateRevision_ &&
+            assemblyRayShadowCache_->slotCount == streamAssemblyView_.slotCount;
+        const bool tlasEmitHit = expandedHit && tlasBuilt_ &&
+            assemblyRayShadowCache_->tlasValid &&
+            assemblyRayShadowCache_->materialRevision == sceneMaterialRevision_ &&
+            assemblyRayShadowCache_->contentRevision == instanceMetaContentRevision_ &&
+            assemblyRayShadowCache_->tlasBuffer == tlasInstanceBuffer_.get() &&
+            assemblyRayShadowCache_->tlasCapacity == tlasInstanceCapacity_ &&
+            assemblyRayShadowCache_->gpuSceneHandle == gpuSceneHandle;
+        if (tlasEmitHit) {
+            if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(assemblyRayShadow_); }
+        } else {
+            if (!expandedHit) {
+                result = cmdBuildAssemblyExpandedInstances(commands);
+            } else if (auto* recording = RenderFrameContext::from(commands)) {
+                recording->retain(assemblyRayShadow_);
+            }
+            if (result) { result = cmdEmitAssemblyTlasInstances(commands); }
+            if (result && !animatedAsm && assemblyRayShadowCache_) {
+                auto cache = assemblyRayShadowCache_;
+                const uint64_t asmRev = streamAssemblyRevision_;
+                const uint64_t shadeRev = shadingStateRevision_;
+                const uint64_t matRev = sceneMaterialRevision_;
+                const uint64_t contentRev = instanceMetaContentRevision_;
+                const uint32_t slots = streamAssemblyView_.slotCount;
+                const uint32_t cap = tlasInstanceCapacity_;
+                const Buffer* tlasBuf = tlasInstanceBuffer_.get();
+                result = commands.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+                    [cache, asmRev, shadeRev, matRev, contentRev, slots, cap, tlasBuf, gpuSceneHandle]() {
+                        cache->expandedValid = true;
+                        cache->tlasValid = true;
+                        cache->assemblyRevision = asmRev;
+                        cache->shadingRevision = shadeRev;
+                        cache->materialRevision = matRev;
+                        cache->contentRevision = contentRev;
+                        cache->slotCount = slots;
+                        cache->tlasCapacity = cap;
+                        cache->tlasBuffer = tlasBuf;
+                        cache->gpuSceneHandle = gpuSceneHandle;
+                    },
+                    [cache]() { cache->expandedValid = false; cache->tlasValid = false; }));
+            }
+        }
     }
     if (result && (voxelRayTracing_ != nullptr || streamVoxelView_.valid() ||
         (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() && voxelRasterizer_ != nullptr))) {
@@ -1209,6 +1369,48 @@ Result<> MeshletStreamRuntime::cmdEndFrame(CommandBuffer& commandBuffer, Request
         return makeError(Error::InvalidArgument);
     }
     if (currentFrameQuiescentCutReused_) {
+        if (auto* frame = RenderFrameContext::from(commandBuffer); frame != nullptr && !requestReadbacks_.empty()) {
+            RequestReadback* slot = nullptr;
+            for (auto& candidate : requestReadbacks_) {
+                if (!candidate.submission || candidate.submission->cancelled() ||
+                    (candidate.submission->resolved() && candidate.completion.isSubmitted() && candidate.completion.isComplete())) {
+                    if (!slot || candidate.frame < slot->frame) { slot = &candidate; }
+                }
+            }
+            if (slot != nullptr && slot->buffer != nullptr) {
+                if (void* mapped = slot->buffer->map()) {
+                    const uint64_t totalBytes = slot->buffer->desc().size;
+                    const uint64_t blasHeaderOffset = totalBytes - sizeof(MeshletStreamGPUBLASHeader);
+                    const uint64_t demandBytes = kMeshletStreamDemandStatsWords * sizeof(uint32_t);
+                    const uint64_t demandOffset = blasHeaderOffset - demandBytes;
+                    const uint64_t allocatorOffset = demandOffset - sizeof(recentBlasAllocatorState_);
+                    StreamRequestBufferHeader header{};
+                    header.maxLoadRequests = maxGpuPageRequests_;
+                    header.maxUnloadRequests = maxGpuPageUnloadRequests_;
+                    header.frameIndex = frameIndex_;
+                    std::memcpy(mapped, &header, sizeof(header));
+                    if (distributedPageDemand_ || lodTransitionTelemetry_) {
+                        std::memcpy(static_cast<uint8_t*>(mapped) + demandOffset,
+                            recentDemandStats_.data(), demandBytes);
+                    }
+                    if (clusterRtxEnabled_) {
+                        std::memcpy(static_cast<uint8_t*>(mapped) + blasHeaderOffset,
+                            &recentBlasHeader_, sizeof(MeshletStreamGPUBLASHeader));
+                        if (gpuBlasAllocator_) {
+                            std::memcpy(static_cast<uint8_t*>(mapped) + allocatorOffset,
+                                recentBlasAllocatorState_.data(), sizeof(recentBlasAllocatorState_));
+                        }
+                    }
+                    slot->buffer->flush({0, totalBytes});
+                    slot->buffer->unmap();
+                    auto transaction = std::make_shared<SubmissionTransaction>(nullptr, nullptr);
+                    if (auto added = commandBuffer.addSubmissionTransaction(transaction); !added) { return added; }
+                    slot->submission = std::move(transaction);
+                    slot->completion = frame->completion();
+                    slot->frame = frameIndex_;
+                }
+            }
+        }
         return {};
     }
 
@@ -1280,6 +1482,20 @@ MeshletStreamUserPush MeshletStreamRuntime::userPush() const
     };
 }
 
+void MeshletStreamRuntime::setSceneMaterialRevision(uint64_t revision)
+{
+    if (revision != sceneMaterialRevision_) {
+        sceneMaterialRevision_ = revision;
+        if (quiescentCutState_) {
+            quiescentCutState_->valid = false;
+            quiescentCutState_->stableFrames = 0;
+        }
+        if (assemblyRayShadowCache_) {
+            assemblyRayShadowCache_->tlasValid = false;
+        }
+    }
+}
+
 Result<> MeshletStreamRuntime::updateRasterBindings(
     const MeshletStreamGPURasterBindings& bindings)
 {
@@ -1292,6 +1508,7 @@ Result<> MeshletStreamRuntime::updateRasterBindings(
     }
     lastRasterCullingFlags_ = resolved.cullingFlags;
     lastRasterDisplacementBound_ = resolved.displacementBound;
+    lastRasterHzbValid_ = resolved.hzbValid;
     resolved.visibleClusterBuffer = visibleClusterHandle_.shaderIndex();
     // Candidate IDs share the completion-tracked upload slot with these bindings.
     // Global and Stream instance indices stay stable when scene visibility changes.
@@ -1299,6 +1516,13 @@ Result<> MeshletStreamRuntime::updateRasterBindings(
     resolved.candidateInstanceCount = rasterInstanceCandidateCount();
     if (resolved.viewConstantsBuffer == UINT32_MAX && fallbackViewConstantsHandle_.valid()) {
         resolved.viewConstantsBuffer = fallbackViewConstantsHandle_.shaderIndex();
+    }
+    if (resolved.width > 0u && resolved.height > 0u) {
+        lastValidRasterBindings_ = resolved;
+        lastRasterWidth_ = resolved.width;
+        lastRasterHeight_ = resolved.height;
+        hasValidRasterBindings_ = true;
+        currentSlotRasterBindingsValid_ = true;
     }
     if (!rasterInstanceCandidates_.empty()) {
         auto result = updateHostBuffer(*rasterInstanceCandidatesBuffer_,
@@ -1465,7 +1689,32 @@ Result<> MeshletStreamRuntime::cmdPrepareShadowGeometry(CommandBuffer& commandBu
     if (auto result = transitionBuffer(commandBuffer, *pageTableBuffer_, pageTableState_, ResourceState::ShaderRead);
         !result) { return result; }
     if (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr && streamAssemblyView_.slotCount > 0u) {
-        return cmdBuildAssemblyExpandedInstances(commandBuffer);
+        const bool animatedAsm = streamAssemblyView_.skinBoneCount != 0u;
+        const bool expandedHit = !animatedAsm && assemblyRayShadow_ && assemblyRayShadowCache_ &&
+            assemblyRayShadowCache_->expandedValid &&
+            assemblyRayShadowCache_->assemblyRevision == streamAssemblyRevision_ &&
+            assemblyRayShadowCache_->shadingRevision == shadingStateRevision_ &&
+            assemblyRayShadowCache_->slotCount == streamAssemblyView_.slotCount;
+        if (expandedHit) {
+            frame->retain(assemblyRayShadow_);
+            return {};
+        }
+        auto built = cmdBuildAssemblyExpandedInstances(commandBuffer);
+        if (built && !animatedAsm && assemblyRayShadowCache_) {
+            auto cache = assemblyRayShadowCache_;
+            const uint64_t asmRev = streamAssemblyRevision_;
+            const uint64_t shadeRev = shadingStateRevision_;
+            const uint32_t slots = streamAssemblyView_.slotCount;
+            built = commandBuffer.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+                [cache, asmRev, shadeRev, slots]() {
+                    cache->expandedValid = true;
+                    cache->assemblyRevision = asmRev;
+                    cache->shadingRevision = shadeRev;
+                    cache->slotCount = slots;
+                },
+                [cache]() { cache->expandedValid = false; cache->tlasValid = false; }));
+        }
+        return built;
     }
     return {};
 }
@@ -2004,7 +2253,11 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
         .orthoHeight = params.culling.clipOrtho[2], .orthographic = frame.camera.orthographic};
     prefetchForecast_ = prefetchPredictor_.update(forecastCamera, deltaSeconds,
         residency_.recentDemandLatency(now), !frame.enableGpuLodSelection, forecastConfig);
-    currentFramePrefetch_ = prefetchPages_ && frame.enableGpuLodSelection && residency_.availablePrefetchRequests() != 0 &&
+    const bool allPagesResident =
+        residency_.stats(false).residentPageCount >= asset_.pageCount() &&
+        (regionCount_ == 0 || wantedRegions_ == publishedRegions_);
+    currentFramePrefetch_ = prefetchPages_ && frame.enableGpuLodSelection && !allPagesResident &&
+        residency_.availablePrefetchRequests() != 0 &&
         (moved || recentGpuRequestCount_ != 0) &&
         residency_.canPrefetchPage(minPrefetchPageBytes_);
     params.prefetchParams[0] = 1.0625f;
@@ -2103,7 +2356,18 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
     };
     if (auto commandResult = transitionMutableBuffers(PipelineStageBits::ComputeShader); !commandResult) { return commandResult; }
     bool dispatchedPhase = false;
-    const auto dispatchPhase = [&](uint32_t phase, uint32_t threadCount) {
+    const bool useCompactTraversal =
+        currentSlotRasterBindingsValid_ &&
+        rasterInstanceCandidates_.size() < asset_.instanceCount() &&
+        !currentFramePersistentFrontierQueue_ &&
+        !initializeState &&
+        *compactTraversalVisRevision_ == sceneVisibilityRevision_ &&
+        !rasterSnapshotFrozen_ &&
+        !sourceResidencyFrozen_;
+    const uint32_t instanceDispatchCount = useCompactTraversal
+        ? rasterInstanceCandidateCount()
+        : asset_.instanceCount();
+    const auto dispatchPhase = [&](uint32_t phase, uint32_t threadCount, bool compactCandidates = false) {
         if (dispatchedPhase) {
             if (auto commandResult = recordMemoryBarrier(commandBuffer,
                 {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
@@ -2111,6 +2375,7 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
                 !commandResult) { return commandResult; }
         }
         push.activeBuildPhase = phase;
+        push.traversalPhase = compactCandidates ? 1u : 0u;
         Result<> result = activeBuildPass_->dispatch(
             commandBuffer, *registry_->heap(), push, threadCount,
             *activeGroupBuffer_, activeGroupBufferState_,
@@ -2152,7 +2417,7 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
         result = dispatchPhase(kMeshletStreamActiveBuildDemandResetPhase,
             static_cast<uint32_t>(demandBuffer_->desc().size / sizeof(uint32_t)));
         if (!result) { return result; }
-        result = dispatchPhase(kMeshletStreamActiveBuildClearPhase, asset_.instanceCount());
+        result = dispatchPhase(kMeshletStreamActiveBuildClearPhase, instanceDispatchCount, useCompactTraversal);
         if (!result) { return result; }
     }
     if (checkpoint) { checkpoint("AfterStreamStateClear"); }
@@ -2194,7 +2459,8 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
             // Keep the original combined frontier for ordered demand and capacity
             // fallback; splitting its clear/mask without distributed work adds cost.
             if (phase != kMeshletStreamActiveBuildMaskPhase || currentFrameDistributedDemand_) {
-                result = dispatchPhase(phase, perInstance ? asset_.instanceCount() : 1u);
+                result = dispatchPhase(phase, perInstance ? instanceDispatchCount : 1u,
+                    perInstance && useCompactTraversal);
                 if (!result) { return result; }
             }
             if (checkpoint) {
@@ -2205,10 +2471,19 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
             }
         }
     }
+    if (!useCompactTraversal && currentSlotRasterBindingsValid_ && !rasterSnapshotFrozen_ && !sourceResidencyFrozen_ &&
+        !currentFramePersistentFrontierQueue_) {
+        const uint64_t visRev = sceneVisibilityRevision_;
+        if (auto added = commandBuffer.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+                [rev = compactTraversalVisRevision_, visRev]() { *rev = visRev; }, nullptr)); !added) {
+            return added;
+        }
+    }
     if (currentFramePrefetch_) {
-        const auto result = dispatchPhase(kMeshletStreamActiveBuildPrefetchPhase, asset_.instanceCount());
+        const auto result = dispatchPhase(kMeshletStreamActiveBuildPrefetchPhase, instanceDispatchCount, useCompactTraversal);
         if (!result) { return result; }
     }
+    if (checkpoint) { checkpoint("BeforeAssemblyExpand"); }
     if (streamAssemblyView_.valid()) {
         if (auto asmResult = cmdExpandAssemblies(commandBuffer); !asmResult) { return asmResult; }
         dispatchedPhase = true;
@@ -2230,30 +2505,42 @@ Result<> MeshletStreamRuntime::dispatchBlasPhase(CommandBuffer& commandBuffer, u
     MeshletStreamUserPush push = userPush();
     push.activeBuildPhase = phase;
     push.traversalPhase = (*blasCacheInitialized_ ? 0u : 1u) | (publicationWrapped ? 2u : 0u);
+    if (rtIndirectArgsHandle_.valid()) {
+        push.hybridQueueBuffer = rtIndirectArgsHandle_.shaderIndex();
+    }
+    const bool compactRtPhase =
+        (phase == 21u || phase == 23u || phase == 24u || phase == 29u) &&
+        currentSlotRasterBindingsValid_ &&
+        rasterInstanceCandidates_.size() < asset_.instanceCount() &&
+        *blasCacheInitialized_ &&
+        *compactRtVisRevision_ == sceneVisibilityRevision_ &&
+        !sourceResidencyFrozen_;
+    if (compactRtPhase) {
+        push.traversalPhase |= 4u;
+        threadCount = rasterInstanceCandidateCount();
+    }
     if (phase == 36u || phase == 37u) { push.traversalPhase = sortParameters; }
-    const auto transitionRT = [&](bool force) -> Result<> {
-        for (auto [buffer, state] : {
-                 std::pair{rtRepresentationBuffer_.get(), &rtRepresentationBufferState_},
-                 std::pair{rtRepresentationGroupBuffer_.get(), &rtRepresentationGroupBufferState_},
-                 std::pair{rtRepresentationHeaderBuffer_.get(), &rtRepresentationHeaderBufferState_},
-                 std::pair{rtRepresentationStateBuffer_.get(), &rtRepresentationStateBufferState_},
-                 std::pair{rtRepresentationCacheBuffer_.get(), &rtRepresentationCacheBufferState_}}) {
-            if (auto result = transitionBuffer(commandBuffer, *buffer, *state, ResourceState::General, force); !result) {
-                return result;
-            }
-        }
-        return {};
-    };
-    if (auto result = transitionRT(false); !result) { return result; }
-    auto result = blasInputPass_->dispatch(
+    const std::array<BufferTransitionRef, 5> rtRefs{{
+        {rtRepresentationBuffer_.get(), &rtRepresentationBufferState_},
+        {rtRepresentationGroupBuffer_.get(), &rtRepresentationGroupBufferState_},
+        {rtRepresentationHeaderBuffer_.get(), &rtRepresentationHeaderBufferState_},
+        {rtRepresentationStateBuffer_.get(), &rtRepresentationStateBufferState_},
+        {rtRepresentationCacheBuffer_.get(), &rtRepresentationCacheBufferState_},
+    }};
+    if (auto result = transitionBuffers(commandBuffer, rtRefs, ResourceState::General, false,
+            PipelineStageBits::ComputeShader); !result) { return result; }
+    const bool indirect = (threadCount & 0x80000000u) != 0u && rtIndirectArgsBuffer_ != nullptr;
+    Buffer& headerArgBuffer = indirect ? *rtIndirectArgsBuffer_ : *activeHeaderBuffer_;
+    ResourceState& headerArgState = indirect ? rtIndirectArgsBufferState_ : activeHeaderBufferState_;
+    return blasInputPass_->dispatch(
         commandBuffer,
         *registry_->heap(),
         push,
         threadCount,
         *activeGroupBuffer_,
         activeGroupBufferState_,
-        *activeHeaderBuffer_,
-        activeHeaderBufferState_,
+        headerArgBuffer,
+        headerArgState,
         *blasHeaderBuffer_,
         blasHeaderBufferState_,
         *instanceBlasBuffer_,
@@ -2262,9 +2549,7 @@ Result<> MeshletStreamRuntime::dispatchBlasPhase(CommandBuffer& commandBuffer, u
         blasBuildInfoBufferState_,
         *blasClusterReferenceBuffer_,
         blasClusterReferenceBufferState_,
-        phase == 22u || phase == 25u || phase == 27u);
-    if (result) { result = transitionRT(true); }
-    return result;
+        !indirect && (phase == 22u || phase == 25u || phase == 27u));
 }
 
 Result<> MeshletStreamRuntime::buildBlasInputs(CommandBuffer& commandBuffer, const TraversalCheckpoint& checkpoint)
@@ -2280,6 +2565,25 @@ Result<> MeshletStreamRuntime::buildBlasInputs(CommandBuffer& commandBuffer, con
         return makeError(Error::InvalidArgument);
     }
 
+    if (!rtIndirectArgsBuffer_ && device_ != nullptr) {
+        std::string indirectLog;
+        auto r = createNamedBuffer(*device_, BufferDesc{
+            .size = 48u,
+            .structureStride = sizeof(uint32_t),
+            .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        }, rtIndirectArgsBuffer_, indirectLog, "MeshletStreamRuntime RT indirect args");
+        if (!r) { return r; }
+        r = allocateAndWriteBuffer(*registry_, *rtIndirectArgsBuffer_, rtIndirectArgsHandle_, indirectLog,
+            "meshlet stream RT indirect args");
+        if (!r) { rtIndirectArgsBuffer_.reset(); return r; }
+        rtIndirectArgsBufferState_ = ResourceState::Undefined;
+    }
+    if (rtIndirectArgsHandle_.valid()) {
+        if (auto retained = registry_->retain(commandBuffer, rtIndirectArgsHandle_); !retained) { return retained; }
+    }
+
     // A 32-bit page-generation wrap rebuilds physical references, while keeping
     // the prior semantic cut. Commit the epoch only when the recording is accepted.
     const auto publicationEpoch = static_cast<uint32_t>(clasPool_->publicationRevision() >> 32u);
@@ -2291,6 +2595,8 @@ Result<> MeshletStreamRuntime::buildBlasInputs(CommandBuffer& commandBuffer, con
     const auto dispatchPhase = [this, &commandBuffer, publicationWrapped](uint32_t phase, uint32_t threadCount) {
         return dispatchBlasPhase(commandBuffer, phase, threadCount, publicationWrapped);
     };
+    const uint32_t phase28Dispatch = rtIndirectArgsBuffer_ ? (0x80000000u | 0u) : maxActiveGroups_;
+    const uint32_t blasGroupDispatch = rtIndirectArgsBuffer_ ? (0x80000000u | 16u) : rtRepresentationGroupCapacity_;
 
     // These cuts own BLAS allocation and history independently of raster groups.
     // All writes stay on the existing ordered traversal/build submission. The
@@ -2300,9 +2606,9 @@ Result<> MeshletStreamRuntime::buildBlasInputs(CommandBuffer& commandBuffer, con
     // the existing queued-frame grace period for in-flight ray consumers.
     {
         if (checkpoint) { checkpoint("BeforeRTRepresentationClassify"); }
-        auto result = dispatchPhase(20u, std::max({asset_.instanceCount(), asset_.primitiveCount(), asset_.lodLevelCount(), 1u}));
+        auto result = dispatchPhase(20u, std::max({asset_.primitiveCount(), asset_.lodLevelCount(), 1u}));
         if (result) { result = dispatchPhase(21u, asset_.instanceCount()); }
-        if (result) { result = dispatchPhase(28u, maxActiveGroups_); }
+        if (result) { result = dispatchPhase(28u, phase28Dispatch); }
         if (result) { result = dispatchPhase(29u, asset_.instanceCount()); }
         if (result) { result = dispatchPhase(22u, asset_.primitiveCount()); }
         if (result) { result = dispatchPhase(23u, asset_.instanceCount()); }
@@ -2337,7 +2643,6 @@ Result<> MeshletStreamRuntime::buildBlasInputs(CommandBuffer& commandBuffer, con
         if (!result) { return result; }
     }
     const uint32_t allocationCount = rtRepresentationCount_;
-    const uint32_t groupCapacity = rtRepresentationGroupCapacity_;
     if (checkpoint) { checkpoint("BeforeBlasReset"); }
     Result<> result = dispatchPhase(
         kMeshletStreamBLASInputResetPhase,
@@ -2349,21 +2654,29 @@ Result<> MeshletStreamRuntime::buildBlasInputs(CommandBuffer& commandBuffer, con
     if (!result) { return result; }
     // Only an accepted recording initializes the GPU cache. Cancelling a later
     // frame leaves its previous cut and semantic history intact on the GPU.
+    const bool ranFullRtInstances = !(currentSlotRasterBindingsValid_ &&
+        rasterInstanceCandidates_.size() < asset_.instanceCount() &&
+        *blasCacheInitialized_ &&
+        *compactRtVisRevision_ == sceneVisibilityRevision_ &&
+        !sourceResidencyFrozen_);
+    const uint64_t rtVisRev = sceneVisibilityRevision_;
     result = commandBuffer.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
-        [valid = blasCacheInitialized_, epoch = blasPublicationEpoch_, publicationEpoch] {
+        [valid = blasCacheInitialized_, epoch = blasPublicationEpoch_, publicationEpoch,
+         compactRev = compactRtVisRevision_, ranFullRtInstances, rtVisRev] {
             *valid = true;
             *epoch = publicationEpoch;
+            if (ranFullRtInstances) { *compactRev = rtVisRev; }
         }, nullptr));
     if (!result) { return result; }
     if (checkpoint) { checkpoint("BeforeBlasCount"); }
-    result = dispatchPhase(kMeshletStreamBLASInputCountPhase, groupCapacity);
+    result = dispatchPhase(kMeshletStreamBLASInputCountPhase, blasGroupDispatch);
     if (!result) {
         return result;
     }
     // Count current per-instance ranges before comparing against the previous
     // compact cut. Changes in other instances' offsets do not invalidate reuse.
     if (checkpoint) { checkpoint("BeforeBlasCompare"); }
-    result = dispatchPhase(4u, groupCapacity);
+    result = dispatchPhase(4u, blasGroupDispatch);
     if (!result) { return result; }
     if (checkpoint) { checkpoint("BeforeBlasPrefix"); }
     result = dispatchPhase(kMeshletStreamBLASInputPrefixPhase, std::max(allocationCount, 1u));
@@ -2388,7 +2701,7 @@ Result<> MeshletStreamRuntime::buildBlasInputs(CommandBuffer& commandBuffer, con
         if (auto barrier = gpuBlasAllocator_->barrier(commandBuffer, *buffer); !barrier) { return barrier; }
     }
     if (checkpoint) { checkpoint("BeforeBlasInsert"); }
-    result = dispatchPhase(kMeshletStreamBLASInputInsertPhase, groupCapacity);
+    result = dispatchPhase(kMeshletStreamBLASInputInsertPhase, blasGroupDispatch);
     if (!result) { return result; }
     return {};
 }
@@ -2458,7 +2771,8 @@ Result<> MeshletStreamRuntime::cmdBuildBlas(CommandBuffer& commandBuffer, const 
     }
     const uint32_t owners = rtRepresentationCount_;
     const uint32_t groups = rtRepresentationGroupCapacity_;
-    result = dispatchBlasPhase(commandBuffer, 11u, std::max(groups, owners));
+    const uint32_t publishDispatch = rtIndirectArgsBuffer_ ? (0x80000000u | 32u) : std::max(groups, owners);
+    result = dispatchBlasPhase(commandBuffer, 11u, publishDispatch);
     if (result) {
         result = dispatchBlasPhase(commandBuffer, 24u, asset_.instanceCount());
     }
@@ -2612,15 +2926,30 @@ Result<> MeshletStreamRuntime::buildTlasInstances(CommandBuffer& commandBuffer)
         return makeError(Error::InvalidArgument);
     }
     commandBuffer.hostWriteBarrier();
-    return tlasInputPass_->dispatch(
+    MeshletStreamUserPush push = userPush();
+    const bool useCompactTlas =
+        currentSlotRasterBindingsValid_ &&
+        rasterInstanceCandidates_.size() < asset_.instanceCount() &&
+        tlasBuilt_ &&
+        *compactTlasVisRevision_ == sceneVisibilityRevision_ &&
+        !sourceResidencyFrozen_;
+    push.traversalPhase = useCompactTlas ? 1u : 0u;
+    const uint32_t count = useCompactTlas ? rasterInstanceCandidateCount() : asset_.instanceCount();
+    auto result = tlasInputPass_->dispatch(
         commandBuffer,
         *registry_->heap(),
-        userPush(),
-        asset_.instanceCount(),
+        push,
+        count,
         *instanceBlasBuffer_,
         instanceBlasBufferState_,
         *tlasInstanceBuffer_,
         tlasInstanceBufferState_);
+    if (result && !useCompactTlas && currentSlotRasterBindingsValid_ && !sourceResidencyFrozen_) {
+        const uint64_t visRev = sceneVisibilityRevision_;
+        result = commandBuffer.addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+            [rev = compactTlasVisRevision_, visRev]() { *rev = visRev; }, nullptr));
+    }
+    return result;
 }
 
 Result<> MeshletStreamRuntime::cmdBuildTlas(CommandBuffer& commandBuffer)
@@ -2695,6 +3024,11 @@ Result<> MeshletStreamRuntime::cmdEndDynamicPageWrite(
         }
         if (quiescentCutState_) {
             quiescentCutState_->valid = false;
+            quiescentCutState_->stableFrames = 0;
+        }
+        if (assemblyRayShadowCache_) {
+            assemblyRayShadowCache_->expandedValid = false;
+            assemblyRayShadowCache_->tlasValid = false;
         }
     }
     for (uint32_t page : deformedPages) {

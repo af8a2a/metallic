@@ -133,33 +133,77 @@ float streamProjectDepth(float viewZ, ViewCameraConstants camera)
         camera.upProjection.w > 0.5);
 }
 
+public struct StreamCullCameraCache
+{
+    public float3 eye;
+    public float zNear;
+    public float3 forward;
+    public float zFar;
+    public float3 right;
+    public float halfWidth;
+    public float3 up;
+    public float halfHeight;
+    public float secX;
+    public float secY;
+    public float ortho;
+    public float invHalfWidth;
+    public float invHalfHeight;
+};
+
+public StreamCullCameraCache streamBuildCullCameraCache(ViewCameraConstants camera)
+{
+    StreamCullCameraCache cache;
+    cache.eye = camera.eye.xyz;
+    cache.zNear = max(camera.clipOrtho.x, 0.0001);
+    cache.zFar = max(camera.clipOrtho.y, cache.zNear + 0.0001);
+    cache.forward = safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    cache.right = safeNormalize(cross(cache.forward, cameraUp), float3(1.0, 0.0, 0.0));
+    cache.up = safeNormalize(cross(cache.right, cache.forward), float3(0.0, 1.0, 0.0));
+    float aspect = max(camera.viewport.x, 0.001);
+    cache.ortho = camera.upProjection.w > 0.5 ? 1.0 : 0.0;
+    if (cache.ortho > 0.5) {
+        cache.halfHeight = max(camera.clipOrtho.z * 0.5, 0.0001);
+        cache.halfWidth = cache.halfHeight * aspect;
+        cache.secX = 1.0;
+        cache.secY = 1.0;
+    } else {
+        cache.halfHeight = tan(clamp(camera.viewport.w, 0.017453292, 3.12413936) * 0.5);
+        cache.halfWidth = cache.halfHeight * aspect;
+        cache.secX = sqrt(1.0 + cache.halfWidth * cache.halfWidth);
+        cache.secY = sqrt(1.0 + cache.halfHeight * cache.halfHeight);
+    }
+    cache.invHalfWidth = 1.0 / max(cache.halfWidth, 1e-6);
+    cache.invHalfHeight = 1.0 / max(cache.halfHeight, 1e-6);
+    return cache;
+}
+
+public bool streamSphereInsideFrustumCached(float3 center, float radius, StreamCullCameraCache cam)
+{
+    float3 delta = center - cam.eye;
+    float vz = dot(delta, cam.forward);
+    if (vz + radius < cam.zNear || vz - radius > cam.zFar) {
+        return false;
+    }
+    float vx = dot(delta, cam.right);
+    float vy = dot(delta, cam.up);
+    if (cam.ortho > 0.5) {
+        return abs(vx) <= cam.halfWidth + radius &&
+            abs(vy) <= cam.halfHeight + radius;
+    }
+    if (vz + radius <= 0.0) {
+        return false;
+    }
+    return abs(vx) <= vz * cam.halfWidth + radius * cam.secX &&
+        abs(vy) <= vz * cam.halfHeight + radius * cam.secY;
+}
+
 bool streamSphereInsideFrustum(
     float3 center,
     float radius,
     ViewCameraConstants camera)
 {
-    float3 viewCenter = streamWorldToView(center, camera);
-    float zNear = max(camera.clipOrtho.x, 0.0001);
-    float zFar = max(camera.clipOrtho.y, zNear + 0.0001);
-    if (viewCenter.z + radius < zNear || viewCenter.z - radius > zFar) {
-        return false;
-    }
-    float aspect = max(camera.viewport.x, 0.001);
-    if (camera.upProjection.w > 0.5) {
-        float halfHeight = max(camera.clipOrtho.z * 0.5, 0.0001);
-        float halfWidth = halfHeight * aspect;
-        return abs(viewCenter.x) <= halfWidth + radius &&
-            abs(viewCenter.y) <= halfHeight + radius;
-    }
-    if (viewCenter.z + radius <= 0.0) {
-        return false;
-    }
-    float tanY = tan(clamp(camera.viewport.w, 0.017453292, 3.12413936) * 0.5);
-    float tanX = tanY * aspect;
-    float radiusX = radius * sqrt(1.0 + tanX * tanX);
-    float radiusY = radius * sqrt(1.0 + tanY * tanY);
-    return abs(viewCenter.x) <= viewCenter.z * tanX + radiusX &&
-        abs(viewCenter.y) <= viewCenter.z * tanY + radiusY;
+    return streamSphereInsideFrustumCached(center, radius, streamBuildCullCameraCache(camera));
 }
 
 bool streamDemandBoundsVisible(float3 low, float3 high, GPUDrivenStreamAssetInstance instance,
@@ -354,6 +398,94 @@ float loadStreamHzb(
     return hzb[elementIndex];
 }
 
+public groupshared uint4 g_StreamCullHzbMips[16];
+
+public void streamInitCullHzbMips(uint width, uint height, uint hzbMipCount)
+{
+    uint offset = 0u;
+    uint w = max(width, 1u);
+    uint h = max(height, 1u);
+    uint count = min(hzbMipCount, 16u);
+    for (uint level = 0u; level < count; ++level) {
+        g_StreamCullHzbMips[level] = uint4(w, h, offset, 0u);
+        offset += w * h;
+        w = max(1u, (w + 1u) / 2u);
+        h = max(1u, (h + 1u) / 2u);
+    }
+}
+
+public bool streamSphereOccludedCached(
+    float3 center,
+    float radius,
+    StreamCullCameraCache cam,
+    uint width,
+    uint height,
+    uint hzbMipCount,
+    uint hzbHandle)
+{
+    if (hzbMipCount == 0u || !all(isfinite(center)) || !isfinite(radius) || radius < 0.0) {
+        return false;
+    }
+    float3 delta = center - cam.eye;
+    float3 viewCenter = float3(
+        dot(delta, cam.right),
+        dot(delta, cam.up),
+        dot(delta, cam.forward));
+    float2 size = float2(width, height);
+    if (any(size < 1.0) || viewCenter.z - radius <= cam.zNear) {
+        return false;
+    }
+    float2 lo = viewCenter.xy - radius;
+    float2 hi = viewCenter.xy + radius;
+    if (cam.ortho <= 0.5) {
+        float nearZ = viewCenter.z - radius;
+        float farZ = viewCenter.z + radius;
+        lo = min(lo / nearZ, lo / farZ);
+        hi = max(hi / nearZ, hi / farZ);
+    }
+    float2 halfExtent = float2(cam.halfWidth, cam.halfHeight);
+    lo /= halfExtent;
+    hi /= halfExtent;
+    float2 minPixels = (float2(lo.x, -hi.y) * 0.5 + 0.5) * size - 1.0;
+    float2 maxPixels = (float2(hi.x, -lo.y) * 0.5 + 0.5) * size + 1.0;
+    if (!all(isfinite(minPixels)) || !all(isfinite(maxPixels)) ||
+        any(maxPixels < 0.0) || any(minPixels >= size)) {
+        return false;
+    }
+    minPixels = clamp(minPixels, 0.0, size - 1.0);
+    maxPixels = clamp(maxPixels, 0.0, size - 1.0);
+    float maxExtent = max(maxPixels.x - minPixels.x, maxPixels.y - minPixels.y);
+    uint mipLevel = min(
+        hzbMipCount - 1u,
+        maxExtent > 1.0 ? uint(ceil(log2(maxExtent))) : 0u);
+    uint3 mipInfo = g_StreamCullHzbMips[min(mipLevel, 15u)].xyz;
+    uint mipWidth = mipInfo.x;
+    uint mipHeight = mipInfo.y;
+    float mipScale = exp2(-float(mipLevel));
+    uint2 minTexel = min(uint2(minPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    uint2 maxTexel = min(uint2(maxPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    if (any(maxTexel - minTexel > 1u) && (mipLevel + 1u) < hzbMipCount) {
+        ++mipLevel;
+        mipInfo = g_StreamCullHzbMips[min(mipLevel, 15u)].xyz;
+        mipWidth = mipInfo.x;
+        mipHeight = mipInfo.y;
+        mipScale *= 0.5;
+        minTexel = min(uint2(minPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+        maxTexel = min(uint2(maxPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    }
+    if (any(maxTexel - minTexel > 1u)) { return false; }
+    uint mipOffset = mipInfo.z;
+    StructuredBuffer<float> hzb = resolveUniform(ResourceHandle<StructuredBuffer<float>>(hzbHandle));
+    float depth00 = hzb[mipOffset + minTexel.y * mipWidth + minTexel.x];
+    float depth10 = hzb[mipOffset + minTexel.y * mipWidth + maxTexel.x];
+    float depth01 = hzb[mipOffset + maxTexel.y * mipWidth + minTexel.x];
+    float depth11 = hzb[mipOffset + maxTexel.y * mipWidth + maxTexel.x];
+    float nearestZ = max(viewCenter.z - radius, cam.zNear);
+    float depthBias = max(0.001, radius * 0.01);
+    float nearestDepth = conservativeProjectDepth(max(nearestZ - depthBias, cam.zNear), cam.zNear, cam.zFar, cam.ortho > 0.5);
+    return conservativeDepthOccluded(nearestDepth, float4(depth00, depth10, depth01, depth11));
+}
+
 bool streamSphereOccluded(
     float3 center,
     float radius,
@@ -383,6 +515,14 @@ bool streamSphereOccluded(
     float mipScale = exp2(-float(mipLevel));
     uint2 minTexel = min(uint2(minPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
     uint2 maxTexel = min(uint2(maxPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    if (any(maxTexel - minTexel > 1u) && (mipLevel + 1u) < bindings.hzbMipCount) {
+        ++mipLevel;
+        mipWidth = streamMipDimension(bindings.width, mipLevel);
+        mipHeight = streamMipDimension(bindings.height, mipLevel);
+        mipScale *= 0.5;
+        minTexel = min(uint2(minPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+        maxTexel = min(uint2(maxPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    }
     if (any(maxTexel - minTexel > 1u)) { return false; }
     uint mipOffset = streamHzbMipOffset(bindings, mipLevel);
     float depth00 = loadStreamHzb(push, bindings, hzbIndex, mipOffset + minTexel.y * mipWidth + minTexel.x);

@@ -70,7 +70,7 @@ void hybridRasterMain(uint3 id : SV_DispatchThreadID, uniform HybridPush push)
     float4 c2 = asfloat(queue[offset + 2u]);
     uint4 payload = queue[offset + 3u];
     hybridRasterTriangle(c0, c1, c2, payload.x, payload.y != 0u,
-        push.width, push.height, push.subpixelBits, push.pixelBuffer);
+        push.width, push.height, push.subpixelBits, push.pixelBuffer, true);
 }
 
 [shader("vertex")]
@@ -86,12 +86,14 @@ HybridFragmentOutput hybridResolveFragmentMain(FullscreenVertexOutput input, uni
 {
     StructuredBuffer<uint64_t> pixels =
         resolveUniform(ResourceHandle<StructuredBuffer<uint64_t>>(push.pixelBuffer));
-    uint64_t packed = pixels[uint(input.position.y) * push.width + uint(input.position.x)];
-    if (uint(packed) == 0u) { discard; }
+    uint64_t packed = pixels[hybridPixelBufferAddress(uint2(input.position.xy), push.width, push.height)];
+    uint visibility = uint(packed);
+    bool unconditional = (push.streamMode & kHybridStreamModeUnconditionalResolve) != 0u;
+    if (!unconditional && visibility == 0u) { discard; }
     uint key = uint(packed >> 32u);
     HybridFragmentOutput output;
-    output.visibility = uint(packed);
-    output.depth = asfloat(key);
+    output.visibility = visibility;
+    output.depth = visibility != 0u ? asfloat(key) : 0.0;
     return output;
 }
 

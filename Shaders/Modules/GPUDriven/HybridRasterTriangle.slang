@@ -17,9 +17,21 @@ internal int hybridEdgeBias(int2 a, int2 b)
     return d.y < 0 || (d.y == 0 && d.x > 0) ? 0 : -1;
 }
 
+// Shared 2-FMA edge-barycentric depth writer (fire-and-forget InterlockedMax).
+// Identical across hybridRasterTriangle, Prepared, Variants, and Fast paths.
+internal void hybridWriteFastDepthPixel(RWStructuredBuffer<uint64_t> pixels,
+    int x, int y, uint width, uint height, uint visibilityId,
+    int e1, int e2, float z0, float d1, float d2, bool tiled)
+{
+    float depth = saturate(z0 + float(e1) * d1 + float(e2) * d2);
+    uint key = asuint(depth);
+    uint addr = tiled ? hybridPixelBufferAddress(uint2(x, y), width, height) : (uint(y) * width + uint(x));
+    InterlockedMax(pixels[addr], (uint64_t(key) << 32u) | uint64_t(visibilityId));
+}
+
 public void hybridRasterTriangle(float4 c0, float4 c1, float4 c2, uint visibilityId,
     bool doubleSided, uint width, uint height, uint subpixelBits,
-    uint pixelBuffer)
+    uint pixelBuffer, bool tiled = false)
 {
     float2 viewport = float2(width, height);
     float2 s0 = (c0.xy / c0.w * 0.5 + 0.5) * viewport;
@@ -35,22 +47,19 @@ public void hybridRasterTriangle(float4 c0, float4 c1, float4 c2, uint visibilit
     if (area < 0) {
         int2 temp = p1; p1 = p2; p2 = temp;
         float4 clipTemp = c1; c1 = c2; c2 = clipTemp;
-        float2 screenTemp = s1; s1 = s2; s2 = screenTemp;
         area = -area;
     }
     int2 lower = max(int2(0), int2(ceil(float2(min(p0, min(p1, p2))) / scale - 0.5)));
     int2 upper = min(int2(width, height) - 1,
         int2(floor(float2(max(p0, max(p1, p2))) / scale - 0.5)));
+    if (any(lower > upper)) { return; }
     int3 bias = int3(hybridEdgeBias(p1, p2), hybridEdgeBias(p2, p0), hybridEdgeBias(p0, p1));
-    float3 z = float3(c0.z / c0.w, c1.z / c1.w, c2.z / c2.w);
-    // Derive the depth plane from the same snapped vertices as coverage.
-    s0 = float2(p0) / scale;
-    s1 = float2(p1) / scale;
-    s2 = float2(p2) / scale;
-    float2 e1 = s1 - s0;
-    float2 e2 = s2 - s0;
-    float determinant = e1.x * e2.y - e1.y * e2.x;
-    if (abs(determinant) < 1e-12) { return; }
+    float z0 = c0.z / c0.w;
+    float z1 = c1.z / c1.w;
+    float z2 = c2.z / c2.w;
+    float invArea = 1.0 / float(area);
+    float d1 = (z1 - z0) * invArea;
+    float d2 = (z2 - z0) * invArea;
     RWStructuredBuffer<uint64_t> pixelHandle =
         resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
     RWStructuredBuffer<uint64_t> pixels = pixelHandle;
@@ -59,13 +68,8 @@ public void hybridRasterTriangle(float4 c0, float4 c1, float4 c2, uint visibilit
             int2 point = int2(x, y) * scale + scale / 2;
             int3 edges = int3(hybridEdge(p1, p2, point), hybridEdge(p2, p0, point), hybridEdge(p0, p1, point));
             if (any(edges + bias < 0)) { continue; }
-            float2 q = float2(x, y) + 0.5 - s0;
-            float b1 = (q.x * e2.y - q.y * e2.x) / determinant;
-            float b2 = (e1.x * q.y - e1.y * q.x) / determinant;
-            float depth = saturate(z.x + b1 * (z.y - z.x) + b2 * (z.z - z.x));
-            uint key = asuint(depth);
-            uint64_t packed = (uint64_t(key) << 32u) | uint64_t(visibilityId);
-            InterlockedMax(pixels[uint(y) * width + uint(x)], packed);
+            hybridWriteFastDepthPixel(pixels, x, y, width, height, visibilityId,
+                edges.y, edges.z, z0, d1, d2, tiled);
         }
     }
 }
@@ -128,6 +132,7 @@ public void hybridRasterPreparedTriangleDecision(HybridScreenVertex a, HybridScr
     if (area < 0) {
         int2 temp = p1; p1 = p2; p2 = temp;
         float z = b.depth; b.depth = c.depth; c.depth = z;
+        area = -area;
     }
     int scale = 1 << subpixelBits;
     int2 lower = max(int2(0), int2(ceil(float2(min(p0, min(p1, p2))) / scale - 0.5)));
@@ -140,38 +145,37 @@ public void hybridRasterPreparedTriangleDecision(HybridScreenVertex a, HybridScr
     int3 rowEdges = int3(hybridEdge(p1,p2,point), hybridEdge(p2,p0,point), hybridEdge(p0,p1,point)) + bias;
     int3 stepX = -int3(p2.y-p1.y, p0.y-p2.y, p1.y-p0.y) * scale;
     int3 stepY = int3(p2.x-p1.x, p0.x-p2.x, p1.x-p0.x) * scale;
-    float2 s0 = float2(p0) / scale;
-    float2 e1 = float2(p1) / scale - s0, e2 = float2(p2) / scale - s0;
-    float determinant = e1.x * e2.y - e1.y * e2.x;
+    float determinant = float(area) / float(scale * scale);
     decision.determinant = determinant;
     decision.evaluatedStages |= kHybridTriangleStagePlane;
     if (abs(determinant) < 1e-12) { decision.reason = kHybridTriangleReasonDegenerateDepthPlane; return; }
-    float3 z = float3(a.depth,b.depth,c.depth);
+    float z0 = a.depth;
+    float invArea = 1.0 / float(area);
+    float d1 = (b.depth - z0) * invArea;
+    float d2 = (c.depth - z0) * invArea;
+    float2 s0 = float2(0.0, 0.0);
     float2 gradient = float2(0.0, 0.0);
     if (incrementalDepth) {
-        gradient = float2(e2.y*(z.y-z.x)-e1.y*(z.z-z.x), e1.x*(z.z-z.x)-e2.x*(z.y-z.x)) / determinant;
+        s0 = float2(p0) / scale;
+        float2 e1 = float2(p1) / scale - s0, e2 = float2(p2) / scale - s0;
+        gradient = float2(e2.y*(b.depth-z0)-e1.y*(c.depth-z0), e1.x*(c.depth-z0)-e2.x*(b.depth-z0)) / determinant;
     }
     RWStructuredBuffer<uint64_t> handle = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
     RWStructuredBuffer<uint64_t> pixels = handle;
     for (int y = lower.y; y <= upper.y; ++y) {
         int3 edges = rowEdges;
-        // Rebase the optional float plane at each row to limit drift. The
-        // default path preserves reference depth arithmetic at covered pixels.
         float scannedDepth = incrementalDepth
-            ? z.x + (float(lower.x) + 0.5 - s0.x) * gradient.x + (float(y) + 0.5 - s0.y) * gradient.y
+            ? z0 + (float(lower.x) + 0.5 - s0.x) * gradient.x + (float(y) + 0.5 - s0.y) * gradient.y
             : 0.0;
         for (int x = lower.x; x <= upper.x; ++x) {
             if (all(edges >= 0)) {
-                float depth;
-                if (incrementalDepth) { depth = saturate(scannedDepth); }
-                else {
-                    float2 q = float2(x,y) + 0.5 - s0;
-                    float b1 = (q.x * e2.y - q.y * e2.x) / determinant;
-                    float b2 = (e1.x * q.y - e1.y * q.x) / determinant;
-                    depth = saturate(z.x + b1 * (z.y-z.x) + b2 * (z.z-z.x));
+                if (incrementalDepth) {
+                    uint key = asuint(saturate(scannedDepth));
+                    InterlockedMax(pixels[hybridPixelBufferAddress(uint2(x, y), width, height)], (uint64_t(key) << 32u) | uint64_t(visibilityId));
+                } else {
+                    hybridWriteFastDepthPixel(pixels, x, y, width, height, visibilityId,
+                        edges.y - bias.y, edges.z - bias.z, z0, d1, d2, true);
                 }
-                uint key = asuint(depth);
-                InterlockedMax(pixels[uint(y)*width+uint(x)], (uint64_t(key)<<32u) | uint64_t(visibilityId));
             }
             edges += stepX;
             if (incrementalDepth) { scannedDepth += gradient.x; }
@@ -225,18 +229,6 @@ internal void hybridScanlineClipEdge(int edge, int stepX, int span, inout int tM
     }
 }
 
-internal void hybridWriteReferenceDepthPixel(RWStructuredBuffer<uint64_t> pixels,
-    int x, int y, uint width, uint visibilityId,
-    float2 s0, float2 e1, float2 e2, float determinant, float3 z)
-{
-    float2 q = float2(x, y) + 0.5 - s0;
-    float b1 = (q.x * e2.y - q.y * e2.x) / determinant;
-    float b2 = (e1.x * q.y - e1.y * q.x) / determinant;
-    float depth = saturate(z.x + b1 * (z.y - z.x) + b2 * (z.z - z.x));
-    uint key = asuint(depth);
-    InterlockedMax(pixels[uint(y) * width + uint(x)], (uint64_t(key) << 32u) | uint64_t(visibilityId));
-}
-
 public void hybridRasterPreparedTriangleVariant(HybridScreenVertex a, HybridScreenVertex b, HybridScreenVertex c,
     uint visibilityId, bool doubleSided, uint width, uint height, uint subpixelBits,
     uint pixelBuffer, uint variant)
@@ -248,39 +240,39 @@ public void hybridRasterPreparedTriangleVariant(HybridScreenVertex a, HybridScre
     int2 p0 = a.position, p1 = b.position, p2 = c.position;
     int area = hybridEdge(p0, p1, p2);
     if (area == 0 || (!doubleSided && area > 0)) { return; }
+    float z0 = a.depth, z1 = b.depth, z2 = c.depth;
     if (area < 0) {
         int2 temp = p1; p1 = p2; p2 = temp;
-        float zTmp = b.depth; b.depth = c.depth; c.depth = zTmp;
+        float zTmp = z1; z1 = z2; z2 = zTmp;
+        area = -area;
     }
     int scale = 1 << subpixelBits;
-    int2 lower = max(int2(0), int2(ceil(float2(min(p0, min(p1, p2))) / scale - 0.5)));
-    int2 upper = min(int2(width, height) - 1, int2(floor(float2(max(p0, max(p1, p2))) / scale - 0.5)));
+    int halfScale = scale >> 1;
+    int2 lower = max(int2(0), (min(p0, min(p1, p2)) + (halfScale - 1)) >> int(subpixelBits));
+    int2 upper = min(int2(width, height) - 1, (max(p0, max(p1, p2)) - halfScale) >> int(subpixelBits));
     if (any(lower > upper)) { return; }
 
     int3 bias = int3(hybridEdgeBias(p1, p2), hybridEdgeBias(p2, p0), hybridEdgeBias(p0, p1));
-    int2 point = lower * scale + scale / 2;
+    int2 point = lower * scale + halfScale;
     int3 rowEdges = int3(hybridEdge(p1, p2, point), hybridEdge(p2, p0, point), hybridEdge(p0, p1, point)) + bias;
 
     bool useMicro1x1 = (variant == kHybridRasterVariantMicro1x1 || variant == kHybridRasterVariantAdaptive);
     if (useMicro1x1 && all(lower == upper)) {
         if (any(rowEdges < 0)) { return; }
-        float2 s0 = float2(p0) / scale;
-        float2 e1 = float2(p1) / scale - s0, e2 = float2(p2) / scale - s0;
-        float determinant = e1.x * e2.y - e1.y * e2.x;
-        if (abs(determinant) < 1e-12) { return; }
+        float invArea = 1.0 / float(area);
+        float d1 = (z1 - z0) * invArea;
+        float d2 = (z2 - z0) * invArea;
         RWStructuredBuffer<uint64_t> pixels = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
-        hybridWriteReferenceDepthPixel(pixels, lower.x, lower.y, width, visibilityId,
-            s0, e1, e2, determinant, float3(a.depth, b.depth, c.depth));
+        hybridWriteFastDepthPixel(pixels, lower.x, lower.y, width, height, visibilityId,
+            rowEdges.y - bias.y, rowEdges.z - bias.z, z0, d1, d2, true);
         return;
     }
 
     int3 stepX = -int3(p2.y - p1.y, p0.y - p2.y, p1.y - p0.y) * scale;
     int3 stepY = int3(p2.x - p1.x, p0.x - p2.x, p1.x - p0.x) * scale;
-    float2 s0 = float2(p0) / scale;
-    float2 e1 = float2(p1) / scale - s0, e2 = float2(p2) / scale - s0;
-    float determinant = e1.x * e2.y - e1.y * e2.x;
-    if (abs(determinant) < 1e-12) { return; }
-    float3 z = float3(a.depth, b.depth, c.depth);
+    float invArea = 1.0 / float(area);
+    float d1 = (z1 - z0) * invArea;
+    float d2 = (z2 - z0) * invArea;
     RWStructuredBuffer<uint64_t> pixels = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
 
     bool useScanline = (variant == kHybridRasterVariantScanline || variant == kHybridRasterVariantAdaptive);
@@ -292,9 +284,13 @@ public void hybridRasterPreparedTriangleVariant(HybridScreenVertex a, HybridScre
             hybridScanlineClipEdge(rowEdges.x, stepX.x, span, tMin, tMax);
             hybridScanlineClipEdge(rowEdges.y, stepX.y, span, tMin, tMax);
             hybridScanlineClipEdge(rowEdges.z, stepX.z, span, tMin, tMax);
-            for (int t = tMin; t <= tMax; ++t) {
-                hybridWriteReferenceDepthPixel(pixels, lower.x + t, y, width, visibilityId,
-                    s0, e1, e2, determinant, z);
+            if (tMin <= tMax) {
+                int2 e12 = (rowEdges.yz - bias.yz) + stepX.yz * tMin;
+                for (int t = tMin; t <= tMax; ++t) {
+                    hybridWriteFastDepthPixel(pixels, lower.x + t, y, width, height, visibilityId,
+                        e12.x, e12.y, z0, d1, d2, true);
+                    e12 += stepX.yz;
+                }
             }
             rowEdges += stepY;
         }
@@ -305,12 +301,92 @@ public void hybridRasterPreparedTriangleVariant(HybridScreenVertex a, HybridScre
         int3 edges = rowEdges;
         for (int x = lower.x; x <= upper.x; ++x) {
             if (all(edges >= 0)) {
-                hybridWriteReferenceDepthPixel(pixels, x, y, width, visibilityId,
-                    s0, e1, e2, determinant, z);
+                hybridWriteFastDepthPixel(pixels, x, y, width, height, visibilityId,
+                    edges.y - bias.y, edges.z - bias.z, z0, d1, d2, true);
             }
             edges += stepX;
         }
         rowEdges += stepY;
+    }
+}
+
+// Fast low-VGPR production SW triangle rasterizer:
+// - Exact integer bbox shifts + immediate subpixel rejection
+// - Micro1x1 fast path (skips stepX/stepY/invArea when uncovered)
+// - Tight 2-FMA edge-barycentric depth rect loop (zero int divisions, zero blocking reads)
+// - Fire-and-forget InterlockedMax on 8x8 tiled pixelBuffer
+public void hybridRasterPreparedTriangleFast(HybridScreenVertex a, HybridScreenVertex b, HybridScreenVertex c,
+    uint visibilityId, bool doubleSided, uint width, uint height, uint subpixelBits,
+    uint pixelBuffer)
+{
+    int2 p0 = a.position, p1 = b.position, p2 = c.position;
+    int area = hybridEdge(p0, p1, p2);
+    if (area == 0 || (!doubleSided && area > 0)) { return; }
+    float z0 = a.depth, z1 = b.depth, z2 = c.depth;
+    if (area < 0) {
+        int2 temp = p1; p1 = p2; p2 = temp;
+        float zTmp = z1; z1 = z2; z2 = zTmp;
+        area = -area;
+    }
+    int scale = 1 << subpixelBits;
+    int halfScale = scale >> 1;
+    int2 lower = max(int2(0), (min(p0, min(p1, p2)) + (halfScale - 1)) >> int(subpixelBits));
+    int2 upper = min(int2(width, height) - 1, (max(p0, max(p1, p2)) - halfScale) >> int(subpixelBits));
+    if (any(lower > upper)) { return; }
+
+    int3 bias = int3(hybridEdgeBias(p1, p2), hybridEdgeBias(p2, p0), hybridEdgeBias(p0, p1));
+    int2 point = lower * scale + halfScale;
+    int3 rowEdges = int3(hybridEdge(p1, p2, point), hybridEdge(p2, p0, point), hybridEdge(p0, p1, point)) + bias;
+
+    // Micro 1x1 fast path: skip stepX/stepY/invArea when uncovered.
+    if (all(lower == upper)) {
+        if ((rowEdges.x | rowEdges.y | rowEdges.z) < 0) { return; }
+        float invArea = 1.0 / float(area);
+        float d1 = (z1 - z0) * invArea;
+        float d2 = (z2 - z0) * invArea;
+        RWStructuredBuffer<uint64_t> pixels = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
+        hybridWriteFastDepthPixel(pixels, lower.x, lower.y, width, height, visibilityId,
+            rowEdges.y - bias.y, rowEdges.z - bias.z, z0, d1, d2, true);
+        return;
+    }
+
+    int3 stepX = -int3(p2.y - p1.y, p0.y - p2.y, p1.y - p0.y) * scale;
+    int3 stepY = int3(p2.x - p1.x, p0.x - p2.x, p1.x - p0.x) * scale;
+    float invArea = 1.0 / float(area);
+    float d1 = (z1 - z0) * invArea;
+    float d2 = (z2 - z0) * invArea;
+    RWStructuredBuffer<uint64_t> pixels = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(pixelBuffer));
+
+    bool useTiled = ((width | height) & 7u) == 0u;
+    if (useTiled) {
+        uint tilesX = width >> 3u;
+        for (int y = lower.y; y <= upper.y; ++y) {
+            int3 edges = rowEdges;
+            uint tileRowBase = (((uint(y) >> 3u) * tilesX) << 6u) | ((uint(y) & 7u) << 3u);
+            for (int x = lower.x; x <= upper.x; ++x) {
+                if ((edges.x | edges.y | edges.z) >= 0) {
+                    float depth = saturate(z0 + float(edges.y - bias.y) * d1 + float(edges.z - bias.z) * d2);
+                    uint addr = (tileRowBase + ((uint(x) >> 3u) << 6u)) | (uint(x) & 7u);
+                    InterlockedMax(pixels[addr], (uint64_t(asuint(depth)) << 32u) | uint64_t(visibilityId));
+                }
+                edges += stepX;
+            }
+            rowEdges += stepY;
+        }
+    } else {
+        for (int y = lower.y; y <= upper.y; ++y) {
+            int3 edges = rowEdges;
+            uint rowBase = uint(y) * width + uint(lower.x);
+            for (int x = lower.x; x <= upper.x; ++x) {
+                if ((edges.x | edges.y | edges.z) >= 0) {
+                    float depth = saturate(z0 + float(edges.y - bias.y) * d1 + float(edges.z - bias.z) * d2);
+                    InterlockedMax(pixels[rowBase], (uint64_t(asuint(depth)) << 32u) | uint64_t(visibilityId));
+                }
+                edges += stepX;
+                ++rowBase;
+            }
+            rowEdges += stepY;
+        }
     }
 }
 } // namespace Metallic.GPUDriven

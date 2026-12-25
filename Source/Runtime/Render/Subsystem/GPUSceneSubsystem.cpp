@@ -814,29 +814,40 @@ Result<> GPUSceneSubsystem::recordInitialize(
     host_->retire(std::static_pointer_cast<void>(owned));
     std::vector<BufferBarrierDesc> barriers;
     barriers.reserve(9);
-    const SyncScope cullingBefore = initialized
-        ? SyncScope{PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite}
-        : SyncScope{};
-    auto transitionResource = [&barriers](const GPUBufferResource& resource, const SyncScope& before) {
+    constexpr SyncScope kCullingBefore{
+        PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::Transfer,
+        AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::TransferRead};
+    constexpr SyncScope kCullingAfter{
+        PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
+        AccessBits::ShaderRead | AccessBits::ShaderWrite};
+    constexpr SyncScope kIndirectBefore{
+        PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect | PipelineStageBits::Transfer,
+        AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::IndirectRead | AccessBits::TransferRead};
+    constexpr SyncScope kIndirectAfter{
+        PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect,
+        AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::IndirectRead};
+    const SyncScope cullingBefore = initialized ? kCullingBefore : SyncScope{};
+    const SyncScope indirectBefore = initialized ? kIndirectBefore : SyncScope{};
+    auto transitionResource = [&barriers](const GPUBufferResource& resource, const SyncScope& before, const SyncScope& after) {
         barriers.push_back(BufferBarrierDesc{
             .buffer = resource.buffer.get(),
             .before = before,
-            .after = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = after,
             .range = {.offset = 0, .size = resource.byteSize},
         });
     };
-    transitionResource(resources.instanceVisibilityStates, cullingBefore);
-    transitionResource(resources.visibleInstanceIds, cullingBefore);
-    transitionResource(resources.visibleInstanceCounter, cullingBefore);
+    transitionResource(resources.instanceVisibilityStates, cullingBefore, kCullingAfter);
+    transitionResource(resources.visibleInstanceIds, cullingBefore, kCullingAfter);
+    transitionResource(resources.visibleInstanceCounter, cullingBefore, kCullingAfter);
     for (size_t phaseIndex = 0;
          phaseIndex < kGPUSceneCullPhaseCount;
          ++phaseIndex) {
-        transitionResource(resources.visibleMeshletIds[phaseIndex], cullingBefore);
-        transitionResource(resources.indirectArguments[phaseIndex], cullingBefore);
+        transitionResource(resources.visibleMeshletIds[phaseIndex], cullingBefore, kCullingAfter);
+        transitionResource(resources.indirectArguments[phaseIndex], indirectBefore, kIndirectAfter);
     }
     if (!resources.hzbInitialized) {
         for (const GPUBufferResource& history : resources.hzbHistory) {
-            transitionResource(history, {});
+            transitionResource(history, {}, kCullingAfter);
         }
     }
     if (!barriers.empty()) {
@@ -1917,21 +1928,23 @@ Result<> GPUSceneSubsystem::recordInstanceCull(
     if (desc.resetGroupCountX != 0) {
         std::array<BufferBarrierDesc, 3> preResetBarriers{};
         uint32_t preResetCount = 0;
-        constexpr SyncScope kAllRW{PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite};
+        constexpr SyncScope kCullingBefore{
+            PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::Transfer,
+            AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::TransferRead};
         preResetBarriers[preResetCount++] = {
             .buffer = visible->gpu.visibleInstanceCounter.buffer,
-            .before = kAllRW,
+            .before = kCullingBefore,
             .after = kComputeWrite,
         };
         preResetBarriers[preResetCount++] = {
             .buffer = visible->gpu.instanceVisibilityStates.buffer,
-            .before = kAllRW,
+            .before = kCullingBefore,
             .after = kComputeWrite,
         };
         if (visible->gpu.visibleInstanceIds.buffer != nullptr) {
             preResetBarriers[preResetCount++] = {
                 .buffer = visible->gpu.visibleInstanceIds.buffer,
-                .before = kAllRW,
+                .before = kCullingBefore,
                 .after = kComputeWrite,
             };
         }

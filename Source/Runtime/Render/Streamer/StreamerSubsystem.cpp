@@ -579,6 +579,7 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
                 explicitVoxel != sceneVoxelViews_.end()) {
                 stream.setStreamVoxelView(explicitVoxel->second);
             }
+            stream.setSceneMaterialRevision(scene->materialRevision());
             result = stream.syncInstanceMeta(*scene, renderNodes, context.frameIndex(), log);
             if (!result) { return result; }
 
@@ -707,6 +708,7 @@ Result<> StreamerSubsystem::recordSceneTraversal(PreparedSceneResources& prepare
             else if (point == "AfterStreamMask") { phaseProfile.next("LOD prefix"); }
             else if (point == "AfterStreamPrefix") { phaseProfile.next("LOD emit"); }
             else if (point == "AfterStreamEmit") { phaseProfile.next("Prefetch"); }
+            else if (point == "BeforeAssemblyExpand") { phaseProfile.next("Assembly expand"); }
             else if (point == "AfterStreamPrefetch") { phaseProfile.next("Traversal finalize"); }
             else if (point == "BeforeStreamClasBuild") {
                 phaseProfile.next("CLAS build");

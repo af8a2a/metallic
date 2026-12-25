@@ -102,6 +102,38 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVisibleBrick
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t materialIndex;
 };
 
+// 64 B (1 cacheline) compact per-visible-instance ray basis shared by Pass 2a/2b.
+// Perspective: baseVec0=(eyeLocal.xyz, bias), baseVec1=(rdOrigin.xyz, revZScale),
+//              dRayDx=(dRdDx.xyz, revZBias), dRayDy=(dRdDy.xyz, zNear).
+// Ortho:       baseVec0=(fwdLocal.xyz, bias), baseVec1=(roOrigin.xyz, revZScale),
+//              dRayDx=(dRoDx.xyz, revZBias), dRayDy=(dRoDy.xyz, zNear).
+METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVisibleInstance
+{
+    METALLIC_STREAM_VOXEL_PUBLIC float baseVec0[4];
+    METALLIC_STREAM_VOXEL_PUBLIC float baseVec1[4];
+    METALLIC_STREAM_VOXEL_PUBLIC float dRayDx[4];
+    METALLIC_STREAM_VOXEL_PUBLIC float dRayDy[4];
+};
+
+// 16 B flat Pass 1 -> Pass 2a item for 1x1 single-pixel bricks.
+METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelBin1x1Item
+{
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t vbIndexAndFlags; // [0..23] vbIdx, [31] useSoftEdge
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t visInstIndex;    // index into StreamVoxelVisibleInstance[]
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedPixel;     // [0..15] px, [16..31] py
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t maxCornerKey;    // reverse-Z Early-Z key
+};
+
+// 16 B flat Pass 1 -> Pass 2b item for multi-pixel bricks (1..32 x 1..32 rect).
+// Sequential vbIdx layout keeps visibleBricks[] lookup L2-coalesced while halving binMulti bandwidth.
+METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelBinMultiItem
+{
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t vbIndexRectWFlags; // [0..23] vbIdx, [24..28] rectW-1, [31] useSoftEdge
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t visInstRectH;      // [0..23] visInstIdx, [24..28] rectH-1
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedMinPixel;    // [0..15] minPx.x, [16..31] minPx.y
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t maxCornerKey;      // reverse-Z Early-Z key
+};
+
 // 32 B GPU rasterization telemetry & dynamic Assembly proxy counter.
 METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterStats
 {
@@ -135,16 +167,16 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t visibleBrickCapacity;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t width;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t height;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t phase; // 0 = reset stats & publish indirectArgs, 1 = raster static instances, 2 = raster dynamic assembly proxies
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t hzbBuffer;          // Optional reverse-Z Early HZB StructuredBuffer<float> (UINT32_MAX disables)
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t hzbMipCount;        // HZB mip count (0 disables HZB occlusion culling)
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t indirectArgsBuffer; // RWStructuredBuffer<uint> [3] for Phase 2 DispatchIndirect
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved3;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved4;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved5;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved6;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved7;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved8;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t phase; // 0 = reset & publish dyn args, 1 = cull static, 2 = cull dynamic, 3 = full zero reset, 4 = finalize Pass 2 indirect args
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t hzbBuffer;               // Optional reverse-Z Early HZB StructuredBuffer<float> (UINT32_MAX disables)
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t hzbMipCount;             // HZB mip count (0 disables HZB occlusion culling)
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t indirectArgsBuffer;      // RWStructuredBuffer<uint> [32]: indirect dispatch args + bin counters
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t visibleInstancesBuffer;  // RWStructuredBuffer<StreamVoxelVisibleInstance>
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t bin1x1Buffer;            // RWStructuredBuffer<StreamVoxelBin1x1Item>
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t binMultiBuffer;          // RWStructuredBuffer<StreamVoxelBinMultiItem>
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t visibleInstanceCapacity; // Capacity of visibleInstancesBuffer
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t bin1x1Capacity;          // Capacity of bin1x1Buffer
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t binMultiCapacity;        // Capacity of binMultiBuffer
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved9;
 };
 
@@ -257,6 +289,9 @@ static_assert(sizeof(StreamVoxelCluster) == 48);
 static_assert(sizeof(StreamVoxelAttribute) == 16);
 static_assert(sizeof(StreamVoxelInstance) == 144);
 static_assert(sizeof(StreamVoxelVisibleBrick) == 16);
+static_assert(sizeof(StreamVoxelVisibleInstance) == 64);
+static_assert(sizeof(StreamVoxelBin1x1Item) == 16);
+static_assert(sizeof(StreamVoxelBinMultiItem) == 16);
 static_assert(sizeof(StreamVoxelRasterStats) == 32);
 static_assert(sizeof(StreamVoxelRasterPush) == 112);
 static_assert(sizeof(StreamVoxelVSMQuad) == 48);

@@ -53,7 +53,7 @@ public void rasterStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush
                 id, doubleSided, width, height, subpixelBits, pixelBuffer, incrementalDepth);
         } else {
             hybridRasterTriangle(asfloat(g_StreamRasterWords[tri.x]), asfloat(g_StreamRasterWords[tri.y]), asfloat(g_StreamRasterWords[tri.z]),
-                id, doubleSided, width, height, subpixelBits, pixelBuffer);
+                id, doubleSided, width, height, subpixelBits, pixelBuffer, true);
         }
     }
 }

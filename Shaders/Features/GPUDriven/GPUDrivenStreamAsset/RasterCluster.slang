@@ -11,13 +11,15 @@ using Metallic.Material;
 import AlphaCoverage;
 import MaterialTextureDecode;
 
-static const uint kStreamClusterVertexCountShift = 0u;
-static const uint kStreamClusterTriangleCountShift = 12u;
-static const uint kStreamClusterIndexShift = 24u;
-static const uint kStreamClusterCountMask = 0xfffu;
-static const uint kStreamClusterIndexMask = 0x1fu;
-static const uint kStreamClusterFlagPositionStride3 = 1u << 29u;
-static const uint kStreamClusterFlagReflected = 1u << 30u;
+public static const uint kStreamClusterVertexCountShift = 0u;
+public static const uint kStreamClusterTriangleCountShift = 12u;
+public static const uint kStreamClusterIndexShift = 24u;
+public static const uint kStreamClusterCountMask = 0xfffu;
+public static const uint kStreamClusterIndexMask = 0x1fu;
+public static const uint kStreamClusterFlagPositionStride3 = 1u << 29u;
+public static const uint kStreamClusterFlagReflected = 1u << 30u;
+public static const uint kStreamClassificationFusedHeuristic = 1u << 1u;
+public static const uint kStreamAssemblyGroupFlagLateRecovered = 1u << 9u;
 
 public uint packStreamClusterMeta(uint vertexCount, uint triangleCount, uint clusterIndex, bool positionStride3, bool reflected)
 {
@@ -49,18 +51,55 @@ public struct StreamRasterCluster
     public property bool reflected { get { return (packedMeta & kStreamClusterFlagReflected) != 0u; } }
 };
 
-// Culling/classification-only side payload (24 B), kept out of groupshared raster paths.
+// Culling/classification-only side payload (28 B), kept out of groupshared raster paths.
 public struct StreamClusterCullInfo
 {
     public float4 worldSphere;
     public uint classificationFlags;
     public bool forceHardware;
+    public float maxEdgeLength;
+    public float rawSphereRadius;
 };
 
-// A projected enclosing sphere bounds every triangle bbox, but a large sphere
-// does not imply any large triangle. Only accept SW here; uncertainty falls back.
-bool streamSphereFitsSoftware(StreamClusterCullInfo cull, ViewConstants view, float2 viewport, float maxPixels)
+// Workgroup-uniform scalar cache for ClusterCulling (avoids 560 B paramsBuffer[0]
+// copy and repeated trig/basis setup per candidate thread).
+public struct StreamCullWorkgroupCache
 {
+    public StreamCullCameraCache currentCam;
+    public StreamCullCameraCache previousCam;
+    public uint maxRecordCount;
+    public uint recordBase;
+    public uint recordCapacity;
+    public uint maxActiveGroupClusters;
+    public uint activeGroupCount;
+    public uint scenePageCount;
+    public uint pageBufferBytes;
+    public uint frameIndex;
+    public uint gpuSceneInstanceBuffer;
+    public uint instanceCount;
+    public uint skinInstancesBuffer;
+    public uint instanceVisibilityBuffer;
+    public uint visibleClusterBuffer;
+    public uint hzbHandlePrev;
+    public uint hzbHandleCurr;
+    public uint hzbMipCount;
+    public uint hzbValid;
+    public uint cullingFlags;
+    public uint width;
+    public uint height;
+    public uint classificationFlags;
+    public uint tessellationBuffer;
+    public uint viewConstantsBuffer;
+    public float displacementBound;
+};
+
+// Projects cluster sphere onto screen bounds and reports whether all vertices
+// are strictly inside near/far and guard-band [-32, viewport + 32] (clip-free).
+bool streamProjectClusterSphereBounds(StreamClusterCullInfo cull, ViewConstants view, float2 viewport,
+    out float2 lower, out float2 upper)
+{
+    lower = float2(0.0);
+    upper = float2(0.0);
     if (!all(isfinite(cull.worldSphere)) || cull.worldSphere.w < 0.0) { return false; }
     float3 delta = cull.worldSphere.xyz - view.current.eye.xyz;
     float viewZ = dot(delta, view.currentBasis.forward.xyz);
@@ -93,10 +132,40 @@ bool streamSphereFitsSoftware(StreamClusterCullInfo cull, ViewConstants view, fl
         hi = max(d, e);
     }
     float2 jitter = view.frame.z != 0u ? view.jitter.xy : float2(0.0);
-    float2 lower = (float2(lo.x, -hi.y) * 0.5 + 0.5) * viewport - jitter - 0.0625;
-    float2 upper = (float2(hi.x, -lo.y) * 0.5 + 0.5) * viewport - jitter + 0.0625;
-    return all(isfinite(lower)) && all(isfinite(upper)) && all(upper - lower <= maxPixels) &&
+    lower = (float2(lo.x, -hi.y) * 0.5 + 0.5) * viewport - jitter - 0.0625;
+    upper = (float2(hi.x, -lo.y) * 0.5 + 0.5) * viewport - jitter + 0.0625;
+    return all(isfinite(lower)) && all(isfinite(upper)) &&
         all(lower >= -32.0) && all(upper <= viewport + 32.0);
+}
+
+// A projected enclosing sphere bounds every triangle bbox, but a large sphere
+// does not imply any large triangle. Only accept SW here; uncertainty falls back.
+bool streamSphereFitsSoftware(StreamClusterCullInfo cull, ViewConstants view, float2 viewport, float maxPixels)
+{
+    float2 lower, upper;
+    return streamProjectClusterSphereBounds(cull, view, viewport, lower, upper) &&
+        all(upper - lower <= maxPixels);
+}
+
+// Fused O(1) SW/HW classification (UE6-style): classifies strictly clip-free,
+// int32-overflow-free small-triangle clusters to SW without per-vertex classification.
+public bool streamSphereFusedSoftware(StreamClusterCullInfo cull, ViewConstants view, float2 viewport,
+    float maxPixels, uint triangleCount)
+{
+    float2 lower, upper;
+    if (!streamProjectClusterSphereBounds(cull, view, viewport, lower, upper)) {
+        return false;
+    }
+    float spherePx = max(upper.x - lower.x, upper.y - lower.y);
+    // Hard 96 px cap guarantees int32 edge products (96 * 256)^2 = 604M < 2^31
+    // are strictly overflow-free for all subpixelBits <= 8.
+    if (spherePx > 96.0) { return false; }
+    if (isfinite(cull.maxEdgeLength) && cull.maxEdgeLength > 0.0 && cull.rawSphereRadius > 1e-6) {
+        float estTriPx = spherePx * min(1.0, cull.maxEdgeLength / (2.0 * cull.rawSphereRadius));
+        return estTriPx <= maxPixels;
+    }
+    float scaleFactor = clamp(0.65 * sqrt(float(max(triangleCount, 1u))), 1.0, 8.0);
+    return spherePx <= maxPixels * scaleFactor;
 }
 
 // Geometry-only cluster loader for prebinned/already-visible raster & tessellation
@@ -441,7 +510,8 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
     StructuredBuffer<uint> visibilityStates =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(rasterBindings.instanceVisibilityBuffer));
     uint instanceVisState = isAssemblyPart
-        ? kStreamInstanceVisEarlyVisible
+        ? ((group.flags & kStreamAssemblyGroupFlagLateRecovered) != 0u
+            ? kStreamInstanceVisLateVisible : kStreamInstanceVisEarlyVisible)
         : visibilityStates[group.gpuSceneInstanceIndex];
     if (testVisibility && !streamClusterVisibleInOcclusionPhase(worldSphereCenter, worldSphereRadius,
         instanceVisState, params, rasterBindings, push, retryLate,
@@ -475,6 +545,240 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
     cullInfo.classificationFlags = rasterBindings.classificationFlags |
         ((!isfinite(rawSphereRadius) || rawSphereRadius < 0.0) ? kStreamClassificationDisableMetadata : 0u);
     cullInfo.forceHardware = (instanceFlags & (kInstanceAlphaCoverage | kInstanceToonOverlay)) != 0u || rasterBindings.tessellationBuffer != 0xffffffffu;
+    cullInfo.maxEdgeLength = asfloat(pageWords[clusterWord + 9u]);
+    cullInfo.rawSphereRadius = rawSphereRadius;
+    return true;
+}
+
+// Fast workgroup-cached cluster cull loader used by ClusterCulling.slang:
+// eliminates per-thread 560 B paramsBuffer[0] copies, camera basis trig/sqrt,
+// and per-cluster HZB mip loops while preserving exact fault & visibility contracts.
+public bool loadStreamRasterClusterForCullFast(uint localRecordIndex, StreamCullWorkgroupCache cache,
+    GPUDrivenStreamAssetPush push, out StreamRasterCluster output, out StreamClusterCullInfo cullInfo, out bool retryLate)
+{
+    retryLate = false;
+    output = (StreamRasterCluster)0;
+    cullInfo = (StreamClusterCullInfo)0;
+
+    if (localRecordIndex >= cache.maxRecordCount) { return false; }
+    uint recordIndex = 0u;
+    if (!resolveVisibilityRecordIndex(localRecordIndex, cache.recordBase, cache.recordCapacity, recordIndex)) {
+        return false;
+    }
+
+    uint maxActiveGroupClusters = cache.maxActiveGroupClusters;
+    uint activeGroupIndex = localRecordIndex / maxActiveGroupClusters;
+    uint clusterIndex = localRecordIndex - activeGroupIndex * maxActiveGroupClusters;
+    if (activeGroupIndex >= cache.activeGroupCount) {
+        return false;
+    }
+
+    StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
+    GPUDrivenStreamAssetActiveGroup group = activeGroups[activeGroupIndex];
+    uint instanceFlags = 0u;
+    if (cache.gpuSceneInstanceBuffer != 0xffffffffu) {
+        if (group.gpuSceneInstanceIndex >= cache.instanceCount) { return false; }
+        StructuredBuffer<GPUDrivenPreviewInstance> instances =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(cache.gpuSceneInstanceBuffer));
+        instanceFlags = instances[group.gpuSceneInstanceIndex].identity.w;
+    }
+    if (group.pageIndex >= cache.scenePageCount ||
+        group.gpuSceneInstanceIndex == kInvalidClusterIndex ||
+        clusterIndex >= group.clusterCount ||
+        clusterIndex >= 32u) {
+        return false;
+    }
+
+    RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable =
+        resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
+    if ((group.flags & (kActiveGroupLoadRequest | kActiveGroupUnloadRequest)) != 0u) {
+        if (clusterIndex == 0u) {
+            StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuffer =
+                resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
+            RWStructuredBuffer<uint> requests =
+                resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.requestBuffer));
+            if ((group.flags & kActiveGroupLoadRequest) != 0u) {
+                requestStreamPageLoad(pageTable, requests, paramsBuffer[0], group.pageIndex);
+            } else {
+                requestStreamPageUnload(requests, paramsBuffer[0], group.pageIndex);
+            }
+        }
+        return false;
+    }
+
+    GPUDrivenStreamAssetPageTableEntry pageEntry = pageTable[group.pageIndex];
+    uint pageState = streamPageState(pageEntry);
+    uint pageDeviceOffset = streamPageDeviceOffset(pageEntry);
+    if (((group.clusterSelectionMask >> clusterIndex) & 1u) == 0u ||
+        ((pageState != kStreamStateResident && pageState != kStreamStateLockedFallback) ||
+        pageDeviceOffset == kInvalidStreamDeviceOffset)) {
+        if (clusterIndex == 0u) {
+            StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuffer =
+                resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
+            RWStructuredBuffer<uint> requests =
+                resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.requestBuffer));
+            requestStreamPageLoad(pageTable, requests, paramsBuffer[0], group.pageIndex);
+        }
+        return false;
+    }
+    if (cache.pageBufferBytes < kPayloadHeaderBytes ||
+        pageDeviceOffset > cache.pageBufferBytes - kPayloadHeaderBytes) {
+        return false;
+    }
+
+    StructuredBuffer<uint> pageWords =
+        resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
+    uint pageWord = pageDeviceOffset / 4u;
+    uint payloadBytes = pageWords[pageWord + 12u];
+    if (payloadBytes < kPayloadHeaderBytes ||
+        payloadBytes > cache.pageBufferBytes ||
+        pageDeviceOffset > cache.pageBufferBytes - payloadBytes) {
+        return false;
+    }
+    uint clusterCount = pageWords[pageWord + 2u];
+    uint payloadVertexCount = pageWords[pageWord + 3u];
+    uint triangleIndexCount = pageWords[pageWord + 4u];
+    uint attributeFlags = pageWords[pageWord + 14u];
+    uint positionFormat = pageWords[pageWord + 20u];
+    if (clusterIndex >= clusterCount ||
+        (attributeFlags & kPayloadAttributePosition) == 0u ||
+        (positionFormat != kPayloadFormatFloat32x4 && positionFormat != kPayloadFormatFloat32x3)) {
+        return false;
+    }
+
+    uint clusterOffsetBytes = pageWords[pageWord + 9u];
+    uint positionOffsetBytes = pageWords[pageWord + 10u];
+    uint triangleOffsetBytes = pageWords[pageWord + 11u];
+    bool stride3 = positionFormat == kPayloadFormatFloat32x3;
+    uint positionStrideWords = stride3 ? 3u : 4u;
+    if ((clusterOffsetBytes & 3u) != 0u ||
+        (positionOffsetBytes & 3u) != 0u ||
+        !streamPayloadArrayRangeValid(clusterOffsetBytes, clusterCount, kPayloadClusterBytes, payloadBytes) ||
+        !streamPayloadArrayRangeValid(positionOffsetBytes, payloadVertexCount, positionStrideWords * 4u, payloadBytes) ||
+        !streamPayloadRangeValid(triangleOffsetBytes, triangleIndexCount, payloadBytes)) {
+        return false;
+    }
+    uint clusterWord = pageWord + clusterOffsetBytes / 4u + clusterIndex * kPayloadClusterWords;
+    uint vertexOffset = pageWords[clusterWord + 0u];
+    uint vertexCount = pageWords[clusterWord + 1u];
+    uint triangleOffset = pageWords[clusterWord + 2u];
+    uint clusterTriangleCount = pageWords[clusterWord + 3u];
+    if (vertexCount == 0u ||
+        vertexCount > kMaxMeshletVertices ||
+        vertexOffset > payloadVertexCount ||
+        vertexCount > payloadVertexCount - vertexOffset ||
+        clusterTriangleCount > kMaxMeshletTriangles ||
+        triangleOffset > triangleIndexCount ||
+        clusterTriangleCount > (triangleIndexCount - triangleOffset) / 3u) {
+        return false;
+    }
+
+    float3 localSphereCenter = float3(
+        asfloat(pageWords[clusterWord + 12u]),
+        asfloat(pageWords[clusterWord + 13u]),
+        asfloat(pageWords[clusterWord + 14u]));
+    float rawSphereRadius = asfloat(pageWords[clusterWord + 15u]);
+    bool isAssemblyPart = (group.flags & kStreamAssemblyGroupFlagPart) != 0u;
+    bool isSkinned = false;
+    float skinBoundsPad = 0.0;
+    if (!isAssemblyPart && cache.skinInstancesBuffer != 0xffffffffu) {
+        StreamSkinningInstanceHeader skinHeader = loadStreamSkinInstance(cache.skinInstancesBuffer, group.gpuSceneInstanceIndex);
+        isSkinned = (skinHeader.flags & kStreamSkinFlagEnabled) != 0u;
+        skinBoundsPad = isSkinned ? max(skinHeader.boundsPadding, 0.0) : 0.0;
+    }
+    float localSphereRadius = max(rawSphereRadius, 0.0) + skinBoundsPad;
+    float3 worldSphereCenter =
+        group.world0.xyz * localSphereCenter.x +
+        group.world1.xyz * localSphereCenter.y +
+        group.world2.xyz * localSphereCenter.z +
+        group.world3.xyz;
+    float worldScale = conservativeTransformScale(group.world0.xyz, group.world1.xyz, group.world2.xyz);
+    float worldSphereRadius = localSphereRadius * worldScale + cache.displacementBound;
+
+    if ((cache.cullingFlags & kCullMeshletFrustum) != 0u &&
+        !streamSphereInsideFrustumCached(worldSphereCenter, worldSphereRadius, cache.currentCam)) {
+        return false;
+    }
+
+    bool reflected = dot(cross(group.world0.xyz, group.world1.xyz), group.world2.xyz) < 0.0;
+    float coneCutoff = asfloat(pageWords[clusterWord + 19u]);
+    if (!isSkinned && cache.displacementBound == 0.0 && (instanceFlags & kInstanceDoubleSided) == 0u &&
+        (cache.cullingFlags & kCullMeshletNormalCone) != 0u && coneCutoff < 0.9999) {
+        float3 localConeApex = float3(
+            asfloat(pageWords[clusterWord + 16u]),
+            asfloat(pageWords[clusterWord + 17u]),
+            asfloat(pageWords[clusterWord + 18u]));
+        float3 localConeAxis = float3(
+            asfloat(pageWords[clusterWord + 20u]),
+            asfloat(pageWords[clusterWord + 21u]),
+            asfloat(pageWords[clusterWord + 22u]));
+        float3 worldConeApex =
+            group.world0.xyz * localConeApex.x +
+            group.world1.xyz * localConeApex.y +
+            group.world2.xyz * localConeApex.z +
+            group.world3.xyz;
+        float3 worldConeAxis = transformStreamNormal(group, localConeAxis, float3(0.0, 0.0, 1.0));
+        if (reflected) { worldConeAxis = -worldConeAxis; }
+        float3 viewDirection = safeNormalize(worldConeApex - cache.currentCam.eye, -worldConeAxis);
+        if (dot(viewDirection, worldConeAxis) >= coneCutoff) {
+            return false;
+        }
+    }
+
+    StructuredBuffer<uint> visibilityStates =
+        resolveUniform(ResourceHandle<StructuredBuffer<uint>>(cache.instanceVisibilityBuffer));
+    uint instanceVisState = isAssemblyPart
+        ? ((group.flags & kStreamAssemblyGroupFlagLateRecovered) != 0u
+            ? kStreamInstanceVisLateVisible : kStreamInstanceVisEarlyVisible)
+        : visibilityStates[group.gpuSceneInstanceIndex];
+    bool early = push.traversalPhase == 0u;
+    bool skipHzb = (instanceFlags & kInstanceToonOverlay) != 0u;
+    if (skipHzb || (cache.cullingFlags & kCullMeshletHZB) == 0u) {
+        if (instanceVisState != (early ? kStreamInstanceVisEarlyVisible : kStreamInstanceVisLateVisible)) {
+            return false;
+        }
+    } else {
+        if (early ? instanceVisState != kStreamInstanceVisEarlyVisible
+                  : (instanceVisState != kStreamInstanceVisEarlyVisible && instanceVisState != kStreamInstanceVisLateVisible)) {
+            return false;
+        }
+        bool deferred = instanceVisState == kStreamInstanceVisLateVisible || (cache.hzbValid != 0u &&
+            streamSphereOccludedCached(worldSphereCenter, worldSphereRadius, cache.previousCam,
+                cache.width, cache.height, cache.hzbMipCount, cache.hzbHandlePrev));
+        if (early) {
+            retryLate = deferred;
+            if (deferred) { return false; }
+        } else if (!deferred || streamSphereOccludedCached(worldSphereCenter, worldSphereRadius, cache.currentCam,
+                cache.width, cache.height, cache.hzbMipCount, cache.hzbHandleCurr)) {
+            return false;
+        }
+    }
+
+    RWStructuredBuffer<CompactStreamVisibleRecord> visibleClusters =
+        resolveUniform(ResourceHandle<RWStructuredBuffer<CompactStreamVisibleRecord>>(cache.visibleClusterBuffer));
+    uint flags = ((instanceFlags & kInstanceDoubleSided) != 0u ? kCompactStreamRecordDoubleSided : 0u) |
+        ((instanceFlags & kInstanceAlphaMasked) != 0u ? kCompactStreamRecordAlphaMasked : 0u);
+    visibleClusters[localRecordIndex] = packStreamVisibleRecord(activeGroupIndex, clusterIndex, flags);
+
+    output.groupIndex = activeGroupIndex;
+    output.pageWord = pageWord;
+    output.positionWord = pageWord + positionOffsetBytes / 4u + vertexOffset * positionStrideWords;
+    output.vertexOffset = vertexOffset;
+    output.triangleBaseByte = pageDeviceOffset + triangleOffsetBytes + triangleOffset;
+    output.recordIndex = recordIndex;
+    output.instanceFlags = instanceFlags;
+    output.packedMeta = packStreamClusterMeta(vertexCount, clusterTriangleCount, clusterIndex, stride3, reflected);
+    output.viewConstantsBuffer = cache.viewConstantsBuffer;
+    float3 affineMagnitude = abs(group.world0.xyz * localSphereCenter.x) +
+        abs(group.world1.xyz * localSphereCenter.y) + abs(group.world2.xyz * localSphereCenter.z) + abs(group.world3.xyz);
+    float affineSlack = max(max(affineMagnitude.x, affineMagnitude.y), affineMagnitude.z) * 0.000002;
+    cullInfo.worldSphere = float4(worldSphereCenter, worldSphereRadius + affineSlack);
+    cullInfo.classificationFlags = cache.classificationFlags |
+        ((!isfinite(rawSphereRadius) || rawSphereRadius < 0.0) ? kStreamClassificationDisableMetadata : 0u);
+    cullInfo.forceHardware = (instanceFlags & (kInstanceAlphaCoverage | kInstanceToonOverlay)) != 0u || cache.tessellationBuffer != 0xffffffffu;
+    cullInfo.maxEdgeLength = asfloat(pageWords[clusterWord + 9u]);
+    cullInfo.rawSphereRadius = rawSphereRadius;
     return true;
 }
 

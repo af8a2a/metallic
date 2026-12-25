@@ -165,6 +165,17 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
         .usesBindlessHeap = true,
     }).transform([&](auto rhiValue) { resolve_ = std::move(rhiValue); });
     if (!result) { return result; }
+    result = ShaderRegistry::instance().getGraphicsPipeline(device, {
+        .vertexShader = {shaders_[3].get()},
+        .fragmentShader = {shaders_[4].get()},
+        .colorFormats = {Format::R32Uint}, .colorAttachmentCount = 1,
+        .depthStencilFormat = Format::D32Sfloat,
+        .rasterization = {.cullMode = CullMode::None},
+        .depthStencil = {.depthTestEnable = true, .depthWriteEnable = true,
+            .depthCompareOp = CompareOp::Always},
+        .usesBindlessHeap = true,
+    }).transform([&](auto rhiValue) { resolveUnconditional_ = std::move(rhiValue); });
+    if (!result) { return result; }
     return {};
 }
 
@@ -298,6 +309,36 @@ Result<> VisibilityHybridRasterizer::resolve(CommandBuffer& commands, Texture& v
     return {};
 }
 
+Result<> VisibilityHybridRasterizer::prepareUnconditionalResolve(CommandBuffer& commands)
+{
+    const BufferBarrierDesc pixelBarrier{
+        .buffer = buffers_[1].get(),
+        .before = kComputeWrite,
+        .after = {PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+    };
+    return commands.synchronize({.buffers = {&pixelBarrier, 1}});
+}
+
+Result<> VisibilityHybridRasterizer::drawUnconditionalResolve(CommandBuffer& commands)
+{
+    commands.beginDebugLabel({.name = "Hybrid raster: merge visibility and depth"});
+    if (auto commandResult = registry_->bind(commands, resources_); !commandResult) {
+        commands.endDebugLabel();
+        return commandResult;
+    }
+    Push resolvePush = push_;
+    resolvePush.streamMode |= (1u << 2u); // kHybridStreamModeUnconditionalResolve
+    if (auto commandResult = commands.bindExecution(resolveUnconditional_->execution(), &resolvePush, sizeof(resolvePush)); !commandResult) {
+        commands.endDebugLabel();
+        return commandResult;
+    }
+    auto draw = commands.draw(3);
+    commands.endDebugLabel();
+    if (!draw) { return draw; }
+    initialized_ = true;
+    return {};
+}
+
 Result<> VisibilityHybridRasterizer::beginClusters(CommandBuffer& commands, float maxPixels,
     uint32_t producerPixelBuffer, uint32_t inputCount, bool stream, bool compact, bool tessellation,
     bool skipEmptyLateRaster)
@@ -380,9 +421,10 @@ Result<> VisibilityHybridRasterizer::prepareStreamClusterCandidates(CommandBuffe
     ComputePipeline& pipeline, MeshletStreamUserPush push, uint32_t maxActiveGroups)
 {
     if (auto commandResult = commands.bindExecution((pipeline).execution()); !commandResult) { return commandResult; }
-    // When the host provides activeGroupCapacity, dispatch phase 1 directly
-    // (excess blocks exit on instruction 1) and skip the phase 0 setup dispatch + barrier.
-    const bool directCount = maxActiveGroups != 0;
+    // For small capacities (<= 8192 groups, <= 64 blocks), dispatch phase 1 directly
+    // to skip the phase 0 setup dispatch + barrier. For large capacities (e.g. 524K),
+    // phase 0 + indirect phase 1 avoids launching thousands of empty workgroups.
+    const bool directCount = maxActiveGroups != 0 && maxActiveGroups <= 8192u;
     const uint32_t startPhase = directCount ? 1u : 0u;
     for (uint32_t phase = startPhase; phase < 4; ++phase) {
         push.activeBuildPhase = phase;
@@ -414,13 +456,16 @@ Result<> VisibilityHybridRasterizer::prepareStreamClusterCandidates(CommandBuffe
 }
 
 Result<> VisibilityHybridRasterizer::cullStreamClusters(CommandBuffer& commands,
-    ComputePipeline& pipeline, MeshletStreamUserPush push)
+    ComputePipeline& pipeline, MeshletStreamUserPush push, bool skipFinalize)
 {
     if (auto commandResult = commands.bindExecution((pipeline).execution()); !commandResult) { return commandResult; }
     push.activeBuildPhase = 0;
     if (auto commandResult = commands.pushBindlessData(&push, sizeof(push)); !commandResult) { return commandResult; }
     const Result<> result = (*candidateArguments_).slice({12, 12}).and_then([&](const auto& bufferSlice) { return commands.dispatchIndirect(bufferSlice); });
     if (!result) { return result; }
+    if (skipFinalize && push_.skipEmptyLateRaster == 0u) {
+        return {};
+    }
     const BufferBarrierDesc barriers[] = {
         {.buffer = clusterBuffer_.get(), .before = kComputeWrite, .after = kComputeRW},
         {.buffer = candidateArguments_.get(), .before = kIndirectRead, .after = kComputeWrite},

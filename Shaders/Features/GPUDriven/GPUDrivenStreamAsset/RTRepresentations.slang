@@ -15,8 +15,18 @@ void buildStreamRTRepresentations(uint item, uint groupRow, GPUDrivenStreamAsset
         sortStreamRTOwners(item + groupRow * (65535u * 64u), push, params);
         return;
     }
-    if (push.activeBuildPhase == 38u || push.activeBuildPhase == 40u) {
+    if (push.activeBuildPhase == 28u || push.activeBuildPhase == 38u || push.activeBuildPhase == 40u) {
         item += groupRow * (65535u * 64u);
+    }
+    if ((push.traversalPhase & 4u) != 0u && push.rasterBindingsBuffer != 0xffffffffu &&
+        (push.activeBuildPhase == 21u || push.activeBuildPhase == 23u ||
+         push.activeBuildPhase == 24u || push.activeBuildPhase == 29u)) {
+        StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindings =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+        if (item >= rasterBindings[0].candidateInstanceCount) { return; }
+        StructuredBuffer<uint> candidateIds =
+            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(rasterBindings[0].candidateInstanceIdsBuffer));
+        item = candidateIds[item];
     }
     uint lane = item & 63u;
     if (push.activeBuildPhase == 22u || push.activeBuildPhase == 25u || push.activeBuildPhase == 27u) {
@@ -109,6 +119,18 @@ void buildStreamRTRepresentations(uint item, uint groupRow, GPUDrivenStreamAsset
             header[0].representationGroupCount = 0u;
             header[0].representationGroupOverflow = 0u;
             header[0].cacheDependencyInvalidations = 0u;
+            if (push.hybridQueueBuffer != 0xffffffffu) {
+                StructuredBuffer<GPUDrivenStreamAssetActiveHeader> rasterHeader = resolveUniform(
+                    ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(push.activeHeaderBuffer));
+                RWStructuredBuffer<uint> indirectArgs = resolveUniform(
+                    ResourceHandle<RWStructuredBuffer<uint>>(push.hybridQueueBuffer));
+                uint activeCount = min(rasterHeader[0].activeGroupCount, rasterHeader[0].activeGroupCapacity);
+                uint groups28 = (activeCount + 63u) / 64u;
+                indirectArgs[0] = min(groups28, 65535u);
+                indirectArgs[1] = groups28 != 0u ? (groups28 + 65534u) / 65535u : 1u;
+                indirectArgs[2] = 1u;
+                indirectArgs[3] = 0u;
+            }
         }
         return;
     }
@@ -163,6 +185,7 @@ void buildStreamRTRepresentations(uint item, uint groupRow, GPUDrivenStreamAsset
         StructuredBuffer<GPUDrivenStreamAssetActiveGroup> rasterGroups = resolveUniform(
             ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
         GPUDrivenStreamAssetActiveGroup group = rasterGroups[item];
+        if ((group.flags & kStreamAssemblyGroupFlagPart) != 0u) { return; }
         if (group.instanceIndex < params.sceneInstanceCount && group.clusterSelectionMask != 0u) {
             InterlockedMax(state[streamRTInstanceBase(params, group.instanceIndex) + 1u], group.lodLevel);
             uint primitiveIndex = group.primitiveIndex;

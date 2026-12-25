@@ -9,6 +9,8 @@ using Metallic.GPUDriven;
 
 [[vk::push_constant]] ConstantBuffer<StreamAssemblyExpandPush> gPush;
 
+static const uint kAssemblyExpandFlagLateRecovered = 1u << 9u;
+
 groupshared uint gAssemblyVisible;
 groupshared uint gUseCoarseProxy;
 groupshared uint gBaseTransformSlot;
@@ -17,60 +19,174 @@ groupshared uint gBaseMissing;
 groupshared uint gBaseSelected;
 groupshared uint gBaseCutBits[32];
 
-// Conservative view-frustum sphere test matching GPUDrivenStreamAsset camera parameters.
-bool assemblySphereVisible(float3 centerWorld, float radiusWorld, GPUDrivenStreamAssetParams params)
+struct AssemblyCameraCache
+{
+    float3 eye;
+    float3 forward;
+    float3 right;
+    float3 up;
+    float zNear;
+    float zFar;
+    float sinX;
+    float cosX;
+    float sinY;
+    float cosY;
+    float pixelScale;
+    float halfH;
+    float halfW;
+    bool isOrtho;
+};
+
+groupshared AssemblyCameraCache gCamCache;
+
+AssemblyCameraCache buildAssemblyCameraCache(ViewCameraConstants cam)
+{
+    AssemblyCameraCache c;
+    c.eye = cam.eye.xyz;
+    c.forward = safeNormalize(cam.center.xyz - cam.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = safeNormalize(cam.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    c.right = safeNormalize(cross(c.forward, cameraUp), float3(1.0, 0.0, 0.0));
+    c.up = safeNormalize(cross(c.right, c.forward), float3(0.0, 1.0, 0.0));
+    c.zNear = max(cam.clipOrtho.x, 0.0001);
+    c.zFar = max(cam.clipOrtho.y, c.zNear + 0.0001);
+    c.isOrtho = cam.upProjection.w > 0.5;
+    float aspect = max(cam.viewport.x, 0.001);
+    float viewportH = max(cam.viewport.z, 1.0);
+    if (c.isOrtho) {
+        float orthoH = max(cam.clipOrtho.z, 0.0001);
+        c.halfH = orthoH * 0.5;
+        c.halfW = c.halfH * aspect;
+        c.pixelScale = viewportH / orthoH;
+        c.sinX = 0.0; c.cosX = 1.0; c.sinY = 0.0; c.cosY = 1.0;
+    } else {
+        float halfFov = clamp(cam.viewport.w, 0.017453292, 3.12413936) * 0.5;
+        c.sinY = sin(halfFov);
+        c.cosY = cos(halfFov);
+        float tanY = c.sinY / max(c.cosY, 1e-5);
+        float tanX = tanY * aspect;
+        float invLenX = rsqrt(1.0 + tanX * tanX);
+        c.sinX = tanX * invLenX;
+        c.cosX = invLenX;
+        c.pixelScale = viewportH / (2.0 * max(tanY, 1e-4));
+        c.halfH = 0.0; c.halfW = 0.0;
+    }
+    return c;
+}
+
+// Conservative view-frustum sphere test using hoisted camera cache.
+bool assemblySphereVisible(float3 centerWorld, float radiusWorld, AssemblyCameraCache cam)
 {
     if (radiusWorld <= 0.0 || !all(isfinite(centerWorld))) { return true; }
-    ViewCameraConstants cam = params.culling;
-    float3 forward = safeNormalize(cam.center.xyz - cam.eye.xyz, float3(0.0, 0.0, -1.0));
-    float3 cameraUp = safeNormalize(cam.upProjection.xyz, float3(0.0, 1.0, 0.0));
-    float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
-    float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
+    float3 rel = centerWorld - cam.eye;
+    float vz = dot(rel, cam.forward);
+    if (vz + radiusWorld < cam.zNear || vz - radiusWorld > cam.zFar) { return false; }
 
-    float3 rel = centerWorld - cam.eye.xyz;
-    float vz = dot(rel, forward);
-    float zNear = max(cam.clipOrtho.x, 0.0001);
-    float zFar = max(cam.clipOrtho.y, zNear + 0.0001);
-    if (vz + radiusWorld < zNear || vz - radiusWorld > zFar) { return false; }
-
-    float vx = dot(rel, right);
-    float vy = dot(rel, up);
-    float aspect = max(cam.viewport.x, 0.001);
-    if (cam.upProjection.w > 0.5) {
-        float halfH = max(cam.clipOrtho.z * 0.5, 0.0001);
-        float halfW = halfH * aspect;
-        return abs(vx) <= halfW + radiusWorld && abs(vy) <= halfH + radiusWorld;
+    float vx = dot(rel, cam.right);
+    float vy = dot(rel, cam.up);
+    if (cam.isOrtho) {
+        return abs(vx) <= cam.halfW + radiusWorld && abs(vy) <= cam.halfH + radiusWorld;
     }
-
-    float halfFov = clamp(cam.viewport.w, 0.017453292, 3.12413936) * 0.5;
-    float sinY = sin(halfFov);
-    float cosY = cos(halfFov);
-    float tanY = sinY / max(cosY, 1e-5);
-    float tanX = tanY * aspect;
-    float invLenX = rsqrt(1.0 + tanX * tanX);
-    float sinX = tanX * invLenX;
-    float cosX = invLenX;
-
-    // Conservative frustum side planes (expanded by sphere radius).
-    if (abs(vx) * cosX - vz * sinX > radiusWorld) { return false; }
-    if (abs(vy) * cosY - vz * sinY > radiusWorld) { return false; }
+    if (abs(vx) * cam.cosX - vz * cam.sinX > radiusWorld) { return false; }
+    if (abs(vy) * cam.cosY - vz * cam.sinY > radiusWorld) { return false; }
     return true;
 }
 
-// Projects a world-space geometric error onto screen pixels for coarse-proxy LOD switching.
-float projectAssemblyErrorPixels(float3 centerWorld, float radiusWorld, float worldError, GPUDrivenStreamAssetParams params)
+// Projects a world-space geometric error onto screen pixels using hoisted camera cache.
+float projectAssemblyErrorPixels(float3 centerWorld, float radiusWorld, float worldError, AssemblyCameraCache cam)
 {
     if (worldError <= 0.0) { return 1e9; }
-    ViewCameraConstants cam = params.culling;
-    float viewportH = max(cam.viewport.z, 1.0);
-    if (cam.upProjection.w > 0.5) {
-        float orthoH = max(cam.clipOrtho.z, 0.0001);
-        return (worldError / orthoH) * viewportH;
+    if (cam.isOrtho) {
+        return worldError * cam.pixelScale;
     }
-    float dist = max(length(centerWorld - cam.eye.xyz) - radiusWorld, max(cam.clipOrtho.x, 0.05));
-    float halfFov = clamp(cam.viewport.w, 0.017453292, 3.12413936) * 0.5;
-    float pixelScale = viewportH / (2.0 * max(tan(halfFov), 1e-4));
-    return (worldError / dist) * pixelScale;
+    float dist = max(length(centerWorld - cam.eye) - radiusWorld, max(cam.zNear, 0.05));
+    return (worldError / dist) * cam.pixelScale;
+}
+
+uint assemblyHzbMipDim(uint baseDim, uint mip)
+{
+    uint d = max(baseDim, 1u);
+    for (uint i = 0u; i < mip; ++i) { d = max(1u, (d + 1u) / 2u); }
+    return d;
+}
+
+uint assemblyHzbMipOffset(uint width, uint height, uint mip)
+{
+    uint offset = 0u;
+    uint w = max(width, 1u);
+    uint h = max(height, 1u);
+    for (uint i = 0u; i < mip; ++i) {
+        offset += w * h;
+        w = max(1u, (w + 1u) / 2u);
+        h = max(1u, (h + 1u) / 2u);
+    }
+    return offset;
+}
+
+float3 assemblyWorldToView(float3 worldPosition, ViewCameraConstants camera)
+{
+    float3 forward = safeNormalize(camera.center.xyz - camera.eye.xyz, float3(0.0, 0.0, -1.0));
+    float3 cameraUp = safeNormalize(camera.upProjection.xyz, float3(0.0, 1.0, 0.0));
+    float3 right = safeNormalize(cross(forward, cameraUp), float3(1.0, 0.0, 0.0));
+    float3 up = safeNormalize(cross(right, forward), float3(0.0, 1.0, 0.0));
+    float3 cameraVector = worldPosition - camera.eye.xyz;
+    return float3(dot(cameraVector, right), dot(cameraVector, up), dot(cameraVector, forward));
+}
+
+bool assemblySphereHzbOccluded(
+    float3 centerWorld,
+    float radiusWorld,
+    ViewCameraConstants hzbCam,
+    GPUDrivenStreamAssetRasterBindings bindings,
+    uint hzbIndex)
+{
+    uint mipCount = min(bindings.hzbMipCount, 16u);
+    uint hzbHandle = hzbIndex == 0u ? bindings.hzbBuffer0 : bindings.hzbBuffer1;
+    if (mipCount == 0u || bindings.width == 0u || bindings.height == 0u ||
+        hzbHandle == 0xffffffffu || radiusWorld <= 0.0 || !all(isfinite(centerWorld))) {
+        return false;
+    }
+    float3 viewCenter = assemblyWorldToView(centerWorld, hzbCam);
+    float zNear = max(hzbCam.clipOrtho.x, 0.0001);
+    float zFar = max(hzbCam.clipOrtho.y, zNear + 0.0001);
+    bool isOrtho = hzbCam.upProjection.w > 0.5;
+    float4 rect;
+    if (!conservativeSphereScreenRect(
+            viewCenter, radiusWorld, float2(float(bindings.width), float(bindings.height)),
+            max(hzbCam.viewport.x, 0.001), clamp(hzbCam.viewport.w, 0.017453292, 3.12413936),
+            isOrtho ? max(hzbCam.clipOrtho.z, 0.0002) : 0.0, zNear, rect)) {
+        return false;
+    }
+    float2 viewport = float2(float(max(bindings.width, 1u)), float(max(bindings.height, 1u)));
+    float2 minPixels = clamp(rect.xy - 0.5, float2(0.0, 0.0), viewport - 1.0);
+    float2 maxPixels = clamp(rect.zw + 0.5, float2(0.0, 0.0), viewport - 1.0);
+    float maxExtent = max(maxPixels.x - minPixels.x, maxPixels.y - minPixels.y);
+    uint mipLevel = min(
+        mipCount - 1u,
+        maxExtent > 1.0 ? uint(ceil(log2(maxExtent))) : 0u);
+    uint mipWidth = assemblyHzbMipDim(bindings.width, mipLevel);
+    uint mipHeight = assemblyHzbMipDim(bindings.height, mipLevel);
+    float mipScale = exp2(-float(mipLevel));
+    uint2 minTexel = min(uint2(minPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    uint2 maxTexel = min(uint2(maxPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    if (any(maxTexel - minTexel > 1u) && (mipLevel + 1u) < mipCount) {
+        ++mipLevel;
+        mipWidth = assemblyHzbMipDim(bindings.width, mipLevel);
+        mipHeight = assemblyHzbMipDim(bindings.height, mipLevel);
+        mipScale *= 0.5;
+        minTexel = min(uint2(minPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+        maxTexel = min(uint2(maxPixels * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    }
+    if (any(maxTexel - minTexel > 1u)) { return false; }
+    uint mipOffset = assemblyHzbMipOffset(bindings.width, bindings.height, mipLevel);
+    StructuredBuffer<float> hzb = resolveUniform(ResourceHandle<StructuredBuffer<float>>(hzbHandle));
+    float d00 = hzb[mipOffset + minTexel.y * mipWidth + minTexel.x];
+    float d10 = hzb[mipOffset + minTexel.y * mipWidth + maxTexel.x];
+    float d01 = hzb[mipOffset + maxTexel.y * mipWidth + minTexel.x];
+    float d11 = hzb[mipOffset + maxTexel.y * mipWidth + maxTexel.x];
+    float depthBias = max(0.002, radiusWorld * 0.01);
+    float nearestZ = max(viewCenter.z - radiusWorld - depthBias, zNear);
+    float nearestDepth = conservativeProjectDepth(nearestZ, zNear, zFar, isOrtho);
+    return conservativeDepthOccluded(nearestDepth, float4(d00, d10, d01, d11));
 }
 
 void transformSphereByBasis(
@@ -131,14 +247,15 @@ bool isGroupOnAssemblyDagCut(
     float partScale, float lodThreshold,
     StructuredBuffer<GPUDrivenStreamAssetGroup> groups,
     StructuredBuffer<uint> topology,
-    GPUDrivenStreamAssetParams params)
+    GPUDrivenStreamAssetParams params,
+    AssemblyCameraCache camCache)
 {
     bool selfOk = (src.lodLevel == 0u);
     if (!selfOk) {
         float3 gc; float gr;
         transformSphereByBasis(currW0, currW1, currW2, currW3,
             float3(src.boundsCenterX, src.boundsCenterY, src.boundsCenterZ), src.boundsRadius, gc, gr);
-        selfOk = projectAssemblyErrorPixels(gc, gr, src.maxQuadricError * partScale, params) <= lodThreshold;
+        selfOk = projectAssemblyErrorPixels(gc, gr, src.maxQuadricError * partScale, camCache) <= lodThreshold;
     }
     if (!selfOk) { return false; }
 
@@ -151,7 +268,7 @@ bool isGroupOnAssemblyDagCut(
             float3 pc; float pr;
             transformSphereByBasis(currW0, currW1, currW2, currW3,
                 float3(pg.boundsCenterX, pg.boundsCenterY, pg.boundsCenterZ), pg.boundsRadius, pc, pr);
-            if (projectAssemblyErrorPixels(pc, pr, pg.maxQuadricError * partScale, params) > lodThreshold) {
+            if (projectAssemblyErrorPixels(pc, pr, pg.maxQuadricError * partScale, camCache) > lodThreshold) {
                 parentTooCoarse = true;
                 break;
             }
@@ -191,6 +308,7 @@ bool emitSingleAssemblyActiveGroup(
     uint templateInstanceIndex,
     uint templateGpuSceneInstanceIndex,
     uint tSlot,
+    uint extraGroupFlags,
     float4 currW0, float4 currW1, float4 currW2, float4 currW3,
     RWStructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups,
     RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader,
@@ -210,7 +328,7 @@ bool emitSingleAssemblyActiveGroup(
     ag.lodLevel = src.lodLevel;
     ag.materialIndex = effectiveMat;
     ag.clusterSelectionMask = src.clusterCount >= 32u ? 0xffffffffu : ((1u << src.clusterCount) - 1u);
-    ag.flags = kActiveGroupResident | kStreamAssemblyGroupFlagPart;
+    ag.flags = kActiveGroupResident | kStreamAssemblyGroupFlagPart | extraGroupFlags;
     ag.instanceIndex = templateInstanceIndex;
     ag.gpuSceneInstanceIndex = templateGpuSceneInstanceIndex;
     ag.padding1 = tSlot;
@@ -232,6 +350,7 @@ void emitPrimitiveGroupsForAssembly(
     uint materialOverride,
     uint templateInstanceIndex,
     uint templateGpuSceneInstanceIndex,
+    uint extraGroupFlags,
     float4 currW0, float4 currW1, float4 currW2, float4 currW3,
     float4 prevW0, float4 prevW1, float4 prevW2, float4 prevW3,
     StructuredBuffer<GPUDrivenStreamAssetPrimitive> primitives,
@@ -241,7 +360,8 @@ void emitPrimitiveGroupsForAssembly(
     RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader,
     RWStructuredBuffer<StreamAssemblyRuntimeTransform> runtimeTransforms,
     RWStructuredBuffer<StreamAssemblyExpandStats> stats,
-    GPUDrivenStreamAssetParams params)
+    GPUDrivenStreamAssetParams params,
+    AssemblyCameraCache camCache)
 {
     if (primitiveIndex >= params.scenePrimitiveCount) { return; }
     GPUDrivenStreamAssetPrimitive prim = primitives[primitiveIndex];
@@ -274,7 +394,7 @@ void emitPrimitiveGroupsForAssembly(
                 GPUDrivenStreamAssetGroup src = groups[gIdx];
                 if (src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
                 if (!isGroupOnAssemblyDagCut(src, currW0, currW1, currW2, currW3,
-                        partScale, lodThreshold, groups, topology, params)) {
+                        partScale, lodThreshold, groups, topology, params, camCache)) {
                     continue;
                 }
                 ++selectedTotal;
@@ -301,7 +421,7 @@ void emitPrimitiveGroupsForAssembly(
                         GPUDrivenStreamAssetGroup src = groups[gIdx];
                         GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
                         if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
-                                templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                                templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot, extraGroupFlags,
                                 currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
                             ++emittedHere;
                         }
@@ -313,12 +433,12 @@ void emitPrimitiveGroupsForAssembly(
                     GPUDrivenStreamAssetGroup src = groups[gIdx];
                     if (src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
                     if (!isGroupOnAssemblyDagCut(src, currW0, currW1, currW2, currW3,
-                            partScale, lodThreshold, groups, topology, params)) {
+                            partScale, lodThreshold, groups, topology, params, camCache)) {
                         continue;
                     }
                     GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
                     if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
-                            templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                            templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot, extraGroupFlags,
                             currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
                         ++emittedHere;
                     }
@@ -347,7 +467,7 @@ void emitPrimitiveGroupsForAssembly(
                     if (src.lodLevel != 0u || src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
                     GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
                     if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
-                            templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                            templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot, extraGroupFlags,
                             currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
                         ++emittedHere;
                     }
@@ -371,7 +491,7 @@ void emitPrimitiveGroupsForAssembly(
             if (state != kStreamPageTableStateResident && state != kStreamPageTableStateLockedFallback) { continue; }
             markAssemblyPageUsed(pageTable, params, src.pageIndex);
             if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
-                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot, extraGroupFlags,
                     currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
                 ++emittedHere;
             }
@@ -389,7 +509,7 @@ void emitPrimitiveGroupsForAssembly(
             uint state = pte.deviceOffsetAndState & kStreamPageTableStateMask;
             if (state != kStreamPageTableStateResident && state != kStreamPageTableStateLockedFallback) { continue; }
             if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
-                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot, extraGroupFlags,
                     currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
                 ++emittedHere;
             }
@@ -408,6 +528,7 @@ void emitBasePrimitiveCooperativeForAssembly(
     uint materialOverride,
     uint templateInstanceIndex,
     uint templateGpuSceneInstanceIndex,
+    uint extraGroupFlags,
     float4 currW0, float4 currW1, float4 currW2, float4 currW3,
     float4 prevW0, float4 prevW1, float4 prevW2, float4 prevW3,
     StructuredBuffer<GPUDrivenStreamAssetPrimitive> primitives,
@@ -417,7 +538,8 @@ void emitBasePrimitiveCooperativeForAssembly(
     RWStructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader,
     RWStructuredBuffer<StreamAssemblyRuntimeTransform> runtimeTransforms,
     RWStructuredBuffer<StreamAssemblyExpandStats> stats,
-    GPUDrivenStreamAssetParams params)
+    GPUDrivenStreamAssetParams params,
+    AssemblyCameraCache camCache)
 {
     if (primitiveIndex >= params.scenePrimitiveCount) { return; }
     GPUDrivenStreamAssetPrimitive prim = primitives[primitiveIndex];
@@ -453,7 +575,7 @@ void emitBasePrimitiveCooperativeForAssembly(
             GPUDrivenStreamAssetGroup src = groups[gIdx];
             if (src.clusterCount == 0u || src.pageIndex >= params.scenePageCount) { continue; }
             if (!isGroupOnAssemblyDagCut(src, currW0, currW1, currW2, currW3,
-                    partScale, lodThreshold, groups, topology, params)) {
+                    partScale, lodThreshold, groups, topology, params, camCache)) {
                 continue;
             }
             ++laneSelected;
@@ -502,7 +624,7 @@ void emitBasePrimitiveCooperativeForAssembly(
                 if (chk.clusterCount != 0u && chk.pageIndex < params.scenePageCount) {
                     onCut = useDagCut
                         ? isGroupOnAssemblyDagCut(chk, currW0, currW1, currW2, currW3,
-                            partScale, lodThreshold, groups, topology, params)
+                            partScale, lodThreshold, groups, topology, params, camCache)
                         : (chk.lodLevel == 0u);
                 }
             }
@@ -510,7 +632,7 @@ void emitBasePrimitiveCooperativeForAssembly(
             GPUDrivenStreamAssetGroup src = groups[gIdx];
             GPUDrivenStreamAssetPageTableEntry pte = pageTable[src.pageIndex];
             if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
-                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot, extraGroupFlags,
                     currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
                 ++laneEmitted;
             }
@@ -534,7 +656,7 @@ void emitBasePrimitiveCooperativeForAssembly(
             if (state != kStreamPageTableStateResident && state != kStreamPageTableStateLockedFallback) { continue; }
             markAssemblyPageUsed(pageTable, params, src.pageIndex);
             if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
-                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot, extraGroupFlags,
                     currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
                 ++laneEmitted;
             }
@@ -554,7 +676,7 @@ void emitBasePrimitiveCooperativeForAssembly(
             uint state = pte.deviceOffsetAndState & kStreamPageTableStateMask;
             if (state != kStreamPageTableStateResident && state != kStreamPageTableStateLockedFallback) { continue; }
             if (emitSingleAssemblyActiveGroup(src, pte, primitiveIndex, effectiveMat,
-                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot,
+                    templateInstanceIndex, templateGpuSceneInstanceIndex, tSlot, extraGroupFlags,
                     currW0, currW1, currW2, currW3, activeGroups, activeHeader, stats)) {
                 ++legacyEmitted;
             }
@@ -594,6 +716,17 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         if (groupID.x == 0u && lane == 0u) {
             StreamAssemblyExpandStats zeroStats = (StreamAssemblyExpandStats)0;
             stats[0] = zeroStats;
+            if (gPush.voxelStatsBuffer != 0xffffffffu) {
+                let voxelStats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.voxelStatsBuffer));
+                voxelStats[0].assemblyVoxelProxies = 0u;
+            }
+            if (gPush.occludedAssembliesBuffer != 0xffffffffu) {
+                let occ = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.occludedAssembliesBuffer));
+                occ[0] = 0u;
+                occ[1] = 0u;
+                occ[2] = 1u;
+                occ[3] = 1u;
+            }
         }
         return;
     }
@@ -605,12 +738,31 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             publishAssemblyDrawIndirect(
                 drawIndirect,
                 min(activeCount * header.maxActiveGroupClusters * kMeshletTriangleChunkCount, params.drawTaskCount));
+            if (gPush.occludedAssembliesBuffer != 0xffffffffu) {
+                let occ = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.occludedAssembliesBuffer));
+                uint occCount = min(occ[0], gPush.occludedAssemblyCapacity);
+                occ[1] = min(occCount, 65535u);
+                occ[2] = occCount != 0u ? (occCount + 65534u) / 65535u : 1u;
+                occ[3] = 1u;
+            }
         }
         return;
     }
 
+    bool isLateRecovery = (gPush.phase == 3u);
+    uint extraGroupFlags = isLateRecovery ? kAssemblyExpandFlagLateRecovered : 0u;
+
     // Phase 1: 1 workgroup (64 lanes) per top-level StreamAssemblyInstance.
-    uint instIdx = groupID.x + groupID.y * 65535u;
+    // Phase 3: 1 workgroup per HZB-occluded assembly from Phase 1 (dispatched indirect).
+    uint workIdx = groupID.x + groupID.y * 65535u;
+    uint instIdx = workIdx;
+    if (isLateRecovery) {
+        if (gPush.occludedAssembliesBuffer == 0xffffffffu) { return; }
+        let occ = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.occludedAssembliesBuffer));
+        uint occCount = min(occ[0], gPush.occludedAssemblyCapacity);
+        if (workIdx >= occCount) { return; }
+        instIdx = occ[4u + workIdx];
+    }
     if (instIdx >= gPush.assemblyInstanceCount) { return; }
 
     let assemblyInstances = resolveUniform(ResourceHandle<StructuredBuffer<StreamAssemblyInstance>>(gPush.assemblyInstancesBuffer));
@@ -618,6 +770,8 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
     StreamAssemblyInstance inst = assemblyInstances[instIdx];
 
     if (lane == 0u) {
+        AssemblyCameraCache camCache0 = buildAssemblyCameraCache(params.culling);
+        gCamCache = camCache0;
         gAssemblyVisible = 0u;
         gUseCoarseProxy = 0u;
         if ((inst.flags & kStreamAssemblyInstFlagVisible) != 0u &&
@@ -632,9 +786,8 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             transformSphereByBasis(cw0, cw1, cw2, cw3,
                 float3(desc.boundsCenterX, desc.boundsCenterY, desc.boundsCenterZ), desc.boundsRadius,
                 asmWorldCenter, asmWorldRadius);
-            if (assemblySphereVisible(asmWorldCenter, asmWorldRadius, params)) {
-                gAssemblyVisible = 1u;
-                InterlockedAdd(stats[0].visibleAssemblies, 1u);
+            if (isLateRecovery || assemblySphereVisible(asmWorldCenter, asmWorldRadius, camCache0)) {
+                bool useCoarse = false;
                 bool hasCoarseFallback =
                     desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex ||
                     ((desc.flags & kStreamAssemblyFlagVoxelCoarseProxy) != 0u &&
@@ -642,8 +795,58 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                 if (hasCoarseFallback && desc.coarseSwitchError > 0.0) {
                     float scale = max(length(cw0.xyz), max(length(cw1.xyz), length(cw2.xyz)));
                     float projPx = projectAssemblyErrorPixels(
-                        asmWorldCenter, asmWorldRadius, desc.coarseSwitchError * scale, params);
+                        asmWorldCenter, asmWorldRadius, desc.coarseSwitchError * scale, camCache0);
                     if (projPx <= max(params.lodPixelError, 0.25)) {
+                        useCoarse = true;
+                    }
+                }
+
+                bool hzbOccluded = false;
+                if (gPush.rasterBindingsBuffer != 0xffffffffu) {
+                    let rbBuf = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(gPush.rasterBindingsBuffer));
+                    GPUDrivenStreamAssetRasterBindings bindings = rbBuf[0];
+                    bool hzbActive = (bindings.cullingFlags & kCullInstanceHZB) != 0u &&
+                        bindings.hzbMipCount > 0u && (isLateRecovery || bindings.hzbValid != 0u);
+                    if (hzbActive) {
+                        uint currentHzb = params.frameIndex & 1u;
+                        if (!isLateRecovery) {
+                            // Only Early HZB-cull assemblies that can be recovered in Phase 3 without pop-in.
+                            bool canRecover = (!useCoarse || desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex) &&
+                                gPush.occludedAssembliesBuffer != 0xffffffffu &&
+                                gPush.occludedAssemblyCapacity > 0u;
+                            if (canRecover) {
+                                float4 pw0 = float4(inst.prevWorld0[0], inst.prevWorld0[1], inst.prevWorld0[2], inst.prevWorld0[3]);
+                                float4 pw1 = float4(inst.prevWorld1[0], inst.prevWorld1[1], inst.prevWorld1[2], inst.prevWorld1[3]);
+                                float4 pw2 = float4(inst.prevWorld2[0], inst.prevWorld2[1], inst.prevWorld2[2], inst.prevWorld2[3]);
+                                float4 pw3 = float4(inst.prevWorld3[0], inst.prevWorld3[1], inst.prevWorld3[2], inst.prevWorld3[3]);
+                                float3 prevC;
+                                float prevR;
+                                transformSphereByBasis(pw0, pw1, pw2, pw3,
+                                    float3(desc.boundsCenterX, desc.boundsCenterY, desc.boundsCenterZ), desc.boundsRadius,
+                                    prevC, prevR);
+                                float3 unionC = 0.5 * (asmWorldCenter + prevC);
+                                float unionR = max(asmWorldRadius, prevR) + 0.5 * length(asmWorldCenter - prevC);
+                                if (assemblySphereHzbOccluded(unionC, unionR, params.previous, bindings, currentHzb ^ 1u)) {
+                                    let occ = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.occludedAssembliesBuffer));
+                                    uint slot = 0u;
+                                    InterlockedAdd(occ[0], 1u, slot);
+                                    if (slot < gPush.occludedAssemblyCapacity) {
+                                        occ[4u + slot] = instIdx;
+                                        hzbOccluded = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            hzbOccluded = assemblySphereHzbOccluded(
+                                asmWorldCenter, asmWorldRadius, params.culling, bindings, currentHzb);
+                        }
+                    }
+                }
+
+                if (!hzbOccluded) {
+                    gAssemblyVisible = 1u;
+                    InterlockedAdd(stats[0].visibleAssemblies, 1u);
+                    if (useCoarse) {
                         gUseCoarseProxy = 1u;
                         InterlockedAdd(stats[0].coarseProxyAssemblies, 1u);
                     }
@@ -653,6 +856,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
     }
     GroupMemoryBarrierWithGroupSync();
     if (gAssemblyVisible == 0u) { return; }
+    AssemblyCameraCache camCache = gCamCache;
 
     StreamAssemblyDescriptor desc = assemblies[inst.assemblyIndex];
     let primitives = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPrimitive>>(gPush.primitivesBuffer));
@@ -673,6 +877,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
     if (gUseCoarseProxy != 0u) {
         if (lane == 0u) {
             bool useVoxelProxy =
+                !isLateRecovery &&
                 (desc.flags & kStreamAssemblyFlagVoxelCoarseProxy) != 0u &&
                 desc.voxelClusterIndex != kStreamAssemblyInvalidIndex &&
                 gPush.voxelDynamicInstancesBuffer != 0xffffffffu &&
@@ -695,7 +900,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                             float3(desc.boundsCenterX, desc.boundsCenterY, desc.boundsCenterZ), desc.boundsRadius,
                             asmWorldC, asmWorldR);
                         float scale = max(length(instCurrW0.xyz), max(length(instCurrW1.xyz), length(instCurrW2.xyz)));
-                        float ultraProjPx = projectAssemblyErrorPixels(asmWorldC, asmWorldR, ultraVoxelSize * scale, params);
+                        float ultraProjPx = projectAssemblyErrorPixels(asmWorldC, asmWorldR, ultraVoxelSize * scale, camCache);
                         if (ultraProjPx <= max(params.lodPixelError, 0.25)) {
                             chosenCluster = desc.ultraFarVoxelClusterIndex;
                         }
@@ -719,11 +924,11 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             } else if (desc.basePrimitiveIndex != kStreamAssemblyInvalidIndex) {
                 emitPrimitiveGroupsForAssembly(
                     desc.basePrimitiveIndex, true, desc.baseMaterialIndex,
-                    inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex,
+                    inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex, extraGroupFlags,
                     instCurrW0, instCurrW1, instCurrW2, instCurrW3,
                     instPrevW0, instPrevW1, instPrevW2, instPrevW3,
                     primitives, groups, pageTable, activeGroups, activeHeader,
-                    runtimeTransforms, stats, params);
+                    runtimeTransforms, stats, params, camCache);
             }
         }
         return;
@@ -734,11 +939,11 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         (desc.flags & kStreamAssemblyFlagKeepBaseWhenExpanded) != 0u) {
         emitBasePrimitiveCooperativeForAssembly(
             lane, desc.basePrimitiveIndex, desc.baseMaterialIndex,
-            inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex,
+            inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex, extraGroupFlags,
             instCurrW0, instCurrW1, instCurrW2, instCurrW3,
             instPrevW0, instPrevW1, instPrevW2, instPrevW3,
             primitives, groups, pageTable, activeGroups, activeHeader,
-            runtimeTransforms, stats, params);
+            runtimeTransforms, stats, params, camCache);
     }
 
     let parts = resolveUniform(ResourceHandle<StructuredBuffer<StreamAssemblyPartPlacement>>(gPush.partsBuffer));
@@ -761,7 +966,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         transformSphereByBasis(partCurrW0, partCurrW1, partCurrW2, partCurrW3,
             float3(part.boundsCenterX, part.boundsCenterY, part.boundsCenterZ), part.boundsRadius,
             partWorldCenter, partWorldRadius);
-        if (!assemblySphereVisible(partWorldCenter, partWorldRadius, params)) {
+        if (!assemblySphereVisible(partWorldCenter, partWorldRadius, camCache)) {
             InterlockedAdd(stats[0].culledParts, 1u);
             continue;
         }
@@ -777,7 +982,8 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         // Tier-2 Mid-LOD Part Fine Voxel Switch (UE6 Two-Level Voxel Pyramid):
         // When a canopy Part's fine ~12 cm voxel projects <= lodPixelError, emit a
         // dynamic StreamVoxelInstance instead of expanding high-triangle foliage meshlets.
-        if ((part.flags & kStreamAssemblyPartFlagVoxelProxy) != 0u &&
+        if (!isLateRecovery &&
+            (part.flags & kStreamAssemblyPartFlagVoxelProxy) != 0u &&
             part.voxelClusterIndex < gPush.voxelClusterCount &&
             gPush.voxelClustersBuffer != 0xffffffffu &&
             gPush.voxelDynamicInstancesBuffer != 0xffffffffu &&
@@ -787,7 +993,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             float partVoxelSize = vClusters[part.voxelClusterIndex].voxelSize;
             float partScale = max(length(partCurrW0.xyz), max(length(partCurrW1.xyz), length(partCurrW2.xyz)));
             float partProjPx = projectAssemblyErrorPixels(
-                partWorldCenter, partWorldRadius, partVoxelSize * partScale, params);
+                partWorldCenter, partWorldRadius, partVoxelSize * partScale, camCache);
             if (partProjPx <= max(params.lodPixelError, 0.25)) {
                 let voxelStats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.voxelStatsBuffer));
                 uint vSlot = 0u;
@@ -816,10 +1022,10 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         InterlockedAdd(stats[0].expandedParts, 1u);
         emitPrimitiveGroupsForAssembly(
             part.partPrimitiveIndex, false, part.materialOverrideIndex,
-            inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex,
+            inst.templateInstanceIndex, inst.templateGpuSceneInstanceIndex, extraGroupFlags,
             partCurrW0, partCurrW1, partCurrW2, partCurrW3,
             partPrevW0, partPrevW1, partPrevW2, partPrevW3,
             primitives, groups, pageTable, activeGroups, activeHeader,
-            runtimeTransforms, stats, params);
+            runtimeTransforms, stats, params, camCache);
     }
 }

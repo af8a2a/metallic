@@ -86,6 +86,22 @@ public uint3 streamSoftwareTriangle(uint triangle, GPUDrivenStreamAssetPush push
     return (meta & kStreamClusterFlagReflected) != 0u ? indices.xzy : indices;
 }
 
+// Coalesced 1-2 dword triangle index decode (halves index buffer loads vs 3x readPageByte).
+public uint3 streamSoftwareTriangleFast(StructuredBuffer<uint> pages, uint triangleByte, uint vertexCount, bool reflected, uint triangle)
+{
+    uint address = triangleByte + triangle * 3u;
+    uint wordIdx = address >> 2u;
+    uint byteOff = address & 3u;
+    uint packed = pages[wordIdx] >> (byteOff * 8u);
+    if (byteOff >= 2u) {
+        packed |= pages[wordIdx + 1u] << ((4u - byteOff) * 8u);
+    }
+    uint3 indices = uint3(packed & 0xffu, (packed >> 8u) & 0xffu, (packed >> 16u) & 0xffu);
+    indices = uint3(indices.x < vertexCount ? indices.x : 0u,
+        indices.y < vertexCount ? indices.y : 0u, indices.z < vertexCount ? indices.z : 0u);
+    return reflected ? indices.xzy : indices;
+}
+
 void rasterStreamClusterCooperative(uint3 group, uint lane, GPUDrivenStreamAssetPush push)
 {
     StructuredBuffer<uint> bins =
@@ -104,6 +120,6 @@ void rasterStreamClusterCooperative(uint3 group, uint lane, GPUDrivenStreamAsset
         uint3 tri = streamSoftwareTriangle(lane, push);
         hybridRasterTriangle(g_StreamSoftwareClip[tri.x], g_StreamSoftwareClip[tri.y], g_StreamSoftwareClip[tri.z],
             packVisibilityId(g_StreamSoftware.recordIndex, lane), (g_StreamSoftware.instanceFlags & kInstanceDoubleSided) != 0u,
-            bins[kHybridBinWidthWord], bins[kHybridBinHeightWord], bins[kHybridBinSubpixelBitsWord], bins[kHybridBinPixelBufferWord]);
+            bins[kHybridBinWidthWord], bins[kHybridBinHeightWord], bins[kHybridBinSubpixelBitsWord], bins[kHybridBinPixelBufferWord], true);
     }
 }

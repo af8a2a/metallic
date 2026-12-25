@@ -29,7 +29,7 @@ void gpuDrivenStreamAssetBuildBlasInputMain(
     let blasHeader = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetBLASHeader>>(push.blasHeaderBuffer));
     let instanceBlas = resolveUniform(ResourceHandle<RWStructuredBuffer<GPUDrivenStreamAssetInstanceBLAS>>(params.rtRepresentationBuffer));
     let blasClusterReferences = resolveUniform(ResourceHandle<RWStructuredBuffer<uint2>>(push.blasClusterReferenceBuffer));
-    uint itemIndex = dispatchThreadID.x;
+    uint itemIndex = dispatchThreadID.x + dispatchThreadID.y * (65535u * 64u);
 
     uint activeCount = min(activeHeader[0].activeGroupCount, activeHeader[0].activeGroupCapacity);
 
@@ -55,6 +55,19 @@ void gpuDrivenStreamAssetBuildBlasInputMain(
             header.representationGroupCount = representationStats.representationGroupCount;
             header.representationGroupOverflow = representationStats.representationGroupOverflow;
             blasHeader[0] = header;
+            if (push.hybridQueueBuffer != 0xffffffffu) {
+                RWStructuredBuffer<uint> indirectArgs = resolveUniform(
+                    ResourceHandle<RWStructuredBuffer<uint>>(push.hybridQueueBuffer));
+                uint activeGroups = (activeCount + 63u) / 64u;
+                indirectArgs[4] = min(activeGroups, 65535u);
+                indirectArgs[5] = activeGroups != 0u ? (activeGroups + 65534u) / 65535u : 1u;
+                indirectArgs[6] = 1u;
+                uint publishItems = max(activeCount, ownerCount);
+                uint publishGroups = (publishItems + 63u) / 64u;
+                indirectArgs[8] = min(publishGroups, 65535u);
+                indirectArgs[9] = publishGroups != 0u ? (publishGroups + 65534u) / 65535u : 1u;
+                indirectArgs[10] = 1u;
+            }
         }
         return;
     }
@@ -298,6 +311,14 @@ void gpuDrivenStreamAssetBuildTlasInputMain(
 
     GPUDrivenStreamAssetParams params = paramsBuffer[0];
     uint instanceIndex = dispatchThreadID.x;
+    if (push.traversalPhase != 0u && push.rasterBindingsBuffer != 0xffffffffu) {
+        StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindings =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+        if (instanceIndex >= rasterBindings[0].candidateInstanceCount) { return; }
+        StructuredBuffer<uint> candidateIds =
+            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(rasterBindings[0].candidateInstanceIdsBuffer));
+        instanceIndex = candidateIds[instanceIndex];
+    }
     if (instanceIndex >= params.sceneInstanceCount) {
         return;
     }

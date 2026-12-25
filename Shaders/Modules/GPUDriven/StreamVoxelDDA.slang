@@ -139,11 +139,9 @@ public bool streamVoxelTraceBrickDDASoft(
     outVoxelIndex = 0u;
     outHitT = 0.0;
 
+    // Branchless zero-guard preserving sign (3 ops instead of 6 branches).
     const float eps = 1e-7;
-    float3 safeDir = float3(
-        abs(rayDir.x) < eps ? (rayDir.x >= 0.0 ? eps : -eps) : rayDir.x,
-        abs(rayDir.y) < eps ? (rayDir.y >= 0.0 ? eps : -eps) : rayDir.y,
-        abs(rayDir.z) < eps ? (rayDir.z >= 0.0 ? eps : -eps) : rayDir.z);
+    float3 safeDir = asfloat(asuint(max(abs(rayDir), float3(eps, eps, eps))) | (asuint(rayDir) & 0x80000000u));
     float3 invDir = 1.0 / safeDir;
 
     float2 hitInterval = streamVoxelIntersectBox(rayOrigin, invDir, float3(0.0), float3(brickMax));
@@ -155,25 +153,19 @@ public bool streamVoxelTraceBrickDDASoft(
     float tEnd = hitInterval.y - bias;
     if (tCurr >= tEnd) {
         tCurr = 0.5 * (hitInterval.x + hitInterval.y);
-        tEnd = hitInterval.y;
+        tEnd = hitInterval.y - max((hitInterval.y - hitInterval.x) * 1e-5, 1e-6);
     }
 
+    // UE6 Voxel.ush::StartDDA: track only uint voxelIdx + tCurr + tNext (no int3 voxel in loop -> -3 VGPRs).
     float3 pos = rayOrigin + safeDir * tCurr;
-    int3 voxel = clamp(int3(floor(pos)), int3(0, 0, 0), int3(brickMax) - int3(1, 1, 1));
-    int3 stepDir = int3(
-        safeDir.x >= 0.0 ? 1 : -1,
-        safeDir.y >= 0.0 ? 1 : -1,
-        safeDir.z >= 0.0 ? 1 : -1);
-    int3 indexStep = int3(stepDir.x, stepDir.y * 4, stepDir.z * 16);
-    uint voxelIdx = uint(voxel.x + voxel.y * 4 + voxel.z * 16);
+    int3 initVoxel = clamp(int3(floor(pos)), int3(0, 0, 0), int3(brickMax) - int3(1, 1, 1));
+    bool3 isPos = safeDir >= 0.0;
+    int3 indexStep = select(isPos, int3(1, 4, 16), int3(-1, -4, -16));
+    uint voxelIdx = uint(initVoxel.x + initVoxel.y * 4 + initVoxel.z * 16);
 
-    float3 nextBound = float3(voxel) + float3(
-        safeDir.x >= 0.0 ? 1.0 : 0.0,
-        safeDir.y >= 0.0 ? 1.0 : 0.0,
-        safeDir.z >= 0.0 ? 1.0 : 0.0);
+    float3 nextBound = float3(initVoxel) + select(isPos, float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0));
     float3 tNext = (nextBound - rayOrigin) * invDir;
     float3 tDelta = abs(invDir);
-    float invDirLenSq = 1.0 / max(dot(safeDir, safeDir), 1e-12);
 
     // At most 3 + 3 + 3 + 1 = 10 voxel traversals inside a 4x4x4 brick.
     // Keep rolled (no [unroll]) to minimize register pressure and I-cache footprint.
@@ -181,18 +173,22 @@ public bool streamVoxelTraceBrickDDASoft(
         // UE6 single-shift MSB occupancy test on reverseBrickBits:
         // voxelIdx in [0..31] tests reverseBrickBits.y (MSB = bit 0), [32..63] tests reverseBrickBits.x.
         uint word = voxelIdx < 32u ? reverseBrickBits.y : reverseBrickBits.x;
-        int hitSign = int(word << (voxelIdx & 31u));
-        if (hitSign < 0) {
+        if (int(word << (voxelIdx & 31u)) < 0) {
             bool accepted = true;
             if (softEdgeNoise >= 0.0) {
-                float3 vCenter = float3(voxel) + float3(0.5, 0.5, 0.5);
+                float3 vCenter = float3(
+                    float(voxelIdx & 3u),
+                    float((voxelIdx >> 2u) & 3u),
+                    float(voxelIdx >> 4u)) + 0.5;
                 float3 toCenter = vCenter - rayOrigin;
+                float invDirLenSq = 1.0 / max(dot(safeDir, safeDir), 1e-12);
                 float tProj = dot(toCenter, safeDir) * invDirLenSq;
                 float3 diff = (rayOrigin + safeDir * tProj) - vCenter;
                 float rDistSq = dot(diff, diff);
                 if (rDistSq > 0.1936) {
-                    float edgeCoverage = saturate((0.74 - sqrt(rDistSq)) * (1.0 / 0.30));
-                    accepted = softEdgeNoise <= (edgeCoverage * edgeCoverage);
+                    // sqrt-free quadratic rDistSq falloff matching ((0.74 - sqrt(rDistSq)) / 0.30)^2.
+                    float edgeProb = saturate((0.5476 - rDistSq) * 2.8248588);
+                    accepted = softEdgeNoise <= (edgeProb * edgeProb);
                 }
             }
             if (accepted) {
@@ -206,21 +202,18 @@ public bool streamVoxelTraceBrickDDASoft(
         // Branchless UE6 NANITE_PLATFORM_RASTER_VOXEL_BRANCHLESS_DDA_STEP
         float tYZ = min(tNext.y, tNext.z);
         float tStep = min(tNext.x, tYZ);
-        bool bX = tNext.x <= tYZ;
-        bool bY = !bX && (tNext.y <= tNext.z);
-        bool bZ = !bX && !bY;
-
         tCurr = tStep;
         if (tCurr >= tEnd) {
             break;
         }
-        voxel.x += bX ? stepDir.x : 0;
-        voxel.y += bY ? stepDir.y : 0;
-        voxel.z += bZ ? stepDir.z : 0;
-        if (any(uint3(voxel) >= brickMax)) {
+        bool bX = tNext.x <= tYZ;
+        bool bY = !bX && (tNext.y <= tNext.z);
+        bool bZ = !bX && !bY;
+
+        voxelIdx = uint(int(voxelIdx) + (bX ? indexStep.x : (bY ? indexStep.y : indexStep.z)));
+        if (voxelIdx >= 64u) {
             break;
         }
-        voxelIdx = uint(int(voxelIdx) + (bX ? indexStep.x : (bY ? indexStep.y : indexStep.z)));
         tNext.x += bX ? tDelta.x : 0.0;
         tNext.y += bY ? tDelta.y : 0.0;
         tNext.z += bZ ? tDelta.z : 0.0;

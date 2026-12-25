@@ -579,36 +579,38 @@ Result<> MeshletStreamRuntime::BLASInputPass::dispatch(
         return makeError(Error::Failure);
     }
 
-    if (auto commandResult = transitionBuffer(commandBuffer, activeGroupBuffer, activeGroupBufferState, ResourceState::General); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, activeHeaderBuffer, activeHeaderBufferState, ResourceState::General); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, blasHeaderBuffer, blasHeaderBufferState, ResourceState::General); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, instanceBlasBuffer, instanceBlasBufferState, ResourceState::General); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, blasBuildInfoBuffer, blasBuildInfoBufferState, ResourceState::General); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(
-        commandBuffer,
-        blasClusterReferenceBuffer,
-        blasClusterReferenceBufferState,
-        ResourceState::General); !commandResult) { return commandResult; }
+    const bool indirect = (threadCount & 0x80000000u) != 0u;
+    const std::array<BufferTransitionRef, 6> refs{{
+        {&activeGroupBuffer, &activeGroupBufferState},
+        {&activeHeaderBuffer, &activeHeaderBufferState},
+        {&blasHeaderBuffer, &blasHeaderBufferState},
+        {&instanceBlasBuffer, &instanceBlasBufferState},
+        {&blasBuildInfoBuffer, &blasBuildInfoBufferState},
+        {&blasClusterReferenceBuffer, &blasClusterReferenceBufferState},
+    }};
+    if (auto commandResult = transitionBuffers(commandBuffer, refs, ResourceState::General, false,
+            PipelineStageBits::ComputeShader); !commandResult) { return commandResult; }
     if (auto commandResult = commandBuffer.bindBindlessHeap(bindlessHeap); !commandResult) { return commandResult; }
     if (auto commandResult = commandBuffer.bindExecution((blasInputPipeline_)->execution(), &push, sizeof(push)); !commandResult) { return commandResult; }
-    const uint32_t workgroupCount = oneWorkgroupPerItem ? threadCount : (threadCount + 63u) / 64u;
-    // Cooperative RT phases flatten this guaranteed Vulkan-sized X grid;
-    // large unique-primitive scenes therefore do not exceed dispatch limits.
-    const uint32_t workgroupCountX = oneWorkgroupPerItem ? std::min(workgroupCount, 65535u) : workgroupCount;
-    const uint32_t workgroupCountY = oneWorkgroupPerItem ? (workgroupCount - 1u) / 65535u + 1u : 1u;
-    if (auto commandResult = commandBuffer.dispatch(workgroupCountX, workgroupCountY, 1); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, activeGroupBuffer, activeGroupBufferState, ResourceState::General, true); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, activeHeaderBuffer, activeHeaderBufferState, ResourceState::General, true); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, blasHeaderBuffer, blasHeaderBufferState, ResourceState::General, true); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, instanceBlasBuffer, instanceBlasBufferState, ResourceState::General, true); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(commandBuffer, blasBuildInfoBuffer, blasBuildInfoBufferState, ResourceState::General, true); !commandResult) { return commandResult; }
-    if (auto commandResult = transitionBuffer(
-        commandBuffer,
-        blasClusterReferenceBuffer,
-        blasClusterReferenceBufferState,
-        ResourceState::General,
-        true); !commandResult) { return commandResult; }
-    return {};
+    if (indirect) {
+        const uint64_t offsetBytes = static_cast<uint64_t>(threadCount & 0x7fffffffu);
+        auto slice = activeHeaderBuffer.slice({offsetBytes, 12u});
+        if (!slice) { return makeError(slice.error()); }
+        if (auto commandResult = commandBuffer.dispatchIndirect(*slice); !commandResult) { return commandResult; }
+    } else {
+        const uint32_t workgroupCount = oneWorkgroupPerItem ? threadCount : (threadCount + 63u) / 64u;
+        // Cooperative RT phases flatten this guaranteed Vulkan-sized X grid;
+        // large unique-primitive scenes therefore do not exceed dispatch limits.
+        const uint32_t workgroupCountX = oneWorkgroupPerItem ? std::min(workgroupCount, 65535u) : workgroupCount;
+        const uint32_t workgroupCountY = oneWorkgroupPerItem ? (workgroupCount - 1u) / 65535u + 1u : 1u;
+        if (auto commandResult = commandBuffer.dispatch(workgroupCountX, workgroupCountY, 1); !commandResult) { return commandResult; }
+    }
+    // One compute memory barrier covers all RT/BLAS storage & indirect buffers
+    // instead of 11 separate per-buffer pipeline barriers per dispatch.
+    return recordMemoryBarrier(commandBuffer,
+        {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+        {PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect | PipelineStageBits::AccelerationStructureBuild,
+         AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::IndirectRead | AccessBits::AccelerationStructureRead});
 }
 
 Result<> MeshletStreamRuntime::GPUFallbackPass::initialize(Device& device, std::string& log)
@@ -885,7 +887,21 @@ void MeshletStreamRuntime::reset()
     distributedPageDemand_ = false;
     currentFrameDistributedDemand_ = true;
     currentFrameQuiescentCutReused_ = false;
-    if (quiescentCutState_) { quiescentCutState_->valid = false; }
+    if (quiescentCutState_) { quiescentCutState_->valid = false; quiescentCutState_->stableFrames = 0; }
+    if (assemblyRayShadowCache_) { *assemblyRayShadowCache_ = {}; }
+    rtIndirectArgsBuffer_.reset();
+    rtIndirectArgsHandle_ = {};
+    rtIndirectArgsBufferState_ = ResourceState::Undefined;
+    hasValidRasterBindings_ = false;
+    currentSlotRasterBindingsValid_ = false;
+    lastValidRasterBindings_ = {};
+    lastRasterWidth_ = 0;
+    lastRasterHeight_ = 0;
+    lastRasterHzbValid_ = 0;
+    sceneMaterialRevision_ = 0;
+    *compactTraversalVisRevision_ = UINT64_MAX;
+    *compactRtVisRevision_ = UINT64_MAX;
+    *compactTlasVisRevision_ = UINT64_MAX;
     lastConsumedFeedbackFrame_ = 0;
     lastConsumedLoadCounter_ = UINT32_MAX;
     lastConsumedLoadOverflowCounter_ = UINT32_MAX;

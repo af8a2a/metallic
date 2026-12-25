@@ -834,6 +834,15 @@ void streamCooperativeLod(uint3 workgroup, uint lane, GPUDrivenStreamAssetPush p
     }
 
     uint instanceIndex = workgroup.x + workgroup.y * 65535u;
+    if (push.traversalPhase != 0u && push.rasterBindingsBuffer != 0xffffffffu) {
+        StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindings =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+        uint candidateCount = rasterBindings[0].candidateInstanceCount;
+        if (instanceIndex >= candidateCount) { return; }
+        StructuredBuffer<uint> candidateIds =
+            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(rasterBindings[0].candidateInstanceIdsBuffer));
+        instanceIndex = candidateIds[instanceIndex];
+    }
     if (instanceIndex >= params.sceneInstanceCount) { return; }
     GPUDrivenStreamAssetInstance instance = instances[instanceIndex];
     uint header = instanceIndex * 4u;

@@ -21,6 +21,12 @@ public:
     [[nodiscard]] Result<> begin(CommandBuffer& commands, float maxPixels);
     Result<> resolve(CommandBuffer& commands, Texture& visibilityTexture, TextureView& visibility,
         Texture& depthTexture, TextureView& depth, bool softwareRasterized = false);
+    // Synchronizes pixelBuffer (ComputeWrite -> FragmentRead) before an unconditional
+    // Early merge inside a caller-managed render pass (LoadOp::DontCare).
+    Result<> prepareUnconditionalResolve(CommandBuffer& commands);
+    // Draws the unconditional fullscreen SW+Voxel merge (CompareOp::Always, no discard,
+    // writes visibility=0/depth=0 for empty pixels) into an already-begun render pass.
+    Result<> drawUnconditionalResolve(CommandBuffer& commands);
     Result<> beginClusters(CommandBuffer& commands, float maxPixels,
         uint32_t producerPixelBuffer, uint32_t inputCount, bool stream, bool compact = false, bool tessellation = false,
         bool skipEmptyLateRaster = false);
@@ -30,7 +36,7 @@ public:
     // Batch metadata culling, then dispatch geometry classification only for
     // survivors. Both kernels share the producer's bindless heap.
     Result<> cullStreamClusters(CommandBuffer& commands, ComputePipeline& pipeline,
-        MeshletStreamUserPush push);
+        MeshletStreamUserPush push, bool skipFinalize = false);
     Buffer& candidateArguments() const { return *candidateArguments_; }
     Result<> finishClusterBins(CommandBuffer& commands);
     Buffer& workloadBuffer() const { return *workloadBuffer_; }
@@ -77,6 +83,7 @@ private:
     std::array<std::unique_ptr<ShaderModule>, 5> shaders_;
     std::array<std::unique_ptr<ComputePipeline>, 3> compute_;
     std::unique_ptr<GraphicsPipeline> resolve_;
+    std::unique_ptr<GraphicsPipeline> resolveUnconditional_;
     std::unique_ptr<Buffer> workloadBuffer_;
     std::unique_ptr<Buffer> clusterBuffer_;
     std::unique_ptr<Buffer> clusterArguments_;

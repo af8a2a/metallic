@@ -32,6 +32,7 @@ struct StreamAssemblyExpandInputs {
     uint32_t voxelDynamicInstanceCapacity = 0u;
     Buffer* voxelClusters = nullptr;
     uint32_t voxelClusterCount = 0u;
+    uint32_t rasterBindingsHandle = UINT32_MAX;
     StreamAssemblyBindingView assembly{};
 };
 
@@ -47,6 +48,8 @@ public:
         uint32_t maxRuntimeTransforms, std::string& log);
 
     Result<> record(CommandBuffer& commands, const StreamAssemblyExpandInputs& inputs, std::string& log);
+    Result<> recordLateRecovery(CommandBuffer& commands, const StreamAssemblyExpandInputs& inputs,
+        bool publishDrawIndirect, std::string& log);
 
     Buffer* runtimeTransformsBuffer() const;
     Buffer* statsBuffer() const;

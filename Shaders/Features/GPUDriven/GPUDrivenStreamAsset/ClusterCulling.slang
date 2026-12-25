@@ -9,14 +9,17 @@ using Metallic.GPUDriven;
 
 // Cluster candidate scans, visibility culling and hybrid bin admission.
 public groupshared uint g_StreamCandidateWaveTotals[8];
+groupshared StreamCullWorkgroupCache g_StreamCullCache;
 
 uint streamPhaseCandidateMask(GPUDrivenStreamAssetActiveGroup group, uint index,
     RWStructuredBuffer<uint> bins, StructuredBuffer<uint> visibility, bool early)
 {
     // Assembly parts are already Tier-1 & Tier-2 frustum-culled by StreamAssemblyExpand;
     // their template gpuSceneInstanceIndex may be hidden/offscreen.
-    uint state = (group.flags & kStreamAssemblyGroupFlagPart) != 0u
-        ? kStreamInstanceVisEarlyVisible
+    bool isAssemblyPart = (group.flags & kStreamAssemblyGroupFlagPart) != 0u;
+    uint state = isAssemblyPart
+        ? ((group.flags & kStreamAssemblyGroupFlagLateRecovered) != 0u
+            ? kStreamInstanceVisLateVisible : kStreamInstanceVisEarlyVisible)
         : visibility[group.gpuSceneInstanceIndex];
     uint capacity = bins[kHybridBinCapacityWord];
     if (early) {
@@ -190,6 +193,58 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
         }
         return;
     }
+    if (lane == 0u) {
+        StructuredBuffer<GPUDrivenStreamAssetParams> paramsBuffer =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetParams>>(push.paramsBuffer));
+        StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindingsBuffer =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+        StructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader =
+            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(push.activeHeaderBuffer));
+        GPUDrivenStreamAssetRasterBindings rb = rasterBindingsBuffer[0];
+        GPUDrivenStreamAssetActiveHeader hdr = activeHeader[0];
+        uint tasks = paramsBuffer[0].drawTaskCount / kMeshletTriangleChunkCount;
+        uint frameIdx = paramsBuffer[0].frameIndex;
+        uint currHzbIdx = frameIdx & 1u;
+        StreamCullWorkgroupCache cache;
+        cache.currentCam = streamBuildCullCameraCache(paramsBuffer[0].culling);
+        cache.previousCam = streamBuildCullCameraCache(paramsBuffer[0].previous);
+        cache.maxRecordCount = tasks;
+        cache.recordBase = rb.visibleRecordBase;
+        cache.recordCapacity = rb.visibleRecordCapacity != 0u ? rb.visibleRecordCapacity : tasks;
+        cache.maxActiveGroupClusters = max(hdr.maxActiveGroupClusters, 1u);
+        cache.activeGroupCount = min(hdr.activeGroupCount, hdr.activeGroupCapacity);
+        cache.scenePageCount = paramsBuffer[0].scenePageCount;
+        cache.pageBufferBytes = paramsBuffer[0].pageBufferBytes;
+        cache.frameIndex = frameIdx;
+        cache.gpuSceneInstanceBuffer = rb.gpuSceneInstanceBuffer;
+        cache.instanceCount = 0u;
+        if (rb.gpuSceneInstanceBuffer != 0xffffffffu) {
+            StructuredBuffer<GPUDrivenPreviewInstance> instances =
+                resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(rb.gpuSceneInstanceBuffer));
+            uint count, stride;
+            instances.GetDimensions(count, stride);
+            cache.instanceCount = count;
+        }
+        cache.skinInstancesBuffer = rb.skinInstancesBuffer;
+        cache.instanceVisibilityBuffer = rb.instanceVisibilityBuffer;
+        cache.visibleClusterBuffer = rb.visibleClusterBuffer;
+        cache.hzbHandleCurr = currHzbIdx == 0u ? rb.hzbBuffer0 : rb.hzbBuffer1;
+        cache.hzbHandlePrev = currHzbIdx == 0u ? rb.hzbBuffer1 : rb.hzbBuffer0;
+        cache.hzbMipCount = rb.hzbMipCount;
+        cache.hzbValid = rb.hzbValid;
+        cache.cullingFlags = rb.cullingFlags;
+        cache.width = rb.width;
+        cache.height = rb.height;
+        cache.classificationFlags = rb.classificationFlags;
+        cache.tessellationBuffer = rb.tessellationBuffer;
+        cache.viewConstantsBuffer = rb.viewConstantsBuffer;
+        cache.displacementBound = rb.displacementBound;
+        g_StreamCullCache = cache;
+        streamInitCullHzbMips(rb.width, rb.height, rb.hzbMipCount);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    StreamCullWorkgroupCache cache = g_StreamCullCache;
+
     uint candidate = hybridFlatGroup(group) * 128u + lane;
     uint capacity = bins[kHybridBinCapacityWord];
     StreamRasterCluster cluster = (StreamRasterCluster)0;
@@ -198,7 +253,7 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
     if (candidate < bins[kHybridBinCandidateCountWord]) {
         uint record = bins[hybridCandidateBase(capacity) + candidate * 2u];
         bool retryLate;
-        visible = loadStreamRasterClusterForCull(record, true, true, push, cluster, cullInfo, retryLate) && cluster.triangleCount != 0u;
+        visible = loadStreamRasterClusterForCullFast(record, cache, push, cluster, cullInfo, retryLate) && cluster.triangleCount != 0u;
         if (push.traversalPhase == 0u && retryLate) {
             uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
             InterlockedOr(bins[hybridRetryBase(capacity) + record / maxGroupClusters], 1u << (record % maxGroupClusters));
@@ -211,17 +266,29 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
         if (visible) { hybridClassifyCluster(bins, kHybridHardwareBin, bins[hybridCandidateBase(capacity) + candidate * 2u], candidate); }
         return;
     }
-    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindings =
-        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
     StructuredBuffer<ViewConstants> views =
-        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(rasterBindings[0].viewConstantsBuffer));
+        resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(cache.viewConstantsBuffer));
+    float2 viewport = float2(bins[kHybridBinWidthWord], bins[kHybridBinHeightWord]);
     // Coverage/tessellation is a semantic HW requirement, independent of
     // the optional sphere fast path and its malformed-sphere fallback.
     bool metadataFastPath = (cullInfo.classificationFlags & kStreamClassificationDisableMetadata) == 0u;
-    bool fastHardware = visible && cullInfo.forceHardware && (divertHardware || metadataFastPath);
-    bool fastSoftware = visible && metadataFastPath && !cullInfo.forceHardware &&
-        streamSphereFitsSoftware(cullInfo, views[0],
-            float2(bins[kHybridBinWidthWord], bins[kHybridBinHeightWord]), maxPixels);
+    bool fusedHeuristic = metadataFastPath && (cullInfo.classificationFlags & kStreamClassificationFusedHeuristic) != 0u;
+    bool fastHardware = false;
+    bool fastSoftware = false;
+    if (visible) {
+        if (fusedHeuristic) {
+            if (cullInfo.forceHardware) {
+                fastHardware = true;
+            } else {
+                fastSoftware = streamSphereFusedSoftware(cullInfo, views[0], viewport, maxPixels, cluster.triangleCount);
+                fastHardware = !fastSoftware;
+            }
+        } else {
+            fastHardware = cullInfo.forceHardware && (divertHardware || metadataFastPath);
+            fastSoftware = metadataFastPath && !cullInfo.forceHardware &&
+                streamSphereFitsSoftware(cullInfo, views[0], viewport, maxPixels);
+        }
+    }
     if (fastHardware || fastSoftware) {
         hybridClassifyCluster(bins, fastHardware ? kHybridHardwareBin : kHybridSoftwareBin,
             bins[hybridCandidateBase(capacity) + candidate * 2u], candidate);

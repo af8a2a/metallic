@@ -944,6 +944,7 @@ public:
     // AS accesses are synchronized by the shared RenderGraph access planner.
     Result<> cmdBuildTopLevelAccelerationStructure(CommandBuffer& commandBuffer,
         const TraversalCheckpoint& checkpoint = {});
+    Result<> cmdExpandAssembliesLate(CommandBuffer& commandBuffer, bool publishDrawIndirect = false);
     Result<> cmdPostTraversal(CommandBuffer& commandBuffer);
     // The coordinator invokes this only after accepting the graphics batch
     // that produced the feedback. The readback has its own GPU completion.
@@ -1062,6 +1063,8 @@ public:
         return patchDiceRasterizer_ ? patchDiceRasterizer_->statsBuffer() : nullptr;
     }
     void setDebugReadbackEnabled(bool enabled) { debugReadbackEnabled_ = enabled; }
+    void setSceneMaterialRevision(uint64_t revision);
+    bool quiescentCutReused() const { return currentFrameQuiescentCutReused_; }
     void appendDebugBindings(std::vector<DebugResourceBinding>& bindings, const std::string& prefix) const;
     void appendReplayBindings(std::vector<profiling::WorkControlReplayBinding>& bindings) const;
     nlohmann::json debugCaptureProvenance() const;
@@ -1424,16 +1427,55 @@ private:
             uint32_t enableGpuLodSelection = 0;
             uint32_t selectedLodLevel = 0;
             uint32_t cullingFlags = 0;
+            uint32_t hzbValid = 0;
+            uint32_t rtLodPolicyRevision = 0;
             uint64_t sceneTransformRevision = 0;
             uint64_t sceneVisibilityRevision = 0;
             uint64_t pageTableMutationSerial = 0;
+            uint64_t clasPublicationRevision = 0;
+            uint32_t clasBuiltPageCount = 0;
+            uint32_t clasRetiringPageCount = 0;
+            uint32_t clasTrackedPageCount = 0;
+            uint64_t streamAssemblyRevision = 0;
+            uint64_t streamVoxelRevision = 0;
+            uint64_t shadingStateRevision = 0;
+            uint64_t sceneMaterialRevision = 0;
+            uint64_t instanceMetaContentRevision = 0;
+            uint32_t gpuSceneInstanceHandle = UINT32_MAX;
             bool operator==(const Signature&) const = default;
         };
         bool valid = false;
         uint64_t builtFrame = 0;
+        uint32_t stableFrames = 0;
         Signature signature{};
     };
     std::shared_ptr<QuiescentCutState> quiescentCutState_ = std::make_shared<QuiescentCutState>();
+    struct AssemblyRayShadowCache {
+        bool expandedValid = false;
+        bool tlasValid = false;
+        uint64_t assemblyRevision = 0;
+        uint64_t shadingRevision = 0;
+        uint64_t materialRevision = 0;
+        uint64_t contentRevision = 0;
+        uint32_t slotCount = 0;
+        uint32_t tlasCapacity = 0;
+        const Buffer* tlasBuffer = nullptr;
+        uint32_t gpuSceneHandle = UINT32_MAX;
+    };
+    std::shared_ptr<AssemblyRayShadowCache> assemblyRayShadowCache_ = std::make_shared<AssemblyRayShadowCache>();
+    std::unique_ptr<Buffer> rtIndirectArgsBuffer_;
+    ResourceLease rtIndirectArgsHandle_;
+    ResourceState rtIndirectArgsBufferState_ = ResourceState::Undefined;
+    bool hasValidRasterBindings_ = false;
+    bool currentSlotRasterBindingsValid_ = false;
+    MeshletStreamGPURasterBindings lastValidRasterBindings_{};
+    uint32_t lastRasterWidth_ = 0;
+    uint32_t lastRasterHeight_ = 0;
+    uint32_t lastRasterHzbValid_ = 0;
+    uint64_t sceneMaterialRevision_ = 0;
+    std::shared_ptr<uint64_t> compactTraversalVisRevision_ = std::make_shared<uint64_t>(UINT64_MAX);
+    std::shared_ptr<uint64_t> compactRtVisRevision_ = std::make_shared<uint64_t>(UINT64_MAX);
+    std::shared_ptr<uint64_t> compactTlasVisRevision_ = std::make_shared<uint64_t>(UINT64_MAX);
     uint32_t lastRasterCullingFlags_ = 0;
     float lastRasterDisplacementBound_ = 0.0f;
     uint64_t lastConsumedFeedbackFrame_ = 0;

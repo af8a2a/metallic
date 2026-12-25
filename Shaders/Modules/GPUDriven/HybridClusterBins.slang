@@ -25,6 +25,7 @@ public static const uint kHybridBinActiveGroupCountWord = 15u;
 // HybridPush::streamMode bitmask.
 public static const uint kHybridStreamModeEnabled = 1u << 0u;
 public static const uint kHybridStreamModeTessellation = 1u << 1u;
+public static const uint kHybridStreamModeUnconditionalResolve = 1u << 2u;
 
 // Header: five counters, capacity, width, height, maxPixels, empty late bin flag,
 // subpixelBits, producer pixel descriptor, candidate count, max group clusters,
@@ -72,6 +73,18 @@ public uint hybridStreamClassifyBase(uint item) { return kHybridBinHeaderWords +
 
 // Per-active-group retry masks for stream early/late culling. At most capacity groups.
 public uint hybridRetryBase(uint capacity) { return hybridBlockBase(capacity) + ((capacity + 127u) / 128u) * kHybridBinCount; }
+
+// 8x8 tiled pixelBuffer address for 8-aligned framebuffers (1920x1080, 1280x720, 640x480, 64x64).
+// Zero extra buffer allocation; falls back to linear layout for odd test extents (e.g. 97x73).
+public uint hybridPixelBufferAddress(uint2 pixel, uint width, uint height)
+{
+    if (((width | height) & 7u) == 0u) {
+        uint tilesX = width >> 3u;
+        return (((pixel.y >> 3u) * tilesX + (pixel.x >> 3u)) << 6u) |
+            ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
+    }
+    return pixel.y * width + pixel.x;
+}
 
 // Classification writes one unique slot per input. Stable GPU compaction keeps
 // equal-depth hardware primitives in the original submission order.
