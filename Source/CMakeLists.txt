@@ -628,7 +628,9 @@ target_compile_definitions(MetallicEditor PRIVATE
 if(WIN32)
     target_compile_definitions(MetallicEditor PRIVATE NOMINMAX)
     target_compile_options(MetallicEditor PRIVATE /EHsc)
-    target_link_libraries(MetallicEditor PRIVATE Comdlg32)
+    target_sources(MetallicEditor PRIVATE Editor/WindowsDisplayLuminance.cpp)
+    set_source_files_properties(Editor/WindowsDisplayLuminance.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    target_link_libraries(MetallicEditor PRIVATE Comdlg32 dxgi)
 endif()
 
 metallic_enable_stable_pch(MetallicEditor)
