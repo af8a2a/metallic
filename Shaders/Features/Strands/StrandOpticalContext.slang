@@ -128,6 +128,48 @@ bool isInsideOpaqueDomVisualHull(StrandOpticalContextParams p, StrandFrame f, fl
     return true;
 }
 
+// Evaluates external macro-scene sky visibility [0, 1] from 4 upper-hemisphere architectural
+// depth probes (Zenith +Y, Upper Back-Left, Upper Back-Right, Upper Front). Only external
+// ceilings/shelves/walls are rasterized into skyProbeDepth, so open studio scenes return 1.0
+// with zero double-counting of head/body self-occlusion.
+float evalExternalMacroSkyVisibility(StrandOpticalContextParams p, float3 worldPos)
+{
+    if (p.skyProbeResolution == 0u) {
+        return 1.0f;
+    }
+    int res = int(p.skyProbeResolution);
+    uint tilePixels = p.skyProbeResolution * p.skyProbeResolution;
+    static const float kSkyWeights[4] = { 0.34f, 0.22f, 0.22f, 0.22f };
+    static const int2 kPcfOffsets[5] = {
+        int2(0, 0), int2(-3, -3), int2(3, -3), int2(-3, 3), int2(3, 3),
+    };
+    float visSum = 0.0f;
+    for (uint v = 0u; v < 4u; ++v) {
+        StrandDomView dv = p.skyViews[v];
+        float3 dc = optProjectToDomView(worldPos, dv);
+        float tileVis = 1.0f;
+        if (dc.x > 0.0f && dc.y > 0.0f && dc.x < 1.0f && dc.y < 1.0f) {
+            int2 baseCell = clamp(int2(floor(dc.xy * float(res))), int2(0), int2(res - 1));
+            float zSpan = max(dv.fwdHalfZ.w * kStrandOpaqueDomZSpanScale, kStrandOpaqueDomZSpanMin);
+            uint tileBase = v * tilePixels;
+            float tapSum = 0.0f;
+            [unroll] for (uint ti = 0u; ti < 5u; ++ti) {
+                int2 c = clamp(baseCell + kPcfOffsets[ti], int2(0), int2(res - 1));
+                float rawDepth = p.skyProbeDepth.load(tileBase + uint(c.y * res + c.x));
+                float tapVis = 1.0f;
+                if (rawDepth < 0.999999f) {
+                    float zOpaque = (rawDepth * 2.0f - 1.0f) * zSpan;
+                    tapVis = 1.0f - smoothstep(0.012f, 0.048f, dc.z - zOpaque);
+                }
+                tapSum += tapVis;
+            }
+            tileVis = tapSum * 0.20f;
+        }
+        visSum += kSkyWeights[v] * tileVis;
+    }
+    return saturate(visSum);
+}
+
 // Pass 0: Clear 48^3 fixed-point extinction grid and pre-bake solid body/head bit once per voxel.
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -250,9 +292,12 @@ void strandOpticalContextIntegrateMain(uint3 tid : SV_DispatchThreadID)
     float3 gx0 = float3(tid) + 0.5f;
     float3 worldPos = boundsMin + gx0 * voxelSize;
 
+    float macroSkyVis = evalExternalMacroSkyVisibility(p, worldPos);
+
     // Solid head/body collider handling: empty deep interior saturates at 12.0; thin skin-adjacent
     // layer AND any voxel containing splatted hair/fur segments project just outside the solid body
-    // surface so GPU trilinear filtering has zero black/OOD bleed.
+    // surface so GPU trilinear filtering has zero black/OOD bleed. Preserve continuous macroSkyVis in
+    // .w for interior voxels so trilinear filtering across skin/body boundaries never bleeds 0.0.
     // For generic opaque-DOM visual hulls, any voxel containing splatted fur (localSigmaT > 0) is
     // strictly open fur space (preventing concave eye-socket/cheek pockets from falsely triggering
     // deep-interior tau=12 saturation).
@@ -266,7 +311,7 @@ void strandOpticalContextIntegrateMain(uint3 tid : SV_DispatchThreadID)
         if (hasAnalyticColliders) {
             float sdf = evalHeadCollidersSdf(p, worldPos);
             if (sdf < -0.055f * charD && localSigmaT <= 1e-4f) {
-                resolveUniform(p.outOpticalContextLut)[tid] = float4(kOptTauMax, kOptTauMax, kOptTauMax, 0.0f);
+                resolveUniform(p.outOpticalContextLut)[tid] = float4(kOptTauMax, kOptTauMax, kOptTauMax, macroSkyVis);
                 return;
             }
             float3 grad = evalHeadCollidersGrad(p, worldPos, max(0.003f * charD, 0.001f));
@@ -297,7 +342,7 @@ void strandOpticalContextIntegrateMain(uint3 tid : SV_DispatchThreadID)
                 }
             }
             if (allSolidNeighbors) {
-                resolveUniform(p.outOpticalContextLut)[tid] = float4(kOptTauMax, kOptTauMax, kOptTauMax, 0.0f);
+                resolveUniform(p.outOpticalContextLut)[tid] = float4(kOptTauMax, kOptTauMax, kOptTauMax, macroSkyVis);
                 return;
             }
             float len2 = dot(outDir, outDir);
@@ -376,5 +421,5 @@ void strandOpticalContextIntegrateMain(uint3 tid : SV_DispatchThreadID)
     }
 
     float tauAvg = clamp(-log(max(sumTrans, kOptMinTrans)), 0.0f, kOptTauMax);
-    resolveUniform(p.outOpticalContextLut)[tid] = float4(tauUp, tauDown, tauAvg, localSigmaT);
+    resolveUniform(p.outOpticalContextLut)[tid] = float4(tauUp, tauDown, tauAvg, macroSkyVis);
 }

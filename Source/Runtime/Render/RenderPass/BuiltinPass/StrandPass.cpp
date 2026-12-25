@@ -307,6 +307,227 @@ StrandDomView buildStrandDomView(float3 center, float3 ext, float3 toLight)
     view.fwdHalfZ[3] = halfZ;
     return view;
 }
+
+constexpr uint32_t kStrandSkyProbeResolution = 64u;
+constexpr uint32_t kStrandSkyProbeViewCount = 4u;
+
+void transformLocalAabbToWorld(const float4x4& m, float3 localMin, float3 localMax,
+                               float3& outWorldMin, float3& outWorldMax)
+{
+    const float3 lCenter = (localMin + localMax) * 0.5f;
+    const float3 lExt = (localMax - localMin) * 0.5f;
+    const float4 cW = m * float4(lCenter.x, lCenter.y, lCenter.z, 1.0f);
+    const float4 ax = m * float4(1.0f, 0.0f, 0.0f, 0.0f);
+    const float4 ay = m * float4(0.0f, 1.0f, 0.0f, 0.0f);
+    const float4 az = m * float4(0.0f, 0.0f, 1.0f, 0.0f);
+    const float3 wExt{
+        std::abs(ax.x) * lExt.x + std::abs(ay.x) * lExt.y + std::abs(az.x) * lExt.z,
+        std::abs(ax.y) * lExt.x + std::abs(ay.y) * lExt.y + std::abs(az.y) * lExt.z,
+        std::abs(ax.z) * lExt.x + std::abs(ay.z) * lExt.y + std::abs(az.z) * lExt.z,
+    };
+    const float3 center{cW.x, cW.y, cW.z};
+    outWorldMin = center - wExt;
+    outWorldMax = center + wExt;
+}
+
+bool bakeExternalSkyProbeDepths(const scene::Scene& scene, float3 optMin, float3 optMax, uint32_t tileRes,
+                                StrandDomView (&outViews)[kStrandSkyProbeViewCount],
+                                std::vector<float>& outDepths)
+{
+    outDepths.clear();
+    const auto& primitives = scene.renderPrimitives();
+    const auto& materials = scene.materials();
+    const float3 optSpan{
+        std::max(optMax.x - optMin.x, 0.05f),
+        std::max(optMax.y - optMin.y, 0.05f),
+        std::max(optMax.z - optMin.z, 0.05f),
+    };
+    const float3 optCenter = (optMin + optMax) * 0.5f;
+    const float3 optExt = optSpan * 0.5f;
+    const float aboveThresholdY = optMax.y + std::max(0.02f, 0.04f * optSpan.y);
+    const float tallWallMinTopY = optMin.y + 0.75f * optSpan.y;
+
+    struct ExternalCandidate
+    {
+        const scene::RenderNode* node = nullptr;
+        const scene::RenderPrimitive* prim = nullptr;
+        float3 worldMin{0.0f};
+        float3 worldMax{0.0f};
+    };
+    std::vector<ExternalCandidate> candidates;
+    float maxArchRadius = length(optExt);
+
+    for (const scene::RenderNode& node : scene.renderNodes()) {
+        if (!node.visible || node.renderPrimitiveIndex < 0 ||
+            static_cast<size_t>(node.renderPrimitiveIndex) >= primitives.size()) {
+            continue;
+        }
+        const scene::RenderPrimitive& prim = primitives[node.renderPrimitiveIndex];
+        if (prim.mode != 4 || prim.positions.empty()) {
+            continue;
+        }
+        const int32_t matIdx = node.materialIndex >= 0 ? node.materialIndex : prim.materialIndex;
+        if (matIdx >= 0 && static_cast<size_t>(matIdx) < materials.size()) {
+            const scene::RenderMaterial& mat = materials[matIdx];
+            if (mat.alphaMode == "BLEND" || mat.transmissionFactor > 0.25f) {
+                continue;
+            }
+        }
+        float3 localMin{0.0f};
+        float3 localMax{0.0f};
+        if (prim.localBounds.valid) {
+            localMin = prim.localBounds.min;
+            localMax = prim.localBounds.max;
+        } else {
+            localMin = float3(std::numeric_limits<float>::max());
+            localMax = float3(std::numeric_limits<float>::lowest());
+            for (const float3& pos : prim.positions) {
+                localMin.x = std::min(localMin.x, pos.x);
+                localMin.y = std::min(localMin.y, pos.y);
+                localMin.z = std::min(localMin.z, pos.z);
+                localMax.x = std::max(localMax.x, pos.x);
+                localMax.y = std::max(localMax.y, pos.y);
+                localMax.z = std::max(localMax.z, pos.z);
+            }
+        }
+        float3 wMin{0.0f};
+        float3 wMax{0.0f};
+        transformLocalAabbToWorld(node.worldMatrix, localMin, localMax, wMin, wMax);
+        const bool aboveGroom = wMax.y > aboveThresholdY;
+        const bool wideTallWall =
+            (wMax.y > tallWallMinTopY) &&
+            (wMin.x < optMin.x - optSpan.x || wMax.x > optMax.x + optSpan.x ||
+             wMin.z < optMin.z - optSpan.z || wMax.z > optMax.z + optSpan.z);
+        if (!aboveGroom && !wideTallWall) {
+            continue;
+        }
+        const float3 cornerDelta{
+            std::max(std::abs(wMin.x - optCenter.x), std::abs(wMax.x - optCenter.x)),
+            std::max(std::abs(wMin.y - optCenter.y), std::abs(wMax.y - optCenter.y)),
+            std::max(std::abs(wMin.z - optCenter.z), std::abs(wMax.z - optCenter.z)),
+        };
+        maxArchRadius = std::max(maxArchRadius, length(cornerDelta));
+        candidates.push_back({&node, &prim, wMin, wMax});
+    }
+
+    if (candidates.empty()) {
+        return false;
+    }
+
+    const float3 skyDirs[kStrandSkyProbeViewCount] = {
+        float3{0.0f, 1.0f, 0.0f},
+        normalize(float3{-0.75f, 0.50f, -0.4330127f}),
+        normalize(float3{0.75f, 0.50f, -0.4330127f}),
+        normalize(float3{0.0f, 0.50f, 0.8660254f}),
+    };
+    const float3 probeExt = optExt * 1.15f;
+    const float minHalfZForArch = (maxArchRadius + 0.5f) / kStrandOpaqueDomZSpanScale;
+    for (uint32_t v = 0u; v < kStrandSkyProbeViewCount; ++v) {
+        outViews[v] = buildStrandDomView(optCenter, probeExt, skyDirs[v]);
+        outViews[v].fwdHalfZ[3] = std::max(outViews[v].fwdHalfZ[3], minHalfZForArch);
+    }
+
+    const uint32_t tilePixels = tileRes * tileRes;
+    outDepths.assign(size_t(kStrandSkyProbeViewCount) * tilePixels, 1.0f);
+    const float resF = float(tileRes);
+    const int maxCoord = int(tileRes) - 1;
+
+    for (uint32_t v = 0u; v < kStrandSkyProbeViewCount; ++v) {
+        float* tile = outDepths.data() + size_t(v) * tilePixels;
+        const StrandDomView& dv = outViews[v];
+        const float3 dvOrigin{dv.originSlab[0], dv.originSlab[1], dv.originSlab[2]};
+        const float3 dvRight{dv.rightHalfX[0], dv.rightHalfX[1], dv.rightHalfX[2]};
+        const float3 dvUp{dv.upHalfY[0], dv.upHalfY[1], dv.upHalfY[2]};
+        const float3 dvFwd{dv.fwdHalfZ[0], dv.fwdHalfZ[1], dv.fwdHalfZ[2]};
+        const float halfX = std::max(dv.rightHalfX[3], 1e-6f);
+        const float halfY = std::max(dv.upHalfY[3], 1e-6f);
+        const float zSpan = std::max(dv.fwdHalfZ[3] * kStrandOpaqueDomZSpanScale, kStrandOpaqueDomZSpanMin);
+
+        for (const ExternalCandidate& cand : candidates) {
+            const float3 wCenter = (cand.worldMin + cand.worldMax) * 0.5f;
+            const float3 wExt = (cand.worldMax - cand.worldMin) * 0.5f;
+            const float3 relC = wCenter - dvOrigin;
+            const float radX = std::abs(dvRight.x) * wExt.x + std::abs(dvRight.y) * wExt.y + std::abs(dvRight.z) * wExt.z;
+            const float radY = std::abs(dvUp.x) * wExt.x + std::abs(dvUp.y) * wExt.y + std::abs(dvUp.z) * wExt.z;
+            const float radZ = std::abs(dvFwd.x) * wExt.x + std::abs(dvFwd.y) * wExt.y + std::abs(dvFwd.z) * wExt.z;
+            if (std::abs(dot(relC, dvRight)) > halfX + radX ||
+                std::abs(dot(relC, dvUp)) > halfY + radY ||
+                dot(relC, dvFwd) - radZ >= zSpan) {
+                continue;
+            }
+
+            float row0[4]{}, row1[4]{}, row2[4]{};
+            computeOpaqueDepthClipRows(dv, cand.node->worldMatrix, row0, row1, row2);
+            const auto projectVert = [&](const float3& pos) -> float3 {
+                const float x = row0[0] * pos.x + row0[1] * pos.y + row0[2] * pos.z + row0[3];
+                const float y = row1[0] * pos.x + row1[1] * pos.y + row1[2] * pos.z + row1[3];
+                const float z = row2[0] * pos.x + row2[1] * pos.y + row2[2] * pos.z + row2[3];
+                return {(x * 0.5f + 0.5f) * resF, (y * 0.5f + 0.5f) * resF, z};
+            };
+
+            const auto& positions = cand.prim->positions;
+            const auto& indices = cand.prim->indices;
+            const bool indexed = !indices.empty();
+            const size_t triCount = indexed ? (indices.size() / 3u) : (positions.size() / 3u);
+            for (size_t t = 0u; t < triCount; ++t) {
+                const uint32_t i0 = indexed ? indices[t * 3u + 0u] : uint32_t(t * 3u + 0u);
+                const uint32_t i1 = indexed ? indices[t * 3u + 1u] : uint32_t(t * 3u + 1u);
+                const uint32_t i2 = indexed ? indices[t * 3u + 2u] : uint32_t(t * 3u + 2u);
+                if (i0 >= positions.size() || i1 >= positions.size() || i2 >= positions.size()) {
+                    continue;
+                }
+                float3 p0 = projectVert(positions[i0]);
+                float3 p1 = projectVert(positions[i1]);
+                float3 p2 = projectVert(positions[i2]);
+                if (std::min({p0.z, p1.z, p2.z}) >= 1.0f) {
+                    continue;
+                }
+                const int minX = std::max(0, int(std::floor(std::min({p0.x, p1.x, p2.x}))));
+                const int maxX = std::min(maxCoord, int(std::ceil(std::max({p0.x, p1.x, p2.x}))));
+                if (minX > maxX) {
+                    continue;
+                }
+                const int minY = std::max(0, int(std::floor(std::min({p0.y, p1.y, p2.y}))));
+                const int maxY = std::min(maxCoord, int(std::ceil(std::max({p0.y, p1.y, p2.y}))));
+                if (minY > maxY) {
+                    continue;
+                }
+                double area = (double(p1.x) - double(p0.x)) * (double(p2.y) - double(p0.y)) -
+                              (double(p1.y) - double(p0.y)) * (double(p2.x) - double(p0.x));
+                if (std::abs(area) < 1e-8) {
+                    continue;
+                }
+                if (area < 0.0) {
+                    std::swap(p1, p2);
+                    area = -area;
+                }
+                const double invArea = 1.0 / area;
+                for (int py = minY; py <= maxY; ++py) {
+                    const double cy = double(py) + 0.5;
+                    float* rowPtr = tile + size_t(py) * tileRes;
+                    for (int px = minX; px <= maxX; ++px) {
+                        const double cx = double(px) + 0.5;
+                        const double w0 = (double(p2.x) - double(p1.x)) * (cy - double(p1.y)) -
+                                          (double(p2.y) - double(p1.y)) * (cx - double(p1.x));
+                        if (w0 < -1e-6) { continue; }
+                        const double w1 = (double(p0.x) - double(p2.x)) * (cy - double(p2.y)) -
+                                          (double(p0.y) - double(p2.y)) * (cx - double(p2.x));
+                        if (w1 < -1e-6) { continue; }
+                        const double w2 = (double(p1.x) - double(p0.x)) * (cy - double(p0.y)) -
+                                          (double(p1.y) - double(p0.y)) * (cx - double(p0.x));
+                        if (w2 < -1e-6) { continue; }
+                        const float z = std::max(
+                            0.0f, float((w0 * double(p0.z) + w1 * double(p1.z) + w2 * double(p2.z)) * invArea));
+                        if (z < rowPtr[px]) {
+                            rowPtr[px] = z;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
 void collectStrandSceneLights(const RenderWorld* world, float3 groomCenter, uint32_t maxDomViews,
                               std::vector<StrandSceneLight>& outLights,
                               std::vector<StrandDomLightCandidate>* outDomViews = nullptr)
@@ -2677,6 +2898,9 @@ public:
                     frameCtx->retain(opticalContextView_);
                 }
 
+                const scene::Scene* activeScene =
+                    context.world() != nullptr ? context.world()->scene() : context.runtimeScene();
+                const uint64_t activeSceneId = activeScene != nullptr ? activeScene->resourceIdentity() : 0ull;
                 const auto* groomSub = context.subsystem<GroomSubsystem>();
                 const bool hasDynamicSim = (groomSub != nullptr) &&
                     (groomSub->snapshot().hasSimulationData() || groomSub->snapshot().hasScalpDeformData());
@@ -2684,7 +2908,9 @@ public:
                 const bool boundsChanged =
                     std::memcmp(lastOptBoundsMin_, publishedFrame.optBoundsMinCharD, sizeof(lastOptBoundsMin_)) != 0 ||
                     std::memcmp(lastOptInvExtent_, publishedFrame.optBoundsInvExtentFlag, sizeof(lastOptInvExtent_)) != 0;
-                const bool needsBake = !opticalContextBaked_ || hasDynamicSim || boundsChanged ||
+                const bool skyProbeChanged =
+                    !skyProbeBaked_ || skyProbeSceneId_ != activeSceneId || boundsChanged;
+                const bool needsBake = !opticalContextBaked_ || hasDynamicSim || boundsChanged || skyProbeChanged ||
                     lastOptSegmentsBuffer_ != segments.buffer() ||
                     lastOptSegmentCount_ != publishedFrame.segmentCount ||
                     lastOptGroomRevision_ != groomGeomRev ||
@@ -2778,6 +3004,52 @@ public:
                         }
                     }
                     op.useOpaqueDomHull = useOpaqueDomHull;
+
+                    if (skyProbeChanged) {
+                        std::vector<float> skyDepths;
+                        const float3 optMax = optMin + optExtent;
+                        skyProbeActive_ = (activeScene != nullptr) &&
+                            bakeExternalSkyProbeDepths(*activeScene, optMin, optMax, kStrandSkyProbeResolution,
+                                                       cachedSkyViews_, skyDepths);
+                        if (skyProbeActive_) {
+                            const uint64_t skyBytes = uint64_t(skyDepths.size()) * sizeof(float);
+                            if (!skyProbeDepthBuffer_ || skyProbeDepthBuffer_->desc().size != skyBytes) {
+                                auto createdSky = device_->createBuffer(BufferDesc{
+                                    .size = skyBytes,
+                                    .usage = BufferUsageBits::Storage | BufferUsageBits::TransferDestination,
+                                    .memoryLocation = MemoryLocation::Device,
+                                });
+                                if (!createdSky || !*createdSky) {
+                                    return makeError(createdSky ? Error::Failure : createdSky.error());
+                                }
+                                skyProbeDepthBuffer_ = std::move(*createdSky);
+                            }
+                            bool wroteSkyTransfer = false;
+                            if (auto r = stageAndCopy(*device_, commands, skyProbeDepthBuffer_.get(), 0,
+                                                      skyDepths.data(), static_cast<size_t>(skyBytes),
+                                                      wroteSkyTransfer);
+                                !r) {
+                                return r;
+                            }
+                            if (wroteSkyTransfer) {
+                                if (auto r = transferToShadersBarrier(commands); !r) {
+                                    return r;
+                                }
+                            }
+                        }
+                        skyProbeSceneId_ = activeSceneId;
+                        skyProbeBaked_ = true;
+                    }
+                    if (skyProbeActive_ && skyProbeDepthBuffer_) {
+                        if (auto* frameCtx = RenderFrameContext::from(commands)) {
+                            frameCtx->retain(skyProbeDepthBuffer_);
+                        }
+                        op.skyProbeDepth = optWriter.bufferSpan<float>(skyProbeDepthBuffer_.get());
+                        op.skyProbeResolution = kStrandSkyProbeResolution;
+                        std::memcpy(op.skyViews, cachedSkyViews_, sizeof(op.skyViews));
+                    } else {
+                        op.skyProbeResolution = 0u;
+                    }
 
                     auto opEncoded = optWriter.encode(op, kStrandOpticalContextABI);
                     if (!opEncoded) {
@@ -3035,6 +3307,11 @@ private:
     float lastOptDensity_ = 1.0f;
     float lastOptBoundsMin_[4]{};
     float lastOptInvExtent_[4]{};
+    std::shared_ptr<Buffer> skyProbeDepthBuffer_;
+    uint64_t skyProbeSceneId_ = 0;
+    bool skyProbeBaked_ = false;
+    bool skyProbeActive_ = false;
+    StrandDomView cachedSkyViews_[kStrandSkyProbeViewCount]{};
     std::vector<StrandSegmentHot> segmentsHot_;
     std::vector<StrandSegmentCold> segmentsCold_;
     float3 boundsMin_{0.0f, 0.0f, 0.0f};

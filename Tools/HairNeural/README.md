@@ -227,4 +227,24 @@ absent) and exact single-bounce diffuse-lobe albedo equivalence (`diffuseReflect
 | Showcase (`1920x1080`, RTX 5060 CoopVec FP16) | Strands / Segments | `DualScattering` (`Total / Fiber`) | **`Neural Balanced`** (`Total / Fiber / Active`) | **`Neural Quality`** (`Total / Fiber / Active`) |
 |---|---:|---:|---:|---:|
 | **`groom-fur-library`** *(static cached LUT)* | `84,000` / `252,000` | `7.60 / 4.43 ms` | **`9.65 / 5.75 / 5.12 ms`** (`>103 FPS`) | `10.29 / 6.88 / 6.37 ms` |
-| **`groom-orange-tabby-neural`** *(live `0.45 ms` LUT)* | `327,680` / `983,040` | `16.43 / 4.76 ms` | **`17.95 / 6.66 / 5.32 ms`** (`+1.52 ms`) | `18.85 / 7.73 / 6.47 ms` |
+| **`groom-orange-tabby-neural`** *(live `0.48 ms` LUT)* | `327,680` / `983,040` | `16.43 / 4.76 ms` | **`17.50 / 6.16 / 5.06 ms`** (`+0.92 ms`) | `18.52 / 7.41 / 6.16 ms` |
+
+#### 4. Orange Tabby 327K Fur Alignment vs 128-spp / 24-Bounce Hardware LSS Path Tracing (`MetallicGroomSample --compare-fur-pt`)
+
+Evaluated on `OrangeTabbyBogu.metallic_scene.json` (`295,470` exact `Strands.counts` fur pixels,
+`8` `RTXCRFarField` materials, rest pose, `1920x1080`, `EV100 = 0.0` + `ACES2`) against linear FP32
+`32 x 4 = 128 spp`, `maxDepth = 24` Hardware LSS Path Tracing (`11.24 s` GPU, `351.9 ms/4spp`),
+with the cached 4-tile external-architecture upper-hemisphere sky-probe depth baker (`4 x 64x64`,
+`64 KB`, baked once per static scene into `opticalContextLut.w`, `0.000 ms` per frame when cached,
+`0` primitives / `macroSkyVis = 1.0` on open studio scenes so `--compare-neural-pt` remains bit-exact
+at `16.69 / 16.44 dB`):
+
+| Config (`295,470` Fur px) | `DualScattering` `furOnly` / `face` / `body` | **`Neural Balanced` (`2x32` CoopVec)** `furOnly` / `face` / `body` | **`Neural Quality` (`4x64` CoopVec)** `furOnly` / `face` / `body` | `Total` (`Dual / Bal / Qual`) |
+|---|---|---|---|---|
+| **Photometric** (`env=1.0`, `var=0.0`) | `16.25` (`0.1177`) / `14.73` / `16.56 dB` | `16.19` (`0.1198`, `+0.91 dB` vs no-sky-occ) / **`15.64` (`+0.91`)** / `16.27 dB` | **`16.42` (`+0.17`, MAE `0.1139`)** / **`14.82`** / **`16.75 dB` (`+0.19`)** | `16.58 / 17.50 / 18.52 ms` |
+| **Authored** (`env=0.70`, `var=0.24`) | `16.50` (`0.1132`) / `14.87` / `16.85 dB` | `16.29` (`0.1178`, `+0.88 dB` vs no-sky-occ) / **`15.67` (`+0.80`)** / `16.38 dB` | `16.48` (**MAE `0.1125`**) / `14.79` / `16.84 dB` | `16.09 / 17.34 / 18.81 ms` |
+
+On the Bogu top-shelf / left-divider shadowed regions (`Shadow Crown/Head`), external architectural
+macro sky & shelf occlusion lifts `Neural Quality` from `13.94 -> 16.00 dB` (**`+2.07 dB`** over
+`Dual 13.93 dB`) and `Neural Balanced` from `13.34 -> 15.34 dB` (**`+1.41 dB`** over `Dual`),
+while keeping `ChestnutLob` human hair at `16.69 / 16.44 dB` (`+0.46 / +0.21 dB` over `Dual 16.23 dB`).

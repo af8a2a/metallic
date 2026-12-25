@@ -13,6 +13,7 @@ using StrandOptUInt = uint32_t;
 using StrandOptHotROBuf = GPUBufferSpan;
 using StrandOptFrameROBuf = GPUBufferSpan;
 using StrandOptDensityRWBuf = GPUBufferSpan;
+using StrandOptFloatROBuf = GPUBufferSpan;
 using StrandOptLutRWTex3D = GPUResourceHandle<ResourceViewKind::StorageImage>;
 using StrandOptSampled2D = GPUResourceHandle<ResourceViewKind::SampledImage>;
 #else
@@ -22,6 +23,7 @@ typealias StrandOptUInt = uint;
 typealias StrandOptHotROBuf = BufferSpan<StrandSegmentHot>;
 typealias StrandOptFrameROBuf = BufferSpan<StrandFrame>;
 typealias StrandOptDensityRWBuf = RWBufferSpan<uint>;
+typealias StrandOptFloatROBuf = BufferSpan<float>;
 typealias StrandOptLutRWTex3D = ResourceHandle<RWTexture3D<float4>>;
 typealias StrandOptSampled2D = ResourceHandle<Texture2D<float4>>;
 #endif
@@ -40,7 +42,7 @@ struct StrandOpticalContextParams
     StrandOptHotROBuf segmentsHot;
     StrandOptFrameROBuf frame;
     StrandOptDensityRWBuf densityGrid;          // 48^3 fixed-point (1/1024 m^-1) atomic extinction grid
-    StrandOptLutRWTex3D outOpticalContextLut;   // 48^3 RGBA16F (tauUp, tauDown, tauAvg, localSigmaT)
+    StrandOptLutRWTex3D outOpticalContextLut;   // 48^3 RGBA16F (tauUp, tauDown, tauAvg, macroSkyVis)
     StrandOptUInt segmentCount;
     StrandOptUInt colliderCount;
     STRAND_OPT_FLOAT4(boundsMinScale);          // xyz: boundsMin, w: optical calibration multiplier
@@ -51,14 +53,19 @@ struct StrandOpticalContextParams
     StrandOptUInt pad0;
     StrandOptUInt pad1;
     GroomSimColliderCapsule colliders[kGroomMaxColliders];
+    StrandOptFloatROBuf skyProbeDepth;          // Optional 4-tile upper-hemisphere external-architecture depth probes
+    StrandOptUInt skyProbeResolution;           // Per-tile resolution (e.g. 64) when active, 0 when open sky
+    StrandDomView skyViews[4];                  // Orthographic external-sky probe views (+Y, back-left, back-right, front)
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandOpticalContextABI = 0x5354524f50544332ull; // "STROPTC2"
-static_assert(sizeof(StrandOpticalContextParams) == 368 &&
+inline constexpr uint64_t kStrandOpticalContextABI = 0x5354524f50544333ull; // "STROPTC3"
+static_assert(sizeof(StrandOpticalContextParams) == 640 &&
               offsetof(StrandOpticalContextParams, boundsMinScale) == 48 &&
               offsetof(StrandOpticalContextParams, opaqueDomDepth) == 96 &&
-              offsetof(StrandOpticalContextParams, colliders) == 112);
+              offsetof(StrandOpticalContextParams, colliders) == 112 &&
+              offsetof(StrandOpticalContextParams, skyProbeDepth) == 368 &&
+              offsetof(StrandOpticalContextParams, skyViews) == 384);
 #endif
 
 #undef STRAND_OPT_FLOAT4

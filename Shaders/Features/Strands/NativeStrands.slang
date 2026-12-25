@@ -2374,11 +2374,12 @@ void sampleDomTauLightAndNearNearestDirect(
 
 void sampleStrandOpticalContextLut(
     StrandParameters p, StrandFrame f, float3 worldPos,
-    out float tauUp, out float tauDown, out float tauAvg)
+    out float tauUp, out float tauDown, out float tauAvg, out float macroSkyVis)
 {
     tauUp = 0.0;
     tauDown = 0.0;
     tauAvg = 0.0;
+    macroSkyVis = 1.0;
     if (p.hasOpticalContext == 0u || f.optBoundsInvExtentFlag.w <= 0.5) { return; }
     float3 uvw = (worldPos - f.optBoundsMinCharD.xyz) * f.optBoundsInvExtentFlag.xyz;
     if (any(uvw < float3(0.0)) || any(uvw > float3(1.0))) { return; }
@@ -2387,6 +2388,7 @@ void sampleStrandOpticalContextLut(
     tauUp = min(max(ctx.x, 0.0) * densityScale, 12.0);
     tauDown = min(max(ctx.y, 0.0) * densityScale, 12.0);
     tauAvg = min(max(ctx.z, 0.0) * densityScale, 12.0);
+    macroSkyVis = saturate(ctx.w);
 }
 
 // Unified environment dome radiance triplet (E_upper, E_lower, E_spec) across Metallic's 3 indirect backends
@@ -3578,6 +3580,8 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float neuralTauUp = 0.0;
         float neuralTauDown = 0.0;
         float neuralTauAvg = 0.0;
+        float neuralMacroSkyVis = 1.0;
+        float neuralEnclosedArch = 0.0;
         float3 neuralKeyDir = domLightDir;
         bool needNeuralEval = false;
 
@@ -3720,12 +3724,13 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             // geometric projected fiber extinction; feed un-inflated physical optical depth into the
             // MLP (bypassing artistic shadowDensity) so all 5 optical-depth features share a single
             // physical density calibration matching Hardware LSS geometry and training data.
+            sampleStrandOpticalContextLut(p, f, posWS, neuralTauUp, neuralTauDown, neuralTauAvg, neuralMacroSkyVis);
+            neuralEnclosedArch = saturate((0.92 - neuralMacroSkyVis) * 2.0);
             float headTau = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0 && opaqueHeadVis < 0.999)
-                ? (-log(max(opaqueHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength)
+                ? (-log(max(opaqueHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength * (1.0 - neuralEnclosedArch))
                 : 0.0;
             neuralTauLight = min(max(opticalDepthHair, 0.0) * domTauScale + headTau, 24.0);
             neuralTauNear = min(max(opticalDepthNearHair, 0.0) * domTauScale + (headWithinNear ? headTau : 0.0), 12.0);
-            sampleStrandOpticalContextLut(p, f, posWS, neuralTauUp, neuralTauDown, neuralTauAvg);
 
             // Resolve primary key light direction for MLP query.
             if (primarySceneLightIdx != 0xffffffffu) {
@@ -3760,12 +3765,13 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             bool isFullGamutWeights = (p.neuralFlags & 4u) != 0u;
             if (needNeuralEval) {
                 transRgb = exp2(-2.0 * max(sigmaA, float3(0.0)) * 1.44269504);
-                // RTXCRFarField fur/plush fibers blend (1 - w_d) Chiang dielectric scattering with
-                // w_d Kajiya-Kay diffuse reflection (exact hemispherical albedo = diffuseTint).
+                // RTXCRFarField fur/plush fibers (baseColor.w > 1.5) blend (1 - w_d) Chiang dielectric
+                // scattering with w_d Kajiya-Kay diffuse reflection (hemispherical albedo = diffuseTint).
                 // Match the exact single-bounce albedo F_cyl + (1 - F_cyl) * T_eff =
                 // (1 - w_d) * (F_cyl + (1 - F_cyl) * T0) + w_d * diffuseTint so multi-bounce fur
-                // scattering reflects diffuse-lobe absorption (identity when w_d == 0 or T0=diff=1).
-                float ffDiffuseWeight = saturate(fiberParams.melanin.z);
+                // scattering reflects diffuse-lobe absorption (identity on RTXCRChiang human hair).
+                bool isAuthoredFarField = fiberParams.baseColor.w > 1.5;
+                float ffDiffuseWeight = isAuthoredFarField ? saturate(fiberParams.melanin.z) : 0.0;
                 if (ffDiffuseWeight > 1e-4) {
                     float fCyl = lerp(dualPre.f0, 0.16, 0.35);
                     float3 diffTint = saturate(fiberParams.diffuseTint.rgb);
@@ -4021,7 +4027,10 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                             slHeadVis = lerp(1.0, opaqueHeadVis, domWeight);
                         }
                     }
-                    float slDirectVis = slDirect * lerp(1.0, slHeadVis, opaqueHeadShadowStrength);
+                    float effectiveHeadShadow = (wantNeural && neuralEnclosedArch > 1e-4)
+                        ? lerp(opaqueHeadShadowStrength, 1.0, neuralEnclosedArch)
+                        : opaqueHeadShadowStrength;
+                    float slDirectVis = slDirect * lerp(1.0, slHeadVis, effectiveHeadShadow);
                     float slPeakIllum = max(slScaledIllum.r, max(slScaledIllum.g, slScaledIllum.b));
                     float slDirectEnergy = layerWeight * slDirectVis * slPeakIllum;
                     float slSinThetaI, slCosPhi;
@@ -4040,26 +4049,30 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                 slHeadVis, opaqueHeadShadowStrength, multiScatterStrength)
                             : float3(0.0);
                         float3 slMs = slDual;
+                        float slExtOpaqueVis = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0 && neuralEnclosedArch > 1e-4)
+                            ? lerp(1.0, lerp(0.05, 1.0, slHeadVis), neuralEnclosedArch)
+                            : 1.0;
                         if (isPrimaryNeuralLight) {
-                            slMs = slScaledIllum * cachedNeuralOut.phiMs * neuralMsScale;
+                            slMs = slScaledIllum * cachedNeuralOut.phiMs * (slExtOpaqueVis * neuralMsScale);
                         } else if (isSecondaryNeuralLight) {
-                            // Energy-conserving spherical-mean normalized 2nd-order Beer-Lambert
-                            // multiple-scattering transfer for secondary lights (zero extra MLP evals):
-                            // g(tau) = (1 + 0.60*tau) * exp(-0.28*tau) normalized by the 3-point
-                            // spherical mean (0.5*tauAvg + 0.25*tauUp + 0.25*tauDown) preserves exact
-                            // White-Furnace reciprocity (secWeight == 1 in uniform media) without
-                            // collapsing under simultaneous ceiling/shelf + body occlusion.
+                            // Energy-conserving hemi-normalized 2nd-order Beer-Lambert multiple-scattering
+                            // transfer for secondary lights (zero extra MLP evals):
+                            // g(tau) = (1 + 0.60*tau) * exp(-0.28*tau) normalized by the 2-hemisphere
+                            // optical-context mean preserves exact White-Furnace reciprocity (secWeight == 1
+                            // in uniform media) and matches 64-bounce MC directional energy (~0.98 ratio).
+                            // Inside enclosed external architecture (macroSkyVis < 0.92, e.g. shelves/rooms),
+                            // solid opaque occluders attenuate directly via slExtOpaqueVis rather than
+                            // forward-scattering through walls, while open studio hair preserves full wrap.
                             float slHeadTau = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0 && slHeadVis < 0.999)
-                                ? (-log(max(slHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength)
+                                ? (-log(max(slHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength * (1.0 - neuralEnclosedArch))
                                 : 0.0;
                             float slTauPhys = min(max(slTau / max(shadowDensity, 0.01), 0.0) * domTauScale + slHeadTau, 24.0);
                             float gSl = (1.0 + 0.60 * slTauPhys) * exp(-0.28 * slTauPhys);
                             float gMean = max(
-                                0.50 * ((1.0 + 0.60 * neuralTauAvg) * exp(-0.28 * neuralTauAvg)) +
-                                0.25 * ((1.0 + 0.60 * neuralTauUp) * exp(-0.28 * neuralTauUp)) +
-                                0.25 * ((1.0 + 0.60 * neuralTauDown) * exp(-0.28 * neuralTauDown)),
+                                0.5 * ((1.0 + 0.60 * neuralTauUp) * exp(-0.28 * neuralTauUp) +
+                                       (1.0 + 0.60 * neuralTauDown) * exp(-0.28 * neuralTauDown)),
                                 0.25);
-                            float secWeight = clamp(gSl / gMean, 0.15, 2.5);
+                            float secWeight = clamp(gSl / gMean, 0.15, 2.5) * slExtOpaqueVis;
                             float3 secPhiMs = cachedNeuralOut.psiEnv * ((1.0 - cachedNeuralOut.rEnvSs) * (0.25 / kStrandPi));
                             slMs = slScaledIllum * secPhiMs * (secWeight * neuralMsScale);
                         }
@@ -4076,6 +4089,17 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 p, f, tid.xy, rcPixelCache, posWS, tangentWS, normalWS, wo,
                 cuticleAngleDeg, dualPre, envRotSC, frontLayerDetail, layer == 0u,
                 eUpper, eLower, eSpec);
+            bool useIblOnlyMacroOcc =
+                (!kStrandSpecHasLumenGi || p.hasLumenGi == 0u || p.lumenGiParams.y <= 0.0) &&
+                (!kStrandSpecHasLumenRc || p.hasLumenRc == 0u || p.lumenGiParams.y <= 0.0) &&
+                (p.hasEnvIBL != 0u && p.envParams.x > 0.0) &&
+                (p.shadows != 0u && opaqueHeadShadowStrength > 0.0);
+            if (useIblOnlyMacroOcc && neuralMacroSkyVis < 0.999) {
+                // Physical external-architecture sky visibility baked into opticalContextLut.w (1.0 in open studio scenes).
+                eUpper *= lerp(0.06, 1.0, neuralMacroSkyVis);
+                eLower *= lerp(0.10, 1.0, neuralMacroSkyVis * neuralMacroSkyVis);
+                eSpec *= lerp(0.08, 1.0, neuralMacroSkyVis);
+            }
             // When the 3D optical context LUT + anatomical head colliders are active, psiEnv already
             // encodes macroscopic scalp/volume occlusion; retain only subtle sub-voxel hairline
             // contact micro-AO rather than double-occluding the crown with full legacy scalp/root AO.
