@@ -82,6 +82,8 @@ struct StrandFrame
     STRAND_FLOAT4(domViewWeights);  // normalized per-view shadow weights for Hair->Opaque cast shadows (sum = 1)
     STRAND_FLOAT4(lodParams);       // x: radiusScale (>=1), y: opacityScale, z: domScale, w: screenCoverage
     STRAND_FLOAT4(jitter);          // xy: current Halton pixel jitter, zw: previous pixel jitter
+    STRAND_FLOAT4(optBoundsMinCharD);      // xyz: 3D optical context LUT boundsMin, w: characteristic diameter D_groom
+    STRAND_FLOAT4(optBoundsInvExtentFlag); // xyz: 1 / (optBoundsMax - optBoundsMin), w: >0 when optical context valid
 };
 struct StrandSceneLight
 {
@@ -106,6 +108,7 @@ using StrandFloat4Buffer = GPUBufferSpan;
 using StrandSceneLightBuffer = GPUBufferSpan;
 using StrandRcIndirectionBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
 using StrandRcClipmapBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
+using StrandNeuralWeightBuffer = GPUResourceHandle<ResourceViewKind::RawBuffer>;
 using StrandStorage = GPUResourceHandle<ResourceViewKind::StorageImage>;
 using StrandCounts = StrandStorage;
 using StrandDepthStorage = StrandStorage;
@@ -134,6 +137,7 @@ typealias StrandFloat4Buffer = BufferSpan<float4>;
 typealias StrandSceneLightBuffer = BufferSpan<StrandSceneLight>;
 typealias StrandRcIndirectionBuffer = ResourceHandle<StructuredBuffer<uint>>;
 typealias StrandRcClipmapBuffer = ResourceHandle<StructuredBuffer<Metallic.Lumen.LumenRadianceCacheClipmap>>;
+typealias StrandNeuralWeightBuffer = ResourceHandle<ByteAddressBuffer>;
 typealias StrandStorage = ResourceHandle<RWTexture2D<float4>>;
 typealias StrandCounts = ResourceHandle<RWTexture2D<uint4>>;
 typealias StrandDepthStorage = ResourceHandle<RWTexture2D<float>>;
@@ -267,9 +271,23 @@ struct StrandParameters
     STRAND_FLOAT4(temporalLayerParams); // x: coreOpacityThreshold, y: coreTransitionBand, zw: reserved
     STRAND_FLOAT4(lumenGiGridZ);        // LumenTranslucencyVolume log-depth mapping (B, O, S, activeSlices)
     STRAND_FLOAT4(lumenGiParams);       // x: textureDepth, y: lumenGiIntensity, z: strandDepthOpacityThreshold, w: reserved
+    StrandSampled3D opticalContextLut;  // Optional 48^3 RGBA16F Lebedev-14 (tauUp, tauDown, tauAvg, localSigmaT)
+    StrandSampler opticalContextSampler;// Linear clamp-to-edge sampler for opticalContextLut
+    StrandNeuralWeightBuffer neuralWeightBuffer; // Optional FP16 MLP weights (Portable or CoopVec InferencingOptimal)
+    StrandUInt hasOpticalContext;       // 1 when opticalContextLut is bound and valid
+    StrandUInt neuralMode;              // 0: DualScattering, 1: NeuralMS, 2: SplitCompare (Dual | Neural)
+    StrandUInt neuralLayerStrategy;     // 0: Cached (8mm/tangent), 1: AllLayers, 2: FrontLayerOnly
+    StrandUInt neuralDebugView;         // 0: None, 1: TauLight, 2: TauNear, 3: TauAvg, 4: PhiMs, 5: PsiEnv, 6: DiffHeatmap
+    StrandUInt neuralFlags;             // bit 0: neural weights valid, bit 1: coopVec active
+    STRAND_UINT4(neuralWeightOffsets0); // layers 0..3 weight byte offsets
+    STRAND_UINT4(neuralWeightOffsets1); // layers 4..7 weight byte offsets
+    STRAND_UINT4(neuralBiasOffsets0);   // layers 0..3 bias byte offsets
+    STRAND_UINT4(neuralBiasOffsets1);   // layers 4..7 bias byte offsets
+    STRAND_FLOAT4(neuralDecodeParams);  // x: logitMin (-10), y: logitMax (6), z: expShift (3), w: whiteFurnaceCap (1.05)
+    STRAND_FLOAT4(neuralParams);        // x: splitPos [0..1], y: domTauScale, z: contextDensityScale, w: diffGain
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440014ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440015ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
 inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445407ull;
 inline constexpr uint32_t kStrandOctNormalValidBit = 0x80000000u;
@@ -294,13 +312,15 @@ inline uint32_t packStrandOctNormal(float nx, float ny, float nz) noexcept
 inline constexpr uint64_t kStrandSegmentTotalStride = sizeof(StrandSegmentHot) + sizeof(StrandSegmentCold);
 static_assert(sizeof(StrandSegmentHot) == 64 && sizeof(StrandSegmentCold) == 48 && kStrandSegmentTotalStride == 112);
 static_assert(sizeof(StrandProjectedSegment) == 64 && sizeof(StrandVisibilityRecord) == 16);
-static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeof(StrandFrame) == 496);
+static_assert(sizeof(StrandCamera) == 64 && sizeof(StrandDomView) == 64 && sizeof(StrandFrame) == 528);
 static_assert(sizeof(StrandSceneLight) == 80);
 static_assert(sizeof(StrandOpaqueDepthParams) == 96 && offsetof(StrandOpaqueDepthParams, clipRow0) == 48);
 static_assert(sizeof(StrandTemporalResolveParams) == 176 && offsetof(StrandTemporalResolveParams, params) == 112 &&
               offsetof(StrandTemporalResolveParams, strandIdentity) == 144 &&
               offsetof(StrandTemporalResolveParams, hdrPreExposure) == 160);
-static_assert(sizeof(StrandParameters) == 608 && offsetof(StrandParameters, light) == 400);
+static_assert(sizeof(StrandParameters) == 736 && offsetof(StrandParameters, light) == 400 &&
+              offsetof(StrandParameters, opticalContextLut) == 608 &&
+              offsetof(StrandParameters, neuralWeightOffsets0) == 640);
 #else
 // A DOM view can shadow only the part of the receiver lit from that direction.
 float strandOpaqueShadowWeight(float lightWeight, float NoL)
