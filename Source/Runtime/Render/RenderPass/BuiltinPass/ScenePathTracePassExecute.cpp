@@ -852,7 +852,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             }
             legacyShadowParametersZero = shadows[0].parameters == unshadowedParameters_.get();
         }
-        if (boolProperty(context.properties(), "exportUpscalerGuides", false)) {
+        const bool writeUpscalerGuides = boolProperty(context.properties(), "exportUpscalerGuides", false) &&
+            (context.isOutputConsumed("motionVectors") || context.isOutputConsumed("deviceDepth"));
+        if (writeUpscalerGuides) {
             const auto motion = context.outputTexture("motionVectors");
             const auto depth = context.outputTexture("deviceDepth");
             if (!motion.valid() || !depth.valid() || motion.view() == nullptr || depth.view() == nullptr ||
@@ -863,7 +865,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, upscalerDepth), .textureView = depth.view()});
             push.deferredSettings |= kScenePathTraceExportUpscalerGuides;
         }
-        if (boolProperty(context.properties(), "exportAlphaBlendMask", false)) {
+        const bool writeAlphaBlendMask = boolProperty(context.properties(), "exportAlphaBlendMask", false) &&
+            context.isOutputConsumed("alphaBlendMask");
+        if (writeAlphaBlendMask) {
             const auto alphaMask = context.outputTexture("alphaBlendMask");
             if (!alphaMask.valid() || alphaMask.view() == nullptr ||
                 alphaMask.texture()->desc().format != Format::R8Unorm) {
@@ -1034,7 +1038,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             !pathDiagnosticsEnabled() &&
             push.debugView == kScenePathTraceDebugViewFinal && push.debugFlags == 0u &&
             decalBuffers_[0] == nullptr &&
-            !boolProperty(context.properties(), "exportAlphaBlendMask", false) &&
+            !writeAlphaBlendMask &&
             !compiledExportToonSurfaceMask_ &&
             !compiledExportSubsurfaceBuffers_ &&
             (info.reserved & 1u) == 0u &&
@@ -1924,11 +1928,12 @@ ScenePathTracePass::StageResources ScenePathTracePass::stageResources(RenderGrap
         for (const char* name : {"shadowParameters", "moonShadowParameters", "virtualShadowLights"}) {
             if (context.inputBuffer(name).valid()) { resources.uses.push_back({name, Access::BufferShaderRead}); }
         }
-        if (boolProperty(context.properties(), "exportUpscalerGuides", false)) {
+        if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
             resources.uses.push_back({"output.motionVectors", Access::TextureStorageWrite});
             resources.uses.push_back({"deviceDepth", Access::TextureStorageWrite});
         }
-        if (boolProperty(context.properties(), "exportAlphaBlendMask", false)) {
+        if (boolProperty(context.properties(), "exportAlphaBlendMask", false) &&
+            context.isOutputConsumed("alphaBlendMask")) {
             resources.uses.push_back({"alphaBlendMask", Access::TextureStorageWrite});
         }
         if (compiledExportToonSurfaceMask_) {

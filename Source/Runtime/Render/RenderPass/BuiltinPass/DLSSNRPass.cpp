@@ -50,6 +50,20 @@ public:
         return reflection;
     }
 
+    std::vector<RenderGraphPassThrough> passThroughOutputs(
+        const RenderGraphCompileContext&) const override
+    {
+        if (!isPassThrough()) { return {}; }
+        return {{"inputColor", "color"}};
+    }
+
+    std::vector<std::string> unusedInputs(
+        const RenderGraphCompileContext&) const override
+    {
+        if (!isPassThrough()) { return {}; }
+        return {"motionVectors", "depth"};
+    }
+
     std::vector<RenderGraphRuntimeSetting> runtimeSettings() const override
     {
         auto enabled = runtimeBoolSetting("enabled", "Enable DLSS-NR (Experimental)", true, true);
@@ -76,36 +90,60 @@ public:
         };
     }
 
+    Result<> prepare(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        hdrBypass_ = !properties().value("displayReferredInput", false);
+        if (context.device == nullptr) { return {}; }
+        if (context.width == 0 || context.height == 0) {
+            log = "DLSSNRPass requires a device, graphics queue and non-zero dimensions";
+            return makeError(Error::InvalidArgument);
+        }
+        if (device_ != context.device) {
+            runtime_.reset();
+            sliderProgram_.clear();
+            hasHistory_ = false;
+            failed_ = false;
+            hdrBypassWarned_ = false;
+            device_ = context.device;
+        }
+        if (!properties().value("enabled", true)) {
+            hdrBypassWarned_ = false;
+            return {};
+        }
+        if (hdrBypass_) {
+            log = "DLSS-NR requires SDR RGBA8 input; preserving the fixed linear-HDR renderer output without NR";
+            if (!properties().value("fallbackToInput", true)) { return makeError(Error::Unsupported); }
+            if (!hdrBypassWarned_) {
+                spdlog::warn("[DLSS-NR] {}", log);
+                hdrBypassWarned_ = true;
+            }
+            return {};
+        }
+        if (failed_ && !properties().value("fallbackToInput", true)) {
+            failed_ = false;
+        }
+        if (runtime_ == nullptr && !failed_) {
+            auto runtime = std::make_unique<vulkan::DLSSNRContext>();
+            auto result = runtime->initialize(*context.device, log);
+            if (!result) {
+                if (!properties().value("fallbackToInput", true)) { return result; }
+                spdlog::warn("[DLSS-NR] {}; passing through input color", log);
+                failed_ = true;
+                return {};
+            }
+            runtime_ = std::move(runtime);
+        }
+        return {};
+    }
+
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
-        runtime_.reset();
-        sliderProgram_.clear();
-        device_ = context.device;
-        hasHistory_ = false;
-        failed_ = false;
-        hdrBypass_ = !properties().value("displayReferredInput", false);
         if (context.device == nullptr || context.graphicsQueue == nullptr ||
             context.width == 0 || context.height == 0) {
             log = "DLSSNRPass requires a device, graphics queue and non-zero dimensions";
             return makeError(Error::InvalidArgument);
         }
-        if (!properties().value("enabled", true)) { return {}; }
-        if (hdrBypass_) {
-            log = "DLSS-NR requires SDR RGBA8 input; preserving the fixed linear-HDR renderer output without NR";
-            if (!properties().value("fallbackToInput", true)) { return makeError(Error::Unsupported); }
-            spdlog::warn("[DLSS-NR] {}", log);
-            return {};
-        }
-        auto runtime = std::make_unique<vulkan::DLSSNRContext>();
-        auto result = runtime->initialize(*context.device, log);
-        if (!result) {
-            if (!properties().value("fallbackToInput", true)) { return result; }
-            spdlog::warn("[DLSS-NR] {}; passing through input color", log);
-            failed_ = true;
-            return {};
-        }
-        runtime_ = std::move(runtime);
-        return {};
+        return prepare(context, log);
     }
 
     Result<> execute(RenderGraphExecutionContext& context) override
@@ -115,6 +153,13 @@ public:
         const auto motion = context.inputTexture("motionVectors");
         const auto depth = context.inputTexture("depth");
         const auto& properties = context.properties();
+        if (context.isOutputPassThrough("color")) {
+            if (hdrBypass_ && properties.value("enabled", true) && !properties.value("fallbackToInput", true)) {
+                return makeError(Error::Unsupported);
+            }
+            hasHistory_ = false;
+            return {};
+        }
         if (hdrBypass_) {
             if (properties.value("enabled", true) && !properties.value("fallbackToInput", true)) {
                 return makeError(Error::Unsupported);
@@ -316,12 +361,21 @@ private:
         return context.executeStages(stages);
     }
 
+    bool isPassThrough() const
+    {
+        const bool enabled = properties().value("enabled", true);
+        const bool displayReferred = properties().value("displayReferredInput", false);
+        const bool fallback = properties().value("fallbackToInput", true);
+        return !enabled || (!displayReferred && fallback) || (failed_ && fallback);
+    }
+
     Device* device_ = nullptr;
     ComputeKernel sliderProgram_;
     std::unique_ptr<vulkan::DLSSNRContext> runtime_;
     bool hasHistory_ = false;
     bool failed_ = false;
     bool hdrBypass_ = false;
+    bool hdrBypassWarned_ = false;
     uint64_t lastFrame_ = 0;
     uint64_t lastRevision_ = 0;
     uint64_t lastScene_ = 0;

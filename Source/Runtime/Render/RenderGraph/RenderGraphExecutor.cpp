@@ -424,6 +424,9 @@ Result<> RenderGraphExecutor::compile(
     impl_->bufferMemory = {};
     impl_->resources.clear();
     impl_->inputAliases.clear();
+    impl_->outputAliases.clear();
+    impl_->unusedPassFields.clear();
+    impl_->consumedOutputs.clear();
     impl_->resourceRegistry.reset();
     impl_->bindlessLeases.clear();
     impl_->isCompiled = false;
@@ -1345,7 +1348,7 @@ Result<> RenderGraphExecutor::transitionOutput(
     ResourceState state)
 {
     if (!compiled()) { return makeError(Error::InvalidArgument); }
-    const std::string key(fullName);
+    const std::string key(impl_->canonicalResourceName(fullName));
     const auto slotIter = impl_->resources.find(key);
     if (slotIter == impl_->resources.end() || slotIter->second.aliasTransient) {
         return makeError(Error::InvalidArgument);
@@ -1421,7 +1424,7 @@ const RenderGraphResource* RenderGraphExecutor::outputResource(std::string_view 
 
 bool RenderGraphExecutor::isExportedOutput(std::string_view fullName) const
 {
-    const auto slot = impl_->resources.find(std::string(fullName));
+    const auto slot = impl_->resources.find(std::string(impl_->canonicalResourceName(fullName)));
     return slot != impl_->resources.end() && !slot->second.aliasTransient;
 }
 

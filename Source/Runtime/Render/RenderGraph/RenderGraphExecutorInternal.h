@@ -361,6 +361,12 @@ struct RenderGraphExecutor::Impl {
     // trackers cannot protect a shared mutable graph-managed TLAS allocation.
     std::unordered_map<std::string, ResourceSlot> resources;
     std::unordered_map<std::string, std::string> inputAliases;
+    // Compile-time zero-copy pass-through outputs mapped to their canonical producer output name.
+    std::unordered_map<std::string, std::string> outputAliases;
+    // Pass fields omitted from the access plan (accepted pass-throughs and declared unusedInputs).
+    std::unordered_set<std::string> unusedPassFields;
+    // Canonical producer output names with at least one active reader or external observation.
+    std::unordered_set<std::string> consumedOutputs;
     detail::GraphResourceAliasPlan textureAliasPlan;
     std::vector<std::string> textureAliasNames;
     RenderGraphTextureMemoryStats textureMemory;
@@ -494,6 +500,21 @@ struct RenderGraphExecutor::Impl {
     std::vector<RenderSubsystemId> requiredSubsystemViews() const;
     RenderGraphResource* resource(std::string_view fullName);
     const RenderGraphResource* resource(std::string_view fullName) const;
+    std::string_view canonicalResourceName(std::string_view fullName) const;
+    static std::string makeFieldUsageKey(
+        std::string_view passName,
+        RenderGraphFieldVisibility visibility,
+        std::string_view fieldName);
+    bool isFieldUnused(
+        std::string_view passName,
+        RenderGraphFieldVisibility visibility,
+        std::string_view fieldName) const;
+    void buildPassThroughAndLivenessPlan(
+        Device& graphDevice,
+        const RenderGraph& graph,
+        const detail::ActiveGraph& activeGraph,
+        const RenderGraphCompileOptions& options,
+        const ResolvedTextureExtentMap& resolvedTextureExtents);
     const CompiledNode* compiledNode(std::string_view name) const;
     const RenderGraphField* reflectedField(
         std::string_view passName,

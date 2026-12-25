@@ -931,9 +931,12 @@ void RenderGraphExecutor::Impl::beginExecutionCapture(uint64_t frameIndex, bool 
                     resource.aliases.push_back(ambiguous ? makeRenderGraphFieldName(node.name,
                         (field.visibility == RenderGraphFieldVisibility::Input ? "input." : "output.") + field.name) : name);
                     if (field.visibility == RenderGraphFieldVisibility::Output) {
-                        resource.name = name;
-                        resource.producerName = node.name;
-                    } else if (std::find(resource.consumerNames.begin(), resource.consumerNames.end(), node.name) ==
+                        if (!outputAliases.contains(name)) {
+                            resource.name = name;
+                            resource.producerName = node.name;
+                        }
+                    } else if (!isFieldUnused(node.name, field.visibility, field.name) &&
+                        std::find(resource.consumerNames.begin(), resource.consumerNames.end(), node.name) ==
                         resource.consumerNames.end()) {
                         resource.consumerNames.push_back(node.name);
                     }
@@ -988,6 +991,7 @@ void RenderGraphExecutor::Impl::beginExecutionCapture(uint64_t frameIndex, bool 
         const size_t planIndex = accessPlanPassOffset + index;
         captureGraphAccessBoundary(accessPlan.passes[planIndex], ids, pass.uses, pass.barriers);
         for (const auto& field : node.reflection.fields()) {
+            if (isFieldUnused(node.name, field.visibility, field.name)) { continue; }
             const auto* resource = fieldResource(node, field);
             if (!resource) { continue; }
             const auto found = std::find(accessResources.begin(), accessResources.end(), resource);
@@ -1188,6 +1192,7 @@ Result<> RenderGraphExecutor::Impl::buildAccessPlan(
             pass.queueType = node.queueType;
         }
         for (const auto& field : node.reflection.fields()) {
+            if (isFieldUnused(node.name, field.visibility, field.name)) { continue; }
             auto* allocation = fieldResource(node, field);
             if (!allocation) { continue; }
             // An optional AS output has no physical accesses on devices
@@ -1471,6 +1476,11 @@ Result<> RenderGraphExecutor::Impl::prepareNode(CommandBuffer& commandBuffer, Co
     for (const RenderGraphField& field : node.reflection.fields()) {
         const std::string localName = field.name;
         RenderGraphResource* resource = fieldResource(node, field);
+        const bool isOutput = field.visibility == RenderGraphFieldVisibility::Output;
+        const std::string fullName = isOutput ? makeRenderGraphFieldName(node.name, field.name) : std::string{};
+        const bool isPassThrough = isOutput && !field.isTemporal() && outputAliases.contains(fullName);
+        const bool isConsumed = isOutput && (field.isTemporal() ||
+            consumedOutputs.contains(std::string(canonicalResourceName(fullName))));
         RenderGraphExecutionContext::Binding binding{
             .fieldName = localName,
             .resource = resource,
@@ -1478,6 +1488,8 @@ Result<> RenderGraphExecutor::Impl::prepareNode(CommandBuffer& commandBuffer, Co
             .bindlessAccess = field.bindlessAccess,
             .scope = fieldAccessScope(field, node.kind),
             .internalLayouts = fieldChangesLayout(field),
+            .outputConsumed = isConsumed,
+            .passThrough = isPassThrough,
             .bindlessHandle = resource != nullptr
                 ? resource->bindlessHandle
                 : BindlessHandle{},

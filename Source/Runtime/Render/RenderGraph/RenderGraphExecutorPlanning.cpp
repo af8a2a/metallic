@@ -66,6 +66,18 @@ void RenderGraphExecutor::Impl::publishDebugGraph(const RenderGraph& graph)
             {"textureType", static_cast<uint32_t>(resource.desc.type)}, {"format", static_cast<uint32_t>(resource.desc.format)}});
         if (resource.buffer) { debugGraph["resources"].back()["layout"] = resource.debugLayout.empty() ? "raw" : resource.debugLayout; }
     }
+    for (const auto& [aliasName, canonicalName] : outputAliases) {
+        const auto found = resources.find(canonicalName);
+        if (found == resources.end()) { continue; }
+        const auto& resource = found->second.resource;
+        debugGraph["resources"].push_back({{"id", aliasName}, {"aliasOf", canonicalName}, {"allocation", debugGeneration},
+            {"kind", resource.type == RenderGraphResourceType::AccelerationStructure ? "accelerationStructure" :
+                resource.buffer ? "buffer" : "texture"}, {"size", resource.bufferDesc.size}, {"stride", resource.bufferDesc.structureStride},
+            {"width", resource.desc.width}, {"height", resource.desc.height}, {"depth", resource.desc.depth},
+            {"layerCount", resource.desc.layerCount},
+            {"textureType", static_cast<uint32_t>(resource.desc.type)}, {"format", static_cast<uint32_t>(resource.desc.format)}});
+        if (resource.buffer) { debugGraph["resources"].back()["layout"] = resource.debugLayout.empty() ? "raw" : resource.debugLayout; }
+    }
     debugGraph["subsystems"] = debug::DebugValue::array();
     for (const auto& id : subsystemHost->debugSubsystemIds(requiredSubsystemViews())) {
         debugGraph["subsystems"].push_back({{"name", "subsystem." + id}, {"subsystem", id},
@@ -395,15 +407,167 @@ std::vector<RenderSubsystemId> RenderGraphExecutor::Impl::requiredSubsystemViews
     return result;
 }
 
+std::string_view RenderGraphExecutor::Impl::canonicalResourceName(std::string_view fullName) const
+{
+    const auto iter = outputAliases.find(std::string(fullName));
+    return iter == outputAliases.end() ? fullName : std::string_view(iter->second);
+}
+
+std::string RenderGraphExecutor::Impl::makeFieldUsageKey(
+    std::string_view passName,
+    RenderGraphFieldVisibility visibility,
+    std::string_view fieldName)
+{
+    std::string key;
+    key.reserve(passName.size() + fieldName.size() + 6);
+    key.append(passName);
+    key.append(visibility == RenderGraphFieldVisibility::Input ? ".in." : ".out.");
+    key.append(fieldName);
+    return key;
+}
+
+bool RenderGraphExecutor::Impl::isFieldUnused(
+    std::string_view passName,
+    RenderGraphFieldVisibility visibility,
+    std::string_view fieldName) const
+{
+    return unusedPassFields.contains(makeFieldUsageKey(passName, visibility, fieldName));
+}
+
+void RenderGraphExecutor::Impl::buildPassThroughAndLivenessPlan(
+    Device& graphDevice,
+    const RenderGraph& graph,
+    const ActiveGraph& activeGraph,
+    const RenderGraphCompileOptions& options,
+    const ResolvedTextureExtentMap& resolvedTextureExtents)
+{
+    outputAliases.clear();
+    unusedPassFields.clear();
+    consumedOutputs.clear();
+
+    const RenderGraphCompileContext compileContext{
+        .device = &graphDevice,
+        .graphicsQueue = graphDevice.getQueue(QueueType::Graphics),
+        .runtimeScene = runtimeScene,
+        .renderWorld = world,
+        .subsystemHost = subsystemHost,
+        .width = renderWidth,
+        .height = renderHeight,
+        .defaultFormat = defaultFormat,
+        .debugReadback = debugReadback,
+        .renderView = renderView(),
+        .displayOutput = displayOutput,
+        .presentationWidth = width,
+        .presentationHeight = height,
+    };
+
+    for (const CompiledNode& node : executionList) {
+        const auto nodeContext = contextForScene(compileContext, node.sceneBinding, node.preparedScene);
+        for (const std::string& inputName : node.pass->unusedInputs(nodeContext)) {
+            const RenderGraphField* field = node.reflection.findField(inputName, RenderGraphFieldVisibility::Input);
+            if (field != nullptr && !field->isTemporal()) {
+                unusedPassFields.insert(makeFieldUsageKey(node.name, RenderGraphFieldVisibility::Input, field->name));
+            }
+        }
+        for (const RenderGraphPassThrough& passThrough : node.pass->passThroughOutputs(nodeContext)) {
+            const RenderGraphField* inField = node.reflection.findField(
+                passThrough.inputField, RenderGraphFieldVisibility::Input);
+            const RenderGraphField* outField = node.reflection.findField(
+                passThrough.outputField, RenderGraphFieldVisibility::Output);
+            if (inField == nullptr || outField == nullptr ||
+                inField->isTemporal() || outField->isTemporal() ||
+                inField->resourceType != outField->resourceType ||
+                outField->resourceType == RenderGraphResourceType::AccelerationStructure ||
+                outField->presentationOutput) {
+                continue;
+            }
+            const std::string inputFull = makeRenderGraphFieldName(node.name, inField->name);
+            const std::string outputFull = makeRenderGraphFieldName(node.name, outField->name);
+            if (outputAliases.contains(outputFull)) { continue; }
+            const auto inAlias = inputAliases.find(inputFull);
+            if (inAlias == inputAliases.end()) { continue; }
+
+            const std::string canonical(canonicalResourceName(inAlias->second));
+            std::string prodPass;
+            std::string prodFieldName;
+            if (!splitRenderGraphFieldName(canonical, prodPass, prodFieldName)) { continue; }
+            const RenderGraphField* prodField = reflectedField(
+                prodPass, prodFieldName, RenderGraphFieldVisibility::Output);
+            if (prodField == nullptr || prodField->isTemporal() ||
+                prodField->resourceType != outField->resourceType ||
+                prodField->exclusiveQueueOwnership != outField->exclusiveQueueOwnership) {
+                continue;
+            }
+
+            if (outField->resourceType == RenderGraphResourceType::Texture2D) {
+                const Format prodFormat = resolveFormat(prodField->format, defaultFormat);
+                const Format outFormat = resolveFormat(outField->format, defaultFormat);
+                const bool inFormatOk = inField->format == Format::Unknown ||
+                    resolveFormat(inField->format, defaultFormat) == prodFormat;
+                if (!inFormatOk || prodFormat != outFormat ||
+                    prodField->textureType != outField->textureType ||
+                    prodField->depth != outField->depth ||
+                    prodField->mipCount != outField->mipCount ||
+                    prodField->layerCount != outField->layerCount) {
+                    continue;
+                }
+                const auto prodExtent = resolvedTextureExtents.find(canonical);
+                const auto outExtent = resolvedTextureExtents.find(outputFull);
+                if (prodExtent == resolvedTextureExtents.end() || outExtent == resolvedTextureExtents.end() ||
+                    prodExtent->second.width != outExtent->second.width ||
+                    prodExtent->second.height != outExtent->second.height) {
+                    continue;
+                }
+            } else if (outField->resourceType == RenderGraphResourceType::Buffer) {
+                if (!prodField->extentSourceInput.empty() || !outField->extentSourceInput.empty() ||
+                    prodField->size != outField->size ||
+                    prodField->structureStride != outField->structureStride ||
+                    prodField->memoryLocation != outField->memoryLocation) {
+                    continue;
+                }
+            }
+
+            outputAliases.emplace(outputFull, canonical);
+            unusedPassFields.insert(makeFieldUsageKey(node.name, RenderGraphFieldVisibility::Input, inField->name));
+            unusedPassFields.insert(makeFieldUsageKey(node.name, RenderGraphFieldVisibility::Output, outField->name));
+        }
+    }
+
+    for (const CompiledNode& node : executionList) {
+        for (const RenderGraphField& field : node.reflection.fields()) {
+            if (field.isTemporal() || field.visibility != RenderGraphFieldVisibility::Output) { continue; }
+            const std::string outFull = makeRenderGraphFieldName(node.name, field.name);
+            const bool externallyObserved = field.presentationOutput ||
+                debugReadback ||
+                isOutputMarked(graph, outFull) ||
+                std::find(options.extraOutputs.begin(), options.extraOutputs.end(), outFull) != options.extraOutputs.end();
+            if (externallyObserved) {
+                consumedOutputs.insert(std::string(canonicalResourceName(outFull)));
+            }
+        }
+    }
+    for (const RenderGraphEdge& edge : graph.edges()) {
+        if (!activeGraph.activePasses.contains(edge.srcPass) ||
+            !activeGraph.activePasses.contains(edge.dstPass)) {
+            continue;
+        }
+        if (isFieldUnused(edge.dstPass, RenderGraphFieldVisibility::Input, edge.dstField)) {
+            continue;
+        }
+        const std::string srcFull = makeRenderGraphFieldName(edge.srcPass, edge.srcField);
+        consumedOutputs.insert(std::string(canonicalResourceName(srcFull)));
+    }
+}
+
 RenderGraphResource* RenderGraphExecutor::Impl::resource(std::string_view fullName)
 {
-    auto iter = resources.find(std::string(fullName));
+    auto iter = resources.find(std::string(canonicalResourceName(fullName)));
     return iter == resources.end() ? nullptr : &iter->second.resource;
 }
 
 const RenderGraphResource* RenderGraphExecutor::Impl::resource(std::string_view fullName) const
 {
-    auto iter = resources.find(std::string(fullName));
+    auto iter = resources.find(std::string(canonicalResourceName(fullName)));
     return iter == resources.end() ? nullptr : &iter->second.resource;
 }
 
@@ -474,6 +638,9 @@ bool RenderGraphExecutor::Impl::canReuseCompiledPasses(
 void RenderGraphExecutor::Impl::rebuildInputAliases(const RenderGraph& graph, const ActiveGraph& activeGraph)
 {
     inputAliases.clear();
+    outputAliases.clear();
+    unusedPassFields.clear();
+    consumedOutputs.clear();
     for (const RenderGraphEdge& edge : graph.edges()) {
         if (!activeGraph.activePasses.contains(edge.srcPass) ||
             !activeGraph.activePasses.contains(edge.dstPass)) {
@@ -725,7 +892,8 @@ RenderGraphExecutor::Impl::BindlessResourcePlan RenderGraphExecutor::Impl::colle
     BindlessResourcePlan plan;
     for (const CompiledNode& node : executionList) {
         for (const RenderGraphField& field : node.reflection.fields()) {
-            if (field.isTemporal() || !isBindlessField(field)) {
+            if (field.isTemporal() || !isBindlessField(field) ||
+                isFieldUnused(node.name, field.visibility, field.name)) {
                 continue;
             }
 
@@ -738,6 +906,7 @@ RenderGraphExecutor::Impl::BindlessResourcePlan RenderGraphExecutor::Impl::colle
                 }
                 resourceName = alias->second;
             }
+            resourceName = std::string(canonicalResourceName(resourceName));
 
             if (isBindlessSampledImageField(field) &&
                 plan.sampledImageResourceSet.insert(resourceName).second) {
@@ -1124,6 +1293,7 @@ Result<> RenderGraphExecutor::Impl::allocateGraphAliasedResources(Device& graphD
         for (const auto& field : node.reflection.fields()) {
             if (field.isTemporal() || field.visibility != RenderGraphFieldVisibility::Output || field.resourceType != resourceType) { continue; }
             auto name = makeRenderGraphFieldName(node.name, field.name);
+            if (outputAliases.contains(name)) { continue; }
             auto& slot = resources.at(name);
             ++count;
             if (field.lifetime == RenderGraphResourceLifetime::Transient) { ++transientCount; }
@@ -1166,6 +1336,7 @@ Result<> RenderGraphExecutor::Impl::allocateGraphAliasedResources(Device& graphD
         for (size_t passIndex = 0; passIndex < executionList.size(); ++passIndex) {
             const auto& node = executionList[passIndex];
             for (const auto& field : node.reflection.fields()) {
+                if (isFieldUnused(node.name, field.visibility, field.name)) { continue; }
                 const auto found = identities.find(fieldResource(node, field));
                 if (found == identities.end()) { continue; }
                 const size_t candidateIndex = found->second;
@@ -1197,6 +1368,7 @@ Result<> RenderGraphExecutor::Impl::allocateGraphAliasedResources(Device& graphD
         for (size_t passIndex = 0; passIndex < executionList.size(); ++passIndex) {
             const auto& node = executionList[passIndex];
             for (const auto& field : node.reflection.fields()) {
+                if (isFieldUnused(node.name, field.visibility, field.name)) { continue; }
                 const auto found = identities.find(fieldResource(node, field));
                 if (found == identities.end()) { continue; }
                 const size_t candidateIndex = found->second;
@@ -1420,6 +1592,26 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
         return extentConstraintResult;
     }
 
+    buildPassThroughAndLivenessPlan(graphDevice, graph, activeGraph, options, resolvedTextureExtents);
+    const BindlessResourcePlan effectiveBindlessPlan = collectBindlessResourcePlan();
+    (void)bindlessPlan;
+
+    std::unordered_map<std::string, std::vector<std::string>> aliasesByCanonical;
+    for (const auto& [aliasName, canonicalName] : outputAliases) {
+        aliasesByCanonical[canonicalName].push_back(aliasName);
+    }
+    const auto isMarkedOrExtra = [&](std::string_view fullName, bool& outMarked, bool& outExtra) {
+        outMarked = isOutputMarked(graph, fullName);
+        outExtra = std::find(options.extraOutputs.begin(), options.extraOutputs.end(), fullName) != options.extraOutputs.end();
+        if (const auto found = aliasesByCanonical.find(std::string(fullName)); found != aliasesByCanonical.end()) {
+            for (const std::string& aliasName : found->second) {
+                outMarked = outMarked || isOutputMarked(graph, aliasName);
+                outExtra = outExtra ||
+                    std::find(options.extraOutputs.begin(), options.extraOutputs.end(), aliasName) != options.extraOutputs.end();
+            }
+        }
+    };
+
     for (const CompiledNode& node : executionList) {
         for (const RenderGraphField& field : node.reflection.fields()) {
             if (field.isTemporal() || field.visibility != RenderGraphFieldVisibility::Output) {
@@ -1427,7 +1619,13 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
             }
 
             const std::string fullName = makeRenderGraphFieldName(node.name, field.name);
+            if (outputAliases.contains(fullName)) {
+                continue;
+            }
             ResourceSlot slot;
+            bool markedOutput = false;
+            bool extraOutput = false;
+            isMarkedOrExtra(fullName, markedOutput, extraOutput);
 
             if (field.resourceType == RenderGraphResourceType::Texture2D) {
                 const auto resolvedExtent = resolvedTextureExtents.find(fullName);
@@ -1441,16 +1639,19 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                 if (usage == TextureUsageBits::None) {
                     usage = TextureUsageBits::ColorAttachment;
                 }
-                if (field.presentationOutput || isOutputMarked(graph, fullName) ||
+                if (field.presentationOutput || markedOutput ||
                     options.enablePreviewOutputAccess) {
                     usage = addTextureUsage(usage, TextureUsageBits::TransferSource);
                     usage = addTextureUsage(usage, TextureUsageBits::Sampled);
                 }
                 if (debugReadback) { usage = addTextureUsage(usage, TextureUsageBits::TransferSource); }
                 for (const RenderGraphEdge& edge : graph.edges()) {
-                    if (edge.srcPass != node.name ||
-                        edge.srcField != field.name ||
-                        !activeGraph.activePasses.contains(edge.dstPass)) {
+                    if (!activeGraph.activePasses.contains(edge.dstPass) ||
+                        isFieldUnused(edge.dstPass, RenderGraphFieldVisibility::Input, edge.dstField)) {
+                        continue;
+                    }
+                    const std::string srcFull = makeRenderGraphFieldName(edge.srcPass, edge.srcField);
+                    if (canonicalResourceName(srcFull) != fullName) {
                         continue;
                     }
 
@@ -1486,14 +1687,13 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                 // VkImages can be placed into a proven disjoint alias slot.
                 slot.transientCandidate = field.lifetime == RenderGraphResourceLifetime::Transient &&
                     field.initialization != RenderGraphInitialization::Unknown && fieldAccessWrites(field);
-                slot.pinned = field.presentationOutput || isOutputMarked(graph, fullName) ||
-                    std::find(options.extraOutputs.begin(), options.extraOutputs.end(), fullName) != options.extraOutputs.end();
+                slot.pinned = field.presentationOutput || markedOutput || extraOutput;
                 slot.versionPoolLogicalId = makeLogicalResourceId("render.graph", fullName).value;
                 slot.versionPoolEligible = !debugReadback &&
                     !field.exclusiveQueueOwnership &&
                     !node.preparedScene && node.sceneDependency.source == RenderGraphSceneSource::None &&
                     field.initialization != RenderGraphInitialization::Unknown && fieldAccessWrites(field) &&
-                    !bindlessPlan.sampledImageResourceSet.contains(fullName);
+                    !effectiveBindlessPlan.sampledImageResourceSet.contains(fullName);
                 slot.resource = RenderGraphResource{
                     .type = RenderGraphResourceType::Texture2D,
                     .texture = slot.texture.get(),
@@ -1548,9 +1748,12 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                 }
                 BufferViewType viewType = bufferViewTypeForField(field);
                 for (const RenderGraphEdge& edge : graph.edges()) {
-                    if (edge.srcPass != node.name ||
-                        edge.srcField != field.name ||
-                        !activeGraph.activePasses.contains(edge.dstPass)) {
+                    if (!activeGraph.activePasses.contains(edge.dstPass) ||
+                        isFieldUnused(edge.dstPass, RenderGraphFieldVisibility::Input, edge.dstField)) {
+                        continue;
+                    }
+                    const std::string srcFull = makeRenderGraphFieldName(edge.srcPass, edge.srcField);
+                    if (canonicalResourceName(srcFull) != fullName) {
                         continue;
                     }
 
@@ -1570,7 +1773,7 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                     }
                 }
 
-                const bool markedBufferOutput = isOutputMarked(graph, fullName);
+                const bool markedBufferOutput = markedOutput;
                 if (debugReadback) { usage = addBufferUsage(usage, BufferUsageBits::TransferSource); }
                 if (markedBufferOutput || options.enablePreviewOutputAccess) {
                     usage = addBufferUsage(usage, BufferUsageBits::TransferSource);
@@ -1595,15 +1798,14 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
                 // are resolved, exactly as for graph-owned textures.
                 slot.transientCandidate = field.lifetime == RenderGraphResourceLifetime::Transient &&
                     field.initialization != RenderGraphInitialization::Unknown && fieldAccessWrites(field);
-                slot.pinned = field.presentationOutput || isOutputMarked(graph, fullName) ||
-                    std::find(options.extraOutputs.begin(), options.extraOutputs.end(), fullName) != options.extraOutputs.end();
+                slot.pinned = field.presentationOutput || markedOutput || extraOutput;
                 slot.versionPoolLogicalId = makeLogicalResourceId("render.graph", fullName).value;
                 slot.versionPoolEligible = !debugReadback &&
                     !field.exclusiveQueueOwnership &&
                     desc.memoryLocation == MemoryLocation::Device &&
                     !node.preparedScene && node.sceneDependency.source == RenderGraphSceneSource::None &&
                     field.initialization != RenderGraphInitialization::Unknown && fieldAccessWrites(field) &&
-                    !bindlessPlan.bufferResourceSet.contains(fullName);
+                    !effectiveBindlessPlan.bufferResourceSet.contains(fullName);
                 BufferViewDesc viewDesc{
                     .type = viewType,
                     .range = {.offset = 0, .size = desc.size},
@@ -1626,22 +1828,22 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
     }
 
     Result<> allocationResult = allocateGraphAliasedResources<RenderGraphResourceType::Texture2D>(
-        graphDevice, graph, options, bindlessPlan, log);
+        graphDevice, graph, options, effectiveBindlessPlan, log);
     if (!allocationResult) { return allocationResult; }
     allocationResult = allocateGraphAliasedResources<RenderGraphResourceType::Buffer>(
-        graphDevice, graph, options, bindlessPlan, log);
+        graphDevice, graph, options, effectiveBindlessPlan, log);
     if (!allocationResult) { return allocationResult; }
     Result<> extentResult = resolveNodeExecutionExtents(log);
     if (!extentResult) {
         return extentResult;
     }
 
-    if (!bindlessPlan.sampledImageResources.empty() || !bindlessPlan.bufferResources.empty()) {
+    if (!effectiveBindlessPlan.sampledImageResources.empty() || !effectiveBindlessPlan.bufferResources.empty()) {
         auto registry = ResourceRegistry::forDevice(graphDevice);
         if (!registry) { return makeError(registry.error()); }
         resourceRegistry = *registry;
 
-        for (const std::string& fullName : bindlessPlan.sampledImageResources) {
+        for (const std::string& fullName : effectiveBindlessPlan.sampledImageResources) {
             RenderGraphResource* graphResource = resource(fullName);
             if (graphResource == nullptr || graphResource->view == nullptr) {
                 log = validationPrefix(std::string("bindless sampled image resource is missing '") + fullName + "'");
@@ -1655,7 +1857,7 @@ Result<> RenderGraphExecutor::Impl::allocateGraphResources(
             bindlessLeases.push_back(std::move(*lease));
         }
 
-        for (const std::string& fullName : bindlessPlan.bufferResources) {
+        for (const std::string& fullName : effectiveBindlessPlan.bufferResources) {
             RenderGraphResource* graphResource = resource(fullName);
             if (graphResource == nullptr || graphResource->bufferView == nullptr) {
                 log = validationPrefix(std::string("bindless buffer resource is missing '") + fullName + "'");
