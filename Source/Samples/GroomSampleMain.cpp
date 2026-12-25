@@ -56,6 +56,7 @@ void printUsage()
         "  --capture-portrait <dir>     Capture 1080p Front, 3/4, and Face Close-up portrait skin/eye lookdev views\n"
         "  --compare-flagship <dir>     Run 1080p Strands-DLAA / Lumen-TAA / Lumen-DLAA vs LSS Path Tracing portrait benchmark\n"
         "  --benchmark-neural <dir>     Run 1080p Dual-Scattering vs Neural Hair MS (Perf/Balanced/Quality, CoopVec/Portable) benchmark\n"
+        "  --compare-neural-pt <dir>    Compare 1080p Dual-Scattering & Neural Hair MS (Balanced/Quality) vs LSS Path Tracing reference\n"
         "  --test-dlss-nr <dir>         Run 1080p Groom Flagship DLSS-NR OFF vs ON verification & save captures\n"
         "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1 / --benchmark-p2\n"
         "  --smoke-test                 Render one frame and exit\n"
@@ -1913,6 +1914,366 @@ int runNeuralHairBenchmark(const std::filesystem::path& outDir, bool enableValid
     return 0;
 }
 
+int runNeuralHairVsLssPtCompare(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::filesystem::create_directories(outDir);
+    std::string log;
+    RenderSampleLoadResult rtSample;
+    RenderSampleLoadResult ptSample;
+    if (!loadBuiltInRenderSample(kDefaultGroomSampleId, rtSample, log) ||
+        !loadBuiltInRenderSample(kPathTracingLssSampleId, ptSample, log)) {
+        spdlog::error("[NeuralVsLssPt] Failed to load built-in samples: {}", log);
+        return 1;
+    }
+
+    scene::SceneDocument document;
+    if (!document.load(rtSample.desc.scenePath)) {
+        spdlog::error("[NeuralVsLssPt] Failed to load scene: {}", rtSample.desc.scenePath);
+        return 1;
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) {
+        spdlog::error("[NeuralVsLssPt] TaskSystem init failed: {}", taskInit.error().message);
+        return 1;
+    }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        spdlog::error("[NeuralVsLssPt] SDL_Init failed: {}", SDL_GetError());
+        return 1;
+    }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[NeuralVsLssPt] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    // Enable RayQuery/RT for hardware LSS Path Tracing without requiring Streamline.
+    if (!preview.initialize(enableValidation, true, false)) {
+        spdlog::error("[NeuralVsLssPt] Initialize preview (RayQuery) failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    // Hardware LSS Path Tracing (non-realtime ScenePathTracePass) evaluates punctual + celestial +
+    // environment lights, whereas Deferred/Strands also evaluates LTC rectLights. Convert scene
+    // rectLights into photometrically equivalent wide softbox spot lights (I = luminance * area)
+    // so RT Strands and Hardware LSS PT share 100% identical direct illumination on hair & skin.
+    scene::LightingSettings matchedLighting = document.lighting();
+    uint64_t nextSpotId = 90001u;
+    for (const scene::RectLight& rl : matchedLighting.rectLights) {
+        if (!rl.enabled || rl.luminance <= 0.0f) { continue; }
+        const float area = std::max(rl.width * rl.height, 1e-4f);
+        scene::PunctualLight sp{};
+        sp.stableId = nextSpotId++;
+        sp.name = rl.name.empty() ? "MatchedSoftboxSpot" : (rl.name + " (MatchedSpot)");
+        sp.enabled = true;
+        sp.position = rl.position;
+        sp.direction = rl.direction;
+        sp.properties.type = "spot";
+        sp.properties.color = rl.color;
+        sp.properties.intensity = rl.luminance * area;
+        sp.properties.intensityUnit = scene::LightUnit::Candela;
+        sp.properties.range = rl.range;
+        sp.properties.innerConeAngle = 0.65f;
+        sp.properties.outerConeAngle = 1.25f;
+        matchedLighting.lights.push_back(sp);
+    }
+    matchedLighting.rectLights.clear();
+    preview.setLighting(matchedLighting);
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    const uint32_t kRtWarmup = enableValidation ? 2u : 8u;
+    const uint32_t kRtTimed = enableValidation ? 2u : 16u;
+    const uint32_t kPtDepth = enableValidation ? 8u : 24u;
+    const uint32_t kPtSppPerFrame = enableValidation ? 2u : 4u;
+    const uint32_t kPtAccumFrames = enableValidation ? 4u : 32u; // 128 spp total in release
+
+    // Keep RT strands strictly at rest pose (zero wind/gravity/collider push) and strip dynamic
+    // sim nodes from PT so both graphs trace identical static rest-pose strands AND PathTrace
+    // performs true multi-frame linear FP32 accumulation (128 spp, 24 bounces).
+    if (auto* sim = rtSample.graph.findNode("SimGuides")) {
+        sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+        sim->properties["windTurbulence"] = 0.0;
+        sim->properties["gravity"] = nlohmann::json::array({0.0, 0.0, 0.0});
+        sim->properties["autoHeadColliders"] = false;
+    }
+    if (auto* interp = rtSample.graph.findNode("InterpStrands")) {
+        interp->properties["autoHeadColliders"] = false;
+        interp->properties["clumpScale"] = 0.0;
+    }
+    for (const char* name : {"DeformScalp", "SimGuides", "InterpStrands"}) {
+        if (const auto* n = ptSample.graph.findNode(name)) {
+            ptSample.graph.removeNode(n->id);
+        }
+    }
+
+    if (auto* vb = rtSample.graph.findNode("VBuffer")) {
+        vb->properties["temporalJitter"] = false;
+    }
+    if (auto* st = rtSample.graph.findNode("Strands")) {
+        st->properties["temporalJitter"] = false;
+    }
+    if (auto* res = rtSample.graph.findNode("Resolve")) {
+        res->properties["temporalAA"] = false;
+    }
+    auto* fiberNode = rtSample.graph.findNode("Fiber");
+    auto* ptNode = ptSample.graph.findNode("PathTrace");
+    if (!fiberNode || !ptNode) {
+        spdlog::error("[NeuralVsLssPt] Required Fiber or PathTrace node missing");
+        return 1;
+    }
+    ptNode->properties["maxDepth"] = int(kPtDepth);
+    ptNode->properties["samples"] = int(kPtSppPerFrame);
+    ptNode->properties["accumulate"] = true;
+    rtSample.graph.markDirty();
+    ptSample.graph.markDirty();
+
+    // Compile RT graph once and read back exact hair-covered pixel mask from Strands.counts.
+    std::vector<uint8_t> hairMask(size_t(kWidth) * size_t(kHeight), 0u);
+    size_t hairPixelCount = 0u;
+    preview.setRawReadbackEnabled(true);
+    if (!preview.render(rtSample.graph, kWidth, kHeight, "Strands.counts", true)) {
+        spdlog::error("[NeuralVsLssPt] Failed to capture Strands.counts hair mask: {}", preview.lastLog());
+        return 1;
+    }
+    {
+        const auto& bytes = preview.readbackBytes();
+        if (bytes.size() >= size_t(kWidth) * size_t(kHeight) * 16u) {
+            for (size_t px = 0u; px < size_t(kWidth) * size_t(kHeight); ++px) {
+                uint32_t count = 0u;
+                std::memcpy(&count, bytes.data() + px * 16u, sizeof(uint32_t));
+                if (count > 0u) {
+                    hairMask[px] = 255u;
+                    ++hairPixelCount;
+                }
+            }
+        }
+        std::ofstream maskOut(outDir / "hair_mask.pgm", std::ios::binary | std::ios::trunc);
+        const std::string hdr = "P5\n" + std::to_string(kWidth) + " " + std::to_string(kHeight) + "\n255\n";
+        maskOut.write(hdr.data(), std::streamsize(hdr.size()));
+        maskOut.write(reinterpret_cast<const char*>(hairMask.data()), std::streamsize(hairMask.size()));
+    }
+    preview.setRawReadbackEnabled(false);
+
+    auto* groomSub = preview.subsystemHost()->get<GroomSubsystem>();
+    if (!groomSub) {
+        spdlog::error("[NeuralVsLssPt] GroomSubsystem not registered");
+        return 1;
+    }
+
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    auto computeMaskedMetrics = [&](const std::vector<uint32_t>& testPx,
+                                    const std::vector<uint32_t>& refPx,
+                                    bool onlyHair) -> nlohmann::json {
+        const auto* a = reinterpret_cast<const uint8_t*>(testPx.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(refPx.data());
+        double sumAbs = 0.0;
+        double sumSq = 0.0;
+        std::array<double, 3> meanTest{0.0, 0.0, 0.0};
+        std::array<double, 3> meanRef{0.0, 0.0, 0.0};
+        size_t count = 0u;
+        const uint32_t x0 = onlyHair ? 0u : 620u;
+        const uint32_t x1 = onlyHair ? kWidth : 1300u;
+        const uint32_t y0 = onlyHair ? 0u : 40u;
+        const uint32_t y1 = onlyHair ? kHeight : 960u;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                const size_t px = size_t(y) * kWidth + x;
+                if (onlyHair && hairMask[px] == 0u) { continue; }
+                const size_t i = px * 4u;
+                for (uint32_t c = 0u; c < 3u; ++c) {
+                    const double va = double(a[i + c]) / 255.0;
+                    const double vb = double(b[i + c]) / 255.0;
+                    const double d = va - vb;
+                    sumAbs += std::abs(d);
+                    sumSq += d * d;
+                    meanTest[c] += va;
+                    meanRef[c] += vb;
+                }
+                ++count;
+            }
+        }
+        const double inv = count > 0u ? (1.0 / double(count)) : 0.0;
+        const double mae = count > 0u ? (sumAbs / double(count * 3u)) : 0.0;
+        const double mse = count > 0u ? (sumSq / double(count * 3u)) : 0.0;
+        const double psnr = mse > 1e-12 ? (10.0 * std::log10(1.0 / mse)) : 99.0;
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            meanTest[c] *= inv;
+            meanRef[c] *= inv;
+        }
+        return {
+            {"pixelCount", count},
+            {"psnrDb", psnr},
+            {"mae", mae},
+            {"rmse", std::sqrt(mse)},
+            {"meanRgb", meanTest},
+            {"refMeanRgb", meanRef},
+        };
+    };
+
+    const bool hasCoopVec = preview.device() != nullptr && preview.device()->capabilities().cooperativeVector;
+    const bool hasLss = preview.device() != nullptr && preview.device()->capabilities().rayTracingLinearSweptSpheres;
+    const char* activeBackend = hasCoopVec ? "coopVec" : "portable";
+
+    struct PresetSpec {
+        const char* id;
+        const char* label;
+        GroomHairDyePreset preset;
+    };
+    const std::array<PresetSpec, 4> presets{{
+        {"blonde", "HoneyBlonde", GroomHairDyePreset::HoneyBlonde},
+        {"silver", "PlatinumSilver", GroomHairDyePreset::PlatinumSilver},
+        {"sakura", "SakuraRose", GroomHairDyePreset::SakuraRose},
+        {"midnight", "MidnightBlue", GroomHairDyePreset::MidnightBlue},
+    }};
+
+    nlohmann::json report{
+        {"width", kWidth},
+        {"height", kHeight},
+        {"validation", enableValidation},
+        {"cooperativeVectorSupported", hasCoopVec},
+        {"hardwareLssSupported", hasLss},
+        {"neuralBackend", activeBackend},
+        {"hairPixelCount", hairPixelCount},
+        {"ptMaxDepth", kPtDepth},
+        {"ptTotalSpp", kPtSppPerFrame * kPtAccumFrames},
+        {"presets", nlohmann::json::array()},
+    };
+
+    struct RtModeSpec {
+        const char* id;
+        const char* mode;
+        const char* profile;
+    };
+    const std::array<RtModeSpec, 3> rtModes{{
+        {"dual", "dualScattering", "balanced"},
+        {"neural_balanced", "neural", "balanced"},
+        {"neural_quality", "neural", "quality"},
+    }};
+
+    // Phase A: Render all 4 presets across Dual / Neural Balanced / Neural Quality on the RT graph first.
+    std::map<std::string, std::map<std::string, std::vector<uint32_t>>> allRtPixels;
+    std::map<std::string, std::map<std::string, nlohmann::json>> allRtTimings;
+    rtSample.graph.markDirty();
+    for (const PresetSpec& ps : presets) {
+        groomSub->setHairAppearanceOverride(makeGroomHairDyeOverride(ps.preset));
+        for (const RtModeSpec& rm : rtModes) {
+            rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "multiScatterMode", rm.mode);
+            rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "neuralProfile", rm.profile);
+            rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "neuralBackend", activeBackend);
+            rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "neuralDebugView", "none");
+            rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "neuralLayerStrategy", "cached");
+
+            std::vector<double> totalV, fiberV, activeV, optBakeV;
+            for (uint32_t f = 0u; f < kRtWarmup + kRtTimed; ++f) {
+                const bool readback = (f + 1u == kRtWarmup + kRtTimed);
+                if (!preview.render(rtSample.graph, kWidth, kHeight, "FinalBlit.color", readback)) {
+                    spdlog::error("[NeuralVsLssPt] {}_{} failed: {}", ps.id, rm.id, preview.lastLog());
+                    return 1;
+                }
+                std::vector<RenderGraphExecutionStats> stats;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) &&
+                    !stats.empty() && f >= kRtWarmup) {
+                    const auto& st = stats.back();
+                    totalV.push_back(st.gpuMilliseconds);
+                    for (const auto& n : st.nodes) {
+                        if (n.name == "Fiber") {
+                            fiberV.push_back(n.gpuMilliseconds);
+                            for (const auto& s : n.sections) {
+                                if (s.name == "StrandLightingActive") { activeV.push_back(s.gpuMilliseconds); }
+                                else if (s.name == "StrandOpticalContextBake") { optBakeV.push_back(s.gpuMilliseconds); }
+                            }
+                        }
+                    }
+                }
+            }
+            allRtPixels[ps.id][rm.id] = preview.pixels();
+            writeRgba8Ppm(outDir / (std::string(ps.id) + "_" + rm.id + ".ppm"), allRtPixels[ps.id][rm.id], kWidth, kHeight);
+            allRtTimings[ps.id][rm.id] = {
+                {"totalMs", medianOf(totalV)},
+                {"fiberMs", medianOf(fiberV)},
+                {"strandLightingActiveMs", medianOf(activeV)},
+                {"opticalContextBakeMs", medianOf(optBakeV)},
+            };
+        }
+    }
+
+    // Phase B: Switch cleanly once to the Hardware LSS Path Tracing graph and accumulate 128 spp per preset.
+    ptSample.graph.markDirty();
+    for (const PresetSpec& ps : presets) {
+        groomSub->setHairAppearanceOverride(makeGroomHairDyeOverride(ps.preset));
+
+        // Reset accumulation buffer cleanly for this hair preset.
+        ptSample.graph.setNodeRuntimeProperty(ptNode->id, "accumulate", false);
+        ptSample.graph.setNodeRuntimeProperty(ptNode->id, "samples", 1);
+        ptSample.graph.setNodeRuntimeProperty(ptNode->id, "maxDepth", int(kPtDepth));
+        if (!preview.render(ptSample.graph, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[NeuralVsLssPt] {} LSS PT reset frame failed: {}", ps.id, preview.lastLog());
+            return 1;
+        }
+
+        ptSample.graph.setNodeRuntimeProperty(ptNode->id, "accumulate", true);
+        ptSample.graph.setNodeRuntimeProperty(ptNode->id, "samples", int(kPtSppPerFrame));
+        std::vector<double> ptFrameMs;
+        double ptTotalGpuMs = 0.0;
+        for (uint32_t f = 0u; f < kPtAccumFrames; ++f) {
+            const bool isLast = (f + 1u == kPtAccumFrames);
+            if (!preview.render(ptSample.graph, kWidth, kHeight, "FinalBlit.color", isLast)) {
+                spdlog::error("[NeuralVsLssPt] {} LSS PT frame {} failed: {}", ps.id, f, preview.lastLog());
+                return 1;
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) &&
+                !stats.empty()) {
+                ptFrameMs.push_back(stats.back().gpuMilliseconds);
+                ptTotalGpuMs += stats.back().gpuMilliseconds;
+            }
+        }
+        const std::vector<uint32_t> ptRefPixels = preview.pixels();
+        writeRgba8Ppm(outDir / (std::string(ps.id) + "_lss_pt_ref.ppm"), ptRefPixels, kWidth, kHeight);
+
+        nlohmann::json entry{
+            {"id", ps.id},
+            {"label", ps.label},
+            {"lssPtRef", {
+                {"medianFrameMs", medianOf(ptFrameMs)},
+                {"totalAccumGpuMs", ptTotalGpuMs},
+                {"sppPerFrame", kPtSppPerFrame},
+                {"accumFrames", kPtAccumFrames},
+                {"totalSpp", kPtSppPerFrame * kPtAccumFrames},
+                {"maxDepth", kPtDepth},
+            }},
+            {"modes", nlohmann::json::object()},
+        };
+        for (const RtModeSpec& rm : rtModes) {
+            entry["modes"][rm.id] = {
+                {"timings", allRtTimings[ps.id][rm.id]},
+                {"hairOnly", computeMaskedMetrics(allRtPixels[ps.id][rm.id], ptRefPixels, true)},
+                {"portraitRoi", computeMaskedMetrics(allRtPixels[ps.id][rm.id], ptRefPixels, false)},
+            };
+        }
+        report["presets"].push_back(std::move(entry));
+    }
+
+    std::ofstream(outDir / "NeuralVsLssPtReport.json") << report.dump(2);
+    spdlog::info("[NeuralVsLssPt] Complete:\n{}", report.dump(2));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1930,6 +2291,7 @@ int main(int argc, char** argv)
     std::filesystem::path capturePortraitOutDir;
     std::filesystem::path compareFlagshipOutDir;
     std::filesystem::path benchmarkNeuralOutDir;
+    std::filesystem::path compareNeuralPtOutDir;
     std::filesystem::path testDlssNrOutDir;
     bool benchmarkValidation = false;
     bool smokeTest = false;
@@ -2035,6 +2397,15 @@ int main(int argc, char** argv)
             benchmarkNeuralOutDir = argv[++index];
             continue;
         }
+        if (argument == "--compare-neural-pt") {
+            if (index + 1 >= argc) {
+                spdlog::error("Missing output directory after --compare-neural-pt");
+                printUsage();
+                return 1;
+            }
+            compareNeuralPtOutDir = argv[++index];
+            continue;
+        }
         if (argument == "--test-dlss-nr") {
             if (index + 1 >= argc) { return 1; }
             testDlssNrOutDir = argv[++index];
@@ -2082,6 +2453,9 @@ int main(int argc, char** argv)
     }
     if (!benchmarkNeuralOutDir.empty()) {
         return runNeuralHairBenchmark(benchmarkNeuralOutDir, benchmarkValidation);
+    }
+    if (!compareNeuralPtOutDir.empty()) {
+        return runNeuralHairVsLssPtCompare(compareNeuralPtOutDir, benchmarkValidation);
     }
     if (!testDlssNrOutDir.empty()) {
         return runDlssNrVerification(testDlssNrOutDir, benchmarkValidation);

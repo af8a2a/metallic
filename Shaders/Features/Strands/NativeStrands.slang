@@ -3716,11 +3716,15 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             iblOcclusion = rootOcclusion * lerp(1.0, 0.58 + 0.42 * opaqueHeadVis, opaqueHeadShadowStrength);
 
             // Reconstruct neural optical features (tauLight, tauNear, tauUp, tauDown, tauAvg).
+            // Both Hair DOM splatting and the 48^3 StrandOpticalContext LUT accumulate exact 1.0x
+            // geometric projected fiber extinction; feed un-inflated physical optical depth into the
+            // MLP (bypassing artistic shadowDensity) so all 5 optical-depth features share a single
+            // physical density calibration matching Hardware LSS geometry and training data.
             float headTau = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0 && opaqueHeadVis < 0.999)
                 ? (-log(max(opaqueHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength)
                 : 0.0;
-            neuralTauLight = min(tauScaled * domTauScale + headTau, 24.0);
-            neuralTauNear = min(max(opticalDepthNearHair * shadowDensity, 0.0) * domTauScale + (headWithinNear ? headTau : 0.0), 12.0);
+            neuralTauLight = min(max(opticalDepthHair, 0.0) * domTauScale + headTau, 24.0);
+            neuralTauNear = min(max(opticalDepthNearHair, 0.0) * domTauScale + (headWithinNear ? headTau : 0.0), 12.0);
             sampleStrandOpticalContextLut(p, f, posWS, neuralTauUp, neuralTauDown, neuralTauAvg);
 
             // Resolve primary key light direction for MLP query.
@@ -4010,9 +4014,10 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     float slDirectEnergy = layerWeight * slDirectVis * slPeakIllum;
                     float slSinThetaI, slCosPhi;
                     bool isPrimaryNeuralLight = wantNeural && (li == primarySceneLightIdx);
+                    bool isSecondaryNeuralLight = wantNeural && (li != primarySceneLightIdx);
                     bool evalDirect = slDirectEnergy > 0.0008;
-                    bool evalDual = ((!isPrimaryNeuralLight || wantDualForDiff) && (multiScatterStrength > 1e-4) && ((layerWeight * slPeakIllum) > 0.0004));
-                    if (evalDirect || evalDual || isPrimaryNeuralLight) {
+                    bool evalDual = ((!wantNeural || wantDualForDiff) && (multiScatterStrength > 1e-4) && ((layerWeight * slPeakIllum) > 0.0004));
+                    if (evalDirect || evalDual || wantNeural) {
                         float3 slSs = evaluateHairDirectUnified(
                             slDir, slScaledIllum * slDirectVis, farFieldWeight,
                             nearValid, nfInteraction, nfFrame, nfPre, ffPre, dualPre, tangentWS, wo,
@@ -4022,7 +4027,28 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                 dualPre, slSinThetaI, slCosPhi, slScaledIllum, slTau, slDirect, slGlobalTrans,
                                 slHeadVis, opaqueHeadShadowStrength, multiScatterStrength)
                             : float3(0.0);
-                        float3 slMs = isPrimaryNeuralLight ? (slScaledIllum * cachedNeuralOut.phiMs * neuralMsScale) : slDual;
+                        float3 slMs = slDual;
+                        if (isPrimaryNeuralLight) {
+                            slMs = slScaledIllum * cachedNeuralOut.phiMs * neuralMsScale;
+                        } else if (isSecondaryNeuralLight) {
+                            // Energy-conserving hemi-normalized 2nd-order Beer-Lambert multiple-scattering
+                            // transfer for secondary lights (zero extra MLP evals):
+                            // g(tau) = (1 + 0.60*tau) * exp(-0.28*tau) normalized by the 2-hemisphere
+                            // optical-context mean preserves exact White-Furnace reciprocity (secWeight == 1
+                            // in uniform media) and matches 64-bounce MC directional energy (~0.98 ratio).
+                            float slHeadTau = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0 && slHeadVis < 0.999)
+                                ? (-log(max(slHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength)
+                                : 0.0;
+                            float slTauPhys = min(max(slTau / max(shadowDensity, 0.01), 0.0) * domTauScale + slHeadTau, 24.0);
+                            float gSl = (1.0 + 0.60 * slTauPhys) * exp(-0.28 * slTauPhys);
+                            float gMean = max(
+                                0.5 * ((1.0 + 0.60 * neuralTauUp) * exp(-0.28 * neuralTauUp) +
+                                       (1.0 + 0.60 * neuralTauDown) * exp(-0.28 * neuralTauDown)),
+                                0.25);
+                            float secWeight = clamp(gSl / gMean, 0.15, 2.5);
+                            float3 secPhiMs = cachedNeuralOut.psiEnv * ((1.0 - cachedNeuralOut.rEnvSs) * (0.25 / kStrandPi));
+                            slMs = slScaledIllum * secPhiMs * (secWeight * neuralMsScale);
+                        }
                         radiance += slSs + slMs;
                         if (wantDualForDiff) { dualRadiance += slSs + slDual; }
                     }
@@ -4036,7 +4062,12 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 p, f, tid.xy, rcPixelCache, posWS, tangentWS, normalWS, wo,
                 cuticleAngleDeg, dualPre, envRotSC, frontLayerDetail, layer == 0u,
                 eUpper, eLower, eSpec);
-            float neuralMicroOcc = scalpContactFactor * lerp(1.0, rootTipAo, 0.35);
+            // When the 3D optical context LUT + anatomical head colliders are active, psiEnv already
+            // encodes macroscopic scalp/volume occlusion; retain only subtle sub-voxel hairline
+            // contact micro-AO rather than double-occluding the crown with full legacy scalp/root AO.
+            float neuralMicroOcc = (p.hasOpticalContext != 0u)
+                ? (lerp(1.0, scalpContactFactor, 0.25) * lerp(1.0, rootTipAo, 0.15))
+                : (scalpContactFactor * lerp(1.0, rootTipAo, 0.35));
             radiance += Metallic.Hair.assembleHairNeuralEnvironment(
                 cachedNeuralOut, eUpper, eLower, eSpec,
                 p.envParams.z, p.envScatterParams.x, neuralMicroOcc) * neuralEnvScale;

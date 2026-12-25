@@ -21,11 +21,14 @@ HFMA2 backends via `Shaders/Modules/NeuralMlp16x8.slang`).
   4. High-$\tau$ achromatic neutrality ($\tau = 10$, equal RGB transmittance $\implies$ zero channel spread)
   5. Exact $S_3$ RGB channel-permutation equivariance on the 8D target vector (`maxErr < 1e-3`)
 
-  Synthesizes `80` procedural 3D hair volumes across 3 geometric archetypes (`50%` Scalp Shell with
-  opaque head ellipsoid, `30%` Flowing Curtain, `20%` Clump Bundles / Calibration Slabs) with
-  stratified query sampling (`75%` camera-visible first hits, `18%` deep dense interior covering
-  $\tau_{\text{avg}} \in [4, 12]$, `7%` wispy outer tips) and 10 full-gamut material categories
-  (`--gamut full`, default):
+  Synthesizes `80` procedural 3D hair volumes across 3 geometric archetypes (`60%` Scalp Shell with
+  opaque head ellipsoid up to $\tau_{\text{target}} \in [1, 55]$, `25%` Flowing Curtain
+  $\tau_{\text{target}} \in [0.2, 16]$, `15%` Clump Bundles / Calibration Slabs
+  $\tau_{\text{target}} \in [0.1, 18]$) with stratified query sampling (`75%` camera-visible first
+  hits, `18%` deep dense interior covering $\tau_{\text{avg}} \in [4, 12]$, `7%` wispy outer tips)
+  and 10 full-gamut material categories (`--gamut full`, default; WhiteFurnace capped to `8%` on
+  headless scenes so high-albedo $\tau_{\text{down}} = 12$ scalp-shell queries stay unambiguously
+  anchored to head-collider absorption):
   - `0..4`: 5 natural melanin presets (`Blonde`, `Auburn`, `Brown`, `Black`, `Silver`)
   - `5`: Continuous natural melanin (`50%` Chiang/d'Eon + `50%` Metallic RTXCR normalized melanin)
   - `6`: Exact white-furnace lossless hair ($\sigma_a = 0$, up to 256 bounces without RR bias)
@@ -156,29 +159,31 @@ and `VK_NV_cooperative_vector` (`INFERENCING_OPTIMAL_NV` FP16) GPU buffers.
 
 All three profiles were trained identically on the `327,680`-sample 64-bounce CUDA Monte Carlo
 full-gamut dataset (`80` procedural hair volumes x `4,096` queries x `1,024` paths/query; split-half
-MC noise floor `0.00308` in `log1p(lum(Phi_ms))`; `wfPsiMax = 1.0000`; `0` non-finite), for `120`
+MC noise floor `0.00312` in `log1p(lum(Phi_ms))`; `wfPsiMax = 1.0000`; `0` non-finite), for `120`
 epochs (`90` FP32 + `30` STE-FP16 QAT, AdamW `lr=4e-3 -> 1e-5` cosine, batch size `4096`), and
 evaluated on `10` completely unseen hair volumes (`scenes [70..79]`, `40,960` queries).
 
 | Profile | Asset (`Asset/Strands/HairNeural/`) | Topology (`3K+S`) | Unique / Exported Params | File Bytes | Unseen Joint PSNR (CoopVec FP16) | `Phi_ms` PSNR | `Psi_env` PSNR | Unseen HDR PSNR | FP16 Δ vs FP32 | CoopVec vs Portable | `wfRawMax` | `S3` Sym MAE | Collider OOD `maxPhi` |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`Perf`** | `HairMs_Perf.nmmlp.bin` | `2x16` (`3x4+4`) | `208` / `680` | `2,864 B` | `22.89 dB` | `29.75 dB` | `20.35 dB` | `29.27 dB` | `+0.0008 dB` | `73.25 dB` | `1.1091` (`p99=1.0237`) | `0.00000` | `0.0986` |
-| **`Balanced`** *(Default)* | `HairMs_Balanced.nmmlp.bin` | `2x32` (`3x8+8`) | `508` / `1,864` | `7,600 B` | `24.30 dB` | `32.45 dB` | `21.63 dB` | `31.49 dB` | `+0.0114 dB` | `73.11 dB` | `1.0378` (`0% > 1.05`) | `0.00000` | `0.0562` |
-| **`Quality`** | `HairMs_Quality.nmmlp.bin` | `4x64` (`3x16+16`) | `2,996` / `14,088` | `56,528 B` | `25.85 dB` | `34.27 dB` | `23.17 dB` | `33.02 dB` | `+0.0070 dB` | `73.14 dB` | `1.0217` (`0% > 1.05`) | `0.00000` | `0.1497` |
+| **`Perf`** | `HairMs_Perf.nmmlp.bin` | `2x16` (`3x4+4`) | `208` / `680` | `2,864 B` | `22.23 dB` | `30.17 dB` | `19.59 dB` | `28.34 dB` | `+0.0012 dB` | `73.87 dB` | `1.0583` (`p99=1.0177`) | `0.00000` | `0.0646` |
+| **`Balanced`** *(Default)* | `HairMs_Balanced.nmmlp.bin` | `2x32` (`3x8+8`) | `508` / `1,864` | `7,600 B` | `23.50 dB` | `32.68 dB` | `20.76 dB` | `30.11 dB` | `+0.0014 dB` | `73.76 dB` | `1.1178` (`p99=1.0197`) | `0.00000` | `0.1257` |
+| **`Quality`** | `HairMs_Quality.nmmlp.bin` | `4x64` (`3x16+16`) | `2,996` / `14,088` | `56,528 B` | `24.95 dB` | `34.29 dB` | `22.20 dB` | `31.64 dB` | `-0.0000 dB` | `73.85 dB` | `1.0378` (`p99=0.9980`) | `0.00000` | `0.1111` |
 
 ### Per-Category Unseen HDR PSNR & Achromatic Neutrality (CoopVec FP16)
 
 | Profile | Blonde | Auburn | Brown | Black | Silver | Continuous | WhiteFurnace (`maxSpread`) | Achromatic (`maxSpread`) | MetallicDyed | IndependentRGB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`Perf` (`2x16`)** | `28.60 dB` | `31.18 dB` | `32.37 dB` | `28.99 dB` | `27.23 dB` | `30.51 dB` | `27.25 dB` (`0.0000`) | `27.75 dB` (`0.0000`) | `26.86 dB` | `29.12 dB` |
-| **`Balanced` (`2x32`)** | `30.50 dB` | `32.84 dB` | `33.92 dB` | `30.86 dB` | `29.78 dB` | `32.29 dB` | `31.29 dB` (`0.0000`) | `29.66 dB` (`0.0000`) | `29.02 dB` | `31.02 dB` |
-| **`Quality` (`4x64`)** | `32.03 dB` | `33.76 dB` | `35.21 dB` | `31.05 dB` | `31.01 dB` | `33.78 dB` | `33.00 dB` (`0.0019`) | `31.30 dB` (`0.0000`) | `30.55 dB` | `32.76 dB` |
+| **`Perf` (`2x16`)** | `28.94 dB` | `29.01 dB` | `30.53 dB` | `30.68 dB` | `26.69 dB` | `29.57 dB` | `27.43 dB` (`0.0000`) | `27.20 dB` (`0.0000`) | `26.82 dB` | `28.98 dB` |
+| **`Balanced` (`2x32`)** | `30.56 dB` | `28.75 dB` | `29.50 dB` | `28.27 dB` | `29.20 dB` | `30.74 dB` | `29.91 dB` (`0.0000`) | `28.97 dB` (`0.0000`) | `29.02 dB` | `30.63 dB` |
+| **`Quality` (`4x64`)** | `31.73 dB` | `31.22 dB` | `32.77 dB` | `33.63 dB` | `30.34 dB` | `32.62 dB` | `31.35 dB` (`0.0000`) | `30.30 dB` (`0.0000`) | `30.54 dB` | `31.92 dB` |
 
-### 1080p Real-Time GPU Verification (`MetallicGroomSample --benchmark-neural`, RTX 5060)
+### 1080p Real-Time GPU & Hardware LSS Path Tracing Verification (RTX 5060)
 
 Measured on `1920x1080` `BisquePortrait + ChestnutLob` (`15K` strands, live 3-pass `48^3` Lebedev-14
 optical context LUT bake = `0.38 ms`, Vulkan validation test `native_strand_neural_multiple_scattering`
-`PASS` with `splitErr = 0.000000` and HDR CoopVec/Portable parity `76.85 / 69.31 / 75.32 dB`):
+`PASS` with `splitErr = 0.000000` and HDR CoopVec/Portable parity `80.51 / 72.35 / 75.68 dB`):
+
+#### 1. Backend Throughput (`MetallicGroomSample --benchmark-neural`)
 
 | Configuration | Backend | Optical LUT Bake | `StrandLightingActive` | Total `Fiber` Pass | CoopVec Speedup | 8-Bit Parity vs Portable |
 |---|---|---:|---:|---:|---:|---:|
@@ -187,3 +192,17 @@ optical context LUT bake = `0.38 ms`, Vulkan validation test `native_strand_neur
 | `Neural Balanced (2x32)` | Portable / **CoopVec** | `0.38 ms` | `8.94 ms` / **`3.57 ms`** | `10.42 ms` / **`5.12 ms`** | **`2.50x`** | `60.52 dB` |
 | `Neural Quality (4x64)` | Portable / **CoopVec** | `0.38 ms` | `41.82 ms` / **`5.39 ms`** | `43.55 ms` / **`7.02 ms`** | **`7.77x`** | `60.04 dB` |
 | `SplitCompare Quality` (`Blonde / Silver / Sakura / Midnight`) | **CoopVec (1-Pass)** | `0.38 ms` | `4.51 / 4.56 / 4.61 / 4.78 ms` | `6.06 / 6.17 / 6.15 / 6.34 ms` | 1-pass across all colors | `0` greenish pixels on Silver |
+
+#### 2. Ground-Truth Alignment vs 128-spp / 24-Bounce Hardware LSS Path Tracing (`MetallicGroomSample --compare-neural-pt`)
+
+Evaluated on identical rest-pose `ChestnutLob` geometry (`240,271` exact `Strands.counts` hair pixels),
+photometrically matched studio lighting, fixed `EV100 = 0.0` + `ACES2`, against linear FP32
+`32 x 4 = 128 spp`, `maxDepth = 24` Hardware LSS Path Tracing (`6.11–9.33 s` GPU per color):
+
+| Preset | LSS PT Ref Mean RGB | `DualScattering` PSNR / MAE / $\Delta L$ / $\Delta C$ | **`Neural Balanced` (`2x32` CoopVec)** PSNR / MAE / $\Delta L$ / $\Delta C$ | **`Neural Quality` (`4x64` CoopVec)** PSNR / MAE / $\Delta L$ / $\Delta C$ | `Fiber` Pass (`Dual / Bal / Qual`) |
+|---|---|---|---|---|---|
+| **`HoneyBlonde`** | `[0.290, 0.184, 0.111]` | `17.11 dB` / `0.0962` / `-1.22` / `-4.62` | **`17.66 dB` (`+0.55`)** / `0.0869` / **`+0.25`** / **`+0.56`** | `17.33 dB` (`+0.22`) / `0.0889` / `-2.32` / `-3.64` | `3.62 / 5.10 / 6.03 ms` |
+| **`PlatinumSilver`** | `[0.427, 0.431, 0.448]` | `15.47 dB` / `0.1364` / `-0.52` / `+1.82` | **`15.76 dB` (`+0.29`)** / `0.1320` / **`+0.75`** / **`+0.12`** | `15.58 dB` (`+0.11`) / `0.1348` / `+2.42` / **`+0.07`** | `3.42 / 5.16 / 6.23 ms` |
+| **`SakuraRose`** | `[0.523, 0.250, 0.377]` | `15.14 dB` / `0.1352` / `-2.54` / `+1.59` | **`15.61 dB` (`+0.47`)** / `0.1274` / **`+0.24`** / `-3.08` | `15.35 dB` (`+0.21`) / `0.1290` / **`-0.95`** / `+4.15` | `3.53 / 5.13 / 6.18 ms` |
+| **`MidnightBlue`** | `[0.041, 0.163, 0.339]` | `17.22 dB` / `0.0862` / `-0.73` / `-2.50` | **`17.73 dB` (`+0.51`)** / `0.0790` / **`-0.19`** / `+2.72` | `17.50 dB` (`+0.28`) / `0.0803` / `-1.40` / **`-0.84`** | `3.43 / 5.13 / 6.05 ms` |
+| **4-Color Average** | — | `16.24 dB` / `0.1135` | **`16.69 dB` (`+0.45`)** / **`0.1063` (`-6.3%`)** | **`16.44 dB` (`+0.20`)** / `0.1083` (`-4.6%`) | `3.50 / 5.13 / 6.12 ms` |

@@ -1378,15 +1378,17 @@ __device__ void sampleHairMaterial(
         return;
     }
 
-    // Full-Gamut Distribution (Phase 3):
-    //   30% Natural melanin presets (0..4)
-    //   20% Continuous natural melanin (5: 50% Chiang/d'Eon + 50% Metallic RTXCR normalized melanin)
-    //   ~7% Exact White-Furnace (6: sigmaA = 0 on no-head volumes, 14% rate on 50% no-head scenes)
-    //    8% Achromatic Neutral / Platinum Silver (7: equal-channel T0 in [0.15, 0.999], ALL scenes incl. head & high tau)
-    //   15% Metallic Hero Dyed Presets (8: PlatinumSilver, SakuraRose, MidnightBlue, CrimsonWine, Emerald, Violet, Gold)
-    //  ~20% Independent Full-RGB Gamut (9: full [0.02, 1.0]^3 transmittance cube + vivid primaries/secondaries)
+    // Full-Gamut Distribution (Phase 3.1):
+    //   - Calibrated so headless WhiteFurnace slabs (hasHead==0, moderate tau) enforce exact energy
+    //     conservation without saturating tauDown=12 and contradicting opaque head-collider scalp shells.
+    //   28% Natural melanin presets (0..4)
+    //   19% Continuous natural melanin (5: 50% Chiang/d'Eon + 50% Metallic RTXCR normalized melanin)
+    //   ~3.2% Exact White-Furnace (6: sigmaA = 0 on no-head volumes, 8% rate on 40% no-head scenes)
+    //   12% Achromatic Neutral / Platinum Silver (7: equal-channel T0 in [0.12, 0.999], ALL scenes incl. head)
+    //   18% Metallic Hero Dyed Presets (8: PlatinumSilver, SakuraRose, MidnightBlue, CrimsonWine, Emerald, Violet, Gold)
+    //   20% Independent Full-RGB Gamut (9: full [0.02, 1.0]^3 transmittance cube + vivid primaries/secondaries)
     float uMode = rng.nextFloat();
-    float wfThreshold = (hasHead == 0u) ? 0.14f : 0.00f;
+    float wfThreshold = (hasHead == 0u) ? 0.08f : 0.00f;
     if (uMode < wfThreshold) {
         outPresetId = 6u;
         outSigmaA = f3(0.0f, 0.0f, 0.0f);
@@ -1397,7 +1399,7 @@ __device__ void sampleHairMaterial(
 
     // Remap remaining probability mass cleanly into [0, 1)
     float u = (uMode - wfThreshold) / fmaxf(1.0f - wfThreshold, 1e-5f);
-    if (u < 0.32f) {
+    if (u < 0.29f) {
         // Natural melanin presets (0..4)
         nh_u32 pid = min(4u, static_cast<nh_u32>(rng.nextFloat() * 5.0f));
         outPresetId = pid;
@@ -1414,7 +1416,7 @@ __device__ void sampleHairMaterial(
         outSigmaA = melaninToSigmaA(ce, cp);
         outBetaM  = bm;
         outBetaN  = bn;
-    } else if (u < 0.53f) {
+    } else if (u < 0.49f) {
         // Continuous natural melanin spanning both Chiang/d'Eon and Metallic RTXCR normalized melanin
         outPresetId = 5u;
         if (rng.nextFloat() < 0.50f) {
@@ -1430,10 +1432,10 @@ __device__ void sampleHairMaterial(
         outBetaN  = 0.12f + 0.62f * rng.nextFloat();
     } else if (u < 0.62f) {
         // Exact Achromatic Neutral Gray & Platinum Silver across ALL optical depths (incl. head colliders!)
-        // 60% concentrated in the steep high-albedo platinum/silver regime T0 in [0.84, 0.999]
+        // 65% concentrated in the steep high-albedo platinum/silver regime T0 in [0.84, 0.999]
         outPresetId = 7u;
         float tGray;
-        if (rng.nextFloat() < 0.60f) {
+        if (rng.nextFloat() < 0.65f) {
             float uHi = rng.nextFloat();
             tGray = 1.0f - 0.16f * (uHi * uHi); // dense near 0.95..1.00
         } else {
@@ -1442,7 +1444,7 @@ __device__ void sampleHairMaterial(
         outSigmaA = transRgbToSigmaA(f3(tGray, tGray, tGray));
         outBetaM  = 0.10f + 0.60f * rng.nextFloat();
         outBetaN  = 0.12f + 0.60f * rng.nextFloat();
-    } else if (u < 0.78f) {
+    } else if (u < 0.80f) {
         // Metallic Hero Dyed Presets (PlatinumSilver, SakuraRose, MidnightBlue, CrimsonWine, Emerald, Violet, Gold)
         outPresetId = 8u;
         nh_u32 did = min(6u, static_cast<nh_u32>(rng.nextFloat() * 7.0f));
@@ -1939,10 +1941,10 @@ static HairSceneDesc makeBaseScene(uint32_t sceneId, uint32_t archetype, uint64_
         sc.clumpStrength = 0.30f + 0.55f * hostRand01(rng);
         sc.waveAmp = 0.08f + 0.28f * hostRand01(rng);
         sc.waveFreq = 0.7f + 1.6f * hostRand01(rng);
-        tauTarget = hostLogUniform(rng, 0.2f, 30.0f);
+        tauTarget = hostLogUniform(rng, 0.2f, 16.0f);
         sc.sigmaPeak = tauTarget / (sc.shellThickness * sc.sizeZ * 1.1f);
     } else {
-        // 20%: Clump Bundles (subType 0) & Calibration Slabs (subType 1)
+        // 15%: Clump Bundles (subType 0) & Calibration Slabs (subType 1)
         sc.sizeX = 0.36f + 0.18f * hostRand01(rng);
         sc.sizeY = 0.44f + 0.20f * hostRand01(rng);
         sc.sizeZ = 0.36f + 0.18f * hostRand01(rng);
@@ -1960,7 +1962,7 @@ static HairSceneDesc makeBaseScene(uint32_t sceneId, uint32_t archetype, uint64_
         sc.slabTanX = r * std::cos(az);
         sc.slabTanY = z;
         sc.slabTanZ = r * std::sin(az);
-        tauTarget = hostLogUniform(rng, 0.1f, 60.0f);
+        tauTarget = hostLogUniform(rng, 0.1f, 18.0f);
         sc.sigmaPeak = tauTarget / (sc.shellThickness * sc.dVol);
     }
     return sc;
@@ -1972,10 +1974,11 @@ static void buildSceneCatalog(
     scenes.resize(sceneCount);
     uint64_t rng = masterSeed;
     uint32_t seedOff = static_cast<uint32_t>(masterSeed & 0xFFFFu);
-    // Exact 50% Scalp Shell (0), 30% Curtain (1), 20% Clump/Slab (2) every 10 scenes
-    const uint32_t pattern[10] = { 0, 1, 0, 2, 0, 1, 0, 1, 0, 2 };
+    // Exact 60% Scalp Shell (0, hasHead=1), 25% Curtain (1), 15% Clump/Slab (2) every 20 scenes.
+    // Ensures tauDown=12 unambiguously represents opaque head/body absorption on real character grooms.
+    const uint32_t pattern[20] = { 0, 1, 0, 0, 2, 0, 1, 0, 0, 1, 0, 2, 0, 1, 0, 0, 1, 0, 2, 0 };
     for (uint32_t i = 0; i < sceneCount; ++i) {
-        scenes[i] = makeBaseScene(i, pattern[i % 10u], rng, seedOff);
+        scenes[i] = makeBaseScene(i, pattern[i % 20u], rng, seedOff);
         scenes[i].gamutMode = gamutMode;
     }
 }
