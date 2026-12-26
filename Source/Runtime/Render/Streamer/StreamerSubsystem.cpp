@@ -529,7 +529,7 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
             preparePhase.work("ownerMaskBytes", prepared.geometryOwnerMask.size() * sizeof(uint32_t));
             preparePhase.work("mappingArrayBytes", (renderNodes.size() + mapping.size()) * sizeof(uint32_t));
             preparePhase.next("Stream runtime scene sync");
-            auto result = stream.syncRuntimeScene(*scene, renderNodes, log, prepareWork);
+            auto result = stream.syncRuntimeScene(*scene, renderNodes, log, prepareWork, &context.commandBuffer());
             if (!result) { return result; }
             if (scene != nullptr && stream.asset().hasAssemblies()) {
                 auto& baked = bakedSceneAssemblies_[scene];
@@ -585,7 +585,7 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
 
         }
         preparePhase.next("Stream GPUScene mapping sync");
-        auto result = stream.syncGPUSceneInstanceMapping(mapping, prepareWork);
+        auto result = stream.syncGPUSceneInstanceMapping(mapping, prepareWork, &context.commandBuffer());
         if (!result) { log = "Failed to sync GPUScene instance mapping"; return result; }
         preparePhase.next("Stream GPUScene binding");
         Buffer* gpuSceneInstances = gpuScene->globalBufferViews().instances.buffer;

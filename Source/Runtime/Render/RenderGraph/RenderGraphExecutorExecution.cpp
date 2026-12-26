@@ -42,14 +42,23 @@ Result<> RenderGraphExecutor::execute(CommandBuffer& commandBuffer, HistoryResou
     // External command buffers now outlive execute(). Guard destructive graph
     // changes and legacy passes using the same completion points as the caller.
     const scene::Scene* currentScene = impl_->runtimeScene;
-    const std::array<uint64_t, 5> sceneStamp = currentScene != nullptr
-        ? std::array<uint64_t, 5>{currentScene->resourceIdentity(), currentScene->contentRevision(),
-            currentScene->sceneGraph().structuralRevision(), currentScene->transformRevision(),
-            currentScene->visibilityRevision()}
-        : std::array<uint64_t, 5>{};
+    const std::array<uint64_t, 3> structuralSceneStamp = currentScene != nullptr
+        ? std::array<uint64_t, 3>{currentScene->resourceIdentity(), currentScene->contentRevision(),
+            currentScene->sceneGraph().structuralRevision()}
+        : std::array<uint64_t, 3>{};
+    const std::array<uint64_t, 2> dynamicSceneStamp = currentScene != nullptr
+        ? std::array<uint64_t, 2>{currentScene->transformRevision(), currentScene->visibilityRevision()}
+        : std::array<uint64_t, 2>{};
     const bool requiresCompletedFrame = std::any_of(impl_->executionList.begin(), impl_->executionList.end(),
         [](const Impl::CompiledNode& node) { return !node.pass->supportsExternalFrameOverlap(); });
-    if (requiresCompletedFrame || sceneStamp != impl_->recordedSceneStamp || impl_->hasSubmittedWork) {
+    const bool anyPassRecompilesOnDynamicEdit = std::any_of(impl_->executionList.begin(), impl_->executionList.end(),
+        [](const Impl::CompiledNode& node) {
+            return node.sceneDependency.source != RenderGraphSceneSource::None &&
+                node.sceneDependency.recompileOnTransform;
+        });
+    const bool sceneRequiresDrain = structuralSceneStamp != impl_->recordedStructuralSceneStamp ||
+        (dynamicSceneStamp != impl_->recordedDynamicSceneStamp && anyPassRecompilesOnDynamicEdit);
+    if (requiresCompletedFrame || sceneRequiresDrain || impl_->hasSubmittedWork) {
         const profiling::NsightProfileRange waitMarker(profiling::NsightDomain::Render,
             "Wait Graph Resources", profiling::NsightCategory::RenderGraph);
         Result<> result = impl_->waitForSubmittedWork(UINT64_MAX);
@@ -57,7 +66,8 @@ Result<> RenderGraphExecutor::execute(CommandBuffer& commandBuffer, HistoryResou
             return result;
         }
     }
-    impl_->recordedSceneStamp = sceneStamp;
+    impl_->recordedStructuralSceneStamp = structuralSceneStamp;
+    impl_->recordedDynamicSceneStamp = dynamicSceneStamp;
     std::erase_if(impl_->externalCompletions, [](const auto& point) { return point.isComplete(); });
     if (impl_->hasResourceAliases()) {
         for (const auto& completion : impl_->externalCompletions) {
@@ -478,18 +488,28 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
     const auto externalDependencies = impl_->externalCompletions;
     preflightDetail.next("Read scene revisions");
     const scene::Scene* scene = impl_->runtimeScene;
-    const std::array<uint64_t, 5> sceneStamp = scene != nullptr
-        ? std::array<uint64_t, 5>{scene->resourceIdentity(), scene->contentRevision(),
-            scene->sceneGraph().structuralRevision(), scene->transformRevision(), scene->visibilityRevision()}
-        : std::array<uint64_t, 5>{};
+    const std::array<uint64_t, 3> structuralSceneStamp = scene != nullptr
+        ? std::array<uint64_t, 3>{scene->resourceIdentity(), scene->contentRevision(),
+            scene->sceneGraph().structuralRevision()}
+        : std::array<uint64_t, 3>{};
+    const std::array<uint64_t, 2> dynamicSceneStamp = scene != nullptr
+        ? std::array<uint64_t, 2>{scene->transformRevision(), scene->visibilityRevision()}
+        : std::array<uint64_t, 2>{};
     preflightDetail.next("Check frame overlap contracts");
     // Evaluate each dynamic contract once; diagnostics use the same result.
     std::vector<std::string> overlapBlockingPasses;
+    bool anyPassRecompilesOnDynamicEdit = false;
     for (const auto& node : impl_->executionList) {
         if (!node.pass->supportsFrameOverlap()) { overlapBlockingPasses.push_back(node.name); }
+        if (node.sceneDependency.source != RenderGraphSceneSource::None &&
+            node.sceneDependency.recompileOnTransform) {
+            anyPassRecompilesOnDynamicEdit = true;
+        }
     }
+    const bool sceneRequiresDrain = structuralSceneStamp != impl_->recordedStructuralSceneStamp ||
+        (dynamicSceneStamp != impl_->recordedDynamicSceneStamp && anyPassRecompilesOnDynamicEdit);
     const uint32_t drainReasonMask = (!overlapBlockingPasses.empty() ? 1u : 0u) |
-        (sceneStamp != impl_->recordedSceneStamp ? 2u : 0u);
+        (sceneRequiresDrain ? 2u : 0u);
     preflightDetail.end();
     if (drainReasonMask != 0) {
         profiling::SchedulingPhase diagnostic(&profiling::SchedulingMetrics::frameWaitNs);
@@ -545,7 +565,8 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
         result = slot.frame.addDependency(point);
         if (!result) { slot.frame.cancel(); return result; }
     }
-    impl_->recordedSceneStamp = sceneStamp;
+    impl_->recordedStructuralSceneStamp = structuralSceneStamp;
+    impl_->recordedDynamicSceneStamp = dynamicSceneStamp;
     impl_->historyResources = desc.historyResources;
     preparationPhase.end();
     const auto cpuBegin = std::chrono::steady_clock::now();
