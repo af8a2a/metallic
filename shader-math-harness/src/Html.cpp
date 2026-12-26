@@ -74,9 +74,11 @@ static std::string exampleTables(const TestCase& test, const Measurement& gpu, c
     {
         if (a.examples[group].empty())
             continue;
-        out += std::format("<h3 class=\"{}\">{}</h3>", styles[group], labels[group]);
-        out += "<div class=\"scroll\"><table><thead><tr><th>样本</th><th>输入 x</th><th>参考值</th>"
-               "<th>基线输出</th><th>候选输出</th><th>绝对误差变化</th></tr></thead><tbody>";
+        out += std::format("<h3 id=\"examples-{}\" class=\"{}\">{}</h3>", styles[group], styles[group], labels[group]);
+        out += std::format("<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-labelledby=\"examples-{}\">"
+                           "<table><thead><tr><th>样本</th><th>输入 x</th><th>参考值</th>"
+                           "<th>基线输出</th><th>候选输出</th><th>绝对误差变化</th></tr></thead><tbody>",
+                           styles[group]);
         for (auto [i, magnitude] : a.examples[group])
         {
             const auto& row = gpu.rows[i];

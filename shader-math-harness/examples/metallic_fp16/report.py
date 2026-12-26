@@ -48,12 +48,19 @@ def render(out,inventory,results,images):
     def at(path,anchor):
         lines=(ROOT/path).read_text(encoding="utf-8-sig").splitlines()
         return source(path,next(i for i,l in enumerate(lines,1) if anchor in l))
-    def table(headers,rows):
-        return ('<div class="scroll"><table><thead><tr>'+''.join(f"<th>{h}</th>" for h in headers)+
+    def table(headers,rows,*,labelledby=None,label=None):
+        if labelledby and labelledby.strip():
+            aria=f' aria-labelledby="{escape(labelledby.strip(),quote=True)}"'
+        elif label and label.strip():
+            aria=f' aria-label="{escape(label.strip(),quote=True)}"'
+        else:
+            raise ValueError("table() requires a non-empty labelledby or label")
+        return (f'<div class="scroll" tabindex="0" role="region"{aria}><table><thead><tr>'+''.join(f"<th>{h}</th>" for h in headers)+
                 '</tr></thead><tbody>'+''.join('<tr>'+''.join(f'<td>{v}</td>' for v in row)+'</tr>' for row in rows)+
                 '</tbody></table></div>')
-    def section(name,body):
-        return f'<section><h2>{name}</h2>{body}</section>'
+    def section(name,body,heading_id=None):
+        attr=f' id="{escape(heading_id,quote=True)}"' if heading_id else ''
+        return f'<section><h2{attr}>{name}</h2>{body}</section>'
     def num(v):
         return "—" if v is None else f"{v:.7g}"
     ca=list(cases())
@@ -78,7 +85,7 @@ def render(out,inventory,results,images):
             ("Interop 与随附 ThirdParty",[p for p in prod if p.startswith(("Shaders/Interop/","Shaders/ThirdParty/"))]),
             ("测试 shader",[p for p in files if p.startswith("tests/")])]
     inventory_html=""
-    for name,paths in groups:
+    for idx,(name,paths) in enumerate(groups,1):
         matrix=[]
         for p in paths:
             hits=files[p]
@@ -87,7 +94,8 @@ def render(out,inventory,results,images):
             detail=f'<details><summary>{len(hits)} 行</summary><ul>{lines}</ul></details>'
             matrix.append([source(p,hits[0]["line"]),escape("、".join(tags)),escape(NOTES.get(Path(p).name,"见源码命中行。")),
                            "<br>".join(by_file[p]) or "源码盘点",detail])
-        inventory_html+=f'<h3>{name} · {len(paths)} 个文件</h3>'+table(["定义所在文件","证据类型","用途与条件","关联用例","原文"],matrix)
+        group_id=f"inventory-group-{idx}"
+        inventory_html+=f'<h3 id="{group_id}">{name} · {len(paths)} 个文件</h3>'+table(["定义所在文件","证据类型","用途与条件","关联用例","原文"],matrix,labelledby=group_id)
 
     representative=[
         ("延迟材质光照","Shaders/Features/VisibilityBuffer/VisibilityBufferDeferred.slang","import VisibilityBufferLighting",
@@ -108,7 +116,7 @@ def render(out,inventory,results,images):
          "Source/Runtime/Render/RenderPass/BuiltinPass/VolumetricFogPass.cpp",'output("scattering", Format::RGBA16Sfloat',"散射输出 RGBA16F。"),
         ("反射命中距离","Shaders/Features/DistanceField/LumenReflection.slang","resolveUniform(params.outputRayHitDistance)[pixel] =",
          "Source/Runtime/Render/RenderPass/BuiltinPass/LumenReflectionPass.cpp","rayHitDistance.format = Format::R16Sfloat","同一写入点同时涉及显式分支与附件格式。")]
-    callers=table(["路径","调用或写点","实现或格式归属","说明"],[[name,at(p,k),at(q,l),note] for name,p,k,q,l,note in representative])
+    callers=table(["路径","调用或写点","实现或格式归属","说明"],[[name,at(p,k),at(q,l),note] for name,p,k,q,l,note in representative],labelledby="callers-heading")
     host=inventory["host"]
     hosts="".join('<details><summary>'+escape(p)+f' · {len(lines)} 行</summary>'+
                   ("<p>同文件显式引用的 shader 模块　"+" · ".join(link(ROOT/q,Path(q).stem) for q in inventory["host_modules"][p])+"</p>"
@@ -135,7 +143,7 @@ def render(out,inventory,results,images):
                            "全部相符" if r["matches_toward_zero"] else "部分不符"])
     image_text=('<p>补充探针与数值 harness 使用相同的 Slang gfx Vulkan 后端。对 R、RG 和 RGBA 分别以 FP32 运算写入两张 128×128 图像，一张为 32F，一张为 16F。'
                 '通过传输回读原始纹素，逐像素核对 32F 与精确输入。相同数据还分别经过 f32tof16 和 packHalf2x16，再写回 R32F。</p>'+
-                table(["候选格式","像素","相对 32F 有误差","最大绝对误差","RMSE","不同于显式 pack","与向零舍入比对"],image_rows)+
+                table(["候选格式","像素","相对 32F 有误差","最大绝对误差","RMSE","不同于显式 pack","与向零舍入比对"],image_rows,labelledby="vulkan-textures-heading")+
                 '<p>输入为 (i − 8192) / 8192，i = 0…16383。每个像素的各通道同值，计数按像素。两条显式编解码的 GPU 输出逐点相同，'
                 '并与 CPU 最近偶数 binary16 参考一致。格式写入的舍入结论适用于本机与本次正常数及零的网格。</p>')
     segments=[]
@@ -147,12 +155,12 @@ def render(out,inventory,results,images):
            f'Asset/Materials 的 {inventory["scanned"]["Asset/Materials"]} 个材质 shader，另查 tests 中的 {inventory["scanned"]["tests"]} 个 shader。'
            '覆盖原生 half、显式打包解包、精度别名、已识别的存储前抖动及 Slang 类型化图像。保留 Interop 和随项目交付的 ThirdParty，排除 External SDK、生成目录与注释。'
            '定义、调用者和宿主格式分开计数。预处理条件、实际启用的 pass 和分支决定每帧执行路径。')
-    body=(section("测量发现",conclusions)+section("Vulkan 纹理写入与回读",image_text)+
+    body=(section("测量发现",conclusions)+section("Vulkan 纹理写入与回读",image_text,heading_id="vulkan-textures-heading")+
           section("数值用例",'<p>基线使用 FP32，候选取项目已有的相关路径。比较同一输入到逐点 FP64 参考的绝对误差。两侧均有限的样本用于误差指标，候选非有限结果单列。'
-                  'HZB 的“回归数”包含设计预期的保守偏置。各用例的单位、输入分布和语义不同。</p>'+table(["用例与报告","样本","回归数","基线 RMSE","候选 RMSE","候选最大误差","非有限"],card))+
-          section("重点输入区间",table(["用例","输入区间","样本","回归数","最大有限误差","非有限"],segments))+
+                  'HZB 的“回归数”包含设计预期的保守偏置。各用例的单位、输入分布和语义不同。</p>'+table(["用例与报告","样本","回归数","基线 RMSE","候选 RMSE","候选最大误差","非有限"],card,labelledby="numeric-cases-heading"),heading_id="numeric-cases-heading")+
+          section("重点输入区间",table(["用例","输入区间","样本","回归数","最大有限误差","非有限"],segments,labelledby="key-intervals-heading"),heading_id="key-intervals-heading")+
           section("源码清单",'<p>'+scope+'</p>'+inventory_html)+section("调用路径与 CPU 绑定",callers+
-              f'<details><summary>展开 {len(host)} 个宿主文件中的格式声明、读写约束和映射</summary><p>这些是候选绑定证据，包含枚举映射、读取端和备选格式。上表列出已核对的调用关系。</p>{hosts}</details>')+
+              f'<details><summary>展开 {len(host)} 个宿主文件中的格式声明、读写约束和映射</summary><p>这些是候选绑定证据，包含枚举映射、读取端和备选格式。上表列出已核对的调用关系。</p>{hosts}</details>',heading_id="callers-heading")+
           section("输入、参考值与复测",'<p>来自构造的标量、向量分量、邻域或阈值切片。覆盖输入域由各用例列出。次数和百分比只描述测试集，最终图像误差及耗时需在渲染场景中测量。</p>'+
               ''.join(methods)+'<p>'+link(out/"inventory.json","源码索引 JSON")+' · '+link(out/"results.json","指标 JSON")+' · '+
               link(out/"image-results.json","纹理回读指标")+' · '+link(ROOT/"shader-math-harness/examples/metallic_fp16/README.md","复测说明")+'</p>'))
@@ -160,5 +168,5 @@ def render(out,inventory,results,images):
 <title>Metallic · 项目 FP16 精度量化</title><style>
 *{box-sizing:border-box}body{margin:0;background:#eff4f3;color:#172f31;font:15px/1.65 Inter,"Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1240px;margin:auto;padding:28px 18px 60px}
 header,section{padding:24px 28px;border-radius:12px;background:#fff;border:1px solid #cfdbd8;margin-bottom:14px}header{background:#153c40;color:white}header p{color:#d6ebe7;margin:6px 0}.metrics{font-size:18px}h1{font-size:clamp(27px,5vw,45px);margin:0 0 12px}h2{font-size:22px;margin:0 0 14px}h3{margin:22px 0 8px;font-size:16px}
-a{color:#006554;text-underline-offset:3px}p{margin:8px 0}b{color:#0b5851}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{padding:7px 9px;text-align:left;border-bottom:1px solid #dae3e1;vertical-align:top}th{color:#415e60;background:#f0f5f4;font-weight:600;white-space:nowrap}td{min-width:38px}td a{overflow-wrap:anywhere}summary{cursor:pointer;color:#0d5652}details{margin:6px 0}details ul{padding-left:20px}code{font:13px/1.5 "IBM Plex Mono",Consolas,monospace;overflow-wrap:anywhere}@media(max-width:650px){main{padding:12px 8px}header,section{padding:16px 12px}td{min-width:66px}}@media print{main{max-width:none;padding:0}.scroll{overflow:visible}body{background:white}th,td{font-size:10px}}
+a{color:#006554;text-underline-offset:3px}p{margin:8px 0}b{color:#0b5851}.scroll{overflow:auto}.scroll:focus-visible,pre:focus-visible{outline:2px solid #006554;outline-offset:2px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{padding:7px 9px;text-align:left;border-bottom:1px solid #dae3e1;vertical-align:top}th{color:#415e60;background:#f0f5f4;font-weight:600;white-space:nowrap}td{min-width:38px}td a{overflow-wrap:anywhere}summary{cursor:pointer;color:#0d5652}details{margin:6px 0}details ul{padding-left:20px}code{font:13px/1.5 "IBM Plex Mono",Consolas,monospace;overflow-wrap:anywhere}@media(max-width:650px){main{padding:12px 8px}header,section{padding:16px 12px}td{min-width:66px}}@media print{main{max-width:none;padding:0}.scroll{overflow:visible}body{background:white}th,td{font-size:10px}}
 </style><main><header><h1>Metallic · FP16 精度量化</h1>'''+intro+'</header>'+body+'</main></html>',encoding="utf-8")
