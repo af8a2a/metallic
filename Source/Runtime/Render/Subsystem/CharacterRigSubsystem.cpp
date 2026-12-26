@@ -16815,7 +16815,7 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
             };
             appendProps(propLanternNodes_);
             appendProps(propStaffNodes_);
-            if (auto rProp = streamRuntime.updateDynamicInstanceTransforms(propOverrides); !rProp) {
+            if (auto rProp = streamRuntime.updateDynamicInstanceTransforms(propOverrides, &commandBuffer); !rProp) {
                 return rProp;
             }
         }
@@ -17300,7 +17300,7 @@ Result<> CharacterRigSubsystem::recordGpuDeform(
         };
         appendProps(propLanternNodes_);
         appendProps(propStaffNodes_);
-        if (auto rProp = streamRuntime.updateDynamicInstanceTransforms(propOverrides); !rProp) {
+        if (auto rProp = streamRuntime.updateDynamicInstanceTransforms(propOverrides, &commandBuffer); !rProp) {
             return rProp;
         }
     }

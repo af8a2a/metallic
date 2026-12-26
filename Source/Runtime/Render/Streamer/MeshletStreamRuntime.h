@@ -880,7 +880,9 @@ public:
     Result<> syncRuntimeScene(
         const scene::Scene& scene,
         std::span<const uint32_t> runtimeRenderNodeIndices,
-        std::string& log, CPUProfileScope* profile = nullptr);
+        std::string& log,
+        CPUProfileScope* profile = nullptr,
+        CommandBuffer* commandBuffer = nullptr);
     Result<> syncInstanceMeta(
         const scene::Scene& scene,
         std::span<const uint32_t> runtimeRenderNodeIndices,
@@ -892,8 +894,12 @@ public:
         bool visible = true;
     };
     Result<> updateDynamicInstanceTransforms(
-        std::span<const DynamicInstanceTransformOverride> overrides);
-    Result<> syncGPUSceneInstanceMapping(std::span<const uint32_t> mapping, CPUProfileScope* profile = nullptr);
+        std::span<const DynamicInstanceTransformOverride> overrides,
+        CommandBuffer* commandBuffer = nullptr);
+    Result<> syncGPUSceneInstanceMapping(
+        std::span<const uint32_t> mapping,
+        CPUProfileScope* profile = nullptr,
+        CommandBuffer* commandBuffer = nullptr);
     // GPUScene publishes this table for shader reads before stream TLAS generation.
     // Pass nullptr when no GPUScene instance buffer is published to clear the binding.
     Result<> bindGPUSceneInstances(Buffer* instances);
@@ -1231,6 +1237,11 @@ private:
     bool instanceMetaValid_ = false;
     bool instanceMetaHadMoving_ = false;
     std::vector<uint64_t> instanceMetaTransformRevisions_;
+    Result<> uploadInstanceBuffer(
+        std::span<const MeshletStreamGPUInstance> gpuInstances,
+        CommandBuffer* commandBuffer,
+        std::string& log);
+    std::vector<MeshletStreamGPUInstance> cpuInstances_;
     std::unique_ptr<Buffer> instanceBuffer_;
     std::unique_ptr<Buffer> rasterInstanceCandidatesBuffer_;
     std::unique_ptr<Buffer> primitiveBuffer_;

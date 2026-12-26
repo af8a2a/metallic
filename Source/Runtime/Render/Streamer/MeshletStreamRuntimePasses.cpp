@@ -860,6 +860,7 @@ void MeshletStreamRuntime::reset()
     residentPageFrames_.clear();
     instanceMetaBuffers_.clear();
     instanceMetaValid_ = false;
+    cpuInstances_.clear();
     instanceBuffer_.reset();
     rasterInstanceCandidatesBuffer_.reset();
     primitiveBuffer_.reset();
@@ -1577,6 +1578,7 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
         std::max<uint64_t>(instances.size(), 1u) * sizeof(uint32_t),
         rasterInstanceCandidatesBuffer_, log, "MeshletStreamRuntime instance candidates");
     if (!candidateResult) { return candidateResult; }
+    cpuInstances_.assign(instances.size(), MeshletStreamGPUInstance{});
     Result<> result = createAndPopulateHostStorageBuffer<MeshletStreamGPUInstance>(
         device,
         instances.size(),
@@ -1614,7 +1616,8 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
             gpuInstance.boundsCenterRadius[1] = center.y;
             gpuInstance.boundsCenterRadius[2] = center.z;
             gpuInstance.boundsCenterRadius[3] = radius;
-        }, BufferUsageBits::TransferSource |
+            cpuInstances_[index] = gpuInstance;
+        }, BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination |
             (clusterRtxEnabled_ ? BufferUsageBits::ShaderDeviceAddress : BufferUsageBits::None));
     if (!result) {
         return result;

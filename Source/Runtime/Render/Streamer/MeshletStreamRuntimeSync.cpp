@@ -4,6 +4,95 @@ namespace metallic::render {
 
 using namespace meshlet_stream_detail;
 
+Result<> MeshletStreamRuntime::uploadInstanceBuffer(
+    std::span<const MeshletStreamGPUInstance> gpuInstances,
+    CommandBuffer* commandBuffer,
+    std::string& log)
+{
+    if (device_ == nullptr || instanceBuffer_ == nullptr) {
+        log = "MeshletStreamRuntime is not ready for an instance buffer upload.";
+        return makeError(Error::InvalidArgument);
+    }
+    const uint64_t byteSize = static_cast<uint64_t>(gpuInstances.size()) * sizeof(MeshletStreamGPUInstance);
+    if (byteSize != instanceBuffer_->desc().size) {
+        log = "MeshletStreamRuntime instance layout changed.";
+        return makeError(Error::InvalidArgument);
+    }
+
+    if (commandBuffer != nullptr) {
+        std::shared_ptr<Buffer> staging;
+        Result<> result = device_->createBuffer(BufferDesc{
+                .size = byteSize,
+                .structureStride = sizeof(MeshletStreamGPUInstance),
+                .usage = BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::HostUpload,
+                .queueAccess = QueueAccessBits::Graphics,
+            }).transform([&](auto rhiValue) { staging = std::move(rhiValue); });
+        if (!result || staging == nullptr) {
+            log = "MeshletStreamRuntime failed to create instance staging buffer: ";
+            log += resultToString(result);
+            return result ? makeError(Error::Failure) : result;
+        }
+        void* mapped = staging->map();
+        if (mapped == nullptr) {
+            log = "MeshletStreamRuntime failed to map instance staging buffer.";
+            return makeError(Error::Failure);
+        }
+        std::memcpy(mapped, gpuInstances.data(), static_cast<size_t>(byteSize));
+        staging->flush({0, byteSize});
+        staging->unmap();
+
+        BufferBarrierDesc toTransfer{
+            .buffer = instanceBuffer_.get(),
+            .before = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+            .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+            .range = {.offset = 0, .size = byteSize},
+        };
+        if (auto commandResult = commandBuffer->synchronize(BarrierDesc{
+                .buffers = {&toTransfer, 1},
+            }); !commandResult) {
+            return commandResult;
+        }
+        {
+            auto sourceSlice = staging->slice({0, byteSize});
+            if (!sourceSlice) { return std::unexpected(sourceSlice.error()); }
+            auto destinationSlice = instanceBuffer_->slice({0, byteSize});
+            if (!destinationSlice) { return std::unexpected(destinationSlice.error()); }
+            if (auto commandResult = commandBuffer->copyBuffer(*sourceSlice, *destinationSlice); !commandResult) {
+                return commandResult;
+            }
+        }
+        BufferBarrierDesc toRead{
+            .buffer = instanceBuffer_.get(),
+            .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+            .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+            .range = {.offset = 0, .size = byteSize},
+        };
+        if (auto commandResult = commandBuffer->synchronize(BarrierDesc{
+                .buffers = {&toRead, 1},
+            }); !commandResult) {
+            return commandResult;
+        }
+
+        if (auto* frame = RenderFrameContext::from(*commandBuffer)) {
+            frame->retain(staging);
+        } else if (auto retainResult = commandBuffer->retainResource(staging); !retainResult) {
+            return retainResult;
+        }
+        return {};
+    }
+
+    void* mapped = instanceBuffer_->map();
+    if (mapped == nullptr) {
+        log = "MeshletStreamRuntime failed to map instance buffer.";
+        return makeError(Error::Failure);
+    }
+    std::memcpy(mapped, gpuInstances.data(), static_cast<size_t>(byteSize));
+    instanceBuffer_->flush({0, byteSize});
+    instanceBuffer_->unmap();
+    return {};
+}
+
 Result<> MeshletStreamRuntime::syncRuntimeScene(const scene::Scene& scene, std::string& log)
 {
     const std::span<const scene::MeshletStreamInstanceInfo> instances = asset_.instances();
@@ -17,7 +106,9 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(const scene::Scene& scene, std::
 Result<> MeshletStreamRuntime::syncRuntimeScene(
     const scene::Scene& scene,
     std::span<const uint32_t> runtimeRenderNodeIndices,
-    std::string& log, CPUProfileScope* profile)
+    std::string& log,
+    CPUProfileScope* profile,
+    CommandBuffer* commandBuffer)
 {
     log.clear();
     if (!ready() || !scene.valid() || instanceBuffer_ == nullptr) {
@@ -104,16 +195,13 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
             0.001f);
     }
 
-    void* mapped = instanceBuffer_->map();
-    if (mapped == nullptr) {
-        return makeError(Error::Failure);
+    if (auto uploadResult = uploadInstanceBuffer(gpuInstances, commandBuffer, log); !uploadResult) {
+        return uploadResult;
     }
-    std::memcpy(mapped, gpuInstances.data(), static_cast<size_t>(instanceBuffer_->desc().size));
-    instanceBuffer_->flush({0, instanceBuffer_->desc().size});
-    instanceBuffer_->unmap();
+    cpuInstances_ = std::move(gpuInstances);
     rasterInstanceCandidates_.clear();
-    for (uint32_t index = 0; index < gpuInstances.size(); ++index) {
-        if (gpuInstances[index].visible != 0u) {
+    for (uint32_t index = 0; index < cpuInstances_.size(); ++index) {
+        if (cpuInstances_[index].visible != 0u) {
             rasterInstanceCandidates_.push_back(index);
         }
     }
@@ -132,7 +220,8 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
 }
 
 Result<> MeshletStreamRuntime::updateDynamicInstanceTransforms(
-    std::span<const DynamicInstanceTransformOverride> overrides)
+    std::span<const DynamicInstanceTransformOverride> overrides,
+    CommandBuffer* commandBuffer)
 {
     if (overrides.empty() || !ready() || instanceBuffer_ == nullptr) {
         return {};
@@ -140,15 +229,12 @@ Result<> MeshletStreamRuntime::updateDynamicInstanceTransforms(
     const std::span<const scene::MeshletStreamInstanceInfo> instances = asset_.instances();
     const std::span<const scene::MeshletStreamPrimitiveInfo> primitives = asset_.primitives();
     if (instances.size() * sizeof(MeshletStreamGPUInstance) != instanceBuffer_->desc().size ||
-        runtimeRenderNodeIndices_.size() != instances.size()) {
+        runtimeRenderNodeIndices_.size() != instances.size() ||
+        cpuInstances_.size() != instances.size()) {
         return {};
     }
 
-    void* mapped = instanceBuffer_->map();
-    if (mapped == nullptr) {
-        return makeError(Error::Failure);
-    }
-    auto* gpuInstances = static_cast<MeshletStreamGPUInstance*>(mapped);
+    std::vector<MeshletStreamGPUInstance> updatedInstances = cpuInstances_;
     bool anyUpdated = false;
     bool visibilityChanged = false;
 
@@ -161,7 +247,7 @@ Result<> MeshletStreamRuntime::updateDynamicInstanceTransforms(
             if (inst.primitiveIndex >= primitives.size()) {
                 continue;
             }
-            MeshletStreamGPUInstance& gpuInst = gpuInstances[idx];
+            MeshletStreamGPUInstance& gpuInst = updatedInstances[idx];
             const bool assemblyOwned = (inst.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u;
             const uint32_t newVis = (!assemblyOwned && ov.visible && (regionCount_ == 0 || publishedRegionInstances_[idx] != 0)) ? 1u : 0u;
             if (gpuInst.visible != newVis) {
@@ -195,18 +281,21 @@ Result<> MeshletStreamRuntime::updateDynamicInstanceTransforms(
     }
 
     if (anyUpdated) {
-        instanceBuffer_->flush({0, instanceBuffer_->desc().size});
+        std::string uploadLog;
+        if (auto uploadResult = uploadInstanceBuffer(updatedInstances, commandBuffer, uploadLog); !uploadResult) {
+            return uploadResult;
+        }
+        cpuInstances_ = std::move(updatedInstances);
         if (visibilityChanged) {
             rasterInstanceCandidates_.clear();
             for (size_t idx = 0; idx < instances.size(); ++idx) {
-                if (gpuInstances[idx].visible != 0u) {
+                if (cpuInstances_[idx].visible != 0u) {
                     rasterInstanceCandidates_.push_back(static_cast<uint32_t>(idx));
                 }
             }
         }
         ++shadingStateRevision_;
     }
-    instanceBuffer_->unmap();
     return {};
 }
 
@@ -221,9 +310,13 @@ Result<> MeshletStreamRuntime::bindGPUSceneInstances(Buffer* instances)
     });
 }
 
-Result<> MeshletStreamRuntime::syncGPUSceneInstanceMapping(std::span<const uint32_t> mapping, CPUProfileScope* profile)
+Result<> MeshletStreamRuntime::syncGPUSceneInstanceMapping(
+    std::span<const uint32_t> mapping,
+    CPUProfileScope* profile,
+    CommandBuffer* commandBuffer)
 {
-    if (!ready() || instanceBuffer_ == nullptr || mapping.size() != asset_.instances().size()) {
+    if (!ready() || instanceBuffer_ == nullptr || mapping.size() != asset_.instances().size() ||
+        cpuInstances_.size() != mapping.size()) {
         return makeError(Error::InvalidArgument);
     }
     if (gpuSceneInstanceMapping_.size() == mapping.size() &&
@@ -243,16 +336,15 @@ Result<> MeshletStreamRuntime::syncGPUSceneInstanceMapping(std::span<const uint3
         profile->work("uploadBytes", instanceBuffer_->desc().size);
     }
 
-    void* mapped = instanceBuffer_->map();
-    if (mapped == nullptr) {
-        return makeError(Error::Failure);
-    }
-    auto* gpuInstances = static_cast<MeshletStreamGPUInstance*>(mapped);
+    std::vector<MeshletStreamGPUInstance> updatedInstances = cpuInstances_;
     for (size_t index = 0; index < mapping.size(); ++index) {
-        gpuInstances[index].gpuSceneInstanceIndex = mapping[index];
+        updatedInstances[index].gpuSceneInstanceIndex = mapping[index];
     }
-    instanceBuffer_->flush({0, instanceBuffer_->desc().size});
-    instanceBuffer_->unmap();
+    std::string uploadLog;
+    if (auto uploadResult = uploadInstanceBuffer(updatedInstances, commandBuffer, uploadLog); !uploadResult) {
+        return uploadResult;
+    }
+    cpuInstances_ = std::move(updatedInstances);
     gpuSceneInstanceMapping_.assign(mapping.begin(), mapping.end());
     return {};
 }

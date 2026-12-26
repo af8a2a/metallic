@@ -136,6 +136,7 @@ struct RenderGraphExecutor::Impl {
         {
             auto previousVersion = previous.version;
             previousVersion[4] = version[4]; // World transform revision.
+            previousVersion[5] = version[5]; // Visibility revision.
             return source == previous.source && path == previous.path &&
                 localView == previous.localView && version == previousVersion;
         }
@@ -432,7 +433,8 @@ struct RenderGraphExecutor::Impl {
     uint64_t profilingGeneration = 0;
     inline static std::atomic_uint64_t nextProfilingGeneration{1};
     std::vector<GPUCompletionPoint> externalCompletions;
-    std::array<uint64_t, 5> recordedSceneStamp{};
+    std::array<uint64_t, 3> recordedStructuralSceneStamp{};
+    std::array<uint64_t, 2> recordedDynamicSceneStamp{};
     bool hasSubmittedWork = false;
     bool isCompiled = false;
     bool sceneBindingsReady = true;
