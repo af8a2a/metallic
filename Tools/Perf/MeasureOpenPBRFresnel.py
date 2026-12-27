@@ -22,6 +22,10 @@ import traceback
 import uuid
 
 sys.dont_write_bytecode = True
+_TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import AccessibleCharts as charts
 import MeasurePathTraceInlineRoot as base
 from ExperimentRunner import process_alive
 
@@ -361,64 +365,159 @@ def report(output, destination):
                 scope=summary["scope"], tolerance=summary["tolerance"], fixed_properties=FIXED,
                 comparisons=comparisons, timing_summary=summary.get("timing_summary"), python=sys.version)
     images = []
+    figures_html = []
     if comparisons:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
+        from matplotlib.patches import Patch
+        charts.apply_accessible_style(plt)
         data["matplotlib"] = matplotlib.__version__
         last = summary["runs"][-1]
         rows = last.get("correctness", [])
         if rows:
-            fig, ax = plt.subplots(figsize=(8, 3.7), layout="constrained")
+            fig, ax = plt.subplots(figsize=(8.6, 4.0), layout="constrained")
             values = [max(capture["max_absolute_error"] for capture in row["readbacks"]) for row in rows]
-            ax.barh([row["case"] for row in rows], values,
-                    color=["#347f69" if row["qualified"] else "#b34141" for row in rows])
+            for index, (row, value) in enumerate(zip(rows, values)):
+                style = charts.pass_fail_style(row["qualified"])
+                ax.barh(
+                    index,
+                    value,
+                    color=style["color"],
+                    hatch=style["hatch"],
+                    edgecolor=style["edgecolor"],
+                    linewidth=0.8,
+                )
+                ax.annotate(f" {value:.7g} ({style['label']})", (value, index), va="center", color=charts.TEXT_COLOR)
+            ax.set_yticks(range(len(rows)), [row["case"] for row in rows])
             ax.set_xlabel("Maximum absolute component error across the 16 readbacks")
             ax.set_title(last["label"] + " — unchanged per-component image gate")
-            for index, value in enumerate(values):
-                ax.annotate(f" {value:.7g}", (value, index), va="center")
-            ax.set_xlim(0, max(values, default=0) * 1.22 or 1)
+            ax.grid(axis="x")
+            ax.set_xlim(0, max(values, default=0) * 1.38 or 1)
+            pass_style = charts.pass_fail_style(True)
+            fail_style = charts.pass_fail_style(False)
+            ax.legend(
+                handles=[
+                    Patch(facecolor=pass_style["color"], edgecolor=pass_style["edgecolor"],
+                          hatch=pass_style["hatch"], label="PASS (within tolerance)"),
+                    Patch(facecolor=fail_style["color"], edgecolor=fail_style["edgecolor"],
+                          hatch=fail_style["hatch"], label="FAIL (exceeds tolerance)"),
+                ],
+                loc="lower right",
+                fontsize=9,
+            )
             fig.savefig(destination / "readback_errors.png", dpi=150)
             plt.close(fig)
             images.append("readback_errors.png")
+            passed_count = sum(1 for row in rows if row["qualified"])
+            worst_index = max(range(len(values)), key=lambda i: values[i])
+            worst_case = rows[worst_index]["case"]
+            worst_status = "PASS" if rows[worst_index]["qualified"] else "FAIL"
+            readback_alt = (
+                f"Readback error bar chart for {last['label']}: {passed_count}/{len(rows)} cases PASS; "
+                f"largest max absolute error is {values[worst_index]:.3g} in {worst_case} ({worst_status})."
+            )
+            readback_table_rows = [
+                [row["case"], "PASS" if row["qualified"] else "FAIL", len(row["readbacks"]), f"{value:.7g}"]
+                for row, value in zip(rows, values)
+            ]
+            figures_html.append(charts.render_accessible_figure(
+                "readback_errors.png",
+                readback_alt,
+                f"{last['label']}: maximum absolute per-component error across 16 readbacks per case against the fixed tolerance gate.",
+                ["Case", "Status", "Readbacks", "Max absolute error"],
+                readback_table_rows,
+                summary_label="View data table: Readback errors",
+            ))
     if summary["status"] == "completed":
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        fig, axes = plt.subplots(1, 3, figsize=(12, 3.5), layout="constrained")
+        charts.apply_accessible_style(plt)
+        ref_style = charts.series_style(0)
+        cand_style = charts.series_style(1)
+        fig, axes = plt.subplots(1, 3, figsize=(12, 3.6), layout="constrained")
+        pair_table_rows = []
+        case_summaries = []
         for ax, case in zip(axes, base.CASES):
             blocks = summary["timing_summary"]["paired"][case]["dispatch_scope_ms"]["blocks"]
-            ax.plot([1, 2, 3], [row["baseline_ms"] for row in blocks], "o-", label="reference")
-            ax.plot([1, 2, 3], [row["candidate_ms"] for row in blocks], "o-", label="candidate")
+            ref_vals = [row["baseline_ms"] for row in blocks]
+            cand_vals = [row["candidate_ms"] for row in blocks]
+            ax.plot([1, 2, 3], ref_vals, color=ref_style["color"], marker=ref_style["marker"],
+                    linestyle=ref_style["linestyle"], linewidth=1.8, markersize=6, label="reference")
+            ax.plot([1, 2, 3], cand_vals, color=cand_style["color"], marker=cand_style["marker"],
+                    linestyle=cand_style["linestyle"], linewidth=1.8, markersize=6, label="candidate")
             ax.set(title=case, xlabel="Independent process pair (AB / BA / AB)", ylabel="Path trace shading median (ms)", xticks=[1, 2, 3])
+            ax.grid(axis="y")
             ax.legend()
+            for pair_index, row in enumerate(blocks, 1):
+                delta = row["candidate_ms"] - row["baseline_ms"]
+                pair_table_rows.append([case, pair_index, f"{row['baseline_ms']:.4f}", f"{row['candidate_ms']:.4f}", f"{delta:+.4f}"])
+            case_summaries.append(
+                f"{case} ref {min(ref_vals):.2f}-{max(ref_vals):.2f} ms vs cand {min(cand_vals):.2f}-{max(cand_vals):.2f} ms"
+            )
         fig.suptitle("n = 3 exploratory pairs; no confirmation stage or established production gain")
         fig.savefig(destination / "shading_pairs.png", dpi=150)
         plt.close(fig)
         images.append("shading_pairs.png")
+        shading_alt = (
+            "Paired path-trace shading median chart across n=3 process pairs (AB/BA/AB): "
+            + "; ".join(case_summaries) + "."
+        )
+        figures_html.append(charts.render_accessible_figure(
+            "shading_pairs.png",
+            shading_alt,
+            "n = 3 exploratory pairs (AB / BA / AB); no confirmation stage or established production gain.",
+            ["Case", "Pair", "Reference (ms)", "Candidate (ms)", "Delta (ms)"],
+            pair_table_rows,
+            summary_label="View data table: Shading pairs",
+        ))
     experiment.save(destination / "data.json", data)
-    rows_html = []
+    comparison_table_rows = []
     for row in comparisons:
         errors = row["readbacks"]
-        rows_html.append("<tr>" + "".join(f"<td>{html.escape(str(value))}</td>" for value in
-            (row["run"], row["case"], len(errors), row["qualified"], max(item["max_absolute_error"] for item in errors))) + "</tr>")
+        comparison_table_rows.append([
+            row["run"],
+            row["case"],
+            len(errors),
+            "PASS" if row["qualified"] else "FAIL",
+            f"{max(item['max_absolute_error'] for item in errors):.7g}",
+        ])
+    comparison_table_html = charts.render_data_table(
+        ["Run", "Case", "Readbacks", "Status", "Max absolute error"],
+        comparison_table_rows,
+    )
     status = ("Completed: n = 3 independent exploratory pairs; no confirmation stage."
               if summary["status"] == "completed" else
               "FAILED / INCOMPLETE: no qualified production timing conclusion. The schedule stopped; missing timings are not zero.")
-    document = f"""<!doctype html><meta charset="utf-8"><title>OpenPBR Fresnel A/B</title>
-<style>body{{font:16px system-ui;max-width:1150px;margin:36px auto;padding:0 24px}}img{{max-width:100%}}td,th{{padding:6px;border-bottom:1px solid #ccc;text-align:left}}.status{{font-weight:700;color:#922}}</style>
-<h1>OpenPBR Fresnel source A/B</h1><p class="status">{html.escape(status)}</p>
+    status_class = "status status-pass" if summary["status"] == "completed" else "status status-fail"
+    error_html = f"<p>{html.escape(summary['error'])}</p>" if summary.get("error") else ""
+    document = f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>OpenPBR Fresnel A/B</title>
+<style>body{{font:16px/1.5 system-ui,sans-serif;max-width:1150px;margin:36px auto;padding:0 24px;color:#17243a;background:#fff}}img{{max-width:100%;height:auto;border:1px solid #cbd5e1;border-radius:6px}}.status{{font-weight:700}}.status-pass{{color:#007f5f}}.status-fail{{color:#991b1b}}{charts.accessible_report_css()}</style>
+<main>
+<h1>OpenPBR Fresnel source A/B</h1><p class="{status_class}">{html.escape(status)}</p>
 <p>Both arms: inline root 24 bytes, trusted scene parameters; unchanged 512×512 / 2 samples / depth 12 workload.
 Validation-on correctness precedes ordinary timing. The fixed threshold is |candidate − reference| ≤ 2e−5 + 2e−5 × |reference| for every component of every output.
 Monte Carlo divergence does not waive this gate. Reference self-comparison is not independent correctness evidence.</p>
-<p>{html.escape(summary.get('error', ''))}</p><p>{html.escape(summary['scope'])}</p>
+{error_html}<p>{html.escape(summary['scope'])}</p>
 <p><a href="{(output / 'summary.json').as_uri()}">Raw summary</a> · <a href="{(output / 'SourceTransaction.json').as_uri()}">Source transaction</a> · <a href="data.json">Report data</a></p>
-{''.join(f'<img src="{name}" alt="{name}">' for name in images)}
-<table><tr><th>Run</th><th>Case</th><th>Readbacks</th><th>Qualified</th><th>Max absolute error</th></tr>{''.join(rows_html)}</table>
-<p>No new GPU work was performed by this report. A function microbenchmark, if run separately, has a different scope and cannot rescue a failed production image gate.</p>"""
+{''.join(figures_html)}
+<h2>All readback comparisons</h2>
+{comparison_table_html}
+<p>No new GPU work was performed by this report. A function microbenchmark, if run separately, has a different scope and cannot rescue a failed production image gate.</p>
+</main></html>"""
     (destination / "Report.html").write_text(document, encoding="utf-8")
-    script = "import sys\nfrom pathlib import Path\n" + f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n" + \
-             "from MeasureOpenPBRFresnel import report\n" + f"report(Path({str(output)!r}), Path(__file__).resolve().parent)\n"
+    tools_dir = str(Path(__file__).resolve().parent.parent)
+    perf_dir = str(Path(__file__).resolve().parent)
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"for _dir in ({tools_dir!r}, {perf_dir!r}):\n"
+        "    if _dir not in sys.path:\n"
+        "        sys.path.insert(0, _dir)\n"
+        "from MeasureOpenPBRFresnel import report\n"
+        f"report(Path({str(output)!r}), Path(__file__).resolve().parent)\n"
+    )
     (destination / "plot_report.py").write_text(script, encoding="utf-8")
     return dict(report=str(destination / "Report.html"), status=summary["status"], images=images)
 
