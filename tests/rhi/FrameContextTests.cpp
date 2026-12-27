@@ -6471,15 +6471,18 @@ public:
 
         registerFrameGraphSceneOverlapPass();
 
-        scene::SceneDocument document;
+        struct TestDocument final : scene::SceneDocument {
+            using scene::Scene::instantiateMesh;
+        };
+        TestDocument document;
         const auto scenePath = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
         if (!document.load(scenePath)) {
             return RHITestResult::fail("Failed to load ABeautifulGame.gltf: " + document.lastLoadResult().error);
         }
-        if (document.sceneGraph().roots().empty() || document.materials().empty()) {
-            return RHITestResult::fail("Loaded test scene has no roots or materials");
+        if (document.renderNodes().empty() || document.materials().empty()) {
+            return RHITestResult::fail("Loaded test scene has no mesh instances or materials");
         }
-        const scene::SceneEntity target = document.sceneGraph().roots().front();
+        const scene::SceneEntity target = document.renderNodes().front().object;
 
         render::RenderWorld world;
         world.setScene(&document);
@@ -6545,12 +6548,12 @@ public:
             const uint64_t historyRevBefore = history.invalidationRevision();
             if (step == 0) {
                 float4x4 moved = float4x4::Identity();
-                moved.a[12] = 0.25f;
-                if (!document.sceneGraph().setLocalMatrix(target, moved)) {
+                moved.a03 = 0.25f;
+                if (!document.setObjectLocalMatrix(target, moved)) {
                     return RHITestResult::fail("SceneGraph::setLocalMatrix did not mutate transformRevision");
                 }
             } else {
-                if (!document.sceneGraph().setVisible(target, false)) {
+                if (!document.setObjectVisible(target, false)) {
                     return RHITestResult::fail("SceneGraph::setVisible did not mutate visibilityRevision");
                 }
             }
@@ -6575,7 +6578,11 @@ public:
         }
 
         // Structural revision change must still trigger drain bit 2u.
-        (void)document.sceneGraph().createObject("DynamicStampStructuralNode");
+        const auto structureBefore = document.sceneGraph().structuralRevision();
+        if (document.instantiateMesh(target, "DynamicStampStructuralNode", float4x4::Identity()) == scene::kNullSceneEntity ||
+            document.sceneGraph().structuralRevision() == structureBefore) {
+            return RHITestResult::fail("Mesh instantiation did not advance structuralRevision");
+        }
         FRAME_REQUIRE(executor.execute(submitWait));
         if ((executor.executionStats().drainReasonMask & 2u) == 0u) {
             return RHITestResult::fail("structuralRevision change failed to set drainReasonMask bit 2u");
@@ -6599,7 +6606,7 @@ public:
         if (!secondDocument.load(scenePath)) {
             return RHITestResult::fail("Failed to load second ABeautifulGame.gltf: " + secondDocument.lastLoadResult().error);
         }
-        world.setScene(&secondDocument);
+        executor.bindRuntimeScene(&secondDocument);
         FRAME_REQUIRE(executor.execute(submitWait));
         if ((executor.executionStats().drainReasonMask & 2u) == 0u) {
             return RHITestResult::fail("resourceIdentity change failed to set drainReasonMask bit 2u");
@@ -6616,10 +6623,10 @@ public:
         FRAME_REQUIRE(recompileExecutor.compile(*device, recompileGraph, 1, 1, log));
         FRAME_REQUIRE(recompileExecutor.execute(submitWait));
         FRAME_REQUIRE(recompileExecutor.lastSubmittedCompletion().wait(kWaitTimeout));
-        const scene::SceneEntity secondTarget = secondDocument.sceneGraph().roots().front();
+        const scene::SceneEntity secondTarget = secondDocument.renderNodes().front().object;
         float4x4 movedSecond = float4x4::Identity();
-        movedSecond.a[12] = 0.5f;
-        if (!secondDocument.sceneGraph().setLocalMatrix(secondTarget, movedSecond)) {
+        movedSecond.a03 = 0.5f;
+        if (!secondDocument.setObjectLocalMatrix(secondTarget, movedSecond)) {
             return RHITestResult::fail("Second document setLocalMatrix failed");
         }
         FRAME_REQUIRE(recompileExecutor.execute(submitWait));
