@@ -1,4 +1,5 @@
 #include "Runtime/Render/Streamer/MeshletStreamRuntimeInternal.h"
+#include "Runtime/IO/Utf8Path.h"
 
 namespace metallic::render {
 
@@ -291,8 +292,8 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
     scene::MeshletStreamAsset openedAsset;
     if (!openedAsset.open(desc.streamAssetPath, reason) ||
         !openedAsset.isRuntimeCompatibleForSource(desc.sourcePath, reason)) {
-        log = "MeshletStreamRuntime cannot use streamasset '" + desc.streamAssetPath.string() +
-            "' for source '" + desc.sourcePath.string() + "': " + reason +
+        log = "MeshletStreamRuntime cannot use streamasset '" + io::nativePathUtf8(desc.streamAssetPath) +
+            "' for source '" + io::nativePathUtf8(desc.sourcePath) + "': " + reason +
             "; run MetallicMeshletCook --source <source> --output <streamasset> to rebuild";
         if (desc.autoBuildStreamAsset) {
             log += "; runtime auto-build is no longer supported";

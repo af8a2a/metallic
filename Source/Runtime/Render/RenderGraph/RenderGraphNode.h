@@ -3,6 +3,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 
 #include <filesystem>
+#include <optional>
 
 namespace metallic::render {
 struct RenderGraphNode {
@@ -106,13 +107,17 @@ bool deserializeRenderGraphFromString(
     const std::string& text,
     RenderGraph& outGraph,
     std::string& outMessage);
+// Editors pass the exact text returned by load. An empty version means
+// create-only. Exporters that own their destination may omit the version.
 bool saveRenderGraphToFile(
     const RenderGraph& graph,
     const std::filesystem::path& path,
-    std::string& outMessage);
+    std::string& outMessage,
+    std::optional<std::string>* version = nullptr);
 bool loadRenderGraphFromFile(
     const std::filesystem::path& path,
     RenderGraph& outGraph,
-    std::string& outMessage);
+    std::string& outMessage,
+    std::optional<std::string>* version = nullptr);
 
 } // namespace metallic::render

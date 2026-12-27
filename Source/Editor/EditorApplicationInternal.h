@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Editor/EditorApplication.h"
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
@@ -154,6 +155,7 @@ bool isEnvironmentFilePath(const std::filesystem::path& path);
 bool isSceneAwareRenderPass(const render::RenderGraphNode& node);
 std::string firstScenePathFromGraph(const render::RenderGraph& graph);
 std::string displayPathForProperty(const std::filesystem::path& path);
+bool inputUtf8Text(const char* label, std::string& value, const char* hint = nullptr, ImGuiInputTextFlags flags = 0);
 
 std::filesystem::path openSceneFileDialog(
     SDL_Window* window,

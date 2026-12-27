@@ -721,6 +721,10 @@ void EditorApplication::drawRenderGraphEditorWindow()
         saveRenderGraph();
     }
     ImGui::SameLine();
+    if (ImGui::Button("Save As...")) {
+        saveRenderGraph(true);
+    }
+    ImGui::SameLine();
     if (ImGui::Button("Validate")) {
         std::string log;
         renderGraph_.validate(log);
@@ -990,8 +994,13 @@ void EditorApplication::drawRenderGraphSettingsPanel()
     }
 
     ImGui::PushItemWidth(-1.0f);
-    ImGui::InputText("##GraphPath", graphFilePath_, sizeof(graphFilePath_));
+    inputUtf8Text("##GraphPath", graphFilePath_);
     ImGui::PopItemWidth();
+    if (isSinglePathPreview()) {
+        ImGui::TextDisabled("Single-path preview. Save exports a separate graph.");
+    } else if (!graphDocumentText_) {
+        ImGui::TextDisabled("Built-in template. Save creates a local copy.");
+    }
 
     if (ImGui::Button(gpuDrivenScenesOnly_ ? "Reset Scene" : "New Graph")) {
         resetDefaultRenderGraph();
@@ -1304,7 +1313,7 @@ void EditorApplication::drawRenderGraphRenderUiPanel()
         node->type == "SceneRealtimeLightingPass";
     if (hasStaticScenePath) {
         static int editingScenePathNodeId = -1;
-        static char scenePathBuffer[260] = {};
+        static std::string scenePathBuffer;
         render::RenderGraphProperties properties = node->properties.is_object()
             ? node->properties
             : render::RenderGraphProperties::object();
@@ -1315,13 +1324,13 @@ void EditorApplication::drawRenderGraphRenderUiPanel()
                 : "";
         }
         if (editingScenePathNodeId != static_cast<int>(node->id)) {
-            copyToBuffer(properties["path"].get<std::string>(), scenePathBuffer, sizeof(scenePathBuffer));
+            scenePathBuffer = properties["path"].get<std::string>();
             editingScenePathNodeId = static_cast<int>(node->id);
         }
 
         ImGui::TextUnformatted("Scene Path");
         ImGui::SetNextItemWidth(-std::numeric_limits<float>::min());
-        ImGui::InputText("##ScenePath", scenePathBuffer, sizeof(scenePathBuffer));
+        inputUtf8Text("##ScenePath", scenePathBuffer);
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             properties["path"] = scenePathBuffer;
             renderGraph_.setNodeProperties(node->id, std::move(properties));

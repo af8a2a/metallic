@@ -1,3 +1,5 @@
+#include "Runtime/IO/DocumentFile.h"
+#include "Runtime/IO/Utf8Path.h"
 #include "Editor/EditorApplicationInternal.h"
 #include "Runtime/Render/Debug/RenderControls.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
@@ -258,7 +260,7 @@ float getMainDisplayScale()
 
 std::filesystem::path resolveGraphAssetPath(const char* path)
 {
-    std::filesystem::path assetPath(path == nullptr ? "" : path);
+    auto assetPath = io::pathFromUtf8(path == nullptr ? "" : path);
     if (assetPath.empty()) {
         assetPath = "Pipelines/default.metallic_graph.json";
     }
@@ -270,7 +272,7 @@ std::filesystem::path resolveGraphAssetPath(const char* path)
 
 std::filesystem::path resolveSceneAssetPath(const char* path)
 {
-    std::filesystem::path assetPath(path == nullptr ? "" : path);
+    auto assetPath = io::pathFromUtf8(path == nullptr ? "" : path);
     if (assetPath.empty()) {
         return {};
     }
@@ -280,34 +282,34 @@ std::filesystem::path resolveSceneAssetPath(const char* path)
     return assetPath;
 }
 
+static std::string lowerPathComponent(const std::filesystem::path& path)
+{
+    std::string text = io::pathUtf8(path);
+    std::transform(
+        text.begin(),
+        text.end(),
+        text.begin(),
+        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+    return text;
+}
+
 std::string lowerPathExtension(const std::filesystem::path& path)
 {
-    std::string extension = path.extension().string();
-    std::transform(
-        extension.begin(),
-        extension.end(),
-        extension.begin(),
-        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    return extension;
+    return lowerPathComponent(path.extension());
 }
 
 bool isSceneFilePath(const std::filesystem::path& path)
 {
     const std::string extension = lowerPathExtension(path);
-    std::string filename = path.filename().string();
-    std::transform(filename.begin(), filename.end(), filename.begin(), [](unsigned char value) {
-        return static_cast<char>(std::tolower(value));
-    });
     return extension == ".gltf" || extension == ".glb" ||
         extension == ".usd" || extension == ".usda" ||
         extension == ".usdc" || extension == ".usdz" ||
-        filename.ends_with(".metallic_scene.json");
+        lowerPathComponent(path.filename()).ends_with(".metallic_scene.json");
 }
 
 bool isRenderGraphFilePath(const std::filesystem::path& path)
 {
-    return lowerPathExtension(path) == ".json" &&
-        path.filename().string().find(".metallic_graph") != std::string::npos;
+    return lowerPathComponent(path.filename()).ends_with(".metallic_graph.json");
 }
 
 bool isEnvironmentFilePath(const std::filesystem::path& path)
@@ -342,7 +344,7 @@ std::string displayPathForProperty(const std::filesystem::path& path)
     std::error_code relativeError;
     const std::filesystem::path project = std::filesystem::path(PROJECT_SOURCE_DIR);
     const std::filesystem::path relative = std::filesystem::relative(path, project, relativeError);
-    const std::string genericRelative = relative.generic_string();
+    const std::string genericRelative = io::pathUtf8(relative);
     if (!relativeError &&
         !genericRelative.empty() &&
         genericRelative != "." &&
@@ -351,7 +353,19 @@ std::string displayPathForProperty(const std::filesystem::path& path)
         genericRelative != "..") {
         return genericRelative;
     }
-    return path.string();
+    return io::pathUtf8(path);
+}
+
+bool inputUtf8Text(const char* label, std::string& value, const char* hint, ImGuiInputTextFlags flags)
+{
+    // Grow in bytes so paths and preset fields cannot truncate a UTF-8 sequence.
+    return ImGui::InputTextWithHint(label, hint, value.data(), value.capacity() + 1,
+        flags | ImGuiInputTextFlags_CallbackResize, [](ImGuiInputTextCallbackData* data) {
+            auto& text = *static_cast<std::string*>(data->UserData);
+            text.resize(static_cast<size_t>(data->BufTextLen));
+            data->Buf = text.data();
+            return 0;
+        }, &value);
 }
 
 
@@ -684,12 +698,13 @@ bool EditorApplication::renderSmokeSequence()
     }
     if (!smokeCleanSnapshotPath_.empty()) {
         std::string snapErr;
-        if (!viewportPreviewValid_ || !captureCleanViewportSnapshot(smokeCleanSnapshotPath_, snapErr)) {
-            spdlog::error("Smoke clean HD snapshot failed ({}): {}", smokeCleanSnapshotPath_.string(), snapErr);
+        if (!viewportPreviewValid_ ||
+            !captureCleanViewportSnapshot(smokeCleanSnapshotPath_, SnapshotTarget::Explicit, snapErr)) {
+            spdlog::error("Smoke clean HD snapshot failed ({}): {}", io::pathUtf8(smokeCleanSnapshotPath_), snapErr);
             return false;
         }
         spdlog::info("[Smoke] Captured clean HD viewport PNG to '{}' ({}x{})",
-            smokeCleanSnapshotPath_.string(), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
+            io::pathUtf8(smokeCleanSnapshotPath_), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
     }
     // Drain the previous shot even if it did not request a stats file. Otherwise
     // its last in-flight queries would be attributed to the next request.
@@ -740,21 +755,18 @@ bool EditorApplication::renderSmokeSequence()
             frames.push_back(std::move(fj));
         }
         out["frames"] = std::move(frames);
-        std::error_code ec;
-        if (smokeGpuStatsJsonPath_.has_parent_path()) {
-            std::filesystem::create_directories(smokeGpuStatsJsonPath_.parent_path(), ec);
-        }
-        if (ec) {
-            spdlog::error("[Smoke] Cannot create stats directory: {}", ec.message());
-            return false;
-        }
-        std::ofstream ofs(smokeGpuStatsJsonPath_, std::ios::binary | std::ios::trunc);
-        if (!(ofs << out.dump(2)).flush()) {
-            spdlog::error("[Smoke] Failed to write GPU stats JSON to '{}'", smokeGpuStatsJsonPath_.string());
+        std::string error;
+        try {
+            if (io::writeDocument(smokeGpuStatsJsonPath_, out.dump(2), error) != io::DocumentWrite::Saved) {
+                spdlog::error("[Smoke] Failed to save GPU stats: {}", error);
+                return false;
+            }
+        } catch (const nlohmann::json::exception& e) {
+            spdlog::error("[Smoke] Failed to serialize GPU stats: {}", e.what());
             return false;
         }
         spdlog::info("[Smoke] Exported {} GPU stat frames to '{}'",
-            smokeGpuStatsHistory_.size(), smokeGpuStatsJsonPath_.string());
+            smokeGpuStatsHistory_.size(), io::pathUtf8(smokeGpuStatsJsonPath_));
     }
     return true;
 }
@@ -787,20 +799,20 @@ bool EditorApplication::runCharacterCaptureSession()
             passed = false;
             continue;
         }
-        smokeCleanSnapshotPath_ = request.at("snapshot").get<std::string>();
-        smokeGpuStatsJsonPath_ = request.value("gpuStats", std::string{});
+        smokeCleanSnapshotPath_ = io::pathFromUtf8(request.at("snapshot").get_ref<const std::string&>());
+        smokeGpuStatsJsonPath_ = io::pathFromUtf8(request.value("gpuStats", std::string{}));
         if (smokeCleanSnapshotPath_.extension() != ".png" ||
-            (!smokeGpuStatsJsonPath_.empty() && !smokeGpuStatsJsonPath_.string().ends_with(".stats.json"))) {
+            (!smokeGpuStatsJsonPath_.empty() && !io::pathUtf8(smokeGpuStatsJsonPath_).ends_with(".stats.json"))) {
             respond(false, "Expected a .png snapshot and optional .stats.json report");
             passed = false;
             continue;
         }
 
-        spdlog::info("[LookDevSession] Begin shot {} '{}'", sequence, smokeCleanSnapshotPath_.string());
+        spdlog::info("[LookDevSession] Begin shot {} '{}'", sequence, io::pathUtf8(smokeCleanSnapshotPath_));
         auto changes = characterWatch_->poll(true);
         auto preset = characterWatch_->preset();
         if (request.contains("preset")) {
-            preset = request.at("preset").get<std::string>();
+            preset = io::pathFromUtf8(request.at("preset").get_ref<const std::string&>());
             changes.preset = true;
         }
         changes.assets |= request.value("reload", false);
@@ -1456,11 +1468,11 @@ bool EditorApplication::initialize()
                     pendingSceneLoad_ = sceneLoader_.request(scenePath, options);
                     if (pendingSceneLoad_.valid()) {
                         preloadedSceneScheduled = true;
-                        sceneStatus_ = "Loading scene: " + scenePath.string();
+                        sceneStatus_ = "Loading scene: " + io::pathUtf8(scenePath);
                         spdlog::info(
                             "[Startup] Scheduled overlapped editor scene load generation={} path='{}'",
                             sceneLoadGeneration_,
-                            scenePath.string());
+                            io::pathUtf8(scenePath));
                     }
                 }
             }
@@ -1646,7 +1658,7 @@ bool EditorApplication::initialize()
                 constexpr auto localStartupGraph = ".metallic-local/startup.metallic_graph.json";
                 std::error_code error;
                 if (startupScenePath_.empty() && std::filesystem::is_regular_file(resolveGraphAssetPath(localStartupGraph), error)) {
-                    copyToBuffer(localStartupGraph, graphFilePath_, sizeof(graphFilePath_));
+                    graphFilePath_ = localStartupGraph;
                     loadRenderGraph();
                 }
                 if (renderGraph_.nodes().empty()) {
@@ -2041,6 +2053,9 @@ void EditorApplication::pollEvents()
             swapchainOutOfDate_ = true;
         }
 
+        // File drops and OS close events bypass ImGui's modal input routing.
+        // Keep the current choice and its target stable until the user resolves it.
+        if (documentPromptOpen()) { continue; }
         if (event.type == SDL_EVENT_QUIT) {
             requestPendingSceneAction(PendingSceneAction::Exit);
         }
@@ -2051,7 +2066,8 @@ void EditorApplication::pollEvents()
         }
 
         if (event.type == SDL_EVENT_DROP_FILE && event.drop.data != nullptr) {
-            const std::filesystem::path droppedPath(event.drop.data);
+            // SDL3 owns the event data. Decode and copy it before the next poll.
+            const auto droppedPath = io::pathFromUtf8(event.drop.data);
             if (isSceneFilePath(droppedPath)) {
                 loadDroppedScene(droppedPath);
             } else if (isRenderGraphFilePath(droppedPath)) {
@@ -2059,9 +2075,8 @@ void EditorApplication::pollEvents()
             } else if (isEnvironmentFilePath(droppedPath)) {
                 setEnvironmentPath(droppedPath);
             } else {
-                sceneStatus_ = "Ignored dropped file: " + droppedPath.string();
+                sceneStatus_ = "Ignored dropped file: " + io::pathUtf8(droppedPath);
             }
-            SDL_free(const_cast<char*>(event.drop.data));
         }
     }
 }
@@ -2468,7 +2483,7 @@ void EditorApplication::drawDockspace()
     setupDefaultDockLayout();
     ImGui::DockSpace(dockspaceId, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_PassthruCentralNode);
 
-    if (!ImGui::GetIO().WantTextInput) {
+    if (!documentPromptOpen() && !ImGui::GetIO().WantTextInput) {
         const bool transformEditing = gizmoWasUsing_ || inspectorTransformEditing_ ||
             inspectorPropertyEditing_ ||
             ImGuizmo::IsUsingAny();
@@ -2487,8 +2502,10 @@ void EditorApplication::drawDockspace()
         }
     }
 
-    pollSceneLoad();
-    if (characterWatch_ && !smokeTest_) { pollCharacterAssets(); }
+    if (!documentPromptOpen()) {
+        pollSceneLoad();
+        if (characterWatch_ && !smokeTest_) { pollCharacterAssets(); }
+    }
 
     if (ImGui::BeginMenuBar()) {
         if (ImGui::BeginMenu("File")) {
@@ -2513,6 +2530,9 @@ void EditorApplication::drawDockspace()
             if (ImGui::MenuItem("Save Render Graph")) {
                 saveRenderGraph();
             }
+            if (ImGui::MenuItem("Save Render Graph As...")) {
+                saveRenderGraph(true);
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Open Scene...", "Ctrl+O")) {
                 chooseSceneFile();
@@ -2529,7 +2549,7 @@ void EditorApplication::drawDockspace()
                 }
                 for (const std::filesystem::path& recentPath : recentScenePaths_) {
                     if (gpuDrivenScenesOnly_ && !render::gpuDrivenSceneSampleIdForPath(recentPath)) { continue; }
-                    if (ImGui::MenuItem(recentPath.string().c_str())) {
+                    if (ImGui::MenuItem(io::pathUtf8(recentPath).c_str())) {
                         loadDroppedScene(recentPath);
                     }
                 }
@@ -2696,6 +2716,7 @@ void EditorApplication::drawDockspace()
     }
 
     drawUnsavedSceneModal();
+    drawSaveRenderGraphModal();
 
     ImGui::End();
 }
@@ -3079,20 +3100,20 @@ bool EditorApplication::renderVulkanFrame(bool renderMainViewport)
     advanceNsightGraphicsCaptureAfterPresent();
 
     if (!pendingCleanSnapshotPath_.empty() && viewportPreviewValid_) {
-        const std::filesystem::path targetPath = std::move(pendingCleanSnapshotPath_);
+        auto targetPath = std::move(pendingCleanSnapshotPath_);
         pendingCleanSnapshotPath_.clear();
         std::string snapshotError;
-        if (captureCleanViewportSnapshot(targetPath, snapshotError)) {
+        if (captureCleanViewportSnapshot(targetPath, SnapshotTarget::Automatic, snapshotError)) {
             lastCleanSnapshotPath_ = targetPath;
-            lastCleanSnapshotStatus_ = "Saved " + targetPath.filename().string() +
+            lastCleanSnapshotStatus_ = "Saved " + io::pathUtf8(targetPath.filename()) +
                 " (" + std::to_string(lastCleanSnapshotWidth_) + "x" + std::to_string(lastCleanSnapshotHeight_) + ")";
-            sceneStatus_ = "Clean HD snapshot saved: " + targetPath.string();
+            sceneStatus_ = "Clean HD snapshot saved: " + io::pathUtf8(targetPath);
             spdlog::info("[Snapshot] Saved clean HD viewport PNG '{}' ({}x{})",
-                targetPath.string(), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
+                io::pathUtf8(targetPath), lastCleanSnapshotWidth_, lastCleanSnapshotHeight_);
         } else {
             lastCleanSnapshotStatus_ = "Snapshot failed: " + snapshotError;
             sceneStatus_ = lastCleanSnapshotStatus_;
-            spdlog::error("[Snapshot] Failed to save '{}': {}", targetPath.string(), snapshotError);
+            spdlog::error("[Snapshot] Failed to save '{}': {}", io::pathUtf8(targetPath), snapshotError);
         }
     }
 

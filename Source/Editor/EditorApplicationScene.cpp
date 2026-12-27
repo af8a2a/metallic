@@ -1,6 +1,7 @@
 #include "Editor/EditorApplicationInternal.h"
 #include "Editor/StreamSceneOpen.h"
 #include "Editor/WorldItemBounds.h"
+#include "Runtime/IO/DocumentFile.h"
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "Runtime/Render/RenderGraph/RenderGraphRealtimeGI.h"
@@ -760,17 +761,81 @@ void EditorApplication::resetTransformHistory()
     scene_.setDirty(false);
 }
 
-void EditorApplication::saveScene()
+namespace {
+
+std::filesystem::path suggestDocumentCopy(const std::filesystem::path& source,
+    std::string_view suffix, std::string_view extension)
+{
+    const auto name = io::pathUtf8(source.filename());
+    const auto stem = name.ends_with(extension) ? name.substr(0, name.size() - extension.size()) : name;
+    for (size_t index = 1;; ++index) {
+        const auto number = index == 1 ? std::string{} : "-" + std::to_string(index);
+        const auto candidate = source.parent_path() /
+            io::pathFromUtf8(stem + std::string(suffix) + number + std::string(extension));
+        std::error_code error;
+        if (!std::filesystem::exists(candidate, error)) { return candidate; }
+    }
+}
+
+render::Result<> updateWatchedDocument(const scene::SceneDocument& scene,
+    editor::CharacterAssetWatch& inputs, std::string& error) try
+{
+    const auto& doc = scene.documentPath();
+    const auto& text = scene.savedDocumentText();
+    if (!text) { inputs.sceneFile = scene.sourcePath(); }
+    inputs.trackDocument(doc, text);
+
+    // Only the document's own dependencies can change on a local save. Keep
+    // all other asset stamps, including exports made while polling was paused.
+    std::vector<std::filesystem::path> files;
+    for (const auto& groom : scene.groomInstances()) {
+        if (!groom.assetPath.empty()) { files.push_back(groom.assetPath); }
+    }
+    if (text) {
+        const auto contents = nlohmann::json::parse(*text);
+        if (const auto materials = contents.find("materials"); materials != contents.end()) {
+            for (const auto& item : *materials) {
+                if (!item.contains("materialAsset")) { continue; }
+                const auto& binding = item.at("materialAsset");
+                material::MaterialAssetLibrary library(doc.parent_path() /
+                    io::pathFromUtf8(binding.at("root").get_ref<const std::string&>()));
+                material::ResolvedMaterialInstance instance;
+                if (!library.resolve(binding.at("uri").get<std::string>(), instance, error)) {
+                    return render::makeError(render::Error::InvalidArgument);
+                }
+                for (const auto& uri : instance.dependencies) { files.push_back(library.pathFor(uri)); }
+                for (const auto& resource : instance.resources) {
+                    if (resource.is_null()) { continue; }
+                    const auto& uri = resource.at("uri").get_ref<const std::string&>();
+                    if (uri.starts_with("asset://")) { files.push_back(library.pathFor(uri)); }
+                }
+            }
+        }
+    }
+    inputs.setDocumentAssets(files);
+    return {};
+} catch (const std::exception& e) {
+    error = e.what();
+    return render::makeError(render::Error::Failure);
+}
+
+} // namespace
+
+bool EditorApplication::saveScene(scene::SceneDocument::SaveMode mode)
 {
     finishActiveTransformTransactions();
-    if (!scene_.valid()) {
-        sceneStatus_ = "No scene is open.";
-        return;
-    }
+    sceneSaveError_.clear();
     std::string message;
-    if (!scene_.save(message)) {
-        sceneStatus_ = message.empty() ? "Failed to save scene document." : message;
-        return;
+    bool wroteFile = false;
+    if (!scene_.save(message, mode, &wroteFile)) {
+        sceneStatus_ = std::move(message);
+        if (scene_.hasSaveConflict() && mode == scene::SceneDocument::SaveMode::CheckDisk) {
+            sceneCopyPath_ = displayPathForProperty(
+                suggestDocumentCopy(scene_.documentPath(), "-local", ".metallic_scene.json"));
+        } else {
+            sceneSaveError_ = sceneStatus_;
+        }
+        return false;
     }
     const bool persistedEnvironmentEdit = sceneNonTransformDirty_ &&
         environmentEditBaselineValid_;
@@ -783,7 +848,37 @@ void EditorApplication::saveScene()
     environmentEditBaselineUserEdited_ = false;
     environmentEditBaselineFromSample_ = false;
     scene_.setDirty(false);
-    sceneStatus_ = "Saved scene overrides: " + scene_.documentPath().string();
+    sceneStatus_ = std::move(message);
+    if (wroteFile || mode == scene::SceneDocument::SaveMode::ReplaceConflictingVersion) {
+        // A same-document reload may already have read the old bytes. Installing
+        // it after this save would roll the viewport back and clear undo.
+        if (pendingSceneLoad_.valid() || readySceneLoad_) {
+            const auto target = readySceneLoad_ ? readySceneLoad_->documentPath() :
+                lowerPathExtension(pendingSceneLoadPath_) == ".json" ? pendingSceneLoadPath_ :
+                scene::SceneDocument::sidecarPathForSource(pendingSceneLoadPath_);
+            std::error_code ec;
+            if (target == scene_.documentPath() || std::filesystem::equivalent(target, scene_.documentPath(), ec)) {
+                if (reloadingPresetPath_ && characterWatch_) { characterWatch_->supersedeRefresh(); }
+                pendingLookDevPreset_.reset();
+                preserveCameraForNextSceneLoad_ = false;
+                cancelSceneLoad();
+                sceneStatus_ += " Cancelled the older reload.";
+            }
+        }
+        syncSavedSceneWatch();
+    }
+    return true;
+}
+
+void EditorApplication::syncSavedSceneWatch()
+{
+    if (characterWatch_) {
+        std::string error;
+        if (!updateWatchedDocument(scene_, *characterWatch_, error)) {
+            sceneStatus_ += " Could not update watched dependencies: " + error;
+            spdlog::warn("[CharacterWatch] {}", sceneStatus_);
+        }
+    }
 }
 
 void EditorApplication::requestPendingSceneAction(
@@ -792,10 +887,11 @@ void EditorApplication::requestPendingSceneAction(
     std::string value)
 {
     finishActiveTransformTransactions();
+    sceneSaveError_.clear();
     pendingSceneAction_ = action;
     pendingScenePath_ = std::move(path);
     pendingSceneValue_ = std::move(value);
-    if (!scene_.dirty()) {
+    if (!scene_.dirty() && !scene_.hasSaveConflict()) {
         executePendingSceneAction();
     }
 }
@@ -827,11 +923,11 @@ void EditorApplication::executePendingSceneAction()
         running_ = false;
         break;
     case PendingSceneAction::LoadScene:
-        copyToBuffer(path.string(), sceneFilePath_, sizeof(sceneFilePath_));
+        sceneFilePath_ = io::pathUtf8(path);
         loadScene();
         break;
     case PendingSceneAction::LoadRenderGraph:
-        copyToBuffer(path.string(), graphFilePath_, sizeof(graphFilePath_));
+        graphFilePath_ = io::pathUtf8(path);
         loadRenderGraph();
         break;
     case PendingSceneAction::LoadSample:
@@ -847,27 +943,115 @@ void EditorApplication::executePendingSceneAction()
     }
 }
 
+bool EditorApplication::documentPromptOpen() const
+{
+    return pendingSceneAction_ != PendingSceneAction::None || scene_.hasSaveConflict() || graphSaveDialog_;
+}
+
+void EditorApplication::cancelPendingSceneAction()
+{
+    if ((pendingSceneAction_ == PendingSceneAction::LoadScene ||
+            pendingSceneAction_ == PendingSceneAction::CommitLoadedScene) && pendingLookDevPreset_) {
+        pendingLookDevPreset_.reset();
+        lookDevPresetStatus_ = "Preset switch cancelled.";
+    }
+    if (pendingSceneAction_ == PendingSceneAction::CommitLoadedScene) { cancelSceneLoad(); }
+    pendingSceneAction_ = PendingSceneAction::None;
+    pendingScenePath_.clear();
+    pendingSceneValue_.clear();
+    sceneSaveError_.clear();
+    scene_.cancelSaveConflict();
+}
+
+bool EditorApplication::discardSceneChanges()
+{
+    const bool reloadDisk = scene_.hasSaveConflict();
+    std::string message;
+    if (!scene_.revert(message)) {
+        sceneSaveError_ = sceneStatus_ = "Failed to reload scene: " + message;
+        return false;
+    }
+    renderWorld_.setLighting(scene_.lighting());
+    renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
+    sceneSelection_ = SceneSelection{};
+    renderWorld_.notifySceneChanged();
+    if (reloadDisk) {
+        renderWorld_.setEnvironment(scene_.environment());
+        environmentUserEdited_ = false;
+        environmentFromSample_ = false;
+        preserveSampleEnvironmentForNextSceneLoad_ = false;
+    } else if (environmentEditBaselineValid_) {
+        renderWorld_.setEnvironment(environmentEditBaseline_);
+        environmentUserEdited_ = environmentEditBaselineUserEdited_;
+        environmentFromSample_ = environmentEditBaselineFromSample_;
+        preserveSampleEnvironmentForNextSceneLoad_ = environmentFromSample_;
+    }
+    resetTransformHistory();
+    historyResources_.invalidateAll();
+    historyFrameIndex_ = 0;
+    viewportPreviewValid_ = false;
+    viewportPreviewNeedsRender_ = true;
+    sceneStatus_ = std::move(message);
+    syncSavedSceneWatch();
+    return true;
+}
+
 void EditorApplication::drawUnsavedSceneModal()
 {
-    if (pendingSceneAction_ == PendingSceneAction::None || !scene_.dirty()) {
+    const bool conflict = scene_.hasSaveConflict();
+    if (!conflict && (pendingSceneAction_ == PendingSceneAction::None || !scene_.dirty())) {
         return;
     }
-    ImGui::OpenPopup("Unsaved Scene Changes");
-    if (!ImGui::BeginPopupModal(
-            "Unsaved Scene Changes",
-            nullptr,
-            ImGuiWindowFlags_AlwaysAutoResize)) {
+    const char* title = conflict ? "Scene Changed on Disk" : "Unsaved Scene Changes";
+    ImGui::OpenPopup(title);
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) { return; }
+    if (!sceneSaveError_.empty()) { ImGui::TextWrapped("%s", sceneSaveError_.c_str()); }
+    if (conflict) {
+        ImGui::TextWrapped("Changed on disk: %s", io::pathUtf8(scene_.documentPath()).c_str());
+        ImGui::TextWrapped("%s", scene_.saveConflictDescription().c_str());
+        ImGui::TextUnformatted("Save to a new file, replace the disk version, or discard local changes.");
+        ImGui::SetNextItemWidth(540.0f * mainScale_);
+        inputUtf8Text("##SceneCopyPath", sceneCopyPath_);
+        ImGui::TextDisabled("Saving a copy keeps this document open with its unsaved edits.");
+        ImGui::BeginDisabled(sceneCopyPath_.empty());
+        if (ImGui::Button("Save Copy")) {
+            if (scene_.saveCopy(resolveSceneAssetPath(sceneCopyPath_.c_str()), sceneStatus_)) {
+                cancelPendingSceneAction();
+                ImGui::CloseCurrentPopup();
+            } else {
+                sceneSaveError_ = sceneStatus_;
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Replace Disk Version") &&
+            saveScene(scene::SceneDocument::SaveMode::ReplaceConflictingVersion)) {
+            ImGui::CloseCurrentPopup();
+            executePendingSceneAction();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Discard Local and Reload") && discardSceneChanges()) {
+            cancelPendingSceneAction();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            cancelPendingSceneAction();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
         return;
     }
     ImGui::TextWrapped(
         "Save changes to %s before continuing?",
-        scene_.documentPath().string().c_str());
+        io::pathUtf8(scene_.documentPath()).c_str());
     ImGui::Spacing();
     if (ImGui::Button("Save", ImVec2(100.0f * mainScale_, 0.0f))) {
-        saveScene();
-        if (!scene_.dirty()) {
+        if (saveScene()) {
             ImGui::CloseCurrentPopup();
             executePendingSceneAction();
+        } else if (scene_.hasSaveConflict()) {
+            ImGui::CloseCurrentPopup();
         }
     }
     ImGui::SameLine();
@@ -878,46 +1062,14 @@ void EditorApplication::drawUnsavedSceneModal()
             ImGui::EndPopup();
             return;
         }
-        std::string message;
-        if (!scene_.revert(message)) {
-            sceneStatus_ = message.empty()
-                ? "Failed to discard scene changes."
-                : "Failed to discard scene changes: " + message;
-        } else {
-            renderWorld_.setLighting(scene_.lighting());
-            renderWorld_.setWorldEnvironment(scene_.worldEnvironment());
-            sceneSelection_ = SceneSelection{};
-            renderWorld_.notifySceneChanged();
-            if (environmentEditBaselineValid_) {
-                renderWorld_.setEnvironment(environmentEditBaseline_);
-                environmentUserEdited_ = environmentEditBaselineUserEdited_;
-                environmentFromSample_ = environmentEditBaselineFromSample_;
-                preserveSampleEnvironmentForNextSceneLoad_ = environmentFromSample_;
-            }
-            resetTransformHistory();
-            historyResources_.invalidateAll();
-            historyFrameIndex_ = 0;
-            viewportPreviewValid_ = false;
-            viewportPreviewNeedsRender_ = true;
-            sceneStatus_ = std::move(message);
+        if (discardSceneChanges()) {
             ImGui::CloseCurrentPopup();
             executePendingSceneAction();
         }
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(100.0f * mainScale_, 0.0f))) {
-        if (pendingSceneAction_ == PendingSceneAction::CommitLoadedScene) {
-            if (graphExecutor_ != nullptr) {
-                graphExecutor_->cancelSceneResourcePreparation();
-            }
-            readySceneLoad_.reset();
-            pendingSceneLoad_ = {};
-            pendingSceneLoadPath_.clear();
-            sceneStatus_ = "Loaded scene switch cancelled.";
-        }
-        pendingSceneAction_ = PendingSceneAction::None;
-        pendingScenePath_.clear();
-        pendingSceneValue_.clear();
+        cancelPendingSceneAction();
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -1613,8 +1765,11 @@ void EditorApplication::applyBuiltInSample(render::RenderSampleLoadResult&& samp
     selectedGraphLinkId_ = -1;
     viewportPreviewValid_ = false;
     historyResources_.invalidateAll();
-    copyToBuffer(sample.desc.graphPath, graphFilePath_, sizeof(graphFilePath_));
-    copyToBuffer(sample.desc.scenePath, sceneFilePath_, sizeof(sceneFilePath_));
+    graphFilePath_ = sample.desc.graphPath;
+    graphDocumentPath_ = sample.graphFilePath.lexically_normal();
+    graphDocumentText_.reset();
+    graphSaveDialog_ = false;
+    sceneFilePath_ = sample.desc.scenePath;
     copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
     activePreviewOutput_ = sample.desc.previewOutput;
     copyToBuffer(activePreviewOutput_, previewOutputBuffer_, sizeof(previewOutputBuffer_));
@@ -1750,18 +1905,92 @@ void EditorApplication::resetDefaultRenderGraph()
     loadBuiltInSample(render::kDefaultEditorSampleId);
 }
 
-void EditorApplication::saveRenderGraph()
+bool EditorApplication::isSinglePathPreview() const
 {
-    std::string message;
-    const std::filesystem::path path = resolveGraphAssetPath(graphFilePath_);
-    renderGraph_.setViewProperties({{"camera", viewportView_.cameraProperties()},
+    return lookDevComparisonGraph_ && lookDevRenderPath_ != render::LookDevRenderPath::Comparison;
+}
+
+void EditorApplication::saveRenderGraph(bool saveAs)
+{
+    const auto path = resolveGraphAssetPath(graphFilePath_.c_str()).lexically_normal();
+    const bool sameDocument = path == graphDocumentPath_;
+    renderGraphStatus_.clear();
+    if (!saveAs && !graphFilePath_.empty() && (!sameDocument || (graphDocumentText_ && !isSinglePathPreview()))) {
+        if (writeRenderGraph(path, false)) { return; }
+        // Even File > Save must surface failures when the graph panel is closed.
+    }
+
+    // Built-in templates can serve multiple samples. A single-path preview has
+    // also discarded part of its source graph. Neither is an editable target.
+    const char* suffix = !isSinglePathPreview() ? "-copy" :
+        lookDevRenderPath_ == render::LookDevRenderPath::DeferredOnly ? "-deferred" : "-pathtrace";
+    const auto local = std::filesystem::path(PROJECT_SOURCE_DIR) / ".metallic-local" / "graphs";
+    graphCopyPath_ = displayPathForProperty(suggestDocumentCopy(
+        local / graphDocumentPath_.filename(), suffix, ".metallic_graph.json"));
+    graphSaveDialog_ = true;
+}
+
+bool EditorApplication::writeRenderGraph(const std::filesystem::path& path, bool saveAs)
+{
+    // Only the complete, explicitly opened version can update its own file.
+    // A typed alternate path, an export and Save As are always create-only.
+    const bool newFile = saveAs || isSinglePathPreview() || !graphDocumentText_ || path != graphDocumentPath_;
+    if (newFile && path == graphDocumentPath_) {
+        renderGraphStatus_ = "Choose a different filename to keep the source graph.";
+        return false;
+    }
+    if (newFile && !isRenderGraphFilePath(path)) {
+        renderGraphStatus_ = "Choose a .metallic_graph.json filename.";
+        return false;
+    }
+    auto graph = renderGraph_;
+    graph.setViewProperties({{"camera", viewportView_.cameraProperties()},
         {"renderResolution", viewportView_.renderResolutionProperties()},
         {"temporalJitter", viewportView_.temporalJitter()}});
-    if (!render::saveRenderGraphToFile(renderGraph_, path, message)) {
-        renderGraphStatus_ = message;
-        return;
+    std::optional<std::string> copy;
+    auto& version = newFile ? copy : graphDocumentText_;
+    if (!render::saveRenderGraphToFile(graph, path, renderGraphStatus_, &version)) {
+        return false;
     }
-    renderGraphStatus_ = message;
+    if (isSinglePathPreview()) {
+        // Exporting this view must not redirect later Comparison saves.
+        renderGraphStatus_ += " (single-path export, original graph retained)";
+    } else if (newFile) {
+        graphDocumentPath_ = path;
+        graphDocumentText_ = std::move(copy);
+    }
+    graphFilePath_ = displayPathForProperty(graphDocumentPath_);
+    return true;
+}
+
+void EditorApplication::drawSaveRenderGraphModal()
+{
+    if (!graphSaveDialog_) { return; }
+    ImGui::OpenPopup("Save Render Graph As");
+    if (!ImGui::BeginPopupModal("Save Render Graph As", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) { return; }
+    ImGui::TextUnformatted(isSinglePathPreview()
+        ? "Export the active branch only. The comparison graph stays open."
+        : graphDocumentText_ ? "Save to a new file and edit the copy."
+                             : "The built-in template is shared. Save a local copy to edit it.");
+    ImGui::TextWrapped("Source: %s", io::pathUtf8(graphDocumentPath_).c_str());
+    ImGui::TextDisabled("Runtime overrides are not saved.");
+    ImGui::SetNextItemWidth(540.0f * mainScale_);
+    inputUtf8Text("##NewGraphPath", graphCopyPath_);
+    ImGui::TextDisabled("Relative to the project. Existing files will not be replaced.");
+    if (!renderGraphStatus_.empty()) { ImGui::TextWrapped("%s", renderGraphStatus_.c_str()); }
+    ImGui::BeginDisabled(graphCopyPath_.empty());
+    if (ImGui::Button(isSinglePathPreview() ? "Export" : "Save Copy") &&
+        writeRenderGraph(resolveGraphAssetPath(graphCopyPath_.c_str()).lexically_normal(), true)) {
+        graphSaveDialog_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) {
+        graphSaveDialog_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void EditorApplication::loadRenderGraph()
@@ -1773,15 +2002,16 @@ void EditorApplication::loadRenderGraph()
     if (scene_.dirty()) {
         requestPendingSceneAction(
             PendingSceneAction::LoadRenderGraph,
-            resolveGraphAssetPath(graphFilePath_));
+            resolveGraphAssetPath(graphFilePath_.c_str()));
         return;
     }
     StartupLogScope scope(std::string("Load render graph '") + graphFilePath_ + "'");
 
     render::RenderGraph loadedGraph;
     std::string message;
-    const std::filesystem::path path = resolveGraphAssetPath(graphFilePath_);
-    if (!render::loadRenderGraphFromFile(path, loadedGraph, message)) {
+    const auto path = resolveGraphAssetPath(graphFilePath_.c_str()).lexically_normal();
+    std::optional<std::string> sourceText;
+    if (!render::loadRenderGraphFromFile(path, loadedGraph, message, &sourceText)) {
         renderGraphStatus_ = message;
         spdlog::warn("[Startup] Render graph load failed: {}", message);
         return;
@@ -1795,6 +2025,12 @@ void EditorApplication::loadRenderGraph()
         }
     }
     samplePipelineCache_.reset();
+    graphDocumentPath_ = path;
+    graphSaveDialog_ = false;
+    std::error_code ec;
+    const auto templates = std::filesystem::path(PROJECT_SOURCE_DIR) / "Pipelines" / "Samples";
+    if (std::filesystem::equivalent(path.parent_path(), templates, ec)) { sourceText.reset(); }
+    graphDocumentText_ = std::move(sourceText);
     renderGraph_ = std::move(loadedGraph);
     initializeLookDevRenderPath();
     viewportCompileFailed_ = false;
@@ -1811,7 +2047,7 @@ void EditorApplication::loadRenderGraph()
 
     const std::string scenePath = firstScenePathFromGraph(renderGraph_);
     if (!scenePath.empty()) {
-        copyToBuffer(scenePath, sceneFilePath_, sizeof(sceneFilePath_));
+        sceneFilePath_ = scenePath;
         loadScene();
     }
 }
@@ -1829,7 +2065,7 @@ void EditorApplication::loadDroppedRenderGraph(const std::filesystem::path& path
 
 void EditorApplication::chooseSceneFile()
 {
-    const std::filesystem::path currentPath = resolveSceneAssetPath(sceneFilePath_);
+    const std::filesystem::path currentPath = resolveSceneAssetPath(sceneFilePath_.c_str());
     std::string dialogError;
     const std::filesystem::path selectedPath = openSceneFileDialog(window_, currentPath, dialogError);
     if (selectedPath.empty()) {
@@ -1873,7 +2109,6 @@ void EditorApplication::addRecentScenePath(const std::filesystem::path& path)
     if (error) {
         absolutePath = path;
     }
-    const std::string normalizedPath = absolutePath.string();
     recentScenePaths_.erase(
         std::remove_if(
             recentScenePaths_.begin(),
@@ -1887,7 +2122,7 @@ void EditorApplication::addRecentScenePath(const std::filesystem::path& path)
                 if (existingError) {
                     normalizedExisting = existing;
                 }
-                return normalizedExisting.string() == normalizedPath;
+                return normalizedExisting == absolutePath;
             }),
         recentScenePaths_.end());
     recentScenePaths_.insert(recentScenePaths_.begin(), absolutePath);
@@ -2027,7 +2262,7 @@ void EditorApplication::ensureDiscoveredEnvironmentPaths()
             if (!it->is_regular_file(ec)) { continue; }
             const auto candidate = it->path();
             if (!isEnvironmentFilePath(candidate)) { continue; }
-            std::string lowerName = candidate.filename().string();
+            std::string lowerName = io::pathUtf8(candidate.filename());
             std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
             if (lowerName.find("colorchart") != std::string::npos) { continue; }
@@ -2058,7 +2293,7 @@ void EditorApplication::drawEnvironmentQuickControls()
     const render::EnvironmentSettings currentEnv = renderWorld_.environment();
     const std::string preview = currentEnv.path.empty()
         ? std::string("(Procedural sky)")
-        : currentEnv.path.filename().string();
+        : io::pathUtf8(currentEnv.path.filename());
     if (ImGui::BeginCombo("HDRI Environment", preview.c_str())) {
         if (ImGui::Selectable("(Procedural sky)", currentEnv.path.empty())) {
             clearEnvironmentPath();
@@ -2098,7 +2333,7 @@ void EditorApplication::clearEnvironmentPath()
             updateSceneDirtyState();
         }
     }
-    environmentPathBuffer_[0] = '\0';
+    environmentPathBuffer_.clear();
     environmentPathBufferSynced_.clear();
     environmentUserEdited_ = true;
     environmentFromSample_ = false;
@@ -2162,7 +2397,7 @@ void EditorApplication::setEnvironmentPath(const std::filesystem::path& path)
         }
     }
     rememberEnvironmentPath(resolvedPath);
-    copyToBuffer(displayPathForProperty(resolvedPath), environmentPathBuffer_, sizeof(environmentPathBuffer_));
+    environmentPathBuffer_ = displayPathForProperty(resolvedPath);
     environmentPathBufferSynced_ = resolvedPath;
     environmentUserEdited_ = true;
     environmentFromSample_ = false;
@@ -2172,6 +2407,12 @@ void EditorApplication::setEnvironmentPath(const std::filesystem::path& path)
 }
 
 namespace {
+
+// A freshly dropped model has a proposed sidecar path even before one exists.
+const std::filesystem::path& lookDevScenePath(const scene::SceneDocument& scene)
+{
+    return scene.savedDocumentText() ? scene.documentPath() : scene.sourcePath();
+}
 
 // Resolve the same material inheritance and rig variants as the scene loader.
 // Only collect at scene load time. The frame loop just checks file stamps.
@@ -2184,13 +2425,13 @@ render::Result<editor::CharacterAssetWatch> characterInputs(
     inputs.setPreset(preset);
     const auto read = [&](const fs::path& file) {
         std::ifstream stream(file, std::ios::binary);
-        if (!stream) { throw std::runtime_error("Cannot read " + file.string()); }
+        if (!stream) { throw std::runtime_error("Cannot read " + io::pathUtf8(file)); }
         inputs.add(file);
         return Json::parse(stream);
     };
     const auto addRelative = [&](const Json& obj, const char* key, const fs::path& dir) {
         const auto name = obj.value(key, std::string{});
-        if (!name.empty() && !name.starts_with("data:")) { inputs.add(dir / name); }
+        if (!name.empty() && !name.starts_with("data:")) { inputs.add(dir / io::pathFromUtf8(name)); }
     };
     try {
         inputs.sceneFile = scene.sourcePath();
@@ -2208,49 +2449,22 @@ render::Result<editor::CharacterAssetWatch> characterInputs(
                 }
             }
         }
-        for (const auto& groom : scene.groomInstances()) {
-            if (!groom.assetPath.empty()) { inputs.add(groom.assetPath); }
-        }
-        const auto& doc = scene.documentPath();
-        if (!doc.empty() && doc.extension() == ".json") {
-            inputs.add(doc);
-            if (fs::is_regular_file(doc)) {
-                inputs.sceneFile = doc;
-                const auto contents = read(doc);
-                if (contents.contains("materials")) {
-                    for (const auto& item : contents.at("materials")) {
-                        if (!item.contains("materialAsset")) { continue; }
-                        const auto& binding = item.at("materialAsset");
-                        material::MaterialAssetLibrary library(doc.parent_path() / binding.at("root").get<std::string>());
-                        material::ResolvedMaterialInstance instance;
-                        if (!library.resolve(binding.at("uri").get<std::string>(), instance, error)) {
-                            return render::makeError(render::Error::InvalidArgument);
-                        }
-                        for (const auto& uri : instance.dependencies) { inputs.add(library.pathFor(uri)); }
-                        for (const auto& resource : instance.resources) {
-                            // MaterialAssetLibrary normalizes string and object bindings
-                            // to the same texture descriptor, including inherited maps.
-                            if (resource.is_null()) { continue; }
-                            const auto& uri = resource.at("uri").get_ref<const std::string&>();
-                            if (uri.starts_with("asset://")) { inputs.add(library.pathFor(uri)); }
-                        }
-                    }
-                }
-            }
+        if (auto result = updateWatchedDocument(scene, inputs, error); !result) {
+            return render::makeError(result.error());
         }
         const auto manifest = render::CharacterRigSubsystem::locateRigManifest(scene);
         inputs.rigFile = manifest;
         if (!manifest.empty()) {
             const auto rig = read(manifest);
             if (rig.value("schema", std::string{}) != "Metallic.CharacterRig") {
-                throw std::runtime_error("Unexpected rig manifest schema in " + manifest.string());
+                throw std::runtime_error("Unexpected rig manifest schema in " + io::pathUtf8(manifest));
             }
-            const auto package = manifest.parent_path() / rig.at("mcchar").get<std::string>();
+            const auto package = manifest.parent_path() / io::pathFromUtf8(rig.at("mcchar").get_ref<const std::string&>());
             const auto character = read(package);
-            const auto baseSkin = package.parent_path() / character.at("skinBinaryFile").get<std::string>();
+            const auto baseSkin = package.parent_path() / io::pathFromUtf8(character.at("skinBinaryFile").get_ref<const std::string&>());
             inputs.add(baseSkin);
             if (!fs::file_size(baseSkin)) {
-                throw std::runtime_error("Empty character skin " + baseSkin.string());
+                throw std::runtime_error("Empty character skin " + io::pathUtf8(baseSkin));
             }
             addRelative(character, "morphBinaryFile", package.parent_path());
             if (rig.contains("sources")) {
@@ -2271,7 +2485,7 @@ render::Result<editor::CharacterAssetWatch> characterInputs(
                         };
                         if (!fits("jointsByteOffset", "jointsByteLength") ||
                             !fits("weightsByteOffset", "weightsByteLength")) {
-                            throw std::runtime_error("Incomplete skin buffer " + path.string());
+                            throw std::runtime_error("Incomplete skin buffer " + io::pathUtf8(path));
                         }
                     }
                 }
@@ -2325,8 +2539,7 @@ void EditorApplication::drawCharacterAssetWatch()
 void EditorApplication::pollCharacterAssets()
 {
     const bool manual = ImGui::IsKeyPressed(ImGuiKey_F5, false) && !ImGui::GetIO().WantTextInput;
-    if (!scene_.valid() || pendingSceneLoad_.valid() || pendingSceneResourcePreparation_ ||
-        pendingSceneAction_ != PendingSceneAction::None) {
+    if (!scene_.valid() || pendingSceneLoad_.valid() || pendingSceneResourcePreparation_ || documentPromptOpen()) {
         return;
     }
     if (scene_.dirty() || inspectorTransformEditing_ || inspectorPropertyEditing_ ||
@@ -2348,7 +2561,8 @@ render::Result<> EditorApplication::refreshCharacterAssets(
     const std::filesystem::path& presetPath, editor::CharacterAssetWatch::Changes changes, std::string& error)
 {
     std::optional<render::CharacterLookDevPreset> preset;
-    characterWatch_->beginRefresh({changes.assets, changes.preset && presetPath == characterWatch_->preset()});
+    characterWatch_->beginRefresh({changes.assets, changes.preset && presetPath == characterWatch_->preset(),
+        changes.dependencies});
     std::error_code ec;
     std::filesystem::path target = characterWatch_->sceneFile;
     if (changes.preset) {
@@ -2358,11 +2572,10 @@ render::Result<> EditorApplication::refreshCharacterAssets(
         if (!preset->outfitScenePath.empty()) {
             target = render::resolveLookDevPresetAssetPath(preset->outfitScenePath);
             if (!std::filesystem::is_regular_file(target, ec)) {
-                error = "Missing outfit scene " + target.string();
+                error = "Missing outfit scene " + io::pathUtf8(target);
                 return render::makeError(render::Error::InvalidArgument);
             }
-            const auto& current = scene_.documentPath().empty() ? scene_.sourcePath() : scene_.documentPath();
-            changes.assets |= !std::filesystem::equivalent(target, current, ec);
+            changes.assets |= !std::filesystem::equivalent(target, lookDevScenePath(scene_), ec);
         }
         if (!changes.assets) {
             lookDevFile_ = presetPath;
@@ -2376,8 +2589,9 @@ render::Result<> EditorApplication::refreshCharacterAssets(
     // Use the same staged CPU load and GPU upload as an editor scene switch.
     // Preserve the actual viewport, including free orbit, for asset-only edits.
     const auto previous = scene_.resourceIdentity();
-    pendingLookDevPreset_ = std::move(preset);
-    spdlog::info("[CharacterWatch] Reloading '{}'", target.string());
+    pendingLookDevPreset_.reset();
+    if (preset) { pendingLookDevPreset_.emplace(std::move(*preset), render::LookDevPresetRevision{}); }
+    spdlog::info("[CharacterWatch] Reloading '{}'", io::pathUtf8(target));
     beginSceneLoad(target, /*fromSample=*/true);
     if (!pendingSceneLoad_.valid()) {
         pendingLookDevPreset_.reset();
@@ -2400,7 +2614,7 @@ render::Result<> EditorApplication::refreshCharacterAssets(
 void EditorApplication::loadScene(bool fromSample)
 {
     if (gpuDrivenScenesOnly_) {
-        const char* id = render::gpuDrivenSceneSampleIdForPath(resolveSceneAssetPath(sceneFilePath_));
+        const char* id = render::gpuDrivenSceneSampleIdForPath(resolveSceneAssetPath(sceneFilePath_.c_str()));
         if (!id) {
             sceneStatus_ = "GPUDrivenSample supports only the MiniZorah, ZorahFull and Forest scene files.";
             return;
@@ -2412,7 +2626,7 @@ void EditorApplication::loadScene(bool fromSample)
     }
     StartupLogScope scope(std::string("Editor scene load '") + sceneFilePath_ + "'");
 
-    const std::filesystem::path path = resolveSceneAssetPath(sceneFilePath_);
+    const std::filesystem::path path = resolveSceneAssetPath(sceneFilePath_.c_str());
     if (scene_.dirty()) {
         requestPendingSceneAction(PendingSceneAction::LoadScene, path);
         return;
@@ -2442,14 +2656,15 @@ void EditorApplication::beginSceneLoad(const std::filesystem::path& path, bool f
     pendingSceneStreamAssetPath_ = options.streamAssetPath;
     pendingSceneLoad_ = sceneLoader_.request(path, options);
     if (!pendingSceneLoad_.valid()) {
+        pendingLookDevPreset_.reset();
         sceneStatus_ = "Failed to schedule scene load.";
         return;
     }
-    sceneStatus_ = "Loading scene: " + path.string();
+    sceneStatus_ = "Loading scene: " + io::pathUtf8(path);
     spdlog::info(
         "[Startup] Scheduled asynchronous editor scene load generation={} path='{}'",
         sceneLoadGeneration_,
-        path.string());
+        io::pathUtf8(path));
 }
 
 void EditorApplication::pollSceneLoad()
@@ -2467,7 +2682,7 @@ void EditorApplication::pollSceneLoad()
             readySceneLoad_.reset();
             pendingSceneLoadPath_.clear();
             if (pendingLookDevPreset_.has_value()) {
-                lookDevPresetStatus_ = "Failed to switch outfit scene for preset '" + pendingLookDevPreset_->name + "'.";
+                lookDevPresetStatus_ = "Failed to switch outfit scene for preset '" + pendingLookDevPreset_->settings.name + "'.";
                 pendingLookDevPreset_.reset();
             }
             sceneStatus_ = log.empty()
@@ -2514,7 +2729,7 @@ void EditorApplication::pollSceneLoad()
         pendingSceneLoad_ = {};
         pendingSceneLoadPath_.clear();
         if (pendingLookDevPreset_.has_value()) {
-            lookDevPresetStatus_ = "Failed to load outfit scene for preset '" + pendingLookDevPreset_->name + "'.";
+            lookDevPresetStatus_ = "Failed to load outfit scene for preset '" + pendingLookDevPreset_->settings.name + "'.";
             pendingLookDevPreset_.reset();
         }
         return;
@@ -2525,6 +2740,7 @@ void EditorApplication::pollSceneLoad()
 
     readySceneLoad_ = pendingSceneLoad_.takeResult();
     if (readySceneLoad_ == nullptr) {
+        pendingLookDevPreset_.reset();
         sceneStatus_ = "Scene load completed without a scene result.";
         pendingSceneLoad_ = {};
         pendingSceneLoadPath_.clear();
@@ -2534,7 +2750,8 @@ void EditorApplication::pollSceneLoad()
 
     if (characterWatch_) {
         std::string error;
-        const auto& presetPath = reloadingPresetPath_ ? *reloadingPresetPath_ : characterWatch_->preset();
+        const auto& presetPath = reloadingPresetPath_ ? *reloadingPresetPath_ :
+            pendingLookDevPreset_ ? pendingLookDevPreset_->revision.path : characterWatch_->preset();
         auto inputs = characterInputs(*readySceneLoad_, presetPath, error);
         const auto& warning = readySceneLoad_->documentWarning();
         // Imported geometry can legitimately invalidate the meshlet cache.
@@ -2542,7 +2759,7 @@ void EditorApplication::pollSceneLoad()
         const bool partialDocument = !warning.empty() && warning != readySceneLoad_->lastLoadResult().warning;
         if (inputs && reloadingPresetPath_ && characterWatch_->sceneFile == inputs->sceneFile &&
             !characterWatch_->rigFile.empty() && inputs->rigFile != characterWatch_->rigFile) {
-            error = "Missing active rig manifest " + characterWatch_->rigFile.string();
+            error = "Missing active rig manifest " + io::pathUtf8(characterWatch_->rigFile);
         } else if (inputs && scene_.valid() && partialDocument && warning != scene_.documentWarning()) {
             error = warning;
         }
@@ -2570,6 +2787,7 @@ void EditorApplication::pollSceneLoad()
         if (!result) {
             readySceneLoad_.reset();
             pendingSceneLoadPath_.clear();
+            pendingLookDevPreset_.reset();
             sceneStatus_ = log.empty()
                 ? "Failed to begin scene GPU resource preparation."
                 : "Failed to begin scene GPU resource preparation: " + log;
@@ -2600,7 +2818,9 @@ void EditorApplication::cancelSceneLoad()
         (void)pendingSceneLoad_.cancel();
     }
     pendingSceneLoad_ = {};
-    if (pendingSceneResourcePreparation_ && graphExecutor_ != nullptr) {
+    // A completed preparation remains staged while the save prompt is open.
+    if ((pendingSceneResourcePreparation_ || pendingSceneAction_ == PendingSceneAction::CommitLoadedScene) &&
+        graphExecutor_ != nullptr) {
         graphExecutor_->cancelSceneResourcePreparation();
     }
     pendingSceneResourcePreparation_ = false;
@@ -2653,7 +2873,10 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     }
     std::optional<render::CharacterLookDevPreset> deferredPreset;
     if (pendingLookDevPreset_.has_value()) {
-        deferredPreset = std::move(pendingLookDevPreset_);
+        if (!pendingLookDevPreset_->revision.path.empty()) {
+            selectLookDevPreset(pendingLookDevPreset_->settings, std::move(pendingLookDevPreset_->revision));
+        }
+        deferredPreset = std::move(pendingLookDevPreset_->settings);
         pendingLookDevPreset_.reset();
     } else if (initialLookDevPreset_.has_value()) {
         deferredPreset = std::move(initialLookDevPreset_);
@@ -2673,7 +2896,7 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
             }
         }
         const auto isMetricPath = [](const std::filesystem::path& p) -> bool {
-            std::string s = p.generic_string();
+            std::string s = io::pathUtf8(p);
             std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
             return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
         };
@@ -2763,7 +2986,7 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     resetTransformHistory();
     const auto& sourcePath = scene_.sourcePath();
     const auto& scenePath = openedPath.empty() ? sourcePath : openedPath;
-    copyToBuffer(displayPathForProperty(scenePath), sceneFilePath_, sizeof(sceneFilePath_));
+    sceneFilePath_ = displayPathForProperty(scenePath);
     addRecentScenePath(scenePath);
     // A same-path reload still replaces the runtime scene identity and may change
     // resident geometry. Force the preview passes to compile against the new scene
@@ -2810,7 +3033,7 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     }
 
     const scene::SceneStats& stats = scene_.stats();
-    sceneStatus_ = "Loaded " + scenePath.string() + " (" + std::to_string(stats.renderNodeCount) +
+    sceneStatus_ = "Loaded " + io::pathUtf8(scenePath) + " (" + std::to_string(stats.renderNodeCount) +
         " render nodes, " + std::to_string(scene_.nodes().size()) + " scene nodes).";
     if (!scene_.documentWarning().empty()) {
         sceneStatus_ += " Warning: " + scene_.documentWarning();
@@ -2889,7 +3112,7 @@ void EditorApplication::ensureDiscoveredHairstyles()
         return s;
     };
     auto isMetricPath = [&](const std::filesystem::path& p) -> bool {
-        const std::string s = toLower(p.generic_string());
+        const std::string s = toLower(io::pathUtf8(p));
         return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
     };
 
@@ -2921,7 +3144,7 @@ void EditorApplication::ensureDiscoveredHairstyles()
         if (ec || !dirEntry.is_directory()) {
             continue;
         }
-        const std::string dirLow = toLower(dirEntry.path().filename().string());
+        const std::string dirLow = toLower(io::pathUtf8(dirEntry.path().filename()));
         if (dirLow.find("eyelash") != std::string::npos || dirLow.find("lash") != std::string::npos ||
             dirLow.find("eyebrow") != std::string::npos || dirLow.find("brow") != std::string::npos) {
             continue;
@@ -2930,7 +3153,7 @@ void EditorApplication::ensureDiscoveredHairstyles()
             if (ec || !fileEntry.is_regular_file()) {
                 continue;
             }
-            const std::string fname = fileEntry.path().filename().string();
+            const std::string fname = io::pathUtf8(fileEntry.path().filename());
             const std::string fnameLow = toLower(fname);
             if (!fnameLow.ends_with(".strands.json")) {
                 continue;
@@ -2998,7 +3221,7 @@ bool EditorApplication::switchCharacterHairstyle(const std::filesystem::path& as
         updated.visible = true;
     } else {
         updated.id = std::max<uint32_t>(1u, maxId + 1u);
-        updated.name = displayName.empty() ? assetPath.stem().string() : displayName;
+        updated.name = displayName.empty() ? io::pathUtf8(assetPath.stem()) : displayName;
         updated.assetPath = assetPath;
         updated.attachedRenderNode = scene_.renderNodes().empty() ? -1 : 0;
         updated.visible = true;
@@ -3014,7 +3237,7 @@ bool EditorApplication::switchCharacterHairstyle(const std::filesystem::path& as
     // Recompile preview graph so GroomSimulationPass sizes guide/segment buffers for the new hairstyle.
     viewportPreviewValid_ = false;
     notifyScenePropertiesChanged();
-    sceneStatus_ = "Switched 3D Groom hairstyle to " + (displayName.empty() ? assetPath.filename().string() : displayName) + ".";
+    sceneStatus_ = "Switched 3D Groom hairstyle to " + (displayName.empty() ? io::pathUtf8(assetPath.filename()) : displayName) + ".";
     return true;
 }
 
@@ -3063,6 +3286,7 @@ void appendPngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t
 
 bool writeRgb8PngFile(
     const std::filesystem::path& path,
+    bool createOnly,
     const std::vector<uint8_t>& rgb,
     uint32_t width,
     uint32_t height,
@@ -3136,21 +3360,9 @@ bool writeRgb8PngFile(
     appendPngChunk(png, "IDAT", zlibStream.data(), zlibStream.size());
     appendPngChunk(png, "IEND", nullptr, 0u);
 
-    std::error_code ec;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-    }
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.is_open()) {
-        outError = "Could not open file for writing: " + path.string();
-        return false;
-    }
-    file.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-    if (!file.good()) {
-        outError = "I/O error while writing PNG: " + path.string();
-        return false;
-    }
-    return true;
+    const io::DocumentText missing;
+    return io::writeDocument(path, {reinterpret_cast<const char*>(png.data()), png.size()},
+        outError, createOnly ? &missing : nullptr) == io::DocumentWrite::Saved;
 }
 
 float decodeHalfToFloat(uint16_t h)
@@ -3220,7 +3432,7 @@ void EditorApplication::applyCharacterCameraControls(bool cameraCut)
 bool EditorApplication::isCurrentSceneMetricFullBody() const
 {
     auto isMetricPath = [](const std::filesystem::path& p) -> bool {
-        std::string s = p.generic_string();
+        std::string s = io::pathUtf8(p);
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         return s.find("localcharacters") != std::string::npos || s.find("anniefullbody") != std::string::npos;
     };
@@ -3383,10 +3595,7 @@ render::CharacterLookDevPreset EditorApplication::captureCurrentLookDevPreset(
     preset.notes = std::string(notes);
     preset.savedTimestamp = render::currentUtcTimestampIso8601();
 
-    const std::filesystem::path currentSceneDoc = scene_.documentPath().empty()
-        ? scene_.sourcePath()
-        : scene_.documentPath();
-    preset.outfitScenePath = render::normalizeLookDevAssetPathForPreset(currentSceneDoc);
+    preset.outfitScenePath = render::normalizeLookDevAssetPathForPreset(lookDevScenePath(scene_));
     preset.outfitSlotVisibility = render::captureOutfitSlotVisibility(scene_);
 
     const auto* groomSub = subsystemHost_.get<render::GroomSubsystem>();
@@ -3413,48 +3622,49 @@ bool EditorApplication::saveCurrentLookDevPreset(std::string_view presetName, st
         return false;
     }
     const std::filesystem::path dir = render::defaultLookDevPresetDirectory();
-    const std::filesystem::path targetPath = render::makeLookDevPresetFilePath(dir, presetName);
+    const auto targetPath = !lookDevPresetRevision_.path.empty() && lookDevPresetRevision_.name == presetName
+        ? lookDevPresetRevision_.path : render::makeLookDevPresetFilePath(dir, presetName);
     const render::CharacterLookDevPreset preset = captureCurrentLookDevPreset(presetName, notes);
 
     std::string error;
-    const render::Result<> res = render::saveCharacterLookDevPresetFile(targetPath, preset, error);
+    const auto res = render::saveCharacterLookDevPresetFile(targetPath, preset, error, &lookDevPresetRevision_);
     if (!res) {
         lookDevPresetStatus_ = error.empty() ? "Failed to save LookDev preset." : ("Save failed: " + error);
-        spdlog::error("[LookDevPreset] {}", lookDevPresetStatus_);
+        spdlog::warn("[LookDevPreset] {}", lookDevPresetStatus_);
         return false;
     }
+    if (characterWatch_) { characterWatch_->acknowledgePreset(targetPath, *lookDevPresetRevision_.contents); }
     lookDevPresetsDiscovered_ = false;
     ensureDiscoveredLookDevPresets();
-    lookDevPresetStatus_ = "Saved '" + preset.name + "' -> " + targetPath.filename().string();
-    spdlog::info("[LookDevPreset] Saved preset '{}' to '{}'", preset.name, targetPath.string());
+    lookDevPresetStatus_ = "Saved '" + preset.name + "' -> " + io::pathUtf8(targetPath.filename());
+    spdlog::info("[LookDevPreset] Saved preset '{}' to '{}'", preset.name, io::pathUtf8(targetPath));
     return true;
+}
+
+void EditorApplication::selectLookDevPreset(
+    const render::CharacterLookDevPreset& preset, render::LookDevPresetRevision revision)
+{
+    lookDevPresetName_ = preset.name;
+    lookDevPresetNotes_ = preset.notes;
+    lookDevPresetRevision_ = std::move(revision);
+    lookDevFile_ = lookDevPresetRevision_.path;
+    if (characterWatch_) {
+        characterWatch_->setPreset(lookDevFile_);
+        characterWatch_->acknowledgePreset(lookDevFile_, *lookDevPresetRevision_.contents);
+    }
 }
 
 bool EditorApplication::loadLookDevPresetFromFile(const std::filesystem::path& filePath)
 {
     std::string error;
-    auto loaded = render::loadCharacterLookDevPresetFile(filePath, error);
+    render::LookDevPresetRevision revision;
+    auto loaded = render::loadCharacterLookDevPresetFile(filePath, error, &revision);
     if (!loaded) {
         lookDevPresetStatus_ = error.empty() ? "Failed to load LookDev preset." : ("Load failed: " + error);
         spdlog::error("[LookDevPreset] {}", lookDevPresetStatus_);
         return false;
     }
-    copyToBuffer(loaded->name, lookDevPresetNameBuffer_, sizeof(lookDevPresetNameBuffer_));
-    copyToBuffer(loaded->notes, lookDevPresetNotesBuffer_, sizeof(lookDevPresetNotesBuffer_));
-    lookDevFile_ = filePath;
-    if (characterWatch_) { characterWatch_->setPreset(lookDevFile_); }
-    applyLookDevPreset(*loaded, /*allowSceneSwitch=*/true);
-    return true;
-}
-
-void EditorApplication::applyLookDevPreset(
-    const render::CharacterLookDevPreset& preset,
-    bool allowSceneSwitch)
-{
-    const std::filesystem::path currentSceneDoc = scene_.documentPath().empty()
-        ? scene_.sourcePath()
-        : scene_.documentPath();
-
+    const auto& preset = *loaded;
     auto sameScenePath = [](const std::filesystem::path& currentDoc, const std::string& presetStoredPath) -> bool {
         if (presetStoredPath.empty()) {
             return true;
@@ -3479,28 +3689,31 @@ void EditorApplication::applyLookDevPreset(
             lower(render::normalizeLookDevAssetPathForPreset(target));
     };
 
-    if (allowSceneSwitch && !preset.outfitScenePath.empty() &&
-        (!scene_.valid() || !sameScenePath(currentSceneDoc, preset.outfitScenePath))) {
+    if (!preset.outfitScenePath.empty() &&
+        (!scene_.valid() || !sameScenePath(lookDevScenePath(scene_), preset.outfitScenePath))) {
         const std::filesystem::path targetScene = render::resolveLookDevPresetAssetPath(preset.outfitScenePath);
         std::error_code ec;
         if (!std::filesystem::is_regular_file(targetScene, ec)) {
             lookDevPresetStatus_ = "Preset outfit scene not found: " + preset.outfitScenePath;
             spdlog::error("[LookDevPreset] {}", lookDevPresetStatus_);
-            return;
+            return false;
         }
-        pendingLookDevPreset_ = preset;
+        // Keep the current save target and watched preset until this scene is accepted.
         preserveCameraForNextSceneLoad_ = false;
         lookDevPresetStatus_ = "Switching outfit scene to apply preset '" + preset.name + "'...";
+        pendingLookDevPreset_.emplace(std::move(*loaded), std::move(revision));
         requestPendingSceneAction(PendingSceneAction::LoadScene, targetScene);
-        return;
+        return pendingLookDevPreset_.has_value();
     }
 
     if (!scene_.valid()) {
         lookDevPresetStatus_ = "No scene loaded to apply LookDev preset.";
-        return;
+        return false;
     }
+    selectLookDevPreset(preset, std::move(revision));
     applyLookDevPresetToCurrentScene(preset);
     lookDevPresetStatus_ = "Applied preset '" + preset.name + "' (instant, same scene).";
+    return true;
 }
 
 void EditorApplication::applyLookDevPresetToCurrentScene(const render::CharacterLookDevPreset& preset)
@@ -3548,7 +3761,7 @@ void EditorApplication::applyLookDevPresetToCurrentScene(const render::Character
                 selectedHairstyleName_ = preset.groom.scalpHairstyleName;
             }
         } else {
-            spdlog::warn("[LookDevPreset] Hairstyle asset not found: '{}'", hsPath.string());
+            spdlog::warn("[LookDevPreset] Hairstyle asset not found: '{}'", io::pathUtf8(hsPath));
         }
     }
     // Apply per-layer groom visibility AFTER switchCharacterHairstyle so scalpVisible=false is preserved.
@@ -3606,9 +3819,10 @@ bool EditorApplication::deleteLookDevPresetFile(const std::filesystem::path& fil
         spdlog::error("[LookDevPreset] {}", lookDevPresetStatus_);
         return false;
     }
+    if (filePath == lookDevPresetRevision_.path) { lookDevPresetRevision_ = {}; }
     lookDevPresetsDiscovered_ = false;
     ensureDiscoveredLookDevPresets();
-    lookDevPresetStatus_ = "Deleted preset " + filePath.filename().string();
+    lookDevPresetStatus_ = "Deleted preset " + io::pathUtf8(filePath.filename());
     return true;
 }
 
@@ -3735,7 +3949,7 @@ void EditorApplication::tickCharacterTurntable()
 
 std::filesystem::path EditorApplication::buildDefaultCleanSnapshotPath() const
 {
-    std::filesystem::path dir(snapshotDirectoryBuffer_[0] != '\0' ? snapshotDirectoryBuffer_ : "Captures");
+    auto dir = snapshotDirectory_.empty() ? std::filesystem::path("Captures") : io::pathFromUtf8(snapshotDirectory_);
     if (dir.is_relative()) {
         dir = std::filesystem::path(PROJECT_SOURCE_DIR) / dir;
     }
@@ -3760,8 +3974,8 @@ std::filesystem::path EditorApplication::buildDefaultCleanSnapshotPath() const
         localTm.tm_sec);
 
     std::string sceneStem = scene_.documentPath().empty()
-        ? scene_.sourcePath().stem().string()
-        : scene_.documentPath().stem().string();
+        ? io::pathUtf8(scene_.sourcePath().stem())
+        : io::pathUtf8(scene_.documentPath().stem());
     if (sceneStem.ends_with(".metallic_scene")) {
         sceneStem.erase(sceneStem.size() - std::string_view(".metallic_scene").size());
     }
@@ -3769,10 +3983,11 @@ std::filesystem::path EditorApplication::buildDefaultCleanSnapshotPath() const
         sceneStem = "Character";
     }
     const std::string presetName = render::characterCameraPresetName(characterCameraControls_.activePreset);
-    return dir / (sceneStem + "_" + presetName + "_" + stamp + ".png");
+    return dir / io::pathFromUtf8(sceneStem + "_" + presetName + "_" + stamp + ".png");
 }
 
-bool EditorApplication::captureCleanViewportSnapshot(const std::filesystem::path& path, std::string& outError)
+bool EditorApplication::captureCleanViewportSnapshot(
+    std::filesystem::path& path, SnapshotTarget target, std::string& outError)
 {
     using namespace render;
     outError.clear();
@@ -3915,7 +4130,11 @@ bool EditorApplication::captureCleanViewportSnapshot(const std::filesystem::path
     }
     (*readback)->unmap();
 
-    if (!writeRgb8PngFile(path, rgb, desc.width, desc.height, outError)) {
+    // Two clicks can share a timestamp. Never replace a previous automatic
+    // capture, even if another process claims the suggested name first.
+    const bool automatic = target == SnapshotTarget::Automatic;
+    if (automatic) { path = suggestDocumentCopy(path, "", ".png"); }
+    if (!writeRgb8PngFile(path, automatic, rgb, desc.width, desc.height, outError)) {
         return false;
     }
     lastCleanSnapshotWidth_ = desc.width;

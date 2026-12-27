@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutorInternal.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
@@ -23,7 +24,7 @@ RenderGraphExecutor::Impl::SceneBinding RenderGraphExecutor::Impl::captureSceneB
     if (source == nullptr) { return {}; }
     return {source, {source->resourceIdentity(), source->sceneGraph().lifetimeRevision(),
         source->sceneGraph().structuralRevision(), source->contentRevision(),
-        source->transformRevision(), source->visibilityRevision(), source->materialRevision()}, source->filename().generic_string()};
+        source->transformRevision(), source->visibilityRevision(), source->materialRevision()}, io::pathUtf8(source->filename())};
 }
 
 void RenderGraphExecutor::Impl::publishDebugGraph(const RenderGraph& graph)

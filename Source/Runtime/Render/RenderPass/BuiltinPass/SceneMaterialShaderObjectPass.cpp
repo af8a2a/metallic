@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
@@ -533,7 +534,7 @@ private:
     static std::filesystem::path scenePathFromProperties(const RenderGraphProperties& props)
     {
         if (props.contains("path") && props["path"].is_string()) {
-            std::filesystem::path path = props["path"].get<std::string>();
+            auto path = io::pathFromUtf8(props["path"].get_ref<const std::string&>());
             if (path.is_relative()) {
                 path = std::filesystem::path(PROJECT_SOURCE_DIR) / path;
             }

@@ -194,6 +194,15 @@ python Tools/FetchOrangeTabby.py
 .\build-relwithdebinfo\Source\MetallicGroomSample.exe --compare-flagship Captures\GroomFlagship
 ```
 
+#### LookDev 拖放与保存
+
+- 可直接拖入 glTF、GLB、`.metallic_scene.json`、`.metallic_graph.json` 或 HDR/EXR 环境贴图。路径支持中文和表情符号。保存提示打开时，请先处理弹窗，再拖入下一个文件。
+- `Ctrl+S` 保存当前场景。开启 `Watch character assets` 后，保存自己的修改不会触发场景重载，仍可撤销和重做。材质图草稿需在材质图窗口点击 `Save graph`。
+- 遇到 `Scene Changed on Disk` 时，`Save Copy` 将修改写入新文件，原窗口仍保留未保存状态。`Cancel` 可继续编辑。确认取舍后，可用 `Replace Disk Version` 覆盖提示中的磁盘版本，或用 `Discard Local and Reload` 放弃本地修改并读取磁盘内容。
+- `File → Save Render Graph` 保存内置模板时会提示另存副本，建议路径位于 `.metallic-local/graphs/`。在 `Deferred Only` 或 `Path Trace Only` 下仅导出当前分支，原对比图保持打开。要保存完整图，请先切回 `Comparison`。仅运行时生效的覆盖项不会写入图文件。
+- `Save Preset` 支持中文名称。要更新已有预设，请先在列表里点 `Load`。如果磁盘版本已变化，可换名保存，或先重新加载。
+- `Capture Clean HD PNG` 连续截图重名时会自动追加 `-2`、`-3` 等序号。脚本显式指定的输出路径保持不变。
+
 #### 离线录制 MP4 或 GIF
 
 `LookDev --record` 在同一次运行中连续渲染样例的预览输出，保留帧间历史，不采集桌面、编辑器 UI 或音频。需要包含 `libx264`（MP4）或 `palettegen`、`paletteuse`（GIF）的 FFmpeg。默认从 PATH 查找，也可追加 `--ffmpeg <可执行文件路径>`。已安装 `imageio-ffmpeg` 时可用 `python -c "import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())"` 查询路径。

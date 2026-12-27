@@ -322,7 +322,11 @@ private:
     void undoTransform();
     void redoTransform();
     void resetTransformHistory();
-    void saveScene();
+    bool saveScene(scene::SceneDocument::SaveMode mode = scene::SceneDocument::SaveMode::CheckDisk);
+    void syncSavedSceneWatch();
+    bool documentPromptOpen() const;
+    bool discardSceneChanges();
+    void cancelPendingSceneAction();
     void requestPendingSceneAction(
         PendingSceneAction action,
         std::filesystem::path path = {},
@@ -344,7 +348,10 @@ private:
     void initializeLookDevRenderPath();
     void setLookDevRenderPath(render::LookDevRenderPath path);
     void resetDefaultRenderGraph();
-    void saveRenderGraph();
+    void saveRenderGraph(bool saveAs = false);
+    bool writeRenderGraph(const std::filesystem::path& path, bool saveAs);
+    void drawSaveRenderGraphModal();
+    bool isSinglePathPreview() const;
     void loadRenderGraph();
     void chooseSceneFile();
     void chooseEnvironmentFile();
@@ -384,10 +391,11 @@ private:
         std::string_view notes) const;
     bool saveCurrentLookDevPreset(std::string_view presetName, std::string_view notes);
     bool loadLookDevPresetFromFile(const std::filesystem::path& filePath);
-    void applyLookDevPreset(const render::CharacterLookDevPreset& preset, bool allowSceneSwitch);
+    void selectLookDevPreset(const render::CharacterLookDevPreset& preset, render::LookDevPresetRevision revision);
     void applyLookDevPresetToCurrentScene(const render::CharacterLookDevPreset& preset);
     bool deleteLookDevPresetFile(const std::filesystem::path& filePath);
-    bool captureCleanViewportSnapshot(const std::filesystem::path& path, std::string& outError);
+    enum class SnapshotTarget { Explicit, Automatic };
+    bool captureCleanViewportSnapshot(std::filesystem::path& path, SnapshotTarget target, std::string& outError);
     std::filesystem::path buildDefaultCleanSnapshotPath() const;
     void addRenderGraphNode(std::string type, ImVec2 screenPosition);
     void markRenderGraphOutput(std::string outputName);
@@ -668,8 +676,14 @@ private:
     float clearColor_[4] = {0.07f, 0.08f, 0.10f, 1.0f};
     int selectedGraphNodeId_ = -1;
     int selectedGraphLinkId_ = -1;
-    char graphFilePath_[260] = "Pipelines/Samples/pathtracing_abeautiful_game_openpbr_dlss_rr.metallic_graph.json";
-    char sceneFilePath_[260] = "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
+    std::filesystem::path graphDocumentPath_;
+    std::optional<std::string> graphDocumentText_;
+    std::string graphCopyPath_;
+    std::string sceneCopyPath_;
+    std::string sceneSaveError_;
+    bool graphSaveDialog_ = false;
+    std::string graphFilePath_ = "Pipelines/Samples/pathtracing_abeautiful_game_openpbr_dlss_rr.metallic_graph.json";
+    std::string sceneFilePath_ = "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
     char graphNodeNameBuffer_[128] = {};
     char renderPassSearch_[128] = {};
     char characterMorphFilter_[128] = {};
@@ -693,7 +707,7 @@ private:
     std::string startupScenePath_;
     std::string startupEnvironmentPath_;
     std::string startupStreamAssetPath_;
-    char environmentPathBuffer_[1024]{};
+    std::string environmentPathBuffer_;
     std::filesystem::path environmentPathBufferSynced_;
     std::vector<std::filesystem::path> discoveredEnvironmentPaths_;
     bool environmentPathsDiscovered_ = false;
@@ -728,7 +742,7 @@ private:
     float smoothedFollowHeadingDeg_ = 0.0f;
     bool followCamInitialized_ = false;
     double followCamLastTickSeconds_ = 0.0;
-    char snapshotDirectoryBuffer_[260] = "Captures";
+    std::string snapshotDirectory_ = "Captures";
     std::filesystem::path pendingCleanSnapshotPath_;
     std::filesystem::path smokeCleanSnapshotPath_;
     std::optional<editor::CharacterAssetWatch> characterWatch_;
@@ -749,12 +763,17 @@ private:
     float lastAppliedDoFFocusDistanceM_ = -1.0f;
     float lastAppliedDoFFocalLengthMm_ = -1.0f;
     bool lastAppliedDoFEnabled_ = false;
-    char lookDevPresetNameBuffer_[128] = "MyLookDevPreset";
-    char lookDevPresetNotesBuffer_[256] = {};
+    std::string lookDevPresetName_ = "MyLookDevPreset";
+    std::string lookDevPresetNotes_;
+    render::LookDevPresetRevision lookDevPresetRevision_;
     std::vector<render::DiscoveredLookDevPreset> discoveredLookDevPresets_;
     bool lookDevPresetsDiscovered_ = false;
     std::string lookDevPresetStatus_;
-    std::optional<render::CharacterLookDevPreset> pendingLookDevPreset_;
+    struct PendingLookDevPreset {
+        render::CharacterLookDevPreset settings;
+        render::LookDevPresetRevision revision;
+    };
+    std::optional<PendingLookDevPreset> pendingLookDevPreset_;
     std::optional<render::CharacterLookDevPreset> initialLookDevPreset_;
     // M4.1 Skyrim SE .hkx (.mcanim.bin) Animation Clip Library & Initial Controls
     std::vector<render::DiscoveredCharacterAnimationClip> discoveredAnimationClips_;

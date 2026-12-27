@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Render/GAPI/RHI.h"
@@ -313,10 +314,11 @@ Result<> StreamerSubsystem::prepareScene(const SceneStreamingRequirements& requi
     }
     if (!prepared) { prepared = std::make_shared<PreparedSceneResources>(); }
     if (requirements.sampledImage) {
-        const auto path = normalizedScenePath(properties.value("path", std::string(PROJECT_SOURCE_DIR "/Asset/statue-1275469_1280.jpg")));
+        const auto path = normalizedScenePath(io::pathFromUtf8(
+            properties.value("path", std::string(PROJECT_SOURCE_DIR "/Asset/statue-1275469_1280.jpg"))));
         if (!prepared->image || prepared->imagePath != path) {
             auto image = std::make_shared<StreamedImage>();
-            const auto result = image->prepare(*device_, path.string(), log);
+            const auto result = image->prepare(*device_, io::pathUtf8(path), log);
             if (!result) { return result; }
             prepared->image = std::move(image);
             prepared->imagePath = path;
@@ -383,7 +385,7 @@ Result<> StreamerSubsystem::prepareScene(const SceneStreamingRequirements& requi
         sourcePath = directory / (key + ".source");
         if (!std::filesystem::exists(sourcePath)) {
             std::ofstream marker(sourcePath);
-            marker << scene->filename().generic_string() << '\n' << key;
+            marker << io::pathUtf8(scene->filename()) << '\n' << key;
             if (!marker) { log = "Cannot write scene streaming source identity"; return makeError(Error::Failure); }
         }
         desc.sourcePath = sourcePath;

@@ -13,6 +13,9 @@
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include <optional>
 
+#include "Runtime/IO/Utf8Path.h"
+
+#define STBI_WINDOWS_UTF8
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -562,7 +565,7 @@ bool isExrMaterialSource(const std::vector<uint8_t>* encodedData, const std::fil
         return metallicIsOpenEXRMagic(encodedData->data(), encodedData->size());
     }
     if (!filePath.empty()) {
-        if (hasExrExtension(filePath.string())) { return true; }
+        if (hasExrExtension(io::pathUtf8(filePath))) { return true; }
         std::ifstream file(filePath, std::ios::binary);
         uint8_t magic[4]{};
         if (file.read(reinterpret_cast<char*>(magic), sizeof(magic))) {
@@ -679,18 +682,18 @@ bool decodeExrFileForMaterial(
 {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
-        outWarning = "failed to open OpenEXR material texture '" + path.string() + "'";
+        outWarning = "failed to open OpenEXR material texture '" + io::pathUtf8(path) + "'";
         return false;
     }
     const std::streampos endPos = file.tellg();
     if (endPos <= 0 || static_cast<uint64_t>(endPos) > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-        outWarning = "OpenEXR material texture '" + path.string() + "' is empty or too large";
+        outWarning = "OpenEXR material texture '" + io::pathUtf8(path) + "' is empty or too large";
         return false;
     }
     std::vector<uint8_t> encoded(static_cast<size_t>(endPos));
     file.seekg(0, std::ios::beg);
     if (!file.read(reinterpret_cast<char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()))) {
-        outWarning = "failed to read OpenEXR material texture '" + path.string() + "'";
+        outWarning = "failed to read OpenEXR material texture '" + io::pathUtf8(path) + "'";
         return false;
     }
     return decodeExrBytesForMaterial(
@@ -1036,7 +1039,7 @@ bool decodeSceneTexture(
 
     std::filesystem::path resolvedPath;
     if (image.encodedData.empty() && !image.uri.empty() && image.uri.rfind("data:", 0) != 0) {
-        resolvedPath = image.uri;
+        resolvedPath = io::pathFromUtf8(image.uri);
         if (resolvedPath.is_relative()) {
             resolvedPath = loadedScene.filename().parent_path() / resolvedPath;
         }
@@ -1079,7 +1082,7 @@ bool decodeSceneTexture(
             appendScenePathTraceWarning(log, "data URI material textures are not supported yet");
             return false;
         }
-        pixels = stbi_load(resolvedPath.string().c_str(), &width, &height, &channelCount, 4);
+        pixels = stbi_load(io::pathUtf8(resolvedPath).c_str(), &width, &height, &channelCount, 4);
     }
 
     if (pixels == nullptr || width <= 0 || height <= 0) {
@@ -1245,7 +1248,7 @@ private:
                     item.warning = "embedded glTF image is too large to decode";
                 }
             } else if (!req.filePath.empty()) {
-                pixels = stbi_load(req.filePath.string().c_str(), &width, &height, &channelCount, 4);
+                pixels = stbi_load(io::pathUtf8(req.filePath).c_str(), &width, &height, &channelCount, 4);
             }
 
             if (pixels && width > 0 && height > 0) {
@@ -1433,7 +1436,7 @@ Result<> createKtxMaterialTexture(Device& device, SceneUploadStagingArena& arena
     const Ktx2PrefetchResult* prefetched = nullptr)
 {
     UploadCPUTimer totalTimer{timing.totalMs};
-    timing.path = info.path.string();
+    timing.path = io::pathUtf8(info.path);
     texture = {};
     const auto desc = info.textureDesc(firstMip);
     texture.width = desc.width; texture.height = desc.height; texture.mipCount = desc.mipCount;
@@ -1450,7 +1453,7 @@ Result<> createKtxMaterialTexture(Device& device, SceneUploadStagingArena& arena
     }
     auto phaseBegin = SceneResourceLogClock::now();
     Result<> result = createSharedTexture(device, desc, texture.texture);
-    if (!result) { log = "Cannot allocate KTX2 texture: " + info.path.string(); return result; }
+    if (!result) { log = "Cannot allocate KTX2 texture: " + io::pathUtf8(info.path); return result; }
     result = createSharedTextureView(device, *texture.texture,
         {.format=desc.format,.range={.mipCount=desc.mipCount},.swizzle=info.swizzle}, texture.view);
     timing.imageCreateMs += sceneResourceElapsedMilliseconds(phaseBegin);
@@ -3088,7 +3091,7 @@ struct ScenePathTraceResources::Impl {
             visited[imageIndex] = true;
             const auto& image = scene.images()[imageIndex];
             if (image.uri.empty() || image.uri.starts_with("data:")) { continue; }
-            auto path = std::filesystem::path(image.uri);
+            auto path = io::pathFromUtf8(image.uri);
             if (path.is_relative()) { path = scene.filename().parent_path()/path; }
             probes.push_back({uint32_t(imageIndex), std::move(path), {}});
         }
@@ -3173,7 +3176,7 @@ struct ScenePathTraceResources::Impl {
                     ? std::max(cap, textureMaskMaxDimension) : cap);
                 uint64_t bytes = 0;
                 result = device.textureAllocationSize(info.textureDesc(first)).transform([&](auto rhiValue) { bytes = std::move(rhiValue); });
-                if (!result) { log = "Unsupported texture allocation: " + info.path.string(); return result; }
+                if (!result) { log = "Unsupported texture allocation: " + io::pathUtf8(info.path); return result; }
                 allocation += bytes; payload += info.tailBytes(first); ktxFirstMips[i] = first;
             }
             if (allocation <= effectiveBudget) {
@@ -3288,7 +3291,7 @@ struct ScenePathTraceResources::Impl {
                 if (hasEncoded) {
                     req.encodedData = &img.encodedData;
                 } else {
-                    req.filePath = img.uri;
+                    req.filePath = io::pathFromUtf8(img.uri);
                     if (req.filePath.is_relative()) {
                         req.filePath = loadedScene.filename().parent_path() / req.filePath;
                     }
@@ -4257,7 +4260,7 @@ Result<> ScenePathTraceResources::syncRuntimeScene(
         Device& device = *impl_->device;
         Queue& graphicsQueue = *impl_->graphicsQueue;
         const RenderGraphProperties properties{
-            {"path", impl_->scenePath.string()},
+            {"path", io::pathUtf8(impl_->scenePath)},
             {"materialTextureMaxDimension", impl_->textureMaxDimension},
             {"materialTextureMaskMaxDimension", impl_->textureMaskMaxDimension},
             {"materialTextureRefineDimension", impl_->textureRefineDimension},
@@ -4460,7 +4463,7 @@ std::string ScenePathTraceResources::diagnosticTextureSemanticIdentity(uint64_t 
         buffer->unmap();
     }
     using Json = nlohmann::json;
-    Json evidence{{"schema","published-texture-source-mips-v1"},{"scene",impl_->scenePath.generic_string()},
+    Json evidence{{"schema","published-texture-source-mips-v1"},{"scene",io::pathUtf8(impl_->scenePath)},
         {"logicalTextureSlots",impl_->textureIndexMap},{"sourceImageSlots",impl_->asyncImageTextureIndexMap},
         {"sourceFirstMips",impl_->ktxFirstMips},{"samplingWords",Json::array()},
         {"slots",Json::array()},{"ktxSources",Json::array()}};
@@ -4477,7 +4480,7 @@ std::string ScenePathTraceResources::diagnosticTextureSemanticIdentity(uint64_t 
     for (uint32_t image = 0; image < impl_->ktxImages.size(); ++image) {
         if (!impl_->ktxImages[image]) { continue; }
         const auto& source = *impl_->ktxImages[image];
-        Json entry{{"image",image},{"path",source.path.generic_string()},{"width",source.width},{"height",source.height},
+        Json entry{{"image",image},{"path",io::pathUtf8(source.path)},{"width",source.width},{"height",source.height},
             {"format",uint32_t(source.format)},{"supercompression",source.supercompression},{"levels",Json::array()}};
         for (const auto& level : source.levels) {
             entry["levels"].push_back({level.offset,level.storedBytes,level.decodedBytes});

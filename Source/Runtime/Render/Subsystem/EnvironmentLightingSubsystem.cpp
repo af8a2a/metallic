@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
@@ -759,7 +760,7 @@ void EnvironmentLightingSubsystem::startDecodeJob(
         std::error_code sizeError;
         const uint64_t fileSize = std::filesystem::file_size(pathToDecode, sizeError);
         if (sizeError || fileSize == 0 || fileSize > kMaxEnvironmentFileBytes) {
-            decoded.error = "Failed to open environment map '" + pathToDecode.string() + "'";
+            decoded.error = "Failed to open environment map '" + io::pathUtf8(pathToDecode) + "'";
             if (sizeError) {
                 decoded.error += ": " + sizeError.message();
             } else if (fileSize == 0) {
@@ -771,13 +772,13 @@ void EnvironmentLightingSubsystem::startDecodeJob(
         }
         std::ifstream file(pathToDecode, std::ios::binary);
         if (!file) {
-            decoded.error = "Failed to open environment map '" + pathToDecode.string() + "'";
+            decoded.error = "Failed to open environment map '" + io::pathUtf8(pathToDecode) + "'";
             return decoded;
         }
         std::vector<uint8_t> encodedBytes(static_cast<size_t>(fileSize));
         file.read(reinterpret_cast<char*>(encodedBytes.data()), static_cast<std::streamsize>(fileSize));
         if (!file || static_cast<uint64_t>(file.gcount()) != fileSize) {
-            decoded.error = "Failed to read environment map '" + pathToDecode.string() + "'";
+            decoded.error = "Failed to read environment map '" + io::pathUtf8(pathToDecode) + "'";
             return decoded;
         }
 
@@ -819,7 +820,7 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                     exrError,
                     sizeof(exrError)) ||
                 exrPixels == nullptr || exrWidth == 0 || exrHeight == 0) {
-                decoded.error = "Failed to decode OpenEXR environment map '" + pathToDecode.string() + "'";
+                decoded.error = "Failed to decode OpenEXR environment map '" + io::pathUtf8(pathToDecode) + "'";
                 if (exrError[0] != '\0') {
                     decoded.error += ": ";
                     decoded.error += exrError;
@@ -837,25 +838,25 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                     sceneWorkingColorSpace(),
                     exrToWorking,
                     &colorError)) {
-                decoded.error = "Invalid OpenEXR color metadata for environment map '" + pathToDecode.string() + "': " + colorError;
+                decoded.error = "Invalid OpenEXR color metadata for environment map '" + io::pathUtf8(pathToDecode) + "': " + colorError;
                 return decoded;
             }
             useEXRMatrix = true;
             const uint64_t componentCount = static_cast<uint64_t>(exrWidth) * exrHeight * 4ull;
             if (componentCount > std::numeric_limits<size_t>::max()) {
-                decoded.error = "Decoded environment map is too large: " + pathToDecode.string();
+                decoded.error = "Decoded environment map is too large: " + io::pathUtf8(pathToDecode);
                 return decoded;
             }
             decoded.width = exrWidth;
             decoded.height = exrHeight;
             stagePixels({decodedEXR.get(), static_cast<size_t>(componentCount)});
 #else
-            decoded.error = "OpenEXR environment decoding is unavailable in this build: " + pathToDecode.string();
+            decoded.error = "OpenEXR environment decoding is unavailable in this build: " + io::pathUtf8(pathToDecode);
             return decoded;
 #endif
         } else {
             if (encodedBytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
-                decoded.error = "Environment map exceeds decoder size limit: " + pathToDecode.string();
+                decoded.error = "Environment map exceeds decoder size limit: " + io::pathUtf8(pathToDecode);
                 return decoded;
             }
             const int byteCount = static_cast<int>(encodedBytes.size());
@@ -875,7 +876,7 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                     : static_cast<void*>(stbi_load_from_memory(encodedBytes.data(), byteCount, &width, &height, &channels, 4));
             std::unique_ptr<void, decltype(&stbi_image_free)> decodedImage(pixels, stbi_image_free);
             if (pixels == nullptr || width <= 0 || height <= 0) {
-                decoded.error = "Failed to decode environment map '" + pathToDecode.string() + "'";
+                decoded.error = "Failed to decode environment map '" + io::pathUtf8(pathToDecode) + "'";
                 if (const char* reason = stbi_failure_reason()) {
                     decoded.error += ": ";
                     decoded.error += reason;
@@ -884,7 +885,7 @@ void EnvironmentLightingSubsystem::startDecodeJob(
             }
             const uint64_t componentCount = static_cast<uint64_t>(width) * height * 4ull;
             if (componentCount > std::numeric_limits<size_t>::max()) {
-                decoded.error = "Decoded environment map is too large: " + pathToDecode.string();
+                decoded.error = "Decoded environment map is too large: " + io::pathUtf8(pathToDecode);
                 return decoded;
             }
             decoded.width = static_cast<uint32_t>(width);

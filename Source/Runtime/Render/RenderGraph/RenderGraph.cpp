@@ -5,11 +5,10 @@
 #include "Runtime/Render/RenderGraph/RenderGraphInternal.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
 #include "Runtime/Task/TaskSystem.h"
+#include "Runtime/IO/DocumentFile.h"
 
 #include <algorithm>
 #include <exception>
-#include <fstream>
-#include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -1986,40 +1985,38 @@ bool deserializeRenderGraphFromString(
 bool saveRenderGraphToFile(
     const RenderGraph& graph,
     const std::filesystem::path& path,
-    std::string& outMessage)
+    std::string& outMessage,
+    std::optional<std::string>* version)
 {
-    std::error_code error;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), error);
-        if (error) {
-            outMessage = error.message();
+    try {
+        auto text = serializeRenderGraphToString(graph);
+        if (io::writeDocument(path, text, outMessage, version) != io::DocumentWrite::Saved) {
             return false;
         }
-    }
-
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file) {
-        outMessage = "Failed to open RenderGraph file for writing";
+        if (version) { *version = std::move(text); }
+        outMessage = "Saved RenderGraph to " + io::pathUtf8(path);
+        return true;
+    } catch (const std::exception& e) {
+        outMessage = "Cannot save RenderGraph " + io::pathUtf8(path) + ": " + e.what();
         return false;
     }
-    file << serializeRenderGraphToString(graph);
-    outMessage = std::string("Saved RenderGraph to ") + path.string();
-    return true;
 }
 
 bool loadRenderGraphFromFile(
     const std::filesystem::path& path,
     RenderGraph& outGraph,
-    std::string& outMessage)
+    std::string& outMessage,
+    std::optional<std::string>* version)
 {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        outMessage = "Failed to open RenderGraph file";
+    io::DocumentText text;
+    if (!io::readDocument(path, text, outMessage)) { return false; }
+    if (!text) {
+        outMessage = "RenderGraph file not found: " + io::pathUtf8(path);
         return false;
     }
-    std::ostringstream stream;
-    stream << file.rdbuf();
-    return deserializeRenderGraphFromString(stream.str(), outGraph, outMessage);
+    if (!deserializeRenderGraphFromString(*text, outGraph, outMessage)) { return false; }
+    if (version) { *version = std::move(text); }
+    return true;
 }
 
 } // namespace metallic::render

@@ -854,16 +854,14 @@ void EditorApplication::drawCharacterRigPanel()
         const bool isLoadingScene = pendingSceneLoad_.valid() || pendingSceneResourcePreparation_;
         if (!smokeTest_) { drawCharacterAssetWatch(); }
 
-        ImGui::InputTextWithHint("Preset Name##LookDevPreset", "e.g. Dremorn_Sakura_f20",
-            lookDevPresetNameBuffer_, sizeof(lookDevPresetNameBuffer_));
-        ImGui::InputTextWithHint("Notes##LookDevPreset", "Optional notes...",
-            lookDevPresetNotesBuffer_, sizeof(lookDevPresetNotesBuffer_));
+        inputUtf8Text("Preset Name##LookDevPreset", lookDevPresetName_, "e.g. Dremorn_Sakura_f20");
+        inputUtf8Text("Notes##LookDevPreset", lookDevPresetNotes_, "Optional notes...");
 
-        ImGui::BeginDisabled(!scene_.valid() || isLoadingScene || lookDevPresetNameBuffer_[0] == '\0');
+        ImGui::BeginDisabled(!scene_.valid() || isLoadingScene || lookDevPresetName_.empty());
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.74f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.56f, 0.86f, 1.0f));
         if (ImGui::Button("Save Preset##LookDevPreset")) {
-            (void)saveCurrentLookDevPreset(lookDevPresetNameBuffer_, lookDevPresetNotesBuffer_);
+            (void)saveCurrentLookDevPreset(lookDevPresetName_, lookDevPresetNotes_);
         }
         ImGui::PopStyleColor(2);
         ImGui::EndDisabled();
@@ -902,7 +900,7 @@ void EditorApplication::drawCharacterRigPanel()
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip(
                             "File: %s\nSaved: %s\nOutfit: %s%s%s",
-                            item.filePath.filename().string().c_str(),
+                            io::pathUtf8(item.filePath.filename()).c_str(),
                             item.savedTimestamp.empty() ? "(unknown)" : item.savedTimestamp.c_str(),
                             item.outfitScenePath.empty() ? "(current scene)" : item.outfitScenePath.c_str(),
                             item.notes.empty() ? "" : "\nNotes: ",
@@ -1124,7 +1122,7 @@ void EditorApplication::drawCharacterRigPanel()
                         }
                     }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Slot ID: %s\nFile: %s", src.id.c_str(), src.path.filename().string().c_str());
+                        ImGui::SetTooltip("Slot ID: %s\nFile: %s", src.id.c_str(), io::pathUtf8(src.path.filename()).c_str());
                     }
                     ImGui::PopID();
                 }
@@ -1608,7 +1606,7 @@ void EditorApplication::drawCharacterRigPanel()
 
         ImGui::Separator();
         ImGui::TextDisabled("One-Click Clean HD Snapshot (Zero UI Overlay):");
-        ImGui::InputText("Save Folder##Snapshot", snapshotDirectoryBuffer_, sizeof(snapshotDirectoryBuffer_));
+        inputUtf8Text("Save Folder##Snapshot", snapshotDirectory_);
         const bool canSnap = viewportPreviewValid_ && pendingCleanSnapshotPath_.empty();
         ImGui::BeginDisabled(!canSnap);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.74f, 1.0f));
@@ -3262,8 +3260,8 @@ void EditorApplication::drawScenePanel()
 
     ImGui::TextUnformatted(scene_.sources().size() > 1u ? "Composite Scene" : "3D Scene");
     if (scene_.valid()) {
-        ImGui::TextWrapped("Path: %s", scene_.sourcePath().string().c_str());
-        ImGui::Text("Document: %s%s", scene_.documentPath().string().c_str(), scene_.dirty() ? " *" : "");
+        ImGui::TextWrapped("Path: %s", io::pathUtf8(scene_.sourcePath()).c_str());
+        ImGui::Text("Document: %s%s", io::pathUtf8(scene_.documentPath()).c_str(), scene_.dirty() ? " *" : "");
     } else {
         ImGui::TextDisabled("No scene loaded.");
     }
@@ -3335,7 +3333,7 @@ void EditorApplication::drawScenePanel()
             ImGui::SameLine();
             ImGui::TextUnformatted(source.id.c_str());
             ImGui::Indent();
-            ImGui::TextWrapped("%s", source.path.string().c_str());
+            ImGui::TextWrapped("%s", io::pathUtf8(source.path).c_str());
             ImGui::TextDisabled(
                 "Mount translation: %.3f, %.3f, %.3f",
                 source.mountMatrix.a03,
@@ -3348,7 +3346,7 @@ void EditorApplication::drawScenePanel()
 
     if (ImGui::CollapsingHeader("Asset Info")) {
         const scene::SceneAssetInfo& asset = scene_.assetInfo();
-        ImGui::Text("Path: %s", scene_.sourcePath().string().c_str());
+        ImGui::Text("Path: %s", io::pathUtf8(scene_.sourcePath()).c_str());
         ImGui::Text("Format Version: %s", asset.version.empty() ? "-" : asset.version.c_str());
         if (!asset.generator.empty()) {
             ImGui::TextWrapped("Generator: %s", asset.generator.c_str());
@@ -4382,13 +4380,13 @@ void EditorApplication::drawEnvironmentControls()
             const std::string displayPath = environment.path.empty()
                 ? std::string()
                 : displayPathForProperty(environment.path);
-            copyToBuffer(displayPath, environmentPathBuffer_, sizeof(environmentPathBuffer_));
+            environmentPathBuffer_ = displayPath;
             environmentPathBufferSynced_ = environment.path;
         }
 
         const std::string presetPreview = environment.path.empty()
             ? std::string("(Procedural sky)")
-            : environment.path.filename().string();
+            : io::pathUtf8(environment.path.filename());
         if (ImGui::BeginCombo("HDRI preset", presetPreview.c_str())) {
             if (ImGui::Selectable("(Procedural sky)", environment.path.empty())) {
                 clearEnvironmentPath();
@@ -4413,11 +4411,8 @@ void EditorApplication::drawEnvironmentControls()
         }
 
         ImGui::PushItemWidth(-1.0f);
-        const bool submittedPath = ImGui::InputTextWithHint(
-            "##HDRIPathInput",
-            "Drop or enter .exr / .hdr path...",
-            environmentPathBuffer_,
-            sizeof(environmentPathBuffer_),
+        const bool submittedPath = inputUtf8Text(
+            "##HDRIPathInput", environmentPathBuffer_, "Drop or enter .exr / .hdr path...",
             ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::PopItemWidth();
         if (submittedPath) {
@@ -4425,7 +4420,7 @@ void EditorApplication::drawEnvironmentControls()
             if (entered.empty()) {
                 clearEnvironmentPath();
             } else {
-                setEnvironmentPath(std::filesystem::path(entered));
+                setEnvironmentPath(io::pathFromUtf8(entered));
             }
             ImGui::PopID();
             return;
@@ -4441,7 +4436,7 @@ void EditorApplication::drawEnvironmentControls()
             if (entered.empty()) {
                 clearEnvironmentPath();
             } else {
-                setEnvironmentPath(std::filesystem::path(entered));
+                setEnvironmentPath(io::pathFromUtf8(entered));
             }
             ImGui::PopID();
             return;

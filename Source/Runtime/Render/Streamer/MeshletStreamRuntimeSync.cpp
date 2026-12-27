@@ -1,4 +1,5 @@
 #include "Runtime/Render/Streamer/MeshletStreamRuntimeInternal.h"
+#include "Runtime/IO/Utf8Path.h"
 
 namespace metallic::render {
 
@@ -608,7 +609,7 @@ SceneStreamingProfile MeshletStreamRuntime::profilingStats() const
 {
     const auto stats = residency_.stats(false);
     SceneStreamingProfile result;
-    result.assetPath = asset_.path().generic_string();
+    result.assetPath = io::pathUtf8(asset_.path());
     if (tessellation_) { result.tessellationIdentity = tessellation_->diagnosticIdentity(); }
     result.generation = debugGeneration_;
     result.frameIndex = frameIndex_;

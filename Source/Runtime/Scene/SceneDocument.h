@@ -6,6 +6,7 @@
 #include "Runtime/Scene/TerrainHeightField.h"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <map>
@@ -48,7 +49,13 @@ public:
     bool loadStreamMetadata(const std::filesystem::path& path,
         const SceneLoadProgressCallback& progressCallback = {});
     void clear();
-    bool save(std::string& message);
+    enum class SaveMode { CheckDisk, ReplaceConflictingVersion };
+    bool save(std::string& message, SaveMode mode = SaveMode::CheckDisk, bool* wroteFile = nullptr);
+    bool saveCopy(const std::filesystem::path& path, std::string& message) const;
+    bool hasSaveConflict() const { return saveConflict_.has_value(); }
+    const std::string& saveConflictDescription() const { return saveConflict_->description; }
+    void cancelSaveConflict() { saveConflict_.reset(); }
+    const std::optional<std::string>& savedDocumentText() const { return savedDocumentText_; }
     bool revert(std::string& message);
     bool setObjectLocalMatrix(SceneEntity object, const float4x4& localMatrix);
     bool setObjectWorldMatrix(SceneEntity object, const float4x4& worldMatrix);
@@ -120,6 +127,7 @@ private:
         const std::filesystem::path& path,
         const SceneLoadProgressCallback& progressCallback,
         bool deferMeshletBuild, bool streamMetadata);
+    bool serializeDocument(const std::filesystem::path& path, std::string& contents, std::string& message) const;
     bool applySidecar(const std::filesystem::path& path);
     bool loadTerrain(const std::filesystem::path& heightField, std::array<std::string, 2> prototypes,
         std::vector<TerrainPlacement> placements);
@@ -130,6 +138,12 @@ private:
 
     std::filesystem::path sourcePath_;
     std::filesystem::path documentPath_;
+    std::optional<std::string> savedDocumentText_;
+    struct SaveConflict {
+        std::optional<std::string> diskText;
+        std::string description;
+    };
+    std::optional<SaveConflict> saveConflict_;
     std::filesystem::path heightFieldPath_;
     std::optional<TerrainHeightField> heightField_;
     float terrainCameraClearance_ = 0.0f;

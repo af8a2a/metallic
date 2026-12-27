@@ -1,4 +1,5 @@
 #include "Runtime/Scene/SceneDocument.h"
+#include "Runtime/IO/DocumentFile.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Material/MaterialAssetFields.h"
@@ -7,7 +8,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
-#include <fstream>
+#include <format>
 #include <limits>
 #include <string_view>
 #include <system_error>
@@ -15,13 +16,6 @@
 #include <utility>
 
 #include <json.hpp>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-#endif
 
 namespace metallic::scene {
 namespace {
@@ -975,12 +969,10 @@ bool parseWeather(const nlohmann::json& value, environment::WeatherState& weathe
 
 bool isSceneDocumentPath(const std::filesystem::path& path)
 {
-    const std::string filename = path.filename().string();
-    return filename.size() >= kSceneDocumentSuffix.size() &&
-        filename.compare(
-            filename.size() - kSceneDocumentSuffix.size(),
-            kSceneDocumentSuffix.size(),
-            kSceneDocumentSuffix) == 0;
+    auto filename = io::pathUtf8(path.filename());
+    std::transform(filename.begin(), filename.end(), filename.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return filename.ends_with(kSceneDocumentSuffix);
 }
 
 void appendWarning(std::string& destination, std::string message)
@@ -1041,7 +1033,7 @@ bool parseIESLightSettings(const nlohmann::json& value, const std::filesystem::p
         reason = "useIESIntensity must be a boolean.";
         return false;
     }
-    const auto path = normalizedPath(directory / std::filesystem::path(std::u8string(uri.begin(), uri.end())));
+    const auto path = normalizedPath(directory / io::pathFromUtf8(uri));
     auto& loaded = profiles[path];
     if (!loaded) {
         loaded = loadIESProfile(path, reason);
@@ -1077,7 +1069,7 @@ std::optional<RealtimeGISettings> parseRealtimeGI(const nlohmann::json& value,
         }
         paths.reserve(entries->size());
         for (const auto& entry : *entries) {
-            paths.push_back(normalizedPath(documentDirectory / entry.get_ref<const std::string&>()));
+            paths.push_back(normalizedPath(documentDirectory / io::pathFromUtf8(entry.get_ref<const std::string&>())));
         }
         return true;
     };
@@ -1123,7 +1115,7 @@ nlohmann::json serializeRealtimeGI(const RealtimeGISettings& settings, const std
         for (const auto& path : paths) {
             std::error_code error;
             const auto relative = std::filesystem::relative(path, documentDirectory, error);
-            value.push_back((error || relative.empty() ? path : relative).generic_string());
+            value.push_back(io::pathUtf8(error || relative.empty() ? path : relative));
         }
         return value;
     };
@@ -1138,79 +1130,22 @@ nlohmann::json serializeRealtimeGI(const RealtimeGISettings& settings, const std
     return value;
 }
 
-bool writeAtomically(
-    const std::filesystem::path& path,
-    const std::string& contents,
-    std::string& message)
+bool parseSceneDocumentHeader(const std::filesystem::path& path, const std::string& contents,
+    nlohmann::json& document, int& version, std::string& error)
 {
-    const std::filesystem::path temporaryPath = path.string() + ".tmp";
-    {
-        std::ofstream stream(temporaryPath, std::ios::binary | std::ios::trunc);
-        if (!stream) {
-            message = "Failed to open temporary scene document: " + temporaryPath.string();
-            return false;
-        }
-        stream.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-        stream.flush();
-        if (!stream) {
-            message = "Failed to write temporary scene document: " + temporaryPath.string();
-            return false;
-        }
-    }
-
-#if defined(_WIN32)
-    if (MoveFileExW(
-            temporaryPath.wstring().c_str(),
-            path.wstring().c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
-        message = "Failed to replace scene document: " + path.string();
-        std::error_code cleanupError;
-        std::filesystem::remove(temporaryPath, cleanupError);
-        return false;
-    }
-#else
-    std::error_code renameError;
-    std::filesystem::rename(temporaryPath, path, renameError);
-    if (renameError) {
-        message = "Failed to replace scene document: " + renameError.message();
-        std::error_code cleanupError;
-        std::filesystem::remove(temporaryPath, cleanupError);
-        return false;
-    }
-#endif
-    return true;
-}
-
-bool readJsonFile(
-    const std::filesystem::path& path,
-    nlohmann::json& json,
-    std::string& error)
-{
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream) {
-        error = "Failed to open scene document: " + path.string();
-        return false;
-    }
     try {
-        stream >> json;
+        document = nlohmann::json::parse(contents);
     } catch (const std::exception& exception) {
         error = "Failed to parse scene document: " + std::string(exception.what());
         return false;
     }
-    return true;
-}
-
-bool readSceneDocumentHeader(const std::filesystem::path& path, nlohmann::json& document, int& version,
-    std::string& error)
-{
-    if (!readJsonFile(path, document, error)) { return false; }
     if (!document.contains("version") || !document["version"].is_number_integer()) {
         error = "Scene document has no integer version field.";
         return false;
     }
     version = document.value("version", 0);
     if (version < kOldestSceneDocumentVersion || version > kSceneDocumentVersion) {
-        error = "Unsupported scene document version in " + path.string();
+        error = "Unsupported scene document version in " + io::pathUtf8(path);
         return false;
     }
     return true;
@@ -1224,7 +1159,7 @@ bool readSingleSceneSource(const nlohmann::json& document, const std::filesystem
         error = "Scene document has no string source field.";
         return false;
     }
-    sourcePath = source->get<std::string>();
+    sourcePath = io::pathFromUtf8(source->get_ref<const std::string&>());
     if (sourcePath.is_relative()) { sourcePath = path.parent_path() / sourcePath; }
     return true;
 }
@@ -1339,7 +1274,7 @@ bool loadDecals(Scene& scene, const nlohmann::json& values, const std::filesyste
             if (!value.contains(key)) { return true; }
             const auto& binding = value[key];
             if (!binding.is_string()) { return readInteger(binding, index); }
-            const std::filesystem::path asset = binding.get<std::string>();
+            const auto asset = io::pathFromUtf8(binding.get_ref<const std::string&>());
             if (asset.empty()) { return false; }
             file = directory / asset;
             return true;
@@ -1364,11 +1299,11 @@ nlohmann::json serializeDecals(const Scene& scene, const std::filesystem::path& 
         const auto writeTexture = [&](const char* key, int32_t index) {
             if (index < 0) { return; }
             const auto image = scene.textures()[index].imageIndex;
-            const std::filesystem::path file = scene.images()[image].uri;
+            const auto file = io::pathFromUtf8(scene.images()[image].uri);
             if (file.is_absolute()) {
                 std::error_code error;
                 const auto relative = std::filesystem::relative(file, directory, error);
-                value[key] = (error || relative.empty() ? file : relative).generic_string();
+                value[key] = io::pathUtf8(error || relative.empty() ? file : relative);
             } else {
                 value[key] = index;
             }
@@ -1391,7 +1326,7 @@ bool loadShellFurs(Scene& scene, const nlohmann::json& values, const std::filesy
             dst.clear();
             return true;
         }
-        std::filesystem::path rawPath(text);
+        auto rawPath = io::pathFromUtf8(text);
         if (rawPath.is_relative()) {
             std::error_code ec;
             const auto docRelative = (directory / rawPath).lexically_normal();
@@ -1534,7 +1469,7 @@ nlohmann::json serializeShellFurs(const Scene& scene, const std::filesystem::pat
                 serialized = relative;
             }
         }
-        return serialized.generic_string();
+        return io::pathUtf8(serialized);
     };
     for (const auto& fur : scene.shellFurInstances()) {
         nlohmann::json value = {
@@ -1615,7 +1550,7 @@ bool loadGrooms(Scene& scene, const nlohmann::json& values, const std::filesyste
             value["assetPath"].get_ref<const std::string&>().empty()) {
             return false;
         }
-        std::filesystem::path rawPath(value["assetPath"].get<std::string>());
+        auto rawPath = io::pathFromUtf8(value["assetPath"].get_ref<const std::string&>());
         if (rawPath.is_relative()) {
             std::error_code ec;
             const auto docRelative = (directory / rawPath).lexically_normal();
@@ -1676,7 +1611,7 @@ nlohmann::json serializeGrooms(const Scene& scene, const std::filesystem::path& 
         }
         nlohmann::json value = {
             {"id", groom.id},
-            {"assetPath", serializedPath.generic_string()},
+            {"assetPath", io::pathUtf8(serializedPath)},
             {"localTransform", serializeMatrix(groom.localTransform)},
             {"attachedRenderNode", groom.attachedRenderNode},
             {"lodBias", groom.lodBias},
@@ -1733,7 +1668,7 @@ bool parseCompositeSources(
             error = "Scene document contains duplicate source id '" + source.id + "'.";
             return false;
         }
-        source.path = value["path"].get<std::string>();
+        source.path = io::pathFromUtf8(value["path"].get_ref<const std::string&>());
         if (source.path.is_relative()) {
             source.path = documentPath.parent_path() / source.path;
         }
@@ -1834,8 +1769,9 @@ nlohmann::json serializeImportedSource(const ImportedLightBinding& binding, bool
 std::filesystem::path SceneDocument::sidecarPathForSource(
     const std::filesystem::path& sourcePath)
 {
-    return sourcePath.parent_path() /
-        (sourcePath.stem().string() + std::string(kSceneDocumentSuffix));
+    auto path = sourcePath;
+    path.replace_extension(kSceneDocumentSuffix);
+    return path;
 }
 
 SceneDocument::StreamGeometrySource SceneDocument::streamGeometrySource(const std::filesystem::path& path)
@@ -1853,7 +1789,9 @@ SceneDocument::StreamGeometrySource SceneDocument::streamGeometrySource(const st
     int version = 0;
     std::string error;
     std::filesystem::path sourcePath;
-    if (!readSceneDocumentHeader(path, document, version, error) || version == kSceneDocumentVersion ||
+    io::DocumentText contents;
+    if (!io::readDocument(path, contents, error) || !contents ||
+        !parseSceneDocumentHeader(path, *contents, document, version, error) || version == kSceneDocumentVersion ||
         !readSingleSceneSource(document, path, sourcePath, error)) {
         return {};
     }
@@ -1930,8 +1868,9 @@ bool SceneDocument::loadInternalInPlace(
         nlohmann::json document;
         std::string error;
         int version = 0;
-        if (!readSceneDocumentHeader(path, document, version, error)) {
-            documentWarning_ = std::move(error);
+        if (!io::readDocument(path, savedDocumentText_, error) || !savedDocumentText_ ||
+            !parseSceneDocumentHeader(path, *savedDocumentText_, document, version, error)) {
+            documentWarning_ = error.empty() ? "Scene document not found: " + io::pathUtf8(path) : std::move(error);
             return false;
         }
         if (version == kSceneDocumentVersion) {
@@ -2000,9 +1939,12 @@ bool SceneDocument::loadInternalInPlace(
     compositionDocument_ = compositionDocument;
     importedMaterials_ = materials();
 
-    std::error_code existsError;
-    if (std::filesystem::exists(documentPath_, existsError) &&
-        !applySidecar(documentPath_)) {
+    // A directly opened document was already read to locate its sources.
+    // Apply that exact snapshot even if a DCC publishes a newer one during import.
+    std::string readError;
+    if ((documentPath.empty() && !io::readDocument(documentPath_, savedDocumentText_, readError)) ||
+        (savedDocumentText_ && !applySidecar(documentPath_))) {
+        if (!readError.empty()) { documentWarning_ = std::move(readError); }
         Scene::clear();
         decalPresentations_.clear();
         worldItemPresentations_.clear();
@@ -2018,7 +1960,7 @@ bool SceneDocument::loadInternalInPlace(
             .fraction = 0.99f,
             .completedUnits = 1,
             .totalUnits = 1,
-            .currentItem = documentPath_.string(),
+            .currentItem = io::pathUtf8(documentPath_),
         })) {
         Scene::clear();
         decalPresentations_.clear();
@@ -2037,7 +1979,7 @@ bool SceneDocument::loadInternalInPlace(
             .fraction = 1.0f,
             .completedUnits = 1,
             .totalUnits = 1,
-            .currentItem = sourcePath_.string(),
+            .currentItem = io::pathUtf8(sourcePath_),
         });
     }
     return true;
@@ -2048,6 +1990,8 @@ void SceneDocument::clear()
     Scene::clear();
     sourcePath_.clear();
     documentPath_.clear();
+    savedDocumentText_.reset();
+    saveConflict_.reset();
     heightFieldPath_.clear();
     heightField_.reset();
     terrainCameraClearance_ = 0.0f;
@@ -2644,7 +2588,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
     std::optional<PunctualLight> legacySun;
     std::string error;
     int version = 0;
-    if (!readSceneDocumentHeader(path, document, version, error)) {
+    if (!parseSceneDocumentHeader(path, *savedDocumentText_, document, version, error)) {
         documentWarning_ = std::move(error);
         return false;
     }
@@ -2978,7 +2922,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                         environment_.rotationDegrees = 0.0f;
                     }
                     if (environment.contains("path")) {
-                        environment_.path = environment["path"].get<std::string>();
+                        environment_.path = io::pathFromUtf8(environment["path"].get_ref<const std::string&>());
                         if (!environment_.path.empty() && environment_.path.is_relative()) {
                             environment_.path = path.parent_path() / environment_.path;
                         }
@@ -3229,7 +3173,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
                         appendWarning(documentWarning_, "Skipped invalid materialAsset binding.");
                         continue;
                     }
-                    auto root = std::filesystem::path(binding["root"].get<std::string>());
+                    auto root = io::pathFromUtf8(binding["root"].get_ref<const std::string&>());
                     if (root.is_relative()) { root = path.parent_path() / root; }
                     // Dry-run resolve and lower into a scratch material so malformed local overrides
                     // are rejected against the true asset baseline before setMaterialAsset mutates state.
@@ -3383,7 +3327,7 @@ bool SceneDocument::applySidecar(const std::filesystem::path& path)
             documentWarning_ = "Invalid terrain placement IDs, kinds, or world XZ anchors.";
             return false;
         }
-        const auto heightPath = path.parent_path() / terrain->at("heightField").get<std::string>();
+        const auto heightPath = path.parent_path() / io::pathFromUtf8(terrain->at("heightField").get_ref<const std::string&>());
         if (!loadTerrain(heightPath, std::move(prototypes), std::move(placements))) {
             return false;
         }
@@ -3439,7 +3383,8 @@ bool SceneDocument::loadTerrain(const std::filesystem::path& heightField, std::a
     return true;
 }
 
-bool SceneDocument::save(std::string& message)
+bool SceneDocument::serializeDocument(
+    const std::filesystem::path& target, std::string& contents, std::string& message) const try
 {
     message.clear();
     if (!valid() || sourcePath_.empty() || documentPath_.empty()) {
@@ -3542,7 +3487,7 @@ bool SceneDocument::save(std::string& message)
         std::error_code environmentRelativeError;
         const std::filesystem::path relativeEnvironment = std::filesystem::relative(
             serializedEnvironmentPath,
-            documentPath_.parent_path(),
+            target.parent_path(),
             environmentRelativeError);
         if (!environmentRelativeError && !relativeEnvironment.empty()) {
             serializedEnvironmentPath = relativeEnvironment;
@@ -3556,14 +3501,14 @@ bool SceneDocument::save(std::string& message)
             std::error_code relativeError;
             std::filesystem::path serializedPath = std::filesystem::relative(
                 source.path,
-                documentPath_.parent_path(),
+                target.parent_path(),
                 relativeError);
             if (relativeError || serializedPath.empty()) {
                 serializedPath = source.path;
             }
             serializedSources.push_back(nlohmann::json{
                 {"id", source.id},
-                {"path", serializedPath.generic_string()},
+                {"path", io::pathUtf8(serializedPath)},
                 {"mountMatrix", serializeMatrix(source.mountMatrix)},
                 {"enabled", source.enabled},
             });
@@ -3574,13 +3519,13 @@ bool SceneDocument::save(std::string& message)
         std::error_code relativeError;
         std::filesystem::path relativeSource = std::filesystem::relative(
             sourcePath_,
-            documentPath_.parent_path(),
+            target.parent_path(),
             relativeError);
         if (relativeError || relativeSource.empty()) {
             relativeSource = sourcePath_;
         }
         document["version"] = kSingleSourceSceneDocumentVersion;
-        document["source"] = relativeSource.generic_string();
+        document["source"] = io::pathUtf8(relativeSource);
         document["sceneIndex"] = sceneIndex();
     }
     document["nodes"] = std::move(nodeOverrides);
@@ -3617,9 +3562,9 @@ bool SceneDocument::save(std::string& message)
                 if (saved["properties"].contains(name) && saved["properties"][name] == value) { saved["properties"].erase(name); }
             }
             std::error_code relativeError;
-            auto root = std::filesystem::relative(binding->second.root, documentPath_.parent_path(), relativeError);
+            auto root = std::filesystem::relative(binding->second.root, target.parent_path(), relativeError);
             if (relativeError || root.empty()) { root = binding->second.root; }
-            saved["materialAsset"] = {{"uri", binding->second.uri}, {"root", root.generic_string()}};
+            saved["materialAsset"] = {{"uri", binding->second.uri}, {"root", io::pathUtf8(root)}};
         }
     }
     document["materials"] = std::move(materialOverrides);
@@ -3642,9 +3587,8 @@ bool SceneDocument::save(std::string& message)
         if (light.iesProfile) {
             const auto& path = light.iesProfile->sourcePath;
             std::error_code error;
-            const auto relative = std::filesystem::relative(path, documentPath_.parent_path(), error);
-            const auto uri = (error || relative.empty() ? path : relative).generic_u8string();
-            value["iesProfile"] = std::string(reinterpret_cast<const char*>(uri.data()), uri.size());
+            const auto relative = std::filesystem::relative(path, target.parent_path(), error);
+            value["iesProfile"] = io::pathUtf8(error || relative.empty() ? path : relative);
             if (light.iesRollDegrees != 0.0f) { value["iesRollDegrees"] = light.iesRollDegrees; }
             if (light.useIESIntensity) { value["useIESIntensity"] = true; }
         }
@@ -3689,7 +3633,7 @@ bool SceneDocument::save(std::string& message)
             {"sun", serializeCelestialLight(worldEnvironment_->sun)},
             {"moon", serializeCelestialLight(worldEnvironment_->moon)},
             {"enabled", environment_.enabled},
-            {"path", serializedEnvironmentPath.generic_string()},
+            {"path", io::pathUtf8(serializedEnvironmentPath)},
             {"intensity", environment_.intensity},
             {"rotationDegrees", environment_.rotationDegrees},
             {"visible", environment_.visible},
@@ -3704,7 +3648,7 @@ bool SceneDocument::save(std::string& message)
         document["world"]["environment"]["volumetricFog"] = std::move(value);
     }
     if (!decals().empty()) {
-        auto values = serializeDecals(*this, documentPath_.parent_path());
+        auto values = serializeDecals(*this, target.parent_path());
         for (auto& value : values) {
             const auto presentation = decalPresentations_.find(value["id"].get<uint32_t>());
             if (presentation == decalPresentations_.end()) { continue; }
@@ -3717,21 +3661,21 @@ bool SceneDocument::save(std::string& message)
         document["world"]["decals"] = std::move(values);
     }
     if (!groomInstances().empty()) {
-        document["world"]["grooms"] = serializeGrooms(*this, documentPath_.parent_path());
+        document["world"]["grooms"] = serializeGrooms(*this, target.parent_path());
     }
     if (!shellFurInstances().empty()) {
-        document["world"]["shellFurs"] = serializeShellFurs(*this, documentPath_.parent_path());
+        document["world"]["shellFurs"] = serializeShellFurs(*this, target.parent_path());
     }
     if (environment_.hasExplicitSourceColorSpace()) {
         document["world"]["environment"]["colorSpace"] = render::colorSpaceName(environment_.sourceColorSpace);
     }
     if (realtimeGI_) {
-        document["world"]["realtimeGI"] = serializeRealtimeGI(*realtimeGI_, documentPath_.parent_path());
+        document["world"]["realtimeGI"] = serializeRealtimeGI(*realtimeGI_, target.parent_path());
     }
     if (heightField_) {
         std::error_code relativeError;
-        const auto relativeHeightPath = std::filesystem::relative(heightFieldPath_, documentPath_.parent_path(), relativeError);
-        document["terrain"]["heightField"] = (relativeError || relativeHeightPath.empty() ? heightFieldPath_ : relativeHeightPath).generic_string();
+        const auto relativeHeightPath = std::filesystem::relative(heightFieldPath_, target.parent_path(), relativeError);
+        document["terrain"]["heightField"] = io::pathUtf8(relativeError || relativeHeightPath.empty() ? heightFieldPath_ : relativeHeightPath);
         if (terrainCameraClearance_ > 0.0f) { document["terrain"]["cameraClearance"] = terrainCameraClearance_; }
     }
     if (supportsTerrainPlacement()) {
@@ -3746,14 +3690,92 @@ bool SceneDocument::save(std::string& message)
         }
         document["terrainPlacements"] = std::move(placements);
     }
-    if (!writeAtomically(documentPath_, document.dump(2) + '\n', message)) {
+    contents = document.dump(2) + '\n';
+    return true;
+} catch (const std::exception& e) {
+    message = "Cannot serialize scene document " + io::pathUtf8(target) + ": " + e.what();
+    return false;
+}
+
+// Summarize the two snapshots used by the failed conditional write. Never
+// re-open the path to describe a different revision or parse it each UI frame.
+static std::string describeDiskChange(const io::DocumentText& expected, const io::DocumentText& disk)
+{
+    if (!disk) { return "The scene file was deleted."; }
+    using Json = nlohmann::json;
+    const auto current = Json::parse(*disk, nullptr, false);
+    if (current.is_discarded()) { return "The disk version is not valid JSON."; }
+    if (!expected) { return "Another writer created a scene file here."; }
+    const auto previous = Json::parse(*expected, nullptr, false);
+    if (previous.is_discarded()) { return "The previously invalid JSON has changed."; }
+    const auto changes = Json::diff(previous, current);
+    if (changes.empty()) { return "File contents changed, with no change to the parsed JSON."; }
+    std::string summary = "Changes on disk (" + std::to_string(changes.size()) + ")";
+    for (size_t i = 0; i < std::min<size_t>(changes.size(), 3); ++i) {
+        const auto& change = changes[i];
+        summary += "\n" + change.at("op").get<std::string>() + " " + change.at("path").get<std::string>();
+        const auto value = change.find("value");
+        if (value != change.end() && value->is_number_float()) {
+            summary += std::format(" = {:.7g}", value->get<double>());
+        } else if (value != change.end() && (value->is_number_integer() || value->is_boolean())) {
+            summary += " = " + value->dump();
+        }
+    }
+    if (changes.size() > 3) { summary += "\n..."; }
+    return summary;
+}
+
+bool SceneDocument::save(std::string& message, SaveMode mode, bool* wroteFile)
+{
+    if (wroteFile) { *wroteFile = false; }
+    if (mode == SaveMode::ReplaceConflictingVersion && !saveConflict_) {
+        message = "No conflicting scene version to replace.";
         return false;
     }
+    std::string contents;
+    if (!serializeDocument(documentPath_, contents, message)) { return false; }
+
+    // A confirmation applies only to the version shown to the user. A third
+    // writer between the prompt and the click must prompt again.
+    const auto& expected = mode == SaveMode::ReplaceConflictingVersion
+        ? saveConflict_->diskText : savedDocumentText_;
+    SaveConflict conflict;
+    const auto result = io::writeDocument(documentPath_, contents, message, &expected, &conflict.diskText);
+    if (result == io::DocumentWrite::Conflict) {
+        conflict.description = describeDiskChange(expected, conflict.diskText);
+        saveConflict_ = std::move(conflict);
+        if (mode == SaveMode::ReplaceConflictingVersion) {
+            message = "The disk version changed again. Review it before replacing it.";
+        }
+    }
+    if (result != io::DocumentWrite::Saved) { return false; }
+
+    if (wroteFile) { *wroteFile = !expected || *expected != contents; }
+    saveConflict_.reset();
+    savedDocumentText_ = std::move(contents);
     sidecarLoaded_ = true;
     hasEnvironmentSettings_ = true;
-    compositionDocument_ = compositionDocument;
+    compositionDocument_ = compositionDocument_ || sources().size() > 1u;
     dirty_ = false;
-    message = "Saved scene document: " + documentPath_.string();
+    message = "Saved scene document: " + io::pathUtf8(documentPath_);
+    return true;
+}
+
+bool SceneDocument::saveCopy(const std::filesystem::path& path, std::string& message) const
+{
+    if (normalizedPath(path) == documentPath_) {
+        message = "Choose a different filename to keep the original scene.";
+        return false;
+    }
+    if (!isSceneDocumentPath(path)) {
+        message = "A scene copy requires a .metallic_scene.json filename.";
+        return false;
+    }
+    std::string contents;
+    if (!serializeDocument(path, contents, message)) { return false; }
+    const io::DocumentText missing;
+    if (io::writeDocument(path, contents, message, &missing) != io::DocumentWrite::Saved) { return false; }
+    message = "Saved scene copy: " + io::pathUtf8(path);
     return true;
 }
 
@@ -3761,7 +3783,12 @@ bool SceneDocument::revert(std::string& message)
 {
     std::error_code existsError;
     const bool documentExists = !documentPath_.empty() &&
-        std::filesystem::exists(documentPath_, existsError) && !existsError;
+        std::filesystem::exists(documentPath_, existsError);
+    if (existsError) {
+        message = "Cannot check scene document " + io::pathUtf8(documentPath_) +
+            " (error " + std::to_string(existsError.value()) + ")";
+        return false;
+    }
     const std::filesystem::path path = documentExists ? documentPath_ : sourcePath_;
     if (path.empty()) {
         message = "Scene document has no source to reload.";
@@ -3776,7 +3803,7 @@ bool SceneDocument::revert(std::string& message)
         return false;
     }
     *this = std::move(reverted);
-    message = "Reloaded scene document: " + path.string();
+    message = "Reloaded scene document: " + io::pathUtf8(path);
     return true;
 }
 

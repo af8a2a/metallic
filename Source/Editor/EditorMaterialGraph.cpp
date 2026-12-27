@@ -1,14 +1,12 @@
 #include "Editor/EditorMaterialGraph.h"
 #include "Editor/EditorApplication.h"
+#include "Runtime/IO/DocumentFile.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "imgui.h"
 #include "imnodes.h"
 #include <algorithm>
 #include <fstream>
 #include <cmath>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace metallic {
 namespace {
@@ -64,18 +62,10 @@ void combo(const char* label, Json& value, std::initializer_list<const char*> op
 }
 void writeFile(const std::filesystem::path& path, const std::string& contents)
 {
-    if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
-    auto temporary = path; temporary += ".tmp";
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file << contents; file.close();
-    if (!file) { throw std::runtime_error("Cannot write " + path.string()); }
-#ifdef _WIN32
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        throw std::runtime_error("Cannot replace " + path.string());
+    std::string error;
+    if (io::writeDocument(path, contents, error) != io::DocumentWrite::Saved) {
+        throw std::runtime_error(error);
     }
-#else
-    std::filesystem::rename(temporary, path);
-#endif
 }
 } // namespace
 
@@ -305,13 +295,13 @@ bool EditorMaterialGraph::load(const std::filesystem::path& path)
     try {
         std::ifstream file(path, std::ios::binary);
         if (!file || std::filesystem::file_size(path) > 262144) { throw std::runtime_error("Cannot read graph (256 KiB limit)"); }
-        return loadFromJson(Json::parse(file), path.string());
+        return loadFromJson(Json::parse(file), io::pathUtf8(path));
     } catch (const std::exception& error) { status_ = error.what(); return false; }
 }
 
 bool EditorMaterialGraph::save(const std::filesystem::path& path)
 {
-    try { writeFile(path, graph_.dump(2)); dirty_ = false; status_ = "Saved " + path.string(); return true; }
+    try { writeFile(path, graph_.dump(2)); dirty_ = false; status_ = "Saved " + io::pathUtf8(path); return true; }
     catch (const std::exception& error) { status_ = error.what(); return false; }
 }
 
@@ -320,14 +310,14 @@ bool EditorMaterialGraph::exportAssets(const std::filesystem::path& definitionPa
     if (!compile()) { return false; }
     try {
         material::MaterialInstance instance;
-        instance.definition = "asset://" + definitionPath.filename().generic_string();
+        instance.definition = "asset://" + io::pathUtf8(definitionPath.filename());
         auto instancePath = definitionPath; instancePath.replace_extension(".material");
         auto reflectionPath = definitionPath; reflectionPath.replace_extension(".reflection.json");
         writeFile(definitionPath, material::serializeMaterialDefinition(compiled_.definition));
         writeFile(instancePath, material::serializeMaterialInstance(instance));
         writeFile(reflectionPath, compiled_.reflection.dump(2));
         if (textMode_) { auto sourcePath = definitionPath; sourcePath.replace_extension(".material.slang"); writeFile(sourcePath,source_.data()); }
-        status_ = "Exported definition, instance and reflection: " + definitionPath.string(); return true;
+        status_ = "Exported definition, instance and reflection: " + io::pathUtf8(definitionPath); return true;
     } catch (const std::exception& error) { status_ = error.what(); return false; }
 }
 
@@ -589,9 +579,9 @@ bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGr
     if (!ImGui::Begin("Material Graph", &open)) { ImGui::End(); return false; }
     bool apply = false;
     ImGui::InputText("Graph path", path_.data(),path_.size());
-    if (ImGui::Button("Save graph")) { save(path_.data()); }
+    if (ImGui::Button("Save graph")) { save(io::pathFromUtf8(path_.data())); }
     ImGui::SameLine();
-    if (ImGui::Button("Load graph")) { if (dirty_) { ImGui::OpenPopup("Replace unsaved graph?"); } else { load(path_.data()); } }
+    if (ImGui::Button("Load graph")) { if (dirty_) { ImGui::OpenPopup("Replace unsaved graph?"); } else { load(io::pathFromUtf8(path_.data())); } }
     ImGui::SameLine();
     ImGui::BeginDisabled(targetGraphSource.empty());
     if (ImGui::Button("Load from material")) {
@@ -602,12 +592,12 @@ bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGr
     ImGui::EndDisabled();
     if (ImGui::BeginPopupModal("Replace unsaved graph?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted("The current graph has unsaved changes.");
-        if (ImGui::Button("Load and replace")) { load(path_.data()); ImGui::CloseCurrentPopup(); }
+        if (ImGui::Button("Load and replace")) { load(io::pathFromUtf8(path_.data())); ImGui::CloseCurrentPopup(); }
         ImGui::SameLine(); if (ImGui::Button("Cancel")) { ImGui::CloseCurrentPopup(); }
         ImGui::EndPopup();
     }
     ImGui::SameLine();
-    if (ImGui::Button("Export assets")) { auto path=std::filesystem::path(path_.data()); path.replace_extension(".materialdef"); exportAssets(path); }
+    if (ImGui::Button("Export assets")) { auto path=io::pathFromUtf8(path_.data()); path.replace_extension(".materialdef"); exportAssets(path); }
     ImGui::SameLine(); if (ImGui::Button("Compile")) { compile(); }
     ImGui::SameLine(); ImGui::BeginDisabled(targetName == nullptr);
     const char* applyLabel = targetCount > 1
@@ -619,21 +609,21 @@ bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGr
     ImGui::Checkbox("Slang SDK expression profile", &textMode_);
     if (textMode_) {
         ImGui::TextWrapped("Read-only subset: let, float4, Material and SDK functions. No arbitrary Slang modules. Parameter defaults come from graph Parameter nodes.");
-        auto sourcePath=std::filesystem::path(path_.data()); sourcePath.replace_extension(".material.slang");
+        auto sourcePath=io::pathFromUtf8(path_.data()); sourcePath.replace_extension(".material.slang");
         if (ImGui::Button("Save SDK source")) {
-            try { writeFile(sourcePath,source_.data()); status_="Saved "+sourcePath.string(); }
+            try { writeFile(sourcePath,source_.data()); status_="Saved "+io::pathUtf8(sourcePath); }
             catch (const std::exception& error) { status_=error.what(); }
         }
         ImGui::SameLine();
         if (ImGui::Button("Load SDK source")) { ImGui::OpenPopup("Replace SDK source?"); }
         if (ImGui::BeginPopupModal("Replace SDK source?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextWrapped("Replace the text buffer with %s?",sourcePath.string().c_str());
+            ImGui::TextWrapped("Replace the text buffer with %s?",io::pathUtf8(sourcePath).c_str());
             if (ImGui::Button("Load source")) {
                 try {
                     std::ifstream file(sourcePath,std::ios::binary);
                     if (!file || std::filesystem::file_size(sourcePath)>source_.size()-1) { throw std::runtime_error("Cannot read SDK source (16 KiB limit)"); }
                     const std::string source{std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};
-                    source_.fill(0); std::copy(source.begin(),source.end(),source_.begin()); status_="Loaded "+sourcePath.string();
+                    source_.fill(0); std::copy(source.begin(),source.end(),source_.begin()); status_="Loaded "+io::pathUtf8(sourcePath);
                 } catch (const std::exception& error) { status_=error.what(); }
                 ImGui::CloseCurrentPopup();
             }

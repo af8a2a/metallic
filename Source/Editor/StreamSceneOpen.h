@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/RenderGraph/RenderGraphNode.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 #include "Runtime/Scene/SceneDocument.h"
@@ -25,7 +26,7 @@ inline scene::SceneLoadOptions streamSceneLoadOptions(const render::RenderGraph&
         const auto geometrySourcePath = scene::SceneDocument::streamGeometrySource(sourcePath).path;
         if (geometrySourcePath.empty()) { break; }
         options.streamAssetPath = scene::meshletStreamAssetPathFor(geometrySourcePath);
-        auto previousSource = std::filesystem::path(properties.value("path", ""));
+        auto previousSource = io::pathFromUtf8(properties.value("path", ""));
         if (previousSource.is_relative()) { previousSource = projectDirectory / previousSource; }
         const auto previousGeometrySource = scene::SceneDocument::streamGeometrySource(previousSource).path;
         std::error_code error;
@@ -34,7 +35,7 @@ inline scene::SceneLoadOptions streamSceneLoadOptions(const render::RenderGraph&
         if (std::filesystem::equivalent(previousGeometrySource, geometrySourcePath, error) && !error) {
             const auto configured = properties.value("streamAssetPath", "");
             if (!configured.empty()) {
-                options.streamAssetPath = configured;
+                options.streamAssetPath = io::pathFromUtf8(configured);
                 if (options.streamAssetPath.is_relative()) {
                     options.streamAssetPath = projectDirectory / options.streamAssetPath;
                 }
@@ -54,8 +55,8 @@ inline bool applyStreamSceneOpen(render::RenderGraph& graph, const std::filesyst
     for (const auto& node : graph.nodes()) {
         if (!isStreamSceneProducer(node)) { continue; }
         auto properties = node.runtimeProperties;
-        properties["path"] = sourcePath.generic_string();
-        properties["streamAssetPath"] = streamAssetPath.generic_string();
+        properties["path"] = io::pathUtf8(sourcePath);
+        properties["streamAssetPath"] = io::pathUtf8(streamAssetPath);
         properties["sceneBinding"] = "world";
         changed = graph.setNodeRuntimeProperties(node.id, std::move(properties)) || changed;
     }

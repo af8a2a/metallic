@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Runtime/IO/DocumentFile.h"
 #include "Runtime/Render/Core/CharacterCameraPresets.h"
 #include "Runtime/Render/Core/StudioLightingPresets.h"
 #include "Runtime/Render/GAPI/RHIResult.h"
@@ -291,6 +292,14 @@ struct CharacterLookDevPreset {
     StudioLightingControls lighting{};
     CharacterCameraControls camera{};
     CharacterDoFControls dof{};
+};
+
+// The editor updates only the preset it loaded or saved. Distinct names can
+// map to the same sanitized filename, even within one editing session.
+struct LookDevPresetRevision {
+    std::filesystem::path path;
+    std::string name;
+    io::DocumentText contents;
 };
 
 struct DiscoveredLookDevPreset {
@@ -931,11 +940,11 @@ inline std::string normalizeLookDevAssetPathForPreset(
     const std::filesystem::path rel = std::filesystem::relative(targetPath, baseRoot, relEc);
     if (!relEc && !rel.empty() && !rel.is_absolute()) {
         const auto firstComp = rel.begin();
-        if (firstComp != rel.end() && firstComp->string() != "..") {
-            return rel.generic_string();
+        if (firstComp != rel.end() && *firstComp != "..") {
+            return io::pathUtf8(rel);
         }
     }
-    return rawPath.lexically_normal().generic_string();
+    return io::pathUtf8(rawPath.lexically_normal());
 }
 
 inline std::filesystem::path resolveLookDevPresetAssetPath(
@@ -945,7 +954,7 @@ inline std::filesystem::path resolveLookDevPresetAssetPath(
     if (storedPath.empty()) {
         return {};
     }
-    std::filesystem::path p(storedPath);
+    auto p = io::pathFromUtf8(storedPath);
     if (p.is_relative()) {
         p = detail::resolveRepoRoot(repoRoot) / p;
     }
@@ -959,7 +968,7 @@ inline std::string sanitizeLookDevPresetFilename(std::string_view presetName)
     out.reserve(stripped.size());
     bool prevUnderscore = false;
     for (const unsigned char ch : stripped) {
-        if (std::isalnum(ch) || ch == '-' || ch == '.') {
+        if (ch >= 0x80u || std::isalnum(ch) || ch == '-' || ch == '.') {
             if (ch == '.' && !out.empty() && out.back() == '.') {
                 continue;
             }
@@ -977,7 +986,9 @@ inline std::string sanitizeLookDevPresetFilename(std::string_view presetName)
         out.pop_back();
     }
     if (out.size() > 96u) {
-        out.resize(96u);
+        size_t end = 96u;
+        while (end > 0u && (static_cast<unsigned char>(out[end]) & 0xc0u) == 0x80u) { --end; }
+        out.resize(end);
         while (!out.empty() && (out.back() == '_' || out.back() == '.')) {
             out.pop_back();
         }
@@ -1008,8 +1019,8 @@ inline std::filesystem::path makeLookDevPresetFilePath(
     const std::filesystem::path& directory,
     std::string_view presetName)
 {
-    return (directory / (sanitizeLookDevPresetFilename(presetName) + std::string(kCharacterLookDevPresetExtension)))
-        .lexically_normal();
+    const auto filename = sanitizeLookDevPresetFilename(presetName) + std::string(kCharacterLookDevPresetExtension);
+    return (directory / io::pathFromUtf8(filename)).lexically_normal();
 }
 
 // ============================================================================
@@ -1017,7 +1028,7 @@ inline std::filesystem::path makeLookDevPresetFilePath(
 // ============================================================================
 inline CharacterGroomLayerRole classifyCharacterGroomLayer(const scene::GroomInstance& inst)
 {
-    const std::string combined = detail::toLowerAsciiCopy(inst.name + " " + inst.assetPath.generic_string());
+    const std::string combined = detail::toLowerAsciiCopy(inst.name + " " + io::pathUtf8(inst.assetPath));
     if (combined.find("eyelash") != std::string::npos || combined.find("lash") != std::string::npos) {
         return CharacterGroomLayerRole::Eyelashes;
     }
@@ -1119,7 +1130,7 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.posePreset = controls.posePreset;
     state.animationClipPath = controls.animationClipPath.empty()
         ? std::string{}
-        : normalizeLookDevAssetPathForPreset(std::filesystem::path(controls.animationClipPath));
+        : normalizeLookDevAssetPathForPreset(io::pathFromUtf8(controls.animationClipPath));
     state.clipPlaying = controls.clipPlaying;
     state.clipLoop = controls.clipLoop;
     state.clipPlaybackSpeed = controls.clipPlaybackSpeed;
@@ -1173,7 +1184,7 @@ inline CharacterLookDevRigState captureCharacterRigPresetState(const CharacterRi
     state.rigLogicEnabled = controls.rigLogicEnabled;
     state.rigLogicDnaPath = controls.rigLogicDnaPath.empty()
         ? std::string{}
-        : normalizeLookDevAssetPathForPreset(std::filesystem::path(controls.rigLogicDnaPath));
+        : normalizeLookDevAssetPathForPreset(io::pathFromUtf8(controls.rigLogicDnaPath));
     state.dynamicWrinklesEnabled = controls.dynamicWrinklesEnabled;
     state.dynamicWrinkleNormalStrength = controls.dynamicWrinkleNormalStrength;
     state.dynamicWrinkleCavityStrength = controls.dynamicWrinkleCavityStrength;
@@ -2393,7 +2404,8 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
 [[nodiscard]] inline Result<> saveCharacterLookDevPresetFile(
     const std::filesystem::path& path,
     const CharacterLookDevPreset& preset,
-    std::string& outError)
+    std::string& outError,
+    LookDevPresetRevision* revision = nullptr)
 {
     outError.clear();
     if (path.empty()) {
@@ -2407,16 +2419,7 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         toSave.savedTimestamp = currentUtcTimestampIso8601();
     }
     if (toSave.name.empty()) {
-        toSave.name = detail::stripPresetExtension(path.filename().string());
-    }
-
-    if (path.has_parent_path() && !path.parent_path().empty()) {
-        std::error_code dirEc;
-        std::filesystem::create_directories(path.parent_path(), dirEc);
-        if (dirEc) {
-            outError = "Failed to create preset directory '" + path.parent_path().string() + "': " + dirEc.message();
-            return makeError(Error::Failure);
-        }
+        toSave.name = detail::stripPresetExtension(io::pathUtf8(path.filename()));
     }
 
     std::string serialized;
@@ -2427,23 +2430,26 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         return makeError(Error::Failure);
     }
 
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        outError = "Failed to open LookDev preset file for writing: " + path.string();
+    const io::DocumentText missing;
+    const bool updating = revision && revision->path == path && revision->name == toSave.name;
+    const auto* expected = updating ? &revision->contents : (revision ? &missing : nullptr);
+    const auto result = io::writeDocument(path, serialized, outError, expected);
+    if (result != io::DocumentWrite::Saved) {
+        if (result == io::DocumentWrite::Conflict) {
+            outError = updating ? "Preset changed on disk. Reload or save under a new name: "
+                                : "Preset already exists. Load it first or choose a new name: ";
+            outError += io::pathUtf8(path);
+        }
         return makeError(Error::Failure);
     }
-    out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-    out.flush();
-    if (!out.good()) {
-        outError = "I/O error while writing LookDev preset file: " + path.string();
-        return makeError(Error::Failure);
-    }
+    if (revision) { *revision = {path, toSave.name, std::move(serialized)}; }
     return {};
 }
 
 [[nodiscard]] inline Result<CharacterLookDevPreset> loadCharacterLookDevPresetFile(
     const std::filesystem::path& path,
-    std::string& outError)
+    std::string& outError,
+    LookDevPresetRevision* revision = nullptr)
 {
     outError.clear();
     if (path.empty()) {
@@ -2451,28 +2457,30 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         return makeError(Error::InvalidArgument);
     }
 
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        outError = "Failed to open LookDev preset file: " + path.string();
+    io::DocumentText contents;
+    if (!io::readDocument(path, contents, outError)) { return makeError(Error::Failure); }
+    if (!contents) {
+        outError = "Failed to open LookDev preset file: " + io::pathUtf8(path);
         return makeError(Error::Failure);
     }
 
     nlohmann::json root;
     try {
-        in >> root;
+        root = nlohmann::json::parse(*contents);
     } catch (const std::exception& e) {
-        outError = "Malformed JSON in LookDev preset '" + path.string() + "': " + e.what();
+        outError = "Malformed JSON in LookDev preset '" + io::pathUtf8(path) + "': " + e.what();
         return makeError(Error::InvalidArgument);
     }
 
     auto parsed = parseCharacterLookDevPresetJson(root, outError);
     if (!parsed) {
-        outError = "Invalid LookDev preset '" + path.string() + "': " + outError;
+        outError = "Invalid LookDev preset '" + io::pathUtf8(path) + "': " + outError;
         return makeError(parsed.error());
     }
     if (parsed->name.empty()) {
-        parsed->name = detail::stripPresetExtension(path.filename().string());
+        parsed->name = detail::stripPresetExtension(io::pathUtf8(path.filename()));
     }
+    if (revision) { *revision = {path, parsed->name, std::move(contents)}; }
     return parsed;
 }
 
@@ -2488,11 +2496,11 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
     std::error_code ec;
     const bool removed = std::filesystem::remove(path, ec);
     if (ec) {
-        outError = "Failed to delete LookDev preset '" + path.string() + "': " + ec.message();
+        outError = "Failed to delete LookDev preset '" + io::pathUtf8(path) + "': " + ec.message();
         return makeError(Error::Failure);
     }
     if (!removed) {
-        outError = "LookDev preset file does not exist: " + path.string();
+        outError = "LookDev preset file does not exist: " + io::pathUtf8(path);
         return makeError(Error::InvalidArgument);
     }
     return {};
@@ -2516,7 +2524,7 @@ inline void applyCharacterRigPresetState(const CharacterLookDevRigState& state, 
         if (!entry.is_regular_file(fileEc) || fileEc) {
             continue;
         }
-        const std::string fname = entry.path().filename().string();
+        const std::string fname = io::pathUtf8(entry.path().filename());
         const std::string fnameLow = detail::toLowerAsciiCopy(fname);
         if (!fnameLow.ends_with(".json")) {
             continue;

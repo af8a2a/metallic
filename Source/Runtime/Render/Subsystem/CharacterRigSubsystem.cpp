@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/Subsystem/CharacterRigSubsystem.h"
 
 #include "Runtime/Render/Core/ShaderRegistry.h"
@@ -7854,7 +7855,7 @@ std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scen
         if (dir.empty() || stem.empty()) {
             return {};
         }
-        std::filesystem::path candidate = dir / (stem + ".mcrig.json");
+        std::filesystem::path candidate = dir / io::pathFromUtf8(stem + ".mcrig.json");
         std::error_code ec;
         if (std::filesystem::is_regular_file(candidate, ec)) {
             return candidate;
@@ -7886,7 +7887,7 @@ std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scen
     if (sceneFile.empty()) {
         return {};
     }
-    const std::string name = sceneFile.filename().string();
+    const std::string name = io::pathUtf8(sceneFile.filename());
     const std::filesystem::path dir = sceneFile.parent_path();
     static constexpr std::string_view kMetallicSceneSuffix = ".metallic_scene.json";
     if (name.size() > kMetallicSceneSuffix.size() && name.ends_with(kMetallicSceneSuffix)) {
@@ -7895,7 +7896,7 @@ std::filesystem::path CharacterRigSubsystem::locateRigManifest(const scene::Scen
             return p;
         }
     }
-    const std::string stem = sceneFile.stem().string();
+    const std::string stem = io::pathUtf8(sceneFile.stem());
     if (auto p = tryDirStemWithSuffixFallback(dir, stem); !p.empty()) {
         return p;
     }
