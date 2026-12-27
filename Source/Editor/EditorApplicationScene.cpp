@@ -572,13 +572,14 @@ bool EditorApplication::applySceneEditValue(
         notifySceneTransformChanged(true);
         return true;
     }
+    const auto validMaterialEdit = [this](const MaterialEditValue& entry) {
+        return entry.materialIndex >= 0 && static_cast<size_t>(entry.materialIndex) < scene_.materials().size() &&
+            materialProgramControls(entry.materialIndex, entry.properties.valueProgram).accepts(entry.properties);
+    };
     if (const auto* batch = std::get_if<MaterialBatchEditValue>(&value)) {
         if (batch->entries.empty()) { return false; }
         for (const auto& entry : batch->entries) {
-            if (entry.materialIndex < 0 ||
-                static_cast<size_t>(entry.materialIndex) >= scene_.materials().size()) {
-                return false;
-            }
+            if (!validMaterialEdit(entry)) { return false; }
         }
         std::vector<MaterialEditValue> rollback;
         rollback.reserve(batch->entries.size());
@@ -601,10 +602,7 @@ bool EditorApplication::applySceneEditValue(
         return true;
     }
     if (const auto* material = std::get_if<MaterialEditValue>(&value)) {
-        if (material->materialIndex < 0 ||
-            static_cast<size_t>(material->materialIndex) >= scene_.materials().size()) {
-            return false;
-        }
+        if (!validMaterialEdit(*material)) { return false; }
         const auto& current = scene_.materials()[material->materialIndex];
         const bool alphaModeChanged = current.alphaMode != material->properties.alphaMode;
         if (scene::materialPropertiesEqual(current, material->properties)) {
@@ -739,6 +737,7 @@ void EditorApplication::redoTransform()
 
 void EditorApplication::resetTransformHistory()
 {
+    inspectorPrograms_.clear();
     terrainPlacementKind_.reset();
     transformCommands_.clear();
     transformCommandCursor_ = 0;

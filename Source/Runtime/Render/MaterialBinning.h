@@ -55,6 +55,9 @@ struct MaterialBinningDesc {
     // Empty selects the retained fixed-five-class baseline.
     std::span<const uint32_t> materialProgramBins;
     uint32_t programBinCount = 0;
+    // Editable scenes select kernels and size scratch for a stable upper bound.
+    // Only programBinCount active slots are exposed to shaders and dispatched.
+    uint32_t programBinCapacity = 0;
     bool trustVisibilityHits = false;
     bool splitVoxelBins = false;
     MaterialBinningMode mode = MaterialBinningMode::Auto;
@@ -65,6 +68,7 @@ struct MaterialBinningResult {
     Buffer* tiles = nullptr; // Tile mode: uint2 {tileIndex, laneMask}; Pixel mode: uint32 packed (x | (y << 16))
     Buffer* arguments = nullptr; // three uint32 dispatch counts per bin
     uint32_t binCount = 0;
+    uint32_t binCapacity = 0;
     bool pixelMode = false;
 };
 

@@ -41,14 +41,7 @@ Result<> RenderGraphExecutor::execute(CommandBuffer& commandBuffer, HistoryResou
 
     // External command buffers now outlive execute(). Guard destructive graph
     // changes and legacy passes using the same completion points as the caller.
-    const scene::Scene* currentScene = impl_->runtimeScene;
-    const std::array<uint64_t, 3> structuralSceneStamp = currentScene != nullptr
-        ? std::array<uint64_t, 3>{currentScene->resourceIdentity(), currentScene->contentRevision(),
-            currentScene->sceneGraph().structuralRevision()}
-        : std::array<uint64_t, 3>{};
-    const std::array<uint64_t, 2> dynamicSceneStamp = currentScene != nullptr
-        ? std::array<uint64_t, 2>{currentScene->transformRevision(), currentScene->visibilityRevision()}
-        : std::array<uint64_t, 2>{};
+    const Impl::SceneStamp stamp(impl_->runtimeScene);
     const bool requiresCompletedFrame = std::any_of(impl_->executionList.begin(), impl_->executionList.end(),
         [](const Impl::CompiledNode& node) { return !node.pass->supportsExternalFrameOverlap(); });
     const bool anyPassRecompilesOnDynamicEdit = std::any_of(impl_->executionList.begin(), impl_->executionList.end(),
@@ -56,8 +49,8 @@ Result<> RenderGraphExecutor::execute(CommandBuffer& commandBuffer, HistoryResou
             return node.sceneDependency.source != RenderGraphSceneSource::None &&
                 node.sceneDependency.recompileOnTransform;
         });
-    const bool sceneRequiresDrain = structuralSceneStamp != impl_->recordedStructuralSceneStamp ||
-        (dynamicSceneStamp != impl_->recordedDynamicSceneStamp && anyPassRecompilesOnDynamicEdit);
+    const bool sceneRequiresDrain = stamp.requiresDrain(impl_->recordedSceneStamp,
+        anyPassRecompilesOnDynamicEdit, false);
     if (requiresCompletedFrame || sceneRequiresDrain || impl_->hasSubmittedWork) {
         const profiling::NsightProfileRange waitMarker(profiling::NsightDomain::Render,
             "Wait Graph Resources", profiling::NsightCategory::RenderGraph);
@@ -66,8 +59,7 @@ Result<> RenderGraphExecutor::execute(CommandBuffer& commandBuffer, HistoryResou
             return result;
         }
     }
-    impl_->recordedStructuralSceneStamp = structuralSceneStamp;
-    impl_->recordedDynamicSceneStamp = dynamicSceneStamp;
+    impl_->recordedSceneStamp = stamp;
     std::erase_if(impl_->externalCompletions, [](const auto& point) { return point.isComplete(); });
     if (impl_->hasResourceAliases()) {
         for (const auto& completion : impl_->externalCompletions) {
@@ -421,8 +413,19 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
             return point.valid() && !point.isSubmitted() && !point.isCancelled();
         })) { return makeError(Error::InvalidArgument); }
 
+    // Submitted graphs keep output readers as GPU dependencies. Only a
+    // parameter-only edit of the same world can use that path during refresh.
+    const auto* scene = impl_->runtimeScene;
+    const Impl::SceneStamp stamp(scene);
+    const bool overlapParameters = scene && impl_->sceneBindingsReady &&
+        stamp.structure == impl_->recordedSceneStamp.structure &&
+        scene->onlyMaterialParametersChangedSince(impl_->recordedSceneStamp.materials) &&
+        std::all_of(impl_->executionList.begin(), impl_->executionList.end(), [&](const auto& node) {
+            return node.pass->supportsFrameOverlap() && (node.sceneBinding.source != scene ||
+                node.sceneDependency.materialParameters == MaterialParameterUpdate::PerFrame);
+        });
     std::string sceneLog;
-    Result<> sceneResult = impl_->refreshFrameSceneBindings(desc.historyResources, sceneLog, &preparationPhase);
+    Result<> sceneResult = impl_->refreshFrameSceneBindings(desc.historyResources, sceneLog, &preparationPhase, overlapParameters);
     if (!sceneResult) { spdlog::error("[RenderGraph] {}", sceneLog); return sceneResult; }
 
     phase.next("graph.preflight");
@@ -486,17 +489,9 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
     std::erase_if(impl_->externalCompletions, [](const auto& point) { return point.isComplete(); });
     preflightDetail.next("Copy external dependencies");
     const auto externalDependencies = impl_->externalCompletions;
-    preflightDetail.next("Read scene revisions");
-    const scene::Scene* scene = impl_->runtimeScene;
-    const std::array<uint64_t, 3> structuralSceneStamp = scene != nullptr
-        ? std::array<uint64_t, 3>{scene->resourceIdentity(), scene->contentRevision(),
-            scene->sceneGraph().structuralRevision()}
-        : std::array<uint64_t, 3>{};
-    const std::array<uint64_t, 2> dynamicSceneStamp = scene != nullptr
-        ? std::array<uint64_t, 2>{scene->transformRevision(), scene->visibilityRevision()}
-        : std::array<uint64_t, 2>{};
     preflightDetail.next("Check frame overlap contracts");
-    // Evaluate each dynamic contract once; diagnostics use the same result.
+    // Refresh may have recompiled passes. Use the post-refresh contracts
+    // for both the submission decision and its diagnostics.
     std::vector<std::string> overlapBlockingPasses;
     bool anyPassRecompilesOnDynamicEdit = false;
     for (const auto& node : impl_->executionList) {
@@ -506,8 +501,8 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
             anyPassRecompilesOnDynamicEdit = true;
         }
     }
-    const bool sceneRequiresDrain = structuralSceneStamp != impl_->recordedStructuralSceneStamp ||
-        (dynamicSceneStamp != impl_->recordedDynamicSceneStamp && anyPassRecompilesOnDynamicEdit);
+    const bool sceneRequiresDrain = stamp.requiresDrain(impl_->recordedSceneStamp,
+        anyPassRecompilesOnDynamicEdit, overlapParameters);
     const uint32_t drainReasonMask = (!overlapBlockingPasses.empty() ? 1u : 0u) |
         (sceneRequiresDrain ? 2u : 0u);
     preflightDetail.end();
@@ -565,8 +560,7 @@ Result<> RenderGraphExecutor::execute(const RenderGraphSubmitDesc& desc)
         result = slot.frame.addDependency(point);
         if (!result) { slot.frame.cancel(); return result; }
     }
-    impl_->recordedStructuralSceneStamp = structuralSceneStamp;
-    impl_->recordedDynamicSceneStamp = dynamicSceneStamp;
+    impl_->recordedSceneStamp = stamp;
     impl_->historyResources = desc.historyResources;
     preparationPhase.end();
     const auto cpuBegin = std::chrono::steady_clock::now();

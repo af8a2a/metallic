@@ -22,7 +22,7 @@ public:
         return required;
     }
 
-    RenderGraphSceneDependency sceneDependency() const override { return {RenderGraphSceneSource::World}; }
+    RenderGraphSceneDependency sceneDependency() const override { return {.source = RenderGraphSceneSource::World, .materialParameters = MaterialParameterUpdate::Refresh}; }
 
     bool supportsFrameOverlap() const override { return true; }
 

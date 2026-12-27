@@ -513,12 +513,15 @@ public:
     RenderGraphSceneDependency sceneDependency() const override
     {
         if (diagnosticUsesVisibilityStream()) {
-            return {RenderGraphSceneSource::Input, {"rasterInfo", "accelerationStructure"}};
+            return {.source = RenderGraphSceneSource::Input, .inputs = {"rasterInfo", "accelerationStructure"},
+                .materialParameters = MaterialParameterUpdate::Refresh};
         }
+        const auto update = boolProperty(properties(), "rtTessellation", false) || usesTerrainVirtualTexture()
+            ? MaterialParameterUpdate::Refresh : MaterialParameterUpdate::PerFrame;
         return visibilityDeferred_
             ? RenderGraphSceneDependency{.source = RenderGraphSceneSource::Input, .inputs = {"visibility", "depth", "rasterInfo"},
-                .recompileOnTransform = false}
-            : RenderGraphSceneDependency{RenderGraphSceneSource::World};
+                .recompileOnTransform = false, .materialParameters = update}
+            : RenderGraphSceneDependency{.source = RenderGraphSceneSource::World, .materialParameters = update};
     }
     explicit ScenePathTracePass(bool realtime = false, bool visibilityDeferred = false)
         : realtime_(realtime), visibilityDeferred_(visibilityDeferred) {}
@@ -992,6 +995,7 @@ private:
     bool compiledPhysicalAtmosphere_ = true;
     bool compiledSceneHasFiber_ = true;
     bool compiledSceneStrictlyOpaque_ = false;
+    bool dynamicMaterialParameters_ = false;
     bool compiledSceneHasAlphaCoverage_ = true;
     bool compiledGroomRayTracing_ = false;
     uint64_t lastGroomRevision_ = 0u;

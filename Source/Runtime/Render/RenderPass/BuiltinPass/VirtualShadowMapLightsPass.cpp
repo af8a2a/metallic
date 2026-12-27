@@ -92,7 +92,7 @@ public:
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo", "visibility"},
-            .recompileOnTransform = false};
+            .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
     RenderPassReflection reflect(const RenderGraphCompileContext& context) const override
     {

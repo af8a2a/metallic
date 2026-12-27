@@ -439,9 +439,9 @@ public:
     {
         if (usesHardwareRayQuery()) {
             return {.source = RenderGraphSceneSource::Input, .inputs = {"accelerationStructure"},
-                .recompileOnTransform = false};
+                .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
         }
-        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false};
+        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override;
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override;

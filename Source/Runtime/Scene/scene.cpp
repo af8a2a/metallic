@@ -5308,6 +5308,24 @@ int32_t Scene::materialIndexForSource(std::string_view sourceId, int32_t sourceM
     return kInvalidSceneIndex;
 }
 
+static bool sameMaterialProgram(const RenderMaterial& lhs, const RenderMaterial& rhs)
+{
+    // The raster buckets and compiled shading classes already exist. Factors,
+    // value slots and culling select among them at execution. Changing the
+    // coverage mode also changes texture pinning and the ray traversal contract.
+    return lhs.rtxcrHair == rhs.rtxcrHair && lhs.rtxcrHairFarField == rhs.rtxcrHairFarField &&
+        lhs.alphaMode == rhs.alphaMode && lhs.unlit == rhs.unlit &&
+        lhs.featurePolicies == rhs.featurePolicies && lhs.valueProgram == rhs.valueProgram &&
+        lhs.customTextures == rhs.customTextures;
+}
+
+void Scene::advanceMaterialRevision(bool parametersOnly)
+{
+    ++materialRevision_;
+    if (materialRevision_ == 0) { ++materialRevision_; }
+    if (!parametersOnly) { lastMaterialProgramRevision_ = materialRevision_; }
+}
+
 bool materialPropertiesEqual(const RenderMaterial& lhs, const RenderMaterial& rhs)
 {
     const auto sameColor = [](const float3& a, const float3& b) {
@@ -5412,8 +5430,8 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
         }
     }
     RenderMaterial& current = materials_[static_cast<size_t>(materialIndex)];
-    const bool sameCustomTextures = current.customTextures == properties.customTextures;
-    if (materialPropertiesEqual(current, properties) && sameCustomTextures) { return false; }
+    if (materialPropertiesEqual(current, properties) && current.customTextures == properties.customTextures) { return false; }
+    const bool parametersOnly = sameMaterialProgram(current, properties);
     bool changedCustomTextureBindings = false;
     for (size_t i = 0; i < current.customTextures.size(); ++i) {
         changedCustomTextureBindings |= current.customTextures[i].textureIndex != properties.customTextures[i].textureIndex;
@@ -5456,8 +5474,7 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
     current.attenuationColor = properties.attenuationColor;
     current.diffuseTransmissionFactor = properties.diffuseTransmissionFactor;
     current.diffuseTransmissionColor = properties.diffuseTransmissionColor;
-    ++materialRevision_;
-    if (materialRevision_ == 0) { ++materialRevision_; }
+    advanceMaterialRevision(parametersOnly);
     if (changedCustomTextureBindings) { resourceIdentity_ = nextSceneResourceIdentity(); }
     return true;
 }
@@ -5817,17 +5834,16 @@ bool Scene::applyMaterialInstance(int32_t materialIndex, const material::Resolve
         changedTextures |= terrainTextureIndices(previousTerrain) != nextIndices;
     }
     pending.publish(images_, textures_);
-    bool changed = changedTerrain || !materialPropertiesEqual(materials_[materialIndex], candidate);
+    bool changedBindings = changedTerrain || materials_[materialIndex].customTextures != candidate.customTextures;
     for (const auto& [name, member] : material::detail::kTextures) {
         const auto& a = materials_[materialIndex].*member;
         const auto& b = candidate.*member;
-        changed |= a.textureIndex != b.textureIndex || a.texCoord != b.texCoord || a.uvTransform != b.uvTransform || a.colorMetadata != b.colorMetadata;
+        changedBindings |= a != b;
     }
-    changed |= materials_[materialIndex].customTextures != candidate.customTextures;
-    if (changed) {
+    if (changedBindings || !materialPropertiesEqual(materials_[materialIndex], candidate)) {
+        const bool parametersOnly = !changedBindings && sameMaterialProgram(materials_[materialIndex], candidate);
         materials_[materialIndex] = std::move(candidate);
-        ++materialRevision_;
-        if (materialRevision_ == 0) { ++materialRevision_; }
+        advanceMaterialRevision(parametersOnly);
     }
     if (changedTextures) { resourceIdentity_ = nextSceneResourceIdentity(); }
     stats_.textureCount = textures_.size();
@@ -6306,6 +6322,7 @@ void Scene::clearParsedData()
     sourceRenderNodeRanges_.clear();
     sourceMaterialRanges_.clear();
     materialRevision_ = 0;
+    lastMaterialProgramRevision_ = 0;
     deferredMeshletCacheTargets_.clear();
     deferredMeshletBuildMask_.clear();
     deferredMeshletBuild_ = false;

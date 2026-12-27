@@ -505,6 +505,15 @@ Result<> uploadStorageBuffer(
     return {};
 }
 
+Result<> uploadMaterialValues(Device& device, const MaterialValueProgramSet& values,
+    std::unique_ptr<Buffer>& buffer, std::string& log, MaterialBufferAllocator allocator)
+{
+    if (values.programCount() == 0 && values.coverageProgramCount() == 0) { return {}; }
+    const auto bytes = values.inputBytes();
+    return uploadStorageBuffer(device, bytes.data(), bytes.size_bytes(),
+        4, buffer, log, "Material Surface/Coverage inputs", nullptr, nullptr, allocator);
+}
+
 Result<> buildMaterialValues(Device& device, const scene::Scene& scene,
     std::shared_ptr<const MaterialValueProgramSet>& values, std::unique_ptr<Buffer>& buffer,
     std::string& log, MaterialBufferAllocator allocator = nullptr,
@@ -513,9 +522,7 @@ Result<> buildMaterialValues(Device& device, const scene::Scene& scene,
 {
     values = MaterialValueProgramSet::create(scene.materials(), log, textureIndexMap, textureFormatFlags);
     if (!values) { return makeError(Error::InvalidArgument); }
-    if (values->programCount() == 0 && values->coverageProgramCount() == 0) { return {}; }
-    return uploadStorageBuffer(device, values->inputBytes().data(), values->inputBytes().size_bytes(),
-        4, buffer, log, "Material Surface/Coverage inputs", nullptr, nullptr, allocator);
+    return uploadMaterialValues(device, *values, buffer, log, allocator);
 }
 
 uint32_t mipCountForDimensions(uint32_t width, uint32_t height)
@@ -1811,7 +1818,7 @@ std::vector<bool> referencedMaterialTextures(const scene::Scene& loadedScene)
     return referenced;
 }
 
-constexpr size_t kStandardMaterialLayoutEntries = 23 + scene::kMaterialCustomTextureSlots;
+constexpr size_t kStandardMaterialLayoutEntries = 21 + scene::kMaterialCustomTextureSlots;
 using MaterialResourceLayout = std::array<int32_t, kStandardMaterialLayoutEntries + kMaxTerrainWeightMaps + 3 * kMaxTerrainMaterialLayers>;
 
 std::vector<MaterialResourceLayout> materialResourceLayout(const scene::Scene& loadedScene)
@@ -1834,8 +1841,6 @@ std::vector<MaterialResourceLayout> materialResourceLayout(const scene::Scene& l
             material.specularTexture.textureIndex,
             material.specularColorTexture.textureIndex,
             material.alphaMode == "MASK" ? 1 : material.alphaMode == "BLEND" ? 2 : 0,
-            std::bit_cast<int32_t>(material.alphaMode == "OPAQUE" ? 1.0f : material.baseColorFactor.w),
-            std::bit_cast<int32_t>(material.alphaMode == "MASK" ? material.alphaCutoff : 0.0f),
             material.baseColorTexture.texCoord,
             std::bit_cast<int32_t>(material.baseColorTexture.uvTransform[0]),
             std::bit_cast<int32_t>(material.baseColorTexture.uvTransform[1]),
@@ -3749,6 +3754,7 @@ struct ScenePathTraceResources::Impl {
     {
         return sourceResourceIdentity == sourceScene.resourceIdentity() &&
             (sourceMaterialRevision == sourceScene.materialRevision() ||
+             sourceScene.onlyMaterialParametersChangedSince(sourceMaterialRevision) ||
              sourceMaterialResourceLayout == materialResourceLayout(sourceScene));
     }
 
@@ -4281,12 +4287,29 @@ Result<> ScenePathTraceResources::syncRuntimeScene(
         return {};
     }
     if (impl_->sourceMaterialRevision != boundScene->materialRevision()) {
+        const bool parametersOnly = boundScene->onlyMaterialParametersChangedSince(impl_->sourceMaterialRevision);
         std::shared_ptr<const MaterialValueProgramSet> candidateValues;
-        std::unique_ptr<Buffer> candidateValueBuffer;
-        const auto formatFlags = buildTextureFormatFlags(impl_->materialTextures);
-        auto valueResult = buildMaterialValues(*impl_->device, *boundScene, candidateValues,
-            candidateValueBuffer, log, materialAllocator, impl_->textureIndexMap, formatFlags);
-        if (!valueResult) { return valueResult; }
+        std::shared_ptr<Buffer> candidateValueBuffer;
+        if (parametersOnly) {
+            const auto& previous = *impl_->materialBinding;
+            candidateValues = MaterialValueProgramSet::updateParameters(previous.values(), boundScene->materials(), log);
+            if (!candidateValues) { return makeError(Error::InvalidArgument); }
+            if (candidateValues == previous.values()) {
+                candidateValueBuffer = previous.valueBufferOwner();
+            } else {
+                std::unique_ptr<Buffer> valueBuffer;
+                auto valueResult = uploadMaterialValues(*impl_->device, *candidateValues, valueBuffer, log, materialAllocator);
+                if (!valueResult) { return valueResult; }
+                candidateValueBuffer = std::move(valueBuffer);
+            }
+        } else {
+            std::unique_ptr<Buffer> valueBuffer;
+            const auto formatFlags = buildTextureFormatFlags(impl_->materialTextures);
+            auto valueResult = buildMaterialValues(*impl_->device, *boundScene, candidateValues,
+                valueBuffer, log, materialAllocator, impl_->textureIndexMap, formatFlags);
+            if (!valueResult) { return valueResult; }
+            candidateValueBuffer = std::move(valueBuffer);
+        }
         std::vector<ScenePathTraceGPUMaterial> materials = buildGpuMaterials(
             *boundScene,
             impl_->textureIndexMap,
@@ -4297,7 +4320,9 @@ Result<> ScenePathTraceResources::syncRuntimeScene(
             materials, terrainBindings, log);
         if (!terrainResult) { return terrainResult; }
         std::string materialLog;
-        auto candidate = MaterialGeneration::create(materials, boundScene->materialRevision(), materialLog, boundScene->materials());
+        auto candidate = parametersOnly
+            ? impl_->materialBinding->generation()->withUpdatedParameters(materials, boundScene->materialRevision(), boundScene->materials())
+            : MaterialGeneration::create(materials, boundScene->materialRevision(), materialLog, boundScene->materials());
         if (!candidate) {
             appendLogBlock(log, materialLog);
             return makeError(Error::InvalidArgument);
@@ -4346,6 +4371,9 @@ Result<> ScenePathTraceResources::uploadMaterialTextures(CommandBuffer& commandB
 {
     if (auto* frame = metallic::render::RenderFrameContext::from(commandBuffer)) {
         frame->retain(impl_);
+        // The shared scene swaps material bindings on a parameter update.
+        // Even passes without texture feedback must keep their own buffers.
+        frame->retain(impl_->materialBinding);
         frame->retain(impl_->textureGeneration);
         if (impl_->texturePublication.valid()) {
             auto result = frame->addDependency(impl_->texturePublication);

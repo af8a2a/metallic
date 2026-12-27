@@ -290,6 +290,18 @@ void StreamerSubsystem::shutdown()
     device_ = nullptr;
 }
 
+Result<> StreamerSubsystem::refreshMaterialParameters(
+    const scene::Scene& scene, const PreparedSceneResources& prepared, std::string& log)
+{
+    // Geometry-only passes have no table. Passes sharing a snapshot also
+    // share the immutable generation published by its first consumer.
+    const auto& snapshot = prepared.snapshot;
+    if (!snapshot || snapshot->sourceMaterialRevision == scene.materialRevision()) { return {}; }
+    auto result = snapshot->pathTraceResources->syncRuntimeScene(&scene, log);
+    if (result) { snapshot->sourceMaterialRevision = scene.materialRevision(); }
+    return result;
+}
+
 Result<> StreamerSubsystem::prepareScene(const SceneStreamingRequirements& requirements,
     const RenderGraphProperties& properties, const scene::Scene* scene,
     std::shared_ptr<PreparedSceneResources>& prepared, std::string& log, bool debugReadback)

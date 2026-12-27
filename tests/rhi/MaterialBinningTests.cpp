@@ -611,7 +611,9 @@ public:
                         uint32_t expectedTasks = 0;
                         for (auto mask : tilePrograms) { expectedTasks += (mask & (uint64_t(1) << bin)) != 0; }
                         const uint32_t count = values[bin * 5 + 1];
-                        if (values[bin * 5] != (sparse ? end : bin * columns * rows) || count != expectedTasks ||
+                        // Fixed and single-pass sparse bins both address bin * tileCount.
+                        const bool compact = sparse && bins > kMaterialBinSinglePassMaxBins;
+                        if (values[bin * 5] != (compact ? end : bin * columns * rows) || count != expectedTasks ||
                             values[bin * 5 + 2] != std::min(count, 65535u) || values[bin * 5 + 3] != (count + 65534) / 65535 ||
                             values[bin * 5 + 4] != 1) { return RHITestResult::fail("Sparse offsets/counts/indirect arguments mismatch"); }
                         end += count;
@@ -738,7 +740,7 @@ public:
                         tilePrograms[(pixel / width / 4) * columns + (pixel % width / 8)] |= uint64_t(1) << expected;
                     }
                     uint32_t end = 0;
-                    const bool directOffsets = (bins == 2);
+                    const bool directOffsets = bins <= kMaterialBinSinglePassMaxBins;
                     for (uint32_t bin = 0; bin < bins; ++bin) {
                         uint32_t expectedTasks = 0;
                         for (auto mask : tilePrograms) { expectedTasks += (mask & (uint64_t(1) << bin)) != 0; }
@@ -812,7 +814,7 @@ public:
         std::ofstream report(context.outputDirectory / "ProgramBinningTwoBin.txt");
         for (const auto extent : {std::array<uint32_t, 2>{512, 256}, {4097, 1025}}) {
             struct BenchMode { uint32_t bins; bool trust; const char* label; };
-            for (const auto mode : {BenchMode{5, false, "mode1_sparse_two_pass"},
+            for (const auto mode : {BenchMode{5, false, "mode5_sparse_single_pass"},
                     BenchMode{2, false, "mode2_two_bin_validated"}, BenchMode{2, true, "mode3_two_bin_trusted"}}) {
                 std::vector<double> samples;
                 auto status = runCase(mode.bins, mode.trust, extent[0], extent[1], 24, 2, &samples);
@@ -837,8 +839,9 @@ METALLIC_REGISTER_RHI_TEST(TwoBinProgramBinningTest);
 
 class DynamicDualModeBinningProbePass final : public render::UnsafePass {
 public:
-    DynamicDualModeBinningProbePass(uint32_t binCount, render::MaterialBinningMode mode, bool expectPixelMode)
-        : binCount_(binCount), mode_(mode), expectPixelMode_(expectPixelMode) {}
+    DynamicDualModeBinningProbePass(uint32_t binCount, render::MaterialBinningMode mode, bool expectPixelMode,
+        uint32_t capacity)
+        : binCount_(binCount), mode_(mode), expectPixelMode_(expectPixelMode), capacity_(capacity) {}
 
     render::RenderPassReflection reflect(const render::RenderGraphCompileContext& context) const override
     {
@@ -916,12 +919,14 @@ public:
                 .height = context.height(),
                 .materialProgramBins = mapping,
                 .programBinCount = binCount_,
+                .programBinCapacity = capacity_,
                 .mode = mode_,
             }, log);
             if (!result) { return makeError(result.error()); }
             bins = *result;
         }
-        if (bins.pixelMode != expectPixelMode_) { return makeError(Error::Failure); }
+        if (bins.pixelMode != expectPixelMode_ || bins.binCount != binCount_ ||
+            bins.binCapacity != (capacity_ ? capacity_ : binCount_)) { return makeError(Error::Failure); }
         uint32_t push[]{context.width(), context.height(), binCount_, phase};
         const ComputeDispatchBinding bindings[] = {
             {.binding = METALLIC_RESOURCE_MEMBER(metallic::tests::MaterialBinningProbeResources, bins), .buffer = bins.bins},
@@ -961,6 +966,7 @@ private:
     uint32_t binCount_;
     render::MaterialBinningMode mode_;
     bool expectPixelMode_;
+    uint32_t capacity_;
     render::Device* device_ = nullptr;
     std::array<render::ComputeProgram, 2> programs_;
     render::MaterialBinning binning_;
@@ -988,10 +994,17 @@ public:
             MaterialBinningMode mode;
             bool expectPixelMode;
             const char* label;
+            uint32_t capacity = 0;
+            bool directOffsets = false;
         };
         // Covers <=64 Auto->Tile, >64 Auto->Pixel, explicit Tile/Pixel at 128 bins,
         // and 520 bins crossing both the 64-bin legacy limit and the 512-bin LDS limit.
         const CaseDesc cases[] = {
+            // An edit can merge two programs while retaining the original
+            // sparse, two-pass or pixel kernel. Only active bins may be emitted.
+            {2u, 257u, MaterialBinningMode::Auto, false, "editable_2_of_3_tile", 3u, true},
+            {8u, 257u, MaterialBinningMode::Auto, false, "editable_8_of_9_tile", 9u},
+            {64u, 257u, MaterialBinningMode::Auto, true, "editable_64_of_65_pixel", 65u},
             {64u, 257u, MaterialBinningMode::Auto, false, "auto_64_tile"},
             {65u, 257u, MaterialBinningMode::Auto, true, "auto_65_pixel"},
             {128u, 521u, MaterialBinningMode::Tile, false, "tile_128"},
@@ -1004,7 +1017,7 @@ public:
                 return std::make_unique<MaterialBinningProbePass>(true, false, m);
             });
             registerRenderGraphPassType("DualBinProbe", "Dual probe", [c] {
-                return std::make_unique<DynamicDualModeBinningProbePass>(c.bins, c.mode, c.expectPixelMode);
+                return std::make_unique<DynamicDualModeBinningProbePass>(c.bins, c.mode, c.expectPixelMode, c.capacity);
             });
             registerRenderGraphPassType("DualBinReadback", "Dual readback", [b = c.bins] {
                 return std::make_unique<MaterialBinningReadbackPass>(b);
@@ -1076,7 +1089,8 @@ public:
                         const uint32_t actualOffset = values[bin * 5u];
                         const uint32_t actualCount = values[bin * 5u + 1u];
                         const uint32_t expectedGroups = c.expectPixelMode ? (expectedCounts[bin] + 31u) / 32u : expectedCounts[bin];
-                        if (actualOffset != runningOffset || actualCount != expectedCounts[bin] ||
+                        const uint32_t expectedOffset = c.directOffsets ? bin * columns * rows : runningOffset;
+                        if (actualOffset != expectedOffset || actualCount != expectedCounts[bin] ||
                             values[bin * 5u + 2u] != std::min(expectedGroups, 65535u) ||
                             values[bin * 5u + 3u] != (expectedGroups + 65534u) / 65535u ||
                             values[bin * 5u + 4u] != 1u) {

@@ -1,4 +1,5 @@
-#include "Editor/EditorApplication.h"
+#include "Editor/EditorApplicationInternal.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -29,6 +30,37 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
         return false;
     }
 
+    // The initial docking layout changes the viewport after the first frame.
+    // Let the normal resize debounce finish before measuring material edits.
+    for (uint32_t i = 0; i < editor_app_detail::kViewportResizeSettleFrames + 3; ++i) {
+        if (!renderFrame()) { return false; }
+    }
+    if (!expect(viewportTextureWidth_ == pendingViewportPreviewWidth_ &&
+            viewportTextureHeight_ == pendingViewportPreviewHeight_, "Viewport settled before editing")) { return false; }
+
+    // Count only warmed interactive frames. Even a shader-cache hit can hide
+    // an expensive repeat of pass compilation, so check both layers.
+    const auto pipelineStats = render::ShaderRegistry::instance().nativePipelineCacheStats(*device_);
+    if (!expect(bool(pipelineStats), "Read initial native pipeline statistics")) { return false; }
+    const auto renderEdit = [&]() {
+        const auto& stats = graphExecutor_->executionStats();
+        const auto graph = stats.graphGeneration;
+        const auto execution = stats.executionId;
+        if (!renderFrame()) { return false; }
+        const auto& next = graphExecutor_->executionStats();
+        if (!expect(next.graphGeneration == graph && next.executionId != execution,
+                "Parameter edit renders a new frame on the existing graph")) { return false; }
+        if (!expect(next.drainReasonMask == 0, "LookDev parameter edit must not drain prior GPU submissions")) { return false; }
+        for (const auto& phase : next.preparation) {
+            for (const auto& work : phase.cpuWork) {
+                if (work.name == "recompiledPasses") {
+                    return expect(work.value == 0, "Parameter edit recompiled a render pass");
+                }
+            }
+        }
+        return expect(false, "Parameter edit did not refresh scene bindings");
+    };
+    spdlog::info("[Smoke Material Inspector] Begin parameter edits");
     constexpr int32_t kMaterialIndex = 0;
     const auto resolvesMaterial = [&] {
         const auto indices = selectedMaterialIndices();
@@ -68,6 +100,8 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
     const uint64_t sceneLifetime = scene_.sceneGraph().lifetimeRevision();
     ImRect roughnessRect;
     bool locatedRoughness = false;
+    bool locateColorButton = false;
+    ImRect colorButtonRect;
 
     // Use ImGui's existing navigation geometry to find the real control. This
     // avoids depending on font size, the user's saved docking layout, or a
@@ -96,7 +130,9 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
         if (locateMaterial >= 0) {
             ImGui::PushID("MaterialInspector");
             ImGui::PushID(locateMaterial);
-            const ImGuiID id = ImGui::GetID("Roughness");
+            if (locateColorButton) { ImGui::PushID("Base color"); }
+            const ImGuiID id = ImGui::GetID(locateColorButton ? "##ColorButton" : "Roughness");
+            if (locateColorButton) { ImGui::PopID(); }
             ImGui::PopID();
             ImGui::PopID();
             ImGui::FocusWindow(window);
@@ -136,8 +172,13 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
         }
         if (bothMaterials) { drawMaterialInspector(1); }
         if (locateMaterial >= 0 && GImGui->NavIdIsAlive) {
-            roughnessRect = ImGui::WindowRectRelToAbs(window, window->NavRectRel[ImGuiNavLayer_Main]);
-            locatedRoughness = roughnessRect.GetWidth() > 0.0f && roughnessRect.GetHeight() > 0.0f;
+            const auto rect = ImGui::WindowRectRelToAbs(window, window->NavRectRel[ImGuiNavLayer_Main]);
+            if (locateColorButton) {
+                colorButtonRect = rect;
+            } else {
+                roughnessRect = rect;
+                locatedRoughness = roughnessRect.GetWidth() > 0.0f && roughnessRect.GetHeight() > 0.0f;
+            }
         }
         ImGui::End();
         ImGui::Render();
@@ -170,7 +211,7 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
             "A shading edit preserves scene and geometry identity")) {
         return false;
     }
-    if (!renderFrame() || !expect(viewportPreviewValid_, "Both comparison paths render after editing")) {
+    if (!renderEdit() || !expect(viewportPreviewValid_, "Both comparison paths render after editing")) {
         return false;
     }
 
@@ -183,7 +224,7 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
     redoTransform();
     if (!expect(scene_.materials()[kMaterialIndex].roughnessFactor == edited.roughnessFactor &&
                 scene_.dirty() && transformCommandCursor_ == 1,
-            "Redo restores the edited material and dirty state") || !renderFrame()) {
+            "Redo restores the edited material and dirty state") || !renderEdit()) {
         return false;
     }
 
@@ -271,6 +312,93 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
         return false;
     }
 
+    // Open the real Base color popup and move inside the wheel's SV triangle.
+    // Use the popup's content origin and the swatch size so this scales with DPI.
+    locateColorButton = true;
+    inspectorFrame(ImVec2(-100.0f, -100.0f), false, kMaterialIndex);
+    locateColorButton = false;
+    const float unit = colorButtonRect.GetHeight();
+    if (!expect(unit > 0.0f, "Base color swatch is available")) { return false; }
+    const auto swatch = colorButtonRect.GetCenter();
+    inspectorFrame(swatch, false);
+    inspectorFrame(swatch, true);
+    inspectorFrame(swatch, false);
+    inspectorFrame(swatch, false);
+    if (!expect(!GImGui->OpenPopupStack.empty() && GImGui->OpenPopupStack.back().Window,
+            "Base color opens the picker")) { return false; }
+    const auto origin = GImGui->OpenPopupStack.back().Window->DC.CursorStartPos;
+    const ImVec2 center(origin.x + 6.0f * unit, origin.y + 6.5f * unit);
+    const ImVec2 end(center.x + unit, center.y);
+    const auto colorRevision = scene_.materialRevision();
+    const auto cursor = transformCommandCursor_;
+    inspectorFrame(center, false);
+    inspectorFrame(center, true);
+    const auto intermediate = scene_.materials()[kMaterialIndex];
+    inspectorFrame(end, true);
+    const auto recolored = scene_.materials()[kMaterialIndex];
+    if (!expect(!scene::materialPropertiesEqual(edited, intermediate) &&
+            !scene::materialPropertiesEqual(intermediate, recolored) &&
+            scene_.onlyMaterialParametersChangedSince(colorRevision) && transformCommandCursor_ == cursor,
+            "Dragging Base color previews consecutive RGB values before release")) { return false; }
+    inspectorFrame(end, false);
+    inspectorFrame(start, true);
+    inspectorFrame(start, false);
+    if (!expect(!inspectorPropertyEditing_ && transformCommandCursor_ == cursor + 1 &&
+            scene_.resourceIdentity() == resourceIdentity && scene_.geometryTransformRevision() == geometryRevision,
+            "Base color drag produces one command without replacing geometry") || !renderEdit()) { return false; }
+    undoTransform();
+    if (!expect(scene::materialPropertiesEqual(scene_.materials()[kMaterialIndex], edited) && !scene_.dirty(),
+            "Undo restores the saved color")) { return false; }
+    redoTransform();
+    if (!expect(scene::materialPropertiesEqual(scene_.materials()[kMaterialIndex], recolored) && scene_.dirty(),
+            "Redo restores the picked color")) { return false; }
+    undoTransform();
+
+    // Cross opaque/transmitting and dielectric/conductor boundaries on the
+    // comparison graph, including the path tracer, then restore the saved state.
+    beginInspectorPropertyEdit(scene::kNullSceneEntity, sceneLifetime, MaterialEditValue{kMaterialIndex, edited});
+    for (float t : {0.5f, 1.0f, 0.0f}) {
+        auto properties = edited;
+        properties.baseColorFactor.w = 0.4f + 0.5f * t;
+        properties.metallicFactor = t;
+        properties.transmissionFactor = t == 0.5f ? t : 0.0f;
+        properties.diffuseTransmissionFactor = t == 0.0f ? 0.4f : 0.0f;
+        properties.ior = 1.0f + t;
+        properties.doubleSided = t == 1.0f ? !edited.doubleSided : edited.doubleSided;
+        properties.valueParameters[0] = t;
+        if (!applySceneEditValue(scene::kNullSceneEntity, MaterialEditValue{kMaterialIndex, properties}) ||
+            !renderEdit()) { return false; }
+    }
+    finishActiveInspectorPropertyTransaction();
+    undoTransform();
+    if (!expect(scene::materialPropertiesEqual(scene_.materials()[kMaterialIndex], edited) && !scene_.dirty(),
+            "Mixed factor undo restores the saved material") || !renderEdit()) { return false; }
+    // Reject unsupported edits before publishing a new scene revision. Use
+    // different programs on the same slot to exercise inspector cache updates.
+    const auto priorRevision = scene_.materialRevision();
+    auto custom = edited;
+    custom.valueProgram = R"({"version":1,"roughness":{"op":"parameter","index":1}})";
+    custom.transmissionFactor = 0.5f;
+    if (!expect(!applySceneEditValue(scene::kNullSceneEntity, MaterialEditValue{kMaterialIndex, custom}),
+            "Surface edits require an attenuationColor output for transmission")) { return false; }
+    custom.valueProgram = R"({"version":1,"attenuationColor":{"op":"parameter","index":2}})";
+    const auto& volume = materialProgramControls(kMaterialIndex, custom.valueProgram);
+    if (!expect(volume.parameterMask == 4u && volume.accepts(custom),
+            "OpenPBR transmission remains editable after replacing a program")) { return false; }
+    custom.diffuseTransmissionFactor = 0.5f;
+    if (!expect(!applySceneEditValue(scene::kNullSceneEntity, MaterialBatchEditValue{{{1, recolored}, {kMaterialIndex, custom}}}) &&
+            scene_.materialRevision() == priorRevision && !scene_.dirty(),
+            "An unsupported diffuse transmission edit cancels the entire batch before publication")) { return false; }
+    custom.valueProgram = R"({"version":1,"coverage":{"op":"parameter","index":3}})";
+    custom.alphaMode = "MASK";
+    const auto& coverage = materialProgramControls(kMaterialIndex, custom.valueProgram);
+    if (!expect(coverage.parameterMask == 8u && coverage.accepts(custom),
+            "Coverage-only programs retain both surface transmission controls")) { return false; }
+    const auto afterEdits = render::ShaderRegistry::instance().nativePipelineCacheStats(*device_);
+    if (!expect(afterEdits && afterEdits->nativeCreateCount == pipelineStats->nativeCreateCount,
+            "Parameter edits created a new native pipeline")) { return false; }
+    spdlog::info("[Smoke Material Inspector] End parameter edits");
+
     inspectFeatures = true;
     inspectorFrame(ImVec2(-100.0f, -100.0f), false);
     for (const auto* label : {"ProgramSignature:", "VisibilitySignature:", "PipelineSignature:", "Deferred compiler", "Ray-hit compiler"}) {
@@ -297,7 +425,7 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
             "Adding a projector through the scene browser updates the authored scene") ||
         !expect(clickDecalButton("Remove decal") && scene_.decals().empty(),
             "Removing the projector through its inspector updates the authored scene")) { return false; }
-    spdlog::info("[Smoke Material Inspector] Passed decal projector add/remove, real Roughness drag, grouped undo/redo, material handoff, dirty state, save/reload and comparison rendering ({} -> {})",
+    spdlog::info("[Smoke Material Inspector] Passed decal projector add/remove, Base color wheel and Roughness drags, grouped undo/redo, material handoff, dirty state, save/reload and comparison rendering ({} -> {})",
         before.roughnessFactor, edited.roughnessFactor);
     return true;
 }

@@ -28,7 +28,7 @@ public:
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo"},
-            .recompileOnTransform = false};
+            .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
     SceneStreamingRequirements sceneResourcesRequired(const RenderGraphCompileContext&) const override
     {

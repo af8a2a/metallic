@@ -538,16 +538,25 @@ public:
         const auto tables = gpuScene.drawSet().tableRevisions;
         const auto fingerprint = gpuScene.material(material0)->payloadFingerprint;
         materials[0].baseColorFactor.x = .25f;
-        const auto colorSource = makeSourceView(primitives, nodes, materials, 2, 2, 2);
+        materials[0].emissiveFactor.y = .5f;
+        materials[0].roughnessFactor = .38f;
+        materials[0].metallicFactor = .7f;
+        materials[0].baseColorFactor.w = .75f;
+        auto colorSource = makeSourceView(primitives, nodes, materials, 2, 2, 1);
+        colorSource.materialRevision = 1;
         if (gpuScene.sync(colorSource) != render::GPUSceneSyncResult::Updated ||
             gpuScene.drawSet().generation != currentGeneration ||
             gpuScene.drawSet().tableRevisions.instances != tables.instances ||
             gpuScene.drawSet().tableRevisions.materials == tables.materials ||
             gpuScene.instanceForRenderNode(0) != instance0 || !gpuScene.material(material0) ||
             gpuScene.material(material0)->material.baseColorFactor.x != .25f ||
+            gpuScene.material(material0)->material.emissiveFactor.y != .5f ||
+            gpuScene.material(material0)->material.roughnessFactor != .38f ||
+            gpuScene.material(material0)->material.metallicFactor != .7f ||
+            gpuScene.material(material0)->material.baseColorFactor.w != .75f ||
             gpuScene.material(material0)->payloadFingerprint == fingerprint ||
             gpuScene.sync(colorSource) != render::GPUSceneSyncResult::Unchanged) {
-            return RHITestResult::fail("GPUScene did not isolate a scalar color edit from geometry and instances");
+            return RHITestResult::fail("GPUScene did not isolate parameter edits from geometry and instances");
         }
 
         // A later incompatible edit must leave the already-inspected material untouched.
@@ -2491,6 +2500,11 @@ public:
             world.sceneContentRevision() != contentRevision || world.consumeChanges() != lightingChanges ||
             world.consumeChanges() != render::RenderChangeBits::None) {
             return RHITestResult::fail("light/camera transform notification dirtied geometry or material");
+        }
+        world.notifySceneMaterialsChanged();
+        if (world.sceneRevision() != revision + 2 || world.sceneContentRevision() != contentRevision ||
+            world.consumeChanges() != (render::RenderChangeBits::Material | render::RenderChangeBits::InvalidateTemporalHistory)) {
+            return RHITestResult::fail("Authored material changes must invalidate shading without dirtying geometry");
         }
         world.notifySceneChanged(lightingChanges);
         world.notifySceneChanged(render::RenderChangeBits::Geometry);

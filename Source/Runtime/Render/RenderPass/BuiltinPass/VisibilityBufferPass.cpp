@@ -204,7 +204,8 @@ public:
     }
     RenderGraphSceneDependency sceneDependency() const override
     {
-        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false};
+        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false,
+            .materialParameters = tessellationEnabled() ? MaterialParameterUpdate::Refresh : MaterialParameterUpdate::PerFrame};
     }
 
     ~VisibilityBufferPass() override
@@ -2908,7 +2909,7 @@ private:
 
     Result<> syncRuntimeGeometry(CPUProfileRecorder* profiler)
     {
-        // The graph recompiles this pass when its scene binding changes.
+        // The graph keeps this pass alive across parameter and transform edits.
         assert(compiledScene_ != nullptr);
         const scene::Scene& runtimeScene = *compiledScene_;
         CPUProfileScope revisionProfile(profiler, "Visibility geometry revisions");
@@ -2930,15 +2931,14 @@ private:
                 spdlog::error("[VisibilityBufferPass] Runtime material snapshot update failed: {}", log);
                 return result;
             }
-            // Shading-only mip publication usually leaves the raster's pinned
-            // alpha/displacement views unchanged. Retain those descriptors and
-            // history; actual raster/material changes require a binding refresh,
-            // never a resize of the screen targets.
-            if (materialChanged || previousViews != materialViews_ ||
-                previousTextureIndices != logicalTextureToMaterialTexture_) {
-                materialBindingsDirty_ = true;
-                invalidateHzbHistory();
-            }
+            // The current GPUScene and Coverage tables are bound every frame.
+            // Only texture layout and tessellation data live in the binding bundle.
+            const bool bindingsChanged = previousViews != materialViews_ ||
+                previousTextureIndices != logicalTextureToMaterialTexture_ ||
+                (materialChanged && (tessellationEnabled() ||
+                    !runtimeScene.onlyMaterialParametersChangedSince(sceneMaterialRevision_)));
+            if (bindingsChanged) { materialBindingsDirty_ = true; }
+            if (materialChanged || bindingsChanged) { invalidateHzbHistory(); }
             sceneMaterialRevision_ = runtimeScene.materialRevision();
         }
         const bool transformsChanged = runtimeScene.transformRevision() != sceneRevision_;
@@ -4078,7 +4078,7 @@ private:
     Result<> createTessellationBuffers(GPUDrivenPreviewBindingBundle& bundle, std::string& log)
     {
         if (!gpuSceneSource_) { return makeError(Error::InvalidArgument); }
-        const auto materials = gpuSceneSource_->materials();
+        const auto& materials = gpuSceneSource_->materials();
         const auto makeData = [&](const std::vector<ResourceLease>& handles) {
             std::vector<uint32_t> descriptors(logicalTextureToMaterialTexture_.size(), UINT32_MAX);
             for (size_t i = 0; i < descriptors.size(); ++i) {

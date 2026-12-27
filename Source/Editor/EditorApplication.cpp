@@ -2347,6 +2347,13 @@ bool EditorApplication::renderFrame()
             }
         }
         ImGui::NewFrame();
+        // The Vulkan backend waits for its queue when a new glyph updates the
+        // atlas. Include printable ASCII in the initial upload, before the
+        // inspector or a color picker first displays a new label or value.
+        if (ImGui::GetFrameCount() == 1) {
+            auto* font = ImGui::GetFontBaked();
+            for (ImWchar c = 0x20; c <= 0x7e; ++c) { (void)font->FindGlyph(c); }
+        }
         ImGuizmo::BeginFrame();
     }
 

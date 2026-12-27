@@ -18,7 +18,7 @@ public:
     {
         return {.source = RenderGraphSceneSource::Input,
                 .inputs = {"sceneDepth"},
-                .recompileOnTransform = false};
+                .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
 
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override

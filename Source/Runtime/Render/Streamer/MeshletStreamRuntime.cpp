@@ -1952,9 +1952,9 @@ Result<> MeshletStreamRuntime::syncInstanceMeta(
 
     std::vector<MeshletStreamInstanceMeta> records(totalRecordCount);
     std::vector<uint64_t> nextTransformRevisions(instances.size(), 0);
-    const auto renderNodes = scene.renderNodes();
-    const auto renderPrimitives = scene.renderPrimitives();
-    const auto materials = scene.materials();
+    const auto& renderNodes = scene.renderNodes();
+    const auto& renderPrimitives = scene.renderPrimitives();
+    const auto& materials = scene.materials();
     bool anyMoving = false;
 
     for (size_t index = 0; index < instances.size(); ++index) {

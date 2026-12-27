@@ -252,6 +252,20 @@ private:
     bool setDecalWorldMatrix(const scene::RenderDecal& decal, const float4x4& worldMatrix);
     void notifyDecalsChanged();
     void notifySceneMaterialsChanged(bool invalidateAccelerationStructure = false);
+    struct MaterialProgramControls {
+        std::string source;
+        std::string error;
+        uint32_t parameterMask = 0;
+        bool supportsTransmission = true;
+        bool supportsDiffuseTransmission = true;
+
+        bool accepts(const scene::RenderMaterial& material) const
+        {
+            return error.empty() && (supportsTransmission || material.transmissionFactor == 0.0f) &&
+                (supportsDiffuseTransmission || material.diffuseTransmissionFactor == 0.0f);
+        }
+    };
+    const MaterialProgramControls& materialProgramControls(int32_t materialIndex, const std::string& source);
     struct MaterialEditValue {
         int32_t materialIndex = scene::kInvalidSceneIndex;
         scene::RenderMaterial properties;
@@ -622,6 +636,7 @@ private:
     bool sceneNonTransformDirty_ = false;
     bool inspectorTransformEditing_ = false;
     bool inspectorPropertyEditing_ = false;
+    std::unordered_map<int32_t, MaterialProgramControls> inspectorPrograms_;
     NsightGraphicsCaptureFramePhase nsightGraphicsCaptureFramePhase_ =
         NsightGraphicsCaptureFramePhase::Idle;
     int viewportCameraDragButton_ = -1;

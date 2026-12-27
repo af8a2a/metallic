@@ -208,6 +208,8 @@ struct GPUSceneSourceView {
     std::span<const scene::RenderLight> renderLights;
     std::span<const scene::PunctualLight> virtualLights;
     bool constantAlphaOpaque = false;
+    uint64_t materialRevision = 0;
+    uint64_t materialProgramRevision = 0;
 
     static GPUSceneSourceView fromScene(
         const scene::Scene& scene,
@@ -622,6 +624,7 @@ private:
     uint64_t sourceLifetimeRevision_ = 0;
     uint64_t sourceStructuralRevision_ = 0;
     uint64_t sourceContentRevision_ = 0;
+    uint64_t sourceMaterialRevision_ = 0;
     uint64_t sourceTransformRevision_ = 0;
     uint64_t sourceVisibilityRevision_ = 0;
     uint64_t sourceExternalRevision_ = 0;

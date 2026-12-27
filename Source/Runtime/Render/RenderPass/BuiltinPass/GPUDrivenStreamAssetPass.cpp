@@ -275,7 +275,7 @@ public:
 
     RenderGraphSceneDependency sceneDependency() const override
     {
-        return {RenderGraphSceneSource::World};
+        return {.source = RenderGraphSceneSource::World, .materialParameters = MaterialParameterUpdate::Refresh};
     }
 
     ~GPUDrivenStreamAssetPass() override

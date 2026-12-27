@@ -20,6 +20,7 @@ struct ScreenSpaceShadowSettings {
     bool denoise = true;
     bool debug = false;
     bool diagnosticCaptureRays = false;
+    bool dynamicMaterialParameters = false;
     int32_t lightIndex = -1; // Sun=0, Moon=1, local source slots follow; -1 prefers Sun/Moon.
     uint32_t historyLength = 5;
     float maxDistance = 100000.0f;

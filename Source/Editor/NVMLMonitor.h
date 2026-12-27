@@ -12,6 +12,11 @@ namespace metallic {
 
 class NVMLMonitor {
 public:
+    NVMLMonitor() = default;
+    ~NVMLMonitor();
+    NVMLMonitor(const NVMLMonitor&) = delete;
+    NVMLMonitor& operator=(const NVMLMonitor&) = delete;
+
     struct Sample {
         float cpuLoad = 0.0f;
         float gpuLoad = 0.0f;
@@ -55,6 +60,8 @@ public:
     size_t orderedSampleCount() const;
 
 private:
+    void refreshSamples(bool wait);
+    void readSamples();
     void drawAllTab();
     void drawGpuTab(size_t deviceIndex);
     void drawOverview(size_t deviceIndex);

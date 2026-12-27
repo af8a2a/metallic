@@ -139,6 +139,8 @@ enum class MemoryLocation : uint8_t {
     Device,
     HostUpload,
     HostReadback,
+    // CPU reads and writes the same staging allocation before GPU transfer.
+    HostCached,
 };
 
 enum class PipelineStageBits : uint64_t {
